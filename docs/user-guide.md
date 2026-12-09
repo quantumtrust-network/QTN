@@ -33,7 +33,7 @@
 git clone https://github.com/quantumtrust-network/qtn.git
 cd qtn
 
-# 1. Run all 116 cryptography, tokenomics, replay, fuzzing, DNS-01 and persistence tests
+# 1. Run all 119 cryptography, tokenomics, replay, fuzzing, DNS-01 and persistence tests
 cargo test --release --workspace --all-targets
 
 # 2. Build both binaries: the qtn-core node and the qtn-cli tool

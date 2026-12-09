@@ -31,7 +31,7 @@ qtn/
 │   │       ├── fast_plane.rs  # 43-of-64 52-bit NTT lattice BFT finality & PQ-ICCSA
 │   │       ├── pq_vetkd.rs    # 9-of-13 ZK-bound threshold MLWE-KEM
 │   │       ├── smt_ct.rs / mtc_cqrp.rs / x509.rs / csr.rs / pki_chain.rs / time_util.rs
-│   │       ├── lib.rs         # Public module exports & integration test suite (116 workspace tests incl. per-module unit tests)
+│   │       ├── lib.rs         # Public module exports & integration test suite (119 workspace tests incl. per-module unit tests)
 │   │       └── main.rs        # Simulation exporter & `--serve` node entrypoint
 │   └── qtn-cli/               # Standalone zero-runtime-dependency CLI binary (`qtn-cli`)
 │       └── src/main.rs        # Uses only `qtn_core::*` public APIs

@@ -41,7 +41,7 @@ mod tests {
         L2_SIGNER_UNBOND_COOLDOWN_BLOCKS, MAX_GAS_MINT_RATE_UQTN, MICRO_QTN,
         MIN_GAS_MINT_RATE_UQTN, TAIL_BLOCK_REWARD_UQTN, UNBOND_COOLDOWN_BLOCKS,
     };
-    use crate::dkg::{proactive_refresh_shares, run_distributed_keygen};
+    use crate::dkg::{proactive_refresh_shares, reshare_to_new_committee, run_distributed_keygen};
     use crate::fast_plane::{
         ConsensusPurpose, ConsensusSession, FastConsensusPlane, PqIccsaCredential, Q_C,
     };
@@ -933,6 +933,92 @@ mod tests {
         assert_eq!(transcript.pk_bytes, original_pk);
         assert_ne!(replicas[&1].s1_share, old_share_node1);
         assert_ne!(replicas[&1].s1_blind, old_blind_node1);
+    }
+
+    #[test]
+    fn test_committee_reshare_preserves_public_key_and_new_quorum_signs() {
+        let mut rng = ChaCha20Rng::seed_from_u64(20261207);
+        let (transcript, old_replicas) =
+            run_distributed_keygen("ica-reshare-mldsa65", 9, 13, &mut rng);
+        let original_pk = transcript.pk_bytes;
+        let original_t_full = transcript.t_full;
+        let original_t0 = transcript.t0;
+        let old_share_node1 = old_replicas[&1].s1_share;
+
+        // Old quorum exactly meets the old threshold; the new committee is 7-of-10 with a
+        // different membership size, threshold and fresh pairwise PRF books.
+        let old_quorum: Vec<NodeId> = (1..=9).collect();
+        let (new_transcript, new_replicas) = reshare_to_new_committee(
+            &transcript,
+            &old_replicas,
+            &old_quorum,
+            7,
+            10,
+            &mut rng,
+        )
+        .expect("reshare to 7-of-10");
+
+        assert_eq!(new_transcript.pk_bytes, original_pk);
+        assert_eq!(new_transcript.t_full, original_t_full);
+        assert_eq!(new_transcript.t0, original_t0);
+        assert_eq!(new_transcript.threshold, 7);
+        assert_eq!(new_transcript.num_parties, 10);
+        assert_eq!(new_transcript.generation, transcript.generation + 1);
+        assert_eq!(new_transcript.s1_commitments.len(), 10);
+        // Same evaluation point, but a completely new share under the new epoch.
+        assert_ne!(new_replicas[&1].s1_share, old_share_node1);
+
+        let fips_pk = ml_dsa_65::PublicKey::try_from_bytes(original_pk).unwrap();
+        let signer_set: Vec<NodeId> = (1..=7).collect();
+        let mut stash = PqPreSignatureStash::new(10);
+        let mut accepted = false;
+        for _ in 0..6 {
+            stash.replenish_bundle(
+                &new_transcript,
+                &new_replicas,
+                18,
+                NonceSamplingMode::MpcUniformDealerSum {
+                    num_dealers: (10 - 7) + 1,
+                },
+                &mut rng,
+            );
+            let (pub_bundle, nonce_shares) = stash.consume_bundle().unwrap();
+            let msg = b"X509v3-TBS|reshared-committee";
+            let ctx = b"qtn-pki/x509-tbs-v3";
+            let shares: Vec<_> = signer_set
+                .iter()
+                .map(|&id| {
+                    replica_create_sig_share_bundle(
+                        &new_transcript,
+                        &new_replicas[&id],
+                        &pub_bundle,
+                        &nonce_shares[&id],
+                        &signer_set,
+                        msg,
+                        ctx,
+                    )
+                })
+                .collect();
+            match aggregate_bundle_and_finalize(
+                &new_transcript,
+                &pub_bundle,
+                &signer_set,
+                &shares,
+                None,
+                Some(&new_replicas),
+                msg,
+                ctx,
+            ) {
+                Ok(done) => {
+                    assert!(fips_pk.verify(msg, &done.signature, ctx));
+                    accepted = true;
+                    break;
+                }
+                Err(ThresholdSignError::AllSlotsRejected { .. }) => continue,
+                Err(e) => panic!("new quorum signing failed: {:?}", e),
+            }
+        }
+        assert!(accepted, "no accepted slot after six 7-of-10 bundles");
     }
 
     #[test]

@@ -392,7 +392,7 @@ QTN 拒绝以营销日历倒推安全发布，严格按**可公开复核的安�
 
 | 演进阶段 | 核心工程范围 | 准出安全门控（Mandatory Exit Gate） |
 | :--- | :--- | :--- |
-| **Phase 0：V7 确定性单机原型**<br>*（当前已交付 — `qtn v0.5.0`）* | 开源 `qtn-core` 与 `qtn-cli`、39 路由 HTTP/CBOR/COSE 网关、统一 16B `AccountId`、门限 `ML-DSA-65`、`43-of-64` 快速格终局、实验性 `PQ-vetKD`、动态 ARI、双层 CRL、可重放 V7 状态根与纯整数 E-RoT 经济内核 | 116 项 release 工作区测试、OpenSSL 4.1+ 独立 X.509v3/CRL 核验与含冷重启的 16 阶段实机 ACME E2E 全绿通过 |
+| **Phase 0：V7 确定性单机原型**<br>*（当前已交付 — `qtn v0.5.0`）* | 开源 `qtn-core` 与 `qtn-cli`、39 路由 HTTP/CBOR/COSE 网关、统一 16B `AccountId`、门限 `ML-DSA-65`、`43-of-64` 快速格终局、实验性 `PQ-vetKD`、动态 ARI、双层 CRL、可重放 V7 状态根与纯整数 E-RoT 经济内核 | 119 项 release 工作区测试、OpenSSL 4.1+ 独立 X.509v3/CRL 核验与含冷重启的 16 阶段实机 ACME E2E 全绿通过 |
 | **Phase 1：多机激励测试网与无发牌方 MPC**<br>*（Multi-Host Incentivized Testnet）* | Malachite / CometBFT 跨机 BFT 网络 + `X25519MLKEM768` mTLS、带可识别中止的抗恶意无发牌方 MPC DKG、多 ASN 视角 MPIC 域名校验网络、持久化全历史区块归档及首轮独立密码学审计 | 跨云独立验证者与门限签名集群经混沌故障注入持续零分叉运行，全部严重/高危密码审计发现项闭环修复 |
 | **Phase 2：Track B 主权主网上线与 MP12 `PQ-vetKD`**<br>*（Track B Sovereign Mainnet）* | QTN 主网创世启动（`100M QTN` + `5M INSURANCE_POOL` 首日种子）；Track B 正式投产服务 `PQ-ICCSA` AI 智能体、`dMsg 端密` 加密工作台与多云零信任 `mTLS`；上线 MP12 陷门可重用身份密钥 `PQ-vetKD` 与多语言轻客户端 SDK | 无发牌方创世仪式公开可复核存证发布，链上双层汇率控制器、L2 节点准入与五池奖励结算稳定运行 |
 | **Phase 3：Track A HSM 硬件仪式与公共根库准入**<br>*（Public WebPKI & `CQRP` Inclusion）* | `QuantumTrust Authority` 在经认证的跨司法辖区 FIPS 140-3 Level 3 HSM 集群上执行见证仪式，上线 IETF PLANTS 稠密 MTC 编码，完成 WebTrust / ETSI 年度审计并向 Chrome `CQRP`、Mozilla 与 Apple 提交根库申请 | 取得无保留意见 WebTrust / ETSI 审计报告，正式进入主流公共浏览器抗量子信任锚列表 |
