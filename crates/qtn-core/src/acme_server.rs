@@ -107,7 +107,7 @@ use std::thread;
 use std::time::Duration;
 use zeroize::Zeroize;
 
-const MAX_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
+const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_HTTP_HEADERS: usize = 64;
 const MAX_HEADER_LINE_BYTES: usize = 8 * 1024;
 const MAX_ACTIVE_NONCES: usize = 10_000;

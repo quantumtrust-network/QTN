@@ -252,7 +252,7 @@ mtc-handshake-bundle = {
 
 ; Persistent Devnet Keystore (<data-dir>/devnet_keys.cbor, DevnetKeystoreRepr, 0600, atomic write)
 devnet-keys-file = {
-  1 => 9,               ; schema_version (STORAGE_SCHEMA_VERSION = 9)
+  1 => 10,              ; schema_version (STORAGE_SCHEMA_VERSION = 10)
   2 => tstr,            ; warning
   3 => bstr .size 32,   ; genesis_seed (all genesis keys are derived from domain-separated sub-seeds)
   ? 4 => bstr,          ; root_cert_der (genesis Root CA certificate, persisted after the ceremony)

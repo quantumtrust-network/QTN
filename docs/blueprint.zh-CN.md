@@ -175,21 +175,17 @@ $$\text{外部真实付费流入（法币 / USDC} \rightarrow \text{QTN 买入�
 
 | 子系统 | 环与模数 | 维数 `N` | 密钥 / 噪声分布 | Dealer 数 | 经典 / 量子安全估算 | 实现状态与边界说明 |
 | :--- | :--- | :---: | :--- | :---: | :--- | :--- |
-| **门限 `ML-DSA-65`**（`dkg`/`stash`/`signer`） | `q = 8,380,417`（23-bit NTT） | `K=6, L=5`（`1280`） | 精确 `U[-4, 4]`（`σ = 2.58`） | `f + 1`（`5` 或 `6`） | **~182b / ~165b** MLWE（FIPS 204 L3） | `6 × 6` 满秩盲化（无左核泄露）；原始 `w` 不离开预处理边界；nonce 对冲派生。DKG 与截断由**进程内可信发牌方**完成（§3.1）。 |
-| **快速 BFT 平面**（`fast_plane.rs`） | `Q_C = 2^52 - 4095`（52-bit NTT） | `K=L=10`（`2560`） | 精确 `U[-4, 4]`，噪声淹没界 `2^40` | `f + 1 = 22` | **~146.6b / ~133.0b** MLWE · **~144.0b / ~130.6b** MSIS | 较 v0.2.1（~41b 经典）大幅加固；Round-1 承诺集绑定与 `(purpose, height, view_round, signer_set, state_root, round1_commit_digest)` 成对掩码域隔离。单 nonce 结构、无 FROST binding factor：对 ROS/Wagner 攻击的抵抗性未经证明，部分签名无法单独验证。 |
-| **ZK 绑定 `PQ-vetKD`**（`pq_vetkd.rs`） | `Q_C = 2^52 - 4095`（52-bit NTT） | `K_IBE = 10`（`2560`） | 主密钥 `U[-4,4]`，密文 `U[-3,3]`，噪声淹没界 `2^45` | `f + 1 = 5` | **~144b / ~130b** MLWE · `257-bit` 标签（`128.5b` 生日） | **实验性。** 副本端强制校验 Fiat-Shamir 证明，但该证明是“松弛”的（验证界 `2^20` 仅约束单次挑战下的 `‖c·r‖∞, ‖c·e₁‖∞`，无法在零掩码证明或离线余弦特征向量挑战碰撞下约束 `‖(r, e₁)‖∞`）：每副本 `2^20` 次派生上限仅为运维限制，并非选择 `u` 安全证明。注：当前为密文绑定型门限 KEM；可复用身份私钥需第二阶段 MP12 陷门采样（Amber/BCHK+，ePrint 2026/021）。 |
+| **门限 `ML-DSA-65`**（`dkg`/`stash`/`signer` + `crates/qtn-mpc`） | `q = 8,380,417`（23-bit NTT） | `K=6, L=5`（`1280`） | 精确 `U[-4, 4]`（`σ = 2.58`） | `f + 1`（`5` 或 `6`） | **182.2b / 165.4b** MLWE（FIPS 204 L3） | 单机 `qtn-core` 保留进程内发牌方；多机栈 `crates/qtn-mpc`（RFC-001 M4）已交付无发牌方 `arXiv:2601.20917` Profile P2 DKG（`mod 9`）、Shamir + `edaBit` 离线 `mod 2γ₁` 与盲化 `HighBits(Ay)`（`ProfileP2NoncePreprocessor`）及私有 MPC 拒绝判定（`ProfileP2RejectionEvaluator` / `mpc_sign_bundle_private`，`opened_z_slots == 1`）。 |
+| **快速 BFT 平面**（`fast_plane.rs`，仅单机 Devnet） | `Q_C = 2^52 - 4095`（52-bit NTT） | `K=L=10`（`2560`） | 精确 `U[-4, 4]`，噪声淹没界 `2^40` | `f + 1 = 22` | **~146.6b / ~133.0b** MLWE · **~144.0b / ~130.6b** MSIS | 仅保留用于单机 Devnet 兼容；多机 `crates/qtn-node` 已由 Commonware `simplex` + 独立可归因 FIPS 204 `ML-DSA-65` 投票（+ 可选 `43-of-64` Plonky3 `FinalityAggregateAir` 检查点）取代。 |
+| **ZK 绑定 `PQ-vetKD`**（`pq_vetkd.rs` + `qtn-zk`） | `Q_C = 2^52 - 4095`（52-bit NTT） | `K_IBE = 10`（`2560`） | 主密钥 `U[-4,4]`，密文 `U[-3,3]`，噪声淹没界 `2^45` | `f + 1 = 5` | **146.6b / 133.0b** 主密钥 · **143.7b / 130.4b** 密文 MLWE · `128.5b` 标签 | **紧致 Plonky3 `VetKdCiphertextAir`（M4 已落地）。** 副本端强制校验 STARK 证明，严格约束 `||(r, e₁)||∞ <= 3` 且 `A^T r + e₁ ≡ u (mod X^256 + 1, Q_C)`（`> 128.9`-bit SZ + `128`-bit ZK FRI），彻底封堵历史零掩码与余弦特征向量攻击（最坏淹没比 `> 2^{23.16}` / RMS 淹没比 `> 2^{32.7}`；`T = 9` 距 `Q_C / 4` 留 `3.56x` 余量）。注：当前为密文绑定型 KEM；可复用身份私钥需后续 MP12 陷门采样（Amber/BCHK+，ePrint 2026/021）。 |
 | **Passkey 认证（`cose2`）** | `COSE -7`（`ES256` P-256）+ `COSE -49`（`ML-DSA-65`，**RFC 9964**） | — | OS CSPRNG | — | 真实 NIST P-256（经典）+ FIPS 204 L3（后量子） | `pq_lock` 开启后永久禁止 `COSE -7` 执行**一切**状态修改交易。ML-DSA 签名使用上下文 `webauthn-cose-49-mldsa65-rfc9964`（与通用 COSE ML-DSA 验证器的互通性待确认）；暂不接受 WebAuthn 断言（§2.3）。 |
 
 ### 3.1 已实现的信任模型
 
 依赖上文门限相关结论之前，请先阅读：
 
-- **可信发牌方。** 网关进程为所有副本执行密钥生成与 nonce 预处理，能看到每个槽位完整的 `y`，因此可以从任意签名恢复 `s₁`。`9-of-13` / `11-of-16` 拆分只能防御*副本*被攻破，**不能**防御网关被攻破。
-- **副本对协调者发来的内容直接签名。** 副本会对已认证协调者发来的任意 TBS 签名，不会独立核对链上请求或 dACME 证据。
-- **承诺与中止。** `ThresholdSigShare`、`DisputedSlotMask` 与 `WirePairwiseMaskOpening` 回包均由各副本长期身份私钥做 `COSE_Sign1`（`ML-DSA-65`）签名并验签（支持通过 `SubmitSigningFraudProof` 对同包双签、成对掩码伪造及 L1 Simplex 双签做链上 50% 罚没）。尽管盲化承诺使用 `R_q` 上公开可逆的 `6 × 6` 矩阵 `B`，`-B^{-1} A delta` 补偿篡改已可由仅依赖公钥的 `HighBits` 一致率检测立即与正常拒绝区分（`CompensatedTamperingDetected` / `OpenSigningDispute`），并通过 M3 已落地的在线 Plonky3 `SignDisputeAir` 争议管线（`RespondSigningDispute` + `FinalizeSigningDispute`）确定性自证诚实签名者并精准罚没作恶者 50%。
-- **快速平面与 vetKD。** 见上表：快速平面在进程内为网关自身的状态根背书，并非独立的多主机 BFT 网络；vetKD 属实验性。
-- **已实现的加固。** 每个创世密钥使用域分离子种子、nonce 对冲、签名重试有上界、共识语句按用途分离、vetKD 查询设上限，消除了审查中发现的具体密钥恢复与重放问题，但没有改变发牌方这一信任假设。
-- **安全估算。** 上表的安全强度为我们自行按 core-SVP 口径估算；可复现的 lattice-estimator 脚本与外部密码学审计是主网前置条件。
+- **单机与多机发牌边界。** 单机 `qtn-core --serve` 保留进程内发牌方以便本地快速开发；多主机协议栈（`crates/qtn-mpc` + `crates/qtn-node`，RFC-001 M1–M4）通过 Profile P2 无发牌方 DKG、Shamir + `edaBit` 离线 `mod 2γ₁` 与盲化 `HighBits(Ay)`、私有 MPC 拒绝判定（`opened_z_slots == 1`）以及隔离 `qtn-signer` 本地独立重建 TBS（零盲签），已消除可信发牌方假设。
+- **可复现安全估算与外部审计。** 全部 Core-SVP MLWE 估算、`PQ-vetKD` 噪声淹没余量与 Plonky3 STARK 安全性均已通过 `python3 -B scripts/verify_lattice_security.py` 可复现核验（支持 `--emit-sage` 导出上游 `malb/lattice-estimator` 脚本）。外部独立第三方密码学审计与 FIPS 140-3 Level 3 HSM / CCADB 合规仍是主网上线前置门槛。
 
 ---
 

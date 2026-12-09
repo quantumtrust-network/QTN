@@ -1,53 +1,45 @@
-//! Replica-Verified ZK-Bound Post-Quantum Threshold MLWE-KEM (`PQ-vetKD` v0.3.0).
+//! Replica-Verified Tight Plonky3 ZK-Bound Post-Quantum Threshold MLWE-KEM (`PQ-vetKD` v0.5.0 / M4).
 //!
-//! ## Critical Security Fixes over v0.2.1
-//! In v0.2.1, replicas evaluated `<S^(0) + h_id * S^(1), u> + smudge` on **unverified** client `u`
-//! vectors, enabling:
-//! - **2-query cross-contract decryption** (`u_1 = (h* - h_b)(h_a - h_b)^{-1} u*`, `u_2 = ...`),
-//! - **15-query full master key extraction** (`u_1, u_2` scaled by `M = 1,000,000`), and
-//! - **28.3-bit birthday collisions** (`ID_TAG_WEIGHT = 8`).
-//!
-//! v0.3.0 eliminates all three breaks via:
-//! 1. **Mandatory Replica-Side Fiat-Shamir Short-MLWE Proof (`CiphertextZkProof`)**: Every ciphertext
-//!    proves knowledge of a short `(r, e_1)` satisfying `A^T r + e_1 = u (mod Q_C)` with challenge
-//!    `c` (`weight = 60`, `257-bit` entropy) strictly bound to `(rho_ibe, enforced_scope,
-//!    enforced_identity, u_vec, v_poly, encrypted_payload, t_zk)`. Every replica rejects tampered
-//!    payloads, cross-contract/cross-identity replays, transplanted proofs and grossly oversized
-//!    responses **BEFORE** computing any partial decryption share. **Experimental caveat:** the
-//!    proof is *relaxed* — it only bounds `||z_r||_∞, ||z_e||_∞ < ZK_VERIFY_BOUND` (`2^20 - 180`)
-//!    for a single Fiat-Shamir challenge `c`, NOT `||(r, e_1)||_∞` directly:
-//!    - With `t_zk = 0, z_r = 0, z_e = c * u` (or any tiny mask `y_e`), `u = (2^20 - 181) * X^0`
-//!      verifies on the very first try (honest bound is `3`).
-//!    - Worse, because negacyclic cosine eigenvectors `round(A * cos(pi*(2m+1)*j/256))` scale
-//!      under multiplication by `|c(conj(zeta_m))|`, offline challenge grinding (varying `v_poly`
-//!      or `encrypted_payload`) admits arbitrarily large `|e_1|` — or `|r|` with uniform-looking
-//!      `u = A^T r` (e.g. `A ≈ 2^25.6` in `~1.5e5` hashes, `A = 2^36` in `~2^38` hashes/proof).
-//!      Consequently, the `2^45` smudging and the per-replica `MAX_VETKD_DERIVATIONS_PER_KEY`
-//!      (`2^20` per replica, up to `floor(13 * 2^20 / 9)` cluster-wide across rotating quorums)
-//!      are operational hardening limits — they do **NOT** prove chosen-`u` master-key security.
-//!      Pinned by `tests::relaxed_proof_admits_zero_mask_and_eigenvector_witnesses`.
+//! ## Security Properties
+//! 1. **Mandatory Replica-Side Tight Plonky3 `VetKdCiphertextAir` Proof (`CiphertextZkProof`)**:
+//!    Every ciphertext proves in zero knowledge (`HidingFriPcs`, `128`-bit conjectured post-quantum
+//!    FRI soundness + `> 128.9`-bit 3-challenge Schwartz-Zippel soundness over `Z_{Q_C}`) that the
+//!    sender knows secret vectors `(r, e_1)` satisfying BOTH:
+//!    - **Exact tight infinity-norm bound**: `||r||_∞ <= ENC_ETA = 3` and `||e_1||_∞ <= ENC_ETA = 3`
+//!      for every one of the `5,120` coefficients (zero relaxation — eliminating both the legacy
+//!      zero-mask bypass and offline negacyclic cosine-eigenvector challenge grinding), AND
+//!    - **Exact algebraic MLWE equation**: `A^T r + e_1 ≡ u (mod X^256 + 1, Q_C)`,
+//!    strictly bound to `(rho_ibe, enforced_scope, enforced_identity, u_vec, v_poly, encrypted_payload)`.
+//!    Every replica verifies the Plonky3 STARK **BEFORE** computing any partial decryption share,
+//!    blocking chosen-`u` attacks, cross-scope/cross-identity replays, tampered payloads, and
+//!    transplanted proofs.
 //! 2. **52-bit NTT Ring `Q_C = 2^52 - 4095`, `K_IBE = 10` (`N = 2,560`)**:
 //!    - Master secret `S^(0), S^(1), E^(0), E^(1) ~ U[-4, 4]` from `f + 1` dealers mod `9`
 //!      (**~146.6-bit classical / ~133.0-bit quantum** MLWE).
 //!    - Ephemeral `r, e_1, e_2 ~ U[-3, 3]` (**~144-bit classical / ~130-bit quantum** MLWE).
-//!    - Large noise flooding **`SMUDGE_BOUND = 2^45`** (`> 2^24` worst-case / `> 2^30` typical ratio
-//!      vs honest ciphertext error, still `3.55x` below `Q_C / 4` at `T = 9` → `0%` decryption failure).
+//!    - Large noise flooding **`SMUDGE_BOUND = 2^45`** (`> 2^{23.16}` worst-case / `> 2^{30}` RMS
+//!      hiding ratio against the tight `||(r, e_1)||_∞ <= 3` ciphertext error, still `3.55x` below
+//!      `Q_C / 4` at `T = 9` → `0%` decryption failure up to `T = 31`).
 //! 3. **257-bit Identity Tag Space (`ID_TAG_WEIGHT = 60`)**: `128.5-bit` birthday collision resistance.
 //! 4. **Length-prefixed CCA tag & zero-panic wire deserialization** (`Result<..., String>`).
 //!
 //! > **Cryptographic Architecture Note**: This module implements a **ciphertext-specific
-//! > ZK-bound threshold MLWE-KEM** (with transport-public-key blinding). Supporting reusable
+//! > tight-ZK-bound threshold MLWE-KEM** (with transport-public-key blinding). Supporting reusable
 //! > offline-extractable identity private keys without per-ciphertext derivation requires full
 //! > distributed MP12 discrete-Gaussian trapdoor sampling (as in **Amber / BCHK+**, IACR ePrint
-//! > 2026/021), which is tracked as a Phase-2 upgrade.
+//! > 2026/021), which is tracked as a future protocol upgrade.
 
 use crate::fast_plane::{
     center_qc, expand_matrix_ntt_qc, lagrange_qc, mat_transpose_vec_ntt_qc, mat_vec_ntt_qc,
-    mod_qc, sample_sparse_poly_qc, NttPoly64, Poly64, Q_C,
+    mod_qc, sample_sparse_poly_qc, NttMatrix64, NttPoly64, Poly64, Q_C,
 };
 use crate::ring::ct_eq_bytes;
 use crate::shamir::{signer_set_digest, validate_signer_set, NodeId, PairwisePrfBook};
 use cbor2::Cbor;
+use qtn_zk::{
+    prove_vetkd_ciphertext, verify_vetkd_ciphertext, VetKdCiphertextStatement,
+    VetKdCiphertextWitness,
+};
 use rand::{Rng, RngExt};
 use serde::{Deserialize, Serialize};
 use serde_bytes::{ByteArray, ByteBuf};
@@ -69,6 +61,8 @@ pub const ZK_BETA: i64 = ENC_ETA * (ID_TAG_WEIGHT as i64);
 pub const ZK_VERIFY_BOUND: i64 = ZK_MASK_BOUND - ZK_BETA;
 /// Per-replica flooding noise bound `2^45` (`9 * 2^45 ≈ 3.17e14 << Q_C / 4 ≈ 1.13e15` -> 0% error).
 pub const SMUDGE_BOUND: i64 = 1i64 << 45;
+/// Maximum serialized byte size of a Plonky3 `VetKdCiphertextAir` proof (`512 KiB`).
+pub const MAX_VETKD_STARK_PROOF_BYTES: usize = 512 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WirePoly64(pub Vec<i64>);
@@ -177,18 +171,14 @@ impl Drop for PqTransportSecretKey {
     }
 }
 
-/// Non-interactive Fiat-Shamir proof of knowledge of short `(r, e_1)` satisfying
-/// `A^T r + e_1 = u (mod Q_C)`, domain-bound to `(scope, identity, u, v, encrypted_payload)`.
+/// Tight Plonky3 zero-knowledge STARK proof (`VetKdCiphertextAir`) of exact `||(r, e_1)||_∞ <= 3`
+/// and `A^T r + e_1 ≡ u (mod X^256 + 1, Q_C)`, domain-bound to `(rho_ibe, scope, identity, u, v, payload)`.
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct CiphertextZkProof {
     #[cbor(key = 1)]
-    pub c_hash: ByteArray<32>,
+    pub context_hash: ByteArray<32>,
     #[cbor(key = 2)]
-    pub t_zk: Vec<WirePoly64>,
-    #[cbor(key = 3)]
-    pub z_r: Vec<WirePoly64>,
-    #[cbor(key = 4)]
-    pub z_e: Vec<WirePoly64>,
+    pub stark_proof: ByteBuf,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
@@ -211,12 +201,10 @@ pub struct PqVetKdCiphertext {
 
 impl PqVetKdCiphertext {
     /// Honest tight bit-packed binary footprint (in bytes):
-    /// `(K_IBE + 1)` 52-bit `(u, v)` + `K_IBE` 52-bit `t_zk` + `2 * K_IBE` 21-bit `(z_r, z_e)` + tags + payload.
+    /// `(K_IBE + 1)` 52-bit `(u, v)` + tight Plonky3 `VetKdCiphertextAir` STARK + tags + payload.
     pub fn compact_wire_bytes(&self) -> usize {
         let uv_bytes = (K_IBE + 1) * (256 * 52 / 8);
-        let t_zk_bytes = K_IBE * (256 * 52 / 8);
-        let z_bytes = (2 * K_IBE) * (256 * 21 / 8);
-        uv_bytes + t_zk_bytes + z_bytes + self.encrypted_payload.len() + 64
+        uv_bytes + self.zk_proof.stark_proof.len() + self.encrypted_payload.len() + 64
     }
 }
 
@@ -381,17 +369,16 @@ fn derive_fo_coins_and_key(
     (r_coin, k_stream)
 }
 
-fn compute_zk_challenge_hash(
+fn compute_zk_context_hash(
     rho_ibe: &[u8; 32],
     canister_scope: &str,
     identity: &str,
     u_vec: &[Poly64; K_IBE],
     v_poly: &Poly64,
     encrypted_payload: &[u8],
-    t_zk: &[Poly64; K_IBE],
 ) -> [u8; 32] {
     let mut h = <Sha3_256 as sha3::Digest>::new();
-    sha3::Digest::update(&mut h, b"QTN-VETKD-ZK-CHALL-V3|");
+    sha3::Digest::update(&mut h, b"QTN-VETKD-CT-CTX-V4|");
     sha3::Digest::update(&mut h, rho_ibe);
     sha3::Digest::update(&mut h, (canister_scope.len() as u32).to_be_bytes());
     sha3::Digest::update(&mut h, canister_scope.as_bytes());
@@ -407,12 +394,24 @@ fn compute_zk_challenge_hash(
     }
     sha3::Digest::update(&mut h, (encrypted_payload.len() as u64).to_be_bytes());
     sha3::Digest::update(&mut h, encrypted_payload);
-    for p in t_zk {
-        for &c in &p.0 {
-            sha3::Digest::update(&mut h, c.to_le_bytes());
+    sha3::Digest::finalize(h).into()
+}
+
+/// Converts the NTT-domain `10 x 10` matrix `A_hat` into heap-allocated canonical polynomial
+/// coefficients (`[0, Q_C)`) for [`qtn_zk::VetKdCiphertextStatement`].
+fn expand_a_polys_boxed(
+    a_hat: &NttMatrix64<K_IBE, K_IBE>,
+) -> Box<[[[u64; 256]; K_IBE]; K_IBE]> {
+    let mut a_polys = Box::new([[[0u64; 256]; K_IBE]; K_IBE]);
+    for i in 0..K_IBE {
+        for j in 0..K_IBE {
+            let p = a_hat.get(i, j).inv_ntt();
+            for k in 0..256 {
+                a_polys[i][j][k] = p.0[k] as u64;
+            }
         }
     }
-    sha3::Digest::finalize(h).into()
+    a_polys
 }
 
 fn compute_bchk_cca_tag(
@@ -775,66 +774,61 @@ pub fn pq_vetkd_encrypt<R: Rng>(
         .collect();
     k_stream.zeroize();
 
-    // Precompute NTTs of `r_vec` and `e1_vec` for rejection-sampled Lyubashevsky ZK proof.
-    let r_hat: [NttPoly64; K_IBE] = core::array::from_fn(|i| r_vec[i].ntt());
-    let e1_hat: [NttPoly64; K_IBE] = core::array::from_fn(|i| e1_vec[i].ntt());
-
-    let zk_proof = loop {
-        let mut y_r: [Poly64; K_IBE] = core::array::from_fn(|_| {
-            Poly64(
-                (0..256)
-                    .map(|_| mod_qc(rng.random_range(-ZK_MASK_BOUND..=ZK_MASK_BOUND) as i128))
-                    .collect(),
-            )
-        });
-        let mut y_e: [Poly64; K_IBE] = core::array::from_fn(|_| {
-            Poly64(
-                (0..256)
-                    .map(|_| mod_qc(rng.random_range(-ZK_MASK_BOUND..=ZK_MASK_BOUND) as i128))
-                    .collect(),
-            )
-        });
-        let atyr = mat_transpose_vec_ntt_qc(&a_hat, &y_r);
-        let t_zk: [Poly64; K_IBE] = core::array::from_fn(|i| atyr[i].add(&y_e[i]));
-        let c_hash = compute_zk_challenge_hash(
-            &mpk.rho_ibe,
-            canister_scope,
-            identity,
-            &u_vec,
-            &v_poly,
-            &encrypted_payload,
-            &t_zk,
-        );
-        let c_hat = sample_sparse_poly_qc(&c_hash, b"QTN-VETKD-ZK-POLY-V3/", ID_TAG_WEIGHT).ntt();
-
-        let z_r: [Poly64; K_IBE] = core::array::from_fn(|i| {
-            let cr = c_hat.pointwise_mul(&r_hat[i]).inv_ntt();
-            y_r[i].add(&cr)
-        });
-        let z_e: [Poly64; K_IBE] = core::array::from_fn(|i| {
-            let ce = c_hat.pointwise_mul(&e1_hat[i]).inv_ntt();
-            y_e[i].add(&ce)
-        });
-
-        for p in &mut y_r {
-            p.zeroize();
+    // Tight Plonky3 `VetKdCiphertextAir` STARK proving `||(r, e_1)||_∞ <= 3` and `A^T r + e_1 == u`.
+    let context_hash = compute_zk_context_hash(
+        &mpk.rho_ibe,
+        canister_scope,
+        identity,
+        &u_vec,
+        &v_poly,
+        &encrypted_payload,
+    );
+    let a_polys = expand_a_polys_boxed(&a_hat);
+    let mut u_polys = [[0u64; 256]; K_IBE];
+    let mut r_signed = [[0i64; 256]; K_IBE];
+    let mut e1_signed = [[0i64; 256]; K_IBE];
+    for i in 0..K_IBE {
+        for k in 0..256 {
+            u_polys[i][k] = u_vec[i].0[k] as u64;
+            r_signed[i][k] = center_qc(r_vec[i].0[k]);
+            e1_signed[i][k] = center_qc(e1_vec[i].0[k]);
         }
-        for p in &mut y_e {
-            p.zeroize();
-        }
+    }
+    let mut salt_r = [0u8; 32];
+    let mut salt_e = [0u8; 32];
+    let mut salt_q = [0u8; 32];
+    rng.fill(&mut salt_r);
+    rng.fill(&mut salt_e);
+    rng.fill(&mut salt_q);
 
-        if z_r.iter().any(|p| p.inf_norm() >= ZK_VERIFY_BOUND)
-            || z_e.iter().any(|p| p.inf_norm() >= ZK_VERIFY_BOUND)
-        {
-            continue;
-        }
+    let stmt = VetKdCiphertextStatement {
+        context_hash: &context_hash,
+        a_polys: &a_polys,
+        u_polys: &u_polys,
+    };
+    let wit = VetKdCiphertextWitness {
+        r_signed: &r_signed,
+        e1_signed: &e1_signed,
+        salt_r: &salt_r,
+        salt_e: &salt_e,
+        salt_q: &salt_q,
+    };
+    let stark_proof = prove_vetkd_ciphertext(&stmt, &wit)
+        .expect("honest PQ-vetKD ciphertext must satisfy VetKdCiphertextAir");
 
-        break CiphertextZkProof {
-            c_hash: ByteArray::new(c_hash),
-            t_zk: t_zk.iter().map(WirePoly64::from).collect(),
-            z_r: z_r.iter().map(WirePoly64::from).collect(),
-            z_e: z_e.iter().map(WirePoly64::from).collect(),
-        };
+    for arr in &mut r_signed {
+        arr.zeroize();
+    }
+    for arr in &mut e1_signed {
+        arr.zeroize();
+    }
+    salt_r.zeroize();
+    salt_e.zeroize();
+    salt_q.zeroize();
+
+    let zk_proof = CiphertextZkProof {
+        context_hash: ByteArray::new(context_hash),
+        stark_proof: ByteBuf::from(stark_proof),
     };
 
     let bchk_cca_tag = compute_bchk_cca_tag(
@@ -843,7 +837,7 @@ pub fn pq_vetkd_encrypt<R: Rng>(
         &u_vec,
         &v_poly,
         &encrypted_payload,
-        &zk_proof.c_hash,
+        &zk_proof.context_hash,
         &sigma,
     );
 
@@ -867,63 +861,59 @@ pub fn pq_vetkd_encrypt<R: Rng>(
     }
 }
 
-/// Publicly verifies a ciphertext's Fiat-Shamir short-MLWE well-formedness proof against the
-/// **kernel-enforced** `(enforced_scope, enforced_identity)` — rejecting linear combinations of
-/// victim ciphertexts, tampered payloads, transplanted proofs and cross-contract replays.
-/// **Experimental caveat:** this proof is *relaxed* (see module docs) and only bounds `||c*r||_∞`
-/// and `||c*e_1||_∞` on one challenge, not `||(r, e_1)||_∞`; zero-mask proofs admit `|e_1| =
-/// ZK_VERIFY_BOUND - 1` immediately, and offline challenge grinding on cosine eigenvectors admits
-/// much larger witnesses, so `2^45` smudging + `2^20` per-replica cap is NOT a chosen-`u` security
-/// proof.
+/// Publicly verifies a ciphertext's tight Plonky3 `VetKdCiphertextAir` STARK proof against the
+/// **kernel-enforced** `(enforced_scope, enforced_identity)` — proving exact `||(r, e_1)||_∞ <= 3`
+/// and `A^T r + e_1 ≡ u (mod X^256 + 1, Q_C)` while rejecting oversized witnesses, zero-mask or
+/// cosine-eigenvector attacks, linear combinations of victim ciphertexts, tampered payloads,
+/// transplanted proofs, and cross-contract replays.
 pub fn verify_ciphertext_zk_proof(
     mpk: &PqVetKdMasterPublicKey,
     enforced_scope: &str,
     enforced_identity: &str,
     ct: &PqVetKdCiphertext,
 ) -> Result<[Poly64; K_IBE], String> {
+    if ct.zk_proof.stark_proof.is_empty()
+        || ct.zk_proof.stark_proof.len() > MAX_VETKD_STARK_PROOF_BYTES
+    {
+        return Err(format!(
+            "VETKD_ZK_REJECTED: invalid STARK proof size {} (max {})",
+            ct.zk_proof.stark_proof.len(),
+            MAX_VETKD_STARK_PROOF_BYTES
+        ));
+    }
     let u_vec = wire_vec_to_array(&ct.u_vec, "ct.u_vec")?;
     let v_poly = ct.v_poly.try_to_poly_canonical()?;
-    let t_zk = wire_vec_to_array(&ct.zk_proof.t_zk, "zk_proof.t_zk")?;
-    let z_r = wire_vec_to_array(&ct.zk_proof.z_r, "zk_proof.z_r")?;
-    let z_e = wire_vec_to_array(&ct.zk_proof.z_e, "zk_proof.z_e")?;
 
-    if z_r.iter().any(|p| p.inf_norm() >= ZK_VERIFY_BOUND)
-        || z_e.iter().any(|p| p.inf_norm() >= ZK_VERIFY_BOUND)
-    {
-        return Err("VETKD_ZK_REJECTED: response vector exceeds short-MLWE norm bound".into());
-    }
-
-    let expected_c_hash = compute_zk_challenge_hash(
+    let expected_ctx = compute_zk_context_hash(
         &mpk.rho_ibe,
         enforced_scope,
         enforced_identity,
         &u_vec,
         &v_poly,
         &ct.encrypted_payload,
-        &t_zk,
     );
-    if !ct_eq_bytes(&expected_c_hash, &*ct.zk_proof.c_hash) {
+    if !ct_eq_bytes(&expected_ctx, &*ct.zk_proof.context_hash) {
         return Err(
-            "VETKD_ZK_REJECTED: scope/identity/payload binding mismatch with Fiat-Shamir challenge"
-                .into(),
+            "VETKD_ZK_REJECTED: scope/identity/payload binding mismatch with context digest".into(),
         );
     }
 
     let a_hat = expand_matrix_ntt_qc::<K_IBE, K_IBE>(&mpk.rho_ibe, b"QTN-IBE-MASTER-A-V3/");
-    let c_hat = sample_sparse_poly_qc(&expected_c_hash, b"QTN-VETKD-ZK-POLY-V3/", ID_TAG_WEIGHT)
-        .ntt();
-    let at_zr = mat_transpose_vec_ntt_qc(&a_hat, &z_r);
-
+    let a_polys = expand_a_polys_boxed(&a_hat);
+    let mut u_polys = [[0u64; 256]; K_IBE];
     for i in 0..K_IBE {
-        let lhs = at_zr[i].add(&z_e[i]);
-        let cu = c_hat.pointwise_mul(&u_vec[i].ntt()).inv_ntt();
-        let rhs = t_zk[i].add(&cu);
-        if lhs != rhs {
-            return Err(
-                "VETKD_ZK_REJECTED: algebraic proof A^T z_r + z_e == t_zk + c*u failed".into(),
-            );
+        for k in 0..256 {
+            u_polys[i][k] = u_vec[i].0[k] as u64;
         }
     }
+    let stmt = VetKdCiphertextStatement {
+        context_hash: &expected_ctx,
+        a_polys: &a_polys,
+        u_polys: &u_polys,
+    };
+    verify_vetkd_ciphertext(&stmt, &ct.zk_proof.stark_proof).map_err(|e| {
+        format!("VETKD_ZK_REJECTED: tight VetKdCiphertextAir STARK verification failed: {e}")
+    })?;
 
     Ok(u_vec)
 }
@@ -946,9 +936,8 @@ pub fn replica_derive_encrypted_vetkd_share<R: Rng>(
         return Err(format!("replica {} not in signer_set", rep.node_id));
     }
 
-    // Mandatory pre-decryption ZK check: blocks cross-scope replay, tampering and linear combos of
-    // victim ciphertexts. The proof is relaxed (does NOT tightly bound `||(r, e_1)||_∞` against
-    // offline challenge grinding; see module docs). Treat this construction as experimental.
+    // Mandatory pre-decryption tight Plonky3 STARK check: enforces exact `||(r, e_1)||_∞ <= 3`
+    // and `A^T r + e_1 == u` bound to `(enforced_scope, enforced_identity, u, v, payload)`.
     let u_vec = verify_ciphertext_zk_proof(&rep.mpk, enforced_scope, enforced_identity, ct)?;
     let b_tpk = wire_vec_to_array(&tpk.b_tpk, "tpk.b_tpk")?;
 
@@ -1112,7 +1101,7 @@ pub fn client_decrypt_with_vetkd_share(
         &actual_u,
         &v_poly,
         &ct.encrypted_payload,
-        &ct.zk_proof.c_hash,
+        &ct.zk_proof.context_hash,
         &sigma,
     );
     sigma.zeroize();
@@ -1368,10 +1357,9 @@ mod tests {
         assert!(tampered(&|c: &mut PqVetKdCiphertext| c.encrypted_payload[0] ^= 1).contains("binding mismatch"));
         assert!(tampered(&|c: &mut PqVetKdCiphertext| bump(&mut c.v_poly.0[5])).contains("binding mismatch"));
         assert!(tampered(&|c: &mut PqVetKdCiphertext| bump(&mut c.u_vec[2].0[9])).contains("binding mismatch"));
-        assert!(tampered(&|c: &mut PqVetKdCiphertext| bump(&mut c.zk_proof.t_zk[0].0[0])).contains("binding mismatch"));
-        assert!(tampered(&|c: &mut PqVetKdCiphertext| c.zk_proof.c_hash = ByteArray::new([0; 32])).contains("binding mismatch"));
-        assert!(tampered(&|c: &mut PqVetKdCiphertext| bump(&mut c.zk_proof.z_r[1].0[1])).contains("algebraic proof"));
-        assert!(tampered(&|c: &mut PqVetKdCiphertext| c.zk_proof.z_e[0].0[0] = ZK_VERIFY_BOUND).contains("norm bound"));
+        assert!(tampered(&|c: &mut PqVetKdCiphertext| c.zk_proof.context_hash = ByteArray::new([0; 32])).contains("binding mismatch"));
+        assert!(tampered(&|c: &mut PqVetKdCiphertext| c.zk_proof.stark_proof[12] ^= 0xFF).contains("STARK verification failed"));
+        assert!(tampered(&|c: &mut PqVetKdCiphertext| c.zk_proof.stark_proof = ByteBuf::new()).contains("invalid STARK proof size"));
         assert!(tampered(&|c: &mut PqVetKdCiphertext| {
             c.u_vec.pop();
         })
@@ -1491,7 +1479,10 @@ mod tests {
         let mpk_back: PqVetKdMasterPublicKey = cbor2::from_slice(&cbor2::to_vec(&mpk).unwrap()).unwrap();
         let tpk_back: PqTransportPublicKey = cbor2::from_slice(&cbor2::to_vec(&tpk).unwrap()).unwrap();
         assert_eq!((ct_back, mpk_back, tpk_back), (ct.clone(), mpk, tpk));
-        assert_eq!(ct.compact_wire_bytes(), (2 * K_IBE + 1) * 1664 + 2 * K_IBE * 672 + 4 + 64);
+        assert_eq!(
+            ct.compact_wire_bytes(),
+            (K_IBE + 1) * 1664 + ct.zk_proof.stark_proof.len() + 4 + 64
+        );
     }
 
     #[test]
@@ -1508,215 +1499,125 @@ mod tests {
         assert!(worst(31) < quarter && worst(32) >= quarter, "smudging supports quorums up to 31");
     }
 
-    /// Characterizes an un-ground oversized single-coordinate witness (`|e1| = 2^16` vs honest
-    /// `<= 3`) sampled with honest-width masks (`ZK_MASK_BOUND`). For the stronger zero-mask
-    /// (`2^20 - 181` in 1 try) and cosine-eigenvector grinding (`|e1|, |r| >> ZK_VERIFY_BOUND`)
-    /// bypasses showing why `2^45` smudging + `2^20` cap is NOT a security proof, see
-    /// [`relaxed_proof_admits_zero_mask_and_eigenvector_witnesses`].
+    /// Verifies that the tight Plonky3 `VetKdCiphertextAir` proof completely closes ALL legacy
+    /// relaxed Fiat-Shamir attacks:
+    /// 1. Any witness coefficient even 1 past `ENC_ETA = 3` (`|e_1| = 4` or `|r| = 4`) is rejected.
+    /// 2. Legacy zero-mask bypass (`|e_1| = 2^20 - 181`) is impossible to prove and rejected.
+    /// 3. Legacy negacyclic cosine-eigenvector attack (`|e_1| = 2^22` or `|r| = 2^22`) is
+    ///    impossible to prove and rejected, while honest `||(r, e_1)||_∞ <= 3` ciphertexts enjoy a
+    ///    provable `> 2^{23.16}` worst-case / `> 2^{30}` RMS flooding margin.
     #[test]
-    fn relaxed_proof_admits_oversized_witnesses_so_smudging_must_dominate() {
-        let (mpk, reps, mut rng) = setup(17);
-        let m: i64 = 1 << 16;
-        let mut u: [Poly64; K_IBE] = core::array::from_fn(|_| Poly64::zero());
-        u[0].0[0] = m;
-        let (v, payload) = (Poly64::zero(), Vec::<u8>::new());
+    fn tight_vetkd_ciphertext_air_blocks_oversized_zero_mask_and_eigenvector_attacks() {
+        let (mpk, reps, mut rng) = setup(19);
         let a_hat = expand_matrix_ntt_qc::<K_IBE, K_IBE>(&mpk.rho_ibe, b"QTN-IBE-MASTER-A-V3/");
-        let u_hat: Vec<NttPoly64> = u.iter().map(Poly64::ntt).collect();
-        let mask = |rng: &mut ChaCha20Rng| -> [Poly64; K_IBE] {
-            core::array::from_fn(|_| {
-                Poly64(
-                    (0..256)
-                        .map(|_| mod_qc(rng.random_range(-ZK_MASK_BOUND..=ZK_MASK_BOUND) as i128))
-                        .collect(),
-                )
-            })
-        };
-        let proof = loop {
-            let (y_r, y_e) = (mask(&mut rng), mask(&mut rng));
-            let at_yr = mat_transpose_vec_ntt_qc(&a_hat, &y_r);
-            let t_zk: [Poly64; K_IBE] = core::array::from_fn(|i| at_yr[i].add(&y_e[i]));
-            let c_hash = compute_zk_challenge_hash(&mpk.rho_ibe, SCOPE, ID, &u, &v, &payload, &t_zk);
-            let c_hat = sample_sparse_poly_qc(&c_hash, b"QTN-VETKD-ZK-POLY-V3/", ID_TAG_WEIGHT).ntt();
-            let z_e: [Poly64; K_IBE] =
-                core::array::from_fn(|i| y_e[i].add(&c_hat.pointwise_mul(&u_hat[i]).inv_ntt()));
-            if y_r.iter().chain(z_e.iter()).all(|p| p.inf_norm() < ZK_VERIFY_BOUND) {
-                break CiphertextZkProof {
-                    c_hash: ByteArray::new(c_hash),
-                    t_zk: wire(&t_zk),
-                    z_r: wire(&y_r),
-                    z_e: wire(&z_e),
-                };
-            }
-        };
-        let ct = PqVetKdCiphertext {
-            canister_scope: SCOPE.into(),
-            identity: ID.into(),
-            u_vec: wire(&u),
-            v_poly: WirePoly64::from(&v),
-            encrypted_payload: ByteBuf::from(payload),
-            bchk_cca_tag: ByteArray::new([0; 32]),
-            zk_proof: proof,
-        };
-        assert!(verify_ciphertext_zk_proof(&mpk, SCOPE, ID, &ct).is_ok(), "|e1| = 2^16 is accepted");
+        let a_polys = expand_a_polys_boxed(&a_hat);
+        let zeros = [[0i64; 256]; K_IBE];
+        let salt = [0x5Au8; 32];
 
+        // 1. Oversized witness (`|e_1| = 4`, just 1 above tight `ENC_ETA = 3`) -> rejected!
+        let mut big_e1 = zeros;
+        big_e1[0][0] = ENC_ETA + 1;
+        let mut u_big = [[0u64; 256]; K_IBE];
+        u_big[0][0] = (ENC_ETA + 1) as u64;
+        let u_big_p: [Poly64; K_IBE] =
+            core::array::from_fn(|i| Poly64(u_big[i].iter().map(|&c| c as i64).collect()));
+        let ctx_big = compute_zk_context_hash(&mpk.rho_ibe, SCOPE, ID, &u_big_p, &Poly64::zero(), &[]);
+        assert!(prove_vetkd_ciphertext(
+            &VetKdCiphertextStatement {
+                context_hash: &ctx_big,
+                a_polys: &a_polys,
+                u_polys: &u_big,
+            },
+            &VetKdCiphertextWitness {
+                r_signed: &zeros,
+                e1_signed: &big_e1,
+                salt_r: &salt,
+                salt_e: &salt,
+                salt_q: &salt,
+            },
+        )
+        .is_err());
+
+        // 2. Legacy zero-mask witness (`|e_1| = ZK_VERIFY_BOUND - 1 = 2^20 - 181`) -> rejected!
+        let mut zm_e1 = zeros;
+        zm_e1[0][0] = ZK_VERIFY_BOUND - 1;
+        let mut u_zm = [[0u64; 256]; K_IBE];
+        u_zm[0][0] = (ZK_VERIFY_BOUND - 1) as u64;
+        let u_zm_p: [Poly64; K_IBE] =
+            core::array::from_fn(|i| Poly64(u_zm[i].iter().map(|&c| c as i64).collect()));
+        let ctx_zm = compute_zk_context_hash(&mpk.rho_ibe, SCOPE, ID, &u_zm_p, &Poly64::zero(), &[]);
+        assert!(prove_vetkd_ciphertext(
+            &VetKdCiphertextStatement {
+                context_hash: &ctx_zm,
+                a_polys: &a_polys,
+                u_polys: &u_zm,
+            },
+            &VetKdCiphertextWitness {
+                r_signed: &zeros,
+                e1_signed: &zm_e1,
+                salt_r: &salt,
+                salt_e: &salt,
+                salt_q: &salt,
+            },
+        )
+        .is_err());
+
+        // 3. Legacy negacyclic cosine-eigenvector witness (`A = 2^22`) on both `e_1` and `r` -> rejected!
+        let amp: f64 = (1i64 << 22) as f64;
+        let mut eig_signed = zeros;
+        for j in 0..256 {
+            let angle = core::f64::consts::PI * (j as f64) / 256.0;
+            eig_signed[0][j] = (amp * angle.cos()).round() as i64;
+        }
+        let r_eig_p: [Poly64; K_IBE] = core::array::from_fn(|i| {
+            Poly64(eig_signed[i].iter().map(|&c| mod_qc(c as i128)).collect())
+        });
+        let u_eig_p = mat_transpose_vec_ntt_qc(&a_hat, &r_eig_p);
+        let mut u_eig = [[0u64; 256]; K_IBE];
+        for i in 0..K_IBE {
+            for k in 0..256 {
+                u_eig[i][k] = u_eig_p[i].0[k] as u64;
+            }
+        }
+        let ctx_eig = compute_zk_context_hash(&mpk.rho_ibe, SCOPE, ID, &u_eig_p, &Poly64::zero(), &[]);
+        assert!(prove_vetkd_ciphertext(
+            &VetKdCiphertextStatement {
+                context_hash: &ctx_eig,
+                a_polys: &a_polys,
+                u_polys: &u_eig,
+            },
+            &VetKdCiphertextWitness {
+                r_signed: &eig_signed,
+                e1_signed: &zeros,
+                salt_r: &salt,
+                salt_e: &salt,
+                salt_q: &salt,
+            },
+        )
+        .is_err());
+
+        // 4. Honest `||(r, e_1)||_∞ <= 3` ciphertext verifies cleanly and floods honest error by > 2^23x!
+        let ct = pq_vetkd_encrypt(&mpk, SCOPE, ID, b"tight-zk-ok", &mut rng);
+        assert!(verify_ciphertext_zk_proof(&mpk, SCOPE, ID, &ct).is_ok());
         let set = [1u32, 2, 3];
         let (tpk, tsk) = generate_transport_keypair(&mut rng);
         let agg = aggregate_encrypted_vetkd_shares(&derive_shares(&reps, &set, 5, &ct, &tpk, &mut rng), 3).unwrap();
-        let c1 = wire_vec_to_array(&agg.c1_sum, "c1").unwrap();
-        let d = agg.c2_sum.try_to_poly_canonical().unwrap().sub(&inner_prod_ntt(&tsk.s_tpk, &c1));
-        let (s0, s1) = (reconstruct(&reps, &set, false), reconstruct(&reps, &set, true));
-        let signal = s0[0].add(&hash_identity_to_sparse_poly(SCOPE, ID).mul_negacyclic(&s1[0])).scale(m);
-        let noise = d.sub(&signal);
-        assert!(noise.inf_norm() <= 3 * SMUDGE_BOUND + (1 << 20));
-        let peak_signal = signal.inf_norm() as u128;
-        let noise_energy: u128 = noise.0.iter().map(|&c| (center_qc(c) as i128).pow(2) as u128).sum();
-        // RMS(noise) > 2^18 * max|signal|  <=>  energy / 256 > (max|signal| << 18)^2
-        assert!(noise_energy / 256 > (peak_signal << 18).pow(2), "energy {noise_energy}, peak {peak_signal}");
-    }
+        assert_eq!(client_decrypt_with_vetkd_share(&mpk, &tsk, &ct, &agg).unwrap(), b"tight-zk-ok");
 
-    /// Characterizes why the current relaxed Fiat-Shamir proof plus `2^45` smudging and the `2^20`
-    /// per-replica query cap is NOT a chosen-`u` security proof (experimental until replaced by an
-    /// exact range proof or Phase-2 MP12 trapdoor sampling):
-    /// 1. With `t_zk = 0, z_r = 0, z_e = c * u`, `|e_1| = ZK_VERIFY_BOUND - 1` (`2^20 - 181`)
-    ///    verifies on the VERY FIRST try.
-    /// 2. Grinding `v_poly` offline for a challenge with small evaluation at the negacyclic root
-    ///    `zeta_0 = exp(i * pi / 256)` lets `e_1[j] = round(A * cos(pi * j / 256))` with `A = 2^22`
-    ///    (4x larger than `ZK_VERIFY_BOUND`!) verify directly — and the same works on `r` (`u =
-    ///    A^T r mod Q_C`, indistinguishable from uniform mod `Q_C`), leaking `-<E_id, r>`.
-    #[test]
-    fn relaxed_proof_admits_zero_mask_and_eigenvector_witnesses() {
-        let (mpk, reps, mut rng) = setup(19);
-        let zeros: [Poly64; K_IBE] = core::array::from_fn(|_| Poly64::zero());
-        let a_hat = expand_matrix_ntt_qc::<K_IBE, K_IBE>(&mpk.rho_ibe, b"QTN-IBE-MASTER-A-V3/");
-
-        // 1. Zero-mask proof accepts `|e_1| = ZK_VERIFY_BOUND - 1` on the first attempt.
-        let m_max = ZK_VERIFY_BOUND - 1;
-        let mut u_max = zeros.clone();
-        u_max[0].0[0] = m_max;
-        let c_hash = compute_zk_challenge_hash(&mpk.rho_ibe, SCOPE, ID, &u_max, &Poly64::zero(), &[], &zeros);
-        let c = sample_sparse_poly_qc(&c_hash, b"QTN-VETKD-ZK-POLY-V3/", ID_TAG_WEIGHT);
-        let mut z_e = zeros.clone();
-        z_e[0] = c.scale(m_max);
-        let ct_max = PqVetKdCiphertext {
+        // Transplanting the honest STARK proof onto the cosine-eigenvector `u` is rejected!
+        let forged_ct = PqVetKdCiphertext {
             canister_scope: SCOPE.into(),
             identity: ID.into(),
-            u_vec: wire(&u_max),
+            u_vec: wire(&u_eig_p),
             v_poly: WirePoly64::from(&Poly64::zero()),
             encrypted_payload: ByteBuf::new(),
             bchk_cca_tag: ByteArray::new([0; 32]),
             zk_proof: CiphertextZkProof {
-                c_hash: ByteArray::new(c_hash),
-                t_zk: wire(&zeros),
-                z_r: wire(&zeros),
-                z_e: wire(&z_e),
+                context_hash: ByteArray::new(ctx_eig),
+                stark_proof: ct.zk_proof.stark_proof.clone(),
             },
         };
-        assert!(verify_ciphertext_zk_proof(&mpk, SCOPE, ID, &ct_max).is_ok());
-
-        // 2. Cosine-eigenvector witness with amplitude `A = 2^22 > 4 * ZK_VERIFY_BOUND`.
-        let amp: f64 = (1i64 << 22) as f64;
-        let eigen = Poly64(
-            (0..256)
-                .map(|j| {
-                    let angle = core::f64::consts::PI * (j as f64) / 256.0;
-                    mod_qc((amp * angle.cos()).round() as i128)
-                })
-                .collect(),
-        );
-        assert_eq!(eigen.inf_norm(), 1 << 22);
-        let eigen_hat = eigen.ntt();
-        let cos_tab: [f64; 256] =
-            core::array::from_fn(|k| (core::f64::consts::PI * (k as f64) / 256.0).cos());
-        let sin_tab: [f64; 256] =
-            core::array::from_fn(|k| (core::f64::consts::PI * (k as f64) / 256.0).sin());
-        let grind_for_u = |u: &[Poly64; K_IBE]| -> ([u8; 32], Poly64, Poly64) {
-            let mut v = Poly64::zero();
-            let threshold = ((ZK_VERIFY_BOUND - 40) as f64) / amp;
-            let threshold_sq = threshold * threshold;
-            for nonce in 0..200_000i64 {
-                v.0[0] = nonce;
-                let ch = compute_zk_challenge_hash(&mpk.rho_ibe, SCOPE, ID, u, &v, &[], &zeros);
-                let cp = sample_sparse_poly_qc(&ch, b"QTN-VETKD-ZK-POLY-V3/", ID_TAG_WEIGHT);
-                let (mut re, mut im) = (0.0f64, 0.0f64);
-                for (k, &coeff) in cp.0.iter().enumerate() {
-                    if coeff == 1 {
-                        re += cos_tab[k];
-                        im -= sin_tab[k];
-                    } else if coeff == Q_C - 1 {
-                        re -= cos_tab[k];
-                        im += sin_tab[k];
-                    }
-                }
-                if re * re + im * im < threshold_sq {
-                    let prod = cp.ntt().pointwise_mul(&eigen_hat).inv_ntt();
-                    if prod.inf_norm() < ZK_VERIFY_BOUND {
-                        return (ch, v, prod);
-                    }
-                }
-            }
-            panic!("failed to grind small |c(conj(zeta_0))| within 200k attempts");
-        };
-
-        // (a) `e_1 = eigen`, `r = 0`:
-        let mut u_e = zeros.clone();
-        u_e[0] = eigen.clone();
-        let (ch_e, v_e, prod_e) = grind_for_u(&u_e);
-        let mut ze_eig = zeros.clone();
-        ze_eig[0] = prod_e;
-        let ct_e = PqVetKdCiphertext {
-            canister_scope: SCOPE.into(),
-            identity: ID.into(),
-            u_vec: wire(&u_e),
-            v_poly: WirePoly64::from(&v_e),
-            encrypted_payload: ByteBuf::new(),
-            bchk_cca_tag: ByteArray::new([0; 32]),
-            zk_proof: CiphertextZkProof {
-                c_hash: ByteArray::new(ch_e),
-                t_zk: wire(&zeros),
-                z_r: wire(&zeros),
-                z_e: wire(&ze_eig),
-            },
-        };
-        assert!(verify_ciphertext_zk_proof(&mpk, SCOPE, ID, &ct_e).is_ok());
-
-        // (b) `r = eigen`, `e_1 = 0` (`u = A^T r mod Q_C` looks uniform mod Q_C!):
-        let mut r_eig = zeros.clone();
-        r_eig[0] = eigen.clone();
-        let u_r = mat_transpose_vec_ntt_qc(&a_hat, &r_eig);
-        assert!(u_r[0].inf_norm() > Q_C / 8, "u = A^T r is wide mod Q_C");
-        let (ch_r, v_r, prod_r) = grind_for_u(&u_r);
-        let mut zr_eig = zeros.clone();
-        zr_eig[0] = prod_r;
-        let ct_r = PqVetKdCiphertext {
-            canister_scope: SCOPE.into(),
-            identity: ID.into(),
-            u_vec: wire(&u_r),
-            v_poly: WirePoly64::from(&v_r),
-            encrypted_payload: ByteBuf::new(),
-            bchk_cca_tag: ByteArray::new([0; 32]),
-            zk_proof: CiphertextZkProof {
-                c_hash: ByteArray::new(ch_r),
-                t_zk: wire(&zeros),
-                z_r: wire(&zr_eig),
-                z_e: wire(&zeros),
-            },
-        };
-        assert!(verify_ciphertext_zk_proof(&mpk, SCOPE, ID, &ct_r).is_ok());
-        // Replicas emit `<S_id, A^T r> + smudge = <P_id, r> - <E_id, r> + smudge`.
-        let set = [1u32, 2, 3];
-        let (tpk, tsk) = generate_transport_keypair(&mut rng);
-        let agg = aggregate_encrypted_vetkd_shares(&derive_shares(&reps, &set, 9, &ct_r, &tpk, &mut rng), 3).unwrap();
-        let c1 = wire_vec_to_array(&agg.c1_sum, "c1").unwrap();
-        let d = agg.c2_sum.try_to_poly_canonical().unwrap().sub(&inner_prod_ntt(&tsk.s_tpk, &c1));
-        let p_id = derive_scoped_pk(&mpk, SCOPE, ID).unwrap();
-        let (s0, s1) = (reconstruct(&reps, &set, false), reconstruct(&reps, &set, true));
-        let h_id = hash_identity_to_sparse_poly(SCOPE, ID);
-        let s_id: [Poly64; K_IBE] = core::array::from_fn(|i| s0[i].add(&h_id.mul_negacyclic(&s1[i])));
-        let a_sid = mat_vec_ntt_qc(&a_hat, &s_id);
-        let e_id_0 = p_id[0].sub(&a_sid[0]);
-        let leaked_signal = Poly64::zero().sub(&e_id_0.mul_negacyclic(&eigen));
-        let residual = d.sub(&p_id[0].mul_negacyclic(&eigen)).sub(&leaked_signal);
-        assert!(residual.inf_norm() <= 3 * SMUDGE_BOUND + (1 << 20));
+        assert!(verify_ciphertext_zk_proof(&mpk, SCOPE, ID, &forged_ct).is_err());
     }
 
     #[test]

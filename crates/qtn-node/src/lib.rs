@@ -1,12 +1,14 @@
 //! QuantumTrust Network (`qtn-node`) — Multi-Host BFT Consensus, PQ-Hybrid P2P, QMDB/MMR Storage,
-//! Process-Separated Daemons (`qtn-validator`, `qtn-signer`, `qtn-gateway`), and Deterministic
-//! Byzantine Chaos Simulator (`RFC-001` Milestone 3).
+//! Process-Separated Daemons (`qtn-validator`, `qtn-signer`, `qtn-gateway`), Profile P2 Offline
+//! MPC & Light-Client Finality Checkpoints, and Deterministic Byzantine Chaos Simulator
+//! (`RFC-001` M3 & M4).
 
 pub mod chaos_sim;
 pub mod consensus_node;
 pub mod gateway_edge;
 pub mod local_tbs;
 pub mod mldsa_scheme;
+pub mod mpc_offline;
 pub mod pq_transport;
 pub mod signer_vault;
 pub mod storage_engine;

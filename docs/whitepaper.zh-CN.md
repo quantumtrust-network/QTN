@@ -5,7 +5,7 @@
 **后量子门限公钥基础设施（Threshold PKI）与机密密钥派生主权公链**
 *Trust a quorum, not a key vault. — 信任交给门限，而非单点密钥库。*
 
-- **文档版本**：v1.0（对齐 `qtn v0.5.0` / `STORAGE_SCHEMA_VERSION = 9` 协议基线）
+- **文档版本**：v1.0（对齐 `qtn v0.5.0` / `STORAGE_SCHEMA_VERSION = 10` / RFC-001 M1–M4 协议基线）
 - **开源许可**：Apache-2.0（`github.com/quantumtrust-network/qtn`）
 - **官方域名与 DNS `CAA` 标识**：`quantumtrust.network`（`0 issue "quantumtrust.network"`）
 - **签发机构主题（Subject DN）**：`O=QuantumTrust Authority`（`CN=QuantumTrust Root G1` / `CN=QuantumTrust Issuing CA G1`）

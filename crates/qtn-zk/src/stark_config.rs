@@ -7,9 +7,9 @@ use p3_commit::ExtensionMmcs;
 use p3_dft::Radix2DitParallel;
 use p3_field::extension::BinomialExtensionField;
 use p3_field::Field;
-use p3_fri::{FriParameters, HidingFriPcs};
+use p3_fri::{FriParameters, HidingFriPcs, TwoAdicFriPcs};
 use p3_goldilocks::{default_goldilocks_poseidon2_12, Goldilocks, Poseidon2Goldilocks};
-use p3_merkle_tree::MerkleTreeHidingMmcs;
+use p3_merkle_tree::{MerkleTreeHidingMmcs, MerkleTreeMmcs};
 use p3_symmetric::{PaddingFreeSponge, TruncatedPermutation};
 use p3_uni_stark::StarkConfig;
 use rand::rngs::{StdRng, SysRng};
@@ -103,4 +103,46 @@ pub fn prover_stark_config() -> QtnStarkConfig {
 /// Builds a deterministic verifier STARK config (verification never consumes hiding RNGs).
 pub fn verifier_stark_config() -> QtnStarkConfig {
     build_config(StdRng::seed_from_u64(0), StdRng::seed_from_u64(0))
+}
+
+/// Non-hiding Merkle-tree MMCS for public-witness finality checkpoint STARKs (`FinalityAggregateAir`).
+pub type ValPublicMmcs = MerkleTreeMmcs<
+    <Val as Field>::Packing,
+    <Val as Field>::Packing,
+    FieldHash,
+    FieldCompress,
+    2,
+    4,
+>;
+pub type ChallengePublicMmcs = ExtensionMmcs<Val, Challenge, ValPublicMmcs>;
+pub type PublicFriPcs = TwoAdicFriPcs<Val, Dft, ValPublicMmcs, ChallengePublicMmcs>;
+/// Compact deterministic STARK configuration for public light-client finality proofs
+/// (`log_blowup = 5`, `num_queries = 22`, `pow_bits = 18` => `128`-bit conjectured PQ FRI soundness).
+pub type QtnPublicStarkConfig = StarkConfig<PublicFriPcs, Challenge, Challenger>;
+pub type QtnPublicStarkProof = p3_uni_stark::Proof<QtnPublicStarkConfig>;
+
+pub const PUBLIC_FRI_LOG_BLOWUP: usize = 5;
+pub const PUBLIC_FRI_NUM_QUERIES: usize = 22;
+pub const PUBLIC_FRI_QUERY_POW_BITS: usize = 18;
+
+/// Builds the deterministic compact STARK config used by [`crate::finality_air::FinalityAggregateAir`].
+pub fn public_stark_config() -> QtnPublicStarkConfig {
+    let perm = default_goldilocks_poseidon2_12();
+    let hash = FieldHash::new(perm.clone());
+    let compress = FieldCompress::new(perm.clone());
+    let val_mmcs = ValPublicMmcs::new(hash, compress, 0);
+    let challenge_mmcs = ChallengePublicMmcs::new(val_mmcs.clone());
+    let fri_params = FriParameters {
+        log_blowup: PUBLIC_FRI_LOG_BLOWUP,
+        log_final_poly_len: 3,
+        max_log_arity: 2,
+        num_queries: PUBLIC_FRI_NUM_QUERIES,
+        batch_proof_of_work_bits: 0,
+        commit_proof_of_work_bits: 0,
+        query_proof_of_work_bits: PUBLIC_FRI_QUERY_POW_BITS,
+        mmcs: challenge_mmcs,
+    };
+    let pcs = PublicFriPcs::new(Dft::default(), val_mmcs, fri_params);
+    let challenger = Challenger::new(perm);
+    QtnPublicStarkConfig::new(pcs, challenger)
 }

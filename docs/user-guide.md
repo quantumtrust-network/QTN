@@ -332,7 +332,7 @@ Every certificate issuance, revocation or `PQ-ICCSA` change increments `window_i
 
 ### 5.3 ZK-Bound `PQ-vetKD` Threshold Encryption (Experimental)
 
-Every ciphertext carries a Fiat-Shamir short-vector MLWE zero-knowledge proof (`CiphertextZkProof`) bound to `(rho_ibe, scope, identity, u, v, payload)`. Each of the 13 P2P replicas **checks the ZK proof independently** before releasing any partial decryption share; the gateway never holds derived shares, and the result is blinded end to end to the client's ephemeral transport public key (`tpk`). Note: the vetKD master key also comes from the in-process trusted dealer, and the proof is "relaxed", so each key is capped at `2^20` derivations; a formal security analysis is still pending.
+Every ciphertext carries a tight Plonky3 `VetKdCiphertextAir` zero-knowledge STARK proof (`CiphertextZkProof`, `128`-bit ZK FRI + `> 128.9`-bit 3-challenge Schwartz-Zippel) proving exact `||(r, e₁)||∞ <= 3` and `A^T r + e₁ ≡ u (mod X^256 + 1, Q_C)`, bound to `(rho_ibe, scope, identity, u, v, payload)`. Each of the 13 P2P replicas **checks the Plonky3 STARK independently** (`~9 ms`) before releasing any partial decryption share; the gateway never holds derived shares, and the result is blinded end to end to the client's ephemeral transport public key (`tpk`). Note: the single-host Devnet vetKD master key comes from the in-process devnet seed (while multi-host resharing runs via Plonky3 `ReshareDealAir`/`ReshareAccAir`), and reusable offline identity keys require a future MP12 trapdoor upgrade.
 
 ```bash
 # 1. Encrypt locally (fetches /pki/vetkd/mpk and builds the ZK proof; the scope is locked to sys:vetkd::acme-gateway)
@@ -348,7 +348,7 @@ Every ciphertext carries a Fiat-Shamir short-vector MLWE zero-knowledge proof (`
   --ct ./vault.ct.json
 ```
 
-> Compact wire sizes for reference: one ciphertext (with its ZK proof) is about `48.5 KB`; the aggregated blinded share is `18,304 B`.
+> Compact wire sizes for reference: one ciphertext (with its tight Plonky3 `VetKdCiphertextAir` proof) is about `250 KB`; the aggregated blinded share is `18,304 B`.
 
 ### 5.4 Light-Client Account Proofs
 
@@ -408,7 +408,7 @@ Global flag: `--url <URL>` (default `http://127.0.0.1:18880`). On Unix, key file
 ```text
 <data-dir>/
 ├── devnet_keys.cbor      # 0600, atomic; 32-byte genesis seed (every key comes from a domain-separated sub-seed) + genesis root/ICA certificates (NEVER for production!)
-├── state.cbor            # atomic (.tmp + fsync + rename) RFC 8949 canonical CBOR full snapshot (schema_version = 9)
+├── state.cbor            # atomic (.tmp + fsync + rename) RFC 8949 canonical CBOR full snapshot (schema_version = 10)
 └── wal/
     ├── replica-1.wal     # per-replica fsync'ed append-only tombstones (B:<bundle_id> / V:<vetkd_session>)
     ├── ...
@@ -445,5 +445,5 @@ The following are **not production grade** in `v0.5.0` and are planned for later
 3. **P2P transport encryption**: the TCP RPC has `ML-DSA-65` `COSE_Sign1` authentication and replay protection, but payloads are plaintext CBOR; mainnet needs mTLS / `X25519MLKEM768`.
 4. **HSMs & public root stores (Track A)**: PKCS#11 / KMIP FIPS 140-3 Level 3 HSMs, multi-perspective (multi-ASN) DNS / HTTP / **CAA** corroboration (one resolver today), **`TLS-ALPN-01`**, IETF PLANTS append-only dense Merkle trees and WebTrust / ETSI audits.
 5. **System ops & replay**: system ops are operator-authorized; full block bodies are kept for only 128 blocks in memory, with no archive or export format yet; there is no transaction to join the L2 signer tier yet.
-6. **Programmable `PQ-vetKD` & IBE trapdoors**: today an experimental ciphertext-bound KEM (relaxed proof, `2^20` derivation cap); later, custom access-control policies (Wasm/Move contracts) and second-phase MP12 trapdoor sampling (Amber/BCHK+, `ePrint 2026/021`).
+6. **Programmable `PQ-vetKD` & IBE trapdoors**: now backed by tight Plonky3 `VetKdCiphertextAir` (`||(r, e₁)||∞ <= 3`); later, custom access-control policies (Wasm/Move contracts) and second-phase MP12 trapdoor sampling (Amber/BCHK+, `ePrint 2026/021`).
 7. **Guardian recovery & browser WebAuthn**: `guardian_account` can be set, but the time-locked multisig recovery transaction and `clientDataJSON` verification are still missing; standalone Rust / TS / Python light-client SDKs are still to come.

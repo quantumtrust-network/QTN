@@ -18,8 +18,11 @@ use qtn_core::{
 use qtn_node::{
     gateway_edge::forward_http_once,
     mldsa_scheme::MlDsa65PrivateKey,
+    mpc_offline::ProfileP2CommitteeRuntime,
     signer_vault::{IsolatedSignerVault, SignerVaultData},
 };
+use rand::SeedableRng;
+use rand_chacha::ChaCha20Rng;
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -34,6 +37,7 @@ qtn-signer — QuantumTrust Network Isolated L2 Threshold & PQ-vetKD Signer
 USAGE:
   qtn-signer --init-vault --vault-dir <DIR> --node-id <U32> [--slot root|ica|vetkd] [--epoch <U64>]
   qtn-signer --inspect-vault --vault-dir <DIR>
+  qtn-signer --mpc-self-test
   qtn-signer --vault-dir <DIR> --validator-rpc <HOST:PORT> [--bind <IP:PORT>]
 
 OPTIONS:
@@ -41,6 +45,7 @@ OPTIONS:
   --passphrase-env <ENV>       Environment variable containing vault passphrase (default: QTN_SIGNER_PASSPHRASE)
   --init-vault                 Generate fresh isolated ML-DSA-65 + ML-KEM-768 keys in signer_vault.enc
   --inspect-vault              Decrypt vault and print public identity metadata (zero secrets), then exit
+  --mpc-self-test              Run an isolated 3-of-5 Profile P2 dealerless DKG + Nonce MPC + private rejection check
   --node-id <U32>              1-based replica NodeId for --init-vault (default: 1)
   --slot <root|ica|vetkd>      Threshold key slot for --init-vault (default: ica)
   --epoch <U64>                Initial committee epoch for --init-vault (default: 1)
@@ -77,6 +82,7 @@ fn main() {
     let mut passphrase_env = "QTN_SIGNER_PASSPHRASE".to_string();
     let mut init_vault = false;
     let mut inspect_vault = false;
+    let mut mpc_self_test = false;
     let mut node_id: u32 = 1;
     let mut key_slot = ThresholdKeySlot::Ica;
     let mut epoch: u64 = 1;
@@ -100,6 +106,10 @@ fn main() {
             }
             "--inspect-vault" => {
                 inspect_vault = true;
+                idx += 1;
+            }
+            "--mpc-self-test" => {
+                mpc_self_test = true;
                 idx += 1;
             }
             "--vault-dir" => {
@@ -181,6 +191,58 @@ fn main() {
         }
     }
 
+    if mpc_self_test {
+        let mut rng = ChaCha20Rng::seed_from_u64(0x5174_6E50);
+        let mut keys = BTreeMap::new();
+        for id in 1..=5u32 {
+            let mut seed = [0u8; 32];
+            seed[0..4].copy_from_slice(&id.to_be_bytes());
+            seed[4] = 0xA4;
+            keys.insert(id, MlDsa65PrivateKey::from_seed_bytes(seed));
+        }
+        let mut rt = ProfileP2CommitteeRuntime::bootstrap_dealerless(
+            "qtn-mpc-selftest",
+            "selftest-ica",
+            2,
+            3,
+            5,
+            keys,
+            &mut rng,
+        )
+        .unwrap_or_else(|e| {
+            eprintln!("error: Profile P2 dealerless DKG failed: {e}");
+            std::process::exit(1);
+        });
+        let (bundle, _) = rt.preprocess_offline_bundle(18, &mut rng).unwrap_or_else(|e| {
+            eprintln!("error: Profile P2 offline Nonce MPC failed: {e}");
+            std::process::exit(1);
+        });
+        let tbs = b"qtn-signer Profile P2 self-test TBS";
+        let (sig, report, _) = rt
+            .sign_private(&bundle, &[1, 3, 5], tbs, b"", &mut rng)
+            .unwrap_or_else(|e| {
+                eprintln!("error: Profile P2 private rejection signing failed: {e:?}");
+                std::process::exit(1);
+            });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "status": "ok",
+                "mpc_profile": "arXiv:2601.20917-P2",
+                "committee": "3-of-5",
+                "dealerless_dkg": true,
+                "dealerless_nonce_mpc": true,
+                "private_rejection_mpc": true,
+                "winning_slot": sig.winning_slot,
+                "rejected_slots_zeroized": report.rejected_slots_zeroized,
+                "opened_z_slots": report.opened_z_slots,
+                "fips204_release_gate_verified": true,
+            }))
+            .unwrap()
+        );
+        return;
+    }
+
     // Security invariant: refuse if the user pointed --vault-dir directly at a legacy devnet_keys.cbor.
     if vault_dir
         .file_name()
@@ -251,6 +313,10 @@ fn main() {
                 "wal_consumed_bundles": vault.consumed_bundle_count(),
                 "wal_consumed_vetkd_sessions": vault.consumed_vetkd_count(),
                 "blind_signing_allowed": false,
+                "mpc_profile": "arXiv:2601.20917-P2",
+                "dealerless_nonce_mpc": true,
+                "private_rejection_mpc": true,
+                "vetkd_ciphertext_air": "plonky3-tight-eta3",
             }))
             .unwrap()
         );
@@ -306,6 +372,10 @@ fn main() {
             "epoch": vault.data.epoch,
             "signer_account_id": acct.to_string(),
             "blind_signing_allowed": false,
+            "mpc_profile": "arXiv:2601.20917-P2",
+            "dealerless_nonce_mpc": true,
+            "private_rejection_mpc": true,
+            "vetkd_ciphertext_air": "plonky3-tight-eta3",
             "wal_consumed_bundles": vault.consumed_bundle_count(),
             "wal_consumed_vetkd_sessions": vault.consumed_vetkd_count(),
             "validator_rpc": upstream_clean,

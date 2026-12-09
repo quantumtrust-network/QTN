@@ -332,7 +332,7 @@ curl -s http://127.0.0.1:18880/pki/root-crl.pem -o root-crl.pem
 
 ### 5.3 `PQ-vetKD` ZK 绑定门限机密加解密（实验性）
 
-每个密文附带 Fiat-Shamir 短向量 MLWE 零知识证明（`CiphertextZkProof`），绑定至 `(rho_ibe, scope, identity, u, v, payload)`；13 个 P2P 副本在释放任何部分解密份额前**各自独立校验 ZK 证明**，网关请求时不持有派生份额，解密结果用客户端临时传输公钥（`tpk`）端到端盲化。注意：vetKD 主密钥同样由进程内可信发牌方生成；该证明是“松弛”的，因此每把密钥最多允许 `2^20` 次派生，正式安全分析仍待完成。
+每个密文附带紧致 Plonky3 `VetKdCiphertextAir` 零知识 STARK 证明（`CiphertextZkProof`，`128`-bit ZK FRI + `> 128.9`-bit 三重 Schwartz-Zippel），精确证明 `||(r, e₁)||∞ <= 3` 且 `A^T r + e₁ ≡ u (mod X^256 + 1, Q_C)`，绑定至 `(rho_ibe, scope, identity, u, v, payload)`；13 个 P2P 副本在释放任何部分解密份额前**各自独立验证 STARK 证明**（`~9 ms`），网关请求时不持有派生份额，解密结果用客户端临时传输公钥（`tpk`）端到端盲化。注：单机 Devnet 主密钥来自本地 devnet 种子（多机委员会轮换由 Plonky3 `ReshareDealAir`/`ReshareAccAir` 驱动），可复用离线身份私钥需后续 MP12 陷门升级。
 
 ```bash
 # 1. 本地加密（自动拉取 /pki/vetkd/mpk 并生成 ZK 证明；作用域强制锁定 sys:vetkd::acme-gateway）
@@ -348,7 +348,7 @@ curl -s http://127.0.0.1:18880/pki/root-crl.pem -o root-crl.pem
   --ct ./vault.ct.json
 ```
 
-> 紧凑传输体积参考：单密文（含 ZK 证明）约 `48.5 KB`，聚合盲化份额 `18,304 B`。
+> 紧凑传输体积参考：单密文（含紧致 Plonky3 `VetKdCiphertextAir` 证明）约 `250 KB`，聚合盲化份额 `18,304 B`。
 
 ### 5.4 轻客户端账户证明
 
@@ -408,7 +408,7 @@ PK_DIGEST=$(curl -s http://127.0.0.1:18880/chain/status | python3 -c 'import jso
 ```text
 <data-dir>/
 ├── devnet_keys.cbor      # 权限 0600、原子写入；32B 创世种子（各密钥由域分离子种子派生）+ 创世根/ICA 证书（严禁用于生产！）
-├── state.cbor            # 原子写入（.tmp + fsync + rename）的 RFC 8949 规范 CBOR 全量快照（schema_version = 9）
+├── state.cbor            # 原子写入（.tmp + fsync + rename）的 RFC 8949 规范 CBOR 全量快照（schema_version = 10）
 └── wal/
     ├── replica-1.wal     # 每副本独立 fsync 追加墓碑日志（B:<bundle_id> / V:<vetkd_session>）
     ├── ...
@@ -445,5 +445,5 @@ PK_DIGEST=$(curl -s http://127.0.0.1:18880/chain/status | python3 -c 'import jso
 3. **P2P 传输层加密**：TCP RPC 已有 `ML-DSA-65` `COSE_Sign1` 鉴权与防重放，但载荷为明文 CBOR；主网需包裹 mTLS / `X25519MLKEM768`。
 4. **HSM 与公共根库（Track A）**：需集成 PKCS#11 / KMIP FIPS 140-3 Level 3 HSM、多视点（多 ASN）DNS / HTTP / **CAA** 交叉核验（当前为单一解析器）、**`TLS-ALPN-01`**、IETF PLANTS 追加型稠密默克尔树与 WebTrust / ETSI 审计。
 5. **系统操作与重放**：系统操作由运营方授权；完整区块体只在内存中保留 128 个，尚无归档与导出格式；尚无加入 L2 签名者层级的交易。
-6. **可编程 `PQ-vetKD` 与 IBE 陷门**：当前为实验性密文绑定 KEM（松弛证明、`2^20` 次派生上限）；后续升级至可自定义访问控制策略（Wasm/Move 合约）及第二阶段 MP12 陷门采样（Amber/BCHK+，`ePrint 2026/021`）。
+6. **可编程 `PQ-vetKD` 与 IBE 陷门**：现已升级为紧致 Plonky3 `VetKdCiphertextAir`（`||(r, e₁)||∞ <= 3`）；后续升级至可自定义访问控制策略（Wasm/Move 合约）及第二阶段 MP12 陷门采样（Amber/BCHK+，`ePrint 2026/021`）。
 7. **守护者恢复执行与浏览器 WebAuthn**：已支持设置 `guardian_account`，待补齐时间锁多签恢复执行交易与 `clientDataJSON` 校验；补齐 Rust / TS / Python 独立轻客户端 SDK。

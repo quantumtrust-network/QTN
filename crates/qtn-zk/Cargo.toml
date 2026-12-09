@@ -5,7 +5,7 @@ edition.workspace = true
 homepage.workspace = true
 repository.workspace = true
 license.workspace = true
-description = "QuantumTrust Network (qtn-zk): Plonky3 Goldilocks + Poseidon2 Zero-Knowledge STARK circuits (ReshareDealAir, ReshareAccAir, SignDisputeAir) and FIPS 203 ML-KEM-768 deterministic verifiable sub-share delivery"
+description = "QuantumTrust Network (qtn-zk): Plonky3 Goldilocks + Poseidon2 Zero-Knowledge STARK circuits (ReshareDealAir, ReshareAccAir, SignDisputeAir, VetKdCiphertextAir, FinalityAggregateAir) and FIPS 203 ML-KEM-768 deterministic verifiable sub-share delivery"
 
 [dependencies]
 fips203.workspace = true

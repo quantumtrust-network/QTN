@@ -14,13 +14,22 @@
 //!   on-demand `SignDisputeAir`.
 
 pub mod field_ext;
+pub mod finality_air;
 pub mod kem_delivery;
 pub mod mldsa_air;
 pub mod poseidon;
 pub mod reshare;
 pub mod stark_config;
 pub mod vetkd_air;
+pub mod vetkd_ct_air;
 
+pub use finality_air::{
+    build_validator_merkle_tree, compute_finality_checkpoint_digest, derive_wots_digits,
+    find_target_sum_salt, prove_finality_aggregate, verify_finality_aggregate,
+    wots_keygen_from_seed, wots_sign_checkpoint, FinalityAggregateAir, FinalityCheckpointStatement,
+    WotsCheckpointPublicKey, WotsCheckpointSecretKey, WotsCheckpointSignature, WOTS_CHAINS,
+    WOTS_TARGET_SUM,
+};
 pub use kem_delivery::{
     decrypt_and_verify_subshare, encrypt_subshare_deterministic, expected_ciphertext_len,
     ml_kem_768_keygen, ml_kem_768_keygen_from_seed, replay_subshare_complaint,
@@ -34,6 +43,10 @@ pub use reshare::{
     prove_reshare_accumulate, prove_reshare_deal, prove_sign_dispute, verify_reshare_accumulate,
     verify_reshare_deal, verify_sign_dispute, ReshareAccStatement, ReshareAccWitness,
     ReshareDealStatement, ReshareDealWitness, SignDisputeStatement, SignDisputeWitness,
+};
+pub use vetkd_ct_air::{
+    prove_vetkd_ciphertext, verify_vetkd_ciphertext, VetKdCiphertextAir, VetKdCiphertextStatement,
+    VetKdCiphertextWitness, VETKD_CT_COEFFS, VETKD_CT_ENC_ETA, VETKD_CT_K,
 };
 
 #[cfg(test)]
@@ -364,5 +377,201 @@ mod tests {
         };
         assert!(prove_sign_dispute(&bad_stmt, &wit).is_err());
         assert!(verify_sign_dispute(&bad_stmt, &proof).is_err());
+    }
+
+    #[test]
+    fn vetkd_ciphertext_air_enforces_tight_range_and_exact_mlwe_relation() {
+        let mut fs = FsChallengeStream::from_seed([0xA5u8; 32]);
+        let mut a_polys = Box::new([[[0u64; 256]; VETKD_CT_K]; VETKD_CT_K]);
+        for i in 0..VETKD_CT_K {
+            for j in 0..VETKD_CT_K {
+                for k in 0..256 {
+                    a_polys[i][j][k] = fs.sample_mod(Q_VETKD);
+                }
+            }
+        }
+        let mut r_signed = [[0i64; 256]; VETKD_CT_K];
+        let mut e1_signed = [[0i64; 256]; VETKD_CT_K];
+        for i in 0..VETKD_CT_K {
+            for k in 0..256 {
+                r_signed[i][k] = (fs.sample_mod(7) as i64) - VETKD_CT_ENC_ETA;
+                e1_signed[i][k] = (fs.sample_mod(7) as i64) - VETKD_CT_ENC_ETA;
+            }
+        }
+
+        // Compute exact `u = A^T r + e_1 (mod X^256 + 1, Q_C)`.
+        let qc = Q_VETKD as i128;
+        let mut u_polys = [[0u64; 256]; VETKD_CT_K];
+        for j in 0..VETKD_CT_K {
+            let mut acc = [0i128; 256];
+            for i in 0..VETKD_CT_K {
+                for m in 0..256 {
+                    let am = a_polys[i][j][m] as i128;
+                    for k in 0..256 {
+                        let p = am * (r_signed[i][k] as i128);
+                        if m + k < 256 {
+                            acc[m + k] += p;
+                        } else {
+                            acc[m + k - 256] -= p;
+                        }
+                    }
+                }
+            }
+            for k in 0..256 {
+                let v = ((acc[k] + e1_signed[j][k] as i128) % qc + qc) % qc;
+                u_polys[j][k] = v as u64;
+            }
+        }
+
+        let context_hash = [0x42u8; 32];
+        let salt_r = [0x11u8; 32];
+        let salt_e = [0x22u8; 32];
+        let salt_q = [0x33u8; 32];
+        let stmt = VetKdCiphertextStatement {
+            context_hash: &context_hash,
+            a_polys: &a_polys,
+            u_polys: &u_polys,
+        };
+        let wit = VetKdCiphertextWitness {
+            r_signed: &r_signed,
+            e1_signed: &e1_signed,
+            salt_r: &salt_r,
+            salt_e: &salt_e,
+            salt_q: &salt_q,
+        };
+
+        let t0 = Instant::now();
+        let proof = prove_vetkd_ciphertext(&stmt, &wit).unwrap();
+        let prove_ms = t0.elapsed().as_millis();
+        let t1 = Instant::now();
+        verify_vetkd_ciphertext(&stmt, &proof).unwrap();
+        let verify_ms = t1.elapsed().as_millis();
+        eprintln!(
+            "VetKdCiphertextAir (tight ||(r,e1)||_inf <= 3): proof={} B, prove={} ms, verify={} ms",
+            proof.len(),
+            prove_ms,
+            verify_ms
+        );
+
+        // Attack 1: Context swap (cross-scope / cross-identity replay) -> rejected!
+        let mut wrong_ctx = context_hash;
+        wrong_ctx[0] ^= 1;
+        let bad_ctx_stmt = VetKdCiphertextStatement {
+            context_hash: &wrong_ctx,
+            ..stmt
+        };
+        assert!(verify_vetkd_ciphertext(&bad_ctx_stmt, &proof).is_err());
+
+        // Attack 2: Tampered `u` (linear combination of victim ciphertexts) -> rejected!
+        let mut bad_u = u_polys;
+        bad_u[3][17] = (bad_u[3][17] + 1) % Q_VETKD;
+        let bad_u_stmt = VetKdCiphertextStatement {
+            u_polys: &bad_u,
+            ..stmt
+        };
+        assert!(verify_vetkd_ciphertext(&bad_u_stmt, &proof).is_err());
+        assert!(prove_vetkd_ciphertext(&bad_u_stmt, &wit).is_err());
+
+        // Attack 3: Oversized witness (`|e_1| = 4`, even 1 past tight bound `3`) -> rejected!
+        let mut big_e1 = e1_signed;
+        big_e1[0][0] = 4;
+        let mut big_u = u_polys;
+        big_u[0][0] = (big_u[0][0] + (4 - e1_signed[0][0]).rem_euclid(Q_VETKD as i64) as u64) % Q_VETKD;
+        let big_stmt = VetKdCiphertextStatement {
+            u_polys: &big_u,
+            ..stmt
+        };
+        let big_wit = VetKdCiphertextWitness {
+            e1_signed: &big_e1,
+            ..wit
+        };
+        assert!(prove_vetkd_ciphertext(&big_stmt, &big_wit).is_err());
+    }
+
+    #[test]
+    fn finality_aggregate_air_compresses_43_of_64_quorum_and_rejects_forgeries() {
+        let num_validators = 64usize;
+        let quorum = 43u32;
+        let ckpt_slot = 7u64;
+
+        let mut sks = Vec::with_capacity(num_validators);
+        let mut pks = Vec::with_capacity(num_validators);
+        for vid in 0..(num_validators as u32) {
+            let mut seed = [0u8; 32];
+            seed[0..4].copy_from_slice(&vid.to_be_bytes());
+            seed[4] = 0x99;
+            let (sk, pk) = wots_keygen_from_seed(&seed, vid, ckpt_slot);
+            sks.push(sk);
+            pks.push(pk);
+        }
+
+        let (val_root, tree_depth, _) = build_validator_merkle_tree(&pks).unwrap();
+        assert_eq!(tree_depth, 6);
+        let ckpt_digest = compute_finality_checkpoint_digest(
+            "qtn-testnet-1",
+            1,
+            1024,
+            1025,
+            &[0xABu8; 32],
+            &val_root,
+        );
+        let (salt, _) = find_target_sum_salt(&ckpt_digest, &val_root);
+
+        // Pick a non-contiguous 43-of-64 quorum (testing strict gap encoding > 1).
+        let signer_ids: Vec<usize> = (0..64).filter(|i| i % 3 != 1).take(43).collect();
+        assert_eq!(signer_ids.len(), 43);
+        let sigs: Vec<WotsCheckpointSignature> = signer_ids
+            .iter()
+            .map(|&vid| wots_sign_checkpoint(&sks[vid], &ckpt_digest, &val_root, salt).unwrap())
+            .collect();
+
+        let stmt = FinalityCheckpointStatement {
+            validator_set_root: val_root,
+            checkpoint_digest: ckpt_digest,
+            checkpoint_slot: ckpt_slot,
+            quorum_threshold: quorum,
+            tree_depth,
+        };
+
+        let t0 = Instant::now();
+        let proof = prove_finality_aggregate(&stmt, &pks, &sigs, salt).unwrap();
+        let prove_ms = t0.elapsed().as_millis();
+        let t1 = Instant::now();
+        verify_finality_aggregate(&stmt, &proof).unwrap();
+        let verify_ms = t1.elapsed().as_millis();
+        let raw_mldsa_43_bytes = 43 * 3_309;
+        eprintln!(
+            "FinalityAggregateAir (43-of-64 WOTS-C): proof={} B (vs {} B raw 43xML-DSA-65), prove={} ms, verify={} ms",
+            proof.len(),
+            raw_mldsa_43_bytes,
+            prove_ms,
+            verify_ms
+        );
+        assert!(
+            proof.len() < raw_mldsa_43_bytes,
+            "aggregated finality STARK ({} B) must compress below 43 raw ML-DSA-65 sigs ({} B)",
+            proof.len(),
+            raw_mldsa_43_bytes
+        );
+
+        // Attack 1: Different checkpoint digest (wrong block state root) -> rejected!
+        let mut wrong_stmt = stmt.clone();
+        wrong_stmt.checkpoint_digest[0] ^= 1;
+        assert!(verify_finality_aggregate(&wrong_stmt, &proof).is_err());
+
+        // Attack 2: Wrong validator_set_root -> rejected!
+        let mut wrong_root = stmt.clone();
+        wrong_root.validator_set_root[0] ^= 1;
+        assert!(verify_finality_aggregate(&wrong_root, &proof).is_err());
+
+        // Attack 3: Duplicate validator signature -> rejected!
+        let mut dup_sigs = sigs.clone();
+        dup_sigs[1] = dup_sigs[0].clone();
+        assert!(prove_finality_aggregate(&stmt, &pks, &dup_sigs, salt).is_err());
+
+        // Attack 4: Forged WOTS chain element -> rejected!
+        let mut forged_sigs = sigs;
+        forged_sigs[0].chain_elements[0][0] ^= 1;
+        assert!(prove_finality_aggregate(&stmt, &pks, &forged_sigs, salt).is_err());
     }
 }

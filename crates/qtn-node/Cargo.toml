@@ -21,6 +21,7 @@ path = "src/bin/qtn-gateway.rs"
 
 [dependencies]
 qtn-core.workspace = true
+qtn-mpc.workspace = true
 qtn-zk.workspace = true
 bytes.workspace = true
 cbor2.workspace = true

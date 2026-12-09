@@ -2,7 +2,7 @@
 
 > This codebase is yours: what it's for and how it's built are your call, and you'll keep building on it.
 >
-> **Status**: Devnet prototype (`v0.5.0`, `STORAGE_SCHEMA_VERSION = 9`; RFC-001 M1–M3 landed, M4 pending). Keep prototype caveats honest in docs and code comments — never claim production HSM custody, public multi-host testnet readiness, or interactive malicious-secure Profile P2 MPC DKG until M4 and external audits are completed.
+> **Status**: Multi-host testnet-ready prototype (`v0.5.0`, `STORAGE_SCHEMA_VERSION = 10`; **RFC-001 M1–M4 landed**). Keep security caveats honest in docs and code comments — never claim production FIPS 140-3 Level 3 HSM custody, CCADB/WebTrust audit completion, or external third-party cryptographic audit sign-off until mainnet audits are completed.
 
 ---
 
@@ -13,7 +13,7 @@ qtn/
 ├── Cargo.toml                 # Cargo virtual workspace (resolver = "2"), shared version & deps
 ├── Cargo.lock                 # Unified Rust lockfile (keep committed)
 ├── crates/
-│   ├── qtn-zk/                # Plonky3 0.8.0 ZK-STARKs (ReshareDealAir/AccAir/SignDisputeAir) & FIPS 203 ML-KEM-768 delivery
+│   ├── qtn-zk/                # Plonky3 0.8.0 STARKs (ReshareDealAir/AccAir/SignDisputeAir/VetKdCiphertextAir/FinalityAggregateAir) & FIPS 203 ML-KEM-768 delivery
 │   ├── qtn-core/              # Core protocol lib + unified node daemon binary (`qtn-core`)
 │   │   └── src/
 │   │       ├── account_id.rs  # 16B unified Base64URL AccountId, derivation, vanity miner
@@ -26,15 +26,23 @@ qtn/
 │   │       ├── merkle.rs / light_client.rs # Account Merkle tree & light-client account proofs
 │   │       ├── identity.rs    # Identity URI registry (DNS / account-scoped / opaque ownership rules)
 │   │       ├── stable_codec.rs# Compact integer-keyed CBOR *Repr codecs (RFC 8949)
-│   │       ├── storage.rs     # Atomic state.cbor + 0600 devnet_keys.cbor persistence
+│   │       ├── storage.rs     # Atomic state.cbor + 0600 devnet_keys.cbor persistence (schema v10)
 │   │       ├── acme_server.rs # 39-route HTTP gateway (ACME v2, PKI/MTC/CRLs, Chain RPC, account proofs, /metrics)
 │   │       ├── p2p_node.rs    # 13-node CBOR + COSE_Sign1 TCP daemons, WAL tombstones, DNS-01
 │   │       ├── dkg.rs / stash.rs / signer.rs / ring.rs / shamir.rs
 │   │       ├── fast_plane.rs  # 43-of-64 52-bit NTT lattice BFT finality & PQ-ICCSA
-│   │       ├── pq_vetkd.rs    # 9-of-13 ZK-bound threshold MLWE-KEM
+│   │       ├── pq_vetkd.rs    # 9-of-13 tight Plonky3 VetKdCiphertextAir ZK-bound threshold MLWE-KEM
 │   │       ├── smt_ct.rs / mtc_cqrp.rs / x509.rs / csr.rs / pki_chain.rs / time_util.rs
-│   │       ├── lib.rs         # Public module exports & integration test suite (149 workspace tests: 129 qtn-core + 10 qtn-node + 10 qtn-zk)
+│   │       ├── lib.rs         # Public module exports & integration test suite (159 workspace tests: 128 qtn-core + 7 qtn-mpc + 12 qtn-node + 12 qtn-zk)
 │   │       └── main.rs        # Simulation exporter & `--serve` node entrypoint
+│   ├── qtn-mpc/               # Pure-Rust arXiv:2601.20917 Profile P2 zero-hardware-trust MPC (dealerless DKG, Shamir+edaBits offline Nonce MPC, private MPC rejection)
+│   │   └── src/
+│   │       ├── gf256.rs       # Constant-time 8-lane SWAR GF(2^8) field, Shamir sharing, & RS degree-d/2d syndrome checks
+│   │       ├── shamir_mpc.rs  # Damgård-Nielsen / 2PC Beaver triples, dealerless daBits/edaBits, Kogge-Stone/CSA & binary HighBits
+│   │       ├── dkg.rs         # Dealerless mod-9 U[-4,4] DKG (`run_profile_p2_dkg`) + Poseidon2 epoch commitments
+│   │       ├── offline.rs     # `ProfileP2NoncePreprocessor` (impl `NoncePreprocessor`) mod 2γ₁ & oblivious HighBits(Ay)
+│   │       ├── online.rs      # `ProfileP2RejectionEvaluator` (impl `RejectionEvaluator`) & zero-gateway `mpc_sign_bundle_private`
+│   │       └── wire.rs        # Postcard `MpcOfflineWireMessage` framing for Commonware `CH_MPC_OFFLINE`
 │   ├── qtn-node/              # Commonware multi-host BFT stack (`qtn-validator`, `qtn-signer`, `qtn-gateway`) & 64+13 deterministic chaos sim
 │   │   └── src/
 │   │       ├── mldsa_scheme.rs# Attributable deterministic FIPS 204 ML-DSA-65 Simplex Scheme & equivocation bridge
@@ -43,6 +51,7 @@ qtn/
 │   │       ├── consensus_node.rs # Simplex Automaton/Relay/Reporter wired to QuantumTrustChain::execute_simplex_block
 │   │       ├── signer_vault.rs# Isolated 0600 encrypted signer_vault.enc + fsynced WAL tombstones + epoch erasure
 │   │       ├── local_tbs.rs   # Independent local X.509/CRL TBS reconstruction (no blind signing)
+│   │       ├── mpc_offline.rs # Signed `CH_MPC_OFFLINE` Profile P2 runtime & `FinalityAggregateAir` light-client checkpoints
 │   │       ├── validator_rpc.rs / gateway_edge.rs # Validator HTTP RPC & stateless untrusted gateway failover proxy
 │   │       ├── chaos_sim.rs   # Single-seed deterministic 64 L1 + 13 L2 Byzantine chaos simulation suite
 │   │       └── bin/{qtn-validator,qtn-signer,qtn-gateway}.rs
@@ -52,6 +61,7 @@ qtn/
 ├── apps/                      # First-party clients (mobile/PWA operator app, explorer, wallet)
 ├── scripts/
 │   ├── e2e_acme_client.py     # 16-stage live ACME v2 + Chain RPC + CLI + cold-restart E2E
+│   ├── verify_lattice_security.py # Reproducible Core-SVP MLWE + PQ-vetKD flooding + Plonky3 STARK security audit (+ `--emit-sage` for malb/lattice-estimator)
 │   └── verify_openssl.py      # External OpenSSL 4.1+ X.509v3 / AIA / CDP / CRL verifier
 └── docs/                      # Bilingual specs, AccountId design, API reference & user guides
 ```
@@ -74,6 +84,9 @@ cargo build --release --workspace --bins
 
 # 16-stage live E2E test (requires `cryptography>=50.0` with OpenSSL 4.1+)
 python3 -B scripts/e2e_acme_client.py
+
+# Reproducible post-quantum Core-SVP MLWE, PQ-vetKD flooding & Plonky3 STARK soundness audit
+python3 -B scripts/verify_lattice_security.py
 
 # External X.509v3 + CRL check (only after exporting certs_out/* via `./target/release/qtn-core`)
 python3 -B scripts/verify_openssl.py

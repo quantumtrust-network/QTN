@@ -29,7 +29,7 @@
 - **双轨并行信任根（今天即可用 + 面向浏览器合规）** — **Track B（主权原生根）** 无需等待浏览器排期，今天即可用于 AI Agent 跨网身份（`PQ-ICCSA`）、微服务 `mTLS`、加密工作台（`dMsg 端密`）与无托管机密密钥派生（`PQ-vetKD`）；**Track A（公共 WebPKI 根）** 从创世块起内置浏览器根库合规红线（`<= 100 天` 有效期、8 小时新鲜 `CAA`、动态 ARI）。
 - **可持续的使用燃料模型（`QTN` → `Gas`）** — 质押 `QTN` 为网络提供安全担保，用户（或通过 ACME EAB 代付法币账单的云服务商）销毁 `QTN` 铸造不可炒作的单跳 **`Gas`** 服务积分（每笔销毁 `75%` 永久通缩，`25%` 平滑奖励服务节点）。
 
-> **当前阶段声明 — Devnet 原型（`v0.5.0`，RFC-001 M1–M3 已落地）**：本仓库当前提供功能完整的**单机持久化 Devnet 原型**（`qtn-core` + `qtn-cli` + 39 个 HTTP 接口）以及基于 **Commonware 的多主机 BFT 协议栈**（`crates/qtn-node`：独立 `qtn-validator`、隔离 `qtn-signer`、无状态 `qtn-gateway` 及 64 L1 + 13 L2 确定性拜占庭混沌仿真器）。**请勿将 `v0.5.0` 直接用于生产环境或托管真实资金**——无发牌方 Profile P2 离线 Nonce MPC（RFC-001 M4）、多网络视角（Multi-ASN）域名核验、第三方密码学审计与认证 FIPS 140-3 Level 3 HSM 硬件集成已列为明确的公开测试网与主网上线前置门槛，详见 [RFC-001](docs/multi-node-architecture-rfc.zh-CN.md)、[白皮书 §10–11](docs/whitepaper.zh-CN.md) 与 [协议蓝图 §5](docs/blueprint.zh-CN.md)。
+> **当前阶段声明 — 多主机公开测试网候选版（`v0.5.0`，RFC-001 M1–M4 全量完工）**：本仓库现已完整交付单机持久化 Devnet 原型（`qtn-core` + `qtn-cli` + 39 个 HTTP 接口）、**Commonware 多主机 BFT 协议栈**（`crates/qtn-node`：独立 `qtn-validator`、隔离 `qtn-signer`、无状态 `qtn-gateway` 及 64 L1 + 13 L2 确定性拜占庭混沌仿真器）、**Plonky3 STARK 证明子系统**（`crates/qtn-zk`：`ReshareDealAir`、`ReshareAccAir`、`SignDisputeAir`、紧致 `VetKdCiphertextAir` 及 43-of-64 `FinalityAggregateAir`），以及**零硬件信任 Profile P2 纯 Rust MPC**（`crates/qtn-mpc`：无发牌方 DKG、Shamir + edaBits 离线 Nonce MPC 与私有 MPC 拒绝判定）。**在完成外部独立密码学审计前，请勿将 `v0.5.0` 直接用于主网或托管真实资金**——独立第三方密码学审计、多网络视角（Multi-ASN）域名核验与认证 FIPS 140-3 Level 3 HSM / CCADB 合规仍是明确的主网上线前置门槛，详见 [RFC-001](docs/multi-node-architecture-rfc.zh-CN.md)、[白皮书 §10–11](docs/whitepaper.zh-CN.md) 与 [协议蓝图 §5](docs/blueprint.zh-CN.md)。
 
 ---
 

@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/qtn-zk",
     "crates/qtn-core",
+    "crates/qtn-mpc",
     "crates/qtn-cli",
     "crates/qtn-node",
 ]
@@ -17,6 +18,7 @@ license = "Apache-2.0"
 [workspace.dependencies]
 qtn-zk = { path = "crates/qtn-zk", version = "0.5.0" }
 qtn-core = { path = "crates/qtn-core", version = "0.5.0" }
+qtn-mpc = { path = "crates/qtn-mpc", version = "0.5.0" }
 fips203 = "0.5"
 fips204 = "0.5"
 chacha20poly1305 = { version = "0.11", features = ["zeroize"] }

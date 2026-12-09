@@ -1205,15 +1205,8 @@ fn hash_vetkd_ct_and_tpk(h: &mut Sha3_256, ct: &PqVetKdCiphertext, tpk: &PqTrans
     }
     hash_bytes(h, &ct.encrypted_payload);
     sha3::Digest::update(h, *ct.bchk_cca_tag);
-    sha3::Digest::update(h, *ct.zk_proof.c_hash);
-    for vec_group in [&ct.zk_proof.t_zk, &ct.zk_proof.z_r, &ct.zk_proof.z_e] {
-        sha3::Digest::update(h, (vec_group.len() as u32).to_be_bytes());
-        for p in vec_group {
-            for &c in &p.0 {
-                sha3::Digest::update(h, c.to_le_bytes());
-            }
-        }
-    }
+    sha3::Digest::update(h, *ct.zk_proof.context_hash);
+    hash_bytes(h, &ct.zk_proof.stark_proof);
     sha3::Digest::update(h, *tpk.rho_tpk);
     sha3::Digest::update(h, (tpk.b_tpk.len() as u32).to_be_bytes());
     for p in &tpk.b_tpk {
