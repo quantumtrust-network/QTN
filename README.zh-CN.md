@@ -68,6 +68,7 @@ python3 -B scripts/e2e_acme_client.py          # 运行含冷重启恢复的 16 
 ```text
 qtn/
 ├── crates/
+│   ├── qtn-zk/         # Plonky3 Goldilocks+Poseidon2 零知识 STARK（可追责轮换与签名争议 AIR）与 ML-KEM-768 密文分发
 │   ├── qtn-core/       # PoS-BFT 账本内核、格密码门限组件与 39 路由 ACME v2 / RPC 节点
 │   └── qtn-cli/        # 零外部运行时依赖 CLI（密钥、Gas、质押、ICCSA、vetKD 与离线证明校验）
 ├── apps/web/           # https://quantumtrust.network 中英文零依赖静态官网

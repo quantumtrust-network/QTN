@@ -8,6 +8,7 @@ license.workspace = true
 description = "QuantumTrust Network (qtn-core) Devnet Prototype: Self-Sustaining PoS-BFT Post-Quantum PKI Public Blockchain, Dual-Root CQRP MTC, Threshold ML-DSA-65 CA, ZK-Bound PQ-vetKD, ACME v2 (ML-DSA-65 + ES256), and CBOR/COSE Persistence"
 
 [dependencies]
+qtn-zk.workspace = true
 fips204.workspace = true
 p256.workspace = true
 cbor2.workspace = true

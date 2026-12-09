@@ -56,7 +56,7 @@ use crate::clock::{emission_slots, unix_now_ms, ChainClock};
 use crate::committee::{
     compute_reshare_selftest_digest, compute_slash_amount_uqtn, validate_committee_membership,
     validate_endpoint_hint, validate_ml_kem_768_ek, verify_signing_fraud_evidence,
-    CommitteeEpochPhase, CommitteeEpochState, L2SignerRegistration, M1SkeletonProofVerifier,
+    CommitteeEpochPhase, CommitteeEpochState, L2SignerRegistration, Plonky3ReshareProofVerifier,
     ReshareComplaintRecord, ReshareDealingRecord, ReshareProofVerifier, ReshareSession,
     ThresholdKeySlot, RESHARE_ACCUMULATE_WINDOW_BLOCKS, RESHARE_COMPLAINT_RESPONSE_BLOCKS,
     RESHARE_COMPLAINT_WINDOW_BLOCKS, RESHARE_DEALING_WINDOW_BLOCKS,
@@ -4661,7 +4661,7 @@ impl QuantumTrustChain {
         let mut block_gas_mint_burned_uqtn = 0u64;
         let mut block_slashed_uqtn = 0u64;
         let mut block_slash_burned_uqtn = 0u64;
-        let verifier = M1SkeletonProofVerifier;
+        let verifier = Plonky3ReshareProofVerifier;
 
         for (tx_index, tx) in candidate_txs.into_iter().enumerate() {
             Self::verify_passkey_auth_on(&self.chain_id, &staged_accounts, &tx)?;
@@ -4721,6 +4721,8 @@ impl QuantumTrustChain {
 
             // Pre-validate contract / business invariants before debiting energy/QTN
             let mut x509_signer_quorum: Vec<NodeId> = Vec::new();
+            let mut verified_deal_proof_digest: Option<[u8; 32]> = None;
+            let mut verified_complaint_replay: Option<bool> = None;
             match &tx.payload {
                 SystemPrimitivePayload::CallAppVaultDerive {
                     identity_suffix,
@@ -5203,8 +5205,11 @@ impl QuantumTrustChain {
                         .share_commitments
                         .get(dealer_id)
                         .ok_or("MISSING_OLD_SHARE_COMMITMENT")?;
-                    verifier.verify_deal_proof(
+                    let digest = verifier.verify_deal_proof(
                         *key_slot,
+                        state.epoch,
+                        session.target_epoch,
+                        *dealer_id,
                         old_comm,
                         session.target_threshold,
                         &session.target_members,
@@ -5212,6 +5217,7 @@ impl QuantumTrustChain {
                         ciphertext_digests,
                         deal_proof,
                     )?;
+                    verified_deal_proof_digest = Some(digest);
                 }
                 SystemPrimitivePayload::FileReshareComplaint {
                     key_slot,
@@ -5310,14 +5316,19 @@ impl QuantumTrustChain {
                     let receiver_reg = staged_l2_signers
                         .get(receiver_acct)
                         .ok_or("RECEIVER_L2_REGISTRATION_MISSING")?;
-                    // Pre-validate that the replay call itself does not encounter malformed on-chain state.
-                    let _ = verifier.replay_kem_complaint(
+                    // Deterministically replay FIPS 203 ML-KEM-768.Encaps_internal + AEAD + Poseidon2.
+                    let replay_valid = verifier.replay_kem_complaint(
+                        *key_slot,
+                        session.target_epoch,
+                        dealer_id,
+                        *receiver_id,
                         committed_d,
                         committed_ct,
                         &receiver_reg.kem_ek,
                         kem_seed_m,
                         ciphertext_bytes,
                     )?;
+                    verified_complaint_replay = Some(replay_valid);
                 }
                 SystemPrimitivePayload::AdvanceResharePhase { key_slot } => {
                     let state = staged_committee_epochs
@@ -5394,6 +5405,8 @@ impl QuantumTrustChain {
                     }
                     verifier.verify_accumulate_proof(
                         *key_slot,
+                        session.target_epoch,
+                        *receiver_id,
                         &qualified_d,
                         new_share_commitment,
                         acc_proof,
@@ -5422,6 +5435,10 @@ impl QuantumTrustChain {
                     }
                     verifier.verify_selftest_signature(
                         *key_slot,
+                        session.target_epoch,
+                        session.target_threshold,
+                        &session.target_members,
+                        &staged_l2_signers,
                         &state.public_key_bytes,
                         &session.test_message_digest,
                         test_msg_sig,
@@ -5998,22 +6015,13 @@ impl QuantumTrustChain {
                     dealer_id,
                     subshare_commitments,
                     ciphertext_digests,
-                    deal_proof,
                     ..
                 } => {
                     let state = staged_committee_epochs.get_mut(&key_slot).unwrap();
                     let old_threshold = state.threshold;
-                    let old_comm = state.share_commitments[&dealer_id];
                     let session = state.pending_reshare.as_mut().unwrap();
-                    let deal_proof_digest = verifier.verify_deal_proof(
-                        key_slot,
-                        &old_comm,
-                        session.target_threshold,
-                        &session.target_members,
-                        &subshare_commitments,
-                        &ciphertext_digests,
-                        &deal_proof,
-                    )?;
+                    let deal_proof_digest = verified_deal_proof_digest
+                        .expect("SubmitReshareDealing proof verified in pre-validation pass");
                     session.dealings.insert(
                         dealer_id,
                         ReshareDealingRecord {
@@ -6056,34 +6064,20 @@ impl QuantumTrustChain {
                 SystemPrimitivePayload::RespondReshareComplaint {
                     key_slot,
                     receiver_id,
-                    kem_seed_m,
-                    ciphertext_bytes,
                     ..
                 } => {
                     let state = staged_committee_epochs.get_mut(&key_slot).unwrap();
-                    let dealer_id = state
-                        .members
-                        .iter()
-                        .find_map(|(&id, &acct)| (acct == tx.sender).then_some(id))
-                        .unwrap();
-                    let (culprit_acct, replay_valid) = {
+                    let culprit_acct = {
                         let session = state.pending_reshare.as_ref().unwrap();
-                        let dealing = &session.dealings[&dealer_id];
-                        let committed_d = &dealing.subshare_commitments[&receiver_id];
-                        let committed_ct = &dealing.ciphertext_digests[&receiver_id];
                         let receiver_acct = session.target_members[&receiver_id];
-                        let receiver_reg = &staged_l2_signers[&receiver_acct];
-                        let valid = verifier.replay_kem_complaint(
-                            committed_d,
-                            committed_ct,
-                            &receiver_reg.kem_ek,
-                            &kem_seed_m,
-                            &ciphertext_bytes,
-                        )?;
-                        let culprit = if valid { receiver_acct } else { tx.sender };
-                        (culprit, valid)
+                        let valid = verified_complaint_replay
+                            .expect("RespondReshareComplaint replayed in pre-validation pass");
+                        if valid {
+                            receiver_acct
+                        } else {
+                            tx.sender
+                        }
                     };
-                    let _ = replay_valid;
                     Self::slash_account_on_staged(
                         &mut staged_accounts,
                         &mut staged_l2_signers,

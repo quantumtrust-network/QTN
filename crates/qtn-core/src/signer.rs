@@ -29,12 +29,12 @@
 //! > openings are also self-reported. A replica that compensates a tampered response via
 //! > `-B^{-1} A delta` passes the Pedersen batch check, is immediately detected by the `HighBits`
 //! > agreement check ([`ThresholdSignError::CompensatedTamperingDetected`], distinguishing it from
-//! > normal rejection sampling with zero false positives), and awaits on-demand ZK dispute proofs
-//! > (`SignDisputeAir`, M3) for culprit attribution. A replica that lies in its self-reported mask
-//! > opening fails the batch check with an empty culprit list (pinned by
-//! > `tests::compensated_tampering_detected_but_still_needs_zk_attribution`). Binding share
-//! > commitments (Poseidon2 hash commitments + Plonky3 ZK proofs) and cross-checked openings are
-//! > required before slashing on tampered shares.
+//! > normal rejection sampling with zero false positives), and is attributed by on-demand Plonky3
+//! > `SignDisputeAir` proofs (`crates/qtn-zk`; online P2P/on-chain dispute wiring in M3). A replica
+//! > that lies in its self-reported mask opening fails the batch check with an empty culprit list
+//! > (pinned by `tests::compensated_tampering_detected_but_still_needs_zk_attribution`). Binding
+//! > share commitments (Poseidon2 hash commitments + Plonky3 ZK proofs) and cross-checked openings
+//! > are required before slashing on tampered shares.
 
 use crate::dkg::{PqKeyTranscript, ReplicaState};
 use crate::ring::{
@@ -191,7 +191,8 @@ pub enum ThresholdSignError {
     /// published `w_1` far beyond the honest carry rate (`matching_high_bits < HIGH_BITS_AGREEMENT_MIN_COEFFS`),
     /// proving a nonzero response perturbation (e.g. a Pedersen-compensated `-B^{-1} A delta`
     /// attack) rather than legitimate FIPS 204 rejection sampling. The candidate `z_sum` was
-    /// zeroized; escalate to on-demand ZK dispute proofs (`SignDisputeAir`, M3) for culprit slashing.
+    /// zeroized; escalate to on-demand Plonky3 `SignDisputeAir` proofs (`crates/qtn-zk`) for
+    /// culprit attribution and slashing.
     CompensatedTamperingDetected {
         disputed_slot: usize,
         matching_high_bits: usize,
@@ -893,7 +894,8 @@ mod tests {
     /// (1) compensates its blinding opening with `-B^{-1} A delta`: the Pedersen batch check
     ///     passes, yet the Slot-0 `HighBits` agreement check immediately distinguishes the attack
     ///     from honest rejection (`CompensatedTamperingDetected`, ~96/1536 matches vs >1500/1536
-    ///     for honest slots); culprit attribution still requires on-demand ZK proofs (`M3`); or
+    ///     for honest slots); culprit attribution is closed by Plonky3 `SignDisputeAir`
+    ///     (`crates/qtn-zk`, pinned in `test_vetkd_dual_modulus_plonky3_resharing_and_sign_dispute_air`); or
     /// (2) reports a matching mask opening: the batch check fails but nobody is blamed.
     #[test]
     fn compensated_tampering_detected_but_still_needs_zk_attribution() {

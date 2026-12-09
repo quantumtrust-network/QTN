@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/qtn-zk",
     "crates/qtn-core",
     "crates/qtn-cli",
 ]
@@ -13,8 +14,11 @@ repository = "https://github.com/quantumtrust-network/qtn"
 license = "Apache-2.0"
 
 [workspace.dependencies]
+qtn-zk = { path = "crates/qtn-zk", version = "0.5.0" }
 qtn-core = { path = "crates/qtn-core", version = "0.5.0" }
+fips203 = "0.5"
 fips204 = "0.5"
+chacha20poly1305 = { version = "0.11", features = ["zeroize"] }
 p256 = { version = "0.13", features = ["ecdsa"] }
 cbor2 = { version = "1.2", features = ["derive"] }
 cose2 = "0.7"
@@ -30,3 +34,17 @@ serde_bytes = "0.11"
 serde_json = "1"
 base64 = "0.23"
 zeroize = "1"
+p3-air = "0.8"
+p3-challenger = "0.8"
+p3-commit = "0.8"
+p3-dft = { version = "0.8", features = ["parallel"] }
+p3-field = "0.8"
+p3-fri = { version = "0.8", features = ["parallel"] }
+p3-goldilocks = "0.8"
+p3-matrix = { version = "0.8", features = ["parallel"] }
+p3-merkle-tree = { version = "0.8", features = ["parallel"] }
+p3-poseidon2 = "0.8"
+p3-poseidon2-air = { version = "0.8", features = ["parallel"] }
+p3-symmetric = "0.8"
+p3-uni-stark = { version = "0.8", features = ["parallel"] }
+postcard = { version = "1.1", features = ["alloc"] }

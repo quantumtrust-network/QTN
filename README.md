@@ -68,6 +68,7 @@ python3 -B scripts/e2e_acme_client.py          # 16-stage live ACME v2 + cold-re
 ```text
 qtn/
 ├── crates/
+│   ├── qtn-zk/         # Plonky3 Goldilocks+Poseidon2 ZK-STARKs (resharing & dispute AIRs) & ML-KEM-768 delivery
 │   ├── qtn-core/       # Core PoS-BFT ledger, lattice threshold crypto & 39-route ACME/RPC node
 │   └── qtn-cli/        # Zero-runtime-dependency CLI for keys, Gas, staking, ICCSA, vetKD & proofs
 ├── apps/web/           # Bilingual static site for https://quantumtrust.network

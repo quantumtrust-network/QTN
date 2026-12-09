@@ -607,6 +607,108 @@ pub fn run_pq_vetkd_dkg<R: Rng>(
     (mpk, rep_shares)
 }
 
+/// Redistributes an existing `t-of-n` `PQ-vetKD` committee (`s0_share`, `s1_share` over `R_{Q_C}^{10}`)
+/// into a fresh `t'-of-n'` committee while preserving `rho_ibe`, `p0_master`, and `p1_master`
+/// bit-for-bit and negotiating fresh pairwise PRF books.
+///
+/// Mirrors [`crate::dkg::reshare_to_new_committee`] for the 52-bit `Q_C` ring; production
+/// multi-host resharing pairs the dealt sub-shares with Plonky3 `ReshareDealAir` / `ReshareAccAir`
+/// proofs (`crates/qtn-zk`) and FIPS 203 `ML-KEM-768` encrypted delivery.
+pub fn reshare_pq_vetkd_committee<R: Rng>(
+    mpk: &PqVetKdMasterPublicKey,
+    old_shares: &BTreeMap<NodeId, ReplicaVetKdShare>,
+    old_authorized_set: &[NodeId],
+    new_threshold: usize,
+    new_num_parties: usize,
+    rng: &mut R,
+) -> Result<(PqVetKdMasterPublicKey, BTreeMap<NodeId, ReplicaVetKdShare>), String> {
+    if mpk.threshold < 2 {
+        return Err(format!("invalid old vetKD threshold: {}", mpk.threshold));
+    }
+    validate_signer_set(old_authorized_set, mpk.threshold)?;
+    if new_threshold < 2 || new_threshold > new_num_parties {
+        return Err(format!(
+            "invalid new vetKD committee parameters: threshold {} / num_parties {}",
+            new_threshold, new_num_parties
+        ));
+    }
+    for &id in old_authorized_set {
+        let Some(rep) = old_shares.get(&id) else {
+            return Err(format!("vetKD resharing dealer {} not in old committee", id));
+        };
+        if rep.node_id != id {
+            return Err(format!(
+                "vetKD resharing dealer {} has mismatched node_id {}",
+                id, rep.node_id
+            ));
+        }
+    }
+
+    let old_lambdas = lagrange_qc(old_authorized_set);
+    let mut new_prf_books = crate::shamir::setup_pairwise_prf_network(new_num_parties, rng);
+
+    let mut new_s0: BTreeMap<NodeId, [Poly64; K_IBE]> = (1..=new_num_parties as u32)
+        .map(|id| (id, core::array::from_fn(|_| Poly64::zero())))
+        .collect();
+    let mut new_s1: BTreeMap<NodeId, [Poly64; K_IBE]> = (1..=new_num_parties as u32)
+        .map(|id| (id, core::array::from_fn(|_| Poly64::zero())))
+        .collect();
+
+    for &dealer_id in old_authorized_set {
+        let dealer = &old_shares[&dealer_id];
+        let lam = old_lambdas[&dealer_id];
+        let mut dealt_s0 = share_poly64_vec(&dealer.s0_share, new_threshold, new_num_parties, rng);
+        let mut dealt_s1 = share_poly64_vec(&dealer.s1_share, new_threshold, new_num_parties, rng);
+        for id in 1..=(new_num_parties as u32) {
+            let acc0 = new_s0.get_mut(&id).unwrap();
+            for (dst, src) in acc0.iter_mut().zip(dealt_s0[&id].iter()) {
+                let mut term = src.scale(lam);
+                *dst = dst.add(&term);
+                term.zeroize();
+            }
+            let acc1 = new_s1.get_mut(&id).unwrap();
+            for (dst, src) in acc1.iter_mut().zip(dealt_s1[&id].iter()) {
+                let mut term = src.scale(lam);
+                *dst = dst.add(&term);
+                term.zeroize();
+            }
+        }
+        for arr in dealt_s0.values_mut() {
+            for p in arr {
+                p.zeroize();
+            }
+        }
+        for arr in dealt_s1.values_mut() {
+            for p in arr {
+                p.zeroize();
+            }
+        }
+    }
+
+    let mut new_mpk = mpk.clone();
+    new_mpk.threshold = new_threshold;
+    new_mpk.num_parties = new_num_parties;
+    new_mpk.dealer_count = ((new_num_parties - new_threshold) + 1).max(2);
+
+    let mut out_shares = BTreeMap::new();
+    for id in 1..=(new_num_parties as u32) {
+        let s0_share = new_s0.remove(&id).unwrap();
+        let s1_share = new_s1.remove(&id).unwrap();
+        out_shares.insert(
+            id,
+            ReplicaVetKdShare {
+                node_id: id,
+                mpk: new_mpk.clone(),
+                s0_share,
+                s1_share,
+                prf_book: new_prf_books.remove(&id).unwrap(),
+            },
+        );
+    }
+
+    Ok((new_mpk, out_shares))
+}
+
 pub fn generate_transport_keypair<R: Rng>(
     rng: &mut R,
 ) -> (PqTransportPublicKey, PqTransportSecretKey) {
@@ -1615,5 +1717,51 @@ mod tests {
         let leaked_signal = Poly64::zero().sub(&e_id_0.mul_negacyclic(&eigen));
         let residual = d.sub(&p_id[0].mul_negacyclic(&eigen)).sub(&leaked_signal);
         assert!(residual.inf_norm() <= 3 * SMUDGE_BOUND + (1 << 20));
+    }
+
+    #[test]
+    fn reshare_pq_vetkd_committee_preserves_mpk_and_decrypts_prior_ciphertexts() {
+        let mut rng = ChaCha20Rng::seed_from_u64(0x7E7D_4E54);
+        let prf1 = crate::shamir::setup_pairwise_prf_network(3, &mut rng);
+        let (mpk1, reps1) = run_pq_vetkd_dkg(2, 3, &prf1, &mut rng);
+        let ct = pq_vetkd_encrypt(&mpk1, SCOPE, ID, b"reshared-vetkd-secret", &mut rng);
+
+        // Invalid parameters are rejected cleanly.
+        assert!(reshare_pq_vetkd_committee(&mpk1, &reps1, &[1], 3, 4, &mut rng).is_err());
+        assert!(reshare_pq_vetkd_committee(&mpk1, &reps1, &[1, 3], 1, 4, &mut rng).is_err());
+        assert!(reshare_pq_vetkd_committee(&mpk1, &reps1, &[1, 3], 5, 4, &mut rng).is_err());
+
+        // Reshare 2-of-3 -> 3-of-4 and chain 3-of-4 -> 3-of-5.
+        let (mpk2, reps2) = reshare_pq_vetkd_committee(&mpk1, &reps1, &[1, 3], 3, 4, &mut rng)
+            .expect("2-of-3 -> 3-of-4 vetKD reshare");
+        assert_eq!(mpk2.rho_ibe, mpk1.rho_ibe);
+        assert_eq!(mpk2.p0_master, mpk1.p0_master);
+        assert_eq!(mpk2.p1_master, mpk1.p1_master);
+        assert_eq!((mpk2.threshold, mpk2.num_parties), (3, 4));
+        assert_eq!(
+            reconstruct(&reps2, &[1, 2, 4], false),
+            reconstruct(&reps1, &[1, 2], false)
+        );
+        assert_eq!(
+            reconstruct(&reps2, &[2, 3, 4], true),
+            reconstruct(&reps1, &[2, 3], true)
+        );
+        // Cross-epoch isolation: old epoch-1 share 1 + new epoch-2 shares 2,3 do NOT reconstruct S0.
+        let mut mixed = BTreeMap::new();
+        mixed.insert(1, reps1[&1].clone());
+        mixed.insert(2, reps2[&2].clone());
+        mixed.insert(3, reps2[&3].clone());
+        assert_ne!(
+            reconstruct(&mixed, &[1, 2, 3], false),
+            reconstruct(&reps1, &[1, 2], false)
+        );
+
+        let (mpk3, reps3) = reshare_pq_vetkd_committee(&mpk2, &reps2, &[1, 2, 4], 3, 5, &mut rng)
+            .expect("3-of-4 -> 3-of-5 chained vetKD reshare");
+        let (tpk, tsk) = generate_transport_keypair(&mut rng);
+        let shares = derive_shares(&reps3, &[2, 3, 5], 42, &ct, &tpk, &mut rng);
+        let agg = aggregate_encrypted_vetkd_shares(&shares, 3).unwrap();
+        let pt = client_decrypt_with_vetkd_share(&mpk3, &tsk, &ct, &agg).unwrap();
+        assert_eq!(pt, b"reshared-vetkd-secret");
     }
 }

@@ -341,6 +341,14 @@ sequenceDiagram
 | `QTN-SLOT-MASK-V1\|` | `WireSlotMaskOpening` 副本 `COSE_Sign1` `external_aad` |
 | `QTN-WIRE-SLOT-MASK-DIGEST-V1\|` | `WireSlotMaskOpening::canonical_digest()`（争议槽位掩码揭示） |
 | `QTN-RESHARE-SELFTEST-V1\|` | `compute_reshare_selftest_digest()`（Epoch 激活自检消息摘要） |
+| `QTN-VETKD-SELFTEST-ATTEST-V1\|` | `VetKdSelfTestAttestation` 成员 `ML-DSA-65` 共签载荷（上下文 `qtn-vetkd-selftest-v1`） |
+| `QTN-RESHARE-AEAD-KEY-V1\|` | `ML-KEM-768` 子份额 `ChaCha20-Poly1305` AEAD 密钥派生（`crates/qtn-zk`） |
+| `QTN-RESHARE-SUBSHARE-AAD-V1\|` | `ML-KEM-768` 子份额 AEAD 关联数据，绑定 `(slot, epoch, dealer, receiver, D_{i,j})` |
+| `QTN-ZK-RESHARE-DEAL-FS-V1\|` | Plonky3 `ReshareDealAir` Fiat-Shamir 挑战种子（`crates/qtn-zk`） |
+| `QTN-ZK-RESHARE-ACC-FS-V1\|` | Plonky3 `ReshareAccAir` Fiat-Shamir 挑战种子（`crates/qtn-zk`） |
+| `QTN-ZK-SIGN-DISPUTE-FS-V1\|` | Plonky3 `SignDisputeAir` Fiat-Shamir 挑战种子（承诺 `C_Q` 后派生） |
+| `QTN-ZK-FS-XOF-V1\|` | `FsChallengeStream` SHA3-256 计数器模式 XOF（$\mathbb{F}_{q^6}$ / $\mathbb{Z}_{Q_C}$ 挑战采样） |
+| `QTN_SHR1` / `QTN_SUB1` / `QTN_NON1` / `QTN_SGQ1` / `QTN_STM1` | Goldilocks width-8 Poseidon2 域标签（分别对应 $C_i^{(e)}$、$D_{i,j}$、$Y_i^{(b,s)}$、$C_Q$ 与 `stmt_digest`） |
 
 ---
 

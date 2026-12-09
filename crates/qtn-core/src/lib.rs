@@ -5912,38 +5912,50 @@ mod tests {
         use crate::chain_kernel::ChainLedgerSnapshot;
         use crate::clock::{unix_now_ms, ChainClock, SLOT_MS};
         use crate::committee::{
-            CommitteeEpochPhase, CommitteeEpochState, ThresholdKeySlot, ML_KEM_768_EK_BYTES,
-            ML_KEM_MODULUS, RESHARE_SELFTEST_SIG_CTX,
+            compute_mldsa_share_commitment, mldsa_share_from_u64, mldsa_share_to_u64,
+            CommitteeEpochPhase, CommitteeEpochState, ThresholdKeySlot, RESHARE_SELFTEST_SIG_CTX,
         };
+        use crate::ring::{mat_vec_mul, mat_vec_mul_k, mod_q, Poly, K, L, Q};
+        use crate::shamir::{lagrange_coefficients, setup_pairwise_prf_network, share_poly_vec};
         use crate::stable_codec::{from_compact_slice, to_canonical_compact_vec};
-        use serde_bytes::{ByteArray, ByteBuf};
-        use sha3::{Digest as _, Sha3_256};
-
-        let make_kem_ek = |seed: u8| -> Vec<u8> {
-            let mut ek = vec![0u8; ML_KEM_768_EK_BYTES];
-            for (i, chunk) in ek[..1_152].chunks_exact_mut(3).enumerate() {
-                let c0 = ((i as u16).wrapping_mul(13).wrapping_add(seed as u16)) % ML_KEM_MODULUS;
-                let c1 = ((i as u16).wrapping_mul(29).wrapping_add((seed as u16) * 5)) % ML_KEM_MODULUS;
-                chunk[0] = (c0 & 0xFF) as u8;
-                chunk[1] = ((c0 >> 8) as u8) | (((c1 & 0x0F) as u8) << 4);
-                chunk[2] = (c1 >> 4) as u8;
-            }
-            ek[1_152..].fill(seed);
-            ek
+        use qtn_zk::{
+            compute_subshare_commitment, decrypt_and_verify_subshare,
+            encrypt_subshare_deterministic, ml_kem_768_keygen_from_seed, prove_reshare_accumulate,
+            prove_reshare_deal, ReshareAccStatement, ReshareAccWitness, ReshareDealStatement,
+            ReshareDealWitness, ShareProfile,
         };
+        use serde_bytes::{ByteArray, ByteBuf};
 
         let mut rng = ChaCha20Rng::seed_from_u64(0xC0AA_177E);
         let (mut chain, _) = boot_test_sovereign_chain();
         let proposer = AccountId::GATEWAY_PROPOSER;
 
         // Open 5 accounts with 150 QTN locked bond (>= 100 QTN L2 minimum) + 1 under-bonded account.
+        struct TestL2Signer {
+            acct: AccountId,
+            cid: String,
+            passkey_sk: ml_dsa_65::PrivateKey,
+            auth_pk: [u8; 1952],
+            kem_ek: Vec<u8>,
+            kem_dk: Vec<u8>,
+            nonce: u64,
+        }
         let mut signers = Vec::new();
         for idx in 1..=5u8 {
             let cid = format!("s{idx}");
-            let (acct, sk) = open_test_staker(&mut chain, &mut rng, &cid, 150 * MICRO_QTN);
+            let (acct, passkey_sk) = open_test_staker(&mut chain, &mut rng, &cid, 150 * MICRO_QTN);
             chain.faucet_credit_devnet(acct, None, 0, 0, 500).unwrap();
             let (auth_pk, _auth_sk) = keygen_ml_dsa_65(&mut rng);
-            signers.push((acct, cid, sk, auth_pk.into_bytes(), make_kem_ek(idx), 1u64));
+            let (ek, dk) = ml_kem_768_keygen_from_seed([idx; 32], [idx.wrapping_add(0x40); 32]);
+            signers.push(TestL2Signer {
+                acct,
+                cid,
+                passkey_sk,
+                auth_pk: auth_pk.into_bytes(),
+                kem_ek: ek.to_vec(),
+                kem_dk: dk.to_vec(),
+                nonce: 1,
+            });
         }
         let (low_bond, low_sk) = open_test_staker(&mut chain, &mut rng, "low", 50 * MICRO_QTN);
         chain.faucet_credit_devnet(low_bond, None, 0, 0, 500).unwrap();
@@ -5954,8 +5966,8 @@ mod tests {
             "low",
             1,
             SystemPrimitivePayload::RegisterL2Signer {
-                auth_pk: ByteArray::new(signers[0].3),
-                kem_ek: ByteBuf::from(make_kem_ek(9)),
+                auth_pk: ByteArray::new(signers[0].auth_pk),
+                kem_ek: ByteBuf::from(signers[0].kem_ek.clone()),
                 endpoint_hint: "10.0.0.1:9000".into(),
             },
             Some(&low_sk),
@@ -5966,19 +5978,19 @@ mod tests {
             .unwrap_err()
             .contains("L2_SIGNER_BOND_REQUIRED"));
 
-        let mut bad_ek = make_kem_ek(1);
+        let mut bad_ek = signers[0].kem_ek.clone();
         bad_ek[1] |= 0xF0;
         bad_ek[2] = 0xFF;
         let bad_ek_tx = sign_passkey_tx(
-            signers[0].0,
-            &signers[0].1,
+            signers[0].acct,
+            &signers[0].cid,
             1,
             SystemPrimitivePayload::RegisterL2Signer {
-                auth_pk: ByteArray::new(signers[0].3),
+                auth_pk: ByteArray::new(signers[0].auth_pk),
                 kem_ek: ByteBuf::from(bad_ek),
                 endpoint_hint: "10.0.0.1:9000".into(),
             },
-            Some(&signers[0].2),
+            Some(&signers[0].passkey_sk),
             None,
         );
         assert!(chain
@@ -5990,30 +6002,47 @@ mod tests {
         let mut reg_txs = Vec::new();
         for (i, s) in signers.iter_mut().enumerate() {
             reg_txs.push(sign_passkey_tx(
-                s.0,
-                &s.1,
-                s.5,
+                s.acct,
+                &s.cid,
+                s.nonce,
                 SystemPrimitivePayload::RegisterL2Signer {
-                    auth_pk: ByteArray::new(s.3),
-                    kem_ek: ByteBuf::from(s.4.clone()),
+                    auth_pk: ByteArray::new(s.auth_pk),
+                    kem_ek: ByteBuf::from(s.kem_ek.clone()),
                     endpoint_hint: format!("10.0.0.{}:9100", i + 1),
                 },
-                Some(&s.2),
+                Some(&s.passkey_sk),
                 None,
             ));
-            s.5 += 1;
+            s.nonce += 1;
         }
         let b_reg = chain.produce_and_finalize_block(proposer, reg_txs).unwrap();
         verify_finalized_block(&b_reg, None, &chain.fast_consensus.pk).unwrap();
         assert_eq!(chain.l2_signers.len(), 5);
-        assert!(signers.iter().all(|s| chain.accounts[&s.0].is_l2_signer));
+        assert!(signers.iter().all(|s| chain.accounts[&s.acct].is_l2_signer));
 
-        // Bootstrap epoch 1 (2-of-3 on {s1, s2, s3}) backed by a real ML-DSA-65 threshold key.
+        // Bootstrap epoch 1 (2-of-3 on {s1, s2, s3}) backed by a real ML-DSA-65 threshold key and
+        // real Goldilocks Poseidon2 commitments C_i^(1).
         let (tr1, reps1) = run_distributed_keygen("ica-epoch-1", 2, 3, &mut rng);
-        let init_members: BTreeMap<NodeId, AccountId> =
-            [(1, signers[0].0), (2, signers[1].0), (3, signers[2].0)].into();
+        let init_members: BTreeMap<NodeId, AccountId> = [
+            (1, signers[0].acct),
+            (2, signers[1].acct),
+            (3, signers[2].acct),
+        ]
+        .into();
+        let old_salts: BTreeMap<NodeId, [u8; 32]> =
+            (1..=3u32).map(|id| (id, [0xA0 + id as u8; 32])).collect();
         let init_comms: BTreeMap<NodeId, ByteArray<32>> = (1..=3u32)
-            .map(|id| (id, ByteArray::new([id as u8; 32])))
+            .map(|id| {
+                let c = compute_mldsa_share_commitment(
+                    ThresholdKeySlot::Ica,
+                    1,
+                    id,
+                    &reps1[&id].s1_share,
+                    &old_salts[&id],
+                )
+                .unwrap();
+                (id, ByteArray::new(c))
+            })
             .collect();
         chain
             .bootstrap_committee_epoch(CommitteeEpochState {
@@ -6022,69 +6051,201 @@ mod tests {
                 threshold: 2,
                 public_key_bytes: ByteBuf::from(tr1.pk_bytes.to_vec()),
                 members: init_members,
-                share_commitments: init_comms,
+                share_commitments: init_comms.clone(),
                 pending_reshare: None,
             })
             .unwrap();
 
-        // Snapshot before rotation for deterministic `replay_block` verification of Phase 1 & 2.
         let pre_rot_snap = to_canonical_compact_vec(&chain.export_ledger_snapshot()).unwrap();
         let mut phase12_blocks = Vec::new();
 
         // Phase 1: propose 2-of-3 -> 3-of-4 rotation onto {s1, s2, s4, s5}.
-        let target_members: BTreeMap<NodeId, AccountId> = [
-            (1, signers[0].0),
-            (2, signers[1].0),
-            (3, signers[3].0),
-            (4, signers[4].0),
-        ]
-        .into();
+        let target_signer_indices = [(1u32, 0usize), (2, 1), (3, 3), (4, 4)];
+        let target_members: BTreeMap<NodeId, AccountId> = target_signer_indices
+            .iter()
+            .map(|&(id, si)| (id, signers[si].acct))
+            .collect();
         let prop_tx = sign_passkey_tx(
-            signers[0].0,
-            &signers[0].1,
-            signers[0].5,
+            signers[0].acct,
+            &signers[0].cid,
+            signers[0].nonce,
             SystemPrimitivePayload::ProposeCommitteeRotation {
                 key_slot: ThresholdKeySlot::Ica,
                 target_members: target_members.clone(),
                 new_threshold: 3,
             },
-            Some(&signers[0].2),
+            Some(&signers[0].passkey_sk),
             None,
         );
-        signers[0].5 += 1;
+        signers[0].nonce += 1;
         let b1 = chain.produce_and_finalize_block(proposer, vec![prop_tx]).unwrap();
         verify_finalized_block(&b1, Some(&b_reg), &chain.fast_consensus.pk).unwrap();
         phase12_blocks.push(b1.clone());
 
-        // Dealers 1 and 2 submit valid dealings -> auto-transitions into ComplaintWindow.
+        // Adversarial dealing checks: forged g_i(0), oversized degree, and bogus proof are rejected!
+        {
+            let old_sh_u64 = mldsa_share_to_u64(&reps1[&1].s1_share);
+            let mut forged_sh = reps1[&1].s1_share;
+            forged_sh[0].0[0] = mod_q(forged_sh[0].0[0] as i64 + 1);
+            let forged_poly = share_poly_vec(&forged_sh, 3, 4, &mut rng);
+            let mut sub_map = BTreeMap::new();
+            let mut sub_comms_raw = BTreeMap::new();
+            let mut sub_comms_ba = BTreeMap::new();
+            let mut ct_digests = BTreeMap::new();
+            for &(recv_id, si) in &target_signer_indices {
+                let u = mldsa_share_to_u64(&forged_poly[&recv_id]);
+                let salt = [0xF0 + recv_id as u8; 32];
+                let d = compute_subshare_commitment(
+                    ThresholdKeySlot::Ica.tag_byte(),
+                    ShareProfile::MlDsa65,
+                    2,
+                    1,
+                    recv_id,
+                    &u,
+                    &salt,
+                )
+                .unwrap();
+                let (_, ct_dig) = encrypt_subshare_deterministic(
+                    ThresholdKeySlot::Ica.tag_byte(),
+                    ShareProfile::MlDsa65,
+                    2,
+                    1,
+                    recv_id,
+                    &d,
+                    &signers[si].kem_ek,
+                    &[0x19; 32],
+                    &u,
+                    &salt,
+                )
+                .unwrap();
+                sub_map.insert(recv_id, (u, salt));
+                sub_comms_raw.insert(recv_id, d);
+                sub_comms_ba.insert(recv_id, ByteArray::new(d));
+                ct_digests.insert(recv_id, ByteArray::new(ct_dig));
+            }
+            let forged_stmt = ReshareDealStatement {
+                key_slot_tag: ThresholdKeySlot::Ica.tag_byte(),
+                profile: ShareProfile::MlDsa65,
+                old_epoch: 1,
+                target_epoch: 2,
+                dealer_id: 1,
+                target_threshold: 3,
+                old_commitment: &init_comms[&1],
+                subshare_commitments: &sub_comms_raw,
+            };
+            let forged_wit = ReshareDealWitness {
+                old_share: &old_sh_u64,
+                old_salt: &old_salts[&1],
+                subshares: &sub_map,
+            };
+            assert!(
+                prove_reshare_deal(&forged_stmt, &forged_wit).is_err(),
+                "Plonky3 ReshareDealAir must refuse to prove forged g_i(0)"
+            );
+            // Submitting bogus proof bytes on-chain must also be rejected!
+            let bogus_tx = sign_passkey_tx(
+                signers[0].acct,
+                &signers[0].cid,
+                signers[0].nonce,
+                SystemPrimitivePayload::SubmitReshareDealing {
+                    key_slot: ThresholdKeySlot::Ica,
+                    target_epoch: 2,
+                    dealer_id: 1,
+                    subshare_commitments: sub_comms_ba,
+                    ciphertext_digests: ct_digests,
+                    deal_proof: ByteBuf::from(vec![0xDE, 0xAD, 0xBE, 0xEF]),
+                },
+                Some(&signers[0].passkey_sk),
+                None,
+            );
+            assert!(chain
+                .produce_and_finalize_block(proposer, vec![bogus_tx])
+                .unwrap_err()
+                .contains("INVALID_DEAL_PROOF"));
+        }
+
+        // Honest dealers 1 and 2 deal real degree-2 polynomials, encrypt via FIPS 203 ML-KEM-768,
+        // and prove real Plonky3 `ReshareDealAir` STARK proofs -> auto ComplaintWindow!
+        let mut dealt_cts: BTreeMap<(NodeId, NodeId), Vec<u8>> = BTreeMap::new();
+        let mut dealt_blind_shares: BTreeMap<NodeId, BTreeMap<NodeId, [Poly; K]>> = BTreeMap::new();
         let mut deal_txs = Vec::new();
         for (idx, dealer_id) in [(0usize, 1u32), (1usize, 2u32)] {
-            let sub_comms: BTreeMap<NodeId, ByteArray<32>> = (1..=4u32)
-                .map(|j| (j, ByteArray::new([(dealer_id as u8) * 10 + j as u8; 32])))
-                .collect();
-            let ct_digests: BTreeMap<NodeId, ByteArray<32>> = (1..=4u32)
-                .map(|j| {
-                    let ct = format!("ct-{dealer_id}-{j}");
-                    (j, ByteArray::new(Sha3_256::digest(ct.as_bytes()).into()))
-                })
-                .collect();
+            let old_sh_u64 = mldsa_share_to_u64(&reps1[&dealer_id].s1_share);
+            let poly_s1 = share_poly_vec(&reps1[&dealer_id].s1_share, 3, 4, &mut rng);
+            let poly_blind = share_poly_vec(&reps1[&dealer_id].s1_blind, 3, 4, &mut rng);
+            dealt_blind_shares.insert(dealer_id, poly_blind);
+
+            let mut sub_wit_map = BTreeMap::new();
+            let mut sub_comms_raw = BTreeMap::new();
+            let mut sub_comms_ba = BTreeMap::new();
+            let mut ct_digests = BTreeMap::new();
+            for &(recv_id, si) in &target_signer_indices {
+                let u_u64 = mldsa_share_to_u64(&poly_s1[&recv_id]);
+                let salt = [(dealer_id as u8) * 16 + (recv_id as u8); 32];
+                let d = compute_subshare_commitment(
+                    ThresholdKeySlot::Ica.tag_byte(),
+                    ShareProfile::MlDsa65,
+                    2,
+                    dealer_id,
+                    recv_id,
+                    &u_u64,
+                    &salt,
+                )
+                .unwrap();
+                let m_seed = [(dealer_id as u8) * 32 + (recv_id as u8); 32];
+                let (ct, ct_dig) = encrypt_subshare_deterministic(
+                    ThresholdKeySlot::Ica.tag_byte(),
+                    ShareProfile::MlDsa65,
+                    2,
+                    dealer_id,
+                    recv_id,
+                    &d,
+                    &signers[si].kem_ek,
+                    &m_seed,
+                    &u_u64,
+                    &salt,
+                )
+                .unwrap();
+                dealt_cts.insert((dealer_id, recv_id), ct);
+                sub_wit_map.insert(recv_id, (u_u64, salt));
+                sub_comms_raw.insert(recv_id, d);
+                sub_comms_ba.insert(recv_id, ByteArray::new(d));
+                ct_digests.insert(recv_id, ByteArray::new(ct_dig));
+            }
+
+            let deal_stmt = ReshareDealStatement {
+                key_slot_tag: ThresholdKeySlot::Ica.tag_byte(),
+                profile: ShareProfile::MlDsa65,
+                old_epoch: 1,
+                target_epoch: 2,
+                dealer_id,
+                target_threshold: 3,
+                old_commitment: &init_comms[&dealer_id],
+                subshare_commitments: &sub_comms_raw,
+            };
+            let deal_wit = ReshareDealWitness {
+                old_share: &old_sh_u64,
+                old_salt: &old_salts[&dealer_id],
+                subshares: &sub_wit_map,
+            };
+            let proof = prove_reshare_deal(&deal_stmt, &deal_wit).unwrap();
             let s = &mut signers[idx];
             deal_txs.push(sign_passkey_tx(
-                s.0,
-                &s.1,
-                s.5,
+                s.acct,
+                &s.cid,
+                s.nonce,
                 SystemPrimitivePayload::SubmitReshareDealing {
                     key_slot: ThresholdKeySlot::Ica,
                     target_epoch: 2,
                     dealer_id,
-                    subshare_commitments: sub_comms,
+                    subshare_commitments: sub_comms_ba,
                     ciphertext_digests: ct_digests,
-                    deal_proof: ByteBuf::from(vec![0xDE, 0xA1, dealer_id as u8]),
+                    deal_proof: ByteBuf::from(proof),
                 },
-                Some(&s.2),
+                Some(&s.passkey_sk),
                 None,
             ));
-            s.5 += 1;
+            s.nonce += 1;
         }
         let b2 = chain.produce_and_finalize_block(proposer, deal_txs).unwrap();
         verify_finalized_block(&b2, Some(&b1), &chain.fast_consensus.pk).unwrap();
@@ -6102,13 +6263,13 @@ mod tests {
 
         // Premature AdvanceResharePhase before deadline must fail.
         let early_adv = sign_passkey_tx(
-            signers[0].0,
-            &signers[0].1,
-            signers[0].5,
+            signers[0].acct,
+            &signers[0].cid,
+            signers[0].nonce,
             SystemPrimitivePayload::AdvanceResharePhase {
                 key_slot: ThresholdKeySlot::Ica,
             },
-            Some(&signers[0].2),
+            Some(&signers[0].passkey_sk),
             None,
         );
         assert!(chain
@@ -6116,7 +6277,7 @@ mod tests {
             .unwrap_err()
             .contains("RESHARE_PHASE_NOT_DUE"));
 
-        // Replay Phase 1 blocks from pre-rotation snapshot.
+        // Replay Phase 1 blocks from pre-rotation snapshot (re-verifies Plonky3 proofs!).
         let (mut replayer, _) = boot_test_sovereign_chain();
         let snap1: ChainLedgerSnapshot = from_compact_slice(&pre_rot_snap).unwrap();
         replayer.restore_ledger_snapshot(snap1).unwrap();
@@ -6125,7 +6286,7 @@ mod tests {
         }
         assert_eq!(replayer.aux_root(), chain.aux_root());
 
-        // Jump wall clock past ComplaintWindow deadline, snapshot for Phase 3 & 4 replay.
+        // Jump wall clock past ComplaintWindow deadline -> Accumulating.
         chain.clock = ChainClock::WallClock {
             genesis_unix_ms: unix_now_ms() - (cw_deadline + 5) * SLOT_MS,
         };
@@ -6133,16 +6294,16 @@ mod tests {
         let mut phase34_blocks = Vec::new();
 
         let adv_tx = sign_passkey_tx(
-            signers[0].0,
-            &signers[0].1,
-            signers[0].5,
+            signers[0].acct,
+            &signers[0].cid,
+            signers[0].nonce,
             SystemPrimitivePayload::AdvanceResharePhase {
                 key_slot: ThresholdKeySlot::Ica,
             },
-            Some(&signers[0].2),
+            Some(&signers[0].passkey_sk),
             None,
         );
-        signers[0].5 += 1;
+        signers[0].nonce += 1;
         let b3 = chain.produce_and_finalize_block(proposer, vec![adv_tx]).unwrap();
         verify_finalized_block(&b3, Some(&b2), &chain.fast_consensus.pk).unwrap();
         phase34_blocks.push(b3.clone());
@@ -6155,25 +6316,121 @@ mod tests {
             CommitteeEpochPhase::Accumulating { .. }
         ));
 
-        // Phase 3: all 4 incoming members commit their new-epoch commitments -> auto SelfTest.
+        // Phase 2/3: Every incoming member decrypts its ML-KEM-768 ciphertexts with its OWN dk_j,
+        // accumulates s'_{1,j} = sum_{i in {1,2}} lambda_i * g_i(j) mod q, proves Plonky3
+        // `ReshareAccAir`, and submits `CommitResharedEpoch`!
+        let qual_dealers = chain.committee_epochs[&ThresholdKeySlot::Ica]
+            .pending_reshare
+            .as_ref()
+            .unwrap()
+            .qualified_dealers
+            .clone();
+        let old_lambdas = lagrange_coefficients(&qual_dealers);
+        let dealings_snap = chain.committee_epochs[&ThresholdKeySlot::Ica]
+            .pending_reshare
+            .as_ref()
+            .unwrap()
+            .dealings
+            .clone();
+
+        let mut new_s1_shares: BTreeMap<NodeId, [Poly; L]> = BTreeMap::new();
         let mut commit_txs = Vec::new();
-        for (recv_id, signer_idx) in [(1u32, 0usize), (2, 1), (3, 3), (4, 4)] {
+        for &(recv_id, signer_idx) in &target_signer_indices {
+            let mut qual_sub_comms = BTreeMap::new();
+            let mut qual_sub_wits = BTreeMap::new();
+            let mut acc_coeffs = vec![0u64; qtn_zk::MLDSA_COEFFS];
+            for &d_id in &qual_dealers {
+                let d_rec = &dealings_snap[&d_id];
+                let d_comm = *d_rec.subshare_commitments[&recv_id];
+                let ct_dig = *d_rec.ciphertext_digests[&recv_id];
+                let (dec_u, dec_salt) = decrypt_and_verify_subshare(
+                    ThresholdKeySlot::Ica.tag_byte(),
+                    ShareProfile::MlDsa65,
+                    2,
+                    d_id,
+                    recv_id,
+                    &d_comm,
+                    &ct_dig,
+                    &signers[signer_idx].kem_dk,
+                    &dealt_cts[&(d_id, recv_id)],
+                )
+                .unwrap();
+                let lam = old_lambdas[&d_id] as u64;
+                for k in 0..qtn_zk::MLDSA_COEFFS {
+                    acc_coeffs[k] =
+                        ((acc_coeffs[k] as u128 + (lam as u128) * (dec_u[k] as u128)) % (Q as u128))
+                            as u64;
+                }
+                qual_sub_comms.insert(d_id, d_comm);
+                qual_sub_wits.insert(d_id, (dec_u, dec_salt));
+            }
+            let new_salt = [0xE2 + recv_id as u8; 32];
+            let new_s1 = mldsa_share_from_u64(&acc_coeffs).unwrap();
+            let new_comm = compute_mldsa_share_commitment(
+                ThresholdKeySlot::Ica,
+                2,
+                recv_id,
+                &new_s1,
+                &new_salt,
+            )
+            .unwrap();
+            new_s1_shares.insert(recv_id, new_s1);
+
+            let acc_stmt = ReshareAccStatement {
+                key_slot_tag: ThresholdKeySlot::Ica.tag_byte(),
+                profile: ShareProfile::MlDsa65,
+                target_epoch: 2,
+                receiver_id: recv_id,
+                qualified_subshare_commitments: &qual_sub_comms,
+                new_share_commitment: &new_comm,
+            };
+            let acc_wit = ReshareAccWitness {
+                qualified_subshares: &qual_sub_wits,
+                new_share: &acc_coeffs,
+                new_salt: &new_salt,
+            };
+            let acc_proof = prove_reshare_accumulate(&acc_stmt, &acc_wit).unwrap();
+
+            // Forged C_j^(2) paired with honest proof must be rejected on-chain!
+            if recv_id == 1 {
+                let mut forged_comm = new_comm;
+                forged_comm[0] ^= 1;
+                let bad_acc_tx = sign_passkey_tx(
+                    signers[signer_idx].acct,
+                    &signers[signer_idx].cid,
+                    signers[signer_idx].nonce,
+                    SystemPrimitivePayload::CommitResharedEpoch {
+                        key_slot: ThresholdKeySlot::Ica,
+                        target_epoch: 2,
+                        receiver_id: recv_id,
+                        new_share_commitment: ByteArray::new(forged_comm),
+                        acc_proof: ByteBuf::from(acc_proof.clone()),
+                    },
+                    Some(&signers[signer_idx].passkey_sk),
+                    None,
+                );
+                assert!(chain
+                    .produce_and_finalize_block(proposer, vec![bad_acc_tx])
+                    .unwrap_err()
+                    .contains("INVALID_ACC_PROOF"));
+            }
+
             let s = &mut signers[signer_idx];
             commit_txs.push(sign_passkey_tx(
-                s.0,
-                &s.1,
-                s.5,
+                s.acct,
+                &s.cid,
+                s.nonce,
                 SystemPrimitivePayload::CommitResharedEpoch {
                     key_slot: ThresholdKeySlot::Ica,
                     target_epoch: 2,
                     receiver_id: recv_id,
-                    new_share_commitment: ByteArray::new([0xE2 + recv_id as u8; 32]),
-                    acc_proof: ByteBuf::from(vec![0xAC, 0xC0, recv_id as u8]),
+                    new_share_commitment: ByteArray::new(new_comm),
+                    acc_proof: ByteBuf::from(acc_proof),
                 },
-                Some(&s.2),
+                Some(&s.passkey_sk),
                 None,
             ));
-            s.5 += 1;
+            s.nonce += 1;
         }
         let b4 = chain.produce_and_finalize_block(proposer, commit_txs).unwrap();
         verify_finalized_block(&b4, Some(&b3), &chain.fast_consensus.pk).unwrap();
@@ -6193,9 +6450,40 @@ mod tests {
             CommitteeEpochPhase::SelfTest { .. }
         ));
 
-        // Phase 4: reshare real ML-DSA-65 shares (2-of-3 -> 3-of-4) and sign the self-test digest.
-        let (tr2, reps2) =
-            reshare_to_new_committee(&tr1, &reps1, &[1, 2], 3, 4, &mut rng).unwrap();
+        // Phase 4: Build epoch-2 ReplicaStates STRICTLY from the decrypted & ZK-verified shares
+        // `new_s1_shares`, negotiate fresh pairwise PRF books, and threshold-sign `selftest_digest`!
+        let mut new_prf_books = setup_pairwise_prf_network(4, &mut rng);
+        let mut reps2 = BTreeMap::new();
+        let mut s1_commitments2 = BTreeMap::new();
+        for &(recv_id, _) in &target_signer_indices {
+            let mut s1_blind = [Poly::ZERO; K];
+            for &d_id in &qual_dealers {
+                let lam = old_lambdas[&d_id];
+                for k_idx in 0..K {
+                    s1_blind[k_idx] =
+                        s1_blind[k_idx].add(&dealt_blind_shares[&d_id][&recv_id][k_idx].scale(lam));
+                }
+            }
+            let s1_share = new_s1_shares[&recv_id];
+            let ca = mat_vec_mul(&tr1.a_hat, &s1_share);
+            let cb = mat_vec_mul_k(&tr1.pedersen_b_hat, &s1_blind);
+            s1_commitments2.insert(recv_id, core::array::from_fn(|k| ca[k].add(&cb[k])));
+            reps2.insert(
+                recv_id,
+                crate::dkg::ReplicaState {
+                    node_id: recv_id,
+                    s1_share,
+                    s1_blind,
+                    prf_book: new_prf_books.remove(&recv_id).unwrap(),
+                },
+            );
+        }
+        let mut tr2 = tr1.clone();
+        tr2.threshold = 3;
+        tr2.num_parties = 4;
+        tr2.generation = 2;
+        tr2.s1_commitments = s1_commitments2;
+
         let new_quorum = [1u32, 3, 4];
         let mut stash = PqPreSignatureStash::new(4);
         let mut selftest_sig = None;
@@ -6238,19 +6526,18 @@ mod tests {
         }
         let valid_sig = selftest_sig.expect("new 3-of-4 committee produced valid self-test sig");
 
-        // Corrupted self-test signature must be rejected by the independent fips204 check.
         let mut bad_sig = valid_sig;
         bad_sig[0] ^= 0xFF;
         let bad_act = sign_passkey_tx(
-            signers[0].0,
-            &signers[0].1,
-            signers[0].5,
+            signers[0].acct,
+            &signers[0].cid,
+            signers[0].nonce,
             SystemPrimitivePayload::ActivateResharedEpoch {
                 key_slot: ThresholdKeySlot::Ica,
                 target_epoch: 2,
                 test_msg_sig: ByteBuf::from(bad_sig.to_vec()),
             },
-            Some(&signers[0].2),
+            Some(&signers[0].passkey_sk),
             None,
         );
         assert!(chain
@@ -6258,20 +6545,19 @@ mod tests {
             .unwrap_err()
             .contains("SELFTEST_SIG_REJECTED"));
 
-        // Valid self-test signature promotes epoch 2 atomically.
         let ok_act = sign_passkey_tx(
-            signers[0].0,
-            &signers[0].1,
-            signers[0].5,
+            signers[0].acct,
+            &signers[0].cid,
+            signers[0].nonce,
             SystemPrimitivePayload::ActivateResharedEpoch {
                 key_slot: ThresholdKeySlot::Ica,
                 target_epoch: 2,
                 test_msg_sig: ByteBuf::from(valid_sig.to_vec()),
             },
-            Some(&signers[0].2),
+            Some(&signers[0].passkey_sk),
             None,
         );
-        signers[0].5 += 1;
+        signers[0].nonce += 1;
         let b5 = chain.produce_and_finalize_block(proposer, vec![ok_act]).unwrap();
         verify_finalized_block(&b5, Some(&b4), &chain.fast_consensus.pk).unwrap();
         phase34_blocks.push(b5.clone());
@@ -6281,7 +6567,7 @@ mod tests {
         assert_eq!(promoted.members, target_members);
         assert!(promoted.pending_reshare.is_none());
 
-        // Replay Phase 3 & 4 blocks and verify V8 snapshot round-trip + reward pool solvency.
+        // Replay Phase 3 & 4 blocks (re-verifying all Plonky3 ReshareAccAir proofs + fips204!).
         let (mut replayer2, _) = boot_test_sovereign_chain();
         let snap2: ChainLedgerSnapshot = from_compact_slice(&pre_phase34_snap).unwrap();
         replayer2.restore_ledger_snapshot(snap2).unwrap();
@@ -6306,28 +6592,23 @@ mod tests {
         use crate::chain_kernel::ChainLedgerSnapshot;
         use crate::clock::{unix_now_ms, ChainClock, SLOT_MS};
         use crate::committee::{
+            compute_mldsa_share_commitment, mldsa_share_from_u64, mldsa_share_to_u64,
             CommitteeEpochPhase, CommitteeEpochState, SigningFraudEvidence, ThresholdKeySlot,
-            ML_KEM_768_EK_BYTES, ML_KEM_MODULUS,
+            RESHARE_SELFTEST_SIG_CTX,
         };
         use crate::p2p_node::WireSigShareBundle;
-        use crate::ring::{Poly, K, L};
+        use crate::ring::{mat_vec_mul, mat_vec_mul_k, Poly, K, L, Q};
+        use crate::shamir::{lagrange_coefficients, setup_pairwise_prf_network, share_poly_vec};
         use crate::signer::ThresholdSigShareBundle;
         use crate::stable_codec::{from_compact_slice, to_canonical_compact_vec};
-        use serde_bytes::{ByteArray, ByteBuf};
-        use sha3::{Digest as _, Sha3_256};
-
-        let make_kem_ek = |seed: u8| -> Vec<u8> {
-            let mut ek = vec![0u8; ML_KEM_768_EK_BYTES];
-            for (i, chunk) in ek[..1_152].chunks_exact_mut(3).enumerate() {
-                let c0 = ((i as u16).wrapping_mul(19).wrapping_add(seed as u16)) % ML_KEM_MODULUS;
-                let c1 = ((i as u16).wrapping_mul(37).wrapping_add((seed as u16) * 7)) % ML_KEM_MODULUS;
-                chunk[0] = (c0 & 0xFF) as u8;
-                chunk[1] = ((c0 >> 8) as u8) | (((c1 & 0x0F) as u8) << 4);
-                chunk[2] = (c1 >> 4) as u8;
-            }
-            ek[1_152..].fill(seed);
-            ek
+        use qtn_zk::{
+            compute_subshare_commitment, decrypt_and_verify_subshare,
+            encrypt_subshare_deterministic, ml_kem_768_keygen_from_seed, prove_reshare_accumulate,
+            prove_reshare_deal, ReshareAccStatement, ReshareAccWitness, ReshareDealStatement,
+            ReshareDealWitness, ShareProfile,
         };
+        use serde_bytes::{ByteArray, ByteBuf};
+
         let assert_supply_conserved = |c: &QuantumTrustChain| {
             let sum: u64 = c.accounts.values().fold(0u64, |acc, a| {
                 acc + a.liquid_uqtn + a.locked_bond_uqtn + a.delegated_uqtn + a.unbonding_uqtn
@@ -6339,158 +6620,328 @@ mod tests {
         let (mut chain, _) = boot_test_sovereign_chain();
         let proposer = AccountId::GATEWAY_PROPOSER;
 
-        // Open and register 6 L2 signers with 200 QTN bond each.
+        // Open and register 7 L2 signers with 200 QTN bond each and real ML-KEM-768 keypairs.
+        struct SignerRec {
+            acct: AccountId,
+            cid: String,
+            passkey_sk: ml_dsa_65::PrivateKey,
+            auth_pk: [u8; 1952],
+            auth_sk: [u8; 4032],
+            kem_ek: Vec<u8>,
+            kem_dk: Vec<u8>,
+            nonce: u64,
+        }
         let mut signers = Vec::new();
-        for idx in 1..=6u8 {
+        for idx in 1..=7u8 {
             let cid = format!("l2-{idx}");
-            let (acct, sk) = open_test_staker(&mut chain, &mut rng, &cid, 200 * MICRO_QTN);
+            let (acct, passkey_sk) = open_test_staker(&mut chain, &mut rng, &cid, 200 * MICRO_QTN);
             chain.faucet_credit_devnet(acct, None, 0, 0, 500).unwrap();
             let (auth_pk, auth_sk) = keygen_ml_dsa_65(&mut rng);
-            signers.push((
+            let (ek, dk) = ml_kem_768_keygen_from_seed([idx; 32], [idx.wrapping_add(0x70); 32]);
+            signers.push(SignerRec {
                 acct,
                 cid,
-                sk,
-                auth_pk.into_bytes(),
-                auth_sk.into_bytes(),
-                make_kem_ek(idx),
-                1u64,
-            ));
+                passkey_sk,
+                auth_pk: auth_pk.into_bytes(),
+                auth_sk: auth_sk.into_bytes(),
+                kem_ek: ek.to_vec(),
+                kem_dk: dk.to_vec(),
+                nonce: 1,
+            });
         }
         let mut reg_txs = Vec::new();
         for (i, s) in signers.iter_mut().enumerate() {
             reg_txs.push(sign_passkey_tx(
-                s.0,
-                &s.1,
-                s.6,
+                s.acct,
+                &s.cid,
+                s.nonce,
                 SystemPrimitivePayload::RegisterL2Signer {
-                    auth_pk: ByteArray::new(s.3),
-                    kem_ek: ByteBuf::from(s.5.clone()),
+                    auth_pk: ByteArray::new(s.auth_pk),
+                    kem_ek: ByteBuf::from(s.kem_ek.clone()),
                     endpoint_hint: format!("10.1.0.{}:9200", i + 1),
                 },
-                Some(&s.2),
+                Some(&s.passkey_sk),
                 None,
             ));
-            s.6 += 1;
+            s.nonce += 1;
         }
         let _ = chain.produce_and_finalize_block(proposer, reg_txs).unwrap();
 
-        let (tr_root, _) = run_distributed_keygen("root-slash-test", 2, 3, &mut rng);
+        // Bootstrap Root (2-of-3 on {s1, s2, s3}) and Ica (2-of-3 on {s1, s3, s6}) with real shares.
+        let (tr_root, reps_root) = run_distributed_keygen("root-slash-test", 2, 3, &mut rng);
+        let root_salts: BTreeMap<NodeId, [u8; 32]> =
+            (1..=3u32).map(|id| (id, [0x20 + id as u8; 32])).collect();
+        let root_comms: BTreeMap<NodeId, ByteArray<32>> = (1..=3u32)
+            .map(|id| {
+                let c = compute_mldsa_share_commitment(
+                    ThresholdKeySlot::Root,
+                    1,
+                    id,
+                    &reps_root[&id].s1_share,
+                    &root_salts[&id],
+                )
+                .unwrap();
+                (id, ByteArray::new(c))
+            })
+            .collect();
         chain
             .bootstrap_committee_epoch(CommitteeEpochState {
                 key_slot: ThresholdKeySlot::Root,
                 epoch: 1,
                 threshold: 2,
                 public_key_bytes: ByteBuf::from(tr_root.pk_bytes.to_vec()),
-                members: [(1, signers[0].0), (2, signers[1].0), (3, signers[2].0)].into(),
-                share_commitments: (1..=3u32)
-                    .map(|id| (id, ByteArray::new([id as u8; 32])))
-                    .collect(),
+                members: [
+                    (1, signers[0].acct),
+                    (2, signers[1].acct),
+                    (3, signers[2].acct),
+                ]
+                .into(),
+                share_commitments: root_comms.clone(),
                 pending_reshare: None,
             })
             .unwrap();
+
+        let (tr_ica, reps_ica) = run_distributed_keygen("ica-timeout-test", 2, 3, &mut rng);
+        let ica_salts: BTreeMap<NodeId, [u8; 32]> =
+            (1..=3u32).map(|id| (id, [0x40 + id as u8; 32])).collect();
+        let ica_comms: BTreeMap<NodeId, ByteArray<32>> = (1..=3u32)
+            .map(|id| {
+                let c = compute_mldsa_share_commitment(
+                    ThresholdKeySlot::Ica,
+                    1,
+                    id,
+                    &reps_ica[&id].s1_share,
+                    &ica_salts[&id],
+                )
+                .unwrap();
+                (id, ByteArray::new(c))
+            })
+            .collect();
         chain
             .bootstrap_committee_epoch(CommitteeEpochState {
-                key_slot: ThresholdKeySlot::VetKd,
+                key_slot: ThresholdKeySlot::Ica,
                 epoch: 1,
                 threshold: 2,
-                public_key_bytes: ByteBuf::from(vec![0x7E; 32]),
-                members: [(1, signers[0].0), (2, signers[2].0), (3, signers[5].0)].into(),
-                share_commitments: (1..=3u32)
-                    .map(|id| (id, ByteArray::new([0x80 + id as u8; 32])))
-                    .collect(),
+                public_key_bytes: ByteBuf::from(tr_ica.pk_bytes.to_vec()),
+                members: [
+                    (1, signers[0].acct),
+                    (2, signers[2].acct),
+                    (3, signers[5].acct),
+                ]
+                .into(),
+                share_commitments: ica_comms.clone(),
                 pending_reshare: None,
             })
             .unwrap();
+
+        // Helper building a real Plonky3 dealing + FIPS 203 ML-KEM-768 ciphertexts for one dealer.
+        #[allow(clippy::too_many_arguments)]
+        let build_real_dealing = |slot: ThresholdKeySlot,
+                                  dealer_id: NodeId,
+                                  old_sh: &[Poly; L],
+                                  old_salt: &[u8; 32],
+                                  old_comm: &[u8; 32],
+                                  target_threshold: usize,
+                                  target_eks: &[(NodeId, Vec<u8>)],
+                                  corrupt_ct_for: Option<NodeId>,
+                                  seed_tag: u8,
+                                  rng: &mut ChaCha20Rng|
+         -> (
+            BTreeMap<NodeId, ByteArray<32>>,
+            BTreeMap<NodeId, ByteArray<32>>,
+            Vec<u8>,
+            BTreeMap<NodeId, ([u8; 32], Vec<u8>)>,
+        ) {
+            let old_u64 = mldsa_share_to_u64(old_sh);
+            let poly_s1 = share_poly_vec(old_sh, target_threshold, target_eks.len(), rng);
+            let mut sub_wit = BTreeMap::new();
+            let mut sub_raw = BTreeMap::new();
+            let mut sub_ba = BTreeMap::new();
+            let mut ct_digs = BTreeMap::new();
+            let mut ct_data = BTreeMap::new();
+            for (recv_id, ek) in target_eks {
+                let u = mldsa_share_to_u64(&poly_s1[recv_id]);
+                let salt = [seed_tag.wrapping_add(*recv_id as u8); 32];
+                let d = compute_subshare_commitment(
+                    slot.tag_byte(),
+                    ShareProfile::MlDsa65,
+                    2,
+                    dealer_id,
+                    *recv_id,
+                    &u,
+                    &salt,
+                )
+                .unwrap();
+                let m = [seed_tag.wrapping_mul(3).wrapping_add(*recv_id as u8); 32];
+                // Optionally encrypt a CORRUPTED sub-share (valid KEM + AEAD, wrong opening for D_{i,j})!
+                let mut enc_u = u.clone();
+                if corrupt_ct_for == Some(*recv_id) {
+                    enc_u[0] = (enc_u[0] + 1) % (Q as u64);
+                }
+                let (ct, dig) = encrypt_subshare_deterministic(
+                    slot.tag_byte(),
+                    ShareProfile::MlDsa65,
+                    2,
+                    dealer_id,
+                    *recv_id,
+                    &d,
+                    ek,
+                    &m,
+                    &enc_u,
+                    &salt,
+                )
+                .unwrap();
+                sub_wit.insert(*recv_id, (u, salt));
+                sub_raw.insert(*recv_id, d);
+                sub_ba.insert(*recv_id, ByteArray::new(d));
+                ct_digs.insert(*recv_id, ByteArray::new(dig));
+                ct_data.insert(*recv_id, (m, ct));
+            }
+            let stmt = ReshareDealStatement {
+                key_slot_tag: slot.tag_byte(),
+                profile: ShareProfile::MlDsa65,
+                old_epoch: 1,
+                target_epoch: 2,
+                dealer_id,
+                target_threshold,
+                old_commitment: old_comm,
+                subshare_commitments: &sub_raw,
+            };
+            let wit = ReshareDealWitness {
+                old_share: &old_u64,
+                old_salt,
+                subshares: &sub_wit,
+            };
+            let proof = prove_reshare_deal(&stmt, &wit).unwrap();
+            (sub_ba, ct_digs, proof, ct_data)
+        };
 
         let snap_before_slashes = to_canonical_compact_vec(&chain.export_ledger_snapshot()).unwrap();
         let mut blocks = Vec::new();
 
-        // A. False complaint slashes complainant s4 by 25% (50 QTN) and keeps 28-day cooldown flag.
-        let ct_valid = b"valid-mlkem768-ciphertext-for-s4".to_vec();
-        let ct_valid_digest: [u8; 32] = Sha3_256::digest(&ct_valid).into();
-        let t_a: BTreeMap<NodeId, AccountId> =
-            [(1, signers[0].0), (2, signers[1].0), (3, signers[3].0)].into();
+        // A. False complaint: honest dealer 1 sends valid ML-KEM-768 ciphertext to receiver 3 (s4);
+        //    malicious s4 files false complaint; on-chain FIPS 203 Encaps_internal + AEAD + Poseidon2
+        //    replay returns Ok(true) -> slashes complainant s4 by 25% (50 QTN) and aborts round!
+        let target_a_eks = vec![
+            (1u32, signers[0].kem_ek.clone()),
+            (2, signers[1].kem_ek.clone()),
+            (3, signers[3].kem_ek.clone()),
+        ];
+        let t_a: BTreeMap<NodeId, AccountId> = [
+            (1, signers[0].acct),
+            (2, signers[1].acct),
+            (3, signers[3].acct),
+        ]
+        .into();
+        let (d1_sub, d1_dig, d1_proof, d1_cts) = build_real_dealing(
+            ThresholdKeySlot::Root,
+            1,
+            &reps_root[&1].s1_share,
+            &root_salts[&1],
+            &root_comms[&1],
+            2,
+            &target_a_eks,
+            None,
+            0x11,
+            &mut rng,
+        );
+        let (d2_sub, d2_dig, d2_proof, _) = build_real_dealing(
+            ThresholdKeySlot::Root,
+            2,
+            &reps_root[&2].s1_share,
+            &root_salts[&2],
+            &root_comms[&2],
+            2,
+            &target_a_eks,
+            None,
+            0x22,
+            &mut rng,
+        );
         let mut txs_a = vec![sign_passkey_tx(
-            signers[0].0,
-            &signers[0].1,
-            signers[0].6,
+            signers[0].acct,
+            &signers[0].cid,
+            signers[0].nonce,
             SystemPrimitivePayload::ProposeCommitteeRotation {
                 key_slot: ThresholdKeySlot::Root,
                 target_members: t_a,
                 new_threshold: 2,
             },
-            Some(&signers[0].2),
+            Some(&signers[0].passkey_sk),
             None,
         )];
-        signers[0].6 += 1;
-        for (idx, d_id) in [(0usize, 1u32), (1usize, 2u32)] {
+        signers[0].nonce += 1;
+        for (idx, d_id, sub, dig, prf) in [
+            (0usize, 1u32, d1_sub, d1_dig, d1_proof),
+            (1usize, 2u32, d2_sub, d2_dig, d2_proof),
+        ] {
             let s = &mut signers[idx];
             txs_a.push(sign_passkey_tx(
-                s.0,
-                &s.1,
-                s.6,
+                s.acct,
+                &s.cid,
+                s.nonce,
                 SystemPrimitivePayload::SubmitReshareDealing {
                     key_slot: ThresholdKeySlot::Root,
                     target_epoch: 2,
                     dealer_id: d_id,
-                    subshare_commitments: (1..=3u32).map(|j| (j, ByteArray::new([j as u8; 32]))).collect(),
-                    ciphertext_digests: (1..=3u32).map(|j| (j, ByteArray::new(ct_valid_digest))).collect(),
-                    deal_proof: ByteBuf::from(vec![0xAA, d_id as u8]),
+                    subshare_commitments: sub,
+                    ciphertext_digests: dig,
+                    deal_proof: ByteBuf::from(prf),
                 },
-                Some(&s.2),
+                Some(&s.passkey_sk),
                 None,
             ));
-            s.6 += 1;
+            s.nonce += 1;
         }
         txs_a.push(sign_passkey_tx(
-            signers[3].0,
-            &signers[3].1,
-            signers[3].6,
+            signers[3].acct,
+            &signers[3].cid,
+            signers[3].nonce,
             SystemPrimitivePayload::FileReshareComplaint {
                 key_slot: ThresholdKeySlot::Root,
                 target_epoch: 2,
                 dealer_id: 1,
                 receiver_id: 3,
             },
-            Some(&signers[3].2),
+            Some(&signers[3].passkey_sk),
             None,
         ));
-        signers[3].6 += 1;
+        signers[3].nonce += 1;
+        let (m_valid, ct_valid) = &d1_cts[&3];
         txs_a.push(sign_passkey_tx(
-            signers[0].0,
-            &signers[0].1,
-            signers[0].6,
+            signers[0].acct,
+            &signers[0].cid,
+            signers[0].nonce,
             SystemPrimitivePayload::RespondReshareComplaint {
                 key_slot: ThresholdKeySlot::Root,
                 target_epoch: 2,
                 receiver_id: 3,
-                kem_seed_m: ByteArray::new([0x33u8; 32]),
+                kem_seed_m: ByteArray::new(*m_valid),
                 ciphertext_bytes: ByteBuf::from(ct_valid.clone()),
             },
-            Some(&signers[0].2),
+            Some(&signers[0].passkey_sk),
             None,
         ));
-        signers[0].6 += 1;
+        signers[0].nonce += 1;
         let ba = chain.produce_and_finalize_block(proposer, txs_a).unwrap();
         verify_finalized_block(&ba, None, &chain.fast_consensus.pk).unwrap();
         blocks.push(ba.clone());
-        assert_eq!(chain.accounts[&signers[3].0].locked_bond_uqtn, 150 * MICRO_QTN);
-        assert!(!chain.l2_signers[&signers[3].0].active);
-        assert!(chain.accounts[&signers[3].0].is_l2_signer, "28d cooldown stays locked");
+        assert_eq!(chain.accounts[&signers[3].acct].locked_bond_uqtn, 150 * MICRO_QTN);
+        assert!(!chain.l2_signers[&signers[3].acct].active);
+        assert!(chain.accounts[&signers[3].acct].is_l2_signer, "28d cooldown stays locked");
         assert!(chain.committee_epochs[&ThresholdKeySlot::Root].pending_reshare.is_none());
         assert_supply_conserved(&chain);
 
         // Slashed signer cannot self-reactivate via RegisterL2Signer.
         let rej_tx = sign_passkey_tx(
-            signers[3].0,
-            &signers[3].1,
-            signers[3].6,
+            signers[3].acct,
+            &signers[3].cid,
+            signers[3].nonce,
             SystemPrimitivePayload::RegisterL2Signer {
-                auth_pk: ByteArray::new(signers[3].3),
-                kem_ek: ByteBuf::from(signers[3].5.clone()),
+                auth_pk: ByteArray::new(signers[3].auth_pk),
+                kem_ek: ByteBuf::from(signers[3].kem_ek.clone()),
                 endpoint_hint: "10.1.0.4:9200".into(),
             },
-            Some(&signers[3].2),
+            Some(&signers[3].passkey_sk),
             None,
         );
         assert!(chain
@@ -6498,76 +6949,200 @@ mod tests {
             .unwrap_err()
             .contains("L2_SIGNER_JAILED_AFTER_SLASH"));
 
-        // B. Bad ciphertext response slashes dealer s2 by 25% (50 QTN).
-        let t_b: BTreeMap<NodeId, AccountId> =
-            [(1, signers[0].0), (2, signers[1].0), (3, signers[4].0)].into();
+        // B. Bad ciphertext dealer fraud: dealer 2 proves valid ReshareDealAir, but encrypts a
+        //    corrupted sub-share to receiver 3 (s5)! Receiver decrypts & fails commitment check,
+        //    files complaint; on-chain FIPS 203 Encaps_internal replay detects wrong Poseidon2
+        //    opening -> slashes dealer 2 (s2) by 25% (50 QTN) and aborts round!
+        let target_b_eks = vec![
+            (1u32, signers[0].kem_ek.clone()),
+            (2, signers[2].kem_ek.clone()),
+            (3, signers[4].kem_ek.clone()),
+        ];
+        let t_b: BTreeMap<NodeId, AccountId> = [
+            (1, signers[0].acct),
+            (2, signers[2].acct),
+            (3, signers[4].acct),
+        ]
+        .into();
+        let (b_d1_sub, b_d1_dig, b_d1_proof, _) = build_real_dealing(
+            ThresholdKeySlot::Root,
+            1,
+            &reps_root[&1].s1_share,
+            &root_salts[&1],
+            &root_comms[&1],
+            2,
+            &target_b_eks,
+            None,
+            0x33,
+            &mut rng,
+        );
+        let (b_d2_sub, b_d2_dig, b_d2_proof, b_d2_cts) = build_real_dealing(
+            ThresholdKeySlot::Root,
+            2,
+            &reps_root[&2].s1_share,
+            &root_salts[&2],
+            &root_comms[&2],
+            2,
+            &target_b_eks,
+            Some(3), // corrupt encrypted sub-share for receiver 3!
+            0x44,
+            &mut rng,
+        );
+        // Verify receiver 3 genuinely detects the corruption upon ML-KEM-768 decryption.
+        assert!(decrypt_and_verify_subshare(
+            ThresholdKeySlot::Root.tag_byte(),
+            ShareProfile::MlDsa65,
+            2,
+            2,
+            3,
+            &b_d2_sub[&3],
+            &b_d2_dig[&3],
+            &signers[4].kem_dk,
+            &b_d2_cts[&3].1,
+        )
+        .unwrap_err()
+        .contains("SUBSHARE_COMMITMENT_MISMATCH"));
+
         let mut txs_b = vec![sign_passkey_tx(
-            signers[0].0,
-            &signers[0].1,
-            signers[0].6,
+            signers[0].acct,
+            &signers[0].cid,
+            signers[0].nonce,
             SystemPrimitivePayload::ProposeCommitteeRotation {
                 key_slot: ThresholdKeySlot::Root,
                 target_members: t_b,
                 new_threshold: 2,
             },
-            Some(&signers[0].2),
+            Some(&signers[0].passkey_sk),
             None,
         )];
-        signers[0].6 += 1;
-        for (idx, d_id) in [(0usize, 1u32), (1usize, 2u32)] {
+        signers[0].nonce += 1;
+        for (idx, d_id, sub, dig, prf) in [
+            (0usize, 1u32, b_d1_sub, b_d1_dig, b_d1_proof),
+            (1usize, 2u32, b_d2_sub, b_d2_dig, b_d2_proof),
+        ] {
             let s = &mut signers[idx];
             txs_b.push(sign_passkey_tx(
-                s.0,
-                &s.1,
-                s.6,
+                s.acct,
+                &s.cid,
+                s.nonce,
                 SystemPrimitivePayload::SubmitReshareDealing {
                     key_slot: ThresholdKeySlot::Root,
                     target_epoch: 2,
                     dealer_id: d_id,
-                    subshare_commitments: (1..=3u32).map(|j| (j, ByteArray::new([j as u8; 32]))).collect(),
-                    ciphertext_digests: (1..=3u32).map(|j| (j, ByteArray::new(ct_valid_digest))).collect(),
-                    deal_proof: ByteBuf::from(vec![0xBB, d_id as u8]),
+                    subshare_commitments: sub,
+                    ciphertext_digests: dig,
+                    deal_proof: ByteBuf::from(prf),
                 },
-                Some(&s.2),
+                Some(&s.passkey_sk),
                 None,
             ));
-            s.6 += 1;
+            s.nonce += 1;
         }
         txs_b.push(sign_passkey_tx(
-            signers[4].0,
-            &signers[4].1,
-            signers[4].6,
+            signers[4].acct,
+            &signers[4].cid,
+            signers[4].nonce,
             SystemPrimitivePayload::FileReshareComplaint {
                 key_slot: ThresholdKeySlot::Root,
                 target_epoch: 2,
                 dealer_id: 2,
                 receiver_id: 3,
             },
-            Some(&signers[4].2),
+            Some(&signers[4].passkey_sk),
             None,
         ));
-        signers[4].6 += 1;
+        signers[4].nonce += 1;
+        let (bad_m, bad_ct) = &b_d2_cts[&3];
         txs_b.push(sign_passkey_tx(
-            signers[1].0,
-            &signers[1].1,
-            signers[1].6,
+            signers[1].acct,
+            &signers[1].cid,
+            signers[1].nonce,
             SystemPrimitivePayload::RespondReshareComplaint {
                 key_slot: ThresholdKeySlot::Root,
                 target_epoch: 2,
                 receiver_id: 3,
-                kem_seed_m: ByteArray::new([0x44u8; 32]),
-                ciphertext_bytes: ByteBuf::from(b"tampered-ciphertext-wrong-digest".to_vec()),
+                kem_seed_m: ByteArray::new(*bad_m),
+                ciphertext_bytes: ByteBuf::from(bad_ct.clone()),
             },
-            Some(&signers[1].2),
+            Some(&signers[1].passkey_sk),
             None,
         ));
-        signers[1].6 += 1;
+        signers[1].nonce += 1;
         let bb = chain.produce_and_finalize_block(proposer, txs_b).unwrap();
         verify_finalized_block(&bb, Some(&ba), &chain.fast_consensus.pk).unwrap();
         blocks.push(bb.clone());
-        assert_eq!(chain.accounts[&signers[1].0].locked_bond_uqtn, 150 * MICRO_QTN);
-        assert!(!chain.l2_signers[&signers[1].0].active);
+        assert_eq!(chain.accounts[&signers[1].acct].locked_bond_uqtn, 150 * MICRO_QTN);
+        assert!(!chain.l2_signers[&signers[1].acct].active);
         assert_supply_conserved(&chain);
+
+        // B2. Multi-round convergence (<= f + 1 rounds): with malicious s4 and s2 ejected, honest
+        //     old dealers {1 (s1), 3 (s3)} restart Root rotation onto honest {s1, s5, s7} (2-of-3),
+        //     complete Phases 1-4 with real Plonky3 proofs + ML-KEM-768 + fips204 self-test!
+        let conv_target_indices = [(1u32, 0usize), (2, 4), (3, 6)];
+        let conv_target_members: BTreeMap<NodeId, AccountId> = conv_target_indices
+            .iter()
+            .map(|&(id, si)| (id, signers[si].acct))
+            .collect();
+        let conv_eks: Vec<(NodeId, Vec<u8>)> = conv_target_indices
+            .iter()
+            .map(|&(id, si)| (id, signers[si].kem_ek.clone()))
+            .collect();
+        let mut conv_blinds: BTreeMap<NodeId, BTreeMap<NodeId, [Poly; K]>> = BTreeMap::new();
+        let mut conv_cts: BTreeMap<(NodeId, NodeId), Vec<u8>> = BTreeMap::new();
+        let mut txs_conv1 = vec![sign_passkey_tx(
+            signers[0].acct,
+            &signers[0].cid,
+            signers[0].nonce,
+            SystemPrimitivePayload::ProposeCommitteeRotation {
+                key_slot: ThresholdKeySlot::Root,
+                target_members: conv_target_members.clone(),
+                new_threshold: 2,
+            },
+            Some(&signers[0].passkey_sk),
+            None,
+        )];
+        signers[0].nonce += 1;
+        for (idx, d_id, tag) in [(0usize, 1u32, 0x61u8), (2usize, 3u32, 0x71u8)] {
+            conv_blinds.insert(
+                d_id,
+                share_poly_vec(&reps_root[&d_id].s1_blind, 2, 3, &mut rng),
+            );
+            let (sub, dig, prf, cts) = build_real_dealing(
+                ThresholdKeySlot::Root,
+                d_id,
+                &reps_root[&d_id].s1_share,
+                &root_salts[&d_id],
+                &root_comms[&d_id],
+                2,
+                &conv_eks,
+                None,
+                tag,
+                &mut rng,
+            );
+            for (rid, (_, ct)) in cts {
+                conv_cts.insert((d_id, rid), ct);
+            }
+            let s = &mut signers[idx];
+            txs_conv1.push(sign_passkey_tx(
+                s.acct,
+                &s.cid,
+                s.nonce,
+                SystemPrimitivePayload::SubmitReshareDealing {
+                    key_slot: ThresholdKeySlot::Root,
+                    target_epoch: 2,
+                    dealer_id: d_id,
+                    subshare_commitments: sub,
+                    ciphertext_digests: dig,
+                    deal_proof: ByteBuf::from(prf),
+                },
+                Some(&s.passkey_sk),
+                None,
+            ));
+            s.nonce += 1;
+        }
+        let b_conv1 = chain.produce_and_finalize_block(proposer, txs_conv1).unwrap();
+        verify_finalized_block(&b_conv1, Some(&bb), &chain.fast_consensus.pk).unwrap();
+        blocks.push(b_conv1.clone());
 
         // C. Cryptographic COSE_Sign1 bundle equivocation slashes s1 by 50% (100 QTN).
         let sh = ThresholdSigShareBundle {
@@ -6576,8 +7151,12 @@ mod tests {
             masked_z_shares: vec![[Poly::ZERO; L]],
             masked_blind_shares: vec![[Poly::ZERO; K]],
         };
-        let b_ev1 = WireSigShareBundle::from_signed(&sh, &[1, 2, 3], b"tbs-one", &signers[0].4).unwrap();
-        let b_ev2 = WireSigShareBundle::from_signed(&sh, &[1, 2, 3], b"tbs-two", &signers[0].4).unwrap();
+        let b_ev1 =
+            WireSigShareBundle::from_signed(&sh, &[1, 2, 3], b"tbs-one", &signers[0].auth_sk)
+                .unwrap();
+        let b_ev2 =
+            WireSigShareBundle::from_signed(&sh, &[1, 2, 3], b"tbs-two", &signers[0].auth_sk)
+                .unwrap();
         let ev_cbor = cbor2::to_canonical_vec(&SigningFraudEvidence::BundleEquivocation {
             node_id: 1,
             bundle_a: b_ev1,
@@ -6589,40 +7168,40 @@ mod tests {
         })
         .unwrap();
         let fraud_tx = sign_passkey_tx(
-            signers[4].0,
-            &signers[4].1,
-            signers[4].6,
+            signers[4].acct,
+            &signers[4].cid,
+            signers[4].nonce,
             SystemPrimitivePayload::SubmitSigningFraudProof {
                 key_slot: ThresholdKeySlot::Root,
                 bundle_id: 999,
                 slot_idx: 0,
-                culprit_account: signers[0].0,
+                culprit_account: signers[0].acct,
                 evidence: ByteBuf::from(ev_cbor.clone()),
             },
-            Some(&signers[4].2),
+            Some(&signers[4].passkey_sk),
             None,
         );
-        signers[4].6 += 1;
+        signers[4].nonce += 1;
         let bc = chain.produce_and_finalize_block(proposer, vec![fraud_tx]).unwrap();
-        verify_finalized_block(&bc, Some(&bb), &chain.fast_consensus.pk).unwrap();
+        verify_finalized_block(&bc, Some(&b_conv1), &chain.fast_consensus.pk).unwrap();
         blocks.push(bc.clone());
-        assert_eq!(chain.accounts[&signers[0].0].locked_bond_uqtn, 100 * MICRO_QTN);
-        assert!(!chain.l2_signers[&signers[0].0].active);
+        assert_eq!(chain.accounts[&signers[0].acct].locked_bond_uqtn, 100 * MICRO_QTN);
+        assert!(!chain.l2_signers[&signers[0].acct].active);
         assert_supply_conserved(&chain);
 
         // Duplicate fraud proof is rejected.
         let dup_fraud = sign_passkey_tx(
-            signers[4].0,
-            &signers[4].1,
-            signers[4].6,
+            signers[4].acct,
+            &signers[4].cid,
+            signers[4].nonce,
             SystemPrimitivePayload::SubmitSigningFraudProof {
                 key_slot: ThresholdKeySlot::Root,
                 bundle_id: 999,
                 slot_idx: 0,
-                culprit_account: signers[0].0,
+                culprit_account: signers[0].acct,
                 evidence: ByteBuf::from(ev_cbor),
             },
-            Some(&signers[4].2),
+            Some(&signers[4].passkey_sk),
             None,
         );
         assert!(chain
@@ -6630,7 +7209,7 @@ mod tests {
             .unwrap_err()
             .contains("DUPLICATE_FRAUD_PROOF"));
 
-        // Replay blocks A, B, C from pre-slashing snapshot and assert identical state roots.
+        // Replay blocks A, B, B2, C from pre-slashing snapshot and assert identical state roots.
         let (mut replayer, _) = boot_test_sovereign_chain();
         let snap_pre: ChainLedgerSnapshot = from_compact_slice(&snap_before_slashes).unwrap();
         replayer.restore_ledger_snapshot(snap_pre).unwrap();
@@ -6639,91 +7218,335 @@ mod tests {
         }
         assert_eq!(replayer.aux_root(), chain.aux_root());
         assert_eq!(replayer.cumulative_slashed_uqtn, chain.cumulative_slashed_uqtn);
-        assert_eq!(replayer.total_liquid_and_locked_supply_uqtn, chain.total_liquid_and_locked_supply_uqtn);
+        assert_eq!(
+            replayer.total_liquid_and_locked_supply_uqtn,
+            chain.total_liquid_and_locked_supply_uqtn
+        );
+
+        // Finish Root convergence after ComplaintWindow closes -> epoch 2 promoted with real fips204!
+        let conv_cw = match chain.committee_epochs[&ThresholdKeySlot::Root]
+            .pending_reshare
+            .as_ref()
+            .unwrap()
+            .phase
+        {
+            CommitteeEpochPhase::ComplaintWindow { deadline_height } => deadline_height,
+            ref other => panic!("expected ComplaintWindow, got {other:?}"),
+        };
+        chain.clock = ChainClock::WallClock {
+            genesis_unix_ms: unix_now_ms() - (conv_cw + 5) * SLOT_MS,
+        };
+        let adv_conv = sign_passkey_tx(
+            signers[4].acct,
+            &signers[4].cid,
+            signers[4].nonce,
+            SystemPrimitivePayload::AdvanceResharePhase {
+                key_slot: ThresholdKeySlot::Root,
+            },
+            Some(&signers[4].passkey_sk),
+            None,
+        );
+        signers[4].nonce += 1;
+        let _ = chain.produce_and_finalize_block(proposer, vec![adv_conv]).unwrap();
+
+        let conv_qual = chain.committee_epochs[&ThresholdKeySlot::Root]
+            .pending_reshare
+            .as_ref()
+            .unwrap()
+            .qualified_dealers
+            .clone();
+        let conv_dealings = chain.committee_epochs[&ThresholdKeySlot::Root]
+            .pending_reshare
+            .as_ref()
+            .unwrap()
+            .dealings
+            .clone();
+        let conv_lams = lagrange_coefficients(&conv_qual);
+        let mut conv_new_s1 = BTreeMap::new();
+        let mut conv_commit_txs = Vec::new();
+        for &(rid, si) in &conv_target_indices {
+            let mut q_comms = BTreeMap::new();
+            let mut q_wits = BTreeMap::new();
+            let mut acc = vec![0u64; qtn_zk::MLDSA_COEFFS];
+            for &did in &conv_qual {
+                let d_com = *conv_dealings[&did].subshare_commitments[&rid];
+                let ct_dig = *conv_dealings[&did].ciphertext_digests[&rid];
+                let (u, slt) = decrypt_and_verify_subshare(
+                    ThresholdKeySlot::Root.tag_byte(),
+                    ShareProfile::MlDsa65,
+                    2,
+                    did,
+                    rid,
+                    &d_com,
+                    &ct_dig,
+                    &signers[si].kem_dk,
+                    &conv_cts[&(did, rid)],
+                )
+                .unwrap();
+                let lam = conv_lams[&did] as u64;
+                for k in 0..qtn_zk::MLDSA_COEFFS {
+                    acc[k] = ((acc[k] as u128 + (lam as u128) * (u[k] as u128)) % (Q as u128)) as u64;
+                }
+                q_comms.insert(did, d_com);
+                q_wits.insert(did, (u, slt));
+            }
+            let nsalt = [0x90 + rid as u8; 32];
+            let s1_poly = mldsa_share_from_u64(&acc).unwrap();
+            let ncom = compute_mldsa_share_commitment(
+                ThresholdKeySlot::Root,
+                2,
+                rid,
+                &s1_poly,
+                &nsalt,
+            )
+            .unwrap();
+            conv_new_s1.insert(rid, s1_poly);
+            let acc_prf = prove_reshare_accumulate(
+                &ReshareAccStatement {
+                    key_slot_tag: ThresholdKeySlot::Root.tag_byte(),
+                    profile: ShareProfile::MlDsa65,
+                    target_epoch: 2,
+                    receiver_id: rid,
+                    qualified_subshare_commitments: &q_comms,
+                    new_share_commitment: &ncom,
+                },
+                &ReshareAccWitness {
+                    qualified_subshares: &q_wits,
+                    new_share: &acc,
+                    new_salt: &nsalt,
+                },
+            )
+            .unwrap();
+            let s = &mut signers[si];
+            conv_commit_txs.push(sign_passkey_tx(
+                s.acct,
+                &s.cid,
+                s.nonce,
+                SystemPrimitivePayload::CommitResharedEpoch {
+                    key_slot: ThresholdKeySlot::Root,
+                    target_epoch: 2,
+                    receiver_id: rid,
+                    new_share_commitment: ByteArray::new(ncom),
+                    acc_proof: ByteBuf::from(acc_prf),
+                },
+                Some(&s.passkey_sk),
+                None,
+            ));
+            s.nonce += 1;
+        }
+        let _ = chain
+            .produce_and_finalize_block(proposer, conv_commit_txs)
+            .unwrap();
+        let root_st_digest = *chain.committee_epochs[&ThresholdKeySlot::Root]
+            .pending_reshare
+            .as_ref()
+            .unwrap()
+            .test_message_digest;
+        let mut prf2 = setup_pairwise_prf_network(3, &mut rng);
+        let mut root_reps2 = BTreeMap::new();
+        let mut root_sc2 = BTreeMap::new();
+        for &(rid, _) in &conv_target_indices {
+            let mut sb = [Poly::ZERO; K];
+            for &did in &conv_qual {
+                let lam = conv_lams[&did];
+                for k_i in 0..K {
+                    sb[k_i] = sb[k_i].add(&conv_blinds[&did][&rid][k_i].scale(lam));
+                }
+            }
+            let s1 = conv_new_s1[&rid];
+            let ca = mat_vec_mul(&tr_root.a_hat, &s1);
+            let cb = mat_vec_mul_k(&tr_root.pedersen_b_hat, &sb);
+            root_sc2.insert(rid, core::array::from_fn(|k| ca[k].add(&cb[k])));
+            root_reps2.insert(
+                rid,
+                crate::dkg::ReplicaState {
+                    node_id: rid,
+                    s1_share: s1,
+                    s1_blind: sb,
+                    prf_book: prf2.remove(&rid).unwrap(),
+                },
+            );
+        }
+        let mut tr_root2 = tr_root.clone();
+        tr_root2.generation = 2;
+        tr_root2.s1_commitments = root_sc2;
+        let mut st_stash = PqPreSignatureStash::new(3);
+        let mut root_sig = None;
+        for _ in 0..8 {
+            st_stash.replenish_bundle(
+                &tr_root2,
+                &root_reps2,
+                18,
+                NonceSamplingMode::MpcUniformDealerSum { num_dealers: 2 },
+                &mut rng,
+            );
+            let (pb, nonces) = st_stash.consume_bundle().unwrap();
+            let qset = [2u32, 3u32]; // sign using the newly added honest members {s5, s7}!
+            let shs: Vec<_> = qset
+                .iter()
+                .map(|&id| {
+                    replica_create_sig_share_bundle(
+                        &tr_root2,
+                        &root_reps2[&id],
+                        &pb,
+                        &nonces[&id],
+                        &qset,
+                        &root_st_digest,
+                        RESHARE_SELFTEST_SIG_CTX,
+                    )
+                })
+                .collect();
+            if let Ok(done) = aggregate_bundle_and_finalize(
+                &tr_root2,
+                &pb,
+                &qset,
+                &shs,
+                None,
+                None,
+                &root_st_digest,
+                RESHARE_SELFTEST_SIG_CTX,
+            ) {
+                root_sig = Some(done.signature);
+                break;
+            }
+        }
+        let act_root = sign_passkey_tx(
+            signers[4].acct,
+            &signers[4].cid,
+            signers[4].nonce,
+            SystemPrimitivePayload::ActivateResharedEpoch {
+                key_slot: ThresholdKeySlot::Root,
+                target_epoch: 2,
+                test_msg_sig: ByteBuf::from(root_sig.unwrap().to_vec()),
+            },
+            Some(&signers[4].passkey_sk),
+            None,
+        );
+        signers[4].nonce += 1;
+        let _ = chain.produce_and_finalize_block(proposer, vec![act_root]).unwrap();
+        assert_eq!(chain.committee_epochs[&ThresholdKeySlot::Root].epoch, 2);
 
         // D. Unanswered complaint timeout slashes silent dealer s3 by 25% (50 QTN) via AdvanceResharePhase.
-        let t_d: BTreeMap<NodeId, AccountId> = [(1, signers[2].0), (2, signers[4].0), (3, signers[5].0)].into();
+        let target_d_eks = vec![
+            (1u32, signers[2].kem_ek.clone()),
+            (2, signers[4].kem_ek.clone()),
+            (3, signers[5].kem_ek.clone()),
+        ];
+        let t_d: BTreeMap<NodeId, AccountId> = [
+            (1, signers[2].acct),
+            (2, signers[4].acct),
+            (3, signers[5].acct),
+        ]
+        .into();
+        let (d_s2_sub, d_s2_dig, d_s2_prf, _) = build_real_dealing(
+            ThresholdKeySlot::Ica,
+            2,
+            &reps_ica[&2].s1_share,
+            &ica_salts[&2],
+            &ica_comms[&2],
+            2,
+            &target_d_eks,
+            Some(2),
+            0x81,
+            &mut rng,
+        );
+        let (d_s3_sub, d_s3_dig, d_s3_prf, _) = build_real_dealing(
+            ThresholdKeySlot::Ica,
+            3,
+            &reps_ica[&3].s1_share,
+            &ica_salts[&3],
+            &ica_comms[&3],
+            2,
+            &target_d_eks,
+            None,
+            0x82,
+            &mut rng,
+        );
         let mut txs_d = vec![sign_passkey_tx(
-            signers[2].0,
-            &signers[2].1,
-            signers[2].6,
+            signers[2].acct,
+            &signers[2].cid,
+            signers[2].nonce,
             SystemPrimitivePayload::ProposeCommitteeRotation {
-                key_slot: ThresholdKeySlot::VetKd,
+                key_slot: ThresholdKeySlot::Ica,
                 target_members: t_d,
                 new_threshold: 2,
             },
-            Some(&signers[2].2),
+            Some(&signers[2].passkey_sk),
             None,
         )];
-        signers[2].6 += 1;
-        for (idx, d_id) in [(2usize, 2u32), (5usize, 3u32)] {
+        signers[2].nonce += 1;
+        for (idx, d_id, sub, dig, prf) in [
+            (2usize, 2u32, d_s2_sub, d_s2_dig, d_s2_prf),
+            (5usize, 3u32, d_s3_sub, d_s3_dig, d_s3_prf),
+        ] {
             let s = &mut signers[idx];
             txs_d.push(sign_passkey_tx(
-                s.0,
-                &s.1,
-                s.6,
+                s.acct,
+                &s.cid,
+                s.nonce,
                 SystemPrimitivePayload::SubmitReshareDealing {
-                    key_slot: ThresholdKeySlot::VetKd,
+                    key_slot: ThresholdKeySlot::Ica,
                     target_epoch: 2,
                     dealer_id: d_id,
-                    subshare_commitments: (1..=3u32).map(|j| (j, ByteArray::new([j as u8; 32]))).collect(),
-                    ciphertext_digests: (1..=3u32).map(|j| (j, ByteArray::new(ct_valid_digest))).collect(),
-                    deal_proof: ByteBuf::from(vec![0xCC, d_id as u8]),
+                    subshare_commitments: sub,
+                    ciphertext_digests: dig,
+                    deal_proof: ByteBuf::from(prf),
                 },
-                Some(&s.2),
+                Some(&s.passkey_sk),
                 None,
             ));
-            s.6 += 1;
+            s.nonce += 1;
         }
         txs_d.push(sign_passkey_tx(
-            signers[4].0,
-            &signers[4].1,
-            signers[4].6,
+            signers[4].acct,
+            &signers[4].cid,
+            signers[4].nonce,
             SystemPrimitivePayload::FileReshareComplaint {
-                key_slot: ThresholdKeySlot::VetKd,
+                key_slot: ThresholdKeySlot::Ica,
                 target_epoch: 2,
                 dealer_id: 2,
                 receiver_id: 2,
             },
-            Some(&signers[4].2),
+            Some(&signers[4].passkey_sk),
             None,
         ));
-        signers[4].6 += 1;
+        signers[4].nonce += 1;
         let bd1 = chain.produce_and_finalize_block(proposer, txs_d).unwrap();
-        let resp_deadline = chain.committee_epochs[&ThresholdKeySlot::VetKd]
+        let resp_deadline = chain.committee_epochs[&ThresholdKeySlot::Ica]
             .pending_reshare
             .as_ref()
             .unwrap()
             .complaints[0]
             .response_deadline_height;
         assert!(matches!(
-            chain.committee_epochs[&ThresholdKeySlot::VetKd]
+            chain.committee_epochs[&ThresholdKeySlot::Ica]
                 .pending_reshare
                 .as_ref()
                 .unwrap()
                 .phase,
             CommitteeEpochPhase::ComplaintWindow { .. }
         ));
-        // Jump wall clock past complaint response deadline and trigger timeout slash.
         chain.clock = ChainClock::WallClock {
             genesis_unix_ms: unix_now_ms() - (resp_deadline + 5) * SLOT_MS,
         };
         let pre_timeout_snap = to_canonical_compact_vec(&chain.export_ledger_snapshot()).unwrap();
         let adv_timeout = sign_passkey_tx(
-            signers[4].0,
-            &signers[4].1,
-            signers[4].6,
+            signers[4].acct,
+            &signers[4].cid,
+            signers[4].nonce,
             SystemPrimitivePayload::AdvanceResharePhase {
-                key_slot: ThresholdKeySlot::VetKd,
+                key_slot: ThresholdKeySlot::Ica,
             },
-            Some(&signers[4].2),
+            Some(&signers[4].passkey_sk),
             None,
         );
-        let bd2 = chain.produce_and_finalize_block(proposer, vec![adv_timeout]).unwrap();
+        let bd2 = chain
+            .produce_and_finalize_block(proposer, vec![adv_timeout])
+            .unwrap();
         verify_finalized_block(&bd2, Some(&bd1), &chain.fast_consensus.pk).unwrap();
-        assert_eq!(chain.accounts[&signers[2].0].locked_bond_uqtn, 150 * MICRO_QTN);
-        assert!(!chain.l2_signers[&signers[2].0].active);
-        assert!(chain.committee_epochs[&ThresholdKeySlot::VetKd].pending_reshare.is_none());
+        assert_eq!(chain.accounts[&signers[2].acct].locked_bond_uqtn, 150 * MICRO_QTN);
+        assert!(!chain.l2_signers[&signers[2].acct].active);
+        assert!(chain.committee_epochs[&ThresholdKeySlot::Ica].pending_reshare.is_none());
         assert_supply_conserved(&chain);
         assert_reward_pools_solvent(&chain);
 
@@ -6732,5 +7555,630 @@ mod tests {
         replayer_t.restore_ledger_snapshot(snap_t).unwrap();
         replayer_t.replay_block(&bd2, &chain.fast_consensus.pk).unwrap();
         assert_eq!(replayer_t.aux_root(), chain.aux_root());
+    }
+
+    #[test]
+    fn test_vetkd_dual_modulus_plonky3_resharing_and_sign_dispute_air() {
+        use crate::clock::{unix_now_ms, ChainClock, SLOT_MS};
+        use crate::committee::{
+            compute_mldsa_share_commitment, compute_vetkd_share_commitment, mldsa_share_to_u64,
+            verify_sign_dispute_proof, vetkd_share_from_u64, vetkd_share_to_u64,
+            CommitteeEpochPhase, CommitteeEpochState, ThresholdKeySlot, VetKdSelfTestAttestation,
+        };
+        use crate::fast_plane::{lagrange_qc, mod_qc, Q_C};
+        use crate::pq_vetkd::{
+            aggregate_encrypted_vetkd_shares, client_decrypt_with_vetkd_share,
+            generate_transport_keypair, pq_vetkd_encrypt, replica_derive_encrypted_vetkd_share,
+            run_pq_vetkd_dkg, ReplicaVetKdShare,
+        };
+        use crate::ring::{
+            compute_c_tilde, compute_mu, mat_vec_mul, mod_q, sample_in_ball, NttPoly, Poly, K, L,
+            Q,
+        };
+        use crate::shamir::{inv_mod_q, lagrange_coefficients, setup_pairwise_prf_network};
+        use crate::signer::ThresholdSignError;
+        use qtn_zk::{
+            compute_nonce_commitment, compute_subshare_commitment, decrypt_and_verify_subshare,
+            encrypt_subshare_deterministic, ml_kem_768_keygen_from_seed, prove_reshare_accumulate,
+            prove_reshare_deal, prove_sign_dispute, ReshareAccStatement, ReshareAccWitness,
+            ReshareDealStatement, ReshareDealWitness, ShareProfile, SignDisputeStatement,
+            SignDisputeWitness, VETKD_COEFFS,
+        };
+        use rand::RngExt;
+        use serde_bytes::{ByteArray, ByteBuf};
+
+        let mut rng = ChaCha20Rng::seed_from_u64(0x7E7D_2026);
+        let (mut chain, _) = boot_test_sovereign_chain();
+        let proposer = AccountId::GATEWAY_PROPOSER;
+
+        // ---------------------------------------------------------------------
+        // PART 1: Full PQ-vetKD (52-bit Q_C) On-Chain Plonky3 Resharing (2-of-3 -> 3-of-4)
+        // ---------------------------------------------------------------------
+        let mut signers = Vec::new();
+        for idx in 1..=5u8 {
+            let cid = format!("vk-{idx}");
+            let (acct, psk) = open_test_staker(&mut chain, &mut rng, &cid, 200 * MICRO_QTN);
+            chain.faucet_credit_devnet(acct, None, 0, 0, 500).unwrap();
+            let (apk, ask) = keygen_ml_dsa_65(&mut rng);
+            let (ek, dk) = ml_kem_768_keygen_from_seed([0xB0 + idx; 32], [0xC0 + idx; 32]);
+            signers.push((
+                acct,
+                cid,
+                psk,
+                apk.into_bytes(),
+                ask.into_bytes(),
+                ek.to_vec(),
+                dk.to_vec(),
+                1u64,
+            ));
+        }
+        let mut reg_txs = Vec::new();
+        for (i, s) in signers.iter_mut().enumerate() {
+            reg_txs.push(sign_passkey_tx(
+                s.0,
+                &s.1,
+                s.7,
+                SystemPrimitivePayload::RegisterL2Signer {
+                    auth_pk: ByteArray::new(s.3),
+                    kem_ek: ByteBuf::from(s.5.clone()),
+                    endpoint_hint: format!("10.2.0.{}:9300", i + 1),
+                },
+                Some(&s.2),
+                None,
+            ));
+            s.7 += 1;
+        }
+        let _ = chain.produce_and_finalize_block(proposer, reg_txs).unwrap();
+
+        // Boot epoch 1 (2-of-3) PQ-vetKD DKG and encrypt a secret BEFORE resharing!
+        let prf1 = setup_pairwise_prf_network(3, &mut rng);
+        let (mpk1, reps1) = run_pq_vetkd_dkg(2, 3, &prf1, &mut rng);
+        let secret_msg = b"QNT-M2-VetKD-Post-Reshare-Continuity-Secret!";
+        let scope = "qtn-m2-test-scope";
+        let identity = "alice:vault";
+        let ct_before_reshare = pq_vetkd_encrypt(&mpk1, scope, identity, secret_msg, &mut rng);
+        let mpk_cbor = cbor2::to_canonical_vec(&mpk1).unwrap();
+
+        let vk_salts1: BTreeMap<NodeId, [u8; 32]> =
+            (1..=3u32).map(|id| (id, [0x50 + id as u8; 32])).collect();
+        let vk_comms1: BTreeMap<NodeId, ByteArray<32>> = (1..=3u32)
+            .map(|id| {
+                let c = compute_vetkd_share_commitment(
+                    1,
+                    id,
+                    &reps1[&id].s0_share,
+                    &reps1[&id].s1_share,
+                    &vk_salts1[&id],
+                )
+                .unwrap();
+                (id, ByteArray::new(c))
+            })
+            .collect();
+        chain
+            .bootstrap_committee_epoch(CommitteeEpochState {
+                key_slot: ThresholdKeySlot::VetKd,
+                epoch: 1,
+                threshold: 2,
+                public_key_bytes: ByteBuf::from(mpk_cbor.clone()),
+                members: [(1, signers[0].0), (2, signers[1].0), (3, signers[2].0)].into(),
+                share_commitments: vk_comms1.clone(),
+                pending_reshare: None,
+            })
+            .unwrap();
+
+        // Propose 2-of-3 -> 3-of-4 VetKd rotation onto {s1, s2, s4, s5}.
+        let target_idx = [(1u32, 0usize), (2, 1), (3, 3), (4, 4)];
+        let target_members: BTreeMap<NodeId, AccountId> =
+            target_idx.iter().map(|&(id, si)| (id, signers[si].0)).collect();
+        let prop = sign_passkey_tx(
+            signers[0].0,
+            &signers[0].1,
+            signers[0].7,
+            SystemPrimitivePayload::ProposeCommitteeRotation {
+                key_slot: ThresholdKeySlot::VetKd,
+                target_members: target_members.clone(),
+                new_threshold: 3,
+            },
+            Some(&signers[0].2),
+            None,
+        );
+        signers[0].7 += 1;
+        let _ = chain.produce_and_finalize_block(proposer, vec![prop]).unwrap();
+
+        // Dealers 1 & 3 deal fresh degree-2 polynomials over Q_C, prove VetKdLinearAir, and encrypt
+        // 34.4 KB sub-shares via FIPS 203 ML-KEM-768.
+        let mut vk_cts: BTreeMap<(NodeId, NodeId), Vec<u8>> = BTreeMap::new();
+        let mut deal_txs = Vec::new();
+        for (si, did) in [(0usize, 1u32), (2usize, 3u32)] {
+            let old_u64 = vetkd_share_to_u64(&reps1[&did].s0_share, &reps1[&did].s1_share);
+            let mut c1 = vec![0u64; VETKD_COEFFS];
+            let mut c2 = vec![0u64; VETKD_COEFFS];
+            for k in 0..VETKD_COEFFS {
+                c1[k] = rng.random_range(0..Q_C) as u64;
+                c2[k] = rng.random_range(0..Q_C) as u64;
+            }
+            let mut sub_wit = BTreeMap::new();
+            let mut sub_raw = BTreeMap::new();
+            let mut sub_ba = BTreeMap::new();
+            let mut ct_digs = BTreeMap::new();
+            for &(rid, r_si) in &target_idx {
+                let x = rid as i128;
+                let u: Vec<u64> = (0..VETKD_COEFFS)
+                    .map(|k| {
+                        let v = mod_qc(
+                            old_u64[k] as i128 + x * (c1[k] as i128 + x * (c2[k] as i128)),
+                        );
+                        v as u64
+                    })
+                    .collect();
+                let slt = [(did as u8) * 19 + rid as u8; 32];
+                let d = compute_subshare_commitment(
+                    ThresholdKeySlot::VetKd.tag_byte(),
+                    ShareProfile::VetKd,
+                    2,
+                    did,
+                    rid,
+                    &u,
+                    &slt,
+                )
+                .unwrap();
+                let m = [(did as u8) * 29 + rid as u8; 32];
+                let (ct, dig) = encrypt_subshare_deterministic(
+                    ThresholdKeySlot::VetKd.tag_byte(),
+                    ShareProfile::VetKd,
+                    2,
+                    did,
+                    rid,
+                    &d,
+                    &signers[r_si].5,
+                    &m,
+                    &u,
+                    &slt,
+                )
+                .unwrap();
+                vk_cts.insert((did, rid), ct);
+                sub_wit.insert(rid, (u, slt));
+                sub_raw.insert(rid, d);
+                sub_ba.insert(rid, ByteArray::new(d));
+                ct_digs.insert(rid, ByteArray::new(dig));
+            }
+            let prf = prove_reshare_deal(
+                &ReshareDealStatement {
+                    key_slot_tag: ThresholdKeySlot::VetKd.tag_byte(),
+                    profile: ShareProfile::VetKd,
+                    old_epoch: 1,
+                    target_epoch: 2,
+                    dealer_id: did,
+                    target_threshold: 3,
+                    old_commitment: &vk_comms1[&did],
+                    subshare_commitments: &sub_raw,
+                },
+                &ReshareDealWitness {
+                    old_share: &old_u64,
+                    old_salt: &vk_salts1[&did],
+                    subshares: &sub_wit,
+                },
+            )
+            .unwrap();
+            let s = &mut signers[si];
+            deal_txs.push(sign_passkey_tx(
+                s.0,
+                &s.1,
+                s.7,
+                SystemPrimitivePayload::SubmitReshareDealing {
+                    key_slot: ThresholdKeySlot::VetKd,
+                    target_epoch: 2,
+                    dealer_id: did,
+                    subshare_commitments: sub_ba,
+                    ciphertext_digests: ct_digs,
+                    deal_proof: ByteBuf::from(prf),
+                },
+                Some(&s.2),
+                None,
+            ));
+            s.7 += 1;
+        }
+        let _ = chain.produce_and_finalize_block(proposer, deal_txs).unwrap();
+
+        let cw_dl = match chain.committee_epochs[&ThresholdKeySlot::VetKd]
+            .pending_reshare
+            .as_ref()
+            .unwrap()
+            .phase
+        {
+            CommitteeEpochPhase::ComplaintWindow { deadline_height } => deadline_height,
+            ref other => panic!("expected ComplaintWindow, got {other:?}"),
+        };
+        chain.clock = ChainClock::WallClock {
+            genesis_unix_ms: unix_now_ms() - (cw_dl + 5) * SLOT_MS,
+        };
+        let adv = sign_passkey_tx(
+            signers[0].0,
+            &signers[0].1,
+            signers[0].7,
+            SystemPrimitivePayload::AdvanceResharePhase {
+                key_slot: ThresholdKeySlot::VetKd,
+            },
+            Some(&signers[0].2),
+            None,
+        );
+        signers[0].7 += 1;
+        let _ = chain.produce_and_finalize_block(proposer, vec![adv]).unwrap();
+
+        // Phase 3: all 4 new members decrypt via ML-KEM-768, accumulate Lagrange sum mod Q_C,
+        // prove Plonky3 VetKdLinearAir `ReshareAccAir`, and commit C_j^(2)!
+        let q_dealers = chain.committee_epochs[&ThresholdKeySlot::VetKd]
+            .pending_reshare
+            .as_ref()
+            .unwrap()
+            .qualified_dealers
+            .clone();
+        let d_snap = chain.committee_epochs[&ThresholdKeySlot::VetKd]
+            .pending_reshare
+            .as_ref()
+            .unwrap()
+            .dealings
+            .clone();
+        let lams_qc = lagrange_qc(&q_dealers);
+
+        let mut prf2 = setup_pairwise_prf_network(4, &mut rng);
+        let mut mpk2 = mpk1.clone();
+        mpk2.threshold = 3;
+        mpk2.num_parties = 4;
+        let mut vk_reps2: BTreeMap<NodeId, ReplicaVetKdShare> = BTreeMap::new();
+        let mut acc_txs = Vec::new();
+        for &(rid, r_si) in &target_idx {
+            let mut q_comms = BTreeMap::new();
+            let mut q_wits = BTreeMap::new();
+            let mut acc = vec![0u64; VETKD_COEFFS];
+            for &did in &q_dealers {
+                let d_com = *d_snap[&did].subshare_commitments[&rid];
+                let ct_dig = *d_snap[&did].ciphertext_digests[&rid];
+                let (u, slt) = decrypt_and_verify_subshare(
+                    ThresholdKeySlot::VetKd.tag_byte(),
+                    ShareProfile::VetKd,
+                    2,
+                    did,
+                    rid,
+                    &d_com,
+                    &ct_dig,
+                    &signers[r_si].6,
+                    &vk_cts[&(did, rid)],
+                )
+                .unwrap();
+                let lam = lams_qc[&did] as i128;
+                for k in 0..VETKD_COEFFS {
+                    acc[k] = mod_qc(acc[k] as i128 + lam * (u[k] as i128)) as u64;
+                }
+                q_comms.insert(did, d_com);
+                q_wits.insert(did, (u, slt));
+            }
+            let (s0_new, s1_new) = vetkd_share_from_u64(&acc).unwrap();
+            let nsalt = [0xD0 + rid as u8; 32];
+            let ncom = compute_vetkd_share_commitment(2, rid, &s0_new, &s1_new, &nsalt).unwrap();
+            vk_reps2.insert(
+                rid,
+                ReplicaVetKdShare {
+                    node_id: rid,
+                    mpk: mpk2.clone(),
+                    s0_share: s0_new,
+                    s1_share: s1_new,
+                    prf_book: prf2.remove(&rid).unwrap(),
+                },
+            );
+            let acc_prf = prove_reshare_accumulate(
+                &ReshareAccStatement {
+                    key_slot_tag: ThresholdKeySlot::VetKd.tag_byte(),
+                    profile: ShareProfile::VetKd,
+                    target_epoch: 2,
+                    receiver_id: rid,
+                    qualified_subshare_commitments: &q_comms,
+                    new_share_commitment: &ncom,
+                },
+                &ReshareAccWitness {
+                    qualified_subshares: &q_wits,
+                    new_share: &acc,
+                    new_salt: &nsalt,
+                },
+            )
+            .unwrap();
+            let s = &mut signers[r_si];
+            acc_txs.push(sign_passkey_tx(
+                s.0,
+                &s.1,
+                s.7,
+                SystemPrimitivePayload::CommitResharedEpoch {
+                    key_slot: ThresholdKeySlot::VetKd,
+                    target_epoch: 2,
+                    receiver_id: rid,
+                    new_share_commitment: ByteArray::new(ncom),
+                    acc_proof: ByteBuf::from(acc_prf),
+                },
+                Some(&s.2),
+                None,
+            ));
+            s.7 += 1;
+        }
+        let _ = chain.produce_and_finalize_block(proposer, acc_txs).unwrap();
+
+        // Phase 4: Verify new 3-of-4 committee decrypts the PRE-RESHARING ciphertext!
+        let (tpk, tsk) = generate_transport_keypair(&mut rng);
+        let new_quorum = [1u32, 3u32, 4u32];
+        let enc_shares: Vec<_> = new_quorum
+            .iter()
+            .map(|&id| {
+                replica_derive_encrypted_vetkd_share(
+                    &vk_reps2[&id],
+                    &new_quorum,
+                    777,
+                    scope,
+                    identity,
+                    &ct_before_reshare,
+                    &tpk,
+                    &mut rng,
+                )
+                .unwrap()
+            })
+            .collect();
+        let agg = aggregate_encrypted_vetkd_shares(&enc_shares, 3).unwrap();
+        let recovered = client_decrypt_with_vetkd_share(&mpk2, &tsk, &ct_before_reshare, &agg)
+            .expect("new reshared 3-of-4 PQ-vetKD committee must decrypt epoch-1 ciphertext");
+        assert_eq!(recovered, secret_msg);
+
+        // Activate epoch 2 via VetKdSelfTestAttestation (reject under-threshold < 3, accept 3 valid).
+        let vk_digest = *chain.committee_epochs[&ThresholdKeySlot::VetKd]
+            .pending_reshare
+            .as_ref()
+            .unwrap()
+            .test_message_digest;
+        let mut cosigs = BTreeMap::new();
+        for &(rid, r_si) in &[(1u32, 0usize), (3u32, 3usize)] {
+            cosigs.insert(
+                rid,
+                VetKdSelfTestAttestation::sign_member(2, &vk_digest, &mpk_cbor, &signers[r_si].4)
+                    .unwrap(),
+            );
+        }
+        let short_att = cbor2::to_canonical_vec(&VetKdSelfTestAttestation {
+            cosignatures: cosigs.clone(),
+        })
+        .unwrap();
+        let bad_act = sign_passkey_tx(
+            signers[0].0,
+            &signers[0].1,
+            signers[0].7,
+            SystemPrimitivePayload::ActivateResharedEpoch {
+                key_slot: ThresholdKeySlot::VetKd,
+                target_epoch: 2,
+                test_msg_sig: ByteBuf::from(short_att),
+            },
+            Some(&signers[0].2),
+            None,
+        );
+        assert!(chain
+            .produce_and_finalize_block(proposer, vec![bad_act])
+            .unwrap_err()
+            .contains("SELFTEST_SIG_REJECTED"));
+
+        cosigs.insert(
+            4,
+            VetKdSelfTestAttestation::sign_member(2, &vk_digest, &mpk_cbor, &signers[4].4).unwrap(),
+        );
+        let ok_att = cbor2::to_canonical_vec(&VetKdSelfTestAttestation {
+            cosignatures: cosigs,
+        })
+        .unwrap();
+        let ok_act = sign_passkey_tx(
+            signers[0].0,
+            &signers[0].1,
+            signers[0].7,
+            SystemPrimitivePayload::ActivateResharedEpoch {
+                key_slot: ThresholdKeySlot::VetKd,
+                target_epoch: 2,
+                test_msg_sig: ByteBuf::from(ok_att),
+            },
+            Some(&signers[0].2),
+            None,
+        );
+        let _ = chain.produce_and_finalize_block(proposer, vec![ok_act]).unwrap();
+        assert_eq!(chain.committee_epochs[&ThresholdKeySlot::VetKd].epoch, 2);
+
+        // ---------------------------------------------------------------------
+        // PART 2: On-Demand `SignDisputeAir` Closes Compensated-Tampering Attribution!
+        // ---------------------------------------------------------------------
+        let (tr, reps) = run_distributed_keygen("sign-dispute-test", 2, 3, &mut rng);
+        let mut stash = PqPreSignatureStash::new(3);
+        stash.replenish_bundle(
+            &tr,
+            &reps,
+            4,
+            NonceSamplingMode::MpcUniformDealerSum { num_dealers: 2 },
+            &mut rng,
+        );
+        let (pub_b, nonces) = stash.consume_bundle().unwrap();
+        let qset = [1u32, 2u32];
+        let msg = b"tbs-cert-under-compensated-tamper";
+        let mut shares: Vec<_> = qset
+            .iter()
+            .map(|&id| {
+                replica_create_sig_share_bundle(&tr, &reps[&id], &pub_b, &nonces[&id], &qset, msg, b"")
+            })
+            .collect();
+
+        // Replica 2 executes a `-B^{-1} A delta` Pedersen-compensated tamper on slot 0.
+        let mut delta = [Poly::ZERO; L];
+        delta[0].0[0] = 777;
+        let a_delta = mat_vec_mul(&tr.a_hat, &delta);
+        let a_delta_hat: [NttPoly; K] = core::array::from_fn(|k| a_delta[k].ntt());
+        let q64 = Q as i64;
+        let b_inv: Vec<[[i64; K]; K]> = (0..256)
+            .map(|n| {
+                let mut a: [[i64; K]; K] =
+                    core::array::from_fn(|r| core::array::from_fn(|c| tr.pedersen_b_hat[r][c].0[n] as i64));
+                let mut inv: [[i64; K]; K] =
+                    core::array::from_fn(|r| core::array::from_fn(|c| (r == c) as i64));
+                for col in 0..K {
+                    let piv = (col..K).find(|&r| a[r][col] != 0).expect("B is invertible");
+                    a.swap(col, piv);
+                    inv.swap(col, piv);
+                    let ip = inv_mod_q(a[col][col] as i32) as i64;
+                    for c in 0..K {
+                        a[col][c] = a[col][c] * ip % q64;
+                        inv[col][c] = inv[col][c] * ip % q64;
+                    }
+                    for r in (0..K).filter(|&r| r != col) {
+                        let f = a[r][col];
+                        for c in 0..K {
+                            a[r][c] = (a[r][c] - f * a[col][c]).rem_euclid(q64);
+                            inv[r][c] = (inv[r][c] - f * inv[col][c]).rem_euclid(q64);
+                        }
+                    }
+                }
+                inv
+            })
+            .collect();
+        let delta_b: [Poly; K] = core::array::from_fn(|r| {
+            NttPoly(core::array::from_fn(|n| {
+                let acc = (0..K).fold(0i64, |acc, c| {
+                    (acc + b_inv[n][r][c] * a_delta_hat[c].0[n] as i64) % q64
+                });
+                mod_q(-acc)
+            }))
+            .inv_ntt()
+        });
+        shares[1].masked_z_shares[0][0] = shares[1].masked_z_shares[0][0].add(&delta[0]);
+        for k_idx in 0..K {
+            shares[1].masked_blind_shares[0][k_idx] =
+                shares[1].masked_blind_shares[0][k_idx].add(&delta_b[k_idx]);
+        }
+
+        // 1. Slot-0 HighBits detector immediately catches compensated tampering!
+        let err = aggregate_bundle_and_finalize(&tr, &pub_b, &qset, &shares, None, None, msg, b"")
+            .unwrap_err();
+        assert!(
+            matches!(err, ThresholdSignError::CompensatedTamperingDetected { disputed_slot: 0, .. }),
+            "expected CompensatedTamperingDetected, got {err:?}"
+        );
+
+        // 2. Compute public challenge `c` for slot 0 and Lagrange weights.
+        let mu = compute_mu(&tr.tr, msg, b"");
+        let c_tilde = compute_c_tilde(&mu, &pub_b.slots_w1_encoded[0]);
+        let c_poly = sample_in_ball(&c_tilde);
+        let c_u64: [u64; 256] =
+            core::array::from_fn(|k| mod_q(c_poly.0[k] as i64) as u64);
+        let lams = lagrange_coefficients(&qset);
+
+        // 3. Honest replica 1 opens its pairwise slot mask and produces a VALID SignDisputeAir proof
+        //    for `v_pub = lambda_1^{-1} * (masked_z_1 - mask_z_1) = y_1 + c * s_{1,1}`!
+        let (mask_z1, _) = reps[&1].open_disputed_slot_masks(&qset, pub_b.bundle_id, 0);
+        let inv_lam1 = inv_mod_q(lams[&1]);
+        let v_pub_1: [Poly; L] = core::array::from_fn(|l| {
+            shares[0].masked_z_shares[0][l]
+                .sub(&mask_z1[l])
+                .scale(inv_lam1)
+        });
+        let s1_salt = [0x11u8; 32];
+        let y1_salt = [0x22u8; 32];
+        let q1_salt = [0x33u8; 32];
+        let s1_comm =
+            compute_mldsa_share_commitment(ThresholdKeySlot::Ica, 1, 1, &reps[&1].s1_share, &s1_salt)
+                .unwrap();
+        let y1_u64 = mldsa_share_to_u64(&nonces[&1].y_shares[0]);
+        let y1_comm = compute_nonce_commitment(
+            ThresholdKeySlot::Ica.tag_byte(),
+            pub_b.bundle_id,
+            1,
+            0,
+            &y1_u64,
+            &y1_salt,
+        )
+        .unwrap();
+        let s1_u64 = mldsa_share_to_u64(&reps[&1].s1_share);
+        let v1_u64 = mldsa_share_to_u64(&v_pub_1);
+        let proof1 = prove_sign_dispute(
+            &SignDisputeStatement {
+                key_slot_tag: ThresholdKeySlot::Ica.tag_byte(),
+                epoch: 1,
+                bundle_id: pub_b.bundle_id,
+                node_id: 1,
+                slot_idx: 0,
+                c_prime: &c_u64,
+                v_pub: &v1_u64,
+                share_commitment: &s1_comm,
+                nonce_commitment: &y1_comm,
+            },
+            &SignDisputeWitness {
+                share_coeffs: &s1_u64,
+                share_salt: &s1_salt,
+                nonce_coeffs: &y1_u64,
+                nonce_salt: &y1_salt,
+                quot_salt: &q1_salt,
+            },
+        )
+        .unwrap();
+        verify_sign_dispute_proof(
+            ThresholdKeySlot::Ica,
+            1,
+            pub_b.bundle_id,
+            1,
+            0,
+            &c_poly,
+            &v_pub_1,
+            &s1_comm,
+            &y1_comm,
+            &proof1,
+        )
+        .expect("honest replica 1 must clear itself via SignDisputeAir");
+
+        // 4. Cheating replica 2 CANNOT produce a SignDisputeAir proof for its tampered share!
+        let (mask_z2, _) = reps[&2].open_disputed_slot_masks(&qset, pub_b.bundle_id, 0);
+        let inv_lam2 = inv_mod_q(lams[&2]);
+        let v_pub_2: [Poly; L] = core::array::from_fn(|l| {
+            shares[1].masked_z_shares[0][l]
+                .sub(&mask_z2[l])
+                .scale(inv_lam2)
+        });
+        let s2_salt = [0x44u8; 32];
+        let y2_salt = [0x55u8; 32];
+        let q2_salt = [0x66u8; 32];
+        let s2_comm =
+            compute_mldsa_share_commitment(ThresholdKeySlot::Ica, 1, 2, &reps[&2].s1_share, &s2_salt)
+                .unwrap();
+        let y2_u64 = mldsa_share_to_u64(&nonces[&2].y_shares[0]);
+        let y2_comm = compute_nonce_commitment(
+            ThresholdKeySlot::Ica.tag_byte(),
+            pub_b.bundle_id,
+            2,
+            0,
+            &y2_u64,
+            &y2_salt,
+        )
+        .unwrap();
+        let s2_u64 = mldsa_share_to_u64(&reps[&2].s1_share);
+        let v2_u64 = mldsa_share_to_u64(&v_pub_2);
+        assert!(
+            prove_sign_dispute(
+                &SignDisputeStatement {
+                    key_slot_tag: ThresholdKeySlot::Ica.tag_byte(),
+                    epoch: 1,
+                    bundle_id: pub_b.bundle_id,
+                    node_id: 2,
+                    slot_idx: 0,
+                    c_prime: &c_u64,
+                    v_pub: &v2_u64,
+                    share_commitment: &s2_comm,
+                    nonce_commitment: &y2_comm,
+                },
+                &SignDisputeWitness {
+                    share_coeffs: &s2_u64,
+                    share_salt: &s2_salt,
+                    nonce_coeffs: &y2_u64,
+                    nonce_salt: &y2_salt,
+                    quot_salt: &q2_salt,
+                },
+            )
+            .is_err(),
+            "compensated-tampering culprit 2 must NOT be able to prove SignDisputeAir"
+        );
     }
 }

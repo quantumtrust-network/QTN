@@ -341,6 +341,14 @@ sequenceDiagram
 | `QTN-SLOT-MASK-V1\|` | `WireSlotMaskOpening` replica `COSE_Sign1` `external_aad` |
 | `QTN-WIRE-SLOT-MASK-DIGEST-V1\|` | `WireSlotMaskOpening::canonical_digest()` (disputed-slot mask opening) |
 | `QTN-RESHARE-SELFTEST-V1\|` | `compute_reshare_selftest_digest()` (epoch activation self-test message) |
+| `QTN-VETKD-SELFTEST-ATTEST-V1\|` | `VetKdSelfTestAttestation` per-member `ML-DSA-65` cosignature payload (context `qtn-vetkd-selftest-v1`) |
+| `QTN-RESHARE-AEAD-KEY-V1\|` | `ML-KEM-768` sub-share `ChaCha20-Poly1305` AEAD key derivation (`crates/qtn-zk`) |
+| `QTN-RESHARE-SUBSHARE-AAD-V1\|` | `ML-KEM-768` sub-share AEAD associated data binding `(slot, epoch, dealer, receiver, D_{i,j})` |
+| `QTN-ZK-RESHARE-DEAL-FS-V1\|` | Plonky3 `ReshareDealAir` Fiat-Shamir challenge seed (`crates/qtn-zk`) |
+| `QTN-ZK-RESHARE-ACC-FS-V1\|` | Plonky3 `ReshareAccAir` Fiat-Shamir challenge seed (`crates/qtn-zk`) |
+| `QTN-ZK-SIGN-DISPUTE-FS-V1\|` | Plonky3 `SignDisputeAir` Fiat-Shamir challenge seed (after committing `C_Q`) |
+| `QTN-ZK-FS-XOF-V1\|` | `FsChallengeStream` SHA3-256 counter-mode XOF for $\mathbb{F}_{q^6}$ / $\mathbb{Z}_{Q_C}$ challenges |
+| `QTN_SHR1` / `QTN_SUB1` / `QTN_NON1` / `QTN_SGQ1` / `QTN_STM1` | Goldilocks width-8 Poseidon2 domain tags for $C_i^{(e)}$, $D_{i,j}$, $Y_i^{(b,s)}$, $C_Q$, and `stmt_digest` |
 
 ---
 
