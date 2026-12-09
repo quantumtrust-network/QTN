@@ -54,7 +54,8 @@ pub use crate::account_id::{
 };
 use crate::clock::{emission_slots, unix_now_ms, ChainClock};
 use crate::committee::{
-    compute_reshare_selftest_digest, compute_slash_amount_uqtn, validate_committee_membership,
+    compute_reshare_selftest_digest, compute_slash_amount_uqtn, fraud_proof_replay_key,
+    validate_committee_membership,
     validate_endpoint_hint, validate_ml_kem_768_ek, verify_sign_dispute_proof,
     verify_signing_fraud_evidence_in_context, CommitteeEpochPhase, CommitteeEpochState,
     L2SignerRegistration, Plonky3ReshareProofVerifier, ReshareComplaintRecord, ReshareDealingRecord,
@@ -83,8 +84,9 @@ use crate::block::{account_leaves, block_tx_digests, hash_digest_list, replay_mi
 use crate::csr::verify_and_extract_x509_cert_serial_and_pk;
 use crate::mtc_cqrp::{CHROME_CQRP_SHORTLIVED_BLOCKS, DEFAULT_LEAF_VALIDITY_BLOCKS};
 use crate::p2p_node::{
-    choose_live_signers, is_safe_dns_name, NetworkedP2pCluster, ReplicaRoundError,
-    WirePairwiseMaskOpening, WirePoly, WireSigShareBundle, VETKD_BASE_SESSION_LIMIT,
+    choose_live_signers, is_safe_dns_name, slot_w1_digest, NetworkedP2pCluster,
+    ReplicaRoundError, WirePairwiseMaskOpening, WirePoly, WireSigShareBundle,
+    VETKD_BASE_SESSION_LIMIT,
 };
 use crate::pki_chain::{
     DAcmeReplicaAttestation, RootTrack, DEFAULT_PUBLIC_CRL_URL, DEFAULT_PUBLIC_ICA_URL,
@@ -2221,7 +2223,7 @@ pub struct GatewayFeeReceipt {
     pub block_height: u64,
 }
 
-/// Canonical CBOR-serializable snapshot of `QuantumTrustChain` ledger state (`schema_version = 8`).
+/// Canonical CBOR-serializable snapshot of `QuantumTrustChain` ledger state (`schema_version = 10`).
 #[derive(Clone, Debug, Cbor)]
 pub struct ChainLedgerSnapshot {
     #[cbor(key = 1)]
@@ -2922,12 +2924,6 @@ impl QuantumTrustChain {
             .rate_at_height(self.height.saturating_add(1), self.total_gas_supply, med)
     }
 
-    /// Shared E-RoT five-pool Proof-of-Service distribution (`35 / 40 / 15 / 7 / 3`) with
-    /// 30-day EMA burn recycling (`α = 25%`) and `INSURANCE_POOL` `5%` supply cap auto-burn.
-    #[allow(clippy::type_complexity)]
-    /// E-RoT emission settlement for one block: base emission and EMA burn recycling for every
-    /// elapsed slot (`emission_slots`), the 35/40/15/7/3 split, the 5% insurance cap auto-burn,
-    /// and the pro-rata distribution of the validator and signer pools to stakers.
     /// Bootstraps the initial genesis `CommitteeEpochState` for a key slot (used before the first
     /// rotation; validates membership contiguity, active L2 registrations, and matching commitments).
     pub fn bootstrap_committee_epoch(&mut self, state: CommitteeEpochState) -> Result<(), String> {
@@ -2979,6 +2975,12 @@ impl QuantumTrustChain {
         Ok(())
     }
 
+    /// Shared E-RoT five-pool Proof-of-Service distribution (`35 / 40 / 15 / 7 / 3`) with
+    /// 30-day EMA burn recycling (`α = 25%`) and `INSURANCE_POOL` `5%` supply cap auto-burn.
+    /// E-RoT emission settlement for one block: base emission and EMA burn recycling for every
+    /// elapsed slot (`emission_slots`), the 35/40/15/7/3 split, the 5% insurance cap auto-burn,
+    /// and the pro-rata distribution of the validator and signer pools to stakers.
+    #[allow(clippy::type_complexity)]
     fn settle_five_pools_on(
         &self,
         staged_accounts: &mut BTreeMap<AccountId, PasskeyAccountState>,
@@ -5002,6 +5004,8 @@ impl QuantumTrustChain {
             let mut verified_deal_proof_digest: Option<[u8; 32]> = None;
             let mut verified_complaint_replay: Option<bool> = None;
             let mut verified_open_dispute: Option<SigningDisputeSession> = None;
+            let mut verified_fraud_proof_key: Option<(ThresholdKeySlot, u64, u32, AccountId)> =
+                None;
             match &tx.payload {
                 SystemPrimitivePayload::CallAppVaultDerive {
                     identity_suffix,
@@ -5397,6 +5401,23 @@ impl QuantumTrustChain {
                                     .into(),
                             );
                         }
+                        // Complaint replay re-encapsulates to the registered `kem_ek`, and signed
+                        // shares / fraud evidence verify under `auth_pk`: both stay fixed while the
+                        // signer serves in (or is joining) a committee.
+                        let keys_changed =
+                            existing.auth_pk != *auth_pk || existing.kem_ek != *kem_ek;
+                        let serving = staged_committee_epochs.values().any(|st| {
+                            st.members.values().any(|a| *a == tx.sender)
+                                || st.pending_reshare.as_ref().is_some_and(|s| {
+                                    s.target_members.values().any(|a| *a == tx.sender)
+                                })
+                        });
+                        if keys_changed && serving {
+                            return Err(
+                                "L2_SIGNER_KEYS_LOCKED: auth_pk / kem_ek cannot change while serving in a committee"
+                                    .into(),
+                            );
+                        }
                     }
                     ml_dsa_65::PublicKey::try_from_bytes(**auth_pk)
                         .map_err(|_| "INVALID_L2_AUTH_PK: malformed ML-DSA-65 public key")?;
@@ -5735,10 +5756,17 @@ impl QuantumTrustChain {
                             "ACCOUNT_ID_SYSTEM_RESERVED: cannot slash a system pool account".into(),
                         );
                     }
-                    let key = (*key_slot, *bundle_id, *slot_idx, *culprit_account);
+                    let key = fraud_proof_replay_key(
+                        *key_slot,
+                        *bundle_id,
+                        *slot_idx,
+                        *culprit_account,
+                        evidence,
+                    )?;
                     if staged_processed_fraud_proofs.contains(&key) {
                         return Err("DUPLICATE_FRAUD_PROOF: already processed".into());
                     }
+                    verified_fraud_proof_key = Some(key);
                     let acct = staged_accounts
                         .get(culprit_account)
                         .ok_or("culprit account missing")?;
@@ -5835,11 +5863,13 @@ impl QuantumTrustChain {
                         .as_ref()
                         .try_into()
                         .map_err(|_| "SIGNING_DISPUTE_REJECTED: w1_encoded must be 768 bytes")?;
+                    let signed_w1_digest = slot_w1_digest(&w1_arr);
                     let expected_signers: BTreeSet<NodeId> = signer_set.iter().copied().collect();
                     let mut seen = BTreeSet::new();
                     let mut z_sum = [Poly::ZERO; L];
                     let mut submitted_masked_z: BTreeMap<NodeId, [WirePoly; L]> = BTreeMap::new();
                     let mut snap_share_comms: BTreeMap<NodeId, ByteArray<32>> = BTreeMap::new();
+                    let mut snap_signer_accounts: BTreeMap<NodeId, AccountId> = BTreeMap::new();
                     for &id in signer_set {
                         let Some(acct) = state.members.get(&id) else {
                             return Err(format!(
@@ -5872,6 +5902,7 @@ impl QuantumTrustChain {
                             ));
                         }
                         snap_share_comms.insert(id, sh_com);
+                        snap_signer_accounts.insert(id, *acct);
                     }
                     for wb in signed_bundles {
                         if !expected_signers.contains(&wb.node_id) || !seen.insert(wb.node_id) {
@@ -5892,6 +5923,21 @@ impl QuantumTrustChain {
                         let sidx = *slot_idx as usize;
                         if sidx >= wb.masked_z_shares.len() {
                             return Err("SIGNING_DISPUTE_REJECTED: slot_idx out of bounds".into());
+                        }
+                        // The challenge `c` and nonce commitment must be the ones this replica
+                        // signed; otherwise anyone could re-challenge honest shares and frame them.
+                        if wb.slots_w1_digest.get(sidx).map(|d| **d) != Some(signed_w1_digest) {
+                            return Err(format!(
+                                "SIGNING_DISPUTE_REJECTED: w1_encoded is not the commitment signed by NodeId {}",
+                                wb.node_id
+                            ));
+                        }
+                        if wb.slots_nonce_commitment.get(sidx) != nonce_commitments.get(&wb.node_id)
+                        {
+                            return Err(format!(
+                                "SIGNING_DISPUTE_REJECTED: nonce commitment for NodeId {} is not the one it signed",
+                                wb.node_id
+                            ));
                         }
                         let slot_wire = &wb.masked_z_shares[sidx];
                         for j in 0..L {
@@ -5943,6 +5989,7 @@ impl QuantumTrustChain {
                         submitted_masked_z,
                         exonerated: BTreeSet::new(),
                         submitted_openings: BTreeMap::new(),
+                        signer_accounts: snap_signer_accounts,
                     });
                 }
                 SystemPrimitivePayload::RespondSigningDispute {
@@ -5969,15 +6016,16 @@ impl QuantumTrustChain {
                     if dispute.exonerated.contains(node_id) {
                         return Err("ALREADY_EXONERATED".into());
                     }
-                    let expected_acct = state
-                        .members
-                        .get(node_id)
+                    // The account that held `node_id` when the dispute opened (the committee may
+                    // have rotated since).
+                    let expected_acct = dispute
+                        .signer_account(*node_id, &state.members)
                         .ok_or("SIGNER_NOT_IN_COMMITTEE")?;
-                    if *expected_acct != tx.sender {
+                    if expected_acct != tx.sender {
                         return Err("SENDER_NOT_SIGNER_ACCOUNT".into());
                     }
                     let reg = staged_l2_signers
-                        .get(expected_acct)
+                        .get(&expected_acct)
                         .ok_or("UNKNOWN_L2_SIGNER")?;
                     pairwise_opening.verify_signature(
                         *node_id,
@@ -6034,7 +6082,9 @@ impl QuantumTrustChain {
                         .active_signing_disputes
                         .get(&(*bundle_id, *slot_idx))
                         .ok_or("NO_ACTIVE_SIGNING_DISPUTE")?;
-                    if new_height < dispute.deadline_height
+                    // Responses are accepted up to and including `deadline_height`, so the
+                    // dispute can only be finalized strictly after it (or once all are exonerated).
+                    if new_height <= dispute.deadline_height
                         && dispute.exonerated.len() < dispute.signer_set.len()
                     {
                         return Err("SIGNING_DISPUTE_STILL_OPEN".into());
@@ -6757,18 +6807,12 @@ impl QuantumTrustChain {
                     state.share_commitments = session.new_share_commitments;
                 }
                 SystemPrimitivePayload::SubmitSigningFraudProof {
-                    key_slot,
-                    bundle_id,
-                    slot_idx,
-                    culprit_account,
-                    ..
+                    culprit_account, ..
                 } => {
-                    staged_processed_fraud_proofs.insert((
-                        key_slot,
-                        bundle_id,
-                        slot_idx,
-                        culprit_account,
-                    ));
+                    staged_processed_fraud_proofs.insert(
+                        verified_fraud_proof_key
+                            .expect("SubmitSigningFraudProof key derived in pre-validation pass"),
+                    );
                     Self::slash_account_on_staged(
                         &mut staged_accounts,
                         &mut staged_l2_signers,
@@ -6823,7 +6867,7 @@ impl QuantumTrustChain {
                         if dispute.exonerated.contains(id) {
                             continue;
                         }
-                        if let Some(&culprit_account) = state.members.get(id) {
+                        if let Some(culprit_account) = dispute.signer_account(*id, &state.members) {
                             let fkey = (key_slot, bundle_id, slot_idx, culprit_account);
                             if staged_processed_fraud_proofs.insert(fkey) {
                                 let has_stake = staged_accounts.get(&culprit_account).is_some_and(

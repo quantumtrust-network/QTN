@@ -57,11 +57,11 @@ use qtn_core::{
     fast_plane::FastConsensusPlane,
     p2p_node::NetworkedP2pCluster,
     pq_vetkd::{run_pq_vetkd_dkg, PqVetKdMasterPublicKey},
-    ring::PK_BYTES,
+    ring::{os_seeded_rng, PK_BYTES},
     shamir::setup_pairwise_prf_network,
     system_ops::SystemOp,
 };
-use rand::SeedableRng;
+use rand::{RngExt, SeedableRng};
 use rand_chacha::ChaCha20Rng;
 use rand_core::CryptoRng;
 use serde_bytes::ByteArray;
@@ -69,10 +69,17 @@ use sha3::{Digest as Sha3Digest, Sha3_256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use zeroize::Zeroizing;
 
 /// Maximum serialized bytes accepted for a single `CH_BACKFILL` message (`8 MiB`, accommodating
 /// multi-proof Plonky3 STARK dispute/reshare batches).
 pub const MAX_BACKFILL_MSG_BYTES: usize = 8 * 1024 * 1024;
+
+/// Most recent finalized entries kept in memory (older blocks live in the QMDB block archive).
+pub const MAX_FINALIZED_LOG_ENTRIES: usize = 512;
+
+/// Upper bound on not-yet-verified blocks buffered from `CH_BACKFILL` peers.
+pub const MAX_RECEIVED_RAW_BLOCKS: usize = 1_024;
 
 /// Shared genesis parameters needed by every validator to boot an identical headless
 /// [`QuantumTrustChain`] state machine with zero local TCP sockets.
@@ -284,8 +291,11 @@ pub struct QtnConsensusState {
     /// Pending user / fraud-proof transactions waiting for inclusion in a proposed block.
     mempool: VecDeque<SignedPasskeyTx>,
     mempool_seen: BTreeSet<[u8; 32]>,
-    /// Ordered canonical finalized chain entries (strictly increasing height & view).
+    /// Most recent canonical finalized chain entries (strictly increasing height & view), capped
+    /// at [`MAX_FINALIZED_LOG_ENTRIES`].
     finalized_log: Vec<FinalizedSimplexEntry>,
+    /// Total number of blocks finalized by this validator (not capped like `finalized_log`).
+    finalized_total: usize,
     finalized_digests: BTreeSet<Sha256Digest>,
     /// Finalizations whose blocks were still backfilling when the finality certificate arrived.
     deferred_finalizations: Vec<(u64, u64, Sha256Digest, MlDsa65Certificate)>,
@@ -297,6 +307,9 @@ pub struct QtnConsensusState {
     finality_waiters: Vec<(usize, oneshot::Sender<FinalizedSimplexEntry>)>,
     /// Latest QMDB/MMR commit summary (when durable storage is attached).
     last_storage_commit: Option<QmdbCommitSummary>,
+    /// Secret PRF key for this validator's proposal `block_entropy` (certificate serials must not
+    /// be derivable from public data).
+    entropy_key: Zeroizing<[u8; 32]>,
 }
 
 impl QtnConsensusState {
@@ -305,6 +318,16 @@ impl QtnConsensusState {
         let mut snapshots = BTreeMap::new();
         snapshots.insert(genesis_digest, template.genesis_snapshot.clone());
         let canonical_snapshot = template.genesis_snapshot.clone();
+        let mut entropy_key = Zeroizing::new([0u8; 32]);
+        match scheme.signing_key() {
+            Some(sk) => {
+                let mut h = Sha3_256::new();
+                h.update(b"QTN-SIMPLEX-ENTROPY-KEY-V1|");
+                h.update(sk.seed_bytes());
+                entropy_key.copy_from_slice(&h.finalize());
+            }
+            None => os_seeded_rng().fill(&mut *entropy_key),
+        }
         Self {
             template,
             scheme,
@@ -317,12 +340,14 @@ impl QtnConsensusState {
             mempool: VecDeque::new(),
             mempool_seen: BTreeSet::new(),
             finalized_log: Vec::new(),
+            finalized_total: 0,
             finalized_digests: BTreeSet::new(),
             deferred_finalizations: Vec::new(),
             canonical_snapshot,
             equivocations: Vec::new(),
             finality_waiters: Vec::new(),
             last_storage_commit: None,
+            entropy_key,
         }
     }
 
@@ -344,12 +369,24 @@ impl QtnConsensusState {
 
     /// Returns the number of finalized L1 blocks observed by this validator.
     pub fn finalized_count(&self) -> usize {
-        self.finalized_log.len()
+        self.finalized_total
     }
 
-    /// Returns a snapshot of all finalized L1 entries in canonical order.
+    /// Returns the retained (most recent [`MAX_FINALIZED_LOG_ENTRIES`]) finalized L1 entries in
+    /// canonical order.
     pub fn finalized_entries(&self) -> Vec<FinalizedSimplexEntry> {
         self.finalized_log.clone()
+    }
+
+    /// Returns up to the last `n` retained finalized entries.
+    pub fn finalized_tail(&self, n: usize) -> Vec<FinalizedSimplexEntry> {
+        let start = self.finalized_log.len().saturating_sub(n);
+        self.finalized_log[start..].to_vec()
+    }
+
+    /// Returns the retained finalized entry at `height`, if any.
+    pub fn finalized_entry_at(&self, height: u64) -> Option<FinalizedSimplexEntry> {
+        self.finalized_log.iter().find(|e| e.height == height).cloned()
     }
 
     /// Returns all attributable Simplex equivocation proofs captured by this validator.
@@ -373,7 +410,7 @@ impl QtnConsensusState {
         target_count: usize,
     ) -> oneshot::Receiver<FinalizedSimplexEntry> {
         let (tx, rx) = oneshot::channel();
-        if self.finalized_log.len() >= target_count {
+        if self.finalized_total >= target_count {
             if let Some(last) = self.finalized_log.last().cloned() {
                 tx.send_lossy(last);
                 return rx;
@@ -383,17 +420,28 @@ impl QtnConsensusState {
         rx
     }
 
-    /// Looks up a known block (verified or raw) by digest for serving `RequestBlock` backfill.
+    /// Looks up a known block (verified, raw, or recently finalized) by digest for serving
+    /// `RequestBlock` backfill.
     pub fn get_known_block(&self, digest: &Sha256Digest) -> Option<QtnSimplexBlock> {
         self.verified_blocks
             .get(digest)
             .map(|c| c.simplex_block.clone())
             .or_else(|| self.received_raw.get(digest).cloned())
+            .or_else(|| {
+                self.finalized_log
+                    .iter()
+                    .rev()
+                    .find(|e| e.digest == *digest)
+                    .map(|e| e.simplex_block.clone())
+            })
     }
 
-    /// Restores canonical state from a persisted QMDB checkpoint + anchor digest after cold restart.
+    /// Restores canonical state from a persisted QMDB checkpoint after cold restart.
+    /// `anchor_digest` is the Simplex digest of the finalized block the checkpoint was taken at;
+    /// it becomes the finalized ancestor that later blocks are verified and committed on top of.
     pub fn restore_checkpoint(&mut self, anchor_digest: Sha256Digest, snap: ChainLedgerSnapshot) {
         self.snapshots.insert(anchor_digest, snap.clone());
+        self.finalized_digests.insert(anchor_digest);
         self.canonical_snapshot = snap;
     }
 
@@ -405,13 +453,31 @@ impl QtnConsensusState {
             .unwrap_or(AccountId::GATEWAY_PROPOSER)
     }
 
-    fn deterministic_entropy(epoch: u64, view: u64, parent: &Sha256Digest) -> [u8; 32] {
+    /// This proposer's `block_entropy` for `(epoch, view, parent)`: a keyed PRF only the
+    /// proposer can evaluate, so certificate serials are not derivable from public data while
+    /// re-proposing the same round stays deterministic.
+    fn proposal_entropy(&self, epoch: u64, view: u64, parent: &Sha256Digest) -> [u8; 32] {
         let mut h = Sha3_256::new();
-        h.update(b"QTN-SIMPLEX-ENTROPY-V1|");
+        h.update(b"QTN-SIMPLEX-ENTROPY-V2|");
+        h.update(*self.entropy_key);
         h.update(epoch.to_be_bytes());
         h.update(view.to_be_bytes());
         h.update(parent.as_ref());
         h.finalize().into()
+    }
+
+    /// Drops cached snapshots / blocks at or below the finalized tip (keeping the tip itself as
+    /// the parent of the next proposals) and caps the in-memory finalized log.
+    fn prune_after_finalization(&mut self, tip_digest: Sha256Digest, tip_height: u64) {
+        self.snapshots
+            .retain(|d, s| *d == tip_digest || s.height > tip_height);
+        self.verified_blocks
+            .retain(|d, c| *d == tip_digest || c.ledger_block.height > tip_height);
+        self.received_raw.retain(|_, b| b.height > tip_height);
+        if self.finalized_log.len() > MAX_FINALIZED_LOG_ENTRIES {
+            let excess = self.finalized_log.len() - MAX_FINALIZED_LOG_ENTRIES;
+            self.finalized_log.drain(..excess);
+        }
     }
 
     fn build_proposal(
@@ -423,7 +489,7 @@ impl QtnConsensusState {
         let proposer_account = self.proposer_account_for(&context.leader);
         let next_height = parent_snap.height.saturating_add(1);
         let next_ts = parent_snap.last_block_timestamp_ms.saturating_add(SLOT_MS);
-        let entropy = Self::deterministic_entropy(
+        let entropy = self.proposal_entropy(
             context.round.epoch().get(),
             context.round.view().get(),
             &parent_digest,
@@ -460,6 +526,7 @@ impl QtnConsensusState {
                 Ok(blk) => (full_chain, blk, candidate_batch),
                 Err(_) => {
                     let mut accepted_txs = Vec::new();
+                    let mut rejected = BTreeSet::new();
                     for tx in candidate_batch {
                         let mut trial = self.template.instantiate_chain(&parent_snap).ok()?;
                         let mut combined = accepted_txs.clone();
@@ -477,6 +544,8 @@ impl QtnConsensusState {
                             .is_ok()
                         {
                             accepted_txs.push(tx);
+                        } else {
+                            rejected.insert(tx.signing_digest());
                         }
                     }
                     let mut chain = self.template.instantiate_chain(&parent_snap).ok()?;
@@ -491,6 +560,14 @@ impl QtnConsensusState {
                             accepted_txs.clone(),
                         )
                         .ok()?;
+                    // The block builds without them, so these txs fail on their own (consumed
+                    // nonce, invalid payload); left in place they would sit at the head of the
+                    // mempool forever and starve valid ones.
+                    self.mempool
+                        .retain(|t| !rejected.contains(&t.signing_digest()));
+                    for d in &rejected {
+                        self.mempool_seen.remove(d);
+                    }
                     (chain, blk, accepted_txs)
                 }
             }
@@ -541,10 +618,13 @@ impl QtnConsensusState {
         if block.height != parent_snap.height.saturating_add(1) {
             return Err("SIMPLEX_VERIFY: non-contiguous block height".into());
         }
-        let expected_entropy = Self::deterministic_entropy(block.epoch, block.view, &parent_digest);
-        if *block.block_entropy != expected_entropy {
-            return Err("SIMPLEX_VERIFY: block_entropy mismatch".into());
+        // Honest proposers advance block time by exactly one slot; anything else would let a
+        // Byzantine leader skew the chain clock (revocation dates, validity windows).
+        if block.timestamp_unix_ms != parent_snap.last_block_timestamp_ms.saturating_add(SLOT_MS) {
+            return Err("SIMPLEX_VERIFY: block timestamp must be parent timestamp + SLOT_MS".into());
         }
+        // `block_entropy` is the proposer's secret-keyed PRF output (see `proposal_entropy`), so
+        // it is taken as proposed; the block digest certified by the quorum commits to it.
         let mut chain = self.template.instantiate_chain(&parent_snap)?;
         let recomputed = chain.execute_simplex_block(
             block.proposer_account,
@@ -613,6 +693,14 @@ impl QtnConsensusState {
         Vec<(FinalizedSimplexEntry, ChainLedgerSnapshot)>,
     ) {
         let digest = block.digest();
+        // Blocks at or below the finalized tip are either already finalized or dead forks, and
+        // unverified peer blocks are buffered only up to a bound.
+        if block.height <= self.canonical_snapshot.height
+            || (!self.received_raw.contains_key(&digest)
+                && self.received_raw.len() >= MAX_RECEIVED_RAW_BLOCKS)
+        {
+            return (Vec::new(), Vec::new());
+        }
         self.received_raw
             .entry(digest)
             .or_insert_with(|| block.clone());
@@ -736,11 +824,12 @@ impl QtnConsensusState {
             };
             self.finalized_digests.insert(d);
             self.finalized_log.push(entry.clone());
+            self.finalized_total += 1;
             committed.push((entry, cached.post_snapshot.clone()));
         }
 
         if let Some((last_entry, _)) = committed.last() {
-            let cur_len = self.finalized_log.len();
+            let cur_len = self.finalized_total;
             let mut still_waiting = Vec::new();
             for (target, tx) in self.finality_waiters.drain(..) {
                 if cur_len >= target {
@@ -750,6 +839,8 @@ impl QtnConsensusState {
                 }
             }
             self.finality_waiters = still_waiting;
+            let (tip_digest, tip_height) = (last_entry.digest, last_entry.height);
+            self.prune_after_finalization(tip_digest, tip_height);
         }
         Some(committed)
     }
@@ -1026,11 +1117,13 @@ where
         while let Some((entry, snap)) = rx.next().await {
             let template = { state.lock().unwrap().template.clone() };
             if let Ok(chain) = template.instantiate_chain(&snap) {
+                let simplex_digest: Option<[u8; 32]> = entry.digest.as_ref().try_into().ok();
                 if let Ok(summary) = store
                     .commit_ledger_state(
                         &chain,
                         Some(&entry.ledger_block),
                         Some(&entry.encoded_certificate),
+                        simplex_digest,
                     )
                     .await
                 {
@@ -1385,5 +1478,84 @@ mod tests {
                 assert!(commit.block_mmr_leaves >= 3);
             }
         });
+    }
+
+    #[test]
+    fn proposals_evict_failing_txs_and_verifiers_pin_block_time() {
+        use commonware_consensus::types::Round;
+
+        let sk = MlDsa65PrivateKey::from_seed_bytes([0x31; 32]);
+        let pk = sk.public_key();
+        let participants: Set<MlDsa65PublicKey> =
+            [pk.clone()].into_iter().try_collect().expect("unique PKs");
+        let val_acct = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, pk.as_array(), 0);
+        let mut template = QtnGenesisTemplate::deterministic(
+            qtn_core::chain_kernel::DEFAULT_CHAIN_ID,
+            0x3E3E,
+            1_750_000_000_000,
+            [(pk.clone(), val_acct)].into(),
+        );
+        let alice_sk = MlDsa65PrivateKey::from_seed_bytes([0x98; 32]);
+        let alice_pk = alice_sk.public_key();
+        let alice = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, alice_pk.as_array(), 0);
+        let mut genesis_chain = template.instantiate_chain(&template.genesis_snapshot).unwrap();
+        genesis_chain
+            .apply_system_op(SystemOp::RegisterAccount {
+                account: alice,
+                add_bond_uqtn: 100 * MICRO_QTN,
+                add_liquid_uqtn: 50 * MICRO_QTN,
+                credential: PasskeyCredential {
+                    cred_id: "alice-pq".into(),
+                    alg: CosePasskeyAlg::MlDsa65PostQuantum,
+                    public_key_bytes: alice_pk.as_array().to_vec().into(),
+                },
+                derivation_nonce: 0,
+                pq_lock: true,
+            })
+            .unwrap();
+        template.set_genesis_state_from_chain(&mut genesis_chain);
+        let mint_rate = genesis_chain.next_block_gas_mint_rate_uqtn();
+        let genesis_digest = template.genesis_digest();
+
+        // Two txs sharing nonce 1: only one can ever land, the other must leave the mempool.
+        let alice_fips_sk =
+            fips204::ml_dsa_65::PrivateKey::try_from_bytes(*alice_sk.raw_sk_bytes()).unwrap();
+        let burn = |gas_amount: u64| {
+            sign_passkey_tx(
+                alice,
+                "alice-pq",
+                1,
+                SystemPrimitivePayload::BurnQtnForGas {
+                    recipient: alice,
+                    gas_amount,
+                    max_burn_uqtn: 30 * mint_rate,
+                },
+                Some(&alice_fips_sk),
+                None,
+            )
+        };
+        let scheme =
+            MlDsa65SimplexScheme::signer(default_simplex_namespace(), participants.clone(), sk)
+                .unwrap();
+        let mut proposer = QtnConsensusState::new(template.clone(), scheme.clone());
+        assert!(proposer.submit_tx(burn(25)));
+        assert!(proposer.submit_tx(burn(26)));
+
+        let ctx = SimplexContext {
+            round: Round::new(Epoch::new(0), View::new(1)),
+            leader: pk.clone(),
+            parent: (View::new(0), genesis_digest),
+        };
+        let (_, block) = proposer.build_proposal(&ctx).expect("proposal");
+        assert_eq!(block.txs.len(), 1);
+        assert_eq!(proposer.mempool.len(), 1, "the conflicting tx must be evicted");
+
+        // An independent verifier accepts the honest block but not a skewed block time.
+        let mut verifier = QtnConsensusState::new(template, scheme);
+        let mut skewed = block.clone();
+        skewed.timestamp_unix_ms += 3_600_000;
+        let err = verifier.verify_standalone_block(&skewed).unwrap_err();
+        assert!(err.contains("timestamp"), "{err}");
+        verifier.verify_standalone_block(&block).unwrap();
     }
 }

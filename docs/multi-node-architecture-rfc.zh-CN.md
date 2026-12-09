@@ -244,8 +244,8 @@ flowchart TB
   4. `FileReshareComplaint { key_slot, epoch, dealer_id, receiver_id }` 与 `RespondReshareComplaint { key_slot, epoch, receiver_id, kem_seed_m }`；
   5. `CommitResharedEpoch { key_slot, epoch_next, new_share_commitment, acc_stark_proof }`；
   6. `ActivateResharedEpoch { key_slot, epoch_next, test_msg_sig }`；
-  7. `SubmitSigningFraudProof { bundle_id, slot_idx, culprit_account, evidence }`（支持 `BundleEquivocation`、`PairwiseMaskForgery` 与 `L1ConsensusEquivocation`）；
-  8. `OpenSigningDispute`、`RespondSigningDispute`（携带 Plonky3 `SignDisputeAir` 证明与 `COSE_Sign1` 签名的 `WirePairwiseMaskOpening`）及 `FinalizeSigningDispute`（`SIGNING_DISPUTE_WINDOW_BLOCKS` 超时后精准 50% 罚没未自证清白者）。
+  7. `SubmitSigningFraudProof { bundle_id, slot_idx, culprit_account, evidence }`（支持 `BundleEquivocation`、`PairwiseMaskForgery` 与 `L1ConsensusEquivocation`；防重放只按证据实际绑定的字段识别同一违规，改换标签的证据不能重复罚没）；
+  8. `OpenSigningDispute`（只接受每个被争议签名者在其 `WireSigShareBundle` 中签名绑定的 `w1` 与 nonce 承诺）、`RespondSigningDispute`（携带 Plonky3 `SignDisputeAir` 证明与 `COSE_Sign1` 签名的 `WirePairwiseMaskOpening`）及 `FinalizeSigningDispute`（严格在 `SIGNING_DISPUTE_WINDOW_BLOCKS` 截止之后，对争议开启时快照的未自证清白账户精准罚没 50%）。委员会成员在任期间不能修改已登记的 `auth_pk` / `kem_ek`。
 - **确定性罚没闭环**：凡在链上被确定性判罪（`ML-KEM` 争议重演失败、投诉响应超时、恶意诬告、未提交合法 `CommitResharedEpoch`、在线异常未提交 `SignDisputeAir` 或 L1 Simplex 双签），自动调用 [chain_kernel.rs](../crates/qtn-core/src/chain_kernel.rs) 的 `slash_validator`（**50% 永久销毁 / 50% 注入 `INSURANCE_POOL`**）并将作恶账户立即移出活跃/候选委员会。
 
 ---

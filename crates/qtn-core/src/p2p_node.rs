@@ -47,7 +47,7 @@ use fips204::traits::{KeyGen, SerDes, Signer, Verifier};
 use rand_chacha::ChaCha20Rng;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use serde_bytes::ByteBuf;
+use serde_bytes::{ByteArray, ByteBuf};
 use sha3::{Digest as Sha3Digest, Sha3_256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
@@ -218,6 +218,15 @@ fn slot_mask_cose_aad(
     aad
 }
 
+/// Domain-separated SHA3-256 digest of one pre-signature slot's public `w1` encoding, as signed
+/// into [`WireSigShareBundle::slots_w1_digest`] and checked by on-chain `OpenSigningDispute`.
+pub fn slot_w1_digest(w1_encoded: &[u8]) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(b"QTN-SLOT-W1-DIGEST-V1|");
+    h.update(w1_encoded);
+    h.finalize().into()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct WireSigShareBundle {
     #[cbor(key = 1)]
@@ -232,10 +241,21 @@ pub struct WireSigShareBundle {
     /// [`Self::canonical_digest`] with external AAD binding `(node_id, bundle_id, signer_set, tbs)`.
     #[cbor(key = 5)]
     pub replica_cose_sign1: ByteBuf,
+    /// [`slot_w1_digest`] of every slot's public `w1` this replica answered, so an on-chain
+    /// `OpenSigningDispute` cannot substitute another challenge `c` for the signed shares.
+    #[cbor(key = 6)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slots_w1_digest: Vec<ByteArray<32>>,
+    /// This replica's own per-slot Poseidon2 nonce commitments `Y_i^(b,s)` (empty when the nonce
+    /// preprocessor publishes none); `OpenSigningDispute` accepts only these commitments.
+    #[cbor(key = 7)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slots_nonce_commitment: Vec<ByteArray<32>>,
 }
 
 impl WireSigShareBundle {
-    /// Deterministic SHA3-256 digest of `(node_id, bundle_id, masked_z_shares, masked_blind_shares)`.
+    /// Deterministic SHA3-256 digest of `(node_id, bundle_id, masked_z_shares, masked_blind_shares,
+    /// slots_w1_digest, slots_nonce_commitment)`.
     pub fn canonical_digest(&self) -> [u8; 32] {
         let mut h = Sha3_256::new();
         h.update(b"QTN-WIRE-SIG-SHARE-DIGEST-V1|");
@@ -259,14 +279,26 @@ impl WireSigShareBundle {
                 }
             }
         }
+        h.update((self.slots_w1_digest.len() as u64).to_be_bytes());
+        for d in &self.slots_w1_digest {
+            h.update(**d);
+        }
+        h.update((self.slots_nonce_commitment.len() as u64).to_be_bytes());
+        for c in &self.slots_nonce_commitment {
+            h.update(**c);
+        }
         h.finalize().into()
     }
 
-    /// Encodes `b` and signs its canonical digest with the replica's `ML-DSA-65` identity key.
+    /// Encodes `b` and signs its canonical digest with the replica's `ML-DSA-65` identity key,
+    /// binding the public `w1` of every slot (`slots_w1_encoded`) and this replica's own per-slot
+    /// nonce commitments (`slots_nonce_commitment`, empty when none were published).
     pub fn from_signed(
         b: &ThresholdSigShareBundle,
         signer_set: &[NodeId],
         tbs_der: &[u8],
+        slots_w1_encoded: &[[u8; W1_BYTES]],
+        slots_nonce_commitment: &[[u8; 32]],
         replica_sk_bytes: &[u8; ml_dsa_65::SK_LEN],
     ) -> Result<Self, String> {
         let mut wire = Self {
@@ -283,6 +315,14 @@ impl WireSigShareBundle {
                 .map(|arr| core::array::from_fn(|i| WirePoly::from(&arr[i])))
                 .collect(),
             replica_cose_sign1: ByteBuf::new(),
+            slots_w1_digest: slots_w1_encoded
+                .iter()
+                .map(|w1| ByteArray::new(slot_w1_digest(w1)))
+                .collect(),
+            slots_nonce_commitment: slots_nonce_commitment
+                .iter()
+                .map(|c| ByteArray::new(*c))
+                .collect(),
         };
         let digest = wire.canonical_digest();
         let aad = sig_share_cose_aad(b.node_id, b.bundle_id, signer_set, tbs_der);
@@ -2065,6 +2105,8 @@ pub fn spawn_replica_tcp_daemon_on(
                             &share_bundle,
                             &signer_set,
                             &tbs_der,
+                            &reconstructed_pub.slots_w1_encoded,
+                            &[],
                             &replica_sk_bytes,
                         );
                         replica_sk_bytes.zeroize();
@@ -2728,6 +2770,18 @@ impl NetworkedP2pCluster {
                     Err(RpcCallError::Local(e)) => RpcOutcome::LocalFailure(e),
                     Err(RpcCallError::Transport(_)) => RpcOutcome::Unreachable,
                     Err(RpcCallError::Protocol(e)) => RpcOutcome::Refused(e),
+                    Ok(P2pRpcResponse::ThresholdSigShare(w))
+                        if !w
+                            .slots_w1_digest
+                            .iter()
+                            .map(|d| **d)
+                            .eq(pub_bundle.slots_w1_encoded.iter().map(|w1| slot_w1_digest(w1))) =>
+                    {
+                        RpcOutcome::Refused(format!(
+                            "REPLICA_SIG_SHARE_AUTH_REJECTED: replica #{} signed w1 commitments that do not match bundle {}",
+                            expected_id, pub_bundle.bundle_id
+                        ))
+                    }
                     Ok(P2pRpcResponse::ThresholdSigShare(w)) => {
                         match self.node_auth_pks.get(&expected_id) {
                             Some(pk_bytes) => match w.verify_and_into_native(
@@ -3085,12 +3139,33 @@ mod tests {
             masked_z_shares: vec![[Poly::ZERO; L]],
             masked_blind_shares: vec![[Poly::ZERO; K]],
         };
-        let signed = WireSigShareBundle::from_signed(&share, &set, tbs, &sk1_bytes).unwrap();
+        let signed = WireSigShareBundle::from_signed(
+            &share,
+            &set,
+            tbs,
+            &[[0x5Au8; W1_BYTES]],
+            &[[0xC3u8; 32]],
+            &sk1_bytes,
+        )
+        .unwrap();
+        assert_eq!(*signed.slots_w1_digest[0], slot_w1_digest(&[0x5Au8; W1_BYTES]));
+        assert_eq!(*signed.slots_nonce_commitment[0], [0xC3u8; 32]);
         // Order-independent signer_set verifies cleanly.
         assert!(signed
             .clone()
             .verify_and_into_native(1, 42, &[3, 1, 2], tbs, &pk1_bytes)
             .is_ok());
+        // The signed w1 / nonce-commitment bindings cannot be swapped after signing.
+        let mut rebound = signed.clone();
+        rebound.slots_w1_digest[0] = ByteArray::new(slot_w1_digest(&[0x5Bu8; W1_BYTES]));
+        assert!(rebound
+            .verify_and_into_native(1, 42, &set, tbs, &pk1_bytes)
+            .is_err());
+        let mut rebound = signed.clone();
+        rebound.slots_nonce_commitment[0] = ByteArray::new([0xC4u8; 32]);
+        assert!(rebound
+            .verify_and_into_native(1, 42, &set, tbs, &pk1_bytes)
+            .is_err());
         // Wrong key, wrong tbs, wrong signer_set, tampered coeff, or missing sig are rejected.
         assert!(signed
             .clone()

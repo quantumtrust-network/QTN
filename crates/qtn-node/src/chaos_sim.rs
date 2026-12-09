@@ -501,7 +501,15 @@ pub fn build_chaos_fixtures(seed: u64) -> Box<ChaosFixtures> {
         .iter()
         .enumerate()
         .map(|(idx, sh)| {
-            WireSigShareBundle::from_signed(sh, &qset_9, tbs, l2_sks[idx].raw_sk_bytes()).unwrap()
+            WireSigShareBundle::from_signed(
+                sh,
+                &qset_9,
+                tbs,
+                &pub_b.slots_w1_encoded,
+                &[*nonce_comms[&sh.node_id]],
+                l2_sks[idx].raw_sk_bytes(),
+            )
+            .unwrap()
         })
         .collect();
 
@@ -1874,8 +1882,15 @@ mod tests {
             .iter()
             .enumerate()
             .map(|(i, sh)| {
-                WireSigShareBundle::from_signed(sh, &e2_qset, tbs2, nodes[i].sk.raw_sk_bytes())
-                    .unwrap()
+                WireSigShareBundle::from_signed(
+                    sh,
+                    &e2_qset,
+                    tbs2,
+                    &pub2.slots_w1_encoded,
+                    &[*n2_comms[&sh.node_id]],
+                    nodes[i].sk.raw_sk_bytes(),
+                )
+                .unwrap()
             })
             .collect();
 

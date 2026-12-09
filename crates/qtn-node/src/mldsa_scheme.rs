@@ -439,6 +439,11 @@ impl MlDsa65SimplexScheme {
         self.participants.get(usize::from(p))
     }
 
+    /// Returns the local validator's signing key (`None` for verifier / member instances).
+    pub fn signing_key(&self) -> Option<&MlDsa65PrivateKey> {
+        self.signer.as_ref().map(|(_, sk)| sk)
+    }
+
     /// Verifies a certificate in parallel across `strategy`.
     fn verify_cert_inner<D: Digest>(
         &self,

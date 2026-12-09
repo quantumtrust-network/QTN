@@ -6084,6 +6084,25 @@ mod tests {
         verify_finalized_block(&b1, Some(&b_reg), &chain.fast_consensus.pk).unwrap();
         phase12_blocks.push(b1.clone());
 
+        // An incoming member (s5) cannot swap its ML-KEM-768 key mid-reshare: dealers encrypt to
+        // the registered key and complaint replay re-encapsulates to it.
+        let swap_ek_tx = sign_passkey_tx(
+            signers[4].acct,
+            &signers[4].cid,
+            signers[4].nonce,
+            SystemPrimitivePayload::RegisterL2Signer {
+                auth_pk: ByteArray::new(signers[4].auth_pk),
+                kem_ek: ByteBuf::from(signers[3].kem_ek.clone()),
+                endpoint_hint: "10.0.0.5:9100".into(),
+            },
+            Some(&signers[4].passkey_sk),
+            None,
+        );
+        let err = chain
+            .produce_and_finalize_block(proposer, vec![swap_ek_tx])
+            .unwrap_err();
+        assert!(err.contains("L2_SIGNER_KEYS_LOCKED"), "{err}");
+
         // Adversarial dealing checks: forged g_i(0), oversized degree, and bogus proof are rejected!
         {
             let old_sh_u64 = mldsa_share_to_u64(&reps1[&1].s1_share);
@@ -7157,12 +7176,24 @@ mod tests {
             masked_z_shares: vec![[Poly::ZERO; L]],
             masked_blind_shares: vec![[Poly::ZERO; K]],
         };
-        let b_ev1 =
-            WireSigShareBundle::from_signed(&sh, &[1, 2, 3], b"tbs-one", &signers[0].auth_sk)
-                .unwrap();
-        let b_ev2 =
-            WireSigShareBundle::from_signed(&sh, &[1, 2, 3], b"tbs-two", &signers[0].auth_sk)
-                .unwrap();
+        let b_ev1 = WireSigShareBundle::from_signed(
+            &sh,
+            &[1, 2, 3],
+            b"tbs-one",
+            &[],
+            &[],
+            &signers[0].auth_sk,
+        )
+        .unwrap();
+        let b_ev2 = WireSigShareBundle::from_signed(
+            &sh,
+            &[1, 2, 3],
+            b"tbs-two",
+            &[],
+            &[],
+            &signers[0].auth_sk,
+        )
+        .unwrap();
         let ev_cbor = cbor2::to_canonical_vec(&SigningFraudEvidence::BundleEquivocation {
             node_id: 1,
             bundle_a: b_ev1,
@@ -8340,7 +8371,15 @@ mod tests {
             .enumerate()
             .map(|(i, sh)| {
                 let sk_bytes = signers[i].3.clone().into_bytes();
-                WireSigShareBundle::from_signed(sh, &qset, tbs, &sk_bytes).unwrap()
+                WireSigShareBundle::from_signed(
+                    sh,
+                    &qset,
+                    tbs,
+                    &pub_b.slots_w1_encoded,
+                    &[*nonce_comms[&sh.node_id]],
+                    &sk_bytes,
+                )
+                .unwrap()
             })
             .collect();
 
@@ -8357,7 +8396,7 @@ mod tests {
                 tbs_der: ByteBuf::from(tbs.to_vec()),
                 w1_encoded: ByteBuf::from(pub_b.slots_w1_encoded[0].to_vec()),
                 nonce_commitments: nonce_comms.clone(),
-                signed_bundles: honest_wire,
+                signed_bundles: honest_wire.clone(),
             },
             Some(&signers[0].3),
             None,
@@ -8368,6 +8407,33 @@ mod tests {
         assert!(
             err.contains("SIGNING_DISPUTE_REJECTED"),
             "honest shares must never open a signing dispute, got: {err}"
+        );
+
+        // (1b) Honest signed bundles replayed against a DIFFERENT `w1` (another slot's commitment)
+        //      must not open a dispute either: the opener cannot pick the challenge.
+        let framed_open = sign_passkey_tx(
+            signers[0].0,
+            &signers[0].1,
+            signers[0].4,
+            SystemPrimitivePayload::OpenSigningDispute {
+                key_slot: ThresholdKeySlot::Ica,
+                bundle_id,
+                slot_idx: 0,
+                signer_set: qset.to_vec(),
+                tbs_der: ByteBuf::from(tbs.to_vec()),
+                w1_encoded: ByteBuf::from(pub_b.slots_w1_encoded[1].to_vec()),
+                nonce_commitments: nonce_comms.clone(),
+                signed_bundles: honest_wire.clone(),
+            },
+            Some(&signers[0].3),
+            None,
+        );
+        let err = chain
+            .produce_and_finalize_block(val_acct, vec![framed_open])
+            .unwrap_err();
+        assert!(
+            err.contains("SIGNING_DISPUTE_REJECTED"),
+            "a forged w1 must not frame honest signers, got: {err}"
         );
 
         // (2) Replica #2 performs Pedersen-compensated share tampering (`-B^{-1} A delta`).
@@ -8423,9 +8489,46 @@ mod tests {
             .enumerate()
             .map(|(i, sh)| {
                 let sk_bytes = signers[i].3.clone().into_bytes();
-                WireSigShareBundle::from_signed(sh, &qset, tbs, &sk_bytes).unwrap()
+                WireSigShareBundle::from_signed(
+                    sh,
+                    &qset,
+                    tbs,
+                    &pub_b.slots_w1_encoded,
+                    &[*nonce_comms[&sh.node_id]],
+                    &sk_bytes,
+                )
+                .unwrap()
             })
             .collect();
+
+        // (1c) A real tampering dispute still cannot swap in a nonce commitment the honest
+        //      replica never signed (which would make its SignDisputeAir proof impossible).
+        let mut forged_nonce_comms = nonce_comms.clone();
+        forged_nonce_comms.insert(1, ByteArray::new([0x77; 32]));
+        let forged_nonce_open = sign_passkey_tx(
+            signers[0].0,
+            &signers[0].1,
+            signers[0].4,
+            SystemPrimitivePayload::OpenSigningDispute {
+                key_slot: ThresholdKeySlot::Ica,
+                bundle_id,
+                slot_idx: 0,
+                signer_set: qset.to_vec(),
+                tbs_der: ByteBuf::from(tbs.to_vec()),
+                w1_encoded: ByteBuf::from(pub_b.slots_w1_encoded[0].to_vec()),
+                nonce_commitments: forged_nonce_comms,
+                signed_bundles: tampered_wire.clone(),
+            },
+            Some(&signers[0].3),
+            None,
+        );
+        let err = chain
+            .produce_and_finalize_block(val_acct, vec![forged_nonce_open])
+            .unwrap_err();
+        assert!(
+            err.contains("SIGNING_DISPUTE_REJECTED"),
+            "an unsigned nonce commitment must not be accepted, got: {err}"
+        );
 
         // Open on-chain signing dispute (verified via pk_bytes-only HighBits check!).
         let open_tx = sign_passkey_tx(
@@ -8681,6 +8784,28 @@ mod tests {
             l1_bond_before / 2,
             "L1ConsensusEquivocation must slash L1 validator by 50%"
         );
+
+        // (6b) The same evidence relabelled with another key_slot / bundle_id / slot_idx (fields it
+        //      does not bind) is still the same offense and must not slash again.
+        let l1_replay_tx = sign_passkey_tx(
+            signers[0].0,
+            &signers[0].1,
+            signers[0].4 + 1,
+            SystemPrimitivePayload::SubmitSigningFraudProof {
+                key_slot: ThresholdKeySlot::Ica,
+                bundle_id: 8,
+                slot_idx: 2,
+                culprit_account: l1_val_acct,
+                evidence: ByteBuf::from(cbor2::to_canonical_vec(&l1_ev).unwrap()),
+            },
+            Some(&signers[0].3),
+            None,
+        );
+        let err = chain
+            .produce_and_finalize_block(val_acct, vec![l1_replay_tx])
+            .unwrap_err();
+        assert!(err.contains("DUPLICATE_FRAUD_PROOF"), "{err}");
+        assert_eq!(chain.accounts[&l1_val_acct].locked_bond_uqtn, l1_bond_before / 2);
 
         // (7) Full deterministic block replay reproduces every single block state root!
         let (mut follower, _) = boot_test_sovereign_chain();

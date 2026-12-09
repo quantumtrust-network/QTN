@@ -312,6 +312,26 @@ pub struct SigningDisputeSession {
     #[cbor(key = 12)]
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub submitted_openings: BTreeMap<NodeId, WirePairwiseMaskOpening>,
+    /// `NodeId -> AccountId` of `signer_set` snapshotted at dispute open, so responses and
+    /// slashing stay with the accounts that signed even if the committee rotates meanwhile.
+    #[cbor(key = 13)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub signer_accounts: BTreeMap<NodeId, AccountId>,
+}
+
+impl SigningDisputeSession {
+    /// Account that held `node_id` when this dispute was opened (sessions persisted without the
+    /// snapshot fall back to `current_members`).
+    pub fn signer_account(
+        &self,
+        node_id: NodeId,
+        current_members: &BTreeMap<NodeId, AccountId>,
+    ) -> Option<AccountId> {
+        self.signer_accounts
+            .get(&node_id)
+            .or_else(|| current_members.get(&node_id))
+            .copied()
+    }
 }
 
 /// On-chain epoch state for one managed threshold key slot (`Root`, `Ica`, or `VetKd`).
@@ -984,6 +1004,37 @@ impl ReshareProofVerifier for Plonky3ReshareProofVerifier {
     }
 }
 
+/// Canonical replay-protection key for a `SubmitSigningFraudProof`. Fields the evidence does not
+/// bind are normalized, so one offense cannot be slashed again under another label:
+/// `PairwiseMaskForgery` binds `(key_slot, bundle_id, slot_idx)`, share-bundle equivocation binds
+/// only `bundle_id`, and a Simplex equivocation binds only its `(epoch, view)`.
+pub fn fraud_proof_replay_key(
+    key_slot: ThresholdKeySlot,
+    bundle_id: u64,
+    slot_idx: u32,
+    culprit: AccountId,
+    evidence_bytes: &[u8],
+) -> Result<(ThresholdKeySlot, u64, u32, AccountId), String> {
+    let evidence: SigningFraudEvidence = cbor2::from_slice(evidence_bytes)
+        .map_err(|e| format!("INVALID_FRAUD_EVIDENCE: CBOR decode failed: {}", e))?;
+    Ok(match evidence {
+        SigningFraudEvidence::PairwiseMaskForgery { .. } => (key_slot, bundle_id, slot_idx, culprit),
+        SigningFraudEvidence::BundleEquivocation { .. } => {
+            (ThresholdKeySlot::Ica, bundle_id, u32::MAX, culprit)
+        }
+        SigningFraudEvidence::L1ConsensusEquivocation { epoch, view, .. } => {
+            let mut h = Sha3_256::new();
+            h.update(b"QTN-L1-EQUIVOCATION-KEY-V1|");
+            h.update(epoch.to_be_bytes());
+            h.update(view.to_be_bytes());
+            let d: [u8; 32] = h.finalize().into();
+            let mut round_id = [0u8; 8];
+            round_id.copy_from_slice(&d[..8]);
+            (ThresholdKeySlot::Root, u64::from_be_bytes(round_id), u32::MAX, culprit)
+        }
+    })
+}
+
 /// Cryptographically verifies `evidence` for `(bundle_id, culprit_auth_pk)` (stateless wrapper
 /// supporting `BundleEquivocation` and `L1ConsensusEquivocation`).
 pub fn verify_signing_fraud_evidence(
@@ -1221,8 +1272,10 @@ mod tests {
             masked_z_shares: vec![[Poly::ZERO; L]],
             masked_blind_shares: vec![[Poly::ZERO; K]],
         };
-        let b1 = WireSigShareBundle::from_signed(&sh, &[1, 2, 3], b"tbs-A", &sk_bytes).unwrap();
-        let b2 = WireSigShareBundle::from_signed(&sh, &[1, 2, 3], b"tbs-B", &sk_bytes).unwrap();
+        let b1 = WireSigShareBundle::from_signed(&sh, &[1, 2, 3], b"tbs-A", &[], &[], &sk_bytes)
+            .unwrap();
+        let b2 = WireSigShareBundle::from_signed(&sh, &[1, 2, 3], b"tbs-B", &[], &[], &sk_bytes)
+            .unwrap();
 
         let valid_ev = SigningFraudEvidence::BundleEquivocation {
             node_id: 2,

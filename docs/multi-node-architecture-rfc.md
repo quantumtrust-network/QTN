@@ -244,8 +244,8 @@ The monolithic `qtn-core` daemon splits into three independent binaries with str
   4. `FileReshareComplaint { key_slot, epoch, dealer_id, receiver_id }` and `RespondReshareComplaint { key_slot, epoch, receiver_id, kem_seed_m }`;
   5. `CommitResharedEpoch { key_slot, epoch_next, new_share_commitment, acc_stark_proof }`;
   6. `ActivateResharedEpoch { key_slot, epoch_next, test_msg_sig }`;
-  7. `SubmitSigningFraudProof { bundle_id, slot_idx, culprit_account, evidence }` (`BundleEquivocation`, `PairwiseMaskForgery`, `L1ConsensusEquivocation`);
-  8. `OpenSigningDispute`, `RespondSigningDispute` (with Plonky3 `SignDisputeAir` proof + `COSE_Sign1`-signed `WirePairwiseMaskOpening`), and `FinalizeSigningDispute` (50% slashing of non-exonerated culprits after `SIGNING_DISPUTE_WINDOW_BLOCKS`).
+  7. `SubmitSigningFraudProof { bundle_id, slot_idx, culprit_account, evidence }` (`BundleEquivocation`, `PairwiseMaskForgery`, `L1ConsensusEquivocation`; replay protection keys each offense only by the fields its evidence binds, so relabelled evidence cannot slash twice);
+  8. `OpenSigningDispute` (accepted only for the `w1` and nonce commitments each disputed signer signed into its `WireSigShareBundle`), `RespondSigningDispute` (with Plonky3 `SignDisputeAir` proof + `COSE_Sign1`-signed `WirePairwiseMaskOpening`), and `FinalizeSigningDispute` (50% slashing of non-exonerated culprits — the accounts snapshotted at dispute open — strictly after `SIGNING_DISPUTE_WINDOW_BLOCKS`). Committee members cannot change their registered `auth_pk` / `kem_ek` while serving.
 - **Deterministic Slashing Loop**: Every provable fault (failed `ML-KEM` dispute replay, complaint timeout, false complaint, missing/invalid `CommitResharedEpoch`, missing `SignDisputeAir` on online fault, or L1 Simplex equivocation) invokes `slash_validator` in [chain_kernel.rs](../crates/qtn-core/src/chain_kernel.rs) (**50% permanently burned / 50% routed to `INSURANCE_POOL`**) and removes the offending account from the active/candidate committee.
 
 ---

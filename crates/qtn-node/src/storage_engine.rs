@@ -72,6 +72,11 @@ pub struct QmdbHeadMetadata {
     pub block_mmr_leaves: u64,
     #[cbor(key = 6)]
     pub ct_mmr_leaves: u64,
+    /// Simplex digest of the finalized block this checkpoint was taken at: the anchor a
+    /// restarted validator verifies later blocks on top of.
+    #[cbor(key = 7)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub simplex_digest: Option<ByteArray<32>>,
 }
 
 /// Durable historical block archive entry stored in QMDB and indexed by height.
@@ -313,6 +318,7 @@ impl<E: StorageContext + Supervisor + Spawner> QtnQmdbMmrStore<E> {
         chain: &QuantumTrustChain,
         finalized_block: Option<&FinalizedPublicBlock>,
         simplex_cert_bytes: Option<&[u8]>,
+        simplex_digest: Option<[u8; 32]>,
     ) -> Result<QmdbCommitSummary, String> {
         // 1. Append finalized block hash to the Block Archive MMR (and sync).
         let block_leaf_idx = if let Some(blk) = finalized_block {
@@ -434,6 +440,7 @@ impl<E: StorageContext + Supervisor + Spawner> QtnQmdbMmrStore<E> {
             ),
             block_mmr_leaves: self.block_mmr_leaves(),
             ct_mmr_leaves: self.ct_mmr_leaves(),
+            simplex_digest: simplex_digest.map(ByteArray::new),
         };
         let head_bytes =
             cbor2::to_canonical_vec(&head).map_err(|e| format!("encode head metadata: {e}"))?;
@@ -701,7 +708,7 @@ mod tests {
                 .await
                 .unwrap();
             let summary = store
-                .commit_ledger_state(&chain, Some(&blk), Some(b"simplex-cert-bytes"))
+                .commit_ledger_state(&chain, Some(&blk), Some(b"simplex-cert-bytes"), Some([0xD1; 32]))
                 .await
                 .unwrap();
             assert_eq!(summary.height, blk.height);
@@ -740,6 +747,7 @@ mod tests {
             assert_eq!(rec.simplex_finality_cert.as_ref(), b"simplex-cert-bytes");
             let (head, snap) = reopened.load_latest_checkpoint().await.unwrap().unwrap();
             assert_eq!(head.height, blk.height);
+            assert_eq!(head.simplex_digest.map(|d| *d), Some([0xD1; 32]));
             assert_eq!(snap.height, blk.height);
         });
     }

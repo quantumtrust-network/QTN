@@ -10,7 +10,7 @@
 //! - Serves read-only state/block/finality queries and Passkey-authenticated `POST /rpc/tx` over
 //!   `--rpc-bind` for `qtn-gateway`, `qtn-signer`, and `qtn-cli`.
 
-use commonware_cryptography::Signer as _;
+use commonware_cryptography::{sha256::Digest as Sha256Digest, Signer as _};
 use commonware_p2p::{
     authenticated::lookup::{Config as LookupConfig, Network as LookupNetwork},
     Address, AddressableManager as _,
@@ -334,16 +334,26 @@ fn main() {
         let store = QtnQmdbMmrStore::open(context.child("store"), "qtn-validator")
             .await
             .expect("open QMDB/MMR store");
-        if let Ok(Some((_meta, snap))) = store.load_latest_checkpoint().await {
+        if let Ok(Some((meta, snap))) = store.load_latest_checkpoint().await {
             if snap.height > 0 {
-                println!(
-                    "qtn-validator recovered QMDB checkpoint at height #{}",
-                    snap.height
-                );
-                state
-                    .lock()
-                    .unwrap()
-                    .restore_checkpoint(genesis_digest, snap);
+                // Later Simplex blocks build on the finalized block the checkpoint was taken
+                // at, so that block's digest (not genesis) must anchor the restored snapshot.
+                match meta.simplex_digest {
+                    Some(anchor) => {
+                        println!(
+                            "qtn-validator recovered QMDB checkpoint at height #{}",
+                            snap.height
+                        );
+                        state
+                            .lock()
+                            .unwrap()
+                            .restore_checkpoint(Sha256Digest::from(*anchor), snap);
+                    }
+                    None => eprintln!(
+                        "qtn-validator: QMDB checkpoint at height #{} has no Simplex anchor digest; starting from genesis",
+                        snap.height
+                    ),
+                }
             }
         }
 

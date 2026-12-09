@@ -273,10 +273,11 @@ fn handle_validator_rpc_connection(
             );
         }
         ("GET", "/rpc/finalized") => {
-            let st = state.lock().unwrap();
-            let entries = st.finalized_entries();
-            let tail_start = entries.len().saturating_sub(32);
-            let blocks: Vec<serde_json::Value> = entries[tail_start..]
+            let (finalized_count, entries) = {
+                let st = state.lock().unwrap();
+                (st.finalized_count(), st.finalized_tail(32))
+            };
+            let blocks: Vec<serde_json::Value> = entries
                 .iter()
                 .map(|e| {
                     json!({
@@ -296,7 +297,7 @@ fn handle_validator_rpc_connection(
                 200,
                 "OK",
                 json!({
-                    "finalized_count": entries.len(),
+                    "finalized_count": finalized_count,
                     "blocks": blocks,
                 }),
             );
@@ -354,12 +355,7 @@ fn handle_validator_rpc_connection(
                 );
                 return;
             };
-            let entry = {
-                let st = state.lock().unwrap();
-                st.finalized_entries()
-                    .into_iter()
-                    .find(|e| e.height == height)
-            };
+            let entry = state.lock().unwrap().finalized_entry_at(height);
             if let Some(e) = entry {
                 let simplex_block_cbor_hex = cbor2::to_canonical_vec(&e.simplex_block)
                     .map(hex::encode)

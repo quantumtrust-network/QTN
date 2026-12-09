@@ -38,8 +38,9 @@ const VAULT_FORMAT_VERSION: u16 = 1;
 const VAULT_HEADER_LEN: usize = 8 + 2 + 16 + 12; // magic + version + salt + nonce = 38 B
 const VAULT_KDF_ROUNDS: u32 = 100_000;
 
-/// Plaintext payload stored inside `signer_vault.enc` (strictly zeroized on drop).
-#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+/// Plaintext payload stored inside `signer_vault.enc` (strictly zeroized on drop; `Debug` redacts
+/// every secret field).
+#[derive(Clone, PartialEq, Eq, Cbor)]
 pub struct SignerVaultData {
     #[cbor(key = 1)]
     pub node_id: NodeId,
@@ -69,6 +70,18 @@ pub struct SignerVaultData {
     /// Only THIS replica's shared pairwise PRF seeds (`peer_id -> 32 B seed`).
     #[cbor(key = 10)]
     pub pairwise_seeds: BTreeMap<NodeId, ByteArray<32>>,
+}
+
+impl std::fmt::Debug for SignerVaultData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SignerVaultData")
+            .field("node_id", &self.node_id)
+            .field("key_slot", &self.key_slot)
+            .field("epoch", &self.epoch)
+            .field("share_coeffs_len", &self.share_coeffs.len())
+            .field("pairwise_peers", &self.pairwise_seeds.keys().collect::<Vec<_>>())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Drop for SignerVaultData {

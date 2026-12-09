@@ -31,7 +31,7 @@ Built on [Commonware](https://commonware.xyz) (`2026.11.0`, `simplex` BFT, `auth
 Run from the workspace root (Linux or macOS):
 
 ```bash
-# Run all 12 multi-host consensus, PQ-P2P, QMDB/MMR, MPC runtime & 64+13 chaos tests
+# Run all 13 multi-host consensus, PQ-P2P, QMDB/MMR, MPC runtime & 64+13 chaos tests
 cargo test --release -p qtn-node
 
 # Build all 3 isolated binaries into ./target/release/

@@ -206,6 +206,8 @@ qtn-cose-key-es256 = {
 ; P2P Replica TCP RPC Frame (4-byte big-endian length prefix + RFC 8949 integer-keyed CBOR)
 ; ThresholdSigShare (WireSigShareBundle) and DisputedSlotMask (WireSlotMaskOpening) responses carry mandatory
 ; ML-DSA-65 COSE_Sign1 replica signatures bound to "QTN-SIG-SHARE-V1|" and "QTN-SLOT-MASK-V1|" AADs.
+; WireSigShareBundle's signed digest also covers keys 6 (slots_w1_digest) and 7 (slots_nonce_commitment);
+; OpenSigningDispute only accepts the w1 / nonce commitments every disputed signer signed.
 p2p-rpc-envelope = {
   1 => uint,            ; rpc_nonce
   2 => bstr             ; cose_sign1_bytes: COSE_Sign1(alg = -49, aad = "QTN-P2P-COSE-V3|" || u64be(rpc_nonce), payload = CBOR(P2pRpcRequest))
@@ -296,7 +298,8 @@ faucet-opening = { 1 => credential, 2 => bstr .size 16, 3 => bool, 4 => bstr }  
 ; cumulative_gas_refunded = 22, identity_registry = 23, clock_genesis_unix_ms = 24,
 ; last_block_timestamp_ms = 25, staking_rewards = 26, pending_system_ops = 27,
 ; used_dacme_attestations = 28, l2_signers = 29, committee_epochs = 30
-; (CommitteeEpochState keys 1..=10: pairwise_seed_commitments = 9, active_signing_disputes = 10),
+; (CommitteeEpochState keys 1..=9: pairwise_seed_commitments = 8, active_signing_disputes = 9;
+; SigningDisputeSession keys 1..=13, signer_accounts = 13),
 ; processed_fraud_proofs = 31).
 ; SystemPrimitivePayload keys 57..=64 cover online signing dispute transactions:
 ; OpenSigningDispute (57..=62), RespondSigningDispute (63..=64), FinalizeSigningDispute.
@@ -330,6 +333,7 @@ Chain transaction errors (`POST /chain/tx`, JSON `{"error": …}`) use stable pr
 `NO_STAKING_REWARDS`, `REWARD_POOL_INSOLVENT`, `QUANTUM_RATCHET_REJECTED`, `DACME_QUORUM_REQUIRED`,
 `UNBOND_COOLDOWN_ACTIVE`, `INVALID_REVOCATION_REASON`, `INVALID_REVOCATION_TIME`,
 `BLOCK_RATE_LIMITED`, `ACCOUNT_ID_SYSTEM_RESERVED`, `INVALID_ML_KEM_768_EK`,
-`DEAL_PROOF_REJECTED`, `ACC_PROOF_REJECTED`, `SELFTEST_SIG_REJECTED`,
-`SIGNING_DISPUTE_REJECTED`, `INVALID_SIGN_DISPUTE_PROOF`, `PAIRWISE_MASK_FORGERY`,
+`INVALID_DEAL_PROOF`, `INVALID_ACC_PROOF`, `SELFTEST_SIG_REJECTED`,
+`SIGNING_DISPUTE_REJECTED`, `INVALID_SIGN_DISPUTE_PROOF`, `FRAUD_EVIDENCE_REJECTED`,
+`DUPLICATE_FRAUD_PROOF`, `L2_SIGNER_KEYS_LOCKED`,
 `NO_BLIND_SIGN`, `VAULT_AUTH_FAILED`, `NONCE_REUSE_ABORT`.

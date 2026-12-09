@@ -33,7 +33,7 @@ qtn/
 │   │       ├── fast_plane.rs  # 43-of-64 52-bit NTT lattice BFT finality & PQ-ICCSA
 │   │       ├── pq_vetkd.rs    # 9-of-13 tight Plonky3 VetKdCiphertextAir ZK-bound threshold MLWE-KEM
 │   │       ├── smt_ct.rs / mtc_cqrp.rs / x509.rs / csr.rs / pki_chain.rs / time_util.rs
-│   │       ├── lib.rs         # Public module exports & integration test suite (159 workspace tests: 128 qtn-core + 7 qtn-mpc + 12 qtn-node + 12 qtn-zk)
+│   │       ├── lib.rs         # Public module exports & integration test suite (160 workspace tests: 128 qtn-core + 7 qtn-mpc + 13 qtn-node + 12 qtn-zk)
 │   │       └── main.rs        # Simulation exporter & `--serve` node entrypoint
 │   ├── qtn-mpc/               # Pure-Rust arXiv:2601.20917 Profile P2 zero-hardware-trust MPC (dealerless DKG, Shamir+edaBits offline Nonce MPC, private MPC rejection)
 │   │   └── src/
