@@ -593,6 +593,30 @@ pub fn pk_encode(rho: &[u8; 32], t1: &[Poly; K]) -> [u8; PK_BYTES] {
     pk
 }
 
+/// FIPS 204 Algorithm 23: pkDecode(pk) -> (rho, t1) unpacking `K = 6` 10-bit polynomials.
+pub fn pk_decode(pk: &[u8; PK_BYTES]) -> ([u8; 32], [Poly; K]) {
+    let mut rho = [0u8; 32];
+    rho.copy_from_slice(&pk[0..32]);
+    let mut t1 = [Poly::ZERO; K];
+    for i in 0..K {
+        let bytes = &pk[32 + i * 320..32 + (i + 1) * 320];
+        let mut acc: u64 = 0;
+        let mut bits = 0usize;
+        let mut byte_idx = 0usize;
+        for coeff in &mut t1[i].0 {
+            while bits < 10 {
+                acc |= (bytes[byte_idx] as u64) << bits;
+                bits += 8;
+                byte_idx += 1;
+            }
+            *coeff = (acc & 0x3FF) as i32;
+            acc >>= 10;
+            bits -= 10;
+        }
+    }
+    (rho, t1)
+}
+
 /// FIPS 204 Algorithm 28: w1Encode(w1) -> 768 bytes.
 pub fn w1_encode(w1: &[Poly; K]) -> [u8; W1_BYTES] {
     let mut out = [0u8; W1_BYTES];
@@ -600,6 +624,37 @@ pub fn w1_encode(w1: &[Poly; K]) -> [u8; W1_BYTES] {
         bit_pack(&w1[i], 0, 15, &mut out[i * 128..(i + 1) * 128]);
     }
     out
+}
+
+/// Inverse of [`w1_encode`]: unpacks `768` bytes into `K = 6` 4-bit polynomials (`0..=15`).
+pub fn w1_decode(w1_bytes: &[u8; W1_BYTES]) -> [Poly; K] {
+    let mut out = [Poly::ZERO; K];
+    for i in 0..K {
+        let bytes = &w1_bytes[i * 128..(i + 1) * 128];
+        for j in 0..128 {
+            out[i].0[2 * j] = (bytes[j] & 0x0F) as i32;
+            out[i].0[2 * j + 1] = ((bytes[j] >> 4) & 0x0F) as i32;
+        }
+    }
+    out
+}
+
+/// Counts coefficients where `r1` and `expected_w1` agree within `±1 (mod 16)` (the exact
+/// deterministic worst-case carry envelope for `HighBits(A * z - c * t1 * 2^D)` on ANY honest
+/// `ML-DSA-65` slot — accepted OR rejected — since `|c * t0 - c * s2| <= 200,900 < GAMMA2`).
+/// Honest shares achieve `1,536 / 1,536` (`100%`), whereas any tampered `delta != 0` drops to
+/// `~3/16` (`~288 / 1,536`).
+pub fn high_bits_adjacent_count(r1: &[Poly; K], expected_w1: &[Poly; K]) -> usize {
+    let mut matches = 0usize;
+    for k_idx in 0..K {
+        for n in 0..256 {
+            let diff = (r1[k_idx].0[n] - expected_w1[k_idx].0[n]).rem_euclid(16);
+            if diff == 0 || diff == 1 || diff == 15 {
+                matches += 1;
+            }
+        }
+    }
+    matches
 }
 
 /// FIPS 204 Algorithm 26: sigEncode(c_tilde, z, h) -> 3,309 bytes.

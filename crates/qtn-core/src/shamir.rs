@@ -265,16 +265,62 @@ impl PairwisePrfBook {
         slot_idx: u32,
     ) -> Option<[Poly; N]> {
         let seed = self.peer_seeds.get(&peer_id)?;
-        let set_hash = signer_set_digest(signer_set);
-        Some(core::array::from_fn(|coord| {
-            let p = prf_poly(seed, domain, &set_hash, session_id, slot_idx, coord as u32);
-            if self_id < peer_id {
-                p
-            } else {
-                Poly::ZERO.sub(&p)
-            }
-        }))
+        Some(derive_pair_slot_mask_from_seed(
+            seed, self_id, peer_id, signer_set, domain, session_id, slot_idx,
+        ))
     }
+
+    /// Returns the shared 32-byte pairwise PRF seed with `peer_id` (used only when filing an
+    /// on-chain `PairwiseMaskForgery` fraud proof after a signed pairwise opening mismatch).
+    pub fn peer_seed(&self, peer_id: NodeId) -> Option<&[u8; 32]> {
+        self.peer_seeds.get(&peer_id)
+    }
+}
+
+/// Deterministically derives `self_id`'s signed pairwise mask term with `peer_id` from their
+/// shared 32-byte `seed` (used both locally and during on-chain `PairwiseMaskForgery` replay).
+pub fn derive_pair_slot_mask_from_seed<const N: usize>(
+    seed: &[u8; 32],
+    self_id: NodeId,
+    peer_id: NodeId,
+    signer_set: &[NodeId],
+    domain: &[u8],
+    session_id: u64,
+    slot_idx: u32,
+) -> [Poly; N] {
+    let set_hash = signer_set_digest(signer_set);
+    core::array::from_fn(|coord| {
+        let p = prf_poly(seed, domain, &set_hash, session_id, slot_idx, coord as u32);
+        if self_id < peer_id {
+            p
+        } else {
+            Poly::ZERO.sub(&p)
+        }
+    })
+}
+
+/// Canonical on-chain SHA3-256 commitment to the shared pairwise PRF seed between `node_a` and
+/// `node_b` in `(key_slot_tag, epoch)` (`QTN-PAIRWISE-SEED-COM-V1|`), invariant to argument order.
+pub fn compute_pairwise_seed_commitment(
+    key_slot_tag: u8,
+    epoch: u64,
+    node_a: NodeId,
+    node_b: NodeId,
+    seed: &[u8; 32],
+) -> [u8; 32] {
+    let (lo, hi) = if node_a <= node_b {
+        (node_a, node_b)
+    } else {
+        (node_b, node_a)
+    };
+    let mut h = <sha3::Sha3_256 as sha3::Digest>::new();
+    sha3::Digest::update(&mut h, b"QTN-PAIRWISE-SEED-COM-V1|");
+    sha3::Digest::update(&mut h, [key_slot_tag]);
+    sha3::Digest::update(&mut h, epoch.to_be_bytes());
+    sha3::Digest::update(&mut h, lo.to_be_bytes());
+    sha3::Digest::update(&mut h, hi.to_be_bytes());
+    sha3::Digest::update(&mut h, seed);
+    sha3::Digest::finalize(h).into()
 }
 
 #[cfg(test)]

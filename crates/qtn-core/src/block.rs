@@ -349,11 +349,13 @@ impl FinalizedPublicBlock {
     }
 }
 
-/// Independent light-client / full-node block finality and header commitment verifier.
-pub fn verify_finalized_block(
+/// Verifies every deterministic header, Merkle root, receipt refund, BME Gas, and five-pool
+/// conservation invariant of `block` without checking the legacy in-process `fast_plane`
+/// signature (used by Commonware `simplex` multi-host nodes whose finality is authenticated by an
+/// attributable `ML-DSA-65` quorum certificate).
+pub fn verify_block_body_and_invariants(
     block: &FinalizedPublicBlock,
     prev_block: Option<&FinalizedPublicBlock>,
-    consensus_pk: &ConsensusPublicKey,
 ) -> Result<(), String> {
     if let Some(prev) = prev_block {
         // Wall-clock slot heights may skip empty slots, but must strictly increase.
@@ -425,12 +427,6 @@ pub fn verify_finalized_block(
     {
         return Err("finality signature height/root mismatch".into());
     }
-    if !block
-        .fast_plane_finality_sig
-        .verify_for(consensus_pk, ConsensusPurpose::BlockFinality)
-    {
-        return Err("43-of-64 fast-plane BFT finality signature INVALID".into());
-    }
     let expected_mint_burn = block
         .gas_minted
         .checked_mul(block.gas_mint_rate_uqtn)
@@ -463,6 +459,22 @@ pub fn verify_finalized_block(
         .ok_or("five-pool emission sum overflow")?;
     if distributed != gross_emission {
         return Err("five-pool emission conservation invariant violated".into());
+    }
+    Ok(())
+}
+
+/// Independent light-client / full-node block finality and header commitment verifier.
+pub fn verify_finalized_block(
+    block: &FinalizedPublicBlock,
+    prev_block: Option<&FinalizedPublicBlock>,
+    consensus_pk: &ConsensusPublicKey,
+) -> Result<(), String> {
+    verify_block_body_and_invariants(block, prev_block)?;
+    if !block
+        .fast_plane_finality_sig
+        .verify_for(consensus_pk, ConsensusPurpose::BlockFinality)
+    {
+        return Err("43-of-64 fast-plane BFT finality signature INVALID".into());
     }
     Ok(())
 }

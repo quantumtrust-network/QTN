@@ -408,7 +408,7 @@ PK_DIGEST=$(curl -s http://127.0.0.1:18880/chain/status | python3 -c 'import jso
 ```text
 <data-dir>/
 ├── devnet_keys.cbor      # 权限 0600、原子写入；32B 创世种子（各密钥由域分离子种子派生）+ 创世根/ICA 证书（严禁用于生产！）
-├── state.cbor            # 原子写入（.tmp + fsync + rename）的 RFC 8949 规范 CBOR 全量快照（schema_version = 8）
+├── state.cbor            # 原子写入（.tmp + fsync + rename）的 RFC 8949 规范 CBOR 全量快照（schema_version = 9）
 └── wal/
     ├── replica-1.wal     # 每副本独立 fsync 追加墓碑日志（B:<bundle_id> / V:<vetkd_session>）
     ├── ...

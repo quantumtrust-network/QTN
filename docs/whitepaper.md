@@ -5,7 +5,7 @@
 **A Sovereign Post-Quantum Threshold PKI & Confidential Key-Derivation Public Blockchain**
 *Trust a quorum, not a key vault.*
 
-- **Document Version**: v1.0 (Aligned with `qtn v0.5.0` / `STORAGE_SCHEMA_VERSION = 8`)
+- **Document Version**: v1.0 (Aligned with `qtn v0.5.0` / `STORAGE_SCHEMA_VERSION = 9`)
 - **Open-Source License**: Apache-2.0 (`github.com/quantumtrust-network/qtn`)
 - **Canonical Domain & DNS `CAA` Identity**: `quantumtrust.network` (`0 issue "quantumtrust.network"`)
 - **Authority Distinguished Names**: `O=QuantumTrust Authority` (`CN=QuantumTrust Root G1` / `CN=QuantumTrust Issuing CA G1`)

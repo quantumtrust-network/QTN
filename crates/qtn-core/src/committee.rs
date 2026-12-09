@@ -19,10 +19,12 @@
 
 use crate::account_id::AccountId;
 use crate::fast_plane::{Poly64, Q_C};
-use crate::p2p_node::WireSigShareBundle;
+use crate::p2p_node::{WirePairwiseMaskOpening, WirePoly, WireSigShareBundle};
 use crate::pq_vetkd::K_IBE;
 use crate::ring::{Poly, L, PK_BYTES, Q, SIG_BYTES};
-use crate::shamir::{signer_set_digest, NodeId};
+use crate::shamir::{
+    compute_pairwise_seed_commitment, derive_pair_slot_mask_from_seed, signer_set_digest, NodeId,
+};
 use cbor2::Cbor;
 use fips204::ml_dsa_65;
 use fips204::traits::{SerDes, Signer, Verifier};
@@ -67,6 +69,47 @@ pub const RESHARE_ACCUMULATE_WINDOW_BLOCKS: u64 = 900;
 
 /// Default block-height window for Phase 4 threshold self-test activation (`30 min`).
 pub const RESHARE_SELFTEST_WINDOW_BLOCKS: u64 = 900;
+
+/// Default block-height window for signers to answer an on-chain `OpenSigningDispute` challenge
+/// with a Plonky3 `SignDisputeAir` proof + signed pairwise mask opening (`15 min`).
+pub const SIGNING_DISPUTE_WINDOW_BLOCKS: u64 = 450;
+
+/// Minimum `±1 (mod 16)` adjacent `HighBits` matches required on an honest `ML-DSA-65` slot when
+/// verified using ONLY the committee public key `pk_bytes = (rho, t1)` (honest slots always match
+/// `1,536 / 1,536 = 100%`; tampered slots match `~288 / 1,536 = 18.75%`).
+pub const HIGH_BITS_ADJACENT_MIN_COEFFS: usize = 1_024;
+
+/// Domain-separated FIPS 204 `ML-DSA-65` context string shared between `qtn-core` equivocation
+/// verification and `qtn-node`'s Commonware `Signer`/`Scheme` implementation.
+pub const QTN_COMMONWARE_MLDSA65_CTX: &[u8] = b"qtn-commonware-mldsa65-v1";
+
+/// Base Commonware Simplex namespace used by QTN L1 validators.
+pub const QTN_SIMPLEX_BASE_NAMESPACE: &[u8] = b"QTN-SIMPLEX-V1";
+
+/// Canonical injective payload encoding `(len(namespace) as u32 BE || namespace || msg)` used by
+/// QTN's Commonware `ML-DSA-65` `Signer` and on-chain `L1ConsensusEquivocation` verification.
+pub fn qtn_mldsa65_namespaced_payload(namespace: &[u8], msg: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + namespace.len() + msg.len());
+    out.extend_from_slice(&(namespace.len() as u32).to_be_bytes());
+    out.extend_from_slice(namespace);
+    out.extend_from_slice(msg);
+    out
+}
+
+/// Unsigned LEB128 varint encoding matching `commonware_codec::varint::UInt(u64)`.
+pub fn encode_commonware_varint_u64(mut v: u64, out: &mut Vec<u8>) {
+    loop {
+        let mut byte = (v & 0x7F) as u8;
+        v >>= 7;
+        if v != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if v == 0 {
+            break;
+        }
+    }
+}
 
 /// Domain-separated `ML-DSA-65` context string for Phase 4 resharing self-test signatures.
 pub const RESHARE_SELFTEST_SIG_CTX: &[u8] = b"qtn-reshare-selftest-v1";
@@ -225,6 +268,52 @@ pub struct ReshareSession {
     pub test_message_digest: ByteArray<32>,
 }
 
+/// Active in-flight online signing dispute session opened after deterministic on-chain detection
+/// of threshold share tampering (`HighBits` failure) on `(bundle_id, slot_idx)`.
+///
+/// Every signer in `signer_set` MUST submit a valid `COSE_Sign1`-signed [`WirePairwiseMaskOpening`]
+/// and Plonky3 `SignDisputeAir` STARK proof before `deadline_height` via `RespondSigningDispute`.
+/// Any signer that fails to exonerate itself is slashed (`SLASH_BPS_SIGNING_FRAUD = 50%`) when
+/// `FinalizeSigningDispute` executes after `deadline_height`; any signer that falsifies a pairwise
+/// mask opening to forge a passing `SignDisputeAir` proof is immediately slashed via
+/// `SigningFraudEvidence::PairwiseMaskForgery`.
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct SigningDisputeSession {
+    #[cbor(key = 1)]
+    pub bundle_id: u64,
+    #[cbor(key = 2)]
+    pub slot_idx: u32,
+    #[cbor(key = 3)]
+    pub epoch: u64,
+    #[cbor(key = 4)]
+    pub signer_set: Vec<NodeId>,
+    #[cbor(key = 5)]
+    pub opened_height: u64,
+    #[cbor(key = 6)]
+    pub deadline_height: u64,
+    /// Deterministic `c_tilde` challenge (`48 B` for `ML-DSA-65`) recomputed on-chain from
+    /// `(pk_bytes, tbs_der, w1_encoded)` so `c_poly = sample_in_ball(&c_tilde)` is consensus-pinned.
+    #[cbor(key = 7)]
+    pub challenge_c_tilde: ByteArray<48>,
+    /// Snapshotted on-chain Poseidon2 share commitments `C_i^(e)` at dispute open.
+    #[cbor(key = 8)]
+    pub share_commitments: BTreeMap<NodeId, ByteArray<32>>,
+    /// Bundle slot nonce commitments `Y_i^(b,s)` for each `i in signer_set`.
+    #[cbor(key = 9)]
+    pub nonce_commitments: BTreeMap<NodeId, ByteArray<32>>,
+    /// Verified `masked_z_shares[slot_idx]` extracted from each signer's `COSE_Sign1` share bundle.
+    #[cbor(key = 10)]
+    pub submitted_masked_z: BTreeMap<NodeId, [WirePoly; L]>,
+    /// Signers that produced a valid pairwise opening + Plonky3 `SignDisputeAir` proof.
+    #[cbor(key = 11)]
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub exonerated: BTreeSet<NodeId>,
+    /// Verified signed pairwise mask openings archived for `PairwiseMaskForgery` cross-auditing.
+    #[cbor(key = 12)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub submitted_openings: BTreeMap<NodeId, WirePairwiseMaskOpening>,
+}
+
 /// On-chain epoch state for one managed threshold key slot (`Root`, `Ica`, or `VetKd`).
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct CommitteeEpochState {
@@ -248,6 +337,15 @@ pub struct CommitteeEpochState {
     #[cbor(key = 7)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_reshare: Option<ReshareSession>,
+    /// Per-pair SHA3-256 commitments `P_{a,b} = H(key_slot || epoch || min(a,b) || max(a,b) || seed)`
+    /// enabling deterministic on-chain attribution of `PairwiseMaskForgery` fraud proofs.
+    #[cbor(key = 8)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pairwise_seed_commitments: BTreeMap<(NodeId, NodeId), ByteArray<32>>,
+    /// In-flight online `SignDisputeAir` challenge sessions keyed by `(bundle_id, slot_idx)`.
+    #[cbor(key = 9)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub active_signing_disputes: BTreeMap<(u64, u32), SigningDisputeSession>,
 }
 
 /// Phase 4 activation attestation for `ThresholdKeySlot::VetKd`: `>= target_threshold` distinct
@@ -313,6 +411,44 @@ pub enum SigningFraudEvidence {
         signer_set_b: Vec<NodeId>,
         #[cbor(key = 7)]
         tbs_b: ByteBuf,
+    },
+    /// Non-repudiable pairwise mask forgery: an honest peer `peer_id` opens the committed shared
+    /// pairwise PRF seed `pair_seed` (matching `CommitteeEpochState::pairwise_seed_commitments`)
+    /// proving that `culprit_opening` (signed by `culprit_id` via `COSE_Sign1`) reported a false
+    /// pairwise `z` mask term for `(bundle_id, slot_idx)`.
+    PairwiseMaskForgery {
+        #[cbor(key = 8)]
+        epoch: u64,
+        #[cbor(key = 9)]
+        culprit_id: NodeId,
+        #[cbor(key = 10)]
+        peer_id: NodeId,
+        #[cbor(key = 11)]
+        signer_set: Vec<NodeId>,
+        #[cbor(key = 12)]
+        culprit_opening: WirePairwiseMaskOpening,
+        #[cbor(key = 13)]
+        pair_seed: ByteArray<32>,
+    },
+    /// Attributable Commonware `simplex` L1 BFT equivocation evidence (`ML-DSA-65`):
+    /// - `kind = 1`: `ConflictingNotarize` (two distinct `Proposal`s in the same `(epoch, view)`)
+    /// - `kind = 2`: `ConflictingFinalize` (two distinct `Proposal`s in the same `(epoch, view)`)
+    /// - `kind = 3`: `NullifyFinalize` (both `Nullify(epoch, view)` and `Finalize(Proposal)` in the same `(epoch, view)`).
+    L1ConsensusEquivocation {
+        #[cbor(key = 8)]
+        epoch: u64,
+        #[cbor(key = 14)]
+        view: u64,
+        #[cbor(key = 15)]
+        kind: u8,
+        #[cbor(key = 16)]
+        msg_a: ByteBuf,
+        #[cbor(key = 17)]
+        sig_a: ByteArray<SIG_BYTES>,
+        #[cbor(key = 18)]
+        msg_b: ByteBuf,
+        #[cbor(key = 19)]
+        sig_b: ByteArray<SIG_BYTES>,
     },
 }
 
@@ -848,10 +984,31 @@ impl ReshareProofVerifier for Plonky3ReshareProofVerifier {
     }
 }
 
-/// Cryptographically verifies `evidence` for `(bundle_id, culprit_auth_pk)`.
+/// Cryptographically verifies `evidence` for `(bundle_id, culprit_auth_pk)` (stateless wrapper
+/// supporting `BundleEquivocation` and `L1ConsensusEquivocation`).
 pub fn verify_signing_fraud_evidence(
     bundle_id: u64,
     culprit_auth_pk: &[u8; PK_BYTES],
+    evidence_bytes: &[u8],
+) -> Result<(), String> {
+    verify_signing_fraud_evidence_in_context(
+        ThresholdKeySlot::Ica,
+        bundle_id,
+        0,
+        culprit_auth_pk,
+        None,
+        evidence_bytes,
+    )
+}
+
+/// Cryptographically verifies `evidence` for `(key_slot, bundle_id, slot_idx, culprit_auth_pk)`
+/// with access to the on-chain [`CommitteeEpochState`] (required for `PairwiseMaskForgery`).
+pub fn verify_signing_fraud_evidence_in_context(
+    key_slot: ThresholdKeySlot,
+    bundle_id: u64,
+    slot_idx: u32,
+    culprit_auth_pk: &[u8; PK_BYTES],
+    committee_state: Option<&CommitteeEpochState>,
     evidence_bytes: &[u8],
 ) -> Result<(), String> {
     if evidence_bytes.is_empty() || evidence_bytes.len() > MAX_RESHARE_PAYLOAD_BYTES {
@@ -877,6 +1034,137 @@ pub fn verify_signing_fraud_evidence(
             if !distinct_shares && !distinct_set && !distinct_tbs {
                 return Err(
                     "FRAUD_EVIDENCE_REJECTED: identical signed share bundles are not equivocation"
+                        .into(),
+                );
+            }
+            Ok(())
+        }
+        SigningFraudEvidence::PairwiseMaskForgery {
+            epoch,
+            culprit_id,
+            peer_id,
+            signer_set,
+            culprit_opening,
+            pair_seed,
+        } => {
+            if culprit_id == peer_id {
+                return Err("FRAUD_EVIDENCE_REJECTED: culprit_id and peer_id must differ".into());
+            }
+            if !signer_set.contains(&culprit_id) || !signer_set.contains(&peer_id) {
+                return Err(
+                    "FRAUD_EVIDENCE_REJECTED: culprit or peer missing from signer_set".into(),
+                );
+            }
+            let state = committee_state
+                .ok_or("FRAUD_EVIDENCE_REJECTED: missing CommitteeEpochState for key_slot")?;
+            if state.epoch != epoch {
+                return Err(format!(
+                    "FRAUD_EVIDENCE_REJECTED: epoch {} != active committee epoch {}",
+                    epoch, state.epoch
+                ));
+            }
+            let pair_key = if culprit_id < peer_id {
+                (culprit_id, peer_id)
+            } else {
+                (peer_id, culprit_id)
+            };
+            let committed = state.pairwise_seed_commitments.get(&pair_key).ok_or(
+                "FRAUD_EVIDENCE_REJECTED: pair has no committed pairwise seed on-chain",
+            )?;
+            let actual_com = compute_pairwise_seed_commitment(
+                key_slot.tag_byte(),
+                epoch,
+                culprit_id,
+                peer_id,
+                &pair_seed,
+            );
+            if actual_com != **committed {
+                return Err(
+                    "FRAUD_EVIDENCE_REJECTED: revealed pair_seed does not match on-chain commitment"
+                        .into(),
+                );
+            }
+            culprit_opening.verify_signature(
+                culprit_id,
+                bundle_id,
+                slot_idx,
+                &signer_set,
+                culprit_auth_pk,
+            )?;
+            let reported = culprit_opening.peer_mask_z(peer_id)?;
+            let expected = derive_pair_slot_mask_from_seed::<L>(
+                &pair_seed,
+                culprit_id,
+                peer_id,
+                &signer_set,
+                b"online-z-resp",
+                bundle_id,
+                slot_idx,
+            );
+            if reported == expected {
+                return Err(
+                    "FRAUD_EVIDENCE_REJECTED: reported pairwise mask matches committed PRF seed"
+                        .into(),
+                );
+            }
+            Ok(())
+        }
+        SigningFraudEvidence::L1ConsensusEquivocation {
+            epoch,
+            view,
+            kind,
+            msg_a,
+            sig_a,
+            msg_b,
+            sig_b,
+        } => {
+            let pk = ml_dsa_65::PublicKey::try_from_bytes(*culprit_auth_pk)
+                .map_err(|_| "INVALID_AUTH_PK: malformed ML-DSA-65 public key")?;
+            let mut round_prefix = Vec::with_capacity(20);
+            encode_commonware_varint_u64(epoch, &mut round_prefix);
+            encode_commonware_varint_u64(view, &mut round_prefix);
+
+            let (suffix_a, suffix_b, require_distinct): (&[u8], &[u8], bool) = match kind {
+                1 => (b"_NOTARIZE", b"_NOTARIZE", true),
+                2 => (b"_FINALIZE", b"_FINALIZE", true),
+                3 => (b"_NULLIFY", b"_FINALIZE", false),
+                _ => return Err("FRAUD_EVIDENCE_REJECTED: unknown L1 equivocation kind".into()),
+            };
+            if !msg_a.starts_with(&round_prefix) || !msg_b.starts_with(&round_prefix) {
+                return Err(
+                    "FRAUD_EVIDENCE_REJECTED: equivocation messages do not bind to declared (epoch, view)"
+                        .into(),
+                );
+            }
+            if kind == 3 && msg_a.as_ref() != round_prefix.as_slice() {
+                return Err(
+                    "FRAUD_EVIDENCE_REJECTED: NullifyFinalize msg_a must be exact Round(epoch, view)"
+                        .into(),
+                );
+            }
+            if require_distinct && msg_a == msg_b {
+                return Err(
+                    "FRAUD_EVIDENCE_REJECTED: identical Simplex votes are not equivocation".into(),
+                );
+            }
+            let mut ns_a = Vec::with_capacity(QTN_SIMPLEX_BASE_NAMESPACE.len() + suffix_a.len());
+            ns_a.extend_from_slice(QTN_SIMPLEX_BASE_NAMESPACE);
+            ns_a.extend_from_slice(suffix_a);
+            let mut ns_b = Vec::with_capacity(QTN_SIMPLEX_BASE_NAMESPACE.len() + suffix_b.len());
+            ns_b.extend_from_slice(QTN_SIMPLEX_BASE_NAMESPACE);
+            ns_b.extend_from_slice(suffix_b);
+
+            let payload_a = qtn_mldsa65_namespaced_payload(&ns_a, &msg_a);
+            let payload_b = qtn_mldsa65_namespaced_payload(&ns_b, &msg_b);
+            if !pk.verify(&payload_a, &sig_a, QTN_COMMONWARE_MLDSA65_CTX) {
+                return Err(
+                    "FRAUD_EVIDENCE_REJECTED: L1 equivocation signature A failed ML-DSA-65 check"
+                        .into(),
+                );
+            }
+            if !pk.verify(&payload_b, &sig_b, QTN_COMMONWARE_MLDSA65_CTX) {
+                return Err(
+                    "FRAUD_EVIDENCE_REJECTED: L1 equivocation signature B failed ML-DSA-65 check"
                         .into(),
                 );
             }

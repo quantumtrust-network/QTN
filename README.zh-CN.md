@@ -29,7 +29,7 @@
 - **双轨并行信任根（今天即可用 + 面向浏览器合规）** — **Track B（主权原生根）** 无需等待浏览器排期，今天即可用于 AI Agent 跨网身份（`PQ-ICCSA`）、微服务 `mTLS`、加密工作台（`dMsg 端密`）与无托管机密密钥派生（`PQ-vetKD`）；**Track A（公共 WebPKI 根）** 从创世块起内置浏览器根库合规红线（`<= 100 天` 有效期、8 小时新鲜 `CAA`、动态 ARI）。
 - **可持续的使用燃料模型（`QTN` → `Gas`）** — 质押 `QTN` 为网络提供安全担保，用户（或通过 ACME EAB 代付法币账单的云服务商）销毁 `QTN` 铸造不可炒作的单跳 **`Gas`** 服务积分（每笔销毁 `75%` 永久通缩，`25%` 平滑奖励服务节点）。
 
-> **当前阶段声明 — 本地测试网原型（`v0.5.0`）**：本仓库当前提供功能完整的**单机持久化 Devnet 原型**（`qtn-core` 节点 + `qtn-cli` 命令行 + 39 个 HTTP 接口），供协议测试与开发联调使用。**请勿将 `v0.5.0` 直接用于生产环境或托管真实资金**——多机 BFT 共识网络、无发牌方分布式 MPC 密钥生成、多网络视角（Multi-ASN）域名核验与认证 FIPS 140-3 Level 3 HSM 硬件集成已列为明确的主网上线前置门槛，详见[白皮书 §10–11](docs/whitepaper.zh-CN.md)与[协议蓝图 §5](docs/blueprint.zh-CN.md)。
+> **当前阶段声明 — Devnet 原型（`v0.5.0`，RFC-001 M1–M3 已落地）**：本仓库当前提供功能完整的**单机持久化 Devnet 原型**（`qtn-core` + `qtn-cli` + 39 个 HTTP 接口）以及基于 **Commonware 的多主机 BFT 协议栈**（`crates/qtn-node`：独立 `qtn-validator`、隔离 `qtn-signer`、无状态 `qtn-gateway` 及 64 L1 + 13 L2 确定性拜占庭混沌仿真器）。**请勿将 `v0.5.0` 直接用于生产环境或托管真实资金**——无发牌方 Profile P2 离线 Nonce MPC（RFC-001 M4）、多网络视角（Multi-ASN）域名核验、第三方密码学审计与认证 FIPS 140-3 Level 3 HSM 硬件集成已列为明确的公开测试网与主网上线前置门槛，详见 [RFC-001](docs/multi-node-architecture-rfc.zh-CN.md)、[白皮书 §10–11](docs/whitepaper.zh-CN.md) 与 [协议蓝图 §5](docs/blueprint.zh-CN.md)。
 
 ---
 
@@ -70,6 +70,7 @@ qtn/
 ├── crates/
 │   ├── qtn-zk/         # Plonky3 Goldilocks+Poseidon2 零知识 STARK（可追责轮换与签名争议 AIR）与 ML-KEM-768 密文分发
 │   ├── qtn-core/       # PoS-BFT 账本内核、格密码门限组件与 39 路由 ACME v2 / RPC 节点
+│   ├── qtn-node/       # Commonware Simplex ML-DSA-65 共识、混合后量子 P2P、QMDB/MMR、三进程隔离二进制与 64+13 混沌仿真器
 │   └── qtn-cli/        # 零外部运行时依赖 CLI（密钥、Gas、质押、ICCSA、vetKD 与离线证明校验）
 ├── apps/web/           # https://quantumtrust.network 中英文零依赖静态官网
 ├── sdks/               # 多语言客户端与离线轻客户端校验 SDK 目录（规划中）

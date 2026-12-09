@@ -69,6 +69,7 @@ const RPC_AUTH_CTX: &[u8] = b"qtn-p2p-rpc-auth-v3";
 const VETKD_SHARE_SIG_CTX: &[u8] = b"qtn-vetkd-share-auth-v3";
 const THRESHOLD_SIG_SHARE_COSE_CTX: &[u8] = b"qtn-threshold-sig-share-v1";
 const DISPUTED_SLOT_MASK_COSE_CTX: &[u8] = b"qtn-disputed-slot-mask-v1";
+const PAIRWISE_SLOT_MASK_COSE_CTX: &[u8] = b"qtn-pairwise-slot-mask-v1";
 const MAX_RPC_FRAME_BYTES: usize = 32 * 1024 * 1024;
 const MAX_HTTP01_RESPONSE_BYTES: u64 = 8 * 1024;
 const MAX_REPLICA_CONNS: usize = 64;
@@ -526,6 +527,193 @@ impl WireSlotMaskOpening {
     }
 }
 
+fn pairwise_mask_cose_aad(
+    node_id: NodeId,
+    bundle_id: u64,
+    slot_idx: u32,
+    signer_set: &[NodeId],
+) -> Vec<u8> {
+    let set_hash = signer_set_digest(signer_set);
+    let mut aad = Vec::with_capacity(21 + 4 + 8 + 4 + 32);
+    aad.extend_from_slice(b"QTN-PAIRWISE-MASK-V1|");
+    aad.extend_from_slice(&node_id.to_be_bytes());
+    aad.extend_from_slice(&bundle_id.to_be_bytes());
+    aad.extend_from_slice(&slot_idx.to_be_bytes());
+    aad.extend_from_slice(&set_hash);
+    aad
+}
+
+/// Non-repudiable `COSE_Sign1`-signed per-peer pairwise mask opening for a single disputed
+/// `(bundle_id, slot_idx)`.
+///
+/// Reveals ONLY the single-slot pairwise terms `m_{i,j}^{(b,s)}` (`peer_id -> [Poly; L]`) —
+/// NEVER long-term pairwise PRF seeds. Allows peers to cross-check `m_{i,j} + m_{j,i} == 0`
+/// and escalate any discrepancy to an unambiguous on-chain `PairwiseMaskForgery` fraud proof.
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct WirePairwiseMaskOpening {
+    #[cbor(key = 1)]
+    pub node_id: NodeId,
+    #[cbor(key = 2)]
+    pub bundle_id: u64,
+    #[cbor(key = 3)]
+    pub slot_idx: u32,
+    /// Per-peer pairwise `z` mask terms (`peer_id -> [WirePoly; L]`, for every `peer != node_id`).
+    #[cbor(key = 4)]
+    pub pairwise_z: BTreeMap<NodeId, [WirePoly; L]>,
+    /// Mandatory RFC 9052 / RFC 9964 `COSE_Sign1` (`ML-DSA-65`) replica signature.
+    #[cbor(key = 5)]
+    pub replica_cose_sign1: ByteBuf,
+}
+
+impl WirePairwiseMaskOpening {
+    /// Deterministic SHA3-256 digest of `(node_id, bundle_id, slot_idx, pairwise_z)`.
+    pub fn canonical_digest(&self) -> [u8; 32] {
+        let mut h = Sha3_256::new();
+        h.update(b"QTN-WIRE-PAIRWISE-MASK-DIGEST-V1|");
+        h.update(self.node_id.to_be_bytes());
+        h.update(self.bundle_id.to_be_bytes());
+        h.update(self.slot_idx.to_be_bytes());
+        h.update((self.pairwise_z.len() as u64).to_be_bytes());
+        for (peer_id, vec) in &self.pairwise_z {
+            h.update(peer_id.to_be_bytes());
+            for poly in vec {
+                h.update((poly.0.len() as u32).to_be_bytes());
+                for &c in &poly.0 {
+                    h.update(c.to_be_bytes());
+                }
+            }
+        }
+        h.finalize().into()
+    }
+
+    /// Builds and `COSE_Sign1`-signs `node_id`'s per-peer mask opening for `(bundle_id, slot_idx)`.
+    pub fn from_signed(
+        node_id: NodeId,
+        bundle_id: u64,
+        slot_idx: u32,
+        signer_set: &[NodeId],
+        pairwise_z_native: &BTreeMap<NodeId, [Poly; L]>,
+        replica_sk_bytes: &[u8; ml_dsa_65::SK_LEN],
+    ) -> Result<Self, String> {
+        let pairwise_z = pairwise_z_native
+            .iter()
+            .map(|(&peer, arr)| (peer, core::array::from_fn(|i| WirePoly::from(&arr[i]))))
+            .collect();
+        let mut wire = Self {
+            node_id,
+            bundle_id,
+            slot_idx,
+            pairwise_z,
+            replica_cose_sign1: ByteBuf::new(),
+        };
+        let digest = wire.canonical_digest();
+        let aad = pairwise_mask_cose_aad(node_id, bundle_id, slot_idx, signer_set);
+        let kid = format!("qtn-replica-{}", node_id);
+        let signer = MlDsa65CoseSigner {
+            kid: kid.as_bytes(),
+            ctx: PAIRWISE_SLOT_MASK_COSE_CTX,
+            sk_bytes: replica_sk_bytes,
+        };
+        let mut msg = Sign1Message::new(Some(digest.to_vec()));
+        let sig_bytes = msg
+            .sign_and_encode(&signer, Some(&aad))
+            .map_err(|e| format!("replica pairwise-mask COSE_Sign1 encode failed: {}", e))?;
+        wire.replica_cose_sign1 = ByteBuf::from(sig_bytes);
+        Ok(wire)
+    }
+
+    /// Verifies the `COSE_Sign1` signature and checks that `pairwise_z` contains canonical
+    /// polynomials for every `peer != expected_id` in `signer_set`.
+    pub fn verify_signature(
+        &self,
+        expected_id: NodeId,
+        expected_bundle_id: u64,
+        expected_slot_idx: u32,
+        signer_set: &[NodeId],
+        replica_pk_bytes: &[u8; PK_BYTES],
+    ) -> Result<(), String> {
+        if self.node_id != expected_id
+            || self.bundle_id != expected_bundle_id
+            || self.slot_idx != expected_slot_idx
+        {
+            return Err("REPLICA_PAIRWISE_MASK_AUTH_REJECTED: header mismatch".into());
+        }
+        if self.replica_cose_sign1.is_empty() {
+            return Err(format!(
+                "REPLICA_PAIRWISE_MASK_AUTH_REJECTED: missing COSE_Sign1 signature from replica #{}",
+                expected_id
+            ));
+        }
+        let expected_peers: BTreeSet<NodeId> = signer_set
+            .iter()
+            .copied()
+            .filter(|&id| id != expected_id)
+            .collect();
+        if self.pairwise_z.len() != expected_peers.len() {
+            return Err(format!(
+                "REPLICA_PAIRWISE_MASK_AUTH_REJECTED: expected {} peer masks, got {}",
+                expected_peers.len(),
+                self.pairwise_z.len()
+            ));
+        }
+        for peer in &expected_peers {
+            let Some(vec) = self.pairwise_z.get(peer) else {
+                return Err(format!(
+                    "REPLICA_PAIRWISE_MASK_AUTH_REJECTED: missing peer #{} mask",
+                    peer
+                ));
+            };
+            let _ = wire_arr_to_poly(vec)?;
+        }
+        let aad =
+            pairwise_mask_cose_aad(expected_id, expected_bundle_id, expected_slot_idx, signer_set);
+        let verifier = MlDsa65CoseVerifier {
+            ctx: PAIRWISE_SLOT_MASK_COSE_CTX,
+            pk_bytes: replica_pk_bytes,
+        };
+        let verified =
+            Sign1Message::verify_and_decode(&verifier, &self.replica_cose_sign1, Some(&aad))
+                .map_err(|e| {
+                    format!(
+                        "REPLICA_PAIRWISE_MASK_AUTH_REJECTED: replica #{} COSE_Sign1 invalid: {}",
+                        expected_id, e
+                    )
+                })?;
+        let payload = verified.payload.ok_or_else(|| {
+            "REPLICA_PAIRWISE_MASK_AUTH_REJECTED: missing COSE_Sign1 digest payload".to_string()
+        })?;
+        let expected_digest = self.canonical_digest();
+        if payload.as_slice() != expected_digest.as_slice() {
+            return Err(format!(
+                "REPLICA_PAIRWISE_MASK_AUTH_REJECTED: replica #{} digest mismatch",
+                expected_id
+            ));
+        }
+        Ok(())
+    }
+
+    /// Sums all per-peer `pairwise_z` vectors mod `q` into `node_id`'s total slot mask `mask_z`.
+    pub fn sum_mask_z(&self) -> Result<[Poly; L], String> {
+        let mut acc = [Poly::ZERO; L];
+        for vec in self.pairwise_z.values() {
+            let native = wire_arr_to_poly(vec)?;
+            for i in 0..L {
+                acc[i] = acc[i].add(&native[i]);
+            }
+        }
+        Ok(acc)
+    }
+
+    /// Extracts one peer's native pairwise `z` mask polynomial vector.
+    pub fn peer_mask_z(&self, peer_id: NodeId) -> Result<[Poly; L], String> {
+        let vec = self
+            .pairwise_z
+            .get(&peer_id)
+            .ok_or_else(|| format!("missing pairwise mask for peer #{}", peer_id))?;
+        wire_arr_to_poly(vec)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct SignedNodeAcmeAttestation {
     #[cbor(key = 1)]
@@ -714,6 +902,14 @@ pub enum P2pRpcRequest {
         #[cbor(key = 10)]
         signer_set: Vec<NodeId>,
     },
+    OpenPairwiseSlotMasks {
+        #[cbor(key = 12)]
+        bundle_id: u64,
+        #[cbor(key = 13)]
+        slot_idx: usize,
+        #[cbor(key = 10)]
+        signer_set: Vec<NodeId>,
+    },
     DeriveEncryptedVetKdShare {
         #[cbor(key = 14)]
         session_id: u64,
@@ -737,6 +933,7 @@ pub enum P2pRpcResponse {
     Http01Verified(SignedNodeAcmeAttestation),
     ThresholdSigShare(WireSigShareBundle),
     DisputedSlotMask(WireSlotMaskOpening),
+    PairwiseSlotMasks(WirePairwiseMaskOpening),
     VetKdEncryptedShare(ReplicaEncryptedVetKdShare),
     Health(NodeHealthInfo),
     Error(String),
@@ -1914,6 +2111,66 @@ pub fn spawn_replica_tcp_daemon_on(
                             }
                         }
                     }
+                    P2pRpcRequest::OpenPairwiseSlotMasks {
+                        bundle_id,
+                        slot_idx,
+                        signer_set,
+                    } => {
+                        let v = vault_ref.lock().unwrap();
+                        if !v.consumed_bundle_ids.contains(&bundle_id) {
+                            P2pRpcResponse::Error(
+                                "can only open pairwise masks for an already-consumed bundle_id"
+                                    .into(),
+                            )
+                        } else if let Err(e) =
+                            validate_signer_set(&signer_set, v.transcript.threshold)
+                        {
+                            P2pRpcResponse::Error(e)
+                        } else {
+                            let mut pairwise_z = BTreeMap::new();
+                            let mut missing_peer = None;
+                            for &peer_id in &signer_set {
+                                if peer_id == node_id {
+                                    continue;
+                                }
+                                if let Some(m) = v
+                                    .replica_state
+                                    .prf_book
+                                    .derive_single_pair_slot_mask::<L>(
+                                        node_id,
+                                        peer_id,
+                                        &signer_set,
+                                        b"online-z-resp",
+                                        bundle_id,
+                                        slot_idx as u32,
+                                    )
+                                {
+                                    pairwise_z.insert(peer_id, m);
+                                } else {
+                                    missing_peer = Some(peer_id);
+                                    break;
+                                }
+                            }
+                            if let Some(peer) = missing_peer {
+                                P2pRpcResponse::Error(format!(
+                                    "missing pairwise PRF seed for peer #{}",
+                                    peer
+                                ))
+                            } else {
+                                match WirePairwiseMaskOpening::from_signed(
+                                    node_id,
+                                    bundle_id,
+                                    slot_idx as u32,
+                                    &signer_set,
+                                    &pairwise_z,
+                                    &v.node_auth_sk_bytes,
+                                ) {
+                                    Ok(wire) => P2pRpcResponse::PairwiseSlotMasks(wire),
+                                    Err(e) => P2pRpcResponse::Error(e),
+                                }
+                            }
+                        }
+                    }
                     P2pRpcRequest::DeriveEncryptedVetKdShare {
                         session_id,
                         enforced_scope,
@@ -2528,6 +2785,39 @@ impl NetworkedP2pCluster {
                     w.verify_and_into_native(id, bundle_id, slot_idx, signer_set, pk_bytes)
                 {
                     out.insert(id, native);
+                }
+            }
+        }
+        out
+    }
+
+    /// Collects and `COSE_Sign1`-verifies single-use per-peer pairwise mask openings for a
+    /// disputed `(bundle_id, slot_idx)`.
+    pub fn request_pairwise_slot_masks(
+        &self,
+        bundle_id: u64,
+        slot_idx: usize,
+        signer_set: &[NodeId],
+    ) -> BTreeMap<NodeId, WirePairwiseMaskOpening> {
+        let mut out = BTreeMap::new();
+        for &id in signer_set {
+            let (Some(&addr), Some(pk_bytes)) =
+                (self.node_addrs.get(&id), self.node_auth_pks.get(&id))
+            else {
+                continue;
+            };
+            let req = P2pRpcRequest::OpenPairwiseSlotMasks {
+                bundle_id,
+                slot_idx,
+                signer_set: signer_set.to_vec(),
+            };
+            if let Ok(P2pRpcResponse::PairwiseSlotMasks(w)) =
+                call_p2p_rpc(addr, &self.coordinator_sk_bytes, self.alloc_nonce(), &req)
+            {
+                if w.verify_signature(id, bundle_id, slot_idx as u32, signer_set, pk_bytes)
+                    .is_ok()
+                {
+                    out.insert(id, w);
                 }
             }
         }

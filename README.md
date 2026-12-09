@@ -29,7 +29,7 @@ Today's digital trust has two structural weak points:
 - **Usable Today, Engineered for Browsers (Dual-Root Architecture)** — **Track B (Sovereign Root)** works today for AI-agent identity (`PQ-ICCSA`), microservice `mTLS`, encrypted workspaces (`dMsg`), and escrow-free secret derivation (`PQ-vetKD`). **Track A (Public WebPKI Root)** enforces browser root-store rules (`<= 100-day` lifetimes, fresh `8h CAA`, dynamic ARI) from Block Zero.
 - **Sustainable Usage Economics (`QTN` → `Gas`)** — Staking `QTN` secures consensus and threshold signing, while users (or Web2 fiat billing sponsors via ACME EAB) burn `QTN` into non-speculative one-hop **`Gas`** credits (`75%` permanently burned, `25%` recycled to node operators).
 
-> **Current Status — Devnet Prototype (`v0.5.0`)**: This repository ships a complete, persistent **single-host Devnet prototype** (`qtn-core` node + `qtn-cli` tool + 39 HTTP routes) for local testing and protocol integration. **Do not use `v0.5.0` in production or to hold real funds**—multi-host BFT networking, dealerless MPC key generation, multi-ASN domain checks, and certified FIPS 140-3 Level 3 HSMs are tracked as explicit mainnet security gates in the [Whitepaper §10–11](docs/whitepaper.md) and [Blueprint §5](docs/blueprint.md).
+> **Current Status — Devnet Prototype (`v0.5.0`, RFC-001 M1–M3 Landed)**: This repository ships both the persistent **single-host Devnet prototype** (`qtn-core` + `qtn-cli` + 39 HTTP routes) and the **Commonware multi-host BFT stack** (`crates/qtn-node`: standalone `qtn-validator`, isolated `qtn-signer`, stateless `qtn-gateway`, and a 64 L1 + 13 L2 deterministic Byzantine chaos simulator). **Do not use `v0.5.0` in production or to hold real funds**—dealerless Profile P2 offline nonce MPC (RFC-001 M4), multi-ASN domain checks, third-party cryptographic audits, and certified FIPS 140-3 Level 3 HSMs are tracked as explicit public testnet / mainnet security gates in [RFC-001](docs/multi-node-architecture-rfc.md), [Whitepaper §10–11](docs/whitepaper.md), and [Blueprint §5](docs/blueprint.md).
 
 ---
 
@@ -70,6 +70,7 @@ qtn/
 ├── crates/
 │   ├── qtn-zk/         # Plonky3 Goldilocks+Poseidon2 ZK-STARKs (resharing & dispute AIRs) & ML-KEM-768 delivery
 │   ├── qtn-core/       # Core PoS-BFT ledger, lattice threshold crypto & 39-route ACME/RPC node
+│   ├── qtn-node/       # Commonware Simplex ML-DSA-65 BFT, PQ-hybrid P2P, QMDB/MMR, 3 isolated binaries & 64+13 chaos sim
 │   └── qtn-cli/        # Zero-runtime-dependency CLI for keys, Gas, staking, ICCSA, vetKD & proofs
 ├── apps/web/           # Bilingual static site for https://quantumtrust.network
 ├── sdks/               # Multi-language client & offline light-verifier SDKs (planned)

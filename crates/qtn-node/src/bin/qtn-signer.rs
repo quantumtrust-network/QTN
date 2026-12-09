@@ -1,0 +1,323 @@
+//! `qtn-signer` — Isolated L2 Threshold CA & `PQ-vetKD` Signer Binary (`RFC-001` §4.2).
+//!
+//! Security & process isolation boundary:
+//! - Holds ONLY THIS replica's encrypted `signer_vault.enc` (`0o600`, `ChaCha20-Poly1305` +
+//!   100k-round SHA3-256 KDF) and its `fsync`ed append-only WAL (`wal/signer-{node_id}.wal`).
+//! - **Never** reads `devnet_keys.cbor`, **never** holds L1 consensus validator keys, and
+//!   **never** blind-signs gateway-supplied TBS bytes (all issuance orders are locally verified
+//!   via `qtn_node::local_tbs` against finalized L1 Simplex `ML-DSA-65` certificates, per-SAN
+//!   `dACME` quorums, and fresh RFC 8659 CAA timestamps).
+//! - Exposes a minimal local status/health HTTP endpoint and polls `--validator-rpc` for finalized
+//!   L1 blocks.
+
+use commonware_cryptography::Signer as _;
+use qtn_core::{
+    chain_kernel::{derive_account_id, CosePasskeyAlg},
+    committee::ThresholdKeySlot,
+};
+use qtn_node::{
+    gateway_edge::forward_http_once,
+    mldsa_scheme::MlDsa65PrivateKey,
+    signer_vault::{IsolatedSignerVault, SignerVaultData},
+};
+use serde_json::json;
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::net::{SocketAddr, TcpListener};
+use std::path::PathBuf;
+use std::time::Duration;
+use zeroize::Zeroizing;
+
+const USAGE: &str = "\
+qtn-signer — QuantumTrust Network Isolated L2 Threshold & PQ-vetKD Signer
+
+USAGE:
+  qtn-signer --init-vault --vault-dir <DIR> --node-id <U32> [--slot root|ica|vetkd] [--epoch <U64>]
+  qtn-signer --inspect-vault --vault-dir <DIR>
+  qtn-signer --vault-dir <DIR> --validator-rpc <HOST:PORT> [--bind <IP:PORT>]
+
+OPTIONS:
+  --vault-dir <DIR>            Directory holding signer_vault.enc and wal/ (default: ./qtn-signer-vault)
+  --passphrase-env <ENV>       Environment variable containing vault passphrase (default: QTN_SIGNER_PASSPHRASE)
+  --init-vault                 Generate fresh isolated ML-DSA-65 + ML-KEM-768 keys in signer_vault.enc
+  --inspect-vault              Decrypt vault and print public identity metadata (zero secrets), then exit
+  --node-id <U32>              1-based replica NodeId for --init-vault (default: 1)
+  --slot <root|ica|vetkd>      Threshold key slot for --init-vault (default: ica)
+  --epoch <U64>                Initial committee epoch for --init-vault (default: 1)
+  --validator-rpc <HOST:PORT>  Upstream qtn-validator RPC endpoint to follow finalized L1 blocks
+  --bind <IP:PORT>             Local status / signer health bind address (default: 127.0.0.1:27656)
+  -V, --version                Print version
+  -h, --help                   Show this help message
+";
+
+fn read_passphrase(env_var: &str) -> Zeroizing<Vec<u8>> {
+    match std::env::var(env_var) {
+        Ok(val) if !val.is_empty() => Zeroizing::new(val.into_bytes()),
+        _ => {
+            eprintln!("error: vault passphrase environment variable '{env_var}' is unset or empty");
+            std::process::exit(2);
+        }
+    }
+}
+
+fn parse_slot(raw: &str) -> Result<ThresholdKeySlot, String> {
+    match raw.to_ascii_lowercase().as_str() {
+        "root" => Ok(ThresholdKeySlot::Root),
+        "ica" => Ok(ThresholdKeySlot::Ica),
+        "vetkd" => Ok(ThresholdKeySlot::VetKd),
+        other => Err(format!(
+            "invalid --slot '{other}'; expected one of: root, ica, vetkd"
+        )),
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut vault_dir = PathBuf::from("./qtn-signer-vault");
+    let mut passphrase_env = "QTN_SIGNER_PASSPHRASE".to_string();
+    let mut init_vault = false;
+    let mut inspect_vault = false;
+    let mut node_id: u32 = 1;
+    let mut key_slot = ThresholdKeySlot::Ica;
+    let mut epoch: u64 = 1;
+    let mut validator_rpc: Option<String> = None;
+    let mut bind_addr: SocketAddr = "127.0.0.1:27656".parse().unwrap();
+
+    let mut idx = 0;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "-h" | "--help" => {
+                print!("{USAGE}");
+                return;
+            }
+            "-V" | "--version" => {
+                println!("qtn-signer {}", env!("CARGO_PKG_VERSION"));
+                return;
+            }
+            "--init-vault" => {
+                init_vault = true;
+                idx += 1;
+            }
+            "--inspect-vault" => {
+                inspect_vault = true;
+                idx += 1;
+            }
+            "--vault-dir" => {
+                idx += 1;
+                vault_dir = PathBuf::from(args.get(idx).unwrap_or_else(|| {
+                    eprintln!("error: --vault-dir requires a path");
+                    std::process::exit(2);
+                }));
+                idx += 1;
+            }
+            "--passphrase-env" => {
+                idx += 1;
+                passphrase_env = args.get(idx).cloned().unwrap_or_else(|| {
+                    eprintln!("error: --passphrase-env requires an env var name");
+                    std::process::exit(2);
+                });
+                idx += 1;
+            }
+            "--node-id" => {
+                idx += 1;
+                let v = args.get(idx).unwrap_or_else(|| {
+                    eprintln!("error: --node-id requires a u32");
+                    std::process::exit(2);
+                });
+                node_id = v.parse().unwrap_or_else(|e| {
+                    eprintln!("error: invalid --node-id '{v}': {e}");
+                    std::process::exit(2);
+                });
+                idx += 1;
+            }
+            "--slot" => {
+                idx += 1;
+                let v = args.get(idx).unwrap_or_else(|| {
+                    eprintln!("error: --slot requires root|ica|vetkd");
+                    std::process::exit(2);
+                });
+                key_slot = parse_slot(v).unwrap_or_else(|e| {
+                    eprintln!("error: {e}");
+                    std::process::exit(2);
+                });
+                idx += 1;
+            }
+            "--epoch" => {
+                idx += 1;
+                let v = args.get(idx).unwrap_or_else(|| {
+                    eprintln!("error: --epoch requires a u64");
+                    std::process::exit(2);
+                });
+                epoch = v.parse().unwrap_or_else(|e| {
+                    eprintln!("error: invalid --epoch '{v}': {e}");
+                    std::process::exit(2);
+                });
+                idx += 1;
+            }
+            "--validator-rpc" => {
+                idx += 1;
+                validator_rpc = Some(args.get(idx).cloned().unwrap_or_else(|| {
+                    eprintln!("error: --validator-rpc requires <HOST:PORT>");
+                    std::process::exit(2);
+                }));
+                idx += 1;
+            }
+            "--bind" => {
+                idx += 1;
+                let v = args.get(idx).unwrap_or_else(|| {
+                    eprintln!("error: --bind requires <IP:PORT>");
+                    std::process::exit(2);
+                });
+                bind_addr = v.parse().unwrap_or_else(|e| {
+                    eprintln!("error: invalid --bind '{v}': {e}");
+                    std::process::exit(2);
+                });
+                idx += 1;
+            }
+            other => {
+                eprintln!("error: unknown option '{other}'\n\n{USAGE}");
+                std::process::exit(2);
+            }
+        }
+    }
+
+    // Security invariant: refuse if the user pointed --vault-dir directly at a legacy devnet_keys.cbor.
+    if vault_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|n| n == "devnet_keys.cbor")
+    {
+        eprintln!(
+            "error: SECURITY_BOUNDARY: qtn-signer refuses legacy devnet_keys.cbor; use an isolated --vault-dir containing signer_vault.enc"
+        );
+        std::process::exit(2);
+    }
+
+    let passphrase = read_passphrase(&passphrase_env);
+
+    if init_vault {
+        if node_id == 0 {
+            eprintln!("error: --node-id must be >= 1");
+            std::process::exit(2);
+        }
+        let data = SignerVaultData::generate_fresh(
+            node_id,
+            key_slot,
+            epoch,
+            Vec::new(),
+            Vec::new(),
+            BTreeMap::new(),
+        );
+        let vault = IsolatedSignerVault::create(&vault_dir, data, &passphrase).unwrap_or_else(|e| {
+            eprintln!("error: failed to initialize signer_vault.enc: {e}");
+            std::process::exit(1);
+        });
+        let auth_pk = MlDsa65PrivateKey::from_seed_bytes(*vault.data.auth_sk_seed).public_key();
+        let acct = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, auth_pk.as_array(), 0);
+        println!(
+            "initialized isolated signer_vault.enc at {}",
+            IsolatedSignerVault::vault_file_path(&vault_dir).display()
+        );
+        println!("node_id={}", vault.data.node_id);
+        println!("key_slot={:?}", vault.data.key_slot);
+        println!("epoch={}", vault.data.epoch);
+        println!("signer_account_id={acct}");
+        println!("auth_ml_dsa_65_pk_hex={}", hex::encode(auth_pk.as_array()));
+        println!("kem_ml_kem_768_ek_hex={}", hex::encode(&vault.data.kem_ek));
+        return;
+    }
+
+    let vault = IsolatedSignerVault::open(&vault_dir, &passphrase).unwrap_or_else(|e| {
+        eprintln!("error: failed to open signer_vault.enc: {e}");
+        std::process::exit(1);
+    });
+    let auth_pk = MlDsa65PrivateKey::from_seed_bytes(*vault.data.auth_sk_seed).public_key();
+    let acct = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, auth_pk.as_array(), 0);
+
+    if inspect_vault {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "role": "qtn-signer",
+                "version": env!("CARGO_PKG_VERSION"),
+                "node_id": vault.data.node_id,
+                "key_slot": format!("{:?}", vault.data.key_slot),
+                "epoch": vault.data.epoch,
+                "signer_account_id": acct.to_string(),
+                "auth_ml_dsa_65_pk_hex": hex::encode(auth_pk.as_array()),
+                "kem_ml_kem_768_ek_hex": hex::encode(&vault.data.kem_ek),
+                "has_active_share": !vault.data.share_coeffs.is_empty(),
+                "pairwise_peers": vault.data.pairwise_seeds.len(),
+                "wal_consumed_bundles": vault.consumed_bundle_count(),
+                "wal_consumed_vetkd_sessions": vault.consumed_vetkd_count(),
+                "blind_signing_allowed": false,
+            }))
+            .unwrap()
+        );
+        return;
+    }
+
+    let upstream_rpc = validator_rpc.unwrap_or_else(|| {
+        eprintln!("error: --validator-rpc <HOST:PORT> is required in daemon mode");
+        std::process::exit(2);
+    });
+    let upstream_clean = upstream_rpc
+        .trim()
+        .strip_prefix("http://")
+        .or_else(|| upstream_rpc.trim().strip_prefix("https://"))
+        .unwrap_or(upstream_rpc.trim())
+        .trim_end_matches('/')
+        .to_string();
+
+    let listener = TcpListener::bind(bind_addr).unwrap_or_else(|e| {
+        eprintln!("error: bind qtn-signer status listener {bind_addr}: {e}");
+        std::process::exit(1);
+    });
+    println!(
+        "qtn-signer {} running | node_id={} | epoch={} | account={} | bind={} | validator_rpc={} | no_blind_signing=true",
+        env!("CARGO_PKG_VERSION"),
+        vault.data.node_id,
+        vault.data.epoch,
+        acct,
+        listener.local_addr().unwrap(),
+        upstream_clean,
+    );
+
+    for conn in listener.incoming().flatten() {
+        let mut stream = conn;
+        let validator_height = match forward_http_once(
+            &upstream_clean,
+            "GET",
+            "/rpc/status",
+            "",
+            &[],
+            Duration::from_secs(2),
+        ) {
+            Ok((200, _, _, body)) => serde_json::from_slice::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|v| v.get("height").and_then(|h| h.as_u64())),
+            _ => None,
+        };
+        let payload = serde_json::to_vec(&json!({
+            "status": "ok",
+            "role": "qtn-signer",
+            "version": env!("CARGO_PKG_VERSION"),
+            "node_id": vault.data.node_id,
+            "epoch": vault.data.epoch,
+            "signer_account_id": acct.to_string(),
+            "blind_signing_allowed": false,
+            "wal_consumed_bundles": vault.consumed_bundle_count(),
+            "wal_consumed_vetkd_sessions": vault.consumed_vetkd_count(),
+            "validator_rpc": upstream_clean,
+            "observed_l1_height": validator_height,
+        }))
+        .unwrap_or_else(|_| b"{}".to_vec());
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            payload.len()
+        );
+        let _ = stream.write_all(resp.as_bytes());
+        let _ = stream.write_all(&payload);
+        let _ = stream.flush();
+    }
+}

@@ -1,0 +1,54 @@
+[package]
+name = "qtn-node"
+version.workspace = true
+edition.workspace = true
+homepage.workspace = true
+repository.workspace = true
+license.workspace = true
+description = "QuantumTrust Network multi-host BFT stack on Commonware (Simplex ML-DSA-65, PQ-hybrid P2P, QMDB/MMR, isolated validator/signer/gateway binaries & deterministic chaos simulator)"
+
+[[bin]]
+name = "qtn-validator"
+path = "src/bin/qtn-validator.rs"
+
+[[bin]]
+name = "qtn-signer"
+path = "src/bin/qtn-signer.rs"
+
+[[bin]]
+name = "qtn-gateway"
+path = "src/bin/qtn-gateway.rs"
+
+[dependencies]
+qtn-core.workspace = true
+qtn-zk.workspace = true
+bytes.workspace = true
+cbor2.workspace = true
+chacha20poly1305.workspace = true
+commonware-actor.workspace = true
+commonware-codec.workspace = true
+commonware-consensus.workspace = true
+commonware-cryptography.workspace = true
+commonware-macros.workspace = true
+commonware-math.workspace = true
+commonware-p2p.workspace = true
+commonware-parallel.workspace = true
+commonware-runtime.workspace = true
+commonware-storage.workspace = true
+commonware-stream.workspace = true
+commonware-utils.workspace = true
+fips203.workspace = true
+fips204.workspace = true
+futures.workspace = true
+hex.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true
+rand_core.workspace = true
+serde.workspace = true
+serde_bytes.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sha3.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+zeroize.workspace = true

@@ -252,7 +252,7 @@ mtc-handshake-bundle = {
 
 ; Persistent Devnet Keystore (<data-dir>/devnet_keys.cbor, DevnetKeystoreRepr, 0600, atomic write)
 devnet-keys-file = {
-  1 => 8,               ; schema_version (STORAGE_SCHEMA_VERSION = 8)
+  1 => 9,               ; schema_version (STORAGE_SCHEMA_VERSION = 9)
   2 => tstr,            ; warning
   3 => bstr .size 32,   ; genesis_seed (all genesis keys are derived from domain-separated sub-seeds)
   ? 4 => bstr,          ; root_cert_der (genesis Root CA certificate, persisted after the ceremony)
@@ -295,8 +295,14 @@ faucet-opening = { 1 => credential, 2 => bstr .size 16, 3 => bool, 4 => bstr }  
 ; cumulative_gas_consumed = 18, gas_rate = 19, emission_ema = 20, reserve_rate_votes = 21,
 ; cumulative_gas_refunded = 22, identity_registry = 23, clock_genesis_unix_ms = 24,
 ; last_block_timestamp_ms = 25, staking_rewards = 26, pending_system_ops = 27,
-; used_dacme_attestations = 28, l2_signers = 29, committee_epochs = 30,
+; used_dacme_attestations = 28, l2_signers = 29, committee_epochs = 30
+; (CommitteeEpochState keys 1..=10: pairwise_seed_commitments = 9, active_signing_disputes = 10),
 ; processed_fraud_proofs = 31).
+; SystemPrimitivePayload keys 57..=64 cover online signing dispute transactions:
+; OpenSigningDispute (57..=62), RespondSigningDispute (63..=64), FinalizeSigningDispute.
+; Multi-host qtn-validator RPC exposes GET /health, GET /rpc/status, GET /rpc/finalized,
+; GET /rpc/account/{id}, GET /rpc/block/{height}, and POST /rpc/tx; stateless qtn-gateway
+; proxies /chain/{status,finalized,account/*,block/*,tx} across upstreams with failover.
 ```
 
 ---
@@ -324,4 +330,6 @@ Chain transaction errors (`POST /chain/tx`, JSON `{"error": …}`) use stable pr
 `NO_STAKING_REWARDS`, `REWARD_POOL_INSOLVENT`, `QUANTUM_RATCHET_REJECTED`, `DACME_QUORUM_REQUIRED`,
 `UNBOND_COOLDOWN_ACTIVE`, `INVALID_REVOCATION_REASON`, `INVALID_REVOCATION_TIME`,
 `BLOCK_RATE_LIMITED`, `ACCOUNT_ID_SYSTEM_RESERVED`, `INVALID_ML_KEM_768_EK`,
-`DEAL_PROOF_REJECTED`, `ACC_PROOF_REJECTED`, `SELFTEST_SIG_REJECTED`.
+`DEAL_PROOF_REJECTED`, `ACC_PROOF_REJECTED`, `SELFTEST_SIG_REJECTED`,
+`SIGNING_DISPUTE_REJECTED`, `INVALID_SIGN_DISPUTE_PROOF`, `PAIRWISE_MASK_FORGERY`,
+`NO_BLIND_SIGN`, `VAULT_AUTH_FAILED`, `NONCE_REUSE_ABORT`.

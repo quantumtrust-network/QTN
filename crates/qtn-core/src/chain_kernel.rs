@@ -55,30 +55,36 @@ pub use crate::account_id::{
 use crate::clock::{emission_slots, unix_now_ms, ChainClock};
 use crate::committee::{
     compute_reshare_selftest_digest, compute_slash_amount_uqtn, validate_committee_membership,
-    validate_endpoint_hint, validate_ml_kem_768_ek, verify_signing_fraud_evidence,
-    CommitteeEpochPhase, CommitteeEpochState, L2SignerRegistration, Plonky3ReshareProofVerifier,
-    ReshareComplaintRecord, ReshareDealingRecord, ReshareProofVerifier, ReshareSession,
-    ThresholdKeySlot, RESHARE_ACCUMULATE_WINDOW_BLOCKS, RESHARE_COMPLAINT_RESPONSE_BLOCKS,
-    RESHARE_COMPLAINT_WINDOW_BLOCKS, RESHARE_DEALING_WINDOW_BLOCKS,
-    RESHARE_SELFTEST_WINDOW_BLOCKS, SLASH_BPS_COMPLAINT_FAULT, SLASH_BPS_RESHARE_TIMEOUT,
+    validate_endpoint_hint, validate_ml_kem_768_ek, verify_sign_dispute_proof,
+    verify_signing_fraud_evidence_in_context, CommitteeEpochPhase, CommitteeEpochState,
+    L2SignerRegistration, Plonky3ReshareProofVerifier, ReshareComplaintRecord, ReshareDealingRecord,
+    ReshareProofVerifier, ReshareSession, SigningDisputeSession, ThresholdKeySlot,
+    HIGH_BITS_ADJACENT_MIN_COEFFS, RESHARE_ACCUMULATE_WINDOW_BLOCKS,
+    RESHARE_COMPLAINT_RESPONSE_BLOCKS, RESHARE_COMPLAINT_WINDOW_BLOCKS,
+    RESHARE_DEALING_WINDOW_BLOCKS, RESHARE_SELFTEST_WINDOW_BLOCKS,
+    SIGNING_DISPUTE_WINDOW_BLOCKS, SLASH_BPS_COMPLAINT_FAULT, SLASH_BPS_RESHARE_TIMEOUT,
     SLASH_BPS_SIGNING_FRAUD,
 };
 use crate::dkg::PqKeyTranscript;
-use crate::fast_plane::{ConsensusPublicKey, ConsensusPurpose, ConsensusSession, FastConsensusPlane};
+use crate::fast_plane::{
+    ConsensusBlockSignature, ConsensusPublicKey, ConsensusPurpose, ConsensusSession,
+    FastConsensusPlane,
+};
 use crate::identity::{authorize_identity_claim, IdentityRegistration, IdentityRegistry};
 use crate::merkle::{merkle_proof, MerkleProof};
 use crate::rewards::{StakingRewardBalance, StakingRewardLedger};
 use crate::system_ops::{compute_system_ops_root, GatewayFeeRecord, SystemOp};
 pub use crate::block::{
-    compute_accounts_root, verify_finalized_block, BlockAccountingInputs, FinalizedBlockSummary,
-    FinalizedPublicBlock, ServiceStakedPosSeal, StateRootInputs,
+    compute_accounts_root, verify_block_body_and_invariants, verify_finalized_block,
+    BlockAccountingInputs, FinalizedBlockSummary, FinalizedPublicBlock, ServiceStakedPosSeal,
+    StateRootInputs,
 };
 use crate::block::{account_leaves, block_tx_digests, hash_digest_list, replay_mismatch};
 use crate::csr::verify_and_extract_x509_cert_serial_and_pk;
 use crate::mtc_cqrp::{CHROME_CQRP_SHORTLIVED_BLOCKS, DEFAULT_LEAF_VALIDITY_BLOCKS};
 use crate::p2p_node::{
     choose_live_signers, is_safe_dns_name, NetworkedP2pCluster, ReplicaRoundError,
-    VETKD_BASE_SESSION_LIMIT,
+    WirePairwiseMaskOpening, WirePoly, WireSigShareBundle, VETKD_BASE_SESSION_LIMIT,
 };
 use crate::pki_chain::{
     DAcmeReplicaAttestation, RootTrack, DEFAULT_PUBLIC_CRL_URL, DEFAULT_PUBLIC_ICA_URL,
@@ -87,8 +93,12 @@ use crate::pq_vetkd::{
     verify_ciphertext_zk_proof, AggregatedEncryptedVetKdShare, PqTransportPublicKey,
     PqVetKdCiphertext, PqVetKdMasterPublicKey,
 };
-use crate::ring::{os_seeded_rng, PK_BYTES, SIG_BYTES};
-use crate::shamir::{validate_signer_set, NodeId};
+use crate::ring::{
+    compute_c_tilde, compute_mu, compute_tr, expand_a, high_bits_adjacent_count, high_bits_vec,
+    mat_vec_mul, mod_q, os_seeded_rng, pk_decode, poly_mul, sample_in_ball, w1_decode, Poly,
+    CTILDE_BYTES, D as MLDSA_D, K, L, PK_BYTES, SIG_BYTES, W1_BYTES,
+};
+use crate::shamir::{inv_mod_q, lagrange_coefficients, validate_signer_set, NodeId};
 use crate::signer::{
     IdealFunctionalityRejectionEvaluator, RejectionEvaluator, ThresholdSignError,
 };
@@ -1106,8 +1116,9 @@ pub enum SystemPrimitivePayload {
         #[cbor(key = 52)]
         test_msg_sig: ByteBuf,
     },
-    /// Submits non-repudiable threshold signing fraud evidence (e.g. `COSE_Sign1` bundle
-    /// equivocation) to slash 50% of `culprit_account`'s bond and eject it from committee eligibility.
+    /// Submits non-repudiable threshold signing or L1 consensus fraud evidence (`BundleEquivocation`,
+    /// `PairwiseMaskForgery`, or `L1ConsensusEquivocation`) to slash 50% of `culprit_account`'s bond
+    /// and eject it from committee eligibility.
     SubmitSigningFraudProof {
         #[cbor(key = 39)]
         key_slot: ThresholdKeySlot,
@@ -1119,6 +1130,53 @@ pub enum SystemPrimitivePayload {
         culprit_account: AccountId,
         #[cbor(key = 56)]
         evidence: ByteBuf,
+    },
+    /// Opens an on-chain `SignDisputeAir` challenge session for `(key_slot, bundle_id, slot_idx)`
+    /// after verifying all `t` `COSE_Sign1`-signed [`WireSigShareBundle`]s and confirming on-chain
+    /// that `HighBits(A * z - c * t1 * 2^D)` fails the deterministic honest carry envelope.
+    OpenSigningDispute {
+        #[cbor(key = 39)]
+        key_slot: ThresholdKeySlot,
+        #[cbor(key = 53)]
+        bundle_id: u64,
+        #[cbor(key = 54)]
+        slot_idx: u32,
+        #[cbor(key = 57)]
+        signer_set: Vec<NodeId>,
+        #[cbor(key = 58)]
+        tbs_der: ByteBuf,
+        #[cbor(key = 59)]
+        w1_encoded: ByteBuf,
+        #[cbor(key = 60)]
+        nonce_commitments: BTreeMap<NodeId, ByteArray<32>>,
+        #[cbor(key = 61)]
+        signed_bundles: Vec<WireSigShareBundle>,
+    },
+    /// Answers an open [`SigningDisputeSession`] with a `COSE_Sign1`-signed
+    /// [`WirePairwiseMaskOpening`] and a Plonky3 `SignDisputeAir` STARK proof exonerating `node_id`.
+    RespondSigningDispute {
+        #[cbor(key = 39)]
+        key_slot: ThresholdKeySlot,
+        #[cbor(key = 53)]
+        bundle_id: u64,
+        #[cbor(key = 54)]
+        slot_idx: u32,
+        #[cbor(key = 62)]
+        node_id: NodeId,
+        #[cbor(key = 63)]
+        pairwise_opening: WirePairwiseMaskOpening,
+        #[cbor(key = 64)]
+        sign_dispute_proof: ByteBuf,
+    },
+    /// Permissionless finalizer for a [`SigningDisputeSession`] once `deadline_height` is reached
+    /// (or every participant is exonerated): slashes 50% of every non-exonerated signer's bond.
+    FinalizeSigningDispute {
+        #[cbor(key = 39)]
+        key_slot: ThresholdKeySlot,
+        #[cbor(key = 53)]
+        bundle_id: u64,
+        #[cbor(key = 54)]
+        slot_idx: u32,
     },
 }
 
@@ -1473,6 +1531,64 @@ impl SignedPasskeyTx {
                 sha3::Digest::update(&mut h, culprit_account.as_bytes());
                 hash_bytes(&mut h, evidence);
             }
+            SystemPrimitivePayload::OpenSigningDispute {
+                key_slot,
+                bundle_id,
+                slot_idx,
+                signer_set,
+                tbs_der,
+                w1_encoded,
+                nonce_commitments,
+                signed_bundles,
+            } => {
+                sha3::Digest::update(&mut h, [0x1E]);
+                sha3::Digest::update(&mut h, [key_slot.tag_byte()]);
+                sha3::Digest::update(&mut h, bundle_id.to_be_bytes());
+                sha3::Digest::update(&mut h, slot_idx.to_be_bytes());
+                sha3::Digest::update(&mut h, (signer_set.len() as u64).to_be_bytes());
+                for id in signer_set {
+                    sha3::Digest::update(&mut h, id.to_be_bytes());
+                }
+                hash_bytes(&mut h, tbs_der);
+                hash_bytes(&mut h, w1_encoded);
+                sha3::Digest::update(&mut h, (nonce_commitments.len() as u64).to_be_bytes());
+                for (id, com) in nonce_commitments {
+                    sha3::Digest::update(&mut h, id.to_be_bytes());
+                    sha3::Digest::update(&mut h, &**com);
+                }
+                sha3::Digest::update(&mut h, (signed_bundles.len() as u64).to_be_bytes());
+                for b in signed_bundles {
+                    sha3::Digest::update(&mut h, b.canonical_digest());
+                    hash_bytes(&mut h, &b.replica_cose_sign1);
+                }
+            }
+            SystemPrimitivePayload::RespondSigningDispute {
+                key_slot,
+                bundle_id,
+                slot_idx,
+                node_id,
+                pairwise_opening,
+                sign_dispute_proof,
+            } => {
+                sha3::Digest::update(&mut h, [0x1F]);
+                sha3::Digest::update(&mut h, [key_slot.tag_byte()]);
+                sha3::Digest::update(&mut h, bundle_id.to_be_bytes());
+                sha3::Digest::update(&mut h, slot_idx.to_be_bytes());
+                sha3::Digest::update(&mut h, node_id.to_be_bytes());
+                sha3::Digest::update(&mut h, pairwise_opening.canonical_digest());
+                hash_bytes(&mut h, &pairwise_opening.replica_cose_sign1);
+                hash_bytes(&mut h, sign_dispute_proof);
+            }
+            SystemPrimitivePayload::FinalizeSigningDispute {
+                key_slot,
+                bundle_id,
+                slot_idx,
+            } => {
+                sha3::Digest::update(&mut h, [0x20]);
+                sha3::Digest::update(&mut h, [key_slot.tag_byte()]);
+                sha3::Digest::update(&mut h, bundle_id.to_be_bytes());
+                sha3::Digest::update(&mut h, slot_idx.to_be_bytes());
+            }
         }
         sha3::Digest::finalize(h).into()
     }
@@ -1497,6 +1613,26 @@ impl cose2::Signer for PasskeyMlDsaSigner<'_> {
             .try_sign(data, PASSKEY_COSE49_CTX)
             .map(|s| s.to_vec())
             .map_err(|_| CoseError::custom("COSE -49 ML-DSA-65 sign failed"))
+    }
+}
+
+struct PasskeyMlDsaDeterministicSigner<'a> {
+    kid: &'a [u8],
+    sk: &'a ml_dsa_65::PrivateKey,
+}
+
+impl cose2::Signer for PasskeyMlDsaDeterministicSigner<'_> {
+    fn alg(&self) -> Option<CoseLabel> {
+        Some(cose_iana::AlgorithmML_DSA_65.into())
+    }
+    fn kid(&self) -> Option<&[u8]> {
+        Some(self.kid)
+    }
+    fn sign(&self, data: &[u8]) -> Result<Vec<u8>, CoseError> {
+        self.sk
+            .try_sign_with_seed(&[0u8; 32], data, PASSKEY_COSE49_CTX)
+            .map(|s| s.to_vec())
+            .map_err(|_| CoseError::custom("COSE -49 deterministic ML-DSA-65 sign failed"))
     }
 }
 
@@ -1683,6 +1819,40 @@ pub fn verify_account_registration_pop(
         return Err("INVALID_ACCOUNT_POP: COSE_Sign1 payload digest mismatch".into());
     }
     Ok(())
+}
+
+/// Deterministic FIPS 204 (`rnd = 0^32`, `COSE -49 ML-DSA-65`) variant of [`sign_passkey_tx`]
+/// for single-seed deterministic consensus simulations. Production callers should use hedged
+/// [`sign_passkey_tx`].
+#[inline(never)]
+pub fn sign_passkey_tx_deterministic(
+    chain_id: &str,
+    sender: AccountId,
+    cred_id: &str,
+    nonce: u64,
+    payload: SystemPrimitivePayload,
+    mldsa_sk: &ml_dsa_65::PrivateKey,
+) -> SignedPasskeyTx {
+    let mut tx = SignedPasskeyTx {
+        chain_id: chain_id.to_string(),
+        sender,
+        cred_id: cred_id.to_string(),
+        nonce,
+        payload,
+        signature: ByteBuf::new(),
+    };
+    let digest = tx.signing_digest();
+    let aad = tx_cose_aad(&tx.chain_id, &tx.sender, tx.nonce);
+    let mut msg = Sign1Message::new(Some(digest.to_vec()));
+    let signer = PasskeyMlDsaDeterministicSigner {
+        kid: cred_id.as_bytes(),
+        sk: mldsa_sk,
+    };
+    tx.signature = ByteBuf::from(
+        msg.sign_and_encode(&signer, Some(&aad))
+            .expect("COSE_Sign1 deterministic ML-DSA-65 signing"),
+    );
+    tx
 }
 
 /// Signs a transaction into a standards-compliant **RFC 9052 `COSE_Sign1`** byte envelope
@@ -3262,6 +3432,15 @@ impl QuantumTrustChain {
         i: BlockSealInputs,
         replay: Option<&FinalizedPublicBlock>,
     ) -> Result<FinalizedPublicBlock, String> {
+        self.seal_block_with_simplex_view(i, replay, None)
+    }
+
+    fn seal_block_with_simplex_view(
+        &mut self,
+        i: BlockSealInputs,
+        replay: Option<&FinalizedPublicBlock>,
+        simplex_view_round: Option<u64>,
+    ) -> Result<FinalizedPublicBlock, String> {
         let system_ops = std::mem::take(&mut self.pending_system_ops);
         let system_ops_root = compute_system_ops_root(&system_ops);
         let tx_digests = block_tx_digests(i.new_height, &i.txs, i.gateway_fee.as_ref());
@@ -3288,7 +3467,9 @@ impl QuantumTrustChain {
         let pos_seal = ServiceStakedPosSeal {
             proposer_account: i.proposer_account,
             epoch: i.new_height / EPOCH_BLOCKS,
-            view_round: 0,
+            view_round: simplex_view_round.unwrap_or_else(|| {
+                replay.map(|r| r.pos_seal.view_round).unwrap_or(0)
+            }),
             total_active_stake_uqtn: self.total_active_stake_uqtn(),
             base_emission_uqtn: st.base_emission,
         };
@@ -3329,8 +3510,8 @@ impl QuantumTrustChain {
             block_entropy: &i.block_entropy,
             accounting_root: &accounting_root,
         });
-        let fast_plane_finality_sig = match replay {
-            Some(recorded) => {
+        let fast_plane_finality_sig = match (replay, simplex_view_round) {
+            (Some(recorded), _) => {
                 if recorded.block_state_root != block_state_root {
                     return Err(format!(
                         "REPLAY_DIVERGED: block #{} recomputes state root {} but commits {}",
@@ -3341,7 +3522,18 @@ impl QuantumTrustChain {
                 }
                 recorded.fast_plane_finality_sig.clone()
             }
-            None => {
+            (None, Some(view_round)) => ConsensusBlockSignature {
+                block_height: i.new_height,
+                view_round,
+                state_root: ByteArray::new(block_state_root),
+                signer_count: 0,
+                round1_commit_digest: ByteArray::new([0u8; 32]),
+                c_tilde: ByteArray::new(block_state_root),
+                w_commit: Vec::new(),
+                z_resp: Vec::new(),
+                purpose: ConsensusPurpose::BlockFinality as u8,
+            },
+            (None, None) => {
                 let consensus_quorum: Vec<u32> =
                     (1..=self.fast_consensus.pk.threshold as u32).collect();
                 let r1 = self.fast_consensus.preprocess_round1(
@@ -4514,7 +4706,7 @@ impl QuantumTrustChain {
 
     /// Verifies tx `chain_id`, nonce, credential binding, **complete `pq_lock` quantum ratchet**,
     /// and real `COSE -49 (ML-DSA-65, RFC 9964)` or real `COSE -7 (ES256 / NIST P-256)` signature.
-    fn verify_passkey_auth_on(
+    pub fn verify_passkey_auth_on(
         chain_id: &str,
         accounts: &BTreeMap<AccountId, PasskeyAccountState>,
         tx: &SignedPasskeyTx,
@@ -4603,6 +4795,83 @@ impl QuantumTrustChain {
         self.execute_tx_block(proposer_account, candidate_txs, None)
     }
 
+    /// Executes a deterministic Commonware `simplex` block proposal at an explicit
+    /// `(height, timestamp_unix_ms, block_entropy, view_round)` without invoking the legacy
+    /// single-host `fast_plane` lattice signer (finality is certified externally by Commonware
+    /// `simplex`'s `43-of-64` attributable `ML-DSA-65` quorum certificate).
+    ///
+    /// Every honest validator executing this method on the same parent snapshot with identical
+    /// inputs produces a byte-identical `block_state_root` and `header_hash`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_simplex_block(
+        &mut self,
+        proposer_account: AccountId,
+        height: u64,
+        timestamp_unix_ms: u64,
+        view_round: u64,
+        block_entropy: Hash256,
+        system_ops: Vec<SystemOp>,
+        candidate_txs: Vec<SignedPasskeyTx>,
+    ) -> Result<FinalizedPublicBlock, String> {
+        if height <= self.height || timestamp_unix_ms < self.last_block_timestamp_ms {
+            return Err(format!(
+                "SIMPLEX_LINKAGE: block #{} (ts {}) does not extend #{} (ts {})",
+                height, timestamp_unix_ms, self.height, self.last_block_timestamp_ms
+            ));
+        }
+        self.clock
+            .check_height(self.height, height, timestamp_unix_ms)
+            .map_err(|e| format!("SIMPLEX_CLOCK: {e}"))?;
+        for op in system_ops {
+            self.apply_system_op(op)?;
+        }
+        self.execute_tx_block_with_mode(
+            proposer_account,
+            candidate_txs,
+            None,
+            Some((height, timestamp_unix_ms, block_entropy, view_round)),
+        )
+    }
+
+    /// Deterministically verifies and applies a Simplex-finalized block (checking all V7 body,
+    /// Merkle root, Gas/BME, five-pool, and state-root invariants via `replay_block` without
+    /// requiring the legacy single-host `fast_plane` signature).
+    pub fn replay_simplex_block(&mut self, blk: &FinalizedPublicBlock) -> Result<(), String> {
+        verify_block_body_and_invariants(blk, None)?;
+        if blk.chain_id != self.chain_id {
+            return Err("REPLAY_LINKAGE: chain_id mismatch".into());
+        }
+        if blk.prev_block_hash != self.last_block_header_hash {
+            return Err(format!(
+                "REPLAY_LINKAGE: block #{} does not link to the current head",
+                blk.height
+            ));
+        }
+        let done = self.pending_system_ops.len();
+        if blk.system_ops.len() < done || blk.system_ops[..done] != self.pending_system_ops[..] {
+            return Err(
+                "REPLAY_DIVERGED: pending system operations are not a prefix of the block's".into(),
+            );
+        }
+        for op in &blk.system_ops[done..] {
+            self.apply_system_op(op.clone())?;
+        }
+        match &blk.gateway_fee {
+            Some(fee) => {
+                self.execute_fee_block(blk.pos_seal.proposer_account, fee.clone(), None, Some(blk))?;
+            }
+            None => {
+                self.execute_tx_block_with_mode(
+                    blk.pos_seal.proposer_account,
+                    blk.txs.clone(),
+                    Some(blk),
+                    None,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     /// Transaction-block state transition shared by live production (`replay = None`) and
     /// replay (height, timestamp, entropy and syscall receipts taken from the recorded block).
     fn execute_tx_block(
@@ -4611,7 +4880,20 @@ impl QuantumTrustChain {
         candidate_txs: Vec<SignedPasskeyTx>,
         replay: Option<&FinalizedPublicBlock>,
     ) -> Result<FinalizedPublicBlock, String> {
-        let (new_height, timestamp_unix_ms, block_entropy) = self.next_block_slot(None, replay)?;
+        self.execute_tx_block_with_mode(proposer_account, candidate_txs, replay, None)
+    }
+
+    fn execute_tx_block_with_mode(
+        &mut self,
+        proposer_account: AccountId,
+        candidate_txs: Vec<SignedPasskeyTx>,
+        replay: Option<&FinalizedPublicBlock>,
+        simplex_slot: Option<(u64, u64, Hash256, u64)>,
+    ) -> Result<FinalizedPublicBlock, String> {
+        let (new_height, timestamp_unix_ms, block_entropy) = match simplex_slot {
+            Some((h, ts, ent, _)) => (h, ts, ent),
+            None => self.next_block_slot(None, replay)?,
+        };
         let emission_slots = emission_slots(self.height, new_height);
         let prev_block_hash = self
             .finalized_chain
@@ -4690,7 +4972,10 @@ impl QuantumTrustChain {
                 | SystemPrimitivePayload::AdvanceResharePhase { .. }
                 | SystemPrimitivePayload::CommitResharedEpoch { .. }
                 | SystemPrimitivePayload::ActivateResharedEpoch { .. }
-                | SystemPrimitivePayload::SubmitSigningFraudProof { .. } => GAS_COST_LIGHT_STATE,
+                | SystemPrimitivePayload::SubmitSigningFraudProof { .. }
+                | SystemPrimitivePayload::OpenSigningDispute { .. }
+                | SystemPrimitivePayload::RespondSigningDispute { .. }
+                | SystemPrimitivePayload::FinalizeSigningDispute { .. } => GAS_COST_LIGHT_STATE,
                 SystemPrimitivePayload::RegisterMtcCert { shortlived, .. } => {
                     if *shortlived {
                         GAS_COST_MTC_SHORTLIVED
@@ -4723,6 +5008,7 @@ impl QuantumTrustChain {
             let mut x509_signer_quorum: Vec<NodeId> = Vec::new();
             let mut verified_deal_proof_digest: Option<[u8; 32]> = None;
             let mut verified_complaint_replay: Option<bool> = None;
+            let mut verified_open_dispute: Option<SigningDisputeSession> = None;
             match &tx.payload {
                 SystemPrimitivePayload::CallAppVaultDerive {
                     identity_suffix,
@@ -5460,9 +5746,6 @@ impl QuantumTrustChain {
                     if staged_processed_fraud_proofs.contains(&key) {
                         return Err("DUPLICATE_FRAUD_PROOF: already processed".into());
                     }
-                    let reg = staged_l2_signers
-                        .get(culprit_account)
-                        .ok_or("UNKNOWN_L2_SIGNER: culprit is not registered")?;
                     let acct = staged_accounts
                         .get(culprit_account)
                         .ok_or("culprit account missing")?;
@@ -5473,7 +5756,296 @@ impl QuantumTrustChain {
                     if slashable == 0 {
                         return Err("NO_SLASHABLE_STAKE: culprit has zero bonded/unbonding stake".into());
                     }
-                    verify_signing_fraud_evidence(*bundle_id, &reg.auth_pk, evidence)?;
+                    let committee_state = staged_committee_epochs.get(key_slot);
+                    if let Some(reg) = staged_l2_signers.get(culprit_account) {
+                        verify_signing_fraud_evidence_in_context(
+                            *key_slot,
+                            *bundle_id,
+                            *slot_idx,
+                            &reg.auth_pk,
+                            committee_state,
+                            evidence,
+                        )?;
+                    } else {
+                        // L1-only validators without an L2 signer registration can still be
+                        // slashed for attributable ML-DSA-65 evidence under any active ML-DSA-65
+                        // credential bound to `culprit_account`.
+                        let mut verified_any = false;
+                        let mut last_err = "UNKNOWN_L2_SIGNER: culprit is not registered".to_string();
+                        for cred in acct.credentials.values() {
+                            if cred.alg == CosePasskeyAlg::MlDsa65PostQuantum {
+                                if let Ok(pk_arr) =
+                                    <[u8; PK_BYTES]>::try_from(cred.public_key_bytes.as_ref())
+                                {
+                                    match verify_signing_fraud_evidence_in_context(
+                                        *key_slot,
+                                        *bundle_id,
+                                        *slot_idx,
+                                        &pk_arr,
+                                        committee_state,
+                                        evidence,
+                                    ) {
+                                        Ok(()) => {
+                                            verified_any = true;
+                                            break;
+                                        }
+                                        Err(e) => last_err = e,
+                                    }
+                                }
+                            }
+                        }
+                        if !verified_any {
+                            return Err(last_err);
+                        }
+                    }
+                }
+                SystemPrimitivePayload::OpenSigningDispute {
+                    key_slot,
+                    bundle_id,
+                    slot_idx,
+                    signer_set,
+                    tbs_der,
+                    w1_encoded,
+                    nonce_commitments,
+                    signed_bundles,
+                } => {
+                    if matches!(key_slot, ThresholdKeySlot::VetKd) {
+                        return Err(
+                            "SIGNING_DISPUTE_REJECTED: SignDisputeAir applies only to ML-DSA-65 slots"
+                                .into(),
+                        );
+                    }
+                    let state = staged_committee_epochs
+                        .get(key_slot)
+                        .ok_or("COMMITTEE_NOT_INITIALIZED: unknown key_slot")?;
+                    if state
+                        .active_signing_disputes
+                        .contains_key(&(*bundle_id, *slot_idx))
+                    {
+                        return Err("SIGNING_DISPUTE_EXISTS: dispute already open for slot".into());
+                    }
+                    validate_signer_set(signer_set, state.threshold)?;
+                    if nonce_commitments.len() != signer_set.len()
+                        || signed_bundles.len() != signer_set.len()
+                    {
+                        return Err(
+                            "SIGNING_DISPUTE_REJECTED: nonce_commitments/signed_bundles size mismatch"
+                                .into(),
+                        );
+                    }
+                    let pk_arr: [u8; PK_BYTES] = state
+                        .public_key_bytes
+                        .as_ref()
+                        .try_into()
+                        .map_err(|_| "INVALID_COMMITTEE_PK: expected 1,952 B ML-DSA-65 PK")?;
+                    let w1_arr: [u8; W1_BYTES] = w1_encoded
+                        .as_ref()
+                        .try_into()
+                        .map_err(|_| "SIGNING_DISPUTE_REJECTED: w1_encoded must be 768 bytes")?;
+                    let expected_signers: BTreeSet<NodeId> = signer_set.iter().copied().collect();
+                    let mut seen = BTreeSet::new();
+                    let mut z_sum = [Poly::ZERO; L];
+                    let mut submitted_masked_z: BTreeMap<NodeId, [WirePoly; L]> = BTreeMap::new();
+                    let mut snap_share_comms: BTreeMap<NodeId, ByteArray<32>> = BTreeMap::new();
+                    for &id in signer_set {
+                        let Some(acct) = state.members.get(&id) else {
+                            return Err(format!(
+                                "SIGNING_DISPUTE_REJECTED: NodeId {} not in active committee",
+                                id
+                            ));
+                        };
+                        let Some(reg) = staged_l2_signers.get(acct) else {
+                            return Err(format!(
+                                "SIGNING_DISPUTE_REJECTED: NodeId {} missing L2 registration",
+                                id
+                            ));
+                        };
+                        if !reg.active {
+                            return Err(format!(
+                                "SIGNING_DISPUTE_REJECTED: NodeId {} is already inactive/slashed",
+                                id
+                            ));
+                        }
+                        let Some(&sh_com) = state.share_commitments.get(&id) else {
+                            return Err(format!(
+                                "SIGNING_DISPUTE_REJECTED: missing share commitment for NodeId {}",
+                                id
+                            ));
+                        };
+                        if !nonce_commitments.contains_key(&id) {
+                            return Err(format!(
+                                "SIGNING_DISPUTE_REJECTED: missing nonce commitment for NodeId {}",
+                                id
+                            ));
+                        }
+                        snap_share_comms.insert(id, sh_com);
+                    }
+                    for wb in signed_bundles {
+                        if !expected_signers.contains(&wb.node_id) || !seen.insert(wb.node_id) {
+                            return Err(
+                                "SIGNING_DISPUTE_REJECTED: unexpected or duplicate signed bundle"
+                                    .into(),
+                            );
+                        }
+                        let acct = state.members[&wb.node_id];
+                        let reg = &staged_l2_signers[&acct];
+                        wb.verify_signature(
+                            wb.node_id,
+                            *bundle_id,
+                            signer_set,
+                            tbs_der,
+                            &reg.auth_pk,
+                        )?;
+                        let sidx = *slot_idx as usize;
+                        if sidx >= wb.masked_z_shares.len() {
+                            return Err("SIGNING_DISPUTE_REJECTED: slot_idx out of bounds".into());
+                        }
+                        let slot_wire = &wb.masked_z_shares[sidx];
+                        for j in 0..L {
+                            let p = slot_wire[j].try_to_poly()?;
+                            z_sum[j] = z_sum[j].add(&p);
+                        }
+                        submitted_masked_z.insert(wb.node_id, slot_wire.clone());
+                    }
+                    // Deterministic zero-false-positive on-chain tampering check using ONLY pk_bytes:
+                    // `|c * t0 - c * s2| <= 200,900 < GAMMA2`, so ANY honest slot (even rejected)
+                    // matches `w1` within `±1 (mod 16)` on 1,536/1,536 coefficients, while tampered
+                    // shares drop to ~288/1,536.
+                    let (rho, t1) = pk_decode(&pk_arr);
+                    let a_hat = expand_a(&rho);
+                    let tr = compute_tr(&pk_arr);
+                    let mu = compute_mu(&tr, tbs_der, b"");
+                    let c_tilde = compute_c_tilde(&mu, &w1_arr);
+                    let c_poly = sample_in_ball(&c_tilde);
+                    let az = mat_vec_mul(&a_hat, &z_sum);
+                    let t1_shifted: [Poly; K] = core::array::from_fn(|k| {
+                        Poly(core::array::from_fn(|n| {
+                            mod_q((t1[k].0[n] as i64) << MLDSA_D)
+                        }))
+                    });
+                    let w_prime: [Poly; K] = core::array::from_fn(|k| {
+                        let ct = poly_mul(&c_poly, &t1_shifted[k]);
+                        az[k].sub(&ct)
+                    });
+                    let r1 = high_bits_vec(&w_prime);
+                    let expected_w1 = w1_decode(&w1_arr);
+                    let adjacent = high_bits_adjacent_count(&r1, &expected_w1);
+                    if adjacent >= HIGH_BITS_ADJACENT_MIN_COEFFS {
+                        return Err(format!(
+                            "SIGNING_DISPUTE_REJECTED: HighBits adjacent matches {}/1536 within honest envelope",
+                            adjacent
+                        ));
+                    }
+                    let c_tilde_arr: [u8; CTILDE_BYTES] = c_tilde;
+                    verified_open_dispute = Some(SigningDisputeSession {
+                        bundle_id: *bundle_id,
+                        slot_idx: *slot_idx,
+                        epoch: state.epoch,
+                        signer_set: signer_set.clone(),
+                        opened_height: new_height,
+                        deadline_height: new_height.saturating_add(SIGNING_DISPUTE_WINDOW_BLOCKS),
+                        challenge_c_tilde: ByteArray::new(c_tilde_arr),
+                        share_commitments: snap_share_comms,
+                        nonce_commitments: nonce_commitments.clone(),
+                        submitted_masked_z,
+                        exonerated: BTreeSet::new(),
+                        submitted_openings: BTreeMap::new(),
+                    });
+                }
+                SystemPrimitivePayload::RespondSigningDispute {
+                    key_slot,
+                    bundle_id,
+                    slot_idx,
+                    node_id,
+                    pairwise_opening,
+                    sign_dispute_proof,
+                } => {
+                    let state = staged_committee_epochs
+                        .get(key_slot)
+                        .ok_or("COMMITTEE_NOT_INITIALIZED: unknown key_slot")?;
+                    let dispute = state
+                        .active_signing_disputes
+                        .get(&(*bundle_id, *slot_idx))
+                        .ok_or("NO_ACTIVE_SIGNING_DISPUTE")?;
+                    if new_height > dispute.deadline_height {
+                        return Err("SIGNING_DISPUTE_DEADLINE_PASSED".into());
+                    }
+                    if !dispute.signer_set.contains(node_id) {
+                        return Err("NOT_A_DISPUTE_SIGNER".into());
+                    }
+                    if dispute.exonerated.contains(node_id) {
+                        return Err("ALREADY_EXONERATED".into());
+                    }
+                    let expected_acct = state
+                        .members
+                        .get(node_id)
+                        .ok_or("SIGNER_NOT_IN_COMMITTEE")?;
+                    if *expected_acct != tx.sender {
+                        return Err("SENDER_NOT_SIGNER_ACCOUNT".into());
+                    }
+                    let reg = staged_l2_signers
+                        .get(expected_acct)
+                        .ok_or("UNKNOWN_L2_SIGNER")?;
+                    pairwise_opening.verify_signature(
+                        *node_id,
+                        *bundle_id,
+                        *slot_idx,
+                        &dispute.signer_set,
+                        &reg.auth_pk,
+                    )?;
+                    let mask_z = pairwise_opening.sum_mask_z()?;
+                    let wire_mz = dispute
+                        .submitted_masked_z
+                        .get(node_id)
+                        .ok_or("MISSING_SUBMITTED_MASKED_Z")?;
+                    let mut masked_z = [Poly::ZERO; L];
+                    for j in 0..L {
+                        masked_z[j] = wire_mz[j].try_to_poly()?;
+                    }
+                    let lambdas = lagrange_coefficients(&dispute.signer_set);
+                    let inv_lam = inv_mod_q(lambdas[node_id]);
+                    let v_pub: [Poly; L] = core::array::from_fn(|j| {
+                        masked_z[j].sub(&mask_z[j]).scale(inv_lam)
+                    });
+                    let c_poly = sample_in_ball(&dispute.challenge_c_tilde);
+                    let share_com = dispute
+                        .share_commitments
+                        .get(node_id)
+                        .ok_or("MISSING_SHARE_COMMITMENT")?;
+                    let nonce_com = dispute
+                        .nonce_commitments
+                        .get(node_id)
+                        .ok_or("MISSING_NONCE_COMMITMENT")?;
+                    verify_sign_dispute_proof(
+                        *key_slot,
+                        dispute.epoch,
+                        *bundle_id,
+                        *node_id,
+                        *slot_idx,
+                        &c_poly,
+                        &v_pub,
+                        share_com,
+                        nonce_com,
+                        sign_dispute_proof,
+                    )?;
+                }
+                SystemPrimitivePayload::FinalizeSigningDispute {
+                    key_slot,
+                    bundle_id,
+                    slot_idx,
+                } => {
+                    let state = staged_committee_epochs
+                        .get(key_slot)
+                        .ok_or("COMMITTEE_NOT_INITIALIZED: unknown key_slot")?;
+                    let dispute = state
+                        .active_signing_disputes
+                        .get(&(*bundle_id, *slot_idx))
+                        .ok_or("NO_ACTIVE_SIGNING_DISPUTE")?;
+                    if new_height < dispute.deadline_height
+                        && dispute.exonerated.len() < dispute.signer_set.len()
+                    {
+                        return Err("SIGNING_DISPUTE_STILL_OPEN".into());
+                    }
                 }
             }
 
@@ -6214,6 +6786,71 @@ impl QuantumTrustChain {
                         &mut block_slash_burned_uqtn,
                     )?;
                 }
+                SystemPrimitivePayload::OpenSigningDispute {
+                    key_slot,
+                    bundle_id,
+                    slot_idx,
+                    ..
+                } => {
+                    let state = staged_committee_epochs.get_mut(&key_slot).unwrap();
+                    let session = verified_open_dispute
+                        .take()
+                        .expect("verified signing dispute session");
+                    state
+                        .active_signing_disputes
+                        .insert((bundle_id, slot_idx), session);
+                }
+                SystemPrimitivePayload::RespondSigningDispute {
+                    key_slot,
+                    bundle_id,
+                    slot_idx,
+                    node_id,
+                    pairwise_opening,
+                    ..
+                } => {
+                    let state = staged_committee_epochs.get_mut(&key_slot).unwrap();
+                    let dispute = state
+                        .active_signing_disputes
+                        .get_mut(&(bundle_id, slot_idx))
+                        .unwrap();
+                    dispute.exonerated.insert(node_id);
+                    dispute.submitted_openings.insert(node_id, pairwise_opening);
+                }
+                SystemPrimitivePayload::FinalizeSigningDispute {
+                    key_slot,
+                    bundle_id,
+                    slot_idx,
+                } => {
+                    let state = staged_committee_epochs.get_mut(&key_slot).unwrap();
+                    let dispute = state
+                        .active_signing_disputes
+                        .remove(&(bundle_id, slot_idx))
+                        .unwrap();
+                    for id in &dispute.signer_set {
+                        if dispute.exonerated.contains(id) {
+                            continue;
+                        }
+                        if let Some(&culprit_account) = state.members.get(id) {
+                            let fkey = (key_slot, bundle_id, slot_idx, culprit_account);
+                            if staged_processed_fraud_proofs.insert(fkey) {
+                                let has_stake = staged_accounts.get(&culprit_account).is_some_and(
+                                    |a| a.locked_bond_uqtn.saturating_add(a.unbonding_uqtn) > 0,
+                                );
+                                if has_stake {
+                                    Self::slash_account_on_staged(
+                                        &mut staged_accounts,
+                                        &mut staged_l2_signers,
+                                        self.insurance_pool_account,
+                                        culprit_account,
+                                        SLASH_BPS_SIGNING_FRAUD,
+                                        &mut block_slashed_uqtn,
+                                        &mut block_slash_burned_uqtn,
+                                    )?;
+                                }
+                            }
+                        }
+                    }
+                }
             }
             for id in &touched_accounts {
                 let acct = staged_accounts
@@ -6475,7 +7112,7 @@ impl QuantumTrustChain {
         // STAGE 4: Full `V7` Block State Root + `43-of-64` (128-bit+ PQ) BFT Finality
         // =========================================================================
         let note = format!("passkey-txs:{}", applied_txs.len());
-        self.seal_block(
+        self.seal_block_with_simplex_view(
             BlockSealInputs {
             proposer_account,
             new_height,
@@ -6496,6 +7133,7 @@ impl QuantumTrustChain {
             note,
         },
             replay,
+            simplex_slot.map(|(_, _, _, v)| v),
         )
     }
 

@@ -1,0 +1,380 @@
+//! `qtn-validator` — Multi-Host Commonware `simplex` L1 BFT Validator Binary (`RFC-001` §4.2).
+//!
+//! Security & process isolation boundary:
+//! - Holds ONLY this validator's L1 FIPS 204 `ML-DSA-65` consensus key (zero L2 CA signing shares,
+//!   zero signing nonce pools, zero `devnet_keys.cbor`).
+//! - Speaks Commonware `authenticated::lookup` P2P over [`pq_hybrid_upgrader`] (`X25519 +
+//!   FIPS 203 ML-KEM-768 + FIPS 204 ML-DSA-65` mutual authentication + `ChaCha20-Poly1305`).
+//! - Persists canonical ledger state, block archive MMR, and dense CT MMR into Commonware `QMDB`
+//!   and recovers cleanly across cold restarts.
+//! - Serves read-only state/block/finality queries and Passkey-authenticated `POST /rpc/tx` over
+//!   `--rpc-bind` for `qtn-gateway`, `qtn-signer`, and `qtn-cli`.
+
+use commonware_cryptography::Signer as _;
+use commonware_p2p::{
+    authenticated::lookup::{Config as LookupConfig, Network as LookupNetwork},
+    Address, AddressableManager as _,
+};
+use commonware_runtime::{tokio as cw_tokio, Quota, Runner as _, Supervisor as _};
+use commonware_utils::{
+    ordered::{Map, Set},
+    NZUsize, TryCollect, NZU32,
+};
+use qtn_core::{
+    account_id::AccountId,
+    chain_kernel::{derive_account_id, CosePasskeyAlg, PasskeyCredential, DEFAULT_CHAIN_ID, MICRO_QTN},
+    system_ops::SystemOp,
+};
+use qtn_node::{
+    consensus_node::{
+        spawn_backfill_actor, spawn_qmdb_committer, start_simplex_engine, QtnConsensusState,
+        QtnGenesisTemplate, QtnSimplexAutomaton, SimplexTimingConfig,
+    },
+    mldsa_scheme::{
+        default_simplex_namespace, MlDsa65PrivateKey, MlDsa65PublicKey, MlDsa65SimplexScheme,
+    },
+    pq_transport::{
+        pq_hybrid_upgrader, CH_BACKFILL, CH_CONSENSUS_CERTS, CH_CONSENSUS_RESOLVER,
+        CH_CONSENSUS_VOTES, CH_DACME, CH_MPC_OFFLINE, CH_RESHARE, CH_SIGNING,
+    },
+    storage_engine::QtnQmdbMmrStore,
+    validator_rpc::spawn_validator_rpc_server,
+};
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use zeroize::Zeroizing;
+
+const USAGE: &str = "\
+qtn-validator — QuantumTrust Network L1 BFT Validator (Commonware Simplex ML-DSA-65 + QMDB/MMR)
+
+USAGE:
+  qtn-validator [OPTIONS]
+
+OPTIONS:
+  --key-seed <64-HEX>              32-byte deterministic ML-DSA-65 consensus seed (or QTN_VALIDATOR_SEED env)
+  --p2p-bind <IP:PORT>             Authenticated PQ-hybrid P2P listen address (default: 127.0.0.1:26656)
+  --rpc-bind <IP:PORT>             Validator HTTP RPC listen address (default: 127.0.0.1:26657)
+  --peers <PK_HEX@IP:PORT,...>     Comma-separated validator committee peers (including self)
+  --data-dir <DIR>                 QMDB/MMR + Simplex journal directory (default: ./qtn-validator-data)
+  --chain-id <ID>                  Ledger chain_id (default: qtn-devnet-v05)
+  --epoch <U64>                    Initial Simplex consensus epoch (default: 0)
+  --print-pubkey                   Derive and print this validator's ML-DSA-65 public key hex & AccountId, then exit
+  -V, --version                    Print version
+  -h, --help                       Show this help message
+";
+
+fn parse_seed_hex(hex_str: &str) -> Result<Zeroizing<[u8; 32]>, String> {
+    let raw = hex::decode(hex_str.trim()).map_err(|e| format!("invalid hex seed: {e}"))?;
+    let arr: [u8; 32] = raw
+        .try_into()
+        .map_err(|_| "validator --key-seed must be exactly 32 bytes (64 hex chars)".to_string())?;
+    Ok(Zeroizing::new(arr))
+}
+
+fn parse_peers(spec: &str) -> Result<Vec<(MlDsa65PublicKey, SocketAddr)>, String> {
+    let mut out = Vec::new();
+    for item in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let (pk_hex, addr_str) = item
+            .split_once('@')
+            .ok_or_else(|| format!("peer '{item}' must have format <pk_hex>@<ip:port>"))?;
+        let pk_bytes = hex::decode(pk_hex).map_err(|e| format!("peer pk hex: {e}"))?;
+        let pk_arr: [u8; qtn_core::ring::PK_BYTES] = pk_bytes
+            .try_into()
+            .map_err(|_| format!("peer ML-DSA-65 pk must be {} bytes", qtn_core::ring::PK_BYTES))?;
+        let pk = MlDsa65PublicKey::from_bytes(pk_arr)
+            .map_err(|e| format!("invalid peer ML-DSA-65 pk: {e}"))?;
+        let addr: SocketAddr = addr_str
+            .parse()
+            .map_err(|e| format!("invalid peer socket address '{addr_str}': {e}"))?;
+        out.push((pk, addr));
+    }
+    Ok(out)
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut key_seed_hex: Option<String> = std::env::var("QTN_VALIDATOR_SEED").ok();
+    let mut p2p_bind: SocketAddr = "127.0.0.1:26656".parse().unwrap();
+    let mut rpc_bind: SocketAddr = "127.0.0.1:26657".parse().unwrap();
+    let mut peers_spec = String::new();
+    let mut data_dir = PathBuf::from("./qtn-validator-data");
+    let mut chain_id = DEFAULT_CHAIN_ID.to_string();
+    let mut epoch: u64 = 0;
+    let mut print_pubkey = false;
+
+    let mut idx = 0;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "-h" | "--help" => {
+                print!("{USAGE}");
+                return;
+            }
+            "-V" | "--version" => {
+                println!("qtn-validator {}", env!("CARGO_PKG_VERSION"));
+                return;
+            }
+            "--print-pubkey" => {
+                print_pubkey = true;
+                idx += 1;
+            }
+            "--key-seed" => {
+                idx += 1;
+                key_seed_hex = Some(args.get(idx).cloned().unwrap_or_else(|| {
+                    eprintln!("error: --key-seed requires a 64-char hex value");
+                    std::process::exit(2);
+                }));
+                idx += 1;
+            }
+            "--p2p-bind" => {
+                idx += 1;
+                let v = args.get(idx).unwrap_or_else(|| {
+                    eprintln!("error: --p2p-bind requires <IP:PORT>");
+                    std::process::exit(2);
+                });
+                p2p_bind = v.parse().unwrap_or_else(|e| {
+                    eprintln!("error: invalid --p2p-bind '{v}': {e}");
+                    std::process::exit(2);
+                });
+                idx += 1;
+            }
+            "--rpc-bind" => {
+                idx += 1;
+                let v = args.get(idx).unwrap_or_else(|| {
+                    eprintln!("error: --rpc-bind requires <IP:PORT>");
+                    std::process::exit(2);
+                });
+                rpc_bind = v.parse().unwrap_or_else(|e| {
+                    eprintln!("error: invalid --rpc-bind '{v}': {e}");
+                    std::process::exit(2);
+                });
+                idx += 1;
+            }
+            "--peers" => {
+                idx += 1;
+                peers_spec = args.get(idx).cloned().unwrap_or_else(|| {
+                    eprintln!("error: --peers requires <PK_HEX@IP:PORT,...>");
+                    std::process::exit(2);
+                });
+                idx += 1;
+            }
+            "--data-dir" => {
+                idx += 1;
+                data_dir = PathBuf::from(args.get(idx).unwrap_or_else(|| {
+                    eprintln!("error: --data-dir requires a path");
+                    std::process::exit(2);
+                }));
+                idx += 1;
+            }
+            "--chain-id" => {
+                idx += 1;
+                chain_id = args.get(idx).cloned().unwrap_or_else(|| {
+                    eprintln!("error: --chain-id requires a value");
+                    std::process::exit(2);
+                });
+                idx += 1;
+            }
+            "--epoch" => {
+                idx += 1;
+                let v = args.get(idx).unwrap_or_else(|| {
+                    eprintln!("error: --epoch requires a u64");
+                    std::process::exit(2);
+                });
+                epoch = v.parse().unwrap_or_else(|e| {
+                    eprintln!("error: invalid --epoch '{v}': {e}");
+                    std::process::exit(2);
+                });
+                idx += 1;
+            }
+            other => {
+                eprintln!("error: unknown option '{other}'\n\n{USAGE}");
+                std::process::exit(2);
+            }
+        }
+    }
+
+    let seed = match key_seed_hex {
+        Some(h) => parse_seed_hex(&h).unwrap_or_else(|e| {
+            eprintln!("error: {e}");
+            std::process::exit(2);
+        }),
+        None => {
+            eprintln!("error: --key-seed <64-hex> (or QTN_VALIDATOR_SEED) is required");
+            std::process::exit(2);
+        }
+    };
+
+    let sk = MlDsa65PrivateKey::from_seed_bytes(*seed);
+    let pk = sk.public_key();
+    let acct = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, pk.as_array(), 0);
+
+    if print_pubkey {
+        println!("account_id={acct}");
+        println!("ml_dsa_65_pk_hex={}", hex::encode(pk.as_array()));
+        return;
+    }
+
+    let mut peers_list = parse_peers(&peers_spec).unwrap_or_else(|e| {
+        eprintln!("error: {e}");
+        std::process::exit(2);
+    });
+    if !peers_list.iter().any(|(p, _)| p == &pk) {
+        peers_list.push((pk.clone(), p2p_bind));
+    }
+
+    let participants: Set<MlDsa65PublicKey> = peers_list
+        .iter()
+        .map(|(p, _)| p.clone())
+        .try_collect()
+        .unwrap_or_else(|e| {
+            eprintln!("error: duplicate peer public keys: {e}");
+            std::process::exit(2);
+        });
+    let peer_map: Map<MlDsa65PublicKey, Address> = peers_list
+        .iter()
+        .map(|(p, a)| (p.clone(), (*a).into()))
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap_or_else(|e| {
+            eprintln!("error: peer map build failed: {e}");
+            std::process::exit(2);
+        });
+
+    let mut val_accts: BTreeMap<MlDsa65PublicKey, AccountId> = BTreeMap::new();
+    for p in participants.iter() {
+        val_accts.insert(
+            p.clone(),
+            derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, p.as_array(), 0),
+        );
+    }
+
+    let mut template = QtnGenesisTemplate::deterministic(
+        &chain_id,
+        0x51AB_0050,
+        1_750_000_000_000,
+        val_accts.clone(),
+    );
+    let mut genesis_chain = template
+        .instantiate_chain(&template.genesis_snapshot)
+        .expect("instantiate genesis chain");
+    for (i, p) in participants.iter().enumerate() {
+        let v_acct = val_accts[p];
+        genesis_chain
+            .apply_system_op(SystemOp::RegisterAccount {
+                account: v_acct,
+                add_bond_uqtn: 1_000 * MICRO_QTN,
+                add_liquid_uqtn: 50 * MICRO_QTN,
+                credential: PasskeyCredential {
+                    cred_id: format!("val-{i}"),
+                    alg: CosePasskeyAlg::MlDsa65PostQuantum,
+                    public_key_bytes: p.as_array().to_vec().into(),
+                },
+                derivation_nonce: 0,
+                pq_lock: true,
+            })
+            .expect("register genesis validator");
+    }
+    template.set_genesis_state_from_chain(&mut genesis_chain);
+    let genesis_digest = template.genesis_digest();
+
+    let scheme = MlDsa65SimplexScheme::signer(
+        default_simplex_namespace(),
+        participants.clone(),
+        sk.clone(),
+    )
+    .expect("local validator key must be in participant set");
+
+    let state = Arc::new(Mutex::new(QtnConsensusState::new(
+        template,
+        scheme.clone(),
+    )));
+
+    let rpc_handle = spawn_validator_rpc_server(rpc_bind, Arc::clone(&state), pk.clone())
+        .unwrap_or_else(|e| {
+            eprintln!("error: failed to bind validator RPC: {e}");
+            std::process::exit(1);
+        });
+
+    println!(
+        "qtn-validator {} starting | account={} | p2p={} | rpc={} | peers={} | data_dir={}",
+        env!("CARGO_PKG_VERSION"),
+        acct,
+        p2p_bind,
+        rpc_handle.local_addr,
+        participants.len(),
+        data_dir.display(),
+    );
+
+    let rt_cfg = cw_tokio::Config::default().with_storage_directory(data_dir);
+    let runner = cw_tokio::Runner::new(rt_cfg);
+    runner.start(|context| async move {
+        let p2p_cfg = LookupConfig::local(
+            pq_hybrid_upgrader(sk),
+            b"QTN-P2P-VALIDATOR-V1",
+            p2p_bind,
+            NZUsize!(participants.len().max(4)),
+            4 * 1024 * 1024,
+            NZUsize!(256),
+        );
+        let (mut p2p_net, mut oracle) = LookupNetwork::new(context.child("p2p"), p2p_cfg);
+        oracle.track(0, peer_map);
+
+        let quota = Quota::per_second(NZU32!(500));
+        let votes = p2p_net.register(CH_CONSENSUS_VOTES, quota);
+        let certs = p2p_net.register(CH_CONSENSUS_CERTS, quota);
+        let resolver = p2p_net.register(CH_CONSENSUS_RESOLVER, quota);
+        let (bf_tx, bf_rx) = p2p_net.register(CH_BACKFILL, quota);
+        // Reserve auxiliary protocol channels on the same authenticated PQ-hybrid transport.
+        let _dacme = p2p_net.register(CH_DACME, quota);
+        let _reshare = p2p_net.register(CH_RESHARE, quota);
+        let _signing = p2p_net.register(CH_SIGNING, quota);
+        let _mpc = p2p_net.register(CH_MPC_OFFLINE, quota);
+
+        let store = QtnQmdbMmrStore::open(context.child("store"), "qtn-validator")
+            .await
+            .expect("open QMDB/MMR store");
+        if let Ok(Some((_meta, snap))) = store.load_latest_checkpoint().await {
+            if snap.height > 0 {
+                println!(
+                    "qtn-validator recovered QMDB checkpoint at height #{}",
+                    snap.height
+                );
+                state
+                    .lock()
+                    .unwrap()
+                    .restore_checkpoint(genesis_digest, snap);
+            }
+        }
+
+        let (commit_tx, commit_rx) = futures::channel::mpsc::unbounded();
+        let _committer = spawn_qmdb_committer(
+            context.child("committer"),
+            store,
+            Arc::clone(&state),
+            commit_rx,
+        );
+        let automaton = QtnSimplexAutomaton::new(Arc::clone(&state), bf_tx, Some(commit_tx));
+        let _backfill = spawn_backfill_actor(context.child("backfill"), automaton.clone(), bf_rx);
+
+        let mut timing = SimplexTimingConfig::default();
+        timing.epoch = epoch;
+
+        let p2p_handle = p2p_net.start();
+        let engine_handle = start_simplex_engine(
+            context.child("simplex"),
+            format!("qtn-simplex-epoch-{epoch}"),
+            scheme,
+            oracle,
+            automaton,
+            genesis_digest,
+            &timing,
+            votes,
+            certs,
+            resolver,
+        );
+
+        let _ = futures::future::join(p2p_handle, engine_handle).await;
+        drop(rpc_handle);
+    });
+}

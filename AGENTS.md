@@ -2,7 +2,7 @@
 
 > This codebase is yours: what it's for and how it's built are your call, and you'll keep building on it.
 >
-> **Status**: Single-host Devnet prototype (`v0.5.0`, `STORAGE_SCHEMA_VERSION = 8`). Keep prototype caveats honest in docs and code comments — never claim production HSM custody, multi-host BFT consensus, or interactive malicious-secure MPC DKG until implemented.
+> **Status**: Devnet prototype (`v0.5.0`, `STORAGE_SCHEMA_VERSION = 9`; RFC-001 M1–M3 landed, M4 pending). Keep prototype caveats honest in docs and code comments — never claim production HSM custody, public multi-host testnet readiness, or interactive malicious-secure Profile P2 MPC DKG until M4 and external audits are completed.
 
 ---
 
@@ -33,8 +33,19 @@ qtn/
 │   │       ├── fast_plane.rs  # 43-of-64 52-bit NTT lattice BFT finality & PQ-ICCSA
 │   │       ├── pq_vetkd.rs    # 9-of-13 ZK-bound threshold MLWE-KEM
 │   │       ├── smt_ct.rs / mtc_cqrp.rs / x509.rs / csr.rs / pki_chain.rs / time_util.rs
-│   │       ├── lib.rs         # Public module exports & integration test suite (138 workspace tests: 128 qtn-core + 10 qtn-zk)
+│   │       ├── lib.rs         # Public module exports & integration test suite (149 workspace tests: 129 qtn-core + 10 qtn-node + 10 qtn-zk)
 │   │       └── main.rs        # Simulation exporter & `--serve` node entrypoint
+│   ├── qtn-node/              # Commonware multi-host BFT stack (`qtn-validator`, `qtn-signer`, `qtn-gateway`) & 64+13 deterministic chaos sim
+│   │   └── src/
+│   │       ├── mldsa_scheme.rs# Attributable deterministic FIPS 204 ML-DSA-65 Simplex Scheme & equivocation bridge
+│   │       ├── pq_transport.rs# Multiplexed commonware-p2p over X25519 + FIPS 203 ML-KEM-768 + ML-DSA-65 PQ-hybrid Upgrader
+│   │       ├── storage_engine.rs # Commonware QMDB + Block Archive MMR + Dense CT MMR + cold-restart recovery
+│   │       ├── consensus_node.rs # Simplex Automaton/Relay/Reporter wired to QuantumTrustChain::execute_simplex_block
+│   │       ├── signer_vault.rs# Isolated 0600 encrypted signer_vault.enc + fsynced WAL tombstones + epoch erasure
+│   │       ├── local_tbs.rs   # Independent local X.509/CRL TBS reconstruction (no blind signing)
+│   │       ├── validator_rpc.rs / gateway_edge.rs # Validator HTTP RPC & stateless untrusted gateway failover proxy
+│   │       ├── chaos_sim.rs   # Single-seed deterministic 64 L1 + 13 L2 Byzantine chaos simulation suite
+│   │       └── bin/{qtn-validator,qtn-signer,qtn-gateway}.rs
 │   └── qtn-cli/               # Standalone zero-runtime-dependency CLI binary (`qtn-cli`)
 │       └── src/main.rs        # Uses only `qtn_core::*` public APIs
 ├── sdks/                      # Multi-language SDKs (rust, ts, python, go, swift, kotlin)
@@ -58,7 +69,7 @@ Run commands from the repository root (`qtn/`):
 # Full release test suite (always pass with 0 warnings before finishing Rust changes)
 cargo test --release --workspace --all-targets
 
-# Build both workspace binaries into ./target/release/{qtn-core,qtn-cli}
+# Build all 5 workspace binaries into ./target/release/{qtn-core,qtn-cli,qtn-validator,qtn-signer,qtn-gateway}
 cargo build --release --workspace --bins
 
 # 16-stage live E2E test (requires `cryptography>=50.0` with OpenSSL 4.1+)
