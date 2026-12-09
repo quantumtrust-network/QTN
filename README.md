@@ -86,6 +86,7 @@ qtn/
 | **Whitepaper** | Architecture overview, design principles, tokenomics & roadmap | [English](docs/whitepaper.md) · [简体中文](docs/whitepaper.zh-CN.md) |
 | **User & Developer Guide** | Running a node, ACME v2 setup, `qtn-cli`, `PQ-ICCSA` & `PQ-vetKD` | [English](docs/user-guide.md) · [简体中文](docs/user-guide.zh-CN.md) |
 | **Protocol Blueprint** | Deep-dive lattice parameters, V7 state root, Pure-BME math & trust model | [English](docs/blueprint.md) · [简体中文](docs/blueprint.zh-CN.md) |
+| **Multi-Node Architecture RFC** | Byzantine-tolerant Commonware BFT, Plonky3 ZK-VSR resharing & Profile P2 MPC | [English](docs/multi-node-architecture-rfc.md) · [简体中文](docs/multi-node-architecture-rfc.zh-CN.md) |
 | **Governance & Roles** | Mainnet stakeholders, rights/obligations, slashing & WebPKI legal bridge | [English](docs/governance-and-roles.md) · [简体中文](docs/governance-and-roles.zh-CN.md) |
 | **Unified `AccountId` Spec** | 16-byte / 22-char Base64URL bijection, PoP & 15× single-hash vanity mining | [English](docs/account-id-design.md) · [简体中文](docs/account-id-design.zh-CN.md) |
 | **API & Wire Reference** | All 39 HTTP routes, JWS / `COSE_Sign1` auth & RFC 8610 CBOR CDDL schemas | [English](docs/api-reference.md) |

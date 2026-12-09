@@ -117,6 +117,7 @@ python3 -B scripts/verify_openssl.py
   - `README.md` & `README.zh-CN.md` (overview, quickstart, docs table)
   - `docs/whitepaper.md` & `docs/whitepaper.zh-CN.md`
   - `docs/blueprint.md` & `docs/blueprint.zh-CN.md`
+  - `docs/multi-node-architecture-rfc.md` & `docs/multi-node-architecture-rfc.zh-CN.md` (multi-host BFT, ZK-VSR resharing & Profile P2 MPC roadmap)
   - `docs/governance-and-roles.md` & `docs/governance-and-roles.zh-CN.md`
   - `docs/user-guide.md` & `docs/user-guide.zh-CN.md`
   - `docs/api-reference.md` (endpoint table, payload examples, RFC 8610 CDDL, error codes)

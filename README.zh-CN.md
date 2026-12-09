@@ -86,6 +86,7 @@ qtn/
 | **项目白皮书（Whitepaper）** | 整体愿景、五大设计原则、双根架构、代币经济与四阶段主网路线图 | [简体中文](docs/whitepaper.zh-CN.md) · [English](docs/whitepaper.md) |
 | **用户与开发者指南** | 节点部署、HTTPS 反向代理、ACME v2 自动续期、`qtn-cli` 与 Track B 实战 | [简体中文](docs/user-guide.zh-CN.md) · [English](docs/user-guide.md) |
 | **协议、密码学与经济蓝图** | 格密码参数安全估算、V7 状态根、纯 BME 整数公式与信任边界说明 | [简体中文](docs/blueprint.zh-CN.md) · [English](docs/blueprint.md) |
+| **多节点架构与轮换 RFC** | Commonware 多机 BFT、Plonky3 可追责 ZK-VSR 轮换与 Profile P2 离线 MPC 规范 | [简体中文](docs/multi-node-architecture-rfc.zh-CN.md) · [English](docs/multi-node-architecture-rfc.md) |
 | **生态治理与多主体权责规范** | 基金会、验证者、门限签名商、代付商与订户等九大主体权责与法律衔接 | [简体中文](docs/governance-and-roles.zh-CN.md) · [English](docs/governance-and-roles.md) |
 | **统一 `AccountId` 设计规范** | 16 字节 / 22 字符 Base64URL 双射编码、开户 PoP 与 15 倍单置换靓号挖矿 | [简体中文](docs/account-id-design.zh-CN.md) · [English](docs/account-id-design.md) |
 | **API 与二进制编码参考** | 全部 39 个 HTTP 接口、JWS / `COSE_Sign1` 鉴权与 RFC 8610 CBOR CDDL | [English](docs/api-reference.md) |
