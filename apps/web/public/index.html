@@ -548,7 +548,7 @@
         <div class="section-head">
           <h2 data-i18n="qs.title">Run a local post-quantum CA in four steps.</h2>
           <p data-i18n="qs.lead">
-            Two zero-bloat Rust binaries: qtn-core runs the PoS-BFT ledger, threshold CA, and 39 HTTP routes (RFC 8555 ACME v2 included); qtn-cli generates keys, signs COSE_Sign1 transactions, and verifies light-client Merkle proofs across restarts.
+            The single-host Devnet runs qtn-core (PoS-BFT ledger, threshold CA, and 39 HTTP routes, RFC 8555 ACME v2 included) plus qtn-cli (keys, COSE_Sign1 transactions, and light-client Merkle proofs across restarts). The workspace also builds the RFC-001 multi-host stack (qtn-validator, qtn-signer, qtn-gateway) and the qtn-mpc / qtn-zk libraries.
           </p>
         </div>
 
@@ -637,7 +637,7 @@ python3 -B scripts/e2e_acme_client.py</code></pre>
         <div class="section-head">
           <h2 data-i18n="road.title">Shipped in Devnet v0.5.0 vs. Mainnet security gates.</h2>
           <p data-i18n="road.lead">
-            Public trust infrastructure cannot afford vague claims. qtn-core v0.5.0 is a persistent single-host Devnet prototype—built for protocol testing and integration, not for production secrets or real assets.
+            Public trust infrastructure cannot afford vague claims. qtn-core v0.5.0 is a multi-host testnet-ready prototype: a persistent single-host Devnet plus the RFC-001 M1–M4 Commonware multi-host stack, Plonky3 STARK circuits, and Profile P2 dealerless MPC—built for testnet integration, not production secrets or real assets.
           </p>
         </div>
 
@@ -655,11 +655,19 @@ python3 -B scripts/e2e_acme_client.py</code></pre>
               </div>
               <div class="honesty-item">
                 <strong data-i18n="road.s3t">Atomic CBOR persistence &amp; WAL tombstones</strong>
-                <span data-i18n="road.s3d">Integer-keyed canonical RFC 8949 CBOR snapshots (state.cbor, schema v7), 0600 devnet key files, and per-replica fsynced WAL signing tombstones.</span>
+                <span data-i18n="road.s3d">Integer-keyed canonical RFC 8949 CBOR snapshots (state.cbor, schema v10), 0600 devnet key files, and per-replica fsynced WAL signing tombstones.</span>
               </div>
               <div class="honesty-item">
                 <strong data-i18n="road.s4t">Independent OpenSSL 4.1+ &amp; 16-stage E2E suite</strong>
-                <span data-i18n="road.s4d">48 release workspace tests, an external OpenSSL 4.1+ X.509v3/CRL verifier, and a 16-stage live ACME v2 + cold-restart + CLI verification suite.</span>
+                <span data-i18n="road.s4d">159 release workspace tests, an external OpenSSL 4.1+ X.509v3/CRL verifier, and a 16-stage live ACME v2 + cold-restart + CLI verification suite.</span>
+              </div>
+              <div class="honesty-item">
+                <strong data-i18n="road.s5t">RFC-001 multi-host BFT stack &amp; Profile P2 MPC</strong>
+                <span data-i18n="road.s5d">Standalone qtn-validator / qtn-signer / qtn-gateway, Commonware Simplex BFT over PQ-hybrid X25519 + ML-KEM-768 + ML-DSA-65 transport, dealerless Profile P2 DKG / offline Nonce MPC / private rejection (opened_z_slots == 1), and a 64 L1 + 13 L2 Byzantine chaos simulator.</span>
+              </div>
+              <div class="honesty-item">
+                <strong data-i18n="road.s6t">Plonky3 STARK circuits &amp; lattice security audit</strong>
+                <span data-i18n="road.s6d">ReshareDealAir / ReshareAccAir / SignDisputeAir / tight VetKdCiphertextAir / FinalityAggregateAir circuits, qtn-signer --mpc-self-test, and reproducible Core-SVP / PQ-vetKD / STARK soundness audit script.</span>
               </div>
             </div>
           </div>
@@ -668,12 +676,12 @@ python3 -B scripts/e2e_acme_client.py</code></pre>
             <span class="honesty-tag" data-i18n="road.gatesTag">REQUIRED BEFORE MAINNET</span>
             <div class="honesty-items">
               <div class="honesty-item">
-                <strong data-i18n="road.g1t">Multi-host BFT consensus &amp; PQ mTLS</strong>
-                <span data-i18n="road.g1d">Finality currently runs in-process on one host. Mainnet requires independent validators over Malachite or CometBFT connected via X25519MLKEM768 mTLS.</span>
+                <strong data-i18n="road.g1t">Audited multi-host BFT fleets &amp; PQ mTLS</strong>
+                <span data-i18n="road.g1d">Commonware Simplex multi-host BFT with PQ-hybrid X25519 + ML-KEM-768 + ML-DSA-65 transport is implemented for the testnet. Mainnet requires independent cross-cloud validator fleets plus external safety/liveness proofs and cryptographic audits.</span>
               </div>
               <div class="honesty-item">
-                <strong data-i18n="road.g2t">Malicious-secure dealerless MPC DKG</strong>
-                <span data-i18n="road.g2d">One process currently deals shares and coordinates signing, protecting against compromised replicas rather than a compromised gateway. Mainnet requires interactive dealerless MPC DKG with identifiable abort.</span>
+                <strong data-i18n="road.g2t">Audited Profile P2 dealerless MPC DKG</strong>
+                <span data-i18n="road.g2d">Profile P2 dealerless DKG, Shamir + edaBits offline Nonce MPC, and private rejection (opened_z_slots == 1) are implemented for the testnet. Mainnet requires independent third-party cryptographic audit and formal malicious-secure proofs with identifiable abort.</span>
               </div>
               <div class="honesty-item">
                 <strong data-i18n="road.g3t">Multi-vantage domain validation (MPIC)</strong>

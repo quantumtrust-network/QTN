@@ -1,6 +1,6 @@
 # QuantumTrust Network (QTN) · 中文协议摘要
 
-> 信任交给门限，而非单点密钥库。QuantumTrust Network（`qtn` v0.5.0）是开源（Apache-2.0）的后量子门限证书颁发机构（Threshold Post-Quantum CA）与机密密钥派生公链，锚定在可重放的 PoS-BFT 账本之上。其 ML-DSA-65（NIST FIPS 204）根密钥按 11-of-16 门限拆分（签发 CA 为 9-of-13），消除任何单点密钥库信任假设。每一次证书签发、ACME keyChange / pq_lock 单向棘轮锁定与 0 Gas 预付吊销均以 COSE_Sign1 签名交易或类型化 SystemOp 封入经 43-of-64 格密码终局确认的区块（2.0 秒槽位）。当前 v0.5.0 版本为支持持久化的单机 Devnet 原型。
+> 信任交给门限，而非单点密钥库。QuantumTrust Network（`qtn` v0.5.0）是开源（Apache-2.0）的后量子门限证书颁发机构（Threshold Post-Quantum CA）与机密密钥派生公链，锚定在可重放的 PoS-BFT 账本之上。其 ML-DSA-65（NIST FIPS 204）根密钥按 11-of-16 门限拆分（签发 CA 为 9-of-13），消除任何单点密钥库信任假设。每一次证书签发、ACME keyChange / pq_lock 单向棘轮锁定与 0 Gas 预付吊销均以 COSE_Sign1 签名交易或类型化 SystemOp 封入经 43-of-64 格密码终局确认的区块（2.0 秒槽位）。当前 v0.5.0 版本为多主机测试网就绪原型：支持持久化的单机 Devnet（`qtn-core` + `qtn-cli`）加 RFC-001 M1–M4 Commonware 多机栈（`qtn-validator`、`qtn-signer`、`qtn-gateway`）、Plonky3 STARK 电路（`qtn-zk`）与 Profile P2 无发牌方 MPC（`qtn-mpc`）。
 
 - 官方域名：`quantumtrust.network`（中文直达：`/?lang=zh`）
 - 开源仓库：`github.com/quantumtrust-network/qtn`
@@ -23,8 +23,8 @@
 
 ## Devnet v0.5.0 工程边界声明
 
-- **当前已实现**：`qtn-core` 与 `qtn-cli` 两个 Rust 二进制、39 个 HTTP 路由、可重放 V7 状态根（`STORAGE_SCHEMA_VERSION = 7`）、原子化 RFC 8949 CBOR 快照（`state.cbor`）、每副本 `fsync` WAL 墓碑、48 项工作区测试、OpenSSL 4.1+ 独立校验器及含冷重启的 16 阶段实机 ACME E2E 测试。
-- **主网前置门槛（尚未实现）**：多机 BFT 共识网络（Malachite / CometBFT + `X25519MLKEM768` mTLS）、带可识别中止的抗恶意无发牌方交互式 MPC DKG（当前为单进程可信发牌方）、多 ASN 视角 MPIC 域名校验、认证 FIPS 140-3 Level 3 HSM、WebTrust/ETSI 审计及外部密码学形式化证明。请勿将 v0.5.0 用于生产环境或托管真实资产。
+- **当前已实现**：五个 Rust 二进制（`qtn-core`、`qtn-cli`、`qtn-validator`、`qtn-signer`、`qtn-gateway`）、39 个 HTTP 路由、可重放 V7 状态根（`STORAGE_SCHEMA_VERSION = 10`）、原子化 RFC 8949 CBOR 快照（`state.cbor`）、每副本 `fsync` WAL 墓碑、159 项工作区测试、基于 Commonware Simplex 的多机 BFT 与 `X25519 + ML-KEM-768 + ML-DSA-65` 混合后量子传输、Profile P2 无发牌方 DKG / Shamir + edaBits 离线 Nonce MPC / 私有拒绝判定（`opened_z_slots == 1`）、Plonky3 `ReshareDealAir` / `ReshareAccAir` / `SignDisputeAir` / 紧致 `VetKdCiphertextAir` / `FinalityAggregateAir`、`64 L1 + 13 L2` 拜占庭混沌仿真器、OpenSSL 4.1+ 独立校验器、含冷重启的 16 阶段实机 ACME E2E、`qtn-signer --mpc-self-test` 与 `verify_lattice_security.py`。
+- **主网前置门槛（尚未实现）**：多机栈与 Profile P2 MPC 的独立第三方密码学审计及形式化安全/活性证明、多 ASN 视角 MPIC 域名校验、认证 FIPS 140-3 Level 3 HSM、WebTrust/ETSI 审计及 CCADB / 浏览器根库收录认证。Commonware 多机栈与无发牌方 Profile P2 MPC 已具备测试网条件，但均尚未取得外部审计签署。请勿将 v0.5.0 用于生产环境或托管真实资产。
 
 ## 核心双语技术文档（`github.com/quantumtrust-network/qtn`）
 
