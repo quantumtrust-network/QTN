@@ -1,4 +1,4 @@
-//! Shamir Secret Sharing over R_q = Z_q[X]/(X^256 + 1) and Pairwise-Canceling
+//! Shamir Secret Sharing over `R_q = Z_q[X]/(X^256 + 1)` and Pairwise-Canceling
 //! PRF Zero-Sum Masks (`arXiv:2601.20917` secondary technique) with domain-bound
 //! signer-set hashing, branchless modular exponentiation, and `Zeroize` on drop.
 

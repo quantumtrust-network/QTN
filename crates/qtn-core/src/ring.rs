@@ -1,4 +1,4 @@
-//! Exact FIPS 204 `ML-DSA-65` polynomial ring R_q = Z_q[X]/(X^256 + 1), NTT,
+//! Exact FIPS 204 `ML-DSA-65` polynomial ring `R_q = Z_q[X]/(X^256 + 1)`, NTT,
 //! bit-packing, high/low bit decomposition, full-rank matrix expansion, and
 //! constant-time / zeroize utility helpers.
 

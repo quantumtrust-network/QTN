@@ -1,5 +1,5 @@
 //! Postcard wire framing for `crates/qtn-mpc` Profile P2 multi-host ceremonies transmitted over
-//! Commonware's dedicated [`CH_MPC_OFFLINE`] multiplexed P2P channel (`RFC-001` §3.3 & §4.1).
+//! Commonware's dedicated `CH_MPC_OFFLINE` multiplexed P2P channel (`RFC-001` §3.3 & §4.1).
 
 use qtn_core::ring::{SIG_BYTES, W1_BYTES};
 use qtn_core::shamir::NodeId;

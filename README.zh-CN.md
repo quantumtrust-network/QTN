@@ -38,7 +38,7 @@
 仅需安装标准 Rust 编译环境（`cargo` / `rustc`）：
 
 ```bash
-# 1. 编译节点（qtn-core）与命令行工具（qtn-cli），并运行全量测试
+# 1. 运行全量发布模式测试，并编译全部 5 个工作区二进制程序
 cargo test --release --workspace --all-targets
 cargo build --release --workspace --bins
 
@@ -53,9 +53,11 @@ cargo build --release --workspace --bins
 ./target/release/qtn-cli verify account-proof --id <ACCOUNT_ID>  # 替换为上方输出的 accountId
 ```
 
-可选：运行独立 OpenSSL 4.1+ 证书链核验与 16 阶段 ACME v2 端到端实机测试（需 `pip install "cryptography>=50.0"`）：
+可选：运行 Profile P2 MPC 自检、可复现格密码/STARK 安全估算、独立 OpenSSL 4.1+ 证书链核验与 16 阶段 ACME v2 端到端实机测试（后两项需 `pip install "cryptography>=50.0"`）：
 
 ```bash
+./target/release/qtn-signer --mpc-self-test    # 3-of-5 Profile P2 无发牌方 DKG + 离线 Nonce MPC + 私有拒绝判定自检
+python3 -B scripts/verify_lattice_security.py  # 可复现 Core-SVP MLWE、PQ-vetKD 淹没余量与 Plonky3 STARK 审计脚本
 ./target/release/qtn-core                      # 导出示例后量子证书链与 MTC 产物至 certs_out/
 python3 -B scripts/verify_openssl.py           # 使用外部 OpenSSL 4.1+ 独立核验 X.509v3 与 CRL
 python3 -B scripts/e2e_acme_client.py          # 运行含冷重启恢复的 16 阶段实机 ACME v2 测试套件
@@ -63,21 +65,31 @@ python3 -B scripts/e2e_acme_client.py          # 运行含冷重启恢复的 16 
 
 ---
 
-## 仓库目录概览
+## 仓库目录与核心子库
 
 ```text
 qtn/
 ├── crates/
-│   ├── qtn-zk/         # Plonky3 Goldilocks+Poseidon2 零知识 STARK（可追责轮换与签名争议 AIR）与 ML-KEM-768 密文分发
-│   ├── qtn-core/       # PoS-BFT 账本内核、格密码门限组件与 39 路由 ACME v2 / RPC 节点
+│   ├── qtn-zk/         # Plonky3 STARK（ReshareDeal/Acc、SignDispute、VetKdCiphertext、FinalityAggregate）与 ML-KEM-768 分发
+│   ├── qtn-core/       # PoS-BFT 账本内核、格密码门限组件、紧致 ZK PQ-vetKD 与 39 路由 ACME v2 / RPC 节点
+│   ├── qtn-mpc/        # 纯 Rust arXiv:2601.20917 Profile P2 MPC（无发牌方 DKG、Shamir+edaBits 离线 Nonce 与私有拒绝判定）
 │   ├── qtn-node/       # Commonware Simplex ML-DSA-65 共识、混合后量子 P2P、QMDB/MMR、三进程隔离二进制与 64+13 混沌仿真器
-│   └── qtn-cli/        # 零外部运行时依赖 CLI（密钥、Gas、质押、ICCSA、vetKD 与离线证明校验）
+│   └── qtn-cli/        # 零外部运行时依赖 CLI（密钥、Gas、质押、ICCSA、vetKD 与离线轻客户端校验）
 ├── apps/web/           # https://quantumtrust.network 中英文零依赖静态官网
 ├── sdks/               # 多语言客户端与离线轻客户端校验 SDK 目录（规划中）
 ├── brand/              # 官方 SVG/PNG 标志、图标、OG 社交分享卡片与设计变量
-├── scripts/            # OpenSSL 4.1+ 独立证书校验器与 16 阶段实机 ACME E2E 测试脚本
-└── docs/               # 中英文白皮书、协议蓝图、多主体治理与开发者手册
+├── scripts/            # 格密码/STARK 审计脚本、OpenSSL 4.1+ 校验器、16 阶段 ACME E2E 与发布版本核验脚本
+├── .github/workflows/  # CI、crates.io Trusted Publishing 与多平台二进制发布工作流
+└── docs/               # 中英文白皮书、协议蓝图、RFC-001、多主体治理与开发者手册
 ```
+
+| 子库 | 二进制产物 | 职责与核心特性 | 说明文档 |
+| :--- | :--- | :--- | :--- |
+| **`qtn-zk`** | — | Plonky3（`0.8.0`）Goldilocks + Poseidon2 零知识 STARK 电路（`ReshareDealAir`、`ReshareAccAir`、`SignDisputeAir`、紧致 `VetKdCiphertextAir`、43-of-64 `FinalityAggregateAir`）与确定性 FIPS 203 `ML-KEM-768` 密文分发 | [README](crates/qtn-zk/README.md) |
+| **`qtn-core`** | `qtn-core` | E-RoT PoS-BFT 主权账本内核（`STORAGE_SCHEMA_VERSION = 10`）、`AccountId`、Passkey `COSE_Sign1`、纯 BME `Gas`、门限 `ML-DSA-65` CA、紧致 ZK 绑定 `PQ-vetKD`、SMT-CT/MTC 与 39 路由 HTTP 网关 | [README](crates/qtn-core/README.md) |
+| **`qtn-mpc`** | — | 纯 Rust `arXiv:2601.20917` Profile P2 零硬件信任 MPC：常数时间 SWAR `GF(2^8)` Shamir 与 RS 校验子检错、无发牌方 `mod 9` DKG、`edaBit` 离线 Nonce MPC（`mod 2γ₁` 与盲化 `HighBits`）及私有 MPC 拒绝判定（`opened_z_slots == 1`） | [README](crates/qtn-mpc/README.md) |
+| **`qtn-node`** | `qtn-validator`、`qtn-signer`、`qtn-gateway` | 多主机 Commonware `simplex` 共识（`ML-DSA-65`）、混合后量子 `X25519 + ML-KEM-768 + ML-DSA-65` P2P、`QMDB`/MMR 存储、隔离 `0600` 签名金库、零盲签本地 TBS 重构、`CH_MPC_OFFLINE` 运行时与 64+13 拜占庭混沌仿真器 | [README](crates/qtn-node/README.md) |
+| **`qtn-cli`** | `qtn-cli` | 零外部运行时依赖命令行工具，支持密钥生成、并行靓号 `AccountId` 挖矿、`COSE_Sign1` 交易、`PQ-ICCSA`、MTC、`PQ-vetKD` 与离线轻客户端证明校验 | [README](crates/qtn-cli/README.md) |
 
 ---
 

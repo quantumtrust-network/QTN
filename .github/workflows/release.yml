@@ -1,0 +1,225 @@
+name: Release
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  check-version:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Check that the tag matches the crate versions
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: scripts/check-release-version.sh
+
+  build-binary:
+    needs: check-version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux-x86_64
+            rust_target: x86_64-unknown-linux-gnu
+            exe_ext: ""
+            archive: tar.gz
+            include_node: true
+          - os: ubuntu-24.04-arm
+            target: linux-arm64
+            rust_target: aarch64-unknown-linux-gnu
+            exe_ext: ""
+            archive: tar.gz
+            include_node: true
+          - os: macos-15-intel
+            target: macos-x86_64
+            rust_target: x86_64-apple-darwin
+            exe_ext: ""
+            archive: tar.gz
+            include_node: true
+          - os: macos-latest
+            target: macos-arm64
+            rust_target: aarch64-apple-darwin
+            exe_ext: ""
+            archive: tar.gz
+            include_node: true
+          - os: windows-latest
+            target: windows-x86_64
+            rust_target: x86_64-pc-windows-msvc
+            exe_ext: ".exe"
+            archive: zip
+            include_node: false
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build all QTN binaries (Unix)
+        if: ${{ matrix.include_node }}
+        shell: bash
+        run: cargo build --release --locked --target ${{ matrix.rust_target }} --workspace --bins
+
+      - name: Build portable QTN binaries (Windows)
+        if: ${{ !matrix.include_node }}
+        shell: bash
+        run: cargo build --release --locked --target ${{ matrix.rust_target }} -p qtn-core -p qtn-cli --bins
+
+      - name: Stage binaries
+        shell: bash
+        run: |
+          stage="staging/qtn-${{ matrix.target }}"
+          bin_dir="target/${{ matrix.rust_target }}/release"
+          mkdir -p "$stage"
+          cp "${bin_dir}/qtn-core${{ matrix.exe_ext }}" "$stage/"
+          cp "${bin_dir}/qtn-cli${{ matrix.exe_ext }}" "$stage/"
+          if [ "${{ matrix.include_node }}" = "true" ]; then
+            cp "${bin_dir}/qtn-validator${{ matrix.exe_ext }}" "$stage/"
+            cp "${bin_dir}/qtn-signer${{ matrix.exe_ext }}" "$stage/"
+            cp "${bin_dir}/qtn-gateway${{ matrix.exe_ext }}" "$stage/"
+          fi
+          cp LICENSE README.md "$stage/"
+          ls -lah "$stage"
+
+      - name: Check Artifact Signing configuration
+        if: ${{ runner.os == 'Windows' }}
+        id: artifact-signing-config
+        shell: pwsh
+        env:
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          AZURE_ARTIFACT_SIGNING_ENDPOINT: ${{ vars.AZURE_ARTIFACT_SIGNING_ENDPOINT }}
+          AZURE_ARTIFACT_SIGNING_ACCOUNT_NAME: ${{ vars.AZURE_ARTIFACT_SIGNING_ACCOUNT_NAME }}
+          AZURE_ARTIFACT_SIGNING_CERTIFICATE_PROFILE_NAME: ${{ vars.AZURE_ARTIFACT_SIGNING_CERTIFICATE_PROFILE_NAME }}
+        run: |
+          $missing = @(
+            "AZURE_CLIENT_ID",
+            "AZURE_TENANT_ID",
+            "AZURE_SUBSCRIPTION_ID",
+            "AZURE_ARTIFACT_SIGNING_ENDPOINT",
+            "AZURE_ARTIFACT_SIGNING_ACCOUNT_NAME",
+            "AZURE_ARTIFACT_SIGNING_CERTIFICATE_PROFILE_NAME"
+          ) | Where-Object { [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($_)) }
+
+          if ($missing.Count -gt 0) {
+            Write-Host "Azure Artifact Signing is not fully configured; skipping Windows Authenticode signing. Missing: $($missing -join ', ')"
+            "configured=false" >> $env:GITHUB_OUTPUT
+            exit 0
+          }
+
+          "configured=true" >> $env:GITHUB_OUTPUT
+
+      - name: Azure login for Artifact Signing
+        if: ${{ runner.os == 'Windows' && steps.artifact-signing-config.outputs.configured == 'true' }}
+        uses: azure/login@v3
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Sign Windows binaries
+        if: ${{ runner.os == 'Windows' && steps.artifact-signing-config.outputs.configured == 'true' }}
+        uses: azure/artifact-signing-action@v2
+        with:
+          endpoint: ${{ vars.AZURE_ARTIFACT_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_ARTIFACT_SIGNING_ACCOUNT_NAME }}
+          certificate-profile-name: ${{ vars.AZURE_ARTIFACT_SIGNING_CERTIFICATE_PROFILE_NAME }}
+          files-folder: ${{ github.workspace }}\staging\qtn-${{ matrix.target }}
+          files-folder-filter: exe,dll
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+          description: QuantumTrust Network
+          description-url: https://github.com/quantumtrust-network/qtn
+
+      - name: Verify Windows binary signatures
+        if: ${{ runner.os == 'Windows' && steps.artifact-signing-config.outputs.configured == 'true' }}
+        shell: pwsh
+        run: |
+          $stage = Join-Path $PWD "staging\qtn-${{ matrix.target }}"
+          foreach ($file in Get-ChildItem -LiteralPath $stage -File | Where-Object { $_.Extension.ToLowerInvariant() -eq ".exe" }) {
+            $signature = Get-AuthenticodeSignature -LiteralPath $file.FullName
+            if ($signature.Status -ne "Valid") {
+              throw "Invalid Authenticode signature for $($file.FullName): $($signature.Status) $($signature.StatusMessage)"
+            }
+            Write-Host "Verified Authenticode signature for $($file.Name)"
+          }
+
+      - name: Package tar.gz archive (Unix)
+        if: ${{ matrix.archive == 'tar.gz' }}
+        shell: bash
+        run: |
+          mkdir -p release
+          tar -C staging -czf "release/qtn-${{ matrix.target }}.tar.gz" "qtn-${{ matrix.target }}"
+          ls -lah release
+
+      - name: Package zip archive (Windows)
+        if: ${{ matrix.archive == 'zip' }}
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release | Out-Null
+          Compress-Archive -Path "staging\qtn-${{ matrix.target }}" -DestinationPath "release\qtn-${{ matrix.target }}.zip" -Force
+          Get-ChildItem release
+
+      - name: Generate checksums
+        shell: bash
+        run: |
+          for file in release/*; do
+            if command -v sha256sum >/dev/null 2>&1; then
+              hash="$(sha256sum "$file" | awk '{print $1}')"
+            elif command -v shasum >/dev/null 2>&1; then
+              hash="$(shasum -a 256 "$file" | awk '{print $1}')"
+            else
+              hash="$(openssl dgst -sha256 "$file" | awk '{print $NF}')"
+            fi
+            echo "$hash  $(basename "$file")" > "${file}.sha256"
+          done
+
+          ls -lah release
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: release/*
+          if-no-files-found: error
+
+  release:
+    needs:
+      - build-binary
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: release
+
+      - name: Build combined SHA256SUMS.txt
+        run: |
+          cat release/*.sha256 | sort -k2 > release/SHA256SUMS.txt
+          cat release/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release/*

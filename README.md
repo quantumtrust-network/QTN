@@ -38,7 +38,7 @@ Today's digital trust has two structural weak points:
 Requires a standard Rust toolchain (`cargo` / `rustc`).
 
 ```bash
-# 1. Build the node (`qtn-core`) and CLI (`qtn-cli`), and run the test suite
+# 1. Run all release tests and build all 5 workspace binaries
 cargo test --release --workspace --all-targets
 cargo build --release --workspace --bins
 
@@ -53,9 +53,11 @@ cargo build --release --workspace --bins
 ./target/release/qtn-cli verify account-proof --id <ACCOUNT_ID>  # use accountId printed above
 ```
 
-Optional end-to-end ACME v2 & OpenSSL 4.1+ verification (`pip install "cryptography>=50.0"`):
+Optional Profile P2 MPC self-test, reproducible lattice/STARK security audit, and end-to-end ACME v2 & OpenSSL 4.1+ verification (`pip install "cryptography>=50.0"`):
 
 ```bash
+./target/release/qtn-signer --mpc-self-test    # Dealerless 3-of-5 Profile P2 DKG + Nonce MPC + private rejection check
+python3 -B scripts/verify_lattice_security.py  # Reproducible Core-SVP MLWE, PQ-vetKD flooding & Plonky3 STARK audit
 ./target/release/qtn-core                      # Export sample WebPKI & MTC artifacts to certs_out/
 python3 -B scripts/verify_openssl.py           # Independent OpenSSL 4.1+ X.509v3 & CRL verification
 python3 -B scripts/e2e_acme_client.py          # 16-stage live ACME v2 + cold-restart + CLI test suite
@@ -63,21 +65,31 @@ python3 -B scripts/e2e_acme_client.py          # 16-stage live ACME v2 + cold-re
 
 ---
 
-## Repository Layout
+## Repository Layout & Workspace Crates
 
 ```text
 qtn/
 ├── crates/
-│   ├── qtn-zk/         # Plonky3 Goldilocks+Poseidon2 ZK-STARKs (resharing & dispute AIRs) & ML-KEM-768 delivery
-│   ├── qtn-core/       # Core PoS-BFT ledger, lattice threshold crypto & 39-route ACME/RPC node
+│   ├── qtn-zk/         # Plonky3 STARKs (ReshareDeal/Acc, SignDispute, VetKdCiphertext, FinalityAggregate) & ML-KEM-768 delivery
+│   ├── qtn-core/       # Core PoS-BFT ledger, lattice threshold crypto, tight ZK PQ-vetKD & 39-route ACME/RPC node
+│   ├── qtn-mpc/        # Pure-Rust arXiv:2601.20917 Profile P2 MPC (dealerless DKG, Shamir+edaBits Nonce MPC, private rejection)
 │   ├── qtn-node/       # Commonware Simplex ML-DSA-65 BFT, PQ-hybrid P2P, QMDB/MMR, 3 isolated binaries & 64+13 chaos sim
-│   └── qtn-cli/        # Zero-runtime-dependency CLI for keys, Gas, staking, ICCSA, vetKD & proofs
+│   └── qtn-cli/        # Zero-runtime-dependency CLI for keys, Gas, staking, ICCSA, vetKD & offline proofs
 ├── apps/web/           # Bilingual static site for https://quantumtrust.network
 ├── sdks/               # Multi-language client & offline light-verifier SDKs (planned)
 ├── brand/              # Official SVG/PNG logos, favicons, OG social card & design tokens
-├── scripts/            # OpenSSL 4.1+ certificate verifier & 16-stage live ACME E2E test suite
-└── docs/               # Bilingual whitepaper, protocol specs, governance & developer guides
+├── scripts/            # Lattice/STARK audit, OpenSSL 4.1+ verifier, 16-stage ACME E2E & release version check
+├── .github/workflows/  # CI, crates.io Trusted Publishing & cross-platform binary release workflows
+└── docs/               # Bilingual whitepaper, protocol specs, RFC-001, governance & developer guides
 ```
+
+| Crate | Binaries | Role & Highlights | Details |
+| :--- | :--- | :--- | :--- |
+| **`qtn-zk`** | — | Plonky3 (`0.8.0`) Goldilocks + Poseidon2 STARK circuits (`ReshareDealAir`, `ReshareAccAir`, `SignDisputeAir`, tight `VetKdCiphertextAir`, 43-of-64 `FinalityAggregateAir`) and deterministic FIPS 203 `ML-KEM-768` delivery | [README](crates/qtn-zk/README.md) |
+| **`qtn-core`** | `qtn-core` | Sovereign E-RoT PoS-BFT ledger (`STORAGE_SCHEMA_VERSION = 10`), `AccountId`, Passkey `COSE_Sign1`, Pure-BME `Gas`, threshold `ML-DSA-65` CA, tight ZK-bound `PQ-vetKD`, SMT-CT/MTC & 39-route HTTP gateway | [README](crates/qtn-core/README.md) |
+| **`qtn-mpc`** | — | Pure-Rust `arXiv:2601.20917` Profile P2 zero-hardware-trust MPC: constant-time SWAR `GF(2^8)` Shamir + RS syndrome checks, dealerless `mod 9` DKG, `edaBit` offline Nonce MPC (`mod 2γ₁` + oblivious `HighBits`), and private MPC rejection evaluation (`opened_z_slots == 1`) | [README](crates/qtn-mpc/README.md) |
+| **`qtn-node`** | `qtn-validator`, `qtn-signer`, `qtn-gateway` | Multi-host Commonware `simplex` BFT (`ML-DSA-65`), PQ-hybrid `X25519 + ML-KEM-768 + ML-DSA-65` P2P, `QMDB`/MMR storage, isolated `0600` signer vault, zero-blind-signing local TBS, `CH_MPC_OFFLINE` runtime & 64+13 Byzantine chaos simulator | [README](crates/qtn-node/README.md) |
+| **`qtn-cli`** | `qtn-cli` | Standalone zero-runtime-dependency CLI for `keygen`, parallel vanity `AccountId` mining, `COSE_Sign1` transactions, `PQ-ICCSA`, MTC, `PQ-vetKD` & offline light-client verification | [README](crates/qtn-cli/README.md) |
 
 ---
 

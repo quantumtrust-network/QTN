@@ -50,8 +50,10 @@ Default node endpoint is `--url http://127.0.0.1:18880`.
 
 > Note: The built-in zero-dependency HTTP client speaks plaintext `http://`. When targeting a node behind an `https://` reverse proxy, use a local TLS tunnel or `curl`.
 
-## Documentation & License
+## Related Crates, Documentation & License
 
+- Sibling crates: [`qtn-zk`](../qtn-zk/README.md) · [`qtn-core`](../qtn-core/README.md) · [`qtn-mpc`](../qtn-mpc/README.md) · [`qtn-node`](../qtn-node/README.md)
 - [User & Developer Guide — `qtn-cli` Reference](../../docs/user-guide.md#6-qtn-cli--passkey-account-reference) ([中文](../../docs/user-guide.zh-CN.md#6-qtn-cli-命令行与-passkey-账户手册))
+- [RFC-001: Multi-Node Architecture, ZK-VSR Resharing & Profile P2 MPC](../../docs/multi-node-architecture-rfc.md) ([中文](../../docs/multi-node-architecture-rfc.zh-CN.md))
 - [HTTP / CBOR / COSE API Reference](../../docs/api-reference.md)
 - License: [Apache-2.0](../../LICENSE)

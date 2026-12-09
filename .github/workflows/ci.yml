@@ -1,0 +1,106 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -Dwarnings
+
+jobs:
+  test:
+    name: test (${{ matrix.os }}, ${{ matrix.toolchain }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            toolchain: stable
+          - os: ubuntu-latest
+            toolchain: "1.95.0"
+          - os: macos-latest
+            toolchain: stable
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.toolchain }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Run release workspace test suite
+        run: cargo test --release --workspace --all-targets
+      - name: Run workspace doc tests
+        run: cargo test --release --workspace --doc
+      - name: Build all release binaries
+        run: cargo build --release --workspace --bins
+      - name: Run Profile P2 MPC self-test
+        run: ./target/release/qtn-signer --mpc-self-test
+
+  windows-portable:
+    name: check portable crates (windows-latest)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # qtn-node depends on Unix-only commonware-runtime I/O (`FileExt` / `preadv2`);
+      # qtn-zk, qtn-core, qtn-mpc, and qtn-cli stay portable across Windows.
+      - name: Check portable crates
+        run: cargo check -p qtn-zk -p qtn-core -p qtn-mpc -p qtn-cli --all-targets
+      - name: Build Windows binaries
+        run: cargo build --release -p qtn-core -p qtn-cli --bins
+
+  e2e-and-security:
+    name: lattice audit, OpenSSL 4.1+ & 16-stage ACME E2E
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Verify Core-SVP MLWE, PQ-vetKD flooding & Plonky3 STARK security
+        run: python3 -B scripts/verify_lattice_security.py
+      - name: Install PyCA cryptography >= 50.0 (OpenSSL 4.1+ ML-DSA-65)
+        run: python3 -m pip install --upgrade "cryptography>=50.0"
+      - name: Build release binaries
+        run: cargo build --release --workspace --bins
+      - name: Verify exported X.509v3 chain & CRL with external OpenSSL 4.1+
+        run: |
+          ./target/release/qtn-core
+          python3 -B scripts/verify_openssl.py
+          rm -rf certs_out
+      - name: Run 16-stage live ACME v2, Chain RPC, cold-restart & CLI E2E
+        run: python3 -B scripts/e2e_acme_client.py
+
+  lint:
+    name: clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      # Denies all rustc warnings, clippy::correctness, and clippy::suspicious.
+      # Style/complexity/perf and `cargo fmt --all --check` can be promoted to
+      # blocking after a dedicated formatting & clippy cleanup pass.
+      - run: cargo clippy --workspace --all-targets -- -A clippy::style -A clippy::complexity -A clippy::perf -D warnings
+
+  docs:
+    name: docs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo doc --workspace --no-deps
+        env:
+          RUSTDOCFLAGS: -Dwarnings
