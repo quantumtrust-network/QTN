@@ -33,7 +33,7 @@
 git clone https://github.com/quantumtrust-network/qtn.git
 cd qtn
 
-# 1. Run all 119 cryptography, tokenomics, replay, fuzzing, DNS-01 and persistence tests
+# 1. Run all 126 cryptography, tokenomics, replay, fuzzing, DNS-01 and persistence tests
 cargo test --release --workspace --all-targets
 
 # 2. Build both binaries: the qtn-core node and the qtn-cli tool
@@ -408,7 +408,7 @@ Global flag: `--url <URL>` (default `http://127.0.0.1:18880`). On Unix, key file
 ```text
 <data-dir>/
 ├── devnet_keys.cbor      # 0600, atomic; 32-byte genesis seed (every key comes from a domain-separated sub-seed) + genesis root/ICA certificates (NEVER for production!)
-├── state.cbor            # atomic (.tmp + fsync + rename) RFC 8949 canonical CBOR full snapshot (schema_version = 7)
+├── state.cbor            # atomic (.tmp + fsync + rename) RFC 8949 canonical CBOR full snapshot (schema_version = 8)
 └── wal/
     ├── replica-1.wal     # per-replica fsync'ed append-only tombstones (B:<bundle_id> / V:<vetkd_session>)
     ├── ...

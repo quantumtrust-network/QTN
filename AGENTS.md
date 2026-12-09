@@ -2,7 +2,7 @@
 
 > This codebase is yours: what it's for and how it's built are your call, and you'll keep building on it.
 >
-> **Status**: Single-host Devnet prototype (`v0.5.0`, `STORAGE_SCHEMA_VERSION = 7`). Keep prototype caveats honest in docs and code comments — never claim production HSM custody, multi-host BFT consensus, or interactive malicious-secure MPC DKG until implemented.
+> **Status**: Single-host Devnet prototype (`v0.5.0`, `STORAGE_SCHEMA_VERSION = 8`). Keep prototype caveats honest in docs and code comments — never claim production HSM custody, multi-host BFT consensus, or interactive malicious-secure MPC DKG until implemented.
 
 ---
 
@@ -20,6 +20,7 @@ qtn/
 │   │       ├── block.rs       # FinalizedPublicBlock, V7 state root, block verification & replay checks
 │   │       ├── system_ops.rs  # Typed gateway SystemOp journal sealed into blocks
 │   │       ├── clock.rs       # Wall-clock 2 s slot heights (ChainClock) & per-slot emission
+│   │       ├── committee.rs   # L2 signer registry (ML-KEM-768 EK check), CommitteeEpochState & equivocation fraud proofs
 │   │       ├── rewards.rs     # StakingRewardLedger (35% validator / 40% L2 signer pro-rata rewards)
 │   │       ├── merkle.rs / light_client.rs # Account Merkle tree & light-client account proofs
 │   │       ├── identity.rs    # Identity URI registry (DNS / account-scoped / opaque ownership rules)
@@ -31,7 +32,7 @@ qtn/
 │   │       ├── fast_plane.rs  # 43-of-64 52-bit NTT lattice BFT finality & PQ-ICCSA
 │   │       ├── pq_vetkd.rs    # 9-of-13 ZK-bound threshold MLWE-KEM
 │   │       ├── smt_ct.rs / mtc_cqrp.rs / x509.rs / csr.rs / pki_chain.rs / time_util.rs
-│   │       ├── lib.rs         # Public module exports & integration test suite (119 workspace tests incl. per-module unit tests)
+│   │       ├── lib.rs         # Public module exports & integration test suite (126 workspace tests incl. per-module unit tests)
 │   │       └── main.rs        # Simulation exporter & `--serve` node entrypoint
 │   └── qtn-cli/               # Standalone zero-runtime-dependency CLI binary (`qtn-cli`)
 │       └── src/main.rs        # Uses only `qtn_core::*` public APIs

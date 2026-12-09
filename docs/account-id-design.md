@@ -2,7 +2,7 @@
 
 **[English](account-id-design.md) | [简体中文](account-id-design.zh-CN.md)** · [Whitepaper](whitepaper.md) · [Protocol Blueprint](blueprint.md) · [Governance & Roles](governance-and-roles.md) · [User Guide](user-guide.md) · [API Reference](api-reference.md)
 
-This document is the canonical specification for **QuantumTrust `AccountId`** (`qtn-core v0.5.0`, `STORAGE_SCHEMA_VERSION = 7`).
+This document is the canonical specification for **QuantumTrust `AccountId`** (`qtn-core v0.5.0`, `STORAGE_SCHEMA_VERSION = 8`).
 
 ---
 
@@ -327,7 +327,7 @@ sequenceDiagram
 | `QTN-ACCT-LEAF-V7\|` | Account Merkle leaf: `H(tag \|\| account_id \|\| canonical_hash)` |
 | `QTN-ACCT-NODE-V7\|` | Account Merkle inner node (`compute_accounts_root()`, light-client proofs) |
 | `QTN-ACCT-EMPTY-V7\|` | `accounts_root` of an empty account set |
-| `QTN-AUX-ROOT-V7\|` | `QuantumTrustChain::aux_root()` (delegations, votes, ownership, identity registry, reward ledger, ...) |
+| `QTN-AUX-ROOT-V7\|` | `QuantumTrustChain::aux_root()` (delegations, votes, ownership, identity registry, reward ledger, L2 signers, committee epochs, fraud proofs, ...) |
 | `QTN-PASSKEY-TX-V5\|` | `SignedPasskeyTx::signing_digest()` |
 | `QTN-COSE-TX-V5\|` | `SignedPasskeyTx` `COSE_Sign1` `external_aad` |
 | `QTN-SYSTEM-OP-V7\|` | `SystemOp::digest()` (gateway-executed system operation) |
@@ -336,6 +336,11 @@ sequenceDiagram
 | `QTN-TX-SERIAL-V7\|` | `derive_serial_16(block_entropy, tx_index)` (threshold X.509 serials) |
 | `QTN-BLOCK-STATE-ROOT-V7\|` | `FinalizedPublicBlock::compute_state_root()` |
 | `QTN-BLOCK-HEADER-V7\|` | `FinalizedPublicBlock::header_hash()` |
+| `QTN-SIG-SHARE-V1\|` | `WireSigShareBundle` replica `COSE_Sign1` `external_aad` |
+| `QTN-WIRE-SIG-SHARE-DIGEST-V1\|` | `WireSigShareBundle::canonical_digest()` (signed payload & equivocation proof) |
+| `QTN-SLOT-MASK-V1\|` | `WireSlotMaskOpening` replica `COSE_Sign1` `external_aad` |
+| `QTN-WIRE-SLOT-MASK-DIGEST-V1\|` | `WireSlotMaskOpening::canonical_digest()` (disputed-slot mask opening) |
+| `QTN-RESHARE-SELFTEST-V1\|` | `compute_reshare_selftest_digest()` (epoch activation self-test message) |
 
 ---
 

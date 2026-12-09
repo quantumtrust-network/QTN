@@ -86,6 +86,46 @@ fn mpc_extract_w1_only(
     (w1_bytes, w1_polys)
 }
 
+/// Pluggable pre-signature nonce generator decoupling threshold signing orchestration from how
+/// masking polynomials `y` and truncated public commitments `w_1 = HighBits(A * y)` are produced.
+///
+/// - `v0.5.0` default: [`IdealFunctionalityNoncePreprocessor`] (single-process trusted dealer).
+/// - M4 target: zero-hardware-trust `arXiv:2601.20917` Profile P2 offline MPC (`crates/qtn-mpc`).
+pub trait NoncePreprocessor {
+    fn generate_bundle<R: Rng>(
+        &self,
+        bundle_id: u64,
+        transcript: &PqKeyTranscript,
+        bundle_width: usize,
+        mode: NonceSamplingMode,
+        rng: &mut R,
+    ) -> (
+        PreSignatureBundlePublic,
+        BTreeMap<NodeId, ReplicaNonceBundleShare>,
+    );
+}
+
+/// Single-process ideal-functionality [`NoncePreprocessor`] wrapping
+/// [`PqPreSignatureStash::generate_bundle_with_id`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct IdealFunctionalityNoncePreprocessor;
+
+impl NoncePreprocessor for IdealFunctionalityNoncePreprocessor {
+    fn generate_bundle<R: Rng>(
+        &self,
+        bundle_id: u64,
+        transcript: &PqKeyTranscript,
+        bundle_width: usize,
+        mode: NonceSamplingMode,
+        rng: &mut R,
+    ) -> (
+        PreSignatureBundlePublic,
+        BTreeMap<NodeId, ReplicaNonceBundleShare>,
+    ) {
+        PqPreSignatureStash::generate_bundle_with_id(bundle_id, transcript, bundle_width, mode, rng)
+    }
+}
+
 /// Replicated state stash of pre-signature nonce bundles.
 pub struct PqPreSignatureStash {
     next_bundle_id: u64,

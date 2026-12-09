@@ -5,7 +5,7 @@
 **后量子门限公钥基础设施（Threshold PKI）与机密密钥派生主权公链**
 *Trust a quorum, not a key vault. — 信任交给门限，而非单点密钥库。*
 
-- **文档版本**：v1.0（对齐 `qtn v0.5.0` / `STORAGE_SCHEMA_VERSION = 7` 协议基线）
+- **文档版本**：v1.0（对齐 `qtn v0.5.0` / `STORAGE_SCHEMA_VERSION = 8` 协议基线）
 - **开源许可**：Apache-2.0（`github.com/quantumtrust-network/qtn`）
 - **官方域名与 DNS `CAA` 标识**：`quantumtrust.network`（`0 issue "quantumtrust.network"`）
 - **签发机构主题（Subject DN）**：`O=QuantumTrust Authority`（`CN=QuantumTrust Root G1` / `CN=QuantumTrust Issuing CA G1`）
@@ -198,7 +198,7 @@ QTN 严守**“账本是唯一事实来源、严禁块外静默改账”**的工
 
 - **`smt_ct_root`**：256 层稀疏默克尔证书与身份透明树根；
 - **`accounts_root`**：按 16 字节 `AccountId` 大端数值序排列的统一账户状态默克尔树根（`QTN-ACCT-LEAF-V7|`）；
-- **`aux_root`（`QTN-AUX-ROOT-V7|`）**：委托关系、验证者底价汇率选票、证书归属表、链上身份注册表、`GasRateState` / `EmissionEmaState` / `StakingRewardLedger` 规范化 CBOR 快照、累计罚没总额、吊销时间戳及已消耗 `dACME` 见证摘要；
+- **`aux_root`（`QTN-AUX-ROOT-V7|`）**：委托关系、验证者底价汇率选票、证书归属表、链上身份注册表、`GasRateState` / `EmissionEmaState` / `StakingRewardLedger` 规范化 CBOR 快照、L2 签名者注册表、`CommitteeEpochState` 重分享会话、已处理的签名欺诈证明、累计罚没总额、吊销时间戳及已消耗 `dACME` 见证摘要；
 - **`tx_merkle_root`、`pending_syscalls_root` 与 `receipts_root`**：用户 `COSE_Sign1` 签名交易（或网关费用结算单）、异步门限调用队列及完成/失败退款回执根；
 - **`system_ops_root`（`QTN-SYSTEM-OPS-ROOT-V7|`）**：精确记录全部 **11 类强类型系统操作（`SystemOp`）**——包括水龙头注资、ACME 开户、EAB 赞助商初始化、欢迎燃料销毁铸造、证书 SMT 写入与吊销、证书归属登记、身份绑定与取代、ACME `keyChange` 密钥轮换以及验证者罚没（`SlashValidator`）；
 - **`QTN-BLOCK-ACCOUNTING-V7|` 与全局守恒指标**：当块槽位排放、`30 天 EMA` 回流额、五池分账明细、保险池超额自动销毁额、全网流通总量、累计永久销毁量、未消耗 `Gas` 总存量、当前铸造汇率与保留底价，以及出块 CSPRNG `block_entropy`。
@@ -392,7 +392,7 @@ QTN 拒绝以营销日历倒推安全发布，严格按**可公开复核的安�
 
 | 演进阶段 | 核心工程范围 | 准出安全门控（Mandatory Exit Gate） |
 | :--- | :--- | :--- |
-| **Phase 0：V7 确定性单机原型**<br>*（当前已交付 — `qtn v0.5.0`）* | 开源 `qtn-core` 与 `qtn-cli`、39 路由 HTTP/CBOR/COSE 网关、统一 16B `AccountId`、门限 `ML-DSA-65`、`43-of-64` 快速格终局、实验性 `PQ-vetKD`、动态 ARI、双层 CRL、可重放 V7 状态根与纯整数 E-RoT 经济内核 | 119 项 release 工作区测试、OpenSSL 4.1+ 独立 X.509v3/CRL 核验与含冷重启的 16 阶段实机 ACME E2E 全绿通过 |
+| **Phase 0：V7 确定性单机原型**<br>*（当前已交付 — `qtn v0.5.0`）* | 开源 `qtn-core` 与 `qtn-cli`、39 路由 HTTP/CBOR/COSE 网关、统一 16B `AccountId`、门限 `ML-DSA-65`、`43-of-64` 快速格终局、实验性 `PQ-vetKD`、动态 ARI、双层 CRL、可重放 V7 状态根与纯整数 E-RoT 经济内核 | 126 项 release 工作区测试、OpenSSL 4.1+ 独立 X.509v3/CRL 核验与含冷重启的 16 阶段实机 ACME E2E 全绿通过 |
 | **Phase 1：多机激励测试网与无发牌方 MPC**<br>*（Multi-Host Incentivized Testnet）* | Malachite / CometBFT 跨机 BFT 网络 + `X25519MLKEM768` mTLS、带可识别中止的抗恶意无发牌方 MPC DKG、多 ASN 视角 MPIC 域名校验网络、持久化全历史区块归档及首轮独立密码学审计 | 跨云独立验证者与门限签名集群经混沌故障注入持续零分叉运行，全部严重/高危密码审计发现项闭环修复 |
 | **Phase 2：Track B 主权主网上线与 MP12 `PQ-vetKD`**<br>*（Track B Sovereign Mainnet）* | QTN 主网创世启动（`100M QTN` + `5M INSURANCE_POOL` 首日种子）；Track B 正式投产服务 `PQ-ICCSA` AI 智能体、`dMsg 端密` 加密工作台与多云零信任 `mTLS`；上线 MP12 陷门可重用身份密钥 `PQ-vetKD` 与多语言轻客户端 SDK | 无发牌方创世仪式公开可复核存证发布，链上双层汇率控制器、L2 节点准入与五池奖励结算稳定运行 |
 | **Phase 3：Track A HSM 硬件仪式与公共根库准入**<br>*（Public WebPKI & `CQRP` Inclusion）* | `QuantumTrust Authority` 在经认证的跨司法辖区 FIPS 140-3 Level 3 HSM 集群上执行见证仪式，上线 IETF PLANTS 稠密 MTC 编码，完成 WebTrust / ETSI 年度审计并向 Chrome `CQRP`、Mozilla 与 Apple 提交根库申请 | 取得无保留意见 WebTrust / ETSI 审计报告，正式进入主流公共浏览器抗量子信任锚列表 |

@@ -2,8 +2,8 @@
 
 **[English](multi-node-architecture-rfc.md) | [简体中文](multi-node-architecture-rfc.zh-CN.md)** · [白皮书](whitepaper.zh-CN.md) · [协议蓝图](blueprint.zh-CN.md) · [治理与权责规范](governance-and-roles.zh-CN.md) · [用户与开发者指南](user-guide.zh-CN.md) · [AccountId 规范](account-id-design.zh-CN.md) · [API 参考](api-reference.md)
 
-- **文档状态**：已确立架构目标（预实施技术规范）
-- **协议基线**：`qtn-core v0.5.0`（`STORAGE_SCHEMA_VERSION = 7` → 目标 `8`）
+- **文档状态**：实施中（**M1 已完成并落地 `main`**；M2–M4 待实施）
+- **协议基线**：`qtn-core v0.5.0`（`STORAGE_SCHEMA_VERSION = 8`）
 - **核心技术栈**：
   - **零知识证明后端**：**Plonky3**（纯 Rust 原生 Goldilocks + Poseidon2 AIR STARK；后量子、透明、无信任设置）
   - **多主机 BFT 共识、网络与存储**：**Commonware**（`commonware-consensus::simplex`、`commonware-p2p`、`commonware-runtime` 确定性仿真器、`commonware-storage` QMDB/MMR）
@@ -22,7 +22,7 @@
 
 | 密码学支柱 | 配对群（BLS12-381 $\mathbb{G}_2$） | 模格环（`ML-DSA-65`, $R_q^L$） | 根本失效原因 |
 | :--- | :--- | :--- | :--- |
-| **1. 旧份额公开绑定承诺** | $VK_i = g_2^{s_i}$ 对任意均匀 $s_i \in \mathbb{Z}_r$ **同时满足隐藏性（DL 困难）与完美绑定性（群双射）**。 | ① 裸线性映射 $A \cdot s_{1,i}$ **不隐藏**：Shamir 份额 $s_{1,i}$ 在 $\mathbb{Z}_q$ 上均匀分布（非短向量），且 $A \in R_q^{6\times 5}$ 列满秩，直接 NTT 高斯消元即可反解 $s_{1,i}$。<br>② 满秩 Pedersen $C_i = A s_{1,i} + B \cdot \text{blind}_i$（[dkg.rs](../crates/qtn-core/src/dkg.rs)）**完美隐藏但不绑定**：$B \in R_q^{6\times 6}$ 公开可逆，恶意节点可任意偏移 $s_{1,i} \mapsto s_{1,i} + \Delta$ 并以 $\text{blind}_i \mapsto \text{blind}_i - B^{-1} A \Delta \pmod q$ 补偿，使 $C_i$ 保持不变（已由 [signer.rs](../crates/qtn-core/src/signer.rs) 中的 `compensated_tampering_evades_attribution` 单测钉死）。 | 格上不存在既对任意均匀模 $q$ 份额隐藏、又无需短开启随机数的同态绑定承诺。 |
+| **1. 旧份额公开绑定承诺** | $VK_i = g_2^{s_i}$ 对任意均匀 $s_i \in \mathbb{Z}_r$ **同时满足隐藏性（DL 困难）与完美绑定性（群双射）**。 | ① 裸线性映射 $A \cdot s_{1,i}$ **不隐藏**：Shamir 份额 $s_{1,i}$ 在 $\mathbb{Z}_q$ 上均匀分布（非短向量），且 $A \in R_q^{6\times 5}$ 列满秩，直接 NTT 高斯消元即可反解 $s_{1,i}$。<br>② 满秩 Pedersen $C_i = A s_{1,i} + B \cdot \text{blind}_i$（[dkg.rs](../crates/qtn-core/src/dkg.rs)）**完美隐藏但不绑定**：$B \in R_q^{6\times 6}$ 公开可逆，恶意节点可任意偏移 $s_{1,i} \mapsto s_{1,i} + \Delta$ 并以 $\text{blind}_i \mapsto \text{blind}_i - B^{-1} A \Delta \pmod q$ 补偿，使 $C_i$ 保持不变（已由 [signer.rs](../crates/qtn-core/src/signer.rs) 中的 `compensated_tampering_detected_but_still_needs_zk_attribution` 单测钉死）。 | 格上不存在既对任意均匀模 $q$ 份额隐藏、又无需短开启随机数的同态绑定承诺。 |
 | **2. 跨 Epoch 同态线性组合** | $VK'_j = \prod_{i \in S_{\text{old}}} \big(\prod_{k=0}^{t'-1} C_{i,k}^{j^k}\big)^{\lambda_i}$ 在指数上运算，**无范数膨胀**，支持无限次轮换。 | 短随机数格承诺（BDLOP / Ajtai）依赖 MSIS 绑定性，要求开启随机数 $r$ 必须保持**短向量**（$\|r\|_\infty \le \beta_{\text{SIS}}$）。但多项式求值 $g_i(j) = \sum a_{i,k} j^k$（如 $13^8 \approx 2^{30} \gg q$）与拉格朗日加权组合 $s'_{1,j} = \sum \lambda_i g_i(j)$（$\lambda_i \in [1, q-1]$ 量级达 $2^{22}$）会立刻令范数溢出 $q$，第一轮轮换即摧毁 MSIS 绑定性。 | 同态乘法破坏格短性假设；而“整数 Shamir 消分母”需乘以 $n!$（$13! \approx 2^{33} \gg q = 2^{23}$），根本装不进 FIPS 204 固定模数 $q$。 |
 | **3. 密文分发可验证性** | 指数域分块 ElGamal + NIZK 可在链上直接证明密文解密值等于承诺值，无需投诉轮。 | 后量子 KEM（`ML-KEM`）不具备指数同态性；仅靠点对点发密文，当接收方声称收到垃圾数据时，链上无法裁决是发牌方作恶还是接收方诬告。 | 需要确定性链上争议重演机制，或电路内可验证加密。 |
 
@@ -262,7 +262,7 @@ flowchart LR
 
 | 里程碑 | 核心交付物 | 验收门控（Exit Gate） |
 | :--- | :--- | :--- |
-| **M1：不可抵赖底座与状态机骨架** | 1. 为 `ThresholdSigShareBundle` 与 `SlotMaskOpening` 强制增加 `COSE_Sign1`（`ML-DSA-65`）副本签名。<br>2. 在 [signer.rs](../crates/qtn-core/src/signer.rs) 实现 Slot-0 `HighBits` 一致率检测，精准区分正常拒绝与补偿篡改。<br>3. 抽离 `NoncePreprocessor` 与 `RejectionEvaluator` trait 边界，解除 `stash.rs` / `signer.rs` 对网关的耦合。<br>4. 在 [chain_kernel.rs](../crates/qtn-core/src/chain_kernel.rs) 落地 `RegisterL2Signer`、`CommitteeEpochState` 及超时/罚没钩子（`STORAGE_SCHEMA_VERSION = 8`）。 | 全量 release 工作区测试零警告通过；单测验证 Slot-0 检测 0% 误报及状态机流转/超时罚没完全可重放。 |
+| **M1：不可抵赖底座与状态机骨架** *（已完成）* | 1. 为 `ThresholdSigShareBundle` 与 `SlotMaskOpening` 强制增加 `COSE_Sign1`（`ML-DSA-65`）副本签名。<br>2. 在 [signer.rs](../crates/qtn-core/src/signer.rs) 实现 Slot-0 `HighBits` 一致率检测，精准区分正常拒绝与补偿篡改。<br>3. 抽离 `NoncePreprocessor` 与 `RejectionEvaluator` trait 边界，解除 `stash.rs` / `signer.rs` 对网关的耦合。<br>4. 在 [committee.rs](../crates/qtn-core/src/committee.rs) 与 [chain_kernel.rs](../crates/qtn-core/src/chain_kernel.rs) 落地 `RegisterL2Signer`、`CommitteeEpochState` 及超时/罚没钩子（`STORAGE_SCHEMA_VERSION = 8`）。 | 全量 release 工作区测试零警告通过；单测验证 Slot-0 检测 0% 误报及状态机流转/超时罚没完全可重放。 |
 | **M2：可追责轮换（`crates/qtn-zk`）** | 1. 新增基于 Plonky3（Goldilocks + Poseidon2）的 `crates/qtn-zk`。<br>2. 实现 `ReshareDealAir`、`ReshareAccAir` 及 FIPS 203 `ML-KEM.Encaps_internal` 链上争议重演。<br>3. 将 `ML-DSA-65`（$q$）与 `PQ-vetKD`（$Q_C$）双模数轮换接入 `CommitteeEpochState`。 | 对抗集成测试覆盖全部攻击面（篡改 $g_i(0)$、超次多项式、假密文、超时装死、恶意诬告、伪造 $C_j^{(e+1)}$），均 100% 精准触发 `slash_validator` 并在 $\le f+1$ 轮内收敛到通过 `fips204` 验签的新 epoch。 |
 | **M3：Commonware 多机底座与确定性仿真** | 1. 接入 `commonware-consensus::simplex`（自定义可归因 `ML-DSA-65` `Scheme`）、`commonware-p2p`（多路复用 PQ-mTLS）与 `commonware-storage`（QMDB/MMR）。<br>2. 拆分为独立 `qtn-validator`、`qtn-signer`（本地加密 Vault + 本地独立重建 TBS）与不可信 `qtn-gateway`。<br>3. 补齐在线签名按需 `SignDisputeAir` 欺诈证明管线。<br>4. 建立 `commonware-runtime` 确定性拜占庭混沌仿真基线。 | 64 L1 + 13 L2 确定性仿真在 1/3 宕机、网络分区、发牌作恶、补偿签名破坏与冷重启场景下保持零分叉与 100% 精准罚没。 |
 | **M4：Profile P2 零硬件信任 MPC 与测试网发布** | 1. 新增 `crates/qtn-mpc` 实现 `arXiv:2601.20917` Profile P2（无发牌方分布式 DKG、Shamir + edaBits 离线 `mod 2γ₁` 与 `HighBits(Ay)` 预处理及私有 MPC 拒绝判定）。<br>2. 用 Plonky3 `VetKdCiphertextAir` 替换 [pq_vetkd.rs](../crates/qtn-core/src/pq_vetkd.rs) 的松弛证明，并按需补齐 `FinalityAggregateAir` 轻客户端检查点。<br>3. 产出可复现 `lattice-estimator` 安全强度脚本。<br>4. **上线首个公开多主机激励测试网**（随后在主网上线前完成外部独立密码学审计）。 | 任意单节点与网关全程无法观测明文 $s_1$、nonce $y$ 或被拒槽位 `z_sum`；跨区域真实多主机测试网在拜占庭故障注入下持续稳定运行。 |

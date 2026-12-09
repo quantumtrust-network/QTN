@@ -25,6 +25,7 @@ use crate::chain_kernel::{
     GasRateState, PasskeyCredential, QueuedThresholdSyscall, ThresholdSyscallReceipt,
 };
 use crate::fast_plane::Q_C;
+use crate::committee::{CommitteeEpochState, L2SignerRegistration, ThresholdKeySlot};
 use crate::identity::IdentityRegistration;
 use crate::rewards::StakingRewardLedger;
 use crate::system_ops::SystemOp;
@@ -1333,6 +1334,18 @@ pub struct ChainLedgerSnapshotRepr {
     #[cbor(key = 28)]
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub used_dacme_attestations: BTreeMap<ByteArray<32>, u64>,
+    /// On-chain registered L2 threshold signers (`AccountId -> L2SignerRegistration`).
+    #[cbor(key = 29)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub l2_signers: BTreeMap<AccountId, L2SignerRegistration>,
+    /// On-chain threshold committee epoch & resharing state per key slot.
+    #[cbor(key = 30)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub committee_epochs: BTreeMap<ThresholdKeySlot, CommitteeEpochState>,
+    /// Replay-protection set of already-slashed `(key_slot, bundle_id, slot_idx, culprit)` tuples.
+    #[cbor(key = 31)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub processed_fraud_proofs: Vec<(ThresholdKeySlot, u64, u32, AccountId)>,
 }
 
 impl StableCodec for ChainLedgerSnapshot {
@@ -1384,6 +1397,9 @@ impl StableCodec for ChainLedgerSnapshot {
             staking_rewards: self.staking_rewards.clone(),
             pending_system_ops: self.pending_system_ops.clone(),
             used_dacme_attestations: self.used_dacme_attestations.iter().cloned().collect(),
+            l2_signers: self.l2_signers.iter().cloned().collect(),
+            committee_epochs: self.committee_epochs.iter().cloned().collect(),
+            processed_fraud_proofs: self.processed_fraud_proofs.clone(),
         })
     }
 
@@ -1433,6 +1449,9 @@ impl StableCodec for ChainLedgerSnapshot {
             staking_rewards: repr.staking_rewards,
             pending_system_ops: repr.pending_system_ops,
             used_dacme_attestations: repr.used_dacme_attestations.into_iter().collect(),
+            l2_signers: repr.l2_signers.into_iter().collect(),
+            committee_epochs: repr.committee_epochs.into_iter().collect(),
+            processed_fraud_proofs: repr.processed_fraud_proofs,
         })
     }
 }

@@ -52,9 +52,19 @@ pub use crate::account_id::{
     validate_canonical_public_key_bytes, verify_user_account_derivation, AccountId,
     AccountIdDeriver, AccountIdError,
 };
+use crate::clock::{emission_slots, unix_now_ms, ChainClock};
+use crate::committee::{
+    compute_reshare_selftest_digest, compute_slash_amount_uqtn, validate_committee_membership,
+    validate_endpoint_hint, validate_ml_kem_768_ek, verify_signing_fraud_evidence,
+    CommitteeEpochPhase, CommitteeEpochState, L2SignerRegistration, M1SkeletonProofVerifier,
+    ReshareComplaintRecord, ReshareDealingRecord, ReshareProofVerifier, ReshareSession,
+    ThresholdKeySlot, RESHARE_ACCUMULATE_WINDOW_BLOCKS, RESHARE_COMPLAINT_RESPONSE_BLOCKS,
+    RESHARE_COMPLAINT_WINDOW_BLOCKS, RESHARE_DEALING_WINDOW_BLOCKS,
+    RESHARE_SELFTEST_WINDOW_BLOCKS, SLASH_BPS_COMPLAINT_FAULT, SLASH_BPS_RESHARE_TIMEOUT,
+    SLASH_BPS_SIGNING_FRAUD,
+};
 use crate::dkg::PqKeyTranscript;
 use crate::fast_plane::{ConsensusPublicKey, ConsensusPurpose, ConsensusSession, FastConsensusPlane};
-use crate::clock::{emission_slots, unix_now_ms, ChainClock};
 use crate::identity::{authorize_identity_claim, IdentityRegistration, IdentityRegistry};
 use crate::merkle::{merkle_proof, MerkleProof};
 use crate::rewards::{StakingRewardBalance, StakingRewardLedger};
@@ -79,11 +89,16 @@ use crate::pq_vetkd::{
 };
 use crate::ring::{os_seeded_rng, PK_BYTES, SIG_BYTES};
 use crate::shamir::{validate_signer_set, NodeId};
-use crate::signer::{aggregate_bundle_and_finalize, ThresholdSignError};
+use crate::signer::{
+    IdealFunctionalityRejectionEvaluator, RejectionEvaluator, ThresholdSignError,
+};
 use crate::smt_ct::{
     cert_smt_key, CertLifecycleStatus, CtCertRecord, Hash256, SmtTreeSnapshot, SparseMerklePkiTree,
 };
-use crate::stash::{NonceSamplingMode, PqPreSignatureStash, PreSignatureBundlePublic};
+use crate::stash::{
+    IdealFunctionalityNoncePreprocessor, NoncePreprocessor, NonceSamplingMode,
+    PreSignatureBundlePublic,
+};
 use crate::time_util::{
     format_x509_time_from_unix, leaf_validity_window_at, parse_x509_time,
     DEFAULT_LEAF_VALIDITY_DAYS, SHORTLIVED_LEAF_VALIDITY_DAYS,
@@ -1001,6 +1016,110 @@ pub enum SystemPrimitivePayload {
         #[serde(default)]
         shortlived: bool,
     },
+    /// Registers or updates an L2 threshold signer account with its persistent `ML-DSA-65`
+    /// identity key and canonical FIPS 203 `ML-KEM-768` encapsulation key (`1,184 B`).
+    /// Requires `locked_bond_uqtn >= MIN_L2_SIGNER_BOND_UQTN` and enables the 28-day cooldown.
+    RegisterL2Signer {
+        #[cbor(key = 36)]
+        auth_pk: ByteArray<PK_BYTES>,
+        #[cbor(key = 37)]
+        kem_ek: ByteBuf,
+        #[cbor(key = 38)]
+        endpoint_hint: String,
+    },
+    /// Proposes a committee rotation (`t-of-n -> t'-of-n'`) for `key_slot` (`Root`, `Ica`, `VetKd`),
+    /// entering Phase 1 (`Dealing`). Caller must be an active member of the current committee.
+    ProposeCommitteeRotation {
+        #[cbor(key = 39)]
+        key_slot: ThresholdKeySlot,
+        #[cbor(key = 40)]
+        target_members: BTreeMap<NodeId, AccountId>,
+        #[cbor(key = 41)]
+        new_threshold: usize,
+    },
+    /// Phase 1 resharing dealing submitted by an outgoing committee member `dealer_id`.
+    SubmitReshareDealing {
+        #[cbor(key = 39)]
+        key_slot: ThresholdKeySlot,
+        #[cbor(key = 42)]
+        target_epoch: u64,
+        #[cbor(key = 43)]
+        dealer_id: NodeId,
+        #[cbor(key = 44)]
+        subshare_commitments: BTreeMap<NodeId, ByteArray<32>>,
+        #[cbor(key = 45)]
+        ciphertext_digests: BTreeMap<NodeId, ByteArray<32>>,
+        #[cbor(key = 46)]
+        deal_proof: ByteBuf,
+    },
+    /// Phase 2 resharing complaint filed by an incoming member `receiver_id` against `dealer_id`.
+    FileReshareComplaint {
+        #[cbor(key = 39)]
+        key_slot: ThresholdKeySlot,
+        #[cbor(key = 42)]
+        target_epoch: u64,
+        #[cbor(key = 43)]
+        dealer_id: NodeId,
+        #[cbor(key = 47)]
+        receiver_id: NodeId,
+    },
+    /// Phase 2 dealer response revealing `kem_seed_m` and `ciphertext_bytes` for deterministic
+    /// on-chain dispute replay (slashes either the dealer or the complainant and aborts the round).
+    RespondReshareComplaint {
+        #[cbor(key = 39)]
+        key_slot: ThresholdKeySlot,
+        #[cbor(key = 42)]
+        target_epoch: u64,
+        #[cbor(key = 47)]
+        receiver_id: NodeId,
+        #[cbor(key = 48)]
+        kem_seed_m: ByteArray<32>,
+        #[cbor(key = 49)]
+        ciphertext_bytes: ByteBuf,
+    },
+    /// Permissionless deterministic phase transition / deadline timeout enforcer for `key_slot`
+    /// (closes an uncontested `ComplaintWindow` into `Accumulating`, or slashes timed-out parties).
+    AdvanceResharePhase {
+        #[cbor(key = 39)]
+        key_slot: ThresholdKeySlot,
+    },
+    /// Phase 3 incoming member commitment `C_j^(e+1)` + accumulation proof.
+    CommitResharedEpoch {
+        #[cbor(key = 39)]
+        key_slot: ThresholdKeySlot,
+        #[cbor(key = 42)]
+        target_epoch: u64,
+        #[cbor(key = 47)]
+        receiver_id: NodeId,
+        #[cbor(key = 50)]
+        new_share_commitment: ByteArray<32>,
+        #[cbor(key = 51)]
+        acc_proof: ByteBuf,
+    },
+    /// Phase 4 activation gate: verifies the new committee's `ML-DSA-65` self-test signature
+    /// against the preserved public key and atomically promotes `target_epoch` to `Active`.
+    ActivateResharedEpoch {
+        #[cbor(key = 39)]
+        key_slot: ThresholdKeySlot,
+        #[cbor(key = 42)]
+        target_epoch: u64,
+        #[cbor(key = 52)]
+        test_msg_sig: ByteBuf,
+    },
+    /// Submits non-repudiable threshold signing fraud evidence (e.g. `COSE_Sign1` bundle
+    /// equivocation) to slash 50% of `culprit_account`'s bond and eject it from committee eligibility.
+    SubmitSigningFraudProof {
+        #[cbor(key = 39)]
+        key_slot: ThresholdKeySlot,
+        #[cbor(key = 53)]
+        bundle_id: u64,
+        #[cbor(key = 54)]
+        slot_idx: u32,
+        #[cbor(key = 55)]
+        culprit_account: AccountId,
+        #[cbor(key = 56)]
+        evidence: ByteBuf,
+    },
 }
 
 pub(crate) fn hash_str(h: &mut Sha3_256, s: &str) {
@@ -1237,6 +1356,122 @@ impl SignedPasskeyTx {
                     hash_bytes(&mut h, &att.signature);
                 }
                 sha3::Digest::update(&mut h, [u8::from(*shortlived)]);
+            }
+            SystemPrimitivePayload::RegisterL2Signer {
+                auth_pk,
+                kem_ek,
+                endpoint_hint,
+            } => {
+                sha3::Digest::update(&mut h, [0x15]);
+                sha3::Digest::update(&mut h, &**auth_pk);
+                hash_bytes(&mut h, kem_ek);
+                hash_str(&mut h, endpoint_hint);
+            }
+            SystemPrimitivePayload::ProposeCommitteeRotation {
+                key_slot,
+                target_members,
+                new_threshold,
+            } => {
+                sha3::Digest::update(&mut h, [0x16]);
+                sha3::Digest::update(&mut h, [key_slot.tag_byte()]);
+                sha3::Digest::update(&mut h, (*new_threshold as u64).to_be_bytes());
+                sha3::Digest::update(&mut h, (target_members.len() as u32).to_be_bytes());
+                for (id, acct) in target_members {
+                    sha3::Digest::update(&mut h, id.to_be_bytes());
+                    sha3::Digest::update(&mut h, acct.as_bytes());
+                }
+            }
+            SystemPrimitivePayload::SubmitReshareDealing {
+                key_slot,
+                target_epoch,
+                dealer_id,
+                subshare_commitments,
+                ciphertext_digests,
+                deal_proof,
+            } => {
+                sha3::Digest::update(&mut h, [0x17]);
+                sha3::Digest::update(&mut h, [key_slot.tag_byte()]);
+                sha3::Digest::update(&mut h, target_epoch.to_be_bytes());
+                sha3::Digest::update(&mut h, dealer_id.to_be_bytes());
+                sha3::Digest::update(&mut h, (subshare_commitments.len() as u32).to_be_bytes());
+                for (id, d) in subshare_commitments {
+                    sha3::Digest::update(&mut h, id.to_be_bytes());
+                    sha3::Digest::update(&mut h, &**d);
+                }
+                sha3::Digest::update(&mut h, (ciphertext_digests.len() as u32).to_be_bytes());
+                for (id, d) in ciphertext_digests {
+                    sha3::Digest::update(&mut h, id.to_be_bytes());
+                    sha3::Digest::update(&mut h, &**d);
+                }
+                hash_bytes(&mut h, deal_proof);
+            }
+            SystemPrimitivePayload::FileReshareComplaint {
+                key_slot,
+                target_epoch,
+                dealer_id,
+                receiver_id,
+            } => {
+                sha3::Digest::update(&mut h, [0x18]);
+                sha3::Digest::update(&mut h, [key_slot.tag_byte()]);
+                sha3::Digest::update(&mut h, target_epoch.to_be_bytes());
+                sha3::Digest::update(&mut h, dealer_id.to_be_bytes());
+                sha3::Digest::update(&mut h, receiver_id.to_be_bytes());
+            }
+            SystemPrimitivePayload::RespondReshareComplaint {
+                key_slot,
+                target_epoch,
+                receiver_id,
+                kem_seed_m,
+                ciphertext_bytes,
+            } => {
+                sha3::Digest::update(&mut h, [0x19]);
+                sha3::Digest::update(&mut h, [key_slot.tag_byte()]);
+                sha3::Digest::update(&mut h, target_epoch.to_be_bytes());
+                sha3::Digest::update(&mut h, receiver_id.to_be_bytes());
+                sha3::Digest::update(&mut h, &**kem_seed_m);
+                hash_bytes(&mut h, ciphertext_bytes);
+            }
+            SystemPrimitivePayload::AdvanceResharePhase { key_slot } => {
+                sha3::Digest::update(&mut h, [0x1A]);
+                sha3::Digest::update(&mut h, [key_slot.tag_byte()]);
+            }
+            SystemPrimitivePayload::CommitResharedEpoch {
+                key_slot,
+                target_epoch,
+                receiver_id,
+                new_share_commitment,
+                acc_proof,
+            } => {
+                sha3::Digest::update(&mut h, [0x1B]);
+                sha3::Digest::update(&mut h, [key_slot.tag_byte()]);
+                sha3::Digest::update(&mut h, target_epoch.to_be_bytes());
+                sha3::Digest::update(&mut h, receiver_id.to_be_bytes());
+                sha3::Digest::update(&mut h, &**new_share_commitment);
+                hash_bytes(&mut h, acc_proof);
+            }
+            SystemPrimitivePayload::ActivateResharedEpoch {
+                key_slot,
+                target_epoch,
+                test_msg_sig,
+            } => {
+                sha3::Digest::update(&mut h, [0x1C]);
+                sha3::Digest::update(&mut h, [key_slot.tag_byte()]);
+                sha3::Digest::update(&mut h, target_epoch.to_be_bytes());
+                hash_bytes(&mut h, test_msg_sig);
+            }
+            SystemPrimitivePayload::SubmitSigningFraudProof {
+                key_slot,
+                bundle_id,
+                slot_idx,
+                culprit_account,
+                evidence,
+            } => {
+                sha3::Digest::update(&mut h, [0x1D]);
+                sha3::Digest::update(&mut h, [key_slot.tag_byte()]);
+                sha3::Digest::update(&mut h, bundle_id.to_be_bytes());
+                sha3::Digest::update(&mut h, slot_idx.to_be_bytes());
+                sha3::Digest::update(&mut h, culprit_account.as_bytes());
+                hash_bytes(&mut h, evidence);
             }
         }
         sha3::Digest::finalize(h).into()
@@ -1823,7 +2058,7 @@ pub struct GatewayFeeReceipt {
     pub block_height: u64,
 }
 
-/// Canonical CBOR-serializable snapshot of `QuantumTrustChain` ledger state (`schema_version = 7`).
+/// Canonical CBOR-serializable snapshot of `QuantumTrustChain` ledger state (`schema_version = 8`).
 #[derive(Clone, Debug, Cbor)]
 pub struct ChainLedgerSnapshot {
     #[cbor(key = 1)]
@@ -1898,6 +2133,18 @@ pub struct ChainLedgerSnapshot {
     #[cbor(key = 28)]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub used_dacme_attestations: Vec<(ByteArray<32>, u64)>,
+    /// On-chain L2 threshold signer registrations (`AccountId -> L2SignerRegistration`).
+    #[cbor(key = 29)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub l2_signers: Vec<(AccountId, L2SignerRegistration)>,
+    /// On-chain threshold committee epoch & resharing states per key slot.
+    #[cbor(key = 30)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub committee_epochs: Vec<(ThresholdKeySlot, CommitteeEpochState)>,
+    /// Replay-protection set of already-processed signing fraud proofs.
+    #[cbor(key = 31)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub processed_fraud_proofs: Vec<(ThresholdKeySlot, u64, u32, AccountId)>,
 }
 
 /// Revokes (`superseded(4)`) the record `identity_uri` currently points at, if it is a still
@@ -2211,6 +2458,12 @@ pub struct QuantumTrustChain {
     /// Single-use replay-protection set of consumed on-chain `dACME` attestation digests
     /// (`digest -> expires_at_height`, pruned automatically once `expires_at_height < height`).
     pub used_dacme_attestations: BTreeMap<Hash256, u64>,
+    /// On-chain registered L2 threshold signers (persistent `ML-DSA-65` auth PK + FIPS 203 `ML-KEM-768` EK).
+    pub l2_signers: BTreeMap<AccountId, L2SignerRegistration>,
+    /// On-chain threshold committee epoch & resharing state machines per managed key slot.
+    pub committee_epochs: BTreeMap<ThresholdKeySlot, CommitteeEpochState>,
+    /// Replay-protection set of already-slashed `(key_slot, bundle_id, slot_idx, culprit)` proofs.
+    pub processed_fraud_proofs: BTreeSet<(ThresholdKeySlot, u64, u32, AccountId)>,
     pub smt_ct: SparseMerklePkiTree,
     pub fast_consensus: FastConsensusPlane,
     /// `dACME` attestor ML-DSA-65 identity keys. Attestors corroborate domain control under their
@@ -2328,6 +2581,9 @@ impl QuantumTrustChain {
             cert_owners: BTreeMap::new(),
             identity_registry: BTreeMap::new(),
             used_dacme_attestations: BTreeMap::new(),
+            l2_signers: BTreeMap::new(),
+            committee_epochs: BTreeMap::new(),
+            processed_fraud_proofs: BTreeSet::new(),
             smt_ct,
             fast_consensus,
             dacme_attestor_pks,
@@ -2509,6 +2765,57 @@ impl QuantumTrustChain {
     /// E-RoT emission settlement for one block: base emission and EMA burn recycling for every
     /// elapsed slot (`emission_slots`), the 35/40/15/7/3 split, the 5% insurance cap auto-burn,
     /// and the pro-rata distribution of the validator and signer pools to stakers.
+    /// Bootstraps the initial genesis `CommitteeEpochState` for a key slot (used before the first
+    /// rotation; validates membership contiguity, active L2 registrations, and matching commitments).
+    pub fn bootstrap_committee_epoch(&mut self, state: CommitteeEpochState) -> Result<(), String> {
+        if self.committee_epochs.contains_key(&state.key_slot) {
+            return Err(format!(
+                "committee slot {:?} is already initialized",
+                state.key_slot
+            ));
+        }
+        if state.epoch == 0 {
+            return Err("initial committee epoch must be >= 1".into());
+        }
+        if state.pending_reshare.is_some() {
+            return Err("bootstrap committee epoch must not start with a pending reshare".into());
+        }
+        validate_committee_membership(&state.members, state.threshold)?;
+        if state.share_commitments.len() != state.members.len() {
+            return Err("share_commitments length must equal committee member count".into());
+        }
+        for (node_id, acct) in &state.members {
+            if !state.share_commitments.contains_key(node_id) {
+                return Err(format!("missing share commitment for NodeId {}", node_id));
+            }
+            let reg = self
+                .l2_signers
+                .get(acct)
+                .ok_or_else(|| format!("committee member {} is not a registered L2 signer", acct))?;
+            if !reg.active {
+                return Err(format!("committee member {} is not an active L2 signer", acct));
+            }
+        }
+        match state.key_slot {
+            ThresholdKeySlot::Root | ThresholdKeySlot::Ica => {
+                let pk_arr: [u8; PK_BYTES] = state
+                    .public_key_bytes
+                    .as_ref()
+                    .try_into()
+                    .map_err(|_| "Root/Ica committee slot requires a 1,952 B ML-DSA-65 public key")?;
+                ml_dsa_65::PublicKey::try_from_bytes(pk_arr)
+                    .map_err(|_| "malformed ML-DSA-65 public key for committee slot")?;
+            }
+            ThresholdKeySlot::VetKd => {
+                if state.public_key_bytes.is_empty() {
+                    return Err("VetKd committee slot requires non-empty public key bytes".into());
+                }
+            }
+        }
+        self.committee_epochs.insert(state.key_slot, state);
+        Ok(())
+    }
+
     fn settle_five_pools_on(
         &self,
         staged_accounts: &mut BTreeMap<AccountId, PasskeyAccountState>,
@@ -2517,6 +2824,7 @@ impl QuantumTrustChain {
         new_height: u64,
         emission_slots: u64,
         gas_mint_burned_uqtn: u64,
+        tx_slash_burned_uqtn: u64,
     ) -> Result<PoolSettlement, String> {
         staged_ema.advance_to_height(new_height);
         let first_paid_height = new_height.saturating_sub(emission_slots.saturating_sub(1));
@@ -2556,6 +2864,7 @@ impl QuantumTrustChain {
             .total_liquid_and_locked_supply_uqtn
             .checked_add(gross_emission)
             .and_then(|s| s.checked_sub(gas_mint_burned_uqtn))
+            .and_then(|s| s.checked_sub(tx_slash_burned_uqtn))
             .ok_or("supply conservation error")?;
         let insurance_cap =
             ((pre_overflow_supply as u128 * INSURANCE_POOL_CAP_BPS as u128) / 10_000u128) as u64;
@@ -2614,6 +2923,7 @@ impl QuantumTrustChain {
         let new_cum_burned = self
             .cumulative_burned_uqtn
             .checked_add(total_block_burned_uqtn)
+            .and_then(|c| c.checked_add(tx_slash_burned_uqtn))
             .ok_or("cumulative burn overflow")?;
         // Distribute using pre-block stake weights (`&self.accounts`) so same-block `BondStake`
         // cannot snipe elapsed idle-slot emissions and same-block unbonders keep accrued share.
@@ -2847,17 +3157,24 @@ impl QuantumTrustChain {
     /// bundle's `y` and briefly holds all replicas' nonce shares, which together with any
     /// published signature reveal the ICA signing key (see
     /// [`PqPreSignatureStash::generate_bundle_with_id`]).
-    /// Generates and provisions one fresh pre-signature bundle in parallel to reachable replicas,
-    /// skipping `call_unreachable` and deferring TTL-suspected replicas unless needed to reach
-    /// `threshold`. Any transport-failed replica is added to `call_unreachable`.
+    /// Generates and provisions one fresh pre-signature bundle using the pluggable
+    /// [`NoncePreprocessor`] boundary (defaults to [`IdealFunctionalityNoncePreprocessor`]).
     fn provision_one_presig_bundle(
         &mut self,
+        call_unreachable: &mut BTreeSet<NodeId>,
+    ) -> Result<(), String> {
+        self.provision_one_presig_bundle_with(&IdealFunctionalityNoncePreprocessor, call_unreachable)
+    }
+
+    pub fn provision_one_presig_bundle_with<P: NoncePreprocessor>(
+        &mut self,
+        preprocessor: &P,
         call_unreachable: &mut BTreeSet<NodeId>,
     ) -> Result<(), String> {
         let min_dealers = (self.ica_transcript.num_parties - self.ica_transcript.threshold) + 1;
         let bid = self.next_bundle_id;
         self.next_bundle_id = self.next_bundle_id.checked_add(1).ok_or("bundle_id overflow")?;
-        let (pub_b, mut shares) = PqPreSignatureStash::generate_bundle_with_id(
+        let (pub_b, mut shares) = preprocessor.generate_bundle(
             bid,
             &self.ica_transcript,
             18,
@@ -3139,6 +3456,21 @@ impl QuantumTrustChain {
         for (digest, exp) in &self.used_dacme_attestations {
             sha3::Digest::update(&mut h, digest);
             sha3::Digest::update(&mut h, exp.to_be_bytes());
+        }
+        hash_bytes(
+            &mut h,
+            &cbor2::to_canonical_vec(&self.l2_signers).expect("l2_signers CBOR"),
+        );
+        hash_bytes(
+            &mut h,
+            &cbor2::to_canonical_vec(&self.committee_epochs).expect("committee_epochs CBOR"),
+        );
+        sha3::Digest::update(&mut h, (self.processed_fraud_proofs.len() as u64).to_be_bytes());
+        for (slot, bid, sidx, acct) in &self.processed_fraud_proofs {
+            sha3::Digest::update(&mut h, [slot.tag_byte()]);
+            sha3::Digest::update(&mut h, bid.to_be_bytes());
+            sha3::Digest::update(&mut h, sidx.to_be_bytes());
+            sha3::Digest::update(&mut h, acct.as_bytes());
         }
         sha3::Digest::finalize(h).into()
     }
@@ -3515,7 +3847,8 @@ impl QuantumTrustChain {
                 }
                 Err(ReplicaRoundError::Rejected(e)) => return Err(e),
             };
-            match aggregate_bundle_and_finalize(
+            let evaluator = IdealFunctionalityRejectionEvaluator;
+            match evaluator.evaluate_bundle(
                 &self.ica_transcript,
                 &pub_b,
                 &signer_set,
@@ -3533,7 +3866,7 @@ impl QuantumTrustChain {
                         disputed_slot,
                         &signer_set,
                     );
-                    let audited = aggregate_bundle_and_finalize(
+                    let audited = evaluator.evaluate_bundle(
                         &self.ica_transcript,
                         &pub_b,
                         &signer_set,
@@ -3544,6 +3877,16 @@ impl QuantumTrustChain {
                         b"",
                     );
                     return Err(format!("BYZANTINE_THRESHOLD_SHARE: {:?}", audited));
+                }
+                Err(ThresholdSignError::CompensatedTamperingDetected {
+                    disputed_slot,
+                    matching_high_bits,
+                    total_high_bits,
+                }) => {
+                    return Err(format!(
+                        "BYZANTINE_COMPENSATED_TAMPERING: bundle {} slot {} matched only {}/{} HighBits",
+                        pub_b.bundle_id, disputed_slot, matching_high_bits, total_high_bits
+                    ));
                 }
                 Err(e) => return Err(format!("threshold signing error: {:?}", e)),
             }
@@ -3781,6 +4124,7 @@ impl QuantumTrustChain {
             new_height,
             emission_slots,
             gas_mint_burned_uqtn,
+            0,
         )?;
         let new_cum_gas_minted = self
             .cumulative_gas_minted
@@ -3893,6 +4237,17 @@ impl QuantumTrustChain {
                 .iter()
                 .map(|(d, exp)| (ByteArray::new(*d), *exp))
                 .collect(),
+            l2_signers: self
+                .l2_signers
+                .iter()
+                .map(|(a, r)| (*a, r.clone()))
+                .collect(),
+            committee_epochs: self
+                .committee_epochs
+                .iter()
+                .map(|(s, c)| (*s, c.clone()))
+                .collect(),
+            processed_fraud_proofs: self.processed_fraud_proofs.iter().copied().collect(),
         }
     }
 
@@ -3994,6 +4349,24 @@ impl QuantumTrustChain {
                 ));
             }
         }
+        for (acct, reg) in &snap.l2_signers {
+            if *acct != reg.account || acct.is_system_reserved() {
+                return Err("corrupt snapshot: invalid L2SignerRegistration account".into());
+            }
+            ml_dsa_65::PublicKey::try_from_bytes(*reg.auth_pk)
+                .map_err(|_| "corrupt snapshot: invalid L2 signer ML-DSA-65 auth_pk")?;
+            validate_ml_kem_768_ek(&reg.kem_ek)
+                .map_err(|e| format!("corrupt snapshot: {}", e))?;
+            validate_endpoint_hint(&reg.endpoint_hint)
+                .map_err(|e| format!("corrupt snapshot: {}", e))?;
+        }
+        for (slot, state) in &snap.committee_epochs {
+            if *slot != state.key_slot || state.epoch == 0 {
+                return Err("corrupt snapshot: invalid CommitteeEpochState slot/epoch".into());
+            }
+            validate_committee_membership(&state.members, state.threshold)
+                .map_err(|e| format!("corrupt snapshot: {}", e))?;
+        }
         self.chain_id = snap.chain_id;
         self.height = snap.height;
         self.total_liquid_and_locked_supply_uqtn = snap.total_liquid_and_locked_supply_uqtn;
@@ -4027,6 +4400,9 @@ impl QuantumTrustChain {
             .into_iter()
             .map(|(d, exp)| (d.into_array(), exp))
             .collect();
+        self.l2_signers = snap.l2_signers.into_iter().collect();
+        self.committee_epochs = snap.committee_epochs.into_iter().collect();
+        self.processed_fraud_proofs = snap.processed_fraud_proofs.into_iter().collect();
         self.clock = ChainClock::from_genesis_ms(snap.clock_genesis_unix_ms);
         self.last_block_timestamp_ms = snap.last_block_timestamp_ms;
         self.staking_rewards = snap.staking_rewards;
@@ -4253,6 +4629,9 @@ impl QuantumTrustChain {
         let mut staged_identities = self.identity_registry.clone();
         let mut staged_used_dacme = self.used_dacme_attestations.clone();
         staged_used_dacme.retain(|_, exp| *exp >= new_height);
+        let mut staged_l2_signers = self.l2_signers.clone();
+        let mut staged_committee_epochs = self.committee_epochs.clone();
+        let mut staged_processed_fraud_proofs = self.processed_fraud_proofs.clone();
         let mut staged_next_call_id = self.next_call_id;
         let mut staged_rewards = self.staking_rewards.clone();
         // Block time: stamped into revocation dates (never taken from transaction payloads).
@@ -4280,6 +4659,9 @@ impl QuantumTrustChain {
         let mut block_gas_minted = 0u64;
         let mut block_gas_consumed = 0u64;
         let mut block_gas_mint_burned_uqtn = 0u64;
+        let mut block_slashed_uqtn = 0u64;
+        let mut block_slash_burned_uqtn = 0u64;
+        let verifier = M1SkeletonProofVerifier;
 
         for (tx_index, tx) in candidate_txs.into_iter().enumerate() {
             Self::verify_passkey_auth_on(&self.chain_id, &staged_accounts, &tx)?;
@@ -4299,7 +4681,16 @@ impl QuantumTrustChain {
                 | SystemPrimitivePayload::UndelegateStake { .. }
                 | SystemPrimitivePayload::InitiateUnbond { .. }
                 | SystemPrimitivePayload::ClaimUnbonded
-                | SystemPrimitivePayload::ClaimStakingRewards => GAS_COST_LIGHT_STATE,
+                | SystemPrimitivePayload::ClaimStakingRewards
+                | SystemPrimitivePayload::RegisterL2Signer { .. }
+                | SystemPrimitivePayload::ProposeCommitteeRotation { .. }
+                | SystemPrimitivePayload::SubmitReshareDealing { .. }
+                | SystemPrimitivePayload::FileReshareComplaint { .. }
+                | SystemPrimitivePayload::RespondReshareComplaint { .. }
+                | SystemPrimitivePayload::AdvanceResharePhase { .. }
+                | SystemPrimitivePayload::CommitResharedEpoch { .. }
+                | SystemPrimitivePayload::ActivateResharedEpoch { .. }
+                | SystemPrimitivePayload::SubmitSigningFraudProof { .. } => GAS_COST_LIGHT_STATE,
                 SystemPrimitivePayload::RegisterMtcCert { shortlived, .. } => {
                     if *shortlived {
                         GAS_COST_MTC_SHORTLIVED
@@ -4705,6 +5096,367 @@ impl QuantumTrustChain {
                     for (d, exp) in consumed_for_tx {
                         staged_used_dacme.insert(d, exp);
                     }
+                }
+                SystemPrimitivePayload::RegisterL2Signer {
+                    auth_pk,
+                    kem_ek,
+                    endpoint_hint,
+                } => {
+                    let acct = &staged_accounts[&tx.sender];
+                    if acct.locked_bond_uqtn < MIN_L2_SIGNER_BOND_UQTN {
+                        return Err(format!(
+                            "L2_SIGNER_BOND_REQUIRED: need >= {} uQTN locked_bond_uqtn, have {}",
+                            MIN_L2_SIGNER_BOND_UQTN, acct.locked_bond_uqtn
+                        ));
+                    }
+                    if let Some(existing) = staged_l2_signers.get(&tx.sender) {
+                        if !existing.active {
+                            return Err(
+                                "L2_SIGNER_JAILED_AFTER_SLASH: slashed L2 signer cannot self-reactivate"
+                                    .into(),
+                            );
+                        }
+                    }
+                    ml_dsa_65::PublicKey::try_from_bytes(**auth_pk)
+                        .map_err(|_| "INVALID_L2_AUTH_PK: malformed ML-DSA-65 public key")?;
+                    validate_ml_kem_768_ek(kem_ek)?;
+                    validate_endpoint_hint(endpoint_hint)?;
+                }
+                SystemPrimitivePayload::ProposeCommitteeRotation {
+                    key_slot,
+                    target_members,
+                    new_threshold,
+                } => {
+                    let state = staged_committee_epochs
+                        .get(key_slot)
+                        .ok_or("COMMITTEE_SLOT_NOT_INITIALIZED")?;
+                    if state.pending_reshare.is_some() {
+                        return Err("RESHARE_ALREADY_IN_PROGRESS".into());
+                    }
+                    if !state.members.values().any(|&a| a == tx.sender) {
+                        return Err(
+                            "UNAUTHORIZED_ROTATION: caller is not an active member of this committee"
+                                .into(),
+                        );
+                    }
+                    state
+                        .epoch
+                        .checked_add(1)
+                        .ok_or("committee epoch overflow")?;
+                    validate_committee_membership(target_members, *new_threshold)?;
+                    for &member_acct in target_members.values() {
+                        let reg = staged_l2_signers.get(&member_acct).ok_or_else(|| {
+                            format!("TARGET_NOT_L2_SIGNER: {} is not registered", member_acct)
+                        })?;
+                        if !reg.active {
+                            return Err(format!(
+                                "TARGET_L2_SIGNER_INACTIVE: {} was ejected/slashed",
+                                member_acct
+                            ));
+                        }
+                        let acct = staged_accounts
+                            .get(&member_acct)
+                            .ok_or("target L2 signer account missing")?;
+                        if acct.locked_bond_uqtn < MIN_L2_SIGNER_BOND_UQTN {
+                            return Err(format!(
+                                "TARGET_L2_BOND_TOO_LOW: {} has {} < {} uQTN",
+                                member_acct, acct.locked_bond_uqtn, MIN_L2_SIGNER_BOND_UQTN
+                            ));
+                        }
+                    }
+                }
+                SystemPrimitivePayload::SubmitReshareDealing {
+                    key_slot,
+                    target_epoch,
+                    dealer_id,
+                    subshare_commitments,
+                    ciphertext_digests,
+                    deal_proof,
+                } => {
+                    let state = staged_committee_epochs
+                        .get(key_slot)
+                        .ok_or("COMMITTEE_SLOT_NOT_INITIALIZED")?;
+                    let session = state
+                        .pending_reshare
+                        .as_ref()
+                        .ok_or("NO_ACTIVE_RESHARE_SESSION")?;
+                    if session.target_epoch != *target_epoch {
+                        return Err("RESHARE_EPOCH_MISMATCH".into());
+                    }
+                    let CommitteeEpochPhase::Dealing { deadline_height } = session.phase else {
+                        return Err("RESHARE_WRONG_PHASE: expected Dealing".into());
+                    };
+                    if new_height > deadline_height {
+                        return Err("RESHARE_DEALING_DEADLINE_EXPIRED".into());
+                    }
+                    let expected_acct = state
+                        .members
+                        .get(dealer_id)
+                        .ok_or("UNKNOWN_RESHARE_DEALER")?;
+                    if *expected_acct != tx.sender {
+                        return Err("UNAUTHORIZED_DEALER: sender does not own dealer_id".into());
+                    }
+                    if session.dealings.contains_key(dealer_id) {
+                        return Err("DUPLICATE_RESHARE_DEALING".into());
+                    }
+                    let old_comm = state
+                        .share_commitments
+                        .get(dealer_id)
+                        .ok_or("MISSING_OLD_SHARE_COMMITMENT")?;
+                    verifier.verify_deal_proof(
+                        *key_slot,
+                        old_comm,
+                        session.target_threshold,
+                        &session.target_members,
+                        subshare_commitments,
+                        ciphertext_digests,
+                        deal_proof,
+                    )?;
+                }
+                SystemPrimitivePayload::FileReshareComplaint {
+                    key_slot,
+                    target_epoch,
+                    dealer_id,
+                    receiver_id,
+                } => {
+                    let state = staged_committee_epochs
+                        .get(key_slot)
+                        .ok_or("COMMITTEE_SLOT_NOT_INITIALIZED")?;
+                    let session = state
+                        .pending_reshare
+                        .as_ref()
+                        .ok_or("NO_ACTIVE_RESHARE_SESSION")?;
+                    if session.target_epoch != *target_epoch {
+                        return Err("RESHARE_EPOCH_MISMATCH".into());
+                    }
+                    let CommitteeEpochPhase::ComplaintWindow { deadline_height } = session.phase
+                    else {
+                        return Err("RESHARE_WRONG_PHASE: expected ComplaintWindow".into());
+                    };
+                    if new_height > deadline_height {
+                        return Err("RESHARE_COMPLAINT_WINDOW_EXPIRED".into());
+                    }
+                    let expected_receiver = session
+                        .target_members
+                        .get(receiver_id)
+                        .ok_or("UNKNOWN_RESHARE_RECEIVER")?;
+                    if *expected_receiver != tx.sender {
+                        return Err("UNAUTHORIZED_COMPLAINANT: sender does not own receiver_id".into());
+                    }
+                    if !session.qualified_dealers.contains(dealer_id) {
+                        return Err("DEALER_NOT_QUALIFIED".into());
+                    }
+                    if session
+                        .complaints
+                        .iter()
+                        .any(|c| c.dealer_id == *dealer_id && c.receiver_id == *receiver_id)
+                    {
+                        return Err("DUPLICATE_RESHARE_COMPLAINT".into());
+                    }
+                }
+                SystemPrimitivePayload::RespondReshareComplaint {
+                    key_slot,
+                    target_epoch,
+                    receiver_id,
+                    kem_seed_m,
+                    ciphertext_bytes,
+                } => {
+                    let state = staged_committee_epochs
+                        .get(key_slot)
+                        .ok_or("COMMITTEE_SLOT_NOT_INITIALIZED")?;
+                    let session = state
+                        .pending_reshare
+                        .as_ref()
+                        .ok_or("NO_ACTIVE_RESHARE_SESSION")?;
+                    if session.target_epoch != *target_epoch {
+                        return Err("RESHARE_EPOCH_MISMATCH".into());
+                    }
+                    if !matches!(session.phase, CommitteeEpochPhase::ComplaintWindow { .. }) {
+                        return Err("RESHARE_WRONG_PHASE: expected ComplaintWindow".into());
+                    }
+                    let dealer_id = state
+                        .members
+                        .iter()
+                        .find_map(|(&id, &acct)| (acct == tx.sender).then_some(id))
+                        .ok_or("UNAUTHORIZED_DEALER_RESPONSE: sender not in old committee")?;
+                    let complaint = session
+                        .complaints
+                        .iter()
+                        .find(|c| {
+                            c.dealer_id == dealer_id
+                                && c.receiver_id == *receiver_id
+                                && !c.resolved
+                        })
+                        .ok_or("NO_OPEN_COMPLAINT_FOR_DEALER_AND_RECEIVER")?;
+                    if new_height > complaint.response_deadline_height {
+                        return Err("COMPLAINT_RESPONSE_DEADLINE_EXPIRED".into());
+                    }
+                    let dealing = session
+                        .dealings
+                        .get(&dealer_id)
+                        .ok_or("DEALING_MISSING_FOR_COMPLAINT")?;
+                    let committed_d = dealing
+                        .subshare_commitments
+                        .get(receiver_id)
+                        .ok_or("MISSING_SUBSHARE_COMMITMENT")?;
+                    let committed_ct = dealing
+                        .ciphertext_digests
+                        .get(receiver_id)
+                        .ok_or("MISSING_CIPHERTEXT_DIGEST")?;
+                    let receiver_acct = session
+                        .target_members
+                        .get(receiver_id)
+                        .ok_or("MISSING_RECEIVER_ACCOUNT")?;
+                    let receiver_reg = staged_l2_signers
+                        .get(receiver_acct)
+                        .ok_or("RECEIVER_L2_REGISTRATION_MISSING")?;
+                    // Pre-validate that the replay call itself does not encounter malformed on-chain state.
+                    let _ = verifier.replay_kem_complaint(
+                        committed_d,
+                        committed_ct,
+                        &receiver_reg.kem_ek,
+                        kem_seed_m,
+                        ciphertext_bytes,
+                    )?;
+                }
+                SystemPrimitivePayload::AdvanceResharePhase { key_slot } => {
+                    let state = staged_committee_epochs
+                        .get(key_slot)
+                        .ok_or("COMMITTEE_SLOT_NOT_INITIALIZED")?;
+                    let session = state
+                        .pending_reshare
+                        .as_ref()
+                        .ok_or("NO_ACTIVE_RESHARE_SESSION")?;
+                    let transition_due = match session.phase {
+                        CommitteeEpochPhase::Dealing { deadline_height }
+                        | CommitteeEpochPhase::Accumulating { deadline_height }
+                        | CommitteeEpochPhase::SelfTest { deadline_height } => {
+                            new_height > deadline_height
+                        }
+                        CommitteeEpochPhase::ComplaintWindow { deadline_height } => {
+                            let overdue_complaint = session.complaints.iter().any(|c| {
+                                !c.resolved && new_height > c.response_deadline_height
+                            });
+                            let window_closed_clean = new_height > deadline_height
+                                && session.complaints.iter().all(|c| c.resolved);
+                            overdue_complaint || window_closed_clean
+                        }
+                    };
+                    if !transition_due {
+                        return Err("RESHARE_PHASE_NOT_DUE: deadline has not elapsed yet".into());
+                    }
+                }
+                SystemPrimitivePayload::CommitResharedEpoch {
+                    key_slot,
+                    target_epoch,
+                    receiver_id,
+                    new_share_commitment,
+                    acc_proof,
+                } => {
+                    let state = staged_committee_epochs
+                        .get(key_slot)
+                        .ok_or("COMMITTEE_SLOT_NOT_INITIALIZED")?;
+                    let session = state
+                        .pending_reshare
+                        .as_ref()
+                        .ok_or("NO_ACTIVE_RESHARE_SESSION")?;
+                    if session.target_epoch != *target_epoch {
+                        return Err("RESHARE_EPOCH_MISMATCH".into());
+                    }
+                    let CommitteeEpochPhase::Accumulating { deadline_height } = session.phase
+                    else {
+                        return Err("RESHARE_WRONG_PHASE: expected Accumulating".into());
+                    };
+                    if new_height > deadline_height {
+                        return Err("RESHARE_ACCUMULATE_DEADLINE_EXPIRED".into());
+                    }
+                    let expected_receiver = session
+                        .target_members
+                        .get(receiver_id)
+                        .ok_or("UNKNOWN_RESHARE_RECEIVER")?;
+                    if *expected_receiver != tx.sender {
+                        return Err("UNAUTHORIZED_ACCUMULATOR: sender does not own receiver_id".into());
+                    }
+                    if session.new_share_commitments.contains_key(receiver_id) {
+                        return Err("DUPLICATE_RESHARE_COMMITMENT".into());
+                    }
+                    let mut qualified_d = BTreeMap::new();
+                    for &d_id in &session.qualified_dealers {
+                        let d_rec = session
+                            .dealings
+                            .get(&d_id)
+                            .ok_or("MISSING_QUALIFIED_DEALING")?;
+                        let d_val = d_rec
+                            .subshare_commitments
+                            .get(receiver_id)
+                            .ok_or("MISSING_QUALIFIED_SUBSHARE")?;
+                        qualified_d.insert(d_id, **d_val);
+                    }
+                    verifier.verify_accumulate_proof(
+                        *key_slot,
+                        &qualified_d,
+                        new_share_commitment,
+                        acc_proof,
+                    )?;
+                }
+                SystemPrimitivePayload::ActivateResharedEpoch {
+                    key_slot,
+                    target_epoch,
+                    test_msg_sig,
+                } => {
+                    let state = staged_committee_epochs
+                        .get(key_slot)
+                        .ok_or("COMMITTEE_SLOT_NOT_INITIALIZED")?;
+                    let session = state
+                        .pending_reshare
+                        .as_ref()
+                        .ok_or("NO_ACTIVE_RESHARE_SESSION")?;
+                    if session.target_epoch != *target_epoch {
+                        return Err("RESHARE_EPOCH_MISMATCH".into());
+                    }
+                    let CommitteeEpochPhase::SelfTest { deadline_height } = session.phase else {
+                        return Err("RESHARE_WRONG_PHASE: expected SelfTest".into());
+                    };
+                    if new_height > deadline_height {
+                        return Err("RESHARE_SELFTEST_DEADLINE_EXPIRED".into());
+                    }
+                    verifier.verify_selftest_signature(
+                        *key_slot,
+                        &state.public_key_bytes,
+                        &session.test_message_digest,
+                        test_msg_sig,
+                    )?;
+                }
+                SystemPrimitivePayload::SubmitSigningFraudProof {
+                    key_slot,
+                    bundle_id,
+                    slot_idx,
+                    culprit_account,
+                    evidence,
+                } => {
+                    if culprit_account.is_system_reserved() {
+                        return Err(
+                            "ACCOUNT_ID_SYSTEM_RESERVED: cannot slash a system pool account".into(),
+                        );
+                    }
+                    let key = (*key_slot, *bundle_id, *slot_idx, *culprit_account);
+                    if staged_processed_fraud_proofs.contains(&key) {
+                        return Err("DUPLICATE_FRAUD_PROOF: already processed".into());
+                    }
+                    let reg = staged_l2_signers
+                        .get(culprit_account)
+                        .ok_or("UNKNOWN_L2_SIGNER: culprit is not registered")?;
+                    let acct = staged_accounts
+                        .get(culprit_account)
+                        .ok_or("culprit account missing")?;
+                    let slashable = acct
+                        .locked_bond_uqtn
+                        .checked_add(acct.unbonding_uqtn)
+                        .ok_or("slashable stake overflow")?;
+                    if slashable == 0 {
+                        return Err("NO_SLASHABLE_STAKE: culprit has zero bonded/unbonding stake".into());
+                    }
+                    verify_signing_fraud_evidence(*bundle_id, &reg.auth_pk, evidence)?;
                 }
             }
 
@@ -5194,6 +5946,280 @@ impl QuantumTrustChain {
                         paid_gas: gas_cost,
                     });
                 }
+                SystemPrimitivePayload::RegisterL2Signer {
+                    auth_pk,
+                    kem_ek,
+                    endpoint_hint,
+                } => {
+                    let registered_height = staged_l2_signers
+                        .get(&tx.sender)
+                        .map(|r| r.registered_height)
+                        .unwrap_or(new_height);
+                    staged_l2_signers.insert(
+                        tx.sender,
+                        L2SignerRegistration {
+                            account: tx.sender,
+                            auth_pk,
+                            kem_ek,
+                            endpoint_hint,
+                            registered_height,
+                            active: true,
+                        },
+                    );
+                    if let Some(acct) = staged_accounts.get_mut(&tx.sender) {
+                        acct.is_l2_signer = true;
+                    }
+                }
+                SystemPrimitivePayload::ProposeCommitteeRotation {
+                    key_slot,
+                    target_members,
+                    new_threshold,
+                } => {
+                    let state = staged_committee_epochs.get_mut(&key_slot).unwrap();
+                    let target_epoch = state.epoch + 1;
+                    let deadline_height = new_height
+                        .checked_add(RESHARE_DEALING_WINDOW_BLOCKS)
+                        .ok_or("reshare deadline overflow")?;
+                    state.pending_reshare = Some(ReshareSession {
+                        target_epoch,
+                        attempt: 1,
+                        target_threshold: new_threshold,
+                        target_members,
+                        phase: CommitteeEpochPhase::Dealing { deadline_height },
+                        dealings: BTreeMap::new(),
+                        qualified_dealers: Vec::new(),
+                        complaints: Vec::new(),
+                        new_share_commitments: BTreeMap::new(),
+                        test_message_digest: ByteArray::new([0u8; 32]),
+                    });
+                }
+                SystemPrimitivePayload::SubmitReshareDealing {
+                    key_slot,
+                    dealer_id,
+                    subshare_commitments,
+                    ciphertext_digests,
+                    deal_proof,
+                    ..
+                } => {
+                    let state = staged_committee_epochs.get_mut(&key_slot).unwrap();
+                    let old_threshold = state.threshold;
+                    let old_comm = state.share_commitments[&dealer_id];
+                    let session = state.pending_reshare.as_mut().unwrap();
+                    let deal_proof_digest = verifier.verify_deal_proof(
+                        key_slot,
+                        &old_comm,
+                        session.target_threshold,
+                        &session.target_members,
+                        &subshare_commitments,
+                        &ciphertext_digests,
+                        &deal_proof,
+                    )?;
+                    session.dealings.insert(
+                        dealer_id,
+                        ReshareDealingRecord {
+                            dealer_id,
+                            dealer_account: tx.sender,
+                            subshare_commitments,
+                            ciphertext_digests,
+                            deal_proof_digest: ByteArray::new(deal_proof_digest),
+                            submitted_height: new_height,
+                        },
+                    );
+                    if session.dealings.len() >= old_threshold {
+                        session.qualified_dealers = session.dealings.keys().copied().collect();
+                        let deadline_height = new_height
+                            .checked_add(RESHARE_COMPLAINT_WINDOW_BLOCKS)
+                            .ok_or("complaint window overflow")?;
+                        session.phase = CommitteeEpochPhase::ComplaintWindow { deadline_height };
+                    }
+                }
+                SystemPrimitivePayload::FileReshareComplaint {
+                    key_slot,
+                    dealer_id,
+                    receiver_id,
+                    ..
+                } => {
+                    let state = staged_committee_epochs.get_mut(&key_slot).unwrap();
+                    let session = state.pending_reshare.as_mut().unwrap();
+                    let response_deadline_height = new_height
+                        .checked_add(RESHARE_COMPLAINT_RESPONSE_BLOCKS)
+                        .ok_or("complaint response deadline overflow")?;
+                    session.complaints.push(ReshareComplaintRecord {
+                        dealer_id,
+                        receiver_id,
+                        complainant_account: tx.sender,
+                        filed_height: new_height,
+                        response_deadline_height,
+                        resolved: false,
+                    });
+                }
+                SystemPrimitivePayload::RespondReshareComplaint {
+                    key_slot,
+                    receiver_id,
+                    kem_seed_m,
+                    ciphertext_bytes,
+                    ..
+                } => {
+                    let state = staged_committee_epochs.get_mut(&key_slot).unwrap();
+                    let dealer_id = state
+                        .members
+                        .iter()
+                        .find_map(|(&id, &acct)| (acct == tx.sender).then_some(id))
+                        .unwrap();
+                    let (culprit_acct, replay_valid) = {
+                        let session = state.pending_reshare.as_ref().unwrap();
+                        let dealing = &session.dealings[&dealer_id];
+                        let committed_d = &dealing.subshare_commitments[&receiver_id];
+                        let committed_ct = &dealing.ciphertext_digests[&receiver_id];
+                        let receiver_acct = session.target_members[&receiver_id];
+                        let receiver_reg = &staged_l2_signers[&receiver_acct];
+                        let valid = verifier.replay_kem_complaint(
+                            committed_d,
+                            committed_ct,
+                            &receiver_reg.kem_ek,
+                            &kem_seed_m,
+                            &ciphertext_bytes,
+                        )?;
+                        let culprit = if valid { receiver_acct } else { tx.sender };
+                        (culprit, valid)
+                    };
+                    let _ = replay_valid;
+                    Self::slash_account_on_staged(
+                        &mut staged_accounts,
+                        &mut staged_l2_signers,
+                        self.insurance_pool_account,
+                        culprit_acct,
+                        SLASH_BPS_COMPLAINT_FAULT,
+                        &mut block_slashed_uqtn,
+                        &mut block_slash_burned_uqtn,
+                    )?;
+                    // Abort the compromised resharing attempt so fresh polynomials are used after
+                    // ejecting the slashed party (preserving zero-leakage mobile-adversary secrecy).
+                    state.pending_reshare = None;
+                }
+                SystemPrimitivePayload::AdvanceResharePhase { key_slot } => {
+                    let state = staged_committee_epochs.get_mut(&key_slot).unwrap();
+                    let mut to_slash: Vec<(AccountId, u64)> = Vec::new();
+                    let mut abort_session = false;
+                    {
+                        let session = state.pending_reshare.as_mut().unwrap();
+                        match session.phase {
+                            CommitteeEpochPhase::Dealing { .. } => {
+                                for (&id, &acct) in &state.members {
+                                    if !session.dealings.contains_key(&id) {
+                                        to_slash.push((acct, SLASH_BPS_RESHARE_TIMEOUT));
+                                    }
+                                }
+                                abort_session = true;
+                            }
+                            CommitteeEpochPhase::ComplaintWindow { .. } => {
+                                let mut overdue_dealers: BTreeSet<AccountId> = BTreeSet::new();
+                                for c in &session.complaints {
+                                    if !c.resolved && new_height > c.response_deadline_height {
+                                        if let Some(&dealer_acct) = state.members.get(&c.dealer_id) {
+                                            overdue_dealers.insert(dealer_acct);
+                                        }
+                                    }
+                                }
+                                if !overdue_dealers.is_empty() {
+                                    for acct in overdue_dealers {
+                                        to_slash.push((acct, SLASH_BPS_COMPLAINT_FAULT));
+                                    }
+                                    abort_session = true;
+                                } else {
+                                    let deadline_height = new_height
+                                        .checked_add(RESHARE_ACCUMULATE_WINDOW_BLOCKS)
+                                        .ok_or("accumulate window overflow")?;
+                                    session.phase =
+                                        CommitteeEpochPhase::Accumulating { deadline_height };
+                                }
+                            }
+                            CommitteeEpochPhase::Accumulating { .. } => {
+                                for (&id, &acct) in &session.target_members {
+                                    if !session.new_share_commitments.contains_key(&id) {
+                                        to_slash.push((acct, SLASH_BPS_RESHARE_TIMEOUT));
+                                    }
+                                }
+                                abort_session = true;
+                            }
+                            CommitteeEpochPhase::SelfTest { .. } => {
+                                abort_session = true;
+                            }
+                        }
+                    }
+                    for (acct, bps) in to_slash {
+                        Self::slash_account_on_staged(
+                            &mut staged_accounts,
+                            &mut staged_l2_signers,
+                            self.insurance_pool_account,
+                            acct,
+                            bps,
+                            &mut block_slashed_uqtn,
+                            &mut block_slash_burned_uqtn,
+                        )?;
+                    }
+                    if abort_session {
+                        state.pending_reshare = None;
+                    }
+                }
+                SystemPrimitivePayload::CommitResharedEpoch {
+                    key_slot,
+                    receiver_id,
+                    new_share_commitment,
+                    ..
+                } => {
+                    let state = staged_committee_epochs.get_mut(&key_slot).unwrap();
+                    let session = state.pending_reshare.as_mut().unwrap();
+                    session
+                        .new_share_commitments
+                        .insert(receiver_id, new_share_commitment);
+                    if session.new_share_commitments.len() == session.target_members.len() {
+                        session.test_message_digest = ByteArray::new(
+                            compute_reshare_selftest_digest(
+                                &self.chain_id,
+                                key_slot,
+                                session.target_epoch,
+                                session.attempt,
+                                &block_entropy,
+                            ),
+                        );
+                        let deadline_height = new_height
+                            .checked_add(RESHARE_SELFTEST_WINDOW_BLOCKS)
+                            .ok_or("selftest window overflow")?;
+                        session.phase = CommitteeEpochPhase::SelfTest { deadline_height };
+                    }
+                }
+                SystemPrimitivePayload::ActivateResharedEpoch { key_slot, .. } => {
+                    let state = staged_committee_epochs.get_mut(&key_slot).unwrap();
+                    let session = state.pending_reshare.take().unwrap();
+                    state.epoch = session.target_epoch;
+                    state.threshold = session.target_threshold;
+                    state.members = session.target_members;
+                    state.share_commitments = session.new_share_commitments;
+                }
+                SystemPrimitivePayload::SubmitSigningFraudProof {
+                    key_slot,
+                    bundle_id,
+                    slot_idx,
+                    culprit_account,
+                    ..
+                } => {
+                    staged_processed_fraud_proofs.insert((
+                        key_slot,
+                        bundle_id,
+                        slot_idx,
+                        culprit_account,
+                    ));
+                    Self::slash_account_on_staged(
+                        &mut staged_accounts,
+                        &mut staged_l2_signers,
+                        self.insurance_pool_account,
+                        culprit_account,
+                        SLASH_BPS_SIGNING_FRAUD,
+                        &mut block_slashed_uqtn,
+                        &mut block_slash_burned_uqtn,
+                    )?;
+                }
             }
             for id in &touched_accounts {
                 let acct = staged_accounts
@@ -5394,12 +6420,20 @@ impl QuantumTrustChain {
             new_height,
             emission_slots,
             block_gas_mint_burned_uqtn,
+            block_slash_burned_uqtn,
         ) {
             Ok(v) => v,
             Err(e) => {
                 // Never lose queued syscalls on an (overflow-only) settlement failure.
                 self.pending_syscalls = ready_syscalls;
                 return Err(e);
+            }
+        };
+        let new_cum_slashed = match self.cumulative_slashed_uqtn.checked_add(block_slashed_uqtn) {
+            Some(v) => v,
+            None => {
+                self.pending_syscalls = ready_syscalls;
+                return Err("cumulative slash overflow".into());
             }
         };
         let cum = (
@@ -5420,6 +6454,9 @@ impl QuantumTrustChain {
         self.cert_owners = staged_cert_owners;
         self.identity_registry = staged_identities;
         self.used_dacme_attestations = staged_used_dacme;
+        self.l2_signers = staged_l2_signers;
+        self.committee_epochs = staged_committee_epochs;
+        self.processed_fraud_proofs = staged_processed_fraud_proofs;
         self.next_call_id = staged_next_call_id;
         self.gas_rate = staged_gas_rate;
         self.emission_ema = staged_ema;
@@ -5428,6 +6465,7 @@ impl QuantumTrustChain {
         self.cumulative_gas_minted = new_cum_gas_minted;
         self.cumulative_gas_consumed = new_cum_gas_consumed;
         self.cumulative_gas_refunded = new_cum_gas_refunded;
+        self.cumulative_slashed_uqtn = new_cum_slashed;
         self.pending_syscalls = newly_queued_syscalls;
         self.total_liquid_and_locked_supply_uqtn = settlement.new_total_supply;
         self.cumulative_burned_uqtn = settlement.new_cum_burned;
@@ -5465,6 +6503,64 @@ impl QuantumTrustChain {
         },
             replay,
         )
+    }
+
+    /// Slashes `bps` basis points of `culprit`'s slashable stake (`locked_bond + unbonding`) on
+    /// staged block state (50% permanently burned, 50% credited to `INSURANCE_POOL`) and marks its
+    /// `L2SignerRegistration` inactive while keeping `is_l2_signer = true` (preserving the 28-day
+    /// unbonding cooldown).
+    fn slash_account_on_staged(
+        staged_accounts: &mut BTreeMap<AccountId, PasskeyAccountState>,
+        staged_l2_signers: &mut BTreeMap<AccountId, L2SignerRegistration>,
+        insurance_pool_account: AccountId,
+        culprit: AccountId,
+        bps: u64,
+        block_slashed_uqtn: &mut u64,
+        block_slash_burned_uqtn: &mut u64,
+    ) -> Result<u64, String> {
+        if let Some(reg) = staged_l2_signers.get_mut(&culprit) {
+            reg.active = false;
+        }
+        let Some(acct) = staged_accounts.get(&culprit) else {
+            return Ok(0);
+        };
+        let slashable = acct
+            .locked_bond_uqtn
+            .checked_add(acct.unbonding_uqtn)
+            .ok_or("slashable stake overflow")?;
+        let slash_uqtn = compute_slash_amount_uqtn(slashable, bps);
+        if slash_uqtn == 0 {
+            return Ok(0);
+        }
+        let from_bond = acct.locked_bond_uqtn.min(slash_uqtn);
+        let from_unbonding = slash_uqtn - from_bond;
+        let burned = slash_uqtn / 2;
+        let to_insurance = slash_uqtn - burned;
+
+        let new_ins = staged_accounts
+            .get(&insurance_pool_account)
+            .ok_or("insurance pool account missing")?
+            .liquid_uqtn
+            .checked_add(to_insurance)
+            .ok_or("insurance pool overflow")?;
+        let new_block_slashed = block_slashed_uqtn
+            .checked_add(slash_uqtn)
+            .ok_or("block slash sum overflow")?;
+        let new_block_burn = block_slash_burned_uqtn
+            .checked_add(burned)
+            .ok_or("block slash burn overflow")?;
+
+        if let Some(a) = staged_accounts.get_mut(&culprit) {
+            a.locked_bond_uqtn -= from_bond;
+            a.unbonding_uqtn -= from_unbonding;
+        }
+        staged_accounts
+            .get_mut(&insurance_pool_account)
+            .unwrap()
+            .liquid_uqtn = new_ins;
+        *block_slashed_uqtn = new_block_slashed;
+        *block_slash_burned_uqtn = new_block_burn;
+        Ok(slash_uqtn)
     }
 
     /// Height, timestamp and proposer entropy of the next block. Live: wall clock / manual clock

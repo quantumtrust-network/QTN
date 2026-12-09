@@ -2,7 +2,7 @@
 
 **[English](account-id-design.md) | [简体中文](account-id-design.zh-CN.md)** · [白皮书](whitepaper.zh-CN.md) · [协议与密码学蓝图](blueprint.zh-CN.md) · [治理与权责规范](governance-and-roles.zh-CN.md) · [用户与开发者指南](user-guide.zh-CN.md) · [API 参考](api-reference.md)
 
-本文档是 **QuantumTrust `AccountId`** 的唯一权威规范（`qtn-core v0.5.0`，`STORAGE_SCHEMA_VERSION = 7`）。
+本文档是 **QuantumTrust `AccountId`** 的唯一权威规范（`qtn-core v0.5.0`，`STORAGE_SCHEMA_VERSION = 8`）。
 
 ---
 
@@ -327,7 +327,7 @@ sequenceDiagram
 | `QTN-ACCT-LEAF-V7\|` | 账户 Merkle 叶子：`H(tag \|\| account_id \|\| canonical_hash)` |
 | `QTN-ACCT-NODE-V7\|` | 账户 Merkle 内部节点（`compute_accounts_root()`、轻客户端证明） |
 | `QTN-ACCT-EMPTY-V7\|` | 空账户集合的 `accounts_root` |
-| `QTN-AUX-ROOT-V7\|` | `QuantumTrustChain::aux_root()`（委托、投票、证书归属、身份注册表、奖励账本等） |
+| `QTN-AUX-ROOT-V7\|` | `QuantumTrustChain::aux_root()`（委托、投票、证书归属、身份注册表、奖励账本、L2 签名者、委员会 Epoch、欺诈证明等） |
 | `QTN-PASSKEY-TX-V5\|` | `SignedPasskeyTx::signing_digest()` |
 | `QTN-COSE-TX-V5\|` | `SignedPasskeyTx` `COSE_Sign1` `external_aad` |
 | `QTN-SYSTEM-OP-V7\|` | `SystemOp::digest()`（网关执行的系统操作） |
@@ -336,6 +336,11 @@ sequenceDiagram
 | `QTN-TX-SERIAL-V7\|` | `derive_serial_16(block_entropy, tx_index)`（门限 X.509 序列号） |
 | `QTN-BLOCK-STATE-ROOT-V7\|` | `FinalizedPublicBlock::compute_state_root()` |
 | `QTN-BLOCK-HEADER-V7\|` | `FinalizedPublicBlock::header_hash()` |
+| `QTN-SIG-SHARE-V1\|` | `WireSigShareBundle` 副本 `COSE_Sign1` `external_aad` |
+| `QTN-WIRE-SIG-SHARE-DIGEST-V1\|` | `WireSigShareBundle::canonical_digest()`（签名载荷与双签欺诈证明） |
+| `QTN-SLOT-MASK-V1\|` | `WireSlotMaskOpening` 副本 `COSE_Sign1` `external_aad` |
+| `QTN-WIRE-SLOT-MASK-DIGEST-V1\|` | `WireSlotMaskOpening::canonical_digest()`（争议槽位掩码揭示） |
+| `QTN-RESHARE-SELFTEST-V1\|` | `compute_reshare_selftest_digest()`（Epoch 激活自检消息摘要） |
 
 ---
 

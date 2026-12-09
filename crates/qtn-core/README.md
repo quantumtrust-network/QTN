@@ -2,7 +2,7 @@
 
 Core protocol library and unified single-host Devnet node binary for **QuantumTrust Network** (`github.com/quantumtrust-network/qtn`, `v0.5.0`).
 
-> **Devnet Prototype Notice**: `qtn-core` is currently a single-host Devnet prototype (`STORAGE_SCHEMA_VERSION = 7`). **Do NOT use in production or custody real assets.** Multi-host BFT consensus, interactive malicious-secure MPC DKG/truncation, encrypted P2P transport (`mTLS` / `X25519MLKEM768`), and FIPS 140-3 Level 3 HSM integration are tracked on the mainnet roadmap ([Blueprint §5](../../docs/blueprint.md)).
+> **Devnet Prototype Notice**: `qtn-core` is currently a single-host Devnet prototype (`STORAGE_SCHEMA_VERSION = 8`). **Do NOT use in production or custody real assets.** Multi-host BFT consensus, interactive malicious-secure MPC DKG/truncation, encrypted P2P transport (`mTLS` / `X25519MLKEM768`), and FIPS 140-3 Level 3 HSM integration are tracked on the mainnet roadmap ([Blueprint §5](../../docs/blueprint.md)).
 
 ## What's Included
 

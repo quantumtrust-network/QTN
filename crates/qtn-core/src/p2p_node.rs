@@ -20,6 +20,10 @@
 //!    [`REPLICA_SUSPECT_TTL`]; signers are picked among live holders ([`choose_live_signers`]),
 //!    and a round that hits an unreachable replica is retried with a fresh pre-signature bundle
 //!    or vetKD session id ([`VETKD_RETRY_SHIFT`]), never by re-sending a spent one elsewhere.
+//! 8. **Non-Repudiable Replica Responses (`COSE_Sign1`, `ML-DSA-65`)**: Both
+//!    [`WireSigShareBundle`] and [`WireSlotMaskOpening`] carry mandatory `COSE_Sign1` signatures
+//!    from the replica's persistent identity key bound to `(node_id, bundle_id, signer_set, tbs)` /
+//!    `slot_idx` and verified by [`NetworkedP2pCluster`].
 //!
 //! > **Prototype Transport Notice**: Single-host prototype uses local TCP (`127.0.0.1`) with
 //! > `ML-DSA-65` envelope authentication. Multi-host production deployments MUST add transport
@@ -33,7 +37,7 @@ use crate::pq_vetkd::{
     ReplicaEncryptedVetKdShare, ReplicaVetKdShare,
 };
 use crate::ring::{os_seeded_rng, Poly, K, L, PK_BYTES, Q, SIG_BYTES, W1_BYTES};
-use crate::shamir::{validate_signer_set, NodeId};
+use crate::shamir::{signer_set_digest, validate_signer_set, NodeId};
 use crate::signer::{replica_create_sig_share_bundle, SlotMaskOpening, ThresholdSigShareBundle};
 use crate::stash::{PreSignatureBundlePublic, ReplicaNonceBundleShare};
 use cbor2::Cbor;
@@ -44,6 +48,7 @@ use rand_chacha::ChaCha20Rng;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_bytes::ByteBuf;
+use sha3::{Digest as Sha3Digest, Sha3_256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -62,6 +67,8 @@ pub const GATEWAY_VETKD_SESSION_NAMESPACE: u64 = 1u64 << 63;
 
 const RPC_AUTH_CTX: &[u8] = b"qtn-p2p-rpc-auth-v3";
 const VETKD_SHARE_SIG_CTX: &[u8] = b"qtn-vetkd-share-auth-v3";
+const THRESHOLD_SIG_SHARE_COSE_CTX: &[u8] = b"qtn-threshold-sig-share-v1";
+const DISPUTED_SLOT_MASK_COSE_CTX: &[u8] = b"qtn-disputed-slot-mask-v1";
 const MAX_RPC_FRAME_BYTES: usize = 32 * 1024 * 1024;
 const MAX_HTTP01_RESPONSE_BYTES: u64 = 8 * 1024;
 const MAX_REPLICA_CONNS: usize = 64;
@@ -71,7 +78,7 @@ const MAX_REPLICA_CONNS: usize = 64;
 pub const MAX_REPLICA_NONCE_VAULT: usize = 256;
 const MISSING_BUNDLE_ERR_PREFIX: &str = "missing bundle_id ";
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WirePoly(pub Vec<i32>);
 
 impl From<&Poly> for WirePoly {
@@ -177,7 +184,40 @@ impl From<&PreSignatureBundlePublic> for WirePublicBundle {
     }
 }
 
-#[derive(Clone, Cbor)]
+fn sig_share_cose_aad(
+    node_id: NodeId,
+    bundle_id: u64,
+    signer_set: &[NodeId],
+    tbs_der: &[u8],
+) -> Vec<u8> {
+    let set_hash = signer_set_digest(signer_set);
+    let tbs_hash: [u8; 32] = Sha3_256::digest(tbs_der).into();
+    let mut aad = Vec::with_capacity(17 + 4 + 8 + 32 + 32);
+    aad.extend_from_slice(b"QTN-SIG-SHARE-V1|");
+    aad.extend_from_slice(&node_id.to_be_bytes());
+    aad.extend_from_slice(&bundle_id.to_be_bytes());
+    aad.extend_from_slice(&set_hash);
+    aad.extend_from_slice(&tbs_hash);
+    aad
+}
+
+fn slot_mask_cose_aad(
+    node_id: NodeId,
+    bundle_id: u64,
+    slot_idx: usize,
+    signer_set: &[NodeId],
+) -> Vec<u8> {
+    let set_hash = signer_set_digest(signer_set);
+    let mut aad = Vec::with_capacity(17 + 4 + 8 + 8 + 32);
+    aad.extend_from_slice(b"QTN-SLOT-MASK-V1|");
+    aad.extend_from_slice(&node_id.to_be_bytes());
+    aad.extend_from_slice(&bundle_id.to_be_bytes());
+    aad.extend_from_slice(&(slot_idx as u64).to_be_bytes());
+    aad.extend_from_slice(&set_hash);
+    aad
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct WireSigShareBundle {
     #[cbor(key = 1)]
     pub node_id: NodeId,
@@ -187,11 +227,48 @@ pub struct WireSigShareBundle {
     pub masked_z_shares: Vec<[WirePoly; L]>,
     #[cbor(key = 4)]
     pub masked_blind_shares: Vec<[WirePoly; K]>,
+    /// Mandatory RFC 9052 / RFC 9964 `COSE_Sign1` (`ML-DSA-65`) replica signature over
+    /// [`Self::canonical_digest`] with external AAD binding `(node_id, bundle_id, signer_set, tbs)`.
+    #[cbor(key = 5)]
+    pub replica_cose_sign1: ByteBuf,
 }
 
-impl From<&ThresholdSigShareBundle> for WireSigShareBundle {
-    fn from(b: &ThresholdSigShareBundle) -> Self {
-        Self {
+impl WireSigShareBundle {
+    /// Deterministic SHA3-256 digest of `(node_id, bundle_id, masked_z_shares, masked_blind_shares)`.
+    pub fn canonical_digest(&self) -> [u8; 32] {
+        let mut h = Sha3_256::new();
+        h.update(b"QTN-WIRE-SIG-SHARE-DIGEST-V1|");
+        h.update(self.node_id.to_be_bytes());
+        h.update(self.bundle_id.to_be_bytes());
+        h.update((self.masked_z_shares.len() as u64).to_be_bytes());
+        for slot in &self.masked_z_shares {
+            for poly in slot {
+                h.update((poly.0.len() as u32).to_be_bytes());
+                for &c in &poly.0 {
+                    h.update(c.to_be_bytes());
+                }
+            }
+        }
+        h.update((self.masked_blind_shares.len() as u64).to_be_bytes());
+        for slot in &self.masked_blind_shares {
+            for poly in slot {
+                h.update((poly.0.len() as u32).to_be_bytes());
+                for &c in &poly.0 {
+                    h.update(c.to_be_bytes());
+                }
+            }
+        }
+        h.finalize().into()
+    }
+
+    /// Encodes `b` and signs its canonical digest with the replica's `ML-DSA-65` identity key.
+    pub fn from_signed(
+        b: &ThresholdSigShareBundle,
+        signer_set: &[NodeId],
+        tbs_der: &[u8],
+        replica_sk_bytes: &[u8; ml_dsa_65::SK_LEN],
+    ) -> Result<Self, String> {
+        let mut wire = Self {
             node_id: b.node_id,
             bundle_id: b.bundle_id,
             masked_z_shares: b
@@ -204,11 +281,96 @@ impl From<&ThresholdSigShareBundle> for WireSigShareBundle {
                 .iter()
                 .map(|arr| core::array::from_fn(|i| WirePoly::from(&arr[i])))
                 .collect(),
-        }
+            replica_cose_sign1: ByteBuf::new(),
+        };
+        let digest = wire.canonical_digest();
+        let aad = sig_share_cose_aad(b.node_id, b.bundle_id, signer_set, tbs_der);
+        let kid = format!("qtn-replica-{}", b.node_id);
+        let signer = MlDsa65CoseSigner {
+            kid: kid.as_bytes(),
+            ctx: THRESHOLD_SIG_SHARE_COSE_CTX,
+            sk_bytes: replica_sk_bytes,
+        };
+        let mut msg = Sign1Message::new(Some(digest.to_vec()));
+        let sig_bytes = msg
+            .sign_and_encode(&signer, Some(&aad))
+            .map_err(|e| format!("replica sig-share COSE_Sign1 encode failed: {}", e))?;
+        wire.replica_cose_sign1 = ByteBuf::from(sig_bytes);
+        Ok(wire)
     }
-}
 
-impl WireSigShareBundle {
+    /// Verifies the replica's `COSE_Sign1` signature against `replica_pk_bytes` and context bindings.
+    pub fn verify_signature(
+        &self,
+        expected_id: NodeId,
+        expected_bundle_id: u64,
+        signer_set: &[NodeId],
+        tbs_der: &[u8],
+        replica_pk_bytes: &[u8; PK_BYTES],
+    ) -> Result<(), String> {
+        if self.node_id != expected_id {
+            return Err(format!(
+                "REPLICA_SIG_SHARE_AUTH_REJECTED: node_id {} != expected {}",
+                self.node_id, expected_id
+            ));
+        }
+        if self.bundle_id != expected_bundle_id {
+            return Err(format!(
+                "REPLICA_SIG_SHARE_AUTH_REJECTED: bundle_id {} != expected {}",
+                self.bundle_id, expected_bundle_id
+            ));
+        }
+        if self.replica_cose_sign1.is_empty() {
+            return Err(format!(
+                "REPLICA_SIG_SHARE_AUTH_REJECTED: missing COSE_Sign1 signature from replica #{}",
+                expected_id
+            ));
+        }
+        let aad = sig_share_cose_aad(expected_id, expected_bundle_id, signer_set, tbs_der);
+        let verifier = MlDsa65CoseVerifier {
+            ctx: THRESHOLD_SIG_SHARE_COSE_CTX,
+            pk_bytes: replica_pk_bytes,
+        };
+        let verified =
+            Sign1Message::verify_and_decode(&verifier, &self.replica_cose_sign1, Some(&aad))
+                .map_err(|e| {
+                    format!(
+                        "REPLICA_SIG_SHARE_AUTH_REJECTED: replica #{} COSE_Sign1 invalid: {}",
+                        expected_id, e
+                    )
+                })?;
+        let payload = verified.payload.ok_or_else(|| {
+            "REPLICA_SIG_SHARE_AUTH_REJECTED: missing COSE_Sign1 digest payload".to_string()
+        })?;
+        let expected_digest = self.canonical_digest();
+        if payload.as_slice() != expected_digest.as_slice() {
+            return Err(format!(
+                "REPLICA_SIG_SHARE_AUTH_REJECTED: replica #{} share digest mismatch",
+                expected_id
+            ));
+        }
+        Ok(())
+    }
+
+    /// Verifies the replica's `COSE_Sign1` signature and converts into a native [`ThresholdSigShareBundle`].
+    pub fn verify_and_into_native(
+        self,
+        expected_id: NodeId,
+        expected_bundle_id: u64,
+        signer_set: &[NodeId],
+        tbs_der: &[u8],
+        replica_pk_bytes: &[u8; PK_BYTES],
+    ) -> Result<ThresholdSigShareBundle, String> {
+        self.verify_signature(
+            expected_id,
+            expected_bundle_id,
+            signer_set,
+            tbs_der,
+            replica_pk_bytes,
+        )?;
+        self.try_into_native()
+    }
+
     pub fn try_into_native(self) -> Result<ThresholdSigShareBundle, String> {
         if self.masked_z_shares.len() != self.masked_blind_shares.len() {
             return Err("mismatched z/blind share lengths".into());
@@ -230,7 +392,7 @@ impl WireSigShareBundle {
     }
 }
 
-#[derive(Clone, Cbor)]
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct WireSlotMaskOpening {
     #[cbor(key = 1)]
     pub node_id: NodeId,
@@ -242,9 +404,117 @@ pub struct WireSlotMaskOpening {
     pub mask_z: [WirePoly; L],
     #[cbor(key = 5)]
     pub mask_b: [WirePoly; K],
+    /// Mandatory RFC 9052 / RFC 9964 `COSE_Sign1` (`ML-DSA-65`) replica signature over
+    /// [`Self::canonical_digest`] with external AAD binding `(node_id, bundle_id, slot_idx, signer_set)`.
+    #[cbor(key = 6)]
+    pub replica_cose_sign1: ByteBuf,
 }
 
 impl WireSlotMaskOpening {
+    /// Deterministic SHA3-256 digest of `(node_id, bundle_id, slot_idx, mask_z, mask_b)`.
+    pub fn canonical_digest(&self) -> [u8; 32] {
+        let mut h = Sha3_256::new();
+        h.update(b"QTN-WIRE-SLOT-MASK-DIGEST-V1|");
+        h.update(self.node_id.to_be_bytes());
+        h.update(self.bundle_id.to_be_bytes());
+        h.update((self.slot_idx as u64).to_be_bytes());
+        for poly in &self.mask_z {
+            h.update((poly.0.len() as u32).to_be_bytes());
+            for &c in &poly.0 {
+                h.update(c.to_be_bytes());
+            }
+        }
+        for poly in &self.mask_b {
+            h.update((poly.0.len() as u32).to_be_bytes());
+            for &c in &poly.0 {
+                h.update(c.to_be_bytes());
+            }
+        }
+        h.finalize().into()
+    }
+
+    /// Encodes `opening` and signs its canonical digest with the replica's `ML-DSA-65` identity key.
+    pub fn from_signed(
+        opening: &SlotMaskOpening,
+        signer_set: &[NodeId],
+        replica_sk_bytes: &[u8; ml_dsa_65::SK_LEN],
+    ) -> Result<Self, String> {
+        let mut wire = Self {
+            node_id: opening.node_id,
+            bundle_id: opening.bundle_id,
+            slot_idx: opening.slot_idx,
+            mask_z: core::array::from_fn(|i| WirePoly::from(&opening.mask_z[i])),
+            mask_b: core::array::from_fn(|i| WirePoly::from(&opening.mask_b[i])),
+            replica_cose_sign1: ByteBuf::new(),
+        };
+        let digest = wire.canonical_digest();
+        let aad = slot_mask_cose_aad(
+            opening.node_id,
+            opening.bundle_id,
+            opening.slot_idx,
+            signer_set,
+        );
+        let kid = format!("qtn-replica-{}", opening.node_id);
+        let signer = MlDsa65CoseSigner {
+            kid: kid.as_bytes(),
+            ctx: DISPUTED_SLOT_MASK_COSE_CTX,
+            sk_bytes: replica_sk_bytes,
+        };
+        let mut msg = Sign1Message::new(Some(digest.to_vec()));
+        let sig_bytes = msg
+            .sign_and_encode(&signer, Some(&aad))
+            .map_err(|e| format!("replica slot-mask COSE_Sign1 encode failed: {}", e))?;
+        wire.replica_cose_sign1 = ByteBuf::from(sig_bytes);
+        Ok(wire)
+    }
+
+    /// Verifies the replica's `COSE_Sign1` signature and converts into a native [`SlotMaskOpening`].
+    pub fn verify_and_into_native(
+        self,
+        expected_id: NodeId,
+        expected_bundle_id: u64,
+        expected_slot_idx: usize,
+        signer_set: &[NodeId],
+        replica_pk_bytes: &[u8; PK_BYTES],
+    ) -> Result<SlotMaskOpening, String> {
+        if self.node_id != expected_id
+            || self.bundle_id != expected_bundle_id
+            || self.slot_idx != expected_slot_idx
+        {
+            return Err("REPLICA_SLOT_MASK_AUTH_REJECTED: opening header mismatch".into());
+        }
+        if self.replica_cose_sign1.is_empty() {
+            return Err(format!(
+                "REPLICA_SLOT_MASK_AUTH_REJECTED: missing COSE_Sign1 signature from replica #{}",
+                expected_id
+            ));
+        }
+        let aad = slot_mask_cose_aad(expected_id, expected_bundle_id, expected_slot_idx, signer_set);
+        let verifier = MlDsa65CoseVerifier {
+            ctx: DISPUTED_SLOT_MASK_COSE_CTX,
+            pk_bytes: replica_pk_bytes,
+        };
+        let verified =
+            Sign1Message::verify_and_decode(&verifier, &self.replica_cose_sign1, Some(&aad))
+                .map_err(|e| {
+                    format!(
+                        "REPLICA_SLOT_MASK_AUTH_REJECTED: replica #{} COSE_Sign1 invalid: {}",
+                        expected_id, e
+                    )
+                })?;
+        let payload = verified.payload.ok_or_else(|| {
+            "REPLICA_SLOT_MASK_AUTH_REJECTED: missing COSE_Sign1 digest payload".to_string()
+        })?;
+        let expected_digest = self.canonical_digest();
+        if payload.as_slice() != expected_digest.as_slice() {
+            return Err(format!(
+                "REPLICA_SLOT_MASK_AUTH_REJECTED: replica #{} mask digest mismatch",
+                expected_id
+            ));
+        }
+        self.try_into_native()
+    }
+
     pub fn try_into_native(self) -> Result<SlotMaskOpening, String> {
         Ok(SlotMaskOpening {
             node_id: self.node_id,
@@ -1513,7 +1783,7 @@ pub fn spawn_replica_tcp_daemon_on(
                             }
                         };
 
-                        let (transcript_cl, rep_cl, nonce_sh) = {
+                        let (transcript_cl, rep_cl, nonce_sh, mut replica_sk_bytes) = {
                             let mut v = vault_ref.lock().unwrap();
                             if let Err(e) = validate_signer_set(&signer_set, v.transcript.threshold)
                             {
@@ -1569,7 +1839,12 @@ pub fn spawn_replica_tcp_daemon_on(
                             }
                             let sh = v.nonce_vault.remove(&pub_bundle.bundle_id).unwrap();
                             v.consumed_bundle_ids.insert(pub_bundle.bundle_id);
-                            (v.transcript.clone(), v.replica_state.clone(), sh)
+                            (
+                                v.transcript.clone(),
+                                v.replica_state.clone(),
+                                sh,
+                                v.node_auth_sk_bytes,
+                            )
                         };
 
                         let reconstructed_pub = PreSignatureBundlePublic {
@@ -1589,7 +1864,17 @@ pub fn spawn_replica_tcp_daemon_on(
                             &tbs_der,
                             b"",
                         );
-                        P2pRpcResponse::ThresholdSigShare(WireSigShareBundle::from(&share_bundle))
+                        let signed_res = WireSigShareBundle::from_signed(
+                            &share_bundle,
+                            &signer_set,
+                            &tbs_der,
+                            &replica_sk_bytes,
+                        );
+                        replica_sk_bytes.zeroize();
+                        match signed_res {
+                            Ok(wire) => P2pRpcResponse::ThresholdSigShare(wire),
+                            Err(e) => P2pRpcResponse::Error(e),
+                        }
                     }
                     P2pRpcRequest::OpenDisputedSlotMask {
                         bundle_id,
@@ -1612,13 +1897,21 @@ pub fn spawn_replica_tcp_daemon_on(
                                 bundle_id,
                                 slot_idx as u32,
                             );
-                            P2pRpcResponse::DisputedSlotMask(WireSlotMaskOpening {
+                            let opening = SlotMaskOpening {
                                 node_id,
                                 bundle_id,
                                 slot_idx,
-                                mask_z: core::array::from_fn(|i| WirePoly::from(&mask_z[i])),
-                                mask_b: core::array::from_fn(|i| WirePoly::from(&mask_b[i])),
-                            })
+                                mask_z,
+                                mask_b,
+                            };
+                            match WireSlotMaskOpening::from_signed(
+                                &opening,
+                                &signer_set,
+                                &v.node_auth_sk_bytes,
+                            ) {
+                                Ok(wire) => P2pRpcResponse::DisputedSlotMask(wire),
+                                Err(e) => P2pRpcResponse::Error(e),
+                            }
                         }
                     }
                     P2pRpcRequest::DeriveEncryptedVetKdShare {
@@ -2178,11 +2471,24 @@ impl NetworkedP2pCluster {
                     Err(RpcCallError::Local(e)) => RpcOutcome::LocalFailure(e),
                     Err(RpcCallError::Transport(_)) => RpcOutcome::Unreachable,
                     Err(RpcCallError::Protocol(e)) => RpcOutcome::Refused(e),
-                    Ok(P2pRpcResponse::ThresholdSigShare(w)) => match w.try_into_native() {
-                        Ok(native) if native.node_id == expected_id => RpcOutcome::Answered(native),
-                        Ok(_) => RpcOutcome::Refused("replica returned mismatched node_id".into()),
-                        Err(e) => RpcOutcome::Refused(e),
-                    },
+                    Ok(P2pRpcResponse::ThresholdSigShare(w)) => {
+                        match self.node_auth_pks.get(&expected_id) {
+                            Some(pk_bytes) => match w.verify_and_into_native(
+                                expected_id,
+                                pub_bundle.bundle_id,
+                                signer_set,
+                                tbs_der,
+                                pk_bytes,
+                            ) {
+                                Ok(native) => RpcOutcome::Answered(native),
+                                Err(e) => RpcOutcome::Refused(e),
+                            },
+                            None => RpcOutcome::Refused(format!(
+                                "no auth PK registered for replica #{}",
+                                expected_id
+                            )),
+                        }
+                    }
                     Ok(P2pRpcResponse::Error(e)) if e.starts_with(MISSING_BUNDLE_ERR_PREFIX) => {
                         RpcOutcome::MissingBundle
                     }
@@ -2195,7 +2501,8 @@ impl NetworkedP2pCluster {
         self.settle_round(outcomes)
     }
 
-    /// Collects single-use ephemeral mask openings for a disputed `(bundle_id, slot_idx)`.
+    /// Collects and `COSE_Sign1`-verifies single-use ephemeral mask openings for a disputed
+    /// `(bundle_id, slot_idx)`. Unsigned or forged openings are silently excluded.
     pub fn request_disputed_slot_masks(
         &self,
         bundle_id: u64,
@@ -2204,7 +2511,9 @@ impl NetworkedP2pCluster {
     ) -> BTreeMap<NodeId, SlotMaskOpening> {
         let mut out = BTreeMap::new();
         for &id in signer_set {
-            let Some(&addr) = self.node_addrs.get(&id) else {
+            let (Some(&addr), Some(pk_bytes)) =
+                (self.node_addrs.get(&id), self.node_auth_pks.get(&id))
+            else {
                 continue;
             };
             let req = P2pRpcRequest::OpenDisputedSlotMask {
@@ -2215,10 +2524,10 @@ impl NetworkedP2pCluster {
             if let Ok(P2pRpcResponse::DisputedSlotMask(w)) =
                 call_p2p_rpc(addr, &self.coordinator_sk_bytes, self.alloc_nonce(), &req)
             {
-                if let Ok(native) = w.try_into_native() {
-                    if native.node_id == id {
-                        out.insert(id, native);
-                    }
+                if let Ok(native) =
+                    w.verify_and_into_native(id, bundle_id, slot_idx, signer_set, pk_bytes)
+                {
+                    out.insert(id, native);
                 }
             }
         }
@@ -2468,5 +2777,83 @@ mod tests {
         assert!(cluster
             .broadcast_verify_dns01_for(&empty, "ord", "example.com", "127.0.0.1:9", "digest")
             .is_empty());
+    }
+
+    #[test]
+    fn wire_sig_share_and_slot_mask_require_valid_replica_cose_sign1() {
+        let (pk1, sk1) = ml_dsa_65::KG::keygen_from_seed(&[0x11u8; 32]);
+        let (pk2, _sk2) = ml_dsa_65::KG::keygen_from_seed(&[0x22u8; 32]);
+        let pk1_bytes = pk1.into_bytes();
+        let sk1_bytes = sk1.into_bytes();
+        let pk2_bytes = pk2.into_bytes();
+
+        let set = [1u32, 2, 3];
+        let tbs = b"TBSCertificate|cose-bound";
+        let share = ThresholdSigShareBundle {
+            node_id: 1,
+            bundle_id: 42,
+            masked_z_shares: vec![[Poly::ZERO; L]],
+            masked_blind_shares: vec![[Poly::ZERO; K]],
+        };
+        let signed = WireSigShareBundle::from_signed(&share, &set, tbs, &sk1_bytes).unwrap();
+        // Order-independent signer_set verifies cleanly.
+        assert!(signed
+            .clone()
+            .verify_and_into_native(1, 42, &[3, 1, 2], tbs, &pk1_bytes)
+            .is_ok());
+        // Wrong key, wrong tbs, wrong signer_set, tampered coeff, or missing sig are rejected.
+        assert!(signed
+            .clone()
+            .verify_and_into_native(1, 42, &set, tbs, &pk2_bytes)
+            .is_err());
+        assert!(signed
+            .clone()
+            .verify_and_into_native(1, 42, &set, b"other-tbs", &pk1_bytes)
+            .is_err());
+        assert!(signed
+            .clone()
+            .verify_and_into_native(1, 42, &[1, 2, 4], tbs, &pk1_bytes)
+            .is_err());
+        let mut tampered = signed.clone();
+        tampered.masked_z_shares[0][0].0[5] = 7;
+        assert!(tampered
+            .verify_and_into_native(1, 42, &set, tbs, &pk1_bytes)
+            .is_err());
+        let mut unsigned = signed;
+        unsigned.replica_cose_sign1 = ByteBuf::new();
+        assert!(unsigned
+            .verify_and_into_native(1, 42, &set, tbs, &pk1_bytes)
+            .is_err());
+
+        // Same strict COSE_Sign1 verification on WireSlotMaskOpening.
+        let opening = SlotMaskOpening {
+            node_id: 1,
+            bundle_id: 42,
+            slot_idx: 3,
+            mask_z: [Poly::ZERO; L],
+            mask_b: [Poly::ZERO; K],
+        };
+        let signed_mask = WireSlotMaskOpening::from_signed(&opening, &set, &sk1_bytes).unwrap();
+        assert!(signed_mask
+            .clone()
+            .verify_and_into_native(1, 42, 3, &[2, 3, 1], &pk1_bytes)
+            .is_ok());
+        assert!(signed_mask
+            .clone()
+            .verify_and_into_native(1, 42, 4, &set, &pk1_bytes)
+            .is_err());
+        assert!(signed_mask
+            .clone()
+            .verify_and_into_native(1, 42, 3, &[1, 2, 5], &pk1_bytes)
+            .is_err());
+        assert!(signed_mask
+            .clone()
+            .verify_and_into_native(1, 42, 3, &set, &pk2_bytes)
+            .is_err());
+        let mut bad_mask = signed_mask;
+        bad_mask.mask_b[0].0[0] = 1;
+        assert!(bad_mask
+            .verify_and_into_native(1, 42, 3, &set, &pk1_bytes)
+            .is_err());
     }
 }

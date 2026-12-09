@@ -5,7 +5,7 @@
 **A Sovereign Post-Quantum Threshold PKI & Confidential Key-Derivation Public Blockchain**
 *Trust a quorum, not a key vault.*
 
-- **Document Version**: v1.0 (Aligned with `qtn v0.5.0` / `STORAGE_SCHEMA_VERSION = 7`)
+- **Document Version**: v1.0 (Aligned with `qtn v0.5.0` / `STORAGE_SCHEMA_VERSION = 8`)
 - **Open-Source License**: Apache-2.0 (`github.com/quantumtrust-network/qtn`)
 - **Canonical Domain & DNS `CAA` Identity**: `quantumtrust.network` (`0 issue "quantumtrust.network"`)
 - **Authority Distinguished Names**: `O=QuantumTrust Authority` (`CN=QuantumTrust Root G1` / `CN=QuantumTrust Issuing CA G1`)
@@ -198,7 +198,7 @@ QTN enforces a strict **zero off-block state mutation** rule. Every V7 block com
 
 - **`smt_ct_root`**: 256-level Sparse Merkle transparency and certificate root;
 - **`accounts_root`**: Binary SHA3-256 Merkle root over `(AccountId, canonical_hash)` leaves (`QTN-ACCT-LEAF-V7|`) sorted in big-endian `AccountId` order;
-- **`aux_root` (`QTN-AUX-ROOT-V7|`)**: Delegations, validator `r_reserve` votes, certificate ownership map, on-chain `IdentityRegistry`, canonical CBOR snapshots of `GasRateState` / `EmissionEmaState` / `StakingRewardLedger`, cumulative slashed total, revocation dates, and consumed `dACME` attestation digests;
+- **`aux_root` (`QTN-AUX-ROOT-V7|`)**: Delegations, validator `r_reserve` votes, certificate ownership map, on-chain `IdentityRegistry`, canonical CBOR snapshots of `GasRateState` / `EmissionEmaState` / `StakingRewardLedger`, L2 signer registry, `CommitteeEpochState` resharing sessions, processed signing fraud proofs, cumulative slashed total, revocation dates, and consumed `dACME` attestation digests;
 - **`tx_merkle_root`, `pending_syscalls_root` & `receipts_root`**: User-signed `COSE_Sign1` transactions (or gateway fee records), queued post-finality threshold calls, and delivered/refunded syscall receipts;
 - **`system_ops_root` (`QTN-SYSTEM-OPS-ROOT-V7|`)**: Exact ordered digest of all **11 typed `SystemOp` variants** (`FaucetCredit`, `RegisterAccount`, `SeedSponsorAccount`, `MintGasByBurn`, `UpsertCertRecord`, `RevokeCertRecord`, `SetCertOwner`, `BindIdentity`, `SupersedeIdentity`, `RotateCredential`, and `SlashValidator`);
 - **`QTN-BLOCK-ACCOUNTING-V7|` & Supply Conservation Fields**: Per-slot base emission, 30-day EMA recycled burn, five-pool reward split, `insurance_overflow_burned_uqtn`, total circulating supply, cumulative permanent burns, unspent `Gas` supply, active mint and reserve rates, and proposer CSPRNG `block_entropy`.
@@ -392,7 +392,7 @@ QTN advances strictly by **publicly verifiable security and compliance exit gate
 
 | Phase | Engineering Scope | Mandatory Exit Gate |
 | :--- | :--- | :--- |
-| **Phase 0: Deterministic V7 Devnet Baseline**<br>*(Shipped Today — `qtn v0.5.0`)* | Open-source `qtn-core` & `qtn-cli`, 39 HTTP/CBOR/COSE routes, unified 16B `AccountId`, threshold `ML-DSA-65`, `43-of-64` fast lattice finality, experimental `PQ-vetKD`, dynamic ARI, dual CRLs, replayable V7 state root, and integer E-RoT economics | All 119 release workspace tests, external OpenSSL 4.1+ X.509v3/CRL verifier, and 16-stage live ACME E2E + cold-restart suite passing |
+| **Phase 0: Deterministic V7 Devnet Baseline**<br>*(Shipped Today — `qtn v0.5.0`)* | Open-source `qtn-core` & `qtn-cli`, 39 HTTP/CBOR/COSE routes, unified 16B `AccountId`, threshold `ML-DSA-65`, `43-of-64` fast lattice finality, experimental `PQ-vetKD`, dynamic ARI, dual CRLs, replayable V7 state root, and integer E-RoT economics | All 126 release workspace tests, external OpenSSL 4.1+ X.509v3/CRL verifier, and 16-stage live ACME E2E + cold-restart suite passing |
 | **Phase 1: Multi-Host Incentivized Testnet & Dealerless MPC**<br>*(Incentivized WAN Testnet)* | Malachite / CometBFT multi-host consensus over `X25519MLKEM768` mTLS, malicious-secure dealerless MPC DKG with identifiable abort, multi-ASN MPIC validation network, persistent block-body archive, and external cryptographic audit | Sustained fault-injected operation across independent validators and cross-jurisdictional signers with all critical/high audit findings resolved |
 | **Phase 2: Track B Sovereign Mainnet & MP12 `PQ-vetKD`**<br>*(Sovereign Mainnet Launch)* | QTN Mainnet Genesis (`100M QTN` + `5M INSURANCE_POOL` seed); Track B production launch for `PQ-ICCSA` AI agents, encrypted workspaces (`dMsg`), and zero-trust `mTLS`; MP12 trapdoor `PQ-vetKD` upgrade and multi-language light-client SDKs | Publicly verifiable dealerless genesis ceremony transcript published; live dual-layer rate controller, on-chain L2 signer onboarding, and five-pool accounting verified |
 | **Phase 3: Track A HSM Ceremony & Public Root Store Inclusion**<br>*(Public WebPKI & `CQRP` Inclusion)* | `QuantumTrust Authority` executes witnessed cross-jurisdictional FIPS 140-3 Level 3 HSM ceremonies, ships IETF PLANTS dense MTC wire format, completes WebTrust / ETSI audits, and submits to Chrome `CQRP`, Mozilla, and Apple root programs | Unqualified WebTrust / ETSI audit reports issued and root inclusion accepted into public MTC-capable browser trust stores |

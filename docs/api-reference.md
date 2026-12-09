@@ -204,6 +204,8 @@ qtn-cose-key-es256 = {
 }
 
 ; P2P Replica TCP RPC Frame (4-byte big-endian length prefix + RFC 8949 integer-keyed CBOR)
+; ThresholdSigShare (WireSigShareBundle) and DisputedSlotMask (WireSlotMaskOpening) responses carry mandatory
+; ML-DSA-65 COSE_Sign1 replica signatures bound to "QTN-SIG-SHARE-V1|" and "QTN-SLOT-MASK-V1|" AADs.
 p2p-rpc-envelope = {
   1 => uint,            ; rpc_nonce
   2 => bstr             ; cose_sign1_bytes: COSE_Sign1(alg = -49, aad = "QTN-P2P-COSE-V3|" || u64be(rpc_nonce), payload = CBOR(P2pRpcRequest))
@@ -215,7 +217,7 @@ signed-passkey-tx = {
   2 => bstr .size 16,   ; sender (AccountId)
   3 => tstr,            ; cred_id
   4 => uint,            ; nonce
-  5 => any,             ; payload (SystemPrimitivePayload, struct-variant fields use integer keys 1..=35; BurnQtnForGas uses 30..=32, TransferGas uses 12 & 33, SetReserveGasRateVote uses 34, shortlived uses 35, dacme_attestations uses 29 in RegisterMtcCert & RequestThresholdX509Cert; ClaimStakingRewards is a unit variant)
+  5 => any,             ; payload (SystemPrimitivePayload, struct-variant fields use integer keys 1..=56; BurnQtnForGas uses 30..=32, TransferGas uses 12 & 33, SetReserveGasRateVote uses 34, shortlived uses 35, dacme_attestations uses 29 in RegisterMtcCert & RequestThresholdX509Cert; committee epoch & fraud-proof txs RegisterL2Signer / ProposeCommitteeRotation / SubmitReshareDealing / FileReshareComplaint / RespondReshareComplaint / AdvanceResharePhase / CommitResharedEpoch / ActivateResharedEpoch / SubmitSigningFraudProof use keys 36..=56; ClaimStakingRewards is a unit variant)
   6 => bstr             ; signature (COSE_Sign1 bytes)
 }
 
@@ -250,7 +252,7 @@ mtc-handshake-bundle = {
 
 ; Persistent Devnet Keystore (<data-dir>/devnet_keys.cbor, DevnetKeystoreRepr, 0600, atomic write)
 devnet-keys-file = {
-  1 => 7,               ; schema_version (STORAGE_SCHEMA_VERSION = 7)
+  1 => 8,               ; schema_version (STORAGE_SCHEMA_VERSION = 8)
   2 => tstr,            ; warning
   3 => bstr .size 32,   ; genesis_seed (all genesis keys are derived from domain-separated sub-seeds)
   ? 4 => bstr,          ; root_cert_der (genesis Root CA certificate, persisted after the ceremony)
@@ -288,12 +290,13 @@ faucet-opening = { 1 => credential, 2 => bstr .size 16, 3 => bool, 4 => bstr }  
 ; AccountStateRepr keys 1..=14 (is_l2_signer = 14), AcmeAuthzRepr key 12 = caa_checked_unix,
 ; GasRateStateRepr keys 1..=7 (reserve_epoch = 6, reserve_rate_uqtn = 7),
 ; FinalizedBlockSummaryRepr keys 1..=33 (28 timestamp_unix_ms, 29 gas_refunded, 30 emission_slots,
-; 31 aux_root, 32 system_ops_root, 33 system_op_kinds), and ChainLedgerSnapshotRepr keys 1..=28
+; 31 aux_root, 32 system_ops_root, 33 system_op_kinds), and ChainLedgerSnapshotRepr keys 1..=31
 ; (pending_syscalls = 15, total_gas_supply = 16, cumulative_gas_minted = 17,
 ; cumulative_gas_consumed = 18, gas_rate = 19, emission_ema = 20, reserve_rate_votes = 21,
 ; cumulative_gas_refunded = 22, identity_registry = 23, clock_genesis_unix_ms = 24,
 ; last_block_timestamp_ms = 25, staking_rewards = 26, pending_system_ops = 27,
-; used_dacme_attestations = 28).
+; used_dacme_attestations = 28, l2_signers = 29, committee_epochs = 30,
+; processed_fraud_proofs = 31).
 ```
 
 ---

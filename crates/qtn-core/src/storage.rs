@@ -1,4 +1,4 @@
-//! Atomic RFC 8949 Canonical CBOR Disk Persistence (`cbor2`, `schema_version = 7`).
+//! Atomic RFC 8949 Canonical CBOR Disk Persistence (`cbor2`, `schema_version = 8`).
 //!
 //! Persists single-host Devnet state across restarts so Root/ICA certificates, Passkey accounts,
 //! `QTN` balances, pure-BME `Gas` balances & rate controller state, delegations, SMT-CT transparency tree,
@@ -28,12 +28,11 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroize;
 
-/// Persisted CBOR schema version (`7`: genesis certificates in the keystore, prepaid `Gas` on
-/// queued syscalls, `SyscallFailed` receipts, the cumulative refund counter, the on-chain
-/// identity registry replacing the gateway-local ICCSA maps, the wall-clock slot clock, the
-/// staking reward ledger + `VALIDATOR_POOL` account, and `V7` block summaries with
-/// timestamp / aux root / refund / emission-slot fields).
-pub const STORAGE_SCHEMA_VERSION: u32 = 7;
+/// Persisted CBOR schema version (`8`: adds on-chain L2 signer registrations, `CommitteeEpochState`
+/// resharing sessions, and replay-protected `processed_fraud_proofs` on top of schema `7`'s genesis
+/// certificates, prepaid syscall `Gas`, `SyscallFailed` receipts, identity registry, wall-clock
+/// slot clock, staking reward ledger, and `V7` block summaries).
+pub const STORAGE_SCHEMA_VERSION: u32 = 8;
 
 /// `<data_dir>/devnet_keys.cbor` (encoded via `stable_codec::DevnetKeystoreRepr`).
 #[derive(Clone, Debug, PartialEq, Eq)]

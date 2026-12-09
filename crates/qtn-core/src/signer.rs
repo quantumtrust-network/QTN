@@ -22,16 +22,19 @@
 //!
 //! > **Attribution Notice**: given authentic shares and mask openings, culprit identification is
 //! > sound — a replica is listed only if its own share contradicts its own commitment — but NOT
-//! > complete (and on the current single-host TCP RPC in `p2p_node.rs`, `ThresholdSigShare` and
-//! > `DisputedSlotMask` responses are not yet signed by replica identity keys, so there is no
-//! > non-repudiable wire transcript either). The full-rank commitments are perfectly hiding over
-//! > `R_q` with a publicly invertible `B`, and therefore NOT binding against any malicious dealer
-//! > or replica; mask openings are also self-reported, so a replica can compensate a tampered
-//! > response through its blinding opening (`-B^{-1} A delta`) or through its own mask opening and
-//! > escape attribution. Such sabotage surfaces only as `AllSlotsRejected` or an empty culprit list
-//! > (pinned by `tests::compensated_tampering_evades_attribution`). Binding share verification
-//! > (BDLOP-style commitments or MACs), cross-checked openings, and authenticated replica responses
-//! > are required before slashing on it.
+//! > complete. On TCP RPC (`p2p_node.rs`), `ThresholdSigShare` and `DisputedSlotMask` responses
+//! > are `COSE_Sign1`-signed (`ML-DSA-65`) by each replica's identity key and verified by the
+//! > cluster. However, the full-rank commitments are perfectly hiding over `R_q` with a publicly
+//! > invertible `B`, and therefore NOT binding against a malicious dealer or replica; mask
+//! > openings are also self-reported. A replica that compensates a tampered response via
+//! > `-B^{-1} A delta` passes the Pedersen batch check, is immediately detected by the `HighBits`
+//! > agreement check ([`ThresholdSignError::CompensatedTamperingDetected`], distinguishing it from
+//! > normal rejection sampling with zero false positives), and awaits on-demand ZK dispute proofs
+//! > (`SignDisputeAir`, M3) for culprit attribution. A replica that lies in its self-reported mask
+//! > opening fails the batch check with an empty culprit list (pinned by
+//! > `tests::compensated_tampering_detected_but_still_needs_zk_attribution`). Binding share
+//! > commitments (Poseidon2 hash commitments + Plonky3 ZK proofs) and cross-checked openings are
+//! > required before slashing on tampered shares.
 
 use crate::dkg::{PqKeyTranscript, ReplicaState};
 use crate::ring::{
@@ -92,13 +95,89 @@ pub struct CombinedThresholdSignature {
     pub evaluated_slots: usize,
 }
 
+/// Total number of `HighBits` coefficients across all `K = 6` polynomials in one `ML-DSA-65` slot.
+pub const HIGH_BITS_TOTAL_COEFFS: usize = K * 256;
+
+/// Minimum matching `HighBits` coefficients (`>= 90%` of [`HIGH_BITS_TOTAL_COEFFS`]) expected on
+/// every honest slot — even slots that legitimately fail FIPS 204 norm rejection checks.
+///
+/// For any honest share, `A * z - c * t_full = w - c * s_2` with `||c * s_2||_inf <= BETA = 196`
+/// against `2 * GAMMA2 = 523,776`, so `> 99.9%` of the 1,536 coefficients match `w_1`. Any
+/// nonzero share perturbation `delta != 0` (even when compensated with `-B^{-1} A delta`) diffuses
+/// through dense uniform `A`, dropping agreement to `~1/16 (~96 / 1536 = 6.25%)`.
+pub const HIGH_BITS_AGREEMENT_MIN_COEFFS: usize = 1_382;
+
+/// Counts how many of the [`HIGH_BITS_TOTAL_COEFFS`] coefficients of `r1 = HighBits(A*z - c*t)`
+/// equal the published commitment `expected_w1`.
+pub fn high_bits_agreement_count(r1: &[Poly; K], expected_w1: &[Poly; K]) -> usize {
+    let mut matches = 0usize;
+    for k_idx in 0..K {
+        for n in 0..256 {
+            if r1[k_idx].0[n] == expected_w1[k_idx].0[n] {
+                matches += 1;
+            }
+        }
+    }
+    matches
+}
+
+/// Pluggable rejection-sampling aggregator decoupling threshold signing orchestration from how
+/// FIPS 204 norm checks and release-gate verification execute.
+///
+/// - `v0.5.0` default: [`IdealFunctionalityRejectionEvaluator`] (in-process aggregator).
+/// - M4 target: private MPC rejection evaluator (`crates/qtn-mpc`, Profile P2).
+pub trait RejectionEvaluator {
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_bundle(
+        &self,
+        transcript: &PqKeyTranscript,
+        pub_bundle: &PreSignatureBundlePublic,
+        signer_set: &[NodeId],
+        shares: &[ThresholdSigShareBundle],
+        slot_openings_for_audit: Option<&BTreeMap<NodeId, SlotMaskOpening>>,
+        replicas_for_audit: Option<&BTreeMap<NodeId, ReplicaState>>,
+        msg: &[u8],
+        ctx: &[u8],
+    ) -> Result<CombinedThresholdSignature, ThresholdSignError>;
+}
+
+/// Single-process ideal-functionality [`RejectionEvaluator`] wrapping
+/// [`aggregate_bundle_and_finalize`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct IdealFunctionalityRejectionEvaluator;
+
+impl RejectionEvaluator for IdealFunctionalityRejectionEvaluator {
+    fn evaluate_bundle(
+        &self,
+        transcript: &PqKeyTranscript,
+        pub_bundle: &PreSignatureBundlePublic,
+        signer_set: &[NodeId],
+        shares: &[ThresholdSigShareBundle],
+        slot_openings_for_audit: Option<&BTreeMap<NodeId, SlotMaskOpening>>,
+        replicas_for_audit: Option<&BTreeMap<NodeId, ReplicaState>>,
+        msg: &[u8],
+        ctx: &[u8],
+    ) -> Result<CombinedThresholdSignature, ThresholdSignError> {
+        aggregate_bundle_and_finalize(
+            transcript,
+            pub_bundle,
+            signer_set,
+            shares,
+            slot_openings_for_audit,
+            replicas_for_audit,
+            msg,
+            ctx,
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ThresholdSignError {
     /// Invalid quorum, duplicate node IDs, or malformed share dimensions.
     InvalidInput(String),
     /// All `B` parallel nonce slots failed the FIPS 204 rejection checks (`~2%` at `B = 18`:
     /// `ML-DSA-65` needs `~5.1` attempts per signature); the rejected candidates were zeroized
-    /// inside the aggregator. A replica that compensates a tampered share also ends up here.
+    /// inside the aggregator.
     AllSlotsRejected { bundle_width: usize },
     /// The batch commitment check failed for `disputed_slot`. `culprits` lists every replica
     /// whose share, unmasked with its own opening, contradicts its own commitment; it is empty
@@ -107,6 +186,16 @@ pub enum ThresholdSignError {
     MaliciousShareDetected {
         disputed_slot: usize,
         culprits: Vec<NodeId>,
+    },
+    /// The Pedersen batch check passed, yet `HighBits(A * z - c * t_full)` disagreed with the
+    /// published `w_1` far beyond the honest carry rate (`matching_high_bits < HIGH_BITS_AGREEMENT_MIN_COEFFS`),
+    /// proving a nonzero response perturbation (e.g. a Pedersen-compensated `-B^{-1} A delta`
+    /// attack) rather than legitimate FIPS 204 rejection sampling. The candidate `z_sum` was
+    /// zeroized; escalate to on-demand ZK dispute proofs (`SignDisputeAir`, M3) for culprit slashing.
+    CompensatedTamperingDetected {
+        disputed_slot: usize,
+        matching_high_bits: usize,
+        total_high_bits: usize,
     },
     /// Release gate: the independent `fips204` implementation rejected the winning candidate of
     /// `slot` under the committee public key. Points to an arithmetic, hint or encoding fault (or
@@ -384,6 +473,27 @@ pub fn aggregate_bundle_and_finalize(
             });
         }
 
+        // Algebraic `s_2` elimination reusing `lhs_a = A * z_sum` (already computed above):
+        // `w - c * s_2 = A * z - c * t_full (mod q)`.
+        // Even on honestly rejected slots, `HighBits(w - c * s_2)` agrees with `w_1` on `> 99.9%`
+        // of coefficients, whereas any nonzero perturbation (including `-B^{-1} A delta`
+        // Pedersen-compensated tampering) drops agreement to `~6.25%`.
+        let ct: [Poly; K] =
+            core::array::from_fn(|k_idx| poly_mul(&c_poly, &transcript.t_full[k_idx]));
+        let w_minus_cs2: [Poly; K] = core::array::from_fn(|k_idx| lhs_a[k_idx].sub(&ct[k_idx]));
+        let r1 = high_bits_vec(&w_minus_cs2);
+        let matching_high_bits = high_bits_agreement_count(&r1, &pub_bundle.slots_w1_polys[slot]);
+        if matching_high_bits < HIGH_BITS_AGREEMENT_MIN_COEFFS {
+            for p in &mut z_sum {
+                p.zeroize();
+            }
+            return Err(ThresholdSignError::CompensatedTamperingDetected {
+                disputed_slot: slot,
+                matching_high_bits,
+                total_high_bits: HIGH_BITS_TOTAL_COEFFS,
+            });
+        }
+
         // FIPS 204 Rejection Sampling Check 1: `||z||_inf < GAMMA1 - BETA`
         if vec_inf_norm(&z_sum) >= GAMMA1 - BETA {
             for p in &mut z_sum {
@@ -391,13 +501,6 @@ pub fn aggregate_bundle_and_finalize(
             }
             continue;
         }
-
-        // Algebraic s_2 elimination inside private aggregation boundary:
-        // `w - c*s_2 = A * z - c * t_full (mod q)` (raw `w` is never revealed!)
-        let az = mat_vec_mul(&transcript.a_hat, &z_sum);
-        let ct: [Poly; K] =
-            core::array::from_fn(|k_idx| poly_mul(&c_poly, &transcript.t_full[k_idx]));
-        let w_minus_cs2: [Poly; K] = core::array::from_fn(|k_idx| az[k_idx].sub(&ct[k_idx]));
 
         // FIPS 204 Rejection Sampling Check 2: `||LowBits(w - c*s_2)||_inf < GAMMA2 - BETA`
         let r0 = low_bits_centered_vec(&w_minus_cs2);
@@ -407,7 +510,6 @@ pub fn aggregate_bundle_and_finalize(
             }
             continue;
         }
-        let r1 = high_bits_vec(&w_minus_cs2);
         if r1 != pub_bundle.slots_w1_polys[slot] {
             for p in &mut z_sum {
                 p.zeroize();
@@ -787,14 +889,14 @@ mod tests {
 
     /// Characterizes the module-level Attribution Notice (and the caveat in `dkg.rs`): the
     /// full-rank commitments are perfectly hiding and therefore NOT binding, and mask openings are
-    /// self-reported. Replica #2 shifts its response by `delta` and
-    /// (1) compensates its blinding opening with `-B^{-1} A delta`: every check passes and the
-    ///     aggregator can only report the bundle as rejected; or
+    /// self-reported. Replica #2 shifts its response by `delta` and:
+    /// (1) compensates its blinding opening with `-B^{-1} A delta`: the Pedersen batch check
+    ///     passes, yet the Slot-0 `HighBits` agreement check immediately distinguishes the attack
+    ///     from honest rejection (`CompensatedTamperingDetected`, ~96/1536 matches vs >1500/1536
+    ///     for honest slots); culprit attribution still requires on-demand ZK proofs (`M3`); or
     /// (2) reports a matching mask opening: the batch check fails but nobody is blamed.
-    /// Replace this test once binding share verification (BDLOP-style short-randomness commitments
-    /// or MACs) and cross-checked openings exist.
     #[test]
-    fn compensated_tampering_evades_attribution() {
+    fn compensated_tampering_detected_but_still_needs_zk_attribution() {
         let (tr, reps, mut rng) = committee(3, 5, 13);
         let set = [1u32, 2, 3];
         let msg: &[u8] = b"sabotage";
@@ -821,10 +923,24 @@ mod tests {
             }
         }
         let verdict = aggregate_bundle_and_finalize(&tr, &bundle.0, &set, &shares, None, Some(&reps), msg, b"");
-        assert_eq!(verdict.unwrap_err(), ThresholdSignError::AllSlotsRejected { bundle_width: 18 });
+        match verdict.unwrap_err() {
+            ThresholdSignError::CompensatedTamperingDetected {
+                disputed_slot,
+                matching_high_bits,
+                total_high_bits,
+            } => {
+                assert_eq!(disputed_slot, 0);
+                assert_eq!(total_high_bits, HIGH_BITS_TOTAL_COEFFS);
+                assert!(
+                    matching_high_bits < 256,
+                    "expected ~6.25% random matches (~96/1536), got {matching_high_bits}"
+                );
+            }
+            other => panic!("expected CompensatedTamperingDetected, got {other:?}"),
+        }
         let c0 = challenge(&tr, &bundle.0, 0, msg, b"");
         let culprits = identify_cheaters_with_ephemeral_masks(&tr, &bundle.0, &set, &shares, 0, &c0, Some(&slot_openings(&reps, &set, bundle.0.bundle_id, 0)), None);
-        assert!(culprits.is_empty(), "tampering by #2 is invisible to the audit");
+        assert!(culprits.is_empty(), "Pedersen audit alone cannot attribute #2 without ZK");
 
         // Route (2): tamper with slot 0 and self-report a mask opening that absorbs `delta`.
         let mut lied = honest;
@@ -836,6 +952,32 @@ mod tests {
         assert_eq!(
             verdict.unwrap_err(),
             ThresholdSignError::MaliciousShareDetected { disputed_slot: 0, culprits: vec![] }
+        );
+    }
+
+    /// Honest rejected slots must NEVER trigger `CompensatedTamperingDetected`: every honest slot
+    /// (even when rejected by FIPS 204 `||z||` or `||r_0||` bounds) achieves `> 99%` `HighBits`
+    /// agreement with `w_1`.
+    #[test]
+    fn high_bits_agreement_has_zero_false_positives_on_honest_rejected_slots() {
+        let (tr, reps, mut rng) = committee(3, 5, 0xA11B_1751);
+        let set = [1u32, 3, 5];
+        let evaluator = IdealFunctionalityRejectionEvaluator;
+        let mut rejected_bundles = 0usize;
+        for bundle_id in 1..=60u64 {
+            let bundle = PqPreSignatureStash::generate_bundle_with_id(bundle_id, &tr, 1, MODE, &mut rng);
+            let shares = share_bundles(&tr, &reps, &bundle, &set, b"honest-msg", b"");
+            match evaluator.evaluate_bundle(&tr, &bundle.0, &set, &shares, None, None, b"honest-msg", b"") {
+                Ok(_) => {}
+                Err(ThresholdSignError::AllSlotsRejected { bundle_width: 1 }) => {
+                    rejected_bundles += 1;
+                }
+                Err(other) => panic!("honest slot triggered unexpected error: {other:?}"),
+            }
+        }
+        assert!(
+            rejected_bundles >= 30,
+            "expected ~80% honest single-slot rejections, saw only {rejected_bundles}"
         );
     }
 

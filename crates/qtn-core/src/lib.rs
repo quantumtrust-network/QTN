@@ -3,6 +3,7 @@ pub mod acme_server;
 pub mod block;
 pub mod chain_kernel;
 pub mod clock;
+pub mod committee;
 pub mod csr;
 pub mod dkg;
 pub mod fast_plane;
@@ -5904,5 +5905,832 @@ mod tests {
         };
         assert!(err.contains("do not match verified devnet_keys.cbor"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_committee_epoch_lifecycle_reshare_selftest_and_replay() {
+        use crate::chain_kernel::ChainLedgerSnapshot;
+        use crate::clock::{unix_now_ms, ChainClock, SLOT_MS};
+        use crate::committee::{
+            CommitteeEpochPhase, CommitteeEpochState, ThresholdKeySlot, ML_KEM_768_EK_BYTES,
+            ML_KEM_MODULUS, RESHARE_SELFTEST_SIG_CTX,
+        };
+        use crate::stable_codec::{from_compact_slice, to_canonical_compact_vec};
+        use serde_bytes::{ByteArray, ByteBuf};
+        use sha3::{Digest as _, Sha3_256};
+
+        let make_kem_ek = |seed: u8| -> Vec<u8> {
+            let mut ek = vec![0u8; ML_KEM_768_EK_BYTES];
+            for (i, chunk) in ek[..1_152].chunks_exact_mut(3).enumerate() {
+                let c0 = ((i as u16).wrapping_mul(13).wrapping_add(seed as u16)) % ML_KEM_MODULUS;
+                let c1 = ((i as u16).wrapping_mul(29).wrapping_add((seed as u16) * 5)) % ML_KEM_MODULUS;
+                chunk[0] = (c0 & 0xFF) as u8;
+                chunk[1] = ((c0 >> 8) as u8) | (((c1 & 0x0F) as u8) << 4);
+                chunk[2] = (c1 >> 4) as u8;
+            }
+            ek[1_152..].fill(seed);
+            ek
+        };
+
+        let mut rng = ChaCha20Rng::seed_from_u64(0xC0AA_177E);
+        let (mut chain, _) = boot_test_sovereign_chain();
+        let proposer = AccountId::GATEWAY_PROPOSER;
+
+        // Open 5 accounts with 150 QTN locked bond (>= 100 QTN L2 minimum) + 1 under-bonded account.
+        let mut signers = Vec::new();
+        for idx in 1..=5u8 {
+            let cid = format!("s{idx}");
+            let (acct, sk) = open_test_staker(&mut chain, &mut rng, &cid, 150 * MICRO_QTN);
+            chain.faucet_credit_devnet(acct, None, 0, 0, 500).unwrap();
+            let (auth_pk, _auth_sk) = keygen_ml_dsa_65(&mut rng);
+            signers.push((acct, cid, sk, auth_pk.into_bytes(), make_kem_ek(idx), 1u64));
+        }
+        let (low_bond, low_sk) = open_test_staker(&mut chain, &mut rng, "low", 50 * MICRO_QTN);
+        chain.faucet_credit_devnet(low_bond, None, 0, 0, 500).unwrap();
+
+        // Reject under-bonded L2 signer registration and malformed ML-KEM-768 EK (coeff >= 3329).
+        let low_tx = sign_passkey_tx(
+            low_bond,
+            "low",
+            1,
+            SystemPrimitivePayload::RegisterL2Signer {
+                auth_pk: ByteArray::new(signers[0].3),
+                kem_ek: ByteBuf::from(make_kem_ek(9)),
+                endpoint_hint: "10.0.0.1:9000".into(),
+            },
+            Some(&low_sk),
+            None,
+        );
+        assert!(chain
+            .produce_and_finalize_block(proposer, vec![low_tx])
+            .unwrap_err()
+            .contains("L2_SIGNER_BOND_REQUIRED"));
+
+        let mut bad_ek = make_kem_ek(1);
+        bad_ek[1] |= 0xF0;
+        bad_ek[2] = 0xFF;
+        let bad_ek_tx = sign_passkey_tx(
+            signers[0].0,
+            &signers[0].1,
+            1,
+            SystemPrimitivePayload::RegisterL2Signer {
+                auth_pk: ByteArray::new(signers[0].3),
+                kem_ek: ByteBuf::from(bad_ek),
+                endpoint_hint: "10.0.0.1:9000".into(),
+            },
+            Some(&signers[0].2),
+            None,
+        );
+        assert!(chain
+            .produce_and_finalize_block(proposer, vec![bad_ek_tx])
+            .unwrap_err()
+            .contains("INVALID_ML_KEM_768_EK"));
+
+        // Register all 5 L2 signers in one block.
+        let mut reg_txs = Vec::new();
+        for (i, s) in signers.iter_mut().enumerate() {
+            reg_txs.push(sign_passkey_tx(
+                s.0,
+                &s.1,
+                s.5,
+                SystemPrimitivePayload::RegisterL2Signer {
+                    auth_pk: ByteArray::new(s.3),
+                    kem_ek: ByteBuf::from(s.4.clone()),
+                    endpoint_hint: format!("10.0.0.{}:9100", i + 1),
+                },
+                Some(&s.2),
+                None,
+            ));
+            s.5 += 1;
+        }
+        let b_reg = chain.produce_and_finalize_block(proposer, reg_txs).unwrap();
+        verify_finalized_block(&b_reg, None, &chain.fast_consensus.pk).unwrap();
+        assert_eq!(chain.l2_signers.len(), 5);
+        assert!(signers.iter().all(|s| chain.accounts[&s.0].is_l2_signer));
+
+        // Bootstrap epoch 1 (2-of-3 on {s1, s2, s3}) backed by a real ML-DSA-65 threshold key.
+        let (tr1, reps1) = run_distributed_keygen("ica-epoch-1", 2, 3, &mut rng);
+        let init_members: BTreeMap<NodeId, AccountId> =
+            [(1, signers[0].0), (2, signers[1].0), (3, signers[2].0)].into();
+        let init_comms: BTreeMap<NodeId, ByteArray<32>> = (1..=3u32)
+            .map(|id| (id, ByteArray::new([id as u8; 32])))
+            .collect();
+        chain
+            .bootstrap_committee_epoch(CommitteeEpochState {
+                key_slot: ThresholdKeySlot::Ica,
+                epoch: 1,
+                threshold: 2,
+                public_key_bytes: ByteBuf::from(tr1.pk_bytes.to_vec()),
+                members: init_members,
+                share_commitments: init_comms,
+                pending_reshare: None,
+            })
+            .unwrap();
+
+        // Snapshot before rotation for deterministic `replay_block` verification of Phase 1 & 2.
+        let pre_rot_snap = to_canonical_compact_vec(&chain.export_ledger_snapshot()).unwrap();
+        let mut phase12_blocks = Vec::new();
+
+        // Phase 1: propose 2-of-3 -> 3-of-4 rotation onto {s1, s2, s4, s5}.
+        let target_members: BTreeMap<NodeId, AccountId> = [
+            (1, signers[0].0),
+            (2, signers[1].0),
+            (3, signers[3].0),
+            (4, signers[4].0),
+        ]
+        .into();
+        let prop_tx = sign_passkey_tx(
+            signers[0].0,
+            &signers[0].1,
+            signers[0].5,
+            SystemPrimitivePayload::ProposeCommitteeRotation {
+                key_slot: ThresholdKeySlot::Ica,
+                target_members: target_members.clone(),
+                new_threshold: 3,
+            },
+            Some(&signers[0].2),
+            None,
+        );
+        signers[0].5 += 1;
+        let b1 = chain.produce_and_finalize_block(proposer, vec![prop_tx]).unwrap();
+        verify_finalized_block(&b1, Some(&b_reg), &chain.fast_consensus.pk).unwrap();
+        phase12_blocks.push(b1.clone());
+
+        // Dealers 1 and 2 submit valid dealings -> auto-transitions into ComplaintWindow.
+        let mut deal_txs = Vec::new();
+        for (idx, dealer_id) in [(0usize, 1u32), (1usize, 2u32)] {
+            let sub_comms: BTreeMap<NodeId, ByteArray<32>> = (1..=4u32)
+                .map(|j| (j, ByteArray::new([(dealer_id as u8) * 10 + j as u8; 32])))
+                .collect();
+            let ct_digests: BTreeMap<NodeId, ByteArray<32>> = (1..=4u32)
+                .map(|j| {
+                    let ct = format!("ct-{dealer_id}-{j}");
+                    (j, ByteArray::new(Sha3_256::digest(ct.as_bytes()).into()))
+                })
+                .collect();
+            let s = &mut signers[idx];
+            deal_txs.push(sign_passkey_tx(
+                s.0,
+                &s.1,
+                s.5,
+                SystemPrimitivePayload::SubmitReshareDealing {
+                    key_slot: ThresholdKeySlot::Ica,
+                    target_epoch: 2,
+                    dealer_id,
+                    subshare_commitments: sub_comms,
+                    ciphertext_digests: ct_digests,
+                    deal_proof: ByteBuf::from(vec![0xDE, 0xA1, dealer_id as u8]),
+                },
+                Some(&s.2),
+                None,
+            ));
+            s.5 += 1;
+        }
+        let b2 = chain.produce_and_finalize_block(proposer, deal_txs).unwrap();
+        verify_finalized_block(&b2, Some(&b1), &chain.fast_consensus.pk).unwrap();
+        phase12_blocks.push(b2.clone());
+
+        let cw_deadline = match chain.committee_epochs[&ThresholdKeySlot::Ica]
+            .pending_reshare
+            .as_ref()
+            .unwrap()
+            .phase
+        {
+            CommitteeEpochPhase::ComplaintWindow { deadline_height } => deadline_height,
+            ref other => panic!("expected ComplaintWindow, got {other:?}"),
+        };
+
+        // Premature AdvanceResharePhase before deadline must fail.
+        let early_adv = sign_passkey_tx(
+            signers[0].0,
+            &signers[0].1,
+            signers[0].5,
+            SystemPrimitivePayload::AdvanceResharePhase {
+                key_slot: ThresholdKeySlot::Ica,
+            },
+            Some(&signers[0].2),
+            None,
+        );
+        assert!(chain
+            .produce_and_finalize_block(proposer, vec![early_adv])
+            .unwrap_err()
+            .contains("RESHARE_PHASE_NOT_DUE"));
+
+        // Replay Phase 1 blocks from pre-rotation snapshot.
+        let (mut replayer, _) = boot_test_sovereign_chain();
+        let snap1: ChainLedgerSnapshot = from_compact_slice(&pre_rot_snap).unwrap();
+        replayer.restore_ledger_snapshot(snap1).unwrap();
+        for blk in &phase12_blocks {
+            replayer.replay_block(blk, &chain.fast_consensus.pk).unwrap();
+        }
+        assert_eq!(replayer.aux_root(), chain.aux_root());
+
+        // Jump wall clock past ComplaintWindow deadline, snapshot for Phase 3 & 4 replay.
+        chain.clock = ChainClock::WallClock {
+            genesis_unix_ms: unix_now_ms() - (cw_deadline + 5) * SLOT_MS,
+        };
+        let pre_phase34_snap = to_canonical_compact_vec(&chain.export_ledger_snapshot()).unwrap();
+        let mut phase34_blocks = Vec::new();
+
+        let adv_tx = sign_passkey_tx(
+            signers[0].0,
+            &signers[0].1,
+            signers[0].5,
+            SystemPrimitivePayload::AdvanceResharePhase {
+                key_slot: ThresholdKeySlot::Ica,
+            },
+            Some(&signers[0].2),
+            None,
+        );
+        signers[0].5 += 1;
+        let b3 = chain.produce_and_finalize_block(proposer, vec![adv_tx]).unwrap();
+        verify_finalized_block(&b3, Some(&b2), &chain.fast_consensus.pk).unwrap();
+        phase34_blocks.push(b3.clone());
+        assert!(matches!(
+            chain.committee_epochs[&ThresholdKeySlot::Ica]
+                .pending_reshare
+                .as_ref()
+                .unwrap()
+                .phase,
+            CommitteeEpochPhase::Accumulating { .. }
+        ));
+
+        // Phase 3: all 4 incoming members commit their new-epoch commitments -> auto SelfTest.
+        let mut commit_txs = Vec::new();
+        for (recv_id, signer_idx) in [(1u32, 0usize), (2, 1), (3, 3), (4, 4)] {
+            let s = &mut signers[signer_idx];
+            commit_txs.push(sign_passkey_tx(
+                s.0,
+                &s.1,
+                s.5,
+                SystemPrimitivePayload::CommitResharedEpoch {
+                    key_slot: ThresholdKeySlot::Ica,
+                    target_epoch: 2,
+                    receiver_id: recv_id,
+                    new_share_commitment: ByteArray::new([0xE2 + recv_id as u8; 32]),
+                    acc_proof: ByteBuf::from(vec![0xAC, 0xC0, recv_id as u8]),
+                },
+                Some(&s.2),
+                None,
+            ));
+            s.5 += 1;
+        }
+        let b4 = chain.produce_and_finalize_block(proposer, commit_txs).unwrap();
+        verify_finalized_block(&b4, Some(&b3), &chain.fast_consensus.pk).unwrap();
+        phase34_blocks.push(b4.clone());
+
+        let selftest_digest = *chain.committee_epochs[&ThresholdKeySlot::Ica]
+            .pending_reshare
+            .as_ref()
+            .unwrap()
+            .test_message_digest;
+        assert!(matches!(
+            chain.committee_epochs[&ThresholdKeySlot::Ica]
+                .pending_reshare
+                .as_ref()
+                .unwrap()
+                .phase,
+            CommitteeEpochPhase::SelfTest { .. }
+        ));
+
+        // Phase 4: reshare real ML-DSA-65 shares (2-of-3 -> 3-of-4) and sign the self-test digest.
+        let (tr2, reps2) =
+            reshare_to_new_committee(&tr1, &reps1, &[1, 2], 3, 4, &mut rng).unwrap();
+        let new_quorum = [1u32, 3, 4];
+        let mut stash = PqPreSignatureStash::new(4);
+        let mut selftest_sig = None;
+        for _ in 0..8 {
+            stash.replenish_bundle(
+                &tr2,
+                &reps2,
+                18,
+                NonceSamplingMode::MpcUniformDealerSum { num_dealers: 2 },
+                &mut rng,
+            );
+            let (pub_b, nonces) = stash.consume_bundle().unwrap();
+            let shares: Vec<_> = new_quorum
+                .iter()
+                .map(|&id| {
+                    replica_create_sig_share_bundle(
+                        &tr2,
+                        &reps2[&id],
+                        &pub_b,
+                        &nonces[&id],
+                        &new_quorum,
+                        &selftest_digest,
+                        RESHARE_SELFTEST_SIG_CTX,
+                    )
+                })
+                .collect();
+            if let Ok(done) = aggregate_bundle_and_finalize(
+                &tr2,
+                &pub_b,
+                &new_quorum,
+                &shares,
+                None,
+                None,
+                &selftest_digest,
+                RESHARE_SELFTEST_SIG_CTX,
+            ) {
+                selftest_sig = Some(done.signature);
+                break;
+            }
+        }
+        let valid_sig = selftest_sig.expect("new 3-of-4 committee produced valid self-test sig");
+
+        // Corrupted self-test signature must be rejected by the independent fips204 check.
+        let mut bad_sig = valid_sig;
+        bad_sig[0] ^= 0xFF;
+        let bad_act = sign_passkey_tx(
+            signers[0].0,
+            &signers[0].1,
+            signers[0].5,
+            SystemPrimitivePayload::ActivateResharedEpoch {
+                key_slot: ThresholdKeySlot::Ica,
+                target_epoch: 2,
+                test_msg_sig: ByteBuf::from(bad_sig.to_vec()),
+            },
+            Some(&signers[0].2),
+            None,
+        );
+        assert!(chain
+            .produce_and_finalize_block(proposer, vec![bad_act])
+            .unwrap_err()
+            .contains("SELFTEST_SIG_REJECTED"));
+
+        // Valid self-test signature promotes epoch 2 atomically.
+        let ok_act = sign_passkey_tx(
+            signers[0].0,
+            &signers[0].1,
+            signers[0].5,
+            SystemPrimitivePayload::ActivateResharedEpoch {
+                key_slot: ThresholdKeySlot::Ica,
+                target_epoch: 2,
+                test_msg_sig: ByteBuf::from(valid_sig.to_vec()),
+            },
+            Some(&signers[0].2),
+            None,
+        );
+        signers[0].5 += 1;
+        let b5 = chain.produce_and_finalize_block(proposer, vec![ok_act]).unwrap();
+        verify_finalized_block(&b5, Some(&b4), &chain.fast_consensus.pk).unwrap();
+        phase34_blocks.push(b5.clone());
+
+        let promoted = &chain.committee_epochs[&ThresholdKeySlot::Ica];
+        assert_eq!((promoted.epoch, promoted.threshold), (2, 3));
+        assert_eq!(promoted.members, target_members);
+        assert!(promoted.pending_reshare.is_none());
+
+        // Replay Phase 3 & 4 blocks and verify V8 snapshot round-trip + reward pool solvency.
+        let (mut replayer2, _) = boot_test_sovereign_chain();
+        let snap2: ChainLedgerSnapshot = from_compact_slice(&pre_phase34_snap).unwrap();
+        replayer2.restore_ledger_snapshot(snap2).unwrap();
+        for blk in &phase34_blocks {
+            replayer2.replay_block(blk, &chain.fast_consensus.pk).unwrap();
+        }
+        assert_eq!(replayer2.aux_root(), chain.aux_root());
+        assert_eq!(replayer2.committee_epochs, chain.committee_epochs);
+        assert_reward_pools_solvent(&chain);
+
+        let full_cbor = to_canonical_compact_vec(&chain.export_ledger_snapshot()).unwrap();
+        let decoded: ChainLedgerSnapshot = from_compact_slice(&full_cbor).unwrap();
+        let (mut restored, _) = boot_test_sovereign_chain();
+        restored.restore_ledger_snapshot(decoded).unwrap();
+        assert_eq!(restored.aux_root(), chain.aux_root());
+        assert_eq!(restored.committee_epochs, chain.committee_epochs);
+        assert_eq!(restored.l2_signers, chain.l2_signers);
+    }
+
+    #[test]
+    fn test_committee_dispute_timeout_and_equivocation_slashing_with_replay() {
+        use crate::chain_kernel::ChainLedgerSnapshot;
+        use crate::clock::{unix_now_ms, ChainClock, SLOT_MS};
+        use crate::committee::{
+            CommitteeEpochPhase, CommitteeEpochState, SigningFraudEvidence, ThresholdKeySlot,
+            ML_KEM_768_EK_BYTES, ML_KEM_MODULUS,
+        };
+        use crate::p2p_node::WireSigShareBundle;
+        use crate::ring::{Poly, K, L};
+        use crate::signer::ThresholdSigShareBundle;
+        use crate::stable_codec::{from_compact_slice, to_canonical_compact_vec};
+        use serde_bytes::{ByteArray, ByteBuf};
+        use sha3::{Digest as _, Sha3_256};
+
+        let make_kem_ek = |seed: u8| -> Vec<u8> {
+            let mut ek = vec![0u8; ML_KEM_768_EK_BYTES];
+            for (i, chunk) in ek[..1_152].chunks_exact_mut(3).enumerate() {
+                let c0 = ((i as u16).wrapping_mul(19).wrapping_add(seed as u16)) % ML_KEM_MODULUS;
+                let c1 = ((i as u16).wrapping_mul(37).wrapping_add((seed as u16) * 7)) % ML_KEM_MODULUS;
+                chunk[0] = (c0 & 0xFF) as u8;
+                chunk[1] = ((c0 >> 8) as u8) | (((c1 & 0x0F) as u8) << 4);
+                chunk[2] = (c1 >> 4) as u8;
+            }
+            ek[1_152..].fill(seed);
+            ek
+        };
+        let assert_supply_conserved = |c: &QuantumTrustChain| {
+            let sum: u64 = c.accounts.values().fold(0u64, |acc, a| {
+                acc + a.liquid_uqtn + a.locked_bond_uqtn + a.delegated_uqtn + a.unbonding_uqtn
+            });
+            assert_eq!(sum, c.total_liquid_and_locked_supply_uqtn, "QTN supply conservation");
+        };
+
+        let mut rng = ChaCha20Rng::seed_from_u64(0x51A5_4001);
+        let (mut chain, _) = boot_test_sovereign_chain();
+        let proposer = AccountId::GATEWAY_PROPOSER;
+
+        // Open and register 6 L2 signers with 200 QTN bond each.
+        let mut signers = Vec::new();
+        for idx in 1..=6u8 {
+            let cid = format!("l2-{idx}");
+            let (acct, sk) = open_test_staker(&mut chain, &mut rng, &cid, 200 * MICRO_QTN);
+            chain.faucet_credit_devnet(acct, None, 0, 0, 500).unwrap();
+            let (auth_pk, auth_sk) = keygen_ml_dsa_65(&mut rng);
+            signers.push((
+                acct,
+                cid,
+                sk,
+                auth_pk.into_bytes(),
+                auth_sk.into_bytes(),
+                make_kem_ek(idx),
+                1u64,
+            ));
+        }
+        let mut reg_txs = Vec::new();
+        for (i, s) in signers.iter_mut().enumerate() {
+            reg_txs.push(sign_passkey_tx(
+                s.0,
+                &s.1,
+                s.6,
+                SystemPrimitivePayload::RegisterL2Signer {
+                    auth_pk: ByteArray::new(s.3),
+                    kem_ek: ByteBuf::from(s.5.clone()),
+                    endpoint_hint: format!("10.1.0.{}:9200", i + 1),
+                },
+                Some(&s.2),
+                None,
+            ));
+            s.6 += 1;
+        }
+        let _ = chain.produce_and_finalize_block(proposer, reg_txs).unwrap();
+
+        let (tr_root, _) = run_distributed_keygen("root-slash-test", 2, 3, &mut rng);
+        chain
+            .bootstrap_committee_epoch(CommitteeEpochState {
+                key_slot: ThresholdKeySlot::Root,
+                epoch: 1,
+                threshold: 2,
+                public_key_bytes: ByteBuf::from(tr_root.pk_bytes.to_vec()),
+                members: [(1, signers[0].0), (2, signers[1].0), (3, signers[2].0)].into(),
+                share_commitments: (1..=3u32)
+                    .map(|id| (id, ByteArray::new([id as u8; 32])))
+                    .collect(),
+                pending_reshare: None,
+            })
+            .unwrap();
+        chain
+            .bootstrap_committee_epoch(CommitteeEpochState {
+                key_slot: ThresholdKeySlot::VetKd,
+                epoch: 1,
+                threshold: 2,
+                public_key_bytes: ByteBuf::from(vec![0x7E; 32]),
+                members: [(1, signers[0].0), (2, signers[2].0), (3, signers[5].0)].into(),
+                share_commitments: (1..=3u32)
+                    .map(|id| (id, ByteArray::new([0x80 + id as u8; 32])))
+                    .collect(),
+                pending_reshare: None,
+            })
+            .unwrap();
+
+        let snap_before_slashes = to_canonical_compact_vec(&chain.export_ledger_snapshot()).unwrap();
+        let mut blocks = Vec::new();
+
+        // A. False complaint slashes complainant s4 by 25% (50 QTN) and keeps 28-day cooldown flag.
+        let ct_valid = b"valid-mlkem768-ciphertext-for-s4".to_vec();
+        let ct_valid_digest: [u8; 32] = Sha3_256::digest(&ct_valid).into();
+        let t_a: BTreeMap<NodeId, AccountId> =
+            [(1, signers[0].0), (2, signers[1].0), (3, signers[3].0)].into();
+        let mut txs_a = vec![sign_passkey_tx(
+            signers[0].0,
+            &signers[0].1,
+            signers[0].6,
+            SystemPrimitivePayload::ProposeCommitteeRotation {
+                key_slot: ThresholdKeySlot::Root,
+                target_members: t_a,
+                new_threshold: 2,
+            },
+            Some(&signers[0].2),
+            None,
+        )];
+        signers[0].6 += 1;
+        for (idx, d_id) in [(0usize, 1u32), (1usize, 2u32)] {
+            let s = &mut signers[idx];
+            txs_a.push(sign_passkey_tx(
+                s.0,
+                &s.1,
+                s.6,
+                SystemPrimitivePayload::SubmitReshareDealing {
+                    key_slot: ThresholdKeySlot::Root,
+                    target_epoch: 2,
+                    dealer_id: d_id,
+                    subshare_commitments: (1..=3u32).map(|j| (j, ByteArray::new([j as u8; 32]))).collect(),
+                    ciphertext_digests: (1..=3u32).map(|j| (j, ByteArray::new(ct_valid_digest))).collect(),
+                    deal_proof: ByteBuf::from(vec![0xAA, d_id as u8]),
+                },
+                Some(&s.2),
+                None,
+            ));
+            s.6 += 1;
+        }
+        txs_a.push(sign_passkey_tx(
+            signers[3].0,
+            &signers[3].1,
+            signers[3].6,
+            SystemPrimitivePayload::FileReshareComplaint {
+                key_slot: ThresholdKeySlot::Root,
+                target_epoch: 2,
+                dealer_id: 1,
+                receiver_id: 3,
+            },
+            Some(&signers[3].2),
+            None,
+        ));
+        signers[3].6 += 1;
+        txs_a.push(sign_passkey_tx(
+            signers[0].0,
+            &signers[0].1,
+            signers[0].6,
+            SystemPrimitivePayload::RespondReshareComplaint {
+                key_slot: ThresholdKeySlot::Root,
+                target_epoch: 2,
+                receiver_id: 3,
+                kem_seed_m: ByteArray::new([0x33u8; 32]),
+                ciphertext_bytes: ByteBuf::from(ct_valid.clone()),
+            },
+            Some(&signers[0].2),
+            None,
+        ));
+        signers[0].6 += 1;
+        let ba = chain.produce_and_finalize_block(proposer, txs_a).unwrap();
+        verify_finalized_block(&ba, None, &chain.fast_consensus.pk).unwrap();
+        blocks.push(ba.clone());
+        assert_eq!(chain.accounts[&signers[3].0].locked_bond_uqtn, 150 * MICRO_QTN);
+        assert!(!chain.l2_signers[&signers[3].0].active);
+        assert!(chain.accounts[&signers[3].0].is_l2_signer, "28d cooldown stays locked");
+        assert!(chain.committee_epochs[&ThresholdKeySlot::Root].pending_reshare.is_none());
+        assert_supply_conserved(&chain);
+
+        // Slashed signer cannot self-reactivate via RegisterL2Signer.
+        let rej_tx = sign_passkey_tx(
+            signers[3].0,
+            &signers[3].1,
+            signers[3].6,
+            SystemPrimitivePayload::RegisterL2Signer {
+                auth_pk: ByteArray::new(signers[3].3),
+                kem_ek: ByteBuf::from(signers[3].5.clone()),
+                endpoint_hint: "10.1.0.4:9200".into(),
+            },
+            Some(&signers[3].2),
+            None,
+        );
+        assert!(chain
+            .produce_and_finalize_block(proposer, vec![rej_tx])
+            .unwrap_err()
+            .contains("L2_SIGNER_JAILED_AFTER_SLASH"));
+
+        // B. Bad ciphertext response slashes dealer s2 by 25% (50 QTN).
+        let t_b: BTreeMap<NodeId, AccountId> =
+            [(1, signers[0].0), (2, signers[1].0), (3, signers[4].0)].into();
+        let mut txs_b = vec![sign_passkey_tx(
+            signers[0].0,
+            &signers[0].1,
+            signers[0].6,
+            SystemPrimitivePayload::ProposeCommitteeRotation {
+                key_slot: ThresholdKeySlot::Root,
+                target_members: t_b,
+                new_threshold: 2,
+            },
+            Some(&signers[0].2),
+            None,
+        )];
+        signers[0].6 += 1;
+        for (idx, d_id) in [(0usize, 1u32), (1usize, 2u32)] {
+            let s = &mut signers[idx];
+            txs_b.push(sign_passkey_tx(
+                s.0,
+                &s.1,
+                s.6,
+                SystemPrimitivePayload::SubmitReshareDealing {
+                    key_slot: ThresholdKeySlot::Root,
+                    target_epoch: 2,
+                    dealer_id: d_id,
+                    subshare_commitments: (1..=3u32).map(|j| (j, ByteArray::new([j as u8; 32]))).collect(),
+                    ciphertext_digests: (1..=3u32).map(|j| (j, ByteArray::new(ct_valid_digest))).collect(),
+                    deal_proof: ByteBuf::from(vec![0xBB, d_id as u8]),
+                },
+                Some(&s.2),
+                None,
+            ));
+            s.6 += 1;
+        }
+        txs_b.push(sign_passkey_tx(
+            signers[4].0,
+            &signers[4].1,
+            signers[4].6,
+            SystemPrimitivePayload::FileReshareComplaint {
+                key_slot: ThresholdKeySlot::Root,
+                target_epoch: 2,
+                dealer_id: 2,
+                receiver_id: 3,
+            },
+            Some(&signers[4].2),
+            None,
+        ));
+        signers[4].6 += 1;
+        txs_b.push(sign_passkey_tx(
+            signers[1].0,
+            &signers[1].1,
+            signers[1].6,
+            SystemPrimitivePayload::RespondReshareComplaint {
+                key_slot: ThresholdKeySlot::Root,
+                target_epoch: 2,
+                receiver_id: 3,
+                kem_seed_m: ByteArray::new([0x44u8; 32]),
+                ciphertext_bytes: ByteBuf::from(b"tampered-ciphertext-wrong-digest".to_vec()),
+            },
+            Some(&signers[1].2),
+            None,
+        ));
+        signers[1].6 += 1;
+        let bb = chain.produce_and_finalize_block(proposer, txs_b).unwrap();
+        verify_finalized_block(&bb, Some(&ba), &chain.fast_consensus.pk).unwrap();
+        blocks.push(bb.clone());
+        assert_eq!(chain.accounts[&signers[1].0].locked_bond_uqtn, 150 * MICRO_QTN);
+        assert!(!chain.l2_signers[&signers[1].0].active);
+        assert_supply_conserved(&chain);
+
+        // C. Cryptographic COSE_Sign1 bundle equivocation slashes s1 by 50% (100 QTN).
+        let sh = ThresholdSigShareBundle {
+            node_id: 1,
+            bundle_id: 999,
+            masked_z_shares: vec![[Poly::ZERO; L]],
+            masked_blind_shares: vec![[Poly::ZERO; K]],
+        };
+        let b_ev1 = WireSigShareBundle::from_signed(&sh, &[1, 2, 3], b"tbs-one", &signers[0].4).unwrap();
+        let b_ev2 = WireSigShareBundle::from_signed(&sh, &[1, 2, 3], b"tbs-two", &signers[0].4).unwrap();
+        let ev_cbor = cbor2::to_canonical_vec(&SigningFraudEvidence::BundleEquivocation {
+            node_id: 1,
+            bundle_a: b_ev1,
+            signer_set_a: vec![1, 2, 3],
+            tbs_a: ByteBuf::from(b"tbs-one".to_vec()),
+            bundle_b: b_ev2,
+            signer_set_b: vec![1, 2, 3],
+            tbs_b: ByteBuf::from(b"tbs-two".to_vec()),
+        })
+        .unwrap();
+        let fraud_tx = sign_passkey_tx(
+            signers[4].0,
+            &signers[4].1,
+            signers[4].6,
+            SystemPrimitivePayload::SubmitSigningFraudProof {
+                key_slot: ThresholdKeySlot::Root,
+                bundle_id: 999,
+                slot_idx: 0,
+                culprit_account: signers[0].0,
+                evidence: ByteBuf::from(ev_cbor.clone()),
+            },
+            Some(&signers[4].2),
+            None,
+        );
+        signers[4].6 += 1;
+        let bc = chain.produce_and_finalize_block(proposer, vec![fraud_tx]).unwrap();
+        verify_finalized_block(&bc, Some(&bb), &chain.fast_consensus.pk).unwrap();
+        blocks.push(bc.clone());
+        assert_eq!(chain.accounts[&signers[0].0].locked_bond_uqtn, 100 * MICRO_QTN);
+        assert!(!chain.l2_signers[&signers[0].0].active);
+        assert_supply_conserved(&chain);
+
+        // Duplicate fraud proof is rejected.
+        let dup_fraud = sign_passkey_tx(
+            signers[4].0,
+            &signers[4].1,
+            signers[4].6,
+            SystemPrimitivePayload::SubmitSigningFraudProof {
+                key_slot: ThresholdKeySlot::Root,
+                bundle_id: 999,
+                slot_idx: 0,
+                culprit_account: signers[0].0,
+                evidence: ByteBuf::from(ev_cbor),
+            },
+            Some(&signers[4].2),
+            None,
+        );
+        assert!(chain
+            .produce_and_finalize_block(proposer, vec![dup_fraud])
+            .unwrap_err()
+            .contains("DUPLICATE_FRAUD_PROOF"));
+
+        // Replay blocks A, B, C from pre-slashing snapshot and assert identical state roots.
+        let (mut replayer, _) = boot_test_sovereign_chain();
+        let snap_pre: ChainLedgerSnapshot = from_compact_slice(&snap_before_slashes).unwrap();
+        replayer.restore_ledger_snapshot(snap_pre).unwrap();
+        for blk in &blocks {
+            replayer.replay_block(blk, &chain.fast_consensus.pk).unwrap();
+        }
+        assert_eq!(replayer.aux_root(), chain.aux_root());
+        assert_eq!(replayer.cumulative_slashed_uqtn, chain.cumulative_slashed_uqtn);
+        assert_eq!(replayer.total_liquid_and_locked_supply_uqtn, chain.total_liquid_and_locked_supply_uqtn);
+
+        // D. Unanswered complaint timeout slashes silent dealer s3 by 25% (50 QTN) via AdvanceResharePhase.
+        let t_d: BTreeMap<NodeId, AccountId> = [(1, signers[2].0), (2, signers[4].0), (3, signers[5].0)].into();
+        let mut txs_d = vec![sign_passkey_tx(
+            signers[2].0,
+            &signers[2].1,
+            signers[2].6,
+            SystemPrimitivePayload::ProposeCommitteeRotation {
+                key_slot: ThresholdKeySlot::VetKd,
+                target_members: t_d,
+                new_threshold: 2,
+            },
+            Some(&signers[2].2),
+            None,
+        )];
+        signers[2].6 += 1;
+        for (idx, d_id) in [(2usize, 2u32), (5usize, 3u32)] {
+            let s = &mut signers[idx];
+            txs_d.push(sign_passkey_tx(
+                s.0,
+                &s.1,
+                s.6,
+                SystemPrimitivePayload::SubmitReshareDealing {
+                    key_slot: ThresholdKeySlot::VetKd,
+                    target_epoch: 2,
+                    dealer_id: d_id,
+                    subshare_commitments: (1..=3u32).map(|j| (j, ByteArray::new([j as u8; 32]))).collect(),
+                    ciphertext_digests: (1..=3u32).map(|j| (j, ByteArray::new(ct_valid_digest))).collect(),
+                    deal_proof: ByteBuf::from(vec![0xCC, d_id as u8]),
+                },
+                Some(&s.2),
+                None,
+            ));
+            s.6 += 1;
+        }
+        txs_d.push(sign_passkey_tx(
+            signers[4].0,
+            &signers[4].1,
+            signers[4].6,
+            SystemPrimitivePayload::FileReshareComplaint {
+                key_slot: ThresholdKeySlot::VetKd,
+                target_epoch: 2,
+                dealer_id: 2,
+                receiver_id: 2,
+            },
+            Some(&signers[4].2),
+            None,
+        ));
+        signers[4].6 += 1;
+        let bd1 = chain.produce_and_finalize_block(proposer, txs_d).unwrap();
+        let resp_deadline = chain.committee_epochs[&ThresholdKeySlot::VetKd]
+            .pending_reshare
+            .as_ref()
+            .unwrap()
+            .complaints[0]
+            .response_deadline_height;
+        assert!(matches!(
+            chain.committee_epochs[&ThresholdKeySlot::VetKd]
+                .pending_reshare
+                .as_ref()
+                .unwrap()
+                .phase,
+            CommitteeEpochPhase::ComplaintWindow { .. }
+        ));
+        // Jump wall clock past complaint response deadline and trigger timeout slash.
+        chain.clock = ChainClock::WallClock {
+            genesis_unix_ms: unix_now_ms() - (resp_deadline + 5) * SLOT_MS,
+        };
+        let pre_timeout_snap = to_canonical_compact_vec(&chain.export_ledger_snapshot()).unwrap();
+        let adv_timeout = sign_passkey_tx(
+            signers[4].0,
+            &signers[4].1,
+            signers[4].6,
+            SystemPrimitivePayload::AdvanceResharePhase {
+                key_slot: ThresholdKeySlot::VetKd,
+            },
+            Some(&signers[4].2),
+            None,
+        );
+        let bd2 = chain.produce_and_finalize_block(proposer, vec![adv_timeout]).unwrap();
+        verify_finalized_block(&bd2, Some(&bd1), &chain.fast_consensus.pk).unwrap();
+        assert_eq!(chain.accounts[&signers[2].0].locked_bond_uqtn, 150 * MICRO_QTN);
+        assert!(!chain.l2_signers[&signers[2].0].active);
+        assert!(chain.committee_epochs[&ThresholdKeySlot::VetKd].pending_reshare.is_none());
+        assert_supply_conserved(&chain);
+        assert_reward_pools_solvent(&chain);
+
+        let (mut replayer_t, _) = boot_test_sovereign_chain();
+        let snap_t: ChainLedgerSnapshot = from_compact_slice(&pre_timeout_snap).unwrap();
+        replayer_t.restore_ledger_snapshot(snap_t).unwrap();
+        replayer_t.replay_block(&bd2, &chain.fast_consensus.pk).unwrap();
+        assert_eq!(replayer_t.aux_root(), chain.aux_root());
     }
 }
