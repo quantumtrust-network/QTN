@@ -374,6 +374,7 @@ mod tests {
             view: 1,
             height: 1,
             digest,
+            certified_digest: digest,
             simplex_block: sblk,
             ledger_block,
             certificate: cert,

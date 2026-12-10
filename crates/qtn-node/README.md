@@ -18,8 +18,8 @@ Built on [Commonware](https://commonware.xyz) (`2026.11.0`, `simplex` BFT, `auth
 
 - **`mldsa_scheme`**: Attributable deterministic FIPS 204 `ML-DSA-65` implementation of Commonware's `simplex::Scheme` + `activity_to_l1_equivocation` bridge feeding equivocation evidence directly into `QuantumTrustChain` slashing.
 - **`pq_transport`**: `pq_hybrid_upgrader` implementing `X25519 + FIPS 203 ML-KEM-768 + FIPS 204 ML-DSA-65` mutual authentication and `ChaCha20-Poly1305` transport across 8 isolated multiplexed channels (`CH_CONSENSUS_VOTES = 0` .. `CH_MPC_OFFLINE = 7`).
-- **`storage_engine`**: `QtnQmdbMmrStore` combining Commonware `QMDB` key-value state, Block Archive `MMR`, and Dense CT `MMR` with crash-safe cold-restart recovery.
-- **`consensus_node`**: `QtnSimplexAutomaton`, `Relay`, `Reporter`, and backfill actors wired directly to `QuantumTrustChain::execute_simplex_block` (`block_state_root` V7).
+- **`storage_engine`**: `QtnQmdbMmrStore` combining Commonware `QMDB` key-value state (including every finalized Simplex block and finality certificate, indexed by height and digest), Block Archive `MMR`, and Dense CT `MMR` with crash-safe cold-restart recovery.
+- **`consensus_node`**: `QtnSimplexAutomaton`, `Relay`, `Reporter`, and backfill actors wired directly to `QuantumTrustChain::execute_simplex_block` (`block_state_root` V7). Keeps the latest `512` finalized blocks in memory and serves older ones from the `QMDB` archive; a validator more than `32` blocks behind catches up with certificate-checked `RequestFinalized` / `FinalizedBatch` batches.
 - **`signer_vault`**: Encrypted `0600` `signer_vault.enc`, atomic writes, `fsync`ed WAL tombstones, and cryptographic zeroization/erasure of expired epoch shares.
 - **`local_tbs`**: Zero-blind-signing local X.509 & CRL TBS reconstruction verifying finalized L1 Simplex `ML-DSA-65` certificates, per-SAN `dACME` quorums, and fresh RFC 8659 CAA timestamps (`<= 8h`).
 - **`mpc_offline`**: Signed `SignedMpcOfflineEnvelope` transport on `CH_MPC_OFFLINE`, `ProfileP2CommitteeRuntime` (`qtn-mpc` integration), and `LightClientFinalityCheckpoint` (`FinalityAggregateAir` compressed checkpoints).
@@ -31,7 +31,7 @@ Built on [Commonware](https://commonware.xyz) (`2026.11.0`, `simplex` BFT, `auth
 Run from the workspace root (Linux or macOS):
 
 ```bash
-# Run all 13 multi-host consensus, PQ-P2P, QMDB/MMR, MPC runtime & 64+13 chaos tests
+# Run all 15 multi-host consensus, PQ-P2P, QMDB/MMR, MPC runtime & 64+13 chaos tests
 cargo test --release -p qtn-node
 
 # Build all 3 isolated binaries into ./target/release/

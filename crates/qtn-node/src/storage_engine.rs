@@ -7,8 +7,9 @@
 //!
 //! - **QMDB (`qmdb::any::unordered::variable::Db`)**: persists accounts, certificate ownership,
 //!   identity registry bindings, L2 signer registrations, committee epochs, slashing ledger entries,
-//!   finalized block records (carrying Simplex `ML-DSA-65` finality certificates), and canonical
-//!   ledger checkpoints under an authenticated Merkle root.
+//!   finalized block records (the full Simplex block plus its `ML-DSA-65` finality certificate,
+//!   indexed by height and by Simplex digest), and canonical ledger checkpoints under an
+//!   authenticated Merkle root.
 //! - **Block Archive MMR (`mmr::full::Mmr`)**: append-only Merkle Mountain Range committing every
 //!   finalized block header hash with succinct `O(log N)` inclusion proofs.
 //! - **Certificate Transparency MMR (`mmr::full::Mmr`)**: append-only dense CT leaf history
@@ -75,19 +76,41 @@ pub struct QmdbHeadMetadata {
     /// Simplex digest of the finalized block this checkpoint was taken at: the anchor a
     /// restarted validator verifies later blocks on top of.
     #[cbor(key = 7)]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub simplex_digest: Option<ByteArray<32>>,
+    pub simplex_digest: ByteArray<32>,
 }
 
-/// Durable historical block archive entry stored in QMDB and indexed by height.
+/// Durable finalized block archive entry stored in QMDB, indexed by height (and by Simplex digest
+/// through [`simplex_digest_key`]).
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct StoredBlockRecord {
     #[cbor(key = 1)]
     pub summary: FinalizedBlockSummary,
+    /// Encoded `MlDsa65Certificate` of the Simplex finalization that committed this block.
     #[cbor(key = 2)]
     pub simplex_finality_cert: ByteBuf,
     #[cbor(key = 3)]
     pub block_mmr_leaf_index: u64,
+    #[cbor(key = 4)]
+    pub simplex_digest: ByteArray<32>,
+    /// Canonical CBOR of the full Simplex block (served to lagging peers and RPC clients).
+    #[cbor(key = 5)]
+    pub simplex_block: ByteBuf,
+    /// Simplex digest the certificate finalizes: this block, or a descendant whose finalization
+    /// committed it as an ancestor.
+    #[cbor(key = 6)]
+    pub certified_digest: ByteArray<32>,
+}
+
+/// A finalized Simplex block to archive together with the ledger state it produced.
+pub struct FinalizedBlockArchive<'a> {
+    pub ledger_block: &'a FinalizedPublicBlock,
+    pub simplex_digest: [u8; 32],
+    /// Canonical CBOR of the Simplex block.
+    pub simplex_block: &'a [u8],
+    /// Encoded `MlDsa65Certificate` of the finalization that committed the block.
+    pub certificate: &'a [u8],
+    /// Simplex digest `certificate` finalizes (this block or a descendant).
+    pub certified_digest: [u8; 32],
 }
 
 /// Summary returned after committing a finalized block & state transition to QMDB + MMRs.
@@ -138,6 +161,11 @@ pub fn slash_ledger_key(
 pub fn block_body_key(height: u64) -> Sha256Digest {
     let h = height.to_be_bytes();
     Sha256::hash(&[b"QTN-QMDB-BLOCK-V1|", &h])
+}
+
+/// Index key mapping a finalized block's Simplex digest to its height (`u64` big-endian).
+pub fn simplex_digest_key(digest: &[u8; 32]) -> Sha256Digest {
+    Sha256::hash(&[b"QTN-QMDB-SIMPLEX-DIGEST-V1|", digest])
 }
 
 pub fn meta_head_key() -> Sha256Digest {
@@ -311,17 +339,18 @@ impl<E: StorageContext + Supervisor + Spawner> QtnQmdbMmrStore<E> {
 
     /// Atomically persists the full `QuantumTrustChain` state (accounts, certificate owners,
     /// identity bindings, L2 signers, committee epochs, slashing ledger, canonical snapshot
-    /// checkpoint) to QMDB, appends `finalized_block` to the Block MMR, and appends any newly
-    /// issued CT records to the append-only CT MMR.
+    /// checkpoint) to QMDB, archives the finalized block (by height and Simplex digest), appends
+    /// its header hash to the Block MMR, and appends any newly issued CT records to the
+    /// append-only CT MMR.
     pub async fn commit_ledger_state(
         &mut self,
         chain: &QuantumTrustChain,
-        finalized_block: Option<&FinalizedPublicBlock>,
-        simplex_cert_bytes: Option<&[u8]>,
-        simplex_digest: Option<[u8; 32]>,
+        finalized: FinalizedBlockArchive<'_>,
     ) -> Result<QmdbCommitSummary, String> {
+        let blk = finalized.ledger_block;
+
         // 1. Append finalized block hash to the Block Archive MMR (and sync).
-        let block_leaf_idx = if let Some(blk) = finalized_block {
+        let block_leaf_idx = {
             let mmr = self.block_mmr.take().expect("block MMR active");
             let leaf_idx = *mmr.leaves();
             let hdr = blk.header_hash();
@@ -336,9 +365,7 @@ impl<E: StorageContext + Supervisor + Spawner> QtnQmdbMmrStore<E> {
                 .await
                 .map_err(|e| format!("block MMR sync failed: {e}"))?;
             self.block_mmr = Some(mmr);
-            Some(leaf_idx)
-        } else {
-            None
+            leaf_idx
         };
 
         // 2. Append any newly logged CT records to the append-only CT MMR.
@@ -401,18 +428,21 @@ impl<E: StorageContext + Supervisor + Spawner> QtnQmdbMmrStore<E> {
             batch = batch.write(slash_ledger_key(slot, bid, sidx, acct), Some(vec![1u8]));
         }
 
-        if let (Some(blk), Some(leaf_idx)) = (finalized_block, block_leaf_idx) {
-            let rec = StoredBlockRecord {
-                summary: blk.to_summary("simplex-finalized"),
-                simplex_finality_cert: ByteBuf::from(
-                    simplex_cert_bytes.unwrap_or_default().to_vec(),
-                ),
-                block_mmr_leaf_index: leaf_idx,
-            };
-            let val = cbor2::to_canonical_vec(&rec)
-                .map_err(|e| format!("encode StoredBlockRecord #{}: {e}", blk.height))?;
-            batch = batch.write(block_body_key(blk.height), Some(val));
-        }
+        let rec = StoredBlockRecord {
+            summary: blk.to_summary("simplex-finalized"),
+            simplex_finality_cert: ByteBuf::from(finalized.certificate.to_vec()),
+            block_mmr_leaf_index: block_leaf_idx,
+            simplex_digest: ByteArray::new(finalized.simplex_digest),
+            simplex_block: ByteBuf::from(finalized.simplex_block.to_vec()),
+            certified_digest: ByteArray::new(finalized.certified_digest),
+        };
+        let val = cbor2::to_canonical_vec(&rec)
+            .map_err(|e| format!("encode StoredBlockRecord #{}: {e}", blk.height))?;
+        batch = batch.write(block_body_key(blk.height), Some(val));
+        batch = batch.write(
+            simplex_digest_key(&finalized.simplex_digest),
+            Some(blk.height.to_be_bytes().to_vec()),
+        );
 
         let snap = chain.export_ledger_snapshot();
         let snap_bytes = to_canonical_compact_vec(&snap)
@@ -433,14 +463,10 @@ impl<E: StorageContext + Supervisor + Spawner> QtnQmdbMmrStore<E> {
             chain_id: chain.chain_id.clone(),
             height: chain.height,
             header_hash: ByteArray::new(chain.last_block_header_hash),
-            block_state_root: ByteArray::new(
-                finalized_block
-                    .map(|b| b.block_state_root)
-                    .unwrap_or([0u8; 32]),
-            ),
+            block_state_root: ByteArray::new(blk.block_state_root),
             block_mmr_leaves: self.block_mmr_leaves(),
             ct_mmr_leaves: self.ct_mmr_leaves(),
-            simplex_digest: simplex_digest.map(ByteArray::new),
+            simplex_digest: ByteArray::new(finalized.simplex_digest),
         };
         let head_bytes =
             cbor2::to_canonical_vec(&head).map_err(|e| format!("encode head metadata: {e}"))?;
@@ -547,6 +573,25 @@ impl<E: StorageContext + Supervisor + Spawner> QtnQmdbMmrStore<E> {
                 .map_err(|e| format!("decode block record: {e}")),
             None => Ok(None),
         }
+    }
+
+    /// Reads a persisted finalized block record by its Simplex digest.
+    pub async fn get_block_record_by_simplex_digest(
+        &self,
+        digest: &[u8; 32],
+    ) -> Result<Option<StoredBlockRecord>, String> {
+        let Some(height_bytes) = self
+            .db_ref()
+            .get(&simplex_digest_key(digest))
+            .await
+            .map_err(|e| format!("QMDB get simplex digest index failed: {e}"))?
+        else {
+            return Ok(None);
+        };
+        let height = <[u8; 8]>::try_from(height_bytes.as_slice())
+            .map(u64::from_be_bytes)
+            .map_err(|_| "corrupt simplex digest index entry".to_string())?;
+        self.get_block_record(height).await
     }
 
     /// Loads the latest persisted head metadata + canonical [`ChainLedgerSnapshot`] for cold restart.
@@ -708,7 +753,16 @@ mod tests {
                 .await
                 .unwrap();
             let summary = store
-                .commit_ledger_state(&chain, Some(&blk), Some(b"simplex-cert-bytes"), Some([0xD1; 32]))
+                .commit_ledger_state(
+                    &chain,
+                    FinalizedBlockArchive {
+                        ledger_block: &blk,
+                        simplex_digest: [0xD1; 32],
+                        simplex_block: b"simplex-block-cbor",
+                        certificate: b"simplex-cert-bytes",
+                        certified_digest: [0xD1; 32],
+                    },
+                )
                 .await
                 .unwrap();
             assert_eq!(summary.height, blk.height);
@@ -745,9 +799,23 @@ mod tests {
             assert_eq!(loaded_alice.total_gas(), 10);
             let rec = reopened.get_block_record(blk.height).await.unwrap().unwrap();
             assert_eq!(rec.simplex_finality_cert.as_ref(), b"simplex-cert-bytes");
+            assert_eq!(rec.simplex_block.as_ref(), b"simplex-block-cbor");
+            assert_eq!(*rec.certified_digest, [0xD1; 32]);
+            // The same record is reachable through its Simplex digest; unknown digests are not.
+            let by_digest = reopened
+                .get_block_record_by_simplex_digest(&[0xD1; 32])
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(by_digest, rec);
+            assert!(reopened
+                .get_block_record_by_simplex_digest(&[0xD2; 32])
+                .await
+                .unwrap()
+                .is_none());
             let (head, snap) = reopened.load_latest_checkpoint().await.unwrap().unwrap();
             assert_eq!(head.height, blk.height);
-            assert_eq!(head.simplex_digest.map(|d| *d), Some([0xD1; 32]));
+            assert_eq!(*head.simplex_digest, [0xD1; 32]);
             assert_eq!(snap.height, blk.height);
         });
     }

@@ -306,6 +306,12 @@ faucet-opening = { 1 => credential, 2 => bstr .size 16, 3 => bool, 4 => bstr }  
 ; Multi-host qtn-validator RPC exposes GET /health, GET /rpc/status, GET /rpc/finalized,
 ; GET /rpc/account/{id}, GET /rpc/block/{height}, and POST /rpc/tx; stateless qtn-gateway
 ; proxies /chain/{status,finalized,account/*,block/*,tx} across upstreams with failover.
+; GET /rpc/block/{height} serves any finalized height (the latest 512 from memory, older ones
+; from the validator's QMDB archive); certificate_hex finalizes certified_digest_hex, which is
+; the block's own digest_hex or, for a block finalized as an ancestor, a descendant's digest.
+; Validator-to-validator CH_BACKFILL messages (CBOR): AnnounceBlock {1: block},
+; RequestBlock {2: digest}, RequestFinalized {3: from_height},
+; FinalizedBatch {4: [blocks], 5: certificate of the last block}.
 ```
 
 ---

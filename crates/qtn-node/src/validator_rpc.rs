@@ -5,7 +5,9 @@
 //! daemons (which independently verify Simplex finality certificates before signing), and
 //! `qtn-cli` / SDK light clients to interact with a multi-host validator cluster.
 
-use crate::consensus_node::QtnConsensusState;
+use crate::consensus_node::{
+    query_archive_blocking, ArchiveRequest, ArchiveSender, FinalizedBlockInfo, QtnConsensusState,
+};
 use crate::mldsa_scheme::MlDsa65PublicKey;
 use qtn_core::{
     account_id::AccountId,
@@ -173,11 +175,13 @@ impl Drop for ValidatorRpcHandle {
     }
 }
 
-/// Spawns the `qtn-validator` HTTP/1.1 RPC server on `bind_addr`.
+/// Spawns the `qtn-validator` HTTP/1.1 RPC server on `bind_addr`. With `archive`, finalized
+/// blocks older than the in-memory window are served from the QMDB archive.
 pub fn spawn_validator_rpc_server(
     bind_addr: SocketAddr,
     state: Arc<Mutex<QtnConsensusState>>,
     validator_pk: MlDsa65PublicKey,
+    archive: Option<ArchiveSender>,
 ) -> Result<ValidatorRpcHandle, String> {
     let listener =
         TcpListener::bind(bind_addr).map_err(|e| format!("bind validator RPC {bind_addr}: {e}"))?;
@@ -197,7 +201,7 @@ pub fn spawn_validator_rpc_server(
             match listener.accept() {
                 Ok((mut stream, _)) => {
                     let _ = stream.set_nonblocking(false);
-                    handle_validator_rpc_connection(&mut stream, &state, &pk_hex);
+                    handle_validator_rpc_connection(&mut stream, &state, archive.as_ref(), &pk_hex);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(10));
@@ -214,9 +218,34 @@ pub fn spawn_validator_rpc_server(
     })
 }
 
+/// `/rpc/block/{height}` response body. The Simplex block's expected roots and entropy are the
+/// ones every validator re-derived when it verified the block.
+fn finalized_block_json(info: &FinalizedBlockInfo) -> serde_json::Value {
+    let b = &info.simplex_block;
+    let simplex_block_cbor_hex = cbor2::to_canonical_vec(b)
+        .map(hex::encode)
+        .unwrap_or_default();
+    json!({
+        "height": b.height,
+        "epoch": b.epoch,
+        "view": b.view,
+        "digest_hex": hex::encode(info.digest.as_ref()),
+        "certified_digest_hex": hex::encode(info.certified_digest.as_ref()),
+        "block_state_root_hex": hex::encode(*b.expected_block_state_root),
+        "header_hash_hex": hex::encode(*b.expected_header_hash),
+        "block_entropy_hex": hex::encode(*b.block_entropy),
+        "timestamp_unix_ms": b.timestamp_unix_ms,
+        "tx_count": info.tx_count,
+        "certificate_signers": info.certificate_signers,
+        "certificate_hex": hex::encode(&info.encoded_certificate),
+        "simplex_block_cbor_hex": simplex_block_cbor_hex,
+    })
+}
+
 fn handle_validator_rpc_connection(
     stream: &mut TcpStream,
     state: &Arc<Mutex<QtnConsensusState>>,
+    archive: Option<&ArchiveSender>,
     validator_pk_hex: &str,
 ) {
     let req = match read_http_request(stream, MAX_RPC_BODY_BYTES) {
@@ -355,30 +384,13 @@ fn handle_validator_rpc_connection(
                 );
                 return;
             };
-            let entry = state.lock().unwrap().finalized_entry_at(height);
-            if let Some(e) = entry {
-                let simplex_block_cbor_hex = cbor2::to_canonical_vec(&e.simplex_block)
-                    .map(hex::encode)
-                    .unwrap_or_default();
-                write_json(
-                    stream,
-                    200,
-                    "OK",
-                    json!({
-                        "height": e.height,
-                        "epoch": e.epoch,
-                        "view": e.view,
-                        "digest_hex": hex::encode(e.digest.as_ref()),
-                        "block_state_root_hex": hex::encode(e.ledger_block.block_state_root),
-                        "header_hash_hex": hex::encode(e.ledger_block.header_hash()),
-                        "block_entropy_hex": hex::encode(e.ledger_block.block_entropy),
-                        "timestamp_unix_ms": e.ledger_block.timestamp_unix_ms,
-                        "tx_count": e.ledger_block.tx_count,
-                        "certificate_signers": e.certificate.signers.count(),
-                        "certificate_hex": hex::encode(&e.encoded_certificate),
-                        "simplex_block_cbor_hex": simplex_block_cbor_hex,
-                    }),
-                );
+            // Recent blocks come from memory, older finalized ones from the QMDB archive.
+            let in_memory = state.lock().unwrap().finalized_info_at(height);
+            let info = in_memory.or_else(|| {
+                query_archive_blocking(archive, |tx| ArchiveRequest::Info(height, tx))
+            });
+            if let Some(info) = info {
+                write_json(stream, 200, "OK", finalized_block_json(&info));
             } else {
                 write_json(
                     stream,

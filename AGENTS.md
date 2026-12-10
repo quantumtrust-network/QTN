@@ -33,7 +33,7 @@ qtn/
 │   │       ├── fast_plane.rs  # 43-of-64 52-bit NTT lattice BFT finality & PQ-ICCSA
 │   │       ├── pq_vetkd.rs    # 9-of-13 tight Plonky3 VetKdCiphertextAir ZK-bound threshold MLWE-KEM
 │   │       ├── smt_ct.rs / mtc_cqrp.rs / x509.rs / csr.rs / pki_chain.rs / time_util.rs
-│   │       ├── lib.rs         # Public module exports & integration test suite (160 workspace tests: 128 qtn-core + 7 qtn-mpc + 13 qtn-node + 12 qtn-zk)
+│   │       ├── lib.rs         # Public module exports & integration test suite (162 workspace tests: 128 qtn-core + 7 qtn-mpc + 15 qtn-node + 12 qtn-zk)
 │   │       └── main.rs        # Simulation exporter & `--serve` node entrypoint
 │   ├── qtn-mpc/               # Pure-Rust arXiv:2601.20917 Profile P2 zero-hardware-trust MPC (dealerless DKG, Shamir+edaBits offline Nonce MPC, private MPC rejection)
 │   │   └── src/
@@ -48,7 +48,7 @@ qtn/
 │   │       ├── mldsa_scheme.rs# Attributable deterministic FIPS 204 ML-DSA-65 Simplex Scheme & equivocation bridge
 │   │       ├── pq_transport.rs# Multiplexed commonware-p2p over X25519 + FIPS 203 ML-KEM-768 + ML-DSA-65 PQ-hybrid Upgrader
 │   │       ├── storage_engine.rs # Commonware QMDB + Block Archive MMR + Dense CT MMR + cold-restart recovery
-│   │       ├── consensus_node.rs # Simplex Automaton/Relay/Reporter wired to QuantumTrustChain::execute_simplex_block
+│   │       ├── consensus_node.rs # Simplex Automaton/Relay/Reporter wired to QuantumTrustChain::execute_simplex_block; QMDB-archived backfill & certificate-checked batch catch-up
 │   │       ├── signer_vault.rs# Isolated 0600 encrypted signer_vault.enc + fsynced WAL tombstones + epoch erasure
 │   │       ├── local_tbs.rs   # Independent local X.509/CRL TBS reconstruction (no blind signing)
 │   │       ├── mpc_offline.rs # Signed `CH_MPC_OFFLINE` Profile P2 runtime & `FinalityAggregateAir` light-client checkpoints

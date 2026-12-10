@@ -223,6 +223,7 @@ The monolithic `qtn-core` daemon splits into three independent binaries with str
 
 1. **`qtn-validator` (L1 Consensus & Multi-ASN dACME Attestor)**:
    - Runs Commonware `simplex` + `chain_kernel` + `QMDB/MMR`.
+   - Keeps only the latest `512` finalized blocks in memory; every finalized Simplex block and its finality certificate is archived in `QMDB` by height and digest, so `CH_BACKFILL` peers and `GET /rpc/block/{height}` can fetch any finalized block. A validator more than `32` blocks behind its peers catches up with `RequestFinalized` → `FinalizedBatch` batches (up to `64` blocks, ending at a block finalized by its own certificate), checking the certificate and the parent-digest chain from its own finalized tip and re-executing every block before committing, so memory use stays bounded however long it was offline.
    - Independently executes multi-vantage HTTP-01 / DNS-01 / CAA validation and submits signed `DAcmeReplicaAttestation`s on-chain, physically decoupling dACME attestors from the L2 signing committee.
 2. **`qtn-signer` (L2 Threshold Signing & `PQ-vetKD` Replica)**:
    - Stores only its own local epoch share, salt, `ML-KEM-768` keypair, and `fsync`ed tombstone WAL inside an encrypted local vault (`signer_vault.enc`), eliminating the shared `devnet_keys.cbor` master seed completely.

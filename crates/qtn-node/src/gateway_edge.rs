@@ -492,6 +492,7 @@ mod tests {
             "127.0.0.1:0".parse().unwrap(),
             Arc::clone(&state),
             pks[0].clone(),
+            None,
         )
         .unwrap();
 

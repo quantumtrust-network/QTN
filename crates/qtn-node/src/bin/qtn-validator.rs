@@ -290,11 +290,19 @@ fn main() {
         scheme.clone(),
     )));
 
-    let rpc_handle = spawn_validator_rpc_server(rpc_bind, Arc::clone(&state), pk.clone())
-        .unwrap_or_else(|e| {
-            eprintln!("error: failed to bind validator RPC: {e}");
-            std::process::exit(1);
-        });
+    // The QMDB/MMR task owns the store; consensus, backfill and RPC reach its archive over this
+    // channel.
+    let (archive_tx, archive_rx) = futures::channel::mpsc::unbounded();
+    let rpc_handle = spawn_validator_rpc_server(
+        rpc_bind,
+        Arc::clone(&state),
+        pk.clone(),
+        Some(archive_tx.clone()),
+    )
+    .unwrap_or_else(|e| {
+        eprintln!("error: failed to bind validator RPC: {e}");
+        std::process::exit(1);
+    });
 
     println!(
         "qtn-validator {} starting | account={} | p2p={} | rpc={} | peers={} | data_dir={}",
@@ -335,36 +343,25 @@ fn main() {
             .await
             .expect("open QMDB/MMR store");
         if let Ok(Some((meta, snap))) = store.load_latest_checkpoint().await {
-            if snap.height > 0 {
-                // Later Simplex blocks build on the finalized block the checkpoint was taken
-                // at, so that block's digest (not genesis) must anchor the restored snapshot.
-                match meta.simplex_digest {
-                    Some(anchor) => {
-                        println!(
-                            "qtn-validator recovered QMDB checkpoint at height #{}",
-                            snap.height
-                        );
-                        state
-                            .lock()
-                            .unwrap()
-                            .restore_checkpoint(Sha256Digest::from(*anchor), snap);
-                    }
-                    None => eprintln!(
-                        "qtn-validator: QMDB checkpoint at height #{} has no Simplex anchor digest; starting from genesis",
-                        snap.height
-                    ),
-                }
-            }
+            // Later Simplex blocks build on the finalized block the checkpoint was taken at, so
+            // that block's digest (not genesis) anchors the restored snapshot.
+            println!(
+                "qtn-validator recovered QMDB checkpoint at height #{}",
+                snap.height
+            );
+            state
+                .lock()
+                .unwrap()
+                .restore_checkpoint(Sha256Digest::from(*meta.simplex_digest), snap);
         }
 
-        let (commit_tx, commit_rx) = futures::channel::mpsc::unbounded();
         let _committer = spawn_qmdb_committer(
             context.child("committer"),
             store,
             Arc::clone(&state),
-            commit_rx,
+            archive_rx,
         );
-        let automaton = QtnSimplexAutomaton::new(Arc::clone(&state), bf_tx, Some(commit_tx));
+        let automaton = QtnSimplexAutomaton::new(Arc::clone(&state), bf_tx, Some(archive_tx));
         let _backfill = spawn_backfill_actor(context.child("backfill"), automaton.clone(), bf_rx);
 
         let mut timing = SimplexTimingConfig::default();

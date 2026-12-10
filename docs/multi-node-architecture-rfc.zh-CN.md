@@ -223,6 +223,7 @@ flowchart TB
 
 1. **`qtn-validator`（L1 共识与跨 ASN dACME 证明者）**：
    - 运行 Commonware `simplex` + `chain_kernel` + `QMDB/MMR`；
+   - 内存中只保留最近 `512` 个终局块；每个终局 Simplex 区块及其终局证书按高度和 digest 归档到 `QMDB`，`CH_BACKFILL` 对等节点与 `GET /rpc/block/{height}` 可以取到任意终局块。落后对等节点超过 `32` 块的验证者通过 `RequestFinalized` → `FinalizedBatch` 分批追块（每批最多 `64` 块，止于一个由自身证书终局的区块），校验终局证书和从本地终局 tip 起的父 digest 链，并逐块重新执行后再提交，因此无论离线多久，内存占用都有上限；
    - 独立开展多视角 HTTP-01 / DNS-01 / CAA 域名核验并签署 `DAcmeReplicaAttestation` 上链，将 dACME 证明者与 L2 签名委员会物理分离。
 2. **`qtn-signer`（L2 门限签名与 `PQ-vetKD` 副本）**：
    - 仅在本地加密密钥库（`signer_vault.enc`）中持久化本节点当前 epoch 份额、盐、`ML-KEM-768` 密钥对与 `fsync` 墓碑 WAL，彻底取消全局共享的 `devnet_keys.cbor` 主种子；
