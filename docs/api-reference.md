@@ -7,7 +7,7 @@ HTTP limits: max body **`2 MiB`** (`413 Payload Too Large`), max **64** headers,
 
 ---
 
-## 1. Endpoint Summary (39 Routes)
+## 1. Endpoint Summary (40 Routes)
 
 ### 1.1 RFC 8555 ACME v2 & RFC 9773 ARI (14 Routes)
 
@@ -47,14 +47,15 @@ HTTP limits: max body **`2 MiB`** (`413 Payload Too Large`), max **64** headers,
 | `POST` | `/pki/iccsa/revoke` | JWS (`kid`) | `application/jose+json` | Revoke an owned `identity_uri` (**`0 Gas`**, prepaid at registration; rolls MTC head) |
 | `POST` | `/pki/vetkd/derive` | JWS (`kid`) | `application/jose+json` | Pre-verifies ZK proof, collects `9-of-13` transport-blinded shares (`50 Gas`). Scope forced to `"sys:vetkd::acme-gateway"`, identity forced to `"{account_id}:{identity_suffix}"` |
 
-### 1.3 Sovereign PoS-BFT Chain Ledger RPC & Metrics (11 Routes)
+### 1.3 Sovereign PoS-BFT Chain Ledger RPC & Metrics (12 Routes)
 
 | Method | Path | Auth | Content-Type | Description |
 | :--- | :--- | :--- | :--- | :--- |
 | `GET` | `/chain/status` | Public | `application/json` | `chainId`, `height`, `smtCtRootHex`, `totalSupplyUqtn`, `cumulativeBurnedUqtn`, `cumulativeSlashedUqtn`, `totalActiveStakeUqtn`, `gas` (`mintRateUqtn`, `nextBlockMintRateUqtn`, `projectedNextWindowRateUqtn`, `reserveRateUqtn`, `currentVoteMedianUqtn`, `projectedNextReserveRateUqtn`, `reserveEpoch`, `nextReserveEpochHeight`, `reserveVoteCount`, `overhangPressureGas`, window capacity metrics, `totalGasSupply`, fixed `costs`), `emission` (smooth exponential base reward, `burnRecycledPerBlockUqtn`, 30d EMA burns, `poolSharesBps`, `treasuryMaxBps`, `insuranceCapBps`), 5 reward `pools` (incl. `insurancePoolCapUqtn`, `validatorPoolUqtn`, `validatorRewardsPendingUqtn` / `validatorRewardsCarryUqtn`, `signerRewardsPendingUqtn` / `signerRewardsCarryUqtn`), `clock` (`mode`, `genesisUnixMs`, `slotMs = 2000`, `currentSlot`, `lastBlockTimestampMs`), `consensusPkDigestHex` (pin it for light clients), config |
 | `GET` | `/chain/reserve-votes` | Public | `application/json` | Mobile operator app endpoint: active `reserveRateUqtn`, `reserveEpoch`, `nextReserveEpochHeight`, `currentVoteMedianUqtn`, `projectedNextReserveRateUqtn`, `minMintRateUqtn`, `maxMintRateUqtn`, `voteCount`, and `votes: [{ validator, voteUqtn, effectiveStakeUqtn }]` |
 | `GET` | `/chain/account/{22-b64url}` | Public | `application/json` | Account balances (`accountId`, `isSystemReserved`, `systemId`), `liquidUqtn`, `lockedBondUqtn`, `delegatedUqtn`, `unbondingUqtn`, `mintedGas`, `receivedGas`, `totalGas`, `txNonce`, `pqLock`, `isL2Signer`, `guardianAccount`, `reserveRateVoteUqtn`, `pendingStakingRewards` (`validatorUqtn`, `signerUqtn`), credentials (with `coseKeyCborHex`), delegations (`validator`, `amountUqtn`) |
-| `GET` | `/chain/account/{22-b64url}/proof` | Public | `application/json` | Light-client bundle: account CBOR, its `V8StateProof` (`QTN-STATE-V8|ACCT|`) inclusion proof, the latest block's `V8` header fields (`stateRootHex`, `blockMmbRootHex`, `ctMmbRootHex`), the `BlockFinality` signature and consensus key (`409` while the account changed after the latest block). Verify with `qtn-cli verify account-proof` |
+| `GET` | `/chain/account/{22-b64url}/proof` | Public | `application/json` | Light-client bundle (`proofFormat: "standalone-v8"`): account CBOR, its `V8StateProof` (`QTN-STATE-V8|ACCT|`) inclusion proof, the latest block's `V8` header fields (`stateRootHex`, `blockMmbRootHex`, `ctMmbRootHex`), the `BlockFinality` signature and consensus key (`409` while the account changed after the latest block). Verify with `qtn-cli verify account-proof` |
+| `GET` | `/chain/state/proof/{64-hex}` | Public | `application/json` | Generic 32-byte `QTN-STATE-V8|<NS>|` light-client `V8StateProof` (`Inclusion` or `Exclusion`, `proofFormat: "standalone-v8"`) paired with the latest finalized block header fields and `BlockFinality` signature |
 | `GET` | `/chain/blocks?from=H&limit=N` | Public | `application/json` | Paginated `FinalizedBlockSummary` list (`limit <= 200`; includes `timestamp_unix_ms`, `emission_slots`, `gas_refunded`, `aux_root_hex`, `system_ops_root_hex`, `system_op_kinds`) |
 | `GET` | `/chain/block/{height}` | Public | `application/json` | Single `FinalizedBlockSummary`, plus `body` (`systemOps`, `gatewayFee`, `txs`, `blockEntropyHex`) while the full block is retained in memory (last 128 blocks) |
 | `GET` | `/chain/receipt/{call_id}` | Public | `application/json` | Async post-finality threshold syscall receipt (`VetKdDerived` / `X509CertificateIssued`) |
@@ -264,13 +265,18 @@ devnet-keys-file = {
   ? 5 => bstr           ; ica_cert_der (genesis Issuing CA certificate)
 }
 
-; V8 unified state proof (GET /chain/account/{id}/proof, V8StateProof in crates/qtn-core/src/state_delta.rs)
+; V8 unified state proof (GET /chain/account/{id}/proof & GET /chain/state/proof/{key_hex},
+; V8StateProof in crates/qtn-core/src/state_delta.rs; root commits leaf_count via QTN-STATE-ROOT-V8|)
+v8-merkle-step = {
+  1 => bstr .size 32,   ; sibling
+  2 => bool             ; sibling_is_left
+}
 v8-leaf-merkle-path = {
   1 => bstr .size 32,   ; state_key = Sha256("QTN-STATE-V8|<NS>|" || canonical_id)
   2 => bstr,            ; encoded_value (tagged preimage-checked CBOR)
   3 => uint,            ; leaf_index
   4 => uint,            ; leaf_count
-  5 => [ * bstr .size 32 ] ; siblings
+  ? 5 => [ * v8-merkle-step ] ; steps
 }
 
 ; Gateway system operation (FinalizedPublicBlock.system_ops, ChainLedgerSnapshot key 27).
@@ -296,9 +302,9 @@ faucet-opening = { 1 => credential, 2 => bstr .size 16, 3 => bool, 4 => bstr }  
 ; VetKD shares, omitted zero/empty defaults,
 ; AccountStateRepr keys 1..=14 (is_l2_signer = 14), AcmeAuthzRepr key 12 = caa_checked_unix,
 ; GasRateStateRepr keys 1..=7 (reserve_epoch = 6, reserve_rate_uqtn = 7),
-; FinalizedBlockSummaryRepr keys 1..=35 (key 6 = state_root, key 34 = block_mmb_root,
-; key 35 = ct_mmb_root, 28 timestamp_unix_ms, 29 gas_refunded, 30 emission_slots,
-; 31 aux_root, 32 system_ops_root, 33 system_op_kinds), and ChainLedgerSnapshotRepr keys 1..=31
+; FinalizedBlockSummaryRepr keys 1..=33 (key 5 = state_root, key 6 = block_mmb_root,
+; key 7 = block_state_root, 28 = timestamp_unix_ms, 29 = gas_refunded, 30 = emission_slots,
+; 31 = ct_mmb_root, 32 = system_ops_root, 33 = system_op_kinds), and ChainLedgerSnapshotRepr keys 1..=31
 ; (pending_syscalls = 15, total_gas_supply = 16, cumulative_gas_minted = 17,
 ; cumulative_gas_consumed = 18, gas_rate = 19, emission_ema = 20, reserve_rate_votes = 21,
 ; cumulative_gas_refunded = 22, identity_registry = 23, clock_genesis_unix_ms = 24,
@@ -313,8 +319,11 @@ faucet-opening = { 1 => credential, 2 => bstr .size 16, 3 => bool, 4 => bstr }  
 ; Multi-host qtn-validator RPC exposes GET /health, GET /rpc/status, GET /rpc/finalized,
 ; GET /rpc/account/{id}, GET /rpc/account/{id}/proof, GET /rpc/cert/{smt_key_hex}/proof,
 ; GET /rpc/state/proof/{state_key_hex}, GET /rpc/mmb/block/{leaf_idx}/proof,
-; GET /rpc/mmb/ct/{leaf_idx}/proof, GET /rpc/block/{height}, and POST /rpc/tx;
-; stateless qtn-gateway proxies /chain/{status,finalized,account/*,block/*,tx} across upstreams.
+; GET /rpc/mmb/ct/{leaf_idx}/proof, GET /rpc/block/{height}, and POST /rpc/tx
+; (all proof routes return self-verifying proof_format="qmdb-current-v8" bundles carrying
+; anchor_height, block_summary, certified_digest_hex, certificate_hex, and simplex_block_cbor_hex);
+; stateless qtn-gateway proxies /chain/{status,finalized,account/*,cert/*,state/proof/*,mmb/*,block/*,tx}
+; (preserving query strings) across upstreams with automatic failover.
 ; GET /rpc/block/{height} serves any finalized height (the latest 512 from memory, older ones
 ; from the validator's zstd-compressed BlockArchive); certificate_hex finalizes certified_digest_hex, which is
 ; the block's own digest_hex or, for a block finalized as an ancestor, a descendant's digest.

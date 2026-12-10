@@ -344,7 +344,58 @@ fn handle_gateway_connection(
             timeout,
         ),
         ("GET", p) if p.starts_with("/chain/account/") => {
-            let upstream_path = format!("/rpc/account/{}", &p["/chain/account/".len()..]);
+            let upstream_path = append_query(
+                format!("/rpc/account/{}", &p["/chain/account/".len()..]),
+                &req.query,
+            );
+            proxy_to_validators(
+                stream,
+                upstreams,
+                rr_cursor,
+                "GET",
+                &upstream_path,
+                "",
+                &[],
+                timeout,
+            );
+        }
+        ("GET", p) if p.starts_with("/chain/cert/") => {
+            let upstream_path = append_query(
+                format!("/rpc/cert/{}", &p["/chain/cert/".len()..]),
+                &req.query,
+            );
+            proxy_to_validators(
+                stream,
+                upstreams,
+                rr_cursor,
+                "GET",
+                &upstream_path,
+                "",
+                &[],
+                timeout,
+            );
+        }
+        ("GET", p) if p.starts_with("/chain/state/proof/") => {
+            let upstream_path = append_query(
+                format!("/rpc/state/proof/{}", &p["/chain/state/proof/".len()..]),
+                &req.query,
+            );
+            proxy_to_validators(
+                stream,
+                upstreams,
+                rr_cursor,
+                "GET",
+                &upstream_path,
+                "",
+                &[],
+                timeout,
+            );
+        }
+        ("GET", p) if p.starts_with("/chain/mmb/") => {
+            let upstream_path = append_query(
+                format!("/rpc/mmb/{}", &p["/chain/mmb/".len()..]),
+                &req.query,
+            );
             proxy_to_validators(
                 stream,
                 upstreams,
@@ -357,7 +408,10 @@ fn handle_gateway_connection(
             );
         }
         ("GET", p) if p.starts_with("/chain/block/") => {
-            let upstream_path = format!("/rpc/block/{}", &p["/chain/block/".len()..]);
+            let upstream_path = append_query(
+                format!("/rpc/block/{}", &p["/chain/block/".len()..]),
+                &req.query,
+            );
             proxy_to_validators(
                 stream,
                 upstreams,
@@ -387,6 +441,14 @@ fn handle_gateway_connection(
                 json!({ "error": format!("unknown gateway route {} {}", req.method, req.path) }),
             );
         }
+    }
+}
+
+fn append_query(path: String, query: &str) -> String {
+    if query.is_empty() {
+        path
+    } else {
+        format!("{path}?{query}")
     }
 }
 

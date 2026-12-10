@@ -229,12 +229,12 @@ flowchart LR
 
 ### 5.1 On-Chain `AccountState` (Single Source of Truth)
 
-Stored in `QuantumTrustChain.accounts: BTreeMap<AccountId, AccountState>` and committed into `accounts_root`, a binary Merkle tree over `(account_id, canonical_hash)` leaves in ascending `AccountId` order, so a light client can verify one account against a finalized block (`GET /chain/account/{id}/proof`, `qtn-cli verify account-proof`):
+Stored in `QuantumTrustChain.accounts: BTreeMap<AccountId, AccountState>` and committed under the `QTN-STATE-V8|ACCT|` namespace of the unified `V8` state root (`state_root`), so a light client can verify inclusion or exclusion of one account against a finalized block (`GET /chain/account/{id}/proof`, `qtn-cli verify account-proof`):
 
 - **Identity & Auth**: `account_id` (`AccountId`), `credentials` (`BTreeMap<cred_id, PasskeyCredential>`), `pq_lock` (`bool`, irreversible quantum ratchet blocking `ES256` across **both** L1 transactions and ACME requests), `key_epoch` (`u64`), `tx_nonce` (`u64`), `guardian_account` (`Option<AccountId>`, non-self, non-reserved).
 - **Four-State Balances & Tiered Staking (`1 QTN = 1_000_000 uQTN`)**: `liquid_uqtn`, `locked_bond_uqtn`, `delegated_uqtn`, `unbonding_uqtn` + `unbond_unlock_height`, plus `is_l2_signer: bool` (CBOR key `14`: **14-day** cooldown for L1 validators/delegators, **28-day** cooldown for L2 threshold-HSM signers).
 - **Pure-BME One-Hop `Gas`**: `minted_gas: u64` (1-hop transferable, minted via 100% permanent `QTN` burns in `BurnQtnForGas`) and `received_gas: u64` (0-hop consume-only, credited by `TransferGas`; spent **before** `minted_gas`). All accounts have identical rights; bonded stake does **not** mint free `Gas`.
-- **Staking rewards** are not an `AccountState` field: they accrue in the separate `StakingRewardLedger` (committed via `aux_root`) and are withdrawn with `ClaimStakingRewards`; `GET /chain/account/{id}` reports them as `pendingStakingRewards` (`validatorUqtn`, `signerUqtn`).
+- **Staking rewards** are not an `AccountState` field: they accrue in the separate `StakingRewardLedger` (committed under `QTN-STATE-V8|REWARD|` inside `state_root`) and are withdrawn with `ClaimStakingRewards`; `GET /chain/account/{id}` reports them as `pendingStakingRewards` (`validatorUqtn`, `signerUqtn`).
 - `derivation_nonce` is verified once at account creation and is not stored in hot `AccountState`.
 
 ### 5.2 Gateway `AcmeAccountMeta` (Off-Chain Protocol View)
@@ -324,17 +324,15 @@ sequenceDiagram
 | `QTN-ACCOUNT-POP-V5\|` | `RegisterAccount` `COSE_Sign1` PoP payload digest |
 | `QTN-COSE-POP-V5\|` | `RegisterAccount` `COSE_Sign1` PoP `external_aad` |
 | `QTN-ACCT-V6\|` | `AccountState::canonical_hash()` |
-| `QTN-ACCT-LEAF-V7\|` | Account Merkle leaf: `H(tag \|\| account_id \|\| canonical_hash)` |
-| `QTN-ACCT-NODE-V7\|` | Account Merkle inner node (`compute_accounts_root()`, light-client proofs) |
-| `QTN-ACCT-EMPTY-V7\|` | `accounts_root` of an empty account set |
-| `QTN-AUX-ROOT-V7\|` | `QuantumTrustChain::aux_root()` (delegations, votes, ownership, identity registry, reward ledger, L2 signers, committee epochs, fraud proofs, ...) |
+| `QTN-STATE-V8\|<NS>\|` | Unified 14-namespace `QtnStateDb` / `V8` hashed state keys ([RFC-002](storage-architecture-rfc.md)) |
+| `QTN-STATE-ROOT-V8\|` | Standalone `V8` state root binding `(leaf_count, merkle_root)` |
+| `QTN-STATE-LEAF-V8\|` / `QTN-STATE-NODE-V8\|` | Standalone `V8` binary Merkle leaf & internal node domain tags (`state_delta.rs`) |
 | `QTN-PASSKEY-TX-V5\|` | `SignedPasskeyTx::signing_digest()` |
 | `QTN-COSE-TX-V5\|` | `SignedPasskeyTx` `COSE_Sign1` `external_aad` |
 | `QTN-SYSTEM-OP-V7\|` | `SystemOp::digest()` (gateway-executed system operation) |
 | `QTN-SYSTEM-OPS-ROOT-V7\|` | `compute_system_ops_root()` (a block's system-op journal) |
 | `QTN-GATEWAY-OP-V7\|` | Unified gateway fee settlement digest |
 | `QTN-TX-SERIAL-V7\|` | `derive_serial_16(block_entropy, tx_index)` (threshold X.509 serials) |
-| `QTN-STATE-V8\|<NS>\|` | Unified 10-namespace `QtnStateDb` / `V8` hashed state keys ([RFC-002](storage-architecture-rfc.md)) |
 | `QTN-BLOCK-STATE-ROOT-V8\|` | `FinalizedPublicBlock::compute_state_root()` |
 | `QTN-BLOCK-HEADER-V8\|` | `FinalizedPublicBlock::header_hash()` |
 | `QTN-SIG-SHARE-V1\|` | `WireSigShareBundle` replica `COSE_Sign1` `external_aad` |

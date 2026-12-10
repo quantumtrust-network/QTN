@@ -15,8 +15,8 @@ Core protocol library and unified single-host Devnet node binary for **QuantumTr
   - Unified 16-byte canonical Base64URL `AccountId` with tail-nonce derivation, parallel vanity mining, reserved pool IDs (`0..=u32::MAX`), and mandatory `COSE_Sign1` PoP.
   - Real `COSE -49` (`ML-DSA-65`, RFC 9964) and `COSE -7` (`ES256`, NIST P-256) Passkey authentication with irreversible `pq_lock` quantum ratchet and lockout guards.
   - E-RoT pure-BME one-hop `Gas` (`minted_gas` + `received_gas`), dual-layer `GasRateState` (`r_reserve` validator median + hourly Stock-Flow dual-pressure), smooth 30-day integer exponential emission + `α = 25%` 30-day EMA burn recycling, five-pool split (`35 / 40 / 15 / 7 / 3`, `5%` insurance cap auto-burn), and tiered unbonding (`14d` L1 / `28d` L2 signer).
-  - Clean-Slate `V8` block commitments `(state_root, block_mmb_root, ct_mmb_root)`, incremental 10-namespace `StateDelta` write-through collector (`QTN-STATE-V8|<NS>|`), `V8StateProof` inclusion/exclusion light-client proofs, compact integer-keyed canonical CBOR (`cbor2`) persistence (`state.cbor`, `0600` `devnet_keys.cbor`, schema `v11`), and `prepare_simplex_block` / `restore_from_state_entries` hooks for Commonware BFT (`RFC-002`).
-- **Unified HTTP Gateway (`acme_server`)**: 39 HTTP routes covering RFC 8555 ACME v2 (`ML-DSA-65` + `ES256`, `HTTP-01` + RFC 1035 `DNS-01` wildcards, `EAB`, `keyChange`), Track B `mTLS` / `PQ-ICCSA` / `PQ-vetKD`, Chain Ledger RPC (JSON & CBOR, incl. `GET /chain/reserve-votes` & `V8` light-client account proofs), and Prometheus `/metrics`.
+  - Clean-Slate `V8` block commitments `(state_root, block_mmb_root, ct_mmb_root)`, incremental 14-namespace `StateDelta` write-through collector (`QTN-STATE-V8|<NS>|`), `V8StateProof` inclusion/exclusion light-client proofs, compact integer-keyed canonical CBOR (`cbor2`) persistence (`state.cbor`, `0600` `devnet_keys.cbor`, schema `v11`), and `prepare_simplex_block` / `restore_from_state_entries` hooks for Commonware BFT (`RFC-002`).
+- **Unified HTTP Gateway (`acme_server`)**: 40 HTTP routes covering RFC 8555 ACME v2 (`ML-DSA-65` + `ES256`, `HTTP-01` + RFC 1035 `DNS-01` wildcards, `EAB`, `keyChange`), Track B `mTLS` / `PQ-ICCSA` / `PQ-vetKD`, Chain Ledger RPC (JSON & CBOR, incl. `GET /chain/reserve-votes`, `GET /chain/account/{id}/proof`, & `GET /chain/state/proof/{key_hex}`), and Prometheus `/metrics`.
 
 ## Build, Test & Run
 
@@ -51,6 +51,6 @@ See `./target/release/qtn-core --help` for all daemon flags (`--dev`, `--public-
 - [RFC-002: Clean-Slate Four-Pillar Storage Architecture](../../docs/storage-architecture-rfc.md) ([中文](../../docs/storage-architecture-rfc.zh-CN.md))
 - [Governance & Stakeholder Roles](../../docs/governance-and-roles.md) ([中文](../../docs/governance-and-roles.zh-CN.md))
 - [Unified `AccountId` Specification](../../docs/account-id-design.md) ([中文](../../docs/account-id-design.zh-CN.md))
-- [HTTP / CBOR / COSE API Reference (39 Routes)](../../docs/api-reference.md)
+- [HTTP / CBOR / COSE API Reference (40 Routes)](../../docs/api-reference.md)
 - [User & Developer Guide](../../docs/user-guide.md) ([中文](../../docs/user-guide.zh-CN.md))
 - License: [Apache-2.0](../../LICENSE)

@@ -2276,11 +2276,12 @@ mod tests {
                         .await
                         .unwrap();
 
-                    // Now build Block #2 (with a CT cert record) and crash in Window A!
+                    // Now build the real finalized Block #2 (with a CT cert record) and crash in
+                    // Window A (after BlockMmb + CtMmb + BlockArchive synced, BEFORE QtnStateDb::commit)!
                     let ct_rec = CtCertRecord {
                         serial_bytes: cert_serial.clone().into(),
-                        subject_dn: "CN=window-a.qtn.network".into(),
-                        spki_sha256: ByteArray::new([0x44; 32]),
+                        subject_dn: "CN=window-b.qtn.network".into(),
+                        spki_sha256: ByteArray::new([0x55; 32]),
                         logged_at_height: 2,
                         updated_at_height: 2,
                         expires_at_height: 50_000,
@@ -2292,7 +2293,7 @@ mod tests {
                             2,
                             1_750_000_004_000,
                             2,
-                            [0x22; 32],
+                            [0x23; 32],
                             vec![
                                 SystemOp::UpsertCertRecord {
                                     record_key: ByteArray::new(smt_key),
@@ -2307,17 +2308,21 @@ mod tests {
                             vec![],
                         )
                         .unwrap();
+                    let (_tok2, comm2) = store
+                        .prepare_speculative_block(d1, 2, prep2.state_delta())
+                        .await
+                        .unwrap();
                     let (blk2_uncommitted, delta2) = chain
-                        .finalize_prepared_simplex_block(prep2, None)
+                        .finalize_prepared_simplex_block(prep2, Some(comm2))
                         .unwrap();
                     store
                         .simulate_window_a_partial_commit(
                             FinalizedBlockArchive {
                                 ledger_block: &blk2_uncommitted,
-                                simplex_digest: [0xEE; 32],
-                                simplex_block: b"window-a-orphan",
-                                certificate: b"cert-a",
-                                certified_digest: [0xEE; 32],
+                                simplex_digest: [0xD2; 32],
+                                simplex_block: b"cbor-blk-2",
+                                certificate: b"cert-2",
+                                certified_digest: [0xD2; 32],
                             },
                             &delta2,
                         )
@@ -2325,6 +2330,13 @@ mod tests {
                         .unwrap();
                     assert_eq!(store.block_mmb_leaves(), 2);
                     assert_eq!(store.ct_mmb_leaves(), 1);
+                    // Window-A visibility wall: uncommitted height #2 must remain invisible!
+                    assert!(store.get_block_record(2).await.unwrap().is_none());
+                    assert!(store
+                        .get_block_record_by_simplex_digest(&[0xD2; 32])
+                        .await
+                        .unwrap()
+                        .is_none());
 
                     // Unsynced L2 WAL frame right before power loss:
                     let _ = vault
@@ -2368,10 +2380,18 @@ mod tests {
                     .await
                     .unwrap();
 
-                    // Window A verification: uncommitted MMB leaves were truncated back to Block #1!
+                    // Window A verification: uncommitted MMB leaves were truncated back to Block #1
+                    // and uncommitted Block #2 stays hidden behind the visibility wall!
+                    assert_eq!(store.committed_height(), 1);
                     assert_eq!(store.block_mmb_leaves(), 1);
                     assert_eq!(store.ct_mmb_leaves(), 0);
                     assert_eq!(store.state_root(), b1_state_root);
+                    assert!(store.get_block_record(2).await.unwrap().is_none());
+                    assert!(store
+                        .get_block_record_by_simplex_digest(&[0xD2; 32])
+                        .await
+                        .unwrap()
+                        .is_none());
 
                     // L2 SignerVault verification: durable bundle 1001 is still tombstoned!
                     let mut vault = IsolatedSignerVault::open_with_rounds(
@@ -2435,6 +2455,23 @@ mod tests {
                     store
                         .register_speculative_block(tok2, d2, blk2.header_hash())
                         .unwrap();
+                    // Conflicting digest at height #2 must be rejected loudly without poisoning!
+                    let mismatch = store
+                        .commit_block(
+                            FinalizedBlockArchive {
+                                ledger_block: &blk2,
+                                simplex_digest: [0xEE; 32],
+                                simplex_block: b"conflicting-blk-2",
+                                certificate: b"cert-bad",
+                                certified_digest: [0xEE; 32],
+                            },
+                            &delta2,
+                        )
+                        .await
+                        .unwrap_err();
+                    assert!(mismatch.contains("WINDOW_A_ARCHIVE_MISMATCH"), "{mismatch}");
+                    assert!(!store.is_poisoned());
+                    // Replaying the matching finalized Block #2 succeeds cleanly and exposes #2!
                     store
                         .commit_block(
                             FinalizedBlockArchive {
@@ -2448,6 +2485,15 @@ mod tests {
                         )
                         .await
                         .unwrap();
+                    let rec2 = store.get_block_record(2).await.unwrap().unwrap();
+                    assert_eq!(*rec2.simplex_digest, d2);
+                    assert_eq!(rec2.simplex_block.as_slice(), b"cbor-blk-2");
+                    let rec2_by_d = store
+                        .get_block_record_by_simplex_digest(&d2)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(rec2_by_d, rec2);
 
                     // Commit Block #3 (revokes cert!)
                     let prep3 = chain
@@ -2603,6 +2649,165 @@ mod tests {
                 assert!(vault.is_bundle_consumed(1002));
                 assert!(vault.consume_bundle(1001).await.is_err());
                 assert!(vault.consume_bundle(1002).await.is_err());
+            }
+        });
+    }
+
+    #[test]
+    fn four_pillar_storage_survives_nonzero_write_failure_rate_without_panicking() {
+        use crate::storage_engine::{
+            ArchiveMode, FinalizedBlockArchive, QtnStorageEngine, StorageProfile,
+        };
+        use commonware_runtime::deterministic::{FaultConfig, PartialWriteMode, WriteConfig};
+
+        let val_pk = MlDsa65PrivateKey::from_seed_bytes([0x61; 32]).public_key();
+        let proposer = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, val_pk.as_array(), 0);
+        let template = QtnGenesisTemplate::deterministic(
+            "qtn-io-fault-sim",
+            0xF00D_7777,
+            1_750_000_000_000,
+            BTreeMap::from([(val_pk, proposer)]),
+        );
+        let genesis_digest: [u8; 32] = template.genesis_digest().as_ref().try_into().unwrap();
+        let profile = StorageProfile::Simulation {
+            archive_mode: ArchiveMode::ValidatorPrunable {
+                retention_blocks: 16,
+            },
+            prune_interval_blocks: 2,
+        };
+
+        let cfg = deterministic::Config::default()
+            .with_seed(0xF00D_8888)
+            .with_storage_fault_config(FaultConfig::default());
+        let (b1_root, ckpt) = deterministic::Runner::new(cfg).start_and_recover(|context| {
+            let template = template.clone();
+            async move {
+                let mut store = QtnStorageEngine::open(
+                    context.child("io_run1"),
+                    "io-fault-val",
+                    commonware_parallel::Sequential,
+                    profile,
+                )
+                .await
+                .unwrap();
+                let mut chain = template
+                    .instantiate_chain(&template.genesis_snapshot)
+                    .unwrap();
+                store
+                    .seed_genesis_if_empty(&chain, genesis_digest)
+                    .await
+                    .unwrap();
+
+                // Commit Block #1 cleanly before injecting I/O faults.
+                let prep1 = chain
+                    .prepare_simplex_block(
+                        proposer,
+                        1,
+                        1_750_000_002_000,
+                        1,
+                        [0x11; 32],
+                        vec![],
+                        vec![],
+                    )
+                    .unwrap();
+                let (tok1, c1) = store
+                    .prepare_speculative_block(genesis_digest, 1, prep1.state_delta())
+                    .await
+                    .unwrap();
+                let (blk1, delta1) = chain
+                    .finalize_prepared_simplex_block(prep1, Some(c1))
+                    .unwrap();
+                let d1 = [0xA1; 32];
+                store
+                    .register_speculative_block(tok1, d1, blk1.header_hash())
+                    .unwrap();
+                let sum1 = store
+                    .commit_block(
+                        FinalizedBlockArchive {
+                            ledger_block: &blk1,
+                            simplex_digest: d1,
+                            simplex_block: b"blk-1",
+                            certificate: b"cert-1",
+                            certified_digest: d1,
+                        },
+                        &delta1,
+                    )
+                    .await
+                    .unwrap();
+
+                // Inject 100% write failure_rate and attempt Block #2 commit.
+                let prep2 = chain
+                    .prepare_simplex_block(
+                        proposer,
+                        2,
+                        1_750_000_004_000,
+                        2,
+                        [0x22; 32],
+                        vec![],
+                        vec![],
+                    )
+                    .unwrap();
+                let (blk2, delta2) = chain.finalize_prepared_simplex_block(prep2, None).unwrap();
+                *context.storage_fault_config().write() =
+                    FaultConfig::default().write(WriteConfig {
+                        failure_rate: probability!(1.0),
+                        retention_rate: probability!(0.0),
+                        mode: PartialWriteMode::Subset,
+                    });
+                let err = store
+                    .commit_block(
+                        FinalizedBlockArchive {
+                            ledger_block: &blk2,
+                            simplex_digest: [0xA2; 32],
+                            simplex_block: b"blk-2",
+                            certificate: b"cert-2",
+                            certified_digest: [0xA2; 32],
+                        },
+                        &delta2,
+                    )
+                    .await
+                    .unwrap_err();
+                assert!(
+                    store.is_poisoned(),
+                    "write fault during commit_block must poison store cleanly (err={err})"
+                );
+                // Follow-up calls on the poisoned store MUST return Err instead of panicking!
+                let follow_err = store.sync().await.unwrap_err();
+                assert!(
+                    follow_err.contains("STORAGE_ENGINE_POISONED"),
+                    "expected STORAGE_ENGINE_POISONED, got: {follow_err}"
+                );
+                assert!(store.prove_state_key(&[0u8; 32]).await.is_err());
+                sum1.state_root
+            }
+        });
+
+        // Clear faults and reopen cleanly: durable Block #1 survived intact!
+        deterministic::Runner::from(ckpt).start(|context| {
+            *context.storage_fault_config().write() = FaultConfig::default();
+            let template = template.clone();
+            async move {
+                let reopened = QtnStorageEngine::open(
+                    context.child("io_run2"),
+                    "io-fault-val",
+                    commonware_parallel::Sequential,
+                    profile,
+                )
+                .await
+                .unwrap();
+                assert!(!reopened.is_poisoned());
+                assert_eq!(reopened.committed_height(), 1);
+                assert_eq!(reopened.state_root(), b1_root);
+                let mut chain = template
+                    .instantiate_chain(&template.genesis_snapshot)
+                    .unwrap();
+                let anchor = reopened
+                    .restore_chain_state(&mut chain)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(anchor.height, 1);
+                assert_eq!(chain.height, 1);
             }
         });
     }

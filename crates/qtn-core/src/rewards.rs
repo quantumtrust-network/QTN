@@ -96,6 +96,18 @@ impl StakingRewardLedger {
         validator_amount: u64,
         signer_amount: u64,
     ) -> Result<(), String> {
+        self.distribute_block_tracking(weight_accounts, validator_amount, signer_amount)?;
+        Ok(())
+    }
+
+    /// Same as [`Self::distribute_block`], returning the deduplicated list of accounts whose
+    /// pending reward balance increased (for write-through `StateDelta` tracking).
+    pub fn distribute_block_tracking(
+        &mut self,
+        weight_accounts: &BTreeMap<AccountId, AccountState>,
+        validator_amount: u64,
+        signer_amount: u64,
+    ) -> Result<Vec<AccountId>, String> {
         let v_weights: Vec<(AccountId, u64)> = weight_accounts
             .values()
             .map(|a| (a.account_id, validator_weight(a)))
@@ -134,12 +146,14 @@ impl StakingRewardLedger {
         let new_s_carry = s_retained
             .checked_add(s_rem)
             .ok_or("signer reward carry overflow")?;
+        let mut touched = Vec::with_capacity(v_shares.len() + s_shares.len());
         for (id, share) in v_shares {
             let e = self.pending.entry(id).or_default();
             e.validator_uqtn = e
                 .validator_uqtn
                 .checked_add(share)
                 .ok_or("validator reward overflow")?;
+            touched.push(id);
         }
         for (id, share) in s_shares {
             let e = self.pending.entry(id).or_default();
@@ -147,10 +161,11 @@ impl StakingRewardLedger {
                 .signer_uqtn
                 .checked_add(share)
                 .ok_or("signer reward overflow")?;
+            touched.push(id);
         }
         self.validator_carry_uqtn = new_v_carry;
         self.signer_carry_uqtn = new_s_carry;
-        Ok(())
+        Ok(touched)
     }
 
     /// Checked `(sum of pending validator rewards, sum of pending signer rewards)`.

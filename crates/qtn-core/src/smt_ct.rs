@@ -276,6 +276,10 @@ enum PatriciaNode {
         split_depth: u16,
         prefix: Hash256,
         node_hash: Hash256,
+        /// Cached folded hash of `left` at depth `split_depth + 1`.
+        left_hash: Hash256,
+        /// Cached folded hash of `right` at depth `split_depth + 1`.
+        right_hash: Hash256,
         left: Box<PatriciaNode>,
         right: Box<PatriciaNode>,
     },
@@ -340,6 +344,8 @@ impl PatriciaNode {
                 split_depth: diff as u16,
                 prefix: prefix_key(&key, diff),
                 node_hash: hash_internal(&left_h, &right_h),
+                left_hash: left_h,
+                right_hash: right_h,
                 left,
                 right,
             };
@@ -350,6 +356,8 @@ impl PatriciaNode {
             Self::Branch {
                 split_depth,
                 prefix,
+                mut left_hash,
+                mut right_hash,
                 mut left,
                 mut right,
                 ..
@@ -357,15 +365,17 @@ impl PatriciaNode {
                 let sd = split_depth as usize;
                 if get_bit_msb(&key, sd) {
                     *right = right.insert(sd + 1, key, leaf_hash, empty_hashes);
+                    right_hash = right.hash_at(sd + 1, empty_hashes);
                 } else {
                     *left = left.insert(sd + 1, key, leaf_hash, empty_hashes);
+                    left_hash = left.hash_at(sd + 1, empty_hashes);
                 }
-                let left_h = left.hash_at(sd + 1, empty_hashes);
-                let right_h = right.hash_at(sd + 1, empty_hashes);
                 Self::Branch {
                     split_depth,
                     prefix,
-                    node_hash: hash_internal(&left_h, &right_h),
+                    node_hash: hash_internal(&left_hash, &right_hash),
+                    left_hash,
+                    right_hash,
                     left,
                     right,
                 }
@@ -564,17 +574,18 @@ impl SparseMerklePkiTree {
                     PatriciaNode::Leaf { .. } => break,
                     PatriciaNode::Branch {
                         split_depth,
+                        left_hash,
+                        right_hash,
                         left,
                         right,
                         ..
                     } => {
                         let sd = *split_depth as usize;
-                        let (next_child, sib_child) = if get_bit_msb(key, sd) {
-                            (right.as_ref(), left.as_ref())
+                        let (next_child, sib_hash) = if get_bit_msb(key, sd) {
+                            (right.as_ref(), *left_hash)
                         } else {
-                            (left.as_ref(), right.as_ref())
+                            (left.as_ref(), *right_hash)
                         };
-                        let sib_hash = sib_child.hash_at(sd + 1, &self.empty_hashes);
                         if sib_hash != self.empty_hashes[sd + 1] {
                             top_down_siblings.push((sd, sib_hash));
                         }

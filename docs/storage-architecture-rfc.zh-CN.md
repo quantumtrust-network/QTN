@@ -31,25 +31,25 @@ flowchart TB
         direction TB
         P1["Pillar 1: BlockMmb & CtMmb (mmb::full::Mmb + BackwardFold)"]
         P2["Pillar 2: BlockArchive (archive::prunable / immutable + zstd level 3)"]
-        P3["Pillar 3: QtnStateDb (qmdb::current::ordered::variable::partitioned::p256 over mmb::Family)"]
+        P3["Pillar 3: QtnStateDb (qmdb::current::ordered::variable::partitioned::p64k over mmb::Family)"]
         P4["Pillar 4: HeadMeta (metadata::Metadata 双 Blob 乒乓 + CRC32)"]
     end
 
     Engine -->|"Step 1 & 2: 追加区块头哈希与新增 CT 叶并 sync"| P1
     Engine -->|"Step 3: 按 height + simplex_digest 双索引落盘区块与终局证书并 sync"| P2
     Engine -->|"Step 4: 应用投机 MerkleizedBatch + WalCommitMeta 并 commit (★ 权威提交点)"| P3
-    Engine -->|"Step 5: 乒乓更新 CommitAnchor 镜像并按 sync_boundary 周期 prune"| P4
+    Engine -->|"Step 5: 乒乓更新 CommitAnchor 镜像并按 sync_boundary 周期 prune + db.sync()"| P4
 ```
 
 ### 2.1 四大持久化组件职责划分
 
 | 支柱组件 | Commonware `2026.11.0` 具体类型 | 承载数据 | 核心读写与证明特征 |
 | :--- | :--- | :--- | :--- |
-| **`QtnStateDb`** | `qmdb::current::ordered::variable::partitioned::p256::Db<mmb::Family, E, FixedBytes<32>, Vec<u8>, Sha256, EightCap, 32, S>` | 全部活跃可变账本状态（10 个 `QTN-STATE-V8` 命名空间） | 纯追加日志 + `32 B`（256-bit，嫁接高度 `h = 8`）活跃位图嫁接；单根 `QtnStateDb::root()` 同时产出 `KeyValueProof` 与 `ExclusionProof`。 |
-| **`BlockArchive`** | 验证节点：`archive::prunable::Archive<EightCap, E, FixedBytes<32>, StoredBlockRecord>`（28 天窗口 `1,209,600` 块）；归档节点：`archive::immutable::Archive<...>`（`--archive-mode`） | 不可变历史区块归档（`FinalizedBlockSummary` + 完整 `QtnSimplexBlock` + `MlDsa65Certificate`） | 零 Compaction 写放大，`zstd` 级别 `3` 压缩；原生支持 `Identifier::Index(height)` 与 `Identifier::Key(&simplex_digest)` 单跳查询及 `next_gap` / `missing_items` 缺口发现。 |
+| **`QtnStateDb`** | `qmdb::current::ordered::variable::partitioned::p64k::Db<mmb::Family, E, FixedBytes<32>, Vec<u8>, Sha256, EightCap, 32, S>` | 全部活跃可变账本状态（14 个 `QTN-STATE-V8` 命名空间） | 纯追加日志 + `32 B`（256-bit，嫁接高度 `h = 8`）活跃位图嫁接；`65,536` 分区（`P = 2`，约 3,300 万键内联无溢写）；单根 `QtnStateDb::root()` 同时产出 `KeyValueProof` 与 `ExclusionProof`。 |
+| **`BlockArchive`** | 验证节点：`archive::prunable::Archive<EightCap, E, FixedBytes<32>, StoredBlockRecord>`（28 天窗口 `1,209,600` 块）；归档节点：`archive::immutable::Archive<...>`（`--archive-mode`） | 不可变历史区块归档（`StoredBlockRecord` v2 二进制帧：CBOR `FinalizedBlockSummary` + 原始 `QtnSimplexBlock` + `MlDsa65Certificate`） | 零 Compaction 写放大，`zstd` 级别 `3` 压缩；`Identifier::Index(height)` 与 `Identifier::Key(&simplex_digest)` 单跳查询受 `committed_height` Window-A 可见性屏障保护，原生支持 `next_gap` / `missing_items`。 |
 | **`BlockMmb`** | `mmb::full::Mmb<E, Sha256Digest, S>`（`StandardHasher::<Sha256>::new(Bagging::BackwardFold)`） | 按高度递增的 32 字节区块 `header_hash`（`leaf_idx = H - 1`） | 提供任意历史区块头的简洁 `MMB` 包含证明，右深折叠显著缩短近期活跃区块路径。 |
 | **`CtMmb`** | `mmb::full::Mmb<E, Sha256Digest, S>`（`StandardHasher::<Sha256>::new(Bagging::BackwardFold)`） | 按块内执行顺序追加的 `CtCertRecord::canonical_bytes()` 透明日志流 | 面向滚动透明窗口，原生支持 `inactive_peaks` 旧峰折叠验证。 |
-| **`HeadMeta`** | `metadata::Metadata<E, U64, Vec<u8>>` | `U64(0, 0)` 一次性创世锚点 `GenesisStaticAnchor` 与 `U64(1, 0)` 跨支柱进度镜像 `CommitAnchor` | Left/Right 双 Blob 乒乓覆写 + `CRC32` 校验，单次原子页写低于 `4 KiB`。 |
+| **`HeadMeta`** | `metadata::Metadata<E, U64, Vec<u8>>` | `U64(0, 0)` `GenesisStaticAnchor`（含 `ica_transcript_pk_sha256`）、`U64(1, 0)` `CommitAnchor` 镜像与 `U64(2, 0)` 创世 Simplex 摘要 | Left/Right 双 Blob 乒乓覆写 + `CRC32` 校验，单次原子页写低于 `4 KiB`。 |
 
 ### 2.2 已退役的旧结构与 `V8` 区块头收敛
 
@@ -57,13 +57,13 @@ flowchart TB
 - 将 `crates/qtn-core/src/smt_ct.rs` 中的 256 层展开节点表重构为路径压缩二进制 Patricia 基数树（`PatriciaNode`，总节点数 $\le 2N - 1$），保持 `root()` 与 `CompressedSmtProof` 位级兼容。
 - 区块头升级为 `QTN-BLOCK-STATE-ROOT-V8|`，直接承诺 `(state_root, block_mmb_root, ct_mmb_root)` 三大根；`qtn-cli` 保持零 `commonware-*` 依赖。
 
-## 3. `QtnStateDb` 10 命名空间规范与 `p256` 分区均衡
+## 3. `QtnStateDb` 14 命名空间规范与 `p64k` 分区均衡
 
-所有键统一采用 **域分离 SHA-256 摘要 `FixedBytes<32>`**：`Sha256("QTN-STATE-V8|<NS>|" || canonical_id)`，首字节在 `0x00..=0xFF` 均匀分布以避免 `p256` 分区倾斜；同时值编码携带标签与规范键原像，支持 `QtnStateDb::stream_range(..)` 无损流式反序列化与防原像串改校验。
+所有键统一采用 **域分离 SHA-256 摘要 `FixedBytes<32>`**：`Sha256("QTN-STATE-V8|<NS>|" || canonical_id)`，前两字节在 `0x0000..=0xFFFF`（`65,536` 分区）均匀分布，可在 Commonware 每分区 `512` 键溢写阈值内内联容纳约 `3,300` 万键；同时值编码携带标签与规范键原像，支持 `QtnStateDb::stream_range(..)` 无损流式反序列化与防原像串改校验。
 
 | 逻辑域标签 (`<NS>`) | 键原像 (`canonical_id`) | 值结构 | 轻客户端证明语义 |
 | :--- | :--- | :--- | :--- |
-| `GLOBAL` | 空串 `b""` | `GlobalEconomicsState`（高度、时间戳、供应量、销毁/罚没累计、双层 `GasRateState`、`EmissionEmaState`、`StakingRewardLedger` 等） | 证明全网实时经济学状态与动态汇率 |
+| `GLOBAL` | 空串 `b""` | 常数大小（~200 B）`GlobalEconomicsState`（高度、时间戳、供应量、销毁/罚没累计、双层 `GasRateState`、`EmissionEmaState`、奖励舍入余数） | 以每块 $O(1)$ 写开销证明全网实时经济学状态与动态汇率 |
 | `ACCT` | `AccountId`（`16 B`） | `PasskeyAccountState` | `KeyValueProof` 证明账户余额/质押/Gas/凭证；`ExclusionProof` 证明账户未注册 |
 | `DELEG` | `delegator (16B) \|\| validator (16B)` | `u64`（归零时执行 `delete`） | 证明特定委托份额或无委托 |
 | `RVOTE` | `validator_account (16B)` | `u64`（归零或移除时 `delete`） | 证明验证者当前 `r_reserve` 底价选票 |
@@ -73,12 +73,17 @@ flowchart TB
 | `SIGNER` | `AccountId`（`16 B`） | `L2SignerRegistration` | 证明 L2 门限签名者认证公钥与 `ML-KEM-768` 公钥 |
 | `COMM` | `[slot_tag]`（`1 B`：`Root` / `Ica` / `VetKd`） | `CommitteeEpochState` | 证明三大门限委员会当前 Epoch 成员与 Poseidon2 份额承诺 |
 | `SLASH` | `tag (1B) \|\| bundle_id (8B) \|\| slot_idx (4B) \|\| culprit (16B)` | `[1u8]` | 防同一欺诈证据重复裁决罚没 |
+| `REWARD` | `AccountId`（`16 B`） | `PendingAccountRewards { validator_uqtn, signer_uqtn }`（均归零时 `delete`） | 证明账户待领取验证者/L2 签名者质押奖励 |
+| `SYSCALL` | `call_id`（`8 B` 大端） | `PendingThresholdSyscall`（完成后 `delete`） | 证明进行中的终局后门限签名 / `PQ-vetKD` 系统调用 |
+| `RECEIPT` | `call_id`（`8 B` 大端） | `SyscallReceipt` | 证明已落盘的异步门限签名 / `PQ-vetKD` 回执 |
+| `SYSOP` | `seq`（`8 B` 大端） | `SystemOp`（打包入块后 `delete`） | 持久化排队待封块的网关系统操作 |
 
 ## 4. 增量 `StateDelta` 与投机 `MerkleizedBatch` 共识流水线
 
-1. **两阶段执行与投机预备（`Automaton::propose` / `Automaton::verify`）**：
-   - `QuantumTrustChain::prepare_simplex_block` 执行交易与 `SystemOp`，通过写穿脏集收集精确 `StateDelta`。
-   - `QtnStorageEngine::prepare_speculative_block` 在已提交 `QtnStateDb` 头（或未落盘父分叉投机批次 `parent_batch.new_batch()`）上写入 `StateDelta::to_kv_writes()` 与确定性 `WalCommitMeta`，单次并行 `merkleize` 直接产出精确的 `(state_root, block_mmb_root, ct_mmb_root)` 注入区块头并完成注册。
+1. **两阶段执行与投机预备（`Automaton::propose` / `Automaton::verify` / `FinalizedBatch`）**：
+   - `QuantumTrustChain::prepare_simplex_block` 通过 $O(|\text{BlockMutations}|)$ 写穿 `DirtyStateTracker` 执行交易与 `SystemOp`（零块前状态全量克隆），生成精确增量 `StateDelta`，并按执行顺序保留同块内多次 CT 变更（如同块签发+吊销双叶子）。
+   - `QtnStorageEngine::prepare_speculative_block` 在已提交 `QtnStateDb` 头（或未落盘父分叉投机批次 `parent_batch.new_batch()`）上写入 `StateDelta::to_kv_writes()` 与确定性 `WalCommitMeta`，单次并行 `merkleize` 直接产出精确的 `(state_root, block_mmb_root, ct_mmb_root)` 注入区块头；验块失败或弃块时立即经 `SpeculativeDiscard` 释放未封批次。
+   - `FinalizedBatch` 补齐在触发级联前通过 `preverify_ready_children_of` 对已缓冲的子块完成投机预验证，且存储模式禁止静默回退至 standalone `None` 承诺。
 2. **零重算终局提交（`Reporter::report`）**：
    - 收到 `Simplex` 终局证书后，`commit_block` 直接应用已缓存的 `MerkleizedBatch`（零二次执行、零二次 Merkle 哈希），自动淘汰同高度或更低高度的分叉兄弟投机批次。
 
@@ -90,28 +95,28 @@ flowchart TB
 2. **`CtMmb` 刷盘**：若 `delta.appended_ct_records` 非空，追加 `canonical_bytes()` 并 `sync().await`。
 3. **`BlockArchive` 刷盘**：以 `(height, FixedBytes<32>(simplex_digest))` 双索引写入 `StoredBlockRecord` 并 `sync().await`。
 4. **`QtnStateDb` 提交（★ 唯一权威 WAL 提交点）**：应用携带 `WalCommitMeta { height, block_mmb_leaves, ct_mmb_leaves, ct_mmb_root }` 的 `MerkleizedBatch` 并执行 `commit().await`。一旦此步完成，高度 $H$ 永久生效。
-5. **`HeadMeta` 镜像与安全边界剪枝**：更新 `HeadMeta` 中的 `CommitAnchor` 并 `sync().await`；每隔 `prune_interval_blocks`（生产默认 `1,024` 块）调用 `db.prune(db.sync_boundary()).await`（严格遵守 `mmb::Family` 延迟合并结算上界）及 `prunable_archive.prune(H - retention_blocks).await`。
+5. **`HeadMeta` 镜像、安全边界剪枝与周期 `db.sync()`**：每隔 `prune_interval_blocks`（生产默认 `1,024` 块）调用 `db.prune(db.sync_boundary()).await`（严格遵守 `mmb::Family` 延迟合并结算上界）、**`db.sync().await`**（推进 `variable::Journal` 恢复水位并落盘嫁接位图元数据，防止冷重启回放无限增长）及 `prunable_archive.prune(H - retention_blocks).await`，再乒乓更新 `HeadMeta` 中的 `CommitAnchor` 并 `sync().await`。任何消耗所有权的支柱 I/O 失败均优雅标记 `is_poisoned() == true`（后续调用返回 `STORAGE_ENGINE_POISONED`，绝不 panic）。
 
 ### 5.2 冷启动崩溃对齐矩阵
 
-| 崩溃窗口 | 磁盘特征 | `QtnStorageEngine::open` 确定性恢复动作 |
+| 崩溃窗口 | 磁盘特征 | `QtnStorageEngine::open` 与 `commit_block` 确定性恢复动作 |
 | :--- | :--- | :--- |
-| **Window A**（Step 1–3 间崩溃，未达 Step 4） | `QtnStateDb` 仍停在 $H-1$，`BlockMmb` / `CtMmb` 已多出未提交叶子 | 以 `QtnStateDb::get_metadata()` 为权威，通过 `Mmb::init_at_most(..., MmbLocation::new(wal_meta.*_mmb_leaves))` 自动截断超出 $H-1$ 的未提交尾部叶子。 |
-| **Window B**（Step 4 已落盘，Step 5 `HeadMeta::sync` 前崩溃） | `QtnStateDb`、`BlockArchive`、`BlockMmb`、`CtMmb` 均已在 $H$，仅 `HeadMeta` 滞后在 $H-1$ | 从 `WalCommitMeta(H)` 与 `BlockArchive::get(Index(H))` 重建完整 `CommitAnchor(H)` 并前滚 `HeadMeta::sync`，**零数据回退**。 |
+| **Window A**（Step 1–3 间崩溃，未达 Step 4） | `QtnStateDb` 仍停在 $H-1$，`BlockMmb` / `CtMmb` / `BlockArchive` 已多出未提交记录 | 以 `QtnStateDb::get_metadata()` 为权威，通过 `Mmb::init_at_most(..., MmbLocation::new(wal_meta.*_mmb_leaves))` 截断尾部叶子；`BlockArchive` 读接口执行 `height <= committed_height` 可见性隔离屏障隐藏未提交高度 $H$，`commit_block` 在写任何支柱前预校验残留归档与终局 `(simplex_digest, header_hash, simplex_block)` 一致性（冲突则显式返回 `WINDOW_A_ARCHIVE_MISMATCH`）。 |
+| **Window B**（Step 4 已落盘，Step 5 `HeadMeta::sync` 前崩溃） | `QtnStateDb`、`BlockArchive`、`BlockMmb`、`CtMmb` 均已在 $H$，仅 `HeadMeta` 滞后在 $H-1$ | 从 `WalCommitMeta(H)` 与 `BlockArchive::get(Index(H))`（高度 0 时从 `meta_genesis_digest_key()`）重建完整 `CommitAnchor(H)` 并前滚 `HeadMeta::sync`，**零数据回退**。 |
 | **Window C**（Step 5 `prune` 中途崩溃） | 日志剪枝水位已推进，旧段文件删除中断 | Commonware `2026.11.0` `authenticated::Journal::init` 自动续扫清理中断删除的残留 Blob。 |
 
 ## 6. L2 `qtn-signer` 定长帧 Nonce WAL 与双 Blob 加密金库
 
 `crates/qtn-node/src/signer_vault.rs`（`IsolatedSignerVault<E>` / `SignerVault<E>`）全面迁入 Commonware 存储抽象：
-- **29 字节定长帧 WAL**：`journal::contiguous::fixed::Journal<E, ConsumedNonceFrame>`（`FixedSize::SIZE = 29`：`kind: u8` + `key_slot: u8` + `epoch: u64` + `primary_id: u64` + `sub_slot: u32` + `reserved_tag: [u8; 7]`，由 `fixed::Journal` 自动保护页/帧级 `CRC32`）。释放任何门限签名分片或 `PQ-vetKD` 份额前强制完成 `append` + `sync`，崩溃重启自动剔除半写损坏帧并永久保留已落盘墓碑，确保 **零 Nonce 重用**。
-- **双 Blob 乒乓加密金库**：`ChaCha20-Poly1305` + `100,000` 轮 SHA3-256 KDF 加密的 `QTNVLT01` 金库密文存入 `Metadata<E, U64, Vec<u8>>`，保证 `rotate_epoch` 更新密钥份额并 `Zeroize` 旧份额具备断电原子性。
+- **29 字节定长帧 WAL**：`journal::contiguous::fixed::Journal<E, ConsumedNonceFrame>`（`FixedSize::SIZE = 29`：`kind: u8` + `key_slot: u8` + `epoch: u64` + `primary_id: u64` + `sub_slot: u32` + `reserved_tag: [u8; 7]`，打包在 `PageCache` 页内由页级 `CRC32` 保护）。同一 `bundle_id` 下的不同 `sub_slot` 可独立消费（`consume_bundle_slot`），而整包消费（`consume_bundle`，哨兵 `sub_slot = u32::MAX`）则永久封锁该包全部槽位。释放任何门限签名分片或 `PQ-vetKD` 份额前强制完成 `append` + `sync`，崩溃重启自动剔除半写损坏页并永久保留已落盘墓碑，确保 **零 Nonce 重用**。
+- **双 Blob 乒乓加密金库**：`ChaCha20-Poly1305` + `100,000` 轮 SHA3-256 KDF 加密的 `QTNVLT01` 金库密文存入位于 `0700` 权限 `--vault-dir`（Unix）下的 `Metadata<E, U64, Vec<u8>>`；`IsolatedSignerVault::create` 拒绝覆盖已存在金库（`VAULT_ALREADY_EXISTS`），`rotate_epoch` 保证轮换并 `Zeroize` 旧份额具备断电原子性，且存储写故障时优雅中毒（`SIGNER_VAULT_POISONED`）而不 panic。
 
 ## 7. 可验证 RPC 路由与生产调优参数
 
-`qtn-validator` 新增 CLI 参数 `--page-cache-mb <MB>`（默认 `256`，即 `16 KiB × 16,384` 页 SLRU 共享缓存）、`--archive-mode`（永久保留全历史 `ImmutableArchive`）与 `--threads <N>`（`commonware_parallel::Rayon` 工作线程数），并在 `validator_rpc.rs` 中提供以下可验证证明端点：
+`qtn-validator` 暴露 `--page-cache-mb <MB>`（默认 `256`，即 `16 KiB × 16,384` 页 SLRU 共享缓存）、`--archive-mode`（永久保留全历史 `ImmutableArchive`）与 `--threads <N>`（`commonware_parallel::Rayon` 线程池与 `QtnStateDb` `init_concurrency`），并在 `validator_rpc.rs` 提供 **自验证锚定证明载荷**（`proof_format: "qmdb-current-v8"`，同步携带 `anchor_height`、`block_summary`、`certified_digest_hex`、`certificate_hex` 与 `simplex_block_cbor_hex`；无状态 `qtn-gateway` 经 `/chain/*` 自动故障转移代理）：
 
-- `GET /rpc/account/{id}/proof`：返回账户 `QtnStateDb` `KeyValueProof`（存在时附解码账户状态）或 `ExclusionProof`（未注册）。
-- `GET /rpc/cert/{smt_key_hex}/proof`：返回证书 `KeyValueProof`（直接证明当前为 `active` 或 `revoked`）或 `ExclusionProof`（证明 `never_issued`）。
-- `GET /rpc/state/proof/{state_key_hex}`：任意 32 字节 `QTN-STATE-V8` 状态键的通用存在/不存在证明。
-- `GET /rpc/mmb/block/{leaf_idx}/proof`：高度 `leaf_idx + 1` 的区块头 `BlockMmb`（`BackwardFold`）包含证明。
-- `GET /rpc/mmb/ct/{leaf_idx}/proof?inactive_peaks=N`：透明日志叶子 `CtMmb` 包含证明。
+- `GET /rpc/account/{id}/proof`（网关：`/chain/account/{id}/proof`）：返回自验证账户 `QtnStateDb` `KeyValueProof`（存在时附解码账户状态）或 `ExclusionProof`（未注册）。
+- `GET /rpc/cert/{smt_key_hex}/proof`（网关：`/chain/cert/{smt_key_hex}/proof`）：返回自验证证书 `KeyValueProof`（直接证明当前为 `active` 或 `revoked`）或 `ExclusionProof`（证明 `never_issued`）。
+- `GET /rpc/state/proof/{state_key_hex}`（网关：`/chain/state/proof/{state_key_hex}`）：任意 32 字节 `QTN-STATE-V8` 状态键的通用存在/不存在自验证证明。
+- `GET /rpc/mmb/block/{leaf_idx}/proof`（网关：`/chain/mmb/block/{leaf_idx}/proof`）：自验证区块头 `BlockMmb`（`BackwardFold`）包含证明（对任意历史块 `leaf_idx + 1 < anchor_height`，使用 `historical_proof` 直接锚定至终局头块已签名承诺的 `block_mmb_root`）。
+- `GET /rpc/mmb/ct/{leaf_idx}/proof`（网关：`/chain/mmb/ct/{leaf_idx}/proof`）：自验证透明日志叶子 `CtMmb` 包含证明（`inactive_peaks=0`；在区块头承诺 `ct_inactive_peaks` 前，`inactive_peaks > 0` 返回 `400 Bad Request`）。

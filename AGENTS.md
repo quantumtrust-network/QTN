@@ -19,7 +19,7 @@ qtn/
 │   │       ├── account_id.rs  # 16B unified Base64URL AccountId, derivation, vanity miner
 │   │       ├── chain_kernel.rs# E-RoT PoS-BFT state machine, Passkey COSE_Sign1, Gas controller, gateway settlement & replay
 │   │       ├── block.rs       # FinalizedPublicBlock, V8 (state_root, block_mmb_root, ct_mmb_root), block verification & replay checks
-│   │       ├── state_delta.rs # 10-namespace QTN-STATE-V8 keyspace, GlobalEconomicsState, PersistedCertState, StateDelta & V8StateProof
+│   │       ├── state_delta.rs # 14-namespace QTN-STATE-V8 keyspace, O(1) GlobalEconomicsState, PersistedCertState, StateDelta & V8StateProof
 │   │       ├── system_ops.rs  # Typed gateway SystemOp journal sealed into blocks
 │   │       ├── clock.rs       # Wall-clock 2 s slot heights (ChainClock) & per-slot emission
 │   │       ├── committee.rs   # L2 signer registry, CommitteeEpochState, Plonky3ReshareProofVerifier, VetKdSelfTestAttestation & fraud proofs
@@ -28,13 +28,13 @@ qtn/
 │   │       ├── identity.rs    # Identity URI registry (DNS / account-scoped / opaque ownership rules)
 │   │       ├── stable_codec.rs# Compact integer-keyed CBOR *Repr codecs (RFC 8949)
 │   │       ├── storage.rs     # Atomic state.cbor + 0600 devnet_keys.cbor persistence (schema v11)
-│   │       ├── acme_server.rs # 39-route HTTP gateway (ACME v2, PKI/MTC/CRLs, Chain RPC, V8 account proofs, /metrics)
+│   │       ├── acme_server.rs # 40-route HTTP gateway (ACME v2, PKI/MTC/CRLs, Chain RPC, V8 account & state proofs, /metrics)
 │   │       ├── p2p_node.rs    # 13-node CBOR + COSE_Sign1 TCP daemons, WAL tombstones, DNS-01
 │   │       ├── dkg.rs / stash.rs / signer.rs / ring.rs / shamir.rs
 │   │       ├── fast_plane.rs  # 43-of-64 52-bit NTT lattice BFT finality & PQ-ICCSA
 │   │       ├── pq_vetkd.rs    # 9-of-13 tight Plonky3 VetKdCiphertextAir ZK-bound threshold MLWE-KEM
 │   │       ├── smt_ct.rs / mtc_cqrp.rs / x509.rs / csr.rs / pki_chain.rs / time_util.rs
-│   │       ├── lib.rs         # Public module exports & integration test suite (167 workspace tests: 128 qtn-core + 7 qtn-mpc + 20 qtn-node + 12 qtn-zk)
+│   │       ├── lib.rs         # Public module exports & integration test suite (172 workspace tests: 128 qtn-core + 7 qtn-mpc + 25 qtn-node + 12 qtn-zk)
 │   │       └── main.rs        # Simulation exporter & `--serve` node entrypoint
 │   ├── qtn-mpc/               # Pure-Rust arXiv:2601.20917 Profile P2 zero-hardware-trust MPC (dealerless DKG, Shamir+edaBits offline Nonce MPC, private MPC rejection)
 │   │   └── src/
@@ -48,7 +48,7 @@ qtn/
 │   │   └── src/
 │   │       ├── mldsa_scheme.rs# Attributable deterministic FIPS 204 ML-DSA-65 Simplex Scheme & equivocation bridge
 │   │       ├── pq_transport.rs# Multiplexed commonware-p2p over X25519 + FIPS 203 ML-KEM-768 + ML-DSA-65 PQ-hybrid Upgrader
-│   │       ├── storage_engine.rs # Four-pillar QtnStorageEngine<E, S> (QtnStateDb p256/mmb, BlockArchive zstd, BlockMmb/CtMmb BackwardFold, HeadMeta)
+│   │       ├── storage_engine.rs # Four-pillar QtnStorageEngine<E, S> (QtnStateDb p64k/mmb, BlockArchive zstd, BlockMmb/CtMmb BackwardFold, HeadMeta)
 │   │       ├── consensus_node.rs # Simplex Automaton/Relay/Reporter with speculative MerkleizedBatch pipeline & BlockArchive batch catch-up
 │   │       ├── signer_vault.rs# Commonware ping-pong Metadata encrypted vault + 29B fixed::Journal<E, ConsumedNonceFrame> WAL + epoch erasure
 │   │       ├── local_tbs.rs   # Independent local X.509/CRL TBS reconstruction (no blind signing)

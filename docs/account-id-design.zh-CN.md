@@ -229,12 +229,12 @@ flowchart LR
 
 ### 5.1 链上 `AccountState`（唯一事实来源）
 
-存于 `QuantumTrustChain.accounts: BTreeMap<AccountId, AccountState>` 并提交至区块 `accounts_root`。该根是按 `AccountId` 升序排列的 `(account_id, canonical_hash)` 叶子二叉 Merkle 树，轻客户端可据此针对已终局区块校验单个账户（`GET /chain/account/{id}/proof`、`qtn-cli verify account-proof`）：
+存于 `QuantumTrustChain.accounts: BTreeMap<AccountId, AccountState>` 并提交至统一 `V8` 状态根（`state_root`）下的 `QTN-STATE-V8|ACCT|` 命名空间，轻客户端可据此针对已终局区块校验单个账户的存在性或不存在性（`GET /chain/account/{id}/proof`、`qtn-cli verify account-proof`）：
 
 - **身份与认证**：`account_id`（`AccountId`）、`credentials`（`BTreeMap<cred_id, PasskeyCredential>`）、`pq_lock`（`bool`，不可逆量子棘轮，开启后同时在 L1 交易与 ACME 网关永久禁止 `ES256`）、`key_epoch`（`u64`）、`tx_nonce`（`u64`）、`guardian_account`（`Option<AccountId>`，非自身、非保留区）。
 - **四态资金与分层质押（`1 QTN = 1_000_000 uQTN`）**：`liquid_uqtn`、`locked_bond_uqtn`、`delegated_uqtn`、`unbonding_uqtn` + `unbond_unlock_height`，以及 `is_l2_signer: bool`（CBOR key `14`：L1 验证与委托解押冷却期 **14 天**，L2 门限-HSM 签名者自质押解押冷却期 **28 天**）。
 - **纯 BME 单跳 `Gas`**：`minted_gas: u64`（可转 1 次，由 `BurnQtnForGas` 100% 永久销毁 `QTN` 铸入）与 `received_gas: u64`（0 跳、仅可消费，由 `TransferGas` 转入；消费时**优先**于 `minted_gas`）。所有账户权利平等；质押**不**赠送免费 `Gas`。
-- **质押奖励**不是 `AccountState` 字段：奖励记入独立的 `StakingRewardLedger`（由 `aux_root` 承诺），通过 `ClaimStakingRewards` 提取；`GET /chain/account/{id}` 以 `pendingStakingRewards`（`validatorUqtn`、`signerUqtn`）返回。
+- **质押奖励**不是 `AccountState` 字段：奖励记入独立的 `StakingRewardLedger`（经 `QTN-STATE-V8|REWARD|` 命名空间承诺入 `state_root`），通过 `ClaimStakingRewards` 提取；`GET /chain/account/{id}` 以 `pendingStakingRewards`（`validatorUqtn`、`signerUqtn`）返回。
 - `derivation_nonce` 仅在开户时一次性校验，不常驻热状态 `AccountState`。
 
 ### 5.2 网关 `AcmeAccountMeta`（链下协议视图）
@@ -324,17 +324,15 @@ sequenceDiagram
 | `QTN-ACCOUNT-POP-V5\|` | `RegisterAccount` `COSE_Sign1` PoP 载荷摘要 |
 | `QTN-COSE-POP-V5\|` | `RegisterAccount` `COSE_Sign1` PoP `external_aad` |
 | `QTN-ACCT-V6\|` | `AccountState::canonical_hash()` |
-| `QTN-ACCT-LEAF-V7\|` | 账户 Merkle 叶子：`H(tag \|\| account_id \|\| canonical_hash)` |
-| `QTN-ACCT-NODE-V7\|` | 账户 Merkle 内部节点（`compute_accounts_root()`、轻客户端证明） |
-| `QTN-ACCT-EMPTY-V7\|` | 空账户集合的 `accounts_root` |
-| `QTN-AUX-ROOT-V7\|` | `QuantumTrustChain::aux_root()`（委托、投票、证书归属、身份注册表、奖励账本、L2 签名者、委员会 Epoch、欺诈证明等） |
+| `QTN-STATE-V8\|<NS>\|` | 统一 14 命名空间 `QtnStateDb` / `V8` 状态键域分离前缀（[RFC-002](storage-architecture-rfc.zh-CN.md)） |
+| `QTN-STATE-ROOT-V8\|` | 单机 `V8` 状态根域标签（绑定 `(leaf_count, merkle_root)`） |
+| `QTN-STATE-LEAF-V8\|` / `QTN-STATE-NODE-V8\|` | 单机 `V8` 二叉 Merkle 叶子与内部节点域标签（`state_delta.rs`） |
 | `QTN-PASSKEY-TX-V5\|` | `SignedPasskeyTx::signing_digest()` |
 | `QTN-COSE-TX-V5\|` | `SignedPasskeyTx` `COSE_Sign1` `external_aad` |
 | `QTN-SYSTEM-OP-V7\|` | `SystemOp::digest()`（网关执行的系统操作） |
 | `QTN-SYSTEM-OPS-ROOT-V7\|` | `compute_system_ops_root()`（区块的系统操作日志） |
 | `QTN-GATEWAY-OP-V7\|` | 统一网关扣费结算摘要 |
 | `QTN-TX-SERIAL-V7\|` | `derive_serial_16(block_entropy, tx_index)`（门限 X.509 序列号） |
-| `QTN-STATE-V8\|<NS>\|` | 统一 10 命名空间 `QtnStateDb` / `V8` 状态键域分离前缀（[RFC-002](storage-architecture-rfc.zh-CN.md)） |
 | `QTN-BLOCK-STATE-ROOT-V8\|` | `FinalizedPublicBlock::compute_state_root()` |
 | `QTN-BLOCK-HEADER-V8\|` | `FinalizedPublicBlock::header_hash()` |
 | `QTN-SIG-SHARE-V1\|` | `WireSigShareBundle` 副本 `COSE_Sign1` `external_aad` |

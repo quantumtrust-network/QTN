@@ -76,10 +76,11 @@ use crate::rewards::{StakingRewardBalance, StakingRewardLedger};
 pub use crate::state_delta::{
     acct_state_key, cert_state_key, comm_state_key, compute_standalone_v8_state_root,
     dacme_state_key, decode_state_db_entry, deleg_state_key, fold_standalone_append_root,
-    global_state_key, ident_state_key, prove_standalone_v8_state_key, rvote_state_key,
-    signer_state_key, slash_state_key, state_db_key, verify_standalone_v8_state_proof,
-    DecodedStateEntry, ExternalBlockCommitments, GenesisStaticAnchor, GlobalEconomicsState,
-    PersistedCertState, StateDelta, V8StateProof,
+    global_state_key, ident_state_key, prove_standalone_v8_state_key, receipt_state_key,
+    reward_state_key, rvote_state_key, signer_state_key, slash_state_key, state_db_key,
+    syscall_state_key, sysop_state_key, verify_standalone_v8_state_proof, DecodedStateEntry,
+    ExternalBlockCommitments, GenesisStaticAnchor, GlobalEconomicsState, PersistedCertState,
+    StateDelta, V8StateProof,
 };
 use crate::system_ops::{compute_system_ops_root, GatewayFeeRecord, SystemOp};
 pub use crate::block::{
@@ -2329,19 +2330,32 @@ pub fn supersede_identity_record(
     revocation_utc: &str,
     height: u64,
 ) -> Result<bool, String> {
+    Ok(
+        supersede_identity_record_key(smt, registry, identity_uri, revocation_utc, height)?
+            .is_some(),
+    )
+}
+
+pub(crate) fn supersede_identity_record_key(
+    smt: &mut SparseMerklePkiTree,
+    registry: &IdentityRegistry,
+    identity_uri: &str,
+    revocation_utc: &str,
+    height: u64,
+) -> Result<Option<Hash256>, String> {
     let Some(prev) = registry.get(identity_uri) else {
-        return Ok(false);
+        return Ok(None);
     };
     let key: Hash256 = *prev.record_key;
     let active_identity_record = smt.records.get(&key).is_some_and(|r| {
         r.status == CertLifecycleStatus::Active && r.subject_dn == identity_uri
     });
     if !active_identity_record {
-        return Ok(false);
+        return Ok(None);
     }
     smt.revoke_certificate_at(&key, REVOCATION_REASON_SUPERSEDED, revocation_utc, height)
         .map_err(|e| e.to_string())?;
-    Ok(true)
+    Ok(Some(key))
 }
 
 /// Inserts / updates the registry entry for `identity_uri` (keeps `registered_height` while the
@@ -2986,12 +3000,13 @@ impl QuantumTrustChain {
     /// E-RoT emission settlement for one block: base emission and EMA burn recycling for every
     /// elapsed slot (`emission_slots`), the 35/40/15/7/3 split, the 5% insurance cap auto-burn,
     /// and the pro-rata distribution of the validator and signer pools to stakers.
-    #[allow(clippy::type_complexity)]
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
     fn settle_five_pools_on(
         &self,
         staged_accounts: &mut BTreeMap<AccountId, PasskeyAccountState>,
         staged_ema: &mut EmissionEmaState,
         staged_rewards: &mut StakingRewardLedger,
+        dirty_rewards: Option<&mut BTreeSet<AccountId>>,
         new_height: u64,
         emission_slots: u64,
         gas_mint_burned_uqtn: u64,
@@ -3098,7 +3113,14 @@ impl QuantumTrustChain {
             .ok_or("cumulative burn overflow")?;
         // Distribute using pre-block stake weights (`&self.accounts`) so same-block `BondStake`
         // cannot snipe elapsed idle-slot emissions and same-block unbonders keep accrued share.
-        staged_rewards.distribute_block(&self.accounts, validator_pool_uqtn, signer_pool_uqtn)?;
+        let touched = staged_rewards.distribute_block_tracking(
+            &self.accounts,
+            validator_pool_uqtn,
+            signer_pool_uqtn,
+        )?;
+        if let Some(dr) = dirty_rewards {
+            dr.extend(touched);
+        }
         Ok(PoolSettlement {
             base_emission,
             burn_recycled_uqtn,
@@ -3607,6 +3629,8 @@ impl QuantumTrustChain {
 
     /// Exports the immutable genesis static anchor persisted once in `HeadMeta` (`RFC-002 §3.1`).
     pub fn export_genesis_static_anchor(&self) -> GenesisStaticAnchor {
+        let ica_pk_digest: Hash256 =
+            <Sha256 as sha2::Digest>::digest(&self.ica_transcript.pk_bytes).into();
         GenesisStaticAnchor {
             chain_id: self.chain_id.clone(),
             validator_pool_account: self.validator_pool_account,
@@ -3621,10 +3645,11 @@ impl QuantumTrustChain {
             root_cert_der: ByteBuf::from(self.root_cert_der.clone()),
             ica_cert_der: ByteBuf::from(self.ica_cert_der.clone()),
             vetkd_mpk: self.vetkd_mpk.clone(),
+            ica_transcript_pk_sha256: Some(ByteArray::new(ica_pk_digest)),
         }
     }
 
-    /// Exports the `GLOBAL | ""` economics & queue state record (`RFC-002 §3.1`).
+    /// Exports the strictly constant-size (`~200 B`) `GLOBAL | ""` economics header (`RFC-002 §3.2`).
     pub fn export_global_economics_state(&self) -> GlobalEconomicsState {
         GlobalEconomicsState {
             height: self.height,
@@ -3638,34 +3663,24 @@ impl QuantumTrustChain {
             cumulative_gas_refunded: self.cumulative_gas_refunded,
             gas_rate: self.gas_rate.clone(),
             emission_ema: self.emission_ema.clone(),
-            staking_rewards: self.staking_rewards.clone(),
+            validator_reward_carry_uqtn: self.staking_rewards.validator_carry_uqtn,
+            signer_reward_carry_uqtn: self.staking_rewards.signer_carry_uqtn,
             next_call_id: self.next_call_id,
             next_bundle_id: self.next_bundle_id,
             clock_genesis_unix_ms: self.clock.genesis_unix_ms(),
-            pending_syscalls: self.pending_syscalls.clone(),
-            pending_system_ops: self.pending_system_ops.clone(),
-            completed_receipts: self
-                .completed_receipts
-                .iter()
-                .map(|(id, r)| (*id, r.clone()))
-                .collect(),
         }
     }
 
     /// Exports the complete current chain state as a full `StateDelta` (used to seed `QtnStateDb`
     /// at genesis height `0` or build standalone V8 proofs).
     pub fn export_full_state_delta(&self) -> StateDelta {
-        let mut owner_by_smt_key: BTreeMap<Hash256, AccountId> = BTreeMap::new();
-        for (serial_be, owner) in &self.cert_owners {
-            owner_by_smt_key.insert(cert_smt_key(&self.ica_ski, serial_be), *owner);
-        }
         let mut cert_states = BTreeMap::new();
         let mut ordered_ct: Vec<(u64, Hash256, CtCertRecord)> = Vec::new();
         for (smt_key, rec) in &self.smt_ct.records {
             cert_states.insert(
                 *smt_key,
                 PersistedCertState {
-                    owner: owner_by_smt_key.get(smt_key).copied(),
+                    owner: self.cert_owners.get(rec.serial_bytes.as_slice()).copied(),
                     record: rec.clone(),
                     revocation_date: self.smt_ct.revocation_dates.get(smt_key).cloned(),
                 },
@@ -3702,9 +3717,36 @@ impl QuantumTrustChain {
                 .iter()
                 .map(|(k, &v)| (*k, Some(v)))
                 .collect(),
-            l2_signers: self.l2_signers.clone(),
+            l2_signers: self
+                .l2_signers
+                .iter()
+                .map(|(k, v)| (*k, Some(v.clone())))
+                .collect(),
             committee_epochs: self.committee_epochs.clone(),
             new_fraud_slashes: self.processed_fraud_proofs.clone(),
+            staking_rewards: self
+                .staking_rewards
+                .pending
+                .iter()
+                .filter(|(_, b)| b.validator_uqtn > 0 || b.signer_uqtn > 0)
+                .map(|(k, &b)| (*k, Some(b)))
+                .collect(),
+            pending_syscalls: self
+                .pending_syscalls
+                .iter()
+                .map(|c| (c.call_id(), Some(c.clone())))
+                .collect(),
+            completed_receipts: self
+                .completed_receipts
+                .iter()
+                .map(|(&id, r)| (id, Some(r.clone())))
+                .collect(),
+            pending_system_ops: self
+                .pending_system_ops
+                .iter()
+                .enumerate()
+                .map(|(idx, op)| (idx as u64, Some(op.clone())))
+                .collect(),
             appended_ct_records: ordered_ct.into_iter().map(|(_, _, r)| r).collect(),
         }
     }
@@ -4409,6 +4451,7 @@ impl QuantumTrustChain {
             &mut staged_accounts,
             &mut staged_ema,
             &mut staged_rewards,
+            None,
             new_height,
             emission_slots,
             gas_mint_burned_uqtn,
@@ -4541,6 +4584,14 @@ impl QuantumTrustChain {
 
     /// Restores ledger state from a persisted `ChainLedgerSnapshot` and verifies SMT-CT & Gas invariants.
     pub fn restore_ledger_snapshot(&mut self, snap: ChainLedgerSnapshot) -> Result<(), String> {
+        self.restore_ledger_snapshot_inner(snap, None)
+    }
+
+    fn restore_ledger_snapshot_inner(
+        &mut self,
+        snap: ChainLedgerSnapshot,
+        prebuilt_smt: Option<SparseMerklePkiTree>,
+    ) -> Result<(), String> {
         if snap.gas_rate.target_gas_per_window == 0 {
             return Err("corrupt snapshot: gas_rate.target_gas_per_window must be > 0".into());
         }
@@ -4628,7 +4679,10 @@ impl QuantumTrustChain {
         {
             return Err("corrupt snapshot: reward pools do not equal pending rewards + carry".into());
         }
-        let smt = SparseMerklePkiTree::from_snapshot(snap.smt_snapshot)?;
+        let smt = match prebuilt_smt {
+            Some(tree) => tree,
+            None => SparseMerklePkiTree::from_snapshot(snap.smt_snapshot)?,
+        };
         for (uri, reg) in &snap.identity_registry {
             if !smt.records.contains_key(&*reg.record_key) {
                 return Err(format!(
@@ -4907,6 +4961,16 @@ impl QuantumTrustChain {
         head_header_hash: Hash256,
         entries: impl IntoIterator<Item = (Hash256, Vec<u8>)>,
     ) -> Result<(), String> {
+        if let Some(expected_pk_sha) = anchor.ica_transcript_pk_sha256 {
+            let actual_pk_sha: Hash256 =
+                <Sha256 as sha2::Digest>::digest(&self.ica_transcript.pk_bytes).into();
+            if actual_pk_sha != *expected_pk_sha {
+                return Err(
+                    "corrupt QtnStateDb: GenesisStaticAnchor ICA transcript public key mismatch"
+                        .into(),
+                );
+            }
+        }
         let mut global_opt: Option<GlobalEconomicsState> = None;
         let mut accounts: Vec<PasskeyAccountState> = Vec::new();
         let mut delegations: Vec<(AccountId, AccountId, u64)> = Vec::new();
@@ -4919,6 +4983,10 @@ impl QuantumTrustChain {
         let mut l2_signers: Vec<(AccountId, L2SignerRegistration)> = Vec::new();
         let mut committee_epochs: Vec<(ThresholdKeySlot, CommitteeEpochState)> = Vec::new();
         let mut processed_fraud_proofs: Vec<(ThresholdKeySlot, u64, u32, AccountId)> = Vec::new();
+        let mut reward_pending: BTreeMap<AccountId, StakingRewardBalance> = BTreeMap::new();
+        let mut pending_syscalls: Vec<QueuedThresholdSyscall> = Vec::new();
+        let mut completed_receipts: Vec<(u64, ThresholdSyscallReceipt)> = Vec::new();
+        let mut pending_sysops: Vec<(u64, SystemOp)> = Vec::new();
 
         for (key, raw) in entries {
             match decode_state_db_entry(&key, &raw)? {
@@ -4961,15 +5029,34 @@ impl QuantumTrustChain {
                     slot_idx,
                     culprit,
                 } => processed_fraud_proofs.push((slot, bundle_id, slot_idx, culprit)),
+                DecodedStateEntry::StakingReward { account, balance } => {
+                    reward_pending.insert(account, balance);
+                }
+                DecodedStateEntry::PendingSyscall(call) => pending_syscalls.push(call),
+                DecodedStateEntry::CompletedReceipt(receipt) => {
+                    completed_receipts.push((receipt.call_id(), receipt));
+                }
+                DecodedStateEntry::PendingSystemOp { seq_idx, op } => {
+                    pending_sysops.push((seq_idx, op));
+                }
             }
         }
 
         let g = global_opt.ok_or("corrupt QtnStateDb: missing GLOBAL record")?;
+        pending_syscalls.sort_by_key(QueuedThresholdSyscall::call_id);
+        completed_receipts.sort_by_key(|(id, _)| *id);
+        pending_sysops.sort_by_key(|(idx, _)| *idx);
+        let pending_system_ops: Vec<SystemOp> = pending_sysops.into_iter().map(|(_, op)| op).collect();
+
+        // Build `SparseMerklePkiTree` ONCE (moved directly into `restore_ledger_snapshot_inner`).
         let mut rebuilt_smt = SparseMerklePkiTree::new();
-        for (k, rec) in &smt_records {
-            rebuilt_smt.upsert_record(k.into_array(), rec.clone(), g.height);
+        for (k, rec) in smt_records {
+            rebuilt_smt.upsert_record(k.into_array(), rec, g.height);
         }
         rebuilt_smt.block_height = g.height;
+        for (k, dt) in revocation_dates {
+            rebuilt_smt.revocation_dates.insert(k.into_array(), dt);
+        }
         let expected_smt_root = rebuilt_smt.root();
 
         let prev_pools = (
@@ -4985,6 +5072,11 @@ impl QuantumTrustChain {
         self.treasury_pool_account = anchor.treasury_pool_account;
         self.insurance_pool_account = anchor.insurance_pool_account;
 
+        let staking_rewards = StakingRewardLedger {
+            pending: reward_pending,
+            validator_carry_uqtn: g.validator_reward_carry_uqtn,
+            signer_carry_uqtn: g.signer_reward_carry_uqtn,
+        };
         let synthetic = ChainLedgerSnapshot {
             chain_id: anchor.chain_id.clone(),
             height: g.height,
@@ -4997,15 +5089,15 @@ impl QuantumTrustChain {
             smt_snapshot: SmtTreeSnapshot {
                 block_height: g.height,
                 expected_root: ByteArray::new(expected_smt_root),
-                records: smt_records,
-                revocation_dates,
+                records: Vec::new(),
+                revocation_dates: Vec::new(),
             },
             next_call_id: g.next_call_id,
             next_bundle_id: g.next_bundle_id,
             last_block_header_hash: ByteArray::new(head_header_hash),
             block_summaries: Vec::new(),
-            completed_receipts: g.completed_receipts,
-            pending_syscalls: g.pending_syscalls,
+            completed_receipts,
+            pending_syscalls,
             total_gas_supply: g.total_gas_supply,
             cumulative_gas_minted: g.cumulative_gas_minted,
             cumulative_gas_consumed: g.cumulative_gas_consumed,
@@ -5016,14 +5108,14 @@ impl QuantumTrustChain {
             identity_registry,
             clock_genesis_unix_ms: g.clock_genesis_unix_ms,
             last_block_timestamp_ms: g.last_block_timestamp_ms,
-            staking_rewards: g.staking_rewards,
-            pending_system_ops: g.pending_system_ops,
+            staking_rewards,
+            pending_system_ops,
             used_dacme_attestations: used_dacme,
             l2_signers,
             committee_epochs,
             processed_fraud_proofs,
         };
-        if let Err(e) = self.restore_ledger_snapshot(synthetic) {
+        if let Err(e) = self.restore_ledger_snapshot_inner(synthetic, Some(rebuilt_smt)) {
             (
                 self.validator_pool_account,
                 self.signer_pool_account,
@@ -5041,113 +5133,101 @@ impl QuantumTrustChain {
         Ok(())
     }
 
+    /// Materializes a minimal [`StateDelta`] strictly from write-through [`DirtyStateTracker`]
+    /// keys in `O(|BlockMutations|)` without scanning or cloning untouched state (`RFC-002 §4`).
     #[inline(never)]
-    fn compute_state_delta_from(&self, baseline: &PreBlockDiffBaseline) -> StateDelta {
-        let mut accounts = BTreeMap::new();
-        for (id, acct) in &self.accounts {
-            if baseline.accounts.get(id) != Some(acct) {
-                accounts.insert(*id, Some(acct.clone()));
-            }
-        }
-        for id in baseline.accounts.keys() {
-            if !self.accounts.contains_key(id) {
-                accounts.insert(*id, None);
-            }
-        }
-
-        let mut delegations = BTreeMap::new();
-        for (pair, &amt) in &self.delegations {
-            if baseline.delegations.get(pair) != Some(&amt) {
-                delegations.insert(*pair, (amt > 0).then_some(amt));
-            }
-        }
-        for pair in baseline.delegations.keys() {
-            if !self.delegations.contains_key(pair) {
-                delegations.insert(*pair, None);
-            }
-        }
-
-        let mut reserve_rate_votes = BTreeMap::new();
-        for (v, &rate) in &self.reserve_rate_votes {
-            if baseline.reserve_rate_votes.get(v) != Some(&rate) {
-                reserve_rate_votes.insert(*v, Some(rate));
-            }
-        }
-        for v in baseline.reserve_rate_votes.keys() {
-            if !self.reserve_rate_votes.contains_key(v) {
-                reserve_rate_votes.insert(*v, None);
-            }
-        }
-
-        let mut owner_by_smt_key: BTreeMap<Hash256, AccountId> = BTreeMap::new();
-        for (serial_be, owner) in &self.cert_owners {
-            owner_by_smt_key.insert(cert_smt_key(&self.ica_ski, serial_be), *owner);
-        }
+    fn build_state_delta_from_dirty(&self, dirty: DirtyStateTracker) -> StateDelta {
+        let accounts = dirty
+            .accounts
+            .into_iter()
+            .map(|id| (id, self.accounts.get(&id).cloned()))
+            .collect();
+        let delegations = dirty
+            .delegations
+            .into_iter()
+            .map(|pair| {
+                let opt = self
+                    .delegations
+                    .get(&pair)
+                    .copied()
+                    .filter(|&amt| amt > 0);
+                (pair, opt)
+            })
+            .collect();
+        let reserve_rate_votes = dirty
+            .reserve_rate_votes
+            .into_iter()
+            .map(|v| (v, self.reserve_rate_votes.get(&v).copied()))
+            .collect();
         let mut cert_states = BTreeMap::new();
-        let mut ct_events: Vec<(u64, Hash256, CtCertRecord)> = Vec::new();
-        for (smt_key, rec) in &self.smt_ct.records {
-            let cur = PersistedCertState {
-                owner: owner_by_smt_key.get(smt_key).copied(),
-                record: rec.clone(),
-                revocation_date: self.smt_ct.revocation_dates.get(smt_key).cloned(),
-            };
-            let prev_rec = baseline.smt_records.get(smt_key);
-            let prev_owner = baseline.owner_by_smt_key.get(smt_key).copied();
-            let prev_rev = baseline.revocation_dates.get(smt_key);
-            if prev_rec != Some(rec)
-                || prev_owner != cur.owner
-                || prev_rev != cur.revocation_date.as_ref()
-            {
-                cert_states.insert(*smt_key, cur);
-            }
-            if prev_rec != Some(rec) {
-                ct_events.push((rec.updated_at_height, *smt_key, rec.clone()));
+        for smt_key in dirty.certs {
+            if let Some(rec) = self.smt_ct.records.get(&smt_key) {
+                cert_states.insert(
+                    smt_key,
+                    PersistedCertState {
+                        owner: self.cert_owners.get(rec.serial_bytes.as_slice()).copied(),
+                        record: rec.clone(),
+                        revocation_date: self.smt_ct.revocation_dates.get(&smt_key).cloned(),
+                    },
+                );
             }
         }
-        ct_events.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
-
-        let mut identities = BTreeMap::new();
-        for (uri, reg) in &self.identity_registry {
-            if baseline.identities.get(uri) != Some(reg) {
-                identities.insert(uri.clone(), Some(reg.clone()));
-            }
-        }
-        for uri in baseline.identities.keys() {
-            if !self.identity_registry.contains_key(uri) {
-                identities.insert(uri.clone(), None);
-            }
-        }
-
-        let mut dacme_attestations = BTreeMap::new();
-        for (d, &exp) in &self.used_dacme_attestations {
-            if baseline.used_dacme.get(d) != Some(&exp) {
-                dacme_attestations.insert(*d, Some(exp));
-            }
-        }
-        for d in baseline.used_dacme.keys() {
-            if !self.used_dacme_attestations.contains_key(d) {
-                dacme_attestations.insert(*d, None);
-            }
-        }
-
-        let mut l2_signers = BTreeMap::new();
-        for (id, reg) in &self.l2_signers {
-            if baseline.l2_signers.get(id) != Some(reg) {
-                l2_signers.insert(*id, reg.clone());
-            }
-        }
-
+        let identities = dirty
+            .identities
+            .into_iter()
+            .map(|uri| {
+                let opt = self.identity_registry.get(&uri).cloned();
+                (uri, opt)
+            })
+            .collect();
+        let dacme_attestations = dirty
+            .dacme_attestations
+            .into_iter()
+            .map(|d| (d, self.used_dacme_attestations.get(&d).copied()))
+            .collect();
+        let l2_signers = dirty
+            .l2_signers
+            .into_iter()
+            .map(|id| (id, self.l2_signers.get(&id).cloned()))
+            .collect();
         let mut committee_epochs = BTreeMap::new();
-        for (slot, st) in &self.committee_epochs {
-            if baseline.committee_epochs.get(slot) != Some(st) {
-                committee_epochs.insert(*slot, st.clone());
+        for slot in dirty.committee_epochs {
+            if let Some(st) = self.committee_epochs.get(&slot) {
+                committee_epochs.insert(slot, st.clone());
             }
         }
-
-        let new_fraud_slashes = self
-            .processed_fraud_proofs
-            .difference(&baseline.processed_fraud_proofs)
-            .copied()
+        let staking_rewards = dirty
+            .staking_rewards
+            .into_iter()
+            .map(|acct| {
+                let opt = self
+                    .staking_rewards
+                    .pending
+                    .get(&acct)
+                    .copied()
+                    .filter(|b| b.validator_uqtn > 0 || b.signer_uqtn > 0);
+                (acct, opt)
+            })
+            .collect();
+        let pending_by_id: BTreeMap<u64, &QueuedThresholdSyscall> = self
+            .pending_syscalls
+            .iter()
+            .map(|c| (c.call_id(), c))
+            .collect();
+        let pending_syscalls = dirty
+            .syscalls
+            .into_iter()
+            .map(|cid| (cid, pending_by_id.get(&cid).map(|c| (*c).clone())))
+            .collect();
+        let completed_receipts = dirty
+            .receipts
+            .into_iter()
+            .map(|cid| (cid, self.completed_receipts.get(&cid).cloned()))
+            .collect();
+        let pending_system_ops = dirty
+            .pending_sysop_indices
+            .into_iter()
+            .map(|idx| (idx, self.pending_system_ops.get(idx as usize).cloned()))
             .collect();
 
         StateDelta {
@@ -5160,8 +5240,12 @@ impl QuantumTrustChain {
             dacme_attestations,
             l2_signers,
             committee_epochs,
-            new_fraud_slashes,
-            appended_ct_records: ct_events.into_iter().map(|(_, _, r)| r).collect(),
+            new_fraud_slashes: dirty.new_fraud_slashes,
+            staking_rewards,
+            pending_syscalls,
+            completed_receipts,
+            pending_system_ops,
+            appended_ct_records: dirty.ct_events,
         }
     }
 
@@ -5191,20 +5275,25 @@ impl QuantumTrustChain {
         self.clock
             .check_height(self.height, height, timestamp_unix_ms)
             .map_err(|e| format!("SIMPLEX_CLOCK: {e}"))?;
-        let baseline = Box::new(PreBlockDiffBaseline::capture(self));
+        let pre_existing_sysops = self.pending_system_ops.len();
+        let mut dirty = DirtyStateTracker::default();
         for op in system_ops {
-            self.apply_system_op(op)?;
+            self.apply_system_op_tracked(op, Some(&mut dirty))?;
         }
         let seal_inputs = self.execute_tx_block_stage123(
             proposer_account,
             candidate_txs,
             None,
             Some((height, timestamp_unix_ms, block_entropy, view_round)),
+            Some(&mut dirty),
         )?;
         let drained_ops = std::mem::take(&mut self.pending_system_ops);
+        for idx in 0..pre_existing_sysops {
+            dirty.pending_sysop_indices.insert(idx as u64);
+        }
         self.height = seal_inputs.new_height;
         self.last_block_timestamp_ms = seal_inputs.timestamp_unix_ms;
-        let delta = self.compute_state_delta_from(&baseline);
+        let delta = self.build_state_delta_from_dirty(dirty);
         Ok(PreparedSimplexBlock {
             seal_inputs,
             system_ops: drained_ops,
@@ -5259,20 +5348,24 @@ impl QuantumTrustChain {
         if blk.gateway_fee.is_some() {
             return Err("SIMPLEX_REPLAY: Simplex consensus blocks do not carry standalone gateway_fee".into());
         }
-        let baseline = Box::new(PreBlockDiffBaseline::capture(self));
+        let mut dirty = DirtyStateTracker::default();
         for op in &blk.system_ops[done..] {
-            self.apply_system_op(op.clone())?;
+            self.apply_system_op_tracked(op.clone(), Some(&mut dirty))?;
         }
         let seal_inputs = self.execute_tx_block_stage123(
             blk.pos_seal.proposer_account,
             blk.txs.clone(),
             Some(blk),
             None,
+            Some(&mut dirty),
         )?;
         let drained_ops = std::mem::take(&mut self.pending_system_ops);
+        for idx in 0..done {
+            dirty.pending_sysop_indices.insert(idx as u64);
+        }
         self.height = seal_inputs.new_height;
         self.last_block_timestamp_ms = seal_inputs.timestamp_unix_ms;
-        let delta = self.compute_state_delta_from(&baseline);
+        let delta = self.build_state_delta_from_dirty(dirty);
         Ok(PreparedSimplexBlock {
             seal_inputs,
             system_ops: drained_ops,
@@ -5363,7 +5456,8 @@ impl QuantumTrustChain {
         candidate_txs: Vec<SignedPasskeyTx>,
         replay: Option<&FinalizedPublicBlock>,
     ) -> Result<FinalizedPublicBlock, String> {
-        let seal_inputs = self.execute_tx_block_stage123(proposer_account, candidate_txs, replay, None)?;
+        let seal_inputs =
+            self.execute_tx_block_stage123(proposer_account, candidate_txs, replay, None, None)?;
         let system_ops = std::mem::take(&mut self.pending_system_ops);
         self.height = seal_inputs.new_height;
         self.last_block_timestamp_ms = seal_inputs.timestamp_unix_ms;
@@ -5377,6 +5471,7 @@ impl QuantumTrustChain {
         candidate_txs: Vec<SignedPasskeyTx>,
         replay: Option<&FinalizedPublicBlock>,
         simplex_slot: Option<(u64, u64, Hash256, u64)>,
+        mut dirty_out: Option<&mut DirtyStateTracker>,
     ) -> Result<BlockSealInputs, String> {
         let (new_height, timestamp_unix_ms, block_entropy) = match simplex_slot {
             Some((h, ts, ent, _)) => (h, ts, ent),
@@ -5397,8 +5492,17 @@ impl QuantumTrustChain {
         let mut staged_smt = self.smt_ct.clone();
         let mut staged_cert_owners = self.cert_owners.clone();
         let mut staged_identities = self.identity_registry.clone();
+        let mut tx_dirty = DirtyStateTracker::default();
         let mut staged_used_dacme = self.used_dacme_attestations.clone();
-        staged_used_dacme.retain(|_, exp| *exp >= new_height);
+        let expired_dacme: Vec<Hash256> = staged_used_dacme
+            .iter()
+            .filter(|(_, &exp)| exp < new_height)
+            .map(|(&d, _)| d)
+            .collect();
+        for d in expired_dacme {
+            staged_used_dacme.remove(&d);
+            tx_dirty.dacme_attestations.insert(d);
+        }
         let mut staged_l2_signers = self.l2_signers.clone();
         let mut staged_committee_epochs = self.committee_epochs.clone();
         let mut staged_processed_fraud_proofs = self.processed_fraud_proofs.clone();
@@ -5817,6 +5921,7 @@ impl QuantumTrustChain {
                     }
                     for (d, exp) in consumed_for_tx {
                         staged_used_dacme.insert(d, exp);
+                        tx_dirty.dacme_attestations.insert(d);
                     }
                     // The ICA committee signs, chosen independently of which attestors answered
                     // (as for CRLs and MTC certificates). This is the PREFERRED quorum: at
@@ -5873,6 +5978,7 @@ impl QuantumTrustChain {
                     })?;
                     for (d, exp) in consumed_for_tx {
                         staged_used_dacme.insert(d, exp);
+                        tx_dirty.dacme_attestations.insert(d);
                     }
                 }
                 SystemPrimitivePayload::RegisterL2Signer {
@@ -6735,6 +6841,7 @@ impl QuantumTrustChain {
                 _ => vec![tx.sender],
             };
 
+            tx_dirty.accounts.insert(tx.sender);
             // Apply state transition onto staged snapshot
             match tx.payload {
                 SystemPrimitivePayload::RotateOrAddPasskey {
@@ -6766,6 +6873,7 @@ impl QuantumTrustChain {
                     initial_liquid_uqtn,
                     ..
                 } => {
+                    tx_dirty.accounts.insert(new_account_id);
                     let total_fund = initial_bond_uqtn + initial_liquid_uqtn;
                     staged_accounts.get_mut(&tx.sender).unwrap().liquid_uqtn -= total_fund;
                     let mut credentials = BTreeMap::new();
@@ -6791,6 +6899,7 @@ impl QuantumTrustChain {
                     );
                 }
                 SystemPrimitivePayload::TransferQtn { to, amount_uqtn } => {
+                    tx_dirty.accounts.insert(to);
                     staged_accounts.get_mut(&tx.sender).unwrap().liquid_uqtn -= amount_uqtn;
                     let dst = staged_accounts.get_mut(&to).unwrap();
                     dst.liquid_uqtn = dst
@@ -6806,10 +6915,12 @@ impl QuantumTrustChain {
                         .checked_add(amount_uqtn)
                         .ok_or("bond overflow")?;
                 }
-                SystemPrimitivePayload::BurnQtnForGas { .. } => {
+                SystemPrimitivePayload::BurnQtnForGas { recipient, .. } => {
                     // Already applied atomically in the pure-BME Gas accounting phase above.
+                    tx_dirty.accounts.insert(recipient);
                 }
                 SystemPrimitivePayload::TransferGas { to, amount } => {
+                    tx_dirty.accounts.insert(to);
                     // Tx fee (1 Gas) was already consumed above (`received_gas` first).
                     // Strictly debit transferable `minted_gas` and credit non-transferable `received_gas`!
                     let sender_acct = staged_accounts.get_mut(&tx.sender).unwrap();
@@ -6832,11 +6943,13 @@ impl QuantumTrustChain {
                 }
                 SystemPrimitivePayload::SetReserveGasRateVote { reserve_rate_uqtn } => {
                     staged_reserve_votes.insert(tx.sender, reserve_rate_uqtn);
+                    tx_dirty.reserve_rate_votes.insert(tx.sender);
                 }
                 SystemPrimitivePayload::DelegateStake {
                     validator_account,
                     amount_uqtn,
                 } => {
+                    tx_dirty.delegations.insert((tx.sender, validator_account));
                     let acct = staged_accounts.get_mut(&tx.sender).unwrap();
                     acct.liquid_uqtn -= amount_uqtn;
                     acct.delegated_uqtn = acct
@@ -6854,6 +6967,7 @@ impl QuantumTrustChain {
                     validator_account,
                     amount_uqtn,
                 } => {
+                    tx_dirty.delegations.insert((tx.sender, validator_account));
                     let entry = staged_delegations
                         .get_mut(&(tx.sender, validator_account))
                         .unwrap();
@@ -6890,6 +7004,9 @@ impl QuantumTrustChain {
                     acct.unbond_unlock_height = acct.unbond_unlock_height.max(unlock);
                 }
                 SystemPrimitivePayload::ClaimStakingRewards => {
+                    tx_dirty.staking_rewards.insert(tx.sender);
+                    tx_dirty.accounts.insert(self.validator_pool_account);
+                    tx_dirty.accounts.insert(self.signer_pool_account);
                     let bal = staged_rewards.pending.remove(&tx.sender).unwrap_or_default();
                     let total = bal.total().ok_or("reward total overflow")?;
                     for (pool, amt) in [
@@ -6924,6 +7041,7 @@ impl QuantumTrustChain {
                     tpk,
                 } => {
                     let call_id = allocate_call_id(&mut staged_next_call_id)?;
+                    tx_dirty.syscalls.insert(call_id);
                     let enforced_scope = compute_kernel_vetkd_scope("dmsg-vault");
                     let bound_id = format!("{}:{}", tx.sender, identity_suffix);
                     newly_queued_syscalls.push(QueuedThresholdSyscall::VetKdDerive {
@@ -6943,6 +7061,7 @@ impl QuantumTrustChain {
                     tpk,
                 } => {
                     let call_id = allocate_call_id(&mut staged_next_call_id)?;
+                    tx_dirty.syscalls.insert(call_id);
                     let enforced_scope = compute_kernel_vetkd_scope("timelock-seal");
                     let bound_id = format!("unlock_height:{}", unlock_height);
                     newly_queued_syscalls.push(QueuedThresholdSyscall::VetKdDerive {
@@ -6971,13 +7090,18 @@ impl QuantumTrustChain {
                     let smt_key = cert_smt_key(&self.ica_ski, &serial_be);
                     // Re-binding an identity (owner rotation or DNS-proven transfer) supersedes
                     // its previous record so stale proofs stop verifying.
-                    supersede_identity_record(
+                    if let Some(old_key) = supersede_identity_record_key(
                         &mut staged_smt,
                         &staged_identities,
                         &identity_uri,
                         &block_time_utc,
                         new_height,
-                    )?;
+                    )? {
+                        tx_dirty.certs.insert(old_key);
+                        if let Some(old_rec) = staged_smt.records.get(&old_key) {
+                            tx_dirty.ct_events.push(old_rec.clone());
+                        }
+                    }
                     bind_identity(
                         &mut staged_identities,
                         &identity_uri,
@@ -6985,25 +7109,25 @@ impl QuantumTrustChain {
                         smt_key,
                         new_height,
                     );
+                    tx_dirty.identities.insert(identity_uri.clone());
                     let expires_at_height = new_height
                         .checked_add(validity_blocks)
                         .ok_or("certificate expiry height overflow")?;
+                    let new_rec = CtCertRecord {
+                        serial_bytes: ByteBuf::from(serial_be.clone()),
+                        subject_dn: identity_uri,
+                        spki_sha256,
+                        logged_at_height: new_height,
+                        updated_at_height: new_height,
+                        expires_at_height,
+                        status: CertLifecycleStatus::Active,
+                    };
                     staged_smt
-                        .try_upsert_record(
-                            smt_key,
-                            CtCertRecord {
-                                serial_bytes: ByteBuf::from(serial_be.clone()),
-                                subject_dn: identity_uri,
-                                spki_sha256,
-                                logged_at_height: new_height,
-                                updated_at_height: new_height,
-                                expires_at_height,
-                                status: CertLifecycleStatus::Active,
-                            },
-                            new_height,
-                        )
+                        .try_upsert_record(smt_key, new_rec.clone(), new_height)
                         .map_err(String::from)?;
                     staged_cert_owners.insert(serial_be, tx.sender);
+                    tx_dirty.certs.insert(smt_key);
+                    tx_dirty.ct_events.push(new_rec);
                 }
                 SystemPrimitivePayload::RevokeCert {
                     serial_be,
@@ -7015,6 +7139,10 @@ impl QuantumTrustChain {
                     staged_smt
                         .revoke_certificate_at(&smt_key, reason_code, &block_time_utc, new_height)
                         .map_err(|e| e.to_string())?;
+                    tx_dirty.certs.insert(smt_key);
+                    if let Some(rec) = staged_smt.records.get(&smt_key) {
+                        tx_dirty.ct_events.push(rec.clone());
+                    }
                 }
                 SystemPrimitivePayload::RequestThresholdX509Cert {
                     common_name,
@@ -7034,6 +7162,7 @@ impl QuantumTrustChain {
                         DEFAULT_LEAF_VALIDITY_DAYS
                     };
                     let call_id = allocate_call_id(&mut staged_next_call_id)?;
+                    tx_dirty.syscalls.insert(call_id);
                     let serial_be = derive_serial_16(&block_entropy, tx_index as u64);
                     let spki_sha256: Hash256 =
                         <Sha256 as sha2::Digest>::digest(encode_spki_ml_dsa_65(&subject_pk)).into();
@@ -7052,22 +7181,21 @@ impl QuantumTrustChain {
                     let expires_at_height = new_height
                         .checked_add(validity_blocks)
                         .ok_or("certificate expiry height overflow")?;
+                    let new_rec = CtCertRecord {
+                        serial_bytes: ByteBuf::from(serial_be.clone()),
+                        subject_dn: subj_dn.display_dn(),
+                        spki_sha256: ByteArray::new(spki_sha256),
+                        logged_at_height: new_height,
+                        updated_at_height: new_height,
+                        expires_at_height,
+                        status: CertLifecycleStatus::Active,
+                    };
                     staged_smt
-                        .try_upsert_record(
-                            smt_key,
-                            CtCertRecord {
-                                serial_bytes: ByteBuf::from(serial_be.clone()),
-                                subject_dn: subj_dn.display_dn(),
-                                spki_sha256: ByteArray::new(spki_sha256),
-                                logged_at_height: new_height,
-                                updated_at_height: new_height,
-                                expires_at_height,
-                                status: CertLifecycleStatus::Active,
-                            },
-                            new_height,
-                        )
+                        .try_upsert_record(smt_key, new_rec.clone(), new_height)
                         .map_err(String::from)?;
                     staged_cert_owners.insert(serial_be.clone(), tx.sender);
+                    tx_dirty.certs.insert(smt_key);
+                    tx_dirty.ct_events.push(new_rec);
                     let smt_proof = staged_smt.generate_proof(&smt_key);
                     let (_, _, not_before_utc, not_after_utc) =
                         leaf_validity_window_at(timestamp_unix_ms / 1_000, validity_days);
@@ -7102,6 +7230,7 @@ impl QuantumTrustChain {
                     kem_ek,
                     endpoint_hint,
                 } => {
+                    tx_dirty.l2_signers.insert(tx.sender);
                     let (registered_height, key_lock_until_height) = staged_l2_signers
                         .get(&tx.sender)
                         .map(|r| (r.registered_height, r.key_lock_until_height))
@@ -7127,6 +7256,7 @@ impl QuantumTrustChain {
                     target_members,
                     new_threshold,
                 } => {
+                    tx_dirty.committee_epochs.insert(key_slot);
                     let state = staged_committee_epochs.get_mut(&key_slot).unwrap();
                     let target_epoch = state.epoch + 1;
                     let deadline_height = new_height
@@ -7152,6 +7282,7 @@ impl QuantumTrustChain {
                     ciphertext_digests,
                     ..
                 } => {
+                    tx_dirty.committee_epochs.insert(key_slot);
                     let state = staged_committee_epochs.get_mut(&key_slot).unwrap();
                     let old_threshold = state.threshold;
                     let session = state.pending_reshare.as_mut().unwrap();
@@ -7182,6 +7313,7 @@ impl QuantumTrustChain {
                     receiver_id,
                     ..
                 } => {
+                    tx_dirty.committee_epochs.insert(key_slot);
                     let state = staged_committee_epochs.get_mut(&key_slot).unwrap();
                     let session = state.pending_reshare.as_mut().unwrap();
                     let response_deadline_height = new_height
@@ -7201,6 +7333,7 @@ impl QuantumTrustChain {
                     receiver_id,
                     ..
                 } => {
+                    tx_dirty.committee_epochs.insert(key_slot);
                     let state = staged_committee_epochs.get_mut(&key_slot).unwrap();
                     let culprit_acct = {
                         let session = state.pending_reshare.as_ref().unwrap();
@@ -7222,11 +7355,17 @@ impl QuantumTrustChain {
                         &mut block_slashed_uqtn,
                         &mut block_slash_burned_uqtn,
                     )?;
+                    tx_dirty.accounts.insert(culprit_acct);
+                    tx_dirty.accounts.insert(self.insurance_pool_account);
+                    if staged_l2_signers.contains_key(&culprit_acct) {
+                        tx_dirty.l2_signers.insert(culprit_acct);
+                    }
                     // Abort the compromised resharing attempt so fresh polynomials are used after
                     // ejecting the slashed party (preserving zero-leakage mobile-adversary secrecy).
                     state.pending_reshare = None;
                 }
                 SystemPrimitivePayload::AdvanceResharePhase { key_slot } => {
+                    tx_dirty.committee_epochs.insert(key_slot);
                     let state = staged_committee_epochs.get_mut(&key_slot).unwrap();
                     let mut to_slash: Vec<(AccountId, u64)> = Vec::new();
                     let mut abort_session = false;
@@ -7286,6 +7425,11 @@ impl QuantumTrustChain {
                             &mut block_slashed_uqtn,
                             &mut block_slash_burned_uqtn,
                         )?;
+                        tx_dirty.accounts.insert(acct);
+                        tx_dirty.accounts.insert(self.insurance_pool_account);
+                        if staged_l2_signers.contains_key(&acct) {
+                            tx_dirty.l2_signers.insert(acct);
+                        }
                     }
                     if abort_session {
                         state.pending_reshare = None;
@@ -7297,6 +7441,7 @@ impl QuantumTrustChain {
                     new_share_commitment,
                     ..
                 } => {
+                    tx_dirty.committee_epochs.insert(key_slot);
                     let state = staged_committee_epochs.get_mut(&key_slot).unwrap();
                     let session = state.pending_reshare.as_mut().unwrap();
                     session
@@ -7319,6 +7464,7 @@ impl QuantumTrustChain {
                     }
                 }
                 SystemPrimitivePayload::ActivateResharedEpoch { key_slot, .. } => {
+                    tx_dirty.committee_epochs.insert(key_slot);
                     let state = staged_committee_epochs.get_mut(&key_slot).unwrap();
                     let session = state.pending_reshare.take().unwrap();
                     let next_members: BTreeSet<AccountId> =
@@ -7329,6 +7475,7 @@ impl QuantumTrustChain {
                             if let Some(reg) = staged_l2_signers.get_mut(old_acct) {
                                 reg.key_lock_until_height =
                                     reg.key_lock_until_height.max(lock_until);
+                                tx_dirty.l2_signers.insert(*old_acct);
                             }
                         }
                     }
@@ -7340,10 +7487,11 @@ impl QuantumTrustChain {
                 SystemPrimitivePayload::SubmitSigningFraudProof {
                     culprit_account, ..
                 } => {
-                    staged_processed_fraud_proofs.insert(
-                        verified_fraud_proof_key
-                            .expect("SubmitSigningFraudProof key derived in pre-validation pass"),
-                    );
+                    let fkey = verified_fraud_proof_key
+                        .expect("SubmitSigningFraudProof key derived in pre-validation pass");
+                    if staged_processed_fraud_proofs.insert(fkey) {
+                        tx_dirty.new_fraud_slashes.insert(fkey);
+                    }
                     Self::slash_account_on_staged(
                         &mut staged_accounts,
                         &mut staged_l2_signers,
@@ -7353,6 +7501,11 @@ impl QuantumTrustChain {
                         &mut block_slashed_uqtn,
                         &mut block_slash_burned_uqtn,
                     )?;
+                    tx_dirty.accounts.insert(culprit_account);
+                    tx_dirty.accounts.insert(self.insurance_pool_account);
+                    if staged_l2_signers.contains_key(&culprit_account) {
+                        tx_dirty.l2_signers.insert(culprit_account);
+                    }
                 }
                 SystemPrimitivePayload::OpenSigningDispute {
                     key_slot,
@@ -7360,6 +7513,7 @@ impl QuantumTrustChain {
                     slot_idx,
                     ..
                 } => {
+                    tx_dirty.committee_epochs.insert(key_slot);
                     let state = staged_committee_epochs.get_mut(&key_slot).unwrap();
                     let session = verified_open_dispute
                         .take()
@@ -7376,6 +7530,7 @@ impl QuantumTrustChain {
                     pairwise_opening,
                     ..
                 } => {
+                    tx_dirty.committee_epochs.insert(key_slot);
                     let state = staged_committee_epochs.get_mut(&key_slot).unwrap();
                     let dispute = state
                         .active_signing_disputes
@@ -7389,6 +7544,7 @@ impl QuantumTrustChain {
                     bundle_id,
                     slot_idx,
                 } => {
+                    tx_dirty.committee_epochs.insert(key_slot);
                     let state = staged_committee_epochs.get_mut(&key_slot).unwrap();
                     let dispute = state
                         .active_signing_disputes
@@ -7401,6 +7557,7 @@ impl QuantumTrustChain {
                         if let Some(culprit_account) = dispute.signer_account(*id, &state.members) {
                             let fkey = (key_slot, bundle_id, slot_idx, culprit_account);
                             if staged_processed_fraud_proofs.insert(fkey) {
+                                tx_dirty.new_fraud_slashes.insert(fkey);
                                 let has_stake = staged_accounts.get(&culprit_account).is_some_and(
                                     |a| a.locked_bond_uqtn.saturating_add(a.unbonding_uqtn) > 0,
                                 );
@@ -7414,6 +7571,11 @@ impl QuantumTrustChain {
                                         &mut block_slashed_uqtn,
                                         &mut block_slash_burned_uqtn,
                                     )?;
+                                    tx_dirty.accounts.insert(culprit_account);
+                                    tx_dirty.accounts.insert(self.insurance_pool_account);
+                                    if staged_l2_signers.contains_key(&culprit_account) {
+                                        tx_dirty.l2_signers.insert(culprit_account);
+                                    }
                                 }
                             }
                         }
@@ -7437,6 +7599,9 @@ impl QuantumTrustChain {
         // caller's consume-only `received_gas`); it can NEVER abort block production.
         // =========================================================================
         let ready_syscalls = std::mem::take(&mut self.pending_syscalls);
+        for call in &ready_syscalls {
+            tx_dirty.syscalls.insert(call.call_id());
+        }
         let mut delivered_receipts = Vec::with_capacity(ready_syscalls.len());
         let mut block_gas_refunded = 0u64;
         // Replay: the threshold network is not re-queried; the recorded receipts (committed in
@@ -7572,6 +7737,7 @@ impl QuantumTrustChain {
                                 (new_recv, new_total, new_supply, new_block_refund)
                             {
                                 acct.received_gas = r;
+                                tx_dirty.accounts.insert(caller);
                                 staged_total_gas_supply = sup;
                                 block_gas_refunded = br;
                                 refunded = refund;
@@ -7591,12 +7757,15 @@ impl QuantumTrustChain {
                     // syscall fails in Stage 2 (mark `cessationOfOperation(5)` if still Active).
                     if let QueuedThresholdSyscall::ThresholdX509Sign { serial_be, .. } = call {
                         let smt_key = cert_smt_key(&self.ica_ski, serial_be);
-                        let _ = staged_smt.revoke_certificate_at(
-                            &smt_key,
-                            5,
-                            &block_time_utc,
-                            new_height,
-                        );
+                        if staged_smt
+                            .revoke_certificate_at(&smt_key, 5, &block_time_utc, new_height)
+                            .is_ok()
+                        {
+                            tx_dirty.certs.insert(smt_key);
+                            if let Some(rec) = staged_smt.records.get(&smt_key) {
+                                tx_dirty.ct_events.push(rec.clone());
+                            }
+                        }
                     }
                     delivered_receipts.push(ThresholdSyscallReceipt::SyscallFailed {
                         call_id: call.call_id(),
@@ -7616,6 +7785,7 @@ impl QuantumTrustChain {
             &mut staged_accounts,
             &mut staged_ema,
             &mut staged_rewards,
+            Some(&mut tx_dirty.staking_rewards),
             new_height,
             emission_slots,
             block_gas_mint_burned_uqtn,
@@ -7670,10 +7840,25 @@ impl QuantumTrustChain {
         self.cumulative_burned_uqtn = settlement.new_cum_burned;
         self.staking_rewards = staged_rewards;
         for rec in &delivered_receipts {
+            tx_dirty.receipts.insert(rec.call_id());
             self.completed_receipts.insert(rec.call_id(), rec.clone());
         }
         while self.completed_receipts.len() > MAX_COMPLETED_RECEIPTS {
-            self.completed_receipts.pop_first();
+            if let Some((evicted_id, _)) = self.completed_receipts.pop_first() {
+                tx_dirty.receipts.insert(evicted_id);
+            }
+        }
+        for pool in [
+            self.validator_pool_account,
+            self.signer_pool_account,
+            self.archive_pool_account,
+            self.treasury_pool_account,
+            self.insurance_pool_account,
+        ] {
+            tx_dirty.accounts.insert(pool);
+        }
+        if let Some(out) = dirty_out.as_deref_mut() {
+            out.extend(tx_dirty);
         }
 
         let _ = simplex_slot;
@@ -7922,40 +8107,45 @@ impl LedgerUndo {
     }
 }
 
-/// Pre-block state baseline used to compute exact incremental [`StateDelta`] mutations (`RFC-002 §4.2`).
-struct PreBlockDiffBaseline {
-    accounts: BTreeMap<AccountId, PasskeyAccountState>,
-    delegations: BTreeMap<(AccountId, AccountId), u64>,
-    reserve_rate_votes: BTreeMap<AccountId, u64>,
-    owner_by_smt_key: BTreeMap<Hash256, AccountId>,
-    smt_records: BTreeMap<Hash256, CtCertRecord>,
-    revocation_dates: BTreeMap<Hash256, String>,
-    identities: IdentityRegistry,
-    used_dacme: BTreeMap<Hash256, u64>,
-    l2_signers: BTreeMap<AccountId, L2SignerRegistration>,
-    committee_epochs: BTreeMap<ThresholdKeySlot, CommitteeEpochState>,
-    processed_fraud_proofs: BTreeSet<(ThresholdKeySlot, u64, u32, AccountId)>,
+/// Lightweight write-through dirty key & execution-ordered CT event tracker (`RFC-002 §4`).
+///
+/// Replaces full-state pre-block snapshot cloning: collects only touched keys during
+/// `apply_system_op_tracked` and `execute_tx_block_stage123`, plus every `CtCertRecord`
+/// transition in exact execution order (preserving same-block issuance + revocation leaves).
+#[derive(Default)]
+pub(crate) struct DirtyStateTracker {
+    pub accounts: BTreeSet<AccountId>,
+    pub delegations: BTreeSet<(AccountId, AccountId)>,
+    pub reserve_rate_votes: BTreeSet<AccountId>,
+    pub certs: BTreeSet<Hash256>,
+    pub identities: BTreeSet<String>,
+    pub dacme_attestations: BTreeSet<Hash256>,
+    pub l2_signers: BTreeSet<AccountId>,
+    pub committee_epochs: BTreeSet<ThresholdKeySlot>,
+    pub new_fraud_slashes: BTreeSet<(ThresholdKeySlot, u64, u32, AccountId)>,
+    pub staking_rewards: BTreeSet<AccountId>,
+    pub syscalls: BTreeSet<u64>,
+    pub receipts: BTreeSet<u64>,
+    pub pending_sysop_indices: BTreeSet<u64>,
+    pub ct_events: Vec<CtCertRecord>,
 }
 
-impl PreBlockDiffBaseline {
-    fn capture(c: &QuantumTrustChain) -> Self {
-        let mut owner_by_smt_key = BTreeMap::new();
-        for (serial_be, owner) in &c.cert_owners {
-            owner_by_smt_key.insert(cert_smt_key(&c.ica_ski, serial_be), *owner);
-        }
-        Self {
-            accounts: c.accounts.clone(),
-            delegations: c.delegations.clone(),
-            reserve_rate_votes: c.reserve_rate_votes.clone(),
-            owner_by_smt_key,
-            smt_records: c.smt_ct.records.clone(),
-            revocation_dates: c.smt_ct.revocation_dates.clone(),
-            identities: c.identity_registry.clone(),
-            used_dacme: c.used_dacme_attestations.clone(),
-            l2_signers: c.l2_signers.clone(),
-            committee_epochs: c.committee_epochs.clone(),
-            processed_fraud_proofs: c.processed_fraud_proofs.clone(),
-        }
+impl DirtyStateTracker {
+    fn extend(&mut self, other: Self) {
+        self.accounts.extend(other.accounts);
+        self.delegations.extend(other.delegations);
+        self.reserve_rate_votes.extend(other.reserve_rate_votes);
+        self.certs.extend(other.certs);
+        self.identities.extend(other.identities);
+        self.dacme_attestations.extend(other.dacme_attestations);
+        self.l2_signers.extend(other.l2_signers);
+        self.committee_epochs.extend(other.committee_epochs);
+        self.new_fraud_slashes.extend(other.new_fraud_slashes);
+        self.staking_rewards.extend(other.staking_rewards);
+        self.syscalls.extend(other.syscalls);
+        self.receipts.extend(other.receipts);
+        self.pending_sysop_indices.extend(other.pending_sysop_indices);
+        self.ct_events.extend(other.ct_events);
     }
 }
 

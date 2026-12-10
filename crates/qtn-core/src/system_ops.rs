@@ -19,8 +19,8 @@
 //! signed transactions or drop them.
 
 use crate::chain_kernel::{
-    bind_identity, supersede_identity_record, AccountId, CosePasskeyAlg, FaucetAccountOpening,
-    PasskeyCredential, QuantumTrustChain,
+    bind_identity, supersede_identity_record_key, AccountId, CosePasskeyAlg, DirtyStateTracker,
+    FaucetAccountOpening, PasskeyCredential, QuantumTrustChain,
 };
 use crate::smt_ct::{cert_smt_key, CtCertRecord, Hash256};
 use cbor2::Cbor;
@@ -240,6 +240,17 @@ impl QuantumTrustChain {
     /// Validates and applies one system operation to the live ledger and journals it for the
     /// next block. Every variant is atomic: on error nothing changed and nothing is journaled.
     pub fn apply_system_op(&mut self, op: SystemOp) -> Result<(), String> {
+        self.apply_system_op_tracked(op, None)
+    }
+
+    /// Same as [`Self::apply_system_op`], also recording exact touched keys and execution-ordered
+    /// CT records into `dirty` for `O(|Mutations|)` write-through [`crate::state_delta::StateDelta`]
+    /// collection (`RFC-002 §4`).
+    pub(crate) fn apply_system_op_tracked(
+        &mut self,
+        op: SystemOp,
+        mut dirty: Option<&mut DirtyStateTracker>,
+    ) -> Result<(), String> {
         // Certificate revocations are NEVER blocked by the pending system-op backlog cap.
         if !matches!(op, SystemOp::RevokeCertRecord { .. })
             && self.pending_system_ops.len() >= MAX_PENDING_SYSTEM_OPS
@@ -274,6 +285,9 @@ impl QuantumTrustChain {
                     *add_liquid_uqtn,
                     *add_gas,
                 )?;
+                if let Some(d) = dirty.as_deref_mut() {
+                    d.accounts.insert(*account);
+                }
             }
             SystemOp::RegisterAccount {
                 account,
@@ -282,27 +296,37 @@ impl QuantumTrustChain {
                 credential,
                 derivation_nonce,
                 pq_lock,
-            } => self.register_derived_account(
-                *account,
-                credential.clone(),
-                *derivation_nonce,
-                *pq_lock,
-                *add_bond_uqtn,
-                *add_liquid_uqtn,
-            )?,
+            } => {
+                self.register_derived_account(
+                    *account,
+                    credential.clone(),
+                    *derivation_nonce,
+                    *pq_lock,
+                    *add_bond_uqtn,
+                    *add_liquid_uqtn,
+                )?;
+                if let Some(d) = dirty.as_deref_mut() {
+                    d.accounts.insert(*account);
+                }
+            }
             SystemOp::SeedSponsorAccount {
                 account,
                 add_bond_uqtn,
                 add_liquid_uqtn,
                 credential,
                 pq_lock,
-            } => self.register_passkey_account(
-                *account,
-                credential.clone(),
-                *pq_lock,
-                *add_bond_uqtn,
-                *add_liquid_uqtn,
-            )?,
+            } => {
+                self.register_passkey_account(
+                    *account,
+                    credential.clone(),
+                    *pq_lock,
+                    *add_bond_uqtn,
+                    *add_liquid_uqtn,
+                )?;
+                if let Some(d) = dirty.as_deref_mut() {
+                    d.accounts.insert(*account);
+                }
+            }
             SystemOp::MintGasByBurn {
                 payer,
                 recipient,
@@ -310,6 +334,10 @@ impl QuantumTrustChain {
                 max_burn_uqtn,
             } => {
                 self.mint_gas_by_burning_qtn(*payer, *recipient, *gas_amount, *max_burn_uqtn)?;
+                if let Some(d) = dirty.as_deref_mut() {
+                    d.accounts.insert(*payer);
+                    d.accounts.insert(*recipient);
+                }
             }
             SystemOp::UpsertCertRecord {
                 record_key,
@@ -323,6 +351,10 @@ impl QuantumTrustChain {
                 self.smt_ct
                     .try_upsert_record(**record_key, record.clone(), *height)
                     .map_err(String::from)?;
+                if let Some(d) = dirty.as_deref_mut() {
+                    d.certs.insert(**record_key);
+                    d.ct_events.push(record.clone());
+                }
             }
             SystemOp::RevokeCertRecord {
                 record_key,
@@ -334,12 +366,21 @@ impl QuantumTrustChain {
                 self.smt_ct
                     .revoke_certificate_at(record_key, *reason_code, revocation_utc, *height)
                     .map_err(String::from)?;
+                if let Some(d) = dirty.as_deref_mut() {
+                    d.certs.insert(**record_key);
+                    if let Some(rec) = self.smt_ct.records.get(&**record_key) {
+                        d.ct_events.push(rec.clone());
+                    }
+                }
             }
             SystemOp::SetCertOwner { serial_be, owner } => {
                 if owner.is_system_reserved() {
                     return Err("INVALID_SYSTEM_OP: certificate owner must be a user account".into());
                 }
                 self.cert_owners.insert(serial_be.to_vec(), *owner);
+                if let Some(d) = dirty.as_deref_mut() {
+                    d.certs.insert(cert_smt_key(&self.ica_ski, serial_be));
+                }
             }
             SystemOp::BindIdentity {
                 record_key,
@@ -361,6 +402,9 @@ impl QuantumTrustChain {
                     **record_key,
                     *height,
                 );
+                if let Some(d) = dirty.as_deref_mut() {
+                    d.identities.insert(identity_uri.clone());
+                }
             }
             SystemOp::SupersedeIdentity {
                 height,
@@ -368,13 +412,19 @@ impl QuantumTrustChain {
                 identity_uri,
             } => {
                 future_height(*height)?;
-                supersede_identity_record(
+                let superseded_key = supersede_identity_record_key(
                     &mut self.smt_ct,
                     &self.identity_registry,
                     identity_uri,
                     revocation_utc,
                     *height,
                 )?;
+                if let (Some(d), Some(old_key)) = (dirty.as_deref_mut(), superseded_key) {
+                    d.certs.insert(old_key);
+                    if let Some(rec) = self.smt_ct.records.get(&old_key) {
+                        d.ct_events.push(rec.clone());
+                    }
+                }
             }
             SystemOp::RotateCredential {
                 account,
@@ -390,12 +440,19 @@ impl QuantumTrustChain {
                     *enable_pq_lock,
                     revoke_cred_id.as_deref(),
                 )?;
+                if let Some(d) = dirty.as_deref_mut() {
+                    d.accounts.insert(*account);
+                }
             }
             SystemOp::SlashValidator {
                 account,
                 slash_uqtn,
             } => {
                 self.slash_validator_inner(*account, *slash_uqtn)?;
+                if let Some(d) = dirty.as_deref_mut() {
+                    d.accounts.insert(*account);
+                    d.accounts.insert(self.insurance_pool_account);
+                }
             }
         }
         self.pending_system_ops.push(op);

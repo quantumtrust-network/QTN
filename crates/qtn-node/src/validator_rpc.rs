@@ -9,10 +9,12 @@ use crate::consensus_node::{
     query_archive_blocking, ArchiveRequest, ArchiveSender, FinalizedBlockInfo, QtnConsensusState,
 };
 use crate::mldsa_scheme::MlDsa65PublicKey;
-use crate::storage_engine::QtnVerifiableStateProof;
+use crate::storage_engine::{
+    AnchoredMmbProof, AnchoredStateProof, CommitAnchor, QtnVerifiableStateProof, StoredBlockRecord,
+};
 use qtn_core::{
     account_id::AccountId,
-    chain_kernel::{QuantumTrustChain, SignedPasskeyTx},
+    chain_kernel::SignedPasskeyTx,
     smt_ct::CertLifecycleStatus,
     state_delta::{acct_state_key, cert_state_key, decode_acct_value, decode_cert_value},
 };
@@ -267,34 +269,85 @@ fn parse_query_usize(query: &str, key: &str) -> Result<Option<usize>, String> {
     Ok(None)
 }
 
-fn serialize_verifiable_proof_json(
-    state_key: &[u8; 32],
-    state_root: &[u8],
-    proof: &QtnVerifiableStateProof,
-) -> serde_json::Value {
-    let proof_cbor_hex = cbor2::to_canonical_vec(proof)
+fn attach_anchor_and_cert_fields(
+    body: &mut serde_json::Value,
+    anchor: &CommitAnchor,
+    block_record: Option<&StoredBlockRecord>,
+) {
+    body["proof_format"] = json!("qmdb-current-v8");
+    body["anchor_height"] = json!(anchor.height);
+    body["header_hash_hex"] = json!(hex::encode(*anchor.header_hash));
+    body["simplex_digest_hex"] = json!(hex::encode(*anchor.simplex_digest));
+    if let Some(rec) = block_record {
+        let summary_json = json!({
+            "height": rec.summary.height,
+            "header_hash_hex": rec.summary.header_hash_hex,
+            "block_state_root_hex": rec.summary.block_state_root_hex,
+            "state_root_hex": rec.summary.state_root_hex,
+            "block_mmb_root_hex": rec.summary.block_mmb_root_hex,
+            "ct_mmb_root_hex": rec.summary.ct_mmb_root_hex,
+            "timestamp_unix_ms": rec.summary.timestamp_unix_ms,
+            "tx_count": rec.summary.tx_count,
+        });
+        body["block_summary"] = summary_json;
+        body["certified_digest_hex"] = json!(hex::encode(*rec.certified_digest));
+        body["certificate_hex"] = json!(hex::encode(rec.simplex_finality_cert.as_slice()));
+        body["simplex_block_cbor_hex"] = json!(hex::encode(rec.simplex_block.as_slice()));
+    }
+}
+
+fn serialize_anchored_state_proof_json(anchored: &AnchoredStateProof) -> serde_json::Value {
+    let proof_cbor_hex = cbor2::to_canonical_vec(&anchored.proof)
         .map(hex::encode)
         .unwrap_or_default();
-    match proof {
+    let mut body = match &anchored.proof {
         QtnVerifiableStateProof::Inclusion {
             encoded_value,
             proof_bytes,
         } => json!({
             "kind": "inclusion",
-            "state_key_hex": hex::encode(state_key),
-            "state_root_hex": hex::encode(state_root),
+            "state_key_hex": hex::encode(anchored.state_key),
+            "state_root_hex": hex::encode(*anchored.anchor.state_root),
             "encoded_value_hex": hex::encode(encoded_value.as_slice()),
             "raw_proof_hex": hex::encode(proof_bytes.as_slice()),
             "verifiable_proof_cbor_hex": proof_cbor_hex,
         }),
         QtnVerifiableStateProof::Exclusion { proof_bytes } => json!({
             "kind": "exclusion",
-            "state_key_hex": hex::encode(state_key),
-            "state_root_hex": hex::encode(state_root),
+            "state_key_hex": hex::encode(anchored.state_key),
+            "state_root_hex": hex::encode(*anchored.anchor.state_root),
             "raw_proof_hex": hex::encode(proof_bytes.as_slice()),
             "verifiable_proof_cbor_hex": proof_cbor_hex,
         }),
-    }
+    };
+    attach_anchor_and_cert_fields(&mut body, &anchored.anchor, anchored.block_record.as_ref());
+    body
+}
+
+fn serialize_anchored_mmb_proof_json(
+    anchored: &AnchoredMmbProof,
+    is_block_mmb: bool,
+) -> serde_json::Value {
+    let mut body = if is_block_mmb {
+        json!({
+            "leaf_idx": anchored.leaf_idx,
+            "height": anchored.leaf_idx + 1,
+            "anchored_to_header_root": anchored.anchored_to_header_root,
+            "block_mmb_root_hex": hex::encode(anchored.root),
+            "post_commit_block_mmb_root_hex": hex::encode(*anchored.anchor.block_mmb_root),
+            "proof_hex": hex::encode(&anchored.proof_bytes),
+        })
+    } else {
+        json!({
+            "leaf_idx": anchored.leaf_idx,
+            "inactive_peaks": anchored.inactive_peaks,
+            "anchored_to_header_root": anchored.anchored_to_header_root,
+            "ct_mmb_root_hex": hex::encode(anchored.root),
+            "proof_hex": hex::encode(&anchored.proof_bytes),
+        })
+    };
+    attach_anchor_and_cert_fields(&mut body, &anchored.anchor, anchored.block_record.as_ref());
+    body
 }
 
 fn handle_validator_rpc_connection(
@@ -325,9 +378,8 @@ fn handle_validator_rpc_connection(
             );
         }
         ("GET", "/rpc/status") => {
-            let st = state.lock().unwrap();
-            let snap = st.canonical_snapshot();
-            let commit_json = st.last_storage_commit().map(|c| {
+            let summary = state.lock().unwrap().status_summary();
+            let commit_json = summary.last_storage_commit.map(|c| {
                 json!({
                     "height": c.height,
                     "state_root_hex": hex::encode(c.state_root),
@@ -344,14 +396,14 @@ fn handle_validator_rpc_connection(
                 json!({
                     "version": env!("CARGO_PKG_VERSION"),
                     "role": "qtn-validator",
-                    "chain_id": snap.chain_id,
-                    "height": snap.height,
-                    "finalized_count": st.finalized_count(),
+                    "chain_id": summary.chain_id,
+                    "height": summary.height,
+                    "finalized_count": summary.finalized_count,
                     "validator_pk_hex": validator_pk_hex,
-                    "last_block_header_hash_hex": hex::encode(*snap.last_block_header_hash),
-                    "total_supply_uqtn": snap.total_liquid_and_locked_supply_uqtn,
-                    "total_gas_supply": snap.total_gas_supply,
-                    "observed_equivocations": st.observed_equivocations().len(),
+                    "last_block_header_hash_hex": hex::encode(summary.last_block_header_hash),
+                    "total_supply_uqtn": summary.total_supply_uqtn,
+                    "total_gas_supply": summary.total_gas_supply,
+                    "observed_equivocations": summary.observed_equivocations,
                     "last_storage_commit": commit_json,
                 }),
             );
@@ -404,7 +456,7 @@ fn handle_validator_rpc_connection(
                 }
             };
             let state_key = acct_state_key(&acct_id);
-            let Some((state_root, proof)) = query_archive_blocking(archive, |tx| {
+            let Some(anchored) = query_archive_blocking(archive, |tx| {
                 ArchiveRequest::ProveState(state_key, tx)
             }) else {
                 write_json(
@@ -415,9 +467,9 @@ fn handle_validator_rpc_connection(
                 );
                 return;
             };
-            let mut body = serialize_verifiable_proof_json(&state_key, state_root.as_ref(), &proof);
+            let mut body = serialize_anchored_state_proof_json(&anchored);
             body["account_id"] = json!(acct_id.to_string());
-            let decoded_acct = match &proof {
+            let decoded_acct = match &anchored.proof {
                 QtnVerifiableStateProof::Inclusion { encoded_value, .. } => {
                     decode_acct_value(&acct_id, encoded_value.as_slice()).ok()
                 }
@@ -456,8 +508,7 @@ fn handle_validator_rpc_connection(
                     return;
                 }
             };
-            let snap = state.lock().unwrap().canonical_snapshot();
-            if let Some(a) = snap.accounts.iter().find(|a| a.account_id == acct_id) {
+            if let Some(a) = state.lock().unwrap().account_state(acct_id) {
                 write_json(
                     stream,
                     200,
@@ -494,7 +545,7 @@ fn handle_validator_rpc_connection(
                 }
             };
             let state_key = cert_state_key(&smt_key);
-            let Some((state_root, proof)) = query_archive_blocking(archive, |tx| {
+            let Some(anchored) = query_archive_blocking(archive, |tx| {
                 ArchiveRequest::ProveState(state_key, tx)
             }) else {
                 write_json(
@@ -505,9 +556,9 @@ fn handle_validator_rpc_connection(
                 );
                 return;
             };
-            let mut body = serialize_verifiable_proof_json(&state_key, state_root.as_ref(), &proof);
+            let mut body = serialize_anchored_state_proof_json(&anchored);
             body["smt_key_hex"] = json!(hex::encode(smt_key));
-            let decoded_cert = match &proof {
+            let decoded_cert = match &anchored.proof {
                 QtnVerifiableStateProof::Inclusion { encoded_value, .. } => {
                     decode_cert_value(&smt_key, encoded_value.as_slice()).ok()
                 }
@@ -541,7 +592,7 @@ fn handle_validator_rpc_connection(
                     return;
                 }
             };
-            let Some((state_root, proof)) = query_archive_blocking(archive, |tx| {
+            let Some(anchored) = query_archive_blocking(archive, |tx| {
                 ArchiveRequest::ProveState(state_key, tx)
             }) else {
                 write_json(
@@ -552,7 +603,7 @@ fn handle_validator_rpc_connection(
                 );
                 return;
             };
-            let body = serialize_verifiable_proof_json(&state_key, state_root.as_ref(), &proof);
+            let body = serialize_anchored_state_proof_json(&anchored);
             write_json(stream, 200, "OK", body);
         }
         ("GET", p) if p.starts_with("/rpc/mmb/block/") && p.ends_with("/proof") => {
@@ -566,7 +617,7 @@ fn handle_validator_rpc_connection(
                 );
                 return;
             };
-            let Some((root, proof_bytes)) = query_archive_blocking(archive, |tx| {
+            let Some(anchored) = query_archive_blocking(archive, |tx| {
                 ArchiveRequest::ProveBlockMmb(leaf_idx, tx)
             }) else {
                 write_json(
@@ -581,12 +632,7 @@ fn handle_validator_rpc_connection(
                 stream,
                 200,
                 "OK",
-                json!({
-                    "leaf_idx": leaf_idx,
-                    "height": leaf_idx + 1,
-                    "block_mmb_root_hex": hex::encode(root),
-                    "proof_hex": hex::encode(proof_bytes),
-                }),
+                serialize_anchored_mmb_proof_json(&anchored, true),
             );
         }
         ("GET", p) if p.starts_with("/rpc/mmb/ct/") && p.ends_with("/proof") => {
@@ -607,7 +653,18 @@ fn handle_validator_rpc_connection(
                     return;
                 }
             };
-            let Some((root, proof_bytes)) = query_archive_blocking(archive, |tx| {
+            if inactive_peaks > 0 {
+                write_json(
+                    stream,
+                    400,
+                    "Bad Request",
+                    json!({
+                        "error": "inactive_peaks > 0 is not yet committed in V8 block headers; omit or pass inactive_peaks=0"
+                    }),
+                );
+                return;
+            }
+            let Some(anchored) = query_archive_blocking(archive, |tx| {
                 ArchiveRequest::ProveCtMmb(leaf_idx, inactive_peaks, tx)
             }) else {
                 write_json(
@@ -622,12 +679,7 @@ fn handle_validator_rpc_connection(
                 stream,
                 200,
                 "OK",
-                json!({
-                    "leaf_idx": leaf_idx,
-                    "inactive_peaks": inactive_peaks,
-                    "ct_mmb_root_hex": hex::encode(root),
-                    "proof_hex": hex::encode(proof_bytes),
-                }),
+                serialize_anchored_mmb_proof_json(&anchored, false),
             );
         }
         ("GET", p) if p.starts_with("/rpc/block/") => {
@@ -707,14 +759,7 @@ fn handle_validator_rpc_connection(
             };
 
             let mut st = state.lock().unwrap();
-            let snap = st.canonical_snapshot();
-            let acct_map: std::collections::BTreeMap<_, _> = snap
-                .accounts
-                .into_iter()
-                .map(|a| (a.account_id, a))
-                .collect();
-            if let Err(e) = QuantumTrustChain::verify_passkey_auth_on(&snap.chain_id, &acct_map, &tx)
-            {
+            if let Err(e) = st.verify_passkey_tx(&tx) {
                 write_json(
                     stream,
                     400,
@@ -750,14 +795,26 @@ fn handle_validator_rpc_connection(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::consensus_node::{spawn_qmdb_committer, FinalizedSimplexEntry, QtnGenesisTemplate, QtnSimplexBlock};
-    use crate::gateway_edge::forward_http_once;
-    use crate::mldsa_scheme::{default_simplex_namespace, MlDsa65PrivateKey, MlDsa65SimplexScheme};
+    use crate::consensus_node::{
+        spawn_qmdb_committer, verify_finalization, FinalizedSimplexEntry, QtnGenesisTemplate,
+        QtnSimplexBlock,
+    };
+    use crate::gateway_edge::{forward_http_once, spawn_gateway_edge_server, GatewayEdgeConfig};
+    use crate::mldsa_scheme::{
+        default_simplex_namespace, MlDsa65Certificate, MlDsa65PrivateKey, MlDsa65SimplexScheme,
+    };
     use crate::storage_engine::{QtnMmbProof, QtnStorageEngine};
-    use commonware_codec::Decode;
-    use commonware_cryptography::{sha256::Digest as Sha256Digest, Signer as _};
+    use commonware_codec::{Decode, Encode};
+    use commonware_consensus::{
+        simplex::types::{Proposal, Subject as SimplexSubject},
+        types::{Epoch, Round, View},
+    };
+    use commonware_cryptography::{
+        certificate::Scheme as _, sha256::Digest as Sha256Digest, Signer as _,
+    };
+    use commonware_parallel::Sequential;
     use commonware_runtime::{tokio as cw_tokio, Runner as _, Supervisor as _};
-    use commonware_utils::{ordered::Set, TryCollect};
+    use commonware_utils::{iter::NonEmpty, ordered::Set, TryCollect};
     use qtn_core::{
         chain_kernel::{derive_account_id, CosePasskeyAlg, PasskeyCredential, MICRO_QTN},
         smt_ct::{cert_smt_key, CertLifecycleStatus, CtCertRecord},
@@ -765,6 +822,23 @@ mod tests {
     };
     use serde_bytes::ByteArray;
     use std::collections::BTreeMap;
+
+    fn sign_single_cert(
+        scheme: &MlDsa65SimplexScheme,
+        block: &QtnSimplexBlock,
+        digest: Sha256Digest,
+    ) -> MlDsa65Certificate {
+        let round = Round::new(Epoch::new(block.epoch), View::new(block.view));
+        let proposal = Proposal::new(round, View::new(block.parent_view), digest);
+        let vote = scheme
+            .sign::<Sha256Digest>(SimplexSubject::Finalize {
+                proposal: &proposal,
+            })
+            .unwrap();
+        scheme
+            .assemble(NonEmpty::new(vote, std::iter::empty()), &Sequential)
+            .unwrap()
+    }
 
     #[test]
     fn validator_rpc_serves_verifiable_state_and_mmb_proofs() {
@@ -801,13 +875,13 @@ mod tests {
         let genesis_digest = template.genesis_digest();
         let ica_ski = genesis_chain.ica_ski;
 
-        let p0 = commonware_utils::ordered::Quorum::index(&participants, &pk).unwrap();
-        let dummy_signers =
-            commonware_cryptography::certificate::Signers::try_from((&participants, vec![p0]))
-                .unwrap();
         let scheme =
             MlDsa65SimplexScheme::signer(default_simplex_namespace(), participants, sk).unwrap();
-        let state = Arc::new(Mutex::new(QtnConsensusState::new(template.clone(), scheme)));
+        let verifier_scheme = scheme.clone();
+        let state = Arc::new(Mutex::new(QtnConsensusState::new(
+            template.clone(),
+            scheme.clone(),
+        )));
         let (archive_tx, archive_rx) = futures::channel::mpsc::unbounded();
 
         let rpc = spawn_validator_rpc_server(
@@ -818,6 +892,16 @@ mod tests {
         )
         .unwrap();
         let rpc_addr = rpc.local_addr.to_string();
+
+        // Also attach a stateless gateway edge in front of the validator to test proof proxy routes!
+        let gw = spawn_gateway_edge_server(GatewayEdgeConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            public_base_url: "https://edge.rpc-test.qtn".into(),
+            upstream_validators: vec![rpc_addr.clone()],
+            upstream_timeout: Duration::from_secs(2),
+        })
+        .unwrap();
+        let gw_addr = gw.local_addr.to_string();
 
         let tmp_dir = std::env::temp_dir().join(format!(
             "qtn_validator_rpc_proof_test_{}",
@@ -837,7 +921,8 @@ mod tests {
                 archive_rx,
             );
 
-            // Commit Block #1 with a CT certificate record via ArchiveRequest::Commit!
+            // Commit Block #1 (with CT cert record) and Block #2 (empty) using real speculative
+            // QtnStorageEngine commitments AND real ML-DSA-65 finality certificates!
             let mut chain = template
                 .instantiate_chain(&template.genesis_snapshot)
                 .unwrap();
@@ -863,7 +948,7 @@ mod tests {
                     owner: val_acct,
                 },
             ];
-            let prep = chain
+            let prep1 = chain
                 .prepare_simplex_block(
                     val_acct,
                     1,
@@ -874,14 +959,24 @@ mod tests {
                     vec![],
                 )
                 .unwrap();
-            let (blk1, delta1) = chain.finalize_prepared_simplex_block(prep, None).unwrap();
-            let sblock = QtnSimplexBlock {
+            let (tx_p1, rx_p1) = commonware_utils::channel::oneshot::channel();
+            archive_tx
+                .unbounded_send(ArchiveRequest::SpeculativePrepare {
+                    parent_digest: genesis_digest.as_ref().try_into().unwrap(),
+                    height: 1,
+                    delta: Box::new(prep1.state_delta().clone()),
+                    reply: tx_p1,
+                })
+                .unwrap();
+            let (tok1, c1) = rx_p1.await.unwrap().unwrap();
+            let (blk1, delta1) = chain
+                .finalize_prepared_simplex_block(prep1, Some(c1))
+                .unwrap();
+            let sblock1 = QtnSimplexBlock {
                 epoch: 0,
                 view: 1,
                 parent_view: 0,
-                parent_digest: ByteArray::new(
-                    genesis_digest.as_ref().try_into().expect("32B"),
-                ),
+                parent_digest: ByteArray::new(genesis_digest.as_ref().try_into().unwrap()),
                 proposer_pk: ByteArray::new(*pk.as_array()),
                 proposer_account: val_acct,
                 height: 1,
@@ -892,32 +987,101 @@ mod tests {
                 expected_block_state_root: ByteArray::new(blk1.block_state_root),
                 expected_header_hash: ByteArray::new(blk1.header_hash()),
             };
-            let sdigest = sblock.digest();
-            let dummy_cert = crate::mldsa_scheme::MlDsa65Certificate {
-                signers: dummy_signers,
-                signatures: Vec::new(),
-            };
-            let entry = FinalizedSimplexEntry {
+            let sdigest1 = sblock1.digest();
+            archive_tx
+                .unbounded_send(ArchiveRequest::SpeculativeRegister {
+                    prep_token: tok1,
+                    simplex_digest: sdigest1.as_ref().try_into().unwrap(),
+                    header_hash: blk1.header_hash(),
+                })
+                .unwrap();
+            let cert1 = sign_single_cert(&scheme, &sblock1, sdigest1);
+            let entry1 = FinalizedSimplexEntry {
                 epoch: 0,
                 view: 1,
                 height: 1,
-                digest: sdigest,
-                certified_digest: sdigest,
-                simplex_block: sblock,
+                digest: sdigest1,
+                certified_digest: sdigest1,
+                simplex_block: sblock1,
                 ledger_block: blk1.clone(),
-                certificate: dummy_cert,
-                encoded_certificate: vec![],
+                encoded_certificate: cert1.encode().to_vec(),
+                certificate: cert1,
             };
             archive_tx
-                .unbounded_send(ArchiveRequest::Commit(Box::new(entry), Box::new(delta1)))
+                .unbounded_send(ArchiveRequest::Commit(Box::new(entry1), Box::new(delta1)))
+                .unwrap();
+
+            // Block #2 commits Block #1's header_hash into Block #2's `block_mmb_root`!
+            let prep2 = chain
+                .prepare_simplex_block(
+                    val_acct,
+                    2,
+                    1_750_000_004_000,
+                    2,
+                    [0x34; 32],
+                    vec![],
+                    vec![],
+                )
+                .unwrap();
+            let (tx_p2, rx_p2) = commonware_utils::channel::oneshot::channel();
+            archive_tx
+                .unbounded_send(ArchiveRequest::SpeculativePrepare {
+                    parent_digest: sdigest1.as_ref().try_into().unwrap(),
+                    height: 2,
+                    delta: Box::new(prep2.state_delta().clone()),
+                    reply: tx_p2,
+                })
+                .unwrap();
+            let (tok2, c2) = rx_p2.await.unwrap().unwrap();
+            let (blk2, delta2) = chain
+                .finalize_prepared_simplex_block(prep2, Some(c2))
+                .unwrap();
+            let sblock2 = QtnSimplexBlock {
+                epoch: 0,
+                view: 2,
+                parent_view: 1,
+                parent_digest: ByteArray::new(sdigest1.as_ref().try_into().unwrap()),
+                proposer_pk: ByteArray::new(*pk.as_array()),
+                proposer_account: val_acct,
+                height: 2,
+                timestamp_unix_ms: 1_750_000_004_000,
+                block_entropy: ByteArray::new([0x34; 32]),
+                system_ops: vec![],
+                txs: vec![],
+                expected_block_state_root: ByteArray::new(blk2.block_state_root),
+                expected_header_hash: ByteArray::new(blk2.header_hash()),
+            };
+            let sdigest2 = sblock2.digest();
+            archive_tx
+                .unbounded_send(ArchiveRequest::SpeculativeRegister {
+                    prep_token: tok2,
+                    simplex_digest: sdigest2.as_ref().try_into().unwrap(),
+                    header_hash: blk2.header_hash(),
+                })
+                .unwrap();
+            let cert2 = sign_single_cert(&scheme, &sblock2, sdigest2);
+            let entry2 = FinalizedSimplexEntry {
+                epoch: 0,
+                view: 2,
+                height: 2,
+                digest: sdigest2,
+                certified_digest: sdigest2,
+                simplex_block: sblock2,
+                ledger_block: blk2.clone(),
+                encoded_certificate: cert2.encode().to_vec(),
+                certificate: cert2,
+            };
+            archive_tx
+                .unbounded_send(ArchiveRequest::Commit(Box::new(entry2), Box::new(delta2)))
                 .unwrap();
 
             // Query RPC proofs from a blocking thread (`query_archive_blocking` requires non-async thread).
             let addr_clone = rpc_addr.clone();
-            let hdr_hash = blk1.header_hash();
+            let gw_clone = gw_addr.clone();
+            let hdr_hash1 = blk1.header_hash();
             let ct_bytes = ct_rec.canonical_bytes();
             let res = std::thread::spawn(move || {
-                for _ in 0..50 {
+                for _ in 0..80 {
                     let (code, _, _, body) = forward_http_once(
                         &addr_clone,
                         "GET",
@@ -929,13 +1093,32 @@ mod tests {
                     .unwrap();
                     assert_eq!(code, 200);
                     let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
-                    if v["last_storage_commit"]["height"].as_u64() == Some(1) {
+                    if v["last_storage_commit"]["height"].as_u64() == Some(2) {
                         break;
                     }
                     std::thread::sleep(Duration::from_millis(10));
                 }
 
-                // 1. Account inclusion proof:
+                let assert_certified_bundle = |v: &serde_json::Value| {
+                    assert_eq!(v["proof_format"], "qmdb-current-v8");
+                    assert_eq!(v["anchor_height"], 2);
+                    let sb_bytes =
+                        hex::decode(v["simplex_block_cbor_hex"].as_str().unwrap()).unwrap();
+                    let sb: QtnSimplexBlock = cbor2::from_slice(&sb_bytes).unwrap();
+                    let cert_bytes = hex::decode(v["certificate_hex"].as_str().unwrap()).unwrap();
+                    let cert = MlDsa65Certificate::decode_cfg(cert_bytes, &1usize).unwrap();
+                    assert!(
+                        verify_finalization(&verifier_scheme, &sb, sb.digest(), &cert),
+                        "attached ML-DSA-65 finality certificate must verify Simplex block"
+                    );
+                    assert_eq!(
+                        v["block_summary"]["header_hash_hex"].as_str().unwrap(),
+                        hex::encode(*sb.expected_header_hash),
+                        "block_summary header_hash must match certified Simplex block"
+                    );
+                };
+
+                // 1. Self-verifying Account inclusion proof:
                 let (code, _, _, body) = forward_http_once(
                     &addr_clone,
                     "GET",
@@ -947,30 +1130,33 @@ mod tests {
                 .unwrap();
                 assert_eq!(code, 200);
                 let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_certified_bundle(&v);
                 assert_eq!(v["kind"], "inclusion");
                 assert_eq!(v["exists"], true);
-                let root_bytes: [u8; 32] =
-                    hex::decode(v["state_root_hex"].as_str().unwrap())
-                        .unwrap()
-                        .try_into()
-                        .unwrap();
+                assert_eq!(
+                    v["state_root_hex"], v["block_summary"]["state_root_hex"],
+                    "proved state_root must match certified block header state_root"
+                );
+                let root_bytes: [u8; 32] = hex::decode(v["state_root_hex"].as_str().unwrap())
+                    .unwrap()
+                    .try_into()
+                    .unwrap();
                 let root_digest = Sha256Digest::from(root_bytes);
                 let proof: QtnVerifiableStateProof = cbor2::from_slice(
                     &hex::decode(v["verifiable_proof_cbor_hex"].as_str().unwrap()).unwrap(),
                 )
                 .unwrap();
-                let key_bytes: [u8; 32] =
-                    hex::decode(v["state_key_hex"].as_str().unwrap())
-                        .unwrap()
-                        .try_into()
-                        .unwrap();
+                let key_bytes: [u8; 32] = hex::decode(v["state_key_hex"].as_str().unwrap())
+                    .unwrap()
+                    .try_into()
+                    .unwrap();
                 assert!(proof.verify(&key_bytes, &root_digest).unwrap().is_some());
 
-                // 2. Certificate active inclusion proof + never-issued exclusion proof:
+                // 2. Certificate active inclusion proof (via stateless gateway!) + never-issued exclusion proof:
                 let (code, _, _, body) = forward_http_once(
-                    &addr_clone,
+                    &gw_clone,
                     "GET",
-                    &format!("/rpc/cert/{}/proof", hex::encode(smt_key)),
+                    &format!("/chain/cert/{}/proof", hex::encode(smt_key)),
                     "",
                     &[],
                     Duration::from_secs(2),
@@ -978,13 +1164,14 @@ mod tests {
                 .unwrap();
                 assert_eq!(code, 200);
                 let cv: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_certified_bundle(&cv);
                 assert_eq!(cv["status"], "active");
                 assert_eq!(cv["subject_dn"], "CN=rpc-proof.qtn.network");
 
                 let (code, _, _, body) = forward_http_once(
-                    &addr_clone,
+                    &gw_clone,
                     "GET",
-                    &format!("/rpc/cert/{}/proof", hex::encode([0xEE; 32])),
+                    &format!("/chain/state/proof/{}", hex::encode(cert_state_key(&[0xEE; 32]))),
                     "",
                     &[],
                     Duration::from_secs(2),
@@ -992,8 +1179,8 @@ mod tests {
                 .unwrap();
                 assert_eq!(code, 200);
                 let ev: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_certified_bundle(&ev);
                 assert_eq!(ev["kind"], "exclusion");
-                assert_eq!(ev["status"], "never_issued");
                 let eproof: QtnVerifiableStateProof = cbor2::from_slice(
                     &hex::decode(ev["verifiable_proof_cbor_hex"].as_str().unwrap()).unwrap(),
                 )
@@ -1004,11 +1191,12 @@ mod tests {
                     .unwrap();
                 assert!(eproof.verify(&ekey, &root_digest).unwrap().is_none());
 
-                // 3. BlockMmb & CtMmb proofs:
+                // 3. BlockMmb proof for historical Block #1 (`leaf_idx = 0`) anchored directly to
+                //    certified Block #2's `block_summary.block_mmb_root_hex` (proxied via gateway!):
                 let (code, _, _, body) = forward_http_once(
-                    &addr_clone,
+                    &gw_clone,
                     "GET",
-                    "/rpc/mmb/block/0/proof",
+                    "/chain/mmb/block/0/proof",
                     "",
                     &[],
                     Duration::from_secs(2),
@@ -1016,6 +1204,12 @@ mod tests {
                 .unwrap();
                 assert_eq!(code, 200);
                 let bv: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_certified_bundle(&bv);
+                assert_eq!(bv["anchored_to_header_root"], true);
+                assert_eq!(
+                    bv["block_mmb_root_hex"], bv["block_summary"]["block_mmb_root_hex"],
+                    "historical BlockMmb proof must anchor directly to certified head block header"
+                );
                 let b_root = Sha256Digest::from(
                     <[u8; 32]>::try_from(
                         hex::decode(bv["block_mmb_root_hex"].as_str().unwrap()).unwrap(),
@@ -1028,13 +1222,15 @@ mod tests {
                 )
                 .unwrap();
                 assert!(QtnStorageEngine::<cw_tokio::Context>::verify_mmb_inclusion(
-                    &b_proof, 0, &hdr_hash, &b_root
+                    &b_proof, 0, &hdr_hash1, &b_root
                 ));
 
+                // 4. CtMmb proof (`inactive_peaks=0`) anchored to certified Block #2 `ct_mmb_root_hex`,
+                //    while `inactive_peaks=1` is rejected with 400 Bad Request!
                 let (code, _, _, body) = forward_http_once(
-                    &addr_clone,
+                    &gw_clone,
                     "GET",
-                    "/rpc/mmb/ct/0/proof?inactive_peaks=0",
+                    "/chain/mmb/ct/0/proof?inactive_peaks=0",
                     "",
                     &[],
                     Duration::from_secs(2),
@@ -1042,6 +1238,9 @@ mod tests {
                 .unwrap();
                 assert_eq!(code, 200);
                 let ctv: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_certified_bundle(&ctv);
+                assert_eq!(ctv["anchored_to_header_root"], true);
+                assert_eq!(ctv["ct_mmb_root_hex"], ctv["block_summary"]["ct_mmb_root_hex"]);
                 let ct_root = Sha256Digest::from(
                     <[u8; 32]>::try_from(
                         hex::decode(ctv["ct_mmb_root_hex"].as_str().unwrap()).unwrap(),
@@ -1056,10 +1255,25 @@ mod tests {
                 assert!(QtnStorageEngine::<cw_tokio::Context>::verify_mmb_inclusion(
                     &ct_proof, 0, &ct_bytes, &ct_root
                 ));
+
+                let (bad_code, _, _, _) = forward_http_once(
+                    &gw_clone,
+                    "GET",
+                    "/chain/mmb/ct/0/proof?inactive_peaks=1",
+                    "",
+                    &[],
+                    Duration::from_secs(2),
+                )
+                .unwrap();
+                assert_eq!(
+                    bad_code, 400,
+                    "inactive_peaks > 0 must be rejected with 400 Bad Request until headers commit it"
+                );
             });
             res.join().unwrap();
         });
 
+        gw.shutdown();
         rpc.shutdown();
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

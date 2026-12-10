@@ -361,6 +361,7 @@ fn main() {
         std::process::exit(1);
     });
 
+    let storage_profile = StorageProfile::production(page_cache_mb, archive_mode, threads);
     println!(
         "qtn-validator {} starting | account={} | p2p={} | rpc={} | peers={} | threads={} | page_cache_mb={} | archive_mode={} | data_dir={}",
         env!("CARGO_PKG_VERSION"),
@@ -369,13 +370,12 @@ fn main() {
         rpc_handle.local_addr,
         participants.len(),
         threads,
-        page_cache_mb,
+        storage_profile.effective_page_cache_mb(),
         archive_mode,
         data_dir.display(),
     );
 
     let data_dir_display = data_dir.display().to_string();
-    let storage_profile = StorageProfile::production(page_cache_mb, archive_mode);
     let rt_cfg = cw_tokio::Config::default().with_storage_directory(data_dir);
     let runner = cw_tokio::Runner::new(rt_cfg);
     runner.start(|context| async move {
@@ -424,10 +424,16 @@ fn main() {
                     anchor.height,
                     hex::encode(*anchor.state_root),
                 );
-                state
-                    .lock()
-                    .unwrap()
-                    .restore_checkpoint(Sha256Digest::from(*anchor.simplex_digest), snap);
+                let mut st = state.lock().unwrap();
+                st.restore_checkpoint(Sha256Digest::from(*anchor.simplex_digest), snap);
+                st.set_last_storage_commit(qtn_node::storage_engine::StorageCommitSummary {
+                    height: anchor.height,
+                    state_root: Sha256Digest::from(*anchor.state_root),
+                    block_mmb_root: Sha256Digest::from(*anchor.block_mmb_root),
+                    block_mmb_leaves: anchor.block_mmb_leaves,
+                    ct_mmb_root: Sha256Digest::from(*anchor.ct_mmb_root),
+                    ct_mmb_leaves: anchor.ct_mmb_leaves,
+                });
             }
             Ok(Some(_)) => {}
             Ok(None) => {

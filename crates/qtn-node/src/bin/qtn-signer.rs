@@ -70,6 +70,20 @@ fn read_passphrase(env_var: &str) -> Zeroizing<Vec<u8>> {
     }
 }
 
+fn ensure_secure_vault_dir(dir: &std::path::Path, create_if_missing: bool) -> Result<(), String> {
+    if create_if_missing {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("create_dir_all({}): {e}", dir.display()))?;
+    }
+    #[cfg(unix)]
+    if dir.exists() {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("chmod 0700 ({}): {e}", dir.display()))?;
+    }
+    Ok(())
+}
+
 fn parse_slot(raw: &str) -> Result<ThresholdKeySlot, String> {
     match raw.to_ascii_lowercase().as_str() {
         "root" => Ok(ThresholdKeySlot::Root),
@@ -259,6 +273,14 @@ fn main() {
             "error: SECURITY_BOUNDARY: qtn-signer refuses legacy devnet_keys.cbor; use an isolated --vault-dir"
         );
         std::process::exit(2);
+    }
+
+    if let Err(e) = ensure_secure_vault_dir(&vault_dir, init_vault) {
+        eprintln!(
+            "error: failed to enforce 0700 permissions on --vault-dir {}: {e}",
+            vault_dir.display()
+        );
+        std::process::exit(1);
     }
 
     let passphrase = read_passphrase(&passphrase_env);

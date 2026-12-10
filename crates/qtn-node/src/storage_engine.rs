@@ -10,10 +10,10 @@
 //!    `archive::immutable::Archive` (`--archive-mode` permanent history) with `zstd` level-3
 //!    compression and single-hop dual indexing (`Identifier::Index(height)` &
 //!    `Identifier::Key(&FixedBytes<32>(simplex_digest))`).
-//! 3. **Pillar 3 (`QtnStateDb`)**: `qmdb::current::ordered::variable::partitioned::p256::Db` over
-//!    `mmb::Family` (`GRAFT_CHUNK_BYTES = 32`, grafting height `h = 8`) providing the single
-//!    authoritative `QtnStateDb::root()` (`state_root`) with both `KeyValueProof` and
-//!    `ExclusionProof` support.
+//! 3. **Pillar 3 (`QtnStateDb`)**: `qmdb::current::ordered::variable::partitioned::p64k::Db` over
+//!    `mmb::Family` (`P = 2`, 65,536 partitions, inline up to ~33M keys; `GRAFT_CHUNK_BYTES = 32`,
+//!    grafting height `h = 8`) providing the single authoritative `QtnStateDb::root()`
+//!    (`state_root`) with both `KeyValueProof` and `ExclusionProof` support.
 //! 4. **Pillar 4 (`HeadMeta`)**: `metadata::Metadata<E, U64, Vec<u8>>` dual-blob ping-pong + CRC32
 //!    storing the one-time `GenesisStaticAnchor` and the `CommitAnchor` mirror.
 
@@ -48,7 +48,7 @@ use commonware_storage::{
             batch::MerkleizedBatch as QmdbMerkleizedBatch,
             ordered::{
                 proof::constant::{ExclusionProof, KeyValueProof},
-                variable::partitioned::p256::{Config as QtnStateDbConfig, Db as QtnPartitionedDb},
+                variable::partitioned::p64k::{Config as QtnStateDbConfig, Db as QtnPartitionedDb},
             },
         },
         value::VariableEncoding,
@@ -102,6 +102,7 @@ pub const DEFAULT_PRODUCTION_PAGE_CACHE_MB: usize = 256;
 
 const META_PREFIX_GENESIS: u8 = 0;
 const META_PREFIX_ANCHOR: u8 = 1;
+const META_PREFIX_GENESIS_DIGEST: u8 = 2;
 
 fn meta_genesis_key() -> U64 {
     U64::new(META_PREFIX_GENESIS, 0)
@@ -109,6 +110,10 @@ fn meta_genesis_key() -> U64 {
 
 fn meta_commit_anchor_key() -> U64 {
     U64::new(META_PREFIX_ANCHOR, 0)
+}
+
+fn meta_genesis_digest_key() -> U64 {
+    U64::new(META_PREFIX_GENESIS_DIGEST, 0)
 }
 
 /// Authoritative active state database (`RFC-002 §2.1 Pillar 3`).
@@ -174,12 +179,13 @@ impl Default for ArchiveMode {
 /// Storage tuning profile (`RFC-002 §7.1–§7.3`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StorageProfile {
-    /// Production NVMe tuning (`16 KiB` pages, `ResidentHeight = 3`, `init_concurrency = 8`,
-    /// `65,536` / `16,384` section sizes, `1 MiB` buffers, `zstd(3)`).
+    /// Production NVMe tuning (`16 KiB` pages, `ResidentHeight = 3`, configurable `init_concurrency`
+    /// linked to `--threads`, `65,536` / `16,384` section sizes, `1 MiB` buffers, `zstd(3)`).
     Production {
         page_cache_mb: usize,
         archive_mode: ArchiveMode,
         prune_interval_blocks: u64,
+        init_concurrency: usize,
     },
     /// Lightweight simulation & unit-test tuning (`4 KiB` pages, `ResidentHeight = 5`,
     /// small sections for fast multi-section pruning & `storage::faulty` torn-write tests).
@@ -190,7 +196,7 @@ pub enum StorageProfile {
 }
 
 impl StorageProfile {
-    pub fn production(page_cache_mb: usize, archive_mode: bool) -> Self {
+    pub fn production(page_cache_mb: usize, archive_mode: bool, threads: usize) -> Self {
         Self::Production {
             page_cache_mb: page_cache_mb.max(16),
             archive_mode: if archive_mode {
@@ -199,6 +205,14 @@ impl StorageProfile {
                 ArchiveMode::default()
             },
             prune_interval_blocks: DEFAULT_PRUNE_INTERVAL_BLOCKS,
+            init_concurrency: threads.clamp(1, 32),
+        }
+    }
+
+    pub fn effective_page_cache_mb(&self) -> usize {
+        match *self {
+            Self::Production { page_cache_mb, .. } => page_cache_mb.max(16),
+            Self::Simulation { .. } => 1,
         }
     }
 
@@ -298,18 +312,57 @@ pub struct StoredBlockRecord {
     pub certified_digest: ByteArray<32>,
 }
 
+const STORED_BLOCK_RECORD_CODEC_V2: u8 = 0x02;
+
+impl StoredBlockRecord {
+    fn encode_summary_cbor(&self) -> Vec<u8> {
+        cbor2::to_canonical_vec(&self.summary).expect("FinalizedBlockSummary canonical CBOR")
+    }
+
+    /// Validates that the framed encoding fits within [`MAX_STORED_BLOCK_RECORD_BYTES`] before
+    /// writing to `BlockArchive` so we never persist a record that cannot be decoded back.
+    pub fn validate_encoded_size(&self) -> Result<usize, String> {
+        let size = self.encode_size();
+        if size > MAX_STORED_BLOCK_RECORD_BYTES {
+            return Err(format!(
+                "StoredBlockRecord encoded size {size} exceeds MAX_STORED_BLOCK_RECORD_BYTES ({MAX_STORED_BLOCK_RECORD_BYTES})"
+            ));
+        }
+        Ok(size)
+    }
+}
+
 impl Write for StoredBlockRecord {
     fn write(&self, buf: &mut impl BufMut) {
-        let encoded = cbor2::to_canonical_vec(self).expect("StoredBlockRecord canonical CBOR");
-        (encoded.len() as u32).write(buf);
-        buf.put_slice(&encoded);
+        let summary_cbor = self.encode_summary_cbor();
+        let summary_len = u32::try_from(summary_cbor.len()).expect("summary fits u32");
+        let cert_len = u32::try_from(self.simplex_finality_cert.len()).expect("cert fits u32");
+        let block_len = u32::try_from(self.simplex_block.len()).expect("simplex_block fits u32");
+        STORED_BLOCK_RECORD_CODEC_V2.write(buf);
+        summary_len.write(buf);
+        buf.put_slice(&summary_cbor);
+        cert_len.write(buf);
+        buf.put_slice(self.simplex_finality_cert.as_slice());
+        self.block_mmb_leaf_index.write(buf);
+        buf.put_slice(self.simplex_digest.as_slice());
+        block_len.write(buf);
+        buf.put_slice(self.simplex_block.as_slice());
+        buf.put_slice(self.certified_digest.as_slice());
     }
 }
 
 impl EncodeSize for StoredBlockRecord {
     fn encode_size(&self) -> usize {
-        let encoded = cbor2::to_canonical_vec(self).expect("StoredBlockRecord canonical CBOR");
-        4 + encoded.len()
+        let summary_len = self.encode_summary_cbor().len();
+        1 + 4
+            + summary_len
+            + 4
+            + self.simplex_finality_cert.len()
+            + 8
+            + 32
+            + 4
+            + self.simplex_block.len()
+            + 32
     }
 }
 
@@ -317,17 +370,78 @@ impl Read for StoredBlockRecord {
     type Cfg = ();
 
     fn read_cfg(buf: &mut impl Buf, _cfg: &Self::Cfg) -> Result<Self, CodecError> {
-        let len = u32::read(buf)? as usize;
-        if len > MAX_STORED_BLOCK_RECORD_BYTES {
-            return Err(CodecError::InvalidLength(len));
+        let ver = u8::read(buf)?;
+        if ver != STORED_BLOCK_RECORD_CODEC_V2 {
+            return Err(CodecError::Invalid(
+                "StoredBlockRecord",
+                "unsupported codec version",
+            ));
         }
-        if buf.remaining() < len {
+        fn read_bounded_bytes(
+            buf: &mut impl Buf,
+            budget: &mut usize,
+        ) -> Result<Vec<u8>, CodecError> {
+            let len = u32::read(buf)? as usize;
+            if len > *budget {
+                return Err(CodecError::InvalidLength(len));
+            }
+            if buf.remaining() < len {
+                return Err(CodecError::EndOfBuffer);
+            }
+            *budget -= len;
+            let mut out = vec![0u8; len];
+            buf.copy_to_slice(&mut out);
+            Ok(out)
+        }
+        let mut budget = MAX_STORED_BLOCK_RECORD_BYTES.saturating_sub(1 + 4 + 4 + 8 + 32 + 4 + 32);
+        let summary_raw = read_bounded_bytes(buf, &mut budget)?;
+        let summary: FinalizedBlockSummary = cbor2::from_slice(&summary_raw)
+            .map_err(|_| CodecError::Invalid("StoredBlockRecord", "invalid summary CBOR"))?;
+        let cert_raw = read_bounded_bytes(buf, &mut budget)?;
+        let block_mmb_leaf_index = u64::read(buf)?;
+        if buf.remaining() < 32 {
             return Err(CodecError::EndOfBuffer);
         }
-        let mut raw = vec![0u8; len];
-        buf.copy_to_slice(&mut raw);
-        cbor2::from_slice(&raw).map_err(|_| CodecError::Invalid("StoredBlockRecord", "invalid CBOR"))
+        let mut simplex_digest = [0u8; 32];
+        buf.copy_to_slice(&mut simplex_digest);
+        let simplex_block_raw = read_bounded_bytes(buf, &mut budget)?;
+        if buf.remaining() < 32 {
+            return Err(CodecError::EndOfBuffer);
+        }
+        let mut certified_digest = [0u8; 32];
+        buf.copy_to_slice(&mut certified_digest);
+        Ok(Self {
+            summary,
+            simplex_finality_cert: ByteBuf::from(cert_raw),
+            block_mmb_leaf_index,
+            simplex_digest: ByteArray::new(simplex_digest),
+            simplex_block: ByteBuf::from(simplex_block_raw),
+            certified_digest: ByteArray::new(certified_digest),
+        })
     }
+}
+
+/// Atomically anchored `QtnStateDb` proof paired with the exact committed [`CommitAnchor`] and
+/// finalized [`StoredBlockRecord`] (carrying the 43-of-64 `MlDsa65Certificate`) at that height.
+#[derive(Clone, Debug)]
+pub struct AnchoredStateProof {
+    pub anchor: CommitAnchor,
+    pub block_record: Option<StoredBlockRecord>,
+    pub state_key: [u8; 32],
+    pub proof: QtnVerifiableStateProof,
+}
+
+/// Atomically anchored `BlockMmb` or `CtMmb` inclusion proof paired with the committed
+/// [`CommitAnchor`] and finalized [`StoredBlockRecord`] at that height.
+#[derive(Clone, Debug)]
+pub struct AnchoredMmbProof {
+    pub anchor: CommitAnchor,
+    pub block_record: Option<StoredBlockRecord>,
+    pub leaf_idx: u64,
+    pub inactive_peaks: usize,
+    pub root: Sha256Digest,
+    pub anchored_to_header_root: bool,
+    pub proof_bytes: Vec<u8>,
 }
 
 /// Finalized Simplex block payload passed to [`QtnStorageEngine::commit_block`].
@@ -507,6 +621,7 @@ pub struct QtnStorageEngine<E: StorageContext + Spawner + Supervisor, S: Strateg
     hasher: MmbHasher<Sha256>,
     profile: StorageProfile,
     commit_anchor: Option<CommitAnchor>,
+    poisoned: bool,
     next_prep_token: u64,
     prepared_batches: BTreeMap<u64, PreparedSpeculativeBatch<S>>,
     speculative_batches: BTreeMap<[u8; 32], RegisteredSpeculativeBatch<S>>,
@@ -555,9 +670,14 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
             NonZeroUsize,
             NonZeroUsize,
         ) = match profile {
-            StorageProfile::Production { page_cache_mb, .. } => {
+            StorageProfile::Production {
+                page_cache_mb,
+                init_concurrency,
+                ..
+            } => {
                 // 16 KiB pages: 64 pages per MiB (256 MiB => 16,384 pages).
                 let pages = NonZeroUsize::new((page_cache_mb.max(16)) * 64).unwrap();
+                let init_conc = NonZeroUsize::new(init_concurrency.clamp(1, 32)).unwrap();
                 (
                     CacheRef::new(NZU16!(16_384), pages),
                     ResidentHeight::new(3).expect("valid resident height 3"),
@@ -567,7 +687,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
                     NZUsize!(1024 * 1024),
                     NZUsize!(1024 * 1024),
                     NZUsize!(4 * 1024 * 1024),
-                    NZUsize!(8),
+                    init_conc,
                 )
             }
             StorageProfile::Simulation { .. } => (
@@ -714,18 +834,23 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
                 BlockArchiveBackend::Prunable(arch)
             }
             ArchiveMode::FullImmutable => {
+                let (freezer_table_initial_size, freezer_table_resize_chunk_size, freezer_value_target_size) =
+                    match profile {
+                        StorageProfile::Production { .. } => (65_536, 8_192, 64 * 1024 * 1024),
+                        StorageProfile::Simulation { .. } => (1_024, 256, 1024 * 1024),
+                    };
                 let arch = ImmutableArchive::init(
                     context.child("block_archive"),
                     ImmutableArchiveConfig {
                         metadata_partition: format!("{partition_prefix}-imm-archive-meta"),
                         freezer_table_partition: format!("{partition_prefix}-imm-freezer-table"),
-                        freezer_table_initial_size: 65_536,
+                        freezer_table_initial_size,
                         freezer_table_resize_frequency: 4,
-                        freezer_table_resize_chunk_size: 8_192,
+                        freezer_table_resize_chunk_size,
                         freezer_key_partition: format!("{partition_prefix}-imm-freezer-key"),
                         freezer_key_page_cache: page_cache,
                         freezer_value_partition: format!("{partition_prefix}-imm-freezer-val"),
-                        freezer_value_target_size: 64 * 1024 * 1024,
+                        freezer_value_target_size,
                         freezer_value_compression: Some(3),
                         ordinal_partition: format!("{partition_prefix}-imm-ordinal"),
                         items_per_section: archive_items_per_section,
@@ -775,9 +900,15 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
                 }
                 maybe_prev => {
                     let (header_hash, simplex_digest) = if wm.height == 0 {
-                        let sd = maybe_prev
-                            .filter(|p| p.height == 0)
-                            .map_or([0u8; 32], |p| *p.simplex_digest);
+                        let sd = head_meta
+                            .get(&meta_genesis_digest_key())
+                            .and_then(|raw| <[u8; 32]>::try_from(raw.as_slice()).ok())
+                            .or_else(|| {
+                                maybe_prev
+                                    .filter(|p| p.height == 0)
+                                    .map(|p| *p.simplex_digest)
+                            })
+                            .unwrap_or([0u8; 32]);
                         ([0u8; 32], sd)
                     } else {
                         let rec = archive
@@ -830,46 +961,127 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
             hasher,
             profile,
             commit_anchor,
+            poisoned: false,
             next_prep_token: 1,
             prepared_batches: BTreeMap::new(),
             speculative_batches: BTreeMap::new(),
         })
     }
 
-    fn db_ref(&self) -> &QtnStateDb<E, S> {
-        self.db.as_ref().expect("QtnStateDb active")
+    /// Returns `true` if a prior ownership-consuming storage I/O error left one or more pillar
+    /// handles unavailable. Callers must close and re-open [`QtnStorageEngine`] to recover.
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned
     }
 
-    fn block_mmb_ref(&self) -> &QtnMmb<E, S> {
-        self.block_mmb.as_ref().expect("BlockMmb active")
+    /// Authoritative committed block height (Window-A visibility wall for `BlockArchive` readers).
+    pub fn committed_height(&self) -> u64 {
+        self.commit_anchor.as_ref().map_or(0, |a| a.height)
     }
 
-    fn ct_mmb_ref(&self) -> &QtnMmb<E, S> {
-        self.ct_mmb.as_ref().expect("CtMmb active")
+    fn check_not_poisoned(&self) -> Result<(), String> {
+        if self.poisoned {
+            Err("STORAGE_ENGINE_POISONED: reopen QtnStorageEngine to recover after I/O failure"
+                .into())
+        } else {
+            Ok(())
+        }
     }
 
-    fn archive_ref(&self) -> &BlockArchiveBackend<E> {
-        self.archive.as_ref().expect("BlockArchive active")
+    fn try_db_ref(&self) -> Result<&QtnStateDb<E, S>, String> {
+        self.check_not_poisoned()?;
+        self.db
+            .as_ref()
+            .ok_or_else(|| "STORAGE_ENGINE_POISONED: QtnStateDb handle missing".into())
     }
 
-    fn head_meta_ref(&self) -> &Metadata<E, U64, Vec<u8>> {
-        self.head_meta.as_ref().expect("HeadMeta active")
+    fn try_block_mmb_ref(&self) -> Result<&QtnMmb<E, S>, String> {
+        self.check_not_poisoned()?;
+        self.block_mmb
+            .as_ref()
+            .ok_or_else(|| "STORAGE_ENGINE_POISONED: BlockMmb handle missing".into())
+    }
+
+    fn try_ct_mmb_ref(&self) -> Result<&QtnMmb<E, S>, String> {
+        self.check_not_poisoned()?;
+        self.ct_mmb
+            .as_ref()
+            .ok_or_else(|| "STORAGE_ENGINE_POISONED: CtMmb handle missing".into())
+    }
+
+    fn try_archive_ref(&self) -> Result<&BlockArchiveBackend<E>, String> {
+        self.check_not_poisoned()?;
+        self.archive
+            .as_ref()
+            .ok_or_else(|| "STORAGE_ENGINE_POISONED: BlockArchive handle missing".into())
+    }
+
+    fn try_head_meta_ref(&self) -> Result<&Metadata<E, U64, Vec<u8>>, String> {
+        self.check_not_poisoned()?;
+        self.head_meta
+            .as_ref()
+            .ok_or_else(|| "STORAGE_ENGINE_POISONED: HeadMeta handle missing".into())
+    }
+
+    fn take_db(&mut self) -> Result<QtnStateDb<E, S>, String> {
+        self.check_not_poisoned()?;
+        self.db
+            .take()
+            .ok_or_else(|| "STORAGE_ENGINE_POISONED: QtnStateDb handle missing".into())
+    }
+
+    fn take_block_mmb(&mut self) -> Result<QtnMmb<E, S>, String> {
+        self.check_not_poisoned()?;
+        self.block_mmb
+            .take()
+            .ok_or_else(|| "STORAGE_ENGINE_POISONED: BlockMmb handle missing".into())
+    }
+
+    fn take_ct_mmb(&mut self) -> Result<QtnMmb<E, S>, String> {
+        self.check_not_poisoned()?;
+        self.ct_mmb
+            .take()
+            .ok_or_else(|| "STORAGE_ENGINE_POISONED: CtMmb handle missing".into())
+    }
+
+    fn take_archive(&mut self) -> Result<BlockArchiveBackend<E>, String> {
+        self.check_not_poisoned()?;
+        self.archive
+            .take()
+            .ok_or_else(|| "STORAGE_ENGINE_POISONED: BlockArchive handle missing".into())
+    }
+
+    fn take_head_meta(&mut self) -> Result<Metadata<E, U64, Vec<u8>>, String> {
+        self.check_not_poisoned()?;
+        self.head_meta
+            .take()
+            .ok_or_else(|| "STORAGE_ENGINE_POISONED: HeadMeta handle missing".into())
+    }
+
+    /// Authoritative `QtnStateDb::root()` (`state_root`), returning `Err` if poisoned.
+    pub fn try_state_root(&self) -> Result<Sha256Digest, String> {
+        Ok(self.try_db_ref()?.root())
     }
 
     /// Authoritative `QtnStateDb::root()` (`state_root`).
     pub fn state_root(&self) -> Sha256Digest {
-        self.db_ref().root()
+        self.try_state_root()
+            .unwrap_or_else(|_| Sha256Digest::from([0u8; 32]))
     }
 
     /// Current `BlockMmb::root()` (`inactive_peaks = 0`).
     pub fn block_mmb_root(&self) -> Result<Sha256Digest, String> {
-        self.block_mmb_ref()
+        self.try_block_mmb_ref()?
             .root(&self.hasher, 0)
             .map_err(|e| format!("BlockMmb root failed: {e}"))
     }
 
+    pub fn try_block_mmb_leaves(&self) -> Result<u64, String> {
+        Ok(*self.try_block_mmb_ref()?.leaves())
+    }
+
     pub fn block_mmb_leaves(&self) -> u64 {
-        *self.block_mmb_ref().leaves()
+        self.try_block_mmb_leaves().unwrap_or(0)
     }
 
     /// Current `CtMmb::root()` (`inactive_peaks = 0`).
@@ -880,13 +1092,17 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
     /// `CtMmb::root()` with leading `inactive_peaks` folded into a single prefix accumulator
     /// (`RFC-002 §2.1 Pillar 1`, >100-day expired CT window folding).
     pub fn ct_mmb_root_with_inactive(&self, inactive_peaks: usize) -> Result<Sha256Digest, String> {
-        self.ct_mmb_ref()
+        self.try_ct_mmb_ref()?
             .root(&self.hasher, inactive_peaks)
             .map_err(|e| format!("CtMmb root(inactive={inactive_peaks}) failed: {e}"))
     }
 
+    pub fn try_ct_mmb_leaves(&self) -> Result<u64, String> {
+        Ok(*self.try_ct_mmb_ref()?.leaves())
+    }
+
     pub fn ct_mmb_leaves(&self) -> u64 {
-        *self.ct_mmb_ref().leaves()
+        self.try_ct_mmb_leaves().unwrap_or(0)
     }
 
     pub fn commit_anchor(&self) -> Option<&CommitAnchor> {
@@ -894,7 +1110,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
     }
 
     pub fn genesis_static_anchor(&self) -> Result<Option<GenesisStaticAnchor>, String> {
-        match self.head_meta_ref().get(&meta_genesis_key()) {
+        match self.try_head_meta_ref()?.get(&meta_genesis_key()) {
             Some(bytes) => cbor2::from_slice(bytes)
                 .map(Some)
                 .map_err(|e| format!("decode GenesisStaticAnchor: {e}")),
@@ -902,14 +1118,31 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
         }
     }
 
-    /// Seeds height-0 genesis state into `HeadMeta` (`GenesisStaticAnchor` + height-0 `CommitAnchor`),
-    /// `CtMmb` (if genesis carries pre-logged certificates), and `QtnStateDb` if the database has
-    /// not yet committed any anchor. Idempotent on already-initialized stores.
+    /// Flushes `QtnStateDb`'s recovery watermark and grafted bitmap pruning metadata to disk.
+    pub async fn sync(&mut self) -> Result<(), String> {
+        let db = self.take_db()?;
+        match db.sync().await {
+            Ok(db) => {
+                self.db = Some(db);
+                Ok(())
+            }
+            Err(e) => {
+                self.poisoned = true;
+                Err(format!("QtnStateDb sync failed: {e}"))
+            }
+        }
+    }
+
+    /// Seeds height-0 genesis state into `HeadMeta` (`GenesisStaticAnchor` + genesis Simplex
+    /// digest + height-0 `CommitAnchor`), `CtMmb` (if genesis carries pre-logged certificates),
+    /// and `QtnStateDb` if the database has not yet committed any anchor. Idempotent on
+    /// already-initialized stores.
     pub async fn seed_genesis_if_empty(
         &mut self,
         genesis_chain: &QuantumTrustChain,
         genesis_simplex_digest: [u8; 32],
     ) -> Result<CommitAnchor, String> {
+        self.check_not_poisoned()?;
         if let Some(existing) = &self.commit_anchor {
             return Ok(existing.clone());
         }
@@ -918,33 +1151,43 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
         let static_bytes = cbor2::to_canonical_vec(&static_anchor)
             .map_err(|e| format!("encode GenesisStaticAnchor: {e}"))?;
         {
-            let mut meta = self.head_meta.take().expect("HeadMeta active");
+            let mut meta = self.take_head_meta()?;
             meta.put(meta_genesis_key(), static_bytes);
-            meta = meta
-                .sync()
-                .await
-                .map_err(|e| format!("HeadMeta genesis sync failed: {e}"))?;
-            self.head_meta = Some(meta);
+            meta.put(meta_genesis_digest_key(), genesis_simplex_digest.to_vec());
+            match meta.sync().await {
+                Ok(meta) => self.head_meta = Some(meta),
+                Err(e) => {
+                    self.poisoned = true;
+                    return Err(format!("HeadMeta genesis sync failed: {e}"));
+                }
+            }
         }
 
         let full_delta = genesis_chain.export_full_state_delta();
         if !full_delta.appended_ct_records.is_empty() {
-            let mmb = self.ct_mmb.take().expect("CtMmb active");
+            let mmb = self.take_ct_mmb()?;
             let mut batch = mmb.new_batch();
             for rec in &full_delta.appended_ct_records {
                 batch = batch.add(&self.hasher, &rec.canonical_bytes());
             }
             let merkleized = batch.merkleize(mmb.mem(), &self.hasher);
-            let mmb = mmb
-                .apply_batch(&merkleized)
-                .map_err(|e| format!("CtMmb genesis apply_batch failed: {e}"))?
-                .sync()
-                .await
-                .map_err(|e| format!("CtMmb genesis sync failed: {e}"))?;
-            self.ct_mmb = Some(mmb);
+            let mmb = match mmb.apply_batch(&merkleized) {
+                Ok(m) => m,
+                Err(e) => {
+                    self.poisoned = true;
+                    return Err(format!("CtMmb genesis apply_batch failed: {e}"));
+                }
+            };
+            match mmb.sync().await {
+                Ok(m) => self.ct_mmb = Some(m),
+                Err(e) => {
+                    self.poisoned = true;
+                    return Err(format!("CtMmb genesis sync failed: {e}"));
+                }
+            }
         }
 
-        let ct_mmb_leaves = self.ct_mmb_leaves();
+        let ct_mmb_leaves = self.try_ct_mmb_leaves()?;
         let ct_mmb_root_arr: [u8; 32] = self.ct_mmb_root()?.into();
         let wal_meta = WalCommitMeta {
             height: genesis_chain.height,
@@ -954,24 +1197,35 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
         };
         let wal_meta_bytes = cbor2::to_canonical_vec(&wal_meta)
             .map_err(|e| format!("encode genesis WalCommitMeta: {e}"))?;
+        let kv_writes = full_delta.to_kv_writes()?;
 
-        let db = self.db.take().expect("QtnStateDb active");
+        let db = self.take_db()?;
         let mut batch = db.new_batch();
-        for (k, opt_v) in full_delta.to_kv_writes()? {
+        for (k, opt_v) in kv_writes {
             batch = batch.write(FixedBytes::new(k), opt_v);
         }
-        let merkleized = batch
-            .with_metadata(Some(wal_meta_bytes))
-            .merkleize(&db)
-            .await
-            .map_err(|e| format!("QtnStateDb genesis merkleize failed: {e}"))?;
-        let db = db
-            .apply_batch(merkleized)
-            .await
-            .map_err(|e| format!("QtnStateDb genesis apply_batch failed: {e}"))?
-            .commit()
-            .await
-            .map_err(|e| format!("QtnStateDb genesis commit failed: {e}"))?;
+        let merkleized = match batch.with_metadata(Some(wal_meta_bytes)).merkleize(&db).await {
+            Ok(b) => b,
+            Err(e) => {
+                self.db = Some(db);
+                return Err(format!("QtnStateDb genesis merkleize failed: {e}"));
+            }
+        };
+        let db = match db.apply_batch(merkleized).await {
+            Ok(d) => d,
+            Err(e) => {
+                self.poisoned = true;
+                return Err(format!("QtnStateDb genesis apply_batch failed: {e}"));
+            }
+        };
+        // Full `sync()` at genesis establishes both the recovery watermark and grafted metadata.
+        let db = match db.sync().await {
+            Ok(d) => d,
+            Err(e) => {
+                self.poisoned = true;
+                return Err(format!("QtnStateDb genesis sync failed: {e}"));
+            }
+        };
         let state_root_arr: [u8; 32] = db.root().into();
         self.db = Some(db);
 
@@ -989,13 +1243,15 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
         let anchor_bytes =
             cbor2::to_canonical_vec(&anchor).map_err(|e| format!("encode CommitAnchor: {e}"))?;
         {
-            let mut meta = self.head_meta.take().expect("HeadMeta active");
+            let mut meta = self.take_head_meta()?;
             meta.put(meta_commit_anchor_key(), anchor_bytes);
-            meta = meta
-                .sync()
-                .await
-                .map_err(|e| format!("HeadMeta anchor sync failed: {e}"))?;
-            self.head_meta = Some(meta);
+            match meta.sync().await {
+                Ok(meta) => self.head_meta = Some(meta),
+                Err(e) => {
+                    self.poisoned = true;
+                    return Err(format!("HeadMeta anchor sync failed: {e}"));
+                }
+            }
         }
         self.commit_anchor = Some(anchor.clone());
         Ok(anchor)
@@ -1007,10 +1263,11 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
         &self,
         chain: &mut QuantumTrustChain,
     ) -> Result<Option<CommitAnchor>, String> {
+        let db = self.try_db_ref()?;
         let Some(anchor) = self.commit_anchor.clone() else {
             return Ok(None);
         };
-        if anchor.height == 0 && self.db_ref().is_empty() {
+        if anchor.height == 0 && db.is_empty() {
             return Ok(None);
         }
         let static_anchor = self
@@ -1019,7 +1276,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
 
         let mut entries: Vec<([u8; 32], Vec<u8>)> = Vec::new();
         {
-            let stream = self.db_ref().stream_range(..);
+            let stream = db.stream_range(..);
             pin_mut!(stream);
             while let Some(item) = stream.next().await {
                 let (k, v) = item.map_err(|e| format!("QtnStateDb stream_range failed: {e}"))?;
@@ -1044,69 +1301,97 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
         height: u64,
         delta: &StateDelta,
     ) -> Result<(u64, ExternalBlockCommitments), String> {
-        let committed_height = self.commit_anchor.as_ref().map_or(0, |a| a.height);
+        self.check_not_poisoned()?;
+        let committed_height = self.committed_height();
         let committed_digest = self
             .commit_anchor
             .as_ref()
             .map_or([0u8; 32], |a| *a.simplex_digest);
 
-        let (mut qmdb_unmerkleized, mut ct_unmerkleized, parent_block_mmb_batch, block_mmb_root_arr) =
-            if height == committed_height + 1 && parent_simplex_digest == committed_digest {
-                let b_root: [u8; 32] = self.block_mmb_root()?.into();
-                let ct_base = merkle_batch::MerkleizedBatch::from_mem_with_strategy(
-                    self.ct_mmb_ref().mem(),
-                    self.ct_mmb_ref().strategy().clone(),
-                );
-                (self.db_ref().new_batch(), ct_base.new_batch(), None, b_root)
-            } else if let Some(parent) = self.speculative_batches.get(&parent_simplex_digest) {
-                if parent.height + 1 != height {
-                    return Err(format!(
-                        "speculative parent height mismatch: parent {} vs child {}",
-                        parent.height, height
-                    ));
-                }
-                let b_root: [u8; 32] = parent
-                    .post_block_mmb_batch
-                    .root(&self.hasher, 0)
-                    .map_err(|e| format!("speculative parent BlockMmb root failed: {e}"))?
-                    .into();
-                (
-                    parent.qmdb_batch.new_batch::<Sha256>(),
-                    parent.ct_mmb_batch.new_batch(),
-                    Some(Arc::clone(&parent.post_block_mmb_batch)),
-                    b_root,
-                )
-            } else if height == committed_height + 1 {
-                // Fallback when height == 1 on a store opened without an explicit genesis digest match.
-                let b_root: [u8; 32] = self.block_mmb_root()?.into();
-                let ct_base = merkle_batch::MerkleizedBatch::from_mem_with_strategy(
-                    self.ct_mmb_ref().mem(),
-                    self.ct_mmb_ref().strategy().clone(),
-                );
-                (self.db_ref().new_batch(), ct_base.new_batch(), None, b_root)
-            } else {
+        let (
+            mut qmdb_unmerkleized,
+            mut ct_unmerkleized,
+            parent_block_mmb_batch,
+            parent_block_mmb_leaves,
+            block_mmb_root_arr,
+        ) = if height == committed_height + 1 && parent_simplex_digest == committed_digest {
+            let b_root: [u8; 32] = self.block_mmb_root()?.into();
+            let b_leaves = self.try_block_mmb_leaves()?;
+            let ct_mmb = self.try_ct_mmb_ref()?;
+            let ct_base = merkle_batch::MerkleizedBatch::from_mem_with_strategy(
+                ct_mmb.mem(),
+                ct_mmb.strategy().clone(),
+            );
+            (
+                self.try_db_ref()?.new_batch(),
+                ct_base.new_batch(),
+                None,
+                b_leaves,
+                b_root,
+            )
+        } else if let Some(parent) = self.speculative_batches.get(&parent_simplex_digest) {
+            if parent.height + 1 != height {
                 return Err(format!(
-                    "missing speculative or committed parent {} for height #{} (committed #{})",
-                    hex::encode(parent_simplex_digest),
-                    height,
-                    committed_height
+                    "speculative parent height mismatch: parent {} vs child {}",
+                    parent.height, height
                 ));
-            };
+            }
+            let b_root: [u8; 32] = parent
+                .post_block_mmb_batch
+                .root(&self.hasher, 0)
+                .map_err(|e| format!("speculative parent BlockMmb root failed: {e}"))?
+                .into();
+            let b_leaves = *parent.post_block_mmb_batch.leaves();
+            (
+                parent.qmdb_batch.new_batch::<Sha256>(),
+                parent.ct_mmb_batch.new_batch(),
+                Some(Arc::clone(&parent.post_block_mmb_batch)),
+                b_leaves,
+                b_root,
+            )
+        } else if committed_height == 0 && height == 1 {
+            // Genesis-only fallback when height == 1 on an unseeded or freshly opened store.
+            let b_root: [u8; 32] = self.block_mmb_root()?.into();
+            let b_leaves = self.try_block_mmb_leaves()?;
+            let ct_mmb = self.try_ct_mmb_ref()?;
+            let ct_base = merkle_batch::MerkleizedBatch::from_mem_with_strategy(
+                ct_mmb.mem(),
+                ct_mmb.strategy().clone(),
+            );
+            (
+                self.try_db_ref()?.new_batch(),
+                ct_base.new_batch(),
+                None,
+                b_leaves,
+                b_root,
+            )
+        } else {
+            return Err(format!(
+                "missing speculative or committed parent {} for height #{} (committed #{})",
+                hex::encode(parent_simplex_digest),
+                height,
+                committed_height
+            ));
+        };
 
         let has_ct_appends = !delta.appended_ct_records.is_empty();
         for rec in &delta.appended_ct_records {
             ct_unmerkleized = ct_unmerkleized.add(&self.hasher, &rec.canonical_bytes());
         }
-        let ct_mmb_batch = ct_unmerkleized.merkleize(self.ct_mmb_ref().mem(), &self.hasher);
+        let ct_mmb_batch =
+            ct_unmerkleized.merkleize(self.try_ct_mmb_ref()?.mem(), &self.hasher);
         let ct_mmb_leaves = *ct_mmb_batch.leaves();
         let ct_mmb_root_arr: [u8; 32] = ct_mmb_batch
             .root(&self.hasher, 0)
             .map_err(|e| format!("speculative CtMmb root failed: {e}"))?
             .into();
 
+        let next_block_mmb_leaves = parent_block_mmb_leaves
+            .checked_add(1)
+            .ok_or_else(|| "BlockMmb leaf count overflow".to_string())?;
         let wal_meta = WalCommitMeta {
             height,
-            block_mmb_leaves: height,
+            block_mmb_leaves: next_block_mmb_leaves,
             ct_mmb_leaves,
             ct_mmb_root: ByteArray::new(ct_mmb_root_arr),
         };
@@ -1118,7 +1403,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
         }
         let qmdb_batch = qmdb_unmerkleized
             .with_metadata(Some(wal_meta_bytes))
-            .merkleize(self.db_ref())
+            .merkleize(self.try_db_ref()?)
             .await
             .map_err(|e| format!("speculative QtnStateDb merkleize failed: {e}"))?;
         let state_root_arr: [u8; 32] = qmdb_batch.root().into();
@@ -1152,6 +1437,12 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
         ))
     }
 
+    /// Discards an unsealed speculative batch created by [`Self::prepare_speculative_block`] when
+    /// block verification or proposal sealing fails, avoiding bounded-cache churn.
+    pub fn discard_prepared_batch(&mut self, prep_token: u64) -> bool {
+        self.prepared_batches.remove(&prep_token).is_some()
+    }
+
     /// Phase 2 of the speculative consensus pipeline (`RFC-002 §4.1`):
     /// binds the sealed `(simplex_digest, header_hash)` to `prep_token` so descendant proposals
     /// can chain onto it and `commit_block` can commit it directly without re-hashing.
@@ -1161,21 +1452,23 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
         simplex_digest: [u8; 32],
         header_hash: [u8; 32],
     ) -> Result<(), String> {
+        self.check_not_poisoned()?;
         let Some(prep) = self.prepared_batches.remove(&prep_token) else {
             return Err(format!("unknown speculative prep_token {prep_token}"));
         };
         let _ = prep.parent_simplex_digest;
+        let block_mmb = self.try_block_mmb_ref()?;
         let block_unmerkleized = match prep.parent_block_mmb_batch {
             Some(parent_b) => parent_b.new_batch(),
             None => merkle_batch::MerkleizedBatch::from_mem_with_strategy(
-                self.block_mmb_ref().mem(),
-                self.block_mmb_ref().strategy().clone(),
+                block_mmb.mem(),
+                block_mmb.strategy().clone(),
             )
             .new_batch(),
         };
         let post_block_mmb_batch = block_unmerkleized
             .add(&self.hasher, &header_hash)
-            .merkleize(self.block_mmb_ref().mem(), &self.hasher);
+            .merkleize(block_mmb.mem(), &self.hasher);
 
         self.speculative_batches.insert(
             simplex_digest,
@@ -1193,7 +1486,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
 
     /// Executes the 5-step atomic commit across `BlockMmb`, `CtMmb`, `BlockArchive`, `QtnStateDb`
     /// (the authoritative WAL Commit Point), and `HeadMeta`, plus periodic `sync_boundary` pruning
-    /// (`RFC-002 §5.2`).
+    /// and recovery-watermark `sync()` (`RFC-002 §5.2`).
     ///
     /// Reuses the cached speculative `MerkleizedBatch` when available (zero re-merkleization!).
     pub async fn commit_block(
@@ -1201,6 +1494,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
         finalized: FinalizedBlockArchive<'_>,
         delta: &StateDelta,
     ) -> Result<StorageCommitSummary, String> {
+        self.check_not_poisoned()?;
         let blk = finalized.ledger_block;
         let height = blk.height;
         let hdr = blk.header_hash();
@@ -1210,11 +1504,11 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
             if height <= anchor.height {
                 return Ok(StorageCommitSummary {
                     height: anchor.height,
-                    state_root: self.state_root(),
+                    state_root: self.try_state_root()?,
                     block_mmb_root: self.block_mmb_root()?,
-                    block_mmb_leaves: self.block_mmb_leaves(),
+                    block_mmb_leaves: self.try_block_mmb_leaves()?,
                     ct_mmb_root: self.ct_mmb_root()?,
-                    ct_mmb_leaves: self.ct_mmb_leaves(),
+                    ct_mmb_leaves: self.try_ct_mmb_leaves()?,
                 });
             }
             if height != anchor.height + 1 {
@@ -1229,93 +1523,157 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
             ));
         }
 
+        // Pre-validate `StoredBlockRecord` size AND verify any leftover uncommitted Window-A
+        // archive entry BEFORE mutating any pillar! Because Commonware's `Archive::put` is a
+        // silent no-op when `height` already exists, a conflicting Window-A entry MUST fail
+        // loudly here instead of silently persisting the wrong block.
+        let expected_block_leaf_idx = self.try_block_mmb_leaves()?;
+        let rec = StoredBlockRecord {
+            summary: blk.to_summary("simplex-finalized"),
+            simplex_finality_cert: ByteBuf::from(finalized.certificate.to_vec()),
+            block_mmb_leaf_index: expected_block_leaf_idx,
+            simplex_digest: ByteArray::new(finalized.simplex_digest),
+            simplex_block: ByteBuf::from(finalized.simplex_block.to_vec()),
+            certified_digest: ByteArray::new(finalized.certified_digest),
+        };
+        rec.validate_encoded_size()?;
+
+        let archive_already_present = match self
+            .try_archive_ref()?
+            .get_by_index(height)
+            .await
+            .map_err(|e| format!("BlockArchive Window-A pre-check #{height} failed: {e}"))?
+        {
+            Some(existing) => {
+                let hdr_hex = hex::encode(hdr);
+                if *existing.simplex_digest != finalized.simplex_digest
+                    || existing.summary.header_hash_hex != hdr_hex
+                    || existing.simplex_block.as_slice() != finalized.simplex_block
+                    || existing.block_mmb_leaf_index != expected_block_leaf_idx
+                {
+                    return Err(format!(
+                        "WINDOW_A_ARCHIVE_MISMATCH: BlockArchive already holds a different uncommitted record at height #{height} (existing digest={}, incoming digest={})",
+                        hex::encode(*existing.simplex_digest),
+                        hex::encode(finalized.simplex_digest),
+                    ));
+                }
+                true
+            }
+            None => false,
+        };
+
         let cached = self
             .speculative_batches
             .remove(&finalized.simplex_digest)
             .filter(|c| {
                 c.height == height
                     && c.header_hash == hdr
-                    && self.db_ref().validate_batch(&c.qmdb_batch).is_ok()
+                    && self
+                        .db
+                        .as_ref()
+                        .is_some_and(|db| db.validate_batch(&c.qmdb_batch).is_ok())
             });
 
         // =====================================================================
         // Step 1: Append finalized `header_hash` (`leaf_idx = H - 1`) to `BlockMmb` & sync.
         // =====================================================================
-        let block_leaf_idx = {
-            let mmb = self.block_mmb.take().expect("BlockMmb active");
-            let leaf_idx = *mmb.leaves();
+        {
+            let mmb = self.take_block_mmb()?;
             let mmb = if let Some(ref c) = cached {
-                mmb.apply_batch(&c.post_block_mmb_batch)
-                    .map_err(|e| format!("BlockMmb cached apply_batch failed: {e}"))?
+                match mmb.apply_batch(&c.post_block_mmb_batch) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        self.poisoned = true;
+                        return Err(format!("BlockMmb cached apply_batch failed: {e}"));
+                    }
+                }
             } else {
                 let batch = mmb
                     .new_batch()
                     .add(&self.hasher, &hdr)
                     .merkleize(mmb.mem(), &self.hasher);
-                mmb.apply_batch(&batch)
-                    .map_err(|e| format!("BlockMmb apply_batch failed: {e}"))?
+                match mmb.apply_batch(&batch) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        self.poisoned = true;
+                        return Err(format!("BlockMmb apply_batch failed: {e}"));
+                    }
+                }
             };
-            let mmb = mmb
-                .sync()
-                .await
-                .map_err(|e| format!("BlockMmb sync failed: {e}"))?;
-            self.block_mmb = Some(mmb);
-            leaf_idx
-        };
+            match mmb.sync().await {
+                Ok(m) => self.block_mmb = Some(m),
+                Err(e) => {
+                    self.poisoned = true;
+                    return Err(format!("BlockMmb sync failed: {e}"));
+                }
+            }
+        }
 
         // =====================================================================
         // Step 2: Append ordered `delta.appended_ct_records` to `CtMmb` & sync.
         // =====================================================================
         if !delta.appended_ct_records.is_empty() {
-            let mmb = self.ct_mmb.take().expect("CtMmb active");
+            let mmb = self.take_ct_mmb()?;
             let mmb = match cached.as_ref().filter(|c| c.has_ct_appends) {
-                Some(c) => mmb
-                    .apply_batch(&c.ct_mmb_batch)
-                    .map_err(|e| format!("CtMmb cached apply_batch failed: {e}"))?,
+                Some(c) => match mmb.apply_batch(&c.ct_mmb_batch) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        self.poisoned = true;
+                        return Err(format!("CtMmb cached apply_batch failed: {e}"));
+                    }
+                },
                 None => {
                     let mut batch = mmb.new_batch();
                     for rec in &delta.appended_ct_records {
                         batch = batch.add(&self.hasher, &rec.canonical_bytes());
                     }
                     let merkleized = batch.merkleize(mmb.mem(), &self.hasher);
-                    mmb.apply_batch(&merkleized)
-                        .map_err(|e| format!("CtMmb apply_batch failed: {e}"))?
+                    match mmb.apply_batch(&merkleized) {
+                        Ok(m) => m,
+                        Err(e) => {
+                            self.poisoned = true;
+                            return Err(format!("CtMmb apply_batch failed: {e}"));
+                        }
+                    }
                 }
             };
-            let mmb = mmb
-                .sync()
-                .await
-                .map_err(|e| format!("CtMmb sync failed: {e}"))?;
-            self.ct_mmb = Some(mmb);
+            match mmb.sync().await {
+                Ok(m) => self.ct_mmb = Some(m),
+                Err(e) => {
+                    self.poisoned = true;
+                    return Err(format!("CtMmb sync failed: {e}"));
+                }
+            }
         }
 
-        let block_mmb_leaves = self.block_mmb_leaves();
+        let block_mmb_leaves = self.try_block_mmb_leaves()?;
         let block_mmb_root = self.block_mmb_root()?;
-        let ct_mmb_leaves = self.ct_mmb_leaves();
+        let ct_mmb_leaves = self.try_ct_mmb_leaves()?;
         let ct_mmb_root = self.ct_mmb_root()?;
         let ct_mmb_root_arr: [u8; 32] = ct_mmb_root.into();
 
         // =====================================================================
         // Step 3: Write `StoredBlockRecord` to `BlockArchive` (dual-indexed by `H` & `simplex_digest`) & sync.
         // =====================================================================
-        let rec = StoredBlockRecord {
-            summary: blk.to_summary("simplex-finalized"),
-            simplex_finality_cert: ByteBuf::from(finalized.certificate.to_vec()),
-            block_mmb_leaf_index: block_leaf_idx,
-            simplex_digest: ByteArray::new(finalized.simplex_digest),
-            simplex_block: ByteBuf::from(finalized.simplex_block.to_vec()),
-            certified_digest: ByteArray::new(finalized.certified_digest),
-        };
-        {
-            let arch = self.archive.take().expect("BlockArchive active");
-            let arch = arch
+        if !archive_already_present {
+            let arch = self.take_archive()?;
+            let arch = match arch
                 .put(height, FixedBytes::new(finalized.simplex_digest), &rec)
                 .await
-                .map_err(|e| format!("BlockArchive put #{height} failed: {e}"))?
-                .sync()
-                .await
-                .map_err(|e| format!("BlockArchive sync #{height} failed: {e}"))?;
-            self.archive = Some(arch);
+            {
+                Ok(a) => a,
+                Err(e) => {
+                    self.poisoned = true;
+                    return Err(format!("BlockArchive put #{height} failed: {e}"));
+                }
+            };
+            match arch.sync().await {
+                Ok(a) => self.archive = Some(a),
+                Err(e) => {
+                    self.poisoned = true;
+                    return Err(format!("BlockArchive sync #{height} failed: {e}"));
+                }
+            }
         }
 
         // =====================================================================
@@ -1332,53 +1690,80 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
                 };
                 let wal_meta_bytes = cbor2::to_canonical_vec(&wal_meta)
                     .map_err(|e| format!("encode WalCommitMeta: {e}"))?;
-                let mut batch = self.db_ref().new_batch();
+                let mut batch = self.try_db_ref()?.new_batch();
                 for (k, opt_v) in delta.to_kv_writes()? {
                     batch = batch.write(FixedBytes::new(k), opt_v);
                 }
                 batch
                     .with_metadata(Some(wal_meta_bytes))
-                    .merkleize(self.db_ref())
+                    .merkleize(self.try_db_ref()?)
                     .await
                     .map_err(|e| format!("QtnStateDb merkleize failed: {e}"))?
             }
         };
 
-        let mut db = self.db.take().expect("QtnStateDb active");
-        db = db
-            .apply_batch(qmdb_batch)
-            .await
-            .map_err(|e| format!("QtnStateDb apply_batch #{height} failed: {e}"))?
-            .commit()
-            .await
-            .map_err(|e| format!("QtnStateDb commit #{height} failed: {e}"))?;
+        let db = self.take_db()?;
+        let db = match db.apply_batch(qmdb_batch).await {
+            Ok(d) => d,
+            Err(e) => {
+                self.poisoned = true;
+                return Err(format!("QtnStateDb apply_batch #{height} failed: {e}"));
+            }
+        };
+        let mut db = match db.commit().await {
+            Ok(d) => d,
+            Err(e) => {
+                self.poisoned = true;
+                return Err(format!("QtnStateDb commit #{height} failed: {e}"));
+            }
+        };
         let state_root = db.root();
         let state_root_arr: [u8; 32] = state_root.into();
 
         // =====================================================================
-        // Step 5: Mirror `CommitAnchor` into `HeadMeta` & run periodic `sync_boundary` pruning.
+        // Step 5: Periodic `sync_boundary` pruning + `db.sync()` recovery-watermark advancement,
+        //         then mirror `CommitAnchor` into `HeadMeta`.
         // =====================================================================
         let prune_interval = self.profile.prune_interval_blocks();
-        if height.is_multiple_of(prune_interval) {
+        let do_periodic_maintenance = height.is_multiple_of(prune_interval);
+        if do_periodic_maintenance {
             let boundary = db.sync_boundary();
             if *boundary > 0 {
-                db = db
-                    .prune(boundary)
-                    .await
-                    .map_err(|e| format!("QtnStateDb prune({boundary:?}) failed: {e}"))?;
+                db = match db.prune(boundary).await {
+                    Ok(d) => d,
+                    Err(e) => {
+                        self.poisoned = true;
+                        return Err(format!("QtnStateDb prune({boundary:?}) failed: {e}"));
+                    }
+                };
             }
-            if let ArchiveMode::ValidatorPrunable { retention_blocks } = self.profile.archive_mode() {
+            // Advance `variable::Journal` recovery watermark and persist grafted bitmap metadata
+            // so cold restarts never replay an unbounded commit tail.
+            db = match db.sync().await {
+                Ok(d) => d,
+                Err(e) => {
+                    self.poisoned = true;
+                    return Err(format!("QtnStateDb periodic sync #{height} failed: {e}"));
+                }
+            };
+        }
+        self.db = Some(db);
+
+        if do_periodic_maintenance {
+            if let ArchiveMode::ValidatorPrunable { retention_blocks } = self.profile.archive_mode()
+            {
                 if height > retention_blocks {
-                    let arch = self.archive.take().expect("BlockArchive active");
-                    let arch = arch
-                        .prune_if_supported(height - retention_blocks)
-                        .await
-                        .map_err(|e| format!("BlockArchive prune failed: {e}"))?;
-                    self.archive = Some(arch);
+                    let arch = self.take_archive()?;
+                    match arch.prune_if_supported(height - retention_blocks).await {
+                        Ok(a) => self.archive = Some(a),
+                        Err(e) => {
+                            self.poisoned = true;
+                            return Err(format!("BlockArchive prune failed: {e}"));
+                        }
+                    }
                 }
             }
         }
-        self.db = Some(db);
 
         // Evict stale speculative sibling batches at or below `height`.
         self.speculative_batches.retain(|_, b| b.height > height);
@@ -1398,13 +1783,15 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
         let anchor_bytes =
             cbor2::to_canonical_vec(&anchor).map_err(|e| format!("encode CommitAnchor: {e}"))?;
         {
-            let mut meta = self.head_meta.take().expect("HeadMeta active");
+            let mut meta = self.take_head_meta()?;
             meta.put(meta_commit_anchor_key(), anchor_bytes);
-            meta = meta
-                .sync()
-                .await
-                .map_err(|e| format!("HeadMeta sync #{height} failed: {e}"))?;
-            self.head_meta = Some(meta);
+            match meta.sync().await {
+                Ok(meta) => self.head_meta = Some(meta),
+                Err(e) => {
+                    self.poisoned = true;
+                    return Err(format!("HeadMeta sync #{height} failed: {e}"));
+                }
+            }
         }
         self.commit_anchor = Some(anchor);
 
@@ -1422,37 +1809,73 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
     // Single-Hop BlockArchive & Direct Typed QtnStateDb Queries + Proofs
     // =========================================================================
 
-    /// Single-hop historical block lookup by height (`Identifier::Index(height)`).
+    /// Single-hop historical block lookup by height (`Identifier::Index(height)`), gated behind
+    /// the `committed_height` Window-A visibility wall so uncommitted crash-remnant records are
+    /// never exposed to RPC or backfill peers.
     pub async fn get_block_record(&self, height: u64) -> Result<Option<StoredBlockRecord>, String> {
-        self.archive_ref()
+        let committed = self.committed_height();
+        if height == 0 || height > committed {
+            return Ok(None);
+        }
+        self.try_archive_ref()?
             .get_by_index(height)
             .await
             .map_err(|e| format!("BlockArchive get(#{height}) failed: {e}"))
     }
 
-    /// Single-hop historical block lookup by Simplex digest (`Identifier::Key(&FixedBytes<32>)`).
+    /// Single-hop historical block lookup by Simplex digest (`Identifier::Key(&FixedBytes<32>)`),
+    /// gated behind the `committed_height` Window-A visibility wall.
     pub async fn get_block_record_by_simplex_digest(
         &self,
         digest: &[u8; 32],
     ) -> Result<Option<StoredBlockRecord>, String> {
-        self.archive_ref()
+        let committed = self.committed_height();
+        if committed == 0 {
+            return Ok(None);
+        }
+        let rec = self
+            .try_archive_ref()?
             .get_by_key(&FixedBytes::new(*digest))
             .await
-            .map_err(|e| format!("BlockArchive get(key) failed: {e}"))
+            .map_err(|e| format!("BlockArchive get(key) failed: {e}"))?;
+        Ok(rec.filter(|r| r.summary.height > 0 && r.summary.height <= committed))
     }
 
-    /// Returns `(current_end, next_start)` gap around `from_height` for `CH_BACKFILL` sync.
+    /// Returns `(current_end, next_start)` gap around `from_height` clamped to `committed_height`
+    /// for `CH_BACKFILL` sync.
     pub fn next_archive_gap(&self, from_height: u64) -> (Option<u64>, Option<u64>) {
-        self.archive_ref().next_gap(from_height)
+        let committed = self.committed_height();
+        if committed == 0 || from_height > committed {
+            return (None, None);
+        }
+        let Ok(arch) = self.try_archive_ref() else {
+            return (None, None);
+        };
+        let (cur_end, next_start) = arch.next_gap(from_height);
+        (
+            cur_end.map(|e| e.min(committed)),
+            next_start.filter(|&s| s <= committed),
+        )
     }
 
-    /// Returns up to `max_items` missing block heights starting at `from_height`.
+    /// Returns up to `max_items` missing block heights starting at `from_height`, clamped to
+    /// `committed_height`.
     pub fn missing_archive_heights(&self, from_height: u64, max_items: usize) -> Vec<u64> {
-        self.archive_ref().missing_items(from_height, max_items)
+        let committed = self.committed_height();
+        if committed == 0 || from_height > committed || max_items == 0 {
+            return Vec::new();
+        }
+        let Ok(arch) = self.try_archive_ref() else {
+            return Vec::new();
+        };
+        arch.missing_items(from_height, max_items)
+            .into_iter()
+            .filter(|&h| h <= committed)
+            .collect()
     }
 
     pub async fn get_raw_state(&self, state_key: &[u8; 32]) -> Result<Option<Vec<u8>>, String> {
-        self.db_ref()
+        self.try_db_ref()?
             .get(&FixedBytes::new(*state_key))
             .await
             .map_err(|e| format!("QtnStateDb get failed: {e}"))
@@ -1533,16 +1956,15 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
         &self,
         state_key: &[u8; 32],
     ) -> Result<(Sha256Digest, QtnVerifiableStateProof), String> {
+        let db = self.try_db_ref()?;
         let key_fb = FixedBytes::new(*state_key);
-        let root = self.state_root();
-        if let Some(_existing) = self
-            .db_ref()
+        let root = db.root();
+        if let Some(_existing) = db
             .get(&key_fb)
             .await
             .map_err(|e| format!("QtnStateDb get before proof failed: {e}"))?
         {
-            let (proof, value) = self
-                .db_ref()
+            let (proof, value) = db
                 .key_value_proof(&key_fb)
                 .await
                 .map_err(|e| format!("QtnStateDb key_value_proof failed: {e}"))?;
@@ -1554,8 +1976,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
                 },
             ))
         } else {
-            let proof = self
-                .db_ref()
+            let proof = db
                 .exclusion_proof(&key_fb)
                 .await
                 .map_err(|e| format!("QtnStateDb exclusion_proof failed: {e}"))?;
@@ -1568,12 +1989,105 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
         }
     }
 
+    /// Generates an atomically anchored `QtnStateDb` proof paired with the exact committed
+    /// [`CommitAnchor`] and finalized [`StoredBlockRecord`] (carrying the 43-of-64 validator
+    /// `MlDsa65Certificate`) at `anchor.height`.
+    pub async fn prove_state_key_anchored(
+        &self,
+        state_key: &[u8; 32],
+    ) -> Result<AnchoredStateProof, String> {
+        self.check_not_poisoned()?;
+        let anchor = self
+            .commit_anchor
+            .clone()
+            .ok_or_else(|| "store has no committed anchor yet".to_string())?;
+        let (root, proof) = self.prove_state_key(state_key).await?;
+        if <[u8; 32]>::from(root) != *anchor.state_root {
+            return Err("state_root diverged from CommitAnchor".into());
+        }
+        let block_record = if anchor.height > 0 {
+            self.get_block_record(anchor.height).await?
+        } else {
+            None
+        };
+        Ok(AnchoredStateProof {
+            anchor,
+            block_record,
+            state_key: *state_key,
+            proof,
+        })
+    }
+
     /// Generates an `O(log N)` `BlockMmb` inclusion proof for finalized block leaf `leaf_idx` (`height - 1`).
     pub async fn prove_block_inclusion(&self, leaf_idx: u64) -> Result<QtnMmbProof, String> {
-        self.block_mmb_ref()
+        self.try_block_mmb_ref()?
             .proof(&self.hasher, MmbLocation::new(leaf_idx), 0)
             .await
             .map_err(|e| format!("BlockMmb proof({leaf_idx}) failed: {e}"))
+    }
+
+    /// Generates an atomically anchored `BlockMmb` inclusion proof paired with `anchor` and
+    /// `block_record`.
+    ///
+    /// For any historical leaf `leaf_idx < anchor.block_mmb_leaves - 1`, uses
+    /// `BlockMmb::historical_proof` against `anchor.block_mmb_leaves - 1` leaves so the proof
+    /// verifies directly against `block_record.summary.block_mmb_root_hex` (signed by the 43-of-64
+    /// validator quorum certificate). For the latest leaf (`leaf_idx == anchor.block_mmb_leaves - 1`),
+    /// proves against post-commit `anchor.block_mmb_root` (while `block_record` itself directly
+    /// attests `header_hash`).
+    pub async fn prove_block_inclusion_anchored(
+        &self,
+        leaf_idx: u64,
+    ) -> Result<AnchoredMmbProof, String> {
+        self.check_not_poisoned()?;
+        let anchor = self
+            .commit_anchor
+            .clone()
+            .ok_or_else(|| "store has no committed anchor yet".to_string())?;
+        let block_record = if anchor.height > 0 {
+            self.get_block_record(anchor.height).await?
+        } else {
+            None
+        };
+        let header_leaves = anchor.block_mmb_leaves.saturating_sub(1);
+        if header_leaves > 0 && leaf_idx < header_leaves {
+            if let Some(ref rec) = block_record {
+                let hdr_root_bytes: [u8; 32] = hex::decode(&rec.summary.block_mmb_root_hex)
+                    .map_err(|e| format!("decode archived block_mmb_root_hex: {e}"))?
+                    .try_into()
+                    .map_err(|_| "archived block_mmb_root_hex is not 32 bytes".to_string())?;
+                let proof = self
+                    .try_block_mmb_ref()?
+                    .historical_proof(
+                        &self.hasher,
+                        MmbLocation::new(header_leaves),
+                        MmbLocation::new(leaf_idx),
+                        0,
+                    )
+                    .await
+                    .map_err(|e| format!("BlockMmb historical_proof({leaf_idx}) failed: {e}"))?;
+                return Ok(AnchoredMmbProof {
+                    anchor,
+                    block_record,
+                    leaf_idx,
+                    inactive_peaks: 0,
+                    root: Sha256Digest::from(hdr_root_bytes),
+                    anchored_to_header_root: true,
+                    proof_bytes: proof.encode().to_vec(),
+                });
+            }
+        }
+        let proof = self.prove_block_inclusion(leaf_idx).await?;
+        let root = self.block_mmb_root()?;
+        Ok(AnchoredMmbProof {
+            anchor,
+            block_record,
+            leaf_idx,
+            inactive_peaks: 0,
+            root,
+            anchored_to_header_root: false,
+            proof_bytes: proof.encode().to_vec(),
+        })
     }
 
     /// Generates an `O(log N)` `CtMmb` inclusion proof for CT leaf `leaf_idx`.
@@ -1586,10 +2100,46 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
         leaf_idx: u64,
         inactive_peaks: usize,
     ) -> Result<QtnMmbProof, String> {
-        self.ct_mmb_ref()
+        self.try_ct_mmb_ref()?
             .proof(&self.hasher, MmbLocation::new(leaf_idx), inactive_peaks)
             .await
             .map_err(|e| format!("CtMmb proof({leaf_idx}, inactive={inactive_peaks}) failed: {e}"))
+    }
+
+    /// Generates an atomically anchored `CtMmb` inclusion proof paired with `anchor` and
+    /// `block_record`. When `inactive_peaks == 0`, `root` matches `block_record.summary.ct_mmb_root_hex`
+    /// verbatim.
+    pub async fn prove_ct_inclusion_anchored(
+        &self,
+        leaf_idx: u64,
+        inactive_peaks: usize,
+    ) -> Result<AnchoredMmbProof, String> {
+        self.check_not_poisoned()?;
+        let anchor = self
+            .commit_anchor
+            .clone()
+            .ok_or_else(|| "store has no committed anchor yet".to_string())?;
+        let proof = self
+            .prove_ct_inclusion_with_inactive(leaf_idx, inactive_peaks)
+            .await?;
+        let root = self.ct_mmb_root_with_inactive(inactive_peaks)?;
+        if inactive_peaks == 0 && <[u8; 32]>::from(root) != *anchor.ct_mmb_root {
+            return Err("ct_mmb_root diverged from CommitAnchor".into());
+        }
+        let block_record = if anchor.height > 0 {
+            self.get_block_record(anchor.height).await?
+        } else {
+            None
+        };
+        Ok(AnchoredMmbProof {
+            anchor,
+            block_record,
+            leaf_idx,
+            inactive_peaks,
+            root,
+            anchored_to_header_root: inactive_peaks == 0,
+            proof_bytes: proof.encode().to_vec(),
+        })
     }
 
     /// Verifies a `BlockMmb` or `CtMmb` inclusion proof (`Bagging::BackwardFold`) against `root`.
@@ -1626,41 +2176,56 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
         finalized: FinalizedBlockArchive<'_>,
         delta: &StateDelta,
     ) -> Result<(), String> {
+        self.check_not_poisoned()?;
         let blk = finalized.ledger_block;
         let height = blk.height;
         let hdr = blk.header_hash();
 
         let block_leaf_idx = {
-            let mmb = self.block_mmb.take().expect("BlockMmb active");
+            let mmb = self.take_block_mmb()?;
             let leaf_idx = *mmb.leaves();
             let batch = mmb
                 .new_batch()
                 .add(&self.hasher, &hdr)
                 .merkleize(mmb.mem(), &self.hasher);
-            let mmb = mmb
-                .apply_batch(&batch)
-                .map_err(|e| format!("Window A BlockMmb apply failed: {e}"))?
-                .sync()
-                .await
-                .map_err(|e| format!("Window A BlockMmb sync failed: {e}"))?;
-            self.block_mmb = Some(mmb);
+            let mmb = match mmb.apply_batch(&batch) {
+                Ok(m) => m,
+                Err(e) => {
+                    self.poisoned = true;
+                    return Err(format!("Window A BlockMmb apply failed: {e}"));
+                }
+            };
+            match mmb.sync().await {
+                Ok(m) => self.block_mmb = Some(m),
+                Err(e) => {
+                    self.poisoned = true;
+                    return Err(format!("Window A BlockMmb sync failed: {e}"));
+                }
+            }
             leaf_idx
         };
 
         if !delta.appended_ct_records.is_empty() {
-            let mmb = self.ct_mmb.take().expect("CtMmb active");
+            let mmb = self.take_ct_mmb()?;
             let mut batch = mmb.new_batch();
             for rec in &delta.appended_ct_records {
                 batch = batch.add(&self.hasher, &rec.canonical_bytes());
             }
             let merkleized = batch.merkleize(mmb.mem(), &self.hasher);
-            let mmb = mmb
-                .apply_batch(&merkleized)
-                .map_err(|e| format!("Window A CtMmb apply failed: {e}"))?
-                .sync()
-                .await
-                .map_err(|e| format!("Window A CtMmb sync failed: {e}"))?;
-            self.ct_mmb = Some(mmb);
+            let mmb = match mmb.apply_batch(&merkleized) {
+                Ok(m) => m,
+                Err(e) => {
+                    self.poisoned = true;
+                    return Err(format!("Window A CtMmb apply failed: {e}"));
+                }
+            };
+            match mmb.sync().await {
+                Ok(m) => self.ct_mmb = Some(m),
+                Err(e) => {
+                    self.poisoned = true;
+                    return Err(format!("Window A CtMmb sync failed: {e}"));
+                }
+            }
         }
 
         let rec = StoredBlockRecord {
@@ -1671,15 +2236,24 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
             simplex_block: ByteBuf::from(finalized.simplex_block.to_vec()),
             certified_digest: ByteArray::new(finalized.certified_digest),
         };
-        let arch = self.archive.take().expect("BlockArchive active");
-        let arch = arch
+        let arch = self.take_archive()?;
+        let arch = match arch
             .put(height, FixedBytes::new(finalized.simplex_digest), &rec)
             .await
-            .map_err(|e| format!("Window A BlockArchive put failed: {e}"))?
-            .sync()
-            .await
-            .map_err(|e| format!("Window A BlockArchive sync failed: {e}"))?;
-        self.archive = Some(arch);
+        {
+            Ok(a) => a,
+            Err(e) => {
+                self.poisoned = true;
+                return Err(format!("Window A BlockArchive put failed: {e}"));
+            }
+        };
+        match arch.sync().await {
+            Ok(a) => self.archive = Some(a),
+            Err(e) => {
+                self.poisoned = true;
+                return Err(format!("Window A BlockArchive sync failed: {e}"));
+            }
+        }
         Ok(())
     }
 
@@ -1692,45 +2266,60 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
         finalized: FinalizedBlockArchive<'_>,
         delta: &StateDelta,
     ) -> Result<Sha256Digest, String> {
+        self.check_not_poisoned()?;
         let blk = finalized.ledger_block;
         let height = blk.height;
         let hdr = blk.header_hash();
 
         let block_leaf_idx = {
-            let mmb = self.block_mmb.take().expect("BlockMmb active");
+            let mmb = self.take_block_mmb()?;
             let leaf_idx = *mmb.leaves();
             let batch = mmb
                 .new_batch()
                 .add(&self.hasher, &hdr)
                 .merkleize(mmb.mem(), &self.hasher);
-            let mmb = mmb
-                .apply_batch(&batch)
-                .map_err(|e| format!("Window B BlockMmb apply failed: {e}"))?
-                .sync()
-                .await
-                .map_err(|e| format!("Window B BlockMmb sync failed: {e}"))?;
-            self.block_mmb = Some(mmb);
+            let mmb = match mmb.apply_batch(&batch) {
+                Ok(m) => m,
+                Err(e) => {
+                    self.poisoned = true;
+                    return Err(format!("Window B BlockMmb apply failed: {e}"));
+                }
+            };
+            match mmb.sync().await {
+                Ok(m) => self.block_mmb = Some(m),
+                Err(e) => {
+                    self.poisoned = true;
+                    return Err(format!("Window B BlockMmb sync failed: {e}"));
+                }
+            }
             leaf_idx
         };
 
         if !delta.appended_ct_records.is_empty() {
-            let mmb = self.ct_mmb.take().expect("CtMmb active");
+            let mmb = self.take_ct_mmb()?;
             let mut batch = mmb.new_batch();
             for rec in &delta.appended_ct_records {
                 batch = batch.add(&self.hasher, &rec.canonical_bytes());
             }
             let merkleized = batch.merkleize(mmb.mem(), &self.hasher);
-            let mmb = mmb
-                .apply_batch(&merkleized)
-                .map_err(|e| format!("Window B CtMmb apply failed: {e}"))?
-                .sync()
-                .await
-                .map_err(|e| format!("Window B CtMmb sync failed: {e}"))?;
-            self.ct_mmb = Some(mmb);
+            let mmb = match mmb.apply_batch(&merkleized) {
+                Ok(m) => m,
+                Err(e) => {
+                    self.poisoned = true;
+                    return Err(format!("Window B CtMmb apply failed: {e}"));
+                }
+            };
+            match mmb.sync().await {
+                Ok(m) => self.ct_mmb = Some(m),
+                Err(e) => {
+                    self.poisoned = true;
+                    return Err(format!("Window B CtMmb sync failed: {e}"));
+                }
+            }
         }
 
-        let block_mmb_leaves = self.block_mmb_leaves();
-        let ct_mmb_leaves = self.ct_mmb_leaves();
+        let block_mmb_leaves = self.try_block_mmb_leaves()?;
+        let ct_mmb_leaves = self.try_ct_mmb_leaves()?;
         let ct_mmb_root_arr: [u8; 32] = self.ct_mmb_root()?.into();
 
         let rec = StoredBlockRecord {
@@ -1741,15 +2330,24 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
             simplex_block: ByteBuf::from(finalized.simplex_block.to_vec()),
             certified_digest: ByteArray::new(finalized.certified_digest),
         };
-        let arch = self.archive.take().expect("BlockArchive active");
-        let arch = arch
+        let arch = self.take_archive()?;
+        let arch = match arch
             .put(height, FixedBytes::new(finalized.simplex_digest), &rec)
             .await
-            .map_err(|e| format!("Window B BlockArchive put failed: {e}"))?
-            .sync()
-            .await
-            .map_err(|e| format!("Window B BlockArchive sync failed: {e}"))?;
-        self.archive = Some(arch);
+        {
+            Ok(a) => a,
+            Err(e) => {
+                self.poisoned = true;
+                return Err(format!("Window B BlockArchive put failed: {e}"));
+            }
+        };
+        match arch.sync().await {
+            Ok(a) => self.archive = Some(a),
+            Err(e) => {
+                self.poisoned = true;
+                return Err(format!("Window B BlockArchive sync failed: {e}"));
+            }
+        }
 
         let wal_meta = WalCommitMeta {
             height,
@@ -1759,23 +2357,30 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
         };
         let wal_meta_bytes =
             cbor2::to_canonical_vec(&wal_meta).map_err(|e| format!("encode WalCommitMeta: {e}"))?;
-        let mut batch = self.db_ref().new_batch();
+        let mut batch = self.try_db_ref()?.new_batch();
         for (k, opt_v) in delta.to_kv_writes()? {
             batch = batch.write(FixedBytes::new(k), opt_v);
         }
         let merkleized = batch
             .with_metadata(Some(wal_meta_bytes))
-            .merkleize(self.db_ref())
+            .merkleize(self.try_db_ref()?)
             .await
             .map_err(|e| format!("Window B QtnStateDb merkleize failed: {e}"))?;
-        let db = self.db.take().expect("QtnStateDb active");
-        let db = db
-            .apply_batch(merkleized)
-            .await
-            .map_err(|e| format!("Window B QtnStateDb apply failed: {e}"))?
-            .commit()
-            .await
-            .map_err(|e| format!("Window B QtnStateDb commit failed: {e}"))?;
+        let db = self.take_db()?;
+        let db = match db.apply_batch(merkleized).await {
+            Ok(d) => d,
+            Err(e) => {
+                self.poisoned = true;
+                return Err(format!("Window B QtnStateDb apply failed: {e}"));
+            }
+        };
+        let db = match db.commit().await {
+            Ok(d) => d,
+            Err(e) => {
+                self.poisoned = true;
+                return Err(format!("Window B QtnStateDb commit failed: {e}"));
+            }
+        };
         let root = db.root();
         self.db = Some(db);
         // Deliberately skip `head_meta.put` + `head_meta.sync()` to simulate Window B power cut!
@@ -2035,6 +2640,312 @@ mod tests {
             assert_eq!(restored_chain.height, chain.height);
             assert_eq!(restored_chain.accounts[&alice], chain.accounts[&alice]);
             assert_eq!(restored_chain.v8_state_root(), chain.v8_state_root());
+        });
+    }
+
+    #[test]
+    fn global_state_stays_constant_size_and_same_block_ct_issue_revoke_emits_two_leaves() {
+        let runner = deterministic::Runner::seeded(0x90DB_0003);
+        runner.start(|context| async move {
+            let mut chain = make_small_chain(77);
+            let (alice_pk, _) = ml_dsa_65::KG::keygen_from_seed(&[0xB1; 32]);
+            let alice_pk_bytes = alice_pk.into_bytes().to_vec();
+            let alice = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &alice_pk_bytes, 0);
+            let proposer = AccountId::GATEWAY_PROPOSER;
+            chain
+                .apply_system_op(SystemOp::RegisterAccount {
+                    account: alice,
+                    add_bond_uqtn: 1_000 * MICRO_QTN,
+                    add_liquid_uqtn: 500 * MICRO_QTN,
+                    credential: PasskeyCredential {
+                        cred_id: "alice-0".into(),
+                        alg: CosePasskeyAlg::MlDsa65PostQuantum,
+                        public_key_bytes: alice_pk_bytes.into(),
+                    },
+                    derivation_nonce: 0,
+                    pq_lock: true,
+                })
+                .unwrap();
+
+            let genesis_digest = [0x22u8; 32];
+            let mut store =
+                QtnStorageEngine::open_simulation(context.child("store_ct1"), "val-ct")
+                    .await
+                    .unwrap();
+            store
+                .seed_genesis_if_empty(&chain, genesis_digest)
+                .await
+                .unwrap();
+
+            // Block 1: Issue AND revoke the same certificate within a single block.
+            let serial = vec![0xDE, 0xAD, 0xBE, 0xEF];
+            let smt_key = cert_smt_key(&chain.ica_ski, &serial);
+            let issued = CtCertRecord {
+                serial_bytes: serial.clone().into(),
+                subject_dn: "CN=same-block.qtn.network".into(),
+                spki_sha256: ByteArray::new([0x44; 32]),
+                logged_at_height: 1,
+                updated_at_height: 1,
+                expires_at_height: 10_000,
+                status: CertLifecycleStatus::Active,
+            };
+            let revoked = CtCertRecord {
+                status: CertLifecycleStatus::Revoked { reason_code: 1 },
+                ..issued.clone()
+            };
+            let sys_ops = vec![
+                SystemOp::UpsertCertRecord {
+                    record_key: ByteArray::new(smt_key),
+                    record: issued.clone(),
+                    height: 1,
+                },
+                SystemOp::SetCertOwner {
+                    serial_be: serial.into(),
+                    owner: alice,
+                },
+                SystemOp::UpsertCertRecord {
+                    record_key: ByteArray::new(smt_key),
+                    record: revoked.clone(),
+                    height: 1,
+                },
+            ];
+            let prep = chain
+                .prepare_simplex_block(proposer, 1, 2_000, 1, [0x99; 32], sys_ops, vec![])
+                .unwrap();
+            assert_eq!(
+                prep.state_delta().appended_ct_records.len(),
+                2,
+                "same-block issue + revoke must emit BOTH ordered CtMmb leaves"
+            );
+            assert_eq!(prep.state_delta().appended_ct_records[0], issued);
+            assert_eq!(prep.state_delta().appended_ct_records[1], revoked);
+
+            let (tok1, c1) = store
+                .prepare_speculative_block(genesis_digest, 1, prep.state_delta())
+                .await
+                .unwrap();
+            let (blk1, delta1) = chain
+                .finalize_prepared_simplex_block(prep, Some(c1))
+                .unwrap();
+            let d1 = [0xC1; 32];
+            store
+                .register_speculative_block(tok1, d1, blk1.header_hash())
+                .unwrap();
+            let sum1 = store
+                .commit_block(
+                    FinalizedBlockArchive {
+                        ledger_block: &blk1,
+                        simplex_digest: d1,
+                        simplex_block: b"sb1",
+                        certificate: b"cert1",
+                        certified_digest: d1,
+                    },
+                    &delta1,
+                )
+                .await
+                .unwrap();
+            assert_eq!(sum1.ct_mmb_leaves, 2);
+
+            // Both CT leaves must verify against CtMmb::root(), while QtnStateDb active CERT is Revoked.
+            let p0 = store.prove_ct_inclusion(0).await.unwrap();
+            let p1 = store.prove_ct_inclusion(1).await.unwrap();
+            assert!(QtnStorageEngine::<deterministic::Context>::verify_mmb_inclusion(
+                &p0,
+                0,
+                &issued.canonical_bytes(),
+                &sum1.ct_mmb_root,
+            ));
+            assert!(QtnStorageEngine::<deterministic::Context>::verify_mmb_inclusion(
+                &p1,
+                1,
+                &revoked.canonical_bytes(),
+                &sum1.ct_mmb_root,
+            ));
+            let active_cert = store.get_cert_state(&smt_key).await.unwrap().unwrap();
+            assert_eq!(active_cert.record, revoked);
+
+            // GLOBAL state value must stay tiny & constant-size (< 512 B) even after staking rewards accrue.
+            let global_raw = store
+                .get_raw_state(&global_state_key())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                global_raw.len() < 512,
+                "GLOBAL value must remain O(1) constant size, got {} bytes",
+                global_raw.len()
+            );
+
+            // Cold restart must reproduce exact staking rewards + active revoked certificate!
+            let pending_before = chain
+                .staking_rewards
+                .pending
+                .get(&alice)
+                .cloned()
+                .unwrap_or_default();
+            assert!(pending_before.total().unwrap() > 0);
+            drop(store);
+            let reopened =
+                QtnStorageEngine::open_simulation(context.child("store_ct2"), "val-ct")
+                    .await
+                    .unwrap();
+            let mut restored = make_small_chain(77);
+            reopened.restore_chain_state(&mut restored).await.unwrap();
+            assert_eq!(
+                restored
+                    .staking_rewards
+                    .pending
+                    .get(&alice)
+                    .cloned()
+                    .unwrap_or_default(),
+                pending_before
+            );
+            assert_eq!(restored.v8_state_root(), chain.v8_state_root());
+        });
+    }
+
+    #[test]
+    fn window_a_visibility_wall_and_mismatch_rejection_plus_stored_record_v2_codec() {
+        let runner = deterministic::Runner::seeded(0x90DB_0004);
+        runner.start(|context| async move {
+            let mut chain = make_small_chain(88);
+            let proposer = AccountId::GATEWAY_PROPOSER;
+            let genesis_digest = [0x30u8; 32];
+            let mut store =
+                QtnStorageEngine::open_simulation(context.child("wa_run1"), "val-wa")
+                    .await
+                    .unwrap();
+            store
+                .seed_genesis_if_empty(&chain, genesis_digest)
+                .await
+                .unwrap();
+
+            // Commit Block #1 normally.
+            let prep1 = chain
+                .prepare_simplex_block(proposer, 1, 2_000, 1, [0x01; 32], vec![], vec![])
+                .unwrap();
+            let (tok1, c1) = store
+                .prepare_speculative_block(genesis_digest, 1, prep1.state_delta())
+                .await
+                .unwrap();
+            let (blk1, delta1) = chain
+                .finalize_prepared_simplex_block(prep1, Some(c1))
+                .unwrap();
+            let d1 = [0xD1; 32];
+            store
+                .register_speculative_block(tok1, d1, blk1.header_hash())
+                .unwrap();
+            store
+                .commit_block(
+                    FinalizedBlockArchive {
+                        ledger_block: &blk1,
+                        simplex_digest: d1,
+                        simplex_block: b"block-1",
+                        certificate: b"cert-1",
+                        certified_digest: d1,
+                    },
+                    &delta1,
+                )
+                .await
+                .unwrap();
+
+            // Test discard_prepared_batch on an abandoned speculative batch.
+            let (drop_tok, _) = store
+                .prepare_speculative_block(d1, 2, &delta1)
+                .await
+                .unwrap();
+            assert!(store.discard_prepared_batch(drop_tok));
+            assert!(!store.discard_prepared_batch(drop_tok));
+
+            // Simulate Window-A partial commit for Block #2 (synced to archive, NOT committed in QtnStateDb).
+            let prep2 = chain
+                .prepare_simplex_block(proposer, 2, 4_000, 2, [0x02; 32], vec![], vec![])
+                .unwrap();
+            let (blk2, delta2) = chain.finalize_prepared_simplex_block(prep2, None).unwrap();
+            let d2 = [0xD2; 32];
+            store
+                .simulate_window_a_partial_commit(
+                    FinalizedBlockArchive {
+                        ledger_block: &blk2,
+                        simplex_digest: d2,
+                        simplex_block: b"block-2",
+                        certificate: b"cert-2",
+                        certified_digest: d2,
+                    },
+                    &delta2,
+                )
+                .await
+                .unwrap();
+
+            // Visibility wall MUST hide uncommitted height #2!
+            assert_eq!(store.committed_height(), 1);
+            assert!(store.get_block_record(2).await.unwrap().is_none());
+            assert!(store
+                .get_block_record_by_simplex_digest(&d2)
+                .await
+                .unwrap()
+                .is_none());
+            assert_eq!(store.next_archive_gap(1), (Some(1), None));
+
+            // Reopen after crash: BlockMmb rolls back to 1, archive still holds uncommitted #2.
+            drop(store);
+            let mut reopened =
+                QtnStorageEngine::open_simulation(context.child("wa_run2"), "val-wa")
+                    .await
+                    .unwrap();
+            assert_eq!(reopened.committed_height(), 1);
+            assert!(reopened.get_block_record(2).await.unwrap().is_none());
+
+            // Attempting to commit a DIFFERENT block at height #2 must fail loudly WITHOUT poisoning!
+            let err = reopened
+                .commit_block(
+                    FinalizedBlockArchive {
+                        ledger_block: &blk2,
+                        simplex_digest: [0xEE; 32],
+                        simplex_block: b"conflicting-block-2",
+                        certificate: b"cert-conflict",
+                        certified_digest: [0xEE; 32],
+                    },
+                    &delta2,
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                err.contains("WINDOW_A_ARCHIVE_MISMATCH"),
+                "expected WINDOW_A_ARCHIVE_MISMATCH, got: {err}"
+            );
+            assert!(
+                !reopened.is_poisoned(),
+                "pre-check mismatch must not poison the storage engine"
+            );
+
+            // Committing the MATCHING block #2 succeeds cleanly and exposes height #2!
+            reopened
+                .commit_block(
+                    FinalizedBlockArchive {
+                        ledger_block: &blk2,
+                        simplex_digest: d2,
+                        simplex_block: b"block-2",
+                        certificate: b"cert-2",
+                        certified_digest: d2,
+                    },
+                    &delta2,
+                )
+                .await
+                .unwrap();
+            assert_eq!(reopened.committed_height(), 2);
+            let got2 = reopened.get_block_record(2).await.unwrap().unwrap();
+            assert_eq!(*got2.simplex_digest, d2);
+            assert_eq!(got2.simplex_block.as_slice(), b"block-2");
+
+            // StoredBlockRecord v2 codec roundtrip & oversize rejection.
+            let encoded = got2.encode();
+            let decoded = StoredBlockRecord::decode_cfg(encoded, &()).unwrap();
+            assert_eq!(decoded, got2);
+
+            let mut huge = got2.clone();
+            huge.simplex_block = ByteBuf::from(vec![0u8; MAX_STORED_BLOCK_RECORD_BYTES + 1]);
+            assert!(huge.validate_encoded_size().is_err());
         });
     }
 }

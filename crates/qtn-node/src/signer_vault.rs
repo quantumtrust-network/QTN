@@ -11,10 +11,10 @@
 //!   + `CRC32`), ensuring power-loss atomic epoch rotations (`rotate_epoch`) with strict `Drop`
 //!   zeroization of retired shares.
 //! - Replaces raw `std::fs::OpenOptions` text files with Commonware's fixed-size append-only WAL
-//!   [`fixed::Journal<E, ConsumedNonceFrame>`] (`29 B` logical frame + page/item `CRC32`),
-//!   requiring `append` + `sync` BEFORE releasing any partial signature or `PQ-vetKD` share and
-//!   integrating seamlessly with `commonware_runtime::deterministic` + `storage::faulty` torn-write
-//!   chaos tests (`RFC-002 §6 & §8.3`).
+//!   [`fixed::Journal<E, ConsumedNonceFrame>`] (`29 B` logical frame packed inside `PageCache`
+//!   pages with page-level `CRC32`), requiring `append` + `sync` BEFORE releasing any partial
+//!   signature or `PQ-vetKD` share and integrating seamlessly with `commonware_runtime::deterministic`
+//!   + `storage::faulty` torn-write chaos tests (`RFC-002 §6 & §8.3`).
 
 use bytes::BufMut;
 use cbor2::Cbor;
@@ -51,6 +51,10 @@ const VAULT_HEADER_LEN: usize = 8 + 2 + 16 + 12; // magic + version + salt + non
 pub const VAULT_KDF_ROUNDS: u32 = 100_000;
 const MAX_ENCRYPTED_VAULT_BYTES: usize = 4 * 1024 * 1024;
 const VAULT_BLOB_META_KEY_PREFIX: u8 = 0;
+
+/// Sentinel `sub_slot` written by [`IsolatedSignerVault::consume_bundle`] to tombstone an entire
+/// `bundle_id` (blocking every `sub_slot` of that bundle across restarts and epochs).
+pub const WHOLE_BUNDLE_SUB_SLOT: u32 = u32::MAX;
 
 /// Discriminator for [`ConsumedNonceFrame::kind`] (`RFC-002 §6`).
 #[repr(u8)]
@@ -102,7 +106,8 @@ pub const fn slot_from_u8(raw: u8) -> Result<ThresholdKeySlot, CodecError> {
 /// 29-byte fixed-length WAL tombstone frame persisted in Commonware `journal::contiguous::fixed::Journal`
 /// (`RFC-002 §6.2`).
 ///
-/// Layout (`29 Bytes` logical; `fixed::Journal` protects frames with page/item `CRC32`):
+/// Layout (`29 Bytes` logical; `fixed::Journal` packs frames into `PageCache` pages protected by
+/// page-level `CRC32`):
 /// - `kind: u8` (`1 = MlDsaBundleSlot`, `2 = VetKdSession`)
 /// - `key_slot: u8` (`0 = Root`, `1 = Ica`, `2 = VetKd`)
 /// - `epoch: u64` (big-endian)
@@ -447,20 +452,51 @@ pub type SignerVault<E> = IsolatedSignerVault<E>;
 
 /// Commonware-backed isolated L2 signer vault (`RFC-002 §6`):
 /// - Dual-blob ping-pong + `CRC32` [`Metadata`] for encrypted `QTNVLT01` key share storage;
-/// - Fixed-frame [`FixedJournal<E, ConsumedNonceFrame>`] (`29 B` + `CRC32`) for crash-safe
-///   Nonce and `PQ-vetKD` session tombstones.
+/// - Fixed-frame [`FixedJournal<E, ConsumedNonceFrame>`] (`29 B` logical frames inside `CRC32`-protected
+///   `PageCache` pages) for crash-safe Nonce and `PQ-vetKD` session tombstones.
 pub struct IsolatedSignerVault<E: StorageContext> {
     kdf_rounds: u32,
     pub data: SignerVaultData,
     vault_meta: Option<Metadata<E, U64, Vec<u8>>>,
     wal: Option<FixedJournal<E, ConsumedNonceFrame>>,
+    poisoned: bool,
     consumed_bundle_slots: BTreeSet<(ThresholdKeySlot, u64, u64, u32)>,
-    consumed_bundles: BTreeSet<u64>,
+    consumed_whole_bundles: BTreeSet<u64>,
+    consumed_any_slot_bundles: BTreeSet<u64>,
     consumed_vetkd_sessions: BTreeSet<u64>,
 }
 
 impl<E: StorageContext> IsolatedSignerVault<E> {
+    /// Returns `true` if a prior ownership-consuming WAL or Metadata I/O failure left the vault
+    /// handle unavailable. Callers must drop and re-open the vault to recover cleanly.
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned
+    }
+
+    fn check_not_poisoned(&self) -> Result<(), String> {
+        if self.poisoned {
+            Err("SIGNER_VAULT_POISONED: reopen IsolatedSignerVault after storage I/O failure".into())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn take_wal(&mut self) -> Result<FixedJournal<E, ConsumedNonceFrame>, String> {
+        self.check_not_poisoned()?;
+        self.wal
+            .take()
+            .ok_or_else(|| "SIGNER_VAULT_POISONED: signer WAL handle missing".into())
+    }
+
+    fn take_vault_meta(&mut self) -> Result<Metadata<E, U64, Vec<u8>>, String> {
+        self.check_not_poisoned()?;
+        self.vault_meta
+            .take()
+            .ok_or_else(|| "SIGNER_VAULT_POISONED: signer vault Metadata handle missing".into())
+    }
+
     /// Creates and durably persists a new encrypted vault and empty fixed-frame WAL in `context`.
+    /// Refuses to overwrite an already-initialized vault (`VAULT_ALREADY_EXISTS`).
     pub async fn create(
         context: E,
         partition_prefix: &str,
@@ -484,7 +520,6 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         passphrase: &[u8],
         kdf_rounds: u32,
     ) -> Result<Self, String> {
-        let enc = encrypt_vault_bytes(&data, passphrase, kdf_rounds)?;
         let mut vault_meta = Metadata::<E, U64, Vec<u8>>::init(
             context.child("vault_meta"),
             MetadataConfig {
@@ -494,6 +529,12 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         )
         .await
         .map_err(|e| format!("init signer vault Metadata failed: {e}"))?;
+        if vault_meta.get(&vault_blob_meta_key()).is_some() {
+            return Err(format!(
+                "VAULT_ALREADY_EXISTS: encrypted signer vault already initialized under '{partition_prefix}'; refusing overwrite"
+            ));
+        }
+        let enc = encrypt_vault_bytes(&data, passphrase, kdf_rounds)?;
         vault_meta.put(vault_blob_meta_key(), enc);
         vault_meta = vault_meta
             .sync()
@@ -515,8 +556,10 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             data,
             vault_meta: Some(vault_meta),
             wal: Some(wal),
+            poisoned: false,
             consumed_bundle_slots: BTreeSet::new(),
-            consumed_bundles: BTreeSet::new(),
+            consumed_whole_bundles: BTreeSet::new(),
+            consumed_any_slot_bundles: BTreeSet::new(),
             consumed_vetkd_sessions: BTreeSet::new(),
         };
         vault.replay_existing_wal().await?;
@@ -569,8 +612,10 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             data,
             vault_meta: Some(vault_meta),
             wal: Some(wal),
+            poisoned: false,
             consumed_bundle_slots: BTreeSet::new(),
-            consumed_bundles: BTreeSet::new(),
+            consumed_whole_bundles: BTreeSet::new(),
+            consumed_any_slot_bundles: BTreeSet::new(),
             consumed_vetkd_sessions: BTreeSet::new(),
         };
         vault.replay_existing_wal().await?;
@@ -578,8 +623,12 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
     }
 
     async fn replay_existing_wal(&mut self) -> Result<(), String> {
+        self.check_not_poisoned()?;
         let frames = {
-            let wal = self.wal.as_ref().expect("signer WAL active");
+            let wal = self
+                .wal
+                .as_ref()
+                .ok_or_else(|| "SIGNER_VAULT_POISONED: signer WAL handle missing".to_string())?;
             let bounds = wal.bounds();
             if bounds.start >= bounds.end {
                 return Ok(());
@@ -606,13 +655,17 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
     fn record_frame_in_memory(&mut self, frame: &ConsumedNonceFrame) {
         match frame.kind {
             NonceTombstoneKind::MlDsaBundleSlot => {
-                self.consumed_bundle_slots.insert((
-                    frame.key_slot,
-                    frame.epoch,
-                    frame.primary_id,
-                    frame.sub_slot,
-                ));
-                self.consumed_bundles.insert(frame.primary_id);
+                self.consumed_any_slot_bundles.insert(frame.primary_id);
+                if frame.sub_slot == WHOLE_BUNDLE_SUB_SLOT {
+                    self.consumed_whole_bundles.insert(frame.primary_id);
+                } else {
+                    self.consumed_bundle_slots.insert((
+                        frame.key_slot,
+                        frame.epoch,
+                        frame.primary_id,
+                        frame.sub_slot,
+                    ));
+                }
             }
             NonceTombstoneKind::VetKdSession => {
                 self.consumed_vetkd_sessions.insert(frame.primary_id);
@@ -621,15 +674,21 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
     }
 
     async fn append_and_sync_frame(&mut self, frame: ConsumedNonceFrame) -> Result<u64, String> {
-        let wal = self.wal.take().expect("signer WAL active");
-        let (wal, pos) = wal
-            .append(&frame)
-            .await
-            .map_err(|e| format!("append signer WAL frame failed: {e}"))?;
-        let wal = wal
-            .sync()
-            .await
-            .map_err(|e| format!("sync signer WAL frame failed: {e}"))?;
+        let wal = self.take_wal()?;
+        let (wal, pos) = match wal.append(&frame).await {
+            Ok(pair) => pair,
+            Err(e) => {
+                self.poisoned = true;
+                return Err(format!("append signer WAL frame failed: {e}"));
+            }
+        };
+        let wal = match wal.sync().await {
+            Ok(w) => w,
+            Err(e) => {
+                self.poisoned = true;
+                return Err(format!("sync signer WAL frame failed: {e}"));
+            }
+        };
         self.wal = Some(wal);
         self.record_frame_in_memory(&frame);
         Ok(pos)
@@ -642,25 +701,36 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         &mut self,
         frame: ConsumedNonceFrame,
     ) -> Result<u64, String> {
-        let wal = self.wal.take().expect("signer WAL active");
-        let (wal, pos) = wal
-            .append(&frame)
-            .await
-            .map_err(|e| format!("append unsynced WAL frame failed: {e}"))?;
+        let wal = self.take_wal()?;
+        let (wal, pos) = match wal.append(&frame).await {
+            Ok(pair) => pair,
+            Err(e) => {
+                self.poisoned = true;
+                return Err(format!("append unsynced WAL frame failed: {e}"));
+            }
+        };
         self.wal = Some(wal);
         Ok(pos)
     }
 
     /// Atomically tombstones `(key_slot, epoch, bundle_id, sub_slot)` in `fixed::Journal` (`append`
     /// + `sync`) BEFORE releasing any signature share (`RFC-002 §6.2`).
+    ///
+    /// Distinct `sub_slot`s of the same `bundle_id` may be consumed independently unless the whole
+    /// bundle was tombstoned via [`Self::consume_bundle`].
     pub async fn consume_bundle_slot(
         &mut self,
         bundle_id: u64,
         sub_slot: u32,
         reserved_tag: [u8; 7],
     ) -> Result<u64, String> {
+        self.check_not_poisoned()?;
         let key = (self.data.key_slot, self.data.epoch, bundle_id, sub_slot);
-        if self.consumed_bundle_slots.contains(&key) || self.consumed_bundles.contains(&bundle_id) {
+        if self.consumed_whole_bundles.contains(&bundle_id)
+            || (sub_slot == WHOLE_BUNDLE_SUB_SLOT
+                && self.consumed_any_slot_bundles.contains(&bundle_id))
+            || self.consumed_bundle_slots.contains(&key)
+        {
             return Err(format!(
                 "NONCE_REUSE_ABORT: bundle_id {bundle_id} (slot {sub_slot}) already tombstoned in WAL"
             ));
@@ -675,13 +745,16 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         self.append_and_sync_frame(frame).await
     }
 
-    /// Atomically tombstones `bundle_id` (`sub_slot = 0`) in `fixed::Journal` (`append` + `sync`).
+    /// Atomically tombstones the entire `bundle_id` (`sub_slot = WHOLE_BUNDLE_SUB_SLOT`) in
+    /// `fixed::Journal` (`append` + `sync`), blocking all slots of `bundle_id` permanently.
     pub async fn consume_bundle(&mut self, bundle_id: u64) -> Result<u64, String> {
-        self.consume_bundle_slot(bundle_id, 0, [0u8; 7]).await
+        self.consume_bundle_slot(bundle_id, WHOLE_BUNDLE_SUB_SLOT, [0u8; 7])
+            .await
     }
 
     /// Atomically tombstones a `PQ-vetKD` `session_id` in `fixed::Journal` (`append` + `sync`).
     pub async fn consume_vetkd_session(&mut self, session_id: u64) -> Result<u64, String> {
+        self.check_not_poisoned()?;
         if self.consumed_vetkd_sessions.contains(&session_id) {
             return Err(format!(
                 "VETKD_REPLAY_ABORT: session_id {session_id} already tombstoned in WAL"
@@ -697,16 +770,17 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
     }
 
     pub fn is_bundle_consumed(&self, bundle_id: u64) -> bool {
-        self.consumed_bundles.contains(&bundle_id)
+        self.consumed_any_slot_bundles.contains(&bundle_id)
     }
 
     pub fn is_bundle_slot_consumed(&self, bundle_id: u64, sub_slot: u32) -> bool {
-        self.consumed_bundle_slots.contains(&(
-            self.data.key_slot,
-            self.data.epoch,
-            bundle_id,
-            sub_slot,
-        ))
+        self.consumed_whole_bundles.contains(&bundle_id)
+            || self.consumed_bundle_slots.contains(&(
+                self.data.key_slot,
+                self.data.epoch,
+                bundle_id,
+                sub_slot,
+            ))
     }
 
     pub fn is_vetkd_session_consumed(&self, session_id: u64) -> bool {
@@ -714,7 +788,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
     }
 
     pub fn consumed_bundle_count(&self) -> usize {
-        self.consumed_bundles.len()
+        self.consumed_any_slot_bundles.len()
     }
 
     pub fn consumed_vetkd_count(&self) -> usize {
@@ -737,6 +811,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         new_pairwise_seeds: BTreeMap<NodeId, [u8; 32]>,
         passphrase: &[u8],
     ) -> Result<(), String> {
+        self.check_not_poisoned()?;
         if new_epoch <= self.data.epoch {
             return Err(format!(
                 "INVALID_EPOCH_ROTATION: new_epoch {} <= current {}",
@@ -754,13 +829,15 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             .collect();
 
         let enc = encrypt_vault_bytes(&next, passphrase, self.kdf_rounds)?;
-        let mut meta = self.vault_meta.take().expect("signer vault Metadata active");
+        let mut meta = self.take_vault_meta()?;
         meta.put(vault_blob_meta_key(), enc);
-        meta = meta
-            .sync()
-            .await
-            .map_err(|e| format!("sync rotated signer vault Metadata failed: {e}"))?;
-        self.vault_meta = Some(meta);
+        match meta.sync().await {
+            Ok(meta) => self.vault_meta = Some(meta),
+            Err(e) => {
+                self.poisoned = true;
+                return Err(format!("sync rotated signer vault Metadata failed: {e}"));
+            }
+        }
 
         // Replace and drop old `SignerVaultData`, invoking `Drop::drop` zeroization on old shares.
         let old = std::mem::replace(&mut self.data, next);
@@ -978,6 +1055,148 @@ mod tests {
             // Fresh bundle after recovery succeeds cleanly.
             vault.consume_bundle(1_000).await.unwrap();
             assert!(vault.is_bundle_consumed(1_000));
+        });
+    }
+
+    #[test]
+    fn signer_vault_refuses_overwrite_supports_independent_sub_slots_and_handles_write_faults_without_panic() {
+        // 1. Overwrite guard & independent sub_slot consumption across restart.
+        let runner = deterministic::Runner::seeded(0x5174_6E55);
+        runner.start(|context| async move {
+            let data = SignerVaultData::generate_fresh(
+                3,
+                ThresholdKeySlot::Ica,
+                1,
+                vec![7u64; 1280],
+                vec![3u64; 1536],
+                BTreeMap::new(),
+            );
+            let mut vault = IsolatedSignerVault::create_with_rounds(
+                context.child("v_create"),
+                "signer-slots",
+                data.clone(),
+                b"vault-pass",
+                50,
+            )
+            .await
+            .unwrap();
+
+            // Distinct sub-slots of bundle 42 must succeed independently!
+            vault.consume_bundle_slot(42, 0, *b"SLOT000").await.unwrap();
+            vault.consume_bundle_slot(42, 1, *b"SLOT001").await.unwrap();
+            assert!(vault.consume_bundle_slot(42, 0, *b"SLOT000").await.is_err());
+            assert!(vault.consume_bundle(42).await.is_err());
+            assert!(vault.is_bundle_slot_consumed(42, 0));
+            assert!(vault.is_bundle_slot_consumed(42, 1));
+            assert!(!vault.is_bundle_slot_consumed(42, 2));
+
+            // Whole-bundle consumption blocks EVERY slot of bundle 50.
+            vault.consume_bundle(50).await.unwrap();
+            assert!(vault.is_bundle_slot_consumed(50, 0));
+            assert!(vault.is_bundle_slot_consumed(50, 7));
+            assert!(vault.consume_bundle_slot(50, 7, [0u8; 7]).await.is_err());
+            drop(vault);
+
+            // Second `create_with_rounds` on the same partition must refuse overwrite!
+            let dup_err = IsolatedSignerVault::create_with_rounds(
+                context.child("v_overwrite"),
+                "signer-slots",
+                data,
+                b"other-pass",
+                50,
+            )
+            .await
+            .err()
+            .expect("second create must refuse overwrite");
+            assert!(
+                dup_err.contains("VAULT_ALREADY_EXISTS"),
+                "unexpected overwrite error: {dup_err}"
+            );
+
+            // Reopen preserves slot-level granularity!
+            let mut reopened = IsolatedSignerVault::open_with_rounds(
+                context.child("v_reopen"),
+                "signer-slots",
+                b"vault-pass",
+                50,
+            )
+            .await
+            .unwrap();
+            assert!(reopened.is_bundle_slot_consumed(42, 0));
+            assert!(reopened.is_bundle_slot_consumed(42, 1));
+            assert!(!reopened.is_bundle_slot_consumed(42, 2));
+            reopened
+                .consume_bundle_slot(42, 2, *b"SLOT002")
+                .await
+                .unwrap();
+            assert!(reopened.consume_bundle_slot(50, 3, [0u8; 7]).await.is_err());
+        });
+
+        // 2. Non-zero write failure_rate must poison cleanly (return Err) instead of panicking!
+        let cfg = deterministic::Config::default()
+            .with_seed(0x5174_6E77)
+            .with_storage_fault_config(FaultConfig::default());
+        let (_, ckpt) = deterministic::Runner::new(cfg).start_and_recover(|context| async move {
+            let data = SignerVaultData::generate_fresh(
+                4,
+                ThresholdKeySlot::Ica,
+                1,
+                vec![13u64; 1280],
+                vec![5u64; 1536],
+                BTreeMap::new(),
+            );
+            let mut vault = IsolatedSignerVault::create_with_rounds(
+                context.child("vf_init"),
+                "signer-io-err",
+                data,
+                b"pass",
+                50,
+            )
+            .await
+            .unwrap();
+            vault.consume_bundle(1).await.unwrap();
+
+            // Inject 100% write failures so the next WAL sync MUST fail cleanly without panicking.
+            *context.storage_fault_config().write() = FaultConfig::default().write(WriteConfig {
+                failure_rate: probability!(1.0),
+                retention_rate: probability!(0.0),
+                mode: PartialWriteMode::Subset,
+            });
+            let mut hit_err = false;
+            for b in 2..=10u64 {
+                if let Err(e) = vault.consume_bundle(b).await {
+                    hit_err = true;
+                    assert!(
+                        vault.is_poisoned(),
+                        "failed ownership-consuming WAL sync must mark vault poisoned (err={e})"
+                    );
+                    break;
+                }
+            }
+            assert!(hit_err, "100% write fault must surface Err from consume_bundle");
+            // Subsequent call on poisoned handle MUST return Err (zero `.expect()` panic!).
+            let follow_err = vault.consume_bundle(99).await.unwrap_err();
+            assert!(
+                follow_err.contains("SIGNER_VAULT_POISONED"),
+                "expected SIGNER_VAULT_POISONED, got: {follow_err}"
+            );
+        });
+
+        // Clear faults and reopen cleanly: durable bundle 1 survived!
+        deterministic::Runner::from(ckpt).start(|context| async move {
+            *context.storage_fault_config().write() = FaultConfig::default();
+            let mut recovered = IsolatedSignerVault::open_with_rounds(
+                context.child("vf_recover"),
+                "signer-io-err",
+                b"pass",
+                50,
+            )
+            .await
+            .unwrap();
+            assert!(!recovered.is_poisoned());
+            assert!(recovered.is_bundle_consumed(1));
+            recovered.consume_bundle(200).await.unwrap();
+            assert!(recovered.is_bundle_consumed(200));
         });
     }
 }

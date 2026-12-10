@@ -4,7 +4,7 @@
 //! `key = Sha256("QTN-STATE-V8|<NS>|" || canonical_id)`.
 //!
 //! In multi-host `qtn-node` deployments, `StateDelta::to_kv_writes()` feeds Commonware's grafted
-//! `QtnStateDb` (`qmdb::current::ordered::variable::partitioned::p256::Db<mmb::Family, ...>`) and
+//! `QtnStateDb` (`qmdb::current::ordered::variable::partitioned::p64k::Db<mmb::Family, ...>`) and
 //! `StateDelta::appended_ct_records` feeds `CtMmb` (`mmb::full::Mmb`). In single-host `qtn-core`
 //! mode, the identical `(Hash256, Vec<u8>)` active map powers deterministic V8 state commitments
 //! and inclusion/exclusion proofs without pulling `commonware-*` into `qtn-core` or `qtn-cli`.
@@ -17,7 +17,7 @@ use crate::chain_kernel::{
 use crate::committee::{CommitteeEpochState, L2SignerRegistration, ThresholdKeySlot};
 use crate::identity::IdentityRegistration;
 use crate::pq_vetkd::PqVetKdMasterPublicKey;
-use crate::rewards::StakingRewardLedger;
+use crate::rewards::StakingRewardBalance;
 use crate::smt_ct::{CtCertRecord, Hash256};
 use crate::stable_codec::{from_compact_slice, to_canonical_compact_vec};
 use crate::system_ops::SystemOp;
@@ -40,6 +40,10 @@ pub const NS_DACME: &str = "DACME";
 pub const NS_SIGNER: &str = "SIGNER";
 pub const NS_COMM: &str = "COMM";
 pub const NS_SLASH: &str = "SLASH";
+pub const NS_REWARD: &str = "REWARD";
+pub const NS_SYSCALL: &str = "SYSCALL";
+pub const NS_RECEIPT: &str = "RECEIPT";
+pub const NS_SYSOP: &str = "SYSOP";
 
 // Value-prefix discriminants so `QtnStateDb::stream_range(..)` can losslessly reconstruct
 // preimage-keyed records from hashed 32-byte keys and verify key preimage integrity on cold boot.
@@ -53,6 +57,10 @@ const TAG_DACME: u8 = 0x07;
 const TAG_SIGNER: u8 = 0x08;
 const TAG_COMM: u8 = 0x09;
 const TAG_SLASH: u8 = 0x0A;
+const TAG_REWARD: u8 = 0x0B;
+const TAG_SYSCALL: u8 = 0x0C;
+const TAG_RECEIPT: u8 = 0x0D;
+const TAG_SYSOP: u8 = 0x0E;
 
 /// Computes the canonical 32-byte `QtnStateDb` key `Sha256("QTN-STATE-V8|<ns>|" || canonical_id)`.
 pub fn state_db_key(ns: &str, canonical_id: &[u8]) -> Hash256 {
@@ -127,6 +135,26 @@ pub fn slash_state_key(
     state_db_key(NS_SLASH, &id)
 }
 
+#[inline]
+pub fn reward_state_key(account: &AccountId) -> Hash256 {
+    state_db_key(NS_REWARD, account.as_bytes())
+}
+
+#[inline]
+pub fn syscall_state_key(call_id: u64) -> Hash256 {
+    state_db_key(NS_SYSCALL, &call_id.to_be_bytes())
+}
+
+#[inline]
+pub fn receipt_state_key(call_id: u64) -> Hash256 {
+    state_db_key(NS_RECEIPT, &call_id.to_be_bytes())
+}
+
+#[inline]
+pub fn sysop_state_key(seq_idx: u64) -> Hash256 {
+    state_db_key(NS_SYSOP, &seq_idx.to_be_bytes())
+}
+
 fn slot_from_tag_byte(b: u8) -> Result<ThresholdKeySlot, String> {
     match b {
         1 => Ok(ThresholdKeySlot::Root),
@@ -165,6 +193,10 @@ pub struct GenesisStaticAnchor {
     pub ica_cert_der: ByteBuf,
     #[cbor(key = 13)]
     pub vetkd_mpk: PqVetKdMasterPublicKey,
+    /// SHA-256 digest of `ica_transcript.pk_bytes` so cold-boot restore detects key mismatches.
+    #[cbor(key = 14)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ica_transcript_pk_sha256: Option<ByteArray<32>>,
 }
 
 impl GenesisStaticAnchor {
@@ -195,7 +227,11 @@ pub struct PersistedCertState {
     pub revocation_date: Option<String>,
 }
 
-/// Global chain economics, supply, Gas controller, and syscall queue header stored at `GLOBAL | ""`.
+/// Strictly constant-size (`~200 B`) global chain economics header stored at `GLOBAL | ""`.
+///
+/// All variable-cardinality tables (`staking_rewards.pending`, `pending_syscalls`,
+/// `completed_receipts`, and `pending_system_ops`) live in dedicated per-item namespaces
+/// (`REWARD`, `SYSCALL`, `RECEIPT`, `SYSOP`) so `GLOBAL` can never approach `QTN_STATE_MAX_VALUE_BYTES`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GlobalEconomicsState {
     pub height: u64,
@@ -209,13 +245,11 @@ pub struct GlobalEconomicsState {
     pub cumulative_gas_refunded: u64,
     pub gas_rate: GasRateState,
     pub emission_ema: EmissionEmaState,
-    pub staking_rewards: StakingRewardLedger,
+    pub validator_reward_carry_uqtn: u64,
+    pub signer_reward_carry_uqtn: u64,
     pub next_call_id: u64,
     pub next_bundle_id: u64,
     pub clock_genesis_unix_ms: u64,
-    pub pending_syscalls: Vec<QueuedThresholdSyscall>,
-    pub pending_system_ops: Vec<SystemOp>,
-    pub completed_receipts: Vec<(u64, ThresholdSyscallReceipt)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
@@ -243,7 +277,7 @@ struct GlobalEconomicsStateWire {
     #[cbor(key = 11)]
     emission_ema_cbor: ByteBuf,
     #[cbor(key = 12)]
-    staking_rewards: StakingRewardLedger,
+    validator_reward_carry_uqtn: u64,
     #[cbor(key = 13)]
     next_call_id: u64,
     #[cbor(key = 14)]
@@ -251,26 +285,11 @@ struct GlobalEconomicsStateWire {
     #[cbor(key = 15)]
     clock_genesis_unix_ms: u64,
     #[cbor(key = 16)]
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pending_syscalls_cbor: Vec<ByteBuf>,
-    #[cbor(key = 17)]
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pending_system_ops: Vec<SystemOp>,
-    #[cbor(key = 18)]
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    completed_receipts_cbor: Vec<(u64, ByteBuf)>,
+    signer_reward_carry_uqtn: u64,
 }
 
 impl GlobalEconomicsState {
     pub fn to_canonical_bytes(&self) -> Result<Vec<u8>, String> {
-        let mut syscalls = Vec::with_capacity(self.pending_syscalls.len());
-        for s in &self.pending_syscalls {
-            syscalls.push(ByteBuf::from(to_canonical_compact_vec(s)?));
-        }
-        let mut receipts = Vec::with_capacity(self.completed_receipts.len());
-        for (id, r) in &self.completed_receipts {
-            receipts.push((*id, ByteBuf::from(to_canonical_compact_vec(r)?)));
-        }
         let wire = GlobalEconomicsStateWire {
             height: self.height,
             last_block_timestamp_ms: self.last_block_timestamp_ms,
@@ -283,13 +302,11 @@ impl GlobalEconomicsState {
             cumulative_gas_refunded: self.cumulative_gas_refunded,
             gas_rate_cbor: ByteBuf::from(to_canonical_compact_vec(&self.gas_rate)?),
             emission_ema_cbor: ByteBuf::from(to_canonical_compact_vec(&self.emission_ema)?),
-            staking_rewards: self.staking_rewards.clone(),
+            validator_reward_carry_uqtn: self.validator_reward_carry_uqtn,
             next_call_id: self.next_call_id,
             next_bundle_id: self.next_bundle_id,
             clock_genesis_unix_ms: self.clock_genesis_unix_ms,
-            pending_syscalls_cbor: syscalls,
-            pending_system_ops: self.pending_system_ops.clone(),
-            completed_receipts_cbor: receipts,
+            signer_reward_carry_uqtn: self.signer_reward_carry_uqtn,
         };
         cbor2::to_canonical_vec(&wire).map_err(|e| format!("encode GlobalEconomicsState: {e}"))
     }
@@ -297,14 +314,6 @@ impl GlobalEconomicsState {
     pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, String> {
         let wire: GlobalEconomicsStateWire =
             cbor2::from_slice(bytes).map_err(|e| format!("decode GlobalEconomicsState: {e}"))?;
-        let mut pending_syscalls = Vec::with_capacity(wire.pending_syscalls_cbor.len());
-        for raw in &wire.pending_syscalls_cbor {
-            pending_syscalls.push(from_compact_slice(raw)?);
-        }
-        let mut completed_receipts = Vec::with_capacity(wire.completed_receipts_cbor.len());
-        for (id, raw) in &wire.completed_receipts_cbor {
-            completed_receipts.push((*id, from_compact_slice(raw)?));
-        }
         Ok(Self {
             height: wire.height,
             last_block_timestamp_ms: wire.last_block_timestamp_ms,
@@ -317,13 +326,11 @@ impl GlobalEconomicsState {
             cumulative_gas_refunded: wire.cumulative_gas_refunded,
             gas_rate: from_compact_slice(&wire.gas_rate_cbor)?,
             emission_ema: from_compact_slice(&wire.emission_ema_cbor)?,
-            staking_rewards: wire.staking_rewards,
+            validator_reward_carry_uqtn: wire.validator_reward_carry_uqtn,
+            signer_reward_carry_uqtn: wire.signer_reward_carry_uqtn,
             next_call_id: wire.next_call_id,
             next_bundle_id: wire.next_bundle_id,
             clock_genesis_unix_ms: wire.clock_genesis_unix_ms,
-            pending_syscalls,
-            pending_system_ops: wire.pending_system_ops,
-            completed_receipts,
         })
     }
 }
@@ -480,6 +487,40 @@ pub fn encode_slash_value(
     out
 }
 
+pub fn encode_reward_value(account: &AccountId, bal: StakingRewardBalance) -> Vec<u8> {
+    let mut out = Vec::with_capacity(33);
+    out.push(TAG_REWARD);
+    out.extend_from_slice(account.as_bytes());
+    out.extend_from_slice(&bal.validator_uqtn.to_be_bytes());
+    out.extend_from_slice(&bal.signer_uqtn.to_be_bytes());
+    out
+}
+
+pub fn encode_syscall_value(call: &QueuedThresholdSyscall) -> Result<Vec<u8>, String> {
+    let body = to_canonical_compact_vec(call)?;
+    let mut out = Vec::with_capacity(1 + body.len());
+    out.push(TAG_SYSCALL);
+    out.extend_from_slice(&body);
+    Ok(out)
+}
+
+pub fn encode_receipt_value(receipt: &ThresholdSyscallReceipt) -> Result<Vec<u8>, String> {
+    let body = to_canonical_compact_vec(receipt)?;
+    let mut out = Vec::with_capacity(1 + body.len());
+    out.push(TAG_RECEIPT);
+    out.extend_from_slice(&body);
+    Ok(out)
+}
+
+pub fn encode_sysop_value(seq_idx: u64, op: &SystemOp) -> Result<Vec<u8>, String> {
+    let body = cbor2::to_canonical_vec(op).map_err(|e| format!("encode SYSOP record: {e}"))?;
+    let mut out = Vec::with_capacity(9 + body.len());
+    out.push(TAG_SYSOP);
+    out.extend_from_slice(&seq_idx.to_be_bytes());
+    out.extend_from_slice(&body);
+    Ok(out)
+}
+
 /// Decoded live entry from `QtnStateDb::stream_range(..)`.
 #[derive(Clone, Debug)]
 pub enum DecodedStateEntry {
@@ -513,6 +554,16 @@ pub enum DecodedStateEntry {
         bundle_id: u64,
         slot_idx: u32,
         culprit: AccountId,
+    },
+    StakingReward {
+        account: AccountId,
+        balance: StakingRewardBalance,
+    },
+    PendingSyscall(QueuedThresholdSyscall),
+    CompletedReceipt(ThresholdSyscallReceipt),
+    PendingSystemOp {
+        seq_idx: u64,
+        op: SystemOp,
     },
 }
 
@@ -649,6 +700,53 @@ pub fn decode_state_db_entry(
                 culprit,
             })
         }
+        TAG_REWARD => {
+            if body.len() != 32 {
+                return Err("corrupt QtnStateDb REWARD value length".into());
+            }
+            let account = AccountId::from_bytes(body[..16].try_into().unwrap());
+            let validator_uqtn = u64::from_be_bytes(body[16..24].try_into().unwrap());
+            let signer_uqtn = u64::from_be_bytes(body[24..32].try_into().unwrap());
+            if validator_uqtn == 0 && signer_uqtn == 0 {
+                return Err("corrupt QtnStateDb REWARD zero balance should have been deleted".into());
+            }
+            if &reward_state_key(&account) != expected_key {
+                return Err("corrupt QtnStateDb REWARD key mismatch".into());
+            }
+            Ok(DecodedStateEntry::StakingReward {
+                account,
+                balance: StakingRewardBalance {
+                    validator_uqtn,
+                    signer_uqtn,
+                },
+            })
+        }
+        TAG_SYSCALL => {
+            let call: QueuedThresholdSyscall = from_compact_slice(body)?;
+            if &syscall_state_key(call.call_id()) != expected_key {
+                return Err("corrupt QtnStateDb SYSCALL key mismatch".into());
+            }
+            Ok(DecodedStateEntry::PendingSyscall(call))
+        }
+        TAG_RECEIPT => {
+            let receipt: ThresholdSyscallReceipt = from_compact_slice(body)?;
+            if &receipt_state_key(receipt.call_id()) != expected_key {
+                return Err("corrupt QtnStateDb RECEIPT key mismatch".into());
+            }
+            Ok(DecodedStateEntry::CompletedReceipt(receipt))
+        }
+        TAG_SYSOP => {
+            if body.len() < 8 {
+                return Err("corrupt QtnStateDb SYSOP value length".into());
+            }
+            let seq_idx = u64::from_be_bytes(body[..8].try_into().unwrap());
+            if &sysop_state_key(seq_idx) != expected_key {
+                return Err("corrupt QtnStateDb SYSOP key mismatch".into());
+            }
+            let op: SystemOp =
+                cbor2::from_slice(&body[8..]).map_err(|e| format!("decode SYSOP record: {e}"))?;
+            Ok(DecodedStateEntry::PendingSystemOp { seq_idx, op })
+        }
         other => Err(format!("corrupt QtnStateDb entry: unknown tag 0x{other:02x}")),
     }
 }
@@ -678,9 +776,13 @@ pub struct StateDelta {
     pub cert_states: BTreeMap<Hash256, PersistedCertState>,
     pub identities: BTreeMap<String, Option<IdentityRegistration>>,
     pub dacme_attestations: BTreeMap<Hash256, Option<u64>>,
-    pub l2_signers: BTreeMap<AccountId, L2SignerRegistration>,
+    pub l2_signers: BTreeMap<AccountId, Option<L2SignerRegistration>>,
     pub committee_epochs: BTreeMap<ThresholdKeySlot, CommitteeEpochState>,
     pub new_fraud_slashes: BTreeSet<(ThresholdKeySlot, u64, u32, AccountId)>,
+    pub staking_rewards: BTreeMap<AccountId, Option<StakingRewardBalance>>,
+    pub pending_syscalls: BTreeMap<u64, Option<QueuedThresholdSyscall>>,
+    pub completed_receipts: BTreeMap<u64, Option<ThresholdSyscallReceipt>>,
+    pub pending_system_ops: BTreeMap<u64, Option<SystemOp>>,
     pub appended_ct_records: Vec<CtCertRecord>,
 }
 
@@ -728,8 +830,12 @@ impl StateDelta {
             let val = opt.map(|exp| encode_dacme_value(digest, exp));
             writes.insert(dacme_state_key(digest), val);
         }
-        for (id, reg) in &self.l2_signers {
-            writes.insert(signer_state_key(id), Some(encode_signer_value(reg)?));
+        for (id, opt) in &self.l2_signers {
+            let val = match opt {
+                Some(reg) => Some(encode_signer_value(reg)?),
+                None => None,
+            };
+            writes.insert(signer_state_key(id), val);
         }
         for (slot, state) in &self.committee_epochs {
             writes.insert(comm_state_key(*slot), Some(encode_comm_value(state)?));
@@ -740,6 +846,36 @@ impl StateDelta {
                 Some(encode_slash_value(slot, bundle_id, slot_idx, &culprit)),
             );
         }
+        for (acct, opt) in &self.staking_rewards {
+            let val = match opt {
+                Some(bal) if bal.validator_uqtn > 0 || bal.signer_uqtn > 0 => {
+                    Some(encode_reward_value(acct, *bal))
+                }
+                _ => None,
+            };
+            writes.insert(reward_state_key(acct), val);
+        }
+        for (&call_id, opt) in &self.pending_syscalls {
+            let val = match opt {
+                Some(call) => Some(encode_syscall_value(call)?),
+                None => None,
+            };
+            writes.insert(syscall_state_key(call_id), val);
+        }
+        for (&call_id, opt) in &self.completed_receipts {
+            let val = match opt {
+                Some(rec) => Some(encode_receipt_value(rec)?),
+                None => None,
+            };
+            writes.insert(receipt_state_key(call_id), val);
+        }
+        for (&seq_idx, opt) in &self.pending_system_ops {
+            let val = match opt {
+                Some(op) => Some(encode_sysop_value(seq_idx, op)?),
+                None => None,
+            };
+            writes.insert(sysop_state_key(seq_idx), val);
+        }
         Ok(writes.into_iter().collect())
     }
 }
@@ -749,8 +885,20 @@ impl StateDelta {
 // =============================================================================
 
 const STANDALONE_V8_EMPTY_ROOT_DOMAIN: &[u8] = b"QTN-STATE-ROOT-V8-EMPTY|";
+const STANDALONE_V8_ROOT_DOMAIN: &[u8] = b"QTN-STATE-ROOT-V8|";
 const STANDALONE_V8_LEAF_DOMAIN: &[u8] = b"QTN-STATE-LEAF-V8|";
 const STANDALONE_V8_NODE_DOMAIN: &[u8] = b"QTN-STATE-NODE-V8|";
+
+/// Binds `leaf_count` to the top Merkle root (`H("QTN-STATE-ROOT-V8|" || leaf_count || tree_root)`)
+/// so `V8LeafMerklePath::leaf_count` and `leaf_index` are strictly non-malleable (mirroring
+/// Commonware `bmt` root commitment).
+fn v8_final_root(leaf_count: u64, tree_root: &Hash256) -> Hash256 {
+    let mut h = Sha256::new();
+    h.update(STANDALONE_V8_ROOT_DOMAIN);
+    h.update(leaf_count.to_be_bytes());
+    h.update(tree_root);
+    h.finalize().into()
+}
 
 pub fn v8_kv_leaf_hash(key: &Hash256, value: &[u8]) -> Hash256 {
     let mut h = Sha256::new();
@@ -842,7 +990,8 @@ pub fn compute_standalone_v8_state_root(kv_map: &BTreeMap<Hash256, Vec<u8>>) -> 
         .iter()
         .map(|(k, v)| v8_kv_leaf_hash(k, v))
         .collect();
-    compute_levels(&leaves).pop().unwrap()[0]
+    let tree_root = compute_levels(&leaves).pop().unwrap()[0];
+    v8_final_root(kv_map.len() as u64, &tree_root)
 }
 
 fn build_leaf_path(
@@ -899,7 +1048,7 @@ pub fn verify_v8_leaf_path(path: &V8LeafMerklePath, expected_root: &Hash256) -> 
         idx /= 2;
         width = width.div_ceil(2);
     }
-    steps.next().is_none() && &cur == expected_root
+    steps.next().is_none() && &v8_final_root(path.leaf_count, &cur) == expected_root
 }
 
 /// Generates either an `Inclusion` or adjacent-key `Exclusion` proof for `queried_key` against `kv_map`.

@@ -8993,6 +8993,15 @@ mod tests {
         let anchor = chain.export_genesis_static_anchor();
         let kv_map = chain.build_standalone_v8_kv_map().unwrap();
         let (mut restored, _) = boot_test_sovereign_chain();
+        // A different genesis ICA transcript must be rejected on cold-boot restore!
+        let mismatch_err = restored
+            .restore_from_state_entries(&anchor, blk.header_hash(), kv_map.clone())
+            .unwrap_err();
+        assert!(
+            mismatch_err.contains("ICA transcript public key mismatch"),
+            "unexpected mismatch error: {mismatch_err}"
+        );
+        restored.ica_transcript = chain.ica_transcript.clone();
         restored
             .restore_from_state_entries(&anchor, blk.header_hash(), kv_map)
             .unwrap();

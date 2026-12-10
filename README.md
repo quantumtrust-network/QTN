@@ -71,7 +71,7 @@ python3 -B scripts/e2e_acme_client.py          # 16-stage live ACME v2 + cold-re
 qtn/
 ├── crates/
 │   ├── qtn-zk/         # Plonky3 STARKs (ReshareDeal/Acc, SignDispute, VetKdCiphertext, FinalityAggregate) & ML-KEM-768 delivery
-│   ├── qtn-core/       # Core PoS-BFT ledger, lattice threshold crypto, tight ZK PQ-vetKD & 39-route ACME/RPC node
+│   ├── qtn-core/       # Core PoS-BFT ledger, lattice threshold crypto, tight ZK PQ-vetKD & 40-route ACME/RPC node
 │   ├── qtn-mpc/        # Pure-Rust arXiv:2601.20917 Profile P2 MPC (dealerless DKG, Shamir+edaBits Nonce MPC, private rejection)
 │   ├── qtn-node/       # Commonware Simplex ML-DSA-65 BFT, PQ-hybrid P2P, 4-pillar QtnStorageEngine, 3 binaries & chaos sim
 │   └── qtn-cli/        # Zero-runtime-dependency CLI for keys, Gas, staking, ICCSA, vetKD & offline proofs
@@ -86,7 +86,7 @@ qtn/
 | Crate | Binaries | Role & Highlights | Details |
 | :--- | :--- | :--- | :--- |
 | **`qtn-zk`** | — | Plonky3 (`0.8.0`) Goldilocks + Poseidon2 STARK circuits (`ReshareDealAir`, `ReshareAccAir`, `SignDisputeAir`, tight `VetKdCiphertextAir`, 43-of-64 `FinalityAggregateAir`) and deterministic FIPS 203 `ML-KEM-768` delivery | [README](crates/qtn-zk/README.md) |
-| **`qtn-core`** | `qtn-core` | Sovereign E-RoT PoS-BFT ledger (`STORAGE_SCHEMA_VERSION = 11`, `V8` commitments & `StateDelta`), `AccountId`, Passkey `COSE_Sign1`, Pure-BME `Gas`, threshold `ML-DSA-65` CA, tight ZK-bound `PQ-vetKD`, Patricia SMT-CT/MTC & 39-route HTTP gateway | [README](crates/qtn-core/README.md) |
+| **`qtn-core`** | `qtn-core` | Sovereign E-RoT PoS-BFT ledger (`STORAGE_SCHEMA_VERSION = 11`, `V8` commitments & `StateDelta`), `AccountId`, Passkey `COSE_Sign1`, Pure-BME `Gas`, threshold `ML-DSA-65` CA, tight ZK-bound `PQ-vetKD`, Patricia SMT-CT/MTC & 40-route HTTP gateway | [README](crates/qtn-core/README.md) |
 | **`qtn-mpc`** | — | Pure-Rust `arXiv:2601.20917` Profile P2 zero-hardware-trust MPC: constant-time SWAR `GF(2^8)` Shamir + RS syndrome checks, dealerless `mod 9` DKG, `edaBit` offline Nonce MPC (`mod 2γ₁` + oblivious `HighBits`), and private MPC rejection evaluation (`opened_z_slots == 1`) | [README](crates/qtn-mpc/README.md) |
 | **`qtn-node`** | `qtn-validator`, `qtn-signer`, `qtn-gateway` | Multi-host Commonware `simplex` BFT (`ML-DSA-65`, `Rayon`), PQ-hybrid `X25519 + ML-KEM-768 + ML-DSA-65` P2P, four-pillar `QtnStorageEngine` (`QMDB Current` + `MMB` + `Archive`), 29B `fixed::Journal` signer WAL, zero-blind-signing local TBS & 64+13 + `storage::faulty` chaos simulator | [README](crates/qtn-node/README.md) |
 | **`qtn-cli`** | `qtn-cli` | Standalone zero-runtime-dependency CLI for `keygen`, parallel vanity `AccountId` mining, `COSE_Sign1` transactions, `PQ-ICCSA`, MTC, `PQ-vetKD` & offline light-client verification | [README](crates/qtn-cli/README.md) |
@@ -101,7 +101,7 @@ qtn/
 | **User & Developer Guide** | Running a node, ACME v2 setup, `qtn-cli`, `PQ-ICCSA` & `PQ-vetKD` | [English](docs/user-guide.md) · [简体中文](docs/user-guide.zh-CN.md) |
 | **Protocol Blueprint** | Deep-dive lattice parameters, V8 state commitments, Pure-BME math & trust model | [English](docs/blueprint.md) · [简体中文](docs/blueprint.zh-CN.md) |
 | **Multi-Node Architecture RFC (RFC-001)** | Byzantine-tolerant Commonware BFT, Plonky3 ZK-VSR resharing & Profile P2 MPC | [English](docs/multi-node-architecture-rfc.md) · [简体中文](docs/multi-node-architecture-rfc.zh-CN.md) |
-| **Storage Architecture RFC (RFC-002)** | Four-pillar `QMDB Current` (`p256` + `mmb::Family`), `BlockArchive`, `BackwardFold` `MMB`, speculative `MerkleizedBatch` & 29B `fixed::Journal` WAL | [English](docs/storage-architecture-rfc.md) · [简体中文](docs/storage-architecture-rfc.zh-CN.md) |
+| **Storage Architecture RFC (RFC-002)** | Four-pillar `QMDB Current` (`p64k` + `mmb::Family`), `BlockArchive`, `BackwardFold` `MMB`, speculative `MerkleizedBatch` & 29B `fixed::Journal` WAL | [English](docs/storage-architecture-rfc.md) · [简体中文](docs/storage-architecture-rfc.zh-CN.md) |
 | **Governance & Roles** | Mainnet stakeholders, rights/obligations, slashing & WebPKI legal bridge | [English](docs/governance-and-roles.md) · [简体中文](docs/governance-and-roles.zh-CN.md) |
 | **Unified `AccountId` Spec** | 16-byte / 22-char Base64URL bijection, PoP & 15× single-hash vanity mining | [English](docs/account-id-design.md) · [简体中文](docs/account-id-design.zh-CN.md) |
 | **API & Wire Reference** | All 39 HTTP routes, JWS / `COSE_Sign1` auth & RFC 8610 CBOR CDDL schemas | [English](docs/api-reference.md) |

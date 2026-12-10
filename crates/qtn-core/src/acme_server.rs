@@ -2062,6 +2062,32 @@ fn gateway_op_problem(e: &str) -> (u16, &'static str) {
     }
 }
 
+fn finalized_block_proof_header_json(blk: &crate::block::FinalizedPublicBlock) -> Value {
+    json!({
+        "chainId": blk.chain_id,
+        "height": blk.height,
+        "timestampUnixMs": blk.timestamp_unix_ms,
+        "prevBlockHashHex": hex::encode(blk.prev_block_hash),
+        "stateRootHex": hex::encode(blk.state_root),
+        "blockMmbRootHex": hex::encode(blk.block_mmb_root),
+        "ctMmbRootHex": hex::encode(blk.ct_mmb_root),
+        "txMerkleRootHex": hex::encode(blk.tx_merkle_root),
+        "pendingSyscallsRootHex": hex::encode(blk.pending_syscalls_root),
+        "receiptsRootHex": hex::encode(blk.receipts_root),
+        "totalSupplyUqtn": blk.total_supply_uqtn,
+        "cumulativeBurnedUqtn": blk.cumulative_burned_uqtn,
+        "totalGasSupply": blk.total_gas_supply,
+        "gasMintRateUqtn": blk.gas_mint_rate_uqtn,
+        "reserveRateUqtn": blk.reserve_rate_uqtn,
+        "gasRefunded": blk.gas_refunded,
+        "emissionSlots": blk.emission_slots,
+        "systemOpsRootHex": hex::encode(blk.system_ops_root),
+        "blockEntropyHex": hex::encode(blk.block_entropy),
+        "accountingRootHex": hex::encode(blk.accounting_root()),
+        "blockStateRootHex": hex::encode(blk.block_state_root),
+    })
+}
+
 /// JSON account-proof bundle for `GET /chain/account/{id}/proof` (verified by
 /// [`crate::light_client::verify_account_proof_json`]).
 pub(crate) fn account_proof_json(
@@ -2091,35 +2117,56 @@ pub(crate) fn account_proof_json(
         cbor2::to_canonical_vec(&blk.fast_plane_finality_sig).map_err(|e| (500, e.to_string()))?;
     let pk_cbor =
         cbor2::to_canonical_vec(&chain.fast_consensus.pk).map_err(|e| (500, e.to_string()))?;
+    let block_json = finalized_block_proof_header_json(blk);
     Ok(json!({
+        "proofFormat": "standalone-v8",
         "accountId": id,
         "stateKeyHex": hex::encode(acct_state_key(id)),
         "accountCborHex": hex::encode(account_cbor),
         "accountStateHashHex": hex::encode(state_hash),
         "stateProofCborHex": hex::encode(proof_cbor),
-        "block": {
-            "chainId": blk.chain_id,
-            "height": blk.height,
-            "timestampUnixMs": blk.timestamp_unix_ms,
-            "prevBlockHashHex": hex::encode(blk.prev_block_hash),
-            "stateRootHex": hex::encode(blk.state_root),
-            "blockMmbRootHex": hex::encode(blk.block_mmb_root),
-            "ctMmbRootHex": hex::encode(blk.ct_mmb_root),
-            "txMerkleRootHex": hex::encode(blk.tx_merkle_root),
-            "pendingSyscallsRootHex": hex::encode(blk.pending_syscalls_root),
-            "receiptsRootHex": hex::encode(blk.receipts_root),
-            "totalSupplyUqtn": blk.total_supply_uqtn,
-            "cumulativeBurnedUqtn": blk.cumulative_burned_uqtn,
-            "totalGasSupply": blk.total_gas_supply,
-            "gasMintRateUqtn": blk.gas_mint_rate_uqtn,
-            "reserveRateUqtn": blk.reserve_rate_uqtn,
-            "gasRefunded": blk.gas_refunded,
-            "emissionSlots": blk.emission_slots,
-            "systemOpsRootHex": hex::encode(blk.system_ops_root),
-            "blockEntropyHex": hex::encode(blk.block_entropy),
-            "accountingRootHex": hex::encode(blk.accounting_root()),
-            "blockStateRootHex": hex::encode(blk.block_state_root),
-        },
+        "block": block_json,
+        "finalitySignatureCborHex": hex::encode(sig_cbor),
+        "consensusPublicKeyCborHex": hex::encode(pk_cbor),
+        "consensusPkDigestHex": hex::encode(chain.fast_consensus.pk.digest()),
+    }))
+}
+
+/// JSON unified `V8` inclusion/exclusion proof bundle for `GET /chain/state/proof/{state_key_hex}`
+/// (verified by [`crate::light_client::verify_v8_state_proof_json`]).
+pub(crate) fn state_proof_json(
+    chain: &QuantumTrustChain,
+    state_key: &Hash256,
+) -> Result<Value, (u16, String)> {
+    let blk = chain
+        .finalized_chain
+        .last()
+        .ok_or((409, "no finalized block yet".to_string()))?;
+    if chain.v8_state_root() != blk.state_root {
+        return Err((
+            409,
+            "chain state changed after the latest block; retry after the next block".to_string(),
+        ));
+    }
+    let proof = chain
+        .v8_state_proof(state_key)
+        .map_err(|e| (500, e))?;
+    let kind = match &proof {
+        crate::state_delta::V8StateProof::Inclusion(_) => "inclusion",
+        crate::state_delta::V8StateProof::Exclusion { .. } => "exclusion",
+    };
+    let proof_cbor = cbor2::to_canonical_vec(&proof).map_err(|e| (500, e.to_string()))?;
+    let sig_cbor =
+        cbor2::to_canonical_vec(&blk.fast_plane_finality_sig).map_err(|e| (500, e.to_string()))?;
+    let pk_cbor =
+        cbor2::to_canonical_vec(&chain.fast_consensus.pk).map_err(|e| (500, e.to_string()))?;
+    let block_json = finalized_block_proof_header_json(blk);
+    Ok(json!({
+        "proofFormat": "standalone-v8",
+        "kind": kind,
+        "stateKeyHex": hex::encode(state_key),
+        "stateProofCborHex": hex::encode(proof_cbor),
+        "block": block_json,
         "finalitySignatureCborHex": hex::encode(sig_cbor),
         "consensusPublicKeyCborHex": hex::encode(pk_cbor),
         "consensusPkDigestHex": hex::encode(chain.fast_consensus.pk.digest()),
@@ -2815,7 +2862,37 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
         return;
     }
 
-    // Light-client proof: account -> V7 accounts Merkle root -> block state root -> finality sig.
+    // Light-client proof: unified V8 inclusion/exclusion proof for any 32-byte hashed state key.
+    if req.method == "GET" && req.path.starts_with("/chain/state/proof/") {
+        let key_hex = req.path.strip_prefix("/chain/state/proof/").unwrap_or("");
+        let (code, body) = match hex::decode(key_hex)
+            .ok()
+            .and_then(|b| <[u8; 32]>::try_from(b).ok())
+        {
+            None => (
+                400,
+                json!({ "error": "state_key must be 32 bytes (64 hex chars)" }),
+            ),
+            Some(state_key) => {
+                let st = shared_state.lock().unwrap();
+                match state_proof_json(&st.chain, &state_key) {
+                    Ok(v) => (200, v),
+                    Err((c, e)) => (c, json!({ "error": e })),
+                }
+            }
+        };
+        let reason = match code {
+            200 => "OK",
+            400 => "Bad Request",
+            409 => "Conflict",
+            _ => "Internal Server Error",
+        };
+        let bytes = serde_json::to_vec_pretty(&body).unwrap();
+        write_http_response(&mut stream, code, reason, "application/json", &[], &bytes);
+        return;
+    }
+
+    // Light-client proof: account -> V8 unified state root -> block state root -> finality sig.
     if req.method == "GET"
         && req.path.starts_with("/chain/account/")
         && req.path.ends_with("/proof")
