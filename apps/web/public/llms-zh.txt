@@ -23,7 +23,7 @@
 
 ## Devnet v0.5.0 工程边界声明
 
-- **当前已实现**：五个 Rust 二进制（`qtn-core`、`qtn-cli`、`qtn-validator`、`qtn-signer`、`qtn-gateway`）、39 个 HTTP 路由、可重放 V7 状态根（`STORAGE_SCHEMA_VERSION = 10`）、原子化 RFC 8949 CBOR 快照（`state.cbor`）、每副本 `fsync` WAL 墓碑、159 项工作区测试、基于 Commonware Simplex 的多机 BFT 与 `X25519 + ML-KEM-768 + ML-DSA-65` 混合后量子传输、Profile P2 无发牌方 DKG / Shamir + edaBits 离线 Nonce MPC / 私有拒绝判定（`opened_z_slots == 1`）、Plonky3 `ReshareDealAir` / `ReshareAccAir` / `SignDisputeAir` / 紧致 `VetKdCiphertextAir` / `FinalityAggregateAir`、`64 L1 + 13 L2` 拜占庭混沌仿真器、OpenSSL 4.1+ 独立校验器、含冷重启的 16 阶段实机 ACME E2E、`qtn-signer --mpc-self-test` 与 `verify_lattice_security.py`。
+- **当前已实现**：Rust 二进制程序（`qtn-core`、`qtn-cli`、`qtn-validator`、`qtn-signer`、`qtn-gateway`）、HTTP 网关（RFC 8555 ACME v2、PKI/CRL、链 RPC、`/metrics`）、可重放区块状态根、带版本号的原子化 RFC 8949 CBOR 快照（`state.cbor`）、每副本 `fsync` WAL 墓碑、完整工作区测试套件、基于 Commonware Simplex 的多机 BFT 与 `X25519 + ML-KEM-768 + ML-DSA-65` 混合后量子传输、Profile P2 无发牌方 DKG / Shamir + edaBits 离线 Nonce MPC / 私有拒绝判定（`opened_z_slots == 1`）、Plonky3 `ReshareDealAir` / `ReshareAccAir` / `SignDisputeAir` / 紧致 `VetKdCiphertextAir` / `FinalityAggregateAir`、`64 L1 + 13 L2` 拜占庭混沌仿真器、OpenSSL 4.1+ 独立校验器、含冷重启的实机 ACME E2E、`qtn-signer --mpc-self-test` 与 `verify_lattice_security.py`。
 - **主网前置门槛（尚未实现）**：多机栈与 Profile P2 MPC 的独立第三方密码学审计及形式化安全/活性证明、多 ASN 视角 MPIC 域名校验、认证 FIPS 140-3 Level 3 HSM、WebTrust/ETSI 审计及 CCADB / 浏览器根库收录认证。Commonware 多机栈与无发牌方 Profile P2 MPC 已具备测试网条件，但均尚未取得外部审计签署。请勿将 v0.5.0 用于生产环境或托管真实资产。
 
 ## 核心双语技术文档（`github.com/quantumtrust-network/qtn`）
@@ -33,4 +33,4 @@
 - `docs/governance-and-roles.zh-CN.md` — 生态参与主体、治理边界与权责规范（`v1.0` 中文版）
 - `docs/user-guide.zh-CN.md` — 用户与开发者完整指南（`v0.5.0` 中文版）
 - `docs/account-id-design.zh-CN.md` — 统一 16 字节 AccountId 设计规范（`v0.5.0` 中文版）
-- `docs/api-reference.md` — 39 路由 HTTP 与 CBOR/COSE API 参考（`v0.5.0`）
+- `docs/api-reference.md` — HTTP 与 CBOR/COSE API 参考（`v0.5.0`）

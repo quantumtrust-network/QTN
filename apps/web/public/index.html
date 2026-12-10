@@ -378,9 +378,9 @@
           <article class="bento-cell bento-wide">
             <div class="bento-pad">
               <div>
-                <h3 data-i18n="crypto.paramsTitle">Auditable parameters &amp; replayable V7 state</h3>
+                <h3 data-i18n="crypto.paramsTitle">Auditable parameters &amp; replayable state</h3>
                 <p data-i18n="crypto.paramsDesc">
-                  The chain ledger is the sole source of truth: every gateway mutation is recorded as a typed SystemOp inside a block, and deterministic replay reproduces every V7 state root. Bit-security figures are internal core-SVP estimates pending external audit.
+                  The chain ledger is the sole source of truth: every gateway mutation is recorded as a typed SystemOp inside a block, and deterministic replay reproduces every block state root. Bit-security figures are internal core-SVP estimates pending external audit.
                 </p>
               </div>
               <div class="param-grid">
@@ -548,7 +548,7 @@
         <div class="section-head">
           <h2 data-i18n="qs.title">Run a local post-quantum CA in four steps.</h2>
           <p data-i18n="qs.lead">
-            The single-host Devnet runs qtn-core (PoS-BFT ledger, threshold CA, and 39 HTTP routes, RFC 8555 ACME v2 included) plus qtn-cli (keys, COSE_Sign1 transactions, and light-client Merkle proofs across restarts). The workspace also builds the RFC-001 multi-host stack (qtn-validator, qtn-signer, qtn-gateway) and the qtn-mpc / qtn-zk libraries.
+            The single-host Devnet runs qtn-core (PoS-BFT ledger, threshold CA, and HTTP gateway with RFC 8555 ACME v2) plus qtn-cli (keys, COSE_Sign1 transactions, and light-client Merkle proofs across restarts). The workspace also builds the RFC-001 multi-host stack (qtn-validator, qtn-signer, qtn-gateway) and the qtn-mpc / qtn-zk libraries.
           </p>
         </div>
 
@@ -613,16 +613,16 @@ cargo build --release --workspace --bins</code></pre>
             <div role="tabpanel" aria-labelledby="tab-qs-proof" hidden="until-found">
               <div class="console-panel">
                 <div class="console-toolbar">
-                  <span>bash · light client + 16-stage E2E</span>
+                  <span>bash · light client + live ACME E2E</span>
                   <span class="copy-wrap">
                     <button type="button" class="copy-button" command="--copy" commandfor="code-proof" data-i18n="btn.copy">Copy</button>
                     <span class="copy-tip" role="status"></span>
                   </span>
                 </div>
-                <pre><code id="code-proof"># Verify leaf -> Merkle path -> V7 state root -> 43-of-64 finality sig
+                <pre><code id="code-proof"># Verify leaf -> Merkle path -> state root -> 43-of-64 finality sig
 ./target/release/qtn-cli verify account-proof --id &lt;22-char-account-id&gt;
 
-# Run 16-stage live ACME v2 + cold-restart + CLI suite (OpenSSL 4.1+)
+# Run live ACME v2 + cold-restart + CLI E2E suite (OpenSSL 4.1+)
 python3 -B scripts/e2e_acme_client.py</code></pre>
               </div>
             </div>
@@ -650,16 +650,16 @@ python3 -B scripts/e2e_acme_client.py</code></pre>
                 <span data-i18n="road.s1d">ML-DSA-65 and ES256 accounts, SSRF-guarded HTTP-01, DNS-01 wildcards, keyChange + pqLock, RFC 8659 CAA, dynamic RFC 9773 ARI, and Root-signed Issuing CA CRLs.</span>
               </div>
               <div class="honesty-item">
-                <strong data-i18n="road.s2t">Block-sealed ledger &amp; replayable V7 state</strong>
-                <span data-i18n="road.s2d">Every state mutation settles in a finalized block as a signed COSE_Sign1 transaction or typed SystemOp. replay_block reproduces every V7 state root, with light-client account proofs.</span>
+                <strong data-i18n="road.s2t">Block-sealed ledger &amp; replayable state</strong>
+                <span data-i18n="road.s2d">Every state mutation settles in a finalized block as a signed COSE_Sign1 transaction or typed SystemOp. replay_block reproduces every block state root, with light-client account proofs.</span>
               </div>
               <div class="honesty-item">
                 <strong data-i18n="road.s3t">Atomic CBOR persistence &amp; WAL tombstones</strong>
-                <span data-i18n="road.s3d">Integer-keyed canonical RFC 8949 CBOR snapshots (state.cbor, schema v10), 0600 devnet key files, and per-replica fsynced WAL signing tombstones.</span>
+                <span data-i18n="road.s3d">Integer-keyed canonical RFC 8949 CBOR snapshots (state.cbor), 0600 devnet key files, and per-replica fsynced WAL signing tombstones.</span>
               </div>
               <div class="honesty-item">
-                <strong data-i18n="road.s4t">Independent OpenSSL 4.1+ &amp; 16-stage E2E suite</strong>
-                <span data-i18n="road.s4d">159 release workspace tests, an external OpenSSL 4.1+ X.509v3/CRL verifier, and a 16-stage live ACME v2 + cold-restart + CLI verification suite.</span>
+                <strong data-i18n="road.s4t">Independent OpenSSL 4.1+ &amp; live E2E suite</strong>
+                <span data-i18n="road.s4d">Full release workspace test suite, an external OpenSSL 4.1+ X.509v3/CRL verifier, and a live ACME v2 + cold-restart + CLI E2E verification suite.</span>
               </div>
               <div class="honesty-item">
                 <strong data-i18n="road.s5t">RFC-001 multi-host BFT stack &amp; Profile P2 MPC</strong>
@@ -717,7 +717,7 @@ python3 -B scripts/e2e_acme_client.py</code></pre>
         <li><a href="https://github.com/quantumtrust-network/qtn/blob/main/docs/blueprint.md" target="_blank" rel="noopener noreferrer" data-i18n="foot.blueprint">Blueprint</a></li>
         <li><a href="https://github.com/quantumtrust-network/qtn/blob/main/docs/governance-and-roles.md" target="_blank" rel="noopener noreferrer" data-i18n="foot.gov">Governance</a></li>
         <li><a href="https://github.com/quantumtrust-network/qtn/blob/main/docs/user-guide.md" target="_blank" rel="noopener noreferrer" data-i18n="foot.guide">User Guide</a></li>
-        <li><a href="https://github.com/quantumtrust-network/qtn/blob/main/docs/api-reference.md" target="_blank" rel="noopener noreferrer" data-i18n="foot.api">API Reference (39)</a></li>
+        <li><a href="https://github.com/quantumtrust-network/qtn/blob/main/docs/api-reference.md" target="_blank" rel="noopener noreferrer" data-i18n="foot.api">API Reference</a></li>
         <li><a href="https://github.com/quantumtrust-network/qtn/blob/main/docs/account-id-design.md" target="_blank" rel="noopener noreferrer" data-i18n="foot.acct">AccountId Spec</a></li>
         <li><a href="https://github.com/quantumtrust-network/qtn/tree/main/brand" target="_blank" rel="noopener noreferrer" data-i18n="foot.brand">Brand Kit</a></li>
       </ul>

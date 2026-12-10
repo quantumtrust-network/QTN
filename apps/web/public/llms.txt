@@ -23,7 +23,7 @@
 
 ## Devnet v0.5.0 Honesty Boundaries
 
-- **Shipped Today**: Five Rust binaries (`qtn-core`, `qtn-cli`, `qtn-validator`, `qtn-signer`, `qtn-gateway`), 39 HTTP routes (RFC 8555 ACME v2, PKI/CRLs, Chain RPC, `/metrics`), replayable V7 state root (`STORAGE_SCHEMA_VERSION = 10`), atomic RFC 8949 CBOR snapshots (`state.cbor`), per-replica `fsync` WAL tombstones, 159 workspace tests, Commonware Simplex multi-host BFT with PQ-hybrid `X25519 + ML-KEM-768 + ML-DSA-65` transport, Profile P2 dealerless DKG / Shamir + edaBits offline Nonce MPC / private rejection (`opened_z_slots == 1`), Plonky3 `ReshareDealAir` / `ReshareAccAir` / `SignDisputeAir` / tight `VetKdCiphertextAir` / `FinalityAggregateAir`, the `64 L1 + 13 L2` Byzantine chaos simulator, OpenSSL 4.1+ verifier, 16-stage live ACME E2E suite with cold restart, `qtn-signer --mpc-self-test`, and `verify_lattice_security.py`.
+- **Shipped Today**: Rust binaries (`qtn-core`, `qtn-cli`, `qtn-validator`, `qtn-signer`, `qtn-gateway`), HTTP gateway (RFC 8555 ACME v2, PKI/CRLs, Chain RPC, `/metrics`), replayable block state roots, versioned atomic RFC 8949 CBOR snapshots (`state.cbor`), per-replica `fsync` WAL tombstones, release workspace test suite, Commonware Simplex multi-host BFT with PQ-hybrid `X25519 + ML-KEM-768 + ML-DSA-65` transport, Profile P2 dealerless DKG / Shamir + edaBits offline Nonce MPC / private rejection (`opened_z_slots == 1`), Plonky3 `ReshareDealAir` / `ReshareAccAir` / `SignDisputeAir` / tight `VetKdCiphertextAir` / `FinalityAggregateAir`, the `64 L1 + 13 L2` Byzantine chaos simulator, OpenSSL 4.1+ verifier, live ACME E2E suite with cold restart, `qtn-signer --mpc-self-test`, and `verify_lattice_security.py`.
 - **Mainnet Gates (Not Yet Implemented)**: Independent third-party cryptographic audit and formal safety/liveness proofs for the multi-host stack and Profile P2 MPC, multi-ASN MPIC domain validation, certified FIPS 140-3 Level 3 HSMs, WebTrust/ETSI audits, and CCADB / browser root-store inclusion certification. The Commonware multi-host stack and dealerless Profile P2 MPC are testnet-ready, but neither carries an external audit sign-off yet. Do NOT use v0.5.0 in production or to custody real assets.
 
 ## Primary Repository Specifications (`github.com/quantumtrust-network/qtn`)
@@ -33,4 +33,4 @@
 - `docs/governance-and-roles.md` — Ecosystem Stakeholders, Governance & Rights-Obligations Spec (`v1.0`)
 - `docs/user-guide.md` — Complete User & Developer Guide (`v0.5.0`)
 - `docs/account-id-design.md` — Unified 16-Byte AccountId Specification (`v0.5.0`)
-- `docs/api-reference.md` — 39-Route HTTP & CBOR/COSE API Reference (`v0.5.0`)
+- `docs/api-reference.md` — HTTP & CBOR/COSE API Reference (`v0.5.0`)
