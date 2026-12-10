@@ -223,7 +223,7 @@ flowchart TB
 
 1. **`qtn-validator`（L1 共识与跨 ASN dACME 证明者）**：
    - 运行 Commonware `simplex` + `chain_kernel` + `QMDB/MMR`；
-   - 内存中只保留最近 `512` 个终局块；每个终局 Simplex 区块及其终局证书按高度和 digest 归档到 `QMDB`，`CH_BACKFILL` 对等节点与 `GET /rpc/block/{height}` 可以取到任意终局块。落后对等节点超过 `32` 块的验证者通过 `RequestFinalized` → `FinalizedBatch` 分批追块（每批最多 `64` 块，止于一个由自身证书终局的区块），校验终局证书和从本地终局 tip 起的父 digest 链，并逐块重新执行后再提交，因此无论离线多久，内存占用都有上限；
+   - 内存中只保留最近 `512` 个终局块（以及有界 `finalized_digests` 与交易池）；每个终局 Simplex 区块及其终局证书按高度和 digest 归档到 `QMDB`，`CH_BACKFILL` 对等节点与 `GET /rpc/block/{height}` 可以取到任意终局块。落后对等节点超过 `32` 块的验证者通过多节点轮询的 `RequestFinalized` → `FinalizedBatch` 分批追块（软上限 `64` 块 / 接收硬上限 `256` 块，止于由自身证书终局的区块），校验终局证书和从本地终局 tip 起的父 digest 链并逐块重算后再提交；归档读盘回复并发限流且写入持久化优先，防止读洪泛拖慢终局落盘；
    - 独立开展多视角 HTTP-01 / DNS-01 / CAA 域名核验并签署 `DAcmeReplicaAttestation` 上链，将 dACME 证明者与 L2 签名委员会物理分离。
 2. **`qtn-signer`（L2 门限签名与 `PQ-vetKD` 副本）**：
    - 仅在本地加密密钥库（`signer_vault.enc`）中持久化本节点当前 epoch 份额、盐、`ML-KEM-768` 密钥对与 `fsync` 墓碑 WAL，彻底取消全局共享的 `devnet_keys.cbor` 主种子；
@@ -246,7 +246,7 @@ flowchart TB
   5. `CommitResharedEpoch { key_slot, epoch_next, new_share_commitment, acc_stark_proof }`；
   6. `ActivateResharedEpoch { key_slot, epoch_next, test_msg_sig }`；
   7. `SubmitSigningFraudProof { bundle_id, slot_idx, culprit_account, evidence }`（支持 `BundleEquivocation`、`PairwiseMaskForgery` 与 `L1ConsensusEquivocation`；防重放只按证据实际绑定的字段识别同一违规，改换标签的证据不能重复罚没）；
-  8. `OpenSigningDispute`（只接受每个被争议签名者在其 `WireSigShareBundle` 中签名绑定的 `w1` 与 nonce 承诺）、`RespondSigningDispute`（携带 Plonky3 `SignDisputeAir` 证明与 `COSE_Sign1` 签名的 `WirePairwiseMaskOpening`）及 `FinalizeSigningDispute`（严格在 `SIGNING_DISPUTE_WINDOW_BLOCKS` 截止之后，对争议开启时快照的未自证清白账户精准罚没 50%）。委员会成员在任期间不能修改已登记的 `auth_pk` / `kem_ek`。
+  8. `OpenSigningDispute`（只接受全部被争议签名者在其 `WireSigShareBundle` 中共同签名绑定的 `w1`、自身 `Y_i^(b,s)` 与全法定人数离线 `slots_nonce_manifest_digest`，同时封死诬告诚实签名者与作恶者在线伪造 `Y_i*` 自证清白）、`RespondSigningDispute`（携带 Plonky3 `SignDisputeAir` 证明与基于争议快照 `auth_pk` 验签的 `WirePairwiseMaskOpening`）及 `FinalizeSigningDispute`（严格在 `SIGNING_DISPUTE_WINDOW_BLOCKS` 截止之后，对争议开启时快照的未自证清白账户精准罚没 50%）。签名者的 `auth_pk` / `kem_ek` 在任期、轮换加入、未决争议以及离任/解绑后的 28 天冷却期内均锁定不可变更。
 - **确定性罚没闭环**：凡在链上被确定性判罪（`ML-KEM` 争议重演失败、投诉响应超时、恶意诬告、未提交合法 `CommitResharedEpoch`、在线异常未提交 `SignDisputeAir` 或 L1 Simplex 双签），自动调用 [chain_kernel.rs](../crates/qtn-core/src/chain_kernel.rs) 的 `slash_validator`（**50% 永久销毁 / 50% 注入 `INSURANCE_POOL`**）并将作恶账户立即移出活跃/候选委员会。
 
 ---

@@ -314,6 +314,7 @@ fn main() {
         data_dir.display(),
     );
 
+    let data_dir_display = data_dir.display().to_string();
     let rt_cfg = cw_tokio::Config::default().with_storage_directory(data_dir);
     let runner = cw_tokio::Runner::new(rt_cfg);
     runner.start(|context| async move {
@@ -342,17 +343,26 @@ fn main() {
         let store = QtnQmdbMmrStore::open(context.child("store"), "qtn-validator")
             .await
             .expect("open QMDB/MMR store");
-        if let Ok(Some((meta, snap))) = store.load_latest_checkpoint().await {
-            // Later Simplex blocks build on the finalized block the checkpoint was taken at, so
-            // that block's digest (not genesis) anchors the restored snapshot.
-            println!(
-                "qtn-validator recovered QMDB checkpoint at height #{}",
-                snap.height
-            );
-            state
-                .lock()
-                .unwrap()
-                .restore_checkpoint(Sha256Digest::from(*meta.simplex_digest), snap);
+        match store.load_latest_checkpoint().await {
+            Ok(Some((meta, snap))) => {
+                // Later Simplex blocks build on the finalized block the checkpoint was taken at, so
+                // that block's digest (not genesis) anchors the restored snapshot.
+                println!(
+                    "qtn-validator recovered QMDB checkpoint at height #{}",
+                    snap.height
+                );
+                state
+                    .lock()
+                    .unwrap()
+                    .restore_checkpoint(Sha256Digest::from(*meta.simplex_digest), snap);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                eprintln!(
+                    "error: failed to load QMDB checkpoint from {data_dir_display} (corrupt or incompatible schema; back up and clear data dir before restarting): {e}"
+                );
+                std::process::exit(1);
+            }
         }
 
         let _committer = spawn_qmdb_committer(

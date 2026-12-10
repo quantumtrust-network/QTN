@@ -345,6 +345,7 @@ pub fn build_chaos_fixtures(seed: u64) -> Box<ChaosFixtures> {
                 endpoint_hint: format!("10.20.0.{node_id}:27656"),
                 registered_height: 0,
                 active: true,
+                key_lock_until_height: 0,
             },
         );
         let salt = seed_bytes(b"QTN-CHAOS-SALT|", seed, node_id as u64);
@@ -497,6 +498,12 @@ pub fn build_chaos_fixtures(seed: u64) -> Box<ChaosFixtures> {
         shares_9[8].masked_blind_shares[0][k] =
             shares_9[8].masked_blind_shares[0][k].add(&delta_b[k]);
     }
+    let slot0_manifest = qtn_core::p2p_node::slot_nonce_manifest_digest(
+        disp_bundle_id,
+        0,
+        &pub_b.slots_w1_encoded[0],
+        &nonce_comms,
+    );
     let wire_bundles_9: Vec<WireSigShareBundle> = shares_9
         .iter()
         .enumerate()
@@ -507,6 +514,7 @@ pub fn build_chaos_fixtures(seed: u64) -> Box<ChaosFixtures> {
                 tbs,
                 &pub_b.slots_w1_encoded,
                 &[*nonce_comms[&sh.node_id]],
+                &[slot0_manifest],
                 l2_sks[idx].raw_sk_bytes(),
             )
             .unwrap()
@@ -1273,6 +1281,7 @@ mod tests {
                     endpoint_hint: format!("10.30.0.{id}:27656"),
                     registered_height: 0,
                     active: true,
+                    key_lock_until_height: 0,
                 },
             );
             let salt = seed_bytes(b"L2-LC-SALT|", seed, id as u64);
@@ -1878,6 +1887,12 @@ mod tests {
             p2_shares[8].masked_blind_shares[0][k] =
                 p2_shares[8].masked_blind_shares[0][k].add(&delta_b[k]);
         }
+        let slot0_manifest2 = qtn_core::p2p_node::slot_nonce_manifest_digest(
+            disp_bundle,
+            0,
+            &pub2.slots_w1_encoded[0],
+            &n2_comms,
+        );
         let wire2: Vec<WireSigShareBundle> = p2_shares
             .iter()
             .enumerate()
@@ -1888,6 +1903,7 @@ mod tests {
                     tbs2,
                     &pub2.slots_w1_encoded,
                     &[*n2_comms[&sh.node_id]],
+                    &[slot0_manifest2],
                     nodes[i].sk.raw_sk_bytes(),
                 )
                 .unwrap()

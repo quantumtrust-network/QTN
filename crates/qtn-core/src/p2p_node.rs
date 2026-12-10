@@ -227,6 +227,34 @@ pub fn slot_w1_digest(w1_encoded: &[u8]) -> [u8; 32] {
     h.finalize().into()
 }
 
+/// Domain-separated SHA3-256 digest of one pre-signature slot's **offline** nonce-commitment
+/// manifest `(bundle_id, slot_idx, w1_digest, sorted (node_id -> Y_i^(b,s)))`.
+///
+/// Every replica in the signing quorum computes and signs this digest from the offline nonce
+/// preprocessing transcript (before `tbs_der` / challenge `c` is known). Requiring all `t`
+/// signers' `WireSigShareBundle`s in `OpenSigningDispute` to agree on this digest prevents both:
+/// - framing an honest signer by swapping `w1` or `Y_i`, AND
+/// - a malicious signer who performs Pedersen-compensated tampering (`z_i' = y_i + c' s_i + delta`)
+///   from choosing a forged online commitment `Y_i* = Poseidon2(y_i + delta)` to self-exonerate.
+pub fn slot_nonce_manifest_digest(
+    bundle_id: u64,
+    slot_idx: u32,
+    w1_encoded: &[u8],
+    nonce_commitments: &BTreeMap<NodeId, ByteArray<32>>,
+) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(b"QTN-SLOT-NONCE-MANIFEST-V1|");
+    h.update(bundle_id.to_be_bytes());
+    h.update(slot_idx.to_be_bytes());
+    h.update(slot_w1_digest(w1_encoded));
+    h.update((nonce_commitments.len() as u64).to_be_bytes());
+    for (&node_id, comm) in nonce_commitments {
+        h.update(node_id.to_be_bytes());
+        h.update(**comm);
+    }
+    h.finalize().into()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct WireSigShareBundle {
     #[cbor(key = 1)]
@@ -251,11 +279,18 @@ pub struct WireSigShareBundle {
     #[cbor(key = 7)]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub slots_nonce_commitment: Vec<ByteArray<32>>,
+    /// Per-slot [`slot_nonce_manifest_digest`] binding the **entire quorum's** offline nonce
+    /// commitment map `{node_id -> Y_i^(b,s)}` + `w1_digest` (empty when no offline Poseidon2
+    /// commitments were published). Cross-signed by every honest signer in `signer_set`, blocking
+    /// online `Y_i* = Poseidon2(y_i + delta)` self-exoneration by a malicious signer.
+    #[cbor(key = 8)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slots_nonce_manifest_digest: Vec<ByteArray<32>>,
 }
 
 impl WireSigShareBundle {
     /// Deterministic SHA3-256 digest of `(node_id, bundle_id, masked_z_shares, masked_blind_shares,
-    /// slots_w1_digest, slots_nonce_commitment)`.
+    /// slots_w1_digest, slots_nonce_commitment, slots_nonce_manifest_digest)`.
     pub fn canonical_digest(&self) -> [u8; 32] {
         let mut h = Sha3_256::new();
         h.update(b"QTN-WIRE-SIG-SHARE-DIGEST-V1|");
@@ -287,18 +322,24 @@ impl WireSigShareBundle {
         for c in &self.slots_nonce_commitment {
             h.update(**c);
         }
+        h.update((self.slots_nonce_manifest_digest.len() as u64).to_be_bytes());
+        for m in &self.slots_nonce_manifest_digest {
+            h.update(**m);
+        }
         h.finalize().into()
     }
 
     /// Encodes `b` and signs its canonical digest with the replica's `ML-DSA-65` identity key,
-    /// binding the public `w1` of every slot (`slots_w1_encoded`) and this replica's own per-slot
-    /// nonce commitments (`slots_nonce_commitment`, empty when none were published).
+    /// binding the public `w1` of every slot (`slots_w1_encoded`), this replica's own per-slot
+    /// nonce commitments (`slots_nonce_commitment`), and the quorum's offline nonce-manifest
+    /// digests (`slots_nonce_manifest_digest`, empty when no offline Poseidon2 commitments exist).
     pub fn from_signed(
         b: &ThresholdSigShareBundle,
         signer_set: &[NodeId],
         tbs_der: &[u8],
         slots_w1_encoded: &[[u8; W1_BYTES]],
         slots_nonce_commitment: &[[u8; 32]],
+        slots_nonce_manifest_digest: &[[u8; 32]],
         replica_sk_bytes: &[u8; ml_dsa_65::SK_LEN],
     ) -> Result<Self, String> {
         let mut wire = Self {
@@ -322,6 +363,10 @@ impl WireSigShareBundle {
             slots_nonce_commitment: slots_nonce_commitment
                 .iter()
                 .map(|c| ByteArray::new(*c))
+                .collect(),
+            slots_nonce_manifest_digest: slots_nonce_manifest_digest
+                .iter()
+                .map(|m| ByteArray::new(*m))
                 .collect(),
         };
         let digest = wire.canonical_digest();
@@ -2107,6 +2152,7 @@ pub fn spawn_replica_tcp_daemon_on(
                             &tbs_der,
                             &reconstructed_pub.slots_w1_encoded,
                             &[],
+                            &[],
                             &replica_sk_bytes,
                         );
                         replica_sk_bytes.zeroize();
@@ -2775,10 +2821,13 @@ impl NetworkedP2pCluster {
                             .slots_w1_digest
                             .iter()
                             .map(|d| **d)
-                            .eq(pub_bundle.slots_w1_encoded.iter().map(|w1| slot_w1_digest(w1))) =>
+                            .eq(pub_bundle.slots_w1_encoded.iter().map(|w1| slot_w1_digest(w1)))
+                            || (!w.slots_nonce_commitment.is_empty()
+                                && w.slots_nonce_commitment.len()
+                                    != w.slots_nonce_manifest_digest.len()) =>
                     {
                         RpcOutcome::Refused(format!(
-                            "REPLICA_SIG_SHARE_AUTH_REJECTED: replica #{} signed w1 commitments that do not match bundle {}",
+                            "REPLICA_SIG_SHARE_AUTH_REJECTED: replica #{} signed inconsistent w1 / offline nonce manifest commitments for bundle {}",
                             expected_id, pub_bundle.bundle_id
                         ))
                     }
@@ -3139,23 +3188,28 @@ mod tests {
             masked_z_shares: vec![[Poly::ZERO; L]],
             masked_blind_shares: vec![[Poly::ZERO; K]],
         };
+        let mut nonce_map = BTreeMap::new();
+        nonce_map.insert(1, ByteArray::new([0xC3u8; 32]));
+        let manifest0 = slot_nonce_manifest_digest(42, 0, &[0x5Au8; W1_BYTES], &nonce_map);
         let signed = WireSigShareBundle::from_signed(
             &share,
             &set,
             tbs,
             &[[0x5Au8; W1_BYTES]],
             &[[0xC3u8; 32]],
+            &[manifest0],
             &sk1_bytes,
         )
         .unwrap();
         assert_eq!(*signed.slots_w1_digest[0], slot_w1_digest(&[0x5Au8; W1_BYTES]));
         assert_eq!(*signed.slots_nonce_commitment[0], [0xC3u8; 32]);
+        assert_eq!(*signed.slots_nonce_manifest_digest[0], manifest0);
         // Order-independent signer_set verifies cleanly.
         assert!(signed
             .clone()
             .verify_and_into_native(1, 42, &[3, 1, 2], tbs, &pk1_bytes)
             .is_ok());
-        // The signed w1 / nonce-commitment bindings cannot be swapped after signing.
+        // The signed w1 / nonce-commitment / manifest bindings cannot be swapped after signing.
         let mut rebound = signed.clone();
         rebound.slots_w1_digest[0] = ByteArray::new(slot_w1_digest(&[0x5Bu8; W1_BYTES]));
         assert!(rebound
@@ -3163,6 +3217,11 @@ mod tests {
             .is_err());
         let mut rebound = signed.clone();
         rebound.slots_nonce_commitment[0] = ByteArray::new([0xC4u8; 32]);
+        assert!(rebound
+            .verify_and_into_native(1, 42, &set, tbs, &pk1_bytes)
+            .is_err());
+        let mut rebound = signed.clone();
+        rebound.slots_nonce_manifest_digest[0] = ByteArray::new([0xEEu8; 32]);
         assert!(rebound
             .verify_and_into_native(1, 42, &set, tbs, &pk1_bytes)
             .is_err());

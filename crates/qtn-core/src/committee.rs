@@ -154,6 +154,10 @@ impl ThresholdKeySlot {
     }
 }
 
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
 /// On-chain L2 threshold signer registration binding an account to its persistent `ML-DSA-65`
 /// identity key and FIPS 203 `ML-KEM-768` encapsulation key.
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
@@ -174,6 +178,12 @@ pub struct L2SignerRegistration {
     /// Set to `false` when the signer is slashed and ejected from committee eligibility.
     #[cbor(key = 6)]
     pub active: bool,
+    /// Block height until which `auth_pk` / `kem_ek` remain locked after departing a committee
+    /// (`exit_height + L2_SIGNER_UNBOND_COOLDOWN_BLOCKS`), preventing a rotated-out signer from
+    /// swapping `auth_pk` to evade delayed `SubmitSigningFraudProof` verification.
+    #[cbor(key = 7)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub key_lock_until_height: u64,
 }
 
 /// Current lifecycle phase of a [`ReshareSession`].
@@ -317,6 +327,11 @@ pub struct SigningDisputeSession {
     #[cbor(key = 13)]
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub signer_accounts: BTreeMap<NodeId, AccountId>,
+    /// `NodeId -> ML-DSA-65 auth_pk` snapshotted at dispute open, so `RespondSigningDispute`
+    /// always verifies against the signing key that produced the disputed shares.
+    #[cbor(key = 14)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub signer_auth_pks: BTreeMap<NodeId, ByteArray<PK_BYTES>>,
 }
 
 impl SigningDisputeSession {
@@ -331,6 +346,19 @@ impl SigningDisputeSession {
             .get(&node_id)
             .or_else(|| current_members.get(&node_id))
             .copied()
+    }
+
+    /// `ML-DSA-65` identity verifying key for `node_id` snapshotted at dispute open (sessions
+    /// persisted without key 14 fall back to the signer's current `L2SignerRegistration`).
+    pub fn signer_auth_pk(
+        &self,
+        node_id: NodeId,
+        fallback_reg: Option<&L2SignerRegistration>,
+    ) -> Option<[u8; PK_BYTES]> {
+        self.signer_auth_pks
+            .get(&node_id)
+            .map(|pk| **pk)
+            .or_else(|| fallback_reg.map(|reg| *reg.auth_pk))
     }
 }
 
@@ -1272,10 +1300,12 @@ mod tests {
             masked_z_shares: vec![[Poly::ZERO; L]],
             masked_blind_shares: vec![[Poly::ZERO; K]],
         };
-        let b1 = WireSigShareBundle::from_signed(&sh, &[1, 2, 3], b"tbs-A", &[], &[], &sk_bytes)
-            .unwrap();
-        let b2 = WireSigShareBundle::from_signed(&sh, &[1, 2, 3], b"tbs-B", &[], &[], &sk_bytes)
-            .unwrap();
+        let b1 =
+            WireSigShareBundle::from_signed(&sh, &[1, 2, 3], b"tbs-A", &[], &[], &[], &sk_bytes)
+                .unwrap();
+        let b2 =
+            WireSigShareBundle::from_signed(&sh, &[1, 2, 3], b"tbs-B", &[], &[], &[], &sk_bytes)
+                .unwrap();
 
         let valid_ev = SigningFraudEvidence::BundleEquivocation {
             node_id: 2,

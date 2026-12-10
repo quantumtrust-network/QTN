@@ -84,8 +84,8 @@ use crate::block::{account_leaves, block_tx_digests, hash_digest_list, replay_mi
 use crate::csr::verify_and_extract_x509_cert_serial_and_pk;
 use crate::mtc_cqrp::{CHROME_CQRP_SHORTLIVED_BLOCKS, DEFAULT_LEAF_VALIDITY_BLOCKS};
 use crate::p2p_node::{
-    choose_live_signers, is_safe_dns_name, slot_w1_digest, NetworkedP2pCluster,
-    ReplicaRoundError, WirePairwiseMaskOpening, WirePoly, WireSigShareBundle,
+    choose_live_signers, is_safe_dns_name, slot_nonce_manifest_digest, slot_w1_digest,
+    NetworkedP2pCluster, ReplicaRoundError, WirePairwiseMaskOpening, WirePoly, WireSigShareBundle,
     VETKD_BASE_SESSION_LIMIT,
 };
 use crate::pki_chain::{
@@ -5402,19 +5402,25 @@ impl QuantumTrustChain {
                             );
                         }
                         // Complaint replay re-encapsulates to the registered `kem_ek`, and signed
-                        // shares / fraud evidence verify under `auth_pk`: both stay fixed while the
-                        // signer serves in (or is joining) a committee.
+                        // shares / disputes / delayed fraud proofs verify under `auth_pk`: both
+                        // stay fixed while serving, joining a reshare, participating in an open
+                        // signing dispute, or within the 28-day post-departure / unbonding window.
                         let keys_changed =
                             existing.auth_pk != *auth_pk || existing.kem_ek != *kem_ek;
-                        let serving = staged_committee_epochs.values().any(|st| {
+                        let serving_or_disputed = staged_committee_epochs.values().any(|st| {
                             st.members.values().any(|a| *a == tx.sender)
                                 || st.pending_reshare.as_ref().is_some_and(|s| {
                                     s.target_members.values().any(|a| *a == tx.sender)
                                 })
+                                || st.active_signing_disputes.values().any(|d| {
+                                    d.signer_accounts.values().any(|a| *a == tx.sender)
+                                })
                         });
-                        if keys_changed && serving {
+                        let cooldown_locked = new_height < existing.key_lock_until_height
+                            || (acct.unbonding_uqtn > 0 && new_height < acct.unbond_unlock_height);
+                        if keys_changed && (serving_or_disputed || cooldown_locked) {
                             return Err(
-                                "L2_SIGNER_KEYS_LOCKED: auth_pk / kem_ek cannot change while serving in a committee"
+                                "L2_SIGNER_KEYS_LOCKED: auth_pk / kem_ek cannot change while serving, in an active dispute, or during the post-exit cooldown"
                                     .into(),
                             );
                         }
@@ -5864,12 +5870,20 @@ impl QuantumTrustChain {
                         .try_into()
                         .map_err(|_| "SIGNING_DISPUTE_REJECTED: w1_encoded must be 768 bytes")?;
                     let signed_w1_digest = slot_w1_digest(&w1_arr);
+                    let expected_manifest_digest = slot_nonce_manifest_digest(
+                        *bundle_id,
+                        *slot_idx,
+                        &w1_arr,
+                        nonce_commitments,
+                    );
                     let expected_signers: BTreeSet<NodeId> = signer_set.iter().copied().collect();
                     let mut seen = BTreeSet::new();
                     let mut z_sum = [Poly::ZERO; L];
                     let mut submitted_masked_z: BTreeMap<NodeId, [WirePoly; L]> = BTreeMap::new();
                     let mut snap_share_comms: BTreeMap<NodeId, ByteArray<32>> = BTreeMap::new();
                     let mut snap_signer_accounts: BTreeMap<NodeId, AccountId> = BTreeMap::new();
+                    let mut snap_signer_auth_pks: BTreeMap<NodeId, ByteArray<PK_BYTES>> =
+                        BTreeMap::new();
                     for &id in signer_set {
                         let Some(acct) = state.members.get(&id) else {
                             return Err(format!(
@@ -5903,6 +5917,7 @@ impl QuantumTrustChain {
                         }
                         snap_share_comms.insert(id, sh_com);
                         snap_signer_accounts.insert(id, *acct);
+                        snap_signer_auth_pks.insert(id, reg.auth_pk);
                     }
                     for wb in signed_bundles {
                         if !expected_signers.contains(&wb.node_id) || !seen.insert(wb.node_id) {
@@ -5924,8 +5939,10 @@ impl QuantumTrustChain {
                         if sidx >= wb.masked_z_shares.len() {
                             return Err("SIGNING_DISPUTE_REJECTED: slot_idx out of bounds".into());
                         }
-                        // The challenge `c` and nonce commitment must be the ones this replica
-                        // signed; otherwise anyone could re-challenge honest shares and frame them.
+                        // Every signer in the quorum must agree on `w1`, its own `Y_i^(b,s)`, AND
+                        // the full offline nonce-commitment manifest digest (locking every peer's
+                        // `Y_j^(b,s)` to the offline preprocessing transcript so neither an accuser
+                        // can frame an honest signer nor a malicious signer can forge `Y_i*` online).
                         if wb.slots_w1_digest.get(sidx).map(|d| **d) != Some(signed_w1_digest) {
                             return Err(format!(
                                 "SIGNING_DISPUTE_REJECTED: w1_encoded is not the commitment signed by NodeId {}",
@@ -5936,6 +5953,14 @@ impl QuantumTrustChain {
                         {
                             return Err(format!(
                                 "SIGNING_DISPUTE_REJECTED: nonce commitment for NodeId {} is not the one it signed",
+                                wb.node_id
+                            ));
+                        }
+                        if wb.slots_nonce_manifest_digest.get(sidx).map(|d| **d)
+                            != Some(expected_manifest_digest)
+                        {
+                            return Err(format!(
+                                "SIGNING_DISPUTE_REJECTED: offline nonce manifest for NodeId {} does not match quorum commitments",
                                 wb.node_id
                             ));
                         }
@@ -5990,6 +6015,7 @@ impl QuantumTrustChain {
                         exonerated: BTreeSet::new(),
                         submitted_openings: BTreeMap::new(),
                         signer_accounts: snap_signer_accounts,
+                        signer_auth_pks: snap_signer_auth_pks,
                     });
                 }
                 SystemPrimitivePayload::RespondSigningDispute {
@@ -6024,15 +6050,15 @@ impl QuantumTrustChain {
                     if expected_acct != tx.sender {
                         return Err("SENDER_NOT_SIGNER_ACCOUNT".into());
                     }
-                    let reg = staged_l2_signers
-                        .get(&expected_acct)
+                    let auth_pk = dispute
+                        .signer_auth_pk(*node_id, staged_l2_signers.get(&expected_acct))
                         .ok_or("UNKNOWN_L2_SIGNER")?;
                     pairwise_opening.verify_signature(
                         *node_id,
                         *bundle_id,
                         *slot_idx,
                         &dispute.signer_set,
-                        &reg.auth_pk,
+                        &auth_pk,
                     )?;
                     let mask_z = pairwise_opening.sum_mask_z()?;
                     let wire_mz = dispute
@@ -6583,10 +6609,10 @@ impl QuantumTrustChain {
                     kem_ek,
                     endpoint_hint,
                 } => {
-                    let registered_height = staged_l2_signers
+                    let (registered_height, key_lock_until_height) = staged_l2_signers
                         .get(&tx.sender)
-                        .map(|r| r.registered_height)
-                        .unwrap_or(new_height);
+                        .map(|r| (r.registered_height, r.key_lock_until_height))
+                        .unwrap_or((new_height, 0));
                     staged_l2_signers.insert(
                         tx.sender,
                         L2SignerRegistration {
@@ -6596,6 +6622,7 @@ impl QuantumTrustChain {
                             endpoint_hint,
                             registered_height,
                             active: true,
+                            key_lock_until_height,
                         },
                     );
                     if let Some(acct) = staged_accounts.get_mut(&tx.sender) {
@@ -6801,6 +6828,17 @@ impl QuantumTrustChain {
                 SystemPrimitivePayload::ActivateResharedEpoch { key_slot, .. } => {
                     let state = staged_committee_epochs.get_mut(&key_slot).unwrap();
                     let session = state.pending_reshare.take().unwrap();
+                    let next_members: BTreeSet<AccountId> =
+                        session.target_members.values().copied().collect();
+                    let lock_until = new_height.saturating_add(L2_SIGNER_UNBOND_COOLDOWN_BLOCKS);
+                    for old_acct in state.members.values() {
+                        if !next_members.contains(old_acct) {
+                            if let Some(reg) = staged_l2_signers.get_mut(old_acct) {
+                                reg.key_lock_until_height =
+                                    reg.key_lock_until_height.max(lock_until);
+                            }
+                        }
+                    }
                     state.epoch = session.target_epoch;
                     state.threshold = session.target_threshold;
                     state.members = session.target_members;

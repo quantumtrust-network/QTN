@@ -206,8 +206,9 @@ qtn-cose-key-es256 = {
 ; P2P Replica TCP RPC Frame (4-byte big-endian length prefix + RFC 8949 integer-keyed CBOR)
 ; ThresholdSigShare (WireSigShareBundle) and DisputedSlotMask (WireSlotMaskOpening) responses carry mandatory
 ; ML-DSA-65 COSE_Sign1 replica signatures bound to "QTN-SIG-SHARE-V1|" and "QTN-SLOT-MASK-V1|" AADs.
-; WireSigShareBundle's signed digest also covers keys 6 (slots_w1_digest) and 7 (slots_nonce_commitment);
-; OpenSigningDispute only accepts the w1 / nonce commitments every disputed signer signed.
+; WireSigShareBundle's signed digest also covers keys 6 (slots_w1_digest), 7 (slots_nonce_commitment),
+; and 8 (slots_nonce_manifest_digest — quorum-wide offline {node_id -> Y_i} + w1 commitment);
+; OpenSigningDispute only accepts the w1, per-signer Y_i, and offline manifest digest agreed by every disputed signer.
 p2p-rpc-envelope = {
   1 => uint,            ; rpc_nonce
   2 => bstr             ; cose_sign1_bytes: COSE_Sign1(alg = -49, aad = "QTN-P2P-COSE-V3|" || u64be(rpc_nonce), payload = CBOR(P2pRpcRequest))
@@ -297,9 +298,10 @@ faucet-opening = { 1 => credential, 2 => bstr .size 16, 3 => bool, 4 => bstr }  
 ; cumulative_gas_consumed = 18, gas_rate = 19, emission_ema = 20, reserve_rate_votes = 21,
 ; cumulative_gas_refunded = 22, identity_registry = 23, clock_genesis_unix_ms = 24,
 ; last_block_timestamp_ms = 25, staking_rewards = 26, pending_system_ops = 27,
-; used_dacme_attestations = 28, l2_signers = 29, committee_epochs = 30
+; used_dacme_attestations = 28, l2_signers = 29 (L2SignerRegistration keys 1..=7, key_lock_until_height = 7),
+; committee_epochs = 30
 ; (CommitteeEpochState keys 1..=9: pairwise_seed_commitments = 8, active_signing_disputes = 9;
-; SigningDisputeSession keys 1..=13, signer_accounts = 13),
+; SigningDisputeSession keys 1..=14, signer_accounts = 13, signer_auth_pks = 14),
 ; processed_fraud_proofs = 31).
 ; SystemPrimitivePayload keys 57..=64 cover online signing dispute transactions:
 ; OpenSigningDispute (57..=62), RespondSigningDispute (63..=64), FinalizeSigningDispute.

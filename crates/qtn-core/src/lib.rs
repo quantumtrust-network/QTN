@@ -6588,6 +6588,26 @@ mod tests {
         assert_eq!(promoted.members, target_members);
         assert!(promoted.pending_reshare.is_none());
 
+        // Departed member `s3` (`signers[2]`) left the committee, so its `auth_pk` / `kem_ek` stay
+        // locked through the 28-day L2 unbonding cooldown (preventing delayed fraud-proof evasion).
+        assert!(chain.l2_signers[&signers[2].acct].key_lock_until_height > b5.height);
+        let swap_after_exit = sign_passkey_tx(
+            signers[2].acct,
+            &signers[2].cid,
+            signers[2].nonce,
+            SystemPrimitivePayload::RegisterL2Signer {
+                auth_pk: ByteArray::new(signers[3].auth_pk),
+                kem_ek: ByteBuf::from(signers[2].kem_ek.clone()),
+                endpoint_hint: "10.0.0.3:9100".into(),
+            },
+            Some(&signers[2].passkey_sk),
+            None,
+        );
+        let err = chain
+            .produce_and_finalize_block(proposer, vec![swap_after_exit])
+            .unwrap_err();
+        assert!(err.contains("L2_SIGNER_KEYS_LOCKED"), "{err}");
+
         // Replay Phase 3 & 4 blocks (re-verifying all Plonky3 ReshareAccAir proofs + fips204!).
         let (mut replayer2, _) = boot_test_sovereign_chain();
         let snap2: ChainLedgerSnapshot = from_compact_slice(&pre_phase34_snap).unwrap();
@@ -7182,6 +7202,7 @@ mod tests {
             b"tbs-one",
             &[],
             &[],
+            &[],
             &signers[0].auth_sk,
         )
         .unwrap();
@@ -7189,6 +7210,7 @@ mod tests {
             &sh,
             &[1, 2, 3],
             b"tbs-two",
+            &[],
             &[],
             &[],
             &signers[0].auth_sk,
@@ -8366,6 +8388,12 @@ mod tests {
                 replica_create_sig_share_bundle(&tr, &reps[&id], &pub_b, &nonces[&id], &qset, tbs, b"")
             })
             .collect();
+        let slot0_manifest = crate::p2p_node::slot_nonce_manifest_digest(
+            bundle_id,
+            0,
+            &pub_b.slots_w1_encoded[0],
+            &nonce_comms,
+        );
         let honest_wire: Vec<WireSigShareBundle> = honest_sh
             .iter()
             .enumerate()
@@ -8377,6 +8405,7 @@ mod tests {
                     tbs,
                     &pub_b.slots_w1_encoded,
                     &[*nonce_comms[&sh.node_id]],
+                    &[slot0_manifest],
                     &sk_bytes,
                 )
                 .unwrap()
@@ -8495,6 +8524,7 @@ mod tests {
                     tbs,
                     &pub_b.slots_w1_encoded,
                     &[*nonce_comms[&sh.node_id]],
+                    &[slot0_manifest],
                     &sk_bytes,
                 )
                 .unwrap()
@@ -8529,6 +8559,57 @@ mod tests {
             err.contains("SIGNING_DISPUTE_REJECTED"),
             "an unsigned nonce commitment must not be accepted, got: {err}"
         );
+
+        // (1d) A malicious signer (#2) that cheats online (`z_2' = y_2 + c's_2 + delta`) CANNOT
+        //      forge `Y_2* = Poseidon2(y_2 + delta)` online into its own `WireSigShareBundle` to
+        //      self-exonerate: honest signers (#1) signed the offline manifest containing `Y_2`,
+        //      so substituting `Y_2*` fails the quorum manifest check in `OpenSigningDispute`.
+        {
+            let mut forged_y2_comms = nonce_comms.clone();
+            forged_y2_comms.insert(2, ByteArray::new([0x99; 32]));
+            let forged_manifest = crate::p2p_node::slot_nonce_manifest_digest(
+                bundle_id,
+                0,
+                &pub_b.slots_w1_encoded[0],
+                &forged_y2_comms,
+            );
+            let mut malicious_self_exonerate_wire = tampered_wire.clone();
+            let sk2_bytes = signers[1].3.clone().into_bytes();
+            malicious_self_exonerate_wire[1] = WireSigShareBundle::from_signed(
+                &tampered_sh[1],
+                &qset,
+                tbs,
+                &pub_b.slots_w1_encoded,
+                &[[0x99; 32]],
+                &[forged_manifest],
+                &sk2_bytes,
+            )
+            .unwrap();
+            let self_exonerate_open = sign_passkey_tx(
+                signers[0].0,
+                &signers[0].1,
+                signers[0].4,
+                SystemPrimitivePayload::OpenSigningDispute {
+                    key_slot: ThresholdKeySlot::Ica,
+                    bundle_id,
+                    slot_idx: 0,
+                    signer_set: qset.to_vec(),
+                    tbs_der: ByteBuf::from(tbs.to_vec()),
+                    w1_encoded: ByteBuf::from(pub_b.slots_w1_encoded[0].to_vec()),
+                    nonce_commitments: forged_y2_comms,
+                    signed_bundles: malicious_self_exonerate_wire,
+                },
+                Some(&signers[0].3),
+                None,
+            );
+            let err = chain
+                .produce_and_finalize_block(val_acct, vec![self_exonerate_open])
+                .unwrap_err();
+            assert!(
+                err.contains("SIGNING_DISPUTE_REJECTED"),
+                "online Y_2* substitution must fail quorum offline-manifest check, got: {err}"
+            );
+        }
 
         // Open on-chain signing dispute (verified via pk_bytes-only HighBits check!).
         let open_tx = sign_passkey_tx(
