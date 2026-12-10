@@ -11,7 +11,7 @@
 //!   + `CRC32`), ensuring power-loss atomic epoch rotations (`rotate_epoch`) with strict `Drop`
 //!   zeroization of retired shares.
 //! - Replaces raw `std::fs::OpenOptions` text files with Commonware's fixed-size append-only WAL
-//!   [`fixed::Journal<E, ConsumedNonceFrame>`] (`29 B` logical frame packed inside `PageCache`
+//!   [`fixed::Journal<E, ConsumedNonceFrame>`](commonware_storage::journal::contiguous::fixed::Journal) (`29 B` logical frame packed inside `PageCache`
 //!   pages with page-level `CRC32`), requiring `append` + `sync` BEFORE releasing any partial
 //!   signature or `PQ-vetKD` share and integrating seamlessly with `commonware_runtime::deterministic`
 //!   + `storage::faulty` torn-write chaos tests (`RFC-002 §6 & §8.3`).

@@ -2,7 +2,7 @@
 //! (`RFC-001` §4.2 & `RFC-002` §6).
 //!
 //! Security & process isolation boundary:
-//! - Holds ONLY THIS replica's encrypted vault inside Commonware ping-pong [`Metadata`]
+//! - Holds ONLY THIS replica's encrypted vault inside Commonware ping-pong [`Metadata`](commonware_storage::metadata::Metadata)
 //!   (`ChaCha20-Poly1305` + 100k-round SHA3-256 KDF + `CRC32`) and its fixed-frame `CRC32`-verified
 //!   append-only Nonce WAL (`journal::contiguous::fixed::Journal<E, ConsumedNonceFrame>`, `29 B`).
 //! - **Never** reads `devnet_keys.cbor`, **never** holds L1 consensus validator keys, and
