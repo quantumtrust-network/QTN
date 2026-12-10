@@ -1,0 +1,1015 @@
+//! RFC-002 Clean-Slate `V8` Unified State Keyspace, `StateDelta` Contract, and Standalone Proofs.
+//!
+//! All active QuantumTrust Network ledger state converges into a single 32-byte hashed keyspace:
+//! `key = Sha256("QTN-STATE-V8|<NS>|" || canonical_id)`.
+//!
+//! In multi-host `qtn-node` deployments, `StateDelta::to_kv_writes()` feeds Commonware's grafted
+//! `QtnStateDb` (`qmdb::current::ordered::variable::partitioned::p256::Db<mmb::Family, ...>`) and
+//! `StateDelta::appended_ct_records` feeds `CtMmb` (`mmb::full::Mmb`). In single-host `qtn-core`
+//! mode, the identical `(Hash256, Vec<u8>)` active map powers deterministic V8 state commitments
+//! and inclusion/exclusion proofs without pulling `commonware-*` into `qtn-core` or `qtn-cli`.
+
+use crate::account_id::AccountId;
+use crate::chain_kernel::{
+    EmissionEmaState, GasRateState, PasskeyAccountState, QueuedThresholdSyscall,
+    ThresholdSyscallReceipt,
+};
+use crate::committee::{CommitteeEpochState, L2SignerRegistration, ThresholdKeySlot};
+use crate::identity::IdentityRegistration;
+use crate::pq_vetkd::PqVetKdMasterPublicKey;
+use crate::rewards::StakingRewardLedger;
+use crate::smt_ct::{CtCertRecord, Hash256};
+use crate::stable_codec::{from_compact_slice, to_canonical_compact_vec};
+use crate::system_ops::SystemOp;
+use crate::x509::DistinguishedName;
+use cbor2::Cbor;
+use serde_bytes::{ByteArray, ByteBuf};
+use sha2::{Digest as Sha2Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Domain prefix for all `QtnStateDb` V8 keys (`Sha256("QTN-STATE-V8|<NS>|" || canonical_id)`).
+pub const STATE_KEY_DOMAIN_PREFIX: &[u8] = b"QTN-STATE-V8|";
+
+pub const NS_GLOBAL: &str = "GLOBAL";
+pub const NS_ACCT: &str = "ACCT";
+pub const NS_DELEG: &str = "DELEG";
+pub const NS_RVOTE: &str = "RVOTE";
+pub const NS_CERT: &str = "CERT";
+pub const NS_IDENT: &str = "IDENT";
+pub const NS_DACME: &str = "DACME";
+pub const NS_SIGNER: &str = "SIGNER";
+pub const NS_COMM: &str = "COMM";
+pub const NS_SLASH: &str = "SLASH";
+
+// Value-prefix discriminants so `QtnStateDb::stream_range(..)` can losslessly reconstruct
+// preimage-keyed records from hashed 32-byte keys and verify key preimage integrity on cold boot.
+const TAG_GLOBAL: u8 = 0x01;
+const TAG_ACCT: u8 = 0x02;
+const TAG_DELEG: u8 = 0x03;
+const TAG_RVOTE: u8 = 0x04;
+const TAG_CERT: u8 = 0x05;
+const TAG_IDENT: u8 = 0x06;
+const TAG_DACME: u8 = 0x07;
+const TAG_SIGNER: u8 = 0x08;
+const TAG_COMM: u8 = 0x09;
+const TAG_SLASH: u8 = 0x0A;
+
+/// Computes the canonical 32-byte `QtnStateDb` key `Sha256("QTN-STATE-V8|<ns>|" || canonical_id)`.
+pub fn state_db_key(ns: &str, canonical_id: &[u8]) -> Hash256 {
+    let mut h = Sha256::new();
+    h.update(STATE_KEY_DOMAIN_PREFIX);
+    h.update(ns.as_bytes());
+    h.update(b"|");
+    h.update(canonical_id);
+    h.finalize().into()
+}
+
+#[inline]
+pub fn global_state_key() -> Hash256 {
+    state_db_key(NS_GLOBAL, b"")
+}
+
+#[inline]
+pub fn acct_state_key(id: &AccountId) -> Hash256 {
+    state_db_key(NS_ACCT, id.as_bytes())
+}
+
+#[inline]
+pub fn deleg_state_key(delegator: &AccountId, validator: &AccountId) -> Hash256 {
+    let mut id = [0u8; 32];
+    id[..16].copy_from_slice(delegator.as_bytes());
+    id[16..].copy_from_slice(validator.as_bytes());
+    state_db_key(NS_DELEG, &id)
+}
+
+#[inline]
+pub fn rvote_state_key(validator: &AccountId) -> Hash256 {
+    state_db_key(NS_RVOTE, validator.as_bytes())
+}
+
+#[inline]
+pub fn cert_state_key(smt_key: &Hash256) -> Hash256 {
+    state_db_key(NS_CERT, smt_key)
+}
+
+#[inline]
+pub fn ident_state_key(uri: &str) -> Hash256 {
+    state_db_key(NS_IDENT, uri.as_bytes())
+}
+
+#[inline]
+pub fn dacme_state_key(attestation_digest: &Hash256) -> Hash256 {
+    state_db_key(NS_DACME, attestation_digest)
+}
+
+#[inline]
+pub fn signer_state_key(id: &AccountId) -> Hash256 {
+    state_db_key(NS_SIGNER, id.as_bytes())
+}
+
+#[inline]
+pub fn comm_state_key(slot: ThresholdKeySlot) -> Hash256 {
+    state_db_key(NS_COMM, &[slot.tag_byte()])
+}
+
+#[inline]
+pub fn slash_state_key(
+    slot: ThresholdKeySlot,
+    bundle_id: u64,
+    slot_idx: u32,
+    culprit: &AccountId,
+) -> Hash256 {
+    let mut id = [0u8; 29];
+    id[0] = slot.tag_byte();
+    id[1..9].copy_from_slice(&bundle_id.to_be_bytes());
+    id[9..13].copy_from_slice(&slot_idx.to_be_bytes());
+    id[13..29].copy_from_slice(culprit.as_bytes());
+    state_db_key(NS_SLASH, &id)
+}
+
+fn slot_from_tag_byte(b: u8) -> Result<ThresholdKeySlot, String> {
+    match b {
+        1 => Ok(ThresholdKeySlot::Root),
+        2 => Ok(ThresholdKeySlot::Ica),
+        3 => Ok(ThresholdKeySlot::VetKd),
+        other => Err(format!("invalid ThresholdKeySlot tag byte: {other}")),
+    }
+}
+
+/// Immutable genesis anchor persisted once at height `0` in `HeadMeta` (`RFC-002 §3.1`).
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct GenesisStaticAnchor {
+    #[cbor(key = 1)]
+    pub chain_id: String,
+    #[cbor(key = 2)]
+    pub validator_pool_account: AccountId,
+    #[cbor(key = 3)]
+    pub signer_pool_account: AccountId,
+    #[cbor(key = 4)]
+    pub archive_pool_account: AccountId,
+    #[cbor(key = 5)]
+    pub treasury_pool_account: AccountId,
+    #[cbor(key = 6)]
+    pub insurance_pool_account: AccountId,
+    #[cbor(key = 7)]
+    pub ica_country: String,
+    #[cbor(key = 8)]
+    pub ica_organization: String,
+    #[cbor(key = 9)]
+    pub ica_common_name: String,
+    #[cbor(key = 10)]
+    pub ica_ski: ByteArray<20>,
+    #[cbor(key = 11)]
+    pub root_cert_der: ByteBuf,
+    #[cbor(key = 12)]
+    pub ica_cert_der: ByteBuf,
+    #[cbor(key = 13)]
+    pub vetkd_mpk: PqVetKdMasterPublicKey,
+}
+
+impl GenesisStaticAnchor {
+    pub fn ica_dn(&self) -> DistinguishedName {
+        DistinguishedName {
+            country: self.ica_country.clone(),
+            organization: self.ica_organization.clone(),
+            common_name: self.ica_common_name.clone(),
+        }
+    }
+}
+
+/// Unified certificate lifecycle state stored under `CERT | cert_smt_key(issuer_ski, serial_be)`
+/// (`RFC-002 §2.2 & §3.1`).
+///
+/// Consolidates `cert_owners`, `CtCertRecord`, and RFC 5280 `revocation_date` into one
+/// authenticated `QtnStateDb` record so a single `KeyValueProof` proves `Active` / `Revoked`
+/// status and an `ExclusionProof` proves the serial was never issued.
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct PersistedCertState {
+    #[cbor(key = 1)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<AccountId>,
+    #[cbor(key = 2)]
+    pub record: CtCertRecord,
+    #[cbor(key = 3)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revocation_date: Option<String>,
+}
+
+/// Global chain economics, supply, Gas controller, and syscall queue header stored at `GLOBAL | ""`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GlobalEconomicsState {
+    pub height: u64,
+    pub last_block_timestamp_ms: u64,
+    pub total_liquid_and_locked_supply_uqtn: u64,
+    pub cumulative_burned_uqtn: u64,
+    pub cumulative_slashed_uqtn: u64,
+    pub total_gas_supply: u64,
+    pub cumulative_gas_minted: u64,
+    pub cumulative_gas_consumed: u64,
+    pub cumulative_gas_refunded: u64,
+    pub gas_rate: GasRateState,
+    pub emission_ema: EmissionEmaState,
+    pub staking_rewards: StakingRewardLedger,
+    pub next_call_id: u64,
+    pub next_bundle_id: u64,
+    pub clock_genesis_unix_ms: u64,
+    pub pending_syscalls: Vec<QueuedThresholdSyscall>,
+    pub pending_system_ops: Vec<SystemOp>,
+    pub completed_receipts: Vec<(u64, ThresholdSyscallReceipt)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+struct GlobalEconomicsStateWire {
+    #[cbor(key = 1)]
+    height: u64,
+    #[cbor(key = 2)]
+    last_block_timestamp_ms: u64,
+    #[cbor(key = 3)]
+    total_liquid_and_locked_supply_uqtn: u64,
+    #[cbor(key = 4)]
+    cumulative_burned_uqtn: u64,
+    #[cbor(key = 5)]
+    cumulative_slashed_uqtn: u64,
+    #[cbor(key = 6)]
+    total_gas_supply: u64,
+    #[cbor(key = 7)]
+    cumulative_gas_minted: u64,
+    #[cbor(key = 8)]
+    cumulative_gas_consumed: u64,
+    #[cbor(key = 9)]
+    cumulative_gas_refunded: u64,
+    #[cbor(key = 10)]
+    gas_rate_cbor: ByteBuf,
+    #[cbor(key = 11)]
+    emission_ema_cbor: ByteBuf,
+    #[cbor(key = 12)]
+    staking_rewards: StakingRewardLedger,
+    #[cbor(key = 13)]
+    next_call_id: u64,
+    #[cbor(key = 14)]
+    next_bundle_id: u64,
+    #[cbor(key = 15)]
+    clock_genesis_unix_ms: u64,
+    #[cbor(key = 16)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pending_syscalls_cbor: Vec<ByteBuf>,
+    #[cbor(key = 17)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pending_system_ops: Vec<SystemOp>,
+    #[cbor(key = 18)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    completed_receipts_cbor: Vec<(u64, ByteBuf)>,
+}
+
+impl GlobalEconomicsState {
+    pub fn to_canonical_bytes(&self) -> Result<Vec<u8>, String> {
+        let mut syscalls = Vec::with_capacity(self.pending_syscalls.len());
+        for s in &self.pending_syscalls {
+            syscalls.push(ByteBuf::from(to_canonical_compact_vec(s)?));
+        }
+        let mut receipts = Vec::with_capacity(self.completed_receipts.len());
+        for (id, r) in &self.completed_receipts {
+            receipts.push((*id, ByteBuf::from(to_canonical_compact_vec(r)?)));
+        }
+        let wire = GlobalEconomicsStateWire {
+            height: self.height,
+            last_block_timestamp_ms: self.last_block_timestamp_ms,
+            total_liquid_and_locked_supply_uqtn: self.total_liquid_and_locked_supply_uqtn,
+            cumulative_burned_uqtn: self.cumulative_burned_uqtn,
+            cumulative_slashed_uqtn: self.cumulative_slashed_uqtn,
+            total_gas_supply: self.total_gas_supply,
+            cumulative_gas_minted: self.cumulative_gas_minted,
+            cumulative_gas_consumed: self.cumulative_gas_consumed,
+            cumulative_gas_refunded: self.cumulative_gas_refunded,
+            gas_rate_cbor: ByteBuf::from(to_canonical_compact_vec(&self.gas_rate)?),
+            emission_ema_cbor: ByteBuf::from(to_canonical_compact_vec(&self.emission_ema)?),
+            staking_rewards: self.staking_rewards.clone(),
+            next_call_id: self.next_call_id,
+            next_bundle_id: self.next_bundle_id,
+            clock_genesis_unix_ms: self.clock_genesis_unix_ms,
+            pending_syscalls_cbor: syscalls,
+            pending_system_ops: self.pending_system_ops.clone(),
+            completed_receipts_cbor: receipts,
+        };
+        cbor2::to_canonical_vec(&wire).map_err(|e| format!("encode GlobalEconomicsState: {e}"))
+    }
+
+    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, String> {
+        let wire: GlobalEconomicsStateWire =
+            cbor2::from_slice(bytes).map_err(|e| format!("decode GlobalEconomicsState: {e}"))?;
+        let mut pending_syscalls = Vec::with_capacity(wire.pending_syscalls_cbor.len());
+        for raw in &wire.pending_syscalls_cbor {
+            pending_syscalls.push(from_compact_slice(raw)?);
+        }
+        let mut completed_receipts = Vec::with_capacity(wire.completed_receipts_cbor.len());
+        for (id, raw) in &wire.completed_receipts_cbor {
+            completed_receipts.push((*id, from_compact_slice(raw)?));
+        }
+        Ok(Self {
+            height: wire.height,
+            last_block_timestamp_ms: wire.last_block_timestamp_ms,
+            total_liquid_and_locked_supply_uqtn: wire.total_liquid_and_locked_supply_uqtn,
+            cumulative_burned_uqtn: wire.cumulative_burned_uqtn,
+            cumulative_slashed_uqtn: wire.cumulative_slashed_uqtn,
+            total_gas_supply: wire.total_gas_supply,
+            cumulative_gas_minted: wire.cumulative_gas_minted,
+            cumulative_gas_consumed: wire.cumulative_gas_consumed,
+            cumulative_gas_refunded: wire.cumulative_gas_refunded,
+            gas_rate: from_compact_slice(&wire.gas_rate_cbor)?,
+            emission_ema: from_compact_slice(&wire.emission_ema_cbor)?,
+            staking_rewards: wire.staking_rewards,
+            next_call_id: wire.next_call_id,
+            next_bundle_id: wire.next_bundle_id,
+            clock_genesis_unix_ms: wire.clock_genesis_unix_ms,
+            pending_syscalls,
+            pending_system_ops: wire.pending_system_ops,
+            completed_receipts,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+struct CertValueWire {
+    #[cbor(key = 1)]
+    smt_key: ByteArray<32>,
+    #[cbor(key = 2)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owner: Option<AccountId>,
+    #[cbor(key = 3)]
+    record_cbor: ByteBuf,
+    #[cbor(key = 4)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    revocation_date: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+struct IdentValueWire {
+    #[cbor(key = 1)]
+    uri: String,
+    #[cbor(key = 2)]
+    registration: IdentityRegistration,
+}
+
+// =============================================================================
+// Tagged `QtnStateDb` Value Encoders & Lossless Preimage-Verifying Decoder
+// =============================================================================
+
+pub fn encode_global_value(g: &GlobalEconomicsState) -> Result<Vec<u8>, String> {
+    let body = g.to_canonical_bytes()?;
+    let mut out = Vec::with_capacity(1 + body.len());
+    out.push(TAG_GLOBAL);
+    out.extend_from_slice(&body);
+    Ok(out)
+}
+
+pub fn encode_acct_value(acct: &PasskeyAccountState) -> Result<Vec<u8>, String> {
+    let body = to_canonical_compact_vec(acct)?;
+    let mut out = Vec::with_capacity(1 + body.len());
+    out.push(TAG_ACCT);
+    out.extend_from_slice(&body);
+    Ok(out)
+}
+
+pub fn decode_acct_value(expected_id: &AccountId, raw: &[u8]) -> Result<PasskeyAccountState, String> {
+    if raw.first().copied() != Some(TAG_ACCT) {
+        return Err("invalid ACCT record tag".into());
+    }
+    let acct: PasskeyAccountState = from_compact_slice(&raw[1..])?;
+    if &acct.account_id != expected_id {
+        return Err("ACCT record account_id preimage mismatch".into());
+    }
+    Ok(acct)
+}
+
+pub fn encode_deleg_value(delegator: &AccountId, validator: &AccountId, uqtn: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(41);
+    out.push(TAG_DELEG);
+    out.extend_from_slice(delegator.as_bytes());
+    out.extend_from_slice(validator.as_bytes());
+    out.extend_from_slice(&uqtn.to_be_bytes());
+    out
+}
+
+pub fn encode_rvote_value(validator: &AccountId, rate_uqtn: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(25);
+    out.push(TAG_RVOTE);
+    out.extend_from_slice(validator.as_bytes());
+    out.extend_from_slice(&rate_uqtn.to_be_bytes());
+    out
+}
+
+pub fn encode_cert_value(smt_key: &Hash256, state: &PersistedCertState) -> Result<Vec<u8>, String> {
+    let wire = CertValueWire {
+        smt_key: ByteArray::new(*smt_key),
+        owner: state.owner,
+        record_cbor: ByteBuf::from(to_canonical_compact_vec(&state.record)?),
+        revocation_date: state.revocation_date.clone(),
+    };
+    let body = cbor2::to_canonical_vec(&wire).map_err(|e| format!("encode CERT record: {e}"))?;
+    let mut out = Vec::with_capacity(1 + body.len());
+    out.push(TAG_CERT);
+    out.extend_from_slice(&body);
+    Ok(out)
+}
+
+pub fn decode_cert_value(expected_smt_key: &Hash256, raw: &[u8]) -> Result<PersistedCertState, String> {
+    if raw.first().copied() != Some(TAG_CERT) {
+        return Err("invalid CERT record tag".into());
+    }
+    let wire: CertValueWire =
+        cbor2::from_slice(&raw[1..]).map_err(|e| format!("decode CERT record: {e}"))?;
+    if wire.smt_key.as_slice() != expected_smt_key {
+        return Err("CERT record smt_key preimage mismatch".into());
+    }
+    let record: CtCertRecord = from_compact_slice(&wire.record_cbor)?;
+    Ok(PersistedCertState {
+        owner: wire.owner,
+        record,
+        revocation_date: wire.revocation_date,
+    })
+}
+
+pub fn encode_ident_value(uri: &str, reg: &IdentityRegistration) -> Result<Vec<u8>, String> {
+    let wire = IdentValueWire {
+        uri: uri.to_string(),
+        registration: reg.clone(),
+    };
+    let body = cbor2::to_canonical_vec(&wire).map_err(|e| format!("encode IDENT record: {e}"))?;
+    let mut out = Vec::with_capacity(1 + body.len());
+    out.push(TAG_IDENT);
+    out.extend_from_slice(&body);
+    Ok(out)
+}
+
+pub fn encode_dacme_value(digest: &Hash256, expires_at_height: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(41);
+    out.push(TAG_DACME);
+    out.extend_from_slice(digest);
+    out.extend_from_slice(&expires_at_height.to_be_bytes());
+    out
+}
+
+pub fn encode_signer_value(reg: &L2SignerRegistration) -> Result<Vec<u8>, String> {
+    let body = cbor2::to_canonical_vec(reg).map_err(|e| format!("encode SIGNER record: {e}"))?;
+    let mut out = Vec::with_capacity(1 + body.len());
+    out.push(TAG_SIGNER);
+    out.extend_from_slice(&body);
+    Ok(out)
+}
+
+pub fn encode_comm_value(state: &CommitteeEpochState) -> Result<Vec<u8>, String> {
+    let body = cbor2::to_canonical_vec(state).map_err(|e| format!("encode COMM record: {e}"))?;
+    let mut out = Vec::with_capacity(1 + body.len());
+    out.push(TAG_COMM);
+    out.extend_from_slice(&body);
+    Ok(out)
+}
+
+pub fn encode_slash_value(
+    slot: ThresholdKeySlot,
+    bundle_id: u64,
+    slot_idx: u32,
+    culprit: &AccountId,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(30);
+    out.push(TAG_SLASH);
+    out.push(slot.tag_byte());
+    out.extend_from_slice(&bundle_id.to_be_bytes());
+    out.extend_from_slice(&slot_idx.to_be_bytes());
+    out.extend_from_slice(culprit.as_bytes());
+    out
+}
+
+/// Decoded live entry from `QtnStateDb::stream_range(..)`.
+#[derive(Clone, Debug)]
+pub enum DecodedStateEntry {
+    Global(GlobalEconomicsState),
+    Account(PasskeyAccountState),
+    Delegation {
+        delegator: AccountId,
+        validator: AccountId,
+        amount_uqtn: u64,
+    },
+    ReserveVote {
+        validator: AccountId,
+        rate_uqtn: u64,
+    },
+    Certificate {
+        smt_key: Hash256,
+        state: PersistedCertState,
+    },
+    Identity {
+        uri: String,
+        registration: IdentityRegistration,
+    },
+    DacmeAttestation {
+        digest: Hash256,
+        expires_at_height: u64,
+    },
+    L2Signer(L2SignerRegistration),
+    CommitteeEpoch(CommitteeEpochState),
+    FraudSlash {
+        slot: ThresholdKeySlot,
+        bundle_id: u64,
+        slot_idx: u32,
+        culprit: AccountId,
+    },
+}
+
+/// Decodes a `QtnStateDb` record and verifies that its embedded preimage hashes to `expected_key`.
+pub fn decode_state_db_entry(
+    expected_key: &Hash256,
+    raw: &[u8],
+) -> Result<DecodedStateEntry, String> {
+    let Some((&tag, body)) = raw.split_first() else {
+        return Err("corrupt QtnStateDb entry: empty value".into());
+    };
+    match tag {
+        TAG_GLOBAL => {
+            if &global_state_key() != expected_key {
+                return Err("corrupt QtnStateDb GLOBAL key mismatch".into());
+            }
+            Ok(DecodedStateEntry::Global(
+                GlobalEconomicsState::from_canonical_bytes(body)?,
+            ))
+        }
+        TAG_ACCT => {
+            let acct: PasskeyAccountState = from_compact_slice(body)?;
+            if &acct_state_key(&acct.account_id) != expected_key {
+                return Err("corrupt QtnStateDb ACCT key mismatch".into());
+            }
+            Ok(DecodedStateEntry::Account(acct))
+        }
+        TAG_DELEG => {
+            if body.len() != 40 {
+                return Err("corrupt QtnStateDb DELEG value length".into());
+            }
+            let delegator = AccountId::from_bytes(body[..16].try_into().unwrap());
+            let validator = AccountId::from_bytes(body[16..32].try_into().unwrap());
+            let amount_uqtn = u64::from_be_bytes(body[32..40].try_into().unwrap());
+            if amount_uqtn == 0 {
+                return Err("corrupt QtnStateDb DELEG zero balance should have been deleted".into());
+            }
+            if &deleg_state_key(&delegator, &validator) != expected_key {
+                return Err("corrupt QtnStateDb DELEG key mismatch".into());
+            }
+            Ok(DecodedStateEntry::Delegation {
+                delegator,
+                validator,
+                amount_uqtn,
+            })
+        }
+        TAG_RVOTE => {
+            if body.len() != 24 {
+                return Err("corrupt QtnStateDb RVOTE value length".into());
+            }
+            let validator = AccountId::from_bytes(body[..16].try_into().unwrap());
+            let rate_uqtn = u64::from_be_bytes(body[16..24].try_into().unwrap());
+            if &rvote_state_key(&validator) != expected_key {
+                return Err("corrupt QtnStateDb RVOTE key mismatch".into());
+            }
+            Ok(DecodedStateEntry::ReserveVote {
+                validator,
+                rate_uqtn,
+            })
+        }
+        TAG_CERT => {
+            let wire: CertValueWire =
+                cbor2::from_slice(body).map_err(|e| format!("decode CERT record: {e}"))?;
+            let smt_key = wire.smt_key.into_array();
+            if &cert_state_key(&smt_key) != expected_key {
+                return Err("corrupt QtnStateDb CERT key mismatch".into());
+            }
+            let record: CtCertRecord = from_compact_slice(&wire.record_cbor)?;
+            Ok(DecodedStateEntry::Certificate {
+                smt_key,
+                state: PersistedCertState {
+                    owner: wire.owner,
+                    record,
+                    revocation_date: wire.revocation_date,
+                },
+            })
+        }
+        TAG_IDENT => {
+            let wire: IdentValueWire =
+                cbor2::from_slice(body).map_err(|e| format!("decode IDENT record: {e}"))?;
+            if &ident_state_key(&wire.uri) != expected_key {
+                return Err("corrupt QtnStateDb IDENT key mismatch".into());
+            }
+            Ok(DecodedStateEntry::Identity {
+                uri: wire.uri,
+                registration: wire.registration,
+            })
+        }
+        TAG_DACME => {
+            if body.len() != 40 {
+                return Err("corrupt QtnStateDb DACME value length".into());
+            }
+            let digest: Hash256 = body[..32].try_into().unwrap();
+            let expires_at_height = u64::from_be_bytes(body[32..40].try_into().unwrap());
+            if &dacme_state_key(&digest) != expected_key {
+                return Err("corrupt QtnStateDb DACME key mismatch".into());
+            }
+            Ok(DecodedStateEntry::DacmeAttestation {
+                digest,
+                expires_at_height,
+            })
+        }
+        TAG_SIGNER => {
+            let reg: L2SignerRegistration =
+                cbor2::from_slice(body).map_err(|e| format!("decode SIGNER record: {e}"))?;
+            if &signer_state_key(&reg.account) != expected_key {
+                return Err("corrupt QtnStateDb SIGNER key mismatch".into());
+            }
+            Ok(DecodedStateEntry::L2Signer(reg))
+        }
+        TAG_COMM => {
+            let state: CommitteeEpochState =
+                cbor2::from_slice(body).map_err(|e| format!("decode COMM record: {e}"))?;
+            if &comm_state_key(state.key_slot) != expected_key {
+                return Err("corrupt QtnStateDb COMM key mismatch".into());
+            }
+            Ok(DecodedStateEntry::CommitteeEpoch(state))
+        }
+        TAG_SLASH => {
+            if body.len() != 29 {
+                return Err("corrupt QtnStateDb SLASH value length".into());
+            }
+            let slot = slot_from_tag_byte(body[0])?;
+            let bundle_id = u64::from_be_bytes(body[1..9].try_into().unwrap());
+            let slot_idx = u32::from_be_bytes(body[9..13].try_into().unwrap());
+            let culprit = AccountId::from_bytes(body[13..29].try_into().unwrap());
+            if &slash_state_key(slot, bundle_id, slot_idx, &culprit) != expected_key {
+                return Err("corrupt QtnStateDb SLASH key mismatch".into());
+            }
+            Ok(DecodedStateEntry::FraudSlash {
+                slot,
+                bundle_id,
+                slot_idx,
+                culprit,
+            })
+        }
+        other => Err(format!("corrupt QtnStateDb entry: unknown tag 0x{other:02x}")),
+    }
+}
+
+/// Authoritative Clean-Slate `V8` header roots computed by `QtnStorageEngine` (`RFC-002 §2.2`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExternalBlockCommitments {
+    /// Authoritative `QtnStateDb::root()` committing all active chain state after this block.
+    pub state_root: Hash256,
+    /// `BlockMmb::root()` committing all finalized block headers `1..H` prior to sealing block `H`.
+    pub block_mmb_root: Hash256,
+    /// `CtMmb::root()` committing all appended `CtCertRecord` lifecycle leaves through block `H`.
+    pub ct_mmb_root: Hash256,
+}
+
+/// Exact incremental per-block mutation set produced by `QuantumTrustChain` (`RFC-002 §4.2`).
+///
+/// Replaces full-state `ChainLedgerSnapshot` cloning: `Some(v)` upserts a live record in
+/// `QtnStateDb`, `None` deletes an expired or zero-balance record (`DELEG = 0`, expired `DACME`),
+/// and `appended_ct_records` streams certificate issuance/revocation events to `CtMmb` in order.
+#[derive(Clone, Debug)]
+pub struct StateDelta {
+    pub global_economics: GlobalEconomicsState,
+    pub accounts: BTreeMap<AccountId, Option<PasskeyAccountState>>,
+    pub delegations: BTreeMap<(AccountId, AccountId), Option<u64>>,
+    pub reserve_rate_votes: BTreeMap<AccountId, Option<u64>>,
+    pub cert_states: BTreeMap<Hash256, PersistedCertState>,
+    pub identities: BTreeMap<String, Option<IdentityRegistration>>,
+    pub dacme_attestations: BTreeMap<Hash256, Option<u64>>,
+    pub l2_signers: BTreeMap<AccountId, L2SignerRegistration>,
+    pub committee_epochs: BTreeMap<ThresholdKeySlot, CommitteeEpochState>,
+    pub new_fraud_slashes: BTreeSet<(ThresholdKeySlot, u64, u32, AccountId)>,
+    pub appended_ct_records: Vec<CtCertRecord>,
+}
+
+impl StateDelta {
+    /// Encodes all mutations in this delta into a deterministically key-sorted batch of
+    /// `(QtnStateDb key, Option<encoded value>)` operations (`None` = delete).
+    pub fn to_kv_writes(&self) -> Result<Vec<(Hash256, Option<Vec<u8>>)>, String> {
+        let mut writes: BTreeMap<Hash256, Option<Vec<u8>>> = BTreeMap::new();
+        writes.insert(
+            global_state_key(),
+            Some(encode_global_value(&self.global_economics)?),
+        );
+        for (id, opt) in &self.accounts {
+            let val = match opt {
+                Some(acct) => Some(encode_acct_value(acct)?),
+                None => None,
+            };
+            writes.insert(acct_state_key(id), val);
+        }
+        for ((d, v), opt) in &self.delegations {
+            let val = match opt {
+                Some(amt) if *amt > 0 => Some(encode_deleg_value(d, v, *amt)),
+                _ => None,
+            };
+            writes.insert(deleg_state_key(d, v), val);
+        }
+        for (v, opt) in &self.reserve_rate_votes {
+            let val = opt.map(|rate| encode_rvote_value(v, rate));
+            writes.insert(rvote_state_key(v), val);
+        }
+        for (smt_key, cert) in &self.cert_states {
+            writes.insert(
+                cert_state_key(smt_key),
+                Some(encode_cert_value(smt_key, cert)?),
+            );
+        }
+        for (uri, opt) in &self.identities {
+            let val = match opt {
+                Some(reg) => Some(encode_ident_value(uri, reg)?),
+                None => None,
+            };
+            writes.insert(ident_state_key(uri), val);
+        }
+        for (digest, opt) in &self.dacme_attestations {
+            let val = opt.map(|exp| encode_dacme_value(digest, exp));
+            writes.insert(dacme_state_key(digest), val);
+        }
+        for (id, reg) in &self.l2_signers {
+            writes.insert(signer_state_key(id), Some(encode_signer_value(reg)?));
+        }
+        for (slot, state) in &self.committee_epochs {
+            writes.insert(comm_state_key(*slot), Some(encode_comm_value(state)?));
+        }
+        for &(slot, bundle_id, slot_idx, culprit) in &self.new_fraud_slashes {
+            writes.insert(
+                slash_state_key(slot, bundle_id, slot_idx, &culprit),
+                Some(encode_slash_value(slot, bundle_id, slot_idx, &culprit)),
+            );
+        }
+        Ok(writes.into_iter().collect())
+    }
+}
+
+// =============================================================================
+// Standalone Single-Host V8 State Commitment & Inclusion/Exclusion Proof
+// =============================================================================
+
+const STANDALONE_V8_EMPTY_ROOT_DOMAIN: &[u8] = b"QTN-STATE-ROOT-V8-EMPTY|";
+const STANDALONE_V8_LEAF_DOMAIN: &[u8] = b"QTN-STATE-LEAF-V8|";
+const STANDALONE_V8_NODE_DOMAIN: &[u8] = b"QTN-STATE-NODE-V8|";
+
+pub fn v8_kv_leaf_hash(key: &Hash256, value: &[u8]) -> Hash256 {
+    let mut h = Sha256::new();
+    h.update([0x00]);
+    h.update(STANDALONE_V8_LEAF_DOMAIN);
+    h.update(key);
+    h.update((value.len() as u64).to_be_bytes());
+    h.update(value);
+    h.finalize().into()
+}
+
+fn v8_node_hash(left: &Hash256, right: &Hash256) -> Hash256 {
+    let mut h = Sha256::new();
+    h.update([0x01]);
+    h.update(STANDALONE_V8_NODE_DOMAIN);
+    h.update(left);
+    h.update(right);
+    h.finalize().into()
+}
+
+/// Sibling step in a standalone V8 binary Merkle audit path.
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct V8MerkleStep {
+    #[cbor(key = 1)]
+    pub sibling: ByteArray<32>,
+    #[cbor(key = 2)]
+    pub sibling_is_left: bool,
+}
+
+/// Standalone V8 Merkle path authenticating a single `(key, value)` leaf at `leaf_index` out of
+/// `leaf_count` lexicographically sorted keys.
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct V8LeafMerklePath {
+    #[cbor(key = 1)]
+    pub key: ByteArray<32>,
+    #[cbor(key = 2)]
+    pub value: ByteBuf,
+    #[cbor(key = 3)]
+    pub leaf_index: u64,
+    #[cbor(key = 4)]
+    pub leaf_count: u64,
+    #[cbor(key = 5)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<V8MerkleStep>,
+}
+
+/// Verifiable V8 state proof over the unified `QTN-STATE-V8|<NS>|` keyspace (supports both
+/// inclusion of an active key-value pair and adjacent-key non-existence / exclusion!).
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub enum V8StateProof {
+    Inclusion(V8LeafMerklePath),
+    Exclusion {
+        /// Greatest active key strictly less than `queried_key` (`None` if `queried_key` precedes all active keys).
+        #[cbor(key = 1)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        left_neighbor: Option<V8LeafMerklePath>,
+        /// Smallest active key strictly greater than `queried_key` (`None` if `queried_key` follows all active keys).
+        #[cbor(key = 2)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        right_neighbor: Option<V8LeafMerklePath>,
+    },
+}
+
+fn compute_levels(leaves: &[Hash256]) -> Vec<Vec<Hash256>> {
+    if leaves.is_empty() {
+        return Vec::new();
+    }
+    let mut levels = vec![leaves.to_vec()];
+    while levels.last().unwrap().len() > 1 {
+        let cur = levels.last().unwrap();
+        let mut next = Vec::with_capacity(cur.len().div_ceil(2));
+        for pair in cur.chunks(2) {
+            if pair.len() == 2 {
+                next.push(v8_node_hash(&pair[0], &pair[1]));
+            } else {
+                next.push(pair[0]);
+            }
+        }
+        levels.push(next);
+    }
+    levels
+}
+
+pub fn compute_standalone_v8_state_root(kv_map: &BTreeMap<Hash256, Vec<u8>>) -> Hash256 {
+    if kv_map.is_empty() {
+        return Sha256::digest(STANDALONE_V8_EMPTY_ROOT_DOMAIN).into();
+    }
+    let leaves: Vec<Hash256> = kv_map
+        .iter()
+        .map(|(k, v)| v8_kv_leaf_hash(k, v))
+        .collect();
+    compute_levels(&leaves).pop().unwrap()[0]
+}
+
+fn build_leaf_path(
+    entries: &[(&Hash256, &Vec<u8>)],
+    levels: &[Vec<Hash256>],
+    mut idx: usize,
+) -> V8LeafMerklePath {
+    let (k, v) = entries[idx];
+    let leaf_index = idx as u64;
+    let leaf_count = entries.len() as u64;
+    let mut steps = Vec::with_capacity(levels.len().saturating_sub(1));
+    for level in &levels[..levels.len().saturating_sub(1)] {
+        let sib_idx = idx ^ 1;
+        if sib_idx < level.len() {
+            steps.push(V8MerkleStep {
+                sibling: ByteArray::new(level[sib_idx]),
+                sibling_is_left: sib_idx < idx,
+            });
+        }
+        idx /= 2;
+    }
+    V8LeafMerklePath {
+        key: ByteArray::new(*k),
+        value: ByteBuf::from((*v).clone()),
+        leaf_index,
+        leaf_count,
+        steps,
+    }
+}
+
+pub fn verify_v8_leaf_path(path: &V8LeafMerklePath, expected_root: &Hash256) -> bool {
+    if path.leaf_count == 0 || path.leaf_index >= path.leaf_count {
+        return false;
+    }
+    let mut idx = path.leaf_index;
+    let mut width = path.leaf_count;
+    let mut cur = v8_kv_leaf_hash(path.key.as_ref(), &path.value);
+    let mut steps = path.steps.iter();
+    while width > 1 {
+        let sib_idx = idx ^ 1;
+        if sib_idx < width {
+            let Some(step) = steps.next() else {
+                return false;
+            };
+            if step.sibling_is_left != (sib_idx < idx) {
+                return false;
+            }
+            cur = if step.sibling_is_left {
+                v8_node_hash(step.sibling.as_ref(), &cur)
+            } else {
+                v8_node_hash(&cur, step.sibling.as_ref())
+            };
+        }
+        idx /= 2;
+        width = width.div_ceil(2);
+    }
+    steps.next().is_none() && &cur == expected_root
+}
+
+/// Generates either an `Inclusion` or adjacent-key `Exclusion` proof for `queried_key` against `kv_map`.
+pub fn prove_standalone_v8_state_key(
+    kv_map: &BTreeMap<Hash256, Vec<u8>>,
+    queried_key: &Hash256,
+) -> V8StateProof {
+    if kv_map.is_empty() {
+        return V8StateProof::Exclusion {
+            left_neighbor: None,
+            right_neighbor: None,
+        };
+    }
+    let entries: Vec<(&Hash256, &Vec<u8>)> = kv_map.iter().collect();
+    let leaves: Vec<Hash256> = entries
+        .iter()
+        .map(|(k, v)| v8_kv_leaf_hash(k, v))
+        .collect();
+    let levels = compute_levels(&leaves);
+    match entries.binary_search_by(|(k, _)| (*k).cmp(queried_key)) {
+        Ok(idx) => V8StateProof::Inclusion(build_leaf_path(&entries, &levels, idx)),
+        Err(ins_idx) => {
+            let left_neighbor = ins_idx
+                .checked_sub(1)
+                .map(|li| build_leaf_path(&entries, &levels, li));
+            let right_neighbor =
+                (ins_idx < entries.len()).then(|| build_leaf_path(&entries, &levels, ins_idx));
+            V8StateProof::Exclusion {
+                left_neighbor,
+                right_neighbor,
+            }
+        }
+    }
+}
+
+/// Verifies a standalone `V8StateProof` against `expected_root` and returns `Some(&value)` for a
+/// valid inclusion proof, `None` for a valid exclusion proof, or `Err` if forged/malformed.
+pub fn verify_standalone_v8_state_proof<'a>(
+    proof: &'a V8StateProof,
+    queried_key: &Hash256,
+    expected_root: &Hash256,
+) -> Result<Option<&'a [u8]>, String> {
+    match proof {
+        V8StateProof::Inclusion(path) => {
+            if path.key.as_ref() != queried_key {
+                return Err("V8_STATE_PROOF_INVALID: inclusion key does not match queried key".into());
+            }
+            if !verify_v8_leaf_path(path, expected_root) {
+                return Err("V8_STATE_PROOF_INVALID: Merkle path does not reach state_root".into());
+            }
+            Ok(Some(path.value.as_slice()))
+        }
+        V8StateProof::Exclusion {
+            left_neighbor,
+            right_neighbor,
+        } => {
+            match (left_neighbor, right_neighbor) {
+                (None, None) => {
+                    let empty_root: Hash256 = Sha256::digest(STANDALONE_V8_EMPTY_ROOT_DOMAIN).into();
+                    if expected_root != &empty_root {
+                        return Err("V8_STATE_PROOF_INVALID: empty exclusion proof against non-empty state_root".into());
+                    }
+                    Ok(None)
+                }
+                (Some(left), None) => {
+                    if !verify_v8_leaf_path(left, expected_root) {
+                        return Err("V8_STATE_PROOF_INVALID: left neighbor path invalid".into());
+                    }
+                    if left.leaf_index + 1 != left.leaf_count || left.key.as_ref() >= queried_key {
+                        return Err("V8_STATE_PROOF_INVALID: left neighbor is not the final key < queried_key".into());
+                    }
+                    Ok(None)
+                }
+                (None, Some(right)) => {
+                    if !verify_v8_leaf_path(right, expected_root) {
+                        return Err("V8_STATE_PROOF_INVALID: right neighbor path invalid".into());
+                    }
+                    if right.leaf_index != 0 || right.key.as_ref() <= queried_key {
+                        return Err("V8_STATE_PROOF_INVALID: right neighbor is not index-0 key > queried_key".into());
+                    }
+                    Ok(None)
+                }
+                (Some(left), Some(right)) => {
+                    if !verify_v8_leaf_path(left, expected_root)
+                        || !verify_v8_leaf_path(right, expected_root)
+                    {
+                        return Err("V8_STATE_PROOF_INVALID: neighbor Merkle path invalid".into());
+                    }
+                    if left.leaf_count != right.leaf_count
+                        || left.leaf_index + 1 != right.leaf_index
+                        || left.key.as_ref() >= queried_key
+                        || right.key.as_ref() <= queried_key
+                    {
+                        return Err("V8_STATE_PROOF_INVALID: neighbors are not adjacent around queried_key".into());
+                    }
+                    Ok(None)
+                }
+            }
+        }
+    }
+}
+
+/// Rolling append-only accumulator used in standalone single-host `qtn-core` mode when Commonware
+/// `BlockMmb` / `CtMmb` are not attached.
+pub fn fold_standalone_append_root(domain: &[u8], prev_root: &Hash256, count: u64, payload: &[u8]) -> Hash256 {
+    let mut h = Sha256::new();
+    h.update(domain);
+    h.update(prev_root);
+    h.update(count.to_be_bytes());
+    h.update((payload.len() as u64).to_be_bytes());
+    h.update(payload);
+    h.finalize().into()
+}

@@ -2,7 +2,7 @@
 
 **[English](account-id-design.md) | [简体中文](account-id-design.zh-CN.md)** · [Whitepaper](whitepaper.md) · [Protocol Blueprint](blueprint.md) · [Governance & Roles](governance-and-roles.md) · [User Guide](user-guide.md) · [API Reference](api-reference.md)
 
-This document is the canonical specification for **QuantumTrust `AccountId`** (`qtn-core v0.5.0`, `STORAGE_SCHEMA_VERSION = 10`).
+This document is the canonical specification for **QuantumTrust `AccountId`** (`qtn-core v0.5.0`, `STORAGE_SCHEMA_VERSION = 11`).
 
 ---
 
@@ -334,8 +334,9 @@ sequenceDiagram
 | `QTN-SYSTEM-OPS-ROOT-V7\|` | `compute_system_ops_root()` (a block's system-op journal) |
 | `QTN-GATEWAY-OP-V7\|` | Unified gateway fee settlement digest |
 | `QTN-TX-SERIAL-V7\|` | `derive_serial_16(block_entropy, tx_index)` (threshold X.509 serials) |
-| `QTN-BLOCK-STATE-ROOT-V7\|` | `FinalizedPublicBlock::compute_state_root()` |
-| `QTN-BLOCK-HEADER-V7\|` | `FinalizedPublicBlock::header_hash()` |
+| `QTN-STATE-V8\|<NS>\|` | Unified 10-namespace `QtnStateDb` / `V8` hashed state keys ([RFC-002](storage-architecture-rfc.md)) |
+| `QTN-BLOCK-STATE-ROOT-V8\|` | `FinalizedPublicBlock::compute_state_root()` |
+| `QTN-BLOCK-HEADER-V8\|` | `FinalizedPublicBlock::header_hash()` |
 | `QTN-SIG-SHARE-V1\|` | `WireSigShareBundle` replica `COSE_Sign1` `external_aad` |
 | `QTN-WIRE-SIG-SHARE-DIGEST-V1\|` | `WireSigShareBundle::canonical_digest()` (signed payload & equivocation proof) |
 | `QTN-SLOT-MASK-V1\|` | `WireSlotMaskOpening` replica `COSE_Sign1` `external_aad` |

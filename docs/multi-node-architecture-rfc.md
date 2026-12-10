@@ -3,10 +3,10 @@
 **[English](multi-node-architecture-rfc.md) | [简体中文](multi-node-architecture-rfc.zh-CN.md)** · [Whitepaper](whitepaper.md) · [Blueprint](blueprint.md) · [Governance & Roles](governance-and-roles.md) · [User Guide](user-guide.md) · [AccountId Spec](account-id-design.md) · [API Reference](api-reference.md)
 
 - **Status**: **Implemented (M1, M2, M3 & M4 Completed on `main`)** — Ready for First Public Multi-Host Testnet Launch (External Audit & Track A HSM/CCADB Certification Gate Mainnet)
-- **Baseline**: `qtn-core v0.5.0` + `qtn-zk v0.5.0` + `qtn-mpc v0.5.0` + `qtn-node v0.5.0` (`STORAGE_SCHEMA_VERSION = 10`)
+- **Baseline**: `qtn-core v0.5.0` + `qtn-zk v0.5.0` + `qtn-mpc v0.5.0` + `qtn-node v0.5.0` (`STORAGE_SCHEMA_VERSION = 11`, [RFC-002](storage-architecture-rfc.md) Four-Pillar Storage)
 - **Core Stack**:
   - **Zero-Knowledge Proofs**: **Plonky3** (pure-Rust native AIR STARKs over Goldilocks + Poseidon2; post-quantum, transparent, no trusted setup)
-  - **Multi-Host BFT Consensus, P2P & Storage**: **Commonware** (`commonware-consensus::simplex`, `commonware-p2p`, `commonware-runtime` deterministic simulator, `commonware-storage` QMDB/MMR)
+  - **Multi-Host BFT Consensus, P2P & Storage**: **Commonware `2026.11.0`** (`commonware-consensus::simplex`, `commonware-p2p`, `commonware-runtime` deterministic + `storage::faulty` simulator, `commonware-storage` four-pillar `qmdb::current` + `mmb::full` + `archive` + `fixed::Journal`)
   - **Threshold Nonce & Rejection Sampling**: Workload stratification + **`arXiv:2601.20917` Profile P2** zero-hardware-trust offline MPC (`crates/qtn-mpc`)
   - **Public Testnet Launch Gate**: Complete M1–M4 end-to-end (no TEE Profile P1 detour) and pass deterministic Byzantine simulation + live multi-host fault testing before launching the first public multi-host testnet; external cryptographic audit and Track A HSM/CCADB certification gate mainnet launch.
 
@@ -232,7 +232,7 @@ The monolithic `qtn-core` daemon splits into three independent binaries with str
    - Serves RFC 8555 ACME v2, RFC 9773 ARI, `/chain/*`, and `/pki/*` endpoints.
    - Holds zero private key shares, generates zero plaintext nonces, and cannot execute privileged `SystemOp` mutations; any number of stateless gateways can be deployed horizontally.
 
-### 4.3 On-Chain Committee Epoch & Slashing State Machine (`STORAGE_SCHEMA_VERSION = 10`)
+### 4.3 On-Chain Committee Epoch & Slashing State Machine (`STORAGE_SCHEMA_VERSION = 11`)
 
 `QuantumTrustChain` tracks a unified `CommitteeEpochState` for each managed threshold key slot (`Root`, `ICA`, `VetKD`), committed inside `aux_root` and fully deterministic under `replay_block` and `replay_simplex_block`:
 

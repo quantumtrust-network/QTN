@@ -1,19 +1,17 @@
-//! 256-Level Sparse Merkle Certificate Transparency & Real-Time Revocation State Tree (v0.3.0).
+//! Path-Compressed Radix / Patricia Sparse Merkle Certificate Transparency & Revocation Tree.
 //!
 //! Uses RFC 6962 / RFC 9162 domain separation (`0x00` leaf, `0x01` internal node) over SHA3-256
-//! and bitmask-compressed audit paths.
+//! and bitmask-compressed audit paths (`CompressedSmtProof`, `QTCT` binary framing).
 //!
-//! ## Security & Scaling Notes (v0.3.0)
-//! - **`expires_at_height` is now committed inside `CtCertRecord::canonical_bytes()`**, preventing
-//!   relying TLS servers from forging arbitrary lifetimes during MTC handshake verification.
-//! - **Per-certificate `revocation_dates`** are stored so rebuilding X.509v2 CRLs preserves each
-//!   certificate's original RFC 5280 `revocationDate`.
-//! - **Honest proof-size scaling**: `CompressedSmtProof` carries a `110 B` fixed header plus
-//!   `32 B` per non-empty sibling (`~142–174 B` with 2–3 certs in tests; **`~748 B` at 1M certs**,
-//!   **`~854 B` at 10M certs**, **`~960 B` at 100M certs**).
-//! - **Prototype storage note**: Uncompacted in-memory `BTreeMap` stores 256 entries per leaf.
-//!   Production CQRP deployments must migrate to persistent storage with radix path compression
-//!   and an **append-only dense IETF PLANTS Merkle tree** for public browser MTC windows.
+//! ## Storage Refactoring (RFC-002)
+//! - Eliminates the uncompacted 256-level `nodes: BTreeMap<(u16, Hash256), Hash256>` (`256 * N`
+//!   intermediate entries in RAM) in favor of a path-compressed binary Patricia trie (`<= 2N - 1`
+//!   nodes total, zero empty or unary intermediate nodes).
+//! - Unary path segments fold against the precomputed `empty_hashes` table on the fly in
+//!   `O(log N)`, producing bit-for-bit identical 256-level roots and `CompressedSmtProof`s for
+//!   X.509v3 `1.3.6.1.4.1.56555.1.1` extensions and CQRP MTC handshakes at <1% of the memory footprint.
+//! - Multi-host validators persist authoritative certificate state in `QtnStateDb` (`CERT`
+//!   namespace -> `PersistedCertState`) and append lifecycle events to `CtMmb`.
 
 use cbor2::Cbor;
 use serde_bytes::{ByteArray, ByteBuf};
@@ -117,6 +115,59 @@ fn get_bit_msb(key: &Hash256, depth: usize) -> bool {
     ((byte >> shift) & 1) == 1
 }
 
+/// First bit index in `from_depth..256` where `a` and `b` differ, or `256` when identical.
+#[inline]
+fn first_diff_bit(a: &Hash256, b: &Hash256, from_depth: usize) -> usize {
+    let start_byte = from_depth / 8;
+    for byte_idx in start_byte..32 {
+        let mut xor = a[byte_idx] ^ b[byte_idx];
+        if byte_idx == start_byte {
+            let skip = from_depth % 8;
+            if skip > 0 {
+                xor &= 0xFFu8 >> skip;
+            }
+        }
+        if xor != 0 {
+            return byte_idx * 8 + (xor.leading_zeros() as usize);
+        }
+    }
+    256
+}
+
+#[inline]
+fn prefix_key(key: &Hash256, bit_len: usize) -> Hash256 {
+    let mut out = [0u8; 32];
+    let full_bytes = bit_len / 8;
+    let rem_bits = bit_len % 8;
+    out[..full_bytes].copy_from_slice(&key[..full_bytes]);
+    if rem_bits > 0 && full_bytes < 32 {
+        let mask = !((1u8 << (8 - rem_bits)) - 1);
+        out[full_bytes] = key[full_bytes] & mask;
+    }
+    out
+}
+
+/// Folds a subtree hash at `from_depth` up to `to_depth` (`to_depth <= from_depth`) along unary
+/// empty-sibling edges of `key`.
+#[inline]
+fn fold_unary(
+    mut cur: Hash256,
+    from_depth: usize,
+    to_depth: usize,
+    key: &Hash256,
+    empty_hashes: &[Hash256; 257],
+) -> Hash256 {
+    for d in (to_depth..from_depth).rev() {
+        let empty = &empty_hashes[d + 1];
+        cur = if get_bit_msb(key, d) {
+            hash_internal(empty, &cur)
+        } else {
+            hash_internal(&cur, empty)
+        };
+    }
+    cur
+}
+
 /// Compact bitmask-compressed Sparse Merkle Inclusion / Status Proof.
 /// Fixed header is `110` bytes + `32 * non_empty_siblings.len()` bytes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -213,14 +264,121 @@ pub struct SmtTreeSnapshot {
     pub revocation_dates: Vec<(Bytes32, String)>,
 }
 
-#[derive(Clone)]
-pub struct SparseMerklePkiTree {
-    pub empty_hashes: [Hash256; 257],
-    nodes: BTreeMap<(u16, Hash256), Hash256>,
-    pub records: BTreeMap<Hash256, CtCertRecord>,
-    /// Preserves original RFC 5280 `revocationDate` per certificate key.
-    pub revocation_dates: BTreeMap<Hash256, String>,
-    pub block_height: u64,
+/// Path-compressed binary Patricia node storing only populated leaves and true branching splits
+/// (`<= 2N - 1` nodes for `N` certificates; zero unary intermediate nodes).
+#[derive(Clone, Debug)]
+enum PatriciaNode {
+    Leaf {
+        key: Hash256,
+        leaf_hash: Hash256,
+    },
+    Branch {
+        split_depth: u16,
+        prefix: Hash256,
+        node_hash: Hash256,
+        left: Box<PatriciaNode>,
+        right: Box<PatriciaNode>,
+    },
+}
+
+impl PatriciaNode {
+    #[inline]
+    fn representative_key(&self) -> &Hash256 {
+        match self {
+            Self::Leaf { key, .. } => key,
+            Self::Branch { prefix, .. } => prefix,
+        }
+    }
+
+    #[inline]
+    fn node_depth(&self) -> usize {
+        match self {
+            Self::Leaf { .. } => 256,
+            Self::Branch { split_depth, .. } => *split_depth as usize,
+        }
+    }
+
+    #[inline]
+    fn raw_hash(&self) -> Hash256 {
+        match self {
+            Self::Leaf { leaf_hash, .. } => *leaf_hash,
+            Self::Branch { node_hash, .. } => *node_hash,
+        }
+    }
+
+    #[inline]
+    fn hash_at(&self, target_depth: usize, empty_hashes: &[Hash256; 257]) -> Hash256 {
+        debug_assert!(target_depth <= self.node_depth());
+        fold_unary(
+            self.raw_hash(),
+            self.node_depth(),
+            target_depth,
+            self.representative_key(),
+            empty_hashes,
+        )
+    }
+
+    fn insert(
+        self,
+        cur_depth: usize,
+        key: Hash256,
+        leaf_hash: Hash256,
+        empty_hashes: &[Hash256; 257],
+    ) -> Self {
+        let nd = self.node_depth();
+        let diff = first_diff_bit(self.representative_key(), &key, cur_depth);
+        if diff < nd {
+            let new_leaf = Box::new(Self::Leaf { key, leaf_hash });
+            let (left, right) = if get_bit_msb(&key, diff) {
+                (Box::new(self), new_leaf)
+            } else {
+                (new_leaf, Box::new(self))
+            };
+            let left_h = left.hash_at(diff + 1, empty_hashes);
+            let right_h = right.hash_at(diff + 1, empty_hashes);
+            return Self::Branch {
+                split_depth: diff as u16,
+                prefix: prefix_key(&key, diff),
+                node_hash: hash_internal(&left_h, &right_h),
+                left,
+                right,
+            };
+        }
+
+        match self {
+            Self::Leaf { .. } => Self::Leaf { key, leaf_hash },
+            Self::Branch {
+                split_depth,
+                prefix,
+                mut left,
+                mut right,
+                ..
+            } => {
+                let sd = split_depth as usize;
+                if get_bit_msb(&key, sd) {
+                    *right = right.insert(sd + 1, key, leaf_hash, empty_hashes);
+                } else {
+                    *left = left.insert(sd + 1, key, leaf_hash, empty_hashes);
+                }
+                let left_h = left.hash_at(sd + 1, empty_hashes);
+                let right_h = right.hash_at(sd + 1, empty_hashes);
+                Self::Branch {
+                    split_depth,
+                    prefix,
+                    node_hash: hash_internal(&left_h, &right_h),
+                    left,
+                    right,
+                }
+            }
+        }
+    }
+
+    fn node_count(&self) -> usize {
+        match self {
+            Self::Leaf { .. } => 1,
+            Self::Branch { left, right, .. } => 1 + left.node_count() + right.node_count(),
+        }
+    }
 }
 
 pub fn compute_empty_hashes() -> [Hash256; 257] {
@@ -231,34 +389,25 @@ pub fn compute_empty_hashes() -> [Hash256; 257] {
     table
 }
 
-fn prefix_key(key: &Hash256, depth: usize) -> Hash256 {
-    if depth == 0 {
-        return [0u8; 32];
-    }
-    let mut out = [0u8; 32];
-    let full_bytes = depth / 8;
-    out[..full_bytes].copy_from_slice(&key[..full_bytes]);
-    let rem_bits = depth % 8;
-    if rem_bits > 0 {
-        let mask = !((1u8 << (8 - rem_bits)) - 1);
-        out[full_bytes] = key[full_bytes] & mask;
-    }
-    out
-}
-
-fn flip_last_bit_of_prefix(prefix: &Hash256, depth_plus_1: usize) -> Hash256 {
-    let mut sib = *prefix;
-    let bit_pos = depth_plus_1 - 1;
-    sib[bit_pos / 8] ^= 1u8 << (7 - (bit_pos % 8));
-    sib
+#[derive(Clone)]
+pub struct SparseMerklePkiTree {
+    pub empty_hashes: [Hash256; 257],
+    trie_root: Option<PatriciaNode>,
+    cached_root: Hash256,
+    pub records: BTreeMap<Hash256, CtCertRecord>,
+    /// Preserves original RFC 5280 `revocationDate` per certificate key.
+    pub revocation_dates: BTreeMap<Hash256, String>,
+    pub block_height: u64,
 }
 
 impl SparseMerklePkiTree {
     pub fn new() -> Self {
         let empty_hashes = compute_empty_hashes();
+        let cached_root = empty_hashes[0];
         Self {
             empty_hashes,
-            nodes: BTreeMap::new(),
+            trie_root: None,
+            cached_root,
             records: BTreeMap::new(),
             revocation_dates: BTreeMap::new(),
             block_height: 0,
@@ -266,10 +415,12 @@ impl SparseMerklePkiTree {
     }
 
     pub fn root(&self) -> Hash256 {
-        *self
-            .nodes
-            .get(&(0, [0u8; 32]))
-            .unwrap_or(&self.empty_hashes[0])
+        self.cached_root
+    }
+
+    /// Total allocated Patricia trie nodes (`0` when empty, `<= 2 * records.len() - 1` otherwise).
+    pub fn allocated_node_count(&self) -> usize {
+        self.trie_root.as_ref().map_or(0, PatriciaNode::node_count)
     }
 
     /// Exports compact self-verifying snapshot entries (key -> record, revocation dates, height, root).
@@ -290,7 +441,7 @@ impl SparseMerklePkiTree {
         }
     }
 
-    /// Rebuilds the 256-level SMT deterministically from persisted leaf records and verifies root equality.
+    /// Rebuilds the compressed Patricia SMT deterministically from persisted leaf records and verifies root equality.
     pub fn from_snapshot(snap: SmtTreeSnapshot) -> Result<Self, String> {
         let mut tree = Self::new();
         for (k, rec) in snap.records {
@@ -308,27 +459,15 @@ impl SparseMerklePkiTree {
 
     pub fn upsert_record(&mut self, key: Hash256, record: CtCertRecord, new_height: u64) -> Hash256 {
         self.block_height = new_height;
-        let mut cur_hash = record.leaf_hash();
+        let leaf_hash = record.leaf_hash();
         self.records.insert(key, record);
-        self.nodes.insert((256, key), cur_hash);
-
-        for depth in (0..256).rev() {
-            let child_prefix = prefix_key(&key, depth + 1);
-            let sib_prefix = flip_last_bit_of_prefix(&child_prefix, depth + 1);
-            let sib_hash = *self
-                .nodes
-                .get(&((depth + 1) as u16, sib_prefix))
-                .unwrap_or(&self.empty_hashes[depth + 1]);
-
-            cur_hash = if get_bit_msb(&key, depth) {
-                hash_internal(&sib_hash, &cur_hash)
-            } else {
-                hash_internal(&cur_hash, &sib_hash)
-            };
-            let parent_prefix = prefix_key(&key, depth);
-            self.nodes.insert((depth as u16, parent_prefix), cur_hash);
-        }
-        cur_hash
+        let next_root = match self.trie_root.take() {
+            None => PatriciaNode::Leaf { key, leaf_hash },
+            Some(existing) => existing.insert(0, key, leaf_hash, &self.empty_hashes),
+        };
+        self.cached_root = next_root.hash_at(0, &self.empty_hashes);
+        self.trie_root = Some(next_root);
+        self.cached_root
     }
 
     /// Inserts or updates a record while refusing to overwrite an already-revoked entry back to
@@ -407,17 +546,49 @@ impl SparseMerklePkiTree {
 
     pub fn generate_proof(&self, key: &Hash256) -> CompressedSmtProof {
         let mut bitmap = [0u8; 32];
-        let mut non_empty_siblings = Vec::new();
+        let mut top_down_siblings: Vec<(usize, Hash256)> = Vec::new();
 
-        for depth in (0..256).rev() {
-            let child_prefix = prefix_key(key, depth + 1);
-            let sib_prefix = flip_last_bit_of_prefix(&child_prefix, depth + 1);
-            if let Some(&sib_hash) = self.nodes.get(&((depth + 1) as u16, sib_prefix)) {
-                if sib_hash != self.empty_hashes[depth + 1] {
-                    bitmap[depth / 8] |= 1u8 << (7 - (depth % 8));
-                    non_empty_siblings.push(sib_hash);
+        if let Some(mut cur) = self.trie_root.as_ref() {
+            let mut cur_depth = 0usize;
+            loop {
+                let nd = cur.node_depth();
+                let diff = first_diff_bit(cur.representative_key(), key, cur_depth);
+                if diff < nd {
+                    let sib_hash = cur.hash_at(diff + 1, &self.empty_hashes);
+                    if sib_hash != self.empty_hashes[diff + 1] {
+                        top_down_siblings.push((diff, sib_hash));
+                    }
+                    break;
+                }
+                match cur {
+                    PatriciaNode::Leaf { .. } => break,
+                    PatriciaNode::Branch {
+                        split_depth,
+                        left,
+                        right,
+                        ..
+                    } => {
+                        let sd = *split_depth as usize;
+                        let (next_child, sib_child) = if get_bit_msb(key, sd) {
+                            (right.as_ref(), left.as_ref())
+                        } else {
+                            (left.as_ref(), right.as_ref())
+                        };
+                        let sib_hash = sib_child.hash_at(sd + 1, &self.empty_hashes);
+                        if sib_hash != self.empty_hashes[sd + 1] {
+                            top_down_siblings.push((sd, sib_hash));
+                        }
+                        cur = next_child;
+                        cur_depth = sd + 1;
+                    }
                 }
             }
+        }
+
+        let mut non_empty_siblings = Vec::with_capacity(top_down_siblings.len());
+        for (depth, sib_hash) in top_down_siblings.into_iter().rev() {
+            bitmap[depth / 8] |= 1u8 << (7 - (depth % 8));
+            non_empty_siblings.push(sib_hash);
         }
 
         CompressedSmtProof {

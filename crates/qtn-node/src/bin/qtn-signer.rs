@@ -1,8 +1,10 @@
-//! `qtn-signer` — Isolated L2 Threshold CA & `PQ-vetKD` Signer Binary (`RFC-001` §4.2).
+//! `qtn-signer` — Isolated L2 Threshold CA & `PQ-vetKD` Signer Binary
+//! (`RFC-001` §4.2 & `RFC-002` §6).
 //!
 //! Security & process isolation boundary:
-//! - Holds ONLY THIS replica's encrypted `signer_vault.enc` (`0o600`, `ChaCha20-Poly1305` +
-//!   100k-round SHA3-256 KDF) and its `fsync`ed append-only WAL (`wal/signer-{node_id}.wal`).
+//! - Holds ONLY THIS replica's encrypted vault inside Commonware ping-pong [`Metadata`]
+//!   (`ChaCha20-Poly1305` + 100k-round SHA3-256 KDF + `CRC32`) and its fixed-frame `CRC32`-verified
+//!   append-only Nonce WAL (`journal::contiguous::fixed::Journal<E, ConsumedNonceFrame>`, `29 B`).
 //! - **Never** reads `devnet_keys.cbor`, **never** holds L1 consensus validator keys, and
 //!   **never** blind-signs gateway-supplied TBS bytes (all issuance orders are locally verified
 //!   via `qtn_node::local_tbs` against finalized L1 Simplex `ML-DSA-65` certificates, per-SAN
@@ -11,6 +13,7 @@
 //!   L1 blocks.
 
 use commonware_cryptography::Signer as _;
+use commonware_runtime::{tokio as cw_tokio, Runner as _, Supervisor as _};
 use qtn_core::{
     chain_kernel::{derive_account_id, CosePasskeyAlg},
     committee::ThresholdKeySlot,
@@ -31,6 +34,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 use zeroize::Zeroizing;
 
+const SIGNER_PARTITION_PREFIX: &str = "qtn-signer";
+
 const USAGE: &str = "\
 qtn-signer — QuantumTrust Network Isolated L2 Threshold & PQ-vetKD Signer
 
@@ -41,9 +46,9 @@ USAGE:
   qtn-signer --vault-dir <DIR> --validator-rpc <HOST:PORT> [--bind <IP:PORT>]
 
 OPTIONS:
-  --vault-dir <DIR>            Directory holding signer_vault.enc and wal/ (default: ./qtn-signer-vault)
+  --vault-dir <DIR>            Directory holding Commonware Metadata vault & fixed::Journal Nonce WAL (default: ./qtn-signer-vault)
   --passphrase-env <ENV>       Environment variable containing vault passphrase (default: QTN_SIGNER_PASSPHRASE)
-  --init-vault                 Generate fresh isolated ML-DSA-65 + ML-KEM-768 keys in signer_vault.enc
+  --init-vault                 Generate fresh isolated ML-DSA-65 + ML-KEM-768 keys in encrypted Commonware Metadata vault
   --inspect-vault              Decrypt vault and print public identity metadata (zero secrets), then exit
   --mpc-self-test              Run an isolated 3-of-5 Profile P2 dealerless DKG + Nonce MPC + private rejection check
   --node-id <U32>              1-based replica NodeId for --init-vault (default: 1)
@@ -248,78 +253,98 @@ fn main() {
         .file_name()
         .and_then(|s| s.to_str())
         .is_some_and(|n| n == "devnet_keys.cbor")
+        || vault_dir.join("devnet_keys.cbor").exists()
     {
         eprintln!(
-            "error: SECURITY_BOUNDARY: qtn-signer refuses legacy devnet_keys.cbor; use an isolated --vault-dir containing signer_vault.enc"
+            "error: SECURITY_BOUNDARY: qtn-signer refuses legacy devnet_keys.cbor; use an isolated --vault-dir"
         );
         std::process::exit(2);
     }
 
     let passphrase = read_passphrase(&passphrase_env);
+    let vault_dir_display = vault_dir.display().to_string();
+    let rt_cfg = cw_tokio::Config::default().with_storage_directory(vault_dir);
+    let runner = cw_tokio::Runner::new(rt_cfg);
 
     if init_vault {
         if node_id == 0 {
             eprintln!("error: --node-id must be >= 1");
             std::process::exit(2);
         }
-        let data = SignerVaultData::generate_fresh(
-            node_id,
-            key_slot,
-            epoch,
-            Vec::new(),
-            Vec::new(),
-            BTreeMap::new(),
-        );
-        let vault = IsolatedSignerVault::create(&vault_dir, data, &passphrase).unwrap_or_else(|e| {
-            eprintln!("error: failed to initialize signer_vault.enc: {e}");
-            std::process::exit(1);
+        runner.start(|context| async move {
+            let data = SignerVaultData::generate_fresh(
+                node_id,
+                key_slot,
+                epoch,
+                Vec::new(),
+                Vec::new(),
+                BTreeMap::new(),
+            );
+            let vault = IsolatedSignerVault::create(
+                context.child("vault"),
+                SIGNER_PARTITION_PREFIX,
+                data,
+                &passphrase,
+            )
+            .await
+            .unwrap_or_else(|e| {
+                eprintln!("error: failed to initialize signer vault in {vault_dir_display}: {e}");
+                std::process::exit(1);
+            });
+            let auth_pk = MlDsa65PrivateKey::from_seed_bytes(*vault.data.auth_sk_seed).public_key();
+            let acct = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, auth_pk.as_array(), 0);
+            println!("initialized isolated Commonware signer vault at {vault_dir_display}");
+            println!("node_id={}", vault.data.node_id);
+            println!("key_slot={:?}", vault.data.key_slot);
+            println!("epoch={}", vault.data.epoch);
+            println!("signer_account_id={acct}");
+            println!("auth_ml_dsa_65_pk_hex={}", hex::encode(auth_pk.as_array()));
+            println!("kem_ml_kem_768_ek_hex={}", hex::encode(&vault.data.kem_ek));
         });
-        let auth_pk = MlDsa65PrivateKey::from_seed_bytes(*vault.data.auth_sk_seed).public_key();
-        let acct = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, auth_pk.as_array(), 0);
-        println!(
-            "initialized isolated signer_vault.enc at {}",
-            IsolatedSignerVault::vault_file_path(&vault_dir).display()
-        );
-        println!("node_id={}", vault.data.node_id);
-        println!("key_slot={:?}", vault.data.key_slot);
-        println!("epoch={}", vault.data.epoch);
-        println!("signer_account_id={acct}");
-        println!("auth_ml_dsa_65_pk_hex={}", hex::encode(auth_pk.as_array()));
-        println!("kem_ml_kem_768_ek_hex={}", hex::encode(&vault.data.kem_ek));
         return;
     }
 
-    let vault = IsolatedSignerVault::open(&vault_dir, &passphrase).unwrap_or_else(|e| {
-        eprintln!("error: failed to open signer_vault.enc: {e}");
-        std::process::exit(1);
-    });
-    let auth_pk = MlDsa65PrivateKey::from_seed_bytes(*vault.data.auth_sk_seed).public_key();
-    let acct = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, auth_pk.as_array(), 0);
-
     if inspect_vault {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&json!({
-                "role": "qtn-signer",
-                "version": env!("CARGO_PKG_VERSION"),
-                "node_id": vault.data.node_id,
-                "key_slot": format!("{:?}", vault.data.key_slot),
-                "epoch": vault.data.epoch,
-                "signer_account_id": acct.to_string(),
-                "auth_ml_dsa_65_pk_hex": hex::encode(auth_pk.as_array()),
-                "kem_ml_kem_768_ek_hex": hex::encode(&vault.data.kem_ek),
-                "has_active_share": !vault.data.share_coeffs.is_empty(),
-                "pairwise_peers": vault.data.pairwise_seeds.len(),
-                "wal_consumed_bundles": vault.consumed_bundle_count(),
-                "wal_consumed_vetkd_sessions": vault.consumed_vetkd_count(),
-                "blind_signing_allowed": false,
-                "mpc_profile": "arXiv:2601.20917-P2",
-                "dealerless_nonce_mpc": true,
-                "private_rejection_mpc": true,
-                "vetkd_ciphertext_air": "plonky3-tight-eta3",
-            }))
-            .unwrap()
-        );
+        runner.start(|context| async move {
+            let vault = IsolatedSignerVault::open(
+                context.child("vault"),
+                SIGNER_PARTITION_PREFIX,
+                &passphrase,
+            )
+            .await
+            .unwrap_or_else(|e| {
+                eprintln!("error: failed to open signer vault in {vault_dir_display}: {e}");
+                std::process::exit(1);
+            });
+            let auth_pk = MlDsa65PrivateKey::from_seed_bytes(*vault.data.auth_sk_seed).public_key();
+            let acct = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, auth_pk.as_array(), 0);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "role": "qtn-signer",
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "node_id": vault.data.node_id,
+                    "key_slot": format!("{:?}", vault.data.key_slot),
+                    "epoch": vault.data.epoch,
+                    "signer_account_id": acct.to_string(),
+                    "auth_ml_dsa_65_pk_hex": hex::encode(auth_pk.as_array()),
+                    "kem_ml_kem_768_ek_hex": hex::encode(&vault.data.kem_ek),
+                    "has_active_share": !vault.data.share_coeffs.is_empty(),
+                    "pairwise_peers": vault.data.pairwise_seeds.len(),
+                    "wal_backend": "commonware::journal::contiguous::fixed::Journal<ConsumedNonceFrame>",
+                    "wal_frame_bytes": 29,
+                    "wal_frames_total": vault.wal_frame_count(),
+                    "wal_consumed_bundles": vault.consumed_bundle_count(),
+                    "wal_consumed_vetkd_sessions": vault.consumed_vetkd_count(),
+                    "blind_signing_allowed": false,
+                    "mpc_profile": "arXiv:2601.20917-P2",
+                    "dealerless_nonce_mpc": true,
+                    "private_rejection_mpc": true,
+                    "vetkd_ciphertext_air": "plonky3-tight-eta3",
+                }))
+                .unwrap()
+            );
+        });
         return;
     }
 
@@ -335,59 +360,86 @@ fn main() {
         .trim_end_matches('/')
         .to_string();
 
-    let listener = TcpListener::bind(bind_addr).unwrap_or_else(|e| {
-        eprintln!("error: bind qtn-signer status listener {bind_addr}: {e}");
-        std::process::exit(1);
-    });
-    println!(
-        "qtn-signer {} running | node_id={} | epoch={} | account={} | bind={} | validator_rpc={} | no_blind_signing=true",
-        env!("CARGO_PKG_VERSION"),
-        vault.data.node_id,
-        vault.data.epoch,
-        acct,
-        listener.local_addr().unwrap(),
-        upstream_clean,
-    );
+    runner.start(|context| async move {
+        let vault = IsolatedSignerVault::open(
+            context.child("vault"),
+            SIGNER_PARTITION_PREFIX,
+            &passphrase,
+        )
+        .await
+        .unwrap_or_else(|e| {
+            eprintln!("error: failed to open signer vault in {vault_dir_display}: {e}");
+            std::process::exit(1);
+        });
+        let auth_pk = MlDsa65PrivateKey::from_seed_bytes(*vault.data.auth_sk_seed).public_key();
+        let acct = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, auth_pk.as_array(), 0);
+        let node_id = vault.data.node_id;
+        let epoch = vault.data.epoch;
+        let consumed_bundles = vault.consumed_bundle_count();
+        let consumed_vetkd = vault.consumed_vetkd_count();
+        let wal_frames = vault.wal_frame_count();
 
-    for conn in listener.incoming().flatten() {
-        let mut stream = conn;
-        let validator_height = match forward_http_once(
-            &upstream_clean,
-            "GET",
-            "/rpc/status",
-            "",
-            &[],
-            Duration::from_secs(2),
-        ) {
-            Ok((200, _, _, body)) => serde_json::from_slice::<serde_json::Value>(&body)
-                .ok()
-                .and_then(|v| v.get("height").and_then(|h| h.as_u64())),
-            _ => None,
-        };
-        let payload = serde_json::to_vec(&json!({
-            "status": "ok",
-            "role": "qtn-signer",
-            "version": env!("CARGO_PKG_VERSION"),
-            "node_id": vault.data.node_id,
-            "epoch": vault.data.epoch,
-            "signer_account_id": acct.to_string(),
-            "blind_signing_allowed": false,
-            "mpc_profile": "arXiv:2601.20917-P2",
-            "dealerless_nonce_mpc": true,
-            "private_rejection_mpc": true,
-            "vetkd_ciphertext_air": "plonky3-tight-eta3",
-            "wal_consumed_bundles": vault.consumed_bundle_count(),
-            "wal_consumed_vetkd_sessions": vault.consumed_vetkd_count(),
-            "validator_rpc": upstream_clean,
-            "observed_l1_height": validator_height,
-        }))
-        .unwrap_or_else(|_| b"{}".to_vec());
-        let resp = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            payload.len()
+        let listener = TcpListener::bind(bind_addr).unwrap_or_else(|e| {
+            eprintln!("error: bind qtn-signer status listener {bind_addr}: {e}");
+            std::process::exit(1);
+        });
+        println!(
+            "qtn-signer {} running | node_id={} | epoch={} | account={} | bind={} | validator_rpc={} | wal_frames={} | no_blind_signing=true",
+            env!("CARGO_PKG_VERSION"),
+            node_id,
+            epoch,
+            acct,
+            listener.local_addr().unwrap(),
+            upstream_clean,
+            wal_frames,
         );
-        let _ = stream.write_all(resp.as_bytes());
-        let _ = stream.write_all(&payload);
-        let _ = stream.flush();
-    }
+
+        let (done_tx, done_rx) = futures::channel::oneshot::channel::<()>();
+        std::thread::spawn(move || {
+            for conn in listener.incoming().flatten() {
+                let mut stream = conn;
+                let validator_height = match forward_http_once(
+                    &upstream_clean,
+                    "GET",
+                    "/rpc/status",
+                    "",
+                    &[],
+                    Duration::from_secs(2),
+                ) {
+                    Ok((200, _, _, body)) => serde_json::from_slice::<serde_json::Value>(&body)
+                        .ok()
+                        .and_then(|v| v.get("height").and_then(|h| h.as_u64())),
+                    _ => None,
+                };
+                let payload = serde_json::to_vec(&json!({
+                    "status": "ok",
+                    "role": "qtn-signer",
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "node_id": node_id,
+                    "epoch": epoch,
+                    "signer_account_id": acct.to_string(),
+                    "blind_signing_allowed": false,
+                    "mpc_profile": "arXiv:2601.20917-P2",
+                    "dealerless_nonce_mpc": true,
+                    "private_rejection_mpc": true,
+                    "vetkd_ciphertext_air": "plonky3-tight-eta3",
+                    "wal_backend": "commonware::journal::contiguous::fixed::Journal<ConsumedNonceFrame>",
+                    "wal_frames_total": wal_frames,
+                    "wal_consumed_bundles": consumed_bundles,
+                    "wal_consumed_vetkd_sessions": consumed_vetkd,
+                    "validator_height": validator_height,
+                }))
+                .unwrap_or_else(|_| b"{}".to_vec());
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(&payload);
+                let _ = stream.flush();
+            }
+            let _ = done_tx.send(());
+        });
+        let _ = done_rx.await;
+    });
 }

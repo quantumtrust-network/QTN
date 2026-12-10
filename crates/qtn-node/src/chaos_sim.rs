@@ -18,9 +18,10 @@
 //!        pk-only `HighBits` check) + `RespondSigningDispute` carrying a real **Plonky3
 //!        `SignDisputeAir` STARK proof** + `COSE_Sign1` `WirePairwiseMaskOpening`.
 //!     Links for `idx 60..64` then heal; partitioned validators catch up with **zero forks**.
-//!   - Wave 3 (**Cold Restart from `QMDB`/`MMR`**): validator `idx 21` crashes and reopens its
-//!     persisted `QtnQmdbMmrStore` partition, verifying byte-identical height, `V7` state root,
-//!     `Block MMR` inclusion proof, and slashed balances while all honest bonds remain untouched.
+//!   - Wave 3 (**Cold Restart from `QtnStorageEngine`**): validator `idx 21` crashes and reopens its
+//!     persisted four-pillar `QtnStorageEngine` partition, verifying byte-identical height, `V8`
+//!     `QtnStateDb::root()` (`KeyValueProof` + `ExclusionProof`), `BlockMmb` inclusion proof, and
+//!     slashed balances while all honest bonds remain untouched.
 //! - **13 L2 Signers (`9-of-13` Committee Full Adversarial Lifecycle)**:
 //!   - Malicious `SubmitReshareDealing` (valid Plonky3 `ReshareDealAir` proof paired with a
 //!     corrupted `ML-KEM-768` ciphertext) → `FileReshareComplaint` → `RespondReshareComplaint`
@@ -43,7 +44,7 @@ use crate::mldsa_scheme::{
 use crate::pq_transport::{
     CH_BACKFILL, CH_CONSENSUS_CERTS, CH_CONSENSUS_RESOLVER, CH_CONSENSUS_VOTES,
 };
-use crate::storage_engine::QtnQmdbMmrStore;
+use crate::storage_engine::QtnStorageEngine;
 use commonware_codec::{DecodeExt, Encode};
 use commonware_consensus::simplex::types::{Notarize, Proposal, Vote};
 use commonware_cryptography::{sha256::Digest as Sha256Digest, Signer as _};
@@ -766,9 +767,10 @@ pub fn run_64_l1_13_l2_byzantine_chaos_with_fixtures(
 
             let (commit_opt, committer_handle) = if i == 21 || i == 60 {
                 let (c_tx, c_rx) = futures::channel::mpsc::unbounded();
-                let store = QtnQmdbMmrStore::open(vctx.child("store"), &format!("chaos-val-{i}"))
-                    .await
-                    .unwrap();
+                let store =
+                    QtnStorageEngine::open_simulation(vctx.child("store"), &format!("chaos-val-{i}"))
+                        .await
+                        .unwrap();
                 let h = spawn_qmdb_committer(
                     vctx.child("committer"),
                     store,
@@ -780,7 +782,10 @@ pub fn run_64_l1_13_l2_byzantine_chaos_with_fixtures(
                 (None, None)
             };
 
-            let automaton = QtnSimplexAutomaton::new(Arc::clone(&state), bf_tx, commit_opt);
+            let mut automaton = QtnSimplexAutomaton::new(Arc::clone(&state), bf_tx, commit_opt);
+            if i == 21 || i == 60 {
+                automaton = automaton.with_observer_only_archive();
+            }
             let bf_h = spawn_backfill_actor(vctx.child("backfill"), automaton.clone(), bf_rx);
             let eng_h = start_simplex_engine(
                 vctx.child("engine"),
@@ -1094,36 +1099,42 @@ pub fn run_64_l1_13_l2_byzantine_chaos_with_fixtures(
         states.remove(&21);
         context.sleep(Duration::from_millis(50)).await;
 
-        let reopened = QtnQmdbMmrStore::open(context.child("val21_cold_restart"), "chaos-val-21")
-            .await
-            .expect("cold restart reopen QMDB/MMR for val-21");
-        let (meta, recovered_snap) = reopened
-            .load_latest_checkpoint()
+        let reopened =
+            QtnStorageEngine::open_simulation(context.child("val21_cold_restart"), "chaos-val-21")
+                .await
+                .expect("cold restart reopen four-pillar QtnStorageEngine for val-21");
+        let mut restored_chain = template
+            .instantiate_chain(&template.genesis_snapshot)
+            .expect("instantiate base chain for cold restart");
+        let anchor = reopened
+            .restore_chain_state(&mut restored_chain)
             .await
             .unwrap()
-            .expect("QMDB checkpoint must survive cold restart");
-        assert!(meta.height >= heal_target as u64);
-        assert_eq!(recovered_snap.height, meta.height);
-        let rec_val0_bond = recovered_snap
-            .accounts
-            .iter()
-            .find(|a| a.account_id == l1_acct_vec[0])
-            .unwrap()
-            .locked_bond_uqtn;
-        assert_eq!(rec_val0_bond, INITIAL_BOND / 2);
+            .expect("QtnStateDb CommitAnchor must survive cold restart");
+        assert!(anchor.height >= heal_target as u64);
+        assert_eq!(restored_chain.height, anchor.height);
+        assert_eq!(
+            restored_chain.accounts[&l1_acct_vec[0]].locked_bond_uqtn,
+            INITIAL_BOND / 2
+        );
 
-        let mmr_proof = reopened
+        let val0_key = qtn_core::state_delta::acct_state_key(&l1_acct_vec[0]);
+        let (root_for_val0, val0_proof) = reopened.prove_state_key(&val0_key).await.unwrap();
+        assert_eq!(root_for_val0, reopened.state_root());
+        assert!(val0_proof.verify(&val0_key, &root_for_val0).unwrap().is_some());
+
+        let mmb_proof = reopened
             .prove_block_inclusion(0)
             .await
-            .expect("Block #1 MMR inclusion proof must exist after cold restart");
-        let mmr_root = reopened.block_mmr_root().expect("block MMR root");
-        let mmr_ok = QtnQmdbMmrStore::<deterministic::Context>::verify_mmr_inclusion(
-            &mmr_proof,
+            .expect("Block #1 MMB inclusion proof must exist after cold restart");
+        let mmb_root = reopened.block_mmb_root().expect("block MMB root");
+        let mmb_ok = QtnStorageEngine::<deterministic::Context>::verify_mmb_inclusion(
+            &mmb_proof,
             0,
             &ref_entries[0].ledger_block.header_hash(),
-            &mmr_root,
+            &mmb_root,
         );
-        assert!(mmr_ok);
+        assert!(mmb_ok);
         drop(reopened);
 
         let auditor_state_digest = context.auditor().state();
@@ -1143,8 +1154,8 @@ pub fn run_64_l1_13_l2_byzantine_chaos_with_fixtures(
             equivocator_slashed_uqtn: INITIAL_BOND - val0_bond,
             pairwise_forger_slashed_uqtn: INITIAL_BOND - l2_12_bond,
             dispute_exonerated_count,
-            cold_restarted_validator_height: meta.height,
-            cold_restarted_mmr_proof_verified: mmr_ok,
+            cold_restarted_validator_height: anchor.height,
+            cold_restarted_mmr_proof_verified: mmb_ok,
             zero_forks_verified: zero_forks,
             honest_bonds_untouched,
         }
@@ -2070,5 +2081,529 @@ mod tests {
             replay_follower.committee_epochs[&ThresholdKeySlot::Ica].epoch,
             2
         );
+    }
+
+    #[test]
+    fn four_pillar_storage_survives_faulty_torn_writes_across_window_a_b_c_and_pruning() {
+        use crate::signer_vault::{ConsumedNonceFrame, IsolatedSignerVault, SignerVaultData};
+        use crate::storage_engine::{ArchiveMode, FinalizedBlockArchive, StorageProfile};
+        use commonware_runtime::deterministic::{FaultConfig, PartialWriteMode, WriteConfig};
+        use commonware_utils::probability;
+        use fips204::ml_dsa_65;
+        use fips204::traits::{KeyGen, SerDes};
+        use qtn_core::{
+            chain_kernel::{PasskeyCredential, MICRO_QTN},
+            smt_ct::{cert_smt_key, CertLifecycleStatus, CtCertRecord},
+            state_delta::{acct_state_key, cert_state_key},
+            system_ops::SystemOp,
+        };
+        use serde_bytes::ByteArray;
+
+        let faults = FaultConfig::default().write(WriteConfig {
+            failure_rate: probability!(0.0),
+            retention_rate: probability!(0.5),
+            mode: PartialWriteMode::Prefix,
+        });
+        let cfg = deterministic::Config::default()
+            .with_seed(0xFA01_7002)
+            .with_storage_fault_config(faults);
+
+        // Aggressive pruning profile (`prune_interval_blocks = 2`, `retention_blocks = 2`) so
+        // Window C `db.prune(db.sync_boundary())` + `BlockArchive::prune` execute repeatedly!
+        let profile = StorageProfile::Simulation {
+            archive_mode: ArchiveMode::ValidatorPrunable {
+                retention_blocks: 2,
+            },
+            prune_interval_blocks: 2,
+        };
+
+        let (alice_pk, alice_sk) = ml_dsa_65::KG::keygen_from_seed(&[0xA1; 32]);
+        let alice_pk_bytes = alice_pk.into_bytes();
+        let alice = derive_account_id(
+            CosePasskeyAlg::MlDsa65PostQuantum,
+            &alice_pk_bytes,
+            0,
+        );
+        let (prop_pk, _) = ml_dsa_65::KG::keygen_from_seed(&[0xB2; 32]);
+        let prop_pk_bytes = prop_pk.into_bytes();
+        let proposer = derive_account_id(
+            CosePasskeyAlg::MlDsa65PostQuantum,
+            &prop_pk_bytes,
+            0,
+        );
+
+        let mut template = QtnGenesisTemplate::deterministic(
+            qtn_core::chain_kernel::DEFAULT_CHAIN_ID,
+            0x7700,
+            1_750_000_000_000,
+            BTreeMap::new(),
+        );
+        let mut genesis_chain = template
+            .instantiate_chain(&template.genesis_snapshot)
+            .unwrap();
+        genesis_chain
+            .apply_system_op(SystemOp::RegisterAccount {
+                account: alice,
+                add_bond_uqtn: 0,
+                add_liquid_uqtn: 5_000 * MICRO_QTN,
+                credential: PasskeyCredential {
+                    cred_id: "alice-0".into(),
+                    alg: CosePasskeyAlg::MlDsa65PostQuantum,
+                    public_key_bytes: alice_pk_bytes.to_vec().into(),
+                },
+                derivation_nonce: 0,
+                pq_lock: true,
+            })
+            .unwrap();
+        genesis_chain
+            .apply_system_op(SystemOp::RegisterAccount {
+                account: proposer,
+                add_bond_uqtn: 1_000 * MICRO_QTN,
+                add_liquid_uqtn: 50 * MICRO_QTN,
+                credential: PasskeyCredential {
+                    cred_id: "prop-0".into(),
+                    alg: CosePasskeyAlg::MlDsa65PostQuantum,
+                    public_key_bytes: prop_pk_bytes.to_vec().into(),
+                },
+                derivation_nonce: 0,
+                pq_lock: true,
+            })
+            .unwrap();
+        template.set_genesis_state_from_chain(&mut genesis_chain);
+        let genesis_digest: [u8; 32] = template
+            .genesis_digest()
+            .as_ref()
+            .try_into()
+            .expect("32-byte genesis digest");
+        let ica_ski = genesis_chain.ica_ski;
+        let cert_serial = vec![0xCA, 0xFE, 0x00, 0x01];
+        let smt_key = cert_smt_key(&ica_ski, &cert_serial);
+
+        // =========================================================================
+        // Crash 1 (Window A): Commit Block #1 cleanly, then write Block #2 into
+        // BlockMmb + CtMmb + BlockArchive and cut power BEFORE QtnStateDb::commit!
+        // Also run L2 SignerVault alongside with an unsynced tail frame on crash.
+        // =========================================================================
+        let ((b1_hdr, b1_state_root), ckpt1) =
+            deterministic::Runner::new(cfg).start_and_recover(|context| {
+                let template = template.clone();
+                let alice_sk = alice_sk.clone();
+                let cert_serial = cert_serial.clone();
+                async move {
+                    let seeded_genesis_chain = template
+                        .instantiate_chain(&template.genesis_snapshot)
+                        .unwrap();
+                    let mut store = QtnStorageEngine::open(
+                        context.child("store_r1"),
+                        "faulty-val",
+                        commonware_parallel::Sequential,
+                        profile,
+                    )
+                    .await
+                    .unwrap();
+                    store
+                        .seed_genesis_if_empty(&seeded_genesis_chain, genesis_digest)
+                        .await
+                        .unwrap();
+
+                    let signer_data = SignerVaultData::generate_fresh(
+                        1,
+                        ThresholdKeySlot::Ica,
+                        1,
+                        vec![31u64; 1280],
+                        vec![13u64; 1536],
+                        BTreeMap::new(),
+                    );
+                    let mut vault = IsolatedSignerVault::create_with_rounds(
+                        context.child("signer_r1"),
+                        "faulty-l2-signer",
+                        signer_data,
+                        b"faulty-pass",
+                        40,
+                    )
+                    .await
+                    .unwrap();
+                    vault.consume_bundle(1001).await.unwrap();
+
+                    let mut chain = template
+                        .instantiate_chain(&template.genesis_snapshot)
+                        .unwrap();
+                    let tx1 = sign_passkey_tx(
+                        alice,
+                        "alice-0",
+                        1,
+                        SystemPrimitivePayload::BurnQtnForGas {
+                            recipient: alice,
+                            gas_amount: 20,
+                            max_burn_uqtn: 5 * MICRO_QTN,
+                        },
+                        Some(&alice_sk),
+                        None,
+                    );
+                    let prep1 = chain
+                        .prepare_simplex_block(
+                            proposer,
+                            1,
+                            1_750_000_002_000,
+                            1,
+                            [0x11; 32],
+                            vec![],
+                            vec![tx1],
+                        )
+                        .unwrap();
+                    let (tok1, comm1) = store
+                        .prepare_speculative_block(genesis_digest, 1, prep1.state_delta())
+                        .await
+                        .unwrap();
+                    let (blk1, delta1) = chain
+                        .finalize_prepared_simplex_block(prep1, Some(comm1))
+                        .unwrap();
+                    let d1 = [0xD1; 32];
+                    store
+                        .register_speculative_block(tok1, d1, blk1.header_hash())
+                        .unwrap();
+                    let sum1 = store
+                        .commit_block(
+                            FinalizedBlockArchive {
+                                ledger_block: &blk1,
+                                simplex_digest: d1,
+                                simplex_block: b"cbor-blk-1",
+                                certificate: b"cert-1",
+                                certified_digest: d1,
+                            },
+                            &delta1,
+                        )
+                        .await
+                        .unwrap();
+
+                    // Now build Block #2 (with a CT cert record) and crash in Window A!
+                    let ct_rec = CtCertRecord {
+                        serial_bytes: cert_serial.clone().into(),
+                        subject_dn: "CN=window-a.qtn.network".into(),
+                        spki_sha256: ByteArray::new([0x44; 32]),
+                        logged_at_height: 2,
+                        updated_at_height: 2,
+                        expires_at_height: 50_000,
+                        status: CertLifecycleStatus::Active,
+                    };
+                    let prep2 = chain
+                        .prepare_simplex_block(
+                            proposer,
+                            2,
+                            1_750_000_004_000,
+                            2,
+                            [0x22; 32],
+                            vec![
+                                SystemOp::UpsertCertRecord {
+                                    record_key: ByteArray::new(smt_key),
+                                    height: 2,
+                                    record: ct_rec,
+                                },
+                                SystemOp::SetCertOwner {
+                                    serial_be: cert_serial.into(),
+                                    owner: alice,
+                                },
+                            ],
+                            vec![],
+                        )
+                        .unwrap();
+                    let (blk2_uncommitted, delta2) = chain
+                        .finalize_prepared_simplex_block(prep2, None)
+                        .unwrap();
+                    store
+                        .simulate_window_a_partial_commit(
+                            FinalizedBlockArchive {
+                                ledger_block: &blk2_uncommitted,
+                                simplex_digest: [0xEE; 32],
+                                simplex_block: b"window-a-orphan",
+                                certificate: b"cert-a",
+                                certified_digest: [0xEE; 32],
+                            },
+                            &delta2,
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(store.block_mmb_leaves(), 2);
+                    assert_eq!(store.ct_mmb_leaves(), 1);
+
+                    // Unsynced L2 WAL frame right before power loss:
+                    let _ = vault
+                        .append_unsynced_frame_for_fault_test(
+                            ConsumedNonceFrame::mldsa_bundle_slot(
+                                ThresholdKeySlot::Ica,
+                                1,
+                                2002,
+                                0,
+                                [0xAA; 7],
+                            ),
+                        )
+                        .await;
+
+                    (blk1.header_hash(), sum1.state_root)
+                }
+            });
+
+        // =========================================================================
+        // Crash 2 (Window B + Window C Pruning): Reopen after Window A crash!
+        // `QtnStorageEngine::open` must truncate `BlockMmb` (2 -> 1) and `CtMmb` (1 -> 0)
+        // back to Block #1, then cleanly commit real Blocks #2, #3 (triggers pruning!),
+        // and execute Block #4 into Window B (`QtnStateDb::commit` durable, `HeadMeta` unsynced).
+        // =========================================================================
+        let (b4_expected_root, ckpt2) =
+            deterministic::Runner::from(ckpt1).start_and_recover(|context| {
+                context.storage_fault_config().write().write_rate = Some(WriteConfig {
+                    failure_rate: probability!(0.0),
+                    retention_rate: probability!(0.4),
+                    mode: PartialWriteMode::Subset,
+                });
+                let template = template.clone();
+                let cert_serial = cert_serial.clone();
+                async move {
+                    let mut store = QtnStorageEngine::open(
+                        context.child("store_r2"),
+                        "faulty-val",
+                        commonware_parallel::Sequential,
+                        profile,
+                    )
+                    .await
+                    .unwrap();
+
+                    // Window A verification: uncommitted MMB leaves were truncated back to Block #1!
+                    assert_eq!(store.block_mmb_leaves(), 1);
+                    assert_eq!(store.ct_mmb_leaves(), 0);
+                    assert_eq!(store.state_root(), b1_state_root);
+
+                    // L2 SignerVault verification: durable bundle 1001 is still tombstoned!
+                    let mut vault = IsolatedSignerVault::open_with_rounds(
+                        context.child("signer_r2"),
+                        "faulty-l2-signer",
+                        b"faulty-pass",
+                        40,
+                    )
+                    .await
+                    .unwrap();
+                    assert!(vault.is_bundle_consumed(1001));
+                    assert!(vault.consume_bundle(1001).await.is_err());
+                    vault.consume_bundle(1002).await.unwrap();
+
+                    let mut chain = template
+                        .instantiate_chain(&template.genesis_snapshot)
+                        .unwrap();
+                    let anchor1 = store.restore_chain_state(&mut chain).await.unwrap().unwrap();
+                    assert_eq!(anchor1.height, 1);
+                    assert_eq!(*anchor1.header_hash, b1_hdr);
+
+                    // Commit Block #2 (with CT cert record; triggers prune_interval_blocks = 2!)
+                    let ct_rec = CtCertRecord {
+                        serial_bytes: cert_serial.clone().into(),
+                        subject_dn: "CN=window-b.qtn.network".into(),
+                        spki_sha256: ByteArray::new([0x55; 32]),
+                        logged_at_height: 2,
+                        updated_at_height: 2,
+                        expires_at_height: 50_000,
+                        status: CertLifecycleStatus::Active,
+                    };
+                    let prep2 = chain
+                        .prepare_simplex_block(
+                            proposer,
+                            2,
+                            1_750_000_004_000,
+                            2,
+                            [0x23; 32],
+                            vec![
+                                SystemOp::UpsertCertRecord {
+                                    record_key: ByteArray::new(smt_key),
+                                    height: 2,
+                                    record: ct_rec,
+                                },
+                                SystemOp::SetCertOwner {
+                                    serial_be: cert_serial.into(),
+                                    owner: alice,
+                                },
+                            ],
+                            vec![],
+                        )
+                        .unwrap();
+                    let (tok2, comm2) = store
+                        .prepare_speculative_block([0xD1; 32], 2, prep2.state_delta())
+                        .await
+                        .unwrap();
+                    let (blk2, delta2) = chain
+                        .finalize_prepared_simplex_block(prep2, Some(comm2))
+                        .unwrap();
+                    let d2 = [0xD2; 32];
+                    store
+                        .register_speculative_block(tok2, d2, blk2.header_hash())
+                        .unwrap();
+                    store
+                        .commit_block(
+                            FinalizedBlockArchive {
+                                ledger_block: &blk2,
+                                simplex_digest: d2,
+                                simplex_block: b"cbor-blk-2",
+                                certificate: b"cert-2",
+                                certified_digest: d2,
+                            },
+                            &delta2,
+                        )
+                        .await
+                        .unwrap();
+
+                    // Commit Block #3 (revokes cert!)
+                    let prep3 = chain
+                        .prepare_simplex_block(
+                            proposer,
+                            3,
+                            1_750_000_006_000,
+                            3,
+                            [0x33; 32],
+                            vec![SystemOp::RevokeCertRecord {
+                                record_key: ByteArray::new(smt_key),
+                                height: 3,
+                                reason_code: 1,
+                                revocation_utc: "261210000000Z".into(),
+                            }],
+                            vec![],
+                        )
+                        .unwrap();
+                    let (tok3, comm3) = store
+                        .prepare_speculative_block(d2, 3, prep3.state_delta())
+                        .await
+                        .unwrap();
+                    let (blk3, delta3) = chain
+                        .finalize_prepared_simplex_block(prep3, Some(comm3))
+                        .unwrap();
+                    let d3 = [0xD3; 32];
+                    store
+                        .register_speculative_block(tok3, d3, blk3.header_hash())
+                        .unwrap();
+                    store
+                        .commit_block(
+                            FinalizedBlockArchive {
+                                ledger_block: &blk3,
+                                simplex_digest: d3,
+                                simplex_block: b"cbor-blk-3",
+                                certificate: b"cert-3",
+                                certified_digest: d3,
+                            },
+                            &delta3,
+                        )
+                        .await
+                        .unwrap();
+
+                    // Commit Block #4 into Window B (`QtnStateDb::commit` durable, `HeadMeta` still at #3)!
+                    let prep4 = chain
+                        .prepare_simplex_block(
+                            proposer,
+                            4,
+                            1_750_000_008_000,
+                            4,
+                            [0x44; 32],
+                            vec![],
+                            vec![],
+                        )
+                        .unwrap();
+                    let (_, comm4) = store
+                        .prepare_speculative_block(d3, 4, prep4.state_delta())
+                        .await
+                        .unwrap();
+                    let (blk4, delta4) = chain
+                        .finalize_prepared_simplex_block(prep4, Some(comm4))
+                        .unwrap();
+                    store
+                        .simulate_window_b_commit_without_head_meta_sync(
+                            FinalizedBlockArchive {
+                                ledger_block: &blk4,
+                                simplex_digest: [0xD4; 32],
+                                simplex_block: b"cbor-blk-4",
+                                certificate: b"cert-4",
+                                certified_digest: [0xD4; 32],
+                            },
+                            &delta4,
+                        )
+                        .await
+                        .unwrap()
+                }
+            });
+
+        // =========================================================================
+        // Final Recovery: Reopen after Window B torn-write crash and verify 100%
+        // alignment across all 4 pillars at Height #4 + KeyValueProof & ExclusionProof!
+        // =========================================================================
+        deterministic::Runner::from(ckpt2).start(|context| {
+            *context.storage_fault_config().write() = FaultConfig::default();
+            let template = template.clone();
+            async move {
+                let store = QtnStorageEngine::open(
+                    context.child("store_r3"),
+                    "faulty-val",
+                    commonware_parallel::Sequential,
+                    profile,
+                )
+                .await
+                .unwrap();
+
+                let mut chain = template
+                    .instantiate_chain(&template.genesis_snapshot)
+                    .unwrap();
+                let anchor = store.restore_chain_state(&mut chain).await.unwrap().unwrap();
+
+                // Window B roll-forward: zero data loss, all 4 pillars aligned at Height #4!
+                assert_eq!(anchor.height, 4);
+                assert_eq!(chain.height, 4);
+                assert_eq!(*anchor.simplex_digest, [0xD4; 32]);
+                assert_eq!(store.state_root(), b4_expected_root);
+                assert_eq!(store.block_mmb_leaves(), 4);
+                assert_eq!(store.ct_mmb_leaves(), 2); // issuance leaf + revocation leaf
+
+                // KeyValueProof for Alice's account & revoked certificate:
+                let alice_key = acct_state_key(&alice);
+                let (root, alice_proof) = store.prove_state_key(&alice_key).await.unwrap();
+                assert_eq!(root, b4_expected_root);
+                assert!(alice_proof.verify(&alice_key, &root).unwrap().is_some());
+
+                let c_key = cert_state_key(&smt_key);
+                let (_, cert_proof) = store.prove_state_key(&c_key).await.unwrap();
+                assert!(cert_proof.verify(&c_key, &root).unwrap().is_some());
+                let cert_state = store.get_cert_state(&smt_key).await.unwrap().unwrap();
+                assert!(matches!(
+                    cert_state.record.status,
+                    CertLifecycleStatus::Revoked { reason_code: 1 }
+                ));
+
+                // ExclusionProof for a never-issued certificate serial:
+                let missing_cert_key = cert_state_key(&[0x99; 32]);
+                let (_, excl_proof) = store.prove_state_key(&missing_cert_key).await.unwrap();
+                assert!(excl_proof.verify(&missing_cert_key, &root).unwrap().is_none());
+
+                // BlockMmb inclusion proof for Block #4 (`leaf_idx = 3`):
+                let b4_rec = store.get_block_record(4).await.unwrap().unwrap();
+                let b4_hdr = hex::decode(&b4_rec.summary.header_hash_hex).unwrap();
+                let b4_mmb_proof = store.prove_block_inclusion(3).await.unwrap();
+                let b4_mmb_root = store.block_mmb_root().unwrap();
+                assert!(
+                    QtnStorageEngine::<deterministic::Context>::verify_mmb_inclusion(
+                        &b4_mmb_proof,
+                        3,
+                        &b4_hdr,
+                        &b4_mmb_root,
+                    )
+                );
+
+                // L2 SignerVault zero nonce reuse across both crashes:
+                let mut vault = IsolatedSignerVault::open_with_rounds(
+                    context.child("signer_r3"),
+                    "faulty-l2-signer",
+                    b"faulty-pass",
+                    40,
+                )
+                .await
+                .unwrap();
+                assert!(vault.is_bundle_consumed(1001));
+                assert!(vault.is_bundle_consumed(1002));
+                assert!(vault.consume_bundle(1001).await.is_err());
+                assert!(vault.consume_bundle(1002).await.is_err());
+            }
+        });
     }
 }

@@ -73,22 +73,22 @@ qtn/
 │   ├── qtn-zk/         # Plonky3 STARK（ReshareDeal/Acc、SignDispute、VetKdCiphertext、FinalityAggregate）与 ML-KEM-768 分发
 │   ├── qtn-core/       # PoS-BFT 账本内核、格密码门限组件、紧致 ZK PQ-vetKD 与 39 路由 ACME v2 / RPC 节点
 │   ├── qtn-mpc/        # 纯 Rust arXiv:2601.20917 Profile P2 MPC（无发牌方 DKG、Shamir+edaBits 离线 Nonce 与私有拒绝判定）
-│   ├── qtn-node/       # Commonware Simplex ML-DSA-65 共识、混合后量子 P2P、QMDB/MMR、三进程隔离二进制与 64+13 混沌仿真器
+│   ├── qtn-node/       # Commonware Simplex ML-DSA-65 共识、混合后量子 P2P、四支柱 QtnStorageEngine、三进程二进制与混沌仿真器
 │   └── qtn-cli/        # 零外部运行时依赖 CLI（密钥、Gas、质押、ICCSA、vetKD 与离线轻客户端校验）
 ├── apps/web/           # https://quantumtrust.network 中英文零依赖静态官网
 ├── sdks/               # 多语言客户端与离线轻客户端校验 SDK 目录（规划中）
 ├── brand/              # 官方 SVG/PNG 标志、图标、OG 社交分享卡片与设计变量
 ├── scripts/            # 格密码/STARK 审计脚本、OpenSSL 4.1+ 校验器、16 阶段 ACME E2E 与发布版本核验脚本
 ├── .github/workflows/  # CI、crates.io Trusted Publishing 与多平台二进制发布工作流
-└── docs/               # 中英文白皮书、协议蓝图、RFC-001、多主体治理与开发者手册
+└── docs/               # 中英文白皮书、协议蓝图、RFC-001/RFC-002、多主体治理与开发者手册
 ```
 
 | 子库 | 二进制产物 | 职责与核心特性 | 说明文档 |
 | :--- | :--- | :--- | :--- |
 | **`qtn-zk`** | — | Plonky3（`0.8.0`）Goldilocks + Poseidon2 零知识 STARK 电路（`ReshareDealAir`、`ReshareAccAir`、`SignDisputeAir`、紧致 `VetKdCiphertextAir`、43-of-64 `FinalityAggregateAir`）与确定性 FIPS 203 `ML-KEM-768` 密文分发 | [README](crates/qtn-zk/README.md) |
-| **`qtn-core`** | `qtn-core` | E-RoT PoS-BFT 主权账本内核（`STORAGE_SCHEMA_VERSION = 10`）、`AccountId`、Passkey `COSE_Sign1`、纯 BME `Gas`、门限 `ML-DSA-65` CA、紧致 ZK 绑定 `PQ-vetKD`、SMT-CT/MTC 与 39 路由 HTTP 网关 | [README](crates/qtn-core/README.md) |
+| **`qtn-core`** | `qtn-core` | E-RoT PoS-BFT 主权账本内核（`STORAGE_SCHEMA_VERSION = 11`、`V8` 三根承诺与增量 `StateDelta`）、`AccountId`、Passkey `COSE_Sign1`、纯 BME `Gas`、门限 `ML-DSA-65` CA、紧致 ZK 绑定 `PQ-vetKD`、路径压缩 Patricia SMT-CT/MTC 与 39 路由 HTTP 网关 | [README](crates/qtn-core/README.md) |
 | **`qtn-mpc`** | — | 纯 Rust `arXiv:2601.20917` Profile P2 零硬件信任 MPC：常数时间 SWAR `GF(2^8)` Shamir 与 RS 校验子检错、无发牌方 `mod 9` DKG、`edaBit` 离线 Nonce MPC（`mod 2γ₁` 与盲化 `HighBits`）及私有 MPC 拒绝判定（`opened_z_slots == 1`） | [README](crates/qtn-mpc/README.md) |
-| **`qtn-node`** | `qtn-validator`、`qtn-signer`、`qtn-gateway` | 多主机 Commonware `simplex` 共识（`ML-DSA-65`）、混合后量子 `X25519 + ML-KEM-768 + ML-DSA-65` P2P、`QMDB`/MMR 存储、隔离 `0600` 签名金库、零盲签本地 TBS 重构、`CH_MPC_OFFLINE` 运行时与 64+13 拜占庭混沌仿真器 | [README](crates/qtn-node/README.md) |
+| **`qtn-node`** | `qtn-validator`、`qtn-signer`、`qtn-gateway` | 多主机 Commonware `simplex` 共识（`ML-DSA-65`、`Rayon` 并行）、混合后量子 `X25519 + ML-KEM-768 + ML-DSA-65` P2P、四支柱 `QtnStorageEngine`（`QMDB Current` + `MMB` + `Archive`）、29B `fixed::Journal` 签名 WAL、零盲签本地 TBS 与 64+13 + `storage::faulty` 混沌仿真器 | [README](crates/qtn-node/README.md) |
 | **`qtn-cli`** | `qtn-cli` | 零外部运行时依赖命令行工具，支持密钥生成、并行靓号 `AccountId` 挖矿、`COSE_Sign1` 交易、`PQ-ICCSA`、MTC、`PQ-vetKD` 与离线轻客户端证明校验 | [README](crates/qtn-cli/README.md) |
 
 ---
@@ -99,8 +99,9 @@ qtn/
 | :--- | :--- | :--- |
 | **项目白皮书（Whitepaper）** | 整体愿景、五大设计原则、双根架构、代币经济与四阶段主网路线图 | [简体中文](docs/whitepaper.zh-CN.md) · [English](docs/whitepaper.md) |
 | **用户与开发者指南** | 节点部署、HTTPS 反向代理、ACME v2 自动续期、`qtn-cli` 与 Track B 实战 | [简体中文](docs/user-guide.zh-CN.md) · [English](docs/user-guide.md) |
-| **协议、密码学与经济蓝图** | 格密码参数安全估算、V7 状态根、纯 BME 整数公式与信任边界说明 | [简体中文](docs/blueprint.zh-CN.md) · [English](docs/blueprint.md) |
-| **多节点架构与轮换 RFC** | Commonware 多机 BFT、Plonky3 可追责 ZK-VSR 轮换与 Profile P2 离线 MPC 规范 | [简体中文](docs/multi-node-architecture-rfc.zh-CN.md) · [English](docs/multi-node-architecture-rfc.md) |
+| **协议、密码学与经济蓝图** | 格密码参数安全估算、V8 状态根、纯 BME 整数公式与信任边界说明 | [简体中文](docs/blueprint.zh-CN.md) · [English](docs/blueprint.md) |
+| **多节点架构与轮换 RFC（RFC-001）** | Commonware 多机 BFT、Plonky3 可追责 ZK-VSR 轮换与 Profile P2 离线 MPC 规范 | [简体中文](docs/multi-node-architecture-rfc.zh-CN.md) · [English](docs/multi-node-architecture-rfc.md) |
+| **零包袱存储引擎重构 RFC（RFC-002）** | 四支柱 `QMDB Current`（`p256` + `mmb::Family`）、`BlockArchive`、`BackwardFold` `MMB`、投机 `MerkleizedBatch` 与 29B `fixed::Journal` WAL | [简体中文](docs/storage-architecture-rfc.zh-CN.md) · [English](docs/storage-architecture-rfc.md) |
 | **生态治理与多主体权责规范** | 基金会、验证者、门限签名商、代付商与订户等九大主体权责与法律衔接 | [简体中文](docs/governance-and-roles.zh-CN.md) · [English](docs/governance-and-roles.md) |
 | **统一 `AccountId` 设计规范** | 16 字节 / 22 字符 Base64URL 双射编码、开户 PoP 与 15 倍单置换靓号挖矿 | [简体中文](docs/account-id-design.zh-CN.md) · [English](docs/account-id-design.md) |
 | **API 与二进制编码参考** | 全部 39 个 HTTP 接口、JWS / `COSE_Sign1` 鉴权与 RFC 8610 CBOR CDDL | [English](docs/api-reference.md) |

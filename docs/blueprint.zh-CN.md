@@ -165,7 +165,7 @@ $$\text{外部真实付费流入（法币 / USDC} \rightarrow \text{QTN 买入�
        $$D_{\text{eff}} = \max(G_{\text{mint}}, G_{\text{used}}) + P_{\text{stock}}$$
      - **$D_{\text{eff}} > C_{\text{target}}$**：汇率上调（单窗口上限 **`+12.5%`**）；即便攻击者恰好以 `G_mint == C_target` 且零消费的方式连续静默囤积 7 天，存量压力仍会将汇率迅速推至上限 `10.0 QTN/Gas`（成本放大 >30,000×）。
      - **$D_{\text{eff}} < C_{\text{target}}$**：**仅当** $\text{TotalGas} \le 24 \cdot C_{\text{target}}$ 时下调（单窗口上限 **`-12.5%`**），且**严格不得跌破 `reserve_rate_uqtn`**。
-  3. **状态根承诺**：`block_state_root`（`QTN-BLOCK-STATE-ROOT-V7|`，见 §4.1）强制承诺 `total_gas_supply`、`gas_mint_rate_uqtn` 与 `reserve_rate_uqtn`（控制器完整状态经由辅助根承诺）；`verify_finalized_block()` 同时校验 `gas_mint_burned_uqtn == gas_minted × gas_mint_rate_uqtn`、`burned_uqtn == gas_mint_burned_uqtn + insurance_overflow_burned_uqtn`、`gas_mint_rate_uqtn >= reserve_rate_uqtn` 与五池严格守恒。
+  3. **状态根承诺**：`block_state_root`（`QTN-BLOCK-STATE-ROOT-V8|`，见 §4.1）强制承诺 `total_gas_supply`、`gas_mint_rate_uqtn`、`reserve_rate_uqtn` 以及统一权威状态根 `state_root`（`QtnStateDb::root()` / `V8` 状态根）与 `block_mmb_root`、`ct_mmb_root`；`verify_finalized_block()` 同时校验 `gas_mint_burned_uqtn == gas_minted × gas_mint_rate_uqtn`、`burned_uqtn == gas_mint_burned_uqtn + insurance_overflow_burned_uqtn`、`gas_mint_rate_uqtn >= reserve_rate_uqtn` 与五池严格守恒。
 
 ---
 
@@ -195,11 +195,11 @@ $$\text{外部真实付费流入（法币 / USDC} \rightarrow \text{QTN 买入�
 - **Passkey 凭证与交易（`crates/qtn-core/src/chain_kernel.rs`）**：凭证支持标准 **`COSE_Key`** 规范 CBOR 导入导出（`-7` 为 `kty = 2 / EC2 / P-256`；`-49` 为 `kty = 7 / AKP`，RFC 9964）。每笔交易签名均为经校验的 **`COSE_Sign1`**，覆盖完整带长度前缀的交易摘要及 `external_aad = (chain_id, sender, nonce)`。
 - **MTC 窗口树头（`crates/qtn-core/src/mtc_cqrp.rs`）**：除 JSON 网关输出外，支持确定性 RFC 8949 规范 CBOR 编解码（`to_cbor_bytes` / `from_cbor_bytes`）。
 
-### 4.1 区块、轻客户端与确定性重放（`V7`）
+### 4.1 区块、轻客户端与确定性重放（`V8` / `RFC-002`）
 
-- **状态根**（`QTN-BLOCK-STATE-ROOT-V7|`）：链 ID、高度、出块时间、父哈希、SMT-CT 根、账户根、辅助根、交易 / 待执行系统调用 / 回执根、总供应量、累计销毁、Gas 总量、铸造与保留汇率、退还 Gas、排放槽位数、系统操作根、出块熵与单块账务根（`QTN-BLOCK-ACCOUNTING-V7|`，承诺 `pos_seal`、`tx_count`、单块铸造/消耗 Gas、销毁明细与五池分配）。轻客户端还会检查高度严格递增、时间戳单调、`emission_slots = clamp(高度差, 1, 1_800)`（1 小时上限）、退还量等于 `SyscallFailed` 回执之和，以及交易 / 系统操作根与区块体一致。
-- **账户树**：以 `(AccountId, 账户规范哈希)` 为叶子的二叉 SHA3-256 Merkle 树（`QTN-ACCT-LEAF-V7|`、`QTN-ACCT-NODE-V7|`），提供 `O(log n)` 包含证明。**辅助根**（`QTN-AUX-ROOT-V7|`）：委托、保留汇率投票、证书归属、身份注册表、Gas 控制器 / EMA / 奖励账本的规范 CBOR、系统调用计数器、时钟创世时间、累计罚没额、SMT-CT 吊销时间戳与已消费 `dACME` 证明摘要。
-- **轻客户端**：`GET /chain/account/{id}/proof` 返回账户 CBOR、Merkle 路径、最新区块头字段及其 `BlockFinality` 签名；`qtn-cli verify account-proof --consensus-pk-digest <hex>` 依次校验叶子 → 账户根 → 状态根 → 签名。未钉住共识公钥摘要时属于首次使用信任（TOFU）。
+- **状态根**（`QTN-BLOCK-STATE-ROOT-V8|`）：链 ID、高度、出块时间、父哈希、路径压缩 Patricia SMT-CT 根、统一状态根 `state_root`（覆盖 10 个 `QTN-STATE-V8|<NS>|` 命名空间的 `QtnStateDb::root()`）、`block_mmb_root`、`ct_mmb_root`、辅助根、交易 / 待执行系统调用 / 回执根、总供应量、累计销毁、Gas 总量、铸造与保留汇率、退还 Gas、排放槽位数、系统操作根、出块熵与单块账务根（`QTN-BLOCK-ACCOUNTING-V7|`）。轻客户端还会检查高度严格递增、时间戳单调、`emission_slots = clamp(高度差, 1, 1_800)`（1 小时上限）、退还量等于 `SyscallFailed` 回执之和，以及交易 / 系统操作根与区块体一致。
+- **统一 `V8` 状态树与 `QtnStateDb`（[RFC-002](storage-architecture-rfc.zh-CN.md)）**：退役旧版 `merkle.rs` `accounts_root`，收敛为 10 个域分离命名空间（`GLOBAL`、`ACCT`、`DELEG`、`RVOTE`、`CERT`、`IDENT`、`DACME`、`SIGNER`、`COMM`、`SLASH`，键格式 `Sha256("QTN-STATE-V8|<NS>|" || canonical_id)`），单根同时支持当前值包含证明（`KeyValueProof` / `Inclusion`）与不存在性证明（`ExclusionProof`）。
+- **轻客户端**：`GET /chain/account/{id}/proof`（及多机验证节点 `GET /rpc/account/{id}/proof`、`GET /rpc/cert/{smt_key_hex}/proof`）返回账户/证书状态、`V8` 包含或不存在证明、最新 `V8` 区块头字段及其终局签名；`qtn-cli verify account-proof --consensus-pk-digest <hex>` 依次校验叶子 → `state_root` → `QTN-BLOCK-STATE-ROOT-V8|` → 签名。
 - **不再有块外状态变更**：非用户签名的网关动作——devnet 水龙头、ACME 开户与欢迎销毁、EAB 赞助账户初始化、SMT-CT 记录、证书归属、身份绑定、吊销、ACME `keyChange` 与验证者罚没——都是带类型的 `SystemOp`，先记入日志再写入下一个区块（`system_ops_root`）；网关手续费与其操作在同一区块中原子结算。
 - **重放**：区块携带完整交易、系统操作、网关手续费与出块熵；`QuantumTrustChain::replay_block` 以记录的高度、时间戳、熵与系统调用回执从父状态重新执行区块，并要求结果与记录完全一致。限制：重放方需要相同的创世配置（CA 身份、证明者公钥）；完整区块体只保留最近 128 个（摘要保留 65,536 个），尚无区块体导出/归档格式；系统操作由运营方授权，而非用户签名。
 

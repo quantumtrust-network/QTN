@@ -1,4 +1,4 @@
-//! Atomic RFC 8949 Canonical CBOR Disk Persistence (`cbor2`, `schema_version = 10`).
+//! Atomic RFC 8949 Canonical CBOR Disk Persistence (`cbor2`, `schema_version = 11`).
 //!
 //! Persists single-host Devnet state across restarts so Root/ICA certificates, Passkey accounts,
 //! `QTN` balances, pure-BME `Gas` balances & rate controller state, delegations, SMT-CT transparency tree,
@@ -28,10 +28,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroize;
 
-/// Persisted CBOR schema version (`10`: upgrades `PqVetKdCiphertext::zk_proof` from the legacy
-/// relaxed Fiat-Shamir proof to the tight Plonky3 `VetKdCiphertextAir` STARK proof enforcing
-/// exact `||(r, e_1)||_∞ <= 3` on top of schema `9`).
-pub const STORAGE_SCHEMA_VERSION: u32 = 10;
+/// Persisted CBOR schema version (`11`: RFC-002 Clean-Slate V8 header commitments
+/// `(state_root, block_mmb_root, ct_mmb_root)` replacing legacy V7 `accounts_root`).
+pub const STORAGE_SCHEMA_VERSION: u32 = 11;
 
 /// `<data_dir>/devnet_keys.cbor` (encoded via `stable_codec::DevnetKeystoreRepr`).
 #[derive(Clone, Debug, PartialEq, Eq)]

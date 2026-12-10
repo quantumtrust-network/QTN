@@ -72,15 +72,21 @@ use crate::fast_plane::{
     FastConsensusPlane,
 };
 use crate::identity::{authorize_identity_claim, IdentityRegistration, IdentityRegistry};
-use crate::merkle::{merkle_proof, MerkleProof};
 use crate::rewards::{StakingRewardBalance, StakingRewardLedger};
+pub use crate::state_delta::{
+    acct_state_key, cert_state_key, comm_state_key, compute_standalone_v8_state_root,
+    dacme_state_key, decode_state_db_entry, deleg_state_key, fold_standalone_append_root,
+    global_state_key, ident_state_key, prove_standalone_v8_state_key, rvote_state_key,
+    signer_state_key, slash_state_key, state_db_key, verify_standalone_v8_state_proof,
+    DecodedStateEntry, ExternalBlockCommitments, GenesisStaticAnchor, GlobalEconomicsState,
+    PersistedCertState, StateDelta, V8StateProof,
+};
 use crate::system_ops::{compute_system_ops_root, GatewayFeeRecord, SystemOp};
 pub use crate::block::{
-    compute_accounts_root, verify_block_body_and_invariants, verify_finalized_block,
-    BlockAccountingInputs, FinalizedBlockSummary, FinalizedPublicBlock, ServiceStakedPosSeal,
-    StateRootInputs,
+    verify_block_body_and_invariants, verify_finalized_block, BlockAccountingInputs,
+    FinalizedBlockSummary, FinalizedPublicBlock, ServiceStakedPosSeal, StateRootInputs,
 };
-use crate::block::{account_leaves, block_tx_digests, hash_digest_list, replay_mismatch};
+use crate::block::{block_tx_digests, hash_digest_list, replay_mismatch};
 use crate::csr::verify_and_extract_x509_cert_serial_and_pk;
 use crate::mtc_cqrp::{CHROME_CQRP_SHORTLIVED_BLOCKS, DEFAULT_LEAF_VALIDITY_BLOCKS};
 use crate::p2p_node::{
@@ -3417,31 +3423,33 @@ impl QuantumTrustChain {
         self.ensure_presig_bundles_excluding(min_available, refill_batch, &mut batch_unreachable)
     }
 
-    /// Computes all `V7` roots from the COMMITTED ledger state, signs the block-finality statement
-    /// and appends the block (shared by transaction blocks and gateway-operation blocks).
-    /// Seals the (already committed) staged state into a block. Live production signs it with the
-    /// fast plane; replay (`replay = Some(recorded)`) instead requires the recomputed block to
-    /// match the recorded one and adopts its finality signature.
+    /// Seals the (already committed) staged state into a Clean-Slate `V8` block (`RFC-002`).
     fn seal_block(
         &mut self,
         i: BlockSealInputs,
         replay: Option<&FinalizedPublicBlock>,
     ) -> Result<FinalizedPublicBlock, String> {
-        self.seal_block_with_simplex_view(i, replay, None)
+        let system_ops = std::mem::take(&mut self.pending_system_ops);
+        self.height = i.new_height;
+        self.last_block_timestamp_ms = i.timestamp_unix_ms;
+        self.seal_block_with_commitments(i, system_ops, replay, None, None)
     }
 
-    fn seal_block_with_simplex_view(
+    #[inline(never)]
+    fn seal_block_with_commitments(
         &mut self,
         i: BlockSealInputs,
+        system_ops: Vec<SystemOp>,
         replay: Option<&FinalizedPublicBlock>,
         simplex_view_round: Option<u64>,
+        external_commitments: Option<ExternalBlockCommitments>,
     ) -> Result<FinalizedPublicBlock, String> {
-        let system_ops = std::mem::take(&mut self.pending_system_ops);
         let system_ops_root = compute_system_ops_root(&system_ops);
         let tx_digests = block_tx_digests(i.new_height, &i.txs, i.gateway_fee.as_ref());
-        let smt_ct_root = self.smt_ct.root();
-        let accounts_root = compute_accounts_root(&self.accounts);
-        let aux_root = self.aux_root();
+        let commitments = match external_commitments {
+            Some(c) => c,
+            None => self.standalone_v8_commitments(i.prev_block_hash, i.new_height)?,
+        };
         let tx_merkle_root = hash_digest_list(b"QTN-TX-ROOT-V3|", &tx_digests);
         let pending_syscalls_root = hash_digest_list(
             b"QTN-PENDING-SYSCALLS-V3|",
@@ -3488,9 +3496,9 @@ impl QuantumTrustChain {
             height: i.new_height,
             timestamp_unix_ms: i.timestamp_unix_ms,
             prev_block_hash: &i.prev_block_hash,
-            smt_ct_root: &smt_ct_root,
-            accounts_root: &accounts_root,
-            aux_root: &aux_root,
+            state_root: &commitments.state_root,
+            block_mmb_root: &commitments.block_mmb_root,
+            ct_mmb_root: &commitments.ct_mmb_root,
             tx_merkle_root: &tx_merkle_root,
             pending_syscalls_root: &pending_syscalls_root,
             receipts_root: &receipts_root,
@@ -3544,14 +3552,13 @@ impl QuantumTrustChain {
                 self.fast_consensus.certify(r1)
             }
         };
-        self.height = i.new_height;
-        self.last_block_timestamp_ms = i.timestamp_unix_ms;
         let blk = FinalizedPublicBlock {
             chain_id: self.chain_id.clone(),
             height: i.new_height,
             prev_block_hash: i.prev_block_hash,
-            smt_ct_root,
-            accounts_root,
+            state_root: commitments.state_root,
+            block_mmb_root: commitments.block_mmb_root,
+            ct_mmb_root: commitments.ct_mmb_root,
             tx_merkle_root,
             pending_syscalls_root,
             receipts_root,
@@ -3577,7 +3584,6 @@ impl QuantumTrustChain {
             fast_plane_finality_sig,
             delivered_receipts: i.delivered_receipts,
             timestamp_unix_ms: i.timestamp_unix_ms,
-            aux_root,
             gas_refunded: i.gas_refunded,
             emission_slots: i.emission_slots,
             txs: i.txs,
@@ -3599,76 +3605,171 @@ impl QuantumTrustChain {
         Ok(blk)
     }
 
-    /// `V7` auxiliary state root: commits every piece of ledger state that is not in the SMT-CT
-    /// tree or the accounts tree (domain `QTN-AUX-ROOT-V7|`, canonical CBOR for nested structs).
-    pub fn aux_root(&self) -> Hash256 {
-        let mut h = <Sha3_256 as sha3::Digest>::new();
-        sha3::Digest::update(&mut h, b"QTN-AUX-ROOT-V7|");
-        sha3::Digest::update(&mut h, (self.delegations.len() as u64).to_be_bytes());
-        for ((d, v), amt) in &self.delegations {
-            sha3::Digest::update(&mut h, d.as_bytes());
-            sha3::Digest::update(&mut h, v.as_bytes());
-            sha3::Digest::update(&mut h, amt.to_be_bytes());
+    /// Exports the immutable genesis static anchor persisted once in `HeadMeta` (`RFC-002 §3.1`).
+    pub fn export_genesis_static_anchor(&self) -> GenesisStaticAnchor {
+        GenesisStaticAnchor {
+            chain_id: self.chain_id.clone(),
+            validator_pool_account: self.validator_pool_account,
+            signer_pool_account: self.signer_pool_account,
+            archive_pool_account: self.archive_pool_account,
+            treasury_pool_account: self.treasury_pool_account,
+            insurance_pool_account: self.insurance_pool_account,
+            ica_country: self.ica_dn.country.clone(),
+            ica_organization: self.ica_dn.organization.clone(),
+            ica_common_name: self.ica_dn.common_name.clone(),
+            ica_ski: ByteArray::new(self.ica_ski),
+            root_cert_der: ByteBuf::from(self.root_cert_der.clone()),
+            ica_cert_der: ByteBuf::from(self.ica_cert_der.clone()),
+            vetkd_mpk: self.vetkd_mpk.clone(),
         }
-        sha3::Digest::update(&mut h, (self.reserve_rate_votes.len() as u64).to_be_bytes());
-        for (a, r) in &self.reserve_rate_votes {
-            sha3::Digest::update(&mut h, a.as_bytes());
-            sha3::Digest::update(&mut h, r.to_be_bytes());
-        }
-        sha3::Digest::update(&mut h, (self.cert_owners.len() as u64).to_be_bytes());
-        for (serial, owner) in &self.cert_owners {
-            hash_bytes(&mut h, serial);
-            sha3::Digest::update(&mut h, owner.as_bytes());
-        }
-        sha3::Digest::update(&mut h, (self.identity_registry.len() as u64).to_be_bytes());
-        for (uri, reg) in &self.identity_registry {
-            hash_str(&mut h, uri);
-            sha3::Digest::update(&mut h, reg.owner.as_bytes());
-            sha3::Digest::update(&mut h, *reg.record_key);
-            sha3::Digest::update(&mut h, reg.registered_height.to_be_bytes());
-            sha3::Digest::update(&mut h, reg.updated_height.to_be_bytes());
-        }
-        hash_bytes(&mut h, &cbor2::to_canonical_vec(&self.gas_rate).expect("gas_rate CBOR"));
-        hash_bytes(&mut h, &cbor2::to_canonical_vec(&self.emission_ema).expect("emission_ema CBOR"));
-        hash_bytes(&mut h, &cbor2::to_canonical_vec(&self.staking_rewards).expect("staking_rewards CBOR"));
-        sha3::Digest::update(&mut h, self.next_call_id.to_be_bytes());
-        sha3::Digest::update(&mut h, self.clock.genesis_unix_ms().to_be_bytes());
-        sha3::Digest::update(&mut h, self.cumulative_slashed_uqtn.to_be_bytes());
-        sha3::Digest::update(&mut h, (self.smt_ct.revocation_dates.len() as u64).to_be_bytes());
-        for (key, date) in &self.smt_ct.revocation_dates {
-            sha3::Digest::update(&mut h, key);
-            hash_str(&mut h, date);
-        }
-        sha3::Digest::update(&mut h, (self.used_dacme_attestations.len() as u64).to_be_bytes());
-        for (digest, exp) in &self.used_dacme_attestations {
-            sha3::Digest::update(&mut h, digest);
-            sha3::Digest::update(&mut h, exp.to_be_bytes());
-        }
-        hash_bytes(
-            &mut h,
-            &cbor2::to_canonical_vec(&self.l2_signers).expect("l2_signers CBOR"),
-        );
-        hash_bytes(
-            &mut h,
-            &cbor2::to_canonical_vec(&self.committee_epochs).expect("committee_epochs CBOR"),
-        );
-        sha3::Digest::update(&mut h, (self.processed_fraud_proofs.len() as u64).to_be_bytes());
-        for (slot, bid, sidx, acct) in &self.processed_fraud_proofs {
-            sha3::Digest::update(&mut h, [slot.tag_byte()]);
-            sha3::Digest::update(&mut h, bid.to_be_bytes());
-            sha3::Digest::update(&mut h, sidx.to_be_bytes());
-            sha3::Digest::update(&mut h, acct.as_bytes());
-        }
-        sha3::Digest::finalize(h).into()
     }
 
-    /// Light-client inclusion proof of `account_id` in the CURRENT `accounts_root`:
-    /// `(canonical account hash, Merkle proof)`.
-    pub fn account_proof(&self, account_id: &AccountId) -> Option<(Hash256, MerkleProof)> {
-        let index = self.accounts.keys().position(|k| k == account_id)?;
-        let leaves = account_leaves(&self.accounts);
-        let proof = merkle_proof(&leaves, index)?;
-        Some((self.accounts[account_id].canonical_hash(), proof))
+    /// Exports the `GLOBAL | ""` economics & queue state record (`RFC-002 §3.1`).
+    pub fn export_global_economics_state(&self) -> GlobalEconomicsState {
+        GlobalEconomicsState {
+            height: self.height,
+            last_block_timestamp_ms: self.last_block_timestamp_ms,
+            total_liquid_and_locked_supply_uqtn: self.total_liquid_and_locked_supply_uqtn,
+            cumulative_burned_uqtn: self.cumulative_burned_uqtn,
+            cumulative_slashed_uqtn: self.cumulative_slashed_uqtn,
+            total_gas_supply: self.total_gas_supply,
+            cumulative_gas_minted: self.cumulative_gas_minted,
+            cumulative_gas_consumed: self.cumulative_gas_consumed,
+            cumulative_gas_refunded: self.cumulative_gas_refunded,
+            gas_rate: self.gas_rate.clone(),
+            emission_ema: self.emission_ema.clone(),
+            staking_rewards: self.staking_rewards.clone(),
+            next_call_id: self.next_call_id,
+            next_bundle_id: self.next_bundle_id,
+            clock_genesis_unix_ms: self.clock.genesis_unix_ms(),
+            pending_syscalls: self.pending_syscalls.clone(),
+            pending_system_ops: self.pending_system_ops.clone(),
+            completed_receipts: self
+                .completed_receipts
+                .iter()
+                .map(|(id, r)| (*id, r.clone()))
+                .collect(),
+        }
+    }
+
+    /// Exports the complete current chain state as a full `StateDelta` (used to seed `QtnStateDb`
+    /// at genesis height `0` or build standalone V8 proofs).
+    pub fn export_full_state_delta(&self) -> StateDelta {
+        let mut owner_by_smt_key: BTreeMap<Hash256, AccountId> = BTreeMap::new();
+        for (serial_be, owner) in &self.cert_owners {
+            owner_by_smt_key.insert(cert_smt_key(&self.ica_ski, serial_be), *owner);
+        }
+        let mut cert_states = BTreeMap::new();
+        let mut ordered_ct: Vec<(u64, Hash256, CtCertRecord)> = Vec::new();
+        for (smt_key, rec) in &self.smt_ct.records {
+            cert_states.insert(
+                *smt_key,
+                PersistedCertState {
+                    owner: owner_by_smt_key.get(smt_key).copied(),
+                    record: rec.clone(),
+                    revocation_date: self.smt_ct.revocation_dates.get(smt_key).cloned(),
+                },
+            );
+            ordered_ct.push((rec.updated_at_height, *smt_key, rec.clone()));
+        }
+        ordered_ct.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+        StateDelta {
+            global_economics: self.export_global_economics_state(),
+            accounts: self
+                .accounts
+                .iter()
+                .map(|(k, v)| (*k, Some(v.clone())))
+                .collect(),
+            delegations: self
+                .delegations
+                .iter()
+                .filter(|(_, &amt)| amt > 0)
+                .map(|(k, &v)| (*k, Some(v)))
+                .collect(),
+            reserve_rate_votes: self
+                .reserve_rate_votes
+                .iter()
+                .map(|(k, &v)| (*k, Some(v)))
+                .collect(),
+            cert_states,
+            identities: self
+                .identity_registry
+                .iter()
+                .map(|(k, v)| (k.clone(), Some(v.clone())))
+                .collect(),
+            dacme_attestations: self
+                .used_dacme_attestations
+                .iter()
+                .map(|(k, &v)| (*k, Some(v)))
+                .collect(),
+            l2_signers: self.l2_signers.clone(),
+            committee_epochs: self.committee_epochs.clone(),
+            new_fraud_slashes: self.processed_fraud_proofs.clone(),
+            appended_ct_records: ordered_ct.into_iter().map(|(_, _, r)| r).collect(),
+        }
+    }
+
+    /// Builds the sorted active `(QtnStateDb key -> encoded value)` map for standalone `V8` roots & proofs.
+    pub fn build_standalone_v8_kv_map(&self) -> Result<BTreeMap<Hash256, Vec<u8>>, String> {
+        let writes = self.export_full_state_delta().to_kv_writes()?;
+        let mut map = BTreeMap::new();
+        for (k, opt) in writes {
+            if let Some(v) = opt {
+                map.insert(k, v);
+            }
+        }
+        Ok(map)
+    }
+
+    pub fn standalone_v8_commitments(
+        &self,
+        prev_block_hash: Hash256,
+        new_height: u64,
+    ) -> Result<ExternalBlockCommitments, String> {
+        let kv_map = self.build_standalone_v8_kv_map()?;
+        let state_root = compute_standalone_v8_state_root(&kv_map);
+        let block_mmb_root = fold_standalone_append_root(
+            b"QTN-STANDALONE-BLOCK-MMB-V8|",
+            &prev_block_hash,
+            new_height.saturating_sub(1),
+            self.chain_id.as_bytes(),
+        );
+        let ct_mmb_root = self.smt_ct.root();
+        Ok(ExternalBlockCommitments {
+            state_root,
+            block_mmb_root,
+            ct_mmb_root,
+        })
+    }
+
+    /// Unified Clean-Slate `V8` active state root committing all 10 `QTN-STATE-V8|<NS>|` namespaces.
+    pub fn v8_state_root(&self) -> Hash256 {
+        let kv_map = self
+            .build_standalone_v8_kv_map()
+            .expect("valid in-memory ledger state encodes to V8 KV map");
+        compute_standalone_v8_state_root(&kv_map)
+    }
+
+    /// Compatibility helper returning `v8_state_root()` for cross-replica state equality assertions.
+    pub fn aux_root(&self) -> Hash256 {
+        self.v8_state_root()
+    }
+
+    /// Light-client inclusion proof of `account_id` in the unified `V8` `state_root`:
+    /// `(canonical account hash, V8StateProof::Inclusion)`.
+    pub fn account_proof(&self, account_id: &AccountId) -> Option<(Hash256, V8StateProof)> {
+        let acct = self.accounts.get(account_id)?;
+        let kv_map = self.build_standalone_v8_kv_map().ok()?;
+        let key = acct_state_key(account_id);
+        let proof = prove_standalone_v8_state_key(&kv_map, &key);
+        Some((acct.canonical_hash(), proof))
+    }
+
+    /// Generates a unified `V8StateProof` (`Inclusion` or adjacent-key `Exclusion`) for any
+    /// `QTN-STATE-V8|<NS>|` hashed key in single-host mode.
+    pub fn v8_state_proof(&self, state_key: &Hash256) -> Result<V8StateProof, String> {
+        let kv_map = self.build_standalone_v8_kv_map()?;
+        Ok(prove_standalone_v8_state_key(&kv_map, state_key))
     }
 
     /// Appends a finalized block, keeping at most [`MAX_FULL_BLOCKS_IN_MEMORY`] full blocks (they
@@ -4797,8 +4898,281 @@ impl QuantumTrustChain {
     ///
     /// Every honest validator executing this method on the same parent snapshot with identical
     /// inputs produces a byte-identical `block_state_root` and `header_hash`.
+    /// Reconstructs and validates full `QuantumTrustChain` state from `GenesisStaticAnchor` plus
+    /// streamed `QtnStateDb` entries (`RFC-002 §5.3`, zero `ChainLedgerSnapshot` full-blob dependency).
+    #[inline(never)]
+    pub fn restore_from_state_entries(
+        &mut self,
+        anchor: &GenesisStaticAnchor,
+        head_header_hash: Hash256,
+        entries: impl IntoIterator<Item = (Hash256, Vec<u8>)>,
+    ) -> Result<(), String> {
+        let mut global_opt: Option<GlobalEconomicsState> = None;
+        let mut accounts: Vec<PasskeyAccountState> = Vec::new();
+        let mut delegations: Vec<(AccountId, AccountId, u64)> = Vec::new();
+        let mut reserve_rate_votes: Vec<(AccountId, u64)> = Vec::new();
+        let mut cert_owners: Vec<(ByteBuf, AccountId)> = Vec::new();
+        let mut smt_records: Vec<(ByteArray<32>, CtCertRecord)> = Vec::new();
+        let mut revocation_dates: Vec<(ByteArray<32>, String)> = Vec::new();
+        let mut identity_registry: Vec<(String, IdentityRegistration)> = Vec::new();
+        let mut used_dacme: Vec<(ByteArray<32>, u64)> = Vec::new();
+        let mut l2_signers: Vec<(AccountId, L2SignerRegistration)> = Vec::new();
+        let mut committee_epochs: Vec<(ThresholdKeySlot, CommitteeEpochState)> = Vec::new();
+        let mut processed_fraud_proofs: Vec<(ThresholdKeySlot, u64, u32, AccountId)> = Vec::new();
+
+        for (key, raw) in entries {
+            match decode_state_db_entry(&key, &raw)? {
+                DecodedStateEntry::Global(g) => {
+                    if global_opt.replace(g).is_some() {
+                        return Err("corrupt QtnStateDb: duplicate GLOBAL record".into());
+                    }
+                }
+                DecodedStateEntry::Account(acct) => accounts.push(acct),
+                DecodedStateEntry::Delegation {
+                    delegator,
+                    validator,
+                    amount_uqtn,
+                } => delegations.push((delegator, validator, amount_uqtn)),
+                DecodedStateEntry::ReserveVote {
+                    validator,
+                    rate_uqtn,
+                } => reserve_rate_votes.push((validator, rate_uqtn)),
+                DecodedStateEntry::Certificate { smt_key, state } => {
+                    if let Some(owner) = state.owner {
+                        cert_owners.push((state.record.serial_bytes.clone(), owner));
+                    }
+                    if let Some(dt) = state.revocation_date {
+                        revocation_dates.push((ByteArray::new(smt_key), dt));
+                    }
+                    smt_records.push((ByteArray::new(smt_key), state.record));
+                }
+                DecodedStateEntry::Identity { uri, registration } => {
+                    identity_registry.push((uri, registration));
+                }
+                DecodedStateEntry::DacmeAttestation {
+                    digest,
+                    expires_at_height,
+                } => used_dacme.push((ByteArray::new(digest), expires_at_height)),
+                DecodedStateEntry::L2Signer(reg) => l2_signers.push((reg.account, reg)),
+                DecodedStateEntry::CommitteeEpoch(st) => committee_epochs.push((st.key_slot, st)),
+                DecodedStateEntry::FraudSlash {
+                    slot,
+                    bundle_id,
+                    slot_idx,
+                    culprit,
+                } => processed_fraud_proofs.push((slot, bundle_id, slot_idx, culprit)),
+            }
+        }
+
+        let g = global_opt.ok_or("corrupt QtnStateDb: missing GLOBAL record")?;
+        let mut rebuilt_smt = SparseMerklePkiTree::new();
+        for (k, rec) in &smt_records {
+            rebuilt_smt.upsert_record(k.into_array(), rec.clone(), g.height);
+        }
+        rebuilt_smt.block_height = g.height;
+        let expected_smt_root = rebuilt_smt.root();
+
+        let prev_pools = (
+            self.validator_pool_account,
+            self.signer_pool_account,
+            self.archive_pool_account,
+            self.treasury_pool_account,
+            self.insurance_pool_account,
+        );
+        self.validator_pool_account = anchor.validator_pool_account;
+        self.signer_pool_account = anchor.signer_pool_account;
+        self.archive_pool_account = anchor.archive_pool_account;
+        self.treasury_pool_account = anchor.treasury_pool_account;
+        self.insurance_pool_account = anchor.insurance_pool_account;
+
+        let synthetic = ChainLedgerSnapshot {
+            chain_id: anchor.chain_id.clone(),
+            height: g.height,
+            total_liquid_and_locked_supply_uqtn: g.total_liquid_and_locked_supply_uqtn,
+            cumulative_burned_uqtn: g.cumulative_burned_uqtn,
+            cumulative_slashed_uqtn: g.cumulative_slashed_uqtn,
+            accounts,
+            delegations,
+            cert_owners,
+            smt_snapshot: SmtTreeSnapshot {
+                block_height: g.height,
+                expected_root: ByteArray::new(expected_smt_root),
+                records: smt_records,
+                revocation_dates,
+            },
+            next_call_id: g.next_call_id,
+            next_bundle_id: g.next_bundle_id,
+            last_block_header_hash: ByteArray::new(head_header_hash),
+            block_summaries: Vec::new(),
+            completed_receipts: g.completed_receipts,
+            pending_syscalls: g.pending_syscalls,
+            total_gas_supply: g.total_gas_supply,
+            cumulative_gas_minted: g.cumulative_gas_minted,
+            cumulative_gas_consumed: g.cumulative_gas_consumed,
+            gas_rate: g.gas_rate,
+            emission_ema: g.emission_ema,
+            reserve_rate_votes,
+            cumulative_gas_refunded: g.cumulative_gas_refunded,
+            identity_registry,
+            clock_genesis_unix_ms: g.clock_genesis_unix_ms,
+            last_block_timestamp_ms: g.last_block_timestamp_ms,
+            staking_rewards: g.staking_rewards,
+            pending_system_ops: g.pending_system_ops,
+            used_dacme_attestations: used_dacme,
+            l2_signers,
+            committee_epochs,
+            processed_fraud_proofs,
+        };
+        if let Err(e) = self.restore_ledger_snapshot(synthetic) {
+            (
+                self.validator_pool_account,
+                self.signer_pool_account,
+                self.archive_pool_account,
+                self.treasury_pool_account,
+                self.insurance_pool_account,
+            ) = prev_pools;
+            return Err(e);
+        }
+        self.ica_dn = anchor.ica_dn();
+        self.ica_ski = anchor.ica_ski.into_array();
+        self.root_cert_der = anchor.root_cert_der.to_vec();
+        self.ica_cert_der = anchor.ica_cert_der.to_vec();
+        self.vetkd_mpk = anchor.vetkd_mpk.clone();
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn compute_state_delta_from(&self, baseline: &PreBlockDiffBaseline) -> StateDelta {
+        let mut accounts = BTreeMap::new();
+        for (id, acct) in &self.accounts {
+            if baseline.accounts.get(id) != Some(acct) {
+                accounts.insert(*id, Some(acct.clone()));
+            }
+        }
+        for id in baseline.accounts.keys() {
+            if !self.accounts.contains_key(id) {
+                accounts.insert(*id, None);
+            }
+        }
+
+        let mut delegations = BTreeMap::new();
+        for (pair, &amt) in &self.delegations {
+            if baseline.delegations.get(pair) != Some(&amt) {
+                delegations.insert(*pair, (amt > 0).then_some(amt));
+            }
+        }
+        for pair in baseline.delegations.keys() {
+            if !self.delegations.contains_key(pair) {
+                delegations.insert(*pair, None);
+            }
+        }
+
+        let mut reserve_rate_votes = BTreeMap::new();
+        for (v, &rate) in &self.reserve_rate_votes {
+            if baseline.reserve_rate_votes.get(v) != Some(&rate) {
+                reserve_rate_votes.insert(*v, Some(rate));
+            }
+        }
+        for v in baseline.reserve_rate_votes.keys() {
+            if !self.reserve_rate_votes.contains_key(v) {
+                reserve_rate_votes.insert(*v, None);
+            }
+        }
+
+        let mut owner_by_smt_key: BTreeMap<Hash256, AccountId> = BTreeMap::new();
+        for (serial_be, owner) in &self.cert_owners {
+            owner_by_smt_key.insert(cert_smt_key(&self.ica_ski, serial_be), *owner);
+        }
+        let mut cert_states = BTreeMap::new();
+        let mut ct_events: Vec<(u64, Hash256, CtCertRecord)> = Vec::new();
+        for (smt_key, rec) in &self.smt_ct.records {
+            let cur = PersistedCertState {
+                owner: owner_by_smt_key.get(smt_key).copied(),
+                record: rec.clone(),
+                revocation_date: self.smt_ct.revocation_dates.get(smt_key).cloned(),
+            };
+            let prev_rec = baseline.smt_records.get(smt_key);
+            let prev_owner = baseline.owner_by_smt_key.get(smt_key).copied();
+            let prev_rev = baseline.revocation_dates.get(smt_key);
+            if prev_rec != Some(rec)
+                || prev_owner != cur.owner
+                || prev_rev != cur.revocation_date.as_ref()
+            {
+                cert_states.insert(*smt_key, cur);
+            }
+            if prev_rec != Some(rec) {
+                ct_events.push((rec.updated_at_height, *smt_key, rec.clone()));
+            }
+        }
+        ct_events.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+
+        let mut identities = BTreeMap::new();
+        for (uri, reg) in &self.identity_registry {
+            if baseline.identities.get(uri) != Some(reg) {
+                identities.insert(uri.clone(), Some(reg.clone()));
+            }
+        }
+        for uri in baseline.identities.keys() {
+            if !self.identity_registry.contains_key(uri) {
+                identities.insert(uri.clone(), None);
+            }
+        }
+
+        let mut dacme_attestations = BTreeMap::new();
+        for (d, &exp) in &self.used_dacme_attestations {
+            if baseline.used_dacme.get(d) != Some(&exp) {
+                dacme_attestations.insert(*d, Some(exp));
+            }
+        }
+        for d in baseline.used_dacme.keys() {
+            if !self.used_dacme_attestations.contains_key(d) {
+                dacme_attestations.insert(*d, None);
+            }
+        }
+
+        let mut l2_signers = BTreeMap::new();
+        for (id, reg) in &self.l2_signers {
+            if baseline.l2_signers.get(id) != Some(reg) {
+                l2_signers.insert(*id, reg.clone());
+            }
+        }
+
+        let mut committee_epochs = BTreeMap::new();
+        for (slot, st) in &self.committee_epochs {
+            if baseline.committee_epochs.get(slot) != Some(st) {
+                committee_epochs.insert(*slot, st.clone());
+            }
+        }
+
+        let new_fraud_slashes = self
+            .processed_fraud_proofs
+            .difference(&baseline.processed_fraud_proofs)
+            .copied()
+            .collect();
+
+        StateDelta {
+            global_economics: self.export_global_economics_state(),
+            accounts,
+            delegations,
+            reserve_rate_votes,
+            cert_states,
+            identities,
+            dacme_attestations,
+            l2_signers,
+            committee_epochs,
+            new_fraud_slashes,
+            appended_ct_records: ct_events.into_iter().map(|(_, _, r)| r).collect(),
+        }
+    }
+
+    /// Phase 1 of Commonware `simplex` block production (`RFC-002 §4.1`):
+    /// executes system operations, Stage 1–3 transactions/syscalls/five-pool settlement, advances
+    /// `height` & `last_block_timestamp_ms`, drains `pending_system_ops`, and returns a
+    /// [`PreparedSimplexBlock`] carrying the exact [`StateDelta`] ready for speculative
+    /// `QtnStateDb` & `CtMmb` merkleization.
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    pub fn execute_simplex_block(
+    pub fn prepare_simplex_block(
         &mut self,
         proposer_account: AccountId,
         height: u64,
@@ -4807,7 +5181,7 @@ impl QuantumTrustChain {
         block_entropy: Hash256,
         system_ops: Vec<SystemOp>,
         candidate_txs: Vec<SignedPasskeyTx>,
-    ) -> Result<FinalizedPublicBlock, String> {
+    ) -> Result<PreparedSimplexBlock, String> {
         if height <= self.height || timestamp_unix_ms < self.last_block_timestamp_ms {
             return Err(format!(
                 "SIMPLEX_LINKAGE: block #{} (ts {}) does not extend #{} (ts {})",
@@ -4817,21 +5191,55 @@ impl QuantumTrustChain {
         self.clock
             .check_height(self.height, height, timestamp_unix_ms)
             .map_err(|e| format!("SIMPLEX_CLOCK: {e}"))?;
+        let baseline = Box::new(PreBlockDiffBaseline::capture(self));
         for op in system_ops {
             self.apply_system_op(op)?;
         }
-        self.execute_tx_block_with_mode(
+        let seal_inputs = self.execute_tx_block_stage123(
             proposer_account,
             candidate_txs,
             None,
             Some((height, timestamp_unix_ms, block_entropy, view_round)),
-        )
+        )?;
+        let drained_ops = std::mem::take(&mut self.pending_system_ops);
+        self.height = seal_inputs.new_height;
+        self.last_block_timestamp_ms = seal_inputs.timestamp_unix_ms;
+        let delta = self.compute_state_delta_from(&baseline);
+        Ok(PreparedSimplexBlock {
+            seal_inputs,
+            system_ops: drained_ops,
+            simplex_view_round: Some(view_round),
+            delta,
+        })
     }
 
-    /// Deterministically verifies and applies a Simplex-finalized block (checking all V7 body,
-    /// Merkle root, Gas/BME, five-pool, and state-root invariants via `replay_block` without
-    /// requiring the legacy single-host `fast_plane` signature).
-    pub fn replay_simplex_block(&mut self, blk: &FinalizedPublicBlock) -> Result<(), String> {
+    /// Phase 2 of Commonware `simplex` block production (`RFC-002 §4.1`):
+    /// seals `prepared` with the authoritative external `(state_root, block_mmb_root, ct_mmb_root)`
+    /// roots from `QtnStorageEngine` (or standalone V8 roots when `None`).
+    pub fn finalize_prepared_simplex_block(
+        &mut self,
+        prepared: PreparedSimplexBlock,
+        external_commitments: Option<ExternalBlockCommitments>,
+    ) -> Result<(FinalizedPublicBlock, StateDelta), String> {
+        let blk = self.seal_block_with_commitments(
+            prepared.seal_inputs,
+            prepared.system_ops,
+            None,
+            prepared.simplex_view_round,
+            external_commitments,
+        )?;
+        Ok((blk, prepared.delta))
+    }
+
+    /// Phase 1 of Commonware `simplex` block verification / replay (`RFC-002 §4.1`):
+    /// verifies body invariants and linkage, executes transactions against current parent state,
+    /// and returns [`PreparedSimplexBlock`] with [`StateDelta`] so `QtnStorageEngine` can verify
+    /// `QtnStateDb::root() == blk.state_root` and cache the speculative `MerkleizedBatch`.
+    #[inline(never)]
+    pub fn prepare_replay_simplex_block(
+        &mut self,
+        blk: &FinalizedPublicBlock,
+    ) -> Result<PreparedSimplexBlock, String> {
         verify_block_body_and_invariants(blk, None)?;
         if blk.chain_id != self.chain_id {
             return Err("REPLAY_LINKAGE: chain_id mismatch".into());
@@ -4848,22 +5256,102 @@ impl QuantumTrustChain {
                 "REPLAY_DIVERGED: pending system operations are not a prefix of the block's".into(),
             );
         }
+        if blk.gateway_fee.is_some() {
+            return Err("SIMPLEX_REPLAY: Simplex consensus blocks do not carry standalone gateway_fee".into());
+        }
+        let baseline = Box::new(PreBlockDiffBaseline::capture(self));
         for op in &blk.system_ops[done..] {
             self.apply_system_op(op.clone())?;
         }
-        match &blk.gateway_fee {
-            Some(fee) => {
-                self.execute_fee_block(blk.pos_seal.proposer_account, fee.clone(), None, Some(blk))?;
+        let seal_inputs = self.execute_tx_block_stage123(
+            blk.pos_seal.proposer_account,
+            blk.txs.clone(),
+            Some(blk),
+            None,
+        )?;
+        let drained_ops = std::mem::take(&mut self.pending_system_ops);
+        self.height = seal_inputs.new_height;
+        self.last_block_timestamp_ms = seal_inputs.timestamp_unix_ms;
+        let delta = self.compute_state_delta_from(&baseline);
+        Ok(PreparedSimplexBlock {
+            seal_inputs,
+            system_ops: drained_ops,
+            simplex_view_round: None,
+            delta,
+        })
+    }
+
+    /// Phase 2 of Commonware `simplex` block verification / replay (`RFC-002 §4.1`):
+    /// checks all recomputed V8 commitments against `recorded` and finalizes chain head.
+    pub fn finalize_replayed_simplex_block(
+        &mut self,
+        prepared: PreparedSimplexBlock,
+        recorded: &FinalizedPublicBlock,
+        external_commitments: Option<ExternalBlockCommitments>,
+    ) -> Result<StateDelta, String> {
+        self.seal_block_with_commitments(
+            prepared.seal_inputs,
+            prepared.system_ops,
+            Some(recorded),
+            prepared.simplex_view_round,
+            external_commitments,
+        )?;
+        Ok(prepared.delta)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_simplex_block(
+        &mut self,
+        proposer_account: AccountId,
+        height: u64,
+        timestamp_unix_ms: u64,
+        view_round: u64,
+        block_entropy: Hash256,
+        system_ops: Vec<SystemOp>,
+        candidate_txs: Vec<SignedPasskeyTx>,
+    ) -> Result<FinalizedPublicBlock, String> {
+        let prepared = self.prepare_simplex_block(
+            proposer_account,
+            height,
+            timestamp_unix_ms,
+            view_round,
+            block_entropy,
+            system_ops,
+            candidate_txs,
+        )?;
+        let (blk, _) = self.finalize_prepared_simplex_block(prepared, None)?;
+        Ok(blk)
+    }
+
+    /// Deterministically verifies and applies a Simplex-finalized block in standalone single-host mode.
+    pub fn replay_simplex_block(&mut self, blk: &FinalizedPublicBlock) -> Result<(), String> {
+        if blk.gateway_fee.is_some() {
+            verify_block_body_and_invariants(blk, None)?;
+            if blk.chain_id != self.chain_id {
+                return Err("REPLAY_LINKAGE: chain_id mismatch".into());
             }
-            None => {
-                self.execute_tx_block_with_mode(
-                    blk.pos_seal.proposer_account,
-                    blk.txs.clone(),
-                    Some(blk),
-                    None,
-                )?;
+            if blk.prev_block_hash != self.last_block_header_hash {
+                return Err(format!(
+                    "REPLAY_LINKAGE: block #{} does not link to the current head",
+                    blk.height
+                ));
             }
+            let done = self.pending_system_ops.len();
+            if blk.system_ops.len() < done || blk.system_ops[..done] != self.pending_system_ops[..] {
+                return Err(
+                    "REPLAY_DIVERGED: pending system operations are not a prefix of the block's"
+                        .into(),
+                );
+            }
+            for op in &blk.system_ops[done..] {
+                self.apply_system_op(op.clone())?;
+            }
+            let fee = blk.gateway_fee.clone().unwrap();
+            self.execute_fee_block(blk.pos_seal.proposer_account, fee, None, Some(blk))?;
+            return Ok(());
         }
+        let prepared = self.prepare_replay_simplex_block(blk)?;
+        self.finalize_replayed_simplex_block(prepared, blk, None)?;
         Ok(())
     }
 
@@ -4875,16 +5363,21 @@ impl QuantumTrustChain {
         candidate_txs: Vec<SignedPasskeyTx>,
         replay: Option<&FinalizedPublicBlock>,
     ) -> Result<FinalizedPublicBlock, String> {
-        self.execute_tx_block_with_mode(proposer_account, candidate_txs, replay, None)
+        let seal_inputs = self.execute_tx_block_stage123(proposer_account, candidate_txs, replay, None)?;
+        let system_ops = std::mem::take(&mut self.pending_system_ops);
+        self.height = seal_inputs.new_height;
+        self.last_block_timestamp_ms = seal_inputs.timestamp_unix_ms;
+        self.seal_block_with_commitments(seal_inputs, system_ops, replay, None, None)
     }
 
-    fn execute_tx_block_with_mode(
+    #[inline(never)]
+    fn execute_tx_block_stage123(
         &mut self,
         proposer_account: AccountId,
         candidate_txs: Vec<SignedPasskeyTx>,
         replay: Option<&FinalizedPublicBlock>,
         simplex_slot: Option<(u64, u64, Hash256, u64)>,
-    ) -> Result<FinalizedPublicBlock, String> {
+    ) -> Result<BlockSealInputs, String> {
         let (new_height, timestamp_unix_ms, block_entropy) = match simplex_slot {
             Some((h, ts, ent, _)) => (h, ts, ent),
             None => self.next_block_slot(None, replay)?,
@@ -7183,12 +7676,10 @@ impl QuantumTrustChain {
             self.completed_receipts.pop_first();
         }
 
-        // =========================================================================
-        // STAGE 4: Full `V7` Block State Root + `43-of-64` (128-bit+ PQ) BFT Finality
-        // =========================================================================
+        let _ = simplex_slot;
+        let _ = replay;
         let note = format!("passkey-txs:{}", applied_txs.len());
-        self.seal_block_with_simplex_view(
-            BlockSealInputs {
+        Ok(BlockSealInputs {
             proposer_account,
             new_height,
             timestamp_unix_ms,
@@ -7206,10 +7697,7 @@ impl QuantumTrustChain {
             emission_slots,
             settlement,
             note,
-        },
-            replay,
-            simplex_slot.map(|(_, _, _, v)| v),
-        )
+        })
     }
 
     /// Slashes `bps` basis points of `culprit`'s slashable stake (`locked_bond + unbonding`) on
@@ -7431,5 +7919,66 @@ impl LedgerUndo {
             c.cumulative_gas_refunded,
         ] = self.totals;
         c.pending_system_ops.truncate(self.journal_len);
+    }
+}
+
+/// Pre-block state baseline used to compute exact incremental [`StateDelta`] mutations (`RFC-002 §4.2`).
+struct PreBlockDiffBaseline {
+    accounts: BTreeMap<AccountId, PasskeyAccountState>,
+    delegations: BTreeMap<(AccountId, AccountId), u64>,
+    reserve_rate_votes: BTreeMap<AccountId, u64>,
+    owner_by_smt_key: BTreeMap<Hash256, AccountId>,
+    smt_records: BTreeMap<Hash256, CtCertRecord>,
+    revocation_dates: BTreeMap<Hash256, String>,
+    identities: IdentityRegistry,
+    used_dacme: BTreeMap<Hash256, u64>,
+    l2_signers: BTreeMap<AccountId, L2SignerRegistration>,
+    committee_epochs: BTreeMap<ThresholdKeySlot, CommitteeEpochState>,
+    processed_fraud_proofs: BTreeSet<(ThresholdKeySlot, u64, u32, AccountId)>,
+}
+
+impl PreBlockDiffBaseline {
+    fn capture(c: &QuantumTrustChain) -> Self {
+        let mut owner_by_smt_key = BTreeMap::new();
+        for (serial_be, owner) in &c.cert_owners {
+            owner_by_smt_key.insert(cert_smt_key(&c.ica_ski, serial_be), *owner);
+        }
+        Self {
+            accounts: c.accounts.clone(),
+            delegations: c.delegations.clone(),
+            reserve_rate_votes: c.reserve_rate_votes.clone(),
+            owner_by_smt_key,
+            smt_records: c.smt_ct.records.clone(),
+            revocation_dates: c.smt_ct.revocation_dates.clone(),
+            identities: c.identity_registry.clone(),
+            used_dacme: c.used_dacme_attestations.clone(),
+            l2_signers: c.l2_signers.clone(),
+            committee_epochs: c.committee_epochs.clone(),
+            processed_fraud_proofs: c.processed_fraud_proofs.clone(),
+        }
+    }
+}
+
+/// Output of Phase-1 Simplex block execution (`prepare_simplex_block` / `prepare_replay_simplex_block`)
+/// carrying the unsealed block inputs and exact [`StateDelta`] ready for speculative `QtnStateDb`
+/// and `CtMmb` merkleization (`RFC-002 §4.1`).
+pub struct PreparedSimplexBlock {
+    seal_inputs: BlockSealInputs,
+    system_ops: Vec<SystemOp>,
+    simplex_view_round: Option<u64>,
+    delta: StateDelta,
+}
+
+impl PreparedSimplexBlock {
+    pub fn state_delta(&self) -> &StateDelta {
+        &self.delta
+    }
+
+    pub fn height(&self) -> u64 {
+        self.seal_inputs.new_height
+    }
+
+    pub fn prev_block_hash(&self) -> Hash256 {
+        self.seal_inputs.prev_block_hash
     }
 }

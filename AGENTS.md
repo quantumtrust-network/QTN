@@ -2,7 +2,7 @@
 
 > This codebase is yours: what it's for and how it's built are your call, and you'll keep building on it.
 >
-> **Status**: Multi-host testnet-ready prototype (`v0.5.0`, `STORAGE_SCHEMA_VERSION = 10`; **RFC-001 M1–M4 landed**). Keep security caveats honest in docs and code comments — never claim production FIPS 140-3 Level 3 HSM custody, CCADB/WebTrust audit completion, or external third-party cryptographic audit sign-off until mainnet audits are completed.
+> **Status**: Multi-host testnet-ready prototype (`v0.5.0`, `STORAGE_SCHEMA_VERSION = 11`; **RFC-001 M1–M4 & RFC-002 PR-1–PR-4 landed**). Keep security caveats honest in docs and code comments — never claim production FIPS 140-3 Level 3 HSM custody, CCADB/WebTrust audit completion, or external third-party cryptographic audit sign-off until mainnet audits are completed.
 
 ---
 
@@ -18,22 +18,23 @@ qtn/
 │   │   └── src/
 │   │       ├── account_id.rs  # 16B unified Base64URL AccountId, derivation, vanity miner
 │   │       ├── chain_kernel.rs# E-RoT PoS-BFT state machine, Passkey COSE_Sign1, Gas controller, gateway settlement & replay
-│   │       ├── block.rs       # FinalizedPublicBlock, V7 state root, block verification & replay checks
+│   │       ├── block.rs       # FinalizedPublicBlock, V8 (state_root, block_mmb_root, ct_mmb_root), block verification & replay checks
+│   │       ├── state_delta.rs # 10-namespace QTN-STATE-V8 keyspace, GlobalEconomicsState, PersistedCertState, StateDelta & V8StateProof
 │   │       ├── system_ops.rs  # Typed gateway SystemOp journal sealed into blocks
 │   │       ├── clock.rs       # Wall-clock 2 s slot heights (ChainClock) & per-slot emission
 │   │       ├── committee.rs   # L2 signer registry, CommitteeEpochState, Plonky3ReshareProofVerifier, VetKdSelfTestAttestation & fraud proofs
 │   │       ├── rewards.rs     # StakingRewardLedger (35% validator / 40% L2 signer pro-rata rewards)
-│   │       ├── merkle.rs / light_client.rs # Account Merkle tree & light-client account proofs
+│   │       ├── light_client.rs# V8 light-client inclusion & exclusion proof verification
 │   │       ├── identity.rs    # Identity URI registry (DNS / account-scoped / opaque ownership rules)
 │   │       ├── stable_codec.rs# Compact integer-keyed CBOR *Repr codecs (RFC 8949)
-│   │       ├── storage.rs     # Atomic state.cbor + 0600 devnet_keys.cbor persistence (schema v10)
-│   │       ├── acme_server.rs # 39-route HTTP gateway (ACME v2, PKI/MTC/CRLs, Chain RPC, account proofs, /metrics)
+│   │       ├── storage.rs     # Atomic state.cbor + 0600 devnet_keys.cbor persistence (schema v11)
+│   │       ├── acme_server.rs # 39-route HTTP gateway (ACME v2, PKI/MTC/CRLs, Chain RPC, V8 account proofs, /metrics)
 │   │       ├── p2p_node.rs    # 13-node CBOR + COSE_Sign1 TCP daemons, WAL tombstones, DNS-01
 │   │       ├── dkg.rs / stash.rs / signer.rs / ring.rs / shamir.rs
 │   │       ├── fast_plane.rs  # 43-of-64 52-bit NTT lattice BFT finality & PQ-ICCSA
 │   │       ├── pq_vetkd.rs    # 9-of-13 tight Plonky3 VetKdCiphertextAir ZK-bound threshold MLWE-KEM
 │   │       ├── smt_ct.rs / mtc_cqrp.rs / x509.rs / csr.rs / pki_chain.rs / time_util.rs
-│   │       ├── lib.rs         # Public module exports & integration test suite (163 workspace tests: 128 qtn-core + 7 qtn-mpc + 16 qtn-node + 12 qtn-zk)
+│   │       ├── lib.rs         # Public module exports & integration test suite (167 workspace tests: 128 qtn-core + 7 qtn-mpc + 20 qtn-node + 12 qtn-zk)
 │   │       └── main.rs        # Simulation exporter & `--serve` node entrypoint
 │   ├── qtn-mpc/               # Pure-Rust arXiv:2601.20917 Profile P2 zero-hardware-trust MPC (dealerless DKG, Shamir+edaBits offline Nonce MPC, private MPC rejection)
 │   │   └── src/
@@ -47,13 +48,13 @@ qtn/
 │   │   └── src/
 │   │       ├── mldsa_scheme.rs# Attributable deterministic FIPS 204 ML-DSA-65 Simplex Scheme & equivocation bridge
 │   │       ├── pq_transport.rs# Multiplexed commonware-p2p over X25519 + FIPS 203 ML-KEM-768 + ML-DSA-65 PQ-hybrid Upgrader
-│   │       ├── storage_engine.rs # Commonware QMDB + Block Archive MMR + Dense CT MMR + cold-restart recovery
-│   │       ├── consensus_node.rs # Simplex Automaton/Relay/Reporter wired to QuantumTrustChain::execute_simplex_block; QMDB-archived backfill & certificate-checked batch catch-up
-│   │       ├── signer_vault.rs# Isolated 0600 encrypted signer_vault.enc + fsynced WAL tombstones + epoch erasure
+│   │       ├── storage_engine.rs # Four-pillar QtnStorageEngine<E, S> (QtnStateDb p256/mmb, BlockArchive zstd, BlockMmb/CtMmb BackwardFold, HeadMeta)
+│   │       ├── consensus_node.rs # Simplex Automaton/Relay/Reporter with speculative MerkleizedBatch pipeline & BlockArchive batch catch-up
+│   │       ├── signer_vault.rs# Commonware ping-pong Metadata encrypted vault + 29B fixed::Journal<E, ConsumedNonceFrame> WAL + epoch erasure
 │   │       ├── local_tbs.rs   # Independent local X.509/CRL TBS reconstruction (no blind signing)
 │   │       ├── mpc_offline.rs # Signed `CH_MPC_OFFLINE` Profile P2 runtime & `FinalityAggregateAir` light-client checkpoints
-│   │       ├── validator_rpc.rs / gateway_edge.rs # Validator HTTP RPC & stateless untrusted gateway failover proxy
-│   │       ├── chaos_sim.rs   # Single-seed deterministic 64 L1 + 13 L2 Byzantine chaos simulation suite
+│   │       ├── validator_rpc.rs / gateway_edge.rs # Verifiable KeyValueProof/ExclusionProof/MMB validator HTTP RPC & stateless gateway proxy
+│   │       ├── chaos_sim.rs   # Single-seed deterministic 64 L1 + 13 L2 Byzantine + storage::faulty torn-write chaos simulation suite
 │   │       └── bin/{qtn-validator,qtn-signer,qtn-gateway}.rs
 │   └── qtn-cli/               # Standalone zero-runtime-dependency CLI binary (`qtn-cli`)
 │       └── src/main.rs        # Uses only `qtn_core::*` public APIs
@@ -109,7 +110,7 @@ python3 -B scripts/verify_openssl.py
    - `BurnQtnForGas` at `total_gas() == 0` must inline-mint and consume its `1 Gas` tx fee (checked against `max_burn_uqtn`) so funded accounts cannot soft-lock.
    - Revocation (`GAS_COST_REVOCATION`) is **`0 Gas`** (prepaid at issuance) and must never be blocked.
    - Five-pool Proof-of-Service split is **`35 / 40 / 15 / 7 / 3`** (`validator / signer / archive / treasury / insurance`). `INSURANCE_POOL` overflow above `5%` of total supply is auto-burned (`insurance_overflow_burned_uqtn`) and **excluded** from `EmissionEmaState` burn recycling.
-   - Dual-layer `GasRateState`: `mint_rate_uqtn >= reserve_rate_uqtn` always; both are committed into `block_state_root` (`QTN-BLOCK-STATE-ROOT-V7|`).
+   - Dual-layer `GasRateState`: `mint_rate_uqtn >= reserve_rate_uqtn` always; both are committed into `block_state_root` (`QTN-BLOCK-STATE-ROOT-V8|`).
    - Tiered unbonding: L1/delegation = `14 days`, L2 signer (`is_l2_signer = true`) = `28 days`; never allow a shorter cooldown tx to reduce an already-longer `unbond_unlock_height`.
    - Staking rewards (`rewards.rs`): the `35%` share accrues in `VALIDATOR_POOL` (pro rata to `locked_bond_uqtn + delegated_uqtn`) and the `40%` share in `SIGNER_POOL` (pro rata to L2 signers' bond); each pool balance must always equal its pending rewards + rounding carry (checked on restore and by `assert_reward_pools_solvent` in tests). Rewards leave the pools only through `ClaimStakingRewards`.
    - Wall-clock slot heights (`clock.rs`): a block height is a `SLOT_MS = 2 s` slot number; blocks may run at most `MAX_RUN_AHEAD_SLOTS` ahead of the wall clock (`BLOCK_RATE_LIMITED`), and emission is paid per elapsed slot (capped by `MAX_EMISSION_SLOTS_PER_BLOCK`). Gateway code that embeds a height (SMT proofs, certificate expiry) must pin it with `next_block_height()` + `GatewayOperation.at_height`, never `height + 1`.
@@ -127,7 +128,7 @@ python3 -B scripts/verify_openssl.py
    - When adding many fields to `serde_json::json!({ ... })` in `acme_server.rs`, split nested objects into local `let *_json = json!({ ... });` bindings instead of raising `#![recursion_limit]`.
 5. **Security & zero-dependency discipline**:
    - Zeroize secret keys, nonces, rejected signing slots, and loaded genesis seeds on drop (`zeroize`).
-   - Preserve per-replica `fsync`ed WAL tombstones, private-IP SSRF blocking for public HTTP-01 (the default; loopback only with `--loopback-http01` / `--dev`), minimal-DER CSR validation, and pure `serverAuth` EKU isolation on Track A profiles.
+   - Preserve per-replica `fsync`ed WAL tombstones (`fixed::Journal<E, ConsumedNonceFrame>` in `qtn-signer`, `wal/replica-*.wal` in single-host `qtn-core`), private-IP SSRF blocking for public HTTP-01 (the default; loopback only with `--loopback-http01` / `--dev`), minimal-DER CSR validation, and pure `serverAuth` EKU isolation on Track A profiles.
    - Threshold signing: every threshold `ML-DSA-65` signature passes the release gate (independent `fips204` verification under the committee key) inside `aggregate_bundle_and_finalize` before it is returned. Pre-signature bundles and vetKD session ids are single-use: after a failed round, retry with a fresh bundle or session (`VETKD_RETRY_SHIFT`, base IDs strictly `< VETKD_BASE_SESSION_LIMIT = 2^56`) and other replicas, never re-send one to a different signer set. Signer selection (`choose_live_signers`, per-call exclusion, suspected replicas) only affects liveness; replay checks the recorded receipts, not who signed.
    - Secure defaults: the faucet, ACME welcome grant, loopback HTTP-01 and the well-known devnet EAB key stay **off** unless `--dev` (or the individual flag) is passed.
    - WebPKI rules: RFC 8659 CAA is checked before the challenge and must be at most `CAA_MAX_AGE_SECS` (8 h) old at finalize; validity periods are inclusive (`notAfter = notBefore + days * 86_400 - 1`); serials derive from the proposer's CSPRNG `block_entropy` (never from public data); subscriber revocation reasons are limited to `0, 1, 3, 4, 5, 9` (`validate_subscriber_revocation_reason`) and revocation is never blocked by billing or the block rate; the ICA CRL is signed by the ICA and the ICA's own revocation status by the root (`/pki/root-crl.pem`); CRLs are re-signed on every revocation and, when served, once older than half of their 7-day validity, with strictly increasing `cRLNumber`s.
@@ -144,6 +145,7 @@ python3 -B scripts/verify_openssl.py
   - `docs/whitepaper.md` & `docs/whitepaper.zh-CN.md`
   - `docs/blueprint.md` & `docs/blueprint.zh-CN.md`
   - `docs/multi-node-architecture-rfc.md` & `docs/multi-node-architecture-rfc.zh-CN.md` (multi-host BFT, ZK-VSR resharing & Profile P2 MPC roadmap)
+  - `docs/storage-architecture-rfc.md` & `docs/storage-architecture-rfc.zh-CN.md` (RFC-002 four-pillar QMDB Current / MMB / Archive storage engine & fixed-frame WAL)
   - `docs/governance-and-roles.md` & `docs/governance-and-roles.zh-CN.md`
   - `docs/user-guide.md` & `docs/user-guide.zh-CN.md`
   - `docs/api-reference.md` (endpoint table, payload examples, RFC 8610 CDDL, error codes)

@@ -2,7 +2,7 @@
 
 **[English](account-id-design.md) | [简体中文](account-id-design.zh-CN.md)** · [白皮书](whitepaper.zh-CN.md) · [协议与密码学蓝图](blueprint.zh-CN.md) · [治理与权责规范](governance-and-roles.zh-CN.md) · [用户与开发者指南](user-guide.zh-CN.md) · [API 参考](api-reference.md)
 
-本文档是 **QuantumTrust `AccountId`** 的唯一权威规范（`qtn-core v0.5.0`，`STORAGE_SCHEMA_VERSION = 10`）。
+本文档是 **QuantumTrust `AccountId`** 的唯一权威规范（`qtn-core v0.5.0`，`STORAGE_SCHEMA_VERSION = 11`）。
 
 ---
 
@@ -334,8 +334,9 @@ sequenceDiagram
 | `QTN-SYSTEM-OPS-ROOT-V7\|` | `compute_system_ops_root()`（区块的系统操作日志） |
 | `QTN-GATEWAY-OP-V7\|` | 统一网关扣费结算摘要 |
 | `QTN-TX-SERIAL-V7\|` | `derive_serial_16(block_entropy, tx_index)`（门限 X.509 序列号） |
-| `QTN-BLOCK-STATE-ROOT-V7\|` | `FinalizedPublicBlock::compute_state_root()` |
-| `QTN-BLOCK-HEADER-V7\|` | `FinalizedPublicBlock::header_hash()` |
+| `QTN-STATE-V8\|<NS>\|` | 统一 10 命名空间 `QtnStateDb` / `V8` 状态键域分离前缀（[RFC-002](storage-architecture-rfc.zh-CN.md)） |
+| `QTN-BLOCK-STATE-ROOT-V8\|` | `FinalizedPublicBlock::compute_state_root()` |
+| `QTN-BLOCK-HEADER-V8\|` | `FinalizedPublicBlock::header_hash()` |
 | `QTN-SIG-SHARE-V1\|` | `WireSigShareBundle` 副本 `COSE_Sign1` `external_aad` |
 | `QTN-WIRE-SIG-SHARE-DIGEST-V1\|` | `WireSigShareBundle::canonical_digest()`（签名载荷与双签欺诈证明） |
 | `QTN-SLOT-MASK-V1\|` | `WireSlotMaskOpening` 副本 `COSE_Sign1` `external_aad` |

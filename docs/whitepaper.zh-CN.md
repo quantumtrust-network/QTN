@@ -5,7 +5,7 @@
 **后量子门限公钥基础设施（Threshold PKI）与机密密钥派生主权公链**
 *Trust a quorum, not a key vault. — 信任交给门限，而非单点密钥库。*
 
-- **文档版本**：v1.0（对齐 `qtn v0.5.0` / `STORAGE_SCHEMA_VERSION = 10` / RFC-001 M1–M4 协议基线）
+- **文档版本**：v1.0（对齐 `qtn v0.5.0` / `STORAGE_SCHEMA_VERSION = 11` / RFC-001 M1–M4 与 [RFC-002](storage-architecture-rfc.zh-CN.md) 协议基线）
 - **开源许可**：Apache-2.0（`github.com/quantumtrust-network/qtn`）
 - **官方域名与 DNS `CAA` 标识**：`quantumtrust.network`（`0 issue "quantumtrust.network"`）
 - **签发机构主题（Subject DN）**：`O=QuantumTrust Authority`（`CN=QuantumTrust Root G1` / `CN=QuantumTrust Issuing CA G1`）
@@ -192,12 +192,12 @@ QTN 将传统配对基可验证加密门限密钥派生重构为纯格基 `9-of-
 
 即便承载全球 **1 亿张**活跃后量子证书，内联包含证明依然不足 `1 KB`，可装入单个标准以太网帧与 TCP 初始拥塞窗口；且由于 `expires_at_height` 直接承诺在默克尔叶子哈希内部，`verify_for_chrome_cqrs` 可在全离线状态下同时核验根签名、独立镜像共签、`<= 100 天` 生命周期上限以及未过期、未吊销的精确高度。
 
-### 5.2 V7 状态根（`QTN-BLOCK-STATE-ROOT-V7`）、`SystemOp` 日志与确定性重放
+### 5.2 V8 状态根（`QTN-BLOCK-STATE-ROOT-V8`）、`SystemOp` 日志与确定性重放
 
-QTN 严守**“账本是唯一事实来源、严禁块外静默改账”**的工程铁律。每个 V7 区块头提交域分离状态根 `QTN-BLOCK-STATE-ROOT-V7|`，完整覆盖：
+QTN 严守**“账本是唯一事实来源、严禁块外静默改账”**的工程铁律。每个 V8 区块头（[RFC-002](storage-architecture-rfc.zh-CN.md)）提交域分离状态根 `QTN-BLOCK-STATE-ROOT-V8|`，完整覆盖：
 
-- **`smt_ct_root`**：256 层稀疏默克尔证书与身份透明树根；
-- **`accounts_root`**：按 16 字节 `AccountId` 大端数值序排列的统一账户状态默克尔树根（`QTN-ACCT-LEAF-V7|`）；
+- **`smt_ct_root`**：路径压缩 256 位 Patricia 稀疏默克尔证书与身份透明树根；
+- **`state_root`、`block_mmb_root` 与 `ct_mmb_root`**：统一 10 命名空间活跃状态根（`QtnStateDb::root()` / `QTN-STATE-V8|<NS>|`，单根同时支持 `KeyValueProof` 与 `ExclusionProof`），以及右深折叠（`BackwardFold`）区块头与 CT 透明日志 Merkle Mountain Belt 根；
 - **`aux_root`（`QTN-AUX-ROOT-V7|`）**：委托关系、验证者底价汇率选票、证书归属表、链上身份注册表、`GasRateState` / `EmissionEmaState` / `StakingRewardLedger` 规范化 CBOR 快照、L2 签名者注册表、`CommitteeEpochState` 重分享会话、已处理的签名欺诈证明、累计罚没总额、吊销时间戳及已消耗 `dACME` 见证摘要；
 - **`tx_merkle_root`、`pending_syscalls_root` 与 `receipts_root`**：用户 `COSE_Sign1` 签名交易（或网关费用结算单）、异步门限调用队列及完成/失败退款回执根；
 - **`system_ops_root`（`QTN-SYSTEM-OPS-ROOT-V7|`）**：精确记录全部 **11 类强类型系统操作（`SystemOp`）**——包括水龙头注资、ACME 开户、EAB 赞助商初始化、欢迎燃料销毁铸造、证书 SMT 写入与吊销、证书归属登记、身份绑定与取代、ACME `keyChange` 密钥轮换以及验证者罚没（`SlashValidator`）；

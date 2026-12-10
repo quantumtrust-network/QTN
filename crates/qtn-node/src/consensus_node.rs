@@ -9,13 +9,14 @@
 //!     `QuantumTrustChain::execute_simplex_block` on top of the exact parent state named in
 //!     `context.parent`.
 //!   - `verify(context, payload)` fetches the [`QtnSimplexBlock`] over `CH_BACKFILL` if missing,
-//!     re-executes it against the parent snapshot via `execute_simplex_block` +
-//!     `verify_block_body_and_invariants`, and accepts iff the recomputed `V7` `block_state_root`
-//!     and `header_hash` match byte-for-byte.
-//!   - `report(activity)` persists finalized blocks (with their `MlDsa65Certificate`) into
-//!     [`QtnQmdbMmrStore`] (`QMDB` + `Block MMR` + `CT MMR`), notifies subscribed L2 `qtn-signer`s,
-//!     and extracts attributable [`SigningFraudEvidence::L1ConsensusEquivocation`] proofs whenever
-//!     Simplex detects `ConflictingNotarize`, `ConflictingFinalize`, or `NullifyFinalize`.
+//!     re-executes it against the parent snapshot + speculative [`QtnStorageEngine`] `MerkleizedBatch`,
+//!     and accepts iff the recomputed `V8` `(state_root, block_mmb_root, ct_mmb_root)` and
+//!     `header_hash` match byte-for-byte.
+//!   - `report(activity)` persists finalized blocks (with their `MlDsa65Certificate` and incremental
+//!     [`StateDelta`]) across the four [`QtnStorageEngine`] pillars (`QtnStateDb`, `BlockArchive`,
+//!     `BlockMmb`, `CtMmb`, `HeadMeta`), notifies subscribed L2 `qtn-signer`s, and extracts attributable
+//!     [`SigningFraudEvidence::L1ConsensusEquivocation`] proofs whenever Simplex detects
+//!     `ConflictingNotarize`, `ConflictingFinalize`, or `NullifyFinalize`.
 //! - Only the latest finalized blocks stay in memory; older ones are served to peers and RPC
 //!   clients from the QMDB archive. A validator more than [`MAX_BACKWARD_WALK_BLOCKS`] behind
 //!   catches up with forward `RequestFinalized` batches, each authenticated by the finalization
@@ -24,7 +25,9 @@
 use crate::mldsa_scheme::{
     activity_to_l1_equivocation, MlDsa65Certificate, MlDsa65PublicKey, MlDsa65SimplexScheme,
 };
-use crate::storage_engine::{FinalizedBlockArchive, QmdbCommitSummary, QtnQmdbMmrStore};
+use crate::storage_engine::{
+    FinalizedBlockArchive, QtnStorageEngine, QtnVerifiableStateProof, StorageCommitSummary,
+};
 use cbor2::Cbor;
 use commonware_actor::Feedback;
 use commonware_codec::{Decode, Encode};
@@ -44,9 +47,9 @@ use commonware_cryptography::{
     Hasher as _, Sha256, Signer as _,
 };
 use commonware_p2p::{Blocker, Receiver as P2pReceiver, Recipients, Sender as P2pSender};
-use commonware_parallel::Sequential;
+use commonware_parallel::{Sequential, Strategy};
 use commonware_runtime::{
-    buffer::paged::CacheRef, Clock, Handle, IoBuf, Metrics, Spawner, Storage,
+    buffer::paged::CacheRef, Clock, Handle, IoBuf, Metrics, Spawner, Storage, Supervisor,
 };
 use commonware_storage::Context as StorageContext;
 use commonware_utils::{
@@ -58,7 +61,10 @@ use futures::StreamExt as _;
 use qtn_core::{
     account_id::AccountId,
     block::{verify_block_body_and_invariants, FinalizedPublicBlock},
-    chain_kernel::{ChainLedgerSnapshot, QuantumTrustChain, SignedPasskeyTx},
+    chain_kernel::{
+        ChainLedgerSnapshot, ExternalBlockCommitments, PreparedSimplexBlock, QuantumTrustChain,
+        SignedPasskeyTx, StateDelta,
+    },
     clock::{ChainClock, SLOT_MS},
     committee::SigningFraudEvidence,
     dkg::{run_distributed_keygen, PqKeyTranscript},
@@ -422,11 +428,11 @@ struct BackfillActions {
     request_blocks: Vec<Sha256Digest>,
     /// Height to request the next `FinalizedBatch` from, when catching up.
     request_finalized_from: Option<u64>,
-    /// Newly finalized entries to persist.
-    committed: Vec<(FinalizedSimplexEntry, ChainLedgerSnapshot)>,
+    /// Newly finalized entries and their incremental [`StateDelta`]s to persist.
+    committed: Vec<(FinalizedSimplexEntry, StateDelta)>,
 }
 
-fn digest_bytes(digest: &Sha256Digest) -> [u8; 32] {
+pub(crate) fn digest_bytes(digest: &Sha256Digest) -> [u8; 32] {
     digest.as_ref().try_into().expect("32-byte digest")
 }
 
@@ -454,6 +460,16 @@ struct CachedBlock {
     simplex_block: QtnSimplexBlock,
     ledger_block: FinalizedPublicBlock,
     post_snapshot: ChainLedgerSnapshot,
+    state_delta: StateDelta,
+}
+
+pub(crate) struct PendingProposal {
+    parent_digest: Sha256Digest,
+    proposer_account: AccountId,
+    entropy: [u8; 32],
+    accepted_txs: Vec<SignedPasskeyTx>,
+    chain: Box<QuantumTrustChain>,
+    prepared: PreparedSimplexBlock,
 }
 
 type PendingVerify = (
@@ -511,8 +527,8 @@ pub struct QtnConsensusState {
     equivocations: Vec<(MlDsa65PublicKey, SigningFraudEvidence)>,
     /// Waiters triggered whenever `finalized_log.len()` reaches or exceeds target count.
     finality_waiters: Vec<(usize, oneshot::Sender<FinalizedSimplexEntry>)>,
-    /// Latest QMDB/MMR commit summary (when durable storage is attached).
-    last_storage_commit: Option<QmdbCommitSummary>,
+    /// Latest four-pillar storage commit summary (when durable storage is attached).
+    last_storage_commit: Option<StorageCommitSummary>,
     /// Secret PRF key for this validator's proposal `block_entropy` (certificate serials must not
     /// be derivable from public data).
     entropy_key: Zeroizing<[u8; 32]>,
@@ -644,13 +660,13 @@ impl QtnConsensusState {
         self.equivocations.clone()
     }
 
-    /// Returns the latest QMDB/MMR storage commit summary, if storage is attached.
-    pub fn last_storage_commit(&self) -> Option<QmdbCommitSummary> {
+    /// Returns the latest four-pillar storage commit summary, if storage is attached.
+    pub fn last_storage_commit(&self) -> Option<StorageCommitSummary> {
         self.last_storage_commit.clone()
     }
 
-    /// Records the latest QMDB/MMR commit summary.
-    pub fn set_last_storage_commit(&mut self, summary: QmdbCommitSummary) {
+    /// Records the latest four-pillar storage commit summary.
+    pub fn set_last_storage_commit(&mut self, summary: StorageCommitSummary) {
         self.last_storage_commit = Some(summary);
     }
 
@@ -776,7 +792,7 @@ impl QtnConsensusState {
     }
 
     /// Commits every deferred finalization whose ancestor chain is now verified.
-    fn retry_deferred_finalizations(&mut self) -> Vec<(FinalizedSimplexEntry, ChainLedgerSnapshot)> {
+    fn retry_deferred_finalizations(&mut self) -> Vec<(FinalizedSimplexEntry, StateDelta)> {
         let mut committed = Vec::new();
         for (ep, vw, d, cert) in std::mem::take(&mut self.deferred_finalizations) {
             match self.try_commit_finalization(ep, vw, d, cert.clone()) {
@@ -850,10 +866,10 @@ impl QtnConsensusState {
         }
     }
 
-    fn build_proposal(
+    pub(crate) fn prepare_proposal(
         &mut self,
         context: &SimplexContext<Sha256Digest, MlDsa65PublicKey>,
-    ) -> Option<(Sha256Digest, QtnSimplexBlock)> {
+    ) -> Option<PendingProposal> {
         let parent_digest = context.parent.1;
         let parent_snap = self.snapshots.get(&parent_digest)?.clone();
         let proposer_account = self.proposer_account_for(&context.leader);
@@ -865,13 +881,11 @@ impl QtnConsensusState {
             &parent_digest,
         );
 
-        // Fast path: try executing the whole candidate batch at once (up to 16 txs); fall back to
-        // per-tx filtering only if a tx in the batch is invalid/stale against `parent_snap`.
         let candidate_batch: Vec<SignedPasskeyTx> = self.mempool.iter().take(16).cloned().collect();
-        let (chain, ledger_block, accepted_txs) = if candidate_batch.is_empty() {
+        let (chain, prepared, accepted_txs) = if candidate_batch.is_empty() {
             let mut chain = self.template.instantiate_chain(&parent_snap).ok()?;
-            let blk = chain
-                .execute_simplex_block(
+            let prep = chain
+                .prepare_simplex_block(
                     proposer_account,
                     next_height,
                     next_ts,
@@ -881,10 +895,10 @@ impl QtnConsensusState {
                     Vec::new(),
                 )
                 .ok()?;
-            (chain, blk, Vec::new())
+            (chain, prep, Vec::new())
         } else {
             let mut full_chain = self.template.instantiate_chain(&parent_snap).ok()?;
-            match full_chain.execute_simplex_block(
+            match full_chain.prepare_simplex_block(
                 proposer_account,
                 next_height,
                 next_ts,
@@ -893,7 +907,7 @@ impl QtnConsensusState {
                 Vec::new(),
                 candidate_batch.clone(),
             ) {
-                Ok(blk) => (full_chain, blk, candidate_batch),
+                Ok(prep) => (full_chain, prep, candidate_batch),
                 Err(_) => {
                     let mut accepted_txs = Vec::new();
                     let mut permanently_rejected = BTreeSet::new();
@@ -908,7 +922,7 @@ impl QtnConsensusState {
                         let mut trial = self.template.instantiate_chain(&parent_snap).ok()?;
                         let mut combined = accepted_txs.clone();
                         combined.push(tx.clone());
-                        match trial.execute_simplex_block(
+                        match trial.prepare_simplex_block(
                             proposer_account,
                             next_height,
                             next_ts,
@@ -940,8 +954,8 @@ impl QtnConsensusState {
                         }
                     }
                     let mut chain = self.template.instantiate_chain(&parent_snap).ok()?;
-                    let blk = chain
-                        .execute_simplex_block(
+                    let prep = chain
+                        .prepare_simplex_block(
                             proposer_account,
                             next_height,
                             next_ts,
@@ -951,10 +965,6 @@ impl QtnConsensusState {
                             accepted_txs.clone(),
                         )
                         .ok()?;
-                    // Permanently invalid txs (stale/conflicting nonce, bad payload) on the
-                    // finalized tip are evicted so they cannot block the mempool head; temporarily
-                    // deferred txs (future nonces, block/window caps) rotate to the back so valid
-                    // ready txs behind them are not starved.
                     if !permanently_rejected.is_empty() {
                         self.mempool
                             .retain(|t| !permanently_rejected.contains(&t.signing_digest()));
@@ -975,28 +985,50 @@ impl QtnConsensusState {
                         kept.extend(deferred_txs);
                         self.mempool = kept;
                     }
-                    (chain, blk, accepted_txs)
+                    (chain, prep, accepted_txs)
                 }
             }
         };
+
+        Some(PendingProposal {
+            parent_digest,
+            proposer_account,
+            entropy,
+            accepted_txs,
+            chain,
+            prepared,
+        })
+    }
+
+    pub(crate) fn finish_proposal(
+        &mut self,
+        context: &SimplexContext<Sha256Digest, MlDsa65PublicKey>,
+        mut pending: PendingProposal,
+        external_commitments: Option<ExternalBlockCommitments>,
+    ) -> Option<(Sha256Digest, QtnSimplexBlock, [u8; 32])> {
+        let (ledger_block, state_delta) = pending
+            .chain
+            .finalize_prepared_simplex_block(pending.prepared, external_commitments)
+            .ok()?;
         verify_block_body_and_invariants(&ledger_block, None).ok()?;
 
-        let post_snapshot = chain.export_ledger_snapshot();
-        let parent_arr: [u8; 32] = parent_digest.as_ref().try_into().ok()?;
+        let header_hash = ledger_block.header_hash();
+        let post_snapshot = pending.chain.export_ledger_snapshot();
+        let parent_arr: [u8; 32] = pending.parent_digest.as_ref().try_into().ok()?;
         let simplex_block = QtnSimplexBlock {
             epoch: context.round.epoch().get(),
             view: context.round.view().get(),
             parent_view: context.parent.0.get(),
             parent_digest: ByteArray::new(parent_arr),
             proposer_pk: ByteArray::new(*context.leader.as_array()),
-            proposer_account,
+            proposer_account: pending.proposer_account,
             height: ledger_block.height,
             timestamp_unix_ms: ledger_block.timestamp_unix_ms,
-            block_entropy: ByteArray::new(entropy),
+            block_entropy: ByteArray::new(pending.entropy),
             system_ops: ledger_block.system_ops.clone(),
-            txs: accepted_txs,
+            txs: pending.accepted_txs,
             expected_block_state_root: ByteArray::new(ledger_block.block_state_root),
-            expected_header_hash: ByteArray::new(ledger_block.header_hash()),
+            expected_header_hash: ByteArray::new(header_hash),
         };
         let digest = simplex_block.digest();
         self.snapshots.insert(digest, post_snapshot.clone());
@@ -1006,15 +1038,29 @@ impl QtnConsensusState {
                 simplex_block: simplex_block.clone(),
                 ledger_block,
                 post_snapshot,
+                state_delta,
             },
         );
-        Some((digest, simplex_block))
+        Some((digest, simplex_block, header_hash))
     }
 
-    fn verify_standalone_block(&mut self, block: &QtnSimplexBlock) -> Result<Sha256Digest, String> {
+    #[cfg(test)]
+    fn build_proposal(
+        &mut self,
+        context: &SimplexContext<Sha256Digest, MlDsa65PublicKey>,
+    ) -> Option<(Sha256Digest, QtnSimplexBlock)> {
+        let pending = self.prepare_proposal(context)?;
+        let (digest, block, _) = self.finish_proposal(context, pending, None)?;
+        Some((digest, block))
+    }
+
+    fn prepare_standalone_verification(
+        &self,
+        block: &QtnSimplexBlock,
+    ) -> Result<Option<(Box<QuantumTrustChain>, PreparedSimplexBlock)>, String> {
         let digest = block.digest();
         if self.verified_blocks.contains_key(&digest) {
-            return Ok(digest);
+            return Ok(None);
         }
         let parent_digest = Sha256Digest::from(*block.parent_digest);
         let parent_snap = self
@@ -1025,15 +1071,11 @@ impl QtnConsensusState {
         if block.height != parent_snap.height.saturating_add(1) {
             return Err("SIMPLEX_VERIFY: non-contiguous block height".into());
         }
-        // Honest proposers advance block time by exactly one slot; anything else would let a
-        // Byzantine leader skew the chain clock (revocation dates, validity windows).
         if block.timestamp_unix_ms != parent_snap.last_block_timestamp_ms.saturating_add(SLOT_MS) {
             return Err("SIMPLEX_VERIFY: block timestamp must be parent timestamp + SLOT_MS".into());
         }
-        // `block_entropy` is the proposer's secret-keyed PRF output (see `proposal_entropy`), so
-        // it is taken as proposed; the block digest certified by the quorum commits to it.
         let mut chain = self.template.instantiate_chain(&parent_snap)?;
-        let recomputed = chain.execute_simplex_block(
+        let prepared = chain.prepare_simplex_block(
             block.proposer_account,
             block.height,
             block.timestamp_unix_ms,
@@ -1042,9 +1084,25 @@ impl QtnConsensusState {
             block.system_ops.clone(),
             block.txs.clone(),
         )?;
+        Ok(Some((chain, prepared)))
+    }
+
+    fn finish_standalone_verification(
+        &mut self,
+        block: &QtnSimplexBlock,
+        mut chain: Box<QuantumTrustChain>,
+        prepared: PreparedSimplexBlock,
+        external_commitments: Option<ExternalBlockCommitments>,
+    ) -> Result<Sha256Digest, String> {
+        let digest = block.digest();
+        if self.verified_blocks.contains_key(&digest) {
+            return Ok(digest);
+        }
+        let (recomputed, state_delta) =
+            chain.finalize_prepared_simplex_block(prepared, external_commitments)?;
         verify_block_body_and_invariants(&recomputed, None)?;
         if recomputed.block_state_root != *block.expected_block_state_root {
-            return Err("SIMPLEX_VERIFY: recomputed V7 block_state_root mismatch".into());
+            return Err("SIMPLEX_VERIFY: recomputed V8 block_state_root mismatch".into());
         }
         if recomputed.header_hash() != *block.expected_header_hash {
             return Err("SIMPLEX_VERIFY: recomputed header_hash mismatch".into());
@@ -1057,9 +1115,17 @@ impl QtnConsensusState {
                 simplex_block: block.clone(),
                 ledger_block: recomputed,
                 post_snapshot,
+                state_delta,
             },
         );
         Ok(digest)
+    }
+
+    fn verify_standalone_block(&mut self, block: &QtnSimplexBlock) -> Result<Sha256Digest, String> {
+        let Some((chain, prepared)) = self.prepare_standalone_verification(block)? else {
+            return Ok(block.digest());
+        };
+        self.finish_standalone_verification(block, chain, prepared, None)
     }
 
     fn verify_block_against_context(
@@ -1260,7 +1326,7 @@ impl QtnConsensusState {
         view: u64,
         digest: Sha256Digest,
         certificate: MlDsa65Certificate,
-    ) -> Option<Vec<(FinalizedSimplexEntry, ChainLedgerSnapshot)>> {
+    ) -> Option<Vec<(FinalizedSimplexEntry, StateDelta)>> {
         if digest == self.tip_digest || self.finalized_digests.contains(&digest) {
             return Some(Vec::new());
         }
@@ -1323,7 +1389,7 @@ impl QtnConsensusState {
             self.finalized_digests.insert(d);
             self.finalized_log.push(entry.clone());
             self.finalized_total += 1;
-            committed.push((entry, cached.post_snapshot.clone()));
+            committed.push((entry, cached.state_delta.clone()));
         }
 
         if let Some((last_entry, _)) = committed.last() {
@@ -1370,22 +1436,49 @@ impl QtnConsensusState {
     }
 }
 
-/// Requests served by the QMDB/MMR task ([`spawn_qmdb_committer`]), which owns the store.
+/// Requests served by the four-pillar storage task ([`spawn_qmdb_committer`]), which owns
+/// [`QtnStorageEngine`].
 pub enum ArchiveRequest {
-    /// Persists a newly finalized block and the ledger snapshot it produced.
-    Commit(Box<FinalizedSimplexEntry>, Box<ChainLedgerSnapshot>),
-    /// Archived finalized block by Simplex digest (`RequestBlock` backfill).
+    /// Phase 1 of speculative block merkleization (`QtnStateDb` + `CtMmb` + parent `BlockMmb`).
+    SpeculativePrepare {
+        parent_digest: [u8; 32],
+        height: u64,
+        delta: Box<StateDelta>,
+        reply: oneshot::Sender<Result<(u64, ExternalBlockCommitments), String>>,
+    },
+    /// Phase 2 of speculative block registration (binds `(simplex_digest, header_hash)` to `prep_token`).
+    SpeculativeRegister {
+        prep_token: u64,
+        simplex_digest: [u8; 32],
+        header_hash: [u8; 32],
+    },
+    /// Atomically commits a newly finalized block and its incremental [`StateDelta`] across all 4 pillars.
+    Commit(Box<FinalizedSimplexEntry>, Box<StateDelta>),
+    /// Single-hop archived finalized block by Simplex digest (`RequestBlock` backfill).
     Block(Sha256Digest, oneshot::Sender<Option<QtnSimplexBlock>>),
     /// Archived finalized blocks from a height (`RequestFinalized` catch-up).
     Range(u64, oneshot::Sender<Option<FinalizedRange>>),
     /// One archived finalized block by height (`/rpc/block/{height}`).
     Info(u64, oneshot::Sender<Option<FinalizedBlockInfo>>),
+    /// Verifiable `QtnStateDb` proof (`KeyValueProof` or `ExclusionProof`) for a 32-byte `V8` state key.
+    ProveState(
+        [u8; 32],
+        oneshot::Sender<Option<(Sha256Digest, QtnVerifiableStateProof)>>,
+    ),
+    /// Verifiable `BlockMmb` inclusion proof (`BackwardFold`) for `leaf_idx` (`height - 1`).
+    ProveBlockMmb(u64, oneshot::Sender<Option<(Sha256Digest, Vec<u8>)>>),
+    /// Verifiable `CtMmb` inclusion proof (`BackwardFold`) for `leaf_idx` and `inactive_peaks`.
+    ProveCtMmb(
+        u64,
+        usize,
+        oneshot::Sender<Option<(Sha256Digest, Vec<u8>)>>,
+    ),
 }
 
-/// Channel to the QMDB/MMR archive task.
+/// Channel to the four-pillar storage engine task.
 pub type ArchiveSender = futures::channel::mpsc::UnboundedSender<ArchiveRequest>;
 
-/// Sends `make(reply)` to the archive task and waits for its answer (`None` without an archive).
+/// Sends `make(reply)` to the storage task and waits for its answer (`None` without storage).
 async fn query_archive<T>(
     archive: Option<&ArchiveSender>,
     make: impl FnOnce(oneshot::Sender<Option<T>>) -> ArchiveRequest,
@@ -1413,6 +1506,7 @@ pub struct QtnSimplexAutomaton<S: P2pSender<PublicKey = MlDsa65PublicKey>> {
     pub state: Arc<Mutex<QtnConsensusState>>,
     backfill_sender: Arc<Mutex<S>>,
     archive: Option<ArchiveSender>,
+    use_storage_commitments: bool,
 }
 
 impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> QtnSimplexAutomaton<S> {
@@ -1425,7 +1519,17 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> QtnSimplexAutomaton<S> {
             state,
             backfill_sender: Arc::new(Mutex::new(backfill_sender)),
             archive,
+            use_storage_commitments: true,
         }
+    }
+
+    /// Configures this validator as a mixed-cluster archive observer (used in large heterogeneous
+    /// simulations where only a subset of simulated nodes attach disk storage): finalized blocks
+    /// and incremental [`StateDelta`]s still commit across all four [`QtnStorageEngine`] pillars,
+    /// while consensus headers remain compatible with diskless simulation peers.
+    pub fn with_observer_only_archive(mut self) -> Self {
+        self.use_storage_commitments = false;
+        self
     }
 
     fn send_backfill(&self, recipients: Recipients<MlDsa65PublicKey>, msg: &QtnBackfillMessage) {
@@ -1437,17 +1541,136 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> QtnSimplexAutomaton<S> {
         }
     }
 
-    fn push_commits(&self, committed: Vec<(FinalizedSimplexEntry, ChainLedgerSnapshot)>) {
+    fn push_commits(&self, committed: Vec<(FinalizedSimplexEntry, StateDelta)>) {
         if let Some(ref tx) = self.archive {
-            for (entry, snap) in committed {
-                let _ = tx.unbounded_send(ArchiveRequest::Commit(Box::new(entry), Box::new(snap)));
+            for (entry, delta) in committed {
+                let _ = tx.unbounded_send(ArchiveRequest::Commit(Box::new(entry), Box::new(delta)));
             }
         }
     }
 
-    /// Sends the follow-up requests produced by handling a `CH_BACKFILL` message. Note: commits
-    /// must already have been enqueued via [`Self::push_commits`] before dropping `self.state`'s
-    /// lock so concurrent archive queries never observe a transient gap after in-memory eviction.
+    async fn speculative_prepare_on_store(
+        &self,
+        parent_digest: [u8; 32],
+        height: u64,
+        delta: StateDelta,
+    ) -> Result<Option<(u64, ExternalBlockCommitments)>, String> {
+        if !self.use_storage_commitments {
+            return Ok(None);
+        }
+        let Some(ref archive_tx) = self.archive else {
+            return Ok(None);
+        };
+        let (reply_tx, reply_rx) = oneshot::channel();
+        archive_tx
+            .unbounded_send(ArchiveRequest::SpeculativePrepare {
+                parent_digest,
+                height,
+                delta: Box::new(delta),
+                reply: reply_tx,
+            })
+            .map_err(|_| "storage committer channel closed".to_string())?;
+        let res = reply_rx
+            .await
+            .map_err(|_| "storage committer dropped speculative prepare reply".to_string())??;
+        Ok(Some(res))
+    }
+
+    fn speculative_register_on_store(
+        &self,
+        prep_token: u64,
+        simplex_digest: [u8; 32],
+        header_hash: [u8; 32],
+    ) {
+        if self.use_storage_commitments {
+            if let Some(ref archive_tx) = self.archive {
+                let _ = archive_tx.unbounded_send(ArchiveRequest::SpeculativeRegister {
+                    prep_token,
+                    simplex_digest,
+                    header_hash,
+                });
+            }
+        }
+    }
+
+    /// Verifies `block` against speculative `QtnStorageEngine` commitments (when storage is
+    /// attached) and registers its `MerkleizedBatch` so `Reporter::report` commits with zero re-hashing.
+    async fn preverify_block_with_storage(
+        &self,
+        block: &QtnSimplexBlock,
+    ) -> Result<Sha256Digest, String> {
+        if !self.use_storage_commitments || self.archive.is_none() {
+            return self.state.lock().unwrap().verify_standalone_block(block);
+        }
+        let prep_opt = {
+            let st = self.state.lock().unwrap();
+            st.prepare_standalone_verification(block)?
+        };
+        let Some((chain, prepared)) = prep_opt else {
+            return Ok(block.digest());
+        };
+        let delta_clone = prepared.state_delta().clone();
+        let Some((prep_token, commitments)) = self
+            .speculative_prepare_on_store(*block.parent_digest, block.height, delta_clone)
+            .await?
+        else {
+            return self
+                .state
+                .lock()
+                .unwrap()
+                .finish_standalone_verification(block, chain, prepared, None);
+        };
+        let digest = {
+            let mut st = self.state.lock().unwrap();
+            st.finish_standalone_verification(block, chain, prepared, Some(commitments))?
+        };
+        self.speculative_register_on_store(
+            prep_token,
+            digest_bytes(&digest),
+            *block.expected_header_hash,
+        );
+        Ok(digest)
+    }
+
+    /// Pre-verifies any buffered `received_raw` chain starting at `seed` whose parent snapshot is
+    /// already known, populating `verified_blocks` with real `QtnStorageEngine` commitments before
+    /// synchronous `cascade` / `retry_deferred_finalizations` run.
+    async fn preverify_ready_chain(&self, seed: &QtnSimplexBlock) {
+        if !self.use_storage_commitments || self.archive.is_none() {
+            return;
+        }
+        let mut queue: VecDeque<QtnSimplexBlock> = VecDeque::from([seed.clone()]);
+        while let Some(blk) = queue.pop_front() {
+            let parent_known = {
+                let st = self.state.lock().unwrap();
+                let d = blk.digest();
+                if st.verified_blocks.contains_key(&d) {
+                    true
+                } else {
+                    st.snapshots
+                        .contains_key(&Sha256Digest::from(*blk.parent_digest))
+                }
+            };
+            if !parent_known {
+                continue;
+            }
+            if let Ok(verified_d) = self.preverify_block_with_storage(&blk).await {
+                let children: Vec<QtnSimplexBlock> = {
+                    let st = self.state.lock().unwrap();
+                    st.received_raw
+                        .iter()
+                        .filter(|(cd, b)| {
+                            !st.verified_blocks.contains_key(*cd)
+                                && Sha256Digest::from(*b.parent_digest) == verified_d
+                        })
+                        .map(|(_, b)| b.clone())
+                        .collect()
+                };
+                queue.extend(children);
+            }
+        }
+    }
+
     fn run_network_actions(
         &self,
         peer: &MlDsa65PublicKey,
@@ -1472,8 +1695,6 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> QtnSimplexAutomaton<S> {
         }
     }
 
-    /// Re-requests any missing block digests referenced by deferred finalizations or
-    /// parent-waiting verifications (useful after a network partition heals).
     pub fn retry_missing_backfills(&self) {
         let missing: Vec<Sha256Digest> = {
             let st = self.state.lock().unwrap();
@@ -1507,13 +1728,36 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> Automaton for QtnSimplexAutomat
 
     async fn propose(&mut self, context: Self::Context) -> oneshot::Receiver<Self::Digest> {
         let (tx, rx) = oneshot::channel();
-        let built = {
+        let pending = {
             let mut st = self.state.lock().unwrap();
-            st.build_proposal(&context)
+            st.prepare_proposal(&context)
         };
-        if let Some((digest, block)) = built {
-            self.send_backfill(Recipients::All, &QtnBackfillMessage::AnnounceBlock { block });
-            tx.send_lossy(digest);
+        if let Some(pending) = pending {
+            let spec = self
+                .speculative_prepare_on_store(
+                    digest_bytes(&pending.parent_digest),
+                    pending.prepared.height(),
+                    pending.prepared.state_delta().clone(),
+                )
+                .await;
+            if let Ok(opt_spec) = spec {
+                let external_commitments = opt_spec.map(|(_, c)| c);
+                let finished = {
+                    let mut st = self.state.lock().unwrap();
+                    st.finish_proposal(&context, pending, external_commitments)
+                };
+                if let Some((digest, block, header_hash)) = finished {
+                    if let Some((prep_token, _)) = opt_spec {
+                        self.speculative_register_on_store(
+                            prep_token,
+                            digest_bytes(&digest),
+                            header_hash,
+                        );
+                    }
+                    self.send_backfill(Recipients::All, &QtnBackfillMessage::AnnounceBlock { block });
+                    tx.send_lossy(digest);
+                }
+            }
         }
         rx
     }
@@ -1525,22 +1769,29 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> Automaton for QtnSimplexAutomat
     ) -> oneshot::Receiver<bool> {
         let (tx, rx) = oneshot::channel();
 
+        let known_with_parent = {
+            let st = self.state.lock().unwrap();
+            st.get_known_block(&payload)
+                .filter(|_| st.snapshots.contains_key(&context.parent.1))
+        };
+        if let Some(raw) = known_with_parent {
+            let pre_ok = self.preverify_block_with_storage(&raw).await.is_ok();
+            let ok = pre_ok && {
+                let mut st = self.state.lock().unwrap();
+                st.verify_block_against_context(&context, payload, &raw).is_ok()
+            };
+            tx.send_lossy(ok);
+            return rx;
+        }
+
         let request_digests = {
             let mut st = self.state.lock().unwrap();
-            if let Some(raw) = st.get_known_block(&payload) {
-                if st.snapshots.contains_key(&context.parent.1) {
-                    let ok = st
-                        .verify_block_against_context(&context, payload, &raw)
-                        .is_ok();
-                    tx.send_lossy(ok);
-                    Vec::new()
-                } else {
-                    st.waiting_on_parent
-                        .entry(context.parent.1)
-                        .or_default()
-                        .push((payload, (context.clone(), tx)));
-                    vec![context.parent.1]
-                }
+            if st.get_known_block(&payload).is_some() {
+                st.waiting_on_parent
+                    .entry(context.parent.1)
+                    .or_default()
+                    .push((payload, (context.clone(), tx)));
+                vec![context.parent.1]
             } else {
                 st.pending_verifies
                     .entry(payload)
@@ -1681,6 +1932,15 @@ where
             };
             match msg {
                 QtnBackfillMessage::AnnounceBlock { block } => {
+                    let should_preverify = {
+                        let st = automaton.state.lock().unwrap();
+                        let tip_h = st.canonical_snapshot.height;
+                        block.height > tip_h
+                            && block.height <= tip_h.saturating_add(MAX_BACKWARD_WALK_BLOCKS)
+                    };
+                    if should_preverify {
+                        automaton.preverify_ready_chain(&block).await;
+                    }
                     let (req_blocks, req_fin) = {
                         let mut st = automaton.state.lock().unwrap();
                         let actions = st.ingest_received_block(block);
@@ -1758,6 +2018,41 @@ where
                     blocks,
                     certificate,
                 } => {
+                    if automaton.archive.is_some() && blocks.len() <= MAX_SYNC_BATCH_ACCEPT_BLOCKS {
+                        let filtered: Option<Vec<QtnSimplexBlock>> = {
+                            let st = automaton.state.lock().unwrap();
+                            let tip_h = st.canonical_snapshot.height;
+                            let cand: Vec<QtnSimplexBlock> =
+                                blocks.iter().filter(|b| b.height > tip_h).cloned().collect();
+                            if let Some(last) = cand.last() {
+                                let mut parent = st.tip_digest;
+                                let mut linked = true;
+                                for b in &cand {
+                                    if Sha256Digest::from(*b.parent_digest) != parent {
+                                        linked = false;
+                                        break;
+                                    }
+                                    parent = b.digest();
+                                }
+                                let n = st.scheme.participants().len();
+                                let cert_ok = linked
+                                    && MlDsa65Certificate::decode_cfg(certificate.to_vec(), &n)
+                                        .is_ok_and(|c| {
+                                            verify_finalization(&st.scheme, last, parent, &c)
+                                        });
+                                cert_ok.then_some(cand)
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(valid_blocks) = filtered {
+                            for b in &valid_blocks {
+                                if automaton.preverify_block_with_storage(b).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
                     let (req_blocks, req_fin) = {
                         let mut st = automaton.state.lock().unwrap();
                         match st.apply_finalized_batch(blocks, &certificate) {
@@ -1769,8 +2064,6 @@ where
                                 (actions.request_blocks, req_fin)
                             }
                             Err(_) => {
-                                // Forged or mismatched batch: clear suppression and immediately
-                                // retry against rotated honest peers (excluding `sender_pk`).
                                 let req_fin = st.retry_sync_after_bad_batch().map(|h| {
                                     let targets: Vec<MlDsa65PublicKey> = st
                                         .pick_sync_peers(None)
@@ -1791,8 +2084,8 @@ where
 }
 
 /// Reads archived finalized blocks from `from_height` into a `FinalizedBatch`.
-async fn archived_range<E: StorageContext + Spawner>(
-    store: &QtnQmdbMmrStore<E>,
+async fn archived_range<E: StorageContext + Spawner + Supervisor, S: Strategy>(
+    store: &QtnStorageEngine<E, S>,
     from_height: u64,
 ) -> Option<FinalizedRange> {
     let mut batch = BatchBuilder::default();
@@ -1812,8 +2105,8 @@ async fn archived_range<E: StorageContext + Spawner>(
 }
 
 /// Reads one archived finalized block for `/rpc/block/{height}`.
-async fn archived_info<E: StorageContext + Spawner>(
-    store: &QtnQmdbMmrStore<E>,
+async fn archived_info<E: StorageContext + Spawner + Supervisor, S: Strategy>(
+    store: &QtnStorageEngine<E, S>,
     height: u64,
     participants: usize,
 ) -> Option<FinalizedBlockInfo> {
@@ -1831,36 +2124,48 @@ async fn archived_info<E: StorageContext + Spawner>(
     })
 }
 
-/// Spawns the durable Commonware `QMDB` + `MMR` task that owns the store: it persists every
-/// finalized block with the ledger state it produced and answers archive lookups (backfill,
-/// catch-up batches, RPC) in between.
+/// Spawns the durable four-pillar [`QtnStorageEngine`] task (`RFC-002 §4.1 & §5.2`):
+/// services speculative `MerkleizedBatch` preparation/registration, executes the 5-step atomic
+/// finality commit with zero re-hashing, and answers single-hop archive & verifiable proof queries.
 ///
-/// Pending `Commit`s always run ahead of queued archive reads (preserving strict linearizability
-/// while preventing read floods from delaying durable finality persistence).
-pub fn spawn_qmdb_committer<E>(
+/// Consensus pipeline operations (`SpeculativePrepare`, `SpeculativeRegister`, `Commit`) always
+/// execute ahead of queued archive/RPC reads so read floods cannot stall BFT finality.
+pub fn spawn_qmdb_committer<E, S>(
     context: E,
-    mut store: QtnQmdbMmrStore<E>,
+    mut store: QtnStorageEngine<E, S>,
     state: Arc<Mutex<QtnConsensusState>>,
     mut rx: futures::channel::mpsc::UnboundedReceiver<ArchiveRequest>,
 ) -> Handle<()>
 where
-    E: StorageContext + Spawner,
+    E: StorageContext + Spawner + Supervisor,
+    S: Strategy,
 {
     context.spawn(move |_| async move {
-        let mut commit_queue: VecDeque<(Box<FinalizedSimplexEntry>, Box<ChainLedgerSnapshot>)> =
-            VecDeque::new();
+        if store.commit_anchor().is_none() {
+            let (template, genesis_digest) = {
+                let st = state.lock().unwrap();
+                (st.template.clone(), st.genesis_digest)
+            };
+            if let Ok(genesis_chain) = template.instantiate_chain(&template.genesis_snapshot) {
+                let _ = store
+                    .seed_genesis_if_empty(&genesis_chain, digest_bytes(&genesis_digest))
+                    .await;
+            }
+        }
+
+        let mut priority_queue: VecDeque<ArchiveRequest> = VecDeque::new();
         let mut read_queue: VecDeque<ArchiveRequest> = VecDeque::new();
         let mut closed = false;
 
         let route = |req: ArchiveRequest,
-                     commits: &mut VecDeque<(Box<FinalizedSimplexEntry>, Box<ChainLedgerSnapshot>)>,
+                     priority: &mut VecDeque<ArchiveRequest>,
                      reads: &mut VecDeque<ArchiveRequest>| {
             match req {
-                ArchiveRequest::Commit(entry, snap) => commits.push_back((entry, snap)),
+                ArchiveRequest::SpeculativePrepare { .. }
+                | ArchiveRequest::SpeculativeRegister { .. }
+                | ArchiveRequest::Commit(_, _) => priority.push_back(req),
                 other => {
                     if reads.len() >= MAX_QUEUED_ARCHIVE_READS {
-                        // Drop the oldest queued read (closes its oneshot cleanly) rather than
-                        // allowing unbounded memory growth under a read flood.
                         let _ = reads.pop_front();
                     }
                     reads.push_back(other);
@@ -1871,7 +2176,7 @@ where
         loop {
             loop {
                 match rx.try_recv() {
-                    Ok(r) => route(r, &mut commit_queue, &mut read_queue),
+                    Ok(r) => route(r, &mut priority_queue, &mut read_queue),
                     Err(futures::channel::mpsc::TryRecvError::Closed) => {
                         closed = true;
                         break;
@@ -1879,33 +2184,56 @@ where
                     Err(futures::channel::mpsc::TryRecvError::Empty) => break,
                 }
             }
-            if commit_queue.is_empty() && read_queue.is_empty() {
+            if priority_queue.is_empty() && read_queue.is_empty() {
                 if closed {
                     break;
                 }
                 match rx.next().await {
-                    Some(r) => route(r, &mut commit_queue, &mut read_queue),
+                    Some(r) => route(r, &mut priority_queue, &mut read_queue),
                     None => break,
                 }
                 continue;
             }
-            if let Some((entry, snap)) = commit_queue.pop_front() {
-                let template = { state.lock().unwrap().template.clone() };
-                let Ok(chain) = template.instantiate_chain(&snap) else {
-                    continue;
-                };
-                let Ok(simplex_block) = cbor2::to_canonical_vec(&entry.simplex_block) else {
-                    continue;
-                };
-                let archived = FinalizedBlockArchive {
-                    ledger_block: &entry.ledger_block,
-                    simplex_digest: digest_bytes(&entry.digest),
-                    simplex_block: &simplex_block,
-                    certificate: &entry.encoded_certificate,
-                    certified_digest: digest_bytes(&entry.certified_digest),
-                };
-                if let Ok(summary) = store.commit_ledger_state(&chain, archived).await {
-                    state.lock().unwrap().set_last_storage_commit(summary);
+            if let Some(req) = priority_queue.pop_front() {
+                match req {
+                    ArchiveRequest::SpeculativePrepare {
+                        parent_digest,
+                        height,
+                        delta,
+                        reply,
+                    } => {
+                        let res = store
+                            .prepare_speculative_block(parent_digest, height, &delta)
+                            .await;
+                        reply.send_lossy(res);
+                    }
+                    ArchiveRequest::SpeculativeRegister {
+                        prep_token,
+                        simplex_digest,
+                        header_hash,
+                    } => {
+                        let _ = store.register_speculative_block(
+                            prep_token,
+                            simplex_digest,
+                            header_hash,
+                        );
+                    }
+                    ArchiveRequest::Commit(entry, delta) => {
+                        let Ok(simplex_block) = cbor2::to_canonical_vec(&entry.simplex_block) else {
+                            continue;
+                        };
+                        let archived = FinalizedBlockArchive {
+                            ledger_block: &entry.ledger_block,
+                            simplex_digest: digest_bytes(&entry.digest),
+                            simplex_block: &simplex_block,
+                            certificate: &entry.encoded_certificate,
+                            certified_digest: digest_bytes(&entry.certified_digest),
+                        };
+                        if let Ok(summary) = store.commit_block(archived, &delta).await {
+                            state.lock().unwrap().set_last_storage_commit(summary);
+                        }
+                    }
+                    _ => unreachable!(),
                 }
             } else if let Some(req) = read_queue.pop_front() {
                 match req {
@@ -1925,7 +2253,29 @@ where
                         let participants = state.lock().unwrap().scheme.participants().len();
                         reply.send_lossy(archived_info(&store, height, participants).await);
                     }
-                    ArchiveRequest::Commit(_, _) => unreachable!(),
+                    ArchiveRequest::ProveState(state_key, reply) => {
+                        reply.send_lossy(store.prove_state_key(&state_key).await.ok());
+                    }
+                    ArchiveRequest::ProveBlockMmb(leaf_idx, reply) => {
+                        let res = match (store.block_mmb_root(), store.prove_block_inclusion(leaf_idx).await) {
+                            (Ok(root), Ok(proof)) => Some((root, proof.encode().to_vec())),
+                            _ => None,
+                        };
+                        reply.send_lossy(res);
+                    }
+                    ArchiveRequest::ProveCtMmb(leaf_idx, inactive_peaks, reply) => {
+                        let res = match (
+                            store.ct_mmb_root_with_inactive(inactive_peaks),
+                            store
+                                .prove_ct_inclusion_with_inactive(leaf_idx, inactive_peaks)
+                                .await,
+                        ) {
+                            (Ok(root), Ok(proof)) => Some((root, proof.encode().to_vec())),
+                            _ => None,
+                        };
+                        reply.send_lossy(res);
+                    }
+                    _ => unreachable!(),
                 }
             }
         }
@@ -1959,8 +2309,69 @@ impl Default for SimplexTimingConfig {
     }
 }
 
-/// Starts a complete Commonware `simplex::Engine` for one QTN L1 validator using
-/// [`MlDsa65SimplexScheme`] and [`QtnSimplexAutomaton`].
+/// Starts a Commonware `simplex::Engine` parameterized over an explicit [`Strategy`] (`Rayon` in
+/// `qtn-validator`, `Sequential` in deterministic simulations, `RFC-002 §7.2`).
+#[allow(clippy::too_many_arguments)]
+pub fn start_simplex_engine_with_strategy<E, ST, B, SV, RV, SC, RC, SR, RR, SB>(
+    context: E,
+    partition: String,
+    scheme: MlDsa65SimplexScheme,
+    strategy: ST,
+    page_cache: CacheRef,
+    blocker: B,
+    automaton: QtnSimplexAutomaton<SB>,
+    genesis_digest: Sha256Digest,
+    timing: &SimplexTimingConfig,
+    votes: (SV, RV),
+    certs: (SC, RC),
+    resolver: (SR, RR),
+) -> Handle<()>
+where
+    E: Clock + CryptoRng + Spawner + Storage + Metrics,
+    ST: Strategy,
+    B: Blocker<PublicKey = MlDsa65PublicKey>,
+    SV: P2pSender<PublicKey = MlDsa65PublicKey>,
+    RV: P2pReceiver<PublicKey = MlDsa65PublicKey>,
+    SC: P2pSender<PublicKey = MlDsa65PublicKey>,
+    RC: P2pReceiver<PublicKey = MlDsa65PublicKey>,
+    SR: P2pSender<PublicKey = MlDsa65PublicKey>,
+    RR: P2pReceiver<PublicKey = MlDsa65PublicKey>,
+    SB: P2pSender<PublicKey = MlDsa65PublicKey>,
+{
+    let cfg = simplex::Config {
+        scheme,
+        elector: RoundRobin::<Sha256>::default(),
+        blocker,
+        automaton: automaton.clone(),
+        relay: automaton.clone(),
+        reporter: automaton,
+        track_historical_votes: true,
+        strategy,
+        partition,
+        mailbox_size: NZUsize!(1024),
+        epoch: Epoch::new(timing.epoch),
+        floor: simplex::Floor::Genesis(genesis_digest),
+        replay_buffer: NZUsize!(256 * 1024),
+        write_buffer: NZUsize!(256 * 1024),
+        page_cache,
+        leader_timeout: timing.leader_timeout,
+        certification_timeout: timing.certification_timeout,
+        timeout_retry: timing.timeout_retry,
+        view_retention: ViewDelta::new(timing.view_retention),
+        skip: SkipPolicy::Enabled {
+            timeout: timing.skip_timeout,
+            budget: SkipBudget::Participants,
+        },
+        fetch_timeout: NonZeroDuration::new(timing.fetch_timeout)
+            .expect("fetch_timeout must be non-zero"),
+        fetch_retry_delay: Duration::from_millis(100),
+        forward: ForwardPolicy::SilentLeader,
+    };
+    let engine = simplex::Engine::new(context, cfg);
+    engine.start(votes, certs, resolver)
+}
+
+/// Starts a complete Commonware `simplex::Engine` using `Sequential` strategy (simulation default).
 #[allow(clippy::too_many_arguments)]
 pub fn start_simplex_engine<E, B, SV, RV, SC, RC, SR, RR, SB>(
     context: E,
@@ -1986,37 +2397,20 @@ where
     SB: P2pSender<PublicKey = MlDsa65PublicKey>,
 {
     let page_cache = CacheRef::new(NZU16!(4096), NZUsize!(256));
-    let cfg = simplex::Config {
-        scheme,
-        elector: RoundRobin::<Sha256>::default(),
-        blocker,
-        automaton: automaton.clone(),
-        relay: automaton.clone(),
-        reporter: automaton,
-        track_historical_votes: true,
-        strategy: Sequential,
+    start_simplex_engine_with_strategy(
+        context,
         partition,
-        mailbox_size: NZUsize!(1024),
-        epoch: Epoch::new(timing.epoch),
-        floor: simplex::Floor::Genesis(genesis_digest),
-        replay_buffer: NZUsize!(256 * 1024),
-        write_buffer: NZUsize!(256 * 1024),
+        scheme,
+        Sequential,
         page_cache,
-        leader_timeout: timing.leader_timeout,
-        certification_timeout: timing.certification_timeout,
-        timeout_retry: timing.timeout_retry,
-        view_retention: ViewDelta::new(timing.view_retention),
-        skip: SkipPolicy::Enabled {
-            timeout: timing.skip_timeout,
-            budget: SkipBudget::Participants,
-        },
-        fetch_timeout: NonZeroDuration::new(timing.fetch_timeout)
-            .expect("fetch_timeout must be non-zero"),
-        fetch_retry_delay: Duration::from_millis(100),
-        forward: ForwardPolicy::SilentLeader,
-    };
-    let engine = simplex::Engine::new(context, cfg);
-    engine.start(votes, certs, resolver)
+        blocker,
+        automaton,
+        genesis_digest,
+        timing,
+        votes,
+        certs,
+        resolver,
+    )
 }
 
 /// Helper verifying that a [`FinalizedSimplexEntry`]'s `MlDsa65Certificate` passes independent
@@ -2043,7 +2437,7 @@ mod tests {
         CH_BACKFILL, CH_CONSENSUS_CERTS, CH_CONSENSUS_RESOLVER, CH_CONSENSUS_VOTES,
     };
     use commonware_p2p::simulated::{Config as SimConfig, Link, Network as SimNetwork, Oracle};
-    use commonware_runtime::{deterministic, Quota, Runner as _, Supervisor as _};
+    use commonware_runtime::{deterministic, Quota, Runner as _};
     use commonware_utils::{iter::NonEmpty, ordered::Set, probability, TryCollect, NZU32};
     use fips204::traits::SerDes;
     use qtn_core::{
@@ -2225,8 +2619,8 @@ mod tests {
                     .find(|a| a.account_id == alice_acct)
                     .expect("alice account present");
                 assert_eq!(alice_state.total_gas(), 25);
-                let commit = st.last_storage_commit().expect("QMDB commit present");
-                assert!(commit.block_mmr_leaves >= 3);
+                let commit = st.last_storage_commit().expect("QtnStorageEngine commit present");
+                assert!(commit.block_mmb_leaves >= 3);
             }
         });
     }
@@ -2336,7 +2730,7 @@ mod tests {
             scheme.clone(),
         )));
         let (archive, archive_rx) = futures::channel::mpsc::unbounded();
-        let store = QtnQmdbMmrStore::open(vctx.child("store"), &format!("val-{index}"))
+        let store = QtnStorageEngine::open_simulation(vctx.child("store"), &format!("val-{index}"))
             .await
             .unwrap();
         spawn_qmdb_committer(vctx.child("committer"), store, Arc::clone(&state), archive_rx);
@@ -2456,15 +2850,15 @@ mod tests {
             assert_eq!(entry(5).certified_digest, entry(6).digest);
             assert!(!verify_finalized_simplex_entry(&schemes[1], &entry(5)));
 
-            // Persist everything through the QMDB/MMR archive task.
-            let store = QtnQmdbMmrStore::open(context.child("store"), "sync-source")
+            // Persist everything through the four-pillar QtnStorageEngine archive task.
+            let store = QtnStorageEngine::open_simulation(context.child("store"), "sync-source")
                 .await
                 .unwrap();
             let (archive, archive_rx) = futures::channel::mpsc::unbounded();
             spawn_qmdb_committer(context.child("archive"), store, Arc::clone(&source), archive_rx);
-            for (e, snap) in committed.iter().cloned() {
+            for (e, delta) in committed.iter().cloned() {
                 archive
-                    .unbounded_send(ArchiveRequest::Commit(Box::new(e), Box::new(snap)))
+                    .unbounded_send(ArchiveRequest::Commit(Box::new(e), Box::new(delta)))
                     .unwrap();
             }
             let archive = Some(&archive);

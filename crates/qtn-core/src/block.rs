@@ -1,19 +1,17 @@
-//! Finalized blocks: header / body layout, the `V7` state root, block summaries and the
-//! independent light-client verifier (`verify_finalized_block`).
+//! Finalized blocks: header / body layout, Clean-Slate `V8` state commitments (`RFC-002`),
+//! block summaries, and independent light-client verification (`verify_finalized_block`).
 //!
 //! Split out of `chain_kernel.rs`; every item is re-exported from `crate::chain_kernel`.
 
 use crate::account_id::AccountId;
-use crate::chain_kernel::{hash_str, PasskeyAccountState, SignedPasskeyTx, ThresholdSyscallReceipt};
+use crate::chain_kernel::{hash_str, SignedPasskeyTx, ThresholdSyscallReceipt};
 use crate::fast_plane::{ConsensusBlockSignature, ConsensusPublicKey, ConsensusPurpose};
-use crate::merkle::{account_leaf_hash, merkle_root};
 use crate::smt_ct::Hash256;
 use crate::system_ops::{compute_system_ops_root, GatewayFeeRecord, SystemOp};
 use cbor2::Cbor;
 use sha3::Sha3_256;
-use std::collections::BTreeMap;
 
-/// Service-Staked PoS-BFT Block Proposal Seal (replaces v0.2.1 PoW energy bleed!).
+/// Service-Staked PoS-BFT Block Proposal Seal.
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct ServiceStakedPosSeal {
     #[cbor(key = 1)]
@@ -28,7 +26,8 @@ pub struct ServiceStakedPosSeal {
     pub base_emission_uqtn: u64,
 }
 
-/// Compact serializable block header summary returned by `GET /chain/blocks` and stored in snapshots.
+/// Compact serializable block header summary (`V8` Clean-Slate commitments: `state_root`,
+/// `block_mmb_root`, `ct_mmb_root`).
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct FinalizedBlockSummary {
     #[cbor(key = 1)]
@@ -39,10 +38,12 @@ pub struct FinalizedBlockSummary {
     pub header_hash_hex: String,
     #[cbor(key = 4)]
     pub prev_block_hash_hex: String,
+    /// Single authoritative `QtnStateDb::root()` committing all active chain state (`RFC-002 §2.2`).
     #[cbor(key = 5)]
-    pub smt_ct_root_hex: String,
+    pub state_root_hex: String,
+    /// Append-only `BlockMmb::root()` committing historical finalized block headers (`RFC-002 §2.2`).
     #[cbor(key = 6)]
-    pub accounts_root_hex: String,
+    pub block_mmb_root_hex: String,
     #[cbor(key = 7)]
     pub block_state_root_hex: String,
     #[cbor(key = 8)]
@@ -94,9 +95,10 @@ pub struct FinalizedBlockSummary {
     #[cbor(key = 30)]
     #[serde(default)]
     pub emission_slots: u64,
+    /// Append-only `CtMmb::root()` committing Certificate Transparency lifecycle logs (`RFC-002 §2.2`).
     #[cbor(key = 31)]
     #[serde(default)]
-    pub aux_root_hex: String,
+    pub ct_mmb_root_hex: String,
     #[cbor(key = 32)]
     #[serde(default)]
     pub system_ops_root_hex: String,
@@ -111,8 +113,12 @@ pub struct FinalizedPublicBlock {
     pub chain_id: String,
     pub height: u64,
     pub prev_block_hash: Hash256,
-    pub smt_ct_root: Hash256,
-    pub accounts_root: Hash256,
+    /// Authoritative `QtnStateDb::root()` committing all active ledger state (`RFC-002 §2.2`).
+    pub state_root: Hash256,
+    /// Append-only `BlockMmb::root()` over finalized block headers `1..height` (`RFC-002 §2.2`).
+    pub block_mmb_root: Hash256,
+    /// Append-only `CtMmb::root()` over all CT certificate lifecycle entries through `height`.
+    pub ct_mmb_root: Hash256,
     pub tx_merkle_root: Hash256,
     pub pending_syscalls_root: Hash256,
     pub receipts_root: Hash256,
@@ -139,9 +145,6 @@ pub struct FinalizedPublicBlock {
     pub delivered_receipts: Vec<ThresholdSyscallReceipt>,
     /// Block production time (UNIX ms, monotonic). Revocation dates are derived from it.
     pub timestamp_unix_ms: u64,
-    /// `V7` auxiliary state root (delegations, reserve votes, cert owners, identity registry, Gas
-    /// controller, EMA, staking rewards, syscall counter, clock genesis).
-    pub aux_root: Hash256,
     /// Prepaid `Gas` refunded by `SyscallFailed` receipts in this block.
     pub gas_refunded: u64,
     /// Slots this block paid emission for (`1` per block in manual-clock mode).
@@ -150,7 +153,7 @@ pub struct FinalizedPublicBlock {
     pub txs: Vec<SignedPasskeyTx>,
     /// Gateway system operations applied since the previous block, in order (block body).
     pub system_ops: Vec<SystemOp>,
-    /// `V7` commitment to `system_ops`.
+    /// Commitment to `system_ops`.
     pub system_ops_root: Hash256,
     /// Fee settled by a gateway-operation block (`None` for transaction blocks).
     pub gateway_fee: Option<GatewayFeeRecord>,
@@ -177,15 +180,15 @@ pub struct BlockAccountingInputs<'a> {
     pub insurance_pool_uqtn: u64,
 }
 
-/// Inputs of the `V7` block state root.
+/// Inputs of the Clean-Slate `V8` block state root (`RFC-002 §2.2`).
 pub struct StateRootInputs<'a> {
     pub chain_id: &'a str,
     pub height: u64,
     pub timestamp_unix_ms: u64,
     pub prev_block_hash: &'a Hash256,
-    pub smt_ct_root: &'a Hash256,
-    pub accounts_root: &'a Hash256,
-    pub aux_root: &'a Hash256,
+    pub state_root: &'a Hash256,
+    pub block_mmb_root: &'a Hash256,
+    pub ct_mmb_root: &'a Hash256,
     pub tx_merkle_root: &'a Hash256,
     pub pending_syscalls_root: &'a Hash256,
     pub receipts_root: &'a Hash256,
@@ -201,12 +204,11 @@ pub struct StateRootInputs<'a> {
     pub accounting_root: &'a Hash256,
 }
 
-
 impl FinalizedPublicBlock {
-    /// Commitment over `pos_seal` and per-block accounting fields (`QTN-BLOCK-ACCOUNTING-V7|`).
+    /// Commitment over `pos_seal` and per-block accounting fields (`QTN-BLOCK-ACCOUNTING-V8|`).
     pub fn compute_accounting_root(a: &BlockAccountingInputs<'_>) -> Hash256 {
         let mut h = <Sha3_256 as sha3::Digest>::new();
-        sha3::Digest::update(&mut h, b"QTN-BLOCK-ACCOUNTING-V7|");
+        sha3::Digest::update(&mut h, b"QTN-BLOCK-ACCOUNTING-V8|");
         sha3::Digest::update(&mut h, a.pos_seal.proposer_account.as_bytes());
         sha3::Digest::update(&mut h, a.pos_seal.epoch.to_be_bytes());
         sha3::Digest::update(&mut h, a.pos_seal.view_round.to_be_bytes());
@@ -246,17 +248,17 @@ impl FinalizedPublicBlock {
         })
     }
 
-    /// `V7` block state root (domain `QTN-BLOCK-STATE-ROOT-V7|`).
+    /// Clean-Slate `V8` block state root (domain `QTN-BLOCK-STATE-ROOT-V8|`).
     pub fn compute_state_root(i: &StateRootInputs<'_>) -> Hash256 {
         let mut h = <Sha3_256 as sha3::Digest>::new();
-        sha3::Digest::update(&mut h, b"QTN-BLOCK-STATE-ROOT-V7|");
+        sha3::Digest::update(&mut h, b"QTN-BLOCK-STATE-ROOT-V8|");
         hash_str(&mut h, i.chain_id);
         sha3::Digest::update(&mut h, i.height.to_be_bytes());
         sha3::Digest::update(&mut h, i.timestamp_unix_ms.to_be_bytes());
         sha3::Digest::update(&mut h, i.prev_block_hash);
-        sha3::Digest::update(&mut h, i.smt_ct_root);
-        sha3::Digest::update(&mut h, i.accounts_root);
-        sha3::Digest::update(&mut h, i.aux_root);
+        sha3::Digest::update(&mut h, i.state_root);
+        sha3::Digest::update(&mut h, i.block_mmb_root);
+        sha3::Digest::update(&mut h, i.ct_mmb_root);
         sha3::Digest::update(&mut h, i.tx_merkle_root);
         sha3::Digest::update(&mut h, i.pending_syscalls_root);
         sha3::Digest::update(&mut h, i.receipts_root);
@@ -273,7 +275,7 @@ impl FinalizedPublicBlock {
         sha3::Digest::finalize(h).into()
     }
 
-    /// Recomputes this block's state root from its own header fields.
+    /// Recomputes this block's `block_state_root` from its own header fields.
     pub fn recompute_state_root(&self) -> Hash256 {
         let accounting_root = self.accounting_root();
         Self::compute_state_root(&StateRootInputs {
@@ -281,9 +283,9 @@ impl FinalizedPublicBlock {
             height: self.height,
             timestamp_unix_ms: self.timestamp_unix_ms,
             prev_block_hash: &self.prev_block_hash,
-            smt_ct_root: &self.smt_ct_root,
-            accounts_root: &self.accounts_root,
-            aux_root: &self.aux_root,
+            state_root: &self.state_root,
+            block_mmb_root: &self.block_mmb_root,
+            ct_mmb_root: &self.ct_mmb_root,
             tx_merkle_root: &self.tx_merkle_root,
             pending_syscalls_root: &self.pending_syscalls_root,
             receipts_root: &self.receipts_root,
@@ -302,7 +304,7 @@ impl FinalizedPublicBlock {
 
     pub fn header_hash(&self) -> Hash256 {
         let mut h = <Sha3_256 as sha3::Digest>::new();
-        sha3::Digest::update(&mut h, b"QTN-BLOCK-HEADER-V7|");
+        sha3::Digest::update(&mut h, b"QTN-BLOCK-HEADER-V8|");
         sha3::Digest::update(&mut h, self.block_state_root);
         sha3::Digest::update(&mut h, *self.fast_plane_finality_sig.c_tilde);
         sha3::Digest::update(&mut h, self.pos_seal.proposer_account.as_bytes());
@@ -316,8 +318,8 @@ impl FinalizedPublicBlock {
             height: self.height,
             header_hash_hex: hex::encode(self.header_hash()),
             prev_block_hash_hex: hex::encode(self.prev_block_hash),
-            smt_ct_root_hex: hex::encode(self.smt_ct_root),
-            accounts_root_hex: hex::encode(self.accounts_root),
+            state_root_hex: hex::encode(self.state_root),
+            block_mmb_root_hex: hex::encode(self.block_mmb_root),
             block_state_root_hex: hex::encode(self.block_state_root),
             tx_count: self.tx_count,
             gas_minted: self.gas_minted,
@@ -341,9 +343,13 @@ impl FinalizedPublicBlock {
             timestamp_unix_ms: self.timestamp_unix_ms,
             gas_refunded: self.gas_refunded,
             emission_slots: self.emission_slots,
-            aux_root_hex: hex::encode(self.aux_root),
+            ct_mmb_root_hex: hex::encode(self.ct_mmb_root),
             system_ops_root_hex: hex::encode(self.system_ops_root),
-            system_op_kinds: self.system_ops.iter().map(|op| op.kind().to_string()).collect(),
+            system_op_kinds: self
+                .system_ops
+                .iter()
+                .map(|op| op.kind().to_string())
+                .collect(),
             note: note.into(),
         }
     }
@@ -358,7 +364,6 @@ pub fn verify_block_body_and_invariants(
     prev_block: Option<&FinalizedPublicBlock>,
 ) -> Result<(), String> {
     if let Some(prev) = prev_block {
-        // Wall-clock slot heights may skip empty slots, but must strictly increase.
         if block.height <= prev.height {
             return Err(format!(
                 "non-increasing block height: prev {}, got {}",
@@ -415,7 +420,9 @@ pub fn verify_block_body_and_invariants(
     if expected_refunds != block.gas_refunded {
         return Err("gas_refunded does not match the SyscallFailed receipts".into());
     }
-    if block.emission_slots == 0 || block.emission_slots > crate::clock::MAX_EMISSION_SLOTS_PER_BLOCK {
+    if block.emission_slots == 0
+        || block.emission_slots > crate::clock::MAX_EMISSION_SLOTS_PER_BLOCK
+    {
         return Err("emission_slots out of range".into());
     }
     let expected_state_root = block.recompute_state_root();
@@ -489,19 +496,6 @@ pub(crate) fn hash_digest_list(domain: &[u8], items: &[Hash256]) -> Hash256 {
     sha3::Digest::finalize(h).into()
 }
 
-pub(crate) fn account_leaves(accounts: &BTreeMap<AccountId, PasskeyAccountState>) -> Vec<Hash256> {
-    accounts
-        .iter()
-        .map(|(id, a)| account_leaf_hash(id, &a.canonical_hash()))
-        .collect()
-}
-
-/// `V7` accounts root: binary Merkle tree over `(AccountId, canonical account hash)` leaves in
-/// ascending id order (see [`crate::merkle`]), so light clients can verify single accounts.
-pub fn compute_accounts_root(accounts: &BTreeMap<AccountId, PasskeyAccountState>) -> Hash256 {
-    merkle_root(&account_leaves(accounts))
-}
-
 /// Digests committed by `tx_merkle_root`: the transactions' signing digests, or the single
 /// gateway-fee digest of a gateway-operation block.
 pub(crate) fn block_tx_digests(
@@ -516,24 +510,57 @@ pub(crate) fn block_tx_digests(
 }
 
 /// First field (if any) in which a replayed block differs from the recorded one.
-pub(crate) fn replay_mismatch(a: &FinalizedPublicBlock, b: &FinalizedPublicBlock) -> Option<&'static str> {
-    let checks: [(&'static str, bool); 16] = [
+pub(crate) fn replay_mismatch(
+    a: &FinalizedPublicBlock,
+    b: &FinalizedPublicBlock,
+) -> Option<&'static str> {
+    let checks: [(&'static str, bool); 19] = [
+        ("state_root", a.state_root == b.state_root),
+        ("block_mmb_root", a.block_mmb_root == b.block_mmb_root),
+        ("ct_mmb_root", a.ct_mmb_root == b.ct_mmb_root),
         ("block_state_root", a.block_state_root == b.block_state_root),
         ("header_hash", a.header_hash() == b.header_hash()),
         ("tx_count", a.tx_count == b.tx_count),
         ("gas_minted", a.gas_minted == b.gas_minted),
         ("gas_consumed", a.gas_consumed == b.gas_consumed),
-        ("gas_mint_burned_uqtn", a.gas_mint_burned_uqtn == b.gas_mint_burned_uqtn),
+        (
+            "gas_mint_burned_uqtn",
+            a.gas_mint_burned_uqtn == b.gas_mint_burned_uqtn,
+        ),
         ("burned_uqtn", a.burned_uqtn == b.burned_uqtn),
-        ("burn_recycled_uqtn", a.burn_recycled_uqtn == b.burn_recycled_uqtn),
-        ("insurance_overflow_burned_uqtn", a.insurance_overflow_burned_uqtn == b.insurance_overflow_burned_uqtn),
-        ("validator_pool_uqtn", a.validator_pool_uqtn == b.validator_pool_uqtn),
+        (
+            "burn_recycled_uqtn",
+            a.burn_recycled_uqtn == b.burn_recycled_uqtn,
+        ),
+        (
+            "insurance_overflow_burned_uqtn",
+            a.insurance_overflow_burned_uqtn == b.insurance_overflow_burned_uqtn,
+        ),
+        (
+            "validator_pool_uqtn",
+            a.validator_pool_uqtn == b.validator_pool_uqtn,
+        ),
         ("signer_pool_uqtn", a.signer_pool_uqtn == b.signer_pool_uqtn),
-        ("archive_pool_uqtn", a.archive_pool_uqtn == b.archive_pool_uqtn),
-        ("treasury_pool_uqtn", a.treasury_pool_uqtn == b.treasury_pool_uqtn),
-        ("insurance_pool_uqtn", a.insurance_pool_uqtn == b.insurance_pool_uqtn),
-        ("pos_seal.base_emission_uqtn", a.pos_seal.base_emission_uqtn == b.pos_seal.base_emission_uqtn),
-        ("pos_seal.total_active_stake_uqtn", a.pos_seal.total_active_stake_uqtn == b.pos_seal.total_active_stake_uqtn),
+        (
+            "archive_pool_uqtn",
+            a.archive_pool_uqtn == b.archive_pool_uqtn,
+        ),
+        (
+            "treasury_pool_uqtn",
+            a.treasury_pool_uqtn == b.treasury_pool_uqtn,
+        ),
+        (
+            "insurance_pool_uqtn",
+            a.insurance_pool_uqtn == b.insurance_pool_uqtn,
+        ),
+        (
+            "pos_seal.base_emission_uqtn",
+            a.pos_seal.base_emission_uqtn == b.pos_seal.base_emission_uqtn,
+        ),
+        (
+            "pos_seal.total_active_stake_uqtn",
+            a.pos_seal.total_active_stake_uqtn == b.pos_seal.total_active_stake_uqtn,
+        ),
     ];
     checks.iter().find(|(_, ok)| !ok).map(|(name, _)| *name)
 }

@@ -2,7 +2,7 @@
 
 Core protocol library and unified single-host Devnet node binary for **QuantumTrust Network** (`github.com/quantumtrust-network/qtn`, `v0.5.0`).
 
-> **Testnet Candidate Notice**: `qtn-core` provides the canonical ledger state machine (`STORAGE_SCHEMA_VERSION = 10`) and unified single-host Devnet daemon. For multi-host Commonware BFT consensus, PQ-hybrid P2P, QMDB/MMR storage, process-isolated daemons, and zero-hardware-trust Profile P2 MPC, see [`qtn-node`](../qtn-node/README.md) and [`qtn-mpc`](../qtn-mpc/README.md). **Do NOT use in production or custody real assets before external audits**—independent third-party cryptographic audits, multi-ASN domain validation, and certified FIPS 140-3 Level 3 HSM / CCADB compliance remain mainnet prerequisites ([RFC-001](../../docs/multi-node-architecture-rfc.md), [Blueprint §5](../../docs/blueprint.md)).
+> **Testnet Candidate Notice**: `qtn-core` provides the canonical ledger state machine (`STORAGE_SCHEMA_VERSION = 11`, Clean-Slate `V8` state commitments) and unified single-host Devnet daemon. For multi-host Commonware BFT consensus, PQ-hybrid P2P, four-pillar `QtnStorageEngine` (`QMDB Current` + `MMB` + `Archive`), process-isolated daemons, and zero-hardware-trust Profile P2 MPC, see [`qtn-node`](../qtn-node/README.md) and [`qtn-mpc`](../qtn-mpc/README.md). **Do NOT use in production or custody real assets before external audits**—independent third-party cryptographic audits, multi-ASN domain validation, and certified FIPS 140-3 Level 3 HSM / CCADB compliance remain mainnet prerequisites ([RFC-001](../../docs/multi-node-architecture-rfc.md), [RFC-002](../../docs/storage-architecture-rfc.md), [Blueprint §5](../../docs/blueprint.md)).
 
 ## What's Included
 
@@ -10,13 +10,13 @@ Core protocol library and unified single-host Devnet node binary for **QuantumTr
 - **Committee Lifecycle, ZK-VSR Resharing & Slashing (`committee`)**: L2 signer registry, `CommitteeEpochState`, Plonky3 `Plonky3ReshareProofVerifier` (`ReshareDealAir`, `ReshareAccAir`, `SignDisputeAir`), FIPS 203 `ML-KEM-768` dispute replay, `VetKdSelfTestAttestation`, and attributable `L1ConsensusEquivocation` / reshare-fault / signing-fault slashing.
 - **Fast Lattice BFT & `PQ-ICCSA` (`fast_plane`)**: `43-of-64` two-round flooding finality over `Q_C = 2^52 - 4095` (`N = 2,560`, `≥128-bit` PQ MLWE/MSIS).
 - **Tight ZK-Bound `PQ-vetKD` (`pq_vetkd`)**: `9-of-13` threshold MLWE-KEM with mandatory replica-side Plonky3 `VetKdCiphertextAir` (`||(r, e_1)||_∞ <= 3`) zero-knowledge proof verification from [`qtn-zk`](../qtn-zk/README.md).
-- **Transparency & WebPKI (`smt_ct`, `mtc_cqrp`, `x509`, `csr`, `time_util`)**: 256-level SHA3-256 Sparse Merkle CT tree, rolling `SignedMtcTreeHead` + `MtcTlsHandshakeBundle` (JSON & canonical CBOR), strict minimal-DER CSR validation, pure `serverAuth` EKU isolation, AIA/CDP, and dynamic RFC 9773 ARI.
-- **Sovereign E-RoT PoS-BFT Ledger (`account_id`, `chain_kernel`, `block`, `system_ops`, `clock`, `rewards`, `merkle`, `light_client`, `identity`, `stable_codec`, `storage`)**:
+- **Transparency & WebPKI (`smt_ct`, `mtc_cqrp`, `x509`, `csr`, `time_util`)**: Path-compressed 256-bit SHA3-256 Patricia Sparse Merkle CT tree (`<= 2N - 1` nodes), rolling `SignedMtcTreeHead` + `MtcTlsHandshakeBundle` (JSON & canonical CBOR), strict minimal-DER CSR validation, pure `serverAuth` EKU isolation, AIA/CDP, and dynamic RFC 9773 ARI.
+- **Sovereign E-RoT PoS-BFT Ledger (`account_id`, `chain_kernel`, `block`, `state_delta`, `system_ops`, `clock`, `rewards`, `light_client`, `identity`, `stable_codec`, `storage`)**:
   - Unified 16-byte canonical Base64URL `AccountId` with tail-nonce derivation, parallel vanity mining, reserved pool IDs (`0..=u32::MAX`), and mandatory `COSE_Sign1` PoP.
   - Real `COSE -49` (`ML-DSA-65`, RFC 9964) and `COSE -7` (`ES256`, NIST P-256) Passkey authentication with irreversible `pq_lock` quantum ratchet and lockout guards.
   - E-RoT pure-BME one-hop `Gas` (`minted_gas` + `received_gas`), dual-layer `GasRateState` (`r_reserve` validator median + hourly Stock-Flow dual-pressure), smooth 30-day integer exponential emission + `α = 25%` 30-day EMA burn recycling, five-pool split (`35 / 40 / 15 / 7 / 3`, `5%` insurance cap auto-burn), and tiered unbonding (`14d` L1 / `28d` L2 signer).
-  - Compact integer-keyed canonical CBOR (`cbor2`) persistence (`state.cbor`, `0600` `devnet_keys.cbor`, schema `v10`), `execute_simplex_block` hook for Commonware BFT, and per-replica `fsync`ed WAL tombstones (`p2p_node`).
-- **Unified HTTP Gateway (`acme_server`)**: 39 HTTP routes covering RFC 8555 ACME v2 (`ML-DSA-65` + `ES256`, `HTTP-01` + RFC 1035 `DNS-01` wildcards, `EAB`, `keyChange`), Track B `mTLS` / `PQ-ICCSA` / `PQ-vetKD`, Chain Ledger RPC (JSON & CBOR, incl. `GET /chain/reserve-votes` & light-client account proofs), and Prometheus `/metrics`.
+  - Clean-Slate `V8` block commitments `(state_root, block_mmb_root, ct_mmb_root)`, incremental 10-namespace `StateDelta` write-through collector (`QTN-STATE-V8|<NS>|`), `V8StateProof` inclusion/exclusion light-client proofs, compact integer-keyed canonical CBOR (`cbor2`) persistence (`state.cbor`, `0600` `devnet_keys.cbor`, schema `v11`), and `prepare_simplex_block` / `restore_from_state_entries` hooks for Commonware BFT (`RFC-002`).
+- **Unified HTTP Gateway (`acme_server`)**: 39 HTTP routes covering RFC 8555 ACME v2 (`ML-DSA-65` + `ES256`, `HTTP-01` + RFC 1035 `DNS-01` wildcards, `EAB`, `keyChange`), Track B `mTLS` / `PQ-ICCSA` / `PQ-vetKD`, Chain Ledger RPC (JSON & CBOR, incl. `GET /chain/reserve-votes` & `V8` light-client account proofs), and Prometheus `/metrics`.
 
 ## Build, Test & Run
 
@@ -48,6 +48,7 @@ See `./target/release/qtn-core --help` for all daemon flags (`--dev`, `--public-
 - [Whitepaper](../../docs/whitepaper.md) ([中文](../../docs/whitepaper.zh-CN.md))
 - [Protocol, Crypto & Tokenomics Blueprint](../../docs/blueprint.md) ([中文](../../docs/blueprint.zh-CN.md))
 - [RFC-001: Multi-Node Architecture, ZK-VSR Resharing & Profile P2 MPC](../../docs/multi-node-architecture-rfc.md) ([中文](../../docs/multi-node-architecture-rfc.zh-CN.md))
+- [RFC-002: Clean-Slate Four-Pillar Storage Architecture](../../docs/storage-architecture-rfc.md) ([中文](../../docs/storage-architecture-rfc.zh-CN.md))
 - [Governance & Stakeholder Roles](../../docs/governance-and-roles.md) ([中文](../../docs/governance-and-roles.zh-CN.md))
 - [Unified `AccountId` Specification](../../docs/account-id-design.md) ([中文](../../docs/account-id-design.zh-CN.md))
 - [HTTP / CBOR / COSE API Reference (39 Routes)](../../docs/api-reference.md)

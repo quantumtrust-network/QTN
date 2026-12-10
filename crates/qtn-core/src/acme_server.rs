@@ -34,7 +34,7 @@
 use crate::account_id::{canonicalize_public_key_bytes, parse_u128_nonce_str};
 use crate::clock::{unix_now_ms, ChainClock, SLOT_MS};
 use crate::chain_kernel::{
-    block_base_emission_uqtn, compute_accounts_root, derive_account_id,
+    acct_state_key, block_base_emission_uqtn, derive_account_id,
     supersede_identity_record, validate_vetkd_identity_suffix, validate_vetkd_request, AccountId,
     ChainLedgerSnapshot, CosePasskeyAlg, FaucetAccountOpening, GatewayFeeReceipt,
     GatewayOperation, PasskeyCredential, QuantumTrustChain, SignedPasskeyTx,
@@ -2076,7 +2076,7 @@ pub(crate) fn account_proof_json(
         .finalized_chain
         .last()
         .ok_or((409, "no finalized block yet".to_string()))?;
-    if compute_accounts_root(&chain.accounts) != blk.accounts_root {
+    if chain.v8_state_root() != blk.state_root {
         return Err((
             409,
             "account state changed after the latest block; retry after the next block".to_string(),
@@ -2093,17 +2093,18 @@ pub(crate) fn account_proof_json(
         cbor2::to_canonical_vec(&chain.fast_consensus.pk).map_err(|e| (500, e.to_string()))?;
     Ok(json!({
         "accountId": id,
+        "stateKeyHex": hex::encode(acct_state_key(id)),
         "accountCborHex": hex::encode(account_cbor),
         "accountStateHashHex": hex::encode(state_hash),
-        "merkleProofCborHex": hex::encode(proof_cbor),
+        "stateProofCborHex": hex::encode(proof_cbor),
         "block": {
             "chainId": blk.chain_id,
             "height": blk.height,
             "timestampUnixMs": blk.timestamp_unix_ms,
             "prevBlockHashHex": hex::encode(blk.prev_block_hash),
-            "smtCtRootHex": hex::encode(blk.smt_ct_root),
-            "accountsRootHex": hex::encode(blk.accounts_root),
-            "auxRootHex": hex::encode(blk.aux_root),
+            "stateRootHex": hex::encode(blk.state_root),
+            "blockMmbRootHex": hex::encode(blk.block_mmb_root),
+            "ctMmbRootHex": hex::encode(blk.ct_mmb_root),
             "txMerkleRootHex": hex::encode(blk.tx_merkle_root),
             "pendingSyscallsRootHex": hex::encode(blk.pending_syscalls_root),
             "receiptsRootHex": hex::encode(blk.receipts_root),
@@ -3131,7 +3132,7 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
             .produce_and_finalize_block(GATEWAY_PROPOSER_ACCOUNT, vec![tx])
         {
             Ok(blk) => {
-                let smt_root = blk.smt_ct_root;
+                let smt_root = st.chain.smt_ct.root();
                 st.certify_smt_root(blk.height, smt_root);
                 st.sync_block_header_snapshot();
                 if smt_root != prev_smt_root {
@@ -3307,7 +3308,7 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
                 at_height: Some(target_height),
             },
         ) {
-            Ok((blk, _)) => blk.smt_ct_root,
+            Ok(_) => st.chain.smt_ct.root(),
             Err(e) => {
                 let (code, kind) = gateway_op_problem(&e);
                 send_acme_problem(&mut stream, &mut st, code, kind, &e);
@@ -5067,7 +5068,7 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
                 at_height: Some(target_height),
             },
         ) {
-            Ok((blk, r)) if blk.smt_ct_root == state_root => r,
+            Ok((_blk, r)) if st.chain.smt_ct.root() == state_root => r,
             Ok((blk, _)) => {
                 // Unreachable: the block replays exactly the staged upsert. Never release a
                 // certificate whose embedded SMT proof does not match the committed root.

@@ -1,5 +1,5 @@
-//! Isolated Encrypted Local Vault (`signer_vault.enc`) & `fsync`ed WAL Tombstones for Standalone
-//! `qtn-signer` L2 Threshold & `PQ-vetKD` Replicas (`RFC-001` §4.2).
+//! Isolated Encrypted Local Vault & Commonware Fixed-Frame Nonce WAL for Standalone `qtn-signer`
+//! L2 Threshold & `PQ-vetKD` Replicas (`RFC-001` §4.2 & `RFC-002` §6).
 //!
 //! - **Zero Master Seed**: Never reads or holds `devnet_keys.cbor` or any peer's secret share.
 //! - Stores strictly THIS replica's own `ML-DSA-65` identity seed, FIPS 203 `ML-KEM-768`
@@ -7,39 +7,195 @@
 //!   `rho_i^(e)`, and this replica's own pairwise PRF seeds.
 //! - Encrypts the canonical CBOR vault payload with `ChaCha20-Poly1305` keyed via a hardened
 //!   iterative SHA3-256 KDF (`100,000` rounds, unique 16-byte random salt, 12-byte random nonce,
-//!   header bound as AEAD AAD) and persists atomically with Unix mode `0o600` (`.tmp + fsync +
-//!   rename`).
-//! - Zeroizes all secret material on drop and on epoch rotation (`rotate_epoch`).
-//! - Maintains a per-replica `fsync`ed append-only WAL at `<vault_dir>/wal/signer-{node_id}.wal`
-//!   preventing nonce bundle or `PQ-vetKD` session reuse across restarts or crashes.
+//!   header bound as AEAD AAD) and persists it inside Commonware [`Metadata`] (dual-blob ping-pong
+//!   + `CRC32`), ensuring power-loss atomic epoch rotations (`rotate_epoch`) with strict `Drop`
+//!   zeroization of retired shares.
+//! - Replaces raw `std::fs::OpenOptions` text files with Commonware's fixed-size append-only WAL
+//!   [`fixed::Journal<E, ConsumedNonceFrame>`] (`29 B` logical frame + page/item `CRC32`),
+//!   requiring `append` + `sync` BEFORE releasing any partial signature or `PQ-vetKD` share and
+//!   integrating seamlessly with `commonware_runtime::deterministic` + `storage::faulty` torn-write
+//!   chaos tests (`RFC-002 §6 & §8.3`).
 
+use bytes::BufMut;
 use cbor2::Cbor;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::ChaCha20Poly1305;
+use commonware_codec::{Buf, Error as CodecError, FixedSize, Read, ReadExt, Write};
+use commonware_runtime::{buffer::paged::CacheRef, ReadOptions};
+use commonware_storage::{
+    journal::contiguous::{
+        fixed::{Config as FixedJournalConfig, Journal as FixedJournal},
+        Contiguous as _,
+    },
+    metadata::{Config as MetadataConfig, Metadata},
+    Context as StorageContext,
+};
+use commonware_utils::{sequence::prefixed_u64::U64, NZU16, NZU64, NZUsize};
 use fips203::ml_kem_768;
 use fips203::traits::{KeyGen as KemKeyGen, SerDes as KemSerDes};
+use futures::{pin_mut, StreamExt};
 use qtn_core::{
     committee::ThresholdKeySlot,
     ring::{os_seeded_rng, Poly, K, L, Q},
     shamir::{NodeId, PairwisePrfBook},
-    storage::atomic_write_bytes,
 };
 use rand::RngExt;
 use serde_bytes::{ByteArray, ByteBuf};
 use sha3::{Digest, Sha3_256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
 use zeroize::{Zeroize, Zeroizing};
 
 const VAULT_MAGIC: &[u8; 8] = b"QTNVLT01";
 const VAULT_FORMAT_VERSION: u16 = 1;
 const VAULT_HEADER_LEN: usize = 8 + 2 + 16 + 12; // magic + version + salt + nonce = 38 B
-const VAULT_KDF_ROUNDS: u32 = 100_000;
+pub const VAULT_KDF_ROUNDS: u32 = 100_000;
+const MAX_ENCRYPTED_VAULT_BYTES: usize = 4 * 1024 * 1024;
+const VAULT_BLOB_META_KEY_PREFIX: u8 = 0;
 
-/// Plaintext payload stored inside `signer_vault.enc` (strictly zeroized on drop; `Debug` redacts
-/// every secret field).
+/// Discriminator for [`ConsumedNonceFrame::kind`] (`RFC-002 §6`).
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum NonceTombstoneKind {
+    /// Consumed FIPS 204 `ML-DSA-65` pre-signing nonce bundle / slot (`kind = 1`).
+    MlDsaBundleSlot = 1,
+    /// Consumed `PQ-vetKD` threshold derivation session (`kind = 2`).
+    VetKdSession = 2,
+}
+
+impl NonceTombstoneKind {
+    pub const fn to_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn from_u8(raw: u8) -> Result<Self, CodecError> {
+        match raw {
+            1 => Ok(Self::MlDsaBundleSlot),
+            2 => Ok(Self::VetKdSession),
+            _ => Err(CodecError::Invalid(
+                "NonceTombstoneKind",
+                "unknown kind byte (expected 1 or 2)",
+            )),
+        }
+    }
+}
+
+pub const fn slot_to_u8(slot: ThresholdKeySlot) -> u8 {
+    match slot {
+        ThresholdKeySlot::Root => 0,
+        ThresholdKeySlot::Ica => 1,
+        ThresholdKeySlot::VetKd => 2,
+    }
+}
+
+pub const fn slot_from_u8(raw: u8) -> Result<ThresholdKeySlot, CodecError> {
+    match raw {
+        0 => Ok(ThresholdKeySlot::Root),
+        1 => Ok(ThresholdKeySlot::Ica),
+        2 => Ok(ThresholdKeySlot::VetKd),
+        _ => Err(CodecError::Invalid(
+            "ThresholdKeySlot",
+            "unknown key_slot byte (expected 0, 1, or 2)",
+        )),
+    }
+}
+
+/// 29-byte fixed-length WAL tombstone frame persisted in Commonware `journal::contiguous::fixed::Journal`
+/// (`RFC-002 §6.2`).
+///
+/// Layout (`29 Bytes` logical; `fixed::Journal` protects frames with page/item `CRC32`):
+/// - `kind: u8` (`1 = MlDsaBundleSlot`, `2 = VetKdSession`)
+/// - `key_slot: u8` (`0 = Root`, `1 = Ica`, `2 = VetKd`)
+/// - `epoch: u64` (big-endian)
+/// - `primary_id: u64` (`bundle_id` or `session_id`, big-endian)
+/// - `sub_slot: u32` (big-endian)
+/// - `reserved_tag: [u8; 7]`
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ConsumedNonceFrame {
+    pub kind: NonceTombstoneKind,
+    pub key_slot: ThresholdKeySlot,
+    pub epoch: u64,
+    pub primary_id: u64,
+    pub sub_slot: u32,
+    pub reserved_tag: [u8; 7],
+}
+
+impl ConsumedNonceFrame {
+    pub const fn mldsa_bundle_slot(
+        key_slot: ThresholdKeySlot,
+        epoch: u64,
+        bundle_id: u64,
+        sub_slot: u32,
+        reserved_tag: [u8; 7],
+    ) -> Self {
+        Self {
+            kind: NonceTombstoneKind::MlDsaBundleSlot,
+            key_slot,
+            epoch,
+            primary_id: bundle_id,
+            sub_slot,
+            reserved_tag,
+        }
+    }
+
+    pub const fn vetkd_session(
+        key_slot: ThresholdKeySlot,
+        epoch: u64,
+        session_id: u64,
+        reserved_tag: [u8; 7],
+    ) -> Self {
+        Self {
+            kind: NonceTombstoneKind::VetKdSession,
+            key_slot,
+            epoch,
+            primary_id: session_id,
+            sub_slot: 0,
+            reserved_tag,
+        }
+    }
+}
+
+impl FixedSize for ConsumedNonceFrame {
+    const SIZE: usize = 1 + 1 + 8 + 8 + 4 + 7; // 29 Bytes (`RFC-002 §6.2`)
+}
+
+impl Write for ConsumedNonceFrame {
+    fn write(&self, buf: &mut impl BufMut) {
+        self.kind.to_u8().write(buf);
+        slot_to_u8(self.key_slot).write(buf);
+        self.epoch.write(buf);
+        self.primary_id.write(buf);
+        self.sub_slot.write(buf);
+        buf.put_slice(&self.reserved_tag);
+    }
+}
+
+impl Read for ConsumedNonceFrame {
+    type Cfg = ();
+
+    fn read_cfg(buf: &mut impl Buf, _cfg: &Self::Cfg) -> Result<Self, CodecError> {
+        if buf.remaining() < Self::SIZE {
+            return Err(CodecError::EndOfBuffer);
+        }
+        let kind = NonceTombstoneKind::from_u8(u8::read(buf)?)?;
+        let key_slot = slot_from_u8(u8::read(buf)?)?;
+        let epoch = u64::read(buf)?;
+        let primary_id = u64::read(buf)?;
+        let sub_slot = u32::read(buf)?;
+        let mut reserved_tag = [0u8; 7];
+        buf.copy_to_slice(&mut reserved_tag);
+        Ok(Self {
+            kind,
+            key_slot,
+            epoch,
+            primary_id,
+            sub_slot,
+            reserved_tag,
+        })
+    }
+}
+
+/// Plaintext payload encrypted inside the `qtn-signer` vault (strictly zeroized on drop; `Debug`
+/// redacts every secret field).
 #[derive(Clone, PartialEq, Eq, Cbor)]
 pub struct SignerVaultData {
     #[cbor(key = 1)]
@@ -79,7 +235,10 @@ impl std::fmt::Debug for SignerVaultData {
             .field("key_slot", &self.key_slot)
             .field("epoch", &self.epoch)
             .field("share_coeffs_len", &self.share_coeffs.len())
-            .field("pairwise_peers", &self.pairwise_seeds.keys().collect::<Vec<_>>())
+            .field(
+                "pairwise_peers",
+                &self.pairwise_seeds.keys().collect::<Vec<_>>(),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -191,7 +350,7 @@ fn derive_vault_key(passphrase: &[u8], salt: &[u8; 16], rounds: u32) -> Zeroizin
     state
 }
 
-/// Encrypts `data` into the canonical `signer_vault.enc` wire format with fresh random salt & nonce.
+/// Encrypts `data` into the canonical `QTNVLT01` wire format with fresh random salt & nonce.
 pub fn encrypt_vault_bytes(
     data: &SignerVaultData,
     passphrase: &[u8],
@@ -231,14 +390,14 @@ pub fn encrypt_vault_bytes(
     Ok(out)
 }
 
-/// Decrypts and authenticates `signer_vault.enc` bytes using `passphrase`.
+/// Decrypts and authenticates `QTNVLT01` ciphertext bytes using `passphrase`.
 pub fn decrypt_vault_bytes(
     raw: &[u8],
     passphrase: &[u8],
     kdf_rounds: u32,
 ) -> Result<SignerVaultData, String> {
     if raw.len() < VAULT_HEADER_LEN + 16 {
-        return Err("VAULT_CORRUPT: file shorter than header + AEAD tag".into());
+        return Err("VAULT_CORRUPT: payload shorter than header + AEAD tag".into());
     }
     if &raw[..8] != VAULT_MAGIC {
         return Err("VAULT_CORRUPT: invalid magic header".into());
@@ -269,111 +428,285 @@ pub fn decrypt_vault_bytes(
     cbor2::from_slice(&plaintext).map_err(|e| format!("VAULT_CORRUPT: CBOR decode failed: {e}"))
 }
 
-/// Persistent isolated local store managing `<vault_dir>/signer_vault.enc` (`0o600`) and
-/// `<vault_dir>/wal/signer-{node_id}.wal` (`fsync`ed append-only tombstones).
-#[derive(Debug)]
-pub struct IsolatedSignerVault {
-    vault_dir: PathBuf,
+fn vault_blob_meta_key() -> U64 {
+    U64::new(VAULT_BLOB_META_KEY_PREFIX, 0)
+}
+
+fn fixed_wal_config(partition_prefix: &str) -> FixedJournalConfig {
+    FixedJournalConfig {
+        partition: format!("{partition_prefix}-nonce-wal"),
+        items_per_blob: NZU64!(4_096),
+        page_cache: CacheRef::new(NZU16!(4_096), NZUsize!(64)),
+        write_buffer: NZUsize!(32 * 1024),
+        replay_buffer: NZUsize!(64 * 1024),
+    }
+}
+
+/// Type alias matching `RFC-002 §6.1`.
+pub type SignerVault<E> = IsolatedSignerVault<E>;
+
+/// Commonware-backed isolated L2 signer vault (`RFC-002 §6`):
+/// - Dual-blob ping-pong + `CRC32` [`Metadata`] for encrypted `QTNVLT01` key share storage;
+/// - Fixed-frame [`FixedJournal<E, ConsumedNonceFrame>`] (`29 B` + `CRC32`) for crash-safe
+///   Nonce and `PQ-vetKD` session tombstones.
+pub struct IsolatedSignerVault<E: StorageContext> {
     kdf_rounds: u32,
     pub data: SignerVaultData,
+    vault_meta: Option<Metadata<E, U64, Vec<u8>>>,
+    wal: Option<FixedJournal<E, ConsumedNonceFrame>>,
+    consumed_bundle_slots: BTreeSet<(ThresholdKeySlot, u64, u64, u32)>,
     consumed_bundles: BTreeSet<u64>,
     consumed_vetkd_sessions: BTreeSet<u64>,
 }
 
-impl IsolatedSignerVault {
-    pub fn vault_file_path(vault_dir: &Path) -> PathBuf {
-        vault_dir.join("signer_vault.enc")
-    }
-
-    pub fn wal_file_path(vault_dir: &Path, node_id: NodeId) -> PathBuf {
-        vault_dir.join("wal").join(format!("signer-{node_id}.wal"))
-    }
-
-    /// Creates and atomically persists (`0o600`) a new encrypted vault on disk.
-    pub fn create(
-        vault_dir: &Path,
+impl<E: StorageContext> IsolatedSignerVault<E> {
+    /// Creates and durably persists a new encrypted vault and empty fixed-frame WAL in `context`.
+    pub async fn create(
+        context: E,
+        partition_prefix: &str,
         data: SignerVaultData,
         passphrase: &[u8],
     ) -> Result<Self, String> {
-        Self::create_with_rounds(vault_dir, data, passphrase, VAULT_KDF_ROUNDS)
+        Self::create_with_rounds(
+            context,
+            partition_prefix,
+            data,
+            passphrase,
+            VAULT_KDF_ROUNDS,
+        )
+        .await
     }
 
-    pub fn create_with_rounds(
-        vault_dir: &Path,
+    pub async fn create_with_rounds(
+        context: E,
+        partition_prefix: &str,
         data: SignerVaultData,
         passphrase: &[u8],
         kdf_rounds: u32,
     ) -> Result<Self, String> {
-        fs::create_dir_all(vault_dir.join("wal"))
-            .map_err(|e| format!("create vault wal dir: {e}"))?;
         let enc = encrypt_vault_bytes(&data, passphrase, kdf_rounds)?;
-        atomic_write_bytes(&Self::vault_file_path(vault_dir), &enc, true)?;
-        Ok(Self {
-            vault_dir: vault_dir.to_path_buf(),
+        let mut vault_meta = Metadata::<E, U64, Vec<u8>>::init(
+            context.child("vault_meta"),
+            MetadataConfig {
+                partition: format!("{partition_prefix}-vault-enc"),
+                codec_config: ((0..=MAX_ENCRYPTED_VAULT_BYTES).into(), ()),
+            },
+        )
+        .await
+        .map_err(|e| format!("init signer vault Metadata failed: {e}"))?;
+        vault_meta.put(vault_blob_meta_key(), enc);
+        vault_meta = vault_meta
+            .sync()
+            .await
+            .map_err(|e| format!("sync signer vault Metadata failed: {e}"))?;
+
+        let wal = FixedJournal::<E, ConsumedNonceFrame>::init(
+            context.child("nonce_wal"),
+            fixed_wal_config(partition_prefix),
+        )
+        .await
+        .map_err(|e| format!("init signer fixed::Journal WAL failed: {e}"))?
+        .sync()
+        .await
+        .map_err(|e| format!("initial sync signer fixed::Journal WAL failed: {e}"))?;
+
+        let mut vault = Self {
             kdf_rounds,
             data,
+            vault_meta: Some(vault_meta),
+            wal: Some(wal),
+            consumed_bundle_slots: BTreeSet::new(),
             consumed_bundles: BTreeSet::new(),
             consumed_vetkd_sessions: BTreeSet::new(),
-        })
+        };
+        vault.replay_existing_wal().await?;
+        Ok(vault)
     }
 
-    /// Loads an existing encrypted vault and replays its `fsync`ed WAL tombstones.
-    pub fn open(vault_dir: &Path, passphrase: &[u8]) -> Result<Self, String> {
-        Self::open_with_rounds(vault_dir, passphrase, VAULT_KDF_ROUNDS)
+    /// Opens an existing encrypted vault from `Metadata` and replays all intact `CRC32`-verified
+    /// [`ConsumedNonceFrame`] tombstones from `fixed::Journal` (`RFC-002 §6.2`).
+    pub async fn open(
+        context: E,
+        partition_prefix: &str,
+        passphrase: &[u8],
+    ) -> Result<Self, String> {
+        Self::open_with_rounds(context, partition_prefix, passphrase, VAULT_KDF_ROUNDS).await
     }
 
-    pub fn open_with_rounds(
-        vault_dir: &Path,
+    pub async fn open_with_rounds(
+        context: E,
+        partition_prefix: &str,
         passphrase: &[u8],
         kdf_rounds: u32,
     ) -> Result<Self, String> {
-        let raw = fs::read(Self::vault_file_path(vault_dir))
-            .map_err(|e| format!("read signer_vault.enc: {e}"))?;
-        let data = decrypt_vault_bytes(&raw, passphrase, kdf_rounds)?;
-        let wal_path = Self::wal_file_path(vault_dir, data.node_id);
-        let (consumed_bundles, consumed_vetkd_sessions) = load_signer_wal(&wal_path)?;
-        Ok(Self {
-            vault_dir: vault_dir.to_path_buf(),
+        let vault_meta = Metadata::<E, U64, Vec<u8>>::init(
+            context.child("vault_meta"),
+            MetadataConfig {
+                partition: format!("{partition_prefix}-vault-enc"),
+                codec_config: ((0..=MAX_ENCRYPTED_VAULT_BYTES).into(), ()),
+            },
+        )
+        .await
+        .map_err(|e| format!("open signer vault Metadata failed: {e}"))?;
+        let raw = vault_meta
+            .get(&vault_blob_meta_key())
+            .ok_or_else(|| {
+                format!(
+                    "VAULT_NOT_FOUND: no encrypted signer vault initialized under '{partition_prefix}'"
+                )
+            })?;
+        let data = decrypt_vault_bytes(raw, passphrase, kdf_rounds)?;
+
+        let wal = FixedJournal::<E, ConsumedNonceFrame>::init(
+            context.child("nonce_wal"),
+            fixed_wal_config(partition_prefix),
+        )
+        .await
+        .map_err(|e| format!("recover signer fixed::Journal WAL failed: {e}"))?;
+
+        let mut vault = Self {
             kdf_rounds,
             data,
-            consumed_bundles,
-            consumed_vetkd_sessions,
-        })
+            vault_meta: Some(vault_meta),
+            wal: Some(wal),
+            consumed_bundle_slots: BTreeSet::new(),
+            consumed_bundles: BTreeSet::new(),
+            consumed_vetkd_sessions: BTreeSet::new(),
+        };
+        vault.replay_existing_wal().await?;
+        Ok(vault)
     }
 
-    /// Atomically marks `bundle_id` consumed (`fsync`ed WAL BEFORE releasing any signature share).
-    /// Rejects duplicates with a hard security abort to guarantee zero nonce reuse.
-    pub fn consume_bundle(&mut self, bundle_id: u64) -> Result<(), String> {
-        if self.consumed_bundles.contains(&bundle_id) {
-            return Err(format!(
-                "NONCE_REUSE_ABORT: bundle_id {bundle_id} already tombstoned in WAL"
-            ));
+    async fn replay_existing_wal(&mut self) -> Result<(), String> {
+        let frames = {
+            let wal = self.wal.as_ref().expect("signer WAL active");
+            let bounds = wal.bounds();
+            if bounds.start >= bounds.end {
+                return Ok(());
+            }
+            let stream = wal
+                .replay(bounds, NZUsize!(64 * 1024), ReadOptions::default())
+                .await
+                .map_err(|e| format!("replay signer fixed::Journal WAL failed: {e}"))?;
+            pin_mut!(stream);
+            let mut out = Vec::new();
+            while let Some(batch_res) = stream.next().await {
+                let batch = batch_res
+                    .map_err(|e| format!("corrupt frame in signer fixed::Journal WAL: {e}"))?;
+                out.extend(batch.items);
+            }
+            out
+        };
+        for frame in &frames {
+            self.record_frame_in_memory(frame);
         }
-        append_wal_record(
-            &Self::wal_file_path(&self.vault_dir, self.data.node_id),
-            &format!("B {bundle_id}\n"),
-        )?;
-        self.consumed_bundles.insert(bundle_id);
         Ok(())
     }
 
-    /// Atomically marks a `PQ-vetKD` `session_id` consumed (`fsync`ed WAL).
-    pub fn consume_vetkd_session(&mut self, session_id: u64) -> Result<(), String> {
+    fn record_frame_in_memory(&mut self, frame: &ConsumedNonceFrame) {
+        match frame.kind {
+            NonceTombstoneKind::MlDsaBundleSlot => {
+                self.consumed_bundle_slots.insert((
+                    frame.key_slot,
+                    frame.epoch,
+                    frame.primary_id,
+                    frame.sub_slot,
+                ));
+                self.consumed_bundles.insert(frame.primary_id);
+            }
+            NonceTombstoneKind::VetKdSession => {
+                self.consumed_vetkd_sessions.insert(frame.primary_id);
+            }
+        }
+    }
+
+    async fn append_and_sync_frame(&mut self, frame: ConsumedNonceFrame) -> Result<u64, String> {
+        let wal = self.wal.take().expect("signer WAL active");
+        let (wal, pos) = wal
+            .append(&frame)
+            .await
+            .map_err(|e| format!("append signer WAL frame failed: {e}"))?;
+        let wal = wal
+            .sync()
+            .await
+            .map_err(|e| format!("sync signer WAL frame failed: {e}"))?;
+        self.wal = Some(wal);
+        self.record_frame_in_memory(&frame);
+        Ok(pos)
+    }
+
+    /// Appends a [`ConsumedNonceFrame`] WITHOUT calling `sync()` — strictly for `storage::faulty`
+    /// power-loss torn-write tests simulating a crash mid-write before `sync()` completes.
+    #[cfg(test)]
+    pub(crate) async fn append_unsynced_frame_for_fault_test(
+        &mut self,
+        frame: ConsumedNonceFrame,
+    ) -> Result<u64, String> {
+        let wal = self.wal.take().expect("signer WAL active");
+        let (wal, pos) = wal
+            .append(&frame)
+            .await
+            .map_err(|e| format!("append unsynced WAL frame failed: {e}"))?;
+        self.wal = Some(wal);
+        Ok(pos)
+    }
+
+    /// Atomically tombstones `(key_slot, epoch, bundle_id, sub_slot)` in `fixed::Journal` (`append`
+    /// + `sync`) BEFORE releasing any signature share (`RFC-002 §6.2`).
+    pub async fn consume_bundle_slot(
+        &mut self,
+        bundle_id: u64,
+        sub_slot: u32,
+        reserved_tag: [u8; 7],
+    ) -> Result<u64, String> {
+        let key = (self.data.key_slot, self.data.epoch, bundle_id, sub_slot);
+        if self.consumed_bundle_slots.contains(&key) || self.consumed_bundles.contains(&bundle_id) {
+            return Err(format!(
+                "NONCE_REUSE_ABORT: bundle_id {bundle_id} (slot {sub_slot}) already tombstoned in WAL"
+            ));
+        }
+        let frame = ConsumedNonceFrame::mldsa_bundle_slot(
+            self.data.key_slot,
+            self.data.epoch,
+            bundle_id,
+            sub_slot,
+            reserved_tag,
+        );
+        self.append_and_sync_frame(frame).await
+    }
+
+    /// Atomically tombstones `bundle_id` (`sub_slot = 0`) in `fixed::Journal` (`append` + `sync`).
+    pub async fn consume_bundle(&mut self, bundle_id: u64) -> Result<u64, String> {
+        self.consume_bundle_slot(bundle_id, 0, [0u8; 7]).await
+    }
+
+    /// Atomically tombstones a `PQ-vetKD` `session_id` in `fixed::Journal` (`append` + `sync`).
+    pub async fn consume_vetkd_session(&mut self, session_id: u64) -> Result<u64, String> {
         if self.consumed_vetkd_sessions.contains(&session_id) {
             return Err(format!(
                 "VETKD_REPLAY_ABORT: session_id {session_id} already tombstoned in WAL"
             ));
         }
-        append_wal_record(
-            &Self::wal_file_path(&self.vault_dir, self.data.node_id),
-            &format!("V {session_id}\n"),
-        )?;
-        self.consumed_vetkd_sessions.insert(session_id);
-        Ok(())
+        let frame = ConsumedNonceFrame::vetkd_session(
+            self.data.key_slot,
+            self.data.epoch,
+            session_id,
+            [0u8; 7],
+        );
+        self.append_and_sync_frame(frame).await
     }
 
     pub fn is_bundle_consumed(&self, bundle_id: u64) -> bool {
         self.consumed_bundles.contains(&bundle_id)
+    }
+
+    pub fn is_bundle_slot_consumed(&self, bundle_id: u64, sub_slot: u32) -> bool {
+        self.consumed_bundle_slots.contains(&(
+            self.data.key_slot,
+            self.data.epoch,
+            bundle_id,
+            sub_slot,
+        ))
     }
 
     pub fn is_vetkd_session_consumed(&self, session_id: u64) -> bool {
@@ -388,10 +721,14 @@ impl IsolatedSignerVault {
         self.consumed_vetkd_sessions.len()
     }
 
-    /// Phase 4 Epoch Rotation & Old-Epoch Erasure (`RFC-001` §2.2):
-    /// Atomically persists the new epoch's reshared secret & fresh pairwise seeds to
-    /// `signer_vault.enc` (`0o600`), then zeroizes the retired epoch's in-memory share!
-    pub fn rotate_epoch(
+    pub fn wal_frame_count(&self) -> u64 {
+        self.wal.as_ref().map_or(0, FixedJournal::size)
+    }
+
+    /// Phase 4 Epoch Rotation & Old-Epoch Erasure (`RFC-001` §2.2 & `RFC-002` §6.3):
+    /// Atomically persists the new epoch's reshared secret & fresh pairwise seeds via Commonware
+    /// ping-pong [`Metadata`] (`put` + `sync`), then zeroizes the retired epoch's in-memory share!
+    pub async fn rotate_epoch(
         &mut self,
         new_epoch: u64,
         new_share_coeffs: Vec<u64>,
@@ -417,7 +754,13 @@ impl IsolatedSignerVault {
             .collect();
 
         let enc = encrypt_vault_bytes(&next, passphrase, self.kdf_rounds)?;
-        atomic_write_bytes(&Self::vault_file_path(&self.vault_dir), &enc, true)?;
+        let mut meta = self.vault_meta.take().expect("signer vault Metadata active");
+        meta.put(vault_blob_meta_key(), enc);
+        meta = meta
+            .sync()
+            .await
+            .map_err(|e| format!("sync rotated signer vault Metadata failed: {e}"))?;
+        self.vault_meta = Some(meta);
 
         // Replace and drop old `SignerVaultData`, invoking `Drop::drop` zeroization on old shares.
         let old = std::mem::replace(&mut self.data, next);
@@ -426,130 +769,215 @@ impl IsolatedSignerVault {
     }
 }
 
-fn append_wal_record(wal_path: &Path, line: &str) -> Result<(), String> {
-    if let Some(parent) = wal_path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("create wal dir: {e}"))?;
-    }
-    let mut opts = OpenOptions::new();
-    opts.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut f = opts
-        .open(wal_path)
-        .map_err(|e| format!("open signer WAL {}: {e}", wal_path.display()))?;
-    f.write_all(line.as_bytes())
-        .map_err(|e| format!("write signer WAL: {e}"))?;
-    f.sync_all()
-        .map_err(|e| format!("fsync signer WAL: {e}"))?;
-    Ok(())
-}
-
-fn load_signer_wal(wal_path: &Path) -> Result<(BTreeSet<u64>, BTreeSet<u64>), String> {
-    let mut bundles = BTreeSet::new();
-    let mut vetkd = BTreeSet::new();
-    if !wal_path.exists() {
-        return Ok((bundles, vetkd));
-    }
-    let f = fs::File::open(wal_path).map_err(|e| format!("open signer WAL: {e}"))?;
-    for line in BufReader::new(f).lines() {
-        let line = line.map_err(|e| format!("read signer WAL: {e}"))?;
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let mut parts = trimmed.split_whitespace();
-        match (parts.next(), parts.next()) {
-            (Some("B"), Some(n)) => {
-                let id: u64 = n
-                    .parse()
-                    .map_err(|_| format!("corrupt signer WAL bundle id: '{n}'"))?;
-                bundles.insert(id);
-            }
-            (Some("V"), Some(n)) => {
-                let id: u64 = n
-                    .parse()
-                    .map_err(|_| format!("corrupt signer WAL vetkd id: '{n}'"))?;
-                vetkd.insert(id);
-            }
-            _ => return Err(format!("corrupt signer WAL line: '{trimmed}'")),
-        }
-    }
-    Ok((bundles, vetkd))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use commonware_codec::{DecodeExt, Encode};
+    use commonware_runtime::{
+        deterministic::{self, FaultConfig, PartialWriteMode, WriteConfig},
+        Runner as _, Supervisor as _,
+    };
+    use commonware_utils::probability;
 
     #[test]
-    fn encrypted_signer_vault_persists_enforces_wal_and_rotates_epoch() {
-        let dir = std::env::temp_dir().join(format!(
-            "qtn_signer_vault_test_{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-
-        let share = vec![42u64; 1280];
-        let blind = vec![7u64; 1536];
-        let pairs: BTreeMap<NodeId, [u8; 32]> = [(2, [0x22; 32]), (3, [0x33; 32])].into();
-        let data = SignerVaultData::generate_fresh(
-            1,
+    fn consumed_nonce_frame_is_exact_29_bytes_and_roundtrips() {
+        assert_eq!(ConsumedNonceFrame::SIZE, 29);
+        let f = ConsumedNonceFrame::mldsa_bundle_slot(
             ThresholdKeySlot::Ica,
-            1,
-            share.clone(),
-            blind.clone(),
-            pairs,
+            7,
+            42_001,
+            3,
+            *b"QTN-TBS",
         );
-        let expected_ek = data.kem_ek.clone();
+        let bytes = f.encode();
+        assert_eq!(bytes.len(), 29);
+        let decoded = ConsumedNonceFrame::decode(bytes).unwrap();
+        assert_eq!(decoded, f);
+    }
 
-        // Use low KDF rounds in unit tests for fast execution while exercising the full AEAD path.
-        let mut vault =
-            IsolatedSignerVault::create_with_rounds(&dir, data, b"correct-horse-battery", 100)
-                .unwrap();
-        vault.consume_bundle(10).unwrap();
-        vault.consume_vetkd_session(99).unwrap();
-        assert!(vault.consume_bundle(10).is_err());
-        assert!(vault.consume_vetkd_session(99).is_err());
+    #[test]
+    fn encrypted_signer_vault_persists_enforces_fixed_journal_wal_and_rotates_epoch() {
+        let runner = deterministic::Runner::seeded(0x5174_6E01);
+        runner.start(|context| async move {
+            let share = vec![42u64; 1280];
+            let blind = vec![7u64; 1536];
+            let pairs: BTreeMap<NodeId, [u8; 32]> = [(2, [0x22; 32]), (3, [0x33; 32])].into();
+            let data = SignerVaultData::generate_fresh(
+                1,
+                ThresholdKeySlot::Ica,
+                1,
+                share.clone(),
+                blind,
+                pairs,
+            );
+            let expected_ek = data.kem_ek.clone();
 
-        // Wrong passphrase must fail AEAD authentication.
-        assert!(
-            IsolatedSignerVault::open_with_rounds(&dir, b"wrong-passphrase", 100)
-                .unwrap_err()
-                .contains("VAULT_AUTH_FAILED")
-        );
-
-        // Cold restart reloads exact share & WAL tombstones.
-        drop(vault);
-        let mut reopened =
-            IsolatedSignerVault::open_with_rounds(&dir, b"correct-horse-battery", 100).unwrap();
-        assert_eq!(reopened.data.epoch, 1);
-        assert_eq!(reopened.data.kem_ek, expected_ek);
-        assert_eq!(reopened.data.share_coeffs, share);
-        assert!(reopened.is_bundle_consumed(10));
-        assert!(reopened.is_vetkd_session_consumed(99));
-        assert!(reopened.consume_bundle(10).is_err());
-
-        // Rotate epoch 1 -> 2 and verify persisted new epoch after another restart.
-        reopened
-            .rotate_epoch(
-                2,
-                vec![99u64; 1280],
-                vec![11u64; 1536],
-                [0xEF; 32],
-                [(2, [0x44; 32])].into(),
+            let mut vault = IsolatedSignerVault::create_with_rounds(
+                context.child("create"),
+                "signer-1",
+                data,
                 b"correct-horse-battery",
+                100,
             )
+            .await
             .unwrap();
-        drop(reopened);
-        let after_rot =
-            IsolatedSignerVault::open_with_rounds(&dir, b"correct-horse-battery", 100).unwrap();
-        assert_eq!(after_rot.data.epoch, 2);
-        assert_eq!(after_rot.data.share_coeffs[0], 99);
-        assert_eq!(*after_rot.data.share_salt, [0xEF; 32]);
+            vault.consume_bundle(10).await.unwrap();
+            vault.consume_vetkd_session(99).await.unwrap();
+            assert!(vault.consume_bundle(10).await.is_err());
+            assert!(vault.consume_vetkd_session(99).await.is_err());
 
-        let _ = fs::remove_dir_all(&dir);
+            // Drop open exclusive handles before reopening the same Commonware Metadata partition.
+            drop(vault);
+
+            // Wrong passphrase must fail AEAD authentication.
+            let bad_err = IsolatedSignerVault::open_with_rounds(
+                context.child("bad_open"),
+                "signer-1",
+                b"wrong-passphrase",
+                100,
+            )
+            .await
+            .err()
+            .expect("wrong passphrase must fail");
+            assert!(
+                bad_err.contains("VAULT_AUTH_FAILED"),
+                "unexpected bad passphrase error: {bad_err}"
+            );
+
+            // Cold restart reloads exact share & 29-byte fixed::Journal WAL tombstones.
+            let mut reopened = IsolatedSignerVault::open_with_rounds(
+                context.child("reopen"),
+                "signer-1",
+                b"correct-horse-battery",
+                100,
+            )
+            .await
+            .unwrap();
+            assert_eq!(reopened.data.epoch, 1);
+            assert_eq!(reopened.data.kem_ek, expected_ek);
+            assert_eq!(reopened.data.share_coeffs, share);
+            assert!(reopened.is_bundle_consumed(10));
+            assert!(reopened.is_vetkd_session_consumed(99));
+            assert!(reopened.consume_bundle(10).await.is_err());
+
+            // Rotate epoch 1 -> 2 atomically in Metadata and verify after cold restart.
+            reopened
+                .rotate_epoch(
+                    2,
+                    vec![99u64; 1280],
+                    vec![11u64; 1536],
+                    [0xEF; 32],
+                    [(2, [0x44; 32])].into(),
+                    b"correct-horse-battery",
+                )
+                .await
+                .unwrap();
+            drop(reopened);
+
+            let after_rot = IsolatedSignerVault::open_with_rounds(
+                context.child("after_rot"),
+                "signer-1",
+                b"correct-horse-battery",
+                100,
+            )
+            .await
+            .unwrap();
+            assert_eq!(after_rot.data.epoch, 2);
+            assert_eq!(after_rot.data.share_coeffs[0], 99);
+            assert_eq!(*after_rot.data.share_salt, [0xEF; 32]);
+            assert!(after_rot.is_bundle_consumed(10));
+            assert!(after_rot.is_vetkd_session_consumed(99));
+        });
+    }
+
+    #[test]
+    fn signer_vault_survives_faulty_torn_writes_and_crash_recovery_with_zero_nonce_reuse() {
+        let faults = FaultConfig::default().write(WriteConfig {
+            failure_rate: probability!(0.0),
+            retention_rate: probability!(0.45),
+            mode: PartialWriteMode::Subset,
+        });
+        let cfg = deterministic::Config::default()
+            .with_seed(0x5174_6E99)
+            .with_storage_fault_config(faults);
+
+        // Run 1: create vault, durably tombstone bundles 1..=8 & vetKD sessions 101..=104, rotate
+        // epoch to 2, then append an unsynced tail frame right as power is cut (`start_and_recover`).
+        let (_, ckpt1) = deterministic::Runner::new(cfg).start_and_recover(|context| async move {
+            let data = SignerVaultData::generate_fresh(
+                7,
+                ThresholdKeySlot::Ica,
+                1,
+                vec![17u64; 1280],
+                vec![5u64; 1536],
+                [(1, [0x11; 32])].into(),
+            );
+            let mut vault = IsolatedSignerVault::create_with_rounds(
+                context.child("v1"),
+                "faulty-signer-7",
+                data,
+                b"pq-threshold-pass",
+                50,
+            )
+            .await
+            .unwrap();
+            for b in 1..=8 {
+                vault.consume_bundle(b).await.unwrap();
+            }
+            for s in 101..=104 {
+                vault.consume_vetkd_session(s).await.unwrap();
+            }
+            vault
+                .rotate_epoch(
+                    2,
+                    vec![88u64; 1280],
+                    vec![9u64; 1536],
+                    [0xAB; 32],
+                    [(1, [0x77; 32])].into(),
+                    b"pq-threshold-pass",
+                )
+                .await
+                .unwrap();
+            // Simulate in-flight unsynced frame subjected to PartialWriteMode::Subset torn write on crash!
+            let _ = vault
+                .append_unsynced_frame_for_fault_test(ConsumedNonceFrame::mldsa_bundle_slot(
+                    ThresholdKeySlot::Ica,
+                    2,
+                    999,
+                    0,
+                    [0x55; 7],
+                ))
+                .await;
+        });
+
+        // Run 2: recover after torn-write crash, assert EVERY synced nonce tombstone & rotated epoch
+        // share survived intact with zero nonce reuse, and continue appending new frames cleanly!
+        deterministic::Runner::from(ckpt1).start(|context| async move {
+            *context.storage_fault_config().write() = FaultConfig::default();
+            let mut vault = IsolatedSignerVault::open_with_rounds(
+                context.child("v2"),
+                "faulty-signer-7",
+                b"pq-threshold-pass",
+                50,
+            )
+            .await
+            .unwrap();
+            assert_eq!(vault.data.epoch, 2);
+            assert_eq!(vault.data.share_coeffs[0], 88);
+            for b in 1..=8 {
+                assert!(
+                    vault.is_bundle_consumed(b),
+                    "durable bundle {b} must remain tombstoned after torn-write crash"
+                );
+                assert!(vault.consume_bundle(b).await.is_err());
+            }
+            for s in 101..=104 {
+                assert!(vault.is_vetkd_session_consumed(s));
+                assert!(vault.consume_vetkd_session(s).await.is_err());
+            }
+            // Fresh bundle after recovery succeeds cleanly.
+            vault.consume_bundle(1_000).await.unwrap();
+            assert!(vault.is_bundle_consumed(1_000));
+        });
     }
 }

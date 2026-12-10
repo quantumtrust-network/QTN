@@ -1,24 +1,29 @@
-//! `qtn-validator` — Multi-Host Commonware `simplex` L1 BFT Validator Binary (`RFC-001` §4.2).
+//! `qtn-validator` — Multi-Host Commonware `simplex` L1 BFT Validator Binary
+//! (`RFC-001` §4.2 & `RFC-002` §7–§8).
 //!
 //! Security & process isolation boundary:
 //! - Holds ONLY this validator's L1 FIPS 204 `ML-DSA-65` consensus key (zero L2 CA signing shares,
 //!   zero signing nonce pools, zero `devnet_keys.cbor`).
 //! - Speaks Commonware `authenticated::lookup` P2P over [`pq_hybrid_upgrader`] (`X25519 +
 //!   FIPS 203 ML-KEM-768 + FIPS 204 ML-DSA-65` mutual authentication + `ChaCha20-Poly1305`).
-//! - Persists canonical ledger state, block archive MMR, and dense CT MMR into Commonware `QMDB`
-//!   and recovers cleanly across cold restarts.
-//! - Serves read-only state/block/finality queries and Passkey-authenticated `POST /rpc/tx` over
-//!   `--rpc-bind` for `qtn-gateway`, `qtn-signer`, and `qtn-cli`.
+//! - Persists canonical ledger state (`QtnStateDb` `current::ordered::variable::partitioned::p256`),
+//!   dual-indexed compressed `BlockArchive`, and `BackwardFold` `BlockMmb` + `CtMmb` via the
+//!   four-pillar [`QtnStorageEngine`] parameterized over [`commonware_parallel::Rayon`].
+//! - Serves read-only state/block/finality queries, `KeyValueProof` / `ExclusionProof` / `MMB`
+//!   verifiable proof endpoints, and Passkey-authenticated `POST /rpc/tx` over `--rpc-bind`.
 
 use commonware_cryptography::{sha256::Digest as Sha256Digest, Signer as _};
 use commonware_p2p::{
     authenticated::lookup::{Config as LookupConfig, Network as LookupNetwork},
     Address, AddressableManager as _,
 };
-use commonware_runtime::{tokio as cw_tokio, Quota, Runner as _, Supervisor as _};
+use commonware_parallel::{rayon::ThreadPoolBuilder, Rayon};
+use commonware_runtime::{
+    buffer::paged::CacheRef, tokio as cw_tokio, Quota, Runner as _, Supervisor as _,
+};
 use commonware_utils::{
     ordered::{Map, Set},
-    NZUsize, TryCollect, NZU32,
+    NZUsize, TryCollect, NZU16, NZU32,
 };
 use qtn_core::{
     account_id::AccountId,
@@ -27,8 +32,8 @@ use qtn_core::{
 };
 use qtn_node::{
     consensus_node::{
-        spawn_backfill_actor, spawn_qmdb_committer, start_simplex_engine, QtnConsensusState,
-        QtnGenesisTemplate, QtnSimplexAutomaton, SimplexTimingConfig,
+        spawn_backfill_actor, spawn_qmdb_committer, start_simplex_engine_with_strategy,
+        QtnConsensusState, QtnGenesisTemplate, QtnSimplexAutomaton, SimplexTimingConfig,
     },
     mldsa_scheme::{
         default_simplex_namespace, MlDsa65PrivateKey, MlDsa65PublicKey, MlDsa65SimplexScheme,
@@ -37,7 +42,7 @@ use qtn_node::{
         pq_hybrid_upgrader, CH_BACKFILL, CH_CONSENSUS_CERTS, CH_CONSENSUS_RESOLVER,
         CH_CONSENSUS_VOTES, CH_DACME, CH_MPC_OFFLINE, CH_RESHARE, CH_SIGNING,
     },
-    storage_engine::QtnQmdbMmrStore,
+    storage_engine::{QtnStorageEngine, StorageProfile, DEFAULT_PRODUCTION_PAGE_CACHE_MB},
     validator_rpc::spawn_validator_rpc_server,
 };
 use std::collections::BTreeMap;
@@ -47,7 +52,7 @@ use std::sync::{Arc, Mutex};
 use zeroize::Zeroizing;
 
 const USAGE: &str = "\
-qtn-validator — QuantumTrust Network L1 BFT Validator (Commonware Simplex ML-DSA-65 + QMDB/MMR)
+qtn-validator — QuantumTrust Network L1 BFT Validator (Commonware Simplex ML-DSA-65 + Four-Pillar QtnStorageEngine)
 
 USAGE:
   qtn-validator [OPTIONS]
@@ -57,9 +62,12 @@ OPTIONS:
   --p2p-bind <IP:PORT>             Authenticated PQ-hybrid P2P listen address (default: 127.0.0.1:26656)
   --rpc-bind <IP:PORT>             Validator HTTP RPC listen address (default: 127.0.0.1:26657)
   --peers <PK_HEX@IP:PORT,...>     Comma-separated validator committee peers (including self)
-  --data-dir <DIR>                 QMDB/MMR + Simplex journal directory (default: ./qtn-validator-data)
+  --data-dir <DIR>                 QtnStorageEngine + Simplex journal directory (default: ./qtn-validator-data)
   --chain-id <ID>                  Ledger chain_id (default: qtn-devnet-v05)
   --epoch <U64>                    Initial Simplex consensus epoch (default: 0)
+  --page-cache-mb <MB>             Shared 16 KiB SLRU page cache budget in MiB (default: 256)
+  --archive-mode                   Retain full genesis-to-tip immutable BlockArchive (disables 28-day validator pruning)
+  --threads <N>                    Rayon parallel worker threads for QtnStateDb/MMB merkleization & ML-DSA-65 batch verify
   --print-pubkey                   Derive and print this validator's ML-DSA-65 public key hex & AccountId, then exit
   -V, --version                    Print version
   -h, --help                       Show this help message
@@ -102,6 +110,11 @@ fn main() {
     let mut data_dir = PathBuf::from("./qtn-validator-data");
     let mut chain_id = DEFAULT_CHAIN_ID.to_string();
     let mut epoch: u64 = 0;
+    let mut page_cache_mb: usize = DEFAULT_PRODUCTION_PAGE_CACHE_MB;
+    let mut archive_mode = false;
+    let mut threads: usize = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
     let mut print_pubkey = false;
 
     let mut idx = 0;
@@ -117,6 +130,10 @@ fn main() {
             }
             "--print-pubkey" => {
                 print_pubkey = true;
+                idx += 1;
+            }
+            "--archive-mode" => {
+                archive_mode = true;
                 idx += 1;
             }
             "--key-seed" => {
@@ -187,6 +204,38 @@ fn main() {
                 });
                 idx += 1;
             }
+            "--page-cache-mb" => {
+                idx += 1;
+                let v = args.get(idx).unwrap_or_else(|| {
+                    eprintln!("error: --page-cache-mb requires a MiB value");
+                    std::process::exit(2);
+                });
+                page_cache_mb = v.parse::<usize>().unwrap_or_else(|e| {
+                    eprintln!("error: invalid --page-cache-mb '{v}': {e}");
+                    std::process::exit(2);
+                });
+                if page_cache_mb == 0 {
+                    eprintln!("error: --page-cache-mb must be >= 1");
+                    std::process::exit(2);
+                }
+                idx += 1;
+            }
+            "--threads" => {
+                idx += 1;
+                let v = args.get(idx).unwrap_or_else(|| {
+                    eprintln!("error: --threads requires a positive integer");
+                    std::process::exit(2);
+                });
+                threads = v.parse::<usize>().unwrap_or_else(|e| {
+                    eprintln!("error: invalid --threads '{v}': {e}");
+                    std::process::exit(2);
+                });
+                if threads == 0 {
+                    eprintln!("error: --threads must be >= 1");
+                    std::process::exit(2);
+                }
+                idx += 1;
+            }
             other => {
                 eprintln!("error: unknown option '{other}'\n\n{USAGE}");
                 std::process::exit(2);
@@ -214,6 +263,12 @@ fn main() {
         println!("ml_dsa_65_pk_hex={}", hex::encode(pk.as_array()));
         return;
     }
+
+    let thread_count = std::num::NonZeroUsize::new(threads).expect("threads >= 1");
+    let rayon = Rayon::new(ThreadPoolBuilder::new(thread_count)).unwrap_or_else(|e| {
+        eprintln!("error: failed to initialize Rayon parallel strategy ({threads} threads): {e}");
+        std::process::exit(1);
+    });
 
     let mut peers_list = parse_peers(&peers_spec).unwrap_or_else(|e| {
         eprintln!("error: {e}");
@@ -277,6 +332,10 @@ fn main() {
     }
     template.set_genesis_state_from_chain(&mut genesis_chain);
     let genesis_digest = template.genesis_digest();
+    let genesis_digest_bytes: [u8; 32] = genesis_digest
+        .as_ref()
+        .try_into()
+        .expect("32-byte genesis digest");
 
     let scheme = MlDsa65SimplexScheme::signer(
         default_simplex_namespace(),
@@ -286,12 +345,10 @@ fn main() {
     .expect("local validator key must be in participant set");
 
     let state = Arc::new(Mutex::new(QtnConsensusState::new(
-        template,
+        template.clone(),
         scheme.clone(),
     )));
 
-    // The QMDB/MMR task owns the store; consensus, backfill and RPC reach its archive over this
-    // channel.
     let (archive_tx, archive_rx) = futures::channel::mpsc::unbounded();
     let rpc_handle = spawn_validator_rpc_server(
         rpc_bind,
@@ -305,16 +362,20 @@ fn main() {
     });
 
     println!(
-        "qtn-validator {} starting | account={} | p2p={} | rpc={} | peers={} | data_dir={}",
+        "qtn-validator {} starting | account={} | p2p={} | rpc={} | peers={} | threads={} | page_cache_mb={} | archive_mode={} | data_dir={}",
         env!("CARGO_PKG_VERSION"),
         acct,
         p2p_bind,
         rpc_handle.local_addr,
         participants.len(),
+        threads,
+        page_cache_mb,
+        archive_mode,
         data_dir.display(),
     );
 
     let data_dir_display = data_dir.display().to_string();
+    let storage_profile = StorageProfile::production(page_cache_mb, archive_mode);
     let rt_cfg = cw_tokio::Config::default().with_storage_directory(data_dir);
     let runner = cw_tokio::Runner::new(rt_cfg);
     runner.start(|context| async move {
@@ -340,26 +401,47 @@ fn main() {
         let _signing = p2p_net.register(CH_SIGNING, quota);
         let _mpc = p2p_net.register(CH_MPC_OFFLINE, quota);
 
-        let store = QtnQmdbMmrStore::open(context.child("store"), "qtn-validator")
-            .await
-            .expect("open QMDB/MMR store");
-        match store.load_latest_checkpoint().await {
-            Ok(Some((meta, snap))) => {
-                // Later Simplex blocks build on the finalized block the checkpoint was taken at, so
-                // that block's digest (not genesis) anchors the restored snapshot.
+        let mut store = QtnStorageEngine::open(
+            context.child("store"),
+            "qtn-validator",
+            rayon.clone(),
+            storage_profile,
+        )
+        .await
+        .unwrap_or_else(|e| {
+            eprintln!("error: failed to open QtnStorageEngine in {data_dir_display}: {e}");
+            std::process::exit(1);
+        });
+
+        let mut restored_chain = template
+            .instantiate_chain(&template.genesis_snapshot)
+            .expect("instantiate base chain for cold-boot recovery");
+        match store.restore_chain_state(&mut restored_chain).await {
+            Ok(Some(anchor)) if anchor.height > 0 => {
+                let snap = restored_chain.export_ledger_snapshot();
                 println!(
-                    "qtn-validator recovered QMDB checkpoint at height #{}",
-                    snap.height
+                    "qtn-validator recovered QtnStorageEngine state at height #{} | state_root={}",
+                    anchor.height,
+                    hex::encode(*anchor.state_root),
                 );
                 state
                     .lock()
                     .unwrap()
-                    .restore_checkpoint(Sha256Digest::from(*meta.simplex_digest), snap);
+                    .restore_checkpoint(Sha256Digest::from(*anchor.simplex_digest), snap);
             }
-            Ok(None) => {}
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                store
+                    .seed_genesis_if_empty(&genesis_chain, genesis_digest_bytes)
+                    .await
+                    .unwrap_or_else(|e| {
+                        eprintln!("error: failed to seed genesis state into QtnStorageEngine: {e}");
+                        std::process::exit(1);
+                    });
+            }
             Err(e) => {
                 eprintln!(
-                    "error: failed to load QMDB checkpoint from {data_dir_display} (corrupt or incompatible schema; back up and clear data dir before restarting): {e}"
+                    "error: failed to restore QtnStorageEngine from {data_dir_display} (corrupt or incompatible V8 schema; back up and clear data dir before restarting): {e}"
                 );
                 std::process::exit(1);
             }
@@ -378,10 +460,13 @@ fn main() {
         timing.epoch = epoch;
 
         let p2p_handle = p2p_net.start();
-        let engine_handle = start_simplex_engine(
+        let simplex_page_cache = CacheRef::new(NZU16!(16_384), NZUsize!(256));
+        let engine_handle = start_simplex_engine_with_strategy(
             context.child("simplex"),
             format!("qtn-simplex-epoch-{epoch}"),
             scheme,
+            rayon,
+            simplex_page_cache,
             oracle,
             automaton,
             genesis_digest,
@@ -391,7 +476,8 @@ fn main() {
             resolver,
         );
 
-        let _ = futures::future::join(p2p_handle, engine_handle).await;
-        drop(rpc_handle);
+        let _ = futures::join!(p2p_handle, engine_handle);
     });
+
+    rpc_handle.shutdown();
 }

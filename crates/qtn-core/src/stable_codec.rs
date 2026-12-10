@@ -665,9 +665,9 @@ pub struct FinalizedBlockSummaryRepr {
     #[cbor(key = 4)]
     pub prev_block_hash: Bytes32,
     #[cbor(key = 5)]
-    pub smt_ct_root: Bytes32,
+    pub state_root: Bytes32,
     #[cbor(key = 6)]
-    pub accounts_root: Bytes32,
+    pub block_mmb_root: Bytes32,
     #[cbor(key = 7)]
     pub block_state_root: Bytes32,
     #[cbor(key = 8)]
@@ -737,7 +737,7 @@ pub struct FinalizedBlockSummaryRepr {
     pub emission_slots: u64,
     #[cbor(key = 31)]
     #[serde(default, skip_serializing_if = "is_empty_bytes")]
-    pub aux_root: ByteBuf,
+    pub ct_mmb_root: ByteBuf,
     #[cbor(key = 32)]
     #[serde(default, skip_serializing_if = "is_empty_bytes")]
     pub system_ops_root: ByteBuf,
@@ -758,8 +758,11 @@ impl StableCodec for FinalizedBlockSummary {
                 &self.prev_block_hash_hex,
                 "prev_block_hash_hex",
             )?,
-            smt_ct_root: decode_hex_array::<32>(&self.smt_ct_root_hex, "smt_ct_root_hex")?,
-            accounts_root: decode_hex_array::<32>(&self.accounts_root_hex, "accounts_root_hex")?,
+            state_root: decode_hex_array::<32>(&self.state_root_hex, "state_root_hex")?,
+            block_mmb_root: decode_hex_array::<32>(
+                &self.block_mmb_root_hex,
+                "block_mmb_root_hex",
+            )?,
             block_state_root: decode_hex_array::<32>(
                 &self.block_state_root_hex,
                 "block_state_root_hex",
@@ -790,8 +793,9 @@ impl StableCodec for FinalizedBlockSummary {
             timestamp_unix_ms: self.timestamp_unix_ms,
             gas_refunded: self.gas_refunded,
             emission_slots: self.emission_slots,
-            aux_root: ByteBuf::from(
-                hex::decode(&self.aux_root_hex).map_err(|_| "invalid aux_root_hex".to_string())?,
+            ct_mmb_root: ByteBuf::from(
+                hex::decode(&self.ct_mmb_root_hex)
+                    .map_err(|_| "invalid ct_mmb_root_hex".to_string())?,
             ),
             system_ops_root: ByteBuf::from(
                 hex::decode(&self.system_ops_root_hex)
@@ -807,8 +811,8 @@ impl StableCodec for FinalizedBlockSummary {
             height: repr.height,
             header_hash_hex: hex::encode(*repr.header_hash),
             prev_block_hash_hex: hex::encode(*repr.prev_block_hash),
-            smt_ct_root_hex: hex::encode(*repr.smt_ct_root),
-            accounts_root_hex: hex::encode(*repr.accounts_root),
+            state_root_hex: hex::encode(*repr.state_root),
+            block_mmb_root_hex: hex::encode(*repr.block_mmb_root),
             block_state_root_hex: hex::encode(*repr.block_state_root),
             tx_count: u64_to_usize(repr.tx_count, "tx_count")?,
             gas_minted: repr.gas_minted,
@@ -833,7 +837,7 @@ impl StableCodec for FinalizedBlockSummary {
             timestamp_unix_ms: repr.timestamp_unix_ms,
             gas_refunded: repr.gas_refunded,
             emission_slots: repr.emission_slots,
-            aux_root_hex: hex::encode(&repr.aux_root),
+            ct_mmb_root_hex: hex::encode(&repr.ct_mmb_root),
             system_ops_root_hex: hex::encode(&repr.system_ops_root),
             system_op_kinds: repr.system_op_kinds,
         })

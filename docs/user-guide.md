@@ -352,7 +352,7 @@ Every ciphertext carries a tight Plonky3 `VetKdCiphertextAir` zero-knowledge STA
 
 ### 5.4 Light-Client Account Proofs
 
-`GET /chain/account/{id}/proof` returns the account's canonical CBOR, its inclusion proof in the V7 account Merkle tree, the latest block header fields, the `BlockFinality` signature and the consensus public key. `qtn-cli` checks, in order: account hash → Merkle path → recomputed `QTN-BLOCK-STATE-ROOT-V7` → `43-of-64` signature.
+`GET /chain/account/{id}/proof` returns the account's canonical CBOR, its `V8StateProof` inclusion proof under `QTN-STATE-V8|ACCT|`, the latest `V8` block header fields (`stateRootHex`, `blockMmbRootHex`, `ctMmbRootHex`), the `BlockFinality` signature and the consensus public key. `qtn-cli` checks, in order: account leaf encoding → `V8` Merkle path to `state_root` → recomputed `QTN-BLOCK-STATE-ROOT-V8` → `43-of-64` signature.
 
 ```bash
 # First use: obtain the consensus public-key digest from a trusted channel (genesis file / operator announcement) and pin it

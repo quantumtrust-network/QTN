@@ -9,7 +9,6 @@ pub mod dkg;
 pub mod fast_plane;
 pub mod identity;
 pub mod light_client;
-pub mod merkle;
 pub mod mtc_cqrp;
 pub mod p2p_node;
 pub mod pki_chain;
@@ -21,6 +20,7 @@ pub mod signer;
 pub mod smt_ct;
 pub mod stable_codec;
 pub mod stash;
+pub mod state_delta;
 pub mod storage;
 pub mod system_ops;
 pub mod time_util;
@@ -4804,10 +4804,9 @@ mod tests {
 
     #[test]
     fn test_wall_clock_slots_staking_rewards_claims_and_merkle_account_proofs() {
-        use crate::chain_kernel::{compute_accounts_root, ChainLedgerSnapshot};
+        use crate::chain_kernel::{acct_state_key, verify_standalone_v8_state_proof, ChainLedgerSnapshot};
         use crate::clock::{unix_now_ms, ChainClock, MAX_RUN_AHEAD_SLOTS, SLOT_MS};
         use crate::light_client::verify_account_proof_json;
-        use crate::merkle::{account_leaf_hash, verify_merkle_proof};
         use crate::stable_codec::{from_compact_slice, to_canonical_compact_vec};
         let mut rng = ChaCha20Rng::seed_from_u64(20_261_208);
         let (mut chain, _) = boot_test_sovereign_chain();
@@ -4888,24 +4887,27 @@ mod tests {
         assert_eq!(chain.height, height_before);
         chain.clock = saved_clock;
 
-        // 4. Merkle account proofs verify against the finalized accounts_root / state root.
+        // 4. Clean-Slate V8 unified state proofs (inclusion & adjacent-key exclusion) verify
+        //    against the finalized state_root / block_state_root.
         let last = chain.finalized_chain.last().unwrap().clone();
         assert_eq!(last.block_state_root, last.recompute_state_root());
-        assert_eq!(last.accounts_root, compute_accounts_root(&chain.accounts));
-        assert_eq!(last.aux_root, chain.aux_root());
+        assert_eq!(last.state_root, chain.v8_state_root());
         for id in [val, sig, idle, AccountId::VALIDATOR_POOL, AccountId::SIGNER_POOL] {
             let (state_hash, proof) = chain.account_proof(&id).unwrap();
             assert_eq!(state_hash, chain.accounts[&id].canonical_hash());
-            let leaf = account_leaf_hash(&id, &state_hash);
-            assert!(verify_merkle_proof(&leaf, &proof, &last.accounts_root));
-            let mut forged_state = state_hash;
-            forged_state[0] ^= 1;
-            assert!(!verify_merkle_proof(&account_leaf_hash(&id, &forged_state), &proof, &last.accounts_root));
+            let key = acct_state_key(&id);
+            let proven = verify_standalone_v8_state_proof(&proof, &key, &last.state_root)
+                .unwrap()
+                .expect("inclusion proof for active account");
+            assert_eq!(proven, crate::state_delta::encode_acct_value(&chain.accounts[&id]).unwrap());
             let stranger = AccountId::from_bytes([0x5A; 16]);
-            assert!(!verify_merkle_proof(&account_leaf_hash(&stranger, &state_hash), &proof, &last.accounts_root));
+            assert!(verify_standalone_v8_state_proof(&proof, &acct_state_key(&stranger), &last.state_root).is_err());
         }
-        assert!(chain.account_proof(&AccountId::from_bytes([0x5A; 16])).is_none());
-        // The gateway's proof bundle verifies end to end (leaf -> Merkle path -> V7 state root ->
+        let stranger = AccountId::from_bytes([0x5A; 16]);
+        assert!(chain.account_proof(&stranger).is_none());
+        let excl_proof = chain.v8_state_proof(&acct_state_key(&stranger)).unwrap();
+        assert!(verify_standalone_v8_state_proof(&excl_proof, &acct_state_key(&stranger), &last.state_root).unwrap().is_none());
+        // The gateway's proof bundle verifies end to end (V8 state key -> Merkle path -> V8 state_root ->
         // BlockFinality signature), with and without a pinned consensus key.
         let pk_digest = chain.fast_consensus.pk.digest();
         let bundle = crate::acme_server::account_proof_json(&chain, &val).unwrap();
@@ -4945,13 +4947,13 @@ mod tests {
         assert_eq!(chain2.clock, chain.clock);
         assert_eq!(chain2.last_block_timestamp_ms, chain.last_block_timestamp_ms);
         assert_eq!(chain2.staking_rewards, chain.staking_rewards);
-        assert_eq!(chain2.aux_root(), chain.aux_root());
-        assert_eq!(compute_accounts_root(&chain2.accounts), last.accounts_root);
+        assert_eq!(chain2.v8_state_root(), chain.v8_state_root());
+        assert_eq!(chain2.v8_state_root(), last.state_root);
     }
 
     #[test]
     fn test_block_replay_reproduces_every_state_root_and_rejects_tampering() {
-        use crate::chain_kernel::{compute_accounts_root, ChainLedgerSnapshot, GatewayOperation};
+        use crate::chain_kernel::{ChainLedgerSnapshot, GatewayOperation};
         use crate::stable_codec::{from_compact_slice, to_canonical_compact_vec};
         use crate::system_ops::SystemOp;
         use crate::x509::{derive_serial_16, generate_random_serial_16};
@@ -4998,7 +5000,7 @@ mod tests {
             derivation_nonce: 0,
             pq_lock: true,
         };
-        let accounts_before = compute_accounts_root(&chain.accounts);
+        let state_before = chain.v8_state_root();
         let err = chain
             .settle_gateway_operation(
                 proposer,
@@ -5014,7 +5016,7 @@ mod tests {
             )
             .unwrap_err();
         assert!(!err.is_empty());
-        assert_eq!(compute_accounts_root(&chain.accounts), accounts_before, "rolled back");
+        assert_eq!(chain.v8_state_root(), state_before, "rolled back");
         assert_eq!(chain.pending_system_ops.len(), 1, "only the earlier faucet op is pending");
         let (b1, _) = chain
             .settle_gateway_operation(
@@ -5191,8 +5193,7 @@ mod tests {
         assert_eq!(replica.height, chain.height);
         assert_eq!(replica.last_block_header_hash, chain.last_block_header_hash);
         assert_eq!(replica.smt_ct.root(), chain.smt_ct.root());
-        assert_eq!(compute_accounts_root(&replica.accounts), compute_accounts_root(&chain.accounts));
-        assert_eq!(replica.aux_root(), chain.aux_root());
+        assert_eq!(replica.v8_state_root(), chain.v8_state_root());
         assert_eq!(replica.total_liquid_and_locked_supply_uqtn, chain.total_liquid_and_locked_supply_uqtn);
         assert!(replica.pending_system_ops.is_empty() && replica.pending_syscalls.is_empty());
 
@@ -5251,8 +5252,8 @@ mod tests {
     fn test_parsers_survive_random_and_mutated_inputs() {
         use crate::csr::{parse_and_verify_mldsa65_csr, parse_x509_cert_serial_and_pk, verify_and_extract_x509_cert_serial_and_pk};
         use crate::identity::classify_identity_uri;
-        use crate::merkle::{verify_merkle_proof, MerkleProof};
         use crate::p2p_node::{build_dns_query, parse_caa_rdata, parse_dns_response};
+        use crate::state_delta::{verify_standalone_v8_state_proof, V8LeafMerklePath, V8MerkleStep, V8StateProof};
         use crate::stable_codec::{from_compact_slice, to_canonical_compact_vec};
         use crate::system_ops::SystemOp;
         use crate::time_util::parse_x509_time;
@@ -5295,7 +5296,7 @@ mod tests {
             }
             let _ = cbor2::from_slice::<SystemOp>(&mutate(&mut rng, &op_cbor));
             let _ = cbor2::from_slice::<Option<crate::fast_plane::ConsensusBlockSignature>>(&mutate(&mut rng, &sig_cbor));
-            let _ = cbor2::from_slice::<MerkleProof>(&mutate(&mut rng, &[0xA3, 0x01, 0x00, 0x02, 0x01, 0x03, 0x80]));
+            let _ = cbor2::from_slice::<V8StateProof>(&mutate(&mut rng, &[0xA3, 0x01, 0x00, 0x02, 0x01, 0x03, 0x80]));
         }
         for _ in 0..60 {
             let _ = from_compact_slice::<crate::chain_kernel::ChainLedgerSnapshot>(&mutate(&mut rng, &snap_cbor));
@@ -5330,12 +5331,19 @@ mod tests {
             let _ = classify_identity_uri(&text);
             let _ = text.parse::<AccountId>();
             let _ = parse_x509_time(&String::from_utf8_lossy(&mutate(&mut rng, b"270101000000Z")));
-            let proof = MerkleProof {
+            let proof = V8StateProof::Inclusion(V8LeafMerklePath {
+                key: serde_bytes::ByteArray::new([1; 32]),
+                value: serde_bytes::ByteBuf::from(vec![3; 8]),
                 leaf_index: rng.random(),
                 leaf_count: rng.random(),
-                siblings: (0..rng.random_range(0..70usize)).map(|_| serde_bytes::ByteArray::new([7; 32])).collect(),
-            };
-            assert!(!verify_merkle_proof(&[1; 32], &proof, &[2; 32]));
+                steps: (0..rng.random_range(0..70usize))
+                    .map(|i| V8MerkleStep {
+                        sibling: serde_bytes::ByteArray::new([7; 32]),
+                        sibling_is_left: i % 2 == 0,
+                    })
+                    .collect(),
+            });
+            assert!(verify_standalone_v8_state_proof(&proof, &[1; 32], &[2; 32]).is_err());
         }
     }
 
@@ -8910,5 +8918,86 @@ mod tests {
             follower.accounts[&l1_val_acct].locked_bond_uqtn,
             chain.accounts[&l1_val_acct].locked_bond_uqtn
         );
+    }
+
+    #[test]
+    fn test_rfc002_patricia_smt_and_v8_state_delta_roundtrip() {
+        use crate::smt_ct::{cert_smt_key, CertLifecycleStatus, CtCertRecord, SparseMerklePkiTree};
+        use serde_bytes::{ByteArray, ByteBuf};
+
+        // 1. Path-compressed Patricia SMT uses <= 2N - 1 nodes (instead of 256 * N) and verifies
+        //    both inclusion (Active / Revoked) and non-existence proofs bit-for-bit.
+        let mut tree = SparseMerklePkiTree::new();
+        assert_eq!(tree.allocated_node_count(), 0);
+        let ski = [0x42u8; 20];
+        let mut keys = Vec::new();
+        for i in 0..16u8 {
+            let serial = [i + 1; 16];
+            let key = cert_smt_key(&ski, &serial);
+            let rec = CtCertRecord {
+                serial_bytes: ByteBuf::from(serial.to_vec()),
+                subject_dn: format!("CN=node-{i}.qtn.test"),
+                spki_sha256: ByteArray::new([i; 32]),
+                logged_at_height: 1,
+                updated_at_height: 1,
+                expires_at_height: 10_000,
+                status: CertLifecycleStatus::Active,
+            };
+            tree.upsert_record(key, rec, 1);
+            keys.push(key);
+        }
+        assert!(tree.allocated_node_count() <= 2 * keys.len() - 1);
+        tree.revoke_certificate_at(&keys[3], 1, "261210000000Z", 2).unwrap();
+        for k in &keys {
+            let proof = tree.generate_proof(k);
+            assert!(proof.verify(tree.records.get(k), &tree.empty_hashes));
+        }
+        let missing_key = cert_smt_key(&ski, &[0xFF; 16]);
+        let non_exist = tree.generate_proof(&missing_key);
+        assert!(non_exist.verify(None, &tree.empty_hashes));
+
+        // 2. Full StateDelta + incremental StateDelta reconstruct identical chain state via
+        //    restore_from_state_entries (zero ChainLedgerSnapshot dependency).
+        let mut rng = ChaCha20Rng::seed_from_u64(20_261_209);
+        let (mut chain, _) = boot_test_sovereign_chain();
+        let proposer = AccountId::GATEWAY_PROPOSER;
+        let (alice, alice_sk) = open_test_staker(&mut chain, &mut rng, "alice-v8", 100 * MICRO_QTN);
+        chain
+            .apply_system_ops_atomic(vec![crate::system_ops::SystemOp::FaucetCredit {
+                account: alice,
+                opening: None,
+                add_bond_uqtn: 0,
+                add_liquid_uqtn: 500 * MICRO_QTN,
+                add_gas: 0,
+            }])
+            .unwrap();
+        let quote = chain.gas_rate.quote_burn_uqtn(50).unwrap();
+        let tx = sign_passkey_tx(
+            alice,
+            "alice-v8",
+            1,
+            SystemPrimitivePayload::BurnQtnForGas {
+                recipient: alice,
+                gas_amount: 50,
+                max_burn_uqtn: quote,
+            },
+            Some(&alice_sk),
+            None,
+        );
+        let prepared = chain
+            .prepare_simplex_block(proposer, chain.height + 1, 1_700_000_000_000, 1, [7u8; 32], Vec::new(), vec![tx])
+            .unwrap();
+        assert!(prepared.state_delta().accounts.contains_key(&alice));
+        let (blk, _delta) = chain.finalize_prepared_simplex_block(prepared, None).unwrap();
+
+        let anchor = chain.export_genesis_static_anchor();
+        let kv_map = chain.build_standalone_v8_kv_map().unwrap();
+        let (mut restored, _) = boot_test_sovereign_chain();
+        restored
+            .restore_from_state_entries(&anchor, blk.header_hash(), kv_map)
+            .unwrap();
+        assert_eq!(restored.height, chain.height);
+        assert_eq!(restored.v8_state_root(), chain.v8_state_root());
+        assert_eq!(restored.accounts[&alice], chain.accounts[&alice]);
     }
 }

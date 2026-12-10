@@ -352,7 +352,7 @@ curl -s http://127.0.0.1:18880/pki/root-crl.pem -o root-crl.pem
 
 ### 5.4 轻客户端账户证明
 
-`GET /chain/account/{id}/proof` 返回账户的规范 CBOR、其在 V7 账户 Merkle 树中的包含证明、最新区块头字段、`BlockFinality` 终局签名与共识公钥。`qtn-cli` 会依次校验：账户哈希 → Merkle 路径 → 重算 `QTN-BLOCK-STATE-ROOT-V7` → `43-of-64` 签名。
+`GET /chain/account/{id}/proof` 返回账户的规范 CBOR、其在 `QTN-STATE-V8|ACCT|` 下的 `V8StateProof` 包含证明、最新 `V8` 区块头字段（`stateRootHex`、`blockMmbRootHex`、`ctMmbRootHex`）、`BlockFinality` 终局签名与共识公钥。`qtn-cli` 会依次校验：账户叶子编码 → `V8` 状态树路径至 `state_root` → 重算 `QTN-BLOCK-STATE-ROOT-V8` → `43-of-64` 签名。
 
 ```bash
 # 首次使用：从可信渠道（创世文件 / 运营方公告）取得共识公钥摘要并钉住
