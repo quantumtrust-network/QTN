@@ -35,6 +35,15 @@
   --max-w: 1240px;
   --nav-h: 64px;
 
+  /* Motion tempo: 1 = original design speed, 0.5 = half speed. lattice.js and app.js read it
+   * too, so CSS micro-motion, JS micro-motion and the background all follow this one value.
+   * The 16-segment slot meter is excluded: it shows the real 2 s slot. */
+  --motion-tempo: 0.5;
+  --dur-tick: calc(90ms / var(--motion-tempo));
+  --dur-snap: calc(140ms / var(--motion-tempo));
+  --dur-settle: calc(220ms / var(--motion-tempo));
+  --ease-detent: cubic-bezier(0.2, 0.9, 0.1, 1);
+
   accent-color: var(--gold);
 }
 
@@ -90,6 +99,18 @@ button, input, summary {
 :focus-visible {
   outline: 2px solid var(--gold);
   outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  :focus-visible {
+    animation: qtn-reticle var(--dur-snap) steps(3, jump-end);
+  }
+}
+
+@keyframes qtn-reticle {
+  from {
+    outline-offset: 6px;
+  }
 }
 
 h1, h2, h3, h4 {
@@ -540,19 +561,44 @@ p, li {
   transform: scale(0.92);
 }
 
-.share-btn[aria-pressed="true"] {
+.share-btn::before {
+  content: "";
+  position: absolute;
+  inset: -1.5px;
+  border-radius: var(--radius);
   background: var(--bone);
+  scale: 0;
+  pointer-events: none;
+}
+
+.share-btn[aria-pressed="true"] {
   border-color: var(--bone);
 }
 
-.share-btn[data-tail="true"][aria-pressed="true"] {
+.share-btn[aria-pressed="true"]::before {
+  scale: 1;
+}
+
+.share-btn[data-tail="true"]::before {
   background: var(--gold);
+}
+
+.share-btn[data-tail="true"][aria-pressed="true"] {
   border-color: var(--gold);
 }
 
-.lattice-grid[data-valid="false"] .share-btn[aria-pressed="true"] {
+.lattice-grid[data-valid="false"] .share-btn::before {
   background: var(--coral);
+}
+
+.lattice-grid[data-valid="false"] .share-btn[aria-pressed="true"] {
   border-color: var(--coral);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .share-btn::before {
+    transition: scale calc(160ms / var(--motion-tempo)) steps(4, jump-end), background-color var(--dur-snap) steps(2, jump-end);
+  }
 }
 
 .lattice-bridge {
@@ -669,13 +715,17 @@ p, li {
   background: var(--coral);
 }
 
+@keyframes led-blink {
+  0%, 55% { opacity: 1; }
+  56%, 100% { opacity: 0.35; }
+}
+
 @media (prefers-reduced-motion: no-preference) {
-  @keyframes led-pulse {
-    0%, 100% { opacity: 1; transform: scale(1); }
-    50% { opacity: 0.45; transform: scale(0.86); }
+  html[data-motion="on"] .status-led {
+    animation: led-blink calc(2s / var(--motion-tempo)) steps(1, jump-end) infinite;
   }
-  .status-led {
-    animation: led-pulse 2s ease-in-out infinite;
+  html[data-motion="on"] .quorum-live-banner[data-valid="false"] .status-led {
+    animation-duration: calc(1s / var(--motion-tempo));
   }
 }
 
@@ -1550,12 +1600,14 @@ p, li {
 }
 
 .ratchet-shake {
-  animation: ratchet-reject 260ms cubic-bezier(0.36, 0.07, 0.19, 0.97) both;
+  animation: ratchet-reject var(--dur-settle) steps(4, jump-none) both;
+  border-color: var(--coral);
+  border-style: dashed;
 }
 
 @keyframes ratchet-reject {
-  20%, 80% { transform: translateX(-3px); }
-  40%, 60% { transform: translateX(3px); }
+  0%, 50%, 100% { translate: 0 0; }
+  25%, 75% { translate: -2px 0; }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -1585,7 +1637,6 @@ p, li {
 
 .revoke-step[data-done="true"] {
   border-color: var(--gold);
-  background: var(--gold-tint);
   color: var(--bone);
 }
 
@@ -2479,22 +2530,753 @@ input[type="range"] {
   color: var(--gold);
 }
 
-/* Scroll-driven entry reveal (compositor-only transform keeps full contrast during entry) */
+/* Scroll-driven entry reveal: section heads raster in as 4 discrete slices (no float, no blur) */
 @media (prefers-reduced-motion: no-preference) {
   @supports ((animation-timeline: view()) and (animation-range: entry)) {
-    @keyframes qtn-band-enter {
+    @keyframes qtn-raster {
       from {
-        transform: translateY(14px);
+        clip-path: inset(0 0 100% 0);
       }
       to {
-        transform: translateY(0);
+        clip-path: inset(0 0 0 0);
       }
     }
 
-    .reveal-band {
-      animation: qtn-band-enter auto linear both;
+    .section-head {
+      animation: qtn-raster linear both;
       animation-timeline: view(block);
-      animation-range: entry 0px entry 160px;
+      animation-range: entry 0% entry 80%;
+      animation-timing-function: steps(4, jump-end);
     }
+  }
+}
+
+/* ==========================================================================
+ * Living Lattice background (lattice.js + lattice-worker.js)
+ * The CSS grid on <body> stays as the no-JS / failure fallback; once the canvas has drawn its
+ * first frame the body turns transparent so the fixed canvas (z-index -1) shows through.
+ * ========================================================================== */
+.lattice-canvas {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  height: 100lvh;
+  z-index: -1;
+  pointer-events: none;
+  opacity: 0;
+}
+
+html.lattice-ready .lattice-canvas {
+  opacity: 1;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  html.lattice-ready .lattice-canvas {
+    transition: opacity calc(320ms / var(--motion-tempo)) steps(4, jump-end);
+  }
+}
+
+html.lattice-ready body {
+  background: transparent;
+}
+
+html.lattice-ready .band-alt {
+  background-color: rgb(14 17 23 / 0.5);
+}
+
+/* Background motion pause / play (WCAG 2.2.2). Label swaps, so no aria-pressed. */
+.motion-toggle {
+  position: relative;
+  display: inline-grid;
+  place-items: center;
+  inline-size: 32px;
+  block-size: 32px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--basalt-deep);
+  color: var(--slate);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: border-color var(--dur-snap) ease, color var(--dur-snap) ease;
+}
+
+.motion-toggle:hover {
+  border-color: var(--gold);
+  color: var(--bone);
+}
+
+.motion-icon {
+  display: block;
+  inline-size: 10px;
+  block-size: 10px;
+  background: currentColor;
+  clip-path: polygon(0 0, 35% 0, 35% 100%, 0 100%, 0 0, 65% 0, 100% 0, 100% 100%, 65% 100%, 65% 0);
+}
+
+html[data-motion="off"] .motion-icon {
+  clip-path: polygon(10% 0, 100% 50%, 10% 100%);
+}
+
+html[data-motion="on"] .motion-label-play,
+html[data-motion="off"] .motion-label-pause {
+  display: none;
+}
+
+/* Header: 16-share reading progress (scroll-driven, quantised) */
+@media (prefers-reduced-motion: no-preference) {
+  @supports (animation-timeline: scroll()) {
+    @keyframes qtn-progress {
+      from {
+        clip-path: inset(0 100% 0 0);
+      }
+      to {
+        clip-path: inset(0 0 0 0);
+      }
+    }
+
+    .site-header::after {
+      content: "";
+      position: absolute;
+      inset-inline: 0;
+      inset-block-end: -1px;
+      block-size: 1px;
+      background: var(--gold);
+      mask: repeating-linear-gradient(to right, #000 0 calc(6.25% - 2px), transparent calc(6.25% - 2px) 6.25%);
+      pointer-events: none;
+      animation: qtn-progress linear both;
+      animation-timeline: scroll(root block);
+      animation-timing-function: steps(16, jump-end);
+    }
+  }
+}
+
+/* Header: scrollspy gold pin (scroll-target-group + :target-current, IO fallback in app.js).
+ * The group spans the whole bar so the brand link (#top) and Quick Start CTA are markers too:
+ * in the hero or the quickstart band no section link is current and the pin hides. */
+.nav-inner {
+  scroll-target-group: auto;
+}
+
+.nav-links a:is(:target-current, .target-current) {
+  color: var(--bone);
+  anchor-name: --qtn-nav-current;
+}
+
+@supports (position-anchor: --qtn-a) {
+  .nav-links::before {
+    content: "";
+    position: absolute;
+    position-anchor: --qtn-nav-current;
+    position-visibility: anchors-valid;
+    inset-inline-start: anchor(self-start);
+    inset-inline-end: anchor(self-end);
+    inset-block-start: calc(anchor(self-end) + 6px);
+    block-size: 2px;
+    background: var(--gold);
+    pointer-events: none;
+
+    @media (forced-colors: active) {
+      background: CanvasText;
+    }
+
+    @media (prefers-reduced-motion: no-preference) {
+      transition:
+        inset-inline-start var(--dur-settle) steps(5, jump-end),
+        inset-inline-end var(--dur-settle) steps(5, jump-end);
+    }
+  }
+
+  .nav-links:not(:has(a:is(:target-current, .target-current)))::before {
+    opacity: 0;
+  }
+}
+
+@supports not (position-anchor: --qtn-a) {
+  .nav-links a:is(:target-current, .target-current) {
+    text-decoration: underline 2px var(--gold);
+    text-underline-offset: 8px;
+  }
+}
+
+/* Header: language switch thumb slides between EN / 中文 */
+.lang-toggle {
+  position: relative;
+}
+
+.lang-toggle button {
+  position: relative;
+  z-index: 1;
+}
+
+.lang-toggle button[aria-pressed="true"] {
+  anchor-name: --qtn-lang-on;
+}
+
+@supports (position-anchor: --qtn-a) {
+  .lang-toggle button[aria-pressed="true"] {
+    background: transparent;
+  }
+
+  .lang-toggle::before {
+    content: "";
+    position: absolute;
+    position-anchor: --qtn-lang-on;
+    inset: anchor(top) anchor(right) anchor(bottom) anchor(left);
+    background: var(--titanium-raised);
+    pointer-events: none;
+
+    @media (prefers-reduced-motion: no-preference) {
+      transition: inset var(--dur-snap) steps(4, jump-end);
+    }
+  }
+}
+
+/* Hero plate: 16-segment slot meter on the same 2 s wall clock as the background */
+.slot-meter {
+  position: relative;
+  display: block;
+  block-size: 4px;
+  margin-top: 5px;
+  mask: repeating-linear-gradient(to right, #000 0 calc(6.25% - 2px), transparent calc(6.25% - 2px) 6.25%);
+}
+
+.slot-meter::before,
+.slot-meter::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+}
+
+.slot-meter::before {
+  background: var(--border-strong);
+}
+
+.slot-meter::after {
+  background: var(--gold);
+  clip-path: inset(0 31.25% 0 0);
+}
+
+@keyframes qtn-slot {
+  from {
+    clip-path: inset(0 100% 0 0);
+  }
+  to {
+    clip-path: inset(0 0 0 0);
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  html[data-motion="on"] .slot-meter::after {
+    animation: qtn-slot 2s steps(16, jump-start) infinite;
+    animation-delay: var(--slot-delay, 0ms);
+  }
+}
+
+#quorum-plate[data-valid="false"] .slot-meter::after {
+  animation-play-state: paused;
+  background: var(--coral);
+}
+
+/* ==========================================================================
+ * Component micro-motion (snap · quantize · strobe · count · trace)
+ * Spatial motion only under prefers-reduced-motion: no-preference; loops also need data-motion="on".
+ * ========================================================================== */
+
+/* Why: a 1px gold trace runs the top edge once on hover; the FIX bar draws in on entry */
+@media (hover: hover) and (prefers-reduced-motion: no-preference) {
+  .problem-card {
+    position: relative;
+    overflow: clip;
+  }
+
+  .problem-card::after {
+    content: "";
+    position: absolute;
+    inset-block-start: 0;
+    inset-inline-start: 0;
+    inline-size: 22%;
+    block-size: 1px;
+    background: var(--gold);
+    translate: -100% 0;
+    pointer-events: none;
+  }
+
+  .problem-card:hover::after {
+    animation: qtn-trace calc(520ms / var(--motion-tempo)) steps(10, jump-end) both;
+  }
+
+  @keyframes qtn-trace {
+    to {
+      translate: 460% 0;
+    }
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  @supports (animation-timeline: view()) {
+    .solution-strip {
+      position: relative;
+      border-left-color: var(--border);
+    }
+
+    .solution-strip::before {
+      content: "";
+      position: absolute;
+      inset-block: -1px;
+      inset-inline-start: -2px;
+      inline-size: 2px;
+      background: var(--gold);
+      transform-origin: top;
+      animation: qtn-strip linear both;
+      animation-timeline: view(block);
+      animation-range: entry 20% entry 100%;
+      animation-timing-function: steps(4, jump-end);
+    }
+
+    @keyframes qtn-strip {
+      from {
+        scale: 1 0;
+      }
+    }
+  }
+}
+
+/* Handshake race: the ACK travelling back during the IW10 stall */
+.ack-pkt {
+  position: absolute;
+  inset-block-start: 50%;
+  inset-inline-start: 50%;
+  inline-size: 8px;
+  block-size: 8px;
+  margin-block-start: -4px;
+  border: 1px solid var(--coral-soft);
+  background: var(--basalt);
+  pointer-events: none;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .ack-pkt {
+    animation: qtn-ack 460ms steps(10, jump-end) forwards;
+  }
+}
+
+@keyframes qtn-ack {
+  to {
+    inset-inline-start: 0%;
+  }
+}
+
+/* Scenarios: selection bar fills along the top edge in the track colour */
+.scenario-card {
+  position: relative;
+}
+
+.scenario-card::before {
+  content: "";
+  position: absolute;
+  inset-inline: -1px;
+  inset-block-start: -2px;
+  block-size: 2px;
+  background: var(--gold);
+  transform-origin: left center;
+  scale: 0 1;
+  pointer-events: none;
+}
+
+.scenario-card[data-track="a"]::before {
+  background: var(--bone);
+}
+
+.scenario-card[aria-pressed="true"]::before {
+  scale: 1 1;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .scenario-card::before {
+    transition: scale var(--dur-settle) steps(6, jump-end);
+  }
+
+  .scenario-cta {
+    transition: translate var(--dur-snap) steps(2, jump-end), color var(--dur-snap) ease;
+  }
+
+  .scenario-card:hover .scenario-cta {
+    translate: 2px 0;
+  }
+}
+
+/* Tabs: one indicator per tablist slides to the selected tab (anchor positioning) */
+#track-tabs .tab-btn[aria-selected="true"] {
+  anchor-name: --qtn-tab-track;
+}
+
+.console-deck .tab-btn[aria-selected="true"] {
+  anchor-name: --qtn-tab-qs;
+}
+
+@supports (position-anchor: --qtn-a) {
+  .tablist {
+    position: relative;
+  }
+
+  .tab-btn[aria-selected="true"]::after {
+    content: none;
+  }
+
+  .tablist::before {
+    content: "";
+    position: absolute;
+    inset-inline-start: anchor(self-start);
+    inset-inline-end: anchor(self-end);
+    inset-block-start: calc(anchor(self-end) - 2px);
+    block-size: 2px;
+    background: var(--gold);
+    pointer-events: none;
+
+    @media (forced-colors: active) {
+      background: CanvasText;
+    }
+
+    @media (prefers-reduced-motion: no-preference) {
+      transition:
+        inset-inline-start var(--dur-settle) steps(5, jump-end),
+        inset-inline-end var(--dur-settle) steps(5, jump-end);
+    }
+  }
+
+  #track-tabs .tablist::before {
+    position-anchor: --qtn-tab-track;
+  }
+
+  .console-deck .tablist::before {
+    position-anchor: --qtn-tab-qs;
+  }
+}
+
+/* Tab panels: 2-bit fade when a panel is shown (opacity only, kept under reduced motion) */
+.tabpanels-stack > [role="tabpanel"]:not([hidden]) {
+  animation: qtn-panel-in calc(180ms / var(--motion-tempo)) steps(3, jump-end) both;
+}
+
+@keyframes qtn-panel-in {
+  from {
+    opacity: 0;
+  }
+}
+
+/* HSM plates: a 1px scan line images the hardware as it enters */
+@media (prefers-reduced-motion: no-preference) {
+  @supports (animation-timeline: view()) {
+    .plate-frame,
+    .ledger-media {
+      position: relative;
+      overflow: hidden;
+    }
+
+    .plate-frame::after,
+    .ledger-media::after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      background: rgb(11 13 16 / 0.62);
+      border-top: 1px solid rgb(240 239 234 / 0.55);
+      pointer-events: none;
+      animation: qtn-plate-scan linear both;
+      animation-timeline: view(block);
+      animation-range: entry 10% cover 45%;
+      animation-timing-function: steps(10, jump-end);
+    }
+
+    @keyframes qtn-plate-scan {
+      to {
+        translate: 0 100%;
+      }
+    }
+  }
+}
+
+/* Revocation drill: each step fills left-to-right, then a check stamps in */
+.revoke-step {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  padding-inline-end: 24px;
+}
+
+.revoke-step::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  background: var(--gold-tint);
+  transform-origin: left center;
+  scale: 0 1;
+}
+
+.revoke-step[data-done="true"]::before {
+  scale: 1 1;
+}
+
+.revoke-step[data-done="true"]::after {
+  content: "\2713";
+  position: absolute;
+  inset-inline-end: 8px;
+  inset-block-start: 50%;
+  translate: 0 -50%;
+  color: var(--gold);
+  font-weight: 700;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .revoke-step::before {
+    transition: scale calc(180ms / var(--motion-tempo)) steps(4, jump-end);
+  }
+
+  .revoke-step[data-done="true"]::after {
+    animation: qtn-stamp calc(160ms / var(--motion-tempo)) steps(2, jump-end) calc(120ms / var(--motion-tempo)) both;
+  }
+}
+
+@keyframes qtn-stamp {
+  from {
+    scale: 1.8;
+    opacity: 0;
+  }
+}
+
+/* Audit drawer: SMT proof-size bars rise from the baseline when opened */
+.smt-bar {
+  transform-box: fill-box;
+  transform-origin: 50% 100%;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .audit-drawer[open] .smt-bar {
+    animation: qtn-smt calc(300ms / var(--motion-tempo)) steps(6, jump-end) both;
+    animation-delay: calc((var(--i, 0) * 70ms + 120ms) / var(--motion-tempo));
+  }
+}
+
+@keyframes qtn-smt {
+  from {
+    scale: 1 0;
+  }
+}
+
+/* Economics: five pools cascade in 35 -> 40 -> 15 -> 7 -> 3; legend and segment cross-highlight */
+@media (prefers-reduced-motion: no-preference) {
+  @supports (animation-timeline: view()) {
+    .pool-bar {
+      view-timeline: --qtn-pools block;
+    }
+
+    .pool-seg {
+      transform-origin: left center;
+      animation: qtn-pool linear both;
+      animation-timeline: --qtn-pools;
+      animation-range: cover calc(8% + var(--i, 0) * 4%) cover calc(16% + var(--i, 0) * 4%);
+      animation-timing-function: steps(4, jump-end);
+    }
+
+    @keyframes qtn-pool {
+      from {
+        scale: 0 1;
+      }
+    }
+  }
+}
+
+[data-pool] {
+  transition: opacity var(--dur-snap) steps(2, jump-end);
+}
+
+.erot-readout:has([data-pool="val"]:hover) [data-pool]:not([data-pool="val"]),
+.erot-readout:has([data-pool="sig"]:hover) [data-pool]:not([data-pool="sig"]),
+.erot-readout:has([data-pool="arc"]:hover) [data-pool]:not([data-pool="arc"]),
+.erot-readout:has([data-pool="tre"]:hover) [data-pool]:not([data-pool="tre"]),
+.erot-readout:has([data-pool="ins"]:hover) [data-pool]:not([data-pool="ins"]) {
+  opacity: 0.38;
+}
+
+/* KPI readouts: digits that changed flash like a terminal ticker (colour only) */
+.kpi-tick {
+  animation: qtn-kpi-tick calc(300ms / var(--motion-tempo)) steps(2, jump-none) both;
+}
+
+@keyframes qtn-kpi-tick {
+  from {
+    background-color: var(--gold-tint);
+    color: var(--gold-hover);
+  }
+}
+
+/* Quickstart: block cursor at the end of each console (outside <code>, never copied) */
+.console-panel pre::after {
+  content: "";
+  display: inline-block;
+  inline-size: 0.55em;
+  block-size: 1.05em;
+  margin-inline-start: 0.2em;
+  vertical-align: -0.18em;
+  background: var(--gold);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  html[data-motion="on"] .console-panel pre::after {
+    animation: qtn-cursor calc(1.1s / var(--motion-tempo)) steps(1, jump-end) infinite;
+  }
+}
+
+@keyframes qtn-cursor {
+  50% {
+    opacity: 0;
+  }
+}
+
+/* Copy buttons: the confirmation label flips in */
+@media (prefers-reduced-motion: no-preference) {
+  .copy-button[data-copied] .copy-label,
+  .copy-button[data-failed] .copy-label {
+    display: inline-block;
+    animation: qtn-flip calc(180ms / var(--motion-tempo)) steps(3, jump-end) both;
+  }
+}
+
+@keyframes qtn-flip {
+  from {
+    translate: 0 45%;
+    opacity: 0;
+  }
+}
+
+/* Roadmap: shipped items stamp a gold share as they enter; gates stay hollow and static */
+.honesty-item strong::before {
+  content: "";
+  display: inline-block;
+  inline-size: 8px;
+  block-size: 8px;
+  margin-inline-end: 8px;
+  vertical-align: 1px;
+  box-sizing: border-box;
+}
+
+.honesty-col.shipped .honesty-item strong::before {
+  background: var(--gold);
+}
+
+.honesty-col.gates .honesty-item strong::before {
+  border: 1px solid var(--coral-soft);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  @supports (animation-timeline: view()) {
+    .honesty-col.shipped .honesty-item {
+      view-timeline: --qtn-item block;
+    }
+
+    .honesty-col.shipped .honesty-item strong::before {
+      animation: qtn-stamp linear both;
+      animation-timeline: --qtn-item;
+      animation-range: entry 30% entry 90%;
+      animation-timing-function: steps(3, jump-end);
+    }
+  }
+}
+
+/* Footer: the Quorum Q assembles share by share, then the gold tail locks */
+.footer-q,
+.brand-q {
+  inline-size: 28px;
+  block-size: 28px;
+  flex-shrink: 0;
+}
+
+/* Header mark: shares re-assemble in signing order on hover / focus and during the genesis
+ * intro (html.qtn-genesis, set by lattice.js), then the gold tail locks. */
+.brand-q .q-tail {
+  stroke-dasharray: 12;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .brand-link:is(:hover, :focus-visible) .brand-q .q-share,
+  html.qtn-genesis .brand-q .q-share {
+    animation: qtn-q-on calc(60ms / var(--motion-tempo)) steps(1, jump-end) both;
+    animation-delay: calc(var(--i, 0) * 45ms / var(--motion-tempo));
+  }
+
+  .brand-link:is(:hover, :focus-visible) .brand-q .q-tail,
+  html.qtn-genesis .brand-q .q-tail {
+    animation: qtn-q-tail calc(150ms / var(--motion-tempo)) steps(3, jump-end) both;
+    animation-delay: calc(540ms / var(--motion-tempo));
+  }
+}
+
+/* Language switch: a 2-bit (4-level) cross-fade of the whole page via a view transition */
+html.vt-lang::view-transition-old(root),
+html.vt-lang::view-transition-new(root) {
+  animation-duration: calc(240ms / var(--motion-tempo));
+  animation-timing-function: steps(4, jump-end);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  ::view-transition-group(*),
+  ::view-transition-old(*),
+  ::view-transition-new(*) {
+    animation: none !important;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  @supports (animation-timeline: view()) {
+    .footer-brand {
+      view-timeline: --qtn-foot block;
+    }
+
+    .footer-q .q-share {
+      animation: qtn-q-on linear both;
+      animation-timeline: --qtn-foot;
+      animation-range: entry calc(var(--i, 0) * 6%) entry calc(var(--i, 0) * 6% + 6%);
+      animation-timing-function: steps(1, jump-end);
+    }
+
+    .footer-q .q-tail {
+      stroke-dasharray: 12;
+      animation: qtn-q-tail linear both;
+      animation-timeline: --qtn-foot;
+      animation-range: entry 70% entry 95%;
+      animation-timing-function: steps(3, jump-end);
+    }
+  }
+}
+
+@keyframes qtn-q-on {
+  from {
+    opacity: 0;
+  }
+}
+
+@keyframes qtn-q-tail {
+  from {
+    stroke-dashoffset: 12;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+/* Narrow phones: keep brand + motion + language + menu on one 64px line */
+@media (max-width: 420px) {
+  .nav-inner {
+    gap: 10px;
+  }
+
+  .nav-actions {
+    gap: 6px;
+  }
+
+  .lang-toggle button {
+    padding-inline: 8px;
   }
 }

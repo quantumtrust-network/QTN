@@ -18,6 +18,12 @@
 /app.js
   Cache-Control: public, max-age=3600, must-revalidate
 
+/lattice.js
+  Cache-Control: public, max-age=3600, must-revalidate
+
+/lattice-worker.js
+  Cache-Control: public, max-age=3600, must-revalidate
+
 /llms.txt
   Content-Type: text/plain; charset=utf-8
   Cache-Control: public, max-age=3600, must-revalidate

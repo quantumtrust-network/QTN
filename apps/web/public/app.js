@@ -9,6 +9,8 @@
  * - Tactile pq_lock one-way upgrade ratchet + 0-Gas empty-wallet emergency revocation drill
  * - Pure-integer BigInt E-RoT burn-and-mint + five-pool simulator with preset detection
  * - RFC 8659 DNS CAA record builder + Invoker Commands copy buttons
+ * - Mechanical micro-motion (relay strobes, digit counters, servo presets, ticker digits) and
+ *   qtn:* CustomEvents that let lattice.js mirror the demos in the background
  */
 
 (() => {
@@ -70,6 +72,8 @@
       'nav.roadmap': 'Roadmap',
       'nav.menu': 'Menu',
       'nav.close': 'Close',
+      'motion.pause': 'Pause background motion',
+      'motion.play': 'Play background motion',
       'cta.quickstart': 'Quick Start',
       'cta.why': 'See How It Works',
       'cta.whitepaper': 'Read the Whitepaper',
@@ -353,6 +357,8 @@
       'nav.roadmap': '现状与路线',
       'nav.menu': '菜单',
       'nav.close': '关闭',
+      'motion.pause': '暂停背景动态',
+      'motion.play': '播放背景动态',
       'cta.quickstart': '快速体验',
       'cta.why': '3 分钟看懂原理',
       'cta.whitepaper': '阅读白皮书',
@@ -617,10 +623,81 @@
   let revokeState = 'idle'; // 'idle' | 'running' | 'done'
   let revokeTimers = [];
   let lastAnnouncedCopyMsg = '';
+  let countdownPlayed = false;
+  let lastQuorumValid = null;
+  let lastQuorumBridge = null;
+  let servoTimer = 0;
   const copyTimers = new WeakMap();
 
   function prefersReducedMotion() {
     return window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  }
+
+  const motionOK = () => !prefersReducedMotion();
+
+  // Shared tempo knob from styles.css (:root --motion-tempo; 1 = design speed, 0.5 = half speed).
+  const MOTION_TEMPO = (() => {
+    const v = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--motion-tempo'));
+    return v > 0 ? v : 1;
+  })();
+  const slow = (ms) => Math.round(ms / MOTION_TEMPO);
+
+  /* Background linkage: lattice.js listens for qtn:* events; the page works without it. */
+  function emit(name, detail) {
+    document.dispatchEvent(new CustomEvent(`qtn:${name}`, { detail }));
+  }
+
+  /* Strobe: a one-shot relay flip (old -> inverted -> new), two frames, never repeated. */
+  function relay(el) {
+    if (!el || !motionOK() || typeof el.animate !== 'function') return;
+    el.animate(
+      [
+        { backgroundColor: '#F0EFEA', color: '#0B0D10' },
+        { backgroundColor: '#0B0D10', color: '#F0EFEA' },
+      ],
+      { duration: slow(120), easing: 'steps(2, jump-none)' }
+    );
+  }
+
+  /* Count: digits settle like a mechanical counter, then the final text is restored. */
+  function scrambleDigits(el, finalText, steps = 6, interval = slow(45)) {
+    if (!el || !motionOK()) return;
+    let frame = 0;
+    const step = () => {
+      frame += 1;
+      if (frame >= steps) {
+        el.textContent = finalText;
+        return;
+      }
+      el.textContent = finalText.replace(/\d/g, () => String(Math.floor(Math.random() * 10)));
+      window.setTimeout(step, interval);
+    };
+    step();
+  }
+
+  /* Ticker: wrap digits that changed (right-aligned) so they flash once. */
+  function setTicking(el, text) {
+    if (!el) return;
+    const prev = el.textContent;
+    if (prev === text) return;
+    if (!prev || !motionOK()) {
+      el.textContent = text;
+      return;
+    }
+    const offset = text.length - prev.length;
+    const nodes = [];
+    for (let i = 0; i < text.length; i += 1) {
+      const ch = text[i];
+      if (/\d/.test(ch) && ch !== prev[i - offset]) {
+        const span = document.createElement('span');
+        span.className = 'kpi-tick';
+        span.textContent = ch;
+        nodes.push(span);
+      } else {
+        nodes.push(ch);
+      }
+    }
+    el.replaceChildren(...nodes);
   }
 
   function detectInitialLang() {
@@ -673,6 +750,23 @@
     const todayUtc = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
     const targetUtc = Date.UTC(2027, 2, 15);
     const days = Math.ceil((targetUtc - todayUtc) / 86_400_000);
+    if (days > 1 && !countdownPlayed && motionOK()) {
+      countdownPlayed = true;
+      const width = String(days).length;
+      let frame = 0;
+      const step = () => {
+        frame += 1;
+        if (frame >= 8) {
+          renderCountdown();
+          return;
+        }
+        const n = String(Math.floor(Math.random() * 10 ** width)).padStart(width, '0');
+        el.textContent = fmt('deadline.days', { n });
+        window.setTimeout(step, slow(45));
+      };
+      step();
+      return;
+    }
     if (days > 1) el.textContent = fmt('deadline.days', { n: days });
     else if (days === 1) el.textContent = t('deadline.day');
     else el.textContent = t('deadline.past');
@@ -797,6 +891,19 @@
       haltBtn.setAttribute('aria-pressed', String(!valid));
     }
 
+    if (lastQuorumValid !== null && lastQuorumValid !== valid) relay(pill);
+    if (lastQuorumBridge === false && hasBridge && valid && motionOK()) {
+      const bridge = grid.querySelector('.lattice-bridge');
+      if (bridge && typeof bridge.animate === 'function') {
+        bridge.animate([{ clipPath: 'inset(0 100% 0 0)' }, { clipPath: 'inset(0 0 0 0)' }], {
+          duration: slow(200),
+          easing: 'steps(6, jump-end)',
+        });
+      }
+    }
+    lastQuorumValid = valid;
+    lastQuorumBridge = hasBridge;
+
     pill.dataset.valid = String(valid);
     pill.textContent = fmt(valid ? 'quorum.ok' : 'quorum.unmet', { n: active });
     statusText.textContent = valid
@@ -814,6 +921,8 @@
         plainText.textContent = fmt('quorum.plainErr', { off: offline });
       }
     }
+
+    emit('quorum', { state: [...quorumState], valid, active });
   }
 
   /* 6. Interactive HTTPS Handshake Packet Race (~20 KB vs < 1 KB) */
@@ -941,6 +1050,14 @@
           if (i === 9) {
             raceState = 'stalled';
             renderHandshakeText();
+            const wrap = legTrack.parentElement;
+            if (wrap) {
+              const ack = document.createElement('span');
+              ack.className = 'ack-pkt';
+              ack.setAttribute('aria-hidden', 'true');
+              wrap.append(ack);
+              raceTimers.push(window.setTimeout(() => ack.remove(), 500));
+            }
           }
           if (i === LEGACY_PACKETS - 1) {
             raceState = 'done';
@@ -1118,9 +1235,18 @@
     if (!btnEs || !btnMl || !reset) return;
 
     btnMl.addEventListener('click', () => {
+      const engaging = !pqLocked;
       pqLocked = true;
       ratchetMode = 'engaged';
       renderRatchet();
+      if (engaging && motionOK()) {
+        relay(document.getElementById('ratchet-status'));
+        const pawl = btnMl.parentElement?.querySelector('span');
+        if (pawl && typeof pawl.animate === 'function') {
+          pawl.animate([{ translate: '0 0' }, { translate: '6px 0' }], { duration: slow(200), easing: 'steps(3, jump-end)' });
+        }
+      }
+      emit('ratchet', { locked: pqLocked, mode: ratchetMode });
     });
 
     btnEs.addEventListener('click', () => {
@@ -1130,12 +1256,14 @@
       btnEs.classList.add('ratchet-shake');
       ratchetMode = 'rejected';
       renderRatchet();
+      emit('ratchet', { locked: pqLocked, mode: ratchetMode });
     });
 
     reset.addEventListener('click', () => {
       pqLocked = false;
       ratchetMode = 'idle';
       renderRatchet();
+      emit('ratchet', { locked: pqLocked, mode: ratchetMode });
     });
   }
 
@@ -1218,18 +1346,21 @@
       if (revokeState !== 'idle') {
         revokeState = 'idle';
         renderRevokeDrill();
+        emit('revoke', { state: revokeState });
         return;
       }
 
       if (prefersReducedMotion()) {
         revokeState = 'done';
         renderRevokeDrill();
+        emit('revoke', { state: revokeState });
         return;
       }
 
       revokeState = 'running';
       steps.forEach((s) => { s.dataset.done = 'false'; });
       renderRevokeDrill();
+      emit('revoke', { state: revokeState });
 
       steps.forEach((stepEl, idx) => {
         revokeTimers.push(
@@ -1238,6 +1369,11 @@
             if (idx === steps.length - 1) {
               revokeState = 'done';
               renderRevokeDrill();
+              emit('revoke', { state: revokeState });
+              const badge = document.getElementById('revoke-badge');
+              if (badge && typeof badge.animate === 'function') {
+                badge.animate([{ scale: '1.25' }, { scale: '1' }], { duration: slow(160), easing: 'steps(2, jump-none)' });
+              }
             }
           }, 150 + idx * 210)
         );
@@ -1281,16 +1417,40 @@
         const p = PRESETS[btn.dataset.preset];
         if (!p) return;
         const map = { 'sl-mtc': p.mtc, 'sl-x509': p.x509, 'sl-vetkd': p.vetkd, 'sl-rate': p.rate };
-        Object.entries(map).forEach(([id, v]) => {
-          const sl = document.getElementById(id);
-          if (sl) {
-            sl.value = String(v);
-            syncRangeFallback(sl);
-          }
-        });
-        renderErot(true);
+        servoTo(map);
       });
     });
+  }
+
+  function servoTo(map) {
+    const moves = Object.entries(map)
+      .map(([id, to]) => {
+        const sl = document.getElementById(id);
+        return sl ? { sl, from: Number(sl.value), to } : null;
+      })
+      .filter(Boolean);
+    window.clearInterval(servoTimer);
+    const settle = (k, total) => {
+      moves.forEach(({ sl, from, to }) => {
+        const step = Number(sl.step) || 1;
+        const v = k >= total ? to : Math.round((from + ((to - from) * k) / total) / step) * step;
+        sl.value = String(v);
+        syncRangeFallback(sl);
+      });
+    };
+    if (!motionOK()) {
+      settle(1, 1);
+      renderErot(true);
+      return;
+    }
+    const STEPS = 6;
+    let k = 0;
+    servoTimer = window.setInterval(() => {
+      k += 1;
+      settle(k, STEPS);
+      renderErot(k >= STEPS);
+      if (k >= STEPS) window.clearInterval(servoTimer);
+    }, slow(40));
   }
 
   function renderErot(announce = false) {
@@ -1336,13 +1496,13 @@
     const securityBudget = PERPETUAL_TAIL_YEAR_QTN + recycledQtn;
     const netSupplyDelta = securityBudget - annualBurnQtn;
 
-    document.getElementById('out-burn').textContent = formatInt(annualBurnQtn);
+    setTicking(document.getElementById('out-burn'), formatInt(annualBurnQtn));
     document.getElementById('out-gas-day').textContent = `${formatInt(dailyGas)} Gas${perDaySuffix}`;
 
     const deltaEl = document.getElementById('out-delta');
     const deltaSign = netSupplyDelta > 0n ? '+' : '';
     const deltaFormatted = `${deltaSign}${formatInt(netSupplyDelta)}`;
-    deltaEl.textContent = deltaFormatted;
+    setTicking(deltaEl, deltaFormatted);
     deltaEl.dataset.tone = netSupplyDelta <= 0n ? 'deflate' : 'idle';
 
     const deltaNote = document.getElementById('out-delta-note');
@@ -1350,8 +1510,8 @@
     else if (netSupplyDelta === 0n) deltaNote.textContent = t('econ.deltaZero');
     else deltaNote.textContent = t('econ.deltaPos');
 
-    document.getElementById('out-net75').textContent = formatInt(permanentNetBurn);
-    document.getElementById('out-budget').textContent = formatInt(securityBudget);
+    setTicking(document.getElementById('out-net75'), formatInt(permanentNetBurn));
+    setTicking(document.getElementById('out-budget'), formatInt(securityBudget));
     document.getElementById('out-recycle').textContent = fmt('econ.recycled', { n: formatInt(recycledQtn) });
 
     document.getElementById('pool-val-qtn').textContent = formatCompactQtn((securityBudget * 35n) / 100n);
@@ -1359,6 +1519,8 @@
     document.getElementById('pool-arc-qtn').textContent = formatCompactQtn((securityBudget * 15n) / 100n);
     document.getElementById('pool-tre-qtn').textContent = formatCompactQtn((securityBudget * 7n) / 100n);
     document.getElementById('pool-ins-qtn').textContent = formatCompactQtn((securityBudget * 3n) / 100n);
+
+    emit('erot', { burn: Number(annualBurnQtn) });
 
     if (announce) {
       const sr = document.getElementById('erot-status-sr');
@@ -1392,11 +1554,21 @@
         .replace(/^[.-]+|[.-]+$/g, '');
       const clean = raw || 'example.com';
       const tag = wild.checked ? 'issuewild' : 'issue';
-      out.textContent = `${clean}. IN CAA 0 ${tag} "quantumtrust.network"`;
+      const next = `${clean}. IN CAA 0 ${tag} "quantumtrust.network"`;
+      if (out.textContent === next) return;
+      const changed = out.textContent !== '';
+      out.textContent = next;
+      if (changed && motionOK() && typeof out.animate === 'function') {
+        out.animate(
+          [{ backgroundColor: 'rgba(217, 164, 65, 0.22)' }, { backgroundColor: 'rgba(217, 164, 65, 0)' }],
+          { duration: slow(260), easing: 'steps(2, jump-none)' }
+        );
+      }
     };
 
     input.addEventListener('input', update);
     wild.addEventListener('change', update);
+    out.textContent = '';
     update();
   }
 
@@ -1502,6 +1674,56 @@
     }
   }
 
+  /* 12b. Scrollspy: :target-current where supported (scroll-target-group), IO fallback; aria-current mirrors it */
+  function initScrollSpy() {
+    const links = Array.from(document.querySelectorAll('.nav-links a[href^="#"]'));
+    if (!links.length) return;
+    const native = Boolean(CSS.supports && CSS.supports('scroll-target-group: auto'));
+    const sync = () => {
+      const current = native
+        ? document.querySelector('.nav-links a:target-current')
+        : document.querySelector('.nav-links a.target-current');
+      links.forEach((a) => {
+        if (a === current) a.setAttribute('aria-current', 'true');
+        else a.removeAttribute('aria-current');
+      });
+    };
+    if (native) {
+      sync();
+      document.addEventListener('scrollend', sync);
+      return;
+    }
+    if (!('IntersectionObserver' in window)) return;
+    const visible = new Set();
+    const io = new IntersectionObserver(
+      (entries) => {
+        entries.forEach((entry) => {
+          if (entry.isIntersecting) visible.add(entry.target.id);
+          else visible.delete(entry.target.id);
+        });
+        links.forEach((a) => a.classList.toggle('target-current', visible.has(a.getAttribute('href').slice(1))));
+        sync();
+      },
+      { rootMargin: '-50% 0px -50% 0px', threshold: 0 }
+    );
+    links.forEach((a) => {
+      const target = document.getElementById(a.getAttribute('href').slice(1));
+      if (target) io.observe(target);
+    });
+  }
+
+  function initAuditDrawer() {
+    const drawer = document.getElementById('audit-drawer');
+    if (!drawer) return;
+    drawer.addEventListener('toggle', () => {
+      if (!drawer.open) return;
+      drawer.querySelectorAll('.param-num').forEach((el) => {
+        if (!el.dataset.final) el.dataset.final = el.textContent;
+        scrambleDigits(el, el.dataset.final);
+      });
+    });
+  }
+
   /* 13. Language Switcher + Mobile Drawer */
   function applyLanguage(lang) {
     currentLang = lang === 'zh' ? 'zh' : 'en';
@@ -1579,9 +1801,29 @@
     }
   }
 
+  /* Language switch as a 4-level (2-bit) page cross-fade where view transitions exist */
+  function switchLanguage(lang) {
+    const next = lang === 'zh' ? 'zh' : 'en';
+    if (next === currentLang) return;
+    if (!motionOK() || typeof document.startViewTransition !== 'function') {
+      applyLanguage(next);
+      return;
+    }
+    const rootEl = document.documentElement;
+    rootEl.classList.add('vt-lang');
+    try {
+      const vt = document.startViewTransition(() => applyLanguage(next));
+      vt.ready.catch(() => {}); // a rapid second click skips the first transition
+      vt.finished.finally(() => rootEl.classList.remove('vt-lang'));
+    } catch {
+      rootEl.classList.remove('vt-lang');
+      applyLanguage(next);
+    }
+  }
+
   function initChrome() {
     document.querySelectorAll('[data-lang-btn]').forEach((btn) => {
-      btn.addEventListener('click', () => applyLanguage(btn.dataset.langBtn));
+      btn.addEventListener('click', () => switchLanguage(btn.dataset.langBtn));
     });
 
     const menuBtn = document.getElementById('mobile-menu-btn');
@@ -1633,6 +1875,8 @@
   initErot();
   initCaaBuilder();
   initCopyButtons();
+  initScrollSpy();
+  initAuditDrawer();
   initChrome();
   applyLanguage(currentLang);
 })();
