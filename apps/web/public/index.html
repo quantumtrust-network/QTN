@@ -46,20 +46,20 @@
             <rect x="19.75" y="34.75" width="9.5" height="9.5" rx="0.75"/>
             <rect x="4.75" y="49.75" width="9.5" height="9.5" rx="0.75"/>
           </g>
-          <g fill="#F0EFEA">
-            <rect class="q-share" style="--i:0" x="4" y="4" width="11" height="11" rx="1"/>
-            <rect class="q-share" style="--i:1" x="19" y="4" width="11" height="11" rx="1"/>
-            <rect class="q-share" style="--i:2" x="34" y="4" width="11" height="11" rx="1"/>
-            <rect class="q-share" style="--i:3" x="4" y="19" width="11" height="11" rx="1"/>
-            <rect class="q-share" style="--i:4" x="49" y="19" width="11" height="11" rx="1"/>
-            <rect class="q-share" style="--i:5" x="4" y="34" width="11" height="11" rx="1"/>
-            <rect class="q-share" style="--i:6" x="49" y="34" width="11" height="11" rx="1"/>
-            <rect class="q-share" style="--i:7" x="19" y="49" width="11" height="11" rx="1"/>
-            <rect class="q-share" style="--i:8" x="34" y="49" width="11" height="11" rx="1"/>
+          <g class="q-share-ring" fill="#F0EFEA">
+            <rect class="q-share" x="4" y="4" width="11" height="11" rx="1"/>
+            <rect class="q-share" x="19" y="4" width="11" height="11" rx="1"/>
+            <rect class="q-share" x="34" y="4" width="11" height="11" rx="1"/>
+            <rect class="q-share" x="4" y="19" width="11" height="11" rx="1"/>
+            <rect class="q-share" x="49" y="19" width="11" height="11" rx="1"/>
+            <rect class="q-share" x="4" y="34" width="11" height="11" rx="1"/>
+            <rect class="q-share" x="49" y="34" width="11" height="11" rx="1"/>
+            <rect class="q-share" x="19" y="49" width="11" height="11" rx="1"/>
+            <rect class="q-share" x="34" y="49" width="11" height="11" rx="1"/>
           </g>
-          <g fill="#D9A441">
-            <rect class="q-share" style="--i:9" x="34" y="34" width="11" height="11" rx="1"/>
-            <rect class="q-share" style="--i:10" x="49" y="49" width="11" height="11" rx="1"/>
+          <g class="q-share-tail" fill="#D9A441">
+            <rect class="q-share" x="34" y="34" width="11" height="11" rx="1"/>
+            <rect class="q-share" x="49" y="49" width="11" height="11" rx="1"/>
           </g>
           <line class="q-tail" x1="43" y1="43" x2="51" y2="51" stroke="#D9A441" stroke-width="4.2" stroke-linecap="butt"/>
         </svg>
@@ -187,7 +187,7 @@
     </section>
 
     <!-- Band 2: Why It Matters (3 Plain-Language Flaws + Interactive Handshake Packet Race) -->
-    <section class="band band-alt reveal-band" id="why" tabindex="-1" data-lattice-mode="flow">
+    <section class="band band-alt" id="why" tabindex="-1" data-lattice-mode="flow">
       <div class="container">
         <div class="section-head">
           <h2 data-i18n="why.title">Three flaws in today’s HTTPS certificates, solved at the root.</h2>
@@ -295,7 +295,7 @@
     </section>
 
     <!-- Band 3: Real-World Use Cases + Dual-Track Parallel Roots -->
-    <section class="band reveal-band" id="scenarios" tabindex="-1" data-lattice-mode="fork">
+    <section class="band" id="scenarios" tabindex="-1" data-lattice-mode="fork">
       <div class="container">
         <div class="section-head">
           <h2 data-i18n="arch.title">Usable by apps and AI today. Engineered for browsers tomorrow.</h2>
@@ -416,7 +416,7 @@
     </section>
 
     <!-- Band 4: Three Practical Safety Guarantees + Progressive-Disclosure Audit Drawer -->
-    <section class="band band-alt reveal-band" id="security" tabindex="-1" data-lattice-mode="lock">
+    <section class="band band-alt" id="security" tabindex="-1" data-lattice-mode="lock">
       <div class="container">
         <div class="section-head">
           <h2 data-i18n="crypto.title">Smooth migration, free emergency lock-down, zero backroom issuance.</h2>
@@ -537,23 +537,23 @@
                   <text x="56" y="153">0 B</text>
                 </g>
                 <g>
-                  <rect class="smt-bar" style="--i:0" x="80" y="129" width="44" height="19" rx="1" fill="#8B93A3"/>
+                  <rect class="smt-bar" x="80" y="129" width="44" height="19" rx="1" fill="#8B93A3"/>
                   <text x="102" y="121" fill="#F0EFEA" font-family="ui-monospace, Menlo, monospace" font-size="13" text-anchor="middle">158 B</text>
                   <text x="102" y="170" fill="#A4AAB6" font-family="ui-monospace, Menlo, monospace" font-size="13" text-anchor="middle">2-3</text>
 
-                  <rect class="smt-bar" style="--i:1" x="146" y="96" width="44" height="52" rx="1" fill="#8B93A3"/>
+                  <rect class="smt-bar" x="146" y="96" width="44" height="52" rx="1" fill="#8B93A3"/>
                   <text x="168" y="88" fill="#F0EFEA" font-family="ui-monospace, Menlo, monospace" font-size="13" text-anchor="middle">429 B</text>
                   <text x="168" y="170" fill="#A4AAB6" font-family="ui-monospace, Menlo, monospace" font-size="13" text-anchor="middle">1K</text>
 
-                  <rect class="smt-bar" style="--i:2" x="212" y="58" width="44" height="90" rx="1" fill="#D9A441"/>
+                  <rect class="smt-bar" x="212" y="58" width="44" height="90" rx="1" fill="#D9A441"/>
                   <text x="234" y="50" fill="#D9A441" font-family="ui-monospace, Menlo, monospace" font-size="13" font-weight="700" text-anchor="middle">748 B</text>
                   <text x="234" y="170" fill="#D9A441" font-family="ui-monospace, Menlo, monospace" font-size="13" text-anchor="middle">1M</text>
 
-                  <rect class="smt-bar" style="--i:3" x="278" y="46" width="44" height="102" rx="1" fill="#F0EFEA"/>
+                  <rect class="smt-bar" x="278" y="46" width="44" height="102" rx="1" fill="#F0EFEA"/>
                   <text x="300" y="38" fill="#F0EFEA" font-family="ui-monospace, Menlo, monospace" font-size="13" text-anchor="middle">854 B</text>
                   <text x="300" y="170" fill="#A4AAB6" font-family="ui-monospace, Menlo, monospace" font-size="13" text-anchor="middle">10M</text>
 
-                  <rect class="smt-bar" style="--i:4" x="344" y="33" width="44" height="115" rx="1" fill="#F0EFEA"/>
+                  <rect class="smt-bar" x="344" y="33" width="44" height="115" rx="1" fill="#F0EFEA"/>
                   <text x="366" y="25" fill="#F0EFEA" font-family="ui-monospace, Menlo, monospace" font-size="13" text-anchor="middle">960 B</text>
                   <text x="366" y="170" fill="#A4AAB6" font-family="ui-monospace, Menlo, monospace" font-size="13" text-anchor="middle">100M</text>
                 </g>
@@ -596,7 +596,7 @@
     </section>
 
     <!-- Band 5: Plain-Language Billing Guide + Interactive E-RoT Pure-BME Economics Simulator -->
-    <section class="band reveal-band" id="economics" tabindex="-1" data-lattice-mode="burn">
+    <section class="band" id="economics" tabindex="-1" data-lattice-mode="burn">
       <div class="container">
         <div class="section-head">
           <h2 data-i18n="econ.title">Predictable usage costs. Self-sustaining public security.</h2>
@@ -714,11 +714,11 @@
                   <span>35 / 40 / 15 / 7 / 3</span>
                 </div>
                 <div class="pool-bar" role="img" aria-label="Five-pool allocation: 35% Validators, 40% L2 Signers, 15% Archive Mirrors, 7% Treasury, 3% Insurance" data-i18n-aria="aria.poolBar">
-                  <span class="pool-seg pool-seg-val" data-pool="val" style="--i:0"></span>
-                  <span class="pool-seg pool-seg-sig" data-pool="sig" style="--i:1"></span>
-                  <span class="pool-seg pool-seg-arc" data-pool="arc" style="--i:2"></span>
-                  <span class="pool-seg pool-seg-tre" data-pool="tre" style="--i:3"></span>
-                  <span class="pool-seg pool-seg-ins" data-pool="ins" style="--i:4"></span>
+                  <span class="pool-seg pool-seg-val" data-pool="val"></span>
+                  <span class="pool-seg pool-seg-sig" data-pool="sig"></span>
+                  <span class="pool-seg pool-seg-arc" data-pool="arc"></span>
+                  <span class="pool-seg pool-seg-tre" data-pool="tre"></span>
+                  <span class="pool-seg pool-seg-ins" data-pool="ins"></span>
                 </div>
                 <div class="pool-legend">
                   <div class="pool-item" data-pool="val">
@@ -761,7 +761,7 @@
     </section>
 
     <!-- Band 6: 4-Step Developer Quickstart + Integrated DNS CAA Authorization Builder -->
-    <section class="band band-alt reveal-band" id="quickstart" tabindex="-1" data-lattice-mode="quiet">
+    <section class="band band-alt" id="quickstart" tabindex="-1" data-lattice-mode="quiet">
       <div class="container console-deck">
         <div class="section-head">
           <h2 data-i18n="qs.title">Try a local post-quantum CA in 3 minutes.</h2>
@@ -895,7 +895,7 @@ python3 -B scripts/e2e_acme_client.py</code></pre>
     </section>
 
     <!-- Band 7: Engineering Honesty Matrix (Devnet v0.5.0 Shipped vs Mainnet Gates) -->
-    <section class="band reveal-band" id="roadmap" tabindex="-1" data-lattice-mode="quiet">
+    <section class="band" id="roadmap" tabindex="-1" data-lattice-mode="quiet">
       <div class="container">
         <div class="section-head">
           <h2 data-i18n="road.title">What runs today in v0.5.0 vs. what is required before Mainnet.</h2>
@@ -980,20 +980,20 @@ python3 -B scripts/e2e_acme_client.py</code></pre>
               <rect x="19.75" y="34.75" width="9.5" height="9.5" rx="0.75"/>
               <rect x="4.75" y="49.75" width="9.5" height="9.5" rx="0.75"/>
             </g>
-            <g fill="#F0EFEA">
-              <rect class="q-share" style="--i:0" x="4" y="4" width="11" height="11" rx="1"/>
-              <rect class="q-share" style="--i:1" x="19" y="4" width="11" height="11" rx="1"/>
-              <rect class="q-share" style="--i:2" x="34" y="4" width="11" height="11" rx="1"/>
-              <rect class="q-share" style="--i:3" x="4" y="19" width="11" height="11" rx="1"/>
-              <rect class="q-share" style="--i:4" x="49" y="19" width="11" height="11" rx="1"/>
-              <rect class="q-share" style="--i:5" x="4" y="34" width="11" height="11" rx="1"/>
-              <rect class="q-share" style="--i:6" x="49" y="34" width="11" height="11" rx="1"/>
-              <rect class="q-share" style="--i:7" x="19" y="49" width="11" height="11" rx="1"/>
-              <rect class="q-share" style="--i:8" x="34" y="49" width="11" height="11" rx="1"/>
+            <g class="q-share-ring" fill="#F0EFEA">
+              <rect class="q-share" x="4" y="4" width="11" height="11" rx="1"/>
+              <rect class="q-share" x="19" y="4" width="11" height="11" rx="1"/>
+              <rect class="q-share" x="34" y="4" width="11" height="11" rx="1"/>
+              <rect class="q-share" x="4" y="19" width="11" height="11" rx="1"/>
+              <rect class="q-share" x="49" y="19" width="11" height="11" rx="1"/>
+              <rect class="q-share" x="4" y="34" width="11" height="11" rx="1"/>
+              <rect class="q-share" x="49" y="34" width="11" height="11" rx="1"/>
+              <rect class="q-share" x="19" y="49" width="11" height="11" rx="1"/>
+              <rect class="q-share" x="34" y="49" width="11" height="11" rx="1"/>
             </g>
-            <g fill="#D9A441">
-              <rect class="q-share" style="--i:9" x="34" y="34" width="11" height="11" rx="1"/>
-              <rect class="q-share" style="--i:10" x="49" y="49" width="11" height="11" rx="1"/>
+            <g class="q-share-tail" fill="#D9A441">
+              <rect class="q-share" x="34" y="34" width="11" height="11" rx="1"/>
+              <rect class="q-share" x="49" y="49" width="11" height="11" rx="1"/>
             </g>
             <line class="q-tail" x1="43" y1="43" x2="51" y2="51" stroke="#D9A441" stroke-width="4.2" stroke-linecap="butt"/>
           </svg>

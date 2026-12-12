@@ -624,60 +624,89 @@
   let revokeTimers = [];
   let lastAnnouncedCopyMsg = '';
   let countdownPlayed = false;
+  let countdownTimer = 0;
   let lastQuorumValid = null;
   let lastQuorumBridge = null;
-  let servoTimer = 0;
+  let servoRaf = 0;
   const copyTimers = new WeakMap();
+  const scrambleTimers = new WeakMap();
+  const tickTimers = new WeakMap();
 
   function prefersReducedMotion() {
     return window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   }
 
-  const motionOK = () => !prefersReducedMotion();
-
-  // Shared tempo knob from styles.css (:root --motion-tempo; 1 = design speed, 0.5 = half speed).
-  const MOTION_TEMPO = (() => {
-    const v = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--motion-tempo'));
-    return v > 0 ? v : 1;
-  })();
-  const slow = (ms) => Math.round(ms / MOTION_TEMPO);
+  function motionOK() {
+    const dm = document.documentElement.dataset.motion;
+    if (dm === 'off') return false;
+    if (dm === 'on') return true;
+    try {
+      const saved = window.localStorage.getItem('qtn_motion');
+      if (saved === 'off') return false;
+      if (saved === 'on') return true;
+    } catch {
+      // ignore storage failures
+    }
+    return !prefersReducedMotion();
+  }
 
   /* Background linkage: lattice.js listens for qtn:* events; the page works without it. */
   function emit(name, detail) {
     document.dispatchEvent(new CustomEvent(`qtn:${name}`, { detail }));
   }
 
-  /* Strobe: a one-shot relay flip (old -> inverted -> new), two frames, never repeated. */
+  /* Strobe: crisp one-shot relay flash on state transition. */
   function relay(el) {
     if (!el || !motionOK() || typeof el.animate !== 'function') return;
     el.animate(
       [
-        { backgroundColor: '#F0EFEA', color: '#0B0D10' },
-        { backgroundColor: '#0B0D10', color: '#F0EFEA' },
+        { opacity: 0.45, transform: 'scale(1.04)' },
+        { opacity: 1, transform: 'scale(1)' },
       ],
-      { duration: slow(120), easing: 'steps(2, jump-none)' }
+      { duration: 160, easing: 'cubic-bezier(0.2, 0.9, 0.1, 1)' }
     );
   }
 
-  /* Count: digits settle like a mechanical counter, then the final text is restored. */
-  function scrambleDigits(el, finalText, steps = 6, interval = slow(45)) {
-    if (!el || !motionOK()) return;
+  /* Count: digits settle briskly like a mechanical counter, then the final text is restored. */
+  function cancelScramble(el, restoreText) {
+    if (!el) return;
+    const pending = scrambleTimers.get(el);
+    if (pending) {
+      window.clearTimeout(pending);
+      scrambleTimers.delete(el);
+    }
+    if (restoreText !== undefined) el.textContent = restoreText;
+  }
+
+  function scrambleDigits(el, finalText, steps = 6, interval = 32) {
+    if (!el) return;
+    cancelScramble(el);
+    if (!motionOK()) {
+      el.textContent = finalText;
+      return;
+    }
     let frame = 0;
     const step = () => {
       frame += 1;
       if (frame >= steps) {
+        scrambleTimers.delete(el);
         el.textContent = finalText;
         return;
       }
       el.textContent = finalText.replace(/\d/g, () => String(Math.floor(Math.random() * 10)));
-      window.setTimeout(step, interval);
+      scrambleTimers.set(el, window.setTimeout(step, interval));
     };
     step();
   }
 
-  /* Ticker: wrap digits that changed (right-aligned) so they flash once. */
+  /* Ticker: wrap digits that changed (right-aligned) so they flash once, then restore plain text. */
   function setTicking(el, text) {
     if (!el) return;
+    const pending = tickTimers.get(el);
+    if (pending) {
+      window.clearTimeout(pending);
+      tickTimers.delete(el);
+    }
     const prev = el.textContent;
     if (prev === text) return;
     if (!prev || !motionOK()) {
@@ -698,6 +727,13 @@
       }
     }
     el.replaceChildren(...nodes);
+    tickTimers.set(
+      el,
+      window.setTimeout(() => {
+        tickTimers.delete(el);
+        if (el.textContent === text) el.textContent = text;
+      }, 260)
+    );
   }
 
   function detectInitialLang() {
@@ -746,6 +782,10 @@
   function renderCountdown() {
     const el = document.getElementById('deadline-text');
     if (!el) return;
+    if (countdownTimer) {
+      window.clearTimeout(countdownTimer);
+      countdownTimer = 0;
+    }
     const now = new Date();
     const todayUtc = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
     const targetUtc = Date.UTC(2027, 2, 15);
@@ -757,12 +797,13 @@
       const step = () => {
         frame += 1;
         if (frame >= 8) {
-          renderCountdown();
+          countdownTimer = 0;
+          el.textContent = fmt('deadline.days', { n: days });
           return;
         }
         const n = String(Math.floor(Math.random() * 10 ** width)).padStart(width, '0');
         el.textContent = fmt('deadline.days', { n });
-        window.setTimeout(step, slow(45));
+        countdownTimer = window.setTimeout(step, 30);
       };
       step();
       return;
@@ -896,8 +937,8 @@
       const bridge = grid.querySelector('.lattice-bridge');
       if (bridge && typeof bridge.animate === 'function') {
         bridge.animate([{ clipPath: 'inset(0 100% 0 0)' }, { clipPath: 'inset(0 0 0 0)' }], {
-          duration: slow(200),
-          easing: 'steps(6, jump-end)',
+          duration: 180,
+          easing: 'cubic-bezier(0.2, 0.9, 0.1, 1)',
         });
       }
     }
@@ -929,6 +970,7 @@
   function clearRaceTimers() {
     raceTimers.forEach((id) => window.clearTimeout(id));
     raceTimers = [];
+    document.querySelectorAll('.ack-pkt').forEach((el) => el.remove());
   }
 
   function buildTrackSegments(trackEl, filledCount, kind, fillPct = 100) {
@@ -1243,7 +1285,7 @@
         relay(document.getElementById('ratchet-status'));
         const pawl = btnMl.parentElement?.querySelector('span');
         if (pawl && typeof pawl.animate === 'function') {
-          pawl.animate([{ translate: '0 0' }, { translate: '6px 0' }], { duration: slow(200), easing: 'steps(3, jump-end)' });
+          pawl.animate([{ translate: '0 0' }, { translate: '6px 0' }], { duration: 180, easing: 'cubic-bezier(0.2, 0.9, 0.1, 1)' });
         }
       }
       emit('ratchet', { locked: pqLocked, mode: ratchetMode });
@@ -1372,7 +1414,7 @@
               emit('revoke', { state: revokeState });
               const badge = document.getElementById('revoke-badge');
               if (badge && typeof badge.animate === 'function') {
-                badge.animate([{ scale: '1.25' }, { scale: '1' }], { duration: slow(160), easing: 'steps(2, jump-none)' });
+                badge.animate([{ scale: '1.16' }, { scale: '1' }], { duration: 160, easing: 'cubic-bezier(0.2, 0.9, 0.1, 1)' });
               }
             }
           }, 150 + idx * 210)
@@ -1404,6 +1446,10 @@
       if (!sl) return;
       syncRangeFallback(sl);
       sl.addEventListener('input', () => {
+        if (servoRaf) {
+          window.cancelAnimationFrame(servoRaf);
+          servoRaf = 0;
+        }
         syncRangeFallback(sl);
         renderErot(false);
       });
@@ -1426,31 +1472,39 @@
     const moves = Object.entries(map)
       .map(([id, to]) => {
         const sl = document.getElementById(id);
-        return sl ? { sl, from: Number(sl.value), to } : null;
+        return sl ? { sl, from: Number(sl.value), to, step: Number(sl.step) || 1 } : null;
       })
       .filter(Boolean);
-    window.clearInterval(servoTimer);
-    const settle = (k, total) => {
-      moves.forEach(({ sl, from, to }) => {
-        const step = Number(sl.step) || 1;
-        const v = k >= total ? to : Math.round((from + ((to - from) * k) / total) / step) * step;
+    if (servoRaf) {
+      window.cancelAnimationFrame(servoRaf);
+      servoRaf = 0;
+    }
+    const applyAt = (t) => {
+      moves.forEach(({ sl, from, to, step }) => {
+        const v = t >= 1 ? to : Math.round((from + (to - from) * t) / step) * step;
         sl.value = String(v);
         syncRangeFallback(sl);
       });
     };
     if (!motionOK()) {
-      settle(1, 1);
+      applyAt(1);
       renderErot(true);
       return;
     }
-    const STEPS = 6;
-    let k = 0;
-    servoTimer = window.setInterval(() => {
-      k += 1;
-      settle(k, STEPS);
-      renderErot(k >= STEPS);
-      if (k >= STEPS) window.clearInterval(servoTimer);
-    }, slow(40));
+    const duration = 220;
+    const t0 = performance.now();
+    const tick = (now) => {
+      const p = Math.min(1, (now - t0) / duration);
+      const eased = 1 - (1 - p) * (1 - p) * (1 - p);
+      applyAt(eased);
+      renderErot(p >= 1);
+      if (p < 1) {
+        servoRaf = window.requestAnimationFrame(tick);
+      } else {
+        servoRaf = 0;
+      }
+    };
+    servoRaf = window.requestAnimationFrame(tick);
   }
 
   function renderErot(announce = false) {
@@ -1561,7 +1615,7 @@
       if (changed && motionOK() && typeof out.animate === 'function') {
         out.animate(
           [{ backgroundColor: 'rgba(217, 164, 65, 0.22)' }, { backgroundColor: 'rgba(217, 164, 65, 0)' }],
-          { duration: slow(260), easing: 'steps(2, jump-none)' }
+          { duration: 220, easing: 'ease-out' }
         );
       }
     };
@@ -1679,21 +1733,46 @@
     const links = Array.from(document.querySelectorAll('.nav-links a[href^="#"]'));
     if (!links.length) return;
     const native = Boolean(CSS.supports && CSS.supports('scroll-target-group: auto'));
+    let lastCurrent = undefined;
     const sync = () => {
       const current = native
         ? document.querySelector('.nav-links a:target-current')
         : document.querySelector('.nav-links a.target-current');
+      if (current === lastCurrent) return;
+      lastCurrent = current;
       links.forEach((a) => {
         if (a === current) a.setAttribute('aria-current', 'true');
         else a.removeAttribute('aria-current');
       });
     };
     if (native) {
+      let queued = false;
+      let timer = 0;
+      const syncSoon = () => {
+        if (timer) window.clearTimeout(timer);
+        timer = window.setTimeout(() => {
+          timer = 0;
+          sync();
+        }, 60);
+        if (queued) return;
+        queued = true;
+        // Blink updates :target-current after layout/paint of the scroll frame; double-rAF reads it settled.
+        requestAnimationFrame(() => {
+          requestAnimationFrame(() => {
+            queued = false;
+            sync();
+          });
+        });
+      };
       sync();
-      document.addEventListener('scrollend', sync);
+      document.addEventListener('scrollend', syncSoon);
+      window.addEventListener('scroll', syncSoon, { passive: true });
+      window.addEventListener('hashchange', syncSoon);
       return;
     }
     if (!('IntersectionObserver' in window)) return;
+    const linkById = new Map(links.map((a) => [a.getAttribute('href').slice(1), a]));
+    const watchedIds = Array.from(new Set(['top', ...linkById.keys(), 'quickstart']));
     const visible = new Set();
     const io = new IntersectionObserver(
       (entries) => {
@@ -1701,13 +1780,18 @@
           if (entry.isIntersecting) visible.add(entry.target.id);
           else visible.delete(entry.target.id);
         });
-        links.forEach((a) => a.classList.toggle('target-current', visible.has(a.getAttribute('href').slice(1))));
+        let activeId = null;
+        for (const id of watchedIds) {
+          if (visible.has(id)) activeId = id;
+        }
+        const activeLink = activeId ? (linkById.get(activeId) || null) : null;
+        links.forEach((a) => a.classList.toggle('target-current', a === activeLink));
         sync();
       },
       { rootMargin: '-50% 0px -50% 0px', threshold: 0 }
     );
-    links.forEach((a) => {
-      const target = document.getElementById(a.getAttribute('href').slice(1));
+    watchedIds.forEach((id) => {
+      const target = document.getElementById(id);
       if (target) io.observe(target);
     });
   }
@@ -1716,10 +1800,10 @@
     const drawer = document.getElementById('audit-drawer');
     if (!drawer) return;
     drawer.addEventListener('toggle', () => {
-      if (!drawer.open) return;
       drawer.querySelectorAll('.param-num').forEach((el) => {
         if (!el.dataset.final) el.dataset.final = el.textContent;
-        scrambleDigits(el, el.dataset.final);
+        if (drawer.open) scrambleDigits(el, el.dataset.final);
+        else cancelScramble(el, el.dataset.final);
       });
     });
   }

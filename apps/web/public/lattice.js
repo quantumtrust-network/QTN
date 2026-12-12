@@ -80,10 +80,18 @@
   const probe = document.createElement('canvas');
   if (!probe.getContext || !probe.getContext('2d')) return;
 
-  const canvas = document.createElement('canvas');
+  let canvas = document.createElement('canvas');
   canvas.className = 'lattice-canvas';
   canvas.setAttribute('aria-hidden', 'true');
   document.body.prepend(canvas);
+
+  function replaceCanvas() {
+    const next = document.createElement('canvas');
+    next.className = 'lattice-canvas';
+    next.setAttribute('aria-hidden', 'true');
+    canvas.replaceWith(next);
+    canvas = next;
+  }
 
   const size = () => ({
     w: canvas.clientWidth || window.innerWidth,
@@ -93,8 +101,7 @@
 
   function startTier() {
     const conn = navigator.connection;
-    if (conn && conn.saveData) return 2;
-    if ((navigator.hardwareConcurrency || 8) <= 2) return 2;
+    if (conn && conn.saveData) return 1;
     return 0;
   }
 
@@ -121,9 +128,9 @@
     const btn = document.querySelector(`#quorum-grid .share-btn[data-index="${index}"]`);
     if (!btn || btn.getAttribute('aria-pressed') !== 'true' || typeof btn.animate !== 'function') return;
     try {
-      btn.animate([{ scale: '0.78' }, { scale: '1' }], {
-        duration: slow(180),
-        easing: 'steps(2, jump-none)',
+      btn.animate([{ scale: '0.84' }, { scale: '1' }], {
+        duration: 160,
+        easing: 'cubic-bezier(0.2, 0.9, 0.1, 1)',
         pseudoElement: '::before',
       });
     } catch {
@@ -135,18 +142,29 @@
     const bridge = document.querySelector('#quorum-grid .lattice-bridge');
     if (!motion || !bridge || typeof bridge.animate !== 'function') return;
     bridge.animate([{ clipPath: 'inset(0 100% 0 0)' }, { clipPath: 'inset(0 0 0 0)' }], {
-      duration: slow(240),
-      easing: 'steps(6, jump-end)',
+      duration: 200,
+      easing: 'cubic-bezier(0.2, 0.9, 0.1, 1)',
     });
   }
 
+  let wired = false;
   function ready(fn) {
     send = fn;
     queue.splice(0).forEach(fn);
-    wire();
+    if (!wired) {
+      wired = true;
+      wire();
+    } else {
+      layout();
+      const state = readQuorum();
+      if (state) send({ type: 'quorum', state });
+      const burnText = document.getElementById('out-burn')?.textContent || '';
+      if (burnText) send({ type: 'burn', level: burnLevel(Number(burnText.replace(/[^0-9]/g, ''))) });
+    }
   }
 
   let transferred = false;
+  let inlineTried = false;
   function startWorker() {
     const worker = new Worker('lattice-worker.js');
     const offscreen = canvas.transferControlToOffscreen();
@@ -154,16 +172,21 @@
     worker.onmessage = (event) => onRendererMessage(event.data);
     worker.onerror = () => {
       worker.terminate();
-      teardown();
+      if (!inlineTried) {
+        replaceCanvas();
+        transferred = false;
+        startInline();
+      } else {
+        teardown();
+      }
     };
     worker.postMessage({ ...initMsg(), canvas: offscreen }, [offscreen]);
     ready((msg) => worker.postMessage(msg));
   }
 
   function startInline() {
-    const script = document.createElement('script');
-    script.src = 'lattice-worker.js';
-    script.onload = () => {
+    inlineTried = true;
+    const attachNow = () => {
       const api = window.QtnLatticeRenderer;
       if (!api) {
         teardown();
@@ -173,6 +196,13 @@
       handle(initMsg());
       ready(handle);
     };
+    if (window.QtnLatticeRenderer) {
+      attachNow();
+      return;
+    }
+    const script = document.createElement('script');
+    script.src = 'lattice-worker.js';
+    script.onload = attachNow;
     script.onerror = teardown;
     document.head.append(script);
   }
