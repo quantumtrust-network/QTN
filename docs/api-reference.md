@@ -258,7 +258,7 @@ mtc-handshake-bundle = {
 
 ; Persistent Devnet Keystore (<data-dir>/devnet_keys.cbor, DevnetKeystoreRepr, 0600, atomic write)
 devnet-keys-file = {
-  1 => 12,              ; schema_version (STORAGE_SCHEMA_VERSION = 12)
+  1 => 13,              ; schema_version (STORAGE_SCHEMA_VERSION = 13)
   2 => tstr,            ; warning
   3 => bstr .size 32,   ; genesis_seed (all genesis keys are derived from domain-separated sub-seeds)
   ? 4 => bstr,          ; root_cert_der (genesis Root CA certificate, persisted after the ceremony)
@@ -378,6 +378,12 @@ Admission returns HTTP 202 with `accepted` and `deduplicated`. It supplies no ex
 
 Verify `verifiable_proof_cbor_hex` at `state_root_hex` for the derived `SYSCALL` or `RECEIPT` key. Match the ledger header against the complete Simplex block and verify the certificate. If `certified_digest_hex` names a descendant, fetch each intervening block. An authenticated older result does not authorize a current signing step.
 
+A caller may have one pending Simplex vetKD request. On expiry or failure, the actual payer receives `50 − 10 × finalized_attempts` Gas as `received_gas`. Successful derivation still costs 50 Gas in total. A fresh order without an authorization refunds all 50. The number of consumed master-key uses never decreases.
+
+Relay identity confers no authority. Each action carries its own signatures. All selected participants sign `LockSelection` over the batch, selected headers, ordered participant IDs and ready root. An eligible receipt may replace a queued close. State changes during admission require revalidation. Newer revocations remain effective immediately while the next signed list is prepared.
+
+`RequestThresholdX509Cert` signs a length-prefixed canonical CBOR tuple of profile, URI list and email list after the `0x09` payload discriminator and before the original fields. Server-only TLS requires DNS and forbids URI SANs. Client TLS accepts URI-only requests with an empty request CN. Dual mTLS requires DNS. Each distinct DNS name, including a URI authority, requires its own proof. Mailbox authorization is unavailable, so the email list must be empty. Signers require inclusion or exclusion proofs at each `IDENT` key.
+
 ### 6.1 CBOR fields
 
 ```cddl
@@ -413,7 +419,7 @@ The integer keys below are local to the named type. Wire enums follow the Rust `
 | `BatchContext` | 1 attempt, 2 bundle, 3 manifest root, 4 batch index, 5 slots, 6 material root |
 | `GatewayOrder` and `Command` | Order keys 1 request and 2 optional fee. Command keys 1 call ID and 2 action |
 | `SystemOp` | `Threshold` uses 26 command. `EnqueueGatewayOrder` uses 27 order |
-| `Action` | `BeginSigningAttempt` 1 manifest and 2 votes. `LockSigningBatch` 3 headers and 4 ready rows. `RecordBatchRejection` 5 checks root and 2 votes. `AuthorizeVetKdAttempt` 6 signers and 2 votes. `CloseThresholdAttempt` 2 votes. `DeliverSigningReceipt` 7 signing. `DeliverVetKdReceipt` 8 derivation |
+| `Action` | `BeginSigningAttempt` 1 manifest and 2 votes. `LockSigningBatch` 2 unanimous `LockSelection` votes, 3 headers and 4 ready rows. `RecordBatchRejection` 5 checks root and 2 votes. `AuthorizeVetKdAttempt` 6 signers and 2 votes. `CloseThresholdAttempt` 2 votes. `DeliverSigningReceipt` 7 signing. `DeliverVetKdReceipt` 8 derivation |
 | `SigningDecision` | 1 batch, 2 senders, 3 participants, 4 headers, 5 ready root, 6 previous result digest |
 | `VetKdDecision` | 1 attempt, 2 session ID, 3 signers, 4 pair version root, 5 use index |
 | `SigningReceipt` | 1 winner, 2 checks root, 3 unanimous opening votes, 4 signature, 5 release acknowledgments |
@@ -421,15 +427,17 @@ The integer keys below are local to the named type. Wire enums follow the Rust `
 | `FinalityPacket` | 1 version, 2 Simplex block, 3 V8 summary, 4 certified digest, 5 certificate, 6 proposer seal, 7 transaction root, 8 pending root, 9 receipt root, 10 compact receipts, 11 fast-plane fields. Capped at 8 MiB |
 | `HeadReport` | 1 chain, 2 height, 3 digest, 4 challenge, 5 action, 6 validator public key, 7 signature |
 | `DAcmeReplicaAttestation` | 11 CAA observation time in Unix seconds, included in the signed message. Signed-genesis issuance requires a positive, fresh time. The message and replay domains are `QTN-DACME-CHAIN-V21\|` and `QTN-DACME-DIGEST-V21\|` |
-| `SystemPrimitivePayload` | `AuthorizeThresholdFee` uses 65 request signing digest, 66 maximum Gas and 67 valid-through height. `ReportThresholdFraud` uses 68 encoded `FraudEvidence`. `ProposeCommitteeRotation` uses 69 consent, required with signed genesis |
+| `SystemPrimitivePayload` | `AuthorizeThresholdFee` uses 65 request signing digest, 66 maximum Gas and 67 valid-through height. `ReportThresholdFraud` uses 68 encoded `FraudEvidence`. `ProposeCommitteeRotation` uses 69 consent, required with signed genesis. `RequestThresholdX509Cert` also signs 70 leaf profile, 71 URI SANs and 72 email SANs |
 | `PendingSyscallEntry` | 1 context, 2 debited account, 3 paid Gas, 4 next attempt, 5 attempt deadline, 6 previous digest, 7 signing, 8 derivation, 9 valid-through height, 10 specification, 11 fee digest, 12 CRL metadata |
-| `AuthorizedOrderSpec` | 1–4 issuer country, organization, CN and SKI, 5 entropy, 6 issue time, 7 days, 8 subject key, 9 CN, 10 DNS names, 11 registration, 12 SMT path, 13 transaction index, 14 CDP, 15 AIA, 16 evidence digest, 17 TBS SHA-256, 18 CAA deadline in seconds |
+| `AuthorizedOrderSpec` | 1–4 issuer country, organization, CN and SKI, 5 entropy, 6 issue time, 7 days, 8 subject key, 9 CN, 10 DNS names, 11 registration, 12 SMT path, 13 transaction index, 14 CDP, 15 AIA, 16 evidence digest, 17 TBS SHA-256, 18 CAA deadline in seconds, 19 profile, 20 URI SANs, 21 email SANs, 22 previous identity records (nullable, in URI order) |
 | `Accounting` | 1 master usage, 2 ICA bundle high-water mark, 3 root bundle high-water mark, 4 rotation sequences, 5 signed genesis, 6 latest CRLs by issuer |
 
 ### 6.2 State, evidence and transcripts
 
 - The order execution entry is key 12 in the domain call and 13 in `QueuedThresholdSyscallRepr`. The receipt kind is 1 for vetKD, 2 for leaf issuance, 3 for failure, 4 for CRL publication or 5 for expiry. Key 8 carries leaf DER or, for kind 4, canonical CBOR of the CRL metadata and signature. Keys 10–13 cover caller, error, refunded Gas and debited account.
-- The certificate record uses key 8 for the pending call. The SMT leaf discriminator is `0x03` followed by its big-endian u64 call ID. The `QTPR` registration extension, `QTCT` SMT proof and append-only CT MMB serve distinct purposes. Successful delivery activates the pending record. A failed order preserves any prior revocation, otherwise it closes with reason 5.
-- `GlobalEconomicsState` key 17 commits accounting. `THIST` uses a 32-byte record ID and value tag `0x0f`. `ReshareSession` keys 11–13 bind the rotation ID, transport keys and pair roots. Evidence covers signed header conflicts, invalid share proofs, objectively disputed ciphertext openings and vetKD pair commitments. A timeout alone cannot establish fraud.
-- Protocol hashing uses SHA3-256 over `QTN-THRESHOLD-21|`, a two-byte big-endian ASCII domain length, the domain and canonical CBOR. Relevant domains include `Request`, `X509Serial`, `IssuerKey`, `Authorization`, `BatchContext`, `SigningDecision`, `OpenWinner`, `ReleaseAck`, `VetKdMaster`, `VetKdDecision`, `VetKdShareHeader`, `PairRoot`, `PairSession`, `VetKdAggregatedReceipt` and `SlashEvent`. `COSE_Sign1` votes use context `qtn-threshold-21` and external AAD derived from `IdentityVote` over version, node ID and purpose. Signed reports use `QTN-THRESHOLD-21-HEAD`. Validator peers negotiate the `QTN-P2P-VALIDATOR-V21` namespace. The local directory marker uses `ValidatorDirectory` and binds version, schema, genesis digest and validator key.
+- The certificate record uses key 8 for the pending call. The SMT leaf discriminator is `0x03` followed by its big-endian u64 call ID. The `QTPR` registration extension, `QTCT` SMT proof and append-only CT MMB serve distinct purposes. Successful delivery activates the pending record. A cancellation keeps compact keys 7 (reason) and 8 (call ID), using SMT tag `0x04` followed by the big-endian call ID and one reason byte. Unissued serials stay reserved and never enter the public CRL. The CRL snapshot height is the signed request’s enqueue height.
+- `GlobalEconomicsState` key 17 commits accounting. `THIST` uses a 32-byte record ID and value tag `0x0f`. `ReshareSession` keys 11–14 bind the rotation ID, transport keys, pair roots and versions. Pair versions use `CommitteeEpochState` key 11 and `RotationConsent` key 6. `PairVersions` commits the epoch and both maps. Evidence covers signed header conflicts, invalid share proofs, objectively disputed ciphertext openings and vetKD pair commitments. A timeout alone cannot establish fraud.
+- Protocol hashing uses SHA3-256 over `QTN-THRESHOLD-21|`, a two-byte big-endian ASCII domain length, the domain and canonical CBOR. Relevant domains include `Request`, `X509Serial`, `IssuerKey`, `Authorization`, `BatchContext`, `SigningDecision`, `LockSelection`, `OpenWinner`, `ReleaseAck`, `VetKdMaster`, `VetKdDecision`, `VetKdShareHeader`, `VetKdShareInput`, `PairRoot`, `PairSession`, `VetKdAggregatedReceipt` and `SlashEvent`. `COSE_Sign1` votes use context `qtn-threshold-21` and external AAD derived from `IdentityVote` over version, node ID and purpose. Signed reports use `QTN-THRESHOLD-21-HEAD`. Validator peers negotiate the `QTN-P2P-VALIDATOR-V21` namespace. The local directory marker uses `ValidatorDirectory` and binds version, schema, genesis digest and validator key.
+- `InvalidVetKdShareProof` uses keys 2 anchor, 11 input and 12 contribution. The derivation history record commits the `VetKdShareInput` digest at key 8. Its preimage uses keys 1 session input hash, 2 scope, 3 identity, 4 ciphertext u and 5 transport key. Both invalid-share variants require an exact signed proof digest. Malformed bytes signed by the member can establish fraud. A reporter’s alteration, missing input or verifier fault cannot.
+- Local vault domains `VaultNonce`, `VaultDelivery` and `QTN-THRESHOLD-21-VAULT-MATERIAL|` separate encrypted nonce and complaint records. A response requires the recipient’s signed `CiphertextDoesNotOpen` claim and the retained ciphertext path.
 - Validator channel IDs reserve 5 for resharing, 6 for signing, 7 for offline MPC and 8 for vetKD. See [the node library](../crates/qtn-node/src/signer_worker.rs) for the steps requiring a new authorization.

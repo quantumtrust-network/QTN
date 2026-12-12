@@ -1,5 +1,5 @@
-//! Reference circuit using authenticated, one-use preprocessing. Deliberately
-//! serialized. This is a baseline for protocol review, not a throughput target.
+//! Reference circuit with authenticated, one-use preprocessing and
+//! layer-batched openings. Offline production remains a separate cost.
 use super::*;
 use qtn_core::{
     dkg::PqKeyTranscript,
@@ -11,7 +11,7 @@ use std::collections::VecDeque;
 type Bit = Auth<Binary>;
 type Word = Auth<Fq6>;
 
-/// Exact gate inventory of this serialized circuit. One extra A2B
+/// Gate inventory of this circuit. One extra A2B
 /// candidate costs 23 daBits and 23 AND gates. Sampling may exhaust any
 /// finite inventory, in which case the attempt must abort.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,8 +35,18 @@ impl ResourcePlan {
             .ok_or("daBit count overflow")?;
         // Compare the candidate, add the public difference, reduce mod q,
         // select, compare with the norm bound, and accumulate hint weight.
+        let mut rows = K * 256;
+        let mut hint_gates = 0;
+        let mut width = 1;
+        while rows > 1 {
+            rows = rows.div_ceil(2);
+            hint_gates += rows * width;
+            width += 1;
+        }
         let binary_triples = dabits
-            .checked_add((23 + 24 + 23 + 23) * conversions + z + v + 11 * v + 12 * slots)
+            .checked_add(
+                (23 + 24 + 23 + 23) * conversions + z + v + (hint_gates + width + 1) * slots,
+            )
             .ok_or("triple count overflow")?;
         Ok(Self {
             input_masks: z,
@@ -49,6 +59,7 @@ impl ResourcePlan {
 /// Secret masks for one party. A rejection consumes every item it has touched.
 pub struct Inventory {
     session: Hash,
+    started: bool,
     alpha: Zeroizing<Fq6>,
     beta: Zeroizing<Binary>,
     triples: VecDeque<AuthenticatedTriple<Binary>>,
@@ -59,6 +70,7 @@ impl Inventory {
     pub fn initialize<T: MpcTransport>(p: &mut LocalMpcParticipant<T>) -> Result<Self, String> {
         Ok(Self {
             session: p.session,
+            started: false,
             alpha: Zeroizing::new(p.random_shares::<Fq6>(1)?[0]),
             beta: Zeroizing::new(p.random_shares::<Binary>(1)?[0]),
             triples: VecDeque::new(),
@@ -73,7 +85,7 @@ impl Inventory {
         bits: usize,
         masks: usize,
     ) -> Result<(), String> {
-        if p.session != self.session {
+        if p.session != self.session || self.started || p.failed {
             return Err("incompatible preprocessing".into());
         }
         // The VSS and daBit calls each have a wire-size limit. A signing
@@ -111,9 +123,12 @@ impl Inventory {
         Ok(())
     }
 }
+/// Accumulate opening checks in transcript order. Every public branch is
+/// preceded by a flush. A failed check poisons the participant.
 struct Circuit<'a, T> {
     p: &'a mut LocalMpcParticipant<T>,
     inv: &'a mut Inventory,
+    pending: Zeroizing<Vec<Binary>>,
 }
 impl<T: MpcTransport> Circuit<'_, T> {
     fn constant(&self, b: bool) -> Bit {
@@ -122,80 +137,197 @@ impl<T: MpcTransport> Circuit<'_, T> {
     fn not(&self, x: &Bit) -> Bit {
         x.add(&self.constant(true))
     }
-    fn and(&mut self, x: &Bit, y: &Bit) -> Result<Bit, String> {
-        let t = self
-            .inv
-            .triples
-            .pop_front()
-            .ok_or("exhausted binary triples")?;
-        self.p.multiply(*self.inv.beta, x, y, t)
+    fn flush(&mut self) -> Result<(), String> {
+        if !self.pending.is_empty() {
+            self.p.check_residuals(&self.pending)?;
+            self.pending.zeroize();
+        }
+        Ok(())
     }
-    fn or(&mut self, x: &Bit, y: &Bit) -> Result<Bit, String> {
-        Ok(x.add(y).add(&self.and(x, y)?))
+
+    // One common opening per bounded layer fragment, with both Beaver
+    // differences ordered by coefficient. 8,191 pairs leave room for salt.
+    fn and_layer(&mut self, operands: &[(&Bit, &Bit)]) -> Result<Vec<Bit>, String> {
+        let mut results = Vec::with_capacity(operands.len());
+        for chunk in operands.chunks(8191) {
+            let mut gates = Vec::with_capacity(chunk.len());
+            let mut diffs = Vec::with_capacity(2 * chunk.len());
+            for &(x, y) in chunk {
+                let AuthenticatedTriple([a, b, c]) = self
+                    .inv
+                    .triples
+                    .pop_front()
+                    .ok_or("exhausted binary triples")?;
+                diffs.extend([x.sub(&a), y.sub(&b)]);
+                gates.push((a, b, c));
+            }
+            let points = Zeroizing::new(diffs.iter().map(|x| x.x).collect::<Vec<_>>());
+            let opened = Zeroizing::new(self.p.open(&points)?);
+            let beta = *self.inv.beta;
+            self.pending.extend(
+                diffs
+                    .iter()
+                    .zip(opened.iter())
+                    .map(|(x, &v)| x.mac.sub(beta.mul(v))),
+            );
+            for ((a, b, c), de) in gates.into_iter().zip(opened.chunks_exact(2)) {
+                results.push(
+                    c.add(&b.scale(de[0]))
+                        .add(&a.scale(de[1]))
+                        .add(&Auth::public(beta, de[0].mul(de[1]))),
+                );
+            }
+        }
+        Ok(results)
     }
-    fn lt(&mut self, bits: &[Bit], bound: u32) -> Result<Bit, String> {
-        let mut borrow = self.constant(false);
-        for (i, x) in bits.iter().enumerate() {
-            let nx = self.not(x);
-            borrow = if (bound >> i) & 1 == 0 {
-                self.and(&nx, &borrow)?
-            } else {
-                self.or(&nx, &borrow)?
-            };
+
+    // Ripple across bits, never across coefficients. Each lane may have
+    // a different public constant (e.g. the offset after unmasking).
+    fn lt(&mut self, bits: &[Vec<Bit>], bounds: &[u32]) -> Result<Vec<Bit>, String> {
+        let mut borrow: Vec<_> = bits.iter().map(|_| self.constant(false)).collect();
+        for i in 0..bits[0].len() {
+            let nx: Vec<_> = bits.iter().map(|v| self.not(&v[i])).collect();
+            let mut next = self.and_layer(&nx.iter().zip(&borrow).collect::<Vec<_>>())?;
+            for (j, x) in next.iter_mut().enumerate() {
+                if (bounds[j] >> i) & 1 != 0 {
+                    *x = x.add(&nx[j]).add(&borrow[j]);
+                }
+            }
+            borrow = next;
         }
         Ok(borrow)
     }
-    fn plus(&mut self, bits: &[Bit], value: u32) -> Result<Vec<Bit>, String> {
-        let mut carry = self.constant(false);
-        let mut result = Vec::new();
-        for (i, x) in bits.iter().enumerate() {
-            let set = (value >> i) & 1 != 0;
-            result.push(x.add(&carry).add(&self.constant(set)));
-            carry = if set {
-                self.or(x, &carry)?
-            } else {
-                self.and(x, &carry)?
-            };
+    fn plus(&mut self, bits: &[Vec<Bit>], values: &[u32]) -> Result<Vec<Vec<Bit>>, String> {
+        let mut carry: Vec<_> = bits.iter().map(|_| self.constant(false)).collect();
+        let mut out: Vec<_> = bits
+            .iter()
+            .map(|v| Vec::with_capacity(v.len() + 1))
+            .collect();
+        for i in 0..bits[0].len() {
+            let mut next =
+                self.and_layer(&bits.iter().map(|v| &v[i]).zip(&carry).collect::<Vec<_>>())?;
+            for (j, x) in next.iter_mut().enumerate() {
+                let set = (values[j] >> i) & 1 != 0;
+                let sum = bits[j][i].add(&carry[j]);
+                out[j].push(sum.add(&self.constant(set)));
+                if set {
+                    *x = x.add(&sum);
+                }
+            }
+            carry = next;
         }
-        result.push(carry);
-        Ok(result)
-    }
-    fn a2b(&mut self, x: &Word) -> Result<Vec<Bit>, String> {
-        loop {
-            let mut r = Auth::public(*self.inv.alpha, Fq6::ZERO);
-            let mut bits = Vec::with_capacity(23);
-            for i in 0..23 {
-                let (a, b) = self
-                    .inv
-                    .bits
-                    .pop_front()
-                    .ok_or("exhausted daBits")?
-                    .into_parts();
-                r = r.add(&a.scale(Fq6::from_base(1 << i)));
-                bits.push(b);
-            }
-            let ok = self.lt(&bits, Q as u32)?;
-            if !self.p.checked_open(*self.inv.beta, &[ok])?[0].bit()? {
-                continue;
-            }
-            let opened = self.p.checked_open(*self.inv.alpha, &[x.sub(&r)])?[0];
-            if opened.0[1..] != [0; 5] {
-                return Err("outside prime field".into());
-            }
-            let sum = self.plus(&bits, opened.0[0] as u32)?;
-            let reduced = self.plus(&sum, (1 << 24) - Q as u32)?;
-            let mut result = Vec::new();
-            for i in 0..23 {
-                let flag = self.and(&reduced[24], &sum[i].add(&reduced[i]))?;
-                result.push(sum[i].add(&flag));
-            }
-            return Ok(result);
+        for (v, c) in out.iter_mut().zip(carry) {
+            v.push(c);
         }
+        Ok(out)
     }
-    fn within(&mut self, x: &Word, shift: i64, limit: i32) -> Result<Bit, String> {
-        let offset = Word::public(*self.inv.alpha, Fq6::at(mod_q(shift) as u32));
-        let bits = self.a2b(&x.add(&offset))?;
-        self.lt(&bits, limit as u32)
+
+    fn a2b(&mut self, words: &[Word]) -> Result<Vec<Vec<Bit>>, String> {
+        let mut masks = Vec::with_capacity(words.len());
+        let mut bits = Vec::with_capacity(words.len());
+        while bits.len() < words.len() {
+            let n = words.len() - bits.len();
+            let mut candidates = Vec::with_capacity(n);
+            let mut random = Vec::with_capacity(n);
+            for _ in 0..n {
+                let mut r = Auth::public(*self.inv.alpha, Fq6::ZERO);
+                let mut lane = Vec::with_capacity(23);
+                for i in 0..23 {
+                    let (a, b) = self
+                        .inv
+                        .bits
+                        .pop_front()
+                        .ok_or("exhausted daBits")?
+                        .into_parts();
+                    r = r.add(&a.scale(Fq6::from_base(1 << i)));
+                    lane.push(b);
+                }
+                random.push(r);
+                candidates.push(lane);
+            }
+            let valid = self.lt(&candidates, &vec![Q as u32; n])?;
+            self.flush()?;
+            let flags = self.p.checked_open(*self.inv.beta, &valid)?;
+            for ((r, b), ok) in random.into_iter().zip(candidates).zip(flags) {
+                if ok.bit()? {
+                    masks.push(r);
+                    bits.push(b);
+                }
+            }
+        }
+        let masked: Vec<_> = words.iter().zip(masks).map(|(x, r)| x.sub(&r)).collect();
+        let offsets = Zeroizing::new(self.p.checked_open(*self.inv.alpha, &masked)?);
+        if offsets.iter().any(|x| x.0[1..] != [0; 5]) {
+            return Err("outside prime field".into());
+        }
+        let offsets = Zeroizing::new(offsets.iter().map(|x| x.0[0] as u32).collect::<Vec<_>>());
+        let mut sum = self.plus(&bits, &offsets)?;
+        let reduced = self.plus(&sum, &vec![(1 << 24) - Q as u32; words.len()])?;
+        let mut differences = Vec::with_capacity(words.len() * 23);
+        for (s, r) in sum.iter_mut().zip(&reduced) {
+            s.truncate(23);
+            differences.extend(s.iter().zip(r).map(|(x, y)| x.add(y)));
+        }
+        let pairs: Vec<_> = differences
+            .iter()
+            .enumerate()
+            .map(|(i, x)| (&reduced[i / 23][24], x))
+            .collect();
+        let deltas = self.and_layer(&pairs)?;
+        for (x, d) in sum.iter_mut().flatten().zip(deltas) {
+            *x = x.add(&d);
+        }
+        Ok(sum)
+    }
+    // Balanced reductions keep a single hint or a rejected coefficient
+    // from inducing a linear chain of dependent network operations.
+    fn all_bits(&mut self, mut bits: Vec<Bit>) -> Result<Bit, String> {
+        while bits.len() > 1 {
+            let mut next = self.and_layer(
+                &bits
+                    .chunks_exact(2)
+                    .map(|p| (&p[0], &p[1]))
+                    .collect::<Vec<_>>(),
+            )?;
+            if bits.len() % 2 != 0 {
+                next.push(bits.pop().unwrap());
+            }
+            bits = next;
+        }
+        bits.pop().ok_or_else(|| "empty bit reduction".into())
+    }
+    fn hint_count(&mut self, hints: Vec<Bit>) -> Result<Vec<Bit>, String> {
+        let mut rows: Vec<_> = hints.into_iter().map(|x| vec![x]).collect();
+        while rows.len() > 1 {
+            let width = rows[0].len();
+            if rows.len() % 2 != 0 {
+                rows.push((0..width).map(|_| self.constant(false)).collect());
+            }
+            let mut next: Vec<_> = rows
+                .chunks_exact(2)
+                .map(|_| Vec::with_capacity(width + 1))
+                .collect();
+            let mut carry: Vec<_> = next.iter().map(|_| self.constant(false)).collect();
+            for bit in 0..width {
+                // maj(a,b,c) = c XOR ((a XOR c) AND (b XOR c))
+                let mut x = Vec::new();
+                let mut y = Vec::new();
+                for ((p, c), out) in rows.chunks_exact(2).zip(&carry).zip(&mut next) {
+                    out.push(p[0][bit].add(&p[1][bit]).add(c));
+                    x.push(p[0][bit].add(c));
+                    y.push(p[1][bit].add(c));
+                }
+                let delta = self.and_layer(&x.iter().zip(&y).collect::<Vec<_>>())?;
+                for (c, d) in carry.iter_mut().zip(delta) {
+                    *c = c.add(&d);
+                }
+            }
+            for (v, c) in next.iter_mut().zip(carry) {
+                v.push(c);
+            }
+            rows = next;
+        }
+        rows.pop().ok_or_else(|| "empty hint reduction".into())
     }
     fn accept(
         &mut self,
@@ -204,33 +336,47 @@ impl<T: MpcTransport> Circuit<'_, T> {
         w1: &[Poly; K],
         ct0: &[Poly; K],
     ) -> Result<bool, String> {
-        let mut ok = self.constant(vec_inf_norm(ct0) < GAMMA2);
+        let mut words = Vec::new();
+        let mut bounds = Vec::new();
+        let mut test = |x: &Word, shift: i64, limit: i32| {
+            let offset = Word::public(*self.inv.alpha, Fq6::at(mod_q(shift) as u32));
+            words.push(x.add(&offset));
+            bounds.push(limit as u32);
+        };
         for x in z {
-            let good = self.within(x, (GAMMA1 - BETA - 1) as i64, 2 * (GAMMA1 - BETA) - 1)?;
-            ok = self.and(&ok, &good)?;
+            test(x, (GAMMA1 - BETA - 1) as i64, 2 * (GAMMA1 - BETA) - 1);
         }
-        let mut count: Vec<_> = (0..11).map(|_| self.constant(false)).collect();
         for (i, x) in v.iter().enumerate() {
-            let high = w1[i / 256].0[i % 256];
-            let center = -(high as i64) * (2 * GAMMA2) as i64;
-            let good = self.within(
+            let center = -(w1[i / 256].0[i % 256] as i64) * (2 * GAMMA2) as i64;
+            test(
                 x,
                 center + (GAMMA2 - BETA - 1) as i64,
                 2 * (GAMMA2 - BETA) - 1,
-            )?;
-            ok = self.and(&ok, &good)?;
-            let extra = i32::from(high == 0);
-            let shift = center + (GAMMA2 - 1 + extra) as i64 + ct0[i / 256].0[i % 256] as i64;
-            let same = self.within(x, shift, 2 * GAMMA2 + extra)?;
-            let mut carry = self.not(&same);
-            for bit in &mut count {
-                let next = self.and(bit, &carry)?;
-                *bit = bit.add(&carry);
-                carry = next;
-            }
+            );
         }
-        let hints = self.lt(&count, OMEGA as u32 + 1)?;
-        let valid = self.and(&ok, &hints)?;
+        for (i, x) in v.iter().enumerate() {
+            let high = w1[i / 256].0[i % 256];
+            let center = -(high as i64) * (2 * GAMMA2) as i64;
+            let extra = i32::from(high == 0);
+            test(
+                x,
+                center + (GAMMA2 - 1 + extra) as i64 + ct0[i / 256].0[i % 256] as i64,
+                2 * GAMMA2 + extra,
+            );
+        }
+        let bits = self.a2b(&words)?;
+        let mut tests = self.lt(&bits, &bounds)?;
+        let differences = tests
+            .split_off(z.len() + v.len())
+            .iter()
+            .map(|x| self.not(x))
+            .collect();
+        let count = self.hint_count(differences)?;
+        let hints = self.lt(&[count], &[OMEGA as u32 + 1])?;
+        tests.extend(hints);
+        tests.push(self.constant(vec_inf_norm(ct0) < GAMMA2));
+        let valid = self.all_bits(tests)?;
+        self.flush()?;
         self.p.checked_open(*self.inv.beta, &[valid])?[0].bit()
     }
 }
@@ -290,7 +436,9 @@ pub fn check_batch<T: MpcTransport>(
     inputs: Zeroizing<Vec<Vec<u64>>>,
 ) -> Result<Option<Winner>, String> {
     let decision = hash("SigningDecision", d)?;
-    if inv.session != decision
+    if inv.started
+        || p.failed
+        || inv.session != decision
         || p.session != decision
         || p.ids != d.participants
         || inputs.len() != w1.len()
@@ -302,19 +450,34 @@ pub fn check_batch<T: MpcTransport>(
     {
         return Err("incompatible signing material".into());
     }
+    inv.started = true;
     let mu = compute_mu(&tr.tr, msg, ctx);
     for ((&slot, bytes), input) in d.batch.slot_indices.iter().zip(w1).zip(inputs.iter()) {
         let challenge = compute_c_tilde(&mu, bytes);
         let c = sample_in_ball(&challenge);
         let ct = std::array::from_fn(|i| poly_mul(&c, &tr.t_full[i]));
         let ct0 = std::array::from_fn(|i| poly_mul(&c, &tr.t0[i]));
-        let mut z = Vec::with_capacity(L * 256);
+        let mut masks = Vec::with_capacity(input.len());
+        let mut delta = Zeroizing::new(Vec::with_capacity(input.len()));
         for &v in input {
             let mask = inv.masks.pop_front().ok_or("exhausted input masks")?;
-            z.push(p.bind_input(*inv.alpha, Fq6::from_base(v), mask)?);
+            delta.push(Fq6::from_base(v).sub(mask.x));
+            masks.push(mask);
         }
+        let opened = Zeroizing::new(p.open(&delta)?);
+        let z: Vec<_> = masks
+            .into_iter()
+            .zip(opened.iter())
+            .map(|(mask, &d)| mask.add(&Word::public(*inv.alpha, d)))
+            .collect();
         let v = apply_matrix(tr, &z, *inv.alpha, &ct);
-        if (Circuit { p, inv }).accept(&z, &v, &w1_decode(bytes), &ct0)? {
+        if (Circuit {
+            p,
+            inv,
+            pending: Zeroizing::new(Vec::new()),
+        })
+        .accept(&z, &v, &w1_decode(bytes), &ct0)?
+        {
             return Ok(Some(Winner {
                 slot,
                 decision: Id::new(decision),
@@ -384,10 +547,161 @@ fn accounting_covers_all_three_comparisons_and_rejected_candidates() {
     let base = ResourcePlan::for_batch(1, 0).unwrap();
     assert_eq!(base.input_masks, 1280);
     assert_eq!(base.dabits, 100096);
-    assert_eq!(base.binary_triples, 4352 * 116 + 2816 + 1536 * 11 + 12);
+    assert_eq!(base.binary_triples, 4352 * 116 + 2816 + 3070 + 13);
     let full = ResourcePlan::for_batch(6, 17).unwrap();
     assert_eq!(full.binary_triples, base.binary_triples * 6 + 17 * 23);
     assert_eq!(full.dabits, base.dabits * 6 + 17 * 23);
     assert!(ResourcePlan::for_batch(1, usize::MAX).is_err());
     assert!(ResourcePlan::for_batch(7, 0).is_err());
+}
+
+/// End-to-end online circuit test. Fixed public preprocessing is a test vector
+/// only. No protocol secrets, key material or pools from a live network.
+#[test]
+fn full_slot_over_nine_signed_links_checks_and_releases_one_winner() {
+    use fips204::{
+        ml_dsa_65,
+        traits::{KeyGen, SerDes},
+    };
+    use qtn_core::{
+        committee::ThresholdKeySlot,
+        dkg::run_distributed_keygen,
+        shamir::{lagrange_coefficients, share_poly_vec},
+        threshold::{AttemptContext, BatchContext, OrderContext},
+    };
+    use std::sync::{mpsc::channel, Arc, Barrier};
+    let mut rng = ChaCha20Rng::seed_from_u64(21);
+    let (tr, replicas) = run_distributed_keygen("online-test", 9, 13, &mut rng);
+    let msg = b"protocol 21 circuit vector";
+    let ids: Vec<u32> = (1..=9).collect();
+    let lambdas = lagrange_coefficients(&ids);
+    // Zero nonce is used solely to obtain a deterministic accepting vector
+    // with known high bits under a throwaway test key.
+    let w1 = [0u8; W1_BYTES];
+    let challenge = sample_in_ball(&compute_c_tilde(&compute_mu(&tr.tr, msg, b""), &w1));
+    let z = Zeroizing::new(std::array::from_fn::<_, L, _>(|k| {
+        ids.iter().fold(Poly::ZERO, |a, id| {
+            a.add(&poly_mul(&challenge, &replicas[id].s1_share[k]).scale(lambdas[id]))
+        })
+    }));
+    let inputs = share_poly_vec(&z, 5, 9, &mut rng);
+    let tr = Arc::new(tr);
+    let id = Id::new([7; 32]);
+    let decision = SigningDecision {
+        batch: BatchContext {
+            attempt: AttemptContext {
+                order: OrderContext {
+                    version: 21,
+                    chain_id: "online-test".into(),
+                    key_slot: ThresholdKeySlot::Ica,
+                    key_id: id,
+                    call_id: 1,
+                    enqueued_height: 1,
+                    expires_at_height: 151,
+                    request_digest: id,
+                },
+                exec_epoch: 1,
+                roster_root: id,
+                attempt: 0,
+                authorization_id: id,
+                policy_version: 21,
+            },
+            bundle_id: 1,
+            manifest_root: id,
+            batch_idx: 0,
+            slot_indices: vec![0],
+            mpc_material_root: id,
+        },
+        senders: ids.clone(),
+        participants: ids.clone(),
+        headers: BTreeMap::new(),
+        ready_root: id,
+        previous_result_digest: id,
+    };
+    let session = hash("SigningDecision", &decision).unwrap();
+    let (channels, receivers): (Vec<_>, Vec<_>) = (0..9).map(|_| channel()).unzip();
+    let barrier = Arc::new(Barrier::new(9));
+    let mut pks = BTreeMap::new();
+    let mut sks = Vec::new();
+    for &i in &ids {
+        let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&[i as u8; 32]);
+        pks.insert(i, pk.into_bytes());
+        sks.push(Zeroizing::new(sk.into_bytes()));
+    }
+    let mut threads = Vec::new();
+    for ((i, rx), sk) in ids.into_iter().zip(receivers).zip(sks) {
+        let link = super::tests::Link {
+            channels: channels.clone(),
+            rx,
+            barrier: barrier.clone(),
+        };
+        let mut p = LocalMpcParticipant::new(i, 4, session, pks.clone(), sk, link).unwrap();
+        let input = Zeroizing::new(vec![inputs[&i]
+            .iter()
+            .flat_map(|x| x.0.map(|v| v as u64))
+            .collect()]);
+        let tr = Arc::clone(&tr);
+        let decision = decision.clone();
+        threads.push(std::thread::spawn(move || {
+            let mut inv = Inventory::initialize(&mut p).unwrap();
+            let plan = ResourcePlan::for_batch(1, 32).unwrap();
+            let mut shared_rng = ChaCha20Rng::seed_from_u64(71);
+            let alpha = *inv.alpha;
+            let beta = *inv.beta;
+            for _ in 0..plan.input_masks {
+                inv.masks
+                    .push_back(Auth::public(alpha, Fq6::sample(&mut shared_rng)));
+            }
+            for _ in 0..plan.dabits {
+                let bit = u32::from(shared_rng.random::<bool>());
+                inv.bits.push_back(DaBit {
+                    arithmetic: Auth::public(alpha, Fq6::at(bit)),
+                    binary: Auth::public(beta, Binary::at(bit)),
+                });
+            }
+            for _ in 0..plan.binary_triples {
+                let a = Binary::sample(&mut shared_rng);
+                let b = Binary::sample(&mut shared_rng);
+                inv.triples.push_back(AuthenticatedTriple(
+                    [a, b, a.mul(b)].map(|v| Auth::public(beta, v)),
+                ));
+            }
+            let start = std::time::Instant::now();
+            let before = p.round;
+            let winner = check_batch(&mut p, &mut inv, &decision, &tr, msg, b"", &[w1], input)
+                .unwrap()
+                .expect("accepting test vector");
+            assert_eq!(winner.slot, 0);
+            assert_eq!(inv.bits.len(), inv.triples.len());
+            let vote =
+                sign_threshold_vote(i, "OpenWinner", &winner.digest().unwrap(), &p.sk).unwrap();
+            // Approval signatures are a separate exchange over the frozen root.
+            let permits = p.all(Binary::DOMAIN, 7, &vote).unwrap();
+            let votes = p
+                .ids
+                .iter()
+                .copied()
+                .zip(
+                    permits
+                        .iter()
+                        .map(|v| serde_bytes::ByteBuf::from(v.to_vec())),
+                )
+                .collect();
+            let out =
+                release_winner(&mut p, &inv, winner, &votes, &tr, msg, b"", |_| Ok(())).unwrap();
+            assert!(p.failed);
+            assert!(p.round - before < 2048);
+            if i == 1 {
+                eprintln!(
+                    "nine-party online vector: {} exchanges, {:?}",
+                    p.round - before,
+                    start.elapsed()
+                );
+            }
+            assert!(release_gate_accepts(&tr, msg, b"", &out.signature));
+            out.signature
+        }));
+    }
+    let signatures: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+    assert!(signatures.windows(2).all(|p| p[0] == p[1]));
 }

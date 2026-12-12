@@ -3,7 +3,7 @@
 **[English](multi-node-architecture-rfc.md) | [简体中文](multi-node-architecture-rfc.zh-CN.md)** · [Whitepaper](whitepaper.md) · [Blueprint](blueprint.md) · [Governance & Roles](governance-and-roles.md) · [User Guide](user-guide.md) · [AccountId Spec](account-id-design.md) · [API Reference](api-reference.md)
 
 - **Status**: **Implemented (M1, M2, M3 & M4 Completed on `main`)** — Ready for First Public Multi-Host Testnet Launch (External Audit & Track A HSM/CCADB Certification Gate Mainnet)
-- **Baseline**: `qtn-core v0.5.0` + `qtn-zk v0.5.0` + `qtn-mpc v0.5.0` + `qtn-node v0.5.0` (`STORAGE_SCHEMA_VERSION = 12`, [RFC-002](storage-architecture-rfc.md) Four-Pillar Storage)
+- **Baseline**: `qtn-core v0.5.0` + `qtn-zk v0.5.0` + `qtn-mpc v0.5.0` + `qtn-node v0.5.0` (`STORAGE_SCHEMA_VERSION = 13`, [RFC-002](storage-architecture-rfc.md) Four-Pillar Storage)
 - **Core Stack**:
   - **Zero-Knowledge Proofs**: **Plonky3** (pure-Rust native AIR STARKs over Goldilocks + Poseidon2; post-quantum, transparent, no trusted setup)
   - **Multi-Host BFT Consensus, P2P & Storage**: **Commonware `2026.11.0`** (`commonware-consensus::simplex`, `commonware-p2p`, `commonware-runtime` deterministic + `storage::faulty` simulator, `commonware-storage` four-pillar `qmdb::current` + `mmb::full` + `archive` + `fixed::Journal`)
@@ -128,7 +128,7 @@ A full 18-slot bundle can be rejected by ordinary FIPS 204 sampling. The simulat
 A low agreement rate can prompt a local retry with a fresh bundle. It supplies no evidence of an individual fault.
 
 
-Protocol 21 binds a signed header to a batch, commitment list, proof and ciphertext root. The ledger requires matching `DeliveryReady` votes and a unique finalized decision before private rejection checks.
+Protocol 21 binds a signed header to a batch, commitment list, proof and ciphertext root. Before private rejection checks the ledger requires matching `DeliveryReady` votes, unanimous `LockSelection` votes over the exact participant set and a unique finalized decision. A finalized rejection renews the next batch for at most 30 slots.
 
 ---
 
@@ -232,7 +232,7 @@ The monolithic `qtn-core` daemon splits into three independent binaries with str
    - Forwards the implemented chain and proof routes, including `/chain/threshold/*`. The complete local ACME and PKI surface runs in the isolated `qtn-core` simulator.
    - Holds zero private key shares, generates zero plaintext nonces, and cannot execute privileged `SystemOp` mutations; any number of stateless gateways can be deployed horizontally.
 
-### 4.3 On-Chain Committee Epoch & Slashing State Machine (`STORAGE_SCHEMA_VERSION = 12`)
+### 4.3 On-Chain Committee Epoch & Slashing State Machine (`STORAGE_SCHEMA_VERSION = 13`)
 
 `QuantumTrustChain` tracks a unified `CommitteeEpochState` for each managed threshold key slot (`Root`, `ICA`, `VetKD`), committed inside `aux_root` and fully deterministic under `replay_block` and `replay_simplex_block`:
 
@@ -246,7 +246,7 @@ The monolithic `qtn-core` daemon splits into three independent binaries with str
   5. `CommitResharedEpoch { key_slot, epoch_next, new_share_commitment, acc_stark_proof }`;
   6. `ActivateResharedEpoch { key_slot, epoch_next, test_msg_sig }`;
   7. `SubmitSigningFraudProof { bundle_id, slot_idx, culprit_account, evidence }` (`BundleEquivocation`, `PairwiseMaskForgery`, `L1ConsensusEquivocation`; replay protection keys each offense only by the fields its evidence binds, so relabelled evidence cannot slash twice);
-  8. `OpenSigningDispute`, `RespondSigningDispute` and `FinalizeSigningDispute` remain available for the reference protocol. A timeout closes the dispute without penalizing absent signers. `ReportThresholdFraud` carries signed header or delivery evidence for protocol 21.
+  8. `OpenSigningDispute`, `RespondSigningDispute` and `FinalizeSigningDispute` remain available for the reference protocol. A timeout closes the dispute without penalizing absent signers. `ReportThresholdFraud` carries signed headers, anchored ML-DSA or vetKD proof violations, pair conflicts or verified delivery evidence for protocol 21.
 - The ledger verifies evidence against the recorded committee and deduplicates proven offenses. A proven slash is split equally between burning and `INSURANCE_POOL`.
 
 ---

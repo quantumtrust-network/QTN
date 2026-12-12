@@ -789,13 +789,156 @@ pub fn generate_mldsa_trace(
     let perm = p3_goldilocks::default_goldilocks_poseidon2_8();
     use p3_symmetric::Permutation;
 
+    // Share sponges and polynomial reductions touch disjoint rows. Only the
+    // statement sponge and the weighted sum need an ordered prefix pass.
+    use rayon::prelude::*;
+    let mut partials = vec![Fq6::ZERO; witnesses.len()];
+    values[..active_rows * MLDSA_TRACE_WIDTH]
+        .par_chunks_exact_mut(MLDSA_ROWS_PER_BLOCK * MLDSA_TRACE_WIDTH)
+        .zip(p2_inputs[..active_rows].par_chunks_exact_mut(MLDSA_ROWS_PER_BLOCK))
+        .zip(partials.par_iter_mut())
+        .enumerate()
+        .try_for_each(
+            |(blk_idx, ((values, p2_inputs), partial))| -> Result<(), String> {
+                let w = &witnesses[blk_idx];
+                let mut r = 1;
+                let salt_limbs = salt_bytes_to_limbs(&w.salt);
+                // Row 1: S_SHARE_HDR
+                let mut share_state;
+                {
+                    let row = &mut values[r * MLDSA_TRACE_WIDTH..(r + 1) * MLDSA_TRACE_WIDTH];
+                    row[S_SHARE_HDR] = Goldilocks::ONE;
+                    row[COL_BLOCK_IDX] = Goldilocks::from_usize(blk_idx);
+                    let mut inp = [Goldilocks::ZERO; P2_WIDTH];
+                    inp[..P2_RATE].copy_from_slice(&w.meta.header);
+                    p2_inputs[r] = inp;
+                    share_state = perm.permute(inp);
+                    r += 1;
+                }
+
+                // 5 polynomials x (64 S_COEFF + 1 S_POLY_FOLD)
+                let mut block_acc = Fq6::ZERO;
+                for poly_idx in 0..MLDSA_NUM_POLYS {
+                    let mut poly_acc = Fq6::ZERO;
+                    let poly_slice = &w.coeffs[poly_idx * 256..(poly_idx + 1) * 256];
+                    for sub_step in 0..SUB_STEPS_PER_POLY {
+                        let c = &poly_slice[sub_step * P2_RATE..(sub_step + 1) * P2_RATE];
+                        let row = &mut values[r * MLDSA_TRACE_WIDTH..(r + 1) * MLDSA_TRACE_WIDTH];
+                        row[S_COEFF] = Goldilocks::ONE;
+                        row[COL_BLOCK_IDX] = Goldilocks::from_usize(blk_idx);
+                        row[COL_POLY_IDX] = Goldilocks::from_usize(poly_idx);
+                        row[COL_SUB_STEP] = Goldilocks::from_usize(sub_step);
+                        row[POLY_ACC_START..POLY_ACC_START + 6]
+                            .copy_from_slice(&poly_acc.to_goldilocks());
+                        row[BLOCK_ACC_START..BLOCK_ACC_START + 6]
+                            .copy_from_slice(&block_acc.to_goldilocks());
+                        for m in 0..P2_RATE {
+                            fill_mldsa_coeff_lane(row, m, c[m]);
+                        }
+
+                        let mut sums = fq6_mul_unreduced(poly_acc, a4);
+                        for k in 0..6 {
+                            sums[k] += (c[0] as u128) * (a3.0[k] as u128)
+                                + (c[1] as u128) * (a2.0[k] as u128)
+                                + (c[2] as u128) * (a1.0[k] as u128);
+                        }
+                        sums[0] += c[3] as u128;
+                        poly_acc = fill_fq6_reduction(row, sums);
+
+                        let mut inp = share_state;
+                        for m in 0..P2_RATE {
+                            inp[m] += Goldilocks::new(c[m]);
+                        }
+                        p2_inputs[r] = inp;
+                        share_state = perm.permute(inp);
+                        r += 1;
+                    }
+
+                    // S_POLY_FOLD (carries `share_state` unchanged in `p2_inputs[r]`)
+                    {
+                        let row = &mut values[r * MLDSA_TRACE_WIDTH..(r + 1) * MLDSA_TRACE_WIDTH];
+                        row[S_POLY_FOLD] = Goldilocks::ONE;
+                        row[COL_BLOCK_IDX] = Goldilocks::from_usize(blk_idx);
+                        row[COL_POLY_IDX] = Goldilocks::from_usize(poly_idx);
+                        row[POLY_ACC_START..POLY_ACC_START + 6]
+                            .copy_from_slice(&poly_acc.to_goldilocks());
+                        row[BLOCK_ACC_START..BLOCK_ACC_START + 6]
+                            .copy_from_slice(&block_acc.to_goldilocks());
+
+                        let mut sums = fq6_mul_unreduced(block_acc, gamma);
+                        for k in 0..6 {
+                            sums[k] += poly_acc.0[k] as u128;
+                        }
+                        block_acc = fill_fq6_reduction(row, sums);
+                        p2_inputs[r] = share_state;
+                        r += 1;
+                    }
+                }
+
+                // S_SALT0
+                {
+                    let row = &mut values[r * MLDSA_TRACE_WIDTH..(r + 1) * MLDSA_TRACE_WIDTH];
+                    row[S_SALT0] = Goldilocks::ONE;
+                    row[COL_BLOCK_IDX] = Goldilocks::from_usize(blk_idx);
+                    row[BLOCK_ACC_START..BLOCK_ACC_START + 6]
+                        .copy_from_slice(&block_acc.to_goldilocks());
+                    let mut inp = share_state;
+                    for m in 0..P2_RATE {
+                        let word = salt_limbs[m].as_canonical_u64() as u32;
+                        fill_salt_lane(row, m, word);
+                        inp[m] += salt_limbs[m];
+                    }
+                    p2_inputs[r] = inp;
+                    share_state = perm.permute(inp);
+                    r += 1;
+                }
+
+                // S_SALT1
+                {
+                    let row = &mut values[r * MLDSA_TRACE_WIDTH..(r + 1) * MLDSA_TRACE_WIDTH];
+                    row[S_SALT1] = Goldilocks::ONE;
+                    row[COL_BLOCK_IDX] = Goldilocks::from_usize(blk_idx);
+                    row[BLOCK_ACC_START..BLOCK_ACC_START + 6]
+                        .copy_from_slice(&block_acc.to_goldilocks());
+                    let mut inp = share_state;
+                    for m in 0..P2_RATE {
+                        let word = salt_limbs[P2_RATE + m].as_canonical_u64() as u32;
+                        fill_salt_lane(row, m, word);
+                        inp[m] += salt_limbs[P2_RATE + m];
+                    }
+                    p2_inputs[r] = inp;
+                    share_state = perm.permute(inp);
+                    r += 1;
+                }
+
+                // Verify share commitment matches metadata before continuing.
+                let computed_com = [
+                    share_state[0],
+                    share_state[1],
+                    share_state[2],
+                    share_state[3],
+                ];
+                if computed_com != w.meta.commitment {
+                    return Err(format!(
+                        "WITNESS_COMMITMENT_MISMATCH: block {} does not open its public commitment",
+                        blk_idx
+                    ));
+                }
+
+                debug_assert_eq!(r, MLDSA_ROWS_PER_BLOCK - 3);
+                *partial = block_acc;
+                Ok(())
+            },
+        )?;
+
     let mut stmt_state = [Goldilocks::ZERO; P2_WIDTH];
     let mut grand_sum = Fq6::ZERO;
     let mut r = 0usize;
 
     for (blk_idx, w) in witnesses.iter().enumerate() {
-        let salt_limbs = salt_bytes_to_limbs(&w.salt);
-        let weight_fq6 = Fq6(core::array::from_fn(|i| w.meta.weight[i].as_canonical_u64()));
+        let weight_fq6 = Fq6(core::array::from_fn(|i| {
+            w.meta.weight[i].as_canonical_u64()
+        }));
 
         // Row 0: S_STMT_HDR
         {
@@ -813,130 +956,15 @@ pub fn generate_mldsa_trace(
             r += 1;
         }
 
-        // Row 1: S_SHARE_HDR
-        let mut share_state;
+        let block_acc = partials[blk_idx];
+        let computed_com = w.meta.commitment;
+        for row in values[r * MLDSA_TRACE_WIDTH..(r + MLDSA_ROWS_PER_BLOCK - 4) * MLDSA_TRACE_WIDTH]
+            .chunks_exact_mut(MLDSA_TRACE_WIDTH)
         {
-            let row = &mut values[r * MLDSA_TRACE_WIDTH..(r + 1) * MLDSA_TRACE_WIDTH];
-            row[S_SHARE_HDR] = Goldilocks::ONE;
-            row[COL_BLOCK_IDX] = Goldilocks::from_usize(blk_idx);
             row[STMT_STATE_START..STMT_STATE_START + P2_WIDTH].copy_from_slice(&stmt_state);
             row[GRAND_SUM_START..GRAND_SUM_START + 6].copy_from_slice(&grand_sum.to_goldilocks());
-            let mut inp = [Goldilocks::ZERO; P2_WIDTH];
-            inp[..P2_RATE].copy_from_slice(&w.meta.header);
-            p2_inputs[r] = inp;
-            share_state = perm.permute(inp);
-            r += 1;
         }
-
-        // 5 polynomials x (64 S_COEFF + 1 S_POLY_FOLD)
-        let mut block_acc = Fq6::ZERO;
-        for poly_idx in 0..MLDSA_NUM_POLYS {
-            let mut poly_acc = Fq6::ZERO;
-            let poly_slice = &w.coeffs[poly_idx * 256..(poly_idx + 1) * 256];
-            for sub_step in 0..SUB_STEPS_PER_POLY {
-                let c = &poly_slice[sub_step * P2_RATE..(sub_step + 1) * P2_RATE];
-                let row = &mut values[r * MLDSA_TRACE_WIDTH..(r + 1) * MLDSA_TRACE_WIDTH];
-                row[S_COEFF] = Goldilocks::ONE;
-                row[COL_BLOCK_IDX] = Goldilocks::from_usize(blk_idx);
-                row[COL_POLY_IDX] = Goldilocks::from_usize(poly_idx);
-                row[COL_SUB_STEP] = Goldilocks::from_usize(sub_step);
-                row[STMT_STATE_START..STMT_STATE_START + P2_WIDTH].copy_from_slice(&stmt_state);
-                row[POLY_ACC_START..POLY_ACC_START + 6].copy_from_slice(&poly_acc.to_goldilocks());
-                row[BLOCK_ACC_START..BLOCK_ACC_START + 6]
-                    .copy_from_slice(&block_acc.to_goldilocks());
-                row[GRAND_SUM_START..GRAND_SUM_START + 6]
-                    .copy_from_slice(&grand_sum.to_goldilocks());
-                for m in 0..P2_RATE {
-                    fill_mldsa_coeff_lane(row, m, c[m]);
-                }
-
-                let mut sums = fq6_mul_unreduced(poly_acc, a4);
-                for k in 0..6 {
-                    sums[k] += (c[0] as u128) * (a3.0[k] as u128)
-                        + (c[1] as u128) * (a2.0[k] as u128)
-                        + (c[2] as u128) * (a1.0[k] as u128);
-                }
-                sums[0] += c[3] as u128;
-                poly_acc = fill_fq6_reduction(row, sums);
-
-                let mut inp = share_state;
-                for m in 0..P2_RATE {
-                    inp[m] += Goldilocks::new(c[m]);
-                }
-                p2_inputs[r] = inp;
-                share_state = perm.permute(inp);
-                r += 1;
-            }
-
-            // S_POLY_FOLD (carries `share_state` unchanged in `p2_inputs[r]`)
-            {
-                let row = &mut values[r * MLDSA_TRACE_WIDTH..(r + 1) * MLDSA_TRACE_WIDTH];
-                row[S_POLY_FOLD] = Goldilocks::ONE;
-                row[COL_BLOCK_IDX] = Goldilocks::from_usize(blk_idx);
-                row[COL_POLY_IDX] = Goldilocks::from_usize(poly_idx);
-                row[STMT_STATE_START..STMT_STATE_START + P2_WIDTH].copy_from_slice(&stmt_state);
-                row[POLY_ACC_START..POLY_ACC_START + 6].copy_from_slice(&poly_acc.to_goldilocks());
-                row[BLOCK_ACC_START..BLOCK_ACC_START + 6]
-                    .copy_from_slice(&block_acc.to_goldilocks());
-                row[GRAND_SUM_START..GRAND_SUM_START + 6]
-                    .copy_from_slice(&grand_sum.to_goldilocks());
-
-                let mut sums = fq6_mul_unreduced(block_acc, gamma);
-                for k in 0..6 {
-                    sums[k] += poly_acc.0[k] as u128;
-                }
-                block_acc = fill_fq6_reduction(row, sums);
-                p2_inputs[r] = share_state;
-                r += 1;
-            }
-        }
-
-        // S_SALT0
-        {
-            let row = &mut values[r * MLDSA_TRACE_WIDTH..(r + 1) * MLDSA_TRACE_WIDTH];
-            row[S_SALT0] = Goldilocks::ONE;
-            row[COL_BLOCK_IDX] = Goldilocks::from_usize(blk_idx);
-            row[STMT_STATE_START..STMT_STATE_START + P2_WIDTH].copy_from_slice(&stmt_state);
-            row[BLOCK_ACC_START..BLOCK_ACC_START + 6].copy_from_slice(&block_acc.to_goldilocks());
-            row[GRAND_SUM_START..GRAND_SUM_START + 6].copy_from_slice(&grand_sum.to_goldilocks());
-            let mut inp = share_state;
-            for m in 0..P2_RATE {
-                let word = salt_limbs[m].as_canonical_u64() as u32;
-                fill_salt_lane(row, m, word);
-                inp[m] += salt_limbs[m];
-            }
-            p2_inputs[r] = inp;
-            share_state = perm.permute(inp);
-            r += 1;
-        }
-
-        // S_SALT1
-        {
-            let row = &mut values[r * MLDSA_TRACE_WIDTH..(r + 1) * MLDSA_TRACE_WIDTH];
-            row[S_SALT1] = Goldilocks::ONE;
-            row[COL_BLOCK_IDX] = Goldilocks::from_usize(blk_idx);
-            row[STMT_STATE_START..STMT_STATE_START + P2_WIDTH].copy_from_slice(&stmt_state);
-            row[BLOCK_ACC_START..BLOCK_ACC_START + 6].copy_from_slice(&block_acc.to_goldilocks());
-            row[GRAND_SUM_START..GRAND_SUM_START + 6].copy_from_slice(&grand_sum.to_goldilocks());
-            let mut inp = share_state;
-            for m in 0..P2_RATE {
-                let word = salt_limbs[P2_RATE + m].as_canonical_u64() as u32;
-                fill_salt_lane(row, m, word);
-                inp[m] += salt_limbs[P2_RATE + m];
-            }
-            p2_inputs[r] = inp;
-            share_state = perm.permute(inp);
-            r += 1;
-        }
-
-        // Verify share commitment matches metadata before continuing.
-        let computed_com = [share_state[0], share_state[1], share_state[2], share_state[3]];
-        if computed_com != w.meta.commitment {
-            return Err(format!(
-                "WITNESS_COMMITMENT_MISMATCH: block {} does not open its public commitment",
-                blk_idx
-            ));
-        }
+        r += MLDSA_ROWS_PER_BLOCK - 4;
 
         // S_STMT_COM
         {
@@ -1144,6 +1172,19 @@ mod tests {
             });
         }
 
+        // Compare every cell as well as the folded sum and statement digest.
+        let generate = |threads| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap()
+                .install(|| generate_mldsa_trace(&witnesses, alpha, gamma).unwrap())
+        };
+        let (one, s1, h1) = generate(1);
+        let (many, s2, h2) = generate(3);
+        assert!(one.values == many.values);
+        assert_eq!((s1, h1), (s2, h2));
+        drop((one, many));
         let stmt_digest = compute_statement_digest(&metas);
         let stmt = MlDsaPublicStatement {
             num_blocks: 3,

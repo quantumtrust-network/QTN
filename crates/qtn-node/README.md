@@ -65,4 +65,4 @@ Inspect full CLI options (`--page-cache-mb`, `--archive-mode`, `--threads`, etc.
 
 ## [Threshold protocol 21](../../docs/threshold-protocol-21.md)
 
-Provide a signed `--genesis` to validators or select loopback `--dev` explicitly. The signer daemon serves health and vault status only. The `signer_worker` library requires fresh proofs and an external MPC transport.
+Provide signed `--genesis` for the public 64-validator configuration. Loopback `--dev` selects deterministic genesis or, with `--genesis`, a signed 4–63 validator test network. The signer daemon serves health and vault status only. The `signer_worker` library requires fresh proofs and an external MPC transport.

@@ -926,12 +926,172 @@ pub fn generate_vetkd_trace(
     let perm = p3_goldilocks::default_goldilocks_poseidon2_8();
     use p3_symmetric::Permutation;
 
+    // Share sponges and polynomial reductions touch disjoint rows. Only the
+    // statement sponge and the weighted sum need an ordered prefix pass.
+    use rayon::prelude::*;
+    let mut partials = vec![[0u64; VETKD_NUM_CHALLENGES]; witnesses.len()];
+    values[..active_rows * VETKD_TRACE_WIDTH]
+        .par_chunks_exact_mut(VETKD_ROWS_PER_BLOCK * VETKD_TRACE_WIDTH)
+        .zip(p2_inputs[..active_rows].par_chunks_exact_mut(VETKD_ROWS_PER_BLOCK))
+        .zip(partials.par_iter_mut())
+        .enumerate()
+        .try_for_each(
+            |(blk_idx, ((values, p2_inputs), partial))| -> Result<(), String> {
+                let w = &witnesses[blk_idx];
+                let mut r = 1;
+                let salt_limbs = salt_bytes_to_limbs(&w.salt);
+                // S_SHARE_HDR
+                let mut share_state;
+                {
+                    let row = &mut values[r * VETKD_TRACE_WIDTH..(r + 1) * VETKD_TRACE_WIDTH];
+                    row[S_SHARE_HDR] = Goldilocks::ONE;
+                    row[COL_BLOCK_IDX] = Goldilocks::from_usize(blk_idx);
+                    let mut inp = [Goldilocks::ZERO; P2_WIDTH];
+                    inp[..P2_RATE].copy_from_slice(&w.meta.header);
+                    p2_inputs[r] = inp;
+                    share_state = perm.permute(inp);
+                    r += 1;
+                }
+
+                // 20 polynomials x (64 S_COEFF + 1 S_POLY_FOLD)
+                let mut block_acc = [0u64; VETKD_NUM_CHALLENGES];
+                for poly_idx in 0..VETKD_NUM_POLYS {
+                    let mut poly_acc = [0u64; VETKD_NUM_CHALLENGES];
+                    let poly_slice = &w.coeffs[poly_idx * 256..(poly_idx + 1) * 256];
+                    for sub_step in 0..SUB_STEPS_PER_POLY {
+                        let c = &poly_slice[sub_step * P2_RATE..(sub_step + 1) * P2_RATE];
+                        let row = &mut values[r * VETKD_TRACE_WIDTH..(r + 1) * VETKD_TRACE_WIDTH];
+                        row[S_COEFF] = Goldilocks::ONE;
+                        row[COL_BLOCK_IDX] = Goldilocks::from_usize(blk_idx);
+                        row[COL_POLY_IDX] = Goldilocks::from_usize(poly_idx);
+                        row[COL_SUB_STEP] = Goldilocks::from_usize(sub_step);
+                        row[POLY_ACC_START..POLY_ACC_START + 6]
+                            .copy_from_slice(&qc_triple_to_limbs(poly_acc));
+                        row[BLOCK_ACC_START..BLOCK_ACC_START + 6]
+                            .copy_from_slice(&qc_triple_to_limbs(block_acc));
+
+                        let mut cl = [(0u128, 0u128); 4];
+                        for m in 0..P2_RATE {
+                            fill_vetkd_coeff_lane(row, m, c[m]);
+                            let (lo, hi) = split_qc_26(c[m]);
+                            cl[m] = (lo as u128, hi as u128);
+                        }
+
+                        for ch in 0..VETKD_NUM_CHALLENGES {
+                            let (plo, phi) = split_qc_26(poly_acc[ch]);
+                            let (plo, phi) = (plo as u128, phi as u128);
+                            let p0 = plo * a4_l[ch].0
+                                + cl[0].0 * a3_l[ch].0
+                                + cl[1].0 * a2_l[ch].0
+                                + cl[2].0 * a1_l[ch].0
+                                + cl[3].0;
+                            let p1 = (plo * a4_l[ch].1 + phi * a4_l[ch].0)
+                                + (cl[0].0 * a3_l[ch].1 + cl[0].1 * a3_l[ch].0)
+                                + (cl[1].0 * a2_l[ch].1 + cl[1].1 * a2_l[ch].0)
+                                + (cl[2].0 * a1_l[ch].1 + cl[2].1 * a1_l[ch].0)
+                                + cl[3].1;
+                            let p2 = phi * a4_l[ch].1
+                                + cl[0].1 * a3_l[ch].1
+                                + cl[1].1 * a2_l[ch].1
+                                + cl[2].1 * a1_l[ch].1;
+                            poly_acc[ch] = fill_qc_reduction_channel(row, ch, p0, p1, p2);
+                        }
+
+                        let mut inp = share_state;
+                        for m in 0..P2_RATE {
+                            inp[m] += Goldilocks::new(c[m]);
+                        }
+                        p2_inputs[r] = inp;
+                        share_state = perm.permute(inp);
+                        r += 1;
+                    }
+
+                    // S_POLY_FOLD
+                    {
+                        let row = &mut values[r * VETKD_TRACE_WIDTH..(r + 1) * VETKD_TRACE_WIDTH];
+                        row[S_POLY_FOLD] = Goldilocks::ONE;
+                        row[COL_BLOCK_IDX] = Goldilocks::from_usize(blk_idx);
+                        row[COL_POLY_IDX] = Goldilocks::from_usize(poly_idx);
+                        row[POLY_ACC_START..POLY_ACC_START + 6]
+                            .copy_from_slice(&qc_triple_to_limbs(poly_acc));
+                        row[BLOCK_ACC_START..BLOCK_ACC_START + 6]
+                            .copy_from_slice(&qc_triple_to_limbs(block_acc));
+
+                        for ch in 0..VETKD_NUM_CHALLENGES {
+                            let (blo, bhi) = split_qc_26(block_acc[ch]);
+                            let (plo, phi) = split_qc_26(poly_acc[ch]);
+                            let (blo, bhi, plo, phi) =
+                                (blo as u128, bhi as u128, plo as u128, phi as u128);
+                            let p0 = blo * g_l[ch].0 + plo;
+                            let p1 = blo * g_l[ch].1 + bhi * g_l[ch].0 + phi;
+                            let p2 = bhi * g_l[ch].1;
+                            block_acc[ch] = fill_qc_reduction_channel(row, ch, p0, p1, p2);
+                        }
+                        p2_inputs[r] = share_state;
+                        r += 1;
+                    }
+                }
+
+                // S_SALT0
+                {
+                    let row = &mut values[r * VETKD_TRACE_WIDTH..(r + 1) * VETKD_TRACE_WIDTH];
+                    row[S_SALT0] = Goldilocks::ONE;
+                    row[COL_BLOCK_IDX] = Goldilocks::from_usize(blk_idx);
+                    row[BLOCK_ACC_START..BLOCK_ACC_START + 6]
+                        .copy_from_slice(&qc_triple_to_limbs(block_acc));
+                    let mut inp = share_state;
+                    for m in 0..P2_RATE {
+                        let word = salt_limbs[m].as_canonical_u64() as u32;
+                        fill_vetkd_salt_lane(row, m, word);
+                        inp[m] += salt_limbs[m];
+                    }
+                    p2_inputs[r] = inp;
+                    share_state = perm.permute(inp);
+                    r += 1;
+                }
+
+                // S_SALT1
+                {
+                    let row = &mut values[r * VETKD_TRACE_WIDTH..(r + 1) * VETKD_TRACE_WIDTH];
+                    row[S_SALT1] = Goldilocks::ONE;
+                    row[COL_BLOCK_IDX] = Goldilocks::from_usize(blk_idx);
+                    row[BLOCK_ACC_START..BLOCK_ACC_START + 6]
+                        .copy_from_slice(&qc_triple_to_limbs(block_acc));
+                    let mut inp = share_state;
+                    for m in 0..P2_RATE {
+                        let word = salt_limbs[P2_RATE + m].as_canonical_u64() as u32;
+                        fill_vetkd_salt_lane(row, m, word);
+                        inp[m] += salt_limbs[P2_RATE + m];
+                    }
+                    p2_inputs[r] = inp;
+                    share_state = perm.permute(inp);
+                    r += 1;
+                }
+
+                let computed_com = [
+                    share_state[0],
+                    share_state[1],
+                    share_state[2],
+                    share_state[3],
+                ];
+                if computed_com != w.meta.commitment {
+                    return Err(format!(
+                "VETKD_WITNESS_COMMITMENT_MISMATCH: block {} does not open public commitment",
+                blk_idx
+            ));
+                }
+
+                debug_assert_eq!(r, VETKD_ROWS_PER_BLOCK - 3);
+                *partial = block_acc;
+                Ok(())
+            },
+        )?;
+
     let mut stmt_state = [Goldilocks::ZERO; P2_WIDTH];
     let mut grand_sum = [0u64; VETKD_NUM_CHALLENGES];
     let mut r = 0usize;
 
     for (blk_idx, w) in witnesses.iter().enumerate() {
-        let salt_limbs = salt_bytes_to_limbs(&w.salt);
         let weight_l: [(u128, u128); 3] = core::array::from_fn(|ch| {
             (
                 w.meta.weight[2 * ch].as_canonical_u64() as u128,
@@ -956,156 +1116,16 @@ pub fn generate_vetkd_trace(
             r += 1;
         }
 
-        // S_SHARE_HDR
-        let mut share_state;
+        let block_acc = partials[blk_idx];
+        let computed_com = w.meta.commitment;
+        for row in values[r * VETKD_TRACE_WIDTH..(r + VETKD_ROWS_PER_BLOCK - 4) * VETKD_TRACE_WIDTH]
+            .chunks_exact_mut(VETKD_TRACE_WIDTH)
         {
-            let row = &mut values[r * VETKD_TRACE_WIDTH..(r + 1) * VETKD_TRACE_WIDTH];
-            row[S_SHARE_HDR] = Goldilocks::ONE;
-            row[COL_BLOCK_IDX] = Goldilocks::from_usize(blk_idx);
             row[STMT_STATE_START..STMT_STATE_START + P2_WIDTH].copy_from_slice(&stmt_state);
             row[GRAND_SUM_START..GRAND_SUM_START + 6]
                 .copy_from_slice(&qc_triple_to_limbs(grand_sum));
-            let mut inp = [Goldilocks::ZERO; P2_WIDTH];
-            inp[..P2_RATE].copy_from_slice(&w.meta.header);
-            p2_inputs[r] = inp;
-            share_state = perm.permute(inp);
-            r += 1;
         }
-
-        // 20 polynomials x (64 S_COEFF + 1 S_POLY_FOLD)
-        let mut block_acc = [0u64; VETKD_NUM_CHALLENGES];
-        for poly_idx in 0..VETKD_NUM_POLYS {
-            let mut poly_acc = [0u64; VETKD_NUM_CHALLENGES];
-            let poly_slice = &w.coeffs[poly_idx * 256..(poly_idx + 1) * 256];
-            for sub_step in 0..SUB_STEPS_PER_POLY {
-                let c = &poly_slice[sub_step * P2_RATE..(sub_step + 1) * P2_RATE];
-                let row = &mut values[r * VETKD_TRACE_WIDTH..(r + 1) * VETKD_TRACE_WIDTH];
-                row[S_COEFF] = Goldilocks::ONE;
-                row[COL_BLOCK_IDX] = Goldilocks::from_usize(blk_idx);
-                row[COL_POLY_IDX] = Goldilocks::from_usize(poly_idx);
-                row[COL_SUB_STEP] = Goldilocks::from_usize(sub_step);
-                row[STMT_STATE_START..STMT_STATE_START + P2_WIDTH].copy_from_slice(&stmt_state);
-                row[POLY_ACC_START..POLY_ACC_START + 6]
-                    .copy_from_slice(&qc_triple_to_limbs(poly_acc));
-                row[BLOCK_ACC_START..BLOCK_ACC_START + 6]
-                    .copy_from_slice(&qc_triple_to_limbs(block_acc));
-                row[GRAND_SUM_START..GRAND_SUM_START + 6]
-                    .copy_from_slice(&qc_triple_to_limbs(grand_sum));
-
-                let mut cl = [(0u128, 0u128); 4];
-                for m in 0..P2_RATE {
-                    fill_vetkd_coeff_lane(row, m, c[m]);
-                    let (lo, hi) = split_qc_26(c[m]);
-                    cl[m] = (lo as u128, hi as u128);
-                }
-
-                for ch in 0..VETKD_NUM_CHALLENGES {
-                    let (plo, phi) = split_qc_26(poly_acc[ch]);
-                    let (plo, phi) = (plo as u128, phi as u128);
-                    let p0 = plo * a4_l[ch].0
-                        + cl[0].0 * a3_l[ch].0
-                        + cl[1].0 * a2_l[ch].0
-                        + cl[2].0 * a1_l[ch].0
-                        + cl[3].0;
-                    let p1 = (plo * a4_l[ch].1 + phi * a4_l[ch].0)
-                        + (cl[0].0 * a3_l[ch].1 + cl[0].1 * a3_l[ch].0)
-                        + (cl[1].0 * a2_l[ch].1 + cl[1].1 * a2_l[ch].0)
-                        + (cl[2].0 * a1_l[ch].1 + cl[2].1 * a1_l[ch].0)
-                        + cl[3].1;
-                    let p2 = phi * a4_l[ch].1
-                        + cl[0].1 * a3_l[ch].1
-                        + cl[1].1 * a2_l[ch].1
-                        + cl[2].1 * a1_l[ch].1;
-                    poly_acc[ch] = fill_qc_reduction_channel(row, ch, p0, p1, p2);
-                }
-
-                let mut inp = share_state;
-                for m in 0..P2_RATE {
-                    inp[m] += Goldilocks::new(c[m]);
-                }
-                p2_inputs[r] = inp;
-                share_state = perm.permute(inp);
-                r += 1;
-            }
-
-            // S_POLY_FOLD
-            {
-                let row = &mut values[r * VETKD_TRACE_WIDTH..(r + 1) * VETKD_TRACE_WIDTH];
-                row[S_POLY_FOLD] = Goldilocks::ONE;
-                row[COL_BLOCK_IDX] = Goldilocks::from_usize(blk_idx);
-                row[COL_POLY_IDX] = Goldilocks::from_usize(poly_idx);
-                row[STMT_STATE_START..STMT_STATE_START + P2_WIDTH].copy_from_slice(&stmt_state);
-                row[POLY_ACC_START..POLY_ACC_START + 6]
-                    .copy_from_slice(&qc_triple_to_limbs(poly_acc));
-                row[BLOCK_ACC_START..BLOCK_ACC_START + 6]
-                    .copy_from_slice(&qc_triple_to_limbs(block_acc));
-                row[GRAND_SUM_START..GRAND_SUM_START + 6]
-                    .copy_from_slice(&qc_triple_to_limbs(grand_sum));
-
-                for ch in 0..VETKD_NUM_CHALLENGES {
-                    let (blo, bhi) = split_qc_26(block_acc[ch]);
-                    let (plo, phi) = split_qc_26(poly_acc[ch]);
-                    let (blo, bhi, plo, phi) =
-                        (blo as u128, bhi as u128, plo as u128, phi as u128);
-                    let p0 = blo * g_l[ch].0 + plo;
-                    let p1 = blo * g_l[ch].1 + bhi * g_l[ch].0 + phi;
-                    let p2 = bhi * g_l[ch].1;
-                    block_acc[ch] = fill_qc_reduction_channel(row, ch, p0, p1, p2);
-                }
-                p2_inputs[r] = share_state;
-                r += 1;
-            }
-        }
-
-        // S_SALT0
-        {
-            let row = &mut values[r * VETKD_TRACE_WIDTH..(r + 1) * VETKD_TRACE_WIDTH];
-            row[S_SALT0] = Goldilocks::ONE;
-            row[COL_BLOCK_IDX] = Goldilocks::from_usize(blk_idx);
-            row[STMT_STATE_START..STMT_STATE_START + P2_WIDTH].copy_from_slice(&stmt_state);
-            row[BLOCK_ACC_START..BLOCK_ACC_START + 6]
-                .copy_from_slice(&qc_triple_to_limbs(block_acc));
-            row[GRAND_SUM_START..GRAND_SUM_START + 6]
-                .copy_from_slice(&qc_triple_to_limbs(grand_sum));
-            let mut inp = share_state;
-            for m in 0..P2_RATE {
-                let word = salt_limbs[m].as_canonical_u64() as u32;
-                fill_vetkd_salt_lane(row, m, word);
-                inp[m] += salt_limbs[m];
-            }
-            p2_inputs[r] = inp;
-            share_state = perm.permute(inp);
-            r += 1;
-        }
-
-        // S_SALT1
-        {
-            let row = &mut values[r * VETKD_TRACE_WIDTH..(r + 1) * VETKD_TRACE_WIDTH];
-            row[S_SALT1] = Goldilocks::ONE;
-            row[COL_BLOCK_IDX] = Goldilocks::from_usize(blk_idx);
-            row[STMT_STATE_START..STMT_STATE_START + P2_WIDTH].copy_from_slice(&stmt_state);
-            row[BLOCK_ACC_START..BLOCK_ACC_START + 6]
-                .copy_from_slice(&qc_triple_to_limbs(block_acc));
-            row[GRAND_SUM_START..GRAND_SUM_START + 6]
-                .copy_from_slice(&qc_triple_to_limbs(grand_sum));
-            let mut inp = share_state;
-            for m in 0..P2_RATE {
-                let word = salt_limbs[P2_RATE + m].as_canonical_u64() as u32;
-                fill_vetkd_salt_lane(row, m, word);
-                inp[m] += salt_limbs[P2_RATE + m];
-            }
-            p2_inputs[r] = inp;
-            share_state = perm.permute(inp);
-            r += 1;
-        }
-
-        let computed_com = [share_state[0], share_state[1], share_state[2], share_state[3]];
-        if computed_com != w.meta.commitment {
-            return Err(format!(
-                "VETKD_WITNESS_COMMITMENT_MISMATCH: block {} does not open public commitment",
-                blk_idx
-            ));
-        }
+        r += VETKD_ROWS_PER_BLOCK - 4;
 
         // S_STMT_COM
         {
@@ -1331,6 +1351,19 @@ mod tests {
             });
         }
 
+        // Compare every cell as well as the folded sum and statement digest.
+        let generate = |threads| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap()
+                .install(|| generate_vetkd_trace(&witnesses, alphas, gammas).unwrap())
+        };
+        let (one, s1, h1) = generate(1);
+        let (many, s2, h2) = generate(3);
+        assert!(one.values == many.values);
+        assert_eq!((s1, h1), (s2, h2));
+        drop((one, many));
         let stmt_digest = compute_statement_digest(&metas);
         let stmt = VetKdPublicStatement {
             num_blocks: 3,

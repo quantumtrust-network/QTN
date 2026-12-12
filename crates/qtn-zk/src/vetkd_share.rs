@@ -234,6 +234,18 @@ impl VetKdShare<'_> {
             postcard::to_allocvec(&proof).map_err(|e| e.to_string())?,
         ))
     }
+    /// Public inputs and the signed proof digest must be authenticated first.
+    pub fn proves_mismatch(&self, commitments: &[Hash], bytes: &[u8]) -> Result<bool, String> {
+        let input = self.inputs(commitments)?;
+        crate::threshold::signed_mismatch(bytes, ROWS.ilog2() as usize + 1, |proof| {
+            verify(
+                &verifier_stark_config(),
+                &VetKdShareAir::default(),
+                proof,
+                &input.public,
+            )
+        })
+    }
     pub fn verify(&self, commitments: &[Hash], bytes: &[u8]) -> Result<(), String> {
         if bytes.len() > MAX_PROOF {
             return Err("oversize share proof".into());

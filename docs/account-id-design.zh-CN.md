@@ -2,7 +2,7 @@
 
 **[English](account-id-design.md) | [简体中文](account-id-design.zh-CN.md)** · [白皮书](whitepaper.zh-CN.md) · [协议与密码学蓝图](blueprint.zh-CN.md) · [治理与权责规范](governance-and-roles.zh-CN.md) · [用户与开发者指南](user-guide.zh-CN.md) · [API 参考](api-reference.md)
 
-本文档是 **QuantumTrust `AccountId`** 的唯一权威规范（`qtn-core v0.5.0`，`STORAGE_SCHEMA_VERSION = 12`）。
+本文档是 **QuantumTrust `AccountId`** 的唯一权威规范（`qtn-core v0.5.0`，`STORAGE_SCHEMA_VERSION = 13`）。
 
 ---
 

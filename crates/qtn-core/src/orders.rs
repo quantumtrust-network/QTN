@@ -113,9 +113,66 @@ pub struct AuthorizedOrderSpec {
     pub tbs_sha256: Id,
     #[cbor(key = 18)]
     pub caa_valid_through_secs: u64,
+    #[cbor(key = 19)]
+    pub profile: CertProfile,
+    #[cbor(key = 20)]
+    pub uri_sans: Vec<String>,
+    #[cbor(key = 21)]
+    pub email_sans: Vec<String>,
+    /// One version (including absence) for every canonical URI.
+    #[cbor(key = 22)]
+    pub previous_identities: Vec<Option<crate::identity::IdentityRegistration>>,
+}
+
+/// Return the exact set requiring dACME proof. A URI host need not be
+/// emitted as a DNS SAN. Account and opaque URIs carry no DNS authority.
+pub fn required_domains(
+    profile: CertProfile,
+    dns: &[String],
+    email: &[String],
+    uri: &[String],
+) -> Result<Vec<String>, String> {
+    if !email.is_empty() || uri.len() > 16 || dns.len() > 100 {
+        return Err("unsupported email SAN or too many identifiers".into());
+    }
+    match profile {
+        CertProfile::EndEntityTlsServer if !dns.is_empty() && uri.is_empty() => {}
+        CertProfile::EndEntityTlsClient if !dns.is_empty() || !uri.is_empty() => {}
+        CertProfile::EndEntityMtlsDual if !dns.is_empty() => {}
+        _ => return Err("unapproved leaf profile or SAN combination".into()),
+    }
+    let mut names = dns.to_vec();
+    for u in uri {
+        if let crate::identity::IdentityAuthority::Dns(host) =
+            crate::identity::classify_identity_uri(u)?
+        {
+            names.push(host);
+        }
+    }
+    names.sort();
+    names.dedup();
+    Ok(names)
 }
 
 impl AuthorizedOrderSpec {
+    pub fn identities_valid(
+        &self,
+        caller: crate::account_id::AccountId,
+        registry: &crate::identity::IdentityRegistry,
+    ) -> bool {
+        self.uri_sans.len() == self.previous_identities.len()
+            && self
+                .uri_sans
+                .iter()
+                .zip(&self.previous_identities)
+                .all(|(uri, old)| {
+                    registry.get(uri) == old.as_ref()
+                        && crate::identity::authorize_identity_claim(registry, uri, caller, |_| {
+                            Ok(())
+                        })
+                        .is_ok()
+                })
+    }
     pub fn render(
         &self,
         chain: &str,
@@ -127,13 +184,22 @@ impl AuthorizedOrderSpec {
         let r = &self.registration;
         let proof = CompressedSmtProof::from_bytes(&self.proof)?;
         let key = cert_smt_key(&self.issuer_ski, &serial);
-        if self.dns_sans.is_empty()
-            || !self.dns_sans.contains(&self.common_name)
-            || self.dns_sans.windows(2).any(|w| w[0] >= w[1])
-            || self
-                .dns_sans
-                .iter()
-                .any(|d| !is_safe_acme_dns_identifier(d) || d != &d.to_ascii_lowercase())
+        let (mut dns, mut email, mut uri) = (
+            self.dns_sans.clone(),
+            self.email_sans.clone(),
+            self.uri_sans.clone(),
+        );
+        canonical_sans(&mut dns, &mut email, &mut uri)?;
+        required_domains(self.profile, &dns, &email, &uri)?;
+        if dns != self.dns_sans
+            || email != self.email_sans
+            || uri != self.uri_sans
+            || self.previous_identities.len() != uri.len()
+            || if dns.is_empty() {
+                self.common_name != uri[0]
+            } else {
+                !dns.contains(&self.common_name)
+            }
             || !matches!(self.validity_days, 7 | 90)
             || r.status != (CertLifecycleStatus::PendingIssuance { call_id: call })
             || r.serial_bytes.as_slice() != serial
@@ -174,10 +240,10 @@ impl AuthorizedOrderSpec {
             not_after_utc,
             subject_pk: *self.subject_pk,
             issuer_ski: *self.issuer_ski,
-            profile: CertProfile::EndEntityTlsServer,
-            dns_sans: self.dns_sans.clone(),
-            email_sans: vec![],
-            uri_sans: vec![],
+            profile: self.profile,
+            dns_sans: dns,
+            email_sans: email,
+            uri_sans: uri,
             crl_dp_url: Some(self.cdp.clone()),
             ca_issuers_url: Some(self.aia.clone()),
             smt_ct_proof_bytes: Some(extension),
@@ -262,10 +328,18 @@ impl CrlOrder {
         tree: &crate::smt_ct::SparseMerklePkiTree,
         ski: &[u8; 20],
     ) -> Result<Vec<RevokedEntry>, String> {
+        Self::entries_at(tree, ski, u64::MAX)
+    }
+    /// The signed CrlRequest fixes the cutoff to its enqueue height.
+    pub fn entries_at(
+        tree: &crate::smt_ct::SparseMerklePkiTree,
+        ski: &[u8; 20],
+        snapshot_height: u64,
+    ) -> Result<Vec<RevokedEntry>, String> {
         let mut entries = Vec::new();
         for (key, date) in &tree.revocation_dates {
             let r = tree.records.get(key).ok_or("missing revoked record")?;
-            if *key != cert_smt_key(ski, &r.serial_bytes) {
+            if r.updated_at_height > snapshot_height || *key != cert_smt_key(ski, &r.serial_bytes) {
                 continue;
             }
             let CertLifecycleStatus::Revoked { reason_code } = r.status else {
@@ -276,6 +350,30 @@ impl CrlOrder {
                 reason_code,
                 revocation_utc: date.clone(),
             });
+        }
+        entries.sort_by(|a, b| a.serial_be.cmp(&b.serial_be));
+        Ok(entries)
+    }
+    pub fn entries_from_snapshot(
+        &self,
+        tree: &crate::smt_ct::SmtTreeSnapshot,
+        snapshot_height: u64,
+    ) -> Result<Vec<RevokedEntry>, String> {
+        let dates: std::collections::BTreeMap<_, _> =
+            tree.revocation_dates.iter().map(|(k, v)| (*k, v)).collect();
+        let mut entries = Vec::new();
+        for (key, r) in &tree.records {
+            if let CertLifecycleStatus::Revoked { reason_code } = r.status {
+                if r.updated_at_height <= snapshot_height
+                    && **key == cert_smt_key(&self.issuer_ski, &r.serial_bytes)
+                {
+                    entries.push(RevokedEntry {
+                        serial_be: r.serial_bytes.to_vec(),
+                        reason_code,
+                        revocation_utc: (*dates.get(key).ok_or("missing revocation date")?).clone(),
+                    });
+                }
+            }
         }
         entries.sort_by(|a, b| a.serial_be.cmp(&b.serial_be));
         Ok(entries)
@@ -341,10 +439,30 @@ impl CrlOrder {
     }
 }
 #[test]
-fn newer_revocation_invalidates_pending_crl() {
+fn newer_revocation_changes_next_crl_but_preserves_frozen_snapshot() {
     let issuer = crate::pki_chain::QuantumTrustPkiBlockchain::genesis_dns().0;
     let c = CrlOrder::prepare(&issuer, [42; 20], 1_750_000_000, 1, &[]).unwrap();
     c.reconstruct(&[]).unwrap();
+    let mut tree = crate::smt_ct::SparseMerklePkiTree::new();
+    let k = cert_smt_key(&[42; 20], &[11]);
+    tree.upsert_record(
+        k,
+        CtCertRecord {
+            serial_bytes: ByteBuf::from(vec![11]),
+            subject_dn: "issued".into(),
+            spki_sha256: Id::new([1; 32]),
+            logged_at_height: 1,
+            updated_at_height: 1,
+            expires_at_height: 80,
+            status: CertLifecycleStatus::Active,
+        },
+        1,
+    );
+    tree.revoke_certificate_at(&k, 4, "250101000000Z", 3)
+        .unwrap();
+    c.reconstruct(&CrlOrder::entries_at(&tree, &[42; 20], 2).unwrap())
+        .unwrap();
+    assert_eq!(CrlOrder::entries_at(&tree, &[42; 20], 3).unwrap().len(), 1);
     let entries = [RevokedEntry {
         serial_be: vec![11],
         revocation_utc: "250101000000Z".into(),

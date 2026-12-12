@@ -3044,6 +3044,7 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
                     "expiresAtHeight": r.expires_at_height,
                     "status": match r.status {
                         CertLifecycleStatus::PendingIssuance { call_id } => json!({"pending": call_id}),
+                        CertLifecycleStatus::CanceledIssuance { call_id, reason_code } => json!({"canceled":call_id,"reason":reason_code}),
                         CertLifecycleStatus::Active => json!("active"),
                         CertLifecycleStatus::Revoked { reason_code } => json!({"revoked": reason_code}),
                     },

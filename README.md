@@ -13,7 +13,7 @@
 **Trust a quorum, not a key vault.**
 QuantumTrust Network is an open-source (Apache-2.0) post-quantum CA and confidential key-derivation blockchain prototype.
 
-> [Threshold protocol 21](docs/threshold-protocol-21.md) introduces asynchronous Simplex orders, proof checks and storage schema 12. Use a fresh data directory. The isolated signer daemon currently serves health checks. Production signing remains disabled.
+> [Threshold protocol 21](docs/threshold-protocol-21.md) introduces asynchronous Simplex orders, proof checks and storage schema 13. Use a fresh data directory. The isolated signer daemon currently serves health checks. Production signing remains disabled.
 
 ---
 
@@ -88,7 +88,7 @@ qtn/
 | Crate | Binaries | Role & Highlights | Details |
 | :--- | :--- | :--- | :--- |
 | **`qtn-zk`** | — | Plonky3 (`0.8.0`) Goldilocks + Poseidon2 STARK circuits (`ReshareDealAir`, `ReshareAccAir`, `SignDisputeAir`, tight `VetKdCiphertextAir`, 43-of-64 `FinalityAggregateAir`) and deterministic FIPS 203 `ML-KEM-768` delivery | [README](crates/qtn-zk/README.md) |
-| **`qtn-core`** | `qtn-core` | Sovereign E-RoT PoS-BFT ledger (`STORAGE_SCHEMA_VERSION = 12`, `V8` commitments & `StateDelta`), `AccountId`, Passkey `COSE_Sign1`, Pure-BME `Gas`, threshold `ML-DSA-65` CA, tight ZK-bound `PQ-vetKD`, Patricia SMT-CT/MTC & 40-route HTTP gateway | [README](crates/qtn-core/README.md) |
+| **`qtn-core`** | `qtn-core` | Sovereign E-RoT PoS-BFT ledger (`STORAGE_SCHEMA_VERSION = 13`, `V8` commitments & `StateDelta`), `AccountId`, Passkey `COSE_Sign1`, Pure-BME `Gas`, threshold `ML-DSA-65` CA, tight ZK-bound `PQ-vetKD`, Patricia SMT-CT/MTC & 40-route HTTP gateway | [README](crates/qtn-core/README.md) |
 | **`qtn-mpc`** | — | Pure-Rust `arXiv:2601.20917` Profile P2 zero-hardware-trust MPC: constant-time SWAR `GF(2^8)` Shamir + RS syndrome checks, dealerless `mod 9` DKG, `edaBit` offline Nonce MPC (`mod 2γ₁` + oblivious `HighBits`), and private MPC rejection evaluation (`opened_z_slots == 1`) | [README](crates/qtn-mpc/README.md) |
 | **`qtn-node`** | `qtn-validator`, `qtn-signer`, `qtn-gateway` | Multi-host Commonware `simplex` BFT (`ML-DSA-65`, `Rayon`), PQ-hybrid `X25519 + ML-KEM-768 + ML-DSA-65` P2P, four-pillar `QtnStorageEngine` (`QMDB Current` + `MMB` + `Archive`), 128 B `fixed::Journal` signer WAL, zero-blind-signing local TBS & 64+13 + `storage::faulty` chaos simulator | [README](crates/qtn-node/README.md) |
 | **`qtn-cli`** | `qtn-cli` | Standalone zero-runtime-dependency CLI for `keygen`, parallel vanity `AccountId` mining, `COSE_Sign1` transactions, `PQ-ICCSA`, MTC, `PQ-vetKD` & offline light-client verification | [README](crates/qtn-cli/README.md) |

@@ -7,8 +7,9 @@ use p3_goldilocks::default_goldilocks_poseidon2_8;
 use p3_symmetric::Permutation;
 
 const STEP: usize = P2_NUM_COLS;
-const BITS: usize = STEP + 8;
-const WIDTH: usize = BITS + 256;
+const WORDS: usize = STEP + 8;
+const BITS: usize = WORDS + 8;
+const WIDTH: usize = BITS + 32;
 // Repeat the fixed schedule for the PCS hiding budget without reducing FRI queries.
 const ROWS: usize = 128;
 
@@ -116,17 +117,20 @@ impl<AB: AirBuilder<F = Goldilocks>> Air<AB> for PairSeedDeriveAir {
             b.when_transition().assert_eq(n[STEP + i], sel((i + 7) % 8));
         }
         b.when_last_row().assert_one(sel(7));
-        let mut k: Vec<_> = Vec::new();
+        // The selector cycles once per eight rows. Keep the words fixed for
+        // the entire trace and range-check one selected word on every row.
+        let k = &l[WORDS..BITS];
+        let mut selected = AB::Expr::ZERO;
         for word in 0..8 {
-            let mut x = AB::Expr::ZERO;
-            for bit in 0..32 {
-                let i = BITS + word * 32 + bit;
-                b.assert_bool(l[i]);
-                b.when_transition().assert_eq(l[i], n[i]);
-                x += AB::Expr::from_u64(1 << bit) * l[i];
-            }
-            k.push(x);
+            b.when_transition().assert_eq(k[word], n[WORDS + word]);
+            selected += sel(word) * k[word];
         }
+        let mut value = AB::Expr::ZERO;
+        for bit in 0..32 {
+            b.assert_bool(l[BITS + bit]);
+            value += AB::Expr::from_u64(1 << bit) * l[BITS + bit];
+        }
+        b.assert_eq(selected, value);
         for j in 0..8 {
             let first = if j < 4 { pi[j].clone() } else { AB::Expr::ZERO };
             b.when_first_row().assert_eq(l[j], first);
@@ -180,8 +184,9 @@ impl PairStatement {
         }
         for (i, row) in values.chunks_exact_mut(WIDTH).enumerate() {
             row[STEP + i % 8] = Goldilocks::ONE;
-            for j in 0..256 {
-                row[BITS + j] = Goldilocks::new(((key[j / 8] >> (j % 8)) & 1) as u64);
+            row[WORDS..BITS].copy_from_slice(&salt_bytes_to_limbs(key));
+            for j in 0..32 {
+                row[BITS + j] = Goldilocks::new(((key[4 * (i % 8) + j / 8] >> (j % 8)) & 1) as u64);
             }
         }
         permutation_rows(&mut values, WIDTH, inputs.repeat(ROWS / 8));
@@ -213,7 +218,7 @@ impl PairStatement {
 }
 #[test]
 fn pair_seed_only_opens_one_session() {
-    let k = [0xfa; 32];
+    let k = std::array::from_fn(|i| (i as u8).wrapping_mul(197));
     let mut s = PairStatement {
         root_context: [12; 32],
         session_context: [24; 32],

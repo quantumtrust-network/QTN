@@ -14,7 +14,7 @@ use qtn_core::{
         PqVetKdMasterPublicKey, ReplicaVetKdShare,
     },
     ring::os_seeded_rng,
-    signing_batch::{Outbox, SigningBatch, SlotLeaf},
+    signing_batch::{SigningBatch, SlotLeaf},
     threshold::{Id, VetKdDecision},
 };
 use qtn_core::{
@@ -114,12 +114,6 @@ impl<E: Context> IsolatedSignerVault<E> {
             s1_share,
             prf_book: self.data.pairwise_prf_book(),
         };
-        let versions = auth
-            .state
-            .pairwise_seed_commitments
-            .keys()
-            .map(|&k| (k, auth.state.epoch))
-            .collect();
         let session = Session {
             chain: &e.context.chain_id,
             epoch: auth.state.epoch,
@@ -133,7 +127,7 @@ impl<E: Context> IsolatedSignerVault<E> {
             identity,
             ct: ciphertext,
             tpk,
-            versions: &versions,
+            versions: &auth.state.pair_versions,
         };
         session.check_local_roots(&rep, &auth.state.pairwise_seed_commitments)?;
         self.record_authorized(derivation_frame(d)?).await?;
@@ -150,9 +144,8 @@ impl<E: Context> IsolatedSignerVault<E> {
         auth: VerifiedOrder,
         leaves: &[SlotLeaf],
         paths: &[Vec<Id>],
-        nonces: Vec<Opening>,
         revocations: &[qtn_core::x509::RevokedEntry],
-    ) -> Result<Outbox, String> {
+    ) -> Result<(SignedHeader, Vec<DirectedCiphertext>), String> {
         let key = self.pin(&auth, "SendBatch").await?;
         let call = auth.call()?;
         let Call::ThresholdX509Sign { tbs_der, .. } = call else {
@@ -191,6 +184,9 @@ impl<E: Context> IsolatedSignerVault<E> {
         frame.kind = Kind::ConsumeSlots;
         frame.bitmap = (1u32 << (*s.batch.slot_indices.last().ok_or("empty batch")? + 1)) - 1;
         self.record_authorized(frame).await?;
+        let nonces = self
+            .take_nonces(frame, &s.manifest, &s.batch.slot_indices)
+            .await?;
         let transport: BTreeMap<_, _> = auth
             .members
             .iter()
@@ -214,7 +210,7 @@ impl<E: Context> IsolatedSignerVault<E> {
             transport: &transport,
         };
         auth.call()?;
-        batch.send(
+        let out = batch.send(
             id,
             Opening {
                 coeffs: self.data.share_coeffs.clone(),
@@ -222,7 +218,55 @@ impl<E: Context> IsolatedSignerVault<E> {
             },
             nonces,
             key.raw_sk_bytes(),
-        )
+        )?;
+        self.retain_delivery(s, batch.digest(&out.header)?, &out)
+            .await?;
+        auth.call()?;
+        Ok((out.header, out.deliveries))
+    }
+
+    /// Never reveal to a coordinator based on an unsigned request. Authenticate
+    /// the complaint, the exact retained path and the current authorization.
+    pub async fn answer_delivery(
+        &mut self,
+        auth: VerifiedOrder,
+        header: Id,
+        delivery: DirectedCiphertext,
+        complaint: ByteBuf,
+    ) -> Result<qtn_core::threshold_history::Replay, String> {
+        let key = self.pin(&auth, "AnswerDelivery").await?;
+        let s = auth
+            .call()?
+            .execution()
+            .and_then(|e| e.signing.as_ref())
+            .ok_or("missing batch")?;
+        let j = delivery.receiver;
+        let member = auth.members.get(&j).ok_or("unknown recipient")?;
+        let message = Id::new(hash(
+            "CiphertextDoesNotOpen",
+            &(header, j, &delivery.ciphertext),
+        )?);
+        qtn_core::p2p_node::verify_threshold_vote(
+            j,
+            "CiphertextDoesNotOpen",
+            &message,
+            &complaint,
+            &member.auth_pk,
+        )?;
+        let seed = Id::new(*self.open_complaint(s, header, &delivery)?);
+        let digest = hash("DeliveryResponse", &(message, seed))?;
+        let response = sign_threshold_vote(
+            self.data.node_id,
+            "DeliveryResponse",
+            &digest,
+            key.raw_sk_bytes(),
+        )?;
+        Ok(qtn_core::threshold_history::Replay {
+            delivery,
+            complaint,
+            seed,
+            response,
+        })
     }
     async fn accept_decision(&mut self, auth: VerifiedOrder) -> Result<Hash, String> {
         self.pin(&auth, "EnterMpc").await?;
@@ -423,6 +467,53 @@ impl<E: Context> IsolatedSignerVault<E> {
             },
             DeliveryReady { headers, signature },
         ))
+    }
+
+    /// Called only for a locally approved candidate, after checking the
+    /// recipient's own inbox. The L1 lock remains the sole execution permit.
+    pub async fn approve_lock(
+        &mut self,
+        auth: VerifiedOrder,
+        inbox: &Inbox,
+        headers: &qtn_core::threshold::Headers,
+        ready: &BTreeMap<u32, DeliveryReady>,
+    ) -> Result<ByteBuf, String> {
+        let key = self.pin(&auth, "ApproveLock").await?;
+        let s = auth
+            .call()?
+            .execution()
+            .and_then(|e| e.signing.as_ref())
+            .ok_or("missing signing attempt")?;
+        let id = self.data.node_id;
+        let own = ready.get(&id).ok_or("not selected")?;
+        if s.lock.is_some()
+            || auth.expected != inbox.batch
+            || headers.len() != auth.state.threshold
+            || ready.len() < auth.state.threshold
+            || headers
+                .keys()
+                .chain(ready.keys())
+                .any(|i| !s.manifest.holders.contains(i))
+            || headers.iter().any(|(i, h)| {
+                inbox.inputs.get(i).map(|x| &x.digest) != Some(h) || own.headers.get(i) != Some(h)
+            })
+        {
+            return Err("unapproved lock selection".into());
+        }
+        let digest = hash("DeliveryReady", &(&s.batch, id, &own.headers))?;
+        qtn_core::p2p_node::verify_threshold_vote(
+            id,
+            "DeliveryReady",
+            &digest,
+            &own.signature,
+            key.raw_pk_bytes(),
+        )?;
+        sign_threshold_vote(
+            id,
+            "LockSelection",
+            &s.selection_digest(headers, ready)?,
+            key.raw_sk_bytes(),
+        )
     }
 
     pub async fn enter_mpc<T: MpcTransport>(
@@ -655,12 +746,6 @@ impl<E: Context> IsolatedSignerVault<E> {
         if hash("VetKdDecision", d)? != auth.expected || mpk.master_key_id()? != *e.context.key_id {
             return Err("wrong derivation".into());
         }
-        let versions = auth
-            .state
-            .pairwise_seed_commitments
-            .keys()
-            .map(|&k| (k, auth.state.epoch))
-            .collect();
         let keys = auth
             .members
             .iter()
@@ -680,7 +765,7 @@ impl<E: Context> IsolatedSignerVault<E> {
             identity,
             ct: ciphertext,
             tpk,
-            versions: &versions,
+            versions: &auth.state.pair_versions,
         };
         let aggregate = session.aggregate(shares, &keys, &auth.state.share_commitments)?;
         let contributions_root = Id::new(hash("VetKdContributions", &shares)?);

@@ -3,7 +3,7 @@
 **[English](multi-node-architecture-rfc.md) | [简体中文](multi-node-architecture-rfc.zh-CN.md)** · [白皮书](whitepaper.zh-CN.md) · [协议蓝图](blueprint.zh-CN.md) · [治理与权责规范](governance-and-roles.zh-CN.md) · [用户与开发者指南](user-guide.zh-CN.md) · [AccountId 规范](account-id-design.zh-CN.md) · [API 参考](api-reference.md)
 
 - **文档状态**：**全部实施完成（M1、M2、M3、M4 已全部落地 `main`）** — 已满足首个公开多主机测试网启动条件（外部独立审计与 Track A HSM / CCADB 认证作为主网上线门控）
-- **协议基线**：`qtn-core v0.5.0` + `qtn-zk v0.5.0` + `qtn-mpc v0.5.0` + `qtn-node v0.5.0`（`STORAGE_SCHEMA_VERSION = 12`，[RFC-002](storage-architecture-rfc.zh-CN.md) 四支柱存储架构）
+- **协议基线**：`qtn-core v0.5.0` + `qtn-zk v0.5.0` + `qtn-mpc v0.5.0` + `qtn-node v0.5.0`（`STORAGE_SCHEMA_VERSION = 13`，[RFC-002](storage-architecture-rfc.zh-CN.md) 四支柱存储架构）
 - **核心技术栈**：
   - **零知识证明后端**：**Plonky3**（纯 Rust 原生 Goldilocks + Poseidon2 AIR STARK；后量子、透明、无信任设置）
   - **多主机 BFT 共识、网络与存储**：**Commonware `2026.11.0`**（`commonware-consensus::simplex`、`commonware-p2p`、`commonware-runtime` 确定性与 `storage::faulty` 混沌仿真器、`commonware-storage` 四支柱 `qmdb::current` + `mmb::full` + `archive` + `fixed::Journal`）
@@ -128,7 +128,7 @@ sequenceDiagram
 低一致率可以触发使用新包的本地重试，不能据此认定某个成员有错。
 
 
-协议 21 将签名头绑定到批次、承诺列表、证明和密文根。私有拒绝检查前必须取得一致的 `DeliveryReady` 回执与唯一的终局决定。
+协议 21 将签名头绑定到批次、承诺列表、证明和密文根。私有拒绝检查前必须取得一致的 `DeliveryReady` 回执、绑定确切名单的全员 `LockSelection` 许可及唯一的终局决定。正常拒绝终局后下一微批最多续期 30 槽。
 
 ---
 
@@ -232,7 +232,7 @@ flowchart TB
    - 转发已实现的链和证明接口，包括 `/chain/threshold/*`。完整本地 ACME 与 PKI 接口由隔离的 `qtn-core` 模拟器运行。
    - 不持有任何私钥份额、不生成任何明文 nonce、不具备特权 `SystemOp` 改账权限，支持任意水平扩展。
 
-### 4.3 链上委员会 Epoch 与自动罚没状态机（`STORAGE_SCHEMA_VERSION = 12`）
+### 4.3 链上委员会 Epoch 与自动罚没状态机（`STORAGE_SCHEMA_VERSION = 13`）
 
 `QuantumTrustChain` 为每个受管门限密钥槽位（`Root`、`ICA`、`VetKD`）维护统一 `CommitteeEpochState`，纳入 `aux_root`、`replay_block` 与 `replay_simplex_block` 确定性重放：
 
@@ -246,7 +246,7 @@ flowchart TB
   5. `CommitResharedEpoch { key_slot, epoch_next, new_share_commitment, acc_stark_proof }`；
   6. `ActivateResharedEpoch { key_slot, epoch_next, test_msg_sig }`；
   7. `SubmitSigningFraudProof { bundle_id, slot_idx, culprit_account, evidence }`（支持 `BundleEquivocation`、`PairwiseMaskForgery` 与 `L1ConsensusEquivocation`；防重放只按证据实际绑定的字段识别同一违规，改换标签的证据不能重复罚没）；
-  8. 参考协议保留 `OpenSigningDispute`、`RespondSigningDispute` 和 `FinalizeSigningDispute`。超时关闭争议，缺席免罚。协议 21 的 `ReportThresholdFraud` 提交签名头或投递证据。
+  8. 参考协议保留 `OpenSigningDispute`、`RespondSigningDispute` 和 `FinalizeSigningDispute`。超时关闭争议，缺席免罚。协议 21 的 `ReportThresholdFraud` 提交签名头、绑定历史记录的 ML-DSA 或 vetKD 错误证明、成对冲突或可验证的投递证据。
 - 账本按事发届的记录核验证据，并对已证实的事件去重。罚没金额等分销毁和计入 `INSURANCE_POOL`。
 
 ---

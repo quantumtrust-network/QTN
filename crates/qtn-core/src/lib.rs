@@ -217,6 +217,9 @@ mod tests {
                 "a1",
                 1,
                 SystemPrimitivePayload::RequestThresholdX509Cert {
+                    profile: crate::x509::CertProfile::EndEntityTlsServer,
+                    uri_sans: vec![],
+                    email_sans: vec![],
                     common_name: "a.dmsg.net".into(),
                     dns_sans: vec!["a.dmsg.net".into(), "b.dmsg.net".into()],
                     subject_pk: sub_pk_b.into(),
@@ -334,6 +337,9 @@ mod tests {
             "a1",
             1,
             SystemPrimitivePayload::RequestThresholdX509Cert {
+                profile: crate::x509::CertProfile::EndEntityTlsServer,
+                uri_sans: vec![],
+                email_sans: vec![],
                 common_name: "live.dmsg.net".into(),
                 dns_sans: vec!["live.dmsg.net".into()],
                 subject_pk: sub_pk_b.into(),
@@ -1923,6 +1929,9 @@ mod tests {
             "whale-cose49",
             4,
             SystemPrimitivePayload::RequestThresholdX509Cert {
+                profile: crate::x509::CertProfile::EndEntityTlsServer,
+                uri_sans: vec![],
+                email_sans: vec![],
                 common_name: "google.com".into(),
                 dns_sans: vec!["google.com".into()],
                 subject_pk: sub_pk.into_bytes().into(),
@@ -1974,6 +1983,9 @@ mod tests {
                 "whale-cose49",
                 idx + 3,
                 SystemPrimitivePayload::RequestThresholdX509Cert {
+                    profile: crate::x509::CertProfile::EndEntityTlsServer,
+                    uri_sans: vec![],
+                    email_sans: vec![],
                     common_name: dom.clone(),
                     dns_sans: vec![dom],
                     subject_pk: pk_bytes.into(),
@@ -2262,6 +2274,9 @@ mod tests {
             "v-pq",
             3,
             SystemPrimitivePayload::RequestThresholdX509Cert {
+                profile: crate::x509::CertProfile::EndEntityTlsServer,
+                uri_sans: vec![],
+                email_sans: vec![],
                 common_name: "short.dmsg.net".into(),
                 dns_sans: vec!["short.dmsg.net".into()],
                 subject_pk: sub_pk_b.into(),
@@ -4468,6 +4483,9 @@ mod tests {
             "k1",
             1,
             SystemPrimitivePayload::RequestThresholdX509Cert {
+                profile: crate::x509::CertProfile::EndEntityTlsServer,
+                uri_sans: vec![],
+                email_sans: vec![],
                 common_name: "cbor.example".into(),
                 dns_sans: vec!["cbor.example".into()],
                 subject_pk: ByteArray::new(sub_pk_b),
@@ -5079,22 +5097,44 @@ mod tests {
             .produce_and_finalize_block(
                 proposer,
                 vec![
-                    tx(1, SystemPrimitivePayload::BurnQtnForGas { recipient: alice, gas_amount: 600, max_burn_uqtn: 601 * rate }),
-                    tx(2, SystemPrimitivePayload::RegisterMtcCert {
-                        root_track: crate::pki_chain::RootTrack::SovereignNative,
-                        identity_uri: "urn:dmsg:alice:v1".into(),
-                        spki_sha256: [0x55; 32].into(),
-                        dacme_attestations: vec![],
-                        shortlived: false,
-                    }),
-                    tx(3, SystemPrimitivePayload::RequestThresholdX509Cert {
-                        common_name: dom.clone(),
-                        dns_sans: vec![dom.clone()],
-                        subject_pk: c_pk_b.into(),
-                        dacme_attestations: atts,
-                        shortlived: false,
-                    }),
-                    tx(4, SystemPrimitivePayload::TransferQtn { to: bob, amount_uqtn: MICRO_QTN }),
+                    tx(
+                        1,
+                        SystemPrimitivePayload::BurnQtnForGas {
+                            recipient: alice,
+                            gas_amount: 600,
+                            max_burn_uqtn: 601 * rate,
+                        },
+                    ),
+                    tx(
+                        2,
+                        SystemPrimitivePayload::RegisterMtcCert {
+                            root_track: crate::pki_chain::RootTrack::SovereignNative,
+                            identity_uri: "urn:dmsg:alice:v1".into(),
+                            spki_sha256: [0x55; 32].into(),
+                            dacme_attestations: vec![],
+                            shortlived: false,
+                        },
+                    ),
+                    tx(
+                        3,
+                        SystemPrimitivePayload::RequestThresholdX509Cert {
+                            profile: crate::x509::CertProfile::EndEntityTlsServer,
+                            uri_sans: vec![],
+                            email_sans: vec![],
+                            common_name: dom.clone(),
+                            dns_sans: vec![dom.clone()],
+                            subject_pk: c_pk_b.into(),
+                            dacme_attestations: atts,
+                            shortlived: false,
+                        },
+                    ),
+                    tx(
+                        4,
+                        SystemPrimitivePayload::TransferQtn {
+                            to: bob,
+                            amount_uqtn: MICRO_QTN,
+                        },
+                    ),
                 ],
             )
             .unwrap();
@@ -5793,6 +5833,9 @@ mod tests {
             "a1",
             2,
             SystemPrimitivePayload::RequestThresholdX509Cert {
+                profile: crate::x509::CertProfile::EndEntityTlsServer,
+                uri_sans: vec![],
+                email_sans: vec![],
                 common_name: "ghost.dmsg.net".into(),
                 dns_sans: vec!["ghost.dmsg.net".into()],
                 subject_pk: sub_pk_b.into(),
@@ -5817,6 +5860,7 @@ mod tests {
                 call_id: chain.pending_syscalls[0].call_id()
             }
         );
+        let failed_call_id = chain.pending_syscalls[0].call_id();
         // Drain pre-sig pool and poison quorum with invalid node id so Stage 2 fails deterministically.
         if let crate::chain_kernel::QueuedThresholdSyscall::ThresholdX509Sign {
             signer_quorum,
@@ -5829,7 +5873,10 @@ mod tests {
         assert_eq!(b_fail.gas_refunded, GAS_COST_THRESHOLD_X509);
         assert_eq!(
             chain.smt_ct.records[&ghost_key].status,
-            crate::smt_ct::CertLifecycleStatus::Revoked { reason_code: 5 },
+            crate::smt_ct::CertLifecycleStatus::CanceledIssuance {
+                call_id: failed_call_id,
+                reason_code: 5
+            },
             "failed ThresholdX509Sign must not leave a ghost Active record"
         );
         assert_eq!(
@@ -6096,6 +6143,7 @@ mod tests {
                 members: init_members,
                 share_commitments: init_comms.clone(),
                 pending_reshare: None,
+                pair_versions: BTreeMap::new(),
                 pairwise_seed_commitments: BTreeMap::new(),
                 active_signing_disputes: BTreeMap::new(),
             })
@@ -6791,6 +6839,7 @@ mod tests {
                 .into(),
                 share_commitments: root_comms.clone(),
                 pending_reshare: None,
+                pair_versions: BTreeMap::new(),
                 pairwise_seed_commitments: BTreeMap::new(),
                 active_signing_disputes: BTreeMap::new(),
             })
@@ -6827,6 +6876,7 @@ mod tests {
                 .into(),
                 share_commitments: ica_comms.clone(),
                 pending_reshare: None,
+                pair_versions: BTreeMap::new(),
                 pairwise_seed_commitments: BTreeMap::new(),
                 active_signing_disputes: BTreeMap::new(),
             })
@@ -7799,6 +7849,7 @@ mod tests {
                 members: [(1, signers[0].0), (2, signers[1].0), (3, signers[2].0)].into(),
                 share_commitments: vk_comms1.clone(),
                 pending_reshare: None,
+                pair_versions: BTreeMap::new(),
                 pairwise_seed_commitments: BTreeMap::new(),
                 active_signing_disputes: BTreeMap::new(),
             })
@@ -8425,6 +8476,7 @@ mod tests {
                 members: [(1, signers[0].0), (2, signers[1].0), (3, signers[2].0)].into(),
                 share_commitments: share_comms.clone(),
                 pending_reshare: None,
+                pair_versions: pair_comms.keys().map(|&k| (k, 1)).collect(),
                 pairwise_seed_commitments: pair_comms,
                 active_signing_disputes: BTreeMap::new(),
             })
@@ -9099,6 +9151,80 @@ mod tests {
     }
 
     #[test]
+    fn simplex_track_b_checks_uri_authority_and_preserves_account_case() {
+        use crate::x509::CertProfile::*;
+        let mut rng = ChaCha20Rng::seed_from_u64(108);
+        let (mut chain, _) = boot_test_sovereign_chain();
+        let (alice, sk) = open_test_staker(&mut chain, &mut rng, "agent", 0);
+        chain.faucet_credit_devnet(alice, None, 0, 0, 500).unwrap();
+        let (pk, _) = keygen_ml_dsa_65(&mut rng);
+        let pk = pk.into_bytes();
+        let uri = format!("qtn://{alice}/Agent/Case");
+        let make = |profile, uri: String, mail: Vec<String>| {
+            sign_passkey_tx(
+                alice,
+                "agent",
+                1,
+                SystemPrimitivePayload::RequestThresholdX509Cert {
+                    profile,
+                    uri_sans: vec![uri],
+                    email_sans: mail,
+                    common_name: String::new(),
+                    dns_sans: vec![],
+                    subject_pk: pk.into(),
+                    dacme_attestations: vec![],
+                    shortlived: false,
+                },
+                Some(&sk),
+                None,
+            )
+        };
+        let h = chain.height + 1;
+        let ts = chain.last_block_timestamp_ms.max(1_780_000_000_000) + 2000;
+        let mut run = |tx| {
+            chain.execute_simplex_block(
+                AccountId::GATEWAY_PROPOSER,
+                h,
+                ts,
+                1,
+                [13; 32],
+                vec![],
+                vec![tx],
+            )
+        };
+        assert!(run(make(EndEntityTlsServer, uri.clone(), vec![])).is_err());
+        assert!(run(make(
+            EndEntityTlsClient,
+            format!("qtn://{}/Agent", AccountId::from([9; 16])),
+            vec![]
+        ))
+        .is_err());
+        assert!(run(make(
+            EndEntityTlsClient,
+            "spiffe://example.org/Agent".into(),
+            vec![]
+        ))
+        .is_err());
+        assert!(run(make(
+            EndEntityTlsClient,
+            uri.clone(),
+            vec!["Test@example.org".into()]
+        ))
+        .is_err());
+        run(make(EndEntityTlsClient, uri.clone(), vec![])).unwrap();
+        let e = chain.pending_syscalls[0].execution().unwrap();
+        let spec = e.spec.as_ref().unwrap();
+        assert_eq!(spec.uri_sans, [uri.clone()]);
+        assert_eq!(spec.profile, EndEntityTlsClient);
+        assert!(!chain.identity_registry.contains_key(&uri));
+        let der = crate::orders::build_canonical_order_tbs_v2(&e.context, spec).unwrap();
+        assert!(der.windows(uri.len()).any(|w| w == uri.as_bytes()));
+        let mut registry = chain.identity_registry.clone();
+        crate::chain_kernel::bind_identity(&mut registry, &uri, alice, [23; 32], h);
+        assert!(!spec.identities_valid(alice, &registry));
+    }
+
+    #[test]
     fn simplex_threshold_authorization_is_persistent_and_expires_once_without_l2() {
         use crate::chain_kernel::QueuedThresholdSyscall;
         use crate::stable_codec::{from_compact_slice, to_canonical_compact_vec};
@@ -9135,6 +9261,9 @@ mod tests {
             "pending",
             1,
             SystemPrimitivePayload::RequestThresholdX509Cert {
+                profile: crate::x509::CertProfile::EndEntityTlsServer,
+                uri_sans: vec![],
+                email_sans: vec![],
                 common_name: "leaf.example".into(),
                 dns_sans: vec!["LEAF.EXAMPLE".into()],
                 subject_pk: subject_pk.into(),
@@ -9241,7 +9370,17 @@ mod tests {
         assert_eq!(chain.accounts[&alice].total_gas(), user_balance);
         assert_eq!(
             chain.smt_ct.records[&key].status,
-            CertLifecycleStatus::Revoked { reason_code: 5 }
+            CertLifecycleStatus::CanceledIssuance {
+                call_id: id,
+                reason_code: 5
+            }
+        );
+        assert!(!chain.smt_ct.revocation_dates.contains_key(&key));
+        assert!(
+            !crate::orders::CrlOrder::entries(&chain.smt_ct, &chain.ica_ski)
+                .unwrap()
+                .iter()
+                .any(|r| r.serial_be == chain.smt_ct.records[&key].serial_bytes.as_slice())
         );
         assert!(
             matches!(&b3.delivered_receipts[..],[ThresholdSyscallReceipt::Expired{debited_account,..}] if *debited_account==payer)

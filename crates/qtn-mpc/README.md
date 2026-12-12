@@ -51,4 +51,4 @@ cargo build --release -p qtn-node --bin qtn-signer
 
 ## [Threshold protocol 21](../../docs/threshold-protocol-21.md)
 
-`active` runs authenticated operations for one participant at a time. `binding` checks frozen offline inputs. The Profile P2 example retains its single-process model.
+`active` runs one holder per participant. Signing batches Beaver openings by layer, masks MAC residual checks and aborts on disagreement. The nine-party online test uses public offline test vectors. `binding` checks frozen offline inputs. The Profile P2 example retains its single-process model.

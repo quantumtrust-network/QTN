@@ -508,7 +508,7 @@ pub struct ConsensusStatusSummary {
 
 /// Shared local consensus + execution state for one `qtn-validator` node.
 pub struct QtnConsensusState {
-    pub template: QtnGenesisTemplate,
+    pub template: Arc<QtnGenesisTemplate>,
     pub scheme: MlDsa65SimplexScheme,
     pub genesis_digest: Sha256Digest,
     /// Post-state snapshot for `genesis_digest` and every verified candidate/finalized digest.
@@ -553,7 +553,7 @@ pub struct QtnConsensusState {
     sync_peer_cursor: usize,
     highest_announced_height: u64,
     /// Latest canonical finalized snapshot.
-    canonical_snapshot: ChainLedgerSnapshot,
+    canonical_snapshot: Arc<ChainLedgerSnapshot>,
     /// Attributable Simplex equivocation evidence extracted from `Activity` reports.
     equivocations: Vec<(MlDsa65PublicKey, SigningFraudEvidence)>,
     /// Waiters triggered whenever `finalized_log.len()` reaches or exceeds target count.
@@ -585,7 +585,7 @@ impl QtnConsensusState {
             None => os_seeded_rng().fill(&mut *entropy_key),
         }
         Self {
-            template,
+            template: Arc::new(template),
             scheme,
             genesis_digest,
             snapshots,
@@ -609,7 +609,7 @@ impl QtnConsensusState {
             sync_suppressed: 0,
             sync_peer_cursor: 0,
             highest_announced_height: 0,
-            canonical_snapshot,
+            canonical_snapshot: Arc::new(canonical_snapshot),
             equivocations: Vec::new(),
             finality_waiters: Vec::new(),
             last_storage_commit: None,
@@ -632,7 +632,7 @@ impl QtnConsensusState {
 
     /// Returns a clone of the current canonical finalized snapshot.
     pub fn canonical_snapshot(&self) -> ChainLedgerSnapshot {
-        self.canonical_snapshot.clone()
+        (*self.canonical_snapshot).clone()
     }
 
     /// Lightweight status snapshot for `/rpc/status` without cloning `ChainLedgerSnapshot`.
@@ -800,7 +800,7 @@ impl QtnConsensusState {
         self.tip_epoch = 0;
         self.tip_view = 0;
         self.finalized_total = usize::try_from(restored_height).unwrap_or(usize::MAX);
-        self.canonical_snapshot = snap;
+        self.canonical_snapshot = Arc::new(snap);
     }
 
     fn proposer_account_for(&self, leader: &MlDsa65PublicKey) -> AccountId {
@@ -951,83 +951,148 @@ impl QtnConsensusState {
         }
     }
 
-    /// Admission is against the canonical parent. Revalidate after ordinary
-    /// transactions at proposal time and again on every verifying replica.
-    pub fn submit_threshold(&mut self, cmd: qtn_core::threshold::Command) -> Result<bool, String> {
-        if self.threshold_pool.get(&cmd.call_id) == Some(&cmd) {
+    /// A relay may forward signatures but cannot authorize a transition.
+    /// Verify outside the consensus mutex and admit only against that exact tip.
+    pub fn submit_threshold(
+        state: &Mutex<Self>,
+        cmd: qtn_core::threshold::Command,
+    ) -> Result<bool, String> {
+        let snap = {
+            let st = state.lock().map_err(|_| "consensus unavailable")?;
+            if !st.may_enqueue(&cmd)? {
+                return Ok(false);
+            }
+            Arc::clone(&st.canonical_snapshot)
+        };
+        let call = snap
+            .pending_syscalls
+            .iter()
+            .find(|c| c.call_id() == cmd.call_id)
+            .ok_or("unknown threshold order")?;
+        let e = call.execution().ok_or("inactive threshold order")?;
+        let slot = e.context.key_slot;
+        let (_, committee) = snap
+            .committee_epochs
+            .iter()
+            .find(|(s, _)| *s == slot)
+            .ok_or("inactive committee")?;
+        let members: BTreeSet<_> = committee.members.values().copied().collect();
+        let registrations = snap
+            .l2_signers
+            .iter()
+            .filter(|(k, _)| members.contains(k))
+            .cloned()
+            .collect();
+        let roster = qtn_core::threshold::Roster {
+            state: committee,
+            registrations: &registrations,
+        };
+        let height = snap.height.checked_add(1).ok_or("height overflow")?;
+        let mut tbs = None;
+        if let (Some(crl), qtn_core::threshold::Action::DeliverSigningReceipt { .. }) =
+            (&e.crl, &cmd.action)
+        {
+            let entries =
+                crl.entries_from_snapshot(&snap.smt_snapshot, e.context.enqueued_height)?;
+            tbs = Some(crl.reconstruct(&entries)?);
+        }
+        cmd.preflight(
+            height,
+            call,
+            &roster,
+            &snap.threshold_accounting,
+            tbs.as_deref(),
+        )?;
+        let mut st = state.lock().map_err(|_| "consensus unavailable")?;
+        if !Arc::ptr_eq(&snap, &st.canonical_snapshot) {
+            return Err("head advanced, retry against new order".into());
+        }
+        if !st.may_enqueue(&cmd)? {
             return Ok(false);
         }
-        if self.threshold_pool.len() >= 64 {
+        st.threshold_pool.insert(cmd.call_id, cmd);
+        Ok(true)
+    }
+
+    fn may_enqueue(&self, cmd: &qtn_core::threshold::Command) -> Result<bool, String> {
+        if let Some(current) = self.threshold_pool.get(&cmd.call_id) {
+            if current == cmd {
+                return Ok(false);
+            }
+            if current.priority() >= cmd.priority() {
+                return Err("equal or higher priority action already queued".into());
+            }
+        } else if self.threshold_pool.len() >= 64 {
             return Err("threshold queue full".into());
         }
-        let snap = &self.canonical_snapshot;
-        let mut chain = self.template.instantiate_chain(snap)?;
-        let pk = self
-            .scheme
-            .signing_key()
-            .ok_or("observer cannot propose")?
-            .public_key();
-        let proposer = self.proposer_account_for(&pk);
+        Ok(true)
+    }
+
+    pub fn submit_gateway_order(
+        state: &Mutex<Self>,
+        order: qtn_core::threshold::GatewayOrder,
+    ) -> Result<bool, String> {
+        let id = order.request.signing_digest();
+        let (snap, template, proposer, view, entropy) = {
+            let st = state.lock().map_err(|_| "consensus unavailable")?;
+            if st.order_pool.contains_key(&id) {
+                return Ok(false);
+            }
+            if st.order_pool.len() >= 64 {
+                return Err("gateway queue full".into());
+            }
+            let pk = st
+                .scheme
+                .signing_key()
+                .ok_or("observer cannot propose")?
+                .public_key();
+            let view = st.tip_view.saturating_add(1);
+            (
+                Arc::clone(&st.canonical_snapshot),
+                Arc::clone(&st.template),
+                st.proposer_account_for(&pk),
+                view,
+                st.proposal_entropy(st.tip_epoch, view, &st.tip_digest),
+            )
+        };
+        // Authenticate before any full-state preparation, including fee grants.
+        for tx in std::iter::once(&order.request).chain(order.fee.as_ref()) {
+            let account = snap
+                .accounts
+                .iter()
+                .find(|a| a.account_id == tx.sender)
+                .ok_or("unknown order sender")?;
+            QuantumTrustChain::verify_passkey_auth_on(
+                &snap.chain_id,
+                &BTreeMap::from([(tx.sender, account.clone())]),
+                tx,
+            )?;
+        }
+        let mut chain = template.instantiate_chain(&snap)?;
         chain.prepare_simplex_block(
             proposer,
             snap.height.checked_add(1).ok_or("height overflow")?,
             snap.last_block_timestamp_ms
                 .checked_add(SLOT_MS)
                 .ok_or("time overflow")?,
-            self.tip_view.saturating_add(1),
-            self.proposal_entropy(
-                self.tip_epoch,
-                self.tip_view.saturating_add(1),
-                &self.tip_digest,
-            ),
-            vec![SystemOp::Threshold {
-                command: cmd.clone(),
-            }],
-            vec![],
-        )?;
-        if self.threshold_pool.contains_key(&cmd.call_id) {
-            return Err("call already has a queued action".into());
-        }
-        self.threshold_pool.insert(cmd.call_id, cmd);
-        Ok(true)
-    }
-
-    pub fn submit_gateway_order(
-        &mut self,
-        order: qtn_core::threshold::GatewayOrder,
-    ) -> Result<bool, String> {
-        let id = order.request.signing_digest();
-        if self.order_pool.contains_key(&id) {
-            return Ok(false);
-        }
-        if self.order_pool.len() >= 64 {
-            return Err("gateway queue full".into());
-        }
-        let snap = &self.canonical_snapshot;
-        let mut chain = self.template.instantiate_chain(snap)?;
-        let pk = self
-            .scheme
-            .signing_key()
-            .ok_or("observer cannot propose")?
-            .public_key();
-        chain.prepare_simplex_block(
-            self.proposer_account_for(&pk),
-            snap.height.checked_add(1).ok_or("height overflow")?,
-            snap.last_block_timestamp_ms
-                .checked_add(SLOT_MS)
-                .ok_or("time overflow")?,
-            self.tip_view.saturating_add(1),
-            self.proposal_entropy(
-                self.tip_epoch,
-                self.tip_view.saturating_add(1),
-                &self.tip_digest,
-            ),
+            view,
+            entropy,
             vec![SystemOp::EnqueueGatewayOrder {
                 order: order.clone(),
             }],
             vec![],
         )?;
-        self.order_pool.insert(id, order);
+        let mut st = state.lock().map_err(|_| "consensus unavailable")?;
+        if !Arc::ptr_eq(&snap, &st.canonical_snapshot) {
+            return Err("head advanced, retry against new order".into());
+        }
+        if st.order_pool.contains_key(&id) {
+            return Ok(false);
+        }
+        if st.order_pool.len() >= 64 {
+            return Err("gateway queue full".into());
+        }
+        st.order_pool.insert(id, order);
         Ok(true)
     }
 
@@ -1194,50 +1259,63 @@ impl QtnConsensusState {
             }
         };
 
-        // A stale control operation must never suppress an unrelated transaction
-        // (in particular, a revocation). Trial each candidate on a fresh parent.
+        // One trial for the usual case. Bisect a conflicting set with a
+        // bounded retry budget. The ordinary transactions (including
+        // revocations) already have a valid result before any trial.
         let mut selected = Vec::new();
         let mut result = (chain, prepared);
         let mut bytes = cbor2::to_canonical_vec(&accepted_txs).ok()?.len();
-        let commands = self
-            .threshold_pool
-            .values()
-            .take(8)
+        let mut commands: Vec<_> = self.threshold_pool.values().collect();
+        commands.sort_by_key(|cmd| std::cmp::Reverse(cmd.priority()));
+        let ops = commands
+            .into_iter()
+            .take(32)
             .cloned()
-            .map(|command| SystemOp::Threshold { command });
-        let orders = self
-            .order_pool
-            .values()
-            .take(4)
-            .cloned()
-            .map(|order| SystemOp::EnqueueGatewayOrder { order });
-        let mut stale = Vec::new();
-        for op in commands.chain(orders) {
+            .map(|command| SystemOp::Threshold { command })
+            .chain(
+                self.order_pool
+                    .values()
+                    .take(8)
+                    .cloned()
+                    .map(|order| SystemOp::EnqueueGatewayOrder { order }),
+            );
+        let mut candidates = Vec::new();
+        for op in ops {
             let size = cbor2::to_canonical_vec(&op).ok()?.len();
-            if bytes + size > MAX_BACKFILL_MSG_BYTES - 512 * 1024 {
-                continue;
+            if bytes + size <= MAX_BACKFILL_MSG_BYTES - 512 * 1024 {
+                bytes += size;
+                candidates.push(op);
+            }
+        }
+        let mut stale = Vec::new();
+        let mut work = vec![candidates];
+        for _ in 0..13 {
+            let Some(mut group) = work.pop() else { break };
+            if group.is_empty() {
+                break;
             }
             let mut trial = self.template.instantiate_chain(&parent_snap).ok()?;
-            selected.push(op);
+            let proposed = selected.iter().chain(&group).cloned().collect();
             match trial.prepare_simplex_block(
                 proposer_account,
                 next_height,
                 next_ts,
                 context.round.view().get(),
                 entropy,
-                selected.clone(),
+                proposed,
                 accepted_txs.clone(),
             ) {
                 Ok(p) => {
-                    bytes += size;
+                    selected.extend(group);
                     result = (trial, p);
                 }
-                Err(_) => {
-                    let dropped = selected.pop().unwrap();
-                    if parent_digest == self.tip_digest {
-                        stale.push(dropped);
-                    }
+                Err(_) if group.len() > 1 => {
+                    let right = group.split_off(group.len() / 2);
+                    work.push(right);
+                    work.push(group);
                 }
+                Err(_) if parent_digest == self.tip_digest => stale.extend(group),
+                Err(_) => {}
             }
         }
         for op in stale {
@@ -1653,7 +1731,7 @@ impl QtnConsensusState {
             for td in &tx_digests {
                 self.mempool_seen.remove(td);
             }
-            self.canonical_snapshot = cached.post_snapshot.clone();
+            self.canonical_snapshot = Arc::new(cached.post_snapshot.clone());
             let entry = FinalizedSimplexEntry {
                 epoch: if d == digest {
                     epoch

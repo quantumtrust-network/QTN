@@ -66,7 +66,7 @@ OPTIONS:
   --peers <PK_HEX@IP:PORT,...>     Comma-separated validator committee peers (including self)
   --data-dir <DIR>                 QtnStorageEngine + Simplex journal directory (default: ./qtn-validator-data)
   --genesis <FILE>                  Quorum-signed public protocol 21 genesis (canonical CBOR)
-  --dev                             Use isolated deterministic simulation genesis
+  --dev                             Loopback only. With --genesis allow 4..63 signed test validators
   --chain-id <ID>                  Ledger chain_id (default: qtn-sovereign-devnet-5)
   --epoch <U64>                    Initial Simplex consensus epoch (default: 0)
   --page-cache-mb <MB>             Shared 16 KiB SLRU page cache budget in MiB (default: 256)
@@ -323,14 +323,16 @@ fn main() {
         );
     }
 
-    let (template, genesis_chain) = if dev && genesis_file.is_none() {
+    if dev {
         if !p2p_bind.ip().is_loopback()
             || !rpc_bind.ip().is_loopback()
             || peers_list.iter().any(|(_, addr)| !addr.ip().is_loopback())
         {
-            eprintln!("deterministic dev genesis requires loopback addresses");
+            eprintln!("dev genesis requires loopback addresses");
             std::process::exit(2);
         }
+    }
+    let (template, genesis_chain) = if dev && genesis_file.is_none() {
         let mut template = QtnGenesisTemplate::deterministic(
             &chain_id,
             0x51AB_0050,
@@ -359,10 +361,18 @@ fn main() {
         }
         template.set_genesis_state_from_chain(&mut genesis_chain);
         (template, genesis_chain)
-    } else if let Some(path) = genesis_file.filter(|_| !dev) {
+    } else if let Some(path) = genesis_file {
         let template = std::fs::read(path)
             .map_err(|e| e.to_string())
-            .and_then(|bytes| qtn_node::genesis::PublicGenesis::load(&bytes, &chain_id, val_accts))
+            .and_then(|bytes| {
+                if dev {
+                    qtn_node::genesis::PublicGenesis::load_local_testnet(
+                        &bytes, &chain_id, val_accts,
+                    )
+                } else {
+                    qtn_node::genesis::PublicGenesis::load(&bytes, &chain_id, val_accts)
+                }
+            })
             .unwrap_or_else(|e| {
                 eprintln!("invalid validator genesis: {e}");
                 std::process::exit(2)

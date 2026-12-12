@@ -625,6 +625,9 @@ fn handle_validator_rpc_connection(
             if let Some(cs) = decoded_cert {
                 let (status, reason_code) = match cs.record.status {
                     CertLifecycleStatus::PendingIssuance { .. } => ("pending", None),
+                    CertLifecycleStatus::CanceledIssuance { reason_code, .. } => {
+                        ("canceled", Some(reason_code))
+                    }
                     CertLifecycleStatus::Active => ("active", None),
                     CertLifecycleStatus::Revoked { reason_code } => ("revoked", Some(reason_code)),
                 };
@@ -841,7 +844,7 @@ fn handle_validator_rpc_connection(
                 &req.body,
                 MAX_TX_CBOR_BYTES,
             )
-            .and_then(|order| state.lock().unwrap().submit_gateway_order(order));
+            .and_then(|order| QtnConsensusState::submit_gateway_order(state, order));
             match res {
                 Ok(added) => write_json(
                     stream,
@@ -857,7 +860,7 @@ fn handle_validator_rpc_connection(
                 &req.body,
                 MAX_TX_CBOR_BYTES,
             )
-            .and_then(|cmd| state.lock().unwrap().submit_threshold(cmd));
+            .and_then(|cmd| QtnConsensusState::submit_threshold(state, cmd));
             match res {
                 Ok(added) => write_json(
                     stream,

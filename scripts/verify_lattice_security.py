@@ -425,7 +425,16 @@ def verify_protocol_21() -> bool:
         print(f"  {label} algebraic term {-math.log2(risk):.3f} bits per fixed statement")
     z, v = MLDSA_L * MLDSA_N, MLDSA_K * MLDSA_N
     conversions = z + 2 * v
-    triples = 116 * conversions + z + v + 11 * v + 12
+    # Pairwise full adders sum hint bits. Pad an odd row at each depth.
+    rows, width, hint_gates = v, 1, 0
+    while rows > 1:
+        rows = (rows + 1) // 2
+        hint_gates += rows * width
+        width += 1
+    triples = 116 * conversions + z + v + hint_gates + width + 1
+    if (hint_gates, width, triples) != (3070, 12, 510731):
+        return False
+    print("  A fresh blind per MAC check adds a zero-factor event of probability 1/field_size.")
     print(f"  Reference circuit per slot, before resampling: {z} input masks, {23*conversions} daBits, {triples} binary triples")
     print("  Each rejected conversion candidate adds 23 daBits and 23 binary triples.")
     print("  FRI conjecture and algebraic terms must be union-bounded per order.")

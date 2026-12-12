@@ -77,7 +77,7 @@ impl Contribution {
     }
 }
 impl MaskClaim {
-    pub(crate) fn message(&self, decision: Hash, sid: u64, use_index: u64) -> Result<Hash, String> {
+    pub fn message(&self, decision: Hash, sid: u64, use_index: u64) -> Result<Hash, String> {
         hash(
             "VetKdShareHeader",
             &(
@@ -98,6 +98,162 @@ struct Public {
     u: Vec<Vec<u64>>,
     context: Hash,
 }
+/// Small, reproducible part of the finalized order needed for a share dispute.
+/// The ledger commits to this projection so reporters need not resubmit the
+/// original client STARK or the application payload.
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct ShareInput {
+    #[cbor(key = 1)]
+    pub context: ByteArray<32>,
+    #[cbor(key = 2)]
+    pub scope: String,
+    #[cbor(key = 3)]
+    pub identity: String,
+    #[cbor(key = 4)]
+    pub u: Vec<WirePoly64>,
+    #[cbor(key = 5)]
+    pub tpk: PqTransportPublicKey,
+}
+impl ShareInput {
+    fn new(
+        chain: &str,
+        epoch: u64,
+        sid: u64,
+        use_index: u64,
+        decision: &Hash,
+        request: &Hash,
+        signers: &[u32],
+        scope: &str,
+        identity: &str,
+        ct: &PqVetKdCiphertext,
+        tpk: &PqTransportPublicKey,
+    ) -> Result<Self, String> {
+        let ctx = hash(
+            "VetKdInput",
+            &(
+                chain,
+                epoch,
+                sid,
+                use_index,
+                Bytes::new(decision),
+                Bytes::new(request),
+                signers,
+                scope,
+                identity,
+                ct,
+                tpk,
+            ),
+        )?;
+        Ok(Self {
+            context: ByteArray::new(ctx),
+            scope: scope.to_owned(),
+            identity: identity.to_owned(),
+            u: ct.u_vec.clone(),
+            tpk: tpk.clone(),
+        })
+    }
+    pub fn from_call(
+        call: &crate::chain_kernel::QueuedThresholdSyscall,
+        d: &crate::threshold::VetKdDecision,
+    ) -> Result<Self, String> {
+        let crate::chain_kernel::QueuedThresholdSyscall::VetKdDerive {
+            enforced_scope,
+            identity,
+            ciphertext,
+            tpk,
+            call_id,
+            ..
+        } = call
+        else {
+            return Err("wrong derivation type".into());
+        };
+        let c = &d.attempt.order;
+        if *call_id != c.call_id {
+            return Err("wrong derivation call".into());
+        }
+        Self::new(
+            &c.chain_id,
+            d.attempt.exec_epoch,
+            d.session_id,
+            d.use_index,
+            &hash("VetKdDecision", d)?,
+            &c.request_digest,
+            &d.signers,
+            enforced_scope,
+            identity,
+            ciphertext,
+            tpk,
+        )
+    }
+    pub fn digest(&self) -> Result<ByteArray<32>, String> {
+        Ok(ByteArray::new(hash("VetKdShareInput", self)?))
+    }
+    fn expand(&self) -> Result<Public, String> {
+        let u = wire_vec_to_array(&self.u, "ct.u_vec")?;
+        let h = hash_identity_to_sparse_poly(&self.scope, &self.identity).ntt();
+        let mut scoped: Vec<_> = u.iter().map(poly).collect();
+        scoped.extend(u.iter().map(|p| poly(&h.pointwise_mul(&p.ntt()).inv_ntt())));
+        let a = expand_matrix_ntt_qc::<10, 10>(&self.tpk.rho_tpk, b"QTN-TPK-A-V3/");
+        Ok(Public {
+            context: *self.context,
+            a: (0..100)
+                .map(|i| poly(&a.get(i / 10, i % 10).inv_ntt()))
+                .collect(),
+            b: wire_vec_to_array(&self.tpk.b_tpk, "b")?
+                .iter()
+                .map(poly)
+                .collect(),
+            u: scoped,
+        })
+    }
+    pub(crate) fn mismatch(
+        &self,
+        d: &crate::threshold::VetKdDecision,
+        state: &crate::committee::CommitteeEpochState,
+        c: &Contribution,
+    ) -> Result<bool, String> {
+        let root = state
+            .share_commitments
+            .get(&c.node)
+            .ok_or("missing share commitment")?;
+        if c.commitments.len() != 12
+            || c.commitments[0] != *root
+            || c.output.validate().is_err()
+            || c.commitments
+                .iter()
+                .any(|v| qtn_zk::poseidon::bytes_to_digest(v).is_err())
+        {
+            return Ok(true);
+        }
+        let public = self.expand()?;
+        let mut pairs = Vec::new();
+        for &j in &d.signers {
+            if c.node == j {
+                continue;
+            }
+            let ab = (j.min(c.node), j.max(c.node));
+            let v = *state.pair_versions.get(&ab).ok_or("missing pair version")?;
+            pairs.push(Pair::at(d, ab, v)?.mask);
+        }
+        let out = output_polys(&c.output);
+        VetKdShare {
+            context: public.context,
+            epoch: state.epoch,
+            sender: c.node,
+            signers: &d.signers,
+            pair_contexts: &pairs,
+            a: &public.a,
+            b: &public.b,
+            u: &public.u,
+            output: &out,
+        }
+        .proves_mismatch(
+            &c.commitments.iter().map(|x| **x).collect::<Vec<_>>(),
+            &c.proof,
+        )
+    }
+}
+
 pub(crate) struct Pair {
     root: Hash,
     session: Hash,
@@ -145,7 +301,11 @@ impl Pair {
             salt: hash("PairSalt", &ctx)?,
         })
     }
-    pub(crate) fn at(d: &crate::threshold::VetKdDecision, ab: (u32, u32)) -> Result<Self, String> {
+    pub(crate) fn at(
+        d: &crate::threshold::VetKdDecision,
+        ab: (u32, u32),
+        version: u64,
+    ) -> Result<Self, String> {
         let c = &d.attempt.order;
         let epoch = d.attempt.exec_epoch;
         Self::from_context(
@@ -153,7 +313,7 @@ impl Pair {
             *c.key_id,
             epoch,
             ab,
-            epoch,
+            version,
             *c.request_digest,
             d.session_id,
             d.use_index,
@@ -282,39 +442,21 @@ impl Session<'_> {
         {
             return Err("invalid derivation decision".into());
         }
-        self.tpk.validate()?;
-        let u = verify_ciphertext_zk_proof(self.master, self.scope, self.identity, self.ct)?;
-        let h = hash_identity_to_sparse_poly(self.scope, self.identity).ntt();
-        let mut scoped: Vec<_> = u.iter().map(poly).collect();
-        scoped.extend(u.iter().map(|p| poly(&h.pointwise_mul(&p.ntt()).inv_ntt())));
-        let a = expand_matrix_ntt_qc::<10, 10>(&self.tpk.rho_tpk, b"QTN-TPK-A-V3/");
-        let ctx = hash(
-            "VetKdInput",
-            &(
-                self.chain,
-                self.epoch,
-                self.sid,
-                self.use_index,
-                Bytes::new(&self.decision),
-                Bytes::new(&self.request),
-                self.signers,
-                self.scope,
-                self.identity,
-                self.ct,
-                self.tpk,
-            ),
-        )?;
-        Ok(Public {
-            context: ctx,
-            a: (0..100)
-                .map(|i| poly(&a.get(i / 10, i % 10).inv_ntt()))
-                .collect(),
-            b: wire_vec_to_array(&self.tpk.b_tpk, "b")?
-                .iter()
-                .map(poly)
-                .collect(),
-            u: scoped,
-        })
+        verify_ciphertext_zk_proof(self.master, self.scope, self.identity, self.ct)?;
+        ShareInput::new(
+            self.chain,
+            self.epoch,
+            self.sid,
+            self.use_index,
+            &self.decision,
+            &self.request,
+            self.signers,
+            self.scope,
+            self.identity,
+            self.ct,
+            self.tpk,
+        )?
+        .expand()
     }
     fn peers(&self, id: u32) -> impl Iterator<Item = u32> + '_ {
         self.signers.iter().copied().filter(move |&j| j != id)

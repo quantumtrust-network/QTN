@@ -16,7 +16,109 @@ use qtn_zk::{
 use serde_bytes::{ByteArray, ByteBuf, Bytes};
 use std::collections::BTreeMap;
 
-pub type History = BTreeMap<Id, Record>;
+/// Immutable snapshots share tree nodes. Both indices change together in the
+/// staged snapshot. Only records are encoded, never the derived expiry index.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct History {
+    records: rpds::RedBlackTreeMapSync<Id, Record>,
+    expiry: rpds::RedBlackTreeMapSync<(u64, Id), ()>,
+}
+impl Default for History {
+    fn default() -> Self {
+        Self {
+            records: rpds::RedBlackTreeMapSync::new_sync(),
+            expiry: rpds::RedBlackTreeMapSync::new_sync(),
+        }
+    }
+}
+impl History {
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+    pub fn get(&self, id: &Id) -> Option<&Record> {
+        self.records.get(id)
+    }
+    pub fn iter(&self) -> impl Iterator<Item = (&Id, &Record)> {
+        self.records.iter()
+    }
+    pub fn contains_key(&self, id: &Id) -> bool {
+        self.records.contains_key(id)
+    }
+    pub(crate) fn put(&mut self, r: Record) {
+        if let Some(old) = self.records.get(&r.id) {
+            self.expiry.remove_mut(&(old.until, r.id));
+        }
+        self.expiry.insert_mut((r.until, r.id), ());
+        self.records.insert_mut(r.id, r);
+    }
+    pub(crate) fn restore(&mut self, id: Id, record: Record) -> Result<(), String> {
+        if id != record.id || self.contains_key(&id) {
+            return Err("duplicate or mismatched history".into());
+        }
+        record.validate()?;
+        self.put(record);
+        Ok(())
+    }
+    pub(crate) fn expire(&mut self, height: u64, dirty: &mut std::collections::BTreeSet<Id>) {
+        while let Some((&(until, id), _)) = self.expiry.first() {
+            if until >= height {
+                break;
+            }
+            self.expiry.remove_mut(&(until, id));
+            self.records.remove_mut(&id);
+            dirty.insert(id);
+        }
+    }
+}
+impl serde::Serialize for History {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_map(self.records.iter())
+    }
+}
+impl<'de> serde::Deserialize<'de> for History {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Reader;
+        impl<'de> serde::de::Visitor<'de> for Reader {
+            type Value = History;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("threshold history map")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<History, A::Error> {
+                let mut history = History::default();
+                while let Some((id, record)) = map.next_entry()? {
+                    history
+                        .restore(id, record)
+                        .map_err(serde::de::Error::custom)?;
+                }
+                Ok(history)
+            }
+        }
+        d.deserialize_map(Reader)
+    }
+}
+
+#[test]
+fn expiry_is_inclusive_renewable_and_fork_local_after_restore() {
+    let mut history = History::default();
+    let id = Id::new([1; 32]);
+    let record = |height| Record::new(height, EvidenceRecord::Slash { event: id }).unwrap();
+    history.put(record(1));
+    let original = history.clone();
+    history.put(record(4));
+    assert_eq!(history.expiry.size(), 1);
+    let mut restored: History = decode(&cbor2::to_canonical_vec(&history).unwrap(), 1024).unwrap();
+    let mut dirty = std::collections::BTreeSet::new();
+    restored.expire(record(4).until, &mut dirty);
+    assert!(dirty.is_empty());
+    restored.expire(record(4).until + 1, &mut dirty);
+    assert_eq!(dirty.into_iter().collect::<Vec<_>>(), [id]);
+    assert!(restored.is_empty());
+    assert_eq!(original.get(&id), Some(&record(1)));
+    assert_eq!(history.get(&id), Some(&record(4)));
+}
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct Record {
     #[cbor(key = 1)]
@@ -46,6 +148,8 @@ pub enum EvidenceRecord {
     Derivation {
         #[cbor(key = 5)]
         derivation: VetKdDecision,
+        #[cbor(key = 8)]
+        input_digest: Id,
         #[cbor(key = 4)]
         roster: Id,
     },
@@ -313,7 +417,7 @@ impl HeaderEvidence {
     }
 }
 
-use crate::pq_vetkd::protocol::{MaskClaim, Pair};
+use crate::pq_vetkd::protocol::{Contribution, MaskClaim, Pair, ShareInput};
 
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub enum FraudEvidence {
@@ -330,6 +434,14 @@ pub enum FraudEvidence {
         leaves: Vec<crate::signing_batch::SlotLeaf>,
         #[cbor(key = 10)]
         paths: Vec<Vec<Id>>,
+    },
+    InvalidVetKdShareProof {
+        #[cbor(key = 2)]
+        anchor: Id,
+        #[cbor(key = 11)]
+        input: ShareInput,
+        #[cbor(key = 12)]
+        contribution: Contribution,
     },
     VetKdPairwiseMaskForgery {
         #[cbor(key = 2)]
@@ -364,6 +476,20 @@ impl FraudEvidence {
             } => {
                 return verify_invalid_share(chain, height, history, anchor, signed, leaves, paths)
             }
+            Self::InvalidVetKdShareProof {
+                anchor,
+                input,
+                contribution,
+            } => {
+                return verify_invalid_derivation(
+                    chain,
+                    height,
+                    history,
+                    anchor,
+                    &input,
+                    &contribution,
+                )
+            }
             Self::VetKdPairwiseMaskForgery {
                 anchor,
                 left,
@@ -373,44 +499,13 @@ impl FraudEvidence {
                 subject,
             } => (anchor, left, right, session_seed, proof, subject),
         };
-        let get = |id: &Id| {
-            history
-                .get(id)
-                .filter(|r| height <= r.until)
-                .map(|r| &r.body)
-                .ok_or("missing derivation history")
-        };
-        let EvidenceRecord::Derivation {
-            derivation: d,
-            roster,
-        } = get(&anchor)?
-        else {
-            return Err("missing derivation".into());
-        };
-        let EvidenceRecord::Committee {
-            state,
-            registration,
-        } = get(roster)?
-        else {
-            return Err("missing roster".into());
-        };
+        let (d, state, registration, _) = derivation_anchor(chain, height, history, anchor)?;
         let c = &d.attempt.order;
         let ab = (left.node, right.node);
-        if c.chain_id != chain
-            || c.version != VERSION
-            || c.key_slot != crate::committee::ThresholdKeySlot::VetKd
-            || state.epoch != d.attempt.exec_epoch
-            || state.key_slot != c.key_slot
-            || d.signers.len() != 9
-            || ab.0 >= ab.1
+        if ab.0 >= ab.1
             || ![ab.0, ab.1].contains(&subject)
             || !d.signers.contains(&ab.0)
             || !d.signers.contains(&ab.1)
-            || *d.pair_version_root
-                != hash(
-                    "PairVersions",
-                    &(state.epoch, &state.pairwise_seed_commitments),
-                )?
         {
             return Err("wrong pair or version".into());
         }
@@ -446,7 +541,8 @@ impl FraudEvidence {
         if x == y {
             return Err("no pair conflict".into());
         }
-        let expected = Pair::at(d, ab)?.resolve(**root, *session_seed, &proof)?;
+        let expected =
+            Pair::at(d, ab, state.pair_versions[&ab])?.resolve(**root, *session_seed, &proof)?;
         if expected == *(if subject == ab.0 { x } else { y }) {
             return Err("claim matches proven mask".into());
         }
@@ -476,6 +572,92 @@ impl FraudEvidence {
             bps: crate::committee::SLASH_BPS_SIGNING_FRAUD,
         })
     }
+}
+
+fn derivation_anchor<'a>(
+    chain: &str,
+    height: u64,
+    history: &'a History,
+    anchor: Id,
+) -> Result<(&'a VetKdDecision, &'a State, &'a BTreeMap<u32, Reg>, Id), String> {
+    let get = |id: &Id| {
+        history
+            .get(id)
+            .filter(|r| height <= r.until)
+            .map(|r| &r.body)
+            .ok_or("missing derivation history")
+    };
+    let EvidenceRecord::Derivation {
+        derivation: d,
+        roster,
+        input_digest,
+    } = get(&anchor)?
+    else {
+        return Err("missing derivation".into());
+    };
+    let EvidenceRecord::Committee {
+        state,
+        registration,
+    } = get(roster)?
+    else {
+        return Err("missing roster".into());
+    };
+    let c = &d.attempt.order;
+    if c.chain_id != chain
+        || c.version != VERSION
+        || c.key_slot != crate::committee::ThresholdKeySlot::VetKd
+        || state.epoch != d.attempt.exec_epoch
+        || state.key_slot != c.key_slot
+        || d.signers.len() != 9
+        || d.pair_version_root != crate::threshold::pair_version_root(state)?
+    {
+        return Err("wrong derivation anchor".into());
+    }
+    Ok((d, state, registration, *input_digest))
+}
+
+fn verify_invalid_derivation(
+    chain: &str,
+    height: u64,
+    history: &History,
+    anchor: Id,
+    input: &ShareInput,
+    c: &Contribution,
+) -> Result<Verdict, String> {
+    let (d, state, registration, digest) = derivation_anchor(chain, height, history, anchor)?;
+    if !d.signers.contains(&c.node) || input.digest()? != digest {
+        return Err("unbound derivation evidence".into());
+    }
+    let member = registration.get(&c.node).ok_or("unknown signer")?;
+    let decision = hash("VetKdDecision", d)?;
+    verify_threshold_vote(
+        c.node,
+        "VetKdShare",
+        &c.claim()?.message(decision, d.session_id, d.use_index)?,
+        &c.signature,
+        &member.auth_pk,
+    )?;
+    if !input.mismatch(d, state, c)? {
+        return Err("valid derivation proof".into());
+    }
+    let id = Id::new(hash(
+        "SlashEvent",
+        &(
+            chain,
+            "InvalidVetKdShareProof",
+            Id::new(decision),
+            c.node,
+            member.account,
+        ),
+    )?);
+    if history.contains_key(&id) {
+        return Err("duplicate threshold fraud proof".into());
+    }
+    Ok(Verdict {
+        id,
+        culprit: member.account,
+        bps: crate::committee::SLASH_BPS_SIGNING_FRAUD,
+    })
 }
 
 fn verify_invalid_share(
@@ -523,8 +705,6 @@ fn verify_invalid_share(
         || slots != s.batch.slot_indices
         || leaves.len() != slots.len()
         || paths.len() != slots.len()
-        || signed.commitments.len() != 1 + (n + 2) * slots.len()
-        || signed.commitments.first() != state.share_commitments.get(&sender)
     {
         return Err("bad allocation or evidence shape".into());
     }
@@ -543,10 +723,20 @@ fn verify_invalid_share(
         &claim.signature,
         &member.auth_pk,
     )?;
+    let expected = state
+        .share_commitments
+        .get(&sender)
+        .ok_or("missing member commitment")?;
+    let mut mismatch = claim.commitments.len() != 1 + (n + 2) * slots.len()
+        || claim.commitments.first() != Some(expected)
+        || claim
+            .commitments
+            .iter()
+            .any(|x| qtn_zk::poseidon::bytes_to_digest(x).is_err());
     let mut challenges = Vec::new();
     for (i, ((&slot, leaf), path)) in slots.iter().zip(&leaves).zip(&paths).enumerate() {
-        if slot != leaf.slot || leaf.nonces.get(&sender) != claim.commitments.get(1 + i * (n + 2)) {
-            return Err("wrong nonce commitment".into());
+        if slot != leaf.slot || !leaf.nonces.contains_key(&sender) {
+            return Err("invalid nonce evidence".into());
         }
         Tree::verify(
             "SigningSlots",
@@ -556,6 +746,7 @@ fn verify_invalid_share(
             &cbor2::to_canonical_vec(leaf).map_err(|e| e.to_string())?,
             path,
         )?;
+        mismatch |= leaf.nonces.get(&sender) != claim.commitments.get(1 + i * (n + 2));
         challenges.push(
             sample_in_ball(&compute_c_tilde(mu, &leaf.w1))
                 .0
@@ -577,7 +768,7 @@ fn verify_invalid_share(
         challenges: &challenges,
         commitments: &commitments,
     };
-    if !stmt.proves_mismatch(&signed.proof)? {
+    if !mismatch && !stmt.proves_mismatch(&signed.proof)? {
         return Err("valid share proof".into());
     }
     // The same unique header position is also used for equivocation evidence.

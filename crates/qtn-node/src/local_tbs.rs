@@ -47,6 +47,8 @@ pub struct LocalIssuanceOrder {
     pub issuer_ski: [u8; 20],
     pub common_name: String,
     pub dns_sans: Vec<String>,
+    pub uri_sans: Vec<String>,
+    pub email_sans: Vec<String>,
     pub subject_pk: [u8; PK_BYTES],
     pub profile: CertProfile,
     pub shortlived: bool,
@@ -96,10 +98,20 @@ fn validate_leaf_policy(
         }
     }
 
-    if order.dns_sans.is_empty() {
-        return Err("NO_BLIND_SIGN: certificate must include at least one DNS SAN".into());
+    let required = qtn_core::orders::required_domains(
+        order.profile,
+        &order.dns_sans,
+        &order.email_sans,
+        &order.uri_sans,
+    )?;
+    if required.is_empty() {
+        return if order.dacme_attestations.is_empty() {
+            Ok(())
+        } else {
+            Err("unexpected DNS evidence".into())
+        };
     }
-    for san in &order.dns_sans {
+    for san in &required {
         if !is_safe_acme_dns_identifier(san) {
             return Err(format!("NO_BLIND_SIGN: unsafe DNS SAN '{san}'"));
         }
@@ -120,7 +132,7 @@ fn validate_leaf_policy(
     let spki_sha256: [u8; 32] = Sha256::digest(&spki_der).into();
 
     let mut per_san_attestors: BTreeMap<&str, BTreeSet<u32>> = BTreeMap::new();
-    for san in &order.dns_sans {
+    for san in &required {
         per_san_attestors.insert(san.as_str(), BTreeSet::new());
     }
     for att in &order.dacme_attestations {
@@ -181,8 +193,10 @@ pub(crate) fn verify_order_policy(
         issuer_ski: *spec.issuer_ski,
         common_name: spec.common_name.clone(),
         dns_sans: spec.dns_sans.clone(),
+        uri_sans: spec.uri_sans.clone(),
+        email_sans: spec.email_sans.clone(),
         subject_pk: *spec.subject_pk,
-        profile: CertProfile::EndEntityTlsServer,
+        profile: spec.profile,
         shortlived: spec.validity_days == 7,
         validity_days: spec.validity_days,
         caa_checked_unix_secs: spec
@@ -233,7 +247,9 @@ pub fn verify_and_reconstruct_leaf_tbs(
         || *spec.issuer_ski != order.issuer_ski
         || spec.validity_days != order.validity_days
         || order.shortlived != (spec.validity_days == 7)
-        || !matches!(order.profile, CertProfile::EndEntityTlsServer)
+        || spec.profile != order.profile
+        || spec.uri_sans != order.uri_sans
+        || spec.email_sans != order.email_sans
         || order.cdp_url.as_ref() != Some(&spec.cdp)
         || order.aia_issuer_url.as_ref() != Some(&spec.aia)
         || *spec.authorization_digest
@@ -428,6 +444,8 @@ mod tests {
             issuer_ski: [0x22; 20],
             common_name: "edge.quantumtrust.network".into(),
             dns_sans: vec!["edge.quantumtrust.network".into()],
+            uri_sans: vec![],
+            email_sans: vec![],
             subject_pk: sub_pk_bytes,
             profile: CertProfile::EndEntityTlsServer,
             shortlived: false,

@@ -49,6 +49,30 @@ fn read_limbs<const N: usize>(bytes: &[u8], p: u64) -> Result<[u64; N], String> 
     }
     Ok(limbs)
 }
+/// x^(p^n - 2). Writing the exponent in base p avoids truncating it
+/// to a machine integer. Lagrange denominators take the base-field fast path.
+fn extension_inverse<F: Scalar>(x: F, p: u64, n: usize) -> F {
+    assert!(x != F::default(), "inverse of zero");
+    let pow = |mut base: F, mut exponent: u64| {
+        let mut r = F::at(1);
+        while exponent != 0 {
+            if exponent & 1 != 0 {
+                r = r.mul(base);
+            }
+            base = base.mul(base);
+            exponent >>= 1;
+        }
+        r
+    };
+    let low = pow(x, p - 2);
+    let digit = low.mul(x);
+    let mut acc = digit;
+    for _ in 2..n {
+        acc = pow(acc, p).mul(digit);
+    }
+    pow(acc, p).mul(low)
+}
+
 impl Scalar for Fq6 {
     const DOMAIN: u8 = 1;
     const SIZE: usize = 48;
@@ -76,7 +100,12 @@ impl Scalar for Fq6 {
         Ok(Self(read_limbs(b, Q_MLDSA)?))
     }
     fn inv_public(self) -> Self {
-        self.pow(Q_MLDSA - 2)
+        if self.0[1..] == [0; 5] {
+            assert_ne!(self.0[0], 0, "inverse of zero");
+            self.pow(Q_MLDSA - 2)
+        } else {
+            extension_inverse(self, Q_MLDSA, 6)
+        }
     }
 }
 
@@ -125,7 +154,12 @@ impl Scalar for Qc3 {
         Ok(Self(read_limbs(b, Q_VETKD)?))
     }
     fn inv_public(self) -> Self {
-        Self([pow_mod(self.0[0], Q_VETKD - 2, Q_VETKD), 0, 0])
+        if self.0[1..] == [0; 2] {
+            assert_ne!(self.0[0], 0, "inverse of zero");
+            Self([pow_mod(self.0[0], Q_VETKD - 2, Q_VETKD), 0, 0])
+        } else {
+            extension_inverse(self, Q_VETKD, 3)
+        }
     }
 }
 
@@ -170,6 +204,7 @@ impl Scalar for Binary {
         )))
     }
     fn inv_public(self) -> Self {
+        assert_ne!(self.0, 0, "inverse of zero");
         let mut x = self;
         for _ in 1..127 {
             x = x.mul(x).mul(self);
@@ -395,6 +430,17 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
         Ok(())
     }
     fn broadcast(&mut self, domain: u8, payload: &[u8]) -> Result<Vec<Zeroizing<Vec<u8>>>, String> {
+        let result = self.broadcast_inner(domain, payload);
+        if result.is_err() {
+            self.failed = true;
+        }
+        result
+    }
+    fn broadcast_inner(
+        &mut self,
+        domain: u8,
+        payload: &[u8],
+    ) -> Result<Vec<Zeroizing<Vec<u8>>>, String> {
         let salt: Hash = self.rng.random();
         let mut reveal = Zeroizing::new(salt.to_vec());
         reveal.extend(payload);
@@ -437,14 +483,41 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
             v.write(&mut bytes)
         }
         let points = self.broadcast(F::DOMAIN, &bytes)?;
-        let mut result = Vec::new();
         self.failed = true;
+        // The evaluation points are fixed for the whole vector. Do not
+        // recompute extension-field inverses for every coefficient.
+        let basis = &self.ids[..=self.f];
+        let rows: Vec<_> = self.ids[self.f + 1..]
+            .iter()
+            .copied()
+            .chain([0])
+            .map(|x| {
+                basis
+                    .iter()
+                    .map(|&id| weight::<F>(basis, id, x))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let mut result = Vec::with_capacity(shares.len());
+        let mut line = Zeroizing::new(vec![F::default(); self.ids.len()]);
+        let mut valid = true;
         for i in 0..shares.len() {
-            let mut line = Zeroizing::new(Vec::new());
-            for p in &points {
-                line.push(F::read(&p[i * F::SIZE..(i + 1) * F::SIZE])?);
+            for (dst, p) in line.iter_mut().zip(&points) {
+                *dst = F::read(&p[i * F::SIZE..(i + 1) * F::SIZE])?;
             }
-            result.push(consistent_open(&self.ids, &line, self.f)?);
+            let eval = |row: &Vec<F>| {
+                row.iter()
+                    .zip(line.iter())
+                    .fold(F::default(), |a, (&w, &x)| a.add(w.mul(x)))
+            };
+            for (row, &expected) in rows.iter().zip(&line[self.f + 1..]) {
+                valid &= eval(row) == expected;
+            }
+            result.push(eval(rows.last().unwrap()));
+        }
+        if !valid {
+            result.zeroize();
+            return Err("inconsistent degree-d opening".into());
         }
         self.failed = false;
         Ok(result)
@@ -502,6 +575,28 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
         let incoming = self.exchange(F::DOMAIN, 6, checks)?;
         if incoming != expected {
             self.failed = true;
+            // Either the dealer or the checking peer can be responsible.
+            // Expose only the conflicting positions, never the private rows.
+            for (peer, (actual, want)) in incoming.iter().zip(&expected).enumerate() {
+                if actual.len() != want.len() {
+                    return Err(format!(
+                        "invalid VSS check length from peer {}",
+                        self.ids[peer]
+                    ));
+                }
+                for (dealer, (a, b)) in actual
+                    .chunks_exact(input.len() * F::SIZE)
+                    .zip(want.chunks_exact(input.len() * F::SIZE))
+                    .enumerate()
+                {
+                    if a != b {
+                        return Err(format!(
+                            "VSS conflict dealer={} peer={}",
+                            self.ids[dealer], self.ids[peer]
+                        ));
+                    }
+                }
+            }
             return Err("VSS intersection mismatch".into());
         }
         let mut nonce = Zeroizing::new(vec![0u8; 32]);
@@ -626,17 +721,41 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
         }
         let points = Zeroizing::new(values.iter().map(|v| v.x).collect::<Vec<_>>());
         let public = self.open(&points)?;
-        let mut coins = self.coin(F::DOMAIN)?;
-        let mut check = F::default();
-        for (v, &x) in values.iter().zip(&public) {
-            let w = F::sample(&mut coins);
-            check = check.add(w.mul(v.mac.sub(alpha.mul(x))));
-        }
-        if self.open(&[check])?[0] != F::default() {
-            self.failed = true;
-            return Err("MAC check failed".into());
-        }
+        let residuals = Zeroizing::new(
+            values
+                .iter()
+                .zip(&public)
+                .map(|(v, &x)| v.mac.sub(alpha.mul(x)))
+                .collect::<Vec<_>>(),
+        );
+        self.check_residuals(&residuals)?;
         Ok(public)
+    }
+
+    /// Freeze the opened values before deriving weights. Multiply the sum
+    /// by a fresh, secret field element with an independent sacrificed triple.
+    /// Even a failing check never broadcasts the unblinded MAC residual.
+    fn check_residuals<F: Scalar>(&mut self, residuals: &[F]) -> Result<(), String> {
+        if residuals.is_empty() {
+            return Err("empty MAC batch".into());
+        }
+        let result = (|| {
+            let mut coins = self.coin(F::DOMAIN)?;
+            let mut sum = Zeroizing::new(F::default());
+            for &x in residuals {
+                *sum = sum.add(F::sample(&mut coins).mul(x));
+            }
+            let blind = self.random_shares::<F>(1)?;
+            let masked = self.raw_products(&Zeroizing::new([(*sum, blind[0])])[..])?;
+            if self.open(&masked)?[0] != F::default() {
+                return Err("MAC check failed".into());
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            self.failed = true;
+        }
+        result
     }
     pub fn multiply<F: Scalar>(
         &mut self,
@@ -868,6 +987,27 @@ mod tests {
     };
     use std::sync::mpsc::{channel, Receiver, Sender};
 
+    #[test]
+    fn inverse_handles_extension_elements_and_zero_constant_term() {
+        fn check<F: Scalar>(x: F) {
+            assert!(x.mul(x.inv_public()) == F::at(1));
+        }
+        check(Fq6([0, 1, 0, 0, 0, 0]));
+        check(Qc3([0, 1, 0]));
+        let mut rng = ChaCha20Rng::seed_from_u64(91);
+        for _ in 0..12 {
+            check(Fq6::sample(&mut rng));
+            check(Qc3::sample(&mut rng));
+            check(Binary::sample(&mut rng));
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "inverse of zero")]
+    fn zero_has_no_inverse() {
+        Qc3::default().inv_public();
+    }
+
     fn consistency<F: Scalar>() {
         for f in [4, 5] {
             for m in 2 * f..=3 * f + 1 {
@@ -922,10 +1062,10 @@ mod tests {
         assert!(!paired_openings_match(&a, &b));
     }
 
-    struct Link {
-        channels: Vec<Sender<Packet>>,
-        rx: Receiver<Packet>,
-        barrier: std::sync::Arc<std::sync::Barrier>,
+    pub(super) struct Link {
+        pub(super) channels: Vec<Sender<Packet>>,
+        pub(super) rx: Receiver<Packet>,
+        pub(super) barrier: std::sync::Arc<std::sync::Barrier>,
     }
     impl MpcTransport for Link {
         fn exchange(&mut self, out: Vec<Packet>) -> Result<Vec<Packet>, String> {

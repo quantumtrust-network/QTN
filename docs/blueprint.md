@@ -184,7 +184,7 @@ Estimates below use the standard core-SVP BKZ primal uSVP / SIS methodology (`0.
 
 Read this before relying on the threshold claims above:
 
-- **Threshold execution.** `qtn-core --serve --dev-single-host-direct-sign` runs the development simulator. Simplex processes typed orders, attempts and receipts. The [protocol 21 notes](threshold-protocol-21.md) distinguish the isolated MPC reference modules from the daemon capabilities.
+- **Threshold execution.** `qtn-core --serve --dev-single-host-direct-sign` runs the development simulator. Simplex processes typed orders, attempts and receipts. The [protocol 21 notes](threshold-protocol-21.md) distinguish the isolated MPC reference modules from the daemon capabilities. Each caller may have one pending vetKD derivation. Each finalized attempt consumes 10 of the prepaid 50 Gas. Unissued cancellations remain outside the CRL. Active revocations are included by snapshot height.
 - **Estimates & external audits.** All Core-SVP MLWE estimates, `PQ-vetKD` flooding margins, and Plonky3 STARK soundness bounds are verified reproducibly via `python3 -B scripts/verify_lattice_security.py` (with `--emit-sage` export for upstream `malb/lattice-estimator`). Independent third-party cryptographic audits and FIPS 140-3 Level 3 HSM / CCADB compliance remain mandatory mainnet prerequisites.
 
 ---

@@ -2,6 +2,8 @@
 
 This directory holds official multi-language client and light-verifier SDKs for **QuantumTrust Network** (`AccountId` derivation, canonical CBOR / `COSE_Sign1` Passkey transaction signing, offline `MTC` & X.509 `ML-DSA-65` verification, light-client account proofs (`crates/qtn-core/src/light_client.rs` is the reference verifier), `PQ-ICCSA`, `PQ-vetKD`, and Chain RPC clients).
 
+Protocol 21 clients should follow the [current wire contract](../docs/api-reference.md#6-simplex-threshold-protocol-21). Include the profile and typed SAN lists when signing leaf requests. Treat pending and canceled registrations as unusable. A failed vetKD order may refund less than 50 Gas after a finalized attempt.
+
 ## Planned Layout
 
 - `sdks/rust/` — Lightweight Rust client & offline verifier crate (re-exporting/wrapping core wire types)

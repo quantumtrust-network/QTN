@@ -394,6 +394,7 @@ pub fn build_chaos_fixtures(seed: u64) -> Box<ChaosFixtures> {
                 .iter()
                 .map(|(&id, &c)| (id, ByteArray::new(c)))
                 .collect(),
+            pair_versions: pairwise_comms.keys().map(|&k| (k, 1)).collect(),
             pairwise_seed_commitments: pairwise_comms,
             pending_reshare: None,
             active_signing_disputes: BTreeMap::new(),
@@ -1350,6 +1351,7 @@ mod tests {
                     .iter()
                     .map(|(&id, &c)| (id, ByteArray::new(c)))
                     .collect(),
+                pair_versions: pairwise_comms.keys().map(|&k| (k, 1)).collect(),
                 pairwise_seed_commitments: pairwise_comms,
                 pending_reshare: None,
                 active_signing_disputes: BTreeMap::new(),

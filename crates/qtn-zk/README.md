@@ -47,4 +47,4 @@ python3 -B scripts/verify_lattice_security.py
 
 ## [Threshold protocol 21](../../docs/threshold-protocol-21.md)
 
-New proof modules cover nonce and DKG binding, verifiable signing shares, pair seeds and encrypted vetKD shares. The proof system has no independent security review.
+Proof modules cover nonce and DKG binding, verifiable signing shares, pair seeds and encrypted vetKD shares. Independent witness blocks run in parallel before an ordered prefix pass. Pair proofs range-check one of eight fixed words per row. The proof system has no independent security review.

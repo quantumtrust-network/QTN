@@ -120,6 +120,7 @@ fn authorized_derivation_is_delivered_once_and_replays_without_l2() {
             members,
             share_commitments: roots.clone(),
             pending_reshare: None,
+            pair_versions: versions.clone(),
             pairwise_seed_commitments: pairs.clone(),
             active_signing_disputes: BTreeMap::new(),
             transport_keys: BTreeMap::new(),
@@ -192,6 +193,33 @@ fn authorized_derivation_is_delivered_once_and_replays_without_l2() {
         .unwrap();
     follower.replay_simplex_block(&decision).unwrap();
     assert_eq!(follower.threshold_accounting.master.used, 1);
+    let snapshot = leader.export_ledger_snapshot();
+    let mut expiring = genesis.instantiate_chain(&snapshot).unwrap();
+    let before = expiring.accounts[&caller].total_gas();
+    let mut replay = genesis.instantiate_chain(&snapshot).unwrap();
+    for height in 3..151 {
+        let b = expiring
+            .execute_simplex_block(
+                caller,
+                height,
+                ts + height * 2000,
+                height,
+                [10; 32],
+                vec![],
+                vec![],
+            )
+            .unwrap();
+        assert_eq!(b.gas_refunded, 0);
+        replay.replay_simplex_block(&b).unwrap();
+    }
+    let expired = expiring
+        .execute_simplex_block(caller, 151, ts + 302000, 151, [10; 32], vec![], vec![])
+        .unwrap();
+    assert_eq!(expired.gas_refunded, 40);
+    assert_eq!(expiring.accounts[&caller].total_gas(), before + 40);
+    assert_eq!(expiring.threshold_accounting.master.used, 1);
+    replay.replay_simplex_block(&expired).unwrap();
+    assert_eq!(replay.v8_state_root(), expiring.v8_state_root());
     let entry = leader.pending_syscalls[0].execution().unwrap();
     let d = entry.derivation.as_ref().unwrap();
     let session = Session {
@@ -218,6 +246,48 @@ fn authorized_derivation_is_delivered_once_and_replays_without_l2() {
                 .unwrap(),
         );
     }
+    use qtn_core::{
+        pq_vetkd::protocol::{Contribution, ShareInput},
+        threshold_history::{EvidenceRecord, FraudEvidence},
+    };
+    let input = ShareInput::from_call(&leader.pending_syscalls[0], d).unwrap();
+    let anchor = *leader
+        .threshold_history
+        .iter()
+        .find(|(_, entry)| matches!(entry.body, EvidenceRecord::Derivation { .. }))
+        .unwrap()
+        .0;
+    let judge = |input, contribution| {
+        let wire = cbor2::to_canonical_vec(&FraudEvidence::InvalidVetKdShareProof {
+            anchor,
+            input,
+            contribution,
+        })
+        .unwrap();
+        FraudEvidence::verify(chain_id, 3, &leader.threshold_history, &wire)
+    };
+    let resign = |c: &mut Contribution| {
+        let msg = c
+            .claim()
+            .unwrap()
+            .message(session.decision, d.session_id, d.use_index)
+            .unwrap();
+        c.signature = sign_threshold_vote(c.node, "VetKdShare", &msg, &secrets[&c.node]).unwrap();
+    };
+    let mut bad = contributions[0].clone();
+    assert!(judge(input.clone(), bad.clone()).is_err());
+    bad.output.c2_sum.0[1] ^= 1;
+    assert!(judge(input.clone(), bad.clone()).is_err());
+    resign(&mut bad);
+    let verdict = judge(input.clone(), bad.clone()).unwrap();
+    assert_eq!(verdict.culprit, caller);
+    assert_eq!(verdict.bps, 5000);
+    let mut wrong_input = input.clone();
+    wrong_input.identity.push('x');
+    assert!(judge(wrong_input, bad.clone()).is_err());
+    bad.proof = ByteBuf::from(vec![0; 64]);
+    resign(&mut bad);
+    assert_eq!(judge(input, bad).unwrap().id, verdict.id);
     let aggregate = session.aggregate(&contributions, &auth, &roots).unwrap();
     let contributions_root = Id::new(hash("VetKdContributions", &contributions).unwrap());
     let ack = hash(

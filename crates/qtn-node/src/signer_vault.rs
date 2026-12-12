@@ -32,7 +32,7 @@ use commonware_storage::{
 };
 use commonware_utils::{sequence::prefixed_u64::U64, NZU16, NZU64, NZUsize};
 use fips203::ml_kem_768;
-use fips203::traits::{KeyGen as KemKeyGen, SerDes as KemSerDes};
+use fips203::traits::{Decaps, Encaps, KeyGen as KemKeyGen, SerDes as KemSerDes};
 use futures::{pin_mut, StreamExt};
 use qtn_core::{
     committee::ThresholdKeySlot,
@@ -44,6 +44,9 @@ use serde_bytes::{ByteArray, ByteBuf};
 use sha3::{Digest, Sha3_256};
 use std::collections::{BTreeMap, BTreeSet};
 use zeroize::{Zeroize, Zeroizing};
+
+#[path = "signer_material.rs"]
+mod material;
 
 const VAULT_MAGIC: &[u8; 8] = b"QTNVLT21";
 const VAULT_FORMAT_VERSION: u16 = 21;
@@ -727,6 +730,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             consumed_vetkd_sessions: BTreeSet::new(),
         };
         vault.replay_existing_wal().await?;
+        vault.discard_interrupted().await?;
         Ok(vault)
     }
 
@@ -794,6 +798,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             consumed_vetkd_sessions: BTreeSet::new(),
         };
         vault.replay_existing_wal().await?;
+        vault.discard_interrupted().await?;
         Ok(vault)
     }
 
@@ -890,6 +895,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         }
         let mut meta = self.take_vault_meta()?;
         self.poisoned = true;
+        material::discard_retired(&mut meta, h, false);
         meta.put(
             U64::new(0, 2),
             [
@@ -951,6 +957,14 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         };
         if frame.key_id != [0; 32] {
             let mut meta = self.vault_meta.take().ok_or("vault metadata missing")?;
+            if matches!(
+                frame.kind,
+                NonceTombstoneKind::Close | NonceTombstoneKind::OpenWinner
+            ) {
+                for i in 1..=18 {
+                    meta.remove(&U64::new(i, frame.primary_id));
+                }
+            }
             meta.put(U64::new(0, 1), wal.size().to_be_bytes().to_vec());
             self.vault_meta = Some(
                 meta.sync()
@@ -1081,27 +1095,51 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         new_blind_coeffs: Vec<u64>,
         new_share_salt: [u8; 32],
         new_pairwise_seeds: BTreeMap<NodeId, [u8; 32]>,
+        new_kem_ek: [u8; ml_kem_768::EK_LEN],
+        new_kem_dk: Zeroizing<[u8; ml_kem_768::DK_LEN]>,
         passphrase: &[u8],
     ) -> Result<(), String> {
         self.check_not_poisoned()?;
-        if new_epoch <= self.data.epoch {
+        if self.data.epoch.checked_add(1) != Some(new_epoch) {
             return Err(format!(
-                "INVALID_EPOCH_ROTATION: new_epoch {} <= current {}",
+                "INVALID_EPOCH_ROTATION: new_epoch {} does not follow {}",
                 new_epoch, self.data.epoch
             ));
         }
-        let mut next = self.data.clone();
-        next.epoch = new_epoch;
-        next.share_coeffs = new_share_coeffs;
-        next.blind_coeffs = new_blind_coeffs;
-        next.share_salt = ByteArray::new(new_share_salt);
-        next.pairwise_seeds = new_pairwise_seeds
-            .into_iter()
-            .map(|(k, v)| (k, ByteArray::new(v)))
-            .collect();
+        // Build a separate payload. Replacing fields on a clone would drop
+        // copies of the retired secrets before SignerVaultData::drop.
+        let next = SignerVaultData {
+            node_id: self.data.node_id,
+            key_slot: self.data.key_slot,
+            epoch: new_epoch,
+            auth_sk_seed: self.data.auth_sk_seed,
+            share_coeffs: new_share_coeffs,
+            blind_coeffs: new_blind_coeffs,
+            share_salt: ByteArray::new(new_share_salt),
+            pairwise_seeds: new_pairwise_seeds
+                .into_iter()
+                .map(|(k, v)| (k, ByteArray::new(v)))
+                .collect(),
+            kem_ek: ByteBuf::from(new_kem_ek.to_vec()),
+            kem_dk: ByteBuf::from(new_kem_dk.to_vec()),
+        };
+        if next.kem_ek == self.data.kem_ek {
+            return Err("reused epoch transport key".into());
+        }
+        let ek = ml_kem_768::EncapsKey::try_from_bytes(new_kem_ek)
+            .map_err(|_| "invalid transport public key")?;
+        let dk = ml_kem_768::DecapsKey::try_from_bytes(*new_kem_dk)
+            .map_err(|_| "invalid transport secret key")?;
+        let (ss, ct) = ek.try_encaps().map_err(|_| "encapsulation failed")?;
+        let recovered = dk.try_decaps(&ct).map_err(|_| "decapsulation failed")?;
+        if ss != recovered {
+            return Err("mismatched epoch transport key pair".into());
+        }
 
         let enc = encrypt_vault_bytes(&next, passphrase, self.kdf_rounds)?;
         let mut meta = self.take_vault_meta()?;
+        self.poisoned = true;
+        material::discard_retired(&mut meta, 0, true);
         meta.put(vault_blob_meta_key(), enc);
         match meta.sync().await {
             Ok(meta) => self.vault_meta = Some(meta),
@@ -1115,6 +1153,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         self.journal_index.retire();
         let old = std::mem::replace(&mut self.data, next);
         drop(old);
+        self.poisoned = false;
         Ok(())
     }
 }
@@ -1357,6 +1396,24 @@ mod tests {
             assert!(reopened.consume_bundle(10).await.is_err());
 
             // Rotate epoch 1 -> 2 atomically in Metadata and verify after cold restart.
+            let (ek, dk) = qtn_zk::ml_kem_768_keygen().unwrap();
+            let dk = Zeroizing::new(dk);
+            let wrong = Zeroizing::new(qtn_zk::ml_kem_768_keygen().unwrap().1);
+            assert!(reopened
+                .rotate_epoch(
+                    2,
+                    vec![],
+                    vec![],
+                    [0; 32],
+                    BTreeMap::new(),
+                    ek,
+                    wrong,
+                    b"correct-horse-battery"
+                )
+                .await
+                .is_err());
+            assert_eq!(reopened.data.epoch, 1);
+            assert_eq!(reopened.data.kem_ek, expected_ek);
             reopened
                 .rotate_epoch(
                     2,
@@ -1364,6 +1421,8 @@ mod tests {
                     vec![11u64; 1536],
                     [0xEF; 32],
                     [(2, [0x44; 32])].into(),
+                    ek,
+                    dk.clone(),
                     b"correct-horse-battery",
                 )
                 .await
@@ -1379,6 +1438,8 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(after_rot.data.epoch, 2);
+            assert_eq!(after_rot.data.kem_ek.as_slice(), ek);
+            assert!(after_rot.data.kem_dk.as_slice() == *dk);
             assert_eq!(after_rot.data.share_coeffs[0], 99);
             assert_eq!(*after_rot.data.share_salt, [0xEF; 32]);
             assert!(after_rot.is_bundle_consumed(10));
@@ -1423,6 +1484,7 @@ mod tests {
             for s in 101..=104 {
                 vault.consume_vetkd_session(s).await.unwrap();
             }
+            let (ek, dk) = qtn_zk::ml_kem_768_keygen().unwrap();
             vault
                 .rotate_epoch(
                     2,
@@ -1430,6 +1492,8 @@ mod tests {
                     vec![9u64; 1536],
                     [0xAB; 32],
                     [(1, [0x77; 32])].into(),
+                    ek,
+                    Zeroizing::new(dk),
                     b"pq-threshold-pass",
                 )
                 .await

@@ -3,7 +3,7 @@
 **[English](storage-architecture-rfc.md) | [简体中文](storage-architecture-rfc.zh-CN.md)** · [RFC-001 多节点架构](multi-node-architecture-rfc.zh-CN.md) · [白皮书](whitepaper.zh-CN.md) · [协议蓝图](blueprint.zh-CN.md) · [API 参考](api-reference.md)
 
 - **状态**：已全量落地实施（PR-1 ~ PR-4 全部完成并通过确定性 `storage::faulty` 页撕裂测试）
-- **适用基线**：`qtn-core` / `qtn-node` `v0.5.0`（`STORAGE_SCHEMA_VERSION = 12`，基于 `commonware-* = "2026.11.0"`）
+- **适用基线**：`qtn-core` / `qtn-node` `v0.5.0`（`STORAGE_SCHEMA_VERSION = 13`，基于 `commonware-* = "2026.11.0"`）
 - **核心模块**：`crates/qtn-core/src/state_delta.rs`、`crates/qtn-core/src/smt_ct.rs`、`crates/qtn-node/src/storage_engine.rs`、`crates/qtn-node/src/consensus_node.rs`、`crates/qtn-node/src/validator_rpc.rs`、`crates/qtn-node/src/signer_vault.rs`
 
 ## 1. 背景与重构目标
@@ -109,7 +109,7 @@ flowchart TB
 ## 6. L2 `qtn-signer` 定长帧 Nonce WAL 与双 Blob 加密金库
 
 `crates/qtn-node/src/signer_vault.rs`（`IsolatedSignerVault<E>` / `SignerVault<E>`）全面迁入 Commonware 存储抽象：
-- **128 字节 WAL 帧**采用大端序。字节 0–3 为版本 21、类型、密钥槽和标志。字节 4–31 为届次、主编号、子操作号、18 槽累积位图和 4 个保留字节。字节 32–127 为密钥标识、请求摘要和绑定摘要。页校验另计。释放前执行追加与同步，同步失败停用金库。重启核验持久化高水位并烧掉未完成的预留。详见[协议 21](threshold-protocol-21.zh-CN.md)。
+- **128 字节 WAL 帧**采用大端序。字节 0–3 为版本 21、类型、密钥槽和标志。字节 4–31 为届次、主编号、子操作号、18 槽累积位图和 4 个保留字节。字节 32–127 为密钥标识、请求摘要和绑定摘要。页校验另计。释放前执行追加与同步，同步失败停用金库。重启核验持久化高水位并烧掉未完成的预留。详见[协议 21](threshold-protocol-21.zh-CN.md)。 门限历史在内存中使用共享树节点的有序映射，导入时从认证记录重建到期索引。Metadata 分开加密存放最多 32 包 nonce 和 1,024 批投递种子。工作接口核验投诉签名后仅揭示指定收件人的种子。经验证的检查点清理过期记录。换届原子替换经校验的 ML-KEM 密钥对并清除旧记录。备份擦除仍需独立处理。
 - **双 Blob 乒乓加密金库**：`ChaCha20-Poly1305` + `100,000` 轮 SHA3-256 KDF 加密的 `QTNVLT21` 金库密文存入位于 `0700` 权限 `--vault-dir`（Unix）下的 `Metadata<E, U64, Vec<u8>>`；`IsolatedSignerVault::create` 拒绝覆盖已存在金库（`VAULT_ALREADY_EXISTS`），`rotate_epoch` 保证轮换并 `Zeroize` 旧份额具备断电原子性，且存储写故障时优雅中毒（`SIGNER_VAULT_POISONED`）而不 panic。
 
 验证者在打开存储前检查 `qtn-validator-v21` 目录标记。标记绑定版本、存储格式、创世摘要和节点公钥。非空目录缺少标记或标记不匹配时拒绝启动。请保留原目录。

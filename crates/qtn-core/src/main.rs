@@ -361,6 +361,9 @@ fn run_quantumtrust_v4_simulation() {
             "cdn-hsm-cose49",
             k + 1,
             SystemPrimitivePayload::RequestThresholdX509Cert {
+                profile: qtn_core::x509::CertProfile::EndEntityTlsServer,
+                uri_sans: vec![],
+                email_sans: vec![],
                 common_name: dom.clone(),
                 dns_sans: vec![dom],
                 subject_pk: sub_pk_bytes.into(),

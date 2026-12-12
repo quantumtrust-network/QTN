@@ -282,6 +282,8 @@ pub enum Action {
         headers: Headers,
         #[cbor(key = 4)]
         ready: BTreeMap<u32, DeliveryReady>,
+        #[cbor(key = 2)]
+        votes: Votes,
     },
     RecordBatchRejection {
         #[cbor(key = 5)]
@@ -402,23 +404,46 @@ impl Roster<'_> {
         Ok(())
     }
     pub fn pair_root(&self) -> Result<Id, String> {
-        let s = self.state;
-        if s.key_slot != Slot::VetKd
-            || s.pairwise_seed_commitments.len() != 78
-            || s.pairwise_seed_commitments
-                .keys()
-                .any(|&(a, b)| a == 0 || a >= b || b > 13)
-        {
-            return Err("incomplete pair commitments".into());
-        }
-        Ok(ByteArray::new(hash(
-            "PairVersions",
-            &(s.epoch, &s.pairwise_seed_commitments),
-        )?))
+        pair_version_root(self.state)
     }
 }
 
+pub(crate) fn pair_version_root(s: &CommitteeEpochState) -> Result<Id, String> {
+    if s.key_slot != Slot::VetKd
+        || !s
+            .pair_versions
+            .keys()
+            .eq(s.pairwise_seed_commitments.keys())
+        || s.pair_versions.values().any(|&v| v == 0)
+        || s.pairwise_seed_commitments.len() != 78
+        || s.pairwise_seed_commitments
+            .keys()
+            .any(|&(a, b)| a == 0 || a >= b || b > 13)
+    {
+        return Err("incomplete pair commitments".into());
+    }
+    Ok(ByteArray::new(hash(
+        "PairVersions",
+        &(s.epoch, &s.pair_versions, &s.pairwise_seed_commitments),
+    )?))
+}
+
 impl Call {
+    /// The 50 Gas prepayment includes five 10 Gas authorizations. Master
+    /// uses are irreversible, even if the attempt closes without a receipt.
+    pub fn refundable_gas(&self) -> Result<u64, String> {
+        let spent = match self {
+            Self::VetKdDerive {
+                execution: Some(e), ..
+            } => u64::from(e.next_attempt)
+                .checked_mul(crate::chain_kernel::GAS_COST_PQ_VETKD / 5)
+                .ok_or("vetKD charge overflow")?,
+            _ => 0,
+        };
+        self.paid_gas()
+            .checked_sub(spent)
+            .ok_or_else(|| "invalid threshold prepayment".into())
+    }
     pub fn execution(&self) -> Option<&PendingSyscallEntry> {
         match self {
             Self::VetKdDerive { execution, .. } | Self::ThresholdX509Sign { execution, .. } => {
@@ -625,6 +650,7 @@ impl Call {
         match self {
             Self::VetKdDerive { .. } => {
                 if c.key_slot != Slot::VetKd
+                    || self.paid_gas() != crate::chain_kernel::GAS_COST_PQ_VETKD
                     || c.key_id != usage.master.master_key_id
                     || e.next_attempt > 5
                     || e.signing.is_some()
@@ -652,6 +678,13 @@ impl Call {
                     || e.next_attempt > 12
                     || e.derivation.is_some()
                     || (usage.signed_genesis
+                        && !crate::orders::required_domains(
+                            spec.profile,
+                            &spec.dns_sans,
+                            &spec.email_sans,
+                            &spec.uri_sans,
+                        )?
+                        .is_empty()
                         && (spec.caa_valid_through_secs < spec.issued_secs
                             || spec.caa_valid_through_secs - spec.issued_secs
                                 > crate::pki_chain::CAA_MAX_AGE_SECS))
@@ -683,6 +716,54 @@ impl Call {
             }
         }
         Ok(())
+    }
+}
+
+impl SigningAttempt {
+    /// Delivery coverage does not authorize an arbitrary subset of recipients.
+    /// Members explicitly approve the exact proposed S, M and receipt root.
+    pub fn selection_digest(
+        &self,
+        headers: &Headers,
+        ready: &BTreeMap<u32, DeliveryReady>,
+    ) -> Result<Hash, String> {
+        hash(
+            "LockSelection",
+            &(
+                &self.batch,
+                headers,
+                ready.keys().copied().collect::<Vec<_>>(),
+                Id::new(hash("ReadyRoot", &ready)?),
+            ),
+        )
+    }
+}
+
+impl Command {
+    /// Full revalidation still occurs during proposal execution. This path has
+    /// no access to the ledger outside the named order and its committee.
+    pub fn preflight(
+        &self,
+        h: u64,
+        call: &Call,
+        r: &Roster<'_>,
+        usage: &Accounting,
+        crl_tbs: Option<&[u8]>,
+    ) -> Result<(), String> {
+        if self.call_id != call.call_id() {
+            return Err("wrong order".into());
+        }
+        let mut pending = call.execution().ok_or("inactive order")?.clone();
+        pending.advance(h, call, r, &mut usage.clone(), &self.action, crl_tbs)?;
+        Ok(())
+    }
+    pub fn priority(&self) -> u8 {
+        match self.action {
+            Action::DeliverSigningReceipt { .. } | Action::DeliverVetKdReceipt { .. } => 3,
+            Action::RecordBatchRejection { .. } | Action::LockSigningBatch { .. } => 2,
+            Action::CloseThresholdAttempt { .. } => 1,
+            _ => 0,
+        }
     }
 }
 
@@ -851,7 +932,11 @@ impl PendingSyscallEntry {
                 self.next_attempt += 1;
                 self.attempt_deadline = deadline;
             }
-            Action::LockSigningBatch { headers, ready } => {
+            Action::LockSigningBatch {
+                headers,
+                ready,
+                votes,
+            } => {
                 let s = self.signing.as_mut().ok_or("no signing attempt")?;
                 if s.lock.is_some() || h >= self.attempt_deadline {
                     return Err("batch already locked or expired".into());
@@ -869,6 +954,13 @@ impl PendingSyscallEntry {
                 {
                     return Err("incompatible participant set".into());
                 }
+                r.check(
+                    "LockSelection",
+                    s.selection_digest(headers, ready)?,
+                    votes,
+                    Some(&participants),
+                    true,
+                )?;
                 for (&id, row) in ready {
                     if row.headers.keys().any(|i| !s.manifest.holders.contains(i))
                         || headers.iter().any(|(i, d)| row.headers.get(i) != Some(d))
@@ -905,6 +997,13 @@ impl PendingSyscallEntry {
                 if s.batch.slot_indices.last() == Some(&17) {
                     self.close()?;
                 } else {
+                    // Only a finalized unanimous rejection renews the per-batch
+                    // budget. The original order and authorization still bound it.
+                    self.attempt_deadline = h
+                        .checked_add(ATTEMPT_TTL)
+                        .ok_or("batch deadline overflow")?
+                        .min(c.expires_at_height)
+                        .min(self.valid_through);
                     s.batch.batch_idx += 1;
                     s.batch.slot_indices =
                         batch_slots(c.key_slot.tag_byte(), s.manifest.width, s.batch.batch_idx)?;
@@ -1097,6 +1196,7 @@ mod tests {
                 members,
                 share_commitments: shares,
                 pending_reshare: None,
+                pair_versions: pairs.keys().map(|&k| (k, 1)).collect(),
                 pairwise_seed_commitments: pairs,
                 transport_keys: BTreeMap::new(),
                 active_signing_disputes: BTreeMap::new(),
@@ -1130,11 +1230,29 @@ mod tests {
             registrations: &registrations,
         };
         let holders: Vec<_> = (1..=13).collect();
+        use crate::signing_batch::{SignedHeader, SlotLeaf};
+        use crate::threshold_history::FraudEvidence;
+        use qtn_zk::delivery::Tree;
+        let leaves: Vec<_> = (0..18)
+            .map(|slot| SlotLeaf {
+                slot,
+                w1: ByteArray::new([slot; crate::ring::W1_BYTES]),
+                nonces: state.share_commitments.clone(),
+            })
+            .collect();
+        let tree = Tree::new(
+            "SigningSlots",
+            &leaves
+                .iter()
+                .map(|l| cbor2::to_canonical_vec(l).unwrap())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
         let m = Manifest {
             bundle_id: 7,
             holders: holders.clone(),
             width: 2,
-            slots_root: ByteArray::new([3; 32]),
+            slots_root: tree.root(),
             bind_transcript_root: ByteArray::new([4; 32]),
             prep_id: ByteArray::new([5; 32]),
         };
@@ -1162,7 +1280,7 @@ mod tests {
         use crate::threshold_history::{
             EvidenceRecord, HeaderClaim, HeaderEvidence, History, Record,
         };
-        let mut history = History::new();
+        let mut history = History::default();
         let members = Record::committee(2, &state, &registrations).unwrap();
         let batch = Record::new(
             2,
@@ -1174,8 +1292,8 @@ mod tests {
         )
         .unwrap();
         let anchor = batch.id;
-        history.insert(members.id, members);
-        history.insert(batch.id, batch);
+        history.put(members);
+        history.put(batch);
         let claim = |v| {
             let mut header = HeaderClaim {
                 commitments: vec![Id::new([3; 32]); 31],
@@ -1192,6 +1310,59 @@ mod tests {
             .unwrap();
             header
         };
+        let mut header = claim(3);
+        header.commitments[0] = state.share_commitments[&13];
+        header.commitments[1] = state.share_commitments[&13];
+        header.commitments[16] = state.share_commitments[&13];
+        let malformed = ByteBuf::from(vec![0; 64]);
+        header.proof_digest = Id::new(hash("ShareProof", &malformed).unwrap());
+        let signed = |h: &HeaderClaim| SignedHeader {
+            sender: 13,
+            commitments: h.commitments.clone(),
+            ciphertext_root: h.ciphertext_root,
+            signature: sign_threshold_vote(
+                13,
+                "SignAndShareHeader",
+                &h.digest(s, 13).unwrap().1,
+                &keys[&13],
+            )
+            .unwrap(),
+            proof: malformed.clone(),
+        };
+        let verify = |signed, corrupt_path| {
+            let mut paths = vec![tree.path(0).unwrap(), tree.path(1).unwrap()];
+            if corrupt_path {
+                paths[1].clear();
+            }
+            let evidence = FraudEvidence::InvalidShareProof {
+                anchor,
+                signed,
+                leaves: leaves[..2].to_vec(),
+                paths,
+            };
+            FraudEvidence::verify(
+                "test",
+                8,
+                &history,
+                &cbor2::to_canonical_vec(&evidence).unwrap(),
+            )
+        };
+        assert_eq!(
+            verify(signed(&header), false).unwrap().culprit,
+            state.members[&13]
+        );
+        let mut altered = signed(&header);
+        altered.proof.pop();
+        assert!(verify(altered, false).is_err());
+        for pos in [0, 1, 16] {
+            let mut wrong = header.clone();
+            wrong.commitments[pos] = Id::new([4; 32]);
+            assert!(verify(signed(&wrong), true).is_err());
+            assert_eq!(
+                verify(signed(&wrong), false).unwrap().culprit,
+                state.members[&13]
+            );
+        }
         let mut report = HeaderEvidence {
             version: 21,
             batch_anchor: anchor,
@@ -1212,10 +1383,7 @@ mod tests {
             &cbor2::to_canonical_vec(&report).unwrap()
         )
         .is_err());
-        history.insert(
-            verdict.id,
-            Record::new(8, EvidenceRecord::Slash { event: verdict.id }).unwrap(),
-        );
+        history.put(Record::new(8, EvidenceRecord::Slash { event: verdict.id }).unwrap());
         assert!(HeaderEvidence::verify("test", 9, &history, &wire).is_err());
         let all = state.share_commitments.clone();
         let mut ready = BTreeMap::new();
@@ -1229,10 +1397,32 @@ mod tests {
                 },
             );
         }
-        let lock = |first: u32| Action::LockSigningBatch {
-            headers: (first..first + 9).map(|i| (i, all[&i])).collect(),
-            ready: ready.clone(),
+        let selected = s.clone();
+        let lock = |first: u32| {
+            let headers = (first..first + 9).map(|i| (i, all[&i])).collect();
+            let msg = selected.selection_digest(&headers, &ready).unwrap();
+            let votes = sign("LockSelection", &msg, &holders[..9], &keys);
+            Action::LockSigningBatch {
+                headers,
+                ready: ready.clone(),
+                votes,
+            }
         };
+        let mut injected = lock(1);
+        if let Action::LockSigningBatch { ready, .. } = &mut injected {
+            let digest = hash("DeliveryReady", &(&selected.batch, 10u32, &all)).unwrap();
+            ready.insert(
+                10,
+                DeliveryReady {
+                    headers: all.clone(),
+                    signature: sign_threshold_vote(10, "DeliveryReady", &digest, &keys[&10])
+                        .unwrap(),
+                },
+            );
+        }
+        assert!(e
+            .advance(3, &call, &r, &mut usage, &injected, None)
+            .is_err());
         let mut wrong = lock(1);
         if let Action::LockSigningBatch { headers, .. } = &mut wrong {
             headers.insert(8, ByteArray::new([77; 32]));
@@ -1254,6 +1444,7 @@ mod tests {
             None,
         )
         .unwrap();
+        assert_eq!(e.attempt_deadline, 4 + ATTEMPT_TTL);
         assert_eq!(e.signing.as_ref().unwrap().batch.slot_indices, vec![2, 3]);
         assert!(e.advance(5, &call, &r, &mut usage, &lock(2), None).is_err());
         e.close().unwrap();
@@ -1320,12 +1511,23 @@ mod tests {
                 )
             })
             .collect();
+        let selection = e
+            .signing
+            .as_ref()
+            .unwrap()
+            .selection_digest(&headers, &ready)
+            .unwrap();
+        let votes = sign("LockSelection", &selection, &holders, &keys);
         e.advance(
             122,
             &call,
             &r,
             &mut usage,
-            &Action::LockSigningBatch { headers, ready },
+            &Action::LockSigningBatch {
+                headers,
+                ready,
+                votes,
+            },
             None,
         )
         .unwrap();
@@ -1396,6 +1598,7 @@ mod tests {
             .map(|&k| (k, Id::new(hash("test", &k).unwrap())))
             .collect();
         let mut consent = RotationConsent {
+            pair_versions: state.pair_versions.clone(),
             transport,
             pairs,
             reserve_digest: Id::new([4; 32]),
@@ -1433,6 +1636,7 @@ mod tests {
             threshold_history::{EvidenceRecord, FraudEvidence, History, Record},
         };
         let (mut state, regs, keys) = members(Slot::VetKd);
+        state.pair_versions.insert((1, 2), 77);
         let mut call = base_call();
         let usage = Accounting::genesis([31; 32]);
         call.enqueue(
@@ -1461,7 +1665,7 @@ mod tests {
         };
         // The root omits session data. Fix it before deriving the signed session.
         let k = [18; 32];
-        let root = Pair::at(&d, (1, 2)).unwrap().example(k).0;
+        let root = Pair::at(&d, (1, 2), 77).unwrap().example(k).0;
         state
             .pairwise_seed_commitments
             .insert((1, 2), Id::new(root));
@@ -1473,7 +1677,7 @@ mod tests {
         d.attempt = e
             .authorization(&roster, &(&d.signers, d.pair_version_root))
             .unwrap();
-        let pair = Pair::at(&d, (1, 2)).unwrap();
+        let pair = Pair::at(&d, (1, 2), 77).unwrap();
         let (_, seed, proof) = pair.example(k);
         let good = pair.resolve(root, seed, &proof).unwrap();
         let decision = hash("VetKdDecision", &d).unwrap();
@@ -1501,12 +1705,15 @@ mod tests {
             2,
             EvidenceRecord::Derivation {
                 derivation: d,
+                input_digest: Id::new([77; 32]),
                 roster: members.id,
             },
         )
         .unwrap();
         let anchor = entry.id;
-        let mut history = History::from([(members.id, members), (anchor, entry)]);
+        let mut history = History::default();
+        history.put(members);
+        history.put(entry);
         let wire = |subject, seed| {
             cbor2::to_canonical_vec(&FraudEvidence::VetKdPairwiseMaskForgery {
                 anchor,
@@ -1522,10 +1729,7 @@ mod tests {
         assert!(FraudEvidence::verify("test", 3, &history, &wire(2, [2; 32])).is_err());
         let verdict = FraudEvidence::verify("test", 3, &history, &wire(2, seed)).unwrap();
         assert_eq!(verdict.culprit, state.members[&2]);
-        history.insert(
-            verdict.id,
-            Record::new(3, EvidenceRecord::Slash { event: verdict.id }).unwrap(),
-        );
+        history.put(Record::new(3, EvidenceRecord::Slash { event: verdict.id }).unwrap());
         assert!(FraudEvidence::verify("test", 4, &history, &wire(2, seed)).is_err());
     }
     #[test]
@@ -1595,6 +1799,8 @@ pub struct RotationConsent {
     pub old_votes: Votes,
     #[cbor(key = 5)]
     pub joining_votes: Votes,
+    #[cbor(key = 6)]
+    pub pair_versions: BTreeMap<(u32, u32), u64>,
 }
 
 impl RotationConsent {
@@ -1644,6 +1850,8 @@ impl RotationConsent {
         }
         if state.key_slot == Slot::VetKd {
             if self.pairs.len() != 78
+                || !self.pair_versions.keys().eq(self.pairs.keys())
+                || self.pair_versions.values().any(|&v| v == 0)
                 || self.pairs.iter().any(|(&(i, j), root)| {
                     i == 0
                         || i >= j
@@ -1653,7 +1861,7 @@ impl RotationConsent {
             {
                 return Err("incomplete or repeated pair roots".into());
             }
-        } else if !self.pairs.is_empty() {
+        } else if !self.pairs.is_empty() || !self.pair_versions.is_empty() {
             return Err("unexpected pair roots".into());
         }
         let next = state.epoch.checked_add(1).ok_or("epoch overflow")?;
@@ -1671,6 +1879,7 @@ impl RotationConsent {
                 rows,
                 threshold,
                 &self.pairs,
+                &self.pair_versions,
                 self.reserve_digest,
             ),
         )?))

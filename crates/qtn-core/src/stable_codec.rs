@@ -532,7 +532,7 @@ pub struct CtCertRecordRepr {
     pub updated_at_height: u64,
     #[cbor(key = 6)]
     pub expires_at_height: u64,
-    /// `None` = `Active`, `Some(reason_code)` = `Revoked { reason_code }`.
+    /// A reason paired with a call id marks a canceled registration.
     #[cbor(key = 7)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revoked_reason: Option<u8>,
@@ -547,7 +547,8 @@ impl StableCodec for CtCertRecord {
     fn to_repr(&self) -> Result<Self::Repr, String> {
         let revoked_reason = match self.status {
             CertLifecycleStatus::Active | CertLifecycleStatus::PendingIssuance { .. } => None,
-            CertLifecycleStatus::Revoked { reason_code } => Some(reason_code),
+            CertLifecycleStatus::Revoked { reason_code }
+            | CertLifecycleStatus::CanceledIssuance { reason_code, .. } => Some(reason_code),
         };
         Ok(CtCertRecordRepr {
             serial_bytes: self.serial_bytes.clone(),
@@ -558,7 +559,8 @@ impl StableCodec for CtCertRecord {
             expires_at_height: self.expires_at_height,
             revoked_reason,
             pending_call: match self.status {
-                CertLifecycleStatus::PendingIssuance { call_id } => Some(call_id),
+                CertLifecycleStatus::PendingIssuance { call_id }
+                | CertLifecycleStatus::CanceledIssuance { call_id, .. } => Some(call_id),
                 _ => None,
             },
         })
@@ -570,6 +572,16 @@ impl StableCodec for CtCertRecord {
             (Some(reason_code), None) => CertLifecycleStatus::Revoked { reason_code },
             (None, Some(call_id)) if call_id > 0 && call_id < 1 << 56 => {
                 CertLifecycleStatus::PendingIssuance { call_id }
+            }
+            (Some(reason_code), Some(call_id))
+                if call_id > 0
+                    && call_id < 1 << 56
+                    && crate::x509::SUBSCRIBER_REVOCATION_REASONS.contains(&reason_code) =>
+            {
+                CertLifecycleStatus::CanceledIssuance {
+                    call_id,
+                    reason_code,
+                }
             }
             _ => return Err("invalid pending CT status".into()),
         };

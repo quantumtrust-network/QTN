@@ -254,6 +254,8 @@ pub struct ReshareSession {
     pub transport_keys: BTreeMap<NodeId, ByteBuf>,
     #[cbor(key = 13)]
     pub target_pairs: BTreeMap<(NodeId, NodeId), ByteArray<32>>,
+    #[cbor(key = 14)]
+    pub target_pair_versions: BTreeMap<(NodeId, NodeId), u64>,
     #[cbor(key = 1)]
     pub target_epoch: u64,
     #[cbor(key = 2)]
@@ -394,6 +396,9 @@ pub struct CommitteeEpochState {
     #[cbor(key = 8)]
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pairwise_seed_commitments: BTreeMap<(NodeId, NodeId), ByteArray<32>>,
+    /// Protocol 21 seed versions are independent of the epoch counter.
+    #[cbor(key = 11)]
+    pub pair_versions: BTreeMap<(NodeId, NodeId), u64>,
     /// In-flight online `SignDisputeAir` challenge sessions keyed by `(bundle_id, slot_idx)`.
     #[cbor(key = 9)]
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]

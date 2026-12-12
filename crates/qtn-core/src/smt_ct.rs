@@ -27,6 +27,13 @@ pub enum CertLifecycleStatus {
         #[cbor(key = 2)]
         call_id: u64,
     },
+    /// A terminal registration, never an issued certificate or a CRL entry.
+    CanceledIssuance {
+        #[cbor(key = 2)]
+        call_id: u64,
+        #[cbor(key = 1)]
+        reason_code: u8,
+    },
     Active,
     Revoked {
         #[cbor(key = 1)]
@@ -78,6 +85,14 @@ impl CtCertRecord {
             CertLifecycleStatus::PendingIssuance { call_id } => {
                 out.push(0x03);
                 out.extend_from_slice(&call_id.to_be_bytes());
+            }
+            CertLifecycleStatus::CanceledIssuance {
+                call_id,
+                reason_code,
+            } => {
+                out.push(0x04);
+                out.extend_from_slice(&call_id.to_be_bytes());
+                out.push(reason_code);
             }
             CertLifecycleStatus::Active => {
                 out.push(0x01);
@@ -498,7 +513,9 @@ impl SparseMerklePkiTree {
     ) -> Result<Hash256, &'static str> {
         if matches!(
             self.records.get(&key).map(|r| &r.status),
-            Some(CertLifecycleStatus::Revoked { .. })
+            Some(
+                CertLifecycleStatus::Revoked { .. } | CertLifecycleStatus::CanceledIssuance { .. }
+            )
         ) {
             return Err("SMT_RECORD_ALREADY_REVOKED: cannot overwrite a revoked certificate record");
         }
@@ -551,14 +568,21 @@ impl SparseMerklePkiTree {
             .get(key)
             .cloned()
             .ok_or("certificate not found in Sparse Merkle CT tree")?;
-        if matches!(rec.status, CertLifecycleStatus::Revoked { .. }) {
-            return Err("certificate is already revoked");
-        }
-        rec.status = CertLifecycleStatus::Revoked { reason_code };
+        rec.status = match rec.status {
+            CertLifecycleStatus::PendingIssuance { call_id } => {
+                CertLifecycleStatus::CanceledIssuance {
+                    call_id,
+                    reason_code,
+                }
+            }
+            CertLifecycleStatus::Active => {
+                self.revocation_dates
+                    .insert(*key, revocation_utc.to_string());
+                CertLifecycleStatus::Revoked { reason_code }
+            }
+            _ => return Err("certificate is already revoked or canceled"),
+        };
         rec.updated_at_height = new_height;
-        self.revocation_dates
-            .entry(*key)
-            .or_insert_with(|| revocation_utc.to_string());
         Ok(self.upsert_record(*key, rec, new_height))
     }
 

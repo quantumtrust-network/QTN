@@ -4,7 +4,7 @@ use crate::{consensus_node::QtnGenesisTemplate, mldsa_scheme::MlDsa65PublicKey};
 use cbor2::Cbor;
 use qtn_core::{
     account_id::AccountId,
-    chain_kernel::{ChainLedgerSnapshot, MIN_L2_SIGNER_BOND_UQTN},
+    chain_kernel::{bft_quorum, ChainLedgerSnapshot, MIN_L2_SIGNER_BOND_UQTN},
     committee::{validate_ml_kem_768_ek, ThresholdKeySlot as Slot},
     dkg::PqKeyTranscript,
     p2p_node::verify_threshold_vote,
@@ -48,6 +48,7 @@ pub struct PublicGenesis {
 
 #[derive(Clone)]
 pub(crate) struct Trust {
+    pub validator_count: usize,
     pub anchor: GenesisStaticAnchor,
     pub attestors: BTreeMap<u32, [u8; PK_BYTES]>,
     pub digest: [u8; 32],
@@ -73,18 +74,40 @@ impl PublicGenesis {
         chain_id: &str,
         validators: BTreeMap<MlDsa65PublicKey, AccountId>,
     ) -> Result<QtnGenesisTemplate, String> {
+        if validators.len() != 64 {
+            return Err("public network requires 64 validators".into());
+        }
+        Self::load_pinned(bytes, chain_id, validators)
+    }
+
+    /// Explicit, isolated test policy. Never selected from the signed document.
+    pub fn load_local_testnet(
+        bytes: &[u8],
+        chain_id: &str,
+        validators: BTreeMap<MlDsa65PublicKey, AccountId>,
+    ) -> Result<QtnGenesisTemplate, String> {
+        if !(4..64).contains(&validators.len()) {
+            return Err("local test network requires 4..63 validators".into());
+        }
+        Self::load_pinned(bytes, chain_id, validators)
+    }
+
+    fn load_pinned(
+        bytes: &[u8],
+        chain_id: &str,
+        validators: BTreeMap<MlDsa65PublicKey, AccountId>,
+    ) -> Result<QtnGenesisTemplate, String> {
         let g: Self = decode(bytes, 8 * 1024 * 1024)?;
         if g.version != VERSION
             || g.schema != STORAGE_SCHEMA_VERSION
             || chain_id.is_empty()
             || g.anchor.chain_id != chain_id
-            || validators.len() != 64
             || !g
                 .validators
                 .iter()
                 .map(|x| &**x)
                 .eq(validators.keys().map(|p| p.as_array()))
-            || g.validator_votes.len() < 43
+            || g.validator_votes.len() < bft_quorum(validators.len())
             || g.member_votes.len() != 16 + 13 + 13
             || g.dkg_transcripts.len() != 3
             || g.attestors.is_empty()
@@ -167,7 +190,9 @@ impl PublicGenesis {
                 || state.pending_reshare.is_some()
                 || (!state.transport_keys.is_empty()
                     && !state.transport_keys.keys().eq(state.members.keys()))
-                || (slot != Slot::VetKd && !state.pairwise_seed_commitments.is_empty())
+                || (slot != Slot::VetKd
+                    && (!state.pairwise_seed_commitments.is_empty()
+                        || !state.pair_versions.is_empty()))
                 || !state.active_signing_disputes.is_empty()
                 || g.dkg_transcripts.get(&slot).is_none_or(|x| **x == [0; 32])
             {
@@ -253,6 +278,7 @@ impl PublicGenesis {
             s1_commitments: BTreeMap::new(),
         };
         let trust = Trust {
+            validator_count: validators.len(),
             anchor: g.anchor.clone(),
             attestors: g.attestors.into_iter().map(|(i, p)| (i, *p)).collect(),
             digest,
@@ -356,6 +382,11 @@ mod tests {
 
     #[test]
     fn signed_public_genesis_pins_all_roles_and_rebuilds_crl_orders() {
+        check_signed_genesis(64);
+        check_signed_genesis(4);
+    }
+
+    fn check_signed_genesis(n: u8) {
         // Test-only ceremony outputs. The validator receives only public data.
         let id = "signed-genesis-test";
         let mut rng = ChaCha20Rng::seed_from_u64(634);
@@ -369,7 +400,7 @@ mod tests {
         let mut validators = BTreeMap::new();
         let mut keys = BTreeMap::new();
         let mut holders = BTreeMap::new();
-        for i in 1..=64 {
+        for i in 1..=n {
             let k = MlDsa65PrivateKey::from_seed_bytes([i; 32]);
             validators.insert(k.public_key(), register(&mut chain, &k));
             keys.insert(k.public_key(), k);
@@ -426,6 +457,7 @@ mod tests {
                     public_key_bytes: pk.into(),
                     members,
                     share_commitments: commitments,
+                    pair_versions: pairs.keys().map(|&k| (k, 1)).collect(),
                     pairwise_seed_commitments: pairs,
                     transport_keys: BTreeMap::new(),
                     pending_reshare: None,
@@ -466,7 +498,8 @@ mod tests {
                 sign_threshold_vote(i, "GenesisMember", &msg, k.raw_sk_bytes()).unwrap(),
             );
         }
-        for (index, k) in keys.values().take(43).enumerate() {
+        let quorum = bft_quorum(n as usize);
+        for (index, k) in keys.values().take(quorum).enumerate() {
             let node = index as u32 + 1;
             g.validator_votes.insert(
                 node,
@@ -474,7 +507,13 @@ mod tests {
             );
         }
         let load = |g: &PublicGenesis| {
-            PublicGenesis::load(&cbor2::to_canonical_vec(g).unwrap(), id, validators.clone())
+            let bytes = cbor2::to_canonical_vec(g).unwrap();
+            if n == 64 {
+                PublicGenesis::load(&bytes, id, validators.clone())
+            } else {
+                assert!(PublicGenesis::load(&bytes, id, validators.clone()).is_err());
+                PublicGenesis::load_local_testnet(&bytes, id, validators.clone())
+            }
         };
         let loaded = load(&g).unwrap();
         let mut primary = loaded.instantiate_chain(&loaded.genesis_snapshot).unwrap();
@@ -502,7 +541,7 @@ mod tests {
         g.member_votes.get_mut(&(Slot::Ica, 1)).unwrap()[12] ^= 1;
         assert!(load(&g).is_err());
         g.member_votes.get_mut(&(Slot::Ica, 1)).unwrap()[12] ^= 1;
-        g.validator_votes.remove(&43);
+        g.validator_votes.remove(&(quorum as u32));
         assert!(load(&g).is_err());
     }
 }

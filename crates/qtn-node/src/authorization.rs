@@ -97,7 +97,7 @@ impl FreshnessChallenge {
         {
             return Err("validator set or genesis mismatch".into());
         }
-        if validators.len() != 64
+        if validators.len() != trust.validator_count
             || reports.len() < bft_quorum(validators.len())
             || reports.len() > validators.len()
             || entry.ledger_block.chain_id != chain
@@ -334,6 +334,29 @@ impl VerifiedHead {
                     || global.last_block_timestamp_ms / 1000 > spec.caa_valid_through_secs
                 {
                     return Err("invalid issuance evidence".into());
+                }
+                // Require a same-root inclusion or exclusion for each prior
+                // binding. Absence in the proof bundle is never an exclusion.
+                let mut registry = qtn_core::identity::IdentityRegistry::new();
+                for uri in &spec.uri_sans {
+                    let key = ident_state_key(uri);
+                    let proof = proofs.get(&key).ok_or("missing identity proof")?;
+                    if let Some(bytes) = proof.verify(&key, &Sha256Digest::from(self.state_root))? {
+                        let DecodedStateEntry::Identity {
+                            uri: bound,
+                            registration,
+                        } = decode_state_db_entry(&key, bytes)?
+                        else {
+                            return Err("wrong identity proof".into());
+                        };
+                        if &bound != uri || encode_ident_value(uri, &registration)? != bytes {
+                            return Err("invalid identity binding".into());
+                        }
+                        registry.insert(bound, registration);
+                    }
+                }
+                if !spec.identities_valid(call.caller_account(), &registry) {
+                    return Err("identity changed".into());
                 }
                 crate::local_tbs::verify_order_policy(
                     &call,

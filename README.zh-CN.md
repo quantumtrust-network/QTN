@@ -13,7 +13,7 @@
 **信任交给门限，而非单点密钥库。**（*Trust a quorum, not a key vault.*）
 QuantumTrust Network 是开源的后量子证书颁发与机密密钥派生区块链原型，采用 Apache-2.0 许可证。
 
-> [门限协议 21](docs/threshold-protocol-21.zh-CN.md) 引入 Simplex 异步订单、份额证明校验和存储格式 12。请使用全新数据目录。独立签名者守护进程目前提供健康检查，生产签名仍未启用。
+> [门限协议 21](docs/threshold-protocol-21.zh-CN.md) 引入 Simplex 异步订单、份额证明校验和存储格式 13。请使用全新数据目录。独立签名者守护进程目前提供健康检查，生产签名仍未启用。
 
 ---
 
@@ -88,7 +88,7 @@ qtn/
 | 子库 | 二进制产物 | 职责与核心特性 | 说明文档 |
 | :--- | :--- | :--- | :--- |
 | **`qtn-zk`** | — | Plonky3（`0.8.0`）Goldilocks + Poseidon2 零知识 STARK 电路（`ReshareDealAir`、`ReshareAccAir`、`SignDisputeAir`、紧致 `VetKdCiphertextAir`、43-of-64 `FinalityAggregateAir`）与确定性 FIPS 203 `ML-KEM-768` 密文分发 | [README](crates/qtn-zk/README.md) |
-| **`qtn-core`** | `qtn-core` | E-RoT PoS-BFT 主权账本内核（`STORAGE_SCHEMA_VERSION = 12`、`V8` 三根承诺与增量 `StateDelta`）、`AccountId`、Passkey `COSE_Sign1`、纯 BME `Gas`、门限 `ML-DSA-65` CA、紧致 ZK 绑定 `PQ-vetKD`、路径压缩 Patricia SMT-CT/MTC 与 39 路由 HTTP 网关 | [README](crates/qtn-core/README.md) |
+| **`qtn-core`** | `qtn-core` | E-RoT PoS-BFT 主权账本内核（`STORAGE_SCHEMA_VERSION = 13`、`V8` 三根承诺与增量 `StateDelta`）、`AccountId`、Passkey `COSE_Sign1`、纯 BME `Gas`、门限 `ML-DSA-65` CA、紧致 ZK 绑定 `PQ-vetKD`、路径压缩 Patricia SMT-CT/MTC 与 39 路由 HTTP 网关 | [README](crates/qtn-core/README.md) |
 | **`qtn-mpc`** | — | 纯 Rust `arXiv:2601.20917` Profile P2 零硬件信任 MPC：常数时间 SWAR `GF(2^8)` Shamir 与 RS 校验子检错、无发牌方 `mod 9` DKG、`edaBit` 离线 Nonce MPC（`mod 2γ₁` 与盲化 `HighBits`）及私有 MPC 拒绝判定（`opened_z_slots == 1`） | [README](crates/qtn-mpc/README.md) |
 | **`qtn-node`** | `qtn-validator`、`qtn-signer`、`qtn-gateway` | 多主机 Commonware `simplex` 共识（`ML-DSA-65`、`Rayon` 并行）、混合后量子 `X25519 + ML-KEM-768 + ML-DSA-65` P2P、四支柱 `QtnStorageEngine`（`QMDB Current` + `MMB` + `Archive`）、128 B `fixed::Journal` 签名 WAL、零盲签本地 TBS 与 64+13 + `storage::faulty` 混沌仿真器 | [README](crates/qtn-node/README.md) |
 | **`qtn-cli`** | `qtn-cli` | 零外部运行时依赖命令行工具，支持密钥生成、并行靓号 `AccountId` 挖矿、`COSE_Sign1` 交易、`PQ-ICCSA`、MTC、`PQ-vetKD` 与离线轻客户端证明校验 | [README](crates/qtn-cli/README.md) |

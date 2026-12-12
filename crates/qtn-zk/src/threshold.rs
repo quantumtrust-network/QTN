@@ -327,6 +327,42 @@ pub struct SignAndShare<'a> {
     pub challenges: &'a [[u64; 256]],
     pub commitments: &'a [Hash],
 }
+/// Classify *authenticated* proof bytes only. The caller must have matched the
+/// exact signed digest and reconstructed all public inputs from finalized state.
+/// A verifier/configuration fault must never produce a slashing verdict.
+pub(crate) fn signed_mismatch<E: std::fmt::Debug>(
+    bytes: &[u8],
+    degree: usize,
+    verify: impl FnOnce(
+        &crate::stark_config::QtnStarkProof,
+    ) -> Result<(), p3_uni_stark::VerificationError<E>>,
+) -> Result<bool, String> {
+    use p3_uni_stark::{InvalidProofShapeError as Shape, VerificationError as Error};
+    if bytes.len() > MAX_PROOF {
+        return Err("oversized evidence".into());
+    }
+    let Ok(proof) = strict_postcard::<crate::stark_config::QtnStarkProof>(bytes) else {
+        return Ok(true);
+    };
+    if proof.degree_bits != degree {
+        return Ok(true);
+    }
+    match verify(&proof) {
+        Ok(()) => Ok(false),
+        Err(Error::InvalidProofShape(Shape::PreprocessedVerifierKeyInconsistency)) => {
+            Err("invalid verifier configuration".into())
+        }
+        Err(
+            Error::InvalidProofShape(_)
+            | Error::InvalidOpeningArgument(_)
+            | Error::OodEvaluationMismatch { .. }
+            | Error::InvalidOodPowWitness
+            | Error::RandomizationError,
+        ) => Ok(true),
+        Err(_) => Err("inconclusive proof verification".into()),
+    }
+}
+
 impl SignAndShare<'_> {
     pub fn prove(&self, w: &[Opening]) -> Result<Vec<u8>, String> {
         self.relation()?.prove(w)
@@ -334,38 +370,22 @@ impl SignAndShare<'_> {
     pub fn verify(&self, proof: &[u8]) -> Result<(), String> {
         self.relation()?.verify(proof)
     }
-    /// Only cryptographic mismatches are admissible as fraud evidence.
-    /// Decoding, shape, domain and configuration errors cannot convict a signer.
+    /// Only use after verifying the signature over the original proof digest.
     pub fn proves_mismatch(&self, bytes: &[u8]) -> Result<bool, String> {
-        use p3_uni_stark::VerificationError;
-        if bytes.is_empty() || bytes.len() > MAX_PROOF {
-            return Err("invalid evidence length".into());
-        }
         let Relation::Ml(_, statement) = self.relation()? else {
             return Err("wrong evidence domain".into());
         };
-        let proof: crate::stark_config::QtnStarkProof =
-            strict_postcard(bytes).map_err(|_| "invalid proof encoding")?;
         let rows = (statement.num_blocks * MLDSA_ROWS_PER_BLOCK + 1)
             .next_power_of_two()
             .max(512);
-        if proof.degree_bits != rows.ilog2() as usize + 1 {
-            return Err("noncanonical proof shape".into());
-        }
-        match p3_uni_stark::verify(
-            &crate::stark_config::verifier_stark_config(),
-            &MlDsaLinearAir::new(),
-            &proof,
-            &statement.to_public_values(),
-        ) {
-            Ok(()) => Ok(false),
-            Err(
-                VerificationError::InvalidOpeningArgument(_)
-                | VerificationError::OodEvaluationMismatch { .. }
-                | VerificationError::InvalidOodPowWitness,
-            ) => Ok(true),
-            Err(_) => Err("inconclusive proof verification".into()),
-        }
+        signed_mismatch(bytes, rows.ilog2() as usize + 1, |proof| {
+            p3_uni_stark::verify(
+                &crate::stark_config::verifier_stark_config(),
+                &MlDsaLinearAir::new(),
+                proof,
+                &statement.to_public_values(),
+            )
+        })
     }
     fn relation(&self) -> Result<Relation, String> {
         let p = self.pos;
@@ -584,7 +604,12 @@ mod tests {
                 proof.len()
             );
             assert!(!stmt.proves_mismatch(&proof).unwrap());
-            assert!(stmt.proves_mismatch(&proof[..proof.len() - 2]).is_err());
+            assert!(stmt.proves_mismatch(&proof[..proof.len() - 2]).unwrap());
+            let mut bad: crate::stark_config::QtnStarkProof = strict_postcard(&proof).unwrap();
+            bad.degree_bits += 1;
+            assert!(stmt
+                .proves_mismatch(&postcard::to_allocvec(&bad).unwrap())
+                .unwrap());
             stmt.ciphertext_root[0] ^= 1;
             assert!(stmt.verify(&proof).is_err());
             assert!(stmt.proves_mismatch(&proof).unwrap());
