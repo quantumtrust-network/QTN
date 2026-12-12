@@ -1,0 +1,25 @@
+{
+  "name": "@qtn/web",
+  "version": "0.5.0",
+  "private": true,
+  "description": "Bilingual (EN / zh-CN) static landing page for QuantumTrust Network (https://quantumtrust.network).",
+  "license": "Apache-2.0",
+  "homepage": "https://quantumtrust.network",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/quantumtrust-network/qtn.git",
+    "directory": "apps/web"
+  },
+  "type": "module",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "dev": "wrangler pages dev",
+    "deploy": "wrangler pages deploy",
+    "check": "node --check public/app.js && node --check public/lattice.js && node --check public/lattice-worker.js"
+  },
+  "devDependencies": {
+    "wrangler": "4.173.1"
+  }
+}

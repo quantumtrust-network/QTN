@@ -6,6 +6,7 @@ Zero-dependency bilingual (**English / 简体中文**) static site for `https://
 
 ```text
 apps/web/
+├── package.json            # Workspace dev/deploy/check scripts (`@qtn/web`, Wrangler devDependency)
 ├── wrangler.jsonc          # Cloudflare Pages config (`pages_build_output_dir: "./public"`)
 ├── README.md               # Not uploaded to Pages
 └── public/                 # Clean static deploy artifact root
@@ -20,7 +21,7 @@ apps/web/
     └── assets/                 # Self-contained favicons, logo-mark, OG card & HSM plates
 ```
 
-Keeping static assets under `public/` prevents `wrangler.jsonc` and `README.md` from being published as public URLs.
+Keeping static assets under `public/` prevents `package.json`, `wrangler.jsonc`, `node_modules/`, and `README.md` from being published as public URLs.
 
 ## Living Lattice Background & Motion
 
@@ -40,9 +41,13 @@ The page background is a document-anchored 28px lattice drawn on a fixed `<canva
 # Quick stdlib server
 python3 -B -m http.server 8080 --directory apps/web/public
 
-# Or Cloudflare Pages emulator (also applies public/_headers)
-cd apps/web && npx wrangler pages dev
+# Or Cloudflare Pages emulator via pnpm workspace (also applies public/_headers)
+pnpm install
+pnpm --filter @qtn/web dev
 # Append ?lang=zh or ?lang=en to force language
+
+# Syntax-check static JS files
+pnpm --filter @qtn/web check
 ```
 
 ## Deploy to Cloudflare Pages (`quantumtrust.network`)
@@ -61,10 +66,10 @@ cd apps/web && npx wrangler pages dev
 ### Option 2: Direct Upload via Wrangler CLI
 
 ```bash
-cd apps/web
-npx wrangler login
-npx wrangler pages project create quantumtrust-web --production-branch main
-npx wrangler pages deploy
+pnpm install
+pnpm --filter @qtn/web exec wrangler login
+pnpm --filter @qtn/web exec wrangler pages project create quantumtrust-web --production-branch main
+pnpm --filter @qtn/web deploy
 ```
 
 ### Bind Custom Domain (`quantumtrust.network`)

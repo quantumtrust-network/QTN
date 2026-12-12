@@ -1,0 +1,7 @@
+packages:
+  - apps/*
+  - sdks/*
+
+allowBuilds:
+  esbuild: true
+  workerd: true
