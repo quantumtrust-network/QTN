@@ -223,7 +223,7 @@ signed-passkey-tx = {
   2 => bstr .size 16,   ; sender (AccountId)
   3 => tstr,            ; cred_id
   4 => uint,            ; nonce
-  5 => any,             ; payload (SystemPrimitivePayload, struct-variant fields use integer keys 1..=56; BurnQtnForGas uses 30..=32, TransferGas uses 12 & 33, SetReserveGasRateVote uses 34, shortlived uses 35, dacme_attestations uses 29 in RegisterMtcCert & RequestThresholdX509Cert; committee epoch & fraud-proof txs RegisterL2Signer / ProposeCommitteeRotation / SubmitReshareDealing / FileReshareComplaint / RespondReshareComplaint / AdvanceResharePhase / CommitResharedEpoch / ActivateResharedEpoch / SubmitSigningFraudProof use keys 36..=56; ClaimStakingRewards is a unit variant)
+  5 => any,             ; payload (SystemPrimitivePayload, struct-variant fields use integer keys 1..=69; BurnQtnForGas uses 30..=32, TransferGas uses 12 & 33, SetReserveGasRateVote uses 34, shortlived uses 35, dacme_attestations uses 29 in RegisterMtcCert & RequestThresholdX509Cert; committee epoch & fraud-proof txs RegisterL2Signer / ProposeCommitteeRotation / SubmitReshareDealing / FileReshareComplaint / RespondReshareComplaint / AdvanceResharePhase / CommitResharedEpoch / ActivateResharedEpoch / SubmitSigningFraudProof use keys 36..=56; ClaimStakingRewards is a unit variant)
   6 => bstr             ; signature (COSE_Sign1 bytes)
 }
 
@@ -258,7 +258,7 @@ mtc-handshake-bundle = {
 
 ; Persistent Devnet Keystore (<data-dir>/devnet_keys.cbor, DevnetKeystoreRepr, 0600, atomic write)
 devnet-keys-file = {
-  1 => 11,              ; schema_version (STORAGE_SCHEMA_VERSION = 11)
+  1 => 12,              ; schema_version (STORAGE_SCHEMA_VERSION = 12)
   2 => tstr,            ; warning
   3 => bstr .size 32,   ; genesis_seed (all genesis keys are derived from domain-separated sub-seeds)
   ? 4 => bstr,          ; root_cert_der (genesis Root CA certificate, persisted after the ceremony)
@@ -304,18 +304,18 @@ faucet-opening = { 1 => credential, 2 => bstr .size 16, 3 => bool, 4 => bstr }  
 ; GasRateStateRepr keys 1..=7 (reserve_epoch = 6, reserve_rate_uqtn = 7),
 ; FinalizedBlockSummaryRepr keys 1..=33 (key 5 = state_root, key 6 = block_mmb_root,
 ; key 7 = block_state_root, 28 = timestamp_unix_ms, 29 = gas_refunded, 30 = emission_slots,
-; 31 = ct_mmb_root, 32 = system_ops_root, 33 = system_op_kinds), and ChainLedgerSnapshotRepr keys 1..=31
+; 31 = ct_mmb_root, 32 = system_ops_root, 33 = system_op_kinds), and ChainLedgerSnapshotRepr keys 1..=33
 ; (pending_syscalls = 15, total_gas_supply = 16, cumulative_gas_minted = 17,
 ; cumulative_gas_consumed = 18, gas_rate = 19, emission_ema = 20, reserve_rate_votes = 21,
 ; cumulative_gas_refunded = 22, identity_registry = 23, clock_genesis_unix_ms = 24,
 ; last_block_timestamp_ms = 25, staking_rewards = 26, pending_system_ops = 27,
 ; used_dacme_attestations = 28, l2_signers = 29 (L2SignerRegistration keys 1..=7, key_lock_until_height = 7),
 ; committee_epochs = 30
-; (CommitteeEpochState keys 1..=9: pairwise_seed_commitments = 8, active_signing_disputes = 9;
+; (CommitteeEpochState keys 1..=10: pairwise_seed_commitments = 8, active_signing_disputes = 9, transport_keys = 10;
 ; SigningDisputeSession keys 1..=14, signer_accounts = 13, signer_auth_pks = 14),
-; processed_fraud_proofs = 31).
+; processed_fraud_proofs = 31, threshold_accounting = 32, threshold_history = 33).
 ; SystemPrimitivePayload keys 57..=64 cover online signing dispute transactions:
-; OpenSigningDispute (57..=62), RespondSigningDispute (63..=64), FinalizeSigningDispute.
+; OpenSigningDispute (57..=61), RespondSigningDispute (62..=64), FinalizeSigningDispute.
 ; Multi-host qtn-validator RPC exposes GET /health, GET /rpc/status, GET /rpc/finalized,
 ; GET /rpc/account/{id}, GET /rpc/account/{id}/proof, GET /rpc/cert/{smt_key_hex}/proof,
 ; GET /rpc/state/proof/{state_key_hex}, GET /rpc/mmb/block/{leaf_idx}/proof,
@@ -361,3 +361,75 @@ Chain transaction errors (`POST /chain/tx`, JSON `{"error": …}`) use stable pr
 `SIGNING_DISPUTE_REJECTED`, `INVALID_SIGN_DISPUTE_PROOF`, `FRAUD_EVIDENCE_REJECTED`,
 `DUPLICATE_FRAUD_PROOF`, `L2_SIGNER_KEYS_LOCKED`,
 `NO_BLIND_SIGN`, `VAULT_AUTH_FAILED`, `NONCE_REUSE_ABORT`.
+
+## 6. Simplex threshold protocol 21
+
+The routes below belong to `qtn-gateway` and `qtn-validator`. See [implementation status](threshold-protocol-21.md). The simulator has its own `/chain/receipt/{call_id}` endpoint.
+
+| Method | Gateway | Validator | Result |
+| --- | --- | --- | --- |
+| POST | `/chain/threshold/order` | `/rpc/threshold/order` | Canonical CBOR `GatewayOrder` with signed request and optional payer transaction |
+| POST | `/chain/threshold` | `/rpc/threshold` | Canonical CBOR `Command` with the current call ID and authenticated action |
+| GET | `/chain/threshold/{call_id}` | `/rpc/threshold/{call_id}` | JSON `type` equal to `receipt` or `pending`, `call_id` and anchored Current inclusion proof |
+| GET | `/chain/threshold/finality/{height}` | `/rpc/threshold/finality/{height}` | CBOR `FinalityPacket` for a retained finalized block. Returns 404 outside the local window |
+| POST | Direct to validator | `/rpc/threshold/head` | Raw 32-byte challenge followed by a 32-byte action digest. Returns canonical CBOR `HeadReport` |
+
+Admission returns HTTP 202 with `accepted` and `deduplicated`. It supplies no execution authority. A malformed or ineligible submission returns 400 and a JSON `error`. The HTTP body cap for transaction, command and order submission is 2 MiB. The decoded CBOR cap is 1 MiB. Other validator requests default to 512 KiB. Status can return 404 for a call absent from Current, or 503 when a proof is unavailable. Absence gives no authority to retry with old signing material.
+
+Verify `verifiable_proof_cbor_hex` at `state_root_hex` for the derived `SYSCALL` or `RECEIPT` key. Match the ledger header against the complete Simplex block and verify the certificate. If `certified_digest_hex` names a descendant, fetch each intervening block. An authenticated older result does not authorize a current signing step.
+
+### 6.1 CBOR fields
+
+```cddl
+id32 = bstr .size 32
+votes = {* uint => bstr}
+headers = {* uint => id32}
+order-context = {1 => 21, 2 => tstr, 3 => 1..3, 4 => id32, 5 => uint,
+                 6 => uint, 7 => uint, 8 => id32}
+attempt-context = {1 => order-context, 2 => uint, 3 => id32,
+                   4 => uint, 5 => id32, 6 => 21}
+batch-context = {1 => attempt-context, 2 => uint, 3 => id32, 4 => uint,
+                 5 => [1*6 uint], 6 => id32}
+manifest = {1 => uint, 2 => [+ uint], 3 => uint, 4 => id32,
+            5 => id32, 6 => id32}
+delivery-ready = {1 => headers, 2 => bstr}
+signing-decision = {1 => batch-context, 2 => [+ uint], 3 => [+ uint],
+                    4 => headers, 5 => id32, 6 => id32}
+vetkd-decision = {1 => attempt-context, 2 => uint, 3 => [9*9 uint],
+                  4 => id32, 5 => uint}
+signing-receipt = {1 => 0..17, 2 => id32, 3 => votes, 4 => bstr .size 3309,
+                   5 => votes}
+head-report = {1 => tstr, 2 => uint, 3 => id32, 4 => id32, 5 => id32,
+               6 => bstr .size 1952, 7 => bstr .size 3309}
+master-usage = {1 => id32, 2 => uint, 3 => 1048576, 4 => bool}
+```
+
+The integer keys below are local to the named type. Wire enums follow the Rust `cbor2::Cbor` representation in [threshold.rs](../crates/qtn-core/src/threshold.rs).
+
+| Type | Fields in key order |
+| --- | --- |
+| `OrderContext` | 1 version, 2 chain, 3 slot (root 1, ICA 2, vetKD 3), 4 key ID, 5 call ID, 6 enqueue height, 7 deadline, 8 request digest |
+| `AttemptContext` | 1 order, 2 execution epoch, 3 roster root, 4 zero-based attempt, 5 authorization ID, 6 policy version |
+| `BatchContext` | 1 attempt, 2 bundle, 3 manifest root, 4 batch index, 5 slots, 6 material root |
+| `GatewayOrder` and `Command` | Order keys 1 request and 2 optional fee. Command keys 1 call ID and 2 action |
+| `SystemOp` | `Threshold` uses 26 command. `EnqueueGatewayOrder` uses 27 order |
+| `Action` | `BeginSigningAttempt` 1 manifest and 2 votes. `LockSigningBatch` 3 headers and 4 ready rows. `RecordBatchRejection` 5 checks root and 2 votes. `AuthorizeVetKdAttempt` 6 signers and 2 votes. `CloseThresholdAttempt` 2 votes. `DeliverSigningReceipt` 7 signing. `DeliverVetKdReceipt` 8 derivation |
+| `SigningDecision` | 1 batch, 2 senders, 3 participants, 4 headers, 5 ready root, 6 previous result digest |
+| `VetKdDecision` | 1 attempt, 2 session ID, 3 signers, 4 pair version root, 5 use index |
+| `SigningReceipt` | 1 winner, 2 checks root, 3 unanimous opening votes, 4 signature, 5 release acknowledgments |
+| `VetKdAggregatedReceipt` | 1 contributions root, 2 aggregate (10 + 1 polynomials of 256 canonical coefficients), 3 witness votes |
+| `FinalityPacket` | 1 version, 2 Simplex block, 3 V8 summary, 4 certified digest, 5 certificate, 6 proposer seal, 7 transaction root, 8 pending root, 9 receipt root, 10 compact receipts, 11 fast-plane fields. Capped at 8 MiB |
+| `HeadReport` | 1 chain, 2 height, 3 digest, 4 challenge, 5 action, 6 validator public key, 7 signature |
+| `DAcmeReplicaAttestation` | 11 CAA observation time in Unix seconds, included in the signed message. Signed-genesis issuance requires a positive, fresh time. The message and replay domains are `QTN-DACME-CHAIN-V21\|` and `QTN-DACME-DIGEST-V21\|` |
+| `SystemPrimitivePayload` | `AuthorizeThresholdFee` uses 65 request signing digest, 66 maximum Gas and 67 valid-through height. `ReportThresholdFraud` uses 68 encoded `FraudEvidence`. `ProposeCommitteeRotation` uses 69 consent, required with signed genesis |
+| `PendingSyscallEntry` | 1 context, 2 debited account, 3 paid Gas, 4 next attempt, 5 attempt deadline, 6 previous digest, 7 signing, 8 derivation, 9 valid-through height, 10 specification, 11 fee digest, 12 CRL metadata |
+| `AuthorizedOrderSpec` | 1–4 issuer country, organization, CN and SKI, 5 entropy, 6 issue time, 7 days, 8 subject key, 9 CN, 10 DNS names, 11 registration, 12 SMT path, 13 transaction index, 14 CDP, 15 AIA, 16 evidence digest, 17 TBS SHA-256, 18 CAA deadline in seconds |
+| `Accounting` | 1 master usage, 2 ICA bundle high-water mark, 3 root bundle high-water mark, 4 rotation sequences, 5 signed genesis, 6 latest CRLs by issuer |
+
+### 6.2 State, evidence and transcripts
+
+- The order execution entry is key 12 in the domain call and 13 in `QueuedThresholdSyscallRepr`. The receipt kind is 1 for vetKD, 2 for leaf issuance, 3 for failure, 4 for CRL publication or 5 for expiry. Key 8 carries leaf DER or, for kind 4, canonical CBOR of the CRL metadata and signature. Keys 10–13 cover caller, error, refunded Gas and debited account.
+- The certificate record uses key 8 for the pending call. The SMT leaf discriminator is `0x03` followed by its big-endian u64 call ID. The `QTPR` registration extension, `QTCT` SMT proof and append-only CT MMB serve distinct purposes. Successful delivery activates the pending record. A failed order preserves any prior revocation, otherwise it closes with reason 5.
+- `GlobalEconomicsState` key 17 commits accounting. `THIST` uses a 32-byte record ID and value tag `0x0f`. `ReshareSession` keys 11–13 bind the rotation ID, transport keys and pair roots. Evidence covers signed header conflicts, invalid share proofs, objectively disputed ciphertext openings and vetKD pair commitments. A timeout alone cannot establish fraud.
+- Protocol hashing uses SHA3-256 over `QTN-THRESHOLD-21|`, a two-byte big-endian ASCII domain length, the domain and canonical CBOR. Relevant domains include `Request`, `X509Serial`, `IssuerKey`, `Authorization`, `BatchContext`, `SigningDecision`, `OpenWinner`, `ReleaseAck`, `VetKdMaster`, `VetKdDecision`, `VetKdShareHeader`, `PairRoot`, `PairSession`, `VetKdAggregatedReceipt` and `SlashEvent`. `COSE_Sign1` votes use context `qtn-threshold-21` and external AAD derived from `IdentityVote` over version, node ID and purpose. Signed reports use `QTN-THRESHOLD-21-HEAD`. Validator peers negotiate the `QTN-P2P-VALIDATOR-V21` namespace. The local directory marker uses `ValidatorDirectory` and binds version, schema, genesis digest and validator key.
+- Validator channel IDs reserve 5 for resharing, 6 for signing, 7 for offline MPC and 8 for vetKD. See [the node library](../crates/qtn-node/src/signer_worker.rs) for the steps requiring a new authorization.

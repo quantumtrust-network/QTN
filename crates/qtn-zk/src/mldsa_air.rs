@@ -1060,8 +1060,18 @@ pub fn verify_mldsa_linear_relation(
     proof_bytes: &[u8],
     statement: &MlDsaPublicStatement,
 ) -> Result<(), String> {
-    let proof: QtnStarkProof = postcard::from_bytes(proof_bytes)
+    let proof: QtnStarkProof = crate::threshold::strict_postcard(proof_bytes)
         .map_err(|e| format!("MLDSA_PROOF_DECODE_FAILED: {e}"))?;
+    let rows = statement
+        .num_blocks
+        .checked_mul(MLDSA_ROWS_PER_BLOCK)
+        .and_then(|n| n.checked_add(1))
+        .and_then(usize::checked_next_power_of_two)
+        .ok_or("invalid proof size")?
+        .max(512);
+    if statement.num_blocks == 0 || proof.degree_bits != rows.ilog2() as usize + 1 {
+        return Err("unexpected linear proof degree".into());
+    }
     let config = verifier_stark_config();
     let air = MlDsaLinearAir::new();
     let pis = statement.to_public_values();

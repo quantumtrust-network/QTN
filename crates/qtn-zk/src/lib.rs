@@ -13,6 +13,7 @@
 //! - [`reshare`]: High-level provers & verifiers for `ReshareDealAir`, `ReshareAccAir`, and
 //!   on-demand `SignDisputeAir`.
 
+pub mod delivery;
 pub mod field_ext;
 pub mod finality_air;
 pub mod kem_delivery;
@@ -20,6 +21,7 @@ pub mod mldsa_air;
 pub mod poseidon;
 pub mod reshare;
 pub mod stark_config;
+pub mod threshold;
 pub mod vetkd_air;
 pub mod vetkd_ct_air;
 

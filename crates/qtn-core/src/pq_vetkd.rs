@@ -48,6 +48,9 @@ use shake::{ExtendableOutput, Shake256, Update, XofReader};
 use std::collections::{BTreeMap, BTreeSet};
 use zeroize::Zeroize;
 
+#[path = "vetkd_protocol.rs"]
+pub mod protocol;
+
 pub const K_IBE: usize = 10;
 pub const MASTER_ETA: i64 = 4;
 pub const ENC_ETA: i64 = 3;
@@ -225,6 +228,12 @@ pub struct ReplicaEncryptedVetKdShare {
 }
 
 impl ReplicaEncryptedVetKdShare {
+    pub fn validate_ciphertext(&self) -> Result<(), String> {
+        wire_vec_to_array(&self.c1, "share.c1")?;
+        self.c2.try_to_poly_canonical()?;
+        Ok(())
+    }
+
     /// Canonical transcript bytes authenticated by the replica's ML-DSA-65 identity key.
     pub fn signing_bytes(&self, enforced_scope: &str, enforced_identity: &str) -> Vec<u8> {
         let mut h = <Sha3_256 as sha3::Digest>::new();
@@ -259,6 +268,12 @@ pub struct AggregatedEncryptedVetKdShare {
 }
 
 impl AggregatedEncryptedVetKdShare {
+    pub fn validate(&self) -> Result<(), String> {
+        wire_vec_to_array(&self.c1_sum, "agg.c1_sum")?;
+        self.c2_sum.try_to_poly_canonical()?;
+        Ok(())
+    }
+
     /// Tight packed binary footprint: `(K_IBE + 1)` 52-bit polynomials (`18,304 B`).
     pub fn compact_wire_bytes(&self) -> usize {
         (K_IBE + 1) * (256 * 52 / 8)
@@ -957,7 +972,7 @@ pub fn replica_derive_encrypted_vetkd_share<R: Rng>(
 
     let mut smudge = Poly64(
         (0..256)
-            .map(|_| mod_qc(rng.random_range(-SMUDGE_BOUND..=SMUDGE_BOUND) as i128))
+            .map(|_| mod_qc(rng.random_range(-SMUDGE_BOUND..SMUDGE_BOUND) as i128))
             .collect(),
     );
     let mut mask_1 = prf_vetkd_mask_qc(&rep.prf_book, rep.node_id, signer_set, session_id);

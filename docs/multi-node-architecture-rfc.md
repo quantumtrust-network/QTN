@@ -3,14 +3,14 @@
 **[English](multi-node-architecture-rfc.md) | [简体中文](multi-node-architecture-rfc.zh-CN.md)** · [Whitepaper](whitepaper.md) · [Blueprint](blueprint.md) · [Governance & Roles](governance-and-roles.md) · [User Guide](user-guide.md) · [AccountId Spec](account-id-design.md) · [API Reference](api-reference.md)
 
 - **Status**: **Implemented (M1, M2, M3 & M4 Completed on `main`)** — Ready for First Public Multi-Host Testnet Launch (External Audit & Track A HSM/CCADB Certification Gate Mainnet)
-- **Baseline**: `qtn-core v0.5.0` + `qtn-zk v0.5.0` + `qtn-mpc v0.5.0` + `qtn-node v0.5.0` (`STORAGE_SCHEMA_VERSION = 11`, [RFC-002](storage-architecture-rfc.md) Four-Pillar Storage)
+- **Baseline**: `qtn-core v0.5.0` + `qtn-zk v0.5.0` + `qtn-mpc v0.5.0` + `qtn-node v0.5.0` (`STORAGE_SCHEMA_VERSION = 12`, [RFC-002](storage-architecture-rfc.md) Four-Pillar Storage)
 - **Core Stack**:
   - **Zero-Knowledge Proofs**: **Plonky3** (pure-Rust native AIR STARKs over Goldilocks + Poseidon2; post-quantum, transparent, no trusted setup)
   - **Multi-Host BFT Consensus, P2P & Storage**: **Commonware `2026.11.0`** (`commonware-consensus::simplex`, `commonware-p2p`, `commonware-runtime` deterministic + `storage::faulty` simulator, `commonware-storage` four-pillar `qmdb::current` + `mmb::full` + `archive` + `fixed::Journal`)
   - **Threshold Nonce & Rejection Sampling**: Workload stratification + **`arXiv:2601.20917` Profile P2** zero-hardware-trust offline MPC (`crates/qtn-mpc`)
   - **Public Testnet Launch Gate**: Complete M1–M4 end-to-end (no TEE Profile P1 detour) and pass deterministic Byzantine simulation + live multi-host fault testing before launching the first public multi-host testnet; external cryptographic audit and Track A HSM/CCADB certification gate mainnet launch.
 
-> **Scope Notice**: All four RFC-001 milestones (M1–M4) are now landed in pure Rust on `main` (`crates/qtn-zk`, `crates/qtn-mpc`, `crates/qtn-node`, `crates/qtn-core`, `crates/qtn-cli`, `scripts/verify_lattice_security.py`), while the single-host `qtn-core --serve` devnet mode remains available for fast local ACME/CLI workflows. Independent third-party cryptographic audits, multi-ASN vantage deployment, and FIPS 140-3 Level 3 HSM / CCADB certification remain explicit mainnet launch gates.
+> This RFC describes the original M1–M4 prototype. The [protocol 21 implementation notes](threshold-protocol-21.md) describe the current execution and release boundaries. The production signing service remains disabled.
 
 ---
 
@@ -74,14 +74,14 @@ sequenceDiagram
         Note over New: Proceed directly to Phase 3
     else Mismatch detected (identifiable abort & slashing)
         New->>Chain: FileReshareComplaint(epoch, dealer=i, receiver=j) [COSE_Sign1]
-        Old->>Chain: RespondReshareComplaint(epoch, j, m_{i,j}) [timeout convicts i]
+        Old->>Chain: RespondReshareComplaint(epoch, j, m_{i,j})
         Chain->>Chain: Replay ML-KEM.Encaps_internal(ek_j, m_{i,j}), check ct_{i->j}, decrypt, check D_{i,j}
         alt Replay succeeds (ciphertext was valid)
-            Chain->>Chain: Slash(j) — false complaint or lost dk_j (50% burn / 50% INSURANCE_POOL)
-        else Replay fails or dealer times out
+            Chain->>Chain: Slash(j) for a proven false claim
+        else Replay proves a malformed opening
             Chain->>Chain: Slash(i) — bad dealing ciphertext (50% burn / 50% INSURANCE_POOL)
         end
-        Note over Chain: Eject slashed party, abort round, restart with fresh polynomials (converges in <= f+1 rounds)
+        Note over Chain: Timeout permits an abort without slashing. Retry with fresh material.
     end
 
     Note over Old,New: Phase 3 — New-Epoch Accumulation & Commitment
@@ -105,8 +105,8 @@ sequenceDiagram
    - Dealers encrypt sub-shares deterministically from a 32-byte seed $m_{i,j}$:
      $$(K_{i,j},\; c_{\text{kem}}) = \mathsf{ML\text{-}KEM\text{-}768.Encaps\_internal}(ek_j,\; m_{i,j}), \quad c_{\text{sym}} = \mathsf{AEAD\_Enc}\big(K_{i,j},\; \text{nonce}=0,\; \text{aad}=(e,i,j,D_{i,j}),\; g_i(j)\|\rho_{i,j}\big)$$
    - Each encrypted sub-share is `~4.8 KB` (`1,088 B` KEM ciphertext + `3,680 B` share + `32 B` salt + `16 B` tag), totaling `~62 KB` per dealer for $n' = 13$. (On-chain bandwidth can be further trimmed by posting only `H(ct_{i->j})` in Phase 1, delivering `ct_{i->j}` over P2P, and forcing on-chain publication only on a data-availability challenge.)
-   - On complaint, dealer $i$ reveals the 32-byte $m_{i,j}$; the chain deterministically replays `Encaps_internal(ek_j, m_{i,j})`, verifies ciphertext equality, decrypts $c_{\text{sym}}$, and checks $D_{i,j}$. A passing replay proves a false complaint (**slash $j$**); a failed replay or timeout proves dealer fraud (**slash $i$**).
-   - **Zero Secrecy Loss**: Any slashed dispute immediately aborts the attempt, ejects the convicted node(s), and restarts with fresh random polynomials. In an aborted attempt, at most $f$ malicious receivers can trigger reveals (for shares they already hold via $dk_j$), exposing at most $f < t'$ points on a discarded polynomial of degree $t'-1$ — leaking **0 bits** of $g_i(0) = s_{1,i}$ even to passive chain observers. Each abort slashes at least one 28-day L2 bond, guaranteeing convergence in at most $f + 1$ attempts.
+   - For a signed complaint and answer, replay the one-time 32-byte encapsulation seed against the original ciphertext, recipient key and commitment. A provably false complaint or invalid answer can be attributed to its signer.
+   - A stalled ceremony can abort without penalties. Discard its secret material. A new attempt needs fresh consent and polynomials. Recovery requires enough eligible participants and eventual communication.
 3. **Non-Interactive Evolution Path (PQ-NiDKG)**:
    - Adding 13 lightweight RLWE encryptions + Poseidon2 stream-cipher constraints directly inside $\pi^{\text{deal}}_i$ can later eliminate Phase 2 complaints completely without altering on-chain commitments or epoch state transitions.
 
@@ -121,14 +121,14 @@ Standardizing on **Plonky3** over the 64-bit **Goldilocks** field ($p = 2^{64} -
 | **`VetKdCiphertextAir`** *(Shipped in M4)* | Per `PQ-vetKD` derivation (client-side) | Replaces the legacy relaxed Fiat-Shamir proof in [pq_vetkd.rs](../crates/qtn-core/src/pq_vetkd.rs) with an exact `||(r, e₁)||∞ <= 3` tight range + `A^T r + e₁ ≡ u` STARK (`> 128.9`-bit SZ + `128`-bit ZK FRI), closing both zero-mask and cosine-eigenvector attacks | **Measured (`--release`)**: `~0.90 s` client prove · `~9 ms` replica verify · `~232 KB` |
 | **`FinalityAggregateAir`** *(Shipped in M4)* | Optional (light-client checkpoints) | Compresses `43-of-64` post-quantum WOTS-C finality checkpoint signatures (`> 171`-bit RLC + `128`-bit compact FRI) below `43` raw `ML-DSA-65` votes (`142 KB`) into a single STARK verified in milliseconds | **Measured (`--release`)**: `~1.58 s` async prove · `~3 ms` verify · `~88.6 KB` (`37.7%` smaller than `43 × ML-DSA-65`) |
 
-#### Zero-False-Positive Online Fault Detection (Slot-0 `HighBits` Agreement)
+#### Slot-0 diagnostics in the simulator
 
-During normal signing, a width-18 bundle legitimately fails FIPS 204 rejection sampling ~2% of the time (`AllSlotsRejected`), so rejection alone cannot trigger a ZK dispute. However, in the equation $w - c s_2 = A z - c t_{\text{full}}$ already computed in [signer.rs](../crates/qtn-core/src/signer.rs):
+A full 18-slot bundle can be rejected by ordinary FIPS 204 sampling. The simulator compares `HighBits(Az − ct_full)` with `w1` to help investigate a failed round.
 
-- For **honest shares** (even on a rejected slot), $\|c s_2\|_\infty \le \beta = 196 \ll 2\gamma_2 = 523{,}776$. Across all $6 \times 256 = 1{,}536$ coefficients, $\mathsf{HighBits}(A z - c t_{\text{full}})$ agrees with the public $w_1$ on **$> 99.9\%$** of coefficients (~0.075% carry flip probability per coefficient).
-- For **any nonzero tampering** $\Delta \neq 0$ (even a single-coefficient perturbation compensated via $-B^{-1} A \Delta$ to fool the Pedersen batch check), multiplying by the dense uniform matrix $A \in R_q^{6\times 5}$ randomizes all 1,536 coefficients mod $q$, dropping `HighBits` agreement immediately to **$\approx 1/16 \approx 6.25\%$**.
+A low agreement rate can prompt a local retry with a fresh bundle. It supplies no evidence of an individual fault.
 
-Checking whether Slot-0 `HighBits` agreement falls below `90%` separates honest rejection from Byzantine tampering with probability $> 1 - 2^{-100}$ and **0% false dispute triggers**. On detection, signers open their single-slot pairwise mask terms (`derive_single_pair_slot_mask` in [shamir.rs](../crates/qtn-core/src/shamir.rs)) to localize any pairwise mismatch and must submit `SignDisputeAir` proving consistency against $C_i^{(e)}$ and the bundle's nonce commitment $Y_i^{(b)}$; any signer failing to produce a valid proof before timeout is slashed on-chain.
+
+Protocol 21 binds a signed header to a batch, commitment list, proof and ciphertext root. The ledger requires matching `DeliveryReady` votes and a unique finalized decision before private rejection checks.
 
 ---
 
@@ -213,7 +213,7 @@ flowchart TB
 | Commonware Primitive | Replaces in `v0.5.0` | Integration Design |
 | :--- | :--- | :--- |
 | **`commonware-consensus::simplex`** | In-process [fast_plane.rs](../crates/qtn-core/src/fast_plane.rs) (`43-of-64`) & single-host block loop in [chain_kernel.rs](../crates/qtn-core/src/chain_kernel.rs) | Implement a custom post-quantum attributable **`Scheme`** wrapping FIPS 204 `ML-DSA-65` (enabling direct per-validator equivocation slashing), wire `QuantumTrustChain` as the `Automaton` (reusing `replay_block` for deterministic verification), and use `Marshal` for ordered finalized block delivery and backfill (2-hop notarization, 3-hop finalization within the `2.0 s` slot budget). |
-| **`commonware-p2p`** | Hub-and-spoke localhost TCP in [p2p_node.rs](../crates/qtn-core/src/p2p_node.rs) | Separate dedicated multiplexed channels (`CH_CONSENSUS`, `CH_BACKFILL`, `CH_DACME`, `CH_RESHARE`, `CH_SIGNING`, `CH_MPC_OFFLINE`) to prevent bulk resharing or offline MPC payloads from head-of-line blocking consensus; enforce PQ-hybrid transport encryption (`X25519MLKEM768` / `Noise_PQ`) and `COSE_Sign1` signatures on every replica response bound to `(chain_id, epoch, bundle_id, signer_set_digest)`. |
+| **`commonware-p2p`** | Hub-and-spoke localhost TCP in [p2p_node.rs](../crates/qtn-core/src/p2p_node.rs) | Separate dedicated multiplexed channels (`CH_CONSENSUS`, `CH_BACKFILL`, `CH_DACME`, `CH_RESHARE`, `CH_SIGNING`, `CH_MPC_OFFLINE`, `CH_VETKD`) to prevent bulk resharing or offline MPC payloads from head-of-line blocking consensus; enforce PQ-hybrid transport encryption (`X25519MLKEM768` / `Noise_PQ`) and `COSE_Sign1` signatures on every replica response bound to `(chain_id, epoch, bundle_id, signer_set_digest)`. |
 | **`commonware-storage` (`QMDB` / `MMR`)** | Monolithic `state.cbor` snapshot in [storage.rs](../crates/qtn-core/src/storage.rs) & in-memory 128-block buffer | Persist accounts, certificate ownership, identity registry, committee epochs, and slashing ledgers in **QMDB**; store full historical block bodies and append-only certificate transparency history in **MMR**, directly preparing Track A for IETF PLANTS append-only dense MTC migration. |
 | **`commonware-runtime`** | Ad-hoc local threads & fixed-seed unit tests | Run Tokio in production and switch zero-code-change to Commonware's **deterministic simulation runtime** in CI to fuzz 64 L1 validators + 13 L2 signers under packet loss, partitions, clock skew, malicious dealings, false complaints, compensated share tampering, and crash-restarts — with 100% single-seed reproducibility. |
 
@@ -221,18 +221,18 @@ flowchart TB
 
 The monolithic `qtn-core` daemon splits into three independent binaries with strict least-privilege isolation:
 
-1. **`qtn-validator` (L1 Consensus & Multi-ASN dACME Attestor)**:
+1. **`qtn-validator` (L1 consensus)**
    - Runs Commonware `simplex` + `chain_kernel` + `QMDB/MMR`.
    - Keeps only the latest `512` finalized blocks (and bounded `finalized_digests` / mempool) in memory; every finalized Simplex block and its finality certificate is archived in `QMDB` by height and digest, so `CH_BACKFILL` peers and `GET /rpc/block/{height}` can fetch any finalized block. A validator more than `32` blocks behind its peers catches up with rotating multi-peer `RequestFinalized` → `FinalizedBatch` batches (up to `64` soft / `256` hard blocks, ending at a block finalized by its own certificate), checking the certificate and the parent-digest chain from its own finalized tip and re-executing every block before committing, while archive read replies run concurrently with commit priority so read floods cannot starve finality persistence.
-   - Independently executes multi-vantage HTTP-01 / DNS-01 / CAA validation and submits signed `DAcmeReplicaAttestation`s on-chain, physically decoupling dACME attestors from the L2 signing committee.
+   - Verifies signed dACME evidence using keys pinned independently of the validator and L2 rosters. The signed public genesis specifies the attestor keys.
 2. **`qtn-signer` (L2 Threshold Signing & `PQ-vetKD` Replica)**:
-   - Stores only its own local epoch share, salt, `ML-KEM-768` keypair, and `fsync`ed tombstone WAL inside an encrypted local vault (`signer_vault.enc`), eliminating the shared `devnet_keys.cbor` master seed completely.
-   - **No Blind Signing**: Subscribes to finalized L1 blocks, verifies Simplex finality certificates, per-SAN dACME quorums, and WebPKI invariants (EKU isolation, `<= 100-day` lifetime, fresh CAA), and **reconstructs TBS bytes locally** before participating in signing.
-3. **`qtn-gateway` (Untrusted Stateless HTTP / ACME Edge)**:
-   - Serves RFC 8555 ACME v2, RFC 9773 ARI, `/chain/*`, and `/pki/*` endpoints.
+   - Stores one encrypted `QTNVLT21` vault in Commonware metadata and a 128-byte fixed-frame journal. Initialization creates identity and transport keys. An initialized vault alone has no active share.
+   - The daemon serves status. The worker library verifies current authorization, dACME, CAA and the exact TBS before releasing a share. Network scheduling and full distributed preprocessing remain open.
+3. **`qtn-gateway` (stateless proxy)**
+   - Forwards the implemented chain and proof routes, including `/chain/threshold/*`. The complete local ACME and PKI surface runs in the isolated `qtn-core` simulator.
    - Holds zero private key shares, generates zero plaintext nonces, and cannot execute privileged `SystemOp` mutations; any number of stateless gateways can be deployed horizontally.
 
-### 4.3 On-Chain Committee Epoch & Slashing State Machine (`STORAGE_SCHEMA_VERSION = 11`)
+### 4.3 On-Chain Committee Epoch & Slashing State Machine (`STORAGE_SCHEMA_VERSION = 12`)
 
 `QuantumTrustChain` tracks a unified `CommitteeEpochState` for each managed threshold key slot (`Root`, `ICA`, `VetKD`), committed inside `aux_root` and fully deterministic under `replay_block` and `replay_simplex_block`:
 
@@ -240,14 +240,14 @@ The monolithic `qtn-core` daemon splits into three independent binaries with str
   `Active(e)` → `Dealing(e→e+1, deadline_1)` → *(first `t` valid dealings)* → `ComplaintWindow(deadline_2)` → *(no unresolved disputes)* → `Accumulating(deadline_3)` → *(all `n'` valid commitments)* → `SelfTest(deadline_4)` → *(`fips204` verification for `Root`/`Ica`, or `>= t'` `VetKdSelfTestAttestation` `ML-DSA-65` cosignatures for `VetKd`)* → `Active(e+1)`.
 - **New `SystemPrimitivePayload` Transactions** (all `COSE_Sign1`-signed by registered validator/signer accounts):
   1. `RegisterL2Signer { auth_pk, kem_ek, endpoint_hint }` (enforces `locked_bond_uqtn >= MIN_L2_SIGNER_BOND_UQTN` and 28-day unbonding cooldown);
-  2. `ProposeCommitteeRotation { key_slot, target_members, new_threshold }`;
+  2. `ProposeCommitteeRotation { key_slot, target_members, new_threshold, consent }`
   3. `SubmitReshareDealing { key_slot, epoch, d_commitments, ct_digests_or_cts, deal_stark_proof }`;
   4. `FileReshareComplaint { key_slot, epoch, dealer_id, receiver_id }` and `RespondReshareComplaint { key_slot, epoch, receiver_id, kem_seed_m }`;
   5. `CommitResharedEpoch { key_slot, epoch_next, new_share_commitment, acc_stark_proof }`;
   6. `ActivateResharedEpoch { key_slot, epoch_next, test_msg_sig }`;
   7. `SubmitSigningFraudProof { bundle_id, slot_idx, culprit_account, evidence }` (`BundleEquivocation`, `PairwiseMaskForgery`, `L1ConsensusEquivocation`; replay protection keys each offense only by the fields its evidence binds, so relabelled evidence cannot slash twice);
-  8. `OpenSigningDispute` (accepted only for the `w1`, per-signer `Y_i^(b,s)`, and quorum-wide offline `slots_nonce_manifest_digest` every disputed signer signed into its `WireSigShareBundle`, preventing both framing honest signers and online `Y_i*` self-exoneration), `RespondSigningDispute` (with Plonky3 `SignDisputeAir` proof + `COSE_Sign1`-signed `WirePairwiseMaskOpening` verified against the snapshotted `auth_pk`), and `FinalizeSigningDispute` (50% slashing of non-exonerated culprits — the accounts snapshotted at dispute open — strictly after `SIGNING_DISPUTE_WINDOW_BLOCKS`). Registered `auth_pk` / `kem_ek` remain locked while serving, joining a reshare, participating in an open dispute, or within the 28-day post-departure / unbonding cooldown.
-- **Deterministic Slashing Loop**: Every provable fault (failed `ML-KEM` dispute replay, complaint timeout, false complaint, missing/invalid `CommitResharedEpoch`, missing `SignDisputeAir` on online fault, or L1 Simplex equivocation) invokes `slash_validator` in [chain_kernel.rs](../crates/qtn-core/src/chain_kernel.rs) (**50% permanently burned / 50% routed to `INSURANCE_POOL`**) and removes the offending account from the active/candidate committee.
+  8. `OpenSigningDispute`, `RespondSigningDispute` and `FinalizeSigningDispute` remain available for the reference protocol. A timeout closes the dispute without penalizing absent signers. `ReportThresholdFraud` carries signed header or delivery evidence for protocol 21.
+- The ledger verifies evidence against the recorded committee and deduplicates proven offenses. A proven slash is split equally between burning and `INSURANCE_POOL`.
 
 ---
 
@@ -264,10 +264,10 @@ flowchart LR
 
 | Milestone | Key Deliverables | Exit Gate |
 | :--- | :--- | :--- |
-| **M1: Non-Repudiable Foundation & State Machine** *(Completed)* | 1. Mandatory `COSE_Sign1` (`ML-DSA-65`) signatures on `ThresholdSigShareBundle` and `SlotMaskOpening` responses.<br>2. Slot-0 `HighBits` agreement detector in [signer.rs](../crates/qtn-core/src/signer.rs) distinguishing honest rejection from compensated tampering.<br>3. Clean `NoncePreprocessor` and `RejectionEvaluator` trait boundaries decoupling `stash.rs` / `signer.rs` from gateway ownership.<br>4. `RegisterL2Signer`, `CommitteeEpochState`, and slashing hooks in [committee.rs](../crates/qtn-core/src/committee.rs) & [chain_kernel.rs](../crates/qtn-core/src/chain_kernel.rs) (`STORAGE_SCHEMA_VERSION = 8`). | Full workspace release tests pass with zero warnings; unit tests verify 0% false positives on Slot-0 `HighBits` checks and full state-machine timeout/slashing replay. |
-| **M2: Accountable Resharing (`crates/qtn-zk`)** *(Completed)* | 1. New `crates/qtn-zk` crate on Plonky3 `0.8.0` (Goldilocks + official Poseidon2 + full ZK `HidingFriPcs`).<br>2. `ReshareDealAir`, `ReshareAccAir`, `SignDisputeAir`, and FIPS 203 `ML-KEM-768` (`Encaps_internal` + `ChaCha20-Poly1305`) on-chain dispute replay.<br>3. Dual-modulus resharing wired into `CommitteeEpochState` via `Plonky3ReshareProofVerifier` for both `ML-DSA-65` ($q$) and `PQ-vetKD` ($Q_C$, with `VetKdSelfTestAttestation`). | Adversarial integration suite injects every attack class (forged $g_i(0)$, oversized degree, bad ciphertext, silent timeout, false complaint, forged $C_j^{(e+1)}$, and compensated signing tamper); every attack triggers deterministic rejection or `slash_validator` and converges to a verified new epoch in $\le f+1$ rounds (138 release tests + 16-stage E2E passing with 0 warnings). |
-| **M3: Commonware Multi-Host Stack & Deterministic Sim** *(Completed)* | 1. New `crates/qtn-node` wiring `commonware-consensus::simplex` with custom attributable FIPS 204 `ML-DSA-65` `Scheme`, `commonware-p2p` multiplexed PQ-hybrid transport (`X25519 + ML-KEM-768 + ML-DSA-65`), and `commonware-storage` `QMDB` + dual `MMR` (Block Archive + Dense CT).<br>2. Split standalone `qtn-validator`, `qtn-signer` (isolated `0o600` encrypted `signer_vault.enc` + WAL + independent local TBS reconstruction / zero blind signing), and stateless untrusted `qtn-gateway` binaries.<br>3. Online P2P/on-chain `SignDisputeAir`, `PairwiseMaskForgery`, and `L1ConsensusEquivocation` slashing pipeline (`STORAGE_SCHEMA_VERSION = 9`).<br>4. `commonware-runtime::deterministic` **64 L1 + 13 L2** Byzantine chaos simulation suite (`chaos_sim.rs`). | Deterministic 64 L1 (`43-of-64`) + 13 L2 (`9-of-13`) chaos suite survives 1/3 crash faults (`20` crashed + `1` live Simplex equivocator), partitions/healing, malicious dealings, compensated signing sabotage, and QMDB/MMR cold restarts with zero forks, 100% accurate slashing, and byte-identical single-seed `Auditor` determinism. |
-| **M4: Profile P2 Zero-Hardware-Trust MPC & Testnet Readiness** *(Completed)* | 1. New `crates/qtn-mpc` implementing `arXiv:2601.20917` Profile P2 with constant-time 8-lane SWAR `GF(2^8)` Shamir + Reed-Solomon syndrome checks, dealerless `mod 9` DKG (`run_profile_p2_dkg`), dealerless `f + 1` `mod 2γ₁` & oblivious `edaBit` `HighBits(Ay)` (`ProfileP2NoncePreprocessor`), and private MPC rejection evaluation (`ProfileP2RejectionEvaluator` & `mpc_sign_bundle_private`), wired into `qtn-node::mpc_offline` (`CH_MPC_OFFLINE`) and `qtn-signer --mpc-self-test`.<br>2. Tight Plonky3 `VetKdCiphertextAir` (`||(r, e₁)||∞ <= 3`) live in [pq_vetkd.rs](../crates/qtn-core/src/pq_vetkd.rs) (`STORAGE_SCHEMA_VERSION = 10`), plus `FinalityAggregateAir` (`43-of-64` WOTS-C light-client checkpoint STARK in `88.6 KB` / `3 ms` verify).<br>3. Reproducible Core-SVP + STARK soundness audit script (`scripts/verify_lattice_security.py`, including `--emit-sage` for upstream `malb/lattice-estimator`).<br>4. **Ready to launch first public multi-host incentivized testnet** (independent third-party cryptographic audit & Track A HSM/CCADB certification gate mainnet). | Verified in `--release` (`159` workspace tests, 5 release binaries, 16-stage live E2E, `qtn-signer --mpc-self-test`, and `verify_lattice_security.py` all passing with 0 warnings): no single node or gateway sees plaintext $s_1$, nonce $y$, or rejected `z_sum` (`opened_z_slots == 1`); zero-mask and cosine-eigenvector `PQ-vetKD` attacks rejected. |
+| M1 | Signed responses, dispute state machine, nonce and rejection interfaces | Rejection and timeout never establish culpability. |
+| M2 | `ReshareDealAir`, `ReshareAccAir`, `SignDisputeAir` and ML-KEM delivery replay | Tests cover both moduli, altered witnesses and delayed messages. |
+| M3 | Commonware Simplex, hybrid transport, verifiable storage, isolated processes | Deterministic fault simulations and local process tests cover different scenarios. |
+| M4 | Profile P2 reference DKG, preprocessing and private rejection, ciphertext proofs and checkpoints | `qtn-signer --mpc-self-test` runs a 3-of-5 example within one process. See the separate protocol 21 release gates. |
 
 ---
 

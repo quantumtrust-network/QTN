@@ -30,6 +30,26 @@ use std::time::Duration;
 
 /// Maximum HTTP request body accepted by `qtn-validator` RPC (`512 KiB`).
 pub const MAX_RPC_BODY_BYTES: usize = 512 * 1024;
+pub const MAX_TX_HTTP_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_TX_CBOR_BYTES: usize = 1024 * 1024;
+
+fn body_limit(method: &str, path: &str, default: usize) -> usize {
+    if method == "POST"
+        && matches!(
+            path,
+            "/rpc/tx"
+                | "/chain/tx"
+                | "/rpc/threshold"
+                | "/chain/threshold"
+                | "/rpc/threshold/order"
+                | "/chain/threshold/order"
+        )
+    {
+        MAX_TX_HTTP_BYTES
+    } else {
+        default
+    }
+}
 /// Maximum HTTP header block size (`16 KiB`).
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 
@@ -55,6 +75,9 @@ pub(crate) fn read_http_request(
     loop {
         if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
             header_end = pos + 4;
+            if header_end > MAX_HTTP_HEADER_BYTES {
+                return Err("HTTP header too large".into());
+            }
             break;
         }
         if buf.len() >= MAX_HTTP_HEADER_BYTES {
@@ -67,8 +90,8 @@ pub(crate) fn read_http_request(
         buf.extend_from_slice(&chunk[..n]);
     }
 
-    let header_str = std::str::from_utf8(&buf[..header_end])
-        .map_err(|_| "HTTP headers are not valid UTF-8")?;
+    let header_str =
+        std::str::from_utf8(&buf[..header_end]).map_err(|_| "HTTP headers are not valid UTF-8")?;
     let mut lines = header_str.split("\r\n");
     let request_line = lines.next().ok_or("missing HTTP request line")?;
     let mut parts = request_line.split_whitespace();
@@ -78,6 +101,8 @@ pub(crate) fn read_http_request(
     let path = path_part.to_string();
     let query = query_part.to_string();
 
+    let max_body_bytes = body_limit(&method, &path, max_body_bytes);
+    let mut saw_length = false;
     let mut content_length: usize = 0;
     let mut content_type = String::new();
     for line in lines {
@@ -87,7 +112,14 @@ pub(crate) fn read_http_request(
         if let Some((k, v)) = line.split_once(':') {
             let k_lower = k.trim().to_ascii_lowercase();
             let v_trim = v.trim();
+            if k_lower == "transfer-encoding" {
+                return Err("Transfer-Encoding unsupported".into());
+            }
             if k_lower == "content-length" {
+                if saw_length {
+                    return Err("duplicate Content-Length".into());
+                }
+                saw_length = true;
                 content_length = v_trim
                     .parse::<usize>()
                     .map_err(|_| "invalid Content-Length")?;
@@ -125,6 +157,25 @@ pub(crate) fn read_http_request(
     })
 }
 
+/// Consume a complete, bounded request before a signer status reply. Reject
+/// all POSTs including attempts to submit unauthenticated signing requests.
+pub fn read_signer_status_request(stream: &mut TcpStream) -> bool {
+    match read_http_request(stream, 0) {
+        Ok(r) if r.method == "GET" && matches!(r.path.as_str(), "/" | "/health" | "/status") => {
+            true
+        }
+        _ => {
+            write_json(
+                stream,
+                400,
+                "Bad Request",
+                json!({"error":"status endpoint only"}),
+            );
+            false
+        }
+    }
+}
+
 /// Writes an HTTP/1.1 response with `Connection: close`.
 pub(crate) fn write_http_response(
     stream: &mut TcpStream,
@@ -147,7 +198,12 @@ pub(crate) fn write_http_response(
     let _ = stream.flush();
 }
 
-pub(crate) fn write_json(stream: &mut TcpStream, status: u16, reason: &str, val: serde_json::Value) {
+pub(crate) fn write_json(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    val: serde_json::Value,
+) {
     let body = serde_json::to_vec(&val).unwrap_or_else(|_| b"{}".to_vec());
     write_http_response(stream, status, reason, "application/json", &body);
 }
@@ -396,6 +452,8 @@ fn handle_validator_rpc_connection(
                 json!({
                     "version": env!("CARGO_PKG_VERSION"),
                     "role": "qtn-validator",
+                    "protocol_version": 21,
+                    "storage_schema_version": qtn_core::storage::STORAGE_SCHEMA_VERSION,
                     "chain_id": summary.chain_id,
                     "height": summary.height,
                     "finalized_count": summary.finalized_count,
@@ -456,9 +514,9 @@ fn handle_validator_rpc_connection(
                 }
             };
             let state_key = acct_state_key(&acct_id);
-            let Some(anchored) = query_archive_blocking(archive, |tx| {
-                ArchiveRequest::ProveState(state_key, tx)
-            }) else {
+            let Some(anchored) =
+                query_archive_blocking(archive, |tx| ArchiveRequest::ProveState(state_key, tx))
+            else {
                 write_json(
                     stream,
                     503,
@@ -545,9 +603,9 @@ fn handle_validator_rpc_connection(
                 }
             };
             let state_key = cert_state_key(&smt_key);
-            let Some(anchored) = query_archive_blocking(archive, |tx| {
-                ArchiveRequest::ProveState(state_key, tx)
-            }) else {
+            let Some(anchored) =
+                query_archive_blocking(archive, |tx| ArchiveRequest::ProveState(state_key, tx))
+            else {
                 write_json(
                     stream,
                     503,
@@ -566,6 +624,7 @@ fn handle_validator_rpc_connection(
             };
             if let Some(cs) = decoded_cert {
                 let (status, reason_code) = match cs.record.status {
+                    CertLifecycleStatus::PendingIssuance { .. } => ("pending", None),
                     CertLifecycleStatus::Active => ("active", None),
                     CertLifecycleStatus::Revoked { reason_code } => ("revoked", Some(reason_code)),
                 };
@@ -583,6 +642,75 @@ fn handle_validator_rpc_connection(
             }
             write_json(stream, 200, "OK", body);
         }
+        ("GET", p) if p.starts_with("/rpc/threshold/finality/") => {
+            let Ok(height) = p["/rpc/threshold/finality/".len()..].parse::<u64>() else {
+                write_json(
+                    stream,
+                    400,
+                    "Bad Request",
+                    json!({"error":"invalid height"}),
+                );
+                return;
+            };
+            let entry = state.lock().unwrap().finalized_entry_at(height);
+            let Some(entry) = entry else {
+                write_json(
+                    stream,
+                    404,
+                    "Not Found",
+                    json!({"error":"outside the retained finality window"}),
+                );
+                return;
+            };
+            match crate::finality_wire::FinalityPacket::encode(&entry) {
+                Ok(bytes) => write_http_response(stream, 200, "OK", "application/cbor", &bytes),
+                Err(e) => write_json(stream, 503, "Unavailable", json!({"error":e})),
+            }
+        }
+        ("GET", p) if p.starts_with("/rpc/threshold/") => {
+            let Ok(id) = p["/rpc/threshold/".len()..].parse::<u64>() else {
+                write_json(
+                    stream,
+                    400,
+                    "Bad Request",
+                    json!({"error":"invalid call id"}),
+                );
+                return;
+            };
+            let mut reply = None;
+            for (kind, key) in [
+                ("receipt", qtn_core::state_delta::receipt_state_key(id)),
+                ("pending", qtn_core::state_delta::syscall_state_key(id)),
+            ] {
+                let Some(anchored) =
+                    query_archive_blocking(archive, |tx| ArchiveRequest::ProveState(key, tx))
+                else {
+                    write_json(
+                        stream,
+                        503,
+                        "Unavailable",
+                        json!({"error":"state proof unavailable"}),
+                    );
+                    return;
+                };
+                if matches!(anchored.proof, QtnVerifiableStateProof::Inclusion { .. }) {
+                    let mut body = serialize_anchored_state_proof_json(&anchored);
+                    body["call_id"] = json!(id);
+                    body["type"] = json!(kind);
+                    reply = Some(body);
+                    break;
+                }
+            }
+            match reply {
+                Some(body) => write_json(stream, 200, "OK", body),
+                None => write_json(
+                    stream,
+                    404,
+                    "Not Found",
+                    json!({"error":"call not in current state"}),
+                ),
+            }
+        }
         ("GET", p) if p.starts_with("/rpc/state/proof/") => {
             let key_hex = &p["/rpc/state/proof/".len()..];
             let state_key = match parse_hex_32(key_hex, "state_key") {
@@ -592,9 +720,9 @@ fn handle_validator_rpc_connection(
                     return;
                 }
             };
-            let Some(anchored) = query_archive_blocking(archive, |tx| {
-                ArchiveRequest::ProveState(state_key, tx)
-            }) else {
+            let Some(anchored) =
+                query_archive_blocking(archive, |tx| ArchiveRequest::ProveState(state_key, tx))
+            else {
                 write_json(
                     stream,
                     503,
@@ -617,9 +745,9 @@ fn handle_validator_rpc_connection(
                 );
                 return;
             };
-            let Some(anchored) = query_archive_blocking(archive, |tx| {
-                ArchiveRequest::ProveBlockMmb(leaf_idx, tx)
-            }) else {
+            let Some(anchored) =
+                query_archive_blocking(archive, |tx| ArchiveRequest::ProveBlockMmb(leaf_idx, tx))
+            else {
                 write_json(
                     stream,
                     404,
@@ -695,9 +823,8 @@ fn handle_validator_rpc_connection(
             };
             // Recent blocks come from memory, older finalized ones from BlockArchive.
             let in_memory = state.lock().unwrap().finalized_info_at(height);
-            let info = in_memory.or_else(|| {
-                query_archive_blocking(archive, |tx| ArchiveRequest::Info(height, tx))
-            });
+            let info = in_memory
+                .or_else(|| query_archive_blocking(archive, |tx| ArchiveRequest::Info(height, tx)));
             if let Some(info) = info {
                 write_json(stream, 200, "OK", finalized_block_json(&info));
             } else {
@@ -707,6 +834,57 @@ fn handle_validator_rpc_connection(
                     "Not Found",
                     json!({ "error": format!("finalized block #{height} not found") }),
                 );
+            }
+        }
+        ("POST", "/rpc/threshold/order") => {
+            let res = qtn_zk::threshold::decode::<qtn_core::threshold::GatewayOrder>(
+                &req.body,
+                MAX_TX_CBOR_BYTES,
+            )
+            .and_then(|order| state.lock().unwrap().submit_gateway_order(order));
+            match res {
+                Ok(added) => write_json(
+                    stream,
+                    202,
+                    "Accepted",
+                    json!({"accepted":true,"deduplicated":!added}),
+                ),
+                Err(e) => write_json(stream, 400, "Bad Request", json!({"error":e})),
+            }
+        }
+        ("POST", "/rpc/threshold") => {
+            let res = qtn_zk::threshold::decode::<qtn_core::threshold::Command>(
+                &req.body,
+                MAX_TX_CBOR_BYTES,
+            )
+            .and_then(|cmd| state.lock().unwrap().submit_threshold(cmd));
+            match res {
+                Ok(added) => write_json(
+                    stream,
+                    202,
+                    "Accepted",
+                    json!({"accepted":true,"deduplicated":!added}),
+                ),
+                Err(e) => write_json(stream, 400, "Bad Request", json!({"error":e})),
+            }
+        }
+        ("POST", "/rpc/threshold/head") => {
+            if req.body.len() != 64 {
+                write_json(
+                    stream,
+                    400,
+                    "Bad Request",
+                    json!({"error":"expected 64 bytes"}),
+                );
+                return;
+            }
+            let report = state.lock().unwrap().head_report(
+                req.body[..32].try_into().unwrap(),
+                req.body[32..].try_into().unwrap(),
+            );
+            match report.and_then(|v| cbor2::to_canonical_vec(&v).map_err(|e| e.to_string())) {
+                Ok(bytes) => write_http_response(stream, 200, "OK", "application/cbor", &bytes),
+                Err(e) => write_json(stream, 503, "Unavailable", json!({"error":e})),
             }
         }
         ("POST", "/rpc/tx") => {
@@ -745,6 +923,15 @@ fn handle_validator_rpc_connection(
                 }
             };
 
+            if raw_cbor.len() > MAX_TX_CBOR_BYTES {
+                write_json(
+                    stream,
+                    413,
+                    "Payload Too Large",
+                    json!({"error":"transaction exceeds 1 MiB"}),
+                );
+                return;
+            }
             let tx: SignedPasskeyTx = match cbor2::from_slice(&raw_cbor) {
                 Ok(t) => t,
                 Err(e) => {
@@ -844,8 +1031,7 @@ mod tests {
     fn validator_rpc_serves_verifiable_state_and_mmb_proofs() {
         let sk = MlDsa65PrivateKey::from_seed_bytes([0x55; 32]);
         let pk = sk.public_key();
-        let participants: Set<MlDsa65PublicKey> =
-            [pk.clone()].into_iter().try_collect().unwrap();
+        let participants: Set<MlDsa65PublicKey> = [pk.clone()].into_iter().try_collect().unwrap();
         let val_acct = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, pk.as_array(), 0);
 
         let mut template = QtnGenesisTemplate::deterministic(

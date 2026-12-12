@@ -62,9 +62,8 @@ use crate::committee::{
     ReshareProofVerifier, ReshareSession, SigningDisputeSession, ThresholdKeySlot,
     HIGH_BITS_ADJACENT_MIN_COEFFS, RESHARE_ACCUMULATE_WINDOW_BLOCKS,
     RESHARE_COMPLAINT_RESPONSE_BLOCKS, RESHARE_COMPLAINT_WINDOW_BLOCKS,
-    RESHARE_DEALING_WINDOW_BLOCKS, RESHARE_SELFTEST_WINDOW_BLOCKS,
-    SIGNING_DISPUTE_WINDOW_BLOCKS, SLASH_BPS_COMPLAINT_FAULT, SLASH_BPS_RESHARE_TIMEOUT,
-    SLASH_BPS_SIGNING_FRAUD,
+    RESHARE_DEALING_WINDOW_BLOCKS, RESHARE_SELFTEST_WINDOW_BLOCKS, SIGNING_DISPUTE_WINDOW_BLOCKS,
+    SLASH_BPS_COMPLAINT_FAULT, SLASH_BPS_SIGNING_FRAUD,
 };
 use crate::dkg::PqKeyTranscript;
 use crate::fast_plane::{
@@ -92,7 +91,7 @@ use crate::csr::verify_and_extract_x509_cert_serial_and_pk;
 use crate::mtc_cqrp::{CHROME_CQRP_SHORTLIVED_BLOCKS, DEFAULT_LEAF_VALIDITY_BLOCKS};
 use crate::p2p_node::{
     choose_live_signers, is_safe_dns_name, slot_nonce_manifest_digest, slot_w1_digest,
-    NetworkedP2pCluster, ReplicaRoundError, WirePairwiseMaskOpening, WirePoly, WireSigShareBundle,
+    NetworkedP2pCluster, ReplicaFailure, WirePairwiseMaskOpening, WirePoly, WireSigShareBundle,
     VETKD_BASE_SESSION_LIMIT,
 };
 use crate::pki_chain::{
@@ -119,13 +118,12 @@ use crate::stash::{
     PreSignatureBundlePublic,
 };
 use crate::time_util::{
-    format_x509_time_from_unix, leaf_validity_window_at, parse_x509_time,
-    DEFAULT_LEAF_VALIDITY_DAYS, SHORTLIVED_LEAF_VALIDITY_DAYS,
+    format_x509_time_from_unix, parse_x509_time, DEFAULT_LEAF_VALIDITY_DAYS,
+    SHORTLIVED_LEAF_VALIDITY_DAYS,
 };
 use crate::x509::{
-    assemble_x509_certificate_der, build_tbs_certificate_der, encode_spki_ml_dsa_65,
-    derive_serial_16, validate_subscriber_revocation_reason, CertProfile,
-    DistinguishedName, TbsCertParams, REVOCATION_REASON_SUPERSEDED,
+    assemble_x509_certificate_der, derive_serial_16, encode_spki_ml_dsa_65,
+    validate_subscriber_revocation_reason, DistinguishedName, REVOCATION_REASON_SUPERSEDED,
 };
 use cbor2::Cbor;
 use cose2::{iana as cose_iana, Error as CoseError, Key as CoseKey, Label as CoseLabel, Sign1Message};
@@ -1049,6 +1047,8 @@ pub enum SystemPrimitivePayload {
     /// Proposes a committee rotation (`t-of-n -> t'-of-n'`) for `key_slot` (`Root`, `Ica`, `VetKd`),
     /// entering Phase 1 (`Dealing`). Caller must be an active member of the current committee.
     ProposeCommitteeRotation {
+        #[cbor(key = 69)]
+        consent: Option<crate::threshold::RotationConsent>,
         #[cbor(key = 39)]
         key_slot: ThresholdKeySlot,
         #[cbor(key = 40)]
@@ -1177,8 +1177,20 @@ pub enum SystemPrimitivePayload {
         #[cbor(key = 64)]
         sign_dispute_proof: ByteBuf,
     },
-    /// Permissionless finalizer for a [`SigningDisputeSession`] once `deadline_height` is reached
-    /// (or every participant is exonerated): slashes 50% of every non-exonerated signer's bond.
+    ReportThresholdFraud {
+        #[cbor(key = 68)]
+        header_evidence: ByteBuf,
+    },
+    /// Detached payer consent, only valid inside a gateway order.
+    AuthorizeThresholdFee {
+        #[cbor(key = 65)]
+        order_digest: ByteArray<32>,
+        #[cbor(key = 66)]
+        max_gas: u64,
+        #[cbor(key = 67)]
+        valid_until: u64,
+    },
+    /// Close expired disputes without penalizing silence.
     FinalizeSigningDispute {
         #[cbor(key = 39)]
         key_slot: ThresholdKeySlot,
@@ -1252,6 +1264,20 @@ impl SignedPasskeyTx {
         sha3::Digest::update(&mut h, self.nonce.to_be_bytes());
 
         match &self.payload {
+            SystemPrimitivePayload::ReportThresholdFraud { header_evidence } => {
+                sha3::Digest::update(&mut h, [0x22]);
+                hash_bytes(&mut h, header_evidence);
+            }
+            SystemPrimitivePayload::AuthorizeThresholdFee {
+                order_digest,
+                max_gas,
+                valid_until,
+            } => {
+                sha3::Digest::update(&mut h, [0x21]);
+                sha3::Digest::update(&mut h, **order_digest);
+                sha3::Digest::update(&mut h, max_gas.to_be_bytes());
+                sha3::Digest::update(&mut h, valid_until.to_be_bytes());
+            }
             SystemPrimitivePayload::RotateOrAddPasskey {
                 new_cred,
                 enable_pq_lock,
@@ -1428,11 +1454,19 @@ impl SignedPasskeyTx {
                 hash_str(&mut h, endpoint_hint);
             }
             SystemPrimitivePayload::ProposeCommitteeRotation {
+                consent,
                 key_slot,
                 target_members,
                 new_threshold,
             } => {
                 sha3::Digest::update(&mut h, [0x16]);
+                if let Some(v) = consent {
+                    sha3::Digest::update(
+                        &mut h,
+                        qtn_zk::threshold::hash("RotationConsent", v)
+                            .expect("serializable consent"),
+                    );
+                }
                 sha3::Digest::update(&mut h, [key_slot.tag_byte()]);
                 sha3::Digest::update(&mut h, (*new_threshold as u64).to_be_bytes());
                 sha3::Digest::update(&mut h, (target_members.len() as u32).to_be_bytes());
@@ -1948,6 +1982,8 @@ pub enum QueuedThresholdSyscall {
         #[cbor(key = 11)]
         #[serde(default)]
         paid_gas: u64,
+        #[cbor(key = 12)]
+        execution: Option<crate::threshold::PendingSyscallEntry>,
     },
     ThresholdX509Sign {
         #[cbor(key = 1)]
@@ -1966,6 +2002,8 @@ pub enum QueuedThresholdSyscall {
         #[cbor(key = 11)]
         #[serde(default)]
         paid_gas: u64,
+        #[cbor(key = 12)]
+        execution: Option<crate::threshold::PendingSyscallEntry>,
     },
 }
 
@@ -1982,6 +2020,7 @@ impl QueuedThresholdSyscall {
                 ciphertext,
                 tpk,
                 paid_gas,
+                ..
             } => {
                 sha3::Digest::update(&mut h, [0xA1]);
                 sha3::Digest::update(&mut h, call_id.to_be_bytes());
@@ -2000,6 +2039,7 @@ impl QueuedThresholdSyscall {
                 serial_be,
                 tbs_der,
                 paid_gas,
+                ..
             } => {
                 sha3::Digest::update(&mut h, [0xA2]);
                 sha3::Digest::update(&mut h, call_id.to_be_bytes());
@@ -2013,6 +2053,12 @@ impl QueuedThresholdSyscall {
                 hash_bytes(&mut h, tbs_der);
                 sha3::Digest::update(&mut h, paid_gas.to_be_bytes());
             }
+        }
+        if let Some(e) = self.execution() {
+            sha3::Digest::update(
+                &mut h,
+                qtn_zk::threshold::hash("Pending", e).expect("fixed pending schema"),
+            );
         }
         sha3::Digest::finalize(h).into()
     }
@@ -2050,6 +2096,28 @@ impl QueuedThresholdSyscall {
 
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub enum ThresholdSyscallReceipt {
+    Expired {
+        #[cbor(key = 1)]
+        call_id: u64,
+        #[cbor(key = 2)]
+        completed_height: u64,
+        #[cbor(key = 9)]
+        caller_account: AccountId,
+        #[cbor(key = 11)]
+        refunded_gas: u64,
+        #[cbor(key = 14)]
+        debited_account: AccountId,
+    },
+    CrlPublished {
+        #[cbor(key = 1)]
+        call_id: u64,
+        #[cbor(key = 2)]
+        completed_height: u64,
+        #[cbor(key = 12)]
+        crl: crate::orders::CrlOrder,
+        #[cbor(key = 13)]
+        signature: ByteBuf,
+    },
     VetKdDerived {
         #[cbor(key = 1)]
         call_id: u64,
@@ -2108,7 +2176,9 @@ fn truncate_error(e: &str) -> String {
 impl ThresholdSyscallReceipt {
     pub fn call_id(&self) -> u64 {
         match self {
-            Self::VetKdDerived { call_id, .. }
+            Self::Expired { call_id, .. }
+            | Self::CrlPublished { call_id, .. }
+            | Self::VetKdDerived { call_id, .. }
             | Self::X509CertificateIssued { call_id, .. }
             | Self::SyscallFailed { call_id, .. } => *call_id,
         }
@@ -2116,7 +2186,13 @@ impl ThresholdSyscallReceipt {
 
     pub fn completed_height(&self) -> u64 {
         match self {
-            Self::VetKdDerived {
+            Self::Expired {
+                completed_height, ..
+            }
+            | Self::CrlPublished {
+                completed_height, ..
+            }
+            | Self::VetKdDerived {
                 completed_height, ..
             }
             | Self::X509CertificateIssued {
@@ -2131,6 +2207,12 @@ impl ThresholdSyscallReceipt {
     pub(crate) fn digest(&self) -> Hash256 {
         let mut h = <Sha3_256 as sha3::Digest>::new();
         match self {
+            Self::Expired { .. } => {
+                return qtn_zk::threshold::hash("OrderExpired", self).expect("fixed receipt")
+            }
+            Self::CrlPublished { .. } => {
+                return qtn_zk::threshold::hash("CrlPublished", self).expect("fixed receipt")
+            }
             Self::VetKdDerived {
                 call_id,
                 completed_height,
@@ -2230,7 +2312,7 @@ pub struct GatewayFeeReceipt {
     pub block_height: u64,
 }
 
-/// Canonical CBOR-serializable snapshot of `QuantumTrustChain` ledger state (`schema_version = 10`).
+/// Canonical CBOR-serializable snapshot of `QuantumTrustChain` ledger state (`schema_version = 12`).
 #[derive(Clone, Debug, Cbor)]
 pub struct ChainLedgerSnapshot {
     #[cbor(key = 1)]
@@ -2253,6 +2335,10 @@ pub struct ChainLedgerSnapshot {
     pub cert_owners: Vec<(ByteBuf, AccountId)>,
     #[cbor(key = 9)]
     pub smt_snapshot: SmtTreeSnapshot,
+    #[cbor(key = 32)]
+    pub threshold_accounting: crate::threshold::Accounting,
+    #[cbor(key = 33)]
+    pub threshold_history: crate::threshold_history::History,
     #[cbor(key = 10)]
     pub next_call_id: u64,
     #[cbor(key = 11)]
@@ -2680,6 +2766,8 @@ pub struct QuantumTrustChain {
     pub last_block_header_hash: Hash256,
     /// Total pre-signature bundles generated by this process (observability only).
     pub presig_bundles_generated: u64,
+    pub threshold_accounting: crate::threshold::Accounting,
+    pub threshold_history: crate::threshold_history::History,
     next_call_id: u64,
     rng: ChaCha20Rng,
 }
@@ -2738,6 +2826,9 @@ impl QuantumTrustChain {
             .map(|b| b.bundle_id)
             .max()
             .unwrap_or(0);
+        let threshold_accounting = crate::threshold::Accounting::genesis(
+            vetkd_mpk.master_key_id().expect("canonical genesis MPK"),
+        );
         let dacme_attestor_pks = p2p_cluster.node_auth_pks.clone();
         Self {
             chain_id: DEFAULT_CHAIN_ID.to_string(),
@@ -2788,6 +2879,8 @@ impl QuantumTrustChain {
             block_summaries: Vec::new(),
             last_block_header_hash: [0u8; 32],
             presig_bundles_generated: 0,
+            threshold_accounting,
+            threshold_history: BTreeMap::new(),
             next_call_id: 1,
             rng: os_seeded_rng(),
         }
@@ -3666,6 +3759,7 @@ impl QuantumTrustChain {
             validator_reward_carry_uqtn: self.staking_rewards.validator_carry_uqtn,
             signer_reward_carry_uqtn: self.staking_rewards.signer_carry_uqtn,
             next_call_id: self.next_call_id,
+            threshold_accounting: self.threshold_accounting.clone(),
             next_bundle_id: self.next_bundle_id,
             clock_genesis_unix_ms: self.clock.genesis_unix_ms(),
         }
@@ -3723,6 +3817,11 @@ impl QuantumTrustChain {
                 .map(|(k, v)| (*k, Some(v.clone())))
                 .collect(),
             committee_epochs: self.committee_epochs.clone(),
+            threshold_history: self
+                .threshold_history
+                .iter()
+                .map(|(k, v)| (*k, Some(v.clone())))
+                .collect(),
             new_fraud_slashes: self.processed_fraud_proofs.clone(),
             staking_rewards: self
                 .staking_rewards
@@ -4148,34 +4247,32 @@ impl QuantumTrustChain {
                 .request_threshold_shares(&pub_b, &signer_set, msg)
             {
                 Ok(shares) => shares,
-                // The bundle is spent at every replica that answered (WAL tombstone): retry with a
-                // fresh one. The unreachable replicas are suspected and excluded for this call.
-                Err(ReplicaRoundError::Unreachable(ids)) => {
-                    call_suspects.extend(&ids);
-                    last_unreachable = ids;
-                    continue;
-                }
-                Err(ReplicaRoundError::MissingBundle(ids)) => {
-                    if pub_b.bundle_id >= call_start_next_bundle_id {
-                        // Replica ACKed provisioning in this call yet claimed the bundle is missing.
-                        call_suspects.extend(&ids);
-                    } else {
-                        // Prune restarted replicas from already-queued bundles so fresh bundles can
-                        // still re-include them while old bundles route around them.
-                        for queued in &self.public_bundle_queue {
-                            let entry = self
-                                .presig_holders
-                                .entry(queued.bundle_id)
-                                .or_insert_with(|| members.clone());
-                            for id in &ids {
-                                entry.remove(id);
-                            }
-                        }
+                Err(failure) => {
+                    if let Some(e) = failure.local {
+                        return Err(e);
                     }
-                    last_missing = ids;
+                    last_missing.clear();
+                    last_unreachable.clear();
+                    for (id, fault) in failure.endpoints {
+                        if fault == ReplicaFailure::MissingBundle {
+                            last_missing.push(id);
+                            if pub_b.bundle_id < call_start_next_bundle_id {
+                                for queued in &self.public_bundle_queue {
+                                    self.presig_holders
+                                        .entry(queued.bundle_id)
+                                        .or_insert_with(|| members.clone())
+                                        .remove(&id);
+                                }
+                                continue;
+                            }
+                        } else {
+                            last_unreachable.push(id);
+                        }
+                        call_suspects.insert(id);
+                    }
+                    // Discard all partial responses, never issue this bundle to replacements.
                     continue;
                 }
-                Err(ReplicaRoundError::Rejected(e)) => return Err(e),
             };
             let evaluator = IdealFunctionalityRejectionEvaluator;
             match evaluator.evaluate_bundle(
@@ -4534,6 +4631,7 @@ impl QuantumTrustChain {
                 .collect(),
             smt_snapshot: self.smt_ct.to_snapshot(),
             next_call_id: self.next_call_id,
+            threshold_accounting: self.threshold_accounting.clone(),
             next_bundle_id: self.next_bundle_id,
             last_block_header_hash: ByteArray::new(self.last_block_header_hash),
             block_summaries: self.block_summaries.clone(),
@@ -4573,6 +4671,7 @@ impl QuantumTrustChain {
                 .iter()
                 .map(|(a, r)| (*a, r.clone()))
                 .collect(),
+            threshold_history: self.threshold_history.clone(),
             committee_epochs: self
                 .committee_epochs
                 .iter()
@@ -4592,6 +4691,44 @@ impl QuantumTrustChain {
         snap: ChainLedgerSnapshot,
         prebuilt_smt: Option<SparseMerklePkiTree>,
     ) -> Result<(), String> {
+        snap.threshold_accounting
+            .validate(self.vetkd_mpk.master_key_id()?)?;
+        for (id, record) in &snap.threshold_history {
+            record.validate()?;
+            if id != &record.id {
+                return Err("wrong archive identity".into());
+            }
+        }
+        let mut pending_ids = BTreeSet::new();
+        for call in &snap.pending_syscalls {
+            if !pending_ids.insert(call.call_id())
+                || snap
+                    .completed_receipts
+                    .iter()
+                    .any(|(id, _)| *id == call.call_id())
+            {
+                return Err("duplicate or completed pending order".into());
+            }
+            if let Some(e) = call.execution() {
+                call.validate_pending(
+                    &snap.chain_id,
+                    &snap.threshold_accounting,
+                    &self.ica_transcript.pk_bytes,
+                )?;
+                if call.call_id() >= snap.next_call_id || e.context.expires_at_height <= snap.height
+                {
+                    return Err("invalid pending order height or id".into());
+                }
+            }
+        }
+        if snap.threshold_accounting.signed_genesis
+            && snap
+                .pending_syscalls
+                .iter()
+                .any(|c| c.execution().is_none())
+        {
+            return Err("missing authorization in signed-genesis snapshot".into());
+        }
         if snap.gas_rate.target_gas_per_window == 0 {
             return Err("corrupt snapshot: gas_rate.target_gas_per_window must be > 0".into());
         }
@@ -4750,6 +4887,8 @@ impl QuantumTrustChain {
         self.staking_rewards = snap.staking_rewards;
         self.pending_system_ops = snap.pending_system_ops;
         self.smt_ct = smt;
+        self.threshold_history = snap.threshold_history;
+        self.threshold_accounting = snap.threshold_accounting;
         self.next_call_id = snap.next_call_id;
         self.next_bundle_id = self.next_bundle_id.max(snap.next_bundle_id);
         self.last_block_header_hash = snap.last_block_header_hash.into_array();
@@ -4981,6 +5120,7 @@ impl QuantumTrustChain {
         let mut identity_registry: Vec<(String, IdentityRegistration)> = Vec::new();
         let mut used_dacme: Vec<(ByteArray<32>, u64)> = Vec::new();
         let mut l2_signers: Vec<(AccountId, L2SignerRegistration)> = Vec::new();
+        let mut threshold_history = BTreeMap::new();
         let mut committee_epochs: Vec<(ThresholdKeySlot, CommitteeEpochState)> = Vec::new();
         let mut processed_fraud_proofs: Vec<(ThresholdKeySlot, u64, u32, AccountId)> = Vec::new();
         let mut reward_pending: BTreeMap<AccountId, StakingRewardBalance> = BTreeMap::new();
@@ -5022,6 +5162,11 @@ impl QuantumTrustChain {
                     expires_at_height,
                 } => used_dacme.push((ByteArray::new(digest), expires_at_height)),
                 DecodedStateEntry::L2Signer(reg) => l2_signers.push((reg.account, reg)),
+                DecodedStateEntry::ThresholdHistory(r) => {
+                    if threshold_history.insert(r.id, r).is_some() {
+                        return Err("duplicate history".into());
+                    }
+                }
                 DecodedStateEntry::CommitteeEpoch(st) => committee_epochs.push((st.key_slot, st)),
                 DecodedStateEntry::FraudSlash {
                     slot,
@@ -5093,6 +5238,8 @@ impl QuantumTrustChain {
                 revocation_dates: Vec::new(),
             },
             next_call_id: g.next_call_id,
+            threshold_accounting: g.threshold_accounting,
+            threshold_history,
             next_bundle_id: g.next_bundle_id,
             last_block_header_hash: ByteArray::new(head_header_hash),
             block_summaries: Vec::new(),
@@ -5240,6 +5387,11 @@ impl QuantumTrustChain {
             dacme_attestations,
             l2_signers,
             committee_epochs,
+            threshold_history: dirty
+                .threshold_history
+                .into_iter()
+                .map(|k| (k, self.threshold_history.get(&k).cloned()))
+                .collect(),
             new_fraud_slashes: dirty.new_fraud_slashes,
             staking_rewards,
             pending_syscalls,
@@ -5278,15 +5430,20 @@ impl QuantumTrustChain {
         let pre_existing_sysops = self.pending_system_ops.len();
         let mut dirty = DirtyStateTracker::default();
         for op in system_ops {
-            self.apply_system_op_tracked(op, Some(&mut dirty))?;
+            if let Err(e) = self.apply_system_op_tracked(op, Some(&mut dirty)) {
+                self.pending_system_ops.truncate(pre_existing_sysops);
+                return Err(e);
+            }
         }
-        let seal_inputs = self.execute_tx_block_stage123(
-            proposer_account,
-            candidate_txs,
-            None,
-            Some((height, timestamp_unix_ms, block_entropy, view_round)),
-            Some(&mut dirty),
-        )?;
+        let seal_inputs = self
+            .execute_tx_block_stage123(
+                proposer_account,
+                candidate_txs,
+                None,
+                Some((height, timestamp_unix_ms, block_entropy, view_round)),
+                Some(&mut dirty),
+            )
+            .inspect_err(|_| self.pending_system_ops.truncate(pre_existing_sysops))?;
         let drained_ops = std::mem::take(&mut self.pending_system_ops);
         for idx in 0..pre_existing_sysops {
             dirty.pending_sysop_indices.insert(idx as u64);
@@ -5350,15 +5507,20 @@ impl QuantumTrustChain {
         }
         let mut dirty = DirtyStateTracker::default();
         for op in &blk.system_ops[done..] {
-            self.apply_system_op_tracked(op.clone(), Some(&mut dirty))?;
+            if let Err(e) = self.apply_system_op_tracked(op.clone(), Some(&mut dirty)) {
+                self.pending_system_ops.truncate(done);
+                return Err(e);
+            }
         }
-        let seal_inputs = self.execute_tx_block_stage123(
-            blk.pos_seal.proposer_account,
-            blk.txs.clone(),
-            Some(blk),
-            None,
-            Some(&mut dirty),
-        )?;
+        let seal_inputs = self
+            .execute_tx_block_stage123(
+                blk.pos_seal.proposer_account,
+                blk.txs.clone(),
+                Some(blk),
+                None,
+                Some(&mut dirty),
+            )
+            .inspect_err(|_| self.pending_system_ops.truncate(done))?;
         let drained_ops = std::mem::take(&mut self.pending_system_ops);
         for idx in 0..done {
             dirty.pending_sysop_indices.insert(idx as u64);
@@ -5504,9 +5666,25 @@ impl QuantumTrustChain {
             tx_dirty.dacme_attestations.insert(d);
         }
         let mut staged_l2_signers = self.l2_signers.clone();
+        use crate::threshold_history::{EvidenceRecord, Record};
+        let mut staged_history = self.threshold_history.clone();
+        staged_history.retain(|id, r| {
+            if new_height > r.until {
+                tx_dirty.threshold_history.insert(*id);
+                false
+            } else {
+                true
+            }
+        });
         let mut staged_committee_epochs = self.committee_epochs.clone();
         let mut staged_processed_fraud_proofs = self.processed_fraud_proofs.clone();
         let mut staged_next_call_id = self.next_call_id;
+        let simplex = dirty_out.is_some();
+        if self.threshold_accounting.signed_genesis && !simplex {
+            return Err("signed genesis requires Simplex".into());
+        }
+        let mut accounting = self.threshold_accounting.clone();
+        let mut specs = BTreeMap::new();
         let mut staged_rewards = self.staking_rewards.clone();
         // Block time: stamped into revocation dates (never taken from transaction payloads).
         let block_time_utc = format_x509_time_from_unix(timestamp_unix_ms / 1_000);
@@ -5537,11 +5715,35 @@ impl QuantumTrustChain {
         let mut block_slash_burned_uqtn = 0u64;
         let verifier = Plonky3ReshareProofVerifier;
 
-        for (tx_index, tx) in candidate_txs.into_iter().enumerate() {
+        let mut payers = BTreeMap::new();
+        let user_count = candidate_txs.len();
+        let mut inputs: Vec<_> = candidate_txs.into_iter().map(|tx| (tx, None)).collect();
+        for op in &self.pending_system_ops {
+            if let SystemOp::EnqueueGatewayOrder { order } = op {
+                if !simplex
+                    || !matches!(
+                        order.request.payload,
+                        SystemPrimitivePayload::CallAppVaultDerive { .. }
+                            | SystemPrimitivePayload::CallTimelockDerive { .. }
+                            | SystemPrimitivePayload::RequestThresholdX509Cert { .. }
+                    )
+                {
+                    return Err("invalid gateway order".into());
+                }
+                inputs.push((order.request.clone(), order.fee.clone()));
+            }
+        }
+        for (tx_index, (tx, fee)) in inputs.into_iter().enumerate() {
             Self::verify_passkey_auth_on(&self.chain_id, &staged_accounts, &tx)?;
-            applied_txs.push(tx.clone());
+            if tx_index < user_count {
+                applied_txs.push(tx.clone());
+            }
 
             let gas_cost = match &tx.payload {
+                SystemPrimitivePayload::ReportThresholdFraud { .. } => GAS_COST_LIGHT_STATE,
+                SystemPrimitivePayload::AuthorizeThresholdFee { .. } => {
+                    return Err("detached payer authorization".into())
+                }
                 SystemPrimitivePayload::RotateOrAddPasskey { .. }
                 | SystemPrimitivePayload::RevokePasskey { .. }
                 | SystemPrimitivePayload::SetGuardianRecovery { .. }
@@ -5596,14 +5798,94 @@ impl QuantumTrustChain {
                 ));
             }
 
+            if accounting.signed_genesis {
+                match &tx.payload {
+                    SystemPrimitivePayload::OpenSigningDispute { .. }
+                    | SystemPrimitivePayload::RespondSigningDispute { .. }
+                    | SystemPrimitivePayload::FinalizeSigningDispute { .. } => {
+                        return Err("legacy dispute disabled".into())
+                    }
+                    SystemPrimitivePayload::SubmitSigningFraudProof { evidence, .. } => {
+                        let proof: crate::committee::SigningFraudEvidence =
+                            qtn_zk::threshold::decode(
+                                evidence,
+                                crate::committee::MAX_RESHARE_PAYLOAD_BYTES,
+                            )?;
+                        if !matches!(
+                            proof,
+                            crate::committee::SigningFraudEvidence::L1ConsensusEquivocation { .. }
+                        ) {
+                            return Err("use epoch-bound threshold evidence".into());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let payer = if let Some(proof) = &fee {
+                Self::verify_passkey_auth_on(&self.chain_id, &staged_accounts, proof)?;
+                let SystemPrimitivePayload::AuthorizeThresholdFee {
+                    order_digest,
+                    max_gas,
+                    valid_until,
+                } = &proof.payload
+                else {
+                    return Err("invalid threshold payer authorization".into());
+                };
+                if proof.sender == tx.sender
+                    || **order_digest != tx.signing_digest()
+                    || *max_gas < gas_cost
+                    || *valid_until < new_height
+                {
+                    return Err("invalid or expired fee consent".into());
+                }
+                proof.sender
+            } else {
+                tx.sender
+            };
+            if simplex
+                && matches!(
+                    tx.payload,
+                    SystemPrimitivePayload::CallAppVaultDerive { .. }
+                        | SystemPrimitivePayload::CallTimelockDerive { .. }
+                        | SystemPrimitivePayload::RequestThresholdX509Cert { .. }
+                )
+            {
+                let receipt = qtn_zk::threshold::hash(
+                    "FeeReceipt",
+                    &(
+                        payer,
+                        gas_cost,
+                        new_height,
+                        new_height / GAS_RATE_WINDOW_BLOCKS,
+                        ByteArray::new(tx.signing_digest()),
+                        fee.as_ref().map(|f| ByteArray::new(f.signing_digest())),
+                    ),
+                )?;
+                payers.insert(staged_next_call_id, (payer, ByteArray::new(receipt)));
+            }
             // Pre-validate contract / business invariants before debiting energy/QTN
+            let mut x509_valid_through = u64::MAX;
+            let mut caa_valid_through_secs = u64::MAX;
             let mut x509_signer_quorum: Vec<NodeId> = Vec::new();
+            let mut verified_verdict = None;
+            let mut rotation_id = None;
             let mut verified_deal_proof_digest: Option<[u8; 32]> = None;
             let mut verified_complaint_replay: Option<bool> = None;
             let mut verified_open_dispute: Option<SigningDisputeSession> = None;
             let mut verified_fraud_proof_key: Option<(ThresholdKeySlot, u64, u32, AccountId)> =
                 None;
             match &tx.payload {
+                SystemPrimitivePayload::ReportThresholdFraud { header_evidence } => {
+                    verified_verdict = Some(crate::threshold_history::FraudEvidence::verify(
+                        &self.chain_id,
+                        new_height,
+                        &staged_history,
+                        header_evidence,
+                    )?);
+                }
+                SystemPrimitivePayload::AuthorizeThresholdFee { .. } => {
+                    return Err("detached payer authorization".into())
+                }
                 SystemPrimitivePayload::CallAppVaultDerive {
                     identity_suffix,
                     ciphertext,
@@ -5889,6 +6171,16 @@ impl QuantumTrustChain {
                         <Sha256 as sha2::Digest>::digest(encode_spki_ml_dsa_65(subject_pk)).into();
                     // Each SAN needs its own attestor quorum. Attestors only corroborate domain
                     // control; they do not become the signers.
+                    // Select the same witnesses for the height and wall-clock cutoffs.
+                    // An otherwise valid but stale attestation must not extend either one.
+                    let caa_evidence: Vec<_> = dacme_attestations
+                        .iter()
+                        .filter(|att| {
+                            !accounting.signed_genesis
+                                || att.caa_valid_through(timestamp_unix_ms / 1000).is_some()
+                        })
+                        .cloned()
+                        .collect();
                     let quorum = self.dacme_quorum();
                     let mut norm_sans = Vec::with_capacity(dns_sans.len());
                     let mut consumed_for_tx: Vec<(Hash256, u64)> = Vec::new();
@@ -5903,7 +6195,7 @@ impl QuantumTrustChain {
                             &spki_sha256,
                             tx.sender,
                             new_height,
-                            dacme_attestations,
+                            &caa_evidence,
                         );
                         if valid_ids.len() < quorum {
                             return Err(format!(
@@ -5912,6 +6204,31 @@ impl QuantumTrustChain {
                                 valid_ids.len(),
                                 quorum
                             ));
+                        }
+                        let mut selected = used_pairs.clone();
+                        selected.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                        x509_valid_through = x509_valid_through.min(
+                            selected
+                                .get(quorum.saturating_sub(1))
+                                .ok_or("DACME_QUORUM_REQUIRED")?
+                                .1,
+                        );
+                        if accounting.signed_genesis {
+                            let cutoffs: BTreeMap<_, _> = caa_evidence
+                                .iter()
+                                .map(|a| {
+                                    (a.digest(), a.caa_valid_through(timestamp_unix_ms / 1000))
+                                })
+                                .collect();
+                            for (digest, _) in selected.iter().take(quorum) {
+                                caa_valid_through_secs = caa_valid_through_secs.min(
+                                    cutoffs
+                                        .get(digest)
+                                        .copied()
+                                        .flatten()
+                                        .ok_or("CAA_EXPIRED")?,
+                                );
+                            }
                         }
                         consumed_for_tx.extend(used_pairs);
                         norm_sans.push(dom);
@@ -6030,6 +6347,7 @@ impl QuantumTrustChain {
                     validate_endpoint_hint(endpoint_hint)?;
                 }
                 SystemPrimitivePayload::ProposeCommitteeRotation {
+                    consent,
                     key_slot,
                     target_members,
                     new_threshold,
@@ -6040,7 +6358,9 @@ impl QuantumTrustChain {
                     if state.pending_reshare.is_some() {
                         return Err("RESHARE_ALREADY_IN_PROGRESS".into());
                     }
-                    if !state.members.values().any(|&a| a == tx.sender) {
+                    if !state.members.values().any(|&a| a == tx.sender)
+                        || !staged_l2_signers.get(&tx.sender).is_some_and(|r| r.active)
+                    {
                         return Err(
                             "UNAUTHORIZED_ROTATION: caller is not an active member of this committee"
                                 .into(),
@@ -6051,6 +6371,28 @@ impl QuantumTrustChain {
                         .checked_add(1)
                         .ok_or("committee epoch overflow")?;
                     validate_committee_membership(target_members, *new_threshold)?;
+                    if let Some(c) = consent {
+                        let seq = accounting
+                            .rotation_seq
+                            .get(key_slot)
+                            .copied()
+                            .unwrap_or(0)
+                            .checked_add(1)
+                            .ok_or("rotation sequence overflow")?;
+                        let r = crate::threshold::Roster {
+                            state,
+                            registrations: &staged_l2_signers,
+                        };
+                        rotation_id = Some(c.verify(
+                            &self.chain_id,
+                            seq,
+                            &r,
+                            target_members,
+                            *new_threshold,
+                        )?);
+                    } else if accounting.signed_genesis {
+                        return Err("rotation quorum and joining votes required".into());
+                    }
                     for &member_acct in target_members.values() {
                         let reg = staged_l2_signers.get(&member_acct).ok_or_else(|| {
                             format!("TARGET_NOT_L2_SIGNER: {} is not registered", member_acct)
@@ -6100,7 +6442,9 @@ impl QuantumTrustChain {
                         .members
                         .get(dealer_id)
                         .ok_or("UNKNOWN_RESHARE_DEALER")?;
-                    if *expected_acct != tx.sender {
+                    if *expected_acct != tx.sender
+                        || !staged_l2_signers.get(&tx.sender).is_some_and(|r| r.active)
+                    {
                         return Err("UNAUTHORIZED_DEALER: sender does not own dealer_id".into());
                     }
                     if session.dealings.contains_key(dealer_id) {
@@ -6229,7 +6573,10 @@ impl QuantumTrustChain {
                         *receiver_id,
                         committed_d,
                         committed_ct,
-                        &receiver_reg.kem_ek,
+                        session
+                            .transport_keys
+                            .get(receiver_id)
+                            .unwrap_or(&receiver_reg.kem_ek),
                         kem_seed_m,
                         ciphertext_bytes,
                     )?;
@@ -6337,6 +6684,15 @@ impl QuantumTrustChain {
                     };
                     if new_height > deadline_height {
                         return Err("RESHARE_SELFTEST_DEADLINE_EXPIRED".into());
+                    }
+                    for account in session.target_members.values() {
+                        if staged_l2_signers.get(account).is_none_or(|r| !r.active)
+                            || staged_accounts
+                                .get(account)
+                                .is_none_or(|a| a.locked_bond_uqtn < MIN_L2_SIGNER_BOND_UQTN)
+                        {
+                            return Err("candidate ineligible at activation".into());
+                        }
                     }
                     verifier.verify_selftest_signature(
                         *key_slot,
@@ -6570,10 +6926,8 @@ impl QuantumTrustChain {
                         }
                         submitted_masked_z.insert(wb.node_id, slot_wire.clone());
                     }
-                    // Deterministic zero-false-positive on-chain tampering check using ONLY pk_bytes:
-                    // `|c * t0 - c * s2| <= 200,900 < GAMMA2`, so ANY honest slot (even rejected)
-                    // matches `w1` within `±1 (mod 16)` on 1,536/1,536 coefficients, while tampered
-                    // shares drop to ~288/1,536.
+                    // The reference protocol uses public-key agreement as a dispute
+                    // filter. It provides no evidence against an individual signer.
                     let (rho, t1) = pk_decode(&pk_arr);
                     let a_hat = expand_a(&rho);
                     let tr = compute_tr(&pk_arr);
@@ -6795,7 +7149,7 @@ impl QuantumTrustChain {
                 block_gas_consumed = next_block_gas;
                 block_gas_mint_burned_uqtn = new_block_burn;
             } else {
-                let acct = staged_accounts.get_mut(&tx.sender).unwrap();
+                let acct = staged_accounts.get_mut(&payer).unwrap();
                 let extra_qtn_debit = match &tx.payload {
                     SystemPrimitivePayload::TransferQtn { amount_uqtn, .. }
                     | SystemPrimitivePayload::BondStake { amount_uqtn }
@@ -6831,6 +7185,10 @@ impl QuantumTrustChain {
                 acct.consume_gas(gas_cost)?;
                 block_gas_consumed = next_block_gas;
                 acct.tx_nonce += 1;
+                if payer != tx.sender {
+                    tx_dirty.accounts.insert(payer);
+                    staged_accounts.get_mut(&tx.sender).unwrap().tx_nonce += 1;
+                }
             }
 
             // Accounts whose credentials must satisfy the invariants after this transaction.
@@ -6844,6 +7202,28 @@ impl QuantumTrustChain {
             tx_dirty.accounts.insert(tx.sender);
             // Apply state transition onto staged snapshot
             match tx.payload {
+                SystemPrimitivePayload::ReportThresholdFraud { .. } => {
+                    let v = verified_verdict.ok_or("unverified evidence")?;
+                    let event = Record::new(new_height, EvidenceRecord::Slash { event: v.id })?;
+                    Self::slash_account_on_staged(
+                        &mut staged_accounts,
+                        &mut staged_l2_signers,
+                        self.insurance_pool_account,
+                        v.culprit,
+                        v.bps,
+                        &mut block_slashed_uqtn,
+                        &mut block_slash_burned_uqtn,
+                    )?;
+                    tx_dirty
+                        .accounts
+                        .extend([v.culprit, self.insurance_pool_account]);
+                    tx_dirty.l2_signers.insert(v.culprit);
+                    tx_dirty.threshold_history.insert(event.id);
+                    staged_history.insert(event.id, event);
+                }
+                SystemPrimitivePayload::AuthorizeThresholdFee { .. } => {
+                    return Err("detached payer authorization".into())
+                }
                 SystemPrimitivePayload::RotateOrAddPasskey {
                     new_cred,
                     enable_pq_lock,
@@ -7053,6 +7433,7 @@ impl QuantumTrustChain {
                         ciphertext,
                         tpk,
                         paid_gas: gas_cost,
+                        execution: None,
                     });
                 }
                 SystemPrimitivePayload::CallTimelockDerive {
@@ -7073,6 +7454,7 @@ impl QuantumTrustChain {
                         ciphertext,
                         tpk,
                         paid_gas: gas_cost,
+                        execution: None,
                     });
                 }
                 SystemPrimitivePayload::RegisterMtcCert {
@@ -7088,6 +7470,11 @@ impl QuantumTrustChain {
                     };
                     let serial_be = derive_serial_16(&block_entropy, tx_index as u64);
                     let smt_key = cert_smt_key(&self.ica_ski, &serial_be);
+                    if staged_smt.records.contains_key(&smt_key)
+                        || staged_cert_owners.contains_key(&serial_be)
+                    {
+                        return Err("SERIAL_ALREADY_REGISTERED".into());
+                    }
                     // Re-binding an identity (owner rotation or DNS-proven transfer) supersedes
                     // its previous record so stale proofs stop verifying.
                     if let Some(old_key) = supersede_identity_record_key(
@@ -7149,7 +7536,7 @@ impl QuantumTrustChain {
                     dns_sans,
                     subject_pk,
                     shortlived,
-                    ..
+                    dacme_attestations,
                 } => {
                     let validity_blocks = if shortlived {
                         CHROME_CQRP_SHORTLIVED_BLOCKS
@@ -7163,12 +7550,26 @@ impl QuantumTrustChain {
                     };
                     let call_id = allocate_call_id(&mut staged_next_call_id)?;
                     tx_dirty.syscalls.insert(call_id);
-                    let serial_be = derive_serial_16(&block_entropy, tx_index as u64);
+                    let issuer = qtn_zk::threshold::hash(
+                        "IssuerKey",
+                        &serde_bytes::Bytes::new(&self.ica_transcript.pk_bytes),
+                    )?;
+                    let serial_be = crate::orders::derive_x509_serial(
+                        &self.chain_id,
+                        &issuer,
+                        &block_entropy,
+                        call_id,
+                    )?;
                     let spki_sha256: Hash256 =
                         <Sha256 as sha2::Digest>::digest(encode_spki_ml_dsa_65(&subject_pk)).into();
                     let smt_key = cert_smt_key(&self.ica_ski, &serial_be);
-                    let norm_sans: Vec<String> =
-                        dns_sans.into_iter().map(|d| d.to_lowercase()).collect();
+                    if staged_smt.records.contains_key(&smt_key)
+                        || staged_cert_owners.contains_key(&serial_be)
+                    {
+                        return Err("SERIAL_ALREADY_REGISTERED".into());
+                    }
+                    let mut norm_sans = dns_sans;
+                    crate::orders::canonical_sans(&mut norm_sans, &mut vec![], &mut vec![])?;
                     let subj_dn = DistinguishedName {
                         country: String::new(),
                         organization: String::new(),
@@ -7188,33 +7589,42 @@ impl QuantumTrustChain {
                         logged_at_height: new_height,
                         updated_at_height: new_height,
                         expires_at_height,
-                        status: CertLifecycleStatus::Active,
+                        status: CertLifecycleStatus::PendingIssuance { call_id },
                     };
                     staged_smt
                         .try_upsert_record(smt_key, new_rec.clone(), new_height)
                         .map_err(String::from)?;
                     staged_cert_owners.insert(serial_be.clone(), tx.sender);
                     tx_dirty.certs.insert(smt_key);
-                    tx_dirty.ct_events.push(new_rec);
+                    tx_dirty.ct_events.push(new_rec.clone());
                     let smt_proof = staged_smt.generate_proof(&smt_key);
-                    let (_, _, not_before_utc, not_after_utc) =
-                        leaf_validity_window_at(timestamp_unix_ms / 1_000, validity_days);
-                    let tbs_der = build_tbs_certificate_der(&TbsCertParams {
-                        serial_be: serial_be.clone(),
-                        issuer: self.ica_dn.clone(),
-                        subject: subj_dn,
-                        not_before_utc,
-                        not_after_utc, // Dynamic UTC, 90 days <= 100-day Chrome 2027 cap
-                        subject_pk: subject_pk.into_array(),
-                        issuer_ski: self.ica_ski,
-                        profile: CertProfile::EndEntityTlsServer, // Pure serverAuth EKU!
+                    let mut spec = crate::orders::AuthorizedOrderSpec {
+                        issuer_country: self.ica_dn.country.clone(),
+                        issuer_org: self.ica_dn.organization.clone(),
+                        issuer_cn: self.ica_dn.common_name.clone(),
+                        issuer_ski: ByteArray::new(self.ica_ski),
+                        entropy: ByteArray::new(block_entropy),
+                        issued_secs: timestamp_unix_ms / 1000,
+                        validity_days: validity_days as u64,
+                        subject_pk,
+                        common_name: subj_dn.common_name,
                         dns_sans: norm_sans,
-                        email_sans: vec![],
-                        uri_sans: vec![],
-                        crl_dp_url: Some(DEFAULT_PUBLIC_CRL_URL.to_string()),
-                        ca_issuers_url: Some(DEFAULT_PUBLIC_ICA_URL.to_string()),
-                        smt_ct_proof_bytes: Some(smt_proof.to_bytes()),
-                    });
+                        registration: new_rec,
+                        proof: ByteBuf::from(smt_proof.to_bytes()),
+                        tx_index: tx_index as u64,
+                        cdp: DEFAULT_PUBLIC_CRL_URL.into(),
+                        aia: DEFAULT_PUBLIC_ICA_URL.into(),
+                        authorization_digest: ByteArray::new(qtn_zk::threshold::hash(
+                            "DacmeEvidence",
+                            &dacme_attestations,
+                        )?),
+                        tbs_sha256: ByteArray::new([0; 32]),
+                        caa_valid_through_secs,
+                    };
+                    let tbs_der = spec.render(&self.chain_id, &issuer, call_id, new_height)?;
+                    spec.tbs_sha256 =
+                        ByteArray::new(<Sha256 as sha2::Digest>::digest(&tbs_der).into());
+                    specs.insert(call_id, (spec, x509_valid_through));
                     newly_queued_syscalls.push(QueuedThresholdSyscall::ThresholdX509Sign {
                         call_id,
                         enqueued_height: new_height,
@@ -7223,6 +7633,7 @@ impl QuantumTrustChain {
                         serial_be: ByteBuf::from(serial_be),
                         tbs_der: ByteBuf::from(tbs_der),
                         paid_gas: gas_cost,
+                        execution: None,
                     });
                 }
                 SystemPrimitivePayload::RegisterL2Signer {
@@ -7252,6 +7663,7 @@ impl QuantumTrustChain {
                     }
                 }
                 SystemPrimitivePayload::ProposeCommitteeRotation {
+                    consent,
                     key_slot,
                     target_members,
                     new_threshold,
@@ -7262,9 +7674,17 @@ impl QuantumTrustChain {
                     let deadline_height = new_height
                         .checked_add(RESHARE_DEALING_WINDOW_BLOCKS)
                         .ok_or("reshare deadline overflow")?;
+                    let seq = accounting.rotation_seq.entry(key_slot).or_default();
+                    *seq = seq.checked_add(1).ok_or("rotation sequence overflow")?;
                     state.pending_reshare = Some(ReshareSession {
+                        rotation_id,
+                        transport_keys: consent
+                            .as_ref()
+                            .map(|c| c.transport.clone())
+                            .unwrap_or_default(),
+                        target_pairs: consent.map(|c| c.pairs).unwrap_or_default(),
                         target_epoch,
-                        attempt: 1,
+                        attempt: u32::try_from(*seq).map_err(|_| "rotation sequence exhausted")?,
                         target_threshold: new_threshold,
                         target_members,
                         phase: CommitteeEpochPhase::Dealing { deadline_height },
@@ -7367,71 +7787,18 @@ impl QuantumTrustChain {
                 SystemPrimitivePayload::AdvanceResharePhase { key_slot } => {
                     tx_dirty.committee_epochs.insert(key_slot);
                     let state = staged_committee_epochs.get_mut(&key_slot).unwrap();
-                    let mut to_slash: Vec<(AccountId, u64)> = Vec::new();
-                    let mut abort_session = false;
+                    let session = state.pending_reshare.as_mut().unwrap();
+                    // A deadline proves neither delivery nor intent. Only a cleanly
+                    // completed complaint window advances to accumulation.
+                    if matches!(session.phase, CommitteeEpochPhase::ComplaintWindow { .. })
+                        && session.complaints.iter().all(|c| c.resolved)
                     {
-                        let session = state.pending_reshare.as_mut().unwrap();
-                        match session.phase {
-                            CommitteeEpochPhase::Dealing { .. } => {
-                                for (&id, &acct) in &state.members {
-                                    if !session.dealings.contains_key(&id) {
-                                        to_slash.push((acct, SLASH_BPS_RESHARE_TIMEOUT));
-                                    }
-                                }
-                                abort_session = true;
-                            }
-                            CommitteeEpochPhase::ComplaintWindow { .. } => {
-                                let mut overdue_dealers: BTreeSet<AccountId> = BTreeSet::new();
-                                for c in &session.complaints {
-                                    if !c.resolved && new_height > c.response_deadline_height {
-                                        if let Some(&dealer_acct) = state.members.get(&c.dealer_id) {
-                                            overdue_dealers.insert(dealer_acct);
-                                        }
-                                    }
-                                }
-                                if !overdue_dealers.is_empty() {
-                                    for acct in overdue_dealers {
-                                        to_slash.push((acct, SLASH_BPS_COMPLAINT_FAULT));
-                                    }
-                                    abort_session = true;
-                                } else {
-                                    let deadline_height = new_height
-                                        .checked_add(RESHARE_ACCUMULATE_WINDOW_BLOCKS)
-                                        .ok_or("accumulate window overflow")?;
-                                    session.phase =
-                                        CommitteeEpochPhase::Accumulating { deadline_height };
-                                }
-                            }
-                            CommitteeEpochPhase::Accumulating { .. } => {
-                                for (&id, &acct) in &session.target_members {
-                                    if !session.new_share_commitments.contains_key(&id) {
-                                        to_slash.push((acct, SLASH_BPS_RESHARE_TIMEOUT));
-                                    }
-                                }
-                                abort_session = true;
-                            }
-                            CommitteeEpochPhase::SelfTest { .. } => {
-                                abort_session = true;
-                            }
-                        }
-                    }
-                    for (acct, bps) in to_slash {
-                        Self::slash_account_on_staged(
-                            &mut staged_accounts,
-                            &mut staged_l2_signers,
-                            self.insurance_pool_account,
-                            acct,
-                            bps,
-                            &mut block_slashed_uqtn,
-                            &mut block_slash_burned_uqtn,
-                        )?;
-                        tx_dirty.accounts.insert(acct);
-                        tx_dirty.accounts.insert(self.insurance_pool_account);
-                        if staged_l2_signers.contains_key(&acct) {
-                            tx_dirty.l2_signers.insert(acct);
-                        }
-                    }
-                    if abort_session {
+                        session.phase = CommitteeEpochPhase::Accumulating {
+                            deadline_height: new_height
+                                .checked_add(RESHARE_ACCUMULATE_WINDOW_BLOCKS)
+                                .ok_or("accumulate window overflow")?,
+                        };
+                    } else {
                         state.pending_reshare = None;
                     }
                 }
@@ -7455,8 +7822,18 @@ impl QuantumTrustChain {
                                 session.target_epoch,
                                 session.attempt,
                                 &block_entropy,
-                            ),
-                        );
+                            ));
+                        if let Some(rotation) = session.rotation_id {
+                            session.test_message_digest = ByteArray::new(qtn_zk::threshold::hash(
+                                "RotationSelfTest",
+                                &(
+                                    rotation,
+                                    session.test_message_digest,
+                                    &session.new_share_commitments,
+                                    &session.target_pairs,
+                                ),
+                            )?);
+                        }
                         let deadline_height = new_height
                             .checked_add(RESHARE_SELFTEST_WINDOW_BLOCKS)
                             .ok_or("selftest window overflow")?;
@@ -7466,6 +7843,9 @@ impl QuantumTrustChain {
                 SystemPrimitivePayload::ActivateResharedEpoch { key_slot, .. } => {
                     tx_dirty.committee_epochs.insert(key_slot);
                     let state = staged_committee_epochs.get_mut(&key_slot).unwrap();
+                    let archived = Record::committee(new_height, state, &staged_l2_signers)?;
+                    tx_dirty.threshold_history.insert(archived.id);
+                    staged_history.insert(archived.id, archived);
                     let session = state.pending_reshare.take().unwrap();
                     let next_members: BTreeSet<AccountId> =
                         session.target_members.values().copied().collect();
@@ -7479,6 +7859,8 @@ impl QuantumTrustChain {
                             }
                         }
                     }
+                    state.transport_keys = session.transport_keys;
+                    state.pairwise_seed_commitments = session.target_pairs;
                     state.epoch = session.target_epoch;
                     state.threshold = session.target_threshold;
                     state.members = session.target_members;
@@ -7546,40 +7928,8 @@ impl QuantumTrustChain {
                 } => {
                     tx_dirty.committee_epochs.insert(key_slot);
                     let state = staged_committee_epochs.get_mut(&key_slot).unwrap();
-                    let dispute = state
-                        .active_signing_disputes
-                        .remove(&(bundle_id, slot_idx))
-                        .unwrap();
-                    for id in &dispute.signer_set {
-                        if dispute.exonerated.contains(id) {
-                            continue;
-                        }
-                        if let Some(culprit_account) = dispute.signer_account(*id, &state.members) {
-                            let fkey = (key_slot, bundle_id, slot_idx, culprit_account);
-                            if staged_processed_fraud_proofs.insert(fkey) {
-                                tx_dirty.new_fraud_slashes.insert(fkey);
-                                let has_stake = staged_accounts.get(&culprit_account).is_some_and(
-                                    |a| a.locked_bond_uqtn.saturating_add(a.unbonding_uqtn) > 0,
-                                );
-                                if has_stake {
-                                    Self::slash_account_on_staged(
-                                        &mut staged_accounts,
-                                        &mut staged_l2_signers,
-                                        self.insurance_pool_account,
-                                        culprit_account,
-                                        SLASH_BPS_SIGNING_FRAUD,
-                                        &mut block_slashed_uqtn,
-                                        &mut block_slash_burned_uqtn,
-                                    )?;
-                                    tx_dirty.accounts.insert(culprit_account);
-                                    tx_dirty.accounts.insert(self.insurance_pool_account);
-                                    if staged_l2_signers.contains_key(&culprit_account) {
-                                        tx_dirty.l2_signers.insert(culprit_account);
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    // No authenticated contradiction can be inferred from silence.
+                    state.active_signing_disputes.remove(&(bundle_id, slot_idx));
                 }
             }
             for id in &touched_accounts {
@@ -7591,26 +7941,272 @@ impl QuantumTrustChain {
         }
 
         // =========================================================================
-        // STAGE 2: Execute Post-Finality Threshold Syscalls queued at Block `h - 1`
-        // (Only runs AFTER all candidate_txs succeeded!)
-        //
-        // FAILURE ISOLATION: every queued syscall yields exactly one receipt. A syscall that can
-        // not be executed produces `SyscallFailed` and refunds its prepaid `Gas` (into the
-        // caller's consume-only `received_gas`); it can NEVER abort block production.
-        // =========================================================================
-        let ready_syscalls = std::mem::take(&mut self.pending_syscalls);
-        for call in &ready_syscalls {
-            tx_dirty.syscalls.insert(call.call_id());
+        // STAGE 2. Simplex executes only proposal-supplied commands. The isolated
+        // single-host simulator may use its own local threshold cluster.
+        let mut outcomes = BTreeMap::new();
+        let mut ready_syscalls = Vec::new();
+        if simplex {
+            use crate::threshold::*;
+            let mut commands = BTreeMap::new();
+            for op in &self.pending_system_ops {
+                if let SystemOp::Threshold { command } = op {
+                    if commands.insert(command.call_id, &command.action).is_some() {
+                        return Err("duplicate threshold command".into());
+                    }
+                }
+            }
+            let mut pending = self.pending_syscalls.clone();
+            pending.sort_by_key(QueuedThresholdSyscall::call_id);
+            for mut call in pending {
+                let id = call.call_id();
+                call.validate_pending(&self.chain_id, &accounting, &self.ica_transcript.pk_bytes)?;
+                let mut e = call.execution().unwrap().clone();
+                let cmd = commands.remove(&id);
+                let until = e.context.expires_at_height;
+                let slot = e.context.key_slot;
+                let committee = staged_committee_epochs.get(&slot);
+                let mut crl_tbs = None;
+                let invalid = new_height > e.valid_through
+                    || e.spec
+                        .as_ref()
+                        .is_some_and(|s| timestamp_unix_ms / 1000 > s.caa_valid_through_secs)
+                    || if let Some(crl) = &e.crl {
+                        let entries =
+                            crate::orders::CrlOrder::entries(&staged_smt, &crl.issuer_ski)?;
+                        crl_tbs = crl.reconstruct(&entries).ok();
+                        crl_tbs.is_none()
+                            || committee.is_none_or(|c| {
+                                qtn_zk::threshold::hash("IssuerKey", &c.public_key_bytes).ok()
+                                    != Some(*e.context.key_id)
+                            })
+                            || timestamp_unix_ms / 1000
+                                >= crl
+                                    .this_update
+                                    .saturating_add(crate::orders::CRL_LIFETIME / 2)
+                    } else {
+                        match &call {
+                            QueuedThresholdSyscall::ThresholdX509Sign { serial_be, .. } => {
+                                let key = cert_smt_key(&self.ica_ski, serial_be);
+                                staged_smt.records.get(&key).is_none_or(|r| {
+                                    r.status
+                                        != (CertLifecycleStatus::PendingIssuance { call_id: id })
+                                })
+                            }
+                            QueuedThresholdSyscall::VetKdDerive { .. } => accounting.master.retired,
+                        }
+                    };
+                let mut result = None;
+                if new_height > until {
+                    result = Some(Err("ORDER_EXPIRED".to_string()));
+                } else if invalid {
+                    result = Some(Err("ORDER_AUTHORIZATION_LOST".to_string()));
+                } else {
+                    if e.current().is_some_and(|a| {
+                        committee.is_none_or(|s| s.epoch != a.exec_epoch)
+                            || new_height > e.attempt_deadline
+                    }) {
+                        if cmd.is_some() {
+                            return Err("stale attempt must close before reassignment".into());
+                        }
+                        e.close()?;
+                    }
+                    if let Some(action) = cmd {
+                        if let Some(state) = committee {
+                            let voters = state
+                                .members
+                                .values()
+                                .filter(|id| {
+                                    staged_l2_signers.get(id).is_some_and(|s| s.active)
+                                        && staged_accounts.get(id).is_some_and(|a| {
+                                            a.locked_bond_uqtn >= MIN_L2_SIGNER_BOND_UQTN
+                                        })
+                                })
+                                .count();
+                            if voters < state.threshold {
+                                return Err("insufficient eligible signers".into());
+                            }
+                        }
+                        let roster = Roster {
+                            state: committee.ok_or("committee not active")?,
+                            registrations: &staged_l2_signers,
+                        };
+                        if let Some(rec) = e.advance(
+                            new_height,
+                            &call,
+                            &roster,
+                            &mut accounting,
+                            action,
+                            crl_tbs.as_deref(),
+                        )? {
+                            result = Some(Ok(rec));
+                        } else if e.current().is_some() {
+                            let members =
+                                Record::committee(new_height, roster.state, &staged_l2_signers)?;
+                            let roster = members.id;
+                            let body = if let Some(s) = &e.signing {
+                                let QueuedThresholdSyscall::ThresholdX509Sign { tbs_der, .. } =
+                                    &call
+                                else {
+                                    return Err("wrong batch type".into());
+                                };
+                                let tbs = crl_tbs.as_deref().unwrap_or(tbs_der.as_slice());
+                                let pk: &[u8; PK_BYTES] = committee
+                                    .ok_or("missing committee")?
+                                    .public_key_bytes
+                                    .as_slice()
+                                    .try_into()
+                                    .map_err(|_| "bad signing key")?;
+                                let mu = ByteArray::new(compute_mu(&compute_tr(pk), tbs, b""));
+                                EvidenceRecord::Batch {
+                                    signing: s.clone(),
+                                    roster,
+                                    mu,
+                                }
+                            } else {
+                                EvidenceRecord::Derivation {
+                                    derivation: e.derivation.clone().ok_or("missing decision")?,
+                                    roster,
+                                }
+                            };
+                            for entry in [members, Record::new(new_height, body)?] {
+                                tx_dirty.threshold_history.insert(entry.id);
+                                staged_history.insert(entry.id, entry);
+                            }
+                        }
+                    }
+                    if e.current().is_some() && new_height >= e.attempt_deadline && result.is_none()
+                    {
+                        e.close()?;
+                    }
+                    if result.is_none() && new_height == until {
+                        result = Some(Err("ORDER_EXPIRED".to_string()));
+                    } else if result.is_none()
+                        && slot == ThresholdKeySlot::VetKd
+                        && e.derivation.is_none()
+                        && accounting.master.used >= accounting.master.limit
+                    {
+                        result = Some(Err("MASTER_EXHAUSTED".to_string()));
+                    }
+                }
+                if invalid && cmd.is_some() || new_height > until && cmd.is_some() {
+                    return Err("command for stale or revoked order".into());
+                }
+                if let Some(rec) = result {
+                    tx_dirty.syscalls.insert(id);
+                    outcomes.insert(id, rec);
+                    ready_syscalls.push(call);
+                } else {
+                    if call.execution() != Some(&e) {
+                        tx_dirty.syscalls.insert(id);
+                    }
+                    *call.execution_mut() = Some(e);
+                    newly_queued_syscalls.push(call);
+                }
+            }
+            if !commands.is_empty() {
+                return Err("unknown, terminal or unfinalized order".into());
+            }
+            if newly_queued_syscalls
+                .iter()
+                .filter(|q| q.execution().is_none_or(|e| e.crl.is_none()))
+                .count()
+                > MAX_PENDING
+            {
+                return Err("threshold backlog full".into());
+            }
+            for call in &mut newly_queued_syscalls {
+                if call.enqueued_height() != new_height {
+                    continue;
+                }
+                let (spec, valid) = match specs.remove(&call.call_id()) {
+                    Some((spec, valid)) => (Some(spec), valid),
+                    None => (None, u64::MAX),
+                };
+                let fee = payers.remove(&call.call_id()).ok_or("missing order fee")?;
+                call.enqueue(
+                    &self.chain_id,
+                    &accounting,
+                    &self.ica_transcript.pk_bytes,
+                    spec,
+                    valid,
+                    fee,
+                )?;
+            }
+            // CRL refresh is independent of the user queue and never consumes
+            // user Gas. Queue at most one current version per issuer.
+            if accounting.signed_genesis {
+                for slot in [ThresholdKeySlot::Ica, ThresholdKeySlot::Root] {
+                    let Some(issuer) = staged_committee_epochs.get(&slot) else {
+                        continue;
+                    };
+                    if newly_queued_syscalls.iter().any(|q| {
+                        q.execution()
+                            .is_some_and(|e| e.crl.is_some() && e.context.key_slot == slot)
+                    }) {
+                        continue;
+                    }
+                    let Ok(pk) = issuer.public_key_bytes.as_slice().try_into() else {
+                        continue;
+                    };
+                    let ski = crate::x509::compute_ski_20(pk);
+                    let now = timestamp_unix_ms / 1000;
+                    let entries = crate::orders::CrlOrder::entries(&staged_smt, &ski)?;
+                    let version = crate::orders::CrlOrder::version(&entries)?;
+                    let old = accounting.crls.get(&slot);
+                    if old.is_some_and(|v| {
+                        v.revocations == version
+                            && now.saturating_sub(v.issued) < crate::orders::CRL_LIFETIME / 2
+                    }) {
+                        continue;
+                    }
+                    let Some(number) = old.map_or(0, |v| v.number).checked_add(1) else {
+                        continue;
+                    };
+                    if staged_next_call_id >= VETKD_BASE_SESSION_LIMIT
+                        || new_height.checked_add(TTL).is_none()
+                    {
+                        continue;
+                    }
+                    let dn = if slot == ThresholdKeySlot::Root {
+                        crate::pki_chain::QuantumTrustPkiBlockchain::genesis_dns().0
+                    } else {
+                        self.ica_dn.clone()
+                    };
+                    let order = crate::orders::CrlOrder::prepare(&dn, ski, now, number, &entries)?;
+                    let id = allocate_call_id(&mut staged_next_call_id)?;
+                    newly_queued_syscalls.push(QueuedThresholdSyscall::enqueue_crl(
+                        &self.chain_id,
+                        id,
+                        new_height,
+                        slot,
+                        &issuer.public_key_bytes,
+                        order,
+                    )?);
+                    tx_dirty.syscalls.insert(id);
+                }
+            }
+            newly_queued_syscalls.sort_by_key(QueuedThresholdSyscall::call_id);
+        } else {
+            if self
+                .pending_syscalls
+                .iter()
+                .any(|c| c.execution().is_some())
+            {
+                return Err("Simplex orders cannot use direct signing".into());
+            }
+            ready_syscalls.clone_from(&self.pending_syscalls);
+            tx_dirty
+                .syscalls
+                .extend(ready_syscalls.iter().map(QueuedThresholdSyscall::call_id));
         }
         let mut delivered_receipts = Vec::with_capacity(ready_syscalls.len());
         let mut block_gas_refunded = 0u64;
         // Replay: the threshold network is not re-queried; the recorded receipts (committed in
         // `receipts_root`) must answer exactly the queued calls, in order.
-        let recorded_receipts = replay.map(|b| &b.delivered_receipts);
+        let recorded_receipts = replay.filter(|_| !simplex).map(|b| &b.delivered_receipts);
         if let Some(rec) = recorded_receipts {
             if rec.len() != ready_syscalls.len() {
                 let expected_len = ready_syscalls.len();
-                self.pending_syscalls = ready_syscalls;
                 return Err(format!(
                     "REPLAY_DIVERGED: block #{} receipt count {} != queued syscalls {}",
                     new_height,
@@ -7631,6 +8227,7 @@ impl QuantumTrustChain {
                             ThresholdSyscallReceipt::VetKdDerived {
                                 enforced_scope: rs,
                                 identity: ri,
+                                aggregated_share,
                                 ..
                             },
                             QueuedThresholdSyscall::VetKdDerive {
@@ -7638,16 +8235,24 @@ impl QuantumTrustChain {
                                 identity: ci,
                                 ..
                             },
-                        ) => rs == cs && ri == ci,
+                        ) => rs == cs && ri == ci && aggregated_share.validate().is_ok(),
                         (
                             ThresholdSyscallReceipt::X509CertificateIssued {
                                 serial_hex,
                                 cert_der,
                                 ..
                             },
-                            QueuedThresholdSyscall::ThresholdX509Sign { serial_be, .. },
+                            QueuedThresholdSyscall::ThresholdX509Sign {
+                                serial_be, tbs_der, ..
+                            },
                         ) => {
                             *serial_hex == hex::encode(serial_be)
+                                && cert_der.len() > SIG_BYTES
+                                && cert_der.as_slice()
+                                    == assemble_x509_certificate_der(
+                                        tbs_der,
+                                        cert_der[cert_der.len() - SIG_BYTES..].try_into().unwrap(),
+                                    )
                                 && verify_and_extract_x509_cert_serial_and_pk(
                                     cert_der,
                                     &self.ica_transcript.pk_bytes,
@@ -7664,7 +8269,6 @@ impl QuantumTrustChain {
                 }
             }
             if let Some(cid) = bad_call_id {
-                self.pending_syscalls = ready_syscalls;
                 return Err(format!(
                     "REPLAY_DIVERGED: block #{} receipt for call_id={} does not match queued syscall or fails signature verification",
                     new_height, cid
@@ -7673,90 +8277,135 @@ impl QuantumTrustChain {
         }
 
         for (call_index, call) in ready_syscalls.iter().enumerate() {
-            let res: Result<ThresholdSyscallReceipt, String> = match recorded_receipts {
-                Some(rec) => match &rec[call_index] {
-                    ThresholdSyscallReceipt::SyscallFailed { error, .. } => Err(error.clone()),
-                    ok => Ok(ok.clone()),
-                },
-                None => match call {
-                QueuedThresholdSyscall::VetKdDerive {
-                    call_id,
-                    enforced_scope,
-                    identity,
-                    ciphertext,
-                    tpk,
-                    ..
-                } => self
-                    .p2p_cluster
-                    .derive_vetkd_with_live_quorum(
-                        *call_id,
-                        enforced_scope,
-                        identity,
-                        self.vetkd_mpk.threshold,
-                        ciphertext,
-                        tpk,
-                    )
-                    .map(|agg| ThresholdSyscallReceipt::VetKdDerived {
-                        call_id: *call_id,
-                        completed_height: new_height,
-                        enforced_scope: enforced_scope.clone(),
-                        identity: identity.clone(),
-                        aggregated_share: agg,
-                    }),
-                QueuedThresholdSyscall::ThresholdX509Sign {
-                    call_id,
-                    signer_quorum,
-                    serial_be,
-                    tbs_der,
-                    ..
-                } => self.p2p_threshold_sign(signer_quorum, tbs_der).map(|(sig, win_slot)| {
-                    ThresholdSyscallReceipt::X509CertificateIssued {
-                        call_id: *call_id,
-                        completed_height: new_height,
-                        serial_hex: hex::encode(serial_be),
-                        cert_der: ByteBuf::from(assemble_x509_certificate_der(tbs_der, &sig)),
-                        winning_slot: win_slot,
-                    }
-                }),
-                },
+            let pending_key = match call {
+                QueuedThresholdSyscall::ThresholdX509Sign { serial_be, .. }
+                    if !serial_be.is_empty() =>
+                {
+                    Some(cert_smt_key(&self.ica_ski, serial_be))
+                }
+                _ => None,
+            };
+            let revoked = pending_key.is_some_and(|key| {
+                staged_smt.records.get(&key).is_none_or(|r| {
+                    r.status
+                        != (CertLifecycleStatus::PendingIssuance {
+                            call_id: call.call_id(),
+                        })
+                })
+            });
+            let res: Result<ThresholdSyscallReceipt, String> = if simplex {
+                outcomes
+                    .remove(&call.call_id())
+                    .ok_or("missing order result")?
+            } else if revoked {
+                Err("ORDER_REVOKED".into())
+            } else {
+                match recorded_receipts {
+                    Some(rec) => match &rec[call_index] {
+                        ThresholdSyscallReceipt::SyscallFailed { error, .. } => Err(error.clone()),
+                        ok => Ok(ok.clone()),
+                    },
+                    None => match call {
+                        QueuedThresholdSyscall::VetKdDerive {
+                            call_id,
+                            enforced_scope,
+                            identity,
+                            ciphertext,
+                            tpk,
+                            ..
+                        } => self
+                            .p2p_cluster
+                            .derive_vetkd_with_live_quorum(
+                                *call_id,
+                                enforced_scope,
+                                identity,
+                                self.vetkd_mpk.threshold,
+                                ciphertext,
+                                tpk,
+                            )
+                            .map(|agg| ThresholdSyscallReceipt::VetKdDerived {
+                                call_id: *call_id,
+                                completed_height: new_height,
+                                enforced_scope: enforced_scope.clone(),
+                                identity: identity.clone(),
+                                aggregated_share: agg,
+                            }),
+                        QueuedThresholdSyscall::ThresholdX509Sign {
+                            call_id,
+                            signer_quorum,
+                            serial_be,
+                            tbs_der,
+                            ..
+                        } => self.p2p_threshold_sign(signer_quorum, tbs_der).map(
+                            |(sig, win_slot)| ThresholdSyscallReceipt::X509CertificateIssued {
+                                call_id: *call_id,
+                                completed_height: new_height,
+                                serial_hex: hex::encode(serial_be),
+                                cert_der: ByteBuf::from(assemble_x509_certificate_der(
+                                    tbs_der, &sig,
+                                )),
+                                winning_slot: win_slot,
+                            },
+                        ),
+                    },
+                }
             };
 
             match res {
-                Ok(rec) => delivered_receipts.push(rec),
+                Ok(rec) => {
+                    if let Some(key) = pending_key {
+                        if revoked {
+                            return Err("order already revoked".into());
+                        }
+                        let mut record = staged_smt.records[&key].clone();
+                        record.status = CertLifecycleStatus::Active;
+                        record.updated_at_height = new_height;
+                        staged_smt.try_upsert_record(key, record.clone(), new_height)?;
+                        tx_dirty.certs.insert(key);
+                        tx_dirty.ct_events.push(record);
+                    }
+                    delivered_receipts.push(rec)
+                }
                 Err(e) => {
                     let caller = call.caller_account();
-                    let refund = call.paid_gas();
-                    let mut refunded = 0u64;
-                    if refund > 0 {
-                        if let Some(acct) = staged_accounts.get_mut(&caller) {
-                            let new_recv = acct.received_gas.checked_add(refund);
-                            let new_total = new_recv.and_then(|r| r.checked_add(acct.minted_gas));
-                            let new_supply = staged_total_gas_supply.checked_add(refund);
-                            let new_block_refund = block_gas_refunded.checked_add(refund);
-                            if let (Some(r), Some(_), Some(sup), Some(br)) =
-                                (new_recv, new_total, new_supply, new_block_refund)
-                            {
-                                acct.received_gas = r;
-                                tx_dirty.accounts.insert(caller);
-                                staged_total_gas_supply = sup;
-                                block_gas_refunded = br;
-                                refunded = refund;
-                                // Avoid letting refunded syscalls artificially inflate same-window
-                                // congestion demand at zero net Gas cost.
-                                if call.enqueued_height() / GAS_RATE_WINDOW_BLOCKS
-                                    == new_height / GAS_RATE_WINDOW_BLOCKS
-                                {
-                                    staged_gas_rate.window_gas_consumed = staged_gas_rate
-                                        .window_gas_consumed
-                                        .saturating_sub(refund);
-                                }
-                            }
+                    let payer = call.execution().map_or(caller, |e| e.debited_account);
+                    let refunded = call.paid_gas();
+                    if refunded > 0 {
+                        let acct = staged_accounts
+                            .get_mut(&payer)
+                            .ok_or("refund payer missing")?;
+                        acct.received_gas = acct
+                            .received_gas
+                            .checked_add(refunded)
+                            .ok_or("refund overflow")?;
+                        acct.received_gas
+                            .checked_add(acct.minted_gas)
+                            .ok_or("payer gas overflow")?;
+                        staged_total_gas_supply = staged_total_gas_supply
+                            .checked_add(refunded)
+                            .ok_or("gas supply overflow")?;
+                        block_gas_refunded = block_gas_refunded
+                            .checked_add(refunded)
+                            .ok_or("block refund overflow")?;
+                        tx_dirty.accounts.insert(payer);
+                        if call.enqueued_height() / GAS_RATE_WINDOW_BLOCKS
+                            == new_height / GAS_RATE_WINDOW_BLOCKS
+                        {
+                            staged_gas_rate.window_gas_consumed = staged_gas_rate
+                                .window_gas_consumed
+                                .checked_sub(refunded)
+                                .ok_or("refund exceeds window consumption")?;
                         }
                     }
                     // Do not leave a ghost `Active` SMT-CT record when a `ThresholdX509Sign`
                     // syscall fails in Stage 2 (mark `cessationOfOperation(5)` if still Active).
-                    if let QueuedThresholdSyscall::ThresholdX509Sign { serial_be, .. } = call {
-                        let smt_key = cert_smt_key(&self.ica_ski, serial_be);
+                    if let (
+                        Some(smt_key),
+                        QueuedThresholdSyscall::ThresholdX509Sign { serial_be, .. },
+                    ) = (pending_key, call)
+                    {
+                        staged_cert_owners.remove(serial_be.as_slice());
+                        tx_dirty.certs.insert(smt_key);
                         if staged_smt
                             .revoke_certificate_at(&smt_key, 5, &block_time_utc, new_height)
                             .is_ok()
@@ -7767,6 +8416,16 @@ impl QuantumTrustChain {
                             }
                         }
                     }
+                    if simplex && e == "ORDER_EXPIRED" {
+                        delivered_receipts.push(ThresholdSyscallReceipt::Expired {
+                            call_id: call.call_id(),
+                            completed_height: new_height,
+                            caller_account: caller,
+                            debited_account: payer,
+                            refunded_gas: refunded,
+                        });
+                        continue;
+                    }
                     delivered_receipts.push(ThresholdSyscallReceipt::SyscallFailed {
                         call_id: call.call_id(),
                         completed_height: new_height,
@@ -7776,6 +8435,33 @@ impl QuantumTrustChain {
                     });
                 }
             }
+        }
+
+        // =========================================================================
+
+        if replay.is_some_and(|b| b.delivered_receipts != delivered_receipts) {
+            return Err("REPLAY_DIVERGED: inconsistent threshold receipts".into());
+        }
+        let mut reserved = BTreeMap::<AccountId, u64>::new();
+        let mut gas_with_refunds = staged_total_gas_supply;
+        for call in &newly_queued_syscalls {
+            if call.paid_gas() == 0 {
+                continue;
+            }
+            let payer = call
+                .execution()
+                .map_or(call.caller_account(), |e| e.debited_account);
+            let balance = staged_accounts
+                .get(&payer)
+                .ok_or("missing refund payer")?
+                .total_gas();
+            let total = reserved.entry(payer).or_insert(balance);
+            *total = total
+                .checked_add(call.paid_gas())
+                .ok_or("insufficient refund headroom")?;
+            gas_with_refunds = gas_with_refunds
+                .checked_add(call.paid_gas())
+                .ok_or("insufficient supply headroom")?;
         }
 
         // =========================================================================
@@ -7793,15 +8479,12 @@ impl QuantumTrustChain {
         ) {
             Ok(v) => v,
             Err(e) => {
-                // Never lose queued syscalls on an (overflow-only) settlement failure.
-                self.pending_syscalls = ready_syscalls;
                 return Err(e);
             }
         };
         let new_cum_slashed = match self.cumulative_slashed_uqtn.checked_add(block_slashed_uqtn) {
             Some(v) => v,
             None => {
-                self.pending_syscalls = ready_syscalls;
                 return Err("cumulative slash overflow".into());
             }
         };
@@ -7812,7 +8495,6 @@ impl QuantumTrustChain {
         );
         let (Some(new_cum_gas_minted), Some(new_cum_gas_consumed), Some(new_cum_gas_refunded)) = cum
         else {
-            self.pending_syscalls = ready_syscalls;
             return Err("cumulative gas accounting overflow".into());
         };
 
@@ -7824,9 +8506,11 @@ impl QuantumTrustChain {
         self.identity_registry = staged_identities;
         self.used_dacme_attestations = staged_used_dacme;
         self.l2_signers = staged_l2_signers;
+        self.threshold_history = staged_history;
         self.committee_epochs = staged_committee_epochs;
         self.processed_fraud_proofs = staged_processed_fraud_proofs;
         self.next_call_id = staged_next_call_id;
+        self.threshold_accounting = accounting;
         self.gas_rate = staged_gas_rate;
         self.emission_ema = staged_ema;
         self.reserve_rate_votes = staged_reserve_votes;
@@ -7844,9 +8528,17 @@ impl QuantumTrustChain {
             self.completed_receipts.insert(rec.call_id(), rec.clone());
         }
         while self.completed_receipts.len() > MAX_COMPLETED_RECEIPTS {
-            if let Some((evicted_id, _)) = self.completed_receipts.pop_first() {
-                tx_dirty.receipts.insert(evicted_id);
-            }
+            let Some(evicted_id) = self.completed_receipts.keys().copied().find(|id| {
+                !self
+                    .threshold_accounting
+                    .crls
+                    .values()
+                    .any(|v| v.call_id == *id)
+            }) else {
+                break;
+            };
+            self.completed_receipts.remove(&evicted_id);
+            tx_dirty.receipts.insert(evicted_id);
         }
         for pool in [
             self.validator_pool_account,
@@ -8122,6 +8814,7 @@ pub(crate) struct DirtyStateTracker {
     pub dacme_attestations: BTreeSet<Hash256>,
     pub l2_signers: BTreeSet<AccountId>,
     pub committee_epochs: BTreeSet<ThresholdKeySlot>,
+    pub threshold_history: BTreeSet<ByteArray<32>>,
     pub new_fraud_slashes: BTreeSet<(ThresholdKeySlot, u64, u32, AccountId)>,
     pub staking_rewards: BTreeSet<AccountId>,
     pub syscalls: BTreeSet<u64>,
@@ -8140,6 +8833,7 @@ impl DirtyStateTracker {
         self.dacme_attestations.extend(other.dacme_attestations);
         self.l2_signers.extend(other.l2_signers);
         self.committee_epochs.extend(other.committee_epochs);
+        self.threshold_history.extend(other.threshold_history);
         self.new_fraud_slashes.extend(other.new_fraud_slashes);
         self.staking_rewards.extend(other.staking_rewards);
         self.syscalls.extend(other.syscalls);

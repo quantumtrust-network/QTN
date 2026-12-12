@@ -1608,7 +1608,7 @@ pub fn verify_vetkd_ciphertext(
     stmt: &VetKdCiphertextStatement<'_>,
     proof_bytes: &[u8],
 ) -> Result<(), String> {
-    let env: VetKdCiphertextProofEnvelope = postcard::from_bytes(proof_bytes)
+    let env: VetKdCiphertextProofEnvelope = crate::threshold::strict_postcard(proof_bytes)
         .map_err(|e| format!("VETKD_CT_ENVELOPE_DECODE_FAILED: {e}"))?;
     if env.version != 1 {
         return Err(format!("UNSUPPORTED_VETKD_CT_PROOF_VERSION: {}", env.version));

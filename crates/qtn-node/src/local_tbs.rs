@@ -25,18 +25,14 @@ use qtn_core::{
     p2p_node::is_safe_acme_dns_identifier,
     pki_chain::DAcmeReplicaAttestation,
     ring::PK_BYTES,
-    time_util::format_x509_time_from_unix,
-    x509::{
-        build_tbs_certificate_der, build_tbs_crl_der, encode_spki_ml_dsa_65, CertProfile,
-        DistinguishedName, RevokedEntry, TbsCertParams,
-    },
+    x509::{encode_spki_ml_dsa_65, CertProfile, DistinguishedName},
 };
 use sha2::{Digest as Sha2Digest, Sha256};
-use sha3::Sha3_256;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 /// RFC 8659 / CA/B BR maximum CAA check freshness window (`8 hours = 28,800 s`).
-pub const CAA_MAX_AGE_SECS: u64 = 8 * 3_600;
+pub use qtn_core::pki_chain::CAA_MAX_AGE_SECS;
 /// Maximum permitted validity on Track A standard server certificates (`100 days`, CA/B BR).
 pub const MAX_TRACK_A_VALIDITY_DAYS: u64 = 100;
 /// Maximum permitted validity on Track A short-lived CQRP certificates (`7 days`).
@@ -61,43 +57,13 @@ pub struct LocalIssuanceOrder {
     pub dacme_attestations: Vec<DAcmeReplicaAttestation>,
 }
 
-/// Deterministically derives a CA/B BR §7.1 compliant positive 16-byte serial number (`126` bits
-/// of entropy, top 2 bits `0x40` so ASN.1 INTEGER is always positive and fixed-length 16 B) from
-/// the finalized block's proposer CSPRNG `block_entropy` and `(call_id, spki_sha256)`.
-pub fn derive_deterministic_serial(
-    block_entropy: &[u8; 32],
-    call_id: u64,
-    spki_sha256: &[u8; 32],
-) -> [u8; 16] {
-    let mut h = Sha3_256::new();
-    h.update(b"QTN-CERT-SERIAL-V1|");
-    h.update(block_entropy);
-    h.update(call_id.to_be_bytes());
-    h.update(spki_sha256);
-    let digest = h.finalize();
-    let mut serial = [0u8; 16];
-    serial.copy_from_slice(&digest[..16]);
-    serial[0] = (serial[0] & 0x3F) | 0x40;
-    serial
-}
-
-/// Independently verifies Simplex finality, per-SAN dACME quorums, fresh CAA, and WebPKI profile
-/// bounds, then locally reconstructs the exact `TBSCertificate` DER bytes to sign.
-///
-/// If `gateway_claimed_tbs` is provided, rejects immediately unless it matches the locally
-/// reconstructed TBS byte-for-byte (eliminating blind-signing attacks by a compromised gateway).
-pub fn verify_and_reconstruct_leaf_tbs(
-    l1_verifier: &MlDsa65SimplexScheme,
-    finalized_entry: &FinalizedSimplexEntry,
+/// Policy checks alone are never an execution authorization.
+fn validate_leaf_policy(
+    block_unix_secs: u64,
+    block_height: u64,
     dacme_attestor_pks: &BTreeMap<u32, [u8; PK_BYTES]>,
     order: &LocalIssuanceOrder,
-    gateway_claimed_tbs: Option<&[u8]>,
-) -> Result<(Vec<u8>, [u8; 16]), String> {
-    // 1. Verify Commonware Simplex L1 finality certificate (real ML-DSA-65 quorum!).
-    if !verify_finalized_simplex_entry(l1_verifier, finalized_entry) {
-        return Err("NO_BLIND_SIGN: invalid L1 Simplex ML-DSA-65 finality certificate".into());
-    }
-
+) -> Result<(), String> {
     // 2. Fail closed on empty dACME attestor set.
     if dacme_attestor_pks.is_empty() {
         return Err("NO_BLIND_SIGN: empty dACME attestor key set (fail-closed)".into());
@@ -140,8 +106,7 @@ pub fn verify_and_reconstruct_leaf_tbs(
     }
 
     // 4. Verify RFC 8659 CAA freshness against finalized block timestamp (<= 8 hours).
-    let block_unix_secs = finalized_entry.ledger_block.timestamp_unix_ms / 1_000;
-    if order.caa_checked_unix_secs > block_unix_secs.saturating_add(60)
+    if order.caa_checked_unix_secs > block_unix_secs
         || block_unix_secs.saturating_sub(order.caa_checked_unix_secs) > CAA_MAX_AGE_SECS
     {
         return Err(format!(
@@ -153,7 +118,6 @@ pub fn verify_and_reconstruct_leaf_tbs(
     // 5. Independently verify per-SAN dACME quorum of distinct ML-DSA-65 attestors.
     let spki_der = encode_spki_ml_dsa_65(&order.subject_pk);
     let spki_sha256: [u8; 32] = Sha256::digest(&spki_der).into();
-    let block_height = finalized_entry.ledger_block.height;
 
     let mut per_san_attestors: BTreeMap<&str, BTreeSet<u32>> = BTreeMap::new();
     for san in &order.dns_sans {
@@ -175,10 +139,10 @@ pub fn verify_and_reconstruct_leaf_tbs(
         if att.requester_account != Some(order.requester_account) {
             continue;
         }
-        if block_height < att.issued_at_height || block_height > att.expires_at_height {
+        if !att.is_fresh_at(block_height) || att.caa_valid_through(block_unix_secs).is_none() {
             continue;
         }
-        if let Some(set) = per_san_attestors.get_mut(att.domain.as_str()) {
+        if let Some(set) = per_san_attestors.get_mut(att.domain.to_ascii_lowercase().as_str()) {
             set.insert(att.validator_id);
         }
     }
@@ -193,87 +157,115 @@ pub fn verify_and_reconstruct_leaf_tbs(
         }
     }
 
-    // 6. Locally reconstruct exact X.509v3 TBSCertificate DER bytes.
-    let serial = derive_deterministic_serial(
-        &finalized_entry.ledger_block.block_entropy,
-        order.call_id,
-        &spki_sha256,
-    );
-    let not_before = format_x509_time_from_unix(block_unix_secs);
-    let not_after = format_x509_time_from_unix(
-        block_unix_secs
-            .saturating_add(order.validity_days.saturating_mul(86_400).saturating_sub(1)),
-    );
-    let tbs_der = build_tbs_certificate_der(&TbsCertParams {
-        serial_be: serial.to_vec(),
-        issuer: order.issuer_dn.clone(),
-        subject: DistinguishedName {
-            country: String::new(),
-            organization: String::new(),
-            common_name: order.common_name.clone(),
-        },
-        subject_pk: order.subject_pk,
-        not_before_utc: not_before,
-        not_after_utc: not_after,
-        issuer_ski: order.issuer_ski,
-        dns_sans: order.dns_sans.clone(),
-        email_sans: Vec::new(),
-        uri_sans: Vec::new(),
-        profile: order.profile,
-        crl_dp_url: order.cdp_url.clone(),
-        ca_issuers_url: order.aia_issuer_url.clone(),
-        smt_ct_proof_bytes: None,
-    });
-
-    if let Some(claimed) = gateway_claimed_tbs {
-        if claimed != tbs_der.as_slice() {
-            return Err(
-                "NO_BLIND_SIGN: gateway-supplied TBS bytes differ from local reconstruction".into(),
-            );
-        }
-    }
-
-    Ok((tbs_der, serial))
+    Ok(())
 }
 
-/// Independently verifies Simplex finality and reconstructs a canonical X.509v2 CRL `TBSCertList`
-/// locally from finalized ledger revocation entries (`RFC 5280`, 7-day validity, monotonic
-/// `cRLNumber`).
-pub fn verify_and_reconstruct_crl_tbs(
+/// Use only the attestors pinned in the signed genesis and the evidence
+/// committed by this order. Domain control and CAA must both still be valid.
+pub(crate) fn verify_order_policy(
+    call: &qtn_core::chain_kernel::QueuedThresholdSyscall,
+    spec: &qtn_core::orders::AuthorizedOrderSpec,
+    height: u64,
+    now: u64,
+    keys: &BTreeMap<u32, [u8; PK_BYTES]>,
+    attestations: &[DAcmeReplicaAttestation],
+) -> Result<(), String> {
+    let order = LocalIssuanceOrder {
+        requester_account: call.caller_account(),
+        call_id: call.call_id(),
+        issuer_dn: DistinguishedName {
+            country: spec.issuer_country.clone(),
+            organization: spec.issuer_org.clone(),
+            common_name: spec.issuer_cn.clone(),
+        },
+        issuer_ski: *spec.issuer_ski,
+        common_name: spec.common_name.clone(),
+        dns_sans: spec.dns_sans.clone(),
+        subject_pk: *spec.subject_pk,
+        profile: CertProfile::EndEntityTlsServer,
+        shortlived: spec.validity_days == 7,
+        validity_days: spec.validity_days,
+        caa_checked_unix_secs: spec
+            .caa_valid_through_secs
+            .checked_sub(CAA_MAX_AGE_SECS)
+            .ok_or("invalid CAA deadline")?,
+        cdp_url: Some(spec.cdp.clone()),
+        aia_issuer_url: Some(spec.aia.clone()),
+        dacme_attestations: attestations.to_vec(),
+    };
+    validate_leaf_policy(now, height, keys, &order)
+}
+
+/// The proof-bearing authorization is consumed. An empty certified block with
+/// an externally supplied order cannot authorize a signature.
+pub fn verify_and_reconstruct_leaf_tbs(
     l1_verifier: &MlDsa65SimplexScheme,
     finalized_entry: &FinalizedSimplexEntry,
-    issuer_dn: &DistinguishedName,
-    issuer_ski: &[u8; 20],
-    crl_number: u64,
-    revoked_entries: &[RevokedEntry],
+    dacme_attestor_pks: &BTreeMap<u32, [u8; PK_BYTES]>,
+    order: &LocalIssuanceOrder,
+    authorized: Option<crate::authorization::VerifiedOrder>,
     gateway_claimed_tbs: Option<&[u8]>,
-) -> Result<Vec<u8>, String> {
+) -> Result<(Vec<u8>, [u8; 16]), String> {
     if !verify_finalized_simplex_entry(l1_verifier, finalized_entry) {
         return Err("NO_BLIND_SIGN: invalid L1 Simplex ML-DSA-65 finality certificate".into());
     }
-    if crl_number == 0 {
-        return Err("NO_BLIND_SIGN: cRLNumber must be >= 1".into());
+    validate_leaf_policy(
+        finalized_entry.ledger_block.timestamp_unix_ms / 1000,
+        finalized_entry.height,
+        dacme_attestor_pks,
+        order,
+    )?;
+    let verified = authorized.ok_or("NO_BLIND_SIGN: current order proof required")?;
+    if verified.head() != crate::consensus_node::digest_bytes(&finalized_entry.digest) {
+        return Err("NO_BLIND_SIGN: head mismatch".into());
     }
-    let this_unix = finalized_entry.ledger_block.timestamp_unix_ms / 1_000;
-    let next_unix = this_unix.saturating_add(7 * 86_400);
-    let this_utc = format_x509_time_from_unix(this_unix);
-    let next_utc = format_x509_time_from_unix(next_unix);
-    let tbs_crl = build_tbs_crl_der(
-        issuer_dn,
-        issuer_ski,
-        &this_utc,
-        &next_utc,
-        crl_number,
-        revoked_entries,
-    );
-    if let Some(claimed) = gateway_claimed_tbs {
-        if claimed != tbs_crl.as_slice() {
-            return Err(
-                "NO_BLIND_SIGN: gateway-supplied CRL TBS differs from local reconstruction".into(),
-            );
-        }
+    let call = verified.into_call()?;
+    let e = call.execution().ok_or("unapproved order")?;
+    let spec = e.spec.as_ref().ok_or("not a leaf order")?;
+    if call.call_id() != order.call_id
+        || call.caller_account() != order.requester_account
+        || *spec.subject_pk != order.subject_pk
+        || spec.common_name != order.common_name
+        || spec.dns_sans != order.dns_sans
+        || spec.issuer_country != order.issuer_dn.country
+        || spec.issuer_org != order.issuer_dn.organization
+        || spec.issuer_cn != order.issuer_dn.common_name
+        || *spec.issuer_ski != order.issuer_ski
+        || spec.validity_days != order.validity_days
+        || order.shortlived != (spec.validity_days == 7)
+        || !matches!(order.profile, CertProfile::EndEntityTlsServer)
+        || order.cdp_url.as_ref() != Some(&spec.cdp)
+        || order.aia_issuer_url.as_ref() != Some(&spec.aia)
+        || *spec.authorization_digest
+            != qtn_zk::threshold::hash("DacmeEvidence", &order.dacme_attestations)?
+    {
+        return Err("NO_BLIND_SIGN: mismatched authorization".into());
     }
-    Ok(tbs_crl)
+    let tbs = qtn_core::orders::build_canonical_order_tbs_v2(&e.context, spec)?;
+    if gateway_claimed_tbs.is_some_and(|claimed| claimed != tbs) {
+        return Err("NO_BLIND_SIGN: TBS mismatch".into());
+    }
+    Ok((
+        tbs,
+        spec.registration
+            .serial_bytes
+            .as_ref()
+            .try_into()
+            .map_err(|_| "bad serial")?,
+    ))
+}
+
+/// Validates complete, serial-ordered revocations against a proven pending
+/// CRL. A different list, issuer or number changes the committed digest.
+pub fn verify_and_reconstruct_crl_tbs(
+    authorization: crate::authorization::VerifiedOrder,
+    revocations: &[qtn_core::x509::RevokedEntry],
+) -> Result<Vec<u8>, String> {
+    let call = authorization.into_call()?;
+    call.execution()
+        .and_then(|e| e.crl.as_ref())
+        .ok_or("missing CRL authorization")?
+        .reconstruct(revocations)
 }
 
 #[cfg(test)]
@@ -319,11 +311,14 @@ mod tests {
                 .unwrap()
             })
             .collect();
-        let verifier =
-            MlDsa65SimplexScheme::verifier(default_simplex_namespace(), participants);
+        let verifier = MlDsa65SimplexScheme::verifier(default_simplex_namespace(), participants);
 
-        let template =
-            QtnGenesisTemplate::deterministic("qtn-tbs-test", 0x7B5, ts_ms - 2_000, BTreeMap::new());
+        let template = QtnGenesisTemplate::deterministic(
+            "qtn-tbs-test",
+            0x7B5,
+            ts_ms - 2_000,
+            BTreeMap::new(),
+        );
         let mut chain = template
             .instantiate_chain(&template.genesis_snapshot)
             .unwrap();
@@ -356,7 +351,11 @@ mod tests {
             expected_header_hash: ByteArray::new(ledger_block.header_hash()),
         };
         let digest = sblk.digest();
-        let prop = Proposal::new(Round::new(Epoch::new(0), View::new(1)), View::new(0), digest);
+        let prop = Proposal::new(
+            Round::new(Epoch::new(0), View::new(1)),
+            View::new(0),
+            digest,
+        );
         let atts = [0usize, 1, 2].map(|i| {
             schemes[i]
                 .sign::<Sha256Digest>(SimplexSubject::Finalize { proposal: &prop })
@@ -398,12 +397,11 @@ mod tests {
         let (sub_pk, _) = ml_dsa_65::KG::keygen_from_seed(&[0x77; 32]);
         let sub_pk_bytes = sub_pk.into_bytes();
         let spki_hash: [u8; 32] = Sha256::digest(encode_spki_ml_dsa_65(&sub_pk_bytes)).into();
-        let requester =
-            derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &sub_pk_bytes, 0);
+        let requester = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &sub_pk_bytes, 0);
 
         let atts: Vec<_> = (1..=9u32)
             .map(|id| {
-                DAcmeReplicaAttestation::sign_bound(
+                DAcmeReplicaAttestation::sign_bound_at(
                     id,
                     "edge.quantumtrust.network".into(),
                     true,
@@ -413,6 +411,7 @@ mod tests {
                     1,
                     100,
                     1,
+                    now_secs - 60,
                     &att_sks[&id],
                 )
             })
@@ -439,63 +438,73 @@ mod tests {
             dacme_attestations: atts,
         };
 
-        // 1. Happy path: reconstructs canonical TBS & deterministic serial.
-        let (tbs, serial) =
-            verify_and_reconstruct_leaf_tbs(&verifier, &entry, &att_pks, &order, None).unwrap();
-        assert!(!tbs.is_empty());
-        assert_eq!(serial[0] & 0xC0, 0x40);
+        validate_leaf_policy(now_secs, 1, &att_pks, &order).unwrap();
+        use crate::finality_wire::FinalityPacket;
+        let wire = FinalityPacket::encode(&entry).unwrap();
+        let decoded = FinalityPacket::verify(&wire, &verifier, "qtn-tbs-test", 1, &[]).unwrap();
+        assert_eq!(decoded.digest, entry.digest);
+        assert!(FinalityPacket::verify(&wire, &verifier, "other-chain", 1, &[]).is_err());
+        assert!(FinalityPacket::verify(&wire, &verifier, "qtn-tbs-test", 2, &[]).is_err());
+        let mut tampered = order.clone();
+        tampered.dacme_attestations[0].caa_checked_unix_secs += 1;
+        assert!(validate_leaf_policy(now_secs, 1, &att_pks, &tampered).is_err());
+        let end = now_secs - 60 + CAA_MAX_AGE_SECS;
+        validate_leaf_policy(end, 1, &att_pks, &order).unwrap();
+        // A caller-provided fresh timestamp cannot extend a signed observation.
+        tampered = order.clone();
+        tampered.caa_checked_unix_secs = end;
+        assert!(validate_leaf_policy(end + 1, 1, &att_pks, &tampered).is_err());
         assert!(
-            verify_and_reconstruct_leaf_tbs(&verifier, &entry, &att_pks, &order, Some(&tbs))
-                .is_ok()
+            verify_and_reconstruct_leaf_tbs(&verifier, &entry, &att_pks, &order, None, None)
+                .unwrap_err()
+                .contains("current order proof")
         );
-
-        // 2. Compromised gateway substitutes rogue TBS -> blocked!
-        let mut rogue_tbs = tbs.clone();
-        rogue_tbs[0] ^= 0xFF;
-        assert!(verify_and_reconstruct_leaf_tbs(
-            &verifier,
-            &entry,
-            &att_pks,
-            &order,
-            Some(&rogue_tbs),
-        )
-        .unwrap_err()
-        .contains("differ from local reconstruction"));
+        let mut substituted = entry.clone();
+        substituted.ledger_block.block_entropy[0] ^= 1;
+        assert!(!verify_finalized_simplex_entry(&verifier, &substituted));
+        let mut wrong_root = entry.clone();
+        wrong_root.ledger_block.state_root[0] ^= 1;
+        assert!(!verify_finalized_simplex_entry(&verifier, &wrong_root));
 
         // 3. Stale CAA (> 8 h) -> blocked!
         let mut stale_caa = order.clone();
         stale_caa.caa_checked_unix_secs = now_secs - CAA_MAX_AGE_SECS - 10;
-        assert!(
-            verify_and_reconstruct_leaf_tbs(&verifier, &entry, &att_pks, &stale_caa, None)
-                .unwrap_err()
-                .contains("CAA check timestamp")
-        );
+        assert!(verify_and_reconstruct_leaf_tbs(
+            &verifier, &entry, &att_pks, &stale_caa, None, None
+        )
+        .unwrap_err()
+        .contains("CAA check timestamp"));
 
         // 4. Insufficient dACME quorum (8 < 9) -> blocked!
         let mut low_quorum = order.clone();
         low_quorum.dacme_attestations.pop();
-        assert!(
-            verify_and_reconstruct_leaf_tbs(&verifier, &entry, &att_pks, &low_quorum, None)
-                .unwrap_err()
-                .contains("8/9 verified dACME")
-        );
+        assert!(verify_and_reconstruct_leaf_tbs(
+            &verifier,
+            &entry,
+            &att_pks,
+            &low_quorum,
+            None,
+            None
+        )
+        .unwrap_err()
+        .contains("8/9 verified dACME"));
 
         // 5. Oversized Track A lifetime (> 100 d) -> blocked!
         let mut long_life = order.clone();
         long_life.validity_days = 101;
-        assert!(
-            verify_and_reconstruct_leaf_tbs(&verifier, &entry, &att_pks, &long_life, None)
-                .unwrap_err()
-                .contains("exceeds 1..=100d")
-        );
+        assert!(verify_and_reconstruct_leaf_tbs(
+            &verifier, &entry, &att_pks, &long_life, None, None
+        )
+        .unwrap_err()
+        .contains("exceeds 1..=100d"));
 
         // 6. Tampered Simplex finality digest -> blocked!
         let mut bad_entry = entry.clone();
         bad_entry.view = 99;
-        assert!(
-            verify_and_reconstruct_leaf_tbs(&verifier, &bad_entry, &att_pks, &order, None)
-                .unwrap_err()
-                .contains("invalid L1 Simplex")
-        );
+        assert!(verify_and_reconstruct_leaf_tbs(
+            &verifier, &bad_entry, &att_pks, &order, None, None
+        )
+        .unwrap_err()
+        .contains("invalid L1 Simplex"));
     }
 }

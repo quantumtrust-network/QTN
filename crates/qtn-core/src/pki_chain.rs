@@ -50,6 +50,7 @@ const DACME_ATT_CTX: &[u8] = b"qtn-dacme-chain-attest-v3";
 /// Maximum validity window of a `dACME` validator attestation (`14,400` 2 s slots = 8 hours,
 /// aligned with the CA/B BR §3.2.2.8 CAA reuse limit).
 pub const DACME_ATTESTATION_MAX_TTL_BLOCKS: u64 = 14_400;
+pub const CAA_MAX_AGE_SECS: u64 = 8 * 3_600;
 
 /// Multi-vantage `dACME` domain validation attestation signed by validator `validator_id`.
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
@@ -82,12 +83,14 @@ pub struct DAcmeReplicaAttestation {
     #[cbor(key = 10)]
     #[serde(default)]
     pub nonce: u64,
+    #[cbor(key = 11)]
+    pub caa_checked_unix_secs: u64,
 }
 
 impl DAcmeReplicaAttestation {
     pub fn canonical_message(&self) -> Vec<u8> {
         let mut buf = Vec::with_capacity(144);
-        buf.extend_from_slice(b"QTN-DACME-CHAIN-V4|");
+        buf.extend_from_slice(b"QTN-DACME-CHAIN-V21|");
         buf.extend_from_slice(&self.validator_id.to_be_bytes());
         buf.extend_from_slice(&(self.domain.len() as u32).to_be_bytes());
         buf.extend_from_slice(self.domain.as_bytes());
@@ -104,13 +107,14 @@ impl DAcmeReplicaAttestation {
             None => buf.push(0),
         }
         buf.extend_from_slice(&self.nonce.to_be_bytes());
+        buf.extend_from_slice(&self.caa_checked_unix_secs.to_be_bytes());
         buf
     }
 
-    /// Unique replay-protection digest (`SHA3-256("QTN-DACME-DIGEST-V4|" || canonical_message)`).
+    /// Unique replay-protection digest (`SHA3-256("QTN-DACME-DIGEST-V21|" || canonical_message)`).
     pub fn digest(&self) -> Hash256 {
         let mut h = <sha3::Sha3_256 as sha3::Digest>::new();
-        sha3::Digest::update(&mut h, b"QTN-DACME-DIGEST-V4|");
+        sha3::Digest::update(&mut h, b"QTN-DACME-DIGEST-V21|");
         sha3::Digest::update(&mut h, self.canonical_message());
         sha3::Digest::finalize(h).into()
     }
@@ -122,6 +126,12 @@ impl DAcmeReplicaAttestation {
             && at_height <= self.expires_at_height
             && self.expires_at_height.saturating_sub(self.issued_at_height)
                 <= DACME_ATTESTATION_MAX_TTL_BLOCKS
+    }
+
+    pub fn caa_valid_through(&self, now: u64) -> Option<u64> {
+        let checked = self.caa_checked_unix_secs;
+        let expires = checked.checked_add(CAA_MAX_AGE_SECS)?;
+        (self.caa_authorized && checked != 0 && checked <= now && now <= expires).then_some(expires)
     }
 
     /// Signs a fresh, account-bound, single-use `dACME` attestation for on-chain redemption.
@@ -138,6 +148,36 @@ impl DAcmeReplicaAttestation {
         nonce: u64,
         validator_sk: &ml_dsa_65::PrivateKey,
     ) -> Self {
+        Self::sign_bound_at(
+            validator_id,
+            domain,
+            caa_authorized,
+            challenge_verified,
+            spki_sha256,
+            requester_account,
+            issued_at_height,
+            expires_at_height,
+            nonce,
+            0,
+            validator_sk,
+        )
+    }
+
+    /// Signed-genesis orders require the actual time of the CAA observation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_bound_at(
+        validator_id: NodeId,
+        domain: String,
+        caa_authorized: bool,
+        challenge_verified: bool,
+        spki_sha256: Hash256,
+        requester_account: AccountId,
+        issued_at_height: u64,
+        expires_at_height: u64,
+        nonce: u64,
+        caa_checked_unix_secs: u64,
+        validator_sk: &ml_dsa_65::PrivateKey,
+    ) -> Self {
         let mut att = Self {
             validator_id,
             domain: domain.to_lowercase(),
@@ -149,6 +189,7 @@ impl DAcmeReplicaAttestation {
             expires_at_height,
             requester_account: Some(requester_account),
             nonce,
+            caa_checked_unix_secs,
         };
         let msg = att.canonical_message();
         att.signature = ByteBuf::from(
@@ -181,6 +222,7 @@ impl DAcmeReplicaAttestation {
             expires_at_height: DACME_ATTESTATION_MAX_TTL_BLOCKS,
             requester_account: None,
             nonce: 0,
+            caa_checked_unix_secs: 0,
         };
         let msg = att.canonical_message();
         att.signature = ByteBuf::from(
@@ -331,6 +373,12 @@ impl ThresholdCaCommittee {
         msg: &[u8],
         ctx: &[u8],
     ) -> Result<([u8; SIG_BYTES], usize), String> {
+        if ctx.len() > 255
+            || self.transcript.threshold < 2
+            || signer_set.len() != self.transcript.threshold
+        {
+            return Err("invalid threshold signing inputs".into());
+        }
         validate_signer_set(signer_set, self.transcript.threshold)?;
         if let Some(missing) = signer_set.iter().find(|id| !self.replicas.contains_key(id)) {
             return Err(format!("signer {} is not a member of committee {}", missing, self.name));
@@ -437,7 +485,7 @@ impl QuantumTrustPkiBlockchain {
         out
     }
 
-    fn genesis_dns() -> (DistinguishedName, DistinguishedName) {
+    pub(crate) fn genesis_dns() -> (DistinguishedName, DistinguishedName) {
         (
             DistinguishedName {
                 country: "SG".to_string(),

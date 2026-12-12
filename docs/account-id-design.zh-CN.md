@@ -2,7 +2,7 @@
 
 **[English](account-id-design.md) | [简体中文](account-id-design.zh-CN.md)** · [白皮书](whitepaper.zh-CN.md) · [协议与密码学蓝图](blueprint.zh-CN.md) · [治理与权责规范](governance-and-roles.zh-CN.md) · [用户与开发者指南](user-guide.zh-CN.md) · [API 参考](api-reference.md)
 
-本文档是 **QuantumTrust `AccountId`** 的唯一权威规范（`qtn-core v0.5.0`，`STORAGE_SCHEMA_VERSION = 11`）。
+本文档是 **QuantumTrust `AccountId`** 的唯一权威规范（`qtn-core v0.5.0`，`STORAGE_SCHEMA_VERSION = 12`）。
 
 ---
 
@@ -324,7 +324,7 @@ sequenceDiagram
 | `QTN-ACCOUNT-POP-V5\|` | `RegisterAccount` `COSE_Sign1` PoP 载荷摘要 |
 | `QTN-COSE-POP-V5\|` | `RegisterAccount` `COSE_Sign1` PoP `external_aad` |
 | `QTN-ACCT-V6\|` | `AccountState::canonical_hash()` |
-| `QTN-STATE-V8\|<NS>\|` | 统一 14 命名空间 `QtnStateDb` / `V8` 状态键域分离前缀（[RFC-002](storage-architecture-rfc.zh-CN.md)） |
+| `QTN-STATE-V8\|<NS>\|` | 统一 15 命名空间 `QtnStateDb` / `V8` 状态键域分离前缀（[RFC-002](storage-architecture-rfc.zh-CN.md)） |
 | `QTN-STATE-ROOT-V8\|` | 单机 `V8` 状态根域标签（绑定 `(leaf_count, merkle_root)`） |
 | `QTN-STATE-LEAF-V8\|` / `QTN-STATE-NODE-V8\|` | 单机 `V8` 二叉 Merkle 叶子与内部节点域标签（`state_delta.rs`） |
 | `QTN-PASSKEY-TX-V5\|` | `SignedPasskeyTx::signing_digest()` |

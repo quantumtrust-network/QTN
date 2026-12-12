@@ -170,7 +170,7 @@ impl Default for GatewayConfig {
 }
 
 impl GatewayConfig {
-    /// Single-host developer profile (`qtn-core --serve --dev`): loopback HTTP-01, devnet faucet,
+    /// Single-host developer profile (`qtn-core --serve --dev-single-host-direct-sign --dev`): loopback HTTP-01, devnet faucet,
     /// ACME welcome grant and the well-known devnet EAB sponsor key. NEVER expose such a node.
     pub fn devnet_local() -> Self {
         let mut cfg = Self::default();
@@ -524,7 +524,7 @@ fn compute_rfc9773_cert_id(aki_20: &[u8; 20], serial_be: &[u8]) -> String {
 const MAX_CONSENSUS_SIGS_IN_MEMORY: usize = 256;
 
 /// Maximum age of a CAA check at issuance time (CA/B Forum BR §3.2.2.8: 8 hours).
-const CAA_MAX_AGE_SECS: u64 = 8 * 3_600;
+const CAA_MAX_AGE_SECS: u64 = crate::pki_chain::CAA_MAX_AGE_SECS;
 
 /// `nextUpdate - thisUpdate` of both CRLs (days).
 pub const CRL_VALIDITY_DAYS: u64 = 7;
@@ -3043,6 +3043,7 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
                     "updatedAtHeight": r.updated_at_height,
                     "expiresAtHeight": r.expires_at_height,
                     "status": match r.status {
+                        CertLifecycleStatus::PendingIssuance { call_id } => json!({"pending": call_id}),
                         CertLifecycleStatus::Active => json!("active"),
                         CertLifecycleStatus::Revoked { reason_code } => json!({"revoked": reason_code}),
                     },

@@ -34,6 +34,15 @@ pub const MAX_PENDING_SYSTEM_OPS: usize = 1_024;
 /// always names the same field).
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub enum SystemOp {
+    /// Validated during the transaction block's second stage, after revocations.
+    Threshold {
+        #[cbor(key = 26)]
+        command: crate::threshold::Command,
+    },
+    EnqueueGatewayOrder {
+        #[cbor(key = 27)]
+        order: crate::threshold::GatewayOrder,
+    },
     /// Devnet faucet credit (opens the account when `opening` is given).
     FaucetCredit {
         #[cbor(key = 1)]
@@ -164,6 +173,8 @@ impl SystemOp {
     /// Short name for explorers and block summaries.
     pub fn kind(&self) -> &'static str {
         match self {
+            Self::Threshold { .. } => "Threshold",
+            Self::EnqueueGatewayOrder { .. } => "EnqueueGatewayOrder",
             Self::FaucetCredit { .. } => "FaucetCredit",
             Self::RegisterAccount { .. } => "RegisterAccount",
             Self::SeedSponsorAccount { .. } => "SeedSponsorAccount",
@@ -271,6 +282,16 @@ impl QuantumTrustChain {
             }
         };
         match &op {
+            SystemOp::EnqueueGatewayOrder { .. } => {
+                if dirty.is_none() {
+                    return Err("gateway orders require a Simplex block".into());
+                }
+            }
+            SystemOp::Threshold { command } => {
+                if dirty.is_none() || command.call_id == 0 {
+                    return Err("threshold commands require a Simplex block".into());
+                }
+            }
             SystemOp::FaucetCredit {
                 account,
                 opening,
@@ -347,6 +368,13 @@ impl QuantumTrustChain {
                 future_height(*height)?;
                 if **record_key != cert_smt_key(&self.ica_ski, &record.serial_bytes) {
                     return Err("INVALID_SYSTEM_OP: record_key != cert_smt_key(ica_ski, serial)".into());
+                }
+                if self.smt_ct.records.contains_key(&**record_key)
+                    || self
+                        .cert_owners
+                        .contains_key(record.serial_bytes.as_slice())
+                {
+                    return Err("SERIAL_ALREADY_REGISTERED".into());
                 }
                 self.smt_ct
                     .try_upsert_record(**record_key, record.clone(), *height)

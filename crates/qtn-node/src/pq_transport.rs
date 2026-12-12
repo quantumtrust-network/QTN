@@ -45,6 +45,7 @@ pub const CH_DACME: u64 = 4;
 pub const CH_RESHARE: u64 = 5;
 pub const CH_SIGNING: u64 = 6;
 pub const CH_MPC_OFFLINE: u64 = 7;
+pub const CH_VETKD: u64 = 8;
 
 /// FIPS 203 `ML-KEM-768` encapsulation key size (`1,184 B`).
 const ML_KEM_EK_BYTES: usize = ml_kem_768::EK_LEN;

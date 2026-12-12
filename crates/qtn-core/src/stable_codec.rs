@@ -536,6 +536,9 @@ pub struct CtCertRecordRepr {
     #[cbor(key = 7)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revoked_reason: Option<u8>,
+    #[cbor(key = 8)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_call: Option<u64>,
 }
 
 impl StableCodec for CtCertRecord {
@@ -543,7 +546,7 @@ impl StableCodec for CtCertRecord {
 
     fn to_repr(&self) -> Result<Self::Repr, String> {
         let revoked_reason = match self.status {
-            CertLifecycleStatus::Active => None,
+            CertLifecycleStatus::Active | CertLifecycleStatus::PendingIssuance { .. } => None,
             CertLifecycleStatus::Revoked { reason_code } => Some(reason_code),
         };
         Ok(CtCertRecordRepr {
@@ -554,13 +557,21 @@ impl StableCodec for CtCertRecord {
             updated_at_height: self.updated_at_height,
             expires_at_height: self.expires_at_height,
             revoked_reason,
+            pending_call: match self.status {
+                CertLifecycleStatus::PendingIssuance { call_id } => Some(call_id),
+                _ => None,
+            },
         })
     }
 
     fn from_repr(repr: Self::Repr) -> Result<Self, String> {
-        let status = match repr.revoked_reason {
-            None => CertLifecycleStatus::Active,
-            Some(reason_code) => CertLifecycleStatus::Revoked { reason_code },
+        let status = match (repr.revoked_reason, repr.pending_call) {
+            (None, None) => CertLifecycleStatus::Active,
+            (Some(reason_code), None) => CertLifecycleStatus::Revoked { reason_code },
+            (None, Some(call_id)) if call_id > 0 && call_id < 1 << 56 => {
+                CertLifecycleStatus::PendingIssuance { call_id }
+            }
+            _ => return Err("invalid pending CT status".into()),
         };
         Ok(Self {
             serial_bytes: repr.serial_bytes,
@@ -939,6 +950,8 @@ pub struct QueuedThresholdSyscallRepr {
     #[cbor(key = 12)]
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub paid_gas: u64,
+    #[cbor(key = 13)]
+    pub execution: Option<crate::threshold::PendingSyscallEntry>,
 }
 
 impl StableCodec for QueuedThresholdSyscall {
@@ -955,6 +968,7 @@ impl StableCodec for QueuedThresholdSyscall {
                 ciphertext,
                 tpk,
                 paid_gas,
+                execution,
             } => Ok(QueuedThresholdSyscallRepr {
                 kind: 1,
                 call_id: *call_id,
@@ -968,6 +982,7 @@ impl StableCodec for QueuedThresholdSyscall {
                 serial_be: None,
                 tbs_der: None,
                 paid_gas: *paid_gas,
+                execution: execution.clone(),
             }),
             Self::ThresholdX509Sign {
                 call_id,
@@ -977,6 +992,7 @@ impl StableCodec for QueuedThresholdSyscall {
                 serial_be,
                 tbs_der,
                 paid_gas,
+                execution,
             } => Ok(QueuedThresholdSyscallRepr {
                 kind: 2,
                 call_id: *call_id,
@@ -990,6 +1006,7 @@ impl StableCodec for QueuedThresholdSyscall {
                 serial_be: Some(serial_be.clone()),
                 tbs_der: Some(tbs_der.clone()),
                 paid_gas: *paid_gas,
+                execution: execution.clone(),
             }),
         }
     }
@@ -1007,6 +1024,7 @@ impl StableCodec for QueuedThresholdSyscall {
                 ciphertext: repr.ciphertext.ok_or("VetKdDerive missing ciphertext")?,
                 tpk: repr.tpk.ok_or("VetKdDerive missing tpk")?,
                 paid_gas: repr.paid_gas,
+                execution: repr.execution,
             }),
             2 => Ok(Self::ThresholdX509Sign {
                 call_id: repr.call_id,
@@ -1016,6 +1034,7 @@ impl StableCodec for QueuedThresholdSyscall {
                 serial_be: repr.serial_be.ok_or("ThresholdX509Sign missing serial_be")?,
                 tbs_der: repr.tbs_der.ok_or("ThresholdX509Sign missing tbs_der")?,
                 paid_gas: repr.paid_gas,
+                execution: repr.execution,
             }),
             other => Err(format!("unknown QueuedThresholdSyscall kind {}", other)),
         }
@@ -1058,6 +1077,8 @@ pub struct ThresholdSyscallReceiptRepr {
     #[cbor(key = 12)]
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub refunded_gas: u64,
+    #[cbor(key = 13)]
+    pub debited_account: Option<AccountId>,
 }
 
 impl StableCodec for ThresholdSyscallReceipt {
@@ -1065,6 +1086,49 @@ impl StableCodec for ThresholdSyscallReceipt {
 
     fn to_repr(&self) -> Result<Self::Repr, String> {
         match self {
+            Self::Expired {
+                call_id,
+                completed_height,
+                caller_account,
+                debited_account,
+                refunded_gas,
+            } => Ok(ThresholdSyscallReceiptRepr {
+                kind: 5,
+                call_id: *call_id,
+                completed_height: *completed_height,
+                enforced_scope: None,
+                identity: None,
+                aggregated_share: None,
+                serial_bytes: None,
+                cert_der: None,
+                winning_slot: None,
+                caller_account: Some(*caller_account),
+                debited_account: Some(*debited_account),
+                error: None,
+                refunded_gas: *refunded_gas,
+            }),
+            Self::CrlPublished {
+                call_id,
+                completed_height,
+                crl,
+                signature,
+            } => Ok(ThresholdSyscallReceiptRepr {
+                debited_account: None,
+                kind: 4,
+                call_id: *call_id,
+                completed_height: *completed_height,
+                enforced_scope: None,
+                identity: None,
+                aggregated_share: None,
+                serial_bytes: None,
+                cert_der: Some(ByteBuf::from(
+                    cbor2::to_canonical_vec(&(crl, signature)).map_err(|e| e.to_string())?,
+                )),
+                winning_slot: None,
+                caller_account: None,
+                error: None,
+                refunded_gas: 0,
+            }),
             Self::VetKdDerived {
                 call_id,
                 completed_height,
@@ -1072,6 +1136,7 @@ impl StableCodec for ThresholdSyscallReceipt {
                 identity,
                 aggregated_share,
             } => Ok(ThresholdSyscallReceiptRepr {
+                debited_account: None,
                 kind: 1,
                 call_id: *call_id,
                 completed_height: *completed_height,
@@ -1092,6 +1157,7 @@ impl StableCodec for ThresholdSyscallReceipt {
                 cert_der,
                 winning_slot,
             } => Ok(ThresholdSyscallReceiptRepr {
+                debited_account: None,
                 kind: 2,
                 call_id: *call_id,
                 completed_height: *completed_height,
@@ -1112,6 +1178,7 @@ impl StableCodec for ThresholdSyscallReceipt {
                 error,
                 refunded_gas,
             } => Ok(ThresholdSyscallReceiptRepr {
+                debited_account: None,
                 kind: 3,
                 call_id: *call_id,
                 completed_height: *completed_height,
@@ -1130,6 +1197,26 @@ impl StableCodec for ThresholdSyscallReceipt {
 
     fn from_repr(repr: Self::Repr) -> Result<Self, String> {
         match repr.kind {
+            5 => Ok(Self::Expired {
+                call_id: repr.call_id,
+                completed_height: repr.completed_height,
+                caller_account: repr.caller_account.ok_or("missing caller")?,
+                debited_account: repr.debited_account.ok_or("missing payer")?,
+                refunded_gas: repr.refunded_gas,
+            }),
+            4 => {
+                let (crl, signature): (crate::orders::CrlOrder, ByteBuf) =
+                    qtn_zk::threshold::decode(&repr.cert_der.ok_or("no CRL receipt")?, 8192)?;
+                if signature.len() != crate::ring::SIG_BYTES {
+                    return Err("wrong CRL signature length".into());
+                }
+                Ok(Self::CrlPublished {
+                    call_id: repr.call_id,
+                    completed_height: repr.completed_height,
+                    crl,
+                    signature,
+                })
+            }
             1 => Ok(Self::VetKdDerived {
                 call_id: repr.call_id,
                 completed_height: repr.completed_height,
@@ -1282,6 +1369,10 @@ pub struct ChainLedgerSnapshotRepr {
     pub smt_snapshot: SmtTreeSnapshotRepr,
     #[cbor(key = 10)]
     pub next_call_id: u64,
+    #[cbor(key = 32)]
+    pub threshold_accounting: crate::threshold::Accounting,
+    #[cbor(key = 33)]
+    pub threshold_history: crate::threshold_history::History,
     #[cbor(key = 11)]
     pub next_bundle_id: u64,
     #[cbor(key = 12)]
@@ -1383,6 +1474,8 @@ impl StableCodec for ChainLedgerSnapshot {
             cert_owners: self.cert_owners.iter().cloned().collect(),
             smt_snapshot: self.smt_snapshot.to_repr()?,
             next_call_id: self.next_call_id,
+            threshold_accounting: self.threshold_accounting.clone(),
+            threshold_history: self.threshold_history.clone(),
             next_bundle_id: self.next_bundle_id,
             last_block_header_hash: self.last_block_header_hash,
             block_summaries,
@@ -1435,6 +1528,8 @@ impl StableCodec for ChainLedgerSnapshot {
             cert_owners: repr.cert_owners.into_iter().collect(),
             smt_snapshot: SmtTreeSnapshot::from_repr(repr.smt_snapshot)?,
             next_call_id: repr.next_call_id,
+            threshold_accounting: repr.threshold_accounting,
+            threshold_history: repr.threshold_history,
             next_bundle_id: repr.next_bundle_id,
             last_block_header_hash: repr.last_block_header_hash,
             block_summaries,

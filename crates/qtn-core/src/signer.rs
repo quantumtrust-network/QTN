@@ -27,10 +27,9 @@
 //! > cluster. However, the full-rank commitments are perfectly hiding over `R_q` with a publicly
 //! > invertible `B`, and therefore NOT binding against a malicious dealer or replica; mask
 //! > openings are also self-reported. A replica that compensates a tampered response via
-//! > `-B^{-1} A delta` passes the Pedersen batch check, is immediately detected by the `HighBits`
-//! > agreement check ([`ThresholdSignError::CompensatedTamperingDetected`], distinguishing it from
-//! > normal rejection sampling with zero false positives), and is attributed by on-demand Plonky3
-//! > `SignDisputeAir` proofs (`crates/qtn-zk`; online P2P/on-chain dispute wiring in M3). A replica
+//! > `-B^{-1} A delta` can pass the Pedersen batch check. A `HighBits`
+//! > mismatch is a local diagnostic only. Attribution requires independent
+//! > evidence. A replica
 //! > that lies in its self-reported mask opening fails the batch check with an empty culprit list
 //! > (pinned by `tests::compensated_tampering_detected_but_still_needs_zk_attribution`). Binding
 //! > share commitments (Poseidon2 hash commitments + Plonky3 ZK proofs) and cross-checked openings
@@ -101,10 +100,8 @@ pub const HIGH_BITS_TOTAL_COEFFS: usize = K * 256;
 /// Minimum matching `HighBits` coefficients (`>= 90%` of [`HIGH_BITS_TOTAL_COEFFS`]) expected on
 /// every honest slot — even slots that legitimately fail FIPS 204 norm rejection checks.
 ///
-/// For any honest share, `A * z - c * t_full = w - c * s_2` with `||c * s_2||_inf <= BETA = 196`
-/// against `2 * GAMMA2 = 523,776`, so `> 99.9%` of the 1,536 coefficients match `w_1`. Any
-/// nonzero share perturbation `delta != 0` (even when compensated with `-B^{-1} A delta`) diffuses
-/// through dense uniform `A`, dropping agreement to `~1/16 (~96 / 1536 = 6.25%)`.
+/// Carries near coefficient boundaries can affect agreement. This local
+/// threshold has no consensus or slashing semantics.
 pub const HIGH_BITS_AGREEMENT_MIN_COEFFS: usize = 1_382;
 
 /// Counts how many of the [`HIGH_BITS_TOTAL_COEFFS`] coefficients of `r1 = HighBits(A*z - c*t)`
@@ -206,7 +203,7 @@ pub enum ThresholdSignError {
 
 /// Release gate: `true` iff the independent `fips204` implementation accepts `sig` on `msg` with
 /// context `ctx` under the committee public key.
-fn release_gate_accepts(
+pub fn release_gate_accepts(
     transcript: &PqKeyTranscript,
     msg: &[u8],
     ctx: &[u8],
@@ -961,7 +958,7 @@ mod tests {
     /// (even when rejected by FIPS 204 `||z||` or `||r_0||` bounds) achieves `> 99%` `HighBits`
     /// agreement with `w_1`.
     #[test]
-    fn high_bits_agreement_has_zero_false_positives_on_honest_rejected_slots() {
+    fn high_bits_agreement_on_sampled_honest_rejected_slots() {
         let (tr, reps, mut rng) = committee(3, 5, 0xA11B_1751);
         let set = [1u32, 3, 5];
         let evaluator = IdealFunctionalityRejectionEvaluator;

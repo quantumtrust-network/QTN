@@ -23,6 +23,10 @@ pub type Bytes32 = ByteArray<32>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Cbor)]
 pub enum CertLifecycleStatus {
+    PendingIssuance {
+        #[cbor(key = 2)]
+        call_id: u64,
+    },
     Active,
     Revoked {
         #[cbor(key = 1)]
@@ -71,6 +75,10 @@ impl CtCertRecord {
         out.extend_from_slice(&self.updated_at_height.to_be_bytes());
         out.extend_from_slice(&self.expires_at_height.to_be_bytes());
         match self.status {
+            CertLifecycleStatus::PendingIssuance { call_id } => {
+                out.push(0x03);
+                out.extend_from_slice(&call_id.to_be_bytes());
+            }
             CertLifecycleStatus::Active => {
                 out.push(0x01);
                 out.push(0x00);

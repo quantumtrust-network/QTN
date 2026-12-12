@@ -44,3 +44,7 @@ python3 -B scripts/verify_lattice_security.py
 - [RFC-001: Multi-Node Architecture, ZK-VSR Resharing & Profile P2 MPC](../../docs/multi-node-architecture-rfc.md) ([中文](../../docs/multi-node-architecture-rfc.zh-CN.md))
 - [Protocol, Crypto & Tokenomics Blueprint](../../docs/blueprint.md) ([中文](../../docs/blueprint.zh-CN.md))
 - License: [Apache-2.0](../../LICENSE)
+
+## [Threshold protocol 21](../../docs/threshold-protocol-21.md)
+
+New proof modules cover nonce and DKG binding, verifiable signing shares, pair seeds and encrypted vetKD shares. The proof system has no independent security review.

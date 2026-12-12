@@ -10,6 +10,7 @@ pub mod fast_plane;
 pub mod identity;
 pub mod light_client;
 pub mod mtc_cqrp;
+pub mod orders;
 pub mod p2p_node;
 pub mod pki_chain;
 pub mod pq_vetkd;
@@ -17,12 +18,15 @@ pub mod rewards;
 pub mod ring;
 pub mod shamir;
 pub mod signer;
+pub mod signing_batch;
 pub mod smt_ct;
 pub mod stable_codec;
 pub mod stash;
 pub mod state_delta;
 pub mod storage;
 pub mod system_ops;
+pub mod threshold;
+pub mod threshold_history;
 pub mod time_util;
 pub mod x509;
 
@@ -3994,6 +3998,7 @@ mod tests {
             crate::stable_codec::from_compact_slice(&bytes).unwrap();
         assert_eq!(back.identity_registry.len(), chain.identity_registry.len());
         let (mut chain2, _) = boot_test_sovereign_chain();
+        chain2.vetkd_mpk = chain.vetkd_mpk.clone();
         chain2.restore_ledger_snapshot(back).unwrap();
         assert_eq!(chain2.identity_registry, chain.identity_registry);
     }
@@ -4556,25 +4561,31 @@ mod tests {
 
         // 5. Full GatewayPersistentSnapshot + pending_syscalls + leaf-DER PEM chain reconstruction
         let (mut chain, _sks) = boot_test_sovereign_chain();
-        chain.pending_syscalls.push(QueuedThresholdSyscall::VetKdDerive {
-            call_id: 77,
-            enqueued_height: chain.height,
-            caller_account: sender_id,
-            enforced_scope: "sys:vetkd::test".into(),
-            identity: "id-1".into(),
-            ciphertext: ct.clone(),
-            tpk: tpk.clone(),
-            paid_gas: 50,
-        });
-        chain.pending_syscalls.push(QueuedThresholdSyscall::ThresholdX509Sign {
-            call_id: 78,
-            enqueued_height: chain.height,
-            caller_account: sender_id,
-            signer_quorum: vec![1, 2, 3, 4, 5, 6, 7, 8, 9],
-            serial_be: ByteBuf::from(vec![0x12, 0x34, 0x56, 0x78]),
-            tbs_der: ByteBuf::from(vec![0x30, 0x82, 0x01, 0x02]),
-            paid_gas: 120,
-        });
+        chain
+            .pending_syscalls
+            .push(QueuedThresholdSyscall::VetKdDerive {
+                call_id: 77,
+                execution: None,
+                enqueued_height: chain.height,
+                caller_account: sender_id,
+                enforced_scope: "sys:vetkd::test".into(),
+                identity: "id-1".into(),
+                ciphertext: ct.clone(),
+                tpk: tpk.clone(),
+                paid_gas: 50,
+            });
+        chain
+            .pending_syscalls
+            .push(QueuedThresholdSyscall::ThresholdX509Sign {
+                call_id: 78,
+                execution: None,
+                enqueued_height: chain.height,
+                caller_account: sender_id,
+                signer_quorum: vec![1, 2, 3, 4, 5, 6, 7, 8, 9],
+                serial_be: ByteBuf::from(vec![0x12, 0x34, 0x56, 0x78]),
+                tbs_der: ByteBuf::from(vec![0x30, 0x82, 0x01, 0x02]),
+                paid_gas: 120,
+            });
         chain.completed_receipts.insert(
             75,
             ThresholdSyscallReceipt::VetKdDerived {
@@ -4716,6 +4727,7 @@ mod tests {
 
         // 6. Malformed repr codes return Err (never panic)
         let bad_receipt = ThresholdSyscallReceiptRepr {
+            debited_account: None,
             kind: 99,
             call_id: 1,
             completed_height: 1,
@@ -4732,6 +4744,7 @@ mod tests {
         assert!(ThresholdSyscallReceipt::from_repr(bad_receipt).is_err());
 
         let bad_syscall = QueuedThresholdSyscallRepr {
+            execution: None,
             kind: 42,
             call_id: 1,
             enqueued_height: 1,
@@ -4937,6 +4950,7 @@ mod tests {
         let mut corrupt: ChainLedgerSnapshot = from_compact_slice(&bytes).unwrap();
         corrupt.staking_rewards.validator_carry_uqtn += 1;
         let (mut chain2, _) = boot_test_sovereign_chain();
+        chain2.vetkd_mpk = chain.vetkd_mpk.clone();
         let h2 = chain2.height;
         assert!(chain2
             .restore_ledger_snapshot(corrupt)
@@ -5179,6 +5193,7 @@ mod tests {
         // configuration (chain id, ICA identity, dACME attestor keys, consensus key).
         let fresh_replica = |snap: ChainLedgerSnapshot| {
             let (mut r, _) = boot_test_sovereign_chain();
+            r.vetkd_mpk = chain.vetkd_mpk.clone();
             r.ica_ski = chain.ica_ski;
             r.ica_dn = chain.ica_dn.clone();
             r.ica_transcript = chain.ica_transcript.clone();
@@ -5705,10 +5720,16 @@ mod tests {
         chain.restore_ledger_snapshot(snap_ok.clone()).unwrap();
         assert!(chain.finalized_chain.is_empty());
         let after_restore = chain.produce_and_finalize_block(proposer, vec![]).unwrap();
-        assert_eq!(after_restore.prev_block_hash, *snap_ok.last_block_header_hash);
+        assert_eq!(
+            after_restore.prev_block_hash,
+            *snap_ok.last_block_header_hash
+        );
         let (mut replayer, _) = boot_test_sovereign_chain();
+        replayer.vetkd_mpk = chain.vetkd_mpk.clone();
         replayer.restore_ledger_snapshot(snap_ok).unwrap();
-        replayer.replay_block(&after_restore, &chain.fast_consensus.pk).unwrap();
+        replayer
+            .replay_block(&after_restore, &chain.fast_consensus.pk)
+            .unwrap();
 
         // 6. slash_validator spills into unbonding_uqtn AND journals SystemOp::SlashValidator for replay.
         let parent_snap = chain.export_ledger_snapshot();
@@ -5719,10 +5740,16 @@ mod tests {
         assert_eq!(chain.accounts[&bob].locked_bond_uqtn, 0);
         assert_eq!(chain.accounts[&bob].unbonding_uqtn, 50);
         let b_slash = chain.produce_and_finalize_block(proposer, vec![]).unwrap();
-        assert!(b_slash.system_ops.iter().any(|op| op.kind() == "SlashValidator"));
+        assert!(b_slash
+            .system_ops
+            .iter()
+            .any(|op| op.kind() == "SlashValidator"));
         let (mut r_slash, _) = boot_test_sovereign_chain();
+        r_slash.vetkd_mpk = chain.vetkd_mpk.clone();
         r_slash.restore_ledger_snapshot(slash_snap).unwrap();
-        r_slash.replay_block(&b_slash, &chain.fast_consensus.pk).unwrap();
+        r_slash
+            .replay_block(&b_slash, &chain.fast_consensus.pk)
+            .unwrap();
         let _ = parent_snap;
 
         // 7. Tampered pos_seal / per-block gas_consumed rejected by verify_finalized_block (accounting_root).
@@ -5778,19 +5805,22 @@ mod tests {
         let _ = chain.produce_and_finalize_block(proposer, vec![req_tx]).unwrap();
         assert_eq!(chain.gas_rate.window_gas_consumed, win_before + GAS_COST_THRESHOLD_X509);
         let serial_be = match &chain.pending_syscalls[0] {
-            crate::chain_kernel::QueuedThresholdSyscall::ThresholdX509Sign { serial_be, .. } => {
-                serial_be.to_vec()
-            }
+            crate::chain_kernel::QueuedThresholdSyscall::ThresholdX509Sign {
+                serial_be, ..
+            } => serial_be.to_vec(),
             _ => panic!("expected ThresholdX509Sign"),
         };
         let ghost_key = crate::smt_ct::cert_smt_key(&chain.ica_ski, &serial_be);
         assert_eq!(
             chain.smt_ct.records[&ghost_key].status,
-            crate::smt_ct::CertLifecycleStatus::Active
+            crate::smt_ct::CertLifecycleStatus::PendingIssuance {
+                call_id: chain.pending_syscalls[0].call_id()
+            }
         );
         // Drain pre-sig pool and poison quorum with invalid node id so Stage 2 fails deterministically.
         if let crate::chain_kernel::QueuedThresholdSyscall::ThresholdX509Sign {
-            signer_quorum, ..
+            signer_quorum,
+            ..
         } = &mut chain.pending_syscalls[0]
         {
             signer_quorum[0] = 999;
@@ -5867,16 +5897,20 @@ mod tests {
             ..GatewayConfig::devnet_local()
         };
 
-        // 1. Boot, force multiple same-second CRL bumps (above unix_now), persist, shut down.
+        // 1. Simulate a clock rollback. Check each refresh against the prior
+        // persisted counter, independent of elapsed time during signing.
         let bumped_crl_num = {
             let (_addr, shared, handle) = start_gateway_with_config(make_cfg()).unwrap();
             let n = {
                 let mut st = shared.lock().unwrap();
-                let t = st.crl_this_update_unix;
-                for i in 1..=5u64 {
-                    st.refresh_crls_if_stale_at(t + i * (crate::acme_server::CRL_REFRESH_SECS + 1));
+                st.last_crl_number = crate::time_util::unix_now_secs() + 3_600;
+                for _ in 0..5 {
+                    let previous = st.last_crl_number;
+                    let due = st.crl_this_update_unix.max(st.root_crl_this_update_unix)
+                        + crate::acme_server::CRL_REFRESH_SECS;
+                    st.refresh_crls_if_stale_at(due);
+                    assert!(st.last_crl_number >= previous + 2, "both issuers must advance");
                 }
-                assert!(st.last_crl_number >= crate::time_util::unix_now_secs() + 5);
                 st.last_crl_number
             };
             handle.stop();
@@ -6054,6 +6088,7 @@ mod tests {
             .collect();
         chain
             .bootstrap_committee_epoch(CommitteeEpochState {
+                transport_keys: BTreeMap::new(),
                 key_slot: ThresholdKeySlot::Ica,
                 epoch: 1,
                 threshold: 2,
@@ -6080,6 +6115,7 @@ mod tests {
             &signers[0].cid,
             signers[0].nonce,
             SystemPrimitivePayload::ProposeCommitteeRotation {
+                consent: None,
                 key_slot: ThresholdKeySlot::Ica,
                 target_members: target_members.clone(),
                 new_threshold: 3,
@@ -6308,10 +6344,13 @@ mod tests {
 
         // Replay Phase 1 blocks from pre-rotation snapshot (re-verifies Plonky3 proofs!).
         let (mut replayer, _) = boot_test_sovereign_chain();
+        replayer.vetkd_mpk = chain.vetkd_mpk.clone();
         let snap1: ChainLedgerSnapshot = from_compact_slice(&pre_rot_snap).unwrap();
         replayer.restore_ledger_snapshot(snap1).unwrap();
         for blk in &phase12_blocks {
-            replayer.replay_block(blk, &chain.fast_consensus.pk).unwrap();
+            replayer
+                .replay_block(blk, &chain.fast_consensus.pk)
+                .unwrap();
         }
         assert_eq!(replayer.aux_root(), chain.aux_root());
 
@@ -6618,10 +6657,13 @@ mod tests {
 
         // Replay Phase 3 & 4 blocks (re-verifying all Plonky3 ReshareAccAir proofs + fips204!).
         let (mut replayer2, _) = boot_test_sovereign_chain();
+        replayer2.vetkd_mpk = chain.vetkd_mpk.clone();
         let snap2: ChainLedgerSnapshot = from_compact_slice(&pre_phase34_snap).unwrap();
         replayer2.restore_ledger_snapshot(snap2).unwrap();
         for blk in &phase34_blocks {
-            replayer2.replay_block(blk, &chain.fast_consensus.pk).unwrap();
+            replayer2
+                .replay_block(blk, &chain.fast_consensus.pk)
+                .unwrap();
         }
         assert_eq!(replayer2.aux_root(), chain.aux_root());
         assert_eq!(replayer2.committee_epochs, chain.committee_epochs);
@@ -6630,6 +6672,7 @@ mod tests {
         let full_cbor = to_canonical_compact_vec(&chain.export_ledger_snapshot()).unwrap();
         let decoded: ChainLedgerSnapshot = from_compact_slice(&full_cbor).unwrap();
         let (mut restored, _) = boot_test_sovereign_chain();
+        restored.vetkd_mpk = chain.vetkd_mpk.clone();
         restored.restore_ledger_snapshot(decoded).unwrap();
         assert_eq!(restored.aux_root(), chain.aux_root());
         assert_eq!(restored.committee_epochs, chain.committee_epochs);
@@ -6735,6 +6778,7 @@ mod tests {
             .collect();
         chain
             .bootstrap_committee_epoch(CommitteeEpochState {
+                transport_keys: BTreeMap::new(),
                 key_slot: ThresholdKeySlot::Root,
                 epoch: 1,
                 threshold: 2,
@@ -6770,6 +6814,7 @@ mod tests {
             .collect();
         chain
             .bootstrap_committee_epoch(CommitteeEpochState {
+                transport_keys: BTreeMap::new(),
                 key_slot: ThresholdKeySlot::Ica,
                 epoch: 1,
                 threshold: 2,
@@ -6915,6 +6960,7 @@ mod tests {
             &signers[0].cid,
             signers[0].nonce,
             SystemPrimitivePayload::ProposeCommitteeRotation {
+                consent: None,
                 key_slot: ThresholdKeySlot::Root,
                 target_members: t_a,
                 new_threshold: 2,
@@ -7061,6 +7107,7 @@ mod tests {
             &signers[0].cid,
             signers[0].nonce,
             SystemPrimitivePayload::ProposeCommitteeRotation {
+                consent: None,
                 key_slot: ThresholdKeySlot::Root,
                 target_members: t_b,
                 new_threshold: 2,
@@ -7124,14 +7171,17 @@ mod tests {
         let bb = chain.produce_and_finalize_block(proposer, txs_b).unwrap();
         verify_finalized_block(&bb, Some(&ba), &chain.fast_consensus.pk).unwrap();
         blocks.push(bb.clone());
-        assert_eq!(chain.accounts[&signers[1].acct].locked_bond_uqtn, 150 * MICRO_QTN);
+        assert_eq!(
+            chain.accounts[&signers[1].acct].locked_bond_uqtn,
+            150 * MICRO_QTN
+        );
         assert!(!chain.l2_signers[&signers[1].acct].active);
         assert_supply_conserved(&chain);
 
         // B2. Multi-round convergence (<= f + 1 rounds): with malicious s4 and s2 ejected, honest
-        //     old dealers {1 (s1), 3 (s3)} restart Root rotation onto honest {s1, s5, s7} (2-of-3),
+        //     old dealers {1 (s1), 3 (s3)} restart Root rotation onto honest {s3, s5, s7} (2-of-3),
         //     complete Phases 1-4 with real Plonky3 proofs + ML-KEM-768 + fips204 self-test!
-        let conv_target_indices = [(1u32, 0usize), (2, 4), (3, 6)];
+        let conv_target_indices = [(1u32, 2usize), (2, 4), (3, 6)];
         let conv_target_members: BTreeMap<NodeId, AccountId> = conv_target_indices
             .iter()
             .map(|&(id, si)| (id, signers[si].acct))
@@ -7147,6 +7197,7 @@ mod tests {
             &signers[0].cid,
             signers[0].nonce,
             SystemPrimitivePayload::ProposeCommitteeRotation {
+                consent: None,
                 key_slot: ThresholdKeySlot::Root,
                 target_members: conv_target_members.clone(),
                 new_threshold: 2,
@@ -7278,13 +7329,19 @@ mod tests {
 
         // Replay blocks A, B, B2, C from pre-slashing snapshot and assert identical state roots.
         let (mut replayer, _) = boot_test_sovereign_chain();
+        replayer.vetkd_mpk = chain.vetkd_mpk.clone();
         let snap_pre: ChainLedgerSnapshot = from_compact_slice(&snap_before_slashes).unwrap();
         replayer.restore_ledger_snapshot(snap_pre).unwrap();
         for blk in &blocks {
-            replayer.replay_block(blk, &chain.fast_consensus.pk).unwrap();
+            replayer
+                .replay_block(blk, &chain.fast_consensus.pk)
+                .unwrap();
         }
         assert_eq!(replayer.aux_root(), chain.aux_root());
-        assert_eq!(replayer.cumulative_slashed_uqtn, chain.cumulative_slashed_uqtn);
+        assert_eq!(
+            replayer.cumulative_slashed_uqtn,
+            chain.cumulative_slashed_uqtn
+        );
         assert_eq!(
             replayer.total_liquid_and_locked_supply_uqtn,
             chain.total_liquid_and_locked_supply_uqtn
@@ -7490,10 +7547,12 @@ mod tests {
             None,
         );
         signers[4].nonce += 1;
-        let _ = chain.produce_and_finalize_block(proposer, vec![act_root]).unwrap();
+        let _ = chain
+            .produce_and_finalize_block(proposer, vec![act_root])
+            .unwrap();
         assert_eq!(chain.committee_epochs[&ThresholdKeySlot::Root].epoch, 2);
 
-        // D. Unanswered complaint timeout slashes silent dealer s3 by 25% (50 QTN) via AdvanceResharePhase.
+        // D. Unanswered complaint aborts without slashing or ejecting the dealer.
         let target_d_eks = vec![
             (1u32, signers[2].kem_ek.clone()),
             (2, signers[4].kem_ek.clone()),
@@ -7534,6 +7593,7 @@ mod tests {
             &signers[2].cid,
             signers[2].nonce,
             SystemPrimitivePayload::ProposeCommitteeRotation {
+                consent: None,
                 key_slot: ThresholdKeySlot::Ica,
                 target_members: t_d,
                 new_threshold: 2,
@@ -7611,16 +7671,24 @@ mod tests {
             .produce_and_finalize_block(proposer, vec![adv_timeout])
             .unwrap();
         verify_finalized_block(&bd2, Some(&bd1), &chain.fast_consensus.pk).unwrap();
-        assert_eq!(chain.accounts[&signers[2].acct].locked_bond_uqtn, 150 * MICRO_QTN);
-        assert!(!chain.l2_signers[&signers[2].acct].active);
-        assert!(chain.committee_epochs[&ThresholdKeySlot::Ica].pending_reshare.is_none());
+        assert_eq!(
+            chain.accounts[&signers[2].acct].locked_bond_uqtn,
+            200 * MICRO_QTN
+        );
+        assert!(chain.l2_signers[&signers[2].acct].active);
+        assert!(chain.committee_epochs[&ThresholdKeySlot::Ica]
+            .pending_reshare
+            .is_none());
         assert_supply_conserved(&chain);
         assert_reward_pools_solvent(&chain);
 
         let (mut replayer_t, _) = boot_test_sovereign_chain();
+        replayer_t.vetkd_mpk = chain.vetkd_mpk.clone();
         let snap_t: ChainLedgerSnapshot = from_compact_slice(&pre_timeout_snap).unwrap();
         replayer_t.restore_ledger_snapshot(snap_t).unwrap();
-        replayer_t.replay_block(&bd2, &chain.fast_consensus.pk).unwrap();
+        replayer_t
+            .replay_block(&bd2, &chain.fast_consensus.pk)
+            .unwrap();
         assert_eq!(replayer_t.aux_root(), chain.aux_root());
     }
 
@@ -7723,6 +7791,7 @@ mod tests {
             .collect();
         chain
             .bootstrap_committee_epoch(CommitteeEpochState {
+                transport_keys: BTreeMap::new(),
                 key_slot: ThresholdKeySlot::VetKd,
                 epoch: 1,
                 threshold: 2,
@@ -7737,13 +7806,16 @@ mod tests {
 
         // Propose 2-of-3 -> 3-of-4 VetKd rotation onto {s1, s2, s4, s5}.
         let target_idx = [(1u32, 0usize), (2, 1), (3, 3), (4, 4)];
-        let target_members: BTreeMap<NodeId, AccountId> =
-            target_idx.iter().map(|&(id, si)| (id, signers[si].0)).collect();
+        let target_members: BTreeMap<NodeId, AccountId> = target_idx
+            .iter()
+            .map(|&(id, si)| (id, signers[si].0))
+            .collect();
         let prop = sign_passkey_tx(
             signers[0].0,
             &signers[0].1,
             signers[0].7,
             SystemPrimitivePayload::ProposeCommitteeRotation {
+                consent: None,
                 key_slot: ThresholdKeySlot::VetKd,
                 target_members: target_members.clone(),
                 new_threshold: 3,
@@ -8345,6 +8417,7 @@ mod tests {
         }
         chain
             .bootstrap_committee_epoch(CommitteeEpochState {
+                transport_keys: BTreeMap::new(),
                 key_slot: ThresholdKeySlot::Ica,
                 epoch: 1,
                 threshold: 2,
@@ -8420,7 +8493,7 @@ mod tests {
             })
             .collect();
 
-        // (1) Honest signing bundle MUST be rejected by OpenSigningDispute (0% false positives!).
+        // (1) Honest signing bundle MUST be rejected by OpenSigningDispute.
         let false_open = sign_passkey_tx(
             signers[0].0,
             &signers[0].1,
@@ -8717,13 +8790,15 @@ mod tests {
                 .produce_and_finalize_block(val_acct, vec![resp1_tx])
                 .unwrap(),
         );
-        assert!(chain.committee_epochs[&ThresholdKeySlot::Ica].active_signing_disputes
-            [&(bundle_id, 0)]
-            .exonerated
-            .contains(&1));
+        assert!(
+            chain.committee_epochs[&ThresholdKeySlot::Ica].active_signing_disputes[&(bundle_id, 0)]
+                .exonerated
+                .contains(&1)
+        );
 
         // Replay phase 1 (open + SignDisputeAir response) before synthetic wall-clock jump.
         let (mut follower1, _) = boot_test_sovereign_chain();
+        follower1.vetkd_mpk = chain.vetkd_mpk.clone();
         follower1
             .restore_ledger_snapshot(from_compact_slice(&snap_before).unwrap())
             .unwrap();
@@ -8735,7 +8810,7 @@ mod tests {
         assert_eq!(follower1.aux_root(), chain.aux_root());
 
         // (4) Malicious replica #2 cannot produce SignDisputeAir; jump wall clock past deadline ->
-        //     FinalizeSigningDispute slashes #2 by 50% and keeps honest #1 intact!
+        //     FinalizeSigningDispute cannot distinguish silence from a partition.
         let bond1_before = chain.accounts[&signers[0].0].locked_bond_uqtn;
         let bond2_before = chain.accounts[&signers[1].0].locked_bond_uqtn;
         let fin_height = chain.height + SIGNING_DISPUTE_WINDOW_BLOCKS + 1;
@@ -8764,11 +8839,10 @@ mod tests {
         );
         assert_eq!(chain.accounts[&signers[0].0].locked_bond_uqtn, bond1_before);
         assert_eq!(
-            chain.accounts[&signers[1].0].locked_bond_uqtn,
-            bond2_before / 2,
-            "malicious signer #2 must be slashed 50% on SignDisputeAir timeout"
+            chain.accounts[&signers[1].0].locked_bond_uqtn, bond2_before,
+            "a timeout is insufficient evidence"
         );
-        assert!(!chain.l2_signers[&signers[1].0].active);
+        assert!(chain.l2_signers[&signers[1].0].active);
 
         // (5) PairwiseMaskForgery: suppose #3 falsifies its pairwise mask with #1 on bundle 99 ->
         //     honest #1 reveals committed pair_seed_{1,3} and immediately slashes #3 by 50%!
@@ -8894,18 +8968,27 @@ mod tests {
             .produce_and_finalize_block(val_acct, vec![l1_replay_tx])
             .unwrap_err();
         assert!(err.contains("DUPLICATE_FRAUD_PROOF"), "{err}");
-        assert_eq!(chain.accounts[&l1_val_acct].locked_bond_uqtn, l1_bond_before / 2);
+        assert_eq!(
+            chain.accounts[&l1_val_acct].locked_bond_uqtn,
+            l1_bond_before / 2
+        );
 
         // (7) Full deterministic block replay reproduces every single block state root!
         let (mut follower, _) = boot_test_sovereign_chain();
+        follower.vetkd_mpk = chain.vetkd_mpk.clone();
         follower
             .restore_ledger_snapshot(from_compact_slice(&snap_after_jump).unwrap())
             .unwrap();
         for blk in &replay_blocks_2 {
-            follower.replay_block(blk, &chain.fast_consensus.pk).unwrap();
+            follower
+                .replay_block(blk, &chain.fast_consensus.pk)
+                .unwrap();
         }
         assert_eq!(follower.height, chain.height);
-        assert_eq!(follower.last_block_header_hash, chain.last_block_header_hash);
+        assert_eq!(
+            follower.last_block_header_hash,
+            chain.last_block_header_hash
+        );
         assert_eq!(
             follower.accounts[&signers[1].0].locked_bond_uqtn,
             chain.accounts[&signers[1].0].locked_bond_uqtn
@@ -9002,11 +9085,187 @@ mod tests {
             "unexpected mismatch error: {mismatch_err}"
         );
         restored.ica_transcript = chain.ica_transcript.clone();
+        assert!(restored
+            .restore_from_state_entries(&anchor, blk.header_hash(), kv_map.clone())
+            .unwrap_err()
+            .contains("threshold accounting"));
+        restored.vetkd_mpk = chain.vetkd_mpk.clone();
         restored
             .restore_from_state_entries(&anchor, blk.header_hash(), kv_map)
             .unwrap();
         assert_eq!(restored.height, chain.height);
         assert_eq!(restored.v8_state_root(), chain.v8_state_root());
         assert_eq!(restored.accounts[&alice], chain.accounts[&alice]);
+    }
+
+    #[test]
+    fn simplex_threshold_authorization_is_persistent_and_expires_once_without_l2() {
+        use crate::chain_kernel::QueuedThresholdSyscall;
+        use crate::stable_codec::{from_compact_slice, to_canonical_compact_vec};
+        use crate::state_delta::{decode_state_db_entry, syscall_state_key, DecodedStateEntry};
+        let mut rng = ChaCha20Rng::seed_from_u64(105);
+        let (mut chain, attestors) = boot_test_sovereign_chain();
+        let proposer = AccountId::GATEWAY_PROPOSER;
+        let (alice, sk) = open_test_staker(&mut chain, &mut rng, "pending", 0);
+        chain.faucet_credit_devnet(alice, None, 0, 0, 500).unwrap();
+        let (payer, payer_sk) = open_test_staker(&mut chain, &mut rng, "payer", 0);
+        chain.faucet_credit_devnet(payer, None, 0, 0, 200).unwrap();
+        let (pk, _) = keygen_ml_dsa_65(&mut rng);
+        let subject_pk = pk.into_bytes();
+        let spki = Sha256::digest(encode_spki_ml_dsa_65(&subject_pk)).into();
+        let start = chain.height;
+        let atts = (1..=9)
+            .map(|i| {
+                DAcmeReplicaAttestation::sign_bound(
+                    i,
+                    "leaf.example".into(),
+                    true,
+                    true,
+                    spki,
+                    alice,
+                    start,
+                    start + 100,
+                    i as u64,
+                    &attestors[&i],
+                )
+            })
+            .collect();
+        let tx = sign_passkey_tx(
+            alice,
+            "pending",
+            1,
+            SystemPrimitivePayload::RequestThresholdX509Cert {
+                common_name: "leaf.example".into(),
+                dns_sans: vec!["LEAF.EXAMPLE".into()],
+                subject_pk: subject_pk.into(),
+                dacme_attestations: atts,
+                shortlived: false,
+            },
+            Some(&sk),
+            None,
+        );
+        let ts = chain.last_block_timestamp_ms.max(1_780_000_000_000) + 2_000;
+        chain.clock = crate::clock::ChainClock::WallClock {
+            genesis_unix_ms: ts - (start + 1) * 2000,
+        };
+        let order = |max_gas| {
+            let fee = sign_passkey_tx(
+                payer,
+                "payer",
+                1,
+                SystemPrimitivePayload::AuthorizeThresholdFee {
+                    order_digest: tx.signing_digest().into(),
+                    max_gas,
+                    valid_until: start + 2,
+                },
+                Some(&payer_sk),
+                None,
+            );
+            crate::system_ops::SystemOp::EnqueueGatewayOrder {
+                order: crate::threshold::GatewayOrder {
+                    request: tx.clone(),
+                    fee: Some(fee),
+                },
+            }
+        };
+        let before_bad = chain.v8_state_root();
+        assert!(chain
+            .execute_simplex_block(
+                proposer,
+                start + 1,
+                ts,
+                1,
+                [13; 32],
+                vec![order(119)],
+                vec![]
+            )
+            .is_err());
+        assert_eq!(chain.v8_state_root(), before_bad);
+        let user_balance = chain.accounts[&alice].total_gas();
+        let payer_balance = chain.accounts[&payer].total_gas();
+        let block = chain
+            .execute_simplex_block(
+                proposer,
+                start + 1,
+                ts,
+                1,
+                [13; 32],
+                vec![order(120)],
+                vec![],
+            )
+            .unwrap();
+        assert_eq!(chain.accounts[&alice].total_gas(), user_balance);
+        assert_eq!(chain.accounts[&payer].total_gas(), payer_balance - 120);
+        assert!(block.delivered_receipts.is_empty());
+        let call = &chain.pending_syscalls[0];
+        let id = call.call_id();
+        let e = call.execution().unwrap();
+        let spec = e.spec.as_ref().unwrap();
+        let key = cert_smt_key(&chain.ica_ski, &spec.registration.serial_bytes);
+        assert_eq!(
+            chain.smt_ct.records[&key].status,
+            CertLifecycleStatus::PendingIssuance { call_id: id }
+        );
+        let tbs = crate::orders::build_canonical_order_tbs_v2(&e.context, spec).unwrap();
+        assert!(
+            matches!(call,QueuedThresholdSyscall::ThresholdX509Sign{tbs_der,..} if tbs_der.as_slice()==tbs)
+        );
+        let mut bad = spec.clone();
+        bad.proof[12] ^= 1;
+        assert!(crate::orders::build_canonical_order_tbs_v2(&e.context, &bad).is_err());
+        let entries = chain.build_standalone_v8_kv_map().unwrap();
+        let k = syscall_state_key(id);
+        assert!(
+            matches!(decode_state_db_entry(&k,&entries[&k]).unwrap(),DecodedStateEntry::PendingSyscall(c) if c==*call)
+        );
+        let before = to_canonical_compact_vec(&chain.export_ledger_snapshot()).unwrap();
+        let b2 = chain
+            .execute_simplex_block(proposer, start + 2, ts + 2000, 2, [14; 32], vec![], vec![])
+            .unwrap();
+        assert!(b2.delivered_receipts.is_empty());
+        assert_eq!(chain.pending_syscalls.len(), 1);
+        let b3 = chain
+            .execute_simplex_block(
+                proposer,
+                start + 152,
+                ts + 302000,
+                3,
+                [15; 32],
+                vec![],
+                vec![],
+            )
+            .unwrap();
+        assert_eq!(b3.gas_refunded, GAS_COST_THRESHOLD_X509);
+        assert_eq!(chain.accounts[&payer].total_gas(), payer_balance);
+        assert!(chain.accounts[&payer].received_gas >= GAS_COST_THRESHOLD_X509);
+        assert_eq!(chain.accounts[&alice].total_gas(), user_balance);
+        assert_eq!(
+            chain.smt_ct.records[&key].status,
+            CertLifecycleStatus::Revoked { reason_code: 5 }
+        );
+        assert!(
+            matches!(&b3.delivered_receipts[..],[ThresholdSyscallReceipt::Expired{debited_account,..}] if *debited_account==payer)
+        );
+        assert!(chain.pending_syscalls.is_empty());
+        let root = chain.v8_state_root();
+        chain
+            .restore_ledger_snapshot(from_compact_slice(&before).unwrap())
+            .unwrap();
+        chain.replay_simplex_block(&b2).unwrap();
+        chain.replay_simplex_block(&b3).unwrap();
+        assert_eq!(root, chain.v8_state_root());
+        let next = chain
+            .execute_simplex_block(
+                proposer,
+                start + 153,
+                ts + 304000,
+                4,
+                [16; 32],
+                vec![],
+                vec![],
+            )
+            .unwrap();
+        assert_eq!(next.gas_refunded, 0);
+        assert_reward_pools_solvent(&chain);
     }
 }

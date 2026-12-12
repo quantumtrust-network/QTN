@@ -83,6 +83,12 @@ pub fn lagrange_weights_at(xs: &[u32], eval_x: u32, m: u64) -> Result<Vec<u64>, 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Fq6(pub [u64; 6]);
 
+impl zeroize::Zeroize for Fq6 {
+    fn zeroize(&mut self) {
+        self.0.zeroize()
+    }
+}
+
 impl Fq6 {
     pub const ZERO: Self = Self([0; 6]);
     pub const ONE: Self = Self([1, 0, 0, 0, 0, 0]);

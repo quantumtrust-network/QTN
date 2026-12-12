@@ -548,6 +548,10 @@ NOTE ON ACCOUNT IDS:
   --id=-xxx or --to=-xxx.
 
 COMMANDS:
+  threshold status --call-id <id> --url <gateway>
+      Fetch the pending order or receipt and its unverified QMDB proof.
+  threshold order --cbor-file <order.cbor> --url <gateway>
+      Submit a signed protocol 21 GatewayOrder. HTTP 202 only confirms queue admission.
   keygen --alg mldsa65|es256 --out <key.json> [--cred-id <id>] [--prefix <pat>] [--suffix <pat>] [--ignore-case] [--threads <n>]
       Generate a FIPS 204 ML-DSA-65 (COSE -49, RFC 9964) or NIST P-256 ES256 (COSE -7) Passkey.
       Optionally mines a vanity AccountId (single Keccak-f[1600] per attempt for both algorithms).
@@ -643,6 +647,53 @@ fn run() -> Result<(), String> {
         .to_string();
 
     match args[0].as_str() {
+        "threshold" => {
+            let response = match args.get(1).map(String::as_str) {
+                Some("status") => {
+                    let id = get_opt_checked(&args, "--call-id")?
+                        .ok_or("expected --call-id")?
+                        .parse::<u64>()
+                        .map_err(|_| "invalid call id")?;
+                    if !(1..1 << 56).contains(&id) {
+                        return Err("invalid call id".into());
+                    }
+                    http_request(
+                        "GET",
+                        &format!("{base_url}/chain/threshold/{id}"),
+                        None,
+                        Some("application/json"),
+                        &[],
+                    )?
+                }
+                Some("order") => {
+                    let file =
+                        get_opt_checked(&args, "--cbor-file")?.ok_or("expected --cbor-file")?;
+                    let bytes = std::fs::read(file).map_err(|e| e.to_string())?;
+                    if bytes.len() > 1024 * 1024 {
+                        return Err("order exceeds 1 MiB".into());
+                    }
+                    let order: qtn_core::threshold::GatewayOrder =
+                        cbor2::from_slice(&bytes).map_err(|e| e.to_string())?;
+                    if bytes != cbor2::to_canonical_vec(&order).map_err(|e| e.to_string())? {
+                        return Err("noncanonical GatewayOrder".into());
+                    }
+                    http_request(
+                        "POST",
+                        &format!("{base_url}/chain/threshold/order"),
+                        Some("application/cbor"),
+                        Some("application/json"),
+                        &bytes,
+                    )?
+                }
+                _ => return Err("expected threshold status or threshold order".into()),
+            };
+            if !matches!(response.status, 200 | 202) {
+                return Err(format!("threshold HTTP {}", response.status));
+            }
+            let data: serde_json::Value =
+                serde_json::from_slice(&response.body).map_err(|e| e.to_string())?;
+            println!("{}", serde_json::json!({"verified":false,"response":data}));
+        }
         "keygen" => {
             let alg_in = get_opt(&args, "--alg").unwrap_or_else(|| "mldsa65".to_string());
             let out = get_opt(&args, "--out").ok_or("keygen requires --out <key.json>")?;

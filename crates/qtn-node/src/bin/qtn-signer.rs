@@ -4,13 +4,10 @@
 //! Security & process isolation boundary:
 //! - Holds ONLY THIS replica's encrypted vault inside Commonware ping-pong [`Metadata`](commonware_storage::metadata::Metadata)
 //!   (`ChaCha20-Poly1305` + 100k-round SHA3-256 KDF + `CRC32`) and its fixed-frame `CRC32`-verified
-//!   append-only Nonce WAL (`journal::contiguous::fixed::Journal<E, ConsumedNonceFrame>`, `29 B`).
-//! - **Never** reads `devnet_keys.cbor`, **never** holds L1 consensus validator keys, and
-//!   **never** blind-signs gateway-supplied TBS bytes (all issuance orders are locally verified
-//!   via `qtn_node::local_tbs` against finalized L1 Simplex `ML-DSA-65` certificates, per-SAN
-//!   `dACME` quorums, and fresh RFC 8659 CAA timestamps).
-//! - Exposes a minimal local status/health HTTP endpoint and polls `--validator-rpc` for finalized
-//!   L1 blocks.
+//!   append-only Nonce WAL (`journal::contiguous::fixed::Journal<E, ConsumedNonceFrame>`, `128 B`).
+//! - Refuses `devnet_keys.cbor`. The status daemon has no signing RPC.
+//! - The reported upstream height is diagnostic only. The worker library
+//!   requires separate authenticated finality and state proofs for each action.
 
 use commonware_cryptography::Signer as _;
 use commonware_runtime::{tokio as cw_tokio, Runner as _, Supervisor as _};
@@ -72,6 +69,14 @@ fn read_passphrase(env_var: &str) -> Zeroizing<Vec<u8>> {
 
 fn ensure_secure_vault_dir(dir: &std::path::Path, create_if_missing: bool) -> Result<(), String> {
     if create_if_missing {
+        if dir.exists()
+            && std::fs::read_dir(dir)
+                .map_err(|e| e.to_string())?
+                .next()
+                .is_some()
+        {
+            return Err("new signer vault requires an empty directory".into());
+        }
         std::fs::create_dir_all(dir)
             .map_err(|e| format!("create_dir_all({}): {e}", dir.display()))?;
     }
@@ -247,7 +252,7 @@ fn main() {
             "{}",
             serde_json::to_string_pretty(&json!({
                 "status": "ok",
-                "mpc_profile": "arXiv:2601.20917-P2",
+                "protocol_version": 21, "signing_ready": false, "mpc_profile": "profile-p2-reference",
                 "committee": "3-of-5",
                 "dealerless_dkg": true,
                 "dealerless_nonce_mpc": true,
@@ -289,8 +294,13 @@ fn main() {
     let runner = cw_tokio::Runner::new(rt_cfg);
 
     if init_vault {
-        if node_id == 0 {
-            eprintln!("error: --node-id must be >= 1");
+        let max_id = if key_slot == ThresholdKeySlot::Root {
+            16
+        } else {
+            13
+        };
+        if epoch == 0 || !(1..=max_id).contains(&node_id) {
+            eprintln!("error: --epoch must be positive and --node-id in 1..={max_id}");
             std::process::exit(2);
         }
         runner.start(|context| async move {
@@ -354,14 +364,14 @@ fn main() {
                     "has_active_share": !vault.data.share_coeffs.is_empty(),
                     "pairwise_peers": vault.data.pairwise_seeds.len(),
                     "wal_backend": "commonware::journal::contiguous::fixed::Journal<ConsumedNonceFrame>",
-                    "wal_frame_bytes": 29,
+                    "wal_frame_bytes": 128,
                     "wal_frames_total": vault.wal_frame_count(),
                     "wal_consumed_bundles": vault.consumed_bundle_count(),
                     "wal_consumed_vetkd_sessions": vault.consumed_vetkd_count(),
                     "blind_signing_allowed": false,
-                    "mpc_profile": "arXiv:2601.20917-P2",
-                    "dealerless_nonce_mpc": true,
-                    "private_rejection_mpc": true,
+                    "protocol_version": 21, "signing_ready": false, "mpc_profile": "profile-p2-reference",
+                    "dealerless_nonce_mpc": false,
+                    "private_rejection_mpc": false,
                     "vetkd_ciphertext_air": "plonky3-tight-eta3",
                 }))
                 .unwrap()
@@ -420,6 +430,7 @@ fn main() {
         std::thread::spawn(move || {
             for conn in listener.incoming().flatten() {
                 let mut stream = conn;
+                if !qtn_node::validator_rpc::read_signer_status_request(&mut stream){continue}
                 let validator_height = match forward_http_once(
                     &upstream_clean,
                     "GET",
@@ -441,11 +452,12 @@ fn main() {
                     "epoch": epoch,
                     "signer_account_id": acct.to_string(),
                     "blind_signing_allowed": false,
-                    "mpc_profile": "arXiv:2601.20917-P2",
-                    "dealerless_nonce_mpc": true,
-                    "private_rejection_mpc": true,
+                    "protocol_version": 21, "signing_ready": false, "mpc_profile": "profile-p2-reference",
+                    "dealerless_nonce_mpc": false,
+                    "private_rejection_mpc": false,
                     "vetkd_ciphertext_air": "plonky3-tight-eta3",
                     "wal_backend": "commonware::journal::contiguous::fixed::Journal<ConsumedNonceFrame>",
+                    "wal_frame_bytes": 128,
                     "wal_frames_total": wal_frames,
                     "wal_consumed_bundles": consumed_bundles,
                     "wal_consumed_vetkd_sessions": consumed_vetkd,

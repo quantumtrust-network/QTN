@@ -1,0 +1,1702 @@
+//! Protocol 21 consensus. Only finalized, authenticated actions can advance a call.
+//! Network I/O, clocks and the keeper of signing material are outside this module.
+use crate::{
+    account_id::AccountId,
+    chain_kernel::{QueuedThresholdSyscall as Call, ThresholdSyscallReceipt as Receipt},
+    committee::{CommitteeEpochState, L2SignerRegistration, ThresholdKeySlot as Slot},
+    p2p_node::{verify_threshold_vote, VETKD_BASE_SESSION_LIMIT},
+    pq_vetkd::AggregatedEncryptedVetKdShare,
+    ring::{PK_BYTES, SIG_BYTES},
+    x509::assemble_x509_certificate_der,
+};
+use cbor2::Cbor;
+use fips204::{
+    ml_dsa_65,
+    traits::{SerDes, Verifier},
+};
+use qtn_zk::threshold::{batch_slots, hash, Hash, VERSION};
+use serde_bytes::{ByteArray, ByteBuf, Bytes};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+pub type Id = ByteArray<32>;
+pub const TTL: u64 = 150;
+pub const ATTEMPT_TTL: u64 = 30;
+pub const MASTER_LIMIT: u64 = 1 << 20;
+pub const MAX_PENDING: usize = 1024;
+pub type Votes = BTreeMap<u32, ByteBuf>;
+mod slot_wire {
+    use super::Slot;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    pub fn serialize<S: Serializer>(slot: &Slot, s: S) -> Result<S::Ok, S::Error> {
+        slot.tag_byte().serialize(s)
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Slot, D::Error> {
+        match u8::deserialize(d)? {
+            1 => Ok(Slot::Root),
+            2 => Ok(Slot::Ica),
+            3 => Ok(Slot::VetKd),
+            _ => Err(serde::de::Error::custom("unknown key slot")),
+        }
+    }
+}
+pub type Headers = BTreeMap<u32, Id>;
+
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct MasterUsage {
+    #[cbor(key = 1)]
+    pub master_key_id: Id,
+    #[cbor(key = 2)]
+    pub used: u64,
+    #[cbor(key = 3)]
+    pub limit: u64,
+    #[cbor(key = 4)]
+    pub retired: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct Accounting {
+    #[cbor(key = 1)]
+    pub master: MasterUsage,
+    #[cbor(key = 2)]
+    pub ica_high_water: u64,
+    #[cbor(key = 3)]
+    pub root_high_water: u64,
+    #[cbor(key = 4)]
+    pub rotation_seq: BTreeMap<Slot, u64>,
+    #[cbor(key = 5)]
+    pub signed_genesis: bool,
+    #[cbor(key = 6)]
+    pub crls: BTreeMap<Slot, crate::orders::CrlHead>,
+}
+
+impl Accounting {
+    pub fn genesis(master: Hash) -> Self {
+        Self {
+            master: MasterUsage {
+                master_key_id: ByteArray::new(master),
+                used: 0,
+                limit: MASTER_LIMIT,
+                retired: false,
+            },
+            ica_high_water: 0,
+            root_high_water: 0,
+            signed_genesis: false,
+            crls: BTreeMap::new(),
+            rotation_seq: BTreeMap::new(),
+        }
+    }
+    pub fn validate(&self, master: Hash) -> Result<(), String> {
+        if *self.master.master_key_id != master
+            || self.master.limit != MASTER_LIMIT
+            || self.master.used > MASTER_LIMIT
+            || self.crls.contains_key(&Slot::VetKd)
+        {
+            return Err("invalid threshold accounting".into());
+        }
+        Ok(())
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct OrderContext {
+    #[cbor(key = 1)]
+    pub version: u8,
+    #[cbor(key = 2)]
+    pub chain_id: String,
+    #[cbor(key = 3)]
+    #[serde(with = "slot_wire")]
+    pub key_slot: Slot,
+    #[cbor(key = 4)]
+    pub key_id: Id,
+    #[cbor(key = 5)]
+    pub call_id: u64,
+    #[cbor(key = 6)]
+    pub enqueued_height: u64,
+    #[cbor(key = 7)]
+    pub expires_at_height: u64,
+    #[cbor(key = 8)]
+    pub request_digest: Id,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct AttemptContext {
+    #[cbor(key = 1)]
+    pub order: OrderContext,
+    #[cbor(key = 2)]
+    pub exec_epoch: u64,
+    #[cbor(key = 3)]
+    pub roster_root: Id,
+    #[cbor(key = 4)]
+    pub attempt: u8,
+    #[cbor(key = 5)]
+    pub authorization_id: Id,
+    #[cbor(key = 6)]
+    pub policy_version: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct BatchContext {
+    #[cbor(key = 1)]
+    pub attempt: AttemptContext,
+    #[cbor(key = 2)]
+    pub bundle_id: u64,
+    #[cbor(key = 3)]
+    pub manifest_root: Id,
+    #[cbor(key = 4)]
+    pub batch_idx: u32,
+    #[cbor(key = 5)]
+    pub slot_indices: Vec<u8>,
+    #[cbor(key = 6)]
+    pub mpc_material_root: Id,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct SigningDecision {
+    #[cbor(key = 1)]
+    pub batch: BatchContext,
+    #[cbor(key = 2)]
+    pub senders: Vec<u32>,
+    #[cbor(key = 3)]
+    pub participants: Vec<u32>,
+    #[cbor(key = 4)]
+    pub headers: Headers,
+    #[cbor(key = 5)]
+    pub ready_root: Id,
+    #[cbor(key = 6)]
+    pub previous_result_digest: Id,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct VetKdDecision {
+    #[cbor(key = 1)]
+    pub attempt: AttemptContext,
+    #[cbor(key = 2)]
+    pub session_id: u64,
+    #[cbor(key = 3)]
+    pub signers: Vec<u32>,
+    #[cbor(key = 4)]
+    pub pair_version_root: Id,
+    #[cbor(key = 5)]
+    pub use_index: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct Manifest {
+    #[cbor(key = 1)]
+    pub bundle_id: u64,
+    #[cbor(key = 2)]
+    pub holders: Vec<u32>,
+    #[cbor(key = 3)]
+    pub width: u8,
+    #[cbor(key = 4)]
+    pub slots_root: Id,
+    #[cbor(key = 5)]
+    pub bind_transcript_root: Id,
+    #[cbor(key = 6)]
+    pub prep_id: Id,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct DeliveryReady {
+    #[cbor(key = 1)]
+    pub headers: Headers,
+    #[cbor(key = 2)]
+    pub signature: ByteBuf,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct SigningAttempt {
+    #[cbor(key = 1)]
+    pub batch: BatchContext,
+    #[cbor(key = 2)]
+    pub manifest: Manifest,
+    #[cbor(key = 3)]
+    pub senders: Vec<u32>,
+    #[cbor(key = 4)]
+    pub participants: Vec<u32>,
+    #[cbor(key = 5)]
+    pub lock: Option<SigningDecision>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct PendingSyscallEntry {
+    #[cbor(key = 1)]
+    pub context: OrderContext,
+    #[cbor(key = 2)]
+    pub debited_account: AccountId,
+    #[cbor(key = 3)]
+    pub paid_gas: u64,
+    #[cbor(key = 4)]
+    pub next_attempt: u8,
+    #[cbor(key = 5)]
+    pub attempt_deadline: u64,
+    #[cbor(key = 6)]
+    pub previous: Id,
+    #[cbor(key = 7)]
+    pub signing: Option<SigningAttempt>,
+    #[cbor(key = 8)]
+    pub derivation: Option<VetKdDecision>,
+    #[cbor(key = 9)]
+    pub valid_through: u64,
+    #[cbor(key = 10)]
+    pub spec: Option<crate::orders::AuthorizedOrderSpec>,
+    #[cbor(key = 11)]
+    pub fee_digest: Id,
+    #[cbor(key = 12)]
+    pub crl: Option<crate::orders::CrlOrder>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct SigningReceipt {
+    #[cbor(key = 1)]
+    pub slot: u8,
+    #[cbor(key = 2)]
+    pub checks_root: Id,
+    #[cbor(key = 3)]
+    pub open_winner: Votes,
+    #[cbor(key = 4)]
+    pub signature: ByteBuf,
+    #[cbor(key = 5)]
+    pub release_ack: Votes,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct VetKdAggregatedReceipt {
+    #[cbor(key = 1)]
+    pub contributions_root: Id,
+    #[cbor(key = 2)]
+    pub aggregate: AggregatedEncryptedVetKdShare,
+    #[cbor(key = 3)]
+    pub witnesses: Votes,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub enum Action {
+    BeginSigningAttempt {
+        #[cbor(key = 1)]
+        manifest: Manifest,
+        #[cbor(key = 2)]
+        votes: Votes,
+    },
+    LockSigningBatch {
+        #[cbor(key = 3)]
+        headers: Headers,
+        #[cbor(key = 4)]
+        ready: BTreeMap<u32, DeliveryReady>,
+    },
+    RecordBatchRejection {
+        #[cbor(key = 5)]
+        checks_root: Id,
+        #[cbor(key = 2)]
+        votes: Votes,
+    },
+    AuthorizeVetKdAttempt {
+        #[cbor(key = 6)]
+        signers: Vec<u32>,
+        #[cbor(key = 2)]
+        votes: Votes,
+    },
+    CloseThresholdAttempt {
+        #[cbor(key = 2)]
+        votes: Votes,
+    },
+    DeliverSigningReceipt {
+        #[cbor(key = 7)]
+        signing: SigningReceipt,
+    },
+    DeliverVetKdReceipt {
+        #[cbor(key = 8)]
+        derivation: VetKdAggregatedReceipt,
+    },
+}
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct Command {
+    #[cbor(key = 1)]
+    pub call_id: u64,
+    #[cbor(key = 2)]
+    pub action: Action,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct GatewayOrder {
+    #[cbor(key = 1)]
+    pub request: crate::chain_kernel::SignedPasskeyTx,
+    #[cbor(key = 2)]
+    pub fee: Option<crate::chain_kernel::SignedPasskeyTx>,
+}
+pub struct Roster<'a> {
+    pub state: &'a CommitteeEpochState,
+    pub registrations: &'a BTreeMap<AccountId, L2SignerRegistration>,
+}
+impl Roster<'_> {
+    pub fn root(&self) -> Result<Id, String> {
+        let s = self.state;
+        let (n, t) = if s.key_slot == Slot::Root {
+            (16, 11)
+        } else {
+            (13, 9)
+        };
+        if s.threshold != t
+            || s.epoch == 0
+            || !s.members.keys().copied().eq(1..=n)
+            || !s.share_commitments.keys().eq(s.members.keys())
+        {
+            return Err("invalid committee shape".into());
+        }
+        let mut auth = BTreeSet::new();
+        let mut kem = BTreeSet::new();
+        let mut rows = Vec::new();
+        for (i, account) in &s.members {
+            let r = self
+                .registrations
+                .get(account)
+                .ok_or("missing registration")?;
+            let ek = s.transport_keys.get(i).unwrap_or(&r.kem_ek);
+            if r.account != *account || !auth.insert(&r.auth_pk) || !kem.insert(ek) {
+                return Err("duplicate committee key".into());
+            }
+            rows.push((i, account, &r.auth_pk, ek, s.share_commitments[i]));
+        }
+        Ok(ByteArray::new(hash(
+            "Roster",
+            &(s.key_slot.tag_byte(), s.epoch, t, rows),
+        )?))
+    }
+    fn member(&self, i: u32) -> Result<&[u8; PK_BYTES], String> {
+        self.state
+            .members
+            .get(&i)
+            .and_then(|a| self.registrations.get(a))
+            .filter(|r| r.active)
+            .map(|r| &*r.auth_pk)
+            .ok_or_else(|| "inactive or unknown member".into())
+    }
+    fn group(&self, ids: &[u32], exact: bool) -> Result<(), String> {
+        let t = self.state.threshold;
+        if ids.len() < t || (exact && ids.len() != t) || ids.windows(2).any(|w| w[0] >= w[1]) {
+            return Err("invalid signer set".into());
+        }
+        for &id in ids {
+            self.member(id)?;
+        }
+        Ok(())
+    }
+    fn check(
+        &self,
+        domain: &str,
+        digest: Hash,
+        votes: &Votes,
+        allowed: Option<&[u32]>,
+        all: bool,
+    ) -> Result<(), String> {
+        if votes.len() < self.state.threshold
+            || (all && allowed.is_none_or(|a| a.len() != votes.len()))
+        {
+            return Err("insufficient votes".into());
+        }
+        for (&i, sig) in votes {
+            if allowed.is_some_and(|a| !a.contains(&i)) {
+                return Err("ineligible vote".into());
+            }
+            verify_threshold_vote(i, domain, &digest, sig, self.member(i)?)?;
+        }
+        Ok(())
+    }
+    pub fn pair_root(&self) -> Result<Id, String> {
+        let s = self.state;
+        if s.key_slot != Slot::VetKd
+            || s.pairwise_seed_commitments.len() != 78
+            || s.pairwise_seed_commitments
+                .keys()
+                .any(|&(a, b)| a == 0 || a >= b || b > 13)
+        {
+            return Err("incomplete pair commitments".into());
+        }
+        Ok(ByteArray::new(hash(
+            "PairVersions",
+            &(s.epoch, &s.pairwise_seed_commitments),
+        )?))
+    }
+}
+
+impl Call {
+    pub fn execution(&self) -> Option<&PendingSyscallEntry> {
+        match self {
+            Self::VetKdDerive { execution, .. } | Self::ThresholdX509Sign { execution, .. } => {
+                execution.as_ref()
+            }
+        }
+    }
+    pub(crate) fn execution_mut(&mut self) -> &mut Option<PendingSyscallEntry> {
+        match self {
+            Self::VetKdDerive { execution, .. } | Self::ThresholdX509Sign { execution, .. } => {
+                execution
+            }
+        }
+    }
+    pub fn order_digest(
+        &self,
+        ctx: &OrderContext,
+        debited: AccountId,
+        spec: &Option<crate::orders::AuthorizedOrderSpec>,
+        valid_through: u64,
+        fee_digest: Id,
+    ) -> Result<Id, String> {
+        let mut body = self.clone();
+        *body.execution_mut() = None;
+        Ok(ByteArray::new(hash(
+            "Request",
+            &(
+                VERSION,
+                &ctx.chain_id,
+                ctx.key_slot.tag_byte(),
+                ctx.key_id,
+                ctx.expires_at_height,
+                debited,
+                body,
+                spec,
+                valid_through,
+                fee_digest,
+            ),
+        )?))
+    }
+    pub(crate) fn enqueue(
+        &mut self,
+        chain: &str,
+        usage: &Accounting,
+        ica: &[u8; PK_BYTES],
+        spec: Option<crate::orders::AuthorizedOrderSpec>,
+        valid_through: u64,
+        fee: (AccountId, Id),
+    ) -> Result<(), String> {
+        let (key_slot, key_id) = match self {
+            Self::VetKdDerive { .. } => {
+                if usage.master.retired || usage.master.used >= usage.master.limit {
+                    return Err("MASTER_EXHAUSTED".into());
+                }
+                (Slot::VetKd, usage.master.master_key_id)
+            }
+            Self::ThresholdX509Sign { .. } => (
+                Slot::Ica,
+                ByteArray::new(hash("IssuerKey", &Bytes::new(ica))?),
+            ),
+        };
+        let (payer, fee_digest) = fee;
+        let mut context = OrderContext {
+            version: VERSION,
+            chain_id: chain.into(),
+            key_slot,
+            key_id,
+            call_id: self.call_id(),
+            enqueued_height: self.enqueued_height(),
+            expires_at_height: self
+                .enqueued_height()
+                .checked_add(TTL)
+                .ok_or("threshold deadline overflow")?,
+            request_digest: ByteArray::new([0; 32]),
+        };
+        context.request_digest =
+            self.order_digest(&context, payer, &spec, valid_through, fee_digest)?;
+        *self.execution_mut() = Some(PendingSyscallEntry {
+            context,
+            debited_account: payer,
+            paid_gas: self.paid_gas(),
+            next_attempt: 0,
+            attempt_deadline: 0,
+            previous: ByteArray::new([0; 32]),
+            signing: None,
+            derivation: None,
+            valid_through,
+            spec,
+            fee_digest,
+            crl: None,
+        });
+        Ok(())
+    }
+    pub(crate) fn enqueue_crl(
+        chain: &str,
+        call_id: u64,
+        h: u64,
+        slot: Slot,
+        key: &ByteBuf,
+        order: crate::orders::CrlOrder,
+    ) -> Result<Self, String> {
+        let payer = AccountId::GATEWAY_PROPOSER;
+        let key_id = Id::new(hash("IssuerKey", key)?);
+        let context = OrderContext {
+            version: VERSION,
+            chain_id: chain.into(),
+            key_slot: slot,
+            key_id,
+            call_id,
+            enqueued_height: h,
+            expires_at_height: h.checked_add(TTL).ok_or("deadline overflow")?,
+            request_digest: Id::new(hash(
+                "CrlRequest",
+                &(chain, call_id, h, slot.tag_byte(), key_id, &order),
+            )?),
+        };
+        let e = PendingSyscallEntry {
+            context,
+            debited_account: payer,
+            paid_gas: 0,
+            next_attempt: 0,
+            attempt_deadline: 0,
+            previous: Id::new([0; 32]),
+            signing: None,
+            derivation: None,
+            valid_through: u64::MAX,
+            spec: None,
+            fee_digest: Id::new([0; 32]),
+            crl: Some(order),
+        };
+        Ok(Self::ThresholdX509Sign {
+            call_id,
+            enqueued_height: h,
+            caller_account: payer,
+            signer_quorum: vec![],
+            serial_be: ByteBuf::new(),
+            tbs_der: ByteBuf::new(),
+            paid_gas: 0,
+            execution: Some(e),
+        })
+    }
+    pub fn validate_pending(
+        &self,
+        chain: &str,
+        usage: &Accounting,
+        ica: &[u8; PK_BYTES],
+    ) -> Result<(), String> {
+        let e = self.execution().ok_or("missing protocol state")?;
+        let c = &e.context;
+        if let Some(order) = &e.crl {
+            if !usage.signed_genesis
+                || c.version != VERSION
+                || c.chain_id != chain
+                || c.call_id != self.call_id()
+                || c.enqueued_height != self.enqueued_height()
+                || c.enqueued_height.checked_add(TTL) != Some(c.expires_at_height)
+                || c.key_slot == Slot::VetKd
+                || e.spec.is_some()
+                || e.derivation.is_some()
+                || !matches!(self,Self::ThresholdX509Sign{serial_be,tbs_der,paid_gas:0,..} if serial_be.is_empty()&&tbs_der.is_empty())
+                || e.paid_gas != 0
+                || e.next_attempt > 12
+                || e.signing
+                    .as_ref()
+                    .is_some_and(|s| s.batch.attempt.order != *c)
+                || *c.request_digest
+                    != hash(
+                        "CrlRequest",
+                        &(
+                            chain,
+                            c.call_id,
+                            c.enqueued_height,
+                            c.key_slot.tag_byte(),
+                            c.key_id,
+                            order,
+                        ),
+                    )?
+            {
+                return Err("invalid CRL authorization".into());
+            }
+            return Ok(());
+        }
+        if c.version != VERSION
+            || c.chain_id != chain
+            || c.call_id != self.call_id()
+            || c.call_id == 0
+            || c.call_id >= VETKD_BASE_SESSION_LIMIT
+            || c.enqueued_height != self.enqueued_height()
+            || c.enqueued_height.checked_add(TTL) != Some(c.expires_at_height)
+            || e.debited_account.is_system_reserved()
+            || e.paid_gas != self.paid_gas()
+            || e.attempt_deadline > c.expires_at_height
+            || c.request_digest
+                != self.order_digest(
+                    c,
+                    e.debited_account,
+                    &e.spec,
+                    e.valid_through,
+                    e.fee_digest,
+                )?
+        {
+            return Err("invalid order context".into());
+        }
+        match self {
+            Self::VetKdDerive { .. } => {
+                if c.key_slot != Slot::VetKd
+                    || c.key_id != usage.master.master_key_id
+                    || e.next_attempt > 5
+                    || e.signing.is_some()
+                    || e.spec.is_some()
+                {
+                    return Err("invalid vetKD order".into());
+                }
+                if let Some(d) = &e.derivation {
+                    if d.use_index == 0
+                        || d.use_index > usage.master.used
+                        || d.attempt.order != *c
+                        || d.attempt.attempt.checked_add(1) != Some(e.next_attempt)
+                        || d.session_id != (c.call_id | ((d.attempt.attempt as u64) << 56))
+                    {
+                        return Err("invalid derivation decision".into());
+                    }
+                }
+            }
+            Self::ThresholdX509Sign {
+                tbs_der, serial_be, ..
+            } => {
+                let spec = e.spec.as_ref().ok_or("missing order specification")?;
+                if c.key_slot != Slot::Ica
+                    || *c.key_id != hash("IssuerKey", &Bytes::new(ica))?
+                    || e.next_attempt > 12
+                    || e.derivation.is_some()
+                    || (usage.signed_genesis
+                        && (spec.caa_valid_through_secs < spec.issued_secs
+                            || spec.caa_valid_through_secs - spec.issued_secs
+                                > crate::pki_chain::CAA_MAX_AGE_SECS))
+                    || spec.registration.serial_bytes != *serial_be
+                    || crate::orders::build_canonical_order_tbs_v2(c, spec)? != **tbs_der
+                {
+                    return Err("invalid signing order".into());
+                }
+                if let Some(s) = &e.signing {
+                    if s.batch.attempt.order != *c
+                        || s.batch.attempt.attempt.checked_add(1) != Some(e.next_attempt)
+                        || s.batch.bundle_id > usage.ica_high_water
+                        || s.batch.bundle_id != s.manifest.bundle_id
+                        || s.batch.slot_indices
+                            != batch_slots(
+                                c.key_slot.tag_byte(),
+                                s.manifest.width,
+                                s.batch.batch_idx,
+                            )?
+                        || s.lock.as_ref().is_some_and(|l| {
+                            l.batch != s.batch
+                                || l.senders != s.senders
+                                || l.participants != s.participants
+                        })
+                    {
+                        return Err("invalid signing lock".into());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl PendingSyscallEntry {
+    pub fn authorization(
+        &self,
+        r: &Roster<'_>,
+        allocation: &impl serde::Serialize,
+    ) -> Result<AttemptContext, String> {
+        let root = r.root()?;
+        let id = hash(
+            "Authorization",
+            &(
+                &self.context,
+                r.state.epoch,
+                root,
+                self.next_attempt,
+                self.previous,
+                allocation,
+            ),
+        )?;
+        Ok(AttemptContext {
+            order: self.context.clone(),
+            exec_epoch: r.state.epoch,
+            roster_root: root,
+            attempt: self.next_attempt,
+            authorization_id: ByteArray::new(id),
+            policy_version: VERSION,
+        })
+    }
+    pub fn current(&self) -> Option<&AttemptContext> {
+        self.signing
+            .as_ref()
+            .map(|s| &s.batch.attempt)
+            .or_else(|| self.derivation.as_ref().map(|d| &d.attempt))
+    }
+    pub fn close(&mut self) -> Result<(), String> {
+        if self.current().is_none() {
+            return Err("no open attempt".into());
+        }
+        self.previous = ByteArray::new(hash("Closed", &self)?);
+        self.signing = None;
+        self.derivation = None;
+        self.attempt_deadline = 0;
+        Ok(())
+    }
+    /// Apply to a staged ledger only. The block executor discards all staged
+    /// changes on any error, including same-block contention for the last use.
+    pub(crate) fn advance(
+        &mut self,
+        h: u64,
+        call: &Call,
+        r: &Roster<'_>,
+        usage: &mut Accounting,
+        action: &Action,
+        crl_tbs: Option<&[u8]>,
+    ) -> Result<Option<Receipt>, String> {
+        let c = &self.context;
+        if h <= c.enqueued_height
+            || h > c.expires_at_height
+            || h > self.valid_through
+            || r.state.key_slot != c.key_slot
+        {
+            return Err("order not executable".into());
+        }
+        if let Some(a) = self.current() {
+            if a.exec_epoch != r.state.epoch
+                || a.roster_root != r.root()?
+                || h > self.attempt_deadline
+            {
+                return Err("stale attempt".into());
+            }
+        }
+        match action {
+            Action::AuthorizeVetKdAttempt { signers, votes } => {
+                if c.key_slot != Slot::VetKd
+                    || self.current().is_some()
+                    || self.next_attempt >= 5
+                    || h == c.expires_at_height
+                    || usage.master.retired
+                    || usage.master.master_key_id != c.key_id
+                    || usage.master.used >= usage.master.limit
+                {
+                    return Err("vetKD authorization refused".into());
+                }
+                let pairs = r.pair_root()?;
+                let a = self.authorization(r, &(signers, pairs))?;
+                r.group(signers, true)?;
+                r.check(
+                    "AuthorizeVetKdAttempt",
+                    *a.authorization_id,
+                    votes,
+                    None,
+                    false,
+                )?;
+                let next = usage
+                    .master
+                    .used
+                    .checked_add(1)
+                    .ok_or("master usage overflow")?;
+                let deadline = h
+                    .checked_add(ATTEMPT_TTL)
+                    .ok_or("attempt deadline overflow")?
+                    .min(c.expires_at_height);
+                self.derivation = Some(VetKdDecision {
+                    session_id: c.call_id | ((self.next_attempt as u64) << 56),
+                    attempt: a,
+                    signers: signers.clone(),
+                    pair_version_root: pairs,
+                    use_index: next,
+                });
+                usage.master.used = next;
+                self.next_attempt += 1;
+                self.attempt_deadline = deadline;
+            }
+            Action::BeginSigningAttempt { manifest: m, votes } => {
+                if c.key_slot == Slot::VetKd
+                    || self.current().is_some()
+                    || self.next_attempt >= 12
+                    || h == c.expires_at_height
+                    || *c.key_id != hash("IssuerKey", &r.state.public_key_bytes)?
+                {
+                    return Err("signing authorization refused".into());
+                }
+                let a = self.authorization(r, m)?;
+                r.group(&m.holders, false)?;
+                r.check(
+                    "BeginSigningAttempt",
+                    *a.authorization_id,
+                    votes,
+                    Some(&m.holders),
+                    true,
+                )?;
+                let slots = batch_slots(c.key_slot.tag_byte(), m.width, 0)?;
+                let water = if c.key_slot == Slot::Ica {
+                    &mut usage.ica_high_water
+                } else {
+                    &mut usage.root_high_water
+                };
+                if m.bundle_id <= *water || m.bundle_id >= 0xffff_ffff_0000_0001 {
+                    return Err("spent or invalid bundle".into());
+                }
+                let root = ByteArray::new(hash(
+                    "BundleManifest",
+                    &(&a.order.chain_id, a.exec_epoch, a.roster_root, m),
+                )?);
+                let deadline = h
+                    .checked_add(ATTEMPT_TTL)
+                    .ok_or("attempt deadline overflow")?
+                    .min(c.expires_at_height);
+                *water = m.bundle_id;
+                self.signing = Some(SigningAttempt {
+                    batch: BatchContext {
+                        attempt: a,
+                        bundle_id: m.bundle_id,
+                        manifest_root: root,
+                        batch_idx: 0,
+                        slot_indices: slots,
+                        mpc_material_root: m.prep_id,
+                    },
+                    manifest: m.clone(),
+                    senders: vec![],
+                    participants: vec![],
+                    lock: None,
+                });
+                self.next_attempt += 1;
+                self.attempt_deadline = deadline;
+            }
+            Action::LockSigningBatch { headers, ready } => {
+                let s = self.signing.as_mut().ok_or("no signing attempt")?;
+                if s.lock.is_some() || h >= self.attempt_deadline {
+                    return Err("batch already locked or expired".into());
+                }
+                let senders: Vec<_> = headers.keys().copied().collect();
+                let participants: Vec<_> = ready.keys().copied().collect();
+                r.group(&senders, true)?;
+                r.group(&participants, false)?;
+                if !senders
+                    .iter()
+                    .chain(&participants)
+                    .all(|i| s.manifest.holders.contains(i))
+                    || (!s.senders.is_empty()
+                        && (s.senders != senders || s.participants != participants))
+                {
+                    return Err("incompatible participant set".into());
+                }
+                for (&id, row) in ready {
+                    if row.headers.keys().any(|i| !s.manifest.holders.contains(i))
+                        || headers.iter().any(|(i, d)| row.headers.get(i) != Some(d))
+                    {
+                        return Err("header coverage mismatch".into());
+                    }
+                    let digest = hash("DeliveryReady", &(&s.batch, id, &row.headers))?;
+                    verify_threshold_vote(
+                        id,
+                        "DeliveryReady",
+                        &digest,
+                        &row.signature,
+                        r.member(id)?,
+                    )?;
+                }
+                s.senders = senders.clone();
+                s.participants = participants.clone();
+                s.lock = Some(SigningDecision {
+                    batch: s.batch.clone(),
+                    senders,
+                    participants,
+                    headers: headers.clone(),
+                    ready_root: ByteArray::new(hash("ReadyRoot", &ready)?),
+                    previous_result_digest: self.previous,
+                });
+            }
+            Action::RecordBatchRejection { checks_root, votes } => {
+                let s = self.signing.as_mut().ok_or("no signing attempt")?;
+                let d = s.lock.as_ref().ok_or("unlocked batch")?;
+                let result = hash("BatchRejected", &(d, checks_root))?;
+                r.check("BatchRejected", result, votes, Some(&s.participants), true)?;
+                self.previous = ByteArray::new(result);
+                s.lock = None;
+                if s.batch.slot_indices.last() == Some(&17) {
+                    self.close()?;
+                } else {
+                    s.batch.batch_idx += 1;
+                    s.batch.slot_indices =
+                        batch_slots(c.key_slot.tag_byte(), s.manifest.width, s.batch.batch_idx)?;
+                    s.batch.mpc_material_root = ByteArray::new(hash(
+                        "NextMaterial",
+                        &(s.manifest.prep_id, s.batch.batch_idx, self.previous),
+                    )?);
+                }
+            }
+            Action::CloseThresholdAttempt { votes } => {
+                r.check(
+                    "CloseThresholdAttempt",
+                    hash("CloseThresholdAttempt", &self)?,
+                    votes,
+                    None,
+                    false,
+                )?;
+                self.close()?;
+            }
+            Action::DeliverSigningReceipt { signing: x } => {
+                let s = self.signing.as_ref().ok_or("missing signing attempt")?;
+                let d = s.lock.as_ref().ok_or("no lock")?;
+                if !s.batch.slot_indices.contains(&x.slot) {
+                    return Err("winner outside batch".into());
+                }
+                let decision = ByteArray::new(hash("SigningDecision", d)?);
+                let open = hash("OpenWinner", &(decision, x.slot, x.checks_root))?;
+                r.check(
+                    "OpenWinner",
+                    open,
+                    &x.open_winner,
+                    Some(&s.participants),
+                    true,
+                )?;
+                let Call::ThresholdX509Sign {
+                    serial_be, tbs_der, ..
+                } = call
+                else {
+                    return Err("wrong result type".into());
+                };
+                let tbs_der = if self.crl.is_some() {
+                    crl_tbs.ok_or("CRL TBS not reconstructed")?
+                } else {
+                    tbs_der.as_slice()
+                };
+                let sig: &[u8; SIG_BYTES] = x
+                    .signature
+                    .as_ref()
+                    .try_into()
+                    .map_err(|_| "invalid signature length")?;
+                let pk = ml_dsa_65::PublicKey::try_from_bytes(
+                    r.state
+                        .public_key_bytes
+                        .as_ref()
+                        .try_into()
+                        .map_err(|_| "bad issuer key")?,
+                )
+                .map_err(|_| "bad issuer key")?;
+                if !pk.verify(tbs_der, sig, b"") {
+                    return Err("FIPS 204 verification failed".into());
+                }
+                let ack = hash(
+                    "ReleaseAck",
+                    &(
+                        decision,
+                        x.slot,
+                        Bytes::new(&Sha256::digest(tbs_der)),
+                        Bytes::new(&Sha256::digest(sig)),
+                    ),
+                )?;
+                r.check(
+                    "ReleaseAck",
+                    ack,
+                    &x.release_ack,
+                    Some(&s.participants),
+                    false,
+                )?;
+                if let Some(crl) = &self.crl {
+                    if usage
+                        .crls
+                        .get(&c.key_slot)
+                        .is_some_and(|old| crl.number <= old.number || crl.this_update < old.issued)
+                    {
+                        return Err("stale CRL".into());
+                    }
+                    usage.crls.insert(
+                        c.key_slot,
+                        crate::orders::CrlHead {
+                            call_id: c.call_id,
+                            number: crl.number,
+                            issued: crl.this_update,
+                            revocations: crl.revocations,
+                        },
+                    );
+                    return Ok(Some(Receipt::CrlPublished {
+                        call_id: c.call_id,
+                        completed_height: h,
+                        crl: crl.clone(),
+                        signature: x.signature.clone(),
+                    }));
+                }
+                return Ok(Some(Receipt::X509CertificateIssued {
+                    call_id: c.call_id,
+                    completed_height: h,
+                    serial_hex: hex::encode(serial_be),
+                    cert_der: ByteBuf::from(assemble_x509_certificate_der(tbs_der, sig)),
+                    winning_slot: x.slot as usize,
+                }));
+            }
+            Action::DeliverVetKdReceipt { derivation: x } => {
+                let d = self.derivation.as_ref().ok_or("no vetKD decision")?;
+                let Call::VetKdDerive {
+                    enforced_scope,
+                    identity,
+                    ..
+                } = call
+                else {
+                    return Err("wrong result type".into());
+                };
+                r.group(&d.signers, true)?;
+                if d.use_index > usage.master.used || r.pair_root()? != d.pair_version_root {
+                    return Err("invalid usage or pair root".into());
+                }
+                x.aggregate.validate()?;
+                let result = hash(
+                    "VetKdAggregatedReceipt",
+                    &(d, x.contributions_root, &x.aggregate),
+                )?;
+                r.check("VetKdAggregatedReceipt", result, &x.witnesses, None, false)?;
+                return Ok(Some(Receipt::VetKdDerived {
+                    call_id: c.call_id,
+                    completed_height: h,
+                    enforced_scope: enforced_scope.clone(),
+                    identity: identity.clone(),
+                    aggregated_share: x.aggregate.clone(),
+                }));
+            }
+        }
+        Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::p2p_node::sign_threshold_vote;
+    use fips204::traits::KeyGen;
+    use zeroize::Zeroizing;
+    type Keys = BTreeMap<u32, Zeroizing<[u8; 4032]>>;
+    fn members(
+        slot: Slot,
+    ) -> (
+        CommitteeEpochState,
+        BTreeMap<AccountId, L2SignerRegistration>,
+        Keys,
+    ) {
+        let mut registrations = BTreeMap::new();
+        let mut keys = Keys::new();
+        let mut members = BTreeMap::new();
+        let mut shares = Headers::new();
+        let mut pairs = BTreeMap::new();
+        for id in 1..=13 {
+            let account = AccountId::from_bytes([id as u8; 16]);
+            let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&[id as u8; 32]);
+            keys.insert(id, Zeroizing::new(sk.into_bytes()));
+            registrations.insert(
+                account,
+                L2SignerRegistration {
+                    account,
+                    auth_pk: ByteArray::new(pk.into_bytes()),
+                    kem_ek: ByteBuf::from(vec![id as u8; 1184]),
+                    endpoint_hint: String::new(),
+                    registered_height: 1,
+                    active: true,
+                    key_lock_until_height: 0,
+                },
+            );
+            members.insert(id, account);
+            shares.insert(id, ByteArray::new([id as u8; 32]));
+            for j in 1..id {
+                pairs.insert((j, id), ByteArray::new([(j * 13 + id) as u8; 32]));
+            }
+        }
+        (
+            CommitteeEpochState {
+                key_slot: slot,
+                epoch: 1,
+                threshold: 9,
+                public_key_bytes: ByteBuf::from(vec![44; 1952]),
+                members,
+                share_commitments: shares,
+                pending_reshare: None,
+                pairwise_seed_commitments: pairs,
+                transport_keys: BTreeMap::new(),
+                active_signing_disputes: BTreeMap::new(),
+            },
+            registrations,
+            keys,
+        )
+    }
+    fn sign(domain: &str, d: &Hash, ids: &[u32], keys: &Keys) -> Votes {
+        ids.iter()
+            .map(|&i| (i, sign_threshold_vote(i, domain, d, &keys[&i]).unwrap()))
+            .collect()
+    }
+    fn base_call() -> Call {
+        Call::ThresholdX509Sign {
+            call_id: 1,
+            enqueued_height: 1,
+            caller_account: AccountId::from_bytes([10; 16]),
+            signer_quorum: vec![],
+            serial_be: ByteBuf::from(vec![9; 16]),
+            tbs_der: ByteBuf::from(vec![1, 2, 3]),
+            paid_gas: 120,
+            execution: None,
+        }
+    }
+    #[test]
+    fn only_one_batch_can_lock_and_every_ready_row_must_cover_the_same_headers() {
+        let (state, registrations, keys) = members(Slot::Ica);
+        let r = Roster {
+            state: &state,
+            registrations: &registrations,
+        };
+        let holders: Vec<_> = (1..=13).collect();
+        let m = Manifest {
+            bundle_id: 7,
+            holders: holders.clone(),
+            width: 2,
+            slots_root: ByteArray::new([3; 32]),
+            bind_transcript_root: ByteArray::new([4; 32]),
+            prep_id: ByteArray::new([5; 32]),
+        };
+        let mut call = base_call();
+        let mut usage = Accounting::genesis([12; 32]);
+        call.enqueue(
+            "test",
+            &usage,
+            &[44; 1952],
+            None,
+            151,
+            (call.caller_account(), Id::new([22; 32])),
+        )
+        .unwrap();
+        let mut e = call.execution().unwrap().clone();
+        let a = e.authorization(&r, &m).unwrap();
+        let action = Action::BeginSigningAttempt {
+            manifest: m,
+            votes: sign("BeginSigningAttempt", &a.authorization_id, &holders, &keys),
+        };
+        e.advance(2, &call, &r, &mut usage, &action, None).unwrap();
+        let s = e.signing.as_ref().unwrap();
+        // Two identity-signed conflicting headers are replayable evidence even
+        // if the sender was excluded from the eventual lock.
+        use crate::threshold_history::{
+            EvidenceRecord, HeaderClaim, HeaderEvidence, History, Record,
+        };
+        let mut history = History::new();
+        let members = Record::committee(2, &state, &registrations).unwrap();
+        let batch = Record::new(
+            2,
+            EvidenceRecord::Batch {
+                signing: s.clone(),
+                roster: members.id,
+                mu: ByteArray::new([42; 64]),
+            },
+        )
+        .unwrap();
+        let anchor = batch.id;
+        history.insert(members.id, members);
+        history.insert(batch.id, batch);
+        let claim = |v| {
+            let mut header = HeaderClaim {
+                commitments: vec![Id::new([3; 32]); 31],
+                ciphertext_root: Id::new([v; 32]),
+                proof_digest: Id::new([4; 32]),
+                signature: ByteBuf::new(),
+            };
+            header.signature = sign_threshold_vote(
+                13,
+                "SignAndShareHeader",
+                &header.digest(s, 13).unwrap().1,
+                &keys[&13],
+            )
+            .unwrap();
+            header
+        };
+        let mut report = HeaderEvidence {
+            version: 21,
+            batch_anchor: anchor,
+            sender: 13,
+            first: claim(4),
+            second: Some(claim(5)),
+            replay: None,
+        };
+        let wire = cbor2::to_canonical_vec(&report).unwrap();
+        let verdict = HeaderEvidence::verify("test", 8, &history, &wire).unwrap();
+        assert_eq!(verdict.culprit, state.members[&13]);
+        assert!(HeaderEvidence::verify("other", 8, &history, &wire).is_err());
+        report.second = Some(report.first.clone());
+        assert!(HeaderEvidence::verify(
+            "test",
+            8,
+            &history,
+            &cbor2::to_canonical_vec(&report).unwrap()
+        )
+        .is_err());
+        history.insert(
+            verdict.id,
+            Record::new(8, EvidenceRecord::Slash { event: verdict.id }).unwrap(),
+        );
+        assert!(HeaderEvidence::verify("test", 9, &history, &wire).is_err());
+        let all = state.share_commitments.clone();
+        let mut ready = BTreeMap::new();
+        for i in 1..=9 {
+            let d = hash("DeliveryReady", &(&s.batch, i as u32, &all)).unwrap();
+            ready.insert(
+                i,
+                DeliveryReady {
+                    headers: all.clone(),
+                    signature: sign_threshold_vote(i, "DeliveryReady", &d, &keys[&i]).unwrap(),
+                },
+            );
+        }
+        let lock = |first: u32| Action::LockSigningBatch {
+            headers: (first..first + 9).map(|i| (i, all[&i])).collect(),
+            ready: ready.clone(),
+        };
+        let mut wrong = lock(1);
+        if let Action::LockSigningBatch { headers, .. } = &mut wrong {
+            headers.insert(8, ByteArray::new([77; 32]));
+        }
+        assert!(e.advance(3, &call, &r, &mut usage, &wrong, None).is_err());
+        e.advance(3, &call, &r, &mut usage, &lock(1), None).unwrap();
+        assert!(e.advance(4, &call, &r, &mut usage, &lock(2), None).is_err());
+        assert!(e.advance(4, &call, &r, &mut usage, &lock(1), None).is_err());
+        let d = e.signing.as_ref().unwrap().lock.as_ref().unwrap();
+        let checks_root = ByteArray::new([25; 32]);
+        let result = hash("BatchRejected", &(d, checks_root)).unwrap();
+        let votes = sign("BatchRejected", &result, &holders[..9], &keys);
+        e.advance(
+            4,
+            &call,
+            &r,
+            &mut usage,
+            &Action::RecordBatchRejection { checks_root, votes },
+            None,
+        )
+        .unwrap();
+        assert_eq!(e.signing.as_ref().unwrap().batch.slot_indices, vec![2, 3]);
+        assert!(e.advance(5, &call, &r, &mut usage, &lock(2), None).is_err());
+        e.close().unwrap();
+        assert_eq!(usage.ica_high_water, 7);
+        assert!(e.advance(6, &call, &r, &mut usage, &action, None).is_err());
+    }
+
+    #[test]
+    fn release_needs_unanimous_open_and_threshold_ack_at_deadline() {
+        use fips204::traits::Signer;
+        let (mut state, regs, keys) = members(Slot::Ica);
+        let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&[91; 32]);
+        let pk = pk.into_bytes();
+        state.public_key_bytes = ByteBuf::from(pk.to_vec());
+        let r = Roster {
+            state: &state,
+            registrations: &regs,
+        };
+        let mut usage = Accounting::genesis([44; 32]);
+        let mut call = base_call();
+        call.enqueue(
+            "test",
+            &usage,
+            &pk,
+            None,
+            151,
+            (call.caller_account(), Id::new([22; 32])),
+        )
+        .unwrap();
+        let mut e = call.execution().unwrap().clone();
+        let holders: Vec<_> = (1..=10).collect();
+        let manifest = Manifest {
+            bundle_id: 3,
+            holders: holders.clone(),
+            width: 2,
+            slots_root: Id::new([1; 32]),
+            bind_transcript_root: Id::new([2; 32]),
+            prep_id: Id::new([3; 32]),
+        };
+        let a = e.authorization(&r, &manifest).unwrap();
+        let votes = sign("BeginSigningAttempt", &a.authorization_id, &holders, &keys);
+        e.advance(
+            121,
+            &call,
+            &r,
+            &mut usage,
+            &Action::BeginSigningAttempt { manifest, votes },
+            None,
+        )
+        .unwrap();
+        let headers: Headers = (1..=9).map(|i| (i, Id::new([i as u8; 32]))).collect();
+        let b = &e.signing.as_ref().unwrap().batch;
+        let ready = holders
+            .iter()
+            .map(|&i| {
+                let msg = hash("DeliveryReady", &(b, i, &headers)).unwrap();
+                (
+                    i,
+                    DeliveryReady {
+                        headers: headers.clone(),
+                        signature: sign_threshold_vote(i, "DeliveryReady", &msg, &keys[&i])
+                            .unwrap(),
+                    },
+                )
+            })
+            .collect();
+        e.advance(
+            122,
+            &call,
+            &r,
+            &mut usage,
+            &Action::LockSigningBatch { headers, ready },
+            None,
+        )
+        .unwrap();
+        let d = e.signing.as_ref().unwrap().lock.as_ref().unwrap();
+        let decision = Id::new(hash("SigningDecision", d).unwrap());
+        let checks_root = Id::new([123; 32]);
+        let open = hash("OpenWinner", &(decision, 0u8, checks_root)).unwrap();
+        let sig = sk.try_sign(&[1, 2, 3], b"").unwrap();
+        let ack = hash(
+            "ReleaseAck",
+            &(
+                decision,
+                0u8,
+                Bytes::new(&Sha256::digest([1, 2, 3])),
+                Bytes::new(&Sha256::digest(sig)),
+            ),
+        )
+        .unwrap();
+        let mut x = SigningReceipt {
+            slot: 0,
+            checks_root,
+            signature: ByteBuf::from(sig.to_vec()),
+            open_winner: sign("OpenWinner", &open, &holders, &keys),
+            release_ack: sign("ReleaseAck", &ack, &holders[..9], &keys),
+        };
+        let mut submit = |h, signing| {
+            e.advance(
+                h,
+                &call,
+                &r,
+                &mut usage,
+                &Action::DeliverSigningReceipt { signing },
+                None,
+            )
+        };
+        let v = x.open_winner.remove(&10).unwrap();
+        assert!(submit(150, x.clone()).is_err());
+        x.open_winner.insert(10, v);
+        let v = x.release_ack.remove(&9).unwrap();
+        assert!(submit(150, x.clone()).is_err());
+        x.release_ack.insert(9, v);
+        x.signature[100] ^= 1;
+        assert!(submit(150, x.clone()).is_err());
+        x.signature[100] ^= 1;
+        assert!(submit(152, x.clone()).is_err());
+        assert!(matches!(
+            submit(151, x).unwrap(),
+            Some(Receipt::X509CertificateIssued { .. })
+        ));
+    }
+
+    #[test]
+    fn rotation_requires_active_quorum_complete_target_and_fresh_sequence() {
+        let (state, regs, keys) = members(Slot::VetKd);
+        let roster = Roster {
+            state: &state,
+            registrations: &regs,
+        };
+        let transport = (1..=13)
+            .map(|i| {
+                let (ek, _) = qtn_zk::ml_kem_768_keygen_from_seed([i as u8; 32], [21; 32]);
+                (i, ByteBuf::from(ek.to_vec()))
+            })
+            .collect();
+        let pairs = state
+            .pairwise_seed_commitments
+            .keys()
+            .map(|&k| (k, Id::new(hash("test", &k).unwrap())))
+            .collect();
+        let mut consent = RotationConsent {
+            transport,
+            pairs,
+            reserve_digest: Id::new([4; 32]),
+            old_votes: Votes::new(),
+            joining_votes: Votes::new(),
+        };
+        let digest = consent
+            .rotation_id("test", 1, &roster, &state.members, 9)
+            .unwrap();
+        let ids: Vec<_> = (1..=13).collect();
+        consent.old_votes = sign("Rotation", &digest, &ids[..9], &keys);
+        assert!(consent
+            .verify("test", 1, &roster, &state.members, 9)
+            .is_err());
+        consent.joining_votes = sign("JoinRotation", &digest, &ids, &keys);
+        assert_eq!(
+            consent
+                .verify("test", 1, &roster, &state.members, 9)
+                .unwrap(),
+            digest
+        );
+        assert!(consent
+            .verify("test", 2, &roster, &state.members, 9)
+            .is_err());
+        consent.pairs.remove(&(1, 13));
+        assert!(consent
+            .verify("test", 1, &roster, &state.members, 9)
+            .is_err());
+    }
+
+    #[test]
+    fn mask_evidence_requires_both_signed_headers_and_an_authenticated_session_opening() {
+        use crate::{
+            pq_vetkd::protocol::{MaskClaim, Pair},
+            threshold_history::{EvidenceRecord, FraudEvidence, History, Record},
+        };
+        let (mut state, regs, keys) = members(Slot::VetKd);
+        let mut call = base_call();
+        let usage = Accounting::genesis([31; 32]);
+        call.enqueue(
+            "test",
+            &usage,
+            &[44; 1952],
+            None,
+            151,
+            (call.caller_account(), Id::new([22; 32])),
+        )
+        .unwrap();
+        let mut e = call.execution().unwrap().clone();
+        e.context.key_id = usage.master.master_key_id;
+        e.context.key_slot = Slot::VetKd;
+        let ids: Vec<u32> = (1..=9).collect();
+        let roster = Roster {
+            state: &state,
+            registrations: &regs,
+        };
+        let mut d = VetKdDecision {
+            attempt: e.authorization(&roster, &ids).unwrap(),
+            session_id: 1,
+            use_index: 4,
+            signers: ids,
+            pair_version_root: roster.pair_root().unwrap(),
+        };
+        // The root omits session data. Fix it before deriving the signed session.
+        let k = [18; 32];
+        let root = Pair::at(&d, (1, 2)).unwrap().example(k).0;
+        state
+            .pairwise_seed_commitments
+            .insert((1, 2), Id::new(root));
+        let roster = Roster {
+            state: &state,
+            registrations: &regs,
+        };
+        d.pair_version_root = roster.pair_root().unwrap();
+        d.attempt = e
+            .authorization(&roster, &(&d.signers, d.pair_version_root))
+            .unwrap();
+        let pair = Pair::at(&d, (1, 2)).unwrap();
+        let (_, seed, proof) = pair.example(k);
+        let good = pair.resolve(root, seed, &proof).unwrap();
+        let decision = hash("VetKdDecision", &d).unwrap();
+        let make = |id, mask| {
+            let mut claim = MaskClaim {
+                node: id,
+                commitments: vec![Id::new([4; 32]); 12],
+                output_digest: Id::new([1; 32]),
+                proof_digest: Id::new([2; 32]),
+                signature: ByteBuf::new(),
+            };
+            claim.commitments[0] = state.share_commitments[&id];
+            claim.commitments[3] = Id::new(mask);
+            claim.signature = sign_threshold_vote(
+                id,
+                "VetKdShare",
+                &claim.message(decision, 1, 4).unwrap(),
+                &keys[&id],
+            )
+            .unwrap();
+            claim
+        };
+        let members = Record::committee(2, &state, &regs).unwrap();
+        let entry = Record::new(
+            2,
+            EvidenceRecord::Derivation {
+                derivation: d,
+                roster: members.id,
+            },
+        )
+        .unwrap();
+        let anchor = entry.id;
+        let mut history = History::from([(members.id, members), (anchor, entry)]);
+        let wire = |subject, seed| {
+            cbor2::to_canonical_vec(&FraudEvidence::VetKdPairwiseMaskForgery {
+                anchor,
+                left: make(1, good),
+                right: make(2, [7; 32]),
+                session_seed: Id::new(seed),
+                proof: ByteBuf::from(proof.clone()),
+                subject,
+            })
+            .unwrap()
+        };
+        assert!(FraudEvidence::verify("test", 3, &history, &wire(1, seed)).is_err());
+        assert!(FraudEvidence::verify("test", 3, &history, &wire(2, [2; 32])).is_err());
+        let verdict = FraudEvidence::verify("test", 3, &history, &wire(2, seed)).unwrap();
+        assert_eq!(verdict.culprit, state.members[&2]);
+        history.insert(
+            verdict.id,
+            Record::new(3, EvidenceRecord::Slash { event: verdict.id }).unwrap(),
+        );
+        assert!(FraudEvidence::verify("test", 4, &history, &wire(2, seed)).is_err());
+    }
+    #[test]
+    fn master_budget_is_global_and_spent_before_delivery() {
+        let (state, registrations, keys) = members(Slot::VetKd);
+        let r = Roster {
+            state: &state,
+            registrations: &registrations,
+        };
+        let mut usage = Accounting::genesis([12; 32]);
+        usage.master.used = MASTER_LIMIT - 13;
+        let mut counts = [0; 13];
+        for first in 0..13 {
+            let mut ids: Vec<_> = (0..9).map(|x| 1 + (first + x) % 13).collect();
+            ids.sort();
+            for &i in &ids {
+                counts[(i - 1) as usize] += 1;
+            }
+            let mut call = base_call();
+            call.enqueue(
+                "test",
+                &usage,
+                &[44; 1952],
+                None,
+                151,
+                (call.caller_account(), Id::new([22; 32])),
+            )
+            .unwrap();
+            let mut e = call.execution().unwrap().clone();
+            e.context.call_id = first as u64 + 1;
+            e.context.key_id = usage.master.master_key_id;
+            e.context.key_slot = Slot::VetKd;
+            let a = e
+                .authorization(&r, &(&ids, r.pair_root().unwrap()))
+                .unwrap();
+            let votes = sign("AuthorizeVetKdAttempt", &a.authorization_id, &ids, &keys);
+            let cmd = Action::AuthorizeVetKdAttempt {
+                signers: ids,
+                votes,
+            };
+            let mut other = e.clone();
+            e.advance(2, &call, &r, &mut usage, &cmd, None).unwrap();
+            let d = e.derivation.as_ref().unwrap();
+            assert_eq!(d.use_index, MASTER_LIMIT - 12 + first as u64);
+            assert_eq!(d.session_id, first as u64 + 1);
+            let before = usage.clone();
+            e.close().unwrap();
+            assert_eq!(before, usage);
+            if first == 12 {
+                assert!(other.advance(2, &call, &r, &mut usage, &cmd, None).is_err());
+            }
+        }
+        assert_eq!(counts, [9; 13]);
+        assert_eq!(usage.master.used, MASTER_LIMIT);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct RotationConsent {
+    #[cbor(key = 1)]
+    pub transport: BTreeMap<u32, ByteBuf>,
+    #[cbor(key = 2)]
+    pub pairs: BTreeMap<(u32, u32), Id>,
+    #[cbor(key = 3)]
+    pub reserve_digest: Id,
+    #[cbor(key = 4)]
+    pub old_votes: Votes,
+    #[cbor(key = 5)]
+    pub joining_votes: Votes,
+}
+
+impl RotationConsent {
+    /// Joining members sign the entire target, including every pair root.
+    /// This supplies both endpoints' signatures for each individual pair.
+    pub fn rotation_id(
+        &self,
+        chain: &str,
+        seq: u64,
+        current: &Roster<'_>,
+        target: &BTreeMap<u32, AccountId>,
+        threshold: usize,
+    ) -> Result<Id, String> {
+        let state = current.state;
+        let (n, t) = if state.key_slot == Slot::Root {
+            (16, 11)
+        } else {
+            (13, 9)
+        };
+        if target.len() != n
+            || threshold != t
+            || !target.keys().eq(self.transport.keys())
+            || seq == 0
+        {
+            return Err("invalid rotation shape".into());
+        }
+        crate::committee::validate_committee_membership(target, threshold)?;
+        let mut keys = BTreeSet::new();
+        let mut transports = BTreeSet::new();
+        let mut rows = Vec::new();
+        for (&i, &acct) in target {
+            let reg = current
+                .registrations
+                .get(&acct)
+                .ok_or("unknown candidate")?;
+            let key = &self.transport[&i];
+            if !reg.active
+                || !keys.insert(&reg.auth_pk)
+                || !transports.insert(key)
+                || key == &reg.kem_ek
+                || state.transport_keys.values().any(|old| old == key)
+            {
+                return Err("invalid or reused candidate identity".into());
+            }
+            crate::committee::validate_ml_kem_768_ek(key)?;
+            rows.push((i, acct, &reg.auth_pk, key));
+        }
+        if state.key_slot == Slot::VetKd {
+            if self.pairs.len() != 78
+                || self.pairs.iter().any(|(&(i, j), root)| {
+                    i == 0
+                        || i >= j
+                        || j > 13
+                        || state.pairwise_seed_commitments.get(&(i, j)) == Some(root)
+                })
+            {
+                return Err("incomplete or repeated pair roots".into());
+            }
+        } else if !self.pairs.is_empty() {
+            return Err("unexpected pair roots".into());
+        }
+        let next = state.epoch.checked_add(1).ok_or("epoch overflow")?;
+        Ok(Id::new(hash(
+            "Rotation",
+            &(
+                VERSION,
+                chain,
+                state.key_slot.tag_byte(),
+                &state.public_key_bytes,
+                state.epoch,
+                next,
+                seq,
+                current.root()?,
+                rows,
+                threshold,
+                &self.pairs,
+                self.reserve_digest,
+            ),
+        )?))
+    }
+    pub fn verify(
+        &self,
+        chain: &str,
+        seq: u64,
+        current: &Roster<'_>,
+        target: &BTreeMap<u32, AccountId>,
+        threshold: usize,
+    ) -> Result<Id, String> {
+        let digest = self.rotation_id(chain, seq, current, target, threshold)?;
+        current.check("Rotation", *digest, &self.old_votes, None, false)?;
+        if !self.joining_votes.keys().eq(target.keys()) {
+            return Err("missing target consent".into());
+        }
+        for (&i, signature) in &self.joining_votes {
+            verify_threshold_vote(
+                i,
+                "JoinRotation",
+                &digest,
+                signature,
+                &current.registrations[&target[&i]].auth_pk,
+            )?;
+        }
+        Ok(digest)
+    }
+}

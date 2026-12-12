@@ -110,7 +110,18 @@ pub fn forward_http_once(
 
     let mut raw = Vec::with_capacity(4096);
     let mut chunk = [0u8; 4096];
-    let limit = MAX_RPC_BODY_BYTES + 16 * 1024;
+    // Proof bundles include a hex-encoded full proposal, finalization and
+    // both raw and typed encodings of the Current inclusion proof.
+    let limit = if method == "GET"
+        && (path.starts_with("/rpc/threshold/")
+            || path.starts_with("/rpc/block/")
+            || path.starts_with("/rpc/state/proof/")
+            || path.ends_with("/proof"))
+    {
+        16 * 1024 * 1024
+    } else {
+        MAX_RPC_BODY_BYTES
+    } + 16 * 1024;
     loop {
         match conn.read(&mut chunk) {
             Ok(0) => break,
@@ -423,6 +434,30 @@ fn handle_gateway_connection(
                 timeout,
             );
         }
+        ("GET", p) if p.starts_with("/chain/threshold/") => {
+            let path = format!("/rpc/threshold/{}", &p["/chain/threshold/".len()..]);
+            proxy_to_validators(stream, upstreams, rr_cursor, "GET", &path, "", &[], timeout)
+        }
+        ("POST", "/chain/threshold/order") => proxy_to_validators(
+            stream,
+            upstreams,
+            rr_cursor,
+            "POST",
+            "/rpc/threshold/order",
+            &req.content_type,
+            &req.body,
+            timeout,
+        ),
+        ("POST", "/chain/threshold") => proxy_to_validators(
+            stream,
+            upstreams,
+            rr_cursor,
+            "POST",
+            "/rpc/threshold",
+            &req.content_type,
+            &req.body,
+            timeout,
+        ),
         ("POST", "/chain/tx") => proxy_to_validators(
             stream,
             upstreams,
@@ -526,7 +561,9 @@ mod tests {
             1_750_000_000_000,
             val_accts,
         );
-        let mut chain = template.instantiate_chain(&template.genesis_snapshot).unwrap();
+        let mut chain = template
+            .instantiate_chain(&template.genesis_snapshot)
+            .unwrap();
         chain
             .apply_system_op(SystemOp::RegisterAccount {
                 account: alice_acct,

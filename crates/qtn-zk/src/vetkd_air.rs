@@ -26,6 +26,10 @@ use p3_poseidon2_air::{generate_trace_rows, Poseidon2Air};
 use p3_uni_stark::{prove, verify, SubAirBuilder};
 use zeroize::Zeroize;
 
+#[path = "pair.rs"]
+pub mod pair;
+#[path = "vetkd_share.rs"]
+pub mod share;
 const P2_POST_OFFSET: usize = P2_NUM_COLS - P2_WIDTH;
 
 // Phase selector offsets (10 one-hot booleans).
@@ -1242,8 +1246,18 @@ pub fn verify_vetkd_linear_relation(
     proof_bytes: &[u8],
     statement: &VetKdPublicStatement,
 ) -> Result<(), String> {
-    let proof: QtnStarkProof = postcard::from_bytes(proof_bytes)
+    let proof: QtnStarkProof = crate::threshold::strict_postcard(proof_bytes)
         .map_err(|e| format!("VETKD_PROOF_DECODE_FAILED: {e}"))?;
+    let rows = statement
+        .num_blocks
+        .checked_mul(VETKD_ROWS_PER_BLOCK)
+        .and_then(|n| n.checked_add(1))
+        .and_then(usize::checked_next_power_of_two)
+        .ok_or("invalid proof size")?
+        .max(512);
+    if statement.num_blocks == 0 || proof.degree_bits != rows.ilog2() as usize + 1 {
+        return Err("unexpected linear proof degree".into());
+    }
     let config = verifier_stark_config();
     let air = VetKdLinearAir::new();
     let pis = statement.to_public_values();

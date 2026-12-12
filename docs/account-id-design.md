@@ -2,7 +2,7 @@
 
 **[English](account-id-design.md) | [简体中文](account-id-design.zh-CN.md)** · [Whitepaper](whitepaper.md) · [Protocol Blueprint](blueprint.md) · [Governance & Roles](governance-and-roles.md) · [User Guide](user-guide.md) · [API Reference](api-reference.md)
 
-This document is the canonical specification for **QuantumTrust `AccountId`** (`qtn-core v0.5.0`, `STORAGE_SCHEMA_VERSION = 11`).
+This document is the canonical specification for **QuantumTrust `AccountId`** (`qtn-core v0.5.0`, `STORAGE_SCHEMA_VERSION = 12`).
 
 ---
 
@@ -324,7 +324,7 @@ sequenceDiagram
 | `QTN-ACCOUNT-POP-V5\|` | `RegisterAccount` `COSE_Sign1` PoP payload digest |
 | `QTN-COSE-POP-V5\|` | `RegisterAccount` `COSE_Sign1` PoP `external_aad` |
 | `QTN-ACCT-V6\|` | `AccountState::canonical_hash()` |
-| `QTN-STATE-V8\|<NS>\|` | Unified 14-namespace `QtnStateDb` / `V8` hashed state keys ([RFC-002](storage-architecture-rfc.md)) |
+| `QTN-STATE-V8\|<NS>\|` | Unified 15-namespace `QtnStateDb` / `V8` hashed state keys ([RFC-002](storage-architecture-rfc.md)) |
 | `QTN-STATE-ROOT-V8\|` | Standalone `V8` state root binding `(leaf_count, merkle_root)` |
 | `QTN-STATE-LEAF-V8\|` / `QTN-STATE-NODE-V8\|` | Standalone `V8` binary Merkle leaf & internal node domain tags (`state_delta.rs`) |
 | `QTN-PASSKEY-TX-V5\|` | `SignedPasskeyTx::signing_digest()` |

@@ -3,7 +3,7 @@
 **[English](storage-architecture-rfc.md) | [简体中文](storage-architecture-rfc.zh-CN.md)** · [RFC-001 多节点架构](multi-node-architecture-rfc.zh-CN.md) · [白皮书](whitepaper.zh-CN.md) · [协议蓝图](blueprint.zh-CN.md) · [API 参考](api-reference.md)
 
 - **状态**：已全量落地实施（PR-1 ~ PR-4 全部完成并通过确定性 `storage::faulty` 页撕裂测试）
-- **适用基线**：`qtn-core` / `qtn-node` `v0.5.0`（`STORAGE_SCHEMA_VERSION = 11`，基于 `commonware-* = "2026.11.0"`）
+- **适用基线**：`qtn-core` / `qtn-node` `v0.5.0`（`STORAGE_SCHEMA_VERSION = 12`，基于 `commonware-* = "2026.11.0"`）
 - **核心模块**：`crates/qtn-core/src/state_delta.rs`、`crates/qtn-core/src/smt_ct.rs`、`crates/qtn-node/src/storage_engine.rs`、`crates/qtn-node/src/consensus_node.rs`、`crates/qtn-node/src/validator_rpc.rs`、`crates/qtn-node/src/signer_vault.rs`
 
 ## 1. 背景与重构目标
@@ -45,7 +45,7 @@ flowchart TB
 
 | 支柱组件 | Commonware `2026.11.0` 具体类型 | 承载数据 | 核心读写与证明特征 |
 | :--- | :--- | :--- | :--- |
-| **`QtnStateDb`** | `qmdb::current::ordered::variable::partitioned::p64k::Db<mmb::Family, E, FixedBytes<32>, Vec<u8>, Sha256, EightCap, 32, S>` | 全部活跃可变账本状态（14 个 `QTN-STATE-V8` 命名空间） | 纯追加日志 + `32 B`（256-bit，嫁接高度 `h = 8`）活跃位图嫁接；`65,536` 分区（`P = 2`，约 3,300 万键内联无溢写）；单根 `QtnStateDb::root()` 同时产出 `KeyValueProof` 与 `ExclusionProof`。 |
+| **`QtnStateDb`** | `qmdb::current::ordered::variable::partitioned::p64k::Db<mmb::Family, E, FixedBytes<32>, Vec<u8>, Sha256, EightCap, 32, S>` | 全部活跃可变账本状态（15 个 `QTN-STATE-V8` 命名空间） | 纯追加日志 + `32 B`（256-bit，嫁接高度 `h = 8`）活跃位图嫁接；`65,536` 分区（`P = 2`，约 3,300 万键内联无溢写）；单根 `QtnStateDb::root()` 同时产出 `KeyValueProof` 与 `ExclusionProof`。 |
 | **`BlockArchive`** | 验证节点：`archive::prunable::Archive<EightCap, E, FixedBytes<32>, StoredBlockRecord>`（28 天窗口 `1,209,600` 块）；归档节点：`archive::immutable::Archive<...>`（`--archive-mode`） | 不可变历史区块归档（`StoredBlockRecord` v2 二进制帧：CBOR `FinalizedBlockSummary` + 原始 `QtnSimplexBlock` + `MlDsa65Certificate`） | 零 Compaction 写放大，`zstd` 级别 `3` 压缩；`Identifier::Index(height)` 与 `Identifier::Key(&simplex_digest)` 单跳查询受 `committed_height` Window-A 可见性屏障保护，原生支持 `next_gap` / `missing_items`。 |
 | **`BlockMmb`** | `mmb::full::Mmb<E, Sha256Digest, S>`（`StandardHasher::<Sha256>::new(Bagging::BackwardFold)`） | 按高度递增的 32 字节区块 `header_hash`（`leaf_idx = H - 1`） | 提供任意历史区块头的简洁 `MMB` 包含证明，右深折叠显著缩短近期活跃区块路径。 |
 | **`CtMmb`** | `mmb::full::Mmb<E, Sha256Digest, S>`（`StandardHasher::<Sha256>::new(Bagging::BackwardFold)`） | 按块内执行顺序追加的 `CtCertRecord::canonical_bytes()` 透明日志流 | 面向滚动透明窗口，原生支持 `inactive_peaks` 旧峰折叠验证。 |
@@ -57,7 +57,7 @@ flowchart TB
 - 将 `crates/qtn-core/src/smt_ct.rs` 中的 256 层展开节点表重构为路径压缩二进制 Patricia 基数树（`PatriciaNode`，总节点数 $\le 2N - 1$），保持 `root()` 与 `CompressedSmtProof` 位级兼容。
 - 区块头升级为 `QTN-BLOCK-STATE-ROOT-V8|`，直接承诺 `(state_root, block_mmb_root, ct_mmb_root)` 三大根；`qtn-cli` 保持零 `commonware-*` 依赖。
 
-## 3. `QtnStateDb` 14 命名空间规范与 `p64k` 分区均衡
+## 3. `QtnStateDb` 15 命名空间规范与 `p64k` 分区均衡
 
 所有键统一采用 **域分离 SHA-256 摘要 `FixedBytes<32>`**：`Sha256("QTN-STATE-V8|<NS>|" || canonical_id)`，前两字节在 `0x0000..=0xFFFF`（`65,536` 分区）均匀分布，可在 Commonware 每分区 `512` 键溢写阈值内内联容纳约 `3,300` 万键；同时值编码携带标签与规范键原像，支持 `QtnStateDb::stream_range(..)` 无损流式反序列化与防原像串改校验。
 
@@ -77,6 +77,7 @@ flowchart TB
 | `SYSCALL` | `call_id`（`8 B` 大端） | `PendingThresholdSyscall`（完成后 `delete`） | 证明进行中的终局后门限签名 / `PQ-vetKD` 系统调用 |
 | `RECEIPT` | `call_id`（`8 B` 大端） | `SyscallReceipt` | 证明已落盘的异步门限签名 / `PQ-vetKD` 回执 |
 | `SYSOP` | `seq`（`8 B` 大端） | `SystemOp`（打包入块后 `delete`） | 持久化排队待封块的网关系统操作 |
+| `THIST` | 记录 ID（`32 B`） | `0x0f` + `Record` | 保留委员会、决定和罚没证据 |
 
 ## 4. 增量 `StateDelta` 与投机 `MerkleizedBatch` 共识流水线
 
@@ -108,8 +109,10 @@ flowchart TB
 ## 6. L2 `qtn-signer` 定长帧 Nonce WAL 与双 Blob 加密金库
 
 `crates/qtn-node/src/signer_vault.rs`（`IsolatedSignerVault<E>` / `SignerVault<E>`）全面迁入 Commonware 存储抽象：
-- **29 字节定长帧 WAL**：`journal::contiguous::fixed::Journal<E, ConsumedNonceFrame>`（`FixedSize::SIZE = 29`：`kind: u8` + `key_slot: u8` + `epoch: u64` + `primary_id: u64` + `sub_slot: u32` + `reserved_tag: [u8; 7]`，打包在 `PageCache` 页内由页级 `CRC32` 保护）。同一 `bundle_id` 下的不同 `sub_slot` 可独立消费（`consume_bundle_slot`），而整包消费（`consume_bundle`，哨兵 `sub_slot = u32::MAX`）则永久封锁该包全部槽位。释放任何门限签名分片或 `PQ-vetKD` 份额前强制完成 `append` + `sync`，崩溃重启自动剔除半写损坏页并永久保留已落盘墓碑，确保 **零 Nonce 重用**。
-- **双 Blob 乒乓加密金库**：`ChaCha20-Poly1305` + `100,000` 轮 SHA3-256 KDF 加密的 `QTNVLT01` 金库密文存入位于 `0700` 权限 `--vault-dir`（Unix）下的 `Metadata<E, U64, Vec<u8>>`；`IsolatedSignerVault::create` 拒绝覆盖已存在金库（`VAULT_ALREADY_EXISTS`），`rotate_epoch` 保证轮换并 `Zeroize` 旧份额具备断电原子性，且存储写故障时优雅中毒（`SIGNER_VAULT_POISONED`）而不 panic。
+- **128 字节 WAL 帧**采用大端序。字节 0–3 为版本 21、类型、密钥槽和标志。字节 4–31 为届次、主编号、子操作号、18 槽累积位图和 4 个保留字节。字节 32–127 为密钥标识、请求摘要和绑定摘要。页校验另计。释放前执行追加与同步，同步失败停用金库。重启核验持久化高水位并烧掉未完成的预留。详见[协议 21](threshold-protocol-21.zh-CN.md)。
+- **双 Blob 乒乓加密金库**：`ChaCha20-Poly1305` + `100,000` 轮 SHA3-256 KDF 加密的 `QTNVLT21` 金库密文存入位于 `0700` 权限 `--vault-dir`（Unix）下的 `Metadata<E, U64, Vec<u8>>`；`IsolatedSignerVault::create` 拒绝覆盖已存在金库（`VAULT_ALREADY_EXISTS`），`rotate_epoch` 保证轮换并 `Zeroize` 旧份额具备断电原子性，且存储写故障时优雅中毒（`SIGNER_VAULT_POISONED`）而不 panic。
+
+验证者在打开存储前检查 `qtn-validator-v21` 目录标记。标记绑定版本、存储格式、创世摘要和节点公钥。非空目录缺少标记或标记不匹配时拒绝启动。请保留原目录。
 
 ## 7. 可验证 RPC 路由与生产调优参数
 

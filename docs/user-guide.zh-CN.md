@@ -57,7 +57,7 @@ python3 -B scripts/e2e_acme_client.py
 打开第一个终端，以**仅限本机**的开发模式启动持久化节点（`--dev` 开启回环 HTTP-01、水龙头、欢迎赠送与公开的 devnet EAB 密钥，绝不可用于可被网络访问的节点）：
 
 ```bash
-./target/release/qtn-core --serve --dev \
+./target/release/qtn-core --serve --dev-single-host-direct-sign --dev \
   --bind 127.0.0.1:18880 \
   --http01-port 18881 \
   --data-dir ./my-qtn-devnet
@@ -167,6 +167,8 @@ QuantumTrust 已移除 PoW 挖矿能耗损耗，采用 **E-RoT（均衡信任根
 
 ### 3.1 `qtn-core --serve` 参数一览
 
+即使传入 `--dev`，模拟器仍需显式启用 `--dev-single-host-direct-sign`。首次运行请使用空目录。[多进程说明](threshold-protocol-21.zh-CN.md) 包含 `--genesis`、签名者状态和异步订单的提交与查询方式。
+
 默认即为**安全配置**：公网 DNS HTTP-01（含 SSRF 屏蔽）、CAA 校验、无水龙头、无欢迎赠送、无 EAB 密钥。
 
 | 参数                         | 默认值                       | 说明                                                                                                        |
@@ -187,10 +189,10 @@ QuantumTrust 已移除 PoW 挖矿能耗损耗，采用 **E-RoT（均衡信任根
 
 ### 3.2 前置 HTTPS 反向代理（Caddy 示例）
 
-RFC 8555 要求生产 ACME 端点必须走 HTTPS。节点本身专注明文 HTTP 协议处理，推荐通过 Caddy / Nginx 终结 TLS 并传入 `--public-url`：
+以下配置仅用于隔离环境中的 HTTPS 联调。请限制反向代理的访问范围，禁止将开发签名密钥用于公共服务。
 
 ```bash
-./target/release/qtn-core --serve \
+./target/release/qtn-core --serve --dev-single-host-direct-sign \
   --bind 127.0.0.1:18880 \
   --public-url https://acme.example.org \
   --dns-resolver 1.1.1.1:53 \
@@ -408,7 +410,7 @@ PK_DIGEST=$(curl -s http://127.0.0.1:18880/chain/status | python3 -c 'import jso
 ```text
 <data-dir>/
 ├── devnet_keys.cbor      # 权限 0600、原子写入；32B 创世种子（各密钥由域分离子种子派生）+ 创世根/ICA 证书（严禁用于生产！）
-├── state.cbor            # 原子写入（.tmp + fsync + rename）的 RFC 8949 规范 CBOR 全量快照（schema_version = 10）
+├── state.cbor            # 原子写入（.tmp + fsync + rename）的 RFC 8949 规范 CBOR 全量快照（schema_version = 12）
 └── wal/
     ├── replica-1.wal     # 每副本独立 fsync 追加墓碑日志（B:<bundle_id> / V:<vetkd_session>）
     ├── ...

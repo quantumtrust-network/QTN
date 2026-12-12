@@ -1,8 +1,8 @@
 //! QuantumTrust Network (`qtn-mpc`) — Pure-Rust `arXiv:2601.20917` Profile P2 Zero-Hardware-Trust
 //! MPC (`RFC-001` Milestone 4).
 //!
-//! Eliminates all trusted-dealer and plaintext-aggregator trust assumptions from `ML-DSA-65`
-//! threshold signing with zero TEE / vendor hardware dependencies:
+//! The Profile P2 simulator holds all parties in one address space. Protocol 21
+//! isolates single-party computations in [`active`] and offline checks in [`binding`].
 //! - [`dkg::run_profile_p2_dkg`]: Dealerless distributed DKG generating exact FIPS 204 `U[-4, 4]`
 //!   secret shares via `f + 1` binary `mod 9` MPC, opening ONLY `t_full = A s_1 + s_2`, lifting
 //!   `s_1` to degree `(t - 1)`, and committing each share via Goldilocks Poseidon2 `C_i^{(1)}`.
@@ -16,6 +16,8 @@
 //! - [`wire::MpcOfflineWireMessage`]: Postcard-framed messages for Commonware's `CH_MPC_OFFLINE`
 //!   multiplexed P2P channel.
 
+pub mod active;
+pub mod binding;
 pub mod dkg;
 pub mod gf256;
 pub mod offline;

@@ -11,7 +11,7 @@
 //!   + `CRC32`), ensuring power-loss atomic epoch rotations (`rotate_epoch`) with strict `Drop`
 //!   zeroization of retired shares.
 //! - Replaces raw `std::fs::OpenOptions` text files with Commonware's fixed-size append-only WAL
-//!   [`fixed::Journal<E, ConsumedNonceFrame>`](commonware_storage::journal::contiguous::fixed::Journal) (`29 B` logical frame packed inside `PageCache`
+//!   [`fixed::Journal<E, ConsumedNonceFrame>`](commonware_storage::journal::contiguous::fixed::Journal) (`128 B` logical frame packed inside `PageCache`
 //!   pages with page-level `CRC32`), requiring `append` + `sync` BEFORE releasing any partial
 //!   signature or `PQ-vetKD` share and integrating seamlessly with `commonware_runtime::deterministic`
 //!   + `storage::faulty` torn-write chaos tests (`RFC-002 §6 & §8.3`).
@@ -20,7 +20,7 @@ use bytes::BufMut;
 use cbor2::Cbor;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::ChaCha20Poly1305;
-use commonware_codec::{Buf, Error as CodecError, FixedSize, Read, ReadExt, Write};
+use commonware_codec::{Buf, Error as CodecError, FixedSize, Read, Write};
 use commonware_runtime::{buffer::paged::CacheRef, ReadOptions};
 use commonware_storage::{
     journal::contiguous::{
@@ -45,8 +45,8 @@ use sha3::{Digest, Sha3_256};
 use std::collections::{BTreeMap, BTreeSet};
 use zeroize::{Zeroize, Zeroizing};
 
-const VAULT_MAGIC: &[u8; 8] = b"QTNVLT01";
-const VAULT_FORMAT_VERSION: u16 = 1;
+const VAULT_MAGIC: &[u8; 8] = b"QTNVLT21";
+const VAULT_FORMAT_VERSION: u16 = 21;
 const VAULT_HEADER_LEN: usize = 8 + 2 + 16 + 12; // magic + version + salt + nonce = 38 B
 pub const VAULT_KDF_ROUNDS: u32 = 100_000;
 const MAX_ENCRYPTED_VAULT_BYTES: usize = 4 * 1024 * 1024;
@@ -64,6 +64,14 @@ pub enum NonceTombstoneKind {
     MlDsaBundleSlot = 1,
     /// Consumed `PQ-vetKD` threshold derivation session (`kind = 2`).
     VetKdSession = 2,
+    OfflineFreeze = 3,
+    Reserve = 4,
+    ConsumeSlots = 5,
+    Decision = 6,
+    Material = 7,
+    OpenWinner = 8,
+    Close = 9,
+    Ready = 10,
 }
 
 impl NonceTombstoneKind {
@@ -75,45 +83,42 @@ impl NonceTombstoneKind {
         match raw {
             1 => Ok(Self::MlDsaBundleSlot),
             2 => Ok(Self::VetKdSession),
+            3 => Ok(Self::OfflineFreeze),
+            4 => Ok(Self::Reserve),
+            5 => Ok(Self::ConsumeSlots),
+            6 => Ok(Self::Decision),
+            7 => Ok(Self::Material),
+            8 => Ok(Self::OpenWinner),
+            9 => Ok(Self::Close),
+            10 => Ok(Self::Ready),
             _ => Err(CodecError::Invalid(
                 "NonceTombstoneKind",
-                "unknown kind byte (expected 1 or 2)",
+                "unknown protocol 21 WAL kind",
             )),
         }
     }
 }
 
 pub const fn slot_to_u8(slot: ThresholdKeySlot) -> u8 {
-    match slot {
-        ThresholdKeySlot::Root => 0,
-        ThresholdKeySlot::Ica => 1,
-        ThresholdKeySlot::VetKd => 2,
-    }
+    slot.tag_byte()
 }
 
 pub const fn slot_from_u8(raw: u8) -> Result<ThresholdKeySlot, CodecError> {
     match raw {
-        0 => Ok(ThresholdKeySlot::Root),
-        1 => Ok(ThresholdKeySlot::Ica),
-        2 => Ok(ThresholdKeySlot::VetKd),
+        1 => Ok(ThresholdKeySlot::Root),
+        2 => Ok(ThresholdKeySlot::Ica),
+        3 => Ok(ThresholdKeySlot::VetKd),
         _ => Err(CodecError::Invalid(
             "ThresholdKeySlot",
-            "unknown key_slot byte (expected 0, 1, or 2)",
+            "unknown protocol 21 key slot",
         )),
     }
 }
 
-/// 29-byte fixed-length WAL tombstone frame persisted in Commonware `journal::contiguous::fixed::Journal`
-/// (`RFC-002 §6.2`).
-///
-/// Layout (`29 Bytes` logical; `fixed::Journal` packs frames into `PageCache` pages protected by
-/// page-level `CRC32`):
-/// - `kind: u8` (`1 = MlDsaBundleSlot`, `2 = VetKdSession`)
-/// - `key_slot: u8` (`0 = Root`, `1 = Ica`, `2 = VetKd`)
-/// - `epoch: u64` (big-endian)
-/// - `primary_id: u64` (`bundle_id` or `session_id`, big-endian)
-/// - `sub_slot: u32` (big-endian)
-/// - `reserved_tag: [u8; 7]`
+pub const ALL_SLOTS: u32 = (1 << 18) - 1;
+
+/// Protocol 21 fixed journal record. Integer fields are big endian. Version,
+/// flags and reserved bytes are implicit constants in the in-memory type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ConsumedNonceFrame {
     pub kind: NonceTombstoneKind,
@@ -121,81 +126,228 @@ pub struct ConsumedNonceFrame {
     pub epoch: u64,
     pub primary_id: u64,
     pub sub_slot: u32,
-    pub reserved_tag: [u8; 7],
+    pub bitmap: u32,
+    pub key_id: [u8; 32],
+    pub request_digest: [u8; 32],
+    pub binding_digest: [u8; 32],
 }
-
 impl ConsumedNonceFrame {
-    pub const fn mldsa_bundle_slot(
+    /// Isolated development tombstone. Live reservations use full digests.
+    pub fn mldsa_bundle_slot(
         key_slot: ThresholdKeySlot,
         epoch: u64,
-        bundle_id: u64,
+        primary_id: u64,
         sub_slot: u32,
-        reserved_tag: [u8; 7],
+        tag: [u8; 7],
     ) -> Self {
+        let bitmap = if sub_slot == WHOLE_BUNDLE_SUB_SLOT {
+            ALL_SLOTS
+        } else {
+            1u32.checked_shl(sub_slot).unwrap_or(0)
+        };
         Self {
             kind: NonceTombstoneKind::MlDsaBundleSlot,
             key_slot,
             epoch,
-            primary_id: bundle_id,
+            primary_id,
             sub_slot,
-            reserved_tag,
+            bitmap,
+            key_id: [0; 32],
+            request_digest: [0; 32],
+            binding_digest: Sha3_256::digest(tag).into(),
         }
     }
-
-    pub const fn vetkd_session(
+    pub fn vetkd_session(
         key_slot: ThresholdKeySlot,
         epoch: u64,
-        session_id: u64,
-        reserved_tag: [u8; 7],
+        primary_id: u64,
+        tag: [u8; 7],
     ) -> Self {
         Self {
             kind: NonceTombstoneKind::VetKdSession,
-            key_slot,
-            epoch,
-            primary_id: session_id,
-            sub_slot: 0,
-            reserved_tag,
+            bitmap: 0,
+            ..Self::mldsa_bundle_slot(key_slot, epoch, primary_id, 0, tag)
+        }
+    }
+    fn canonical(&self) -> bool {
+        use NonceTombstoneKind::*;
+        if self.bitmap & !ALL_SLOTS != 0 {
+            return false;
+        }
+        match self.kind {
+            MlDsaBundleSlot => {
+                self.key_id == [0; 32]
+                    && self.request_digest == [0; 32]
+                    && (if self.sub_slot == WHOLE_BUNDLE_SUB_SLOT {
+                        self.bitmap == ALL_SLOTS
+                    } else {
+                        self.sub_slot < 18 && self.bitmap == 1 << self.sub_slot
+                    })
+            }
+            VetKdSession => {
+                self.bitmap == 0
+                    && (if self.key_id == [0; 32] {
+                        self.sub_slot == 0 && self.request_digest == [0; 32]
+                    } else {
+                        self.key_slot == ThresholdKeySlot::VetKd
+                            && (1..=1 << 20).contains(&self.sub_slot)
+                            && self.primary_id >> 56 < 5
+                            && self.primary_id & ((1 << 56) - 1) != 0
+                    })
+            }
+            OfflineFreeze | Material => self.bitmap == 0,
+            Ready => {
+                self.bitmap == 0 && self.sub_slot < 18 && self.key_slot != ThresholdKeySlot::VetKd
+            }
+            Reserve => self.sub_slot == 0 && self.bitmap == 0,
+            Decision | ConsumeSlots | OpenWinner => self.bitmap != 0 && self.sub_slot < 18,
+            Close => self.bitmap == ALL_SLOTS,
         }
     }
 }
-
 impl FixedSize for ConsumedNonceFrame {
-    const SIZE: usize = 1 + 1 + 8 + 8 + 4 + 7; // 29 Bytes (`RFC-002 §6.2`)
+    const SIZE: usize = 128;
 }
-
 impl Write for ConsumedNonceFrame {
     fn write(&self, buf: &mut impl BufMut) {
-        self.kind.to_u8().write(buf);
-        slot_to_u8(self.key_slot).write(buf);
+        buf.put_slice(&[21, self.kind.to_u8(), slot_to_u8(self.key_slot), 0]);
         self.epoch.write(buf);
         self.primary_id.write(buf);
         self.sub_slot.write(buf);
-        buf.put_slice(&self.reserved_tag);
+        self.bitmap.write(buf);
+        buf.put_u32(0);
+        buf.put_slice(&self.key_id);
+        buf.put_slice(&self.request_digest);
+        buf.put_slice(&self.binding_digest);
     }
 }
-
 impl Read for ConsumedNonceFrame {
     type Cfg = ();
-
-    fn read_cfg(buf: &mut impl Buf, _cfg: &Self::Cfg) -> Result<Self, CodecError> {
+    fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
         if buf.remaining() < Self::SIZE {
             return Err(CodecError::EndOfBuffer);
         }
-        let kind = NonceTombstoneKind::from_u8(u8::read(buf)?)?;
-        let key_slot = slot_from_u8(u8::read(buf)?)?;
-        let epoch = u64::read(buf)?;
-        let primary_id = u64::read(buf)?;
-        let sub_slot = u32::read(buf)?;
-        let mut reserved_tag = [0u8; 7];
-        buf.copy_to_slice(&mut reserved_tag);
-        Ok(Self {
+        if buf.get_u8() != 21 {
+            return Err(CodecError::Invalid("WAL", "unsupported version"));
+        }
+        let kind = NonceTombstoneKind::from_u8(buf.get_u8())?;
+        let key_slot = slot_from_u8(buf.get_u8())?;
+        if buf.get_u8() != 0 {
+            return Err(CodecError::Invalid("WAL", "unknown flags"));
+        }
+        let mut frame = Self {
             kind,
             key_slot,
-            epoch,
-            primary_id,
-            sub_slot,
-            reserved_tag,
-        })
+            epoch: buf.get_u64(),
+            primary_id: buf.get_u64(),
+            sub_slot: buf.get_u32(),
+            bitmap: buf.get_u32(),
+            key_id: [0; 32],
+            request_digest: [0; 32],
+            binding_digest: [0; 32],
+        };
+        if buf.get_u32() != 0 {
+            return Err(CodecError::Invalid("WAL", "nonzero reserved bytes"));
+        }
+        buf.copy_to_slice(&mut frame.key_id);
+        buf.copy_to_slice(&mut frame.request_digest);
+        buf.copy_to_slice(&mut frame.binding_digest);
+        if !frame.canonical() {
+            return Err(CodecError::Invalid("WAL", "noncanonical frame"));
+        }
+        Ok(frame)
+    }
+}
+
+type ReservationKey = (ThresholdKeySlot, [u8; 32], u64, u64);
+#[derive(Default)]
+struct JournalIndex {
+    reservations: BTreeMap<ReservationKey, ConsumedNonceFrame>,
+    frozen: BTreeSet<ReservationKey>,
+    ready: BTreeSet<(ReservationKey, u32)>,
+    materials: BTreeSet<(ThresholdKeySlot, [u8; 32], u64, [u8; 32])>,
+    derived: BTreeSet<([u8; 32], u64)>,
+    uses: BTreeSet<([u8; 32], u32)>,
+}
+impl JournalIndex {
+    fn accept(&mut self, f: ConsumedNonceFrame) -> Result<(), String> {
+        use NonceTombstoneKind::*;
+        if !f.canonical()
+            || f.key_id == [0; 32]
+            || f.request_digest == [0; 32]
+            || f.binding_digest == [0; 32]
+            || f.epoch == 0
+        {
+            return Err("invalid scoped tombstone".into());
+        }
+        let k = (f.key_slot, f.key_id, f.epoch, f.primary_id);
+        let ok = match f.kind {
+            OfflineFreeze => self.frozen.insert(k),
+            Ready => self.ready.insert((k, f.sub_slot)),
+            Material => self
+                .materials
+                .insert((f.key_slot, f.key_id, f.epoch, f.binding_digest)),
+            VetKdSession => {
+                if self.derived.contains(&(f.key_id, f.primary_id))
+                    || self.uses.contains(&(f.key_id, f.sub_slot))
+                {
+                    false
+                } else {
+                    self.derived.insert((f.key_id, f.primary_id));
+                    self.uses.insert((f.key_id, f.sub_slot));
+                    true
+                }
+            }
+            Reserve
+                if f.key_slot != ThresholdKeySlot::VetKd && !self.reservations.contains_key(&k) =>
+            {
+                self.reservations.insert(k, f);
+                true
+            }
+            ConsumeSlots | Decision | OpenWinner | Close => {
+                let last = self.reservations.get_mut(&k).ok_or("unreserved bundle")?;
+                if last.request_digest != f.request_digest || last.kind == Close {
+                    return Err("closed or conflicting reservation".into());
+                }
+                let valid = match f.kind {
+                    ConsumeSlots => {
+                        (last.kind == Reserve && f.sub_slot == 0
+                            || last.kind == Decision && f.sub_slot == last.sub_slot + 1)
+                            && f.bitmap != last.bitmap
+                            && f.bitmap & last.bitmap == last.bitmap
+                            && f.bitmap & (f.bitmap + 1) == 0
+                    }
+                    Decision => {
+                        last.kind == ConsumeSlots
+                            && last.sub_slot == f.sub_slot
+                            && last.bitmap == f.bitmap
+                    }
+                    OpenWinner => {
+                        last.kind == Decision
+                            && last.sub_slot == f.sub_slot
+                            && last.bitmap == f.bitmap
+                    }
+                    Close => true,
+                    _ => false,
+                };
+                if valid {
+                    *last = f;
+                }
+                valid
+            }
+            _ => false,
+        };
+        if ok {
+            Ok(())
+        } else {
+            Err("replayed or out-of-order WAL transition".into())
+        }
+    }
+    fn retire(&mut self) {
+        for f in self.reservations.values_mut() {
+            f.kind = NonceTombstoneKind::Close;
+            f.bitmap = ALL_SLOTS;
+        }
     }
 }
 
@@ -355,7 +507,7 @@ fn derive_vault_key(passphrase: &[u8], salt: &[u8; 16], rounds: u32) -> Zeroizin
     state
 }
 
-/// Encrypts `data` into the canonical `QTNVLT01` wire format with fresh random salt & nonce.
+/// Encrypts `data` into the canonical `QTNVLT21` wire format with fresh random salt & nonce.
 pub fn encrypt_vault_bytes(
     data: &SignerVaultData,
     passphrase: &[u8],
@@ -395,7 +547,7 @@ pub fn encrypt_vault_bytes(
     Ok(out)
 }
 
-/// Decrypts and authenticates `QTNVLT01` ciphertext bytes using `passphrase`.
+/// Decrypts and authenticates `QTNVLT21` ciphertext bytes using `passphrase`.
 pub fn decrypt_vault_bytes(
     raw: &[u8],
     passphrase: &[u8],
@@ -451,8 +603,8 @@ fn fixed_wal_config(partition_prefix: &str) -> FixedJournalConfig {
 pub type SignerVault<E> = IsolatedSignerVault<E>;
 
 /// Commonware-backed isolated L2 signer vault (`RFC-002 §6`):
-/// - Dual-blob ping-pong + `CRC32` [`Metadata`] for encrypted `QTNVLT01` key share storage;
-/// - Fixed-frame [`FixedJournal<E, ConsumedNonceFrame>`] (`29 B` logical frames inside `CRC32`-protected
+/// - Dual-blob ping-pong + `CRC32` [`Metadata`] for encrypted `QTNVLT21` key share storage;
+/// - Fixed-frame [`FixedJournal<E, ConsumedNonceFrame>`] (`128 B` logical frames inside `CRC32`-protected
 ///   `PageCache` pages) for crash-safe Nonce and `PQ-vetKD` session tombstones.
 pub struct IsolatedSignerVault<E: StorageContext> {
     kdf_rounds: u32,
@@ -460,6 +612,7 @@ pub struct IsolatedSignerVault<E: StorageContext> {
     vault_meta: Option<Metadata<E, U64, Vec<u8>>>,
     wal: Option<FixedJournal<E, ConsumedNonceFrame>>,
     poisoned: bool,
+    journal_index: JournalIndex,
     consumed_bundle_slots: BTreeSet<(ThresholdKeySlot, u64, u64, u32)>,
     consumed_whole_bundles: BTreeSet<u64>,
     consumed_any_slot_bundles: BTreeSet<u64>,
@@ -551,12 +704,23 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         .await
         .map_err(|e| format!("initial sync signer fixed::Journal WAL failed: {e}"))?;
 
+        if let Some(w) = vault_meta.get(&U64::new(0, 1)) {
+            let expected = u64::from_be_bytes(
+                w.as_slice()
+                    .try_into()
+                    .map_err(|_| "corrupt WAL watermark")?,
+            );
+            if wal.bounds().start != 0 || wal.size() < expected {
+                return Err("missing or rolled-back signer WAL".into());
+            }
+        }
         let mut vault = Self {
             kdf_rounds,
             data,
             vault_meta: Some(vault_meta),
             wal: Some(wal),
             poisoned: false,
+            journal_index: JournalIndex::default(),
             consumed_bundle_slots: BTreeSet::new(),
             consumed_whole_bundles: BTreeSet::new(),
             consumed_any_slot_bundles: BTreeSet::new(),
@@ -607,12 +771,23 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         .await
         .map_err(|e| format!("recover signer fixed::Journal WAL failed: {e}"))?;
 
+        if let Some(w) = vault_meta.get(&U64::new(0, 1)) {
+            let expected = u64::from_be_bytes(
+                w.as_slice()
+                    .try_into()
+                    .map_err(|_| "corrupt WAL watermark")?,
+            );
+            if wal.bounds().start != 0 || wal.size() < expected {
+                return Err("missing or rolled-back signer WAL".into());
+            }
+        }
         let mut vault = Self {
             kdf_rounds,
             data,
             vault_meta: Some(vault_meta),
             wal: Some(wal),
             poisoned: false,
+            journal_index: JournalIndex::default(),
             consumed_bundle_slots: BTreeSet::new(),
             consumed_whole_bundles: BTreeSet::new(),
             consumed_any_slot_bundles: BTreeSet::new(),
@@ -647,8 +822,15 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             out
         };
         for frame in &frames {
+            if frame.key_slot != self.data.key_slot || frame.epoch > self.data.epoch {
+                return Err("WAL identity mismatch".into());
+            }
+            if frame.key_id != [0; 32] {
+                self.journal_index.accept(*frame)?;
+            }
             self.record_frame_in_memory(frame);
         }
+        self.journal_index.retire();
         Ok(())
     }
 
@@ -670,11 +852,89 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             NonceTombstoneKind::VetKdSession => {
                 self.consumed_vetkd_sessions.insert(frame.primary_id);
             }
+            NonceTombstoneKind::Reserve => {
+                self.consumed_any_slot_bundles.insert(frame.primary_id);
+                self.consumed_whole_bundles.insert(frame.primary_id);
+            }
+            _ => {}
         }
     }
 
+    pub fn verified_checkpoint(&self) -> Result<Option<(u64, [u8; 32], u64, [u8; 32])>, String> {
+        self.check_not_poisoned()?;
+        let meta = self.vault_meta.as_ref().ok_or("missing vault metadata")?;
+        let Some(v) = meta.get(&U64::new(0, 2)) else {
+            return Ok(None);
+        };
+        if v.len() != 80 {
+            return Err("invalid checkpoint".into());
+        }
+        Ok(Some((
+            u64::from_be_bytes(v[..8].try_into().unwrap()),
+            v[8..40].try_into().unwrap(),
+            u64::from_be_bytes(v[40..48].try_into().unwrap()),
+            v[48..].try_into().unwrap(),
+        )))
+    }
+    pub(crate) async fn checkpoint(
+        &mut self,
+        h: u64,
+        digest: [u8; 32],
+        usage: u64,
+        scope: [u8; 32],
+    ) -> Result<(), String> {
+        if let Some((old, prior, used, identity)) = self.verified_checkpoint()? {
+            if h < old || (h == old && digest != prior) || usage < used || identity != scope {
+                return Err("rollback or foreign vault".into());
+            }
+        }
+        let mut meta = self.take_vault_meta()?;
+        self.poisoned = true;
+        meta.put(
+            U64::new(0, 2),
+            [
+                h.to_be_bytes().as_slice(),
+                &digest,
+                &usage.to_be_bytes(),
+                &scope,
+            ]
+            .concat(),
+        );
+        self.vault_meta = Some(
+            meta.sync()
+                .await
+                .map_err(|e| format!("sync checkpoint failed: {e}"))?,
+        );
+        self.poisoned = false;
+        Ok(())
+    }
+
+    pub(crate) fn latest_reservation(
+        &self,
+        frame: &ConsumedNonceFrame,
+    ) -> Option<ConsumedNonceFrame> {
+        self.journal_index
+            .reservations
+            .get(&(frame.key_slot, frame.key_id, frame.epoch, frame.primary_id))
+            .copied()
+    }
+
+    /// Apply only after a fresh authorization check. Never release on cancellation or I/O error.
+    pub async fn record_authorized(&mut self, frame: ConsumedNonceFrame) -> Result<u64, String> {
+        self.check_not_poisoned()?;
+        if frame.key_slot != self.data.key_slot || frame.epoch != self.data.epoch {
+            return Err("wrong WAL epoch or slot".into());
+        }
+        self.journal_index.accept(frame)?;
+        self.append_and_sync_frame(frame).await
+    }
+
     async fn append_and_sync_frame(&mut self, frame: ConsumedNonceFrame) -> Result<u64, String> {
+        if !frame.canonical() {
+            return Err("invalid WAL frame".into());
+        }
         let wal = self.take_wal()?;
+        self.poisoned = true;
         let (wal, pos) = match wal.append(&frame).await {
             Ok(pair) => pair,
             Err(e) => {
@@ -689,7 +949,17 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
                 return Err(format!("sync signer WAL frame failed: {e}"));
             }
         };
+        if frame.key_id != [0; 32] {
+            let mut meta = self.vault_meta.take().ok_or("vault metadata missing")?;
+            meta.put(U64::new(0, 1), wal.size().to_be_bytes().to_vec());
+            self.vault_meta = Some(
+                meta.sync()
+                    .await
+                    .map_err(|e| format!("sync WAL watermark: {e}"))?,
+            );
+        }
         self.wal = Some(wal);
+        self.poisoned = false;
         self.record_frame_in_memory(&frame);
         Ok(pos)
     }
@@ -702,6 +972,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         frame: ConsumedNonceFrame,
     ) -> Result<u64, String> {
         let wal = self.take_wal()?;
+        self.poisoned = true;
         let (wal, pos) = match wal.append(&frame).await {
             Ok(pair) => pair,
             Err(e) => {
@@ -710,6 +981,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             }
         };
         self.wal = Some(wal);
+        self.poisoned = false;
         Ok(pos)
     }
 
@@ -840,6 +1112,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         }
 
         // Replace and drop old `SignerVaultData`, invoking `Drop::drop` zeroization on old shares.
+        self.journal_index.retire();
         let old = std::mem::replace(&mut self.data, next);
         drop(old);
         Ok(())
@@ -857,8 +1130,8 @@ mod tests {
     use commonware_utils::probability;
 
     #[test]
-    fn consumed_nonce_frame_is_exact_29_bytes_and_roundtrips() {
-        assert_eq!(ConsumedNonceFrame::SIZE, 29);
+    fn consumed_nonce_frame_is_exact_128_bytes_and_roundtrips() {
+        assert_eq!(ConsumedNonceFrame::SIZE, 128);
         let f = ConsumedNonceFrame::mldsa_bundle_slot(
             ThresholdKeySlot::Ica,
             7,
@@ -867,9 +1140,155 @@ mod tests {
             *b"QTN-TBS",
         );
         let bytes = f.encode();
-        assert_eq!(bytes.len(), 29);
+        assert_eq!(bytes.len(), 128);
         let decoded = ConsumedNonceFrame::decode(bytes).unwrap();
         assert_eq!(decoded, f);
+    }
+
+    #[test]
+    fn scoped_wal_requires_monotone_batches_and_burns_in_flight_on_recovery() {
+        use NonceTombstoneKind::*;
+        let mut index = JournalIndex::default();
+        let reserve = ConsumedNonceFrame {
+            kind: Reserve,
+            key_slot: ThresholdKeySlot::Ica,
+            epoch: 7,
+            primary_id: 20,
+            sub_slot: 0,
+            bitmap: 0,
+            key_id: [1; 32],
+            request_digest: [2; 32],
+            binding_digest: [3; 32],
+        };
+        let sent = ConsumedNonceFrame {
+            kind: ConsumeSlots,
+            bitmap: 3,
+            ..reserve
+        };
+        let lock = ConsumedNonceFrame {
+            kind: Decision,
+            ..sent
+        };
+        assert!(index.accept(sent).is_err());
+        index.accept(reserve).unwrap();
+        assert!(index.accept(reserve).is_err());
+        index.accept(sent).unwrap();
+        assert!(index.accept(sent).is_err());
+        assert!(index
+            .accept(ConsumedNonceFrame {
+                request_digest: [9; 32],
+                ..lock
+            })
+            .is_err());
+        let ready = ConsumedNonceFrame {
+            kind: Ready,
+            ..reserve
+        };
+        index.accept(ready).unwrap();
+        assert!(index
+            .accept(ConsumedNonceFrame {
+                binding_digest: [9; 32],
+                ..ready
+            })
+            .is_err());
+        index.accept(lock).unwrap();
+        assert!(index
+            .accept(ConsumedNonceFrame {
+                sub_slot: 1,
+                bitmap: 12,
+                ..sent
+            })
+            .is_err());
+        index
+            .accept(ConsumedNonceFrame {
+                sub_slot: 1,
+                bitmap: 15,
+                ..sent
+            })
+            .unwrap();
+        index.retire();
+        assert!(index
+            .accept(ConsumedNonceFrame {
+                sub_slot: 1,
+                bitmap: 15,
+                ..lock
+            })
+            .is_err());
+        let sid = ConsumedNonceFrame {
+            kind: VetKdSession,
+            key_slot: ThresholdKeySlot::VetKd,
+            sub_slot: 1,
+            ..reserve
+        };
+        index.accept(sid).unwrap();
+        assert!(index
+            .accept(ConsumedNonceFrame {
+                epoch: 8,
+                sub_slot: 2,
+                ..sid
+            })
+            .is_err());
+        assert!(index
+            .accept(ConsumedNonceFrame {
+                primary_id: 31,
+                ..sid
+            })
+            .is_err());
+        for offset in [0, 1, 2, 3, 24, 28, 31] {
+            let mut bad = reserve.encode().to_vec();
+            bad[offset] = 0xff;
+            assert!(ConsumedNonceFrame::decode(bytes::Bytes::from(bad)).is_err());
+        }
+    }
+
+    #[test]
+    fn durable_reservation_cannot_resume_after_open() {
+        deterministic::Runner::seeded(231).start(|ctx| async move {
+            let data = SignerVaultData::generate_fresh(
+                2,
+                ThresholdKeySlot::Ica,
+                1,
+                vec![1; 1280],
+                vec![],
+                BTreeMap::new(),
+            );
+            let mut vault = IsolatedSignerVault::create_with_rounds(
+                ctx.child("a"),
+                "scoped",
+                data,
+                b"pass",
+                50,
+            )
+            .await
+            .unwrap();
+            let reserve = ConsumedNonceFrame {
+                kind: NonceTombstoneKind::Reserve,
+                key_slot: ThresholdKeySlot::Ica,
+                epoch: 1,
+                primary_id: 7,
+                sub_slot: 0,
+                bitmap: 0,
+                key_id: [1; 32],
+                request_digest: [2; 32],
+                binding_digest: [3; 32],
+            };
+            vault.record_authorized(reserve).await.unwrap();
+            drop(vault);
+            let mut vault =
+                IsolatedSignerVault::open_with_rounds(ctx.child("b"), "scoped", b"pass", 50)
+                    .await
+                    .unwrap();
+            assert!(vault.is_bundle_consumed(7));
+            assert!(vault.record_authorized(reserve).await.is_err());
+            assert!(vault
+                .record_authorized(ConsumedNonceFrame {
+                    kind: NonceTombstoneKind::ConsumeSlots,
+                    bitmap: 3,
+                    ..reserve
+                })
+                .await
+                .is_err());
+        });
     }
 
     #[test]
@@ -921,7 +1340,7 @@ mod tests {
                 "unexpected bad passphrase error: {bad_err}"
             );
 
-            // Cold restart reloads exact share & 29-byte fixed::Journal WAL tombstones.
+            // Cold restart reloads exact share & 128-byte fixed::Journal WAL tombstones.
             let mut reopened = IsolatedSignerVault::open_with_rounds(
                 context.child("reopen"),
                 "signer-1",

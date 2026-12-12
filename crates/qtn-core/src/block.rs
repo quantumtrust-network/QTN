@@ -412,13 +412,14 @@ pub fn verify_block_body_and_invariants(
         .delivered_receipts
         .iter()
         .map(|r| match r {
-            ThresholdSyscallReceipt::SyscallFailed { refunded_gas, .. } => *refunded_gas,
+            ThresholdSyscallReceipt::Expired { refunded_gas, .. }
+            | ThresholdSyscallReceipt::SyscallFailed { refunded_gas, .. } => *refunded_gas,
             _ => 0,
         })
         .try_fold(0u64, u64::checked_add)
         .ok_or("gas_refunded receipt sum overflow")?;
     if expected_refunds != block.gas_refunded {
-        return Err("gas_refunded does not match the SyscallFailed receipts".into());
+        return Err("gas_refunded does not match the terminal receipts".into());
     }
     if block.emission_slots == 0
         || block.emission_slots > crate::clock::MAX_EMISSION_SLOTS_PER_BLOCK

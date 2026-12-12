@@ -1109,6 +1109,20 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
         self.commit_anchor.as_ref()
     }
 
+    /// Check the local genesis before restoring any signing or accounting state.
+    pub fn check_genesis(
+        &self,
+        digest: &[u8; 32],
+        anchor: &GenesisStaticAnchor,
+    ) -> Result<(), String> {
+        let recorded = self.try_head_meta_ref()?.get(&meta_genesis_digest_key());
+        match (recorded, self.genesis_static_anchor()?) {
+            (None, None) if self.commit_anchor.is_none() => Ok(()),
+            (Some(bytes), Some(a)) if bytes.as_slice() == digest && &a == anchor => Ok(()),
+            _ => Err("foreign or incomplete validator genesis".into()),
+        }
+    }
+
     pub fn genesis_static_anchor(&self) -> Result<Option<GenesisStaticAnchor>, String> {
         match self.try_head_meta_ref()?.get(&meta_genesis_key()) {
             Some(bytes) => cbor2::from_slice(bytes)
@@ -2703,9 +2717,10 @@ mod tests {
                     serial_be: serial.into(),
                     owner: alice,
                 },
-                SystemOp::UpsertCertRecord {
+                SystemOp::RevokeCertRecord {
                     record_key: ByteArray::new(smt_key),
-                    record: revoked.clone(),
+                    reason_code: 1,
+                    revocation_utc: "700101000002Z".into(),
                     height: 1,
                 },
             ];

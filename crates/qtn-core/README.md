@@ -2,7 +2,7 @@
 
 Core protocol library and unified single-host Devnet node binary for **QuantumTrust Network** (`github.com/quantumtrust-network/qtn`, `v0.5.0`).
 
-> **Testnet Candidate Notice**: `qtn-core` provides the canonical ledger state machine (`STORAGE_SCHEMA_VERSION = 11`, Clean-Slate `V8` state commitments) and unified single-host Devnet daemon. For multi-host Commonware BFT consensus, PQ-hybrid P2P, four-pillar `QtnStorageEngine` (`QMDB Current` + `MMB` + `Archive`), process-isolated daemons, and zero-hardware-trust Profile P2 MPC, see [`qtn-node`](../qtn-node/README.md) and [`qtn-mpc`](../qtn-mpc/README.md). **Do NOT use in production or custody real assets before external audits**—independent third-party cryptographic audits, multi-ASN domain validation, and certified FIPS 140-3 Level 3 HSM / CCADB compliance remain mainnet prerequisites ([RFC-001](../../docs/multi-node-architecture-rfc.md), [RFC-002](../../docs/storage-architecture-rfc.md), [Blueprint §5](../../docs/blueprint.md)).
+> **Testnet Candidate Notice**: `qtn-core` provides the canonical ledger state machine (`STORAGE_SCHEMA_VERSION = 12`, Clean-Slate `V8` state commitments) and unified single-host Devnet daemon. For multi-host Commonware BFT consensus, PQ-hybrid P2P, four-pillar `QtnStorageEngine` (`QMDB Current` + `MMB` + `Archive`), process-isolated daemons, and zero-hardware-trust Profile P2 MPC, see [`qtn-node`](../qtn-node/README.md) and [`qtn-mpc`](../qtn-mpc/README.md). **Do NOT use in production or custody real assets before external audits**—independent third-party cryptographic audits, multi-ASN domain validation, and certified FIPS 140-3 Level 3 HSM / CCADB compliance remain mainnet prerequisites ([RFC-001](../../docs/multi-node-architecture-rfc.md), [RFC-002](../../docs/storage-architecture-rfc.md), [Blueprint §5](../../docs/blueprint.md)).
 
 ## What's Included
 
@@ -15,7 +15,7 @@ Core protocol library and unified single-host Devnet node binary for **QuantumTr
   - Unified 16-byte canonical Base64URL `AccountId` with tail-nonce derivation, parallel vanity mining, reserved pool IDs (`0..=u32::MAX`), and mandatory `COSE_Sign1` PoP.
   - Real `COSE -49` (`ML-DSA-65`, RFC 9964) and `COSE -7` (`ES256`, NIST P-256) Passkey authentication with irreversible `pq_lock` quantum ratchet and lockout guards.
   - E-RoT pure-BME one-hop `Gas` (`minted_gas` + `received_gas`), dual-layer `GasRateState` (`r_reserve` validator median + hourly Stock-Flow dual-pressure), smooth 30-day integer exponential emission + `α = 25%` 30-day EMA burn recycling, five-pool split (`35 / 40 / 15 / 7 / 3`, `5%` insurance cap auto-burn), and tiered unbonding (`14d` L1 / `28d` L2 signer).
-  - Clean-Slate `V8` block commitments `(state_root, block_mmb_root, ct_mmb_root)`, incremental 14-namespace `StateDelta` write-through collector (`QTN-STATE-V8|<NS>|`), `V8StateProof` inclusion/exclusion light-client proofs, compact integer-keyed canonical CBOR (`cbor2`) persistence (`state.cbor`, `0600` `devnet_keys.cbor`, schema `v11`), and `prepare_simplex_block` / `restore_from_state_entries` hooks for Commonware BFT (`RFC-002`).
+  - Clean-Slate `V8` block commitments `(state_root, block_mmb_root, ct_mmb_root)`, incremental 15-namespace `StateDelta` write-through collector (`QTN-STATE-V8|<NS>|`), `V8StateProof` inclusion/exclusion light-client proofs, compact integer-keyed canonical CBOR (`cbor2`) persistence (`state.cbor`, `0600` `devnet_keys.cbor`, schema `v12`), and `prepare_simplex_block` / `restore_from_state_entries` hooks for Commonware BFT (`RFC-002`).
 - **Unified HTTP Gateway (`acme_server`)**: 40 HTTP routes covering RFC 8555 ACME v2 (`ML-DSA-65` + `ES256`, `HTTP-01` + RFC 1035 `DNS-01` wildcards, `EAB`, `keyChange`), Track B `mTLS` / `PQ-ICCSA` / `PQ-vetKD`, Chain Ledger RPC (JSON & CBOR, incl. `GET /chain/reserve-votes`, `GET /chain/account/{id}/proof`, & `GET /chain/state/proof/{key_hex}`), and Prometheus `/metrics`.
 
 ## Build, Test & Run
@@ -30,7 +30,7 @@ cargo test --release -p qtn-core
 cargo build --release -p qtn-core --bins
 
 # Start a persistent single-host Devnet node
-./target/release/qtn-core --serve \
+./target/release/qtn-core --serve --dev-single-host-direct-sign \
   --bind 127.0.0.1:18880 \
   --http01-port 18881 \
   --data-dir ./my-qtn-devnet \
@@ -54,3 +54,7 @@ See `./target/release/qtn-core --help` for all daemon flags (`--dev`, `--public-
 - [HTTP / CBOR / COSE API Reference (40 Routes)](../../docs/api-reference.md)
 - [User & Developer Guide](../../docs/user-guide.md) ([中文](../../docs/user-guide.zh-CN.md))
 - License: [Apache-2.0](../../LICENSE)
+
+## [Threshold protocol 21](../../docs/threshold-protocol-21.md)
+
+Simplex processes asynchronous orders and typed decisions. Use a new schema 12 data directory for the local simulator.

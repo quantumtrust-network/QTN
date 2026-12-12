@@ -8,7 +8,7 @@
 //!   evaluated privately inside MPC, opening **ONLY a single accept bit** per candidate slot!
 //! - **No rejected `z_sum` is EVER reconstructed in plaintext** to any signer, aggregator, or
 //!   gateway; rejected shares are immediately zeroized.
-//! - On Slot 0, if Pedersen batch verification passes yet rejection fails, an in-MPC `HighBits`
+//! - On every slot, if Pedersen batch verification passes yet rejection fails, an in-MPC `HighBits`
 //!   agreement check opens 1 bit (`matching_high_bits < HIGH_BITS_AGREEMENT_MIN_COEFFS`) to detect
 //!   Pedersen-compensated tampering (`CompensatedTamperingDetected`) without exposing honest
 //!   rejected `z_sum` candidates.
@@ -16,13 +16,10 @@
 //!   `fips204` release gate before being returned.
 
 use crate::shamir_mpc::{FqBatch, MpcMetrics, MpcSession};
-use fips204::ml_dsa_65;
-use fips204::traits::{SerDes, Verifier};
 use qtn_core::dkg::{PqKeyTranscript, ReplicaState};
 use qtn_core::ring::{
     compute_c_tilde, compute_mu, make_hint_vec, mat_vec_mul, mat_vec_mul_k, mod_q, os_seeded_rng,
     poly_mul, sample_in_ball, sig_encode, vec_inf_norm, Poly, BETA, GAMMA1, GAMMA2, K, L, OMEGA,
-    SIG_BYTES,
 };
 use qtn_core::shamir::{lagrange_coefficients, validate_signer_set, NodeId};
 use qtn_core::signer::{
@@ -50,15 +47,7 @@ pub struct MpcPrivateRejectionReport {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ProfileP2RejectionEvaluator;
 
-fn release_gate_accepts(
-    transcript: &PqKeyTranscript,
-    msg: &[u8],
-    ctx: &[u8],
-    sig: &[u8; SIG_BYTES],
-) -> bool {
-    ml_dsa_65::PublicKey::try_from_bytes(transcript.pk_bytes)
-        .is_ok_and(|pk| pk.verify(msg, sig, ctx))
-}
+use qtn_core::signer::release_gate_accepts;
 
 /// Helper: computes `A * [z]_p + B * [blind]_p - rhs` locally on each party's shares (0 rounds).
 fn local_pedersen_residual(
@@ -328,10 +317,9 @@ fn evaluate_single_slot_private_mpc<R: Rng>(
     }
 
     if !accepted {
-        // On Slot 0 (only!), verify `HighBits(v) == w_1` agreement inside MPC to distinguish
-        // honest FIPS 204 rejection (`> 99.9%` agreement) from Pedersen-compensated tampering
-        // (`~6.25%` agreement) WITHOUT opening `z_sum`!
-        if slot == 0 {
+        // In the reference evaluator only, open one diagnostic bit for
+        // each rejected slot. It carries no attribution or slashing weight.
+        {
             let hb_shift = sess.add_fq_const_batch(&v_sh, &bucket_shifts);
             let hb_bits = sess
                 .a2b_mod_q(&hb_shift)
@@ -349,18 +337,11 @@ fn evaluate_single_slot_private_mpc<R: Rng>(
                 .open_bits(&is_tampered_bit)
                 .map_err(ThresholdSignError::InvalidInput)?;
             if tampered_open[0] == 1 {
-                // Only open the integer match count AFTER tampering is confirmed!
-                let mut matching_high_bits = 0usize;
-                for b in 0..11 {
-                    let bo = sess
-                        .open_bits(&hb_count_bits[b])
-                        .map_err(ThresholdSignError::InvalidInput)?;
-                    matching_high_bits |= (bo[0] as usize) << b;
-                }
+                // Do not reveal the per-coefficient agreement count.
                 accumulate_metrics(&mut report.metrics, sess.metrics);
                 return Err(ThresholdSignError::CompensatedTamperingDetected {
-                    disputed_slot: 0,
-                    matching_high_bits,
+                    disputed_slot: slot,
+                    matching_high_bits: 0,
                     total_high_bits: HIGH_BITS_TOTAL_COEFFS,
                 });
             }

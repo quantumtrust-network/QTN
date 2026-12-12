@@ -1,0 +1,700 @@
+//! Single-holder operations. Each method consumes a fresh state authorization.
+//! The caller must acquire a new challenge after any catch-up or delay.
+use crate::{
+    authorization::VerifiedOrder,
+    mldsa_scheme::MlDsa65PrivateKey,
+    signer_vault::{ConsumedNonceFrame, IsolatedSignerVault, NonceTombstoneKind as Kind},
+};
+use commonware_storage::Context;
+use qtn_core::{
+    chain_kernel::QueuedThresholdSyscall as Call,
+    committee::vetkd_share_from_u64,
+    pq_vetkd::{
+        protocol::{Contribution, Session},
+        PqVetKdMasterPublicKey, ReplicaVetKdShare,
+    },
+    ring::os_seeded_rng,
+    signing_batch::{Outbox, SigningBatch, SlotLeaf},
+    threshold::{Id, VetKdDecision},
+};
+use qtn_core::{
+    dkg::PqKeyTranscript,
+    p2p_node::sign_threshold_vote,
+    signing_batch::{combine, DirectedCiphertext, Received, SignedHeader},
+    threshold::{DeliveryReady, SigningDecision, VetKdAggregatedReceipt, Votes},
+};
+use qtn_mpc::active::{
+    signing::{check_batch, release_winner, Inventory, Winner},
+    LocalMpcParticipant, MpcTransport,
+};
+use qtn_zk::threshold::{hash, Hash, Opening};
+use serde_bytes::{ByteBuf, Bytes};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use zeroize::Zeroizing;
+
+pub fn action_digest(stage: &str, node: u32, expected: &Hash) -> Result<Hash, String> {
+    hash("SignerAction", &(21u8, stage, node, Bytes::new(expected)))
+}
+
+impl<E: Context> IsolatedSignerVault<E> {
+    async fn pin(
+        &mut self,
+        auth: &VerifiedOrder,
+        stage: &str,
+    ) -> Result<MlDsa65PrivateKey, String> {
+        let call = auth.call()?;
+        let e = call.execution().ok_or("missing authorization")?;
+        let id = self.data.node_id;
+        let member = auth.members.get(&id).ok_or("unregistered holder")?;
+        let key = MlDsa65PrivateKey::from_seed_bytes(*self.data.auth_sk_seed);
+        if !member.active
+            || self.data.epoch != auth.state.epoch
+            || self.data.key_slot != e.context.key_slot
+            || key.raw_pk_bytes() != &*member.auth_pk
+            || self.data.kem_ek != member.kem_ek
+            || auth.action != action_digest(stage, id, &auth.expected)?
+        {
+            return Err("incorrect identity or action".into());
+        }
+        let share = qtn_zk::compute_share_commitment(
+            self.data.key_slot.tag_byte(),
+            self.data.key_slot.share_profile(),
+            self.data.epoch,
+            id,
+            &self.data.share_coeffs,
+            &self.data.share_salt,
+        )?;
+        if auth.state.share_commitments.get(&id).map(|v| **v) != Some(share) {
+            return Err("inactive share".into());
+        }
+        let scope = hash(
+            "VaultScope",
+            &(
+                21u8,
+                &e.context.chain_id,
+                e.context.key_slot.tag_byte(),
+                e.context.key_id,
+                member.account,
+                &member.auth_pk,
+            ),
+        )?;
+        self.checkpoint(auth.height, auth.head(), auth.usage, scope)
+            .await?;
+        Ok(key)
+    }
+    pub async fn derive_once(
+        &mut self,
+        auth: VerifiedOrder,
+        mpk: &PqVetKdMasterPublicKey,
+    ) -> Result<Contribution, String> {
+        let key = self.pin(&auth, "Derive").await?;
+        let call = auth.call()?;
+        let Call::VetKdDerive {
+            enforced_scope,
+            identity,
+            ciphertext,
+            tpk,
+            ..
+        } = call
+        else {
+            return Err("wrong key purpose".into());
+        };
+        let e = call.execution().ok_or("missing execution")?;
+        let d = e.derivation.as_ref().ok_or("missing decision")?;
+        let node = self.data.node_id;
+        if !d.signers.contains(&node) || mpk.master_key_id()? != *e.context.key_id {
+            return Err("unauthorized derivation".into());
+        }
+        let (s0_share, s1_share) = vetkd_share_from_u64(&self.data.share_coeffs)?;
+        let rep = ReplicaVetKdShare {
+            node_id: node,
+            mpk: mpk.clone(),
+            s0_share,
+            s1_share,
+            prf_book: self.data.pairwise_prf_book(),
+        };
+        let versions = auth
+            .state
+            .pairwise_seed_commitments
+            .keys()
+            .map(|&k| (k, auth.state.epoch))
+            .collect();
+        let session = Session {
+            chain: &e.context.chain_id,
+            epoch: auth.state.epoch,
+            sid: d.session_id,
+            use_index: d.use_index,
+            decision: hash("VetKdDecision", d)?,
+            request: *e.context.request_digest,
+            signers: &d.signers,
+            master: mpk,
+            scope: enforced_scope,
+            identity,
+            ct: ciphertext,
+            tpk,
+            versions: &versions,
+        };
+        session.check_local_roots(&rep, &auth.state.pairwise_seed_commitments)?;
+        self.record_authorized(derivation_frame(d)?).await?;
+        auth.call()?;
+        session.contribute(
+            &rep,
+            *self.data.share_salt,
+            key.raw_sk_bytes(),
+            &mut os_seeded_rng(),
+        )
+    }
+    pub async fn send_batch(
+        &mut self,
+        auth: VerifiedOrder,
+        leaves: &[SlotLeaf],
+        paths: &[Vec<Id>],
+        nonces: Vec<Opening>,
+        revocations: &[qtn_core::x509::RevokedEntry],
+    ) -> Result<Outbox, String> {
+        let key = self.pin(&auth, "SendBatch").await?;
+        let call = auth.call()?;
+        let Call::ThresholdX509Sign { tbs_der, .. } = call else {
+            return Err("not a leaf".into());
+        };
+        let e = call.execution().ok_or("missing order")?;
+        let crl = if let Some(crl) = &e.crl {
+            Some(crl.reconstruct(revocations)?)
+        } else {
+            None
+        };
+        let tbs_der = crl.as_deref().unwrap_or(tbs_der.as_slice());
+        let s = e.signing.as_ref().ok_or("missing signing authorization")?;
+        let id = self.data.node_id;
+        if s.lock.is_some()
+            || !s.manifest.holders.contains(&id)
+            || (!s.senders.is_empty() && !s.senders.contains(&id))
+            || hash("BatchContext", &s.batch)? != auth.expected
+        {
+            return Err("inactive sender or batch".into());
+        }
+        let mut frame = ConsumedNonceFrame {
+            kind: Kind::Reserve,
+            key_slot: e.context.key_slot,
+            epoch: self.data.epoch,
+            primary_id: s.batch.bundle_id,
+            sub_slot: s.batch.batch_idx,
+            bitmap: 0,
+            key_id: *e.context.key_id,
+            request_digest: *e.context.request_digest,
+            binding_digest: auth.expected,
+        };
+        if s.batch.batch_idx == 0 {
+            self.record_authorized(frame).await?;
+        }
+        frame.kind = Kind::ConsumeSlots;
+        frame.bitmap = (1u32 << (*s.batch.slot_indices.last().ok_or("empty batch")? + 1)) - 1;
+        self.record_authorized(frame).await?;
+        let transport: BTreeMap<_, _> = auth
+            .members
+            .iter()
+            .map(|(&id, m)| (id, m.kem_ek.clone()))
+            .collect();
+        let batch = SigningBatch {
+            context: &s.batch,
+            width: s.manifest.width,
+            slots_root: s.manifest.slots_root,
+            leaves,
+            paths,
+            issuer: auth
+                .state
+                .public_key_bytes
+                .as_slice()
+                .try_into()
+                .map_err(|_| "invalid issuer")?,
+            tbs: tbs_der,
+            ctx: b"",
+            shares: &auth.state.share_commitments,
+            transport: &transport,
+        };
+        auth.call()?;
+        batch.send(
+            id,
+            Opening {
+                coeffs: self.data.share_coeffs.clone(),
+                salt: *self.data.share_salt,
+            },
+            nonces,
+            key.raw_sk_bytes(),
+        )
+    }
+    async fn accept_decision(&mut self, auth: VerifiedOrder) -> Result<Hash, String> {
+        self.pin(&auth, "EnterMpc").await?;
+        let e = auth.call()?.execution().ok_or("missing order")?;
+        let s = e.signing.as_ref().ok_or("missing signing order")?;
+        let lock = s.lock.as_ref().ok_or("unsigned decision")?;
+        let digest = hash("SigningDecision", lock)?;
+        if !s.participants.contains(&self.data.node_id) || auth.expected != digest {
+            return Err("not a participant".into());
+        }
+        let frame = ConsumedNonceFrame {
+            kind: Kind::Decision,
+            key_slot: e.context.key_slot,
+            epoch: self.data.epoch,
+            primary_id: s.batch.bundle_id,
+            sub_slot: s.batch.batch_idx,
+            bitmap: (1u32 << (*s.batch.slot_indices.last().ok_or("empty batch")? + 1)) - 1,
+            key_id: *e.context.key_id,
+            request_digest: *e.context.request_digest,
+            binding_digest: digest,
+        };
+        // Members in M outside S may only receive in this batch.
+        let sent = ConsumedNonceFrame {
+            kind: Kind::ConsumeSlots,
+            binding_digest: hash("BatchContext", &s.batch)?,
+            ..frame
+        };
+        if self.latest_reservation(&frame) != Some(sent) {
+            if s.senders.contains(&self.data.node_id) {
+                return Err("missing local send barrier".into());
+            }
+            if s.batch.batch_idx == 0 {
+                self.record_authorized(ConsumedNonceFrame {
+                    kind: Kind::Reserve,
+                    bitmap: 0,
+                    ..sent
+                })
+                .await?;
+            }
+            self.record_authorized(sent).await?;
+        }
+        self.record_authorized(frame).await?;
+        self.record_authorized(ConsumedNonceFrame {
+            kind: Kind::Material,
+            binding_digest: *s.batch.mpc_material_root,
+            primary_id: s.batch.bundle_id,
+            bitmap: 0,
+            sub_slot: s.batch.batch_idx,
+            ..frame
+        })
+        .await?;
+        Ok(digest)
+    }
+}
+fn derivation_frame(d: &VetKdDecision) -> Result<ConsumedNonceFrame, String> {
+    let c = &d.attempt.order;
+    Ok(ConsumedNonceFrame {
+        kind: Kind::VetKdSession,
+        key_slot: c.key_slot,
+        epoch: d.attempt.exec_epoch,
+        primary_id: d.session_id,
+        sub_slot: d.use_index.try_into().map_err(|_| "invalid use index")?,
+        bitmap: 0,
+        key_id: *c.key_id,
+        request_digest: *c.request_digest,
+        binding_digest: hash("VetKdDecision", d)?,
+    })
+}
+
+/// Decrypted evaluations never leave their recipient. Selection can discard
+/// extra senders, but it cannot substitute a header from a different batch.
+pub struct Inbox {
+    batch: Hash,
+    tbs: Vec<u8>,
+    inputs: BTreeMap<u32, Received>,
+    w1: Vec<[u8; qtn_core::ring::W1_BYTES]>,
+}
+
+pub struct LocalBatch<T> {
+    participant: LocalMpcParticipant<T>,
+    decision: SigningDecision,
+    tbs: Vec<u8>,
+    inputs: Zeroizing<Vec<Vec<u64>>>,
+    w1: Vec<[u8; qtn_core::ring::W1_BYTES]>,
+    issuer: Vec<u8>,
+}
+pub struct CheckedWinner<T> {
+    participant: LocalMpcParticipant<T>,
+    inventory: Inventory,
+    decision: SigningDecision,
+    winner: Winner,
+    tbs: Vec<u8>,
+}
+
+pub enum CheckedBatch<T> {
+    Rejected {
+        checks_root: Id,
+        vote: ByteBuf,
+    },
+    Accepted {
+        winner: CheckedWinner<T>,
+        vote: ByteBuf,
+        slot: u8,
+        checks_root: Id,
+    },
+}
+
+impl<E: Context> IsolatedSignerVault<E> {
+    pub async fn receive_batch(
+        &mut self,
+        auth: VerifiedOrder,
+        leaves: &[SlotLeaf],
+        paths: &[Vec<Id>],
+        messages: &[(SignedHeader, DirectedCiphertext)],
+        revocations: &[qtn_core::x509::RevokedEntry],
+    ) -> Result<(Inbox, DeliveryReady), String> {
+        let key = self.pin(&auth, "ReceiveBatch").await?;
+        let call = auth.call()?;
+        let Call::ThresholdX509Sign { tbs_der, .. } = call else {
+            return Err("wrong purpose".into());
+        };
+        let e = call.execution().ok_or("missing order")?;
+        let s = e.signing.as_ref().ok_or("missing batch")?;
+        let id = self.data.node_id;
+        if s.lock.is_some()
+            || !s.manifest.holders.contains(&id)
+            || (!s.participants.is_empty() && !s.participants.contains(&id))
+            || messages.len() < auth.state.threshold
+            || messages.len() > s.manifest.holders.len()
+            || hash("BatchContext", &s.batch)? != auth.expected
+        {
+            return Err("wrong receiver or delivery coverage".into());
+        }
+        let tbs = match &e.crl {
+            Some(c) => c.reconstruct(revocations)?,
+            None => tbs_der.to_vec(),
+        };
+        let transport = auth
+            .members
+            .iter()
+            .map(|(&id, m)| (id, m.kem_ek.clone()))
+            .collect();
+        let batch = SigningBatch {
+            context: &s.batch,
+            width: s.manifest.width,
+            slots_root: s.manifest.slots_root,
+            leaves,
+            paths,
+            issuer: auth
+                .state
+                .public_key_bytes
+                .as_slice()
+                .try_into()
+                .map_err(|_| "invalid issuer")?,
+            tbs: &tbs,
+            ctx: b"",
+            shares: &auth.state.share_commitments,
+            transport: &transport,
+        };
+        let mut inputs = BTreeMap::new();
+        let mut headers = BTreeMap::new();
+        for (h, c) in messages {
+            let member = auth.members.get(&h.sender).ok_or("unknown sender")?;
+            if !member.active
+                || c.receiver != id
+                || !s.manifest.holders.contains(&h.sender)
+                || inputs.contains_key(&h.sender)
+                || (!s.senders.is_empty() && !s.senders.contains(&h.sender))
+            {
+                return Err("invalid delivery position".into());
+            }
+            let opened = batch.receive(h, c, &member.auth_pk, &self.data.kem_dk)?;
+            headers.insert(h.sender, opened.digest);
+            inputs.insert(h.sender, opened);
+        }
+        let digest = hash("DeliveryReady", &(&s.batch, id, &headers))?;
+        // One complete ready row per batch. Never sign conflicting coverage after restart.
+        self.record_authorized(ConsumedNonceFrame {
+            kind: Kind::Ready,
+            key_slot: e.context.key_slot,
+            epoch: self.data.epoch,
+            primary_id: s.batch.bundle_id,
+            sub_slot: s.batch.batch_idx,
+            bitmap: 0,
+            key_id: *e.context.key_id,
+            request_digest: *e.context.request_digest,
+            binding_digest: digest,
+        })
+        .await?;
+        auth.call()?;
+        let signature = sign_threshold_vote(id, "DeliveryReady", &digest, key.raw_sk_bytes())?;
+        Ok((
+            Inbox {
+                batch: auth.expected,
+                inputs,
+                w1: leaves.iter().map(|l| *l.w1).collect(),
+                tbs,
+            },
+            DeliveryReady { headers, signature },
+        ))
+    }
+
+    pub async fn enter_mpc<T: MpcTransport>(
+        &mut self,
+        auth: VerifiedOrder,
+        mut inbox: Inbox,
+        transport: T,
+    ) -> Result<LocalBatch<T>, String> {
+        let lock = auth
+            .call()?
+            .execution()
+            .and_then(|e| e.signing.as_ref())
+            .and_then(|s| s.lock.clone())
+            .ok_or("not locked")?;
+        if inbox.batch != hash("BatchContext", &lock.batch)? {
+            return Err("wrong delivery round".into());
+        }
+        let selected = lock
+            .senders
+            .iter()
+            .map(|id| inbox.inputs.remove(id).ok_or("missing locked share"))
+            .collect::<Result<Vec<_>, _>>()?;
+        let inputs = combine(&lock, self.data.node_id, selected)?;
+        let keys = lock
+            .participants
+            .iter()
+            .map(|id| {
+                auth.members
+                    .get(id)
+                    .map(|r| (*id, *r.auth_pk))
+                    .ok_or("unknown participant")
+            })
+            .collect::<Result<BTreeMap<_, _>, _>>()?;
+        let issuer = auth.state.public_key_bytes.to_vec();
+        let f = (auth.state.members.len() - 1) / 3;
+        let digest = self.accept_decision(auth).await?;
+        let sk = MlDsa65PrivateKey::from_seed_bytes(*self.data.auth_sk_seed);
+        let participant = LocalMpcParticipant::new(
+            self.data.node_id,
+            f,
+            digest,
+            keys,
+            Zeroizing::new(*sk.raw_sk_bytes()),
+            transport,
+        )?;
+        Ok(LocalBatch {
+            participant,
+            decision: lock,
+            inputs,
+            w1: inbox.w1,
+            tbs: inbox.tbs,
+            issuer,
+        })
+    }
+
+    /// Provisioning limits are public. Exhaustion aborts the whole session.
+    pub fn evaluate_local<T: MpcTransport>(
+        &self,
+        mut batch: LocalBatch<T>,
+        tr: &PqKeyTranscript,
+        triples: usize,
+        bits: usize,
+        masks: usize,
+    ) -> Result<CheckedBatch<T>, String> {
+        let p = &mut batch.participant;
+        if batch.issuer != tr.pk_bytes || p.node_id() != self.data.node_id || self.is_poisoned() {
+            return Err("wrong MPC holder or key".into());
+        }
+        let needed = qtn_mpc::active::signing::ResourcePlan::for_batch(batch.w1.len(), 0)?;
+        if bits < needed.dabits || triples < needed.binary_triples || masks < needed.input_masks {
+            return Err("insufficient signing inventory".into());
+        }
+        let mut inventory = Inventory::initialize(p)?;
+        inventory.replenish(p, triples, bits, masks)?;
+        let winner = check_batch(
+            p,
+            &mut inventory,
+            &batch.decision,
+            tr,
+            &batch.tbs,
+            b"",
+            &batch.w1,
+            batch.inputs,
+        )?;
+        let checks_root = Id::new(p.transcript());
+        let sk = MlDsa65PrivateKey::from_seed_bytes(*self.data.auth_sk_seed);
+        let sign = |purpose: &str, digest: Hash| {
+            sign_threshold_vote(self.data.node_id, purpose, &digest, sk.raw_sk_bytes())
+        };
+        if let Some(w) = winner {
+            let vote = sign("OpenWinner", w.digest()?)?;
+            let slot = w.slot;
+            Ok(CheckedBatch::Accepted {
+                slot,
+                checks_root,
+                vote,
+                winner: CheckedWinner {
+                    participant: batch.participant,
+                    inventory,
+                    decision: batch.decision,
+                    winner: w,
+                    tbs: batch.tbs,
+                },
+            })
+        } else {
+            let vote = sign(
+                "BatchRejected",
+                hash("BatchRejected", &(&batch.decision, checks_root))?,
+            )?;
+            Ok(CheckedBatch::Rejected { checks_root, vote })
+        }
+    }
+
+    /// Opening requires a separate fresh authorization. Even if verification
+    /// or the last MAC check fails, a synced permit can never be exercised twice.
+    pub async fn release_checked<T: MpcTransport>(
+        &mut self,
+        auth: VerifiedOrder,
+        mut checked: CheckedWinner<T>,
+        tr: &PqKeyTranscript,
+        votes: &Votes,
+    ) -> Result<(qtn_core::signer::CombinedThresholdSignature, ByteBuf), String> {
+        let key = self.pin(&auth, "OpenWinner").await?;
+        let lock = auth
+            .call()?
+            .execution()
+            .and_then(|e| e.signing.as_ref())
+            .and_then(|s| s.lock.as_ref())
+            .ok_or("missing decision")?;
+        let digest = hash("SigningDecision", lock)?;
+        let slot = checked.winner.slot;
+        let open = checked.winner.digest()?;
+        if checked.decision != *lock
+            || auth.expected != digest
+            || checked.participant.node_id() != self.data.node_id
+            || tr.pk_bytes.as_slice() != auth.state.public_key_bytes.as_slice()
+            || !lock.batch.slot_indices.contains(&slot)
+            || !votes.keys().eq(&lock.participants)
+        {
+            return Err("winner does not match lock".into());
+        }
+        for (&id, vote) in votes {
+            let member = auth
+                .members
+                .get(&id)
+                .filter(|m| m.active)
+                .ok_or("inactive participant")?;
+            qtn_core::p2p_node::verify_threshold_vote(
+                id,
+                "OpenWinner",
+                &open,
+                vote,
+                &member.auth_pk,
+            )?;
+        }
+        let c = &lock.batch.attempt.order;
+        let decision = ConsumedNonceFrame {
+            kind: Kind::Decision,
+            key_slot: c.key_slot,
+            epoch: self.data.epoch,
+            primary_id: lock.batch.bundle_id,
+            sub_slot: lock.batch.batch_idx,
+            bitmap: (1u32 << (*lock.batch.slot_indices.last().ok_or("empty batch")? + 1)) - 1,
+            key_id: *c.key_id,
+            request_digest: *c.request_digest,
+            binding_digest: digest,
+        };
+        if self.latest_reservation(&decision) != Some(decision) {
+            return Err("missing durable decision".into());
+        }
+        self.record_authorized(ConsumedNonceFrame {
+            kind: Kind::OpenWinner,
+            binding_digest: open,
+            ..decision
+        })
+        .await?;
+        let result = release_winner(
+            &mut checked.participant,
+            &checked.inventory,
+            checked.winner,
+            votes,
+            tr,
+            &checked.tbs,
+            b"",
+            |expected| {
+                auth.call()?;
+                if expected != open {
+                    return Err("permit mismatch".into());
+                }
+                Ok(())
+            },
+        )?;
+        auth.call()?;
+        let ack = hash(
+            "ReleaseAck",
+            &(
+                Id::new(digest),
+                slot,
+                Bytes::new(&Sha256::digest(&checked.tbs)),
+                Bytes::new(&Sha256::digest(result.signature)),
+            ),
+        )?;
+        Ok((
+            result,
+            sign_threshold_vote(self.data.node_id, "ReleaseAck", &ack, key.raw_sk_bytes())?,
+        ))
+    }
+
+    /// An active witness may be outside S. It must reverify every contribution.
+    pub async fn witness_derivation(
+        &mut self,
+        auth: VerifiedOrder,
+        mpk: &PqVetKdMasterPublicKey,
+        shares: &[Contribution],
+    ) -> Result<VetKdAggregatedReceipt, String> {
+        let key = self.pin(&auth, "WitnessDerivation").await?;
+        let call = auth.call()?;
+        let Call::VetKdDerive {
+            enforced_scope,
+            identity,
+            ciphertext,
+            tpk,
+            ..
+        } = call
+        else {
+            return Err("wrong purpose".into());
+        };
+        let e = call.execution().ok_or("missing execution")?;
+        let d = e.derivation.as_ref().ok_or("missing decision")?;
+        if hash("VetKdDecision", d)? != auth.expected || mpk.master_key_id()? != *e.context.key_id {
+            return Err("wrong derivation".into());
+        }
+        let versions = auth
+            .state
+            .pairwise_seed_commitments
+            .keys()
+            .map(|&k| (k, auth.state.epoch))
+            .collect();
+        let keys = auth
+            .members
+            .iter()
+            .filter(|(_, m)| m.active)
+            .map(|(&id, m)| (id, *m.auth_pk))
+            .collect();
+        let session = Session {
+            chain: &e.context.chain_id,
+            epoch: auth.state.epoch,
+            sid: d.session_id,
+            use_index: d.use_index,
+            decision: auth.expected,
+            request: *e.context.request_digest,
+            signers: &d.signers,
+            master: mpk,
+            scope: enforced_scope,
+            identity,
+            ct: ciphertext,
+            tpk,
+            versions: &versions,
+        };
+        let aggregate = session.aggregate(shares, &keys, &auth.state.share_commitments)?;
+        let contributions_root = Id::new(hash("VetKdContributions", &shares)?);
+        let message = hash(
+            "VetKdAggregatedReceipt",
+            &(d, contributions_root, &aggregate),
+        )?;
+        auth.call()?;
+        let id = self.data.node_id;
+        let vote = sign_threshold_vote(id, "VetKdAggregatedReceipt", &message, key.raw_sk_bytes())?;
+        Ok(VetKdAggregatedReceipt {
+            contributions_root,
+            aggregate,
+            witnesses: BTreeMap::from([(id, vote)]),
+        })
+    }
+}

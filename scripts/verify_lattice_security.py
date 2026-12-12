@@ -12,9 +12,9 @@ Implements:
    - FIPS 204 `ML-DSA-65` (L1 Simplex consensus, Track A/B CA, Profile P2 threshold CA)
    - FIPS 203 `ML-KEM-768` (ZK-VSR encrypted delivery & PQ-hybrid P2P transport)
    - `PQ-vetKD` (`R_{Q_C}^{10}`, `Q_C = 2^52 - 4095`) MLWE security + tight `VetKdCiphertextAir`
-     (`||(r, e_1)||_inf <= 3`) noise-flooding and zero-decryption-failure margins
+     (`||(r, e_1)||_inf <= 3`) noise margins for honest ciphertexts and honestly sampled transport keys
    - Plonky3 STARK soundness (`ReshareDealAir`, `ReshareAccAir`, `SignDisputeAir`,
-     `VetKdCiphertextAir`, `FinalityAggregateAir`) and Slot-0 `HighBits` tamper-detection margin.
+     `VetKdCiphertextAir`, `FinalityAggregateAir`) and protocol 21 component checks.
 """
 
 from __future__ import annotations
@@ -259,8 +259,8 @@ def verify_vetkd_noise_and_flooding() -> bool:
     print(f"  Flooding bound (per node):  2^45 = {VETKD_SMUDGE_BOUND:,}")
     print(f"  Flooding ratio (worst):     2^{worst_flood_ratio_bits:.2f} (> 2^23 required)")
     print(f"  Flooding ratio (RMS):       2^{rms_flood_ratio_bits:.2f} (> 2^30 required)")
-    print(f"  T=9 worst noise vs Q_C/4:   {worst_total_t9:,} / {quarter_qc:,} ({margin_t9:.2f}x margin -> 0% failure)")
-    print(f"  Max 0%-failure quorum T:    31 ({worst_total_t31 < quarter_qc})")
+    print(f"  T=9 worst noise vs Q_C/4:   {worst_total_t9:,} / {quarter_qc:,} ({margin_t9:.2f}x margin for honest inputs)")
+    print(f"  Honest noise check at T:    31 ({worst_total_t31 < quarter_qc})")
     print(f"  Identity tag birthday sec:  {id_birthday_bits:.2f} bits (>= 128 bits)")
 
     ok = (
@@ -294,20 +294,8 @@ def verify_stark_and_protocol_soundness() -> bool:
     # FinalityAggregateAir (3 Goldilocks RLC challenges over 128 WOTS-C chains): deg = 127
     sz_finality_rlc = 3.0 * math.log2(GOLDILOCKS_P / 127.0)
 
-    # Slot-0 HighBits compensated-tamper false-positive probability:
-    # Honest carry flip rate p_flip <= (2 * BETA) / (2 * GAMMA2) = 392 / 523776 ≈ 0.0007484
-    # Disagreement threshold: > 154 flips out of 1,536 coeffs (< 1382 matches).
-    p_flip = (2.0 * MLDSA_BETA) / (2.0 * MLDSA_GAMMA2)
-    n_coeffs = MLDSA_K * MLDSA_N  # 1,536
-    k_thresh = n_coeffs - 1_382  # 154
-    # Chernoff upper bound on P[Bin(1536, p_flip) >= 154]
-    mu = n_coeffs * p_flip
-    ratio = k_thresh / mu
-    chernoff_bits = -((k_thresh * math.log(ratio) + mu - k_thresh) / math.log(2.0))
-    # Note: log P <= mu - k + k * ln(mu / k) = -(k * ln(k/mu) - k + mu)
-    false_pos_bits = (k_thresh * math.log(ratio) - k_thresh + mu) / math.log(2.0)
-    _ = chernoff_bits
-
+    # Carry events are not proven independent. The simulator's local
+    # agreement diagnostic therefore contributes no soundness claim.
     checks = [
         ("ZK HidingFriPcs conjectured PQ soundness", zk_fri_bits, 128.0),
         ("Public Compact FRI conjectured PQ soundness", pub_fri_bits, 128.0),
@@ -316,7 +304,6 @@ def verify_stark_and_protocol_soundness() -> bool:
         ("ReshareDealAir/AccAir PQ-vetKD SZ (3x Z_{Q_C})", sz_vetkd_reshare, 128.0),
         ("VetKdCiphertextAir tight MLWE SZ (3x Z_{Q_C})", sz_vetkd_ct, 128.0),
         ("FinalityAggregateAir WOTS-C RLC (3x Goldilocks)", sz_finality_rlc, 128.0),
-        ("Slot-0 HighBits tamper-detector false-positive bound", false_pos_bits, 100.0),
     ]
     all_ok = True
     for label, bits, req in checks:
@@ -377,6 +364,76 @@ def run_upstream_estimator(estimator_dir: str) -> bool:
     return proc.returncode == 0
 
 
+def verify_protocol_21() -> bool:
+    """Check the public arithmetic assumptions, independently of the prover."""
+    def prime(n):
+        # Deterministic Miller-Rabin bases for n < 2^64.
+        d, s = n - 1, 0
+        while d % 2 == 0:
+            d //= 2
+            s += 1
+        for a in (2, 325, 9375, 28178, 450775, 9780504, 1795265022):
+            x = pow(a, d, n)
+            if x in (1, n - 1):
+                continue
+            for _ in range(s - 1):
+                x = x * x % n
+                if x == n - 1:
+                    break
+            else:
+                return False
+        return True
+
+    def remainder(x, y):
+        while x.bit_length() >= y.bit_length():
+            x ^= y << (x.bit_length() - y.bit_length())
+        return x
+
+    # Rabin irreducibility test for x^128 + x^7 + x^2 + x + 1.
+    p, x = (1 << 128) | 0x87, 2
+    for i in range(128):
+        x = remainder(sum(((x >> j) & 1) << (2 * j) for j in range(128)), p)
+        if i == 63:
+            a, b = p, x ^ 2
+            while b:
+                a, b = b, remainder(a, b)
+            if a != 1:
+                return False
+    if x != 2:
+        return False
+    for prime_field, nonresidue, factors in ((Q_MLDSA, 7, (2, 3)), (Q_C, 2, (3,))):
+        if not prime(prime_field):
+            return False
+        for factor in factors:
+            if (prime_field - 1) % factor or pow(nonresidue, (prime_field - 1) // factor, prime_field) == 1:
+                return False
+
+    print("\n=== 4. Protocol 21 component checks ===")
+    for n, width, rows in ((13, 1, 8192), (16, 1, 8192), (13, 2, 16384),
+                           (16, 2, 16384), (16, 3, 32768), (16, 5, 32768), (13, 6, 32768)):
+        blocks = 1 + width * (2 + n)
+        if 1 << (332 * blocks).bit_length() != rows:
+            return False
+        print(f"  SignAndShare n={n}, batch={width}, blocks={blocks}, padded rows={rows}")
+    active = sum(count * 65 + 3 for count in (20, 21, 1, 11)) + 8 * 69
+    if active != 4009 or VETKD_MAX_DERIVATIONS_PER_KEY != 1 << 20:
+        return False
+    print(f"  VetKdShareAir active rows {active}, padded rows {1 << active.bit_length()}")
+    for label, risk in (("SignAndShare", 516 / (Q_MLDSA**6 - 1)),
+                        ("VetKdShare", (521 / (Q_C - 1))**3),
+                        ("offline folding", Q_MLDSA**-6)):
+        print(f"  {label} algebraic term {-math.log2(risk):.3f} bits per fixed statement")
+    z, v = MLDSA_L * MLDSA_N, MLDSA_K * MLDSA_N
+    conversions = z + 2 * v
+    triples = 116 * conversions + z + v + 11 * v + 12
+    print(f"  Reference circuit per slot, before resampling: {z} input masks, {23*conversions} daBits, {triples} binary triples")
+    print("  Each rejected conversion candidate adds 23 daBits and 23 binary triples.")
+    print("  FRI conjecture and algebraic terms must be union-bounded per order.")
+    print("  The 2^20 master authorization ceiling is a policy, not a multi-query privacy proof.")
+    print("  Joint smudging privacy, adaptive retries and lifecycle error budgets are unproved.")
+    return True
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Reproducible QTN Post-Quantum Lattice & Plonky3 STARK Security Estimator"
@@ -418,6 +475,7 @@ def main() -> int:
 
     all_ok &= verify_vetkd_noise_and_flooding()
     all_ok &= verify_stark_and_protocol_soundness()
+    all_ok &= verify_protocol_21()
 
     if args.upstream_estimator:
         all_ok &= run_upstream_estimator(args.upstream_estimator)
@@ -427,7 +485,7 @@ def main() -> int:
             "an exact SageMath script for independent cross-checking against malb/lattice-estimator."
         )
 
-    print(f"\nOVERALL QTN POST-QUANTUM SECURITY AUDIT: {'ALL CHECKS PASSED' if all_ok else 'FAILED'}")
+    print(f"\nQTN PARAMETER CHECKS: {'ALL CHECKS PASSED' if all_ok else 'FAILED'}")
     return 0 if all_ok else 1
 
 

@@ -634,7 +634,7 @@ pub fn verify_sign_dispute(
     stmt: &SignDisputeStatement<'_>,
     proof_bytes: &[u8],
 ) -> Result<(), String> {
-    let env: SignDisputeProofEnvelope = postcard::from_bytes(proof_bytes)
+    let env: SignDisputeProofEnvelope = crate::threshold::strict_postcard(proof_bytes)
         .map_err(|e| format!("SIGN_DISPUTE_DECODE_FAILED: {e}"))?;
     if env.version != 1 {
         return Err(format!(

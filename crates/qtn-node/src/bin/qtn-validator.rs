@@ -27,7 +27,9 @@ use commonware_utils::{
 };
 use qtn_core::{
     account_id::AccountId,
-    chain_kernel::{derive_account_id, CosePasskeyAlg, PasskeyCredential, DEFAULT_CHAIN_ID, MICRO_QTN},
+    chain_kernel::{
+        derive_account_id, CosePasskeyAlg, PasskeyCredential, DEFAULT_CHAIN_ID, MICRO_QTN,
+    },
     system_ops::SystemOp,
 };
 use qtn_node::{
@@ -40,7 +42,7 @@ use qtn_node::{
     },
     pq_transport::{
         pq_hybrid_upgrader, CH_BACKFILL, CH_CONSENSUS_CERTS, CH_CONSENSUS_RESOLVER,
-        CH_CONSENSUS_VOTES, CH_DACME, CH_MPC_OFFLINE, CH_RESHARE, CH_SIGNING,
+        CH_CONSENSUS_VOTES, CH_DACME, CH_MPC_OFFLINE, CH_RESHARE, CH_SIGNING, CH_VETKD,
     },
     storage_engine::{QtnStorageEngine, StorageProfile, DEFAULT_PRODUCTION_PAGE_CACHE_MB},
     validator_rpc::spawn_validator_rpc_server,
@@ -63,7 +65,9 @@ OPTIONS:
   --rpc-bind <IP:PORT>             Validator HTTP RPC listen address (default: 127.0.0.1:26657)
   --peers <PK_HEX@IP:PORT,...>     Comma-separated validator committee peers (including self)
   --data-dir <DIR>                 QtnStorageEngine + Simplex journal directory (default: ./qtn-validator-data)
-  --chain-id <ID>                  Ledger chain_id (default: qtn-devnet-v05)
+  --genesis <FILE>                  Quorum-signed public protocol 21 genesis (canonical CBOR)
+  --dev                             Use isolated deterministic simulation genesis
+  --chain-id <ID>                  Ledger chain_id (default: qtn-sovereign-devnet-5)
   --epoch <U64>                    Initial Simplex consensus epoch (default: 0)
   --page-cache-mb <MB>             Shared 16 KiB SLRU page cache budget in MiB (default: 256)
   --archive-mode                   Retain full genesis-to-tip immutable BlockArchive (disables 28-day validator pruning)
@@ -74,11 +78,10 @@ OPTIONS:
 ";
 
 fn parse_seed_hex(hex_str: &str) -> Result<Zeroizing<[u8; 32]>, String> {
-    let raw = hex::decode(hex_str.trim()).map_err(|e| format!("invalid hex seed: {e}"))?;
-    let arr: [u8; 32] = raw
-        .try_into()
-        .map_err(|_| "validator --key-seed must be exactly 32 bytes (64 hex chars)".to_string())?;
-    Ok(Zeroizing::new(arr))
+    let mut seed = Zeroizing::new([0u8; 32]);
+    hex::decode_to_slice(hex_str.trim(), seed.as_mut_slice())
+        .map_err(|_| "validator seed must be exactly 32 bytes (64 hex chars)".to_string())?;
+    Ok(seed)
 }
 
 fn parse_peers(spec: &str) -> Result<Vec<(MlDsa65PublicKey, SocketAddr)>, String> {
@@ -88,9 +91,12 @@ fn parse_peers(spec: &str) -> Result<Vec<(MlDsa65PublicKey, SocketAddr)>, String
             .split_once('@')
             .ok_or_else(|| format!("peer '{item}' must have format <pk_hex>@<ip:port>"))?;
         let pk_bytes = hex::decode(pk_hex).map_err(|e| format!("peer pk hex: {e}"))?;
-        let pk_arr: [u8; qtn_core::ring::PK_BYTES] = pk_bytes
-            .try_into()
-            .map_err(|_| format!("peer ML-DSA-65 pk must be {} bytes", qtn_core::ring::PK_BYTES))?;
+        let pk_arr: [u8; qtn_core::ring::PK_BYTES] = pk_bytes.try_into().map_err(|_| {
+            format!(
+                "peer ML-DSA-65 pk must be {} bytes",
+                qtn_core::ring::PK_BYTES
+            )
+        })?;
         let pk = MlDsa65PublicKey::from_bytes(pk_arr)
             .map_err(|e| format!("invalid peer ML-DSA-65 pk: {e}"))?;
         let addr: SocketAddr = addr_str
@@ -116,6 +122,8 @@ fn main() {
         .map(|n| n.get())
         .unwrap_or(4);
     let mut print_pubkey = false;
+    let mut genesis_file = None;
+    let mut dev = false;
 
     let mut idx = 0;
     while idx < args.len() {
@@ -127,6 +135,17 @@ fn main() {
             "-V" | "--version" => {
                 println!("qtn-validator {}", env!("CARGO_PKG_VERSION"));
                 return;
+            }
+            "--genesis" => {
+                genesis_file = Some(PathBuf::from(args.get(idx + 1).unwrap_or_else(|| {
+                    eprintln!("missing --genesis file");
+                    std::process::exit(2)
+                })));
+                idx += 2;
+            }
+            "--dev" => {
+                dev = true;
+                idx += 1;
             }
             "--print-pubkey" => {
                 print_pubkey = true;
@@ -244,7 +263,7 @@ fn main() {
     }
 
     let seed = match key_seed_hex {
-        Some(h) => parse_seed_hex(&h).unwrap_or_else(|e| {
+        Some(h) => parse_seed_hex(&Zeroizing::new(h)).unwrap_or_else(|e| {
             eprintln!("error: {e}");
             std::process::exit(2);
         }),
@@ -304,39 +323,71 @@ fn main() {
         );
     }
 
-    let mut template = QtnGenesisTemplate::deterministic(
-        &chain_id,
-        0x51AB_0050,
-        1_750_000_000_000,
-        val_accts.clone(),
-    );
-    let mut genesis_chain = template
-        .instantiate_chain(&template.genesis_snapshot)
-        .expect("instantiate genesis chain");
-    for (i, p) in participants.iter().enumerate() {
-        let v_acct = val_accts[p];
-        genesis_chain
-            .apply_system_op(SystemOp::RegisterAccount {
-                account: v_acct,
-                add_bond_uqtn: 1_000 * MICRO_QTN,
-                add_liquid_uqtn: 50 * MICRO_QTN,
-                credential: PasskeyCredential {
-                    cred_id: format!("val-{i}"),
-                    alg: CosePasskeyAlg::MlDsa65PostQuantum,
-                    public_key_bytes: p.as_array().to_vec().into(),
-                },
-                derivation_nonce: 0,
-                pq_lock: true,
-            })
-            .expect("register genesis validator");
-    }
-    template.set_genesis_state_from_chain(&mut genesis_chain);
+    let (template, genesis_chain) = if dev && genesis_file.is_none() {
+        if !p2p_bind.ip().is_loopback()
+            || !rpc_bind.ip().is_loopback()
+            || peers_list.iter().any(|(_, addr)| !addr.ip().is_loopback())
+        {
+            eprintln!("deterministic dev genesis requires loopback addresses");
+            std::process::exit(2);
+        }
+        let mut template = QtnGenesisTemplate::deterministic(
+            &chain_id,
+            0x51AB_0050,
+            1_750_000_000_000,
+            val_accts.clone(),
+        );
+        let mut genesis_chain = template
+            .instantiate_chain(&template.genesis_snapshot)
+            .expect("instantiate genesis chain");
+        for (i, p) in participants.iter().enumerate() {
+            let v_acct = val_accts[p];
+            genesis_chain
+                .apply_system_op(SystemOp::RegisterAccount {
+                    account: v_acct,
+                    add_bond_uqtn: 1_000 * MICRO_QTN,
+                    add_liquid_uqtn: 50 * MICRO_QTN,
+                    credential: PasskeyCredential {
+                        cred_id: format!("val-{i}"),
+                        alg: CosePasskeyAlg::MlDsa65PostQuantum,
+                        public_key_bytes: p.as_array().to_vec().into(),
+                    },
+                    derivation_nonce: 0,
+                    pq_lock: true,
+                })
+                .expect("register genesis validator");
+        }
+        template.set_genesis_state_from_chain(&mut genesis_chain);
+        (template, genesis_chain)
+    } else if let Some(path) = genesis_file.filter(|_| !dev) {
+        let template = std::fs::read(path)
+            .map_err(|e| e.to_string())
+            .and_then(|bytes| qtn_node::genesis::PublicGenesis::load(&bytes, &chain_id, val_accts))
+            .unwrap_or_else(|e| {
+                eprintln!("invalid validator genesis: {e}");
+                std::process::exit(2)
+            });
+        let chain = template
+            .instantiate_chain(&template.genesis_snapshot)
+            .expect("validated genesis");
+        (template, chain)
+    } else {
+        eprintln!("choose a signed --genesis file or the isolated --dev mode");
+        std::process::exit(2)
+    };
     let genesis_digest = template.genesis_digest();
     let genesis_digest_bytes: [u8; 32] = genesis_digest
         .as_ref()
         .try_into()
         .expect("32-byte genesis digest");
 
+    // Refuse foreign directories before Commonware initializes any partitions.
+    if let Err(error) =
+        qtn_node::genesis::bind_validator_directory(&data_dir, genesis_digest_bytes, pk.as_array())
+    {
+        eprintln!("error: {error}");
+        std::process::exit(1);
+    }
     let scheme = MlDsa65SimplexScheme::signer(
         default_simplex_namespace(),
         participants.clone(),
@@ -381,7 +432,7 @@ fn main() {
     runner.start(|context| async move {
         let p2p_cfg = LookupConfig::local(
             pq_hybrid_upgrader(sk),
-            b"QTN-P2P-VALIDATOR-V1",
+            b"QTN-P2P-VALIDATOR-V21",
             p2p_bind,
             NZUsize!(participants.len().max(4)),
             4 * 1024 * 1024,
@@ -400,6 +451,7 @@ fn main() {
         let _reshare = p2p_net.register(CH_RESHARE, quota);
         let _signing = p2p_net.register(CH_SIGNING, quota);
         let _mpc = p2p_net.register(CH_MPC_OFFLINE, quota);
+        let _vetkd = p2p_net.register(CH_VETKD, quota);
 
         let mut store = QtnStorageEngine::open(
             context.child("store"),
@@ -413,6 +465,8 @@ fn main() {
             std::process::exit(1);
         });
 
+        store.check_genesis(&genesis_digest_bytes,&genesis_chain.export_genesis_static_anchor())
+            .unwrap_or_else(|e|{eprintln!("refusing validator directory: {e}");std::process::exit(1)});
         let mut restored_chain = template
             .instantiate_chain(&template.genesis_snapshot)
             .expect("instantiate base chain for cold-boot recovery");
@@ -447,7 +501,7 @@ fn main() {
             }
             Err(e) => {
                 eprintln!(
-                    "error: failed to restore QtnStorageEngine from {data_dir_display} (corrupt or incompatible V8 schema; back up and clear data dir before restarting): {e}"
+                    "error: failed to restore QtnStorageEngine from {data_dir_display} (corrupt or incompatible storage, preserve the original directory for investigation): {e}"
                 );
                 std::process::exit(1);
             }

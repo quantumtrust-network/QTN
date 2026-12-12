@@ -3,7 +3,7 @@
 **[English](storage-architecture-rfc.md) | [简体中文](storage-architecture-rfc.zh-CN.md)** · [RFC-001 Multi-Node Architecture](multi-node-architecture-rfc.md) · [Whitepaper](whitepaper.md) · [Blueprint](blueprint.md) · [API Reference](api-reference.md)
 
 - **Status**: Implemented (PR-1 through PR-4 landed and verified under deterministic `storage::faulty` torn-write chaos tests)
-- **Baseline**: `qtn-core` / `qtn-node` `v0.5.0` (`STORAGE_SCHEMA_VERSION = 11`, built on `commonware-* = "2026.11.0"`)
+- **Baseline**: `qtn-core` / `qtn-node` `v0.5.0` (`STORAGE_SCHEMA_VERSION = 12`, built on `commonware-* = "2026.11.0"`)
 - **Modules**: `crates/qtn-core/src/state_delta.rs`, `crates/qtn-core/src/smt_ct.rs`, `crates/qtn-node/src/storage_engine.rs`, `crates/qtn-node/src/consensus_node.rs`, `crates/qtn-node/src/validator_rpc.rs`, `crates/qtn-node/src/signer_vault.rs`
 
 ## 1. Motivation & Design Goals
@@ -45,7 +45,7 @@ flowchart TB
 
 | Pillar | Concrete Commonware `2026.11.0` Type | Stored Data | Access & Proof Properties |
 | :--- | :--- | :--- | :--- |
-| **`QtnStateDb`** | `qmdb::current::ordered::variable::partitioned::p64k::Db<mmb::Family, E, FixedBytes<32>, Vec<u8>, Sha256, EightCap, 32, S>` | All active mutable ledger state across 14 `QTN-STATE-V8` namespaces | Append-only ops log + `32 B` (`256-bit`, grafting height `h = 8`) activity bitmap grafting; `65,536` partitions (`P = 2`, inline up to ~33M keys before spill); single `QtnStateDb::root()` (`state_root`) serves both `KeyValueProof` and `ExclusionProof`. |
+| **`QtnStateDb`** | `qmdb::current::ordered::variable::partitioned::p64k::Db<mmb::Family, E, FixedBytes<32>, Vec<u8>, Sha256, EightCap, 32, S>` | All active mutable ledger state across 15 `QTN-STATE-V8` namespaces | Append-only ops log + `32 B` (`256-bit`, grafting height `h = 8`) activity bitmap grafting; `65,536` partitions (`P = 2`, inline up to ~33M keys before spill); single `QtnStateDb::root()` (`state_root`) serves both `KeyValueProof` and `ExclusionProof`. |
 | **`BlockArchive`** | Validators: `archive::prunable::Archive<EightCap, E, FixedBytes<32>, StoredBlockRecord>` (28-day window = `1,209,600` blocks); Archivers: `archive::immutable::Archive<...>` (`--archive-mode`) | Immutable finalized blocks (`StoredBlockRecord` v2 binary frame: CBOR `FinalizedBlockSummary` + raw `QtnSimplexBlock` + `MlDsa65Certificate`) | Zero-compaction storage with `zstd` level-3 compression; single-hop `Identifier::Index(height)` and `Identifier::Key(&simplex_digest)` queries gated behind `committed_height` Window-A visibility wall, plus `next_gap` / `missing_items`. |
 | **`BlockMmb`** | `mmb::full::Mmb<E, Sha256Digest, S>` (`StandardHasher::<Sha256>::new(Bagging::BackwardFold)`) | Monotonic 32-byte finalized `header_hash` stream (`leaf_idx = H - 1`) | Succinct `O(log N)` historical block header inclusion proofs with shorter paths for recent blocks via right-deep `BackwardFold`. |
 | **`CtMmb`** | `mmb::full::Mmb<E, Sha256Digest, S>` (`StandardHasher::<Sha256>::new(Bagging::BackwardFold)`) | Block-ordered `CtCertRecord::canonical_bytes()` transparency stream | Supports rolling transparency windows and `inactive_peaks` accumulator folding. |
@@ -57,7 +57,7 @@ flowchart TB
 - Replaced the uncompressed 256-level node map in `crates/qtn-core/src/smt_ct.rs` with a path-compressed binary Patricia radix trie (`PatriciaNode`, $\le 2N - 1$ total nodes) preserving bit-identical `root()` and `CompressedSmtProof` encoding.
 - Upgraded block headers to `QTN-BLOCK-STATE-ROOT-V8|` committing `(state_root, block_mmb_root, ct_mmb_root)` while keeping `qtn-cli` completely free of `commonware-*` dependencies.
 
-## 3. `QtnStateDb` 14-Namespace Keyspace & `p64k` Partition Balance
+## 3. `QtnStateDb` 15-Namespace Keyspace & `p64k` Partition Balance
 
 Because `partitioned::p64k` routes keys by their leading 2 bytes `key[0..2]` (`65,536` partitions, holding ~33M keys inline under Commonware's 512-key per-partition spill threshold) and `EightCap` packs `key[0..8]` as a big-endian `u64`, all state keys are uniformly hashed as **`Sha256("QTN-STATE-V8|<NS>|" || canonical_id)`** (`FixedBytes<32>`). Each encoded value carries a namespace tag and canonical key preimage so `QtnStateDb::stream_range(..)` reconstructs in-memory hot state losslessly while rejecting key-preimage mismatches.
 
@@ -77,6 +77,7 @@ Because `partitioned::p64k` routes keys by their leading 2 bytes `key[0..2]` (`6
 | `SYSCALL` | `call_id` (`8 B` BE) | `PendingThresholdSyscall` (`delete` on completion) | Proves an in-flight post-finality threshold signing / `PQ-vetKD` syscall |
 | `RECEIPT` | `call_id` (`8 B` BE) | `SyscallReceipt` | Proves an emitted async threshold signing / `PQ-vetKD` receipt |
 | `SYSOP` | `seq` (`8 B` BE) | `SystemOp` (`delete` once sealed into a block) | Tracks queued gateway system operations across restarts |
+| `THIST` | Record ID (`32 B`) | `0x0f` + `Record` | Retained committee, decision and slashing evidence |
 
 ## 4. Incremental `StateDelta` & Speculative `MerkleizedBatch` Pipeline
 
@@ -108,8 +109,10 @@ Because `partitioned::p64k` routes keys by their leading 2 bytes `key[0..2]` (`6
 ## 6. L2 `qtn-signer` Fixed-Frame Nonce WAL & Ping-Pong Encrypted Vault
 
 `crates/qtn-node/src/signer_vault.rs` (`IsolatedSignerVault<E>` / `SignerVault<E>`) runs natively on Commonware storage primitives:
-- **29-Byte Fixed-Frame WAL**: `journal::contiguous::fixed::Journal<E, ConsumedNonceFrame>` (`FixedSize::SIZE = 29`: `kind: u8` + `key_slot: u8` + `epoch: u64` + `primary_id: u64` + `sub_slot: u32` + `reserved_tag: [u8; 7]`, packed into `PageCache` pages protected by page-level `CRC32`). Distinct `sub_slot`s of the same `bundle_id` are tracked independently (`consume_bundle_slot`), while whole-bundle tombstones (`consume_bundle`, sentinel `sub_slot = u32::MAX`) permanently block every slot of that bundle. Every tombstone executes mandatory `append` + `sync` BEFORE releasing any partial share; torn tail writes on power loss are truncated cleanly while durable tombstones remain permanently enforced (**zero Nonce reuse**).
-- **Ping-Pong Encrypted Vault**: The `ChaCha20-Poly1305` + `100,000`-round SHA3-256 KDF `QTNVLT01` ciphertext is persisted inside `Metadata<E, U64, Vec<u8>>` inside a `0700`-permissioned `--vault-dir` (on Unix). `IsolatedSignerVault::create` refuses to overwrite an existing vault (`VAULT_ALREADY_EXISTS`), `rotate_epoch` provides power-loss atomic epoch rotation with immediate `Zeroize` erasure of retired shares, and storage write failures poison the vault cleanly (`SIGNER_VAULT_POISONED`) without panicking.
+- **128-byte WAL frames** use big-endian fields. Bytes 0–3 hold version 21, kind, slot and flags. Bytes 4–31 hold the epoch, primary ID, sub-operation, cumulative 18-slot bitmap and four reserved bytes. Bytes 32–127 hold the key ID, request digest and binding digest. Page CRCs are separate. Append and sync before release. A failed sync disables the vault. Recovery burns incomplete reservations and checks the durable watermark. See [protocol 21](threshold-protocol-21.md).
+- **Ping-Pong Encrypted Vault**: The `ChaCha20-Poly1305` + `100,000`-round SHA3-256 KDF `QTNVLT21` ciphertext is persisted inside `Metadata<E, U64, Vec<u8>>` inside a `0700`-permissioned `--vault-dir` (on Unix). `IsolatedSignerVault::create` refuses to overwrite an existing vault (`VAULT_ALREADY_EXISTS`), `rotate_epoch` provides power-loss atomic epoch rotation with immediate `Zeroize` erasure of retired shares, and storage write failures poison the vault cleanly (`SIGNER_VAULT_POISONED`) without panicking.
+
+Before opening storage, validators check the `qtn-validator-v21` directory marker. It binds the protocol version, schema, genesis digest and node public key. A nonempty directory with a missing or mismatched marker fails closed. Preserve that directory.
 
 ## 7. Verifiable RPC Endpoints & Production Tuning
 

@@ -210,6 +210,7 @@ fn parse_csr_attributes(
             }
         }
     }
+    crate::orders::canonical_sans(&mut dns_sans, &mut email_sans, &mut uri_sans)?;
     Ok((dns_sans, email_sans, uri_sans))
 }
 

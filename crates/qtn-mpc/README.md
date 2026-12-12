@@ -48,3 +48,7 @@ cargo build --release -p qtn-node --bin qtn-signer
 - [RFC-001: Multi-Node Architecture, ZK-VSR Resharing & Profile P2 MPC](../../docs/multi-node-architecture-rfc.md) ([中文](../../docs/multi-node-architecture-rfc.zh-CN.md))
 - [Protocol, Crypto & Tokenomics Blueprint](../../docs/blueprint.md) ([中文](../../docs/blueprint.zh-CN.md))
 - License: [Apache-2.0](../../LICENSE)
+
+## [Threshold protocol 21](../../docs/threshold-protocol-21.md)
+
+`active` runs authenticated operations for one participant at a time. `binding` checks frozen offline inputs. The Profile P2 example retains its single-process model.

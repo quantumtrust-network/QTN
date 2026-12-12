@@ -3,14 +3,14 @@
 **[English](multi-node-architecture-rfc.md) | [简体中文](multi-node-architecture-rfc.zh-CN.md)** · [白皮书](whitepaper.zh-CN.md) · [协议蓝图](blueprint.zh-CN.md) · [治理与权责规范](governance-and-roles.zh-CN.md) · [用户与开发者指南](user-guide.zh-CN.md) · [AccountId 规范](account-id-design.zh-CN.md) · [API 参考](api-reference.md)
 
 - **文档状态**：**全部实施完成（M1、M2、M3、M4 已全部落地 `main`）** — 已满足首个公开多主机测试网启动条件（外部独立审计与 Track A HSM / CCADB 认证作为主网上线门控）
-- **协议基线**：`qtn-core v0.5.0` + `qtn-zk v0.5.0` + `qtn-mpc v0.5.0` + `qtn-node v0.5.0`（`STORAGE_SCHEMA_VERSION = 11`，[RFC-002](storage-architecture-rfc.zh-CN.md) 四支柱存储架构）
+- **协议基线**：`qtn-core v0.5.0` + `qtn-zk v0.5.0` + `qtn-mpc v0.5.0` + `qtn-node v0.5.0`（`STORAGE_SCHEMA_VERSION = 12`，[RFC-002](storage-architecture-rfc.zh-CN.md) 四支柱存储架构）
 - **核心技术栈**：
   - **零知识证明后端**：**Plonky3**（纯 Rust 原生 Goldilocks + Poseidon2 AIR STARK；后量子、透明、无信任设置）
   - **多主机 BFT 共识、网络与存储**：**Commonware `2026.11.0`**（`commonware-consensus::simplex`、`commonware-p2p`、`commonware-runtime` 确定性与 `storage::faulty` 混沌仿真器、`commonware-storage` 四支柱 `qmdb::current` + `mmb::full` + `archive` + `fixed::Journal`）
   - **门限 Nonce 与拒绝采样**：业务分层降维 + **`arXiv:2601.20917` Profile P2** 零硬件信任离线 MPC（`crates/qtn-mpc`）
   - **公开测试网准出门控**：M1–M4 全量完工并通过确定性拜占庭仿真与多机故障注入验证后，直接上线首个零硬件信任公开多机测试网（跳过 TEE Profile P1 过渡）；外部第三方密码学审计与 Track A HSM / CCADB 认证仅作为主网上线门控。
 
-> **范围说明**：RFC-001 全部四个里程碑（M1–M4）现已以纯 Rust 落地 `main`（`crates/qtn-zk`、`crates/qtn-mpc`、`crates/qtn-node`、`crates/qtn-core`、`crates/qtn-cli` 及 `scripts/verify_lattice_security.py`），单机 `qtn-core --serve` Devnet 模式继续保留用于本地快速 ACME / CLI 联调。独立第三方密码学审计、多 ASN 网络视角部署与 FIPS 140-3 Level 3 HSM / CCADB 认证仍作为明确的主网上线前置门控。
+> 本文记录 M1–M4 的原型设计。[协议 21 实现说明](threshold-protocol-21.zh-CN.md) 列出当前执行路径与发布条件。生产签名服务仍未启用。
 
 ---
 
@@ -74,14 +74,14 @@ sequenceDiagram
         Note over New: 直接进入 Phase 3
     else 发现不匹配（触发可识别中止与链上罚没）
         New->>Chain: FileReshareComplaint(epoch, dealer=i, receiver=j) [COSE_Sign1]
-        Old->>Chain: RespondReshareComplaint(epoch, j, m_{i,j}) [超时即判 i 有罪]
+        Old->>Chain: RespondReshareComplaint(epoch, j, m_{i,j})
         Chain->>Chain: 链上重演 ML-KEM.Encaps_internal(ek_j, m_{i,j})、校验密文、解密并核对 D_{i,j}
         alt 重演通过（原密文完全合法）
-            Chain->>Chain: Slash(j) — 恶意诬告或丢失 dk_j（50% 销毁 / 50% 进保险池）
-        else 重演失败或超时
+            Chain->>Chain: 仅在证实虚假投诉后处罚 j
+        else 重演证明揭示值错误
             Chain->>Chain: Slash(i) — 发牌密文造假（50% 销毁 / 50% 进保险池）
         end
-        Note over Chain: 剔除被罚没节点，本轮中止，换全新随机多项式重启（至多 f+1 轮收敛）
+        Note over Chain: 超时可中止，免罚。重试使用全新材料。
     end
 
     Note over Old,New: Phase 3 — 新份额累加与新 Epoch 承诺上链
@@ -105,8 +105,8 @@ sequenceDiagram
    - 发牌方由 32 字节种子 $m_{i,j}$ 确定性加密子份额：
      $$(K_{i,j},\; c_{\text{kem}}) = \mathsf{ML\text{-}KEM\text{-}768.Encaps\_internal}(ek_j,\; m_{i,j}), \quad c_{\text{sym}} = \mathsf{AEAD\_Enc}\big(K_{i,j},\; \text{nonce}=0,\; \text{aad}=(e,i,j,D_{i,j}),\; g_i(j)\|\rho_{i,j}\big)$$
    - 单份密文约 `4.8 KB`（`1,088 B` KEM 密文 + `3,680 B` 份额 + `32 B` 盐 + `16 B` tag），$n' = 13$ 时每发牌方总计约 `62 KB`（进一步优化时，Phase 1 可仅上链 `H(ct_{i->j})`、密文经 P2P 分发，缺失时通过数据可用性挑战强制公开上链）。
-   - 发生投诉后，发牌方 $i$ 公开 32 字节 $m_{i,j}$；链上确定性重演加密、比对密文、解密并核对 $D_{i,j}$。**核对通过实锤诬告（罚没 $j$）；核对失败或超时实锤发牌造假（罚没 $i$）。**
-   - **零密钥泄露**：只要发生任何罚没，本轮尝试立即中止、剔除被罚节点，诚实方换全新随机系数重启。被中止轮次中至多 $f$ 个恶意接收者可触发公开（它们本就通过 $dk_j$ 知晓自己的 $g_i(j)$），即使对链上旁观者也仅暴露 $f < t'$ 个废弃多项式上的点，对 $g_i(0) = s_{1,i}$ 泄露恒为 **0 比特**；每次中止至少罚没 1 个 28 天 L2 质押，至多 $f+1$ 轮必然收敛。
+   - 对已签名的投诉和答复，按原密文、收件公钥和承诺重演一次性 32 字节封装种子。可证实的虚假投诉或错误答复归责于实际签署者。
+   - 换届停滞可无罚中止，须丢弃本轮秘密材料。新一轮使用新联署和多项式。恢复取决于合格参与者数量及网络恢复。
 3. **平滑演进至完全非交互（PQ-NiDKG）**：
    - 后续可在 $\pi^{\text{deal}}_i$ 电路内追加 13 次轻量 RLWE 封装 + Poseidon2 流加密约束以移除 Phase 2 投诉轮，且无需变更链上承诺格式或 Epoch 状态机。
 
@@ -121,14 +121,14 @@ sequenceDiagram
 | **`VetKdCiphertextAir`** *（M4 已交付）* | 每次 `PQ-vetKD` 派生（客户端生成） | 替换 [pq_vetkd.rs](../crates/qtn-core/src/pq_vetkd.rs) 历史松弛 Fiat-Shamir 证明，提供精确 `||(r, e₁)||∞ <= 3` 紧致范围 + `A^T r + e₁ ≡ u` STARK（`> 128.9`-bit SZ + `128`-bit ZK FRI），彻底封堵零掩码与余弦特征向量攻击 | **实测（`--release`）**：客户端证明 `~0.90 s` · 副本验证 `~9 ms` · `~232 KB` |
 | **`FinalityAggregateAir`** *（M4 已交付）* | 可选（轻客户端检查点） | 将 `43-of-64` 后量子 WOTS-C 终局检查点签名（`> 171`-bit RLC + `128`-bit 紧凑 FRI）压缩至低于 43 个原始 `ML-DSA-65` 投票（`142 KB`）的单个 STARK 证明并毫秒级验签 | **实测（`--release`）**：异步证明 `~1.58 s` · 验签 `~3 ms` · `~88.6 KB`（较 `43 × ML-DSA-65` 压缩 `37.7%`） |
 
-#### 在线签名零误报异常检测（Slot-0 `HighBits` 一致率）
+#### 模拟器中的首槽诊断
 
-正常 width-18 预签名包约有 2% 概率因 FIPS 204 拒绝采样返回 `AllSlotsRejected`，不能直接触发 ZK 争议。但在 [signer.rs](../crates/qtn-core/src/signer.rs) 已计算的 $w - c s_2 = A z - c t_{\text{full}}$ 中：
+正常的 FIPS 204 拒绝采样也可能用尽 18 个槽。模拟器比较 `HighBits(Az − ct_full)` 与 `w1`，用于排查失败轮次。
 
-- **诚实份额（即便该槽位因正常拒绝采样被拒）**：由于 $\|c s_2\|_\infty \le \beta = 196 \ll 2\gamma_2 = 523{,}776$，全部 $6 \times 256 = 1{,}536$ 个系数上 $\mathsf{HighBits}(A z - c t_{\text{full}})$ 与公开 $w_1$ 的一致率 **$> 99.9\%$**（单系数边界翻转概率仅 ~0.075%）；
-- **任何非零篡改 $\Delta \neq 0$（哪怕仅改动 1 个系数并完美补偿 Pedersen 盲化 $-B^{-1} A \Delta$）**：经均匀稠密矩阵 $A \in R_q^{6\times 5}$ 扩散后全部 1,536 个系数被模 $q$ 打散，`HighBits` 一致率瞬间暴跌至 **$\approx 1/16 \approx 6.25\%$**。
+低一致率可以触发使用新包的本地重试，不能据此认定某个成员有错。
 
-因此仅需检查 Slot-0 `HighBits` 一致率是否 `< 90%`，即可以 $> 1 - 2^{-100}$ 置信度、**0% 误报率**瞬间区分正常拒绝与拜占庭篡改。触发后，签名者先开启单槽成对掩码项（[shamir.rs](../crates/qtn-core/src/shamir.rs) 已有 `derive_single_pair_slot_mask`）定位对间冲突，并在窗口内提交 `SignDisputeAir` 证明其已签名响应与 $C_i^{(e)}$、$Y_i^{(b)}$ 一致；超时未交或证明非法者即在链上被自动罚没。
+
+协议 21 将签名头绑定到批次、承诺列表、证明和密文根。私有拒绝检查前必须取得一致的 `DeliveryReady` 回执与唯一的终局决定。
 
 ---
 
@@ -213,7 +213,7 @@ flowchart TB
 | Commonware 原语 | 替换 `v0.5.0` 中的组件 | 具体集成设计 |
 | :--- | :--- | :--- |
 | **`commonware-consensus::simplex`** | 进程内 [fast_plane.rs](../crates/qtn-core/src/fast_plane.rs)（`43-of-64`）与 [chain_kernel.rs](../crates/qtn-core/src/chain_kernel.rs) 单机出块循环 | 实现封装 FIPS 204 `ML-DSA-65` 的自定义后量子可归因 **`Scheme`**（支持逐验证者双签罚没）；以 `QuantumTrustChain` 实现 `Automaton`（复用 `replay_block` 确定性核验）；通过 `Marshal` 实现终局区块有序交付与追块同步（2 跳公证、3 跳终局，稳定落入 `2.0 s` 墙钟槽位）。 |
-| **`commonware-p2p`** | [p2p_node.rs](../crates/qtn-core/src/p2p_node.rs) 星型本机明文 TCP | 拆分独立多路复用 Channel（`CH_CONSENSUS`、`CH_BACKFILL`、`CH_DACME`、`CH_RESHARE`、`CH_SIGNING`、`CH_MPC_OFFLINE`）避免大载荷阻塞共识；传输层启用后量子混合加密（`X25519MLKEM768` / `Noise_PQ`），应用层全部副本回包强制携带绑定 `(chain_id, epoch, bundle_id, signer_set_digest)` 的 `COSE_Sign1` 签名。 |
+| **`commonware-p2p`** | [p2p_node.rs](../crates/qtn-core/src/p2p_node.rs) 星型本机明文 TCP | 拆分独立多路复用 Channel（`CH_CONSENSUS`、`CH_BACKFILL`、`CH_DACME`、`CH_RESHARE`、`CH_SIGNING`、`CH_MPC_OFFLINE`、`CH_VETKD`）避免大载荷阻塞共识；传输层启用后量子混合加密（`X25519MLKEM768` / `Noise_PQ`），应用层全部副本回包强制携带绑定 `(chain_id, epoch, bundle_id, signer_set_digest)` 的 `COSE_Sign1` 签名。 |
 | **`commonware-storage`（`QMDB` / `MMR`）** | [storage.rs](../crates/qtn-core/src/storage.rs) 单文件 `state.cbor` 与内存 128 块窗口 | 使用 **QMDB** 持久化账户、证书归属、身份注册表、委员会 Epoch 与罚没账本；使用 **MMR** 归档完整历史区块体与追加型透明日志，平滑衔接 Track A 向 IETF PLANTS 稠密追加型默克尔树证书演进。 |
 | **`commonware-runtime`** | 本机临时多线程与静态单测 | 生产运行 Tokio，CI 零改代码切换至 Commonware **确定性仿真运行时**，可在单机上确定性模拟 64 个 L1 节点 + 13 个 L2 节点的丢包、分区、时钟偏移、恶意发牌、恶意诬告、补偿篡改与崩溃重启，凭单一 `u64` seed 100% 复现任意故障。 |
 
@@ -221,18 +221,18 @@ flowchart TB
 
 将单体 `qtn-core` 按信任边界拆分为三个独立二进制进程：
 
-1. **`qtn-validator`（L1 共识与跨 ASN dACME 证明者）**：
+1. **`qtn-validator`（L1 共识）**
    - 运行 Commonware `simplex` + `chain_kernel` + `QMDB/MMR`；
    - 内存中只保留最近 `512` 个终局块（以及有界 `finalized_digests` 与交易池）；每个终局 Simplex 区块及其终局证书按高度和 digest 归档到 `QMDB`，`CH_BACKFILL` 对等节点与 `GET /rpc/block/{height}` 可以取到任意终局块。落后对等节点超过 `32` 块的验证者通过多节点轮询的 `RequestFinalized` → `FinalizedBatch` 分批追块（软上限 `64` 块 / 接收硬上限 `256` 块，止于由自身证书终局的区块），校验终局证书和从本地终局 tip 起的父 digest 链并逐块重算后再提交；归档读盘回复并发限流且写入持久化优先，防止读洪泛拖慢终局落盘；
-   - 独立开展多视角 HTTP-01 / DNS-01 / CAA 域名核验并签署 `DAcmeReplicaAttestation` 上链，将 dACME 证明者与 L2 签名委员会物理分离。
+   - 按签名创世文件指定的独立见证密钥核验 dACME 证据。见证者名单与 L1 验证者及 L2 委员会分离。
 2. **`qtn-signer`（L2 门限签名与 `PQ-vetKD` 副本）**：
-   - 仅在本地加密密钥库（`signer_vault.enc`）中持久化本节点当前 epoch 份额、盐、`ML-KEM-768` 密钥对与 `fsync` 墓碑 WAL，彻底取消全局共享的 `devnet_keys.cbor` 主种子；
-   - **禁止盲签**：订阅 L1 终局区块并独立核验 Simplex 终局证书、每 SAN 独立 dACME 法定人数与 WebPKI 合规红线（纯 EKU 隔离、`<= 100 天` 有效期、8 小时新鲜 CAA），**在本地确定性重建 TBS 字节串**后再释放份额。
-3. **`qtn-gateway`（完全不可信的无状态 HTTP / ACME 边缘）**：
-   - 仅暴露 RFC 8555 ACME v2、RFC 9773 ARI、`/chain/*` 与 `/pki/*` 接口；
+   - Commonware 元数据保存单个 `QTNVLT21` 加密金库，日志使用 128 字节帧。初始化只生成身份和传输密钥，此时没有现役份额。
+   - 守护进程提供状态服务。工作模块在释放份额前核验当前授权、dACME、CAA 和完整 TBS。网络调度及完整分布式预处理仍待接入。
+3. **`qtn-gateway`（无状态代理）**
+   - 转发已实现的链和证明接口，包括 `/chain/threshold/*`。完整本地 ACME 与 PKI 接口由隔离的 `qtn-core` 模拟器运行。
    - 不持有任何私钥份额、不生成任何明文 nonce、不具备特权 `SystemOp` 改账权限，支持任意水平扩展。
 
-### 4.3 链上委员会 Epoch 与自动罚没状态机（`STORAGE_SCHEMA_VERSION = 11`）
+### 4.3 链上委员会 Epoch 与自动罚没状态机（`STORAGE_SCHEMA_VERSION = 12`）
 
 `QuantumTrustChain` 为每个受管门限密钥槽位（`Root`、`ICA`、`VetKD`）维护统一 `CommitteeEpochState`，纳入 `aux_root`、`replay_block` 与 `replay_simplex_block` 确定性重放：
 
@@ -240,14 +240,14 @@ flowchart TB
   `Active(e)` → `Dealing(e→e+1, deadline_1)` → *（前 `t` 个合法发牌）* → `ComplaintWindow(deadline_2)` → *（无未决争议）* → `Accumulating(deadline_3)` → *（全部 `n'` 个合法新承诺）* → `SelfTest(deadline_4)` → *（`Root`/`Ica` 通过 `fips204` 验签，`VetKd` 通过 `>= t'` 名新成员 `VetKdSelfTestAttestation` `ML-DSA-65` 共签）* → `Active(e+1)`。
 - **新增 `SystemPrimitivePayload` 交易**（全部由已注册验证者/签名者账户 `COSE_Sign1` 签名）：
   1. `RegisterL2Signer { auth_pk, kem_ek, endpoint_hint }`（强制 `locked_bond_uqtn >= MIN_L2_SIGNER_BOND_UQTN` 并锁定 28 天解押冷却）；
-  2. `ProposeCommitteeRotation { key_slot, target_members, new_threshold }`；
+  2. `ProposeCommitteeRotation { key_slot, target_members, new_threshold, consent }`
   3. `SubmitReshareDealing { key_slot, epoch, d_commitments, ct_digests_or_cts, deal_stark_proof }`；
   4. `FileReshareComplaint { key_slot, epoch, dealer_id, receiver_id }` 与 `RespondReshareComplaint { key_slot, epoch, receiver_id, kem_seed_m }`；
   5. `CommitResharedEpoch { key_slot, epoch_next, new_share_commitment, acc_stark_proof }`；
   6. `ActivateResharedEpoch { key_slot, epoch_next, test_msg_sig }`；
   7. `SubmitSigningFraudProof { bundle_id, slot_idx, culprit_account, evidence }`（支持 `BundleEquivocation`、`PairwiseMaskForgery` 与 `L1ConsensusEquivocation`；防重放只按证据实际绑定的字段识别同一违规，改换标签的证据不能重复罚没）；
-  8. `OpenSigningDispute`（只接受全部被争议签名者在其 `WireSigShareBundle` 中共同签名绑定的 `w1`、自身 `Y_i^(b,s)` 与全法定人数离线 `slots_nonce_manifest_digest`，同时封死诬告诚实签名者与作恶者在线伪造 `Y_i*` 自证清白）、`RespondSigningDispute`（携带 Plonky3 `SignDisputeAir` 证明与基于争议快照 `auth_pk` 验签的 `WirePairwiseMaskOpening`）及 `FinalizeSigningDispute`（严格在 `SIGNING_DISPUTE_WINDOW_BLOCKS` 截止之后，对争议开启时快照的未自证清白账户精准罚没 50%）。签名者的 `auth_pk` / `kem_ek` 在任期、轮换加入、未决争议以及离任/解绑后的 28 天冷却期内均锁定不可变更。
-- **确定性罚没闭环**：凡在链上被确定性判罪（`ML-KEM` 争议重演失败、投诉响应超时、恶意诬告、未提交合法 `CommitResharedEpoch`、在线异常未提交 `SignDisputeAir` 或 L1 Simplex 双签），自动调用 [chain_kernel.rs](../crates/qtn-core/src/chain_kernel.rs) 的 `slash_validator`（**50% 永久销毁 / 50% 注入 `INSURANCE_POOL`**）并将作恶账户立即移出活跃/候选委员会。
+  8. 参考协议保留 `OpenSigningDispute`、`RespondSigningDispute` 和 `FinalizeSigningDispute`。超时关闭争议，缺席免罚。协议 21 的 `ReportThresholdFraud` 提交签名头或投递证据。
+- 账本按事发届的记录核验证据，并对已证实的事件去重。罚没金额等分销毁和计入 `INSURANCE_POOL`。
 
 ---
 
@@ -264,10 +264,10 @@ flowchart LR
 
 | 里程碑 | 核心交付物 | 验收门控（Exit Gate） |
 | :--- | :--- | :--- |
-| **M1：不可抵赖底座与状态机骨架** *（已完成）* | 1. 为 `ThresholdSigShareBundle` 与 `SlotMaskOpening` 强制增加 `COSE_Sign1`（`ML-DSA-65`）副本签名。<br>2. 在 [signer.rs](../crates/qtn-core/src/signer.rs) 实现 Slot-0 `HighBits` 一致率检测，精准区分正常拒绝与补偿篡改。<br>3. 抽离 `NoncePreprocessor` 与 `RejectionEvaluator` trait 边界，解除 `stash.rs` / `signer.rs` 对网关的耦合。<br>4. 在 [committee.rs](../crates/qtn-core/src/committee.rs) 与 [chain_kernel.rs](../crates/qtn-core/src/chain_kernel.rs) 落地 `RegisterL2Signer`、`CommitteeEpochState` 及超时/罚没钩子（`STORAGE_SCHEMA_VERSION = 8`）。 | 全量 release 工作区测试零警告通过；单测验证 Slot-0 检测 0% 误报及状态机流转/超时罚没完全可重放。 |
-| **M2：可追责轮换（`crates/qtn-zk`）** *（已完成）* | 1. 新增基于 Plonky3 `0.8.0`（Goldilocks + 官方 Poseidon2 + 全零知识 `HidingFriPcs`）的 `crates/qtn-zk`。<br>2. 实现 `ReshareDealAir`、`ReshareAccAir`、`SignDisputeAir` 及 FIPS 203 `ML-KEM-768`（`Encaps_internal` + `ChaCha20-Poly1305`）链上争议重演。<br>3. 通过 `Plonky3ReshareProofVerifier` 将 `ML-DSA-65`（$q$）与 `PQ-vetKD`（$Q_C$，含 `VetKdSelfTestAttestation`）双模数轮换接入 `CommitteeEpochState`。 | 对抗集成测试覆盖全部攻击面（篡改 $g_i(0)$、超次多项式、假密文、超时装死、恶意诬告、伪造 $C_j^{(e+1)}$ 与补偿签名篡改），100% 精准拒绝或触发 `slash_validator` 并在 $\le f+1$ 轮内收敛到通过验签的新 epoch（138 项 release 测试与 16 阶段 E2E 零警告全绿）。 |
-| **M3：Commonware 多机底座与确定性仿真** *（已完成）* | 1. 新增 `crates/qtn-node`，接入 `commonware-consensus::simplex`（自定义可归因 FIPS 204 `ML-DSA-65` `Scheme`）、`commonware-p2p`（多路复用 `X25519 + ML-KEM-768 + ML-DSA-65` 混合后量子传输）与 `commonware-storage`（`QMDB` + 区块归档/稠密 CT 双 `MMR`）。<br>2. 拆分为独立 `qtn-validator`、`qtn-signer`（隔离 `0o600` 加密 `signer_vault.enc` + WAL + 本地独立重建 TBS / 零盲签）与无状态不可信 `qtn-gateway` 三个二进制。<br>3. 接入在线 P2P/链上 `SignDisputeAir`、`PairwiseMaskForgery` 与 `L1ConsensusEquivocation` 罚没管线（`STORAGE_SCHEMA_VERSION = 9`）。<br>4. 建立基于 `commonware-runtime::deterministic` 的 **64 L1 + 13 L2** 拜占庭混沌仿真套件（`chaos_sim.rs`）。 | 64 L1（`43-of-64`）+ 13 L2（`9-of-13`）确定性混沌仿真在 1/3 节点故障（`20` 宕机 + `1` 实时 Simplex 双签）、网络分区与愈合、恶意发牌投诉、补偿签名破坏与 `QMDB`/`MMR` 冷重启场景下保持零分叉、100% 精准罚没，且单一种子两次独立运行输出逐字节一致的 `Auditor` 摘要。 |
-| **M4：Profile P2 零硬件信任 MPC 与测试网就绪** *（已完成）* | 1. 新增 `crates/qtn-mpc` 实现 `arXiv:2601.20917` Profile P2：常量时间 8 路 SWAR `GF(2^8)` Shamir + Reed-Solomon 伴随式检测、无发牌方 `mod 9` DKG（`run_profile_p2_dkg`）、无发牌方 `f + 1` `mod 2γ₁` 与盲化 `edaBit` `HighBits(Ay)`（`ProfileP2NoncePreprocessor`）、私有 MPC 拒绝判定（`ProfileP2RejectionEvaluator` 与 `mpc_sign_bundle_private`），接入 `qtn-node::mpc_offline`（`CH_MPC_OFFLINE`）与 `qtn-signer --mpc-self-test`。<br>2. 将紧致 Plonky3 `VetKdCiphertextAir`（`||(r, e₁)||∞ <= 3`）正式接入 [pq_vetkd.rs](../crates/qtn-core/src/pq_vetkd.rs)（`STORAGE_SCHEMA_VERSION = 10`），并交付 `FinalityAggregateAir`（`43-of-64` WOTS-C 轻客户端检查点 STARK，`88.6 KB` / `3 ms` 验签）。<br>3. 交付可复现 Core-SVP 与 STARK 安全性审计脚本（`scripts/verify_lattice_security.py`，支持 `--emit-sage` 导出上游 `malb/lattice-estimator` 脚本）。<br>4. **具备上线首个公开多主机激励测试网条件**（主网上线前由外部独立密码学审计与 Track A HSM / CCADB 认证门控）。 | `--release` 全套验证通过（`159` 项工作区测试、5 个 release 二进制、16 阶段实时 E2E、`qtn-signer --mpc-self-test` 与 `verify_lattice_security.py` 全部零警告全绿）：任意单节点与网关均不可见明文 $s_1$、nonce $y$ 或被拒槽位 `z_sum`（`opened_z_slots == 1`）；零掩码与余弦特征向量 `PQ-vetKD` 攻击 100% 拦截。 |
+| M1 | 响应签名、争议状态机、预签名与拒绝采样接口 | 拒绝采样和超时不能用于归责。 |
+| M2 | `ReshareDealAir`、`ReshareAccAir`、`SignDisputeAir` 与 ML-KEM 投递重演 | 测试覆盖两种模数、见证篡改和迟到消息。 |
+| M3 | Commonware Simplex、混合传输、可验证存储、进程隔离 | 确定性故障模拟与本地多进程测试覆盖不同场景。 |
+| M4 | Profile P2 参考 DKG、预处理与私有拒绝、密文证明和检查点 | `qtn-signer --mpc-self-test` 在单个进程内运行 3-of-5 案例。协议 21 有独立的发布条件。 |
 
 ---
 

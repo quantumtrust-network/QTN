@@ -3737,6 +3737,7 @@ dependencies = [
 name = "qtn-zk"
 version = "0.5.0"
 dependencies = [
+ "cbor2",
  "chacha20poly1305",
  "fips203",
  "p3-air",

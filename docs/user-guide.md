@@ -57,7 +57,7 @@ The build produces two executables with zero external runtime dependencies:
 In a first terminal, start a persistent node in **local-only** development mode (`--dev` enables loopback HTTP-01, the faucet, the welcome grant and the publicly known devnet EAB key; never use it on a network-reachable node):
 
 ```bash
-./target/release/qtn-core --serve --dev \
+./target/release/qtn-core --serve --dev-single-host-direct-sign --dev \
   --bind 127.0.0.1:18880 \
   --http01-port 18881 \
   --data-dir ./my-qtn-devnet
@@ -167,6 +167,8 @@ QuantumTrust has no PoW mining. It uses **E-RoT (Equilibrium Root-of-Trust) serv
 
 ### 3.1 `qtn-core --serve` Flags
 
+The simulator requires `--dev-single-host-direct-sign` even with `--dev`. Start with an empty directory. The [multi-process guide](threshold-protocol-21.md) covers `--genesis`, signer status and how to submit and query asynchronous orders.
+
 The defaults are the **secure configuration**: public-DNS HTTP-01 (with SSRF blocking), CAA checking, no faucet, no welcome grant and no EAB keys.
 
 | Flag                         | Default                      | Description                                                                                                 |
@@ -187,10 +189,10 @@ The defaults are the **secure configuration**: public-DNS HTTP-01 (with SSRF blo
 
 ### 3.2 HTTPS Reverse Proxy (Caddy Example)
 
-RFC 8555 requires production ACME endpoints to use HTTPS. The node itself speaks plain HTTP; terminate TLS with Caddy / Nginx and pass `--public-url`:
+Use this HTTPS configuration for isolated integration tests. Restrict access to the reverse proxy and keep development signing keys away from public services.
 
 ```bash
-./target/release/qtn-core --serve \
+./target/release/qtn-core --serve --dev-single-host-direct-sign \
   --bind 127.0.0.1:18880 \
   --public-url https://acme.example.org \
   --dns-resolver 1.1.1.1:53 \
@@ -408,7 +410,7 @@ Global flag: `--url <URL>` (default `http://127.0.0.1:18880`). On Unix, key file
 ```text
 <data-dir>/
 ├── devnet_keys.cbor      # 0600, atomic; 32-byte genesis seed (every key comes from a domain-separated sub-seed) + genesis root/ICA certificates (NEVER for production!)
-├── state.cbor            # atomic (.tmp + fsync + rename) RFC 8949 canonical CBOR full snapshot (schema_version = 10)
+├── state.cbor            # atomic (.tmp + fsync + rename) RFC 8949 canonical CBOR full snapshot (schema_version = 12)
 └── wal/
     ├── replica-1.wal     # per-replica fsync'ed append-only tombstones (B:<bundle_id> / V:<vetkd_session>)
     ├── ...

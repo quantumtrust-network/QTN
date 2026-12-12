@@ -1,4 +1,4 @@
-//! Atomic RFC 8949 Canonical CBOR Disk Persistence (`cbor2`, `schema_version = 11`).
+//! Atomic RFC 8949 Canonical CBOR Disk Persistence (`cbor2`, `schema_version = 12`).
 //!
 //! Persists single-host Devnet state across restarts so Root/ICA certificates, Passkey accounts,
 //! `QTN` balances, pure-BME `Gas` balances & rate controller state, delegations, SMT-CT transparency tree,
@@ -28,9 +28,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroize;
 
-/// Persisted CBOR schema version (`11`: RFC-002 Clean-Slate V8 header commitments
-/// `(state_root, block_mmb_root, ct_mmb_root)` replacing legacy V7 `accounts_root`).
-pub const STORAGE_SCHEMA_VERSION: u32 = 11;
+/// Protocol-21 pending authorization, master usage, and pending issuance records. Fresh genesis only.
+pub const STORAGE_SCHEMA_VERSION: u32 = 12;
 
 /// `<data_dir>/devnet_keys.cbor` (encoded via `stable_codec::DevnetKeystoreRepr`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -165,8 +164,6 @@ pub fn load_or_create_devnet_keystore(
     data_dir: &Path,
     rng: &mut impl RngExt,
 ) -> Result<(DevnetKeystoreFile, bool), String> {
-    fs::create_dir_all(data_dir.join("wal"))
-        .map_err(|e| format!("create wal dir in {}: {}", data_dir.display(), e))?;
     let key_path = devnet_keystore_path(data_dir);
     if let Some(existing) = load_compact_cbor_if_exists::<DevnetKeystoreFile>(&key_path)? {
         if existing.schema_version != STORAGE_SCHEMA_VERSION {
@@ -175,8 +172,21 @@ pub fn load_or_create_devnet_keystore(
                 existing.schema_version, STORAGE_SCHEMA_VERSION
             ));
         }
+        if !data_dir.join("wal").is_dir() {
+            return Err("missing WAL for existing signing keys".into());
+        }
         return Ok((existing, false));
     }
+    if data_dir.exists()
+        && fs::read_dir(data_dir)
+            .map_err(|e| e.to_string())?
+            .next()
+            .is_some()
+    {
+        return Err("fresh genesis requires an empty data directory".into());
+    }
+    fs::create_dir_all(data_dir.join("wal"))
+        .map_err(|e| format!("create wal dir in {}: {}", data_dir.display(), e))?;
     let mut seed = [0u8; 32];
     rng.fill(&mut seed);
     let file = DevnetKeystoreFile {

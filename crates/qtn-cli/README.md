@@ -30,7 +30,7 @@ cargo build --release --workspace --bins
 ./target/release/qtn-cli keygen --alg mldsa65 --prefix QT --out ./alice.json
 
 # In another terminal, start a local-only devnet node (faucet + loopback HTTP-01 + devnet EAB key)
-./target/release/qtn-core --serve --dev --data-dir ./my-qtn-devnet
+./target/release/qtn-core --serve --dev-single-host-direct-sign --dev --data-dir ./my-qtn-devnet
 
 # Fund on local devnet, mint 200 Gas (zero-soft-lock bootstrap), and inspect status
 ./target/release/qtn-cli faucet --key ./alice.json --liquid 50 --bond 20 --pq-lock
@@ -57,3 +57,7 @@ Default node endpoint is `--url http://127.0.0.1:18880`.
 - [RFC-001: Multi-Node Architecture, ZK-VSR Resharing & Profile P2 MPC](../../docs/multi-node-architecture-rfc.md) ([中文](../../docs/multi-node-architecture-rfc.zh-CN.md))
 - [HTTP / CBOR / COSE API Reference](../../docs/api-reference.md)
 - License: [Apache-2.0](../../LICENSE)
+
+## [Threshold protocol 21](../../docs/threshold-protocol-21.md)
+
+Use `threshold order --cbor-file order.cbor --url <gateway>` and `threshold status --call-id 1 --url <gateway>` for the asynchronous gateway. Returned proof data requires independent verification.

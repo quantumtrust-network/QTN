@@ -7,7 +7,7 @@
 //!   encapsulation key (`1,184 B`, canonical modulus-3329 checked via `fips203`) + 28-day bond gate.
 //! - [`CommitteeEpochState`] & [`ReshareSession`]: explicit epoch lifecycle
 //!   (`Active -> Dealing -> ComplaintWindow -> Accumulating -> SelfTest -> Active`) with
-//!   deterministic block-height deadlines, timeout slashing, and real cryptographic activation gates.
+//!   deterministic block-height deadlines, timeout aborts, and real cryptographic activation gates.
 //! - [`Plonky3ReshareProofVerifier`]: verifies real Plonky3 zero-knowledge STARK proofs
 //!   (`ReshareDealAir`, `ReshareAccAir` over Goldilocks + Poseidon2 for BOTH `ML-DSA-65` mod `q`
 //!   and `PQ-vetKD` mod `Q_C`), replays FIPS 203 `ML-KEM-768.Encaps_internal` + `ChaCha20-Poly1305`
@@ -117,10 +117,7 @@ pub const RESHARE_SELFTEST_SIG_CTX: &[u8] = b"qtn-reshare-selftest-v1";
 /// Domain-separated `ML-DSA-65` context string for `PQ-vetKD` Phase 4 quorum self-test attestations.
 pub const VETKD_SELFTEST_SIG_CTX: &[u8] = b"qtn-vetkd-selftest-v1";
 
-/// Slash fraction (`10%`, basis points) for reshare dealing or accumulation liveness timeouts.
-pub const SLASH_BPS_RESHARE_TIMEOUT: u64 = 1_000;
-
-/// Slash fraction (`25%`, basis points) for invalid ciphertext, complaint timeout, or false complaint.
+/// Slash fraction (`25%`, basis points) for invalid ciphertext or proven false complaint.
 pub const SLASH_BPS_COMPLAINT_FAULT: u64 = 2_500;
 
 /// Slash fraction (`50%`, basis points) for cryptographically proven threshold signing equivocation.
@@ -251,6 +248,12 @@ pub struct ReshareComplaintRecord {
 /// Active in-flight resharing session attached to a [`CommitteeEpochState`].
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct ReshareSession {
+    #[cbor(key = 11)]
+    pub rotation_id: Option<ByteArray<32>>,
+    #[cbor(key = 12)]
+    pub transport_keys: BTreeMap<NodeId, ByteBuf>,
+    #[cbor(key = 13)]
+    pub target_pairs: BTreeMap<(NodeId, NodeId), ByteArray<32>>,
     #[cbor(key = 1)]
     pub target_epoch: u64,
     #[cbor(key = 2)]
@@ -283,8 +286,7 @@ pub struct ReshareSession {
 ///
 /// Every signer in `signer_set` MUST submit a valid `COSE_Sign1`-signed [`WirePairwiseMaskOpening`]
 /// and Plonky3 `SignDisputeAir` STARK proof before `deadline_height` via `RespondSigningDispute`.
-/// Any signer that fails to exonerate itself is slashed (`SLASH_BPS_SIGNING_FRAUD = 50%`) when
-/// `FinalizeSigningDispute` executes after `deadline_height`; any signer that falsifies a pairwise
+/// A timeout only closes this diagnostic session. A signer that falsifies a pairwise
 /// mask opening to forge a passing `SignDisputeAir` proof is immediately slashed via
 /// `SigningFraudEvidence::PairwiseMaskForgery`.
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
@@ -365,6 +367,8 @@ impl SigningDisputeSession {
 /// On-chain epoch state for one managed threshold key slot (`Root`, `Ica`, or `VetKd`).
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct CommitteeEpochState {
+    #[cbor(key = 10)]
+    pub transport_keys: BTreeMap<NodeId, ByteBuf>,
     #[cbor(key = 1)]
     pub key_slot: ThresholdKeySlot,
     #[cbor(key = 2)]

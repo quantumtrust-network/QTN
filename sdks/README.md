@@ -12,3 +12,5 @@ This directory holds official multi-language client and light-verifier SDKs for 
 - `sdks/kotlin/` — Kotlin / Android / JVM SDK (Android Credential Manager)
 
 Protocol and wire format specifications live in [`../docs/api-reference.md`](../docs/api-reference.md) and [`../docs/account-id-design.md`](../docs/account-id-design.md).
+
+For [protocol 21](../docs/threshold-protocol-21.md), clients must distinguish HTTP admission, a pending order and a terminal receipt. Verify the current QMDB proof, call ID, certified Simplex payload and full intervening ancestry. Treat a pending CT registration as evidence of registration only. See [wire formats](../docs/api-reference.md#6-simplex-threshold-protocol-21).

@@ -11,16 +11,16 @@ Built on [Commonware](https://commonware.xyz) (`2026.11.0`, `simplex` BFT, `auth
 | Binary | Role & Key Custody Boundary |
 | :--- | :--- |
 | **`qtn-validator`** | L1 Commonware `simplex` BFT validator (`commonware_parallel::Rayon` multicore execution). Holds **only** its own FIPS 204 `ML-DSA-65` consensus key (zero L2 CA signing shares, zero nonce pools, zero `devnet_keys.cbor`). Persists canonical ledger state (`QtnStateDb` `p64k` + `EightCap`), `zstd`-compressed dual-indexed `BlockArchive` (28-day validator window or `--archive-mode` full history), and `BackwardFold` `BlockMmb` + `CtMmb` via [`QtnStorageEngine`], serving self-verifying `KeyValueProof` / `ExclusionProof` / `MMB` proof RPCs + Passkey `POST /rpc/tx`. |
-| **`qtn-signer`** | Isolated L2 threshold CA & `PQ-vetKD` signer. Holds **only** its encrypted Commonware ping-pong [`Metadata`] vault (`ChaCha20-Poly1305` + 100k-round SHA3-256 KDF + `CRC32`) and 29-byte fixed-frame `CRC32`-verified append-only Nonce WAL (`journal::contiguous::fixed::Journal<E, ConsumedNonceFrame>`). Refuses `devnet_keys.cbor`, never blind-signs gateway TBS bytes, and supports `--mpc-self-test`. |
+| **`qtn-signer`** | Isolated L2 threshold CA & `PQ-vetKD` signer. Holds **only** its encrypted Commonware ping-pong [`Metadata`] vault (`ChaCha20-Poly1305` + 100k-round SHA3-256 KDF + `CRC32`) and 128-byte fixed-frame `CRC32`-verified append-only Nonce WAL (`journal::contiguous::fixed::Journal<E, ConsumedNonceFrame>`). Refuses `devnet_keys.cbor`, never blind-signs gateway TBS bytes, and supports `--mpc-self-test`. |
 | **`qtn-gateway`** | Stateless untrusted HTTP / ACME / Chain-RPC edge proxy. Holds **zero** private keys, **zero** signing shares, **zero** nonces, and **zero** mutable ledger state; horizontally scalable with automatic failover across `--validators`. |
 
 ## Modules
 
 - **`mldsa_scheme`**: Attributable deterministic FIPS 204 `ML-DSA-65` implementation of Commonware's `simplex::Scheme` (parallelized across `Strategy`) + `activity_to_l1_equivocation` bridge feeding equivocation evidence directly into `QuantumTrustChain` slashing.
-- **`pq_transport`**: `pq_hybrid_upgrader` implementing `X25519 + FIPS 203 ML-KEM-768 + FIPS 204 ML-DSA-65` mutual authentication and `ChaCha20-Poly1305` transport across 8 isolated multiplexed channels (`CH_CONSENSUS_VOTES = 0` .. `CH_MPC_OFFLINE = 7`).
+- **`pq_transport`**: `pq_hybrid_upgrader` implementing `X25519 + FIPS 203 ML-KEM-768 + FIPS 204 ML-DSA-65` mutual authentication and `ChaCha20-Poly1305` transport across 9 reserved channel IDs (`CH_CONSENSUS_VOTES = 0` .. `CH_VETKD = 8`).
 - **`storage_engine`**: Four-pillar `QtnStorageEngine<E, S>` (`RFC-002`): `QtnStateDb` (`qmdb::current::ordered::variable::partitioned::p64k::Db` over `mmb::Family`, `GRAFT_CHUNK_BYTES = 32`, `KeyValueProof` & `ExclusionProof`), `BlockArchive` (`prunable` / `immutable` + `zstd` level 3, dual-indexed by height and `simplex_digest` behind a `committed_height` Window-A visibility wall), `BlockMmb` & `CtMmb` (`Bagging::BackwardFold`), and `HeadMeta` (`Metadata` dual-blob ping-pong) with 5-step atomic commits, periodic `db.prune(db.sync_boundary())` + `db.sync()`, and Window A/B/C crash alignment.
 - **`consensus_node`**: `QtnSimplexAutomaton`, `Relay`, `Reporter`, and backfill actors wired to `QuantumTrustChain`'s incremental `StateDelta` and speculative `MerkleizedBatch` pipeline (`V8` header commitments `(state_root, block_mmb_root, ct_mmb_root)`, zero re-merkleization on finality).
-- **`signer_vault`**: Commonware `Metadata` dual-blob encrypted L2 vault + 29-byte `fixed::Journal<E, ConsumedNonceFrame>` Nonce/vetKD tombstone WAL + cryptographic `Zeroize` erasure of retired epoch shares.
+- **`signer_vault`**: Commonware `Metadata` dual-blob encrypted L2 vault + 128-byte `fixed::Journal<E, ConsumedNonceFrame>` Nonce/vetKD tombstone WAL + cryptographic `Zeroize` erasure of retired epoch shares.
 - **`local_tbs`**: Zero-blind-signing local X.509 & CRL TBS reconstruction verifying finalized L1 Simplex `ML-DSA-65` certificates, per-SAN `dACME` quorums, and fresh RFC 8659 CAA timestamps (`<= 8h`).
 - **`mpc_offline`**: Signed `SignedMpcOfflineEnvelope` transport on `CH_MPC_OFFLINE`, `ProfileP2CommitteeRuntime` (`qtn-mpc` integration), and `LightClientFinalityCheckpoint` (`FinalityAggregateAir` compressed checkpoints).
 - **`validator_rpc` & `gateway_edge`**: HTTP RPC server for validators (including `/rpc/account/{id}/proof`, `/rpc/cert/{smt_key_hex}/proof`, `/rpc/state/proof/{state_key_hex}`, `/rpc/mmb/block/{leaf_idx}/proof`, `/rpc/mmb/ct/{leaf_idx}/proof`) and stateless failover reverse proxy for edge gateways.
@@ -62,3 +62,7 @@ Inspect full CLI options (`--page-cache-mb`, `--archive-mode`, `--threads`, etc.
 - [RFC-001: Multi-Node Architecture, ZK-VSR Resharing & Profile P2 MPC](../../docs/multi-node-architecture-rfc.md) ([中文](../../docs/multi-node-architecture-rfc.zh-CN.md))
 - [User & Developer Guide](../../docs/user-guide.md) ([中文](../../docs/user-guide.zh-CN.md))
 - License: [Apache-2.0](../../LICENSE)
+
+## [Threshold protocol 21](../../docs/threshold-protocol-21.md)
+
+Provide a signed `--genesis` to validators or select loopback `--dev` explicitly. The signer daemon serves health and vault status only. The `signer_worker` library requires fresh proofs and an external MPC transport.

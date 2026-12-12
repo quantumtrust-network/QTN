@@ -3,13 +3,17 @@
 //! MPC & Light-Client Finality Checkpoints, and Deterministic Byzantine Chaos Simulator
 //! (`RFC-001` M3 & M4).
 
+pub mod authorization;
 pub mod chaos_sim;
 pub mod consensus_node;
+pub mod finality_wire;
 pub mod gateway_edge;
+pub mod genesis;
 pub mod local_tbs;
 pub mod mldsa_scheme;
 pub mod mpc_offline;
 pub mod pq_transport;
 pub mod signer_vault;
+pub mod signer_worker;
 pub mod storage_engine;
 pub mod validator_rpc;

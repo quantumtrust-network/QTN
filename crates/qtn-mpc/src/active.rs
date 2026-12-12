@@ -1,0 +1,996 @@
+//! Slow reference backend for protocol 21. Each participant owns one evaluation,
+//! one authenticator share and one RNG. All openings require the entire frozen
+//! set. No decoding or attribution is attempted on inconsistent points.
+use qtn_core::p2p_node::{sign_threshold_vote, verify_threshold_vote};
+use qtn_core::ring::{os_seeded_rng, PK_BYTES};
+use qtn_zk::{
+    field_ext::{add_qc, mul_qc, pow_mod, sub_qc, Fq6},
+    threshold::{hash, Hash},
+    Q_MLDSA, Q_VETKD,
+};
+use rand::{RngExt, SeedableRng};
+use rand_chacha::ChaCha20Rng;
+use serde_bytes::Bytes;
+use std::collections::BTreeMap;
+use zeroize::{Zeroize, Zeroizing};
+
+#[path = "active_signing.rs"]
+pub mod signing;
+
+pub trait Scalar: Copy + Default + Eq + Zeroize + Send + 'static {
+    const DOMAIN: u8;
+    const SIZE: usize;
+    fn at(n: u32) -> Self;
+    fn add(self, b: Self) -> Self;
+    fn sub(self, b: Self) -> Self;
+    fn mul(self, b: Self) -> Self;
+    fn sample(rng: &mut ChaCha20Rng) -> Self;
+    fn write(self, out: &mut Vec<u8>);
+    fn read(bytes: &[u8]) -> Result<Self, String>;
+    fn inv_public(self) -> Self;
+    fn bit(self) -> Result<bool, String> {
+        if self == Self::at(0) {
+            Ok(false)
+        } else if self == Self::at(1) {
+            Ok(true)
+        } else {
+            Err("not a bit".into())
+        }
+    }
+}
+fn read_limbs<const N: usize>(bytes: &[u8], p: u64) -> Result<[u64; N], String> {
+    if bytes.len() != 8 * N {
+        return Err("bad scalar length".into());
+    }
+    let limbs =
+        std::array::from_fn(|i| u64::from_be_bytes(bytes[8 * i..8 * i + 8].try_into().unwrap()));
+    if limbs.iter().any(|&l| l >= p) {
+        return Err("noncanonical scalar".into());
+    }
+    Ok(limbs)
+}
+impl Scalar for Fq6 {
+    const DOMAIN: u8 = 1;
+    const SIZE: usize = 48;
+    fn at(x: u32) -> Self {
+        Self::from_base(x as u64)
+    }
+    fn add(self, b: Self) -> Self {
+        self.add(b)
+    }
+    fn sub(self, b: Self) -> Self {
+        self.sub(b)
+    }
+    fn mul(self, b: Self) -> Self {
+        self.mul(b)
+    }
+    fn sample(r: &mut ChaCha20Rng) -> Self {
+        Self(std::array::from_fn(|_| r.random_range(0..Q_MLDSA)))
+    }
+    fn write(self, out: &mut Vec<u8>) {
+        for x in self.0 {
+            out.extend(x.to_be_bytes())
+        }
+    }
+    fn read(b: &[u8]) -> Result<Self, String> {
+        Ok(Self(read_limbs(b, Q_MLDSA)?))
+    }
+    fn inv_public(self) -> Self {
+        self.pow(Q_MLDSA - 2)
+    }
+}
+
+/// F_{Q_C}[u]/(u^3-2). Products are reduced individually.
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+pub struct Qc3(pub [u64; 3]);
+impl Zeroize for Qc3 {
+    fn zeroize(&mut self) {
+        self.0.zeroize()
+    }
+}
+impl Scalar for Qc3 {
+    const DOMAIN: u8 = 2;
+    const SIZE: usize = 24;
+    fn at(x: u32) -> Self {
+        Self([x as u64, 0, 0])
+    }
+    fn add(self, b: Self) -> Self {
+        Self(std::array::from_fn(|i| add_qc(self.0[i], b.0[i])))
+    }
+    fn sub(self, b: Self) -> Self {
+        Self(std::array::from_fn(|i| sub_qc(self.0[i], b.0[i])))
+    }
+    fn mul(self, b: Self) -> Self {
+        let mut out = [0; 3];
+        for i in 0..3 {
+            for j in 0..3 {
+                let mut v = mul_qc(self.0[i], b.0[j]);
+                if i + j >= 3 {
+                    v = add_qc(v, v)
+                }
+                out[(i + j) % 3] = add_qc(out[(i + j) % 3], v);
+            }
+        }
+        Self(out)
+    }
+    fn sample(r: &mut ChaCha20Rng) -> Self {
+        Self(std::array::from_fn(|_| r.random_range(0..Q_VETKD)))
+    }
+    fn write(self, out: &mut Vec<u8>) {
+        for x in self.0 {
+            out.extend(x.to_be_bytes())
+        }
+    }
+    fn read(b: &[u8]) -> Result<Self, String> {
+        Ok(Self(read_limbs(b, Q_VETKD)?))
+    }
+    fn inv_public(self) -> Self {
+        Self([pow_mod(self.0[0], Q_VETKD - 2, Q_VETKD), 0, 0])
+    }
+}
+
+/// Polynomial basis, bit i is the coefficient of u^i. No GF(256) casts.
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+pub struct Binary(pub u128);
+impl Zeroize for Binary {
+    fn zeroize(&mut self) {
+        self.0.zeroize()
+    }
+}
+impl Scalar for Binary {
+    const DOMAIN: u8 = 3;
+    const SIZE: usize = 16;
+    fn at(x: u32) -> Self {
+        Self(x as u128)
+    }
+    fn add(self, b: Self) -> Self {
+        Self(self.0 ^ b.0)
+    }
+    fn sub(self, b: Self) -> Self {
+        self.add(b)
+    }
+    fn mul(self, b: Self) -> Self {
+        let (mut x, mut y, mut z) = (self.0, b.0, 0);
+        for _ in 0..128 {
+            z ^= x & 0u128.wrapping_sub(y & 1);
+            x = (x << 1) ^ (0x87 & 0u128.wrapping_sub(x >> 127));
+            y >>= 1;
+        }
+        Self(z)
+    }
+    fn sample(r: &mut ChaCha20Rng) -> Self {
+        Self(r.random())
+    }
+    fn write(self, out: &mut Vec<u8>) {
+        out.extend(self.0.to_be_bytes())
+    }
+    fn read(b: &[u8]) -> Result<Self, String> {
+        Ok(Self(u128::from_be_bytes(
+            b.try_into().map_err(|_| "bad binary scalar")?,
+        )))
+    }
+    fn inv_public(self) -> Self {
+        let mut x = self;
+        for _ in 1..127 {
+            x = x.mul(x).mul(self);
+        }
+        x.mul(x)
+    }
+}
+
+fn evaluate<F: Scalar>(coeff: &[F], id: u32) -> F {
+    coeff
+        .iter()
+        .rev()
+        .fold(F::default(), |v, &c| v.mul(F::at(id)).add(c))
+}
+fn weight<F: Scalar>(ids: &[u32], id: u32, x: u32) -> F {
+    let mut num = F::at(1);
+    let mut den = F::at(1);
+    for &j in ids {
+        if j != id {
+            num = num.mul(F::at(x).sub(F::at(j)));
+            den = den.mul(F::at(id).sub(F::at(j)));
+        }
+    }
+    num.mul(den.inv_public())
+}
+fn check_roster(ids: &[u32], f: usize) -> Result<(), String> {
+    if !matches!(f, 4 | 5)
+        || ids.len() < 2 * f + 1
+        || ids.len() > 3 * f + 1
+        || ids[0] == 0
+        || ids.windows(2).any(|w| w[0] >= w[1])
+        || ids.last().copied().unwrap() > 3 * f as u32 + 1
+    {
+        return Err("invalid active MPC roster".into());
+    }
+    Ok(())
+}
+pub fn consistent_open<F: Scalar>(ids: &[u32], values: &[F], f: usize) -> Result<F, String> {
+    check_roster(ids, f)?;
+    if values.len() != ids.len() {
+        return Err("missing point".into());
+    }
+    let basis = &ids[..=f];
+    let eval = |x| {
+        basis.iter().zip(values).fold(F::default(), |a, (&i, &v)| {
+            a.add(v.mul(weight(basis, i, x)))
+        })
+    };
+    let mut consistent = true;
+    for j in f + 1..ids.len() {
+        consistent &= eval(ids[j]) == values[j];
+    }
+    if !consistent {
+        return Err("inconsistent degree-d opening".into());
+    }
+    Ok(eval(0))
+}
+
+pub struct Packet {
+    pub sender: u32,
+    pub receiver: u32,
+    pub session: Hash,
+    pub previous: Hash,
+    pub round: u64,
+    pub domain: u8,
+    pub phase: u8,
+    pub payload: Zeroizing<Vec<u8>>,
+    pub signature: Vec<u8>,
+}
+impl Packet {
+    fn digest(&self) -> Result<Hash, String> {
+        hash(
+            "MpcRound",
+            &(
+                21u8,
+                7u8,
+                self.sender,
+                self.receiver,
+                Bytes::new(&self.session),
+                Bytes::new(&self.previous),
+                self.round,
+                self.domain,
+                self.phase,
+                Bytes::new(&self.payload),
+            ),
+        )
+    }
+}
+/// One private packet per ordered participant pair. A transport error consumes
+/// the session. Implementations must use confidential authenticated links.
+pub trait MpcTransport {
+    fn exchange(&mut self, out: Vec<Packet>) -> Result<Vec<Packet>, String>;
+}
+
+pub struct LocalMpcParticipant<T> {
+    id: u32,
+    ids: Vec<u32>,
+    f: usize,
+    session: Hash,
+    root: Hash,
+    round: u64,
+    failed: bool,
+    keys: BTreeMap<u32, [u8; PK_BYTES]>,
+    sk: Zeroizing<[u8; 4032]>,
+    rng: ChaCha20Rng,
+    transport: T,
+}
+impl<T: MpcTransport> LocalMpcParticipant<T> {
+    pub fn new(
+        id: u32,
+        f: usize,
+        session: Hash,
+        keys: BTreeMap<u32, [u8; PK_BYTES]>,
+        sk: Zeroizing<[u8; 4032]>,
+        transport: T,
+    ) -> Result<Self, String> {
+        let ids: Vec<_> = keys.keys().copied().collect();
+        check_roster(&ids, f)?;
+        if !ids.contains(&id) || session == [0; 32] {
+            return Err("missing participant or session".into());
+        }
+        let root = hash("MpcStart", &(Bytes::new(&session), f, &ids))?;
+        Ok(Self {
+            id,
+            ids,
+            f,
+            session,
+            root,
+            round: 0,
+            failed: false,
+            keys,
+            sk,
+            rng: os_seeded_rng(),
+            transport,
+        })
+    }
+    pub fn transcript(&self) -> Hash {
+        self.root
+    }
+    pub fn node_id(&self) -> u32 {
+        self.id
+    }
+    fn exchange(
+        &mut self,
+        domain: u8,
+        phase: u8,
+        out: Vec<Zeroizing<Vec<u8>>>,
+    ) -> Result<Vec<Zeroizing<Vec<u8>>>, String> {
+        if self.failed || out.len() != self.ids.len() {
+            return Err("aborted MPC session".into());
+        }
+        self.failed = true;
+        self.round = self.round.checked_add(1).ok_or("round overflow")?;
+        let mut send = Vec::new();
+        for (&receiver, payload) in self.ids.iter().zip(out) {
+            if payload.len() > 256 * 1024 {
+                return Err("MPC message too large".into());
+            }
+            let mut p = Packet {
+                sender: self.id,
+                receiver,
+                session: self.session,
+                previous: self.root,
+                round: self.round,
+                domain,
+                phase,
+                payload,
+                signature: vec![],
+            };
+            p.signature =
+                sign_threshold_vote(self.id, "MpcRound", &p.digest()?, &self.sk)?.into_vec();
+            send.push(p);
+        }
+        let mut incoming = self.transport.exchange(send)?;
+        incoming.sort_by_key(|p| p.sender);
+        if incoming.len() != self.ids.len() {
+            return Err("incomplete round".into());
+        }
+        for (&id, p) in self.ids.iter().zip(&incoming) {
+            if (
+                p.sender, p.receiver, p.session, p.previous, p.round, p.domain, p.phase,
+            ) != (
+                id,
+                self.id,
+                self.session,
+                self.root,
+                self.round,
+                domain,
+                phase,
+            ) || p.payload.len() > 256 * 1024
+            {
+                return Err("wrong MPC round".into());
+            }
+            verify_threshold_vote(id, "MpcRound", &p.digest()?, &p.signature, &self.keys[&id])?;
+        }
+        self.failed = false;
+        Ok(incoming.into_iter().map(|p| p.payload).collect())
+    }
+    fn all(
+        &mut self,
+        domain: u8,
+        phase: u8,
+        payload: &[u8],
+    ) -> Result<Vec<Zeroizing<Vec<u8>>>, String> {
+        self.exchange(
+            domain,
+            phase,
+            vec![Zeroizing::new(payload.to_vec()); self.ids.len()],
+        )
+    }
+    fn confirm(&mut self, domain: u8, phase: u8, digests: &[Hash]) -> Result<(), String> {
+        let values: Vec<_> = digests.iter().map(|d| Bytes::new(d)).collect();
+        let root = hash(
+            "MpcEcho",
+            &(Bytes::new(&self.root), self.round, domain, phase, values),
+        )?;
+        let echoes = self.all(domain, phase, &root)?;
+        if echoes.iter().any(|v| v.as_slice() != root) {
+            self.failed = true;
+            return Err("inconsistent broadcast".into());
+        }
+        self.root = root;
+        Ok(())
+    }
+    fn broadcast(&mut self, domain: u8, payload: &[u8]) -> Result<Vec<Zeroizing<Vec<u8>>>, String> {
+        let salt: Hash = self.rng.random();
+        let mut reveal = Zeroizing::new(salt.to_vec());
+        reveal.extend(payload);
+        let digest = hash(
+            "MpcCommit",
+            &(Bytes::new(&self.root), self.id, Bytes::new(&reveal)),
+        )?;
+        let commitments = self.all(domain, 1, &digest)?;
+        let mut frozen = Vec::new();
+        for c in commitments {
+            frozen.push(c.as_slice().try_into().map_err(|_| "invalid commitment")?);
+        }
+        let old = self.root;
+        self.confirm(domain, 2, &frozen)?;
+        let mut values = self.all(domain, 3, &reveal)?;
+        for ((&id, value), expected) in self.ids.iter().zip(&mut values).zip(&frozen) {
+            if value.len() != reveal.len()
+                || hash("MpcCommit", &(Bytes::new(&old), id, Bytes::new(value)))? != *expected
+            {
+                self.failed = true;
+                return Err("bad opening".into());
+            }
+            value.drain(..32);
+        }
+        self.confirm(domain, 4, &frozen)?;
+        Ok(values)
+    }
+    fn coin(&mut self, domain: u8) -> Result<ChaCha20Rng, String> {
+        let seed: Hash = self.rng.random();
+        let coins = self.broadcast(domain, &seed)?;
+        let inputs: Vec<_> = coins.iter().map(|v| Bytes::new(v)).collect();
+        Ok(ChaCha20Rng::from_seed(hash(
+            "MpcCoin",
+            &(Bytes::new(&self.root), inputs),
+        )?))
+    }
+    fn open<F: Scalar>(&mut self, shares: &[F]) -> Result<Vec<F>, String> {
+        let mut bytes = Zeroizing::new(Vec::new());
+        for &v in shares {
+            v.write(&mut bytes)
+        }
+        let points = self.broadcast(F::DOMAIN, &bytes)?;
+        let mut result = Vec::new();
+        self.failed = true;
+        for i in 0..shares.len() {
+            let mut line = Zeroizing::new(Vec::new());
+            for p in &points {
+                line.push(F::read(&p[i * F::SIZE..(i + 1) * F::SIZE])?);
+            }
+            result.push(consistent_open(&self.ids, &line, self.f)?);
+        }
+        self.failed = false;
+        Ok(result)
+    }
+
+    /// Symmetric bivariate VSS for simultaneous private inputs. Each recipient
+    /// receives only its row and the intersection checks addressed to it.
+    fn vss<F: Scalar>(&mut self, input: &[F]) -> Result<Zeroizing<Vec<Vec<F>>>, String> {
+        let n = self.ids.len();
+        let d = self.f + 1;
+        let mut out = vec![Zeroizing::new(Vec::new()); n];
+        for &secret in input {
+            let mut mat = Zeroizing::new(vec![F::default(); d * d]);
+            for i in 0..d {
+                for j in i..d {
+                    let x = if i + j == 0 {
+                        secret
+                    } else {
+                        F::sample(&mut self.rng)
+                    };
+                    mat[i * d + j] = x;
+                    mat[j * d + i] = x;
+                }
+            }
+            for (&id, dst) in self.ids.iter().zip(&mut out) {
+                for row in mat.chunks_exact(d) {
+                    evaluate(row, id).write(dst);
+                }
+            }
+        }
+        let rows = self.exchange(F::DOMAIN, 5, out)?;
+        let mut checks = vec![Zeroizing::new(Vec::new()); n];
+        let mut shares = Zeroizing::new(vec![Vec::new(); n]);
+        let mut expected = vec![Zeroizing::new(Vec::new()); n];
+        self.failed = true;
+        for (dealer, row) in rows.iter().enumerate() {
+            if row.len() != d * input.len() * F::SIZE {
+                return Err("invalid VSS row".into());
+            }
+            for chunk in row.chunks_exact(d * F::SIZE) {
+                let mut coeff = Zeroizing::new(Vec::new());
+                for c in chunk.chunks_exact(F::SIZE) {
+                    coeff.push(F::read(c)?);
+                }
+                shares[dealer].push(coeff[0]);
+                for (idx, &id) in self.ids.iter().enumerate() {
+                    evaluate(&coeff, id).write(&mut checks[idx]);
+                }
+            }
+        }
+        for (dst, src) in expected.iter_mut().zip(&checks) {
+            dst.extend_from_slice(src);
+        }
+        self.failed = false;
+        let incoming = self.exchange(F::DOMAIN, 6, checks)?;
+        if incoming != expected {
+            self.failed = true;
+            return Err("VSS intersection mismatch".into());
+        }
+        let mut nonce = Zeroizing::new(vec![0u8; 32]);
+        self.rng.fill(&mut nonce[..]);
+        let digests: Vec<_> = rows.iter().map(|r| Bytes::new(r)).collect();
+        let receipt = hash("VssRows", &(Bytes::new(&nonce), digests))?;
+        self.broadcast(F::DOMAIN, &receipt)?;
+        Ok(shares)
+    }
+
+    pub fn random_shares<F: Scalar>(&mut self, len: usize) -> Result<Zeroizing<Vec<F>>, String> {
+        if len == 0 || len > 512 {
+            return Err("invalid VSS width".into());
+        }
+        let input = Zeroizing::new(
+            (0..len)
+                .map(|_| F::sample(&mut self.rng))
+                .collect::<Vec<_>>(),
+        );
+        let mut sum = Zeroizing::new(vec![F::default(); len]);
+        for (chunk, dst) in input.chunks(256).zip(sum.chunks_mut(256)) {
+            let rows = self.vss(chunk)?;
+            for row in rows.iter() {
+                for (v, &x) in dst.iter_mut().zip(row) {
+                    *v = v.add(x);
+                }
+            }
+        }
+        Ok(sum)
+    }
+    /// Deal two independent triples for every output and discard the second.
+    /// No degree-2d value is opened.
+    pub fn triples<F: Scalar>(&mut self, count: usize) -> Result<Vec<Triple<F>>, String> {
+        if count == 0 || count > 128 {
+            return Err("invalid triple batch".into());
+        }
+        let random = self.random_shares::<F>(4 * count)?;
+        let candidates: Vec<_> = random.chunks_exact(2).map(|p| p[0].mul(p[1])).collect();
+        let rows = self.vss(&Zeroizing::new(candidates))?;
+        let mut products = Zeroizing::new(vec![F::default(); count * 2]);
+        for (&id, row) in self.ids.iter().zip(rows.iter()) {
+            let w = weight::<F>(&self.ids, id, 0);
+            for (x, &y) in products.iter_mut().zip(row) {
+                *x = x.add(w.mul(y));
+            }
+        }
+        let mut coin = self.coin(F::DOMAIN)?;
+        let mut diffs = Zeroizing::new(Vec::new());
+        let mut challenges = Vec::new();
+        for chunk in random.chunks_exact(4) {
+            let mut r = F::sample(&mut coin);
+            while r == F::default() {
+                r = F::sample(&mut coin);
+            }
+            challenges.push(r);
+            diffs.extend([r.mul(chunk[0]).sub(chunk[2]), chunk[1].sub(chunk[3])]);
+        }
+        let opened = self.open(&diffs)?;
+        let mut residuals = Zeroizing::new(Vec::new());
+        for i in 0..count {
+            residuals.push(residual(
+                challenges[i],
+                products[2 * i],
+                products[2 * i + 1],
+                random[4 * i + 2],
+                random[4 * i + 3],
+                opened[2 * i],
+                opened[2 * i + 1],
+            ));
+        }
+        if self.open(&residuals)?.iter().any(|&x| x != F::default()) {
+            self.failed = true;
+            return Err("invalid multiplication triple".into());
+        }
+        Ok((0..count)
+            .map(|i| Triple {
+                a: random[4 * i],
+                b: random[4 * i + 1],
+                c: products[2 * i],
+                session: self.session,
+            })
+            .collect())
+    }
+    pub fn authenticate<F: Scalar>(
+        &mut self,
+        alpha: F,
+        x: F,
+        t: Triple<F>,
+    ) -> Result<Auth<F>, String> {
+        if t.session != self.session {
+            return Err("wrong triple session".into());
+        }
+        let diff = self.open(&[alpha.sub(t.a), x.sub(t.b)])?;
+        Ok(Auth {
+            x,
+            mac: t
+                .c
+                .add(diff[0].mul(t.b))
+                .add(diff[1].mul(t.a))
+                .add(diff[0].mul(diff[1])),
+        })
+    }
+    pub fn bind_input<F: Scalar>(
+        &mut self,
+        alpha: F,
+        x: F,
+        mask: Auth<F>,
+    ) -> Result<Auth<F>, String> {
+        let delta = self.open(&[x.sub(mask.x)])?[0];
+        Ok(Auth {
+            x: mask.x.add(delta),
+            mac: mask.mac.add(delta.mul(alpha)),
+        })
+    }
+    pub fn checked_open<F: Scalar>(
+        &mut self,
+        alpha: F,
+        values: &[Auth<F>],
+    ) -> Result<Vec<F>, String> {
+        if values.is_empty() {
+            return Err("empty opening".into());
+        }
+        let points = Zeroizing::new(values.iter().map(|v| v.x).collect::<Vec<_>>());
+        let public = self.open(&points)?;
+        let mut coins = self.coin(F::DOMAIN)?;
+        let mut check = F::default();
+        for (v, &x) in values.iter().zip(&public) {
+            let w = F::sample(&mut coins);
+            check = check.add(w.mul(v.mac.sub(alpha.mul(x))));
+        }
+        if self.open(&[check])?[0] != F::default() {
+            self.failed = true;
+            return Err("MAC check failed".into());
+        }
+        Ok(public)
+    }
+    pub fn multiply<F: Scalar>(
+        &mut self,
+        alpha: F,
+        x: &Auth<F>,
+        y: &Auth<F>,
+        triple: AuthenticatedTriple<F>,
+    ) -> Result<Auth<F>, String> {
+        let [a, b, c] = triple.0;
+        let diff = self.checked_open(alpha, &[x.sub(&a), y.sub(&b)])?;
+        Ok(c.add(&b.scale(diff[0]))
+            .add(&a.scale(diff[1]))
+            .add(&Auth::public(alpha, diff[0].mul(diff[1]))))
+    }
+    pub fn authenticate_triple<F: Scalar>(
+        &mut self,
+        alpha: F,
+        t: Triple<F>,
+        bootstrap: [Triple<F>; 3],
+    ) -> Result<AuthenticatedTriple<F>, String> {
+        if t.session != self.session {
+            return Err("wrong triple session".into());
+        }
+        let [u, v, w] = bootstrap;
+        Ok(AuthenticatedTriple([
+            self.authenticate(alpha, t.a, u)?,
+            self.authenticate(alpha, t.b, v)?,
+            self.authenticate(alpha, t.c, w)?,
+        ]))
+    }
+}
+fn residual<F: Scalar>(r: F, c: F, w: F, u: F, v: F, d: F, e: F) -> F {
+    r.mul(c).sub(w).sub(d.mul(v)).sub(e.mul(u)).sub(d.mul(e))
+}
+/// Non-cloneable checked material. Allocation must be durably recorded by the signer.
+pub struct Triple<F: Scalar> {
+    a: F,
+    b: F,
+    c: F,
+    session: Hash,
+}
+impl<F: Scalar> Drop for Triple<F> {
+    fn drop(&mut self) {
+        self.a.zeroize();
+        self.b.zeroize();
+        self.c.zeroize();
+    }
+}
+pub struct AuthenticatedTriple<F: Scalar>([Auth<F>; 3]);
+pub struct Auth<F: Scalar> {
+    x: F,
+    mac: F,
+}
+impl<F: Scalar> Drop for Auth<F> {
+    fn drop(&mut self) {
+        self.x.zeroize();
+        self.mac.zeroize();
+    }
+}
+impl<F: Scalar> Auth<F> {
+    pub fn public(alpha: F, x: F) -> Self {
+        Self {
+            x,
+            mac: alpha.mul(x),
+        }
+    }
+    pub fn add(&self, b: &Self) -> Self {
+        Self {
+            x: self.x.add(b.x),
+            mac: self.mac.add(b.mac),
+        }
+    }
+    pub fn sub(&self, b: &Self) -> Self {
+        Self {
+            x: self.x.sub(b.x),
+            mac: self.mac.sub(b.mac),
+        }
+    }
+    pub fn scale(&self, b: F) -> Self {
+        Self {
+            x: self.x.mul(b),
+            mac: self.mac.mul(b),
+        }
+    }
+}
+
+/// One party's paired bit. Its value is never opened by the preprocessing API.
+pub struct DaBit<F: Scalar> {
+    arithmetic: Auth<F>,
+    binary: Auth<Binary>,
+}
+impl<F: Scalar> DaBit<F> {
+    pub fn into_parts(self) -> (Auth<F>, Auth<Binary>) {
+        (self.arithmetic, self.binary)
+    }
+}
+impl<T: MpcTransport> LocalMpcParticipant<T> {
+    fn raw_products<F: Scalar>(&mut self, pairs: &[(F, F)]) -> Result<Zeroizing<Vec<F>>, String> {
+        let mut products = Zeroizing::new(Vec::new());
+        for batch in pairs.chunks(128) {
+            let triples = self.triples::<F>(batch.len())?;
+            let mut diffs = Zeroizing::new(Vec::new());
+            for (&(x, y), t) in batch.iter().zip(&triples) {
+                diffs.extend([x.sub(t.a), y.sub(t.b)]);
+            }
+            let opened = self.open(&diffs)?;
+            for (t, d) in triples.into_iter().zip(opened.chunks_exact(2)) {
+                products.push(
+                    t.c.add(t.b.mul(d[0]))
+                        .add(t.a.mul(d[1]))
+                        .add(d[0].mul(d[1])),
+                );
+            }
+        }
+        Ok(products)
+    }
+    fn bitness<F: Scalar>(&mut self, values: &[F]) -> Result<(), String> {
+        let checks: Vec<_> = values.iter().map(|&x| (x, x.sub(F::at(1)))).collect();
+        let products = self.raw_products(&Zeroizing::new(checks))?;
+        if self.open(&products)?.iter().any(|&v| v != F::default()) {
+            self.failed = true;
+            return Err("input was not a bit".into());
+        }
+        Ok(())
+    }
+    fn xor<F: Scalar>(&mut self, pairs: &[(F, F)]) -> Result<Zeroizing<Vec<F>>, String> {
+        let prod = self.raw_products(pairs)?;
+        Ok(Zeroizing::new(
+            pairs
+                .iter()
+                .zip(prod.iter())
+                .map(|(&(x, y), &z)| x.add(y).sub(z.add(z)))
+                .collect(),
+        ))
+    }
+
+    /// Baseline cross-field sacrifice, with independent sacrifice bits for all
+    /// 128 rows and for every dealer. No small-bucket heuristic.
+    pub fn dabits<F: Scalar>(
+        &mut self,
+        len: usize,
+        alpha: F,
+        beta: Binary,
+    ) -> Result<Vec<DaBit<F>>, String> {
+        if len == 0 || len > 128 || F::DOMAIN == Binary::DOMAIN {
+            return Err("invalid daBit profile".into());
+        }
+        let bits = Zeroizing::new(
+            (0..len + 128)
+                .map(|_| self.rng.random_range(0u32..=1))
+                .collect::<Vec<_>>(),
+        );
+        let a = self.vss(&Zeroizing::new(
+            bits.iter().map(|&x| F::at(x)).collect::<Vec<_>>(),
+        ))?;
+        let b = self.vss(&Zeroizing::new(
+            bits.iter().map(|&x| Binary::at(x)).collect::<Vec<_>>(),
+        ))?;
+        let mut coin = self.coin(F::DOMAIN)?;
+        let mut left = Zeroizing::new(vec![F::default(); len]);
+        let mut right = Zeroizing::new(vec![Binary::default(); len]);
+        for (x, y) in a.iter().zip(b.iter()) {
+            self.bitness(x)?;
+            self.bitness(y)?;
+            let mut parity = Zeroizing::new(x[len..].to_vec());
+            let mut xor = Zeroizing::new(y[len..].to_vec());
+            for k in 0..len {
+                let mut row = Zeroizing::new(Vec::new());
+                for i in 0..128 {
+                    let take = coin.random::<bool>();
+                    row.push((parity[i], if take { x[k] } else { F::default() }));
+                    if take {
+                        xor[i] = xor[i].add(y[k]);
+                    }
+                }
+                parity = self.xor(&row)?;
+            }
+            let px = self.open(&parity)?;
+            let py = self.open(&xor)?;
+            if !paired_openings_match(&px, &py) {
+                self.failed = true;
+                return Err("cross-domain bit mismatch".into());
+            }
+            let pairs = Zeroizing::new(
+                left.iter()
+                    .copied()
+                    .zip(x.iter().copied())
+                    .collect::<Vec<_>>(),
+            );
+            left = self.xor(&pairs)?;
+            for i in 0..len {
+                right[i] = right[i].add(y[i]);
+            }
+        }
+        let ax = self.raw_products(&Zeroizing::new(
+            left.iter().map(|&v| (alpha, v)).collect::<Vec<_>>(),
+        ))?;
+        let by = self.raw_products(&Zeroizing::new(
+            right.iter().map(|&v| (beta, v)).collect::<Vec<_>>(),
+        ))?;
+        Ok((0..len)
+            .map(|i| DaBit {
+                arithmetic: Auth {
+                    x: left[i],
+                    mac: ax[i],
+                },
+                binary: Auth {
+                    x: right[i],
+                    mac: by[i],
+                },
+            })
+            .collect())
+    }
+}
+fn paired_openings_match<F: Scalar>(x: &[F], y: &[Binary]) -> bool {
+    x.len() == 128
+        && y.len() == 128
+        && x.iter()
+            .zip(y)
+            .all(|(&a, &b)| matches!((a.bit(),b.bit()),(Ok(u),Ok(v)) if u==v))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fips204::{
+        ml_dsa_65,
+        traits::{KeyGen, SerDes},
+    };
+    use std::sync::mpsc::{channel, Receiver, Sender};
+
+    fn consistency<F: Scalar>() {
+        for f in [4, 5] {
+            for m in 2 * f..=3 * f + 1 {
+                let ids: Vec<_> = (1..=m as u32).collect();
+                let coeff: Vec<_> = (1..=f as u32 + 1).map(F::at).collect();
+                let mut values: Vec<_> = ids.iter().map(|&x| evaluate(&coeff, x)).collect();
+                if m == 2 * f {
+                    assert!(consistent_open(&ids, &values, f).is_err());
+                    continue;
+                }
+                assert!(consistent_open(&ids, &values, f).unwrap() == F::at(1));
+                for j in 0..f {
+                    values[j] = values[j].add(F::at(1));
+                    assert!(consistent_open(&ids, &values, f).is_err());
+                }
+            }
+        }
+        let mut rng = ChaCha20Rng::seed_from_u64(33);
+        let [a, b, u, v, r] = std::array::from_fn(|_| F::sample(&mut rng));
+        let c = a.mul(b);
+        let w = u.mul(v);
+        let d = r.mul(a).sub(u);
+        let e = b.sub(v);
+        assert!(residual(r, c, w, u, v, d, e) == F::default());
+        assert!(residual(r, c.add(F::at(1)), w, u, v, d, e) != F::default());
+    }
+    #[test]
+    fn no_nearest_codeword_or_authenticated_bad_product() {
+        consistency::<Fq6>();
+        consistency::<Qc3>();
+        consistency::<Binary>();
+        // At 9 points the genuine zero polynomial has 3 errors. Another degree
+        // four polynomial differs from the observed word in just two positions.
+        let ids: Vec<_> = (1..=9).collect();
+        let data: Vec<_> = ids
+            .iter()
+            .map(|&i| {
+                if i > 6 {
+                    (1..=4).fold(Fq6::ONE, |a, j| a.mul(Fq6::at(i - j)))
+                } else {
+                    Fq6::ZERO
+                }
+            })
+            .collect();
+        assert!(consistent_open(&ids, &data, 4).is_err());
+        let a = [Fq6::ONE; 128];
+        let mut b = [Binary(1); 128];
+        assert!(paired_openings_match(&a, &b));
+        b[127] = Binary(0);
+        assert!(!paired_openings_match(&a, &b));
+        b[127] = Binary(2);
+        assert!(!paired_openings_match(&a, &b));
+    }
+
+    struct Link {
+        channels: Vec<Sender<Packet>>,
+        rx: Receiver<Packet>,
+        barrier: std::sync::Arc<std::sync::Barrier>,
+    }
+    impl MpcTransport for Link {
+        fn exchange(&mut self, out: Vec<Packet>) -> Result<Vec<Packet>, String> {
+            self.barrier.wait();
+            for p in out {
+                self.channels[p.receiver as usize - 1]
+                    .send(p)
+                    .map_err(|_| "disconnected")?;
+            }
+            (0..self.channels.len())
+                .map(|_| {
+                    self.rx
+                        .recv_timeout(std::time::Duration::from_secs(15))
+                        .map_err(|e| e.to_string())
+                })
+                .collect()
+        }
+    }
+    #[test]
+    fn isolated_actors_vss_sacrifice_and_mac_abort() {
+        let (channels, receivers): (Vec<_>, Vec<_>) = (1..=9).map(|_| channel()).unzip();
+        let mut pks = BTreeMap::new();
+        let mut sks = Vec::new();
+        for i in 1..=9 {
+            let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&[i as u8; 32]);
+            pks.insert(i, pk.into_bytes());
+            sks.push(Zeroizing::new(sk.into_bytes()));
+        }
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(9));
+        let mut threads = Vec::new();
+        for (idx, (rx, sk)) in receivers.into_iter().zip(sks).enumerate() {
+            let mut p = LocalMpcParticipant::new(
+                idx as u32 + 1,
+                4,
+                [12; 32],
+                pks.clone(),
+                sk,
+                Link {
+                    channels: channels.clone(),
+                    rx,
+                    barrier: barrier.clone(),
+                },
+            )
+            .unwrap();
+            threads.push(std::thread::spawn(move || {
+                let alpha = p.random_shares::<Fq6>(1).unwrap()[0];
+                let mut ts = p.triples::<Fq6>(4).unwrap();
+                let t = ts.pop().unwrap();
+                let triple = p
+                    .authenticate_triple(alpha, t, ts.try_into().ok().unwrap())
+                    .unwrap();
+                let x = Auth::public(alpha, Fq6::at(7));
+                let y = Auth::public(alpha, Fq6::at(9));
+                let mut z = p.multiply(alpha, &x, &y, triple).unwrap();
+                assert_eq!(
+                    p.checked_open(alpha, std::slice::from_ref(&z)).unwrap(),
+                    vec![Fq6::at(63)]
+                );
+                z.mac = z.mac.add(Fq6::ONE);
+                assert!(p.checked_open(alpha, &[z]).is_err());
+                assert!(p.random_shares::<Fq6>(1).is_err());
+                p.transcript()
+            }));
+        }
+        let roots: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+        assert!(roots.windows(2).all(|r| r[0] == r[1]));
+    }
+}

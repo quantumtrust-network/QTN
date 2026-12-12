@@ -384,6 +384,7 @@ pub fn build_chaos_fixtures(seed: u64) -> Box<ChaosFixtures> {
     genesis_chain.committee_epochs.insert(
         ThresholdKeySlot::Ica,
         CommitteeEpochState {
+            transport_keys: BTreeMap::new(),
             key_slot: ThresholdKeySlot::Ica,
             epoch: 1,
             threshold: THRESHOLD_L2,
@@ -1214,8 +1215,7 @@ mod tests {
     }
 
     #[test]
-    fn chaos_13_l2_signers_malicious_reshare_dealing_and_compensated_sign_dispute_timeout_slashing()
-    {
+    fn chaos_13_l2_signers_malicious_reshare_dealing_and_compensated_sign_dispute_timeout_abort() {
         const N_L2: usize = 13;
         const T_L2: usize = 9;
         const BOND: u64 = 1_000 * MICRO_QTN;
@@ -1340,6 +1340,7 @@ mod tests {
         chain.committee_epochs.insert(
             ThresholdKeySlot::Ica,
             CommitteeEpochState {
+                transport_keys: BTreeMap::new(),
                 key_slot: ThresholdKeySlot::Ica,
                 epoch: 1,
                 threshold: T_L2,
@@ -1389,6 +1390,7 @@ mod tests {
             &nodes[0].cid,
             nodes[0].nonce,
             SystemPrimitivePayload::ProposeCommitteeRotation {
+                consent: None,
                 key_slot: ThresholdKeySlot::Ica,
                 target_members: target_members_12.clone(),
                 new_threshold: T_L2,
@@ -1553,6 +1555,7 @@ mod tests {
             &nodes[0].cid,
             nodes[0].nonce,
             SystemPrimitivePayload::ProposeCommitteeRotation {
+                consent: None,
                 key_slot: ThresholdKeySlot::Ica,
                 target_members: target_members_12.clone(),
                 new_threshold: T_L2,
@@ -1844,7 +1847,7 @@ mod tests {
         // PHASE C: Full 9-of-12 Epoch-2 Compensated Signing Sabotage by #9 ->
         //          OpenSigningDispute -> ALL 8 Honest Signers (#1..=#8) prove
         //          Plonky3 SignDisputeAir -> Timeout FinalizeSigningDispute
-        //          slashes ONLY #9 by 50%!
+        //          closes the dispute without a penalty.
         // ---------------------------------------------------------------------
         let disp_bundle = 2002u64;
         let tbs2 = b"qtn-chaos-epoch2-9of12-dispute";
@@ -2047,11 +2050,11 @@ mod tests {
         nodes[0].nonce += 1;
         exec_block(&mut chain, cur_height, vec![fin_tx]);
 
-        // Assert exact slashing: #9 (compensated saboteur) = 50% (SLASH_BPS_SIGNING_FRAUD),
+        // No slashing for #9 on timeout alone,
         // #13 (malicious reshare dealer) = 25% (SLASH_BPS_COMPLAINT_FAULT);
         // ALL 11 honest L2 signers keep 100% of their bond!
-        assert_eq!(chain.accounts[&nodes[8].acct].locked_bond_uqtn, BOND / 2);
-        assert!(!chain.l2_signers[&nodes[8].acct].active);
+        assert_eq!(chain.accounts[&nodes[8].acct].locked_bond_uqtn, BOND);
+        assert!(chain.l2_signers[&nodes[8].acct].active);
         assert_eq!(
             chain.accounts[&nodes[12].acct].locked_bond_uqtn,
             expected_after_complaint

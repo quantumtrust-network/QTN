@@ -43,6 +43,7 @@ pub const NS_SLASH: &str = "SLASH";
 pub const NS_REWARD: &str = "REWARD";
 pub const NS_SYSCALL: &str = "SYSCALL";
 pub const NS_RECEIPT: &str = "RECEIPT";
+pub const NS_THRESHOLD_HISTORY: &str = "THIST";
 pub const NS_SYSOP: &str = "SYSOP";
 
 // Value-prefix discriminants so `QtnStateDb::stream_range(..)` can losslessly reconstruct
@@ -60,6 +61,7 @@ const TAG_SLASH: u8 = 0x0A;
 const TAG_REWARD: u8 = 0x0B;
 const TAG_SYSCALL: u8 = 0x0C;
 const TAG_RECEIPT: u8 = 0x0D;
+const TAG_THRESHOLD_HISTORY: u8 = 0x0F;
 const TAG_SYSOP: u8 = 0x0E;
 
 /// Computes the canonical 32-byte `QtnStateDb` key `Sha256("QTN-STATE-V8|<ns>|" || canonical_id)`.
@@ -116,6 +118,10 @@ pub fn signer_state_key(id: &AccountId) -> Hash256 {
 }
 
 #[inline]
+pub fn history_state_key(id: &Hash256) -> Hash256 {
+    state_db_key(NS_THRESHOLD_HISTORY, id)
+}
+
 pub fn comm_state_key(slot: ThresholdKeySlot) -> Hash256 {
     state_db_key(NS_COMM, &[slot.tag_byte()])
 }
@@ -248,6 +254,7 @@ pub struct GlobalEconomicsState {
     pub validator_reward_carry_uqtn: u64,
     pub signer_reward_carry_uqtn: u64,
     pub next_call_id: u64,
+    pub threshold_accounting: crate::threshold::Accounting,
     pub next_bundle_id: u64,
     pub clock_genesis_unix_ms: u64,
 }
@@ -280,6 +287,8 @@ struct GlobalEconomicsStateWire {
     validator_reward_carry_uqtn: u64,
     #[cbor(key = 13)]
     next_call_id: u64,
+    #[cbor(key = 17)]
+    threshold_accounting: crate::threshold::Accounting,
     #[cbor(key = 14)]
     next_bundle_id: u64,
     #[cbor(key = 15)]
@@ -304,6 +313,7 @@ impl GlobalEconomicsState {
             emission_ema_cbor: ByteBuf::from(to_canonical_compact_vec(&self.emission_ema)?),
             validator_reward_carry_uqtn: self.validator_reward_carry_uqtn,
             next_call_id: self.next_call_id,
+            threshold_accounting: self.threshold_accounting.clone(),
             next_bundle_id: self.next_bundle_id,
             clock_genesis_unix_ms: self.clock_genesis_unix_ms,
             signer_reward_carry_uqtn: self.signer_reward_carry_uqtn,
@@ -329,6 +339,7 @@ impl GlobalEconomicsState {
             validator_reward_carry_uqtn: wire.validator_reward_carry_uqtn,
             signer_reward_carry_uqtn: wire.signer_reward_carry_uqtn,
             next_call_id: wire.next_call_id,
+            threshold_accounting: wire.threshold_accounting,
             next_bundle_id: wire.next_bundle_id,
             clock_genesis_unix_ms: wire.clock_genesis_unix_ms,
         })
@@ -549,6 +560,7 @@ pub enum DecodedStateEntry {
     },
     L2Signer(L2SignerRegistration),
     CommitteeEpoch(CommitteeEpochState),
+    ThresholdHistory(crate::threshold_history::Record),
     FraudSlash {
         slot: ThresholdKeySlot,
         bundle_id: u64,
@@ -674,6 +686,15 @@ pub fn decode_state_db_entry(
             }
             Ok(DecodedStateEntry::L2Signer(reg))
         }
+        TAG_THRESHOLD_HISTORY => {
+            let record: crate::threshold_history::Record =
+                qtn_zk::threshold::decode(body, 1024 * 1024)?;
+            if &history_state_key(&record.id) != expected_key {
+                return Err("wrong threshold history key".into());
+            }
+            record.validate()?;
+            Ok(DecodedStateEntry::ThresholdHistory(record))
+        }
         TAG_COMM => {
             let state: CommitteeEpochState =
                 cbor2::from_slice(body).map_err(|e| format!("decode COMM record: {e}"))?;
@@ -778,6 +799,7 @@ pub struct StateDelta {
     pub dacme_attestations: BTreeMap<Hash256, Option<u64>>,
     pub l2_signers: BTreeMap<AccountId, Option<L2SignerRegistration>>,
     pub committee_epochs: BTreeMap<ThresholdKeySlot, CommitteeEpochState>,
+    pub threshold_history: BTreeMap<ByteArray<32>, Option<crate::threshold_history::Record>>,
     pub new_fraud_slashes: BTreeSet<(ThresholdKeySlot, u64, u32, AccountId)>,
     pub staking_rewards: BTreeMap<AccountId, Option<StakingRewardBalance>>,
     pub pending_syscalls: BTreeMap<u64, Option<QueuedThresholdSyscall>>,
@@ -839,6 +861,16 @@ impl StateDelta {
         }
         for (slot, state) in &self.committee_epochs {
             writes.insert(comm_state_key(*slot), Some(encode_comm_value(state)?));
+        }
+        for (id, record) in &self.threshold_history {
+            let enc = if let Some(r) = record {
+                let mut bytes = vec![TAG_THRESHOLD_HISTORY];
+                bytes.extend(cbor2::to_canonical_vec(r).map_err(|e| e.to_string())?);
+                Some(bytes)
+            } else {
+                None
+            };
+            writes.insert(history_state_key(id), enc);
         }
         for &(slot, bundle_id, slot_idx, culprit) in &self.new_fraud_slashes {
             writes.insert(

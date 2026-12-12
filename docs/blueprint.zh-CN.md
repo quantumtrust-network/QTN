@@ -184,7 +184,7 @@ $$\text{外部真实付费流入（法币 / USDC} \rightarrow \text{QTN 买入�
 
 依赖上文门限相关结论之前，请先阅读：
 
-- **单机与多机发牌边界。** 单机 `qtn-core --serve` 保留进程内发牌方以便本地快速开发；多主机协议栈（`crates/qtn-mpc` + `crates/qtn-node`，RFC-001 M1–M4）通过 Profile P2 无发牌方 DKG、Shamir + `edaBit` 离线 `mod 2γ₁` 与盲化 `HighBits(Ay)`、私有 MPC 拒绝判定（`opened_z_slots == 1`）以及隔离 `qtn-signer` 本地独立重建 TBS（零盲签），已消除可信发牌方假设。
+- **门限执行。** `qtn-core --serve --dev-single-host-direct-sign` 运行开发模拟器。Simplex 处理有类型的订单、尝试和回执。[协议 21 说明](threshold-protocol-21.zh-CN.md) 列明独立 MPC 参考模块与守护进程各自支持的功能。
 - **可复现安全估算与外部审计。** 全部 Core-SVP MLWE 估算、`PQ-vetKD` 噪声淹没余量与 Plonky3 STARK 安全性均已通过 `python3 -B scripts/verify_lattice_security.py` 可复现核验（支持 `--emit-sage` 导出上游 `malb/lattice-estimator` 脚本）。外部独立第三方密码学审计与 FIPS 140-3 Level 3 HSM / CCADB 合规仍是主网上线前置门槛。
 
 ---
@@ -198,7 +198,7 @@ $$\text{外部真实付费流入（法币 / USDC} \rightarrow \text{QTN 买入�
 ### 4.1 区块、轻客户端与确定性重放（`V8` / `RFC-002`）
 
 - **状态根**（`QTN-BLOCK-STATE-ROOT-V8|`）：链 ID、高度、出块时间、父哈希、路径压缩 Patricia SMT-CT 根、统一状态根 `state_root`（覆盖 10 个 `QTN-STATE-V8|<NS>|` 命名空间的 `QtnStateDb::root()`）、`block_mmb_root`、`ct_mmb_root`、辅助根、交易 / 待执行系统调用 / 回执根、总供应量、累计销毁、Gas 总量、铸造与保留汇率、退还 Gas、排放槽位数、系统操作根、出块熵与单块账务根（`QTN-BLOCK-ACCOUNTING-V7|`）。轻客户端还会检查高度严格递增、时间戳单调、`emission_slots = clamp(高度差, 1, 1_800)`（1 小时上限）、退还量等于 `SyscallFailed` 回执之和，以及交易 / 系统操作根与区块体一致。
-- **统一 `V8` 状态树与 `QtnStateDb`（[RFC-002](storage-architecture-rfc.zh-CN.md)）**：退役旧版 `merkle.rs` `accounts_root`，收敛为 14 个域分离命名空间（`GLOBAL`、`ACCT`、`DELEG`、`RVOTE`、`CERT`、`IDENT`、`DACME`、`SIGNER`、`COMM`、`SLASH`、`REWARD`、`SYSCALL`、`RECEIPT`、`SYSOP`，键格式 `Sha256("QTN-STATE-V8|<NS>|" || canonical_id)`，运行于 `partitioned::p64k`），单根同时支持当前值包含证明（`KeyValueProof` / `Inclusion`）与不存在性证明（`ExclusionProof`）。
+- **统一 `V8` 状态树与 `QtnStateDb`（[RFC-002](storage-architecture-rfc.zh-CN.md)）**：退役旧版 `merkle.rs` `accounts_root`，收敛为 15 个域分离命名空间（`GLOBAL`、`ACCT`、`DELEG`、`RVOTE`、`CERT`、`IDENT`、`DACME`、`SIGNER`、`COMM`、`SLASH`、`REWARD`、`SYSCALL`、`RECEIPT`、`SYSOP`，键格式 `Sha256("QTN-STATE-V8|<NS>|" || canonical_id)`，运行于 `partitioned::p64k`），单根同时支持当前值包含证明（`KeyValueProof` / `Inclusion`）与不存在性证明（`ExclusionProof`）。
 - **轻客户端**：`GET /chain/account/{id}/proof`（及多机验证节点 `GET /rpc/account/{id}/proof`、`GET /rpc/cert/{smt_key_hex}/proof`）返回账户/证书状态、`V8` 包含或不存在证明、最新 `V8` 区块头字段及其终局签名；`qtn-cli verify account-proof --consensus-pk-digest <hex>` 依次校验叶子 → `state_root` → `QTN-BLOCK-STATE-ROOT-V8|` → 签名。
 - **不再有块外状态变更**：非用户签名的网关动作——devnet 水龙头、ACME 开户与欢迎销毁、EAB 赞助账户初始化、SMT-CT 记录、证书归属、身份绑定、吊销、ACME `keyChange` 与验证者罚没——都是带类型的 `SystemOp`，先记入日志再写入下一个区块（`system_ops_root`）；网关手续费与其操作在同一区块中原子结算。
 - **重放**：区块携带完整交易、系统操作、网关手续费与出块熵；`QuantumTrustChain::replay_block` 以记录的高度、时间戳、熵与系统调用回执从父状态重新执行区块，并要求结果与记录完全一致。限制：重放方需要相同的创世配置（CA 身份、证明者公钥）；完整区块体只保留最近 128 个（摘要保留 65,536 个），尚无区块体导出/归档格式；系统操作由运营方授权，而非用户签名。
