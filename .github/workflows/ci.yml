@@ -15,31 +15,46 @@ env:
 
 jobs:
   test:
-    name: test (${{ matrix.os }}, ${{ matrix.toolchain }})
-    runs-on: ${{ matrix.os }}
+    name: test (${{ matrix.platform.os }}, ${{ matrix.platform.toolchain }}, ${{ matrix.suite.name }})
+    runs-on: ${{ matrix.platform.os }}
     strategy:
       fail-fast: false
       matrix:
-        include:
+        platform:
           - os: ubuntu-latest
             toolchain: stable
           - os: ubuntu-latest
             toolchain: "1.95.0"
           - os: macos-latest
             toolchain: stable
+        # Cargo runs test binaries sequentially. Split the expensive suites
+        # across runners and keep new workspace members in the core group.
+        suite:
+          - name: core-cli
+            packages: --workspace --exclude qtn-node --exclude qtn-mpc --exclude qtn-zk
+          - name: mpc-zk
+            packages: -p qtn-mpc -p qtn-zk
+          - name: node
+            packages: -p qtn-node
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: ${{ matrix.toolchain }}
+          toolchain: ${{ matrix.platform.toolchain }}
       - uses: Swatinem/rust-cache@v2
-      - name: Run release workspace test suite
-        run: cargo test --release --workspace --all-targets
+        with:
+          key: ${{ matrix.suite.name }}
+      - name: Run release tests for ${{ matrix.suite.name }}
+        run: cargo test --release --all-targets ${{ matrix.suite.packages }}
+      # The node suite already builds the dependencies of all workspace crates.
       - name: Run workspace doc tests
+        if: matrix.suite.name == 'node'
         run: cargo test --release --workspace --doc
       - name: Build all release binaries
+        if: matrix.suite.name == 'node'
         run: cargo build --release --workspace --bins
       - name: Run Profile P2 MPC self-test
+        if: matrix.suite.name == 'node'
         run: ./target/release/qtn-signer --mpc-self-test
 
   threshold-light:
@@ -98,8 +113,8 @@ jobs:
         run: python3 -B scripts/verify_lattice_security.py
       - name: Install PyCA cryptography >= 50.0 (OpenSSL 4.1+ ML-DSA-65)
         run: python3 -m pip install --upgrade "cryptography>=50.0"
-      - name: Build release binaries
-        run: cargo build --release --workspace --bins
+      - name: Build the server and CLI for E2E
+        run: cargo build --release -p qtn-core -p qtn-cli --bins
       - name: Verify exported X.509v3 chain & CRL with external OpenSSL 4.1+
         run: |
           ./target/release/qtn-core
