@@ -1,6 +1,6 @@
 # QuantumTrust Network (QTN) · 中文协议摘要
 
-> 信任交给门限，而非单点密钥库。QuantumTrust Network（`qtn` v0.5.0）是开源（Apache-2.0）的后量子门限证书颁发机构（Threshold Post-Quantum CA）与机密密钥派生公链，锚定在可重放的 PoS-BFT 账本之上。其 ML-DSA-65（NIST FIPS 204）根密钥按 11-of-16 门限拆分（签发 CA 为 9-of-13），消除任何单点密钥库信任假设。每一次证书签发、ACME keyChange / pq_lock 单向棘轮锁定与 0 Gas 预付吊销均以 COSE_Sign1 签名交易或类型化 SystemOp 封入经 43-of-64 格密码终局确认的区块（2.0 秒槽位）。当前 v0.5.0 版本为多主机测试网就绪原型：支持持久化的单机 Devnet（`qtn-core` + `qtn-cli`）加 RFC-001 M1–M4 Commonware 多机栈（`qtn-validator`、`qtn-signer`、`qtn-gateway`）、Plonky3 STARK 电路（`qtn-zk`）与 Profile P2 无发牌方 MPC（`qtn-mpc`）。
+> 信任交给门限，而非单点密钥库。QuantumTrust Network（`qtn` v0.5.0）是面向网站、应用与 AI 助手的开源（Apache-2.0）后量子门限证书颁发机构与机密密钥派生公链，锚定在可逐块重放的 PoS-BFT 账本之上。其 ML-DSA-65（NIST FIPS 204）根密钥按 11-of-16 门限拆分（签发 CA 为 9-of-13），消除任何单点密钥库被盗或暗箱签发隐患。每一次证书签发、ACME keyChange / pq_lock 单向防降级锁定与 0 Gas 紧急免费吊销，均以 COSE_Sign1 签名交易或强类型 SystemOp 封入经 43-of-64 格密码终局确认的区块（2.0 秒槽位）。当前 v0.5.0 版本为多主机测试网就绪候选版：包含单机持久化 Devnet（`qtn-core` + `qtn-cli` + HTTP/ACME v2 网关）、RFC-001/RFC-002 Commonware 多机协议栈（`qtn-validator`、`qtn-signer`、`qtn-gateway`）、四支柱 `QtnStorageEngine`、Plonky3 STARK 零知识电路（`qtn-zk`）与 Profile P2 无发牌方 MPC（`qtn-mpc`）。
 
 - 官方域名：`quantumtrust.network`（中文直达：`/?lang=zh`）
 - 开源仓库：`github.com/quantumtrust-network/qtn`
@@ -8,28 +8,35 @@
 - DNS CAA 标识：`0 issue "quantumtrust.network"`（ACME finalize 前 8 小时内强制复核）
 - 英文摘要：`/llms.txt`
 
-## 双轨并行信任根架构
+## 解决的核心问题
 
-- **Track B — 主权原生根（率先上线）**：面向无需等待浏览器根库排期的机器间零信任场景，由轻客户端离线对照 `43-of-64` 区块终局签名与不足 1 KB 的稀疏默克尔包含证明（一亿张活跃证书下预期 `960 B`）独立验签。服务于 AI Agent 协作网络（`PQ-ICCSA`）、SPIFFE/mTLS 服务网格、端到端加密私密工作台（`dMsg 端密`）、IoT 设备群、Web3 RPC 节点，以及 `PQ-vetKD`（9-of-13 门限 MLWE-KEM，每副本释放派生分片前强制校验 Fiat-Shamir 零知识证明，单密钥上限 `2^20` 次，实验性）。
-- **Track A — 公共 WebPKI 合规根（对标 CQRP / CCADB）**：从第一张证书起严守浏览器根库基线——纯 `id-kp-serverAuth` EKU 严格隔离、含首尾不超过 100 天有效期、动态 RFC 9773 ARI 续期指示、独立镜像共签、遵循 IETF PLANTS 的 7 天期默克尔树证书（MTC）及 RFC 9881 ML-DSA-65 标准 X.509 回退、叶证书 CRL（`/pki/crl.pem`）与根签名的签发 CA CRL（`/pki/root-crl.pem`）。主网规划在经认证的 FIPS 140-3 Level 3 HSM 上执行 `t-of-n` 硬件共签（Devnet v0.5.0 为纯软件原型）。
+1. **抵御量子破解倒计时**：以国际标准抗量子格密码 `ML-DSA-65`（NIST FIPS 204）替代无法抵御量子计算的传统 RSA 与 `P-256` 体系（Chrome 自 `2027-03-15` 起停止信任新的 `P-256` CA 密钥体系）。
+2. **终结单点密钥库失守风险**：将根签名权限按 `11-of-16` 拆分给独立节点共管（最多允许 5 个节点离线或受损仍正常发证，第 6 个离线自动闭锁停签），所有证书须先写入公开可重放的终局区块后方才生效。
+3. **不足 `1 KB` 极速握手（告别 20 倍体积膨胀）**：采用默克尔树证书（MTC）将传统抗量子 X.509 证书链的 `15–25 KB` 握手负载压缩至 `< 1 KB`（全网 1 亿张活跃证书下约 `960 B`，单数据包零阻塞秒开）。
 
-## 全栈格密码硬化与 E-RoT Pure-BME 经济模型
+## 应用场景与双轨并行信任根
 
-- **门限 ML-DSA-65**：根 `11-of-16`（容错 `f = 5`）、签发 CA `9-of-13`（容错 `f = 4`），`f + 1` 均匀 `U[-4, 4]` 模 9 求和、`6 × 6` 满秩 Pedersen 盲化（`ker(B^T) = {0}`）、仅导出截断值 `w_1`、被拒槽位即时清零（内部 core-SVP 估算约 165-bit 量子 MLWE，待外部审计）。
-- **快速格密码 BFT 终局**：`43-of-64` 双轮格签名（52-bit NTT 素数 `Q_C = 2^52 - 4095`，`K_C = L_C = 10`，`N = 2,560`，`2.0 s` 槽位），区块终局与 SMT 根签名严格域分离。
-- **`pq_lock` 不可逆棘轮**：支持 `ES256`（`COSE -7`）与 `ML-DSA-65`（`COSE -49`，RFC 9964）通行密钥及 ACME 账户；一旦 `pq_lock = true` 入块，所有状态变更路径永久拒绝经典 `ES256` 签名。
-- **E-RoT 纯销毁铸造 `Gas`**：容量锚定的一跳 `Gas`（`minted_gas` 一跳可转 / `received_gas` 零跳优先消耗）仅通过销毁 `QTN` 铸造（零 PoW、零法币预言机、零质押免费额度、零反向赎回）。定价：轻量交易 `1`、7 天 MTC `2`、90 天 MTC `5`、**证书吊销恒为 `0`（签发时预付且豁免出块限速）**、`PQ-vetKD` `50`、7 天 X.509 `80`、90 天 X.509 `120`。
-- **排放与五池分配**：创世参考量 `100M QTN`，指数衰减至 `0.25 QTN/block` 永续尾部（`3,942,000 QTN/年`）。每笔销毁的 `75%` 永久净销毁，`25%` 经 30 天 EMA 回流五池 Proof-of-Service：`35%` L1 验证者（14 天解绑）/ `40%` L2 门限签名者（28 天解绑）/ `15%` MTC 归档镜像 / `7%` 合规国库（10% 上限）/ `3%` 误签保险（总流通量 5% 上限，溢出自动销毁且不回流）。
+- **Track B — 应用与 AI 主权原生根（今日直接可用）**：无需等待浏览器数年审计排期，轻客户端直接离线核验 `43-of-64` 区块终局签名与 `< 1 KB` 稀疏默克尔包含证明。服务于跨平台 AI Agent 防伪身份（`PQ-ICCSA`）、端到端加密私密工作台（`dMsg 端密`）、企业多云 `SPIFFE/mTLS` 微服务、IoT 设备群与无托管盲化密钥派生（`PQ-vetKD`：9-of-13 节点先独立校验紧致 Plonky3 `VetKdCiphertextAir` 零知识 STARK 证明再释放盲化分片）。
+- **Track A — 公共浏览器 WebPKI 合规根（对标 CQRP / CCADB）**：从第一张证书起硬编码执行浏览器根库规范——纯 `id-kp-serverAuth` 用途严格隔离、含首尾不超过 100 天有效期、动态 RFC 9773 ARI 续期指示、独立镜像共签、7 天短期 MTC + RFC 9881 ML-DSA-65 标准 X.509 回退及双层吊销列表（`/pki/crl.pem` 与 `/pki/root-crl.pem`）。主网规划在非营利机构 `QuantumTrust Authority` 名下采用认证 FIPS 140-3 Level 3 HSM 执行硬件共签（Devnet v0.5.0 为软件原型）。
 
-## Devnet v0.5.0 工程边界声明
+## 安全兜底机制与 E-RoT Pure-BME 经济模型
 
-- **当前已实现**：Rust 二进制程序（`qtn-core`、`qtn-cli`、`qtn-validator`、`qtn-signer`、`qtn-gateway`）、HTTP 网关（RFC 8555 ACME v2、PKI/CRL、链 RPC、`/metrics`）、可重放区块状态根、带版本号的原子化 RFC 8949 CBOR 快照（`state.cbor`）、每副本 `fsync` WAL 墓碑、完整工作区测试套件、基于 Commonware Simplex 的多机 BFT 与 `X25519 + ML-KEM-768 + ML-DSA-65` 混合后量子传输、Profile P2 无发牌方 DKG / Shamir + edaBits 离线 Nonce MPC / 私有拒绝判定（`opened_z_slots == 1`）、Plonky3 `ReshareDealAir` / `ReshareAccAir` / `SignDisputeAir` / 紧致 `VetKdCiphertextAir` / `FinalityAggregateAir`、`64 L1 + 13 L2` 拜占庭混沌仿真器、OpenSSL 4.1+ 独立校验器、含冷重启的实机 ACME E2E、`qtn-signer --mpc-self-test` 与 `verify_lattice_security.py`。
-- **主网前置门槛（尚未实现）**：多机栈与 Profile P2 MPC 的独立第三方密码学审计及形式化安全/活性证明、多 ASN 视角 MPIC 域名校验、认证 FIPS 140-3 Level 3 HSM、WebTrust/ETSI 审计及 CCADB / 浏览器根库收录认证。Commonware 多机栈与无发牌方 Profile P2 MPC 已具备测试网条件，但均尚未取得外部审计签署。请勿将 v0.5.0 用于生产环境或托管真实资产。
+- **`pq_lock` 单向防降级棘轮**：支持先用现有 `ES256`（`COSE -7`）通行密钥或常规 ACME 工具平滑接入，轮换至 `ML-DSA-65`（`COSE -49`）后开启 `pq_lock = true`，永久阻断所有路径上的经典算法降级攻击。
+- **紧急挂失永远 `0 Gas` 免费**：吊销成本在发证时已预付，且 ACME/网关吊销豁免出块限流——哪怕账户余额为 `0.00 QTN` / `0 Gas`，泄露密钥也能立即免费吊销。
+- **低成本固定 `Gas` 与法币代付解耦**：容量锚定的一跳 `Gas`（`minted_gas` 一跳可转 / `received_gas` 零跳优先消耗）仅通过销毁 `QTN` 铸造（零 PoW、零外部预言机、零免费质押配额，支持云服务商通过 ACME EAB 提供法币账单无感代付）。固定定价：轻量交易 `1`、7 天 MTC `2`、90 天 MTC / AI 身份 `5`、紧急吊销 `0`、`PQ-vetKD` `50`、7 天 X.509 `80`、90 天 X.509 `120`。
+- **供应与五池按劳分配**：创世参考量 `1 亿 QTN`，平滑指数衰减至 `0.25 QTN/块` 永续安全保底排放（`3,942,000 QTN/年`）。每笔销毁的 `75%` 永久退出流通（自买自卖刷量必亏至少 75%），`25%` 经 30 天 EMA 回流至五池：`35%` L1 验证节点（14 天解绑）/ `40%` L2 门限签名节点（28 天解绑）/ `15%` MTC 归档镜像 / `7%` 合规国库（10% 上限）/ `3%` 误签保险（总流通量 5% 上限，溢出自动销毁）。
+
+## Devnet v0.5.0 工程诚实边界
+
+- **今天已开源可验证**：Rust 工作区二进制程序（`qtn-core`、`qtn-cli`、`qtn-validator`、`qtn-signer`、`qtn-gateway`）、HTTP/ACME v2 网关（ACME v2、PKI/CRL、链 RPC、`/metrics`）、可逐块重放的三根状态承诺 `(state_root, block_mmb_root, ct_mmb_root)`、RFC-002 四支柱 `QtnStorageEngine`（`QMDB Current` + `BlockArchive` + `BackwardFold` `BlockMmb`/`CtMmb` + 29B `fixed::Journal` 签名墓碑 WAL）、Commonware Simplex 多机 BFT 与混合后量子传输、纯 Rust Profile P2 无发牌方 DKG 与私有拒绝判定（`qtn-mpc`）、Plonky3 STARK 电路（`qtn-zk`）、完整工作区发布测试套件、OpenSSL 4.1+ 独立校验脚本与含冷重启的实机 ACME E2E。
+- **主网上线前置门槛**：第三方独立密码学与多机 BFT 安全/活性审计、跨独立自治系统（Multi-ASN）MPIC 多视角域名校验、认证 FIPS 140-3 Level 3 HSM 见证仪式、WebTrust/ETSI 年度审计及 CCADB / 浏览器根库准入审批。请勿将 v0.5.0 直接用于生产环境或托管真实资金。
 
 ## 核心双语技术文档（`github.com/quantumtrust-network/qtn`）
 
 - `docs/whitepaper.zh-CN.md` — QuantumTrust Network 项目白皮书（`v1.0` 中文版）
 - `docs/blueprint.zh-CN.md` — 协议、密码学与代币经济蓝图（`v0.5.0` 中文版）
+- `docs/multi-node-architecture-rfc.zh-CN.md` — 多节点 BFT、ZK-VSR 轮换与 Profile P2 MPC 规范（`RFC-001`）
+- `docs/storage-architecture-rfc.zh-CN.md` — 四支柱 QMDB/MMB 存储引擎重构规范（`RFC-002`）
 - `docs/governance-and-roles.zh-CN.md` — 生态参与主体、治理边界与权责规范（`v1.0` 中文版）
 - `docs/user-guide.zh-CN.md` — 用户与开发者完整指南（`v0.5.0` 中文版）
 - `docs/account-id-design.zh-CN.md` — 统一 16 字节 AccountId 设计规范（`v0.5.0` 中文版）
