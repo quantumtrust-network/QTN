@@ -1,4 +1,4 @@
-//! Atomic RFC 8949 Canonical CBOR Disk Persistence (`cbor2`, `schema_version = 13`).
+//! Atomic RFC 8949 Canonical CBOR Disk Persistence (`cbor2`, `schema_version = 14`).
 //!
 //! Persists single-host Devnet state across restarts so Root/ICA certificates, Passkey accounts,
 //! `QTN` balances, pure-BME `Gas` balances & rate controller state, delegations, SMT-CT transparency tree,
@@ -29,7 +29,7 @@ use std::path::{Path, PathBuf};
 use zeroize::Zeroize;
 
 /// Protocol-21 pending authorization, master usage, and pending issuance records. Fresh genesis only.
-pub const STORAGE_SCHEMA_VERSION: u32 = 13;
+pub const STORAGE_SCHEMA_VERSION: u32 = 14;
 
 /// `<data_dir>/devnet_keys.cbor` (encoded via `stable_codec::DevnetKeystoreRepr`).
 #[derive(Clone, Debug, PartialEq, Eq)]

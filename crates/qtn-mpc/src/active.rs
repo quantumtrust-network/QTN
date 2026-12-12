@@ -14,6 +14,8 @@ use serde_bytes::Bytes;
 use std::collections::BTreeMap;
 use zeroize::{Zeroize, Zeroizing};
 
+#[path = "ceremony.rs"]
+pub mod ceremony;
 #[path = "active_signing.rs"]
 pub mod signing;
 
@@ -607,8 +609,11 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
         Ok(shares)
     }
 
+    fn vss_width<F: Scalar>(&self) -> usize {
+        (256 * 1024) / (F::SIZE * self.ids.len())
+    }
     pub fn random_shares<F: Scalar>(&mut self, len: usize) -> Result<Zeroizing<Vec<F>>, String> {
-        if len == 0 || len > 512 {
+        if len == 0 || len > 2 * self.vss_width::<F>() {
             return Err("invalid VSS width".into());
         }
         let input = Zeroizing::new(
@@ -617,7 +622,10 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
                 .collect::<Vec<_>>(),
         );
         let mut sum = Zeroizing::new(vec![F::default(); len]);
-        for (chunk, dst) in input.chunks(256).zip(sum.chunks_mut(256)) {
+        for (chunk, dst) in input
+            .chunks(self.vss_width::<F>())
+            .zip(sum.chunks_mut(self.vss_width::<F>()))
+        {
             let rows = self.vss(chunk)?;
             for row in rows.iter() {
                 for (v, &x) in dst.iter_mut().zip(row) {
@@ -630,7 +638,7 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
     /// Deal two independent triples for every output and discard the second.
     /// No degree-2d value is opened.
     pub fn triples<F: Scalar>(&mut self, count: usize) -> Result<Vec<Triple<F>>, String> {
-        if count == 0 || count > 128 {
+        if count == 0 || count > self.vss_width::<F>() / 2 {
             return Err("invalid triple batch".into());
         }
         let random = self.random_shares::<F>(4 * count)?;
@@ -855,7 +863,7 @@ impl<F: Scalar> DaBit<F> {
 impl<T: MpcTransport> LocalMpcParticipant<T> {
     fn raw_products<F: Scalar>(&mut self, pairs: &[(F, F)]) -> Result<Zeroizing<Vec<F>>, String> {
         let mut products = Zeroizing::new(Vec::new());
-        for batch in pairs.chunks(128) {
+        for batch in pairs.chunks(self.vss_width::<F>() / 2) {
             let triples = self.triples::<F>(batch.len())?;
             let mut diffs = Zeroizing::new(Vec::new());
             for (&(x, y), t) in batch.iter().zip(&triples) {

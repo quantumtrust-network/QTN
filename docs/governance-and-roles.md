@@ -84,7 +84,7 @@ The Foundation serves as the legal bridge between the decentralized PoS-BFT ledg
 
 L2 Signers custody shares of the `11-of-16` Root, `9-of-13` Issuing CA (`ML-DSA-65`), and `9-of-13` `PQ-vetKD` master keys. Because CA mis-issuance or key share leakage carries existential trust impact, L2 Signers earn the largest reward share (**`40%`**) under the strictest lockup and hardware duties.
 
-Under [protocol 21](threshold-protocol-21.md), each slot has one pending rotation and a monotone rotation sequence. Recheck signer eligibility at activation. A timeout permits an abort. Penalties require independently verifiable evidence attributed to the relevant epoch. A holder approves the exact MPC roster before locking. Verified signed violations include malformed share proofs and conflicting commitments. Silence alone never incurs a fine.
+Under [protocol 21](threshold-protocol-21.md), each slot has one pending rotation and a monotone rotation sequence. Recheck signer eligibility at activation. A timeout permits an abort. Penalties require independently verifiable evidence attributed to the relevant epoch. A holder approves the exact MPC roster before locking. Verified signed violations include malformed share proofs and conflicting commitments. Silence alone never incurs a fine. Members of the frozen target authorize a test. The incoming roster gains business authority only when activation consumes the finalized test receipt.
 
 - **Core Rights**:
   1. **Highest Proof-of-Service Allocation**: Accrues pro-rata rewards from the `40%` `SIGNER_POOL` (funded by base slot emission plus `25%` 30-day EMA burn recycling), claimable on-chain via `ClaimStakingRewards`.

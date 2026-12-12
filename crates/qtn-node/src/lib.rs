@@ -5,6 +5,7 @@
 
 pub mod authorization;
 pub mod chaos_sim;
+pub mod ceremony_net;
 pub mod consensus_node;
 pub mod finality_wire;
 pub mod gateway_edge;
@@ -17,3 +18,4 @@ pub mod signer_vault;
 pub mod signer_worker;
 pub mod storage_engine;
 pub mod validator_rpc;
+pub mod worker_rpc;

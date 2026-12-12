@@ -1950,6 +1950,61 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
         }
     }
 
+    /// Serve all authorization proofs while this actor owns one committed
+    /// Current view. A later commit cannot splice different roots together.
+    pub async fn threshold_proofs(
+        &self,
+        slot: ThresholdKeySlot,
+        id: u64,
+    ) -> Result<(u64, BTreeMap<[u8; 32], QtnVerifiableStateProof>), String> {
+        let anchor = self.commit_anchor.as_ref().ok_or("missing proof anchor")?;
+        let state = self
+            .get_committee_epoch(slot)
+            .await?
+            .ok_or("missing slot")?;
+        let mut keys = vec![global_state_key(), comm_state_key(slot)];
+        let mut accounts: std::collections::BTreeSet<_> = state.members.values().copied().collect();
+        if let Some(r) = state.pending_reshare {
+            accounts.extend(r.target_members.values().copied());
+        }
+        if accounts.len() > 32 {
+            return Err("invalid proof roster".into());
+        }
+        for a in accounts {
+            keys.push(signer_state_key(&a));
+            keys.push(acct_state_key(&a));
+        }
+        if id != 0 {
+            let key = qtn_core::state_delta::syscall_state_key(id);
+            let raw = self.get_raw_state(&key).await?.ok_or("order not pending")?;
+            let DecodedStateEntry::PendingSyscall(call) = decode_state_db_entry(&key, &raw)? else {
+                return Err("wrong order".into());
+            };
+            let e = call.execution().ok_or("missing execution")?;
+            if e.context.key_slot != slot {
+                return Err("wrong slot".into());
+            }
+            keys.push(key);
+            if let Some(spec) = &e.spec {
+                let k = qtn_core::smt_ct::cert_smt_key(
+                    &spec.issuer_ski,
+                    &spec.registration.serial_bytes,
+                );
+                keys.push(cert_state_key(&k));
+                keys.extend(spec.uri_sans.iter().map(|s| ident_state_key(s)));
+            }
+        }
+        let mut proofs = BTreeMap::new();
+        for k in keys {
+            let (root, p) = self.prove_state_key(&k).await?;
+            if <[u8; 32]>::from(root) != *anchor.state_root {
+                return Err("inconsistent proof anchor".into());
+            }
+            proofs.insert(k, p);
+        }
+        Ok((anchor.height, proofs))
+    }
+
     pub async fn get_committee_epoch(
         &self,
         slot: ThresholdKeySlot,

@@ -436,6 +436,16 @@ def verify_protocol_21() -> bool:
         return False
     print("  A fresh blind per MAC check adds a zero-factor event of probability 1/field_size.")
     print(f"  Reference circuit per slot, before resampling: {z} input masks, {23*conversions} daBits, {triples} binary triples")
+    # HighBits uses a 23-bit A2B, one 23-bit addition, ten carry
+    # stages and a three-stage increment for the four output planes.
+    high_bits = v * (23 + 23 + 24 + 23 + 23 + 10 + 3)
+    if (20 * z, 23 * v, high_bits) != (25600, 35328, 198144):
+        return False
+    print(f"  Offline nonce slot, before resampling: {20*z} arithmetic bits, {23*v} daBits, {high_bits} binary triples")
+    for n, field_bytes in ((13, 24), (13, 48), (16, 48), (13, 16), (16, 16)):
+        lanes = 262144 // (n * field_bytes)
+        if lanes < 256 or not lanes * n * field_bytes <= 262144 < (lanes + 1) * n * field_bytes:
+            return False
     print("  Each rejected conversion candidate adds 23 daBits and 23 binary triples.")
     print("  FRI conjecture and algebraic terms must be union-bounded per order.")
     print("  The 2^20 master authorization ceiling is a policy, not a multi-query privacy proof.")

@@ -645,6 +645,62 @@ fn handle_validator_rpc_connection(
             }
             write_json(stream, 200, "OK", body);
         }
+        ("GET", p) if p.starts_with("/rpc/threshold/proofs/") => {
+            let result = (|| -> Result<Vec<u8>, String> {
+                let (slot, id) = p["/rpc/threshold/proofs/".len()..]
+                    .split_once('/')
+                    .ok_or("missing slot or id")?;
+                let slot =
+                    crate::signer_vault::slot_from_u8(slot.parse().map_err(|_| "invalid slot")?)
+                        .map_err(|_| "invalid slot")?;
+                let id = id.parse().map_err(|_| "invalid id")?;
+                let (height, proofs) = query_archive_blocking(archive, |tx| {
+                    ArchiveRequest::ThresholdProofs(slot, id, tx)
+                })
+                .ok_or("threshold proofs unavailable")?;
+                let (entry, suffix) = {
+                    let st = state.lock().map_err(|_| "unavailable")?;
+                    let entry = st
+                        .finalized_entry_at(height)
+                        .ok_or("no retained finality for anchor")?;
+                    let mut suffix = vec![];
+                    let mut digest = entry.digest;
+                    while digest != entry.certified_digest {
+                        if suffix.len() >= 32 {
+                            return Err("finalization path too long".into());
+                        }
+                        let next = st
+                            .finalized_entry_at(
+                                height
+                                    .checked_add(suffix.len() as u64 + 1)
+                                    .ok_or("height overflow")?,
+                            )
+                            .ok_or("missing finality suffix")?;
+                        digest = next.digest;
+                        suffix.push(next.simplex_block);
+                    }
+                    (entry, suffix)
+                };
+                let bundle = crate::worker_rpc::ProofBundle {
+                    height,
+                    packet: crate::finality_wire::FinalityPacket::encode(&entry)?.into(),
+                    suffix,
+                    proofs: proofs
+                        .into_iter()
+                        .map(|(k, p)| (serde_bytes::ByteArray::new(k), p))
+                        .collect(),
+                };
+                let bytes = cbor2::to_canonical_vec(&bundle).map_err(|e| e.to_string())?;
+                if bytes.len() > crate::worker_rpc::MAX_BUNDLE {
+                    return Err("authorization bundle too large".into());
+                }
+                Ok(bytes)
+            })();
+            match result {
+                Ok(bytes) => write_http_response(stream, 200, "OK", "application/cbor", &bytes),
+                Err(e) => write_json(stream, 503, "Unavailable", json!({"error":e})),
+            }
+        }
         ("GET", p) if p.starts_with("/rpc/threshold/finality/") => {
             let Ok(height) = p["/rpc/threshold/finality/".len()..].parse::<u64>() else {
                 write_json(

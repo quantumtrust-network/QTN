@@ -40,6 +40,9 @@ USAGE:
   qtn-signer --init-vault --vault-dir <DIR> --node-id <U32> [--slot root|ica|vetkd] [--epoch <U64>]
   qtn-signer --inspect-vault --vault-dir <DIR>
   qtn-signer --mpc-self-test
+  qtn-signer --ceremony <PLAN.cbor> --vault-dir <DIR>
+  qtn-signer --endorse-genesis <FILE> --expect-digest <HEX> --vault-dir <DIR>
+  qtn-signer --worker --genesis <FILE> --chain-id <ID> --validators <PK@IP:PORT,...> --vault-dir <DIR> [--dev]
   qtn-signer --vault-dir <DIR> --validator-rpc <HOST:PORT> [--bind <IP:PORT>]
 
 OPTIONS:
@@ -51,6 +54,15 @@ OPTIONS:
   --node-id <U32>              1-based replica NodeId for --init-vault (default: 1)
   --slot <root|ica|vetkd>      Threshold key slot for --init-vault (default: ica)
   --epoch <U64>                Initial committee epoch for --init-vault (default: 1)
+  --endorse-genesis <FILE>     Verify this holder's DKG and output its GenesisMember vote
+  --expect-digest <HEX>        Independently pinned 32-byte PublicGenesis digest
+  --ceremony <PLAN.cbor>       Run one locally pinned DKG or nonce ceremony, output public CBOR
+  --worker                     Serve bounded CBOR jobs on a private stdin/stdout pipe
+  --genesis <FILE>             Signed public genesis for the worker
+  --chain-id <ID>              Independently pinned chain ID
+  --validators <LIST>          Pinned validator public keys and RPC addresses
+  --mpc-peers <FILE>           Local canonical CBOR NodeId -> Peer map for signing MPC
+  --dev                        Worker only, allow 4..63 pinned loopback test validators
   --validator-rpc <HOST:PORT>  Upstream qtn-validator RPC endpoint to follow finalized L1 blocks
   --bind <IP:PORT>             Local status / signer health bind address (default: 127.0.0.1:27656)
   -V, --version                Print version
@@ -104,6 +116,15 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut vault_dir = PathBuf::from("./qtn-signer-vault");
     let mut passphrase_env = "QTN_SIGNER_PASSPHRASE".to_string();
+    let mut ceremony = None;
+    let mut worker = false;
+    let mut endorse = None;
+    let mut expected = None;
+    let mut dev = false;
+    let mut genesis = None;
+    let mut validators = None;
+    let mut mpc_peers = None;
+    let mut chain_id = None;
     let mut init_vault = false;
     let mut inspect_vault = false;
     let mut mpc_self_test = false;
@@ -123,6 +144,47 @@ fn main() {
             "-V" | "--version" => {
                 println!("qtn-signer {}", env!("CARGO_PKG_VERSION"));
                 return;
+            }
+            "--ceremony" => {
+                ceremony = Some(args.get(idx + 1).map(PathBuf::from).unwrap_or_else(|| {
+                    eprintln!("--ceremony requires a file");
+                    std::process::exit(2)
+                }));
+                idx += 2;
+            }
+            "--endorse-genesis" | "--expect-digest" => {
+                let Some(arg) = args.get(idx + 1) else {
+                    eprintln!("missing argument");
+                    std::process::exit(2)
+                };
+                if args[idx] == "--endorse-genesis" {
+                    endorse = Some(arg.clone());
+                } else {
+                    expected = Some(arg.clone());
+                }
+                idx += 2;
+            }
+            "--worker" => {
+                worker = true;
+                idx += 1;
+            }
+            "--dev" => {
+                dev = true;
+                idx += 1;
+            }
+            "--validators" | "--chain-id" | "--genesis" | "--mpc-peers" => {
+                let Some(arg) = args.get(idx + 1) else {
+                    eprintln!("missing value for {}", args[idx]);
+                    std::process::exit(2)
+                };
+                let dest = match args[idx].as_str() {
+                    "--validators" => &mut validators,
+                    "--chain-id" => &mut chain_id,
+                    "--mpc-peers" => &mut mpc_peers,
+                    _ => &mut genesis,
+                };
+                *dest = Some(arg.clone());
+                idx += 2;
             }
             "--init-vault" => {
                 init_vault = true;
@@ -215,6 +277,30 @@ fn main() {
         }
     }
 
+    if endorse.is_some() != expected.is_some()
+        || [
+            endorse.is_some(),
+            ceremony.is_some(),
+            worker,
+            init_vault,
+            inspect_vault,
+            mpc_self_test,
+        ]
+        .iter()
+        .filter(|&&x| x)
+        .count()
+            > 1
+        || (endorse.is_some() || worker || ceremony.is_some()) && validator_rpc.is_some()
+        || !worker
+            && (dev
+                || mpc_peers.is_some()
+                || genesis.is_some()
+                || chain_id.is_some()
+                || validators.is_some())
+    {
+        eprintln!("conflicting signer modes or worker-only options");
+        std::process::exit(2);
+    }
     if mpc_self_test {
         let mut rng = ChaCha20Rng::seed_from_u64(0x5174_6E50);
         let mut keys = BTreeMap::new();
@@ -237,10 +323,12 @@ fn main() {
             eprintln!("error: Profile P2 dealerless DKG failed: {e}");
             std::process::exit(1);
         });
-        let (bundle, _) = rt.preprocess_offline_bundle(18, &mut rng).unwrap_or_else(|e| {
-            eprintln!("error: Profile P2 offline Nonce MPC failed: {e}");
-            std::process::exit(1);
-        });
+        let (bundle, _) = rt
+            .preprocess_offline_bundle(18, &mut rng)
+            .unwrap_or_else(|e| {
+                eprintln!("error: Profile P2 offline Nonce MPC failed: {e}");
+                std::process::exit(1);
+            });
         let tbs = b"qtn-signer Profile P2 self-test TBS";
         let (sig, report, _) = rt
             .sign_private(&bundle, &[1, 3, 5], tbs, b"", &mut rng)
@@ -377,6 +465,93 @@ fn main() {
                 .unwrap()
             );
         });
+        return;
+    }
+
+    if let Some(path) = endorse {
+        let result: Result<(), String> = runner.start(|context| async move {
+            let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+            let digest = hex::decode(expected.ok_or("missing approved digest")?)
+                .map_err(|_| "invalid digest")?
+                .try_into()
+                .map_err(|_| "expected a 32-byte digest")?;
+            let mut vault = IsolatedSignerVault::open(
+                context.child("vault"),
+                SIGNER_PARTITION_PREFIX,
+                &passphrase,
+            )
+            .await?;
+            let vote = vault.endorse_genesis(&bytes, digest).await?;
+            std::io::stdout()
+                .write_all(&vote)
+                .map_err(|e| e.to_string())
+        });
+        if let Err(e) = result {
+            eprintln!("genesis endorsement refused: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if let Some(path) = ceremony {
+        let result: Result<(), String> = runner.start(|context| async move {
+            let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+            let plan: qtn_node::ceremony_net::Network =
+                qtn_zk::threshold::decode(&bytes, 256 * 1024)?;
+            let mut vault = IsolatedSignerVault::open(
+                context.child("vault"),
+                SIGNER_PARTITION_PREFIX,
+                &passphrase,
+            )
+            .await?;
+            let output = plan.execute(&mut vault, &passphrase).await?;
+            let public = cbor2::to_canonical_vec(&output).map_err(|e| e.to_string())?;
+            std::io::stdout()
+                .write_all(&public)
+                .map_err(|e| e.to_string())
+        });
+        if let Err(e) = result {
+            eprintln!("ceremony aborted: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if worker {
+        let (Some(genesis), Some(chain), Some(pins)) = (genesis, chain_id, validators) else {
+            eprintln!("--worker requires --genesis, --chain-id and --validators");
+            std::process::exit(2)
+        };
+        let config = std::fs::read(genesis)
+            .map_err(|e| e.to_string())
+            .and_then(|raw| {
+                qtn_node::worker_rpc::WorkerNetwork::load(&chain, &raw, &pins, dev).and_then(|w| {
+                    match mpc_peers {
+                        Some(path) => {
+                            w.with_peers(&std::fs::read(path).map_err(|e| e.to_string())?)
+                        }
+                        None => Ok(w),
+                    }
+                })
+            })
+            .unwrap_or_else(|e| {
+                eprintln!("invalid worker network: {e}");
+                std::process::exit(2)
+            });
+        let result: Result<(), String> = runner.start(|context| async move {
+            let mut vault = IsolatedSignerVault::open(
+                context.child("vault"),
+                SIGNER_PARTITION_PREFIX,
+                &passphrase,
+            )
+            .await?;
+            drop(passphrase);
+            config
+                .serve(&mut vault, std::io::stdin(), std::io::stdout())
+                .await
+        });
+        if let Err(e) = result {
+            eprintln!("signer worker stopped: {e}");
+            std::process::exit(1);
+        }
         return;
     }
 

@@ -5,7 +5,7 @@
 **A Sovereign Post-Quantum Threshold PKI & Confidential Key-Derivation Public Blockchain**
 *Trust a quorum, not a key vault.*
 
-- **Document Version**: v1.0 (Aligned with `qtn v0.5.0` / `STORAGE_SCHEMA_VERSION = 13` / RFC-001 M1–M4 & [RFC-002](storage-architecture-rfc.md))
+- **Document Version**: v1.0 (Aligned with `qtn v0.5.0` / `STORAGE_SCHEMA_VERSION = 14` / RFC-001 M1–M4 & [RFC-002](storage-architecture-rfc.md))
 - **Open-Source License**: Apache-2.0 (`github.com/quantumtrust-network/qtn`)
 - **Canonical Domain & DNS `CAA` Identity**: `quantumtrust.network` (`0 issue "quantumtrust.network"`)
 - **Authority Distinguished Names**: `O=QuantumTrust Authority` (`CN=QuantumTrust Root G1` / `CN=QuantumTrust Issuing CA G1`)
@@ -198,7 +198,7 @@ QTN enforces a strict **zero off-block state mutation** rule. Every V8 block ([R
 
 - **`smt_ct_root`**: Path-compressed 256-bit Patricia Sparse Merkle transparency and certificate root;
 - **`state_root`, `block_mmb_root` & `ct_mmb_root`**: Unified 15-namespace active state root (`QtnStateDb::root()` / `QTN-STATE-V8|<NS>|` supporting both `KeyValueProof` and `ExclusionProof`) alongside the right-deep `BackwardFold` block-header and CT Merkle Mountain Belt roots;
-- [Threshold protocol 21](threshold-protocol-21.md) commits the payer, expiry, execution lock, master usage and historical evidence. The multi-query privacy bound and independent cryptographic review are pending. Each finalized vetKD attempt consumes 10 of the 50 prepaid Gas. A failed or expired order returns the remainder to the payer.
+- [Threshold protocol 21](threshold-protocol-21.md) commits the payer, expiry, execution lock, master usage and historical evidence. The multi-query privacy bound and independent cryptographic review are pending. Each finalized vetKD attempt consumes 10 of the 50 prepaid Gas. A failed or expired order returns the remainder to the payer. In a signed genesis network, each key slot starts inactive. A committee test uses its own challenge, and each authorized vetKD test counts against the same master budget.
 - **`aux_root` (`QTN-AUX-ROOT-V7|`)**: Delegations, validator `r_reserve` votes, certificate ownership map, on-chain `IdentityRegistry`, canonical CBOR snapshots of `GasRateState` / `EmissionEmaState` / `StakingRewardLedger`, L2 signer registry, `CommitteeEpochState` resharing sessions, processed signing fraud proofs, cumulative slashed total, revocation dates, and consumed `dACME` attestation digests;
 - **`tx_merkle_root`, `pending_syscalls_root` & `receipts_root`**: User-signed `COSE_Sign1` transactions (or gateway fee records), queued post-finality threshold calls, and delivered/refunded syscall receipts;
 - **`system_ops_root` (`QTN-SYSTEM-OPS-ROOT-V7|`)**: Exact ordered digest of all **11 typed `SystemOp` variants** (`FaucetCredit`, `RegisterAccount`, `SeedSponsorAccount`, `MintGasByBurn`, `UpsertCertRecord`, `RevokeCertRecord`, `SetCertOwner`, `BindIdentity`, `SupersedeIdentity`, `RotateCredential`, and `SlashValidator`);

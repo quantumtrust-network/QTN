@@ -38,7 +38,7 @@ pub fn action_digest(stage: &str, node: u32, expected: &Hash) -> Result<Hash, St
 }
 
 impl<E: Context> IsolatedSignerVault<E> {
-    async fn pin(
+    pub(crate) async fn pin(
         &mut self,
         auth: &VerifiedOrder,
         stage: &str,
@@ -46,14 +46,39 @@ impl<E: Context> IsolatedSignerVault<E> {
         let call = auth.call()?;
         let e = call.execution().ok_or("missing authorization")?;
         let id = self.data.node_id;
+        if auth.action != action_digest(stage, id, &auth.expected)? {
+            return Err("wrong signer action".into());
+        }
         let member = auth.members.get(&id).ok_or("unregistered holder")?;
+        let (scope, key) =
+            self.local_identity(&e.context.chain_id, e.context.key_id, &auth.state, member)?;
+        self.checkpoint(auth.height, auth.head(), auth.usage, scope)
+            .await?;
+        Ok(key)
+    }
+
+    pub(crate) fn local_identity(
+        &self,
+        chain: &str,
+        key_id: Id,
+        state: &qtn_core::committee::CommitteeEpochState,
+        member: &qtn_core::committee::L2SignerRegistration,
+    ) -> Result<(Hash, MlDsa65PrivateKey), String> {
+        let id = self.data.node_id;
         let key = MlDsa65PrivateKey::from_seed_bytes(*self.data.auth_sk_seed);
+        if self
+            .data
+            .offline
+            .as_ref()
+            .is_some_and(|v| v.chain != chain || v.key_id != key_id)
+        {
+            return Err("foreign DKG material".into());
+        }
         if !member.active
-            || self.data.epoch != auth.state.epoch
-            || self.data.key_slot != e.context.key_slot
+            || self.data.epoch != state.epoch
+            || self.data.key_slot != state.key_slot
             || key.raw_pk_bytes() != &*member.auth_pk
             || self.data.kem_ek != member.kem_ek
-            || auth.action != action_digest(stage, id, &auth.expected)?
         {
             return Err("incorrect identity or action".into());
         }
@@ -65,23 +90,21 @@ impl<E: Context> IsolatedSignerVault<E> {
             &self.data.share_coeffs,
             &self.data.share_salt,
         )?;
-        if auth.state.share_commitments.get(&id).map(|v| **v) != Some(share) {
+        if state.share_commitments.get(&id).map(|v| **v) != Some(share) {
             return Err("inactive share".into());
         }
         let scope = hash(
             "VaultScope",
             &(
                 21u8,
-                &e.context.chain_id,
-                e.context.key_slot.tag_byte(),
-                e.context.key_id,
+                chain,
+                state.key_slot.tag_byte(),
+                key_id,
                 member.account,
                 &member.auth_pk,
             ),
         )?;
-        self.checkpoint(auth.height, auth.head(), auth.usage, scope)
-            .await?;
-        Ok(key)
+        Ok((scope, key))
     }
     pub async fn derive_once(
         &mut self,
@@ -146,6 +169,20 @@ impl<E: Context> IsolatedSignerVault<E> {
         paths: &[Vec<Id>],
         revocations: &[qtn_core::x509::RevokedEntry],
     ) -> Result<(SignedHeader, Vec<DirectedCiphertext>), String> {
+        let out = self.build_batch(&auth, leaves, paths, revocations).await?;
+        auth.call()?;
+        Ok(out)
+    }
+
+    /// The process adapter obtains a second head after proving, before handing
+    /// any delivery to its supervisor.
+    pub(crate) async fn build_batch(
+        &mut self,
+        auth: &VerifiedOrder,
+        leaves: &[SlotLeaf],
+        paths: &[Vec<Id>],
+        revocations: &[qtn_core::x509::RevokedEntry],
+    ) -> Result<(SignedHeader, Vec<DirectedCiphertext>), String> {
         let key = self.pin(&auth, "SendBatch").await?;
         let call = auth.call()?;
         let Call::ThresholdX509Sign { tbs_der, .. } = call else {
@@ -180,6 +217,25 @@ impl<E: Context> IsolatedSignerVault<E> {
         };
         if s.batch.batch_idx == 0 {
             self.record_authorized(frame).await?;
+        } else if !s.participants.contains(&id) {
+            // An S-only sender has no MPC decision in its journal. A fresh
+            // proof of the next batch attests to unanimous prior rejection.
+            let old = self
+                .latest_reservation(&frame)
+                .ok_or("missing sender reservation")?;
+            if old.kind != Kind::ConsumeSlots
+                || old.sub_slot.checked_add(1) != Some(s.batch.batch_idx)
+                || old.request_digest != frame.request_digest
+                || !s.senders.contains(&id)
+            {
+                return Err("wrong sender batch".into());
+            }
+            self.record_authorized(ConsumedNonceFrame {
+                kind: Kind::SenderAdvance,
+                binding_digest: *e.previous,
+                ..old
+            })
+            .await?;
         }
         frame.kind = Kind::ConsumeSlots;
         frame.bitmap = (1u32 << (*s.batch.slot_indices.last().ok_or("empty batch")? + 1)) - 1;
@@ -205,7 +261,7 @@ impl<E: Context> IsolatedSignerVault<E> {
                 .try_into()
                 .map_err(|_| "invalid issuer")?,
             tbs: tbs_der,
-            ctx: b"",
+            ctx: call.signing_context(),
             shares: &auth.state.share_commitments,
             transport: &transport,
         };
@@ -221,7 +277,6 @@ impl<E: Context> IsolatedSignerVault<E> {
         )?;
         self.retain_delivery(s, batch.digest(&out.header)?, &out)
             .await?;
-        auth.call()?;
         Ok((out.header, out.deliveries))
     }
 
@@ -341,6 +396,7 @@ fn derivation_frame(d: &VetKdDecision) -> Result<ConsumedNonceFrame, String> {
 pub struct Inbox {
     batch: Hash,
     tbs: Vec<u8>,
+    ctx: &'static [u8],
     inputs: BTreeMap<u32, Received>,
     w1: Vec<[u8; qtn_core::ring::W1_BYTES]>,
 }
@@ -349,6 +405,7 @@ pub struct LocalBatch<T> {
     participant: LocalMpcParticipant<T>,
     decision: SigningDecision,
     tbs: Vec<u8>,
+    ctx: &'static [u8],
     inputs: Zeroizing<Vec<Vec<u64>>>,
     w1: Vec<[u8; qtn_core::ring::W1_BYTES]>,
     issuer: Vec<u8>,
@@ -359,6 +416,7 @@ pub struct CheckedWinner<T> {
     decision: SigningDecision,
     winner: Winner,
     tbs: Vec<u8>,
+    ctx: &'static [u8],
 }
 
 pub enum CheckedBatch<T> {
@@ -422,7 +480,7 @@ impl<E: Context> IsolatedSignerVault<E> {
                 .try_into()
                 .map_err(|_| "invalid issuer")?,
             tbs: &tbs,
-            ctx: b"",
+            ctx: call.signing_context(),
             shares: &auth.state.share_commitments,
             transport: &transport,
         };
@@ -460,6 +518,7 @@ impl<E: Context> IsolatedSignerVault<E> {
         let signature = sign_threshold_vote(id, "DeliveryReady", &digest, key.raw_sk_bytes())?;
         Ok((
             Inbox {
+                ctx: call.signing_context(),
                 batch: auth.expected,
                 inputs,
                 w1: leaves.iter().map(|l| *l.w1).collect(),
@@ -565,6 +624,7 @@ impl<E: Context> IsolatedSignerVault<E> {
             inputs,
             w1: inbox.w1,
             tbs: inbox.tbs,
+            ctx: inbox.ctx,
             issuer,
         })
     }
@@ -588,13 +648,40 @@ impl<E: Context> IsolatedSignerVault<E> {
         }
         let mut inventory = Inventory::initialize(p)?;
         inventory.replenish(p, triples, bits, masks)?;
+        self.evaluate(batch, tr, inventory)
+    }
+
+    pub(crate) fn evaluate_prepared<T: MpcTransport>(
+        &self,
+        mut batch: LocalBatch<T>,
+        tr: &PqKeyTranscript,
+        prepared: qtn_mpc::active::signing::Prepared,
+        material: Hash,
+    ) -> Result<CheckedBatch<T>, String> {
+        if batch.issuer != tr.pk_bytes
+            || batch.participant.node_id() != self.data.node_id
+            || self.is_poisoned()
+        {
+            return Err("wrong holder or issuer".into());
+        }
+        let inventory = prepared.bind(&mut batch.participant, material, &batch.decision)?;
+        self.evaluate(batch, tr, inventory)
+    }
+
+    fn evaluate<T: MpcTransport>(
+        &self,
+        mut batch: LocalBatch<T>,
+        tr: &PqKeyTranscript,
+        mut inventory: Inventory,
+    ) -> Result<CheckedBatch<T>, String> {
+        let p = &mut batch.participant;
         let winner = check_batch(
             p,
             &mut inventory,
             &batch.decision,
             tr,
             &batch.tbs,
-            b"",
+            batch.ctx,
             &batch.w1,
             batch.inputs,
         )?;
@@ -616,6 +703,7 @@ impl<E: Context> IsolatedSignerVault<E> {
                     decision: batch.decision,
                     winner: w,
                     tbs: batch.tbs,
+                    ctx: batch.ctx,
                 },
             })
         } else {
@@ -697,7 +785,7 @@ impl<E: Context> IsolatedSignerVault<E> {
             votes,
             tr,
             &checked.tbs,
-            b"",
+            checked.ctx,
             |expected| {
                 auth.call()?;
                 if expected != open {

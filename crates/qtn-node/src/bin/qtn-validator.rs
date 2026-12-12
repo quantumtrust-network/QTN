@@ -523,11 +523,18 @@ fn main() {
             Arc::clone(&state),
             archive_rx,
         );
-        let automaton = QtnSimplexAutomaton::new(Arc::clone(&state), bf_tx, Some(archive_tx));
+        let signed=state.lock().unwrap().canonical_snapshot().threshold_accounting.signed_genesis;
+        let automaton = QtnSimplexAutomaton::new(Arc::clone(&state), bf_tx, Some(archive_tx))
+            .with_slot_timer(context.child("slot_timer"));
         let _backfill = spawn_backfill_actor(context.child("backfill"), automaton.clone(), bf_rx);
 
         let mut timing = SimplexTimingConfig::default();
         timing.epoch = epoch;
+        if signed{
+            timing.leader_timeout=std::time::Duration::from_secs(4);
+            timing.certification_timeout=std::time::Duration::from_secs(6);
+            timing.skip_timeout=std::time::Duration::from_secs(12);
+        }
 
         let p2p_handle = p2p_net.start();
         let simplex_page_cache = CacheRef::new(NZU16!(16_384), NZUsize!(256));

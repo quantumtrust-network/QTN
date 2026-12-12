@@ -2,7 +2,7 @@
 
 [English](threshold-protocol-21.md) · [API 与线格式](api-reference.md#6-simplex-threshold-protocol-21) · [存储](storage-architecture-rfc.zh-CN.md)
 
-这是 v2.1 方案的开发版实现。线上协议版本为 21，存储格式为 13。新建网络使用独立的链标识、新密钥和空存储分区。已有密钥与消费日志必须一起保管。本版不提供旧数据迁移。
+这是 v2.1 方案的开发版实现。线上协议版本为 21，存储格式为 14。新建网络使用独立的链标识、新密钥和空存储分区。已有密钥与消费日志必须一起保管。本版不提供旧数据迁移。
 
 ## 执行与授权
 
@@ -56,10 +56,10 @@
 | --- | --- | --- |
 | A0 故障处理 | 同轮保留各端点错误，局部拒绝后更换材料，超时免罚 | 本地错误会终止尝试 |
 | A1 证明 | 绑定证明、份额证明、成对派生和定向投递重演 | 单次参数检查尚不能给出整个密钥寿命的安全界 |
-| A2 主动 MPC | 单参与者 VSS、全组一致打开、三元组牺牲、认证与跨域位，按层批量计算签名电路 | 分布式密钥生成和预处理库存尚未在独立进程中联调 |
+| A2 主动 MPC | 逐持份者 VSS、认证打开、牺牲检查、跨域位、分布式 DKG 与 18 槽生成路径 | 完整包预处理耗时和真实签发仍待验收 |
 | A3 协议状态 | 订单、执行锁、回执、到期退款、CRL 与历史证据 | 异步签发覆盖服务器、客户端与双用途 TLS。邮箱控制权证明尚未接入 |
-| A4 存储 | 格式 13、持久化日志、终局高水位、按条目存储的历史与冷启动 | 已测加密材料重启与过期，仍需逐步断电测试 |
-| A5 多进程 | 签名创世校验、提案、状态证明、独立终局验证及 CLI | 4 个本地验证者的实测走到期退款分支。完整 L2 服务仍未启用 |
+| A4 存储 | 格式 14、持久化日志、终局高水位、按条目存储的历史与冷启动 | 已测加密材料重启与过期，仍需逐步断电测试 |
+| A5 多进程 | 联署创世、独立签名进程、同根证明、链上自测、派生交付与重启 | 环回网络覆盖 4 个验证者和 13 名 vetKD 成员。未通过跨主机验收 |
 | A6 发布 | 独立验签门槛、开发模式隔离和测试脚本 | 旧参考路径退役以替代流程通过验收为前提，外部复核尚未完成 |
 
 ### 参考电路资源
@@ -82,16 +82,41 @@
 | PairSeedDerive | 128 | 122,438 | — | — |
 | VetKdShare | 4,096 | 274,187 | 5.85 | 14.46 |
 
+## 分布式仪式与签名进程
+
+1. 每个成员在自己的空目录执行 `qtn-signer --init-vault`。只交换节点编号、认证公钥、传输公钥和地址。所有成员核对同一份规范 CBOR `Network`。`Plan.width = 0` 要求届内全员参加 DKG，`key` 为新仪式标识。非零宽度要求已经装入对应签发密钥，`key` 为签发密钥标识，`number` 为递增包号。参考[可运行示例](../crates/qtn-node/examples/offline_ceremony.rs)。
+2. 在各自机器上执行 `--ceremony PLAN.cbor --vault-dir DIR`。双向 ML-KEM 随机量和 ML-DSA 身份签名绑定本次连接。帧按方向使用独立的 ChaCha20-Poly1305 密钥、递增轮号和转录本上下文。升次投递再按接收者加密。首次通信前先写启动日志，揭示联合挑战前先同步冻结根。所有参与者核对折叠、多项式关系和每份绑定证明。每个节点只把自己的份额和必要的委员会内部数据写入金库。
+3. 在独立核对创世摘要后执行 `--endorse-genesis FILE --expect-digest HEX --vault-dir DIR`。持份者匹配本地仪式、所有同槽密钥、承诺和配对根，持久化单一选择并输出 `GenesisMember` 票。验证者和在线工作进程仍须核验完整 `PublicGenesis` 和各角色联署。
+4. 使用 `--worker --vault-dir DIR --chain-id ID --genesis FILE --validators PK@IP:PORT,...`，签名 MPC 另需本地 `--mpc-peers PEERS.cbor`。仅明确指定 `--dev` 才允许 4–63 个环回验证者。通过[私有管道](api-reference.md#63-local-holder-interface)派发任务。每个节点独立向固定验证者请求签名报告并核验终局和同根证明。长时间证明生成后再次取证。调度端只能看到签署的结果和定向密文。
+5. 创世与换届均通过 `call_id = 0` 的 `AuthorizeCommitteeSelfTest` 入队，使用正常分配的正编号执行。测试固定链、槽、目标届、名单、挑战、轮换标识和序号。ML-DSA 签署专用上下文中的挑战，vetKD 使用一次性公开测试传输密钥并验证解密结果。测试不扣用户 Gas，每次 vetKD 授权照常计数。首测成功激活该槽，换届成功仅产生回执。激活交易还须复核冻结目标，消耗回执后切换。
+6. 签名每批先用 `Prepare` 为确定的 MPC 名单生成独立库存。`Allocate` 核实本地加密的 18 个槽。`Send` 与 `Receive` 后先联署 `ApproveLock`，等链上锁定再执行 `Evaluate`。仅持有全员开放票才可 `Release`。`Answer` 校验投诉人签名及保留路径，只回应一个收件者。库存、中间结果和待开放胜出槽均在内存中，重启作废。`Discard` 不撤销消费日志。
+
+纯算术采样采用[公开随机平方的方法](https://www.daimi.au.dk/~ivan/mpc.pdf#page=70)。生成短秘密时只公开随机平方与候选拒绝标志，拒绝零平方和大于 8 的四位候选。每个离线 nonce 槽在重采样前需要 25,600 个算术位、35,328 个跨域位和 198,144 个二进制三元组。校正公式测试覆盖全部 8,380,417 个余数，九方测试另检查电路边界值。该实现与 v2.1 中全程使用跨域位的采样基线不同，仍需独立论证。
+
 ## 运行与验证
 
 ```sh
 cargo test --release --workspace --all-targets
 cargo build --release --workspace --bins
-cargo build --release -p qtn-node --example threshold_dev_order
+cargo build --release -p qtn-node --example threshold_dev_order --example offline_ceremony
 python3 -B scripts/verify_lattice_security.py
 python3 -B scripts/e2e_acme_client.py
 python3 -B scripts/e2e_threshold_nodes.py
 cargo test --release --workspace --lib -- --test-threads=1 --nocapture threshold::tests::bind_proofs threshold::tests::sign_and_share vetkd_air::pair::pair_seed vetkd_air::share::vetkd_share
+```
+
+### 专用机器上的多进程验收
+
+**不要在日常工作机上运行以下两项验收。** 旧版同时启动 13 个 vetKD 证明进程，叠加 release 编译时，16 GiB 的测试机发生 watchdog 重启。新版本将折叠矩阵按行摘要，环回仪式固定 `proving_parallelism = 1`，每轮证明后等待全员确认。该限制只控制同时生成证明的人数，无法保证整机内存峰值。`--dev` 每个工作进程只允许预备一个在线槽。请在独立机器上设置进程组内存预算，一次只运行一个场景，避免同时编译。常规测试默认跳过 17 进程用例。以下命令用于独立验收，修改后的资源峰值尚待实测。
+
+```sh
+cargo test --release -j 1 -p qtn-node --test threshold_workers -- --ignored --test-threads=1
+```
+
+先停止其他测试，再单独运行密钥生成示例。它会启动 13 个进程。根密钥模式为 16 个。
+
+```sh
+./target/release/examples/offline_ceremony --run-isolated vetkd
 ```
 
 `qtn-core --serve --dev-single-host-direct-sign --dev` 运行独立的 ACME 模拟器。`qtn-validator` 通过 `--genesis <file>` 加载规范编码并经联署的 `PublicGenesis`。`--dev` 仅允许环回地址，单独使用为确定性网络，配合 `--genesis` 可运行 4–63 个验证者的联署测试网。此时创世和新鲜度都使用 `bft_quorum(N)`。共享网络禁止使用模拟器密钥。
@@ -103,6 +128,8 @@ cargo test --release --workspace --lib -- --test-threads=1 --nocapture threshold
 
 示例 URL 指向 `qtn-gateway`。CLI 只展示未经核验的响应。HTTP 202 仅表示受理。从终局订单获取实际调用编号，核验回执证明后才能使用结果。
 
-## 尚待完成
+## 实测与发布边界
 
-多进程测试通过网关向 4 个验证者提交签名的 vetKD 订单。独立验证程序按 Simplex 终局和 QMDB 状态根核验待办证明与过期回执，测试还覆盖重放拒绝、验证者重启、单次退回 50 Gas 和签名者状态接口。64 验证者故障测试使用模拟网络。[内存 vetKD 测试](../crates/qtn-node/tests/threshold_delivery.rs) 覆盖区块授权、9 份贡献的证明、联署不足拒绝、成功交付、客户端解密、重复拒绝和无秘密份额的跟随者重放。签名者守护进程报告 `signing_ready: false`，Profile P2 自测运行在单进程内。签名工作接口与认证 MPC 参考实现仍需完成分布式 DKG、离线材料生产、换届自测授权及 L2 网络调度。原有参考路径尚未退役。全规模签发、轮换及恢复、运行性能、自适应多次查询隐私、累计误差界和独立密码学复核仍待验证。
+[多进程测试](../crates/qtn-node/tests/threshold_workers.rs) 启动 4 个验证者与 13 个持份者，使用测试夹具预置的一次性份额。它覆盖激活前拒绝业务、联署创世自测、九份贡献和九人见证、持份者重启后拒绝重复会话、真实订单、客户端解密和主密钥两次计数。独立的网关测试覆盖过期、验证者重启及一次性退款。64 验证者故障测试使用模拟网络。DKG 示例单独创建空金库，仪式结束后销毁测试目录。
+
+HTTP 状态端继续报告 `signing_ready: false`。仍需用完整分布式库存完成 ICA 与根证书签发、跨机器轮换和断电恢复验收，验证真实性能及备份擦除。旧参考路径保留。自适应查询隐私、累计误差和独立密码学审计仍未完成。

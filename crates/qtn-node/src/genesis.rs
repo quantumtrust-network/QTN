@@ -138,6 +138,7 @@ impl PublicGenesis {
             || snapshot.threshold_accounting.ica_high_water != 0
             || snapshot.threshold_accounting.root_high_water != 0
             || !snapshot.threshold_accounting.crls.is_empty()
+            || !snapshot.threshold_accounting.ceremonies.is_empty()
             || !snapshot.threshold_accounting.rotation_seq.is_empty()
             || snapshot.committee_epochs.len() != 3
             || g.anchor.vetkd_mpk.threshold != 9
@@ -381,7 +382,7 @@ mod tests {
     }
 
     #[test]
-    fn signed_public_genesis_pins_all_roles_and_rebuilds_crl_orders() {
+    fn signed_public_genesis_pins_all_roles_and_requires_self_tests() {
         check_signed_genesis(64);
         check_signed_genesis(4);
     }
@@ -533,7 +534,7 @@ mod tests {
         };
         let block = apply(&mut primary);
         assert_eq!(block.header_hash(), apply(&mut replica).header_hash());
-        assert_eq!(primary.pending_syscalls.len(), 2);
+        assert!(primary.pending_syscalls.is_empty());
         let restored = loaded
             .instantiate_chain(&primary.export_ledger_snapshot())
             .unwrap();

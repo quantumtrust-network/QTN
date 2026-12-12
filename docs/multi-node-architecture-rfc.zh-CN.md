@@ -3,14 +3,14 @@
 **[English](multi-node-architecture-rfc.md) | [简体中文](multi-node-architecture-rfc.zh-CN.md)** · [白皮书](whitepaper.zh-CN.md) · [协议蓝图](blueprint.zh-CN.md) · [治理与权责规范](governance-and-roles.zh-CN.md) · [用户与开发者指南](user-guide.zh-CN.md) · [AccountId 规范](account-id-design.zh-CN.md) · [API 参考](api-reference.md)
 
 - **文档状态**：**全部实施完成（M1、M2、M3、M4 已全部落地 `main`）** — 已满足首个公开多主机测试网启动条件（外部独立审计与 Track A HSM / CCADB 认证作为主网上线门控）
-- **协议基线**：`qtn-core v0.5.0` + `qtn-zk v0.5.0` + `qtn-mpc v0.5.0` + `qtn-node v0.5.0`（`STORAGE_SCHEMA_VERSION = 13`，[RFC-002](storage-architecture-rfc.zh-CN.md) 四支柱存储架构）
+- **协议基线**：`qtn-core v0.5.0` + `qtn-zk v0.5.0` + `qtn-mpc v0.5.0` + `qtn-node v0.5.0`（`STORAGE_SCHEMA_VERSION = 14`，[RFC-002](storage-architecture-rfc.zh-CN.md) 四支柱存储架构）
 - **核心技术栈**：
   - **零知识证明后端**：**Plonky3**（纯 Rust 原生 Goldilocks + Poseidon2 AIR STARK；后量子、透明、无信任设置）
   - **多主机 BFT 共识、网络与存储**：**Commonware `2026.11.0`**（`commonware-consensus::simplex`、`commonware-p2p`、`commonware-runtime` 确定性与 `storage::faulty` 混沌仿真器、`commonware-storage` 四支柱 `qmdb::current` + `mmb::full` + `archive` + `fixed::Journal`）
   - **门限 Nonce 与拒绝采样**：业务分层降维 + **`arXiv:2601.20917` Profile P2** 零硬件信任离线 MPC（`crates/qtn-mpc`）
   - **公开测试网准出门控**：M1–M4 全量完工并通过确定性拜占庭仿真与多机故障注入验证后，直接上线首个零硬件信任公开多机测试网（跳过 TEE Profile P1 过渡）；外部第三方密码学审计与 Track A HSM / CCADB 认证仅作为主网上线门控。
 
-> 本文记录 M1–M4 的原型设计。[协议 21 实现说明](threshold-protocol-21.zh-CN.md) 列出当前执行路径与发布条件。生产签名服务仍未启用。
+> 本文记录 M1–M4 的原型设计。[协议 21 实现说明](threshold-protocol-21.zh-CN.md) 列出当前执行路径与发布条件。生产签名服务仍未启用。`qtn-signer --ceremony` 通过固定地址的认证 TCP 连接运行单次仪式。`--worker` 使用本地私有管道并独立向固定验证者查询终局。两个入口均不提供公网 HTTP 签名。
 
 ---
 
@@ -232,7 +232,7 @@ flowchart TB
    - 转发已实现的链和证明接口，包括 `/chain/threshold/*`。完整本地 ACME 与 PKI 接口由隔离的 `qtn-core` 模拟器运行。
    - 不持有任何私钥份额、不生成任何明文 nonce、不具备特权 `SystemOp` 改账权限，支持任意水平扩展。
 
-### 4.3 链上委员会 Epoch 与自动罚没状态机（`STORAGE_SCHEMA_VERSION = 13`）
+### 4.3 链上委员会 Epoch 与自动罚没状态机（`STORAGE_SCHEMA_VERSION = 14`）
 
 `QuantumTrustChain` 为每个受管门限密钥槽位（`Root`、`ICA`、`VetKD`）维护统一 `CommitteeEpochState`，纳入 `aux_root`、`replay_block` 与 `replay_simplex_block` 确定性重放：
 

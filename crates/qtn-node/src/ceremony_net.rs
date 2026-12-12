@@ -1,0 +1,770 @@
+//! Authenticated point-to-point MPC transport. The operator pins the whole
+//! peer list locally. Connections carry one session and have no resume mode.
+use crate::{mldsa_scheme::MlDsa65PrivateKey, signer_vault::SignerVaultData};
+use cbor2::Cbor;
+use chacha20poly1305::{
+    aead::{Aead, KeyInit, Payload},
+    ChaCha20Poly1305,
+};
+use fips203::{
+    ml_kem_768 as kem,
+    traits::{Decaps, Encaps, SerDes},
+};
+use qtn_core::{
+    p2p_node::{sign_threshold_vote, verify_threshold_vote},
+    ring::{os_seeded_rng, PK_BYTES},
+    threshold::Id,
+};
+use qtn_mpc::active::{
+    ceremony::{OfflineDelivery, Plan},
+    MpcTransport, Packet,
+};
+use qtn_zk::threshold::{hash, Hash};
+use rand::RngExt;
+use serde_bytes::{ByteArray, ByteBuf, Bytes};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::{Read, Write},
+    net::{SocketAddr, TcpListener, TcpStream},
+    time::{Duration, Instant},
+};
+use zeroize::Zeroizing;
+
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct Peer {
+    #[cbor(key = 1)]
+    pub auth: ByteArray<PK_BYTES>,
+    #[cbor(key = 2)]
+    pub transport: ByteBuf,
+    #[cbor(key = 3)]
+    pub addr: String,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct Network {
+    #[cbor(key = 1)]
+    pub plan: Plan,
+    #[cbor(key = 2)]
+    pub peers: BTreeMap<u32, Peer>,
+}
+impl Network {
+    pub fn root(peers: &BTreeMap<u32, Peer>) -> Result<Id, String> {
+        Ok(Id::new(hash("OfflineRoster", &peers)?))
+    }
+    pub fn validate(&self, local: &SignerVaultData) -> Result<Hash, String> {
+        let p = &self.plan;
+        let session = p.session()?;
+        let me = self.peers.get(&local.node_id).ok_or("unlisted identity")?;
+        let key = MlDsa65PrivateKey::from_seed_bytes(*local.auth_sk_seed);
+        if local.epoch != p.epoch
+            || local.key_slot != p.slot
+            || key.raw_pk_bytes() != &*me.auth
+            || local.kem_ek != me.transport
+            || !self.peers.keys().eq(p.participants.iter())
+            || p.roster_root != Self::root(&self.peers)?
+        {
+            return Err("wrong local ceremony or roster".into());
+        }
+        let (mut auth, mut kem, mut endpoints) =
+            (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+        for peer in self.peers.values() {
+            qtn_zk::validate_ml_kem_768_ek(&peer.transport)?;
+            let addr = peer
+                .addr
+                .parse::<SocketAddr>()
+                .map_err(|_| "invalid peer address")?;
+            if addr.ip().is_loopback() && p.proving_parallelism != 1 {
+                return Err("loopback ceremonies require one prover at a time".into());
+            }
+            if addr.port() == 0
+                || addr.ip().is_unspecified()
+                || !endpoints.insert(addr)
+                || !auth.insert(peer.auth)
+                || !kem.insert(&peer.transport)
+            {
+                return Err("invalid or duplicate ceremony peer".into());
+            }
+        }
+        Ok(session)
+    }
+}
+
+pub struct SealedDelivery {
+    pub keys: BTreeMap<u32, ByteBuf>,
+    pub secret: Zeroizing<[u8; kem::DK_LEN]>,
+}
+fn aead(key: &Hash) -> ChaCha20Poly1305 {
+    ChaCha20Poly1305::new(key.into())
+}
+impl OfflineDelivery for SealedDelivery {
+    fn seal(&self, receiver: u32, context: Hash, bytes: &[u8]) -> Result<Vec<u8>, String> {
+        let key = self.keys.get(&receiver).ok_or("unknown offline receiver")?;
+        let ek = kem::EncapsKey::try_from_bytes(
+            key.as_slice().try_into().map_err(|_| "wrong KEM size")?,
+        )
+        .map_err(|_| "invalid KEM key")?;
+        let (ss, ct) = ek
+            .try_encaps()
+            .map_err(|_| "offline encapsulation failed")?;
+        let ss = Zeroizing::new(ss.into_bytes());
+        let mut out = ct.into_bytes().to_vec();
+        let nonce = os_seeded_rng().random::<[u8; 12]>();
+        out.extend(nonce);
+        out.extend(
+            aead(&ss)
+                .encrypt(
+                    (&nonce).into(),
+                    Payload {
+                        msg: bytes,
+                        aad: &context,
+                    },
+                )
+                .map_err(|_| "offline encryption failed")?,
+        );
+        Ok(out)
+    }
+    fn open(&self, context: Hash, bytes: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
+        if !(kem::CT_LEN + 28..=512 * 1024).contains(&bytes.len()) {
+            return Err("wrong offline envelope size".into());
+        }
+        let dk = kem::DecapsKey::try_from_bytes(*self.secret)
+            .map_err(|_| "invalid local transport key")?;
+        let ct = kem::CipherText::try_from_bytes(bytes[..kem::CT_LEN].try_into().unwrap())
+            .map_err(|_| "invalid KEM ciphertext")?;
+        let ss = Zeroizing::new(
+            dk.try_decaps(&ct)
+                .map_err(|_| "decapsulation failed")?
+                .into_bytes(),
+        );
+        let nonce: [u8; 12] = bytes[kem::CT_LEN..kem::CT_LEN + 12].try_into().unwrap();
+        aead(&ss)
+            .decrypt(
+                (&nonce).into(),
+                Payload {
+                    msg: &bytes[kem::CT_LEN + 12..],
+                    aad: &context,
+                },
+            )
+            .map(Zeroizing::new)
+            .map_err(|_| "invalid offline ciphertext".into())
+    }
+}
+impl SealedDelivery {
+    pub fn for_network(config: &Network, v: &SignerVaultData) -> Result<Self, String> {
+        config.validate(v)?;
+        Ok(Self {
+            keys: config
+                .peers
+                .iter()
+                .map(|(&i, p)| (i, p.transport.clone()))
+                .collect(),
+            secret: Zeroizing::new(
+                v.kem_dk
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| "incorrect DK size")?,
+            ),
+        })
+    }
+}
+
+fn send(s: &mut TcpStream, bytes: &[u8]) -> Result<(), String> {
+    s.write_all(&(bytes.len() as u32).to_be_bytes())
+        .and_then(|_| s.write_all(bytes))
+        .map_err(|e| e.to_string())
+}
+fn receive(s: &mut TcpStream, limit: usize) -> Result<Vec<u8>, String> {
+    let mut header = [0u8; 4];
+    s.read_exact(&mut header).map_err(|e| e.to_string())?;
+    let len = u32::from_be_bytes(header) as usize;
+    if len == 0 || len > limit {
+        return Err("invalid network frame".into());
+    }
+    let mut buf = vec![0; len];
+    s.read_exact(&mut buf).map_err(|e| e.to_string())?;
+    Ok(buf)
+}
+struct Link {
+    stream: TcpStream,
+    tx: Zeroizing<Hash>,
+    rx: Zeroizing<Hash>,
+}
+pub struct Mesh {
+    id: u32,
+    session: Hash,
+    round: u64,
+    links: BTreeMap<u32, Link>,
+}
+impl Mesh {
+    pub fn connect(
+        net: &Network,
+        v: &SignerVaultData,
+        io: &SealedDelivery,
+    ) -> Result<Self, String> {
+        let session = net.validate(v)?;
+        Self::connect_for(net, v, io, session)
+    }
+
+    pub(crate) fn connect_for(
+        net: &Network,
+        v: &SignerVaultData,
+        io: &SealedDelivery,
+        session: Hash,
+    ) -> Result<Self, String> {
+        net.validate(v)?;
+        let id = v.node_id;
+        let listener = TcpListener::bind(&net.peers[&id].addr).map_err(|e| e.to_string())?;
+        listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+        let mut sockets = BTreeMap::new();
+        let start = Instant::now();
+        let retry = || -> Result<(), String> {
+            if start.elapsed() > Duration::from_secs(90) {
+                return Err("peer connection timeout".into());
+            }
+            std::thread::sleep(Duration::from_millis(40));
+            Ok(())
+        };
+        for (&i, peer) in net.peers.range(..id) {
+            let addr = peer.addr.parse().map_err(|_| "bad endpoint")?;
+            let mut s = loop {
+                if let Ok(s) = TcpStream::connect_timeout(&addr, Duration::from_secs(2)) {
+                    break s;
+                }
+                retry()?;
+            };
+            s.write_all(&id.to_be_bytes()).map_err(|e| e.to_string())?;
+            sockets.insert(i, s);
+        }
+        while sockets.len() + 1 < net.peers.len() {
+            match listener.accept() {
+                Ok((mut s, _)) => {
+                    s.set_nonblocking(false).map_err(|e| e.to_string())?;
+                    s.set_read_timeout(Some(Duration::from_secs(3)))
+                        .map_err(|e| e.to_string())?;
+                    let mut buf = [0; 4];
+                    s.read_exact(&mut buf).map_err(|e| e.to_string())?;
+                    let i = u32::from_be_bytes(buf);
+                    if i <= id || !net.peers.contains_key(&i) || sockets.insert(i, s).is_some() {
+                        return Err("unexpected peer".into());
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => retry()?,
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        let key = MlDsa65PrivateKey::from_seed_bytes(*v.auth_sk_seed);
+        let mut links = BTreeMap::new();
+        for (i, mut stream) in sockets {
+            stream.set_nodelay(true).map_err(|e| e.to_string())?;
+            stream
+                .set_read_timeout(Some(Duration::from_secs(180)))
+                .map_err(|e| e.to_string())?;
+            stream
+                .set_write_timeout(Some(Duration::from_secs(180)))
+                .map_err(|e| e.to_string())?;
+            let ctx = |a, b| hash("MpcLink", &(Id::new(session), a, b));
+            let random = Zeroizing::new(os_seeded_rng().random::<Hash>());
+            let sealed = io.seal(i, ctx(id, i)?, &*random)?;
+            let signed = |a, b, data: &[u8]| {
+                hash("MpcLinkProof", &(Id::new(session), a, b, Bytes::new(data)))
+            };
+            let sig = sign_threshold_vote(
+                id,
+                "MpcLinkProof",
+                &signed(id, i, &sealed)?,
+                key.raw_sk_bytes(),
+            )?;
+            send(&mut stream, &sealed)?;
+            send(&mut stream, &sig)?;
+            let other = receive(&mut stream, 2048)?;
+            let signature = receive(&mut stream, 4096)?;
+            verify_threshold_vote(
+                i,
+                "MpcLinkProof",
+                &signed(i, id, &other)?,
+                &signature,
+                &net.peers[&i].auth,
+            )?;
+            let remote = io.open(ctx(i, id)?, &other)?;
+            if remote.len() != 32 {
+                return Err("invalid link secret".into());
+            }
+            let derive = |a, b, x: &[u8], y: &[u8]| {
+                hash(
+                    "MpcLinkKey",
+                    &(Id::new(session), a, b, Bytes::new(x), Bytes::new(y)),
+                )
+                .map(Zeroizing::new)
+            };
+            let tx = derive(id, i, &*random, &remote)?;
+            let rx = derive(i, id, &remote, &*random)?;
+            links.insert(i, Link { stream, tx, rx });
+        }
+        Ok(Self {
+            id,
+            session,
+            round: 0,
+            links,
+        })
+    }
+}
+impl MpcTransport for Mesh {
+    fn exchange(&mut self, out: Vec<Packet>) -> Result<Vec<Packet>, String> {
+        if out.len() != 1 + self.links.len() {
+            return Err("wrong network roster".into());
+        }
+        self.round = self.round.checked_add(1).ok_or("network round overflow")?;
+        let mut nonce = [0u8; 12];
+        nonce[4..].copy_from_slice(&self.round.to_be_bytes());
+        let mut replies = Vec::new();
+        let mut last = 0;
+        for p in out {
+            let peer = p.receiver;
+            if p.sender != self.id
+                || peer <= last
+                || p.round != self.round
+                || p.session != self.session
+                || p.payload.len() > 256 * 1024
+                || p.signature.len() > 4096
+            {
+                return Err("invalid outbound MPC packet".into());
+            }
+            last = peer;
+            if peer == self.id {
+                replies.push(p);
+                continue;
+            }
+            let link = self.links.get_mut(&peer).ok_or("unknown transport peer")?;
+            let mut plain =
+                Zeroizing::new(Vec::with_capacity(2 + p.signature.len() + p.payload.len()));
+            plain.extend((p.signature.len() as u16).to_be_bytes());
+            plain.extend(p.signature);
+            plain.extend_from_slice(&p.payload);
+            let context = |a, b| {
+                hash(
+                    "MpcFrame",
+                    &(
+                        Id::new(self.session),
+                        a,
+                        b,
+                        self.round,
+                        p.domain,
+                        p.phase,
+                        Id::new(p.previous),
+                    ),
+                )
+            };
+            let data = aead(&link.tx)
+                .encrypt(
+                    (&nonce).into(),
+                    Payload {
+                        msg: &plain,
+                        aad: &context(self.id, peer)?,
+                    },
+                )
+                .map_err(|_| "MPC frame encryption")?;
+            let stream = &mut link.stream;
+            let read = |s: &mut TcpStream| receive(s, 256 * 1024 + 4114);
+            let ct = if self.id < peer {
+                send(stream, &data)?;
+                read(stream)?
+            } else {
+                let b = read(stream)?;
+                send(stream, &data)?;
+                b
+            };
+            let input = Zeroizing::new(
+                aead(&link.rx)
+                    .decrypt(
+                        (&nonce).into(),
+                        Payload {
+                            msg: &ct,
+                            aad: &context(peer, self.id)?,
+                        },
+                    )
+                    .map_err(|_| "bad MPC frame")?,
+            );
+            let n = u16::from_be_bytes(input.get(..2).ok_or("empty frame")?.try_into().unwrap())
+                as usize;
+            let signature = input
+                .get(2..2 + n)
+                .filter(|v| v.len() <= 4096)
+                .ok_or("bad packet signature size")?
+                .to_vec();
+            replies.push(Packet {
+                sender: peer,
+                receiver: self.id,
+                session: p.session,
+                previous: p.previous,
+                round: p.round,
+                domain: p.domain,
+                phase: p.phase,
+                signature,
+                payload: Zeroizing::new(input[2 + n..].to_vec()),
+            });
+        }
+        Ok(replies)
+    }
+}
+
+use crate::signer_vault::{ConsumedNonceFrame, IsolatedSignerVault, NonceTombstoneKind as Kind};
+use commonware_storage::Context;
+use qtn_core::{
+    committee::ThresholdKeySlot as Slot,
+    dkg::PqKeyTranscript,
+    ring::{compute_tr, expand_a, pk_encode, power2round_vec, NttPoly, Poly, K},
+    threshold::{Manifest, Votes},
+};
+use qtn_mpc::active::{ceremony::KeyOutput, LocalMpcParticipant};
+use zeroize::Zeroize;
+
+#[derive(Clone, PartialEq, Eq, Cbor)]
+pub struct StoredKey {
+    #[cbor(key = 1)]
+    pub chain: String,
+    #[cbor(key = 2)]
+    pub key_id: Id,
+    #[cbor(key = 3)]
+    pub transcript_root: Id,
+    #[cbor(key = 4)]
+    pub roster: BTreeMap<u32, Id>,
+    #[cbor(key = 5)]
+    rho: Id,
+    #[cbor(key = 6)]
+    full: Vec<u32>,
+    #[cbor(key = 7)]
+    output: Id,
+}
+impl Drop for StoredKey {
+    fn drop(&mut self) {
+        self.full.zeroize();
+    }
+}
+impl StoredKey {
+    pub fn signing_transcript(
+        &self,
+        slot: Slot,
+        epoch: u64,
+    ) -> Result<Box<PqKeyTranscript>, String> {
+        if slot == Slot::VetKd
+            || self.full.len() != K * 256
+            || self.full.iter().any(|&x| x >= qtn_core::ring::Q as u32)
+        {
+            return Err("missing committee-internal signing transcript".into());
+        }
+        let t_full =
+            std::array::from_fn(|i| Poly(std::array::from_fn(|j| self.full[i * 256 + j] as i32)));
+        let (t1, t0) = power2round_vec(&t_full);
+        let pk_bytes = pk_encode(&self.rho, &t1);
+        if hash("IssuerKey", &Bytes::new(&pk_bytes))? != *self.key_id {
+            return Err("wrong stored issuer".into());
+        }
+        let f = if slot == Slot::Root { 5 } else { 4 };
+        Ok(Box::new(PqKeyTranscript {
+            key_id: hex::encode(*self.key_id),
+            threshold: 2 * f + 1,
+            num_parties: 3 * f + 1,
+            generation: epoch,
+            dealer_count: 3 * f + 1,
+            rho: *self.rho,
+            a_hat: expand_a(&self.rho),
+            t1,
+            t_full,
+            t0,
+            pk_bytes,
+            tr: compute_tr(&pk_bytes),
+            pedersen_b_hat: [[NttPoly::ZERO; K]; K],
+            s1_commitments: BTreeMap::new(),
+        }))
+    }
+}
+
+#[derive(Cbor)]
+pub enum PublicOutput {
+    Dkg {
+        #[cbor(key = 1)]
+        plan: Plan,
+        #[cbor(key = 2)]
+        public_key: ByteBuf,
+        #[cbor(key = 3)]
+        commitments: BTreeMap<u32, Id>,
+        #[cbor(key = 4)]
+        pairs: BTreeMap<(u32, u32), Id>,
+        #[cbor(key = 5)]
+        transcript: Id,
+        #[cbor(key = 6)]
+        votes: Votes,
+    },
+    Bundle {
+        #[cbor(key = 1)]
+        plan: Plan,
+        #[cbor(key = 7)]
+        manifest: Manifest,
+        #[cbor(key = 8)]
+        leaves: Vec<qtn_core::signing_batch::SlotLeaf>,
+        #[cbor(key = 9)]
+        holder: u32,
+        #[cbor(key = 10)]
+        confirmation: ByteBuf,
+    },
+}
+impl Network {
+    pub async fn execute<E: Context>(
+        &self,
+        v: &mut IsolatedSignerVault<E>,
+        pass: &[u8],
+    ) -> Result<PublicOutput, String> {
+        let session = self.validate(&v.data)?;
+        let plan = &self.plan;
+        let f = if plan.slot == Slot::Root { 5 } else { 4 };
+        let key = MlDsa65PrivateKey::from_seed_bytes(*v.data.auth_sk_seed);
+        let node = v.data.node_id;
+        let roster = self
+            .peers
+            .iter()
+            .map(|(&i, peer)| {
+                Ok((
+                    i,
+                    Id::new(hash("OfflinePeer", &(i, &peer.auth, &peer.transport))?),
+                ))
+            })
+            .collect::<Result<BTreeMap<_, _>, String>>()?;
+        let tr = if plan.width == 0 {
+            if !v.data.share_coeffs.is_empty() || v.data.offline.is_some() {
+                return Err("DKG needs an unprovisioned vault".into());
+            }
+            None
+        } else {
+            let stored = v.data.offline.as_ref().ok_or("unprovisioned signing key")?;
+            if stored.chain != plan.chain
+                || stored.key_id != plan.key
+                || roster.iter().any(|(i, k)| stored.roster.get(i) != Some(k))
+            {
+                return Err("untrusted offline peers".into());
+            }
+            Some(stored.signing_transcript(plan.slot, plan.epoch)?)
+        };
+        let io = SealedDelivery::for_network(self, &v.data)?;
+        let start = ConsumedNonceFrame {
+            kind: Kind::OfflineStart,
+            key_slot: plan.slot,
+            epoch: plan.epoch,
+            primary_id: plan.number,
+            sub_slot: 0,
+            bitmap: 0,
+            key_id: *plan.key,
+            request_digest: session,
+            binding_digest: *plan.roster_root,
+        };
+        v.record_authorized(start).await?;
+        let mesh = Mesh::connect(self, &v.data, &io)?;
+        let keys = self.peers.iter().map(|(&i, p)| (i, *p.auth)).collect();
+        let actor = LocalMpcParticipant::new(
+            node,
+            f,
+            session,
+            keys,
+            Zeroizing::new(*key.raw_sk_bytes()),
+            mesh,
+        )?;
+        let journal_vault = &mut *v;
+        let journal = move |root| async move {
+            journal_vault
+                .record_authorized(ConsumedNonceFrame {
+                    kind: Kind::OfflineFreeze,
+                    binding_digest: root,
+                    ..start
+                })
+                .await
+                .map(|_| ())
+        };
+        if let Some(tr) = tr {
+            let bundle = actor.distributed_nonces(plan, &io, &tr, journal).await?;
+            let (manifest, leaves) = (bundle.manifest, bundle.leaves);
+            v.stage_nonce_bundle(*plan.key, &manifest, &leaves, bundle.nonces)
+                .await?;
+            let digest = hash("BundleStored", &(plan, &manifest))?;
+            let confirmation =
+                sign_threshold_vote(node, "BundleStored", &digest, key.raw_sk_bytes())?;
+            Ok(PublicOutput::Bundle {
+                plan: plan.clone(),
+                manifest,
+                leaves,
+                holder: node,
+                confirmation,
+            })
+        } else {
+            let mut result = actor.distributed_dkg(plan, &io, journal).await?;
+            let (public_key, key_id, rho, full) = match result.public {
+                KeyOutput::Signing(tr) => {
+                    let public = ByteBuf::from(tr.pk_bytes.to_vec());
+                    let full = tr
+                        .t_full
+                        .iter()
+                        .flat_map(|p| p.0.map(|v| v as u32))
+                        .collect::<Vec<_>>();
+                    let id = Id::new(hash("IssuerKey", &public)?);
+                    (public, id, Id::new(tr.rho), full)
+                }
+                KeyOutput::VetKd(m) => (
+                    ByteBuf::from(cbor2::to_canonical_vec(&m).map_err(|e| e.to_string())?),
+                    Id::new(m.master_key_id()?),
+                    m.rho_ibe,
+                    Vec::new(),
+                ),
+            };
+            let mut data = v.data.clone();
+            data.share_coeffs = std::mem::take(&mut result.share.coeffs);
+            data.share_salt = Id::new(result.share.salt);
+            data.pairwise_seeds = result
+                .book
+                .peer_seeds
+                .iter()
+                .map(|(&i, &x)| (i, Id::new(x)))
+                .collect();
+            let output = Id::new(hash(
+                "CommitteeKeys",
+                &(&public_key, &result.commitments, &result.pair_roots),
+            )?);
+            data.offline = Some(StoredKey {
+                chain: plan.chain.clone(),
+                key_id,
+                transcript_root: result.commitment_root,
+                roster,
+                rho,
+                full,
+                output,
+            });
+            v.install_dkg(data, pass).await?;
+            Ok(PublicOutput::Dkg {
+                plan: plan.clone(),
+                public_key,
+                commitments: result.commitments,
+                pairs: result.pair_roots,
+                transcript: result.commitment_root,
+                votes: result.votes,
+            })
+        }
+    }
+}
+
+/// Authorize exactly the operator-pinned genesis. Validator signatures,
+/// unrelated roles and the complete snapshot are checked independently by
+/// PublicGenesis::load before any online action.
+impl<E: Context> IsolatedSignerVault<E> {
+    pub async fn endorse_genesis(&mut self, bytes: &[u8], pinned: Hash) -> Result<ByteBuf, String> {
+        use qtn_core::{
+            chain_kernel::ChainLedgerSnapshot,
+            stable_codec::{from_compact_slice, to_canonical_compact_vec},
+        };
+        let g: crate::genesis::PublicGenesis = qtn_zk::threshold::decode(bytes, 8 * 1024 * 1024)?;
+        let slot = self.data.key_slot;
+        let node = self.data.node_id;
+        let local = self.data.offline.as_ref().ok_or("no completed DKG")?;
+        if g.version != 21
+            || g.schema != qtn_core::storage::STORAGE_SCHEMA_VERSION
+            || g.digest()? != pinned
+            || g.anchor.chain_id != local.chain
+            || g.dkg_transcripts.get(&slot) != Some(&local.transcript_root)
+            || self.data.epoch != 1
+        {
+            return Err("unrecognized genesis or DKG".into());
+        }
+        let snap: ChainLedgerSnapshot = from_compact_slice(&g.snapshot)?;
+        if snap.height != 0
+            || snap.chain_id != local.chain
+            || !snap.threshold_accounting.signed_genesis
+            || !snap.threshold_accounting.ceremonies.is_empty()
+            || to_canonical_compact_vec(&snap)? != g.snapshot.as_slice()
+        {
+            return Err("invalid genesis snapshot".into());
+        }
+        let state = &snap
+            .committee_epochs
+            .iter()
+            .find(|(s, _)| *s == slot)
+            .ok_or("missing slot")?
+            .1;
+        let regs: BTreeMap<_, _> = snap.l2_signers.into_iter().collect();
+        qtn_core::threshold::Roster {
+            state,
+            registrations: &regs,
+        }
+        .root()?;
+        let output = Id::new(hash(
+            "CommitteeKeys",
+            &(
+                &state.public_key_bytes,
+                &state.share_commitments,
+                &state.pairwise_seed_commitments,
+            ),
+        )?);
+        if output != local.output
+            || state.pending_reshare.is_some()
+            || state.members.len() != local.roster.len()
+            || slot == Slot::VetKd
+                && (g.anchor.vetkd_mpk.master_key_id()? != *local.key_id
+                    || state.pair_versions.len() != 78
+                    || state.pair_versions.values().any(|&x| x != 1))
+        {
+            return Err("genesis differs from the agreed DKG".into());
+        }
+        let mut identity = None;
+        for (&i, account) in &state.members {
+            let mut reg = regs.get(account).ok_or("missing member")?.clone();
+            if let Some(ek) = state.transport_keys.get(&i) {
+                reg.kem_ek = ek.clone();
+            }
+            let tag = Id::new(hash("OfflinePeer", &(i, &reg.auth_pk, &reg.kem_ek))?);
+            if !reg.active || local.roster.get(&i) != Some(&tag) {
+                return Err("genesis peer mismatch".into());
+            }
+            if i == node {
+                identity = Some(
+                    self.local_identity(&local.chain, local.key_id, state, &reg)?
+                        .1,
+                );
+            }
+        }
+        let key = identity.ok_or("not a genesis member")?;
+        let message = hash("GenesisMember", &(Id::new(pinned), slot.tag_byte(), node))?;
+        self.pin_approval(ConsumedNonceFrame {
+            kind: Kind::GenesisApproval,
+            key_slot: slot,
+            epoch: 1,
+            primary_id: 1,
+            sub_slot: 0,
+            bitmap: 0,
+            key_id: *local.key_id,
+            request_digest: pinned,
+            binding_digest: message,
+        })
+        .await?;
+        sign_threshold_vote(node, "GenesisMember", &message, key.raw_sk_bytes())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn delivery_is_scoped_to_the_exact_recipient_and_session() {
+        let a = SignerVaultData::generate_fresh(1, Slot::Ica, 1, vec![], vec![], BTreeMap::new());
+        let b = SignerVaultData::generate_fresh(2, Slot::Ica, 1, vec![], vec![], BTreeMap::new());
+        let io = |v: &SignerVaultData| SealedDelivery {
+            keys: BTreeMap::from([(1, a.kem_ek.clone()), (2, b.kem_ek.clone())]),
+            secret: Zeroizing::new(v.kem_dk.as_slice().try_into().unwrap()),
+        };
+        let sender = io(&a);
+        let receiver = io(&b);
+        let ctx = [8; 32];
+        let mut sealed = sender.seal(2, ctx, b"private point").unwrap();
+        assert!(sender.open(ctx, &sealed).is_err());
+        assert!(receiver.open([9; 32], &sealed).is_err());
+        assert_eq!(
+            receiver.open(ctx, &sealed).unwrap().as_slice(),
+            b"private point"
+        );
+        *sealed.last_mut().unwrap() ^= 1;
+        assert!(receiver.open(ctx, &sealed).is_err());
+    }
+}

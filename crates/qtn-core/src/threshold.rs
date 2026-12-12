@@ -18,6 +18,9 @@ use qtn_zk::threshold::{batch_slots, hash, Hash, VERSION};
 use serde_bytes::{ByteArray, ByteBuf, Bytes};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+#[path = "threshold_ceremony.rs"]
+mod ceremony;
+pub use ceremony::*;
 pub type Id = ByteArray<32>;
 pub const TTL: u64 = 150;
 pub const ATTEMPT_TTL: u64 = 30;
@@ -67,6 +70,8 @@ pub struct Accounting {
     pub signed_genesis: bool,
     #[cbor(key = 6)]
     pub crls: BTreeMap<Slot, crate::orders::CrlHead>,
+    #[cbor(key = 7)]
+    pub ceremonies: BTreeMap<Slot, CeremonyState>,
 }
 
 impl Accounting {
@@ -82,6 +87,7 @@ impl Accounting {
             root_high_water: 0,
             signed_genesis: false,
             crls: BTreeMap::new(),
+            ceremonies: BTreeMap::new(),
             rotation_seq: BTreeMap::new(),
         }
     }
@@ -90,6 +96,19 @@ impl Accounting {
             || self.master.limit != MASTER_LIMIT
             || self.master.used > MASTER_LIMIT
             || self.crls.contains_key(&Slot::VetKd)
+            || !self.signed_genesis && !self.ceremonies.is_empty()
+            || self.ceremonies.iter().any(|(&slot, s)| {
+                s.sequence == 0
+                    || s.active_epoch > s.sequence
+                    || s.passed_rotation.as_ref().is_some_and(|p| {
+                        s.active_epoch == 0
+                            || p.target.slot != slot
+                            || s.active_epoch.checked_add(1) != Some(p.target.epoch)
+                            || p.target.sequence != s.sequence
+                            || p.target.rotation.is_none()
+                            || *p.receipt == [0; 32]
+                    })
+            })
         {
             return Err("invalid threshold accounting".into());
         }
@@ -243,6 +262,8 @@ pub struct PendingSyscallEntry {
     pub fee_digest: Id,
     #[cbor(key = 12)]
     pub crl: Option<crate::orders::CrlOrder>,
+    #[cbor(key = 13)]
+    pub self_test: Option<TestTarget>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
@@ -271,6 +292,10 @@ pub struct VetKdAggregatedReceipt {
 
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub enum Action {
+    AuthorizeCommitteeSelfTest {
+        #[cbor(key = 9)]
+        grant: TestGrant,
+    },
     BeginSigningAttempt {
         #[cbor(key = 1)]
         manifest: Manifest,
@@ -435,7 +460,7 @@ impl Call {
         let spent = match self {
             Self::VetKdDerive {
                 execution: Some(e), ..
-            } => u64::from(e.next_attempt)
+            } if e.self_test.is_none() => u64::from(e.next_attempt)
                 .checked_mul(crate::chain_kernel::GAS_COST_PQ_VETKD / 5)
                 .ok_or("vetKD charge overflow")?,
             _ => 0,
@@ -534,6 +559,7 @@ impl Call {
             spec,
             fee_digest,
             crl: None,
+            self_test: None,
         });
         Ok(())
     }
@@ -573,6 +599,7 @@ impl Call {
             spec: None,
             fee_digest: Id::new([0; 32]),
             crl: Some(order),
+            self_test: None,
         };
         Ok(Self::ThresholdX509Sign {
             call_id,
@@ -593,6 +620,9 @@ impl Call {
     ) -> Result<(), String> {
         let e = self.execution().ok_or("missing protocol state")?;
         let c = &e.context;
+        if let Some(test) = &e.self_test {
+            return self.validate_test(chain, usage, e, test);
+        }
         if let Some(order) = &e.crl {
             if !usage.signed_genesis
                 || c.version != VERSION
@@ -837,7 +867,20 @@ impl PendingSyscallEntry {
                 return Err("stale attempt".into());
             }
         }
+        if let Some(test) = &self.self_test {
+            if test.epoch != r.state.epoch
+                || test.roster_root != r.root()?
+                || test.slot != c.key_slot
+            {
+                return Err("mismatched self-test roster".into());
+            }
+        } else {
+            usage.require_active(Some(r.state), c.key_slot)?;
+        }
         match action {
+            Action::AuthorizeCommitteeSelfTest { .. } => {
+                return Err("self-test grant must allocate a new order".into())
+            }
             Action::AuthorizeVetKdAttempt { signers, votes } => {
                 if c.key_slot != Slot::VetKd
                     || self.current().is_some()
@@ -1062,7 +1105,7 @@ impl PendingSyscallEntry {
                         .map_err(|_| "bad issuer key")?,
                 )
                 .map_err(|_| "bad issuer key")?;
-                if !pk.verify(tbs_der, sig, b"") {
+                if !pk.verify(tbs_der, sig, call.signing_context()) {
                     return Err("FIPS 204 verification failed".into());
                 }
                 let ack = hash(
@@ -1081,6 +1124,13 @@ impl PendingSyscallEntry {
                     Some(&s.participants),
                     false,
                 )?;
+                if let Some(test) = &self.self_test {
+                    return Ok(Some(Receipt::CommitteeTestPassed {
+                        call_id: c.call_id,
+                        completed_height: h,
+                        proof: Id::new(hash("TestPassed", &(test, c.call_id, h, action))?),
+                    }));
+                }
                 if let Some(crl) = &self.crl {
                     if usage
                         .crls
@@ -1454,7 +1504,25 @@ mod tests {
 
     #[test]
     fn release_needs_unanimous_open_and_threshold_ack_at_deadline() {
+        release_with_context(false);
+    }
+
+    #[test]
+    fn signed_genesis_and_rotation_require_dedicated_test_and_frozen_roster() {
+        release_with_context(true);
+    }
+
+    fn release_with_context(is_test: bool) {
+        use crate::committee::{CommitteeEpochPhase, ReshareSession};
         use fips204::traits::Signer;
+        let master = crate::pq_vetkd::PqVetKdMasterPublicKey {
+            rho_ibe: Id::new([11; 32]),
+            p0_master: vec![],
+            p1_master: vec![],
+            threshold: 9,
+            num_parties: 13,
+            dealer_count: 13,
+        };
         let (mut state, regs, keys) = members(Slot::Ica);
         let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&[91; 32]);
         let pk = pk.into_bytes();
@@ -1464,16 +1532,57 @@ mod tests {
             registrations: &regs,
         };
         let mut usage = Accounting::genesis([44; 32]);
-        let mut call = base_call();
-        call.enqueue(
-            "test",
-            &usage,
-            &pk,
-            None,
-            151,
-            (call.caller_account(), Id::new([22; 32])),
-        )
-        .unwrap();
+        let mut call = if is_test {
+            usage.signed_genesis = true;
+            assert!(usage.require_active(Some(&state), Slot::Ica).is_err());
+            let target = TestTarget::next("test", &usage, &state, &regs, 1).unwrap();
+            let mut grant = TestGrant {
+                target,
+                ciphertext: None,
+                votes: Votes::new(),
+            };
+            let ids: Vec<_> = (1..=9).collect();
+            grant.votes = sign(
+                "AuthorizeCommitteeSelfTest",
+                &grant.digest().unwrap(),
+                &ids[..8],
+                &keys,
+            );
+            assert!(grant
+                .verify("test", 1, &usage, &state, &regs, &master)
+                .is_err());
+            grant.votes = sign(
+                "AuthorizeCommitteeSelfTest",
+                &grant.digest().unwrap(),
+                &ids,
+                &keys,
+            );
+            grant
+                .verify("test", 1, &usage, &state, &regs, &master)
+                .unwrap();
+            assert!(grant
+                .verify("foreign", 1, &usage, &state, &regs, &master)
+                .is_err());
+            let call = grant.enqueue("test", 1, 1, &mut usage).unwrap();
+            assert!(grant
+                .verify("test", 1, &usage, &state, &regs, &master)
+                .is_err());
+            call.validate_pending("test", &usage, &pk).unwrap();
+            call
+        } else {
+            base_call()
+        };
+        if !is_test {
+            call.enqueue(
+                "test",
+                &usage,
+                &pk,
+                None,
+                151,
+                (call.caller_account(), Id::new([22; 32])),
+            )
+            .unwrap();
+        }
         let mut e = call.execution().unwrap().clone();
         let holders: Vec<_> = (1..=10).collect();
         let manifest = Manifest {
@@ -1535,13 +1644,16 @@ mod tests {
         let decision = Id::new(hash("SigningDecision", d).unwrap());
         let checks_root = Id::new([123; 32]);
         let open = hash("OpenWinner", &(decision, 0u8, checks_root)).unwrap();
-        let sig = sk.try_sign(&[1, 2, 3], b"").unwrap();
+        let Call::ThresholdX509Sign { tbs_der, .. } = &call else {
+            panic!()
+        };
+        let sig = sk.try_sign(tbs_der, call.signing_context()).unwrap();
         let ack = hash(
             "ReleaseAck",
             &(
                 decision,
                 0u8,
-                Bytes::new(&Sha256::digest([1, 2, 3])),
+                Bytes::new(&Sha256::digest(tbs_der)),
                 Bytes::new(&Sha256::digest(sig)),
             ),
         )
@@ -1573,6 +1685,87 @@ mod tests {
         assert!(submit(150, x.clone()).is_err());
         x.signature[100] ^= 1;
         assert!(submit(152, x.clone()).is_err());
+        if is_test {
+            let mut wrong = x.clone();
+            wrong.signature = ByteBuf::from(sk.try_sign(tbs_der, b"").unwrap().to_vec());
+            assert_eq!(
+                submit(151, wrong).unwrap_err(),
+                "FIPS 204 verification failed"
+            );
+            let done = submit(151, x.clone()).unwrap().unwrap();
+            let test = e.self_test.as_ref().unwrap();
+            let action = Action::DeliverSigningReceipt { signing: x };
+            assert_eq!(
+                call.finish_test(test, &mut usage, &master, 151, &action)
+                    .unwrap(),
+                done
+            );
+            usage.require_active(Some(&state), Slot::Ica).unwrap();
+            assert!(TestTarget::next("test", &usage, &state, &regs, 152).is_err());
+
+            let rotation = Id::new([99; 32]);
+            state.pending_reshare = Some(ReshareSession {
+                rotation_id: Some(rotation),
+                target_epoch: 2,
+                attempt: 1,
+                target_threshold: 9,
+                target_members: state.members.clone(),
+                new_share_commitments: state.share_commitments.clone(),
+                transport_keys: state
+                    .members
+                    .iter()
+                    .map(|(&i, a)| (i, regs[a].kem_ek.clone()))
+                    .collect(),
+                phase: CommitteeEpochPhase::SelfTest {
+                    deadline_height: 500,
+                },
+                qualified_dealers: (1..=9).collect(),
+                dealings: BTreeMap::new(),
+                complaints: vec![],
+                target_pairs: BTreeMap::new(),
+                target_pair_versions: BTreeMap::new(),
+                test_message_digest: Id::new([98; 32]),
+            });
+            let target = TestTarget::next("test", &usage, &state, &regs, 152).unwrap();
+            assert_ne!(target.challenge, test.challenge);
+            assert!(TestTarget::next("test", &usage, &state, &regs, 501).is_err());
+            let next = TestGrant {
+                target: target.clone(),
+                ciphertext: None,
+                votes: Votes::new(),
+            }
+            .enqueue("test", 152, 2, &mut usage)
+            .unwrap();
+            assert_eq!(
+                target
+                    .resolve("test", &usage, &state, &regs, 153)
+                    .unwrap()
+                    .epoch,
+                2
+            );
+            assert!(TestTarget::check_pass("test", &usage, &state, &regs, 153, &[0; 32]).is_err());
+            // Model the activation guard after the receipt verification tested above.
+            let Receipt::CommitteeTestPassed { proof, .. } = next
+                .finish_test(&target, &mut usage, &master, 160, &action)
+                .unwrap()
+            else {
+                panic!()
+            };
+            assert!(usage.active(Slot::Ica, 1));
+            assert!(!usage.active(Slot::Ica, 2));
+            TestTarget::check_pass("test", &usage, &state, &regs, 161, &proof[..]).unwrap();
+            assert!(TestTarget::check_pass("test", &usage, &state, &regs, 161, &[0; 32]).is_err());
+            state
+                .pending_reshare
+                .as_mut()
+                .unwrap()
+                .new_share_commitments
+                .insert(1, Id::new([91; 32]));
+            assert!(
+                TestTarget::check_pass("test", &usage, &state, &regs, 161, &proof[..]).is_err()
+            );
+            return;
+        }
         assert!(matches!(
             submit(151, x).unwrap(),
             Some(Receipt::X509CertificateIssued { .. })

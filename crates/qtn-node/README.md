@@ -65,4 +65,4 @@ Inspect full CLI options (`--page-cache-mb`, `--archive-mode`, `--threads`, etc.
 
 ## [Threshold protocol 21](../../docs/threshold-protocol-21.md)
 
-Provide signed `--genesis` for the public 64-validator configuration. Loopback `--dev` selects deterministic genesis or, with `--genesis`, a signed 4–63 validator test network. The signer daemon serves health and vault status only. The `signer_worker` library requires fresh proofs and an external MPC transport.
+Provide signed `--genesis` for the public 64-validator configuration. Loopback `--dev` selects deterministic genesis or, with `--genesis`, a signed 4–63 validator test network. The HTTP daemon serves health and vault status. Use `--ceremony` for a pinned one-shot mesh, `--endorse-genesis` to approve a checked genesis digest and `--worker` for private supervised jobs. The worker independently fetches validator reports and Current proofs. Production signing remains disabled.

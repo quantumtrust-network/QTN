@@ -167,7 +167,7 @@ QuantumTrust 已移除 PoW 挖矿能耗损耗，采用 **E-RoT（均衡信任根
 
 ### 3.1 `qtn-core --serve` 参数一览
 
-即使传入 `--dev`，模拟器仍需显式启用 `--dev-single-host-direct-sign`。首次运行请使用空目录。[多进程说明](threshold-protocol-21.zh-CN.md) 包含 `--genesis`、签名者状态和异步订单的提交与查询方式。 仅环回联署测试网可用 `--dev --genesis <file>` 配置 4–63 个验证者。公开网络仍需 64 人。vetKD 订单失败时从可退的 50 Gas 中减去每次终局授权消耗的 10 Gas。
+即使传入 `--dev`，模拟器仍需显式启用 `--dev-single-host-direct-sign`。首次运行请使用空目录。[多进程说明](threshold-protocol-21.zh-CN.md) 包含 `--genesis`、签名者状态和异步订单的提交与查询方式。 仅环回联署测试网可用 `--dev --genesis <file>` 配置 4–63 个验证者。公开网络仍需 64 人。vetKD 订单失败时从可退的 50 Gas 中减去每次终局授权消耗的 10 Gas。先核对本地方案再运行 `--ceremony`，核实创世摘要后才执行 `--endorse-genesis`。`--worker` 仅供可信本地调度器使用。确认目标密钥槽通过自测后再提交业务。
 
 默认即为**安全配置**：公网 DNS HTTP-01（含 SSRF 屏蔽）、CAA 校验、无水龙头、无欢迎赠送、无 EAB 密钥。
 
@@ -410,7 +410,7 @@ PK_DIGEST=$(curl -s http://127.0.0.1:18880/chain/status | python3 -c 'import jso
 ```text
 <data-dir>/
 ├── devnet_keys.cbor      # 权限 0600、原子写入；32B 创世种子（各密钥由域分离子种子派生）+ 创世根/ICA 证书（严禁用于生产！）
-├── state.cbor            # 原子写入（.tmp + fsync + rename）的 RFC 8949 规范 CBOR 全量快照（schema_version = 13）
+├── state.cbor            # 原子写入（.tmp + fsync + rename）的 RFC 8949 规范 CBOR 全量快照（schema_version = 14）
 └── wal/
     ├── replica-1.wal     # 每副本独立 fsync 追加墓碑日志（B:<bundle_id> / V:<vetkd_session>）
     ├── ...

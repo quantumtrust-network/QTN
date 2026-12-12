@@ -957,52 +957,89 @@ impl QtnConsensusState {
         state: &Mutex<Self>,
         cmd: qtn_core::threshold::Command,
     ) -> Result<bool, String> {
-        let snap = {
+        let (snap, master) = {
             let st = state.lock().map_err(|_| "consensus unavailable")?;
             if !st.may_enqueue(&cmd)? {
                 return Ok(false);
             }
-            Arc::clone(&st.canonical_snapshot)
-        };
-        let call = snap
-            .pending_syscalls
-            .iter()
-            .find(|c| c.call_id() == cmd.call_id)
-            .ok_or("unknown threshold order")?;
-        let e = call.execution().ok_or("inactive threshold order")?;
-        let slot = e.context.key_slot;
-        let (_, committee) = snap
-            .committee_epochs
-            .iter()
-            .find(|(s, _)| *s == slot)
-            .ok_or("inactive committee")?;
-        let members: BTreeSet<_> = committee.members.values().copied().collect();
-        let registrations = snap
-            .l2_signers
-            .iter()
-            .filter(|(k, _)| members.contains(k))
-            .cloned()
-            .collect();
-        let roster = qtn_core::threshold::Roster {
-            state: committee,
-            registrations: &registrations,
+            (
+                Arc::clone(&st.canonical_snapshot),
+                Arc::clone(&st.template.vetkd_mpk),
+            )
         };
         let height = snap.height.checked_add(1).ok_or("height overflow")?;
-        let mut tbs = None;
-        if let (Some(crl), qtn_core::threshold::Action::DeliverSigningReceipt { .. }) =
-            (&e.crl, &cmd.action)
-        {
-            let entries =
-                crl.entries_from_snapshot(&snap.smt_snapshot, e.context.enqueued_height)?;
-            tbs = Some(crl.reconstruct(&entries)?);
+        if let qtn_core::threshold::Action::AuthorizeCommitteeSelfTest { grant } = &cmd.action {
+            let slot = grant.target.slot;
+            if cmd.call_id != 0
+                || snap.pending_syscalls.iter().any(|q| {
+                    q.execution()
+                        .and_then(|e| e.self_test.as_ref())
+                        .is_some_and(|t| t.slot == slot)
+                })
+            {
+                return Err("invalid or duplicate ceremony grant".into());
+            }
+            let (_, state) = snap
+                .committee_epochs
+                .iter()
+                .find(|(s, _)| *s == slot)
+                .ok_or("missing committee")?;
+            let regs = snap.l2_signers.iter().cloned().collect();
+            grant.verify(
+                &snap.chain_id,
+                height,
+                &snap.threshold_accounting,
+                state,
+                &regs,
+                &master,
+            )?;
+        } else {
+            let call = snap
+                .pending_syscalls
+                .iter()
+                .find(|c| c.call_id() == cmd.call_id)
+                .ok_or("unknown threshold order")?;
+            let e = call.execution().ok_or("inactive threshold order")?;
+            let slot = e.context.key_slot;
+            let (_, committee) = snap
+                .committee_epochs
+                .iter()
+                .find(|(s, _)| *s == slot)
+                .ok_or("inactive committee")?;
+            let projected = e
+                .self_test
+                .as_ref()
+                .map(|test| qtn_core::threshold::candidate(committee, test.rotation, height))
+                .transpose()?;
+            let committee = projected.as_ref().unwrap_or(committee);
+            let members: BTreeSet<_> = committee.members.values().copied().collect();
+            let registrations = snap
+                .l2_signers
+                .iter()
+                .filter(|(k, _)| members.contains(k))
+                .cloned()
+                .collect();
+            let roster = qtn_core::threshold::Roster {
+                state: committee,
+                registrations: &registrations,
+            };
+
+            let mut tbs = None;
+            if let (Some(crl), qtn_core::threshold::Action::DeliverSigningReceipt { .. }) =
+                (&e.crl, &cmd.action)
+            {
+                let entries =
+                    crl.entries_from_snapshot(&snap.smt_snapshot, e.context.enqueued_height)?;
+                tbs = Some(crl.reconstruct(&entries)?);
+            }
+            cmd.preflight(
+                height,
+                call,
+                &roster,
+                &snap.threshold_accounting,
+                tbs.as_deref(),
+            )?;
         }
-        cmd.preflight(
-            height,
-            call,
-            &roster,
-            &snap.threshold_accounting,
-            tbs.as_deref(),
-        )?;
         let mut st = state.lock().map_err(|_| "consensus unavailable")?;
         if !Arc::ptr_eq(&snap, &st.canonical_snapshot) {
             return Err("head advanced, retry against new order".into());
@@ -1769,10 +1806,12 @@ impl QtnConsensusState {
                 }
             }
             self.threshold_pool.retain(|id, _| {
-                self.canonical_snapshot
-                    .pending_syscalls
-                    .iter()
-                    .any(|c| c.call_id() == *id)
+                *id == 0
+                    || self
+                        .canonical_snapshot
+                        .pending_syscalls
+                        .iter()
+                        .any(|c| c.call_id() == *id)
             });
             // Also sweep any mempool txs whose nonce has been consumed by the newly committed state
             // (including losers of same-nonce races on non-proposing validators).
@@ -1845,6 +1884,16 @@ pub enum ArchiveRequest {
     Info(u64, oneshot::Sender<Option<FinalizedBlockInfo>>),
     /// Atomically anchored verifiable `QtnStateDb` proof (`KeyValueProof` or `ExclusionProof`).
     ProveState([u8; 32], oneshot::Sender<Option<AnchoredStateProof>>),
+    ThresholdProofs(
+        qtn_core::committee::ThresholdKeySlot,
+        u64,
+        oneshot::Sender<
+            Option<(
+                u64,
+                BTreeMap<[u8; 32], crate::storage_engine::QtnVerifiableStateProof>,
+            )>,
+        >,
+    ),
     /// Atomically anchored verifiable `BlockMmb` inclusion proof (`BackwardFold`).
     ProveBlockMmb(u64, oneshot::Sender<Option<AnchoredMmbProof>>),
     /// Atomically anchored verifiable `CtMmb` inclusion proof (`BackwardFold`).
@@ -1883,6 +1932,7 @@ pub struct QtnSimplexAutomaton<S: P2pSender<PublicKey = MlDsa65PublicKey>> {
     backfill_sender: Arc<Mutex<S>>,
     archive: Option<ArchiveSender>,
     use_storage_commitments: bool,
+    slot_timer: Option<Arc<dyn Fn(u64) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>>,
 }
 
 impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> QtnSimplexAutomaton<S> {
@@ -1901,7 +1951,19 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> QtnSimplexAutomaton<S> {
             backfill_sender: Arc::new(Mutex::new(backfill_sender)),
             archive,
             use_storage_commitments,
+            slot_timer: None,
         }
+    }
+
+    /// Signed networks pace proposals with an async clock. Replay remains
+    /// deterministic and needs no wall-clock reads.
+    pub fn with_slot_timer<C: Clock + Send + Sync + 'static>(mut self, clock: C) -> Self {
+        if self.state.lock().unwrap().template.trust.is_some() {
+            self.slot_timer = Some(Arc::new(move |ms| {
+                Box::pin(clock.sleep_until(std::time::UNIX_EPOCH + Duration::from_millis(ms)))
+            }));
+        }
+        self
     }
 
     /// Configures this validator as a mixed-cluster archive observer (used in large heterogeneous
@@ -2148,6 +2210,18 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> Automaton for QtnSimplexAutomat
 
     async fn propose(&mut self, context: Self::Context) -> oneshot::Receiver<Self::Digest> {
         let (tx, rx) = oneshot::channel();
+        if let Some(timer) = &self.slot_timer {
+            let next = self
+                .state
+                .lock()
+                .unwrap()
+                .snapshots
+                .get(&context.parent.1)
+                .and_then(|s| s.last_block_timestamp_ms.checked_add(SLOT_MS));
+            if let Some(ms) = next {
+                timer(ms).await;
+            }
+        }
         let pending = {
             let mut st = self.state.lock().unwrap();
             st.prepare_proposal(&context)
@@ -2720,6 +2794,9 @@ where
                     ArchiveRequest::Info(height, reply) => {
                         let participants = state.lock().unwrap().scheme.participants().len();
                         reply.send_lossy(archived_info(&store, height, participants).await);
+                    }
+                    ArchiveRequest::ThresholdProofs(slot, id, reply) => {
+                        reply.send_lossy(store.threshold_proofs(slot, id).await.ok());
                     }
                     ArchiveRequest::ProveState(state_key, reply) => {
                         reply.send_lossy(store.prove_state_key_anchored(&state_key).await.ok());

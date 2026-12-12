@@ -2,7 +2,7 @@
 
 Core protocol library and unified single-host Devnet node binary for **QuantumTrust Network** (`github.com/quantumtrust-network/qtn`, `v0.5.0`).
 
-> **Testnet Candidate Notice**: `qtn-core` provides the canonical ledger state machine (`STORAGE_SCHEMA_VERSION = 13`, Clean-Slate `V8` state commitments) and unified single-host Devnet daemon. For multi-host Commonware BFT consensus, PQ-hybrid P2P, four-pillar `QtnStorageEngine` (`QMDB Current` + `MMB` + `Archive`), process-isolated daemons, and zero-hardware-trust Profile P2 MPC, see [`qtn-node`](../qtn-node/README.md) and [`qtn-mpc`](../qtn-mpc/README.md). **Do NOT use in production or custody real assets before external audits**—independent third-party cryptographic audits, multi-ASN domain validation, and certified FIPS 140-3 Level 3 HSM / CCADB compliance remain mainnet prerequisites ([RFC-001](../../docs/multi-node-architecture-rfc.md), [RFC-002](../../docs/storage-architecture-rfc.md), [Blueprint §5](../../docs/blueprint.md)).
+> **Testnet Candidate Notice**: `qtn-core` provides the canonical ledger state machine (`STORAGE_SCHEMA_VERSION = 14`, Clean-Slate `V8` state commitments) and unified single-host Devnet daemon. For multi-host Commonware BFT consensus, PQ-hybrid P2P, four-pillar `QtnStorageEngine` (`QMDB Current` + `MMB` + `Archive`), process-isolated daemons, and zero-hardware-trust Profile P2 MPC, see [`qtn-node`](../qtn-node/README.md) and [`qtn-mpc`](../qtn-mpc/README.md). **Do NOT use in production or custody real assets before external audits**—independent third-party cryptographic audits, multi-ASN domain validation, and certified FIPS 140-3 Level 3 HSM / CCADB compliance remain mainnet prerequisites ([RFC-001](../../docs/multi-node-architecture-rfc.md), [RFC-002](../../docs/storage-architecture-rfc.md), [Blueprint §5](../../docs/blueprint.md)).
 
 ## What's Included
 
@@ -57,4 +57,4 @@ See `./target/release/qtn-core --help` for all daemon flags (`--dev`, `--public-
 
 ## [Threshold protocol 21](../../docs/threshold-protocol-21.md)
 
-Simplex processes asynchronous orders and typed decisions. Use a new schema 13 data directory for the local simulator.
+Simplex processes asynchronous orders and typed decisions. Use a new schema 14 data directory for the local simulator.

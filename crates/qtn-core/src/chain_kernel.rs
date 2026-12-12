@@ -2103,13 +2103,23 @@ impl QueuedThresholdSyscall {
 
     pub fn paid_gas(&self) -> u64 {
         match self {
-            Self::VetKdDerive { paid_gas, .. } | Self::ThresholdX509Sign { paid_gas, .. } => *paid_gas,
+            Self::VetKdDerive { paid_gas, .. } | Self::ThresholdX509Sign { paid_gas, .. } => {
+                *paid_gas
+            }
         }
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub enum ThresholdSyscallReceipt {
+    CommitteeTestPassed {
+        #[cbor(key = 1)]
+        call_id: u64,
+        #[cbor(key = 2)]
+        completed_height: u64,
+        #[cbor(key = 15)]
+        proof: ByteArray<32>,
+    },
     Expired {
         #[cbor(key = 1)]
         call_id: u64,
@@ -2191,6 +2201,7 @@ impl ThresholdSyscallReceipt {
     pub fn call_id(&self) -> u64 {
         match self {
             Self::Expired { call_id, .. }
+            | Self::CommitteeTestPassed { call_id, .. }
             | Self::CrlPublished { call_id, .. }
             | Self::VetKdDerived { call_id, .. }
             | Self::X509CertificateIssued { call_id, .. }
@@ -2201,6 +2212,9 @@ impl ThresholdSyscallReceipt {
     pub fn completed_height(&self) -> u64 {
         match self {
             Self::Expired {
+                completed_height, ..
+            }
+            | Self::CommitteeTestPassed {
                 completed_height, ..
             }
             | Self::CrlPublished {
@@ -2223,6 +2237,10 @@ impl ThresholdSyscallReceipt {
         match self {
             Self::Expired { .. } => {
                 return qtn_zk::threshold::hash("OrderExpired", self).expect("fixed receipt")
+            }
+            Self::CommitteeTestPassed { .. } => {
+                return qtn_zk::threshold::hash("CommitteeTestReceipt", self)
+                    .expect("fixed receipt")
             }
             Self::CrlPublished { .. } => {
                 return qtn_zk::threshold::hash("CrlPublished", self).expect("fixed receipt")
@@ -2326,7 +2344,7 @@ pub struct GatewayFeeReceipt {
     pub block_height: u64,
 }
 
-/// Canonical CBOR-serializable snapshot of `QuantumTrustChain` ledger state (`schema_version = 13`).
+/// Canonical CBOR-serializable snapshot of `QuantumTrustChain` ledger state (`schema_version = 14`).
 #[derive(Clone, Debug, Cbor)]
 pub struct ChainLedgerSnapshot {
     #[cbor(key = 1)]
@@ -4705,6 +4723,18 @@ impl QuantumTrustChain {
     ) -> Result<(), String> {
         snap.threshold_accounting
             .validate(self.vetkd_mpk.master_key_id()?)?;
+        let mut testing = BTreeSet::new();
+        let committees: BTreeMap<_, _> =
+            snap.committee_epochs.iter().map(|(k, v)| (*k, v)).collect();
+        let regs: BTreeMap<_, _> = snap.l2_signers.iter().cloned().collect();
+        if snap.threshold_accounting.signed_genesis {
+            for (&slot, status) in &snap.threshold_accounting.ceremonies {
+                let state = committees.get(&slot).ok_or("missing tested committee")?;
+                if state.key_slot != slot || state.epoch != status.active_epoch.max(1) {
+                    return Err("invalid active committee epoch".into());
+                }
+            }
+        }
         // History validates each record on decoding or QMDB import.
         let mut pending_ids = BTreeSet::new();
         let mut deriving = BTreeSet::new();
@@ -4723,6 +4753,26 @@ impl QuantumTrustChain {
                     &snap.threshold_accounting,
                     &self.ica_transcript.pk_bytes,
                 )?;
+                if let Some(test) = &e.self_test {
+                    if !testing.insert(test.slot) {
+                        return Err("duplicate self-test".into());
+                    }
+                    let current = committees
+                        .get(&test.slot)
+                        .ok_or("missing self-test committee")?;
+                    test.resolve(
+                        &snap.chain_id,
+                        &snap.threshold_accounting,
+                        current,
+                        &regs,
+                        snap.height,
+                    )?;
+                } else {
+                    snap.threshold_accounting.require_active(
+                        committees.get(&e.context.key_slot).copied(),
+                        e.context.key_slot,
+                    )?;
+                }
                 if e.context.key_slot == ThresholdKeySlot::VetKd
                     && !deriving.insert(call.caller_account())
                 {
@@ -4735,6 +4785,12 @@ impl QuantumTrustChain {
                         .iter()
                         .find(|(s, _)| *s == ThresholdKeySlot::VetKd)
                         .ok_or("missing derivation committee")?;
+                    let target = e
+                        .self_test
+                        .as_ref()
+                        .map(|test| crate::threshold::candidate(state, test.rotation, snap.height))
+                        .transpose()?;
+                    let state = target.as_ref().unwrap_or(state);
                     if state.epoch != d.attempt.exec_epoch
                         || d.pair_version_root != crate::threshold::pair_version_root(state)?
                     {
@@ -5817,6 +5873,19 @@ impl QuantumTrustChain {
 
             if accounting.signed_genesis {
                 match &tx.payload {
+                    SystemPrimitivePayload::CallAppVaultDerive { .. }
+                    | SystemPrimitivePayload::CallTimelockDerive { .. } => {
+                        accounting.require_active(
+                            staged_committee_epochs.get(&ThresholdKeySlot::VetKd),
+                            ThresholdKeySlot::VetKd,
+                        )?;
+                    }
+                    SystemPrimitivePayload::RequestThresholdX509Cert { .. } => {
+                        accounting.require_active(
+                            staged_committee_epochs.get(&ThresholdKeySlot::Ica),
+                            ThresholdKeySlot::Ica,
+                        )?;
+                    }
                     SystemPrimitivePayload::OpenSigningDispute { .. }
                     | SystemPrimitivePayload::RespondSigningDispute { .. }
                     | SystemPrimitivePayload::FinalizeSigningDispute { .. } => {
@@ -6389,6 +6458,7 @@ impl QuantumTrustChain {
                     let state = staged_committee_epochs
                         .get(key_slot)
                         .ok_or("COMMITTEE_SLOT_NOT_INITIALIZED")?;
+                    accounting.require_active(Some(state), *key_slot)?;
                     if state.pending_reshare.is_some() {
                         return Err("RESHARE_ALREADY_IN_PROGRESS".into());
                     }
@@ -6728,16 +6798,27 @@ impl QuantumTrustChain {
                             return Err("candidate ineligible at activation".into());
                         }
                     }
-                    verifier.verify_selftest_signature(
-                        *key_slot,
-                        session.target_epoch,
-                        session.target_threshold,
-                        &session.target_members,
-                        &staged_l2_signers,
-                        &state.public_key_bytes,
-                        &session.test_message_digest,
-                        test_msg_sig,
-                    )?;
+                    if accounting.signed_genesis {
+                        crate::threshold::TestTarget::check_pass(
+                            &self.chain_id,
+                            &accounting,
+                            state,
+                            &staged_l2_signers,
+                            new_height,
+                            test_msg_sig,
+                        )?;
+                    } else {
+                        verifier.verify_selftest_signature(
+                            *key_slot,
+                            session.target_epoch,
+                            session.target_threshold,
+                            &session.target_members,
+                            &staged_l2_signers,
+                            &state.public_key_bytes,
+                            &session.test_message_digest,
+                            test_msg_sig,
+                        )?;
+                    }
                 }
                 SystemPrimitivePayload::SubmitSigningFraudProof {
                     key_slot,
@@ -7916,6 +7997,14 @@ impl QuantumTrustChain {
                     state.transport_keys = session.transport_keys;
                     state.pairwise_seed_commitments = session.target_pairs;
                     state.pair_versions = session.target_pair_versions;
+                    if accounting.signed_genesis {
+                        let test = accounting
+                            .ceremonies
+                            .get_mut(&key_slot)
+                            .ok_or("missing rotation test")?;
+                        test.active_epoch = session.target_epoch;
+                        test.passed_rotation = None;
+                    }
                     state.epoch = session.target_epoch;
                     state.threshold = session.target_threshold;
                     state.members = session.target_members;
@@ -8019,14 +8108,34 @@ impl QuantumTrustChain {
                 let cmd = commands.remove(&id);
                 let until = e.context.expires_at_height;
                 let slot = e.context.key_slot;
-                let committee = staged_committee_epochs.get(&slot);
+                let current = staged_committee_epochs.get(&slot);
+                let candidate = e.self_test.as_ref().and_then(|test| {
+                    current.and_then(|state| {
+                        test.resolve(
+                            &self.chain_id,
+                            &accounting,
+                            state,
+                            &staged_l2_signers,
+                            new_height,
+                        )
+                        .ok()
+                    })
+                });
+                let committee = if e.self_test.is_some() {
+                    candidate.as_ref()
+                } else {
+                    current
+                };
                 let mut crl_tbs = None;
                 let invalid = new_height > e.valid_through
                     || e.spec.as_ref().is_some_and(|s| {
                         timestamp_unix_ms / 1000 > s.caa_valid_through_secs
                             || !s.identities_valid(call.caller_account(), &staged_identities)
                     })
-                    || if let Some(crl) = &e.crl {
+                    || if e.self_test.is_some() {
+                        committee.is_none()
+                            || (slot == ThresholdKeySlot::VetKd && accounting.master.retired)
+                    } else if let Some(crl) = &e.crl {
                         let entries = crate::orders::CrlOrder::entries_at(
                             &staged_smt,
                             &crl.issuer_ski,
@@ -8123,6 +8232,17 @@ impl QuantumTrustChain {
                                     tx_dirty.identities.insert(uri.clone());
                                 }
                             }
+                            let rec = if let Some(t) = &e.self_test {
+                                call.finish_test(
+                                    t,
+                                    &mut accounting,
+                                    &self.vetkd_mpk,
+                                    new_height,
+                                    action,
+                                )?
+                            } else {
+                                rec
+                            };
                             result = Some(Ok(rec));
                         } else if e.current().is_some() {
                             let members =
@@ -8141,7 +8261,11 @@ impl QuantumTrustChain {
                                     .as_slice()
                                     .try_into()
                                     .map_err(|_| "bad signing key")?;
-                                let mu = ByteArray::new(compute_mu(&compute_tr(pk), tbs, b""));
+                                let mu = ByteArray::new(compute_mu(
+                                    &compute_tr(pk),
+                                    tbs,
+                                    call.signing_context(),
+                                ));
                                 EvidenceRecord::Batch {
                                     signing: s.clone(),
                                     roster,
@@ -8197,19 +8321,65 @@ impl QuantumTrustChain {
                     newly_queued_syscalls.push(call);
                 }
             }
+            if let Some(action) = commands.remove(&0) {
+                let Action::AuthorizeCommitteeSelfTest { grant } = action else {
+                    return Err("invalid self-test command".into());
+                };
+                let slot = grant.target.slot;
+                if self.pending_syscalls.iter().any(|q| {
+                    q.execution()
+                        .and_then(|e| e.self_test.as_ref())
+                        .is_some_and(|t| t.slot == slot)
+                }) {
+                    return Err("test already pending".into());
+                }
+                let state = staged_committee_epochs
+                    .get(&slot)
+                    .ok_or("missing self-test slot")?;
+                if self.committee_epochs.get(&slot) != Some(state) {
+                    return Err("test target must be finalized".into());
+                }
+                let target = crate::threshold::candidate(state, grant.target.rotation, new_height)?;
+                if target.members.values().any(|a| {
+                    staged_accounts
+                        .get(a)
+                        .is_none_or(|x| x.locked_bond_uqtn < MIN_L2_SIGNER_BOND_UQTN)
+                }) {
+                    return Err("ineligible self-test committee".into());
+                }
+                grant.verify(
+                    &self.chain_id,
+                    new_height,
+                    &accounting,
+                    state,
+                    &staged_l2_signers,
+                    &self.vetkd_mpk,
+                )?;
+                let id = allocate_call_id(&mut staged_next_call_id)?;
+                newly_queued_syscalls.push(grant.enqueue(
+                    &self.chain_id,
+                    new_height,
+                    id,
+                    &mut accounting,
+                )?);
+                tx_dirty.syscalls.insert(id);
+            }
             if !commands.is_empty() {
                 return Err("unknown, terminal or unfinalized order".into());
             }
             if newly_queued_syscalls
                 .iter()
-                .filter(|q| q.execution().is_none_or(|e| e.crl.is_none()))
+                .filter(|q| {
+                    q.execution()
+                        .is_none_or(|e| e.crl.is_none() && e.self_test.is_none())
+                })
                 .count()
                 > MAX_PENDING
             {
                 return Err("threshold backlog full".into());
             }
             for call in &mut newly_queued_syscalls {
-                if call.enqueued_height() != new_height {
+                if call.enqueued_height() != new_height || call.execution().is_some() {
                     continue;
                 }
                 let (spec, valid) = match specs.remove(&call.call_id()) {
@@ -8500,6 +8670,9 @@ impl QuantumTrustChain {
                     let Some(issuer) = staged_committee_epochs.get(&slot) else {
                         continue;
                     };
+                    if !accounting.active(slot, issuer.epoch) {
+                        continue;
+                    }
                     if newly_queued_syscalls.iter().any(|q| {
                         q.execution()
                             .is_some_and(|e| e.crl.is_some() && e.context.key_slot == slot)

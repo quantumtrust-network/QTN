@@ -1119,6 +1119,25 @@ impl StableCodec for ThresholdSyscallReceipt {
                 error: None,
                 refunded_gas: *refunded_gas,
             }),
+            Self::CommitteeTestPassed {
+                call_id,
+                completed_height,
+                proof,
+            } => Ok(ThresholdSyscallReceiptRepr {
+                kind: 6,
+                call_id: *call_id,
+                completed_height: *completed_height,
+                cert_der: Some(proof.to_vec().into()),
+                enforced_scope: None,
+                identity: None,
+                aggregated_share: None,
+                serial_bytes: None,
+                winning_slot: None,
+                caller_account: None,
+                debited_account: None,
+                error: None,
+                refunded_gas: 0,
+            }),
             Self::CrlPublished {
                 call_id,
                 completed_height,
@@ -1209,6 +1228,17 @@ impl StableCodec for ThresholdSyscallReceipt {
 
     fn from_repr(repr: Self::Repr) -> Result<Self, String> {
         match repr.kind {
+            6 => Ok(Self::CommitteeTestPassed {
+                call_id: repr.call_id,
+                completed_height: repr.completed_height,
+                proof: ByteArray::new(
+                    repr.cert_der
+                        .ok_or("missing test proof")?
+                        .as_slice()
+                        .try_into()
+                        .map_err(|_| "wrong test digest length")?,
+                ),
+            }),
             5 => Ok(Self::Expired {
                 call_id: repr.call_id,
                 completed_height: repr.completed_height,

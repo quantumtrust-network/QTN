@@ -90,21 +90,26 @@ impl Inventory {
         }
         // The VSS and daBit calls each have a wire-size limit. A signing
         // batch needs many such calls. Keep each sacrifice independent.
-        for start in (0..triples).step_by(32) {
-            let count = (triples - start).min(32);
-            let mut material = p.triples::<Binary>(4 * count)?.into_iter();
-            for _ in 0..count {
-                let item = material.next().ok_or("missing triple")?;
-                let [a, b, c] = std::array::from_fn(|_| material.next());
-                self.triples.push_back(p.authenticate_triple(
-                    *self.beta,
-                    item,
-                    [
-                        a.ok_or("missing bootstrap")?,
-                        b.ok_or("missing bootstrap")?,
-                        c.ok_or("missing bootstrap")?,
-                    ],
-                )?);
+        // Authenticate the entire layer with independent sacrificed
+        // bootstrap triples. Never recycle an online item as bootstrap.
+        let batch = p.vss_width::<Binary>() / 2;
+        for start in (0..triples).step_by(batch) {
+            let material = p.triples::<Binary>((triples - start).min(batch))?;
+            let pairs = Zeroizing::new(
+                material
+                    .iter()
+                    .flat_map(|item| [item.a, item.b, item.c])
+                    .map(|x| (*self.beta, x))
+                    .collect::<Vec<_>>(),
+            );
+            let tags = p.raw_products(&pairs)?;
+            for (item, g) in material.into_iter().zip(tags.chunks_exact(3)) {
+                let [x, y, z] = [item.a, item.b, item.c];
+                self.triples.push_back(AuthenticatedTriple([
+                    Auth { x, mac: g[0] },
+                    Auth { x: y, mac: g[1] },
+                    Auth { x: z, mac: g[2] },
+                ]));
             }
         }
         for start in (0..bits).step_by(128) {
@@ -123,6 +128,78 @@ impl Inventory {
         Ok(())
     }
 }
+/// Material made before the ledger assigns an order. This type has no
+/// serialization, cloning or reset operation. Only the original group can
+/// bind it to one finalized decision, in a distinct online session.
+pub struct Prepared {
+    owner: u32,
+    group: Vec<u32>,
+    f: usize,
+    material: Hash,
+    root: Hash,
+    inventory: Inventory,
+}
+impl Prepared {
+    pub fn make<T: MpcTransport>(
+        mut p: LocalMpcParticipant<T>,
+        slots: usize,
+    ) -> Result<Self, String> {
+        let budget = ResourcePlan::for_batch(slots, 32 * slots)?;
+        let mut inventory = Inventory::initialize(&mut p)?;
+        inventory.replenish(
+            &mut p,
+            budget.binary_triples,
+            budget.dabits,
+            budget.input_masks,
+        )?;
+        let root = p.transcript();
+        Ok(Self {
+            owner: p.id,
+            group: p.ids,
+            f: p.f,
+            material: p.session,
+            root,
+            inventory,
+        })
+    }
+    pub fn root(&self) -> Hash {
+        self.root
+    }
+    pub fn bind<T: MpcTransport>(
+        self,
+        p: &mut LocalMpcParticipant<T>,
+        material: Hash,
+        d: &SigningDecision,
+    ) -> Result<Inventory, String> {
+        if self.owner != p.id
+            || self.group != p.ids
+            || self.f != p.f
+            || self.material != material
+            || self.inventory.session != material
+            || p.failed
+            || p.round != 0
+            || p.session == material
+            || hash("SigningDecision", d)? != p.session
+            || d.participants != p.ids
+            || self.inventory.masks.len() != d.batch.slot_indices.len() * L * 256
+        {
+            return Err("incompatible offline inventory".into());
+        }
+        let context = hash(
+            "InventoryDecision",
+            &(Id::new(material), Id::new(self.root), Id::new(p.session)),
+        )?;
+        let confirmed = p.broadcast(21, &context)?;
+        if confirmed.iter().any(|r| r.as_slice() != context) {
+            p.failed = true;
+            return Err("preprocessing transcript disagreement".into());
+        }
+        let mut inventory = self.inventory;
+        inventory.session = p.session;
+        Ok(inventory)
+    }
+}
+
 /// Accumulate opening checks in transcript order. Every public branch is
 /// preceded by a flush. A failed check poisons the participant.
 struct Circuit<'a, T> {
@@ -652,20 +729,41 @@ fn full_slot_over_nine_signed_links_checks_and_releases_one_winner() {
                 inv.masks
                     .push_back(Auth::public(alpha, Fq6::sample(&mut shared_rng)));
             }
-            for _ in 0..plan.dabits {
+            let boundary = [
+                0,
+                1,
+                GAMMA2 - 1,
+                GAMMA2,
+                GAMMA2 + 1,
+                3 * GAMMA2,
+                3 * GAMMA2 + 1,
+                Q - 1 - GAMMA2,
+                Q - GAMMA2,
+                Q - 1,
+            ];
+            for _ in 0..plan.dabits + boundary.len() * 23 {
                 let bit = u32::from(shared_rng.random::<bool>());
                 inv.bits.push_back(DaBit {
                     arithmetic: Auth::public(alpha, Fq6::at(bit)),
                     binary: Auth::public(beta, Binary::at(bit)),
                 });
             }
-            for _ in 0..plan.binary_triples {
+            for _ in 0..plan.binary_triples + boundary.len() * 129 {
                 let a = Binary::sample(&mut shared_rng);
                 let b = Binary::sample(&mut shared_rng);
                 inv.triples.push_back(AuthenticatedTriple(
                     [a, b, a.mul(b)].map(|v| Auth::public(beta, v)),
                 ));
             }
+            let inputs = boundary.map(|x| Auth::public(alpha, Fq6::at(x as u32)));
+            let observed = Circuit {
+                p: &mut p,
+                inv: &mut inv,
+                pending: Zeroizing::new(Vec::new()),
+            }
+            .high_bits(&inputs)
+            .unwrap();
+            assert_eq!(observed, boundary.map(|x| decompose(x).0 as u8));
             let start = std::time::Instant::now();
             let before = p.round;
             let winner = check_batch(&mut p, &mut inv, &decision, &tr, msg, b"", &[w1], input)
@@ -704,4 +802,90 @@ fn full_slot_over_nine_signed_links_checks_and_releases_one_winner() {
     }
     let signatures: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
     assert!(signatures.windows(2).all(|p| p[0] == p[1]));
+}
+
+/// Open the four HighBits of each coefficient after authenticated A2B.
+/// With D=2^19-512, u=x+GAMMA2-1 and h=u>>19, floor(u/D) is h
+/// plus the carry from ((u>>9) mod 1024) + h + 1. Keep its low four
+/// bits, including the FIPS wrap from 16 back to 0.
+impl<T: MpcTransport> Circuit<'_, T> {
+    fn high_bits(&mut self, words: &[Word]) -> Result<Vec<u8>, String> {
+        if words.is_empty() || words.len() > K * 256 {
+            return Err("invalid high-bit batch".into());
+        }
+        let bits = self.a2b(words)?;
+        let u = self.plus(&bits, &vec![(GAMMA2 - 1) as u32; words.len()])?;
+        let mut carry: Vec<_> = u.iter().map(|_| self.constant(true)).collect();
+        for i in 0..10 {
+            let mut left = Vec::new();
+            let mut right = Vec::new();
+            for (row, c) in u.iter().zip(&carry) {
+                left.push(row[9 + i].add(c));
+                right.push(if i < 5 {
+                    row[19 + i].add(c)
+                } else {
+                    self.constant(false).add(c)
+                });
+            }
+            let delta = self.and_layer(&left.iter().zip(&right).collect::<Vec<_>>())?;
+            for (c, d) in carry.iter_mut().zip(delta) {
+                *c = c.add(&d);
+            }
+        }
+        let mut high = Vec::new();
+        for i in 0..4 {
+            high.extend(u.iter().zip(&carry).map(|(row, c)| row[19 + i].add(c)));
+            if i < 3 {
+                carry = self.and_layer(
+                    &u.iter()
+                        .map(|row| &row[19 + i])
+                        .zip(&carry)
+                        .collect::<Vec<_>>(),
+                )?;
+            }
+        }
+        self.flush()?;
+        let opened = self.p.checked_open(*self.inv.beta, &high)?;
+        let mut result = vec![0; words.len()];
+        for (i, plane) in opened.chunks_exact(words.len()).enumerate() {
+            for (dst, x) in result.iter_mut().zip(plane) {
+                *dst |= u8::from(x.bit()?) << i;
+            }
+        }
+        Ok(result)
+    }
+}
+
+pub(super) fn offline_high_bits<T: MpcTransport>(
+    p: &mut LocalMpcParticipant<T>,
+    tr: &PqKeyTranscript,
+    nonce: &[Word],
+    alpha: Fq6,
+) -> Result<[u8; W1_BYTES], String> {
+    if nonce.len() != L * 256 {
+        return Err("wrong nonce width".into());
+    }
+    let y = apply_matrix(tr, nonce, alpha, &[Poly::ZERO; K]);
+    let mut inv = Inventory::initialize(p)?;
+    inv.alpha = Zeroizing::new(alpha);
+    const EXTRA: usize = 32;
+    inv.replenish(p, 129 * K * 256 + 23 * EXTRA, 23 * (K * 256 + EXTRA), 0)?;
+    let mut c = Circuit {
+        p,
+        inv: &mut inv,
+        pending: Zeroizing::new(Vec::new()),
+    };
+    let raw = c.high_bits(&y)?;
+    let high = std::array::from_fn(|i| Poly(std::array::from_fn(|j| i32::from(raw[i * 256 + j]))));
+    Ok(w1_encode(&high))
+}
+
+#[test]
+fn high_bits_correction_matches_every_fips_residue() {
+    for x in 0..Q {
+        let u = x + GAMMA2 - 1;
+        let h = u >> 19;
+        let carry = (((u >> 9) & 1023) + h + 1) >> 10;
+        assert_eq!((h + carry) & 15, decompose(x).0);
+    }
 }

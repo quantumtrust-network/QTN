@@ -3691,6 +3691,7 @@ dependencies = [
 name = "qtn-mpc"
 version = "0.5.0"
 dependencies = [
+ "cbor2",
  "fips204",
  "postcard",
  "qtn-core",

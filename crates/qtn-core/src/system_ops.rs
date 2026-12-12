@@ -288,7 +288,13 @@ impl QuantumTrustChain {
                 }
             }
             SystemOp::Threshold { command } => {
-                if dirty.is_none() || command.call_id == 0 {
+                if dirty.is_none()
+                    || (command.call_id == 0)
+                        != matches!(
+                            command.action,
+                            crate::threshold::Action::AuthorizeCommitteeSelfTest { .. }
+                        )
+                {
                     return Err("threshold commands require a Simplex block".into());
                 }
             }

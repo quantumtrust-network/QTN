@@ -10,6 +10,7 @@ description = "QuantumTrust Network (qtn-mpc): Pure-Rust arXiv:2601.20917 Profil
 [dependencies]
 qtn-core.workspace = true
 qtn-zk.workspace = true
+cbor2.workspace = true
 fips204.workspace = true
 postcard.workspace = true
 rand.workspace = true

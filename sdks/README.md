@@ -15,4 +15,4 @@ Protocol 21 clients should follow the [current wire contract](../docs/api-refere
 
 Protocol and wire format specifications live in [`../docs/api-reference.md`](../docs/api-reference.md) and [`../docs/account-id-design.md`](../docs/account-id-design.md).
 
-For [protocol 21](../docs/threshold-protocol-21.md), clients must distinguish HTTP admission, a pending order and a terminal receipt. Verify the current QMDB proof, call ID, certified Simplex payload and full intervening ancestry. Treat a pending CT registration as evidence of registration only. See [wire formats](../docs/api-reference.md#6-simplex-threshold-protocol-21).
+For [protocol 21](../docs/threshold-protocol-21.md), clients must distinguish HTTP admission, a pending order and a terminal receipt. Verify the current QMDB proof, call ID, certified Simplex payload and full intervening ancestry. Treat a pending CT registration as evidence of registration only. Call ID zero is reserved for committee grants. A kind-6 test receipt never delivers a user certificate or a derived key. See [wire formats](../docs/api-reference.md#6-simplex-threshold-protocol-21).

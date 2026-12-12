@@ -75,6 +75,12 @@ pub enum NonceTombstoneKind {
     OpenWinner = 8,
     Close = 9,
     Ready = 10,
+    TestApproval = 11,
+    AttemptApproval = 12,
+    OfflineStart = 13,
+    Prepare = 14,
+    GenesisApproval = 15,
+    SenderAdvance = 16,
 }
 
 impl NonceTombstoneKind {
@@ -94,6 +100,12 @@ impl NonceTombstoneKind {
             8 => Ok(Self::OpenWinner),
             9 => Ok(Self::Close),
             10 => Ok(Self::Ready),
+            11 => Ok(Self::TestApproval),
+            12 => Ok(Self::AttemptApproval),
+            13 => Ok(Self::OfflineStart),
+            14 => Ok(Self::Prepare),
+            15 => Ok(Self::GenesisApproval),
+            16 => Ok(Self::SenderAdvance),
             _ => Err(CodecError::Invalid(
                 "NonceTombstoneKind",
                 "unknown protocol 21 WAL kind",
@@ -198,7 +210,29 @@ impl ConsumedNonceFrame {
                             && self.primary_id & ((1 << 56) - 1) != 0
                     })
             }
-            OfflineFreeze | Material => self.bitmap == 0,
+            GenesisApproval => {
+                self.epoch == 1 && self.primary_id == 1 && self.bitmap == 0 && self.sub_slot == 0
+            }
+            SenderAdvance => {
+                self.key_slot != ThresholdKeySlot::VetKd && self.sub_slot < 17 && self.bitmap != 0
+            }
+            TestApproval => self.primary_id > 0 && self.bitmap == 0 && self.sub_slot == 0,
+            AttemptApproval => {
+                self.primary_id > 0
+                    && self.primary_id < 1 << 56
+                    && self.bitmap == 0
+                    && self.sub_slot < 12
+            }
+            OfflineStart | OfflineFreeze => {
+                self.primary_id != 0 && self.bitmap == 0 && self.sub_slot == 0
+            }
+            Prepare => {
+                self.key_slot != ThresholdKeySlot::VetKd
+                    && self.primary_id > 0
+                    && self.bitmap == 0
+                    && self.sub_slot < 18
+            }
+            Material => self.bitmap == 0,
             Ready => {
                 self.bitmap == 0 && self.sub_slot < 18 && self.key_slot != ThresholdKeySlot::VetKd
             }
@@ -266,6 +300,8 @@ type ReservationKey = (ThresholdKeySlot, [u8; 32], u64, u64);
 #[derive(Default)]
 struct JournalIndex {
     reservations: BTreeMap<ReservationKey, ConsumedNonceFrame>,
+    approvals: BTreeMap<(NonceTombstoneKind, ReservationKey, u32), ConsumedNonceFrame>,
+    started: BTreeMap<(ThresholdKeySlot, [u8; 32], u64), u64>,
     frozen: BTreeSet<ReservationKey>,
     ready: BTreeSet<(ReservationKey, u32)>,
     materials: BTreeSet<(ThresholdKeySlot, [u8; 32], u64, [u8; 32])>,
@@ -285,6 +321,28 @@ impl JournalIndex {
         }
         let k = (f.key_slot, f.key_id, f.epoch, f.primary_id);
         let ok = match f.kind {
+            GenesisApproval | TestApproval | AttemptApproval | Prepare => {
+                if let std::collections::btree_map::Entry::Vacant(v) =
+                    self.approvals.entry((f.kind, k, f.sub_slot))
+                {
+                    v.insert(f);
+                    true
+                } else {
+                    false
+                }
+            }
+            OfflineStart => {
+                let last = self
+                    .started
+                    .entry((f.key_slot, f.key_id, f.epoch))
+                    .or_default();
+                if f.primary_id <= *last {
+                    false
+                } else {
+                    *last = f.primary_id;
+                    true
+                }
+            }
             OfflineFreeze => self.frozen.insert(k),
             Ready => self.ready.insert((k, f.sub_slot)),
             Material => self
@@ -307,7 +365,7 @@ impl JournalIndex {
                 self.reservations.insert(k, f);
                 true
             }
-            ConsumeSlots | Decision | OpenWinner | Close => {
+            ConsumeSlots | Decision | SenderAdvance | OpenWinner | Close => {
                 let last = self.reservations.get_mut(&k).ok_or("unreserved bundle")?;
                 if last.request_digest != f.request_digest || last.kind == Close {
                     return Err("closed or conflicting reservation".into());
@@ -315,12 +373,13 @@ impl JournalIndex {
                 let valid = match f.kind {
                     ConsumeSlots => {
                         (last.kind == Reserve && f.sub_slot == 0
-                            || last.kind == Decision && f.sub_slot == last.sub_slot + 1)
+                            || matches!(last.kind, Decision | SenderAdvance)
+                                && f.sub_slot == last.sub_slot + 1)
                             && f.bitmap != last.bitmap
                             && f.bitmap & last.bitmap == last.bitmap
                             && f.bitmap & (f.bitmap + 1) == 0
                     }
-                    Decision => {
+                    Decision | SenderAdvance => {
                         last.kind == ConsumeSlots
                             && last.sub_slot == f.sub_slot
                             && last.bitmap == f.bitmap
@@ -386,6 +445,8 @@ pub struct SignerVaultData {
     /// Only THIS replica's shared pairwise PRF seeds (`peer_id -> 32 B seed`).
     #[cbor(key = 10)]
     pub pairwise_seeds: BTreeMap<NodeId, ByteArray<32>>,
+    #[cbor(key = 11)]
+    pub offline: Option<crate::ceremony_net::StoredKey>,
 }
 
 impl std::fmt::Debug for SignerVaultData {
@@ -446,6 +507,7 @@ impl SignerVaultData {
             kem_dk: ByteBuf::from(dk.into_bytes().to_vec()),
             share_coeffs,
             blind_coeffs,
+            offline: None,
             share_salt: ByteArray::new(*share_salt),
             pairwise_seeds: pairwise_seeds
                 .into_iter()
@@ -925,6 +987,31 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             .copied()
     }
 
+    pub(crate) async fn pin_approval(&mut self, f: ConsumedNonceFrame) -> Result<(), String> {
+        self.check_not_poisoned()?;
+        if !matches!(
+            f.kind,
+            NonceTombstoneKind::GenesisApproval
+                | NonceTombstoneKind::TestApproval
+                | NonceTombstoneKind::AttemptApproval
+        ) {
+            return Err("invalid approval kind".into());
+        }
+        let pos = (
+            f.kind,
+            (f.key_slot, f.key_id, f.epoch, f.primary_id),
+            f.sub_slot,
+        );
+        if let Some(saved) = self.journal_index.approvals.get(&pos) {
+            return if *saved == f {
+                Ok(())
+            } else {
+                Err("conflicting approval".into())
+            };
+        }
+        self.record_authorized(f).await.map(|_| ())
+    }
+
     /// Apply only after a fresh authorization check. Never release on cancellation or I/O error.
     pub async fn record_authorized(&mut self, frame: ConsumedNonceFrame) -> Result<u64, String> {
         self.check_not_poisoned()?;
@@ -1085,6 +1172,33 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         self.wal.as_ref().map_or(0, FixedJournal::size)
     }
 
+    pub(crate) async fn install_dkg(
+        &mut self,
+        next: SignerVaultData,
+        passphrase: &[u8],
+    ) -> Result<(), String> {
+        if !self.data.share_coeffs.is_empty()
+            || self.data.offline.is_some()
+            || self.data.key_slot != next.key_slot
+            || self.data.node_id != next.node_id
+            || self.data.epoch != next.epoch
+            || next.offline.is_none()
+        {
+            return Err("cannot replace an active DKG".into());
+        }
+        let enc = encrypt_vault_bytes(&next, passphrase, self.kdf_rounds)?;
+        let mut meta = self.take_vault_meta()?;
+        self.poisoned = true;
+        meta.put(vault_blob_meta_key(), enc);
+        self.vault_meta = Some(
+            meta.sync()
+                .await
+                .map_err(|e| format!("DKG persistence: {e}"))?,
+        );
+        self.data = next;
+        self.poisoned = false;
+        Ok(())
+    }
     /// Phase 4 Epoch Rotation & Old-Epoch Erasure (`RFC-001` §2.2 & `RFC-002` §6.3):
     /// Atomically persists the new epoch's reshared secret & fresh pairwise seeds via Commonware
     /// ping-pong [`Metadata`] (`put` + `sync`), then zeroizes the retired epoch's in-memory share!
@@ -1112,6 +1226,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             node_id: self.data.node_id,
             key_slot: self.data.key_slot,
             epoch: new_epoch,
+            offline: self.data.offline.clone(),
             auth_sk_seed: self.data.auth_sk_seed,
             share_coeffs: new_share_coeffs,
             blind_coeffs: new_blind_coeffs,
@@ -1273,6 +1388,59 @@ mod tests {
                 ..sid
             })
             .is_err());
+        for kind in [
+            TestApproval,
+            AttemptApproval,
+            GenesisApproval,
+            Prepare,
+            OfflineStart,
+            OfflineFreeze,
+        ] {
+            let op = ConsumedNonceFrame {
+                kind,
+                epoch: 1,
+                primary_id: 1,
+                ..reserve
+            };
+            assert_eq!(ConsumedNonceFrame::decode(op.encode()).unwrap(), op);
+            index.accept(op).unwrap();
+            assert!(index
+                .accept(ConsumedNonceFrame {
+                    binding_digest: [99; 32],
+                    ..op
+                })
+                .is_err());
+        }
+        let reserve = ConsumedNonceFrame {
+            primary_id: 100,
+            ..reserve
+        };
+        let sent = ConsumedNonceFrame {
+            kind: ConsumeSlots,
+            bitmap: 1,
+            ..reserve
+        };
+        index.accept(reserve).unwrap();
+        index.accept(sent).unwrap();
+        index
+            .accept(ConsumedNonceFrame {
+                kind: SenderAdvance,
+                ..sent
+            })
+            .unwrap();
+        assert!(index
+            .accept(ConsumedNonceFrame {
+                kind: OpenWinner,
+                ..sent
+            })
+            .is_err());
+        index
+            .accept(ConsumedNonceFrame {
+                bitmap: 3,
+                sub_slot: 1,
+                ..sent
+            })
+            .unwrap();
         for offset in [0, 1, 2, 3, 24, 28, 31] {
             let mut bad = reserve.encode().to_vec();
             bad[offset] = 0xff;

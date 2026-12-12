@@ -206,6 +206,25 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         self.sync_material(meta).await
     }
 
+    /// Check every authenticated envelope before voting to allocate this manifest.
+    /// Do not retain an opening or mark it reusable after a restart.
+    pub(crate) fn check_bundle(&self, key_id: Hash, m: &Manifest) -> Result<(), String> {
+        self.check_not_poisoned()?;
+        if self.is_bundle_consumed(m.bundle_id) || !m.holders.contains(&self.data.node_id) {
+            return Err("spent or unheld bundle".into());
+        }
+        let meta = self.vault_meta.as_ref().ok_or("missing vault")?;
+        let aad = bundle_context(key_id, m)?;
+        for i in 0..18 {
+            let k = nonce_key(m.bundle_id, i);
+            let data = meta.get(&k).ok_or("missing offline slot")?;
+            if self.data.open_material(&k, &aad, data)?.len() != OPENING_SIZE {
+                return Err("invalid encrypted slot".into());
+            }
+        }
+        Ok(())
+    }
+
     /// Read and durably discard only after the fsynced ConsumeSlots barrier.
     pub(crate) async fn take_nonces(
         &mut self,
@@ -398,6 +417,10 @@ fn sealed_slots_and_individual_complaints_survive_only_their_windows() {
         v.stage_nonce_bundle(*id, &manifest, &leaves, nonces)
             .await
             .unwrap();
+        v.check_bundle(*id, &manifest).unwrap();
+        let mut changed = manifest.clone();
+        changed.prep_id = Id::new([88; 32]);
+        assert!(v.check_bundle(*id, &changed).is_err());
         drop(v);
         let mut v =
             IsolatedSignerVault::open_with_rounds(ctx.child("recover"), "store", b"secret", 50)

@@ -218,6 +218,39 @@ impl VerifiedHead {
         }
         Ok(receipt)
     }
+    pub(crate) fn lookup(
+        &self,
+        proofs: &BTreeMap<Hash, QtnVerifiableStateProof>,
+        key: Hash,
+    ) -> Result<DecodedStateEntry, String> {
+        let proof = proofs.get(&key).ok_or("missing state proof")?;
+        let bytes = proof
+            .verify(&key, &Sha256Digest::from(self.state_root))?
+            .ok_or("required key excluded")?;
+        let entry = decode_state_db_entry(&key, bytes)?;
+        let canonical = match &entry {
+            DecodedStateEntry::Account(a) => encode_acct_value(a)?,
+            DecodedStateEntry::PendingSyscall(c) => encode_syscall_value(c)?,
+            DecodedStateEntry::Global(g) => encode_global_value(g)?,
+            DecodedStateEntry::CommitteeEpoch(s) => encode_comm_value(s)?,
+            DecodedStateEntry::L2Signer(r) => encode_signer_value(r)?,
+            DecodedStateEntry::Certificate { smt_key, state } => encode_cert_value(smt_key, state)?,
+            _ => return Err("wrong proof kind".into()),
+        };
+        if canonical != bytes {
+            return Err("noncanonical state proof".into());
+        }
+        Ok(entry)
+    }
+
+    pub(crate) fn still_fresh(&self) -> Result<(), String> {
+        if self.started.elapsed() > self.limit {
+            Err("head challenge expired".into())
+        } else {
+            Ok(())
+        }
+    }
+
     /// Exact Current membership against the verified head. The action digest
     /// must bind the stage, intended order and expected lock for this call.
     pub fn authorize(
@@ -230,27 +263,30 @@ impl VerifiedHead {
         expected: Hash,
         require_lock: bool,
     ) -> Result<VerifiedOrder, String> {
-        let lookup = |key: Hash| -> Result<DecodedStateEntry, String> {
-            let proof = proofs.get(&key).ok_or("missing state proof")?;
-            let bytes = proof
-                .verify(&key, &Sha256Digest::from(self.state_root))?
-                .ok_or("required key excluded")?;
-            let entry = decode_state_db_entry(&key, bytes)?;
-            let canonical = match &entry {
-                DecodedStateEntry::PendingSyscall(c) => encode_syscall_value(c)?,
-                DecodedStateEntry::Global(g) => encode_global_value(g)?,
-                DecodedStateEntry::CommitteeEpoch(s) => encode_comm_value(s)?,
-                DecodedStateEntry::L2Signer(r) => encode_signer_value(r)?,
-                DecodedStateEntry::Certificate { smt_key, state } => {
-                    encode_cert_value(smt_key, state)?
-                }
-                _ => return Err("wrong proof kind".into()),
-            };
-            if canonical != bytes {
-                return Err("noncanonical state proof".into());
-            }
-            Ok(entry)
-        };
+        self.verify_order(
+            action,
+            call_id,
+            issuer,
+            attestations,
+            proofs,
+            expected,
+            require_lock,
+            None,
+        )
+    }
+
+    pub(crate) fn verify_order(
+        self,
+        action: Hash,
+        call_id: u64,
+        issuer: &[u8; PK_BYTES],
+        attestations: &[qtn_core::pki_chain::DAcmeReplicaAttestation],
+        proofs: &BTreeMap<Hash, QtnVerifiableStateProof>,
+        expected: Hash,
+        require_lock: bool,
+        proposal: Option<&qtn_core::threshold::Manifest>,
+    ) -> Result<VerifiedOrder, String> {
+        let lookup = |key| self.lookup(proofs, key);
         let DecodedStateEntry::PendingSyscall(call) = lookup(syscall_state_key(call_id))? else {
             return Err("not pending".into());
         };
@@ -268,9 +304,19 @@ impl VerifiedHead {
         usage.validate(self.trust.anchor.vetkd_mpk.master_key_id()?)?;
         call.validate_pending(&self.chain, usage, issuer)?;
         let e = call.execution().ok_or("missing execution")?;
-        let a = e.current().ok_or("missing attempt")?;
+        if proposal.is_some() {
+            if e.current().is_some()
+                || require_lock
+                || e.next_attempt >= 12
+                || e.context.key_slot == qtn_core::committee::ThresholdKeySlot::VetKd
+            {
+                return Err("not eligible for a signing attempt".into());
+            }
+        } else if e.current().is_none() {
+            return Err("missing attempt".into());
+        }
         if global.height != self.height
-            || self.height >= e.attempt_deadline
+            || proposal.is_none() && self.height >= e.attempt_deadline
             || self.height >= e.context.expires_at_height
             || self.height > e.valid_through
             || self.action != action
@@ -281,13 +327,32 @@ impl VerifiedHead {
         else {
             return Err("missing committee".into());
         };
+        let target = if let Some(t) = &e.self_test {
+            qtn_core::threshold::candidate(&state, t.rotation, self.height)?
+        } else {
+            usage.require_active(Some(&state), e.context.key_slot)?;
+            state.clone()
+        };
         let mut registrations = BTreeMap::new();
-        for account in state.members.values() {
+        for account in target.members.values() {
             let DecodedStateEntry::L2Signer(reg) = lookup(signer_state_key(account))? else {
                 return Err("missing signer".into());
             };
+            let DecodedStateEntry::Account(a) = lookup(acct_state_key(account))? else {
+                return Err("missing signer bond".into());
+            };
+            if reg.active
+                && (!a.is_l2_signer
+                    || a.locked_bond_uqtn < qtn_core::chain_kernel::MIN_L2_SIGNER_BOND_UQTN)
+            {
+                return Err("ineligible signer".into());
+            }
             registrations.insert(*account, reg);
         }
+        if let Some(t) = &e.self_test {
+            t.resolve(&self.chain, usage, &state, &registrations, self.height)?;
+        }
+        let state = target;
         let roster = Roster {
             state: &state,
             registrations: &registrations,
@@ -308,11 +373,17 @@ impl VerifiedHead {
                 return Err("committee issuer mismatch".into());
             }
         }
-        if state.epoch != a.exec_epoch || roster.root()? != a.roster_root {
-            return Err("stale committee".into());
+        if let Some(a) = e.current() {
+            if state.epoch != a.exec_epoch || roster.root()? != a.roster_root {
+                return Err("stale committee".into());
+            }
         }
-        let actual = if let Some(s) = &e.signing {
-            if let Some(crl) = &e.crl {
+        let actual = if e.signing.is_some() || proposal.is_some() {
+            if let Some(t) = &e.self_test {
+                if t.slot != state.key_slot || !attestations.is_empty() {
+                    return Err("incorrect self-test context".into());
+                }
+            } else if let Some(crl) = &e.crl {
                 if usage
                     .crls
                     .get(&e.context.key_slot)
@@ -382,14 +453,49 @@ impl VerifiedHead {
                     return Err("registration changed".into());
                 }
             }
-            if require_lock {
-                hash("SigningDecision", s.lock.as_ref().ok_or("not locked")?)?
+            if let Some(m) = proposal {
+                let high_water = if state.key_slot == qtn_core::committee::ThresholdKeySlot::Ica {
+                    usage.ica_high_water
+                } else {
+                    usage.root_high_water
+                };
+                if m.bundle_id <= high_water
+                    || m.bundle_id >= 0xffff_ffff_0000_0001
+                    || *e.context.key_id != hash("IssuerKey", &state.public_key_bytes)?
+                    || m.holders.len() < state.threshold
+                    || m.holders.windows(2).any(|w| w[0] >= w[1])
+                    || m.holders.iter().any(|i| {
+                        state
+                            .members
+                            .get(i)
+                            .and_then(|k| registrations.get(k))
+                            .is_none_or(|r| !r.active)
+                    })
+                {
+                    return Err("invalid or spent signing manifest".into());
+                }
+                qtn_zk::threshold::batch_slots(state.key_slot.tag_byte(), m.width, 0)?;
+                *e.authorization(&roster, m)?.authorization_id
             } else {
-                hash("BatchContext", &s.batch)?
+                let s = e.signing.as_ref().ok_or("no signing attempt")?;
+                if require_lock {
+                    hash("SigningDecision", s.lock.as_ref().ok_or("not locked")?)?
+                } else {
+                    hash("BatchContext", &s.batch)?
+                }
             }
         } else {
             let d = e.derivation.as_ref().ok_or("no derivation")?;
-            if usage.master.retired || d.pair_version_root != roster.pair_root()? {
+            if usage.master.retired
+                || d.pair_version_root != roster.pair_root()?
+                || d.signers.iter().any(|i| {
+                    state
+                        .members
+                        .get(i)
+                        .and_then(|a| registrations.get(a))
+                        .is_none_or(|m| !m.active)
+                })
+            {
                 return Err("retired key or pair version".into());
             }
             hash("VetKdDecision", d)?

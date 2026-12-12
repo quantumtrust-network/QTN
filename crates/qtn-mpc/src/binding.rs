@@ -12,6 +12,21 @@ use qtn_zk::{
 use serde_bytes::Bytes;
 use std::collections::BTreeMap;
 
+/// Bound memory to one vector per hash. Encoding the entire vetKD dealer
+/// matrix as millions of individual CBOR integers in every process can
+/// exhaust a shared host before the proof stage even starts.
+fn row_digests(rows: &BTreeMap<u32, Vec<u64>>) -> Result<BTreeMap<u32, Id>, String> {
+    rows.iter()
+        .map(|(&id, row)| {
+            let mut bytes = Vec::with_capacity(row.len() * 8);
+            for value in row {
+                bytes.extend_from_slice(&value.to_be_bytes());
+            }
+            Ok((id, Id::new(hash("BindRow", &(id, Bytes::new(&bytes)))?)))
+        })
+        .collect()
+}
+
 pub struct Freeze {
     pub chain: String,
     pub slot: u8,
@@ -227,20 +242,26 @@ impl Frozen {
                 Bytes::new(&self.root),
                 Bytes::new(&self.coin),
                 c.mac_root,
-                &c.dealers,
-                &c.low,
-                &c.final_points,
+                row_digests(&c.dealers)?,
+                row_digests(&c.low)?,
+                row_digests(&c.final_points)?,
             ),
         )
     }
-    /// Every participant signs the same checked transcript after its own MAC
-    /// verification and checking its private dealer deliveries.
-    pub fn confirm(self, c: Checks, keys: &Keys, votes: &Votes) -> Result<Checked, String> {
+    /// Consume the checked inputs in this call. The callback can approve
+    /// the digest but cannot substitute different rows before confirmation.
+    pub(crate) fn confirm_with(
+        self,
+        c: Checks,
+        keys: &Keys,
+        approve: impl FnOnce(&Hash) -> Result<Votes, String>,
+    ) -> Result<Checked, String> {
         let digest = self.check(&c)?;
+        let votes = approve(&digest)?;
         unanimous(
             &self.freeze.participants,
             keys,
-            votes,
+            &votes,
             "BindChecks",
             &digest,
         )?;
@@ -249,6 +270,12 @@ impl Frozen {
             transcript: digest,
             points: c.final_points,
         })
+    }
+
+    /// Every participant signs the same checked transcript after its own MAC
+    /// verification and checking its private dealer deliveries.
+    pub fn confirm(self, c: Checks, keys: &Keys, votes: &Votes) -> Result<Checked, String> {
+        self.confirm_with(c, keys, |_| Ok(votes.clone()))
     }
     pub fn checks_digest(&self, c: &Checks) -> Result<Hash, String> {
         self.check(c)
@@ -352,4 +379,19 @@ fn missing_dealer_or_adaptive_change_does_not_pass_freeze() {
     assert!(frozen.check(&c).is_err());
     c.dealers.remove(&2);
     assert!(frozen.check(&c).is_err());
+}
+
+#[test]
+fn bind_rows_commit_to_positions_lengths_and_full_width_values() {
+    let rows = |id, v| row_digests(&BTreeMap::from([(id, v)])).unwrap()[&id];
+    let reference = rows(1, vec![1, 2]);
+    assert_ne!(reference, rows(2, vec![1, 2]));
+    assert_ne!(reference, rows(1, vec![2, 1]));
+    assert_ne!(reference, rows(1, vec![1, 2, 0]));
+    assert_ne!(reference, rows(1, vec![1 + (1u64 << 40), 2]));
+    let packed = [1u64.to_be_bytes(), 2u64.to_be_bytes()].concat();
+    assert_eq!(
+        *reference,
+        hash("BindRow", &(1u32, Bytes::new(&packed))).unwrap()
+    );
 }
