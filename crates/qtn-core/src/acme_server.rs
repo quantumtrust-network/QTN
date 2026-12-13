@@ -2117,7 +2117,9 @@ pub fn start_gateway_with_config(
         for mtc_m in snap.issued_mtc_certs {
             state.issued_mtc_certs.insert(mtc_m.cert_id.clone(), mtc_m);
         }
+        let saved_mtc_window_id = snap.mtc_window_id;
         state.roll_mtc_tree_head();
+        state.mtc_window_id = saved_mtc_window_id;
         // Re-certify latest V8 state root so ICCSA fetches work immediately after restart
         let cur_h = state.chain.height;
         let cur_r = state.chain.v8_state_root();

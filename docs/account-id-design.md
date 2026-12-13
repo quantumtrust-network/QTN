@@ -2,7 +2,7 @@
 
 **[English](account-id-design.md) | [简体中文](account-id-design.zh-CN.md)** · [Whitepaper](whitepaper.md) · [Protocol Blueprint](blueprint.md) · [Governance & Roles](governance-and-roles.md) · [User Guide](user-guide.md) · [API Reference](api-reference.md)
 
-This document is the canonical specification for **QuantumTrust `AccountId`** (`qtn-core v0.5.0`, `STORAGE_SCHEMA_VERSION = 15`).
+This document is the canonical specification for **QuantumTrust `AccountId`** (`qtn-core v0.5.0`, `STORAGE_SCHEMA_VERSION = 16`).
 
 ---
 
@@ -348,7 +348,7 @@ sequenceDiagram
 | `QTN-ZK-RESHARE-ACC-FS-V2\|` | Plonky3 `ReshareAccAir` Fiat-Shamir challenge seed (`crates/qtn-zk`) |
 | `QTN-ZK-SIGN-DISPUTE-FS-V1\|` | Plonky3 `SignDisputeAir` Fiat-Shamir challenge seed (after committing `C_Q`) |
 | `QTN-ZK-FS-XOF-V1\|` | `FsChallengeStream` SHA3-256 counter-mode XOF for $\mathbb{F}_{q^6}$ / $\mathbb{Z}_{Q_C}$ challenges |
-| `QTN_SHR1` / `QTN_SUB1` / `QTN_NON1` / `QTN_SGQ1` / `QTN_STM1` | Goldilocks width-8 Poseidon2 domain tags for $C_i^{(e)}$, $D_{i,j}$, $Y_i^{(b,s)}$, $C_Q$, and `stmt_digest` |
+| `QTN_SHR1` / `QTN_SUB1` / `QTN_NON1` / `QTN_SGQ1` / `QTN_STM1` | `KoalaBear` `Poseidon2KoalaBear<16>` domain tags for $C_i^{(e)}$, $D_{i,j}$, $Y_i^{(b,s)}$, $C_Q$, and `stmt_digest` |
 
 ---
 

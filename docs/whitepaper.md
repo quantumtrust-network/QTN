@@ -5,7 +5,7 @@
 **A Sovereign Post-Quantum Threshold PKI & Confidential Key-Derivation Public Blockchain**
 *Trust a quorum, not a key vault.*
 
-- **Document Version**: v1.0 (Aligned with `qtn v0.5.0` / `STORAGE_SCHEMA_VERSION = 15` / RFC-001 M1–M4 & [RFC-002](storage-architecture-rfc.md))
+- **Document Version**: v1.0 (Aligned with `qtn v0.5.0` / `STORAGE_SCHEMA_VERSION = 16` / V3 Core Subsystems, RFC-001 M1–M4 & [RFC-002](storage-architecture-rfc.md))
 - **Open-Source License**: Apache-2.0 (`github.com/quantumtrust-network/qtn`)
 - **Canonical Domain & DNS `CAA` Identity**: `quantumtrust.network` (`0 issue "quantumtrust.network"`)
 - **Authority Distinguished Names**: `O=QuantumTrust Authority` (`CN=QuantumTrust Root G1` / `CN=QuantumTrust Issuing CA G1`)
@@ -81,7 +81,7 @@ Public browser root store inclusion (Chrome, Apple, Mozilla, Microsoft) typicall
 flowchart TB
     subgraph Kernel["QTN V7 Deterministic Consensus & Threshold Crypto Kernel"]
         BFT["43-of-64 Fast Lattice BFT Finality Plane (2.0s Wall-Clock Slots)"]
-        SMT["256-Level SHA3-256 Sparse Merkle Tree (smt_ct_root)"]
+        SMT["Dual-Track IETF PLANTS Height-8 Tiled Log (ct_mmb_root)"]
         TDSA["Threshold ML-DSA-65 Committees (Root 11-of-16 / ICA 9-of-13)"]
         VETKD["ZK-Bound 9-of-13 PQ-vetKD Key-Derivation Committee"]
         BFT --> SMT
@@ -131,7 +131,7 @@ Track A is legally stewarded by the non-profit **`QuantumTrust Authority`** (`O=
 | **8-Hour Fresh DNS CAA** | BR §3.2.2.8 requires CAA verification within 8 hours prior to issuance | Checked before challenge validation and enforced within `CAA_MAX_AGE_SECS = 8 h` at ACME `finalize` (`0 issue "quantumtrust.network"`) |
 | **Dual-Tier CRLs & Monotonic `cRLNumber`** | Both leaf CRL and Root-signed ICA CRL required with strictly monotonic numbering | Publishes `/pki/crl.pem` (leaf) and `/pki/root-crl.pem` (Root-signed ICA) with 7-day `nextUpdate`, auto-resigning immediately on revocation or at 3.5 days; subscriber reason codes restricted to `{0, 1, 3, 4, 5, 9}` |
 | **Dynamic RFC 9773 ARI** | Automated short-notice renewal orchestration | `/acme/renewal-info/{certID}` serves a window at `2/3` lifetime (`Retry-After: 21600`) and shifts immediately to `[now, now + 1h]` upon revocation |
-| **Witness Cosigning & Certified HSM Path** | Split-view protection via external witnesses & FIPS 140-3 Level 3 custody | `SignedMtcTreeHead` is signed by the `11-of-16` Root quorum with native `t-of-n` independent mirror `ML-DSA-65` cosignature slots; mainnet targets `t-of-n` cosigning on certified **FIPS 140-3 Level 3 HSMs** and IETF PLANTS dense append-only tree encoding |
+| **Witness Cosigning & Certified HSM Path** | Split-view protection via external witnesses & FIPS 140-3 Level 3 custody | Implements `draft-ietf-plants-merkle-tree-certs-09` RFC 9925 unsigned MTC CA trust anchors (`id-pe-mtcCertificationAuthority-SHA256 = 1.3.6.1.5.5.7.1.38`), `id-alg-mtcProof = 1.3.6.1.5.5.7.6.67` Standalone & 0-signature Landmark-Relative MTCs, `CA + >= 2` independent Mirror Cosigner quorum, and height-8 (`8,192 B` immutable tile) `C2SP mtc-tlog` serving; mainnet targets certified **FIPS 140-3 Level 3 HSM** cosigning & WebTrust/CCADB audits |
 
 ---
 
@@ -141,9 +141,9 @@ QTN eliminates every dependency on integer factorization, elliptic curves, or bi
 
 | Subsystem | Quorum & Ring Parameters | Hardness Assumption & Internal Core-SVP Estimate (Pending External Audit) | Protocol Role |
 | :--- | :--- | :--- | :--- |
-| **Threshold `ML-DSA-65` Signing** | Root `11-of-16` ($f=5$) / ICA `9-of-13` ($f=4$)<br>$q = 8{,}380{,}417$ (23-bit NTT), $(K,L)=(6,5)$, $N=1{,}280$ | Bit-exact FIPS 204 output (`1,952 B` PK, `3,309 B` sig); key shares carry `~182-bit` classical / `~165-bit` quantum MLWE strength | Signs standard X.509 Root, Issuing CA, compatible leaf certificates, dual-tier CRLs, and rolling `SignedMtcTreeHead` windows |
-| **2-Round Fast Lattice BFT Plane** | `43-of-64` ($f=21$, $f+1=22$)<br>$Q_C = 2^{52} - 4095$ (52-bit NTT), $(K_C,L_C)=(10,10)$, $N=2{,}560$ | `FLOOD_BOUND = 2^40` noise flooding; `~146.6b` classical / `~133.0b` quantum MLWE; `~144.0b` classical / `~130.6b` quantum MSIS | Certifies `2.0 s` block state-root finality (Purpose 1) and SMT-root / `PQ-ICCSA` consensus assertions (Purpose 2) |
-| **ZK-Bound `PQ-vetKD` Derivation** | `9-of-13` ($f=4$, $f+1=5$)<br>$Q_C = 2^{52} - 4095$, $N=2{,}560$, `ID_TAG_WEIGHT = 60` | `SMUDGE_BOUND = 2^45` smudging; `~144b` classical / `~130b` quantum MLWE; `257-bit` tag space (`128.5b` birthday resistance) | Releases transport-blinded derived key shares scoped to `"{22-char-AccountId}:{identity_suffix}"` after per-replica Fiat-Shamir ZK proof checks |
+| **Threshold `ML-DSA-65` Signing** | Root `11-of-16` ($f=5$) / ICA `9-of-13` ($f=4$)<br>$q = 8{,}380{,}417$ (23-bit NTT), $(K,L)=(6,5)$, $N=1{,}280$ | Bit-exact FIPS 204 output (`1,952 B` PK, `3,309 B` sig); key shares carry `~182-bit` classical / `~165-bit` quantum MLWE strength | Signs standard X.509 Root, Issuing CA, compatible leaf certificates, and dual-tier CRLs via hardware-accelerated accountable MPC |
+| **2-Round Fast Lattice BFT Plane** | `43-of-64` ($f=21$, $f+1=22$)<br>$Q_C = 2^{52} - 4095$ (52-bit NTT), $(K_C,L_C)=(10,10)$, $N=2{,}560$ | `FLOOD_BOUND = 2^40` noise flooding; `~146.6b` classical / `~133.0b` quantum MLWE; `~144.0b` classical / `~130.6b` quantum MSIS | Certifies `2.0 s` block state-root finality (Purpose 1) and `PQ-ICCSA` consensus assertions (Purpose 2) |
+| **Module-MP12 True Offline `PQ-vetKD`** | Dynamic `t-of-n` (`9-of-13` / `11-of-16`)<br>$Q = 2^{30} - 2^{18} + 1$, $(k, m_0, m_1) = (6, 12, 30)$, $\text{sk} = 42$ | `148.0b` classical / `134.4b` quantum Core-SVP trapdoor & FO-IBE; `201.2b` / `182.6b` `Z_Q[Y]/(Y^{2048}+1)` Ring-LWE transport blinding; `133.62b` `KoalaBear` `VetKdExtractShareAir` | `~30 µs` 0-STARK offline sender encryption + 1-round blinded reusable identity-key extraction (`~34 µs` infinite offline decryption) across `AccountPrivate`, `VerifiedDomain`, and `TimeLock` scopes |
 | **Wire Format & Account Auth** | `cbor2` (RFC 8949) + `cose2` (RFC 9052 / 9053 / 9964) | `ML-DSA-65` (`COSE -49`, `kty: AKP`) post-quantum; `ES256` (`COSE -7`, `33 B` compressed SEC1) transitional support | Canonical integer-keyed serialization, account registration PoP, signed Passkey transactions, and P2P RPC authentication |
 
 ### 4.1 Threshold `ML-DSA-65` (Zero-Modification FIPS 204 Compatibility)
@@ -178,7 +178,7 @@ QTN re-architects verifiable encrypted threshold key derivation purely on post-q
 
 ### 5.1 Sub-Kilobyte Scaling Up to `100,000,000` Active Certificates
 
-Under QTN's Merkle Tree Certificate architecture, TLS handshakes omit multi-kilobyte `ML-DSA-65` CA signature chains. Instead, active certificate assertions reside inside a deterministic **256-level SHA3-256 Sparse Merkle Tree (`smt_ct_root`)**: every `2.0 s` finalized block commits `smt_ct_root` under `43-of-64` BFT finality, while every issuance or revocation rolls `window_id` and produces a fresh `SignedMtcTreeHead` signed by the `11-of-16` Root CA quorum plus independent mirror witness cosignatures (available in compact RFC 8949 canonical CBOR).
+Under QTN's IETF PLANTS (`draft-ietf-plants-merkle-tree-certs-09`) Merkle Tree Certificate architecture, TLS handshakes omit multi-kilobyte `ML-DSA-65` CA signature chains. Instead, issuance log entries (`MTCLogEntry`) append into physically partitioned dual-track height-8 (`8,192 B` immutable tile) `C2SP mtc-tlog` trees (`Track A <PEN>.1` `log_number 1..=32768`, `Track B <PEN>.2` `log_number 32769..=65535`) committed into every finalized block's `ct_mmb_root`, serving both Standalone MTCs (`CA + >= 2` independent Mirror Cosigners) and `< 1 KB` 0-signature Landmark-Relative MTCs verified in `< 2 µs`.
 
 Because empty subtrees collapse into canonical zero-hash sentinels, a `CompressedSmtProof` consists solely of a **`110 B` fixed header plus `32 B` per non-empty sibling**:
 
@@ -196,7 +196,7 @@ Even at **100 million active post-quantum certificates**, an inline inclusion pr
 
 QTN enforces a strict **zero off-block state mutation** rule. Every V8 block ([RFC-002](storage-architecture-rfc.md)) commits `QTN-BLOCK-STATE-ROOT-V8|` covering:
 
-- **`smt_ct_root`**: Path-compressed 256-bit Patricia Sparse Merkle transparency and certificate root;
+- **`ct_mmb_root`**: Unified dual-track IETF PLANTS height-8 tiled transparency log commitment (`MtcDualTrackTiledStore` / `MtcDualTrackFrontier`);
 - **`state_root`, `block_mmb_root` & `ct_mmb_root`**: Unified 15-namespace active state root (`QtnStateDb::root()` / `QTN-STATE-V8|<NS>|` supporting both `KeyValueProof` and `ExclusionProof`) alongside the right-deep `BackwardFold` block-header and CT Merkle Mountain Belt roots;
 - [Threshold protocol 21](threshold-protocol-21.md) commits the payer, expiry, execution lock, master usage and historical evidence. The multi-query privacy bound and independent cryptographic review are pending. Each finalized vetKD attempt consumes 10 of the 50 prepaid Gas. A failed or expired order returns the remainder to the payer. In a signed genesis network, each key slot starts inactive. A committee test uses its own challenge, and each authorized vetKD test counts against the same master budget. Pairwise vetKD contributions are committed before either party discloses its opening to its peer.
 - **`aux_root` (`QTN-AUX-ROOT-V7|`)**: Delegations, validator `r_reserve` votes, certificate ownership map, on-chain `IdentityRegistry`, canonical CBOR snapshots of `GasRateState` / `EmissionEmaState` / `StakingRewardLedger`, L2 signer registry, `CommitteeEpochState` resharing sessions, processed signing fraud proofs, cumulative slashed total, revocation dates, and consumed `dACME` attestation digests;
@@ -328,7 +328,7 @@ Per-slot gross emission (`R_base + burn_recycled`) splits deterministically acro
 | :--- | :---: | :--- | :--- |
 | **`SIGNER_POOL` (`1`)**<br>L2 Threshold & HSM Signers | **`40%`** | **28-day cooldown** (`1,209,600` blocks), reference min bond `100 QTN` | Custodies Root/ICA threshold shares & `PQ-vetKD`; accrues pro rata to `is_l2_signer` self-bonds and withdraws via `ClaimStakingRewards` |
 | **`VALIDATOR_POOL` (`6`)**<br>L1 Validators & dACME | **`35%`** | **14-day cooldown** (`604,800` blocks), **`15%` per-operator soft cap** *(constant reserved in `v0.5.0`)* | Secures `43-of-64` lattice finality & domain corroboration; accrues pro rata to `locked_bond + delegated` with exact rounding carry (`pool == pending + carry`) |
-| **`ARCHIVE_POOL` (`2`)**<br>MTC Archive & Witness Mirrors | **`15%`** | Service bond & availability SLAs | Funds full block/proof archival, high-availability CRL/ARI serving, and independent third-party `SignedMtcTreeHead` cosigning |
+| **`ARCHIVE_POOL` (`2`)**<br>MTC Archive & Witness Mirrors | **`15%`** | Service bond & availability SLAs | Funds full block/tile archival, high-availability CRL/ARI serving, and independent third-party `C2SP mtc-tlog` `CosignedSubtree` mirror cosigning |
 | **`TREASURY_POOL` (`4`)**<br>Compliance & Audit Treasury | **`7%`** | Hard protocol ceiling **`<= 10%`** (`TREASURY_POOL_MAX_BPS = 1,000`) | Funds Track A annual WebTrust / ETSI audits, certified FIPS 140-3 Level 3 HSM operations, and external cryptographic audits |
 | **`INSURANCE_POOL` (`3`)**<br>PKI Mis-Issuance Insurance | **`3%`** | Dynamic cap at **`5%` of total supply** (`INSURANCE_POOL_CAP_BPS = 500`) | Seeded with `5M QTN` at genesis + `3%` emission + `50%` of slashed bonds; **any excess above `5%` of total supply is auto-burned (`insurance_overflow_burned_uqtn`) and excluded from EMA recycling** |
 

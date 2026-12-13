@@ -13,7 +13,7 @@
 **Trust a quorum, not a key vault.**
 QuantumTrust Network is an open-source (Apache-2.0) post-quantum CA and confidential key-derivation blockchain prototype.
 
-> [Threshold protocol 21](docs/threshold-protocol-21.md) uses storage schema 15 and requires new partitions. Each committee must pass a finalized self-test. Isolated holders support distributed ceremonies and supervised jobs. Production signing remains disabled.
+> [Threshold protocol 21](docs/threshold-protocol-21.md) uses storage schema 16 (V3 Clean-Slate core subsystems) and requires new partitions. Each committee must pass a finalized self-test. Isolated holders support distributed ceremonies and supervised jobs. Production signing remains disabled.
 
 ---
 
@@ -26,12 +26,12 @@ Today's digital trust has two structural weak points:
 **QuantumTrust Network (`QTN`)** solves both problems at the root:
 
 - **Threshold Signing (`11-of-16` Quorum, Zero Single Key Vault)** — Splits NIST-standard post-quantum **`ML-DSA-65` (FIPS 204)** CA keys across independent signers. Certificates issue only when a threshold quorum concurs, and every issuance, rotation, and revocation is permanently auditable on a replayable PoS-BFT ledger.
-- **Under `1 KB` Handshake Proofs & Free Emergency Revocation** — Compresses post-quantum certificate proofs from `15–25 KB` to **`< 1 KB` (`~960 B` even at 100 million active certificates)** via Merkle Tree Certificates (MTC). Emergency certificate revocations are prepaid at issuance (**always `0 Gas`**) so leaked keys can be revoked immediately, even with an empty balance.
+- **Under `1 KB` IETF PLANTS Handshake Proofs & Free Emergency Revocation** — Implements **`draft-ietf-plants-merkle-tree-certs-09`** Merkle Tree Certificates (RFC 9925 unsigned CA trust anchors `id-pe-mtcCertificationAuthority-SHA256 = 1.3.6.1.5.5.7.1.38`, `id-alg-mtcProof = 1.3.6.1.5.5.7.6.67` Standalone & 0-signature Landmark-Relative certificates, and height-8 `8,192 B` `C2SP mtc-tlog` static tiles), compressing post-quantum certificate proofs from `15–25 KB` to **`< 1 KB`** with sub-`2 µs` Landmark verification. Emergency revocations remain prepaid at issuance (**always `0 Gas`**).
 - **Drop-In Standard Compatibility + One-Way Post-Quantum Lock (`pq_lock`)** — Works out of the box with unmodified **RFC 8555 ACME v2** tools (Certbot, Caddy, Traefik, Kubernetes `cert-manager`). Start with familiar `ES256` keys, upgrade to `ML-DSA-65`, and flip `pq_lock` to block classical downgrade attacks forever.
 - **Usable Today, Engineered for Browsers (Dual-Root Architecture)** — **Track B (Sovereign Root)** works today for AI-agent identity (`PQ-ICCSA`), microservice `mTLS`, encrypted workspaces (`dMsg`), and escrow-free secret derivation (`PQ-vetKD`). **Track A (Public WebPKI Root)** enforces browser root-store rules (`<= 100-day` lifetimes, fresh `8h CAA`, dynamic ARI) from Block Zero.
 - **Sustainable Usage Economics (`QTN` → `Gas`)** — Staking `QTN` secures consensus and threshold signing, while users (or Web2 fiat billing sponsors via ACME EAB) burn `QTN` into non-speculative one-hop **`Gas`** credits (`75%` permanently burned, `25%` recycled to node operators).
 
-> **Current Status — Multi-Host Testnet Candidate (`v0.5.0`, RFC-001 M1–M4 Completed)**: This repository ships the persistent single-host Devnet prototype (`qtn-core` + `qtn-cli` + 39 HTTP routes), the **Commonware multi-host BFT stack** (`crates/qtn-node`: standalone `qtn-validator`, isolated `qtn-signer`, stateless `qtn-gateway`, and a 64 L1 + 13 L2 deterministic Byzantine chaos simulator), **Plonky3 STARK circuits** (`crates/qtn-zk`: `ReshareDealAir`, `ReshareAccAir`, `SignDisputeAir`, tight `VetKdCiphertextAir`, and 43-of-64 `FinalityAggregateAir`), and **zero-hardware-trust Profile P2 pure-Rust MPC** (`crates/qtn-mpc`: dealerless DKG, Shamir + edaBits offline Nonce MPC, and private MPC rejection evaluation). **Do not use `v0.5.0` on mainnet or to hold real funds before external audits**—independent third-party cryptographic audits, multi-ASN domain validation, and certified FIPS 140-3 Level 3 HSM / CCADB compliance remain explicit mainnet gates in [RFC-001](docs/multi-node-architecture-rfc.md), [Whitepaper §10–11](docs/whitepaper.md), and [Blueprint §5](docs/blueprint.md).
+> **Current Status — Multi-Host Testnet Candidate (`v0.5.0`, V3 Core Subsystems & RFC-001/RFC-002 Completed)**: This repository ships the persistent single-host Devnet prototype (`qtn-core` + `qtn-cli`), the **Commonware multi-host BFT stack** (`crates/qtn-node`: standalone `qtn-validator`, isolated `qtn-signer`, stateless `qtn-gateway`, height-8 `C2SP mtc-tlog` `MtcTiledLogStore`, and Byzantine + `storage::faulty` chaos simulators), **Plonky3 `KoalaBear` Quintic-Extension + SIMD LogUp STARK circuits** (`crates/qtn-zk`: `MlDsaKoalaAir` `DkgBind`/`NonceBind`/`SignAndShare`, `ReshareDealAir`, `ReshareAccAir`, `SignDisputeAir`, `112 × 4,096` `VetKdExtractShareAir`, and 43-of-64 `FinalityAggregateAir`, all `>= 132.5`-bit composite soundness), **Module-MP12 True Offline FO-IBE `PQ-vetKD`** (`~30 µs` 0-STARK offline encryption & `~34 µs` reusable offline decryption across `AccountPrivate`, `VerifiedDomain`, and `TimeLock` scopes), and **hardware-accelerated accountable MPC** (`crates/qtn-mpc`: `vmull_p64`/`pclmulqdq` `GF(2^128)`, 1-RTT mutual PQ AEAD streams, ESC `daBit`, silent-peer `ExcludeSilent` liveness isolation, and zero-leakage Pre-Open MAC/Echo gates). **Do not use `v0.5.0` on mainnet or to hold real funds before external audits**—independent third-party cryptographic audits, multi-ASN domain validation, and certified FIPS 140-3 Level 3 HSM / CCADB compliance remain explicit mainnet gates in [RFC-001](docs/multi-node-architecture-rfc.md), [Whitepaper §10–11](docs/whitepaper.md), and [Blueprint §5](docs/blueprint.md).
 
 ---
 
@@ -73,26 +73,26 @@ python3 -B scripts/e2e_acme_client.py          # 16-stage live ACME v2 + cold-re
 ```text
 qtn/
 ├── crates/
-│   ├── qtn-zk/         # Plonky3 STARKs (ReshareDeal/Acc, SignDispute, VetKdCiphertext, FinalityAggregate) & ML-KEM-768 delivery
-│   ├── qtn-core/       # Core PoS-BFT ledger, lattice threshold crypto, tight ZK PQ-vetKD & 40-route ACME/RPC node
-│   ├── qtn-mpc/        # Pure-Rust arXiv:2601.20917 Profile P2 MPC (dealerless DKG, Shamir+edaBits Nonce MPC, private rejection)
-│   ├── qtn-node/       # Commonware Simplex ML-DSA-65 BFT, PQ-hybrid P2P, 4-pillar QtnStorageEngine, 3 binaries & chaos sim
-│   └── qtn-cli/        # Zero-runtime-dependency CLI for keys, Gas, staking, ICCSA, vetKD & offline proofs
+│   ├── qtn-zk/         # Plonky3 KoalaBear deg-5 + SIMD LogUp STARKs (MlDsaKoala, ReshareDeal/Acc, SignDispute, VetKdExtractShare, FinalityAggregate)
+│   ├── qtn-core/       # Zero-clone overlay PoS-BFT ledger, Module-MP12 offline PQ-vetKD, IETF PLANTS MTC & ACME/C2SP gateway
+│   ├── qtn-mpc/        # Hardware GF(2^128) + 1-RTT PQ AEAD + ESC daBit accountable threshold ML-DSA-65 & MP12 trapdoor DKG/reshare
+│   ├── qtn-node/       # Commonware Simplex ML-DSA-65 BFT, PQ-hybrid P2P, 4-pillar QtnStorageEngine + MtcTiledLogStore & chaos sim
+│   └── qtn-cli/        # Zero-runtime-dependency CLI (zero commonware-* deps) for keys, Gas, staking, PLANTS MTC & offline PQ-vetKD
 ├── apps/web/           # Bilingual static site for https://quantumtrust.network
 ├── sdks/               # Multi-language client & offline light-verifier SDKs (planned)
 ├── brand/              # Official SVG/PNG logos, favicons, OG social card & design tokens
-├── scripts/            # Lattice/STARK audit, OpenSSL 4.1+ verifier, 16-stage ACME E2E & release version check
+├── scripts/            # Lattice/KoalaBear STARK audit, OpenSSL 4.1+ verifier, live ACME/MTC/vetKD & multi-node E2E suites
 ├── .github/workflows/  # CI, crates.io Trusted Publishing & cross-platform binary release workflows
 └── docs/               # Bilingual whitepaper, protocol specs, RFC-001/RFC-002, governance & developer guides
 ```
 
 | Crate | Binaries | Role & Highlights | Details |
 | :--- | :--- | :--- | :--- |
-| **`qtn-zk`** | — | Plonky3 (`0.8.0`) Goldilocks + Poseidon2 STARK circuits (`ReshareDealAir`, `ReshareAccAir`, `SignDisputeAir`, tight `VetKdCiphertextAir`, 43-of-64 `FinalityAggregateAir`) and deterministic FIPS 203 `ML-KEM-768` delivery | [README](crates/qtn-zk/README.md) |
-| **`qtn-core`** | `qtn-core` | Sovereign E-RoT PoS-BFT ledger (`STORAGE_SCHEMA_VERSION = 15`, `V8` commitments & `StateDelta`), `AccountId`, Passkey `COSE_Sign1`, Pure-BME `Gas`, threshold `ML-DSA-65` CA, tight ZK-bound `PQ-vetKD`, Patricia SMT-CT/MTC & 40-route HTTP gateway | [README](crates/qtn-core/README.md) |
-| **`qtn-mpc`** | — | Pure-Rust `arXiv:2601.20917` Profile P2 zero-hardware-trust MPC: constant-time SWAR `GF(2^8)` Shamir + RS syndrome checks, dealerless `mod 9` DKG, `edaBit` offline Nonce MPC (`mod 2γ₁` + oblivious `HighBits`), and private MPC rejection evaluation (`opened_z_slots == 1`) | [README](crates/qtn-mpc/README.md) |
-| **`qtn-node`** | `qtn-validator`, `qtn-signer`, `qtn-gateway` | Multi-host Commonware `simplex` BFT (`ML-DSA-65`, `Rayon`), PQ-hybrid `X25519 + ML-KEM-768 + ML-DSA-65` P2P, four-pillar `QtnStorageEngine` (`QMDB Current` + `MMB` + `Archive`), 128 B `fixed::Journal` signer WAL, zero-blind-signing local TBS & 64+13 + `storage::faulty` chaos simulator | [README](crates/qtn-node/README.md) |
-| **`qtn-cli`** | `qtn-cli` | Standalone zero-runtime-dependency CLI for `keygen`, parallel vanity `AccountId` mining, `COSE_Sign1` transactions, `PQ-ICCSA`, MTC, `PQ-vetKD` & offline light-client verification | [README](crates/qtn-cli/README.md) |
+| **`qtn-zk`** | — | Plonky3 (`0.8.0`) 31-bit `KoalaBear` quintic-extension + `Poseidon2KoalaBear<16>` + SIMD LogUp STARK circuits (`MlDsaKoalaAir`, `ReshareDealAir`, `ReshareAccAir`, `SignDisputeAir`, `112 × 4,096` `VetKdExtractShareAir`, 43-of-64 `FinalityAggregateAir`, flat `ZkStarkProofV3`) & FIPS 203 `ML-KEM-768` delivery | [README](crates/qtn-zk/README.md) |
+| **`qtn-core`** | `qtn-core` | Sovereign E-RoT PoS-BFT ledger (`STORAGE_SCHEMA_VERSION = 16`, zero-clone `OverlayMap` / `CertRegistryOverlay`, `V8` commitments), `AccountId`, Passkey `COSE_Sign1`, Pure-BME `Gas`, threshold `ML-DSA-65` CA, Module-MP12 offline FO-IBE `PQ-vetKD`, IETF PLANTS (`draft-09`) dual-track MTC & ACME/C2SP HTTP gateway | [README](crates/qtn-core/README.md) |
+| **`qtn-mpc`** | — | Hardware-accelerated accountable pure-Rust MPC: `vmull_p64` / `_mm_clmulepi64_si128` `GF(2^128)` SPDZ MACs & 128-way bit-sliced comparators, 1-RTT mutual `ML-KEM-768 + ML-DSA-65` `ChaCha20-Poly1305` channels + `EchoTranscriptHasher`, ESC `daBit`, 16-slot pre-filtered nonces, `ExcludeSilent` liveness retry, and Module-MP12 trapdoor DKG/reshare | [README](crates/qtn-mpc/README.md) |
+| **`qtn-node`** | `qtn-validator`, `qtn-signer`, `qtn-gateway` | Multi-host Commonware `simplex` BFT (`ML-DSA-65`, `Rayon`), PQ-hybrid `X25519 + ML-KEM-768 + ML-DSA-65` P2P, four-pillar `QtnStorageEngine` (`QMDB Current` + `BlockMmb` + height-8 `C2SP mtc-tlog` `MtcTiledLogStore` + `BlockArchive`), 128 B `fixed::Journal` signer WAL, independent `MtcMirrorCosignerNode` & Byzantine + `storage::faulty` chaos simulators | [README](crates/qtn-node/README.md) |
+| **`qtn-cli`** | `qtn-cli` | Standalone zero-runtime-dependency CLI (strictly zero `commonware-*` dependencies) for `keygen`, parallel vanity `AccountId` mining, `COSE_Sign1` transactions, `PQ-ICCSA`, clock-anchored 12-step PLANTS `mtc-verify`, offline Module-MP12 `PQ-vetKD` (`encrypt`/`extract-key`/`decrypt`), and light-client verification | [README](crates/qtn-cli/README.md) |
 
 ---
 

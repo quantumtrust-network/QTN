@@ -3,9 +3,9 @@
 **[English](multi-node-architecture-rfc.md) | [简体中文](multi-node-architecture-rfc.zh-CN.md)** · [Whitepaper](whitepaper.md) · [Blueprint](blueprint.md) · [Governance & Roles](governance-and-roles.md) · [User Guide](user-guide.md) · [AccountId Spec](account-id-design.md) · [API Reference](api-reference.md)
 
 - **Status**: **Implemented (M1, M2, M3 & M4 Completed on `main`)** — Ready for First Public Multi-Host Testnet Launch (External Audit & Track A HSM/CCADB Certification Gate Mainnet)
-- **Baseline**: `qtn-core v0.5.0` + `qtn-zk v0.5.0` + `qtn-mpc v0.5.0` + `qtn-node v0.5.0` (`STORAGE_SCHEMA_VERSION = 15`, [RFC-002](storage-architecture-rfc.md) Four-Pillar Storage)
+- **Baseline**: `qtn-core v0.5.0` + `qtn-zk v0.5.0` + `qtn-mpc v0.5.0` + `qtn-node v0.5.0` (`STORAGE_SCHEMA_VERSION = 16`, V3 Core Subsystems & [RFC-002](storage-architecture-rfc.md) Four-Pillar Storage)
 - **Core Stack**:
-  - **Zero-Knowledge Proofs**: **Plonky3** (pure-Rust native AIR STARKs over Goldilocks + Poseidon2; post-quantum, transparent, no trusted setup)
+  - **Zero-Knowledge Proofs**: **Plonky3** (pure-Rust native AIR STARKs over 31-bit `KoalaBear` quintic extension + `Poseidon2KoalaBear<16>` + SIMD LogUp; post-quantum, transparent, no trusted setup)
   - **Multi-Host BFT Consensus, P2P & Storage**: **Commonware `2026.11.0`** (`commonware-consensus::simplex`, `commonware-p2p`, `commonware-runtime` deterministic + `storage::faulty` simulator, `commonware-storage` four-pillar `qmdb::current` + `mmb::full` + `archive` + `fixed::Journal`)
   - **Threshold Nonce & Rejection Sampling**: Workload stratification + **`arXiv:2601.20917` Profile P2** zero-hardware-trust offline MPC (`crates/qtn-mpc`)
   - **Public Testnet Launch Gate**: Complete M1–M4 end-to-end (no TEE Profile P1 detour) and pass deterministic Byzantine simulation + live multi-host fault testing before launching the first public multi-host testnet; external cryptographic audit and Track A HSM/CCADB certification gate mainnet launch.
@@ -112,14 +112,15 @@ sequenceDiagram
 
 ### 2.3 Unified Plonky3 Subsystem (`crates/qtn-zk`)
 
-Standardizing on **Plonky3** over the 64-bit **Goldilocks** field ($p = 2^{64} - 2^{32} + 1$, where 23-bit `ML-DSA-65` products `a * b < 2^46` fit without overflow and 52-bit `PQ-vetKD` arithmetic over $Q_C$ decomposes cleanly) consolidates four protocol verification needs into a single pure-Rust post-quantum ZK crate:
+Standardizing on **Plonky3** over the 31-bit **`KoalaBear`** prime field ($p = 2^{31} - 2^{24} + 1$) with its quintic extension (`BinomialExtensionField<KoalaBear, 5>`, $p^5 \approx 2^{154.94}$), `Poseidon2KoalaBear<16>`, and SIMD vectorized LogUp range tables (`Range13` / `Range15`) achieves `>= 132.5`-bit provable single-proof composite soundness across every protocol ZK circuit:
 
 | Circuit in `crates/qtn-zk` | Frequency | Purpose | Measured / Target Cost Envelope |
 | :--- | :--- | :--- | :--- |
-| **`ReshareDealAir` & `ReshareAccAir`** *(Shipped in M2)* | Infrequent (committee rotation) | Verifiable `ML-DSA-65` ($q$, $\mathbb{F}_{q^6}$) and `PQ-vetKD` ($Q_C$, 3-challenge) committee resharing with full ZK hiding (`HidingFriPcs`, separately estimated FRI error) | **Measured (`--release`)**: `ML-DSA-65` `0.34–0.76 s` prove · `6–7 ms` verify · `~191–206 KB`; `PQ-vetKD` `1.3–2.6 s` prove · `8–9 ms` verify · `~242–255 KB` (`MAX_RESHARE_PAYLOAD_BYTES = 512 KiB`) |
-| **`SignDisputeAir` (On-Demand)** *(Circuit M2; online P2P & on-chain pipeline completed in M3)* | Fault-only (triggered by Slot-0 `HighBits` check) | Closes the compensated-tampering attribution gap in [signer.rs](../crates/qtn-core/src/signer.rs) with **0 ms happy-path overhead** | **Measured (`--release`)**: `0 ms` normal path · `~0.3 s` prove · `~7 ms` verify · `~195 KB` only on fault |
-| **`VetKdCiphertextAir`** *(Shipped in M4)* | Per `PQ-vetKD` derivation (client-side) | Replaces the legacy relaxed Fiat-Shamir proof in [pq_vetkd.rs](../crates/qtn-core/src/pq_vetkd.rs) with an exact `||(r, e₁)||∞ <= 3` tight range + `A^T r + e₁ ≡ u` STARK (`> 128.9`-bit SZ + ZK FRI), closing both zero-mask and cosine-eigenvector attacks | **Measured (`--release`)**: `~0.90 s` client prove · `~9 ms` replica verify · `~232 KB` |
-| **`FinalityAggregateAir`** *(Shipped in M4)* | Optional (light-client checkpoints) | Compresses `43-of-64` post-quantum WOTS-C finality checkpoint signatures (`> 171`-bit RLC + compact FRI) below `43` raw `ML-DSA-65` votes (`142 KB`) into a single STARK verified in milliseconds | **Measured (`--release`)**: `~1.58 s` async prove · `~3 ms` verify · `~88.6 KB` (`37.7%` smaller than `43 × ML-DSA-65`) |
+| **`MlDsaKoalaAir` (`DkgBind` / `NonceBind` / `SignAndShare`)** | Per DKG / bundle / online share | Rate-8 (`118 cols × 168 rows/block`) verifiable `ML-DSA-65` DKG, nonce binding, and signing-share proof (`133.25`-bit composite soundness at `B=2`, flat `ZkStarkProofV3`) | **Measured (`--release`)**: `SignAndShare (B=2)` `~11.8 ms` prove · `~0.92 ms` verify on 8+ cores |
+| **`ReshareDealAir` & `ReshareAccAir`** *(Shipped in M2, upgraded to `KoalaBear` in V3)* | Infrequent (committee rotation) | Verifiable `ML-DSA-65` ($q$, $\mathbb{F}_{q^6}$) and `PQ-vetKD` committee resharing with full ZK hiding (`HidingFriPcs`, `132.56`-bit composite soundness) | `MAX_RESHARE_PAYLOAD_BYTES = 512 KiB` |
+| **`SignDisputeAir` (On-Demand)** *(Circuit M2; online P2P & on-chain pipeline completed in M3)* | Fault-only | Fault-only proof (`134.05`-bit composite soundness) closing compensated-tampering attribution with **0 ms happy-path overhead** | **Measured (`--release`)**: `0 ms` normal path |
+| **`VetKdExtractShareAir`** *(V3 Module-MP12, replacing deleted `VetKdCiphertextAir`)* | Per 1-round `PQ-vetKD` identity-key extraction (replica-side) | `112 cols × 4,096 rows` (`133.62`-bit composite soundness) proving 1-round `Z_Q[Y]/(Y^{2048}+1)` Ring-LWE transport-blinded Module-MP12 key-share extraction over $Q = 2^{30} - 2^{18} + 1$ (`0` client STARK needed for `~30 µs` offline FO-IBE encryption) | Supports arbitrary dynamic `t-of-n` & `NodeId > 20`; 512-point cyclic NTT quotient `< 0.12 ms` |
+| **`FinalityAggregateAir`** *(Shipped in M4, upgraded to `KoalaBear` in V3)* | Optional (light-client checkpoints) | Compresses `43-of-64` post-quantum WOTS-C finality checkpoint signatures (`133.46`-bit composite soundness) below `43` raw `ML-DSA-65` votes (`142 KB`) into a single STARK verified in milliseconds | Compact light-client finality checkpoint |
 
 #### Slot-0 diagnostics in the simulator
 
@@ -141,8 +142,8 @@ In `v0.5.0`, [stash.rs](../crates/qtn-core/src/stash.rs) generates nonce vectors
 | Subsystem | Requires Single Standard 3.3 KB FIPS 204 Signature? | Production Architecture | Threshold Nonce MPC / Reshare Needed? |
 | :--- | :---: | :--- | :--- |
 | **L1 BFT Consensus (`43-of-64`)** | No (validators verify individually; light clients use STARK checkpoints) | **Commonware `simplex` + attributable independent `ML-DSA-65` signatures** (+ optional Plonky3 `FinalityAggregateAir`) | **None.** Eliminates `fast_plane.rs` unproved ROS/Wagner surface; equivocation is directly attributable for slashing. |
-| **Track A Public Root & MTC Tree Heads** | No for MTC cosignatures; ultra-low frequency for Root CA cert/CRL signing | **Off-the-shelf FIPS 140-3 Level 3 HSMs executing `t-of-n` independent `ML-DSA-65` cosignatures** ([mtc_cqrp.rs](../crates/qtn-core/src/mtc_cqrp.rs)) | **None.** Aligns directly with WebTrust / ETSI / Chrome CQRP hardware compliance. |
-| **`PQ-vetKD` (`9-of-13`)** | Fixed long-lived MPK required, but **no rejection sampling or `HighBits`** | Linear threshold derivation + Plonky3 `VetKdCiphertextAir` + Plonky3 ZK-VSR resharing | **ZK-VSR only** (no nonce MPC). |
+| **Track A Public Root & PLANTS MTC Checkpoints** | No for MTC cosignatures; ultra-low frequency for Root CA cert/CRL signing | **Off-the-shelf FIPS 140-3 Level 3 HSMs executing `CA + >= 2` independent `ML-DSA-65` Mirror Cosignatures** ([mtc_plants](../crates/qtn-core/src/mtc_plants/mod.rs)) | **None.** Aligns directly with `draft-ietf-plants-merkle-tree-certs-09` & Chrome CQRP hardware compliance. |
+| **Module-MP12 Offline `PQ-vetKD` (`t-of-n`)** | Fixed long-lived `MPK = (rho_A, B)`, **0 online rejection sampling** | 0-STARK offline FO-IBE + 1-round `VetKdExtractShareAir` + Schur-complement trapdoor DKG & MPK-invariant resharing | **Linear trapdoor reshare** (no `ML-DSA-65` `HighBits` nonce MPC). |
 | **Online X.509 ICA & Track B Threshold CA (`9-of-13` / `11-of-16`)** | **Yes** — RFC 9881 X.509v3 / CRL wire format permits exactly one 3,309 B FIPS 204 `signatureValue` | **`arXiv:2601.20917` Profile P2 offline MPC pre-signature pool** + 1-round online signing + short-lived rotating ICAs | **Required** (primary target of `crates/qtn-mpc`). |
 
 ### 3.2 Evaluation of Dealerless Threshold `ML-DSA-65` Designs
@@ -232,7 +233,7 @@ The monolithic `qtn-core` daemon splits into three independent binaries with str
    - Forwards the implemented chain and proof routes, including `/chain/threshold/*`. The complete local ACME and PKI surface runs in the isolated `qtn-core` simulator.
    - Holds zero private key shares, generates zero plaintext nonces, and cannot execute privileged `SystemOp` mutations; any number of stateless gateways can be deployed horizontally.
 
-### 4.3 On-Chain Committee Epoch & Slashing State Machine (`STORAGE_SCHEMA_VERSION = 15`)
+### 4.3 On-Chain Committee Epoch & Slashing State Machine (`STORAGE_SCHEMA_VERSION = 16`)
 
 `QuantumTrustChain` tracks a unified `CommitteeEpochState` for each managed threshold key slot (`Root`, `ICA`, `VetKD`), committed inside `aux_root` and fully deterministic under `replay_block` and `replay_simplex_block`:
 
@@ -275,7 +276,7 @@ flowchart LR
 
 | Component | Target Specification | External Dependencies Before Testnet |
 | :--- | :--- | :---: |
-| **Zero-Knowledge Backend** | `Plonky3` (Goldilocks + Poseidon2 native AIRs in `crates/qtn-zk`) | None (open-source pure Rust) |
+| **Zero-Knowledge Backend** | `Plonky3` (`KoalaBear` quintic-extension + `Poseidon2KoalaBear<16>` + SIMD LogUp AIRs in `crates/qtn-zk`) | None (open-source pure Rust) |
 | **Consensus, P2P & Storage** | `Commonware` (`simplex` + attributable `ML-DSA-65` `Scheme`, `p2p` + PQ-mTLS, `runtime` deterministic sim, `QMDB/MMR`) | None (open-source pure Rust) |
 | **Accountable Resharing** | Plonky3 Hash-Committed ZK-VSR + FIPS 203 `ML-KEM.Encaps_internal` deterministic dispute slashing | None (FIPS 203/204 finalized) |
 | **Dealerless Nonce & Rejection** | `crates/qtn-mpc` (`arXiv:2601.20917` Profile P2 offline MPC + private rejection; no TEE dependency) | None (pure software; third-party audit gates mainnet) |

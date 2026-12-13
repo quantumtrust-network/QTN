@@ -3,8 +3,8 @@
 **[English](storage-architecture-rfc.md) | [简体中文](storage-architecture-rfc.zh-CN.md)** · [RFC-001 Multi-Node Architecture](multi-node-architecture-rfc.md) · [Whitepaper](whitepaper.md) · [Blueprint](blueprint.md) · [API Reference](api-reference.md)
 
 - **Status**: Implemented (PR-1 through PR-4 landed and verified under deterministic `storage::faulty` torn-write chaos tests)
-- **Baseline**: `qtn-core` / `qtn-node` `v0.5.0` (`STORAGE_SCHEMA_VERSION = 15`, built on `commonware-* = "2026.11.0"`)
-- **Modules**: `crates/qtn-core/src/state_delta.rs`, `crates/qtn-core/src/smt_ct.rs`, `crates/qtn-node/src/storage_engine.rs`, `crates/qtn-node/src/consensus_node.rs`, `crates/qtn-node/src/validator_rpc.rs`, `crates/qtn-node/src/signer_vault.rs`
+- **Baseline**: `qtn-core` / `qtn-node` `v0.5.0` (`STORAGE_SCHEMA_VERSION = 16`, built on `commonware-* = "2026.11.0"`)
+- **Modules**: `crates/qtn-core/src/state_delta.rs`, `crates/qtn-core/src/mtc_plants/`, `crates/qtn-node/src/mtc_tiled_store.rs`, `crates/qtn-node/src/storage_engine.rs`, `crates/qtn-node/src/consensus_node.rs`, `crates/qtn-node/src/validator_rpc.rs`, `crates/qtn-node/src/signer_vault.rs`
 
 ## 1. Motivation & Design Goals
 
@@ -48,13 +48,13 @@ flowchart TB
 | **`QtnStateDb`** | `qmdb::current::ordered::variable::partitioned::p64k::Db<mmb::Family, E, FixedBytes<32>, Vec<u8>, Sha256, EightCap, 32, S>` | All active mutable ledger state across 15 `QTN-STATE-V8` namespaces | Append-only ops log + `32 B` (`256-bit`, grafting height `h = 8`) activity bitmap grafting; `65,536` partitions (`P = 2`, inline up to ~33M keys before spill); single `QtnStateDb::root()` (`state_root`) serves both `KeyValueProof` and `ExclusionProof`. |
 | **`BlockArchive`** | Validators: `archive::prunable::Archive<EightCap, E, FixedBytes<32>, StoredBlockRecord>` (28-day window = `1,209,600` blocks); Archivers: `archive::immutable::Archive<...>` (`--archive-mode`) | Immutable finalized blocks (`StoredBlockRecord` v2 binary frame: CBOR `FinalizedBlockSummary` + raw `QtnSimplexBlock` + `MlDsa65Certificate`) | Zero-compaction storage with `zstd` level-3 compression; single-hop `Identifier::Index(height)` and `Identifier::Key(&simplex_digest)` queries gated behind `committed_height` Window-A visibility wall, plus `next_gap` / `missing_items`. |
 | **`BlockMmb`** | `mmb::full::Mmb<E, Sha256Digest, S>` (`StandardHasher::<Sha256>::new(Bagging::BackwardFold)`) | Monotonic 32-byte finalized `header_hash` stream (`leaf_idx = H - 1`) | Succinct `O(log N)` historical block header inclusion proofs with shorter paths for recent blocks via right-deep `BackwardFold`. |
-| **`CtMmb`** | `mmb::full::Mmb<E, Sha256Digest, S>` (`StandardHasher::<Sha256>::new(Bagging::BackwardFold)`) | Block-ordered `CtCertRecord::canonical_bytes()` transparency stream | Supports rolling transparency windows and `inactive_peaks` accumulator folding. |
+| **`MtcTiledLogStore` (`ct_mmb_root`)** | Height-8 (`8,192 B` immutable tile) `C2SP mtc-tlog@v0.2.0` dual-track store + `journal::contiguous::variable::Journal<E, Vec<u8>>` (`leaf_ordinal`-indexed) | Block-ordered `AppendedMtcEntry` (`MTCLogEntry` TLS stream across `Track A log 1..=32768` & `Track B log 32769..=65535`) | Speculative `3,104 B` `Copy` `MtcDualTrackFrontier` unifies standalone and Simplex `ct_mmb_root` bit-for-bit; serves `AnchoredMtcInclusionProof`, static `C2SP tlog-tiles`, and `O(1)` retired-generation whole-directory pruning. |
 | **`HeadMeta`** | `metadata::Metadata<E, U64, Vec<u8>>` | `U64(0, 0)` `GenesisStaticAnchor` (with `ica_transcript_pk_sha256`), `U64(1, 0)` `CommitAnchor` mirror, and `U64(2, 0)` genesis Simplex digest | Left/Right dual-blob ping-pong overwrite + `CRC32` integrity under `4 KiB`. |
 
 ### 2.2 Retired Legacy Structures & `V8` Header Convergence
 
 - Removed `crates/qtn-core/src/merkle.rs` (`V7 accounts_root`) along with `snapshot_checkpoint_key`, `ct_leaf_index_key`, `simplex_digest_key`, `block_body_key`, and `archived_ct_keys`.
-- Replaced the uncompressed 256-level node map in `crates/qtn-core/src/smt_ct.rs` with a path-compressed binary Patricia radix trie (`PatriciaNode`, $\le 2N - 1$ total nodes) preserving bit-identical `root()` and `CompressedSmtProof` encoding.
+- Physically deleted `crates/qtn-core/src/smt_ct.rs` and `crates/qtn-core/src/mtc_cqrp.rs`, replacing the 256-level Sparse Merkle Tree with `crates/qtn-core/src/mtc_plants/` (`draft-ietf-plants-merkle-tree-certs-09`), zero-clone `OverlayMap` / `CertRegistryOverlay`, and height-8 (`8,192 B` immutable tile) `C2SP mtc-tlog` dual-track `MtcTiledLogStore`.
 - Upgraded block headers to `QTN-BLOCK-STATE-ROOT-V8|` committing `(state_root, block_mmb_root, ct_mmb_root)` while keeping `qtn-cli` completely free of `commonware-*` dependencies.
 
 ## 3. `QtnStateDb` 15-Namespace Keyspace & `p64k` Partition Balance

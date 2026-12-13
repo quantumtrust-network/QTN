@@ -312,45 +312,52 @@ curl -s http://127.0.0.1:18880/pki/root-crl.pem -o root-crl.pem
 
 离线校验 `PQ-ICCSA` 凭证时应要求共识证明足够新（默认最多 1,800 个区块，约 1 小时），避免接受过期的历史状态。
 
-### 5.2 实时滚动 MTC 树头与离线验证（支持规范 CBOR）
+### 5.2 IETF PLANTS 默克尔树证书（`draft-09`）与 `C2SP mtc-tlog` 离线验签
 
-每次证书签发、吊销或 `PQ-ICCSA` 变更，节点都会自动递增 `window_id` 并由 `11-of-16` Root 委员会 + 2 个独立镜像见证者共签新的 `SignedMtcTreeHead`：
+使用 `profile: "mtc"`（Track A `<PEN>.1`，`log_number 1..=32768`）或 `profile: "mtc-track-b"`（Track B `<PEN>.2`，`log_number 32769..=65535`）发起 ACME 订单时，网关将规范 `MTCLogEntry` 封入高度 8（`8,192 B` 不可变瓦片）`C2SP mtc-tlog` 日志存储，立即返回 **Standalone MTC**（`id-alg-mtcProof = 1.3.6.1.5.5.7.6.67`，含 CA Cosigner + `>= 2` 独立 Mirror Cosigners 协签）及 `Link: <.../acme/cert/{id}/landmark>; rel="acme-optional-alternate"` 响应头；在地标推进前访问该链接返回 `HTTP 202 Accepted` + `Retry-After`，地标生成后返回 **0 签名 Landmark-Relative MTC**（`HTTP 200 OK`）：
 
 ```bash
-# 拉取最新 MTC 窗口树头（含根公钥与镜像见证者公钥）
+# 拉取双轨 MTC 树头元数据、RFC 9925 无签名 MTC CA 信任锚证书、协签者名单与 C2SP 地标序列
 ./target/release/qtn-cli mtc tree-head --out ./tree_head.json
-# 若只需纯 RFC 8949 规范 CBOR 字节流（加 --cbor 或 HTTP ?format=cbor）
-./target/release/qtn-cli mtc tree-head --cbor --out ./tree_head.cbor
+./target/release/qtn-cli mtc ca --track track-a --out ./track_a_ca.pem
+./target/release/qtn-cli mtc cosigners --track track-a --out ./track_a_cosigners.json
+./target/release/qtn-cli mtc landmarks --track track-a --out ./landmarks.txt
 
-# 为指定证书序列号导出 CBOR 格式握手包含证明包
-./target/release/qtn-cli mtc bundle --serial <SERIAL_HEX> --cbor --out ./bundle.cbor
-
-# 依赖方完全离线校验（验证根签名、>=2 镜像共签、未篡改过期高度与 SMT 证明）
-./target/release/qtn-cli verify mtc \
-  --tree-head ./tree_head.json \
-  --bundle ./bundle.cbor \
-  --min-cosigs 2
+# 强制带时钟锚定的 12 步验证器（兼容 Standalone CA + >=2 独立 Mirror 协签与 < 2 µs 的 0 签名 Landmark-Relative MTC）
+./target/release/qtn-cli mtc-verify \
+  --cert ./mtc_cert.pem \
+  --ca ./track_a_ca.pem \
+  --cosigners ./track_a_cosigners.json
 ```
 
-### 5.3 `PQ-vetKD` ZK 绑定门限机密加解密（实验性）
+### 5.3 Module-MP12 真正离线 `PQ-vetKD` 门限身份加解密（FO IND-CCA2）
 
-每个密文附带紧致 Plonky3 `VetKdCiphertextAir` 零知识 STARK 证明（`CiphertextZkProof`，ZK FRI + `> 128.9`-bit 三重 Schwartz-Zippel），精确证明 `||(r, e₁)||∞ <= 3` 且 `A^T r + e₁ ≡ u (mod X^256 + 1, Q_C)`，绑定至 `(rho_ibe, scope, identity, u, v, payload)`；13 个 P2P 副本在释放任何部分解密份额前**各自独立验证 STARK 证明**（`~9 ms`），网关请求时不持有派生份额，解密结果用客户端临时传输公钥（`tpk`）端到端盲化。注：单机 Devnet 主密钥来自本地 devnet 种子（多机委员会轮换由 Plonky3 `ReshareDealAir`/`ReshareAccAir` 驱动），可复用离线身份私钥需后续 MP12 陷门升级。
+发送方直接针对静态主公钥 `MPK = (rho_A, B = G - A_0 R mod Q)`（`k = 6, m_0 = 12, b = 64, ell = 5, m_1 = 30, sk = 42`，$Q = 2^{30} - 2^{18} + 1$，具备 `134.4-bit` 量子 / `148.0-bit` 经典 Core-SVP 强度）与目标授权域（`AccountPrivate`、`VerifiedDomain`、`TimeLock`）在本地 **100% 纯离线加密**（耗时约 `30 µs`，**0 STARK 证明、0 Gas、0 RPC 调用**）。接收方仅需提取 **1 次**可复用身份私钥 `sk_id`（各副本在 `Z_Q[Y]/(Y^2048 + 1)` Ring-LWE 传输盲化下通过 `112 × 4,096` `KoalaBear` `VetKdExtractShareAir` STARK 单轮出证，客户端本地执行 `[A_0 | B] sk_id ≡ u_id (mod Q)` 代数自检），即可在本地无限次离线解密历史与未来密文（约 `34 µs`，**0 网络交互**）：
 
 ```bash
-# 1. 本地加密（自动拉取 /pki/vetkd/mpk 并生成 ZK 证明；作用域强制锁定 sys:vetkd::acme-gateway）
+# 1. 纯离线加密（约 30 µs，0 STARK，0 Gas；支持 --scope-account / --scope-domain / --scope-timelock）
 ./target/release/qtn-cli vetkd encrypt \
   --key ./alice.json \
   --suffix "vault-2026" \
   --message "top-secret-api-token" \
   --out ./vault.ct.json
 
-# 2. JWS 鉴权向 9-of-13 副本请求传输盲化份额并在本地明文恢复（消耗 50 Gas）
+# 2a. 一次提取可复用身份私钥（0600 权限原子落盘），随后本地 0-RPC 无限次离线解密（约 34 µs）：
+./target/release/qtn-cli vetkd extract-key \
+  --key ./alice.json \
+  --suffix "vault-2026" \
+  --out ./alice_vault.sk.cbor
+./target/release/qtn-cli vetkd decrypt \
+  --sk-id ./alice_vault.sk.cbor \
+  --ct ./vault.ct.json
+
+# 2b. 或使用单命令便捷一步派生解密：
 ./target/release/qtn-cli vetkd derive \
   --key ./alice.json \
   --ct ./vault.ct.json
 ```
 
-> 紧凑传输体积参考：单密文（含紧致 Plonky3 `VetKdCiphertextAir` 证明）约 `250 KB`，聚合盲化份额 `18,304 B`。
+> 紧凑传输体积参考：单条 Module-MP12 FO-IBE 离线密文仅约 `6.1 KB`（每个 30-bit 打包多项式 `960 B`，**0 客户端 STARK 开销**），且 `MPK = (rho_A, B)` 在 `t-of-n -> t'-of-n'` 跨届重分享后逐比特保持不变。
 
 ### 5.4 轻客户端账户证明
 
@@ -417,7 +424,7 @@ PK_DIGEST=$(curl -s http://127.0.0.1:18880/chain/status | python3 -c 'import jso
     └── replica-13.wal
 ```
 
-- 重启时，节点先读取 `state.cbor` 并重建/校验 256 层 SMT-CT 根哈希、凭证不变量与奖励池守恒；13 个副本各自加载 `wal/replica-*.wal`，**严格拒绝任何已消耗的 `bundle_id` 或 `vetkd_session_id` 重放或覆盖**，随后从 `next_bundle_id` 起用 OS CSPRNG 自动补充新鲜预签名包。
+- 重启时，节点先读取 `state.cbor`（格式 `v16`）并校验双轨 IETF PLANTS `ct_mmb_root`、凭证不变量与奖励池守恒；13 个副本各自加载 `wal/replica-*.wal`（`qtn-signer` 使用 128 字节 `fixed::Journal`），**严格拒绝任何已消耗的 `bundle_id` 或 `vetkd_session_id` 重放或覆盖**，随后从 `next_bundle_id` 起用 OS CSPRNG 自动补充新鲜预签名包。
 - 内存与磁盘均有上限：完整区块保留最近 128 个、区块摘要 65,536 个、系统调用回执 65,536 个、SMT 根共识签名 256 个，RPC nonce 防重放窗口为 `2^16`。
 - `qtn-cli` 当前内置轻量 HTTP 客户端仅支持明文 `http://`；生产反代 `https://` 下可使用 `curl` 或本地 TLS 隧道。
 
@@ -426,8 +433,8 @@ PK_DIGEST=$(curl -s http://127.0.0.1:18880/chain/status | python3 -c 'import jso
 | 指标名                                                                           | 类型            | 含义                                               |
 | :------------------------------------------------------------------------------- | :-------------- | :------------------------------------------------- |
 | `qtn_block_height`                                                               | gauge           | 当前已终局 PoS-BFT 区块高度（墙钟槽位）            |
-| `qtn_mtc_window_id`                                                              | gauge           | 当前滚动 `SignedMtcTreeHead` 窗口 ID               |
-| `qtn_active_certificates` / `qtn_revoked_certificates`                           | gauge           | 活跃 / 已吊销 SMT-CT 记录数                        |
+| `qtn_mtc_window_id`                                                              | gauge           | 当前滚动双轨 MTC 检查点窗口 ID                     |
+| `qtn_active_certificates` / `qtn_revoked_certificates`                           | gauge           | 活跃 / 已吊销证书注册表记录数（`O(1)` 计数）       |
 | `qtn_presig_bundles_available`                                                   | gauge           | 当前可用 `9-of-13` 预签名包数量（低于 2 自动补池） |
 | `qtn_presig_refills_total`                                                       | counter         | 累计自动补充预签名包数量                           |
 | `qtn_total_supply_uqtn` / `qtn_active_stake_uqtn`                                | gauge           | 总供应量 / 活跃质押+委托量（`uQTN`）               |
@@ -445,9 +452,9 @@ PK_DIGEST=$(curl -s http://127.0.0.1:18880/chain/status | python3 -c 'import jso
 1. **门限签名的信任模型**：DKG 与 nonce 预处理由进程内可信发牌方完成，网关被攻破即等于私钥泄露；副本不独立核对所签内容；承诺对恶意发牌方或恶意副本均不具绑定性、无完备可识别中止。主网需替换为可抵御恶意参与方的交互式 MPC，并完成外部密码学审计与可复现的安全参数估算。
 2. **多主机真分布式网络**：当前 13 个副本与 64 验证者快速平面运行在同一进程内；主网需接入 Malachite / CometBFT BFT 引擎与独立进程/跨机部署。快速平面为单 nonce 结构，对 ROS 类并发攻击的抵抗性未经证明。
 3. **P2P 传输层加密**：TCP RPC 已有 `ML-DSA-65` `COSE_Sign1` 鉴权与防重放，但载荷为明文 CBOR；主网需包裹 mTLS / `X25519MLKEM768`。
-4. **HSM 与公共根库（Track A）**：需集成 PKCS#11 / KMIP FIPS 140-3 Level 3 HSM、多视点（多 ASN）DNS / HTTP / **CAA** 交叉核验（当前为单一解析器）、**`TLS-ALPN-01`**、IETF PLANTS 追加型稠密默克尔树与 WebTrust / ETSI 审计。
-5. **系统操作与重放**：系统操作由运营方授权；完整区块体只在内存中保留 128 个，尚无归档与导出格式；尚无加入 L2 签名者层级的交易。
-6. **可编程 `PQ-vetKD` 与 IBE 陷门**：现已升级为紧致 Plonky3 `VetKdCiphertextAir`（`||(r, e₁)||∞ <= 3`）；后续升级至可自定义访问控制策略（Wasm/Move 合约）及第二阶段 MP12 陷门采样（Amber/BCHK+，`ePrint 2026/021`）。
+4. **HSM 与公共根库（Track A）**：`draft-ietf-plants-merkle-tree-certs-09` 高度 8 `C2SP mtc-tlog` 瓦片日志树已落地；主网仍需集成 PKCS#11 / KMIP FIPS 140-3 Level 3 HSM、多视点（多 ASN）DNS / HTTP / **CAA** 交叉核验（当前为单一解析器）、**`TLS-ALPN-01`** 与 WebTrust / ETSI / CCADB 审计。
+5. **系统操作与重放**：系统操作由运营方授权；单机模式在内存中保留最近 128 个完整区块体（跨机持久化历史归档请使用 `qtn-node` 的 `qtn-validator --archive-mode`）。
+6. **可编程 `PQ-vetKD` 访问控制合约**：Module-MP12 真正离线 FO-IBE（`AccountPrivate` / `VerifiedDomain` / `TimeLock`）与 `112 × 4,096` `KoalaBear` `VetKdExtractShareAir` 已落地；后续阶段面向自定义 Wasm/Move 访问控制策略合约与外部独立第三方密码学审计签字。
 7. **守护者恢复执行与浏览器 WebAuthn**：已支持设置 `guardian_account`，待补齐时间锁多签恢复执行交易与 `clientDataJSON` 校验；补齐 Rust / TS / Python 独立轻客户端 SDK。
 
 ### 核验门限订单状态

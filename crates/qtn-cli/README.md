@@ -2,7 +2,7 @@
 
 Standalone, zero-runtime-dependency user, developer, and validator operator CLI for **QuantumTrust Network** (`github.com/quantumtrust-network/qtn`, `v0.5.0`).
 
-Built strictly on top of `qtn-core`'s public Rust APIs with no external HTTP or OpenSSL runtime dependencies. Generated key files are saved with Unix mode `0600` and embed canonical RFC 9052 / RFC 9964 `COSE_Key` CBOR.
+Built strictly on top of `qtn-core`'s public Rust APIs with **zero `commonware-*` dependencies** and no external HTTP or OpenSSL runtime dependencies. Generated key and extracted identity secret files are saved atomically with Unix mode `0600` and embed canonical RFC 9052 / RFC 9964 `COSE_Key` or RFC 8949 CBOR.
 
 ## Capabilities
 
@@ -12,8 +12,10 @@ Built strictly on top of `qtn-core`'s public Rust APIs with no external HTTP or 
   - `Gas` & E-RoT pricing: `burn-gas` (100% permanent `QTN` burn, works even at `0 Gas`), `transfer-gas` (1-hop `minted_gas → received_gas`), `set-reserve-rate` (validator Passkey vote on next 24h epoch `r_reserve` floor).
   - Transfers & staking: `transfer`, `bond`, `unbond` (`14d` L1 / `28d` L2 signer cooldown), `claim` (unbonded stake), `claim-rewards` (validator / L2 signer staking rewards), `delegate`, `undelegate`.
   - Passkey lifecycle & onboarding: `add-key` (with optional `--enable-pq-lock`), `revoke-key`, `set-guardian`, `register-account` (automatically attaches mandatory `COSE_Sign1` PoP).
-- **Track B PKI & Confidentiality**: `iccsa` (`register` / `rotate` / `get` / `revoke`), `mtc` (`tree-head` / `bundle` in JSON or canonical CBOR), `vetkd` (`encrypt` / `derive`).
-- **Offline Verification**: `verify cert` (RFC 9881 `ML-DSA-65`), `verify mtc` (root sig + mirror cosignatures + committed expiry + SMT-CT proof) and `verify account-proof` (light client: account leaf → Merkle path → `V7` block state root → `43-of-64` `BlockFinality` signature; pin the consensus key with `--consensus-pk-digest`, otherwise the key is trusted on first use and a warning is printed).
+- **IETF PLANTS MTC & Offline Module-MP12 `PQ-vetKD`**:
+  - `mtc` (`tree-head`, `ca`, `cosigners`, `checkpoint`, `landmarks` across `--track track-a|track-b`).
+  - `vetkd` (`keygen-tpk`, pure offline `encrypt` with `--scope-account` / `--scope-domain` / `--scope-timelock`, one-time `extract-key` / `recover-key`, infinite 0-RPC offline `decrypt`, and single-step `derive`).
+- **Offline Verification**: `verify cert` (RFC 9881 `ML-DSA-65`), `mtc-verify` / `verify mtc` (clock-anchored 12-step `draft-ietf-plants-merkle-tree-certs-09` verifier supporting both Standalone `CA + >= 2 Mirror Cosigners` and 0-signature Landmark-Relative certificates) and `verify account-proof` (light client: account leaf → Merkle path → `V8` block state root → `43-of-64` `BlockFinality` signature; pin the consensus key with `--consensus-pk-digest`).
 
 ## Build & Quick Start
 

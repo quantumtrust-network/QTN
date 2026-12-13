@@ -113,7 +113,7 @@ L1 Validators drive the `43-of-64` lattice BFT finality plane (`2.0 s` wall-cloc
 ### 3.4 MTC-CT Archive Nodes & Independent Mirror Cosigners (`15%` Archive Pool)
 
 - **Core Rights**: Earns the **`15%`** archive and mirror cosigning pool share, plus commercial fees when providing decentralized post-quantum transparency witnessing (Cosigning-as-a-Service) to external third-party CAs.
-- **Binding Obligations**: Independently replays and verifies append-only consistency of every rolling `SignedMtcTreeHead` before appending third-party `ML-DSA-65` mirror cosignatures (satisfying Chrome CQRP witness diversity rules), and serves historical blocks, Merkle inclusion proofs, and dual-layer CRLs at high availability.
+- **Binding Obligations**: Independently pulls `C2SP mtc-tlog` tiles/entry bundles, verifies RFC 9162 / IETF PLANTS (`draft-ietf-plants-merkle-tree-certs-09`) append-only subtree consistency proofs and Track A/B X.509 policy rules before signing `CosignedSubtree` (`"subtree/v1\n\0"`) mirror cosignatures (satisfying Chrome CQRP witness diversity rules), and serves historical blocks, static `8,192 B` tiles, and dual-layer CRLs at high availability.
 
 ### 3.5 Permissionless Web2 Billing Sponsors (`EAB Sponsors`)
 
