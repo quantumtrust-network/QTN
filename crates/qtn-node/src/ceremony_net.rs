@@ -538,7 +538,7 @@ use commonware_storage::Context;
 use qtn_core::{
     committee::ThresholdKeySlot as Slot,
     dkg::PqKeyTranscript,
-    ring::{compute_tr, expand_a, pk_encode, power2round_vec, NttPoly, Poly, K},
+    ring::{compute_tr, expand_a, pk_encode, power2round_vec, Poly, K},
     threshold::{Manifest, Votes},
 };
 use qtn_mpc::active::{ceremony::KeyOutput, LocalMpcParticipant};
@@ -613,8 +613,8 @@ impl StoredKey {
             t0,
             pk_bytes,
             tr: compute_tr(&pk_bytes),
-            pedersen_b_hat: [[NttPoly::ZERO; K]; K],
-            s1_commitments: BTreeMap::new(),
+            key_slot_tag: slot.tag_byte(),
+            s1_poseidon_commitments: BTreeMap::new(),
         }))
     }
 }

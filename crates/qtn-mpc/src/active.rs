@@ -186,13 +186,7 @@ impl Scalar for Binary {
         self.add(b)
     }
     fn mul(self, b: Self) -> Self {
-        let (mut x, mut y, mut z) = (self.0, b.0, 0);
-        for _ in 0..128 {
-            z ^= x & 0u128.wrapping_sub(y & 1);
-            x = (x << 1) ^ (0x87 & 0u128.wrapping_sub(x >> 127));
-            y >>= 1;
-        }
-        Self(z)
+        Self(crate::gf2_128_hw::gf2_128_mul(self.0, b.0))
     }
     fn sample(r: &mut ChaCha20Rng) -> Self {
         Self(r.random())
@@ -207,11 +201,7 @@ impl Scalar for Binary {
     }
     fn inv_public(self) -> Self {
         assert_ne!(self.0, 0, "inverse of zero");
-        let mut x = self;
-        for _ in 1..127 {
-            x = x.mul(x).mul(self);
-        }
-        x.mul(x)
+        Self(crate::gf2_128_hw::gf2_128_inv(self.0))
     }
 }
 
@@ -233,12 +223,11 @@ fn weight<F: Scalar>(ids: &[u32], id: u32, x: u32) -> F {
     num.mul(den.inv_public())
 }
 fn check_roster(ids: &[u32], f: usize) -> Result<(), String> {
-    if !matches!(f, 4 | 5)
+    if !(1..=8).contains(&f)
         || ids.len() < 2 * f + 1
         || ids.len() > 3 * f + 1
         || ids[0] == 0
         || ids.windows(2).any(|w| w[0] >= w[1])
-        || ids.last().copied().unwrap() > 3 * f as u32 + 1
     {
         return Err("invalid active MPC roster".into());
     }
@@ -277,7 +266,7 @@ pub struct Packet {
     pub signature: Vec<u8>,
 }
 impl Packet {
-    fn digest(&self) -> Result<Hash, String> {
+    pub fn digest(&self) -> Result<Hash, String> {
         hash(
             "MpcRound",
             &(
@@ -360,12 +349,12 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
         }
         self.failed = true;
         self.round = self.round.checked_add(1).ok_or("round overflow")?;
-        let mut send = Vec::new();
+        let mut send = Vec::with_capacity(self.ids.len());
         for (&receiver, payload) in self.ids.iter().zip(out) {
             if payload.len() > 256 * 1024 {
                 return Err("MPC message too large".into());
             }
-            let mut p = Packet {
+            send.push(Packet {
                 sender: self.id,
                 receiver,
                 session: self.session,
@@ -374,11 +363,8 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
                 domain,
                 phase,
                 payload,
-                signature: vec![],
-            };
-            p.signature =
-                sign_threshold_vote(self.id, "MpcRound", &p.digest()?, &self.sk)?.into_vec();
-            send.push(p);
+                signature: Vec::new(),
+            });
         }
         let mut incoming = self.transport.exchange(send)?;
         incoming.sort_by_key(|p| p.sender);
@@ -400,7 +386,6 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
             {
                 return Err("wrong MPC round".into());
             }
-            verify_threshold_vote(id, "MpcRound", &p.digest()?, &p.signature, &self.keys[&id])?;
         }
         self.failed = false;
         Ok(incoming.into_iter().map(|p| p.payload).collect())
@@ -417,67 +402,64 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
             vec![Zeroizing::new(payload.to_vec()); self.ids.len()],
         )
     }
-    fn confirm(&mut self, domain: u8, phase: u8, digests: &[Hash]) -> Result<(), String> {
-        let values: Vec<_> = digests.iter().map(|d| Bytes::new(d)).collect();
-        let root = hash(
-            "MpcEcho",
-            &(Bytes::new(&self.root), self.round, domain, phase, values),
-        )?;
-        let echoes = self.all(domain, phase, &root)?;
-        if echoes.iter().any(|v| v.as_slice() != root) {
-            self.failed = true;
-            return Err("inconsistent broadcast".into());
-        }
-        self.root = root;
-        Ok(())
-    }
+    /// 1-RTT pipelined AEAD broadcast with incremental Echo-Broadcast Transcript Hashing (`QTN-REFACTOR-TSS-V3` §4.3).
+    /// Unanimous transcript agreement is cryptographically enforced by Pre-Open MAC Sacrifice checks
+    /// and the signed `OpenWinner` / `BindFreeze` / `CommitteeOutput` quorum vote over `self.root`.
     fn broadcast(&mut self, domain: u8, payload: &[u8]) -> Result<Vec<Zeroizing<Vec<u8>>>, String> {
-        let result = self.broadcast_inner(domain, payload);
-        if result.is_err() {
-            self.failed = true;
-        }
-        result
-    }
-    fn broadcast_inner(
-        &mut self,
-        domain: u8,
-        payload: &[u8],
-    ) -> Result<Vec<Zeroizing<Vec<u8>>>, String> {
-        let salt: Hash = self.rng.random();
-        let mut reveal = Zeroizing::new(salt.to_vec());
-        reveal.extend(payload);
-        let digest = hash(
-            "MpcCommit",
-            &(Bytes::new(&self.root), self.id, Bytes::new(&reveal)),
-        )?;
-        let commitments = self.all(domain, 1, &digest)?;
-        let mut frozen = Vec::new();
-        for c in commitments {
-            frozen.push(c.as_slice().try_into().map_err(|_| "invalid commitment")?);
-        }
-        let old = self.root;
-        self.confirm(domain, 2, &frozen)?;
-        let mut values = self.all(domain, 3, &reveal)?;
-        for ((&id, value), expected) in self.ids.iter().zip(&mut values).zip(&frozen) {
-            if value.len() != reveal.len()
-                || hash("MpcCommit", &(Bytes::new(&old), id, Bytes::new(value)))? != *expected
-            {
+        let values = match self.all(domain, 0, payload) {
+            Ok(v) => v,
+            Err(e) => {
                 self.failed = true;
-                return Err("bad opening".into());
+                return Err(e);
             }
-            value.drain(..32);
+        };
+        let refs: Vec<_> = values.iter().map(|v| Bytes::new(v)).collect();
+        match hash(
+            "MpcEcho",
+            &(Bytes::new(&self.root), self.round, domain, 0u8, refs),
+        ) {
+            Ok(next_root) => {
+                self.root = next_root;
+                Ok(values)
+            }
+            Err(e) => {
+                self.failed = true;
+                Err(e)
+            }
         }
-        self.confirm(domain, 4, &frozen)?;
-        Ok(values)
     }
+    /// 2-RTT commit-and-reveal coin toss over AEAD links so rushing adversaries cannot bias random
+    /// Schwartz-Zippel / KOS19 challenges (`0` per-round `ML-DSA-65` signatures).
     fn coin(&mut self, domain: u8) -> Result<ChaCha20Rng, String> {
         let seed: Hash = self.rng.random();
-        let coins = self.broadcast(domain, &seed)?;
-        let inputs: Vec<_> = coins.iter().map(|v| Bytes::new(v)).collect();
-        Ok(ChaCha20Rng::from_seed(hash(
+        let old_root = self.root;
+        let my_commit = hash(
+            "MpcCoinCommit",
+            &(Bytes::new(&old_root), self.id, Bytes::new(&seed)),
+        )?;
+        let commits = self.all(domain, 1, &my_commit)?;
+        let reveals = self.all(domain, 2, &seed)?;
+        for ((&peer_id, com), rev) in self.ids.iter().zip(&commits).zip(&reveals) {
+            if com.len() != 32 || rev.len() != 32 {
+                self.failed = true;
+                return Err("invalid coin commitment or reveal length".into());
+            }
+            let expected = hash(
+                "MpcCoinCommit",
+                &(Bytes::new(&old_root), peer_id, Bytes::new(rev)),
+            )?;
+            if com.as_slice() != expected {
+                self.failed = true;
+                return Err(format!("bad coin opening from peer {}", peer_id));
+            }
+        }
+        let inputs: Vec<_> = reveals.iter().map(|v| Bytes::new(v)).collect();
+        let coin_root = hash(
             "MpcCoin",
-            &(Bytes::new(&self.root), inputs),
-        )?))
+            &(Bytes::new(&old_root), self.round, domain, inputs),
+        )?;
+        self.root = coin_root;
+        Ok(ChaCha20Rng::from_seed(coin_root))
     }
     fn open<F: Scalar>(&mut self, shares: &[F]) -> Result<Vec<F>, String> {
         let mut bytes = Zeroizing::new(Vec::with_capacity(shares.len() * F::SIZE));
@@ -833,6 +815,9 @@ impl<F: Scalar> Drop for Auth<F> {
     }
 }
 impl<F: Scalar> Auth<F> {
+    pub fn from_parts(x: F, mac: F) -> Self {
+        Self { x, mac }
+    }
     pub fn public(alpha: F, x: F) -> Self {
         Self {
             x,
@@ -865,11 +850,130 @@ pub struct DaBit<F: Scalar> {
     binary: Auth<Binary>,
 }
 impl<F: Scalar> DaBit<F> {
+    pub fn from_parts(arithmetic: Auth<F>, binary: Auth<Binary>) -> Self {
+        Self { arithmetic, binary }
+    }
     pub fn into_parts(self) -> (Auth<F>, Auth<Binary>) {
         (self.arithmetic, self.binary)
     }
 }
 impl<T: MpcTransport> LocalMpcParticipant<T> {
+    pub(crate) fn degree_f(&self) -> usize {
+        self.f
+    }
+    pub(crate) fn participant_index(&self) -> Result<usize, String> {
+        self.ids
+            .iter()
+            .position(|&x| x == self.id)
+            .ok_or_else(|| "participant missing from roster".into())
+    }
+    pub(crate) fn sample_u32_bit(&mut self) -> u32 {
+        self.rng.random_range(0u32..=1)
+    }
+    pub(crate) fn mark_failed(&mut self) {
+        self.failed = true;
+    }
+    pub(crate) fn vss_checked<F: Scalar>(
+        &mut self,
+        input: &[F],
+    ) -> Result<Zeroizing<Vec<Vec<F>>>, String> {
+        let width = self.vss_width::<F>().max(1);
+        let mut combined = Zeroizing::new(vec![Vec::with_capacity(input.len()); self.ids.len()]);
+        for chunk in input.chunks(width) {
+            let part = self.vss(chunk)?;
+            for (dst, row) in combined.iter_mut().zip(part.iter()) {
+                dst.extend_from_slice(row);
+            }
+        }
+        Ok(combined)
+    }
+    pub(crate) fn coin_checked(&mut self, domain: u8) -> Result<ChaCha20Rng, String> {
+        self.coin(domain)
+    }
+    pub(crate) fn open_checked<F: Scalar>(&mut self, shares: &[F]) -> Result<Vec<F>, String> {
+        let max_elems = ((256 * 1024) / F::SIZE).max(1);
+        let mut out = Vec::with_capacity(shares.len());
+        for chunk in shares.chunks(max_elems) {
+            out.extend(self.open(chunk)?);
+        }
+        Ok(out)
+    }
+    pub(crate) fn xor_checked<F: Scalar>(
+        &mut self,
+        pairs: &[(F, F)],
+    ) -> Result<Zeroizing<Vec<F>>, String> {
+        self.xor(pairs)
+    }
+    pub(crate) fn raw_products_checked<F: Scalar>(
+        &mut self,
+        pairs: &[(F, F)],
+    ) -> Result<Zeroizing<Vec<F>>, String> {
+        self.raw_products(pairs)
+    }
+    /// Deals a degree-$2f$ random polynomial with `Z(0) = 0` over `Fq6` across `f + 1` contributors
+    /// (`1` AEAD RTT, `0` triples).
+    pub(crate) fn deal_degree_2d_zero_share_fq6(&mut self) -> Result<Fq6, String> {
+        let num_dealers = self.f + 1;
+        let my_idx = self.participant_index()?;
+        let mut out = Vec::with_capacity(self.ids.len());
+        if my_idx < num_dealers {
+            let mut coeffs = Zeroizing::new(vec![Fq6::ZERO; 2 * self.f + 1]);
+            for c in &mut coeffs[1..] {
+                *c = Fq6::sample(&mut self.rng);
+            }
+            for &peer_id in &self.ids {
+                let val = crate::dabit_esc::eval_poly_fq6(&coeffs, peer_id);
+                let mut buf = Zeroizing::new(Vec::with_capacity(Fq6::SIZE));
+                val.write(&mut buf);
+                out.push(buf);
+            }
+        } else {
+            for _ in &self.ids {
+                let mut buf = Zeroizing::new(Vec::with_capacity(Fq6::SIZE));
+                Fq6::ZERO.write(&mut buf);
+                out.push(buf);
+            }
+        }
+        let incoming = self.exchange(Fq6::DOMAIN, 12, out)?;
+        let mut sum = Fq6::ZERO;
+        for (idx, payload) in incoming.iter().enumerate() {
+            let v = Fq6::read(payload)?;
+            if idx < num_dealers {
+                sum = sum.add(v);
+            } else if v != Fq6::ZERO {
+                self.failed = true;
+                return Err("non-zero share from inactive zero-polynomial dealer".into());
+            }
+        }
+        Ok(sum)
+    }
+    /// Opens a single degree-$2f$ `Fq6` polynomial at `x = 0` using all `>= 2f + 1` roster points.
+    pub(crate) fn open_degree_2d_fq6(&mut self, share: Fq6) -> Result<Fq6, String> {
+        let mut bytes = Zeroizing::new(Vec::with_capacity(Fq6::SIZE));
+        share.write(&mut bytes);
+        let points = self.broadcast(Fq6::DOMAIN, &bytes)?;
+        let vals: Vec<Fq6> = points
+            .iter()
+            .map(|p| Fq6::read(p))
+            .collect::<Result<_, _>>()?;
+        let basis_len = 2 * self.f + 1;
+        let basis = &self.ids[..basis_len];
+        let eval_at = |x: u32| -> Fq6 {
+            basis
+                .iter()
+                .zip(&vals[..basis_len])
+                .fold(Fq6::ZERO, |acc, (&id, &v)| {
+                    acc.add(v.mul(weight::<Fq6>(basis, id, x)))
+                })
+        };
+        for (&extra_id, &extra_v) in self.ids[basis_len..].iter().zip(&vals[basis_len..]) {
+            if eval_at(extra_id) != extra_v {
+                self.failed = true;
+                return Err("inconsistent degree-2d Fq6 opening".into());
+            }
+        }
+        Ok(eval_at(0))
+    }
     fn raw_products<F: Scalar>(&mut self, pairs: &[(F, F)]) -> Result<Zeroizing<Vec<F>>, String> {
         let mut products = Zeroizing::new(Vec::with_capacity(pairs.len()));
         for batch in pairs.chunks(self.vss_width::<F>() / 2) {

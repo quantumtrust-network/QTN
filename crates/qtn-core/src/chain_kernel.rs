@@ -107,15 +107,13 @@ use crate::ring::{
     CTILDE_BYTES, D as MLDSA_D, K, L, PK_BYTES, SIG_BYTES, W1_BYTES,
 };
 use crate::shamir::{inv_mod_q, lagrange_coefficients, validate_signer_set, NodeId};
-use crate::signer::{
-    IdealFunctionalityRejectionEvaluator, RejectionEvaluator, ThresholdSignError,
-};
+use crate::signer::{evaluate_single_slot_shares, ThresholdSignError};
 use crate::smt_ct::{
     cert_smt_key, CertLifecycleStatus, CtCertRecord, Hash256, SmtTreeSnapshot, SparseMerklePkiTree,
 };
 use crate::stash::{
-    IdealFunctionalityNoncePreprocessor, NoncePreprocessor, NonceSamplingMode,
-    PreSignatureBundlePublic,
+    NoncePreprocessor, NonceSamplingMode, PqPreSignatureStash, PreSignatureBundlePublic,
+    PRESIG_BUNDLE_SLOTS_V3,
 };
 use crate::time_util::{
     format_x509_time_from_unix, parse_x509_time, DEFAULT_LEAF_VALIDITY_DAYS,
@@ -3514,14 +3512,25 @@ impl QuantumTrustChain {
     /// Trust boundary: this gateway process is the in-process nonce dealer. It samples every
     /// bundle's `y` and briefly holds all replicas' nonce shares, which together with any
     /// published signature reveal the ICA signing key (see
-    /// [`PqPreSignatureStash::generate_bundle_with_id`]).
-    /// Generates and provisions one fresh pre-signature bundle using the pluggable
-    /// [`NoncePreprocessor`] boundary (defaults to [`IdealFunctionalityNoncePreprocessor`]).
+    /// Replenishes one 16-slot pre-filtered pre-signature bundle across live P2P replicas.
     fn provision_one_presig_bundle(
         &mut self,
         call_unreachable: &mut BTreeSet<NodeId>,
     ) -> Result<(), String> {
-        self.provision_one_presig_bundle_with(&IdealFunctionalityNoncePreprocessor, call_unreachable)
+        let min_dealers =
+            ((self.ica_transcript.num_parties - self.ica_transcript.threshold) + 1).max(2);
+        let bid = self.next_bundle_id;
+        self.next_bundle_id = self.next_bundle_id.checked_add(1).ok_or("bundle_id overflow")?;
+        let (pub_b, shares) = PqPreSignatureStash::generate_bundle_with_id(
+            bid,
+            &self.ica_transcript,
+            PRESIG_BUNDLE_SLOTS_V3,
+            NonceSamplingMode::MpcUniformDealerSum {
+                num_dealers: min_dealers,
+            },
+            &mut self.rng,
+        );
+        self.distribute_presig_bundle_shares(pub_b, shares, call_unreachable)
     }
 
     pub fn provision_one_presig_bundle_with<P: NoncePreprocessor>(
@@ -3529,20 +3538,31 @@ impl QuantumTrustChain {
         preprocessor: &P,
         call_unreachable: &mut BTreeSet<NodeId>,
     ) -> Result<(), String> {
-        let min_dealers = (self.ica_transcript.num_parties - self.ica_transcript.threshold) + 1;
+        let min_dealers =
+            ((self.ica_transcript.num_parties - self.ica_transcript.threshold) + 1).max(2);
         let bid = self.next_bundle_id;
         self.next_bundle_id = self.next_bundle_id.checked_add(1).ok_or("bundle_id overflow")?;
-        let (pub_b, mut shares) = preprocessor.generate_bundle(
+        let (pub_b, shares) = preprocessor.generate_bundle(
             bid,
             &self.ica_transcript,
-            18,
+            PRESIG_BUNDLE_SLOTS_V3,
             NonceSamplingMode::MpcUniformDealerSum {
                 num_dealers: min_dealers,
             },
             &mut self.rng,
         );
+        self.distribute_presig_bundle_shares(pub_b, shares, call_unreachable)
+    }
+
+    fn distribute_presig_bundle_shares(
+        &mut self,
+        pub_b: PreSignatureBundlePublic,
+        mut shares: BTreeMap<NodeId, crate::stash::ReplicaNonceBundleShare>,
+        call_unreachable: &mut BTreeSet<NodeId>,
+    ) -> Result<(), String> {
         // A replica that misses this bundle merely cannot sign with it. Shares that are not
         // delivered are zeroized on drop.
+        let bid = pub_b.bundle_id;
         let threshold = self.ica_transcript.threshold;
         let ttl_suspects = self.p2p_cluster.suspected_replicas();
         let mut primary = Vec::with_capacity(self.ica_transcript.num_parties);
@@ -4314,80 +4334,77 @@ impl QuantumTrustChain {
                 continue;
             };
             tried += 1;
-            let shares = match self
-                .p2p_cluster
-                .request_threshold_shares(&pub_b, &signer_set, msg)
-            {
-                Ok(shares) => shares,
-                Err(failure) => {
-                    if let Some(e) = failure.local {
-                        return Err(e);
-                    }
-                    last_missing.clear();
-                    last_unreachable.clear();
-                    for (id, fault) in failure.endpoints {
-                        if fault == ReplicaFailure::MissingBundle {
-                            last_missing.push(id);
-                            if pub_b.bundle_id < call_start_next_bundle_id {
-                                for queued in &self.public_bundle_queue {
-                                    self.presig_holders
-                                        .entry(queued.bundle_id)
-                                        .or_insert_with(|| members.clone())
-                                        .remove(&id);
-                                }
-                                continue;
-                            }
-                        } else {
-                            last_unreachable.push(id);
+            for slot_idx in 0..pub_b.bundle_width {
+                let slot_shares = match self.p2p_cluster.request_single_slot_shares(
+                    &pub_b,
+                    slot_idx,
+                    &signer_set,
+                    msg,
+                ) {
+                    Ok(shares) => shares,
+                    Err(failure) => {
+                        if let Some(e) = failure.local {
+                            return Err(e);
                         }
-                        call_suspects.insert(id);
+                        last_missing.clear();
+                        last_unreachable.clear();
+                        for (id, fault) in failure.endpoints {
+                            if fault == ReplicaFailure::MissingBundle {
+                                last_missing.push(id);
+                                if pub_b.bundle_id < call_start_next_bundle_id {
+                                    for queued in &self.public_bundle_queue {
+                                        self.presig_holders
+                                            .entry(queued.bundle_id)
+                                            .or_insert_with(|| members.clone())
+                                            .remove(&id);
+                                    }
+                                    continue;
+                                }
+                            } else {
+                                last_unreachable.push(id);
+                            }
+                            call_suspects.insert(id);
+                        }
+                        // Discard partial responses (`ExcludeSilent` without slashing); retry fresh bundle.
+                        break;
                     }
-                    // Discard all partial responses, never issue this bundle to replacements.
-                    continue;
+                };
+                match evaluate_single_slot_shares(
+                    &self.ica_transcript,
+                    &pub_b,
+                    &signer_set,
+                    slot_idx,
+                    &slot_shares,
+                    None,
+                    None,
+                    None,
+                    msg,
+                    b"",
+                ) {
+                    Ok(Some(done)) => return Ok((done.signature, done.winning_slot)),
+                    Ok(None) => continue,
+                    Err(ThresholdSignError::MaliciousShareDetected { disputed_slot, .. }) => {
+                        let openings = self.p2p_cluster.request_disputed_slot_masks(
+                            pub_b.bundle_id,
+                            disputed_slot,
+                            &signer_set,
+                        );
+                        let audited = evaluate_single_slot_shares(
+                            &self.ica_transcript,
+                            &pub_b,
+                            &signer_set,
+                            disputed_slot,
+                            &slot_shares,
+                            Some(&openings),
+                            None,
+                            None,
+                            msg,
+                            b"",
+                        );
+                        return Err(format!("BYZANTINE_THRESHOLD_SHARE: {:?}", audited));
+                    }
+                    Err(e) => return Err(format!("threshold signing error: {:?}", e)),
                 }
-            };
-            let evaluator = IdealFunctionalityRejectionEvaluator;
-            match evaluator.evaluate_bundle(
-                &self.ica_transcript,
-                &pub_b,
-                &signer_set,
-                &shares,
-                None,
-                None,
-                msg,
-                b"",
-            ) {
-                Ok(done) => return Ok((done.signature, done.winning_slot)),
-                Err(ThresholdSignError::AllSlotsRejected { .. }) => continue,
-                Err(ThresholdSignError::MaliciousShareDetected { disputed_slot, .. }) => {
-                    let openings = self.p2p_cluster.request_disputed_slot_masks(
-                        pub_b.bundle_id,
-                        disputed_slot,
-                        &signer_set,
-                    );
-                    let audited = evaluator.evaluate_bundle(
-                        &self.ica_transcript,
-                        &pub_b,
-                        &signer_set,
-                        &shares,
-                        Some(&openings),
-                        None,
-                        msg,
-                        b"",
-                    );
-                    return Err(format!("BYZANTINE_THRESHOLD_SHARE: {:?}", audited));
-                }
-                Err(ThresholdSignError::CompensatedTamperingDetected {
-                    disputed_slot,
-                    matching_high_bits,
-                    total_high_bits,
-                }) => {
-                    return Err(format!(
-                        "BYZANTINE_COMPENSATED_TAMPERING: bundle {} slot {} matched only {}/{} HighBits",
-                        pub_b.bundle_id, disputed_slot, matching_high_bits, total_high_bits
-                    ));
-                }
-                Err(e) => return Err(format!("threshold signing error: {:?}", e)),
             }
         }
         let mut notes = Vec::new();

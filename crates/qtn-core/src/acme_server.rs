@@ -1387,7 +1387,6 @@ pub fn start_gateway_with_config(
 
     // Ensure `next_bundle_id` starts strictly past any persisted/WAL-consumed bundle IDs!
     let mut sponsor_accounts: BTreeMap<String, AccountId> = config.sponsor_account_overrides.clone();
-    let mut public_bundle_queue = VecDeque::new();
     // Wall-clock slot heights on the gateway (a restored snapshot keeps its original genesis).
     chain.clock = ChainClock::WallClock {
         genesis_unix_ms: unix_now_ms(),
@@ -1416,18 +1415,10 @@ pub fn start_gateway_with_config(
         // OS entropy, so a reused ID can never reuse a nonce.
         genesis_pki
             .root_ca
-            .stash
             .set_next_bundle_id(snap.mtc_window_id.saturating_add(16));
     } else {
-        while let Some((pub_b, mut per_node_nonces)) = genesis_pki.ica_apac.stash.consume_bundle() {
-            for id in 1..=(chain.ica_transcript.num_parties as u32) {
-                let secret_nonce = per_node_nonces.remove(&id).unwrap();
-                chain.p2p_cluster.provision_nonce_share(id, &secret_nonce)?;
-            }
-            chain.next_bundle_id = chain.next_bundle_id.max(pub_b.bundle_id + 1);
-            public_bundle_queue.push_back(pub_b);
-        }
-        chain.public_bundle_queue = public_bundle_queue;
+        chain.public_bundle_queue = VecDeque::new();
+        chain.ensure_presig_bundles(4, 4)?;
 
         // Seed devnet EAB sponsor accounts as standard derived user accounts (10,000 QTN liquid each)
         for kid in config.sponsor_eab_keys.keys() {

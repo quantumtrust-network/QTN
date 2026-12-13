@@ -73,11 +73,9 @@ use qtn_core::{
     },
     dkg::run_distributed_keygen,
     p2p_node::{WirePairwiseMaskOpening, WireSigShareBundle},
-    ring::{
-        compute_c_tilde, compute_mu, mat_vec_mul, mod_q, sample_in_ball, NttPoly, Poly, K, L, Q,
-    },
+    ring::{compute_c_tilde, compute_mu, mod_q, sample_in_ball, Poly, L},
     shamir::{compute_pairwise_seed_commitment, inv_mod_q, lagrange_coefficients, NodeId},
-    signer::replica_create_sig_share_bundle,
+    signer::{replica_create_single_slot_share, ThresholdSigShareBundle},
     stash::{NonceSamplingMode, PqPreSignatureStash},
     system_ops::SystemOp,
 };
@@ -122,52 +120,6 @@ fn seed_bytes(tag: &[u8], seed: u64, index: u64) -> [u8; 32] {
     h.update(seed.to_be_bytes());
     h.update(index.to_be_bytes());
     h.finalize().into()
-}
-
-/// Computes Pedersen-compensated tampering `delta_b = -B^{-1} A delta` so `A*delta + B*delta_b = 0`
-/// (bypassing naive Pedersen verification while triggering on-chain `HighBits` dispute detection).
-fn compute_pedersen_compensated_delta_b(
-    a_hat: &[[NttPoly; L]; K],
-    pedersen_b_hat: &[[NttPoly; K]; K],
-    delta: &[Poly; L],
-) -> [Poly; K] {
-    let a_delta = mat_vec_mul(a_hat, delta);
-    let a_delta_hat: [NttPoly; K] = core::array::from_fn(|k| a_delta[k].ntt());
-    let b_inv: Vec<[[i64; K]; K]> = (0..256)
-        .map(|n| {
-            let mut a: [[i64; K]; K] =
-                core::array::from_fn(|r| core::array::from_fn(|c| pedersen_b_hat[r][c].0[n] as i64));
-            let mut inv: [[i64; K]; K] =
-                core::array::from_fn(|r| core::array::from_fn(|c| (r == c) as i64));
-            for col in 0..K {
-                let piv = (col..K).find(|&r| a[r][col] != 0).unwrap();
-                a.swap(col, piv);
-                inv.swap(col, piv);
-                let ip = inv_mod_q(a[col][col] as i32) as i64;
-                for c in 0..K {
-                    a[col][c] = a[col][c] * ip % Q as i64;
-                    inv[col][c] = inv[col][c] * ip % Q as i64;
-                }
-                for r in (0..K).filter(|&r| r != col) {
-                    let f = a[r][col];
-                    for c in 0..K {
-                        a[r][c] = (a[r][c] - f * a[col][c]).rem_euclid(Q as i64);
-                        inv[r][c] = (inv[r][c] - f * inv[col][c]).rem_euclid(Q as i64);
-                    }
-                }
-            }
-            inv
-        })
-        .collect();
-    core::array::from_fn(|r| {
-        NttPoly(core::array::from_fn(|n| {
-            let acc = (0..K).fold(0i64, |acc, c| {
-                (acc + b_inv[n][r][c] * a_delta_hat[c].0[n] as i64) % Q as i64
-            });
-            mod_q(-acc)
-        }))
-        .inv_ntt()
-    })
 }
 
 /// Spawns a live Byzantine L1 validator (`idx 0`) that intercepts honest `Vote::Notarize` messages
@@ -475,31 +427,32 @@ pub fn build_chaos_fixtures(seed: u64) -> Box<ChaosFixtures> {
         nonce_salts.insert(id, ns);
         nonce_comms.insert(id, ByteArray::new(nc));
     }
-    let mut shares_9: Vec<_> = qset_9
+    let mut shares_9: Vec<ThresholdSigShareBundle> = qset_9
         .iter()
         .map(|&id| {
-            replica_create_sig_share_bundle(
+            let single = replica_create_single_slot_share(
                 &ica_tr,
                 &ica_reps[&id],
                 &pub_b,
                 &nonces_map[&id],
                 &qset_9,
+                0,
                 tbs,
                 b"",
             )
+            .unwrap();
+            ThresholdSigShareBundle {
+                node_id: id,
+                bundle_id: pub_b.bundle_id,
+                masked_z_shares: vec![single.masked_z],
+            }
         })
         .collect();
 
     let mut delta = [Poly::ZERO; L];
-    delta[0].0[7] = 1;
-    let delta_b =
-        compute_pedersen_compensated_delta_b(&ica_tr.a_hat, &ica_tr.pedersen_b_hat, &delta);
+    delta[0].0[7] = 100_000;
     for j in 0..L {
         shares_9[8].masked_z_shares[0][j] = shares_9[8].masked_z_shares[0][j].add(&delta[j]);
-    }
-    for k in 0..K {
-        shares_9[8].masked_blind_shares[0][k] =
-            shares_9[8].masked_blind_shares[0][k].add(&delta_b[k]);
     }
     let slot0_manifest = qtn_core::p2p_node::slot_nonce_manifest_digest(
         disp_bundle_id,
@@ -1174,9 +1127,9 @@ mod tests {
             SIGNING_DISPUTE_WINDOW_BLOCKS,
         },
         dkg::ReplicaState,
-        ring::mat_vec_mul_k,
+        ring::Q,
         shamir::{setup_pairwise_prf_network, share_poly_vec},
-        signer::aggregate_bundle_and_finalize,
+        signer::evaluate_single_slot_shares,
     };
     use qtn_zk::{
         compute_subshare_commitment, decrypt_and_verify_subshare, encrypt_subshare_deterministic,
@@ -1580,14 +1533,11 @@ mod tests {
         nodes[0].nonce += 1;
 
         let mut deal2_txs = vec![propose2_tx];
-        let mut dealt_blinds: BTreeMap<NodeId, BTreeMap<NodeId, [Poly; K]>> = BTreeMap::new();
         let mut received_subwits: BTreeMap<NodeId, BTreeMap<NodeId, (Vec<u64>, [u8; 32])>> =
             BTreeMap::new();
         let mut received_subcomms: BTreeMap<NodeId, BTreeMap<NodeId, [u8; 32]>> = BTreeMap::new();
         for &d_id in &honest_dealers {
             let poly_s1 = share_poly_vec(&reps[&d_id].s1_share, T_L2, target_ids_12.len(), &mut rng);
-            let poly_bl = share_poly_vec(&reps[&d_id].s1_blind, T_L2, target_ids_12.len(), &mut rng);
-            dealt_blinds.insert(d_id, poly_bl);
             let mut sub_wit = BTreeMap::new();
             let mut sub_raw = BTreeMap::new();
             let mut sub_ba = BTreeMap::new();
@@ -1776,26 +1726,14 @@ mod tests {
             .test_message_digest;
         let mut new_prf_books = setup_pairwise_prf_network(target_ids_12.len(), &mut rng);
         let mut e2_reps: BTreeMap<NodeId, ReplicaState> = BTreeMap::new();
-        let mut s1_comms2: BTreeMap<NodeId, [Poly; K]> = BTreeMap::new();
         for &r_id in &target_ids_12 {
-            let mut s1_blind = [Poly::ZERO; K];
-            for &d_id in &honest_dealers {
-                let lam = dealer_lams[&d_id];
-                for k_idx in 0..K {
-                    s1_blind[k_idx] =
-                        s1_blind[k_idx].add(&dealt_blinds[&d_id][&r_id][k_idx].scale(lam));
-                }
-            }
             let s1_share = new_shares_e2[&r_id];
-            let ca = mat_vec_mul(&ica_tr.a_hat, &s1_share);
-            let cb = mat_vec_mul_k(&ica_tr.pedersen_b_hat, &s1_blind);
-            s1_comms2.insert(r_id, core::array::from_fn(|k| ca[k].add(&cb[k])));
             e2_reps.insert(
                 r_id,
                 ReplicaState {
                     node_id: r_id,
                     s1_share,
-                    s1_blind,
+                    s1_salt: new_salts_e2[&r_id],
                     prf_book: new_prf_books.remove(&r_id).unwrap(),
                 },
             );
@@ -1804,7 +1742,7 @@ mod tests {
         tr2.threshold = T_L2;
         tr2.num_parties = target_ids_12.len();
         tr2.generation = 2;
-        tr2.s1_commitments = s1_comms2;
+        tr2.s1_poseidon_commitments = new_comms_e2.clone();
 
         let e2_qset: Vec<NodeId> = (1..=9).collect();
         let mut stash = PqPreSignatureStash::new(target_ids_12.len());
@@ -1813,36 +1751,45 @@ mod tests {
             stash.replenish_bundle(
                 &tr2,
                 &e2_reps,
-                18,
+                16,
                 NonceSamplingMode::MpcUniformDealerSum { num_dealers: 2 },
                 &mut rng,
             );
             let (st_pub, st_nonces) = stash.consume_bundle().unwrap();
-            let shares: Vec<_> = e2_qset
-                .iter()
-                .map(|&id| {
-                    replica_create_sig_share_bundle(
-                        &tr2,
-                        &e2_reps[&id],
-                        &st_pub,
-                        &st_nonces[&id],
-                        &e2_qset,
-                        &test_msg,
-                        RESHARE_SELFTEST_SIG_CTX,
-                    )
-                })
-                .collect();
-            if let Ok(done) = aggregate_bundle_and_finalize(
-                &tr2,
-                &st_pub,
-                &e2_qset,
-                &shares,
-                None,
-                None,
-                &test_msg,
-                RESHARE_SELFTEST_SIG_CTX,
-            ) {
-                selftest_sig = Some(done.signature);
+            for slot in 0..st_pub.bundle_width {
+                let shares: Vec<_> = e2_qset
+                    .iter()
+                    .map(|&id| {
+                        replica_create_single_slot_share(
+                            &tr2,
+                            &e2_reps[&id],
+                            &st_pub,
+                            &st_nonces[&id],
+                            &e2_qset,
+                            slot,
+                            &test_msg,
+                            RESHARE_SELFTEST_SIG_CTX,
+                        )
+                        .unwrap()
+                    })
+                    .collect();
+                if let Ok(Some(done)) = evaluate_single_slot_shares(
+                    &tr2,
+                    &st_pub,
+                    &e2_qset,
+                    slot,
+                    &shares,
+                    None,
+                    None,
+                    None,
+                    &test_msg,
+                    RESHARE_SELFTEST_SIG_CTX,
+                ) {
+                    selftest_sig = Some(done.signature);
+                    break;
+                }
+            }
+            if selftest_sig.is_some() {
                 break;
             }
         }
@@ -1897,31 +1844,32 @@ mod tests {
             n2_salts.insert(id, ns);
             n2_comms.insert(id, ByteArray::new(nc));
         }
-        let mut p2_shares: Vec<_> = e2_qset
+        let mut p2_shares: Vec<ThresholdSigShareBundle> = e2_qset
             .iter()
             .map(|&id| {
-                replica_create_sig_share_bundle(
+                let single = replica_create_single_slot_share(
                     &tr2,
                     &e2_reps[&id],
                     &pub2,
                     &nonces2[&id],
                     &e2_qset,
+                    0,
                     tbs2,
                     b"",
                 )
+                .unwrap();
+                ThresholdSigShareBundle {
+                    node_id: id,
+                    bundle_id: pub2.bundle_id,
+                    masked_z_shares: vec![single.masked_z],
+                }
             })
             .collect();
 
         let mut delta = [Poly::ZERO; L];
-        delta[0].0[5] = 1;
-        let delta_b =
-            compute_pedersen_compensated_delta_b(&tr2.a_hat, &tr2.pedersen_b_hat, &delta);
+        delta[0].0[5] = 100_000;
         for j in 0..L {
             p2_shares[8].masked_z_shares[0][j] = p2_shares[8].masked_z_shares[0][j].add(&delta[j]);
-        }
-        for k in 0..K {
-            p2_shares[8].masked_blind_shares[0][k] =
-                p2_shares[8].masked_blind_shares[0][k].add(&delta_b[k]);
         }
         let slot0_manifest2 = qtn_core::p2p_node::slot_nonce_manifest_digest(
             disp_bundle,

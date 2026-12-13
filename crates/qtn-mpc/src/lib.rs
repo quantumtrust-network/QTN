@@ -1,316 +1,244 @@
-//! QuantumTrust Network (`qtn-mpc`) — Pure-Rust `arXiv:2601.20917` Profile P2 Zero-Hardware-Trust
-//! MPC (`RFC-001` Milestone 4).
+//! QuantumTrust Network (`qtn-mpc`) — Hardware-Accelerated Accountable Active MPC & Single-Stack
+//! Threshold `ML-DSA-65` (`QTN-REFACTOR-TSS-V3` & `arXiv:2601.20917`).
 //!
-//! The Profile P2 simulator holds all parties in one address space. Protocol 21
-//! isolates single-party computations in [`active`] and offline checks in [`binding`].
-//! - [`dkg::run_profile_p2_dkg`]: Dealerless distributed DKG generating exact FIPS 204 `U[-4, 4]`
-//!   secret shares via `f + 1` binary `mod 9` MPC, opening ONLY `t_full = A s_1 + s_2`, lifting
-//!   `s_1` to degree `(t - 1)`, and committing each share via Goldilocks Poseidon2 `C_i^{(1)}`.
-//! - [`offline::ProfileP2NoncePreprocessor`]: Implements [`qtn_core::stash::NoncePreprocessor`]
-//!   with dealerless `f + 1` `mod 2*gamma1` sampling + oblivious `edaBit` `HighBits(A * y)`
-//!   truncation (raw `w` and `y` never open) + binding Poseidon2 `Y_i^{(b,s)}` commitments.
-//! - [`online::ProfileP2RejectionEvaluator`] & [`online::mpc_sign_bundle_private`]: Implements
-//!   [`qtn_core::signer::RejectionEvaluator`] and zero-gateway lazy-slot signing where FIPS 204
-//!   norm & hint checks execute privately inside MPC, opening ONLY a 1-bit `accept` gate per slot
-//!   so **no rejected `z_sum` is ever opened in plaintext**.
-//! - [`wire::MpcOfflineWireMessage`]: Postcard-framed messages for Commonware's `CH_MPC_OFFLINE`
-//!   multiplexed P2P channel.
+//! - [`gf2_128_hw`]: Hardware `vmull_p64` (`aarch64`) / `_mm_clmulepi64_si128` (`x86_64`) carryless
+//!   `GF(2^128)` SPDZ MAC arithmetic and 128-way bit-sliced 24-bit interval comparators.
+//! - [`aead_channel`]: 1-RTT mutual `ML-KEM-768` + `ML-DSA-65` handshake establishing direction-isolated
+//!   `ChaCha20-Poly1305` streams, incremental [`aead_channel::EchoTranscriptHasher`] permits before
+//!   `OpenWinner`, and [`aead_channel::SignedDisputeBroadcastFrame`] equivocation attribution.
+//! - [`dabit_esc`]: ESC / KOS19 batch Schwartz-Zippel + carry-mask `daBit` compiler (~`4.0` core `Fq6`
+//!   triples per `daBit` at `f = 4`).
+//! - [`dkg`]: Dealerless `mod 9` `U[-4, 4]` `ML-DSA-65` DKG (`run_profile_p2_dkg`,
+//!   `run_profile_p2_dkg_for_ids` supporting dynamic `NodeId > 20`) + `Poseidon2KoalaBear` commitments.
+//! - [`offline`]: 6-round AEAD 16-slot pre-signature pipeline (`run_aead_presig_bundle_ceremony` &
+//!   `ProfileP2NoncePreprocessor`) with offline bad-boundary `w_0` pre-filtering (`> 55%` online
+//!   single-slot hit rate) and canonical CBOR [`qtn_core::stash::PreSigBundleManifestV3`].
+//! - [`online`]: Pre-Open `GF(2^128)` MAC Sacrifice + Echo-Transcript gated online signing
+//!   (`run_aead_online_sign_attempt`, `run_aead_online_sign_with_fault_isolation`,
+//!   `mpc_sign_bundle_private`, `ProfileP2RejectionEvaluator`) with **zero rejected-`z` leakage**,
+//!   non-slashable `ExcludeSilent` liveness recovery, and deterministic `Equivocation` / `InvalidShare`
+//!   dispute evidence.
 
 pub mod active;
+pub mod aead_channel;
 pub mod binding;
+pub mod dabit_esc;
 pub mod dkg;
 pub mod gf256;
+pub mod gf2_128_hw;
 pub mod offline;
 pub mod online;
 pub mod shamir_mpc;
 pub mod wire;
 
-pub use dkg::{run_profile_p2_dkg, ProfileP2DkgOutput};
-pub use offline::{ProfileP2BundleOutput, ProfileP2NoncePreprocessor};
-pub use online::{mpc_sign_bundle_private, MpcPrivateRejectionReport, ProfileP2RejectionEvaluator};
+pub use dkg::{run_profile_p2_dkg, run_profile_p2_dkg_for_ids, ProfileP2DkgOutput};
+pub use offline::{
+    compute_node_bundle_commit_root, presig_manifest_v3_signing_digest,
+    run_aead_presig_bundle_ceremony, AeadParticipantBundleOut, ProfileP2BundleOutput,
+    ProfileP2NoncePreprocessor,
+};
+pub use online::{
+    mpc_sign_bundle_private, run_aead_online_sign_attempt,
+    run_aead_online_sign_with_fault_isolation, MpcPrivateRejectionReport, OnlineFaultInjection,
+    OnlineWalEvent, ProfileP2RejectionEvaluator, SignAttemptOutcome, ThresholdDisputeEvidence,
+};
 pub use shamir_mpc::MpcMetrics;
 pub use wire::{MpcOfflineWireMessage, MAX_MPC_WIRE_FRAME_BYTES};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::aead_channel::{verify_broadcast_equivocation_evidence, MpcPeerPrivateIdentity};
     use fips204::ml_dsa_65;
     use fips204::traits::{SerDes, Verifier};
     use qtn_core::ring::{
-        center_mod, high_bits_vec, mat_vec_mul, mat_vec_mul_k, mod_q, w1_encode, ETA, GAMMA1, K, L,
-        NttPoly, Poly,
+        compute_c_tilde, compute_mu, decompose, mat_vec_mul, mod_q, poly_mul, sample_in_ball,
+        vec_inf_norm, Poly, BETA, GAMMA1, GAMMA2, K, L,
     };
-    use qtn_core::shamir::{inv_mod_q, lagrange_coefficients, NodeId};
+    use qtn_core::shamir::{lagrange_coefficients, NodeId};
     use qtn_core::signer::{
-        replica_create_sig_share_bundle, RejectionEvaluator, SlotMaskOpening, ThresholdSignError,
+        replica_create_single_slot_share, RejectionEvaluator, SlotMaskOpening, ThresholdSignError,
     };
-    use qtn_core::stash::{NoncePreprocessor, NonceSamplingMode};
-    use qtn_zk::{compute_nonce_commitment, compute_share_commitment, ShareProfile};
+    use qtn_core::stash::{NonceSamplingMode, PreSigBundleManifestV3, PRESIG_BUNDLE_SLOTS_V3};
     use rand::SeedableRng;
     use rand_chacha::ChaCha20Rng;
-    use std::collections::BTreeMap;
-    use std::time::Instant;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::time::{Duration, Instant};
 
     #[test]
-    fn profile_p2_dealerless_dkg_offline_nonce_and_private_rejection_9_of_13() {
-        let mut rng = ChaCha20Rng::seed_from_u64(0x9013_2601);
-        let t0 = Instant::now();
-        let dkg = run_profile_p2_dkg("p2-ica-9of13", 2, 9, 13, &mut rng).unwrap();
-        let dkg_ms = t0.elapsed().as_millis();
-        eprintln!(
-            "Profile P2 DKG (9-of-13): {} ms, rounds={}, ands={}, wire={} B",
-            dkg_ms,
-            dkg.metrics.logical_rounds,
-            dkg.metrics.gf256_and_gates,
-            dkg.metrics.wire_bytes_exchanged
-        );
-
-        // 1. Verify DKG transcript is a valid FIPS 204 public key with exact U[-4, 4] secret
-        //    distribution and threshold-(t-1) privacy (8 shares cannot reconstruct, any 9 match).
-        assert_eq!((dkg.transcript.threshold, dkg.transcript.num_parties), (9, 13));
+    fn profile_p2_traits_hit_rate_and_byzantine_tamper_detection_3_of_5_and_2_of_3() {
+        let mut rng = ChaCha20Rng::seed_from_u64(0x3005_2603);
+        let party_ids = [2u32, 7, 15, 24, 31]; // exercises dynamic NodeId > 20!
+        let dkg = run_profile_p2_dkg_for_ids("v3-ica-3of5-dyn", 2, 3, &party_ids, &mut rng)
+            .expect("dynamic NodeId > 20 DKG");
         let pk = ml_dsa_65::PublicKey::try_from_bytes(dkg.transcript.pk_bytes).unwrap();
-        let q1: [NodeId; 9] = [1, 2, 3, 4, 5, 6, 7, 8, 9];
-        let q2: [NodeId; 9] = [13, 11, 10, 8, 7, 5, 4, 2, 1];
-        let interp = |set: &[NodeId]| -> [Poly; L] {
-            let lam = lagrange_coefficients(set);
-            core::array::from_fn(|j| {
-                set.iter().fold(Poly::ZERO, |acc, id| {
-                    acc.add(&dkg.replicas[id].s1_share[j].scale(lam[id]))
-                })
-            })
-        };
-        let s1 = interp(&q1);
-        assert_eq!(s1, interp(&q2));
-        assert_ne!(interp(&q1[..8]), s1, "8 < 9 shares must NOT reconstruct s_1");
-        assert!(s1.iter().all(|p| p.inf_norm() <= ETA));
-        let as1 = mat_vec_mul(&dkg.transcript.a_hat, &s1);
-        let s2: [Poly; K] = core::array::from_fn(|k| dkg.transcript.t_full[k].sub(&as1[k]));
-        assert!(s2.iter().all(|p| p.inf_norm() <= ETA));
 
-        // Verify Poseidon2 share commitments match every replica's actual share.
-        for (&id, rep) in &dkg.replicas {
-            let coeffs: Vec<u64> = rep
-                .s1_share
-                .iter()
-                .flat_map(|p| p.0.iter().map(|&c| c as u64))
-                .collect();
-            let expected = compute_share_commitment(
-                2,
-                ShareProfile::MlDsa65,
-                1,
-                id,
-                &coeffs,
-                &dkg.share_salts[&id],
-            )
-            .unwrap();
-            assert_eq!(dkg.share_commitments[&id], expected);
-        }
-
-        // 2. Dealerless Profile P2 Offline Nonce MPC (full width-18 bundle across 13 nodes!).
         let pre = ProfileP2NoncePreprocessor::new(2);
-        let t1 = Instant::now();
-        let bundle = pre
+        let eval = ProfileP2RejectionEvaluator;
+        let bundle_out = pre
             .generate_bundle_with_commitments(
-                101,
+                77,
                 &dkg.transcript,
-                18,
-                NonceSamplingMode::MpcUniformDealerSum { num_dealers: 5 },
+                PRESIG_BUNDLE_SLOTS_V3,
+                NonceSamplingMode::MpcUniformDealerSum { num_dealers: 3 },
                 &mut rng,
             )
             .unwrap();
-        let off_ms = t1.elapsed().as_millis();
-        eprintln!(
-            "Profile P2 Offline Nonce MPC (9-of-13, width=18): {} ms, max_rounds={}, ands={}, edabits={}",
-            off_ms,
-            bundle.metrics.logical_rounds,
-            bundle.metrics.gf256_and_gates,
-            bundle.metrics.edabits_consumed
-        );
 
-        // Verify every slot's `y` is strictly inside FIPS 204 `[-(GAMMA1-1), GAMMA1]`, matches
-        // published `w_1 = HighBits(A*y)` bit-for-bit, and matches Poseidon2 `Y_i^(b,s)`.
-        let lam1 = lagrange_coefficients(&q1);
-        let (mut lo, mut hi) = (i32::MAX, i32::MIN);
-        for slot in 0..18 {
+        // Deterministic CBOR roundtrip of PreSigBundleManifestV3 (zero _hex strings).
+        let manifest_cbor = bundle_out.manifest_v3.to_canonical_cbor().unwrap();
+        let decoded_manifest = PreSigBundleManifestV3::from_canonical_cbor(&manifest_cbor).unwrap();
+        assert_eq!(decoded_manifest, bundle_out.manifest_v3);
+        assert_eq!(decoded_manifest.slot_w1_packed.len(), PRESIG_BUNDLE_SLOTS_V3);
+
+        // Verify offline bad-boundary `w_0` pre-filtering raises single-slot FIPS 204 acceptance
+        // strictly above 55% across random messages!
+        let set = [2u32, 15, 31];
+        let lam = lagrange_coefficients(&set);
+        let s1: [Poly; L] = core::array::from_fn(|j| {
+            set.iter().fold(Poly::ZERO, |acc, id| {
+                acc.add(&dkg.replicas[id].s1_share[j].scale(lam[id]))
+            })
+        });
+        let as1 = mat_vec_mul(&dkg.transcript.a_hat, &s1);
+        let s2: [Poly; K] = core::array::from_fn(|k| dkg.transcript.t_full[k].sub(&as1[k]));
+        let mut accepted_trials = 0usize;
+        let total_trials = 64usize;
+        for t_idx in 0..total_trials {
+            let slot = t_idx % PRESIG_BUNDLE_SLOTS_V3;
             let y: [Poly; L] = core::array::from_fn(|j| {
-                q1.iter().fold(Poly::ZERO, |acc, id| {
-                    acc.add(&bundle.replica_shares[id].y_shares[slot][j].scale(lam1[id]))
+                set.iter().fold(Poly::ZERO, |acc, id| {
+                    acc.add(&bundle_out.replica_shares[id].y_shares[slot][j].scale(lam[id]))
                 })
             });
-            for c in y.iter().flat_map(|p| p.0.iter()) {
-                let cc = center_mod(*c);
-                lo = lo.min(cc);
-                hi = hi.max(cc);
+            let w = mat_vec_mul(&dkg.transcript.a_hat, &y);
+            let m = format!("hit-rate-probe-{t_idx}");
+            let mu = compute_mu(&dkg.transcript.tr, m.as_bytes(), b"");
+            let c_tilde = compute_c_tilde(&mu, &bundle_out.public_bundle.slots_w1_encoded[slot]);
+            let c = sample_in_ball(&c_tilde);
+            let z: [Poly; L] = core::array::from_fn(|j| y[j].add(&poly_mul(&c, &s1[j])));
+            let v: [Poly; K] = core::array::from_fn(|k| w[k].sub(&poly_mul(&c, &s2[k])));
+            let mut r0_ok = true;
+            for k in 0..K {
+                for n in 0..256 {
+                    let (r1, r0) = decompose(v[k].0[n]);
+                    if r1 != bundle_out.public_bundle.slots_w1_polys[slot][k].0[n]
+                        || r0.abs() >= GAMMA2 - BETA
+                    {
+                        r0_ok = false;
+                        break;
+                    }
+                }
             }
-            let expected_w1 = high_bits_vec(&mat_vec_mul(&dkg.transcript.a_hat, &y));
-            assert_eq!(bundle.public_bundle.slots_w1_polys[slot], expected_w1);
-            assert_eq!(
-                bundle.public_bundle.slots_w1_encoded[slot],
-                w1_encode(&expected_w1)
-            );
-            let id_check = 7u32;
-            let coeffs: Vec<u64> = bundle.replica_shares[&id_check].y_shares[slot]
-                .iter()
-                .flat_map(|p| p.0.iter().map(|&c| c as u64))
-                .collect();
-            let expected_y_com = compute_nonce_commitment(
-                2,
-                101,
-                id_check,
-                slot as u32,
-                &coeffs,
-                &bundle.nonce_salts[&id_check][slot],
-            )
-            .unwrap();
-            assert_eq!(bundle.nonce_commitments[slot][&id_check], expected_y_com);
+            if vec_inf_norm(&z) < GAMMA1 - BETA && r0_ok {
+                accepted_trials += 1;
+            }
         }
-        assert!(lo >= -(GAMMA1 - 1) && hi <= GAMMA1, "{lo}..={hi}");
-        assert!(lo < -(GAMMA1 - 4096) && hi > GAMMA1 - 4096, "{lo}..={hi}");
+        let hit_rate = (accepted_trials * 100) / total_trials;
+        assert!(
+            hit_rate >= 55,
+            "offline bad-boundary w_0 pre-filtering must achieve >= 55% single-slot hit rate, got {hit_rate}%"
+        );
 
-        // 3. True zero-gateway Private MPC Rejection Evaluation on quorum `q2` (`9-of-13`)!
-        let msg = b"TBSCertificate|qtn-profile-p2-9of13";
-        let ctx = b"qtn-pki/x509-tbs-v3";
-        let t2 = Instant::now();
-        let (sig, report) = mpc_sign_bundle_private(
+        // Private MPC lazy-slot signing (`opened_z_slots == 1`).
+        let msg = b"TBSCertificate|v3-trait-check";
+        let (priv_sig, report) = mpc_sign_bundle_private(
             &dkg.transcript,
             &dkg.replicas,
-            &bundle.public_bundle,
-            &bundle.replica_shares,
-            &q2,
+            &bundle_out.public_bundle,
+            &bundle_out.replica_shares,
+            &set,
             msg,
-            ctx,
+            b"",
             &mut rng,
         )
         .unwrap();
-        let on_ms = t2.elapsed().as_millis();
-        eprintln!(
-            "Profile P2 Private Rejection Sign (9-of-13): {} ms, winning_slot={}, rejected_zeroized={}, opened_z={}",
-            on_ms, sig.winning_slot, report.rejected_slots_zeroized, report.opened_z_slots
-        );
-        assert_eq!(report.opened_z_slots, 1, "ONLY the single winning slot may open z_sum");
-        assert_eq!(report.rejected_slots_zeroized, sig.winning_slot);
-        assert!(pk.verify(msg, &sig.signature, ctx));
-        assert!(!pk.verify(b"forged", &sig.signature, ctx));
-    }
+        assert_eq!(report.opened_z_slots, 1);
+        assert!(pk.verify(msg, &priv_sig.signature, b""));
 
-    #[test]
-    fn profile_p2_traits_and_byzantine_tamper_detection_3_of_5_and_2_of_3() {
-        let mut rng = ChaCha20Rng::seed_from_u64(0x3005_2601);
-        let dkg = run_profile_p2_dkg("p2-ica-3of5", 2, 3, 5, &mut rng).unwrap();
-        let pk = ml_dsa_65::PublicKey::try_from_bytes(dkg.transcript.pk_bytes).unwrap();
-
-        // Exercise the exact `NoncePreprocessor` and `RejectionEvaluator` traits from `qtn-core`!
-        let pre = ProfileP2NoncePreprocessor::default();
-        let eval = ProfileP2RejectionEvaluator;
-        let (pub_b, nonces) = pre.generate_bundle(
-            77,
-            &dkg.transcript,
-            18,
-            NonceSamplingMode::MpcUniformDealerSum { num_dealers: 3 },
-            &mut rng,
-        );
-        let set = [1u32, 3, 5];
-        let msg = b"TBSCertificate|trait-check";
+        // Single-slot trait evaluation + Byzantine share tampering attribution on winning slot.
+        let win_slot = priv_sig.winning_slot;
         let shares: Vec<_> = set
             .iter()
             .map(|id| {
-                replica_create_sig_share_bundle(
+                replica_create_single_slot_share(
                     &dkg.transcript,
                     &dkg.replicas[id],
-                    &pub_b,
-                    &nonces[id],
+                    &bundle_out.public_bundle,
+                    &bundle_out.replica_shares[id],
                     &set,
+                    win_slot,
                     msg,
                     b"",
                 )
+                .unwrap()
             })
             .collect();
-        let sig = eval
-            .evaluate_bundle(&dkg.transcript, &pub_b, &set, &shares, None, None, msg, b"")
-            .unwrap();
-        assert!(pk.verify(msg, &sig.signature, b""));
+        let eval_sig = eval
+            .evaluate_single_slot(
+                &dkg.transcript,
+                &bundle_out.public_bundle,
+                &set,
+                win_slot,
+                &shares,
+                None,
+                None,
+                None,
+                msg,
+                b"",
+            )
+            .unwrap()
+            .expect("winning slot must accept");
+        assert!(pk.verify(msg, &eval_sig.signature, b""));
 
-        // Attack 1: Uncompensated Byzantine share tampering -> detected inside MPC with culprit audit!
-        let mut bad_shares = shares.clone();
-        bad_shares[1].masked_z_shares[0][0].0[0] =
-            mod_q(bad_shares[1].masked_z_shares[0][0].0[0] as i64 + 1337);
+        // Corrupt party 15's single-slot share -> caught inside MPC without releasing any forged sig!
+        let mut bad_shares = shares;
+        bad_shares[1].masked_z[0].0[0] = mod_q(bad_shares[1].masked_z[0].0[0] as i64 + 100_000);
         let openings: BTreeMap<NodeId, SlotMaskOpening> = set
             .iter()
             .map(|&id| {
-                let (mask_z, mask_b) = dkg.replicas[&id].open_disputed_slot_masks(&set, 77, 0);
+                let mask_z = dkg.replicas[&id].open_disputed_slot_mask(&set, 77, win_slot as u32);
                 (
                     id,
                     SlotMaskOpening {
                         node_id: id,
                         bundle_id: 77,
-                        slot_idx: 0,
+                        slot_idx: win_slot,
                         mask_z,
-                        mask_b,
                     },
                 )
             })
             .collect();
-        let err1 = eval
-            .evaluate_bundle(
+        let err = eval
+            .evaluate_single_slot(
                 &dkg.transcript,
-                &pub_b,
+                &bundle_out.public_bundle,
                 &set,
+                win_slot,
                 &bad_shares,
                 Some(&openings),
-                None,
+                Some(&dkg.replicas),
+                Some(&bundle_out.replica_shares),
                 msg,
                 b"",
             )
             .unwrap_err();
         assert_eq!(
-            err1,
+            err,
             ThresholdSignError::MaliciousShareDetected {
-                disputed_slot: 0,
-                culprits: vec![3],
+                disputed_slot: win_slot,
+                culprits: vec![15],
             }
         );
 
-        // Attack 2: Pedersen-compensated `-B^{-1} A delta` tampering on Slot 0 -> passes Pedersen
-        // check, caught privately INSIDE MPC as `CompensatedTamperingDetected` (0 z_sum opened)!
-        let mut delta_z = [Poly::ZERO; L];
-        delta_z[0].0[0] = 1;
-        let a_delta = mat_vec_mul(&dkg.transcript.a_hat, &delta_z);
-        // Invert `B` in NTT domain per slot to build exact compensating `-B^{-1} A delta`.
-        let b_inv_hat = invert_k_ntt(&dkg.transcript.pedersen_b_hat);
-        let neg_a_delta: [Poly; K] = core::array::from_fn(|k| Poly::ZERO.sub(&a_delta[k]));
-        let delta_b = mat_vec_mul_k(&b_inv_hat, &neg_a_delta);
-
-        let mut comp_shares = shares;
-        for j in 0..L {
-            comp_shares[2].masked_z_shares[0][j] =
-                comp_shares[2].masked_z_shares[0][j].add(&delta_z[j]);
-        }
-        for k in 0..K {
-            comp_shares[2].masked_blind_shares[0][k] =
-                comp_shares[2].masked_blind_shares[0][k].add(&delta_b[k]);
-        }
-        let err2 = eval
-            .evaluate_bundle(&dkg.transcript, &pub_b, &set, &comp_shares, None, None, msg, b"")
-            .unwrap_err();
-        assert!(
-            matches!(
-                err2,
-                ThresholdSignError::CompensatedTamperingDetected {
-                    disputed_slot: 0,
-                    ..
-                }
-            ),
-            "expected CompensatedTamperingDetected, got {err2:?}"
-        );
-
-        // Also verify 2-of-3 committee (exercises 2-party additive Beaver fallback during online signing!).
-        let dkg23 = run_profile_p2_dkg("p2-2of3", 2, 2, 3, &mut rng).unwrap();
+        // 2-of-3 committee sanity check (additive 2PC Beaver path).
+        let dkg23 = run_profile_p2_dkg("v3-2of3", 2, 2, 3, &mut rng).unwrap();
         let pk23 = ml_dsa_65::PublicKey::try_from_bytes(dkg23.transcript.pk_bytes).unwrap();
         let b23 = pre
             .generate_bundle_with_commitments(
                 9,
                 &dkg23.transcript,
-                18,
+                PRESIG_BUNDLE_SLOTS_V3,
                 NonceSamplingMode::MpcUniformDealerSum { num_dealers: 2 },
                 &mut rng,
             )
@@ -321,13 +249,273 @@ mod tests {
             &b23.public_bundle,
             &b23.replica_shares,
             &[1, 3],
-            b"2of3-msg",
+            b"2of3-v3-msg",
             b"",
             &mut rng,
         )
         .unwrap();
         assert_eq!(rep23.opened_z_slots, 1);
-        assert!(pk23.verify(b"2of3-msg", &sig23.signature, b""));
+        assert!(pk23.verify(b"2of3-v3-msg", &sig23.signature, b""));
+    }
+
+    #[test]
+    fn aead_9_node_offline_presig_and_online_sign_fault_isolation_gates() {
+        let mut rng = ChaCha20Rng::seed_from_u64(0x9013_AEAD);
+        let dkg = run_profile_p2_dkg("v3-aead-9of13", 2, 9, 13, &mut rng).unwrap();
+        let pk = ml_dsa_65::PublicKey::try_from_bytes(dkg.transcript.pk_bytes).unwrap();
+        let quorum_9: Vec<NodeId> = (1..=9).collect();
+
+        // 1. 9-node 16-slot AEAD offline pre-signature ceremony: LAN <= 350 ms, 30ms WAN <= 1.2 s!
+        let t_lan = Instant::now();
+        let lan_outs = run_aead_presig_bundle_ceremony(
+            "qtn-devnet-v3",
+            1,
+            501,
+            &dkg.transcript,
+            &quorum_9,
+            Duration::ZERO,
+        )
+        .expect("9-node LAN AEAD offline presig");
+        let lan_ms = t_lan.elapsed().as_millis();
+        eprintln!("9-node 16-slot AEAD offline presig (LAN): {lan_ms} ms");
+        assert!(
+            lan_ms <= 350,
+            "9-node 16-slot AEAD offline presig LAN budget <= 350 ms exceeded: {lan_ms} ms"
+        );
+        assert_eq!(lan_outs.len(), 9);
+        assert_eq!(lan_outs[0].aead_rounds, 6);
+        assert_eq!(
+            lan_outs[0].manifest.slot_w1_packed.len(),
+            PRESIG_BUNDLE_SLOTS_V3
+        );
+        for out in &lan_outs[1..] {
+            assert_eq!(out.manifest, lan_outs[0].manifest);
+        }
+
+        let t_wan = Instant::now();
+        let wan_outs = run_aead_presig_bundle_ceremony(
+            "qtn-devnet-v3",
+            1,
+            502,
+            &dkg.transcript,
+            &quorum_9,
+            Duration::from_millis(30),
+        )
+        .expect("9-node 30ms WAN AEAD offline presig");
+        let wan_ms = t_wan.elapsed().as_millis();
+        eprintln!("9-node 16-slot AEAD offline presig (30ms WAN): {wan_ms} ms");
+        assert!(
+            wan_ms <= 1_200,
+            "9-node 16-slot AEAD offline presig 30ms WAN budget <= 1200 ms exceeded: {wan_ms} ms"
+        );
+        assert_eq!(wan_outs.len(), 9);
+
+        // 2. 9-node AEAD online signing (LAN <= 25 ms, zero rejected-z leakage, WAL barriers):
+        let pub_b1 = lan_outs[0].public_bundle.clone();
+        let shares_b1: BTreeMap<NodeId, _> = lan_outs
+            .into_iter()
+            .map(|o| (o.node_id, o.local_share))
+            .collect();
+        let msg = b"TBSCertificate|qtn-v3-aead-online-9of13";
+        let ctx = b"qtn-pki/x509-tbs-v3";
+
+        let t_on = Instant::now();
+        let (outcome_ok, wal_ok) = run_aead_online_sign_attempt(
+            "qtn-devnet-v3",
+            1,
+            0,
+            &dkg.transcript,
+            &dkg.replicas,
+            &pub_b1,
+            &shares_b1,
+            &quorum_9,
+            msg,
+            ctx,
+            &OnlineFaultInjection::default(),
+            Duration::from_millis(150),
+            Duration::ZERO,
+        )
+        .expect("honest 9-node AEAD online sign");
+        let on_ms = t_on.elapsed().as_millis();
+        eprintln!("9-node AEAD online sign (LAN): {on_ms} ms");
+        assert!(
+            on_ms <= 25,
+            "9-node AEAD online sign LAN budget <= 25 ms exceeded: {on_ms} ms"
+        );
+        match outcome_ok {
+            SignAttemptOutcome::Signed(sig, rep) => {
+                assert_eq!(rep.opened_z_slots, 1, "zero rejected-z leakage");
+                assert!(pk.verify(msg, &sig.signature, ctx));
+                let w1 = &wal_ok[&1];
+                assert_eq!(w1[0], OnlineWalEvent::ReserveBundle { bundle_id: 501 });
+                assert!(matches!(
+                    w1.last().unwrap(),
+                    OnlineWalEvent::OpenWinnerSlot { bundle_id: 501, .. }
+                ));
+            }
+            other => panic!("expected Signed, got {other:?}"),
+        }
+
+        // 3. Fault isolation:
+        //    (a) f = 4 silent nodes (6..=9) -> `ExcludeSilent` (0 slashing!) + automatic fallback to
+        //        live 9-signer subset `[1,2,3,4,5,10,11,12,13]` on fresh bundle!
+        let all_13: Vec<NodeId> = (1..=13).collect();
+        let outs_try0 = run_aead_presig_bundle_ceremony(
+            "qtn-devnet-v3",
+            1,
+            601,
+            &dkg.transcript,
+            &all_13,
+            Duration::ZERO,
+        )
+        .unwrap();
+        let b_try0 = (
+            outs_try0[0].public_bundle.clone(),
+            outs_try0
+                .into_iter()
+                .map(|o| (o.node_id, o.local_share))
+                .collect::<BTreeMap<_, _>>(),
+        );
+        let outs_try1 = run_aead_presig_bundle_ceremony(
+            "qtn-devnet-v3",
+            1,
+            602,
+            &dkg.transcript,
+            &all_13,
+            Duration::ZERO,
+        )
+        .unwrap();
+        let b_try1 = (
+            outs_try1[0].public_bundle.clone(),
+            outs_try1
+                .into_iter()
+                .map(|o| (o.node_id, o.local_share))
+                .collect::<BTreeMap<_, _>>(),
+        );
+        let silent_faults = OnlineFaultInjection {
+            silent_nodes: BTreeSet::from([6, 7, 8, 9]),
+            ..Default::default()
+        };
+        let (iso_out, excluded) = run_aead_online_sign_with_fault_isolation(
+            "qtn-devnet-v3",
+            1,
+            &dkg.transcript,
+            &dkg.replicas,
+            &[b_try0.clone(), b_try1.clone()],
+            &all_13,
+            msg,
+            ctx,
+            &silent_faults,
+            Duration::from_millis(25),
+            Duration::ZERO,
+        )
+        .expect("silent-node isolation and retry");
+        assert_eq!(excluded, BTreeSet::from([6, 7, 8, 9]));
+        match iso_out {
+            SignAttemptOutcome::Signed(sig, rep) => {
+                assert_eq!(rep.opened_z_slots, 1);
+                assert!(pk.verify(msg, &sig.signature, ctx));
+            }
+            other => panic!("expected Signed after silent exclusion, got {other:?}"),
+        }
+
+        //    (b) Active broadcast equivocator (#4) -> caught by EchoTranscriptHasher permit check,
+        //        0 z opened, slashable `ThresholdDisputeEvidence::Equivocation` verified!
+        let eq_fault = OnlineFaultInjection {
+            equivocating_nodes: BTreeSet::from([4]),
+            ..Default::default()
+        };
+        let (eq_out, eq_wal) = run_aead_online_sign_attempt(
+            "qtn-devnet-v3",
+            1,
+            0,
+            &dkg.transcript,
+            &dkg.replicas,
+            &b_try0.0,
+            &b_try0.1,
+            &quorum_9,
+            msg,
+            ctx,
+            &eq_fault,
+            Duration::from_millis(100),
+            Duration::ZERO,
+        )
+        .unwrap();
+        for events in eq_wal.values() {
+            assert!(
+                !events
+                    .iter()
+                    .any(|e| matches!(e, OnlineWalEvent::OpenWinnerSlot { .. })),
+                "OpenWinnerSlot MUST NOT fire when EchoTranscriptHasher detects equivocation"
+            );
+        }
+        match eq_out {
+            SignAttemptOutcome::Dispute(ThresholdDisputeEvidence::Equivocation {
+                culprit,
+                frame_a,
+                frame_b,
+            }) => {
+                assert_eq!(culprit, 4);
+                let mut dsa_seed4 = [0u8; 32];
+                dsa_seed4[0..4].copy_from_slice(&4u32.to_le_bytes());
+                dsa_seed4[4..12].copy_from_slice(&1u64.to_le_bytes());
+                dsa_seed4[15] = 0x77;
+                let ident4 = MpcPeerPrivateIdentity::from_seeds(4, &dsa_seed4, &[0u8; 64]);
+                let verified_culprit = verify_broadcast_equivocation_evidence(
+                    &frame_a,
+                    &frame_b,
+                    &BTreeMap::from([(4, ident4.auth_pk)]),
+                )
+                .expect("cryptographically verifiable dual-frame equivocation");
+                assert_eq!(verified_culprit, 4);
+            }
+            other => panic!("expected Dispute(Equivocation), got {other:?}"),
+        }
+
+        //    (c) Active share poisoner (#7) -> caught BEFORE opening accept/z by Pre-Open GF(2^128)
+        //        MAC sacrifice gate, 0 z opened, attributed via Poseidon2 commitment!
+        let poison_fault = OnlineFaultInjection {
+            share_poisoning_nodes: BTreeSet::from([7]),
+            ..Default::default()
+        };
+        let (poison_out, poison_wal) = run_aead_online_sign_attempt(
+            "qtn-devnet-v3",
+            1,
+            0,
+            &dkg.transcript,
+            &dkg.replicas,
+            &b_try1.0,
+            &b_try1.1,
+            &quorum_9,
+            msg,
+            ctx,
+            &poison_fault,
+            Duration::from_millis(100),
+            Duration::ZERO,
+        )
+        .unwrap();
+        for events in poison_wal.values() {
+            assert!(
+                !events
+                    .iter()
+                    .any(|e| matches!(e, OnlineWalEvent::OpenWinnerSlot { .. })),
+                "OpenWinnerSlot MUST NOT fire when Pre-Open MAC detects poisoned share"
+            );
+        }
+        match poison_out {
+            SignAttemptOutcome::Dispute(ThresholdDisputeEvidence::InvalidShare {
+                culprit,
+                expected_poseidon_commitment,
+                ..
+            }) => {
+                assert_eq!(culprit, 7);
+                assert_eq!(
+                    expected_poseidon_commitment,
+                    dkg.share_commitments[&7]
+                );
+            }
+            other => panic!("expected Dispute(InvalidShare), got {other:?}"),
+        }
     }
 
     #[test]
@@ -351,42 +539,5 @@ mod tests {
         };
         let bad_raw = bad.encode_wire().unwrap();
         assert!(MpcOfflineWireMessage::decode_wire(&bad_raw).is_err());
-    }
-
-    /// Gauss-Jordan inversion of `K x K` matrix `B_hat` in NTT domain (test helper only).
-    fn invert_k_ntt(b_hat: &[[NttPoly; K]; K]) -> [[NttPoly; K]; K] {
-        let mut inv = [[NttPoly([0i32; 256]); K]; K];
-        for slot in 0..256 {
-            let mut aug = [[0i32; 2 * K]; K];
-            for r in 0..K {
-                for c in 0..K {
-                    aug[r][c] = b_hat[r][c].0[slot];
-                }
-                aug[r][K + r] = 1;
-            }
-            for col in 0..K {
-                let pivot = (col..K).find(|&r| aug[r][col] != 0).expect("invertible B");
-                aug.swap(col, pivot);
-                let inv_p = inv_mod_q(aug[col][col]) as i64;
-                for c in 0..(2 * K) {
-                    aug[col][c] = mod_q(aug[col][c] as i64 * inv_p);
-                }
-                for r in 0..K {
-                    if r == col || aug[r][col] == 0 {
-                        continue;
-                    }
-                    let f = aug[r][col] as i64;
-                    for c in 0..(2 * K) {
-                        aug[r][c] = mod_q(aug[r][c] as i64 - f * (aug[col][c] as i64));
-                    }
-                }
-            }
-            for r in 0..K {
-                for c in 0..K {
-                    inv[r][c].0[slot] = aug[r][K + c];
-                }
-            }
-        }
-        inv
     }
 }

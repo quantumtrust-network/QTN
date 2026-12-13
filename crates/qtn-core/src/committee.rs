@@ -1273,7 +1273,7 @@ pub fn verify_signing_fraud_evidence_in_context(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ring::{Poly, K, L};
+    use crate::ring::{Poly, L};
     use crate::signer::ThresholdSigShareBundle;
     use fips204::traits::KeyGen;
 
@@ -1316,7 +1316,6 @@ mod tests {
             node_id: 2,
             bundle_id: 77,
             masked_z_shares: vec![[Poly::ZERO; L]],
-            masked_blind_shares: vec![[Poly::ZERO; K]],
         };
         let b1 =
             WireSigShareBundle::from_signed(&sh, &[1, 2, 3], b"tbs-A", &[], &[], &[], &sk_bytes)

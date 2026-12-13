@@ -15,12 +15,14 @@ use crate::dkg::{run_distributed_keygen, PqKeyTranscript, ReplicaState};
 use crate::mtc_cqrp::DEFAULT_LEAF_VALIDITY_BLOCKS;
 use crate::ring::{hedged_rng, subseed_rng, PK_BYTES, SIG_BYTES};
 use crate::shamir::{validate_signer_set, NodeId};
-use crate::signer::{aggregate_bundle_and_finalize, replica_create_sig_share_bundle, ThresholdSignError};
+use crate::signer::{
+    evaluate_single_slot_shares, replica_create_single_slot_share, ThresholdSignError,
+};
 use crate::smt_ct::{
     cert_smt_key, CertLifecycleStatus, CompressedSmtProof, CtCertRecord, Hash256,
     SparseMerklePkiTree,
 };
-use crate::stash::{NonceSamplingMode, PqPreSignatureStash};
+use crate::stash::{NonceSamplingMode, PqPreSignatureStash, PRESIG_BUNDLE_SLOTS_V3};
 use crate::time_util::{
     leaf_validity_window, x509_offset_days_utc, DEFAULT_LEAF_VALIDITY_DAYS,
 };
@@ -288,7 +290,7 @@ pub struct ThresholdCaCommittee {
     pub replicas: BTreeMap<NodeId, ReplicaState>,
     pub validator_auth_pks: BTreeMap<NodeId, [u8; PK_BYTES]>,
     pub validator_auth_sks: BTreeMap<NodeId, [u8; ml_dsa_65::SK_LEN]>,
-    pub stash: PqPreSignatureStash,
+    next_bundle_id: u64,
     pub dn: DistinguishedName,
     pub ski: [u8; 20],
     /// Long-term secret mixed into every hedged nonce stream ([`hedged_rng`]).
@@ -314,7 +316,6 @@ impl ThresholdCaCommittee {
     ) -> Self {
         let (transcript, replicas) = run_distributed_keygen(name, threshold, num_parties, rng);
         let ski = compute_ski_20(&transcript.pk_bytes);
-        let stash = PqPreSignatureStash::new(num_parties);
 
         let mut validator_auth_pks = BTreeMap::new();
         let mut validator_auth_sks = BTreeMap::new();
@@ -335,11 +336,16 @@ impl ThresholdCaCommittee {
             replicas,
             validator_auth_pks,
             validator_auth_sks,
-            stash,
+            next_bundle_id: 1,
             dn,
             ski,
             nonce_secret,
         }
+    }
+
+    /// Advances the local next pre-signature bundle counter monotonically.
+    pub fn set_next_bundle_id(&mut self, next: u64) {
+        self.next_bundle_id = next.max(1);
     }
 
     /// Helper for local tests/simulations: signs a verified dACME attestation as validator `id`.
@@ -386,48 +392,54 @@ impl ThresholdCaCommittee {
         let min_dealers = (self.transcript.num_parties - self.transcript.threshold) + 1;
         let mut nonce_rng = hedged_rng(&format!("{}/presig-nonce", self.name), &self.nonce_secret);
         for _ in 0..MAX_THRESHOLD_SIGN_ATTEMPTS {
-            if self.stash.is_empty() {
-                self.stash.replenish_bundle(
-                    &self.transcript,
-                    &self.replicas,
-                    PRESIG_BUNDLE_WIDTH,
-                    NonceSamplingMode::MpcUniformDealerSum {
-                        num_dealers: min_dealers,
-                    },
-                    &mut nonce_rng,
-                );
-            }
-            let (pub_b, nonces_b) = self
-                .stash
-                .consume_bundle()
-                .ok_or("pre-signature stash unexpectedly empty")?;
-            let shares: Vec<_> = signer_set
-                .iter()
-                .map(|&id| {
-                    replica_create_sig_share_bundle(
-                        &self.transcript,
-                        &self.replicas[&id],
-                        &pub_b,
-                        &nonces_b[&id],
-                        signer_set,
-                        msg,
-                        ctx,
-                    )
-                })
-                .collect();
-            match aggregate_bundle_and_finalize(
+            let bid = self.next_bundle_id;
+            self.next_bundle_id = self
+                .next_bundle_id
+                .checked_add(1)
+                .ok_or("bundle_id overflow")?;
+            let (pub_b, nonces_b) = PqPreSignatureStash::generate_bundle_with_id(
+                bid,
                 &self.transcript,
-                &pub_b,
-                signer_set,
-                &shares,
-                None,
-                Some(&self.replicas),
-                msg,
-                ctx,
-            ) {
-                Ok(done) => return Ok((done.signature, done.winning_slot)),
-                Err(ThresholdSignError::AllSlotsRejected { .. }) => continue,
-                Err(e) => return Err(format!("THRESHOLD_SIGN_ABORTED ({}): {:?}", self.name, e)),
+                PRESIG_BUNDLE_SLOTS_V3,
+                NonceSamplingMode::MpcUniformDealerSum {
+                    num_dealers: min_dealers,
+                },
+                &mut nonce_rng,
+            );
+            for slot in 0..pub_b.bundle_width {
+                let shares: Vec<_> = signer_set
+                    .iter()
+                    .map(|&id| {
+                        replica_create_single_slot_share(
+                            &self.transcript,
+                            &self.replicas[&id],
+                            &pub_b,
+                            &nonces_b[&id],
+                            signer_set,
+                            slot,
+                            msg,
+                            ctx,
+                        )
+                    })
+                    .collect::<Result<_, _>>()
+                    .map_err(|e| format!("THRESHOLD_SIGN_ABORTED ({}): {:?}", self.name, e))?;
+                match evaluate_single_slot_shares(
+                    &self.transcript,
+                    &pub_b,
+                    signer_set,
+                    slot,
+                    &shares,
+                    None,
+                    Some(&self.replicas),
+                    Some(&nonces_b),
+                    msg,
+                    ctx,
+                ) {
+                    Ok(Some(done)) => return Ok((done.signature, done.winning_slot)),
+                    Ok(None) => continue,
+                    Err(ThresholdSignError::AllSlotsRejected { .. }) => break,
+                    Err(e) => return Err(format!("THRESHOLD_SIGN_ABORTED ({}): {:?}", self.name, e)),
+                }
             }
         }
         Err(format!(

@@ -36,9 +36,11 @@ use crate::pq_vetkd::{
     AggregatedEncryptedVetKdShare, PqTransportPublicKey, PqVetKdCiphertext,
     ReplicaEncryptedVetKdShare, ReplicaVetKdShare,
 };
-use crate::ring::{os_seeded_rng, Poly, K, L, PK_BYTES, Q, SIG_BYTES, W1_BYTES};
+use crate::ring::{os_seeded_rng, Poly, L, PK_BYTES, Q, SIG_BYTES, W1_BYTES};
 use crate::shamir::{signer_set_digest, validate_signer_set, NodeId};
-use crate::signer::{replica_create_sig_share_bundle, SlotMaskOpening, ThresholdSigShareBundle};
+use crate::signer::{
+    replica_create_single_slot_share, SingleSlotSigShare, SlotMaskOpening, ThresholdSigShareBundle,
+};
 use crate::stash::{PreSignatureBundlePublic, ReplicaNonceBundleShare};
 use cbor2::Cbor;
 use cose2::{iana as cose_iana, Error as CoseError, Label as CoseLabel, Sign1Message};
@@ -119,7 +121,7 @@ pub struct WireNonceShare {
     #[cbor(key = 2)]
     pub y_shares: Vec<[WirePoly; L]>,
     #[cbor(key = 3)]
-    pub y_blinds: Vec<[WirePoly; K]>,
+    pub y_salts: Vec<ByteArray<32>>,
 }
 
 impl From<&ReplicaNonceBundleShare> for WireNonceShare {
@@ -131,32 +133,25 @@ impl From<&ReplicaNonceBundleShare> for WireNonceShare {
                 .iter()
                 .map(|arr| core::array::from_fn(|i| WirePoly::from(&arr[i])))
                 .collect(),
-            y_blinds: s
-                .y_blinds
-                .iter()
-                .map(|arr| core::array::from_fn(|i| WirePoly::from(&arr[i])))
-                .collect(),
+            y_salts: s.y_salts.iter().copied().map(ByteArray::new).collect(),
         }
     }
 }
 
 impl WireNonceShare {
     pub fn try_into_native(self) -> Result<ReplicaNonceBundleShare, String> {
-        if self.y_shares.is_empty() || self.y_shares.len() != self.y_blinds.len() {
-            return Err("mismatched or empty y_shares / y_blinds length".into());
+        if self.y_shares.is_empty() || self.y_shares.len() != self.y_salts.len() {
+            return Err("mismatched or empty y_shares / y_salts length".into());
         }
         let mut y_shares = Vec::with_capacity(self.y_shares.len());
         for arr in &self.y_shares {
             y_shares.push(wire_arr_to_poly(arr)?);
         }
-        let mut y_blinds = Vec::with_capacity(self.y_blinds.len());
-        for arr in &self.y_blinds {
-            y_blinds.push(wire_arr_to_poly(arr)?);
-        }
+        let y_salts = self.y_salts.into_iter().map(ByteArray::into_array).collect();
         Ok(ReplicaNonceBundleShare {
             bundle_id: self.bundle_id,
             y_shares,
-            y_blinds,
+            y_salts,
         })
     }
 }
@@ -263,8 +258,6 @@ pub struct WireSigShareBundle {
     pub bundle_id: u64,
     #[cbor(key = 3)]
     pub masked_z_shares: Vec<[WirePoly; L]>,
-    #[cbor(key = 4)]
-    pub masked_blind_shares: Vec<[WirePoly; K]>,
     /// Mandatory RFC 9052 / RFC 9964 `COSE_Sign1` (`ML-DSA-65`) replica signature over
     /// [`Self::canonical_digest`] with external AAD binding `(node_id, bundle_id, signer_set, tbs)`.
     #[cbor(key = 5)]
@@ -289,24 +282,15 @@ pub struct WireSigShareBundle {
 }
 
 impl WireSigShareBundle {
-    /// Deterministic SHA3-256 digest of `(node_id, bundle_id, masked_z_shares, masked_blind_shares,
+    /// Deterministic SHA3-256 digest of `(node_id, bundle_id, masked_z_shares,
     /// slots_w1_digest, slots_nonce_commitment, slots_nonce_manifest_digest)`.
     pub fn canonical_digest(&self) -> [u8; 32] {
         let mut h = Sha3_256::new();
-        h.update(b"QTN-WIRE-SIG-SHARE-DIGEST-V1|");
+        h.update(b"QTN-WIRE-SIG-SHARE-DIGEST-V3|");
         h.update(self.node_id.to_be_bytes());
         h.update(self.bundle_id.to_be_bytes());
         h.update((self.masked_z_shares.len() as u64).to_be_bytes());
         for slot in &self.masked_z_shares {
-            for poly in slot {
-                h.update((poly.0.len() as u32).to_be_bytes());
-                for &c in &poly.0 {
-                    h.update(c.to_be_bytes());
-                }
-            }
-        }
-        h.update((self.masked_blind_shares.len() as u64).to_be_bytes());
-        for slot in &self.masked_blind_shares {
             for poly in slot {
                 h.update((poly.0.len() as u32).to_be_bytes());
                 for &c in &poly.0 {
@@ -329,10 +313,7 @@ impl WireSigShareBundle {
         h.finalize().into()
     }
 
-    /// Encodes `b` and signs its canonical digest with the replica's `ML-DSA-65` identity key,
-    /// binding the public `w1` of every slot (`slots_w1_encoded`), this replica's own per-slot
-    /// nonce commitments (`slots_nonce_commitment`), and the quorum's offline nonce-manifest
-    /// digests (`slots_nonce_manifest_digest`, empty when no offline Poseidon2 commitments exist).
+    /// Encodes `b` and signs its canonical digest with the replica's `ML-DSA-65` identity key.
     pub fn from_signed(
         b: &ThresholdSigShareBundle,
         signer_set: &[NodeId],
@@ -347,11 +328,6 @@ impl WireSigShareBundle {
             bundle_id: b.bundle_id,
             masked_z_shares: b
                 .masked_z_shares
-                .iter()
-                .map(|arr| core::array::from_fn(|i| WirePoly::from(&arr[i])))
-                .collect(),
-            masked_blind_shares: b
-                .masked_blind_shares
                 .iter()
                 .map(|arr| core::array::from_fn(|i| WirePoly::from(&arr[i])))
                 .collect(),
@@ -458,22 +434,14 @@ impl WireSigShareBundle {
     }
 
     pub fn try_into_native(self) -> Result<ThresholdSigShareBundle, String> {
-        if self.masked_z_shares.len() != self.masked_blind_shares.len() {
-            return Err("mismatched z/blind share lengths".into());
-        }
         let mut masked_z_shares = Vec::with_capacity(self.masked_z_shares.len());
         for arr in &self.masked_z_shares {
             masked_z_shares.push(wire_arr_to_poly(arr)?);
-        }
-        let mut masked_blind_shares = Vec::with_capacity(self.masked_blind_shares.len());
-        for arr in &self.masked_blind_shares {
-            masked_blind_shares.push(wire_arr_to_poly(arr)?);
         }
         Ok(ThresholdSigShareBundle {
             node_id: self.node_id,
             bundle_id: self.bundle_id,
             masked_z_shares,
-            masked_blind_shares,
         })
     }
 }
@@ -488,8 +456,6 @@ pub struct WireSlotMaskOpening {
     pub slot_idx: usize,
     #[cbor(key = 4)]
     pub mask_z: [WirePoly; L],
-    #[cbor(key = 5)]
-    pub mask_b: [WirePoly; K],
     /// Mandatory RFC 9052 / RFC 9964 `COSE_Sign1` (`ML-DSA-65`) replica signature over
     /// [`Self::canonical_digest`] with external AAD binding `(node_id, bundle_id, slot_idx, signer_set)`.
     #[cbor(key = 6)]
@@ -497,20 +463,14 @@ pub struct WireSlotMaskOpening {
 }
 
 impl WireSlotMaskOpening {
-    /// Deterministic SHA3-256 digest of `(node_id, bundle_id, slot_idx, mask_z, mask_b)`.
+    /// Deterministic SHA3-256 digest of `(node_id, bundle_id, slot_idx, mask_z)`.
     pub fn canonical_digest(&self) -> [u8; 32] {
         let mut h = Sha3_256::new();
-        h.update(b"QTN-WIRE-SLOT-MASK-DIGEST-V1|");
+        h.update(b"QTN-WIRE-SLOT-MASK-DIGEST-V3|");
         h.update(self.node_id.to_be_bytes());
         h.update(self.bundle_id.to_be_bytes());
         h.update((self.slot_idx as u64).to_be_bytes());
         for poly in &self.mask_z {
-            h.update((poly.0.len() as u32).to_be_bytes());
-            for &c in &poly.0 {
-                h.update(c.to_be_bytes());
-            }
-        }
-        for poly in &self.mask_b {
             h.update((poly.0.len() as u32).to_be_bytes());
             for &c in &poly.0 {
                 h.update(c.to_be_bytes());
@@ -530,7 +490,6 @@ impl WireSlotMaskOpening {
             bundle_id: opening.bundle_id,
             slot_idx: opening.slot_idx,
             mask_z: core::array::from_fn(|i| WirePoly::from(&opening.mask_z[i])),
-            mask_b: core::array::from_fn(|i| WirePoly::from(&opening.mask_b[i])),
             replica_cose_sign1: ByteBuf::new(),
         };
         let digest = wire.canonical_digest();
@@ -607,7 +566,6 @@ impl WireSlotMaskOpening {
             bundle_id: self.bundle_id,
             slot_idx: self.slot_idx,
             mask_z: wire_arr_to_poly(&self.mask_z)?,
-            mask_b: wire_arr_to_poly(&self.mask_b)?,
         })
     }
 }
@@ -974,6 +932,16 @@ pub enum P2pRpcRequest {
     SignThresholdTbs {
         #[cbor(key = 9)]
         pub_bundle: WirePublicBundle,
+        #[cbor(key = 10)]
+        signer_set: Vec<NodeId>,
+        #[cbor(key = 11)]
+        tbs_der: ByteBuf,
+    },
+    SignThresholdSingleSlot {
+        #[cbor(key = 9)]
+        pub_bundle: WirePublicBundle,
+        #[cbor(key = 13)]
+        slot_idx: usize,
         #[cbor(key = 10)]
         signer_set: Vec<NodeId>,
         #[cbor(key = 11)]
@@ -1717,7 +1685,8 @@ fn load_wal_tombstones(path: &PathBuf) -> (BTreeSet<u64>, BTreeSet<u64>) {
     if let Ok(file) = File::open(path) {
         for line in BufReader::new(file).lines().map_while(Result::ok) {
             if let Some(rest) = line.strip_prefix("B:") {
-                if let Ok(id) = rest.trim().parse::<u64>() {
+                let id_part = rest.split(':').next().unwrap_or(rest);
+                if let Ok(id) = id_part.trim().parse::<u64>() {
                     bundles.insert(id);
                 }
             } else if let Some(rest) = line.strip_prefix("V:") {
@@ -1792,6 +1761,14 @@ impl RpcNonceWindow {
     }
 }
 
+struct ActiveSlotSession {
+    bundle_id: u64,
+    signer_set: Vec<NodeId>,
+    tbs_sha3: [u8; 32],
+    next_min_slot: usize,
+    nonce_share: ReplicaNonceBundleShare,
+}
+
 struct ReplicaVault {
     transcript: PqKeyTranscript,
     replica_state: ReplicaState,
@@ -1800,6 +1777,7 @@ struct ReplicaVault {
     coordinator_pk_bytes: [u8; PK_BYTES],
     node_auth_sk_bytes: [u8; ml_dsa_65::SK_LEN],
     nonce_vault: BTreeMap<u64, ReplicaNonceBundleShare>,
+    active_slot_session: Option<ActiveSlotSession>,
     consumed_bundle_ids: BTreeSet<u64>,
     consumed_vetkd_sessions: BTreeSet<u64>,
     rpc_nonces: RpcNonceWindow,
@@ -1878,6 +1856,7 @@ pub fn spawn_replica_tcp_daemon_on(
         coordinator_pk_bytes,
         node_auth_sk_bytes: auth_sk_bytes,
         nonce_vault: BTreeMap::new(),
+        active_slot_session: None,
         consumed_bundle_ids,
         consumed_vetkd_sessions,
         rpc_nonces: RpcNonceWindow::default(),
@@ -2134,31 +2113,251 @@ pub fn spawn_replica_tcp_daemon_on(
                             bundle_width: pub_bundle.bundle_width,
                             slots_w1_encoded,
                             slots_w1_polys: Vec::new(),
-                            y_commitments: Vec::new(),
+                            nonce_poseidon_commitments: Vec::new(),
                         };
 
-                        let share_bundle = replica_create_sig_share_bundle(
+                        let mut masked_z_shares = Vec::with_capacity(reconstructed_pub.bundle_width);
+                        let mut err_opt = None;
+                        for s_idx in 0..reconstructed_pub.bundle_width {
+                            match replica_create_single_slot_share(
+                                &transcript_cl,
+                                &rep_cl,
+                                &reconstructed_pub,
+                                &nonce_sh,
+                                &signer_set,
+                                s_idx,
+                                &tbs_der,
+                                b"",
+                            ) {
+                                Ok(s) => masked_z_shares.push(s.masked_z),
+                                Err(e) => {
+                                    err_opt = Some(format!("{:?}", e));
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some(e) = err_opt {
+                            replica_sk_bytes.zeroize();
+                            P2pRpcResponse::Error(e)
+                        } else {
+                            let share_bundle = ThresholdSigShareBundle {
+                                node_id,
+                                bundle_id: pub_bundle.bundle_id,
+                                masked_z_shares,
+                            };
+                            let signed_res = WireSigShareBundle::from_signed(
+                                &share_bundle,
+                                &signer_set,
+                                &tbs_der,
+                                &reconstructed_pub.slots_w1_encoded,
+                                &[],
+                                &[],
+                                &replica_sk_bytes,
+                            );
+                            replica_sk_bytes.zeroize();
+                            match signed_res {
+                                Ok(wire) => P2pRpcResponse::ThresholdSigShare(wire),
+                                Err(e) => P2pRpcResponse::Error(e),
+                            }
+                        }
+                    }
+                    P2pRpcRequest::SignThresholdSingleSlot {
+                        pub_bundle,
+                        slot_idx,
+                        signer_set,
+                        tbs_der,
+                    } => {
+                        let slots_w1: Result<Vec<[u8; W1_BYTES]>, String> = pub_bundle
+                            .slots_w1_encoded
+                            .iter()
+                            .map(|w| {
+                                w.as_ref()
+                                    .try_into()
+                                    .map_err(|_| "invalid w1 slot length (expected 768 B)".into())
+                            })
+                            .collect();
+                        let slots_w1_encoded = match slots_w1 {
+                            Ok(s)
+                                if s.len() == pub_bundle.bundle_width
+                                    && slot_idx < s.len() =>
+                            {
+                                s
+                            }
+                            Ok(_) => {
+                                let _ = send_frame(
+                                    &mut stream,
+                                    &P2pRpcResponse::Error("slot_idx or bundle_width invalid".into()),
+                                );
+                                return;
+                            }
+                            Err(e) => {
+                                let _ = send_frame(&mut stream, &P2pRpcResponse::Error(e));
+                                return;
+                            }
+                        };
+                        let tbs_sha3: [u8; 32] = Sha3_256::digest(&tbs_der).into();
+                        let mut sorted_set = signer_set.clone();
+                        sorted_set.sort_unstable();
+
+                        let (transcript_cl, rep_cl, nonce_sh, mut replica_sk_bytes) = {
+                            let mut v = vault_ref.lock().unwrap();
+                            if let Err(e) = validate_signer_set(&signer_set, v.transcript.threshold)
+                            {
+                                let _ = send_frame(&mut stream, &P2pRpcResponse::Error(e));
+                                return;
+                            }
+                            if !signer_set.contains(&node_id) {
+                                let _ = send_frame(
+                                    &mut stream,
+                                    &P2pRpcResponse::Error(format!(
+                                        "replica #{} not in signer_set",
+                                        node_id
+                                    )),
+                                );
+                                return;
+                            }
+                            let reusing_locked = v
+                                .active_slot_session
+                                .as_ref()
+                                .is_some_and(|s| s.bundle_id == pub_bundle.bundle_id);
+                            if !reusing_locked {
+                                if v.consumed_bundle_ids.contains(&pub_bundle.bundle_id) {
+                                    let _ = send_frame(
+                                        &mut stream,
+                                        &P2pRpcResponse::Error(format!(
+                                            "SECURITY_ABORT: duplicate bundle_id {} rejected by replica #{}",
+                                            pub_bundle.bundle_id, node_id
+                                        )),
+                                    );
+                                    return;
+                                }
+                                let Some(peek) = v.nonce_vault.get(&pub_bundle.bundle_id) else {
+                                    let _ = send_frame(
+                                        &mut stream,
+                                        &P2pRpcResponse::Error(format!(
+                                            "{}{} on replica #{}",
+                                            MISSING_BUNDLE_ERR_PREFIX, pub_bundle.bundle_id, node_id
+                                        )),
+                                    );
+                                    return;
+                                };
+                                if peek.y_shares.len() != pub_bundle.bundle_width {
+                                    let _ = send_frame(
+                                        &mut stream,
+                                        &P2pRpcResponse::Error(
+                                            "bundle_width does not match provisioned nonce share".into(),
+                                        ),
+                                    );
+                                    return;
+                                }
+                                if let Some(ref wal) = v.tombstone_wal_path {
+                                    if let Err(e) = append_wal_tombstone(
+                                        wal,
+                                        &format!("B:{}:S:{}", pub_bundle.bundle_id, slot_idx),
+                                    ) {
+                                        let _ = send_frame(&mut stream, &P2pRpcResponse::Error(e));
+                                        return;
+                                    }
+                                }
+                                let sh = v.nonce_vault.remove(&pub_bundle.bundle_id).unwrap();
+                                v.consumed_bundle_ids.insert(pub_bundle.bundle_id);
+                                v.active_slot_session = Some(ActiveSlotSession {
+                                    bundle_id: pub_bundle.bundle_id,
+                                    signer_set: sorted_set,
+                                    tbs_sha3,
+                                    next_min_slot: slot_idx + 1,
+                                    nonce_share: sh.clone(),
+                                });
+                                (
+                                    v.transcript.clone(),
+                                    v.replica_state.clone(),
+                                    sh,
+                                    v.node_auth_sk_bytes,
+                                )
+                            } else {
+                                let sess_ok = {
+                                    let sess = v.active_slot_session.as_ref().unwrap();
+                                    sess.signer_set == sorted_set
+                                        && sess.tbs_sha3 == tbs_sha3
+                                        && slot_idx >= sess.next_min_slot
+                                };
+                                if !sess_ok {
+                                    v.active_slot_session = None;
+                                    let _ = send_frame(
+                                        &mut stream,
+                                        &P2pRpcResponse::Error(format!(
+                                            "SECURITY_ABORT: slot replay or context mutation on bundle {}",
+                                            pub_bundle.bundle_id
+                                        )),
+                                    );
+                                    return;
+                                }
+                                if let Some(ref wal) = v.tombstone_wal_path {
+                                    if let Err(e) = append_wal_tombstone(
+                                        wal,
+                                        &format!("B:{}:S:{}", pub_bundle.bundle_id, slot_idx),
+                                    ) {
+                                        let _ = send_frame(&mut stream, &P2pRpcResponse::Error(e));
+                                        return;
+                                    }
+                                }
+                                let sess = v.active_slot_session.as_mut().unwrap();
+                                sess.next_min_slot = slot_idx + 1;
+                                let sh = sess.nonce_share.clone();
+                                if sess.next_min_slot >= pub_bundle.bundle_width {
+                                    v.active_slot_session = None;
+                                }
+                                (
+                                    v.transcript.clone(),
+                                    v.replica_state.clone(),
+                                    sh,
+                                    v.node_auth_sk_bytes,
+                                )
+                            }
+                        };
+
+                        let reconstructed_pub = PreSignatureBundlePublic {
+                            bundle_id: pub_bundle.bundle_id,
+                            bundle_width: pub_bundle.bundle_width,
+                            slots_w1_encoded,
+                            slots_w1_polys: Vec::new(),
+                            nonce_poseidon_commitments: Vec::new(),
+                        };
+                        match replica_create_single_slot_share(
                             &transcript_cl,
                             &rep_cl,
                             &reconstructed_pub,
                             &nonce_sh,
                             &signer_set,
+                            slot_idx,
                             &tbs_der,
                             b"",
-                        );
-                        let signed_res = WireSigShareBundle::from_signed(
-                            &share_bundle,
-                            &signer_set,
-                            &tbs_der,
-                            &reconstructed_pub.slots_w1_encoded,
-                            &[],
-                            &[],
-                            &replica_sk_bytes,
-                        );
-                        replica_sk_bytes.zeroize();
-                        match signed_res {
-                            Ok(wire) => P2pRpcResponse::ThresholdSigShare(wire),
-                            Err(e) => P2pRpcResponse::Error(e),
+                        ) {
+                            Ok(single) => {
+                                let one_bundle = ThresholdSigShareBundle {
+                                    node_id,
+                                    bundle_id: pub_bundle.bundle_id,
+                                    masked_z_shares: vec![single.masked_z],
+                                };
+                                let signed_res = WireSigShareBundle::from_signed(
+                                    &one_bundle,
+                                    &signer_set,
+                                    &tbs_der,
+                                    &[reconstructed_pub.slots_w1_encoded[slot_idx]],
+                                    &[],
+                                    &[],
+                                    &replica_sk_bytes,
+                                );
+                                replica_sk_bytes.zeroize();
+                                match signed_res {
+                                    Ok(wire) => P2pRpcResponse::ThresholdSigShare(wire),
+                                    Err(e) => P2pRpcResponse::Error(e),
+                                }
+                            }
+                            Err(e) => {
+                                replica_sk_bytes.zeroize();
+                                P2pRpcResponse::Error(format!("{:?}", e))
+                            }
                         }
                     }
                     P2pRpcRequest::OpenDisputedSlotMask {
@@ -2177,7 +2376,7 @@ pub fn spawn_replica_tcp_daemon_on(
                         {
                             P2pRpcResponse::Error(e)
                         } else {
-                            let (mask_z, mask_b) = v.replica_state.open_disputed_slot_masks(
+                            let mask_z = v.replica_state.open_disputed_slot_mask(
                                 &signer_set,
                                 bundle_id,
                                 slot_idx as u32,
@@ -2187,7 +2386,6 @@ pub fn spawn_replica_tcp_daemon_on(
                                 bundle_id,
                                 slot_idx,
                                 mask_z,
-                                mask_b,
                             };
                             match WireSlotMaskOpening::from_signed(
                                 &opening,
@@ -2871,6 +3069,82 @@ impl NetworkedP2pCluster {
         self.settle_round(outcomes)
     }
 
+    /// Lazily requests ONLY `slot_idx` from `signer_set` in parallel (`1` slot per round;
+    /// unreached slots are never transmitted, and each replica writes an irreversible WAL slot
+    /// tombstone before answering).
+    pub fn request_single_slot_shares(
+        &self,
+        pub_bundle: &PreSignatureBundlePublic,
+        slot_idx: usize,
+        signer_set: &[NodeId],
+        tbs_der: &[u8],
+    ) -> Result<Vec<SingleSlotSigShare>, ReplicaRoundError> {
+        let wire_pub = WirePublicBundle::from(pub_bundle);
+        let expected_w1_dig = slot_w1_digest(&pub_bundle.slots_w1_encoded[slot_idx]);
+        let targets = self.round_targets(signer_set)?;
+        let outcomes = targets
+            .into_par_iter()
+            .map(|(expected_id, addr)| {
+                let req = P2pRpcRequest::SignThresholdSingleSlot {
+                    pub_bundle: wire_pub.clone(),
+                    slot_idx,
+                    signer_set: signer_set.to_vec(),
+                    tbs_der: ByteBuf::from(tbs_der.to_vec()),
+                };
+                let outcome = match call_p2p_rpc_classified(
+                    addr,
+                    &self.coordinator_sk_bytes,
+                    self.alloc_nonce(),
+                    &req,
+                ) {
+                    Err(RpcCallError::Local(e)) => RpcOutcome::LocalFailure(e),
+                    Err(RpcCallError::Transport(_)) => RpcOutcome::Unreachable,
+                    Err(RpcCallError::Protocol(_)) => RpcOutcome::InvalidResponse,
+                    Ok(P2pRpcResponse::ThresholdSigShare(w))
+                        if w.masked_z_shares.len() != 1
+                            || w.slots_w1_digest.len() != 1
+                            || *w.slots_w1_digest[0] != expected_w1_dig =>
+                    {
+                        RpcOutcome::Refused(format!(
+                            "REPLICA_SIG_SHARE_AUTH_REJECTED: replica #{} single-slot w1 mismatch",
+                            expected_id
+                        ))
+                    }
+                    Ok(P2pRpcResponse::ThresholdSigShare(w)) => {
+                        match self.node_auth_pks.get(&expected_id) {
+                            Some(pk_bytes) => match w.verify_and_into_native(
+                                expected_id,
+                                pub_bundle.bundle_id,
+                                signer_set,
+                                tbs_der,
+                                pk_bytes,
+                            ) {
+                                Ok(mut native) => RpcOutcome::Answered(SingleSlotSigShare {
+                                    node_id: expected_id,
+                                    bundle_id: pub_bundle.bundle_id,
+                                    slot_idx,
+                                    masked_z: native.masked_z_shares.pop().unwrap(),
+                                }),
+                                Err(_) => RpcOutcome::BadAuthentication,
+                            },
+                            None => RpcOutcome::Refused(format!(
+                                "no auth PK registered for replica #{}",
+                                expected_id
+                            )),
+                        }
+                    }
+                    Ok(P2pRpcResponse::Error(e)) if e.starts_with(MISSING_BUNDLE_ERR_PREFIX) => {
+                        RpcOutcome::MissingBundle
+                    }
+                    Ok(P2pRpcResponse::Error(e)) => RpcOutcome::Refused(e),
+                    Ok(_) => RpcOutcome::InvalidResponse,
+                };
+                (expected_id, outcome)
+            })
+            .collect();
+        self.settle_round(outcomes)
+    }
+
     /// Collects and `COSE_Sign1`-verifies single-use ephemeral mask openings for a disputed
     /// `(bundle_id, slot_idx)`. Unsigned or forged openings are silently excluded.
     pub fn request_disputed_slot_masks(
@@ -3188,7 +3462,7 @@ mod tests {
             bundle_width: 1,
             slots_w1_encoded: vec![[0u8; W1_BYTES]],
             slots_w1_polys: Vec::new(),
-            y_commitments: Vec::new(),
+            nonce_poseidon_commitments: Vec::new(),
         };
         match cluster.request_threshold_shares(&pub_b, &[1], b"tbs") {
             Err(ReplicaRoundError {
@@ -3230,7 +3504,6 @@ mod tests {
             node_id: 1,
             bundle_id: 42,
             masked_z_shares: vec![[Poly::ZERO; L]],
-            masked_blind_shares: vec![[Poly::ZERO; K]],
         };
         let mut nonce_map = BTreeMap::new();
         nonce_map.insert(1, ByteArray::new([0xC3u8; 32]));
@@ -3299,7 +3572,6 @@ mod tests {
             bundle_id: 42,
             slot_idx: 3,
             mask_z: [Poly::ZERO; L],
-            mask_b: [Poly::ZERO; K],
         };
         let signed_mask = WireSlotMaskOpening::from_signed(&opening, &set, &sk1_bytes).unwrap();
         assert!(signed_mask
@@ -3319,7 +3591,7 @@ mod tests {
             .verify_and_into_native(1, 42, 3, &set, &pk2_bytes)
             .is_err());
         let mut bad_mask = signed_mask;
-        bad_mask.mask_b[0].0[0] = 1;
+        bad_mask.mask_z[0].0[0] = 1;
         assert!(bad_mask
             .verify_and_into_native(1, 42, 3, &set, &pk1_bytes)
             .is_err());

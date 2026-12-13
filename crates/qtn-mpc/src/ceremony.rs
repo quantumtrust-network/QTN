@@ -10,8 +10,7 @@ use qtn_core::{
     fast_plane::{expand_matrix_ntt_qc, mat_vec_ntt_qc, Poly64},
     pq_vetkd::{PqVetKdMasterPublicKey, WirePoly64},
     ring::{
-        compute_tr, expand_a, mat_vec_mul, pk_encode, power2round_vec, NttPoly, Poly, K, L,
-        W1_BYTES,
+        compute_tr, expand_a, mat_vec_mul, pk_encode, power2round_vec, Poly, K, L, W1_BYTES,
     },
     signing_batch::SlotLeaf,
     threshold::{Id, Manifest, Votes},
@@ -312,6 +311,7 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
         )?;
         let tr = Box::new(PqKeyTranscript {
             key_id: plan.chain.clone(),
+            key_slot_tag: plan.slot.tag_byte(),
             threshold: 2 * self.f + 1,
             num_parties: self.ids.len(),
             dealer_count: self.ids.len(),
@@ -323,8 +323,7 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
             t0,
             pk_bytes,
             tr: compute_tr(&pk_bytes),
-            pedersen_b_hat: [[NttPoly::ZERO; K]; K],
-            s1_commitments: BTreeMap::new(),
+            s1_poseidon_commitments: BTreeMap::new(),
         });
         Ok((
             KeyOutput::Signing(tr),
@@ -1007,19 +1006,29 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
         let alpha = self.random_shares::<Fq6>(1)?[0];
         let mut low = Zeroizing::new(Vec::with_capacity(SLOTS * L * 256));
         let mut outputs = Vec::with_capacity(SLOTS);
+        let num_dealers = self.f + 1;
+        let my_idx = self.participant_index()?;
+        let bound_per_dealer = ((qtn_core::ring::GAMMA1 - 1) / (num_dealers as i32)) as i64;
         for _ in 0..SLOTS {
-            let bits = self.random_bits::<Fq6>(20 * L * 256)?;
-            let nonce = Zeroizing::new(
-                bits.chunks_exact(20)
-                    .map(|row| {
-                        let x = row
-                            .iter()
-                            .enumerate()
-                            .fold(Fq6::ZERO, |v, (i, &b)| v.add(b.scale(1 << i)));
-                        x.sub(Fq6::base((qtn_core::ring::GAMMA1 - 1) as u64))
+            let local_contrib = Zeroizing::new(
+                (0..(L * 256))
+                    .map(|_| {
+                        if my_idx < num_dealers {
+                            let v = self.rng.random_range(-bound_per_dealer..=bound_per_dealer);
+                            Fq6::base(qtn_core::ring::mod_q(v) as u64)
+                        } else {
+                            Fq6::ZERO
+                        }
                     })
                     .collect::<Vec<_>>(),
             );
+            let rows = self.vss_checked(&local_contrib)?;
+            let mut nonce = Zeroizing::new(vec![Fq6::ZERO; L * 256]);
+            for row in rows.iter().take(num_dealers) {
+                for (dst, &v) in nonce.iter_mut().zip(row.iter()) {
+                    *dst = dst.add(v);
+                }
+            }
             low.extend(nonce.iter().map(|x| x.limb()));
             let auth = self.authenticate_row(alpha, &nonce)?;
             let w1 = signing::offline_high_bits(&mut self, tr, &auth, alpha)?;

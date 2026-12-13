@@ -64,16 +64,16 @@ mod tests {
         generate_transport_keypair, pq_vetkd_encrypt, replica_derive_encrypted_vetkd_share,
         run_pq_vetkd_dkg, verify_ciphertext_zk_proof, WirePoly64, K_IBE,
     };
-    use crate::ring::{is_full_rank_k_ntt, PK_BYTES, SIG_BYTES};
+    use crate::ring::{PK_BYTES, SIG_BYTES};
     use crate::shamir::{setup_pairwise_prf_network, NodeId};
     use crate::signer::{
-        aggregate_bundle_and_finalize, replica_create_sig_share_bundle, SlotMaskOpening,
+        evaluate_single_slot_shares, replica_create_single_slot_share, SlotMaskOpening,
         ThresholdSignError,
     };
     use crate::smt_ct::{
         cert_smt_key, CertLifecycleStatus, CompressedSmtProof, CtCertRecord, SparseMerklePkiTree,
     };
-    use crate::stash::{NonceSamplingMode, PqPreSignatureStash};
+    use crate::stash::{NonceSamplingMode, PqPreSignatureStash, PRESIG_BUNDLE_SLOTS_V3};
     use crate::x509::{encode_spki_ml_dsa_65, DistinguishedName};
     use fips204::ml_dsa_65;
     use fips204::traits::{KeyGen, SerDes, Verifier};
@@ -863,17 +863,14 @@ mod tests {
     }
 
     #[test]
-    fn test_9_of_13_threshold_mldsa65_full_rank_blinding_and_fips204() {
+    fn test_9_of_13_threshold_mldsa65_poseidon_binding_and_fips204() {
         let mut rng = ChaCha20Rng::seed_from_u64(20261206);
         let (transcript, replicas) =
             run_distributed_keygen("ica-apac-mldsa65-v3", 9, 13, &mut rng);
         assert_eq!(transcript.pk_bytes.len(), PK_BYTES);
-        // Must have >= f + 1 = 5 independent dealers (not capped at ETA = 4!)
         assert_eq!(transcript.dealer_count, 5);
-        // Verify 6x6 Pedersen blinding matrix B is invertible across all 256 NTT slots (no left kernel!)
-        assert!(is_full_rank_k_ntt(&transcript.pedersen_b_hat));
+        assert_eq!(transcript.s1_poseidon_commitments.len(), 13);
 
-        // 11-of-16 Root CA must have >= f + 1 = 6 independent dealers
         let (root_tr, _) = run_distributed_keygen("root-ca-v3", 11, 16, &mut rng);
         assert_eq!(root_tr.dealer_count, 6);
 
@@ -885,7 +882,7 @@ mod tests {
             stash.replenish_bundle(
                 &transcript,
                 &replicas,
-                24,
+                PRESIG_BUNDLE_SLOTS_V3,
                 NonceSamplingMode::MpcUniformDealerSum { num_dealers: 5 },
                 &mut rng,
             );
@@ -899,33 +896,43 @@ mod tests {
             let tbs_cert = format!("X509v3-TBS|serial={}|CN=api.dmsg.net", cert_serial);
             let ctx = b"qtn-pki/x509-tbs-v3";
 
-            let share_bundles: Vec<_> = signer_set
-                .iter()
-                .map(|&id| {
-                    replica_create_sig_share_bundle(
-                        &transcript,
-                        &replicas[&id],
-                        &pub_bundle,
-                        &nonce_shares[&id],
-                        &signer_set,
-                        tbs_cert.as_bytes(),
-                        ctx,
-                    )
-                })
-                .collect();
-
-            let res = aggregate_bundle_and_finalize(
-                &transcript,
-                &pub_bundle,
-                &signer_set,
-                &share_bundles,
-                None,
-                Some(&replicas),
-                tbs_cert.as_bytes(),
-                ctx,
-            )
-            .unwrap();
-
+            let mut accepted = None;
+            for slot in 0..pub_bundle.bundle_width {
+                let slot_shares: Vec<_> = signer_set
+                    .iter()
+                    .map(|&id| {
+                        replica_create_single_slot_share(
+                            &transcript,
+                            &replicas[&id],
+                            &pub_bundle,
+                            &nonce_shares[&id],
+                            &signer_set,
+                            slot,
+                            tbs_cert.as_bytes(),
+                            ctx,
+                        )
+                        .unwrap()
+                    })
+                    .collect();
+                if let Some(done) = evaluate_single_slot_shares(
+                    &transcript,
+                    &pub_bundle,
+                    &signer_set,
+                    slot,
+                    &slot_shares,
+                    None,
+                    Some(&replicas),
+                    Some(&nonce_shares),
+                    tbs_cert.as_bytes(),
+                    ctx,
+                )
+                .unwrap()
+                {
+                    accepted = Some(done);
+                    break;
+                }
+            }
+            let res = accepted.expect("pre-filtered 16-slot bundle must accept");
             assert_eq!(res.signature.len(), SIG_BYTES);
             assert!(fips_pk.verify(tbs_cert.as_bytes(), &res.signature, ctx));
         }
@@ -938,12 +945,14 @@ mod tests {
             run_distributed_keygen("root-ca-mldsa65", 9, 13, &mut rng);
         let original_pk = transcript.pk_bytes;
         let old_share_node1 = replicas[&1].s1_share;
-        let old_blind_node1 = replicas[&1].s1_blind;
+        let old_salt_node1 = replicas[&1].s1_salt;
+        let old_comm_node1 = transcript.s1_poseidon_commitments[&1];
 
         proactive_refresh_shares(&mut transcript, &mut replicas, &mut rng);
         assert_eq!(transcript.pk_bytes, original_pk);
         assert_ne!(replicas[&1].s1_share, old_share_node1);
-        assert_ne!(replicas[&1].s1_blind, old_blind_node1);
+        assert_ne!(replicas[&1].s1_salt, old_salt_node1);
+        assert_ne!(transcript.s1_poseidon_commitments[&1], old_comm_node1);
     }
 
     #[test]
@@ -956,8 +965,6 @@ mod tests {
         let original_t0 = transcript.t0;
         let old_share_node1 = old_replicas[&1].s1_share;
 
-        // Old quorum exactly meets the old threshold; the new committee is 7-of-10 with a
-        // different membership size, threshold and fresh pairwise PRF books.
         let old_quorum: Vec<NodeId> = (1..=9).collect();
         let (new_transcript, new_replicas) = reshare_to_new_committee(
             &transcript,
@@ -975,19 +982,18 @@ mod tests {
         assert_eq!(new_transcript.threshold, 7);
         assert_eq!(new_transcript.num_parties, 10);
         assert_eq!(new_transcript.generation, transcript.generation + 1);
-        assert_eq!(new_transcript.s1_commitments.len(), 10);
-        // Same evaluation point, but a completely new share under the new epoch.
+        assert_eq!(new_transcript.s1_poseidon_commitments.len(), 10);
         assert_ne!(new_replicas[&1].s1_share, old_share_node1);
 
         let fips_pk = ml_dsa_65::PublicKey::try_from_bytes(original_pk).unwrap();
         let signer_set: Vec<NodeId> = (1..=7).collect();
         let mut stash = PqPreSignatureStash::new(10);
         let mut accepted = false;
-        for _ in 0..6 {
+        for _ in 0..4 {
             stash.replenish_bundle(
                 &new_transcript,
                 &new_replicas,
-                18,
+                PRESIG_BUNDLE_SLOTS_V3,
                 NonceSamplingMode::MpcUniformDealerSum {
                     num_dealers: (10 - 7) + 1,
                 },
@@ -996,40 +1002,47 @@ mod tests {
             let (pub_bundle, nonce_shares) = stash.consume_bundle().unwrap();
             let msg = b"X509v3-TBS|reshared-committee";
             let ctx = b"qtn-pki/x509-tbs-v3";
-            let shares: Vec<_> = signer_set
-                .iter()
-                .map(|&id| {
-                    replica_create_sig_share_bundle(
-                        &new_transcript,
-                        &new_replicas[&id],
-                        &pub_bundle,
-                        &nonce_shares[&id],
-                        &signer_set,
-                        msg,
-                        ctx,
-                    )
-                })
-                .collect();
-            match aggregate_bundle_and_finalize(
-                &new_transcript,
-                &pub_bundle,
-                &signer_set,
-                &shares,
-                None,
-                Some(&new_replicas),
-                msg,
-                ctx,
-            ) {
-                Ok(done) => {
+            for slot in 0..pub_bundle.bundle_width {
+                let shares: Vec<_> = signer_set
+                    .iter()
+                    .map(|&id| {
+                        replica_create_single_slot_share(
+                            &new_transcript,
+                            &new_replicas[&id],
+                            &pub_bundle,
+                            &nonce_shares[&id],
+                            &signer_set,
+                            slot,
+                            msg,
+                            ctx,
+                        )
+                        .unwrap()
+                    })
+                    .collect();
+                if let Some(done) = evaluate_single_slot_shares(
+                    &new_transcript,
+                    &pub_bundle,
+                    &signer_set,
+                    slot,
+                    &shares,
+                    None,
+                    Some(&new_replicas),
+                    Some(&nonce_shares),
+                    msg,
+                    ctx,
+                )
+                .unwrap()
+                {
                     assert!(fips_pk.verify(msg, &done.signature, ctx));
                     accepted = true;
                     break;
                 }
-                Err(ThresholdSignError::AllSlotsRejected { .. }) => continue,
-                Err(e) => panic!("new quorum signing failed: {:?}", e),
+            }
+            if accepted {
+                break;
             }
         }
-        assert!(accepted, "no accepted slot after six 7-of-10 bundles");
+        assert!(accepted, "no accepted slot after four 7-of-10 bundles");
     }
 
     #[test]
@@ -1041,7 +1054,7 @@ mod tests {
         stash.replenish_bundle(
             &transcript,
             &replicas,
-            12,
+            4,
             NonceSamplingMode::MpcUniformDealerSum { num_dealers: 5 },
             &mut rng,
         );
@@ -1052,29 +1065,30 @@ mod tests {
         let mut shares: Vec<_> = signer_set
             .iter()
             .map(|&id| {
-                replica_create_sig_share_bundle(
+                replica_create_single_slot_share(
                     &transcript,
                     &replicas[&id],
                     &pub_bundle,
                     &nonce_shares[&id],
                     &signer_set,
+                    0,
                     msg,
                     b"",
                 )
+                .unwrap()
             })
             .collect();
 
-        shares[3].masked_z_shares[0][0].0[17] =
-            (shares[3].masked_z_shares[0][0].0[17] + 12345) % crate::ring::Q;
-        shares[7].masked_z_shares[0][2].0[200] =
-            (shares[7].masked_z_shares[0][2].0[200] + 777) % crate::ring::Q;
+        shares[3].masked_z[0].0[17] =
+            (shares[3].masked_z[0].0[17] + 12345) % crate::ring::Q;
+        shares[7].masked_z[2].0[200] =
+            (shares[7].masked_z[2].0[200] + 777) % crate::ring::Q;
 
-        // Open ONLY single-use ephemeral mask vectors for disputed slot 0 (no long-term PRF seeds!)
         let openings: BTreeMap<NodeId, SlotMaskOpening> = signer_set
             .iter()
             .map(|&id| {
-                let (mask_z, mask_b) =
-                    replicas[&id].open_disputed_slot_masks(&signer_set, pub_bundle.bundle_id, 0);
+                let mask_z =
+                    replicas[&id].open_disputed_slot_mask(&signer_set, pub_bundle.bundle_id, 0);
                 (
                     id,
                     SlotMaskOpening {
@@ -1082,19 +1096,20 @@ mod tests {
                         bundle_id: pub_bundle.bundle_id,
                         slot_idx: 0,
                         mask_z,
-                        mask_b,
                     },
                 )
             })
             .collect();
 
-        let err = aggregate_bundle_and_finalize(
+        let err = evaluate_single_slot_shares(
             &transcript,
             &pub_bundle,
             &signer_set,
+            0,
             &shares,
             Some(&openings),
-            None,
+            Some(&replicas),
+            Some(&nonce_shares),
             msg,
             b"",
         )
@@ -6004,7 +6019,7 @@ mod tests {
             compute_mldsa_share_commitment, mldsa_share_from_u64, mldsa_share_to_u64,
             CommitteeEpochPhase, CommitteeEpochState, ThresholdKeySlot, RESHARE_SELFTEST_SIG_CTX,
         };
-        use crate::ring::{mat_vec_mul, mat_vec_mul_k, mod_q, Poly, K, L, Q};
+        use crate::ring::{mod_q, Poly, L, Q};
         use crate::shamir::{lagrange_coefficients, setup_pairwise_prf_network, share_poly_vec};
         use crate::stable_codec::{from_compact_slice, to_canonical_compact_vec};
         use qtn_zk::{
@@ -6291,13 +6306,10 @@ mod tests {
         // Honest dealers 1 and 2 deal real degree-2 polynomials, encrypt via FIPS 203 ML-KEM-768,
         // and prove real Plonky3 `ReshareDealAir` STARK proofs -> auto ComplaintWindow!
         let mut dealt_cts: BTreeMap<(NodeId, NodeId), Vec<u8>> = BTreeMap::new();
-        let mut dealt_blind_shares: BTreeMap<NodeId, BTreeMap<NodeId, [Poly; K]>> = BTreeMap::new();
         let mut deal_txs = Vec::new();
         for (idx, dealer_id) in [(0usize, 1u32), (1usize, 2u32)] {
             let old_sh_u64 = mldsa_share_to_u64(&reps1[&dealer_id].s1_share);
             let poly_s1 = share_poly_vec(&reps1[&dealer_id].s1_share, 3, 4, &mut rng);
-            let poly_blind = share_poly_vec(&reps1[&dealer_id].s1_blind, 3, 4, &mut rng);
-            dealt_blind_shares.insert(dealer_id, poly_blind);
 
             let mut sub_wit_map = BTreeMap::new();
             let mut sub_comms_raw = BTreeMap::new();
@@ -6590,26 +6602,25 @@ mod tests {
         // `new_s1_shares`, negotiate fresh pairwise PRF books, and threshold-sign `selftest_digest`!
         let mut new_prf_books = setup_pairwise_prf_network(4, &mut rng);
         let mut reps2 = BTreeMap::new();
-        let mut s1_commitments2 = BTreeMap::new();
+        let mut s1_poseidon_comms2 = BTreeMap::new();
         for &(recv_id, _) in &target_signer_indices {
-            let mut s1_blind = [Poly::ZERO; K];
-            for &d_id in &qual_dealers {
-                let lam = old_lambdas[&d_id];
-                for k_idx in 0..K {
-                    s1_blind[k_idx] =
-                        s1_blind[k_idx].add(&dealt_blind_shares[&d_id][&recv_id][k_idx].scale(lam));
-                }
-            }
             let s1_share = new_s1_shares[&recv_id];
-            let ca = mat_vec_mul(&tr1.a_hat, &s1_share);
-            let cb = mat_vec_mul_k(&tr1.pedersen_b_hat, &s1_blind);
-            s1_commitments2.insert(recv_id, core::array::from_fn(|k| ca[k].add(&cb[k])));
+            let s1_salt = [recv_id as u8; 32];
+            let comm = crate::dkg::compute_replica_poseidon_commitment(
+                tr1.key_slot_tag,
+                2,
+                recv_id,
+                &s1_share,
+                &s1_salt,
+            )
+            .unwrap();
+            s1_poseidon_comms2.insert(recv_id, comm);
             reps2.insert(
                 recv_id,
                 crate::dkg::ReplicaState {
                     node_id: recv_id,
                     s1_share,
-                    s1_blind,
+                    s1_salt,
                     prf_book: new_prf_books.remove(&recv_id).unwrap(),
                 },
             );
@@ -6618,7 +6629,7 @@ mod tests {
         tr2.threshold = 3;
         tr2.num_parties = 4;
         tr2.generation = 2;
-        tr2.s1_commitments = s1_commitments2;
+        tr2.s1_poseidon_commitments = s1_poseidon_comms2;
 
         let new_quorum = [1u32, 3, 4];
         let mut stash = PqPreSignatureStash::new(4);
@@ -6627,36 +6638,45 @@ mod tests {
             stash.replenish_bundle(
                 &tr2,
                 &reps2,
-                18,
+                PRESIG_BUNDLE_SLOTS_V3,
                 NonceSamplingMode::MpcUniformDealerSum { num_dealers: 2 },
                 &mut rng,
             );
             let (pub_b, nonces) = stash.consume_bundle().unwrap();
-            let shares: Vec<_> = new_quorum
-                .iter()
-                .map(|&id| {
-                    replica_create_sig_share_bundle(
-                        &tr2,
-                        &reps2[&id],
-                        &pub_b,
-                        &nonces[&id],
-                        &new_quorum,
-                        &selftest_digest,
-                        RESHARE_SELFTEST_SIG_CTX,
-                    )
-                })
-                .collect();
-            if let Ok(done) = aggregate_bundle_and_finalize(
-                &tr2,
-                &pub_b,
-                &new_quorum,
-                &shares,
-                None,
-                None,
-                &selftest_digest,
-                RESHARE_SELFTEST_SIG_CTX,
-            ) {
-                selftest_sig = Some(done.signature);
+            for slot in 0..pub_b.bundle_width {
+                let shares: Vec<_> = new_quorum
+                    .iter()
+                    .map(|&id| {
+                        replica_create_single_slot_share(
+                            &tr2,
+                            &reps2[&id],
+                            &pub_b,
+                            &nonces[&id],
+                            &new_quorum,
+                            slot,
+                            &selftest_digest,
+                            RESHARE_SELFTEST_SIG_CTX,
+                        )
+                        .unwrap()
+                    })
+                    .collect();
+                if let Ok(Some(done)) = evaluate_single_slot_shares(
+                    &tr2,
+                    &pub_b,
+                    &new_quorum,
+                    slot,
+                    &shares,
+                    None,
+                    None,
+                    None,
+                    &selftest_digest,
+                    RESHARE_SELFTEST_SIG_CTX,
+                ) {
+                    selftest_sig = Some(done.signature);
+                    break;
+                }
+            }
+            if selftest_sig.is_some() {
                 break;
             }
         }
@@ -6759,7 +6779,7 @@ mod tests {
             RESHARE_SELFTEST_SIG_CTX,
         };
         use crate::p2p_node::WireSigShareBundle;
-        use crate::ring::{mat_vec_mul, mat_vec_mul_k, Poly, K, L, Q};
+        use crate::ring::{Poly, L, Q};
         use crate::shamir::{lagrange_coefficients, setup_pairwise_prf_network, share_poly_vec};
         use crate::signer::ThresholdSigShareBundle;
         use crate::stable_codec::{from_compact_slice, to_canonical_compact_vec};
@@ -7293,7 +7313,6 @@ mod tests {
         let rotation_id = chain.committee_epochs[&ThresholdKeySlot::Root]
             .simulation_rotation_id(&chain.chain_id, 3, &conv_target_members, 2)
             .unwrap();
-        let mut conv_blinds: BTreeMap<NodeId, BTreeMap<NodeId, [Poly; K]>> = BTreeMap::new();
         let mut conv_cts: BTreeMap<(NodeId, NodeId), Vec<u8>> = BTreeMap::new();
         let mut txs_conv1 = vec![sign_passkey_tx(
             signers[0].acct,
@@ -7310,10 +7329,6 @@ mod tests {
         )];
         signers[0].nonce += 1;
         for (idx, d_id, tag) in [(0usize, 1u32, 0x61u8), (2usize, 3u32, 0x71u8)] {
-            conv_blinds.insert(
-                d_id,
-                share_poly_vec(&reps_root[&d_id].s1_blind, 2, 3, &mut rng),
-            );
             let (sub, dig, prf, cts) = build_real_dealing(
                 rotation_id,
                 ThresholdKeySlot::Root,
@@ -7358,7 +7373,6 @@ mod tests {
             node_id: 1,
             bundle_id: 999,
             masked_z_shares: vec![[Poly::ZERO; L]],
-            masked_blind_shares: vec![[Poly::ZERO; K]],
         };
         let b_ev1 = WireSigShareBundle::from_signed(
             &sh,
@@ -7579,67 +7593,76 @@ mod tests {
         let mut root_reps2 = BTreeMap::new();
         let mut root_sc2 = BTreeMap::new();
         for &(rid, _) in &conv_target_indices {
-            let mut sb = [Poly::ZERO; K];
-            for &did in &conv_qual {
-                let lam = conv_lams[&did];
-                for k_i in 0..K {
-                    sb[k_i] = sb[k_i].add(&conv_blinds[&did][&rid][k_i].scale(lam));
-                }
-            }
             let s1 = conv_new_s1[&rid];
-            let ca = mat_vec_mul(&tr_root.a_hat, &s1);
-            let cb = mat_vec_mul_k(&tr_root.pedersen_b_hat, &sb);
-            root_sc2.insert(rid, core::array::from_fn(|k| ca[k].add(&cb[k])));
+            let s1_salt = [rid as u8; 32];
+            let comm = crate::dkg::compute_replica_poseidon_commitment(
+                tr_root.key_slot_tag,
+                2,
+                rid,
+                &s1,
+                &s1_salt,
+            )
+            .unwrap();
+            root_sc2.insert(rid, comm);
             root_reps2.insert(
                 rid,
                 crate::dkg::ReplicaState {
                     node_id: rid,
                     s1_share: s1,
-                    s1_blind: sb,
+                    s1_salt,
                     prf_book: prf2.remove(&rid).unwrap(),
                 },
             );
         }
         let mut tr_root2 = tr_root.clone();
         tr_root2.generation = 2;
-        tr_root2.s1_commitments = root_sc2;
+        tr_root2.s1_poseidon_commitments = root_sc2;
         let mut st_stash = PqPreSignatureStash::new(3);
         let mut root_sig = None;
         for _ in 0..8 {
             st_stash.replenish_bundle(
                 &tr_root2,
                 &root_reps2,
-                18,
+                PRESIG_BUNDLE_SLOTS_V3,
                 NonceSamplingMode::MpcUniformDealerSum { num_dealers: 2 },
                 &mut rng,
             );
             let (pb, nonces) = st_stash.consume_bundle().unwrap();
-            let qset = [2u32, 3u32]; // sign using the newly added honest members {s5, s7}!
-            let shs: Vec<_> = qset
-                .iter()
-                .map(|&id| {
-                    replica_create_sig_share_bundle(
-                        &tr_root2,
-                        &root_reps2[&id],
-                        &pb,
-                        &nonces[&id],
-                        &qset,
-                        &root_st_digest,
-                        RESHARE_SELFTEST_SIG_CTX,
-                    )
-                })
-                .collect();
-            if let Ok(done) = aggregate_bundle_and_finalize(
-                &tr_root2,
-                &pb,
-                &qset,
-                &shs,
-                None,
-                None,
-                &root_st_digest,
-                RESHARE_SELFTEST_SIG_CTX,
-            ) {
-                root_sig = Some(done.signature);
+            let qset = [2u32, 3u32];
+            for slot in 0..pb.bundle_width {
+                let shs: Vec<_> = qset
+                    .iter()
+                    .map(|&id| {
+                        replica_create_single_slot_share(
+                            &tr_root2,
+                            &root_reps2[&id],
+                            &pb,
+                            &nonces[&id],
+                            &qset,
+                            slot,
+                            &root_st_digest,
+                            RESHARE_SELFTEST_SIG_CTX,
+                        )
+                        .unwrap()
+                    })
+                    .collect();
+                if let Ok(Some(done)) = evaluate_single_slot_shares(
+                    &tr_root2,
+                    &pb,
+                    &qset,
+                    slot,
+                    &shs,
+                    None,
+                    None,
+                    None,
+                    &root_st_digest,
+                    RESHARE_SELFTEST_SIG_CTX,
+                ) {
+                    root_sig = Some(done.signature);
+                    break;
+                }
+            }
+            if root_sig.is_some() {
                 break;
             }
         }
@@ -7824,10 +7847,7 @@ mod tests {
             generate_transport_keypair, pq_vetkd_encrypt, replica_derive_encrypted_vetkd_share,
             run_pq_vetkd_dkg, ReplicaVetKdShare,
         };
-        use crate::ring::{
-            compute_c_tilde, compute_mu, mat_vec_mul, mod_q, sample_in_ball, NttPoly, Poly, K, L,
-            Q,
-        };
+        use crate::ring::{compute_c_tilde, compute_mu, mod_q, sample_in_ball, Poly, L};
         use crate::shamir::{inv_mod_q, lagrange_coefficients, setup_pairwise_prf_network};
         use crate::signer::ThresholdSignError;
         use qtn_zk::{
@@ -8261,7 +8281,7 @@ mod tests {
         assert_eq!(chain.committee_epochs[&ThresholdKeySlot::VetKd].epoch, 2);
 
         // ---------------------------------------------------------------------
-        // PART 2: On-Demand `SignDisputeAir` Closes Compensated-Tampering Attribution!
+        // PART 2: On-Demand `SignDisputeAir` Closes Share-Tampering Attribution!
         // ---------------------------------------------------------------------
         let (tr, reps) = run_distributed_keygen("sign-dispute-test", 2, 3, &mut rng);
         let mut stash = PqPreSignatureStash::new(3);
@@ -8274,67 +8294,25 @@ mod tests {
         );
         let (pub_b, nonces) = stash.consume_bundle().unwrap();
         let qset = [1u32, 2u32];
-        let msg = b"tbs-cert-under-compensated-tamper";
+        let msg = b"tbs-cert-under-share-tamper";
         let mut shares: Vec<_> = qset
             .iter()
             .map(|&id| {
-                replica_create_sig_share_bundle(&tr, &reps[&id], &pub_b, &nonces[&id], &qset, msg, b"")
+                replica_create_single_slot_share(&tr, &reps[&id], &pub_b, &nonces[&id], &qset, 0, msg, b"").unwrap()
             })
             .collect();
 
-        // Replica 2 executes a `-B^{-1} A delta` Pedersen-compensated tamper on slot 0.
+        // Replica 2 injects a response perturbation `delta` on slot 0.
         let mut delta = [Poly::ZERO; L];
         delta[0].0[0] = 777;
-        let a_delta = mat_vec_mul(&tr.a_hat, &delta);
-        let a_delta_hat: [NttPoly; K] = core::array::from_fn(|k| a_delta[k].ntt());
-        let q64 = Q as i64;
-        let b_inv: Vec<[[i64; K]; K]> = (0..256)
-            .map(|n| {
-                let mut a: [[i64; K]; K] =
-                    core::array::from_fn(|r| core::array::from_fn(|c| tr.pedersen_b_hat[r][c].0[n] as i64));
-                let mut inv: [[i64; K]; K] =
-                    core::array::from_fn(|r| core::array::from_fn(|c| (r == c) as i64));
-                for col in 0..K {
-                    let piv = (col..K).find(|&r| a[r][col] != 0).expect("B is invertible");
-                    a.swap(col, piv);
-                    inv.swap(col, piv);
-                    let ip = inv_mod_q(a[col][col] as i32) as i64;
-                    for c in 0..K {
-                        a[col][c] = a[col][c] * ip % q64;
-                        inv[col][c] = inv[col][c] * ip % q64;
-                    }
-                    for r in (0..K).filter(|&r| r != col) {
-                        let f = a[r][col];
-                        for c in 0..K {
-                            a[r][c] = (a[r][c] - f * a[col][c]).rem_euclid(q64);
-                            inv[r][c] = (inv[r][c] - f * inv[col][c]).rem_euclid(q64);
-                        }
-                    }
-                }
-                inv
-            })
-            .collect();
-        let delta_b: [Poly; K] = core::array::from_fn(|r| {
-            NttPoly(core::array::from_fn(|n| {
-                let acc = (0..K).fold(0i64, |acc, c| {
-                    (acc + b_inv[n][r][c] * a_delta_hat[c].0[n] as i64) % q64
-                });
-                mod_q(-acc)
-            }))
-            .inv_ntt()
-        });
-        shares[1].masked_z_shares[0][0] = shares[1].masked_z_shares[0][0].add(&delta[0]);
-        for k_idx in 0..K {
-            shares[1].masked_blind_shares[0][k_idx] =
-                shares[1].masked_blind_shares[0][k_idx].add(&delta_b[k_idx]);
-        }
+        shares[1].masked_z[0] = shares[1].masked_z[0].add(&delta[0]);
 
-        // 1. Slot-0 HighBits detector immediately catches compensated tampering!
-        let err = aggregate_bundle_and_finalize(&tr, &pub_b, &qset, &shares, None, None, msg, b"")
+        // 1. Deterministic carry envelope detector immediately catches tampering!
+        let err = evaluate_single_slot_shares(&tr, &pub_b, &qset, 0, &shares, None, None, None, msg, b"")
             .unwrap_err();
         assert!(
-            matches!(err, ThresholdSignError::CompensatedTamperingDetected { disputed_slot: 0, .. }),
-            "expected CompensatedTamperingDetected, got {err:?}"
+            matches!(err, ThresholdSignError::MaliciousShareDetected { disputed_slot: 0, .. }),
+            "expected MaliciousShareDetected, got {err:?}"
         );
 
         // 2. Compute public challenge `c` for slot 0 and Lagrange weights.
@@ -8345,12 +8323,11 @@ mod tests {
             core::array::from_fn(|k| mod_q(c_poly.0[k] as i64) as u64);
         let lams = lagrange_coefficients(&qset);
 
-        // 3. Honest replica 1 opens its pairwise slot mask and produces a VALID SignDisputeAir proof
-        //    for `v_pub = lambda_1^{-1} * (masked_z_1 - mask_z_1) = y_1 + c * s_{1,1}`!
-        let (mask_z1, _) = reps[&1].open_disputed_slot_masks(&qset, pub_b.bundle_id, 0);
+        // 3. Honest replica 1 opens its pairwise slot mask and produces a VALID SignDisputeAir proof!
+        let mask_z1 = reps[&1].open_disputed_slot_mask(&qset, pub_b.bundle_id, 0);
         let inv_lam1 = inv_mod_q(lams[&1]);
         let v_pub_1: [Poly; L] = core::array::from_fn(|l| {
-            shares[0].masked_z_shares[0][l]
+            shares[0].masked_z[l]
                 .sub(&mask_z1[l])
                 .scale(inv_lam1)
         });
@@ -8408,10 +8385,10 @@ mod tests {
         .expect("honest replica 1 must clear itself via SignDisputeAir");
 
         // 4. Cheating replica 2 CANNOT produce a SignDisputeAir proof for its tampered share!
-        let (mask_z2, _) = reps[&2].open_disputed_slot_masks(&qset, pub_b.bundle_id, 0);
+        let mask_z2 = reps[&2].open_disputed_slot_mask(&qset, pub_b.bundle_id, 0);
         let inv_lam2 = inv_mod_q(lams[&2]);
         let v_pub_2: [Poly; L] = core::array::from_fn(|l| {
-            shares[1].masked_z_shares[0][l]
+            shares[1].masked_z[l]
                 .sub(&mask_z2[l])
                 .scale(inv_lam2)
         });
@@ -8469,12 +8446,9 @@ mod tests {
             SIGNING_DISPUTE_WINDOW_BLOCKS,
         };
         use crate::p2p_node::{WirePairwiseMaskOpening, WireSigShareBundle};
-        use crate::ring::{
-            compute_c_tilde, compute_mu, mat_vec_mul, mod_q, sample_in_ball, NttPoly, Poly, K, L,
-            Q,
-        };
+        use crate::ring::{compute_c_tilde, compute_mu, mod_q, sample_in_ball, Poly, L};
         use crate::shamir::{compute_pairwise_seed_commitment, inv_mod_q, lagrange_coefficients};
-        use crate::signer::replica_create_sig_share_bundle;
+        use crate::signer::{replica_create_single_slot_share, ThresholdSigShareBundle};
         use crate::stable_codec::{from_compact_slice, to_canonical_compact_vec};
         use crate::stash::{NonceSamplingMode, PqPreSignatureStash};
         use fips204::traits::Signer as FipsSigner;
@@ -8600,10 +8574,16 @@ mod tests {
             })
             .collect();
 
-        let honest_sh: Vec<_> = qset
+        let honest_sh: Vec<ThresholdSigShareBundle> = qset
             .iter()
             .map(|&id| {
-                replica_create_sig_share_bundle(&tr, &reps[&id], &pub_b, &nonces[&id], &qset, tbs, b"")
+                let s0 = replica_create_single_slot_share(&tr, &reps[&id], &pub_b, &nonces[&id], &qset, 0, tbs, b"").unwrap();
+                let s1 = replica_create_single_slot_share(&tr, &reps[&id], &pub_b, &nonces[&id], &qset, 1, tbs, b"").unwrap();
+                ThresholdSigShareBundle {
+                    node_id: id,
+                    bundle_id,
+                    masked_z_shares: vec![s0.masked_z, s1.masked_z],
+                }
             })
             .collect();
         let slot0_manifest = crate::p2p_node::slot_nonce_manifest_digest(
@@ -8683,53 +8663,13 @@ mod tests {
             "a forged w1 must not frame honest signers, got: {err}"
         );
 
-        // (2) Replica #2 performs Pedersen-compensated share tampering (`-B^{-1} A delta`).
+        // (2) Replica #2 tampers with its signed share response on slot 0.
         let mut tampered_sh = honest_sh.clone();
         let mut delta = [Poly::ZERO; L];
         delta[0].0[7] = 1;
-        let a_delta = mat_vec_mul(&tr.a_hat, &delta);
-        let a_delta_hat: [NttPoly; K] = core::array::from_fn(|k| a_delta[k].ntt());
-        let b_inv: Vec<[[i64; K]; K]> = (0..256)
-            .map(|n| {
-                let mut a: [[i64; K]; K] =
-                    core::array::from_fn(|r| core::array::from_fn(|c| tr.pedersen_b_hat[r][c].0[n] as i64));
-                let mut inv: [[i64; K]; K] =
-                    core::array::from_fn(|r| core::array::from_fn(|c| (r == c) as i64));
-                for col in 0..K {
-                    let piv = (col..K).find(|&r| a[r][col] != 0).unwrap();
-                    a.swap(col, piv);
-                    inv.swap(col, piv);
-                    let ip = inv_mod_q(a[col][col] as i32) as i64;
-                    for c in 0..K {
-                        a[col][c] = a[col][c] * ip % Q as i64;
-                        inv[col][c] = inv[col][c] * ip % Q as i64;
-                    }
-                    for r in (0..K).filter(|&r| r != col) {
-                        let f = a[r][col];
-                        for c in 0..K {
-                            a[r][c] = (a[r][c] - f * a[col][c]).rem_euclid(Q as i64);
-                            inv[r][c] = (inv[r][c] - f * inv[col][c]).rem_euclid(Q as i64);
-                        }
-                    }
-                }
-                inv
-            })
-            .collect();
-        let delta_b: [Poly; K] = core::array::from_fn(|r| {
-            NttPoly(core::array::from_fn(|n| {
-                let acc = (0..K).fold(0i64, |acc, c| {
-                    (acc + b_inv[n][r][c] * a_delta_hat[c].0[n] as i64) % Q as i64
-                });
-                mod_q(-acc)
-            }))
-            .inv_ntt()
-        });
         for j in 0..L {
-            tampered_sh[1].masked_z_shares[0][j] = tampered_sh[1].masked_z_shares[0][j].add(&delta[j]);
-        }
-        for k in 0..K {
-            tampered_sh[1].masked_blind_shares[0][k] =
-                tampered_sh[1].masked_blind_shares[0][k].add(&delta_b[k]);
+            tampered_sh[1].masked_z_shares[0][j] =
+                tampered_sh[1].masked_z_shares[0][j].add(&delta[j]);
         }
         let tampered_wire: Vec<WireSigShareBundle> = tampered_sh
             .iter()
