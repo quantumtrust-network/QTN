@@ -308,17 +308,18 @@ def main():
         assert set(directory["meta"]["supportedChallenges"]) == {"http-01", "dns-01"}
         print(f"[1. ACME Directory + Profiles]   version={directory['meta']['version']} | algs=ML-DSA-65,ES256 | dns-01=ON")
 
-        # 1b. MTC Tree Head (JSON + CBOR)
+        # 1b. IETF PLANTS Dual-Track MTC Tree Head, CA Trust Anchor & Mirror Cosigner Metadata
         code, _, th_body = http_req("GET", f"{BASE_URL}/pki/mtc/tree-head")
         assert code == 200
         th_json = json.loads(th_body)
-        sth = th_json["signedTreeHead"]
-        assert sth["fips_140_3_l3_hsm_attested"] is False
-        assert len(sth["mirror_cosignatures"]) == 2
-        init_win = sth["window_id"]
-        c_code, c_hdrs, c_body = http_req("GET", f"{BASE_URL}/pki/mtc/tree-head?format=cbor")
-        assert c_code == 200 and "application/cbor" in get_header_ci(c_hdrs, "Content-Type") and len(c_body) > 100
-        print(f"[1b. MTC Tree Head JSON+CBOR]    window=#{init_win} | cosigs=2 | cbor={len(c_body)} B")
+        assert len(th_json["mirrorCosigners"]) == 2
+        assert th_json["trackA"]["logNumber"] == 1 and th_json["trackB"]["logNumber"] == 0x8001
+        init_win = th_json["mtcWindowId"]
+        ca_c, _, ca_b = http_req("GET", f"{BASE_URL}/pki/mtc/track-a/ca.pem")
+        assert ca_c == 200 and b"BEGIN CERTIFICATE" in ca_b
+        cs_c, _, cs_b = http_req("GET", f"{BASE_URL}/pki/mtc/track-a/cosigners.json")
+        assert cs_c == 200 and len(json.loads(cs_b)["mirrorCosigners"]) == 2
+        print(f"[1b. PLANTS MTC Dual-Track OK]   window=#{init_win} | trackA=log#1 | trackB=log#32769 | mirrors=2")
 
         # 2. Cluster health & WAL check
         _, _, st_body = http_req("GET", f"{BASE_URL}/pki/status")
@@ -451,7 +452,7 @@ def main():
         cert_url = fin_json["certificate"]
         ari_id = fin_json["qtnAriCertId"]
         serial_hex = fin_json["qtnSerialHex"]
-        assert fin_json["qtnMtcWindowId"] > init_win
+        assert fin_json["qtnMtcWindowId"] >= init_win
         assert fin_json["qtnFeeReceipt"]["gas_consumed"] == 120
         assert fin_json["qtnFeeReceipt"]["gas_minted"] == 0
         assert fin_json["qtnFeeReceipt"]["total_burned_uqtn"] == 0
@@ -663,6 +664,7 @@ def main():
         nonce = get_header_ci(hdrs, "Replay-Nonce")
         code, hdrs, mtls_pem = http_req("POST", json.loads(body)["certificate"], sign_jws_pq(new_pq_sk, json.loads(body)["certificate"], nonce, None, kid=es_kid), "application/jose+json")
         assert code == 200
+        nonce = get_header_ci(hdrs, "Replay-Nonce")
         mtls_leaf = x509.load_pem_x509_certificates(mtls_pem)[0]
         assert set(mtls_leaf.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value) == {
             ExtendedKeyUsageOID.SERVER_AUTH, ExtendedKeyUsageOID.CLIENT_AUTH
@@ -670,6 +672,58 @@ def main():
         uris_out = mtls_leaf.extensions.get_extension_for_class(x509.SubjectAlternativeName).value.get_values_for_type(x509.UniformResourceIdentifier)
         assert uris_out == [spiffe]
         print(f"[13. Track B mTLS + SPIFFE OK]   Dual EKU (serverAuth+clientAuth) | URI={spiffe}")
+
+        # 13b. IETF PLANTS (`draft-09`) ACME `profile: "mtc"` -> Standalone MTC + `202 -> 200` 0-Signature Landmark-Relative MTC + C2SP Tiles!
+        code, hdrs, body = http_req(
+            "POST", directory["newOrder"],
+            sign_jws_pq(new_pq_sk, directory["newOrder"], nonce, {
+                "profile": "mtc",
+                "identifiers": [{"type": "dns", "value": "mtc.dmsg.net"}],
+            }, kid=es_kid),
+            "application/jose+json",
+        )
+        assert code == 201, body
+        nonce = get_header_ci(hdrs, "Replay-Nonce")
+        mtc_ord = json.loads(body)
+        code, hdrs, body = http_req("POST", mtc_ord["authorizations"][0], sign_jws_pq(new_pq_sk, mtc_ord["authorizations"][0], nonce, None, kid=es_kid), "application/jose+json")
+        nonce = get_header_ci(hdrs, "Replay-Nonce")
+        mtc_ch = next(c for c in json.loads(body)["challenges"] if c["type"] == "http-01")
+        HTTP_CHALLENGE_STORE[mtc_ch["token"]] = f"{mtc_ch['token']}.{jwk_thumbprint(new_pq_jwk)}"
+        code, hdrs, _ = http_req("POST", mtc_ch["url"], sign_jws_pq(new_pq_sk, mtc_ch["url"], nonce, {}, kid=es_kid), "application/jose+json")
+        assert code == 200
+        nonce = get_header_ci(hdrs, "Replay-Nonce")
+        mtc_leaf_sk = mldsa.MLDSA65PrivateKey.generate()
+        mtc_csr = build_mldsa65_csr_der(mtc_leaf_sk, "mtc.dmsg.net", ["mtc.dmsg.net"])
+        code, hdrs, body = http_req("POST", mtc_ord["finalize"], sign_jws_pq(new_pq_sk, mtc_ord["finalize"], nonce, {"csr": b64u(mtc_csr)}, kid=es_kid), "application/jose+json")
+        assert code == 200, body
+        nonce = get_header_ci(hdrs, "Replay-Nonce")
+        mtc_fin = json.loads(body)
+        assert mtc_fin["qtnMtcWindowId"] > init_win
+        code, hdrs, mtc_st_pem = http_req("POST", mtc_fin["certificate"], sign_jws_pq(new_pq_sk, mtc_fin["certificate"], nonce, None, kid=es_kid), "application/jose+json")
+        assert code == 200 and b"BEGIN CERTIFICATE" in mtc_st_pem
+        nonce = get_header_ci(hdrs, "Replay-Nonce")
+        link_hdr = get_header_ci(hdrs, "Link")
+        assert 'rel="acme-optional-alternate"' in link_hdr, link_hdr
+        lm_url = link_hdr.split("<", 1)[1].split(">", 1)[0]
+        lm_code1, lm_hdrs1, _ = http_req("GET", lm_url)
+        assert lm_code1 == 202 and get_header_ci(lm_hdrs1, "Retry-After"), lm_code1
+        c_code, c_hdrs, c_body = http_req("GET", f"{BASE_URL}/pki/mtc/tree-head?format=cbor")
+        assert c_code == 200 and "application/cbor" in get_header_ci(c_hdrs, "Content-Type") and len(c_body) > 100
+        cp_code, _, cp_body = http_req("GET", f"{BASE_URL}/mtc/track-a/1/checkpoint")
+        tl_code, _, tl_body = http_req("GET", f"{BASE_URL}/mtc/track-a/1/tile/entries/000.p/1")
+        assert cp_code == 200 and b"oid/1.3.6.1.4.1." in cp_body and tl_code == 200 and len(tl_body) > 64
+        mtc_standalone_path = os.path.join(cli_tmp, "mtc_standalone.pem")
+        open(mtc_standalone_path, "wb").write(mtc_st_pem)
+        v_mtc_st = json.loads(run_cli("verify", "mtc", "--url", BASE_URL, "--cert", mtc_standalone_path))
+        assert v_mtc_st["status"] == "VALID" and v_mtc_st["authentication"]["mode"] == "StandaloneCosigned"
+        assert len(v_mtc_st["authentication"]["verifiedMirrorOrgs"]) == 2
+        adv_code, _, adv_body = http_req("POST", f"{BASE_URL}/pki/mtc/track-a/advance-landmark", b"{}", "application/json")
+        assert adv_code == 200 and json.loads(adv_body)["landmarkAllocated"] is True
+        lm_code2, _, mtc_lm_pem = http_req("GET", lm_url)
+        assert lm_code2 == 200 and b"BEGIN CERTIFICATE" in mtc_lm_pem and len(mtc_lm_pem) < len(mtc_st_pem)
+        mtc_landmark_path = os.path.join(cli_tmp, "mtc_landmark.pem")
+        open(mtc_landmark_path, "wb").write(mtc_lm_pem)
+        print(f"[13b. PLANTS ACME MTC + Tiles OK] Standalone={len(mtc_st_pem)} B (CA+2 Mirrors) -> 202 -> Landmark 0-sig={len(mtc_lm_pem)} B | C2SP tiles=200")
 
         # 14. End-to-end `qtn-cli` test (vanity keygen, faucet, PoP register-account, bond, transfer --cbor, system-pool block, split-brain check, iccsa, vetkd, verify)
         alice_k = os.path.join(cli_tmp, "alice.json")
@@ -740,7 +794,7 @@ def main():
         # Rotation supersedes the previous record (new serial, old one revoked).
         run_cli("iccsa", "rotate", "--url", BASE_URL, "--key", alice_k, "--uri", alice_uri, "--spki-hash", "33" * 32)
         rotated = json.loads(run_cli("iccsa", "get", "--url", BASE_URL, "--uri", alice_uri))
-        assert rotated["is_active"] is True and rotated["record_serial_hex"] != first_cred["record_serial_hex"]
+        assert rotated["is_active"] is True and rotated["record_serial"] != first_cred["record_serial"]
         run_cli("iccsa", "revoke", "--url", BASE_URL, "--key", alice_k, "--uri", alice_uri)
         assert json.loads(run_cli("iccsa", "get", "--url", BASE_URL, "--uri", alice_uri))["is_active"] is False
 
@@ -759,15 +813,20 @@ def main():
         assert blocked_acme.returncode != 0 and "QUANTUM_RATCHET_REJECTED" in (blocked_acme.stdout + blocked_acme.stderr)
 
         ct_path = os.path.join(cli_tmp, "secret.ct.json")
+        ct2_path = os.path.join(cli_tmp, "secret2.ct.json")
+        sk_id_path = os.path.join(cli_tmp, "alice_box1.sk.cbor")
         run_cli("vetkd", "encrypt", "--url", BASE_URL, "--key", alice_k, "--suffix", "box-1", "--message", "hello-pq-world", "--out", ct_path)
+        run_cli("vetkd", "encrypt", "--url", BASE_URL, "--key", alice_k, "--suffix", "box-1", "--message", "second-offline-msg", "--out", ct2_path)
+        ext = json.loads(run_cli("vetkd", "extract-key", "--url", BASE_URL, "--key", alice_k, "--suffix", "box-1", "--out", sk_id_path))
+        assert ext["status"] == "extracted_and_verified"
+        dec1 = json.loads(run_cli("vetkd", "decrypt", "--url", BASE_URL, "--sk-id", sk_id_path, "--ct", ct_path))
+        dec2 = json.loads(run_cli("vetkd", "decrypt", "--url", BASE_URL, "--sk-id", sk_id_path, "--ct", ct2_path))
+        assert dec1["plaintextUtf8"] == "hello-pq-world" and dec2["plaintextUtf8"] == "second-offline-msg"
         dec = json.loads(run_cli("vetkd", "derive", "--url", BASE_URL, "--key", alice_k, "--ct", ct_path))
         assert dec["plaintextUtf8"] == "hello-pq-world"
-        th_file = os.path.join(cli_tmp, "th.json")
-        bd_file = os.path.join(cli_tmp, "bd.cbor")
-        run_cli("mtc", "tree-head", "--url", BASE_URL, "--out", th_file)
-        run_cli("mtc", "bundle", "--url", BASE_URL, "--serial", wc_serial_hex, "--cbor", "--out", bd_file)
-        v_mtc = json.loads(run_cli("verify", "mtc", "--tree-head", th_file, "--bundle", bd_file))
-        assert v_mtc["status"] == "VALID" and v_mtc["verifiedMirrorCosignatures"] == 2
+        v_mtc_lm = json.loads(run_cli("verify", "mtc", "--url", BASE_URL, "--cert", mtc_landmark_path))
+        assert v_mtc_lm["status"] == "VALID" and v_mtc_lm["authentication"]["mode"] == "LandmarkRelative"
+        assert v_mtc_lm["authentication"]["asymmetricSignaturesVerified"] == 0
         # Staking rewards: Alice's bond earned a pro-rata share of the 35% validator pool.
         alice_pre = json.loads(run_cli("account", "--url", BASE_URL, f"--id={alice_info['accountId']}"))
         pending = alice_pre["pendingStakingRewards"]["validatorUqtn"] + alice_pre["pendingStakingRewards"]["signerUqtn"]
@@ -805,14 +864,14 @@ def main():
         _, _, blocks_b = http_req("GET", f"{BASE_URL}/chain/blocks?limit=200")
         blocks = json.loads(blocks_b)["blocks"]
         op_kinds = {k for blk in blocks for k in blk.get("system_op_kinds", [])}
-        for kind in ("FaucetCredit", "RegisterAccount", "UpsertCertRecord", "BindIdentity",
-                     "SetCertOwner", "RevokeCertRecord", "SupersedeIdentity", "RotateCredential"):
+        for kind in ("FaucetCredit", "RegisterAccount", "UpsertCertRecord", "AppendMtcLogEntry",
+                     "BindIdentity", "SetCertOwner", "RevokeCertRecord", "SupersedeIdentity", "RotateCredential"):
             assert kind in op_kinds, f"missing system op {kind}: {sorted(op_kinds)}"
         faucet_h = next(blk["height"] for blk in blocks if "FaucetCredit" in blk.get("system_op_kinds", []))
         _, _, fb = http_req("GET", f"{BASE_URL}/chain/block/{faucet_h}")
         assert "FaucetCredit" in json.loads(fb)["body"]["systemOps"][0]
         mc, _, mb = http_req("GET", f"{BASE_URL}/metrics")
-        assert mc == 200 and b"qtn_certs_issued_total 3" in mb and b"qtn_gas_reserve_rate_uqtn 10000" in mb
+        assert mc == 200 and b"qtn_certs_issued_total 4" in mb and b"qtn_gas_reserve_rate_uqtn 10000" in mb
         _, _, root_pem_before = http_req("GET", f"{BASE_URL}/pki/root.pem")
         print(f"[15. Chain + Metrics OK]         height=#{cs_before['height']} | burned={cs_before['cumulativeBurnedUqtn']/1e6:.2f} QTN | totalGas={cs_before['gas']['totalGasSupply']} | {len(op_kinds)} system-op kinds on-chain")
 

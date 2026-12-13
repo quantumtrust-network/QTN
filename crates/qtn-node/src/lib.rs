@@ -14,6 +14,7 @@ pub mod genesis;
 pub mod local_tbs;
 pub mod mldsa_scheme;
 pub mod mpc_offline;
+pub mod mtc_tiled_store;
 pub mod pq_transport;
 pub mod signer_vault;
 pub mod signer_worker;

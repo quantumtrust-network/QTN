@@ -22,7 +22,9 @@ use crate::chain_kernel::{
     bind_identity, supersede_identity_record_key, AccountId, CosePasskeyAlg, DirtyStateTracker,
     FaucetAccountOpening, PasskeyCredential, QuantumTrustChain,
 };
-use crate::smt_ct::{cert_smt_key, CtCertRecord, Hash256};
+use crate::mtc_plants::{
+    cert_smt_key, encode_mtc_serial, CtCertRecord, Hash256, MtcCaTrack, MtcLogEntry,
+};
 use cbor2::Cbor;
 use serde_bytes::{ByteArray, ByteBuf};
 use sha3::{Digest, Sha3_256};
@@ -158,6 +160,27 @@ pub enum SystemOp {
         #[cbor(key = 24)]
         revoke_cred_id: Option<String>,
     },
+    /// Appends a standard IETF PLANTS `MtcLogEntry` (`TBSCertificateLogEntry`) to Track A (`<PEN>.1`)
+    /// or Track B (`<PEN>.2`), records its `(log_number << 48) | index` 64-bit serial in
+    /// `CertRegistryLedger`, and assigns certificate ownership (`W4.2` + `W4.4`).
+    AppendMtcLogEntry {
+        #[cbor(key = 28)]
+        track: MtcCaTrack,
+        #[cbor(key = 29)]
+        expected_log_number: u16,
+        #[cbor(key = 30)]
+        expected_index: u64,
+        #[cbor(key = 31)]
+        entry_tls: ByteBuf,
+        #[cbor(key = 13)]
+        record_key: ByteArray<32>,
+        #[cbor(key = 15)]
+        height: u64,
+        #[cbor(key = 14)]
+        record: CtCertRecord,
+        #[cbor(key = 19)]
+        owner: AccountId,
+    },
     /// Slashes a misbehaving validator/signer account (50% burned, 50% to `INSURANCE_POOL`).
     /// Draws from `locked_bond_uqtn` first and spills into `unbonding_uqtn` so pending unbonds
     /// cannot evade slashing.
@@ -185,6 +208,7 @@ impl SystemOp {
             Self::BindIdentity { .. } => "BindIdentity",
             Self::SupersedeIdentity { .. } => "SupersedeIdentity",
             Self::RotateCredential { .. } => "RotateCredential",
+            Self::AppendMtcLogEntry { .. } => "AppendMtcLogEntry",
             Self::SlashValidator { .. } => "SlashValidator",
         }
     }
@@ -375,19 +399,74 @@ impl QuantumTrustChain {
                 if **record_key != cert_smt_key(&self.ica_ski, &record.serial_bytes) {
                     return Err("INVALID_SYSTEM_OP: record_key != cert_smt_key(ica_ski, serial)".into());
                 }
-                if self.smt_ct.records.contains_key(&**record_key)
+                if self.cert_registry.records.contains_key(&**record_key)
                     || self
                         .cert_owners
                         .contains_key(record.serial_bytes.as_slice())
                 {
                     return Err("SERIAL_ALREADY_REGISTERED".into());
                 }
-                self.smt_ct
+                self.cert_registry
                     .try_upsert_record(**record_key, record.clone(), *height)
                     .map_err(String::from)?;
                 if let Some(d) = dirty.as_deref_mut() {
                     d.certs.insert(**record_key);
                     d.ct_events.push(record.clone());
+                }
+            }
+            SystemOp::AppendMtcLogEntry {
+                track,
+                expected_log_number,
+                expected_index,
+                entry_tls,
+                record_key,
+                height,
+                record,
+                owner,
+            } => {
+                future_height(*height)?;
+                if owner.is_system_reserved() {
+                    return Err("INVALID_SYSTEM_OP: certificate owner must be a user account".into());
+                }
+                let expected_serial_u64 = encode_mtc_serial(*expected_log_number, *expected_index)?;
+                let expected_serial_be = expected_serial_u64.to_be_bytes();
+                if record.serial_bytes.as_slice() != expected_serial_be {
+                    return Err("INVALID_SYSTEM_OP: record.serial_bytes != (log_number << 48) | index".into());
+                }
+                if **record_key != cert_smt_key(&self.ica_ski, &expected_serial_be) {
+                    return Err("INVALID_SYSTEM_OP: record_key != cert_smt_key(ica_ski, serial)".into());
+                }
+                if self.cert_registry.records.contains_key(&**record_key)
+                    || self.cert_owners.contains_key(expected_serial_be.as_slice())
+                {
+                    return Err("SERIAL_ALREADY_REGISTERED".into());
+                }
+                let cur_log = self.cert_registry.mtc_logs.current_log(*track);
+                if cur_log.log_number != *expected_log_number || cur_log.tree_size() != *expected_index {
+                    return Err(format!(
+                        "MTC_LOG_POSITION_MISMATCH: expected ({}, {}), actual ({}, {})",
+                        expected_log_number,
+                        expected_index,
+                        cur_log.log_number,
+                        cur_log.tree_size()
+                    ));
+                }
+                let entry = MtcLogEntry::decode(entry_tls)?;
+                let (log_no, idx, serial_u64) =
+                    self.cert_registry.append_mtc_entry(*track, &entry, *height)?;
+                debug_assert_eq!(
+                    (log_no, idx, serial_u64),
+                    (*expected_log_number, *expected_index, expected_serial_u64)
+                );
+                self.cert_registry
+                    .try_upsert_record(**record_key, record.clone(), *height)
+                    .map_err(String::from)?;
+                self.cert_owners
+                    .insert(expected_serial_be.to_vec(), *owner);
+                if let Some(d) = dirty.as_deref_mut() {
+                    d.certs.insert(**record_key);
+                    d.ct_events.push(record.clone());
+                    d.mtc_entries.push((*track, entry));
                 }
             }
             SystemOp::RevokeCertRecord {
@@ -397,12 +476,12 @@ impl QuantumTrustChain {
                 revocation_utc,
             } => {
                 future_height(*height)?;
-                self.smt_ct
+                self.cert_registry
                     .revoke_certificate_at(record_key, *reason_code, revocation_utc, *height)
                     .map_err(String::from)?;
                 if let Some(d) = dirty.as_deref_mut() {
                     d.certs.insert(**record_key);
-                    if let Some(rec) = self.smt_ct.records.get(&**record_key) {
+                    if let Some(rec) = self.cert_registry.records.get(&**record_key) {
                         d.ct_events.push(rec.clone());
                     }
                 }
@@ -426,8 +505,8 @@ impl QuantumTrustChain {
                 if owner.is_system_reserved() {
                     return Err("INVALID_SYSTEM_OP: identity owner must be a user account".into());
                 }
-                if !self.smt_ct.records.contains_key(&**record_key) {
-                    return Err("INVALID_SYSTEM_OP: identity points at a missing SMT-CT record".into());
+                if !self.cert_registry.records.contains_key(&**record_key) {
+                    return Err("INVALID_SYSTEM_OP: identity points at a missing certificate record".into());
                 }
                 bind_identity(
                     &mut self.identity_registry,
@@ -447,7 +526,7 @@ impl QuantumTrustChain {
             } => {
                 future_height(*height)?;
                 let superseded_key = supersede_identity_record_key(
-                    &mut self.smt_ct,
+                    &mut self.cert_registry,
                     &self.identity_registry,
                     identity_uri,
                     revocation_utc,
@@ -455,7 +534,7 @@ impl QuantumTrustChain {
                 )?;
                 if let (Some(d), Some(old_key)) = (dirty.as_deref_mut(), superseded_key) {
                     d.certs.insert(old_key);
-                    if let Some(rec) = self.smt_ct.records.get(&old_key) {
+                    if let Some(rec) = self.cert_registry.records.get(&old_key) {
                         d.ct_events.push(rec.clone());
                     }
                 }

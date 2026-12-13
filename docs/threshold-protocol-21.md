@@ -58,7 +58,7 @@ For context see [MAC checking in MASCOT](https://eprint.iacr.org/2016/505.pdf#pa
 | A1 Proofs | Binding, share, pair derivation and directed-delivery replay checks | Individual component estimates do not establish lifetime security. |
 | A2 Active MPC | Per-holder VSS, authenticated openings, sacrifice, daBits, distributed DKG and an 18-slot generation path | Full-bundle preprocessing cost and live issuance still need validation. |
 | A3 Protocol | Orders, locks, receipts, refunds, CRLs and historical evidence | Asynchronous TLS profiles cover servers, clients and dual mTLS. Mailbox proof is unavailable. |
-| A4 Storage | Schema 15, durable journal, finality checkpoint, per-entry history and restart | Encrypted materials survive restart. Exhaustive power-cut tests remain open. |
+| A4 Storage | Schema 16, durable journal, dual-track PLANTS MTC tiled store, finality checkpoint, per-entry history and restart | Encrypted materials survive restart. Exhaustive power-cut tests remain open. |
 | A5 Processes | Signed genesis, isolated holders, same-root proofs, committee tests, derivation delivery and restart | Loopback coverage uses four validators and 13 vetKD holders. Cross-host acceptance is pending. |
 | A6 Release | Independent signature verification, simulator isolation and test scripts | Retiring the original reference paths requires acceptance of their replacements. External review remains pending. |
 

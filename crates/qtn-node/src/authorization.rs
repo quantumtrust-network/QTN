@@ -321,7 +321,7 @@ impl VerifiedHead {
                 return Err("missing order".into());
             };
             if let Some(spec) = call.execution().and_then(|e| e.spec.as_ref()) {
-                keys.push(cert_state_key(&qtn_core::smt_ct::cert_smt_key(
+                keys.push(cert_state_key(&qtn_core::mtc_plants::cert_smt_key(
                     &spec.issuer_ski,
                     &spec.registration.serial_bytes,
                 )));
@@ -527,7 +527,7 @@ impl VerifiedHead {
                     &self.trust.attestors,
                     attestations,
                 )?;
-                let key = qtn_core::smt_ct::cert_smt_key(
+                let key = qtn_core::mtc_plants::cert_smt_key(
                     &spec.issuer_ski,
                     &spec.registration.serial_bytes,
                 );

@@ -4,8 +4,8 @@ use super::*;
 use crate::{
     committee::CommitteeEpochPhase,
     pq_vetkd::{
-        client_decrypt_with_vetkd_share, generate_transport_keypair, verify_ciphertext_zk_proof,
-        PqTransportPublicKey, PqTransportSecretKey, PqVetKdCiphertext, PqVetKdMasterPublicKey,
+        client_decrypt_with_vetkd_share, generate_transport_keypair, PqTransportPublicKey,
+        PqTransportSecretKey, PqVetKdCiphertext, PqVetKdMasterPublicKey,
     },
 };
 use rand::SeedableRng;
@@ -272,7 +272,7 @@ impl TestGrant {
                     && ct.encrypted_payload.len() == 32
                     && master.master_key_id()? == *t.key_id =>
             {
-                verify_ciphertext_zk_proof(master, SELF_TEST_SCOPE, &t.identity(), ct)?;
+                ct.validate_structure(SELF_TEST_SCOPE, &t.identity())?;
                 Ok(())
             }
             (None, Slot::Root | Slot::Ica) => Ok(()),
@@ -325,7 +325,7 @@ impl TestGrant {
                 caller_account: payer,
                 enforced_scope: SELF_TEST_SCOPE.into(),
                 identity: t.identity(),
-                ciphertext: ct.clone(),
+                ciphertext: Some(ct.clone()),
                 tpk: t.transport()?.0,
                 paid_gas: 0,
                 execution: None,
@@ -439,8 +439,9 @@ impl Call {
                 && t.key_id == usage.master.master_key_id
                 && enforced_scope == SELF_TEST_SCOPE
                 && identity == &t.identity()
-                && ciphertext.canister_scope == SELF_TEST_SCOPE
-                && ciphertext.identity == *identity
+                && ciphertext
+                    .as_ref()
+                    .is_some_and(|ct| ct.canister_scope == SELF_TEST_SCOPE && ct.identity == *identity)
                 && *tpk == t.transport()?.0
                 && e.derivation.as_ref().is_none_or(|d| {
                     d.use_index > 0
@@ -483,7 +484,13 @@ impl Call {
         action: &Action,
     ) -> Result<Receipt, String> {
         match (self, action) {
-            (Call::VetKdDerive { ciphertext, .. }, Action::DeliverVetKdReceipt { derivation }) => {
+            (
+                Call::VetKdDerive {
+                    ciphertext: Some(ciphertext),
+                    ..
+                },
+                Action::DeliverVetKdReceipt { derivation },
+            ) => {
                 let (_, secret) = t.transport()?;
                 let actual = client_decrypt_with_vetkd_share(
                     master,

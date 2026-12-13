@@ -162,9 +162,11 @@ impl Inventory {
                     ]));
                 }
             }
-            for start in (0..bits).step_by(128) {
-                self.bits
-                    .extend(p.dabits((bits - start).min(128), *self.alpha, *self.beta)?);
+            for start in (0..bits).step_by(2048) {
+                self.bits.extend(
+                    p.dabits_esc((bits - start).min(2048), *self.alpha, *self.beta)?
+                        .0,
+                );
             }
             for start in (0..masks).step_by(256) {
                 let values = p.random_shares::<Fq6>((masks - start).min(256))?;

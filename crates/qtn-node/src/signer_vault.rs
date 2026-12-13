@@ -36,7 +36,7 @@ use fips203::traits::{Decaps, Encaps, KeyGen as KemKeyGen, SerDes as KemSerDes};
 use futures::{pin_mut, StreamExt};
 use qtn_core::{
     committee::ThresholdKeySlot,
-    ring::{os_seeded_rng, Poly, K, L, Q},
+    ring::{os_seeded_rng, Poly, L},
     shamir::{NodeId, PairwisePrfBook},
 };
 use rand::RngExt;
@@ -521,25 +521,6 @@ impl SignerVaultData {
     /// Reconstructs this replica's `ML-DSA-65` `[Poly; L]` secret share from `share_coeffs`.
     pub fn mldsa_s1_share(&self) -> Result<[Poly; L], String> {
         qtn_core::committee::mldsa_share_from_u64(&self.share_coeffs)
-    }
-
-    /// Reconstructs this replica's `[Poly; K]` Pedersen blind vector from `blind_coeffs`.
-    pub fn mldsa_s1_blind(&self) -> Result<[Poly; K], String> {
-        if self.blind_coeffs.len() != K * 256 {
-            return Err(format!(
-                "invalid blind_coeffs length: expected {}, got {}",
-                K * 256,
-                self.blind_coeffs.len()
-            ));
-        }
-        for &c in &self.blind_coeffs {
-            if c >= Q as u64 {
-                return Err("non-canonical blind coefficient >= Q".into());
-            }
-        }
-        Ok(core::array::from_fn(|k| {
-            Poly(core::array::from_fn(|n| self.blind_coeffs[k * 256 + n] as i32))
-        }))
     }
 
     /// Reconstructs this replica's [`PairwisePrfBook`] from its local `pairwise_seeds`.

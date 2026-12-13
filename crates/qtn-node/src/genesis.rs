@@ -8,7 +8,7 @@ use qtn_core::{
     committee::{validate_ml_kem_768_ek, ThresholdKeySlot as Slot},
     dkg::PqKeyTranscript,
     p2p_node::verify_threshold_vote,
-    ring::{compute_tr, expand_a, pk_decode, NttPoly, Poly, K, PK_BYTES},
+    ring::{compute_tr, expand_a, pk_decode, Poly, K, PK_BYTES},
     stable_codec::{from_compact_slice, to_canonical_compact_vec},
     state_delta::GenesisStaticAnchor,
     storage::STORAGE_SCHEMA_VERSION,
@@ -275,8 +275,8 @@ impl PublicGenesis {
             tr: compute_tr(&pk),
             t_full: [Poly::ZERO; K],
             t0: [Poly::ZERO; K],
-            pedersen_b_hat: [[NttPoly::ZERO; K]; K],
-            s1_commitments: BTreeMap::new(),
+            key_slot_tag: qtn_core::committee::ThresholdKeySlot::Ica.tag_byte(),
+            s1_poseidon_commitments: BTreeMap::new(),
         };
         let trust = Trust {
             validator_count: validators.len(),

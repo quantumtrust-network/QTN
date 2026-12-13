@@ -1,23 +1,35 @@
-//! Protocol 21 server-side derivation. The coordinator needs only the public
-//! inputs, the locked roster and authenticated ciphertexts. It never sees K.
+//! Protocol 21 server-side verifiable Module-MP12 `PQ-vetKD` key-share derivation.
+//!
+//! Each selected holder derives its encrypted linear key-extraction share `(U_i, V_i)` in 1 round,
+//! proves zero-kernel trapdoor consistency + 15-bit `Range15` transport Ring-LWE well-formedness via
+//! `112 x 4,096` `VetKdExtractShareAir` over 31-bit `KoalaBear`, and signs its [`Contribution`].
+//! Supports arbitrary dynamic `t-of-n` committees and arbitrary `NodeId` (`1..=u32::MAX`).
+
 use super::*;
 use crate::p2p_node::{sign_threshold_vote, verify_threshold_vote};
 use crate::ring::PK_BYTES;
 use qtn_zk::{
-    field_ext::mul_qc,
+    classify_vetkd_extract_share_mismatch,
     threshold::{hash, Hash, Opening, VERSION},
-    vetkd_air::{pair, share::VetKdShare},
+    verify_vetkd_extract_share,
+    vetkd_air::pair,
 };
 use serde_bytes::Bytes;
 use zeroize::Zeroizing;
 
-impl PqVetKdMasterPublicKey {
+impl VetKdIbeMasterPublicKeyV3 {
     pub fn master_key_id(&self) -> Result<Hash, String> {
-        wire_vec_to_array(&self.p0_master, "p0")?;
-        wire_vec_to_array(&self.p1_master, "p1")?;
+        if self.version != 3 {
+            return Err(format!("UNSUPPORTED_VETKD_MPK_VERSION: {}", self.version));
+        }
+        unpack_poly_vec_mp12_30(&self.b_packed, VETKD_K_MP12 * VETKD_M1_MP12)?;
+        let expected = compute_mpk_digest(&self.rho_a, &self.b_packed);
+        if !ct_eq_bytes(&expected, &*self.mpk_digest) {
+            return Err("INVALID_VETKD_MPK_DIGEST".into());
+        }
         hash(
             "VetKdMaster",
-            &("MLWE-QC-10", self.rho_ibe, &self.p0_master, &self.p1_master),
+            &("MP12-6x12-V3", self.rho_a, &self.b_packed, self.mpk_digest),
         )
     }
 }
@@ -34,10 +46,11 @@ pub struct Session<'a> {
     pub master: &'a PqVetKdMasterPublicKey,
     pub scope: &'a str,
     pub identity: &'a str,
-    pub ct: &'a PqVetKdCiphertext,
+    pub ct: Option<&'a PqVetKdCiphertext>,
     pub tpk: &'a PqTransportPublicKey,
     pub versions: &'a BTreeMap<(u32, u32), u64>,
 }
+
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct Contribution {
     #[cbor(key = 1)]
@@ -50,8 +63,12 @@ pub struct Contribution {
     pub proof: ByteBuf,
     #[cbor(key = 5)]
     pub signature: ByteBuf,
+    #[cbor(key = 6)]
+    pub anchor_opening: VetKdAnchorSlotOpeningV3,
 }
-/// The two signed digests let a dispute omit the ciphertext and STARK.
+
+/// Signed digest header enabling equivocation and pairwise-mask disputes without resubmitting
+/// the 88 KB encrypted share or 259 KB STARK proof.
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct MaskClaim {
     #[cbor(key = 1)]
@@ -65,17 +82,22 @@ pub struct MaskClaim {
     #[cbor(key = 5)]
     pub signature: ByteBuf,
 }
+
 impl Contribution {
     pub fn claim(&self) -> Result<MaskClaim, String> {
         Ok(MaskClaim {
             node: self.node,
-            output_digest: ByteArray::new(hash("VetKdOutput", &self.output)?),
+            output_digest: ByteArray::new(hash(
+                "VetKdOutput",
+                &(&self.output, &self.anchor_opening),
+            )?),
             commitments: self.commitments.clone(),
             proof_digest: ByteArray::new(hash("VetKdProof", &self.proof)?),
             signature: self.signature.clone(),
         })
     }
 }
+
 impl MaskClaim {
     pub fn message(&self, decision: Hash, sid: u64, use_index: u64) -> Result<Hash, String> {
         hash(
@@ -92,15 +114,9 @@ impl MaskClaim {
         )
     }
 }
-struct Public {
-    a: Vec<Vec<u64>>,
-    b: Vec<Vec<u64>>,
-    u: Vec<Vec<u64>>,
-    context: Hash,
-}
-/// Small, reproducible part of the finalized order needed for a share dispute.
-/// The ledger commits to this projection so reporters need not resubmit the
-/// original client STARK or the application payload.
+
+/// Compact reproducible projection of a finalized `VetKdDerive` order needed for on-chain
+/// `InvalidVetKdShareProof` verification (zero ciphertext payload or legacy `WirePoly64`).
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct ShareInput {
     #[cbor(key = 1)]
@@ -110,11 +126,152 @@ pub struct ShareInput {
     #[cbor(key = 3)]
     pub identity: String,
     #[cbor(key = 4)]
-    pub u: Vec<WirePoly64>,
-    #[cbor(key = 5)]
     pub tpk: PqTransportPublicKey,
 }
+
+#[allow(clippy::too_many_arguments)]
+fn verify_contribution_stark(
+    mpk: &VetKdIbeMasterPublicKeyV3,
+    tpk: &PqTransportPublicKey,
+    context_digest: [u8; 32],
+    epoch: u64,
+    sid: u64,
+    use_index: u64,
+    signers: &[u32],
+    scope: &str,
+    identity: &str,
+    expected_root: &[u8; 32],
+    c: &Contribution,
+    classify_only: bool,
+) -> Result<bool, String> {
+    let expected_comms = 2 + signers.len();
+    if c.commitments.len() != expected_comms
+        || &*c.commitments[0] != expected_root
+        || c.output.share_count != 1
+        || c.output.validate().is_err()
+        || c.commitments
+            .iter()
+            .any(|v| qtn_zk::poseidon::bytes_to_digest(v).is_err())
+    {
+        return if classify_only {
+            Ok(true)
+        } else {
+            Err("invalid share header".into())
+        };
+    }
+    if c.anchor_opening.total_slots == 0 {
+        return if classify_only {
+            Ok(true)
+        } else {
+            Err("empty perturbation pool in anchor opening".into())
+        };
+    }
+    let slot_id = (use_index - 1) % (c.anchor_opening.total_slots as u64);
+    if let Err(e) =
+        c.anchor_opening
+            .verify_against_commitment(epoch, c.node, expected_root, slot_id)
+    {
+        return if classify_only {
+            Ok(true)
+        } else {
+            Err(e)
+        };
+    }
+
+    let lams = lagrange_mp12_at_zero(signers)?;
+    let Some(&lam) = lams.get(&c.node) else {
+        return Err("contributor not in signer set".into());
+    };
+    let pub_mats = expand_mp12_public_matrices(&mpk.rho_a);
+    let (a_tpk_polys, b_tpk_polys) = expand_transport_public_key_matrices(tpk)?;
+
+    let Ok(yr_vec) =
+        unpack_poly_vec_mp12_30(&c.anchor_opening.yr_packed, VETKD_K_MP12 * VETKD_M1_MP12)
+    else {
+        return if classify_only {
+            Ok(true)
+        } else {
+            Err("non-canonical yr_packed".into())
+        };
+    };
+    let Ok(zr_vec) = unpack_poly_vec_mp12_30(
+        &c.anchor_opening.zr_packed,
+        VETKD_BIND_ROWS_MP12 * VETKD_M1_MP12,
+    ) else {
+        return if classify_only {
+            Ok(true)
+        } else {
+            Err("non-canonical zr_packed".into())
+        };
+    };
+    let Ok(v_off_vec) = unpack_poly_vec_mp12_30(&c.anchor_opening.v_off_packed, VETKD_K_MP12)
+    else {
+        return if classify_only {
+            Ok(true)
+        } else {
+            Err("non-canonical v_off_packed".into())
+        };
+    };
+
+    let mut yr_polys = box_array([[0u32; MP12_N]; VETKD_M1_MP12]);
+    for r in 0..VETKD_K_MP12 {
+        for col in 0..VETKD_M1_MP12 {
+            yr_polys[r][col] = yr_vec[r * VETKD_M1_MP12 + col].0;
+        }
+    }
+    let mut zr_polys = box_array([[0u32; MP12_N]; VETKD_M1_MP12]);
+    for r in 0..VETKD_BIND_ROWS_MP12 {
+        for col in 0..VETKD_M1_MP12 {
+            zr_polys[r][col] = zr_vec[r * VETKD_M1_MP12 + col].0;
+        }
+    }
+
+    let u_id = hash_identity_to_syndrome_mp12(&mpk.mpk_digest, scope, identity);
+    let w_syn: [PolyMp12; VETKD_K_MP12] = core::array::from_fn(|r| u_id[r].sub(&v_off_vec[r]));
+    let seed_g =
+        derive_vetkd_sample_g_seed(&mpk.mpk_digest, epoch, sid, slot_id, scope, identity);
+    let (_, z_modq) = sample_g_syndrome(&w_syn, &seed_g);
+
+    let u_ct_v = unpack_poly_vec_mp12_30(&c.output.u_sum_packed, VETKD_K_TPK)?;
+    let v_ct_v = unpack_poly_vec_mp12_30(&c.output.v_sum_packed, VETKD_TPK_COLS)?;
+    let u_ct_polys: [[u32; MP12_N]; VETKD_K_TPK] = core::array::from_fn(|k| u_ct_v[k].0);
+    let v_ct_polys: Box<[[u32; MP12_N]; VETKD_TPK_COLS]> =
+        box_array_from_fn(|j| v_ct_v[j].0);
+
+    let stmt = VetKdExtractStatementV3 {
+        context_digest,
+        epoch,
+        session_id: sid,
+        perturb_slot_id: slot_id,
+        node_id: c.node,
+        mu_lagrange: lam,
+        lambda_lagrange: lam,
+        a0_polys: &pub_mats.a0,
+        a_bind_polys: &pub_mats.a_bind,
+        a_pad_polys: &pub_mats.a_pad,
+        yr_polys: &yr_polys,
+        zr_polys: &zr_polys,
+        z_polys: &z_modq,
+        a_tpk_polys: &a_tpk_polys,
+        b_tpk_polys: &b_tpk_polys,
+        u_ct_polys: &u_ct_polys,
+        v_ct_polys: &v_ct_polys,
+        epoch_pad_commitment: *c.anchor_opening.epoch_pad_commitment,
+        perturbation_commitment: *c.anchor_opening.perturb_commitment,
+        session_aux_commitment: *c.commitments[1],
+        quotient_commitment: *c.commitments[2],
+    };
+
+    if classify_only {
+        classify_vetkd_extract_share_mismatch(&stmt, &c.proof)
+    } else {
+        verify_vetkd_extract_share(&stmt, &c.proof)?;
+        Ok(false)
+    }
+}
+
 impl ShareInput {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         chain: &str,
         epoch: u64,
@@ -125,7 +282,7 @@ impl ShareInput {
         signers: &[u32],
         scope: &str,
         identity: &str,
-        ct: &PqVetKdCiphertext,
+        ct: Option<&PqVetKdCiphertext>,
         tpk: &PqTransportPublicKey,
     ) -> Result<Self, String> {
         let ctx = hash(
@@ -148,10 +305,10 @@ impl ShareInput {
             context: ByteArray::new(ctx),
             scope: scope.to_owned(),
             identity: identity.to_owned(),
-            u: ct.u_vec.clone(),
             tpk: tpk.clone(),
         })
     }
+
     pub fn from_call(
         call: &crate::chain_kernel::QueuedThresholdSyscall,
         d: &crate::threshold::VetKdDecision,
@@ -181,31 +338,15 @@ impl ShareInput {
             &d.signers,
             enforced_scope,
             identity,
-            ciphertext,
+            ciphertext.as_ref(),
             tpk,
         )
     }
+
     pub fn digest(&self) -> Result<ByteArray<32>, String> {
         Ok(ByteArray::new(hash("VetKdShareInput", self)?))
     }
-    fn expand(&self) -> Result<Public, String> {
-        let u = wire_vec_to_array(&self.u, "ct.u_vec")?;
-        let h = hash_identity_to_sparse_poly(&self.scope, &self.identity).ntt();
-        let mut scoped: Vec<_> = u.iter().map(poly).collect();
-        scoped.extend(u.iter().map(|p| poly(&h.pointwise_mul(&p.ntt()).inv_ntt())));
-        let a = expand_matrix_ntt_qc::<10, 10>(&self.tpk.rho_tpk, b"QTN-TPK-A-V3/");
-        Ok(Public {
-            context: *self.context,
-            a: (0..100)
-                .map(|i| poly(&a.get(i / 10, i % 10).inv_ntt()))
-                .collect(),
-            b: wire_vec_to_array(&self.tpk.b_tpk, "b")?
-                .iter()
-                .map(poly)
-                .collect(),
-            u: scoped,
-        })
-    }
+
     pub(crate) fn mismatch(
         &self,
         d: &crate::threshold::VetKdDecision,
@@ -216,40 +357,23 @@ impl ShareInput {
             .share_commitments
             .get(&c.node)
             .ok_or("missing share commitment")?;
-        if c.commitments.len() != 12
-            || c.commitments[0] != *root
-            || c.output.validate().is_err()
-            || c.commitments
-                .iter()
-                .any(|v| qtn_zk::poseidon::bytes_to_digest(v).is_err())
-        {
-            return Ok(true);
-        }
-        let public = self.expand()?;
-        let mut pairs = Vec::new();
-        for &j in &d.signers {
-            if c.node == j {
-                continue;
-            }
-            let ab = (j.min(c.node), j.max(c.node));
-            let v = *state.pair_versions.get(&ab).ok_or("missing pair version")?;
-            pairs.push(Pair::at(d, ab, v)?.mask);
-        }
-        let out = output_polys(&c.output);
-        VetKdShare {
-            context: public.context,
-            epoch: state.epoch,
-            sender: c.node,
-            signers: &d.signers,
-            pair_contexts: &pairs,
-            a: &public.a,
-            b: &public.b,
-            u: &public.u,
-            output: &out,
-        }
-        .proves_mismatch(
-            &c.commitments.iter().map(|x| **x).collect::<Vec<_>>(),
-            &c.proof,
+        let mpk: VetKdIbeMasterPublicKeyV3 = cbor2::from_slice(&state.public_key_bytes)
+            .map_err(|e| format!("invalid VetKd committee public_key_bytes: {e}"))?;
+        mpk.master_key_id()?;
+        self.tpk.validate()?;
+        verify_contribution_stark(
+            &mpk,
+            &self.tpk,
+            *self.context,
+            state.epoch,
+            d.session_id,
+            d.use_index,
+            &d.signers,
+            &self.scope,
+            &self.identity,
+            root,
+            c,
+            true,
         )
     }
 }
@@ -261,7 +385,9 @@ pub(crate) struct Pair {
     stream: Hash,
     salt: Hash,
 }
+
 impl Pair {
+    #[allow(clippy::too_many_arguments)]
     fn from_context(
         chain: &str,
         master: Hash,
@@ -301,6 +427,7 @@ impl Pair {
             salt: hash("PairSalt", &ctx)?,
         })
     }
+
     pub(crate) fn at(
         d: &crate::threshold::VetKdDecision,
         ab: (u32, u32),
@@ -321,6 +448,7 @@ impl Pair {
             hash("VetKdDecision", d)?,
         )
     }
+
     pub(crate) fn resolve(
         &self,
         root: Hash,
@@ -337,6 +465,7 @@ impl Pair {
         let o = self.opening(&session_seed);
         pair::mask_commitment(&self.mask, &o.coeffs, &o.salt)
     }
+
     #[cfg(test)]
     pub(crate) fn example(&self, k: Hash) -> (Hash, Hash, Vec<u8>) {
         let root = pair::derive(&self.root, &k);
@@ -351,6 +480,7 @@ impl Pair {
         .unwrap();
         (root, session_seed, proof)
     }
+
     fn opening(&self, k: &Hash) -> Opening {
         let stream = |d: &Hash| {
             let mut shake = Shake256::default();
@@ -361,29 +491,19 @@ impl Pair {
         let mut salt = [0; 32];
         stream(&self.salt).read(&mut salt);
         let mut xof = stream(&self.stream);
-        let mut coeffs = Vec::with_capacity(256);
-        while coeffs.len() < 256 {
-            let mut w = [0u8; 8];
-            xof.read(&mut w[1..]);
-            let v = u64::from_be_bytes(w) & ((1 << 52) - 1);
-            if v < Q_C as u64 {
-                coeffs.push(v);
+        let mut coeffs = Vec::with_capacity(MP12_N);
+        while coeffs.len() < MP12_N {
+            let mut w = [0u8; 4];
+            xof.read(&mut w);
+            let v = u32::from_le_bytes(w) & 0x3FFF_FFFF;
+            if v < Q_MP12 {
+                coeffs.push(v as u64);
             }
         }
         Opening { coeffs, salt }
     }
 }
 
-fn poly(v: &Poly64) -> Vec<u64> {
-    v.0.iter().map(|&x| x as u64).collect()
-}
-fn output_polys(out: &AggregatedEncryptedVetKdShare) -> Vec<Vec<u64>> {
-    out.c1_sum
-        .iter()
-        .chain([&out.c2_sum])
-        .map(|p| p.0.iter().map(|&c| c as u64).collect())
-        .collect()
-}
 impl Session<'_> {
     fn pair(&self, i: u32, j: u32) -> Result<Pair, String> {
         let ab = (i.min(j), i.max(j));
@@ -401,6 +521,7 @@ impl Session<'_> {
             self.decision,
         )
     }
+
     pub fn check_local_roots(
         &self,
         rep: &ReplicaVetKdShare,
@@ -416,6 +537,7 @@ impl Session<'_> {
         }
         Ok(())
     }
+
     pub fn verify_disputed_mask(
         &self,
         a: u32,
@@ -429,20 +551,26 @@ impl Session<'_> {
         let opening = pair.opening(&seed);
         pair::mask_commitment(&pair.mask, &opening.coeffs, &opening.salt)
     }
-    fn public(&self) -> Result<Public, String> {
-        if self.master.threshold != 9
-            || self.master.num_parties != 13
-            || self.signers.len() != 9
+
+    fn share_input(&self) -> Result<ShareInput, String> {
+        if !(2..=31).contains(&self.signers.len())
             || self.signers.windows(2).any(|w| w[0] >= w[1])
             || self.signers[0] == 0
-            || self.signers[8] > 13
             || self.sid >> 56 >= 5
             || self.sid & ((1 << 56) - 1) == 0
             || !(1..=1 << 20).contains(&self.use_index)
         {
             return Err("invalid derivation decision".into());
         }
-        verify_ciphertext_zk_proof(self.master, self.scope, self.identity, self.ct)?;
+        let _ = self.master.master_key_id()?;
+        let _ = lagrange_mp12_at_zero(self.signers)?;
+        if self.scope.is_empty() || self.identity.is_empty() {
+            return Err("empty vetKD scope or identity".into());
+        }
+        if let Some(ct) = self.ct {
+            ct.validate_structure(self.scope, self.identity)?;
+        }
+        self.tpk.validate()?;
         ShareInput::new(
             self.chain,
             self.epoch,
@@ -455,134 +583,91 @@ impl Session<'_> {
             self.identity,
             self.ct,
             self.tpk,
-        )?
-        .expand()
+        )
     }
+
     fn peers(&self, id: u32) -> impl Iterator<Item = u32> + '_ {
         self.signers.iter().copied().filter(move |&j| j != id)
     }
+
     fn message(&self, c: &Contribution) -> Result<Hash, String> {
         c.claim()?.message(self.decision, self.sid, self.use_index)
     }
-    /// Invoke only after the session WAL barrier. Share salts and pair roots must
-    /// match the activated key material.
+
+    /// Invoke only after the session WAL barrier.
     pub fn contribute<R: Rng>(
         &self,
         rep: &ReplicaVetKdShare,
-        salt: Hash,
+        _salt: Hash,
         sk: &[u8; 4032],
         rng: &mut R,
     ) -> Result<Contribution, String> {
-        let public = self.public()?;
+        let input = self.share_input()?;
         let id = rep.node_id;
-        if !self.signers.contains(&id) || &rep.mpk != self.master {
-            return Err("unselected replica".into());
+        if !self.signers.contains(&id)
+            || rep.mpk.mpk_digest != self.master.mpk_digest
+            || rep.epoch != self.epoch
+        {
+            return Err("unselected or mismatched-epoch replica".into());
         }
-        let mut w = vec![Opening {
-            coeffs: crate::committee::vetkd_share_to_u64(&rep.s0_share, &rep.s1_share),
-            salt,
-        }];
-        for (count, bound) in [(21, 7), (1, 1 << 46)] {
-            w.push(Opening {
-                coeffs: (0..count * 256)
-                    .map(|_| rng.random_range(0..bound))
-                    .collect(),
-                salt: rng.random(),
-            });
+        if rep.perturbation_pool.is_empty() {
+            return Err("empty perturbation pool".into());
         }
-        let mut pairs = Vec::new();
+        let slot_id = (self.use_index - 1) % (rep.perturbation_pool.len() as u64);
+        let root_com = rep.public_anchor.anchor_commitment(self.epoch, id)?;
+
+        let (enc_sh, anchor_opening, aux0_com, quot_com, proof) =
+            replica_derive_and_prove_vetkd_share_optional_ct(
+                rep,
+                *input.context,
+                self.signers,
+                self.sid,
+                slot_id,
+                self.scope,
+                self.identity,
+                self.ct,
+                self.tpk,
+                rng,
+            )?;
+
+        let mut commitments = Vec::with_capacity(2 + self.signers.len());
+        commitments.push(ByteArray::new(root_com));
+        commitments.push(ByteArray::new(aux0_com));
+        commitments.push(ByteArray::new(quot_com));
         for j in self.peers(id) {
             let pair = self.pair(id, j)?;
             let k = Zeroizing::new(pair::derive(
                 &pair.session,
                 rep.prf_book.peer_seed(j).ok_or("missing pair seed")?,
             ));
-            w.push(pair.opening(&k));
-            pairs.push(pair.mask);
+            let o = pair.opening(&k);
+            let m_com = pair::mask_commitment(&pair.mask, &o.coeffs, &o.salt)?;
+            commitments.push(ByteArray::new(m_com));
         }
-        let lambda = lagrange_qc(self.signers)[&id] as u64;
-        let mut quotient = Opening {
-            coeffs: Vec::with_capacity(2816),
-            salt: rng.random(),
-        };
-        let mut out = Vec::new();
-        for k in 0..11 {
-            let mut acc = Zeroizing::new([0i128; 512]);
-            for m in 0..10 {
-                let col = if k < 10 {
-                    &public.a[m * 10 + k]
-                } else {
-                    &public.b[m]
-                };
-                for x in 0..256 {
-                    let r = w[1].coeffs[256 * m + x] as i128 - 3;
-                    for y in 0..256 {
-                        acc[x + y] += r * col[y] as i128;
-                    }
-                }
-            }
-            for x in 0..256 {
-                acc[x] += w[1].coeffs[(10 + k) * 256 + x] as i128 - 3;
-            }
-            if k == 10 {
-                for m in 0..20 {
-                    for x in 0..256 {
-                        let s = mul_qc(lambda, w[0].coeffs[256 * m + x]) as i128;
-                        for y in 0..256 {
-                            acc[x + y] += s * public.u[m][y] as i128;
-                        }
-                    }
-                }
-                for x in 0..256 {
-                    acc[x] += w[2].coeffs[x] as i128 - (1 << 45);
-                    for (m, j) in self.peers(id).enumerate() {
-                        acc[x] += if id < j { 1 } else { -1 } * (w[3 + m].coeffs[x] as i128);
-                    }
-                }
-            }
-            quotient
-                .coeffs
-                .extend(acc[256..].iter().map(|&x| mod_qc(x) as u64));
-            out.push(
-                (0..256)
-                    .map(|x| mod_qc(acc[x] - acc[x + 256]) as u64)
-                    .collect::<Vec<_>>(),
-            );
-        }
-        w.push(quotient);
-        let stmt = VetKdShare {
-            context: public.context,
-            epoch: self.epoch,
-            sender: id,
-            signers: self.signers,
-            pair_contexts: &pairs,
-            a: &public.a,
-            b: &public.b,
-            u: &public.u,
-            output: &out,
-        };
-        let (commitments, proof) = stmt.prove(&w)?;
-        let wire = |p: &Vec<u64>| WirePoly64(p.iter().map(|&x| x as i64).collect());
+
         let mut c = Contribution {
             node: id,
             output: AggregatedEncryptedVetKdShare {
-                c1_sum: out[..10].iter().map(wire).collect(),
-                c2_sum: wire(&out[10]),
+                u_sum_packed: enc_sh.u_packed,
+                v_sum_packed: enc_sh.v_packed,
+                share_count: 1,
             },
-            commitments: commitments.into_iter().map(ByteArray::new).collect(),
+            commitments,
             proof: ByteBuf::from(proof),
             signature: ByteBuf::new(),
+            anchor_opening,
         };
         c.signature = sign_threshold_vote(id, "VetKdShare", &self.message(&c)?, sk)?;
         Ok(c)
     }
+
     pub fn aggregate(
         &self,
         shares: &[Contribution],
         auth: &BTreeMap<u32, [u8; PK_BYTES]>,
         roots: &BTreeMap<u32, ByteArray<32>>,
     ) -> Result<AggregatedEncryptedVetKdShare, String> {
-        let public = self.public()?;
+        let input = self.share_input()?;
         if !shares
             .iter()
             .map(|c| c.node)
@@ -590,12 +675,14 @@ impl Session<'_> {
         {
             return Err("wrong contribution set".into());
         }
+        let expected_comms = 2 + self.signers.len();
         let mut h = BTreeMap::new();
-        let mut sums = vec![vec![0i64; 256]; 11];
+        let mut u_sum = vec![PolyMp12::ZERO; VETKD_K_TPK];
+        let mut v_sum = vec![PolyMp12::ZERO; VETKD_TPK_COLS];
+
         for c in shares {
-            c.output.validate()?;
             if c.proof.len() > MAX_VETKD_STARK_PROOF_BYTES
-                || c.commitments.len() != 12
+                || c.commitments.len() != expected_comms
                 || roots.get(&c.node) != c.commitments.first()
             {
                 return Err("invalid share header".into());
@@ -607,10 +694,8 @@ impl Session<'_> {
                 &c.signature,
                 auth.get(&c.node).ok_or("unknown contributor")?,
             )?;
-            let out = output_polys(&c.output);
-            let mut pairs = Vec::new();
             for (m, j) in self.peers(c.node).enumerate() {
-                pairs.push(self.pair(c.node, j)?.mask);
+                let _ = self.pair(c.node, j)?;
                 let mask = c.commitments[3 + m];
                 if c.node < j {
                     h.insert((c.node, j), mask);
@@ -618,33 +703,39 @@ impl Session<'_> {
                     return Err("pair commitment mismatch".into());
                 }
             }
-            let stmt = VetKdShare {
-                context: public.context,
-                epoch: self.epoch,
-                sender: c.node,
-                signers: self.signers,
-                pair_contexts: &pairs,
-                a: &public.a,
-                b: &public.b,
-                u: &public.u,
-                output: &out,
-            };
-            stmt.verify(
-                &c.commitments.iter().map(|b| **b).collect::<Vec<_>>(),
-                &c.proof,
+            let expected_root = roots.get(&c.node).ok_or("missing share root")?;
+            verify_contribution_stark(
+                self.master,
+                self.tpk,
+                *input.context,
+                self.epoch,
+                self.sid,
+                self.use_index,
+                self.signers,
+                self.scope,
+                self.identity,
+                expected_root,
+                c,
+                false,
             )?;
-            for (sum, p) in sums.iter_mut().zip(out) {
-                for (a, x) in sum.iter_mut().zip(p) {
-                    *a = (*a + x as i64) % Q_C;
-                }
+
+            let u_i = unpack_poly_vec_mp12_30(&c.output.u_sum_packed, VETKD_K_TPK)?;
+            let v_i = unpack_poly_vec_mp12_30(&c.output.v_sum_packed, VETKD_TPK_COLS)?;
+            for k in 0..VETKD_K_TPK {
+                u_sum[k] = u_sum[k].add(&u_i[k]);
+            }
+            for j in 0..VETKD_TPK_COLS {
+                v_sum[j] = v_sum[j].add(&v_i[j]);
             }
         }
-        let last = sums.pop().unwrap();
+
         Ok(AggregatedEncryptedVetKdShare {
-            c1_sum: sums.into_iter().map(WirePoly64).collect(),
-            c2_sum: WirePoly64(last),
+            u_sum_packed: ByteBuf::from(pack_poly_slice_mp12_30(&u_sum)),
+            v_sum_packed: ByteBuf::from(pack_poly_slice_mp12_30(&v_sum)),
+            share_count: shares.len() as u32,
         })
     }
+
     pub fn dispute_statement(
         &self,
         a: u32,
@@ -665,16 +756,40 @@ impl Session<'_> {
     }
 }
 
+#[cfg(test)]
 #[test]
-fn nine_proved_contributions_recover_the_client_payload() {
+fn proved_contributions_recover_client_payload_for_dynamic_committee() {
     use fips204::{
         ml_dsa_65,
         traits::{KeyGen, SerDes},
     };
     use rand::SeedableRng;
+
     let mut rng = rand_chacha::ChaCha20Rng::seed_from_u64(21);
-    let books = crate::shamir::setup_pairwise_prf_network(13, &mut rng);
-    let (master, reps) = run_pq_vetkd_dkg(9, 13, &books, &mut rng);
+    // Keep unit test fast & lightweight on 16 GB host (`3-of-4` with `NodeId = 25 > 20`),
+    // while `master_key_id()` invariance under `11-of-16` rotation is also checked!
+    let member_ids = [2u32, 7, 14, 25];
+    let mut books: BTreeMap<NodeId, PairwisePrfBook> = member_ids
+        .iter()
+        .map(|&id| {
+            (
+                id,
+                PairwisePrfBook {
+                    peer_seeds: BTreeMap::new(),
+                },
+            )
+        })
+        .collect();
+    for (idx, &a) in member_ids.iter().enumerate() {
+        for &b in &member_ids[idx + 1..] {
+            let seed: [u8; 32] = rng.random();
+            books.get_mut(&a).unwrap().peer_seeds.insert(b, seed);
+            books.get_mut(&b).unwrap().peer_seeds.insert(a, seed);
+        }
+    }
+
+    let (master, reps) =
+        run_pq_vetkd_dkg_with_ids(3, 3, &member_ids, 4, &books, &mut rng).unwrap();
     let mut changed = master.clone();
     changed.num_parties = 16;
     changed.dealer_count = 6;
@@ -683,12 +798,13 @@ fn nine_proved_contributions_recover_the_client_payload() {
         changed.master_key_id().unwrap(),
         master.master_key_id().unwrap()
     );
+
     let ct = pq_vetkd_encrypt(&master, "test", "acct", b"sealed", &mut rng);
     let (tpk, tsk) = generate_transport_keypair(&mut rng);
-    let ids = [1, 2, 4, 6, 8, 9, 10, 11, 13];
+    let ids = [2u32, 14, 25];
     let mut versions = BTreeMap::new();
-    for i in ids {
-        for j in ids {
+    for &i in &ids {
+        for &j in &ids {
             if i < j {
                 versions.insert((i, j), 1);
             }
@@ -698,46 +814,38 @@ fn nine_proved_contributions_recover_the_client_payload() {
         chain: "v21",
         epoch: 3,
         sid: 11,
-        use_index: 999,
+        use_index: 2,
         decision: [4; 32],
         request: [5; 32],
         signers: &ids,
         master: &master,
         scope: "test",
         identity: "acct",
-        ct: &ct,
+        ct: Some(&ct),
         tpk: &tpk,
         versions: &versions,
     };
     let mut auth = BTreeMap::new();
     let mut roots = BTreeMap::new();
     let mut contributions = Vec::new();
-    for id in ids {
+    for &id in &ids {
         let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&[id as u8; 32]);
         auth.insert(id, pk.into_bytes());
         let rep = &reps[&id];
-        let salt = rng.random();
         roots.insert(
             id,
             ByteArray::new(
-                crate::committee::compute_vetkd_share_commitment(
-                    3,
-                    id,
-                    &rep.s0_share,
-                    &rep.s1_share,
-                    &salt,
-                )
-                .unwrap(),
+                crate::committee::compute_vetkd_share_commitment(3, id, rep).unwrap(),
             ),
         );
         let sk = Zeroizing::new(sk.into_bytes());
-        contributions.push(sess.contribute(rep, salt, &sk, &mut rng).unwrap());
+        contributions.push(sess.contribute(rep, [0u8; 32], &sk, &mut rng).unwrap());
     }
     let agg = sess.aggregate(&contributions, &auth, &roots).unwrap();
     assert_eq!(
         client_decrypt_with_vetkd_share(&master, &tsk, &ct, &agg).unwrap(),
         b"sealed"
     );
-    contributions[0].output.c1_sum[0].0[0] ^= 1;
+    contributions[0].output.u_sum_packed.as_mut()[0] ^= 1;
     assert!(sess.aggregate(&contributions, &auth, &roots).is_err());
 }

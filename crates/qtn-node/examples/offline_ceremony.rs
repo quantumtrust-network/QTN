@@ -161,9 +161,9 @@ fn main() {
         assert_eq!(votes.len(), n as usize);
         assert!(commitments.keys().eq(net.peers.keys()));
         let key_id = if slot == Slot::VetKd {
-            assert_eq!(pairs.len(), 78);
+            assert_eq!(pairs.len(), (n as usize * (n as usize - 1)) / 2);
             let mpk: qtn_core::pq_vetkd::PqVetKdMasterPublicKey =
-                decode(&public_key, 128 * 1024).unwrap();
+                decode(&public_key, 256 * 1024).unwrap();
             mpk.master_key_id().unwrap()
         } else {
             assert!(pairs.is_empty());

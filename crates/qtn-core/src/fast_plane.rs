@@ -17,8 +17,11 @@
 //! > in-process for single-machine prototyping. Mainnet deployment integrates an external BFT
 //! > networking & consensus engine (e.g., Malachite / CometBFT) with per-validator isolated keystores.
 
+use crate::mtc_plants::{cert_smt_key, CertLifecycleStatus, CtCertRecord, Hash256};
 use crate::shamir::signer_set_digest;
-use crate::smt_ct::{CompressedSmtProof, CtCertRecord, Hash256};
+use crate::state_delta::{
+    cert_state_key, decode_state_db_entry, verify_v8_leaf_path, DecodedStateEntry, V8LeafMerklePath,
+};
 use rand::{Rng, RngExt, SeedableRng};
 use rand_chacha::ChaCha20Rng;
 use rayon::prelude::*;
@@ -950,15 +953,15 @@ impl FastConsensusPlane {
     }
 }
 
-/// Zero-MPC Post-Quantum Identity Credential (`PQ-ICCSA`) anchored to a `43-of-64` BFT block signature.
+/// Zero-MPC Post-Quantum Identity Credential (`PQ-ICCSA`) anchored to a `43-of-64` BFT V8 block signature.
 #[derive(Clone, Debug, Cbor)]
 pub struct PqIccsaCredential {
     #[cbor(key = 1)]
     pub identity_uri: String,
     #[cbor(key = 2)]
-    pub record_serial_hex: String,
+    pub record_serial: ByteBuf,
     #[cbor(key = 3)]
-    pub spki_sha256_hex: String,
+    pub spki_sha256: ByteArray<32>,
     #[cbor(key = 4)]
     pub logged_at_height: u64,
     #[cbor(key = 5)]
@@ -968,7 +971,7 @@ pub struct PqIccsaCredential {
     #[cbor(key = 7)]
     pub is_active: bool,
     #[cbor(key = 8)]
-    pub smt_proof_hex: String,
+    pub v8_cert_proof: V8LeafMerklePath,
     #[cbor(key = 9)]
     pub block_consensus_sig: ConsensusBlockSignature,
 }
@@ -978,7 +981,7 @@ pub struct PqIccsaCredential {
 pub const ICCSA_DEFAULT_MAX_PROOF_AGE_BLOCKS: u64 = 1_800;
 
 impl PqIccsaCredential {
-    /// Verifies the consensus signature, expiry and SMT inclusion proof of this credential.
+    /// Verifies the consensus signature, expiry and V8 state Merkle inclusion proof of this credential.
     ///
     /// This does NOT bound the age of the proof: a credential that was revoked or superseded
     /// afterwards keeps verifying until `expires_at_height`. Relying parties should use
@@ -986,7 +989,7 @@ impl PqIccsaCredential {
     pub fn verify_offline(
         &self,
         consensus_pk: &ConsensusPublicKey,
-        empty_hashes: &[Hash256; 257],
+        issuer_ski: &[u8; 20],
     ) -> bool {
         if !self.is_active
             || !self
@@ -998,47 +1001,40 @@ impl PqIccsaCredential {
         if self.block_consensus_sig.block_height > self.expires_at_height {
             return false;
         }
-        let Ok(proof_bytes) = hex::decode(&self.smt_proof_hex) else {
-            return false;
-        };
-        let Ok(proof) = CompressedSmtProof::from_bytes(&proof_bytes) else {
-            return false;
-        };
-        if proof.state_root != *self.block_consensus_sig.state_root
-            || proof.block_height != self.block_consensus_sig.block_height
+        let smt_key = cert_smt_key(issuer_ski, &self.record_serial);
+        let expected_v8_key = cert_state_key(&smt_key);
+        if *self.v8_cert_proof.key != expected_v8_key
+            || !verify_v8_leaf_path(&self.v8_cert_proof, &self.block_consensus_sig.state_root)
         {
             return false;
         }
-        let Ok(serial_bytes) = hex::decode(&self.record_serial_hex) else {
+        let Ok(DecodedStateEntry::Certificate { state, .. }) =
+            decode_state_db_entry(&self.v8_cert_proof.key, &self.v8_cert_proof.value)
+        else {
             return false;
         };
-        let Ok(spki_vec) = hex::decode(&self.spki_sha256_hex) else {
+        if state.revocation_date.is_some() {
             return false;
-        };
-        let Ok(spki_sha256): Result<[u8; 32], _> = spki_vec.as_slice().try_into() else {
-            return false;
-        };
-
-        let rec = CtCertRecord {
-            serial_bytes: ByteBuf::from(serial_bytes),
+        }
+        let expected_rec = CtCertRecord {
+            serial_bytes: self.record_serial.clone(),
             subject_dn: self.identity_uri.clone(),
-            spki_sha256: ByteArray::new(spki_sha256),
+            spki_sha256: self.spki_sha256,
             logged_at_height: self.logged_at_height,
             updated_at_height: self.updated_at_height,
             expires_at_height: self.expires_at_height,
-            status: crate::smt_ct::CertLifecycleStatus::Active,
+            status: CertLifecycleStatus::Active,
         };
-        proof.verify(Some(&rec), empty_hashes)
+        state.record == expected_rec
     }
 
     /// [`Self::verify_offline`] plus freshness: the signed state must not be newer than
-    /// `known_chain_height` (a height the relying party trusts, e.g. from a recent signed MTC tree
-    /// head or `/chain/status`) and at most `max_age_blocks` older than it. Rejects stale proofs of
-    /// records that may since have been revoked or superseded.
+    /// `known_chain_height` (a height the relying party trusts, e.g. from a recent signed MTC
+    /// checkpoint or `/chain/status`) and at most `max_age_blocks` older than it.
     pub fn verify_offline_fresh(
         &self,
         consensus_pk: &ConsensusPublicKey,
-        empty_hashes: &[Hash256; 257],
+        issuer_ski: &[u8; 20],
         known_chain_height: u64,
         max_age_blocks: u64,
     ) -> bool {
@@ -1046,6 +1042,6 @@ impl PqIccsaCredential {
         signed_at <= known_chain_height
             && known_chain_height - signed_at <= max_age_blocks
             && known_chain_height <= self.expires_at_height
-            && self.verify_offline(consensus_pk, empty_hashes)
+            && self.verify_offline(consensus_pk, issuer_ski)
     }
 }

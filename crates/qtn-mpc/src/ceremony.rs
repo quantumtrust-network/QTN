@@ -7,11 +7,9 @@ use crate::binding::{Checks, Freeze};
 use qtn_core::{
     committee::ThresholdKeySlot as Slot,
     dkg::PqKeyTranscript,
-    fast_plane::{expand_matrix_ntt_qc, mat_vec_ntt_qc, Poly64},
-    pq_vetkd::{PqVetKdMasterPublicKey, WirePoly64},
+    pq_vetkd::PqVetKdMasterPublicKey,
     ring::{
-        compute_tr, expand_a, mat_vec_mul, pk_encode, power2round_vec, NttPoly, Poly, K, L,
-        W1_BYTES,
+        compute_tr, expand_a, mat_vec_mul, pk_encode, power2round_vec, Poly, K, L, W1_BYTES,
     },
     signing_batch::SlotLeaf,
     threshold::{Id, Manifest, Votes},
@@ -312,6 +310,7 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
         )?;
         let tr = Box::new(PqKeyTranscript {
             key_id: plan.chain.clone(),
+            key_slot_tag: plan.slot.tag_byte(),
             threshold: 2 * self.f + 1,
             num_parties: self.ids.len(),
             dealer_count: self.ids.len(),
@@ -323,56 +322,11 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
             t0,
             pk_bytes,
             tr: compute_tr(&pk_bytes),
-            pedersen_b_hat: [[NttPoly::ZERO; K]; K],
-            s1_commitments: BTreeMap::new(),
+            s1_poseidon_commitments: BTreeMap::new(),
         });
         Ok((
             KeyOutput::Signing(tr),
             Zeroizing::new(low[..L * 256].iter().map(|x| x.limb()).collect()),
-            digest,
-        ))
-    }
-    fn vetkd_key(
-        &mut self,
-        rho: Hash,
-    ) -> Result<(KeyOutput, Zeroizing<Vec<u64>>, Hash), String> {
-        const W: usize = 10 * 256;
-        let low = self.short::<Qc3>(4 * W)?;
-        let a = expand_matrix_ntt_qc::<10, 10>(&rho, b"QTN-IBE-MASTER-A-V3/");
-        let mut public = Vec::new();
-        for half in 0..2 {
-            let secret = Zeroizing::new(std::array::from_fn::<_, 10, _>(|i| {
-                Poly64(
-                    (0..256)
-                        .map(|j| low[half * W + 256 * i + j].limb() as i64)
-                        .collect(),
-                )
-            }));
-            let y = Zeroizing::new(mat_vec_ntt_qc(&a, &secret));
-            let masked = Zeroizing::new(
-                (0..W)
-                    .map(|i| Qc3::base(y[i / 256].0[i % 256] as u64).add(low[(2 + half) * W + i]))
-                    .collect::<Vec<_>>(),
-            );
-            let raw = self.open_public(&masked)?;
-            public.push(
-                raw.chunks_exact(256)
-                    .map(|v| WirePoly64(v.iter().map(|&x| x as i64).collect()))
-                    .collect(),
-            );
-        }
-        let key = PqVetKdMasterPublicKey {
-            rho_ibe: Id::new(rho),
-            p1_master: public.pop().unwrap(),
-            p0_master: public.pop().unwrap(),
-            threshold: 9,
-            num_parties: 13,
-            dealer_count: self.ids.len(),
-        };
-        let digest = key.master_key_id()?;
-        Ok((
-            KeyOutput::VetKd(key),
-            Zeroizing::new(low[..2 * W].iter().map(|x| x.limb()).collect()),
             digest,
         ))
     }
@@ -856,107 +810,140 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
             return Err("not a DKG plan".into());
         }
         self.start_plan(plan)?;
-        let rho = self.coin(21)?.random();
-        let (public, mut bound) = if plan.slot == Slot::VetKd {
-            let alpha = self.random_shares::<Qc3>(1)?[0];
-            let (public, low, digest) = self.vetkd_key(rho)?;
-            (
-                public,
-                self.bind(plan, io, alpha, low, Id::new(digest), journal)
-                    .await?,
-            )
-        } else {
-            let alpha = self.random_shares::<Fq6>(1)?[0];
-            let (public, low, digest) = self.signing_key(plan, rho)?;
-            (
-                public,
-                self.bind(plan, io, alpha, low, Id::new(digest), journal)
-                    .await?,
-            )
-        };
         let mut book = qtn_core::shamir::PairwisePrfBook {
             peer_seeds: BTreeMap::new(),
         };
         let mut pair_roots = BTreeMap::new();
-        let key_id = match &public {
-            KeyOutput::Signing(tr) => Id::new(hash("IssuerKey", &Bytes::new(&tr.pk_bytes))?),
-            KeyOutput::VetKd(mpk) => {
-                let key = Id::new(mpk.master_key_id()?);
-                let mine = Zeroizing::new(
-                    self.ids
-                        .iter()
-                        .map(|_| self.rng.random::<Hash>())
-                        .collect::<Vec<_>>(),
-                );
-                // Freeze both directions before either endpoint sees the other
-                // contribution. Never broadcast the shared pair material.
-                let session = Id::new(self.session);
-                let commit =
-                    |a: u32, b: u32, x: &[u8]| hash("PairCommit", &(session, a, b, Bytes::new(x)));
-                let commitments = self
+
+        if plan.slot == Slot::VetKd {
+            let threshold = 2 * self.f + 1;
+            let dkg_out = crate::vetkd_trapdoor_dkg::run_participant_mp12_trapdoor_dkg(
+                &mut self,
+                plan.epoch,
+                threshold,
+                qtn_core::pq_vetkd::DEFAULT_PERTURBATION_POOL_SLOTS,
+                book.clone(),
+            )?;
+            let key_id = Id::new(dkg_out.mpk.master_key_id()?);
+            let mine = Zeroizing::new(
+                self.ids
+                    .iter()
+                    .map(|_| self.rng.random::<Hash>())
+                    .collect::<Vec<_>>(),
+            );
+            let session = Id::new(self.session);
+            let commit =
+                |a: u32, b: u32, x: &[u8]| hash("PairCommit", &(session, a, b, Bytes::new(x)));
+            let pair_coms = self
+                .ids
+                .iter()
+                .zip(mine.iter())
+                .map(|(&j, x)| commit(self.id, j, x).map(|d| Zeroizing::new(d.to_vec())))
+                .collect::<Result<Vec<_>, _>>()?;
+            let fixed = self.exchange(21, 10, pair_coms)?;
+            if fixed.iter().any(|d| d.len() != 32) {
+                return Err("bad pair commitment".into());
+            }
+            let incoming = self.exchange(
+                21,
+                9,
+                mine.iter().map(|s| Zeroizing::new(s.to_vec())).collect(),
+            )?;
+            let mut roots = Vec::new();
+            for (((&j, own), remote), expected) in
+                self.ids.iter().zip(mine.iter()).zip(incoming).zip(fixed)
+            {
+                if remote.len() != 32 || commit(j, self.id, &remote)? != expected.as_slice() {
+                    return Err("invalid pair contribution".into());
+                }
+                if j == self.id {
+                    continue;
+                }
+                let (a, b, x, y) = if self.id < j {
+                    (self.id, j, own.as_slice(), remote.as_slice())
+                } else {
+                    (j, self.id, remote.as_slice(), own.as_slice())
+                };
+                let seed = Zeroizing::new(hash(
+                    "PairAgreement",
+                    &(Id::new(self.session), a, b, Bytes::new(x), Bytes::new(y)),
+                )?);
+                let domain = hash(
+                    "PairRoot",
+                    &(21u8, &plan.chain, 3u8, key_id, plan.epoch, a, b, 1u64),
+                )?;
+                roots.extend(qtn_zk::vetkd_air::pair::derive(&domain, &seed));
+                book.peer_seeds.insert(j, *seed);
+            }
+            for (i, bytes) in self.gather(&roots)? {
+                if bytes.len() != 32 * (self.ids.len() - 1) {
+                    return Err("invalid pair root row".into());
+                }
+                for (&j, digest) in self
                     .ids
                     .iter()
-                    .zip(mine.iter())
-                    .map(|(&j, x)| commit(self.id, j, x).map(|d| Zeroizing::new(d.to_vec())))
-                    .collect::<Result<Vec<_>, _>>()?;
-                let fixed = self.exchange(21, 10, commitments)?;
-                if fixed.iter().any(|d| d.len() != 32) {
-                    return Err("bad pair commitment".into());
-                }
-                let incoming = self.exchange(
-                    21,
-                    9,
-                    mine.iter().map(|s| Zeroizing::new(s.to_vec())).collect(),
-                )?;
-                let mut roots = Vec::new();
-                for (((&j, own), remote), expected) in
-                    self.ids.iter().zip(mine.iter()).zip(incoming).zip(fixed)
+                    .filter(|&&j| j != i)
+                    .zip(bytes.chunks_exact(32))
                 {
-                    if remote.len() != 32 || commit(j, self.id, &remote)? != expected.as_slice() {
-                        return Err("invalid pair contribution".into());
-                    }
-                    if j == self.id {
-                        continue;
-                    }
-                    let (a, b, x, y) = if self.id < j {
-                        (self.id, j, own.as_slice(), remote.as_slice())
-                    } else {
-                        (j, self.id, remote.as_slice(), own.as_slice())
-                    };
-                    let seed = Zeroizing::new(hash(
-                        "PairAgreement",
-                        &(Id::new(self.session), a, b, Bytes::new(x), Bytes::new(y)),
-                    )?);
-                    let domain = hash(
-                        "PairRoot",
-                        &(21u8, &plan.chain, 3u8, key, plan.epoch, a, b, 1u64),
-                    )?;
-                    roots.extend(qtn_zk::vetkd_air::pair::derive(&domain, &seed));
-                    book.peer_seeds.insert(j, *seed);
-                }
-                for (i, bytes) in self.gather(&roots)? {
-                    if bytes.len() != 32 * (self.ids.len() - 1) {
-                        return Err("invalid pair root row".into());
-                    }
-                    for (&j, digest) in self
-                        .ids
-                        .iter()
-                        .filter(|&&j| j != i)
-                        .zip(bytes.chunks_exact(32))
-                    {
-                        let index = (i.min(j), i.max(j));
-                        let root = Id::new(digest.try_into().unwrap());
-                        let _ = qtn_zk::poseidon::bytes_to_digest(&root)?;
-                        if pair_roots.insert(index, root).is_some_and(|v| v != root) {
-                            return Err("pair root disagreement".into());
-                        }
+                    let index = (i.min(j), i.max(j));
+                    let root = Id::new(digest.try_into().unwrap());
+                    let _ = qtn_zk::poseidon::bytes_to_digest(&root)?;
+                    if pair_roots.insert(index, root).is_some_and(|v| v != root) {
+                        return Err("pair root disagreement".into());
                     }
                 }
-                if pair_roots.len() != 78 {
-                    return Err("incomplete pair roots".into());
-                }
-                key
             }
+            let expected_pairs = (self.ids.len() * (self.ids.len() - 1)) / 2;
+            if pair_roots.len() != expected_pairs {
+                return Err("incomplete pair roots".into());
+            }
+
+            let commitments: BTreeMap<u32, Id> = dkg_out
+                .all_member_commitments
+                .into_iter()
+                .map(|(i, c)| (i, Id::new(c)))
+                .collect();
+            let commitment_root = Id::new(hash(
+                "VetKdTrapdoorBind",
+                &(
+                    plan,
+                    key_id,
+                    Bytes::new(&self.transcript()),
+                    &commitments,
+                    &pair_roots,
+                ),
+            )?);
+            journal(*commitment_root).await?;
+            let _ = self.approvals("BindComplete", &commitment_root)?;
+            let completed = hash(
+                "CommitteeOutput",
+                &(plan, key_id, commitment_root, &commitments, &pair_roots),
+            )?;
+            let votes = self.approvals("CommitteeOutput", &completed)?;
+            let share = Opening {
+                coeffs: qtn_core::committee::vetkd_share_to_u64(&dkg_out.replica_share),
+                salt: dkg_out.replica_share.salt_pad,
+            };
+            return Ok(LocalKey {
+                public: KeyOutput::VetKd(dkg_out.mpk),
+                commitment_root,
+                commitments,
+                share,
+                pair_roots,
+                book,
+                votes,
+            });
+        }
+
+        let rho = self.coin(21)?.random();
+        let alpha = self.random_shares::<Fq6>(1)?[0];
+        let (public, low, digest) = self.signing_key(plan, rho)?;
+        let mut bound = self
+            .bind(plan, io, alpha, low, Id::new(digest), journal)
+            .await?;
+        let key_id = match &public {
+            KeyOutput::Signing(tr) => Id::new(hash("IssuerKey", &Bytes::new(&tr.pk_bytes))?),
+            KeyOutput::VetKd(_) => unreachable!("VetKd handled above"),
         };
         let commitments: BTreeMap<_, _> = bound
             .commitments
@@ -1007,19 +994,29 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
         let alpha = self.random_shares::<Fq6>(1)?[0];
         let mut low = Zeroizing::new(Vec::with_capacity(SLOTS * L * 256));
         let mut outputs = Vec::with_capacity(SLOTS);
+        let num_dealers = self.f + 1;
+        let my_idx = self.participant_index()?;
+        let bound_per_dealer = ((qtn_core::ring::GAMMA1 - 1) / (num_dealers as i32)) as i64;
         for _ in 0..SLOTS {
-            let bits = self.random_bits::<Fq6>(20 * L * 256)?;
-            let nonce = Zeroizing::new(
-                bits.chunks_exact(20)
-                    .map(|row| {
-                        let x = row
-                            .iter()
-                            .enumerate()
-                            .fold(Fq6::ZERO, |v, (i, &b)| v.add(b.scale(1 << i)));
-                        x.sub(Fq6::base((qtn_core::ring::GAMMA1 - 1) as u64))
+            let local_contrib = Zeroizing::new(
+                (0..(L * 256))
+                    .map(|_| {
+                        if my_idx < num_dealers {
+                            let v = self.rng.random_range(-bound_per_dealer..=bound_per_dealer);
+                            Fq6::base(qtn_core::ring::mod_q(v) as u64)
+                        } else {
+                            Fq6::ZERO
+                        }
                     })
                     .collect::<Vec<_>>(),
             );
+            let rows = self.vss_checked(&local_contrib)?;
+            let mut nonce = Zeroizing::new(vec![Fq6::ZERO; L * 256]);
+            for row in rows.iter().take(num_dealers) {
+                for (dst, &v) in nonce.iter_mut().zip(row.iter()) {
+                    *dst = dst.add(v);
+                }
+            }
             low.extend(nonce.iter().map(|x| x.limb()));
             let auth = self.authenticate_row(alpha, &nonce)?;
             let w1 = signing::offline_high_bits(&mut self, tr, &auth, alpha)?;

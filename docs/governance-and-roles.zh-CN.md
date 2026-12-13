@@ -113,7 +113,7 @@ L1 验证者负责 `43-of-64` 格密码快速 BFT 终局（`2.0 秒`墙钟槽位
 ### 3.4 MTC-CT 归档节点与独立镜像共签方（`15%` 归档镜像池）
 
 - **权利清单**：享有五池中 **`15%`** 的归档与镜像共签激励；在向外部第三方 CA 提供去中心化后量子透明日志见证与独立共签（Cosigning-as-a-Service）时获取商业服务收益。
-- **义务清单**：对每个窗口期的 `SignedMtcTreeHead` 独立重放校验一致性（确认无树分叉 Split-View 后再签署独立第三方 `ML-DSA-65` 镜像共签，满足 Chrome CQRP 独立镜像规范）；长期高可用托管完整区块历史、默克尔包含证明数据与双层 CRL 分发端点。
+- **义务清单**：独立拉取 `C2SP mtc-tlog` 瓦片与条目包，校验 RFC 9162 / IETF PLANTS（`draft-ietf-plants-merkle-tree-certs-09`）追加一致性证明及 Track A/B X.509 策略合规性（确认无树分叉 Split-View 后再签署 `"subtree/v1\n\0"` `CosignedSubtree` 独立第三方 `ML-DSA-65` 镜像共签，满足 Chrome CQRP 独立镜像规范）；长期高可用托管完整区块历史、静态 `8,192 B` 瓦片与双层 CRL 分发端点。
 
 ### 3.5 无许可 Web2 商业代付商（`EAB Sponsors`）
 

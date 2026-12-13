@@ -17,6 +17,7 @@
 //!   Every other scheme without an authority component (`mailto:`, ...) is rejected.
 
 use crate::account_id::AccountId;
+use crate::mtc_plants::MapRead;
 use crate::p2p_node::is_safe_dns_name;
 use cbor2::Cbor;
 use serde_bytes::ByteArray;
@@ -156,8 +157,8 @@ fn dns_authority(host: &str) -> Result<IdentityAuthority, String> {
 
 /// Checks whether `claimant` may (re-)bind `uri`. `prove_dns(host)` must confirm that `claimant`
 /// currently controls `host`; it is only called for DNS-authority identities.
-pub fn authorize_identity_claim(
-    registry: &IdentityRegistry,
+pub fn authorize_identity_claim<R: MapRead<String, IdentityRegistration>>(
+    registry: &R,
     uri: &str,
     claimant: AccountId,
     prove_dns: impl FnOnce(&str) -> Result<(), String>,
@@ -177,7 +178,7 @@ pub fn authorize_identity_claim(
             }
         }
         IdentityAuthority::Opaque => {
-            if let Some(reg) = registry.get(uri) {
+            if let Some(reg) = registry.map_get(uri) {
                 if reg.owner != claimant {
                     return Err(format!(
                         "IDENTITY_OWNED_BY_ANOTHER_ACCOUNT: '{}' is registered to {}",

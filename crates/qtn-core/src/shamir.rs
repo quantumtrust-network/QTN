@@ -72,15 +72,15 @@ pub fn lagrange_coefficients(signer_set: &[NodeId]) -> BTreeMap<NodeId, i32> {
     out
 }
 
-/// Shares a secret polynomial `secret` into `num_parties` shares using degree `threshold - 1`
-/// Shamir secret sharing over Z_q independently on each of the 256 coefficients.
-pub fn share_poly<R: Rng>(
+/// Shares a secret polynomial `secret` onto arbitrary distinct `node_ids` (`NodeId > 0`, including
+/// dynamic `NodeId > 20`) using degree `threshold - 1` Shamir secret sharing over `Z_q`.
+pub fn share_poly_for_ids<R: Rng>(
     secret: &Poly,
     threshold: usize,
-    num_parties: usize,
+    node_ids: &[NodeId],
     rng: &mut R,
 ) -> BTreeMap<NodeId, Poly> {
-    assert!(threshold >= 1 && threshold <= num_parties);
+    assert!(threshold >= 1 && threshold <= node_ids.len());
     let mut coeffs: Vec<Poly> = Vec::with_capacity(threshold);
     coeffs.push(Poly(core::array::from_fn(|k| mod_q(secret.0[k] as i64))));
     for _ in 1..threshold {
@@ -89,7 +89,8 @@ pub fn share_poly<R: Rng>(
     }
 
     let mut shares = BTreeMap::new();
-    for party in 1..=(num_parties as u32) {
+    for &party in node_ids {
+        assert!(party > 0 && (party as i64) < (Q as i64));
         let x = party as i64;
         let mut eval = [0i32; 256];
         for k in 0..256 {
@@ -107,20 +108,42 @@ pub fn share_poly<R: Rng>(
     shares
 }
 
+/// Shares a secret polynomial `secret` into `1..=num_parties` shares using degree `threshold - 1`
+/// Shamir secret sharing over `Z_q` independently on each of the 256 coefficients.
+pub fn share_poly<R: Rng>(
+    secret: &Poly,
+    threshold: usize,
+    num_parties: usize,
+    rng: &mut R,
+) -> BTreeMap<NodeId, Poly> {
+    let ids: Vec<NodeId> = (1..=(num_parties as u32)).collect();
+    share_poly_for_ids(secret, threshold, &ids, rng)
+}
+
+pub fn share_poly_vec_for_ids<const N: usize, R: Rng>(
+    secret: &[Poly; N],
+    threshold: usize,
+    node_ids: &[NodeId],
+    rng: &mut R,
+) -> BTreeMap<NodeId, [Poly; N]> {
+    let per_coord: [BTreeMap<NodeId, Poly>; N] =
+        core::array::from_fn(|idx| share_poly_for_ids(&secret[idx], threshold, node_ids, rng));
+    let mut result = BTreeMap::new();
+    for &party in node_ids {
+        let arr: [Poly; N] = core::array::from_fn(|idx| per_coord[idx][&party]);
+        result.insert(party, arr);
+    }
+    result
+}
+
 pub fn share_poly_vec<const N: usize, R: Rng>(
     secret: &[Poly; N],
     threshold: usize,
     num_parties: usize,
     rng: &mut R,
 ) -> BTreeMap<NodeId, [Poly; N]> {
-    let per_coord: [BTreeMap<NodeId, Poly>; N] =
-        core::array::from_fn(|idx| share_poly(&secret[idx], threshold, num_parties, rng));
-    let mut result = BTreeMap::new();
-    for party in 1..=(num_parties as u32) {
-        let arr: [Poly; N] = core::array::from_fn(|idx| per_coord[idx][&party]);
-        result.insert(party, arr);
-    }
-    result
+    let ids: Vec<NodeId> = (1..=(num_parties as u32)).collect();
+    share_poly_vec_for_ids(secret, threshold, &ids, rng)
 }
 
 /// Symmetric pairwise seed store established between every pair of committee replicas
@@ -140,23 +163,24 @@ impl Drop for PairwisePrfBook {
     }
 }
 
-pub fn setup_pairwise_prf_network<R: Rng>(
-    num_parties: usize,
+pub fn setup_pairwise_prf_network_for_ids<R: Rng>(
+    node_ids: &[NodeId],
     rng: &mut R,
 ) -> BTreeMap<NodeId, PairwisePrfBook> {
     let mut raw = BTreeMap::new();
-    for i in 1..=(num_parties as u32) {
-        for j in (i + 1)..=(num_parties as u32) {
+    for (idx_i, &i) in node_ids.iter().enumerate() {
+        for &j in &node_ids[(idx_i + 1)..] {
             let mut seed = [0u8; 32];
             rng.fill(&mut seed);
-            raw.insert((i, j), seed);
+            let key = if i < j { (i, j) } else { (j, i) };
+            raw.insert(key, seed);
         }
     }
 
     let mut books = BTreeMap::new();
-    for i in 1..=(num_parties as u32) {
+    for &i in node_ids {
         let mut peer_seeds = BTreeMap::new();
-        for j in 1..=(num_parties as u32) {
+        for &j in node_ids {
             if i == j {
                 continue;
             }
@@ -169,6 +193,14 @@ pub fn setup_pairwise_prf_network<R: Rng>(
         s.zeroize();
     }
     books
+}
+
+pub fn setup_pairwise_prf_network<R: Rng>(
+    num_parties: usize,
+    rng: &mut R,
+) -> BTreeMap<NodeId, PairwisePrfBook> {
+    let ids: Vec<NodeId> = (1..=(num_parties as u32)).collect();
+    setup_pairwise_prf_network_for_ids(&ids, rng)
 }
 
 /// Canonical order-independent hash of `signer_set` so masks are domain-bound to the exact quorum.

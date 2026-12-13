@@ -1,16 +1,17 @@
 //! Deterministic order reconstruction shared by execution and independent signers.
 use crate::{
+    mtc_plants::{
+        cert_smt_key, CertLifecycleStatus, CertRegistryRead, CertRegistrySnapshot, CtCertRecord,
+        MapRead,
+    },
     p2p_node::is_safe_acme_dns_identifier,
     ring::PK_BYTES,
-    smt_ct::{
-        cert_smt_key, compute_empty_hashes, CertLifecycleStatus, CompressedSmtProof, CtCertRecord,
-    },
     threshold::{Id, OrderContext},
     x509::*,
 };
 use cbor2::Cbor;
 use qtn_zk::threshold::{hash, Hash, VERSION};
-use serde_bytes::{ByteArray, ByteBuf, Bytes};
+use serde_bytes::{ByteArray, Bytes};
 use sha2::{Digest, Sha256};
 
 pub fn derive_x509_serial(
@@ -99,8 +100,6 @@ pub struct AuthorizedOrderSpec {
     pub dns_sans: Vec<String>,
     #[cbor(key = 11)]
     pub registration: CtCertRecord,
-    #[cbor(key = 12)]
-    pub proof: ByteBuf,
     #[cbor(key = 13)]
     pub tx_index: u64,
     #[cbor(key = 14)]
@@ -175,10 +174,10 @@ pub fn required_domains(
 }
 
 impl AuthorizedOrderSpec {
-    pub fn identities_valid(
+    pub fn identities_valid<R: MapRead<String, crate::identity::IdentityRegistration>>(
         &self,
         caller: crate::account_id::AccountId,
-        registry: &crate::identity::IdentityRegistry,
+        registry: &R,
     ) -> bool {
         self.uri_sans.len() == self.previous_identities.len()
             && self
@@ -186,7 +185,7 @@ impl AuthorizedOrderSpec {
                 .iter()
                 .zip(&self.previous_identities)
                 .all(|(uri, old)| {
-                    registry.get(uri) == old.as_ref()
+                    registry.map_get(uri) == old.as_ref()
                         && crate::identity::authorize_identity_claim(registry, uri, caller, |_| {
                             Ok(())
                         })
@@ -202,8 +201,7 @@ impl AuthorizedOrderSpec {
     ) -> Result<Vec<u8>, String> {
         let serial = derive_x509_serial(chain, issuer, &self.entropy, call)?;
         let r = &self.registration;
-        let proof = CompressedSmtProof::from_bytes(&self.proof)?;
-        let key = cert_smt_key(&self.issuer_ski, &serial);
+        let _key = cert_smt_key(&self.issuer_ski, &serial);
         let (mut dns, mut email, mut uri) = (
             self.dns_sans.clone(),
             self.email_sans.clone(),
@@ -223,9 +221,6 @@ impl AuthorizedOrderSpec {
             || r.updated_at_height != height
             || *r.spki_sha256
                 != <[u8; 32]>::from(Sha256::digest(encode_spki_ml_dsa_65(&self.subject_pk)))
-            || proof.key != key
-            || proof.block_height != height
-            || !proof.verify(Some(r), &compute_empty_hashes())
         {
             return Err("invalid issuance registration".into());
         }
@@ -239,11 +234,6 @@ impl AuthorizedOrderSpec {
         }
         let (_, _, not_before_utc, not_after_utc) =
             crate::time_util::leaf_validity_window_at(self.issued_secs, self.validity_days as i64);
-        let mut extension = b"QTPR".to_vec();
-        extension.extend(
-            cbor2::to_canonical_vec(&(VERSION, call, self.tx_index, r, &self.proof))
-                .map_err(|e| e.to_string())?,
-        );
         Ok(build_tbs_certificate_der(&TbsCertParams {
             serial_be: serial,
             issuer: DistinguishedName {
@@ -262,7 +252,6 @@ impl AuthorizedOrderSpec {
             uri_sans: uri,
             crl_dp_url: Some(self.cdp.clone()),
             ca_issuers_url: Some(self.aia.clone()),
-            smt_ct_proof_bytes: Some(extension),
         }))
     }
 }
@@ -340,23 +329,23 @@ pub struct CrlHead {
 
 pub const CRL_LIFETIME: u64 = 7 * 86400;
 impl CrlOrder {
-    pub fn entries(
-        tree: &crate::smt_ct::SparseMerklePkiTree,
+    pub fn entries<T: CertRegistryRead>(
+        tree: &T,
         ski: &[u8; 20],
     ) -> Result<Vec<RevokedEntry>, String> {
         Self::entries_at(tree, ski, u64::MAX)
     }
     /// The signed CrlRequest fixes the cutoff to its enqueue height.
-    pub fn entries_at(
-        tree: &crate::smt_ct::SparseMerklePkiTree,
+    pub fn entries_at<T: CertRegistryRead>(
+        tree: &T,
         ski: &[u8; 20],
         snapshot_height: u64,
     ) -> Result<Vec<RevokedEntry>, String> {
         let mut entries = Vec::new();
-        for (key, date) in &tree.revocation_dates {
-            let r = tree.records.get(key).ok_or("missing revoked record")?;
+        tree.cert_revocation_dates_for_each(|key, date| {
+            let r = tree.cert_get(key).ok_or("missing revoked record")?;
             if r.updated_at_height > snapshot_height || *key != cert_smt_key(ski, &r.serial_bytes) {
-                continue;
+                return Ok(());
             }
             let CertLifecycleStatus::Revoked { reason_code } = r.status else {
                 return Err("invalid revocation state".into());
@@ -364,15 +353,16 @@ impl CrlOrder {
             entries.push(RevokedEntry {
                 serial_be: r.serial_bytes.to_vec(),
                 reason_code,
-                revocation_utc: date.clone(),
+                revocation_utc: date.to_owned(),
             });
-        }
+            Ok(())
+        })?;
         entries.sort_by(|a, b| a.serial_be.cmp(&b.serial_be));
         Ok(entries)
     }
     pub fn entries_from_snapshot(
         &self,
-        tree: &crate::smt_ct::SmtTreeSnapshot,
+        tree: &CertRegistrySnapshot,
         snapshot_height: u64,
     ) -> Result<Vec<RevokedEntry>, String> {
         let dates: std::collections::BTreeMap<_, _> =
@@ -459,12 +449,12 @@ fn newer_revocation_changes_next_crl_but_preserves_frozen_snapshot() {
     let issuer = crate::pki_chain::QuantumTrustPkiBlockchain::genesis_dns().0;
     let c = CrlOrder::prepare(&issuer, [42; 20], 1_750_000_000, 1, &[]).unwrap();
     c.reconstruct(&[]).unwrap();
-    let mut tree = crate::smt_ct::SparseMerklePkiTree::new();
+    let mut tree = crate::mtc_plants::CertRegistryLedger::new();
     let k = cert_smt_key(&[42; 20], &[11]);
     tree.upsert_record(
         k,
         CtCertRecord {
-            serial_bytes: ByteBuf::from(vec![11]),
+            serial_bytes: serde_bytes::ByteBuf::from(vec![11]),
             subject_dn: "issued".into(),
             spki_sha256: Id::new([1; 32]),
             logged_at_height: 1,

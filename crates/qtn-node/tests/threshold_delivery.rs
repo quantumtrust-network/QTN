@@ -92,10 +92,7 @@ fn authorized_derivation_is_delivered_once_and_replays_without_l2() {
         let rep = &replicas[&id];
         roots.insert(
             id,
-            Id::new(
-                compute_vetkd_share_commitment(1, id, &rep.s0_share, &rep.s1_share, &[seed; 32])
-                    .unwrap(),
-            ),
+            Id::new(compute_vetkd_share_commitment(1, id, rep).unwrap()),
         );
         for j in 1..id {
             versions.insert((j, id), 1);
@@ -233,7 +230,7 @@ fn authorized_derivation_is_delivered_once_and_replays_without_l2() {
         master: &master,
         scope: &scope,
         identity: &identity,
-        ct: &ct,
+        ct: Some(&ct),
         tpk: &tpk,
         versions: &versions,
     };
@@ -276,7 +273,7 @@ fn authorized_derivation_is_delivered_once_and_replays_without_l2() {
     };
     let mut bad = contributions[0].clone();
     assert!(judge(input.clone(), bad.clone()).is_err());
-    bad.output.c2_sum.0[1] ^= 1;
+    bad.output.v_sum_packed.as_mut()[0] ^= 1;
     assert!(judge(input.clone(), bad.clone()).is_err());
     resign(&mut bad);
     let verdict = judge(input.clone(), bad.clone()).unwrap();

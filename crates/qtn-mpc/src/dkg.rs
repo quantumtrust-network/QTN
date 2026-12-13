@@ -11,17 +11,15 @@
 //! 3. Each party locally computes `[t_full]_i^{(d)} = A * [s_1]_i^{(d)} + [s_2]_i^{(d)} (mod q)`
 //!    (0 rounds) and opens ONLY `t_full` with Reed-Solomon degree-`d` syndrome verification.
 //!    `[s_2]^{(d)}` is immediately zeroized — **neither `s_1` nor `s_2` ever exists in plaintext**.
-//! 4. `[s_1]^{(d)}` is lifted to degree `(t - 1)` by adding a dealerless `f + 1` zero-sharing,
-//!    full-rank `K = 6` Pedersen blinding shares are generated dealerlessly, and each party
-//!    locally computes its binding 32-byte Poseidon2 epoch-1 commitment `C_i^{(1)}`.
+//!    `[s_1]^{(d)}` is lifted to degree `(t - 1)` by adding a dealerless `f + 1` zero-sharing,
+//!    and each party locally computes its binding 32-byte `Poseidon2KoalaBear` epoch-1 commitment `C_i^{(1)}`.
 
 use crate::shamir_mpc::{BitBatch, FqBatch, MpcMetrics, MpcSession};
 use qtn_core::dkg::{PqKeyTranscript, ReplicaState};
 use qtn_core::ring::{
-    compute_tr, expand_a, expand_invertible_k_ntt, mat_vec_mul, mat_vec_mul_k, mod_q, pk_encode,
-    power2round_vec, Poly, ETA, K, L, Q,
+    compute_tr, expand_a, mat_vec_mul, mod_q, pk_encode, power2round_vec, Poly, ETA, K, L,
 };
-use qtn_core::shamir::{setup_pairwise_prf_network, NodeId};
+use qtn_core::shamir::{setup_pairwise_prf_network_for_ids, NodeId};
 use qtn_zk::{compute_share_commitment, ShareProfile};
 use rand::{Rng, RngExt};
 use std::collections::BTreeMap;
@@ -86,26 +84,45 @@ pub fn run_profile_p2_dkg<R: Rng>(
         ));
     }
     let party_ids: Vec<NodeId> = (1..=(num_parties as u32)).collect();
+    run_profile_p2_dkg_for_ids(key_id, key_slot_tag, threshold, &party_ids, rng)
+}
+
+/// Runs dealerless `arXiv:2601.20917` Profile P2 Distributed Key Generation across arbitrary
+/// strictly increasing `party_ids` (`NodeId > 0`, supporting dynamic `NodeId > 20`).
+pub fn run_profile_p2_dkg_for_ids<R: Rng>(
+    key_id: &str,
+    key_slot_tag: u8,
+    threshold: usize,
+    party_ids: &[NodeId],
+    rng: &mut R,
+) -> Result<ProfileP2DkgOutput, String> {
+    let num_parties = party_ids.len();
+    if threshold < 2
+        || threshold > num_parties
+        || num_parties > 255
+        || party_ids[0] == 0
+        || party_ids.windows(2).any(|w| w[0] >= w[1])
+    {
+        return Err(format!(
+            "INVALID_PROFILE_P2_DKG_PARAMS: threshold={}, num_parties={}",
+            threshold, num_parties
+        ));
+    }
     let f_faults = num_parties - threshold;
     let dealer_count = (f_faults + 1).max(2).min(num_parties);
 
-    let mut sess = MpcSession::new(&party_ids, f_faults.max(1), dealer_count, rng)?;
+    let mut sess = MpcSession::new(party_ids, f_faults.max(1), dealer_count, rng)?;
 
-    // Joint coin-flip for public matrices `rho` and `rho_b` (XOR of `dealer_count` parties' seeds).
+    // Joint coin-flip for public matrix seed `rho` (XOR of `dealer_count` parties' seeds).
     let mut rho = [0u8; 32];
-    let mut rho_b = [0u8; 32];
     for d in 0..dealer_count {
         let mut r_part = [0u8; 32];
-        let mut b_part = [0u8; 32];
         sess.party_rng(d).fill(&mut r_part);
-        sess.party_rng(d).fill(&mut b_part);
         for i in 0..32 {
             rho[i] ^= r_part[i];
-            rho_b[i] ^= b_part[i];
         }
     }
     let a_hat = expand_a(&rho);
-    let pedersen_b_hat = expand_invertible_k_ntt(&rho_b, b"QTN-PEDERSEN-B-6X6-V3/");
 
     // 1. Sample `(s_1, s_2)` jointly mod 9 inside binary MPC (`L*256 + K*256 = 2,816` coeffs).
     let total_coeffs = (L + K) * 256;
@@ -214,32 +231,14 @@ pub fn run_profile_p2_dkg<R: Rng>(
         s1_deg_d.clone()
     };
 
-    // 4. Generate dealerless full-rank `K = 6` Pedersen blinding shares at degree `(threshold - 1)`.
-    let mut blind_final = FqBatch::zeros(num_parties, K * 256);
-    for d in 0..dealer_count {
-        let mut b_d: Vec<i32> = (0..(K * 256))
-            .map(|_| sess.party_rng(d).random_range(0..Q))
-            .collect();
-        let sh = sess.dealer_share_fq_deg(d, &b_d, target_deg);
-        b_d.zeroize();
-        blind_final = sess.add_fq_batch(&blind_final, &sh);
-    }
-
-    // 5. Bilateral pairwise PRF seeds & per-party Pedersen + Poseidon2 share commitments.
-    let prf_books = setup_pairwise_prf_network(num_parties, rng);
-    let mut s1_commitments = BTreeMap::new();
+    // 4. Bilateral pairwise PRF seeds & per-party `Poseidon2KoalaBear` share commitments.
+    let mut prf_books = setup_pairwise_prf_network_for_ids(party_ids, rng);
     let mut share_commitments = BTreeMap::new();
     let mut share_salts = BTreeMap::new();
     let mut replicas = BTreeMap::new();
 
     for (p, &id) in party_ids.iter().enumerate() {
         let s1_share = fq_batch_to_party_polys::<L>(&s1_final, p);
-        let s1_blind = fq_batch_to_party_polys::<K>(&blind_final, p);
-        let c_a = mat_vec_mul(&a_hat, &s1_share);
-        let c_b = mat_vec_mul_k(&pedersen_b_hat, &s1_blind);
-        let comm: [Poly; K] = core::array::from_fn(|k_idx| c_a[k_idx].add(&c_b[k_idx]));
-        s1_commitments.insert(id, comm);
-
         let mut salt = [0u8; 32];
         sess.party_rng(p).fill(&mut salt);
         let coeffs_u64: Vec<u64> = s1_share
@@ -262,14 +261,15 @@ pub fn run_profile_p2_dkg<R: Rng>(
             ReplicaState {
                 node_id: id,
                 s1_share,
-                s1_blind,
-                prf_book: prf_books[&id].clone(),
+                s1_salt: salt,
+                prf_book: prf_books.remove(&id).unwrap(),
             },
         );
     }
 
     let transcript = PqKeyTranscript {
         key_id: key_id.to_string(),
+        key_slot_tag,
         threshold,
         num_parties,
         dealer_count,
@@ -281,8 +281,7 @@ pub fn run_profile_p2_dkg<R: Rng>(
         t0,
         pk_bytes,
         tr,
-        pedersen_b_hat,
-        s1_commitments,
+        s1_poseidon_commitments: share_commitments.clone(),
     };
 
     Ok(ProfileP2DkgOutput {

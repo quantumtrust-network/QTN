@@ -26,8 +26,8 @@ use crate::mldsa_scheme::{
     activity_to_l1_equivocation, MlDsa65Certificate, MlDsa65PublicKey, MlDsa65SimplexScheme,
 };
 use crate::storage_engine::{
-    AnchoredMmbProof, AnchoredStateProof, FinalizedBlockArchive, QtnStorageEngine,
-    StorageCommitSummary,
+    AnchoredMmbProof, AnchoredMtcInclusionProof, AnchoredStateProof, FinalizedBlockArchive,
+    QtnStorageEngine, StorageCommitSummary,
 };
 use cbor2::Cbor;
 use commonware_actor::Feedback;
@@ -234,7 +234,7 @@ impl QtnGenesisTemplate {
             [0u8; ml_dsa_65::SK_LEN],
         ));
         let mut chain = Box::new(QuantumTrustChain::new(
-            qtn_core::smt_ct::SparseMerklePkiTree::new(),
+            qtn_core::mtc_plants::CertRegistryLedger::new(),
             fast,
             empty_cluster,
             (*ica_transcript).clone(),
@@ -1963,8 +1963,20 @@ pub enum ArchiveRequest {
     ),
     /// Atomically anchored verifiable `BlockMmb` inclusion proof (`BackwardFold`).
     ProveBlockMmb(u64, oneshot::Sender<Option<AnchoredMmbProof>>),
-    /// Atomically anchored verifiable `CtMmb` inclusion proof (`BackwardFold`).
-    ProveCtMmb(u64, usize, oneshot::Sender<Option<AnchoredMmbProof>>),
+    /// Atomically anchored verifiable IETF PLANTS / RFC 9162 `MtcTiledLogStore` subtree inclusion proof.
+    ProveMtcLog(
+        qtn_core::mtc_plants::MtcCaTrack,
+        u64,
+        oneshot::Sender<Option<AnchoredMtcInclusionProof>>,
+    ),
+    /// Static `C2SP mtc-tlog@v0.2.0` + `tlog-tiles@v1.0.0` resource (`checkpoint`, `landmarks`, `tile/*`).
+    ServeMtcTlog {
+        track: qtn_core::mtc_plants::MtcCaTrack,
+        log_number: u16,
+        subpath: String,
+        now_unix: u64,
+        reply: oneshot::Sender<Option<Result<(&'static str, bool, Vec<u8>), String>>>,
+    },
 }
 
 /// Channel to the four-pillar storage engine task.
@@ -2890,13 +2902,27 @@ where
                     ArchiveRequest::ProveBlockMmb(leaf_idx, reply) => {
                         reply.send_lossy(store.prove_block_inclusion_anchored(leaf_idx).await.ok());
                     }
-                    ArchiveRequest::ProveCtMmb(leaf_idx, inactive_peaks, reply) => {
+                    ArchiveRequest::ProveMtcLog(track, leaf_idx, reply) => {
                         reply.send_lossy(
                             store
-                                .prove_ct_inclusion_anchored(leaf_idx, inactive_peaks)
+                                .prove_mtc_inclusion_anchored(track, leaf_idx)
                                 .await
                                 .ok(),
                         );
+                    }
+                    ArchiveRequest::ServeMtcTlog {
+                        track,
+                        log_number,
+                        subpath,
+                        now_unix,
+                        reply,
+                    } => {
+                        reply.send_lossy(Some(store.serve_mtc_http_resource(
+                            track,
+                            log_number,
+                            &subpath,
+                            now_unix,
+                        )));
                     }
                     _ => unreachable!(),
                 }

@@ -10,13 +10,15 @@ use crate::consensus_node::{
 };
 use crate::mldsa_scheme::MlDsa65PublicKey;
 use crate::storage_engine::{
-    AnchoredMmbProof, AnchoredStateProof, CommitAnchor, QtnVerifiableStateProof, StoredBlockRecord,
+    AnchoredMmbProof, AnchoredMtcInclusionProof, AnchoredStateProof, CommitAnchor,
+    QtnVerifiableStateProof, StoredBlockRecord,
 };
 use qtn_core::{
     account_id::AccountId,
     chain_kernel::SignedPasskeyTx,
-    smt_ct::CertLifecycleStatus,
+    mtc_plants::{CertLifecycleStatus, MtcCaTrack},
     state_delta::{acct_state_key, cert_state_key, decode_acct_value, decode_cert_value},
+    time_util::unix_now_secs,
 };
 use serde_json::json;
 use std::io::{Read, Write};
@@ -410,6 +412,17 @@ fn parse_hex_32(hex_str: &str, label: &str) -> Result<[u8; 32], String> {
         .map_err(|_| format!("{label} must be 32 bytes (64 hex chars)"))
 }
 
+fn parse_query_str<'a>(query: &'a str, key: &str) -> Option<&'a str> {
+    for kv in query.split('&').filter(|s| !s.is_empty()) {
+        if let Some((k, v)) = kv.split_once('=') {
+            if k == key {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
 fn parse_query_usize(query: &str, key: &str) -> Result<Option<usize>, String> {
     for kv in query.split('&').filter(|s| !s.is_empty()) {
         if let Some((k, v)) = kv.split_once('=') {
@@ -479,28 +492,35 @@ fn serialize_anchored_state_proof_json(anchored: &AnchoredStateProof) -> serde_j
     body
 }
 
-fn serialize_anchored_mmb_proof_json(
-    anchored: &AnchoredMmbProof,
-    is_block_mmb: bool,
-) -> serde_json::Value {
-    let mut body = if is_block_mmb {
-        json!({
-            "leaf_idx": anchored.leaf_idx,
-            "height": anchored.leaf_idx + 1,
-            "anchored_to_header_root": anchored.anchored_to_header_root,
-            "block_mmb_root_hex": hex::encode(anchored.root),
-            "post_commit_block_mmb_root_hex": hex::encode(*anchored.anchor.block_mmb_root),
-            "proof_hex": hex::encode(&anchored.proof_bytes),
-        })
-    } else {
-        json!({
-            "leaf_idx": anchored.leaf_idx,
-            "inactive_peaks": anchored.inactive_peaks,
-            "anchored_to_header_root": anchored.anchored_to_header_root,
-            "ct_mmb_root_hex": hex::encode(anchored.root),
-            "proof_hex": hex::encode(&anchored.proof_bytes),
-        })
-    };
+fn serialize_anchored_mmb_proof_json(anchored: &AnchoredMmbProof) -> serde_json::Value {
+    let mut body = json!({
+        "leaf_idx": anchored.leaf_idx,
+        "height": anchored.leaf_idx + 1,
+        "anchored_to_header_root": anchored.anchored_to_header_root,
+        "block_mmb_root_hex": hex::encode(anchored.root),
+        "post_commit_block_mmb_root_hex": hex::encode(*anchored.anchor.block_mmb_root),
+        "proof_hex": hex::encode(&anchored.proof_bytes),
+    });
+    attach_anchor_and_cert_fields(&mut body, &anchored.anchor, anchored.block_record.as_ref());
+    body
+}
+
+fn serialize_anchored_mtc_proof_json(anchored: &AnchoredMtcInclusionProof) -> serde_json::Value {
+    let mut body = json!({
+        "pen": anchored.pen,
+        "track": anchored.track.slug(),
+        "log_number": anchored.log_number,
+        "leaf_idx": anchored.leaf_idx,
+        "tree_size": anchored.tree_size,
+        "track_root_hash_hex": hex::encode(anchored.track_root_hash),
+        "sibling_track_log_number": anchored.sibling_track_log_number,
+        "sibling_track_tree_size": anchored.sibling_track_tree_size,
+        "sibling_track_root_hash_hex": hex::encode(anchored.sibling_track_root_hash),
+        "encoded_entry_hex": hex::encode(&anchored.encoded_entry),
+        "inclusion_proof_hex": hex::encode(&anchored.inclusion_proof),
+        "anchored_to_header_root": true,
+        "ct_mmb_root_hex": hex::encode(*anchored.anchor.ct_mmb_root),
+    });
     attach_anchor_and_cert_fields(&mut body, &anchored.anchor, anchored.block_record.as_ref());
     body
 }
@@ -912,8 +932,79 @@ fn handle_validator_rpc_connection(
                 stream,
                 200,
                 "OK",
-                serialize_anchored_mmb_proof_json(&anchored, true),
+                serialize_anchored_mmb_proof_json(&anchored),
             );
+        }
+        ("GET", p) if p.starts_with("/rpc/mtc/") || p.starts_with("/mtc/") => {
+            let rest = p
+                .strip_prefix("/rpc/mtc/")
+                .or_else(|| p.strip_prefix("/mtc/"))
+                .unwrap_or("");
+            let Some((track_slug, tail)) = rest.split_once('/') else {
+                write_json(
+                    stream,
+                    400,
+                    "Bad Request",
+                    json!({ "error": "expected /mtc/{track}/{log_no}/{resource}" }),
+                );
+                return;
+            };
+            let track = match track_slug {
+                "track-a" => MtcCaTrack::TrackAPublicWebPki,
+                "track-b" => MtcCaTrack::TrackBSovereignAgent,
+                _ => {
+                    write_json(
+                        stream,
+                        400,
+                        "Bad Request",
+                        json!({ "error": format!("unknown MTC track '{track_slug}'") }),
+                    );
+                    return;
+                }
+            };
+            let Some((log_str, subpath)) = tail.split_once('/') else {
+                write_json(
+                    stream,
+                    400,
+                    "Bad Request",
+                    json!({ "error": "expected /mtc/{track}/{log_no}/{resource}" }),
+                );
+                return;
+            };
+            let Ok(log_number) = log_str.parse::<u16>() else {
+                write_json(
+                    stream,
+                    400,
+                    "Bad Request",
+                    json!({ "error": "invalid MTC log_number" }),
+                );
+                return;
+            };
+            let subpath_owned = subpath.to_string();
+            let now_unix = unix_now_secs();
+            let Some(res) = query_archive_blocking(archive, |tx| ArchiveRequest::ServeMtcTlog {
+                track,
+                log_number,
+                subpath: subpath_owned,
+                now_unix,
+                reply: tx,
+            }) else {
+                write_json(
+                    stream,
+                    503,
+                    "Service Unavailable",
+                    json!({ "error": "MTC tiled log store unavailable" }),
+                );
+                return;
+            };
+            match res {
+                Ok((ct, _is_immutable, bytes)) => {
+                    write_http_response(stream, 200, "OK", ct, &bytes);
+                }
+                Err(e) => {
+                    write_json(stream, 404, "Not Found", json!({ "error": e }));
+                }
+            }
         }
         ("GET", p) if p.starts_with("/rpc/mmb/ct/") && p.ends_with("/proof") => {
             let idx_str = &p["/rpc/mmb/ct/".len()..p.len() - "/proof".len()];
@@ -922,7 +1013,7 @@ fn handle_validator_rpc_connection(
                     stream,
                     400,
                     "Bad Request",
-                    json!({ "error": "invalid CtMmb leaf_idx" }),
+                    json!({ "error": "invalid MTC leaf_idx" }),
                 );
                 return;
             };
@@ -939,19 +1030,32 @@ fn handle_validator_rpc_connection(
                     400,
                     "Bad Request",
                     json!({
-                        "error": "inactive_peaks > 0 is not yet committed in V8 block headers; omit or pass inactive_peaks=0"
+                        "error": "inactive_peaks > 0 is not supported on dual-track MtcTiledLogStore"
                     }),
                 );
                 return;
             }
+            let track = match parse_query_str(&req.query, "track") {
+                None | Some("track-a") => MtcCaTrack::TrackAPublicWebPki,
+                Some("track-b") => MtcCaTrack::TrackBSovereignAgent,
+                Some(other) => {
+                    write_json(
+                        stream,
+                        400,
+                        "Bad Request",
+                        json!({ "error": format!("unknown MTC track '{other}'") }),
+                    );
+                    return;
+                }
+            };
             let Some(anchored) = query_archive_blocking(archive, |tx| {
-                ArchiveRequest::ProveCtMmb(leaf_idx, inactive_peaks, tx)
+                ArchiveRequest::ProveMtcLog(track, leaf_idx, tx)
             }) else {
                 write_json(
                     stream,
                     404,
                     "Not Found",
-                    json!({ "error": format!("CtMmb leaf {leaf_idx} proof not found") }),
+                    json!({ "error": format!("MTC leaf {leaf_idx} proof not found") }),
                 );
                 return;
             };
@@ -959,7 +1063,7 @@ fn handle_validator_rpc_connection(
                 stream,
                 200,
                 "OK",
-                serialize_anchored_mmb_proof_json(&anchored, false),
+                serialize_anchored_mtc_proof_json(&anchored),
             );
         }
         ("GET", p) if p.starts_with("/rpc/block/") => {
@@ -1144,7 +1248,7 @@ mod tests {
     use crate::mldsa_scheme::{
         default_simplex_namespace, MlDsa65Certificate, MlDsa65PrivateKey, MlDsa65SimplexScheme,
     };
-    use crate::storage_engine::{QtnMmbProof, QtnStorageEngine};
+    use crate::storage_engine::{AnchoredMtcInclusionProof, CommitAnchor, QtnMmbProof, QtnStorageEngine};
     use commonware_codec::{Decode, Encode};
     use commonware_consensus::{
         simplex::types::{Proposal, Subject as SimplexSubject},
@@ -1158,10 +1262,13 @@ mod tests {
     use commonware_utils::{iter::NonEmpty, ordered::Set, TryCollect};
     use qtn_core::{
         chain_kernel::{derive_account_id, CosePasskeyAlg, PasskeyCredential, MICRO_QTN},
-        smt_ct::{cert_smt_key, CertLifecycleStatus, CtCertRecord},
+        mtc_plants::{
+            cert_smt_key, encode_mtc_serial, CertLifecycleStatus, CtCertRecord, MtcLogEntry,
+            TbsCertLogEntryParams, DER_ALG_ID_ML_DSA_65, QTN_DEFAULT_PEN,
+        },
         system_ops::SystemOp,
     };
-    use serde_bytes::ByteArray;
+    use serde_bytes::{ByteArray, ByteBuf};
     use std::collections::BTreeMap;
 
     fn sign_single_cert(
@@ -1266,7 +1373,29 @@ mod tests {
             let mut chain = template
                 .instantiate_chain(&template.genesis_snapshot)
                 .unwrap();
-            let serial = vec![0xAB, 0xCD, 0x01];
+            let track_a = MtcCaTrack::TrackAPublicWebPki;
+            let mtc_entry = MtcLogEntry::new_tbs_cert(
+                (TbsCertLogEntryParams {
+                    issuer_ca_id: track_a.ca_id(QTN_DEFAULT_PEN),
+                    track: track_a,
+                    not_before_unix: 1_750_000_000,
+                    not_after_unix: 1_750_600_000,
+                    common_name: "rpc-proof.qtn.network".into(),
+                    dns_sans: vec!["rpc-proof.qtn.network".into()],
+                    ip_sans: vec![],
+                    uri_sans: vec![],
+                    email_sans: vec![],
+                    spki_alg_tlv: DER_ALG_ID_ML_DSA_65.to_vec(),
+                    spki_sha256: [0x77; 32],
+                    subject_key_id: None,
+                    authority_key_id: None,
+                    aia_ca_issuers_url: None,
+                })
+                .encode_entry()
+                .unwrap(),
+            );
+            let mtc_entry_bytes = mtc_entry.encode().unwrap();
+            let serial = encode_mtc_serial(1, 0).unwrap().to_be_bytes().to_vec();
             let smt_key = cert_smt_key(&ica_ski, &serial);
             let ct_rec = CtCertRecord {
                 serial_bytes: serial.clone().into(),
@@ -1277,17 +1406,16 @@ mod tests {
                 expires_at_height: 100_000,
                 status: CertLifecycleStatus::Active,
             };
-            let sys_ops = vec![
-                SystemOp::UpsertCertRecord {
-                    record_key: ByteArray::new(smt_key),
-                    height: 1,
-                    record: ct_rec.clone(),
-                },
-                SystemOp::SetCertOwner {
-                    serial_be: serial.into(),
-                    owner: val_acct,
-                },
-            ];
+            let sys_ops = vec![SystemOp::AppendMtcLogEntry {
+                track: track_a,
+                expected_log_number: 1,
+                expected_index: 0,
+                entry_tls: ByteBuf::from(mtc_entry_bytes.clone()),
+                record_key: ByteArray::new(smt_key),
+                height: 1,
+                record: ct_rec.clone(),
+                owner: val_acct,
+            }];
             let prep1 = chain
                 .prepare_simplex_block(
                     val_acct,
@@ -1419,7 +1547,7 @@ mod tests {
             let addr_clone = rpc_addr.clone();
             let gw_clone = gw_addr.clone();
             let hdr_hash1 = blk1.header_hash();
-            let ct_bytes = ct_rec.canonical_bytes();
+            let expected_entry_bytes = mtc_entry_bytes.clone();
             let res = std::thread::spawn(move || {
                 for _ in 0..80 {
                     let (code, _, _, body) = forward_http_once(
@@ -1565,12 +1693,12 @@ mod tests {
                     &b_proof, 0, &hdr_hash1, &b_root
                 ));
 
-                // 4. CtMmb proof (`inactive_peaks=0`) anchored to certified Block #2 `ct_mmb_root_hex`,
-                //    while `inactive_peaks=1` is rejected with 400 Bad Request!
+                // 4. Dual-Track MtcTiledLogStore RFC 9162 subtree inclusion proof anchored to
+                //    certified Block #2 `ct_mmb_root_hex` + C2SP tlog-tiles entry bundle via gateway!
                 let (code, _, _, body) = forward_http_once(
                     &gw_clone,
                     "GET",
-                    "/chain/mmb/ct/0/proof?inactive_peaks=0",
+                    "/chain/mmb/ct/0/proof?track=track-a",
                     "",
                     &[],
                     Duration::from_secs(2),
@@ -1581,20 +1709,61 @@ mod tests {
                 assert_certified_bundle(&ctv);
                 assert_eq!(ctv["anchored_to_header_root"], true);
                 assert_eq!(ctv["ct_mmb_root_hex"], ctv["block_summary"]["ct_mmb_root_hex"]);
-                let ct_root = Sha256Digest::from(
-                    <[u8; 32]>::try_from(
-                        hex::decode(ctv["ct_mmb_root_hex"].as_str().unwrap()).unwrap(),
+                let ct_root: [u8; 32] = hex::decode(ctv["ct_mmb_root_hex"].as_str().unwrap())
+                    .unwrap()
+                    .try_into()
+                    .unwrap();
+                let inc_bytes = hex::decode(ctv["inclusion_proof_hex"].as_str().unwrap()).unwrap();
+                let reconstructed = AnchoredMtcInclusionProof {
+                    anchor: CommitAnchor {
+                        height: 2,
+                        header_hash: ByteArray::new([0u8; 32]),
+                        simplex_digest: ByteArray::new([0u8; 32]),
+                        state_root: ByteArray::new([0u8; 32]),
+                        block_mmb_leaves: 2,
+                        block_mmb_root: ByteArray::new([0u8; 32]),
+                        ct_mmb_leaves: 1,
+                        ct_mmb_root: ByteArray::new(ct_root),
+                    },
+                    block_record: None,
+                    pen: ctv["pen"].as_u64().unwrap(),
+                    track: MtcCaTrack::TrackAPublicWebPki,
+                    log_number: ctv["log_number"].as_u64().unwrap() as u16,
+                    leaf_idx: ctv["leaf_idx"].as_u64().unwrap(),
+                    tree_size: ctv["tree_size"].as_u64().unwrap(),
+                    track_root_hash: hex::decode(ctv["track_root_hash_hex"].as_str().unwrap())
+                        .unwrap()
+                        .try_into()
+                        .unwrap(),
+                    sibling_track_log_number: ctv["sibling_track_log_number"].as_u64().unwrap() as u16,
+                    sibling_track_tree_size: ctv["sibling_track_tree_size"].as_u64().unwrap(),
+                    sibling_track_root_hash: hex::decode(
+                        ctv["sibling_track_root_hash_hex"].as_str().unwrap(),
                     )
+                    .unwrap()
+                    .try_into()
                     .unwrap(),
-                );
-                let ct_proof = QtnMmbProof::decode_cfg(
-                    bytes::Bytes::from(hex::decode(ctv["proof_hex"].as_str().unwrap()).unwrap()),
-                    &4096usize,
+                    encoded_entry: hex::decode(ctv["encoded_entry_hex"].as_str().unwrap()).unwrap(),
+                    inclusion_proof: inc_bytes,
+                };
+                assert_eq!(reconstructed.encoded_entry, expected_entry_bytes);
+                reconstructed.verify_against_ct_root(&ct_root).unwrap();
+
+                // Fetch C2SP tlog-tiles partial entry bundle directly through stateless gateway!
+                let (tile_code, _, _, tile_body) = forward_http_once(
+                    &gw_clone,
+                    "GET",
+                    "/mtc/track-a/1/tile/entries/000.p/1",
+                    "",
+                    &[],
+                    Duration::from_secs(2),
                 )
                 .unwrap();
-                assert!(QtnStorageEngine::<cw_tokio::Context>::verify_mmb_inclusion(
-                    &ct_proof, 0, &ct_bytes, &ct_root
-                ));
+                assert_eq!(tile_code, 200);
+                let mut expected_bundle = Vec::with_capacity(2 + expected_entry_bytes.len());
+                expected_bundle.extend_from_slice(&(expected_entry_bytes.len() as u16).to_be_bytes());
+                expected_bundle.extend_from_slice(&expected_entry_bytes);
+                assert_eq!(tile_body, expected_bundle);
 
                 let (bad_code, _, _, _) = forward_http_once(
                     &gw_clone,

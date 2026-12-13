@@ -4,8 +4,10 @@
 //! and parallelization strategy `S: commonware_parallel::Strategy` (`commonware_parallel::Rayon`
 //! in `qtn-validator`, `commonware_parallel::Sequential` in deterministic `chaos_sim` tests):
 //!
-//! 1. **Pillar 1 (`BlockMmb` & `CtMmb`)**: `mmb::full::Mmb<E, Sha256Digest, S>` using
-//!    `StandardHasher::<Sha256>::new(Bagging::BackwardFold)` (delayed-merge Merkle Mountain Belt).
+//! 1. **Pillar 1 (`BlockMmb` & Dual-Track `MtcTiledLogStore`)**: `mmb::full::Mmb<E, Sha256Digest, S>`
+//!    using `StandardHasher::<Sha256>::new(Bagging::BackwardFold)` for finalized block headers, plus
+//!    dual-track `C2SP mtc-tlog` (`Track A <PEN>.1` + `Track B <PEN>.2`) height-8 tiled transparency
+//!    log backed by a Commonware `journal::contiguous::variable::Journal<E, Vec<u8>>` (`W4.2`).
 //! 2. **Pillar 2 (`BlockArchive`)**: `archive::prunable::Archive` (validator 28-day window) or
 //!    `archive::immutable::Archive` (`--archive-mode` permanent history) with `zstd` level-3
 //!    compression and single-hop dual indexing (`Identifier::Index(height)` &
@@ -17,6 +19,7 @@
 //! 4. **Pillar 4 (`HeadMeta`)**: `metadata::Metadata<E, U64, Vec<u8>>` dual-blob ping-pong + CRC32
 //!    storing the one-time `GenesisStaticAnchor` and the `CommitAnchor` mirror.
 
+use crate::mtc_tiled_store::{MtcPendingLogBatch, MtcTiledLogStore};
 use bytes::{BufMut, Bytes};
 use cbor2::Cbor;
 use commonware_codec::{
@@ -24,7 +27,7 @@ use commonware_codec::{
 };
 use commonware_cryptography::{sha256::Digest as Sha256Digest, Sha256};
 use commonware_parallel::{Sequential, Strategy};
-use commonware_runtime::{buffer::paged::CacheRef, Spawner, Supervisor};
+use commonware_runtime::{buffer::paged::CacheRef, ReadOptions, Spawner, Supervisor};
 use commonware_storage::{
     archive::{
         self, immutable::Archive as ImmutableArchive, immutable::Config as ImmutableArchiveConfig,
@@ -33,7 +36,10 @@ use commonware_storage::{
     },
     journal::{
         authenticated::{Config as AuthenticatedJournalConfig, ResidentHeight},
-        contiguous::variable::Config as VariableJournalConfig,
+        contiguous::{
+            variable::{Config as VariableJournalConfig, Journal as VariableJournal},
+            Contiguous as _,
+        },
     },
     merkle::{batch as merkle_batch, Bagging, Proof as MerkleProof},
     metadata::{Config as MetadataConfig, Metadata},
@@ -67,6 +73,10 @@ use qtn_core::{
     chain_kernel::{PasskeyAccountState, QuantumTrustChain},
     committee::{CommitteeEpochState, L2SignerRegistration, ThresholdKeySlot},
     identity::IdentityRegistration,
+    mtc_plants::{
+        evaluate_subtree_inclusion_proof, mtc_leaf_hash, tiled_log::MtcDualTrackFrontier,
+        MtcCaTrack, MtcLogEntry, QTN_DEFAULT_PEN,
+    },
     state_delta::{
         acct_state_key, cert_state_key, comm_state_key, decode_acct_value, decode_cert_value,
         decode_state_db_entry, global_state_key, ident_state_key, signer_state_key,
@@ -431,7 +441,7 @@ pub struct AnchoredStateProof {
     pub proof: QtnVerifiableStateProof,
 }
 
-/// Atomically anchored `BlockMmb` or `CtMmb` inclusion proof paired with the committed
+/// Atomically anchored `BlockMmb` inclusion proof paired with the committed
 /// [`CommitAnchor`] and finalized [`StoredBlockRecord`] at that height.
 #[derive(Clone, Debug)]
 pub struct AnchoredMmbProof {
@@ -442,6 +452,124 @@ pub struct AnchoredMmbProof {
     pub root: Sha256Digest,
     pub anchored_to_header_root: bool,
     pub proof_bytes: Vec<u8>,
+}
+
+/// Durable CBOR journal frame persisted in `mtc_tlog_journal` for dual-track [`MtcTiledLogStore`]
+/// crash recovery (`W4.2`). Carries `leaf_ordinal` (`0..ct_mmb_leaves`) so uncommitted Window-A
+/// frames (`leaf_ordinal >= target_ct_leaves`) are ignored on recovery and superseded cleanly if a
+/// subsequent block commits at the same ordinal.
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+struct PersistedMtcJournalRecord {
+    #[cbor(key = 1)]
+    track_tag: u8,
+    #[cbor(key = 2)]
+    entry_wire: ByteBuf,
+    #[cbor(key = 3)]
+    leaf_ordinal: u64,
+}
+
+fn encode_mtc_journal_frame(
+    leaf_ordinal: u64,
+    track: MtcCaTrack,
+    entry: &MtcLogEntry,
+) -> Result<Vec<u8>, String> {
+    let track_tag = match track {
+        MtcCaTrack::TrackAPublicWebPki => 1u8,
+        MtcCaTrack::TrackBSovereignAgent => 2u8,
+    };
+    let wire = entry.encode()?;
+    cbor2::to_canonical_vec(&PersistedMtcJournalRecord {
+        track_tag,
+        entry_wire: ByteBuf::from(wire),
+        leaf_ordinal,
+    })
+    .map_err(|e| format!("encode PersistedMtcJournalRecord: {e}"))
+}
+
+fn decode_mtc_journal_frame(raw: &[u8]) -> Result<(u64, MtcCaTrack, MtcLogEntry), String> {
+    let rec: PersistedMtcJournalRecord =
+        cbor2::from_slice(raw).map_err(|e| format!("decode PersistedMtcJournalRecord: {e}"))?;
+    let track = match rec.track_tag {
+        1 => MtcCaTrack::TrackAPublicWebPki,
+        2 => MtcCaTrack::TrackBSovereignAgent,
+        other => return Err(format!("invalid PersistedMtcJournalRecord track_tag {other}")),
+    };
+    let entry = MtcLogEntry::decode(&rec.entry_wire)?;
+    Ok((rec.leaf_ordinal, track, entry))
+}
+
+/// Atomically anchored IETF PLANTS (`draft-ietf-plants-merkle-tree-certs-09` §4.4 / RFC 9162)
+/// subtree inclusion proof against the dual-track [`MtcTiledLogStore`] commitment `anchor.ct_mmb_root`.
+#[derive(Clone, Debug)]
+pub struct AnchoredMtcInclusionProof {
+    pub anchor: CommitAnchor,
+    pub block_record: Option<StoredBlockRecord>,
+    pub pen: u64,
+    pub track: MtcCaTrack,
+    pub log_number: u16,
+    pub leaf_idx: u64,
+    pub tree_size: u64,
+    pub track_root_hash: [u8; 32],
+    pub sibling_track_log_number: u16,
+    pub sibling_track_tree_size: u64,
+    pub sibling_track_root_hash: [u8; 32],
+    pub encoded_entry: Vec<u8>,
+    /// Concatenated 32-byte RFC 9162 / PLANTS §4.4 sibling hashes (`inclusion_proof<0..2^16-1>`).
+    pub inclusion_proof: Vec<u8>,
+}
+
+impl AnchoredMtcInclusionProof {
+    /// Verifies this RFC 9162 / IETF PLANTS subtree inclusion proof and confirms that the
+    /// dual-track `(Track A, Track B)` tree heads commit directly to `expected_ct_mmb_root`.
+    pub fn verify_against_ct_root(&self, expected_ct_mmb_root: &[u8; 32]) -> Result<MtcLogEntry, String> {
+        if self.tree_size == 0 || self.leaf_idx >= self.tree_size {
+            return Err("MTC_PROOF_LEAF_OUT_OF_RANGE".into());
+        }
+        let entry = MtcLogEntry::decode(&self.encoded_entry)?;
+        let leaf_hash = mtc_leaf_hash(&self.encoded_entry);
+        let computed_mth = evaluate_subtree_inclusion_proof(
+            0,
+            self.tree_size,
+            self.leaf_idx,
+            &leaf_hash,
+            &self.inclusion_proof,
+        )?;
+        if computed_mth != self.track_root_hash {
+            return Err("MTC_INCLUSION_PROOF_MTH_MISMATCH".into());
+        }
+        let ((a_log, a_sz, a_root), (b_log, b_sz, b_root)) = match self.track {
+            MtcCaTrack::TrackAPublicWebPki => (
+                (self.log_number, self.tree_size, self.track_root_hash),
+                (
+                    self.sibling_track_log_number,
+                    self.sibling_track_tree_size,
+                    self.sibling_track_root_hash,
+                ),
+            ),
+            MtcCaTrack::TrackBSovereignAgent => (
+                (
+                    self.sibling_track_log_number,
+                    self.sibling_track_tree_size,
+                    self.sibling_track_root_hash,
+                ),
+                (self.log_number, self.tree_size, self.track_root_hash),
+            ),
+        };
+        let mut h = <sha2::Sha256 as sha2::Digest>::new();
+        sha2::Digest::update(&mut h, b"QTN-MTC-DUAL-TRACK-ROOT-V3|");
+        sha2::Digest::update(&mut h, self.pen.to_be_bytes());
+        sha2::Digest::update(&mut h, a_log.to_be_bytes());
+        sha2::Digest::update(&mut h, a_sz.to_be_bytes());
+        sha2::Digest::update(&mut h, a_root);
+        sha2::Digest::update(&mut h, b_log.to_be_bytes());
+        sha2::Digest::update(&mut h, b_sz.to_be_bytes());
+        sha2::Digest::update(&mut h, b_root);
+        let computed_ct_root: [u8; 32] = sha2::Digest::finalize(h).into();
+        if &computed_ct_root != expected_ct_mmb_root {
+            return Err("MTC_DUAL_TRACK_CT_ROOT_MISMATCH".into());
+        }
+        Ok(entry)
+    }
 }
 
 /// Finalized Simplex block payload passed to [`QtnStorageEngine::commit_block`].
@@ -595,8 +723,7 @@ struct PreparedSpeculativeBatch<S: Strategy> {
     height: u64,
     parent_simplex_digest: [u8; 32],
     qmdb_batch: QtnQmdbBatchArc<S>,
-    ct_mmb_batch: QtnMmbBatchArc<S>,
-    has_ct_appends: bool,
+    post_mtc_frontier: MtcDualTrackFrontier,
     parent_block_mmb_batch: Option<QtnMmbBatchArc<S>>,
 }
 
@@ -606,16 +733,16 @@ struct RegisteredSpeculativeBatch<S: Strategy> {
     height: u64,
     header_hash: [u8; 32],
     qmdb_batch: QtnQmdbBatchArc<S>,
-    ct_mmb_batch: QtnMmbBatchArc<S>,
-    has_ct_appends: bool,
+    post_mtc_frontier: MtcDualTrackFrontier,
     post_block_mmb_batch: QtnMmbBatchArc<S>,
 }
 
-/// Clean-Slate Four-Pillar Storage Engine (`RFC-002`).
+/// Clean-Slate Four-Pillar Storage Engine (`RFC-002` + `W4.2` Dual-Track `MtcTiledLogStore`).
 pub struct QtnStorageEngine<E: StorageContext + Spawner + Supervisor, S: Strategy = Sequential> {
     db: Option<QtnStateDb<E, S>>,
     block_mmb: Option<QtnMmb<E, S>>,
-    ct_mmb: Option<QtnMmb<E, S>>,
+    mtc_store: MtcTiledLogStore,
+    mtc_journal: Option<VariableJournal<E, Vec<u8>>>,
     archive: Option<BlockArchiveBackend<E>>,
     head_meta: Option<Metadata<E, U64, Vec<u8>>>,
     hasher: MmbHasher<Sha256>,
@@ -777,23 +904,59 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
         .await
         .map_err(|e| format!("BlockMmb init_at_most({target_block_leaves}) failed: {e}"))?;
 
-        let ct_mmb_cfg = MmbConfig {
-            journal_partition: format!("{partition_prefix}-ct-mmb-journal"),
-            metadata_partition: format!("{partition_prefix}-ct-mmb-meta"),
-            items_per_blob: mmb_items_per_blob,
-            write_buffer: write_buf,
-            replay_buffer: replay_buf,
-            strategy,
-            page_cache: page_cache.clone(),
-        };
-        let ct_mmb = QtnMmb::<E, S>::init_at_most(
-            context.child("ct_mmb"),
-            &hasher,
-            ct_mmb_cfg,
-            MmbLocation::new(target_ct_leaves),
+        let mtc_journal = VariableJournal::<E, Vec<u8>>::init(
+            context.child("mtc_tlog_journal"),
+            VariableJournalConfig {
+                partition: format!("{partition_prefix}-mtc-tlog-journal"),
+                items_per_section: qmdb_items_per_section,
+                write_buffer: write_buf,
+                replay_buffer: replay_buf,
+                compression: None,
+                codec_config: ((0..=QTN_STATE_MAX_VALUE_BYTES).into(), ()),
+                page_cache: page_cache.clone(),
+            },
         )
         .await
-        .map_err(|e| format!("CtMmb init_at_most({target_ct_leaves}) failed: {e}"))?;
+        .map_err(|e| format!("MtcTiledLogStore journal init failed: {e}"))?;
+
+        let j_bounds = mtc_journal.bounds();
+        if j_bounds.start != 0 || mtc_journal.size() < target_ct_leaves {
+            return Err(format!(
+                "4-pillar invariant violation: MtcTiledLogStore journal size {} < WalCommitMeta {}",
+                mtc_journal.size(),
+                target_ct_leaves
+            ));
+        }
+
+        let mut mtc_store = MtcTiledLogStore::new_in_memory(QTN_DEFAULT_PEN);
+        if target_ct_leaves > 0 && j_bounds.start < j_bounds.end {
+            let mut by_ordinal: BTreeMap<u64, (MtcCaTrack, MtcLogEntry)> = BTreeMap::new();
+            let stream = mtc_journal
+                .replay(j_bounds, NZUsize!(64 * 1024), ReadOptions::default())
+                .await
+                .map_err(|e| format!("MtcTiledLogStore journal replay failed: {e}"))?;
+            pin_mut!(stream);
+            while let Some(batch_res) = stream.next().await {
+                let batch = batch_res
+                    .map_err(|e| format!("corrupt frame in MtcTiledLogStore journal: {e}"))?;
+                for raw in batch.items {
+                    let (ord, track, entry) = decode_mtc_journal_frame(&raw)?;
+                    if ord < target_ct_leaves {
+                        by_ordinal.insert(ord, (track, entry));
+                    }
+                }
+            }
+            let mut replayed = MtcPendingLogBatch::new();
+            for ord in 0..target_ct_leaves {
+                let (track, entry) = by_ordinal.remove(&ord).ok_or_else(|| {
+                    format!(
+                        "4-pillar invariant violation: MtcTiledLogStore journal missing committed leaf_ordinal {ord}"
+                    )
+                })?;
+                replayed.push(track, entry);
+            }
+            mtc_store.commit_pending_batch(&replayed)?;
+        }
 
         if *block_mmb.leaves() != target_block_leaves {
             return Err(format!(
@@ -802,10 +965,10 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
                 target_block_leaves
             ));
         }
-        if *ct_mmb.leaves() != target_ct_leaves {
+        if mtc_store.inner().total_active_entries() != target_ct_leaves {
             return Err(format!(
-                "4-pillar invariant violation: CtMmb leaves {} != WalCommitMeta {}",
-                *ct_mmb.leaves(),
+                "4-pillar invariant violation: MtcTiledLogStore leaves {} != WalCommitMeta {}",
+                mtc_store.inner().total_active_entries(),
                 target_ct_leaves
             ));
         }
@@ -875,12 +1038,12 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
                 .root(&hasher, 0)
                 .map_err(|e| format!("BlockMmb root failed: {e}"))?
                 .into();
-            let ct_mmb_root_arr: [u8; 32] = ct_mmb
-                .root(&hasher, 0)
-                .map_err(|e| format!("CtMmb root failed: {e}"))?
-                .into();
+            let ct_mmb_root_arr: [u8; 32] = mtc_store.ct_mmb_root();
             if ct_mmb_root_arr != *wm.ct_mmb_root {
-                return Err("4-pillar invariant violation: CtMmb root disagrees with WalCommitMeta".into());
+                return Err(
+                    "4-pillar invariant violation: MtcTiledLogStore root disagrees with WalCommitMeta"
+                        .into(),
+                );
             }
 
             let existing_head: Option<CommitAnchor> = head_meta
@@ -955,7 +1118,8 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
         Ok(Self {
             db: Some(db),
             block_mmb: Some(block_mmb),
-            ct_mmb: Some(ct_mmb),
+            mtc_store,
+            mtc_journal: Some(mtc_journal),
             archive: Some(archive),
             head_meta: Some(head_meta),
             hasher,
@@ -1002,11 +1166,51 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
             .ok_or_else(|| "STORAGE_ENGINE_POISONED: BlockMmb handle missing".into())
     }
 
-    fn try_ct_mmb_ref(&self) -> Result<&QtnMmb<E, S>, String> {
+    fn take_mtc_journal(&mut self) -> Result<VariableJournal<E, Vec<u8>>, String> {
         self.check_not_poisoned()?;
-        self.ct_mmb
-            .as_ref()
-            .ok_or_else(|| "STORAGE_ENGINE_POISONED: CtMmb handle missing".into())
+        self.mtc_journal
+            .take()
+            .ok_or_else(|| "STORAGE_ENGINE_POISONED: MtcTiledLogStore journal handle missing".into())
+    }
+
+    async fn append_mtc_entries_durable(
+        &mut self,
+        entries: &[(MtcCaTrack, MtcLogEntry)],
+    ) -> Result<(), String> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let base_ord = self.mtc_store.inner().total_active_entries();
+        let mut frames = Vec::with_capacity(entries.len());
+        let mut batch = MtcPendingLogBatch::new();
+        for (i, (track, entry)) in entries.iter().enumerate() {
+            frames.push(encode_mtc_journal_frame(
+                base_ord + (i as u64),
+                *track,
+                entry,
+            )?);
+            batch.push(*track, entry.clone());
+        }
+        let mut journal = self.take_mtc_journal()?;
+        for frame in &frames {
+            match journal.append(frame).await {
+                Ok((j, _pos)) => journal = j,
+                Err(e) => {
+                    self.poisoned = true;
+                    return Err(format!("MtcTiledLogStore journal append failed: {e}"));
+                }
+            }
+        }
+        let journal = match journal.sync().await {
+            Ok(j) => j,
+            Err(e) => {
+                self.poisoned = true;
+                return Err(format!("MtcTiledLogStore journal sync failed: {e}"));
+            }
+        };
+        self.mtc_journal = Some(journal);
+        self.mtc_store.commit_pending_batch(&batch)?;
+        Ok(())
     }
 
     fn try_archive_ref(&self) -> Result<&BlockArchiveBackend<E>, String> {
@@ -1035,13 +1239,6 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
         self.block_mmb
             .take()
             .ok_or_else(|| "STORAGE_ENGINE_POISONED: BlockMmb handle missing".into())
-    }
-
-    fn take_ct_mmb(&mut self) -> Result<QtnMmb<E, S>, String> {
-        self.check_not_poisoned()?;
-        self.ct_mmb
-            .take()
-            .ok_or_else(|| "STORAGE_ENGINE_POISONED: CtMmb handle missing".into())
     }
 
     fn take_archive(&mut self) -> Result<BlockArchiveBackend<E>, String> {
@@ -1084,25 +1281,39 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
         self.try_block_mmb_leaves().unwrap_or(0)
     }
 
-    /// Current `CtMmb::root()` (`inactive_peaks = 0`).
+    /// Current unified dual-track `MtcTiledLogStore::ct_mmb_root()` (`W4.2`, bit-for-bit identical
+    /// across standalone `QuantumTrustChain` and Simplex `QtnStorageEngine`).
     pub fn ct_mmb_root(&self) -> Result<Sha256Digest, String> {
-        self.ct_mmb_root_with_inactive(0)
-    }
-
-    /// `CtMmb::root()` with leading `inactive_peaks` folded into a single prefix accumulator
-    /// (`RFC-002 §2.1 Pillar 1`, >100-day expired CT window folding).
-    pub fn ct_mmb_root_with_inactive(&self, inactive_peaks: usize) -> Result<Sha256Digest, String> {
-        self.try_ct_mmb_ref()?
-            .root(&self.hasher, inactive_peaks)
-            .map_err(|e| format!("CtMmb root(inactive={inactive_peaks}) failed: {e}"))
+        self.check_not_poisoned()?;
+        Ok(Sha256Digest::from(self.mtc_store.ct_mmb_root()))
     }
 
     pub fn try_ct_mmb_leaves(&self) -> Result<u64, String> {
-        Ok(*self.try_ct_mmb_ref()?.leaves())
+        self.check_not_poisoned()?;
+        Ok(self.mtc_store.inner().total_active_entries())
     }
 
     pub fn ct_mmb_leaves(&self) -> u64 {
         self.try_ct_mmb_leaves().unwrap_or(0)
+    }
+
+    #[inline]
+    pub fn mtc_tiled_store(&self) -> &MtcTiledLogStore {
+        &self.mtc_store
+    }
+
+    /// Serves a static `C2SP mtc-tlog@v0.2.0` + `tlog-tiles@v1.0.0` resource (`checkpoint`,
+    /// `landmarks`, `tile/<L>/...`, `tile/entries/...`).
+    pub fn serve_mtc_http_resource(
+        &self,
+        track: MtcCaTrack,
+        log_number: u16,
+        subpath: &str,
+        now_unix: u64,
+    ) -> Result<(&'static str, bool, Vec<u8>), String> {
+        self.check_not_poisoned()?;
+        self.mtc_store
+            .serve_http_resource(track, log_number, subpath, now_unix)
     }
 
     pub fn commit_anchor(&self) -> Option<&CommitAnchor> {
@@ -1178,28 +1389,8 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
         }
 
         let full_delta = genesis_chain.export_full_state_delta();
-        if !full_delta.appended_ct_records.is_empty() {
-            let mmb = self.take_ct_mmb()?;
-            let mut batch = mmb.new_batch();
-            for rec in &full_delta.appended_ct_records {
-                batch = batch.add(&self.hasher, &rec.canonical_bytes());
-            }
-            let merkleized = batch.merkleize(mmb.mem(), &self.hasher);
-            let mmb = match mmb.apply_batch(&merkleized) {
-                Ok(m) => m,
-                Err(e) => {
-                    self.poisoned = true;
-                    return Err(format!("CtMmb genesis apply_batch failed: {e}"));
-                }
-            };
-            match mmb.sync().await {
-                Ok(m) => self.ct_mmb = Some(m),
-                Err(e) => {
-                    self.poisoned = true;
-                    return Err(format!("CtMmb genesis sync failed: {e}"));
-                }
-            }
-        }
+        self.append_mtc_entries_durable(&full_delta.appended_mtc_entries)
+            .await?;
 
         let ct_mmb_leaves = self.try_ct_mmb_leaves()?;
         let ct_mmb_root_arr: [u8; 32] = self.ct_mmb_root()?.into();
@@ -1302,6 +1493,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
             }
         }
         chain.restore_from_state_entries(&static_anchor, *anchor.header_hash, entries)?;
+        chain.cert_registry.mtc_logs = self.mtc_store.inner().clone();
         Ok(Some(anchor))
     }
 
@@ -1324,21 +1516,16 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
 
         let (
             mut qmdb_unmerkleized,
-            mut ct_unmerkleized,
+            mut mtc_frontier,
             parent_block_mmb_batch,
             parent_block_mmb_leaves,
             block_mmb_root_arr,
         ) = if height == committed_height + 1 && parent_simplex_digest == committed_digest {
             let b_root: [u8; 32] = self.block_mmb_root()?.into();
             let b_leaves = self.try_block_mmb_leaves()?;
-            let ct_mmb = self.try_ct_mmb_ref()?;
-            let ct_base = merkle_batch::MerkleizedBatch::from_mem_with_strategy(
-                ct_mmb.mem(),
-                ct_mmb.strategy().clone(),
-            );
             (
                 self.try_db_ref()?.new_batch(),
-                ct_base.new_batch(),
+                self.mtc_store.inner().frontier(),
                 None,
                 b_leaves,
                 b_root,
@@ -1358,7 +1545,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
             let b_leaves = *parent.post_block_mmb_batch.leaves();
             (
                 parent.qmdb_batch.new_batch::<Sha256>(),
-                parent.ct_mmb_batch.new_batch(),
+                parent.post_mtc_frontier,
                 Some(Arc::clone(&parent.post_block_mmb_batch)),
                 b_leaves,
                 b_root,
@@ -1367,14 +1554,9 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
             // Genesis-only fallback when height == 1 on an unseeded or freshly opened store.
             let b_root: [u8; 32] = self.block_mmb_root()?.into();
             let b_leaves = self.try_block_mmb_leaves()?;
-            let ct_mmb = self.try_ct_mmb_ref()?;
-            let ct_base = merkle_batch::MerkleizedBatch::from_mem_with_strategy(
-                ct_mmb.mem(),
-                ct_mmb.strategy().clone(),
-            );
             (
                 self.try_db_ref()?.new_batch(),
-                ct_base.new_batch(),
+                self.mtc_store.inner().frontier(),
                 None,
                 b_leaves,
                 b_root,
@@ -1388,17 +1570,11 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
             ));
         };
 
-        let has_ct_appends = !delta.appended_ct_records.is_empty();
-        for rec in &delta.appended_ct_records {
-            ct_unmerkleized = ct_unmerkleized.add(&self.hasher, &rec.canonical_bytes());
+        for (track, entry) in &delta.appended_mtc_entries {
+            mtc_frontier.append_entry(*track, entry)?;
         }
-        let ct_mmb_batch =
-            ct_unmerkleized.merkleize(self.try_ct_mmb_ref()?.mem(), &self.hasher);
-        let ct_mmb_leaves = *ct_mmb_batch.leaves();
-        let ct_mmb_root_arr: [u8; 32] = ct_mmb_batch
-            .root(&self.hasher, 0)
-            .map_err(|e| format!("speculative CtMmb root failed: {e}"))?
-            .into();
+        let ct_mmb_leaves = mtc_frontier.total_leaves();
+        let ct_mmb_root_arr: [u8; 32] = mtc_frontier.ct_commitment_root();
 
         let next_block_mmb_leaves = parent_block_mmb_leaves
             .checked_add(1)
@@ -1435,8 +1611,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
                 height,
                 parent_simplex_digest,
                 qmdb_batch,
-                ct_mmb_batch,
-                has_ct_appends,
+                post_mtc_frontier: mtc_frontier,
                 parent_block_mmb_batch,
             },
         );
@@ -1490,8 +1665,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
                 height: prep.height,
                 header_hash,
                 qmdb_batch: prep.qmdb_batch,
-                ct_mmb_batch: prep.ct_mmb_batch,
-                has_ct_appends: prep.has_ct_appends,
+                post_mtc_frontier: prep.post_mtc_frontier,
                 post_block_mmb_batch,
             },
         );
@@ -1624,40 +1798,15 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
         }
 
         // =====================================================================
-        // Step 2: Append ordered `delta.appended_ct_records` to `CtMmb` & sync.
+        // Step 2: Append ordered `delta.appended_mtc_entries` to `MtcTiledLogStore` + journal & sync.
         // =====================================================================
-        if !delta.appended_ct_records.is_empty() {
-            let mmb = self.take_ct_mmb()?;
-            let mmb = match cached.as_ref().filter(|c| c.has_ct_appends) {
-                Some(c) => match mmb.apply_batch(&c.ct_mmb_batch) {
-                    Ok(m) => m,
-                    Err(e) => {
-                        self.poisoned = true;
-                        return Err(format!("CtMmb cached apply_batch failed: {e}"));
-                    }
-                },
-                None => {
-                    let mut batch = mmb.new_batch();
-                    for rec in &delta.appended_ct_records {
-                        batch = batch.add(&self.hasher, &rec.canonical_bytes());
-                    }
-                    let merkleized = batch.merkleize(mmb.mem(), &self.hasher);
-                    match mmb.apply_batch(&merkleized) {
-                        Ok(m) => m,
-                        Err(e) => {
-                            self.poisoned = true;
-                            return Err(format!("CtMmb apply_batch failed: {e}"));
-                        }
-                    }
-                }
-            };
-            match mmb.sync().await {
-                Ok(m) => self.ct_mmb = Some(m),
-                Err(e) => {
-                    self.poisoned = true;
-                    return Err(format!("CtMmb sync failed: {e}"));
-                }
-            }
+        self.append_mtc_entries_durable(&delta.appended_mtc_entries)
+            .await?;
+        if let Some(ref c) = cached {
+            debug_assert_eq!(
+                self.mtc_store.ct_mmb_root(),
+                c.post_mtc_frontier.ct_commitment_root()
+            );
         }
 
         let block_mmb_leaves = self.try_block_mmb_leaves()?;
@@ -2005,7 +2154,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
             }
             keys.push(key);
             if let Some(spec) = &e.spec {
-                let k = qtn_core::smt_ct::cert_smt_key(
+                let k = qtn_core::mtc_plants::cert_smt_key(
                     &spec.issuer_ski,
                     &spec.registration.serial_bytes,
                 );
@@ -2178,55 +2327,56 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
         })
     }
 
-    /// Generates an `O(log N)` `CtMmb` inclusion proof for CT leaf `leaf_idx`.
-    pub async fn prove_ct_inclusion(&self, leaf_idx: u64) -> Result<QtnMmbProof, String> {
-        self.prove_ct_inclusion_with_inactive(leaf_idx, 0).await
-    }
-
-    pub async fn prove_ct_inclusion_with_inactive(
+    /// Generates an atomically anchored IETF PLANTS (`draft-09` §4.4 / RFC 9162) subtree inclusion
+    /// proof for `(track, leaf_idx)` against `anchor.ct_mmb_root`.
+    pub async fn prove_mtc_inclusion_anchored(
         &self,
+        track: MtcCaTrack,
         leaf_idx: u64,
-        inactive_peaks: usize,
-    ) -> Result<QtnMmbProof, String> {
-        self.try_ct_mmb_ref()?
-            .proof(&self.hasher, MmbLocation::new(leaf_idx), inactive_peaks)
-            .await
-            .map_err(|e| format!("CtMmb proof({leaf_idx}, inactive={inactive_peaks}) failed: {e}"))
-    }
-
-    /// Generates an atomically anchored `CtMmb` inclusion proof paired with `anchor` and
-    /// `block_record`. When `inactive_peaks == 0`, `root` matches `block_record.summary.ct_mmb_root_hex`
-    /// verbatim.
-    pub async fn prove_ct_inclusion_anchored(
-        &self,
-        leaf_idx: u64,
-        inactive_peaks: usize,
-    ) -> Result<AnchoredMmbProof, String> {
+    ) -> Result<AnchoredMtcInclusionProof, String> {
         self.check_not_poisoned()?;
         let anchor = self
             .commit_anchor
             .clone()
             .ok_or_else(|| "store has no committed anchor yet".to_string())?;
-        let proof = self
-            .prove_ct_inclusion_with_inactive(leaf_idx, inactive_peaks)
-            .await?;
-        let root = self.ct_mmb_root_with_inactive(inactive_peaks)?;
-        if inactive_peaks == 0 && <[u8; 32]>::from(root) != *anchor.ct_mmb_root {
+        if self.mtc_store.ct_mmb_root() != *anchor.ct_mmb_root {
             return Err("ct_mmb_root diverged from CommitAnchor".into());
         }
+        let log = self.mtc_store.current_log(track);
+        let tree_size = log.tree_size();
+        if leaf_idx >= tree_size {
+            return Err(format!(
+                "MTC leaf_idx {leaf_idx} >= {} tree_size {tree_size}",
+                track.slug()
+            ));
+        }
+        let entry = log.get_entry(leaf_idx)?;
+        let encoded_entry = entry.encode()?;
+        let inclusion_proof = log.build_inclusion_proof(0, tree_size, leaf_idx)?;
+        let sibling_track = match track {
+            MtcCaTrack::TrackAPublicWebPki => MtcCaTrack::TrackBSovereignAgent,
+            MtcCaTrack::TrackBSovereignAgent => MtcCaTrack::TrackAPublicWebPki,
+        };
+        let sib_log = self.mtc_store.current_log(sibling_track);
         let block_record = if anchor.height > 0 {
             self.get_block_record(anchor.height).await?
         } else {
             None
         };
-        Ok(AnchoredMmbProof {
+        Ok(AnchoredMtcInclusionProof {
             anchor,
             block_record,
+            pen: self.mtc_store.pen(),
+            track,
+            log_number: log.log_number,
             leaf_idx,
-            inactive_peaks,
-            root,
-            anchored_to_header_root: inactive_peaks == 0,
-            proof_bytes: proof.encode().to_vec(),
+            tree_size,
+            track_root_hash: log.root_hash(),
+            sibling_track_log_number: sib_log.log_number,
+            sibling_track_tree_size: sib_log.tree_size(),
+            sibling_track_root_hash: sib_log.root_hash(),
+            encoded_entry,
+            inclusion_proof,
         })
     }
 
@@ -2293,28 +2443,8 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
             leaf_idx
         };
 
-        if !delta.appended_ct_records.is_empty() {
-            let mmb = self.take_ct_mmb()?;
-            let mut batch = mmb.new_batch();
-            for rec in &delta.appended_ct_records {
-                batch = batch.add(&self.hasher, &rec.canonical_bytes());
-            }
-            let merkleized = batch.merkleize(mmb.mem(), &self.hasher);
-            let mmb = match mmb.apply_batch(&merkleized) {
-                Ok(m) => m,
-                Err(e) => {
-                    self.poisoned = true;
-                    return Err(format!("Window A CtMmb apply failed: {e}"));
-                }
-            };
-            match mmb.sync().await {
-                Ok(m) => self.ct_mmb = Some(m),
-                Err(e) => {
-                    self.poisoned = true;
-                    return Err(format!("Window A CtMmb sync failed: {e}"));
-                }
-            }
-        }
+        self.append_mtc_entries_durable(&delta.appended_mtc_entries)
+            .await?;
 
         let rec = StoredBlockRecord {
             summary: blk.to_summary("window-a-uncommitted"),
@@ -2383,28 +2513,8 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
             leaf_idx
         };
 
-        if !delta.appended_ct_records.is_empty() {
-            let mmb = self.take_ct_mmb()?;
-            let mut batch = mmb.new_batch();
-            for rec in &delta.appended_ct_records {
-                batch = batch.add(&self.hasher, &rec.canonical_bytes());
-            }
-            let merkleized = batch.merkleize(mmb.mem(), &self.hasher);
-            let mmb = match mmb.apply_batch(&merkleized) {
-                Ok(m) => m,
-                Err(e) => {
-                    self.poisoned = true;
-                    return Err(format!("Window B CtMmb apply failed: {e}"));
-                }
-            };
-            match mmb.sync().await {
-                Ok(m) => self.ct_mmb = Some(m),
-                Err(e) => {
-                    self.poisoned = true;
-                    return Err(format!("Window B CtMmb sync failed: {e}"));
-                }
-            }
-        }
+        self.append_mtc_entries_durable(&delta.appended_mtc_entries)
+            .await?;
 
         let block_mmb_leaves = self.try_block_mmb_leaves()?;
         let ct_mmb_leaves = self.try_ct_mmb_leaves()?;
@@ -2489,10 +2599,13 @@ mod tests {
         },
         dkg::run_distributed_keygen,
         fast_plane::FastConsensusPlane,
+        mtc_plants::{
+            cert_smt_key, encode_mtc_serial, CertLifecycleStatus, CertRegistryLedger, CtCertRecord,
+            TbsCertLogEntryParams, DER_ALG_ID_ML_DSA_65,
+        },
         p2p_node::{spawn_replica_tcp_daemon, NetworkedP2pCluster},
         pq_vetkd::run_pq_vetkd_dkg,
         shamir::setup_pairwise_prf_network,
-        smt_ct::{cert_smt_key, CertLifecycleStatus, CtCertRecord},
         system_ops::SystemOp,
     };
     use rand::SeedableRng;
@@ -2525,7 +2638,7 @@ mod tests {
         ));
         let fast = FastConsensusPlane::bootstrap(2, 3, &mut rng);
         let mut chain = QuantumTrustChain::new(
-            qtn_core::smt_ct::SparseMerklePkiTree::new(),
+            CertRegistryLedger::new(),
             fast,
             cluster,
             tr,
@@ -2593,7 +2706,28 @@ mod tests {
                 Some(&alice_sk),
                 None,
             );
-            let serial = vec![0x01, 0x02, 0x03, 0x04];
+            let track_a = MtcCaTrack::TrackAPublicWebPki;
+            let tbs_a = (TbsCertLogEntryParams {
+                issuer_ca_id: track_a.ca_id(QTN_DEFAULT_PEN),
+                track: track_a,
+                not_before_unix: 1_750_000_000,
+                not_after_unix: 1_750_600_000,
+                common_name: "storage.qtn.network".into(),
+                dns_sans: vec!["storage.qtn.network".into()],
+                ip_sans: vec![],
+                uri_sans: vec![],
+                email_sans: vec![],
+                spki_alg_tlv: DER_ALG_ID_ML_DSA_65.to_vec(),
+                spki_sha256: [0x33; 32],
+                subject_key_id: None,
+                authority_key_id: None,
+                aia_ca_issuers_url: None,
+            })
+            .encode_entry()
+            .unwrap();
+            let entry_a = MtcLogEntry::new_tbs_cert(tbs_a);
+            let serial_u64 = encode_mtc_serial(1, 0).unwrap();
+            let serial = serial_u64.to_be_bytes().to_vec();
             let smt_key = cert_smt_key(&chain.ica_ski, &serial);
             let ct_rec = CtCertRecord {
                 serial_bytes: serial.clone().into(),
@@ -2604,17 +2738,16 @@ mod tests {
                 expires_at_height: 10_000,
                 status: CertLifecycleStatus::Active,
             };
-            let sys_ops = vec![
-                SystemOp::UpsertCertRecord {
-                    record_key: ByteArray::new(smt_key),
-                    record: ct_rec.clone(),
-                    height: 1,
-                },
-                SystemOp::SetCertOwner {
-                    serial_be: serial.into(),
-                    owner: alice,
-                },
-            ];
+            let sys_ops = vec![SystemOp::AppendMtcLogEntry {
+                track: track_a,
+                expected_log_number: 1,
+                expected_index: 0,
+                entry_tls: ByteBuf::from(entry_a.encode().unwrap()),
+                record_key: ByteArray::new(smt_key),
+                height: 1,
+                record: ct_rec.clone(),
+                owner: alice,
+            }];
 
             let prepared1 = chain
                 .prepare_simplex_block(proposer, 1, 2_000, 1, [0x77; 32], sys_ops, vec![tx1])
@@ -2679,7 +2812,7 @@ mod tests {
                 "unissued certificate serial must produce valid ExclusionProof"
             );
 
-            // Verify BlockMmb & CtMmb BackwardFold inclusion proofs!
+            // Verify BlockMmb BackwardFold & Dual-Track MtcTiledLogStore RFC 9162 inclusion proofs!
             let b_proof = store.prove_block_inclusion(0).await.unwrap();
             assert!(
                 QtnStorageEngine::<deterministic::Context>::verify_mmb_inclusion(
@@ -2689,15 +2822,11 @@ mod tests {
                     &summary1.block_mmb_root,
                 )
             );
-            let ct_proof = store.prove_ct_inclusion(0).await.unwrap();
-            assert!(
-                QtnStorageEngine::<deterministic::Context>::verify_mmb_inclusion(
-                    &ct_proof,
-                    0,
-                    &ct_rec.canonical_bytes(),
-                    &summary1.ct_mmb_root,
-                )
-            );
+            let mtc_proof = store.prove_mtc_inclusion_anchored(track_a, 0).await.unwrap();
+            let verified_entry = mtc_proof.verify_against_ct_root(&blk1.ct_mmb_root).unwrap();
+            assert_eq!(verified_entry, entry_a);
+            // Unified ct_mmb_root invariant: standalone chain.cert_registry.root() == Simplex ct_mmb_root!
+            assert_eq!(chain.cert_registry.root(), blk1.ct_mmb_root);
 
             // Single-hop BlockArchive lookups by height & Simplex digest!
             let by_h = store.get_block_record(1).await.unwrap().unwrap();
@@ -2728,11 +2857,12 @@ mod tests {
             assert_eq!(restored_chain.height, chain.height);
             assert_eq!(restored_chain.accounts[&alice], chain.accounts[&alice]);
             assert_eq!(restored_chain.v8_state_root(), chain.v8_state_root());
+            assert_eq!(restored_chain.cert_registry.root(), chain.cert_registry.root());
         });
     }
 
     #[test]
-    fn global_state_stays_constant_size_and_same_block_ct_issue_revoke_emits_two_leaves() {
+    fn global_state_stays_constant_size_and_dual_track_mtc_appends_plus_revocation() {
         let runner = deterministic::Runner::seeded(0x90DB_0003);
         runner.start(|context| async move {
             let mut chain = make_small_chain(77);
@@ -2765,11 +2895,53 @@ mod tests {
                 .await
                 .unwrap();
 
-            // Block 1: Issue AND revoke the same certificate within a single block.
-            let serial = vec![0xDE, 0xAD, 0xBE, 0xEF];
-            let smt_key = cert_smt_key(&chain.ica_ski, &serial);
+            // Block 1: Append Track A + Track B MTC entries AND revoke Track A entry in the same block!
+            let track_a = MtcCaTrack::TrackAPublicWebPki;
+            let track_b = MtcCaTrack::TrackBSovereignAgent;
+            let entry_a = MtcLogEntry::new_tbs_cert(
+                (TbsCertLogEntryParams {
+                    issuer_ca_id: track_a.ca_id(QTN_DEFAULT_PEN),
+                    track: track_a,
+                    not_before_unix: 1_750_000_000,
+                    not_after_unix: 1_750_600_000,
+                    common_name: "same-block.qtn.network".into(),
+                    dns_sans: vec!["same-block.qtn.network".into()],
+                    ip_sans: vec![],
+                    uri_sans: vec![],
+                    email_sans: vec![],
+                    spki_alg_tlv: DER_ALG_ID_ML_DSA_65.to_vec(),
+                    spki_sha256: [0x44; 32],
+                    subject_key_id: None,
+                    authority_key_id: None,
+                    aia_ca_issuers_url: None,
+                })
+                .encode_entry()
+                .unwrap(),
+            );
+            let entry_b = MtcLogEntry::new_tbs_cert(
+                (TbsCertLogEntryParams {
+                    issuer_ca_id: track_b.ca_id(QTN_DEFAULT_PEN),
+                    track: track_b,
+                    not_before_unix: 1_750_000_000,
+                    not_after_unix: 1_750_600_000,
+                    common_name: "agent-b.qtn.network".into(),
+                    dns_sans: vec![],
+                    ip_sans: vec![],
+                    uri_sans: vec![format!("qtn://{alice}/agent-1")],
+                    email_sans: vec![],
+                    spki_alg_tlv: DER_ALG_ID_ML_DSA_65.to_vec(),
+                    spki_sha256: [0x45; 32],
+                    subject_key_id: None,
+                    authority_key_id: None,
+                    aia_ca_issuers_url: None,
+                })
+                .encode_entry()
+                .unwrap(),
+            );
+            let serial_a = encode_mtc_serial(1, 0).unwrap().to_be_bytes().to_vec();
+            let smt_key = cert_smt_key(&chain.ica_ski, &serial_a);
             let issued = CtCertRecord {
-                serial_bytes: serial.clone().into(),
+                serial_bytes: serial_a.clone().into(),
                 subject_dn: "CN=same-block.qtn.network".into(),
                 spki_sha256: ByteArray::new([0x44; 32]),
                 logged_at_height: 1,
@@ -2777,18 +2949,44 @@ mod tests {
                 expires_at_height: 10_000,
                 status: CertLifecycleStatus::Active,
             };
+            let serial_b =
+                encode_mtc_serial(qtn_core::mtc_plants::TRACK_B_INITIAL_LOG_NUMBER, 0)
+                    .unwrap()
+                    .to_be_bytes()
+                    .to_vec();
+            let issued_b = CtCertRecord {
+                serial_bytes: serial_b.clone().into(),
+                subject_dn: "CN=agent-b.qtn.network".into(),
+                spki_sha256: ByteArray::new([0x45; 32]),
+                logged_at_height: 1,
+                updated_at_height: 1,
+                expires_at_height: 10_000,
+                status: CertLifecycleStatus::Active,
+            };
+            let smt_key_b = cert_smt_key(&chain.ica_ski, &serial_b);
             let revoked = CtCertRecord {
                 status: CertLifecycleStatus::Revoked { reason_code: 1 },
                 ..issued.clone()
             };
             let sys_ops = vec![
-                SystemOp::UpsertCertRecord {
+                SystemOp::AppendMtcLogEntry {
+                    track: track_a,
+                    expected_log_number: 1,
+                    expected_index: 0,
+                    entry_tls: ByteBuf::from(entry_a.encode().unwrap()),
                     record_key: ByteArray::new(smt_key),
-                    record: issued.clone(),
                     height: 1,
+                    record: issued.clone(),
+                    owner: alice,
                 },
-                SystemOp::SetCertOwner {
-                    serial_be: serial.into(),
+                SystemOp::AppendMtcLogEntry {
+                    track: track_b,
+                    expected_log_number: qtn_core::mtc_plants::TRACK_B_INITIAL_LOG_NUMBER,
+                    expected_index: 0,
+                    entry_tls: ByteBuf::from(entry_b.encode().unwrap()),
+                    record_key: ByteArray::new(smt_key_b),
+                    height: 1,
+                    record: issued_b,
                     owner: alice,
                 },
                 SystemOp::RevokeCertRecord {
@@ -2801,13 +2999,7 @@ mod tests {
             let prep = chain
                 .prepare_simplex_block(proposer, 1, 2_000, 1, [0x99; 32], sys_ops, vec![])
                 .unwrap();
-            assert_eq!(
-                prep.state_delta().appended_ct_records.len(),
-                2,
-                "same-block issue + revoke must emit BOTH ordered CtMmb leaves"
-            );
-            assert_eq!(prep.state_delta().appended_ct_records[0], issued);
-            assert_eq!(prep.state_delta().appended_ct_records[1], revoked);
+            assert_eq!(prep.state_delta().appended_mtc_entries.len(), 2);
 
             let (tok1, c1) = store
                 .prepare_speculative_block(genesis_digest, 1, prep.state_delta())
@@ -2834,22 +3026,19 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(sum1.ct_mmb_leaves, 2);
+            assert_eq!(<[u8; 32]>::from(sum1.ct_mmb_root), chain.cert_registry.root());
 
-            // Both CT leaves must verify against CtMmb::root(), while QtnStateDb active CERT is Revoked.
-            let p0 = store.prove_ct_inclusion(0).await.unwrap();
-            let p1 = store.prove_ct_inclusion(1).await.unwrap();
-            assert!(QtnStorageEngine::<deterministic::Context>::verify_mmb_inclusion(
-                &p0,
-                0,
-                &issued.canonical_bytes(),
-                &sum1.ct_mmb_root,
-            ));
-            assert!(QtnStorageEngine::<deterministic::Context>::verify_mmb_inclusion(
-                &p1,
-                1,
-                &revoked.canonical_bytes(),
-                &sum1.ct_mmb_root,
-            ));
+            // Both Track A and Track B MTC leaves verify against sum1.ct_mmb_root!
+            let pa = store.prove_mtc_inclusion_anchored(track_a, 0).await.unwrap();
+            let pb = store.prove_mtc_inclusion_anchored(track_b, 0).await.unwrap();
+            assert_eq!(
+                pa.verify_against_ct_root(&blk1.ct_mmb_root).unwrap(),
+                entry_a
+            );
+            assert_eq!(
+                pb.verify_against_ct_root(&blk1.ct_mmb_root).unwrap(),
+                entry_b
+            );
             let active_cert = store.get_cert_state(&smt_key).await.unwrap().unwrap();
             assert_eq!(active_cert.record, revoked);
 

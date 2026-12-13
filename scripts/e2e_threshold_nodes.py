@@ -140,6 +140,8 @@ def run(directory):
         health = fetch(signer, "/health")
         assert health["wal_frame_bytes"] == 128 and not health["signing_ready"]
         assert fetch(edge, "/chain/status")["height"] >= 2
+        assert b"0 0" in fetch(edge, "/mtc/track-a/1/landmarks")
+        assert b"0 0" in fetch(edge, "/mtc/track-b/32769/landmarks")
         assert len(fetch(rpc[1], "/rpc/threshold/head", secrets.token_bytes(64))) >= 3309
         for route in ("/chain/threshold", "/chain/threshold/order"):
             try:

@@ -13,7 +13,7 @@
 use crate::chain_kernel::{AccountId, AccountState, FinalizedPublicBlock, StateRootInputs};
 use crate::fast_plane::{ConsensusBlockSignature, ConsensusPublicKey, ConsensusPurpose};
 use crate::ring::ct_eq_bytes;
-use crate::smt_ct::Hash256;
+use crate::mtc_plants::Hash256;
 use crate::state_delta::{
     acct_state_key, decode_state_db_entry, encode_acct_value, verify_standalone_v8_state_proof,
     DecodedStateEntry, V8StateProof,

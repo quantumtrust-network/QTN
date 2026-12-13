@@ -1,0 +1,1264 @@
+//! Dual-Track MTC Certificate Registry Ledger & Zero-Clone Incremental Overlays (`W4.1` + `W4.2`).
+//!
+//! Replaces `SparseMerklePkiTree` (`smt_ct.rs`) and legacy `"QTCT"` `mtc_cqrp.rs` with:
+//! 1. **`CertRegistryLedger`**: Authoritative certificate lifecycle registry (`PendingIssuance`,
+//!    `CanceledIssuance`, `Active`, `Revoked`) maintaining **`O(1)` `active_count` and
+//!    `revoked_count` counters** alongside the dual-track height-8 `C2SP mtc-tlog@v0.2.0`
+//!    [`MtcDualTrackTiledStore`]. Its `root()` commits directly to the unified 32-byte
+//!    `ct_mmb_root` (`QTN-MTC-DUAL-TRACK-ROOT-V3|`).
+//! 2. **Zero-Clone Copy-on-Write Block Staging Overlays** ([`OverlayMap`], [`OverlaySet`],
+//!    [`CertRegistryOverlay`], [`RewardLedgerOverlay`]): Eliminates every per-block full-table
+//!    `.clone()` in `QuantumTrustChain::execute_tx_block_stage123`.
+
+use crate::account_id::AccountId;
+use crate::mtc_plants::tiled_log::{MtcDualTrackFrontier, MtcDualTrackTiledStore};
+use crate::mtc_plants::{MtcCaTrack, MtcLogEntry, QTN_DEFAULT_PEN};
+use crate::rewards::{StakingRewardBalance, StakingRewardLedger};
+use cbor2::Cbor;
+use core::borrow::Borrow;
+use core::cmp::Ordering;
+use core::iter::Peekable;
+use core::ops::Index;
+use serde_bytes::{ByteArray, ByteBuf};
+use sha3::{Digest, Sha3_256};
+use std::collections::{btree_map, BTreeMap, BTreeSet};
+
+pub type Hash256 = [u8; 32];
+pub type Bytes32 = ByteArray<32>;
+
+/// Chrome CQRP / CA/B BR short-lived certificate window in 2-second consensus slots (`7 days = 302,400` slots).
+pub const CHROME_CQRP_SHORTLIVED_BLOCKS: u64 = (7 * 86_400) / 2;
+
+/// Default end-entity certificate lifetime in 2-second consensus slots (`90 days = 3,888,000` slots).
+pub const DEFAULT_LEAF_VALIDITY_BLOCKS: u64 = (90 * 86_400) / 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Cbor)]
+pub enum CertLifecycleStatus {
+    PendingIssuance {
+        #[cbor(key = 2)]
+        call_id: u64,
+    },
+    /// A terminal registration, never an issued certificate or a CRL entry.
+    CanceledIssuance {
+        #[cbor(key = 2)]
+        call_id: u64,
+        #[cbor(key = 1)]
+        reason_code: u8,
+    },
+    Active,
+    Revoked {
+        #[cbor(key = 1)]
+        reason_code: u8,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct CtCertRecord {
+    #[cbor(key = 1)]
+    pub serial_bytes: ByteBuf,
+    #[cbor(key = 2)]
+    pub subject_dn: String,
+    #[cbor(key = 3)]
+    pub spki_sha256: Bytes32,
+    #[cbor(key = 4)]
+    pub logged_at_height: u64,
+    #[cbor(key = 5)]
+    pub updated_at_height: u64,
+    /// Protocol-committed expiry block height (bound into `leaf_hash()`).
+    #[cbor(key = 6)]
+    pub expires_at_height: u64,
+    #[cbor(key = 7)]
+    pub status: CertLifecycleStatus,
+}
+
+impl CtCertRecord {
+    pub fn canonical_bytes(&self) -> Vec<u8> {
+        assert!(
+            self.serial_bytes.len() <= u8::MAX as usize,
+            "certificate serial length exceeds 255 bytes"
+        );
+        let subj = self.subject_dn.as_bytes();
+        assert!(
+            subj.len() <= u16::MAX as usize,
+            "subject_dn length exceeds 65535 bytes"
+        );
+        let mut out = Vec::with_capacity(144);
+        out.extend_from_slice(b"QTN-CT-LEAF-V3|");
+        out.push(self.serial_bytes.len() as u8);
+        out.extend_from_slice(&self.serial_bytes);
+        out.extend_from_slice(&(subj.len() as u16).to_be_bytes());
+        out.extend_from_slice(subj);
+        out.extend_from_slice(&*self.spki_sha256);
+        out.extend_from_slice(&self.logged_at_height.to_be_bytes());
+        out.extend_from_slice(&self.updated_at_height.to_be_bytes());
+        out.extend_from_slice(&self.expires_at_height.to_be_bytes());
+        match self.status {
+            CertLifecycleStatus::PendingIssuance { call_id } => {
+                out.push(0x03);
+                out.extend_from_slice(&call_id.to_be_bytes());
+            }
+            CertLifecycleStatus::CanceledIssuance {
+                call_id,
+                reason_code,
+            } => {
+                out.push(0x04);
+                out.extend_from_slice(&call_id.to_be_bytes());
+                out.push(reason_code);
+            }
+            CertLifecycleStatus::Active => {
+                out.push(0x01);
+                out.push(0x00);
+            }
+            CertLifecycleStatus::Revoked { reason_code } => {
+                out.push(0x02);
+                out.push(reason_code);
+            }
+        }
+        out
+    }
+
+    pub fn leaf_hash(&self) -> Hash256 {
+        let mut h = Sha3_256::new();
+        h.update([0x00]);
+        h.update(self.canonical_bytes());
+        h.finalize().into()
+    }
+}
+
+/// Deterministic 32-byte primary key for `QtnStateDb` `CERT` namespace & `CertRegistryLedger`.
+pub fn cert_smt_key(issuer_ski: &[u8; 20], serial_bytes: &[u8]) -> Hash256 {
+    let mut h = Sha3_256::new();
+    h.update(b"QTN-SMT-KEY-V1|");
+    h.update(issuer_ski);
+    h.update(serial_bytes);
+    h.finalize().into()
+}
+
+/// Canonical RFC 8949 CBOR snapshot of [`CertRegistryLedger`] (zero `*_hex` fields).
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct CertRegistrySnapshot {
+    #[cbor(key = 1)]
+    pub block_height: u64,
+    #[cbor(key = 2)]
+    pub expected_root: Bytes32,
+    #[cbor(key = 3)]
+    pub records: Vec<(Bytes32, CtCertRecord)>,
+    #[cbor(key = 4)]
+    #[serde(default)]
+    pub revocation_dates: Vec<(Bytes32, String)>,
+    /// Ordered `(track_u8, mtc_log_entry_tls_bytes)` across Track A (`1`) and Track B (`2`).
+    #[cbor(key = 5)]
+    #[serde(default)]
+    pub mtc_entries: Vec<(u8, ByteBuf)>,
+}
+
+/// Dual-Track IETF PLANTS MTC & X.509 Certificate Lifecycle Registry with `O(1)` statistics.
+#[derive(Clone, Debug)]
+pub struct CertRegistryLedger {
+    pub block_height: u64,
+    pub records: BTreeMap<Hash256, CtCertRecord>,
+    pub revocation_dates: BTreeMap<Hash256, String>,
+    active_count: u64,
+    revoked_count: u64,
+    pub mtc_logs: MtcDualTrackTiledStore,
+}
+
+impl PartialEq for CertRegistryLedger {
+    fn eq(&self, other: &Self) -> bool {
+        self.block_height == other.block_height
+            && self.active_count == other.active_count
+            && self.revoked_count == other.revoked_count
+            && self.records == other.records
+            && self.revocation_dates == other.revocation_dates
+            && self.root() == other.root()
+    }
+}
+
+impl Eq for CertRegistryLedger {}
+
+impl Default for CertRegistryLedger {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CertRegistryLedger {
+    pub fn new() -> Self {
+        Self::with_pen(QTN_DEFAULT_PEN)
+    }
+
+    pub fn with_pen(pen: u64) -> Self {
+        Self {
+            block_height: 0,
+            records: BTreeMap::new(),
+            revocation_dates: BTreeMap::new(),
+            active_count: 0,
+            revoked_count: 0,
+            mtc_logs: MtcDualTrackTiledStore::new_in_memory(pen),
+        }
+    }
+
+    /// `O(1)` count of currently `Active` certificates.
+    #[inline]
+    pub const fn active_count(&self) -> u64 {
+        self.active_count
+    }
+
+    /// `O(1)` count of `Revoked` certificates (excluding `CanceledIssuance` reservations).
+    #[inline]
+    pub const fn revoked_count(&self) -> u64 {
+        self.revoked_count
+    }
+
+    #[inline]
+    pub(crate) fn sync_counts_to(&mut self, active: u64, revoked: u64) {
+        self.active_count = active;
+        self.revoked_count = revoked;
+    }
+
+    /// Unified 32-byte `ct_mmb_root` committing the dual-track `C2SP mtc-tlog` tree heads.
+    #[inline]
+    pub fn root(&self) -> Hash256 {
+        self.mtc_logs.ct_commitment_root()
+    }
+
+    /// Compact `Copy` (`3,104 B`) speculative dual-track peak frontier.
+    #[inline]
+    pub fn frontier(&self) -> MtcDualTrackFrontier {
+        self.mtc_logs.frontier()
+    }
+
+    fn adjust_counts_for_transition(
+        active_count: &mut u64,
+        revoked_count: &mut u64,
+        old_status: Option<CertLifecycleStatus>,
+        new_status: CertLifecycleStatus,
+    ) {
+        match old_status {
+            Some(CertLifecycleStatus::Active) => {
+                *active_count = active_count.saturating_sub(1);
+            }
+            Some(CertLifecycleStatus::Revoked { .. }) => {
+                *revoked_count = revoked_count.saturating_sub(1);
+            }
+            _ => {}
+        }
+        match new_status {
+            CertLifecycleStatus::Active => {
+                *active_count = active_count.saturating_add(1);
+            }
+            CertLifecycleStatus::Revoked { .. } => {
+                *revoked_count = revoked_count.saturating_add(1);
+            }
+            _ => {}
+        }
+    }
+
+    pub fn upsert_record(&mut self, key: Hash256, record: CtCertRecord, new_height: u64) -> Hash256 {
+        self.block_height = new_height;
+        let new_status = record.status;
+        let old = self.records.insert(key, record).map(|r| r.status);
+        Self::adjust_counts_for_transition(
+            &mut self.active_count,
+            &mut self.revoked_count,
+            old,
+            new_status,
+        );
+        self.root()
+    }
+
+    /// Inserts or updates a certificate record while strictly preventing any revoked or canceled
+    /// entry from transitioning back to `Active`.
+    pub fn try_upsert_record(
+        &mut self,
+        key: Hash256,
+        record: CtCertRecord,
+        new_height: u64,
+    ) -> Result<Hash256, &'static str> {
+        if matches!(
+            self.records.get(&key).map(|r| &r.status),
+            Some(
+                CertLifecycleStatus::Revoked { .. } | CertLifecycleStatus::CanceledIssuance { .. }
+            )
+        ) {
+            return Err("CERT_RECORD_ALREADY_REVOKED: cannot overwrite a revoked certificate record");
+        }
+        Ok(self.upsert_record(key, record, new_height))
+    }
+
+    /// Appends one validated IETF PLANTS `MtcLogEntry` to `track`'s current active log, returning
+    /// `(log_number, index, serial_u64)`.
+    pub fn append_mtc_entry(
+        &mut self,
+        track: MtcCaTrack,
+        entry: &MtcLogEntry,
+        new_height: u64,
+    ) -> Result<(u16, u64, u64), String> {
+        self.block_height = new_height;
+        let (log_no, first_idx, serials) = self
+            .mtc_logs
+            .append_to_current_log(track, std::slice::from_ref(entry))?;
+        Ok((log_no, first_idx, serials[0]))
+    }
+
+    /// Revokes a subscriber certificate record using CA/B BR §7.2.2 subscriber reason codes
+    /// (`{0, 1, 3, 4, 5, 9}`).
+    pub fn revoke_certificate_at(
+        &mut self,
+        key: &Hash256,
+        reason_code: u8,
+        revocation_utc: &str,
+        new_height: u64,
+    ) -> Result<Hash256, &'static str> {
+        if !crate::x509::SUBSCRIBER_REVOCATION_REASONS.contains(&reason_code) {
+            return Err("INVALID_REVOCATION_REASON: allowed reasonCodes are 0, 1, 3, 4, 5, 9");
+        }
+        self.revoke_record_unchecked_reason(key, reason_code, revocation_utc, new_height)
+    }
+
+    /// Revokes a CA certificate record (`{0, 1, 2, 3, 4, 5, 9, 10}`).
+    pub fn revoke_ca_certificate_at(
+        &mut self,
+        key: &Hash256,
+        reason_code: u8,
+        revocation_utc: &str,
+        new_height: u64,
+    ) -> Result<Hash256, &'static str> {
+        const CA_REVOCATION_REASONS: [u8; 8] = [0, 1, 2, 3, 4, 5, 9, 10];
+        if !CA_REVOCATION_REASONS.contains(&reason_code) {
+            return Err(
+                "INVALID_CA_REVOCATION_REASON: allowed CA reasonCodes are 0, 1, 2, 3, 4, 5, 9, 10",
+            );
+        }
+        self.revoke_record_unchecked_reason(key, reason_code, revocation_utc, new_height)
+    }
+
+    fn revoke_record_unchecked_reason(
+        &mut self,
+        key: &Hash256,
+        reason_code: u8,
+        revocation_utc: &str,
+        new_height: u64,
+    ) -> Result<Hash256, &'static str> {
+        if crate::time_util::parse_x509_time(revocation_utc).is_none() {
+            return Err("INVALID_REVOCATION_TIME: expected an RFC 5280 UTCTime/GeneralizedTime");
+        }
+        let mut rec = self
+            .records
+            .get(key)
+            .cloned()
+            .ok_or("certificate not found in CertRegistryLedger")?;
+        rec.status = match rec.status {
+            CertLifecycleStatus::PendingIssuance { call_id } => {
+                if !crate::x509::SUBSCRIBER_REVOCATION_REASONS.contains(&reason_code) {
+                    return Err("invalid cancellation reason");
+                }
+                CertLifecycleStatus::CanceledIssuance {
+                    call_id,
+                    reason_code,
+                }
+            }
+            CertLifecycleStatus::Active => {
+                self.revocation_dates
+                    .insert(*key, revocation_utc.to_string());
+                CertLifecycleStatus::Revoked { reason_code }
+            }
+            _ => return Err("certificate is already revoked or canceled"),
+        };
+        rec.updated_at_height = new_height;
+        Ok(self.upsert_record(*key, rec, new_height))
+    }
+
+    pub fn to_snapshot(&self) -> CertRegistrySnapshot {
+        let mut mtc_entries = Vec::new();
+        for track in [
+            MtcCaTrack::TrackAPublicWebPki,
+            MtcCaTrack::TrackBSovereignAgent,
+        ] {
+            let tag = match track {
+                MtcCaTrack::TrackAPublicWebPki => 1u8,
+                MtcCaTrack::TrackBSovereignAgent => 2u8,
+            };
+            for raw in self.mtc_logs.current_log(track).encoded_entries() {
+                mtc_entries.push((tag, ByteBuf::from(raw.clone())));
+            }
+        }
+        CertRegistrySnapshot {
+            block_height: self.block_height,
+            expected_root: ByteArray::new(self.root()),
+            records: self
+                .records
+                .iter()
+                .map(|(k, v)| (ByteArray::new(*k), v.clone()))
+                .collect(),
+            revocation_dates: self
+                .revocation_dates
+                .iter()
+                .map(|(k, v)| (ByteArray::new(*k), v.clone()))
+                .collect(),
+            mtc_entries,
+        }
+    }
+
+    pub fn from_snapshot(snap: CertRegistrySnapshot) -> Result<Self, String> {
+        let mut ledger = Self::new();
+        for (k, rec) in snap.records {
+            let key = k.into_array();
+            if ledger.records.contains_key(&key) {
+                return Err("duplicate certificate key in CertRegistrySnapshot".into());
+            }
+            ledger.upsert_record(key, rec, snap.block_height);
+        }
+        for (k, dt) in snap.revocation_dates {
+            let key = k.into_array();
+            if !matches!(
+                ledger.records.get(&key).map(|r| r.status),
+                Some(CertLifecycleStatus::Revoked { .. })
+            ) {
+                return Err("revocation_dates references non-revoked certificate record".into());
+            }
+            if crate::time_util::parse_x509_time(&dt).is_none() {
+                return Err("invalid RFC 5280 revocationDate in CertRegistrySnapshot".into());
+            }
+            ledger.revocation_dates.insert(key, dt);
+        }
+        for (track_tag, entry_bytes) in snap.mtc_entries {
+            let track = match track_tag {
+                1 => MtcCaTrack::TrackAPublicWebPki,
+                2 => MtcCaTrack::TrackBSovereignAgent,
+                other => {
+                    return Err(format!(
+                        "invalid MtcCaTrack tag {other} in CertRegistrySnapshot"
+                    ))
+                }
+            };
+            let entry = MtcLogEntry::decode(&entry_bytes)?;
+            ledger.append_mtc_entry(track, &entry, snap.block_height)?;
+        }
+        ledger.block_height = snap.block_height;
+        if ledger.root() != *snap.expected_root {
+            return Err("CertRegistrySnapshot root mismatch (tampered MTC log entries)".into());
+        }
+        Ok(ledger)
+    }
+}
+
+// ============================================================================
+// Zero-Clone Copy-on-Write Overlays (`W4.1`)
+// ============================================================================
+
+/// Read-only certificate registry view implemented for both [`CertRegistryLedger`] and
+/// [`CertRegistryOverlay`] so `CrlOrder` and `supersede_identity_record_key` operate zero-clone.
+pub trait CertRegistryRead {
+    fn cert_get(&self, key: &Hash256) -> Option<&CtCertRecord>;
+    fn cert_revocation_dates_for_each(&self, f: impl FnMut(&Hash256, &str) -> Result<(), String>) -> Result<(), String>;
+}
+
+/// Mutable certificate registry view implemented for both [`CertRegistryLedger`] and
+/// [`CertRegistryOverlay`].
+pub trait CertRegistryWrite: CertRegistryRead {
+    fn cert_revoke_at(
+        &mut self,
+        key: &Hash256,
+        reason_code: u8,
+        revocation_utc: &str,
+        new_height: u64,
+    ) -> Result<Hash256, &'static str>;
+}
+
+impl CertRegistryRead for CertRegistryLedger {
+    #[inline]
+    fn cert_get(&self, key: &Hash256) -> Option<&CtCertRecord> {
+        self.records.get(key)
+    }
+
+    fn cert_revocation_dates_for_each(
+        &self,
+        mut f: impl FnMut(&Hash256, &str) -> Result<(), String>,
+    ) -> Result<(), String> {
+        for (k, v) in &self.revocation_dates {
+            f(k, v)?;
+        }
+        Ok(())
+    }
+}
+
+impl CertRegistryWrite for CertRegistryLedger {
+    #[inline]
+    fn cert_revoke_at(
+        &mut self,
+        key: &Hash256,
+        reason_code: u8,
+        revocation_utc: &str,
+        new_height: u64,
+    ) -> Result<Hash256, &'static str> {
+        self.revoke_certificate_at(key, reason_code, revocation_utc, new_height)
+    }
+}
+
+/// Read-only map abstraction implemented for both `BTreeMap<K, V>` and [`OverlayMap<'_, K, V>`].
+pub trait MapRead<K: Ord, V> {
+    fn map_get<Q>(&self, key: &Q) -> Option<&V>
+    where
+        K: Borrow<Q>,
+        Q: Ord + ?Sized;
+
+    fn map_contains_key<Q>(&self, key: &Q) -> bool
+    where
+        K: Borrow<Q>,
+        Q: Ord + ?Sized,
+    {
+        self.map_get(key).is_some()
+    }
+}
+
+impl<K: Ord, V> MapRead<K, V> for BTreeMap<K, V> {
+    #[inline]
+    fn map_get<Q>(&self, key: &Q) -> Option<&V>
+    where
+        K: Borrow<Q>,
+        Q: Ord + ?Sized,
+    {
+        self.get(key)
+    }
+}
+
+/// Mutable map abstraction implemented for both `BTreeMap<K, V>` and [`OverlayMap<'_, K, V>`].
+pub trait MapWrite<K: Ord + Clone, V: Clone>: MapRead<K, V> {
+    fn map_get_mut(&mut self, key: &K) -> Option<&mut V>;
+    fn map_insert(&mut self, key: K, val: V) -> Option<V>;
+    fn map_remove<Q>(&mut self, key: &Q) -> Option<V>
+    where
+        K: Borrow<Q>,
+        Q: Ord + ToOwned<Owned = K> + ?Sized;
+}
+
+impl<K: Ord + Clone, V: Clone> MapWrite<K, V> for BTreeMap<K, V> {
+    #[inline]
+    fn map_get_mut(&mut self, key: &K) -> Option<&mut V> {
+        self.get_mut(key)
+    }
+
+    #[inline]
+    fn map_insert(&mut self, key: K, val: V) -> Option<V> {
+        self.insert(key, val)
+    }
+
+    #[inline]
+    fn map_remove<Q>(&mut self, key: &Q) -> Option<V>
+    where
+        K: Borrow<Q>,
+        Q: Ord + ToOwned<Owned = K> + ?Sized,
+    {
+        self.remove(key)
+    }
+}
+
+/// Copy-on-Write write-set overlay over an immutable `&'a BTreeMap<K, V>`.
+///
+/// Setup is **`O(1)` with zero allocations**; `get_mut` clones ONLY the single touched `V` on its
+/// first mutation in the block; `commit_into` applies only `writes` in `O(|writes| log N)`.
+#[derive(Clone, Debug)]
+pub struct OverlayMap<'a, K, V> {
+    base: &'a BTreeMap<K, V>,
+    writes: BTreeMap<K, Option<V>>,
+    len: usize,
+}
+
+impl<'a, K: Ord + Clone, V: Clone> OverlayMap<'a, K, V> {
+    #[inline]
+    pub fn new(base: &'a BTreeMap<K, V>) -> Self {
+        Self {
+            base,
+            writes: BTreeMap::new(),
+            len: base.len(),
+        }
+    }
+
+    #[inline]
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub fn get<Q>(&self, key: &Q) -> Option<&V>
+    where
+        K: Borrow<Q>,
+        Q: Ord + ?Sized,
+    {
+        match self.writes.get(key) {
+            Some(opt) => opt.as_ref(),
+            None => self.base.get(key),
+        }
+    }
+
+    #[inline]
+    pub fn contains_key<Q>(&self, key: &Q) -> bool
+    where
+        K: Borrow<Q>,
+        Q: Ord + ?Sized,
+    {
+        self.get(key).is_some()
+    }
+
+    pub fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+        if !self.writes.contains_key(key) {
+            let cloned = self.base.get(key)?.clone();
+            self.writes.insert(key.clone(), Some(cloned));
+        }
+        self.writes
+            .get_mut(key)
+            .and_then(|opt| opt.as_mut())
+    }
+
+    pub fn entry_or_insert_with(&mut self, key: K, default: impl FnOnce() -> V) -> &mut V {
+        if !self.writes.contains_key(&key) {
+            match self.base.get(&key) {
+                Some(existing) => {
+                    self.writes.insert(key.clone(), Some(existing.clone()));
+                }
+                None => {
+                    self.len += 1;
+                    self.writes.insert(key.clone(), Some(default()));
+                }
+            }
+        } else if self.writes.get(&key).is_some_and(Option::is_none) {
+            self.len += 1;
+            self.writes.insert(key.clone(), Some(default()));
+        }
+        self.writes
+            .get_mut(&key)
+            .and_then(|opt| opt.as_mut())
+            .expect("entry initialized")
+    }
+
+    pub fn entry_or_default(&mut self, key: K) -> &mut V
+    where
+        V: Default,
+    {
+        self.entry_or_insert_with(key, V::default)
+    }
+
+    pub fn insert(&mut self, key: K, val: V) -> Option<V> {
+        match self.writes.insert(key.clone(), Some(val)) {
+            Some(Some(prev)) => Some(prev),
+            Some(None) => {
+                self.len += 1;
+                None
+            }
+            None => match self.base.get(&key) {
+                Some(base_prev) => Some(base_prev.clone()),
+                None => {
+                    self.len += 1;
+                    None
+                }
+            },
+        }
+    }
+
+    pub fn remove<Q>(&mut self, key: &Q) -> Option<V>
+    where
+        K: Borrow<Q>,
+        Q: Ord + ToOwned<Owned = K> + ?Sized,
+    {
+        let owned = key.to_owned();
+        match self.writes.insert(owned, None) {
+            Some(Some(prev)) => {
+                self.len -= 1;
+                Some(prev)
+            }
+            Some(None) => None,
+            None => match self.base.get(key) {
+                Some(base_prev) => {
+                    self.len -= 1;
+                    Some(base_prev.clone())
+                }
+                None => {
+                    self.writes.remove(key);
+                    None
+                }
+            },
+        }
+    }
+
+    /// Merged sorted iterator over `(key, value)` pairs without allocating any intermediate map.
+    pub fn iter(&self) -> OverlayMapIter<'_, K, V> {
+        OverlayMapIter {
+            base_it: self.base.iter().peekable(),
+            write_it: self.writes.iter().peekable(),
+        }
+    }
+
+    pub fn keys(&self) -> impl Iterator<Item = &K> {
+        self.iter().map(|(k, _)| k)
+    }
+
+    pub fn values(&self) -> impl Iterator<Item = &V> {
+        self.iter().map(|(_, v)| v)
+    }
+
+    /// Detaches the `'static` write-set, releasing the immutable borrow on `base` before applying
+    /// mutations to the underlying map.
+    #[inline]
+    pub fn detach(self) -> OverlayMapDelta<K, V> {
+        OverlayMapDelta {
+            writes: self.writes,
+        }
+    }
+
+    /// Applies only mutated/deleted entries to `target` in `O(|writes| log N)`.
+    pub fn commit_into(self, target: &mut BTreeMap<K, V>) {
+        self.detach().apply(target);
+    }
+}
+
+/// Owned `'static` write-set detached from [`OverlayMap`] so `base` borrow ends prior to `&mut` apply.
+#[derive(Clone, Debug)]
+pub struct OverlayMapDelta<K, V> {
+    writes: BTreeMap<K, Option<V>>,
+}
+
+impl<K: Ord, V> OverlayMapDelta<K, V> {
+    pub fn apply(self, target: &mut BTreeMap<K, V>) {
+        for (k, opt) in self.writes {
+            match opt {
+                Some(v) => {
+                    target.insert(k, v);
+                }
+                None => {
+                    target.remove(&k);
+                }
+            }
+        }
+    }
+}
+
+impl<K: Ord + Clone, V: Clone> MapRead<K, V> for OverlayMap<'_, K, V> {
+    #[inline]
+    fn map_get<Q>(&self, key: &Q) -> Option<&V>
+    where
+        K: Borrow<Q>,
+        Q: Ord + ?Sized,
+    {
+        self.get(key)
+    }
+}
+
+impl<K: Ord + Clone, V: Clone> MapWrite<K, V> for OverlayMap<'_, K, V> {
+    #[inline]
+    fn map_get_mut(&mut self, key: &K) -> Option<&mut V> {
+        self.get_mut(key)
+    }
+
+    #[inline]
+    fn map_insert(&mut self, key: K, val: V) -> Option<V> {
+        self.insert(key, val)
+    }
+
+    #[inline]
+    fn map_remove<Q>(&mut self, key: &Q) -> Option<V>
+    where
+        K: Borrow<Q>,
+        Q: Ord + ToOwned<Owned = K> + ?Sized,
+    {
+        self.remove(key)
+    }
+}
+
+impl<K, Q, V> Index<&Q> for OverlayMap<'_, K, V>
+where
+    K: Ord + Clone + Borrow<Q>,
+    Q: Ord + ?Sized,
+    V: Clone,
+{
+    type Output = V;
+
+    #[inline]
+    fn index(&self, key: &Q) -> &Self::Output {
+        self.get(key).expect("no entry found for key in OverlayMap")
+    }
+}
+
+/// Zero-allocation sorted merge iterator over `OverlayMap`.
+pub struct OverlayMapIter<'a, K, V> {
+    base_it: Peekable<btree_map::Iter<'a, K, V>>,
+    write_it: Peekable<btree_map::Iter<'a, K, Option<V>>>,
+}
+
+impl<'a, K: Ord, V> Iterator for OverlayMapIter<'a, K, V> {
+    type Item = (&'a K, &'a V);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            match (self.base_it.peek(), self.write_it.peek()) {
+                (None, None) => return None,
+                (Some(_), None) => return self.base_it.next(),
+                (None, Some(_)) => {
+                    let (wk, wopt) = self.write_it.next().unwrap();
+                    if let Some(wv) = wopt {
+                        return Some((wk, wv));
+                    }
+                }
+                (Some(&(bk, _)), Some(&(wk, _))) => match bk.cmp(wk) {
+                    Ordering::Less => return self.base_it.next(),
+                    Ordering::Greater => {
+                        let (wk, wopt) = self.write_it.next().unwrap();
+                        if let Some(wv) = wopt {
+                            return Some((wk, wv));
+                        }
+                    }
+                    Ordering::Equal => {
+                        let _ = self.base_it.next();
+                        let (wk, wopt) = self.write_it.next().unwrap();
+                        if let Some(wv) = wopt {
+                            return Some((wk, wv));
+                        }
+                    }
+                },
+            }
+        }
+    }
+}
+
+/// Copy-on-Write write-set overlay over an immutable `&'a BTreeSet<K>`.
+#[derive(Clone, Debug)]
+pub struct OverlaySet<'a, K> {
+    base: &'a BTreeSet<K>,
+    added: BTreeSet<K>,
+    removed: BTreeSet<K>,
+}
+
+impl<'a, K: Ord + Clone> OverlaySet<'a, K> {
+    #[inline]
+    pub fn new(base: &'a BTreeSet<K>) -> Self {
+        Self {
+            base,
+            added: BTreeSet::new(),
+            removed: BTreeSet::new(),
+        }
+    }
+
+    #[inline]
+    pub fn contains<Q>(&self, value: &Q) -> bool
+    where
+        K: Borrow<Q>,
+        Q: Ord + ?Sized,
+    {
+        if self.removed.contains(value) {
+            return false;
+        }
+        self.added.contains(value) || self.base.contains(value)
+    }
+
+    pub fn insert(&mut self, value: K) -> bool {
+        let existed = self.contains(&value);
+        self.removed.remove(&value);
+        if !self.base.contains(&value) {
+            self.added.insert(value);
+        }
+        !existed
+    }
+
+    #[inline]
+    pub fn detach(self) -> OverlaySetDelta<K> {
+        OverlaySetDelta {
+            added: self.added,
+            removed: self.removed,
+        }
+    }
+
+    pub fn commit_into(self, target: &mut BTreeSet<K>) {
+        self.detach().apply(target);
+    }
+}
+
+/// Owned `'static` write-set detached from [`OverlaySet`].
+#[derive(Clone, Debug)]
+pub struct OverlaySetDelta<K> {
+    added: BTreeSet<K>,
+    removed: BTreeSet<K>,
+}
+
+impl<K: Ord> OverlaySetDelta<K> {
+    pub fn apply(self, target: &mut BTreeSet<K>) {
+        for r in self.removed {
+            target.remove(&r);
+        }
+        target.extend(self.added);
+    }
+}
+
+/// Zero-clone block-staging overlay for [`CertRegistryLedger`] (`W4.1` + `W4.2`).
+///
+/// Tracks touched `CtCertRecord`s, touched `revocation_dates`, `O(1)` `active_count` / `revoked_count`
+/// transitions, a `Copy` `3,104 B` [`MtcDualTrackFrontier`], and `pending_mtc_entries` without ever
+/// cloning `CertRegistryLedger::records` or `MtcDualTrackTiledStore`.
+pub struct CertRegistryOverlay<'a> {
+    pub records: OverlayMap<'a, Hash256, CtCertRecord>,
+    pub revocation_dates: OverlayMap<'a, Hash256, String>,
+    pub block_height: u64,
+    active_count: u64,
+    revoked_count: u64,
+    mtc_frontier: MtcDualTrackFrontier,
+    pending_mtc_entries: Vec<(MtcCaTrack, MtcLogEntry)>,
+}
+
+impl<'a> CertRegistryOverlay<'a> {
+    pub fn new(base: &'a CertRegistryLedger) -> Self {
+        Self {
+            records: OverlayMap::new(&base.records),
+            revocation_dates: OverlayMap::new(&base.revocation_dates),
+            block_height: base.block_height,
+            active_count: base.active_count(),
+            revoked_count: base.revoked_count(),
+            mtc_frontier: base.frontier(),
+            pending_mtc_entries: Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub const fn active_count(&self) -> u64 {
+        self.active_count
+    }
+
+    #[inline]
+    pub const fn revoked_count(&self) -> u64 {
+        self.revoked_count
+    }
+
+    #[inline]
+    pub fn root(&self) -> Hash256 {
+        self.mtc_frontier.ct_commitment_root()
+    }
+
+    pub fn upsert_record(&mut self, key: Hash256, record: CtCertRecord, new_height: u64) -> Hash256 {
+        self.block_height = new_height;
+        let new_status = record.status;
+        let old = self.records.insert(key, record).map(|r| r.status);
+        CertRegistryLedger::adjust_counts_for_transition(
+            &mut self.active_count,
+            &mut self.revoked_count,
+            old,
+            new_status,
+        );
+        self.root()
+    }
+
+    pub fn try_upsert_record(
+        &mut self,
+        key: Hash256,
+        record: CtCertRecord,
+        new_height: u64,
+    ) -> Result<Hash256, &'static str> {
+        if matches!(
+            self.records.get(&key).map(|r| &r.status),
+            Some(
+                CertLifecycleStatus::Revoked { .. } | CertLifecycleStatus::CanceledIssuance { .. }
+            )
+        ) {
+            return Err("CERT_RECORD_ALREADY_REVOKED: cannot overwrite a revoked certificate record");
+        }
+        Ok(self.upsert_record(key, record, new_height))
+    }
+
+    /// Appends one validated `MtcLogEntry` to the speculative dual-track peak frontier and queues
+    /// it for tile-store commit & `StateDelta` streaming, returning `(log_number, index, serial_u64)`.
+    pub fn append_mtc_entry(
+        &mut self,
+        track: MtcCaTrack,
+        entry: MtcLogEntry,
+        new_height: u64,
+    ) -> Result<(u16, u64, u64), String> {
+        let res = self.mtc_frontier.append_entry(track, &entry)?;
+        self.block_height = new_height;
+        self.pending_mtc_entries.push((track, entry));
+        Ok(res)
+    }
+
+    pub fn revoke_certificate_at(
+        &mut self,
+        key: &Hash256,
+        reason_code: u8,
+        revocation_utc: &str,
+        new_height: u64,
+    ) -> Result<Hash256, &'static str> {
+        if !crate::x509::SUBSCRIBER_REVOCATION_REASONS.contains(&reason_code) {
+            return Err("INVALID_REVOCATION_REASON: allowed reasonCodes are 0, 1, 3, 4, 5, 9");
+        }
+        if crate::time_util::parse_x509_time(revocation_utc).is_none() {
+            return Err("INVALID_REVOCATION_TIME: expected an RFC 5280 UTCTime/GeneralizedTime");
+        }
+        let mut rec = self
+            .records
+            .get(key)
+            .cloned()
+            .ok_or("certificate not found in CertRegistryLedger")?;
+        rec.status = match rec.status {
+            CertLifecycleStatus::PendingIssuance { call_id } => {
+                CertLifecycleStatus::CanceledIssuance {
+                    call_id,
+                    reason_code,
+                }
+            }
+            CertLifecycleStatus::Active => {
+                self.revocation_dates
+                    .insert(*key, revocation_utc.to_string());
+                CertLifecycleStatus::Revoked { reason_code }
+            }
+            _ => return Err("certificate is already revoked or canceled"),
+        };
+        rec.updated_at_height = new_height;
+        Ok(self.upsert_record(*key, rec, new_height))
+    }
+
+    /// Detaches `'static` write-sets and queued MTC log entries, releasing `&base` borrow.
+    pub fn detach(self) -> CertRegistryDelta {
+        CertRegistryDelta {
+            records: self.records.detach(),
+            revocation_dates: self.revocation_dates.detach(),
+            block_height: self.block_height,
+            active_count: self.active_count,
+            revoked_count: self.revoked_count,
+            expected_root: self.mtc_frontier.ct_commitment_root(),
+            pending_mtc_entries: self.pending_mtc_entries,
+        }
+    }
+
+    /// Commits only touched records and appends queued MTC entries to `target.mtc_logs`, returning
+    /// the ordered `(MtcCaTrack, MtcLogEntry)` batch for `StateDelta`.
+    pub fn commit_into(
+        self,
+        target: &mut CertRegistryLedger,
+    ) -> Result<Vec<(MtcCaTrack, MtcLogEntry)>, String> {
+        self.detach().apply(target)
+    }
+}
+
+/// Owned `'static` delta detached from [`CertRegistryOverlay`].
+pub struct CertRegistryDelta {
+    records: OverlayMapDelta<Hash256, CtCertRecord>,
+    revocation_dates: OverlayMapDelta<Hash256, String>,
+    block_height: u64,
+    active_count: u64,
+    revoked_count: u64,
+    expected_root: Hash256,
+    pending_mtc_entries: Vec<(MtcCaTrack, MtcLogEntry)>,
+}
+
+impl CertRegistryDelta {
+    pub fn apply(
+        self,
+        target: &mut CertRegistryLedger,
+    ) -> Result<Vec<(MtcCaTrack, MtcLogEntry)>, String> {
+        for (track, ref entry) in &self.pending_mtc_entries {
+            target
+                .mtc_logs
+                .append_to_current_log(*track, std::slice::from_ref(entry))?;
+        }
+        self.records.apply(&mut target.records);
+        self.revocation_dates.apply(&mut target.revocation_dates);
+        target.block_height = self.block_height;
+        target.active_count = self.active_count;
+        target.revoked_count = self.revoked_count;
+        debug_assert_eq!(target.root(), self.expected_root);
+        Ok(self.pending_mtc_entries)
+    }
+}
+
+impl CertRegistryRead for CertRegistryOverlay<'_> {
+    #[inline]
+    fn cert_get(&self, key: &Hash256) -> Option<&CtCertRecord> {
+        self.records.get(key)
+    }
+
+    fn cert_revocation_dates_for_each(
+        &self,
+        mut f: impl FnMut(&Hash256, &str) -> Result<(), String>,
+    ) -> Result<(), String> {
+        for (k, v) in self.revocation_dates.iter() {
+            f(k, v)?;
+        }
+        Ok(())
+    }
+}
+
+impl CertRegistryWrite for CertRegistryOverlay<'_> {
+    #[inline]
+    fn cert_revoke_at(
+        &mut self,
+        key: &Hash256,
+        reason_code: u8,
+        revocation_utc: &str,
+        new_height: u64,
+    ) -> Result<Hash256, &'static str> {
+        self.revoke_certificate_at(key, reason_code, revocation_utc, new_height)
+    }
+}
+
+/// Zero-clone block-staging overlay for [`StakingRewardLedger`].
+pub struct RewardLedgerOverlay<'a> {
+    pub pending: OverlayMap<'a, AccountId, StakingRewardBalance>,
+    pub validator_carry_uqtn: u64,
+    pub signer_carry_uqtn: u64,
+}
+
+impl<'a> RewardLedgerOverlay<'a> {
+    pub fn new(base: &'a StakingRewardLedger) -> Self {
+        Self {
+            pending: OverlayMap::new(&base.pending),
+            validator_carry_uqtn: base.validator_carry_uqtn,
+            signer_carry_uqtn: base.signer_carry_uqtn,
+        }
+    }
+
+    pub fn distribute_block_tracking(
+        &mut self,
+        weight_accounts: &BTreeMap<AccountId, crate::chain_kernel::AccountState>,
+        validator_amount: u64,
+        signer_amount: u64,
+    ) -> Result<Vec<AccountId>, String> {
+        let v_weights: Vec<(AccountId, u64)> = weight_accounts
+            .values()
+            .map(|a| (a.account_id, crate::rewards::validator_weight(a)))
+            .filter(|(_, w)| *w > 0)
+            .collect();
+        let s_weights: Vec<(AccountId, u64)> = weight_accounts
+            .values()
+            .map(|a| (a.account_id, crate::rewards::signer_weight(a)))
+            .filter(|(_, w)| *w > 0)
+            .collect();
+        let v_release_cap = validator_amount.max(v_weights.len() as u64);
+        let s_release_cap = signer_amount.max(s_weights.len() as u64);
+        let v_carry_in = if v_weights.is_empty() {
+            0
+        } else {
+            self.validator_carry_uqtn.min(v_release_cap)
+        };
+        let s_carry_in = if s_weights.is_empty() {
+            0
+        } else {
+            self.signer_carry_uqtn.min(s_release_cap)
+        };
+        let v_retained = self.validator_carry_uqtn - v_carry_in;
+        let s_retained = self.signer_carry_uqtn - s_carry_in;
+        let v_amount = validator_amount
+            .checked_add(v_carry_in)
+            .ok_or("validator reward carry overflow")?;
+        let s_amount = signer_amount
+            .checked_add(s_carry_in)
+            .ok_or("signer reward carry overflow")?;
+
+        let split = |weights: &[(AccountId, u64)], amount: u64| -> (Vec<(AccountId, u64)>, u64) {
+            let total: u128 = weights.iter().map(|(_, w)| *w as u128).sum();
+            if total == 0 || amount == 0 {
+                return (Vec::new(), amount);
+            }
+            let mut paid = 0u64;
+            let mut shares = Vec::with_capacity(weights.len());
+            for (id, w) in weights {
+                let share = ((amount as u128 * *w as u128) / total) as u64;
+                if share > 0 {
+                    shares.push((*id, share));
+                    paid += share;
+                }
+            }
+            (shares, amount - paid)
+        };
+
+        let (v_shares, v_rem) = split(&v_weights, v_amount);
+        let (s_shares, s_rem) = split(&s_weights, s_amount);
+        let new_v_carry = v_retained
+            .checked_add(v_rem)
+            .ok_or("validator reward carry overflow")?;
+        let new_s_carry = s_retained
+            .checked_add(s_rem)
+            .ok_or("signer reward carry overflow")?;
+        let mut touched = Vec::with_capacity(v_shares.len() + s_shares.len());
+        for (id, share) in v_shares {
+            let e = self.pending.entry_or_default(id);
+            e.validator_uqtn = e
+                .validator_uqtn
+                .checked_add(share)
+                .ok_or("validator reward overflow")?;
+            touched.push(id);
+        }
+        for (id, share) in s_shares {
+            let e = self.pending.entry_or_default(id);
+            e.signer_uqtn = e
+                .signer_uqtn
+                .checked_add(share)
+                .ok_or("signer reward overflow")?;
+            touched.push(id);
+        }
+        self.validator_carry_uqtn = new_v_carry;
+        self.signer_carry_uqtn = new_s_carry;
+        Ok(touched)
+    }
+
+    #[inline]
+    pub fn detach(self) -> RewardLedgerDelta {
+        RewardLedgerDelta {
+            pending: self.pending.detach(),
+            validator_carry_uqtn: self.validator_carry_uqtn,
+            signer_carry_uqtn: self.signer_carry_uqtn,
+        }
+    }
+
+    pub fn commit_into(self, target: &mut StakingRewardLedger) {
+        self.detach().apply(target);
+    }
+}
+
+/// Owned `'static` delta detached from [`RewardLedgerOverlay`].
+pub struct RewardLedgerDelta {
+    pending: OverlayMapDelta<AccountId, StakingRewardBalance>,
+    validator_carry_uqtn: u64,
+    signer_carry_uqtn: u64,
+}
+
+impl RewardLedgerDelta {
+    pub fn apply(self, target: &mut StakingRewardLedger) {
+        self.pending.apply(&mut target.pending);
+        target.validator_carry_uqtn = self.validator_carry_uqtn;
+        target.signer_carry_uqtn = self.signer_carry_uqtn;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overlay_map_zero_clone_semantics_and_sorted_merge_iter() {
+        let mut base = BTreeMap::new();
+        for i in 0..10u32 {
+            base.insert(i, format!("v{i}"));
+        }
+        let mut ov = OverlayMap::new(&base);
+        assert_eq!(ov.len(), 10);
+        ov.get_mut(&3).unwrap().push_str("-mut");
+        assert_eq!(ov.remove(&5), Some("v5".into()));
+        assert_eq!(ov.insert(12, "v12".into()), None);
+        assert_eq!(ov.len(), 10);
+        // Base remains completely untouched before commit:
+        assert_eq!(base[&3], "v3");
+        assert!(base.contains_key(&5));
+        assert!(!base.contains_key(&12));
+
+        let merged: Vec<(u32, String)> = ov.iter().map(|(&k, v)| (k, v.clone())).collect();
+        assert_eq!(merged.len(), 10);
+        assert_eq!(merged[3], (3, "v3-mut".into()));
+        assert!(!merged.iter().any(|(k, _)| *k == 5));
+        assert_eq!(merged.last(), Some(&(12, "v12".into())));
+
+        let mut target = base.clone();
+        ov.commit_into(&mut target);
+        let expected: Vec<(u32, String)> = target.into_iter().collect();
+        assert_eq!(merged, expected);
+    }
+}

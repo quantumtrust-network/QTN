@@ -18,12 +18,15 @@
 //!   `COSE_Sign1` bundle-equivocation proofs and Plonky3 `SignDisputeAir` share-consistency checks.
 
 use crate::account_id::AccountId;
-use crate::fast_plane::{Poly64, Q_C};
 use crate::p2p_node::{WirePairwiseMaskOpening, WirePoly, WireSigShareBundle};
-use crate::pq_vetkd::K_IBE;
+use crate::pq_vetkd::{
+    replica_vetkd_share_from_vault_u64, replica_vetkd_share_to_vault_u64,
+    vetkd_vault_u64_anchor_commitment, ReplicaVetKdShare, VetKdIbeMasterPublicKeyV3,
+};
 use crate::ring::{Poly, L, PK_BYTES, Q, SIG_BYTES};
 use crate::shamir::{
     compute_pairwise_seed_commitment, derive_pair_slot_mask_from_seed, signer_set_digest, NodeId,
+    PairwisePrfBook,
 };
 use cbor2::Cbor;
 use fips204::ml_dsa_65;
@@ -31,7 +34,7 @@ use fips204::traits::{SerDes, Signer, Verifier};
 use qtn_zk::{
     compute_share_commitment, compute_subshare_commitment, replay_subshare_complaint,
     verify_reshare_accumulate, verify_reshare_deal, verify_sign_dispute, ReshareAccStatement,
-    ReshareDealStatement, ShareProfile, SignDisputeStatement, MLDSA_COEFFS, VETKD_COEFFS,
+    ReshareDealStatement, ShareProfile, SignDisputeStatement, MLDSA_COEFFS,
 };
 use serde::{Deserialize, Serialize};
 use serde_bytes::{ByteArray, ByteBuf};
@@ -539,46 +542,20 @@ pub fn mldsa_share_from_u64(coeffs: &[u64]) -> Result<[Poly; L], String> {
     }))
 }
 
-/// Converts a `PQ-vetKD` share pair `(s0_share, s1_share)` into `5,120` canonical `u64` coeffs `< Q_C`.
-pub fn vetkd_share_to_u64(s0: &[Poly64; K_IBE], s1: &[Poly64; K_IBE]) -> Vec<u64> {
-    let mut out = Vec::with_capacity(VETKD_COEFFS);
-    for p in s0.iter().chain(s1.iter()) {
-        for &c in &p.0 {
-            out.push(crate::fast_plane::mod_qc(c as i128) as u64);
-        }
-    }
-    out
+/// Serializes a Module-MP12 [`ReplicaVetKdShare`] into `u64` words for `SignerVaultData::share_coeffs`.
+pub fn vetkd_share_to_u64(rep: &ReplicaVetKdShare) -> Vec<u64> {
+    replica_vetkd_share_to_vault_u64(rep)
 }
 
-/// Converts `5,120` canonical `u64` coefficients `< Q_C` back into `([Poly64; K_IBE], [Poly64; K_IBE])`.
+/// Reconstructs a Module-MP12 [`ReplicaVetKdShare`] from `SignerVaultData::share_coeffs`.
 pub fn vetkd_share_from_u64(
+    node_id: NodeId,
+    epoch: u64,
+    mpk: &VetKdIbeMasterPublicKeyV3,
     coeffs: &[u64],
-) -> Result<([Poly64; K_IBE], [Poly64; K_IBE]), String> {
-    if coeffs.len() != VETKD_COEFFS {
-        return Err(format!(
-            "INVALID_VETKD_SHARE_LEN: expected {}, got {}",
-            VETKD_COEFFS,
-            coeffs.len()
-        ));
-    }
-    for &c in coeffs {
-        if c >= Q_C as u64 {
-            return Err("NON_CANONICAL_VETKD_COEFF".into());
-        }
-    }
-    let s0: [Poly64; K_IBE] = core::array::from_fn(|i| {
-        Poly64(
-            coeffs[i * 256..(i + 1) * 256]
-                .iter()
-                .map(|&v| v as i64)
-                .collect(),
-        )
-    });
-    let s1: [Poly64; K_IBE] = core::array::from_fn(|i| {
-        let base = (K_IBE + i) * 256;
-        Poly64(coeffs[base..base + 256].iter().map(|&v| v as i64).collect())
-    });
-    Ok((s0, s1))
+    prf_book: PairwisePrfBook,
+) -> Result<ReplicaVetKdShare, String> {
+    replica_vetkd_share_from_vault_u64(node_id, epoch, mpk, coeffs, prf_book)
 }
 
 /// Computes the canonical Poseidon2 active share commitment `C_i^(e)` for an `ML-DSA-65` replica.
@@ -600,23 +577,23 @@ pub fn compute_mldsa_share_commitment(
     )
 }
 
-/// Computes the canonical Poseidon2 active share commitment `C_i^(e)` for a `PQ-vetKD` replica.
+/// Computes the canonical Poseidon2 active anchor commitment `C_i^(e)` for a Module-MP12 `PQ-vetKD` replica.
 pub fn compute_vetkd_share_commitment(
     epoch: u64,
     node_id: NodeId,
-    s0_share: &[Poly64; K_IBE],
-    s1_share: &[Poly64; K_IBE],
-    salt: &[u8; 32],
+    rep: &ReplicaVetKdShare,
 ) -> Result<[u8; 32], String> {
-    let coeffs = vetkd_share_to_u64(s0_share, s1_share);
-    compute_share_commitment(
-        ThresholdKeySlot::VetKd.tag_byte(),
-        ShareProfile::VetKd,
-        epoch,
-        node_id,
-        &coeffs,
-        salt,
-    )
+    rep.public_anchor.anchor_commitment(epoch, node_id)
+}
+
+/// Computes the canonical Poseidon2 active anchor commitment `C_i^(e)` directly from
+/// `SignerVaultData::share_coeffs` (`u64` words) without requiring the external `MPK`.
+pub fn compute_vetkd_vault_share_commitment(
+    epoch: u64,
+    node_id: NodeId,
+    coeffs: &[u64],
+) -> Result<[u8; 32], String> {
+    vetkd_vault_u64_anchor_commitment(epoch, node_id, coeffs)
 }
 
 /// Computes the canonical Poseidon2 sub-share commitment `D_{i,j}` for an `ML-DSA-65` sub-share.
@@ -1273,7 +1250,7 @@ pub fn verify_signing_fraud_evidence_in_context(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ring::{Poly, K, L};
+    use crate::ring::{Poly, L};
     use crate::signer::ThresholdSigShareBundle;
     use fips204::traits::KeyGen;
 
@@ -1316,7 +1293,6 @@ mod tests {
             node_id: 2,
             bundle_id: 77,
             masked_z_shares: vec![[Poly::ZERO; L]],
-            masked_blind_shares: vec![[Poly::ZERO; K]],
         };
         let b1 =
             WireSigShareBundle::from_signed(&sh, &[1, 2, 3], b"tbs-A", &[], &[], &[], &sk_bytes)

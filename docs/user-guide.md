@@ -312,45 +312,52 @@ Re-binding (rotation or a domain transfer) revokes the old record as `superseded
 
 When verifying `PQ-ICCSA` credentials offline, require a fresh consensus proof (by default at most 1,800 blocks, about 1 hour old) so stale historical state is not accepted.
 
-### 5.2 Rolling MTC Tree Head & Offline Verification (Canonical CBOR)
+### 5.2 IETF PLANTS Merkle Tree Certificates (`draft-09`) & `C2SP mtc-tlog` Verification
 
-Every certificate issuance, revocation or `PQ-ICCSA` change increments `window_id`, and the `11-of-16` root committee plus 2 independent mirror witnesses co-sign a new `SignedMtcTreeHead`:
+ACME orders with `profile: "mtc"` (Track A `<PEN>.1`, `log_number 1..=32768`) or `profile: "mtc-track-b"` (Track B `<PEN>.2`, `log_number 32769..=65535`) append a canonical `MTCLogEntry` into the height-8 (`8,192 B` immutable tile) `C2SP mtc-tlog` store, immediately return a **Standalone MTC** (`id-alg-mtcProof = 1.3.6.1.5.5.7.6.67`, co-signed by the CA Cosigner + `>= 2` independent Mirror Cosigners) with `Link: <.../acme/cert/{id}/landmark>; rel="acme-optional-alternate"`, and serve a **0-signature Landmark-Relative MTC** (`HTTP 202 Accepted` + `Retry-After` -> `HTTP 200 OK`) once the next Landmark advances:
 
 ```bash
-# Fetch the latest MTC tree head (with the root public key and the mirror witness keys)
+# Fetch dual-track MTC tree-head metadata, unsigned RFC 9925 MTC CA trust anchor, cosigner roster & C2SP landmarks
 ./target/release/qtn-cli mtc tree-head --out ./tree_head.json
-# Raw RFC 8949 canonical CBOR bytes only (--cbor, or ?format=cbor over HTTP)
-./target/release/qtn-cli mtc tree-head --cbor --out ./tree_head.cbor
+./target/release/qtn-cli mtc ca --track track-a --out ./track_a_ca.pem
+./target/release/qtn-cli mtc cosigners --track track-a --out ./track_a_cosigners.json
+./target/release/qtn-cli mtc landmarks --track track-a --out ./landmarks.txt
 
-# Export a CBOR handshake inclusion bundle for a certificate serial
-./target/release/qtn-cli mtc bundle --serial <SERIAL_HEX> --cbor --out ./bundle.cbor
-
-# Fully offline relying-party check (root signature, >= 2 mirror co-signatures, untampered expiry height, SMT proof)
-./target/release/qtn-cli verify mtc \
-  --tree-head ./tree_head.json \
-  --bundle ./bundle.cbor \
-  --min-cosigs 2
+# Mandatory clock-anchored 12-step verifier (verifies either Standalone CA + >=2 Mirror Cosigners OR 0-signature Landmark-Relative MTC in < 2 µs)
+./target/release/qtn-cli mtc-verify \
+  --cert ./mtc_cert.pem \
+  --ca ./track_a_ca.pem \
+  --cosigners ./track_a_cosigners.json
 ```
 
-### 5.3 ZK-Bound `PQ-vetKD` Threshold Encryption (Experimental)
+### 5.3 Module-MP12 True Offline `PQ-vetKD` (FO IND-CCA2)
 
-Every ciphertext carries a tight Plonky3 `VetKdCiphertextAir` zero-knowledge STARK proof (`CiphertextZkProof`, ZK FRI + `> 128.9`-bit 3-challenge Schwartz-Zippel) proving exact `||(r, e₁)||∞ <= 3` and `A^T r + e₁ ≡ u (mod X^256 + 1, Q_C)`, bound to `(rho_ibe, scope, identity, u, v, payload)`. Each of the 13 P2P replicas **checks the Plonky3 STARK independently** (`~9 ms`) before releasing any partial decryption share; the gateway never holds derived shares, and the result is blinded end to end to the client's ephemeral transport public key (`tpk`). Note: the single-host Devnet vetKD master key comes from the in-process devnet seed (while multi-host resharing runs via Plonky3 `ReshareDealAir`/`ReshareAccAir`), and reusable offline identity keys require a future MP12 trapdoor upgrade.
+Senders encrypt **100% offline** in `~30 µs` (**0 STARK proofs, 0 Gas, 0 RPC calls**) against the static `MPK = (rho_A, B = G - A_0 R mod Q)` (`k = 6, m_0 = 12, b = 64, ell = 5, m_1 = 30, sk = 42` over `Q = 2^30 - 2^18 + 1`, `134.4`-bit quantum / `148.0`-bit classical Core-SVP) under `AccountPrivate`, `VerifiedDomain`, or `TimeLock` scopes. Receivers extract their reusable identity secret key `sk_id` **once** (transport-blinded under `Z_Q[Y]/(Y^2048 + 1)` Ring-LWE and proved by each replica via the `112 × 4,096` `KoalaBear` `VetKdExtractShareAir` STARK, then algebraically self-verified via `[A_0 | B] sk_id ≡ u_id (mod Q)`), and decrypt unlimited past and future ciphertexts **100% offline** in `~34 µs`:
 
 ```bash
-# 1. Encrypt locally (fetches /pki/vetkd/mpk and builds the ZK proof; the scope is locked to sys:vetkd::acme-gateway)
+# 1. Pure offline encryption (~30 µs, 0 STARK, 0 Gas; supports --scope-account / --scope-domain / --scope-timelock)
 ./target/release/qtn-cli vetkd encrypt \
   --key ./alice.json \
   --suffix "vault-2026" \
   --message "top-secret-api-token" \
   --out ./vault.ct.json
 
-# 2. JWS-authenticated request for 9-of-13 transport-blinded shares, recovered locally (costs 50 Gas)
+# 2a. Extract reusable identity secret key ONCE (saved with 0600 permissions), then decrypt unlimited ciphertexts offline (~34 µs, 0 RPC):
+./target/release/qtn-cli vetkd extract-key \
+  --key ./alice.json \
+  --suffix "vault-2026" \
+  --out ./alice_vault.sk.cbor
+./target/release/qtn-cli vetkd decrypt \
+  --sk-id ./alice_vault.sk.cbor \
+  --ct ./vault.ct.json
+
+# 2b. Or single-command convenience roundtrip:
 ./target/release/qtn-cli vetkd derive \
   --key ./alice.json \
   --ct ./vault.ct.json
 ```
 
-> Compact wire sizes for reference: one ciphertext (with its tight Plonky3 `VetKdCiphertextAir` proof) is about `250 KB`; the aggregated blinded share is `18,304 B`.
+> Compact wire sizes for reference: one offline Module-MP12 FO-IBE ciphertext is ~`6.1 KB` (`960 B` per 30-bit packed polynomial, **0 client STARK overhead**), and `MPK = (rho_A, B)` remains bit-for-bit invariant across `t-of-n -> t'-of-n'` committee reshares.
 
 ### 5.4 Light-Client Account Proofs
 
@@ -417,7 +424,7 @@ Global flag: `--url <URL>` (default `http://127.0.0.1:18880`). On Unix, key file
     └── replica-13.wal
 ```
 
-- On restart the node reads `state.cbor` and rebuilds/validates the 256-level SMT-CT root, the credential invariants and reward-pool conservation. Each of the 13 replicas loads its `wal/replica-*.wal` and **strictly rejects any replay or overwrite of a consumed `bundle_id` or `vetkd_session_id`**, then refills fresh presignature bundles from `next_bundle_id` with the OS CSPRNG.
+- On restart the node reads `state.cbor` (schema `v16`) and rebuilds/validates the dual-track IETF PLANTS `ct_mmb_root`, the credential invariants and reward-pool conservation. Each of the 13 replicas loads its `wal/replica-*.wal` (or 128-byte `fixed::Journal` in `qtn-signer`) and **strictly rejects any replay or overwrite of a consumed `bundle_id` or `vetkd_session_id`**, then refills fresh presignature bundles from `next_bundle_id` with the OS CSPRNG.
 - Memory and disk are bounded: the latest 128 full blocks, 65,536 block summaries, 65,536 syscall receipts and 256 SMT-root consensus signatures are kept, and the RPC anti-replay nonce window is `2^16`.
 - The built-in HTTP client of `qtn-cli` speaks plain `http://` only; behind a production `https://` reverse proxy use `curl` or a local TLS tunnel.
 
@@ -426,8 +433,8 @@ Global flag: `--url <URL>` (default `http://127.0.0.1:18880`). On Unix, key file
 | Metric                                                                           | Type            | Meaning                                            |
 | :------------------------------------------------------------------------------- | :-------------- | :------------------------------------------------- |
 | `qtn_block_height`                                                               | gauge           | Current finalized PoS-BFT block height (wall-clock slot) |
-| `qtn_mtc_window_id`                                                              | gauge           | Current rolling `SignedMtcTreeHead` window id      |
-| `qtn_active_certificates` / `qtn_revoked_certificates`                           | gauge           | Active / revoked SMT-CT records                    |
+| `qtn_mtc_window_id`                                                              | gauge           | Current rolling dual-track MTC checkpoint window id |
+| `qtn_active_certificates` / `qtn_revoked_certificates`                           | gauge           | Active / revoked certificate registry records (`O(1)`) |
 | `qtn_presig_bundles_available`                                                   | gauge           | Available `9-of-13` presignature bundles (refilled below 2) |
 | `qtn_presig_refills_total`                                                       | counter         | Presignature bundles refilled so far               |
 | `qtn_total_supply_uqtn` / `qtn_active_stake_uqtn`                                | gauge           | Total supply / active bonded + delegated stake (`uQTN`) |
@@ -445,9 +452,9 @@ The following are **not production grade** in `v0.5.0` and are planned for later
 1. **Threshold-signing trust model**: DKG and nonce preprocessing are done by an in-process trusted dealer, so compromising the gateway compromises the keys; replicas do not independently check what they sign; the commitments are not binding against a malicious dealer or replica and there is no complete identifiable abort. Mainnet needs interactive malicious-secure MPC, an external cryptographic audit and reproducible security-parameter estimates.
 2. **Real multi-host networking**: the 13 replicas and the 64-validator fast plane run in one process; mainnet needs a Malachite / CometBFT BFT engine with separate processes / hosts. The fast plane uses a single-nonce construction whose resistance to ROS-style concurrent attacks is unproven.
 3. **P2P transport encryption**: the TCP RPC has `ML-DSA-65` `COSE_Sign1` authentication and replay protection, but payloads are plaintext CBOR; mainnet needs mTLS / `X25519MLKEM768`.
-4. **HSMs & public root stores (Track A)**: PKCS#11 / KMIP FIPS 140-3 Level 3 HSMs, multi-perspective (multi-ASN) DNS / HTTP / **CAA** corroboration (one resolver today), **`TLS-ALPN-01`**, IETF PLANTS append-only dense Merkle trees and WebTrust / ETSI audits.
-5. **System ops & replay**: system ops are operator-authorized; full block bodies are kept for only 128 blocks in memory, with no archive or export format yet; there is no transaction to join the L2 signer tier yet.
-6. **Programmable `PQ-vetKD` & IBE trapdoors**: now backed by tight Plonky3 `VetKdCiphertextAir` (`||(r, e₁)||∞ <= 3`); later, custom access-control policies (Wasm/Move contracts) and second-phase MP12 trapdoor sampling (Amber/BCHK+, `ePrint 2026/021`).
+4. **HSMs & public root stores (Track A)**: `draft-ietf-plants-merkle-tree-certs-09` height-8 `C2SP mtc-tlog` tiled trees are now implemented; mainnet still requires PKCS#11 / KMIP FIPS 140-3 Level 3 HSMs, multi-perspective (multi-ASN) DNS / HTTP / **CAA** corroboration (one resolver today), **`TLS-ALPN-01`**, and WebTrust / ETSI / CCADB audits.
+5. **System ops & replay**: system ops are operator-authorized; full block bodies are kept for 128 blocks in single-host memory (use `qtn-validator --archive-mode` in `qtn-node` for persistent `BlockArchive` retention).
+6. **Programmable `PQ-vetKD` access policies**: Module-MP12 true offline FO-IBE (`AccountPrivate` / `VerifiedDomain` / `TimeLock`) and `112 × 4,096` `KoalaBear` `VetKdExtractShareAir` are now landed; later phases target custom Wasm/Move access-control contracts and external third-party cryptographic audit sign-off.
 7. **Guardian recovery & browser WebAuthn**: `guardian_account` can be set, but the time-locked multisig recovery transaction and `clientDataJSON` verification are still missing; standalone Rust / TS / Python light-client SDKs are still to come.
 
 ### Verifying a threshold order

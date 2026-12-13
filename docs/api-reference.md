@@ -25,27 +25,31 @@ HTTP limits: max body **`2 MiB`** (`413 Payload Too Large`), max **64** headers,
 | `POST` | `/acme/chall/{id}` | JWS (`kid`) | Trigger dACME validation (`http-01` or `dns-01`) of a **pending** authorization by the 13 devnet attestors; it turns `valid` once `dacme_quorum()` (`9`) of them confirm (the challenge moves to `processing`; network I/O runs outside the gateway lock). An RFC 8659 **CAA** check runs first (`issue` / `issuewild` must permit `quantumtrust.network`, else `403 caa`). In `--loopback-http01` dev mode an optional `{"http01Port": <configured_port>}` is accepted; arbitrary ports return `403` |
 | `POST` | `/acme/finalize/{id}` | JWS (`kid`) | Submit `{"csr": "<b64url DER ML-DSA-65 CSR>"}`. Requires every CAA check to be at most **8 h** old (CA/B BR §3.2.2.8). All-or-nothing: the TBS embeds an SMT-CT proof for a pinned block height → read-only fee preflight → threshold signing → ONE block records the SMT-CT entry, certificate owner, identity bindings (`dns:<name>` + URI SANs) and the fee (**`120 Gas`**, `80 Gas` for the 7-day `shortlived` profile; prepaid or Sponsor on-demand `QTN -> Gas` burn). A signing failure charges nothing. Validity is inclusive (`notAfter - notBefore + 1 s = days × 86,400`) |
 | `POST` | `/acme/order/{id}` | JWS (`kid`, POST-as-GET) | Fetch order status (owner-only; cross-account returns `403`) |
-| `POST` | `/acme/cert/{id}` | JWS (`kid`, POST-as-GET) | Download 3-cert `application/pem-certificate-chain` (leaf + ICA + root; owner-only) |
-| `POST` | `/acme/revoke-cert` | JWS (`kid` or cert `jwk`) | Revoke certificate `{"certificate": "<b64url DER>", "reason": r}` with `r ∈ {0, 1, 3, 4, 5, 9}` (CA/B BR subscriber reasons; **`0 Gas`**, prepaid at issuance). Verifies Issuing CA `ML-DSA-65` sig + ownership; the revocation is applied and journaled FIRST (never blocked by billing or block rate), then sealed; rebuilds the CRL, flips ARI, rolls the MTC head |
+| `POST` | `/acme/cert/{id}` | JWS (`kid`, POST-as-GET) | Download 3-cert `application/pem-certificate-chain` (or Standalone `id-alg-mtcProof` X.509 PEM + `Link: <.../acme/cert/{id}/landmark>; rel="acme-optional-alternate"` for `profile: "mtc"` / `"mtc-track-b"`; owner-only) |
+| `GET` / `POST` | `/acme/cert/{id}/landmark` | Public `GET` or JWS | Poll for the 0-signature Landmark-Relative MTC (`draft-ietf-plants-merkle-tree-certs-09` §6.4.4): returns `202 Accepted` + `Retry-After` until a Landmark covers the entry index, then `200 OK` PEM |
+| `POST` | `/acme/revoke-cert` | JWS (`kid` or cert `jwk`) | Revoke traditional X.509 or IETF PLANTS MTC certificate `{"certificate": "<b64url DER>", "reason": r}` with `r ∈ {0, 1, 3, 4, 5, 9}` (**`0 Gas`**, prepaid at issuance) |
 
-### 1.2 Public PKI, Rolling MTC & Track B Primitives (14 Routes)
+### 1.2 Public PKI, IETF PLANTS MTC / `C2SP mtc-tlog` & Track B Primitives
 
 | Method | Path | Auth | Content-Type | Description |
 | :--- | :--- | :--- | :--- | :--- |
-| `GET` | `/pki/mtc/tree-head` | Public | JSON or `application/cbor` (`?format=cbor` / `Accept`) | Latest rolling `SignedMtcTreeHead` + `rootPublicKeyHex` + `mirrorWitnessPublicKeysHex` |
-| `GET` | `/pki/mtc/bundle/{serial_hex}` | Public | JSON or `application/cbor` | Fresh `MtcTlsHandshakeBundle` aligned with current `SignedMtcTreeHead` |
+| `GET` | `/pki/mtc/tree-head` | Public | JSON or `application/cbor` (`?format=cbor` / `Accept`) | Dual-track IETF PLANTS MTC status (`trackA` `log=1..=32768`, `trackB` `log=32769..=65535`, `ctMmbRootHex`, `mirrorCosigners`), or canonical CBOR `MtcCheckpoint` when `?format=cbor` |
+| `GET` | `/pki/mtc/{track}/ca.pem` | Public | `application/x-pem-file` | RFC 9925 unsigned MTC CA trust-anchor certificate (`id-pe-mtcCertificationAuthority-SHA256 = 1.3.6.1.5.5.7.1.38`) for `track-a` (`<PEN>.1`) or `track-b` (`<PEN>.2`) |
+| `GET` | `/pki/mtc/{track}/cosigners.json` | Public | `application/json` | Trusted CA Cosigner, independent Mirror Cosigner public keys, active Landmark subtrees, and retired revoked serial ranges |
+| `POST` | `/pki/mtc/{track}/advance-landmark` | Operator / Devnet | `application/json` | Allocates the next Landmark record covering newly appended MTC log entries |
+| `GET` | `/mtc/{track}/{log_no}/{checkpoint,landmarks,consistency,tile/*}` | Public | `text/plain` / `application/octet-stream` | Static cacheable `C2SP mtc-tlog@v0.2.0` + `tlog-tiles@v1.0.0` endpoints (`8,192 B` immutable full hash tiles `Cache-Control: public, max-age=31536000, immutable`, partial `.p/<W>` tiles, and `tile/entries/*` bundles) |
 | `GET` | `/pki/root.pem` | Public | `application/x-pem-file` | Root CA X.509v3 PEM (`ML-DSA-65`) |
 | `GET` | `/pki/ica.pem` | Public | `application/x-pem-file` | Issuing CA X.509v3 PEM (AIA `caIssuers` target) |
 | `GET` | `/pki/crl.pem` | Public | `application/pkix-crl` | Issuing-CA X.509v2 CRL (CDP of leaf certificates). `nextUpdate = thisUpdate + 7 d`; re-signed on every revocation and when fetched after 3.5 d; monotonic `cRLNumber` |
 | `GET` | `/pki/root-crl.pem` | Public | `application/pkix-crl` | Root-signed X.509v2 CRL of revoked CA certificates (CDP of the ICA certificate, `https://pki.quantumtrust.network/root-crl.pem`); same refresh policy |
 | `GET` | `/pki/consensus-pk` | Public | `application/json` | `43-of-64` 52-bit NTT consensus public key (`ConsensusPublicKey`) |
-| `GET` | `/pki/vetkd/mpk` | Public | `application/json` | `9-of-13` ZK-bound `PQ-vetKD` master public key (`PqVetKdMasterPublicKey`) |
+| `GET` | `/pki/vetkd/mpk` | Public | `application/json` | Module-MP12 true offline FO-IBE `PQ-vetKD` master public key (`VetKdIbeMasterPublicKeyV3`, `MPK = (rho_A, B)`) |
 | `GET` | `/pki/iccsa/credential/{hex_uri}` | Public | `application/json` | Fetch `PqIccsaCredential` (`hex_uri = hex(utf8(identity_uri))`) |
 | `GET` | `/pki/status` | Public | `application/json` | Cluster health, 13 P2P node states, WAL status, bundle queue depth, MTC window |
 | `POST` | `/pki/iccsa/register` | JWS (`kid`) | `application/jose+json` | Register a Track B `identity_uri` in the on-chain identity registry (`5 Gas`). `scheme://<dns-name>/…` and `did:web:<dns-name>` need a current ACME authorization of the SAME account for that host (a fresh proof also transfers ownership); `qtn://<own AccountId>/…` is account-scoped; `urn:` / other `did:` methods are first-come, owner-only; `dns:` is reserved. Re-binding supersedes (revokes, reason 4) the previous record in the same block |
 | `POST` | `/pki/iccsa/rotate` | JWS (`kid`) | `application/jose+json` | Rotate `spki_sha256_hex` for an owned `identity_uri` (`5 Gas`; same rules, old record superseded) |
 | `POST` | `/pki/iccsa/revoke` | JWS (`kid`) | `application/jose+json` | Revoke an owned `identity_uri` (**`0 Gas`**, prepaid at registration; rolls MTC head) |
-| `POST` | `/pki/vetkd/derive` | JWS (`kid`) | `application/jose+json` | Pre-verifies ZK proof, collects `9-of-13` transport-blinded shares (`50 Gas`). Scope forced to `"sys:vetkd::acme-gateway"`, identity forced to `"{account_id}:{identity_suffix}"` |
+| `POST` | `/pki/vetkd/derive` | JWS (`kid`) | `application/jose+json` | One-round `Z_Q[Y]/(Y^2048 + 1)` Ring-LWE transport-blinded Module-MP12 identity-key extraction (`50 Gas`), proved by each replica via `112 × 4,096` `KoalaBear` `VetKdExtractShareAir` (0 client ciphertext STARK required; supports `AccountPrivate` / `VerifiedDomain` / `TimeLock` scopes) |
 
 ### 1.3 Sovereign PoS-BFT Chain Ledger RPC & Metrics (12 Routes)
 
@@ -131,8 +135,7 @@ Inside `POST /acme/new-account` payload:
   "status": "valid",
   "profile": "tls-server",
   "certificate": "http://127.0.0.1:18880/acme/cert/cert-...",
-  "qtnSerialHex": "771f7f98122583a4fc4f65b7e8260d8d",
-  "qtnMtcBundleUrl": "http://127.0.0.1:18880/pki/mtc/bundle/771f...",
+  "qtnSerialHex": "0001000000000000",
   "qtnAriCertId": "<b64url AKI>.<b64url serial>",
   "qtnMtcWindowId": 2,
   "qtnFeeReceipt": {
@@ -227,38 +230,33 @@ signed-passkey-tx = {
   6 => bstr             ; signature (COSE_Sign1 bytes)
 }
 
-; SignedMtcTreeHead (GET /pki/mtc/tree-head?format=cbor & state.cbor, SignedMtcTreeHeadRepr)
-signed-mtc-tree-head = {
-  1 => tstr,            ; origin
-  2 => uint,            ; window_id
-  3 => uint,            ; finalized_block_height
-  ? 4 => uint,          ; active_cert_count (omitted if 0)
-  5 => bstr .size 32,   ; smt_root (raw 32-byte digest)
-  ? 6 => bool,          ; fips_140_3_l3_hsm_attested (omitted if false)
-  7 => tstr,            ; hsm_attestation_mode
-  8 => bstr .size 3309, ; threshold_mldsa65_sig (raw ML-DSA-65 signature)
-  ? 9 => [ * {          ; mirror_cosignatures (omitted if empty)
-    1 => tstr,          ; witness_id
-    2 => bstr .size 3309; signature (raw ML-DSA-65 signature)
-  } ]
+; MtcCheckpoint (GET /pki/mtc/tree-head?format=cbor & C2SP mtc-tlog checkpoint, draft-ietf-plants-merkle-tree-certs-09)
+mtc-aligned-subtree = {
+  1 => uint,            ; start
+  2 => uint,            ; end
+  3 => bstr .size 32    ; subtree_hash (RFC 9162 SHA-256 MTH)
 }
-
-; MtcTlsHandshakeBundle (GET /pki/mtc/bundle/{serial_hex}?format=cbor, MtcTlsHandshakeBundleRepr)
-mtc-handshake-bundle = {
-  1 => uint,            ; tree_head_window_id
-  2 => bstr .size 20,   ; issuer_ski
-  3 => bstr,            ; serial
-  4 => tstr,            ; subject_dn
-  5 => bstr .size 32,   ; spki_sha256
-  6 => uint,            ; logged_at_height
-  7 => uint,            ; updated_at_height
-  8 => uint,            ; expires_at_height
-  9 => bstr             ; compact_smt_proof_bytes ("QTCT" magic + 110B header + 32B * non_empty_siblings)
+mtc-cosignature = {
+  1 => bstr,            ; cosigner_id (DER RELATIVE-OID bytes, 1..=32 B)
+  2 => bstr             ; signature (raw ML-DSA-65 3,309 B or ML-DSA-44 2,420 B over CosignedSubtree "subtree/v1\n\0")
+}
+mtc-checkpoint = {
+  1 => bstr,            ; ca_id (DER RELATIVE-OID bytes)
+  2 => uint,            ; log_number (Track A: 1..=32768, Track B: 32769..=65535)
+  3 => uint,            ; timestamp_unix
+  4 => uint,            ; prev_tree_size
+  5 => uint,            ; tree_size
+  6 => bstr .size 32,   ; root_hash
+  7 => mtc-aligned-subtree, ; left_covering
+  8 => mtc-aligned-subtree, ; right_covering
+  9 => [ * mtc-cosignature ],  ; checkpoint_signatures
+  10 => [ * mtc-cosignature ], ; left_subtree_signatures
+  11 => [ * mtc-cosignature ]  ; right_subtree_signatures
 }
 
 ; Persistent Devnet Keystore (<data-dir>/devnet_keys.cbor, DevnetKeystoreRepr, 0600, atomic write)
 devnet-keys-file = {
-  1 => 15,              ; schema_version (STORAGE_SCHEMA_VERSION = 15)
+  1 => 16,              ; schema_version (STORAGE_SCHEMA_VERSION = 16)
   2 => tstr,            ; warning
   3 => bstr .size 32,   ; genesis_seed (all genesis keys are derived from domain-separated sub-seeds)
   ? 4 => bstr,          ; root_cert_der (genesis Root CA certificate, persisted after the ceremony)

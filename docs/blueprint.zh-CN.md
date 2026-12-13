@@ -32,7 +32,7 @@ QuantumTrust Network 定位为一条**去中心化、经济自持续的后量子
 - **含首尾的有效期计算**：`notAfter = notBefore + 天数 × 86,400 − 1 秒`（RFC 5280 / BR §1.6.1 同时计入首尾两端），因此 7 天 profile 恰为 604,800 秒（符合 BR 短期证书定义），90 天叶证书也严格低于 100 天上限。
 - **吊销基础设施**：叶证书 CDP 指向签发 CA 的 CRL（`/pki/crl.pem`）；ICA 证书的 CDP 指向**根 CA 签发的 CRL**（`/pki/root-crl.pem`），中间 CA 本身因此可被吊销。两份 CRL 在每次吊销时以及 7 天 `nextUpdate` 过半之前自动重签，`cRLNumber` 单调递增。订户吊销原因限定为 `{0, 1, 3, 4, 5, 9}`，`unspecified (0)` 时省略 `reasonCode` 扩展。
 - **CAA（RFC 8659）**：在挑战验证前通过配置的解析器检查（处理 CNAME/别名链、`issue` / `issuewild`、critical 标志），签发时要求检查结果不超过 8 小时（BR §3.2.2.8）。v0.5.0 仅为单一视点。
-- **独立第三方镜像共签**：`SignedMtcTreeHead` 支持 `t-of-n` 独立标准 `ML-DSA-65` 见证者共签，对齐 Chrome CQRP 对独立透明日志镜像的硬性要求。
+- **独立第三方镜像共签（`draft-ietf-plants-merkle-tree-certs-09`）**：`MtcCheckpoint` 与 Standalone MTC 在 `"subtree/v1\n\0"` 域上强制要求 `CA Cosigner` + `>= 2` 独立第三方 `ML-DSA-65` Mirror Cosigner 机构协签，对齐 Chrome CQRP 独立镜像要求，并同步支持 `< 2 µs` 验签的 0 签名 Landmark-Relative MTC 与高度 8（`8,192 B` 不可变瓦片）`C2SP mtc-tlog` 分发。
 - **诚实的 SMT 证明体积估算**：在 `v0.5.0` 原型 256 层 SHA3-256 稀疏默克尔树中（固定头 `110 B` + 每个非空兄弟 `32 B`）：
 
 | 活跃证书规模（`N`） | 期望非空兄弟节点数 | 原型 `CompressedSmtProof` 体积 |
@@ -175,9 +175,9 @@ $$\text{外部真实付费流入（法币 / USDC} \rightarrow \text{QTN 买入�
 
 | 子系统 | 环与模数 | 维数 `N` | 密钥 / 噪声分布 | Dealer 数 | 经典 / 量子安全估算 | 实现状态与边界说明 |
 | :--- | :--- | :---: | :--- | :---: | :--- | :--- |
-| **门限 `ML-DSA-65`**（`dkg`/`stash`/`signer` + `crates/qtn-mpc`） | `q = 8,380,417`（23-bit NTT） | `K=6, L=5`（`1280`） | 精确 `U[-4, 4]`（`σ = 2.58`） | `f + 1`（`5` 或 `6`） | **182.2b / 165.4b** MLWE（FIPS 204 L3） | 单机 `qtn-core` 保留进程内发牌方；多机栈 `crates/qtn-mpc`（RFC-001 M4）已交付无发牌方 `arXiv:2601.20917` Profile P2 DKG（`mod 9`）、Shamir + `edaBit` 离线 `mod 2γ₁` 与盲化 `HighBits(Ay)`（`ProfileP2NoncePreprocessor`）及私有 MPC 拒绝判定（`ProfileP2RejectionEvaluator` / `mpc_sign_bundle_private`，`opened_z_slots == 1`）。 |
-| **快速 BFT 平面**（`fast_plane.rs`，仅单机 Devnet） | `Q_C = 2^52 - 4095`（52-bit NTT） | `K=L=10`（`2560`） | 精确 `U[-4, 4]`，噪声淹没界 `2^40` | `f + 1 = 22` | **~146.6b / ~133.0b** MLWE · **~144.0b / ~130.6b** MSIS | 仅保留用于单机 Devnet 兼容；多机 `crates/qtn-node` 已由 Commonware `simplex` + 独立可归因 FIPS 204 `ML-DSA-65` 投票（+ 可选 `43-of-64` Plonky3 `FinalityAggregateAir` 检查点）取代。 |
-| **ZK 绑定 `PQ-vetKD`**（`pq_vetkd.rs` + `qtn-zk`） | `Q_C = 2^52 - 4095`（52-bit NTT） | `K_IBE = 10`（`2560`） | 主密钥 `U[-4,4]`，密文 `U[-3,3]`，噪声淹没界 `2^45` | `f + 1 = 5` | **146.6b / 133.0b** 主密钥 · **143.7b / 130.4b** 密文 MLWE · `128.5b` 标签 | **紧致 Plonky3 `VetKdCiphertextAir`（M4 已落地）。** 副本端强制校验 STARK 证明，严格约束 `||(r, e₁)||∞ <= 3` 且 `A^T r + e₁ ≡ u (mod X^256 + 1, Q_C)`（`> 128.9`-bit SZ + ZK FRI），彻底封堵历史零掩码与余弦特征向量攻击（最坏淹没比 `> 2^{23.16}` / RMS 淹没比 `> 2^{32.7}`；`T = 9` 距 `Q_C / 4` 留 `3.56x` 余量）。注：当前为密文绑定型 KEM；可复用身份私钥需后续 MP12 陷门采样（Amber/BCHK+，ePrint 2026/021）。 |
+| **门限 `ML-DSA-65`**（`dkg`/`stash`/`signer` + `crates/qtn-mpc`） | `q = 8,380,417`（23-bit NTT） | `K=6, L=5`（`1280`） | 精确 `U[-4, 4]`（`σ = 2.58`） | `f + 1`（`5` 或 `6`） | **182.2b / 165.4b** MLWE（FIPS 204 L3） | `crates/qtn-mpc` 已落地硬件加速 `vmull_p64` / `_mm_clmulepi64_si128` `GF(2^128)` SPDZ MAC、1-RTT 双向后量子 AEAD 流 + `EchoTranscriptHasher`、ESC `daBit`（`~4.0` 三元组/daBit）、16 槽坏边界预筛 Nonce（`> 62%` 命中率）、非罚没 `ExcludeSilent` 自动隔离重试与零泄露 Pre-Open MAC 门禁（`opened_z_slots == 1`）。 |
+| **快速 BFT 平面**（`fast_plane.rs`，仅单机 Devnet） | `Q_C = 2^52 - 4095`（52-bit NTT） | `K=L=10`（`2560`） | 精确 `U[-4, 4]`，噪声淹没界 `2^40` | `f + 1 = 22` | **~146.6b / ~133.0b** MLWE · **~144.0b / ~130.6b** MSIS | 仅保留用于单机 Devnet 兼容；多机 `crates/qtn-node` 已由 Commonware `simplex` + 独立可归因 FIPS 204 `ML-DSA-65` 投票（+ 可选 `43-of-64` Plonky3 `KoalaBear` `FinalityAggregateAir` 检查点）取代。 |
+| **Module-MP12 离线 `PQ-vetKD`**（`pq_vetkd.rs` + `qtn-zk`） | `Q = 2^30 - 2^18 + 1`（30-bit NTT） | `k=6, m_0=12, m_1=30`（`sk=42` 多项式） | 陷门与 IBE `U[-2, 2]`，`SampleG` `σ_G = 150`，`σ_pre = 50,000` | 动态 `t-of-n`（`NodeId > 20`） | **148.0b / 134.4b** MPK 与 FO-IBE · **201.2b / 182.6b** `RLWE-2048` `tpk` · **133.62b** STARK | **V3 真正离线 FO-IBE + `112 × 4,096` `KoalaBear` `VetKdExtractShareAir`。** 发送方本地离线加密约 `30 µs`（0 STARK、0 RPC）；接收方一次提取 `sk_id`（本地执行 `[A_0 | B] sk_id ≡ u_id (mod Q)` 代数自检）后即可无限次离线解密（约 `34 µs`）；`MPK = (rho_A, B)` 跨 `t-of-n -> t'-of-n'` 重分享逐比特不变。 |
 | **Passkey 认证（`cose2`）** | `COSE -7`（`ES256` P-256）+ `COSE -49`（`ML-DSA-65`，**RFC 9964**） | — | OS CSPRNG | — | 真实 NIST P-256（经典）+ FIPS 204 L3（后量子） | `pq_lock` 开启后永久禁止 `COSE -7` 执行**一切**状态修改交易。ML-DSA 签名使用上下文 `webauthn-cose-49-mldsa65-rfc9964`（与通用 COSE ML-DSA 验证器的互通性待确认）；暂不接受 WebAuthn 断言（§2.3）。 |
 
 ### 3.1 已实现的信任模型
@@ -193,7 +193,7 @@ $$\text{外部真实付费流入（法币 / USDC} \rightarrow \text{QTN 买入�
 
 - **P2P 副本 TCP RPC（`crates/qtn-core/src/p2p_node.rs`）**：采用紧凑 **RFC 8949 二进制 CBOR** 帧（`cbor2::to_vec`），并封装为 **RFC 9052 / RFC 9964 `COSE_Sign1`**（`alg = -49` `ML-DSA-65`，`external_aad = "QTN-P2P-COSE-V3|" || rpc_nonce`），拒绝未鉴权与重放请求。
 - **Passkey 凭证与交易（`crates/qtn-core/src/chain_kernel.rs`）**：凭证支持标准 **`COSE_Key`** 规范 CBOR 导入导出（`-7` 为 `kty = 2 / EC2 / P-256`；`-49` 为 `kty = 7 / AKP`，RFC 9964）。每笔交易签名均为经校验的 **`COSE_Sign1`**，覆盖完整带长度前缀的交易摘要及 `external_aad = (chain_id, sender, nonce)`。
-- **MTC 窗口树头（`crates/qtn-core/src/mtc_cqrp.rs`）**：除 JSON 网关输出外，支持确定性 RFC 8949 规范 CBOR 编解码（`to_cbor_bytes` / `from_cbor_bytes`）。
+- **IETF PLANTS MTC 检查点与静态瓦片（`crates/qtn-core/src/mtc_plants/` 与 `crates/qtn-node/src/mtc_tiled_store.rs`）**：支持确定性 RFC 8949 规范 CBOR `MtcCheckpoint`、`C2SP mtc-tlog@v0.2.0` `checkpoint`/`landmarks` 与 `8,192 B` 不可变高度-8 瓦片。
 
 ### 4.1 区块、轻客户端与确定性重放（`V8` / `RFC-002`）
 
@@ -213,11 +213,11 @@ $$\text{外部真实付费流入（法币 / USDC} \rightarrow \text{QTN 买入�
 | **DKG 与随机数截断** | 进程内可信发牌方（模 9 / `mpc_extract_w1_only`，nonce 对冲，自动补池；§3.1） | 可抵御恶意参与方的交互式分布式 MPC（RSS/混淆电路 + SPDZ MAC / ZK 范围证明），支持可识别中止 |
 | **传输层机密性** | `127.0.0.1` 上已鉴权的 CBOR/`COSE_Sign1` | 跨主机 mTLS 1.3（`X25519MLKEM768`）/ Noise_PQ 加密通道 |
 | **持久化与防重放墓碑** | `--data-dir` 原子规范 CBOR 快照（`state.cbor`）+ 每副本 `fsync` 磁盘 WAL 墓碑日志（tombstone） | 持久化 KV/Merkle 数据库（RocksDB/MDBX）+ 独立 HSM 单调计数器 |
-| **MTC 树结构** | 256 层 SHA3-256 稀疏默克尔树 + 自动滚动窗口树头（JSON & CBOR） | IETF PLANTS 追加型稠密默克尔树 + TLS `TrustAnchorIdentifier` 传输编码 |
+| **MTC 树结构** | `draft-ietf-plants-merkle-tree-certs-09` 高度-8（`8,192 B` 瓦片）`C2SP mtc-tlog` 双轨追加型日志（`Track A log 1..=32768`、`Track B log 32769..=65535`）+ Standalone 与 0 签名 Landmark-Relative X.509 MTC | 浏览器互通联调与 CCADB / Chrome CQRP 根库合规审计 |
 | **dACME 域名核验** | 默认公网 DNS `HTTP-01`（私网 SSRF 屏蔽；回环模式仅限 `--dev`）+ 加固的 `dns-01`（泛域名、TC→TCP、CNAME）+ 经单一解析器的 RFC 8659 `CAA`；副本守护进程兼任证明者，每个名称各自达到独立法定数（13 个中的 9 个），与 ICA 签名者分离 | 由分布在独立 ASN 的 L1 验证者出具证明：多视点 DNS / HTTP / CAA 交叉核验与 `TLS-ALPN-01` |
-| **区块重放与归档** | 基于内存中保留的完整区块（最近 128 个）的 `replay_block` | 持久化区块体归档、导出格式与独立重放节点 |
+| **区块重放与归档** | 基于内存中保留的完整区块（`qtn-core` 最近 128 个；`qtn-node` 支持持久化 `zstd` `BlockArchive`）的 `replay_block` | 多运营商归档镜像与外部审计工具链 |
 | **网关系统操作** | 由运营方授权、写入区块的 `SystemOp`（水龙头 / 欢迎赠送仅限 devnet 且默认关闭） | 所有状态变更均为用户或验证者签名的交易；不再由运营方铸造 QTN |
-| **L2 签名者层级** | 在创世 / 测试中指定（尚无加入交易） | 带 HSM 证明的链上 L2 签名者注册 |
+| **L2 签名者层级** | 链上 `RegisterL2Signer` 与 Plonky3 `KoalaBear` ZK-VSR 重分享（`qtn-node` / `qtn-zk`） | 认证 HSM 硬件证明与主网准入治理 |
 | **WebAuthn Passkey** | 对交易摘要的原始 `COSE_Sign1`（CLI / SDK 密钥） | 支持平台 Passkey 的 WebAuthn 断言校验（`authenticatorData` + `clientDataJSON`） |
-| **可复用密钥 IBE** | ZK 绑定密文级门限 MLWE-KEM | 完整分布式 MP12 离散高斯陷门采样（`Amber / BCHK+`，ePrint 2026/021） |
+| **可复用密钥离线 IBE** | Module-MP12 真正离线 FO-IBE（约 `30 µs` 加密 / `34 µs` 解密）+ `112 × 4,096` `KoalaBear` `VetKdExtractShareAir` + Schur 补陷门 DKG/重分享 | 外部独立第三方密码学审计签字与可编程访问策略 |
 | **HSM 托管与审计** | 纯软件原型（`fips_140_3_l3_hsm_attested = false`） | PKCS#11 / FIPS 140-3 Level 3 HSM 集成 + 独立第三方密码学与 WebTrust / ETSI 审计 |

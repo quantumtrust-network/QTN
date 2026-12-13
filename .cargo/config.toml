@@ -1,0 +1,7 @@
+# Hardware SIMD & carry-less multiplication acceleration for Plonky3 31-bit KoalaBear
+# `Packing` (`PackedKoalaBearAVX2` / `PackedKoalaBearNeon`) and `qtn-mpc` GF(2^128).
+[target.'cfg(target_arch = "x86_64")']
+rustflags = ["-C", "target-feature=+avx2,+pclmulqdq"]
+
+[target.'cfg(target_arch = "aarch64")']
+rustflags = ["-C", "target-feature=+neon,+aes"]

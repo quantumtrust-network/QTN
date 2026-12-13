@@ -1,18 +1,16 @@
 //! Finite-field and polynomial-evaluation algebra for dual-modulus accountable resharing
-//! and online signing dispute proofs:
-//! - `Fq6 = Z_q[u] / (u^6 - 7)` for FIPS 204 `ML-DSA-65` (`q = 8,380,417`; `q^6 ≈ 2^138.0`,
-//!   see scripts/verify_lattice_security.py for degree-dependent algebraic errors).
-//! - `ZqC` (`Q_C = 2^52 - 4,095`) with 3 independent challenges for
-//!   `PQ-vetKD`.
+//! and online signing dispute proofs over 31-bit `KoalaBear`:
+//! - `Fq6 = Z_q[u] / (u^6 - 7)` for FIPS 204 `ML-DSA-65` (`q = 8,380,417`; `q^6 ≈ 2^138.0`).
+//! - `ZqC` (`Q_C = 2^52 - 4,095`) with 3 independent challenges for legacy `PQ-vetKD` bridges.
 
 use crate::poseidon::{MLDSA_NUM_POLYS, Q_MLDSA, Q_VETKD, VETKD_NUM_POLYS};
-use p3_goldilocks::Goldilocks;
+use p3_koala_bear::KoalaBear;
 use sha3::{Digest, Sha3_256};
 
 /// Sextic non-residue `w = 7` mod `q = 8,380,417` (`u^6 - 7` is irreducible over `F_q`).
 pub const FQ6_NONRESIDUE: u64 = 7;
 
-/// Number of independent scalar challenges over `Z_{Q_C}` for `PQ-vetKD` (resharing algebraic error `(275 / Q_C)^3 < 2^-131.6`).
+/// Number of independent scalar challenges over `Z_{Q_C}` for `PQ-vetKD` (`(275 / Q_C)^3 < 2^-131.6`).
 pub const VETKD_NUM_CHALLENGES: usize = 3;
 
 /// Base-26 split constant (`B = 2^26`) for 2-limb mod-`Q_C` arithmetic (`B^2 = 2^52 ≡ 4095 mod Q_C`).
@@ -47,8 +45,7 @@ pub fn inv_mod_prime(a: u64, m: u64) -> Result<u64, String> {
 }
 
 /// Computes Lagrange interpolation weights `L_{eval_x, r}` over prime field `Z_m` for distinct
-/// evaluation points `xs = [x_0, ..., x_{k-1}]` evaluated at `eval_x`:
-/// `sum_r L_{eval_x, r} * g(x_r) ≡ g(eval_x) (mod m)` for any polynomial `g` of degree `< k`.
+/// evaluation points `xs = [x_0, ..., x_{k-1}]` evaluated at `eval_x`.
 pub fn lagrange_weights_at(xs: &[u32], eval_x: u32, m: u64) -> Result<Vec<u64>, String> {
     if xs.is_empty() {
         return Err("EMPTY_LAGRANGE_POINT_SET".into());
@@ -97,8 +94,9 @@ impl Fq6 {
         Self([v % Q_MLDSA, 0, 0, 0, 0, 0])
     }
 
-    pub fn to_goldilocks(self) -> [Goldilocks; 6] {
-        core::array::from_fn(|i| Goldilocks::new(self.0[i]))
+    /// Lifts canonical `[0, Q_MLDSA)` coordinates directly into 31-bit [`KoalaBear`] (`Q_MLDSA < 2^23 < p_KB`).
+    pub fn to_koalabear(self) -> [KoalaBear; 6] {
+        core::array::from_fn(|i| KoalaBear::new(self.0[i] as u32))
     }
 
     pub fn add(self, rhs: Self) -> Self {
@@ -150,6 +148,24 @@ impl Fq6 {
         acc
     }
 
+    /// Multiplicative inverse in `F_{q^6}^\times` via Frobenius norm reduction to `F_q^\times`:
+    /// `beta = x^{1 + q + q^2 + q^3 + q^4}`, `norm = x * beta ∈ F_q^\times`, `x^{-1} = beta * norm^{-1}`.
+    pub fn inv(self) -> Result<Self, String> {
+        if self == Self::ZERO {
+            return Err("FQ6_INVERSE_OF_ZERO".into());
+        }
+        let xq1 = self.pow(Q_MLDSA);
+        let xq2 = xq1.pow(Q_MLDSA);
+        let xq3 = xq2.pow(Q_MLDSA);
+        let xq4 = xq3.pow(Q_MLDSA);
+        let xq5 = xq4.pow(Q_MLDSA);
+        let conj_prod = xq1.mul(xq2).mul(xq3).mul(xq4).mul(xq5);
+        let norm = self.mul(conj_prod);
+        debug_assert_eq!(&norm.0[1..], &[0, 0, 0, 0, 0]);
+        let norm_inv = inv_mod_prime(norm.0[0], Q_MLDSA)?;
+        Ok(conj_prod.scale(norm_inv))
+    }
+
     /// Evaluates a single 256-coefficient polynomial over `Z_q` at `alpha` in Horner order:
     /// `sum_{k=0}^{255} coeffs[k] * alpha^{255 - k}`.
     pub fn eval_poly_256(coeffs: &[u64], alpha: Self) -> Self {
@@ -161,9 +177,7 @@ impl Fq6 {
         acc
     }
 
-    /// Evaluates a 5-polynomial `ML-DSA-65` share (`1,280` coeffs) with bivariate folding
-    /// `(alpha, gamma)` matching `MlDsaLinearAir` row-for-row:
-    /// `sum_{l=0}^{4} gamma^{4 - l} * eval_poly_256(poly_l, alpha)`.
+    /// Evaluates a 5-polynomial `ML-DSA-65` share (`1,280` coeffs) with bivariate folding `(alpha, gamma)`.
     pub fn eval_mldsa_share(coeffs: &[u64], alpha: Self, gamma: Self) -> Self {
         debug_assert_eq!(coeffs.len(), MLDSA_NUM_POLYS * 256);
         let mut block_acc = Self::ZERO;
@@ -174,38 +188,8 @@ impl Fq6 {
         block_acc
     }
 
-    /// Evaluates a single 256-coefficient polynomial in **ascending** power order
-    /// `p(x) = sum_{k=0}^{255} coeffs[k] * x^k` (for negacyclic convolution check where
-    /// `eval_poly_256(coeffs, alpha)` equals `alpha^255 * p(alpha^{-1})`, or equivalently
-    /// reversing `c` matches Horner order!).
-    ///
-    /// Note: For polynomial multiplication `c(X) * s(X) = v(X) + (X^256 + 1) * q(X)`,
-    /// reversing all coefficients gives `X^510 * (c(1/X) s(1/X) - ...)`:
-    /// Specifically, let `rev_d(p)(X) = X^d p(1/X) = sum_{k=0}^d p[k] X^{d - k}`.
-    /// Then `eval_poly_256(s, alpha) == rev_255(s)(alpha)`!
-    /// And:
-    /// `rev_255(c)(alpha) * rev_255(s)(alpha) + alpha^255 * rev_255(y - v)(alpha)`
-    /// `== (1 + alpha^256) * rev_254_padded(q)(alpha)` (wait: check exact powers of `alpha`!).
-    ///
-    /// Let's verify exact identity for `c(X) * s(X) + y(X) - v(X) = (X^256 + 1) * q(X)` where
-    /// `deg(c), deg(s), deg(y), deg(v), deg(q) <= 255`:
-    /// Substitute `X = alpha^{-1}` and multiply both sides by `alpha^511`:
-    /// - `alpha^511 * c(alpha^{-1}) * s(alpha^{-1}) = alpha * [alpha^255 c(alpha^{-1})] * [alpha^255 s(alpha^{-1})]`
-    ///   `= alpha * eval_poly_256(c, alpha) * eval_poly_256(s, alpha)`
-    /// - `alpha^511 * (y(alpha^{-1}) - v(alpha^{-1})) = alpha^256 * [eval_poly_256(y, alpha) - eval_poly_256(v, alpha)]`
-    /// - `alpha^511 * (alpha^{-256} + 1) * q(alpha^{-1}) = (1 + alpha^256) * eval_poly_256(q, alpha)`!
-    /// Therefore:
-    /// `(alpha * eval_poly_256(c, alpha)) * eval_poly_256(s, alpha)`
-    /// `+ alpha^256 * eval_poly_256(y, alpha)`
-    /// `- (1 + alpha^256) * eval_poly_256(q, alpha)`
-    /// `== alpha^256 * eval_poly_256(v, alpha)`!!
-    ///
-    /// Every single polynomial (`s`, `y`, `q`, `v`) uses the EXACT SAME `eval_poly_256(_, alpha)`
-    /// Horner evaluation!
-    pub fn eval_sign_dispute_weights(
-        c_prime: &[u64; 256],
-        alpha: Self,
-    ) -> (Self, Self, Self) {
+    /// Evaluates negacyclic dispute weights `(w_s, w_y, w_q)` for `c(X) * s(X) + y(X) - v(X) = (X^256 + 1) q(X)`.
+    pub fn eval_sign_dispute_weights(c_prime: &[u64; 256], alpha: Self) -> (Self, Self, Self) {
         let c_eval = Self::eval_poly_256(c_prime, alpha);
         let w_s = alpha.mul(c_eval);
         let alpha_256 = alpha.pow(256);
@@ -217,7 +201,6 @@ impl Fq6 {
 
 /// Computes the exact quotient polynomial `q_wrap(X)` of degree `<= 255` over `Z_q[X]` such that
 /// `c_prime(X) * s(X) + y(X) - v_pub(X) == (X^256 + 1) * q_wrap(X)` in `Z_q[X]`.
-/// Returns `Err` if `(c_prime * s + y) mod (X^256 + 1, q) != v_pub`.
 pub fn compute_negacyclic_quotient(
     c_prime: &[u64; 256],
     s: &[u64; 256],
@@ -240,8 +223,6 @@ pub fn compute_negacyclic_quotient(
         }
         full[k] = v;
     }
-    // Check divisibility by `X^256 + 1`: `full(X) = (X^256 + 1) * q_wrap(X)` iff
-    // `q_wrap[k] == full[k + 256]` AND `full[k] == full[k + 256]` for every `k in 0..256`.
     let mut q_wrap = [0u64; 256];
     for k in 0..256 {
         if full[k] != full[k + 256] {
@@ -293,8 +274,7 @@ pub fn eval_poly_256_qc(coeffs: &[u64], alpha: u64) -> u64 {
     acc
 }
 
-/// Evaluates a 20-polynomial `PQ-vetKD` share (`5,120` coeffs) with bivariate folding
-/// `(alpha, gamma)` matching `VetKdLinearAir` row-for-row.
+/// Evaluates a 20-polynomial `PQ-vetKD` share (`5,120` coeffs) with bivariate folding `(alpha, gamma)`.
 pub fn eval_vetkd_share_qc(coeffs: &[u64], alpha: u64, gamma: u64) -> u64 {
     debug_assert_eq!(coeffs.len(), VETKD_NUM_POLYS * 256);
     let mut block_acc = 0u64;
@@ -361,12 +341,7 @@ impl FsChallengeStream {
     }
 }
 
-/// Builds the combined per-block Reed-Solomon parity-check weights `(W_0, W_1, ..., W_{n'})`
-/// over `F_{q^6}` from public target member IDs `[1..=n']`, `target_threshold = t'`, and
-/// random parity multipliers `mu_x` (for `x = 0` and `x in {t'+1 ..= n'}`).
-///
-/// The linear relation `sum_{j=0}^{n'} W_j * F_j == 0` holds for a uniform `mu` iff every
-/// parity equation `F_x == sum_{r=1}^{t'} L_{x, r} * F_r` holds simultaneously.
+/// Builds combined per-block Reed-Solomon parity-check weights `(W_0, W_1, ..., W_{n'})` over `F_{q^6}`.
 pub fn build_deal_weights_fq6(
     target_threshold: usize,
     target_ids: &[u32],
@@ -379,7 +354,6 @@ pub fn build_deal_weights_fq6(
     let basis = &target_ids[..target_threshold];
     let mut weights = vec![Fq6::ZERO; n_prime + 1];
 
-    // Parity check for x = 0 (`s = g(0)` vs `g(x_1)..g(x_{t'})`):
     let mu_0 = stream.sample_fq6();
     weights[0] = mu_0;
     let l0 = lagrange_weights_at(basis, 0, Q_MLDSA)?;
@@ -387,7 +361,6 @@ pub fn build_deal_weights_fq6(
         weights[1 + r] = weights[1 + r].sub(mu_0.scale(l0[r]));
     }
 
-    // Parity checks for each redundant point `x = target_ids[idx]` (`idx >= target_threshold`):
     for idx in target_threshold..n_prime {
         let mu_x = stream.sample_fq6();
         weights[1 + idx] = mu_x;
@@ -400,8 +373,7 @@ pub fn build_deal_weights_fq6(
     Ok(weights)
 }
 
-/// Builds the combined per-block Reed-Solomon parity-check weights for `PQ-vetKD` across
-/// `VETKD_NUM_CHALLENGES = 3` independent scalar `Z_{Q_C}` challenge tuples.
+/// Builds combined per-block Reed-Solomon parity-check weights for `PQ-vetKD` across 3 `Z_{Q_C}` challenges.
 pub fn build_deal_weights_qc(
     target_threshold: usize,
     target_ids: &[u32],
@@ -445,7 +417,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fq6_nonresidue_is_irreducible_and_mul_associative() {
+    fn fq6_nonresidue_inverse_and_mul_associative() {
         assert_eq!(pow_mod(FQ6_NONRESIDUE, (Q_MLDSA - 1) / 2, Q_MLDSA), Q_MLDSA - 1);
         assert_ne!(pow_mod(FQ6_NONRESIDUE, (Q_MLDSA - 1) / 3, Q_MLDSA), 1);
 
@@ -455,11 +427,13 @@ mod tests {
         let c = s.sample_fq6();
         assert_eq!(a.mul(b).mul(c), a.mul(b.mul(c)));
         assert_eq!(a.mul(b.add(c)), a.mul(b).add(a.mul(c)));
+        let a_inv = a.inv().unwrap();
+        assert_eq!(a.mul(a_inv), Fq6::ONE);
+        assert!(Fq6::ZERO.inv().is_err());
     }
 
     #[test]
     fn deal_parity_weights_vanish_on_valid_degree_and_fail_on_forged() {
-        // Degree-2 polynomial (threshold 3) evaluated at 0, 1, 2, 3, 4, 5.
         let poly = |x: u64| (1234 + 5678 * x + 91011 * x * x) % Q_MLDSA;
         let evals: Vec<Fq6> = (0..=5u64).map(|x| Fq6::from_base(poly(x))).collect();
         let mut s = FsChallengeStream::from_seed([0x22u8; 32]);
@@ -470,7 +444,6 @@ mod tests {
             .fold(Fq6::ZERO, |acc, (&e, &wi)| acc.add(e.mul(wi)));
         assert_eq!(sum, Fq6::ZERO);
 
-        // Corrupt evaluation at x = 0 (forged g(0)) -> non-zero!
         let mut bad = evals.clone();
         bad[0] = bad[0].add(Fq6::ONE);
         let bad_sum = bad
@@ -479,7 +452,6 @@ mod tests {
             .fold(Fq6::ZERO, |acc, (&e, &wi)| acc.add(e.mul(wi)));
         assert_ne!(bad_sum, Fq6::ZERO);
 
-        // Degree-3 polynomial (> threshold-1 = 2) -> non-zero!
         let deg3 = |x: u64| (1234 + 5678 * x + 91011 * x * x + 7 * x * x * x) % Q_MLDSA;
         let evals3: Vec<Fq6> = (0..=5u64).map(|x| Fq6::from_base(deg3(x))).collect();
         let bad_sum3 = evals3
@@ -496,7 +468,6 @@ mod tests {
         let s: [u64; 256] = core::array::from_fn(|_| s_stream.sample_mod(Q_MLDSA));
         let y: [u64; 256] = core::array::from_fn(|_| s_stream.sample_mod(Q_MLDSA));
 
-        // Compute honest v_pub = (c_prime * s + y) mod (X^256 + 1, q).
         let mut v_pub = [0u64; 256];
         for i in 0..256 {
             for j in 0..256 {

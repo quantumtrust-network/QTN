@@ -121,6 +121,8 @@ pub fn forward_http_once(
         && (path.starts_with("/rpc/threshold/")
             || path.starts_with("/rpc/block/")
             || path.starts_with("/rpc/state/proof/")
+            || path.starts_with("/rpc/mtc/")
+            || path.starts_with("/mtc/")
             || path.ends_with("/proof"))
     {
         16 * 1024 * 1024
@@ -415,6 +417,22 @@ fn handle_gateway_connection(
         ("GET", p) if p.starts_with("/chain/mmb/") => {
             let upstream_path = append_query(
                 format!("/rpc/mmb/{}", &p["/chain/mmb/".len()..]),
+                &req.query,
+            );
+            proxy_to_validators(
+                stream,
+                upstreams,
+                rr_cursor,
+                "GET",
+                &upstream_path,
+                "",
+                &[],
+                timeout,
+            );
+        }
+        ("GET", p) if p.starts_with("/mtc/") => {
+            let upstream_path = append_query(
+                format!("/rpc/mtc/{}", &p["/mtc/".len()..]),
                 &req.query,
             );
             proxy_to_validators(

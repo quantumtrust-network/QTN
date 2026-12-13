@@ -479,17 +479,31 @@ pub struct Roster<'a> {
 impl Roster<'_> {
     pub fn root(&self) -> Result<Id, String> {
         let s = self.state;
-        let (n, t) = if s.key_slot == Slot::Root {
-            (16, 11)
+        let t = s.threshold;
+        if s.key_slot == Slot::VetKd {
+            let member_ids: Vec<u32> = s.members.keys().copied().collect();
+            if s.epoch == 0
+                || t < 2
+                || t > member_ids.len()
+                || member_ids.len() > 31
+                || crate::pq_vetkd::lagrange_mp12_at_zero(&member_ids).is_err()
+                || !s.share_commitments.keys().eq(s.members.keys())
+            {
+                return Err("invalid committee shape".into());
+            }
         } else {
-            (13, 9)
-        };
-        if s.threshold != t
-            || s.epoch == 0
-            || !s.members.keys().copied().eq(1..=n)
-            || !s.share_commitments.keys().eq(s.members.keys())
-        {
-            return Err("invalid committee shape".into());
+            let (n, expected_t) = if s.key_slot == Slot::Root {
+                (16, 11)
+            } else {
+                (13, 9)
+            };
+            if t != expected_t
+                || s.epoch == 0
+                || !s.members.keys().copied().eq(1..=n)
+                || !s.share_commitments.keys().eq(s.members.keys())
+            {
+                return Err("invalid committee shape".into());
+            }
         }
         let mut auth = BTreeSet::new();
         let mut kem = BTreeSet::new();
@@ -556,19 +570,22 @@ impl Roster<'_> {
 }
 
 pub(crate) fn pair_version_root(s: &CommitteeEpochState) -> Result<Id, String> {
+    let n = s.members.len();
+    let expected_pairs = n.saturating_mul(n.saturating_sub(1)) / 2;
     if s.key_slot != Slot::VetKd
+        || n < 2
         || !s
             .pair_versions
             .keys()
             .eq(s.pairwise_seed_commitments.keys())
         || s.pair_versions.values().any(|&v| v == 0)
-        || s.pairwise_seed_commitments.len() != 78
+        || s.pairwise_seed_commitments.len() != expected_pairs
         || s.pairwise_seed_commitments
             .values()
             .any(|x| qtn_zk::poseidon::bytes_to_digest(x).is_err())
         || s.pairwise_seed_commitments
             .keys()
-            .any(|&(a, b)| a == 0 || a >= b || b > 13)
+            .any(|&(a, b)| a == 0 || a >= b || !s.members.contains_key(&a) || !s.members.contains_key(&b))
     {
         return Err("incomplete pair commitments".into());
     }
@@ -1817,12 +1834,13 @@ mod tests {
         use crate::committee::{CommitteeEpochPhase, ReshareSession};
         use fips204::traits::Signer;
         let master = crate::pq_vetkd::PqVetKdMasterPublicKey {
-            rho_ibe: Id::new([11; 32]),
-            p0_master: vec![],
-            p1_master: vec![],
+            version: 3,
+            rho_a: Id::new([11; 32]),
+            b_packed: ByteBuf::new(),
+            mpk_digest: Id::new([0; 32]),
             threshold: 9,
             num_parties: 13,
-            dealer_count: 13,
+            dealer_count: 5,
         };
         let (mut state, regs, keys) = members(Slot::Ica);
         let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&[91; 32]);
@@ -2214,10 +2232,11 @@ mod tests {
         let (_, seed, proof) = pair.example(k);
         let good = pair.resolve(root, seed, &proof).unwrap();
         let decision = hash("VetKdDecision", &d).unwrap();
+        let expected_comms = 2 + d.signers.len();
         let make = |id, mask| {
             let mut claim = MaskClaim {
                 node: id,
-                commitments: vec![Id::new([4; 32]); 12],
+                commitments: vec![Id::new([4; 32]); expected_comms],
                 output_digest: Id::new([1; 32]),
                 proof_digest: Id::new([2; 32]),
                 signature: ByteBuf::new(),

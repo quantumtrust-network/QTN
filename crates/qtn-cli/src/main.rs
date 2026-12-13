@@ -8,10 +8,10 @@
 //!   `burn-gas`, `transfer-gas`, `transfer`, `bond`, `unbond`, `claim`, `delegate`, `undelegate`,
 //!   `add-key`, `revoke-key`, `register-account`, `set-guardian`
 //! - Track B **`PQ-ICCSA`** register / rotate / get / revoke (JWS authenticated)
-//! - Track B **`PQ-vetKD`** encrypt (ZK-proof) & JWS-authenticated threshold derive + decrypt
-//! - Rolling **MTC** tree head & handshake bundle fetch (JSON or canonical CBOR)
-//! - Offline cryptographic **`verify cert`** (RFC 9881 `ML-DSA-65`) and **`verify mtc`** (root sig +
-//!   independent mirror cosignatures + committed expiry + `CompressedSmtProof`)
+//! - Track B **Module-MP12 Offline `PQ-vetKD` V3** (`vetkd keygen-tpk|encrypt|extract-key|recover-key|decrypt|derive`)
+//! - Dual-Track **IETF PLANTS MTC** (`draft-ietf-plants-merkle-tree-certs-09`) `C2SP mtc-tlog` fetch
+//! - Offline cryptographic **`verify cert`** (RFC 9881 `ML-DSA-65`) and **`mtc-verify` / `verify mtc`**
+//!   (mandatory clock-anchored 12-step IETF PLANTS verifier for Standalone & 0-sig Landmark-Relative MTCs)
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -30,13 +30,19 @@ use qtn_core::chain_kernel::{
 };
 use qtn_core::csr::{parse_x509_cert_serial_and_pk, verify_and_extract_x509_cert_serial_and_pk};
 use qtn_core::light_client::verify_account_proof_json;
-use qtn_core::mtc_cqrp::{MtcTlsHandshakeBundle, SignedMtcTreeHead};
-use qtn_core::pq_vetkd::{
-    client_decrypt_with_vetkd_share, generate_transport_keypair, pq_vetkd_encrypt,
-    AggregatedEncryptedVetKdShare, PqVetKdCiphertext, PqVetKdMasterPublicKey,
+use qtn_core::mtc_plants::{
+    verify_mtc_certificate, MtcAuthMode, MtcCaTrack, MtcCosignerPolicy, MtcCosignerSigAlg,
+    MtcVerifierContext, RevokedSerialRange, TrustAnchorId, TrustedCosignerKey,
+    TrustedLandmarkSubtree,
 };
-use qtn_core::ring::{os_seeded_rng, PK_BYTES};
-use qtn_core::smt_ct::compute_empty_hashes;
+use qtn_core::pq_vetkd::{
+    client_decrypt_with_vetkd_share, client_recover_and_verify_identity_key,
+    generate_transport_keypair, pq_vetkd_encrypt, vetkd_ibe_decrypt, AggregatedEncryptedVetKdShare,
+    PqTransportPublicKey, PqTransportSecretKey, PqVetKdCiphertext, PqVetKdMasterPublicKey,
+    VetKdDerivedIdentityKeyV3, VetKdIdentityScope,
+};
+use qtn_core::ring::os_seeded_rng;
+use qtn_core::time_util::unix_now_secs;
 use qtn_core::x509::from_pem;
 use rand::RngExt;
 use serde::{Deserialize, Serialize};
@@ -752,27 +758,276 @@ COMMANDS:
         register-account --new-key <new.json> [--bond <QTN>] [--liquid <QTN>] [--pq-lock]
                          (automatically attaches mandatory COSE_Sign1 PoP signed by --new-key)
 
-  iccsa <register|rotate|get|revoke>
+    iccsa <register|rotate|get|revoke>
       register --key <key.json> --uri <uri> --spki-hash <64-hex>
       rotate   --key <key.json> --uri <uri> --spki-hash <64-hex>
       get      --uri <uri>
       revoke   --key <key.json> --uri <uri> [--reason 0]
 
-  mtc <tree-head|bundle>
-      tree-head [--cbor] [--out <file>]
-      bundle    --serial <hex> [--cbor] [--out <file>]
+  mtc <tree-head|ca|cosigners|checkpoint|landmarks>
+      tree-head  [--out <file>]
+      ca         [--track track-a|track-b] [--out <ca.pem>]
+      cosigners  [--track track-a|track-b] [--out <cosigners.json>]
+      checkpoint [--track track-a|track-b] [--log 1] [--out <checkpoint.txt>]
+      landmarks  [--track track-a|track-b] [--log 1] [--out <landmarks.txt>]
 
-  vetkd <encrypt|derive>
-      encrypt --key <key.json> --suffix <id> --message <text> --out <ct.json>
-      derive  --key <key.json> --ct <ct.json>
+  mtc-verify --cert <mtc.pem|der> [--ca <ca.pem|der>] [--cosigners <cosigners.json>] [--track track-a|track-b] [--now <unix>]
+      Mandatory clock-anchored 12-step IETF PLANTS (`draft-ietf-plants-merkle-tree-certs-09`)
+      verifier for both Standalone cosigned MTCs and 0-signature Landmark-Relative MTCs.
+
+  vetkd <keygen-tpk|encrypt|extract-key|recover-key|decrypt|derive>
+      keygen-tpk  --out-tpk <tpk.cbor> --out-tsk <tsk.cbor>
+      encrypt     [--mpk <mpk.cbor|json>] [--key <key.json>] [--scope-account <id> | --scope-domain <uri> | --scope-timelock <h>] --suffix <id> --message <text> --out <ct.json|cbor>
+                  (0-STARK, 0-Gas pure offline Module-MP12 FO-IBE encryption!)
+      extract-key --key <key.json> --suffix <id> [--scope-account <id> | --scope-domain <uri> | --scope-timelock <h>] --out <sk_id.cbor>
+                  (1-round RLWE-blinded extraction with zero ciphertext uploaded + 0-STARK algebraic check)
+      recover-key --mpk <mpk.cbor|json> --tsk <tsk.cbor> --agg-share <agg.cbor|json> --scope <str> --identity <str> --out <sk_id.cbor>
+      decrypt     --mpk <mpk.cbor|json> --sk-id <sk_id.cbor> --ct <ct.json|cbor>
+                  (100% offline reusable identity-key decryption in ~34 us!)
+      derive      --key <key.json> --ct <ct.json>
 
   verify <cert|mtc|account-proof>
       cert          --cert <leaf.pem|der> --issuer <ica.pem|der>
-      mtc           --tree-head <th.json|cbor> --bundle <b.json|cbor> [--root-pk-hex <hex>] [--min-cosigs 2]
-      account-proof (--id <22-b64url> | --proof <proof.json>) [--consensus-pk-digest <64-hex>]
-                    (light client: account leaf -> Merkle path -> V7 state root -> 43-of-64
-                     BlockFinality signature; pin the consensus key digest to avoid TOFU)"#
+      mtc           --cert <mtc.pem|der> [--ca <ca.pem|der>] [--cosigners <cosigners.json>] [--track track-a|track-b] [--now <unix>]
+      account-proof (--id <22-b64url> | --proof <proof.json>) [--consensus-pk-digest <64-hex>]"#
     );
+}
+
+fn write_secret_0600(path: &str, body: &[u8]) -> Result<(), String> {
+    if let Some(parent) = Path::new(path).parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+    }
+    let tmp = format!("{}.tmp", path);
+    {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp).map_err(|e| format!("create {}: {}", tmp, e))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("chmod {}: {}", tmp, e))?;
+        }
+        f.write_all(body).map_err(|e| format!("write {}: {}", tmp, e))?;
+        f.sync_all().map_err(|e| format!("fsync {}: {}", tmp, e))?;
+    }
+    fs::rename(&tmp, path).map_err(|e| format!("rename {} -> {}: {}", tmp, path, e))?;
+    Ok(())
+}
+
+fn parse_cli_track(s: &str) -> Result<MtcCaTrack, String> {
+    match s.trim() {
+        "track-a" | "a" | "A" => Ok(MtcCaTrack::TrackAPublicWebPki),
+        "track-b" | "b" | "B" => Ok(MtcCaTrack::TrackBSovereignAgent),
+        other => Err(format!("unknown MTC track '{}' (expected track-a or track-b)", other)),
+    }
+}
+
+fn load_vetkd_mpk(args: &[String], base_url: &str) -> Result<PqVetKdMasterPublicKey, String> {
+    if let Some(p) = get_opt(args, "--mpk") {
+        let raw = fs::read(&p).map_err(|e| format!("read MPK {}: {}", p, e))?;
+        if p.ends_with(".cbor") {
+            cbor2::from_slice(&raw).map_err(|e| format!("decode MPK CBOR: {}", e))
+        } else {
+            serde_json::from_slice(&raw).map_err(|e| format!("decode MPK JSON: {}", e))
+        }
+    } else {
+        let mpk_r = http_request("GET", &format!("{}/pki/vetkd/mpk", base_url), None, None, &[])?;
+        if mpk_r.status != 200 {
+            return Err(format!("GET /pki/vetkd/mpk failed HTTP {}", mpk_r.status));
+        }
+        serde_json::from_slice(&mpk_r.body).map_err(|e| e.to_string())
+    }
+}
+
+fn resolve_cli_vetkd_scope(args: &[String]) -> Result<Option<VetKdIdentityScope>, String> {
+    if let Some(acct_s) = get_opt(args, "--scope-account") {
+        let owner = parse_account_id(&acct_s)?;
+        Ok(Some(VetKdIdentityScope::AccountPrivate { owner }))
+    } else if let Some(uri) = get_opt(args, "--scope-domain") {
+        Ok(Some(VetKdIdentityScope::VerifiedDomain { identity_uri: uri }))
+    } else if let Some(h_s) = get_opt(args, "--scope-timelock") {
+        let unlock_height = h_s
+            .parse::<u64>()
+            .map_err(|_| format!("invalid --scope-timelock height '{}'", h_s))?;
+        Ok(Some(VetKdIdentityScope::TimeLock { unlock_height }))
+    } else {
+        Ok(None)
+    }
+}
+
+fn run_mtc_verify_cli(args: &[String], base_url: &str) -> Result<(), String> {
+    let cert_p = get_opt(args, "--cert").ok_or("mtc-verify requires --cert <mtc.pem|der>")?;
+    let cert_der = load_cert_der(&cert_p)?;
+    let now_unix: u64 = match get_opt_checked(args, "--now")? {
+        Some(s) => s
+            .parse::<u64>()
+            .map_err(|_| format!("invalid --now UNIX timestamp '{}'", s))?,
+        None => unix_now_secs(),
+    };
+    let explicit_track = get_opt(args, "--track")
+        .map(|s| parse_cli_track(&s))
+        .transpose()?;
+    let track_for_fetch = explicit_track.unwrap_or(MtcCaTrack::TrackAPublicWebPki);
+
+    let cosigners_json: Value = match get_opt(args, "--cosigners") {
+        Some(cp) => {
+            let raw = fs::read(&cp).map_err(|e| format!("read {}: {}", cp, e))?;
+            serde_json::from_slice(&raw).map_err(|e| format!("parse {}: {}", cp, e))?
+        }
+        None => {
+            let url = format!("{}/pki/mtc/{}/cosigners.json", base_url, track_for_fetch.slug());
+            let r = http_request("GET", &url, None, None, &[])?;
+            if r.status != 200 {
+                return Err(format!("fetch {} failed HTTP {}", url, r.status));
+            }
+            serde_json::from_slice(&r.body).map_err(|e| e.to_string())?
+        }
+    };
+
+    let track = match explicit_track {
+        Some(t) => t,
+        None => match cosigners_json["track"].as_str() {
+            Some(s) => parse_cli_track(s)?,
+            None => track_for_fetch,
+        },
+    };
+
+    let ca_der = match get_opt(args, "--ca") {
+        Some(ca_p) => load_cert_der(&ca_p)?,
+        None => {
+            let url = format!("{}/pki/mtc/{}/ca.pem", base_url, track.slug());
+            let r = http_request("GET", &url, None, None, &[])?;
+            if r.status != 200 {
+                return Err(format!("fetch {} failed HTTP {}", url, r.status));
+            }
+            let pem_s = String::from_utf8(r.body).map_err(|_| "invalid UTF-8 CA PEM")?;
+            from_pem(&pem_s)?.1
+        }
+    };
+
+    let mut mirror_cosigners = Vec::new();
+    if let Some(arr) = cosigners_json["mirrorCosigners"].as_array() {
+        for item in arr {
+            let id_hex = item["cosignerIdRelOidHex"]
+                .as_str()
+                .ok_or("mirrorCosigners entry missing cosignerIdRelOidHex")?;
+            let id_bytes = hex::decode(id_hex).map_err(|e| e.to_string())?;
+            let cosigner_id = TrustAnchorId::from_der_relative_oid(&id_bytes)?;
+            let operator_org_id = item["operatorOrg"]
+                .as_str()
+                .ok_or("mirrorCosigners entry missing operatorOrg")?
+                .to_string();
+            let pk_hex = item["publicKeyHex"]
+                .as_str()
+                .ok_or("mirrorCosigners entry missing publicKeyHex")?;
+            let public_key_bytes = hex::decode(pk_hex).map_err(|e| e.to_string())?;
+            let sig_alg = match item["alg"].as_str().unwrap_or("ML-DSA-65") {
+                "ML-DSA-65" => MtcCosignerSigAlg::MlDsa65,
+                "ML-DSA-44" => MtcCosignerSigAlg::MlDsa44,
+                other => return Err(format!("unsupported cosigner alg '{}'", other)),
+            };
+            mirror_cosigners.push(TrustedCosignerKey {
+                cosigner_id,
+                operator_org_id,
+                is_ca_cosigner: false,
+                sig_alg,
+                public_key_bytes,
+            });
+        }
+    }
+
+    let mut landmarks = Vec::new();
+    if let Some(arr) = cosigners_json["activeLandmarkSubtrees"].as_array() {
+        for item in arr {
+            let h_hex = item["subtreeHashHex"]
+                .as_str()
+                .ok_or("activeLandmarkSubtrees entry missing subtreeHashHex")?;
+            let subtree_hash: [u8; 32] = hex::decode(h_hex)
+                .map_err(|e| e.to_string())?
+                .try_into()
+                .map_err(|_| "landmark subtreeHashHex must be 32 bytes")?;
+            landmarks.push(TrustedLandmarkSubtree {
+                log_number: item["logNumber"].as_u64().ok_or("missing logNumber")? as u16,
+                landmark_number: item["landmarkNumber"].as_u64().ok_or("missing landmarkNumber")?,
+                start: item["start"].as_u64().ok_or("missing start")?,
+                end: item["end"].as_u64().ok_or("missing end")?,
+                subtree_hash,
+                expiry_unix: item["expiryUnix"].as_u64().ok_or("missing expiryUnix")?,
+            });
+        }
+    }
+
+    let mut revoked_ranges = Vec::new();
+    if let Some(rev_s) = get_opt_checked(args, "--revoked-serial")? {
+        let serial = rev_s
+            .parse::<u64>()
+            .map_err(|_| format!("invalid --revoked-serial '{}'", rev_s))?;
+        revoked_ranges.push(RevokedSerialRange::single(serial));
+    }
+
+    let policy = match track {
+        MtcCaTrack::TrackAPublicWebPki => MtcCosignerPolicy::track_a_cqrp(),
+        MtcCaTrack::TrackBSovereignAgent => MtcCosignerPolicy::track_b_default(),
+    };
+    let ctx = MtcVerifierContext::from_ca_certificate_der(
+        &ca_der,
+        track,
+        policy,
+        track.default_max_lifetime_secs(),
+        mirror_cosigners,
+        landmarks,
+        revoked_ranges,
+    )?;
+    let verified = verify_mtc_certificate(&cert_der, &ctx, now_unix)
+        .map_err(|e| format!("MTC_VERIFY_FAILED: {}", e))?;
+
+    let auth_json = match verified.auth_mode {
+        MtcAuthMode::LandmarkRelative { landmark_number } => json!({
+            "mode": "LandmarkRelative",
+            "asymmetricSignaturesVerified": 0,
+            "landmarkNumber": landmark_number,
+        }),
+        MtcAuthMode::StandaloneCosigned {
+            verified_cosigner_ids,
+            verified_mirror_orgs,
+        } => json!({
+            "mode": "StandaloneCosigned",
+            "verifiedCosignerCount": verified_cosigner_ids.len(),
+            "verifiedMirrorOrgs": verified_mirror_orgs,
+        }),
+    };
+
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "status": "VALID",
+            "standard": "draft-ietf-plants-merkle-tree-certs-09",
+            "track": verified.track.slug(),
+            "caIdRelOidHex": hex::encode(verified.ca_id.as_bytes()),
+            "serialNumber": verified.serial_number,
+            "serialHex": format!("{:016x}", verified.serial_number),
+            "logNumber": verified.log_number,
+            "entryIndex": verified.entry_index,
+            "subtreeStart": verified.subtree_start,
+            "subtreeEnd": verified.subtree_end,
+            "entryHashHex": hex::encode(verified.entry_hash),
+            "subtreeHashHex": hex::encode(verified.subtree_hash),
+            "notBeforeUnix": verified.not_before_unix,
+            "notAfterUnix": verified.not_after_unix,
+            "verifiedAtUnix": now_unix,
+            "authentication": auth_json,
+        }))
+        .unwrap()
+    );
+    Ok(())
 }
 
 fn load_cert_der(path: &str) -> Result<Vec<u8>, String> {
@@ -1359,70 +1614,278 @@ fn run() -> Result<(), String> {
             }
         }
         "mtc" => {
-            let sub = args.get(1).ok_or("mtc requires tree-head|bundle")?;
-            let use_cbor = has_flag(&args, "--cbor");
-            let suffix = if use_cbor { "?format=cbor" } else { "" };
+            let sub = args
+                .get(1)
+                .ok_or("mtc requires tree-head|ca|cosigners|checkpoint|landmarks")?;
+            let track = get_opt(&args, "--track")
+                .map(|s| parse_cli_track(&s))
+                .transpose()?
+                .unwrap_or(MtcCaTrack::TrackAPublicWebPki);
+            let log_no: u16 = get_opt(&args, "--log")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(1);
             let url = match sub.as_str() {
-                "tree-head" => format!("{}/pki/mtc/tree-head{}", base_url, suffix),
-                "bundle" => {
-                    let serial = get_opt(&args, "--serial").ok_or("bundle requires --serial <hex>")?;
-                    format!("{}/pki/mtc/bundle/{}{}", base_url, serial, suffix)
-                }
+                "tree-head" => format!("{}/pki/mtc/tree-head", base_url),
+                "ca" => format!("{}/pki/mtc/{}/ca.pem", base_url, track.slug()),
+                "cosigners" => format!("{}/pki/mtc/{}/cosigners.json", base_url, track.slug()),
+                "checkpoint" => format!("{}/mtc/{}/{}/checkpoint", base_url, track.slug(), log_no),
+                "landmarks" => format!("{}/mtc/{}/{}/landmarks", base_url, track.slug(), log_no),
                 other => return Err(format!("unknown mtc subcommand '{}'", other)),
             };
-            let accept = if use_cbor { Some("application/cbor") } else { None };
-            let r = http_request("GET", &url, None, accept, &[])?;
+            let r = http_request("GET", &url, None, None, &[])?;
             if r.status != 200 {
                 return Err(format!("mtc {} failed HTTP {}", sub, r.status));
             }
             if let Some(out) = get_opt(&args, "--out") {
                 fs::write(&out, &r.body).map_err(|e| e.to_string())?;
                 println!("Saved {} bytes to {}", r.body.len(), out);
-            } else if use_cbor {
-                println!("{}", hex::encode(&r.body));
             } else {
                 println!("{}", String::from_utf8_lossy(&r.body));
             }
         }
-        "vetkd" => {
-            let sub = args.get(1).ok_or("vetkd requires encrypt|derive")?;
-            let kp = get_opt(&args, "--key").ok_or("vetkd requires --key <key.json>")?;
-            let kf = KeyFile::load(&kp)?;
-            ensure_acme_account(&kf, &base_url)?;
-            let acct_id = kf.account_id.clone();
-            let mpk_r = http_request("GET", &format!("{}/pki/vetkd/mpk", base_url), None, None, &[])?;
-            let mpk: PqVetKdMasterPublicKey =
-                serde_json::from_slice(&mpk_r.body).map_err(|e| e.to_string())?;
-
-            match sub.as_str() {
-                "encrypt" => {
-                    let suffix = get_opt(&args, "--suffix").ok_or("encrypt requires --suffix <id>")?;
-                    let msg = get_opt(&args, "--message").ok_or("encrypt requires --message <text>")?;
-                    let out = get_opt(&args, "--out").ok_or("encrypt requires --out <ct.json>")?;
-                    let scope = "sys:vetkd::acme-gateway";
-                    let identity = format!("{}:{}", acct_id, suffix);
+        "mtc-verify" => {
+            run_mtc_verify_cli(&args, &base_url)?;
+        }
+        "vetkd-keygen-tpk" | "vetkd-encrypt" | "vetkd-recover-key" | "vetkd-decrypt" | "vetkd" => {
+            let sub = match args[0].as_str() {
+                "vetkd-keygen-tpk" => "keygen-tpk",
+                "vetkd-encrypt" => "encrypt",
+                "vetkd-recover-key" => "recover-key",
+                "vetkd-decrypt" => "decrypt",
+                _ => args
+                    .get(1)
+                    .map(String::as_str)
+                    .ok_or("vetkd requires keygen-tpk|encrypt|extract-key|recover-key|decrypt|derive")?,
+            };
+            match sub {
+                "keygen-tpk" => {
+                    let out_tpk = get_opt(&args, "--out-tpk")
+                        .ok_or("keygen-tpk requires --out-tpk <tpk.cbor>")?;
+                    let out_tsk = get_opt(&args, "--out-tsk")
+                        .ok_or("keygen-tpk requires --out-tsk <tsk.cbor>")?;
                     let mut rng = os_seeded_rng();
-                    let ct = pq_vetkd_encrypt(&mpk, scope, &identity, msg.as_bytes(), &mut rng);
-                    let envelope = json!({
-                        "identitySuffix": suffix,
-                        "enforcedScope": scope,
-                        "enforcedIdentity": identity,
-                        "compactWireBytes": ct.compact_wire_bytes(),
-                        "ciphertext": ct,
-                    });
-                    fs::write(&out, serde_json::to_vec(&envelope).unwrap())
-                        .map_err(|e| e.to_string())?;
+                    let (tpk, tsk) = generate_transport_keypair(&mut rng);
+                    let tpk_bytes = cbor2::to_canonical_vec(&tpk).map_err(|e| e.to_string())?;
+                    let tsk_bytes = tsk.to_cbor_bytes()?;
+                    fs::write(&out_tpk, &tpk_bytes).map_err(|e| e.to_string())?;
+                    write_secret_0600(&out_tsk, &tsk_bytes)?;
                     println!(
-                        "Encrypted {} bytes (ZK-proof bound to {} / {}, packed {} B) -> {}",
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "status": "generated",
+                            "tpkBytes": tpk_bytes.len(),
+                            "tskBytes": tsk_bytes.len(),
+                            "tpkPath": out_tpk,
+                            "tskPath": out_tsk,
+                        }))
+                        .unwrap()
+                    );
+                }
+                "encrypt" => {
+                    let mpk = load_vetkd_mpk(&args, &base_url)?;
+                    let suffix = get_opt(&args, "--suffix")
+                        .or_else(|| get_opt(&args, "--identity"))
+                        .ok_or("encrypt requires --suffix <id>")?;
+                    let msg = get_opt(&args, "--message")
+                        .ok_or("encrypt requires --message <text>")?;
+                    let out = get_opt(&args, "--out")
+                        .ok_or("encrypt requires --out <ct.json|cbor>")?;
+                    let explicit_scope = resolve_cli_vetkd_scope(&args)?;
+                    let (scope_str, identity_str, scope_opt) = if let Some(sc) = explicit_scope {
+                        let s = sc.canonical_scope_string();
+                        (s, suffix.clone(), Some(sc))
+                    } else if let Some(raw_sc) = get_opt(&args, "--raw-scope") {
+                        (raw_sc, suffix.clone(), None)
+                    } else {
+                        let kp = get_opt(&args, "--key").ok_or(
+                            "encrypt requires --key <key.json> or an offline scope (--scope-account / --scope-domain / --scope-timelock)",
+                        )?;
+                        let kf = KeyFile::load(&kp)?;
+                        (
+                            "sys:vetkd::acme-gateway".to_string(),
+                            format!("{}:{}", kf.account_id, suffix),
+                            None,
+                        )
+                    };
+                    let mut rng = os_seeded_rng();
+                    let ct = pq_vetkd_encrypt(&mpk, &scope_str, &identity_str, msg.as_bytes(), &mut rng);
+                    let wire_len = ct.compact_wire_bytes();
+                    if out.ends_with(".cbor") {
+                        let cbor = cbor2::to_canonical_vec(&ct).map_err(|e| e.to_string())?;
+                        fs::write(&out, &cbor).map_err(|e| e.to_string())?;
+                    } else {
+                        let envelope = json!({
+                            "identitySuffix": suffix,
+                            "scope": scope_opt,
+                            "enforcedScope": scope_str,
+                            "enforcedIdentity": identity_str,
+                            "compactWireBytes": wire_len,
+                            "ciphertext": ct,
+                        });
+                        fs::write(&out, serde_json::to_vec(&envelope).unwrap())
+                            .map_err(|e| e.to_string())?;
+                    }
+                    println!(
+                        "Encrypted {} bytes offline (Module-MP12 FO-IBE, 0 STARK, 0 Gas: {} / {}, packed {} B) -> {}",
                         msg.len(),
-                        scope,
-                        identity,
-                        ct.compact_wire_bytes(),
+                        scope_str,
+                        identity_str,
+                        wire_len,
                         out
                     );
                 }
+                "extract-key" => {
+                    let kp = get_opt(&args, "--key")
+                        .ok_or("extract-key requires --key <key.json>")?;
+                    let kf = KeyFile::load(&kp)?;
+                    ensure_acme_account(&kf, &base_url)?;
+                    let mpk = load_vetkd_mpk(&args, &base_url)?;
+                    let suffix = get_opt(&args, "--suffix")
+                        .ok_or("extract-key requires --suffix <id>")?;
+                    let out = get_opt(&args, "--out")
+                        .ok_or("extract-key requires --out <sk_id.cbor>")?;
+                    let explicit_scope = resolve_cli_vetkd_scope(&args)?;
+                    let (tpk, tsk) = match (get_opt(&args, "--tpk"), get_opt(&args, "--tsk")) {
+                        (Some(tpk_p), Some(tsk_p)) => {
+                            let tpk: PqTransportPublicKey = cbor2::from_slice(
+                                &fs::read(&tpk_p).map_err(|e| e.to_string())?,
+                            )
+                            .map_err(|e| format!("decode tpk CBOR: {}", e))?;
+                            let tsk = PqTransportSecretKey::from_cbor_bytes(
+                                &fs::read(&tsk_p).map_err(|e| e.to_string())?,
+                            )?;
+                            (tpk, tsk)
+                        }
+                        (None, None) => {
+                            let mut rng = os_seeded_rng();
+                            generate_transport_keypair(&mut rng)
+                        }
+                        _ => return Err("pass both --tpk and --tsk, or omit both".into()),
+                    };
+                    let url = format!("{}/pki/vetkd/derive", base_url);
+                    let nonce = fetch_acme_nonce(&base_url)?;
+                    let pay = serde_json::to_vec(&VetKdDeriveHttpRequest {
+                        identity_suffix: suffix.clone(),
+                        scope: explicit_scope.clone(),
+                        ciphertext: None,
+                        transport_public_key: tpk,
+                    })
+                    .unwrap();
+                    let jws = make_jws_with_base(&kf, &base_url, &url, &nonce, false, &pay)?;
+                    let r = http_request("POST", &url, Some("application/jose+json"), None, &jws)?;
+                    if r.status != 200 {
+                        return Err(format!(
+                            "vetkd extract-key failed HTTP {}: {}",
+                            r.status,
+                            String::from_utf8_lossy(&r.body)
+                        ));
+                    }
+                    let agg: AggregatedEncryptedVetKdShare =
+                        serde_json::from_slice(&r.body).map_err(|e| e.to_string())?;
+                    let (scope_str, id_str) = match &explicit_scope {
+                        Some(sc) => (sc.canonical_scope_string(), suffix.clone()),
+                        None => (
+                            "sys:vetkd::acme-gateway".to_string(),
+                            format!("{}:{}", kf.account_id, suffix),
+                        ),
+                    };
+                    let sk_id = client_recover_and_verify_identity_key(
+                        &mpk, &tsk, &scope_str, &id_str, &agg,
+                    )?;
+                    let sk_cbor = sk_id.to_cbor_bytes()?;
+                    write_secret_0600(&out, &sk_cbor)?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "status": "extracted_and_verified",
+                            "scope": scope_str,
+                            "identity": id_str,
+                            "skIdCborBytes": sk_cbor.len(),
+                            "outPath": out,
+                        }))
+                        .unwrap()
+                    );
+                }
+                "recover-key" => {
+                    let mpk = load_vetkd_mpk(&args, &base_url)?;
+                    let tsk_p = get_opt(&args, "--tsk")
+                        .ok_or("recover-key requires --tsk <tsk.cbor>")?;
+                    let agg_p = get_opt(&args, "--agg-share")
+                        .ok_or("recover-key requires --agg-share <agg.cbor|json>")?;
+                    let scope_str = get_opt(&args, "--scope")
+                        .ok_or("recover-key requires --scope <canonical_scope>")?;
+                    let id_str = get_opt(&args, "--identity")
+                        .ok_or("recover-key requires --identity <sub_identity>")?;
+                    let out = get_opt(&args, "--out")
+                        .ok_or("recover-key requires --out <sk_id.cbor>")?;
+                    let tsk = PqTransportSecretKey::from_cbor_bytes(
+                        &fs::read(&tsk_p).map_err(|e| e.to_string())?,
+                    )?;
+                    let agg_raw = fs::read(&agg_p).map_err(|e| e.to_string())?;
+                    let agg: AggregatedEncryptedVetKdShare = if agg_p.ends_with(".cbor") {
+                        cbor2::from_slice(&agg_raw).map_err(|e| e.to_string())?
+                    } else {
+                        serde_json::from_slice(&agg_raw).map_err(|e| e.to_string())?
+                    };
+                    let sk_id = client_recover_and_verify_identity_key(
+                        &mpk, &tsk, &scope_str, &id_str, &agg,
+                    )?;
+                    let sk_cbor = sk_id.to_cbor_bytes()?;
+                    write_secret_0600(&out, &sk_cbor)?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "status": "recovered_and_verified",
+                            "scope": scope_str,
+                            "identity": id_str,
+                            "skIdCborBytes": sk_cbor.len(),
+                            "outPath": out,
+                        }))
+                        .unwrap()
+                    );
+                }
+                "decrypt" => {
+                    let mpk = load_vetkd_mpk(&args, &base_url)?;
+                    let sk_p = get_opt(&args, "--sk-id")
+                        .ok_or("decrypt requires --sk-id <sk_id.cbor>")?;
+                    let ct_p = get_opt(&args, "--ct")
+                        .ok_or("decrypt requires --ct <ct.cbor|json>")?;
+                    let sk_id = VetKdDerivedIdentityKeyV3::from_cbor_bytes(
+                        &mpk,
+                        &fs::read(&sk_p).map_err(|e| e.to_string())?,
+                    )?;
+                    let ct_raw = fs::read(&ct_p).map_err(|e| e.to_string())?;
+                    let ct: PqVetKdCiphertext = if ct_p.ends_with(".cbor") {
+                        cbor2::from_slice(&ct_raw).map_err(|e| e.to_string())?
+                    } else {
+                        let env_v: Value =
+                            serde_json::from_slice(&ct_raw).map_err(|e| e.to_string())?;
+                        if env_v.get("ciphertext").is_some() {
+                            serde_json::from_value(env_v["ciphertext"].clone())
+                                .map_err(|e| e.to_string())?
+                        } else {
+                            serde_json::from_value(env_v).map_err(|e| e.to_string())?
+                        }
+                    };
+                    let pt = vetkd_ibe_decrypt(&mpk, &sk_id, &ct)?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "status": "decrypted_offline",
+                            "plaintextUtf8": String::from_utf8_lossy(&pt),
+                            "plaintextHex": hex::encode(&pt),
+                        }))
+                        .unwrap()
+                    );
+                }
                 "derive" => {
-                    let ct_path = get_opt(&args, "--ct").ok_or("derive requires --ct <ct.json>")?;
+                    let kp = get_opt(&args, "--key")
+                        .ok_or("vetkd derive requires --key <key.json>")?;
+                    let kf = KeyFile::load(&kp)?;
+                    ensure_acme_account(&kf, &base_url)?;
+                    let mpk = load_vetkd_mpk(&args, &base_url)?;
+                    let ct_path = get_opt(&args, "--ct")
+                        .ok_or("derive requires --ct <ct.json>")?;
                     let env_v: Value = serde_json::from_slice(
                         &fs::read(&ct_path).map_err(|e| e.to_string())?,
                     )
@@ -1431,6 +1894,13 @@ fn run() -> Result<(), String> {
                         .as_str()
                         .ok_or("missing identitySuffix")?
                         .to_string();
+                    let scope_opt: Option<VetKdIdentityScope> = env_v
+                        .get("scope")
+                        .filter(|v| !v.is_null())
+                        .cloned()
+                        .map(serde_json::from_value)
+                        .transpose()
+                        .map_err(|e| e.to_string())?;
                     let ct: PqVetKdCiphertext =
                         serde_json::from_value(env_v["ciphertext"].clone())
                             .map_err(|e| e.to_string())?;
@@ -1440,7 +1910,8 @@ fn run() -> Result<(), String> {
                     let nonce = fetch_acme_nonce(&base_url)?;
                     let pay = serde_json::to_vec(&VetKdDeriveHttpRequest {
                         identity_suffix: suffix,
-                        ciphertext: ct.clone(),
+                        scope: scope_opt,
+                        ciphertext: None,
                         transport_public_key: tpk,
                     })
                     .unwrap();
@@ -1494,74 +1965,7 @@ fn run() -> Result<(), String> {
                     );
                 }
                 "mtc" => {
-                    let th_p = get_opt(&args, "--tree-head").ok_or("verify mtc requires --tree-head")?;
-                    let b_p = get_opt(&args, "--bundle").ok_or("verify mtc requires --bundle")?;
-                    let min_cosigs: usize = get_opt(&args, "--min-cosigs")
-                        .and_then(|v| v.parse().ok())
-                        .unwrap_or(2);
-                    let th_raw = fs::read(&th_p).map_err(|e| e.to_string())?;
-                    let (th, root_pk_from_file, witnesses) = if th_p.ends_with(".cbor") {
-                        (SignedMtcTreeHead::from_cbor_bytes(&th_raw)?, None, BTreeMap::new())
-                    } else {
-                        let v: Value =
-                            serde_json::from_slice(&th_raw).map_err(|e| e.to_string())?;
-                        let sth: SignedMtcTreeHead = if v.get("signedTreeHead").is_some() {
-                            serde_json::from_value(v["signedTreeHead"].clone())
-                                .map_err(|e| e.to_string())?
-                        } else {
-                            serde_json::from_value(v.clone()).map_err(|e| e.to_string())?
-                        };
-                        let rpk = v["rootPublicKeyHex"].as_str().map(String::from);
-                        let mut wm = BTreeMap::new();
-                        if let Some(obj) = v["mirrorWitnessPublicKeysHex"].as_object() {
-                            for (k, val) in obj {
-                                if let Some(hs) = val.as_str() {
-                                    let b = hex::decode(hs).map_err(|e| e.to_string())?;
-                                    let arr: [u8; PK_BYTES] = b
-                                        .try_into()
-                                        .map_err(|_| "bad witness PK length")?;
-                                    wm.insert(k.clone(), arr);
-                                }
-                            }
-                        }
-                        (sth, rpk, wm)
-                    };
-                    let root_pk_hex = get_opt(&args, "--root-pk-hex")
-                        .or(root_pk_from_file)
-                        .ok_or("provide --root-pk-hex <hex> (or pass JSON containing rootPublicKeyHex)")?;
-                    let root_pk: [u8; PK_BYTES] = hex::decode(&root_pk_hex)
-                        .map_err(|e| e.to_string())?
-                        .try_into()
-                        .map_err(|_| "root PK must be 1952 bytes")?;
-                    let b_raw = fs::read(&b_p).map_err(|e| e.to_string())?;
-                    let bundle = if b_p.ends_with(".cbor") {
-                        MtcTlsHandshakeBundle::from_cbor_bytes(&b_raw)?
-                    } else {
-                        serde_json::from_slice(&b_raw).map_err(|e| e.to_string())?
-                    };
-                    let empty_hashes = compute_empty_hashes();
-                    bundle.verify_for_chrome_cqrs(&root_pk, &th, &empty_hashes)?;
-                    let verified_cosigs = if !witnesses.is_empty() {
-                        th.verify_mirror_cosignatures(&witnesses, min_cosigs)?
-                    } else {
-                        0
-                    };
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&json!({
-                            "status": "VALID",
-                            "origin": th.origin,
-                            "windowId": th.window_id,
-                            "finalizedBlockHeight": th.finalized_block_height,
-                            "serialHex": bundle.serial_hex,
-                            "subjectDn": bundle.subject_dn,
-                            "expiresAtHeight": bundle.expires_at_height,
-                            "proofBytes": bundle.compact_smt_proof_bytes.len(),
-                            "verifiedMirrorCosignatures": verified_cosigs,
-                            "hsmAttestationMode": th.hsm_attestation_mode,
-                        }))
-                        .unwrap()
-                    );
+                    run_mtc_verify_cli(&args, &base_url)?;
                 }
                 "account-proof" => {
                     let bundle: Value = match get_opt(&args, "--proof") {

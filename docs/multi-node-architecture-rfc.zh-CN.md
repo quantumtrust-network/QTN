@@ -3,9 +3,9 @@
 **[English](multi-node-architecture-rfc.md) | [简体中文](multi-node-architecture-rfc.zh-CN.md)** · [白皮书](whitepaper.zh-CN.md) · [协议蓝图](blueprint.zh-CN.md) · [治理与权责规范](governance-and-roles.zh-CN.md) · [用户与开发者指南](user-guide.zh-CN.md) · [AccountId 规范](account-id-design.zh-CN.md) · [API 参考](api-reference.md)
 
 - **文档状态**：**全部实施完成（M1、M2、M3、M4 已全部落地 `main`）** — 已满足首个公开多主机测试网启动条件（外部独立审计与 Track A HSM / CCADB 认证作为主网上线门控）
-- **协议基线**：`qtn-core v0.5.0` + `qtn-zk v0.5.0` + `qtn-mpc v0.5.0` + `qtn-node v0.5.0`（`STORAGE_SCHEMA_VERSION = 15`，[RFC-002](storage-architecture-rfc.zh-CN.md) 四支柱存储架构）
+- **协议基线**：`qtn-core v0.5.0` + `qtn-zk v0.5.0` + `qtn-mpc v0.5.0` + `qtn-node v0.5.0`（`STORAGE_SCHEMA_VERSION = 16`，V3 核心子系统与 [RFC-002](storage-architecture-rfc.zh-CN.md) 四支柱存储架构）
 - **核心技术栈**：
-  - **零知识证明后端**：**Plonky3**（纯 Rust 原生 Goldilocks + Poseidon2 AIR STARK；后量子、透明、无信任设置）
+  - **零知识证明后端**：**Plonky3**（纯 Rust 原生 31-bit `KoalaBear` 5 次扩域 + `Poseidon2KoalaBear<16>` + SIMD LogUp AIR STARK；后量子、透明、无信任设置）
   - **多主机 BFT 共识、网络与存储**：**Commonware `2026.11.0`**（`commonware-consensus::simplex`、`commonware-p2p`、`commonware-runtime` 确定性与 `storage::faulty` 混沌仿真器、`commonware-storage` 四支柱 `qmdb::current` + `mmb::full` + `archive` + `fixed::Journal`）
   - **门限 Nonce 与拒绝采样**：业务分层降维 + **`arXiv:2601.20917` Profile P2** 零硬件信任离线 MPC（`crates/qtn-mpc`）
   - **公开测试网准出门控**：M1–M4 全量完工并通过确定性拜占庭仿真与多机故障注入验证后，直接上线首个零硬件信任公开多机测试网（跳过 TEE Profile P1 过渡）；外部第三方密码学审计与 Track A HSM / CCADB 认证仅作为主网上线门控。
@@ -112,14 +112,15 @@ sequenceDiagram
 
 ### 2.3 统一 Plonky3 零知识子系统（`crates/qtn-zk`）
 
-统一采用基于 64-bit **Goldilocks** 域（$p = 2^{64} - 2^{32} + 1$，使 `ML-DSA-65` 的 23-bit 乘法 `a * b < 2^46` 原生无溢出，且 `PQ-vetKD` 的 52-bit $Q_C$ 算术可高效拆解）的 **Plonky3**（Poseidon2 + FRI），在一个纯 Rust 后量子 ZK crate 内统筹解决全协议四大验证需求：
+统一采用基于 31-bit **`KoalaBear`** 素域（$p = 2^{31} - 2^{24} + 1$）及其 5 次扩域（`BinomialExtensionField<KoalaBear, 5>`，$p^5 \approx 2^{154.94}$）、`Poseidon2KoalaBear<16>` 与 SIMD 向量化 LogUp 范围查表（`Range13` / `Range15`）的 **Plonky3**，使全部零知识电路的单次复合可证明可靠性均达到 **`>= 132.5 bits`**：
 
 | `crates/qtn-zk` 电路 | 触发频率 | 协议职责 | 实测 / 目标性能预算 |
 | :--- | :--- | :--- | :--- |
-| **`ReshareDealAir` & `ReshareAccAir`** *（M2 已交付）* | 低频（委员会轮换） | `ML-DSA-65`（$q$, $\mathbb{F}_{q^6}$）与 `PQ-vetKD`（$Q_C$, 3 重独立挑战）零范数膨胀可追责轮换（全零知识 `HidingFriPcs`，FRI 误差另计） | **实测（`--release`）**：`ML-DSA-65` 证明 `0.34–0.76 s` · 验签 `6–7 ms` · `~191–206 KB`；`PQ-vetKD` 证明 `1.3–2.6 s` · 验签 `8–9 ms` · `~242–255 KB`（`MAX_RESHARE_PAYLOAD_BYTES = 512 KiB`） |
-| **`SignDisputeAir`（按需触发）** *（M2 交付电路；M3 已完成在线 P2P/链上管线接入）* | 仅故障路径（Slot-0 `HighBits` 异常时） | 彻底封堵 [signer.rs](../crates/qtn-core/src/signer.rs) 补偿盲化逃逸追责漏洞，实现在线签名 **0 日常开销 + 100% 精准罚没** | **实测（`--release`）**：正常路径 `0 ms` · 仅作恶时 `~0.3 s` 证明 · `~7 ms` 验签 · `~195 KB` |
-| **`VetKdCiphertextAir`** *（M4 已交付）* | 每次 `PQ-vetKD` 派生（客户端生成） | 替换 [pq_vetkd.rs](../crates/qtn-core/src/pq_vetkd.rs) 历史松弛 Fiat-Shamir 证明，提供精确 `||(r, e₁)||∞ <= 3` 紧致范围 + `A^T r + e₁ ≡ u` STARK（`> 128.9`-bit SZ + ZK FRI），彻底封堵零掩码与余弦特征向量攻击 | **实测（`--release`）**：客户端证明 `~0.90 s` · 副本验证 `~9 ms` · `~232 KB` |
-| **`FinalityAggregateAir`** *（M4 已交付）* | 可选（轻客户端检查点） | 将 `43-of-64` 后量子 WOTS-C 终局检查点签名（`> 171`-bit RLC + 紧凑 FRI）压缩至低于 43 个原始 `ML-DSA-65` 投票（`142 KB`）的单个 STARK 证明并毫秒级验签 | **实测（`--release`）**：异步证明 `~1.58 s` · 验签 `~3 ms` · `~88.6 KB`（较 `43 × ML-DSA-65` 压缩 `37.7%`） |
+| **`MlDsaKoalaAir`（`DkgBind` / `NonceBind` / `SignAndShare`）** | DKG / 预签名包 / 在线份额 | Rate-8（`118 列 × 168 行/块`）可验证 `ML-DSA-65` DKG、Nonce 绑定与签名份额证明（`B=2` 复合可靠性 `133.25 bits`，扁平 `ZkStarkProofV3`） | **实测（`--release`）**：8 核以上 `SignAndShare (B=2)` 证明 `~11.8 ms` · 验证 `~0.92 ms` |
+| **`ReshareDealAir` & `ReshareAccAir`** *（M2 交付，V3 升级至 `KoalaBear`）* | 低频（委员会轮换） | `ML-DSA-65`（$q$, $\mathbb{F}_{q^6}$）与 `PQ-vetKD` 零范数膨胀可追责轮换（全零知识 `HidingFriPcs`，复合可靠性 `132.56 bits`） | `MAX_RESHARE_PAYLOAD_BYTES = 512 KiB` |
+| **`SignDisputeAir`（按需触发）** *（M2/M3 交付）* | 仅故障路径 | 故障路径按需证明（复合可靠性 `134.05 bits`），实现在线签名 **0 日常开销 + 100% 精准罚没** | **实测（`--release`）**：正常路径 `0 ms` |
+| **`VetKdExtractShareAir`** *（V3 Module-MP12，替代已删除的 `VetKdCiphertextAir`）* | 每次单轮 `PQ-vetKD` 身份密钥提取（副本端生成） | `112 列 × 4,096 行`（复合可靠性 `133.62 bits`），证明 $Q = 2^{30} - 2^{18} + 1$ 上 `Z_Q[Y]/(Y^{2048}+1)` Ring-LWE 传输盲化 Module-MP12 提取份额良构性（发送方 `~30 µs` 离线 FO-IBE 加密实现 **0 客户端 STARK**） | 支持任意动态 `t-of-n` 与 `NodeId > 20`；512 点循环 NTT 商多项式 `< 0.12 ms` |
+| **`FinalityAggregateAir`** *（M4 交付，V3 升级至 `KoalaBear`）* | 可选（轻客户端检查点） | 将 `43-of-64` 后量子 WOTS-C 终局检查点签名（复合可靠性 `133.46 bits`）压缩至单个毫秒级验证 STARK 证明 | 紧凑轻客户端终局检查点 |
 
 #### 模拟器中的首槽诊断
 
@@ -141,8 +142,8 @@ sequenceDiagram
 | 子系统 | 是否强制要求“单把 3.3 KB 标准 FIPS 204 签名”？ | 生产终局架构 | 是否需要门限 Nonce MPC / Reshare？ |
 | :--- | :---: | :--- | :--- |
 | **L1 BFT 共识（`43-of-64`）** | 否（链内逐票验签；轻客户端用 STARK 检查点） | **Commonware `simplex` + 独立可归因 `ML-DSA-65` 签名**（可选叠加 Plonky3 `FinalityAggregateAir`） | **不需要。** 彻底淘汰 `fast_plane.rs` 的未证明 ROS/Wagner 风险，双签天然可归因罚没。 |
-| **Track A 公共根与 MTC 树头** | MTC 共签不需要；Root CA 签发 ICA / Root CRL 极低频 | **现成认证 FIPS 140-3 L3 HSM 执行 `t-of-n` 独立标准 `ML-DSA-65` 共签**（[mtc_cqrp.rs](../crates/qtn-core/src/mtc_cqrp.rs)） | **不需要。** 直接对齐 WebTrust / ETSI / Chrome CQRP 硬件合规要求。 |
-| **`PQ-vetKD`（`9-of-13`）** | 需长期固定 MPK，但**无拒绝采样、无 `HighBits` 截断** | 线性门限派生 + Plonky3 `VetKdCiphertextAir` + Plonky3 ZK-VSR 轮换 | **仅需 ZK-VSR 轮换**（无需 Nonce MPC）。 |
+| **Track A 公共根与 PLANTS MTC 检查点** | MTC 共签不需要；Root CA 签发 ICA / Root CRL 极低频 | **现成认证 FIPS 140-3 L3 HSM 执行 `CA + >= 2` 独立标准 `ML-DSA-65` Mirror 共签**（[mtc_plants](../crates/qtn-core/src/mtc_plants/mod.rs)） | **不需要。** 直接对齐 `draft-ietf-plants-merkle-tree-certs-09` 与 Chrome CQRP 硬件合规要求。 |
+| **Module-MP12 离线 `PQ-vetKD`（`t-of-n`）** | 长期固定 `MPK = (rho_A, B)`，**无在线拒绝采样** | 0-STARK 离线 FO-IBE + 单轮 `VetKdExtractShareAir` + Schur 补陷门 DKG 与 MPK 不变重分享 | **仅需线性陷门重分享**（无需 `ML-DSA-65` `HighBits` Nonce MPC）。 |
 | **在线 X.509 ICA 与 Track B 门限 CA（`9-of-13` / `11-of-16`）** | **是** — RFC 9881 X.509v3 与 CRL 严格仅允许 1 个 `3,309 B` FIPS 204 `signatureValue` | **`arXiv:2601.20917` Profile P2 离线 MPC 预签名池** + 1 轮在线签名 + 短周期 ICA 轮换 | **需要**（`crates/qtn-mpc` 的核心目标）。 |
 
 ### 3.2 无发牌方门限 `ML-DSA-65` 三大路线对比
@@ -232,7 +233,7 @@ flowchart TB
    - 转发已实现的链和证明接口，包括 `/chain/threshold/*`。完整本地 ACME 与 PKI 接口由隔离的 `qtn-core` 模拟器运行。
    - 不持有任何私钥份额、不生成任何明文 nonce、不具备特权 `SystemOp` 改账权限，支持任意水平扩展。
 
-### 4.3 链上委员会 Epoch 与自动罚没状态机（`STORAGE_SCHEMA_VERSION = 15`）
+### 4.3 链上委员会 Epoch 与自动罚没状态机（`STORAGE_SCHEMA_VERSION = 16`）
 
 `QuantumTrustChain` 为每个受管门限密钥槽位（`Root`、`ICA`、`VetKD`）维护统一 `CommitteeEpochState`，纳入 `aux_root`、`replay_block` 与 `replay_simplex_block` 确定性重放：
 
@@ -275,7 +276,7 @@ flowchart LR
 
 | 模块维度 | 目标技术规范 | 测试网上线前外部依赖 |
 | :--- | :--- | :---: |
-| **零知识证明后端** | `Plonky3`（`crates/qtn-zk`，Goldilocks + Poseidon2 原生 AIR） | 无（开源纯 Rust） |
+| **零知识证明后端** | `Plonky3`（`crates/qtn-zk`，`KoalaBear` 5 次扩域 + `Poseidon2KoalaBear<16>` + SIMD LogUp AIR） | 无（开源纯 Rust） |
 | **共识、P2P 与存储** | `Commonware`（`simplex` + 可归因 `ML-DSA-65` `Scheme`、`p2p` + PQ-mTLS、`runtime` 确定性仿真、`QMDB/MMR`） | 无（开源纯 Rust） |
 | **可追责委员会轮换** | Plonky3 Hash-Committed ZK-VSR + FIPS 203 `ML-KEM.Encaps_internal` 确定性争议罚没 | 无（FIPS 203/204 已冻结） |
 | **无发牌方 Nonce 与拒绝采样** | `crates/qtn-mpc`（`arXiv:2601.20917` Profile P2 离线 MPC + 私有拒绝判定，无 TEE 依赖） | 无（纯软件自研；外部审计门控主网） |
