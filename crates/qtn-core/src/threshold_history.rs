@@ -4,6 +4,7 @@ use crate::{
     account_id::AccountId,
     chain_kernel::L2_SIGNER_UNBOND_COOLDOWN_BLOCKS,
     committee::{CommitteeEpochState as State, L2SignerRegistration as Reg},
+    mtc_plants::MapRead,
     p2p_node::verify_threshold_vote,
     signing_batch::DirectedCiphertext,
     threshold::{Id, SigningAttempt, VetKdDecision},
@@ -187,17 +188,17 @@ impl Record {
         }
         Ok(())
     }
-    pub fn committee(
+    pub fn committee<R: MapRead<AccountId, Reg>>(
         height: u64,
         state: &State,
-        regs: &BTreeMap<AccountId, Reg>,
+        regs: &R,
     ) -> Result<Self, String> {
         let mut public = state.clone();
         public.pending_reshare = None;
         public.active_signing_disputes.clear();
         let mut registration = BTreeMap::new();
         for (&id, a) in &state.members {
-            let mut reg = regs.get(a).ok_or("missing historical signer")?.clone();
+            let mut reg = regs.map_get(a).ok_or("missing historical signer")?.clone();
             if let Some(k) = state.transport_keys.get(&id) {
                 reg.kem_ek = k.clone();
             }

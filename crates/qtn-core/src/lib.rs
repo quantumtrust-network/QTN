@@ -9,7 +9,6 @@ pub mod dkg;
 pub mod fast_plane;
 pub mod identity;
 pub mod light_client;
-pub mod mtc_cqrp;
 pub mod mtc_plants;
 pub mod orders;
 pub mod p2p_node;
@@ -20,7 +19,6 @@ pub mod ring;
 pub mod shamir;
 pub mod signer;
 pub mod signing_batch;
-pub mod smt_ct;
 pub mod stable_codec;
 pub mod stash;
 pub mod state_delta;
@@ -51,9 +49,9 @@ mod tests {
     use crate::fast_plane::{
         ConsensusPurpose, ConsensusSession, FastConsensusPlane, PqIccsaCredential,
     };
-    use crate::mtc_cqrp::{
-        issue_threshold_mtc_tree_head, MtcTlsHandshakeBundle, CHROME_2027_MAX_VALIDITY_BLOCKS,
-        CHROME_CQRP_SHORTLIVED_BLOCKS, DEFAULT_LEAF_VALIDITY_BLOCKS,
+    use crate::mtc_plants::{
+        cert_smt_key, CertLifecycleStatus, CtCertRecord, CHROME_CQRP_SHORTLIVED_BLOCKS,
+        DEFAULT_LEAF_VALIDITY_BLOCKS,
     };
     use crate::p2p_node::{
         call_p2p_rpc, call_p2p_rpc_raw, spawn_replica_tcp_daemon, AuthenticatedP2pRpcEnvelope,
@@ -70,9 +68,6 @@ mod tests {
     use crate::signer::{
         evaluate_single_slot_shares, replica_create_single_slot_share, SlotMaskOpening,
         ThresholdSignError,
-    };
-    use crate::smt_ct::{
-        cert_smt_key, CertLifecycleStatus, CompressedSmtProof, CtCertRecord, SparseMerklePkiTree,
     };
     use crate::stash::{NonceSamplingMode, PqPreSignatureStash, PRESIG_BUNDLE_SLOTS_V3};
     use crate::x509::{encode_spki_ml_dsa_65, DistinguishedName};
@@ -1215,7 +1210,8 @@ mod tests {
         assert_eq!(fast_plane.pk.dealer_count, 22);
         assert_eq!(fast_plane.pk.t_pub.len(), 10);
 
-        let mut smt = SparseMerklePkiTree::new();
+        let mut kv_map = BTreeMap::new();
+        let issuer_ski = [0xAA; 20];
         let all_validators: Vec<u32> = (1..=64).collect();
 
         for height in 1..=3u64 {
@@ -1225,25 +1221,32 @@ mod tests {
             quorum.sort_unstable();
 
             let serial = vec![0x40, 0, 0, 0, 0, 0, 0, height as u8];
-            let smt_key = cert_smt_key(&[0xAA; 20], &serial);
+            let smt_key = cert_smt_key(&issuer_ski, &serial);
             let uri = format!("did:qtn:agent-{}", height);
             let spki_hash = [height as u8; 32];
             let expires = height + DEFAULT_LEAF_VALIDITY_BLOCKS;
-
-            let root = smt.upsert_record(
-                smt_key,
-                CtCertRecord {
-                    serial_bytes: serial.clone().into(),
-                    subject_dn: uri.clone(),
-                    spki_sha256: spki_hash.into(),
-                    logged_at_height: height,
-                    updated_at_height: height,
-                    expires_at_height: expires,
-                    status: CertLifecycleStatus::Active,
-                },
-                height,
-            );
-            let proof = smt.generate_proof(&smt_key);
+            let rec = CtCertRecord {
+                serial_bytes: serial.clone().into(),
+                subject_dn: uri.clone(),
+                spki_sha256: spki_hash.into(),
+                logged_at_height: height,
+                updated_at_height: height,
+                expires_at_height: expires,
+                status: CertLifecycleStatus::Active,
+            };
+            let v8_key = crate::state_delta::cert_state_key(&smt_key);
+            let persisted = crate::state_delta::PersistedCertState {
+                record: rec,
+                revocation_date: None,
+                owner: None,
+            };
+            kv_map.insert(v8_key, cbor2::to_canonical_vec(&persisted).unwrap());
+            let root = crate::state_delta::compute_standalone_v8_state_root(&kv_map);
+            let crate::state_delta::V8StateProof::Inclusion(v8_cert_proof) =
+                crate::state_delta::prove_standalone_v8_state_key(&kv_map, &v8_key)
+            else {
+                panic!("expected V8 inclusion proof");
+            };
 
             let session = ConsensusSession {
                 purpose: ConsensusPurpose::SmtRootCertification,
@@ -1288,24 +1291,23 @@ mod tests {
 
             let cred = PqIccsaCredential {
                 identity_uri: uri,
-                record_serial_hex: hex::encode(&serial),
-                spki_sha256_hex: hex::encode(spki_hash),
+                record_serial: serial.clone().into(),
+                spki_sha256: spki_hash.into(),
                 logged_at_height: height,
                 updated_at_height: height,
                 expires_at_height: expires,
                 is_active: true,
-                smt_proof_hex: hex::encode(proof.to_bytes()),
+                v8_cert_proof,
                 block_consensus_sig: blk_sig,
             };
-            assert!(cred.verify_offline(&fast_plane.pk, &smt.empty_hashes));
+            assert!(cred.verify_offline(&fast_plane.pk, &issuer_ski));
             // Freshness: the relying party's known height bounds the proof age.
             let pk = &fast_plane.pk;
-            let eh = &smt.empty_hashes;
-            assert!(cred.verify_offline_fresh(pk, eh, height, 10));
-            assert!(cred.verify_offline_fresh(pk, eh, height + 10, 10));
-            assert!(!cred.verify_offline_fresh(pk, eh, height + 11, 10));
-            assert!(!cred.verify_offline_fresh(pk, eh, height.saturating_sub(1), 10));
-            assert!(!cred.verify_offline_fresh(pk, eh, expires + 1, u64::MAX));
+            assert!(cred.verify_offline_fresh(pk, &issuer_ski, height, 10));
+            assert!(cred.verify_offline_fresh(pk, &issuer_ski, height + 10, 10));
+            assert!(!cred.verify_offline_fresh(pk, &issuer_ski, height + 11, 10));
+            assert!(!cred.verify_offline_fresh(pk, &issuer_ski, height.saturating_sub(1), 10));
+            assert!(!cred.verify_offline_fresh(pk, &issuer_ski, expires + 1, u64::MAX));
         }
     }
 
@@ -1478,11 +1480,9 @@ mod tests {
             )
             .unwrap();
         assert_eq!(issued.serial_be.len(), 16);
-
-        let decoded_proof = CompressedSmtProof::from_bytes(&issued.smt_proof.to_bytes()).unwrap();
-        let active_rec = chain.smt_ct.records.get(&issued.smt_key).unwrap().clone();
+        let active_rec = chain.cert_registry.records.get(&issued.smt_key).unwrap().clone();
         assert_eq!(active_rec.status, CertLifecycleStatus::Active);
-        assert!(decoded_proof.verify(Some(&active_rec), &chain.smt_ct.empty_hashes));
+        assert_eq!(chain.cert_registry.active_count(), 3); // Root + ICA + leaf
     }
 
     #[test]
@@ -2300,7 +2300,7 @@ mod tests {
             .find(|(_, owner)| **owner == voter)
             .map(|(s, _)| s.clone())
             .unwrap();
-        let mtc_rec = &chain.smt_ct.records[&cert_smt_key(&chain.ica_ski, &mtc_serial)];
+        let mtc_rec = &chain.cert_registry.records[&cert_smt_key(&chain.ica_ski, &mtc_serial)];
         assert_eq!(
             mtc_rec.expires_at_height,
             blk_short.height + CHROME_CQRP_SHORTLIVED_BLOCKS
@@ -2474,122 +2474,144 @@ mod tests {
 
     #[test]
     fn test_chrome_cqrp_mtc_committed_expiry_cbor_and_cosignatures() {
+        use crate::mtc_plants::{
+            assemble_standalone_mtc_x509_der, build_unsigned_mtc_ca_certificate_der,
+            sign_cosigned_subtree_mldsa65, verify_mtc_certificate, CosignedSubtree, MtcAuthMode,
+            MtcCaCertificateParams, MtcCaTrack, MtcCosignerPolicy, MtcCosignerSigAlg,
+            MtcCosignature, MtcLogEntry, MtcVerifierContext, MtcVerifyError, TbsCertLogEntryParams,
+            TrustAnchorId, TrustedCosignerKey, DER_ALG_ID_ML_DSA_65, MTC_MAX_SERIAL,
+            MTC_MIN_SERIAL, QTN_DEFAULT_PEN,
+        };
         let mut rng = ChaCha20Rng::seed_from_u64(2027_03_15);
         let mut chain = QuantumTrustPkiBlockchain::genesis(&mut rng);
+        let now_unix = 1_800_000_000u64;
+        let track = MtcCaTrack::TrackAPublicWebPki;
+        let ca_id = track.ca_id(QTN_DEFAULT_PEN);
+        let (ca_pk, ca_sk) = keygen_ml_dsa_65(&mut rng);
+        let ca_der = build_unsigned_mtc_ca_certificate_der(&MtcCaCertificateParams {
+            ca_id: ca_id.clone(),
+            cosigner_alg: MtcCosignerSigAlg::MlDsa65,
+            cosigner_public_key: ca_pk.into_bytes().to_vec(),
+            serial_number: 1,
+            not_before_unix: now_unix - 86_400,
+            not_after_unix: now_unix + 365 * 86_400,
+            min_serial: MTC_MIN_SERIAL,
+            max_serial: MTC_MAX_SERIAL,
+        })
+        .unwrap();
+
+        let (m1_pk, m1_sk) = keygen_ml_dsa_65(&mut rng);
+        let (m2_pk, m2_sk) = keygen_ml_dsa_65(&mut rng);
+        let m1_id = TrustAnchorId::from_arc_list(&[56_556, 1]).unwrap();
+        let m2_id = TrustAnchorId::from_arc_list(&[56_557, 1]).unwrap();
 
         let (leaf_pk_obj, _) = keygen_ml_dsa_65(&mut rng);
         let leaf_pk_bytes = leaf_pk_obj.into_bytes();
-        let leaf_spki_sha256: [u8; 32] =
-            Sha256::digest(encode_spki_ml_dsa_65(&leaf_pk_bytes)).into();
-        let valid_atts: Vec<_> = (1..=10u32)
-            .map(|id| {
-                chain
-                    .ica_apac
-                    .sign_dacme_attestation(id, "quantumtrust.network", leaf_spki_sha256)
-            })
-            .collect();
+        let spki_der = encode_spki_ml_dsa_65(&leaf_pk_bytes);
+        let spki_sha256: [u8; 32] = Sha256::digest(&spki_der).into();
+        let tbs_entry = (TbsCertLogEntryParams {
+            issuer_ca_id: ca_id.clone(),
+            track,
+            not_before_unix: now_unix - 60,
+            not_after_unix: now_unix + 7 * 86_400 - 61,
+            common_name: "quantumtrust.network".into(),
+            dns_sans: vec!["quantumtrust.network".into()],
+            ip_sans: vec![],
+            uri_sans: vec![],
+            email_sans: vec![],
+            spki_alg_tlv: DER_ALG_ID_ML_DSA_65.to_vec(),
+            spki_sha256,
+            subject_key_id: None,
+            authority_key_id: None,
+            aia_ca_issuers_url: None,
+        })
+        .encode_entry()
+        .unwrap();
 
-        let issued = chain
-            .issue_end_entity_cert(
-                None,
-                DistinguishedName {
-                    country: String::new(),
-                    organization: String::new(),
-                    common_name: "quantumtrust.network".into(),
-                },
-                leaf_pk_bytes,
-                vec!["quantumtrust.network".into()],
-                &valid_atts,
-                &mut rng,
+        let (log_no, idx, _) = chain
+            .cert_registry
+            .append_mtc_entry(
+                track,
+                &MtcLogEntry::new_tbs_cert(tbs_entry.clone()),
+                chain.height,
             )
             .unwrap();
+        let cp = chain
+            .cert_registry
+            .mtc_logs
+            .current_log_mut(track)
+            .mint_checkpoint(now_unix, |sub: &CosignedSubtree| {
+                let mut sigs = Vec::new();
+                for (cid, sk) in [(&ca_id, &ca_sk), (&m1_id, &m1_sk), (&m2_id, &m2_sk)] {
+                    let mut target = sub.clone();
+                    target.cosigner_id = cid.clone();
+                    let s = sign_cosigned_subtree_mldsa65(sk, &target)?;
+                    sigs.push(MtcCosignature {
+                        cosigner_id: cid.clone(),
+                        signature: s.into(),
+                    });
+                }
+                Ok(sigs)
+            })
+            .unwrap();
+        let cp_cbor = cbor2::to_canonical_vec(&cp).unwrap();
+        let decoded_cp: crate::mtc_plants::tiled_log::MtcCheckpoint =
+            cbor2::from_slice(&cp_cbor).unwrap();
+        assert_eq!(decoded_cp, cp);
 
-        let root_quorum: Vec<NodeId> = (1..=11).collect();
-        let mut tree_head = issue_threshold_mtc_tree_head(
-            &mut chain.root_ca,
-            &root_quorum,
-            1,
-            chain.height,
-            &chain.smt_ct,
+        let (cov_sub, cov_sigs) = decoded_cp.covering_for_index(idx).unwrap();
+        let inc_proof = chain
+            .cert_registry
+            .mtc_logs
+            .current_log(track)
+            .build_inclusion_proof(cov_sub.start, cov_sub.end, idx)
+            .unwrap();
+        let cert_der = assemble_standalone_mtc_x509_der(
+            &tbs_entry,
+            Vec::new(),
+            log_no,
+            idx,
+            &spki_der,
+            cov_sub.start,
+            cov_sub.end,
+            inc_proof,
+            cov_sigs.to_vec(),
         )
         .unwrap();
-        // Honest prototype reporting: unattested in software mode
-        assert!(!tree_head.fips_140_3_l3_hsm_attested);
 
-        // Attach & verify 2 independent mirror cosignatures (Chrome CQRP requirement)
-        let mut witnesses = BTreeMap::new();
-        for wid in ["mirror-a", "mirror-b"] {
-            let (wpk, wsk) = keygen_ml_dsa_65(&mut rng);
-            tree_head.add_mirror_cosignature(wid, &wsk).unwrap();
-            witnesses.insert(wid.to_string(), wpk.into_bytes());
-        }
-        assert_eq!(tree_head.verify_mirror_cosignatures(&witnesses, 2).unwrap(), 2);
-
-        // Canonical RFC 8949 CBOR roundtrip via cbor2
-        let cbor = tree_head.to_cbor_bytes().unwrap();
-        let decoded_th = crate::mtc_cqrp::SignedMtcTreeHead::from_cbor_bytes(&cbor).unwrap();
-
-        let fresh_proof = chain.smt_ct.generate_proof(&issued.smt_key);
-        let bundle = MtcTlsHandshakeBundle {
-            tree_head_window_id: 1,
-            issuer_ski_hex: hex::encode(chain.ica_apac.ski),
-            serial_hex: hex::encode(&issued.serial_be),
-            subject_dn: issued.subject_dn.clone(),
-            spki_sha256_hex: hex::encode(leaf_spki_sha256),
-            logged_at_height: issued.logged_at_height,
-            updated_at_height: issued.logged_at_height,
-            expires_at_height: issued.expires_at_height,
-            compact_smt_proof_bytes: fresh_proof.to_bytes().into(),
-        };
-        bundle
-            .verify_for_chrome_cqrs(
-                &chain.root_ca.transcript.pk_bytes,
-                &decoded_th,
-                &chain.smt_ct.empty_hashes,
-            )
-            .expect("valid MTC bundle must verify");
-
-        // Regression: forging a shorter `expires_at_height` in the handshake bundle MUST fail Merkle proof!
-        let mut forged_expiry = bundle.clone();
-        forged_expiry.expires_at_height = issued.logged_at_height + 100;
-        assert!(forged_expiry
-            .verify_for_chrome_cqrs(
-                &chain.root_ca.transcript.pk_bytes,
-                &decoded_th,
-                &chain.smt_ct.empty_hashes,
-            )
-            .unwrap_err()
-            .contains("MTC_MERKLE_INCLUSION_VERIFICATION_FAILED"));
-
-        // Regression: overlong > 100-day lifetime rejected
-        let mut overlong = bundle.clone();
-        overlong.expires_at_height = issued.logged_at_height + CHROME_2027_MAX_VALIDITY_BLOCKS + 1;
-        assert!(overlong
-            .verify_for_chrome_cqrs(
-                &chain.root_ca.transcript.pk_bytes,
-                &decoded_th,
-                &chain.smt_ct.empty_hashes,
-            )
-            .unwrap_err()
-            .contains("CHROME_2027_VALIDITY_EXCEEDED"));
-
-        // Regression: expired cert (tree head height > expires_at_height) rejected!
-        let expired_th = issue_threshold_mtc_tree_head(
-            &mut chain.root_ca,
-            &root_quorum,
-            1,
-            issued.expires_at_height + 1,
-            &chain.smt_ct,
+        let ctx = MtcVerifierContext::from_ca_certificate_der(
+            &ca_der,
+            track,
+            MtcCosignerPolicy::track_a_cqrp(),
+            track.default_max_lifetime_secs(),
+            vec![
+                TrustedCosignerKey {
+                    cosigner_id: m1_id,
+                    operator_org_id: "mirror-a".into(),
+                    is_ca_cosigner: false,
+                    sig_alg: MtcCosignerSigAlg::MlDsa65,
+                    public_key_bytes: m1_pk.into_bytes().to_vec(),
+                },
+                TrustedCosignerKey {
+                    cosigner_id: m2_id,
+                    operator_org_id: "mirror-b".into(),
+                    is_ca_cosigner: false,
+                    sig_alg: MtcCosignerSigAlg::MlDsa65,
+                    public_key_bytes: m2_pk.into_bytes().to_vec(),
+                },
+            ],
+            Vec::new(),
+            Vec::new(),
         )
         .unwrap();
-        assert!(bundle
-            .verify_for_chrome_cqrs(
-                &chain.root_ca.transcript.pk_bytes,
-                &expired_th,
-                &chain.smt_ct.empty_hashes,
-            )
-            .unwrap_err()
-            .contains("MTC_CERTIFICATE_EXPIRED"));
+        let verified = verify_mtc_certificate(&cert_der, &ctx, now_unix).unwrap();
+        assert!(matches!(verified.auth_mode, MtcAuthMode::StandaloneCosigned { .. }));
+
+        // Mandatory clock check rejects expired certificate even against its own valid cosignatures!
+        assert!(matches!(
+            verify_mtc_certificate(&cert_der, &ctx, now_unix + 8 * 86_400),
+            Err(MtcVerifyError::CertificateExpired { .. })
+        ));
     }
 
     #[test]
@@ -2658,7 +2680,6 @@ mod tests {
             uri_sans: vec![uri.into()],
             crl_dp_url: Some(cdp.into()),
             ca_issuers_url: Some(aia.into()),
-            smt_ct_proof_bytes: None,
         });
         assert!(tbs.windows(OID_KP_SERVER_AUTH.len()).any(|w| w == OID_KP_SERVER_AUTH));
         assert!(tbs.windows(OID_KP_CLIENT_AUTH.len()).any(|w| w == OID_KP_CLIENT_AUTH));
@@ -3839,7 +3860,7 @@ mod tests {
             .produce_and_finalize_block(val_acct, vec![revoke(5, "991231235959Z")])
             .unwrap();
         let key = cert_smt_key(&chain.ica_ski, &serial);
-        let stored = parse_x509_time(&chain.smt_ct.revocation_dates[&key]).unwrap();
+        let stored = parse_x509_time(&chain.cert_registry.revocation_dates[&key]).unwrap();
         assert!(stored >= before && stored <= unix_now_secs() + 1);
 
         // CRL encoding: `unspecified(0)` omits the reasonCode extension entirely.
@@ -3870,7 +3891,7 @@ mod tests {
 
     #[test]
     fn test_identity_registry_blocks_impersonation_and_supersedes_rotations() {
-        use crate::smt_ct::CertLifecycleStatus;
+        use crate::mtc_plants::CertLifecycleStatus;
         let mut rng = ChaCha20Rng::seed_from_u64(73_003);
         let (mut chain, attestor_sks) = boot_test_sovereign_chain();
         let val_acct = AccountId::GATEWAY_PROPOSER;
@@ -3982,10 +4003,10 @@ mod tests {
         assert_eq!(reg.owner, alice);
         assert!(reg.registered_height < reg.updated_height);
         assert_eq!(
-            chain.smt_ct.records[&first_key].status,
+            chain.cert_registry.records[&first_key].status,
             CertLifecycleStatus::Revoked { reason_code: 4 }
         );
-        assert_eq!(chain.smt_ct.records[&*reg.record_key].status, CertLifecycleStatus::Active);
+        assert_eq!(chain.cert_registry.records[&*reg.record_key].status, CertLifecycleStatus::Active);
 
         // 5. Account-scoped and reserved namespaces.
         let scoped = format!("qtn://{}/agent", alice);
@@ -4344,7 +4365,6 @@ mod tests {
             GatewayPersistentSnapshot,
         };
         use crate::chain_kernel::{QueuedThresholdSyscall, SignedPasskeyTx};
-        use crate::mtc_cqrp::SignedMtcTreeHead;
         use crate::p2p_node::SignedNodeAcmeAttestation;
         use crate::pq_vetkd::AggregatedEncryptedVetKdShare;
         use crate::stable_codec::{
@@ -4399,77 +4419,8 @@ mod tests {
         assert_eq!(ks_back.schema_version, STORAGE_SCHEMA_VERSION);
         assert_eq!(*ks_back.genesis_seed, [0xABu8; 32]);
 
-        // 2. SignedMtcTreeHead + MtcTlsHandshakeBundle compact binary CBOR + JSON compatibility
-        #[inline(never)]
-        fn build_sample_mtc(
-            rng: &mut ChaCha20Rng,
-        ) -> (
-            SignedMtcTreeHead,
-            MtcTlsHandshakeBundle,
-            Vec<crate::pki_chain::PkiBlockHeader>,
-        ) {
-            let mut pki = QuantumTrustPkiBlockchain::genesis(rng);
-            let root_q: Vec<NodeId> = (1..=11).collect();
-            let mut head = issue_threshold_mtc_tree_head(
-                &mut pki.root_ca,
-                &root_q,
-                1,
-                pki.height,
-                &pki.smt_ct,
-            )
-            .unwrap();
-            for wid in ["mirror-eu-1.example", "mirror-us-1.example"] {
-                let (_, wsk) = keygen_ml_dsa_65(rng);
-                head.add_mirror_cosignature(wid, &wsk).unwrap();
-            }
-            let first_key = *pki.smt_ct.records.keys().next().unwrap();
-            let first_rec = &pki.smt_ct.records[&first_key];
-            let proof = pki.smt_ct.generate_proof(&first_key);
-            let bundle = MtcTlsHandshakeBundle {
-                tree_head_window_id: 1,
-                issuer_ski_hex: hex::encode(pki.ica_apac.ski),
-                serial_hex: hex::encode(&first_rec.serial_bytes),
-                subject_dn: first_rec.subject_dn.clone(),
-                spki_sha256_hex: hex::encode(*first_rec.spki_sha256),
-                logged_at_height: first_rec.logged_at_height,
-                updated_at_height: first_rec.updated_at_height,
-                expires_at_height: first_rec.expires_at_height,
-                compact_smt_proof_bytes: ByteBuf::from(proof.to_bytes()),
-            };
-            (head, bundle, pki.blocks)
-        }
-        let (head, bundle, sample_blocks) = build_sample_mtc(&mut rng);
-        let head_cbor = head.to_cbor_bytes().unwrap();
-        // Old hex CBOR was 20,254 B; raw bstr + integer keys cuts it roughly in half (~10,080 B)
-        assert!(
-            head_cbor.len() < 10_500,
-            "expected compact SignedMtcTreeHead CBOR < 10.5 KB, got {} B",
-            head_cbor.len()
-        );
-        let head_val: CborValue = cbor2::from_slice(&head_cbor).unwrap();
-        let head_entries = assert_int_map_keys(&head_val, "SignedMtcTreeHeadRepr");
-        assert!(matches!(find_key(&head_entries, 5, "head"), CborValue::Bytes(b) if b.len() == 32));
-        assert!(matches!(find_key(&head_entries, 8, "head"), CborValue::Bytes(b) if b.len() == SIG_BYTES));
-        assert_eq!(SignedMtcTreeHead::from_cbor_bytes(&head_cbor).unwrap(), head);
-        // JSON keeps original Rust field names (`smt_root_hex`, `threshold_mldsa65_sig_hex`)
-        let head_json: serde_json::Value = serde_json::to_value(&head).unwrap();
-        assert!(head_json.get("smt_root_hex").and_then(|v| v.as_str()).is_some());
-        assert!(head_json.get("threshold_mldsa65_sig_hex").and_then(|v| v.as_str()).is_some());
-
-        let bundle_cbor = bundle.to_cbor_bytes().unwrap();
-        // Old bundle CBOR was 564 B (u8 array + hex + string keys); compact is ~260 B
-        assert!(
-            bundle_cbor.len() < 320,
-            "expected compact MtcTlsHandshakeBundle CBOR < 320 B, got {} B",
-            bundle_cbor.len()
-        );
-        let bundle_val: CborValue = cbor2::from_slice(&bundle_cbor).unwrap();
-        let b_entries = assert_int_map_keys(&bundle_val, "MtcTlsHandshakeBundleRepr");
-        assert!(matches!(find_key(&b_entries, 2, "bundle"), CborValue::Bytes(b) if b.len() == 20));
-        assert!(matches!(find_key(&b_entries, 3, "bundle"), CborValue::Bytes(_)));
-        assert!(matches!(find_key(&b_entries, 5, "bundle"), CborValue::Bytes(b) if b.len() == 32));
-        assert!(matches!(find_key(&b_entries, 9, "bundle"), CborValue::Bytes(b) if b.starts_with(b"QTCT")));
-        assert_eq!(MtcTlsHandshakeBundle::from_cbor_bytes(&bundle_cbor).unwrap(), bundle);
+        // 2. Sample blocks for GatewayPersistentSnapshot compact CBOR roundtrip
+        let sample_blocks = QuantumTrustPkiBlockchain::genesis(&mut rng).blocks;
 
         // 3. SignedPasskeyTx with RequestThresholdX509Cert (verifies ByteArray<1952> roundtrip, fixing old serde_pk_bytes bug!)
         let (sender_pk, sender_sk) = keygen_ml_dsa_65(&mut rng);
@@ -4578,7 +4529,7 @@ mod tests {
                 caller_account: sender_id,
                 enforced_scope: "sys:vetkd::test".into(),
                 identity: "id-1".into(),
-                ciphertext: ct.clone(),
+                ciphertext: Some(ct.clone()),
                 tpk: tpk.clone(),
                 paid_gas: 50,
             });
@@ -4626,7 +4577,6 @@ mod tests {
             root_cert_der: ByteBuf::from(chain.root_cert_der.clone()),
             ica_cert_der: ByteBuf::from(chain.ica_cert_der.clone()),
             latest_crl_der: ByteBuf::from(vec![0x30, 0x05, 0x02, 0x01, 0x01]),
-            latest_mtc_tree_head: head.clone(),
             mtc_window_id: 3,
             next_vetkd_session: 9,
             last_crl_number: 1_765_000_042,
@@ -4691,13 +4641,14 @@ mod tests {
                 revoked: false,
             }],
             chain_snapshot: chain.export_ledger_snapshot(),
+            issued_mtc_certs: Vec::new(),
         };
 
         let raw_domain_cbor = cbor2::to_canonical_vec(&gw_snap).unwrap();
         let compact_cbor = to_canonical_compact_vec(&gw_snap).unwrap();
         assert!(
-            compact_cbor.len() + 20_000 < raw_domain_cbor.len(),
-            "compact snapshot ({} B) should be >20 KB smaller than raw domain CBOR ({} B)",
+            compact_cbor.len() + 3_000 < raw_domain_cbor.len(),
+            "compact snapshot ({} B) should be >3 KB smaller than raw domain CBOR ({} B)",
             compact_cbor.len(),
             raw_domain_cbor.len()
         );
@@ -4977,7 +4928,7 @@ mod tests {
         use crate::chain_kernel::{ChainLedgerSnapshot, GatewayOperation};
         use crate::stable_codec::{from_compact_slice, to_canonical_compact_vec};
         use crate::system_ops::SystemOp;
-        use crate::x509::{derive_serial_16, generate_random_serial_16};
+        use crate::x509::generate_random_serial_16;
         use serde_bytes::{ByteArray, ByteBuf};
         let mut rng = ChaCha20Rng::seed_from_u64(20_261_209);
         let (mut chain, attestor_sks) = boot_test_sovereign_chain();
@@ -5128,7 +5079,12 @@ mod tests {
             )
             .unwrap();
         assert_eq!(b2.txs.len(), 4);
-        assert!(chain.cert_owners.contains_key(&derive_serial_16(&b2.block_entropy, 1)));
+        assert!(chain
+            .cert_owners
+            .contains_key(&crate::mtc_plants::encode_mtc_serial(
+                crate::mtc_plants::TRACK_B_INITIAL_LOG_NUMBER,
+                0
+            ).unwrap().to_be_bytes()[..]));
         assert_eq!(chain.pending_syscalls.len(), 1);
         blocks.push(b2);
         // 3. Empty block delivering the threshold X.509 receipt (recorded for replay).
@@ -5236,7 +5192,7 @@ mod tests {
         }
         assert_eq!(replica.height, chain.height);
         assert_eq!(replica.last_block_header_hash, chain.last_block_header_hash);
-        assert_eq!(replica.smt_ct.root(), chain.smt_ct.root());
+        assert_eq!(replica.cert_registry.root(), chain.cert_registry.root());
         assert_eq!(replica.v8_state_root(), chain.v8_state_root());
         assert_eq!(replica.total_liquid_and_locked_supply_uqtn, chain.total_liquid_and_locked_supply_uqtn);
         assert!(replica.pending_system_ops.is_empty() && replica.pending_syscalls.is_empty());
@@ -5416,8 +5372,8 @@ mod tests {
             check_caa_issuance, dns_query, evaluate_caa_rrset, CaaProperty, CAA_ISSUER_DOMAIN,
             DNS_TYPE_CAA, DNS_TYPE_CNAME,
         };
-        use crate::smt_ct::{
-            cert_smt_key, CertLifecycleStatus, CtCertRecord, SparseMerklePkiTree,
+        use crate::mtc_plants::{
+            cert_smt_key, CertLifecycleStatus, CertRegistryLedger, CtCertRecord,
         };
         use serde_bytes::{ByteArray, ByteBuf};
         use std::io::{Read, Write};
@@ -5552,8 +5508,8 @@ mod tests {
         assert!(evaluate_caa_rrset(&[p("quantumtrust.network; accounturi=https://x/1")], false, CAA_ISSUER_DOMAIN).is_err());
         assert!(evaluate_caa_rrset(&[p("quantumtrust.network; validationmethods=http-01")], false, CAA_ISSUER_DOMAIN).is_err());
 
-        // 5. SMT-CT monotonicity: cannot overwrite Revoked -> Active; CA revocation allows reason 2.
-        let mut smt = SparseMerklePkiTree::new();
+        // 5. CertRegistryLedger monotonicity: cannot overwrite Revoked -> Active; CA revocation allows reason 2.
+        let mut smt = CertRegistryLedger::new();
         let ski = [0xAA; 20];
         let k = cert_smt_key(&ski, &[1, 2, 3]);
         let rec = CtCertRecord {
@@ -5842,10 +5798,10 @@ mod tests {
             } => serial_be.to_vec(),
             _ => panic!("expected ThresholdX509Sign"),
         };
-        let ghost_key = crate::smt_ct::cert_smt_key(&chain.ica_ski, &serial_be);
+        let ghost_key = crate::mtc_plants::cert_smt_key(&chain.ica_ski, &serial_be);
         assert_eq!(
-            chain.smt_ct.records[&ghost_key].status,
-            crate::smt_ct::CertLifecycleStatus::PendingIssuance {
+            chain.cert_registry.records[&ghost_key].status,
+            crate::mtc_plants::CertLifecycleStatus::PendingIssuance {
                 call_id: chain.pending_syscalls[0].call_id()
             }
         );
@@ -5861,8 +5817,8 @@ mod tests {
         let b_fail = chain.produce_and_finalize_block(proposer, vec![]).unwrap();
         assert_eq!(b_fail.gas_refunded, GAS_COST_THRESHOLD_X509);
         assert_eq!(
-            chain.smt_ct.records[&ghost_key].status,
-            crate::smt_ct::CertLifecycleStatus::CanceledIssuance {
+            chain.cert_registry.records[&ghost_key].status,
+            crate::mtc_plants::CertLifecycleStatus::CanceledIssuance {
                 call_id: failed_call_id,
                 reason_code: 5
             },
@@ -5874,17 +5830,17 @@ mod tests {
         );
 
         // 10. RevokeCertRecord is exempt from MAX_PENDING_SYSTEM_OPS backlog cap.
-        let active_key = crate::smt_ct::cert_smt_key(&chain.ica_ski, &[9, 9, 9]);
-        chain.smt_ct.upsert_record(
+        let active_key = crate::mtc_plants::cert_smt_key(&chain.ica_ski, &[9, 9, 9]);
+        chain.cert_registry.upsert_record(
             active_key,
-            crate::smt_ct::CtCertRecord {
+            crate::mtc_plants::CtCertRecord {
                 serial_bytes: ByteBuf::from(vec![9, 9, 9]),
                 subject_dn: "CN=unblock.test".into(),
                 spki_sha256: serde_bytes::ByteArray::new([0x44; 32]),
                 logged_at_height: 1,
                 updated_at_height: 1,
                 expires_at_height: 99_999,
-                status: crate::smt_ct::CertLifecycleStatus::Active,
+                status: crate::mtc_plants::CertLifecycleStatus::Active,
             },
             1,
         );
@@ -9075,13 +9031,15 @@ mod tests {
 
     #[test]
     fn test_rfc002_patricia_smt_and_v8_state_delta_roundtrip() {
-        use crate::smt_ct::{cert_smt_key, CertLifecycleStatus, CtCertRecord, SparseMerklePkiTree};
+        use crate::mtc_plants::{
+            cert_smt_key, CertLifecycleStatus, CertRegistryLedger, CtCertRecord,
+        };
         use serde_bytes::{ByteArray, ByteBuf};
 
-        // 1. Path-compressed Patricia SMT uses <= 2N - 1 nodes (instead of 256 * N) and verifies
-        //    both inclusion (Active / Revoked) and non-existence proofs bit-for-bit.
-        let mut tree = SparseMerklePkiTree::new();
-        assert_eq!(tree.allocated_node_count(), 0);
+        // 1. O(1)-counter CertRegistryLedger maintains exact active/revoked counts across lifecycle transitions.
+        let mut tree = CertRegistryLedger::new();
+        assert_eq!(tree.active_count(), 0);
+        assert_eq!(tree.revoked_count(), 0);
         let ski = [0x42u8; 20];
         let mut keys = Vec::new();
         for i in 0..16u8 {
@@ -9099,15 +9057,11 @@ mod tests {
             tree.upsert_record(key, rec, 1);
             keys.push(key);
         }
-        assert!(tree.allocated_node_count() <= 2 * keys.len() - 1);
+        assert_eq!(tree.active_count(), 16);
+        assert_eq!(tree.revoked_count(), 0);
         tree.revoke_certificate_at(&keys[3], 1, "261210000000Z", 2).unwrap();
-        for k in &keys {
-            let proof = tree.generate_proof(k);
-            assert!(proof.verify(tree.records.get(k), &tree.empty_hashes));
-        }
-        let missing_key = cert_smt_key(&ski, &[0xFF; 16]);
-        let non_exist = tree.generate_proof(&missing_key);
-        assert!(non_exist.verify(None, &tree.empty_hashes));
+        assert_eq!(tree.active_count(), 15);
+        assert_eq!(tree.revoked_count(), 1);
 
         // 2. Full StateDelta + incremental StateDelta reconstruct identical chain state via
         //    restore_from_state_entries (zero ChainLedgerSnapshot dependency).
@@ -9407,7 +9361,7 @@ mod tests {
         let spec = e.spec.as_ref().unwrap();
         let key = cert_smt_key(&chain.ica_ski, &spec.registration.serial_bytes);
         assert_eq!(
-            chain.smt_ct.records[&key].status,
+            chain.cert_registry.records[&key].status,
             CertLifecycleStatus::PendingIssuance { call_id: id }
         );
         let tbs = crate::orders::build_canonical_order_tbs_v2(&e.context, spec).unwrap();
@@ -9415,7 +9369,7 @@ mod tests {
             matches!(call,QueuedThresholdSyscall::ThresholdX509Sign{tbs_der,..} if tbs_der.as_slice()==tbs)
         );
         let mut bad = spec.clone();
-        bad.proof[12] ^= 1;
+        bad.entropy[0] ^= 1;
         assert!(crate::orders::build_canonical_order_tbs_v2(&e.context, &bad).is_err());
         let entries = chain.build_standalone_v8_kv_map().unwrap();
         let k = syscall_state_key(id);
@@ -9444,18 +9398,18 @@ mod tests {
         assert!(chain.accounts[&payer].received_gas >= GAS_COST_THRESHOLD_X509);
         assert_eq!(chain.accounts[&alice].total_gas(), user_balance);
         assert_eq!(
-            chain.smt_ct.records[&key].status,
+            chain.cert_registry.records[&key].status,
             CertLifecycleStatus::CanceledIssuance {
                 call_id: id,
                 reason_code: 5
             }
         );
-        assert!(!chain.smt_ct.revocation_dates.contains_key(&key));
+        assert!(!chain.cert_registry.revocation_dates.contains_key(&key));
         assert!(
-            !crate::orders::CrlOrder::entries(&chain.smt_ct, &chain.ica_ski)
+            !crate::orders::CrlOrder::entries(&chain.cert_registry, &chain.ica_ski)
                 .unwrap()
                 .iter()
-                .any(|r| r.serial_be == chain.smt_ct.records[&key].serial_bytes.as_slice())
+                .any(|r| r.serial_be == chain.cert_registry.records[&key].serial_bytes.as_slice())
         );
         assert!(
             matches!(&b3.delivered_receipts[..],[ThresholdSyscallReceipt::Expired{debited_account,..}] if *debited_account==payer)
@@ -9481,5 +9435,655 @@ mod tests {
             .unwrap();
         assert_eq!(next.gas_refunded, 0);
         assert_reward_pools_solvent(&chain);
+    }
+
+    #[test]
+    fn test_wave4_vetkd_identity_scopes_and_block_replay() {
+        use crate::pq_vetkd::{
+            client_recover_scoped_identity_key, vetkd_ibe_decrypt, vetkd_ibe_encrypt_scoped,
+            VetKdIdentityScope,
+        };
+        let mut rng = ChaCha20Rng::seed_from_u64(0x5741_5645_3401);
+        let (mut chain, attestor_sks) = boot_test_sovereign_chain();
+        let proposer = AccountId::GATEWAY_PROPOSER;
+        let (alice, alice_sk) = open_test_staker(&mut chain, &mut rng, "alice-w4", 10 * MICRO_QTN);
+        let (bob, bob_sk) = open_test_staker(&mut chain, &mut rng, "bob-w4", 10 * MICRO_QTN);
+        let genesis_snap = chain.export_ledger_snapshot();
+        let mut blocks = Vec::new();
+        blocks.push(chain.produce_and_finalize_block(proposer, vec![]).unwrap());
+        chain
+            .apply_system_op(crate::system_ops::SystemOp::FaucetCredit {
+                account: alice,
+                opening: None,
+                add_bond_uqtn: 0,
+                add_liquid_uqtn: 100 * MICRO_QTN,
+                add_gas: 500,
+            })
+            .unwrap();
+        chain
+            .apply_system_op(crate::system_ops::SystemOp::FaucetCredit {
+                account: bob,
+                opening: None,
+                add_bond_uqtn: 0,
+                add_liquid_uqtn: 100 * MICRO_QTN,
+                add_gas: 500,
+            })
+            .unwrap();
+        blocks.push(chain.produce_and_finalize_block(proposer, vec![]).unwrap());
+
+        let (tpk_a, tsk_a) = generate_transport_keypair(&mut rng);
+        // Sender encrypts 100% offline BEFORE any on-chain extraction transaction!
+        let scope_priv = VetKdIdentityScope::AccountPrivate { owner: alice };
+        let ct_priv = vetkd_ibe_encrypt_scoped(
+            &chain.vetkd_mpk,
+            &scope_priv,
+            "inbox/2026-Q4",
+            b"Offline-Module-MP12-Secret-1",
+            &mut rng,
+        );
+
+        // Bob MUST NOT extract Alice's AccountPrivate key!
+        let bad_priv_tx = sign_passkey_tx(
+            bob,
+            "bob-w4",
+            1,
+            SystemPrimitivePayload::DeriveVetKdIdentityKey {
+                scope: scope_priv.clone(),
+                sub_identity: "inbox/2026-Q4".into(),
+                tpk: tpk_a.clone(),
+                dacme_attestations: vec![],
+            },
+            Some(&bob_sk),
+            None,
+        );
+        assert!(chain
+            .produce_and_finalize_block(proposer, vec![bad_priv_tx])
+            .unwrap_err()
+            .contains("VETKD_UNAUTHORIZED_ACCOUNT_SCOPE"));
+
+        // Alice extracts her AccountPrivate key with ZERO ciphertext on-chain!
+        let ok_priv_tx = sign_passkey_tx(
+            alice,
+            "alice-w4",
+            1,
+            SystemPrimitivePayload::DeriveVetKdIdentityKey {
+                scope: scope_priv.clone(),
+                sub_identity: "inbox/2026-Q4".into(),
+                tpk: tpk_a.clone(),
+                dacme_attestations: vec![],
+            },
+            Some(&alice_sk),
+            None,
+        );
+        blocks.push(chain.produce_and_finalize_block(proposer, vec![ok_priv_tx]).unwrap());
+        let b_priv_rcpt = chain.produce_and_finalize_block(proposer, vec![]).unwrap();
+        let ThresholdSyscallReceipt::VetKdDerived {
+            aggregated_share: agg_priv,
+            ..
+        } = &b_priv_rcpt.delivered_receipts[0]
+        else {
+            panic!("expected AccountPrivate VetKdDerived receipt");
+        };
+        let sk_priv = client_recover_scoped_identity_key(
+            &chain.vetkd_mpk,
+            &tsk_a,
+            &scope_priv,
+            "inbox/2026-Q4",
+            agg_priv,
+        )
+        .unwrap();
+        blocks.push(b_priv_rcpt);
+        assert_eq!(
+            vetkd_ibe_decrypt(&chain.vetkd_mpk, &sk_priv, &ct_priv).unwrap(),
+            b"Offline-Module-MP12-Secret-1"
+        );
+
+        // VerifiedDomain scope: unauthorized domain claim rejected; tpk-bound dACME quorum accepted!
+        let scope_dom = VetKdIdentityScope::VerifiedDomain {
+            identity_uri: "https://vault.qtn.example/api".into(),
+        };
+        let ct_dom = vetkd_ibe_encrypt_scoped(
+            &chain.vetkd_mpk,
+            &scope_dom,
+            "v1",
+            b"Domain-Bound-Offline-Secret",
+            &mut rng,
+        );
+        let bad_dom_tx = sign_passkey_tx(
+            alice,
+            "alice-w4",
+            2,
+            SystemPrimitivePayload::DeriveVetKdIdentityKey {
+                scope: scope_dom.clone(),
+                sub_identity: "v1".into(),
+                tpk: tpk_a.clone(),
+                dacme_attestations: vec![],
+            },
+            Some(&alice_sk),
+            None,
+        );
+        assert!(chain
+            .produce_and_finalize_block(proposer, vec![bad_dom_tx])
+            .unwrap_err()
+            .contains("DACME_QUORUM_REQUIRED"));
+
+        let tpk_sha: [u8; 32] =
+            Sha256::digest(cbor2::to_canonical_vec(&tpk_a).unwrap()).into();
+        let dom_atts: Vec<_> = (1..=9u32)
+            .map(|id| {
+                DAcmeReplicaAttestation::sign_bound(
+                    id,
+                    "vault.qtn.example".into(),
+                    true,
+                    true,
+                    tpk_sha,
+                    alice,
+                    chain.height,
+                    chain.height + 50,
+                    901,
+                    &attestor_sks[&id],
+                )
+            })
+            .collect();
+        let ok_dom_tx = sign_passkey_tx(
+            alice,
+            "alice-w4",
+            2,
+            SystemPrimitivePayload::DeriveVetKdIdentityKey {
+                scope: scope_dom.clone(),
+                sub_identity: "v1".into(),
+                tpk: tpk_a.clone(),
+                dacme_attestations: dom_atts,
+            },
+            Some(&alice_sk),
+            None,
+        );
+        blocks.push(chain.produce_and_finalize_block(proposer, vec![ok_dom_tx]).unwrap());
+        let b_dom_rcpt = chain.produce_and_finalize_block(proposer, vec![]).unwrap();
+        let ThresholdSyscallReceipt::VetKdDerived {
+            aggregated_share: agg_dom,
+            ..
+        } = &b_dom_rcpt.delivered_receipts[0]
+        else {
+            panic!("expected VerifiedDomain VetKdDerived receipt");
+        };
+        let sk_dom =
+            client_recover_scoped_identity_key(&chain.vetkd_mpk, &tsk_a, &scope_dom, "v1", agg_dom)
+                .unwrap();
+        blocks.push(b_dom_rcpt);
+        assert_eq!(
+            vetkd_ibe_decrypt(&chain.vetkd_mpk, &sk_dom, &ct_dom).unwrap(),
+            b"Domain-Bound-Offline-Secret"
+        );
+
+        // TimeLock scope: rejected before unlock_height, succeeds at unlock_height!
+        let unlock_h = chain.height + 2;
+        let scope_tl = VetKdIdentityScope::TimeLock {
+            unlock_height: unlock_h,
+        };
+        let ct_tl = vetkd_ibe_encrypt_scoped(
+            &chain.vetkd_mpk,
+            &scope_tl,
+            "auction-lot-7",
+            b"Timelock-Sealed-Bid-Winner",
+            &mut rng,
+        );
+        let early_tl_tx = sign_passkey_tx(
+            bob,
+            "bob-w4",
+            1,
+            SystemPrimitivePayload::DeriveVetKdIdentityKey {
+                scope: scope_tl.clone(),
+                sub_identity: "auction-lot-7".into(),
+                tpk: tpk_a.clone(),
+                dacme_attestations: vec![],
+            },
+            Some(&bob_sk),
+            None,
+        );
+        assert!(chain
+            .produce_and_finalize_block(proposer, vec![early_tl_tx.clone()])
+            .unwrap_err()
+            .contains("TIMELOCK_LOCKED"));
+        blocks.push(chain.produce_and_finalize_block(proposer, vec![]).unwrap());
+        blocks.push(chain.produce_and_finalize_block(proposer, vec![early_tl_tx]).unwrap());
+        let b_tl_rcpt = chain.produce_and_finalize_block(proposer, vec![]).unwrap();
+        let ThresholdSyscallReceipt::VetKdDerived {
+            aggregated_share: agg_tl,
+            ..
+        } = &b_tl_rcpt.delivered_receipts[0]
+        else {
+            panic!("expected TimeLock VetKdDerived receipt");
+        };
+        let sk_tl = client_recover_scoped_identity_key(
+            &chain.vetkd_mpk,
+            &tsk_a,
+            &scope_tl,
+            "auction-lot-7",
+            agg_tl,
+        )
+        .unwrap();
+        blocks.push(b_tl_rcpt);
+        assert_eq!(
+            vetkd_ibe_decrypt(&chain.vetkd_mpk, &sk_tl, &ct_tl).unwrap(),
+            b"Timelock-Sealed-Bid-Winner"
+        );
+
+        // Full deterministic block replay reproduces every state_root and ct_mmb_root!
+        let (mut replica, _) = boot_test_sovereign_chain();
+        replica.dacme_attestor_pks = chain.dacme_attestor_pks.clone();
+        replica.vetkd_mpk = chain.vetkd_mpk.clone();
+        replica.ica_ski = chain.ica_ski;
+        replica.ica_dn = chain.ica_dn.clone();
+        replica.ica_transcript = chain.ica_transcript.clone();
+        replica.restore_ledger_snapshot(genesis_snap).unwrap();
+        for blk in &blocks {
+            replica.replay_block(blk, &chain.fast_consensus.pk).unwrap();
+        }
+        assert_eq!(replica.v8_state_root(), chain.v8_state_root());
+        assert_eq!(replica.cert_registry.root(), chain.cert_registry.root());
+    }
+
+    #[test]
+    fn test_wave4_acme_mtc_standalone_202_landmark_200_mirror_pull_and_free_revoke() {
+        use crate::acme_server::MtcHttpMirrorCosignerClient;
+        use crate::mtc_plants::{
+            verify_mtc_certificate, MtcAuthMode, MtcCaTrack, MtcCosignerPolicy, MtcVerifierContext,
+            MtcVerifyError, TrustAnchorId, QTN_DEFAULT_PEN,
+        };
+        use crate::time_util::unix_now_secs;
+        use crate::x509::from_pem;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use base64::Engine;
+        use fips204::traits::Signer;
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        let http01_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        http01_listener.set_nonblocking(true).unwrap();
+        let http01_port = http01_listener.local_addr().unwrap().port();
+        let staged_ka = Arc::new(Mutex::new(String::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        {
+            let staged_ka = Arc::clone(&staged_ka);
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    match http01_listener.accept() {
+                        Ok((mut conn, _)) => {
+                            let _ = conn.set_read_timeout(Some(Duration::from_secs(2)));
+                            let mut buf = [0u8; 1024];
+                            let _ = conn.read(&mut buf);
+                            let body = staged_ka.lock().unwrap().clone();
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = conn.write_all(resp.as_bytes());
+                            let _ = conn.flush();
+                        }
+                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+        }
+
+        let (gw_addr, shared_st) = start_networked_qtn_acme_cluster("127.0.0.1:0", http01_port);
+        let base_url = format!("http://{}", gw_addr);
+        shared_st.lock().unwrap().config.dns_resolver = None;
+
+        let http_req = |method: &str, path: &str, ctype: &str, body: &[u8]| -> (u16, String, Vec<u8>) {
+            let mut s = TcpStream::connect(gw_addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let req = format!(
+                "{} {} HTTP/1.1\r\nHost: {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                method, path, gw_addr, ctype, body.len()
+            );
+            s.write_all(req.as_bytes()).unwrap();
+            s.write_all(body).unwrap();
+            s.flush().unwrap();
+            let mut raw = Vec::new();
+            s.read_to_end(&mut raw).unwrap();
+            let split_idx = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+            let hdrs = String::from_utf8_lossy(&raw[..split_idx]).into_owned();
+            let resp_body = raw[split_idx + 4..].to_vec();
+            let code: u16 = hdrs
+                .lines()
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse()
+                .unwrap();
+            (code, hdrs, resp_body)
+        };
+        let get_nonce = || -> String {
+            let (code, hdrs, _) = http_req("HEAD", "/acme/new-nonce", "text/plain", b"");
+            assert!(code == 200 || code == 204);
+            hdrs.lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.eq_ignore_ascii_case("replay-nonce").then(|| v.trim().to_string())
+                })
+                .unwrap()
+        };
+
+        let mut rng = ChaCha20Rng::seed_from_u64(0x5741_5645_3402);
+        let (acct_pk, acct_sk) = keygen_ml_dsa_65(&mut rng);
+        let pub_b64 = URL_SAFE_NO_PAD.encode(acct_pk.into_bytes());
+        let jwk = serde_json::json!({ "kty": "AKP", "alg": "ML-DSA-65", "pub": pub_b64 });
+        let sign_jws = |path: &str, kid: Option<&str>, payload_json: Option<&str>| -> Vec<u8> {
+            let nonce = get_nonce();
+            let url = format!("{}{}", base_url, path);
+            let prot = match kid {
+                Some(k) => serde_json::json!({ "alg": "ML-DSA-65", "kid": k, "nonce": nonce, "url": url }),
+                None => serde_json::json!({ "alg": "ML-DSA-65", "jwk": jwk, "nonce": nonce, "url": url }),
+            };
+            let prot_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&prot).unwrap());
+            let pay_b64 = payload_json
+                .map(|p| URL_SAFE_NO_PAD.encode(p.as_bytes()))
+                .unwrap_or_default();
+            let input = format!("{}.{}", prot_b64, pay_b64);
+            let sig = acct_sk.try_sign(input.as_bytes(), b"").unwrap();
+            serde_json::to_vec(&serde_json::json!({
+                "protected": prot_b64,
+                "payload": pay_b64,
+                "signature": URL_SAFE_NO_PAD.encode(sig),
+            }))
+            .unwrap()
+        };
+
+        // 1. Open ACME account
+        let (code, hdrs, _) = http_req(
+            "POST",
+            "/acme/new-account",
+            "application/jose+json",
+            &sign_jws("/acme/new-account", None, Some(r#"{"termsOfServiceAgreed":true}"#)),
+        );
+        assert_eq!(code, 201);
+        let kid = hdrs
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.eq_ignore_ascii_case("location").then(|| v.trim().to_string())
+            })
+            .unwrap();
+        let thumbprint = shared_st
+            .lock()
+            .unwrap()
+            .accounts
+            .values()
+            .next()
+            .unwrap()
+            .thumbprint
+            .clone();
+
+        // 2. Create `profile: "mtc"` order & complete HTTP-01 challenge
+        let ord_payload = r#"{"profile":"mtc","identifiers":[{"type":"dns","value":"mtc.qtn.example"}]}"#;
+        let (code, _, ord_body) = http_req(
+            "POST",
+            "/acme/new-order",
+            "application/jose+json",
+            &sign_jws("/acme/new-order", Some(&kid), Some(ord_payload)),
+        );
+        assert_eq!(code, 201);
+        let ord_v: serde_json::Value = serde_json::from_slice(&ord_body).unwrap();
+        let authz_path = ord_v["authorizations"][0]
+            .as_str()
+            .unwrap()
+            .strip_prefix(&base_url)
+            .unwrap()
+            .to_string();
+        let finalize_path = ord_v["finalize"]
+            .as_str()
+            .unwrap()
+            .strip_prefix(&base_url)
+            .unwrap()
+            .to_string();
+
+        let (_, _, az_body) = http_req(
+            "POST",
+            &authz_path,
+            "application/jose+json",
+            &sign_jws(&authz_path, Some(&kid), None),
+        );
+        let az_v: serde_json::Value = serde_json::from_slice(&az_body).unwrap();
+        let chall = az_v["challenges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["type"] == "http-01")
+            .unwrap();
+        let chall_path = chall["url"]
+            .as_str()
+            .unwrap()
+            .strip_prefix(&base_url)
+            .unwrap()
+            .to_string();
+        let token = chall["token"].as_str().unwrap();
+        *staged_ka.lock().unwrap() = format!("{}.{}", token, thumbprint);
+        let (c_ch, _, _) = http_req(
+            "POST",
+            &chall_path,
+            "application/jose+json",
+            &sign_jws(&chall_path, Some(&kid), Some("{}")),
+        );
+        assert_eq!(c_ch, 200);
+
+        // 3. Build minimal-DER ML-DSA-65 CSR and finalize `mtc` order
+        let der_tlv = |tag: u8, content: &[u8]| -> Vec<u8> {
+            let mut out = vec![tag];
+            let len = content.len();
+            if len < 0x80 {
+                out.push(len as u8);
+            } else if len <= 0xff {
+                out.extend_from_slice(&[0x81, len as u8]);
+            } else {
+                out.extend_from_slice(&[0x82, (len >> 8) as u8, len as u8]);
+            }
+            out.extend_from_slice(content);
+            out
+        };
+        let (leaf_pk, leaf_sk) = keygen_ml_dsa_65(&mut rng);
+        let spki = encode_spki_ml_dsa_65(&leaf_pk.into_bytes());
+        let mut atv = vec![0x06, 0x03, 0x55, 0x04, 0x03];
+        atv.extend_from_slice(&der_tlv(0x0c, b"mtc.qtn.example"));
+        let subject = der_tlv(0x30, &der_tlv(0x31, &der_tlv(0x30, &atv)));
+        let mut cri_body = vec![0x02, 0x01, 0x00];
+        cri_body.extend_from_slice(&subject);
+        cri_body.extend_from_slice(&spki);
+        let san_val = der_tlv(0x30, &der_tlv(0x82, b"mtc.qtn.example"));
+        let mut ext = vec![0x06, 0x03, 0x55, 0x1d, 0x11];
+        ext.extend_from_slice(&der_tlv(0x04, &san_val));
+        let exts = der_tlv(0x30, &der_tlv(0x30, &ext));
+        let mut attr = vec![0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x0e];
+        attr.extend_from_slice(&der_tlv(0x31, &exts));
+        cri_body.extend_from_slice(&der_tlv(0xa0, &der_tlv(0x30, &attr)));
+        let cri = der_tlv(0x30, &cri_body);
+        let csr_sig = leaf_sk.try_sign(&cri, b"").unwrap();
+        let mut sig_bs = vec![0x00];
+        sig_bs.extend_from_slice(&csr_sig);
+        let mut csr_body = cri;
+        csr_body.extend_from_slice(&[0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x12]);
+        csr_body.extend_from_slice(&der_tlv(0x03, &sig_bs));
+        let csr_der = der_tlv(0x30, &csr_body);
+
+        let fin_payload = format!(r#"{{"csr":"{}"}}"#, URL_SAFE_NO_PAD.encode(&csr_der));
+        let (c_fin, _, fin_body) = http_req(
+            "POST",
+            &finalize_path,
+            "application/jose+json",
+            &sign_jws(&finalize_path, Some(&kid), Some(&fin_payload)),
+        );
+        assert_eq!(c_fin, 200, "finalize failed: {}", String::from_utf8_lossy(&fin_body));
+        let fin_v: serde_json::Value = serde_json::from_slice(&fin_body).unwrap();
+        let cert_path = fin_v["certificate"]
+            .as_str()
+            .unwrap()
+            .strip_prefix(&base_url)
+            .unwrap()
+            .to_string();
+
+        // 4. Fetch Standalone MTC -> verify Link: rel="acme-optional-alternate" & 12-step Standalone verification!
+        let (c_cert, cert_hdrs, cert_pem_bytes) = http_req(
+            "POST",
+            &cert_path,
+            "application/jose+json",
+            &sign_jws(&cert_path, Some(&kid), None),
+        );
+        assert_eq!(c_cert, 200);
+        let link_hdr = cert_hdrs
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.eq_ignore_ascii_case("link").then(|| v.trim().to_string())
+            })
+            .expect("Standalone MTC MUST include Link: rel=\"acme-optional-alternate\"");
+        assert!(link_hdr.contains("rel=\"acme-optional-alternate\""));
+        let lm_path = format!("{}/landmark", cert_path);
+        assert!(link_hdr.contains(&lm_path));
+
+        let (_, standalone_der) =
+            from_pem(&String::from_utf8(cert_pem_bytes).unwrap()).unwrap();
+        let (c_ca, _, ca_pem_bytes) = http_req("GET", "/pki/mtc/track-a/ca.pem", "text/plain", b"");
+        assert_eq!(c_ca, 200);
+        let (_, ca_der) = from_pem(&String::from_utf8(ca_pem_bytes).unwrap()).unwrap();
+        let now_unix = unix_now_secs();
+        let ctx_sa = shared_st
+            .lock()
+            .unwrap()
+            .build_mtc_verifier_context(MtcCaTrack::TrackAPublicWebPki, now_unix)
+            .unwrap();
+        let v_sa = verify_mtc_certificate(&standalone_der, &ctx_sa, now_unix).unwrap();
+        assert!(matches!(v_sa.auth_mode, MtcAuthMode::StandaloneCosigned { .. }));
+
+        // 5. Before Landmark allocation, `/acme/cert/{id}/landmark` MUST return HTTP 202 + Retry-After!
+        let (c_lm_pre, lm_pre_hdrs, _) = http_req(
+            "POST",
+            &lm_path,
+            "application/jose+json",
+            &sign_jws(&lm_path, Some(&kid), None),
+        );
+        assert_eq!(c_lm_pre, 202);
+        assert!(lm_pre_hdrs
+            .lines()
+            .any(|l| l.to_ascii_lowercase().starts_with("retry-after:")));
+
+        // 6. Two independent pull-based HTTP Mirror Cosigners pull `/mtc/track-a/1/{checkpoint,landmarks,tile/*}`
+        //    and verify partial tile `Cache-Control: no-store`!
+        let (c_tile, tile_hdrs, _) = http_req(
+            "GET",
+            "/mtc/track-a/1/tile/0/000.p/1",
+            "application/octet-stream",
+            b"",
+        );
+        assert_eq!(c_tile, 200);
+        assert!(tile_hdrs
+            .lines()
+            .any(|l| l.to_ascii_lowercase().contains("cache-control: no-store")));
+
+        let mut ext_mirror_1 = MtcHttpMirrorCosignerClient::from_seed(
+            &[0x41; 32],
+            TrustAnchorId::from_arc_list(&[56_558, 1]).unwrap(),
+            "ap-mirror-1.example",
+            MtcCaTrack::TrackAPublicWebPki,
+            QTN_DEFAULT_PEN,
+        );
+        let mut ext_mirror_2 = MtcHttpMirrorCosignerClient::from_seed(
+            &[0x42; 32],
+            TrustAnchorId::from_arc_list(&[56_559, 1]).unwrap(),
+            "latam-mirror-1.example",
+            MtcCaTrack::TrackAPublicWebPki,
+            QTN_DEFAULT_PEN,
+        );
+        let (pulled_cp, cosig_1) = ext_mirror_1
+            .pull_audit_and_cosign_over_http(gw_addr, 1, now_unix)
+            .unwrap();
+        let (_, cosig_2) = ext_mirror_2
+            .pull_audit_and_cosign_over_http(gw_addr, 1, now_unix)
+            .unwrap();
+        assert_eq!(pulled_cp.tree_size, 1);
+        assert_ne!(cosig_1.cosigner_id, cosig_2.cosigner_id);
+
+        // 7. Advance Landmark via `POST /pki/mtc/track-a/advance-landmark` -> `202` transitions to `200` 0-signature MTC!
+        let (c_adv, _, adv_body) =
+            http_req("POST", "/pki/mtc/track-a/advance-landmark", "application/json", b"{}");
+        assert_eq!(c_adv, 200, "{}", String::from_utf8_lossy(&adv_body));
+        let (c_lm_post, lm_post_hdrs, lm_pem_bytes) = http_req(
+            "POST",
+            &lm_path,
+            "application/jose+json",
+            &sign_jws(&lm_path, Some(&kid), None),
+        );
+        assert_eq!(c_lm_post, 200);
+        assert!(lm_post_hdrs
+            .lines()
+            .any(|l| l.to_ascii_lowercase().starts_with("x-mtc-landmark-number: 1")));
+        let (_, lm_der) = from_pem(&String::from_utf8(lm_pem_bytes).unwrap()).unwrap();
+        // 0-signature Landmark-Relative MTC is > 9 KB smaller than 3-signature ML-DSA-65 Standalone MTC!
+        assert!(lm_der.len() + 9_000 < standalone_der.len());
+
+        let now_lm = unix_now_secs();
+        let active_lms = shared_st
+            .lock()
+            .unwrap()
+            .chain
+            .cert_registry
+            .mtc_logs
+            .current_log(MtcCaTrack::TrackAPublicWebPki)
+            .landmarks
+            .active_trusted_subtrees(now_lm);
+        let rp_ctx = MtcVerifierContext::from_ca_certificate_der(
+            &ca_der,
+            MtcCaTrack::TrackAPublicWebPki,
+            MtcCosignerPolicy::track_a_cqrp(),
+            MtcCaTrack::TrackAPublicWebPki.default_max_lifetime_secs(),
+            vec![
+                ext_mirror_1.trusted_cosigner_key(),
+                ext_mirror_2.trusted_cosigner_key(),
+            ],
+            active_lms,
+            Vec::new(),
+        )
+        .unwrap();
+        let v_lm = verify_mtc_certificate(&lm_der, &rp_ctx, now_lm).unwrap();
+        assert_eq!(
+            v_lm.auth_mode,
+            MtcAuthMode::LandmarkRelative { landmark_number: 1 }
+        );
+
+        // 8. Free 0-Gas revocation on `/acme/revoke-cert` immediately marks the MTC serial revoked!
+        let rev_payload = serde_json::to_string(&serde_json::json!({
+            "certificate": URL_SAFE_NO_PAD.encode(&standalone_der),
+            "reason": 1,
+        }))
+        .unwrap();
+        let (c_rev, _, rev_body) = http_req(
+            "POST",
+            "/acme/revoke-cert",
+            "application/jose+json",
+            &sign_jws("/acme/revoke-cert", Some(&kid), Some(&rev_payload)),
+        );
+        assert_eq!(c_rev, 200, "revoke MTC failed: {}", String::from_utf8_lossy(&rev_body));
+        let now_rev = unix_now_secs();
+        let ctx_after_rev = shared_st
+            .lock()
+            .unwrap()
+            .build_mtc_verifier_context(MtcCaTrack::TrackAPublicWebPki, now_rev)
+            .unwrap();
+        assert!(matches!(
+            verify_mtc_certificate(&lm_der, &ctx_after_rev, now_rev),
+            Err(MtcVerifyError::SerialRevoked(_))
+        ));
+
+        stop.store(true, Ordering::Relaxed);
     }
 }

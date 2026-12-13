@@ -22,6 +22,8 @@ use super::verify::{RevokedSerialRange, TrustedLandmarkSubtree};
 use super::{
     encode_mtc_serial, CosignedSubtree, MtcCaTrack, MtcCosignature, MtcLogEntry,
     MtcLogEntryPayload, TrustAnchorId, MTC_MAX_LOG_ENTRY_BYTES, MTC_MAX_TREE_SIZE, QTN_DEFAULT_PEN,
+    TRACK_A_INITIAL_LOG_NUMBER, TRACK_A_MAX_LOG_NUMBER, TRACK_B_INITIAL_LOG_NUMBER,
+    TRACK_B_MAX_LOG_NUMBER,
 };
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine;
@@ -543,6 +545,53 @@ impl MtcTiledIssuanceLog {
     #[inline]
     pub fn tree_size(&self) -> u64 {
         self.levels[0].len() as u64
+    }
+
+    #[inline]
+    pub fn encoded_entries(&self) -> &[Vec<u8>] {
+        &self.encoded_entries
+    }
+
+    /// Exports the compact `O(1)` `Copy` binary-carry RFC 9162 peak frontier of this log (`48 * 32 B`).
+    pub fn frontier(&self) -> MtcSingleLogFrontier {
+        let n = self.tree_size();
+        let mut peaks = [ByteArray::new([0u8; 32]); 48];
+        let mut prefix = 0u64;
+        for h in (0..48).rev() {
+            let bit = 1u64 << h;
+            if (n & bit) != 0 {
+                peaks[h] = ByteArray::new(self.levels[h][(prefix >> h) as usize]);
+                prefix += bit;
+            }
+        }
+        MtcSingleLogFrontier {
+            log_number: self.log_number,
+            tree_size: n,
+            peaks,
+        }
+    }
+
+    /// Truncates an in-memory log back to `target_size` leaves (used for `O(1)` gateway rollback
+    /// without cloning `MtcTiledIssuanceLog`, and for torn-write WAL recovery).
+    pub fn truncate_to_size(&mut self, target_size: u64) -> Result<(), String> {
+        let cur = self.tree_size();
+        if target_size > cur {
+            return Err(format!(
+                "MTC_TRUNCATE_OUT_OF_RANGE: target {target_size} > current {cur}"
+            ));
+        }
+        if target_size == cur {
+            return Ok(());
+        }
+        if self.log_dir.is_some() {
+            return Err("MTC_TRUNCATE_DISK_BACKED_UNSUPPORTED".into());
+        }
+        let n = target_size as usize;
+        self.encoded_entries.truncate(n);
+        self.levels.truncate(1);
+        self.levels[0].truncate(n);
+        rebuild_upper_levels_from(&mut self.levels);
+        Ok(())
     }
 
     #[inline]
@@ -1133,28 +1182,41 @@ pub struct MtcDualTrackTiledStore {
 }
 
 impl MtcDualTrackTiledStore {
-    /// Creates an in-memory dual-track tiled MTC store (starting at `log_number = 1` on both tracks).
+    /// Creates an in-memory dual-track tiled MTC store (partitioning `log_number` space into
+    /// `TRACK_A_INITIAL_LOG_NUMBER = 1` and `TRACK_B_INITIAL_LOG_NUMBER = 0x8001` for disjoint 64-bit serials).
     pub fn new_in_memory(pen: u64) -> Self {
         let ca_a = MtcCaTrack::TrackAPublicWebPki.ca_id(pen);
         let ca_b = MtcCaTrack::TrackBSovereignAgent.ca_id(pen);
         let mut track_a_logs = BTreeMap::new();
         track_a_logs.insert(
-            1,
-            MtcTiledIssuanceLog::new(ca_a, MtcCaTrack::TrackAPublicWebPki, 1, None).unwrap(),
+            TRACK_A_INITIAL_LOG_NUMBER,
+            MtcTiledIssuanceLog::new(
+                ca_a,
+                MtcCaTrack::TrackAPublicWebPki,
+                TRACK_A_INITIAL_LOG_NUMBER,
+                None,
+            )
+            .unwrap(),
         );
         let mut track_b_logs = BTreeMap::new();
         track_b_logs.insert(
-            1,
-            MtcTiledIssuanceLog::new(ca_b, MtcCaTrack::TrackBSovereignAgent, 1, None).unwrap(),
+            TRACK_B_INITIAL_LOG_NUMBER,
+            MtcTiledIssuanceLog::new(
+                ca_b,
+                MtcCaTrack::TrackBSovereignAgent,
+                TRACK_B_INITIAL_LOG_NUMBER,
+                None,
+            )
+            .unwrap(),
         );
         Self {
             pen,
             base_dir: None,
             track_a_logs,
-            track_a_current_log: 1,
+            track_a_current_log: TRACK_A_INITIAL_LOG_NUMBER,
             track_a_retired_ranges: Vec::new(),
             track_b_logs,
-            track_b_current_log: 1,
+            track_b_current_log: TRACK_B_INITIAL_LOG_NUMBER,
             track_b_retired_ranges: Vec::new(),
         }
     }
@@ -1192,26 +1254,44 @@ impl MtcDualTrackTiledStore {
 
         let ca_a = MtcCaTrack::TrackAPublicWebPki.ca_id(pen);
         let ca_b = MtcCaTrack::TrackBSovereignAgent.ca_id(pen);
-        let dir_a1 = Self::generation_dir(&base_dir, MtcCaTrack::TrackAPublicWebPki, 1);
-        let dir_b1 = Self::generation_dir(&base_dir, MtcCaTrack::TrackBSovereignAgent, 1);
+        let dir_a1 = Self::generation_dir(
+            &base_dir,
+            MtcCaTrack::TrackAPublicWebPki,
+            TRACK_A_INITIAL_LOG_NUMBER,
+        );
+        let dir_b1 = Self::generation_dir(
+            &base_dir,
+            MtcCaTrack::TrackBSovereignAgent,
+            TRACK_B_INITIAL_LOG_NUMBER,
+        );
         let mut track_a_logs = BTreeMap::new();
         track_a_logs.insert(
-            1,
-            MtcTiledIssuanceLog::new(ca_a, MtcCaTrack::TrackAPublicWebPki, 1, Some(dir_a1))?,
+            TRACK_A_INITIAL_LOG_NUMBER,
+            MtcTiledIssuanceLog::new(
+                ca_a,
+                MtcCaTrack::TrackAPublicWebPki,
+                TRACK_A_INITIAL_LOG_NUMBER,
+                Some(dir_a1),
+            )?,
         );
         let mut track_b_logs = BTreeMap::new();
         track_b_logs.insert(
-            1,
-            MtcTiledIssuanceLog::new(ca_b, MtcCaTrack::TrackBSovereignAgent, 1, Some(dir_b1))?,
+            TRACK_B_INITIAL_LOG_NUMBER,
+            MtcTiledIssuanceLog::new(
+                ca_b,
+                MtcCaTrack::TrackBSovereignAgent,
+                TRACK_B_INITIAL_LOG_NUMBER,
+                Some(dir_b1),
+            )?,
         );
         let store = Self {
             pen,
             base_dir: Some(base_dir),
             track_a_logs,
-            track_a_current_log: 1,
+            track_a_current_log: TRACK_A_INITIAL_LOG_NUMBER,
             track_a_retired_ranges: Vec::new(),
             track_b_logs,
-            track_b_current_log: 1,
+            track_b_current_log: TRACK_B_INITIAL_LOG_NUMBER,
             track_b_retired_ranges: Vec::new(),
         };
         store.persist_index()?;
@@ -1293,12 +1373,12 @@ impl MtcDualTrackTiledStore {
     }
 
     /// Deterministically commits the dual-track active log state into the unified 32-byte
-    /// `ct_mmb_root` (`[0u8; 32]` when both logs are empty at genesis `[log=1, size=0]`).
+    /// `ct_mmb_root` (`[0u8; 32]` when both logs are empty at initial genesis).
     pub fn ct_commitment_root(&self) -> [u8; 32] {
         let la = self.current_log(MtcCaTrack::TrackAPublicWebPki);
         let lb = self.current_log(MtcCaTrack::TrackBSovereignAgent);
-        if self.track_a_current_log == 1
-            && self.track_b_current_log == 1
+        if self.track_a_current_log == TRACK_A_INITIAL_LOG_NUMBER
+            && self.track_b_current_log == TRACK_B_INITIAL_LOG_NUMBER
             && la.tree_size() == 0
             && lb.tree_size() == 0
         {
@@ -1320,8 +1400,12 @@ impl MtcDualTrackTiledStore {
     /// so it can be cleanly pruned in `O(1)` once all its certificates expire.
     pub fn rotate_to_next_log(&mut self, track: MtcCaTrack) -> Result<u16, String> {
         let cur = self.current_log_number(track);
-        if cur == u16::MAX {
-            return Err("MTC_LOG_NUMBER_EXHAUSTED_U16".into());
+        let max_no = match track {
+            MtcCaTrack::TrackAPublicWebPki => TRACK_A_MAX_LOG_NUMBER,
+            MtcCaTrack::TrackBSovereignAgent => TRACK_B_MAX_LOG_NUMBER,
+        };
+        if cur >= max_no {
+            return Err("MTC_LOG_NUMBER_EXHAUSTED_IN_TRACK_PARTITION".into());
         }
         let next = cur + 1;
         let ca_id = track.ca_id(self.pen);
@@ -1389,5 +1473,238 @@ impl MtcDualTrackTiledStore {
             self.persist_index()?;
         }
         Ok(candidates)
+    }
+
+    /// Exports the compact `Copy` (`3,104 B`) dual-track binary-carry peak frontier for `O(1)`
+    /// speculative block execution without cloning any tile buffers (`W4.1` + `W4.2`).
+    pub fn frontier(&self) -> MtcDualTrackFrontier {
+        MtcDualTrackFrontier {
+            pen: self.pen,
+            track_a: self.current_log(MtcCaTrack::TrackAPublicWebPki).frontier(),
+            track_b: self.current_log(MtcCaTrack::TrackBSovereignAgent).frontier(),
+        }
+    }
+
+    /// Total appended entries across both active issuance logs.
+    #[inline]
+    pub fn total_active_entries(&self) -> u64 {
+        self.current_log(MtcCaTrack::TrackAPublicWebPki).tree_size()
+            + self.current_log(MtcCaTrack::TrackBSovereignAgent).tree_size()
+    }
+}
+
+/// Compact `Copy` (`1,546 B`) RFC 9162 binary-carry peak accumulator for one MTC issuance log.
+///
+/// Appending a leaf takes `O(1)` amortized (`<= 48` SHA-256 node hashes) and `root_hash()` folds
+/// set-bit peaks from lowest set bit to highest set bit, producing the **100% bit-identical**
+/// RFC 9162 `MTH(D_n)` as [`MtcTiledIssuanceLog::root_hash`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MtcSingleLogFrontier {
+    pub log_number: u16,
+    pub tree_size: u64,
+    pub peaks: [ByteArray<32>; 48],
+}
+
+impl MtcSingleLogFrontier {
+    pub const fn new(log_number: u16) -> Self {
+        Self {
+            log_number,
+            tree_size: 0,
+            peaks: [ByteArray::new([0u8; 32]); 48],
+        }
+    }
+
+    /// Appends one pre-hashed RFC 9162 leaf (`SHA-256(0x00 || entry_tls)`), returning
+    /// `(log_number, index, serial_u64)`.
+    pub fn append_leaf_hash(&mut self, leaf_hash: [u8; 32]) -> Result<(u16, u64, u64), String> {
+        if self.tree_size >= MTC_MAX_TREE_SIZE {
+            return Err("MTC_LOG_EXCEEDS_UINT48_CAPACITY".into());
+        }
+        let index = self.tree_size;
+        let serial = encode_mtc_serial(self.log_number, index)?;
+        let mut cur = leaf_hash;
+        let mut m = self.tree_size;
+        let mut h = 0usize;
+        while (m & 1) == 1 {
+            cur = mtc_node_hash(&self.peaks[h], &cur);
+            self.peaks[h] = ByteArray::new([0u8; 32]);
+            m >>= 1;
+            h += 1;
+        }
+        self.peaks[h] = ByteArray::new(cur);
+        self.tree_size += 1;
+        Ok((self.log_number, index, serial))
+    }
+
+    /// Appends one `MtcLogEntry` after validating its canonical TLS encoding.
+    pub fn append_entry(
+        &mut self,
+        expected_ca_id: &TrustAnchorId,
+        entry: &MtcLogEntry,
+    ) -> Result<(u16, u64, u64), String> {
+        if let MtcLogEntryPayload::TbsCertEntry(ref tbs) = entry.payload {
+            if &tbs.issuer_ca_id()? != expected_ca_id {
+                return Err("LOG_ENTRY_ISSUER_DOES_NOT_MATCH_CA_ID".into());
+            }
+        }
+        let wire = entry.encode()?;
+        self.append_leaf_hash(mtc_leaf_hash(&wire))
+    }
+
+    /// Folds active binary peaks into the exact RFC 9162 `MTH(D_n)` tree head.
+    pub fn root_hash(&self) -> [u8; 32] {
+        if self.tree_size == 0 {
+            return EMPTY_TREE_SHA256;
+        }
+        let mut acc: Option<[u8; 32]> = None;
+        let mut mask = self.tree_size;
+        while mask != 0 {
+            let h = mask.trailing_zeros() as usize;
+            let peak = *self.peaks[h];
+            acc = Some(match acc {
+                None => peak,
+                Some(right) => mtc_node_hash(&peak, &right),
+            });
+            mask &= mask - 1;
+        }
+        acc.unwrap_or(EMPTY_TREE_SHA256)
+    }
+}
+
+/// Compact `Copy` (`3,104 B`) Dual-Track (`Track A <PEN>.1` + `Track B <PEN>.2`) speculative
+/// frontier producing bit-for-bit identical `ct_mmb_root` commitments across standalone
+/// `CertRegistryOverlay` and Commonware Simplex `QtnStorageEngine` (`W4.1` + `W4.2`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MtcDualTrackFrontier {
+    pub pen: u64,
+    pub track_a: MtcSingleLogFrontier,
+    pub track_b: MtcSingleLogFrontier,
+}
+
+impl MtcDualTrackFrontier {
+    pub const fn new(pen: u64) -> Self {
+        Self {
+            pen,
+            track_a: MtcSingleLogFrontier::new(TRACK_A_INITIAL_LOG_NUMBER),
+            track_b: MtcSingleLogFrontier::new(TRACK_B_INITIAL_LOG_NUMBER),
+        }
+    }
+
+    #[inline]
+    pub const fn default_qtn() -> Self {
+        Self::new(QTN_DEFAULT_PEN)
+    }
+
+    #[inline]
+    pub const fn total_leaves(&self) -> u64 {
+        self.track_a.tree_size + self.track_b.tree_size
+    }
+
+    pub fn append_entry(
+        &mut self,
+        track: MtcCaTrack,
+        entry: &MtcLogEntry,
+    ) -> Result<(u16, u64, u64), String> {
+        let ca_id = track.ca_id(self.pen);
+        match track {
+            MtcCaTrack::TrackAPublicWebPki => self.track_a.append_entry(&ca_id, entry),
+            MtcCaTrack::TrackBSovereignAgent => self.track_b.append_entry(&ca_id, entry),
+        }
+    }
+
+    /// Produces the exact unified 32-byte `ct_mmb_root` matching
+    /// [`MtcDualTrackTiledStore::ct_commitment_root`] bit-for-bit (`[0u8; 32]` at empty genesis).
+    pub fn ct_commitment_root(&self) -> [u8; 32] {
+        if self.track_a.log_number == TRACK_A_INITIAL_LOG_NUMBER
+            && self.track_b.log_number == TRACK_B_INITIAL_LOG_NUMBER
+            && self.track_a.tree_size == 0
+            && self.track_b.tree_size == 0
+        {
+            return [0u8; 32];
+        }
+        let mut h = Sha256::new();
+        h.update(b"QTN-MTC-DUAL-TRACK-ROOT-V3|");
+        h.update(self.pen.to_be_bytes());
+        h.update(self.track_a.log_number.to_be_bytes());
+        h.update(self.track_a.tree_size.to_be_bytes());
+        h.update(self.track_a.root_hash());
+        h.update(self.track_b.log_number.to_be_bytes());
+        h.update(self.track_b.tree_size.to_be_bytes());
+        h.update(self.track_b.root_hash());
+        h.finalize().into()
+    }
+}
+
+#[cfg(test)]
+mod frontier_tests {
+    use super::*;
+    use crate::mtc_plants::TbsCertLogEntryParams;
+
+    #[test]
+    fn dual_track_frontier_matches_tiled_store_for_all_sizes() {
+        let mut store = MtcDualTrackTiledStore::default_in_memory();
+        let mut frontier = MtcDualTrackFrontier::default_qtn();
+        assert_eq!(store.ct_commitment_root(), [0u8; 32]);
+        assert_eq!(frontier.ct_commitment_root(), [0u8; 32]);
+
+        let now = 1_780_000_000u64;
+        for i in 0..270u64 {
+            let track = if i % 2 == 0 {
+                MtcCaTrack::TrackAPublicWebPki
+            } else {
+                MtcCaTrack::TrackBSovereignAgent
+            };
+            let entry = match track {
+                MtcCaTrack::TrackAPublicWebPki => {
+                    let tbs = TbsCertLogEntryParams {
+                        issuer_ca_id: track.ca_id(QTN_DEFAULT_PEN),
+                        track,
+                        not_before_unix: now,
+                        not_after_unix: now + 7 * 86_400 - 1,
+                        common_name: format!("h{i}.mtc.example"),
+                        dns_sans: vec![format!("h{i}.mtc.example")],
+                        ip_sans: vec![],
+                        uri_sans: vec![],
+                        email_sans: vec![],
+                        spki_alg_tlv: crate::mtc_plants::DER_ALG_ID_ML_DSA_65.to_vec(),
+                        spki_sha256: [((i & 0xFF) as u8) ^ 0x5A; 32],
+                        subject_key_id: None,
+                        authority_key_id: None,
+                        aia_ca_issuers_url: None,
+                    }
+                    .encode_entry()
+                    .unwrap();
+                    MtcLogEntry::new_tbs_cert(tbs)
+                }
+                MtcCaTrack::TrackBSovereignAgent => {
+                    let tbs = TbsCertLogEntryParams {
+                        issuer_ca_id: track.ca_id(QTN_DEFAULT_PEN),
+                        track,
+                        not_before_unix: now,
+                        not_after_unix: now + 30 * 86_400 - 1,
+                        common_name: String::new(),
+                        dns_sans: vec![],
+                        ip_sans: vec![],
+                        uri_sans: vec![format!("urn:qtn:agent:{i}")],
+                        email_sans: vec![],
+                        spki_alg_tlv: crate::mtc_plants::DER_ALG_ID_ML_DSA_65.to_vec(),
+                        spki_sha256: [((i & 0xFF) as u8) ^ 0xA5; 32],
+                        subject_key_id: None,
+                        authority_key_id: None,
+                        aia_ca_issuers_url: None,
+                    }
+                    .encode_entry()
+                    .unwrap();
+                    MtcLogEntry::new_tbs_cert(tbs)
+                }
+            };
+            let (l1, idx1, s1) = store
+                .append_to_current_log(track, std::slice::from_ref(&entry))
+                .unwrap();
+            let (l2, idx2, s2) = frontier.append_entry(track, &entry).unwrap();
+            assert_eq!((l1, idx1, s1[0]), (l2, idx2, s2));
+            assert_eq!(frontier, store.frontier());
+            assert_eq!(frontier.ct_commitment_root(), store.ct_commitment_root());
+        }
     }
 }

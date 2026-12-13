@@ -1689,6 +1689,71 @@ pub struct PqTransportSecretKey {
     pub s_blocks: Box<[[[i8; MP12_N]; VETKD_K_TPK]; VETKD_TPK_BLOCKS]>,
 }
 
+impl PqTransportSecretKey {
+    /// Serializes this transport secret key into canonical RFC 8949 CBOR (`0600` local CLI keyfile).
+    pub fn to_cbor_bytes(&self) -> Result<Vec<u8>, String> {
+        #[derive(Cbor)]
+        struct TskWire {
+            #[cbor(key = 1)]
+            version: u8,
+            #[cbor(key = 2)]
+            trits: ByteBuf,
+        }
+        let mut raw = Vec::with_capacity(VETKD_TPK_BLOCKS * VETKD_K_TPK * MP12_N);
+        for blk in 0..VETKD_TPK_BLOCKS {
+            for k in 0..VETKD_K_TPK {
+                for m in 0..MP12_N {
+                    let t = self.s_blocks[blk][k][m];
+                    if !(-1..=1).contains(&t) {
+                        return Err("TSK_TRIT_OUT_OF_RANGE".into());
+                    }
+                    raw.push((t + 1) as u8);
+                }
+            }
+        }
+        let out = cbor2::to_canonical_vec(&TskWire {
+            version: 3,
+            trits: ByteBuf::from(raw),
+        })
+        .map_err(|e| format!("ENCODE_TSK_CBOR_FAILED: {e}"));
+        out
+    }
+
+    pub fn from_cbor_bytes(bytes: &[u8]) -> Result<Self, String> {
+        #[derive(Cbor)]
+        struct TskWire {
+            #[cbor(key = 1)]
+            version: u8,
+            #[cbor(key = 2)]
+            trits: ByteBuf,
+        }
+        let mut w: TskWire =
+            cbor2::from_slice(bytes).map_err(|e| format!("DECODE_TSK_CBOR_FAILED: {e}"))?;
+        if w.version != 3 || w.trits.len() != VETKD_TPK_BLOCKS * VETKD_K_TPK * MP12_N {
+            w.trits.zeroize();
+            return Err("INVALID_TSK_CBOR_ENVELOPE".into());
+        }
+        let mut s_blocks: Box<[[[i8; MP12_N]; VETKD_K_TPK]; VETKD_TPK_BLOCKS]> =
+            box_array([[0i8; MP12_N]; VETKD_K_TPK]);
+        let mut idx = 0usize;
+        for blk in 0..VETKD_TPK_BLOCKS {
+            for k in 0..VETKD_K_TPK {
+                for m in 0..MP12_N {
+                    let u = w.trits[idx];
+                    idx += 1;
+                    if u > 2 {
+                        w.trits.zeroize();
+                        return Err("INVALID_TSK_TRIT_VALUE".into());
+                    }
+                    s_blocks[blk][k][m] = (u as i8) - 1;
+                }
+            }
+        }
+        w.trits.zeroize();
+        Ok(Self { s_blocks })
+    }
+}
+
 /// One replica's encrypted linear key-extraction share `(U_i ∈ R_Q^8, V_i ∈ R_Q^{84})` (`960 B`/poly `ByteBuf`).
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct ReplicaEncryptedVetKdShare {
@@ -3756,11 +3821,16 @@ fn compute_replica_encrypted_share_internal<R: Rng>(
     slot_id: u64,
     enforced_scope: &str,
     enforced_identity: &str,
-    ciphertext: &VetKdIbeCiphertextV3,
+    ciphertext: Option<&VetKdIbeCiphertextV3>,
     tpk: &PqTransportPublicKey,
     rng: &mut R,
 ) -> Result<ComputedShareWitness, String> {
-    ciphertext.validate_structure(enforced_scope, enforced_identity)?;
+    if enforced_scope.is_empty() || enforced_identity.is_empty() {
+        return Err("EMPTY_VETKD_SCOPE_OR_IDENTITY".into());
+    }
+    if let Some(ct) = ciphertext {
+        ct.validate_structure(enforced_scope, enforced_identity)?;
+    }
     let lams = lagrange_mp12_at_zero(signer_set)?;
     let Some(&lam) = lams.get(&rep.node_id) else {
         return Err(format!(
@@ -3907,6 +3977,31 @@ pub fn replica_derive_encrypted_vetkd_share<R: Rng>(
     tpk: &PqTransportPublicKey,
     rng: &mut R,
 ) -> Result<ReplicaEncryptedVetKdShare, String> {
+    replica_derive_encrypted_vetkd_share_optional_ct(
+        rep,
+        signer_set,
+        session_id,
+        enforced_scope,
+        enforced_identity,
+        Some(ciphertext),
+        tpk,
+        rng,
+    )
+}
+
+/// Ciphertext-optional variant of [`replica_derive_encrypted_vetkd_share`] for true offline IBE
+/// identity-key extraction (`ciphertext == None`, `0` ciphertext bytes uploaded on-chain!).
+#[allow(clippy::too_many_arguments)]
+pub fn replica_derive_encrypted_vetkd_share_optional_ct<R: Rng>(
+    rep: &ReplicaVetKdShare,
+    signer_set: &[NodeId],
+    session_id: u64,
+    enforced_scope: &str,
+    enforced_identity: &str,
+    ciphertext: Option<&VetKdIbeCiphertextV3>,
+    tpk: &PqTransportPublicKey,
+    rng: &mut R,
+) -> Result<ReplicaEncryptedVetKdShare, String> {
     if rep.perturbation_pool.is_empty() {
         return Err("EMPTY_VETKD_PERTURBATION_POOL".into());
     }
@@ -3938,6 +4033,42 @@ pub fn replica_derive_and_prove_vetkd_share<R: Rng>(
     enforced_scope: &str,
     enforced_identity: &str,
     ciphertext: &VetKdIbeCiphertextV3,
+    tpk: &PqTransportPublicKey,
+    rng: &mut R,
+) -> Result<
+    (
+        ReplicaEncryptedVetKdShare,
+        VetKdAnchorSlotOpeningV3,
+        [u8; 32],
+        [u8; 32],
+        Vec<u8>,
+    ),
+    String,
+> {
+    replica_derive_and_prove_vetkd_share_optional_ct(
+        rep,
+        context_digest,
+        signer_set,
+        session_id,
+        slot_id,
+        enforced_scope,
+        enforced_identity,
+        Some(ciphertext),
+        tpk,
+        rng,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn replica_derive_and_prove_vetkd_share_optional_ct<R: Rng>(
+    rep: &ReplicaVetKdShare,
+    context_digest: [u8; 32],
+    signer_set: &[NodeId],
+    session_id: u64,
+    slot_id: u64,
+    enforced_scope: &str,
+    enforced_identity: &str,
+    ciphertext: Option<&VetKdIbeCiphertextV3>,
     tpk: &PqTransportPublicKey,
     rng: &mut R,
 ) -> Result<
@@ -4121,6 +4252,121 @@ pub fn client_recover_and_verify_identity_key(
     }
 
     build_derived_identity_key(mpk, canister_scope, identity, sk_signed)
+}
+
+impl VetKdDerivedIdentityKeyV3 {
+    /// Serializes this verified offline identity key (`sk_id ∈ R^{42}`) to canonical RFC 8949 CBOR
+    /// (`~40.4 KiB` bit-packed `960 B`/poly) for local `0600` persistence and infinite offline reuse.
+    pub fn to_cbor_bytes(&self) -> Result<Vec<u8>, String> {
+        #[derive(Cbor)]
+        struct SkIdWire<'a> {
+            #[cbor(key = 1)]
+            version: u8,
+            #[cbor(key = 2)]
+            mpk_digest: ByteArray<32>,
+            #[cbor(key = 3)]
+            canister_scope: &'a str,
+            #[cbor(key = 4)]
+            identity: &'a str,
+            #[cbor(key = 5)]
+            sk_packed: ByteBuf,
+        }
+        let id_str = core::str::from_utf8(&self.sub_identity)
+            .map_err(|_| "VETKD_IDENTITY_NOT_UTF8".to_string())?;
+        let mut polys = Vec::with_capacity(VETKD_SK_POLYS_MP12);
+        for k in 0..VETKD_SK_POLYS_MP12 {
+            let mut p = PolyMp12::ZERO;
+            for m in 0..MP12_N {
+                p.0[m] = signed_to_mp12(self.sk_signed[k][m] as i64);
+            }
+            polys.push(p);
+        }
+        let mut packed = pack_poly_slice_mp12_30(&polys);
+        for p in &mut polys {
+            p.0.zeroize();
+        }
+        let res = cbor2::to_canonical_vec(&SkIdWire {
+            version: 3,
+            mpk_digest: ByteArray::new(self.mpk_digest),
+            canister_scope: &self.canister_scope,
+            identity: id_str,
+            sk_packed: ByteBuf::from(core::mem::take(&mut packed)),
+        })
+        .map_err(|e| format!("ENCODE_SK_ID_CBOR_FAILED: {e}"));
+        res
+    }
+
+    /// Loads and re-verifies `[A_0 | B] * sk_id ≡ H_id (mod Q_MP12)` + `||sk_id||_∞ <= 300,000`
+    /// from canonical RFC 8949 CBOR bytes.
+    pub fn from_cbor_bytes(
+        mpk: &VetKdIbeMasterPublicKeyV3,
+        bytes: &[u8],
+    ) -> Result<Self, String> {
+        #[derive(Cbor)]
+        struct SkIdWire {
+            #[cbor(key = 1)]
+            version: u8,
+            #[cbor(key = 2)]
+            mpk_digest: ByteArray<32>,
+            #[cbor(key = 3)]
+            canister_scope: String,
+            #[cbor(key = 4)]
+            identity: String,
+            #[cbor(key = 5)]
+            sk_packed: ByteBuf,
+        }
+        let mut w: SkIdWire =
+            cbor2::from_slice(bytes).map_err(|e| format!("DECODE_SK_ID_CBOR_FAILED: {e}"))?;
+        if w.version != 3 || w.mpk_digest != mpk.mpk_digest {
+            w.sk_packed.zeroize();
+            return Err("SK_ID_MPK_DIGEST_OR_VERSION_MISMATCH".into());
+        }
+        let mut polys = unpack_poly_vec_mp12_30(&w.sk_packed, VETKD_SK_POLYS_MP12)?;
+        w.sk_packed.zeroize();
+        let mut sk_signed: Box<[[i32; MP12_N]; VETKD_SK_POLYS_MP12]> = box_array([0i32; MP12_N]);
+        for k in 0..VETKD_SK_POLYS_MP12 {
+            for m in 0..MP12_N {
+                sk_signed[k][m] = center_mp12(polys[k].0[m]);
+            }
+            polys[k].0.zeroize();
+        }
+        build_derived_identity_key(mpk, &w.canister_scope, &w.identity, sk_signed)
+    }
+}
+
+/// Offline sender helper scoped directly to a [`VetKdIdentityScope`] (`AccountPrivate`,
+/// `VerifiedDomain`, or `TimeLock`) + `sub_identity` (`0` STARK, `0` Gas, `0` RPC).
+pub fn vetkd_ibe_encrypt_scoped<R: Rng>(
+    mpk: &VetKdIbeMasterPublicKeyV3,
+    scope: &VetKdIdentityScope,
+    sub_identity: &str,
+    plaintext: &[u8],
+    rng: &mut R,
+) -> VetKdIbeCiphertextV3 {
+    vetkd_ibe_encrypt(
+        mpk,
+        &scope.canonical_scope_string(),
+        sub_identity,
+        plaintext,
+        rng,
+    )
+}
+
+/// Client-side key recovery helper scoped directly to a [`VetKdIdentityScope`] + `sub_identity`.
+pub fn client_recover_scoped_identity_key(
+    mpk: &VetKdIbeMasterPublicKeyV3,
+    tsk: &PqTransportSecretKey,
+    scope: &VetKdIdentityScope,
+    sub_identity: &str,
+    agg: &AggregatedEncryptedVetKdShare,
+) -> Result<VetKdDerivedIdentityKeyV3, String> {
+    client_recover_and_verify_identity_key(
+        mpk,
+        tsk,
+        &scope.canonical_scope_string(),
+        sub_identity,
+        agg,
+    )
 }
 
 /// One-shot convenience helper: recovers and algebraically verifies `sk_id` from `agg`, then
@@ -4474,7 +4720,7 @@ mod tests {
                     1,
                     scope,
                     identity,
-                    &ct_epoch1,
+                    Some(&ct_epoch1),
                     &tpk,
                     &mut rng,
                 )

@@ -2066,11 +2066,14 @@ mod tests {
         use fips204::traits::{KeyGen, SerDes};
         use qtn_core::{
             chain_kernel::{PasskeyCredential, MICRO_QTN},
-            smt_ct::{cert_smt_key, CertLifecycleStatus, CtCertRecord},
+            mtc_plants::{
+                cert_smt_key, encode_mtc_serial, CertLifecycleStatus, CtCertRecord, MtcCaTrack,
+                MtcLogEntry, TbsCertLogEntryParams, DER_ALG_ID_ML_DSA_65, QTN_DEFAULT_PEN,
+            },
             state_delta::{acct_state_key, cert_state_key},
             system_ops::SystemOp,
         };
-        use serde_bytes::ByteArray;
+        use serde_bytes::{ByteArray, ByteBuf};
 
         let faults = FaultConfig::default().write(WriteConfig {
             failure_rate: probability!(0.0),
@@ -2149,7 +2152,29 @@ mod tests {
             .try_into()
             .expect("32-byte genesis digest");
         let ica_ski = genesis_chain.ica_ski;
-        let cert_serial = vec![0xCA, 0xFE, 0x00, 0x01];
+        let track_a = MtcCaTrack::TrackAPublicWebPki;
+        let mtc_entry = MtcLogEntry::new_tbs_cert(
+            (TbsCertLogEntryParams {
+                issuer_ca_id: track_a.ca_id(QTN_DEFAULT_PEN),
+                track: track_a,
+                not_before_unix: 1_750_000_000,
+                not_after_unix: 1_750_600_000,
+                common_name: "window-b.qtn.network".into(),
+                dns_sans: vec!["window-b.qtn.network".into()],
+                ip_sans: vec![],
+                uri_sans: vec![],
+                email_sans: vec![],
+                spki_alg_tlv: DER_ALG_ID_ML_DSA_65.to_vec(),
+                spki_sha256: [0x55; 32],
+                subject_key_id: None,
+                authority_key_id: None,
+                aia_ca_issuers_url: None,
+            })
+            .encode_entry()
+            .unwrap(),
+        );
+        let mtc_entry_tls = mtc_entry.encode().unwrap();
+        let cert_serial = encode_mtc_serial(1, 0).unwrap().to_be_bytes().to_vec();
         let smt_key = cert_smt_key(&ica_ski, &cert_serial);
 
         // =========================================================================
@@ -2162,6 +2187,7 @@ mod tests {
                 let template = template.clone();
                 let alice_sk = alice_sk.clone();
                 let cert_serial = cert_serial.clone();
+                let mtc_entry_tls = mtc_entry_tls.clone();
                 async move {
                     let seeded_genesis_chain = template
                         .instantiate_chain(&template.genesis_snapshot)
@@ -2267,17 +2293,16 @@ mod tests {
                             1_750_000_004_000,
                             2,
                             [0x23; 32],
-                            vec![
-                                SystemOp::UpsertCertRecord {
-                                    record_key: ByteArray::new(smt_key),
-                                    height: 2,
-                                    record: ct_rec,
-                                },
-                                SystemOp::SetCertOwner {
-                                    serial_be: cert_serial.into(),
-                                    owner: alice,
-                                },
-                            ],
+                            vec![SystemOp::AppendMtcLogEntry {
+                                track: track_a,
+                                expected_log_number: 1,
+                                expected_index: 0,
+                                entry_tls: ByteBuf::from(mtc_entry_tls),
+                                record_key: ByteArray::new(smt_key),
+                                height: 2,
+                                record: ct_rec,
+                                owner: alice,
+                            }],
                             vec![],
                         )
                         .unwrap();
@@ -2343,6 +2368,7 @@ mod tests {
                 });
                 let template = template.clone();
                 let cert_serial = cert_serial.clone();
+                let mtc_entry_tls = mtc_entry_tls.clone();
                 async move {
                     let mut store = QtnStorageEngine::open(
                         context.child("store_r2"),
@@ -2403,17 +2429,16 @@ mod tests {
                             1_750_000_004_000,
                             2,
                             [0x23; 32],
-                            vec![
-                                SystemOp::UpsertCertRecord {
-                                    record_key: ByteArray::new(smt_key),
-                                    height: 2,
-                                    record: ct_rec,
-                                },
-                                SystemOp::SetCertOwner {
-                                    serial_be: cert_serial.into(),
-                                    owner: alice,
-                                },
-                            ],
+                            vec![SystemOp::AppendMtcLogEntry {
+                                track: track_a,
+                                expected_log_number: 1,
+                                expected_index: 0,
+                                entry_tls: ByteBuf::from(mtc_entry_tls),
+                                record_key: ByteArray::new(smt_key),
+                                height: 2,
+                                record: ct_rec,
+                                owner: alice,
+                            }],
                             vec![],
                         )
                         .unwrap();
@@ -2573,7 +2598,18 @@ mod tests {
                 assert_eq!(*anchor.simplex_digest, [0xD4; 32]);
                 assert_eq!(store.state_root(), b4_expected_root);
                 assert_eq!(store.block_mmb_leaves(), 4);
-                assert_eq!(store.ct_mmb_leaves(), 2); // issuance leaf + revocation leaf
+                assert_eq!(store.ct_mmb_leaves(), 1); // 1 MTC issuance log entry; revocation lives in QtnStateDb CERT!
+                assert_eq!(
+                    chain.cert_registry.root(),
+                    <[u8; 32]>::from(store.ct_mmb_root().unwrap())
+                );
+                let mtc_proof = store.prove_mtc_inclusion_anchored(track_a, 0).await.unwrap();
+                assert_eq!(
+                    mtc_proof
+                        .verify_against_ct_root(&anchor.ct_mmb_root)
+                        .unwrap(),
+                    mtc_entry
+                );
 
                 // KeyValueProof for Alice's account & revoked certificate:
                 let alice_key = acct_state_key(&alice);

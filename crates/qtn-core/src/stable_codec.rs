@@ -1,6 +1,5 @@
 //! Compact integer-keyed CBOR representations (`cbor2::Cbor`) for persistent disk snapshots
-//! (`state.cbor`, `devnet_keys.cbor`) and binary MTC wire artifacts (`SignedMtcTreeHead`,
-//! `MtcTlsHandshakeBundle`).
+//! (`state.cbor`, `devnet_keys.cbor`).
 //!
 //! Modeled after `ic-panda`'s `StableCodec` + `ConfigRepr` pattern:
 //! - Key `0` is reserved; fields use positive integer keys (prioritizing `1..=23` single-byte keys).
@@ -18,7 +17,7 @@
 use crate::account_id::AccountId;
 use crate::acme_server::{
     AcmeAccountMeta, AcmeAccountStatus, AcmeAuthz, AcmeOrder, CertAriMeta,
-    GatewayPersistentSnapshot,
+    GatewayPersistentSnapshot, IssuedMtcCertMeta,
 };
 use crate::chain_kernel::{
     AccountState, ChainLedgerSnapshot, CosePasskeyAlg, EmissionEmaState, FinalizedBlockSummary,
@@ -26,17 +25,16 @@ use crate::chain_kernel::{
 };
 use crate::committee::{CommitteeEpochState, L2SignerRegistration, ThresholdKeySlot};
 use crate::identity::IdentityRegistration;
-use crate::rewards::StakingRewardLedger;
-use crate::system_ops::SystemOp;
-use crate::mtc_cqrp::{IndependentMirrorCosignature, MtcTlsHandshakeBundle, SignedMtcTreeHead};
+use crate::mtc_plants::{CertLifecycleStatus, CertRegistrySnapshot, CtCertRecord};
 use crate::p2p_node::SignedNodeAcmeAttestation;
 use crate::pki_chain::PkiBlockHeader;
 use crate::pq_vetkd::{
     AggregatedEncryptedVetKdShare, PqTransportPublicKey, PqVetKdCiphertext,
 };
+use crate::rewards::StakingRewardLedger;
 use crate::shamir::NodeId;
-use crate::smt_ct::{CertLifecycleStatus, CtCertRecord, SmtTreeSnapshot};
 use crate::storage::DevnetKeystoreFile;
+use crate::system_ops::SystemOp;
 use crate::x509::{from_pem, to_pem};
 use cbor2::Cbor;
 use serde::{de::DeserializeOwned, Serialize};
@@ -160,170 +158,7 @@ impl StableCodec for DevnetKeystoreFile {
 }
 
 // =============================================================================
-// 2. MTC Tree Head & TLS Handshake Bundle (persisted + public CBOR wire)
-// =============================================================================
-
-#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
-pub struct MirrorCosigRepr {
-    #[cbor(key = 1)]
-    pub witness_id: String,
-    #[cbor(key = 2)]
-    pub signature: ByteBuf,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
-pub struct SignedMtcTreeHeadRepr {
-    #[cbor(key = 1)]
-    pub origin: String,
-    #[cbor(key = 2)]
-    pub window_id: u64,
-    #[cbor(key = 3)]
-    pub finalized_block_height: u64,
-    #[cbor(key = 4)]
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub active_cert_count: u64,
-    #[cbor(key = 5)]
-    pub smt_root: Bytes32,
-    #[cbor(key = 6)]
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub fips_140_3_l3_hsm_attested: bool,
-    #[cbor(key = 7)]
-    pub hsm_attestation_mode: String,
-    #[cbor(key = 8)]
-    pub threshold_mldsa65_sig: ByteBuf,
-    #[cbor(key = 9)]
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub mirror_cosignatures: Vec<MirrorCosigRepr>,
-}
-
-impl SignedMtcTreeHeadRepr {
-    pub fn try_from_domain(value: &SignedMtcTreeHead) -> Result<Self, String> {
-        let mut cosigs = Vec::with_capacity(value.mirror_cosignatures.len());
-        for c in &value.mirror_cosignatures {
-            cosigs.push(MirrorCosigRepr {
-                witness_id: c.witness_id.clone(),
-                signature: decode_hex_buf(&c.signature_hex, "mirror_cosignatures.signature_hex")?,
-            });
-        }
-        Ok(Self {
-            origin: value.origin.clone(),
-            window_id: value.window_id,
-            finalized_block_height: value.finalized_block_height,
-            active_cert_count: value.active_cert_count as u64,
-            smt_root: decode_hex_array::<32>(&value.smt_root_hex, "smt_root_hex")?,
-            fips_140_3_l3_hsm_attested: value.fips_140_3_l3_hsm_attested,
-            hsm_attestation_mode: value.hsm_attestation_mode.clone(),
-            threshold_mldsa65_sig: decode_hex_buf(
-                &value.threshold_mldsa65_sig_hex,
-                "threshold_mldsa65_sig_hex",
-            )?,
-            mirror_cosignatures: cosigs,
-        })
-    }
-
-    pub fn into_domain(self) -> SignedMtcTreeHead {
-        SignedMtcTreeHead {
-            origin: self.origin,
-            window_id: self.window_id,
-            finalized_block_height: self.finalized_block_height,
-            active_cert_count: self.active_cert_count as usize,
-            smt_root_hex: hex::encode(*self.smt_root),
-            fips_140_3_l3_hsm_attested: self.fips_140_3_l3_hsm_attested,
-            hsm_attestation_mode: self.hsm_attestation_mode,
-            threshold_mldsa65_sig_hex: hex::encode(&self.threshold_mldsa65_sig),
-            mirror_cosignatures: self
-                .mirror_cosignatures
-                .into_iter()
-                .map(|c| IndependentMirrorCosignature {
-                    witness_id: c.witness_id,
-                    signature_hex: hex::encode(&c.signature),
-                })
-                .collect(),
-        }
-    }
-}
-
-impl StableCodec for SignedMtcTreeHead {
-    type Repr = SignedMtcTreeHeadRepr;
-
-    fn to_repr(&self) -> Result<Self::Repr, String> {
-        SignedMtcTreeHeadRepr::try_from_domain(self)
-    }
-
-    fn from_repr(repr: Self::Repr) -> Result<Self, String> {
-        let active_cert_count = u64_to_usize(repr.active_cert_count, "active_cert_count")?;
-        let mut head = repr.into_domain();
-        head.active_cert_count = active_cert_count;
-        Ok(head)
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
-pub struct MtcTlsHandshakeBundleRepr {
-    #[cbor(key = 1)]
-    pub tree_head_window_id: u64,
-    #[cbor(key = 2)]
-    pub issuer_ski: Bytes20,
-    #[cbor(key = 3)]
-    pub serial: ByteBuf,
-    #[cbor(key = 4)]
-    pub subject_dn: String,
-    #[cbor(key = 5)]
-    pub spki_sha256: Bytes32,
-    #[cbor(key = 6)]
-    pub logged_at_height: u64,
-    #[cbor(key = 7)]
-    pub updated_at_height: u64,
-    #[cbor(key = 8)]
-    pub expires_at_height: u64,
-    #[cbor(key = 9)]
-    pub compact_smt_proof_bytes: ByteBuf,
-}
-
-impl MtcTlsHandshakeBundleRepr {
-    pub fn try_from_domain(value: &MtcTlsHandshakeBundle) -> Result<Self, String> {
-        Ok(Self {
-            tree_head_window_id: value.tree_head_window_id,
-            issuer_ski: decode_hex_array::<20>(&value.issuer_ski_hex, "issuer_ski_hex")?,
-            serial: decode_hex_buf(&value.serial_hex, "serial_hex")?,
-            subject_dn: value.subject_dn.clone(),
-            spki_sha256: decode_hex_array::<32>(&value.spki_sha256_hex, "spki_sha256_hex")?,
-            logged_at_height: value.logged_at_height,
-            updated_at_height: value.updated_at_height,
-            expires_at_height: value.expires_at_height,
-            compact_smt_proof_bytes: value.compact_smt_proof_bytes.clone(),
-        })
-    }
-
-    pub fn into_domain(self) -> MtcTlsHandshakeBundle {
-        MtcTlsHandshakeBundle {
-            tree_head_window_id: self.tree_head_window_id,
-            issuer_ski_hex: hex::encode(*self.issuer_ski),
-            serial_hex: hex::encode(&self.serial),
-            subject_dn: self.subject_dn,
-            spki_sha256_hex: hex::encode(*self.spki_sha256),
-            logged_at_height: self.logged_at_height,
-            updated_at_height: self.updated_at_height,
-            expires_at_height: self.expires_at_height,
-            compact_smt_proof_bytes: self.compact_smt_proof_bytes,
-        }
-    }
-}
-
-impl StableCodec for MtcTlsHandshakeBundle {
-    type Repr = MtcTlsHandshakeBundleRepr;
-
-    fn to_repr(&self) -> Result<Self::Repr, String> {
-        MtcTlsHandshakeBundleRepr::try_from_domain(self)
-    }
-
-    fn from_repr(repr: Self::Repr) -> Result<Self, String> {
-        Ok(repr.into_domain())
-    }
-}
-
-// =============================================================================
-// 3. Chain Ledger State (`AccountState`, `SmtTreeSnapshot`, Receipts, Syscalls)
+// 3. Chain Ledger State (`AccountState`, `CertRegistrySnapshot`, Receipts, Syscalls)
 // =============================================================================
 
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
@@ -555,7 +390,7 @@ impl StableCodec for CtCertRecord {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
-pub struct SmtTreeSnapshotRepr {
+pub struct CertRegistrySnapshotRepr {
     #[cbor(key = 1)]
     pub block_height: u64,
     #[cbor(key = 2)]
@@ -566,21 +401,25 @@ pub struct SmtTreeSnapshotRepr {
     #[cbor(key = 4)]
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub revocation_dates: BTreeMap<Bytes32, String>,
+    #[cbor(key = 5)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mtc_entries: Vec<(u8, ByteBuf)>,
 }
 
-impl StableCodec for SmtTreeSnapshot {
-    type Repr = SmtTreeSnapshotRepr;
+impl StableCodec for CertRegistrySnapshot {
+    type Repr = CertRegistrySnapshotRepr;
 
     fn to_repr(&self) -> Result<Self::Repr, String> {
         let mut records = BTreeMap::new();
         for (k, v) in &self.records {
             records.insert(*k, v.to_repr()?);
         }
-        Ok(SmtTreeSnapshotRepr {
+        Ok(CertRegistrySnapshotRepr {
             block_height: self.block_height,
             expected_root: self.expected_root,
             records,
             revocation_dates: self.revocation_dates.iter().cloned().collect(),
+            mtc_entries: self.mtc_entries.clone(),
         })
     }
 
@@ -594,6 +433,7 @@ impl StableCodec for SmtTreeSnapshot {
             expected_root: repr.expected_root,
             records,
             revocation_dates: repr.revocation_dates.into_iter().collect(),
+            mtc_entries: repr.mtc_entries,
         })
     }
 }
@@ -921,7 +761,7 @@ impl StableCodec for QueuedThresholdSyscall {
                 caller_account: *caller_account,
                 enforced_scope: Some(enforced_scope.clone()),
                 identity: Some(identity.clone()),
-                ciphertext: Some(ciphertext.clone()),
+                ciphertext: ciphertext.clone(),
                 tpk: Some(tpk.clone()),
                 signer_quorum: Vec::new(),
                 serial_be: None,
@@ -966,7 +806,7 @@ impl StableCodec for QueuedThresholdSyscall {
                     .enforced_scope
                     .ok_or("VetKdDerive missing enforced_scope")?,
                 identity: repr.identity.ok_or("VetKdDerive missing identity")?,
-                ciphertext: repr.ciphertext.ok_or("VetKdDerive missing ciphertext")?,
+                ciphertext: repr.ciphertext,
                 tpk: repr.tpk.ok_or("VetKdDerive missing tpk")?,
                 paid_gas: repr.paid_gas,
                 execution: repr.execution,
@@ -1343,7 +1183,7 @@ pub struct ChainLedgerSnapshotRepr {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub cert_owners: BTreeMap<ByteBuf, AccountId>,
     #[cbor(key = 9)]
-    pub smt_snapshot: SmtTreeSnapshotRepr,
+    pub smt_snapshot: CertRegistrySnapshotRepr,
     #[cbor(key = 10)]
     pub next_call_id: u64,
     #[cbor(key = 32)]
@@ -1503,7 +1343,7 @@ impl StableCodec for ChainLedgerSnapshot {
             accounts,
             delegations: repr.delegations,
             cert_owners: repr.cert_owners.into_iter().collect(),
-            smt_snapshot: SmtTreeSnapshot::from_repr(repr.smt_snapshot)?,
+            smt_snapshot: CertRegistrySnapshot::from_repr(repr.smt_snapshot)?,
             next_call_id: repr.next_call_id,
             threshold_accounting: repr.threshold_accounting,
             threshold_history: repr.threshold_history,
@@ -1659,8 +1499,6 @@ pub struct GatewaySnapshotRepr {
     #[cbor(key = 4)]
     #[serde(default, skip_serializing_if = "is_empty_bytes")]
     pub latest_crl_der: ByteBuf,
-    #[cbor(key = 5)]
-    pub latest_mtc_tree_head: SignedMtcTreeHeadRepr,
     #[cbor(key = 6)]
     pub mtc_window_id: u64,
     #[cbor(key = 7)]
@@ -1707,6 +1545,10 @@ pub struct GatewaySnapshotRepr {
     #[cbor(key = 21)]
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub crl_this_update_unix: u64,
+    /// Persisted IETF PLANTS MTC order metadata (Standalone + Landmark-Relative assembly).
+    #[cbor(key = 22)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub issued_mtc_certs: Vec<IssuedMtcCertMeta>,
 }
 
 fn encode_chall_kind(kind: &str) -> Result<u8, String> {
@@ -1846,7 +1688,6 @@ impl StableCodec for GatewayPersistentSnapshot {
             root_cert_der: self.root_cert_der.clone(),
             ica_cert_der: self.ica_cert_der.clone(),
             latest_crl_der: self.latest_crl_der.clone(),
-            latest_mtc_tree_head: self.latest_mtc_tree_head.to_repr()?,
             mtc_window_id: self.mtc_window_id,
             next_vetkd_session: self.next_vetkd_session,
             sponsor_accounts: self.sponsor_accounts.iter().cloned().collect(),
@@ -1861,6 +1702,7 @@ impl StableCodec for GatewayPersistentSnapshot {
             chain_snapshot: self.chain_snapshot.to_repr()?,
             last_crl_number: self.last_crl_number,
             crl_this_update_unix: self.crl_this_update_unix,
+            issued_mtc_certs: self.issued_mtc_certs.clone(),
         })
     }
 
@@ -1975,7 +1817,6 @@ impl StableCodec for GatewayPersistentSnapshot {
             root_cert_der: repr.root_cert_der,
             ica_cert_der: repr.ica_cert_der,
             latest_crl_der: repr.latest_crl_der,
-            latest_mtc_tree_head: SignedMtcTreeHead::from_repr(repr.latest_mtc_tree_head)?,
             mtc_window_id: repr.mtc_window_id,
             next_vetkd_session: repr.next_vetkd_session,
             sponsor_accounts: repr.sponsor_accounts.into_iter().collect(),
@@ -1990,6 +1831,7 @@ impl StableCodec for GatewayPersistentSnapshot {
             chain_snapshot: ChainLedgerSnapshot::from_repr(repr.chain_snapshot)?,
             last_crl_number: repr.last_crl_number,
             crl_this_update_unix: repr.crl_this_update_unix,
+            issued_mtc_certs: repr.issued_mtc_certs,
         })
     }
 }

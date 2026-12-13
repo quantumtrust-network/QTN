@@ -12,15 +12,14 @@
 use crate::account_id::AccountId;
 use crate::csr::verify_and_extract_x509_cert_serial_and_pk;
 use crate::dkg::{run_distributed_keygen, PqKeyTranscript, ReplicaState};
-use crate::mtc_cqrp::DEFAULT_LEAF_VALIDITY_BLOCKS;
+use crate::mtc_plants::{
+    cert_smt_key, CertLifecycleStatus, CertRegistryLedger, CtCertRecord, Hash256,
+    DEFAULT_LEAF_VALIDITY_BLOCKS,
+};
 use crate::ring::{hedged_rng, subseed_rng, PK_BYTES, SIG_BYTES};
 use crate::shamir::{validate_signer_set, NodeId};
 use crate::signer::{
     evaluate_single_slot_shares, replica_create_single_slot_share, ThresholdSignError,
-};
-use crate::smt_ct::{
-    cert_smt_key, CertLifecycleStatus, CompressedSmtProof, CtCertRecord, Hash256,
-    SparseMerklePkiTree,
 };
 use crate::stash::{NonceSamplingMode, PqPreSignatureStash, PRESIG_BUNDLE_SLOTS_V3};
 use crate::time_util::{
@@ -265,7 +264,6 @@ pub struct IssuedPkiCertificate {
     pub subject_dn: String,
     pub cert_der: Vec<u8>,
     pub smt_key: Hash256,
-    pub smt_proof: CompressedSmtProof,
     pub logged_at_height: u64,
     pub expires_at_height: u64,
     pub winning_bundle_slot: usize,
@@ -478,7 +476,7 @@ pub enum RootTrack {
 
 pub struct QuantumTrustPkiBlockchain {
     pub height: u64,
-    pub smt_ct: SparseMerklePkiTree,
+    pub cert_registry: CertRegistryLedger,
     pub blocks: Vec<PkiBlockHeader>,
     /// Heap-allocated (large lattice transcripts) to keep stack usage small.
     pub root_ca: Box<ThresholdCaCommittee>,
@@ -594,7 +592,7 @@ impl QuantumTrustPkiBlockchain {
         mut root_ca: Box<ThresholdCaCommittee>,
         ica_apac: Box<ThresholdCaCommittee>,
     ) -> Result<Self, String> {
-        let mut smt_ct = SparseMerklePkiTree::new();
+        let mut cert_registry = CertRegistryLedger::new();
         let mut serial_rng = hedged_rng("pki/genesis-serials", &[]);
         let root_serial = generate_random_serial_16(&mut serial_rng);
         let ica_serial = generate_random_serial_16(&mut serial_rng);
@@ -602,8 +600,7 @@ impl QuantumTrustPkiBlockchain {
             Self::genesis_records(&root_ca, &ica_apac, &root_serial, &ica_serial);
 
         // --- Block #1: Root CA Genesis Certificate (10-year root) ---
-        let root_state_1 = smt_ct.upsert_record(root_smt_key, root_rec, 1);
-        let root_proof = smt_ct.generate_proof(&root_smt_key);
+        let root_state_1 = cert_registry.upsert_record(root_smt_key, root_rec, 1);
         let mut blocks = vec![Self::header(1, root_state_1, 1)];
 
         let ca_not_before = x509_offset_days_utc(-1);
@@ -624,15 +621,13 @@ impl QuantumTrustPkiBlockchain {
             uri_sans: vec![],
             crl_dp_url: None,
             ca_issuers_url: None,
-            smt_ct_proof_bytes: Some(root_proof.to_bytes()),
         });
         let root_quorum: Vec<NodeId> = (1..=root_ca.transcript.threshold as u32).collect();
         let (root_sig, _) = root_ca.threshold_sign_x509_tbs(&root_quorum, &root_tbs)?;
         let root_cert_der = assemble_x509_certificate_der(&root_tbs, &root_sig);
 
         // --- Block #2: Root CA Signs Intermediate CA Certificate (5-year ICA) ---
-        let root_state_2 = smt_ct.upsert_record(ica_smt_key, ica_rec, 2);
-        let ica_proof = smt_ct.generate_proof(&ica_smt_key);
+        let root_state_2 = cert_registry.upsert_record(ica_smt_key, ica_rec, 2);
         blocks.push(Self::header(2, root_state_2, 2));
 
         let ica_tbs = build_tbs_certificate_der(&TbsCertParams {
@@ -649,14 +644,13 @@ impl QuantumTrustPkiBlockchain {
             uri_sans: vec![],
             crl_dp_url: Some(DEFAULT_PUBLIC_ROOT_CRL_URL.to_string()),
             ca_issuers_url: None,
-            smt_ct_proof_bytes: Some(ica_proof.to_bytes()),
         });
         let (ica_sig, _) = root_ca.threshold_sign_x509_tbs(&root_quorum, &ica_tbs)?;
         let ica_cert_der = assemble_x509_certificate_der(&ica_tbs, &ica_sig);
 
         Ok(Self {
             height: 2,
-            smt_ct,
+            cert_registry,
             blocks,
             root_ca,
             ica_apac,
@@ -686,12 +680,12 @@ impl QuantumTrustPkiBlockchain {
         }
         let (root_rec, root_smt_key, ica_rec, ica_smt_key) =
             Self::genesis_records(&root_ca, &ica_apac, &root_serial, &ica_serial);
-        let mut smt_ct = SparseMerklePkiTree::new();
-        let r1 = smt_ct.upsert_record(root_smt_key, root_rec, 1);
-        let r2 = smt_ct.upsert_record(ica_smt_key, ica_rec, 2);
+        let mut cert_registry = CertRegistryLedger::new();
+        let r1 = cert_registry.upsert_record(root_smt_key, root_rec, 1);
+        let r2 = cert_registry.upsert_record(ica_smt_key, ica_rec, 2);
         Ok(Self {
             height: 2,
-            smt_ct,
+            cert_registry,
             blocks: vec![Self::header(1, r1, 1), Self::header(2, r2, 2)],
             root_ca,
             ica_apac,
@@ -778,7 +772,7 @@ impl QuantumTrustPkiBlockchain {
             return Err("CA/B BR §7.1 requires serial numbers with >= 64 bits (>= 8 bytes)".into());
         }
 
-        // 2. Commit Precertificate Record to Sparse Merkle CT State Tree with committed expiry
+        // 2. Commit Precertificate Record to CertRegistryLedger with committed expiry
         self.height += 1;
         let logged_at = self.height;
         let expires_at = logged_at + DEFAULT_LEAF_VALIDITY_BLOCKS;
@@ -792,16 +786,9 @@ impl QuantumTrustPkiBlockchain {
             expires_at_height: expires_at,
             status: CertLifecycleStatus::Active,
         };
-        let state_root = self.smt_ct.upsert_record(smt_key, rec, logged_at);
-        let smt_proof = self.smt_ct.generate_proof(&smt_key);
-
-        let active = self
-            .smt_ct
-            .records
-            .values()
-            .filter(|r| r.status == CertLifecycleStatus::Active)
-            .count();
-        let revoked = self.smt_ct.records.len() - active;
+        let state_root = self.cert_registry.upsert_record(smt_key, rec, logged_at);
+        let active = self.cert_registry.active_count() as usize;
+        let revoked = self.cert_registry.revoked_count() as usize;
         self.blocks.push(PkiBlockHeader {
             height: logged_at,
             smt_ct_state_root: ByteArray::new(state_root),
@@ -825,7 +812,6 @@ impl QuantumTrustPkiBlockchain {
             uri_sans: vec![],
             crl_dp_url: Some(DEFAULT_PUBLIC_CRL_URL.to_string()),
             ca_issuers_url: Some(DEFAULT_PUBLIC_ICA_URL.to_string()),
-            smt_ct_proof_bytes: Some(smt_proof.to_bytes()),
         });
 
         // 4. Execute `9-of-13` Threshold `ML-DSA-65` Signature (`ctx = b""`)
@@ -843,38 +829,30 @@ impl QuantumTrustPkiBlockchain {
             subject_dn: subject_dn.display_dn(),
             cert_der,
             smt_key,
-            smt_proof,
             logged_at_height: logged_at,
             expires_at_height: expires_at,
             winning_bundle_slot: winning_slot,
         })
     }
 
-    /// Revokes a certificate in the Sparse Merkle State Tree and signs an RFC 5280 X.509v2 CRL,
+    /// Revokes a certificate in `CertRegistryLedger` and signs an RFC 5280 X.509v2 CRL,
     /// preserving every previously revoked certificate's original `revocationDate`.
     pub fn revoke_and_issue_crl(
         &mut self,
         serial_be: &[u8],
         reason_code: u8,
         revocation_utc: &str,
-    ) -> Result<(CompressedSmtProof, Vec<u8>), String> {
+    ) -> Result<Vec<u8>, String> {
         self.height += 1;
         let smt_key = cert_smt_key(&self.ica_apac.ski, serial_be);
-        let state_root = self.smt_ct.revoke_certificate_at(
+        let state_root = self.cert_registry.revoke_certificate_at(
             &smt_key,
             reason_code,
             revocation_utc,
             self.height,
         )?;
-        let rev_proof = self.smt_ct.generate_proof(&smt_key);
-
-        let active = self
-            .smt_ct
-            .records
-            .values()
-            .filter(|r| r.status == CertLifecycleStatus::Active)
-            .count();
-        let revoked_count = self.smt_ct.records.len() - active;
+        let active = self.cert_registry.active_count() as usize;
+        let revoked_count = self.cert_registry.revoked_count() as usize;
         self.blocks.push(PkiBlockHeader {
             height: self.height,
             smt_ct_state_root: ByteArray::new(state_root),
@@ -883,13 +861,13 @@ impl QuantumTrustPkiBlockchain {
         });
 
         let mut revoked_entries = Vec::new();
-        for (key, rec) in &self.smt_ct.records {
+        for (key, rec) in &self.cert_registry.records {
             if *key != cert_smt_key(&self.ica_apac.ski, &rec.serial_bytes) {
                 continue;
             }
             if let CertLifecycleStatus::Revoked { reason_code: rc } = rec.status {
                 let orig_date = self
-                    .smt_ct
+                    .cert_registry
                     .revocation_dates
                     .get(key)
                     .cloned()
@@ -917,6 +895,6 @@ impl QuantumTrustPkiBlockchain {
             .threshold_sign_x509_tbs(&signer_set, &tbs_crl)?;
         let crl_der = assemble_x509_crl_der(&tbs_crl, &crl_sig);
 
-        Ok((rev_proof, crl_der))
+        Ok(crl_der)
     }
 }

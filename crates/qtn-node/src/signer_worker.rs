@@ -158,7 +158,7 @@ impl<E: Context> IsolatedSignerVault<E> {
             master: mpk,
             scope: enforced_scope,
             identity,
-            ct: ciphertext,
+            ct: ciphertext.as_ref(),
             tpk,
             versions: &auth.state.pair_versions,
         };
@@ -883,7 +883,7 @@ impl<E: Context> IsolatedSignerVault<E> {
             master: mpk,
             scope: enforced_scope,
             identity,
-            ct: ciphertext,
+            ct: ciphertext.as_ref(),
             tpk,
             versions: &auth.state.pair_versions,
         };

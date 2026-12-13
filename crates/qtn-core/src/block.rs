@@ -6,7 +6,7 @@
 use crate::account_id::AccountId;
 use crate::chain_kernel::{hash_str, SignedPasskeyTx, ThresholdSyscallReceipt};
 use crate::fast_plane::{ConsensusBlockSignature, ConsensusPublicKey, ConsensusPurpose};
-use crate::smt_ct::Hash256;
+use crate::mtc_plants::Hash256;
 use crate::system_ops::{compute_system_ops_root, GatewayFeeRecord, SystemOp};
 use cbor2::Cbor;
 use sha3::Sha3_256;

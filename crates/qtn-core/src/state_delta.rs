@@ -16,9 +16,9 @@ use crate::chain_kernel::{
 };
 use crate::committee::{CommitteeEpochState, L2SignerRegistration, ThresholdKeySlot};
 use crate::identity::IdentityRegistration;
+use crate::mtc_plants::{CtCertRecord, Hash256, MtcCaTrack, MtcLogEntry};
 use crate::pq_vetkd::PqVetKdMasterPublicKey;
 use crate::rewards::StakingRewardBalance;
-use crate::smt_ct::{CtCertRecord, Hash256};
 use crate::stable_codec::{from_compact_slice, to_canonical_compact_vec};
 use crate::system_ops::SystemOp;
 use crate::x509::DistinguishedName;
@@ -806,6 +806,8 @@ pub struct StateDelta {
     pub completed_receipts: BTreeMap<u64, Option<ThresholdSyscallReceipt>>,
     pub pending_system_ops: BTreeMap<u64, Option<SystemOp>>,
     pub appended_ct_records: Vec<CtCertRecord>,
+    /// Ordered dual-track IETF PLANTS `MtcLogEntry` leaves appended in this block (`W4.2`).
+    pub appended_mtc_entries: Vec<(MtcCaTrack, MtcLogEntry)>,
 }
 
 impl StateDelta {

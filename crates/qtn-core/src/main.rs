@@ -9,14 +9,21 @@ use qtn_core::chain_kernel::{
     CosePasskeyAlg, PasskeyCredential, SystemPrimitivePayload, ThresholdSyscallReceipt,
     ACCOUNT_STAKE_BOND_UQTN, MICRO_QTN,
 };
-use qtn_core::mtc_cqrp::{issue_threshold_mtc_tree_head, MtcTlsHandshakeBundle};
+use qtn_core::mtc_plants::{
+    assemble_landmark_relative_mtc_x509_der, assemble_standalone_mtc_x509_der,
+    build_unsigned_mtc_ca_certificate_der, sign_cosigned_subtree_mldsa65, verify_mtc_certificate,
+    CosignedSubtree, MtcAuthMode, MtcCaCertificateParams, MtcCaTrack, MtcCosignerPolicy,
+    MtcCosignerSigAlg, MtcCosignature, MtcLogEntry, MtcVerifierContext, TbsCertLogEntryParams,
+    TrustAnchorId, TrustedCosignerKey, DER_ALG_ID_ML_DSA_65, MTC_MAX_SERIAL, MTC_MIN_SERIAL,
+    QTN_DEFAULT_PEN,
+};
 use qtn_core::pki_chain::{DAcmeReplicaAttestation, QuantumTrustPkiBlockchain};
 use qtn_core::pq_vetkd::{
     client_decrypt_with_vetkd_share, generate_transport_keypair, pq_vetkd_encrypt,
 };
 use qtn_core::ring::os_seeded_rng;
 use qtn_core::system_ops::SystemOp;
-use qtn_core::time_util::x509_now_utc;
+use qtn_core::time_util::{unix_now_secs, x509_now_utc};
 use qtn_core::x509::{encode_spki_ml_dsa_65, to_pem, DistinguishedName};
 use rand::RngExt;
 use sha2::{Digest, Sha256};
@@ -90,49 +97,171 @@ fn export_quantumtrust_webpki_and_mtc_artifacts() {
         .unwrap();
 
     let rev_utc = x509_now_utc();
-    let (_, crl_der) = pki
+    let crl_der = pki
         .revoke_and_issue_crl(&leaf_revoked.serial_be, 1, &rev_utc)
         .unwrap();
 
-    // Issue Chrome 2027 CQRP MTC Signed Window Tree Head (`11-of-16` Root Quorum)
-    // + 2 independent mirror/HSM standard ML-DSA-65 cosignatures!
-    let root_quorum: Vec<u32> = (1..=11).collect();
-    let mut mtc_th = issue_threshold_mtc_tree_head(
-        &mut pki.root_ca,
-        &root_quorum,
-        1,
-        pki.height,
-        &pki.smt_ct,
+    // Issue standard IETF PLANTS (`draft-ietf-plants-merkle-tree-certs-09`) Track A (`<PEN>.1`)
+    // unsigned RFC 9925 CA Trust Anchor + Standalone MTC + 0-signature Landmark-Relative MTC:
+    let now_unix = unix_now_secs();
+    let track_a = MtcCaTrack::TrackAPublicWebPki;
+    let ca_id = track_a.ca_id(QTN_DEFAULT_PEN);
+    let (ca_pk, ca_sk) = keygen_ml_dsa_65(&mut rng);
+    let ca_der = build_unsigned_mtc_ca_certificate_der(&MtcCaCertificateParams {
+        ca_id: ca_id.clone(),
+        cosigner_alg: MtcCosignerSigAlg::MlDsa65,
+        cosigner_public_key: ca_pk.into_bytes().to_vec(),
+        serial_number: 1,
+        not_before_unix: now_unix.saturating_sub(86_400),
+        not_after_unix: now_unix + 365 * 86_400,
+        min_serial: MTC_MIN_SERIAL,
+        max_serial: MTC_MAX_SERIAL,
+    })
+    .expect("build unsigned MTC CA cert");
+    let (m1_pk, m1_sk) = keygen_ml_dsa_65(&mut rng);
+    let (m2_pk, m2_sk) = keygen_ml_dsa_65(&mut rng);
+    let m1_id = TrustAnchorId::from_arc_list(&[56_556, 1]).unwrap();
+    let m2_id = TrustAnchorId::from_arc_list(&[56_557, 1]).unwrap();
+    let active_spki_der = encode_spki_ml_dsa_65(&active_pk);
+    let tbs_entry = (TbsCertLogEntryParams {
+        issuer_ca_id: ca_id.clone(),
+        track: track_a,
+        not_before_unix: now_unix.saturating_sub(60),
+        not_after_unix: now_unix + 7 * 86_400 - 61,
+        common_name: "mail.dmsg.net".into(),
+        dns_sans: vec!["mail.dmsg.net".into(), "pki.quantumtrust.network".into()],
+        ip_sans: vec![],
+        uri_sans: vec![],
+        email_sans: vec![],
+        spki_alg_tlv: DER_ALG_ID_ML_DSA_65.to_vec(),
+        spki_sha256: active_spki_hash,
+        subject_key_id: None,
+        authority_key_id: None,
+        aia_ca_issuers_url: None,
+    })
+    .encode_entry()
+    .expect("encode MTC log entry");
+    let (log_no, idx, _serial_u64) = pki
+        .cert_registry
+        .append_mtc_entry(track_a, &MtcLogEntry::new_tbs_cert(tbs_entry.clone()), pki.height)
+        .expect("append MTC entry");
+    let mtc_cp = pki
+        .cert_registry
+        .mtc_logs
+        .current_log_mut(track_a)
+        .mint_checkpoint(now_unix, |sub: &CosignedSubtree| {
+            let mut out = Vec::with_capacity(3);
+            for (cid, sk) in [(&ca_id, &ca_sk), (&m1_id, &m1_sk), (&m2_id, &m2_sk)] {
+                let mut target = sub.clone();
+                target.cosigner_id = cid.clone();
+                let sig = sign_cosigned_subtree_mldsa65(sk, &target)?;
+                out.push(MtcCosignature {
+                    cosigner_id: cid.clone(),
+                    signature: sig.into(),
+                });
+            }
+            Ok(out)
+        })
+        .expect("mint MTC checkpoint");
+    let (cov_sub, cov_sigs) = mtc_cp.covering_for_index(idx).unwrap();
+    let inc_proof = pki
+        .cert_registry
+        .mtc_logs
+        .current_log(track_a)
+        .build_inclusion_proof(cov_sub.start, cov_sub.end, idx)
+        .unwrap();
+    let standalone_mtc_der = assemble_standalone_mtc_x509_der(
+        &tbs_entry,
+        Vec::new(),
+        log_no,
+        idx,
+        &active_spki_der,
+        cov_sub.start,
+        cov_sub.end,
+        inc_proof,
+        cov_sigs.to_vec(),
     )
-    .expect("threshold MTC tree head");
-    let mut witness_pks = BTreeMap::new();
-    for wid in ["mirror-eu-1.example", "mirror-us-1.example"] {
-        let (wpk, wsk) = keygen_ml_dsa_65(&mut rng);
-        mtc_th.add_mirror_cosignature(wid, &wsk).unwrap();
-        witness_pks.insert(wid.to_string(), wpk.into_bytes());
-    }
-    mtc_th.verify_mirror_cosignatures(&witness_pks, 2).unwrap();
-    let mtc_cbor = mtc_th.to_cbor_bytes().unwrap();
+    .expect("assemble Standalone MTC");
+    let _lm_rec = pki
+        .cert_registry
+        .mtc_logs
+        .current_log_mut(track_a)
+        .allocate_landmark(now_unix, 47 * 86_400)
+        .unwrap()
+        .unwrap();
+    let (_, lm_sub) = pki
+        .cert_registry
+        .mtc_logs
+        .current_log(track_a)
+        .landmarks
+        .select_landmark_subtree_for_index(idx)
+        .unwrap();
+    let lm_inc = pki
+        .cert_registry
+        .mtc_logs
+        .current_log(track_a)
+        .build_inclusion_proof(lm_sub.start, lm_sub.end, idx)
+        .unwrap();
+    let landmark_mtc_der = assemble_landmark_relative_mtc_x509_der(
+        &tbs_entry,
+        Vec::new(),
+        log_no,
+        idx,
+        &active_spki_der,
+        lm_sub.start,
+        lm_sub.end,
+        lm_inc,
+    )
+    .expect("assemble 0-signature Landmark-Relative MTC");
 
-    let mtc_proof = pki.smt_ct.generate_proof(&leaf_active.smt_key);
-    let mtc_bundle = MtcTlsHandshakeBundle {
-        tree_head_window_id: 1,
-        issuer_ski_hex: hex::encode(pki.ica_apac.ski),
-        serial_hex: hex::encode(&leaf_active.serial_be),
-        subject_dn: leaf_active.subject_dn.clone(),
-        spki_sha256_hex: hex::encode(active_spki_hash),
-        logged_at_height: leaf_active.logged_at_height,
-        updated_at_height: leaf_active.logged_at_height,
-        expires_at_height: leaf_active.expires_at_height,
-        compact_smt_proof_bytes: mtc_proof.to_bytes().into(),
-    };
-    mtc_bundle
-        .verify_for_chrome_cqrs(
-            &pki.root_ca.transcript.pk_bytes,
-            &mtc_th,
-            &pki.smt_ct.empty_hashes,
-        )
-        .expect("MTC bundle self-check");
+    let mirrors = vec![
+        TrustedCosignerKey {
+            cosigner_id: m1_id,
+            operator_org_id: "mirror-eu-1.example".into(),
+            is_ca_cosigner: false,
+            sig_alg: MtcCosignerSigAlg::MlDsa65,
+            public_key_bytes: m1_pk.into_bytes().to_vec(),
+        },
+        TrustedCosignerKey {
+            cosigner_id: m2_id,
+            operator_org_id: "mirror-us-1.example".into(),
+            is_ca_cosigner: false,
+            sig_alg: MtcCosignerSigAlg::MlDsa65,
+            public_key_bytes: m2_pk.into_bytes().to_vec(),
+        },
+    ];
+    let ctx_standalone = MtcVerifierContext::from_ca_certificate_der(
+        &ca_der,
+        track_a,
+        MtcCosignerPolicy::track_a_cqrp(),
+        track_a.default_max_lifetime_secs(),
+        mirrors.clone(),
+        Vec::new(),
+        Vec::new(),
+    )
+    .unwrap();
+    let v_sa = verify_mtc_certificate(&standalone_mtc_der, &ctx_standalone, now_unix).unwrap();
+    assert!(matches!(v_sa.auth_mode, MtcAuthMode::StandaloneCosigned { .. }));
+
+    let active_lms = pki
+        .cert_registry
+        .mtc_logs
+        .current_log(track_a)
+        .landmarks
+        .active_trusted_subtrees(now_unix);
+    let ctx_lm = MtcVerifierContext::from_ca_certificate_der(
+        &ca_der,
+        track_a,
+        MtcCosignerPolicy::track_a_cqrp(),
+        track_a.default_max_lifetime_secs(),
+        mirrors,
+        active_lms,
+        Vec::new(),
+    )
+    .unwrap();
+    let v_lm = verify_mtc_certificate(&landmark_mtc_der, &ctx_lm, now_unix).unwrap();
+    assert!(matches!(v_lm.auth_mode, MtcAuthMode::LandmarkRelative { .. }));
+    let mtc_cbor = cbor2::to_canonical_vec(&mtc_cp).unwrap();
 
     fs::create_dir_all("certs_out").unwrap();
     fs::write("certs_out/root_ca.der", &pki.root_cert_der).unwrap();
@@ -161,37 +290,28 @@ fn export_quantumtrust_webpki_and_mtc_artifacts() {
     .unwrap();
     fs::write("certs_out/ica_apac.crl.der", &crl_der).unwrap();
     fs::write("certs_out/ica_apac.crl.pem", to_pem("X509 CRL", &crl_der)).unwrap();
+    fs::write("certs_out/mtc_track_a_ca.der", &ca_der).unwrap();
+    fs::write("certs_out/mtc_track_a_ca.pem", to_pem("CERTIFICATE", &ca_der)).unwrap();
+    fs::write("certs_out/mtc_standalone.der", &standalone_mtc_der).unwrap();
     fs::write(
-        "certs_out/mtc_tree_head.json",
-        serde_json::to_vec_pretty(&serde_json::json!({
-            "version": "0.5.0-devnet-prototype",
-            "rootPublicKeyHex": hex::encode(pki.root_ca.transcript.pk_bytes),
-            "mirrorWitnessPublicKeysHex": witness_pks
-                .iter()
-                .map(|(k, v)| (k.clone(), hex::encode(v)))
-                .collect::<BTreeMap<String, String>>(),
-            "signedTreeHead": mtc_th,
-            "sampleHandshakeBundle": mtc_bundle,
-            "demoProofBytes": mtc_bundle.compact_smt_proof_bytes.len(),
-            "estimatedProofBytesAt1MCerts": 748,
-            "canonicalCborBytes": mtc_cbor.len(),
-        }))
-        .unwrap(),
+        "certs_out/mtc_standalone.pem",
+        to_pem("CERTIFICATE", &standalone_mtc_der),
     )
     .unwrap();
-    fs::write("certs_out/mtc_tree_head.cbor", &mtc_cbor).unwrap();
+    fs::write("certs_out/mtc_landmark.der", &landmark_mtc_der).unwrap();
     fs::write(
-        "certs_out/mtc_bundle.cbor",
-        mtc_bundle.to_cbor_bytes().unwrap(),
+        "certs_out/mtc_landmark.pem",
+        to_pem("CERTIFICATE", &landmark_mtc_der),
     )
     .unwrap();
+    fs::write("certs_out/mtc_checkpoint.cbor", &mtc_cbor).unwrap();
 
     println!(
-        "[CQRP MTC Window #1 Certified]  Origin={} | DemoProof={} B (~748 B @ 1M certs) | CBOR={} B | Cosigs=2 | HSM={}",
-        mtc_th.origin,
-        mtc_bundle.compact_smt_proof_bytes.len(),
+        "[IETF PLANTS MTC Track A Certified] Log={} | Standalone={} B | LandmarkRelative={} B (0 sigs) | CheckpointCBOR={} B",
+        log_no,
+        standalone_mtc_der.len(),
+        landmark_mtc_der.len(),
         mtc_cbor.len(),
-        mtc_th.hsm_attestation_mode
     );
 }
 

@@ -230,7 +230,7 @@ fn authorized_derivation_is_delivered_once_and_replays_without_l2() {
         master: &master,
         scope: &scope,
         identity: &identity,
-        ct: &ct,
+        ct: Some(&ct),
         tpk: &tpk,
         versions: &versions,
     };

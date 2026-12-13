@@ -195,7 +195,7 @@ fn derive_key() -> Check {
         master: &new,
         scope,
         identity,
-        ct: &ct,
+        ct: Some(&ct),
         tpk: &tpk,
         versions: &versions,
     };

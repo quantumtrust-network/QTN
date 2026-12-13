@@ -39,11 +39,6 @@ pub const OID_KP_SERVER_AUTH: &[u8] = &[0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03
 pub const OID_KP_CLIENT_AUTH: &[u8] = &[0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02];
 pub const OID_KP_EMAIL_PROTECTION: &[u8] = &[0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x04];
 
-/// Experimental prototype OID `1.3.6.1.4.1.56555.1.1` carrying the QuantumTrust Network
-/// Compressed Sparse Merkle CT Inclusion Proof (replace with registered IANA PEN before mainnet).
-pub const OID_EXT_QTN_SMT_PROOF: &[u8] =
-    &[0x2B, 0x06, 0x01, 0x04, 0x01, 0x83, 0xB9, 0x6B, 0x01, 0x01];
-
 /// Generates a CA/B Forum BR §7.1 compliant 16-byte positive random serial number (126 bits entropy).
 pub fn generate_random_serial_16<R: Rng>(rng: &mut R) -> Vec<u8> {
     let mut serial = [0u8; 16];
@@ -282,7 +277,6 @@ pub struct TbsCertParams {
     pub crl_dp_url: Option<String>,
     /// Optional RFC 5280 Authority Information Access `id-ad-caIssuers` URL (`1.3.6.1.5.5.7.1.1`).
     pub ca_issuers_url: Option<String>,
-    pub smt_ct_proof_bytes: Option<Vec<u8>>,
 }
 
 fn encode_x509_ext(oid: &[u8], critical: bool, extn_value_der: &[u8]) -> Vec<u8> {
@@ -456,15 +450,6 @@ pub fn build_tbs_certificate_der(params: &TbsCertParams) -> Vec<u8> {
         ]);
         let aia_val = der_seq(&[access_desc]);
         exts.push(encode_x509_ext(OID_EXT_AIA, false, &aia_val));
-    }
-
-    // 6. Embedded Sparse Merkle CT Inclusion Proof (experimental prototype OID)
-    if let Some(ref proof_bytes) = params.smt_ct_proof_bytes {
-        exts.push(encode_x509_ext(
-            OID_EXT_QTN_SMT_PROOF,
-            false,
-            &der_octet_string(proof_bytes),
-        ));
     }
 
     let exts_wrapper = der_tlv(0xA3, &der_seq(&exts));

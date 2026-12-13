@@ -13,6 +13,7 @@
 //!   and consistency proofs (verified against all Appendix C.1 & C.2 official test vectors).
 //! - **`W1B.4`**: [`verify`] — Mandatory clock-anchored 12-step MTC verifier (`<= 5 µs` Landmark fast path).
 
+pub mod ledger;
 pub mod subtree;
 pub mod tiled_log;
 pub mod verify;
@@ -37,6 +38,12 @@ use serde_bytes::{ByteArray, ByteBuf};
 use sha2::{Digest, Sha256};
 use std::net::IpAddr;
 
+pub use ledger::{
+    cert_smt_key, Bytes32, CertLifecycleStatus, CertRegistryLedger, CertRegistryOverlay,
+    CertRegistryRead, CertRegistrySnapshot, CertRegistryWrite, CtCertRecord, Hash256, MapRead,
+    MapWrite, OverlayMap, OverlaySet, RewardLedgerOverlay, CHROME_CQRP_SHORTLIVED_BLOCKS,
+    DEFAULT_LEAF_VALIDITY_BLOCKS,
+};
 pub use subtree::{
     build_subtree_consistency_proof_from_leaf_hashes,
     build_subtree_inclusion_proof_from_leaf_hashes, evaluate_subtree_inclusion_proof,
@@ -81,6 +88,11 @@ pub const OID_RDNA_UNSIGNED_RFC9925: &[u8] = &[0x2B, 0x06, 0x01, 0x05, 0x05, 0x0
 /// NIST CSOR OID for pure `id-ml-dsa-44` (`2.16.840.1.101.3.4.3.17`, RFC 9881).
 pub const OID_ML_DSA_44: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x11];
 
+/// Exact DER `AlgorithmIdentifier` for pure `ML-DSA-65` (`2.16.840.1.101.3.4.3.18`, parameters ABSENT; `13` bytes).
+pub const DER_ALG_ID_ML_DSA_65: [u8; 13] = [
+    0x30, 0x0B, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x12,
+];
+
 /// `ML-DSA-44` raw public key & signature byte sizes (FIPS 204).
 pub const ML_DSA_44_PK_BYTES: usize = 1_312;
 pub const ML_DSA_44_SIG_BYTES: usize = 2_420;
@@ -89,6 +101,14 @@ pub const ML_DSA_44_SIG_BYTES: usize = 2_420;
 pub const MTC_MIN_SERIAL: u64 = 1u64 << 48;
 /// Maximum allowed MTC serial number (`2^64 - 1`).
 pub const MTC_MAX_SERIAL: u64 = u64::MAX;
+/// Initial & maximum `log_number` partition for Track A (`<PEN>.1`, `1..=32768`) and Track B
+/// (`<PEN>.2`, `32769..=65535`), guaranteeing globally disjoint 64-bit MTC serial numbers across tracks.
+pub const TRACK_A_INITIAL_LOG_NUMBER: u16 = 1;
+pub const TRACK_A_MAX_LOG_NUMBER: u16 = 0x8000;
+pub const TRACK_B_INITIAL_LOG_NUMBER: u16 = 0x8001;
+pub const TRACK_B_MAX_LOG_NUMBER: u16 = u16::MAX;
+pub const TRACK_A_MAX_SERIAL: u64 = ((TRACK_B_INITIAL_LOG_NUMBER as u64) << 48) - 1;
+pub const TRACK_B_MIN_SERIAL: u64 = (TRACK_B_INITIAL_LOG_NUMBER as u64) << 48;
 /// Maximum tree size expressible by 48-bit `end` in `MTCProof` (`2^48 - 1`; `draft-09` §5.2 & §6.2).
 pub const MTC_MAX_TREE_SIZE: u64 = (1u64 << 48) - 1;
 /// Maximum zero-based entry index in an issuance log (`2^48 - 2`, since `end <= 2^48 - 1`).
@@ -237,6 +257,12 @@ impl TrustAnchorId {
         Ok(Self {
             bytes: ByteBuf::from(out),
         })
+    }
+
+    /// Alias for [`Self::from_arcs`].
+    #[inline]
+    pub fn from_arc_list(arcs: &[u64]) -> Result<Self, String> {
+        Self::from_arcs(arcs)
     }
 
     /// Parses dotted-decimal ASCII representation (e.g. `"56555.1"` or `"32473.1.0.1"`).
@@ -1001,6 +1027,92 @@ impl TbsCertificateLogEntry {
     pub fn issuer_ca_id(&self) -> Result<TrustAnchorId, String> {
         TrustAnchorId::from_pkix_dn_tlv(&self.issuer_tlv)
     }
+
+    /// Alias for [`Self::from_der_sequence`] (full outer `SEQUENCE` DER).
+    #[inline]
+    pub fn from_full_der(der_seq_bytes: &[u8]) -> Result<Self, String> {
+        Self::from_der_sequence(der_seq_bytes)
+    }
+
+    /// Validates this `TBSCertificateLogEntry` against `track` lifetime, `cA=FALSE`, SAN, and EKU
+    /// policy (enforced by independent Mirror Cosigners before cosigning any new log slice).
+    pub fn validate_for_track(&self, track: MtcCaTrack) -> Result<(), String> {
+        let (nb, na) = self.validity_unix()?;
+        if na < nb {
+            return Err("MTC_ENTRY_INVALID_VALIDITY_ORDER".into());
+        }
+        let lifetime = na.saturating_sub(nb).saturating_add(1);
+        if lifetime > track.default_max_lifetime_secs() {
+            return Err(format!(
+                "MTC_ENTRY_LIFETIME_EXCEEDS_TRACK_POLICY: {}s > {}s",
+                lifetime,
+                track.default_max_lifetime_secs()
+            ));
+        }
+        let mut r = DerReader::new(&self.tail_tlvs);
+        let mut exts_body_opt: Option<&[u8]> = None;
+        while !r.is_empty() {
+            let (tag, body, _) = r.next_tlv()?;
+            if tag == 0xA3 {
+                let mut er = DerReader::new(body);
+                let (seq, _) = er.expect_tag(0x30)?;
+                exts_body_opt = Some(seq);
+            }
+        }
+        let exts_seq = exts_body_opt.ok_or("MTC_ENTRY_MISSING_EXTENSIONS")?;
+        let mut er = DerReader::new(exts_seq);
+        let mut saw_san = false;
+        let mut saw_eku = false;
+        while !er.is_empty() {
+            let (ext_body, _) = er.expect_tag(0x30)?;
+            let (oid, _crit, val) = parse_x509_extension_seq(ext_body)?;
+            if oid == OID_EXT_BASIC_CONSTRAINTS {
+                let mut bcr = DerReader::new(val);
+                let (bc_seq, _) = bcr.expect_tag(0x30)?;
+                if !bc_seq.is_empty() {
+                    let mut s = DerReader::new(bc_seq);
+                    let (ca_bool, _) = s.expect_tag(0x01)?;
+                    if ca_bool != [0x00] {
+                        return Err("MTC_LEAF_BASIC_CONSTRAINTS_CA_MUST_BE_FALSE".into());
+                    }
+                }
+            } else if oid == OID_EXT_SAN {
+                saw_san = true;
+                let mut sr = DerReader::new(val);
+                let (gn_seq, _) = sr.expect_tag(0x30)?;
+                if gn_seq.is_empty() {
+                    return Err("MTC_ENTRY_EMPTY_SAN".into());
+                }
+                if track == MtcCaTrack::TrackAPublicWebPki {
+                    let mut gr = DerReader::new(gn_seq);
+                    while !gr.is_empty() {
+                        let (gn_tag, _, _) = gr.next_tlv()?;
+                        if gn_tag != 0x82 && gn_tag != 0x87 {
+                            return Err("MTC_TRACK_A_FORBIDS_NON_DNS_IP_SAN".into());
+                        }
+                    }
+                }
+            } else if oid == OID_EXT_EKU {
+                saw_eku = true;
+                if track == MtcCaTrack::TrackAPublicWebPki {
+                    let mut kr = DerReader::new(val);
+                    let (eku_seq, _) = kr.expect_tag(0x30)?;
+                    let mut or = DerReader::new(eku_seq);
+                    let (only_oid, _) = or.expect_tag(0x06)?;
+                    if !or.is_empty() || only_oid != OID_KP_SERVER_AUTH {
+                        return Err("MTC_TRACK_A_REQUIRES_PURE_SERVER_AUTH_EKU".into());
+                    }
+                }
+            }
+        }
+        if !saw_san {
+            return Err("MTC_ENTRY_MISSING_SAN".into());
+        }
+        if track == MtcCaTrack::TrackAPublicWebPki && !saw_eku {
+            return Err("MTC_TRACK_A_MISSING_EKU".into());
+        }
+        Ok(())
+    }
 }
 
 /// TLS-presentation `MTCLogEntry` (`draft-09` §5.2.1, max `65,535` bytes).
@@ -1031,6 +1143,11 @@ impl MtcLogEntry {
             extensions: Vec::new(),
             payload: MtcLogEntryPayload::TbsCertEntry(entry),
         }
+    }
+
+    #[inline]
+    pub fn new_tbs_cert(entry: TbsCertificateLogEntry) -> Self {
+        Self::tbs_cert(entry)
     }
 
     /// Encodes `MTCLogEntry` in exact `draft-09` §5.2.1 TLS presentation wire format.
@@ -1635,6 +1752,164 @@ pub fn assemble_standalone_mtc_x509_der(
     }
     let proof = MtcProof::new_canonical(extensions, start, end, inclusion_proof, cosignatures)?;
     assemble_mtc_x509_certificate_der(entry, log_number, index, spki_der, &proof)
+}
+
+/// Parameters for encoding a `TBSCertificateLogEntry` directly from a 32-byte `spki_sha256`
+/// commitment (used both by on-chain `RegisterMtcCert` and ACME `/acme/finalize/{id}`).
+#[derive(Clone, Debug)]
+pub struct TbsCertLogEntryParams {
+    pub issuer_ca_id: TrustAnchorId,
+    pub track: MtcCaTrack,
+    pub not_before_unix: u64,
+    pub not_after_unix: u64,
+    pub common_name: String,
+    pub dns_sans: Vec<String>,
+    pub ip_sans: Vec<IpAddr>,
+    pub uri_sans: Vec<String>,
+    pub email_sans: Vec<String>,
+    pub spki_alg_tlv: Vec<u8>,
+    pub spki_sha256: [u8; 32],
+    pub subject_key_id: Option<[u8; 20]>,
+    pub authority_key_id: Option<Vec<u8>>,
+    pub aia_ca_issuers_url: Option<String>,
+}
+
+impl TbsCertLogEntryParams {
+    pub fn encode_entry(&self) -> Result<TbsCertificateLogEntry, String> {
+        if self.not_after_unix < self.not_before_unix {
+            return Err("LEAF_INVALID_VALIDITY_WINDOW".into());
+        }
+        let mut alg_r = DerReader::new(&self.spki_alg_tlv);
+        let (alg_body, _) = alg_r.expect_tag(0x30)?;
+        if !alg_r.is_empty() {
+            return Err("TRAILING_BYTES_IN_SPKI_ALG_TLV".into());
+        }
+        validate_spki_alg_seq(alg_body)?;
+
+        let subject_der = crate::x509::DistinguishedName {
+            country: String::new(),
+            organization: String::new(),
+            common_name: self.common_name.clone(),
+        }
+        .to_der();
+
+        let version_tlv = der_tlv(0xA0, &der_uint_u64(2));
+        let issuer_tlv = self.issuer_ca_id.to_pkix_dn_der();
+        let validity_tlv = der_seq(&[
+            encode_x509_time(&format_x509_time_from_unix(self.not_before_unix)),
+            encode_x509_time(&format_x509_time_from_unix(self.not_after_unix)),
+        ]);
+
+        let ski: [u8; 20] = self
+            .subject_key_id
+            .unwrap_or_else(|| self.spki_sha256[..20].try_into().unwrap());
+        let aki_bytes: &[u8] = self
+            .authority_key_id
+            .as_deref()
+            .unwrap_or_else(|| self.issuer_ca_id.as_bytes());
+
+        let mut exts = Vec::with_capacity(7);
+        exts.push(encode_x509_ext(OID_EXT_BASIC_CONSTRAINTS, true, &der_seq(&[])));
+        exts.push(encode_x509_ext(
+            OID_EXT_KEY_USAGE,
+            true,
+            &der_bit_string(&[0x80], 7),
+        ));
+        exts.push(encode_x509_ext(OID_EXT_SKI, false, &der_octet_string(&ski)));
+        exts.push(encode_x509_ext(
+            OID_EXT_AKI,
+            false,
+            &der_seq(&[der_tlv(0x80, aki_bytes)]),
+        ));
+
+        let eku_oids: Vec<Vec<u8>> = match self.track {
+            MtcCaTrack::TrackAPublicWebPki => vec![der_oid(OID_KP_SERVER_AUTH)],
+            MtcCaTrack::TrackBSovereignAgent => {
+                vec![der_oid(OID_KP_SERVER_AUTH), der_oid(OID_KP_CLIENT_AUTH)]
+            }
+        };
+        exts.push(encode_x509_ext(OID_EXT_EKU, false, &der_seq(&eku_oids)));
+
+        let mut gns = Vec::new();
+        for email in &self.email_sans {
+            validate_ia5_san(email)?;
+            gns.push(der_tlv(0x81, email.as_bytes()));
+        }
+        for dns in &self.dns_sans {
+            validate_ia5_san(dns)?;
+            gns.push(der_tlv(0x82, dns.as_bytes()));
+        }
+        for uri in &self.uri_sans {
+            validate_ia5_san(uri)?;
+            gns.push(der_tlv(0x86, uri.as_bytes()));
+        }
+        for ip in &self.ip_sans {
+            match ip {
+                IpAddr::V4(v4) => gns.push(der_tlv(0x87, &v4.octets())),
+                IpAddr::V6(v6) => gns.push(der_tlv(0x87, &v6.octets())),
+            }
+        }
+        exts.push(encode_x509_ext(OID_EXT_SAN, false, &der_seq(&gns)));
+
+        if let Some(ref aia_url) = self.aia_ca_issuers_url {
+            let access_desc = der_seq(&[
+                der_oid(OID_AD_CA_ISSUERS),
+                der_tlv(0x86, aia_url.as_bytes()),
+            ]);
+            exts.push(encode_x509_ext(OID_EXT_AIA, false, &der_seq(&[access_desc])));
+        }
+
+        let exts_wrapper = der_tlv(0xA3, &der_seq(&exts));
+        let entry = TbsCertificateLogEntry {
+            version_tlv: ByteBuf::from(version_tlv),
+            issuer_tlv: ByteBuf::from(issuer_tlv),
+            validity_tlv: ByteBuf::from(validity_tlv),
+            subject_tlv: ByteBuf::from(subject_der),
+            spki_alg_tlv: ByteBuf::from(self.spki_alg_tlv.clone()),
+            spki_sha256: ByteArray::new(self.spki_sha256),
+            tail_tlvs: ByteBuf::from(exts_wrapper),
+        };
+        entry.validate_for_track(self.track)?;
+        Ok(entry)
+    }
+}
+
+/// Extracts `(serial_number_u64, ml_dsa_65_subject_pk)` from an `id-alg-mtcProof` X.509v3
+/// certificate DER (used alongside 12-step [`verify_mtc_certificate`] in `/acme/revoke-cert`).
+pub fn extract_mtc_x509_serial_and_mldsa65_pk(
+    cert_der: &[u8],
+) -> Result<(u64, [u8; PK_BYTES]), String> {
+    let mut top = DerReader::new(cert_der);
+    let (cert_seq, _) = top.expect_tag(0x30)?;
+    if !top.is_empty() {
+        return Err("TRAILING_BYTES_IN_MTC_CERTIFICATE".into());
+    }
+    let mut cr = DerReader::new(cert_seq);
+    let (tbs_body, _) = cr.expect_tag(0x30)?;
+    let (_, outer_alg_tlv) = cr.expect_tag(0x30)?;
+    if outer_alg_tlv != DER_ALG_ID_MTC_PROOF {
+        return Err("NOT_AN_MTC_PROOF_CERTIFICATE".into());
+    }
+    let mut tr = DerReader::new(tbs_body);
+    let _ = tr.expect_tag(0xA0)?;
+    let (serial_bytes, _) = tr.expect_tag(0x02)?;
+    let serial = parse_der_positive_u64(serial_bytes)?;
+    let (_, inner_alg_tlv) = tr.expect_tag(0x30)?;
+    if inner_alg_tlv != DER_ALG_ID_MTC_PROOF {
+        return Err("MTC_TBS_ALG_MISMATCH".into());
+    }
+    let _ = tr.expect_tag(0x30)?; // issuer
+    let _ = tr.expect_tag(0x30)?; // validity
+    let _ = tr.expect_tag(0x30)?; // subject
+    let (_, spki_tlv) = tr.expect_tag(0x30)?;
+    let (alg_tlv, key_bytes) = extract_spki_alg_and_key_bytes(spki_tlv)?;
+    if alg_tlv != DER_ALG_ID_ML_DSA_65 {
+        return Err("MTC_CERT_SPKI_NOT_ML_DSA_65".into());
+    }
+    let pk: [u8; PK_BYTES] = key_bytes
+        .try_into()
+        .map_err(|_| "INVALID_ML_DSA_65_PK_LEN_IN_MTC".to_string())?;
+    Ok((serial, pk))
 }
 
 /// Assembles a **0-signature Landmark-Relative MTC** (`draft-09` §6.4.4).

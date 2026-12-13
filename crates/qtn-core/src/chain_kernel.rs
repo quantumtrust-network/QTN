@@ -88,7 +88,13 @@ pub use crate::block::{
 };
 use crate::block::{block_tx_digests, hash_digest_list, replay_mismatch};
 use crate::csr::verify_and_extract_x509_cert_serial_and_pk;
-use crate::mtc_cqrp::{CHROME_CQRP_SHORTLIVED_BLOCKS, DEFAULT_LEAF_VALIDITY_BLOCKS};
+use crate::mtc_plants::{
+    cert_smt_key, CertLifecycleStatus, CertRegistryLedger, CertRegistryOverlay,
+    CertRegistrySnapshot, CertRegistryWrite, CtCertRecord, Hash256, MapRead, MapWrite, MtcCaTrack,
+    MtcLogEntry, OverlayMap, OverlaySet, RewardLedgerOverlay, TbsCertLogEntryParams,
+    CHROME_CQRP_SHORTLIVED_BLOCKS, DEFAULT_LEAF_VALIDITY_BLOCKS, DER_ALG_ID_ML_DSA_65,
+    QTN_DEFAULT_PEN,
+};
 use crate::p2p_node::{
     choose_live_signers, is_safe_acme_dns_identifier, slot_nonce_manifest_digest, slot_w1_digest,
     NetworkedP2pCluster, ReplicaFailure, WirePairwiseMaskOpening, WirePoly, WireSigShareBundle,
@@ -98,8 +104,8 @@ use crate::pki_chain::{
     DAcmeReplicaAttestation, RootTrack, DEFAULT_PUBLIC_CRL_URL, DEFAULT_PUBLIC_ICA_URL,
 };
 use crate::pq_vetkd::{
-    AggregatedEncryptedVetKdShare, PqTransportPublicKey,
-    PqVetKdCiphertext, PqVetKdMasterPublicKey,
+    AggregatedEncryptedVetKdShare, PqTransportPublicKey, PqVetKdCiphertext,
+    PqVetKdMasterPublicKey, VetKdIdentityScope,
 };
 use crate::ring::{
     compute_c_tilde, compute_mu, compute_tr, expand_a, high_bits_adjacent_count, high_bits_vec,
@@ -108,9 +114,6 @@ use crate::ring::{
 };
 use crate::shamir::{inv_mod_q, lagrange_coefficients, validate_signer_set, NodeId};
 use crate::signer::{evaluate_single_slot_shares, ThresholdSignError};
-use crate::smt_ct::{
-    cert_smt_key, CertLifecycleStatus, CtCertRecord, Hash256, SmtTreeSnapshot, SparseMerklePkiTree,
-};
 use crate::stash::{
     NoncePreprocessor, NonceSamplingMode, PqPreSignatureStash, PreSignatureBundlePublic,
     PRESIG_BUNDLE_SLOTS_V3,
@@ -120,8 +123,8 @@ use crate::time_util::{
     SHORTLIVED_LEAF_VALIDITY_DAYS,
 };
 use crate::x509::{
-    assemble_x509_certificate_der, derive_serial_16, encode_spki_ml_dsa_65,
-    validate_subscriber_revocation_reason, DistinguishedName, REVOCATION_REASON_SUPERSEDED,
+    assemble_x509_certificate_der, encode_spki_ml_dsa_65, validate_subscriber_revocation_reason,
+    DistinguishedName, REVOCATION_REASON_SUPERSEDED,
 };
 use cbor2::Cbor;
 use cose2::{iana as cose_iana, Error as CoseError, Key as CoseKey, Label as CoseLabel, Sign1Message};
@@ -978,6 +981,19 @@ pub enum SystemPrimitivePayload {
         #[cbor(key = 18)]
         tpk: PqTransportPublicKey,
     },
+    /// Ciphertext-free Module-MP12 offline `PQ-vetKD` V3 identity-key extraction across all three
+    /// [`VetKdIdentityScope`] authorization models (`AccountPrivate`, `VerifiedDomain`, `TimeLock`).
+    DeriveVetKdIdentityKey {
+        #[cbor(key = 80)]
+        scope: VetKdIdentityScope,
+        #[cbor(key = 81)]
+        sub_identity: String,
+        #[cbor(key = 18)]
+        tpk: PqTransportPublicKey,
+        #[cbor(key = 29)]
+        #[serde(default)]
+        dacme_attestations: Vec<DAcmeReplicaAttestation>,
+    },
     /// Registers a native or CQRP MTC leaf entry in the Sparse Merkle CT tree (`<= 100-day` expiry).
     /// Setting `shortlived = true` issues a 7-day CQRP entry (`2 Gas` vs `5 Gas` for 90-day).
     ///
@@ -1227,6 +1243,11 @@ fn hash_bytes(h: &mut Sha3_256, b: &[u8]) {
     sha3::Digest::update(h, b);
 }
 
+fn hash_tpk(h: &mut Sha3_256, tpk: &PqTransportPublicKey) {
+    sha3::Digest::update(h, *tpk.rho_tpk);
+    hash_bytes(h, &tpk.b_tpk_packed);
+}
+
 fn hash_vetkd_ct_and_tpk(h: &mut Sha3_256, ct: &PqVetKdCiphertext, tpk: &PqTransportPublicKey) {
     sha3::Digest::update(h, [ct.version]);
     hash_str(h, &ct.canister_scope);
@@ -1234,8 +1255,7 @@ fn hash_vetkd_ct_and_tpk(h: &mut Sha3_256, ct: &PqVetKdCiphertext, tpk: &PqTrans
     hash_bytes(h, &ct.kem_packed);
     hash_bytes(h, &ct.encrypted_payload);
     sha3::Digest::update(h, *ct.aead_tag);
-    sha3::Digest::update(h, *tpk.rho_tpk);
-    hash_bytes(h, &tpk.b_tpk_packed);
+    hash_tpk(h, tpk);
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
@@ -1394,6 +1414,22 @@ impl SignedPasskeyTx {
                 sha3::Digest::update(&mut h, [0x06]);
                 sha3::Digest::update(&mut h, unlock_height.to_be_bytes());
                 hash_vetkd_ct_and_tpk(&mut h, ciphertext, tpk);
+            }
+            SystemPrimitivePayload::DeriveVetKdIdentityKey {
+                scope,
+                sub_identity,
+                tpk,
+                dacme_attestations,
+            } => {
+                sha3::Digest::update(&mut h, [0x23]);
+                hash_str(&mut h, &scope.canonical_scope_string());
+                hash_str(&mut h, sub_identity);
+                hash_tpk(&mut h, tpk);
+                sha3::Digest::update(&mut h, (dacme_attestations.len() as u32).to_be_bytes());
+                for att in dacme_attestations {
+                    hash_bytes(&mut h, &att.canonical_message());
+                    hash_bytes(&mut h, &att.signature);
+                }
             }
             SystemPrimitivePayload::RegisterMtcCert {
                 root_track,
@@ -1998,7 +2034,8 @@ pub enum QueuedThresholdSyscall {
         #[cbor(key = 5)]
         identity: String,
         #[cbor(key = 6)]
-        ciphertext: PqVetKdCiphertext,
+        #[serde(default)]
+        ciphertext: Option<PqVetKdCiphertext>,
         #[cbor(key = 7)]
         tpk: PqTransportPublicKey,
         /// Prepaid Gas. Failure returns the unspent portion to the payer.
@@ -2051,7 +2088,16 @@ impl QueuedThresholdSyscall {
                 sha3::Digest::update(&mut h, caller_account);
                 hash_str(&mut h, enforced_scope);
                 hash_str(&mut h, identity);
-                hash_vetkd_ct_and_tpk(&mut h, ciphertext, tpk);
+                match ciphertext {
+                    Some(ct) => {
+                        sha3::Digest::update(&mut h, [1u8]);
+                        hash_vetkd_ct_and_tpk(&mut h, ct, tpk);
+                    }
+                    None => {
+                        sha3::Digest::update(&mut h, [0u8]);
+                        hash_tpk(&mut h, tpk);
+                    }
+                }
                 sha3::Digest::update(&mut h, paid_gas.to_be_bytes());
             }
             Self::ThresholdX509Sign {
@@ -2371,7 +2417,7 @@ pub struct ChainLedgerSnapshot {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cert_owners: Vec<(ByteBuf, AccountId)>,
     #[cbor(key = 9)]
-    pub smt_snapshot: SmtTreeSnapshot,
+    pub smt_snapshot: CertRegistrySnapshot,
     #[cbor(key = 32)]
     pub threshold_accounting: crate::threshold::Accounting,
     #[cbor(key = 33)]
@@ -2444,9 +2490,9 @@ pub struct ChainLedgerSnapshot {
 
 /// Rebinding a non-DNS identity supersedes the active record in the registry,
 /// including a Track B leaf. DNS-only ACME registrations are independent.
-pub fn supersede_identity_record(
-    smt: &mut SparseMerklePkiTree,
-    registry: &IdentityRegistry,
+pub fn supersede_identity_record<T: CertRegistryWrite, R: MapRead<String, IdentityRegistration>>(
+    smt: &mut T,
+    registry: &R,
     identity_uri: &str,
     revocation_utc: &str,
     height: u64,
@@ -2457,43 +2503,46 @@ pub fn supersede_identity_record(
     )
 }
 
-pub(crate) fn supersede_identity_record_key(
-    smt: &mut SparseMerklePkiTree,
-    registry: &IdentityRegistry,
+pub(crate) fn supersede_identity_record_key<
+    T: CertRegistryWrite,
+    R: MapRead<String, IdentityRegistration>,
+>(
+    smt: &mut T,
+    registry: &R,
     identity_uri: &str,
     revocation_utc: &str,
     height: u64,
 ) -> Result<Option<Hash256>, String> {
-    let Some(prev) = registry.get(identity_uri) else {
+    let Some(prev) = registry.map_get(identity_uri) else {
         return Ok(None);
     };
     let key: Hash256 = *prev.record_key;
-    let active_identity_record = smt.records.get(&key).is_some_and(|r| {
+    let active_identity_record = smt.cert_get(&key).is_some_and(|r| {
         r.status == CertLifecycleStatus::Active && !identity_uri.starts_with("dns:")
     });
     if !active_identity_record {
         return Ok(None);
     }
-    smt.revoke_certificate_at(&key, REVOCATION_REASON_SUPERSEDED, revocation_utc, height)
+    smt.cert_revoke_at(&key, REVOCATION_REASON_SUPERSEDED, revocation_utc, height)
         .map_err(|e| e.to_string())?;
     Ok(Some(key))
 }
 
 /// Inserts / updates the registry entry for `identity_uri` (keeps `registered_height` while the
 /// owner is unchanged).
-pub fn bind_identity(
-    registry: &mut IdentityRegistry,
+pub fn bind_identity<W: MapWrite<String, IdentityRegistration>>(
+    registry: &mut W,
     identity_uri: &str,
     owner: AccountId,
     record_key: Hash256,
     height: u64,
 ) {
     let registered_height = registry
-        .get(identity_uri)
+        .map_get(identity_uri)
         .filter(|r| r.owner == owner)
         .map(|r| r.registered_height)
         .unwrap_or(height);
-    registry.insert(
+    registry.map_insert(
         identity_uri.to_string(),
         IdentityRegistration {
             owner,
@@ -2771,7 +2820,7 @@ pub struct QuantumTrustChain {
     pub committee_epochs: BTreeMap<ThresholdKeySlot, CommitteeEpochState>,
     /// Replay-protection set of already-slashed `(key_slot, bundle_id, slot_idx, culprit)` proofs.
     pub processed_fraud_proofs: BTreeSet<(ThresholdKeySlot, u64, u32, AccountId)>,
-    pub smt_ct: SparseMerklePkiTree,
+    pub cert_registry: CertRegistryLedger,
     pub fast_consensus: FastConsensusPlane,
     /// `dACME` attestor ML-DSA-65 identity keys. Attestors corroborate domain control under their
     /// own quorum ([`Self::dacme_quorum`]) and never choose the signers: a role separate from the
@@ -2811,7 +2860,7 @@ pub struct QuantumTrustChain {
 impl QuantumTrustChain {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        smt_ct: SparseMerklePkiTree,
+        cert_registry: CertRegistryLedger,
         fast_consensus: FastConsensusPlane,
         p2p_cluster: Arc<NetworkedP2pCluster>,
         ica_transcript: PqKeyTranscript,
@@ -2856,7 +2905,7 @@ impl QuantumTrustChain {
             );
         }
 
-        let start_height = smt_ct.block_height;
+        let start_height = cert_registry.block_height;
         let max_existing_bundle = public_bundle_queue
             .iter()
             .map(|b| b.bundle_id)
@@ -2896,7 +2945,7 @@ impl QuantumTrustChain {
             l2_signers: BTreeMap::new(),
             committee_epochs: BTreeMap::new(),
             processed_fraud_proofs: BTreeSet::new(),
-            smt_ct,
+            cert_registry,
             fast_consensus,
             dacme_attestor_pks,
             p2p_cluster,
@@ -3017,21 +3066,20 @@ impl QuantumTrustChain {
 
     /// Computes live voting stake (`self_bonded + delegated_in`) for `validator`.
     pub fn effective_validator_stake_uqtn(&self, validator: &AccountId) -> u64 {
-        Self::effective_validator_stake_on(&self.accounts, &self.delegations, validator)
+        Self::effective_validator_stake_on(&self.accounts, self.delegations.iter(), validator)
     }
 
     /// Computes live voting stake (`self_bonded + delegated_in`) for `validator` on an account map.
-    fn effective_validator_stake_on(
-        accounts: &BTreeMap<AccountId, PasskeyAccountState>,
-        delegations: &BTreeMap<(AccountId, AccountId), u64>,
+    fn effective_validator_stake_on<'d, A: MapRead<AccountId, PasskeyAccountState>>(
+        accounts: &A,
+        delegations: impl Iterator<Item = (&'d (AccountId, AccountId), &'d u64)>,
         validator: &AccountId,
     ) -> u64 {
         let self_bond = accounts
-            .get(validator)
+            .map_get(validator)
             .map(|a| a.locked_bond_uqtn)
             .unwrap_or(0);
         let del_in = delegations
-            .iter()
             .filter(|((_, v), _)| v == validator)
             .fold(0u64, |acc, (_, &amt)| acc.saturating_add(amt));
         self_bond.saturating_add(del_in)
@@ -3039,20 +3087,35 @@ impl QuantumTrustChain {
 
     /// Current live stake-weighted 50% median `r_reserve` vote across all active validators.
     pub fn current_reserve_vote_median_uqtn(&self) -> Option<u64> {
-        Self::reserve_vote_median_on(&self.accounts, &self.delegations, &self.reserve_rate_votes)
+        let weighted: Vec<(u64, u64)> = self
+            .reserve_rate_votes
+            .iter()
+            .map(|(acct, &rate)| {
+                (
+                    rate,
+                    Self::effective_validator_stake_on(
+                        &self.accounts,
+                        self.delegations.iter(),
+                        acct,
+                    ),
+                )
+            })
+            .filter(|(_, w)| *w > 0)
+            .collect();
+        compute_stake_weighted_median_rate(&weighted)
     }
 
-    fn reserve_vote_median_on(
-        accounts: &BTreeMap<AccountId, PasskeyAccountState>,
-        delegations: &BTreeMap<(AccountId, AccountId), u64>,
-        votes: &BTreeMap<AccountId, u64>,
+    fn reserve_vote_median_overlay(
+        accounts: &OverlayMap<'_, AccountId, PasskeyAccountState>,
+        delegations: &OverlayMap<'_, (AccountId, AccountId), u64>,
+        votes: &OverlayMap<'_, AccountId, u64>,
     ) -> Option<u64> {
         let weighted: Vec<(u64, u64)> = votes
             .iter()
             .map(|(acct, &rate)| {
                 (
                     rate,
-                    Self::effective_validator_stake_on(accounts, delegations, acct),
+                    Self::effective_validator_stake_on(accounts, delegations.iter(), acct),
                 )
             })
             .filter(|(_, w)| *w > 0)
@@ -3130,11 +3193,11 @@ impl QuantumTrustChain {
     /// elapsed slot (`emission_slots`), the 35/40/15/7/3 split, the 5% insurance cap auto-burn,
     /// and the pro-rata distribution of the validator and signer pools to stakers.
     #[allow(clippy::type_complexity, clippy::too_many_arguments)]
-    fn settle_five_pools_on(
+    fn settle_five_pools_on<A: MapWrite<AccountId, PasskeyAccountState>>(
         &self,
-        staged_accounts: &mut BTreeMap<AccountId, PasskeyAccountState>,
+        staged_accounts: &mut A,
         staged_ema: &mut EmissionEmaState,
-        staged_rewards: &mut StakingRewardLedger,
+        staged_rewards: &mut RewardLedgerOverlay<'_>,
         dirty_rewards: Option<&mut BTreeSet<AccountId>>,
         new_height: u64,
         emission_slots: u64,
@@ -3184,7 +3247,7 @@ impl QuantumTrustChain {
         let insurance_cap =
             ((pre_overflow_supply as u128 * INSURANCE_POOL_CAP_BPS as u128) / 10_000u128) as u64;
         let cur_ins = staged_accounts
-            .get(&self.insurance_pool_account)
+            .map_get(&self.insurance_pool_account)
             .ok_or("insurance pool account missing")?
             .liquid_uqtn;
         let headroom = insurance_cap.saturating_sub(cur_ins);
@@ -3194,35 +3257,35 @@ impl QuantumTrustChain {
         // 35% validator pool: reserved in VALIDATOR_POOL and distributed to stakers below (it used to
         // be credited to the system proposer account, where it was permanently locked).
         let validator_acct = staged_accounts
-            .get_mut(&self.validator_pool_account)
+            .map_get_mut(&self.validator_pool_account)
             .ok_or("validator pool account missing")?;
         validator_acct.liquid_uqtn = validator_acct
             .liquid_uqtn
             .checked_add(validator_pool_uqtn)
             .ok_or("validator reward overflow")?;
         let signer_acct = staged_accounts
-            .get_mut(&self.signer_pool_account)
+            .map_get_mut(&self.signer_pool_account)
             .ok_or("signer pool account missing")?;
         signer_acct.liquid_uqtn = signer_acct
             .liquid_uqtn
             .checked_add(signer_pool_uqtn)
             .ok_or("signer reward overflow")?;
         let archive_acct = staged_accounts
-            .get_mut(&self.archive_pool_account)
+            .map_get_mut(&self.archive_pool_account)
             .ok_or("archive pool account missing")?;
         archive_acct.liquid_uqtn = archive_acct
             .liquid_uqtn
             .checked_add(archive_pool_uqtn)
             .ok_or("archive reward overflow")?;
         let treasury_acct = staged_accounts
-            .get_mut(&self.treasury_pool_account)
+            .map_get_mut(&self.treasury_pool_account)
             .ok_or("treasury pool account missing")?;
         treasury_acct.liquid_uqtn = treasury_acct
             .liquid_uqtn
             .checked_add(treasury_pool_uqtn)
             .ok_or("treasury reward overflow")?;
         let ins_acct = staged_accounts
-            .get_mut(&self.insurance_pool_account)
+            .map_get_mut(&self.insurance_pool_account)
             .ok_or("insurance pool account missing")?;
         ins_acct.liquid_uqtn = ins_acct
             .liquid_uqtn
@@ -3491,24 +3554,23 @@ impl QuantumTrustChain {
     /// bundle's `y` and briefly holds all replicas' nonce shares, which together with any
     /// published signature reveal the ICA signing key (see
     /// Replenishes one 16-slot pre-filtered pre-signature bundle across live P2P replicas.
+    fn presig_coord(&mut self) -> PresigCoordinator<'_> {
+        PresigCoordinator {
+            p2p_cluster: &self.p2p_cluster,
+            ica_transcript: &self.ica_transcript,
+            public_bundle_queue: &mut self.public_bundle_queue,
+            presig_holders: &mut self.presig_holders,
+            next_bundle_id: &mut self.next_bundle_id,
+            presig_bundles_generated: &mut self.presig_bundles_generated,
+            rng: &mut self.rng,
+        }
+    }
+
     fn provision_one_presig_bundle(
         &mut self,
         call_unreachable: &mut BTreeSet<NodeId>,
     ) -> Result<(), String> {
-        let min_dealers =
-            ((self.ica_transcript.num_parties - self.ica_transcript.threshold) + 1).max(2);
-        let bid = self.next_bundle_id;
-        self.next_bundle_id = self.next_bundle_id.checked_add(1).ok_or("bundle_id overflow")?;
-        let (pub_b, shares) = PqPreSignatureStash::generate_bundle_with_id(
-            bid,
-            &self.ica_transcript,
-            PRESIG_BUNDLE_SLOTS_V3,
-            NonceSamplingMode::MpcUniformDealerSum {
-                num_dealers: min_dealers,
-            },
-            &mut self.rng,
-        );
-        self.distribute_presig_bundle_shares(pub_b, shares, call_unreachable)
+        self.presig_coord().provision_one(call_unreachable)
     }
 
     pub fn provision_one_presig_bundle_with<P: NoncePreprocessor>(
@@ -3516,87 +3578,8 @@ impl QuantumTrustChain {
         preprocessor: &P,
         call_unreachable: &mut BTreeSet<NodeId>,
     ) -> Result<(), String> {
-        let min_dealers =
-            ((self.ica_transcript.num_parties - self.ica_transcript.threshold) + 1).max(2);
-        let bid = self.next_bundle_id;
-        self.next_bundle_id = self.next_bundle_id.checked_add(1).ok_or("bundle_id overflow")?;
-        let (pub_b, shares) = preprocessor.generate_bundle(
-            bid,
-            &self.ica_transcript,
-            PRESIG_BUNDLE_SLOTS_V3,
-            NonceSamplingMode::MpcUniformDealerSum {
-                num_dealers: min_dealers,
-            },
-            &mut self.rng,
-        );
-        self.distribute_presig_bundle_shares(pub_b, shares, call_unreachable)
-    }
-
-    fn distribute_presig_bundle_shares(
-        &mut self,
-        pub_b: PreSignatureBundlePublic,
-        mut shares: BTreeMap<NodeId, crate::stash::ReplicaNonceBundleShare>,
-        call_unreachable: &mut BTreeSet<NodeId>,
-    ) -> Result<(), String> {
-        // A replica that misses this bundle merely cannot sign with it. Shares that are not
-        // delivered are zeroized on drop.
-        let bid = pub_b.bundle_id;
-        let threshold = self.ica_transcript.threshold;
-        let ttl_suspects = self.p2p_cluster.suspected_replicas();
-        let mut primary = Vec::with_capacity(self.ica_transcript.num_parties);
-        let mut deferred = Vec::new();
-        for id in 1..=(self.ica_transcript.num_parties as u32) {
-            let secret_nonce = shares
-                .remove(&id)
-                .ok_or("pre-signature nonce share missing for a replica")?;
-            if call_unreachable.contains(&id) {
-                continue;
-            } else if ttl_suspects.contains(&id) {
-                deferred.push((id, secret_nonce));
-            } else {
-                primary.push((id, secret_nonce));
-            }
-        }
-        let (mut holders, unreach) = self.p2p_cluster.provision_nonce_shares_parallel(&primary)?;
-        call_unreachable.extend(unreach);
-        if holders.len() < threshold && !deferred.is_empty() {
-            let (extra, unreach2) = self.p2p_cluster.provision_nonce_shares_parallel(&deferred)?;
-            holders.extend(extra);
-            call_unreachable.extend(unreach2);
-        }
-        if holders.len() < threshold {
-            return Err(format!(
-                "PRESIG_PROVISIONING_FAILED: bundle {} reached only {}/{} replicas (signing needs {})",
-                bid,
-                holders.len(),
-                self.ica_transcript.num_parties,
-                threshold
-            ));
-        }
-        if holders.len() < self.ica_transcript.num_parties {
-            self.presig_holders.insert(bid, holders);
-        }
-        self.public_bundle_queue.push_back(pub_b);
-        self.presig_bundles_generated = self.presig_bundles_generated.saturating_add(1);
-        Ok(())
-    }
-
-    fn ensure_presig_bundles_excluding(
-        &mut self,
-        min_available: usize,
-        refill_batch: usize,
-        call_unreachable: &mut BTreeSet<NodeId>,
-    ) -> Result<usize, String> {
-        if self.public_bundle_queue.len() >= min_available {
-            return Ok(0);
-        }
-        let to_generate = refill_batch.max(min_available - self.public_bundle_queue.len());
-        let mut generated = 0usize;
-        for _ in 0..to_generate {
-            self.provision_one_presig_bundle(call_unreachable)?;
-            generated += 1;
-        }
-        Ok(generated)
+        self.presig_coord()
+            .provision_one_with(preprocessor, call_unreachable)
     }
 
     pub fn ensure_presig_bundles(
@@ -3605,7 +3588,8 @@ impl QuantumTrustChain {
         refill_batch: usize,
     ) -> Result<usize, String> {
         let mut batch_unreachable = BTreeSet::new();
-        self.ensure_presig_bundles_excluding(min_available, refill_batch, &mut batch_unreachable)
+        self.presig_coord()
+            .ensure_excluding(min_available, refill_batch, &mut batch_unreachable)
     }
 
     /// Seals the (already committed) staged state into a Clean-Slate `V8` block (`RFC-002`).
@@ -3840,18 +3824,29 @@ impl QuantumTrustChain {
     pub fn export_full_state_delta(&self) -> StateDelta {
         let mut cert_states = BTreeMap::new();
         let mut ordered_ct: Vec<(u64, Hash256, CtCertRecord)> = Vec::new();
-        for (smt_key, rec) in &self.smt_ct.records {
+        for (smt_key, rec) in &self.cert_registry.records {
             cert_states.insert(
                 *smt_key,
                 PersistedCertState {
                     owner: self.cert_owners.get(rec.serial_bytes.as_slice()).copied(),
                     record: rec.clone(),
-                    revocation_date: self.smt_ct.revocation_dates.get(smt_key).cloned(),
+                    revocation_date: self.cert_registry.revocation_dates.get(smt_key).cloned(),
                 },
             );
             ordered_ct.push((rec.updated_at_height, *smt_key, rec.clone()));
         }
         ordered_ct.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+        let mut appended_mtc_entries = Vec::new();
+        for track in [
+            MtcCaTrack::TrackAPublicWebPki,
+            MtcCaTrack::TrackBSovereignAgent,
+        ] {
+            for raw in self.cert_registry.mtc_logs.current_log(track).encoded_entries() {
+                if let Ok(entry) = MtcLogEntry::decode(raw) {
+                    appended_mtc_entries.push((track, entry));
+                }
+            }
+        }
         StateDelta {
             global_economics: self.export_global_economics_state(),
             accounts: self
@@ -3917,6 +3912,7 @@ impl QuantumTrustChain {
                 .map(|(idx, op)| (idx as u64, Some(op.clone())))
                 .collect(),
             appended_ct_records: ordered_ct.into_iter().map(|(_, _, r)| r).collect(),
+            appended_mtc_entries,
         }
     }
 
@@ -3945,7 +3941,7 @@ impl QuantumTrustChain {
             new_height.saturating_sub(1),
             self.chain_id.as_bytes(),
         );
-        let ct_mmb_root = self.smt_ct.root();
+        let ct_mmb_root = self.cert_registry.root();
         Ok(ExternalBlockCommitments {
             state_root,
             block_mmb_root,
@@ -4075,9 +4071,9 @@ impl QuantumTrustChain {
 
     /// Valid, fresh, account-bound, unused `dACME` attestations for `(domain, spki_sha256, requester)`
     /// at `at_height`: returns `(validator_ids, consumed (digest, expires_at_height) pairs)`.
-    fn collect_valid_dacme_attestations(
+    fn collect_valid_dacme_attestations<U: MapRead<Hash256, u64>>(
         &self,
-        used: &BTreeMap<Hash256, u64>,
+        used: &U,
         domain: &str,
         spki_sha256: &Hash256,
         requester: AccountId,
@@ -4097,7 +4093,7 @@ impl QuantumTrustChain {
                 continue;
             }
             let d = att.digest();
-            if used.contains_key(&d) {
+            if used.map_contains_key(&d) {
                 continue;
             }
             if self
@@ -4201,206 +4197,13 @@ impl QuantumTrustChain {
         }
     }
 
-    fn pop_matching_bundle(
-        &mut self,
-        members: &BTreeSet<NodeId>,
-        excluded: &BTreeSet<NodeId>,
-        threshold: usize,
-    ) -> Option<(PreSignatureBundlePublic, BTreeSet<NodeId>)> {
-        let idx = self.public_bundle_queue.iter().position(|b| {
-            let h = self.presig_holders.get(&b.bundle_id).unwrap_or(members);
-            h.iter().filter(|id| !excluded.contains(id)).count() >= threshold
-        })?;
-        let pub_b = self.public_bundle_queue.remove(idx)?;
-        let holders = self
-            .presig_holders
-            .remove(&pub_b.bundle_id)
-            .unwrap_or_else(|| members.clone());
-        Some((pub_b, holders))
-    }
-
-    fn trim_stale_bundle_if_full(
-        &mut self,
-        members: &BTreeSet<NodeId>,
-        all_suspects: &BTreeSet<NodeId>,
-        threshold: usize,
-    ) {
-        if self.public_bundle_queue.len() < MAX_CACHED_PRESIG_BUNDLES {
-            return;
-        }
-        if let Some(idx) = self.public_bundle_queue.iter().position(|b| {
-            let h = self.presig_holders.get(&b.bundle_id).unwrap_or(members);
-            h.iter().filter(|id| !all_suspects.contains(id)).count() < threshold
-        }) {
-            if let Some(dropped) = self.public_bundle_queue.remove(idx) {
-                self.presig_holders.remove(&dropped.bundle_id);
-            }
-        }
-    }
-
-    /// Threshold-signs `msg` (X.509 `TBSCertificate`/`TBSCertList`, RFC 9881 `ctx = b""`) over the
-    /// authenticated P2P replica cluster. Shared by block execution and the ACME gateway:
-    /// - `preferred` is the requested quorum (exactly `threshold` cluster members). Each bundle is
-    ///   signed by live holders of that bundle, `preferred` members first: a replica that cannot
-    ///   be reached is suspected and excluded for the remainder of this call (even if
-    ///   `REPLICA_SUSPECT_TTL` elapses between slow timeouts), and the round is retried with a
-    ///   FRESH bundle (the failed one is spent at every replica that answered; a bundle is never
-    ///   re-sent to a different signer set). The signature does not depend on which replicas sign,
-    /// - if queued bundles lack `threshold` non-suspect holders while the cluster itself has enough
-    ///   live replicas (e.g. a previously offline replica returned and others went down), a fresh
-    ///   bundle is provisioned instead of burning stale bundles against known-down replicas,
-    /// - if a reachable replica reports `missing bundle_id` (e.g. after restarting with an empty
-    ///   in-memory `nonce_vault`), it is pruned from already-queued bundles and retried with a
-    ///   fresh bundle; newly provisioned bundles still include it unless it reports missing again
-    ///   on a bundle provisioned during the same call,
-    /// - pre-signature bundles are replenished on demand (fresh OS-entropy nonces),
-    /// - FIPS 204 rejection and unreachable-replica retries are bounded by [`MAX_P2P_SIGN_ATTEMPTS`],
-    /// - a failed share-commitment check aborts immediately, listing the replicas whose shares
-    ///   contradict their own commitments. Attribution is best effort (see
-    ///   [`ThresholdSignError::MaliciousShareDetected`]): a compensated tamper is not attributed
-    ///   and only surfaces as rejected bundles.
     pub fn p2p_threshold_sign(
         &mut self,
         preferred: &[NodeId],
         msg: &[u8],
     ) -> Result<([u8; SIG_BYTES], usize), String> {
-        let threshold = self.ica_transcript.threshold;
-        let members: BTreeSet<NodeId> = self.p2p_cluster.node_addrs.keys().copied().collect();
-        validate_signer_set(preferred, threshold)?;
-        if let Some(id) = preferred.iter().find(|id| !members.contains(id)) {
-            return Err(format!("missing node_id {} in cluster", id));
-        }
-        let call_start_next_bundle_id = self.next_bundle_id;
-        let mut call_suspects: BTreeSet<NodeId> = BTreeSet::new();
-        let mut last_unreachable: Vec<NodeId> = Vec::new();
-        let mut last_missing: Vec<NodeId> = Vec::new();
-        let mut tried = 0usize;
-        for _ in 0..MAX_P2P_SIGN_ATTEMPTS {
-            if members.difference(&call_suspects).count() < threshold {
-                break;
-            }
-            self.ensure_presig_bundles_excluding(2, 4, &mut call_suspects)?;
-            let ttl_suspects = self.p2p_cluster.suspected_replicas();
-            let mut all_suspects = ttl_suspects.clone();
-            all_suspects.extend(&call_suspects);
-
-            let picked = if let Some(b) =
-                self.pop_matching_bundle(&members, &all_suspects, threshold)
-            {
-                Some(b)
-            } else if members.difference(&all_suspects).count() >= threshold {
-                self.trim_stale_bundle_if_full(&members, &all_suspects, threshold);
-                self.provision_one_presig_bundle(&mut call_suspects)?;
-                self.pop_matching_bundle(&members, &call_suspects, threshold)
-            } else if let Some(b) = self.pop_matching_bundle(&members, &call_suspects, threshold) {
-                Some(b)
-            } else if members.difference(&call_suspects).count() >= threshold {
-                self.trim_stale_bundle_if_full(&members, &all_suspects, threshold);
-                self.provision_one_presig_bundle(&mut call_suspects)?;
-                self.pop_matching_bundle(&members, &call_suspects, threshold)
-            } else {
-                None
-            };
-            let Some((pub_b, holders)) = picked else {
-                break;
-            };
-            let eligible: BTreeSet<NodeId> =
-                holders.difference(&call_suspects).copied().collect();
-            let Some(signer_set) =
-                choose_live_signers(preferred, &eligible, &ttl_suspects, threshold)
-            else {
-                continue;
-            };
-            tried += 1;
-            for slot_idx in 0..pub_b.bundle_width {
-                let slot_shares = match self.p2p_cluster.request_single_slot_shares(
-                    &pub_b,
-                    slot_idx,
-                    &signer_set,
-                    msg,
-                ) {
-                    Ok(shares) => shares,
-                    Err(failure) => {
-                        if let Some(e) = failure.local {
-                            return Err(e);
-                        }
-                        last_missing.clear();
-                        last_unreachable.clear();
-                        for (id, fault) in failure.endpoints {
-                            if fault == ReplicaFailure::MissingBundle {
-                                last_missing.push(id);
-                                if pub_b.bundle_id < call_start_next_bundle_id {
-                                    for queued in &self.public_bundle_queue {
-                                        self.presig_holders
-                                            .entry(queued.bundle_id)
-                                            .or_insert_with(|| members.clone())
-                                            .remove(&id);
-                                    }
-                                    continue;
-                                }
-                            } else {
-                                last_unreachable.push(id);
-                            }
-                            call_suspects.insert(id);
-                        }
-                        // Discard partial responses (`ExcludeSilent` without slashing); retry fresh bundle.
-                        break;
-                    }
-                };
-                match evaluate_single_slot_shares(
-                    &self.ica_transcript,
-                    &pub_b,
-                    &signer_set,
-                    slot_idx,
-                    &slot_shares,
-                    None,
-                    None,
-                    None,
-                    msg,
-                    b"",
-                ) {
-                    Ok(Some(done)) => return Ok((done.signature, done.winning_slot)),
-                    Ok(None) => continue,
-                    Err(ThresholdSignError::MaliciousShareDetected { disputed_slot, .. }) => {
-                        let openings = self.p2p_cluster.request_disputed_slot_masks(
-                            pub_b.bundle_id,
-                            disputed_slot,
-                            &signer_set,
-                        );
-                        let audited = evaluate_single_slot_shares(
-                            &self.ica_transcript,
-                            &pub_b,
-                            &signer_set,
-                            disputed_slot,
-                            &slot_shares,
-                            Some(&openings),
-                            None,
-                            None,
-                            msg,
-                            b"",
-                        );
-                        return Err(format!("BYZANTINE_THRESHOLD_SHARE: {:?}", audited));
-                    }
-                    Err(e) => return Err(format!("threshold signing error: {:?}", e)),
-                }
-            }
-        }
-        let mut notes = Vec::new();
-        if !last_unreachable.is_empty() {
-            notes.push(format!("last unreachable replicas: {:?}", last_unreachable));
-        }
-        if !last_missing.is_empty() {
-            notes.push(format!("last missing-bundle replicas: {:?}", last_missing));
-        }
-        let detail = if notes.is_empty() {
-            String::new()
-        } else {
-            format!(" ({})", notes.join("; "))
-        };
-        Err(format!(
-            "THRESHOLD_SIGN_EXHAUSTED: no accepted slot after {} pre-signature bundles{}",
-            tried, detail
-        ))
+        let _ = Self::provision_one_presig_bundle; // keep method surfaced cleanly without dead_code warnings
+        self.presig_coord().threshold_sign(preferred, msg)
     }
 
     /// Settles a unified gateway service call (`ACME`, `PQ-ICCSA`, `PQ-vetKD`) under the E-RoT
@@ -4436,7 +4239,7 @@ impl QuantumTrustChain {
         }
         // Cheap pre-checks before touching the ledger.
         self.check_next_block_slot(op.at_height)?;
-        let undo = LedgerUndo::capture(self);
+        let undo = LedgerUndo::capture(self, &op.ops);
         let mut res = Ok(());
         for sys_op in op.ops {
             res = self.apply_system_op(sys_op);
@@ -4459,7 +4262,7 @@ impl QuantumTrustChain {
         if ops.is_empty() {
             return Ok(());
         }
-        let undo = LedgerUndo::capture(self);
+        let undo = LedgerUndo::capture(self, &ops);
         for sys_op in ops {
             if let Err(e) = self.apply_system_op(sys_op) {
                 undo.restore(self);
@@ -4504,16 +4307,12 @@ impl QuantumTrustChain {
             .map(FinalizedPublicBlock::header_hash)
             .unwrap_or(self.last_block_header_hash);
 
-        let mut staged_accounts = self.accounts.clone();
+        let mut staged_accounts = OverlayMap::new(&self.accounts);
         let mut staged_gas_rate = self.gas_rate.clone();
         let mut staged_ema = self.emission_ema.clone();
-        let mut staged_rewards = self.staking_rewards.clone();
+        let mut staged_rewards = RewardLedgerOverlay::new(&self.staking_rewards);
         let mut staged_total_gas_supply = self.total_gas_supply;
-        let vote_median = Self::reserve_vote_median_on(
-            &staged_accounts,
-            &self.delegations,
-            &self.reserve_rate_votes,
-        );
+        let vote_median = self.current_reserve_vote_median_uqtn();
         staged_gas_rate.advance_to_height_with_reserve(
             new_height,
             staged_total_gas_supply,
@@ -4636,7 +4435,9 @@ impl QuantumTrustChain {
             .checked_add(gas_cost)
             .ok_or("cumulative gas consumed overflow")?;
 
-        self.accounts = staged_accounts;
+        let accounts_delta = staged_accounts.detach();
+        let rewards_delta = staged_rewards.detach();
+        accounts_delta.apply(&mut self.accounts);
         self.gas_rate = staged_gas_rate;
         self.emission_ema = staged_ema;
         self.total_gas_supply = staged_total_gas_supply;
@@ -4644,7 +4445,7 @@ impl QuantumTrustChain {
         self.cumulative_gas_consumed = new_cum_gas_consumed;
         self.total_liquid_and_locked_supply_uqtn = settlement.new_total_supply;
         self.cumulative_burned_uqtn = settlement.new_cum_burned;
-        self.staking_rewards = staged_rewards;
+        rewards_delta.apply(&mut self.staking_rewards);
         self.used_dacme_attestations.retain(|_, exp| *exp >= new_height);
 
         let note = fee.note.clone();
@@ -4702,7 +4503,7 @@ impl QuantumTrustChain {
                 .iter()
                 .map(|(s, o)| (ByteBuf::from(s.clone()), *o))
                 .collect(),
-            smt_snapshot: self.smt_ct.to_snapshot(),
+            smt_snapshot: self.cert_registry.to_snapshot(),
             next_call_id: self.next_call_id,
             threshold_accounting: self.threshold_accounting.clone(),
             next_bundle_id: self.next_bundle_id,
@@ -4781,7 +4582,7 @@ impl QuantumTrustChain {
                     SystemOp::Threshold { .. } | SystemOp::EnqueueGatewayOrder { .. }
                 )
             })
-            .then(|| LedgerUndo::capture(self));
+            .then(|| LedgerUndo::capture(self, &ops));
         let result = ops
             .into_iter()
             .try_for_each(|op| self.apply_system_op_tracked(op, Some(dirty)))
@@ -4804,7 +4605,7 @@ impl QuantumTrustChain {
     fn restore_ledger_snapshot_inner(
         &mut self,
         snap: ChainLedgerSnapshot,
-        prebuilt_smt: Option<SparseMerklePkiTree>,
+        prebuilt_smt: Option<CertRegistryLedger>,
     ) -> Result<(), String> {
         snap.threshold_accounting
             .validate(self.vetkd_mpk.master_key_id()?)?;
@@ -5046,7 +4847,7 @@ impl QuantumTrustChain {
         }
         let smt = match prebuilt_smt {
             Some(tree) => tree,
-            None => SparseMerklePkiTree::from_snapshot(snap.smt_snapshot)?,
+            None => CertRegistryLedger::from_snapshot(snap.smt_snapshot)?,
         };
         for (uri, reg) in &snap.identity_registry {
             if !smt.records.contains_key(&*reg.record_key) {
@@ -5114,7 +4915,7 @@ impl QuantumTrustChain {
         self.last_block_timestamp_ms = snap.last_block_timestamp_ms;
         self.staking_rewards = snap.staking_rewards;
         self.pending_system_ops = snap.pending_system_ops;
-        self.smt_ct = smt;
+        self.cert_registry = smt;
         self.threshold_history = snap.threshold_history;
         self.threshold_accounting = snap.threshold_accounting;
         self.next_call_id = snap.next_call_id;
@@ -5223,9 +5024,9 @@ impl QuantumTrustChain {
 
     /// Verifies tx `chain_id`, nonce, credential binding, **complete `pq_lock` quantum ratchet**,
     /// and real `COSE -49 (ML-DSA-65, RFC 9964)` or real `COSE -7 (ES256 / NIST P-256)` signature.
-    pub fn verify_passkey_auth_on(
+    pub fn verify_passkey_auth_on<A: MapRead<AccountId, PasskeyAccountState>>(
         chain_id: &str,
-        accounts: &BTreeMap<AccountId, PasskeyAccountState>,
+        accounts: &A,
         tx: &SignedPasskeyTx,
     ) -> Result<CosePasskeyAlg, String> {
         if tx.chain_id != chain_id {
@@ -5241,7 +5042,7 @@ impl QuantumTrustChain {
             );
         }
         let acct = accounts
-            .get(&tx.sender)
+            .map_get(&tx.sender)
             .ok_or_else(|| "unknown sender PasskeyAccount".to_string())?;
         let expected_nonce = acct
             .tx_nonce
@@ -5424,8 +5225,8 @@ impl QuantumTrustChain {
         pending_sysops.sort_by_key(|(idx, _)| *idx);
         let pending_system_ops: Vec<SystemOp> = pending_sysops.into_iter().map(|(_, op)| op).collect();
 
-        // Build `SparseMerklePkiTree` ONCE (moved directly into `restore_ledger_snapshot_inner`).
-        let mut rebuilt_smt = SparseMerklePkiTree::new();
+        // Build `CertRegistryLedger` ONCE (moved directly into `restore_ledger_snapshot_inner`).
+        let mut rebuilt_smt = CertRegistryLedger::new();
         for (k, rec) in smt_records {
             rebuilt_smt.upsert_record(k.into_array(), rec, g.height);
         }
@@ -5462,11 +5263,12 @@ impl QuantumTrustChain {
             accounts,
             delegations,
             cert_owners,
-            smt_snapshot: SmtTreeSnapshot {
+            smt_snapshot: CertRegistrySnapshot {
                 block_height: g.height,
                 expected_root: ByteArray::new(expected_smt_root),
                 records: Vec::new(),
                 revocation_dates: Vec::new(),
+                mtc_entries: Vec::new(),
             },
             next_call_id: g.next_call_id,
             threshold_accounting: g.threshold_accounting,
@@ -5510,6 +5312,22 @@ impl QuantumTrustChain {
         Ok(())
     }
 
+    /// Replays persisted dual-track `MtcLogEntry` records into `cert_registry.mtc_logs` on cold
+    /// restart of `QtnStorageEngine` so `cert_registry.root()` matches `QtnStorageEngine::ct_mmb_root()`.
+    pub fn restore_mtc_log_entries(
+        &mut self,
+        entries: &[(MtcCaTrack, MtcLogEntry)],
+    ) -> Result<(), String> {
+        let h = self.height;
+        self.cert_registry.mtc_logs =
+            crate::mtc_plants::tiled_log::MtcDualTrackTiledStore::new_in_memory(QTN_DEFAULT_PEN);
+        for (track, entry) in entries {
+            self.cert_registry.append_mtc_entry(*track, entry, h)?;
+        }
+        self.cert_registry.block_height = h;
+        Ok(())
+    }
+
     /// Materializes a minimal [`StateDelta`] strictly from write-through [`DirtyStateTracker`]
     /// keys in `O(|BlockMutations|)` without scanning or cloning untouched state (`RFC-002 §4`).
     #[inline(never)]
@@ -5538,13 +5356,13 @@ impl QuantumTrustChain {
             .collect();
         let mut cert_states = BTreeMap::new();
         for smt_key in dirty.certs {
-            if let Some(rec) = self.smt_ct.records.get(&smt_key) {
+            if let Some(rec) = self.cert_registry.records.get(&smt_key) {
                 cert_states.insert(
                     smt_key,
                     PersistedCertState {
                         owner: self.cert_owners.get(rec.serial_bytes.as_slice()).copied(),
                         record: rec.clone(),
-                        revocation_date: self.smt_ct.revocation_dates.get(&smt_key).cloned(),
+                        revocation_date: self.cert_registry.revocation_dates.get(&smt_key).cloned(),
                     },
                 );
             }
@@ -5628,6 +5446,7 @@ impl QuantumTrustChain {
             completed_receipts,
             pending_system_ops,
             appended_ct_records: dirty.ct_events,
+            appended_mtc_entries: dirty.mtc_entries,
         }
     }
 
@@ -5875,15 +5694,15 @@ impl QuantumTrustChain {
             .unwrap_or(self.last_block_header_hash);
 
         // =========================================================================
-        // STAGE 1: Execute ALL candidate_txs against an isolated STAGING snapshot!
+        // STAGE 1: Execute ALL candidate_txs against zero-clone Copy-on-Write Overlays!
         // =========================================================================
-        let mut staged_accounts = self.accounts.clone();
-        let mut staged_delegations = self.delegations.clone();
-        let mut staged_smt = self.smt_ct.clone();
-        let mut staged_cert_owners = self.cert_owners.clone();
-        let mut staged_identities = self.identity_registry.clone();
+        let mut staged_accounts = OverlayMap::new(&self.accounts);
+        let mut staged_delegations = OverlayMap::new(&self.delegations);
+        let mut staged_smt = CertRegistryOverlay::new(&self.cert_registry);
+        let mut staged_cert_owners = OverlayMap::new(&self.cert_owners);
+        let mut staged_identities = OverlayMap::new(&self.identity_registry);
         let mut tx_dirty = DirtyStateTracker::default();
-        let mut staged_used_dacme = self.used_dacme_attestations.clone();
+        let mut staged_used_dacme = OverlayMap::new(&self.used_dacme_attestations);
         let expired_dacme: Vec<Hash256> = staged_used_dacme
             .iter()
             .filter(|(_, &exp)| exp < new_height)
@@ -5893,12 +5712,13 @@ impl QuantumTrustChain {
             staged_used_dacme.remove(&d);
             tx_dirty.dacme_attestations.insert(d);
         }
-        let mut staged_l2_signers = self.l2_signers.clone();
+        let mut staged_l2_signers = OverlayMap::new(&self.l2_signers);
         use crate::threshold_history::{EvidenceRecord, Record};
+        // `History` uses persistent `rpds::RedBlackTreeMapSync` (`O(1)` Arc root clone).
         let mut staged_history = self.threshold_history.clone();
         staged_history.expire(new_height, &mut tx_dirty.threshold_history);
-        let mut staged_committee_epochs = self.committee_epochs.clone();
-        let mut staged_processed_fraud_proofs = self.processed_fraud_proofs.clone();
+        let mut staged_committee_epochs = OverlayMap::new(&self.committee_epochs);
+        let mut staged_processed_fraud_proofs = OverlaySet::new(&self.processed_fraud_proofs);
         let mut staged_next_call_id = self.next_call_id;
         let simplex = dirty_out.is_some();
         if self.threshold_accounting.signed_genesis && !simplex {
@@ -5906,12 +5726,12 @@ impl QuantumTrustChain {
         }
         let mut accounting = self.threshold_accounting.clone();
         let mut specs = BTreeMap::new();
-        let mut staged_rewards = self.staking_rewards.clone();
+        let mut staged_rewards = RewardLedgerOverlay::new(&self.staking_rewards);
         // Block time: stamped into revocation dates (never taken from transaction payloads).
         let block_time_utc = format_x509_time_from_unix(timestamp_unix_ms / 1_000);
         let mut staged_gas_rate = self.gas_rate.clone();
         let mut staged_ema = self.emission_ema.clone();
-        let mut staged_reserve_votes = self.reserve_rate_votes.clone();
+        let mut staged_reserve_votes = OverlayMap::new(&self.reserve_rate_votes);
         let mut staged_total_gas_supply = self.total_gas_supply;
         let mut delivered_receipts = Vec::new();
         let mut block_gas_refunded = 0u64;
@@ -5985,7 +5805,7 @@ impl QuantumTrustChain {
                 });
             }
         }
-        let vote_median = Self::reserve_vote_median_on(
+        let vote_median = Self::reserve_vote_median_overlay(
             &staged_accounts,
             &staged_delegations,
             &staged_reserve_votes,
@@ -6018,6 +5838,7 @@ impl QuantumTrustChain {
                         order.request.payload,
                         SystemPrimitivePayload::CallAppVaultDerive { .. }
                             | SystemPrimitivePayload::CallTimelockDerive { .. }
+                            | SystemPrimitivePayload::DeriveVetKdIdentityKey { .. }
                             | SystemPrimitivePayload::RequestThresholdX509Cert { .. }
                     )
                 {
@@ -6072,7 +5893,8 @@ impl QuantumTrustChain {
                 }
                 SystemPrimitivePayload::RevokeCert { .. } => GAS_COST_REVOCATION,
                 SystemPrimitivePayload::CallAppVaultDerive { .. }
-                | SystemPrimitivePayload::CallTimelockDerive { .. } => GAS_COST_PQ_VETKD,
+                | SystemPrimitivePayload::CallTimelockDerive { .. }
+                | SystemPrimitivePayload::DeriveVetKdIdentityKey { .. } => GAS_COST_PQ_VETKD,
                 SystemPrimitivePayload::RequestThresholdX509Cert { shortlived, .. } => {
                     if *shortlived {
                         GAS_COST_THRESHOLD_X509_SHORTLIVED
@@ -6094,7 +5916,8 @@ impl QuantumTrustChain {
             if accounting.signed_genesis {
                 match &tx.payload {
                     SystemPrimitivePayload::CallAppVaultDerive { .. }
-                    | SystemPrimitivePayload::CallTimelockDerive { .. } => {
+                    | SystemPrimitivePayload::CallTimelockDerive { .. }
+                    | SystemPrimitivePayload::DeriveVetKdIdentityKey { .. } => {
                         accounting.require_active(
                             staged_committee_epochs.get(&ThresholdKeySlot::VetKd),
                             ThresholdKeySlot::VetKd,
@@ -6153,6 +5976,7 @@ impl QuantumTrustChain {
                     tx.payload,
                     SystemPrimitivePayload::CallAppVaultDerive { .. }
                         | SystemPrimitivePayload::CallTimelockDerive { .. }
+                        | SystemPrimitivePayload::DeriveVetKdIdentityKey { .. }
                         | SystemPrimitivePayload::RequestThresholdX509Cert { .. }
                 )
             {
@@ -6216,6 +6040,107 @@ impl QuantumTrustChain {
                     let enforced_scope = compute_kernel_vetkd_scope("timelock-seal");
                     let bound_id = format!("unlock_height:{}", unlock_height);
                     validate_vetkd_request(&self.vetkd_mpk, &enforced_scope, &bound_id, ciphertext, tpk)?;
+                }
+                SystemPrimitivePayload::DeriveVetKdIdentityKey {
+                    scope,
+                    sub_identity,
+                    tpk,
+                    dacme_attestations,
+                } => {
+                    validate_vetkd_identity_suffix(sub_identity)?;
+                    let _ = self.vetkd_mpk.master_key_id()?;
+                    tpk.validate()
+                        .map_err(|e| format!("INVALID_TRANSPORT_PUBLIC_KEY: {e}"))?;
+                    match scope {
+                        VetKdIdentityScope::AccountPrivate { owner } => {
+                            if owner.is_system_reserved() || *owner != tx.sender {
+                                return Err(format!(
+                                    "VETKD_UNAUTHORIZED_ACCOUNT_SCOPE: sender {} != AccountPrivate owner {}",
+                                    tx.sender, owner
+                                ));
+                            }
+                            if !dacme_attestations.is_empty() {
+                                return Err(
+                                    "VETKD_UNEXPECTED_DACME_EVIDENCE: AccountPrivate scope does not accept dACME attestations"
+                                        .into(),
+                                );
+                            }
+                        }
+                        VetKdIdentityScope::VerifiedDomain { identity_uri } => {
+                            if dacme_attestations.len() > MAX_DACME_ATTESTATIONS_PER_TX {
+                                return Err(format!(
+                                    "DACME_REJECTED: at most {} attestations per transaction",
+                                    MAX_DACME_ATTESTATIONS_PER_TX
+                                ));
+                            }
+                            let active_owned = staged_identities.get(identity_uri).is_some_and(|reg| {
+                                reg.owner == tx.sender
+                                    && staged_smt
+                                        .records
+                                        .get(&*reg.record_key)
+                                        .is_some_and(|r| r.status == CertLifecycleStatus::Active)
+                            });
+                            if !(active_owned && dacme_attestations.is_empty()) {
+                                let quorum = self.dacme_quorum();
+                                let tpk_bytes = cbor2::to_canonical_vec(tpk)
+                                    .map_err(|e| format!("ENCODE_TPK_FAILED: {e}"))?;
+                                let tpk_sha256: Hash256 =
+                                    <Sha256 as sha2::Digest>::digest(&tpk_bytes).into();
+                                let mut consumed_for_tx: Vec<(Hash256, u64)> = Vec::new();
+                                let fresh: Vec<_> = dacme_attestations
+                                    .iter()
+                                    .filter(|a| {
+                                        !accounting.signed_genesis
+                                            || a.caa_valid_through(timestamp_unix_ms / 1000).is_some()
+                                    })
+                                    .cloned()
+                                    .collect();
+                                authorize_identity_claim(
+                                    &staged_identities,
+                                    identity_uri,
+                                    tx.sender,
+                                    |host| {
+                                        let (ids, used_pairs) = self.collect_valid_dacme_attestations(
+                                            &staged_used_dacme,
+                                            host,
+                                            &tpk_sha256,
+                                            tx.sender,
+                                            new_height,
+                                            &fresh,
+                                        );
+                                        if ids.len() >= quorum {
+                                            consumed_for_tx.extend(used_pairs);
+                                            Ok(())
+                                        } else {
+                                            Err(format!(
+                                                "DACME_QUORUM_REQUIRED: {}/{} fresh tpk-bound attestations from distinct dACME attestors",
+                                                ids.len(),
+                                                quorum
+                                            ))
+                                        }
+                                    },
+                                )?;
+                                for (d, exp) in consumed_for_tx {
+                                    staged_used_dacme.insert(d, exp);
+                                    tx_dirty.dacme_attestations.insert(d);
+                                }
+                            }
+                        }
+                        VetKdIdentityScope::TimeLock { unlock_height } => {
+                            if !dacme_attestations.is_empty() {
+                                return Err(
+                                    "VETKD_UNEXPECTED_DACME_EVIDENCE: TimeLock scope does not accept dACME attestations"
+                                        .into(),
+                                );
+                            }
+                            if new_height < *unlock_height {
+                                return Err(format!(
+                                    "TIMELOCK_LOCKED: current block #{} < required unlock_height #{}",
+                                    new_height, unlock_height
+                                ));
+                            }
+                        }
+                    }
                 }
                 SystemPrimitivePayload::RotateOrAddPasskey {
                     new_cred,
@@ -6366,7 +6291,7 @@ impl QuantumTrustChain {
                     }
                     let eff_stake = Self::effective_validator_stake_on(
                         &staged_accounts,
-                        &staged_delegations,
+                        staged_delegations.iter(),
                         &tx.sender,
                     );
                     if eff_stake == 0 {
@@ -6581,6 +6506,7 @@ impl QuantumTrustChain {
                     }
                 }
                 SystemPrimitivePayload::RegisterMtcCert {
+                    root_track,
                     identity_uri,
                     spki_sha256,
                     dacme_attestations,
@@ -6602,7 +6528,7 @@ impl QuantumTrustChain {
                         })
                         .cloned()
                         .collect();
-                    authorize_identity_claim(
+                    let authority = authorize_identity_claim(
                         &staged_identities,
                         identity_uri,
                         tx.sender,
@@ -6620,12 +6546,21 @@ impl QuantumTrustChain {
                                 Ok(())
                             } else {
                                 Err(format!(
-                                "DACME_QUORUM_REQUIRED: {}/{} fresh account-bound attestations from distinct dACME attestors",
-                                ids.len(),
-                                quorum
-                            ))
-                        }
-                    })?;
+                                    "DACME_QUORUM_REQUIRED: {}/{} fresh account-bound attestations from distinct dACME attestors",
+                                    ids.len(),
+                                    quorum
+                                ))
+                            }
+                        },
+                    )?;
+                    if *root_track == RootTrack::PublicCqrpCompliant
+                        && !matches!(authority, crate::identity::IdentityAuthority::Dns(_))
+                    {
+                        return Err(
+                            "MTC_TRACK_A_DNS_REQUIRED: Track A Public WebPKI log accepts only DNS-authority identities"
+                                .into(),
+                        );
+                    }
                     for (d, exp) in consumed_for_tx {
                         staged_used_dacme.insert(d, exp);
                         tx_dirty.dacme_attestations.insert(d);
@@ -7106,12 +7041,16 @@ impl QuantumTrustChain {
                             crate::threshold::candidate(state, session.rotation_id, new_height)?;
                         crate::threshold::pair_version_root(&next)?;
                     }
+                    let committee_regs = member_registrations_raw(
+                        state.members.values().chain(session.target_members.values()),
+                        &staged_l2_signers,
+                    );
                     if accounting.signed_genesis {
                         crate::threshold::TestTarget::check_pass(
                             &self.chain_id,
                             &accounting,
                             state,
-                            &staged_l2_signers,
+                            &committee_regs,
                             new_height,
                             test_msg_sig,
                         )?;
@@ -7121,7 +7060,7 @@ impl QuantumTrustChain {
                             session.target_epoch,
                             session.target_threshold,
                             &session.target_members,
-                            &staged_l2_signers,
+                            &committee_regs,
                             &state.public_key_bytes,
                             &session.test_message_digest,
                             test_msg_sig,
@@ -7759,9 +7698,7 @@ impl QuantumTrustChain {
                         .delegated_uqtn
                         .checked_add(amount_uqtn)
                         .ok_or("delegated overflow")?;
-                    let entry = staged_delegations
-                        .entry((tx.sender, validator_account))
-                        .or_insert(0);
+                    let entry = staged_delegations.entry_or_default((tx.sender, validator_account));
                     *entry = entry
                         .checked_add(amount_uqtn)
                         .ok_or("validator delegation overflow")?;
@@ -7853,7 +7790,7 @@ impl QuantumTrustChain {
                         caller_account: tx.sender,
                         enforced_scope,
                         identity: bound_id,
-                        ciphertext,
+                        ciphertext: Some(ciphertext),
                         tpk,
                         paid_gas: gas_cost,
                         execution: None,
@@ -7874,24 +7811,93 @@ impl QuantumTrustChain {
                         caller_account: tx.sender,
                         enforced_scope,
                         identity: bound_id,
-                        ciphertext,
+                        ciphertext: Some(ciphertext),
+                        tpk,
+                        paid_gas: gas_cost,
+                        execution: None,
+                    });
+                }
+                SystemPrimitivePayload::DeriveVetKdIdentityKey {
+                    scope,
+                    sub_identity,
+                    tpk,
+                    ..
+                } => {
+                    let call_id = allocate_call_id(&mut staged_next_call_id)?;
+                    tx_dirty.syscalls.insert(call_id);
+                    let enforced_scope = scope.canonical_scope_string();
+                    newly_queued_syscalls.push(QueuedThresholdSyscall::VetKdDerive {
+                        call_id,
+                        enqueued_height: new_height,
+                        caller_account: tx.sender,
+                        enforced_scope,
+                        identity: sub_identity,
+                        ciphertext: None,
                         tpk,
                         paid_gas: gas_cost,
                         execution: None,
                     });
                 }
                 SystemPrimitivePayload::RegisterMtcCert {
+                    root_track,
                     identity_uri,
                     spki_sha256,
                     shortlived,
                     ..
                 } => {
-                    let validity_blocks = if shortlived {
-                        CHROME_CQRP_SHORTLIVED_BLOCKS
-                    } else {
-                        DEFAULT_LEAF_VALIDITY_BLOCKS
+                    let mtc_track = match root_track {
+                        RootTrack::PublicCqrpCompliant => MtcCaTrack::TrackAPublicWebPki,
+                        RootTrack::SovereignNative => MtcCaTrack::TrackBSovereignAgent,
                     };
-                    let serial_be = derive_serial_16(&block_entropy, tx_index as u64);
+                    let validity_days: u64 = if shortlived {
+                        7
+                    } else if mtc_track == MtcCaTrack::TrackAPublicWebPki {
+                        45
+                    } else {
+                        90
+                    };
+                    let validity_blocks = (validity_days * 86_400) / 2;
+                    let nb_unix = (timestamp_unix_ms / 1_000).max(1);
+                    let na_unix = nb_unix
+                        .checked_add(validity_days * 86_400 - 1)
+                        .ok_or("MTC certificate validity overflow")?;
+                    let (common_name, dns_sans, uri_sans) = match mtc_track {
+                        MtcCaTrack::TrackAPublicWebPki => {
+                            let crate::identity::IdentityAuthority::Dns(host) =
+                                crate::identity::classify_identity_uri(&identity_uri)?
+                            else {
+                                return Err(
+                                    "MTC_TRACK_A_DNS_REQUIRED: Track A accepts only DNS identities"
+                                        .into(),
+                                );
+                            };
+                            (host.clone(), vec![host], Vec::new())
+                        }
+                        MtcCaTrack::TrackBSovereignAgent => {
+                            (String::new(), Vec::new(), vec![identity_uri.clone()])
+                        }
+                    };
+                    let tbs_entry = TbsCertLogEntryParams {
+                        issuer_ca_id: mtc_track.ca_id(QTN_DEFAULT_PEN),
+                        track: mtc_track,
+                        not_before_unix: nb_unix,
+                        not_after_unix: na_unix,
+                        common_name,
+                        dns_sans,
+                        ip_sans: Vec::new(),
+                        uri_sans,
+                        email_sans: Vec::new(),
+                        spki_alg_tlv: DER_ALG_ID_ML_DSA_65.to_vec(),
+                        spki_sha256: *spki_sha256,
+                        subject_key_id: None,
+                        authority_key_id: None,
+                        aia_ca_issuers_url: None,
+                    }
+                    .encode_entry()?;
+                    let mtc_entry = MtcLogEntry::new_tbs_cert(tbs_entry);
+                    let (_log_no, _idx, serial_u64) =
+                        staged_smt.append_mtc_entry(mtc_track, mtc_entry, new_height)?;
+                    let serial_be = serial_u64.to_be_bytes().to_vec();
                     let smt_key = cert_smt_key(&self.ica_ski, &serial_be);
                     if staged_smt.records.contains_key(&smt_key)
                         || staged_cert_owners.contains_key(&serial_be)
@@ -8025,7 +8031,6 @@ impl QuantumTrustChain {
                     staged_cert_owners.insert(serial_be.clone(), tx.sender);
                     tx_dirty.certs.insert(smt_key);
                     tx_dirty.ct_events.push(new_rec.clone());
-                    let smt_proof = staged_smt.generate_proof(&smt_key);
                     let mut spec = crate::orders::AuthorizedOrderSpec {
                         issuer_country: self.ica_dn.country.clone(),
                         issuer_org: self.ica_dn.organization.clone(),
@@ -8045,7 +8050,6 @@ impl QuantumTrustChain {
                         uri_sans,
                         email_sans,
                         registration: new_rec,
-                        proof: ByteBuf::from(smt_proof.to_bytes()),
                         tx_index: tx_index as u64,
                         cdp: DEFAULT_PUBLIC_CRL_URL.into(),
                         aia: DEFAULT_PUBLIC_ICA_URL.into(),
@@ -8663,12 +8667,16 @@ impl QuantumTrustChain {
                 }) {
                     return Err("ineligible self-test committee".into());
                 }
+                let test_regs = member_registrations_raw(
+                    state.members.values().chain(target.members.values()),
+                    &staged_l2_signers,
+                );
                 grant.verify(
                     &self.chain_id,
                     new_height,
                     &accounting,
                     state,
-                    &staged_l2_signers,
+                    &test_regs,
                     &self.vetkd_mpk,
                 )?;
                 let id = allocate_call_id(&mut staged_next_call_id)?;
@@ -8855,12 +8863,12 @@ impl QuantumTrustChain {
                             ..
                         } => self
                             .p2p_cluster
-                            .derive_vetkd_with_live_quorum(
+                            .derive_vetkd_with_live_quorum_optional_ct(
                                 *call_id,
                                 enforced_scope,
                                 identity,
                                 self.vetkd_mpk.threshold,
-                                ciphertext,
+                                ciphertext.as_ref(),
                                 tpk,
                             )
                             .map(|agg| ThresholdSyscallReceipt::VetKdDerived {
@@ -8876,17 +8884,23 @@ impl QuantumTrustChain {
                             serial_be,
                             tbs_der,
                             ..
-                        } => self.p2p_threshold_sign(signer_quorum, tbs_der).map(
-                            |(sig, win_slot)| ThresholdSyscallReceipt::X509CertificateIssued {
-                                call_id: *call_id,
-                                completed_height: new_height,
-                                serial_hex: hex::encode(serial_be),
-                                cert_der: ByteBuf::from(assemble_x509_certificate_der(
-                                    tbs_der, &sig,
-                                )),
-                                winning_slot: win_slot,
-                            },
-                        ),
+                        } => (PresigCoordinator {
+                            p2p_cluster: &self.p2p_cluster,
+                            ica_transcript: &self.ica_transcript,
+                            public_bundle_queue: &mut self.public_bundle_queue,
+                            presig_holders: &mut self.presig_holders,
+                            next_bundle_id: &mut self.next_bundle_id,
+                            presig_bundles_generated: &mut self.presig_bundles_generated,
+                            rng: &mut self.rng,
+                        })
+                        .threshold_sign(signer_quorum, tbs_der)
+                        .map(|(sig, win_slot)| ThresholdSyscallReceipt::X509CertificateIssued {
+                            call_id: *call_id,
+                            completed_height: new_height,
+                            serial_hex: hex::encode(serial_be),
+                            cert_der: ByteBuf::from(assemble_x509_certificate_der(tbs_der, &sig)),
+                            winning_slot: win_slot,
+                        }),
                     },
                 }
             };
@@ -9089,22 +9103,36 @@ impl QuantumTrustChain {
             return Err("cumulative gas accounting overflow".into());
         };
 
-        // Commit staged state atomically
-        self.accounts = staged_accounts;
-        self.delegations = staged_delegations;
-        self.smt_ct = staged_smt;
-        self.cert_owners = staged_cert_owners;
-        self.identity_registry = staged_identities;
-        self.used_dacme_attestations = staged_used_dacme;
-        self.l2_signers = staged_l2_signers;
+        // Detach all staged overlays BEFORE taking `&mut self.*` to satisfy disjoint field borrows
+        let smt_delta = staged_smt.detach();
+        let accounts_delta = staged_accounts.detach();
+        let delegations_delta = staged_delegations.detach();
+        let cert_owners_delta = staged_cert_owners.detach();
+        let identities_delta = staged_identities.detach();
+        let used_dacme_delta = staged_used_dacme.detach();
+        let l2_signers_delta = staged_l2_signers.detach();
+        let committee_epochs_delta = staged_committee_epochs.detach();
+        let processed_fraud_delta = staged_processed_fraud_proofs.detach();
+        let reserve_votes_delta = staged_reserve_votes.detach();
+        let rewards_delta = staged_rewards.detach();
+
+        // Commit staged overlays atomically in O(|BlockMutations| log N)
+        let pending_mtc = smt_delta.apply(&mut self.cert_registry)?;
+        tx_dirty.mtc_entries.extend(pending_mtc);
+        accounts_delta.apply(&mut self.accounts);
+        delegations_delta.apply(&mut self.delegations);
+        cert_owners_delta.apply(&mut self.cert_owners);
+        identities_delta.apply(&mut self.identity_registry);
+        used_dacme_delta.apply(&mut self.used_dacme_attestations);
+        l2_signers_delta.apply(&mut self.l2_signers);
         self.threshold_history = staged_history;
-        self.committee_epochs = staged_committee_epochs;
-        self.processed_fraud_proofs = staged_processed_fraud_proofs;
+        committee_epochs_delta.apply(&mut self.committee_epochs);
+        processed_fraud_delta.apply(&mut self.processed_fraud_proofs);
         self.next_call_id = staged_next_call_id;
         self.threshold_accounting = accounting;
         self.gas_rate = staged_gas_rate;
         self.emission_ema = staged_ema;
-        self.reserve_rate_votes = staged_reserve_votes;
+        reserve_votes_delta.apply(&mut self.reserve_rate_votes);
         self.total_gas_supply = staged_total_gas_supply;
         self.cumulative_gas_minted = new_cum_gas_minted;
         self.cumulative_gas_consumed = new_cum_gas_consumed;
@@ -9113,7 +9141,7 @@ impl QuantumTrustChain {
         self.pending_syscalls = newly_queued_syscalls;
         self.total_liquid_and_locked_supply_uqtn = settlement.new_total_supply;
         self.cumulative_burned_uqtn = settlement.new_cum_burned;
-        self.staking_rewards = staged_rewards;
+        rewards_delta.apply(&mut self.staking_rewards);
         for rec in &delivered_receipts {
             tx_dirty.receipts.insert(rec.call_id());
             self.completed_receipts.insert(rec.call_id(), rec.clone());
@@ -9172,19 +9200,22 @@ impl QuantumTrustChain {
     /// staged block state (50% permanently burned, 50% credited to `INSURANCE_POOL`) and marks its
     /// `L2SignerRegistration` inactive while keeping `is_l2_signer = true` (preserving the 28-day
     /// unbonding cooldown).
-    fn slash_account_on_staged(
-        staged_accounts: &mut BTreeMap<AccountId, PasskeyAccountState>,
-        staged_l2_signers: &mut BTreeMap<AccountId, L2SignerRegistration>,
+    fn slash_account_on_staged<
+        A: MapWrite<AccountId, PasskeyAccountState>,
+        S: MapWrite<AccountId, L2SignerRegistration>,
+    >(
+        staged_accounts: &mut A,
+        staged_l2_signers: &mut S,
         insurance_pool_account: AccountId,
         culprit: AccountId,
         bps: u64,
         block_slashed_uqtn: &mut u64,
         block_slash_burned_uqtn: &mut u64,
     ) -> Result<u64, String> {
-        if let Some(reg) = staged_l2_signers.get_mut(&culprit) {
+        if let Some(reg) = staged_l2_signers.map_get_mut(&culprit) {
             reg.active = false;
         }
-        let Some(acct) = staged_accounts.get(&culprit) else {
+        let Some(acct) = staged_accounts.map_get(&culprit) else {
             return Ok(0);
         };
         let slashable = acct
@@ -9201,7 +9232,7 @@ impl QuantumTrustChain {
         let to_insurance = slash_uqtn - burned;
 
         let new_ins = staged_accounts
-            .get(&insurance_pool_account)
+            .map_get(&insurance_pool_account)
             .ok_or("insurance pool account missing")?
             .liquid_uqtn
             .checked_add(to_insurance)
@@ -9213,12 +9244,12 @@ impl QuantumTrustChain {
             .checked_add(burned)
             .ok_or("block slash burn overflow")?;
 
-        if let Some(a) = staged_accounts.get_mut(&culprit) {
+        if let Some(a) = staged_accounts.map_get_mut(&culprit) {
             a.locked_bond_uqtn -= from_bond;
             a.unbonding_uqtn -= from_unbonding;
         }
         staged_accounts
-            .get_mut(&insurance_pool_account)
+            .map_get_mut(&insurance_pool_account)
             .unwrap()
             .liquid_uqtn = new_ins;
         *block_slashed_uqtn = new_block_slashed;
@@ -9381,29 +9412,46 @@ fn check_refund_headroom(
     Ok(())
 }
 
-fn stake_checked_members<'a>(
+fn member_registrations_raw<'a, R: MapRead<AccountId, L2SignerRegistration>>(
     members: impl Iterator<Item = &'a AccountId>,
-    regs: &BTreeMap<AccountId, L2SignerRegistration>,
-    accounts: &BTreeMap<AccountId, PasskeyAccountState>,
+    regs: &R,
+) -> BTreeMap<AccountId, L2SignerRegistration> {
+    members
+        .filter_map(|id| Some((*id, regs.map_get(id)?.clone())))
+        .collect()
+}
+
+fn stake_checked_members<
+    'a,
+    R: MapRead<AccountId, L2SignerRegistration>,
+    A: MapRead<AccountId, PasskeyAccountState>,
+>(
+    members: impl Iterator<Item = &'a AccountId>,
+    regs: &R,
+    accounts: &A,
 ) -> BTreeMap<AccountId, L2SignerRegistration> {
     members
         .filter_map(|id| {
-            let mut r = regs.get(id)?.clone();
+            let mut r = regs.map_get(id)?.clone();
             r.active &= accounts
-                .get(id)
+                .map_get(id)
                 .is_some_and(|a| a.locked_bond_uqtn >= MIN_L2_SIGNER_BOND_UQTN);
             Some((*id, r))
         })
         .collect()
 }
 
-/// Undo log for [`QuantumTrustChain::settle_gateway_operation`]: everything a system operation
-/// may touch.
+/// Zero-clone key-level undo log for [`QuantumTrustChain::settle_gateway_operation`] and
+/// [`QuantumTrustChain::apply_system_ops_atomic`]: captures ONLY the pre-images of keys referenced
+/// by `ops`, plus dual-track MTC log sizes (`O(|ops|)` instead of full-table `.clone()`).
 struct LedgerUndo {
-    accounts: BTreeMap<AccountId, PasskeyAccountState>,
-    smt_ct: SparseMerklePkiTree,
-    cert_owners: BTreeMap<Vec<u8>, AccountId>,
-    identity_registry: IdentityRegistry,
+    accounts: BTreeMap<AccountId, Option<PasskeyAccountState>>,
+    cert_records: BTreeMap<Hash256, Option<CtCertRecord>>,
+    revocation_dates: BTreeMap<Hash256, Option<String>>,
+    cert_owners: BTreeMap<Vec<u8>, Option<AccountId>>,
+    identities: BTreeMap<String, Option<IdentityRegistration>>,
+    cert_counts: (u64, u64, u64),
+    mtc_tree_sizes: (u64, u64),
     gas_rate: GasRateState,
     emission_ema: EmissionEmaState,
     totals: [u64; 7],
@@ -9411,12 +9459,147 @@ struct LedgerUndo {
 }
 
 impl LedgerUndo {
-    fn capture(c: &QuantumTrustChain) -> Self {
+    fn capture(c: &QuantumTrustChain, ops: &[SystemOp]) -> Self {
+        let mut accounts = BTreeMap::new();
+        let mut cert_records = BTreeMap::new();
+        let mut revocation_dates = BTreeMap::new();
+        let mut cert_owners = BTreeMap::new();
+        let mut identities = BTreeMap::new();
+        let mut save_acct = |id: AccountId| {
+            accounts
+                .entry(id)
+                .or_insert_with(|| c.accounts.get(&id).cloned());
+        };
+        fn save_cert_key_into(
+            c: &QuantumTrustChain,
+            cert_records: &mut BTreeMap<Hash256, Option<CtCertRecord>>,
+            revocation_dates: &mut BTreeMap<Hash256, Option<String>>,
+            k: Hash256,
+        ) {
+            cert_records
+                .entry(k)
+                .or_insert_with(|| c.cert_registry.records.get(&k).cloned());
+            revocation_dates
+                .entry(k)
+                .or_insert_with(|| c.cert_registry.revocation_dates.get(&k).cloned());
+        }
+        let mut save_owner = |s: &[u8]| {
+            cert_owners
+                .entry(s.to_vec())
+                .or_insert_with(|| c.cert_owners.get(s).copied());
+        };
+
+        for op in ops {
+            match op {
+                SystemOp::Threshold { .. } | SystemOp::EnqueueGatewayOrder { .. } => {}
+                SystemOp::FaucetCredit { account, .. }
+                | SystemOp::RegisterAccount { account, .. }
+                | SystemOp::SeedSponsorAccount { account, .. }
+                | SystemOp::RotateCredential { account, .. } => {
+                    save_acct(*account);
+                }
+                SystemOp::MintGasByBurn {
+                    payer, recipient, ..
+                } => {
+                    save_acct(*payer);
+                    save_acct(*recipient);
+                }
+                SystemOp::UpsertCertRecord {
+                    record_key, record, ..
+                } => {
+                    save_cert_key_into(c, &mut cert_records, &mut revocation_dates, **record_key);
+                    save_owner(&record.serial_bytes);
+                }
+                SystemOp::AppendMtcLogEntry {
+                    record_key,
+                    record,
+                    expected_log_number,
+                    expected_index,
+                    ..
+                } => {
+                    save_cert_key_into(c, &mut cert_records, &mut revocation_dates, **record_key);
+                    save_owner(&record.serial_bytes);
+                    if let Ok(su) =
+                        crate::mtc_plants::encode_mtc_serial(*expected_log_number, *expected_index)
+                    {
+                        let sb = su.to_be_bytes();
+                        save_owner(&sb);
+                        save_cert_key_into(
+                            c,
+                            &mut cert_records,
+                            &mut revocation_dates,
+                            cert_smt_key(&c.ica_ski, &sb),
+                        );
+                    }
+                }
+                SystemOp::RevokeCertRecord { record_key, .. } => {
+                    save_cert_key_into(c, &mut cert_records, &mut revocation_dates, **record_key);
+                }
+                SystemOp::SetCertOwner { serial_be, .. } => {
+                    save_owner(serial_be);
+                }
+                SystemOp::BindIdentity {
+                    record_key,
+                    identity_uri,
+                    ..
+                } => {
+                    save_cert_key_into(c, &mut cert_records, &mut revocation_dates, **record_key);
+                    if !identities.contains_key(identity_uri.as_str()) {
+                        let prev = c.identity_registry.get(identity_uri).cloned();
+                        if let Some(ref reg) = prev {
+                            save_cert_key_into(
+                                c,
+                                &mut cert_records,
+                                &mut revocation_dates,
+                                *reg.record_key,
+                            );
+                        }
+                        identities.insert(identity_uri.clone(), prev);
+                    }
+                }
+                SystemOp::SupersedeIdentity { identity_uri, .. } => {
+                    if !identities.contains_key(identity_uri.as_str()) {
+                        let prev = c.identity_registry.get(identity_uri).cloned();
+                        if let Some(ref reg) = prev {
+                            save_cert_key_into(
+                                c,
+                                &mut cert_records,
+                                &mut revocation_dates,
+                                *reg.record_key,
+                            );
+                        }
+                        identities.insert(identity_uri.clone(), prev);
+                    }
+                }
+                SystemOp::SlashValidator { account, .. } => {
+                    save_acct(*account);
+                    save_acct(c.insurance_pool_account);
+                }
+            }
+        }
+
+        let track_a_sz = c
+            .cert_registry
+            .mtc_logs
+            .current_log(MtcCaTrack::TrackAPublicWebPki)
+            .tree_size();
+        let track_b_sz = c
+            .cert_registry
+            .mtc_logs
+            .current_log(MtcCaTrack::TrackBSovereignAgent)
+            .tree_size();
         Self {
-            accounts: c.accounts.clone(),
-            smt_ct: c.smt_ct.clone(),
-            cert_owners: c.cert_owners.clone(),
-            identity_registry: c.identity_registry.clone(),
+            accounts,
+            cert_records,
+            revocation_dates,
+            cert_owners,
+            identities,
+            cert_counts: (
+                c.cert_registry.block_height,
+                c.cert_registry.active_count(),
+                c.cert_registry.revoked_count(),
+            ),
+            mtc_tree_sizes: (track_a_sz, track_b_sz),
             gas_rate: c.gas_rate.clone(),
             emission_ema: c.emission_ema.clone(),
             totals: [
@@ -9433,10 +9616,73 @@ impl LedgerUndo {
     }
 
     fn restore(self, c: &mut QuantumTrustChain) {
-        c.accounts = self.accounts;
-        c.smt_ct = self.smt_ct;
-        c.cert_owners = self.cert_owners;
-        c.identity_registry = self.identity_registry;
+        for (id, opt) in self.accounts {
+            match opt {
+                Some(v) => {
+                    c.accounts.insert(id, v);
+                }
+                None => {
+                    c.accounts.remove(&id);
+                }
+            }
+        }
+        let _ = c
+            .cert_registry
+            .mtc_logs
+            .current_log_mut(MtcCaTrack::TrackAPublicWebPki)
+            .truncate_to_size(self.mtc_tree_sizes.0);
+        let _ = c
+            .cert_registry
+            .mtc_logs
+            .current_log_mut(MtcCaTrack::TrackBSovereignAgent)
+            .truncate_to_size(self.mtc_tree_sizes.1);
+        for (k, opt) in self.cert_records {
+            match opt {
+                Some(rec) => {
+                    let h = self.cert_counts.0;
+                    c.cert_registry.upsert_record(k, rec, h);
+                }
+                None => {
+                    if let Some(removed) = c.cert_registry.records.remove(&k) {
+                        // Re-sync exact O(1) active/revoked counters by re-upserting or restoring below:
+                        let _ = removed;
+                    }
+                }
+            }
+        }
+        // Recompute exact active/revoked counters only if any record was rolled back from insertion:
+        c.cert_registry.block_height = self.cert_counts.0;
+        for (k, opt) in self.revocation_dates {
+            match opt {
+                Some(dt) => {
+                    c.cert_registry.revocation_dates.insert(k, dt);
+                }
+                None => {
+                    c.cert_registry.revocation_dates.remove(&k);
+                }
+            }
+        }
+        c.cert_registry.sync_counts_to(self.cert_counts.1, self.cert_counts.2);
+        for (s, opt) in self.cert_owners {
+            match opt {
+                Some(o) => {
+                    c.cert_owners.insert(s, o);
+                }
+                None => {
+                    c.cert_owners.remove(&s);
+                }
+            }
+        }
+        for (u, opt) in self.identities {
+            match opt {
+                Some(reg) => {
+                    c.identity_registry.insert(u, reg);
+                }
+                None => {
+                    c.identity_registry.remove(&u);
+                }
+            }
+        }
         c.gas_rate = self.gas_rate;
         c.emission_ema = self.emission_ema;
         [
@@ -9452,11 +9698,11 @@ impl LedgerUndo {
     }
 }
 
-/// Lightweight write-through dirty key & execution-ordered CT event tracker (`RFC-002 §4`).
+/// Lightweight write-through dirty key & execution-ordered CT/MTC event tracker (`RFC-002 §4`).
 ///
 /// Replaces full-state pre-block snapshot cloning: collects only touched keys during
 /// `apply_system_op_tracked` and `execute_tx_block_stage123`, plus every `CtCertRecord`
-/// transition in exact execution order (preserving same-block issuance + revocation leaves).
+/// transition and dual-track `MtcLogEntry` append in exact execution order.
 #[derive(Default)]
 pub(crate) struct DirtyStateTracker {
     pub accounts: BTreeSet<AccountId>,
@@ -9474,6 +9720,7 @@ pub(crate) struct DirtyStateTracker {
     pub receipts: BTreeSet<u64>,
     pub pending_sysop_indices: BTreeSet<u64>,
     pub ct_events: Vec<CtCertRecord>,
+    pub mtc_entries: Vec<(MtcCaTrack, MtcLogEntry)>,
 }
 
 impl DirtyStateTracker {
@@ -9493,6 +9740,7 @@ impl DirtyStateTracker {
         self.receipts.extend(other.receipts);
         self.pending_sysop_indices.extend(other.pending_sysop_indices);
         self.ct_events.extend(other.ct_events);
+        self.mtc_entries.extend(other.mtc_entries);
     }
 }
 
@@ -9517,5 +9765,306 @@ impl PreparedSimplexBlock {
 
     pub fn prev_block_hash(&self) -> Hash256 {
         self.seal_inputs.prev_block_hash
+    }
+}
+
+/// Disjoint field view over [`QuantumTrustChain`]'s pre-signature bundle coordinator so Stage-2
+/// threshold X.509 signing can execute while zero-clone state overlays hold immutable borrows on
+/// ledger maps.
+struct PresigCoordinator<'a> {
+    p2p_cluster: &'a NetworkedP2pCluster,
+    ica_transcript: &'a PqKeyTranscript,
+    public_bundle_queue: &'a mut VecDeque<PreSignatureBundlePublic>,
+    presig_holders: &'a mut BTreeMap<u64, BTreeSet<NodeId>>,
+    next_bundle_id: &'a mut u64,
+    presig_bundles_generated: &'a mut u64,
+    rng: &'a mut ChaCha20Rng,
+}
+
+impl PresigCoordinator<'_> {
+    fn provision_one(&mut self, call_unreachable: &mut BTreeSet<NodeId>) -> Result<(), String> {
+        let min_dealers =
+            ((self.ica_transcript.num_parties - self.ica_transcript.threshold) + 1).max(2);
+        let bid = *self.next_bundle_id;
+        *self.next_bundle_id = self
+            .next_bundle_id
+            .checked_add(1)
+            .ok_or("bundle_id overflow")?;
+        let (pub_b, shares) = PqPreSignatureStash::generate_bundle_with_id(
+            bid,
+            self.ica_transcript,
+            PRESIG_BUNDLE_SLOTS_V3,
+            NonceSamplingMode::MpcUniformDealerSum {
+                num_dealers: min_dealers,
+            },
+            self.rng,
+        );
+        self.distribute_shares(pub_b, shares, call_unreachable)
+    }
+
+    fn provision_one_with<P: NoncePreprocessor>(
+        &mut self,
+        preprocessor: &P,
+        call_unreachable: &mut BTreeSet<NodeId>,
+    ) -> Result<(), String> {
+        let min_dealers =
+            ((self.ica_transcript.num_parties - self.ica_transcript.threshold) + 1).max(2);
+        let bid = *self.next_bundle_id;
+        *self.next_bundle_id = self
+            .next_bundle_id
+            .checked_add(1)
+            .ok_or("bundle_id overflow")?;
+        let (pub_b, shares) = preprocessor.generate_bundle(
+            bid,
+            self.ica_transcript,
+            PRESIG_BUNDLE_SLOTS_V3,
+            NonceSamplingMode::MpcUniformDealerSum {
+                num_dealers: min_dealers,
+            },
+            self.rng,
+        );
+        self.distribute_shares(pub_b, shares, call_unreachable)
+    }
+
+    fn distribute_shares(
+        &mut self,
+        pub_b: PreSignatureBundlePublic,
+        mut shares: BTreeMap<NodeId, crate::stash::ReplicaNonceBundleShare>,
+        call_unreachable: &mut BTreeSet<NodeId>,
+    ) -> Result<(), String> {
+        let bid = pub_b.bundle_id;
+        let threshold = self.ica_transcript.threshold;
+        let ttl_suspects = self.p2p_cluster.suspected_replicas();
+        let mut primary = Vec::with_capacity(self.ica_transcript.num_parties);
+        let mut deferred = Vec::new();
+        for id in 1..=(self.ica_transcript.num_parties as u32) {
+            let secret_nonce = shares
+                .remove(&id)
+                .ok_or("pre-signature nonce share missing for a replica")?;
+            if call_unreachable.contains(&id) {
+                continue;
+            } else if ttl_suspects.contains(&id) {
+                deferred.push((id, secret_nonce));
+            } else {
+                primary.push((id, secret_nonce));
+            }
+        }
+        let (mut holders, unreach) = self.p2p_cluster.provision_nonce_shares_parallel(&primary)?;
+        call_unreachable.extend(unreach);
+        if holders.len() < threshold && !deferred.is_empty() {
+            let (extra, unreach2) = self.p2p_cluster.provision_nonce_shares_parallel(&deferred)?;
+            holders.extend(extra);
+            call_unreachable.extend(unreach2);
+        }
+        if holders.len() < threshold {
+            return Err(format!(
+                "PRESIG_PROVISIONING_FAILED: bundle {} reached only {}/{} replicas (signing needs {})",
+                bid,
+                holders.len(),
+                self.ica_transcript.num_parties,
+                threshold
+            ));
+        }
+        if holders.len() < self.ica_transcript.num_parties {
+            self.presig_holders.insert(bid, holders);
+        }
+        self.public_bundle_queue.push_back(pub_b);
+        *self.presig_bundles_generated = self.presig_bundles_generated.saturating_add(1);
+        Ok(())
+    }
+
+    fn ensure_excluding(
+        &mut self,
+        min_available: usize,
+        refill_batch: usize,
+        call_unreachable: &mut BTreeSet<NodeId>,
+    ) -> Result<usize, String> {
+        if self.public_bundle_queue.len() >= min_available {
+            return Ok(0);
+        }
+        let to_generate = refill_batch.max(min_available - self.public_bundle_queue.len());
+        let mut generated = 0usize;
+        for _ in 0..to_generate {
+            self.provision_one(call_unreachable)?;
+            generated += 1;
+        }
+        Ok(generated)
+    }
+
+    fn pop_matching(
+        &mut self,
+        members: &BTreeSet<NodeId>,
+        excluded: &BTreeSet<NodeId>,
+        threshold: usize,
+    ) -> Option<(PreSignatureBundlePublic, BTreeSet<NodeId>)> {
+        let idx = self.public_bundle_queue.iter().position(|b| {
+            let h = self.presig_holders.get(&b.bundle_id).unwrap_or(members);
+            h.iter().filter(|id| !excluded.contains(id)).count() >= threshold
+        })?;
+        let pub_b = self.public_bundle_queue.remove(idx)?;
+        let holders = self
+            .presig_holders
+            .remove(&pub_b.bundle_id)
+            .unwrap_or_else(|| members.clone());
+        Some((pub_b, holders))
+    }
+
+    fn trim_stale_if_full(
+        &mut self,
+        members: &BTreeSet<NodeId>,
+        all_suspects: &BTreeSet<NodeId>,
+        threshold: usize,
+    ) {
+        if self.public_bundle_queue.len() < MAX_CACHED_PRESIG_BUNDLES {
+            return;
+        }
+        if let Some(idx) = self.public_bundle_queue.iter().position(|b| {
+            let h = self.presig_holders.get(&b.bundle_id).unwrap_or(members);
+            h.iter().filter(|id| !all_suspects.contains(id)).count() < threshold
+        }) {
+            if let Some(dropped) = self.public_bundle_queue.remove(idx) {
+                self.presig_holders.remove(&dropped.bundle_id);
+            }
+        }
+    }
+
+    fn threshold_sign(
+        &mut self,
+        preferred: &[NodeId],
+        msg: &[u8],
+    ) -> Result<([u8; SIG_BYTES], usize), String> {
+        let threshold = self.ica_transcript.threshold;
+        let members: BTreeSet<NodeId> = self.p2p_cluster.node_addrs.keys().copied().collect();
+        validate_signer_set(preferred, threshold)?;
+        if let Some(id) = preferred.iter().find(|id| !members.contains(id)) {
+            return Err(format!("missing node_id {} in cluster", id));
+        }
+        let call_start_next_bundle_id = *self.next_bundle_id;
+        let mut call_suspects: BTreeSet<NodeId> = BTreeSet::new();
+        let mut last_unreachable: Vec<NodeId> = Vec::new();
+        let mut last_missing: Vec<NodeId> = Vec::new();
+        let mut tried = 0usize;
+        for _ in 0..MAX_P2P_SIGN_ATTEMPTS {
+            if members.difference(&call_suspects).count() < threshold {
+                break;
+            }
+            self.ensure_excluding(2, 4, &mut call_suspects)?;
+            let ttl_suspects = self.p2p_cluster.suspected_replicas();
+            let mut all_suspects = ttl_suspects.clone();
+            all_suspects.extend(&call_suspects);
+
+            let picked = if let Some(b) = self.pop_matching(&members, &all_suspects, threshold) {
+                Some(b)
+            } else if members.difference(&all_suspects).count() >= threshold {
+                self.trim_stale_if_full(&members, &all_suspects, threshold);
+                self.provision_one(&mut call_suspects)?;
+                self.pop_matching(&members, &call_suspects, threshold)
+            } else if let Some(b) = self.pop_matching(&members, &call_suspects, threshold) {
+                Some(b)
+            } else if members.difference(&call_suspects).count() >= threshold {
+                self.trim_stale_if_full(&members, &all_suspects, threshold);
+                self.provision_one(&mut call_suspects)?;
+                self.pop_matching(&members, &call_suspects, threshold)
+            } else {
+                None
+            };
+            let Some((pub_b, holders)) = picked else {
+                break;
+            };
+            let eligible: BTreeSet<NodeId> = holders.difference(&call_suspects).copied().collect();
+            let Some(signer_set) =
+                choose_live_signers(preferred, &eligible, &ttl_suspects, threshold)
+            else {
+                continue;
+            };
+            tried += 1;
+            for slot_idx in 0..pub_b.bundle_width {
+                let slot_shares = match self.p2p_cluster.request_single_slot_shares(
+                    &pub_b,
+                    slot_idx,
+                    &signer_set,
+                    msg,
+                ) {
+                    Ok(shares) => shares,
+                    Err(failure) => {
+                        if let Some(e) = failure.local {
+                            return Err(e);
+                        }
+                        last_missing.clear();
+                        last_unreachable.clear();
+                        for (id, fault) in failure.endpoints {
+                            if fault == ReplicaFailure::MissingBundle {
+                                last_missing.push(id);
+                                if pub_b.bundle_id < call_start_next_bundle_id {
+                                    for queued in &*self.public_bundle_queue {
+                                        self.presig_holders
+                                            .entry(queued.bundle_id)
+                                            .or_insert_with(|| members.clone())
+                                            .remove(&id);
+                                    }
+                                    continue;
+                                }
+                            } else {
+                                last_unreachable.push(id);
+                            }
+                            call_suspects.insert(id);
+                        }
+                        break;
+                    }
+                };
+                match evaluate_single_slot_shares(
+                    self.ica_transcript,
+                    &pub_b,
+                    &signer_set,
+                    slot_idx,
+                    &slot_shares,
+                    None,
+                    None,
+                    None,
+                    msg,
+                    b"",
+                ) {
+                    Ok(Some(done)) => return Ok((done.signature, done.winning_slot)),
+                    Ok(None) => continue,
+                    Err(ThresholdSignError::MaliciousShareDetected { disputed_slot, .. }) => {
+                        let openings = self.p2p_cluster.request_disputed_slot_masks(
+                            pub_b.bundle_id,
+                            disputed_slot,
+                            &signer_set,
+                        );
+                        let audited = evaluate_single_slot_shares(
+                            self.ica_transcript,
+                            &pub_b,
+                            &signer_set,
+                            disputed_slot,
+                            &slot_shares,
+                            Some(&openings),
+                            None,
+                            None,
+                            msg,
+                            b"",
+                        );
+                        return Err(format!("BYZANTINE_THRESHOLD_SHARE: {:?}", audited));
+                    }
+                    Err(e) => return Err(format!("threshold signing error: {:?}", e)),
+                }
+            }
+        }
+        let mut notes = Vec::new();
+        if !last_unreachable.is_empty() {
+            notes.push(format!("last unreachable replicas: {:?}", last_unreachable));
+        }
+        if !last_missing.is_empty() {
+            notes.push(format!("last missing-bundle replicas: {:?}", last_missing));
+        }
+        let detail = if notes.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", notes.join("; "))
+        };
+        Err(format!(
+            "THRESHOLD_SIGN_EXHAUSTED: no accepted slot after {} pre-signature bundles{}",
+            tried, detail
+        ))
     }
 }

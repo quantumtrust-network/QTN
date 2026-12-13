@@ -46,7 +46,7 @@ pub struct Session<'a> {
     pub master: &'a PqVetKdMasterPublicKey,
     pub scope: &'a str,
     pub identity: &'a str,
-    pub ct: &'a PqVetKdCiphertext,
+    pub ct: Option<&'a PqVetKdCiphertext>,
     pub tpk: &'a PqTransportPublicKey,
     pub versions: &'a BTreeMap<(u32, u32), u64>,
 }
@@ -282,7 +282,7 @@ impl ShareInput {
         signers: &[u32],
         scope: &str,
         identity: &str,
-        ct: &PqVetKdCiphertext,
+        ct: Option<&PqVetKdCiphertext>,
         tpk: &PqTransportPublicKey,
     ) -> Result<Self, String> {
         let ctx = hash(
@@ -338,7 +338,7 @@ impl ShareInput {
             &d.signers,
             enforced_scope,
             identity,
-            ciphertext,
+            ciphertext.as_ref(),
             tpk,
         )
     }
@@ -564,7 +564,12 @@ impl Session<'_> {
         }
         let _ = self.master.master_key_id()?;
         let _ = lagrange_mp12_at_zero(self.signers)?;
-        self.ct.validate_structure(self.scope, self.identity)?;
+        if self.scope.is_empty() || self.identity.is_empty() {
+            return Err("empty vetKD scope or identity".into());
+        }
+        if let Some(ct) = self.ct {
+            ct.validate_structure(self.scope, self.identity)?;
+        }
         self.tpk.validate()?;
         ShareInput::new(
             self.chain,
@@ -612,7 +617,7 @@ impl Session<'_> {
         let root_com = rep.public_anchor.anchor_commitment(self.epoch, id)?;
 
         let (enc_sh, anchor_opening, aux0_com, quot_com, proof) =
-            replica_derive_and_prove_vetkd_share(
+            replica_derive_and_prove_vetkd_share_optional_ct(
                 rep,
                 *input.context,
                 self.signers,
@@ -816,7 +821,7 @@ fn proved_contributions_recover_client_payload_for_dynamic_committee() {
         master: &master,
         scope: "test",
         identity: "acct",
-        ct: &ct,
+        ct: Some(&ct),
         tpk: &tpk,
         versions: &versions,
     };

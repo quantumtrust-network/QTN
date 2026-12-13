@@ -32,7 +32,7 @@
 
 use crate::dkg::{PqKeyTranscript, ReplicaState};
 use crate::pq_vetkd::{
-    aggregate_encrypted_vetkd_shares, replica_derive_encrypted_vetkd_share,
+    aggregate_encrypted_vetkd_shares, replica_derive_encrypted_vetkd_share_optional_ct,
     AggregatedEncryptedVetKdShare, PqTransportPublicKey, PqVetKdCiphertext,
     ReplicaEncryptedVetKdShare, ReplicaVetKdShare,
 };
@@ -973,7 +973,8 @@ pub enum P2pRpcRequest {
         #[cbor(key = 10)]
         signer_set: Vec<NodeId>,
         #[cbor(key = 17)]
-        ciphertext: PqVetKdCiphertext,
+        #[serde(default)]
+        ciphertext: Option<PqVetKdCiphertext>,
         #[cbor(key = 18)]
         tpk: PqTransportPublicKey,
     },
@@ -2477,13 +2478,13 @@ pub fn spawn_replica_tcp_daemon_on(
                                 MAX_VETKD_DERIVATIONS_PER_KEY
                             ))
                         } else if let Some(vet_sh) = v.vetkd_share.clone() {
-                            match replica_derive_encrypted_vetkd_share(
+                            match replica_derive_encrypted_vetkd_share_optional_ct(
                                 &vet_sh,
                                 &signer_set,
                                 session_id,
                                 &enforced_scope,
                                 &enforced_identity,
-                                &ciphertext,
+                                ciphertext.as_ref(),
                                 &tpk,
                                 &mut v.rng,
                             ) {
@@ -3224,6 +3225,25 @@ impl NetworkedP2pCluster {
         ciphertext: &PqVetKdCiphertext,
         tpk: &PqTransportPublicKey,
     ) -> Result<AggregatedEncryptedVetKdShare, ReplicaRoundError> {
+        self.request_vetkd_aggregated_share_optional_ct(
+            session_id,
+            enforced_scope,
+            enforced_identity,
+            signer_set,
+            Some(ciphertext),
+            tpk,
+        )
+    }
+
+    pub fn request_vetkd_aggregated_share_optional_ct(
+        &self,
+        session_id: u64,
+        enforced_scope: &str,
+        enforced_identity: &str,
+        signer_set: &[NodeId],
+        ciphertext: Option<&PqVetKdCiphertext>,
+        tpk: &PqTransportPublicKey,
+    ) -> Result<AggregatedEncryptedVetKdShare, ReplicaRoundError> {
         let targets = self.round_targets(signer_set)?;
         let outcomes = targets
             .into_par_iter()
@@ -3233,7 +3253,7 @@ impl NetworkedP2pCluster {
                     enforced_scope: enforced_scope.to_string(),
                     enforced_identity: enforced_identity.to_string(),
                     signer_set: signer_set.to_vec(),
-                    ciphertext: ciphertext.clone(),
+                    ciphertext: ciphertext.cloned(),
                     tpk: tpk.clone(),
                 };
                 let outcome = match call_p2p_rpc_classified(
@@ -3311,6 +3331,25 @@ impl NetworkedP2pCluster {
         ciphertext: &PqVetKdCiphertext,
         tpk: &PqTransportPublicKey,
     ) -> Result<AggregatedEncryptedVetKdShare, String> {
+        self.derive_vetkd_with_live_quorum_optional_ct(
+            session_id,
+            enforced_scope,
+            enforced_identity,
+            threshold,
+            Some(ciphertext),
+            tpk,
+        )
+    }
+
+    pub fn derive_vetkd_with_live_quorum_optional_ct(
+        &self,
+        session_id: u64,
+        enforced_scope: &str,
+        enforced_identity: &str,
+        threshold: usize,
+        ciphertext: Option<&PqVetKdCiphertext>,
+        tpk: &PqTransportPublicKey,
+    ) -> Result<AggregatedEncryptedVetKdShare, String> {
         if session_id & VETKD_RETRY_MASK != 0 {
             return Err(format!("vetKD session id {:#x} overlaps the retry bits", session_id));
         }
@@ -3337,7 +3376,7 @@ impl NetworkedP2pCluster {
                 break;
             };
             tried = attempt + 1;
-            match self.request_vetkd_aggregated_share(
+            match self.request_vetkd_aggregated_share_optional_ct(
                 session_id | (attempt << VETKD_RETRY_SHIFT),
                 enforced_scope,
                 enforced_identity,
