@@ -57,6 +57,7 @@ OPTIONS:
   --endorse-genesis <FILE>     Verify this holder's DKG and output its GenesisMember vote
   --expect-digest <HEX>        Independently pinned 32-byte PublicGenesis digest
   --ceremony <PLAN.cbor>       Run one locally pinned DKG or nonce ceremony, output public CBOR
+  --successor-peers <FILE>     Locally pinned candidate peer roster for the worker
   --worker                     Serve bounded CBOR jobs on a private stdin/stdout pipe
   --genesis <FILE>             Signed public genesis for the worker
   --chain-id <ID>              Independently pinned chain ID
@@ -124,6 +125,7 @@ fn main() {
     let mut genesis = None;
     let mut validators = None;
     let mut mpc_peers = None;
+    let mut successor_peers = None;
     let mut chain_id = None;
     let mut init_vault = false;
     let mut inspect_vault = false;
@@ -172,7 +174,7 @@ fn main() {
                 dev = true;
                 idx += 1;
             }
-            "--validators" | "--chain-id" | "--genesis" | "--mpc-peers" => {
+            "--validators" | "--chain-id" | "--genesis" | "--mpc-peers" | "--successor-peers" => {
                 let Some(arg) = args.get(idx + 1) else {
                     eprintln!("missing value for {}", args[idx]);
                     std::process::exit(2)
@@ -181,6 +183,7 @@ fn main() {
                     "--validators" => &mut validators,
                     "--chain-id" => &mut chain_id,
                     "--mpc-peers" => &mut mpc_peers,
+                    "--successor-peers" => &mut successor_peers,
                     _ => &mut genesis,
                 };
                 *dest = Some(arg.clone());
@@ -294,6 +297,7 @@ fn main() {
         || !worker
             && (dev
                 || mpc_peers.is_some()
+                || successor_peers.is_some()
                 || genesis.is_some()
                 || chain_id.is_some()
                 || validators.is_some())
@@ -524,6 +528,11 @@ fn main() {
             .map_err(|e| e.to_string())
             .and_then(|raw| {
                 qtn_node::worker_rpc::WorkerNetwork::load(&chain, &raw, &pins, dev).and_then(|w| {
+                    let w = if let Some(path) = successor_peers {
+                        w.with_successor_peers(&std::fs::read(path).map_err(|e| e.to_string())?)?
+                    } else {
+                        w
+                    };
                     match mpc_peers {
                         Some(path) => {
                             w.with_peers(&std::fs::read(path).map_err(|e| e.to_string())?)
@@ -544,9 +553,8 @@ fn main() {
             )
             .await?;
             config.reconcile_rotation(&mut vault, &passphrase).await?;
-            drop(passphrase);
             config
-                .serve(&mut vault, std::io::stdin(), std::io::stdout())
+                .serve(&mut vault, &passphrase, std::io::stdin(), std::io::stdout())
                 .await
         });
         if let Err(e) = result {
@@ -604,8 +612,8 @@ fn main() {
 
         let (done_tx, done_rx) = futures::channel::oneshot::channel::<()>();
         std::thread::spawn(move || {
-            qtn_node::validator_rpc::serve_http(listener,&std::sync::atomic::AtomicBool::new(false),|stream|{
-                if !qtn_node::validator_rpc::read_signer_status_request(stream){return;}
+            qtn_node::validator_rpc::serve_http(listener,&std::sync::atomic::AtomicBool::new(false),0,|stream,req|{
+                if !qtn_node::validator_rpc::read_signer_status_request(stream,&req){return;}
                 let validator_height = match forward_http_once(
                     &upstream_clean,
                     "GET",

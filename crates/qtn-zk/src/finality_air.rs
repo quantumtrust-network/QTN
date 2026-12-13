@@ -16,8 +16,7 @@
 //!      `> 171`-bit Schwartz-Zippel soundness).
 //!   3. Every recovered `pk_v` authenticates against `validator_set_root` at exact leaf position
 //!      `val_id` through `tree_depth` binary Poseidon2 Merkle levels.
-//! - Uses compact non-hiding [`crate::stark_config::public_stark_config`] (`130`-bit conjectured
-//!   post-quantum FRI soundness) because finality votes and headers are public.
+//! - Uses compact non-hiding [`crate::stark_config::public_stark_config`] because finality votes and headers are public.
 
 use crate::mldsa_air::{GoldilocksPoseidon2Air8, P2_NUM_COLS};
 use crate::poseidon::{

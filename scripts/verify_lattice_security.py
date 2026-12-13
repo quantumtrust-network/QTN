@@ -281,12 +281,12 @@ def verify_stark_and_protocol_soundness() -> bool:
     pub_fri_bits = FRI_PUB_LOG_BLOWUP * FRI_PUB_QUERIES + FRI_PUB_POW_BITS
 
     # ReshareDealAir / ReshareAccAir / SignDisputeAir (ML-DSA-65 over F_{q^6}):
-    # Max bivariate polynomial degree <= 255 + 4 = 259 (or 511 for SignDisputeAir).
-    sz_mldsa_reshare = math.log2((Q_MLDSA ** 6) / 259.0)
+    # Max bivariate polynomial degree <= 255 + 4 + 1 = 260 (or 511 for SignDisputeAir).
+    sz_mldsa_reshare = math.log2((Q_MLDSA ** 6) / 260.0)
     sz_mldsa_dispute = math.log2((Q_MLDSA ** 6) / 515.0)
 
-    # ReshareDealAir / ReshareAccAir (PQ-vetKD, 3 challenges over Z_{Q_C}): deg <= 255 + 19 = 274
-    sz_vetkd_reshare = 3.0 * math.log2(Q_C / 274.0)
+    # ReshareDealAir / ReshareAccAir (PQ-vetKD, 3 challenges over Z_{Q_C}): deg <= 255 + 19 + 1 = 275
+    sz_vetkd_reshare = 3.0 * math.log2(Q_C / 275.0)
 
     # VetKdCiphertextAir (3 challenges over Z_{Q_C}): deg <= 511 + 9 = 520
     sz_vetkd_ct = 3.0 * math.log2(Q_C / 520.0)
@@ -297,8 +297,8 @@ def verify_stark_and_protocol_soundness() -> bool:
     # Carry events are not proven independent. The simulator's local
     # agreement diagnostic therefore contributes no soundness claim.
     checks = [
-        ("ZK HidingFriPcs conjectured PQ soundness", zk_fri_bits, 128.0),
-        ("Public Compact FRI conjectured PQ soundness", pub_fri_bits, 128.0),
+        ("ZK legacy FRI query parameter check", zk_fri_bits, 128.0),
+        ("Public legacy FRI query parameter check", pub_fri_bits, 128.0),
         ("ReshareDealAir/AccAir ML-DSA-65 SZ (F_{q^6})", sz_mldsa_reshare, 128.0),
         ("SignDisputeAir ML-DSA-65 SZ (F_{q^6})", sz_mldsa_dispute, 128.0),
         ("ReshareDealAir/AccAir PQ-vetKD SZ (3x Z_{Q_C})", sz_vetkd_reshare, 128.0),
@@ -415,6 +415,15 @@ def verify_protocol_21() -> bool:
         if 1 << (332 * blocks).bit_length() != rows:
             return False
         print(f"  SignAndShare n={n}, batch={width}, blocks={blocks}, padded rows={rows}")
+    for label, blocks, stride, expected in (
+        ("DkgBind ML-DSA", 7, 332, 4096), ("DkgBind vetKD", 7, 1307, 16384),
+        ("NonceBind", 24, 332, 8192), ("PairSeedDeriveAir", 16, 8, 128),
+    ):
+        active_rows = blocks * stride + int(label != "PairSeedDeriveAir")
+        padded = 1 << (active_rows - 1).bit_length()
+        if padded != expected:
+            return False
+        print(f"  {label} padded rows {padded}")
     active = sum(count * 65 + 3 for count in (20, 21, 1, 11)) + 8 * 69
     if active != 4009 or VETKD_MAX_DERIVATIONS_PER_KEY != 1 << 20:
         return False
@@ -447,9 +456,32 @@ def verify_protocol_21() -> bool:
         if lanes < 256 or not lanes * n * field_bytes <= 262144 < (lanes + 1) * n * field_bytes:
             return False
     print("  Each rejected conversion candidate adds 23 daBits and 23 binary triples.")
-    print("  FRI conjecture and algebraic terms must be union-bounded per order.")
-    print("  The 2^20 master authorization ceiling is a policy, not a multi-query privacy proof.")
-    print("  Joint smudging privacy, adaptive retries and lifecycle error budgets are unproved.")
+    # Plonky3 0.8 p3-security/src/deep.rs, list size 1, two adjacent
+    # evaluation points, degree 8, ZK quotient split into 16 chunks.
+    # This is a component estimate, not a complete STARK soundness proof.
+    field = GOLDILOCKS_P**2
+    rho = 2.0 ** -FRI_ZK_LOG_BLOWUP
+    eta = rho * (math.log2(math.e) + FRI_ZK_LOG_BLOWUP) / math.log2(field)
+    queries = (rho + eta) ** FRI_ZK_QUERIES * 2.0 ** -FRI_ZK_POW_BITS
+    print(f"  FRI corrected query term {-math.log2(queries):.2f} bits (random-words conjecture)")
+    for label, rows, width in (("SignAndShare", 32768, 297), ("DkgBind vetKD", 16384, 388),
+                               ("NonceBind", 8192, 297), ("DkgBind ML-DSA", 4096, 297),
+                               ("VetKdShareAir", 4096, 489), ("PairSeedDeriveAir", 128, 142),
+                               ("VetKdCiphertextAir", 2048, 391)):
+        k = 2 * rows
+        lde = k << FRI_ZK_LOG_BLOWUP
+        deep = max(8 * (k + 1) + k - 1, 17 * k + 1) / field
+        # p3-uni-stark 0.8 num_batched_openings, two evaluation points,
+        # four hiding codewords and 16 extension quotient chunks.
+        functions = 2 * (width + 4) + 17 * (2 + 4)
+        batch = (functions - 1) * lde / field
+        fold = (lde + 1) / field
+        partial = queries + deep + batch + fold
+        print(f"  {label} DEEP-ALI {-math.log2(deep):.2f} bits, "
+              f"batching {-math.log2(batch):.2f} bits, folding {-math.log2(fold):.2f} bits, "
+              f"partial sum {-math.log2(partial):.2f} bits")
+    print("  Component estimates only. AIR composition, list sizes and repeated queries "
+          "need a separate analysis. No 128-bit per-proof claim.")
     return True
 
 

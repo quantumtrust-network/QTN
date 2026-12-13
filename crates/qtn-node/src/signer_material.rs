@@ -12,20 +12,33 @@ use qtn_zk::{
 
 const FIRST_NONCE: u8 = 1;
 pub(super) const ALLOCATION: u8 = 19;
-const FIRST_DELIVERY: u8 = 32;
+const FIRST_DELIVERY: u8 = 64;
 const MAX_BUNDLES: usize = 32;
 const MAX_DISPUTE_BATCHES: usize = 1024;
 const SEALED_SEED: usize = 12 + 32 + 16;
 const OPENING_SIZE: usize = 32 + L * 256 * 4;
 
-fn nonce_key(bundle: u64, slot: u8) -> U64 {
-    U64::new(FIRST_NONCE + slot, bundle)
+// Only the active epoch and its immediate successor can coexist. The
+// retiring bank is cleared before it can be selected for a third epoch.
+pub(super) fn bank(epoch: u64) -> u8 {
+    if epoch % 2 == 1 {
+        0
+    } else {
+        20
+    }
 }
-fn delivery_key(bundle: u64, batch: u32) -> Result<U64, String> {
-    if batch >= 18 {
+fn nonce_key(epoch: u64, bundle: u64, slot: u8) -> U64 {
+    U64::new(bank(epoch) + FIRST_NONCE + slot, bundle)
+}
+fn delivery_key(s: &SigningAttempt, header: Id) -> Result<U64, String> {
+    if s.batch.batch_idx >= 18 {
         return Err("invalid delivery batch".into());
     }
-    Ok(U64::new(FIRST_DELIVERY + batch as u8, bundle))
+    let id = hash("DisputeIndex", &(&s.batch, header))?;
+    Ok(U64::new(
+        FIRST_DELIVERY + s.batch.batch_idx as u8,
+        u64::from_be_bytes(id[..8].try_into().unwrap()),
+    ))
 }
 fn bundle_context(id: Hash, m: &Manifest) -> Result<Hash, String> {
     hash("VaultNonce", &(Id::new(id), m))
@@ -36,10 +49,17 @@ impl SignerVaultData {
         let mut h = Sha3_256::new();
         h.update(b"QTN-THRESHOLD-21-VAULT-MATERIAL|");
         h.update([slot_to_u8(self.key_slot)]);
-        h.update(self.node_id.to_be_bytes());
-        h.update(self.epoch.to_be_bytes());
         h.update(key.as_ref());
-        h.update(self.kem_dk.as_slice());
+        if key.prefix() >= FIRST_DELIVERY {
+            // The holder identity persists across transport rotation and
+            // renumbering. Only individual dispute seeds use this key.
+            h.update(b"Dispute");
+            h.update(self.auth_sk_seed.as_slice());
+        } else {
+            h.update(self.node_id.to_be_bytes());
+            h.update(self.epoch.to_be_bytes());
+            h.update(self.kem_dk.as_slice());
+        }
         let secret = Zeroizing::new(<[u8; 32]>::from(h.finalize()));
         ChaCha20Poly1305::new((&*secret).into())
     }
@@ -81,7 +101,7 @@ type Meta<E> = Metadata<E, U64, Vec<u8>>;
 pub(super) fn discard_retired<E: StorageContext>(
     meta: &mut Meta<E>,
     height: u64,
-    retire_epoch: bool,
+    retire_epoch: Option<u64>,
 ) {
     let keys: Vec<_> = meta
         .keys()
@@ -90,8 +110,10 @@ pub(super) fn discard_retired<E: StorageContext>(
             if k.prefix() == 0 {
                 return false;
             }
-            if retire_epoch {
-                return true;
+            if let Some(epoch) = retire_epoch {
+                if (bank(epoch) + FIRST_NONCE..=bank(epoch) + ALLOCATION).contains(&k.prefix()) {
+                    return true;
+                }
             }
             if k.prefix() < FIRST_DELIVERY {
                 return false;
@@ -125,7 +147,8 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             .keys()
             .cloned()
             .filter(|k| {
-                (FIRST_NONCE..=ALLOCATION).contains(&k.prefix())
+                (bank(self.data.epoch) + FIRST_NONCE..=bank(self.data.epoch) + ALLOCATION)
+                    .contains(&k.prefix())
                     && self.is_bundle_consumed(k.value())
             })
             .collect();
@@ -159,10 +182,17 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             || leaves.len() != 18
             || nonces.len() != 18
             || self.is_bundle_consumed(bundle)
-            || meta.keys().any(|k| k.prefix() > 0 && k.value() == bundle)
+            || meta.keys().any(|k| {
+                (bank(self.data.epoch) + FIRST_NONCE..=bank(self.data.epoch) + ALLOCATION)
+                    .contains(&k.prefix())
+                    && k.value() == bundle
+            })
             || meta
                 .keys()
-                .filter(|k| (FIRST_NONCE..ALLOCATION).contains(&k.prefix()))
+                .filter(|k| {
+                    (bank(self.data.epoch) + FIRST_NONCE..bank(self.data.epoch) + ALLOCATION)
+                        .contains(&k.prefix())
+                })
                 .count()
                 + 18
                 > MAX_BUNDLES * 18
@@ -198,7 +228,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             for &x in &o.coeffs {
                 plain.extend((x as u32).to_be_bytes());
             }
-            let k = nonce_key(bundle, leaf.slot);
+            let k = nonce_key(self.data.epoch, bundle, leaf.slot);
             sealed.push((k.clone(), self.data.seal_material(&k, &aad, &plain)?));
         }
         let mut meta = self.take_vault_meta()?;
@@ -214,12 +244,14 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         &mut self,
         bundle: u64,
         order: &qtn_core::threshold::OrderContext,
+        authorization: Hash,
     ) -> Result<(), String> {
-        let k = U64::new(ALLOCATION, bundle);
+        let k = U64::new(bank(self.data.epoch) + ALLOCATION, bundle);
         let data = [
             order.expires_at_height.to_be_bytes().as_slice(),
             order.key_id.as_slice(),
             order.request_digest.as_slice(),
+            &authorization,
         ]
         .concat();
         let meta = self.vault_meta.as_ref().ok_or("missing vault")?;
@@ -239,13 +271,16 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
     pub(super) async fn retire_allocations(&mut self, height: Option<u64>) -> Result<(), String> {
         let meta = self.vault_meta.as_ref().ok_or("missing vault")?;
         let mut retired = Vec::new();
-        for k in meta.keys().filter(|k| k.prefix() == ALLOCATION) {
+        for k in meta
+            .keys()
+            .filter(|k| k.prefix() == bank(self.data.epoch) + ALLOCATION)
+        {
             let raw = self.data.open_material(
                 k,
                 b"Allocation",
                 meta.get(k).ok_or("missing allocation")?,
             )?;
-            if raw.len() != 72 {
+            if raw.len() != 104 {
                 return Err("corrupt allocation".into());
             }
             let until = u64::from_be_bytes(raw[..8].try_into().unwrap());
@@ -253,7 +288,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
                 retired.push((
                     k.value(),
                     raw[8..40].try_into().unwrap(),
-                    raw[40..].try_into().unwrap(),
+                    raw[40..72].try_into().unwrap(),
                 ));
             }
         }
@@ -269,6 +304,13 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         key_id: Hash,
         request_digest: Hash,
     ) -> Result<(), String> {
+        let k = U64::new(bank(self.data.epoch) + ALLOCATION, bundle);
+        if let Some(raw) = self.vault_meta.as_ref().ok_or("missing vault")?.get(&k) {
+            let data = self.data.open_material(&k, b"Allocation", raw)?;
+            if data.len() != 104 || data[8..40] != key_id || data[40..72] != request_digest {
+                return Err("wrong bundle assignment".into());
+            }
+        }
         let mut frame = ConsumedNonceFrame {
             kind: NonceTombstoneKind::Reserve,
             key_slot: self.data.key_slot,
@@ -347,7 +389,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         let meta = self.vault_meta.as_ref().ok_or("missing vault")?;
         let aad = bundle_context(key_id, m)?;
         for i in slots {
-            let k = nonce_key(m.bundle_id, i);
+            let k = nonce_key(self.data.epoch, m.bundle_id, i);
             let data = meta.get(&k).ok_or("missing offline slot")?;
             if self.data.open_material(&k, &aad, data)?.len() != OPENING_SIZE {
                 return Err("invalid encrypted slot".into());
@@ -381,7 +423,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         let aad = bundle_context(frame.key_id, m)?;
         let mut out = Vec::with_capacity(slots.len());
         for &i in slots {
-            let k = nonce_key(m.bundle_id, i);
+            let k = nonce_key(self.data.epoch, m.bundle_id, i);
             let bytes = meta.get(&k).ok_or("missing offline nonce")?;
             let raw = self.data.open_material(&k, &aad, bytes)?;
             if raw.len() != OPENING_SIZE || frame.bitmap & (1 << i) == 0 {
@@ -397,7 +439,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         }
         let mut meta = self.take_vault_meta()?;
         for &i in slots {
-            meta.remove(&nonce_key(m.bundle_id, i));
+            meta.remove(&nonce_key(self.data.epoch, m.bundle_id, i));
         }
         self.sync_material(meta).await?;
         Ok(out)
@@ -411,7 +453,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         header: Id,
         out: &Outbox,
     ) -> Result<(), String> {
-        let k = delivery_key(s.batch.bundle_id, s.batch.batch_idx)?;
+        let k = delivery_key(s, header)?;
         let until = s.batch.attempt.order.expires_at_height;
         let meta = self.vault_meta.as_ref().ok_or("missing vault")?;
         let n = out.deliveries.len();
@@ -435,7 +477,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
                 &delivery.ciphertext,
                 &delivery.path,
             )?;
-            let aad = delivery_aad(until, header, delivery)?;
+            let aad = delivery_aad(&s.batch, until, header, delivery)?;
             sealed.extend(self.data.seal_material(&k, &aad, seed)?);
         }
         let mut meta = self.take_vault_meta()?;
@@ -450,7 +492,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         delivery: &qtn_core::signing_batch::DirectedCiphertext,
     ) -> Result<Zeroizing<Hash>, String> {
         let height = self.verified_checkpoint()?.ok_or("missing checkpoint")?.0;
-        let k = delivery_key(s.batch.bundle_id, s.batch.batch_idx)?;
+        let k = delivery_key(s, header)?;
         let data = self
             .vault_meta
             .as_ref()
@@ -459,7 +501,6 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         let until = s.batch.attempt.order.expires_at_height;
         if data.get(..8) != Some(until.to_be_bytes().as_slice())
             || height >= until
-            || delivery.receiver == self.data.node_id
             || !(1..=16).contains(&delivery.receiver)
         {
             return Err("expired or invalid complaint".into());
@@ -468,9 +509,9 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         let raw = data
             .get(start..start + SEALED_SEED)
             .ok_or("unknown receiver")?;
-        let plain = self
-            .data
-            .open_material(&k, &delivery_aad(until, header, delivery)?, raw)?;
+        let plain =
+            self.data
+                .open_material(&k, &delivery_aad(&s.batch, until, header, delivery)?, raw)?;
         Ok(Zeroizing::new(
             plain
                 .as_slice()
@@ -481,11 +522,12 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
 }
 
 fn delivery_aad(
+    batch: &qtn_core::threshold::BatchContext,
     until: u64,
     header: Id,
     delivery: &qtn_core::signing_batch::DirectedCiphertext,
 ) -> Result<Hash, String> {
-    hash("VaultDelivery", &(until, header, delivery))
+    hash("VaultDelivery", &(batch, until, header, delivery))
 }
 
 #[test]
@@ -568,11 +610,15 @@ fn sealed_slots_and_individual_complaints_survive_only_their_windows() {
             request_digest: id,
         };
         for bundle in [18, 19] {
-            v.assign_bundle(bundle, &order).await.unwrap();
+            v.assign_bundle(bundle, &order, [6; 32]).await.unwrap();
+            v.assign_bundle(bundle, &order, [6; 32]).await.unwrap();
+            assert!(v.assign_bundle(bundle, &order, [7; 32]).await.is_err());
             let mut changed = order.clone();
             changed.request_digest = Id::new([77; 32]);
-            assert!(v.assign_bundle(bundle, &changed).await.is_err());
+            assert!(v.assign_bundle(bundle, &changed, [6; 32]).await.is_err());
         }
+        assert!(v.close_bundle(18, *id, [77; 32]).await.is_err());
+        assert!(!v.is_bundle_consumed(18));
         v.close_bundle(18, *id, *id).await.unwrap();
         assert!(v.is_bundle_consumed(18));
         assert!(!v.is_bundle_consumed(19));
@@ -677,8 +723,27 @@ fn sealed_slots_and_individual_complaints_survive_only_their_windows() {
             .vault_meta
             .as_ref()
             .unwrap()
-            .get(&nonce_key(17, 2))
+            .get(&nonce_key(1, 17, 2))
             .is_none());
+        // A closed attempt, elapsed batch TTL, new KEM key and new
+        // evaluation point must not strand the old recipient's complaint.
+        v.close_bundle(17, *id, *id).await.unwrap();
+        v.checkpoint(40, [7; 32], 0, [1; 32]).await.unwrap();
+        let (ek, dk) = qtn_zk::ml_kem_768_keygen().unwrap();
+        v.rotate_epoch(
+            2,
+            vec![4; 1280],
+            vec![],
+            [7; 32],
+            BTreeMap::new(),
+            ek,
+            Zeroizing::new(dk),
+            b"secret",
+        )
+        .await
+        .unwrap();
+        v.data.node_id = 5;
+        assert!(!v.is_bundle_consumed(17));
         let delivery = &out.deliveries[1];
         assert!(*v.open_complaint(&s, id, delivery).unwrap() == [2; 32]);
         let mut changed = delivery.clone();
@@ -688,7 +753,11 @@ fn sealed_slots_and_individual_complaints_survive_only_their_windows() {
         changed.path.clear();
         assert!(v.open_complaint(&s, id, &changed).is_err());
         v.checkpoint(151, [9; 32], 0, [1; 32]).await.unwrap();
-        assert!(v.is_bundle_consumed(19));
+        assert!(!v.is_bundle_consumed(19));
+        assert!(v
+            .journal_index
+            .reservations
+            .contains_key(&(slot, *id, 1, 19)));
         assert!(v
             .vault_meta
             .as_ref()
@@ -700,7 +769,7 @@ fn sealed_slots_and_individual_complaints_survive_only_their_windows() {
             .vault_meta
             .as_ref()
             .unwrap()
-            .get(&delivery_key(17, 0).unwrap())
+            .get(&delivery_key(&s, id).unwrap())
             .is_none());
     });
 }

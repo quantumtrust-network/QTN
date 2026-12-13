@@ -60,4 +60,4 @@ Default node endpoint is `--url http://127.0.0.1:18880`.
 
 ## [Threshold protocol 21](../../docs/threshold-protocol-21.md)
 
-Use `threshold order --cbor-file order.cbor --url <gateway>` and `threshold status --call-id 1 --url <gateway>` for the asynchronous gateway. Returned proof data requires independent verification.
+Use `threshold order --cbor-file order.cbor --url <gateway>` and `threshold status --call-id 1 --url <gateway>` for the asynchronous gateway. Without pinned keys, returned proof data is marked unverified. Add `--validator-keys keys.json --chain-id CHAIN` to the status command with a trusted array of hexadecimal public keys. Install the matching `qtn-validator` executable beside the CLI. It checks finality and inclusion for the returned height offline. This does not establish that the height is the latest available.

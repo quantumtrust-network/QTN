@@ -89,14 +89,36 @@ impl Network {
 }
 
 pub struct SealedDelivery {
+    local: u32,
     pub keys: BTreeMap<u32, ByteBuf>,
     pub secret: Zeroizing<[u8; kem::DK_LEN]>,
 }
 fn aead(key: &Hash) -> ChaCha20Poly1305 {
     ChaCha20Poly1305::new(key.into())
 }
+impl SealedDelivery {
+    fn aad(&self, receiver: u32, context: Hash) -> Result<Hash, String> {
+        let ek = self.keys.get(&receiver).ok_or("unregistered transport")?;
+        let fingerprint = Id::new(hash("TransportKey", ek)?);
+        hash(
+            "OfflineEnvelope",
+            &(21u8, Id::new(context), receiver, fingerprint),
+        )
+    }
+    fn cipher(context: &Hash, ss: &Hash, kem_ct: &[u8]) -> ChaCha20Poly1305 {
+        use sha3::{Digest, Sha3_256};
+        let mut kdf = Sha3_256::new();
+        kdf.update(b"QTN-OFFLINE-AEAD-KEY-21|");
+        kdf.update(context);
+        kdf.update(ss);
+        kdf.update(kem_ct);
+        let key = Zeroizing::new(Hash::from(kdf.finalize()));
+        aead(&key)
+    }
+}
 impl OfflineDelivery for SealedDelivery {
     fn seal(&self, receiver: u32, context: Hash, bytes: &[u8]) -> Result<Vec<u8>, String> {
+        let context = self.aad(receiver, context)?;
         let key = self.keys.get(&receiver).ok_or("unknown offline receiver")?;
         let ek = kem::EncapsKey::try_from_bytes(
             key.as_slice().try_into().map_err(|_| "wrong KEM size")?,
@@ -110,7 +132,7 @@ impl OfflineDelivery for SealedDelivery {
         let nonce = os_seeded_rng().random::<[u8; 12]>();
         out.extend(nonce);
         out.extend(
-            aead(&ss)
+            Self::cipher(&context, &ss, &out[..kem::CT_LEN])
                 .encrypt(
                     (&nonce).into(),
                     Payload {
@@ -126,6 +148,7 @@ impl OfflineDelivery for SealedDelivery {
         if !(kem::CT_LEN + 28..=512 * 1024).contains(&bytes.len()) {
             return Err("wrong offline envelope size".into());
         }
+        let context = self.aad(self.local, context)?;
         let dk = kem::DecapsKey::try_from_bytes(*self.secret)
             .map_err(|_| "invalid local transport key")?;
         let ct = kem::CipherText::try_from_bytes(bytes[..kem::CT_LEN].try_into().unwrap())
@@ -136,7 +159,7 @@ impl OfflineDelivery for SealedDelivery {
                 .into_bytes(),
         );
         let nonce: [u8; 12] = bytes[kem::CT_LEN..kem::CT_LEN + 12].try_into().unwrap();
-        aead(&ss)
+        Self::cipher(&context, &ss, &bytes[..kem::CT_LEN])
             .decrypt(
                 (&nonce).into(),
                 Payload {
@@ -152,6 +175,7 @@ impl SealedDelivery {
     pub fn for_network(config: &Network, v: &SignerVaultData) -> Result<Self, String> {
         config.validate(v)?;
         Ok(Self {
+            local: v.node_id,
             keys: config
                 .peers
                 .iter()
@@ -233,7 +257,7 @@ impl Mesh {
         // hello cannot occupy an incoming slot, even on a repeated connection.
         let handshake = |mut stream: TcpStream,
                          outbound: Option<u32>,
-                         known: &BTreeMap<u32, Link>|
+                         known: &BTreeSet<u32>|
          -> Result<(u32, Link), String> {
             stream.set_nonblocking(false).map_err(|e| e.to_string())?;
             stream.set_nodelay(true).map_err(|e| e.to_string())?;
@@ -250,7 +274,7 @@ impl Mesh {
                 let mut raw = [0; 4];
                 timed.read_exact(&mut raw).map_err(|e| e.to_string())?;
                 let peer = u32::from_be_bytes(raw);
-                if peer <= id || !net.peers.contains_key(&peer) || known.contains_key(&peer) {
+                if peer <= id || !net.peers.contains_key(&peer) || known.contains(&peer) {
                     return Err("unexpected peer".into());
                 }
                 peer
@@ -313,7 +337,7 @@ impl Mesh {
                 if let Ok(stream) =
                     TcpStream::connect_timeout(&addr, left.min(Duration::from_secs(2)))
                 {
-                    if let Ok((peer, link)) = handshake(stream, Some(i), &links) {
+                    if let Ok((peer, link)) = handshake(stream, Some(i), &BTreeSet::new()) {
                         links.insert(peer, link);
                         break;
                     }
@@ -321,30 +345,87 @@ impl Mesh {
                 std::thread::sleep(Duration::from_millis(40));
             }
         }
-        while links.len() + 1 < net.peers.len() {
-            if Instant::now() >= deadline {
-                return Err("peer connection timeout".into());
-            }
-            match listener.accept() {
-                Ok((stream, _)) => {
-                    if let Ok((peer, link)) = handshake(stream, None, &links) {
-                        links.insert(peer, link);
+        // Keep unauthenticated sockets out of the cryptographic workers
+        // until the peer ID and nonce have arrived. Each bounded flight
+        // authenticates independently. No peer slot is reserved on a hello.
+        let mut waiting = std::collections::VecDeque::<(TcpStream, Instant)>::new();
+        std::thread::scope(|scope| -> Result<(), String> {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let mut busy = 0;
+            while links.len() + 1 < net.peers.len() {
+                if Instant::now() >= deadline {
+                    return Err("peer connection timeout".into());
+                }
+                while let Ok(result) = rx.try_recv() {
+                    busy -= 1;
+                    if let Ok((peer, link)) = result {
+                        links.entry(peer).or_insert(link);
                     }
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(10))
+                for _ in 0..16 {
+                    match listener.accept() {
+                        Ok((s, _)) => {
+                            if waiting.len() >= 64 {
+                                waiting.pop_front();
+                            }
+                            s.set_nonblocking(true).map_err(|e| e.to_string())?;
+                            waiting.push_back((s, Instant::now() + Duration::from_secs(3)));
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::Interrupted
+                                    | std::io::ErrorKind::ConnectionAborted
+                            ) =>
+                        {
+                            continue
+                        }
+                        Err(e) => return Err(e.to_string()),
+                    }
                 }
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::Interrupted | std::io::ErrorKind::ConnectionAborted
-                    ) =>
-                {
-                    continue
+                for _ in 0..waiting.len() {
+                    if busy >= 4 {
+                        break;
+                    }
+                    let Some((stream, until)) = waiting.pop_front() else {
+                        break;
+                    };
+                    if Instant::now() >= until {
+                        continue;
+                    }
+                    let mut hello = [0; 36];
+                    match stream.peek(&mut hello) {
+                        Ok(0) => continue,
+                        Ok(36) => {
+                            let peer = u32::from_be_bytes(hello[..4].try_into().unwrap());
+                            if peer <= id
+                                || !net.peers.contains_key(&peer)
+                                || links.contains_key(&peer)
+                            {
+                                continue;
+                            }
+                            let send = tx.clone();
+                            let auth = &handshake;
+                            let known = links.keys().copied().collect();
+                            std::thread::Builder::new()
+                                .spawn_scoped(scope, move || {
+                                    let _ = send.send(auth(stream, None, &known));
+                                })
+                                .map_err(|e| e.to_string())?;
+                            busy += 1;
+                        }
+                        Ok(_) => waiting.push_back((stream, until)),
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            waiting.push_back((stream, until))
+                        }
+                        Err(_) => {}
+                    }
                 }
-                Err(e) => return Err(e.to_string()),
+                std::thread::sleep(Duration::from_millis(5));
             }
-        }
+            Ok(())
+        })?;
         Ok(Self {
             id,
             session,
@@ -573,6 +654,25 @@ impl Network {
         v: &mut IsolatedSignerVault<E>,
         pass: &[u8],
     ) -> Result<PublicOutput, String> {
+        let staged = self.plan.epoch != v.data.epoch;
+        if staged {
+            if self.plan.width == 0 || v.staged.as_ref().is_none_or(|n| n.epoch != self.plan.epoch)
+            {
+                return Err("invalid staged ceremony".into());
+            }
+            v.swap_staged()?;
+        }
+        let result = self.execute_selected(v, pass).await;
+        if staged {
+            v.swap_staged()?;
+        }
+        result
+    }
+    async fn execute_selected<E: Context>(
+        &self,
+        v: &mut IsolatedSignerVault<E>,
+        pass: &[u8],
+    ) -> Result<PublicOutput, String> {
         let session = self.validate(&v.data)?;
         let plan = &self.plan;
         let f = if plan.slot == Slot::Root { 5 } else { 4 };
@@ -751,6 +851,13 @@ impl<E: Context> IsolatedSignerVault<E> {
             registrations: &regs,
         }
         .root()?;
+        if slot == Slot::VetKd {
+            qtn_core::threshold::Roster {
+                state,
+                registrations: &regs,
+            }
+            .pair_root()?;
+        }
         let output = Id::new(hash(
             "CommitteeKeys",
             &(
@@ -812,6 +919,7 @@ mod tests {
         let a = SignerVaultData::generate_fresh(1, Slot::Ica, 1, vec![], vec![], BTreeMap::new());
         let b = SignerVaultData::generate_fresh(2, Slot::Ica, 1, vec![], vec![], BTreeMap::new());
         let io = |v: &SignerVaultData| SealedDelivery {
+            local: v.node_id,
             keys: BTreeMap::from([(1, a.kem_ek.clone()), (2, b.kem_ek.clone())]),
             secret: Zeroizing::new(v.kem_dk.as_slice().try_into().unwrap()),
         };

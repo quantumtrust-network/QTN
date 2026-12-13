@@ -352,9 +352,11 @@ pub(crate) fn signed_mismatch<E: std::fmt::Debug>(
     }
     match verify(&proof) {
         Ok(()) => Ok(false),
-        Err(Error::InvalidProofShape(Shape::PreprocessedVerifierKeyInconsistency)) => {
-            Err("invalid verifier configuration".into())
-        }
+        Err(Error::InvalidProofShape(
+            Shape::PreprocessedVerifierKeyInconsistency
+            | Shape::InstanceCountMismatch
+            | Shape::PublicValuesLengthMismatch { .. },
+        )) => Err("invalid verifier configuration".into()),
         Err(
             Error::InvalidProofShape(_)
             | Error::InvalidOpeningArgument(_)

@@ -57,6 +57,16 @@ jobs:
         if: matrix.suite.name == 'node'
         run: ./target/release/qtn-signer --mpc-self-test
 
+      - name: Run loopback threshold order and recovery E2E
+        if: matrix.suite.name == 'node' && matrix.platform.os == 'ubuntu-latest' && matrix.platform.toolchain == 'stable'
+        timeout-minutes: 25
+        env:
+          RAYON_NUM_THREADS: "1"
+          TOKIO_WORKER_THREADS: "1"
+        run: |
+          cargo build --release --locked -j 1 -p qtn-node --example threshold_dev_order
+          python3 -B scripts/e2e_threshold_nodes.py
+
   threshold-light:
     name: Protocol 21 light acceptance
     runs-on: ubuntu-latest

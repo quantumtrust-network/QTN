@@ -9,7 +9,7 @@
 //! - Serves RFC 8555 `/acme/directory` metadata referencing this stateless edge.
 
 use crate::validator_rpc::{
-    read_http_request, write_http_response, write_json, MAX_RPC_BODY_BYTES,
+    write_http_response, write_json, SimpleHttpRequest, MAX_RPC_BODY_BYTES,
 };
 use serde_json::json;
 use std::io::{Read, Write};
@@ -197,7 +197,11 @@ fn forward_with_failover(
             Ok(response)
                 if response.0 == 404
                     && method == "GET"
-                    && (path.starts_with("/rpc/threshold/finality/")
+                    && (path.strip_prefix("/rpc/threshold/").is_some_and(|s| {
+                        s.split('?')
+                            .next()
+                            .is_some_and(|id| id.parse::<u64>().is_ok())
+                    }) || path.starts_with("/rpc/threshold/finality/")
                         || path.starts_with("/rpc/block/")) =>
             {
                 missing = Some(response)
@@ -246,8 +250,15 @@ pub fn spawn_gateway_edge_server(config: GatewayEdgeConfig) -> Result<GatewayEdg
     let rr_cursor = Arc::new(AtomicUsize::new(0));
 
     let join = thread::spawn(move || {
-        crate::validator_rpc::serve_http(listener, &stop_bg, |stream| {
-            handle_gateway_connection(stream, &public_base_url, &upstreams, &rr_cursor, timeout)
+        crate::validator_rpc::serve_http(listener, &stop_bg, MAX_RPC_BODY_BYTES, |stream, req| {
+            handle_gateway_connection(
+                stream,
+                req,
+                &public_base_url,
+                &upstreams,
+                &rr_cursor,
+                timeout,
+            )
         });
     });
 
@@ -260,19 +271,12 @@ pub fn spawn_gateway_edge_server(config: GatewayEdgeConfig) -> Result<GatewayEdg
 
 fn handle_gateway_connection(
     stream: &mut TcpStream,
+    req: SimpleHttpRequest,
     public_base_url: &str,
     upstreams: &[String],
     rr_cursor: &AtomicUsize,
     timeout: Duration,
 ) {
-    let req = match read_http_request(stream, MAX_RPC_BODY_BYTES) {
-        Ok(r) => r,
-        Err(e) => {
-            write_json(stream, 400, "Bad Request", json!({ "error": e }));
-            return;
-        }
-    };
-
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/health") => {
             write_json(

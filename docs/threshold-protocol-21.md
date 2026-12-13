@@ -2,7 +2,7 @@
 
 [简体中文](threshold-protocol-21.zh-CN.md) · [API and wire formats](api-reference.md#6-simplex-threshold-protocol-21) · [Storage](storage-architecture-rfc.md)
 
-This is a development implementation of the v2.1 design. The wire version is 21 and the storage schema is 14. Use new chain and key material and empty storage partitions. Keep the original keys and consumption journals together. There is no migration tool.
+This is a development implementation of the v2.1 design. The wire version is 21 and the storage schema is 15. The signer vault payload version is 22. Use new chain and key material and empty storage partitions. Keep the original keys and consumption journals together. There is no migration tool.
 
 ## Execution and authorization
 
@@ -58,7 +58,7 @@ For context see [MAC checking in MASCOT](https://eprint.iacr.org/2016/505.pdf#pa
 | A1 Proofs | Binding, share, pair derivation and directed-delivery replay checks | Individual component estimates do not establish lifetime security. |
 | A2 Active MPC | Per-holder VSS, authenticated openings, sacrifice, daBits, distributed DKG and an 18-slot generation path | Full-bundle preprocessing cost and live issuance still need validation. |
 | A3 Protocol | Orders, locks, receipts, refunds, CRLs and historical evidence | Asynchronous TLS profiles cover servers, clients and dual mTLS. Mailbox proof is unavailable. |
-| A4 Storage | Schema 14, durable journal, finality checkpoint, per-entry history and restart | Encrypted materials survive restart. Exhaustive power-cut tests remain open. |
+| A4 Storage | Schema 15, durable journal, finality checkpoint, per-entry history and restart | Encrypted materials survive restart. Exhaustive power-cut tests remain open. |
 | A5 Processes | Signed genesis, isolated holders, same-root proofs, committee tests, derivation delivery and restart | Loopback coverage uses four validators and 13 vetKD holders. Cross-host acceptance is pending. |
 | A6 Release | Independent signature verification, simulator isolation and test scripts | Retiring the original reference paths requires acceptance of their replacements. External review remains pending. |
 
@@ -87,7 +87,12 @@ Single release-mode test vectors collected on an arm64 development host on 2026-
 - The worker checks the issuer context, slot paths and transport keys before consuming a nonce. Signed reports are checked individually. The signer uses independent proof sources, with a nondecreasing certified height and one deadline per challenge. Each actual voter, sender and MPC participant must meet the live bond requirement.
 - A signing batch has one fraud anchor. Locking cannot extend the report window. Each signed proof may use 512 KiB, with room for authenticated inputs in a 768 KiB envelope. A bad length in an authenticated delivery replay counts as an opening failure. Verifier errors remain inconclusive.
 - After a rejection, `Prepare` checks the exact finalized successor, group and remaining sealed slots. `Close` retires only the specified bundle. `Sweep` advances the checkpoint for an idle holder. Assigned bundles expire even when the holder never sent a share. Restart discards interrupted assignments.
-- The local `WorkerNetwork::rotate_epoch` API accepts reshared material for a continuing member at its original node ID. Check the new keys and share against the frozen target. During the self-test the vault stages the new epoch and keeps the previous share encrypted. Worker startup resolves the pending transition against current finality. An abort restores the prior share while preserving all consumption barriers. Use a fresh bundle after rollback. Material delivery to a newly joining member and multi-host acceptance remain separate work.
+- Supply locally encrypted successor material with `StageRotation`. The authentication key identifies a member even after replacement or renumbering. A joining signing holder needs a sealed committee transcript. Pin successor endpoints with `--successor-peers`. Use `Candidate` for the staged self-test while ordinary jobs use the active epoch. Startup or `ReconcileRotation` checks finality for promotion or abort. Separate nonce and allocation banks survive staging. Sync retirement of abandoned assignments before deleting their bank. Unexpired dispute seeds persist independently.
+- Bind the same rotation ID into operations, proofs and KEM associated data. A valid opening cannot prove delivery. Abort with fresh material and no receiver penalty. An invalid dealer opening can establish fault. vetKD activation requires canonical pair roots and versions.
+- Only reports between the durable checkpoint and the certified target count. Of 64 validators, 43 must be in range and 22 must match the target height and digest exactly. Fetch proofs in waves of up to four, deprioritizing failed sources across challenges.
+- Candidate test and derivation votes remain replaceable. Bind an issuer bundle exclusively to an authorization on disk before voting. A threshold of listed holders suffices for allocation. Track spent numbers in at most 4096 disjoint inclusive ranges per slot, key ID and epoch. Gaps remain usable. Rejection and opening still need unanimous MPC votes.
+- Continuing participants run `Prepare` before consuming nonces. `DeliveryReady` may only add consistent senders. Missing opening votes leave the winner intact. Eligible members may vote to close a stalled attempt even if another member became inactive. Use `CloseVetKd` for derivations. An authenticated historical batch lets a sender answer a complaint after rejection, close or rotation, before the original deadline. Bad proofs, mask faults and conflicting claims for a sender and derivation share one slash event.
+- Refund skipped expiries before pricing and ordinary transactions. The last slot permits delivery only for an existing attempt. Signed-genesis Simplex replay accepts only threshold commands and authorized gateway orders. Each slot permits one test grant per block. Failure receipts identify the debited account.
 
 ## Distributed ceremonies and holder processes
 
@@ -99,6 +104,12 @@ Single release-mode test vectors collected on an arm64 development host on 2026-
 6. Use `Prepare` for each signing batch with the exact MPC group. `Allocate` checks all 18 local encrypted slots. After `Send` and `Receive`, collect `ApproveLock` votes and wait for a finalized lock before `Evaluate`. `Release` requires unanimous opening votes. `Answer` checks a signed complaint and retained path for one recipient. Inventory, inbox and winner state are volatile. A restart discards them. `Discard` cannot undo durable barriers.
 
 Arithmetic sampling uses the [random-square method](https://www.daimi.au.dk/~ivan/mpc.pdf#page=70). Short sampling opens random squares and rejection flags, discards zero squares and rejects four-bit candidates above eight. Each offline nonce slot needs 25,600 arithmetic bits, 35,328 daBits and 198,144 binary triples before resampling. The correction formula test covers all 8,380,417 residues. The nine-party circuit also checks boundary values. This arithmetic sampler differs from the cross-domain baseline in v2.1 and needs independent analysis.
+
+## Proof error estimates
+
+`python3 -B scripts/verify_lattice_security.py` separates error terms under the pinned Plonky3 0.8 parameters. The corrected query estimate is 126.32 bits. For the largest signing batch, DEEP-ALI, batching and folding give about 107.91, 98.54 and 108 bits respectively. Query grinding provides no credit for the other terms. These figures do not establish 128-bit security for one proof or a whole order. The earlier trace measurements predate the column and header changes. Remeasure them before capacity planning. The crate wipes the secret buffers it controls. Memory transferred to Plonky3 and compiler-generated copies need separate review.
+
+Short sampling, squares, rejection flags and public outputs use Reed–Solomon consistency for openings. The folding and online paths also use pre-authenticated data. Fold coefficients use 23 or 52 bits each. Encrypted deliveries bind the recipient key and session. Cross-domain bits use a tree of XORs.
 
 ## Running and verifying
 
@@ -117,11 +128,11 @@ The launcher samples total process-group RSS about every 150 ms. The build stops
 | Case | Passing criteria |
 | --- | --- |
 | Parameters | Repository lattice and STARK parameter checks pass |
-| Signing | All four commitments match in an in-process Profile P2 3-of-4 dealerless DKG. Each rejection retires a single-slot bundle. The winner passes independent FIPS 204 verification. Wrong contexts and messages fail |
+| Signing | Two protocol 21 slots pass directed delivery and replay. A substituted header fails. All four commitments match in an in-process Profile P2 3-of-4 dealerless DKG. Each rejection retires a single-slot bundle. The winner passes independent FIPS 204 verification. Wrong contexts and messages fail |
 | Pair seed | A real `PairSeedDeriveAir` proof verifies only for the expected session |
 | Network | Three loopback child processes simulate nine holders over 36 mutually authenticated links. Both fields exercise VSS, triple sacrifice and MAC-checked opening. All nine signatures, common transcripts and independent interpolation agree. Tampering fails |
 | Restart | After reopening a temporary encrypted vault, the WAL rejects both an exact replay and a new session with a spent use index, then accepts a fresh pair |
-| vetKD and ledger | Reference resharing from 2-of-3 to 3-of-4 preserves the master key ID. Check ciphertext STARK, quorum and client decryption of a pre-rotation ciphertext. A separate [order test](../crates/qtn-node/examples/threshold_light/ledger.rs) reuses that public ciphertext to check 3-of-4 finality certificates, four-block replay, standalone V8 proofs, duplicate refusal and exactly one 50 Gas refund on expiry |
+| vetKD and ledger | A protocol 21 mask dispute proof binds the use index. Reference resharing from 2-of-3 to 3-of-4 preserves the master key ID. Check ciphertext STARK, quorum and client decryption of a pre-rotation ciphertext. A separate [order test](../crates/qtn-node/examples/threshold_light/ledger.rs) reuses that public ciphertext to check 3-of-4 finality certificates, four-block replay, standalone V8 proofs, duplicate refusal and exactly one 50 Gas refund on expiry |
 
 The launcher atomically updates `target/threshold-light/report.json` with the source digest, timings, sampled peaks and exclusions. Require exit code zero and `status = passed` for this run. Incomplete runs, missing process accounting, changed inputs or failed checks cannot pass. Run `python3 -B scripts/test_accept_threshold_light.py` separately to exercise the launcher safeguards.
 
@@ -129,7 +140,7 @@ On pull requests and pushes to `main`, the [CI workflow](../.github/workflows/ci
 
 The cases use independent disposable fixtures. The nine holders process small vectors without generating production shares. Ledger time advances synthetically. Live Simplex engines, QMDB and worker-driven delivery are outside this test. The report always records `full_acceptance = false`. Production signing settings, committee thresholds and verification rules remain unchanged.
 
-All six cases passed on an arm64 development host on 2026-12-12. With cached dependencies, the run took 215 seconds. Sampled RSS peaked at 984 MiB during the build and 326 MiB during execution (vetKD and ledger). The nine-holder loopback case took 58 seconds and peaked at 59 MiB. Cold builds and other hosts can differ.
+Historical baseline before these changes. All six cases passed on an arm64 development host on 2026-12-12. With cached dependencies, the run took 215 seconds. Sampled RSS peaked at 984 MiB during the build and 326 MiB during execution (vetKD and ledger). The nine-holder loopback case took 58 seconds and peaked at 59 MiB. Cold builds and other hosts can differ.
 
 ### Full verification on dedicated machines
 
@@ -147,10 +158,16 @@ cargo test --release -j 1 --workspace --lib -- --test-threads=1 --nocapture thre
 
 ### Dedicated-host process acceptance
 
-**Keep the following tests off a daily-use workstation.** A 16 GiB development host suffered a watchdog restart while the original 13 parallel vetKD provers overlapped a release build. The revised path hashes folded rows separately and enforces `proving_parallelism = 1` on loopback. Each proving wave waits for every peer. This limits concurrent provers, with no guarantee on total memory. Each `--dev` worker can prepare one online slot at a time. Use a dedicated host with a process-group memory limit and run each scenario separately, without concurrent builds. The 17-process test is opt-in. Peak resource use after these changes still needs measurement.
+**Keep the following tests off a daily-use workstation.** A 16 GiB development host suffered a watchdog restart while the original 13 parallel vetKD provers overlapped a release build. The revised path hashes folded rows separately and enforces `proving_parallelism = 1` on loopback. Each proving wave waits for every peer. This limits concurrent provers, with no guarantee on total memory. Each `--dev` worker may hold at most two prepared slots across all batches for a bundle. Use a dedicated host with a process-group memory limit and run each scenario separately, without concurrent builds. Both worker tests are opt-in. Peak resource use after these changes still needs measurement.
 
 ```sh
-cargo test --release -j 1 -p qtn-node --test threshold_workers -- --ignored --test-threads=1
+cargo test --release -j 1 -p qtn-node --test threshold_workers -- --ignored --test-threads=1 signed_genesis_self_test_then_real_derivation_and_restart
+```
+
+The [two-batch ICA scenario](../crates/qtn-node/tests/threshold_workers/ica.rs) starts four validators and nine holders. It prepares two real MPC inventories and uses disposable shares and known test nonces to force rejection followed by acceptance. It checks that incomplete opening votes leave the winner available and that a previous complaint can be answered after finality. Preprocessing can be very expensive. All nine online provers may overlap, independent of offline ceremony limits. The test still awaits a dedicated-host run. Full DKG and multi-host acceptance remain separate.
+
+```sh
+cargo test --release -j 1 -p qtn-node --test threshold_workers -- --ignored --test-threads=1 two_batch_ica_workers_reject_then_release
 ```
 
 Stop other tests before running the independent DKG example. Select one slot per run. The `vetkd` slot below and the `ica` alternative each start 13 processes. The `root` slot starts 16.
@@ -166,7 +183,7 @@ Stop other tests before running the independent DKG example. Select one slot per
 ./target/release/qtn-cli threshold status --call-id 1 --url http://127.0.0.1:8443
 ```
 
-Use the address of `qtn-gateway`. The CLI prints unverified responses. HTTP 202 records admission only. Obtain the assigned ID from the finalized order and verify the receipt proof before use.
+Use the address of `qtn-gateway`. The default marks the response as unverified. Add `--chain-id ID --validator-keys keys.json` with a locally pinned JSON array of hexadecimal keys. The sibling `qtn-validator` verifies finality and inclusion at that height. Historical inclusion provides no freshness guarantee. HTTP 202 records admission only. Obtain the assigned ID from the finalized order and verify the receipt proof before use.
 
 ## Measurements and release gates
 

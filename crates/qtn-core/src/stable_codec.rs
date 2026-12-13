@@ -1206,10 +1206,11 @@ impl StableCodec for ThresholdSyscallReceipt {
                 call_id,
                 completed_height,
                 caller_account,
+                debited_account,
                 error,
                 refunded_gas,
             } => Ok(ThresholdSyscallReceiptRepr {
-                debited_account: None,
+                debited_account: Some(*debited_account),
                 kind: 3,
                 call_id: *call_id,
                 completed_height: *completed_height,
@@ -1288,6 +1289,7 @@ impl StableCodec for ThresholdSyscallReceipt {
                 )?,
             }),
             3 => Ok(Self::SyscallFailed {
+                debited_account: repr.debited_account.ok_or("missing payer")?,
                 call_id: repr.call_id,
                 completed_height: repr.completed_height,
                 caller_account: repr

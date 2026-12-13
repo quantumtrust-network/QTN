@@ -23,7 +23,7 @@ use p3_air::{Air, AirBuilder, BaseAir, WindowAccess};
 use p3_field::{Field, PrimeCharacteristicRing, PrimeField64};
 use p3_goldilocks::{GenericPoseidon2LinearLayersGoldilocks, Goldilocks};
 use p3_matrix::dense::RowMajorMatrix;
-use p3_poseidon2_air::{generate_trace_rows, num_cols, Poseidon2Air};
+use p3_poseidon2_air::{num_cols, Poseidon2Air};
 use p3_uni_stark::{prove, verify, SubAirBuilder};
 use zeroize::Zeroize;
 
@@ -778,8 +778,10 @@ pub fn generate_mldsa_trace(
     let active_rows = witnesses.len() * MLDSA_ROWS_PER_BLOCK;
     // Always include at least 1 trailing pad row so `when_last_row()` asserts `s_pad == 1`.
     let total_rows = (active_rows + 1).next_power_of_two().max(512);
-    let mut values = Goldilocks::zero_vec(total_rows * MLDSA_TRACE_WIDTH);
-    let mut p2_inputs = vec![[Goldilocks::ZERO; P2_WIDTH]; total_rows];
+    let mut values =
+        crate::secret_trace::SecretVec(Goldilocks::zero_vec(total_rows * MLDSA_TRACE_WIDTH));
+    let mut p2_inputs =
+        crate::secret_trace::SecretVec(vec![[Goldilocks::ZERO; P2_WIDTH]; total_rows]);
 
     let a1 = alpha;
     let a2 = a1.mul(a1);
@@ -792,7 +794,7 @@ pub fn generate_mldsa_trace(
     // Share sponges and polynomial reductions touch disjoint rows. Only the
     // statement sponge and the weighted sum need an ordered prefix pass.
     use rayon::prelude::*;
-    let mut partials = vec![Fq6::ZERO; witnesses.len()];
+    let mut partials = zeroize::Zeroizing::new(vec![Fq6::ZERO; witnesses.len()]);
     values[..active_rows * MLDSA_TRACE_WIDTH]
         .par_chunks_exact_mut(MLDSA_ROWS_PER_BLOCK * MLDSA_TRACE_WIDTH)
         .zip(p2_inputs[..active_rows].par_chunks_exact_mut(MLDSA_ROWS_PER_BLOCK))
@@ -802,7 +804,7 @@ pub fn generate_mldsa_trace(
             |(blk_idx, ((values, p2_inputs), partial))| -> Result<(), String> {
                 let w = &witnesses[blk_idx];
                 let mut r = 1;
-                let salt_limbs = salt_bytes_to_limbs(&w.salt);
+                let mut salt_limbs = salt_bytes_to_limbs(&w.salt);
                 // Row 1: S_SHARE_HDR
                 let mut share_state;
                 {
@@ -813,6 +815,7 @@ pub fn generate_mldsa_trace(
                     inp[..P2_RATE].copy_from_slice(&w.meta.header);
                     p2_inputs[r] = inp;
                     share_state = perm.permute(inp);
+                    crate::secret_trace::wipe(&mut inp);
                     r += 1;
                 }
 
@@ -851,6 +854,7 @@ pub fn generate_mldsa_trace(
                         }
                         p2_inputs[r] = inp;
                         share_state = perm.permute(inp);
+                        crate::secret_trace::wipe(&mut inp);
                         r += 1;
                     }
 
@@ -890,6 +894,7 @@ pub fn generate_mldsa_trace(
                     }
                     p2_inputs[r] = inp;
                     share_state = perm.permute(inp);
+                    crate::secret_trace::wipe(&mut inp);
                     r += 1;
                 }
 
@@ -908,6 +913,7 @@ pub fn generate_mldsa_trace(
                     }
                     p2_inputs[r] = inp;
                     share_state = perm.permute(inp);
+                    crate::secret_trace::wipe(&mut inp);
                     r += 1;
                 }
 
@@ -918,6 +924,8 @@ pub fn generate_mldsa_trace(
                     share_state[2],
                     share_state[3],
                 ];
+                crate::secret_trace::wipe(&mut salt_limbs);
+                crate::secret_trace::wipe(&mut share_state);
                 if computed_com != w.meta.commitment {
                     return Err(format!(
                         "WITNESS_COMMITMENT_MISMATCH: block {} does not open its public commitment",
@@ -1037,26 +1045,10 @@ pub fn generate_mldsa_trace(
     }
 
     // Batch-generate all Poseidon2 columns using Plonky3's packed parallel trace builder.
-    let p2_constants = poseidon2_8_air_constants();
-    let p2_matrix = generate_trace_rows::<
-        Goldilocks,
-        GenericPoseidon2LinearLayersGoldilocks,
-        P2_WIDTH,
-        P2_SBOX_DEGREE,
-        P2_SBOX_REGISTERS,
-        P2_HALF_FULL_ROUNDS,
-        P2_PARTIAL_ROUNDS,
-    >(p2_inputs, &p2_constants, 0);
-
-    for row_idx in 0..total_rows {
-        let dst = &mut values[row_idx * MLDSA_TRACE_WIDTH..row_idx * MLDSA_TRACE_WIDTH + P2_NUM_COLS];
-        let src = &p2_matrix.values[row_idx * P2_NUM_COLS..(row_idx + 1) * P2_NUM_COLS];
-        dst.copy_from_slice(src);
-    }
-
+    crate::secret_trace::permutation_rows(&mut values, MLDSA_TRACE_WIDTH, &p2_inputs);
     let final_stmt_digest = [stmt_state[0], stmt_state[1], stmt_state[2], stmt_state[3]];
     Ok((
-        RowMajorMatrix::new(values, MLDSA_TRACE_WIDTH),
+        RowMajorMatrix::new(values.take(), MLDSA_TRACE_WIDTH),
         grand_sum,
         final_stmt_digest,
     ))
@@ -1067,12 +1059,14 @@ pub fn prove_mldsa_linear_relation(
     witnesses: &[MlDsaBlockWitness],
     statement: &MlDsaPublicStatement,
 ) -> Result<Vec<u8>, String> {
-    let (trace, grand_sum, stmt_digest) =
+    let (mut trace, grand_sum, stmt_digest) =
         generate_mldsa_trace(witnesses, statement.alpha, statement.gamma)?;
     if stmt_digest != statement.stmt_digest {
+        crate::secret_trace::wipe(&mut trace.values);
         return Err("STMT_DIGEST_MISMATCH_IN_PROVER".into());
     }
     if grand_sum != statement.target_grand_sum {
+        crate::secret_trace::wipe(&mut trace.values);
         return Err("LINEAR_RELATION_UNSATISFIED_IN_PROVER".into());
     }
     let config = prover_stark_config();
@@ -1088,6 +1082,9 @@ pub fn verify_mldsa_linear_relation(
     proof_bytes: &[u8],
     statement: &MlDsaPublicStatement,
 ) -> Result<(), String> {
+    if proof_bytes.is_empty() || proof_bytes.len() > crate::threshold::MAX_PROOF {
+        return Err("invalid proof length".into());
+    }
     let proof: QtnStarkProof = crate::threshold::strict_postcard(proof_bytes)
         .map_err(|e| format!("MLDSA_PROOF_DECODE_FAILED: {e}"))?;
     let rows = statement

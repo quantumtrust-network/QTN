@@ -32,6 +32,11 @@ impl Default for History {
     }
 }
 impl History {
+    pub(crate) fn has_expired(&self, height: u64) -> bool {
+        self.expiry
+            .first()
+            .is_some_and(|(&(until, _), _)| until < height)
+    }
     pub fn is_empty(&self) -> bool {
         self.records.is_empty()
     }
@@ -447,6 +452,14 @@ pub enum FraudEvidence {
         #[cbor(key = 12)]
         contribution: Contribution,
     },
+    VetKdShareEquivocation {
+        #[cbor(key = 2)]
+        anchor: Id,
+        #[cbor(key = 3)]
+        left: MaskClaim,
+        #[cbor(key = 4)]
+        right: MaskClaim,
+    },
     VetKdPairwiseMaskForgery {
         #[cbor(key = 2)]
         anchor: Id,
@@ -494,6 +507,33 @@ impl FraudEvidence {
                     &contribution,
                 )
             }
+            Self::VetKdShareEquivocation {
+                anchor,
+                left,
+                right,
+            } => {
+                let (d, _, regs, _) = derivation_anchor(chain, height, history, anchor)?;
+                if left.node != right.node || !d.signers.contains(&left.node) {
+                    return Err("wrong share position".into());
+                }
+                let member = regs.get(&left.node).ok_or("unknown issuer")?;
+                let decision = hash("VetKdDecision", d)?;
+                let verify = |claim: &MaskClaim| -> Result<_, String> {
+                    let message = claim.message(decision, d.session_id, d.use_index)?;
+                    verify_threshold_vote(
+                        claim.node,
+                        "VetKdShare",
+                        &message,
+                        &claim.signature,
+                        &member.auth_pk,
+                    )?;
+                    Ok(message)
+                };
+                if verify(&left)? == verify(&right)? {
+                    return Err("identical share statement".into());
+                }
+                return share_verdict(chain, history, d, left.node, member.account);
+            }
             Self::VetKdPairwiseMaskForgery {
                 anchor,
                 left,
@@ -504,7 +544,6 @@ impl FraudEvidence {
             } => (anchor, left, right, session_seed, proof, subject),
         };
         let (d, state, registration, _) = derivation_anchor(chain, height, history, anchor)?;
-        let c = &d.attempt.order;
         let ab = (left.node, right.node);
         if ab.0 >= ab.1
             || ![ab.0, ab.1].contains(&subject)
@@ -550,32 +589,44 @@ impl FraudEvidence {
         if expected == *(if subject == ab.0 { x } else { y }) {
             return Err("claim matches proven mask".into());
         }
-        let culprit = registration[&subject].account;
-        let action = Id::new(hash(
-            "PairAction",
-            &(Id::new(decision), d.session_id, ab, state.epoch),
-        )?);
-        let id = Id::new(hash(
-            "SlashEvent",
-            &(
-                chain,
-                c.key_slot.tag_byte(),
-                c.key_id,
-                state.epoch,
-                "VetKdPairwiseMaskForgery",
-                action,
-                culprit,
-            ),
-        )?);
-        if history.contains_key(&id) {
-            return Err("duplicate threshold fraud proof".into());
-        }
-        Ok(Verdict {
-            id,
-            culprit,
-            bps: crate::committee::SLASH_BPS_SIGNING_FRAUD,
-        })
+        share_verdict(chain, history, d, subject, registration[&subject].account)
     }
+}
+
+// A single signed contribution can be described by a bad proof, multiple
+// mask conflicts or a second statement. All identify the same act.
+fn share_verdict(
+    chain: &str,
+    history: &History,
+    d: &VetKdDecision,
+    node: u32,
+    culprit: crate::account_id::AccountId,
+) -> Result<Verdict, String> {
+    let c = &d.attempt.order;
+    let action = Id::new(hash(
+        "VetKdShareAction",
+        &(Id::new(hash("VetKdDecision", d)?), node),
+    )?);
+    let id = Id::new(hash(
+        "SlashEvent",
+        &(
+            chain,
+            c.key_slot.tag_byte(),
+            c.key_id,
+            d.attempt.exec_epoch,
+            "VetKdShare",
+            action,
+            culprit,
+        ),
+    )?);
+    if history.contains_key(&id) {
+        return Err("duplicate threshold fraud proof".into());
+    }
+    Ok(Verdict {
+        id,
+        culprit,
+        bps: crate::committee::SLASH_BPS_SIGNING_FRAUD,
+    })
 }
 
 fn derivation_anchor<'a>(
@@ -644,24 +695,7 @@ fn verify_invalid_derivation(
     if !input.mismatch(d, state, c)? {
         return Err("valid derivation proof".into());
     }
-    let id = Id::new(hash(
-        "SlashEvent",
-        &(
-            chain,
-            "InvalidVetKdShareProof",
-            Id::new(decision),
-            c.node,
-            member.account,
-        ),
-    )?);
-    if history.contains_key(&id) {
-        return Err("duplicate threshold fraud proof".into());
-    }
-    Ok(Verdict {
-        id,
-        culprit: member.account,
-        bps: crate::committee::SLASH_BPS_SIGNING_FRAUD,
-    })
+    share_verdict(chain, history, d, c.node, member.account)
 }
 
 fn verify_invalid_share(

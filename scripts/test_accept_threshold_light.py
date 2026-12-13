@@ -81,6 +81,23 @@ class LightAcceptanceTests(unittest.TestCase):
                                     timeout=timeout, limit=2)
                 self.assertLess(row["elapsed_seconds"], 5)
 
+    def test_cleanup_preserves_the_budget_error_only_for_an_exited_group(self):
+        killpg = os.killpg
+
+        def terminate_then_deny(pgid, sig):
+            if sig == light.signal.SIGTERM:
+                return killpg(pgid, sig)
+            raise PermissionError("group exited")
+
+        cmd = [sys.executable, "-B", "-c", "import time; time.sleep(10)"]
+        for remaining, expected in [(0, RuntimeError), (32, PermissionError)]:
+            row = {"name": "build"}
+            with self.subTest(remaining=remaining), patch("os.killpg", side_effect=terminate_then_deny), \
+                    patch.object(light, "group_kib", side_effect=[1055 * 1024, remaining]):
+                with self.assertRaisesRegex(expected, "RSS exceeded" if not remaining else "group exited"):
+                    light.run_phase(row, cmd, 5, 1050)
+                self.assertEqual(row["peak_sampled_mib"], 1055)
+
     def test_no_operator_environment(self):
         with patch.dict(os.environ, QTN_SIGNER_PASSPHRASE="ignored", RAYON_NUM_THREADS="32"):
             env = light.restricted_env()

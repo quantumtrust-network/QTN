@@ -362,6 +362,21 @@ pub fn verify_and_extract_x509_cert_serial_and_pk(
 
 /// Unverified extraction helper (use `verify_and_extract_x509_cert_serial_and_pk` on trust boundaries!).
 pub fn parse_x509_cert_serial_and_pk(cert_der: &[u8]) -> Result<(Vec<u8>, [u8; PK_BYTES]), String> {
+    let (serial, _, pk) = parse_certificate_fields(cert_der)?;
+    Ok((serial, pk))
+}
+
+pub(crate) fn root_crl_issuer(
+    cert_der: &[u8],
+    expected: &[u8],
+) -> Result<DistinguishedName, String> {
+    let (_, name, pk) = parse_certificate_fields(cert_der)?;
+    if pk.as_slice() != expected {
+        return Err("root key mismatch".into());
+    }
+    parse_x500_name(name)
+}
+fn parse_certificate_fields(cert_der: &[u8]) -> Result<(Vec<u8>, &[u8], [u8; PK_BYTES]), String> {
     let mut top = DerReader::new(cert_der);
     let (cert_seq, _) = top.expect_tag(0x30)?;
     if !top.is_empty() {
@@ -384,7 +399,7 @@ pub fn parse_x509_cert_serial_and_pk(cert_der: &[u8]) -> Result<(Vec<u8>, [u8; P
     let _sig_alg = tr.expect_tag(0x30)?;
     let _issuer = tr.expect_tag(0x30)?;
     let _validity = tr.expect_tag(0x30)?;
-    let _subject = tr.expect_tag(0x30)?;
+    let (subject, _) = tr.expect_tag(0x30)?;
     let (spki_seq, _) = tr.expect_tag(0x30)?;
     let mut sr = DerReader::new(spki_seq);
     let (pk_alg, _) = sr.expect_tag(0x30)?;
@@ -394,5 +409,5 @@ pub fn parse_x509_cert_serial_and_pk(cert_der: &[u8]) -> Result<(Vec<u8>, [u8; P
         return Err("invalid ML-DSA-65 SPKI in certificate".into());
     }
     let pk: [u8; PK_BYTES] = pk_bitstr[1..].try_into().unwrap();
-    Ok((serial_trimmed, pk))
+    Ok((serial_trimmed, subject, pk))
 }

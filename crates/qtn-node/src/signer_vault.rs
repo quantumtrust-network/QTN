@@ -49,7 +49,7 @@ use zeroize::{Zeroize, Zeroizing};
 mod material;
 
 const VAULT_MAGIC: &[u8; 8] = b"QTNVLT21";
-const VAULT_FORMAT_VERSION: u16 = 21;
+const VAULT_FORMAT_VERSION: u16 = 22;
 const VAULT_HEADER_LEN: usize = 8 + 2 + 16 + 12; // magic + version + salt + nonce = 38 B
 pub const VAULT_KDF_ROUNDS: u32 = 100_000;
 const MAX_ENCRYPTED_VAULT_BYTES: usize = 4 * 1024 * 1024;
@@ -75,8 +75,7 @@ pub enum NonceTombstoneKind {
     OpenWinner = 8,
     Close = 9,
     Ready = 10,
-    TestApproval = 11,
-    AttemptApproval = 12,
+    // 11 and 12 retired. Unfinalized candidate votes are not exclusive.
     OfflineStart = 13,
     Prepare = 14,
     GenesisApproval = 15,
@@ -100,8 +99,6 @@ impl NonceTombstoneKind {
             8 => Ok(Self::OpenWinner),
             9 => Ok(Self::Close),
             10 => Ok(Self::Ready),
-            11 => Ok(Self::TestApproval),
-            12 => Ok(Self::AttemptApproval),
             13 => Ok(Self::OfflineStart),
             14 => Ok(Self::Prepare),
             15 => Ok(Self::GenesisApproval),
@@ -216,13 +213,6 @@ impl ConsumedNonceFrame {
             SenderAdvance => {
                 self.key_slot != ThresholdKeySlot::VetKd && self.sub_slot < 17 && self.bitmap != 0
             }
-            TestApproval => self.primary_id > 0 && self.bitmap == 0 && self.sub_slot == 0,
-            AttemptApproval => {
-                self.primary_id > 0
-                    && self.primary_id < 1 << 56
-                    && self.bitmap == 0
-                    && self.sub_slot < 12
-            }
             OfflineStart | OfflineFreeze => {
                 self.primary_id != 0 && self.bitmap == 0 && self.sub_slot == 0
             }
@@ -234,7 +224,10 @@ impl ConsumedNonceFrame {
             }
             Material => self.bitmap == 0,
             Ready => {
-                self.bitmap == 0 && self.sub_slot < 18 && self.key_slot != ThresholdKeySlot::VetKd
+                self.bitmap.is_power_of_two()
+                    && self.bitmap <= 1 << 15
+                    && self.sub_slot < 18
+                    && self.key_slot != ThresholdKeySlot::VetKd
             }
             Reserve => self.sub_slot == 0 && self.bitmap == 0,
             Decision | ConsumeSlots | OpenWinner => self.bitmap != 0 && self.sub_slot < 18,
@@ -303,7 +296,7 @@ struct JournalIndex {
     approvals: BTreeMap<(NonceTombstoneKind, ReservationKey, u32), ConsumedNonceFrame>,
     started: BTreeMap<(ThresholdKeySlot, [u8; 32], u64), u64>,
     frozen: BTreeSet<ReservationKey>,
-    ready: BTreeSet<(ReservationKey, u32)>,
+    ready: BTreeMap<(ReservationKey, u32), BTreeMap<u32, [u8; 32]>>,
     materials: BTreeSet<(ThresholdKeySlot, [u8; 32], u64, [u8; 32])>,
     derived: BTreeSet<([u8; 32], u64)>,
     uses: BTreeSet<([u8; 32], u32)>,
@@ -321,7 +314,7 @@ impl JournalIndex {
         }
         let k = (f.key_slot, f.key_id, f.epoch, f.primary_id);
         let ok = match f.kind {
-            GenesisApproval | TestApproval | AttemptApproval | Prepare => {
+            GenesisApproval | Prepare => {
                 if let std::collections::btree_map::Entry::Vacant(v) =
                     self.approvals.entry((f.kind, k, f.sub_slot))
                 {
@@ -344,7 +337,16 @@ impl JournalIndex {
                 }
             }
             OfflineFreeze => self.frozen.insert(k),
-            Ready => self.ready.insert((k, f.sub_slot)),
+            Ready => {
+                let entries = self.ready.entry((k, f.sub_slot)).or_default();
+                let sender = f.bitmap.trailing_zeros() + 1;
+                if let std::collections::btree_map::Entry::Vacant(v) = entries.entry(sender) {
+                    v.insert(f.binding_digest);
+                    true
+                } else {
+                    false
+                }
+            }
             Material => self
                 .materials
                 .insert((f.key_slot, f.key_id, f.epoch, f.binding_digest)),
@@ -674,6 +676,8 @@ pub type SignerVault<E> = IsolatedSignerVault<E>;
 pub struct IsolatedSignerVault<E: StorageContext> {
     kdf_rounds: u32,
     pub data: SignerVaultData,
+    pub(crate) staged: Option<SignerVaultData>,
+    pub(crate) using_staged: bool,
     vault_meta: Option<Metadata<E, U64, Vec<u8>>>,
     wal: Option<FixedJournal<E, ConsumedNonceFrame>>,
     poisoned: bool,
@@ -781,6 +785,8 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         }
         let mut vault = Self {
             kdf_rounds,
+            staged: None,
+            using_staged: false,
             data,
             vault_meta: Some(vault_meta),
             wal: Some(wal),
@@ -793,6 +799,26 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         };
         vault.replay_existing_wal().await?;
         vault.discard_interrupted().await?;
+        if let Some(rotation) = vault.pending_rotation()? {
+            let raw = vault
+                .vault_meta
+                .as_ref()
+                .and_then(|m| m.get(&U64::new(0, 3)))
+                .ok_or("missing staged epoch")?;
+            let next = decrypt_vault_bytes(raw, passphrase, kdf_rounds)?;
+            if next.key_slot != vault.data.key_slot
+                || next.auth_sk_seed != vault.data.auth_sk_seed
+                || vault.data.epoch.checked_add(1) != Some(next.epoch)
+                || *rotation == [0; 32]
+            {
+                return Err("invalid staged epoch".into());
+            }
+            vault.staged = Some(next);
+            vault.swap_staged()?;
+            vault.discard_interrupted().await?;
+            vault.swap_staged()?;
+        }
+        vault.journal_index.retire();
         Ok(vault)
     }
 
@@ -849,6 +875,8 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         }
         let mut vault = Self {
             kdf_rounds,
+            staged: None,
+            using_staged: false,
             data,
             vault_meta: Some(vault_meta),
             wal: Some(wal),
@@ -861,6 +889,26 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         };
         vault.replay_existing_wal().await?;
         vault.discard_interrupted().await?;
+        if let Some(rotation) = vault.pending_rotation()? {
+            let raw = vault
+                .vault_meta
+                .as_ref()
+                .and_then(|m| m.get(&U64::new(0, 3)))
+                .ok_or("missing staged epoch")?;
+            let next = decrypt_vault_bytes(raw, passphrase, kdf_rounds)?;
+            if next.key_slot != vault.data.key_slot
+                || next.auth_sk_seed != vault.data.auth_sk_seed
+                || vault.data.epoch.checked_add(1) != Some(next.epoch)
+                || *rotation == [0; 32]
+            {
+                return Err("invalid staged epoch".into());
+            }
+            vault.staged = Some(next);
+            vault.swap_staged()?;
+            vault.discard_interrupted().await?;
+            vault.swap_staged()?;
+        }
+        vault.journal_index.retire();
         Ok(vault)
     }
 
@@ -914,7 +962,6 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             }
             self.record_frame_in_memory(frame);
         }
-        self.journal_index.retire();
         Ok(())
     }
 
@@ -935,10 +982,6 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             }
             NonceTombstoneKind::VetKdSession => {
                 self.consumed_vetkd_sessions.insert(frame.primary_id);
-            }
-            NonceTombstoneKind::Reserve => {
-                self.consumed_any_slot_bundles.insert(frame.primary_id);
-                self.consumed_whole_bundles.insert(frame.primary_id);
             }
             _ => {}
         }
@@ -975,7 +1018,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         self.retire_allocations(Some(h)).await?;
         let mut meta = self.take_vault_meta()?;
         self.poisoned = true;
-        material::discard_retired(&mut meta, h, false);
+        material::discard_retired(&mut meta, h, None);
         meta.put(
             U64::new(0, 2),
             [
@@ -1005,14 +1048,43 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             .copied()
     }
 
+    pub(crate) async fn confirm_headers(
+        &mut self,
+        f: ConsumedNonceFrame,
+        headers: &qtn_core::threshold::Headers,
+    ) -> Result<(), String> {
+        let key = ((f.key_slot, f.key_id, f.epoch, f.primary_id), f.sub_slot);
+        if f.kind != NonceTombstoneKind::Ready
+            || headers.keys().any(|i| !(1..=16).contains(i))
+            || self.journal_index.ready.get(&key).is_some_and(|prior| {
+                prior
+                    .iter()
+                    .any(|(i, d)| headers.get(i).is_none_or(|h| **h != *d))
+            })
+        {
+            return Err("conflicting or shrinking delivery coverage".into());
+        }
+        for (&i, h) in headers {
+            if !self
+                .journal_index
+                .ready
+                .get(&key)
+                .is_some_and(|old| old.contains_key(&i))
+            {
+                self.record_authorized(ConsumedNonceFrame {
+                    bitmap: 1 << (i - 1),
+                    binding_digest: **h,
+                    ..f
+                })
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) async fn pin_approval(&mut self, f: ConsumedNonceFrame) -> Result<(), String> {
         self.check_not_poisoned()?;
-        if !matches!(
-            f.kind,
-            NonceTombstoneKind::GenesisApproval
-                | NonceTombstoneKind::TestApproval
-                | NonceTombstoneKind::AttemptApproval
-        ) {
+        if !matches!(f.kind, NonceTombstoneKind::GenesisApproval) {
             return Err("invalid approval kind".into());
         }
         let pos = (
@@ -1066,9 +1138,12 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
                 frame.kind,
                 NonceTombstoneKind::Close | NonceTombstoneKind::OpenWinner
             ) {
-                meta.remove(&U64::new(material::ALLOCATION, frame.primary_id));
+                meta.remove(&U64::new(
+                    material::bank(frame.epoch) + material::ALLOCATION,
+                    frame.primary_id,
+                ));
                 for i in 1..=18 {
-                    meta.remove(&U64::new(i, frame.primary_id));
+                    meta.remove(&U64::new(material::bank(frame.epoch) + i, frame.primary_id));
                 }
             }
             meta.put(U64::new(0, 1), wal.size().to_be_bytes().to_vec());
@@ -1118,7 +1193,8 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
     ) -> Result<u64, String> {
         self.check_not_poisoned()?;
         let key = (self.data.key_slot, self.data.epoch, bundle_id, sub_slot);
-        if self.consumed_whole_bundles.contains(&bundle_id)
+        if self.scoped_spent(bundle_id)
+            || self.consumed_whole_bundles.contains(&bundle_id)
             || (sub_slot == WHOLE_BUNDLE_SUB_SLOT
                 && self.consumed_any_slot_bundles.contains(&bundle_id))
             || self.consumed_bundle_slots.contains(&key)
@@ -1181,12 +1257,30 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             })
     }
 
+    fn scoped_spent(&self, id: u64) -> bool {
+        if let Some(key) = &self.data.offline {
+            self.journal_index.reservations.contains_key(&(
+                self.data.key_slot,
+                *key.key_id,
+                self.data.epoch,
+                id,
+            ))
+        } else {
+            self.journal_index
+                .reservations
+                .keys()
+                .any(|&(slot, _, epoch, bundle)| {
+                    slot == self.data.key_slot && epoch == self.data.epoch && bundle == id
+                })
+        }
+    }
     pub fn is_bundle_consumed(&self, bundle_id: u64) -> bool {
-        self.consumed_any_slot_bundles.contains(&bundle_id)
+        self.scoped_spent(bundle_id) || self.consumed_any_slot_bundles.contains(&bundle_id)
     }
 
     pub fn is_bundle_slot_consumed(&self, bundle_id: u64, sub_slot: u32) -> bool {
-        self.consumed_whole_bundles.contains(&bundle_id)
+        self.scoped_spent(bundle_id)
+            || self.consumed_whole_bundles.contains(&bundle_id)
             || self.consumed_bundle_slots.contains(&(
                 self.data.key_slot,
                 self.data.epoch,
@@ -1200,7 +1294,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
     }
 
     pub fn consumed_bundle_count(&self) -> usize {
-        self.consumed_any_slot_bundles.len()
+        self.consumed_any_slot_bundles.len() + self.journal_index.reservations.len()
     }
 
     pub fn consumed_vetkd_count(&self) -> usize {
@@ -1249,39 +1343,82 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         }
     }
 
-    /// Resolve only against a verified Current state. Retain the previous
-    /// encrypted share through the test; never roll back the WAL or checkpoint.
+    pub(crate) async fn erase_superseded(&mut self, pass: &[u8]) -> Result<(), String> {
+        if self.staged.is_some() || self.using_staged {
+            return Err("resolve staged epoch first".into());
+        }
+        let blank = SignerVaultData {
+            auth_sk_seed: self.data.auth_sk_seed,
+            node_id: self.data.node_id,
+            epoch: self.data.epoch,
+            key_slot: self.data.key_slot,
+            share_salt: ByteArray::new([0; 32]),
+            share_coeffs: vec![],
+            blind_coeffs: vec![],
+            pairwise_seeds: BTreeMap::new(),
+            kem_ek: ByteBuf::new(),
+            kem_dk: ByteBuf::new(),
+            offline: None,
+        };
+        let sealed = encrypt_vault_bytes(&blank, pass, self.kdf_rounds)?;
+        self.retire_allocations(None).await?;
+        let mut meta = self.take_vault_meta()?;
+        self.poisoned = true;
+        material::discard_retired(&mut meta, 0, Some(self.data.epoch));
+        meta.put(vault_blob_meta_key(), sealed);
+        self.vault_meta = Some(meta.sync().await.map_err(|e| format!("retire sync: {e}"))?);
+        self.data = blank;
+        self.poisoned = false;
+        Ok(())
+    }
+
+    pub(crate) fn swap_staged(&mut self) -> Result<(), String> {
+        let next = self.staged.as_mut().ok_or("no staged epoch")?;
+        std::mem::swap(&mut self.data, next);
+        self.using_staged = !self.using_staged;
+        Ok(())
+    }
+    pub(crate) fn decode_transition(
+        &self,
+        data: &[u8],
+        pass: &[u8],
+    ) -> Result<SignerVaultData, String> {
+        decrypt_vault_bytes(data, pass, self.kdf_rounds)
+    }
+    /// Consume all abandoned assignments before deleting the losing bank.
+    /// Keep both epochs' unexpired, individually encrypted complaint records.
     pub(crate) async fn resolve_rotation(
         &mut self,
         active: bool,
         pass: &[u8],
     ) -> Result<(), String> {
         self.pending_rotation()?.ok_or("no rotation pending")?;
-        let restore = if active {
-            None
-        } else {
-            let backup = self
-                .vault_meta
-                .as_ref()
-                .and_then(|m| m.get(&U64::new(0, 3)))
-                .ok_or("missing prior epoch")?;
-            let old = decrypt_vault_bytes(backup, pass, self.kdf_rounds)?;
-            if old.epoch.checked_add(1) != Some(self.data.epoch)
-                || old.node_id != self.data.node_id
-                || old.key_slot != self.data.key_slot
-                || old.auth_sk_seed != self.data.auth_sk_seed
-                || old.offline.as_ref().map(|v| (&v.chain, v.key_id))
-                    != self.data.offline.as_ref().map(|v| (&v.chain, v.key_id))
-            {
-                return Err("wrong prior epoch".into());
-            }
-            Some((old, backup.clone()))
-        };
+        if self.using_staged {
+            return Err("cannot resolve from staged context".into());
+        }
+        let raw = self
+            .vault_meta
+            .as_ref()
+            .and_then(|m| m.get(&U64::new(0, 3)))
+            .ok_or("missing staged key")?
+            .clone();
+        if self.staged.as_ref() != Some(&self.decode_transition(&raw, pass)?) {
+            return Err("staged key mismatch".into());
+        }
+        if !active {
+            self.swap_staged()?;
+        }
+        let epoch = self.data.epoch;
+        let retired = self.retire_allocations(None).await;
+        if !active {
+            self.swap_staged()?;
+        }
+        retired?;
         let mut meta = self.take_vault_meta()?;
         self.poisoned = true;
-        if let Some((_, raw)) = &restore {
-            material::discard_retired(&mut meta, 0, true);
-            meta.put(vault_blob_meta_key(), raw.clone());
+        material::discard_retired(&mut meta, 0, Some(epoch));
+        if active {
+            meta.put(vault_blob_meta_key(), raw);
         }
         meta.remove(&U64::new(0, 3));
         meta.remove(&U64::new(0, 4));
@@ -1290,10 +1427,10 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
                 .await
                 .map_err(|e| format!("rotation sync: {e}"))?,
         );
-        if let Some((old, _)) = restore {
-            self.data = old;
-            self.journal_index.retire();
+        if active {
+            self.data = self.staged.take().ok_or("missing activated epoch")?;
         }
+        self.staged = None;
         self.poisoned = false;
         Ok(())
     }
@@ -1340,7 +1477,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         // Build a separate payload. Replacing fields on a clone would drop
         // copies of the retired secrets before SignerVaultData::drop.
         let mut next = SignerVaultData {
-            node_id: self.data.node_id,
+            node_id: rotation.as_ref().map_or(self.data.node_id, |r| r.node),
             key_slot: self.data.key_slot,
             epoch: new_epoch,
             offline: None,
@@ -1387,21 +1524,21 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         if self.pending_rotation()?.is_some() {
             return Err("resolve existing rotation first".into());
         }
-        let backup = rotation
-            .as_ref()
-            .and_then(|r| r.pending)
-            .map(|id| encrypt_vault_bytes(&self.data, passphrase, self.kdf_rounds).map(|b| (id, b)))
-            .transpose()?;
+        let pending = rotation.as_ref().and_then(|r| r.pending);
         let enc = encrypt_vault_bytes(&next, passphrase, self.kdf_rounds)?;
+        if pending.is_none() {
+            self.retire_allocations(None).await?;
+        }
         let mut meta = self.take_vault_meta()?;
         self.poisoned = true;
-        if let Some((id, raw)) = backup {
-            meta.put(U64::new(0, 3), raw);
+        if let Some(id) = pending {
+            meta.put(U64::new(0, 3), enc);
             meta.put(U64::new(0, 4), id.to_vec());
+        } else {
+            material::discard_retired(&mut meta, 0, Some(self.data.epoch));
+            meta.put(vault_blob_meta_key(), enc);
         }
         meta.put(U64::new(0, 5), new_epoch.to_be_bytes().to_vec());
-        material::discard_retired(&mut meta, 0, true);
-        meta.put(vault_blob_meta_key(), enc);
         match meta.sync().await {
             Ok(meta) => self.vault_meta = Some(meta),
             Err(e) => {
@@ -1410,10 +1547,11 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             }
         }
 
-        // Replace and drop old `SignerVaultData`, invoking `Drop::drop` zeroization on old shares.
-        self.journal_index.retire();
-        let old = std::mem::replace(&mut self.data, next);
-        drop(old);
+        if pending.is_some() {
+            self.staged = Some(next);
+        } else {
+            self.data = next;
+        }
         self.poisoned = false;
         Ok(())
     }
@@ -1482,6 +1620,7 @@ mod tests {
             .is_err());
         let ready = ConsumedNonceFrame {
             kind: Ready,
+            bitmap: 1,
             ..reserve
         };
         index.accept(ready).unwrap();
@@ -1535,8 +1674,6 @@ mod tests {
             })
             .is_err());
         for kind in [
-            TestApproval,
-            AttemptApproval,
             GenesisApproval,
             Prepare,
             OfflineStart,
@@ -1812,15 +1949,26 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            // Simulate in-flight unsynced frame subjected to PartialWriteMode::Subset torn write on crash!
+            // The reserve must survive loss of the subsequent protocol 21
+            // bitmap. Neither a missing nor a torn tail may reopen this bundle.
+            let reserve = ConsumedNonceFrame {
+                kind: NonceTombstoneKind::Reserve,
+                key_slot: ThresholdKeySlot::Ica,
+                epoch: 2,
+                primary_id: 999,
+                sub_slot: 0,
+                bitmap: 0,
+                key_id: [1; 32],
+                request_digest: [2; 32],
+                binding_digest: [3; 32],
+            };
+            vault.record_authorized(reserve).await.unwrap();
             let _ = vault
-                .append_unsynced_frame_for_fault_test(ConsumedNonceFrame::mldsa_bundle_slot(
-                    ThresholdKeySlot::Ica,
-                    2,
-                    999,
-                    0,
-                    [0x55; 7],
-                ))
+                .append_unsynced_frame_for_fault_test(ConsumedNonceFrame {
+                    kind: NonceTombstoneKind::ConsumeSlots,
+                    bitmap: 3,
+                    ..reserve
+                })
                 .await;
         });
 
@@ -1849,6 +1997,9 @@ mod tests {
                 assert!(vault.is_vetkd_session_consumed(s));
                 assert!(vault.consume_vetkd_session(s).await.is_err());
             }
+            assert!(vault.is_bundle_consumed(999));
+            assert!(vault.is_bundle_slot_consumed(999, 17));
+            assert!(vault.consume_bundle(999).await.is_err());
             // Fresh bundle after recovery succeeds cleanly.
             vault.consume_bundle(1_000).await.unwrap();
             assert!(vault.is_bundle_consumed(1_000));

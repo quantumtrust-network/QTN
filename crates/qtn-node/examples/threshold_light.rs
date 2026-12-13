@@ -57,6 +57,7 @@ type Check<T = ()> = Result<T, String>;
 // The small Profile P2 reference group still produces full ML-DSA-65 keys
 // and signatures. Nothing from this in-memory group is installed in a holder.
 fn sign() -> Check {
+    directed_delivery()?;
     let mut rng = ChaCha20Rng::seed_from_u64(0x2134_2026);
     let dkg = run_profile_p2_dkg(CHAIN, 2, 3, 4, &mut rng)?;
     let tr = &dkg.transcript;
@@ -108,6 +109,60 @@ fn sign() -> Check {
     Err("no valid response within the acceptance budget".into())
 }
 
+// A single real protocol 21 receiver. Exercise both slots of the second
+// batch without producing an 18-slot inventory or an expensive share proof.
+fn directed_delivery() -> Check {
+    use qtn_zk::{
+        delivery::Delivery,
+        threshold::{batch_slots, Block, Opening, Position},
+    };
+    let (ek, dk) = qtn_zk::ml_kem_768_keygen()?;
+    let dk = Zeroizing::new(dk);
+    let mut rng = os_seeded_rng();
+    let pos = Position {
+        slot: Slot::Ica.tag_byte(),
+        epoch: 1,
+        bundle: 3,
+        sender: 2,
+    };
+    let slots = batch_slots(pos.slot, 2, 1)?;
+    let inputs: Vec<_> = slots
+        .iter()
+        .map(|s| Opening {
+            coeffs: vec![u64::from(*s); 1280],
+            salt: rng.random(),
+        })
+        .collect();
+    let commitments = slots
+        .iter()
+        .zip(&inputs)
+        .map(|(&s, o)| pos.commit(Block::Delivery(s, 7), o))
+        .collect::<Check<Vec<_>>>()?;
+    let mut d = Delivery {
+        header: rng.random(),
+        pos,
+        receiver: 7,
+        slots: &slots,
+        ek: &ek,
+        commitments: &commitments,
+    };
+    let seed = Zeroizing::new(rng.random::<[u8; 32]>());
+    let ct = d.encrypt(&seed, &inputs.iter().collect::<Vec<_>>())?;
+    let received = d.decrypt(&dk[..], &ct)?;
+    assert_eq!(received.len(), 2);
+    for (a, b) in inputs.iter().zip(&received) {
+        assert_eq!((&a.coeffs, a.salt), (&b.coeffs, b.salt));
+    }
+    assert!(d.replay(&seed, &ct)?);
+    d.header[0] ^= 1;
+    assert!(d.decrypt(&dk[..], &ct).is_err());
+    assert!(!d.replay(&seed, &ct)?);
+    println!(
+        "Protocol 21 two-slot directed delivery, replay and substituted header refusal passed"
+    );
+    Ok(())
+}
+
 // The reference vetKD fixture does not invoke the large per-holder binding
 // prover. Keep the ordinary ciphertext proof and client checks intact.
 fn derive_key() -> Check {
@@ -125,7 +180,39 @@ fn derive_key() -> Check {
     let (new, rotated) = reshare_pq_vetkd_committee(&old, &holders, &[1, 3], 3, 4, &mut rng)?;
     assert_eq!(old.master_key_id()?, new.master_key_id()?);
     let (tpk, tsk) = generate_transport_keypair(&mut rng);
+    // Verify the protocol 21 dispute derivation under the actual session
+    // domain. Keep the reference aggregate and threshold unchanged.
     let set = [1, 2, 4];
+    let versions = BTreeMap::from([((1, 2), 1)]);
+    let mut session = protocol::Session {
+        chain: CHAIN,
+        epoch: 2,
+        sid: 42,
+        use_index: 1,
+        request: [2; 32],
+        decision: [3; 32],
+        signers: &set,
+        master: &new,
+        scope,
+        identity,
+        ct: &ct,
+        tpk: &tpk,
+        versions: &versions,
+    };
+    let pair_key = rotated[&1]
+        .prf_book
+        .peer_seed(2)
+        .ok_or("missing peer seed")?;
+    let mut stmt = session.dispute_statement(1, 2, [0; 32], [0; 32])?;
+    stmt.root = derive(&stmt.root_context, pair_key);
+    stmt.session_seed = derive(&stmt.session_context, pair_key);
+    let proof = stmt.prove(pair_key)?;
+    session.verify_disputed_mask(1, 2, stmt.root, stmt.session_seed, &proof)?;
+    session.use_index += 1;
+    assert!(session
+        .verify_disputed_mask(1, 2, stmt.root, stmt.session_seed, &proof)
+        .is_err());
+    println!("Protocol 21 vetKD dispute proof and wrong master-use refusal passed");
     let contributions = set
         .iter()
         .map(|id| {

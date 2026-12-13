@@ -45,7 +45,7 @@ use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::io::{IsTerminal, Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -272,17 +272,59 @@ fn http_request(
     accept: Option<&str>,
     body: &[u8],
 ) -> Result<HttpResp, String> {
+    http_until(
+        method,
+        url,
+        content_type,
+        accept,
+        body,
+        Instant::now() + Duration::from_secs(30),
+    )
+}
+fn http_until(
+    method: &str,
+    url: &str,
+    content_type: Option<&str>,
+    accept: Option<&str>,
+    body: &[u8],
+    deadline: Instant,
+) -> Result<HttpResp, String> {
+    const LIMIT: usize = 16 * 1024 * 1024 + 16384;
+    let left = || {
+        deadline
+            .checked_duration_since(Instant::now())
+            .ok_or_else(|| "HTTP deadline expired".to_string())
+    };
+    if url.bytes().any(|b| b <= 32 || b == 127) {
+        return Err("invalid HTTP URL".into());
+    }
     let (host_port, path) = parse_http_url(url)?;
     let addr = if host_port.contains(':') {
         host_port.clone()
     } else {
         format!("{}:80", host_port)
     };
-    let mut stream = TcpStream::connect(&addr)
-        .map_err(|e| format!("connect {} failed: {}", addr, e))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
-
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .spawn(move || {
+            let _ = tx.send(
+                addr.to_socket_addrs()
+                    .map(|addresses| addresses.collect::<Vec<_>>()),
+            );
+        })
+        .map_err(|e| e.to_string())?;
+    let addresses = rx
+        .recv_timeout(left()?)
+        .map_err(|_| "DNS timeout")?
+        .map_err(|e| e.to_string())?;
+    let mut conn = None;
+    for socket in addresses {
+        if let Ok(s) = TcpStream::connect_timeout(&socket, left()?) {
+            conn = Some(s);
+            break;
+        }
+    }
+    let mut stream = conn.ok_or("HTTP connection failed")?;
     let mut req = format!(
         "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: qtn-cli/0.5.0\r\nConnection: close\r\n",
         method, path, host_port
@@ -297,18 +339,40 @@ fn http_request(
         req.push_str(&format!("Content-Length: {}\r\n", body.len()));
     }
     req.push_str("\r\n");
-    stream.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
-    if !body.is_empty() {
-        stream.write_all(body).map_err(|e| e.to_string())?;
+    for mut part in [req.as_bytes(), body] {
+        while !part.is_empty() {
+            stream
+                .set_write_timeout(Some(left()?))
+                .map_err(|e| e.to_string())?;
+            let n = stream.write(part).map_err(|e| e.to_string())?;
+            if n == 0 {
+                return Err("short HTTP write".into());
+            }
+            part = &part[n..];
+        }
     }
-    stream.flush().map_err(|e| e.to_string())?;
-
     let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).map_err(|e| e.to_string())?;
+    let mut chunk = [0; 8192];
+    loop {
+        stream
+            .set_read_timeout(Some(left()?))
+            .map_err(|e| e.to_string())?;
+        let n = stream.read(&mut chunk).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        if raw.len() + n > LIMIT {
+            return Err("oversized HTTP response".into());
+        }
+        raw.extend_from_slice(&chunk[..n]);
+    }
     let sep = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
         .ok_or("malformed HTTP response")?;
+    if sep > 16384 || raw.len() - sep - 4 > 16 * 1024 * 1024 {
+        return Err("oversized HTTP message".into());
+    }
     let head_str = String::from_utf8_lossy(&raw[..sep]);
     let mut lines = head_str.lines();
     let status_line = lines.next().ok_or("empty HTTP response")?;
@@ -328,6 +392,96 @@ fn http_request(
         headers,
         body: raw[sep + 4..].to_vec(),
     })
+}
+
+// QMDB and Simplex stay in the optional local validator binary. Only
+// explicitly pinned local keys are passed into its offline verifier.
+fn verify_threshold_status(
+    base: &str,
+    id: u64,
+    chain: &str,
+    file: &str,
+    dev: bool,
+    status: &Value,
+    deadline: Instant,
+) -> Result<(), String> {
+    use std::process::{Command, Stdio};
+    if fs::metadata(file).map_err(|e| e.to_string())?.len() > 512 * 1024 {
+        return Err("oversized key list".into());
+    }
+    let keys: Vec<String> = serde_json::from_slice(&fs::read(file).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    let get = |path: &str| -> Result<Vec<u8>, String> {
+        let r = http_until(
+            "GET",
+            &format!("{base}/chain/{path}"),
+            None,
+            None,
+            &[],
+            deadline,
+        )?;
+        if r.status != 200 {
+            return Err("finality proof unavailable".into());
+        }
+        Ok(r.body)
+    };
+    let height = status["anchor_height"]
+        .as_u64()
+        .ok_or("missing proof height")?;
+    let packet = get(&format!("threshold/finality/{height}"))?;
+    let mut suffix = Vec::new();
+    let mut digest = status["simplex_digest_hex"]
+        .as_str()
+        .ok_or("missing digest")?
+        .to_owned();
+    let target = status["certified_digest_hex"]
+        .as_str()
+        .ok_or("missing certified digest")?;
+    let mut bytes = 0usize;
+    while digest != target {
+        if suffix.len() >= 32 {
+            return Err("finality suffix too long".into());
+        }
+        let h = height
+            .checked_add(suffix.len() as u64 + 1)
+            .ok_or("height overflow")?;
+        let block: Value =
+            serde_json::from_slice(&get(&format!("block/{h}"))?).map_err(|e| e.to_string())?;
+        digest = block["digest_hex"]
+            .as_str()
+            .ok_or("missing chain link")?
+            .to_owned();
+        let encoded = block["simplex_block_cbor_hex"]
+            .as_str()
+            .ok_or("missing block")?;
+        bytes += encoded.len();
+        if bytes > 8 * 1024 * 1024 {
+            return Err("oversized finality path".into());
+        }
+        suffix.push(encoded.to_owned());
+    }
+    let input = json!({"id":id,"chain":chain,"keys":keys,"dev":dev,"height":height,
+        "packet":hex::encode(packet),"suffix":suffix,"kind":status["type"],
+        "proof":status["verifiable_proof_cbor_hex"],"value":status["encoded_value_hex"]});
+    let executable = env::current_exe()
+        .map_err(|e| e.to_string())?
+        .with_file_name("qtn-validator");
+    let mut verifier = Command::new(executable)
+        .arg("--verify-threshold-status")
+        .env_clear()
+        .stdin(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("local qtn-validator verifier unavailable: {e}"))?;
+    let write = serde_json::to_writer(
+        verifier.stdin.take().ok_or("missing verifier pipe")?,
+        &input,
+    );
+    let result = verifier.wait().map_err(|e| e.to_string())?;
+    write.map_err(|e| e.to_string())?;
+    if !result.success() {
+        return Err("unverified threshold status".into());
+    }
+    Ok(())
 }
 
 fn fetch_acme_nonce(base_url: &str) -> Result<String, String> {
@@ -548,7 +702,7 @@ NOTE ON ACCOUNT IDS:
   --id=-xxx or --to=-xxx.
 
 COMMANDS:
-  threshold status --call-id <id> --url <gateway>
+  threshold status --call-id <id> --url <gateway> [--validator-keys <keys.json> --chain-id <chain> [--dev]]
       Fetch the pending order or receipt and its unverified QMDB proof.
   threshold order --cbor-file <order.cbor> --url <gateway>
       Submit a signed protocol 21 GatewayOrder. HTTP 202 only confirms queue admission.
@@ -648,6 +802,8 @@ fn run() -> Result<(), String> {
 
     match args[0].as_str() {
         "threshold" => {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let mut status_id = None;
             let response = match args.get(1).map(String::as_str) {
                 Some("status") => {
                     let id = get_opt_checked(&args, "--call-id")?
@@ -657,12 +813,14 @@ fn run() -> Result<(), String> {
                     if !(1..1 << 56).contains(&id) {
                         return Err("invalid call id".into());
                     }
-                    http_request(
+                    status_id = Some(id);
+                    http_until(
                         "GET",
                         &format!("{base_url}/chain/threshold/{id}"),
                         None,
                         Some("application/json"),
                         &[],
+                        deadline,
                     )?
                 }
                 Some("order") => {
@@ -692,7 +850,21 @@ fn run() -> Result<(), String> {
             }
             let data: serde_json::Value =
                 serde_json::from_slice(&response.body).map_err(|e| e.to_string())?;
-            println!("{}", serde_json::json!({"verified":false,"response":data}));
+            if let Some(file) = get_opt_checked(&args, "--validator-keys")? {
+                let id = status_id.ok_or("verification requires threshold status")?;
+                let chain = get_opt_checked(&args, "--chain-id")?.ok_or("expected --chain-id")?;
+                verify_threshold_status(
+                    &base_url,
+                    id,
+                    &chain,
+                    &file,
+                    has_flag(&args, "--dev"),
+                    &data,
+                    deadline,
+                )?;
+            } else {
+                println!("{}", serde_json::json!({"verified":false,"response":data}));
+            }
         }
         "keygen" => {
             let alg_in = get_opt(&args, "--alg").unwrap_or_else(|| "mldsa65".to_string());

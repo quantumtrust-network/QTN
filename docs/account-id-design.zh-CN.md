@@ -2,7 +2,7 @@
 
 **[English](account-id-design.md) | [简体中文](account-id-design.zh-CN.md)** · [白皮书](whitepaper.zh-CN.md) · [协议与密码学蓝图](blueprint.zh-CN.md) · [治理与权责规范](governance-and-roles.zh-CN.md) · [用户与开发者指南](user-guide.zh-CN.md) · [API 参考](api-reference.md)
 
-本文档是 **QuantumTrust `AccountId`** 的唯一权威规范（`qtn-core v0.5.0`，`STORAGE_SCHEMA_VERSION = 14`）。
+本文档是 **QuantumTrust `AccountId`** 的唯一权威规范（`qtn-core v0.5.0`，`STORAGE_SCHEMA_VERSION = 15`）。
 
 ---
 
@@ -342,9 +342,10 @@ sequenceDiagram
 | `QTN-RESHARE-SELFTEST-V1\|` | `compute_reshare_selftest_digest()`（Epoch 激活自检消息摘要） |
 | `QTN-VETKD-SELFTEST-ATTEST-V1\|` | `VetKdSelfTestAttestation` 成员 `ML-DSA-65` 共签载荷（上下文 `qtn-vetkd-selftest-v1`） |
 | `QTN-RESHARE-AEAD-KEY-V1\|` | `ML-KEM-768` 子份额 `ChaCha20-Poly1305` AEAD 密钥派生（`crates/qtn-zk`） |
-| `QTN-RESHARE-SUBSHARE-AAD-V1\|` | `ML-KEM-768` 子份额 AEAD 关联数据，绑定 `(slot, epoch, dealer, receiver, D_{i,j})` |
-| `QTN-ZK-RESHARE-DEAL-FS-V1\|` | Plonky3 `ReshareDealAir` Fiat-Shamir 挑战种子（`crates/qtn-zk`） |
-| `QTN-ZK-RESHARE-ACC-FS-V1\|` | Plonky3 `ReshareAccAir` Fiat-Shamir 挑战种子（`crates/qtn-zk`） |
+| `QTN-OFFLINE-AEAD-KEY-21\|` | 离线投递密钥，绑定会话、接收者密钥指纹、共享密钥及 KEM 密文 |
+| `QTN-RESHARE-SUBSHARE-AAD-V2\|` | `ML-KEM-768` 子份额 AEAD 关联数据，绑定 `(rotation_id, slot, epoch, dealer, receiver, D_{i,j})` |
+| `QTN-ZK-RESHARE-DEAL-FS-V2\|` | Plonky3 `ReshareDealAir` Fiat-Shamir 挑战种子（`crates/qtn-zk`） |
+| `QTN-ZK-RESHARE-ACC-FS-V2\|` | Plonky3 `ReshareAccAir` Fiat-Shamir 挑战种子（`crates/qtn-zk`） |
 | `QTN-ZK-SIGN-DISPUTE-FS-V1\|` | Plonky3 `SignDisputeAir` Fiat-Shamir 挑战种子（承诺 `C_Q` 后派生） |
 | `QTN-ZK-FS-XOF-V1\|` | `FsChallengeStream` SHA3-256 计数器模式 XOF（$\mathbb{F}_{q^6}$ / $\mathbb{Z}_{Q_C}$ 挑战采样） |
 | `QTN_SHR1` / `QTN_SUB1` / `QTN_NON1` / `QTN_SGQ1` / `QTN_STM1` | Goldilocks width-8 Poseidon2 域标签（分别对应 $C_i^{(e)}$、$D_{i,j}$、$Y_i^{(b,s)}$、$C_Q$ 与 `stmt_digest`） |

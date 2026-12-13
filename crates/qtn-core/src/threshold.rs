@@ -42,6 +42,37 @@ mod slot_wire {
         }
     }
 }
+mod slot_map {
+    use super::{BTreeMap, Slot};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    pub fn serialize<S: Serializer, V: Serialize>(
+        v: &BTreeMap<Slot, V>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        v.iter()
+            .map(|(k, v)| (k.tag_byte(), v))
+            .collect::<BTreeMap<_, _>>()
+            .serialize(s)
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>, V: Deserialize<'de>>(
+        d: D,
+    ) -> Result<BTreeMap<Slot, V>, D::Error> {
+        BTreeMap::<u8, V>::deserialize(d)?
+            .into_iter()
+            .map(|(k, v)| {
+                Ok((
+                    match k {
+                        1 => Slot::Root,
+                        2 => Slot::Ica,
+                        3 => Slot::VetKd,
+                        _ => return Err(serde::de::Error::custom("unknown slot")),
+                    },
+                    v,
+                ))
+            })
+            .collect()
+    }
+}
 pub type Headers = BTreeMap<u32, Id>;
 
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
@@ -61,20 +92,89 @@ pub struct Accounting {
     #[cbor(key = 1)]
     pub master: MasterUsage,
     #[cbor(key = 2)]
-    pub ica_high_water: u64,
+    // Disjoint, maximally coalesced inclusive ranges. Gaps stay usable.
+    pub spent_bundles: BTreeMap<(u8, Id, u64), BTreeMap<u64, u64>>,
     #[cbor(key = 3)]
-    pub root_high_water: u64,
+    pub retired_masters: BTreeMap<Id, MasterUsage>,
     #[cbor(key = 4)]
+    #[serde(with = "slot_map")]
     pub rotation_seq: BTreeMap<Slot, u64>,
     #[cbor(key = 5)]
     pub signed_genesis: bool,
     #[cbor(key = 6)]
+    #[serde(with = "slot_map")]
     pub crls: BTreeMap<Slot, crate::orders::CrlHead>,
     #[cbor(key = 7)]
+    #[serde(with = "slot_map")]
     pub ceremonies: BTreeMap<Slot, CeremonyState>,
 }
 
+const MAX_SPENT_RANGES: usize = 4096;
+const BUNDLE_END: u64 = 0xffff_ffff_0000_0001;
+
 impl Accounting {
+    pub fn bundle_spent(&self, c: &OrderContext, epoch: u64, id: u64) -> bool {
+        self.spent_bundles
+            .get(&(c.key_slot.tag_byte(), c.key_id, epoch))
+            .and_then(|ranges| ranges.range(..=id).next_back())
+            .is_some_and(|(_, end)| id <= *end)
+    }
+    pub fn can_allocate(&self, c: &OrderContext, epoch: u64, id: u64) -> bool {
+        if !(1..BUNDLE_END).contains(&id)
+            || epoch == 0
+            || c.key_slot == Slot::VetKd
+            || self.bundle_spent(c, epoch, id)
+        {
+            return false;
+        }
+        self.spent_bundles
+            .get(&(c.key_slot.tag_byte(), c.key_id, epoch))
+            .is_none_or(|ranges| {
+                ranges.len() < MAX_SPENT_RANGES
+                    || ranges.contains_key(&(id + 1))
+                    || ranges
+                        .range(..id)
+                        .next_back()
+                        .is_some_and(|(_, v)| *v == id - 1)
+            })
+    }
+    fn consume_bundle(&mut self, c: &OrderContext, epoch: u64, id: u64) -> Result<(), String> {
+        if !self.can_allocate(c, epoch, id) {
+            return Err("spent or invalid bundle".into());
+        }
+        let ranges = self
+            .spent_bundles
+            .entry((c.key_slot.tag_byte(), c.key_id, epoch))
+            .or_default();
+        let lo = ranges
+            .range(..id)
+            .next_back()
+            .filter(|(_, end)| **end == id - 1)
+            .map_or(id, |(&start, _)| start);
+        let hi = ranges.get(&(id + 1)).copied().unwrap_or(id);
+        ranges.remove(&(id + 1));
+        ranges.insert(lo, hi);
+        Ok(())
+    }
+    pub fn replace_retired_master(&mut self, new: Id) -> Result<(), String> {
+        let old = &self.master;
+        if !old.retired
+            || new == old.master_key_id
+            || *new == [0; 32]
+            || self.retired_masters.contains_key(&new)
+        {
+            return Err("master is active or replacement was already used".into());
+        }
+        self.retired_masters.insert(old.master_key_id, old.clone());
+        self.master = MasterUsage {
+            master_key_id: new,
+            used: 0,
+            limit: MASTER_LIMIT,
+            retired: false,
+        };
+        Ok(())
+    }
+
     pub fn genesis(master: Hash) -> Self {
         Self {
             master: MasterUsage {
@@ -83,8 +183,8 @@ impl Accounting {
                 limit: MASTER_LIMIT,
                 retired: false,
             },
-            ica_high_water: 0,
-            root_high_water: 0,
+            spent_bundles: BTreeMap::new(),
+            retired_masters: BTreeMap::new(),
             signed_genesis: false,
             crls: BTreeMap::new(),
             ceremonies: BTreeMap::new(),
@@ -95,6 +195,28 @@ impl Accounting {
         if *self.master.master_key_id != master
             || self.master.limit != MASTER_LIMIT
             || self.master.used > MASTER_LIMIT
+            || self.retired_masters.iter().any(|(id, m)| {
+                m.master_key_id != *id
+                    || !m.retired
+                    || m.used > m.limit
+                    || m.limit != MASTER_LIMIT
+                    || id == &self.master.master_key_id
+            })
+            || self
+                .spent_bundles
+                .iter()
+                .any(|(&(slot, _, epoch), ranges)| {
+                    let mut next = 1;
+                    !matches!(slot, 1 | 2)
+                        || epoch == 0
+                        || ranges.is_empty()
+                        || ranges.len() > MAX_SPENT_RANGES
+                        || ranges.iter().any(|(&start, &end)| {
+                            let bad = start < next || end < start || end >= BUNDLE_END;
+                            next = end.saturating_add(2);
+                            bad
+                        })
+                })
             || self.crls.contains_key(&Slot::VetKd)
             || !self.signed_genesis && !self.ceremonies.is_empty()
             || self.ceremonies.iter().any(|(&slot, s)| {
@@ -442,6 +564,9 @@ pub(crate) fn pair_version_root(s: &CommitteeEpochState) -> Result<Id, String> {
         || s.pair_versions.values().any(|&v| v == 0)
         || s.pairwise_seed_commitments.len() != 78
         || s.pairwise_seed_commitments
+            .values()
+            .any(|x| qtn_zk::poseidon::bytes_to_digest(x).is_err())
+        || s.pairwise_seed_commitments
             .keys()
             .any(|&(a, b)| a == 0 || a >= b || b > 13)
     {
@@ -620,11 +745,76 @@ impl Call {
     ) -> Result<(), String> {
         let e = self.execution().ok_or("missing protocol state")?;
         let c = &e.context;
+        if c.call_id == 0
+            || c.call_id >= VETKD_BASE_SESSION_LIMIT
+            || e.current().is_some() != (e.attempt_deadline != 0)
+            || e.attempt_deadline > c.expires_at_height.min(e.valid_through)
+            || (e.current().is_some() && e.attempt_deadline <= c.enqueued_height)
+        {
+            return Err("invalid pending position".into());
+        }
+        if let Some(s) = &e.signing {
+            let b = &s.batch;
+            let a = &b.attempt;
+            let m = &s.manifest;
+            let (n, threshold) = match c.key_slot {
+                Slot::Root => (16, 11),
+                Slot::Ica => (13, 9),
+                Slot::VetKd => return Err("vetKD cannot contain a signing attempt".into()),
+            };
+            let ordered = |ids: &[u32]| {
+                ids.iter().all(|id| (1..=n).contains(id)) && ids.windows(2).all(|p| p[0] < p[1])
+            };
+            let material = if b.batch_idx == 0 {
+                m.prep_id
+            } else {
+                Id::new(hash("NextMaterial", &(m.prep_id, b.batch_idx, e.previous))?)
+            };
+            let selected = s.lock.is_some() || b.batch_idx != 0;
+            if a.order != *c
+                || a.policy_version != VERSION
+                || a.attempt.checked_add(1) != Some(e.next_attempt)
+                || m.holders.len() < threshold
+                || !ordered(&m.holders)
+                || b.mpc_material_root != material
+                || (selected
+                    && (s.senders.len() != threshold
+                        || s.participants.len() < threshold
+                        || !ordered(&s.senders)
+                        || !ordered(&s.participants)
+                        || s.senders
+                            .iter()
+                            .chain(&s.participants)
+                            .any(|i| !m.holders.contains(i))))
+                || (!selected && (!s.senders.is_empty() || !s.participants.is_empty()))
+                || b.bundle_id != m.bundle_id
+                || !usage.bundle_spent(c, a.exec_epoch, b.bundle_id)
+                || b.slot_indices != batch_slots(c.key_slot.tag_byte(), m.width, b.batch_idx)?
+                || *b.manifest_root
+                    != hash(
+                        "BundleManifest",
+                        &(&c.chain_id, a.exec_epoch, a.roster_root, m),
+                    )?
+                || s.lock.as_ref().is_some_and(|l| {
+                    l.batch != *b
+                        || l.senders != s.senders
+                        || l.participants != s.participants
+                        || !l.headers.keys().eq(l.senders.iter())
+                        || l.previous_result_digest != e.previous
+                })
+            {
+                return Err("invalid signing lock".into());
+            }
+        }
         if let Some(test) = &e.self_test {
             return self.validate_test(chain, usage, e, test);
         }
         if let Some(order) = &e.crl {
             if !usage.signed_genesis
+                || e.valid_through != u64::MAX
+                || self.caller_account() != AccountId::GATEWAY_PROPOSER
+                || e.debited_account != self.caller_account()
+                || *e.fee_digest != [0; 32]
                 || c.version != VERSION
                 || c.chain_id != chain
                 || c.call_id != self.call_id()
@@ -723,26 +913,6 @@ impl Call {
                 {
                     return Err("invalid signing order".into());
                 }
-                if let Some(s) = &e.signing {
-                    if s.batch.attempt.order != *c
-                        || s.batch.attempt.attempt.checked_add(1) != Some(e.next_attempt)
-                        || s.batch.bundle_id > usage.ica_high_water
-                        || s.batch.bundle_id != s.manifest.bundle_id
-                        || s.batch.slot_indices
-                            != batch_slots(
-                                c.key_slot.tag_byte(),
-                                s.manifest.width,
-                                s.batch.batch_idx,
-                            )?
-                        || s.lock.as_ref().is_some_and(|l| {
-                            l.batch != s.batch
-                                || l.senders != s.senders
-                                || l.participants != s.participants
-                        })
-                    {
-                        return Err("invalid signing lock".into());
-                    }
-                }
             }
         }
         Ok(())
@@ -795,13 +965,30 @@ impl Command {
         r: &Roster<'_>,
         usage: &Accounting,
         crl_tbs: Option<&[u8]>,
+        master: &crate::pq_vetkd::PqVetKdMasterPublicKey,
     ) -> Result<(), String> {
         if self.call_id != call.call_id() {
             return Err("wrong order".into());
         }
         let mut pending = call.execution().ok_or("inactive order")?.clone();
-        pending.advance(h, call, r, &mut usage.clone(), &self.action, crl_tbs)?;
+        let mut staged = usage.clone();
+        if pending
+            .advance(h, call, r, &mut staged, &self.action, crl_tbs)?
+            .is_some()
+        {
+            if let Some(t) = &pending.self_test {
+                call.finish_test(t, &mut staged, master, h, &self.action)?;
+            }
+        }
         Ok(())
+    }
+    pub fn pool_key(&self) -> (u64, u8) {
+        match &self.action {
+            Action::AuthorizeCommitteeSelfTest { grant } => {
+                (self.call_id, grant.target.slot.tag_byte())
+            }
+            _ => (self.call_id, 0),
+        }
     }
     pub fn priority(&self) -> u8 {
         match self.action {
@@ -901,7 +1088,7 @@ impl PendingSyscallEntry {
                 if c.key_slot != Slot::VetKd
                     || self.current().is_some()
                     || self.next_attempt >= 5
-                    || h == c.expires_at_height
+                    || h >= c.expires_at_height.min(self.valid_through)
                     || usage.master.retired
                     || usage.master.master_key_id != c.key_id
                     || usage.master.used >= usage.master.limit
@@ -926,7 +1113,8 @@ impl PendingSyscallEntry {
                 let deadline = h
                     .checked_add(ATTEMPT_TTL)
                     .ok_or("attempt deadline overflow")?
-                    .min(c.expires_at_height);
+                    .min(c.expires_at_height)
+                    .min(self.valid_through);
                 self.derivation = Some(VetKdDecision {
                     session_id: c.call_id | ((self.next_attempt as u64) << 56),
                     attempt: a,
@@ -942,7 +1130,7 @@ impl PendingSyscallEntry {
                 if c.key_slot == Slot::VetKd
                     || self.current().is_some()
                     || self.next_attempt >= 12
-                    || h == c.expires_at_height
+                    || h >= c.expires_at_height.min(self.valid_through)
                     || *c.key_id != hash("IssuerKey", &r.state.public_key_bytes)?
                 {
                     return Err("signing authorization refused".into());
@@ -954,17 +1142,9 @@ impl PendingSyscallEntry {
                     *a.authorization_id,
                     votes,
                     Some(&m.holders),
-                    true,
+                    false,
                 )?;
                 let slots = batch_slots(c.key_slot.tag_byte(), m.width, 0)?;
-                let water = if c.key_slot == Slot::Ica {
-                    &mut usage.ica_high_water
-                } else {
-                    &mut usage.root_high_water
-                };
-                if m.bundle_id <= *water || m.bundle_id >= 0xffff_ffff_0000_0001 {
-                    return Err("spent or invalid bundle".into());
-                }
                 let root = ByteArray::new(hash(
                     "BundleManifest",
                     &(&a.order.chain_id, a.exec_epoch, a.roster_root, m),
@@ -972,8 +1152,9 @@ impl PendingSyscallEntry {
                 let deadline = h
                     .checked_add(ATTEMPT_TTL)
                     .ok_or("attempt deadline overflow")?
-                    .min(c.expires_at_height);
-                *water = m.bundle_id;
+                    .min(c.expires_at_height)
+                    .min(self.valid_through);
+                usage.consume_bundle(c, a.exec_epoch, m.bundle_id)?;
                 self.signing = Some(SigningAttempt {
                     batch: BatchContext {
                         attempt: a,
@@ -1054,7 +1235,9 @@ impl PendingSyscallEntry {
                 r.check("BatchRejected", result, votes, Some(&s.participants), true)?;
                 self.previous = ByteArray::new(result);
                 s.lock = None;
-                if s.batch.slot_indices.last() == Some(&17) {
+                if h >= c.expires_at_height.min(self.valid_through)
+                    || s.batch.slot_indices.last() == Some(&17)
+                {
                     self.close()?;
                 } else {
                     // Only a finalized unanimous rejection renews the per-batch
@@ -1521,8 +1704,103 @@ mod tests {
         assert_eq!(e.signing.as_ref().unwrap().batch.slot_indices, vec![2, 3]);
         assert!(e.advance(5, &call, &r, &mut usage, &lock(2), None).is_err());
         e.close().unwrap();
-        assert_eq!(usage.ica_high_water, 7);
+        assert!(usage.bundle_spent(&e.context, state.epoch, 7));
         assert!(e.advance(6, &call, &r, &mut usage, &action, None).is_err());
+    }
+
+    #[test]
+    fn crl_and_self_test_restore_check_the_same_bundle_invariants() {
+        let (state, regs, keys) = members(Slot::Ica);
+        let mut usage = Accounting::genesis([44; 32]);
+        usage.signed_genesis = true;
+        usage.ceremonies.entry(Slot::Ica).or_default().active_epoch = state.epoch;
+        let issuer = crate::pki_chain::QuantumTrustPkiBlockchain::genesis_dns().0;
+        let crl =
+            crate::orders::CrlOrder::prepare(&issuer, [42; 20], 1_750_000_000, 1, &[]).unwrap();
+        let mut call =
+            Call::enqueue_crl("test", 17, 10, Slot::Ica, &state.public_key_bytes, crl).unwrap();
+        let r = Roster {
+            state: &state,
+            registrations: &regs,
+        };
+        let manifest = Manifest {
+            bundle_id: 9,
+            holders: (1..=9).collect(),
+            width: 2,
+            slots_root: Id::new([1; 32]),
+            bind_transcript_root: Id::new([2; 32]),
+            prep_id: Id::new([3; 32]),
+        };
+        let mut e = call.execution().unwrap().clone();
+        let a = e.authorization(&r, &manifest).unwrap();
+        let votes = sign(
+            "BeginSigningAttempt",
+            &a.authorization_id,
+            &manifest.holders,
+            &keys,
+        );
+        let before = usage.clone();
+        e.advance(
+            11,
+            &call,
+            &r,
+            &mut usage,
+            &Action::BeginSigningAttempt { manifest, votes },
+            None,
+        )
+        .unwrap();
+        *call.execution_mut() = Some(e.clone());
+        let pk = state.public_key_bytes.as_slice().try_into().unwrap();
+        call.validate_pending("test", &usage, pk).unwrap();
+        assert!(call.validate_pending("test", &before, pk).is_err());
+        for corruption in 0..4 {
+            let mut bad = e.clone();
+            let s = bad.signing.as_mut().unwrap();
+            match corruption {
+                0 => bad.attempt_deadline = bad.context.expires_at_height + 1,
+                1 => s.batch.slot_indices.swap(0, 1),
+                2 => s.manifest.bundle_id += 1,
+                _ => s.participants = vec![1],
+            }
+            *call.execution_mut() = Some(bad);
+            assert!(call.validate_pending("test", &usage, pk).is_err());
+        }
+    }
+
+    #[test]
+    fn sparse_spending_and_retirement_survive_canonical_cbor() {
+        let mut a = Accounting::genesis([44; 32]);
+        let mut call = base_call();
+        call.enqueue(
+            "test",
+            &a,
+            &[33; PK_BYTES],
+            None,
+            151,
+            (call.caller_account(), Id::new([22; 32])),
+        )
+        .unwrap();
+        let c = &call.execution().unwrap().context;
+        for id in [BUNDLE_END - 1, 3, 1, 2] {
+            a.consume_bundle(c, 1, id).unwrap();
+        }
+        assert!(!a.can_allocate(c, 1, 2));
+        assert!(a.can_allocate(c, 1, 4));
+        assert!(!a.can_allocate(c, 1, BUNDLE_END));
+        a.consume_bundle(c, 2, 2).unwrap();
+        let ranges = &a.spent_bundles[&(c.key_slot.tag_byte(), c.key_id, 1)];
+        assert_eq!(ranges.len(), 2);
+        assert_eq!(ranges[&1], 3);
+        a.rotation_seq.insert(Slot::VetKd, 1);
+        a.master.retired = true;
+        a.replace_retired_master(Id::new([45; 32])).unwrap();
+        a.master.retired = true;
+        assert!(a.replace_retired_master(Id::new([44; 32])).is_err());
+        let bytes = cbor2::to_canonical_vec(&a).unwrap();
+        assert!(!bytes.windows(5).any(|w| w == b"VetKd"));
+        let restored: Accounting = cbor2::from_slice(&bytes).unwrap();
+        assert_eq!(restored, a);
+        restored.validate([45; 32]).unwrap();
     }
 
     #[test]
@@ -1617,56 +1895,95 @@ mod tests {
             prep_id: Id::new([3; 32]),
         };
         let a = e.authorization(&r, &manifest).unwrap();
-        let votes = sign("BeginSigningAttempt", &a.authorization_id, &holders, &keys);
-        e.advance(
-            121,
-            &call,
-            &r,
-            &mut usage,
-            &Action::BeginSigningAttempt { manifest, votes },
-            None,
-        )
-        .unwrap();
-        let headers: Headers = (1..=9).map(|i| (i, Id::new([i as u8; 32]))).collect();
-        let b = &e.signing.as_ref().unwrap().batch;
-        let ready = holders
-            .iter()
-            .map(|&i| {
-                let msg = hash("DeliveryReady", &(b, i, &headers)).unwrap();
-                (
-                    i,
-                    DeliveryReady {
-                        headers: headers.clone(),
-                        signature: sign_threshold_vote(i, "DeliveryReady", &msg, &keys[&i])
-                            .unwrap(),
-                    },
-                )
-            })
-            .collect();
-        let selection = e
-            .signing
-            .as_ref()
-            .unwrap()
-            .selection_digest(&headers, &ready)
+        let votes = sign(
+            "BeginSigningAttempt",
+            &a.authorization_id,
+            &holders[..9],
+            &keys,
+        );
+        let begin = Action::BeginSigningAttempt { manifest, votes };
+        let mut expired = e.clone();
+        expired.valid_through = 121;
+        assert!(expired
+            .advance(121, &call, &r, &mut usage, &begin, None)
+            .is_err());
+        assert!(!usage.bundle_spent(&e.context, state.epoch, 3));
+        e.advance(121, &call, &r, &mut usage, &begin, None).unwrap();
+        if is_test {
+            let mut staged = call.clone();
+            *staged.execution_mut() = Some(e.clone());
+            staged.validate_pending("test", &usage, &pk).unwrap();
+            staged
+                .execution_mut()
+                .as_mut()
+                .unwrap()
+                .signing
+                .as_mut()
+                .unwrap()
+                .batch
+                .slot_indices
+                .clear();
+            assert!(staged.validate_pending("test", &usage, &pk).is_err());
+        }
+        for batch in 0..=u64::from(is_test) {
+            let headers: Headers = (1..=9).map(|i| (i, Id::new([i as u8; 32]))).collect();
+            let b = &e.signing.as_ref().unwrap().batch;
+            let ready = holders
+                .iter()
+                .map(|&i| {
+                    let msg = hash("DeliveryReady", &(b, i, &headers)).unwrap();
+                    (
+                        i,
+                        DeliveryReady {
+                            headers: headers.clone(),
+                            signature: sign_threshold_vote(i, "DeliveryReady", &msg, &keys[&i])
+                                .unwrap(),
+                        },
+                    )
+                })
+                .collect();
+            let selection = e
+                .signing
+                .as_ref()
+                .unwrap()
+                .selection_digest(&headers, &ready)
+                .unwrap();
+            let votes = sign("LockSelection", &selection, &holders, &keys);
+            e.advance(
+                122 + 2 * batch,
+                &call,
+                &r,
+                &mut usage,
+                &Action::LockSigningBatch {
+                    headers,
+                    ready,
+                    votes,
+                },
+                None,
+            )
             .unwrap();
-        let votes = sign("LockSelection", &selection, &holders, &keys);
-        e.advance(
-            122,
-            &call,
-            &r,
-            &mut usage,
-            &Action::LockSigningBatch {
-                headers,
-                ready,
-                votes,
-            },
-            None,
-        )
-        .unwrap();
+            if is_test && batch == 0 {
+                let d = e.signing.as_ref().unwrap().lock.as_ref().unwrap();
+                let checks_root = Id::new([31; 32]);
+                let result = hash("BatchRejected", &(d, checks_root)).unwrap();
+                let votes = sign("BatchRejected", &result, &holders, &keys);
+                let reject = Action::RecordBatchRejection { checks_root, votes };
+                let mut final_slot = e.clone();
+                final_slot.valid_through = 123;
+                final_slot
+                    .advance(123, &call, &r, &mut usage, &reject, None)
+                    .unwrap();
+                assert!(final_slot.signing.is_none());
+                e.advance(123, &call, &r, &mut usage, &reject, None)
+                    .unwrap();
+            }
+        }
+        let winner = e.signing.as_ref().unwrap().batch.slot_indices[0];
+        assert_eq!(winner, if is_test { 2 } else { 0 });
         let d = e.signing.as_ref().unwrap().lock.as_ref().unwrap();
         let decision = Id::new(hash("SigningDecision", d).unwrap());
         let checks_root = Id::new([123; 32]);
-        let open = hash("OpenWinner", &(decision, 0u8, checks_root)).unwrap();
+        let open = hash("OpenWinner", &(decision, winner, checks_root)).unwrap();
         let Call::ThresholdX509Sign { tbs_der, .. } = &call else {
             panic!()
         };
@@ -1675,14 +1992,14 @@ mod tests {
             "ReleaseAck",
             &(
                 decision,
-                0u8,
+                winner,
                 Bytes::new(&Sha256::digest(tbs_der)),
                 Bytes::new(&Sha256::digest(sig)),
             ),
         )
         .unwrap();
         let mut x = SigningReceipt {
-            slot: 0,
+            slot: winner,
             checks_root,
             signature: ByteBuf::from(sig.to_vec()),
             open_winner: sign("OpenWinner", &open, &holders, &keys),
@@ -1945,8 +2262,24 @@ mod tests {
         assert!(FraudEvidence::verify("test", 3, &history, &wire(2, [2; 32])).is_err());
         let verdict = FraudEvidence::verify("test", 3, &history, &wire(2, seed)).unwrap();
         assert_eq!(verdict.culprit, state.members[&2]);
+        let double = |mask| {
+            cbor2::to_canonical_vec(&FraudEvidence::VetKdShareEquivocation {
+                anchor,
+                left: make(2, [7; 32]),
+                right: make(2, mask),
+            })
+            .unwrap()
+        };
+        assert!(FraudEvidence::verify("test", 3, &history, &double([7; 32])).is_err());
+        assert_eq!(
+            FraudEvidence::verify("test", 3, &history, &double([9; 32]))
+                .unwrap()
+                .id,
+            verdict.id
+        );
         history.put(Record::new(3, EvidenceRecord::Slash { event: verdict.id }).unwrap());
         assert!(FraudEvidence::verify("test", 4, &history, &wire(2, seed)).is_err());
+        assert!(FraudEvidence::verify("test", 4, &history, &double([9; 32])).is_err());
     }
     #[test]
     fn master_budget_is_global_and_spent_before_delivery() {
@@ -2072,6 +2405,7 @@ impl RotationConsent {
                     i == 0
                         || i >= j
                         || j > 13
+                        || qtn_zk::poseidon::bytes_to_digest(root).is_err()
                         || state.pairwise_seed_commitments.get(&(i, j)) == Some(root)
                 })
             {

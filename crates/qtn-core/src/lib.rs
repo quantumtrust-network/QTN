@@ -6172,7 +6172,15 @@ mod tests {
             None,
         );
         signers[0].nonce += 1;
-        let b1 = chain.produce_and_finalize_block(proposer, vec![prop_tx]).unwrap();
+        let b1 = chain
+            .produce_and_finalize_block(proposer, vec![prop_tx])
+            .unwrap();
+        let rotation_id = chain.committee_epochs[&ThresholdKeySlot::Ica]
+            .pending_reshare
+            .as_ref()
+            .unwrap()
+            .rotation_id
+            .unwrap();
         verify_finalized_block(&b1, Some(&b_reg), &chain.fast_consensus.pk).unwrap();
         phase12_blocks.push(b1.clone());
 
@@ -6219,6 +6227,7 @@ mod tests {
                 )
                 .unwrap();
                 let (_, ct_dig) = encrypt_subshare_deterministic(
+                    &rotation_id,
                     ThresholdKeySlot::Ica.tag_byte(),
                     ShareProfile::MlDsa65,
                     2,
@@ -6237,6 +6246,7 @@ mod tests {
                 ct_digests.insert(recv_id, ByteArray::new(ct_dig));
             }
             let forged_stmt = ReshareDealStatement {
+                rotation_id: *rotation_id,
                 key_slot_tag: ThresholdKeySlot::Ica.tag_byte(),
                 profile: ShareProfile::MlDsa65,
                 old_epoch: 1,
@@ -6261,6 +6271,7 @@ mod tests {
                 &signers[0].cid,
                 signers[0].nonce,
                 SystemPrimitivePayload::SubmitReshareDealing {
+                    rotation_id,
                     key_slot: ThresholdKeySlot::Ica,
                     target_epoch: 2,
                     dealer_id: 1,
@@ -6307,6 +6318,7 @@ mod tests {
                 .unwrap();
                 let m_seed = [(dealer_id as u8) * 32 + (recv_id as u8); 32];
                 let (ct, ct_dig) = encrypt_subshare_deterministic(
+                    &rotation_id,
                     ThresholdKeySlot::Ica.tag_byte(),
                     ShareProfile::MlDsa65,
                     2,
@@ -6327,6 +6339,7 @@ mod tests {
             }
 
             let deal_stmt = ReshareDealStatement {
+                rotation_id: *rotation_id,
                 key_slot_tag: ThresholdKeySlot::Ica.tag_byte(),
                 profile: ShareProfile::MlDsa65,
                 old_epoch: 1,
@@ -6348,6 +6361,7 @@ mod tests {
                 &s.cid,
                 s.nonce,
                 SystemPrimitivePayload::SubmitReshareDealing {
+                    rotation_id,
                     key_slot: ThresholdKeySlot::Ica,
                     target_epoch: 2,
                     dealer_id,
@@ -6380,6 +6394,7 @@ mod tests {
             &signers[0].cid,
             signers[0].nonce,
             SystemPrimitivePayload::AdvanceResharePhase {
+                rotation_id,
                 key_slot: ThresholdKeySlot::Ica,
             },
             Some(&signers[0].passkey_sk),
@@ -6414,6 +6429,7 @@ mod tests {
             &signers[0].cid,
             signers[0].nonce,
             SystemPrimitivePayload::AdvanceResharePhase {
+                rotation_id,
                 key_slot: ThresholdKeySlot::Ica,
             },
             Some(&signers[0].passkey_sk),
@@ -6460,6 +6476,7 @@ mod tests {
                 let d_comm = *d_rec.subshare_commitments[&recv_id];
                 let ct_dig = *d_rec.ciphertext_digests[&recv_id];
                 let (dec_u, dec_salt) = decrypt_and_verify_subshare(
+                    &rotation_id,
                     ThresholdKeySlot::Ica.tag_byte(),
                     ShareProfile::MlDsa65,
                     2,
@@ -6493,6 +6510,7 @@ mod tests {
             new_s1_shares.insert(recv_id, new_s1);
 
             let acc_stmt = ReshareAccStatement {
+                rotation_id: *rotation_id,
                 key_slot_tag: ThresholdKeySlot::Ica.tag_byte(),
                 profile: ShareProfile::MlDsa65,
                 target_epoch: 2,
@@ -6516,6 +6534,7 @@ mod tests {
                     &signers[signer_idx].cid,
                     signers[signer_idx].nonce,
                     SystemPrimitivePayload::CommitResharedEpoch {
+                        rotation_id,
                         key_slot: ThresholdKeySlot::Ica,
                         target_epoch: 2,
                         receiver_id: recv_id,
@@ -6537,6 +6556,7 @@ mod tests {
                 &s.cid,
                 s.nonce,
                 SystemPrimitivePayload::CommitResharedEpoch {
+                    rotation_id,
                     key_slot: ThresholdKeySlot::Ica,
                     target_epoch: 2,
                     receiver_id: recv_id,
@@ -6649,6 +6669,7 @@ mod tests {
             &signers[0].cid,
             signers[0].nonce,
             SystemPrimitivePayload::ActivateResharedEpoch {
+                rotation_id,
                 key_slot: ThresholdKeySlot::Ica,
                 target_epoch: 2,
                 test_msg_sig: ByteBuf::from(bad_sig.to_vec()),
@@ -6666,6 +6687,7 @@ mod tests {
             &signers[0].cid,
             signers[0].nonce,
             SystemPrimitivePayload::ActivateResharedEpoch {
+                rotation_id,
                 key_slot: ThresholdKeySlot::Ica,
                 target_epoch: 2,
                 test_msg_sig: ByteBuf::from(valid_sig.to_vec()),
@@ -6884,7 +6906,8 @@ mod tests {
 
         // Helper building a real Plonky3 dealing + FIPS 203 ML-KEM-768 ciphertexts for one dealer.
         #[allow(clippy::too_many_arguments)]
-        let build_real_dealing = |slot: ThresholdKeySlot,
+        let build_real_dealing = |rotation_id: ByteArray<32>,
+                                  slot: ThresholdKeySlot,
                                   dealer_id: NodeId,
                                   old_sh: &[Poly; L],
                                   old_salt: &[u8; 32],
@@ -6927,6 +6950,7 @@ mod tests {
                     enc_u[0] = (enc_u[0] + 1) % (Q as u64);
                 }
                 let (ct, dig) = encrypt_subshare_deterministic(
+                    &rotation_id,
                     slot.tag_byte(),
                     ShareProfile::MlDsa65,
                     2,
@@ -6946,6 +6970,7 @@ mod tests {
                 ct_data.insert(*recv_id, (m, ct));
             }
             let stmt = ReshareDealStatement {
+                rotation_id: *rotation_id,
                 key_slot_tag: slot.tag_byte(),
                 profile: ShareProfile::MlDsa65,
                 old_epoch: 1,
@@ -6981,7 +7006,11 @@ mod tests {
             (3, signers[3].acct),
         ]
         .into();
+        let rotation_id = chain.committee_epochs[&ThresholdKeySlot::Root]
+            .simulation_rotation_id(&chain.chain_id, 1, &t_a, 2)
+            .unwrap();
         let (d1_sub, d1_dig, d1_proof, d1_cts) = build_real_dealing(
+            rotation_id,
             ThresholdKeySlot::Root,
             1,
             &reps_root[&1].s1_share,
@@ -6994,6 +7023,7 @@ mod tests {
             &mut rng,
         );
         let (d2_sub, d2_dig, d2_proof, _) = build_real_dealing(
+            rotation_id,
             ThresholdKeySlot::Root,
             2,
             &reps_root[&2].s1_share,
@@ -7029,6 +7059,7 @@ mod tests {
                 &s.cid,
                 s.nonce,
                 SystemPrimitivePayload::SubmitReshareDealing {
+                    rotation_id,
                     key_slot: ThresholdKeySlot::Root,
                     target_epoch: 2,
                     dealer_id: d_id,
@@ -7046,6 +7077,7 @@ mod tests {
             &signers[3].cid,
             signers[3].nonce,
             SystemPrimitivePayload::FileReshareComplaint {
+                rotation_id,
                 key_slot: ThresholdKeySlot::Root,
                 target_epoch: 2,
                 dealer_id: 1,
@@ -7061,6 +7093,7 @@ mod tests {
             &signers[0].cid,
             signers[0].nonce,
             SystemPrimitivePayload::RespondReshareComplaint {
+                rotation_id,
                 key_slot: ThresholdKeySlot::Root,
                 target_epoch: 2,
                 receiver_id: 3,
@@ -7074,29 +7107,19 @@ mod tests {
         let ba = chain.produce_and_finalize_block(proposer, txs_a).unwrap();
         verify_finalized_block(&ba, None, &chain.fast_consensus.pk).unwrap();
         blocks.push(ba.clone());
-        assert_eq!(chain.accounts[&signers[3].acct].locked_bond_uqtn, 150 * MICRO_QTN);
-        assert!(!chain.l2_signers[&signers[3].acct].active);
-        assert!(chain.accounts[&signers[3].acct].is_l2_signer, "28d cooldown stays locked");
-        assert!(chain.committee_epochs[&ThresholdKeySlot::Root].pending_reshare.is_none());
-        assert_supply_conserved(&chain);
-
-        // Slashed signer cannot self-reactivate via RegisterL2Signer.
-        let rej_tx = sign_passkey_tx(
-            signers[3].acct,
-            &signers[3].cid,
-            signers[3].nonce,
-            SystemPrimitivePayload::RegisterL2Signer {
-                auth_pk: ByteArray::new(signers[3].auth_pk),
-                kem_ek: ByteBuf::from(signers[3].kem_ek.clone()),
-                endpoint_hint: "10.1.0.4:9200".into(),
-            },
-            Some(&signers[3].passkey_sk),
-            None,
+        assert_eq!(
+            chain.accounts[&signers[3].acct].locked_bond_uqtn,
+            200 * MICRO_QTN
         );
-        assert!(chain
-            .produce_and_finalize_block(proposer, vec![rej_tx])
-            .unwrap_err()
-            .contains("L2_SIGNER_JAILED_AFTER_SLASH"));
+        assert!(chain.l2_signers[&signers[3].acct].active);
+        assert!(
+            chain.accounts[&signers[3].acct].is_l2_signer,
+            "28d cooldown stays locked"
+        );
+        assert!(chain.committee_epochs[&ThresholdKeySlot::Root]
+            .pending_reshare
+            .is_none());
+        assert_supply_conserved(&chain);
 
         // B. Bad ciphertext dealer fraud: dealer 2 proves valid ReshareDealAir, but encrypts a
         //    corrupted sub-share to receiver 3 (s5)! Receiver decrypts & fails commitment check,
@@ -7113,7 +7136,11 @@ mod tests {
             (3, signers[4].acct),
         ]
         .into();
+        let rotation_id = chain.committee_epochs[&ThresholdKeySlot::Root]
+            .simulation_rotation_id(&chain.chain_id, 2, &t_b, 2)
+            .unwrap();
         let (b_d1_sub, b_d1_dig, b_d1_proof, _) = build_real_dealing(
+            rotation_id,
             ThresholdKeySlot::Root,
             1,
             &reps_root[&1].s1_share,
@@ -7126,6 +7153,7 @@ mod tests {
             &mut rng,
         );
         let (b_d2_sub, b_d2_dig, b_d2_proof, b_d2_cts) = build_real_dealing(
+            rotation_id,
             ThresholdKeySlot::Root,
             2,
             &reps_root[&2].s1_share,
@@ -7139,6 +7167,7 @@ mod tests {
         );
         // Verify receiver 3 genuinely detects the corruption upon ML-KEM-768 decryption.
         assert!(decrypt_and_verify_subshare(
+            &rotation_id,
             ThresholdKeySlot::Root.tag_byte(),
             ShareProfile::MlDsa65,
             2,
@@ -7176,6 +7205,7 @@ mod tests {
                 &s.cid,
                 s.nonce,
                 SystemPrimitivePayload::SubmitReshareDealing {
+                    rotation_id,
                     key_slot: ThresholdKeySlot::Root,
                     target_epoch: 2,
                     dealer_id: d_id,
@@ -7193,6 +7223,7 @@ mod tests {
             &signers[4].cid,
             signers[4].nonce,
             SystemPrimitivePayload::FileReshareComplaint {
+                rotation_id,
                 key_slot: ThresholdKeySlot::Root,
                 target_epoch: 2,
                 dealer_id: 2,
@@ -7208,6 +7239,7 @@ mod tests {
             &signers[1].cid,
             signers[1].nonce,
             SystemPrimitivePayload::RespondReshareComplaint {
+                rotation_id,
                 key_slot: ThresholdKeySlot::Root,
                 target_epoch: 2,
                 receiver_id: 3,
@@ -7226,6 +7258,24 @@ mod tests {
             150 * MICRO_QTN
         );
         assert!(!chain.l2_signers[&signers[1].acct].active);
+        // Slashed signer cannot self-reactivate via RegisterL2Signer.
+        let rej_tx = sign_passkey_tx(
+            signers[1].acct,
+            &signers[1].cid,
+            signers[1].nonce,
+            SystemPrimitivePayload::RegisterL2Signer {
+                auth_pk: ByteArray::new(signers[1].auth_pk),
+                kem_ek: ByteBuf::from(signers[1].kem_ek.clone()),
+                endpoint_hint: "10.1.0.4:9200".into(),
+            },
+            Some(&signers[1].passkey_sk),
+            None,
+        );
+        assert!(chain
+            .produce_and_finalize_block(proposer, vec![rej_tx])
+            .unwrap_err()
+            .contains("L2_SIGNER_JAILED_AFTER_SLASH"));
+
         assert_supply_conserved(&chain);
 
         // B2. Multi-round convergence (<= f + 1 rounds): with malicious s4 and s2 ejected, honest
@@ -7240,6 +7290,9 @@ mod tests {
             .iter()
             .map(|&(id, si)| (id, signers[si].kem_ek.clone()))
             .collect();
+        let rotation_id = chain.committee_epochs[&ThresholdKeySlot::Root]
+            .simulation_rotation_id(&chain.chain_id, 3, &conv_target_members, 2)
+            .unwrap();
         let mut conv_blinds: BTreeMap<NodeId, BTreeMap<NodeId, [Poly; K]>> = BTreeMap::new();
         let mut conv_cts: BTreeMap<(NodeId, NodeId), Vec<u8>> = BTreeMap::new();
         let mut txs_conv1 = vec![sign_passkey_tx(
@@ -7262,6 +7315,7 @@ mod tests {
                 share_poly_vec(&reps_root[&d_id].s1_blind, 2, 3, &mut rng),
             );
             let (sub, dig, prf, cts) = build_real_dealing(
+                rotation_id,
                 ThresholdKeySlot::Root,
                 d_id,
                 &reps_root[&d_id].s1_share,
@@ -7282,6 +7336,7 @@ mod tests {
                 &s.cid,
                 s.nonce,
                 SystemPrimitivePayload::SubmitReshareDealing {
+                    rotation_id,
                     key_slot: ThresholdKeySlot::Root,
                     target_epoch: 2,
                     dealer_id: d_id,
@@ -7415,6 +7470,7 @@ mod tests {
             &signers[4].cid,
             signers[4].nonce,
             SystemPrimitivePayload::AdvanceResharePhase {
+                rotation_id,
                 key_slot: ThresholdKeySlot::Root,
             },
             Some(&signers[4].passkey_sk),
@@ -7446,6 +7502,7 @@ mod tests {
                 let d_com = *conv_dealings[&did].subshare_commitments[&rid];
                 let ct_dig = *conv_dealings[&did].ciphertext_digests[&rid];
                 let (u, slt) = decrypt_and_verify_subshare(
+                    &rotation_id,
                     ThresholdKeySlot::Root.tag_byte(),
                     ShareProfile::MlDsa65,
                     2,
@@ -7477,6 +7534,7 @@ mod tests {
             conv_new_s1.insert(rid, s1_poly);
             let acc_prf = prove_reshare_accumulate(
                 &ReshareAccStatement {
+                    rotation_id: *rotation_id,
                     key_slot_tag: ThresholdKeySlot::Root.tag_byte(),
                     profile: ShareProfile::MlDsa65,
                     target_epoch: 2,
@@ -7497,6 +7555,7 @@ mod tests {
                 &s.cid,
                 s.nonce,
                 SystemPrimitivePayload::CommitResharedEpoch {
+                    rotation_id,
                     key_slot: ThresholdKeySlot::Root,
                     target_epoch: 2,
                     receiver_id: rid,
@@ -7589,6 +7648,7 @@ mod tests {
             &signers[4].cid,
             signers[4].nonce,
             SystemPrimitivePayload::ActivateResharedEpoch {
+                rotation_id,
                 key_slot: ThresholdKeySlot::Root,
                 target_epoch: 2,
                 test_msg_sig: ByteBuf::from(root_sig.unwrap().to_vec()),
@@ -7614,7 +7674,11 @@ mod tests {
             (3, signers[5].acct),
         ]
         .into();
+        let rotation_id = chain.committee_epochs[&ThresholdKeySlot::Ica]
+            .simulation_rotation_id(&chain.chain_id, 1, &t_d, 2)
+            .unwrap();
         let (d_s2_sub, d_s2_dig, d_s2_prf, _) = build_real_dealing(
+            rotation_id,
             ThresholdKeySlot::Ica,
             2,
             &reps_ica[&2].s1_share,
@@ -7627,6 +7691,7 @@ mod tests {
             &mut rng,
         );
         let (d_s3_sub, d_s3_dig, d_s3_prf, _) = build_real_dealing(
+            rotation_id,
             ThresholdKeySlot::Ica,
             3,
             &reps_ica[&3].s1_share,
@@ -7662,6 +7727,7 @@ mod tests {
                 &s.cid,
                 s.nonce,
                 SystemPrimitivePayload::SubmitReshareDealing {
+                    rotation_id,
                     key_slot: ThresholdKeySlot::Ica,
                     target_epoch: 2,
                     dealer_id: d_id,
@@ -7679,6 +7745,7 @@ mod tests {
             &signers[4].cid,
             signers[4].nonce,
             SystemPrimitivePayload::FileReshareComplaint {
+                rotation_id,
                 key_slot: ThresholdKeySlot::Ica,
                 target_epoch: 2,
                 dealer_id: 2,
@@ -7712,6 +7779,7 @@ mod tests {
             &signers[4].cid,
             signers[4].nonce,
             SystemPrimitivePayload::AdvanceResharePhase {
+                rotation_id,
                 key_slot: ThresholdKeySlot::Ica,
             },
             Some(&signers[4].passkey_sk),
@@ -7875,7 +7943,15 @@ mod tests {
             None,
         );
         signers[0].7 += 1;
-        let _ = chain.produce_and_finalize_block(proposer, vec![prop]).unwrap();
+        let _ = chain
+            .produce_and_finalize_block(proposer, vec![prop])
+            .unwrap();
+        let rotation_id = chain.committee_epochs[&ThresholdKeySlot::VetKd]
+            .pending_reshare
+            .as_ref()
+            .unwrap()
+            .rotation_id
+            .unwrap();
 
         // Dealers 1 & 3 deal fresh degree-2 polynomials over Q_C, prove VetKdLinearAir, and encrypt
         // 34.4 KB sub-shares via FIPS 203 ML-KEM-768.
@@ -7916,6 +7992,7 @@ mod tests {
                 .unwrap();
                 let m = [(did as u8) * 29 + rid as u8; 32];
                 let (ct, dig) = encrypt_subshare_deterministic(
+                    &rotation_id,
                     ThresholdKeySlot::VetKd.tag_byte(),
                     ShareProfile::VetKd,
                     2,
@@ -7936,6 +8013,7 @@ mod tests {
             }
             let prf = prove_reshare_deal(
                 &ReshareDealStatement {
+                    rotation_id: *rotation_id,
                     key_slot_tag: ThresholdKeySlot::VetKd.tag_byte(),
                     profile: ShareProfile::VetKd,
                     old_epoch: 1,
@@ -7958,6 +8036,7 @@ mod tests {
                 &s.1,
                 s.7,
                 SystemPrimitivePayload::SubmitReshareDealing {
+                    rotation_id,
                     key_slot: ThresholdKeySlot::VetKd,
                     target_epoch: 2,
                     dealer_id: did,
@@ -7989,6 +8068,7 @@ mod tests {
             &signers[0].1,
             signers[0].7,
             SystemPrimitivePayload::AdvanceResharePhase {
+                rotation_id,
                 key_slot: ThresholdKeySlot::VetKd,
             },
             Some(&signers[0].2),
@@ -8027,6 +8107,7 @@ mod tests {
                 let d_com = *d_snap[&did].subshare_commitments[&rid];
                 let ct_dig = *d_snap[&did].ciphertext_digests[&rid];
                 let (u, slt) = decrypt_and_verify_subshare(
+                    &rotation_id,
                     ThresholdKeySlot::VetKd.tag_byte(),
                     ShareProfile::VetKd,
                     2,
@@ -8060,6 +8141,7 @@ mod tests {
             );
             let acc_prf = prove_reshare_accumulate(
                 &ReshareAccStatement {
+                    rotation_id: *rotation_id,
                     key_slot_tag: ThresholdKeySlot::VetKd.tag_byte(),
                     profile: ShareProfile::VetKd,
                     target_epoch: 2,
@@ -8080,6 +8162,7 @@ mod tests {
                 &s.1,
                 s.7,
                 SystemPrimitivePayload::CommitResharedEpoch {
+                    rotation_id,
                     key_slot: ThresholdKeySlot::VetKd,
                     target_epoch: 2,
                     receiver_id: rid,
@@ -8140,6 +8223,7 @@ mod tests {
             &signers[0].1,
             signers[0].7,
             SystemPrimitivePayload::ActivateResharedEpoch {
+                rotation_id,
                 key_slot: ThresholdKeySlot::VetKd,
                 target_epoch: 2,
                 test_msg_sig: ByteBuf::from(short_att),
@@ -8165,6 +8249,7 @@ mod tests {
             &signers[0].1,
             signers[0].7,
             SystemPrimitivePayload::ActivateResharedEpoch {
+                rotation_id,
                 key_slot: ThresholdKeySlot::VetKd,
                 target_epoch: 2,
                 test_msg_sig: ByteBuf::from(ok_att),

@@ -1956,6 +1956,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
         &self,
         slot: ThresholdKeySlot,
         id: u64,
+        history: Option<[u8; 32]>,
     ) -> Result<(u64, BTreeMap<[u8; 32], QtnVerifiableStateProof>), String> {
         let anchor = self.commit_anchor.as_ref().ok_or("missing proof anchor")?;
         let state = self
@@ -1973,6 +1974,24 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
         for a in accounts {
             keys.push(signer_state_key(&a));
             keys.push(acct_state_key(&a));
+        }
+        if let Some(record) = history {
+            use qtn_core::{state_delta::history_state_key, threshold_history::EvidenceRecord};
+            let k = history_state_key(&record);
+            let raw = self.get_raw_state(&k).await?.ok_or("unknown batch")?;
+            let DecodedStateEntry::ThresholdHistory(r) = decode_state_db_entry(&k, &raw)? else {
+                return Err("not history".into());
+            };
+            let EvidenceRecord::Batch {
+                signing, roster, ..
+            } = r.body
+            else {
+                return Err("not a batch".into());
+            };
+            if id != 0 || signing.batch.attempt.order.key_slot != slot {
+                return Err("wrong historical slot".into());
+            }
+            keys.extend([k, history_state_key(&roster)]);
         }
         if id != 0 {
             let key = qtn_core::state_delta::syscall_state_key(id);

@@ -90,11 +90,21 @@ fn bytes(t: &impl serde::Serialize) -> Vec<u8> {
 fn key() -> Key {
     Key::from_seed_bytes(os_seeded_rng().random())
 }
+#[path = "threshold_workers/ica.rs"]
+mod ica;
+
 fn fixture(
     dir: &Path,
     validators: &[Key],
     pass: &[String],
-) -> (PublicGenesis, TestGrant, Key, AccountId) {
+    signing: bool,
+) -> (
+    PublicGenesis,
+    TestGrant,
+    Key,
+    AccountId,
+    Option<ica::Fixture>,
+) {
     let mut rng = os_seeded_rng();
     let template = QtnGenesisTemplate::deterministic(
         CHAIN,
@@ -121,7 +131,12 @@ fn fixture(
     chain.threshold_accounting.signed_genesis = true;
     let mut transcripts = BTreeMap::new();
     let mut identities = BTreeMap::new();
+    let issuance = signing.then(|| ica::install(dir, pass, &mut chain, &mut identities));
     for slot in [Slot::Root, Slot::Ica, Slot::VetKd] {
+        if signing && slot == Slot::Ica {
+            transcripts.insert(slot, issuance.as_ref().unwrap().transcript);
+            continue;
+        }
         let n = if slot == Slot::Root { 16 } else { 13 };
         let mut members = BTreeMap::new();
         let mut shares = BTreeMap::new();
@@ -179,13 +194,16 @@ fn fixture(
                         )),
                     );
                 }
-                let pwd = Zeroizing::new(pass[i as usize - 1].as_bytes().to_vec());
-                let cfg = cw::Config::default().with_storage_directory(dir.join(format!("s{i}")));
-                cw::Runner::new(cfg).start(|c| async move {
-                    IsolatedSignerVault::create(c.child("vault"), "qtn-signer", data, &pwd)
-                        .await
-                        .unwrap();
-                });
+                if !signing {
+                    let pwd = Zeroizing::new(pass[i as usize - 1].as_bytes().to_vec());
+                    let cfg =
+                        cw::Config::default().with_storage_directory(dir.join(format!("s{i}")));
+                    cw::Runner::new(cfg).start(|c| async move {
+                        IsolatedSignerVault::create(c.child("vault"), "qtn-signer", data, &pwd)
+                            .await
+                            .unwrap();
+                    });
+                }
             } else {
                 shares.insert(i, Id::new(rng.random()));
             }
@@ -216,18 +234,20 @@ fn fixture(
     let target = TestTarget::next(
         CHAIN,
         &chain.threshold_accounting,
-        &chain.committee_epochs[&Slot::VetKd],
+        &chain.committee_epochs[&if signing { Slot::Ica } else { Slot::VetKd }],
         &chain.l2_signers,
         1,
     )
     .unwrap();
-    let ct = pq_vetkd_encrypt(
-        &master,
-        SELF_TEST_SCOPE,
-        &target.identity(),
-        target.challenge.as_slice(),
-        &mut rng,
-    );
+    let ct = (!signing).then(|| {
+        pq_vetkd_encrypt(
+            &master,
+            SELF_TEST_SCOPE,
+            &target.identity(),
+            target.challenge.as_slice(),
+            &mut rng,
+        )
+    });
     chain.pending_system_ops.clear();
     chain.last_block_timestamp_ms = qtn_core::clock::unix_now_ms();
     let mut g = PublicGenesis {
@@ -264,16 +284,22 @@ fn fixture(
         g,
         TestGrant {
             target,
-            ciphertext: Some(ct),
+            ciphertext: ct,
             votes: Votes::new(),
         },
         wallet,
         caller,
+        issuance,
     )
 }
 fn worker(dir: &Path, pins: &str, i: usize, pwd: &str) -> ChildProcess {
+    let mut command = Process::new(env!("CARGO_BIN_EXE_qtn-signer"));
+    let peers = dir.join("peers.cbor");
+    if peers.is_file() {
+        command.arg("--mpc-peers").arg(peers);
+    }
     ChildProcess(
-        Process::new(env!("CARGO_BIN_EXE_qtn-signer"))
+        command
             .args(["--worker", "--dev", "--chain-id", CHAIN, "--genesis"])
             .arg(dir.join("genesis"))
             .arg("--vault-dir")
@@ -373,6 +399,16 @@ fn current(addr: &str, id: u64) -> Option<DecodedStateEntry> {
 #[test]
 #[ignore = "dedicated host only: launches four validators and thirteen holders"]
 fn signed_genesis_self_test_then_real_derivation_and_restart() {
+    exercise(false);
+}
+
+#[test]
+#[ignore = "dedicated host only: two complete MPC inventories and nine simultaneous share provers"]
+fn two_batch_ica_workers_reject_then_release() {
+    exercise(true);
+}
+
+fn exercise(signing: bool) {
     let mut rng = os_seeded_rng();
     let temp = Directory(std::env::temp_dir().join(format!("qtn-v21-{}", rng.random::<u128>())));
     let dir = &temp.0;
@@ -383,7 +419,7 @@ fn signed_genesis_self_test_then_real_derivation_and_restart() {
             .map(|_| hex::encode(rng.random::<[u8; 32]>()))
             .collect::<Vec<_>>(),
     );
-    let (genesis, mut grant, wallet, caller) = fixture(dir, &validators, &pass);
+    let (genesis, mut grant, wallet, caller, issuance) = fixture(dir, &validators, &pass, signing);
     std::fs::write(dir.join("genesis"), bytes(&genesis)).unwrap();
     let sockets: Vec<_> = (0..8)
         .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
@@ -436,6 +472,7 @@ fn signed_genesis_self_test_then_real_derivation_and_restart() {
     }
     let mut workers: Vec<_> = pass
         .iter()
+        .take(if signing { 9 } else { 13 })
         .enumerate()
         .map(|(i, p)| worker(dir, &pins, i + 1, p))
         .collect();
@@ -451,6 +488,74 @@ fn signed_genesis_self_test_then_real_derivation_and_restart() {
             })
             .then_some(())
     });
+    if let Some(issuance) = issuance {
+        return ica::exercise(issuance, &mut workers, rpc, grant);
+    }
+    // The private pipe must reject cross-slot signing operations before
+    // touching a signing inventory, including in a signed-genesis network.
+    use qtn_core::{signing_batch::DirectedCiphertext, threshold::Manifest};
+    use qtn_node::worker_rpc::{DeliveryInput, SigningStep};
+    let id = Id::new([5; 32]);
+    let manifest = Manifest {
+        bundle_id: 1,
+        holders: (1..=13).collect(),
+        width: 2,
+        slots_root: id,
+        bind_transcript_root: id,
+        prep_id: id,
+    };
+    let input = || DeliveryInput {
+        leaves: vec![],
+        paths: vec![],
+        revocations: vec![],
+    };
+    let w = &mut workers[0];
+    assert!(matches!(
+        request(w, &Job::ReconcileRotation),
+        Reply::Status { .. }
+    ));
+    assert!(matches!(
+        request(
+            w,
+            &Job::Prepare {
+                manifest: manifest.clone(),
+                batch: 0,
+                participants: (1..=9).collect()
+            }
+        ),
+        Reply::Refused { .. }
+    ));
+    for step in [
+        SigningStep::Allocate { manifest },
+        SigningStep::Send { input: input() },
+        SigningStep::Receive {
+            input: input(),
+            messages: vec![],
+        },
+        SigningStep::ApproveLock {
+            headers: BTreeMap::new(),
+            ready: BTreeMap::new(),
+        },
+        SigningStep::Evaluate,
+        SigningStep::Release {
+            votes: Votes::new(),
+        },
+        SigningStep::Close,
+        SigningStep::Answer {
+            header: id,
+            delivery: DirectedCiphertext {
+                receiver: 1,
+                ciphertext: vec![1].into(),
+                path: vec![],
+            },
+            complaint: vec![1].into(),
+        },
+    ] {
+        assert!(
+            matches!(request(w,&Job::Signing{call_id:1,decision:id,evidence:vec![],step}),
+            Reply::Refused{reason} if reason=="not a signing holder")
+        );
+    }
     let master = &genesis.anchor.vetkd_mpk;
     let sk = ml_dsa_65::PrivateKey::try_from_bytes(*wallet.raw_sk_bytes()).unwrap();
     let sign = |n, t| sign_passkey_tx_for_chain(CHAIN, caller, "holder", n, t, Some(&sk), None);
@@ -521,6 +626,23 @@ fn signed_genesis_self_test_then_real_derivation_and_restart() {
                 })
                 .then_some(())
         });
+        // An unfinalized proposal is replaceable if a replica goes offline.
+        let mut abandoned = participants.clone();
+        abandoned[8] = 10;
+        assert!(matches!(
+            request(
+                &mut workers[0],
+                &Job::ApproveDerivation {
+                    call_id,
+                    signers: abandoned,
+                }
+            ),
+            Reply::Vote { .. }
+        ));
+        assert!(matches!(
+            request(&mut workers[0], &Job::Sweep),
+            Reply::Status { .. }
+        ));
         let permits = votes(
             &mut workers[..9],
             &Job::ApproveDerivation {

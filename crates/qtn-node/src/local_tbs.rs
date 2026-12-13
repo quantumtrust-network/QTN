@@ -17,7 +17,7 @@
 //!    [`qtn_core::x509::build_tbs_certificate_der`] and rejects any mismatch if a gateway supplied
 //!    conflicting TBS bytes.
 
-use crate::consensus_node::{verify_finalized_simplex_entry, FinalizedSimplexEntry};
+use crate::consensus_node::{verify_finalized_ancestry, FinalizedSimplexEntry, QtnSimplexBlock};
 use crate::mldsa_scheme::MlDsa65SimplexScheme;
 use qtn_core::{
     account_id::AccountId,
@@ -220,7 +220,28 @@ pub fn verify_and_reconstruct_leaf_tbs(
     authorized: Option<crate::authorization::VerifiedOrder>,
     gateway_claimed_tbs: Option<&[u8]>,
 ) -> Result<(Vec<u8>, [u8; 16]), String> {
-    if !verify_finalized_simplex_entry(l1_verifier, finalized_entry) {
+    verify_and_reconstruct_leaf_with_ancestry(
+        l1_verifier,
+        finalized_entry,
+        &[],
+        dacme_attestor_pks,
+        order,
+        authorized,
+        gateway_claimed_tbs,
+    )
+}
+
+/// A certified descendant may finalize an earlier issuance block.
+pub fn verify_and_reconstruct_leaf_with_ancestry(
+    l1_verifier: &MlDsa65SimplexScheme,
+    finalized_entry: &FinalizedSimplexEntry,
+    suffix: &[QtnSimplexBlock],
+    dacme_attestor_pks: &BTreeMap<u32, [u8; PK_BYTES]>,
+    order: &LocalIssuanceOrder,
+    authorized: Option<crate::authorization::VerifiedOrder>,
+    gateway_claimed_tbs: Option<&[u8]>,
+) -> Result<(Vec<u8>, [u8; 16]), String> {
+    if suffix.len() > 32 || !verify_finalized_ancestry(l1_verifier, finalized_entry, suffix) {
         return Err("NO_BLIND_SIGN: invalid L1 Simplex ML-DSA-65 finality certificate".into());
     }
     validate_leaf_policy(
@@ -479,10 +500,10 @@ mod tests {
         );
         let mut substituted = entry.clone();
         substituted.ledger_block.block_entropy[0] ^= 1;
-        assert!(!verify_finalized_simplex_entry(&verifier, &substituted));
+        assert!(!verify_finalized_ancestry(&verifier, &substituted, &[]));
         let mut wrong_root = entry.clone();
         wrong_root.ledger_block.state_root[0] ^= 1;
-        assert!(!verify_finalized_simplex_entry(&verifier, &wrong_root));
+        assert!(!verify_finalized_ancestry(&verifier, &wrong_root, &[]));
 
         // 3. Stale CAA (> 8 h) -> blocked!
         let mut stale_caa = order.clone();

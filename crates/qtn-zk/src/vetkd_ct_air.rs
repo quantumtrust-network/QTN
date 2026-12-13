@@ -12,8 +12,8 @@
 //!    (`|e_1|, |r| >> 2^{20}`) are completely impossible.
 //! 2. **Exact negacyclic MLWE equation**: Proves `A^T r + e_1 - u = (X^{256} + 1) * Q` in
 //!    `Z_{Q_C}[X]^{10}` using 3 post-commitment bivariate `(alpha, gamma)` Schwartz-Zippel
-//!    challenges over `Z_{Q_C}` (`(520 / Q_C)^3 < 2^{-128.9}` soundness) + `128`-bit FRI
-//!    conjectured post-quantum soundness and full zero-knowledge `HidingFriPcs`.
+//!    challenges over `Z_{Q_C}` (`(520 / Q_C)^3 < 2^{-128.9}` algebraic error). The hiding PCS
+//!    has additional error terms estimated in scripts/verify_lattice_security.py.
 //! 3. **Full context binding**: Domain-binds `(rho_ibe, enforced_scope, enforced_identity, u_vec,
 //!    v_poly, encrypted_payload)` inside both the Poseidon2 witness headers and the Fiat-Shamir
 //!    challenge derivation.
@@ -31,11 +31,9 @@ use crate::stark_config::{prover_stark_config, verifier_stark_config, QtnStarkPr
 use crate::vetkd_air::qc_triple_to_limbs;
 use p3_air::{Air, AirBuilder, BaseAir, WindowAccess};
 use p3_field::{Field, PrimeCharacteristicRing};
-use p3_goldilocks::{
-    default_goldilocks_poseidon2_8, GenericPoseidon2LinearLayersGoldilocks, Goldilocks,
-};
+use p3_goldilocks::{default_goldilocks_poseidon2_8, Goldilocks};
 use p3_matrix::dense::RowMajorMatrix;
-use p3_poseidon2_air::{generate_trace_rows, Poseidon2Air};
+use p3_poseidon2_air::Poseidon2Air;
 use p3_symmetric::Permutation;
 use p3_uni_stark::{prove, verify, SubAirBuilder};
 use serde::{Deserialize, Serialize};
@@ -159,21 +157,33 @@ struct VetKdCiphertextProofEnvelope {
     stark_proof: Vec<u8>,
 }
 
-/// Derives the canonical 4-element Poseidon2 header binding `(domain, context_hash)`.
-/// Each context limb packs 62 bits (`< 2^62 < Goldilocks::ORDER_U64`) plus full 256-bit
-/// `context_hash` enters the post-commitment Fiat-Shamir challenge stream.
+/// Absorb the full domain and eight little-endian 32-bit context limbs.
 pub fn vetkd_ct_header(domain: u64, context_hash: &[u8; 32]) -> [Goldilocks; 4] {
-    let w0 = u64::from_le_bytes(context_hash[0..8].try_into().unwrap()) & ((1u64 << 62) - 1);
-    let w1 = u64::from_le_bytes(context_hash[8..16].try_into().unwrap()) & ((1u64 << 62) - 1);
-    let w2 = u64::from_le_bytes(context_hash[16..24].try_into().unwrap()) & ((1u64 << 62) - 1);
-    let w3_lo = u64::from_le_bytes(context_hash[24..32].try_into().unwrap()) & 0xFFFF_FFFF;
-    let domain_mixed = (domain & 0xFFFF_FFFF_0000_0000) ^ w3_lo;
-    [
-        Goldilocks::new(domain_mixed),
-        Goldilocks::new(w0),
-        Goldilocks::new(w1),
-        Goldilocks::new(w2),
-    ]
+    let mut state = [Goldilocks::ZERO; 8];
+    state[4] = Goldilocks::new(domain >> 32);
+    state[5] = Goldilocks::new(domain & 0xffff_ffff);
+    let perm = default_goldilocks_poseidon2_8();
+    for row in salt_bytes_to_limbs(context_hash).chunks_exact(4) {
+        for i in 0..4 {
+            state[i] += row[i];
+        }
+        perm.permute_mut(&mut state);
+    }
+    state[..4].try_into().unwrap()
+}
+
+#[test]
+fn ciphertext_headers_bind_domains_and_all_context_bits() {
+    let h = |d, c| vetkd_ct_header(d, &c);
+    let r = h(DOMAIN_VETKD_CT_R, [0; 32]);
+    let e = h(DOMAIN_VETKD_CT_E, [0; 32]);
+    let q = h(DOMAIN_VETKD_CT_Q, [0; 32]);
+    assert!(r != e && e != q && q != r);
+    for bit in 0..256 {
+        let mut c = [0; 32];
+        c[bit / 8] = 1 << (bit % 8);
+        assert_ne!(r, h(DOMAIN_VETKD_CT_R, c));
+    }
 }
 
 fn compute_vetkd_ct_commitment(
@@ -198,7 +208,7 @@ fn compute_vetkd_ct_commitment(
         }
         perm.permute_mut(&mut state);
     }
-    let salt_limbs = salt_bytes_to_limbs(salt);
+    let mut salt_limbs = salt_bytes_to_limbs(salt);
     for m in 0..P2_RATE {
         state[m] += salt_limbs[m];
     }
@@ -207,7 +217,10 @@ fn compute_vetkd_ct_commitment(
         state[m] += salt_limbs[P2_RATE + m];
     }
     perm.permute_mut(&mut state);
-    Ok(digest_to_bytes(&[state[0], state[1], state[2], state[3]]))
+    let digest = digest_to_bytes(&[state[0], state[1], state[2], state[3]]);
+    crate::secret_trace::wipe(&mut state);
+    crate::secret_trace::wipe(&mut salt_limbs);
+    Ok(digest)
 }
 
 /// Computes the exact wraparound quotient polynomials `Q_0..Q_9 ∈ Z_{Q_C}[X]` (degree `<= 254`,
@@ -219,8 +232,8 @@ fn compute_vetkd_ct_quotients(
     u_polys: &[[u64; 256]; VETKD_CT_K],
 ) -> Result<Vec<u64>, String> {
     let qc = Q_VETKD as i128;
-    let mut q_all = Vec::with_capacity(VETKD_CT_COEFFS);
-    let mut conv = [0i128; 512];
+    let mut q_all = zeroize::Zeroizing::new(Vec::with_capacity(VETKD_CT_COEFFS));
+    let mut conv = zeroize::Zeroizing::new([0i128; 512]);
     for j in 0..VETKD_CT_K {
         conv.fill(0);
         for i in 0..VETKD_CT_K {
@@ -250,7 +263,7 @@ fn compute_vetkd_ct_quotients(
             q_all.push(high as u64);
         }
     }
-    Ok(q_all)
+    Ok(std::mem::take(&mut *q_all))
 }
 
 #[derive(Clone, Debug)]
@@ -1209,8 +1222,10 @@ fn generate_vetkd_ct_trace(
     salt_e: &[u8; 32],
     salt_q: &[u8; 32],
 ) -> Result<RowMajorMatrix<Goldilocks>, String> {
-    let mut values = Goldilocks::zero_vec(TRACE_ROWS * VETKD_CT_TRACE_WIDTH);
-    let mut p2_inputs = vec![[Goldilocks::ZERO; P2_WIDTH]; TRACE_ROWS];
+    let mut values =
+        crate::secret_trace::SecretVec(Goldilocks::zero_vec(TRACE_ROWS * VETKD_CT_TRACE_WIDTH));
+    let mut p2_inputs =
+        crate::secret_trace::SecretVec(vec![[Goldilocks::ZERO; P2_WIDTH]; TRACE_ROWS]);
     let perm = default_goldilocks_poseidon2_8();
 
     let a1_v = params.alphas;
@@ -1310,7 +1325,7 @@ fn generate_vetkd_ct_trace(
             row_idx += 1;
         }
         // S_R_SALT0, S_R_SALT1
-        let salt_words: [u32; 8] = core::array::from_fn(|i| {
+        let mut salt_words: [u32; 8] = core::array::from_fn(|i| {
             u32::from_le_bytes(salt_r[i * 4..(i + 1) * 4].try_into().unwrap())
         });
         for (s_sel, chunk) in [(S_R_SALT0, &salt_words[0..4]), (S_R_SALT1, &salt_words[4..8])] {
@@ -1327,7 +1342,10 @@ fn generate_vetkd_ct_trace(
             sponge = perm.permute(sponge);
             row_idx += 1;
         }
-        debug_assert_eq!(&sponge[..4], &params.com_r_limbs);
+        crate::secret_trace::wipe(&mut salt_words);
+        let matches = sponge[..4] == params.com_r_limbs;
+        crate::secret_trace::wipe(&mut sponge);
+        debug_assert!(matches);
     }
 
     // --- Phase 1 (`e'`) and Phase 2 (`Q`) share the exact same block-fold + salt1-commit structure ---
@@ -1440,7 +1458,7 @@ fn generate_vetkd_ct_trace(
             row_idx += 1;
         }
         // Salt0
-        let salt_words: [u32; 8] = core::array::from_fn(|i| {
+        let mut salt_words: [u32; 8] = core::array::from_fn(|i| {
             u32::from_le_bytes(salt[i * 4..(i + 1) * 4].try_into().unwrap())
         });
         {
@@ -1484,7 +1502,10 @@ fn generate_vetkd_ct_trace(
             }
             row_idx += 1;
         }
-        debug_assert_eq!(&sponge[..4], &expected_com);
+        crate::secret_trace::wipe(&mut salt_words);
+        let matches = sponge[..4] == expected_com;
+        crate::secret_trace::wipe(&mut sponge);
+        debug_assert!(matches);
     }
 
     debug_assert_eq!(row_idx, ACTIVE_ROWS);
@@ -1501,26 +1522,8 @@ fn generate_vetkd_ct_trace(
     }
 
     // Populate Poseidon2 permutation sub-trace (cols `0..P2_NUM_COLS`).
-    let p2_trace = generate_trace_rows::<
-        Goldilocks,
-        GenericPoseidon2LinearLayersGoldilocks,
-        P2_WIDTH,
-        7,
-        0,
-        4,
-        22,
-    >(
-        p2_inputs,
-        &poseidon2_8_air_constants(),
-        0,
-    );
-    for r in 0..TRACE_ROWS {
-        let dst = &mut values[r * VETKD_CT_TRACE_WIDTH..r * VETKD_CT_TRACE_WIDTH + P2_NUM_COLS];
-        let src = &p2_trace.values[r * P2_NUM_COLS..(r + 1) * P2_NUM_COLS];
-        dst.copy_from_slice(src);
-    }
-
-    Ok(RowMajorMatrix::new(values, VETKD_CT_TRACE_WIDTH))
+    crate::secret_trace::permutation_rows(&mut values, VETKD_CT_TRACE_WIDTH, &p2_inputs);
+    Ok(RowMajorMatrix::new(values.take(), VETKD_CT_TRACE_WIDTH))
 }
 
 /// Generates a tight Plonky3 zero-knowledge `VetKdCiphertextAir` STARK proof proving
@@ -1529,8 +1532,8 @@ pub fn prove_vetkd_ciphertext(
     stmt: &VetKdCiphertextStatement<'_>,
     witness: &VetKdCiphertextWitness<'_>,
 ) -> Result<Vec<u8>, String> {
-    let mut r_shifted = Vec::with_capacity(VETKD_CT_COEFFS);
-    let mut e_shifted = Vec::with_capacity(VETKD_CT_COEFFS);
+    let mut r_shifted = zeroize::Zeroizing::new(Vec::with_capacity(VETKD_CT_COEFFS));
+    let mut e_shifted = zeroize::Zeroizing::new(Vec::with_capacity(VETKD_CT_COEFFS));
     for i in 0..VETKD_CT_K {
         for &v in &witness.r_signed[i] {
             if !(-VETKD_CT_ENC_ETA..=VETKD_CT_ENC_ETA).contains(&v) {
@@ -1556,13 +1559,19 @@ pub fn prove_vetkd_ciphertext(
         }
     }
 
-    let mut q_coeffs =
-        compute_vetkd_ct_quotients(stmt.a_polys, witness.r_signed, witness.e1_signed, stmt.u_polys)
-            .map_err(|e| {
-                r_shifted.zeroize();
-                e_shifted.zeroize();
-                e
-            })?;
+    let mut q_coeffs = zeroize::Zeroizing::new(
+        compute_vetkd_ct_quotients(
+            stmt.a_polys,
+            witness.r_signed,
+            witness.e1_signed,
+            stmt.u_polys,
+        )
+        .map_err(|e| {
+            r_shifted.zeroize();
+            e_shifted.zeroize();
+            e
+        })?,
+    );
 
     let hdr_r = vetkd_ct_header(DOMAIN_VETKD_CT_R, stmt.context_hash);
     let hdr_e = vetkd_ct_header(DOMAIN_VETKD_CT_E, stmt.context_hash);
@@ -1594,7 +1603,7 @@ pub fn prove_vetkd_ciphertext(
     let stark_proof =
         postcard::to_allocvec(&proof).map_err(|e| format!("VETKD_CT_PROOF_ENCODE_FAILED: {e}"))?;
     let env = VetKdCiphertextProofEnvelope {
-        version: 1,
+        version: 2,
         com_r,
         com_e,
         com_q,
@@ -1608,9 +1617,12 @@ pub fn verify_vetkd_ciphertext(
     stmt: &VetKdCiphertextStatement<'_>,
     proof_bytes: &[u8],
 ) -> Result<(), String> {
+    if proof_bytes.is_empty() || proof_bytes.len() > crate::threshold::MAX_PROOF {
+        return Err("invalid proof length".into());
+    }
     let env: VetKdCiphertextProofEnvelope = crate::threshold::strict_postcard(proof_bytes)
         .map_err(|e| format!("VETKD_CT_ENVELOPE_DECODE_FAILED: {e}"))?;
-    if env.version != 1 {
+    if env.version != 2 {
         return Err(format!(
             "UNSUPPORTED_VETKD_CT_PROOF_VERSION: {}",
             env.version

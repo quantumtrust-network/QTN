@@ -771,6 +771,7 @@ pub trait ReshareProofVerifier {
     #[allow(clippy::too_many_arguments)]
     fn verify_deal_proof(
         &self,
+        rotation_id: &[u8; 32],
         key_slot: ThresholdKeySlot,
         old_epoch: u64,
         target_epoch: u64,
@@ -786,6 +787,7 @@ pub trait ReshareProofVerifier {
     #[allow(clippy::too_many_arguments)]
     fn verify_accumulate_proof(
         &self,
+        rotation_id: &[u8; 32],
         key_slot: ThresholdKeySlot,
         target_epoch: u64,
         receiver_id: NodeId,
@@ -801,6 +803,7 @@ pub trait ReshareProofVerifier {
     #[allow(clippy::too_many_arguments)]
     fn replay_kem_complaint(
         &self,
+        rotation_id: &[u8; 32],
         key_slot: ThresholdKeySlot,
         target_epoch: u64,
         dealer_id: NodeId,
@@ -837,6 +840,7 @@ pub struct Plonky3ReshareProofVerifier;
 impl ReshareProofVerifier for Plonky3ReshareProofVerifier {
     fn verify_deal_proof(
         &self,
+        rotation_id: &[u8; 32],
         key_slot: ThresholdKeySlot,
         old_epoch: u64,
         target_epoch: u64,
@@ -878,6 +882,7 @@ impl ReshareProofVerifier for Plonky3ReshareProofVerifier {
         }
 
         let stmt = ReshareDealStatement {
+            rotation_id: *rotation_id,
             key_slot_tag: key_slot.tag_byte(),
             profile: key_slot.share_profile(),
             old_epoch,
@@ -895,6 +900,7 @@ impl ReshareProofVerifier for Plonky3ReshareProofVerifier {
 
     fn verify_accumulate_proof(
         &self,
+        rotation_id: &[u8; 32],
         key_slot: ThresholdKeySlot,
         target_epoch: u64,
         receiver_id: NodeId,
@@ -913,6 +919,7 @@ impl ReshareProofVerifier for Plonky3ReshareProofVerifier {
             ));
         }
         let stmt = ReshareAccStatement {
+            rotation_id: *rotation_id,
             key_slot_tag: key_slot.tag_byte(),
             profile: key_slot.share_profile(),
             target_epoch,
@@ -926,6 +933,7 @@ impl ReshareProofVerifier for Plonky3ReshareProofVerifier {
 
     fn replay_kem_complaint(
         &self,
+        rotation_id: &[u8; 32],
         key_slot: ThresholdKeySlot,
         target_epoch: u64,
         dealer_id: NodeId,
@@ -941,6 +949,7 @@ impl ReshareProofVerifier for Plonky3ReshareProofVerifier {
             return Ok(false);
         }
         replay_subshare_complaint(
+            rotation_id,
             key_slot.tag_byte(),
             key_slot.share_profile(),
             target_epoch,
@@ -1352,5 +1361,31 @@ mod tests {
         assert_eq!(compute_slash_amount_uqtn(1, 1_000), 1);
         assert_eq!(compute_slash_amount_uqtn(100_000_000, 2_500), 25_000_000);
         assert_eq!(compute_slash_amount_uqtn(100_000_000, 20_000), 100_000_000);
+    }
+}
+
+impl CommitteeEpochState {
+    /// Deterministic context for the isolated fixture without signed genesis.
+    /// Real consent also authenticates prospective recipients and their keys.
+    pub fn simulation_rotation_id(
+        &self,
+        chain: &str,
+        seq: u64,
+        members: &BTreeMap<NodeId, AccountId>,
+        threshold: usize,
+    ) -> Result<ByteArray<32>, String> {
+        Ok(ByteArray::new(qtn_zk::threshold::hash(
+            "SimulationRotation",
+            &(
+                chain,
+                self.key_slot.tag_byte(),
+                &self.public_key_bytes,
+                self.epoch,
+                seq,
+                &self.members,
+                members,
+                threshold,
+            ),
+        )?))
     }
 }

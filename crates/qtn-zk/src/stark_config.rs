@@ -1,6 +1,6 @@
 //! Plonky3 Zero-Knowledge STARK configuration over `Goldilocks` + `BinomialExtensionField<2>`
 //! with official Grain-LFSR `Poseidon2Goldilocks<12>`, `MerkleTreeHidingMmcs` (256-bit leaf
-//! blinding), and `HidingFriPcs` (`130`-bit conjectured post-quantum FRI soundness).
+//! blinding), and `HidingFriPcs` (128-bit legacy query estimate only).
 
 use p3_challenger::DuplexChallenger;
 use p3_commit::ExtensionMmcs;
@@ -50,7 +50,9 @@ pub type QtnStarkProof = p3_uni_stark::Proof<QtnStarkConfig>;
 /// FRI blowup factor (`2^4 = 16`), supporting AIR constraint degree up to `8` with `is_zk = 1`
 /// while keeping zero-knowledge proof sizes compact (`~140–210 KB`).
 pub const FRI_LOG_BLOWUP: usize = 4;
-/// Number of FRI queries (`4 * 28 + 16 = 128` conjectured post-quantum soundness bits).
+/// Historical query term only (`4 * 28 + 16 = 128`). The quadratic extension
+/// also limits DEEP-ALI and column batching. Neither term receives
+/// query-phase grinding credit. See scripts/verify_lattice_security.py.
 pub const FRI_NUM_QUERIES: usize = 28;
 /// Query-phase grinding PoW bits (`16` bits).
 pub const FRI_QUERY_POW_BITS: usize = 16;
@@ -117,7 +119,7 @@ pub type ValPublicMmcs = MerkleTreeMmcs<
 pub type ChallengePublicMmcs = ExtensionMmcs<Val, Challenge, ValPublicMmcs>;
 pub type PublicFriPcs = TwoAdicFriPcs<Val, Dft, ValPublicMmcs, ChallengePublicMmcs>;
 /// Compact deterministic STARK configuration for public light-client finality proofs
-/// (`log_blowup = 5`, `num_queries = 22`, `pow_bits = 18` => `128`-bit conjectured PQ FRI soundness).
+/// (`log_blowup = 5`, `num_queries = 22`, `pow_bits = 18` give a legacy query estimate only).
 pub type QtnPublicStarkConfig = StarkConfig<PublicFriPcs, Challenge, Challenger>;
 pub type QtnPublicStarkProof = p3_uni_stark::Proof<QtnPublicStarkConfig>;
 

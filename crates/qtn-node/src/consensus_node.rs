@@ -523,7 +523,7 @@ pub struct QtnConsensusState {
     waiting_on_parent: BTreeMap<Sha256Digest, Vec<(Sha256Digest, PendingVerify)>>,
     /// Pending user / fraud-proof transactions waiting for inclusion in a proposed block.
     mempool: VecDeque<SignedPasskeyTx>,
-    threshold_pool: BTreeMap<u64, qtn_core::threshold::Command>,
+    threshold_pool: BTreeMap<(u64, u8), qtn_core::threshold::Command>,
     order_pool: BTreeMap<[u8; 32], qtn_core::threshold::GatewayOrder>,
     mempool_seen: BTreeSet<[u8; 32]>,
     /// Most recent canonical finalized chain entries (consecutive heights), capped at
@@ -1061,6 +1061,7 @@ impl QtnConsensusState {
                 &roster,
                 &snap.threshold_accounting,
                 tbs.as_deref(),
+                &master,
             )?;
         }
         let mut st = state.lock().map_err(|_| "consensus unavailable")?;
@@ -1070,12 +1071,12 @@ impl QtnConsensusState {
         if !st.may_enqueue(&cmd)? {
             return Ok(false);
         }
-        st.threshold_pool.insert(cmd.call_id, cmd);
+        st.threshold_pool.insert(cmd.pool_key(), cmd);
         Ok(true)
     }
 
     fn may_enqueue(&self, cmd: &qtn_core::threshold::Command) -> Result<bool, String> {
-        if let Some(current) = self.threshold_pool.get(&cmd.call_id) {
+        if let Some(current) = self.threshold_pool.get(&cmd.pool_key()) {
             if current == cmd {
                 return Ok(false);
             }
@@ -1360,7 +1361,9 @@ impl QtnConsensusState {
         }
         let mut stale = Vec::new();
         let mut work = vec![candidates];
-        for _ in 0..13 {
+        // A full bisection tree for n leaves contains at most 2n-1
+        // nodes. The selection above bounds n to 40 regardless of backlog.
+        for _ in 0..work[0].len().saturating_mul(2).saturating_sub(1) {
             let Some(mut group) = work.pop() else { break };
             if group.is_empty() {
                 break;
@@ -1394,7 +1397,7 @@ impl QtnConsensusState {
         for op in stale {
             match op {
                 SystemOp::Threshold { command } => {
-                    self.threshold_pool.remove(&command.call_id);
+                    self.threshold_pool.remove(&command.pool_key());
                 }
                 SystemOp::EnqueueGatewayOrder { order } => {
                     self.order_pool.remove(&order.request.signing_digest());
@@ -1834,20 +1837,39 @@ impl QtnConsensusState {
             for (entry, _) in &committed {
                 for op in &entry.simplex_block.system_ops {
                     if let SystemOp::Threshold { command } = op {
-                        self.threshold_pool.remove(&command.call_id);
+                        self.threshold_pool.remove(&command.pool_key());
                     }
                     if let SystemOp::EnqueueGatewayOrder { order } = op {
                         self.order_pool.remove(&order.request.signing_digest());
                     }
                 }
             }
-            self.threshold_pool.retain(|id, _| {
-                *id == 0
-                    || self
-                        .canonical_snapshot
-                        .pending_syscalls
-                        .iter()
-                        .any(|c| c.call_id() == *id)
+            let snap = &self.canonical_snapshot;
+            self.threshold_pool.retain(|(id, _), command| {
+                if let qtn_core::threshold::Action::AuthorizeCommitteeSelfTest { grant } =
+                    &command.action
+                {
+                    let t = &grant.target;
+                    let seq = snap
+                        .threshold_accounting
+                        .ceremonies
+                        .get(&t.slot)
+                        .map_or(0, |s| s.sequence);
+                    return seq.checked_add(1) == Some(t.sequence)
+                        && snap
+                            .committee_epochs
+                            .iter()
+                            .find(|(slot, _)| *slot == t.slot)
+                            .is_some_and(|(_, state)| {
+                                qtn_core::threshold::candidate(
+                                    state,
+                                    t.rotation,
+                                    snap.height.saturating_add(1),
+                                )
+                                .is_ok_and(|candidate| candidate.epoch == t.epoch)
+                            });
+                }
+                snap.pending_syscalls.iter().any(|c| c.call_id() == *id)
             });
             // Also sweep any mempool txs whose nonce has been consumed by the newly committed state
             // (including losers of same-nonce races on non-proposing validators).
@@ -1931,6 +1953,7 @@ pub enum ArchiveRequest {
     ThresholdProofs(
         qtn_core::committee::ThresholdKeySlot,
         u64,
+        Option<[u8; 32]>,
         oneshot::Sender<
             Option<(
                 u64,
@@ -2858,8 +2881,8 @@ where
                         .await;
                         reply.send_lossy(status);
                     }
-                    ArchiveRequest::ThresholdProofs(slot, id, reply) => {
-                        reply.send_lossy(store.threshold_proofs(slot, id).await.ok());
+                    ArchiveRequest::ThresholdProofs(slot, id, history, reply) => {
+                        reply.send_lossy(store.threshold_proofs(slot, id, history).await.ok());
                     }
                     ArchiveRequest::ProveState(state_key, reply) => {
                         reply.send_lossy(store.prove_state_key_anchored(&state_key).await.ok());

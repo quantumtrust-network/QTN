@@ -105,6 +105,23 @@ impl MpcOfflineWireMessage {
             return Err("noncanonical MPC data".into());
         }
         match &msg {
+            Self::DkgShareContribution { key_slot_tag, .. }
+            | Self::DkgPublicTShare { key_slot_tag, .. }
+                if !(1..=3).contains(key_slot_tag) =>
+            {
+                return Err("invalid MPC key slot".into())
+            }
+            Self::NoncePreprocessingRound { slot_idx, .. }
+            | Self::NonceSlotFinalized { slot_idx, .. }
+            | Self::PrivateSignSlotReshare { slot_idx, .. }
+            | Self::PrivateSignAcceptBitShare { slot_idx, .. }
+            | Self::PrivateSignFinalized {
+                winning_slot: slot_idx,
+                ..
+            } if *slot_idx >= 18 => return Err("invalid MPC nonce slot".into()),
+            _ => {}
+        }
+        match &msg {
             Self::DkgShareContribution {
                 from_node, to_node, ..
             }
@@ -113,12 +130,21 @@ impl MpcOfflineWireMessage {
             }
             | Self::PrivateSignSlotReshare {
                 from_node, to_node, ..
-            } if *from_node == 0 || *to_node == 0 => return Err("invalid MPC endpoint".into()),
-            Self::DkgPublicTShare { from_node: 0, .. }
-            | Self::NonceSlotFinalized { from_node: 0, .. }
-            | Self::PrivateSignAcceptBitShare { from_node: 0, .. } => {
-                return Err("invalid MPC sender".into())
+            } if !(1..=64).contains(from_node) || !(1..=64).contains(to_node) => {
+                return Err("invalid MPC endpoint".into())
             }
+            Self::DkgPublicTShare {
+                from_node: 0 | 65..,
+                ..
+            }
+            | Self::NonceSlotFinalized {
+                from_node: 0 | 65..,
+                ..
+            }
+            | Self::PrivateSignAcceptBitShare {
+                from_node: 0 | 65..,
+                ..
+            } => return Err("invalid MPC sender".into()),
             Self::NonceSlotFinalized { w1_encoded, .. } if w1_encoded.len() != W1_BYTES => {
                 return Err(format!(
                     "MPC_WIRE_INVALID_W1_LEN: expected {}, got {}",
@@ -141,14 +167,68 @@ impl MpcOfflineWireMessage {
 
 /// One authenticated object per assembler. Allocate only after the caller has
 /// checked the sender's session and its in-flight byte budget.
-pub const FRAGMENT_BYTES: usize = 256 * 1024;
+// Leave room for signatures and Merkle paths inside a 256 KiB MPC packet.
+pub const FRAGMENT_BYTES: usize = 240 * 1024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
 pub enum FoldedDeal {
-    Ica,
-    Root,
-    VetKd,
+    Root = 1,
+    Ica = 2,
+    VetKd = 3,
 }
 impl FoldedDeal {
+    pub fn pack(self, coeffs: &[u64]) -> Result<Vec<u8>, String> {
+        let (bits, modulus) = if self == Self::VetKd {
+            (52, qtn_zk::Q_VETKD)
+        } else {
+            (23, qtn_zk::Q_MLDSA)
+        };
+        if coeffs.len() != self.bytes() * 8 / bits {
+            return Err("wrong folded dimensions".into());
+        }
+        let mut out = Vec::with_capacity(self.bytes());
+        let (mut acc, mut used) = (0u64, 0usize);
+        for &x in coeffs {
+            if x >= modulus {
+                return Err("noncanonical fold".into());
+            }
+            acc |= x << used;
+            used += bits;
+            while used >= 8 {
+                out.push(acc as u8);
+                acc >>= 8;
+                used -= 8;
+            }
+        }
+        Ok(out)
+    }
+    pub fn unpack(self, data: &[u8]) -> Result<Vec<u64>, String> {
+        if data.len() != self.bytes() {
+            return Err("wrong folded length".into());
+        }
+        let (bits, modulus) = if self == Self::VetKd {
+            (52, qtn_zk::Q_VETKD)
+        } else {
+            (23, qtn_zk::Q_MLDSA)
+        };
+        let mut out = Vec::with_capacity(self.bytes() * 8 / bits);
+        let (mut acc, mut used) = (0u64, 0usize);
+        for &byte in data {
+            acc |= u64::from(byte) << used;
+            used += 8;
+            if used >= bits {
+                let x = acc & ((1u64 << bits) - 1);
+                if x >= modulus {
+                    return Err("noncanonical fold".into());
+                }
+                out.push(x);
+                acc >>= bits;
+                used -= bits;
+            }
+        }
+        Ok(out)
+    }
+
     pub fn bytes(self) -> usize {
         match self {
             Self::Ica => 176_640,
@@ -207,7 +287,11 @@ impl Fragment {
         bytes: &[u8],
         sk: &[u8; 4032],
     ) -> Result<Vec<Self>, String> {
-        if bytes.len() != kind.bytes() || sender == 0 || receiver == 0 || session == [0; 32] {
+        if bytes.len() != kind.bytes()
+            || !(1..=64).contains(&sender)
+            || !(1..=64).contains(&receiver)
+            || session == [0; 32]
+        {
             return Err("bad offline object".into());
         }
         let parts: Vec<_> = bytes.chunks(FRAGMENT_BYTES).map(|x| x.to_vec()).collect();
@@ -220,7 +304,7 @@ impl Fragment {
                 session: ByteArray::new(session),
                 sender,
                 receiver,
-                kind: kind as u8 + 1,
+                kind: kind as u8,
                 index: i as u8,
                 count,
                 total: bytes.len() as u32,
@@ -254,7 +338,12 @@ impl Assembly {
         root: Hash,
         timeout: std::time::Duration,
     ) -> Result<Self, String> {
-        if session == [0; 32] || sender == 0 || receiver == 0 || timeout.is_zero() {
+        if session == [0; 32]
+            || !(1..=64).contains(&sender)
+            || !(1..=64).contains(&receiver)
+            || root == [0; 32]
+            || timeout.is_zero()
+        {
             return Err("invalid fragment session".into());
         }
         Ok(Self {
@@ -282,7 +371,7 @@ impl Assembly {
             || *part.root != self.root
             || part.sender != self.sender
             || part.receiver != self.receiver
-            || part.kind != self.kind as u8 + 1
+            || part.kind != self.kind as u8
             || part.count as usize != self.parts.len()
             || i >= self.parts.len()
             || part.total as usize != self.kind.bytes()
@@ -392,5 +481,27 @@ fn wire_enforces_canonical_endpoints() {
     assert!(decode(&bytes).is_err());
     for m in [msg(0, 2), msg(1, 0)] {
         assert!(decode(&m.encode_wire().unwrap()).is_err());
+    }
+}
+
+#[test]
+fn folds_are_exactly_packed_and_canonical() {
+    for kind in [FoldedDeal::Root, FoldedDeal::Ica, FoldedDeal::VetKd] {
+        let bits = if kind == FoldedDeal::VetKd { 52 } else { 23 };
+        let xs = (0..kind.bytes() * 8 / bits)
+            .map(|i| (i as u64 * 17) % qtn_zk::Q_MLDSA)
+            .collect::<Vec<_>>();
+        let bytes = kind.pack(&xs).unwrap();
+        assert_eq!(kind.unpack(&bytes).unwrap(), xs);
+        assert!(kind.unpack(&vec![255; kind.bytes()]).is_err());
+        assert!(Assembly::new(
+            [1; 32],
+            1,
+            2,
+            kind,
+            [0; 32],
+            std::time::Duration::from_secs(1)
+        )
+        .is_err());
     }
 }

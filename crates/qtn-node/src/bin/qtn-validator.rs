@@ -60,7 +60,7 @@ USAGE:
   qtn-validator [OPTIONS]
 
 OPTIONS:
-  --key-seed <64-HEX>              32-byte deterministic ML-DSA-65 consensus seed (or QTN_VALIDATOR_SEED env)
+  --key-seed <64-HEX>              Dev only. Use QTN_VALIDATOR_SEED for deployed validators.
   --p2p-bind <IP:PORT>             Authenticated PQ-hybrid P2P listen address (default: 127.0.0.1:26656)
   --rpc-bind <IP:PORT>             Validator HTTP RPC listen address (default: 127.0.0.1:26657)
   --peers <PK_HEX@IP:PORT,...>     Comma-separated validator committee peers (including self)
@@ -72,6 +72,7 @@ OPTIONS:
   --page-cache-mb <MB>             Shared 16 KiB SLRU page cache budget in MiB (default: 256)
   --archive-mode                   Retain full genesis-to-tip immutable BlockArchive (disables 28-day validator pruning)
   --threads <N>                    Rayon parallel worker threads for QtnStateDb/MMB merkleization & ML-DSA-65 batch verify
+  --verify-threshold-status        Verify a local CLI status proof on stdin and exit
   --print-pubkey                   Derive and print this validator's ML-DSA-65 public key hex & AccountId, then exit
   -V, --version                    Print version
   -h, --help                       Show this help message
@@ -109,6 +110,31 @@ fn parse_peers(spec: &str) -> Result<Vec<(MlDsa65PublicKey, SocketAddr)>, String
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args == ["--verify-threshold-status"] {
+        use std::io::Read;
+        let result = (|| -> Result<_, String> {
+            let mut bytes = Vec::new();
+            std::io::stdin()
+                .lock()
+                .take(40 * 1024 * 1024 + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|e| e.to_string())?;
+            if bytes.len() > 40 * 1024 * 1024 {
+                return Err("oversized proof".into());
+            }
+            let data = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+            qtn_node::finality_wire::verify_status_bundle(&data)
+        })();
+        match result {
+            Ok(v) => println!("{v}"),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1)
+            }
+        }
+        return;
+    }
+    let mut seed_argument = false;
     let mut key_seed_hex: Option<String> = std::env::var("QTN_VALIDATOR_SEED").ok();
     let mut p2p_bind: SocketAddr = "127.0.0.1:26656".parse().unwrap();
     let mut rpc_bind: SocketAddr = "127.0.0.1:26657".parse().unwrap();
@@ -156,6 +182,7 @@ fn main() {
                 idx += 1;
             }
             "--key-seed" => {
+                seed_argument = true;
                 idx += 1;
                 key_seed_hex = Some(args.get(idx).cloned().unwrap_or_else(|| {
                     eprintln!("error: --key-seed requires a 64-char hex value");
@@ -262,6 +289,10 @@ fn main() {
         }
     }
 
+    if seed_argument && !dev {
+        eprintln!("--key-seed requires --dev. Supply QTN_VALIDATOR_SEED for a validator.");
+        std::process::exit(2);
+    }
     let seed = match key_seed_hex {
         Some(h) => parse_seed_hex(&Zeroizing::new(h)).unwrap_or_else(|e| {
             eprintln!("error: {e}");

@@ -34,21 +34,17 @@ pub const MAX_TX_HTTP_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_TX_CBOR_BYTES: usize = 1024 * 1024;
 
 fn body_limit(method: &str, path: &str, default: usize) -> usize {
-    if default == MAX_RPC_BODY_BYTES
-        && method == "POST"
-        && matches!(
-            path,
-            "/rpc/tx"
-                | "/chain/tx"
-                | "/rpc/threshold"
-                | "/chain/threshold"
-                | "/rpc/threshold/order"
-                | "/chain/threshold/order"
-        )
-    {
-        MAX_TX_HTTP_BYTES
-    } else {
-        default
+    match (method, path, default) {
+        ("POST", "/rpc/tx" | "/chain/tx", MAX_RPC_BODY_BYTES) => MAX_TX_HTTP_BYTES,
+        (
+            "POST",
+            "/rpc/threshold"
+            | "/chain/threshold"
+            | "/rpc/threshold/order"
+            | "/chain/threshold/order",
+            MAX_RPC_BODY_BYTES,
+        ) => MAX_TX_CBOR_BYTES,
+        _ => default,
     }
 }
 /// Maximum HTTP header block size (`16 KiB`).
@@ -56,7 +52,7 @@ const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 
 /// Parsed lightweight HTTP/1.1 request.
 #[derive(Debug)]
-pub(crate) struct SimpleHttpRequest {
+pub struct SimpleHttpRequest {
     pub method: String,
     pub path: String,
     pub query: String,
@@ -64,33 +60,62 @@ pub(crate) struct SimpleHttpRequest {
     pub body: Vec<u8>,
 }
 
-/// Reads one HTTP/1.1 request from `stream` with strict header & body size bounds.
-pub(crate) fn read_http_request(
-    stream: &mut TcpStream,
-    max_body_bytes: usize,
-) -> Result<SimpleHttpRequest, String> {
-    let mut stream = crate::deadline_io::Timed::for_duration(stream, Duration::from_secs(5));
-    let mut buf = Vec::with_capacity(2048);
-    let mut chunk = [0u8; 2048];
-    let header_end;
-    loop {
-        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            header_end = pos + 4;
-            if header_end > MAX_HTTP_HEADER_BYTES {
+/// A slow client occupies one bounded pending slot, never a request worker.
+struct PendingRequest {
+    stream: TcpStream,
+    until: std::time::Instant,
+    head: Vec<u8>,
+    parsed: Option<(SimpleHttpRequest, usize)>,
+}
+impl PendingRequest {
+    fn poll(&mut self, limit: usize) -> Result<bool, String> {
+        let mut chunk = [0; 16384];
+        let n = match self.stream.read(&mut chunk) {
+            Ok(0) => return Err("early EOF".into()),
+            Ok(n) => n,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                return Ok(false)
+            }
+            Err(e) => return Err(e.to_string()),
+        };
+        if let Some((req, _)) = &mut self.parsed {
+            req.body.extend_from_slice(&chunk[..n]);
+        } else {
+            let start = self.head.len().saturating_sub(3);
+            self.head.extend_from_slice(&chunk[..n]);
+            let Some(end) = self.head[start..]
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .map(|i| start + i + 4)
+            else {
+                if self.head.len() >= MAX_HTTP_HEADER_BYTES {
+                    return Err("HTTP header too large".into());
+                }
+                return Ok(false);
+            };
+            if end > MAX_HTTP_HEADER_BYTES {
                 return Err("HTTP header too large".into());
             }
-            break;
+            self.parsed = Some(parse_head(&self.head, end, limit)?);
+            self.head = Vec::new();
         }
-        if buf.len() >= MAX_HTTP_HEADER_BYTES {
-            return Err("HTTP header too large".into());
+        let (req, expected) = self.parsed.as_ref().ok_or("missing headers")?;
+        if req.body.len() > *expected {
+            return Err("unexpected data after request".into());
         }
-        let n = stream.read(&mut chunk).map_err(|e| format!("read: {e}"))?;
-        if n == 0 {
-            return Err("connection closed before headers complete".into());
-        }
-        buf.extend_from_slice(&chunk[..n]);
+        Ok(req.body.len() == *expected)
     }
-
+}
+fn parse_head(
+    buf: &[u8],
+    header_end: usize,
+    max_body_bytes: usize,
+) -> Result<(SimpleHttpRequest, usize), String> {
     let header_str =
         std::str::from_utf8(&buf[..header_end]).map_err(|_| "HTTP headers are not valid UTF-8")?;
     let mut lines = header_str.split("\r\n");
@@ -138,46 +163,30 @@ pub(crate) fn read_http_request(
     if buf.len() - header_end > content_length {
         return Err("unexpected data after request".into());
     }
-    let mut body = buf[header_end..].to_vec();
-    while body.len() < content_length {
-        let remaining = content_length - body.len();
-        let to_read = remaining.min(chunk.len());
-        let n = stream
-            .read(&mut chunk[..to_read])
-            .map_err(|e| format!("read body: {e}"))?;
-        if n == 0 {
-            return Err("unexpected EOF while reading HTTP body".into());
-        }
-        body.extend_from_slice(&chunk[..n]);
-    }
-    body.truncate(content_length);
-
-    Ok(SimpleHttpRequest {
-        method,
-        path,
-        query,
-        content_type,
-        body,
-    })
+    Ok((
+        SimpleHttpRequest {
+            method,
+            path,
+            query,
+            content_type,
+            body: buf[header_end..].to_vec(),
+        },
+        content_length,
+    ))
 }
 
-/// Consume a complete, bounded request before a signer status reply. Reject
-/// all POSTs including attempts to submit unauthenticated signing requests.
-pub fn read_signer_status_request(stream: &mut TcpStream) -> bool {
-    match read_http_request(stream, 0) {
-        Ok(r) if r.method == "GET" && matches!(r.path.as_str(), "/" | "/health" | "/status") => {
-            true
-        }
-        _ => {
-            write_json(
-                stream,
-                400,
-                "Bad Request",
-                json!({"error":"status endpoint only"}),
-            );
-            false
-        }
+/// No unauthenticated POSTs to a holder status endpoint.
+pub fn read_signer_status_request(stream: &mut TcpStream, r: &SimpleHttpRequest) -> bool {
+    if r.method == "GET" && matches!(r.path.as_str(), "/" | "/health" | "/status") {
+        return true;
     }
+    write_json(
+        stream,
+        400,
+        "Bad Request",
+        json!({"error":"status endpoint only"}),
+    );
+    false
 }
 
 /// Writes an HTTP/1.1 response with `Connection: close`.
@@ -246,29 +255,91 @@ impl Drop for ValidatorRpcHandle {
 pub fn serve_http(
     listener: TcpListener,
     stop: &AtomicBool,
-    handler: impl Fn(&mut TcpStream) + Sync,
+    limit: usize,
+    handler: impl Fn(&mut TcpStream, SimpleHttpRequest) + Sync,
 ) {
     if listener.set_nonblocking(true).is_err() {
         return;
     }
-    thread::scope(|scope| {
+    const PENDING: usize = 64;
+    const BUFFER_BYTES: usize = 16 * 1024 * 1024;
+    let (tx, rx) =
+        std::sync::mpsc::sync_channel::<(TcpStream, Result<SimpleHttpRequest, String>)>(8);
+    let rx = Mutex::new(rx);
+    let rx = &rx;
+    let handler = &handler;
+    thread::scope(move |scope| {
         for _ in 0..4 {
-            scope.spawn(|| {
-                while !stop.load(Ordering::Acquire) {
-                    match listener.accept() {
-                        Ok((mut stream, _)) => {
-                            if stream.set_nonblocking(false).is_ok() {
-                                handler(&mut stream);
-                            }
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(10))
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                        Err(_) => break,
+            scope.spawn(move || loop {
+                let item = rx.lock().unwrap().recv();
+                let Ok((mut stream, r)) = item else {
+                    break;
+                };
+                if stream.set_nonblocking(false).is_err() {
+                    continue;
+                }
+                match r {
+                    Ok(req) => handler(&mut stream, req),
+                    Err(e) => {
+                        let (code, msg) = if e.starts_with("HTTP body length ") {
+                            (413, "Payload Too Large")
+                        } else {
+                            (400, "Bad Request")
+                        };
+                        write_json(&mut stream, code, msg, json!({"error":e}));
                     }
                 }
             });
+        }
+        let mut clients = std::collections::VecDeque::<PendingRequest>::new();
+        while !stop.load(Ordering::Acquire) {
+            for _ in 0..16 {
+                match listener.accept() {
+                    Ok((stream, _)) if stream.set_nonblocking(true).is_ok() => {
+                        if clients.len() == PENDING {
+                            clients.pop_front();
+                        }
+                        clients.push_back(PendingRequest {
+                            stream,
+                            head: Vec::new(),
+                            parsed: None,
+                            until: std::time::Instant::now() + Duration::from_secs(5),
+                        });
+                    }
+                    Ok(_) => continue,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => return,
+                }
+            }
+            let mut buffered = 0;
+            for _ in 0..clients.len() {
+                let Some(mut c) = clients.pop_front() else {
+                    break;
+                };
+                if std::time::Instant::now() >= c.until {
+                    continue;
+                }
+                let result = match c.poll(limit) {
+                    Ok(false) => {
+                        let size = c.head.capacity()
+                            + c.parsed.as_ref().map_or(0, |(r, _)| r.body.capacity());
+                        if buffered + size <= BUFFER_BYTES {
+                            buffered += size;
+                            clients.push_back(c);
+                        }
+                        continue;
+                    }
+                    Ok(true) => Ok(c.parsed.take().unwrap().0),
+                    Err(e) => Err(e),
+                };
+                let _ = tx.try_send((c.stream, result));
+            }
+            thread::sleep(Duration::from_millis(if clients.is_empty() {
+                5
+            } else {
+                1
+            }));
         }
     });
 }
@@ -296,8 +367,8 @@ pub fn spawn_validator_rpc_server(
     let pk_hex = hex::encode(validator_pk.as_array());
 
     let join = thread::spawn(move || {
-        serve_http(listener, &stop_bg, |stream| {
-            handle_validator_rpc_connection(stream, &state, archive.as_ref(), &pk_hex)
+        serve_http(listener, &stop_bg, MAX_RPC_BODY_BYTES, |stream, req| {
+            handle_validator_rpc_connection(stream, req, &state, archive.as_ref(), &pk_hex)
         });
     });
 
@@ -436,18 +507,11 @@ fn serialize_anchored_mmb_proof_json(
 
 fn handle_validator_rpc_connection(
     stream: &mut TcpStream,
+    req: SimpleHttpRequest,
     state: &Arc<Mutex<QtnConsensusState>>,
     archive: Option<&ArchiveSender>,
     validator_pk_hex: &str,
 ) {
-    let req = match read_http_request(stream, MAX_RPC_BODY_BYTES) {
-        Ok(r) => r,
-        Err(e) => {
-            write_json(stream, 400, "Bad Request", json!({ "error": e }));
-            return;
-        }
-    };
-
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/health") => {
             write_json(
@@ -682,9 +746,18 @@ fn handle_validator_rpc_connection(
                 let slot =
                     crate::signer_vault::slot_from_u8(slot.parse().map_err(|_| "invalid slot")?)
                         .map_err(|_| "invalid slot")?;
+                let (id, history) = match id.split_once('/') {
+                    Some(("0", raw)) => {
+                        let mut bytes = [0; 32];
+                        hex::decode_to_slice(raw, &mut bytes).map_err(|_| "invalid anchor")?;
+                        ("0", Some(bytes))
+                    }
+                    Some(_) => return Err("unexpected history key".into()),
+                    None => (id, None),
+                };
                 let id = id.parse().map_err(|_| "invalid id")?;
                 let (height, proofs) = query_archive_blocking(archive, |tx| {
-                    ArchiveRequest::ThresholdProofs(slot, id, tx)
+                    ArchiveRequest::ThresholdProofs(slot, id, history, tx)
                 })
                 .ok_or("threshold proofs unavailable")?;
                 let (entry, suffix) = {
@@ -1552,7 +1625,56 @@ fn status_body_limit_cannot_be_raised_by_route() {
         assert_eq!(body_limit("POST", route, 0), 0);
         assert_eq!(
             body_limit("POST", route, MAX_RPC_BODY_BYTES),
-            MAX_TX_HTTP_BYTES
+            if route == "/rpc/tx" {
+                MAX_TX_HTTP_BYTES
+            } else {
+                MAX_TX_CBOR_BYTES
+            }
         );
     }
+}
+
+#[test]
+fn idle_clients_cannot_block_bounded_threshold_request_reads() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let signal = stop.clone();
+    let server = thread::spawn(move || {
+        serve_http(listener, &signal, MAX_RPC_BODY_BYTES, |s, _| {
+            write_json(s, 200, "OK", json!({}))
+        })
+    });
+    let idle: Vec<_> = (0..8).map(|_| TcpStream::connect(addr).unwrap()).collect();
+    for n in [
+        MAX_TX_CBOR_BYTES - 1,
+        MAX_TX_CBOR_BYTES,
+        MAX_TX_CBOR_BYTES + 1,
+    ] {
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        write!(
+            stream,
+            "POST /rpc/threshold/order HTTP/1.1\r\nContent-Length: {n}\r\n\r\n"
+        )
+        .unwrap();
+        if n <= MAX_TX_CBOR_BYTES {
+            stream.write_all(&vec![0; n]).unwrap();
+        }
+        let mut buf = [0; 12];
+        stream.read_exact(&mut buf).unwrap();
+        assert_eq!(
+            &buf[9..],
+            if n > MAX_TX_CBOR_BYTES {
+                b"413"
+            } else {
+                b"200"
+            }
+        );
+    }
+    drop(idle);
+    stop.store(true, Ordering::Release);
+    server.join().unwrap();
 }

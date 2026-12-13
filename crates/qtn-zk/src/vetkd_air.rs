@@ -3,7 +3,7 @@
 //!
 //! Uses 2-limb base-`2^26` exact modular reduction (`2^52 ≡ 4,095 mod Q_C`) inside Goldilocks
 //! (`p = 2^64 - 2^32 + 1`, zero overflow) with `3` independent bivariate `(alpha, gamma)`
-//! challenges (`(274 / Q_C)^3 < 2^-131.7` Schwartz-Zippel soundness) plus `128`-bit FRI soundness
+//! challenges (`(275 / Q_C)^3 < 2^-131.6` Schwartz-Zippel soundness) with separately estimated FRI error
 //! and full zero-knowledge hiding.
 //!
 //! Powers `ReshareDealAir` and `ReshareAccAir` for `ThresholdKeySlot::VetKd`.
@@ -13,16 +13,15 @@ use crate::field_ext::{
 };
 use crate::mldsa_air::{GoldilocksPoseidon2Air8, P2_NUM_COLS};
 use crate::poseidon::{
-    poseidon2_8_air_constants, salt_bytes_to_limbs, StatementBlockMeta, P2_HALF_FULL_ROUNDS,
-    P2_PARTIAL_ROUNDS, P2_RATE, P2_SBOX_DEGREE, P2_SBOX_REGISTERS, P2_WIDTH, Q_VETKD, VETKD_COEFFS,
-    VETKD_NUM_POLYS,
+    poseidon2_8_air_constants, salt_bytes_to_limbs, StatementBlockMeta, P2_RATE, P2_WIDTH, Q_VETKD,
+    VETKD_COEFFS, VETKD_NUM_POLYS,
 };
 use crate::stark_config::{prover_stark_config, verifier_stark_config, QtnStarkProof};
 use p3_air::{Air, AirBuilder, BaseAir, WindowAccess};
 use p3_field::{Field, PrimeCharacteristicRing, PrimeField64};
-use p3_goldilocks::{GenericPoseidon2LinearLayersGoldilocks, Goldilocks};
+use p3_goldilocks::Goldilocks;
 use p3_matrix::dense::RowMajorMatrix;
-use p3_poseidon2_air::{generate_trace_rows, Poseidon2Air};
+use p3_poseidon2_air::Poseidon2Air;
 use p3_uni_stark::{prove, verify, SubAirBuilder};
 use zeroize::Zeroize;
 
@@ -224,11 +223,11 @@ fn reconstruct_base8<AB: AirBuilder>(row: &[AB::Var], start: usize, len: usize) 
 
 /// Reconstructs `(x_lo_12, x_hi_40, x0_26, x1_26, full_52)` from a 20-column coeff lane.
 #[inline]
-fn lane_vetkd_exprs<AB: AirBuilder>(
+fn lane_vetkd_exprs<AB: AirBuilder, const BASE: usize>(
     row: &[AB::Var],
     lane: usize,
 ) -> (AB::Expr, AB::Expr, AB::Expr, AB::Expr, AB::Expr) {
-    let base = LANES_START + lane * LANE_STRIDE;
+    let base = BASE + lane * LANE_STRIDE;
     let x_lo = reconstruct_base8::<AB>(row, base, 4); // 12 bits
     let x_mid = reconstruct_base8::<AB>(row, base + 4, 5); // 4*3 + 2 = 14 bits
     let x0 = x_lo.clone() + AB::Expr::from_u64(1 << 12) * x_mid.clone(); // 26 bits
@@ -240,8 +239,8 @@ fn lane_vetkd_exprs<AB: AirBuilder>(
 
 /// Reconstructs a 32-bit salt limb from the first 11 digits of a coeff/salt lane.
 #[inline]
-fn lane_salt_u32_expr<AB: AirBuilder>(row: &[AB::Var], lane: usize) -> AB::Expr {
-    let base = LANES_START + lane * LANE_STRIDE;
+fn lane_salt_u32_expr<AB: AirBuilder, const BASE: usize>(row: &[AB::Var], lane: usize) -> AB::Expr {
+    let base = BASE + lane * LANE_STRIDE;
     let low26 = reconstruct_base8::<AB>(row, base, 9); // 8*3 + 2 = 26 bits
     let hi6 = AB::Expr::from(row[base + 9]) + AB::Expr::from_u64(8) * row[base + 10];
     low26 + AB::Expr::from_u64(VETKD_LIMB_BASE) * hi6
@@ -354,12 +353,12 @@ impl<AB: AirBuilder<F = Goldilocks>> Air<AB> for VetKdLinearAir {
             }
             assert_base4_digit(builder, local[base + 17]);
 
-            let (x_lo, x_hi, x0, x1, _) = lane_vetkd_exprs::<AB>(local, lane);
-            let (_, _, _, _, next_full) = lane_vetkd_exprs::<AB>(next, lane);
+            let (x_lo, x_hi, x0, x1, _) = lane_vetkd_exprs::<AB, LANES_START>(local, lane);
+            let (_, _, _, _, next_full) = lane_vetkd_exprs::<AB, LANES_START>(next, lane);
             local_c0[lane] = x0;
             local_c1[lane] = x1;
             next_coeffs[lane] = next_full;
-            next_salts[lane] = lane_salt_u32_expr::<AB>(next, lane);
+            next_salts[lane] = lane_salt_u32_expr::<AB, LANES_START>(next, lane);
 
             // Strict `< Q_C = 2^52 - 4095` on S_COEFF rows.
             let w: AB::Expr = local[base + 18].into();
@@ -800,9 +799,9 @@ fn fill_limb30(row: &mut [Goldilocks], start: usize, mut val: u64) {
     debug_assert_eq!(val, 0);
 }
 
-fn fill_vetkd_coeff_lane(row: &mut [Goldilocks], lane: usize, coeff: u64) {
+fn fill_vetkd_coeff_lane<const BASE: usize>(row: &mut [Goldilocks], lane: usize, coeff: u64) {
     debug_assert!(coeff < Q_VETKD);
-    let base = LANES_START + lane * LANE_STRIDE;
+    let base = BASE + lane * LANE_STRIDE;
     let (x0, x1) = split_qc_26(coeff);
     fill_limb26(row, base, x0);
     fill_limb26(row, base + 9, x1);
@@ -818,8 +817,8 @@ fn fill_vetkd_coeff_lane(row: &mut [Goldilocks], lane: usize, coeff: u64) {
     }
 }
 
-fn fill_vetkd_salt_lane(row: &mut [Goldilocks], lane: usize, word: u32) {
-    let base = LANES_START + lane * LANE_STRIDE;
+fn fill_vetkd_salt_lane<const BASE: usize>(row: &mut [Goldilocks], lane: usize, word: u32) {
+    let base = BASE + lane * LANE_STRIDE;
     let w = word as u64;
     let low26 = w & (VETKD_LIMB_BASE - 1);
     let hi6 = w >> 26;
@@ -832,7 +831,7 @@ fn fill_vetkd_salt_lane(row: &mut [Goldilocks], lane: usize, word: u32) {
 }
 
 /// Solves `(z0, z1, q0, q1, k0, k1)` for `P0 + B*P1 + B^2*P2 == (z0 + B*z1) + (q0 + B*q1)*Q_C`.
-fn fill_qc_reduction_channel(
+fn fill_qc_reduction_channel<const BASE: usize>(
     row: &mut [Goldilocks],
     ch: usize,
     p0: u128,
@@ -858,7 +857,7 @@ fn fill_qc_reduction_channel(
 
     debug_assert_eq!(p2 + (k1 as u128) - (q0 as u128), b * (q1 as u128));
 
-    let base = CH_START + ch * CH_STRIDE;
+    let base = BASE + ch * CH_STRIDE;
     fill_limb26(row, base, z0);
     fill_limb26(row, base + LIMB26_COLS, z1);
     fill_limb26(row, base + 2 * LIMB26_COLS, q0);
@@ -896,8 +895,10 @@ pub fn generate_vetkd_trace(
 
     let active_rows = witnesses.len() * VETKD_ROWS_PER_BLOCK;
     let total_rows = (active_rows + 1).next_power_of_two().max(512);
-    let mut values = Goldilocks::zero_vec(total_rows * VETKD_TRACE_WIDTH);
-    let mut p2_inputs = vec![[Goldilocks::ZERO; P2_WIDTH]; total_rows];
+    let mut values =
+        crate::secret_trace::SecretVec(Goldilocks::zero_vec(total_rows * VETKD_TRACE_WIDTH));
+    let mut p2_inputs =
+        crate::secret_trace::SecretVec(vec![[Goldilocks::ZERO; P2_WIDTH]; total_rows]);
 
     let a1_l: [(u128, u128); 3] = core::array::from_fn(|i| {
         let (lo, hi) = split_qc_26(alphas[i]);
@@ -929,7 +930,7 @@ pub fn generate_vetkd_trace(
     // Share sponges and polynomial reductions touch disjoint rows. Only the
     // statement sponge and the weighted sum need an ordered prefix pass.
     use rayon::prelude::*;
-    let mut partials = vec![[0u64; VETKD_NUM_CHALLENGES]; witnesses.len()];
+    let mut partials = zeroize::Zeroizing::new(vec![[0u64; VETKD_NUM_CHALLENGES]; witnesses.len()]);
     values[..active_rows * VETKD_TRACE_WIDTH]
         .par_chunks_exact_mut(VETKD_ROWS_PER_BLOCK * VETKD_TRACE_WIDTH)
         .zip(p2_inputs[..active_rows].par_chunks_exact_mut(VETKD_ROWS_PER_BLOCK))
@@ -939,7 +940,7 @@ pub fn generate_vetkd_trace(
             |(blk_idx, ((values, p2_inputs), partial))| -> Result<(), String> {
                 let w = &witnesses[blk_idx];
                 let mut r = 1;
-                let salt_limbs = salt_bytes_to_limbs(&w.salt);
+                let mut salt_limbs = salt_bytes_to_limbs(&w.salt);
                 // S_SHARE_HDR
                 let mut share_state;
                 {
@@ -950,6 +951,7 @@ pub fn generate_vetkd_trace(
                     inp[..P2_RATE].copy_from_slice(&w.meta.header);
                     p2_inputs[r] = inp;
                     share_state = perm.permute(inp);
+                    crate::secret_trace::wipe(&mut inp);
                     r += 1;
                 }
 
@@ -972,7 +974,7 @@ pub fn generate_vetkd_trace(
 
                         let mut cl = [(0u128, 0u128); 4];
                         for m in 0..P2_RATE {
-                            fill_vetkd_coeff_lane(row, m, c[m]);
+                            fill_vetkd_coeff_lane::<LANES_START>(row, m, c[m]);
                             let (lo, hi) = split_qc_26(c[m]);
                             cl[m] = (lo as u128, hi as u128);
                         }
@@ -994,7 +996,8 @@ pub fn generate_vetkd_trace(
                                 + cl[0].1 * a3_l[ch].1
                                 + cl[1].1 * a2_l[ch].1
                                 + cl[2].1 * a1_l[ch].1;
-                            poly_acc[ch] = fill_qc_reduction_channel(row, ch, p0, p1, p2);
+                            poly_acc[ch] =
+                                fill_qc_reduction_channel::<CH_START>(row, ch, p0, p1, p2);
                         }
 
                         let mut inp = share_state;
@@ -1003,6 +1006,7 @@ pub fn generate_vetkd_trace(
                         }
                         p2_inputs[r] = inp;
                         share_state = perm.permute(inp);
+                        crate::secret_trace::wipe(&mut inp);
                         r += 1;
                     }
 
@@ -1025,7 +1029,8 @@ pub fn generate_vetkd_trace(
                             let p0 = blo * g_l[ch].0 + plo;
                             let p1 = blo * g_l[ch].1 + bhi * g_l[ch].0 + phi;
                             let p2 = bhi * g_l[ch].1;
-                            block_acc[ch] = fill_qc_reduction_channel(row, ch, p0, p1, p2);
+                            block_acc[ch] =
+                                fill_qc_reduction_channel::<CH_START>(row, ch, p0, p1, p2);
                         }
                         p2_inputs[r] = share_state;
                         r += 1;
@@ -1042,11 +1047,12 @@ pub fn generate_vetkd_trace(
                     let mut inp = share_state;
                     for m in 0..P2_RATE {
                         let word = salt_limbs[m].as_canonical_u64() as u32;
-                        fill_vetkd_salt_lane(row, m, word);
+                        fill_vetkd_salt_lane::<LANES_START>(row, m, word);
                         inp[m] += salt_limbs[m];
                     }
                     p2_inputs[r] = inp;
                     share_state = perm.permute(inp);
+                    crate::secret_trace::wipe(&mut inp);
                     r += 1;
                 }
 
@@ -1060,11 +1066,12 @@ pub fn generate_vetkd_trace(
                     let mut inp = share_state;
                     for m in 0..P2_RATE {
                         let word = salt_limbs[P2_RATE + m].as_canonical_u64() as u32;
-                        fill_vetkd_salt_lane(row, m, word);
+                        fill_vetkd_salt_lane::<LANES_START>(row, m, word);
                         inp[m] += salt_limbs[P2_RATE + m];
                     }
                     p2_inputs[r] = inp;
                     share_state = perm.permute(inp);
+                    crate::secret_trace::wipe(&mut inp);
                     r += 1;
                 }
 
@@ -1074,6 +1081,8 @@ pub fn generate_vetkd_trace(
                     share_state[2],
                     share_state[3],
                 ];
+                crate::secret_trace::wipe(&mut salt_limbs);
+                crate::secret_trace::wipe(&mut share_state);
                 if computed_com != w.meta.commitment {
                     return Err(format!(
                 "VETKD_WITNESS_COMMITMENT_MISMATCH: block {} does not open public commitment",
@@ -1185,7 +1194,7 @@ pub fn generate_vetkd_trace(
                 let p0 = glo + wlo * blo;
                 let p1 = ghi + wlo * bhi + whi * blo;
                 let p2 = whi * bhi;
-                let res = fill_qc_reduction_channel(row, ch, p0, p1, p2);
+                let res = fill_qc_reduction_channel::<CH_START>(row, ch, p0, p1, p2);
                 debug_assert_eq!(
                     res,
                     add_qc(
@@ -1215,26 +1224,10 @@ pub fn generate_vetkd_trace(
         row[GRAND_SUM_START..GRAND_SUM_START + 6].copy_from_slice(&qc_triple_to_limbs(grand_sum));
     }
 
-    let p2_constants = poseidon2_8_air_constants();
-    let p2_matrix = generate_trace_rows::<
-        Goldilocks,
-        GenericPoseidon2LinearLayersGoldilocks,
-        P2_WIDTH,
-        P2_SBOX_DEGREE,
-        P2_SBOX_REGISTERS,
-        P2_HALF_FULL_ROUNDS,
-        P2_PARTIAL_ROUNDS,
-    >(p2_inputs, &p2_constants, 0);
-
-    for row_idx in 0..total_rows {
-        let dst = &mut values[row_idx * VETKD_TRACE_WIDTH..row_idx * VETKD_TRACE_WIDTH + P2_NUM_COLS];
-        let src = &p2_matrix.values[row_idx * P2_NUM_COLS..(row_idx + 1) * P2_NUM_COLS];
-        dst.copy_from_slice(src);
-    }
-
+    crate::secret_trace::permutation_rows(&mut values, VETKD_TRACE_WIDTH, &p2_inputs);
     let final_stmt_digest = [stmt_state[0], stmt_state[1], stmt_state[2], stmt_state[3]];
     Ok((
-        RowMajorMatrix::new(values, VETKD_TRACE_WIDTH),
+        RowMajorMatrix::new(values.take(), VETKD_TRACE_WIDTH),
         grand_sum,
         final_stmt_digest,
     ))
@@ -1245,12 +1238,14 @@ pub fn prove_vetkd_linear_relation(
     witnesses: &[VetKdBlockWitness],
     statement: &VetKdPublicStatement,
 ) -> Result<Vec<u8>, String> {
-    let (trace, grand_sum, stmt_digest) =
+    let (mut trace, grand_sum, stmt_digest) =
         generate_vetkd_trace(witnesses, statement.alphas, statement.gammas)?;
     if stmt_digest != statement.stmt_digest {
+        crate::secret_trace::wipe(&mut trace.values);
         return Err("VETKD_STMT_DIGEST_MISMATCH_IN_PROVER".into());
     }
     if grand_sum != statement.target_grand_sum {
+        crate::secret_trace::wipe(&mut trace.values);
         return Err("VETKD_LINEAR_RELATION_UNSATISFIED_IN_PROVER".into());
     }
     let config = prover_stark_config();
@@ -1266,6 +1261,9 @@ pub fn verify_vetkd_linear_relation(
     proof_bytes: &[u8],
     statement: &VetKdPublicStatement,
 ) -> Result<(), String> {
+    if proof_bytes.is_empty() || proof_bytes.len() > crate::threshold::MAX_PROOF {
+        return Err("invalid proof length".into());
+    }
     let proof: QtnStarkProof = crate::threshold::strict_postcard(proof_bytes)
         .map_err(|e| format!("VETKD_PROOF_DECODE_FAILED: {e}"))?;
     let rows = statement

@@ -66,8 +66,15 @@ def terminate_group(proc):
         os.killpg(proc.pid, signal.SIGTERM)
     with contextlib.suppress(subprocess.TimeoutExpired):
         proc.wait(timeout=1)
-    with contextlib.suppress(ProcessLookupError):
+    try:
         os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except PermissionError:
+        # macOS can report EPERM for a group already gone after SIGTERM.
+        # Preserve the original failure only after confirming the exit.
+        if proc.poll() is None or group_kib(proc.pid):
+            raise
     proc.wait()
 
 
@@ -120,12 +127,14 @@ def run_phase(row, cmd, timeout, limit):
                 log.seek(max(0, log.tell() - 3200))
                 raise RuntimeError(f"exit {proc.returncode}: {log.read().decode(errors='replace')}")
         finally:
-            if proc.poll() is None or proc.returncode:
-                terminate_group(proc)
-            row.update(
-                elapsed_seconds=round(time.monotonic() - started, 2),
-                peak_sampled_mib=math.ceil(peak / 1024),
-            )
+            try:
+                if proc.poll() is None or proc.returncode:
+                    terminate_group(proc)
+            finally:
+                row.update(
+                    elapsed_seconds=round(time.monotonic() - started, 2),
+                    peak_sampled_mib=math.ceil(peak / 1024),
+                )
         log.seek(0)
         return log.read().decode(errors="replace")
 

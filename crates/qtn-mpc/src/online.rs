@@ -317,9 +317,8 @@ fn evaluate_single_slot_private_mpc<R: Rng>(
     }
 
     if !accepted {
-        // In the reference evaluator only, open one diagnostic bit for
-        // each rejected slot. It carries no attribution or slashing weight.
-        {
+        // A public ct0 rejection needs no further opening.
+        if ct0_ok {
             let hb_shift = sess.add_fq_const_batch(&v_sh, &bucket_shifts);
             let hb_bits = sess
                 .a2b_mod_q(&hb_shift)

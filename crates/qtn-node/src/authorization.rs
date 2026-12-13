@@ -96,8 +96,8 @@ impl FreshnessChallenge {
     }
 
     /// Invalid reports carry no authority. Count each pinned identity once
-    /// and require support for the exact certified tip. Higher claims are
-    /// tried first by the worker and never count toward a lower quorum.
+    /// and require support for the exact certified tip. Unsupported higher
+    /// claims neither take proof slots nor count toward a lower quorum.
     fn quorum(
         &self,
         chain: &str,
@@ -111,9 +111,10 @@ impl FreshnessChallenge {
             return false;
         }
         let mut seen = BTreeSet::new();
-        let mut matched = false;
+        let mut matched = 0;
         for r in reports {
-            if r.height > tip.0
+            if r.height < checkpoint.0
+                || r.height > tip.0
                 || r.height == tip.0 && *r.digest != tip.1
                 || r.height == checkpoint.0 && *r.digest != checkpoint.1
             {
@@ -125,10 +126,13 @@ impl FreshnessChallenge {
             if !pins.contains(&pk) || seen.contains(&pk) || !self.authenticates(chain, &pk, r) {
                 continue;
             }
-            matched |= r.height == tip.0;
+            matched += usize::from(r.height == tip.0);
             seen.insert(pk);
         }
-        matched && seen.len() >= bft_quorum(pins.len())
+        // An exact tip needs at least one honest reporter. A lagging
+        // quorum plus a lone historical certificate cannot authorize work.
+        matched > pins.len().saturating_sub(bft_quorum(pins.len()))
+            && seen.len() >= bft_quorum(pins.len())
     }
     pub fn verify(
         self,
@@ -273,6 +277,8 @@ impl VerifiedHead {
             .ok_or("required key excluded")?;
         let entry = decode_state_db_entry(&key, bytes)?;
         let canonical = match &entry {
+            // History decoding already verifies canonical CBOR, key and digest.
+            DecodedStateEntry::ThresholdHistory(_) => return Ok(entry),
             DecodedStateEntry::Account(a) => encode_acct_value(a)?,
             DecodedStateEntry::PendingSyscall(c) => encode_syscall_value(c)?,
             DecodedStateEntry::Global(g) => encode_global_value(g)?,
@@ -406,7 +412,7 @@ impl VerifiedHead {
         if global.height != self.height
             || proposal.is_none() && self.height >= e.attempt_deadline
             || self.height >= e.context.expires_at_height
-            || self.height > e.valid_through
+            || self.height >= e.valid_through
             || self.action != action
         {
             return Err("expired or wrong action".into());
@@ -538,13 +544,7 @@ impl VerifiedHead {
                 }
             }
             if let Some(m) = proposal {
-                let high_water = if state.key_slot == qtn_core::committee::ThresholdKeySlot::Ica {
-                    usage.ica_high_water
-                } else {
-                    usage.root_high_water
-                };
-                if m.bundle_id <= high_water
-                    || m.bundle_id >= 0xffff_ffff_0000_0001
+                if !usage.can_allocate(&e.context, state.epoch, m.bundle_id)
                     || *e.context.key_id != hash("IssuerKey", &state.public_key_bytes)?
                     || m.holders.len() < state.threshold
                     || m.holders.windows(2).any(|w| w[0] >= w[1])
@@ -655,6 +655,23 @@ fn fresh_reports_require_independent_valid_signatures_and_certified_tip() {
         report(3, u64::MAX, 9),
     ];
     assert!(valid(&rows));
+    let at = |rows: &[HeadReport], floor| {
+        c.quorum(
+            "test",
+            keys.iter().map(|k| k.public_key()),
+            rows,
+            floor,
+            (7, [7; 32]),
+        )
+    };
+    let mut mixed = vec![report(0, 7, 7), report(1, 7, 7), report(2, 5, 5)];
+    assert!(!at(&mixed, (6, [6; 32])));
+    mixed[2] = report(2, 6, 5);
+    assert!(!at(&mixed, (6, [6; 32])));
+    mixed[2] = report(2, 6, 6);
+    assert!(at(&mixed, (6, [6; 32])));
+    mixed[1] = report(1, 0, 1);
+    assert!(!valid(&mixed));
     rows[3] = report(3, 7, 9);
     assert!(valid(&rows));
     rows[3].signature[0] ^= 1;
@@ -676,7 +693,7 @@ pub(crate) struct VerifiedRotation {
     pub(crate) pending: Option<Id>,
     chain: String,
     key: Id,
-    node: u32,
+    pub(crate) node: u32,
     epoch: u64,
     slot: qtn_core::committee::ThresholdKeySlot,
     roster: BTreeMap<u32, Id>,
@@ -759,10 +776,17 @@ impl VerifiedHead {
         } else {
             Id::new(hash("IssuerKey", &target.public_key_bytes)?)
         };
-        let me = target.members.get(&node).ok_or("missing local member")?;
+        let public = crate::mldsa_scheme::MlDsa65PrivateKey::from_seed_bytes(*local.auth_sk_seed);
+        let (&node, me) = target
+            .members
+            .iter()
+            .find(|(_, acct)| {
+                regs.get(*acct)
+                    .is_some_and(|r| &*r.auth_pk == public.raw_pk_bytes())
+            })
+            .ok_or("missing local member")?;
         let auth = &regs[me].auth_pk;
         if key != local_key.key_id
-            || current.members.get(&node) != Some(me)
             || &**auth
                 != crate::mldsa_scheme::MlDsa65PrivateKey::from_seed_bytes(*local.auth_sk_seed)
                     .raw_pk_bytes()
@@ -982,7 +1006,8 @@ fn rotated_roster_survives_restart_and_abort_restores_prior_epoch() {
             IsolatedSignerVault::open_with_rounds(ctx.child("recover"), "rotate", b"pass", 50)
                 .await
                 .unwrap();
-        let offline = v.data.offline.as_ref().unwrap();
+        assert_eq!(v.data, old);
+        let offline = v.staged.as_ref().unwrap().offline.as_ref().unwrap();
         assert_eq!(offline.roster[&1], tag);
         assert_eq!(
             offline.signing_transcript(Slot::Ica, 2).unwrap().generation,
@@ -1008,4 +1033,57 @@ fn rotated_roster_survives_restart_and_abort_restores_prior_epoch() {
         assert!(v.pending_rotation().unwrap().is_none());
         assert_eq!(v.data.epoch, 2);
     });
+}
+
+impl VerifiedHead {
+    pub(crate) fn historical_batch(
+        &self,
+        proofs: &BTreeMap<Hash, QtnVerifiableStateProof>,
+        anchor: Id,
+    ) -> Result<
+        (
+            qtn_core::threshold::SigningAttempt,
+            qtn_core::committee::CommitteeEpochState,
+            BTreeMap<u32, qtn_core::committee::L2SignerRegistration>,
+        ),
+        String,
+    > {
+        use qtn_core::threshold_history::EvidenceRecord;
+        let read = |id: Id| {
+            let DecodedStateEntry::ThresholdHistory(r) =
+                self.lookup(proofs, history_state_key(&id))?
+            else {
+                return Err("missing historical record".to_string());
+            };
+            r.validate()?;
+            if r.until < self.height || r.id != id {
+                return Err("expired history".into());
+            }
+            Ok(r.body)
+        };
+        let EvidenceRecord::Batch {
+            signing, roster, ..
+        } = read(anchor)?
+        else {
+            return Err("not a batch".into());
+        };
+        let EvidenceRecord::Committee {
+            state,
+            registration,
+        } = read(roster)?
+        else {
+            return Err("not a committee".into());
+        };
+        let a = &signing.batch.attempt;
+        if a.order.chain_id != self.chain
+            || a.exec_epoch != state.epoch
+            || a.order.key_slot != state.key_slot
+            || a.order.expires_at_height <= self.height
+            || registration.keys().ne(state.members.keys())
+        {
+            return Err("wrong dispute epoch or deadline".into());
+        }
+        self.still_fresh()?;
+        Ok((signing, state, registration))
+    }
 }

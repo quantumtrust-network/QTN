@@ -41,7 +41,7 @@ cargo build --release -p qtn-node --bins
 ./target/release/qtn-signer --mpc-self-test
 
 # 2. Print a validator's ML-DSA-65 public key & AccountId
-./target/release/qtn-validator --key-seed 0101010101010101010101010101010101010101010101010101010101010101 --print-pubkey
+./target/release/qtn-validator --dev --key-seed 0101010101010101010101010101010101010101010101010101010101010101 --print-pubkey
 
 # 3. Initialize and inspect an isolated encrypted Commonware L2 signer vault
 QTN_SIGNER_PASSPHRASE="replace-with-strong-passphrase" \

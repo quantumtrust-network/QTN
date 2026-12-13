@@ -7,9 +7,9 @@ Plonky3 (`0.8.0`) Goldilocks + Poseidon2 Zero-Knowledge STARK circuits and deter
 ## What's Included
 
 - **Goldilocks Poseidon2 Commitments (`poseidon`)**: Canonical width-8 Poseidon2 commitments for committee secret shares (`C_i^(e)`), resharing sub-shares (`D_{i,j}`), and pre-signature nonces (`Y_i^(b,s)`) across both `ML-DSA-65` (`q = 8,380,417`, `1,280` coefficients) and `PQ-vetKD` (`Q_C = 2^52 - 4095`, `2,560` coefficients).
-- **Extension-Field RLC Algebra (`field_ext`)**: `F_{q^6} = Z_q[u]/(u^6 - 7)` (`> 129.9`-bit Schwartz-Zippel soundness for `ML-DSA-65`) and 3× independent `Z_{Q_C}` challenges (`> 131.7`-bit soundness for `PQ-vetKD`).
+- **Extension-Field RLC Algebra (`field_ext`)**: `F_{q^6} = Z_q[u]/(u^6 - 7)` (`> 129.9`-bit Schwartz-Zippel soundness for `ML-DSA-65`) and 3× independent `Z_{Q_C}` challenges (`> 131.6`-bit soundness for `PQ-vetKD`).
 - **Deterministic Verifiable Sub-Share Delivery (`kem_delivery`)**: FIPS 203 `ML-KEM-768.Encaps_internal` + `ChaCha20-Poly1305` encrypted sub-share delivery (`1,088`-byte KEM ciphertext) with deterministic on-chain complaint replay (`replay_subshare_complaint`) that uniquely attributes faulty dealers or false accusers without revealing honest shares.
-- **Zero-Knowledge STARK Backend (`stark_config`, `mldsa_air`, `vetkd_air`, `reshare`)**: Uses Plonky3 `HidingFriPcs` + `MerkleTreeHidingMmcs` (`128`-bit conjectured FRI soundness, `2^16` grinding PoW) to prove:
+- **Zero-Knowledge STARK Backend (`stark_config`, `mldsa_air`, `vetkd_air`, `reshare`)**: Uses Plonky3 `HidingFriPcs` + `MerkleTreeHidingMmcs` (separately estimated FRI error, `2^16` grinding PoW) to prove:
   - `ReshareDealAir` (`prove_reshare_deal` / `verify_reshare_deal`): Proves an old signer's dealt sub-shares lie on a degree-`< t'` polynomial whose constant term matches its committed share `C_i^(e)`.
   - `ReshareAccAir` (`prove_reshare_accumulate` / `verify_reshare_accumulate`): Proves a new signer accumulated the exact Lagrange combination of qualified sub-shares into `C_j^(e+1)`.
   - `SignDisputeAir` (`prove_sign_dispute` / `verify_sign_dispute`): On-demand fault-only proof (`0 ms` happy-path overhead) proving `v_pub = y + c' * s_i mod (X^256 + 1, q)` against `C_i^(e)` and `Y_i^(b,s)` to defeat Pedersen-compensated tampering.
@@ -20,11 +20,11 @@ Plonky3 (`0.8.0`) Goldilocks + Poseidon2 Zero-Knowledge STARK circuits and deter
 
 | Circuit | Soundness & ZK | Prove | Verify | Proof Size |
 | :--- | :--- | :---: | :---: | :---: |
-| `ReshareDealAir` / `ReshareAccAir` (`ML-DSA-65`) | `> 129.9`-bit SZ + `128`-bit ZK FRI | `0.37–0.71 s` | `6–7 ms` | `~193–205 KB` |
-| `ReshareDealAir` / `ReshareAccAir` (`PQ-vetKD`) | `> 131.7`-bit SZ + `128`-bit ZK FRI | `1.66–4.10 s` | `8–9 ms` | `~240–257 KB` |
-| `SignDisputeAir` (`ML-DSA-65`, fault-only) | `> 130`-bit SZ + `128`-bit ZK FRI | `~0.44 s` | `~8 ms` | `~193 KB` |
-| `VetKdCiphertextAir` (`||(r, e_1)||_∞ <= 3`) | `> 128.9`-bit SZ + `128`-bit ZK FRI | `~0.90 s` | `~9 ms` | `~232 KB` |
-| `FinalityAggregateAir` (`43-of-64` WOTS-C) | `> 171`-bit RLC + `128`-bit FRI | `~1.58 s` | `~3 ms` | `~88.6 KB` |
+| `ReshareDealAir` / `ReshareAccAir` (`ML-DSA-65`) | `> 129.9`-bit SZ + ZK FRI | `0.37–0.71 s` | `6–7 ms` | `~193–205 KB` |
+| `ReshareDealAir` / `ReshareAccAir` (`PQ-vetKD`) | `> 131.6`-bit SZ + ZK FRI | `1.66–4.10 s` | `8–9 ms` | `~240–257 KB` |
+| `SignDisputeAir` (`ML-DSA-65`, fault-only) | `> 128.9`-bit SZ + ZK FRI | `~0.44 s` | `~8 ms` | `~193 KB` |
+| `VetKdCiphertextAir` (`||(r, e_1)||_∞ <= 3`) | `> 128.9`-bit SZ + ZK FRI | `~0.90 s` | `~9 ms` | `~232 KB` |
+| `FinalityAggregateAir` (`43-of-64` WOTS-C) | `> 171`-bit RLC + FRI | `~1.58 s` | `~3 ms` | `~88.6 KB` |
 
 ## Build & Test
 
@@ -48,3 +48,5 @@ python3 -B scripts/verify_lattice_security.py
 ## [Threshold protocol 21](../../docs/threshold-protocol-21.md)
 
 Proof modules cover nonce and DKG binding, verifiable signing shares, pair seeds and encrypted vetKD shares. Independent witness blocks run in parallel before an ordered prefix pass. Pair proofs range-check one of eight fixed words per row. The proof system has no independent security review.
+
+The SZ and RLC numbers describe the algebraic checks only. The [protocol 21 assessment](../../docs/threshold-protocol-21.md#proof-error-estimates) separates DEEP-ALI, batching, folding and query errors. Current parameters do not establish 128-bit security for a complete proof.

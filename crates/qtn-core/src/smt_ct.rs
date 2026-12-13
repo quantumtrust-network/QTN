@@ -570,6 +570,9 @@ impl SparseMerklePkiTree {
             .ok_or("certificate not found in Sparse Merkle CT tree")?;
         rec.status = match rec.status {
             CertLifecycleStatus::PendingIssuance { call_id } => {
+                if !crate::x509::SUBSCRIBER_REVOCATION_REASONS.contains(&reason_code) {
+                    return Err("invalid cancellation reason");
+                }
                 CertLifecycleStatus::CanceledIssuance {
                     call_id,
                     reason_code,

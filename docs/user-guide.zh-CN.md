@@ -334,7 +334,7 @@ curl -s http://127.0.0.1:18880/pki/root-crl.pem -o root-crl.pem
 
 ### 5.3 `PQ-vetKD` ZK 绑定门限机密加解密（实验性）
 
-每个密文附带紧致 Plonky3 `VetKdCiphertextAir` 零知识 STARK 证明（`CiphertextZkProof`，`128`-bit ZK FRI + `> 128.9`-bit 三重 Schwartz-Zippel），精确证明 `||(r, e₁)||∞ <= 3` 且 `A^T r + e₁ ≡ u (mod X^256 + 1, Q_C)`，绑定至 `(rho_ibe, scope, identity, u, v, payload)`；13 个 P2P 副本在释放任何部分解密份额前**各自独立验证 STARK 证明**（`~9 ms`），网关请求时不持有派生份额，解密结果用客户端临时传输公钥（`tpk`）端到端盲化。注：单机 Devnet 主密钥来自本地 devnet 种子（多机委员会轮换由 Plonky3 `ReshareDealAir`/`ReshareAccAir` 驱动），可复用离线身份私钥需后续 MP12 陷门升级。
+每个密文附带紧致 Plonky3 `VetKdCiphertextAir` 零知识 STARK 证明（`CiphertextZkProof`，ZK FRI + `> 128.9`-bit 三重 Schwartz-Zippel），精确证明 `||(r, e₁)||∞ <= 3` 且 `A^T r + e₁ ≡ u (mod X^256 + 1, Q_C)`，绑定至 `(rho_ibe, scope, identity, u, v, payload)`；13 个 P2P 副本在释放任何部分解密份额前**各自独立验证 STARK 证明**（`~9 ms`），网关请求时不持有派生份额，解密结果用客户端临时传输公钥（`tpk`）端到端盲化。注：单机 Devnet 主密钥来自本地 devnet 种子（多机委员会轮换由 Plonky3 `ReshareDealAir`/`ReshareAccAir` 驱动），可复用离线身份私钥需后续 MP12 陷门升级。
 
 ```bash
 # 1. 本地加密（自动拉取 /pki/vetkd/mpk 并生成 ZK 证明；作用域强制锁定 sys:vetkd::acme-gateway）
@@ -410,7 +410,7 @@ PK_DIGEST=$(curl -s http://127.0.0.1:18880/chain/status | python3 -c 'import jso
 ```text
 <data-dir>/
 ├── devnet_keys.cbor      # 权限 0600、原子写入；32B 创世种子（各密钥由域分离子种子派生）+ 创世根/ICA 证书（严禁用于生产！）
-├── state.cbor            # 原子写入（.tmp + fsync + rename）的 RFC 8949 规范 CBOR 全量快照（schema_version = 14）
+├── state.cbor            # 原子写入（.tmp + fsync + rename）的 RFC 8949 规范 CBOR 全量快照（schema_version = 15）
 └── wal/
     ├── replica-1.wal     # 每副本独立 fsync 追加墓碑日志（B:<bundle_id> / V:<vetkd_session>）
     ├── ...
@@ -449,3 +449,7 @@ PK_DIGEST=$(curl -s http://127.0.0.1:18880/chain/status | python3 -c 'import jso
 5. **系统操作与重放**：系统操作由运营方授权；完整区块体只在内存中保留 128 个，尚无归档与导出格式；尚无加入 L2 签名者层级的交易。
 6. **可编程 `PQ-vetKD` 与 IBE 陷门**：现已升级为紧致 Plonky3 `VetKdCiphertextAir`（`||(r, e₁)||∞ <= 3`）；后续升级至可自定义访问控制策略（Wasm/Move 合约）及第二阶段 MP12 陷门采样（Amber/BCHK+，`ePrint 2026/021`）。
 7. **守护者恢复执行与浏览器 WebAuthn**：已支持设置 `guardian_account`，待补齐时间锁多签恢复执行交易与 `clientDataJSON` 校验；补齐 Rust / TS / Python 独立轻客户端 SDK。
+
+### 核验门限订单状态
+
+用 `qtn-cli threshold status --call-id 1 --url URL --chain-id CHAIN --validator-keys keys.json` 核验指定高度的包含证明。固定本地信任的验证者公钥十六进制 JSON 数组，并在 CLI 同目录安装相同版本的 `qtn-validator`。省略密钥列表时输出标明未核验。历史证明不能证明状态仍是最新。部署验证者通过 `QTN_VALIDATOR_SEED` 传入种子。`--key-seed` 只供 `--dev` 使用。

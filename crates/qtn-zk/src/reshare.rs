@@ -41,6 +41,7 @@ pub struct SignDisputeProofEnvelope {
 /// Public inputs for verifying a Phase 1 dealing proof (`ReshareDealAir`).
 #[derive(Clone, Debug)]
 pub struct ReshareDealStatement<'a> {
+    pub rotation_id: [u8; 32],
     pub key_slot_tag: u8,
     pub profile: ShareProfile,
     pub old_epoch: u64,
@@ -61,6 +62,7 @@ pub struct ReshareDealWitness<'a> {
 /// Public inputs for verifying a Phase 3 accumulation proof (`ReshareAccAir`).
 #[derive(Clone, Debug)]
 pub struct ReshareAccStatement<'a> {
+    pub rotation_id: [u8; 32],
     pub key_slot_tag: u8,
     pub profile: ShareProfile,
     pub target_epoch: u64,
@@ -106,7 +108,8 @@ pub struct SignDisputeWitness<'a> {
 
 fn deal_fs_seed(stmt: &ReshareDealStatement<'_>) -> [u8; 32] {
     let mut h = Sha3_256::new();
-    h.update(b"QTN-ZK-RESHARE-DEAL-FS-V1|");
+    h.update(b"QTN-ZK-RESHARE-DEAL-FS-V2|");
+    h.update(stmt.rotation_id);
     h.update([stmt.key_slot_tag]);
     h.update(stmt.old_epoch.to_be_bytes());
     h.update(stmt.target_epoch.to_be_bytes());
@@ -123,7 +126,8 @@ fn deal_fs_seed(stmt: &ReshareDealStatement<'_>) -> [u8; 32] {
 
 fn acc_fs_seed(stmt: &ReshareAccStatement<'_>) -> [u8; 32] {
     let mut h = Sha3_256::new();
-    h.update(b"QTN-ZK-RESHARE-ACC-FS-V1|");
+    h.update(b"QTN-ZK-RESHARE-ACC-FS-V2|");
+    h.update(stmt.rotation_id);
     h.update([stmt.key_slot_tag]);
     h.update(stmt.target_epoch.to_be_bytes());
     h.update(stmt.receiver_id.to_be_bytes());
@@ -634,6 +638,9 @@ pub fn verify_sign_dispute(
     stmt: &SignDisputeStatement<'_>,
     proof_bytes: &[u8],
 ) -> Result<(), String> {
+    if proof_bytes.is_empty() || proof_bytes.len() > crate::threshold::MAX_PROOF {
+        return Err("invalid proof length".into());
+    }
     let env: SignDisputeProofEnvelope = crate::threshold::strict_postcard(proof_bytes)
         .map_err(|e| format!("SIGN_DISPUTE_DECODE_FAILED: {e}"))?;
     if env.version != 1 {

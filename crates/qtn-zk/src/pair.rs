@@ -13,28 +13,7 @@ const WIDTH: usize = BITS + 32;
 // Repeat the fixed schedule for the PCS hiding budget without reducing FRI queries.
 const ROWS: usize = 128;
 
-pub(super) fn permutation_rows(
-    values: &mut [Goldilocks],
-    width: usize,
-    inputs: Vec<[Goldilocks; 8]>,
-) {
-    let mut matrix = generate_trace_rows::<
-        Goldilocks,
-        GenericPoseidon2LinearLayersGoldilocks,
-        P2_WIDTH,
-        P2_SBOX_DEGREE,
-        P2_SBOX_REGISTERS,
-        P2_HALF_FULL_ROUNDS,
-        P2_PARTIAL_ROUNDS,
-    >(inputs, &poseidon2_8_air_constants(), 0);
-    for (row, p2) in values
-        .chunks_exact_mut(width)
-        .zip(matrix.values.chunks_exact(P2_NUM_COLS))
-    {
-        row[..P2_NUM_COLS].copy_from_slice(p2);
-    }
-    matrix.values.fill(Goldilocks::ZERO);
-}
+use crate::secret_trace::{permutation_rows, wipe, SecretVec};
 
 pub(super) fn absorb(state: &mut [Goldilocks; 8], chunk: &[Goldilocks]) -> [Goldilocks; 8] {
     for (v, x) in state.iter_mut().zip(chunk) {
@@ -49,12 +28,15 @@ pub(super) fn absorb(state: &mut [Goldilocks; 8], chunk: &[Goldilocks]) -> [Gold
 pub fn derive(context: &Hash, key: &Hash) -> Hash {
     let mut state = [Goldilocks::ZERO; 8];
     for bound in [context, key] {
-        for chunk in salt_bytes_to_limbs(bound).chunks_exact(4) {
-            let _ = absorb(&mut state, chunk);
+        let mut words = salt_bytes_to_limbs(bound);
+        for chunk in words.chunks_exact(4) {
+            let mut copy = absorb(&mut state, chunk);
+            wipe(&mut copy);
         }
+        wipe(&mut words);
     }
     let result = digest_to_bytes(state[..4].try_into().unwrap());
-    state.fill(Goldilocks::ZERO);
+    wipe(&mut state);
     result
 }
 
@@ -80,7 +62,9 @@ pub fn mask_commitment(context: &Hash, mask: &[u64], salt: &Hash) -> Result<Hash
     for v in salt_bytes_to_limbs(salt).chunks_exact(4) {
         let _ = absorb(&mut state, v);
     }
-    Ok(digest_to_bytes(state[..4].try_into().unwrap()))
+    let result = digest_to_bytes(state[..4].try_into().unwrap());
+    wipe(&mut state);
+    Ok(result)
 }
 
 #[derive(Clone)]
@@ -166,35 +150,46 @@ impl PairStatement {
         Ok(v)
     }
     pub fn prove(&self, key: &Hash) -> Result<Vec<u8>, String> {
-        let mut values = vec![Goldilocks::ZERO; ROWS * WIDTH];
-        let mut inputs = Vec::new();
+        let public = self.inputs()?;
+        let mut values = SecretVec(vec![Goldilocks::ZERO; ROWS * WIDTH]);
+        let mut inputs = SecretVec(Vec::with_capacity(ROWS));
         for (ctx, expected) in [
             (&self.root_context, self.root),
             (&self.session_context, self.session_seed),
         ] {
             let mut state = [Goldilocks::ZERO; 8];
             for data in [ctx, key] {
-                for chunk in salt_bytes_to_limbs(data).chunks_exact(4) {
+                let mut words = salt_bytes_to_limbs(data);
+                for chunk in words.chunks_exact(4) {
                     inputs.push(absorb(&mut state, chunk));
                 }
+                wipe(&mut words);
             }
-            if digest_to_bytes(state[..4].try_into().unwrap()) != expected {
+            let got = digest_to_bytes(state[..4].try_into().unwrap());
+            wipe(&mut state);
+            if got != expected {
                 return Err("pair opening mismatch".into());
             }
         }
         for (i, row) in values.chunks_exact_mut(WIDTH).enumerate() {
             row[STEP + i % 8] = Goldilocks::ONE;
-            row[WORDS..BITS].copy_from_slice(&salt_bytes_to_limbs(key));
+            let mut words = salt_bytes_to_limbs(key);
+            row[WORDS..BITS].copy_from_slice(&words);
+            wipe(&mut words);
             for j in 0..32 {
                 row[BITS + j] = Goldilocks::new(((key[4 * (i % 8) + j / 8] >> (j % 8)) & 1) as u64);
             }
         }
-        permutation_rows(&mut values, WIDTH, inputs.repeat(ROWS / 8));
+        for i in 8..ROWS {
+            let q = inputs[i % 8];
+            inputs.push(q);
+        }
+        permutation_rows(&mut values, WIDTH, &inputs);
         let proof = prove(
             &prover_stark_config(),
             &PairSeedDeriveAir::default(),
-            RowMajorMatrix::new(values, WIDTH),
-            &self.inputs()?,
+            RowMajorMatrix::new(values.take(), WIDTH),
+            &public,
         )
         .map_err(|e| format!("pair proving error {e:?}"))?;
         postcard::to_allocvec(&proof).map_err(|e| e.to_string())

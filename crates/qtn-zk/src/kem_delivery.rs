@@ -8,7 +8,7 @@
 //! ```text
 //! (ssk, c_kem) = ML-KEM-768.Encaps_internal(ek_j, m_{i,j})
 //! aead_key     = SHA3-256("QTN-RESHARE-AEAD-KEY-V1|" || ssk || c_kem)
-//! aad          = "QTN-RESHARE-SUBSHARE-AAD-V1|" || key_slot || target_epoch || dealer_id || receiver_id || D_{i,j}
+//! aad          = "QTN-RESHARE-SUBSHARE-AAD-V2|" || rotation_id || key_slot || target_epoch || dealer_id || receiver_id || D_{i,j}
 //! c_sym        = ChaCha20Poly1305(aead_key, nonce=0, aad, pack(g_i(j)) || rho_{i,j})
 //! ct_{i->j}    = c_kem (1,088 B) || c_sym
 //! ```
@@ -213,6 +213,7 @@ fn derive_aead_key(ssk: &[u8; 32], kem_ct: &[u8; ML_KEM_768_CT_BYTES]) -> [u8; 3
 }
 
 fn build_subshare_aad(
+    rotation_id: &[u8; 32],
     key_slot_tag: u8,
     target_epoch: u64,
     dealer_id: u32,
@@ -220,7 +221,8 @@ fn build_subshare_aad(
     subshare_commitment: &[u8; 32],
 ) -> Vec<u8> {
     let mut aad = Vec::with_capacity(28 + 1 + 8 + 4 + 4 + 32);
-    aad.extend_from_slice(b"QTN-RESHARE-SUBSHARE-AAD-V1|");
+    aad.extend_from_slice(b"QTN-RESHARE-SUBSHARE-AAD-V2|");
+    aad.extend_from_slice(rotation_id);
     aad.push(key_slot_tag);
     aad.extend_from_slice(&target_epoch.to_be_bytes());
     aad.extend_from_slice(&dealer_id.to_be_bytes());
@@ -235,6 +237,7 @@ fn build_subshare_aad(
 /// Returns `(ciphertext_bytes, ciphertext_sha3_digest)`.
 #[allow(clippy::too_many_arguments)]
 pub fn encrypt_subshare_deterministic(
+    rotation_id: &[u8; 32],
     key_slot_tag: u8,
     profile: ShareProfile,
     target_epoch: u64,
@@ -267,6 +270,7 @@ pub fn encrypt_subshare_deterministic(
     aead_key.zeroize();
 
     let aad = build_subshare_aad(
+        rotation_id,
         key_slot_tag,
         target_epoch,
         dealer_id,
@@ -295,6 +299,7 @@ pub fn encrypt_subshare_deterministic(
 /// Receiver-side decryption and commitment verification of `ct_{i->j}` using `receiver_kem_dk`.
 #[allow(clippy::too_many_arguments)]
 pub fn decrypt_and_verify_subshare(
+    rotation_id: &[u8; 32],
     key_slot_tag: u8,
     profile: ShareProfile,
     target_epoch: u64,
@@ -335,6 +340,7 @@ pub fn decrypt_and_verify_subshare(
     aead_key.zeroize();
 
     let aad = build_subshare_aad(
+        rotation_id,
         key_slot_tag,
         target_epoch,
         dealer_id,
@@ -391,6 +397,7 @@ pub fn decrypt_and_verify_subshare(
 /// -> slash dealer). Returns `Err` only if on-chain `receiver_kem_ek` itself is malformed.
 #[allow(clippy::too_many_arguments)]
 pub fn replay_subshare_complaint(
+    rotation_id: &[u8; 32],
     key_slot_tag: u8,
     profile: ShareProfile,
     target_epoch: u64,
@@ -429,6 +436,7 @@ pub fn replay_subshare_complaint(
     aead_key.zeroize();
 
     let aad = build_subshare_aad(
+        rotation_id,
         key_slot_tag,
         target_epoch,
         dealer_id,
@@ -493,36 +501,43 @@ mod tests {
             let d = compute_subshare_commitment(slot, profile, 2, 1, 3, &coeffs, &salt).unwrap();
             let m = [0x77u8; 32];
 
-            let (ct, ct_digest) =
-                encrypt_subshare_deterministic(slot, profile, 2, 1, 3, &d, &ek, &m, &coeffs, &salt)
-                    .unwrap();
+            let (ct, ct_digest) = encrypt_subshare_deterministic(
+                &[4; 32], slot, profile, 2, 1, 3, &d, &ek, &m, &coeffs, &salt,
+            )
+            .unwrap();
             assert_eq!(ct.len(), expected_ciphertext_len(profile));
 
+            assert!(decrypt_and_verify_subshare(
+                &[5; 32], slot, profile, 2, 1, 3, &d, &ct_digest, &dk, &ct
+            )
+            .is_err());
             // Receiver decrypts and verifies exact commitment.
-            let (dec_coeffs, dec_salt) =
-                decrypt_and_verify_subshare(slot, profile, 2, 1, 3, &d, &ct_digest, &dk, &ct)
-                    .unwrap();
+            let (dec_coeffs, dec_salt) = decrypt_and_verify_subshare(
+                &[4; 32], slot, profile, 2, 1, 3, &d, &ct_digest, &dk, &ct,
+            )
+            .unwrap();
             assert_eq!(dec_coeffs, coeffs);
             assert_eq!(dec_salt, salt);
 
             // False complaint: on-chain replay returns Ok(true) -> slash receiver.
-            assert!(
-                replay_subshare_complaint(slot, profile, 2, 1, 3, &d, &ct_digest, &ek, &m, &ct)
-                    .unwrap()
-            );
+            assert!(replay_subshare_complaint(
+                &[4; 32], slot, profile, 2, 1, 3, &d, &ct_digest, &ek, &m, &ct
+            )
+            .unwrap());
 
             // Dealer fraud 1: wrong seed m -> Ok(false) -> slash dealer.
             let mut bad_m = m;
             bad_m[0] ^= 1;
-            assert!(
-                !replay_subshare_complaint(slot, profile, 2, 1, 3, &d, &ct_digest, &ek, &bad_m, &ct)
-                    .unwrap()
-            );
+            assert!(!replay_subshare_complaint(
+                &[4; 32], slot, profile, 2, 1, 3, &d, &ct_digest, &ek, &bad_m, &ct
+            )
+            .unwrap());
 
             // Dealer fraud 2: ciphertext encrypts wrong sub-share that does not open `d` -> Ok(false).
             let mut wrong_coeffs = coeffs.clone();
             wrong_coeffs[0] = (wrong_coeffs[0] + 1) % modulus;
             let (bad_ct, bad_ct_digest) = encrypt_subshare_deterministic(
+                &[4; 32],
                 slot,
                 profile,
                 2,
@@ -535,41 +550,39 @@ mod tests {
                 &salt,
             )
             .unwrap();
-            assert!(
-                !replay_subshare_complaint(
-                    slot,
-                    profile,
-                    2,
-                    1,
-                    3,
-                    &d,
-                    &bad_ct_digest,
-                    &ek,
-                    &m,
-                    &bad_ct,
-                )
-                .unwrap()
-            );
+            assert!(!replay_subshare_complaint(
+                &[4; 32],
+                slot,
+                profile,
+                2,
+                1,
+                3,
+                &d,
+                &bad_ct_digest,
+                &ek,
+                &m,
+                &bad_ct,
+            )
+            .unwrap());
 
             // Dealer fraud 3: tampered ciphertext byte -> Ok(false).
             let mut tampered = ct.clone();
             tampered[ML_KEM_768_CT_BYTES] ^= 0xFF;
             let tampered_digest: [u8; 32] = Sha3_256::digest(&tampered).into();
-            assert!(
-                !replay_subshare_complaint(
-                    slot,
-                    profile,
-                    2,
-                    1,
-                    3,
-                    &d,
-                    &tampered_digest,
-                    &ek,
-                    &m,
-                    &tampered,
-                )
-                .unwrap()
-            );
+            assert!(!replay_subshare_complaint(
+                &[4; 32],
+                slot,
+                profile,
+                2,
+                1,
+                3,
+                &d,
+                &tampered_digest,
+                &ek,
+                &m,
+                &tampered,
+            )
+            .unwrap());
         }
     }
 }

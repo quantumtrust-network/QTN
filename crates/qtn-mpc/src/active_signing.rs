@@ -292,6 +292,15 @@ impl<T: MpcTransport> Circuit<'_, T> {
             let points = Zeroizing::new(diffs.iter().map(|x| x.x).collect::<Vec<_>>());
             let opened = Zeroizing::new(self.p.open(&points)?);
             let beta = *self.inv.beta;
+            if self.pending.len() + diffs.len() > self.pending.capacity() {
+                // Allocation capacity is local and must never schedule a
+                // protocol round. Move into a larger guarded buffer and
+                // wipe the old allocation before releasing it.
+                let n = (self.pending.capacity() * 2).max(self.pending.len() + diffs.len());
+                let mut larger = Zeroizing::new(Vec::with_capacity(n));
+                larger.extend_from_slice(&self.pending);
+                self.pending = larger;
+            }
             self.pending.extend(
                 diffs
                     .iter()
@@ -544,6 +553,37 @@ pub struct Winner {
     ct: [Poly; K],
     ct0: [Poly; K],
 }
+fn valid_transcript(tr: &PqKeyTranscript) -> bool {
+    tr.t_full
+        .iter()
+        .all(|p| p.0.iter().all(|x| (0..Q).contains(x)))
+        && power2round_vec(&tr.t_full) == (tr.t1, tr.t0)
+        && pk_encode(&tr.rho, &tr.t1) == tr.pk_bytes
+        && compute_tr(&tr.pk_bytes) == tr.tr
+        && expand_a(&tr.rho) == tr.a_hat
+}
+
+fn validate_signing_input(d: &SigningDecision, tr: &PqKeyTranscript) -> Result<(), String> {
+    let slot = d.batch.attempt.order.key_slot;
+    let n = match slot {
+        qtn_core::committee::ThresholdKeySlot::Root => 16,
+        qtn_core::committee::ThresholdKeySlot::Ica => 13,
+        _ => return Err("not a signing key".into()),
+    };
+    if !(1..=6).any(|w| {
+        qtn_zk::threshold::batch_slots(slot.tag_byte(), w, d.batch.batch_idx)
+            .is_ok_and(|s| s == d.batch.slot_indices)
+    }) || tr.threshold != 2 * (n - 1) / 3 + 1
+        || tr.num_parties != n
+        || *d.batch.attempt.order.key_id
+            != hash("IssuerKey", &serde_bytes::Bytes::new(&tr.pk_bytes))?
+        || !valid_transcript(tr)
+    {
+        return Err("inconsistent signing transcript, issuer or slots".into());
+    }
+    Ok(())
+}
+
 impl Winner {
     /// Check the public key, internal transcript, context and exact message
     /// before recording a permit or opening any response.
@@ -554,11 +594,8 @@ impl Winner {
         ctx: &[u8],
     ) -> Result<(), String> {
         if ctx.len() > 255
-            || compute_tr(&tr.pk_bytes) != tr.tr
+            || !valid_transcript(tr)
             || compute_c_tilde(&compute_mu(&tr.tr, msg, ctx), &self.high) != self.challenge
-            || pk_encode(&tr.rho, &tr.t1) != tr.pk_bytes
-            || expand_a(&tr.rho) != tr.a_hat
-            || power2round_vec(&tr.t_full) != (tr.t1, tr.t0)
         {
             return Err("winner transcript or message mismatch".into());
         }
@@ -588,6 +625,7 @@ pub fn check_batch<T: MpcTransport>(
     inputs: Zeroizing<Vec<Vec<u64>>>,
 ) -> Result<Option<Winner>, String> {
     guarded(p, |p| {
+        validate_signing_input(d, tr)?;
         let decision = hash("SigningDecision", d)?;
         if inv.started
             || p.failed
@@ -651,7 +689,7 @@ pub fn check_batch<T: MpcTransport>(
 /// OpenWinner record after verifying the complete vote set.
 pub fn release_winner<T: MpcTransport>(
     p: &mut LocalMpcParticipant<T>,
-    inv: &Inventory,
+    inv: Inventory,
     w: Winner,
     votes: &Votes,
     tr: &PqKeyTranscript,
@@ -753,7 +791,9 @@ fn full_slot_over_nine_signed_links_checks_and_releases_one_winner() {
                     version: 21,
                     chain_id: "online-test".into(),
                     key_slot: ThresholdKeySlot::Ica,
-                    key_id: id,
+                    key_id: Id::new(
+                        hash("IssuerKey", &serde_bytes::Bytes::new(&tr.pk_bytes)).unwrap(),
+                    ),
                     call_id: 1,
                     enqueued_height: 1,
                     expires_at_height: 151,
@@ -777,6 +817,18 @@ fn full_slot_over_nine_signed_links_checks_and_releases_one_winner() {
         ready_root: id,
         previous_result_digest: id,
     };
+    validate_signing_input(&decision, &tr).unwrap();
+    for slots in [vec![], vec![0, 0], vec![1, 0], vec![18], (0..7).collect()] {
+        let mut corrupt = decision.clone();
+        corrupt.batch.slot_indices = slots;
+        assert!(validate_signing_input(&corrupt, &tr).is_err());
+    }
+    let mut bad_key = decision.clone();
+    bad_key.batch.attempt.order.key_id = id;
+    assert!(validate_signing_input(&bad_key, &tr).is_err());
+    let mut inconsistent = (*tr).clone();
+    inconsistent.tr[0] ^= 1;
+    assert!(validate_signing_input(&decision, &inconsistent).is_err());
     let session = hash("SigningDecision", &decision).unwrap();
     let (channels, receivers): (Vec<_>, Vec<_>) = (0..9).map(|_| channel()).unzip();
     let barrier = Arc::new(Barrier::new(9));
@@ -871,7 +923,7 @@ fn full_slot_over_nine_signed_links_checks_and_releases_one_winner() {
                 )
                 .collect();
             let out =
-                release_winner(&mut p, &inv, winner, &votes, &tr, msg, b"", |_| Ok(())).unwrap();
+                release_winner(&mut p, inv, winner, &votes, &tr, msg, b"", |_| Ok(())).unwrap();
             assert!(p.failed);
             assert!(p.round - before < 2048);
             if i == 1 {
@@ -1008,7 +1060,7 @@ fn release_mismatch_poisons_before_permit_or_io() {
         NoIo,
     )
     .unwrap();
-    let inv = Inventory {
+    let inventory = || Inventory {
         session,
         started: true,
         alpha: Zeroizing::new(Fq6::ZERO),
@@ -1033,7 +1085,7 @@ fn release_mismatch_poisons_before_permit_or_io() {
     };
     let err = release_winner(
         &mut p,
-        &inv,
+        inventory(),
         winner(),
         &Votes::new(),
         &tr,
@@ -1048,7 +1100,7 @@ fn release_mismatch_poisons_before_permit_or_io() {
     assert_eq!(p.round, 0);
     let err = release_winner(
         &mut p,
-        &inv,
+        inventory(),
         winner(),
         &Votes::new(),
         &tr,

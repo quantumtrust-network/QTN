@@ -1,8 +1,8 @@
 //! Finite-field and polynomial-evaluation algebra for dual-modulus accountable resharing
 //! and online signing dispute proofs:
 //! - `Fq6 = Z_q[u] / (u^6 - 7)` for FIPS 204 `ML-DSA-65` (`q = 8,380,417`; `q^6 ≈ 2^138.0`,
-//!   giving `> 130` bits of bivariate Schwartz-Zippel soundness in a single challenge).
-//! - `ZqC` (`Q_C = 2^52 - 4,095`) with 3 independent challenges (`> 131` bits soundness) for
+//!   see scripts/verify_lattice_security.py for degree-dependent algebraic errors).
+//! - `ZqC` (`Q_C = 2^52 - 4,095`) with 3 independent challenges for
 //!   `PQ-vetKD`.
 
 use crate::poseidon::{MLDSA_NUM_POLYS, Q_MLDSA, Q_VETKD, VETKD_NUM_POLYS};
@@ -12,7 +12,7 @@ use sha3::{Digest, Sha3_256};
 /// Sextic non-residue `w = 7` mod `q = 8,380,417` (`u^6 - 7` is irreducible over `F_q`).
 pub const FQ6_NONRESIDUE: u64 = 7;
 
-/// Number of independent scalar challenges over `Z_{Q_C}` for `PQ-vetKD` (`(274 / Q_C)^3 < 2^-131.7`).
+/// Number of independent scalar challenges over `Z_{Q_C}` for `PQ-vetKD` (resharing algebraic error `(275 / Q_C)^3 < 2^-131.6`).
 pub const VETKD_NUM_CHALLENGES: usize = 3;
 
 /// Base-26 split constant (`B = 2^26`) for 2-limb mod-`Q_C` arithmetic (`B^2 = 2^52 ≡ 4095 mod Q_C`).

@@ -52,3 +52,5 @@ cargo build --release -p qtn-node --bin qtn-signer
 ## [Threshold protocol 21](../../docs/threshold-protocol-21.md)
 
 `active` runs one holder per participant. Signing batches Beaver openings by layer, masks MAC residual checks and aborts on disagreement. The nine-party online test uses public offline test vectors. `active::ceremony` produces per-holder DKG shares and bound 18-slot nonce bundles. `binding` checks frozen offline inputs. `Prepared` consumes independent inventory once for its original group. Full distributed preprocessing cost remains an acceptance gate. The Profile P2 example retains its single-process model.
+
+Protocol 21 uses RS-consistent openings for random squares, short sampling flags and DKG public outputs. The offline folds and online signing retain separate authenticated checks. See [the protocol notes](../../docs/threshold-protocol-21.md#proof-error-estimates) for the assumptions and measurement limits.

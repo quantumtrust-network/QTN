@@ -45,6 +45,11 @@ impl<E: Context> IsolatedSignerVault<E> {
     ) -> Result<MlDsa65PrivateKey, String> {
         let call = auth.call()?;
         let e = call.execution().ok_or("missing authorization")?;
+        if self.using_staged
+            && e.self_test.as_ref().and_then(|t| t.rotation) != self.pending_rotation()?
+        {
+            return Err("candidate cannot process business orders".into());
+        }
         let id = self.data.node_id;
         if auth.action != action_digest(stage, id, &auth.expected)? {
             return Err("wrong signer action".into());
@@ -162,18 +167,6 @@ impl<E: Context> IsolatedSignerVault<E> {
             &mut os_seeded_rng(),
         )
     }
-    pub async fn send_batch(
-        &mut self,
-        auth: VerifiedOrder,
-        leaves: &[SlotLeaf],
-        paths: &[Vec<Id>],
-        revocations: &[qtn_core::x509::RevokedEntry],
-    ) -> Result<(SignedHeader, Vec<DirectedCiphertext>), String> {
-        let out = self.build_batch(&auth, leaves, paths, revocations).await?;
-        auth.call()?;
-        Ok(out)
-    }
-
     /// The process adapter obtains a second head after proving, before handing
     /// any delivery to its supervisor.
     pub(crate) async fn build_batch(
@@ -240,6 +233,12 @@ impl<E: Context> IsolatedSignerVault<E> {
             binding_digest: auth.expected,
         };
         if s.batch.batch_idx == 0 {
+            self.assign_bundle(
+                s.batch.bundle_id,
+                &e.context,
+                *s.batch.attempt.authorization_id,
+            )
+            .await?;
             self.record_authorized(frame).await?;
         } else if !s.participants.contains(&id) {
             // An S-only sender has no MPC decision in its journal. A fresh
@@ -284,21 +283,24 @@ impl<E: Context> IsolatedSignerVault<E> {
 
     /// Never reveal to a coordinator based on an unsigned request. Authenticate
     /// the complaint, the exact retained path and the current authorization.
-    pub async fn answer_delivery(
-        &mut self,
-        auth: VerifiedOrder,
+    pub(crate) fn answer_delivery(
+        &self,
+        s: &qtn_core::threshold::SigningAttempt,
+        members: &BTreeMap<u32, qtn_core::committee::L2SignerRegistration>,
         header: Id,
         delivery: DirectedCiphertext,
         complaint: ByteBuf,
     ) -> Result<qtn_core::threshold_history::Replay, String> {
-        let key = self.pin(&auth, "AnswerDelivery").await?;
-        let s = auth
-            .call()?
-            .execution()
-            .and_then(|e| e.signing.as_ref())
-            .ok_or("missing batch")?;
+        let key = MlDsa65PrivateKey::from_seed_bytes(*self.data.auth_sk_seed);
+        let (&sender, _) = members
+            .iter()
+            .find(|(_, r)| &*r.auth_pk == key.raw_pk_bytes())
+            .ok_or("unknown historical sender")?;
         let j = delivery.receiver;
-        let member = auth.members.get(&j).ok_or("unknown recipient")?;
+        if sender == j || !s.manifest.holders.contains(&sender) {
+            return Err("invalid delivery parties".into());
+        }
+        let member = members.get(&j).ok_or("unknown recipient")?;
         let message = Id::new(hash(
             "CiphertextDoesNotOpen",
             &(header, j, &delivery.ciphertext),
@@ -312,12 +314,8 @@ impl<E: Context> IsolatedSignerVault<E> {
         )?;
         let seed = Id::new(*self.open_complaint(s, header, &delivery)?);
         let digest = hash("DeliveryResponse", &(message, seed))?;
-        let response = sign_threshold_vote(
-            self.data.node_id,
-            "DeliveryResponse",
-            &digest,
-            key.raw_sk_bytes(),
-        )?;
+        let response =
+            sign_threshold_vote(sender, "DeliveryResponse", &digest, key.raw_sk_bytes())?;
         Ok(qtn_core::threshold_history::Replay {
             delivery,
             complaint,
@@ -356,6 +354,12 @@ impl<E: Context> IsolatedSignerVault<E> {
                 return Err("missing local send barrier".into());
             }
             if s.batch.batch_idx == 0 {
+                self.assign_bundle(
+                    s.batch.bundle_id,
+                    &e.context,
+                    *s.batch.attempt.authorization_id,
+                )
+                .await?;
                 self.record_authorized(ConsumedNonceFrame {
                     kind: Kind::Reserve,
                     bitmap: 0,
@@ -503,18 +507,21 @@ impl<E: Context> IsolatedSignerVault<E> {
             inputs.insert(h.sender, opened);
         }
         let digest = hash("DeliveryReady", &(&s.batch, id, &headers))?;
-        // One complete ready row per batch. Never sign conflicting coverage after restart.
-        self.record_authorized(ConsumedNonceFrame {
-            kind: Kind::Ready,
-            key_slot: e.context.key_slot,
-            epoch: self.data.epoch,
-            primary_id: s.batch.bundle_id,
-            sub_slot: s.batch.batch_idx,
-            bitmap: 0,
-            key_id: *e.context.key_id,
-            request_digest: *e.context.request_digest,
-            binding_digest: digest,
-        })
+        // Each sender digest is write-once. Replays may add senders, never remove or replace one.
+        self.confirm_headers(
+            ConsumedNonceFrame {
+                kind: Kind::Ready,
+                key_slot: e.context.key_slot,
+                epoch: self.data.epoch,
+                primary_id: s.batch.bundle_id,
+                sub_slot: s.batch.batch_idx,
+                bitmap: 0,
+                key_id: *e.context.key_id,
+                request_digest: *e.context.request_digest,
+                binding_digest: digest,
+            },
+            &headers,
+        )
         .await?;
         auth.call()?;
         let signature = sign_threshold_vote(id, "DeliveryReady", &digest, key.raw_sk_bytes())?;
@@ -717,16 +724,13 @@ impl<E: Context> IsolatedSignerVault<E> {
         }
     }
 
-    /// Opening requires a separate fresh authorization. Even if verification
-    /// or the last MAC check fails, a synced permit can never be exercised twice.
-    pub async fn release_checked<T: MpcTransport>(
-        &mut self,
-        auth: VerifiedOrder,
-        mut checked: CheckedWinner<T>,
+    pub(crate) fn validate_winner<T: MpcTransport>(
+        &self,
+        auth: &VerifiedOrder,
+        checked: &CheckedWinner<T>,
         tr: &PqKeyTranscript,
         votes: &Votes,
-    ) -> Result<(qtn_core::signer::CombinedThresholdSignature, ByteBuf), String> {
-        let key = self.pin(&auth, "OpenWinner").await?;
+    ) -> Result<(), String> {
         let lock = auth
             .call()?
             .execution()
@@ -762,6 +766,24 @@ impl<E: Context> IsolatedSignerVault<E> {
                 &member.auth_pk,
             )?;
         }
+        Ok(())
+    }
+
+    /// Opening requires a separate fresh authorization. Even if verification
+    /// or the last MAC check fails, a synced permit can never be exercised twice.
+    pub async fn release_checked<T: MpcTransport>(
+        &mut self,
+        auth: VerifiedOrder,
+        mut checked: CheckedWinner<T>,
+        tr: &PqKeyTranscript,
+        votes: &Votes,
+    ) -> Result<(qtn_core::signer::CombinedThresholdSignature, ByteBuf), String> {
+        let key = self.pin(&auth, "OpenWinner").await?;
+        self.validate_winner(&auth, &checked, tr, votes)?;
+        let lock = &checked.decision;
+        let digest = hash("SigningDecision", lock)?;
+        let slot = checked.winner.slot;
+        let open = checked.winner.digest()?;
         let c = &lock.batch.attempt.order;
         let decision = ConsumedNonceFrame {
             kind: Kind::Decision,
@@ -785,7 +807,7 @@ impl<E: Context> IsolatedSignerVault<E> {
         .await?;
         let result = release_winner(
             &mut checked.participant,
-            &checked.inventory,
+            checked.inventory,
             checked.winner,
             votes,
             tr,

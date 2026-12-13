@@ -224,7 +224,19 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
         }
         Err("square rejection budget exhausted".into())
     }
-    fn short<F: Prime>(&mut self, alpha: F, n: usize) -> Result<Zeroizing<Vec<F>>, String> {
+    // Public DKG samples/outputs are opened with the same signed, full
+    // degree-f RS consistency checks as random squares. Do not authenticate
+    // a value from scratch immediately before testing its own opening.
+    fn open_public<F: Prime>(&mut self, values: &[F]) -> Result<Vec<u64>, String> {
+        let mut out = Vec::with_capacity(values.len());
+        for row in values.chunks((256 * 1024 - 32) / F::SIZE) {
+            for v in self.open(row)? {
+                out.push(v.only_base()?);
+            }
+        }
+        Ok(out)
+    }
+    fn short<F: Prime>(&mut self, n: usize) -> Result<Zeroizing<Vec<F>>, String> {
         let mut out = Zeroizing::new(Vec::with_capacity(n));
         let one = F::at(1);
         let mut remaining = 4 * n + 64;
@@ -256,8 +268,7 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
                     .collect::<Vec<_>>(),
             );
             let invalid = self.raw_products(&pairs)?;
-            let auth = self.authenticate_row(alpha, &invalid)?;
-            let flags = self.open_row(alpha, &auth)?;
+            let flags = self.open_public(&invalid)?;
             for (b, flag) in bits.chunks_exact(4).zip(flags) {
                 if flag > 1 {
                     return Err("invalid sampling flag".into());
@@ -277,10 +288,9 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
     fn signing_key(
         &mut self,
         plan: &Plan,
-        alpha: Fq6,
         rho: Hash,
     ) -> Result<(KeyOutput, Zeroizing<Vec<u64>>, Hash), String> {
-        let low = self.short(alpha, (K + L) * 256)?;
+        let low = self.short::<Fq6>((K + L) * 256)?;
         let s1 = Zeroizing::new(std::array::from_fn::<_, L, _>(|i| {
             Poly(std::array::from_fn(|j| low[i * 256 + j].limb() as i32))
         }));
@@ -291,8 +301,7 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
                 .map(|i| Fq6::base(applied[i / 256].0[i % 256] as u64).add(low[L * 256 + i]))
                 .collect::<Vec<_>>(),
         );
-        let auth = self.authenticate_row(alpha, &t)?;
-        let raw = self.open_row(alpha, &auth)?;
+        let raw = self.open_public(&t)?;
         let t_full =
             std::array::from_fn(|i| Poly(std::array::from_fn(|j| raw[256 * i + j] as i32)));
         let (t1, t0) = power2round_vec(&t_full);
@@ -325,11 +334,10 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
     }
     fn vetkd_key(
         &mut self,
-        alpha: Qc3,
         rho: Hash,
     ) -> Result<(KeyOutput, Zeroizing<Vec<u64>>, Hash), String> {
         const W: usize = 10 * 256;
-        let low = self.short(alpha, 4 * W)?;
+        let low = self.short::<Qc3>(4 * W)?;
         let a = expand_matrix_ntt_qc::<10, 10>(&rho, b"QTN-IBE-MASTER-A-V3/");
         let mut public = Vec::new();
         for half in 0..2 {
@@ -346,8 +354,7 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
                     .map(|i| Qc3::base(y[i / 256].0[i % 256] as u64).add(low[(2 + half) * W + i]))
                     .collect::<Vec<_>>(),
             );
-            let auth = self.authenticate_row(alpha, &masked)?;
-            let raw = self.open_row(alpha, &auth)?;
+            let raw = self.open_public(&masked)?;
             public.push(
                 raw.chunks_exact(256)
                     .map(|v| WirePoly64(v.iter().map(|&x| x as i64).collect()))
@@ -427,6 +434,67 @@ struct Bound {
 impl<T: MpcTransport> LocalMpcParticipant<T> {
     // Chunked broadcasts remain committing and transcript-ordered. Only the
     // final proof can vary in length; every other shape follows the plan.
+    fn gather_folds(
+        &mut self,
+        kind: crate::wire::FoldedDeal,
+        values: &[u64],
+    ) -> Result<BTreeMap<u32, crate::wire::Assembly>, String> {
+        use crate::wire::{Assembly, Fragment, FRAGMENT_BYTES};
+        // At most one sender/recipient object per roster entry. Both
+        // outbound and inbound buffers have independent fixed bounds.
+        if self.ids.len() * kind.bytes() > 32 * 1024 * 1024 {
+            return Err("fold buffer budget".into());
+        }
+        let bytes = kind.pack(values)?;
+        let root = Tree::new(
+            "OfflineFragments",
+            &bytes
+                .chunks(FRAGMENT_BYTES)
+                .map(|c| c.to_vec())
+                .collect::<Vec<_>>(),
+        )?
+        .root();
+        let roots = self.gather(&root[..])?;
+        let mut incoming = BTreeMap::new();
+        let mut outgoing = Vec::new();
+        for &id in &self.ids {
+            incoming.insert(
+                id,
+                Assembly::new(
+                    self.session,
+                    id,
+                    self.id,
+                    kind,
+                    roots[&id]
+                        .as_slice()
+                        .try_into()
+                        .map_err(|_| "bad fold root")?,
+                    std::time::Duration::from_secs(180),
+                )?,
+            );
+            outgoing.push(
+                Fragment::split(self.session, self.id, id, kind, &bytes, &self.sk)?.into_iter(),
+            );
+        }
+        for _ in 0..kind.bytes().div_ceil(FRAGMENT_BYTES) {
+            let send = outgoing
+                .iter_mut()
+                .map(|row| {
+                    postcard::to_allocvec(&row.next().ok_or("missing fold fragment")?)
+                        .map(Zeroizing::new)
+                        .map_err(|e| e.to_string())
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let rows = self.exchange(21, 9, send)?;
+            for (&id, body) in self.ids.iter().zip(rows) {
+                incoming
+                    .get_mut(&id)
+                    .ok_or("bad dealer")?
+                    .accept(&body, &self.keys[&id])?;
+            }
+        }
+        Ok(incoming)
+    }
     fn gather(&mut self, bytes: &[u8]) -> Result<BTreeMap<u32, Vec<u8>>, String> {
         let mut out: BTreeMap<_, _> = self
             .ids
@@ -578,7 +646,10 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
         }
         let p = F::P;
         let masks = self.random_base::<F>(MASKS * width)?;
-        low.extend(masks.iter().map(|x| x.limb()));
+        let mut all = Zeroizing::new(Vec::with_capacity(low.len() + masks.len()));
+        all.extend_from_slice(&low);
+        all.extend(masks.iter().map(|x| x.limb()));
+        low = all;
         // Authenticate independently of any openings or challenge weights.
         let auth = self.authenticate_row(
             alpha,
@@ -669,8 +740,13 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
         }
         coeff.zeroize();
         let mut dealers = BTreeMap::new();
-        for (i, b) in self.gather(&pack(&g))? {
-            let mut poly = unpack(&b, g.len(), p)?;
+        let kind = match plan.slot {
+            Slot::Root => crate::wire::FoldedDeal::Root,
+            Slot::Ica => crate::wire::FoldedDeal::Ica,
+            Slot::VetKd => crate::wire::FoldedDeal::VetKd,
+        };
+        for (i, assembly) in self.gather_folds(kind, &g)? {
+            let mut poly = Zeroizing::new(kind.unpack(&assembly.finish()?)?);
             let fold_recv = fold(&points[&i], width, &theta, p);
             for (chunk, want) in poly
                 .chunks_exact(degree * width)
@@ -783,7 +859,7 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
         let rho = self.coin(21)?.random();
         let (public, mut bound) = if plan.slot == Slot::VetKd {
             let alpha = self.random_shares::<Qc3>(1)?[0];
-            let (public, low, digest) = self.vetkd_key(alpha, rho)?;
+            let (public, low, digest) = self.vetkd_key(rho)?;
             (
                 public,
                 self.bind(plan, io, alpha, low, Id::new(digest), journal)
@@ -791,7 +867,7 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
             )
         } else {
             let alpha = self.random_shares::<Fq6>(1)?[0];
-            let (public, low, digest) = self.signing_key(plan, alpha, rho)?;
+            let (public, low, digest) = self.signing_key(plan, rho)?;
             (
                 public,
                 self.bind(plan, io, alpha, low, Id::new(digest), journal)
@@ -859,6 +935,9 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
                     book.peer_seeds.insert(j, *seed);
                 }
                 for (i, bytes) in self.gather(&roots)? {
+                    if bytes.len() != 32 * (self.ids.len() - 1) {
+                        return Err("invalid pair root row".into());
+                    }
                     for (&j, digest) in self
                         .ids
                         .iter()
@@ -867,6 +946,7 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
                     {
                         let index = (i.min(j), i.max(j));
                         let root = Id::new(digest.try_into().unwrap());
+                        let _ = qtn_zk::poseidon::bytes_to_digest(&root)?;
                         if pair_roots.insert(index, root).is_some_and(|v| v != root) {
                             return Err("pair root disagreement".into());
                         }

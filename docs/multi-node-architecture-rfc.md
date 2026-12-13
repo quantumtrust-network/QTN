@@ -3,7 +3,7 @@
 **[English](multi-node-architecture-rfc.md) | [简体中文](multi-node-architecture-rfc.zh-CN.md)** · [Whitepaper](whitepaper.md) · [Blueprint](blueprint.md) · [Governance & Roles](governance-and-roles.md) · [User Guide](user-guide.md) · [AccountId Spec](account-id-design.md) · [API Reference](api-reference.md)
 
 - **Status**: **Implemented (M1, M2, M3 & M4 Completed on `main`)** — Ready for First Public Multi-Host Testnet Launch (External Audit & Track A HSM/CCADB Certification Gate Mainnet)
-- **Baseline**: `qtn-core v0.5.0` + `qtn-zk v0.5.0` + `qtn-mpc v0.5.0` + `qtn-node v0.5.0` (`STORAGE_SCHEMA_VERSION = 14`, [RFC-002](storage-architecture-rfc.md) Four-Pillar Storage)
+- **Baseline**: `qtn-core v0.5.0` + `qtn-zk v0.5.0` + `qtn-mpc v0.5.0` + `qtn-node v0.5.0` (`STORAGE_SCHEMA_VERSION = 15`, [RFC-002](storage-architecture-rfc.md) Four-Pillar Storage)
 - **Core Stack**:
   - **Zero-Knowledge Proofs**: **Plonky3** (pure-Rust native AIR STARKs over Goldilocks + Poseidon2; post-quantum, transparent, no trusted setup)
   - **Multi-Host BFT Consensus, P2P & Storage**: **Commonware `2026.11.0`** (`commonware-consensus::simplex`, `commonware-p2p`, `commonware-runtime` deterministic + `storage::faulty` simulator, `commonware-storage` four-pillar `qmdb::current` + `mmb::full` + `archive` + `fixed::Journal`)
@@ -63,7 +63,7 @@ sequenceDiagram
     Note over Old,New: Phase 1 — Dealing & Plonky3 Linear Binding (first t valid dealings form S_old)
     Old->>Old: Sample deg(g_i) <= t'-1 with g_i(0) = s_{1,i}
     Old->>Old: Compute D_{i,j} = Poseidon2(g_i(j) || rho_{i,j}) and ct_{i->j} via ML-KEM.Encaps_internal(ek_j, m_{i,j})
-    Old->>Chain: SubmitReshareDealing(epoch, {D_{i,j}}, {ct_{i->j}}, pi_deal_i) [COSE_Sign1]
+    Old->>Chain: SubmitReshareDealing(rotation_id, epoch, {D_{i,j}}, {ct_{i->j}}, pi_deal_i) [COSE_Sign1]
     Chain->>Chain: Verify pi_deal_i: (1) g_i(0) opens C_i^(e), (2) deg(g_i) <= t'-1, (3) D_{i,j} = Poseidon2(g_i(j) || rho_{i,j})
     Note over Chain: Lock S_old once t valid dealings land (tolerates up to f offline/malicious old dealers)
 
@@ -73,11 +73,11 @@ sequenceDiagram
     alt Happy path (all shares match)
         Note over New: Proceed directly to Phase 3
     else Mismatch detected (identifiable abort & slashing)
-        New->>Chain: FileReshareComplaint(epoch, dealer=i, receiver=j) [COSE_Sign1]
-        Old->>Chain: RespondReshareComplaint(epoch, j, m_{i,j})
+        New->>Chain: FileReshareComplaint(rotation_id, epoch, dealer=i, receiver=j) [COSE_Sign1]
+        Old->>Chain: RespondReshareComplaint(rotation_id, epoch, j, m_{i,j})
         Chain->>Chain: Replay ML-KEM.Encaps_internal(ek_j, m_{i,j}), check ct_{i->j}, decrypt, check D_{i,j}
         alt Replay succeeds (ciphertext was valid)
-            Chain->>Chain: Slash(j) for a proven false claim
+            Chain->>Chain: Abort without penalizing j. Delivery cannot be proven.
         else Replay proves a malformed opening
             Chain->>Chain: Slash(i) — bad dealing ciphertext (50% burn / 50% INSURANCE_POOL)
         end
@@ -87,12 +87,12 @@ sequenceDiagram
     Note over Old,New: Phase 3 — New-Epoch Accumulation & Commitment
     New->>New: Compute s'_{1,j} = sum_{i in S_old} lambda_i * g_i(j) mod q
     New->>New: Compute C_j^(e+1) = Poseidon2(e+1 || j || s'_{1,j} || rho'_j)
-    New->>Chain: CommitResharedEpoch(epoch+1, C_j^(e+1), pi_acc_j) [COSE_Sign1]
+    New->>Chain: CommitResharedEpoch(rotation_id, epoch+1, C_j^(e+1), pi_acc_j) [COSE_Sign1]
     Chain->>Chain: Verify pi_acc_j: Lagrange sum of openings of {D_{i,j}} opens C_j^(e+1)
 
     Note over Old,New: Phase 4 — Activation Gate & Old-Epoch Erasure
     New->>New: Negotiate fresh pairwise PRF seeds, drain old pre-signature stash, run 1 test signature (fips204 verify)
-    New->>Chain: ActivateResharedEpoch(epoch+1, test_sig)
+    New->>Chain: ActivateResharedEpoch(rotation_id, epoch+1, test_sig)
     Old->>Old: Zeroize epoch e shares and retired WAL state
 ```
 
@@ -105,7 +105,7 @@ sequenceDiagram
    - Dealers encrypt sub-shares deterministically from a 32-byte seed $m_{i,j}$:
      $$(K_{i,j},\; c_{\text{kem}}) = \mathsf{ML\text{-}KEM\text{-}768.Encaps\_internal}(ek_j,\; m_{i,j}), \quad c_{\text{sym}} = \mathsf{AEAD\_Enc}\big(K_{i,j},\; \text{nonce}=0,\; \text{aad}=(e,i,j,D_{i,j}),\; g_i(j)\|\rho_{i,j}\big)$$
    - Each encrypted sub-share is `~4.8 KB` (`1,088 B` KEM ciphertext + `3,680 B` share + `32 B` salt + `16 B` tag), totaling `~62 KB` per dealer for $n' = 13$. (On-chain bandwidth can be further trimmed by posting only `H(ct_{i->j})` in Phase 1, delivering `ct_{i->j}` over P2P, and forcing on-chain publication only on a data-availability challenge.)
-   - For a signed complaint and answer, replay the one-time 32-byte encapsulation seed against the original ciphertext, recipient key and commitment. A provably false complaint or invalid answer can be attributed to its signer.
+   - For a signed complaint and answer, replay the one-time 32-byte encapsulation seed against the original ciphertext, recipient key and commitment. A valid opening cannot establish delivery. Abort and retry with fresh material. A proven invalid opening is attributable to its dealer.
    - A stalled ceremony can abort without penalties. Discard its secret material. A new attempt needs fresh consent and polynomials. Recovery requires enough eligible participants and eventual communication.
 3. **Non-Interactive Evolution Path (PQ-NiDKG)**:
    - Adding 13 lightweight RLWE encryptions + Poseidon2 stream-cipher constraints directly inside $\pi^{\text{deal}}_i$ can later eliminate Phase 2 complaints completely without altering on-chain commitments or epoch state transitions.
@@ -116,10 +116,10 @@ Standardizing on **Plonky3** over the 64-bit **Goldilocks** field ($p = 2^{64} -
 
 | Circuit in `crates/qtn-zk` | Frequency | Purpose | Measured / Target Cost Envelope |
 | :--- | :--- | :--- | :--- |
-| **`ReshareDealAir` & `ReshareAccAir`** *(Shipped in M2)* | Infrequent (committee rotation) | Verifiable `ML-DSA-65` ($q$, $\mathbb{F}_{q^6}$) and `PQ-vetKD` ($Q_C$, 3-challenge) committee resharing with full ZK hiding (`HidingFriPcs`, 128-bit conjectured FRI soundness) | **Measured (`--release`)**: `ML-DSA-65` `0.34–0.76 s` prove · `6–7 ms` verify · `~191–206 KB`; `PQ-vetKD` `1.3–2.6 s` prove · `8–9 ms` verify · `~242–255 KB` (`MAX_RESHARE_PAYLOAD_BYTES = 512 KiB`) |
+| **`ReshareDealAir` & `ReshareAccAir`** *(Shipped in M2)* | Infrequent (committee rotation) | Verifiable `ML-DSA-65` ($q$, $\mathbb{F}_{q^6}$) and `PQ-vetKD` ($Q_C$, 3-challenge) committee resharing with full ZK hiding (`HidingFriPcs`, separately estimated FRI error) | **Measured (`--release`)**: `ML-DSA-65` `0.34–0.76 s` prove · `6–7 ms` verify · `~191–206 KB`; `PQ-vetKD` `1.3–2.6 s` prove · `8–9 ms` verify · `~242–255 KB` (`MAX_RESHARE_PAYLOAD_BYTES = 512 KiB`) |
 | **`SignDisputeAir` (On-Demand)** *(Circuit M2; online P2P & on-chain pipeline completed in M3)* | Fault-only (triggered by Slot-0 `HighBits` check) | Closes the compensated-tampering attribution gap in [signer.rs](../crates/qtn-core/src/signer.rs) with **0 ms happy-path overhead** | **Measured (`--release`)**: `0 ms` normal path · `~0.3 s` prove · `~7 ms` verify · `~195 KB` only on fault |
-| **`VetKdCiphertextAir`** *(Shipped in M4)* | Per `PQ-vetKD` derivation (client-side) | Replaces the legacy relaxed Fiat-Shamir proof in [pq_vetkd.rs](../crates/qtn-core/src/pq_vetkd.rs) with an exact `||(r, e₁)||∞ <= 3` tight range + `A^T r + e₁ ≡ u` STARK (`> 128.9`-bit SZ + `128`-bit ZK FRI), closing both zero-mask and cosine-eigenvector attacks | **Measured (`--release`)**: `~0.90 s` client prove · `~9 ms` replica verify · `~232 KB` |
-| **`FinalityAggregateAir`** *(Shipped in M4)* | Optional (light-client checkpoints) | Compresses `43-of-64` post-quantum WOTS-C finality checkpoint signatures (`> 171`-bit RLC + `128`-bit compact FRI) below `43` raw `ML-DSA-65` votes (`142 KB`) into a single STARK verified in milliseconds | **Measured (`--release`)**: `~1.58 s` async prove · `~3 ms` verify · `~88.6 KB` (`37.7%` smaller than `43 × ML-DSA-65`) |
+| **`VetKdCiphertextAir`** *(Shipped in M4)* | Per `PQ-vetKD` derivation (client-side) | Replaces the legacy relaxed Fiat-Shamir proof in [pq_vetkd.rs](../crates/qtn-core/src/pq_vetkd.rs) with an exact `||(r, e₁)||∞ <= 3` tight range + `A^T r + e₁ ≡ u` STARK (`> 128.9`-bit SZ + ZK FRI), closing both zero-mask and cosine-eigenvector attacks | **Measured (`--release`)**: `~0.90 s` client prove · `~9 ms` replica verify · `~232 KB` |
+| **`FinalityAggregateAir`** *(Shipped in M4)* | Optional (light-client checkpoints) | Compresses `43-of-64` post-quantum WOTS-C finality checkpoint signatures (`> 171`-bit RLC + compact FRI) below `43` raw `ML-DSA-65` votes (`142 KB`) into a single STARK verified in milliseconds | **Measured (`--release`)**: `~1.58 s` async prove · `~3 ms` verify · `~88.6 KB` (`37.7%` smaller than `43 × ML-DSA-65`) |
 
 #### Slot-0 diagnostics in the simulator
 
@@ -226,13 +226,13 @@ The monolithic `qtn-core` daemon splits into three independent binaries with str
    - Keeps only the latest `512` finalized blocks (and bounded `finalized_digests` / mempool) in memory; every finalized Simplex block and its finality certificate is archived in `QMDB` by height and digest, so `CH_BACKFILL` peers and `GET /rpc/block/{height}` can fetch any finalized block. A validator more than `32` blocks behind its peers catches up with rotating multi-peer `RequestFinalized` → `FinalizedBatch` batches (up to `64` soft / `256` hard blocks, ending at a block finalized by its own certificate), checking the certificate and the parent-digest chain from its own finalized tip and re-executing every block before committing, while archive read replies run concurrently with commit priority so read floods cannot starve finality persistence.
    - Verifies signed dACME evidence using keys pinned independently of the validator and L2 rosters. The signed public genesis specifies the attestor keys.
 2. **`qtn-signer` (L2 Threshold Signing & `PQ-vetKD` Replica)**:
-   - Stores one encrypted `QTNVLT21` vault in Commonware metadata and a 128-byte fixed-frame journal. Initialization creates identity and transport keys. An initialized vault alone has no active share.
+   - Stores separate encrypted `QTNVLT21` active and candidate payloads (version 22) in Commonware metadata and a 128-byte fixed-frame journal. Initialization creates identity and transport keys. An initialized vault alone has no active share.
    - The daemon serves status. The worker library verifies current authorization, dACME, CAA and the exact TBS before releasing a share. Network scheduling and full distributed preprocessing remain open.
 3. **`qtn-gateway` (stateless proxy)**
    - Forwards the implemented chain and proof routes, including `/chain/threshold/*`. The complete local ACME and PKI surface runs in the isolated `qtn-core` simulator.
    - Holds zero private key shares, generates zero plaintext nonces, and cannot execute privileged `SystemOp` mutations; any number of stateless gateways can be deployed horizontally.
 
-### 4.3 On-Chain Committee Epoch & Slashing State Machine (`STORAGE_SCHEMA_VERSION = 14`)
+### 4.3 On-Chain Committee Epoch & Slashing State Machine (`STORAGE_SCHEMA_VERSION = 15`)
 
 `QuantumTrustChain` tracks a unified `CommitteeEpochState` for each managed threshold key slot (`Root`, `ICA`, `VetKD`), committed inside `aux_root` and fully deterministic under `replay_block` and `replay_simplex_block`:
 
@@ -241,10 +241,10 @@ The monolithic `qtn-core` daemon splits into three independent binaries with str
 - **New `SystemPrimitivePayload` Transactions** (all `COSE_Sign1`-signed by registered validator/signer accounts):
   1. `RegisterL2Signer { auth_pk, kem_ek, endpoint_hint }` (enforces `locked_bond_uqtn >= MIN_L2_SIGNER_BOND_UQTN` and 28-day unbonding cooldown);
   2. `ProposeCommitteeRotation { key_slot, target_members, new_threshold, consent }`
-  3. `SubmitReshareDealing { key_slot, epoch, d_commitments, ct_digests_or_cts, deal_stark_proof }`;
-  4. `FileReshareComplaint { key_slot, epoch, dealer_id, receiver_id }` and `RespondReshareComplaint { key_slot, epoch, receiver_id, kem_seed_m }`;
-  5. `CommitResharedEpoch { key_slot, epoch_next, new_share_commitment, acc_stark_proof }`;
-  6. `ActivateResharedEpoch { key_slot, epoch_next, test_msg_sig }`;
+  3. `SubmitReshareDealing { key_slot, rotation_id, epoch, d_commitments, ct_digests_or_cts, deal_stark_proof }`;
+  4. `FileReshareComplaint { key_slot, rotation_id, epoch, dealer_id, receiver_id }` and `RespondReshareComplaint { key_slot, rotation_id, epoch, receiver_id, kem_seed_m }`;
+  5. `CommitResharedEpoch { key_slot, rotation_id, epoch_next, new_share_commitment, acc_stark_proof }`;
+  6. `ActivateResharedEpoch { key_slot, rotation_id, epoch_next, test_msg_sig }`;
   7. `SubmitSigningFraudProof { bundle_id, slot_idx, culprit_account, evidence }` (`BundleEquivocation`, `PairwiseMaskForgery`, `L1ConsensusEquivocation`; replay protection keys each offense only by the fields its evidence binds, so relabelled evidence cannot slash twice);
   8. `OpenSigningDispute`, `RespondSigningDispute` and `FinalizeSigningDispute` remain available for the reference protocol. A timeout closes the dispute without penalizing absent signers. `ReportThresholdFraud` carries signed headers, anchored ML-DSA or vetKD proof violations, pair conflicts or verified delivery evidence for protocol 21.
 - The ledger verifies evidence against the recorded committee and deduplicates proven offenses. A proven slash is split equally between burning and `INSURANCE_POOL`.
@@ -280,3 +280,5 @@ flowchart LR
 | **Accountable Resharing** | Plonky3 Hash-Committed ZK-VSR + FIPS 203 `ML-KEM.Encaps_internal` deterministic dispute slashing | None (FIPS 203/204 finalized) |
 | **Dealerless Nonce & Rejection** | `crates/qtn-mpc` (`arXiv:2601.20917` Profile P2 offline MPC + private rejection; no TEE dependency) | None (pure software; third-party audit gates mainnet) |
 | **Public Testnet Launch Gate** | Complete M1–M4 and pass deterministic + live multi-host Byzantine fault suites | None |
+
+Protocol 21 binds the rotation ID in signed resharing operations, dealing and accumulation transcripts and delivery AAD. Use fresh partitions. See [rotation and evidence rules](threshold-protocol-21.md).

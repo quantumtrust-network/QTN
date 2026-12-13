@@ -124,6 +124,26 @@ pub struct AuthorizedOrderSpec {
     pub previous_identities: Vec<Option<crate::identity::IdentityRegistration>>,
 }
 
+/// Resolve only against canonical SANs. URI identifiers (including
+/// account IDs and paths) keep their case-sensitive bytes.
+pub fn subject_common_name(cn: &str, dns: &[String], uris: &[String]) -> Result<String, String> {
+    if let Some(first) = dns.first() {
+        let name = if cn.is_empty() {
+            first.clone()
+        } else {
+            cn.to_ascii_lowercase()
+        };
+        if dns.contains(&name) {
+            return Ok(name);
+        }
+    } else if let Some(first) = uris.first() {
+        if cn.is_empty() || cn == first {
+            return Ok(first.clone());
+        }
+    }
+    Err("subject CN must match an authorized SAN".into())
+}
+
 /// Return the exact set requiring dACME proof. A URI host need not be
 /// emitted as a DNS SAN. Account and opaque URIs carry no DNS authority.
 pub fn required_domains(
@@ -195,11 +215,7 @@ impl AuthorizedOrderSpec {
             || email != self.email_sans
             || uri != self.uri_sans
             || self.previous_identities.len() != uri.len()
-            || if dns.is_empty() {
-                self.common_name != uri[0]
-            } else {
-                !dns.contains(&self.common_name)
-            }
+            || subject_common_name(&self.common_name, &dns, &uri)? != self.common_name
             || !matches!(self.validity_days, 7 | 90)
             || r.status != (CertLifecycleStatus::PendingIssuance { call_id: call })
             || r.serial_bytes.as_slice() != serial
@@ -472,4 +488,18 @@ fn newer_revocation_changes_next_crl_but_preserves_frozen_snapshot() {
     let next = CrlOrder::prepare(&issuer, [42; 20], 1_750_000_012, 2, &entries).unwrap();
     assert_ne!(c.tbs_sha256, next.tbs_sha256);
     assert!(CrlOrder::prepare(&issuer, [42; 20], 1_750_000_012, 0, &entries).is_err());
+}
+
+#[test]
+fn subject_names_preserve_account_and_uri_case() {
+    let uri = vec!["qtn://AbCdefGhijKlMnopqRsTuQ/Path".to_owned()];
+    assert_eq!(subject_common_name("", &[], &uri).unwrap(), uri[0]);
+    assert_eq!(subject_common_name(&uri[0], &[], &uri).unwrap(), uri[0]);
+    assert!(subject_common_name(&uri[0].to_ascii_lowercase(), &[], &uri).is_err());
+    let mut dns = vec!["*.Example.COM".to_string()];
+    canonical_sans(&mut dns, &mut vec![], &mut vec![]).unwrap();
+    assert_eq!(
+        subject_common_name("*.EXAMPLE.com", &dns, &[]).unwrap(),
+        "*.example.com"
+    );
 }

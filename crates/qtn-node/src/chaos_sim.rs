@@ -1387,6 +1387,9 @@ mod tests {
             .iter()
             .map(|&id| (id, nodes[(id - 1) as usize].acct))
             .collect();
+        let rotation_id = chain.committee_epochs[&ThresholdKeySlot::Ica]
+            .simulation_rotation_id(&chain.chain_id, 1, &target_members_12, T_L2)
+            .unwrap();
         let propose_tx = sign_passkey_tx(
             nodes[0].acct,
             &nodes[0].cid,
@@ -1433,6 +1436,7 @@ mod tests {
                     enc_u[0] = (enc_u[0] + 1) % Q as u64;
                 }
                 let (ct, dig) = encrypt_subshare_deterministic(
+                    &rotation_id,
                     ThresholdKeySlot::Ica.tag_byte(),
                     ShareProfile::MlDsa65,
                     2,
@@ -1459,6 +1463,7 @@ mod tests {
             let old_u64 = mldsa_share_to_u64(&reps[&d_id].s1_share);
             let proof = prove_reshare_deal(
                 &ReshareDealStatement {
+                    rotation_id: *rotation_id,
                     key_slot_tag: ThresholdKeySlot::Ica.tag_byte(),
                     profile: ShareProfile::MlDsa65,
                     old_epoch: 1,
@@ -1481,6 +1486,7 @@ mod tests {
                 &n.cid,
                 n.nonce,
                 SystemPrimitivePayload::SubmitReshareDealing {
+                    rotation_id,
                     key_slot: ThresholdKeySlot::Ica,
                     target_epoch: 2,
                     dealer_id: d_id,
@@ -1495,6 +1501,7 @@ mod tests {
         }
         // Victim #1 locally decapsulates dealer #13's ciphertext and sees commitment verification fail!
         assert!(decrypt_and_verify_subshare(
+            &rotation_id,
             ThresholdKeySlot::Ica.tag_byte(),
             ShareProfile::MlDsa65,
             2,
@@ -1512,6 +1519,7 @@ mod tests {
             &nodes[0].cid,
             nodes[0].nonce,
             SystemPrimitivePayload::FileReshareComplaint {
+                rotation_id,
                 key_slot: ThresholdKeySlot::Ica,
                 target_epoch: 2,
                 dealer_id: 13,
@@ -1526,6 +1534,7 @@ mod tests {
             &nodes[12].cid,
             nodes[12].nonce,
             SystemPrimitivePayload::RespondReshareComplaint {
+                rotation_id,
                 key_slot: ThresholdKeySlot::Ica,
                 target_epoch: 2,
                 receiver_id: 1,
@@ -1552,6 +1561,9 @@ mod tests {
         //          with real Plonky3 ReshareDealAir + ReshareAccAir + SelfTest!
         // ---------------------------------------------------------------------
         let honest_dealers: Vec<NodeId> = (1..=9).collect();
+        let rotation_id = chain.committee_epochs[&ThresholdKeySlot::Ica]
+            .simulation_rotation_id(&chain.chain_id, 2, &target_members_12, T_L2)
+            .unwrap();
         let propose2_tx = sign_passkey_tx(
             nodes[0].acct,
             &nodes[0].cid,
@@ -1595,6 +1607,7 @@ mod tests {
                 .unwrap();
                 let m = seed_bytes(b"KEM-M-B|", seed ^ (d_id as u64), r_id as u64);
                 let (ct, dig) = encrypt_subshare_deterministic(
+                    &rotation_id,
                     ThresholdKeySlot::Ica.tag_byte(),
                     ShareProfile::MlDsa65,
                     2,
@@ -1608,6 +1621,7 @@ mod tests {
                 )
                 .unwrap();
                 let (dec_u, dec_salt) = decrypt_and_verify_subshare(
+                    &rotation_id,
                     ThresholdKeySlot::Ica.tag_byte(),
                     ShareProfile::MlDsa65,
                     2,
@@ -1635,6 +1649,7 @@ mod tests {
             let old_u64 = mldsa_share_to_u64(&reps[&d_id].s1_share);
             let proof = prove_reshare_deal(
                 &ReshareDealStatement {
+                    rotation_id: *rotation_id,
                     key_slot_tag: ThresholdKeySlot::Ica.tag_byte(),
                     profile: ShareProfile::MlDsa65,
                     old_epoch: 1,
@@ -1657,6 +1672,7 @@ mod tests {
                 &n.cid,
                 n.nonce,
                 SystemPrimitivePayload::SubmitReshareDealing {
+                    rotation_id,
                     key_slot: ThresholdKeySlot::Ica,
                     target_epoch: 2,
                     dealer_id: d_id,
@@ -1678,6 +1694,7 @@ mod tests {
             &nodes[0].cid,
             nodes[0].nonce,
             SystemPrimitivePayload::AdvanceResharePhase {
+                rotation_id,
                 key_slot: ThresholdKeySlot::Ica,
             },
             Some(&nodes[0].fips_sk),
@@ -1712,6 +1729,7 @@ mod tests {
             .unwrap();
             let acc_proof = prove_reshare_accumulate(
                 &ReshareAccStatement {
+                    rotation_id: *rotation_id,
                     key_slot_tag: ThresholdKeySlot::Ica.tag_byte(),
                     profile: ShareProfile::MlDsa65,
                     target_epoch: 2,
@@ -1735,6 +1753,7 @@ mod tests {
                 &n.cid,
                 n.nonce,
                 SystemPrimitivePayload::CommitResharedEpoch {
+                    rotation_id,
                     key_slot: ThresholdKeySlot::Ica,
                     target_epoch: 2,
                     receiver_id: r_id,
@@ -1833,6 +1852,7 @@ mod tests {
             &nodes[0].cid,
             nodes[0].nonce,
             SystemPrimitivePayload::ActivateResharedEpoch {
+                rotation_id,
                 key_slot: ThresholdKeySlot::Ica,
                 target_epoch: 2,
                 test_msg_sig: ByteBuf::from(valid_sig.to_vec()),

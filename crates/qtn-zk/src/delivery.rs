@@ -80,7 +80,8 @@ impl Tree {
         value: &[u8],
         path: &[Digest],
     ) -> Result<(), String> {
-        if !(1..=4096).contains(&n)
+        if name.is_empty()
+            || !(1..=4096).contains(&n)
             || i >= n
             || path.len() != n.next_power_of_two().ilog2() as usize
         {
@@ -119,7 +120,7 @@ impl Delivery<'_> {
             || self.receiver == 0
             || self.receiver > n
             || self.slots.is_empty()
-            || self.slots.len() > 6
+            || self.slots.len() > (if self.pos.slot == 1 { 5 } else { 6 })
             || self.commitments.len() != self.slots.len()
             || self.slots.iter().any(|&s| s >= 18)
             || self.slots.windows(2).any(|p| p[0] + 1 != p[1])
@@ -164,7 +165,7 @@ impl Delivery<'_> {
         if values.len() != self.slots.len() {
             return Err("bad delivery width".into());
         }
-        let mut plaintext = Zeroizing::new(Vec::new());
+        let mut plaintext = Zeroizing::new(Vec::with_capacity(3712 * values.len()));
         for (i, v) in values.iter().enumerate() {
             if self
                 .pos
@@ -227,8 +228,8 @@ impl Delivery<'_> {
     pub fn decrypt(&self, dk: &[u8], ct: &[u8]) -> Result<Vec<Opening>, String> {
         let aad = self.aad()?;
         self.size(ct)?;
-        let dk = kem::DecapsKey::try_from_bytes(dk.try_into().map_err(|_| "bad DK size")?)
-            .map_err(|_| "bad DK")?;
+        let encoded = Zeroizing::new(<[u8; kem::DK_LEN]>::try_from(dk).map_err(|_| "bad DK size")?);
+        let dk = kem::DecapsKey::try_from_bytes(*encoded).map_err(|_| "bad DK")?;
         let c = kem::CipherText::try_from_bytes(ct[..1088].try_into().unwrap())
             .map_err(|_| "bad ciphertext")?;
         self.open(

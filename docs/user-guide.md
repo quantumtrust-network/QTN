@@ -334,7 +334,7 @@ Every certificate issuance, revocation or `PQ-ICCSA` change increments `window_i
 
 ### 5.3 ZK-Bound `PQ-vetKD` Threshold Encryption (Experimental)
 
-Every ciphertext carries a tight Plonky3 `VetKdCiphertextAir` zero-knowledge STARK proof (`CiphertextZkProof`, `128`-bit ZK FRI + `> 128.9`-bit 3-challenge Schwartz-Zippel) proving exact `||(r, e₁)||∞ <= 3` and `A^T r + e₁ ≡ u (mod X^256 + 1, Q_C)`, bound to `(rho_ibe, scope, identity, u, v, payload)`. Each of the 13 P2P replicas **checks the Plonky3 STARK independently** (`~9 ms`) before releasing any partial decryption share; the gateway never holds derived shares, and the result is blinded end to end to the client's ephemeral transport public key (`tpk`). Note: the single-host Devnet vetKD master key comes from the in-process devnet seed (while multi-host resharing runs via Plonky3 `ReshareDealAir`/`ReshareAccAir`), and reusable offline identity keys require a future MP12 trapdoor upgrade.
+Every ciphertext carries a tight Plonky3 `VetKdCiphertextAir` zero-knowledge STARK proof (`CiphertextZkProof`, ZK FRI + `> 128.9`-bit 3-challenge Schwartz-Zippel) proving exact `||(r, e₁)||∞ <= 3` and `A^T r + e₁ ≡ u (mod X^256 + 1, Q_C)`, bound to `(rho_ibe, scope, identity, u, v, payload)`. Each of the 13 P2P replicas **checks the Plonky3 STARK independently** (`~9 ms`) before releasing any partial decryption share; the gateway never holds derived shares, and the result is blinded end to end to the client's ephemeral transport public key (`tpk`). Note: the single-host Devnet vetKD master key comes from the in-process devnet seed (while multi-host resharing runs via Plonky3 `ReshareDealAir`/`ReshareAccAir`), and reusable offline identity keys require a future MP12 trapdoor upgrade.
 
 ```bash
 # 1. Encrypt locally (fetches /pki/vetkd/mpk and builds the ZK proof; the scope is locked to sys:vetkd::acme-gateway)
@@ -410,7 +410,7 @@ Global flag: `--url <URL>` (default `http://127.0.0.1:18880`). On Unix, key file
 ```text
 <data-dir>/
 ├── devnet_keys.cbor      # 0600, atomic; 32-byte genesis seed (every key comes from a domain-separated sub-seed) + genesis root/ICA certificates (NEVER for production!)
-├── state.cbor            # atomic (.tmp + fsync + rename) RFC 8949 canonical CBOR full snapshot (schema_version = 14)
+├── state.cbor            # atomic (.tmp + fsync + rename) RFC 8949 canonical CBOR full snapshot (schema_version = 15)
 └── wal/
     ├── replica-1.wal     # per-replica fsync'ed append-only tombstones (B:<bundle_id> / V:<vetkd_session>)
     ├── ...
@@ -449,3 +449,7 @@ The following are **not production grade** in `v0.5.0` and are planned for later
 5. **System ops & replay**: system ops are operator-authorized; full block bodies are kept for only 128 blocks in memory, with no archive or export format yet; there is no transaction to join the L2 signer tier yet.
 6. **Programmable `PQ-vetKD` & IBE trapdoors**: now backed by tight Plonky3 `VetKdCiphertextAir` (`||(r, e₁)||∞ <= 3`); later, custom access-control policies (Wasm/Move contracts) and second-phase MP12 trapdoor sampling (Amber/BCHK+, `ePrint 2026/021`).
 7. **Guardian recovery & browser WebAuthn**: `guardian_account` can be set, but the time-locked multisig recovery transaction and `clientDataJSON` verification are still missing; standalone Rust / TS / Python light-client SDKs are still to come.
+
+### Verifying a threshold order
+
+Run `qtn-cli threshold status --call-id 1 --url URL --chain-id CHAIN --validator-keys keys.json` with a trusted JSON array of hexadecimal validator public keys. Install a matching `qtn-validator` beside the CLI. Without pinned keys the CLI marks results unverified. The proof establishes inclusion at the returned height, with no guarantee of freshness. Use `QTN_VALIDATOR_SEED` for a deployed validator. The `--key-seed` option requires `--dev`.

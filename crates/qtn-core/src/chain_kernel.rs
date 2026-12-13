@@ -90,7 +90,7 @@ use crate::block::{block_tx_digests, hash_digest_list, replay_mismatch};
 use crate::csr::verify_and_extract_x509_cert_serial_and_pk;
 use crate::mtc_cqrp::{CHROME_CQRP_SHORTLIVED_BLOCKS, DEFAULT_LEAF_VALIDITY_BLOCKS};
 use crate::p2p_node::{
-    choose_live_signers, is_safe_dns_name, slot_nonce_manifest_digest, slot_w1_digest,
+    choose_live_signers, is_safe_acme_dns_identifier, slot_nonce_manifest_digest, slot_w1_digest,
     NetworkedP2pCluster, ReplicaFailure, WirePairwiseMaskOpening, WirePoly, WireSigShareBundle,
     VETKD_BASE_SESSION_LIMIT,
 };
@@ -1064,6 +1064,8 @@ pub enum SystemPrimitivePayload {
     },
     /// Phase 1 resharing dealing submitted by an outgoing committee member `dealer_id`.
     SubmitReshareDealing {
+        #[cbor(key = 73)]
+        rotation_id: ByteArray<32>,
         #[cbor(key = 39)]
         key_slot: ThresholdKeySlot,
         #[cbor(key = 42)]
@@ -1079,6 +1081,8 @@ pub enum SystemPrimitivePayload {
     },
     /// Phase 2 resharing complaint filed by an incoming member `receiver_id` against `dealer_id`.
     FileReshareComplaint {
+        #[cbor(key = 73)]
+        rotation_id: ByteArray<32>,
         #[cbor(key = 39)]
         key_slot: ThresholdKeySlot,
         #[cbor(key = 42)]
@@ -1089,8 +1093,10 @@ pub enum SystemPrimitivePayload {
         receiver_id: NodeId,
     },
     /// Phase 2 dealer response revealing `kem_seed_m` and `ciphertext_bytes` for deterministic
-    /// on-chain dispute replay (slashes either the dealer or the complainant and aborts the round).
+    /// on-chain replay. An invalid opening penalizes the dealer. Either result retires the round.
     RespondReshareComplaint {
+        #[cbor(key = 73)]
+        rotation_id: ByteArray<32>,
         #[cbor(key = 39)]
         key_slot: ThresholdKeySlot,
         #[cbor(key = 42)]
@@ -1103,13 +1109,17 @@ pub enum SystemPrimitivePayload {
         ciphertext_bytes: ByteBuf,
     },
     /// Permissionless deterministic phase transition / deadline timeout enforcer for `key_slot`
-    /// (closes an uncontested `ComplaintWindow` into `Accumulating`, or slashes timed-out parties).
+    /// (closes an uncontested `ComplaintWindow` into `Accumulating`, or aborts a timed-out attempt).
     AdvanceResharePhase {
+        #[cbor(key = 73)]
+        rotation_id: ByteArray<32>,
         #[cbor(key = 39)]
         key_slot: ThresholdKeySlot,
     },
     /// Phase 3 incoming member commitment `C_j^(e+1)` + accumulation proof.
     CommitResharedEpoch {
+        #[cbor(key = 73)]
+        rotation_id: ByteArray<32>,
         #[cbor(key = 39)]
         key_slot: ThresholdKeySlot,
         #[cbor(key = 42)]
@@ -1124,6 +1134,8 @@ pub enum SystemPrimitivePayload {
     /// Phase 4 activation gate: verifies the new committee's `ML-DSA-65` self-test signature
     /// against the preserved public key and atomically promotes `target_epoch` to `Active`.
     ActivateResharedEpoch {
+        #[cbor(key = 73)]
+        rotation_id: ByteArray<32>,
         #[cbor(key = 39)]
         key_slot: ThresholdKeySlot,
         #[cbor(key = 42)]
@@ -1490,6 +1502,7 @@ impl SignedPasskeyTx {
                 }
             }
             SystemPrimitivePayload::SubmitReshareDealing {
+                rotation_id,
                 key_slot,
                 target_epoch,
                 dealer_id,
@@ -1498,6 +1511,7 @@ impl SignedPasskeyTx {
                 deal_proof,
             } => {
                 sha3::Digest::update(&mut h, [0x17]);
+                sha3::Digest::update(&mut h, rotation_id.as_slice());
                 sha3::Digest::update(&mut h, [key_slot.tag_byte()]);
                 sha3::Digest::update(&mut h, target_epoch.to_be_bytes());
                 sha3::Digest::update(&mut h, dealer_id.to_be_bytes());
@@ -1514,18 +1528,21 @@ impl SignedPasskeyTx {
                 hash_bytes(&mut h, deal_proof);
             }
             SystemPrimitivePayload::FileReshareComplaint {
+                rotation_id,
                 key_slot,
                 target_epoch,
                 dealer_id,
                 receiver_id,
             } => {
                 sha3::Digest::update(&mut h, [0x18]);
+                sha3::Digest::update(&mut h, rotation_id.as_slice());
                 sha3::Digest::update(&mut h, [key_slot.tag_byte()]);
                 sha3::Digest::update(&mut h, target_epoch.to_be_bytes());
                 sha3::Digest::update(&mut h, dealer_id.to_be_bytes());
                 sha3::Digest::update(&mut h, receiver_id.to_be_bytes());
             }
             SystemPrimitivePayload::RespondReshareComplaint {
+                rotation_id,
                 key_slot,
                 target_epoch,
                 receiver_id,
@@ -1533,17 +1550,23 @@ impl SignedPasskeyTx {
                 ciphertext_bytes,
             } => {
                 sha3::Digest::update(&mut h, [0x19]);
+                sha3::Digest::update(&mut h, rotation_id.as_slice());
                 sha3::Digest::update(&mut h, [key_slot.tag_byte()]);
                 sha3::Digest::update(&mut h, target_epoch.to_be_bytes());
                 sha3::Digest::update(&mut h, receiver_id.to_be_bytes());
                 sha3::Digest::update(&mut h, &**kem_seed_m);
                 hash_bytes(&mut h, ciphertext_bytes);
             }
-            SystemPrimitivePayload::AdvanceResharePhase { key_slot } => {
+            SystemPrimitivePayload::AdvanceResharePhase {
+                rotation_id,
+                key_slot,
+            } => {
                 sha3::Digest::update(&mut h, [0x1A]);
+                sha3::Digest::update(&mut h, rotation_id.as_slice());
                 sha3::Digest::update(&mut h, [key_slot.tag_byte()]);
             }
             SystemPrimitivePayload::CommitResharedEpoch {
+                rotation_id,
                 key_slot,
                 target_epoch,
                 receiver_id,
@@ -1551,6 +1574,7 @@ impl SignedPasskeyTx {
                 acc_proof,
             } => {
                 sha3::Digest::update(&mut h, [0x1B]);
+                sha3::Digest::update(&mut h, rotation_id.as_slice());
                 sha3::Digest::update(&mut h, [key_slot.tag_byte()]);
                 sha3::Digest::update(&mut h, target_epoch.to_be_bytes());
                 sha3::Digest::update(&mut h, receiver_id.to_be_bytes());
@@ -1558,11 +1582,13 @@ impl SignedPasskeyTx {
                 hash_bytes(&mut h, acc_proof);
             }
             SystemPrimitivePayload::ActivateResharedEpoch {
+                rotation_id,
                 key_slot,
                 target_epoch,
                 test_msg_sig,
             } => {
                 sha3::Digest::update(&mut h, [0x1C]);
+                sha3::Digest::update(&mut h, rotation_id.as_slice());
                 sha3::Digest::update(&mut h, [key_slot.tag_byte()]);
                 sha3::Digest::update(&mut h, target_epoch.to_be_bytes());
                 hash_bytes(&mut h, test_msg_sig);
@@ -2170,6 +2196,8 @@ pub enum ThresholdSyscallReceipt {
     /// pre-signatures, malformed input, ...). The caller's prepaid `Gas` is refunded into its
     /// consume-only `received_gas` and block production continues (failure isolation).
     SyscallFailed {
+        #[cbor(key = 14)]
+        debited_account: AccountId,
         #[cbor(key = 1)]
         call_id: u64,
         #[cbor(key = 2)]
@@ -2287,6 +2315,7 @@ impl ThresholdSyscallReceipt {
                 call_id,
                 completed_height,
                 caller_account,
+                debited_account,
                 error,
                 refunded_gas,
             } => {
@@ -2294,6 +2323,7 @@ impl ThresholdSyscallReceipt {
                 sha3::Digest::update(&mut h, call_id.to_be_bytes());
                 sha3::Digest::update(&mut h, completed_height.to_be_bytes());
                 sha3::Digest::update(&mut h, caller_account);
+                sha3::Digest::update(&mut h, debited_account);
                 hash_str(&mut h, error);
                 sha3::Digest::update(&mut h, refunded_gas.to_be_bytes());
             }
@@ -3332,6 +3362,12 @@ impl QuantumTrustChain {
             .total_gas_supply
             .checked_add(gas_amount)
             .ok_or("total gas supply overflow")?;
+        check_refund_headroom(
+            &self.pending_syscalls,
+            new_total_gas,
+            |id| self.accounts.get(&id).map(|a| a.total_gas()),
+            Some((recipient, gas_amount)),
+        )?;
         let new_cum_minted = self
             .cumulative_gas_minted
             .checked_add(gas_amount)
@@ -3393,6 +3429,12 @@ impl QuantumTrustChain {
             .total_gas_supply
             .checked_add(add_gas)
             .ok_or("faucet gas supply overflow")?;
+        check_refund_headroom(
+            &self.pending_syscalls,
+            new_total_gas,
+            |id| self.accounts.get(&id).map(|a| a.total_gas()),
+            Some((account_id, add_gas)),
+        )?;
         let new_cum_gas_minted = self
             .cumulative_gas_minted
             .checked_add(add_gas)
@@ -4574,6 +4616,12 @@ impl QuantumTrustChain {
 
         // E-RoT five-pool PoS split (35 / 40 / 15 / 7 / 3) + 30d EMA burn recycling + 5% insurance
         // cap auto-burn + staking reward distribution.
+        check_refund_headroom(
+            &self.pending_syscalls,
+            staged_total_gas_supply,
+            |id| staged_accounts.get(&id).map(|a| a.total_gas()),
+            None,
+        )?;
         let settlement = self.settle_five_pools_on(
             &mut staged_accounts,
             &mut staged_ema,
@@ -4719,6 +4767,16 @@ impl QuantumTrustChain {
         dirty: &mut DirtyStateTracker,
         execute: impl FnOnce(&mut Self, &mut DirtyStateTracker) -> Result<T, String>,
     ) -> Result<T, String> {
+        if self.threshold_accounting.signed_genesis
+            && self.pending_system_ops.iter().chain(&ops).any(|op| {
+                !matches!(
+                    op,
+                    SystemOp::Threshold { .. } | SystemOp::EnqueueGatewayOrder { .. }
+                )
+            })
+        {
+            return Err("privileged operation forbidden with signed genesis".into());
+        }
         let len = self.pending_system_ops.len();
         let undo = ops
             .iter()
@@ -4767,7 +4825,68 @@ impl QuantumTrustChain {
                 }
             }
         }
-        // History validates each record on decoding or QMDB import.
+        if committees.len() != snap.committee_epochs.len()
+            || regs.len() != snap.l2_signers.len()
+            || snap.threshold_history.has_expired(snap.height)
+        {
+            return Err("duplicate committee, registration or expired history".into());
+        }
+        let balances: BTreeMap<_, _> = snap.accounts.iter().map(|a| (a.account_id, a)).collect();
+        check_refund_headroom(
+            &snap.pending_syscalls,
+            snap.total_gas_supply,
+            |id| balances.get(&id).map(|a| a.total_gas()),
+            None,
+        )?;
+        for (&slot, state) in &committees {
+            if !state.transport_keys.is_empty()
+                && !state.transport_keys.keys().eq(state.members.keys())
+            {
+                return Err("incomplete epoch transport map".into());
+            }
+            for ek in state.transport_keys.values() {
+                validate_ml_kem_768_ek(ek)?;
+            }
+            if slot == ThresholdKeySlot::VetKd
+                && (snap.threshold_accounting.signed_genesis
+                    || !state.pairwise_seed_commitments.is_empty()
+                    || !state.pair_versions.is_empty())
+            {
+                crate::threshold::pair_version_root(state)?;
+            }
+            if let Some(session) = &state.pending_reshare {
+                if session.rotation_id.is_none()
+                    || session.target_epoch
+                        != state
+                            .epoch
+                            .checked_add(1)
+                            .ok_or("rotation epoch overflow")?
+                    || u64::from(session.attempt)
+                        != snap
+                            .threshold_accounting
+                            .rotation_seq
+                            .get(&slot)
+                            .copied()
+                            .unwrap_or_default()
+                    || (!session.transport_keys.is_empty()
+                        && !session
+                            .transport_keys
+                            .keys()
+                            .eq(session.target_members.keys()))
+                {
+                    return Err("bad rotation snapshot".into());
+                }
+                for ek in session.transport_keys.values() {
+                    validate_ml_kem_768_ek(ek)?;
+                }
+                if snap.threshold_accounting.signed_genesis && slot == ThresholdKeySlot::VetKd {
+                    let mut projected = (*state).clone();
+                    projected.pairwise_seed_commitments = session.target_pairs.clone();
+                    projected.pair_versions = session.target_pair_versions.clone();
+                    crate::threshold::pair_version_root(&projected)?;
+                }
+            }
+        }
         let mut pending_ids = BTreeSet::new();
         let mut deriving = BTreeSet::new();
         for call in &snap.pending_syscalls {
@@ -5692,6 +5811,9 @@ impl QuantumTrustChain {
     /// Deterministically verifies and applies a Simplex-finalized block in standalone single-host mode.
     pub fn replay_simplex_block(&mut self, blk: &FinalizedPublicBlock) -> Result<(), String> {
         if blk.gateway_fee.is_some() {
+            if self.threshold_accounting.signed_genesis {
+                return Err("signed genesis forbids standalone fee blocks".into());
+            }
             verify_block_body_and_invariants(blk, None)?;
             if blk.chain_id != self.chain_id {
                 return Err("REPLAY_LINKAGE: chain_id mismatch".into());
@@ -5796,6 +5918,78 @@ impl QuantumTrustChain {
         let mut staged_ema = self.emission_ema.clone();
         let mut staged_reserve_votes = self.reserve_rate_votes.clone();
         let mut staged_total_gas_supply = self.total_gas_supply;
+        let mut delivered_receipts = Vec::new();
+        let mut block_gas_refunded = 0u64;
+        // A skipped terminal slot settles before rate rollover and before
+        // any candidate transaction can observe the payer or the serial.
+        if simplex {
+            for call in &self.pending_syscalls {
+                let e = call.execution().ok_or("missing execution")?;
+                if new_height <= e.context.expires_at_height {
+                    continue;
+                }
+                call.validate_pending(&self.chain_id, &accounting, &self.ica_transcript.pk_bytes)?;
+                let payer = e.debited_account;
+                let refund = call.refundable_gas()?;
+                if refund != 0 {
+                    let account = staged_accounts
+                        .get_mut(&payer)
+                        .ok_or("missing refund payer")?;
+                    account.received_gas = account
+                        .received_gas
+                        .checked_add(refund)
+                        .ok_or("refund overflow")?;
+                    account
+                        .received_gas
+                        .checked_add(account.minted_gas)
+                        .ok_or("payer gas overflow")?;
+                    staged_total_gas_supply = staged_total_gas_supply
+                        .checked_add(refund)
+                        .ok_or("gas supply overflow")?;
+                    block_gas_refunded = block_gas_refunded
+                        .checked_add(refund)
+                        .ok_or("refund overflow")?;
+                    if e.context.enqueued_height / GAS_RATE_WINDOW_BLOCKS
+                        == staged_gas_rate.window_index
+                    {
+                        staged_gas_rate.window_gas_consumed = staged_gas_rate
+                            .window_gas_consumed
+                            .checked_sub(refund)
+                            .ok_or("refund exceeds window consumption")?;
+                    }
+                    tx_dirty.accounts.insert(payer);
+                }
+                if let QueuedThresholdSyscall::ThresholdX509Sign { serial_be, .. } = call {
+                    if !serial_be.is_empty() {
+                        let key = cert_smt_key(&self.ica_ski, serial_be);
+                        staged_cert_owners.remove(serial_be.as_slice());
+                        tx_dirty.certs.insert(key);
+                        if staged_smt.records.get(&key).is_some_and(|r| {
+                            r.status
+                                == (CertLifecycleStatus::PendingIssuance {
+                                    call_id: call.call_id(),
+                                })
+                        }) {
+                            staged_smt.revoke_certificate_at(
+                                &key,
+                                5,
+                                &block_time_utc,
+                                new_height,
+                            )?;
+                            tx_dirty.ct_events.push(staged_smt.records[&key].clone());
+                        }
+                    }
+                }
+                tx_dirty.syscalls.insert(call.call_id());
+                delivered_receipts.push(ThresholdSyscallReceipt::Expired {
+                    call_id: call.call_id(),
+                    completed_height: new_height,
+                    caller_account: call.caller_account(),
+                    debited_account: payer,
+                    refunded_gas: refund,
+                });
+            }
+        }
         let vote_median = Self::reserve_vote_median_on(
             &staged_accounts,
             &staged_delegations,
@@ -6321,7 +6515,7 @@ impl QuantumTrustChain {
                     let mut consumed_for_tx: Vec<(Hash256, u64)> = Vec::new();
                     for raw_dom in &required {
                         let dom = raw_dom.to_lowercase();
-                        if !is_safe_dns_name(&dom) {
+                        if !is_safe_acme_dns_identifier(&dom) {
                             return Err(format!("invalid DNS SAN '{}'", raw_dom));
                         }
                         let (valid_ids, used_pairs) = self.collect_valid_dacme_attestations(
@@ -6367,9 +6561,7 @@ impl QuantumTrustChain {
                         }
                         consumed_for_tx.extend(used_pairs);
                     }
-                    if !common_name.is_empty() && !dns.contains(&common_name.to_ascii_lowercase()) {
-                        return Err("subject CN must match an authorized DNS SAN".into());
-                    }
+                    crate::orders::subject_common_name(common_name, &dns, &uris)?;
                     for (d, exp) in consumed_for_tx {
                         staged_used_dacme.insert(d, exp);
                         tx_dirty.dacme_attestations.insert(d);
@@ -6407,20 +6599,32 @@ impl QuantumTrustChain {
                     }
                     let quorum = self.dacme_quorum();
                     let mut consumed_for_tx: Vec<(Hash256, u64)> = Vec::new();
-                    authorize_identity_claim(&staged_identities, identity_uri, tx.sender, |host| {
-                        let (ids, used_pairs) = self.collect_valid_dacme_attestations(
-                            &staged_used_dacme,
-                            host,
-                            spki_sha256,
-                            tx.sender,
-                            new_height,
-                            dacme_attestations,
-                        );
-                        if ids.len() >= quorum {
-                            consumed_for_tx.extend(used_pairs);
-                            Ok(())
-                        } else {
-                            Err(format!(
+                    let fresh: Vec<_> = dacme_attestations
+                        .iter()
+                        .filter(|a| {
+                            !accounting.signed_genesis
+                                || a.caa_valid_through(timestamp_unix_ms / 1000).is_some()
+                        })
+                        .cloned()
+                        .collect();
+                    authorize_identity_claim(
+                        &staged_identities,
+                        identity_uri,
+                        tx.sender,
+                        |host| {
+                            let (ids, used_pairs) = self.collect_valid_dacme_attestations(
+                                &staged_used_dacme,
+                                host,
+                                spki_sha256,
+                                tx.sender,
+                                new_height,
+                                &fresh,
+                            );
+                            if ids.len() >= quorum {
+                                consumed_for_tx.extend(used_pairs);
+                                Ok(())
+                            } else {
+                                Err(format!(
                                 "DACME_QUORUM_REQUIRED: {}/{} fresh account-bound attestations from distinct dACME attestors",
                                 ids.len(),
                                 quorum
@@ -6533,8 +6737,25 @@ impl QuantumTrustChain {
                             target_members,
                             *new_threshold,
                         )?);
-                    } else if accounting.signed_genesis {
+                    } else if accounting.signed_genesis
+                        || (*key_slot == ThresholdKeySlot::VetKd
+                            && (simplex || !state.pairwise_seed_commitments.is_empty()))
+                    {
                         return Err("rotation quorum and joining votes required".into());
+                    } else {
+                        let seq = accounting
+                            .rotation_seq
+                            .get(key_slot)
+                            .copied()
+                            .unwrap_or(0)
+                            .checked_add(1)
+                            .ok_or("rotation sequence overflow")?;
+                        rotation_id = Some(state.simulation_rotation_id(
+                            &self.chain_id,
+                            seq,
+                            target_members,
+                            *new_threshold,
+                        )?);
                     }
                     for &member_acct in target_members.values() {
                         let reg = staged_l2_signers.get(&member_acct).ok_or_else(|| {
@@ -6558,6 +6779,7 @@ impl QuantumTrustChain {
                     }
                 }
                 SystemPrimitivePayload::SubmitReshareDealing {
+                    rotation_id: rid,
                     key_slot,
                     target_epoch,
                     dealer_id,
@@ -6572,6 +6794,9 @@ impl QuantumTrustChain {
                         .pending_reshare
                         .as_ref()
                         .ok_or("NO_ACTIVE_RESHARE_SESSION")?;
+                    if session.rotation_id != Some(*rid) {
+                        return Err("RESHARE_ROTATION_MISMATCH".into());
+                    }
                     if session.target_epoch != *target_epoch {
                         return Err("RESHARE_EPOCH_MISMATCH".into());
                     }
@@ -6601,6 +6826,7 @@ impl QuantumTrustChain {
                         .get(dealer_id)
                         .ok_or("MISSING_OLD_SHARE_COMMITMENT")?;
                     let digest = verifier.verify_deal_proof(
+                        rid,
                         *key_slot,
                         state.epoch,
                         session.target_epoch,
@@ -6615,6 +6841,7 @@ impl QuantumTrustChain {
                     verified_deal_proof_digest = Some(digest);
                 }
                 SystemPrimitivePayload::FileReshareComplaint {
+                    rotation_id: rid,
                     key_slot,
                     target_epoch,
                     dealer_id,
@@ -6627,6 +6854,9 @@ impl QuantumTrustChain {
                         .pending_reshare
                         .as_ref()
                         .ok_or("NO_ACTIVE_RESHARE_SESSION")?;
+                    if session.rotation_id != Some(*rid) {
+                        return Err("RESHARE_ROTATION_MISMATCH".into());
+                    }
                     if session.target_epoch != *target_epoch {
                         return Err("RESHARE_EPOCH_MISMATCH".into());
                     }
@@ -6641,6 +6871,13 @@ impl QuantumTrustChain {
                         .target_members
                         .get(receiver_id)
                         .ok_or("UNKNOWN_RESHARE_RECEIVER")?;
+                    if staged_l2_signers.get(&tx.sender).is_none_or(|r| !r.active)
+                        || staged_accounts.get(&tx.sender).is_none_or(|a| {
+                            !a.is_l2_signer || a.locked_bond_uqtn < MIN_L2_SIGNER_BOND_UQTN
+                        })
+                    {
+                        return Err("ineligible reshare receiver".into());
+                    }
                     if *expected_receiver != tx.sender {
                         return Err("UNAUTHORIZED_COMPLAINANT: sender does not own receiver_id".into());
                     }
@@ -6656,6 +6893,7 @@ impl QuantumTrustChain {
                     }
                 }
                 SystemPrimitivePayload::RespondReshareComplaint {
+                    rotation_id: rid,
                     key_slot,
                     target_epoch,
                     receiver_id,
@@ -6669,6 +6907,9 @@ impl QuantumTrustChain {
                         .pending_reshare
                         .as_ref()
                         .ok_or("NO_ACTIVE_RESHARE_SESSION")?;
+                    if session.rotation_id != Some(*rid) {
+                        return Err("RESHARE_ROTATION_MISMATCH".into());
+                    }
                     if session.target_epoch != *target_epoch {
                         return Err("RESHARE_EPOCH_MISMATCH".into());
                     }
@@ -6713,6 +6954,7 @@ impl QuantumTrustChain {
                         .ok_or("RECEIVER_L2_REGISTRATION_MISSING")?;
                     // Deterministically replay FIPS 203 ML-KEM-768.Encaps_internal + AEAD + Poseidon2.
                     let replay_valid = verifier.replay_kem_complaint(
+                        rid,
                         *key_slot,
                         session.target_epoch,
                         dealer_id,
@@ -6728,7 +6970,10 @@ impl QuantumTrustChain {
                     )?;
                     verified_complaint_replay = Some(replay_valid);
                 }
-                SystemPrimitivePayload::AdvanceResharePhase { key_slot } => {
+                SystemPrimitivePayload::AdvanceResharePhase {
+                    rotation_id: rid,
+                    key_slot,
+                } => {
                     let state = staged_committee_epochs
                         .get(key_slot)
                         .ok_or("COMMITTEE_SLOT_NOT_INITIALIZED")?;
@@ -6736,6 +6981,9 @@ impl QuantumTrustChain {
                         .pending_reshare
                         .as_ref()
                         .ok_or("NO_ACTIVE_RESHARE_SESSION")?;
+                    if session.rotation_id != Some(*rid) {
+                        return Err("RESHARE_ROTATION_MISMATCH".into());
+                    }
                     let transition_due = match session.phase {
                         CommitteeEpochPhase::Dealing { deadline_height }
                         | CommitteeEpochPhase::Accumulating { deadline_height }
@@ -6756,6 +7004,7 @@ impl QuantumTrustChain {
                     }
                 }
                 SystemPrimitivePayload::CommitResharedEpoch {
+                    rotation_id: rid,
                     key_slot,
                     target_epoch,
                     receiver_id,
@@ -6769,6 +7018,9 @@ impl QuantumTrustChain {
                         .pending_reshare
                         .as_ref()
                         .ok_or("NO_ACTIVE_RESHARE_SESSION")?;
+                    if session.rotation_id != Some(*rid) {
+                        return Err("RESHARE_ROTATION_MISMATCH".into());
+                    }
                     if session.target_epoch != *target_epoch {
                         return Err("RESHARE_EPOCH_MISMATCH".into());
                     }
@@ -6783,6 +7035,13 @@ impl QuantumTrustChain {
                         .target_members
                         .get(receiver_id)
                         .ok_or("UNKNOWN_RESHARE_RECEIVER")?;
+                    if staged_l2_signers.get(&tx.sender).is_none_or(|r| !r.active)
+                        || staged_accounts.get(&tx.sender).is_none_or(|a| {
+                            !a.is_l2_signer || a.locked_bond_uqtn < MIN_L2_SIGNER_BOND_UQTN
+                        })
+                    {
+                        return Err("ineligible reshare receiver".into());
+                    }
                     if *expected_receiver != tx.sender {
                         return Err("UNAUTHORIZED_ACCUMULATOR: sender does not own receiver_id".into());
                     }
@@ -6802,6 +7061,7 @@ impl QuantumTrustChain {
                         qualified_d.insert(d_id, **d_val);
                     }
                     verifier.verify_accumulate_proof(
+                        rid,
                         *key_slot,
                         session.target_epoch,
                         *receiver_id,
@@ -6811,6 +7071,7 @@ impl QuantumTrustChain {
                     )?;
                 }
                 SystemPrimitivePayload::ActivateResharedEpoch {
+                    rotation_id: rid,
                     key_slot,
                     target_epoch,
                     test_msg_sig,
@@ -6822,6 +7083,9 @@ impl QuantumTrustChain {
                         .pending_reshare
                         .as_ref()
                         .ok_or("NO_ACTIVE_RESHARE_SESSION")?;
+                    if session.rotation_id != Some(*rid) {
+                        return Err("RESHARE_ROTATION_MISMATCH".into());
+                    }
                     if session.target_epoch != *target_epoch {
                         return Err("RESHARE_EPOCH_MISMATCH".into());
                     }
@@ -6839,6 +7103,13 @@ impl QuantumTrustChain {
                         {
                             return Err("candidate ineligible at activation".into());
                         }
+                    }
+                    if *key_slot == ThresholdKeySlot::VetKd
+                        && (simplex || !state.pairwise_seed_commitments.is_empty())
+                    {
+                        let next =
+                            crate::threshold::candidate(state, session.rotation_id, new_height)?;
+                        crate::threshold::pair_version_root(&next)?;
                     }
                     if accounting.signed_genesis {
                         crate::threshold::TestTarget::check_pass(
@@ -7735,15 +8006,11 @@ impl QuantumTrustChain {
                     let subj_dn = DistinguishedName {
                         country: String::new(),
                         organization: String::new(),
-                        common_name: if common_name.is_empty() {
-                            norm_sans
-                                .first()
-                                .or_else(|| uri_sans.first())
-                                .ok_or("empty order")?
-                                .clone()
-                        } else {
-                            common_name.to_lowercase()
-                        },
+                        common_name: crate::orders::subject_common_name(
+                            &common_name,
+                            &norm_sans,
+                            &uri_sans,
+                        )?,
                     };
                     let expires_at_height = new_height
                         .checked_add(validity_blocks)
@@ -7927,41 +8194,38 @@ impl QuantumTrustChain {
                 }
                 SystemPrimitivePayload::RespondReshareComplaint {
                     key_slot,
-                    receiver_id,
                     ..
                 } => {
                     tx_dirty.committee_epochs.insert(key_slot);
                     let state = staged_committee_epochs.get_mut(&key_slot).unwrap();
-                    let culprit_acct = {
-                        let session = state.pending_reshare.as_ref().unwrap();
-                        let receiver_acct = session.target_members[&receiver_id];
-                        let valid = verified_complaint_replay
-                            .expect("RespondReshareComplaint replayed in pre-validation pass");
-                        if valid {
-                            receiver_acct
-                        } else {
-                            tx.sender
+                    // A valid later opening cannot establish earlier delivery.
+                    // Retire the exposed polynomial in either case, without
+                    // penalizing a receiver for a missing delivery.
+                    if !verified_complaint_replay.ok_or("missing complaint verdict")? {
+                        let culprit_acct = tx.sender;
+                        Self::slash_account_on_staged(
+                            &mut staged_accounts,
+                            &mut staged_l2_signers,
+                            self.insurance_pool_account,
+                            culprit_acct,
+                            SLASH_BPS_COMPLAINT_FAULT,
+                            &mut block_slashed_uqtn,
+                            &mut block_slash_burned_uqtn,
+                        )?;
+                        tx_dirty.accounts.insert(culprit_acct);
+                        tx_dirty.accounts.insert(self.insurance_pool_account);
+                        if staged_l2_signers.contains_key(&culprit_acct) {
+                            tx_dirty.l2_signers.insert(culprit_acct);
                         }
-                    };
-                    Self::slash_account_on_staged(
-                        &mut staged_accounts,
-                        &mut staged_l2_signers,
-                        self.insurance_pool_account,
-                        culprit_acct,
-                        SLASH_BPS_COMPLAINT_FAULT,
-                        &mut block_slashed_uqtn,
-                        &mut block_slash_burned_uqtn,
-                    )?;
-                    tx_dirty.accounts.insert(culprit_acct);
-                    tx_dirty.accounts.insert(self.insurance_pool_account);
-                    if staged_l2_signers.contains_key(&culprit_acct) {
-                        tx_dirty.l2_signers.insert(culprit_acct);
                     }
                     // Abort the compromised resharing attempt so fresh polynomials are used after
                     // ejecting the slashed party (preserving zero-leakage mobile-adversary secrecy).
+                    if let Some(c) = accounting.ceremonies.get_mut(&key_slot) {
+                        c.passed_rotation = None;
+                    }
                     state.pending_reshare = None;
                 }
-                SystemPrimitivePayload::AdvanceResharePhase { key_slot } => {
+                SystemPrimitivePayload::AdvanceResharePhase { key_slot, .. } => {
                     tx_dirty.committee_epochs.insert(key_slot);
                     let state = staged_committee_epochs.get_mut(&key_slot).unwrap();
                     let session = state.pending_reshare.as_mut().unwrap();
@@ -7976,6 +8240,9 @@ impl QuantumTrustChain {
                                 .ok_or("accumulate window overflow")?,
                         };
                     } else {
+                        if let Some(c) = accounting.ceremonies.get_mut(&key_slot) {
+                            c.passed_rotation = None;
+                        }
                         state.pending_reshare = None;
                     }
                 }
@@ -8136,7 +8403,10 @@ impl QuantumTrustChain {
             let mut commands = BTreeMap::new();
             for op in &self.pending_system_ops {
                 if let SystemOp::Threshold { command } = op {
-                    if commands.insert(command.call_id, &command.action).is_some() {
+                    if commands
+                        .insert(command.pool_key(), &command.action)
+                        .is_some()
+                    {
                         return Err("duplicate threshold command".into());
                     }
                 }
@@ -8144,23 +8414,30 @@ impl QuantumTrustChain {
             let mut pending = self.pending_syscalls.clone();
             pending.sort_by_key(QueuedThresholdSyscall::call_id);
             for mut call in pending {
+                if call
+                    .execution()
+                    .is_some_and(|e| new_height > e.context.expires_at_height)
+                {
+                    continue;
+                }
                 let id = call.call_id();
                 call.validate_pending(&self.chain_id, &accounting, &self.ica_transcript.pk_bytes)?;
                 let mut e = call.execution().unwrap().clone();
-                let cmd = commands.remove(&id);
+                let cmd = commands.remove(&(id, 0));
                 let until = e.context.expires_at_height;
                 let slot = e.context.key_slot;
                 let current = staged_committee_epochs.get(&slot);
                 let candidate = e.self_test.as_ref().and_then(|test| {
                     current.and_then(|state| {
-                        test.resolve(
-                            &self.chain_id,
-                            &accounting,
-                            state,
+                        let proposed =
+                            crate::threshold::candidate(state, test.rotation, new_height).ok()?;
+                        let regs = stake_checked_members(
+                            proposed.members.values(),
                             &staged_l2_signers,
-                            new_height,
-                        )
-                        .ok()
+                            &staged_accounts,
+                        );
+                        test.resolve(&self.chain_id, &accounting, state, &regs, new_height)
+                            .ok()
                     })
                 });
                 let committee = if e.self_test.is_some() {
@@ -8361,13 +8638,17 @@ impl QuantumTrustChain {
                     newly_queued_syscalls.push(call);
                 }
             }
-            if let Some(action) = commands.remove(&0) {
+            for tag in 1..=3 {
+                let Some(action) = commands.remove(&(0, tag)) else {
+                    continue;
+                };
                 let Action::AuthorizeCommitteeSelfTest { grant } = action else {
                     return Err("invalid self-test command".into());
                 };
                 let slot = grant.target.slot;
                 if self.pending_syscalls.iter().any(|q| {
                     q.execution()
+                        .filter(|e| new_height <= e.context.expires_at_height)
                         .and_then(|e| e.self_test.as_ref())
                         .is_some_and(|t| t.slot == slot)
                 }) {
@@ -8404,6 +8685,11 @@ impl QuantumTrustChain {
                 )?);
                 tx_dirty.syscalls.insert(id);
             }
+            accounting.spent_bundles.retain(|(tag, _, epoch), _| {
+                staged_committee_epochs
+                    .values()
+                    .any(|s| s.key_slot.tag_byte() == *tag && *epoch >= s.epoch)
+            });
             if !commands.is_empty() {
                 return Err("unknown, terminal or unfinalized order".into());
             }
@@ -8459,8 +8745,7 @@ impl QuantumTrustChain {
                 .syscalls
                 .extend(ready_syscalls.iter().map(QueuedThresholdSyscall::call_id));
         }
-        let mut delivered_receipts = Vec::with_capacity(ready_syscalls.len());
-        let mut block_gas_refunded = 0u64;
+
         // Replay: the threshold network is not re-queried; the recorded receipts (committed in
         // `receipts_root`) must answer exactly the queued calls, in order.
         let recorded_receipts = replay.filter(|_| !simplex).map(|b| &b.delivered_receipts);
@@ -8692,6 +8977,7 @@ impl QuantumTrustChain {
                         call_id: call.call_id(),
                         completed_height: new_height,
                         caller_account: caller,
+                        debited_account: payer,
                         error: truncate_error(&e),
                         refunded_gas: refunded,
                     });
@@ -8742,7 +9028,7 @@ impl QuantumTrustChain {
                         continue;
                     }
                     let dn = if slot == ThresholdKeySlot::Root {
-                        crate::pki_chain::QuantumTrustPkiBlockchain::genesis_dns().0
+                        crate::csr::root_crl_issuer(&self.root_cert_der, pk)?
                     } else {
                         self.ica_dn.clone()
                     };
@@ -8761,30 +9047,18 @@ impl QuantumTrustChain {
             }
             newly_queued_syscalls.sort_by_key(QueuedThresholdSyscall::call_id);
         }
+        if simplex {
+            delivered_receipts.sort_by_key(ThresholdSyscallReceipt::call_id);
+        }
         if replay.is_some_and(|b| b.delivered_receipts != delivered_receipts) {
             return Err("REPLAY_DIVERGED: inconsistent threshold receipts".into());
         }
-        let mut reserved = BTreeMap::<AccountId, u64>::new();
-        let mut gas_with_refunds = staged_total_gas_supply;
-        for call in &newly_queued_syscalls {
-            if call.paid_gas() == 0 {
-                continue;
-            }
-            let payer = call
-                .execution()
-                .map_or(call.caller_account(), |e| e.debited_account);
-            let balance = staged_accounts
-                .get(&payer)
-                .ok_or("missing refund payer")?
-                .total_gas();
-            let total = reserved.entry(payer).or_insert(balance);
-            *total = total
-                .checked_add(call.refundable_gas()?)
-                .ok_or("insufficient refund headroom")?;
-            gas_with_refunds = gas_with_refunds
-                .checked_add(call.refundable_gas()?)
-                .ok_or("insufficient supply headroom")?;
-        }
+        check_refund_headroom(
+            &newly_queued_syscalls,
+            staged_total_gas_supply,
+            |id| staged_accounts.get(&id).map(|a| a.total_gas()),
+            None,
+        )?;
 
         // =========================================================================
         // STAGE 3: E-RoT 5-Pool PoS Split (35/40/15/7/3) + 30d EMA Burn Recycling + staking rewards
@@ -9021,6 +9295,9 @@ impl QuantumTrustChain {
         blk: &FinalizedPublicBlock,
         consensus_pk: &ConsensusPublicKey,
     ) -> Result<(), String> {
+        if self.threshold_accounting.signed_genesis {
+            return Err("signed genesis requires Simplex replay".into());
+        }
         verify_finalized_block(blk, None, consensus_pk)?;
         if blk.chain_id != self.chain_id {
             return Err("REPLAY_LINKAGE: chain_id mismatch".into());
@@ -9068,6 +9345,47 @@ pub struct GatewayOperation {
 
 /// Keep the complete public roster for hashing and replay. Only current
 /// authority is reduced when a member starts unbonding or loses stake.
+fn check_refund_headroom(
+    calls: &[QueuedThresholdSyscall],
+    mut supply: u64,
+    balance: impl Fn(AccountId) -> Option<u64>,
+    credit: Option<(AccountId, u64)>,
+) -> Result<(), String> {
+    let mut reserved = BTreeMap::<AccountId, u64>::new();
+    for call in calls {
+        if call.paid_gas() == 0 {
+            continue;
+        }
+        let payer = call
+            .execution()
+            .map_or(call.caller_account(), |e| e.debited_account);
+        let total = reserved.entry(payer);
+        let total = match total {
+            std::collections::btree_map::Entry::Vacant(v) => {
+                let value = balance(payer).ok_or("missing refund payer")?;
+                v.insert(
+                    value
+                        .checked_add(
+                            credit
+                                .filter(|(who, _)| *who == payer)
+                                .map_or(0, |(_, n)| n),
+                        )
+                        .ok_or("payer gas overflow")?,
+                )
+            }
+            std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+        };
+        let refund = call.refundable_gas()?;
+        *total = total
+            .checked_add(refund)
+            .ok_or("insufficient refund headroom")?;
+        supply = supply
+            .checked_add(refund)
+            .ok_or("insufficient supply headroom")?;
+    }
+    Ok(())
+}
+
 fn stake_checked_members<'a>(
     members: impl Iterator<Item = &'a AccountId>,
     regs: &BTreeMap<AccountId, L2SignerRegistration>,

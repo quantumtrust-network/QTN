@@ -162,6 +162,13 @@ def run(directory):
         wait_until(lambda: fetch(edge, "/chain/threshold/1")["type"] == "pending")
         query = json.loads(subprocess.check_output(client + ["status", "--call-id", "1"] + gateway))
         assert not query["verified"]
+        pins = directory / "validator-keys.json"
+        pins.write_text(json.dumps(keys))
+        verified = json.loads(subprocess.check_output(client + [
+            "status", "--call-id", "1", "--validator-keys", pins, "--dev",
+            "--chain-id", "qtn-e2e-21",
+        ] + gateway))
+        assert verified["verified"] and verified["call_id"] == 1 and verified["type"] == "pending"
         pending = query["response"]
         assert pending["kind"] == "inclusion" and pending["proof_format"] == "qmdb-current-v8"
         assert pending["verifiable_proof_cbor_hex"] and pending["certificate_hex"]

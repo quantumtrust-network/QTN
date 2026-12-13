@@ -9,7 +9,7 @@
 //! - [`kem_delivery`]: FIPS 203 `ML-KEM-768.Encaps_internal` + `ChaCha20-Poly1305` encrypted
 //!   sub-share delivery and deterministic on-chain dispute replay.
 //! - [`mldsa_air`] & [`vetkd_air`]: Zero-knowledge Plonky3 STARK AIRs (`HidingFriPcs` +
-//!   `MerkleTreeHidingMmcs`, `128`-bit conjectured FRI soundness).
+//!   `MerkleTreeHidingMmcs`, see `verify_lattice_security.py` for the separate error terms).
 //! - [`reshare`]: High-level provers & verifiers for `ReshareDealAir`, `ReshareAccAir`, and
 //!   on-demand `SignDisputeAir`.
 
@@ -20,6 +20,7 @@ pub mod kem_delivery;
 pub mod mldsa_air;
 pub mod poseidon;
 pub mod reshare;
+mod secret_trace;
 pub mod stark_config;
 pub mod threshold;
 pub mod vetkd_air;
@@ -143,6 +144,7 @@ mod tests {
                     .collect();
 
                 let deal_stmt = ReshareDealStatement {
+                    rotation_id: [4; 32],
                     key_slot_tag: slot,
                     profile,
                     old_epoch: 1,
@@ -171,6 +173,11 @@ mod tests {
                     verify_ms
                 );
 
+                let other = ReshareDealStatement {
+                    rotation_id: [5; 32],
+                    ..deal_stmt.clone()
+                };
+                assert!(verify_reshare_deal(&other, &proof).is_err());
                 // Attack 1: Wrong old commitment (forged g_i(0)) -> proof fails verify AND prover rejects.
                 let mut wrong_old = old_comms[&dealer_id];
                 wrong_old[0] ^= 1;
@@ -243,8 +250,8 @@ mod tests {
                     new_share[k] = if profile == ShareProfile::VetKd {
                         add_qc(new_share[k], mul_qc(lam, u[k]))
                     } else {
-                        ((new_share[k] as u128 + (lam as u128) * (u[k] as u128)) % (modulus as u128))
-                            as u64
+                        ((new_share[k] as u128 + (lam as u128) * (u[k] as u128))
+                            % (modulus as u128)) as u64
                     };
                 }
             }
@@ -261,6 +268,7 @@ mod tests {
                 .collect();
 
             let acc_stmt = ReshareAccStatement {
+                rotation_id: [4; 32],
                 key_slot_tag: slot,
                 profile,
                 target_epoch: 2,
@@ -290,7 +298,8 @@ mod tests {
             let mut forged_new = new_share.clone();
             forged_new[7] = (forged_new[7] + 1) % modulus;
             let forged_new_comm =
-                compute_share_commitment(slot, profile, 2, recv_id, &forged_new, &new_salt).unwrap();
+                compute_share_commitment(slot, profile, 2, recv_id, &forged_new, &new_salt)
+                    .unwrap();
             let bad_acc_stmt = ReshareAccStatement {
                 new_share_commitment: &forged_new_comm,
                 ..acc_stmt.clone()
@@ -479,7 +488,8 @@ mod tests {
         let mut big_e1 = e1_signed;
         big_e1[0][0] = 4;
         let mut big_u = u_polys;
-        big_u[0][0] = (big_u[0][0] + (4 - e1_signed[0][0]).rem_euclid(Q_VETKD as i64) as u64) % Q_VETKD;
+        big_u[0][0] =
+            (big_u[0][0] + (4 - e1_signed[0][0]).rem_euclid(Q_VETKD as i64) as u64) % Q_VETKD;
         let big_stmt = VetKdCiphertextStatement {
             u_polys: &big_u,
             ..stmt

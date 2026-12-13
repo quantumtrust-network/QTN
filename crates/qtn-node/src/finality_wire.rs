@@ -180,3 +180,78 @@ impl FinalityPacket {
         Ok(entry)
     }
 }
+
+/// Verify historical inclusion against caller-pinned keys. No network access
+/// or validator signing material is needed. Never echo unverified JSON.
+pub fn verify_status_bundle(j: &serde_json::Value) -> Result<serde_json::Value, String> {
+    use crate::mldsa_scheme::{default_simplex_namespace, MlDsa65PublicKey};
+    use commonware_utils::{ordered::Set, TryCollect};
+    use qtn_core::state_delta::{
+        decode_state_db_entry, receipt_state_key, syscall_state_key, DecodedStateEntry,
+    };
+    let raw = |v: &serde_json::Value| {
+        hex::decode(v.as_str().ok_or("missing hex")?).map_err(|_| "invalid hex")
+    };
+    let keys = j["keys"].as_array().ok_or("missing pins")?;
+    if keys.len() != 64 && !(j["dev"] == true && (4..64).contains(&keys.len())) {
+        return Err("invalid validator count".into());
+    }
+    let keys: Set<_> = keys
+        .iter()
+        .map(|v| {
+            MlDsa65PublicKey::from_bytes(raw(v)?.try_into().map_err(|_| "invalid PK length")?)
+                .map_err(|_| "invalid PK")
+        })
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .try_collect()
+        .map_err(|_| "duplicate validator")?;
+    let scheme = MlDsa65SimplexScheme::verifier(default_simplex_namespace(), keys);
+    let suffix = j["suffix"].as_array().ok_or("missing ancestry")?;
+    if suffix.len() > 32 {
+        return Err("oversized ancestry".into());
+    }
+    let path = suffix
+        .iter()
+        .map(|s| qtn_zk::threshold::decode(&raw(s)?, 4 * 1024 * 1024))
+        .collect::<Result<Vec<QtnSimplexBlock>, String>>()?;
+    let chain = j["chain"]
+        .as_str()
+        .filter(|c| !c.is_empty())
+        .ok_or("missing chain")?;
+    let id = j["id"]
+        .as_u64()
+        .filter(|i| (1..1 << 56).contains(i))
+        .ok_or("invalid call id")?;
+    let h = j["height"].as_u64().ok_or("missing height")?;
+    let entry = FinalityPacket::verify(&raw(&j["packet"])?, &scheme, chain, h, &path)?;
+    let proof: crate::storage_engine::QtnVerifiableStateProof =
+        qtn_zk::threshold::decode(&raw(&j["proof"])?, 2 * 1024 * 1024)?;
+    let key = match j["kind"].as_str() {
+        Some("pending") => syscall_state_key(id),
+        Some("receipt") => receipt_state_key(id),
+        _ => return Err("invalid status type".into()),
+    };
+    let value = proof
+        .verify(&key, &Sha256Digest::from(entry.ledger_block.state_root))?
+        .ok_or("missing proven value")?;
+    if value != raw(&j["value"])? {
+        return Err("inconsistent proven value".into());
+    }
+    match decode_state_db_entry(&key, value)? {
+        DecodedStateEntry::PendingSyscall(c)
+            if c.call_id() == id
+                && c.execution().is_some_and(|e| {
+                    e.context.chain_id == chain
+                        && e.context.enqueued_height <= h
+                        && h < e.context.expires_at_height
+                }) => {}
+        DecodedStateEntry::CompletedReceipt(r)
+            if r.call_id() == id && r.completed_height() <= h => {}
+        _ => return Err("wrong order value".into()),
+    }
+    Ok(
+        serde_json::json!({"verified":true,"chain_id":chain,"call_id":id,"anchor_height":h,
+        "type":j["kind"],"encoded_value_hex":hex::encode(value)}),
+    )
+}

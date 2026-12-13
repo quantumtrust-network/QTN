@@ -135,8 +135,8 @@ impl PublicGenesis {
             || !snapshot.pending_system_ops.is_empty()
             || snapshot.threshold_accounting.master.used != 0
             || snapshot.threshold_accounting.master.retired
-            || snapshot.threshold_accounting.ica_high_water != 0
-            || snapshot.threshold_accounting.root_high_water != 0
+            || !snapshot.threshold_accounting.spent_bundles.is_empty()
+            || !snapshot.threshold_accounting.retired_masters.is_empty()
             || !snapshot.threshold_accounting.crls.is_empty()
             || !snapshot.threshold_accounting.ceremonies.is_empty()
             || !snapshot.threshold_accounting.rotation_seq.is_empty()

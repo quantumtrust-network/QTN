@@ -1,9 +1,10 @@
 //! Server-side proof of all eleven equations. One polynomial selector also selects
 //! the range, commitment sponge and three independent public multipliers.
-use super::pair::{absorb, permutation_rows};
+use super::pair::absorb;
 use super::*;
 use crate::field_ext::{eval_poly_256_qc, lagrange_weights_at, pow_mod, sub_qc, FsChallengeStream};
 use crate::poseidon::{bytes_to_digest, digest_to_bytes, share_commitment_header, ShareProfile};
+use crate::secret_trace::{permutation_rows, wipe, SecretVec};
 use crate::threshold::{hash, strict_postcard, Hash, Opening, MAX_PROOF};
 use serde_bytes::{ByteArray, Bytes};
 
@@ -11,7 +12,13 @@ pub const ROWS: usize = 4096;
 const START: [usize; 12] = [0, 20, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50];
 const END: [usize; 12] = [19, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 60];
 const POLYS: usize = 61;
-const POLY: usize = VETKD_TRACE_WIDTH;
+// Keep just the short-range selector, two accumulators and the reduction lanes.
+const S_COEFF: usize = P2_NUM_COLS;
+const POLY_ACC_START: usize = S_COEFF + 1;
+const GRAND_SUM_START: usize = POLY_ACC_START + 6;
+const LANES_START: usize = GRAND_SUM_START + 6;
+const CH_START: usize = LANES_START + 4 * LANE_STRIDE;
+const POLY: usize = CH_START + 3 * CH_STRIDE;
 const STEP: usize = POLY + POLYS;
 const WIDTH: usize = STEP + 70;
 const WEIGHT: usize = 24;
@@ -214,7 +221,7 @@ impl VetKdShare<'_> {
                 let _ = absorb(&mut s, c);
             }
             out.push(digest_to_bytes(s[..4].try_into().unwrap()));
-            s.fill(G::ZERO);
+            wipe(&mut s);
         }
         Ok(out)
     }
@@ -349,7 +356,7 @@ impl<AB: AirBuilder<F = G>> Air<AB> for VetKdShareAir {
                     assert_base8_digit(b, l[base + k]);
                 }
             }
-            let (lo, hi, x, y, _) = lane_vetkd_exprs::<AB>(l, lane);
+            let (lo, hi, x, y, _) = lane_vetkd_exprs::<AB, LANES_START>(l, lane);
             limbs.push([x, y]);
             let flag = v(base + 19);
             b.assert_bool(flag.clone());
@@ -402,9 +409,9 @@ impl<AB: AirBuilder<F = G>> Air<AB> for VetKdShareAir {
             if j < 4 {
                 let nc = (2..66).fold(zero.clone(), |x, i| x + n[STEP + i]);
                 expected += block * AB::Expr::from(n[STEP + 1])
-                    + nc * lane_vetkd_exprs::<AB>(n, j).4
+                    + nc * lane_vetkd_exprs::<AB, LANES_START>(n, j).4
                     + (AB::Expr::from(n[STEP + 67]) + n[STEP + 68])
-                        * lane_salt_u32_expr::<AB>(n, j);
+                        * lane_salt_u32_expr::<AB, LANES_START>(n, j);
             }
             b.when_transition()
                 .assert_zero((one.clone() - t(68) - t(69)) * (AB::Expr::from(n[j]) - expected));
@@ -473,8 +480,8 @@ fn product(acc: &mut [u128; 3], x: u64, y: u64) {
 }
 impl Inputs {
     fn trace(&self, openings: &[Opening]) -> Result<RowMajorMatrix<G>, String> {
-        let mut values = vec![G::ZERO; ROWS * WIDTH];
-        let mut p2 = vec![[G::ZERO; 8]; ROWS];
+        let mut values = SecretVec(vec![G::ZERO; ROWS * WIDTH]);
+        let mut p2 = SecretVec(vec![[G::ZERO; 8]; ROWS]);
         let mut grand = [0; 3];
         let mut poly = [0; 3];
         let mut idx = 0;
@@ -507,7 +514,7 @@ impl Inputs {
                             let start = (k - START[i]) * 256 + 4 * (step - 2);
                             let c = &o.coeffs[start..start + 4];
                             for j in 0..4 {
-                                fill_vetkd_coeff_lane(row, j, c[j]);
+                                fill_vetkd_coeff_lane::<LANES_START>(row, j, c[j]);
                             }
                             for ch in 0..3 {
                                 let mut z = [0; 3];
@@ -516,7 +523,9 @@ impl Inputs {
                                     product(&mut z, c[j], self.powers[2 - j][ch]);
                                 }
                                 product(&mut z, c[3], 1);
-                                poly[ch] = fill_qc_reduction_channel(row, ch, z[0], z[1], z[2]);
+                                poly[ch] = fill_qc_reduction_channel::<CH_START>(
+                                    row, ch, z[0], z[1], z[2],
+                                );
                             }
                             absorb(
                                 &mut state,
@@ -528,7 +537,9 @@ impl Inputs {
                                 let mut z = [0; 3];
                                 product(&mut z, poly[ch], self.weights[k][ch]);
                                 product(&mut z, grand[ch], 1);
-                                grand[ch] = fill_qc_reduction_channel(row, ch, z[0], z[1], z[2]);
+                                grand[ch] = fill_qc_reduction_channel::<CH_START>(
+                                    row, ch, z[0], z[1], z[2],
+                                );
                             }
                             poly = [0; 3];
                             state
@@ -537,7 +548,7 @@ impl Inputs {
                             let offset = (step - 67) * 4;
                             let words = salt_bytes_to_limbs(&o.salt);
                             for j in 0..4 {
-                                fill_vetkd_salt_lane(
+                                fill_vetkd_salt_lane::<LANES_START>(
                                     row,
                                     j,
                                     words[offset + j].as_canonical_u64() as u32,
@@ -549,13 +560,11 @@ impl Inputs {
                     idx += 1;
                 }
             }
-            state.fill(G::ZERO);
+            wipe(&mut state);
         }
         debug_assert_eq!(idx, 4009);
         let result = qc_triple_to_limbs(grand);
         if result != self.public[TARGET..] {
-            values.fill(G::ZERO);
-            p2.fill([G::ZERO; 8]);
             return Err("invalid share equation".into());
         }
         for row in values[idx * WIDTH..].chunks_exact_mut(WIDTH) {
@@ -563,8 +572,8 @@ impl Inputs {
             row[POLY + 60] = G::ONE;
             row[GRAND_SUM_START..GRAND_SUM_START + 6].copy_from_slice(&result);
         }
-        permutation_rows(&mut values, WIDTH, p2);
-        Ok(RowMajorMatrix::new(values, WIDTH))
+        permutation_rows(&mut values, WIDTH, &p2);
+        Ok(RowMajorMatrix::new(values.take(), WIDTH))
     }
 }
 

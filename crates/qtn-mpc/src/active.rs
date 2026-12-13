@@ -480,7 +480,7 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
         )?))
     }
     fn open<F: Scalar>(&mut self, shares: &[F]) -> Result<Vec<F>, String> {
-        let mut bytes = Zeroizing::new(Vec::new());
+        let mut bytes = Zeroizing::new(Vec::with_capacity(shares.len() * F::SIZE));
         for &v in shares {
             v.write(&mut bytes)
         }
@@ -787,12 +787,21 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
         if t.session != self.session {
             return Err("wrong triple session".into());
         }
+        if self.failed {
+            return Err("aborted MPC session".into());
+        }
         let [u, v, w] = bootstrap;
-        Ok(AuthenticatedTriple([
-            self.authenticate(alpha, t.a, u)?,
-            self.authenticate(alpha, t.b, v)?,
-            self.authenticate(alpha, t.c, w)?,
-        ]))
+        let result = (|| {
+            Ok(AuthenticatedTriple([
+                self.authenticate(alpha, t.a, u)?,
+                self.authenticate(alpha, t.b, v)?,
+                self.authenticate(alpha, t.c, w)?,
+            ]))
+        })();
+        if result.is_err() {
+            self.failed = true;
+        }
+        result
     }
 }
 fn residual<F: Scalar>(r: F, c: F, w: F, u: F, v: F, d: F, e: F) -> F {
@@ -862,10 +871,10 @@ impl<F: Scalar> DaBit<F> {
 }
 impl<T: MpcTransport> LocalMpcParticipant<T> {
     fn raw_products<F: Scalar>(&mut self, pairs: &[(F, F)]) -> Result<Zeroizing<Vec<F>>, String> {
-        let mut products = Zeroizing::new(Vec::new());
+        let mut products = Zeroizing::new(Vec::with_capacity(pairs.len()));
         for batch in pairs.chunks(self.vss_width::<F>() / 2) {
             let triples = self.triples::<F>(batch.len())?;
-            let mut diffs = Zeroizing::new(Vec::new());
+            let mut diffs = Zeroizing::new(Vec::with_capacity(2 * batch.len()));
             for (&(x, y), t) in batch.iter().zip(&triples) {
                 diffs.extend([x.sub(t.a), y.sub(t.b)]);
             }
@@ -928,19 +937,45 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
         for (x, y) in a.iter().zip(b.iter()) {
             self.bitness(x)?;
             self.bitness(y)?;
-            let mut parity = Zeroizing::new(x[len..].to_vec());
+            // Coin choices are public. Batch all independent XORs per tree
+            // level and carry odd terms without spending a triple.
+            let mut rows = Zeroizing::new(
+                (0..128)
+                    .map(|i| {
+                        let mut r = Vec::with_capacity(len + 1);
+                        r.push(x[len + i]);
+                        r
+                    })
+                    .collect::<Vec<_>>(),
+            );
             let mut xor = Zeroizing::new(y[len..].to_vec());
             for k in 0..len {
-                let mut row = Zeroizing::new(Vec::new());
                 for i in 0..128 {
-                    let take = coin.random::<bool>();
-                    row.push((parity[i], if take { x[k] } else { F::default() }));
-                    if take {
+                    if coin.random::<bool>() {
+                        rows[i].push(x[k]);
                         xor[i] = xor[i].add(y[k]);
                     }
                 }
-                parity = self.xor(&row)?;
             }
+            while rows.iter().any(|r| r.len() > 1) {
+                let mut pairs =
+                    Zeroizing::new(Vec::with_capacity(rows.iter().map(|r| r.len() / 2).sum()));
+                pairs.extend(
+                    rows.iter()
+                        .flat_map(|r| r.chunks_exact(2).map(|p| (p[0], p[1]))),
+                );
+                let merged = self.xor(&pairs)?;
+                let mut off = 0;
+                for r in rows.iter_mut() {
+                    let n = r.len() / 2;
+                    let odd = (r.len() % 2 == 1).then(|| r[r.len() - 1]);
+                    r.zeroize();
+                    r.extend_from_slice(&merged[off..off + n]);
+                    r.extend(odd);
+                    off += n;
+                }
+            }
+            let parity = Zeroizing::new(rows.iter().map(|r| r[0]).collect::<Vec<_>>());
             let px = self.open(&parity)?;
             let py = self.open(&xor)?;
             if !paired_openings_match(&px, &py) {
