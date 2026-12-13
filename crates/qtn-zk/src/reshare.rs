@@ -1,4 +1,4 @@
-//! High-level Plonky3 prover and verifier entry points for:
+//! High-level Plonky3 KoalaBear + LogUp prover and verifier entry points for:
 //! 1. **Phase 1 Dealing (`ReshareDealAir`)** — dual-modulus (`ML-DSA-65` mod `q` and `PQ-vetKD` mod `Q_C`).
 //! 2. **Phase 3 Accumulation (`ReshareAccAir`)** — dual-modulus Lagrange accumulation verification.
 //! 3. **On-Demand Signing Dispute (`SignDisputeAir`)** — `ML-DSA-65` negacyclic share-opening proof.
@@ -8,7 +8,8 @@ use crate::field_ext::{
     Fq6, FsChallengeStream, VETKD_NUM_CHALLENGES,
 };
 use crate::mldsa_air::{
-    prove_mldsa_linear_relation, verify_mldsa_linear_relation, MlDsaBlockWitness,
+    prove_mldsa_linear_relation_v3, prove_mldsa_linear_relation_with_id,
+    verify_mldsa_linear_relation_v3, verify_mldsa_linear_relation_with_id, MlDsaBlockWitness,
     MlDsaPublicStatement,
 };
 use crate::poseidon::{
@@ -17,25 +18,30 @@ use crate::poseidon::{
     subshare_commitment_header, ShareProfile, StatementBlockMeta, MLDSA_COEFFS, MLDSA_NUM_POLYS,
     Q_MLDSA, Q_VETKD,
 };
+use crate::stark_config::{
+    ZkStarkProofV3, AIR_ID_RESHARE_ACC, AIR_ID_RESHARE_DEAL, AIR_ID_SIGN_DISPUTE,
+};
 use crate::vetkd_air::{
-    prove_vetkd_linear_relation, qc_triple_to_limbs, verify_vetkd_linear_relation,
+    prove_vetkd_linear_relation_with_id, qc_triple_to_limbs, verify_vetkd_linear_relation_with_id,
     VetKdBlockWitness, VetKdPublicStatement,
 };
-use serde::{Deserialize, Serialize};
+use cbor2::Cbor;
+use serde_bytes::ByteArray;
 use sha3::{Digest, Sha3_256};
 use std::collections::BTreeMap;
 use zeroize::Zeroize;
 
-/// Versioned wire envelope for `SignDisputeAir` proofs.
+/// Canonical V3 RFC 8949 CBOR wire envelope for `SignDisputeAir` proofs (zero double-`postcard`).
 ///
 /// The prover commits to the negacyclic wraparound quotient `Q_wrap` in `quot_commitment` BEFORE
 /// Fiat-Shamir challenges `(alpha, gamma)` are derived, ensuring zero adaptive-witness malleability
 /// and zero secret-share leakage.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SignDisputeProofEnvelope {
-    pub version: u8,
-    pub quot_commitment: [u8; 32],
-    pub stark_proof: Vec<u8>,
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct SignDisputeProofV3 {
+    #[cbor(key = 1)]
+    pub quot_commitment: ByteArray<32>,
+    #[cbor(key = 2)]
+    pub stark_proof: ZkStarkProofV3,
 }
 
 /// Public inputs for verifying a Phase 1 dealing proof (`ReshareDealAir`).
@@ -86,14 +92,9 @@ pub struct SignDisputeStatement<'a> {
     pub bundle_id: u64,
     pub node_id: u32,
     pub slot_idx: u32,
-    /// Public challenge polynomial `c'` in `[0, q)` (`c` when `v_pub = lambda_i^{-1} (z_i - mask_{z,i})`).
     pub c_prime: &'a [u64; 256],
-    /// Public opened partial response `v_pub` (`1,280` coeffs in `[0, q)`) satisfying
-    /// `v_pub = y_i + c' * s_{1,i} mod (X^256 + 1, q)`.
     pub v_pub: &'a [u64],
-    /// Replica's on-chain active share commitment `C_i^(e)`.
     pub share_commitment: &'a [u8; 32],
-    /// Replica's committed nonce share `Y_i^(b,s)` for this bundle and slot.
     pub nonce_commitment: &'a [u8; 32],
 }
 
@@ -108,7 +109,7 @@ pub struct SignDisputeWitness<'a> {
 
 fn deal_fs_seed(stmt: &ReshareDealStatement<'_>) -> [u8; 32] {
     let mut h = Sha3_256::new();
-    h.update(b"QTN-ZK-RESHARE-DEAL-FS-V2|");
+    h.update(b"QTN-ZK-RESHARE-DEAL-FS-V3-KB|");
     h.update(stmt.rotation_id);
     h.update([stmt.key_slot_tag]);
     h.update(stmt.old_epoch.to_be_bytes());
@@ -126,7 +127,7 @@ fn deal_fs_seed(stmt: &ReshareDealStatement<'_>) -> [u8; 32] {
 
 fn acc_fs_seed(stmt: &ReshareAccStatement<'_>) -> [u8; 32] {
     let mut h = Sha3_256::new();
-    h.update(b"QTN-ZK-RESHARE-ACC-FS-V2|");
+    h.update(b"QTN-ZK-RESHARE-ACC-FS-V3-KB|");
     h.update(stmt.rotation_id);
     h.update([stmt.key_slot_tag]);
     h.update(stmt.target_epoch.to_be_bytes());
@@ -142,7 +143,7 @@ fn acc_fs_seed(stmt: &ReshareAccStatement<'_>) -> [u8; 32] {
 
 fn sign_dispute_fs_seed(stmt: &SignDisputeStatement<'_>, quot_commitment: &[u8; 32]) -> [u8; 32] {
     let mut h = Sha3_256::new();
-    h.update(b"QTN-ZK-SIGN-DISPUTE-FS-V1|");
+    h.update(b"QTN-ZK-SIGN-DISPUTE-FS-V3-KB|");
     h.update([stmt.key_slot_tag]);
     h.update(stmt.epoch.to_be_bytes());
     h.update(stmt.bundle_id.to_be_bytes());
@@ -192,7 +193,7 @@ fn prepare_deal_mldsa(
             stmt.dealer_id,
         )?,
         commitment: bytes_to_digest(stmt.old_commitment)?,
-        weight: weights[0].to_goldilocks(),
+        weight: weights[0].to_koalabear(),
     });
     for (idx, &recv_id) in target_ids.iter().enumerate() {
         metas.push(StatementBlockMeta {
@@ -204,7 +205,7 @@ fn prepare_deal_mldsa(
                 recv_id,
             )?,
             commitment: bytes_to_digest(&stmt.subshare_commitments[&recv_id])?,
-            weight: weights[1 + idx].to_goldilocks(),
+            weight: weights[1 + idx].to_koalabear(),
         });
     }
     let stmt_digest = compute_statement_digest(&metas);
@@ -297,7 +298,7 @@ pub fn prove_reshare_deal(
                     salt: *salt,
                 });
             }
-            prove_mldsa_linear_relation(&blocks, &pub_stmt)
+            prove_mldsa_linear_relation_with_id(AIR_ID_RESHARE_DEAL, &blocks, &pub_stmt)
         }
         ShareProfile::VetKd => {
             let (metas, pub_stmt, target_ids) = prepare_deal_vetkd(stmt)?;
@@ -318,7 +319,7 @@ pub fn prove_reshare_deal(
                     salt: *salt,
                 });
             }
-            prove_vetkd_linear_relation(&blocks, &pub_stmt)
+            prove_vetkd_linear_relation_with_id(AIR_ID_RESHARE_DEAL, &blocks, &pub_stmt)
         }
     }
 }
@@ -331,11 +332,11 @@ pub fn verify_reshare_deal(
     match stmt.profile {
         ShareProfile::MlDsa65 => {
             let (_, pub_stmt, _) = prepare_deal_mldsa(stmt)?;
-            verify_mldsa_linear_relation(proof_bytes, &pub_stmt)
+            verify_mldsa_linear_relation_with_id(AIR_ID_RESHARE_DEAL, proof_bytes, &pub_stmt)
         }
         ShareProfile::VetKd => {
             let (_, pub_stmt, _) = prepare_deal_vetkd(stmt)?;
-            verify_vetkd_linear_relation(proof_bytes, &pub_stmt)
+            verify_vetkd_linear_relation_with_id(AIR_ID_RESHARE_DEAL, proof_bytes, &pub_stmt)
         }
     }
 }
@@ -363,7 +364,7 @@ fn prepare_acc_mldsa(
                 stmt.receiver_id,
             )?,
             commitment: bytes_to_digest(&stmt.qualified_subshare_commitments[&dealer_id])?,
-            weight: Fq6::from_base(lambdas[idx]).to_goldilocks(),
+            weight: Fq6::from_base(lambdas[idx]).to_koalabear(),
         });
     }
     metas.push(StatementBlockMeta {
@@ -374,7 +375,7 @@ fn prepare_acc_mldsa(
             stmt.receiver_id,
         )?,
         commitment: bytes_to_digest(stmt.new_share_commitment)?,
-        weight: Fq6::from_base(Q_MLDSA - 1).to_goldilocks(),
+        weight: Fq6::from_base(Q_MLDSA - 1).to_koalabear(),
     });
 
     let stmt_digest = compute_statement_digest(&metas);
@@ -469,7 +470,7 @@ pub fn prove_reshare_accumulate(
                 coeffs: witness.new_share.to_vec(),
                 salt: *witness.new_salt,
             });
-            prove_mldsa_linear_relation(&blocks, &pub_stmt)
+            prove_mldsa_linear_relation_with_id(AIR_ID_RESHARE_ACC, &blocks, &pub_stmt)
         }
         ShareProfile::VetKd => {
             let (metas, pub_stmt, dealer_ids) = prepare_acc_vetkd(stmt)?;
@@ -490,7 +491,7 @@ pub fn prove_reshare_accumulate(
                 coeffs: witness.new_share.to_vec(),
                 salt: *witness.new_salt,
             });
-            prove_vetkd_linear_relation(&blocks, &pub_stmt)
+            prove_vetkd_linear_relation_with_id(AIR_ID_RESHARE_ACC, &blocks, &pub_stmt)
         }
     }
 }
@@ -503,11 +504,11 @@ pub fn verify_reshare_accumulate(
     match stmt.profile {
         ShareProfile::MlDsa65 => {
             let (_, pub_stmt, _) = prepare_acc_mldsa(stmt)?;
-            verify_mldsa_linear_relation(proof_bytes, &pub_stmt)
+            verify_mldsa_linear_relation_with_id(AIR_ID_RESHARE_ACC, proof_bytes, &pub_stmt)
         }
         ShareProfile::VetKd => {
             let (_, pub_stmt, _) = prepare_acc_vetkd(stmt)?;
-            verify_vetkd_linear_relation(proof_bytes, &pub_stmt)
+            verify_vetkd_linear_relation_with_id(AIR_ID_RESHARE_ACC, proof_bytes, &pub_stmt)
         }
     }
 }
@@ -538,7 +539,7 @@ fn prepare_sign_dispute(
                 stmt.node_id,
             )?,
             commitment: bytes_to_digest(stmt.share_commitment)?,
-            weight: w_s.to_goldilocks(),
+            weight: w_s.to_koalabear(),
         },
         StatementBlockMeta {
             header: nonce_commitment_header(
@@ -548,7 +549,7 @@ fn prepare_sign_dispute(
                 stmt.slot_idx,
             )?,
             commitment: bytes_to_digest(stmt.nonce_commitment)?,
-            weight: w_y.to_goldilocks(),
+            weight: w_y.to_koalabear(),
         },
         StatementBlockMeta {
             header: sign_quot_commitment_header(
@@ -558,7 +559,7 @@ fn prepare_sign_dispute(
                 stmt.slot_idx,
             )?,
             commitment: bytes_to_digest(quot_commitment)?,
-            weight: w_q.to_goldilocks(),
+            weight: w_q.to_koalabear(),
         },
     ];
     let stmt_digest = compute_statement_digest(&metas);
@@ -603,8 +604,12 @@ pub fn prove_sign_dispute(
         stmt.node_id,
         stmt.slot_idx,
     )?;
-    let quot_commitment =
-        compute_poseidon_commitment(quot_hdr, &quot_coeffs, ShareProfile::MlDsa65, witness.quot_salt)?;
+    let quot_commitment = compute_poseidon_commitment(
+        quot_hdr,
+        &quot_coeffs,
+        ShareProfile::MlDsa65,
+        witness.quot_salt,
+    )?;
     let (metas, pub_stmt) = prepare_sign_dispute(stmt, &quot_commitment)?;
     let blocks = vec![
         MlDsaBlockWitness {
@@ -624,13 +629,12 @@ pub fn prove_sign_dispute(
         },
     ];
     quot_coeffs.zeroize();
-    let stark_proof = prove_mldsa_linear_relation(&blocks, &pub_stmt)?;
-    let env = SignDisputeProofEnvelope {
-        version: 1,
-        quot_commitment,
+    let stark_proof = prove_mldsa_linear_relation_v3(AIR_ID_SIGN_DISPUTE, &blocks, &pub_stmt)?;
+    let env = SignDisputeProofV3 {
+        quot_commitment: ByteArray::new(quot_commitment),
         stark_proof,
     };
-    postcard::to_allocvec(&env).map_err(|e| format!("SIGN_DISPUTE_ENCODE_FAILED: {e}"))
+    cbor2::to_canonical_vec(&env).map_err(|e| format!("SIGN_DISPUTE_ENCODE_FAILED: {e}"))
 }
 
 /// Verifies a serialized `SignDisputeAir` proof envelope.
@@ -641,14 +645,9 @@ pub fn verify_sign_dispute(
     if proof_bytes.is_empty() || proof_bytes.len() > crate::threshold::MAX_PROOF {
         return Err("invalid proof length".into());
     }
-    let env: SignDisputeProofEnvelope = crate::threshold::strict_postcard(proof_bytes)
-        .map_err(|e| format!("SIGN_DISPUTE_DECODE_FAILED: {e}"))?;
-    if env.version != 1 {
-        return Err(format!(
-            "UNSUPPORTED_SIGN_DISPUTE_VERSION: {}",
-            env.version
-        ));
-    }
+    let env: SignDisputeProofV3 =
+        crate::threshold::decode(proof_bytes, crate::threshold::MAX_PROOF)
+            .map_err(|e| format!("SIGN_DISPUTE_DECODE_FAILED: {e}"))?;
     let (_, pub_stmt) = prepare_sign_dispute(stmt, &env.quot_commitment)?;
-    verify_mldsa_linear_relation(&env.stark_proof, &pub_stmt)
+    verify_mldsa_linear_relation_v3(AIR_ID_SIGN_DISPUTE, &env.stark_proof, &pub_stmt)
 }

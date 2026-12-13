@@ -1,216 +1,290 @@
-//! PairRoot and PairSession use two separate four-permutation sponges.
-//! The same private 256-bit input is constrained on all eight rows.
-use super::*;
-use crate::poseidon::{bytes_to_digest, digest_to_bytes};
-use crate::threshold::{strict_postcard, Hash, MAX_PROOF};
-use p3_goldilocks::default_goldilocks_poseidon2_8;
-use p3_symmetric::Permutation;
+//! `PairRoot` and `PairSession` derivation over `Poseidon2KoalaBear<16>` (Rate 8, Capacity 8).
+//! Both four-permutation sponges share the exact same private 256-bit pairwise key across all
+//! 8 rows of the repeating cycle (`ROWS = 128` for the `HidingFriPcs` disclosure budget).
 
-const STEP: usize = P2_NUM_COLS;
+use crate::field_ext::split_qc_26;
+use crate::lookup_range::{ab_assert_zero, ab_assert_zero_tr, eval_poseidon2_koala16_air};
+use crate::poseidon::{
+    bytes_to_digest, digest_to_bytes, salt_bytes_to_u16_limbs, P2_RATE, P2_WIDTH, Q_VETKD,
+};
+use crate::secret_trace::{
+    permutation_rows_koala16, wipe, SecretVec, ZeroizingFlatMatrix, P2_KOALA16_NUM_COLS,
+};
+use crate::stark_config::{
+    prover_stark_config, verifier_stark_config, QtnStarkProof, Val, ZkStarkProofV3,
+    AIR_ID_PAIR_SEED_DERIVE,
+};
+use crate::threshold::{strict_postcard, Hash, MAX_PROOF};
+use p3_air::{Air, AirBuilder, BaseAir, WindowAccess};
+use p3_field::PrimeCharacteristicRing;
+use p3_koala_bear::{default_koalabear_poseidon2_16, KoalaBear};
+use p3_symmetric::Permutation;
+use p3_uni_stark::{prove, verify};
+
+const P2_POST_OFFSET: usize = P2_KOALA16_NUM_COLS - P2_WIDTH;
+const STEP: usize = P2_KOALA16_NUM_COLS;
 const WORDS: usize = STEP + 8;
-const BITS: usize = WORDS + 8;
+const BITS: usize = WORDS + 16;
 const WIDTH: usize = BITS + 32;
-// Repeat the fixed schedule for the PCS hiding budget without reducing FRI queries.
+// Repeat the fixed 8-row schedule 16 times (`128 >= 80`) for `HidingFriPcs` query disclosure budget.
 const ROWS: usize = 128;
 
-use crate::secret_trace::{permutation_rows, wipe, SecretVec};
-
-pub(super) fn absorb(state: &mut [Goldilocks; 8], chunk: &[Goldilocks]) -> [Goldilocks; 8] {
+pub(super) fn absorb(state: &mut [KoalaBear; P2_WIDTH], chunk: &[KoalaBear]) -> [KoalaBear; P2_WIDTH] {
+    debug_assert!(chunk.len() <= P2_RATE);
     for (v, x) in state.iter_mut().zip(chunk) {
-        *v += *x
+        *v += *x;
     }
     let input = *state;
-    default_goldilocks_poseidon2_8().permute_mut(state);
+    default_koalabear_poseidon2_16().permute_mut(state);
     input
 }
 
-/// Context is the full 32-byte H_D of the root or session descriptor.
+/// Deterministically derives a 32-byte pairwise root or session digest from `(context, key)`
+/// using 4 `Poseidon2KoalaBear<16>` Rate-8 permutations over `16 x u16` limbs each.
 pub fn derive(context: &Hash, key: &Hash) -> Hash {
-    let mut state = [Goldilocks::ZERO; 8];
+    let mut state = [KoalaBear::ZERO; P2_WIDTH];
     for bound in [context, key] {
-        let mut words = salt_bytes_to_limbs(bound);
-        for chunk in words.chunks_exact(4) {
+        let mut words = salt_bytes_to_u16_limbs(bound);
+        for chunk in words.chunks_exact(P2_RATE) {
             let mut copy = absorb(&mut state, chunk);
             wipe(&mut copy);
         }
         wipe(&mut words);
     }
-    let result = digest_to_bytes(state[..4].try_into().unwrap());
+    let result = digest_to_bytes(state[..8].try_into().unwrap());
     wipe(&mut state);
     result
 }
 
+/// Computes the legacy pairwise 52-bit `Q_VETKD` polynomial mask commitment over `(context, mask, salt)`.
 pub fn mask_commitment(context: &Hash, mask: &[u64], salt: &Hash) -> Result<Hash, String> {
     if mask.len() != 256 || mask.iter().any(|&x| x >= Q_VETKD) {
         return Err("invalid pair mask".into());
     }
-    let mut state = [Goldilocks::ZERO; 8];
-    for v in salt_bytes_to_limbs(context).chunks_exact(4) {
-        let _ = absorb(&mut state, v);
+    let mut state = [KoalaBear::ZERO; P2_WIDTH];
+    let mut ctx_words = salt_bytes_to_u16_limbs(context);
+    for v in ctx_words.chunks_exact(P2_RATE) {
+        let mut copy = absorb(&mut state, v);
+        wipe(&mut copy);
     }
+    wipe(&mut ctx_words);
+
     for c in mask.chunks_exact(4) {
-        let _ = absorb(
-            &mut state,
-            &[
-                Goldilocks::new(c[0]),
-                Goldilocks::new(c[1]),
-                Goldilocks::new(c[2]),
-                Goldilocks::new(c[3]),
-            ],
-        );
+        let mut limbs = [KoalaBear::ZERO; 8];
+        for m in 0..4 {
+            let (lo, hi) = split_qc_26(c[m]);
+            limbs[2 * m] = KoalaBear::new(lo as u32);
+            limbs[2 * m + 1] = KoalaBear::new(hi as u32);
+        }
+        let mut copy = absorb(&mut state, &limbs);
+        wipe(&mut copy);
+        wipe(&mut limbs);
     }
-    for v in salt_bytes_to_limbs(salt).chunks_exact(4) {
-        let _ = absorb(&mut state, v);
+
+    let mut salt_words = salt_bytes_to_u16_limbs(salt);
+    for v in salt_words.chunks_exact(P2_RATE) {
+        let mut copy = absorb(&mut state, v);
+        wipe(&mut copy);
     }
-    let result = digest_to_bytes(state[..4].try_into().unwrap());
+    wipe(&mut salt_words);
+
+    let result = digest_to_bytes(state[..8].try_into().unwrap());
     wipe(&mut state);
     Ok(result)
 }
 
-#[derive(Clone)]
-pub struct PairSeedDeriveAir(GoldilocksPoseidon2Air8);
-impl Default for PairSeedDeriveAir {
-    fn default() -> Self {
-        Self(Poseidon2Air::new(poseidon2_8_air_constants()))
-    }
-}
-impl BaseAir<Goldilocks> for PairSeedDeriveAir {
-    fn width(&self) -> usize {
-        WIDTH
-    }
-    fn num_public_values(&self) -> usize {
-        24
-    }
-    fn max_constraint_degree(&self) -> Option<usize> {
-        Some(8)
-    }
-}
-impl<AB: AirBuilder<F = Goldilocks>> Air<AB> for PairSeedDeriveAir {
-    fn eval(&self, b: &mut AB) {
-        self.0.eval(
-            &mut SubAirBuilder::<_, GoldilocksPoseidon2Air8, AB::Var>::new(b, 0..P2_NUM_COLS),
-        );
-        let main = b.main();
-        let l = main.current_slice();
-        let n = main.next_slice();
-        let pi: Vec<AB::Expr> = b.public_values().iter().map(|v| (*v).into()).collect();
-        let sel = |i: usize| AB::Expr::from(l[STEP + i]);
+#[derive(Clone, Default)]
+pub struct PairSeedDeriveAir;
+
+impl PairSeedDeriveAir {
+    #[inline(never)]
+    fn eval_schedule<AB: AirBuilder<F = Val>>(b: &mut AB) {
+        let (local_vec, next_vec, pi): (Vec<AB::Expr>, Vec<AB::Expr>, Vec<AB::Expr>) = {
+            let main = b.main();
+            let l = main.current_slice();
+            let n = main.next_slice();
+            (
+                l.iter().map(|v| (*v).into()).collect(),
+                n.iter().map(|v| (*v).into()).collect(),
+                b.public_values().iter().map(|v| (*v).into()).collect(),
+            )
+        };
+        let sel = |i: usize| local_vec[STEP + i].clone();
+
         for i in 0..8 {
             b.when_first_row()
                 .assert_eq(sel(i), AB::Expr::from_bool(i == 0));
-            b.when_transition().assert_eq(n[STEP + i], sel((i + 7) % 8));
+            ab_assert_zero_tr(b, next_vec[STEP + i].clone() - sel((i + 7) % 8));
         }
         b.when_last_row().assert_one(sel(7));
-        // The selector cycles once per eight rows. Keep the words fixed for
-        // the entire trace and range-check one selected word on every row.
-        let k = &l[WORDS..BITS];
-        let mut selected = AB::Expr::ZERO;
-        for word in 0..8 {
-            b.when_transition().assert_eq(k[word], n[WORDS + word]);
-            selected += sel(word) * k[word];
+
+        for word in 0..16 {
+            ab_assert_zero_tr(
+                b,
+                local_vec[WORDS + word].clone() - next_vec[WORDS + word].clone(),
+            );
         }
-        let mut value = AB::Expr::ZERO;
-        for bit in 0..32 {
-            b.assert_bool(l[BITS + bit]);
-            value += AB::Expr::from_u64(1 << bit) * l[BITS + bit];
+        let mut selected_even = AB::Expr::ZERO;
+        let mut selected_odd = AB::Expr::ZERO;
+        for step in 0..8 {
+            selected_even += sel(step) * local_vec[WORDS + 2 * step].clone();
+            selected_odd += sel(step) * local_vec[WORDS + 2 * step + 1].clone();
         }
-        b.assert_eq(selected, value);
-        for j in 0..8 {
-            let first = if j < 4 { pi[j].clone() } else { AB::Expr::ZERO };
-            b.when_first_row().assert_eq(l[j], first);
-            let mut rhs = AB::Expr::from(l[P2_POST_OFFSET + j]) * (AB::Expr::ONE - sel(3) - sel(7));
-            if j < 4 {
+        let mut val_even = AB::Expr::ZERO;
+        let mut val_odd = AB::Expr::ZERO;
+        for bit in 0..16 {
+            let be = local_vec[BITS + bit].clone();
+            let bo = local_vec[BITS + 16 + bit].clone();
+            ab_assert_zero(b, be.clone() * (be.clone() - AB::Expr::ONE));
+            ab_assert_zero(b, bo.clone() * (bo.clone() - AB::Expr::ONE));
+            let scale = AB::Expr::from_u32(1u32 << bit);
+            val_even += scale.clone() * be;
+            val_odd += scale * bo;
+        }
+        ab_assert_zero(b, selected_even - val_even);
+        ab_assert_zero(b, selected_odd - val_odd);
+
+        for j in 0..P2_WIDTH {
+            let first = if j < 8 { pi[j].clone() } else { AB::Expr::ZERO };
+            b.when_first_row().assert_eq(local_vec[j].clone(), first);
+            let mut rhs = local_vec[P2_POST_OFFSET + j].clone() * (AB::Expr::ONE - sel(3) - sel(7));
+            if j < 8 {
                 rhs += sel(7) * pi[j].clone()
-                    + sel(0) * pi[4 + j].clone()
-                    + sel(3) * pi[8 + j].clone()
-                    + sel(4) * pi[12 + j].clone()
-                    + (sel(1) + sel(5)) * k[j].clone()
-                    + (sel(2) + sel(6)) * k[4 + j].clone();
-                for (row, offset) in [(3, 16), (7, 20)] {
-                    b.when(sel(row))
-                        .assert_eq(l[P2_POST_OFFSET + j], pi[offset + j].clone());
+                    + sel(0) * pi[8 + j].clone()
+                    + sel(3) * pi[16 + j].clone()
+                    + sel(4) * pi[24 + j].clone()
+                    + (sel(1) + sel(5)) * local_vec[WORDS + j].clone()
+                    + (sel(2) + sel(6)) * local_vec[WORDS + 8 + j].clone();
+                for (row, offset) in [(3, 32), (7, 40)] {
+                    ab_assert_zero(
+                        b,
+                        sel(row) * (local_vec[P2_POST_OFFSET + j].clone() - pi[offset + j].clone()),
+                    );
                 }
             }
-            b.when_transition().assert_eq(n[j], rhs);
+            ab_assert_zero_tr(b, next_vec[j].clone() - rhs);
         }
     }
 }
+
+impl BaseAir<Val> for PairSeedDeriveAir {
+    fn width(&self) -> usize {
+        WIDTH
+    }
+
+    fn num_public_values(&self) -> usize {
+        48
+    }
+
+    fn max_constraint_degree(&self) -> Option<usize> {
+        Some(3)
+    }
+}
+
+impl<AB: AirBuilder<F = Val>> Air<AB> for PairSeedDeriveAir {
+    fn eval(&self, b: &mut AB) {
+        eval_poseidon2_koala16_air(b);
+        Self::eval_schedule(b);
+    }
+}
+
 pub struct PairStatement {
     pub root_context: Hash,
     pub session_context: Hash,
     pub root: Hash,
     pub session_seed: Hash,
 }
+
 impl PairStatement {
-    fn inputs(&self) -> Result<Vec<Goldilocks>, String> {
-        let mut v = salt_bytes_to_limbs(&self.root_context).to_vec();
-        v.extend(salt_bytes_to_limbs(&self.session_context));
-        v.extend(bytes_to_digest(&self.root)?);
-        v.extend(bytes_to_digest(&self.session_seed)?);
+    fn inputs(&self) -> Result<Vec<Val>, String> {
+        let mut v = Vec::with_capacity(48);
+        v.extend_from_slice(&salt_bytes_to_u16_limbs(&self.root_context));
+        v.extend_from_slice(&salt_bytes_to_u16_limbs(&self.session_context));
+        v.extend_from_slice(&bytes_to_digest(&self.root)?);
+        v.extend_from_slice(&bytes_to_digest(&self.session_seed)?);
         Ok(v)
     }
+
     pub fn prove(&self, key: &Hash) -> Result<Vec<u8>, String> {
         let public = self.inputs()?;
-        let mut values = SecretVec(vec![Goldilocks::ZERO; ROWS * WIDTH]);
+        let mut trace_mat = ZeroizingFlatMatrix::<Val>::new_zeroed(ROWS, WIDTH);
         let mut inputs = SecretVec(Vec::with_capacity(ROWS));
+
         for (ctx, expected) in [
             (&self.root_context, self.root),
             (&self.session_context, self.session_seed),
         ] {
-            let mut state = [Goldilocks::ZERO; 8];
+            let mut state = [Val::ZERO; P2_WIDTH];
             for data in [ctx, key] {
-                let mut words = salt_bytes_to_limbs(data);
-                for chunk in words.chunks_exact(4) {
+                let mut words = salt_bytes_to_u16_limbs(data);
+                for chunk in words.chunks_exact(P2_RATE) {
                     inputs.push(absorb(&mut state, chunk));
                 }
                 wipe(&mut words);
             }
-            let got = digest_to_bytes(state[..4].try_into().unwrap());
+            let got = digest_to_bytes(state[..8].try_into().unwrap());
             wipe(&mut state);
             if got != expected {
                 return Err("pair opening mismatch".into());
             }
         }
-        for (i, row) in values.chunks_exact_mut(WIDTH).enumerate() {
-            row[STEP + i % 8] = Goldilocks::ONE;
-            let mut words = salt_bytes_to_limbs(key);
-            row[WORDS..BITS].copy_from_slice(&words);
-            wipe(&mut words);
-            for j in 0..32 {
-                row[BITS + j] = Goldilocks::new(((key[4 * (i % 8) + j / 8] >> (j % 8)) & 1) as u64);
+
+        let mut key_words = salt_bytes_to_u16_limbs(key);
+        for (i, row) in trace_mat
+            .as_mut_slice()
+            .chunks_exact_mut(WIDTH)
+            .enumerate()
+        {
+            let step = i % 8;
+            row[STEP + step] = Val::ONE;
+            row[WORDS..BITS].copy_from_slice(&key_words);
+            let w_even = u16::from_le_bytes([key[4 * step], key[4 * step + 1]]);
+            let w_odd = u16::from_le_bytes([key[4 * step + 2], key[4 * step + 3]]);
+            for bit in 0..16 {
+                row[BITS + bit] = Val::from_u16((w_even >> bit) & 1);
+                row[BITS + 16 + bit] = Val::from_u16((w_odd >> bit) & 1);
             }
         }
+        wipe(&mut key_words);
+
         for i in 8..ROWS {
             let q = inputs[i % 8];
             inputs.push(q);
         }
-        permutation_rows(&mut values, WIDTH, &inputs);
+        permutation_rows_koala16(trace_mat.as_mut_slice(), WIDTH, &inputs);
+
         let proof = prove(
             &prover_stark_config(),
             &PairSeedDeriveAir::default(),
-            RowMajorMatrix::new(values.take(), WIDTH),
+            trace_mat.into_row_major(),
             &public,
         )
         .map_err(|e| format!("pair proving error {e:?}"))?;
-        postcard::to_allocvec(&proof).map_err(|e| e.to_string())
+        let fri_bytes = postcard::to_allocvec(&proof).map_err(|e| e.to_string())?;
+        ZkStarkProofV3::seal(AIR_ID_PAIR_SEED_DERIVE, &public, fri_bytes)
     }
+
     pub fn verify(&self, bytes: &[u8]) -> Result<(), String> {
         if bytes.len() > MAX_PROOF {
             return Err("oversized pair proof".into());
         }
-        let proof: QtnStarkProof = strict_postcard(bytes).map_err(|e| e.to_string())?;
+        let public = self.inputs()?;
+        let env = ZkStarkProofV3::open_and_check(AIR_ID_PAIR_SEED_DERIVE, &public, bytes)?;
+        let proof: QtnStarkProof =
+            strict_postcard(&env.fri_proof_bytes).map_err(|e| e.to_string())?;
         if proof.degree_bits != ROWS.ilog2() as usize + 1 {
             return Err("unexpected pair proof degree".into());
         }
         verify(
-            &verifier_stark_config(),
+            verifier_stark_config(),
             &PairSeedDeriveAir::default(),
             &proof,
-            &self.inputs()?,
+            &public,
         )
         .map_err(|e| format!("invalid pair proof {e:?}"))
     }
 }
+
 #[test]
 fn pair_seed_only_opens_one_session() {
     let k = std::array::from_fn(|i| (i as u8).wrapping_mul(197));
@@ -221,7 +295,7 @@ fn pair_seed_only_opens_one_session() {
         session_seed: derive(&[24; 32], &k),
     };
     let proof = s.prove(&k).unwrap();
-    eprintln!("PairSeedDeriveAir bytes={}", proof.len());
+    eprintln!("PairSeedDeriveAir (KoalaBear V3) bytes={}", proof.len());
     s.verify(&proof).unwrap();
     s.session_context[29] ^= 1;
     assert!(s.verify(&proof).is_err());

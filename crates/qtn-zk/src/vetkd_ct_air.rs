@@ -1,46 +1,47 @@
-//! Tight Plonky3 Zero-Knowledge STARK AIR (`VetKdCiphertextAir`) for `PQ-vetKD` ciphertext
-//! well-formedness (`RFC-001` M4).
-//!
-//! Replaces the relaxed Fiat-Shamir `CiphertextZkProof` with an exact zero-knowledge range +
-//! algebraic relation proof over `R_{Q_C} = Z_{Q_C}[X] / (X^{256} + 1)` (`Q_C = 2^{52} - 4,095`,
-//! `K_IBE = 10`, `ENC_ETA = 3`):
-//!
-//! 1. **Exact tight infinity-norm bound (zero relaxation)**: Every coefficient of both secret
-//!    vectors `r` and `e_1` (`2 * 10 * 256 = 5,120` coefficients) is strictly constrained in-circuit
-//!    to `[-3, 3]` (stored shifted as `r', e'_1 ∈ {0, 1, 2, 3, 4, 5, 6}`). Both the zero-mask
-//!    bypass (`|e_1| = 2^{20} - 181`) and offline negacyclic cosine-eigenvector challenge grinding
-//!    (`|e_1|, |r| >> 2^{20}`) are completely impossible.
-//! 2. **Exact negacyclic MLWE equation**: Proves `A^T r + e_1 - u = (X^{256} + 1) * Q` in
-//!    `Z_{Q_C}[X]^{10}` using 3 post-commitment bivariate `(alpha, gamma)` Schwartz-Zippel
-//!    challenges over `Z_{Q_C}` (`(520 / Q_C)^3 < 2^{-128.9}` algebraic error). The hiding PCS
-//!    has additional error terms estimated in scripts/verify_lattice_security.py.
-//! 3. **Full context binding**: Domain-binds `(rho_ibe, enforced_scope, enforced_identity, u_vec,
-//!    v_poly, encrypted_payload)` inside both the Poseidon2 witness headers and the Fiat-Shamir
-//!    challenge derivation.
+//! Tight Plonky3 Zero-Knowledge STARK AIR (`VetKdCiphertextAir`) over `KoalaBear` + LogUp
+//! for legacy `PQ-vetKD` ciphertext well-formedness (retained in Wave 1A so `qtn-core` compiles
+//! cleanly; physically deleted in Wave 3A `W3A.1` when FO IND-CCA2 Module-MP12 offline IBE lands).
 
 use crate::field_ext::{
     add_qc, eval_poly_256_qc, mul_qc, pow_mod, split_qc_26, sub_qc, FsChallengeStream,
-    VETKD_LIMB_BASE, VETKD_MOD_OFFSET, VETKD_NUM_CHALLENGES,
+    VETKD_NUM_CHALLENGES,
 };
-use crate::mldsa_air::{GoldilocksPoseidon2Air8, P2_NUM_COLS};
+use crate::impl_logup_eval_methods;
+use crate::lookup_range::{
+    extract_packed_challenge, finalize_perm_prefix_sums, pack_matrix_rows_wrap, poseidon2_16_denom,
+    prove_logup_stark_v3, verify_logup_stark_v3, write_ext_to_base, LogUpAirInstance,
+    LogUpConstraintFolder, PackedChallenge, PackedVal, Poseidon2KoalaSubAir,
+    RANGE_TABLE_ACTIVE_ROWS, RANGE_TABLE_LANES, RANGE_TABLE_SIZE,
+};
 use crate::poseidon::{
-    bytes_to_digest, digest_to_bytes, poseidon2_8_air_constants, salt_bytes_to_limbs, P2_RATE,
-    P2_WIDTH, Q_VETKD,
+    bytes_to_digest, digest_to_bytes, salt_bytes_to_u16_limbs, P2_RATE, P2_WIDTH, Q_VETKD,
 };
-use crate::stark_config::{prover_stark_config, verifier_stark_config, QtnStarkProof};
-use crate::vetkd_air::qc_triple_to_limbs;
-use p3_air::{Air, AirBuilder, BaseAir, WindowAccess};
-use p3_field::{Field, PrimeCharacteristicRing};
-use p3_goldilocks::{default_goldilocks_poseidon2_8, Goldilocks};
+use crate::secret_trace::{wipe, SecretVec, ZeroizingFlatMatrix};
+use crate::stark_config::{
+    Challenge, Val, ZkStarkProofV3, AIR_ID_VETKD_CIPHERTEXT_LEGACY,
+};
+use crate::vetkd_air::{
+    add_mul_limbs13_expr, add_mul_limbs13_u64, enforce_qc_channel_constraints,
+    enforce_qc_lane_canonical, extract_qc_channel_queries_29, fill_qc_lane_canonical,
+    fill_qc_lane_small7, fill_qc_lane_u16_pair, fill_qc_reduction_24, qc_triple_to_limbs13,
+    split_qc_13, ETA3_MAX_SHIFT, QC_CH_COLS, QC_LANE_COLS, QC_LO0_SHIFT, U3_MAX_SHIFT,
+};
+use cbor2::Cbor;
+use p3_field::{
+    batch_multiplicative_inverse, Algebra, Field, PackedValue, PrimeCharacteristicRing,
+    PrimeField32,
+};
+use p3_koala_bear::default_koalabear_poseidon2_16;
 use p3_matrix::dense::RowMajorMatrix;
-use p3_poseidon2_air::Poseidon2Air;
+use p3_matrix::Matrix;
 use p3_symmetric::Permutation;
-use p3_uni_stark::{prove, verify, SubAirBuilder};
-use serde::{Deserialize, Serialize};
+use rayon::prelude::*;
+use serde_bytes::ByteArray;
 use sha3::{Digest, Sha3_256};
+use std::sync::atomic::{AtomicU32, Ordering};
 use zeroize::Zeroize;
 
-/// Module rank `K_IBE = 10` for `PQ-vetKD` ciphertexts.
+/// Module rank `K_IBE = 10` for legacy `PQ-vetKD` ciphertexts.
 pub const VETKD_CT_K: usize = 10;
 /// Polynomials per vector (`r`, `e_1`, or `Q`), total `2,560` coefficients each.
 pub const VETKD_CT_COEFFS: usize = VETKD_CT_K * 256;
@@ -52,124 +53,105 @@ pub const DOMAIN_VETKD_CT_R: u64 = 0x5154_4E5F_5643_5231;
 pub const DOMAIN_VETKD_CT_E: u64 = 0x5154_4E5F_5643_4531;
 pub const DOMAIN_VETKD_CT_Q: u64 = 0x5154_4E5F_5643_5131;
 
-const P2_POST_OFFSET: usize = P2_NUM_COLS - P2_WIDTH;
-
-// Phase selector offsets (16 one-hot booleans).
-const SEL_START: usize = P2_NUM_COLS;
-const S_R_HDR: usize = SEL_START;
-const S_R_COEFF: usize = SEL_START + 1;
-const S_R_FOLD: usize = SEL_START + 2;
-const S_R_SALT0: usize = SEL_START + 3;
-const S_R_SALT1: usize = SEL_START + 4;
-const S_E_HDR: usize = SEL_START + 5;
-const S_E_COEFF: usize = SEL_START + 6;
-const S_E_FOLD: usize = SEL_START + 7;
-const S_E_SALT0: usize = SEL_START + 8;
-const S_E_SALT1: usize = SEL_START + 9;
-const S_Q_HDR: usize = SEL_START + 10;
-const S_Q_COEFF: usize = SEL_START + 11;
-const S_Q_FOLD: usize = SEL_START + 12;
-const S_Q_SALT0: usize = SEL_START + 13;
-const S_Q_SALT1: usize = SEL_START + 14;
-const S_PAD: usize = SEL_START + 15;
-const NUM_SELS: usize = 16;
-
-// Control counters (2 cols) + one-hot `r` polynomial selector (`VETKD_CT_K = 10` cols).
-const CTRL_START: usize = SEL_START + NUM_SELS;
-const COL_POLY_IDX: usize = CTRL_START;
-const COL_SUB_STEP: usize = CTRL_START + 1;
-const R_SEL_START: usize = CTRL_START + 2;
-
-// Running accumulators (3 challenges x 2 limbs = 6 elems each, 18 cols total).
-const POLY_ACC_START: usize = R_SEL_START + VETKD_CT_K;
-const BLOCK_ACC_START: usize = POLY_ACC_START + 6;
-const GRAND_SUM_START: usize = BLOCK_ACC_START + 6;
-
-// 4 coeff/salt lanes x 20 cols = 80 cols (identical layout to `VetKdLinearAir`).
-const LANE_STRIDE: usize = 20;
-const LANES_START: usize = GRAND_SUM_START + 6;
-
-// 3 independent Z_{Q_C} challenge reduction witnesses x 57 cols = 171 cols.
-const LIMB26_COLS: usize = 9;
-const LIMB30_COLS: usize = 10;
-const CH_STRIDE: usize = 3 * LIMB26_COLS + 3 * LIMB30_COLS;
-const CH_START: usize = LANES_START + P2_RATE * LANE_STRIDE;
-
-/// Total trace width of [`VetKdCiphertextAir`] (`391` columns).
-pub const VETKD_CT_TRACE_WIDTH: usize = CH_START + VETKD_NUM_CHALLENGES * CH_STRIDE;
-
-const SUB_STEPS_PER_POLY: usize = 256 / P2_RATE; // 64
+const SUB_STEPS_PER_POLY: usize = 256 / 4; // 64
 const ROWS_PER_PHASE: usize = 1 + VETKD_CT_K * (SUB_STEPS_PER_POLY + 1) + 2; // 653
-const ACTIVE_ROWS: usize = 3 * ROWS_PER_PHASE; // 1,959 -> pads to 2,048 (2^11)
+const ACTIVE_ROWS: usize = 3 * ROWS_PER_PHASE; // 1,959
 const TRACE_ROWS: usize = 2_048;
+const ACTIVE_P2_PERMS: usize = 3 * (1 + VETKD_CT_K * SUB_STEPS_PER_POLY + 2); // 1,929
+const P2_TRACE_ROWS: usize = 2_048;
 
-const X_HI_MAX: u64 = (1u64 << 40) - 1;
+// Preprocessed schedule columns (`26` static cached columns):
+const PRE_HDR_PHASE_START: usize = 0; // 3 cols (`0 = r, 1 = e, 2 = q`)
+const PRE_COEFF_SHORT: usize = 3; // `r, e` `0..=6` coeff rows
+const PRE_COEFF_QC: usize = 4; // `q` `< Q_VETKD` coeff rows
+const PRE_R_FOLD_J_START: usize = 5; // 10 cols (`j in 0..10`)
+const PRE_EQ_FOLD: usize = 15; // `e, q` poly fold rows
+const PRE_SALT0: usize = 16; // `salt0` rows
+const PRE_SALT1_PHASE_START: usize = 17; // 3 cols (`0 = r, 1 = e, 2 = q`)
+const PRE_PAD: usize = 20; // rows `1959..2048`
+const PRE_TABLE_ACTIVE: usize = 21; // rows `0..2048`
+const PRE_TABLE_VAL_START: usize = 22; // 4 cols
+const CT_PREP_WIDTH: usize = PRE_TABLE_VAL_START + RANGE_TABLE_LANES; // 26
 
-// Public value layout (`126` Goldilocks elements).
-const PI_HDR_R: usize = 0; // 4
-const PI_HDR_E: usize = 4; // 4
-const PI_HDR_Q: usize = 8; // 4
-const PI_COM_R: usize = 12; // 4
-const PI_COM_E: usize = 16; // 4
-const PI_COM_Q: usize = 20; // 4
-const PI_TARGET_SUM: usize = 24; // 6
-const PI_ALPHA1: usize = 30; // 6
-const PI_ALPHA2: usize = 36; // 6
-const PI_ALPHA3: usize = 42; // 6
-const PI_ALPHA4: usize = 48; // 6
-const PI_GAMMA: usize = 54; // 6
-const PI_W_E: usize = 60; // 6
-const PI_W_Q: usize = 66; // 6
-const PI_H_R: usize = 72; // 10 * 6 = 60
-pub const VETKD_CT_NUM_PUBLIC_VALUES: usize = PI_H_R + VETKD_CT_K * 6; // 132
+// Main trace columns (`172` columns):
+const COL_P2_IN_START: usize = 0; // 16
+const COL_P2_OUT_START: usize = 16; // 16
+const COL_POLY_ACC_START: usize = 32; // 12 (`3 x 4`)
+const COL_BLOCK_ACC_START: usize = 44; // 12 (`3 x 4`)
+const COL_GRAND_SUM_START: usize = 56; // 12 (`3 x 4`)
+const COL_LANES_START: usize = 68; // 28 (`4 * 7`)
+const COL_CH_START: usize = 96; // 72 (`3 * 24`)
+const COL_TABLE_MULTS_START: usize = 168; // 4
+pub const VETKD_CT_TRACE_WIDTH: usize = COL_TABLE_MULTS_START + RANGE_TABLE_LANES; // 172
+
+const CT_NUM_FRAC_COLS: usize = 44;
+const CT_PERM_EXT_WIDTH: usize = 1 + CT_NUM_FRAC_COLS;
+
+// Public values (`264` `KoalaBear` elements):
+// - `0..24`: `hdr_r, hdr_e, hdr_q` (`3 * 8`)
+// - `24..48`: `com_r, com_e, com_q` (`3 * 8`)
+// - `48..60`: `target_sum` (`12`)
+// - `60..108`: `a1, a2, a3, a4` (`4 * 12 = 48`)
+// - `108..120`: `gamma` (`12`)
+// - `120..132`: `w_e` (`12`)
+// - `132..144`: `w_q` (`12`)
+// - `144..264`: `h_r[0..10]` (`10 * 12 = 120`)
+const PI_HDR: usize = 0; // 24 (`3 * 8`)
+const PI_COM: usize = 24; // 24 (`3 * 8`)
+const PI_TARGET: usize = 48; // 12
+const PI_ALPHA1: usize = 60; // 12
+const PI_ALPHA2: usize = 72; // 12
+const PI_ALPHA3: usize = 84; // 12
+const PI_ALPHA4: usize = 96; // 12
+const PI_GAMMA: usize = 108; // 12
+const PI_W_E: usize = 120; // 12
+const PI_W_Q: usize = 132; // 12
+const PI_H_R: usize = 144; // 120
+pub const VETKD_CT_NUM_PUBLIC_VALUES: usize = 264;
 
 /// Public statement inputs for [`prove_vetkd_ciphertext`] / [`verify_vetkd_ciphertext`].
-///
-/// `a_polys[i][j]` is the canonical coefficient representation (`[0, Q_C)`) of matrix entry
-/// `A[i, j] ∈ R_{Q_C}` such that `(A^T r)_j = sum_{i=0}^{9} A[i, j] * r_i (mod X^256 + 1, Q_C)`.
 pub struct VetKdCiphertextStatement<'a> {
-    /// 32-byte domain-separated digest binding `(rho_ibe, enforced_scope, enforced_identity, u, v, payload)`.
     pub context_hash: &'a [u8; 32],
-    /// `K_IBE x K_IBE` (`10 x 10`) matrix `A` in canonical coefficient form (`256` elems per poly).
     pub a_polys: &'a [[[u64; 256]; VETKD_CT_K]; VETKD_CT_K],
-    /// Public ciphertext vector `u = A^T r + e_1 (mod X^256 + 1, Q_C)` (`10 x 256` canonical coeffs).
     pub u_polys: &'a [[u64; 256]; VETKD_CT_K],
 }
 
 /// Private witness for [`prove_vetkd_ciphertext`].
 pub struct VetKdCiphertextWitness<'a> {
-    /// Secret encryption randomness `r_i[k] ∈ [-3, 3]`.
     pub r_signed: &'a [[i64; 256]; VETKD_CT_K],
-    /// Secret encryption error `e_{1,j}[k] ∈ [-3, 3]`.
     pub e1_signed: &'a [[i64; 256]; VETKD_CT_K],
-    /// Fresh 256-bit blinding salts for Poseidon2 commitments `(C_r, C_e, C_q)`.
     pub salt_r: &'a [u8; 32],
     pub salt_e: &'a [u8; 32],
     pub salt_q: &'a [u8; 32],
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct VetKdCiphertextProofEnvelope {
-    version: u8,
-    com_r: [u8; 32],
-    com_e: [u8; 32],
-    com_q: [u8; 32],
-    stark_proof: Vec<u8>,
+/// Canonical V3 RFC 8949 CBOR proof envelope for [`VetKdCiphertextAir`] (zero double-`postcard`).
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct VetKdCiphertextProofV3 {
+    #[cbor(key = 1)]
+    pub com_r: ByteArray<32>,
+    #[cbor(key = 2)]
+    pub com_e: ByteArray<32>,
+    #[cbor(key = 3)]
+    pub com_q: ByteArray<32>,
+    #[cbor(key = 4)]
+    pub stark_proof: ZkStarkProofV3,
 }
 
-/// Absorb the full domain and eight little-endian 32-bit context limbs.
-pub fn vetkd_ct_header(domain: u64, context_hash: &[u8; 32]) -> [Goldilocks; 4] {
-    let mut state = [Goldilocks::ZERO; 8];
-    state[4] = Goldilocks::new(domain >> 32);
-    state[5] = Goldilocks::new(domain & 0xffff_ffff);
-    let perm = default_goldilocks_poseidon2_8();
-    for row in salt_bytes_to_limbs(context_hash).chunks_exact(4) {
-        for i in 0..4 {
-            state[i] += row[i];
+/// Absorbs the 64-bit domain tag and `16 x u16` context limbs into an 8-element `KoalaBear` header.
+pub fn vetkd_ct_header(domain: u64, context_hash: &[u8; 32]) -> [Val; 8] {
+    let mut state = [Val::ZERO; P2_WIDTH];
+    state[8] = Val::new((domain & 0x3FFF_FFFF) as u32);
+    state[9] = Val::new(((domain >> 30) & 0x3FFF_FFFF) as u32);
+    state[10] = Val::new((domain >> 60) as u32);
+    let perm = default_koalabear_poseidon2_16();
+    for chunk in salt_bytes_to_u16_limbs(context_hash).chunks_exact(P2_RATE) {
+        for i in 0..P2_RATE {
+            state[i] += chunk[i];
         }
         perm.permute_mut(&mut state);
     }
-    state[..4].try_into().unwrap()
+    state[..8].try_into().unwrap()
 }
 
 #[test]
@@ -187,7 +169,7 @@ fn ciphertext_headers_bind_domains_and_all_context_bits() {
 }
 
 fn compute_vetkd_ct_commitment(
-    header: [Goldilocks; 4],
+    header: [Val; 8],
     coeffs: &[u64],
     salt: &[u8; 32],
 ) -> Result<[u8; 32], String> {
@@ -198,33 +180,31 @@ fn compute_vetkd_ct_commitment(
             coeffs.len()
         ));
     }
-    let perm = default_goldilocks_poseidon2_8();
-    let mut state = [Goldilocks::ZERO; P2_WIDTH];
+    let perm = default_koalabear_poseidon2_16();
+    let mut state = [Val::ZERO; P2_WIDTH];
     state[..P2_RATE].copy_from_slice(&header);
     perm.permute_mut(&mut state);
-    for chunk in coeffs.chunks_exact(P2_RATE) {
-        for m in 0..P2_RATE {
-            state[m] += Goldilocks::new(chunk[m]);
+    for chunk in coeffs.chunks_exact(4) {
+        for m in 0..4 {
+            let (lo, hi) = split_qc_26(chunk[m]);
+            state[2 * m] += Val::new(lo as u32);
+            state[2 * m + 1] += Val::new(hi as u32);
         }
         perm.permute_mut(&mut state);
     }
-    let mut salt_limbs = salt_bytes_to_limbs(salt);
-    for m in 0..P2_RATE {
-        state[m] += salt_limbs[m];
+    let mut salt_limbs = salt_bytes_to_u16_limbs(salt);
+    for chunk in salt_limbs.chunks_exact(P2_RATE) {
+        for m in 0..P2_RATE {
+            state[m] += chunk[m];
+        }
+        perm.permute_mut(&mut state);
     }
-    perm.permute_mut(&mut state);
-    for m in 0..P2_RATE {
-        state[m] += salt_limbs[P2_RATE + m];
-    }
-    perm.permute_mut(&mut state);
-    let digest = digest_to_bytes(&[state[0], state[1], state[2], state[3]]);
-    crate::secret_trace::wipe(&mut state);
-    crate::secret_trace::wipe(&mut salt_limbs);
+    let digest = digest_to_bytes(state[..8].try_into().unwrap());
+    wipe(&mut state);
+    wipe(&mut salt_limbs);
     Ok(digest)
 }
 
-/// Computes the exact wraparound quotient polynomials `Q_0..Q_9 ∈ Z_{Q_C}[X]` (degree `<= 254`,
-/// coeff 255 = 0) satisfying `sum_i A[i,j](X) * r_i(X) + e_{1,j}(X) - u_j(X) = (X^256 + 1) * Q_j(X)`.
 fn compute_vetkd_ct_quotients(
     a_polys: &[[[u64; 256]; VETKD_CT_K]; VETKD_CT_K],
     r_signed: &[[i64; 256]; VETKD_CT_K],
@@ -268,12 +248,12 @@ fn compute_vetkd_ct_quotients(
 
 #[derive(Clone, Debug)]
 struct PreparedVetKdCtParams {
-    hdr_r: [Goldilocks; 4],
-    hdr_e: [Goldilocks; 4],
-    hdr_q: [Goldilocks; 4],
-    com_r_limbs: [Goldilocks; 4],
-    com_e_limbs: [Goldilocks; 4],
-    com_q_limbs: [Goldilocks; 4],
+    hdr_r: [Val; 8],
+    hdr_e: [Val; 8],
+    hdr_q: [Val; 8],
+    com_r_limbs: [Val; 8],
+    com_e_limbs: [Val; 8],
+    com_q_limbs: [Val; 8],
     alphas: [u64; VETKD_NUM_CHALLENGES],
     gammas: [u64; VETKD_NUM_CHALLENGES],
     w_e: [u64; VETKD_NUM_CHALLENGES],
@@ -283,7 +263,7 @@ struct PreparedVetKdCtParams {
 }
 
 impl PreparedVetKdCtParams {
-    fn to_public_values(&self) -> Vec<Goldilocks> {
+    fn to_public_values(&self) -> Vec<Val> {
         let a1 = self.alphas;
         let a2: [u64; 3] = core::array::from_fn(|i| mul_qc(a1[i], a1[i]));
         let a3: [u64; 3] = core::array::from_fn(|i| mul_qc(a2[i], a1[i]));
@@ -295,16 +275,16 @@ impl PreparedVetKdCtParams {
         pi.extend_from_slice(&self.com_r_limbs);
         pi.extend_from_slice(&self.com_e_limbs);
         pi.extend_from_slice(&self.com_q_limbs);
-        pi.extend_from_slice(&qc_triple_to_limbs(self.target_sum));
-        pi.extend_from_slice(&qc_triple_to_limbs(a1));
-        pi.extend_from_slice(&qc_triple_to_limbs(a2));
-        pi.extend_from_slice(&qc_triple_to_limbs(a3));
-        pi.extend_from_slice(&qc_triple_to_limbs(a4));
-        pi.extend_from_slice(&qc_triple_to_limbs(self.gammas));
-        pi.extend_from_slice(&qc_triple_to_limbs(self.w_e));
-        pi.extend_from_slice(&qc_triple_to_limbs(self.w_q));
+        pi.extend_from_slice(&qc_triple_to_limbs13(self.target_sum));
+        pi.extend_from_slice(&qc_triple_to_limbs13(a1));
+        pi.extend_from_slice(&qc_triple_to_limbs13(a2));
+        pi.extend_from_slice(&qc_triple_to_limbs13(a3));
+        pi.extend_from_slice(&qc_triple_to_limbs13(a4));
+        pi.extend_from_slice(&qc_triple_to_limbs13(self.gammas));
+        pi.extend_from_slice(&qc_triple_to_limbs13(self.w_e));
+        pi.extend_from_slice(&qc_triple_to_limbs13(self.w_q));
         for j in 0..VETKD_CT_K {
-            pi.extend_from_slice(&qc_triple_to_limbs(self.h_r[j]));
+            pi.extend_from_slice(&qc_triple_to_limbs13(self.h_r[j]));
         }
         debug_assert_eq!(pi.len(), VETKD_CT_NUM_PUBLIC_VALUES);
         pi
@@ -335,7 +315,7 @@ fn prepare_vetkd_ct_params(
     let hdr_q = vetkd_ct_header(DOMAIN_VETKD_CT_Q, stmt.context_hash);
 
     let mut fs_h = Sha3_256::new();
-    fs_h.update(b"QTN-VETKD-CT-AIR-FS-V1|");
+    fs_h.update(b"QTN-VETKD-CT-AIR-FS-V3-KB|");
     fs_h.update(stmt.context_hash);
     fs_h.update(com_r);
     fs_h.update(com_e);
@@ -366,7 +346,6 @@ fn prepare_vetkd_ct_params(
         w_e[ch] = a256;
         w_q[ch] = sub_qc(0, add_qc(1, a256));
 
-        // Geometric sums `S_256(a) = sum_{k=0}^{255} a^k` and `G_10(g) = sum_{j=0}^{9} g^{9-j}`.
         let mut s_256 = 0u64;
         for _ in 0..256 {
             s_256 = add_qc(mul_qc(s_256, a), 1);
@@ -376,7 +355,6 @@ fn prepare_vetkd_ct_params(
             g_10 = add_qc(mul_qc(g_10, g), 1);
         }
 
-        // Compute `H_i = a * sum_{j=0}^{9} g^{9-j} * eval_poly_256_qc(A[i][j], a)`.
         let mut sum_h = 0u64;
         for i in 0..VETKD_CT_K {
             let mut acc = 0u64;
@@ -389,7 +367,6 @@ fn prepare_vetkd_ct_params(
             sum_h = add_qc(sum_h, hi);
         }
 
-        // Compute `U_target = a^256 * sum_{j=0}^{9} g^{9-j} * eval_poly_256_qc(u[j], a)`.
         let mut u_acc = 0u64;
         for j in 0..VETKD_CT_K {
             let ev = eval_poly_256_qc(&stmt.u_polys[j], a);
@@ -397,8 +374,6 @@ fn prepare_vetkd_ct_params(
         }
         let u_target = mul_qc(a256, u_acc);
 
-        // Shift compensation for `r' = r + 3`, `e' = e + 3`:
-        // `+ 3 * S_256(a) * (sum_i H_i + W_e * G_10(g))`.
         let shift_coeff = mul_qc(VETKD_CT_ENC_ETA as u64, s_256);
         let shift_weight = add_qc(sum_h, mul_qc(w_e[ch], g_10));
         target_sum[ch] = add_qc(u_target, mul_qc(shift_coeff, shift_weight));
@@ -420,800 +395,533 @@ fn prepare_vetkd_ct_params(
     })
 }
 
-/// Plonky3 AIR proving tight `||(r, e_1)||_∞ <= 3` and `A^T r + e_1 ≡ u (mod X^256 + 1, Q_C)`.
-#[derive(Clone)]
-pub struct VetKdCiphertextAir {
-    p2_air: GoldilocksPoseidon2Air8,
-}
-
-impl Default for VetKdCiphertextAir {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+#[derive(Clone, Default)]
+pub struct VetKdCiphertextAir;
 
 impl VetKdCiphertextAir {
-    pub fn new() -> Self {
-        Self {
-            p2_air: Poseidon2Air::new(poseidon2_8_air_constants()),
-        }
+    pub const fn new() -> Self {
+        Self
     }
 }
 
-impl BaseAir<Goldilocks> for VetKdCiphertextAir {
-    fn width(&self) -> usize {
+#[inline]
+fn build_ct_lane_queries<VarF: Copy + Algebra<Val>>(
+    local: &[VarF],
+    prep: &[VarF],
+) -> ([[VarF; 6]; 4], VarF, VarF) {
+    let s_short = prep[PRE_COEFF_SHORT];
+    let s_qc = prep[PRE_COEFF_QC];
+    let mut s_salt = prep[PRE_SALT0];
+    for ph in 0..3 {
+        s_salt += prep[PRE_SALT1_PHASE_START + ph];
+    }
+    let mut s_r_fold = VarF::ZERO;
+    for j in 0..VETKD_CT_K {
+        s_r_fold += prep[PRE_R_FOLD_J_START + j];
+    }
+    let s_eq_fold = prep[PRE_EQ_FOLD];
+    let s_eq_salt1 = prep[PRE_SALT1_PHASE_START + 1] + prep[PRE_SALT1_PHASE_START + 2];
+
+    let s_lane_act = s_short + s_qc + s_salt;
+    let s_ch_act = s_short + s_qc + s_r_fold + s_eq_fold + s_eq_salt1;
+
+    let mut lq = [[VarF::ZERO; 6]; 4];
+    for m in 0..4 {
+        let b = COL_LANES_START + m * QC_LANE_COLS;
+        let x0 = local[b];
+        let x1 = local[b + 1];
+        let x2 = local[b + 2];
+        let x3 = local[b + 3];
+        let cap0 = local[b + 6];
+        let q4 = s_short * (x0 + Val::new(ETA3_MAX_SHIFT))
+            + s_qc * (cap0 + Val::new(QC_LO0_SHIFT))
+            + s_salt * (x1 + Val::new(U3_MAX_SHIFT));
+        let q5 = s_salt * (x3 + Val::new(U3_MAX_SHIFT));
+        lq[m] = [x0, q4, x1, q5, x2, x3];
+    }
+    (lq, s_lane_act, s_ch_act)
+}
+
+impl LogUpAirInstance for VetKdCiphertextAir {
+    fn preprocessed_cache_tag(&self) -> Option<u8> {
+        Some(4)
+    }
+
+    fn build_preprocessed(&self, height: usize) -> Option<RowMajorMatrix<Val>> {
+        assert_eq!(height, TRACE_ROWS);
+        let mut values = vec![Val::ZERO; TRACE_ROWS * CT_PREP_WIDTH];
+        let mut idx = 0usize;
+        let n_phases = std::hint::black_box(3usize);
+        let k_polys = std::hint::black_box(VETKD_CT_K);
+        let sub_steps = std::hint::black_box(SUB_STEPS_PER_POLY);
+        for ph in 0..n_phases {
+            values[idx * CT_PREP_WIDTH + PRE_HDR_PHASE_START + ph] = Val::ONE;
+            idx += 1;
+            for j in 0..k_polys {
+                for _ in 0..sub_steps {
+                    let col = if ph < 2 { PRE_COEFF_SHORT } else { PRE_COEFF_QC };
+                    values[idx * CT_PREP_WIDTH + col] = Val::ONE;
+                    idx += 1;
+                }
+                if ph == 0 {
+                    values[idx * CT_PREP_WIDTH + PRE_R_FOLD_J_START + j] = Val::ONE;
+                } else {
+                    values[idx * CT_PREP_WIDTH + PRE_EQ_FOLD] = Val::ONE;
+                }
+                idx += 1;
+            }
+            values[idx * CT_PREP_WIDTH + PRE_SALT0] = Val::ONE;
+            idx += 1;
+            values[idx * CT_PREP_WIDTH + PRE_SALT1_PHASE_START + ph] = Val::ONE;
+            idx += 1;
+        }
+        debug_assert_eq!(idx, ACTIVE_ROWS);
+        for r in idx..std::hint::black_box(TRACE_ROWS) {
+            values[r * CT_PREP_WIDTH + PRE_PAD] = Val::ONE;
+        }
+        for r in 0..std::hint::black_box(RANGE_TABLE_ACTIVE_ROWS) {
+            let row = &mut values[r * CT_PREP_WIDTH..(r + 1) * CT_PREP_WIDTH];
+            row[PRE_TABLE_ACTIVE] = Val::ONE;
+            for t in 0..RANGE_TABLE_LANES {
+                row[PRE_TABLE_VAL_START + t] = Val::from_usize(r * RANGE_TABLE_LANES + t);
+            }
+        }
+        Some(RowMajorMatrix::new(values, CT_PREP_WIDTH))
+    }
+
+    fn main_width(&self) -> usize {
         VETKD_CT_TRACE_WIDTH
     }
 
-    fn num_public_values(&self) -> usize {
-        VETKD_CT_NUM_PUBLIC_VALUES
+    fn prep_width(&self) -> usize {
+        CT_PREP_WIDTH
     }
 
-    fn max_constraint_degree(&self) -> Option<usize> {
-        Some(8)
+    fn perm_ext_width(&self) -> usize {
+        CT_PERM_EXT_WIDTH
     }
-}
 
-#[inline]
-fn assert_base8_digit<AB: AirBuilder>(builder: &mut AB, d: AB::Var) {
-    let x: AB::Expr = d.into();
-    let p0 = x.clone() * (x.clone() - AB::Expr::ONE);
-    let p1 = (x.clone() - AB::Expr::TWO) * (x.clone() - AB::Expr::from_u32(3));
-    let p2 = (x.clone() - AB::Expr::from_u32(4)) * (x.clone() - AB::Expr::from_u32(5));
-    let p3 = (x.clone() - AB::Expr::from_u32(6)) * (x - AB::Expr::from_u32(7));
-    builder.assert_zero((p0 * p1) * (p2 * p3));
-}
-
-#[inline]
-fn assert_base4_digit<AB: AirBuilder>(builder: &mut AB, d: AB::Var) {
-    let x: AB::Expr = d.into();
-    let p0 = x.clone() * (x.clone() - AB::Expr::ONE);
-    let p1 = (x.clone() - AB::Expr::TWO) * (x - AB::Expr::from_u32(3));
-    builder.assert_zero(p0 * p1);
-}
-
-#[inline]
-fn reconstruct_base8<AB: AirBuilder>(row: &[AB::Var], start: usize, len: usize) -> AB::Expr {
-    let mut acc = AB::Expr::ZERO;
-    let mut scale = 1u64;
-    for k in 0..len {
-        acc += AB::Expr::from_u64(scale) * row[start + k];
-        scale <<= 3;
+    fn uses_next_prep(&self) -> bool {
+        true
     }
-    acc
-}
 
-#[inline]
-fn lane_vetkd_exprs<AB: AirBuilder>(
-    row: &[AB::Var],
-    lane: usize,
-) -> (AB::Expr, AB::Expr, AB::Expr, AB::Expr, AB::Expr) {
-    let base = LANES_START + lane * LANE_STRIDE;
-    let x_lo = reconstruct_base8::<AB>(row, base, 4);
-    let x_mid = reconstruct_base8::<AB>(row, base + 4, 5);
-    let x0 = x_lo.clone() + AB::Expr::from_u64(1 << 12) * x_mid.clone();
-    let x1 = reconstruct_base8::<AB>(row, base + 9, 9);
-    let x_hi = x_mid + AB::Expr::from_u64(1 << 14) * x1.clone();
-    let full = x0.clone() + AB::Expr::from_u64(VETKD_LIMB_BASE) * x1.clone();
-    (x_lo, x_hi, x0, x1, full)
-}
-
-#[inline]
-fn lane_salt_u32_expr<AB: AirBuilder>(row: &[AB::Var], lane: usize) -> AB::Expr {
-    let base = LANES_START + lane * LANE_STRIDE;
-    let low26 = reconstruct_base8::<AB>(row, base, 9);
-    let hi6 = AB::Expr::from(row[base + 9]) + AB::Expr::from_u64(8) * row[base + 10];
-    low26 + AB::Expr::from_u64(VETKD_LIMB_BASE) * hi6
-}
-
-#[inline]
-fn eval_limb26<AB: AirBuilder>(builder: &mut AB, row: &[AB::Var], start: usize) -> AB::Expr {
-    for k in 0..8 {
-        assert_base8_digit(builder, row[start + k]);
+    fn log_quotient_chunks(&self) -> usize {
+        2
     }
-    assert_base4_digit(builder, row[start + 8]);
-    reconstruct_base8::<AB>(row, start, 9)
-}
 
-#[inline]
-fn eval_limb30<AB: AirBuilder>(builder: &mut AB, row: &[AB::Var], start: usize) -> AB::Expr {
-    for k in 0..10 {
-        assert_base8_digit(builder, row[start + k]);
+    fn generate_perm_trace_simd(
+        &self,
+        main: &RowMajorMatrix<Val>,
+        prep: Option<&RowMajorMatrix<Val>>,
+        _public_values: &[Val],
+        bus_alpha: Challenge,
+        bus_beta: Challenge,
+        beta_powers: &[Challenge; 34],
+    ) -> (ZeroizingFlatMatrix<Val>, Challenge) {
+        let prep = prep.expect("VetKdCiphertextAir requires preprocessed trace");
+        let height = main.height();
+        let pack_w = PackedVal::WIDTH;
+        let chunk_rows = (128 * pack_w).min(height);
+        assert_eq!(height % chunk_rows, 0);
+
+        let perm_base_w = 5 * CT_PERM_EXT_WIDTH;
+        let mut perm_mat = ZeroizingFlatMatrix::new_zeroed(height, perm_base_w);
+        let mut chunk_sums = vec![Challenge::ZERO; height / chunk_rows];
+        const DENOMS_PER_ROW: usize = 116;
+
+        let alpha_p = PackedChallenge::from(bus_alpha);
+        let bp_p: [PackedChallenge; 34] =
+            core::array::from_fn(|i| PackedChallenge::from(beta_powers[i]));
+        let two_b33 = bp_p[33] * Challenge::TWO;
+
+        perm_mat
+            .as_mut_slice()
+            .par_chunks_exact_mut(chunk_rows * perm_base_w)
+            .zip(chunk_sums.par_iter_mut())
+            .enumerate()
+            .for_each(|(chunk_idx, (perm_chunk, chunk_sum))| {
+                let r_base = chunk_idx * chunk_rows;
+                let mut denoms = vec![Challenge::ONE; chunk_rows * DENOMS_PER_ROW];
+                let mut flags_row = vec![[Val::ZERO; 7]; chunk_rows];
+
+                let mut local_p = [PackedVal::ZERO; VETKD_CT_TRACE_WIDTH];
+                let mut prep_p = [PackedVal::ZERO; CT_PREP_WIDTH];
+
+                for blk in 0..(chunk_rows / pack_w) {
+                    let lr = blk * pack_w;
+                    let gr = r_base + lr;
+                    pack_matrix_rows_wrap(
+                        &main.values,
+                        VETKD_CT_TRACE_WIDTH,
+                        gr,
+                        height,
+                        &mut local_p,
+                    );
+                    pack_matrix_rows_wrap(&prep.values, CT_PREP_WIDTH, gr, height, &mut prep_p);
+
+                    let (lq_p, s_lane_p, s_ch_p) = build_ct_lane_queries(&local_p, &prep_p);
+                    let ch0_q = extract_qc_channel_queries_29(
+                        &local_p[COL_CH_START..COL_CH_START + QC_CH_COLS],
+                    );
+                    let ch1_q = extract_qc_channel_queries_29(
+                        &local_p[COL_CH_START + QC_CH_COLS..COL_CH_START + 2 * QC_CH_COLS],
+                    );
+                    let ch2_q = extract_qc_channel_queries_29(
+                        &local_p[COL_CH_START + 2 * QC_CH_COLS..COL_CH_START + 3 * QC_CH_COLS],
+                    );
+
+                    let mut s_fold_p = prep_p[PRE_EQ_FOLD];
+                    for j in 0..VETKD_CT_K {
+                        s_fold_p += prep_p[PRE_R_FOLD_J_START + j];
+                    }
+                    let p2_act_p = PackedVal::ONE - s_fold_p - prep_p[PRE_PAD];
+                    let tbl_act_p = prep_p[PRE_TABLE_ACTIVE];
+
+                    let mut p2_comb = two_b33;
+                    for i in 0..16 {
+                        p2_comb += bp_p[32 - i] * local_p[COL_P2_IN_START + i];
+                    }
+                    for i in 0..16 {
+                        p2_comb += bp_p[16 - i] * local_p[COL_P2_OUT_START + i];
+                    }
+                    let p2_denom_p = alpha_p - p2_comb;
+
+                    for lane in 0..pack_w {
+                        let sl = s_lane_p.as_slice()[lane];
+                        let sc = s_ch_p.as_slice()[lane];
+                        let tbl = tbl_act_p.as_slice()[lane];
+                        let p2a = p2_act_p.as_slice()[lane];
+                        flags_row[lr + lane] = [
+                            sl,
+                            sc,
+                            tbl * local_p[COL_TABLE_MULTS_START].as_slice()[lane],
+                            tbl * local_p[COL_TABLE_MULTS_START + 1].as_slice()[lane],
+                            tbl * local_p[COL_TABLE_MULTS_START + 2].as_slice()[lane],
+                            tbl * local_p[COL_TABLE_MULTS_START + 3].as_slice()[lane],
+                            p2a,
+                        ];
+
+                        let d_dst = &mut denoms
+                            [(lr + lane) * DENOMS_PER_ROW..(lr + lane + 1) * DENOMS_PER_ROW];
+                        if !sl.is_zero() {
+                            for m in 0..4 {
+                                for q in 0..6 {
+                                    d_dst[6 * m + q] =
+                                        bus_alpha - (bus_beta + lq_p[m][q].as_slice()[lane]);
+                                }
+                            }
+                        }
+                        if !sc.is_zero() {
+                            for (c_idx, ch_q) in [&ch0_q, &ch1_q, &ch2_q].iter().enumerate() {
+                                for q in 0..29 {
+                                    d_dst[24 + 29 * c_idx + q] =
+                                        bus_alpha - (bus_beta + ch_q[q].as_slice()[lane]);
+                                }
+                            }
+                        }
+                        if !tbl.is_zero() {
+                            for t in 0..4 {
+                                let tv = prep_p[PRE_TABLE_VAL_START + t].as_slice()[lane];
+                                d_dst[111 + t] = bus_alpha - (bus_beta + tv);
+                            }
+                        }
+                        if !p2a.is_zero() {
+                            d_dst[115] = extract_packed_challenge(&p2_denom_p, lane);
+                        }
+                    }
+                }
+
+                let invs = batch_multiplicative_inverse(&denoms);
+                let mut local_acc = Challenge::ZERO;
+                for r in 0..chunk_rows {
+                    let fl = flags_row[r];
+                    let inv_r = &invs[r * DENOMS_PER_ROW..(r + 1) * DENOMS_PER_ROW];
+                    let p_row = &mut perm_chunk[r * perm_base_w..(r + 1) * perm_base_w];
+                    write_ext_to_base(&mut p_row[0..5], local_acc);
+                    let mut row_delta = Challenge::ZERO;
+
+                    for fc in 0..12 {
+                        let val = if fl[0].is_zero() {
+                            Challenge::ZERO
+                        } else {
+                            (inv_r[2 * fc] + inv_r[2 * fc + 1]) * fl[0]
+                        };
+                        write_ext_to_base(&mut p_row[5 * (1 + fc)..5 * (2 + fc)], val);
+                        row_delta += val;
+                    }
+                    for fc in 0..29 {
+                        let val = if fl[1].is_zero() {
+                            Challenge::ZERO
+                        } else {
+                            let b = 24 + 3 * fc;
+                            (inv_r[b] + inv_r[b + 1] + inv_r[b + 2]) * fl[1]
+                        };
+                        let col = 12 + fc;
+                        write_ext_to_base(&mut p_row[5 * (1 + col)..5 * (2 + col)], val);
+                        row_delta += val;
+                    }
+                    for p in 0..2 {
+                        let val = -(inv_r[111 + 2 * p] * fl[2 + 2 * p]
+                            + inv_r[111 + 2 * p + 1] * fl[3 + 2 * p]);
+                        let col = 41 + p;
+                        write_ext_to_base(&mut p_row[5 * (1 + col)..5 * (2 + col)], val);
+                        row_delta += val;
+                    }
+                    let p2_val = if fl[6].is_zero() {
+                        Challenge::ZERO
+                    } else {
+                        inv_r[115] * fl[6]
+                    };
+                    write_ext_to_base(&mut p_row[5 * 44..5 * 45], p2_val);
+                    row_delta += p2_val;
+
+                    local_acc += row_delta;
+                }
+                *chunk_sum = local_acc;
+                wipe(&mut denoms);
+                wipe(&mut flags_row);
+            });
+
+        let terminal =
+            finalize_perm_prefix_sums(perm_mat.as_mut_slice(), perm_base_w, chunk_rows, &chunk_sums);
+        (perm_mat, terminal)
     }
-    reconstruct_base8::<AB>(row, start, 10)
+
+    impl_logup_eval_methods!(eval_generic);
 }
 
-#[allow(clippy::too_many_arguments)]
-#[inline]
-fn assert_qc_reduction<AB: AirBuilder>(
-    builder: &mut AB,
-    sel: AB::Expr,
-    p0: AB::Expr,
-    p1: AB::Expr,
-    p2: AB::Expr,
-    z0: &AB::Expr,
-    z1: &AB::Expr,
-    q0: &AB::Expr,
-    q1: &AB::Expr,
-    k0: &AB::Expr,
-    k1: &AB::Expr,
-) {
-    let c4095 = AB::Expr::from_u64(VETKD_MOD_OFFSET);
-    let b = AB::Expr::from_u64(VETKD_LIMB_BASE);
-    builder.assert_zero(
-        sel.clone() * (p0 + c4095.clone() * q0.clone() - z0.clone() - b.clone() * k0.clone()),
-    );
-    builder.assert_zero(
-        sel.clone()
-            * (p1 + c4095 * q1.clone() + k0.clone() - z1.clone() - b.clone() * k1.clone()),
-    );
-    builder.assert_zero(sel * (p2 + k1.clone() - q0.clone() - b * q1.clone()));
-}
+impl VetKdCiphertextAir {
+    fn eval_generic<VarF, ExprEF>(
+        &self,
+        folder: &mut LogUpConstraintFolder<'_, VarF, ExprEF>,
+    ) where
+        VarF: Copy + Algebra<Val>,
+        ExprEF: Copy + Algebra<VarF> + Algebra<Challenge>,
+    {
+        let local = folder.main_local;
+        let next = folder.main_next;
+        let prep = folder.prep_local;
+        let next_prep = folder.prep_next;
+        let pis = folder.public_values;
 
-impl<AB: AirBuilder<F = Goldilocks>> Air<AB> for VetKdCiphertextAir {
-    fn eval(&self, builder: &mut AB) {
-        // 1. Embedded width-8 Poseidon2 permutation on columns 0..94.
-        {
-            let mut p2_builder =
-                SubAirBuilder::<_, GoldilocksPoseidon2Air8, AB::Var>::new(builder, 0..P2_NUM_COLS);
-            self.p2_air.eval(&mut p2_builder);
+        let s_short = prep[PRE_COEFF_SHORT];
+        let s_qc = prep[PRE_COEFF_QC];
+        let s_coeff = s_short + s_qc;
+        let s_hdr_r = prep[PRE_HDR_PHASE_START];
+        let s_hdr_e = prep[PRE_HDR_PHASE_START + 1];
+        let s_hdr_q = prep[PRE_HDR_PHASE_START + 2];
+        let s_hdr = s_hdr_r + s_hdr_e + s_hdr_q;
+
+        let s_salt1_r = prep[PRE_SALT1_PHASE_START];
+        let s_salt1_e = prep[PRE_SALT1_PHASE_START + 1];
+        let s_salt1_q = prep[PRE_SALT1_PHASE_START + 2];
+        let s_salt1 = s_salt1_r + s_salt1_e + s_salt1_q;
+
+        let mut s_r_fold = VarF::ZERO;
+        for j in 0..VETKD_CT_K {
+            s_r_fold += prep[PRE_R_FOLD_J_START + j];
         }
+        let s_eq_fold = prep[PRE_EQ_FOLD];
+        let s_fold = s_r_fold + s_eq_fold;
+        let s_pad = prep[PRE_PAD];
 
-        let main = builder.main();
-        let local = main.current_slice();
-        let next = main.next_slice();
-        let pis = builder.public_values();
-
-        let hdr_r: [AB::Expr; 4] = core::array::from_fn(|i| pis[PI_HDR_R + i].into());
-        let hdr_e: [AB::Expr; 4] = core::array::from_fn(|i| pis[PI_HDR_E + i].into());
-        let hdr_q: [AB::Expr; 4] = core::array::from_fn(|i| pis[PI_HDR_Q + i].into());
-        let com_r: [AB::Expr; 4] = core::array::from_fn(|i| pis[PI_COM_R + i].into());
-        let com_e: [AB::Expr; 4] = core::array::from_fn(|i| pis[PI_COM_E + i].into());
-        let com_q: [AB::Expr; 4] = core::array::from_fn(|i| pis[PI_COM_Q + i].into());
-        let target_sum_pi: [AB::Expr; 6] = core::array::from_fn(|i| pis[PI_TARGET_SUM + i].into());
-        let a1: [AB::Expr; 6] = core::array::from_fn(|i| pis[PI_ALPHA1 + i].into());
-        let a2: [AB::Expr; 6] = core::array::from_fn(|i| pis[PI_ALPHA2 + i].into());
-        let a3: [AB::Expr; 6] = core::array::from_fn(|i| pis[PI_ALPHA3 + i].into());
-        let a4: [AB::Expr; 6] = core::array::from_fn(|i| pis[PI_ALPHA4 + i].into());
-        let gamma: [AB::Expr; 6] = core::array::from_fn(|i| pis[PI_GAMMA + i].into());
-        let w_e: [AB::Expr; 6] = core::array::from_fn(|i| pis[PI_W_E + i].into());
-        let w_q: [AB::Expr; 6] = core::array::from_fn(|i| pis[PI_W_Q + i].into());
-        let h_r_pi: [[AB::Expr; 6]; VETKD_CT_K] = core::array::from_fn(|j| {
-            core::array::from_fn(|i| pis[PI_H_R + j * 6 + i].into())
+        let c8192 = Val::new(8192);
+        let next_26: [VarF; 8] = core::array::from_fn(|idx| {
+            let m = idx / 2;
+            let b = COL_LANES_START + m * QC_LANE_COLS;
+            if idx % 2 == 0 {
+                next[b] + next[b + 1] * c8192
+            } else {
+                next[b + 2] + next[b + 3] * c8192
+            }
         });
 
-        // 2. Phase selectors are one-hot booleans.
-        let mut sel_sum = AB::Expr::ZERO;
-        for s_idx in SEL_START..(SEL_START + NUM_SELS) {
-            let s: AB::Expr = local[s_idx].into();
-            builder.assert_bool(s.clone());
-            sel_sum += s;
-        }
-        builder.assert_eq(sel_sum, AB::Expr::ONE);
-
-        let s_r_hdr: AB::Expr = local[S_R_HDR].into();
-        let s_r_coeff: AB::Expr = local[S_R_COEFF].into();
-        let s_r_fold: AB::Expr = local[S_R_FOLD].into();
-        let s_r_salt0: AB::Expr = local[S_R_SALT0].into();
-        let s_r_salt1: AB::Expr = local[S_R_SALT1].into();
-        let s_e_hdr: AB::Expr = local[S_E_HDR].into();
-        let s_e_coeff: AB::Expr = local[S_E_COEFF].into();
-        let s_e_fold: AB::Expr = local[S_E_FOLD].into();
-        let s_e_salt0: AB::Expr = local[S_E_SALT0].into();
-        let s_e_salt1: AB::Expr = local[S_E_SALT1].into();
-        let s_q_hdr: AB::Expr = local[S_Q_HDR].into();
-        let s_q_coeff: AB::Expr = local[S_Q_COEFF].into();
-        let s_q_fold: AB::Expr = local[S_Q_FOLD].into();
-        let s_q_salt0: AB::Expr = local[S_Q_SALT0].into();
-        let s_q_salt1: AB::Expr = local[S_Q_SALT1].into();
-        let s_pad: AB::Expr = local[S_PAD].into();
-
-        let s_short_coeff = s_r_coeff.clone() + s_e_coeff.clone();
-        let s_coeff_any = s_short_coeff.clone() + s_q_coeff.clone();
-        let s_eq_fold = s_e_fold.clone() + s_q_fold.clone();
-        let s_salt_any = s_r_salt0.clone()
-            + s_r_salt1.clone()
-            + s_e_salt0.clone()
-            + s_e_salt1.clone()
-            + s_q_salt0.clone()
-            + s_q_salt1.clone();
-        let s_hdr_any = s_r_hdr.clone() + s_e_hdr.clone() + s_q_hdr.clone();
-
-        // 3. Header input & commitment output checks.
-        for m in 0..P2_RATE {
-            builder.assert_zero(s_r_hdr.clone() * (local[m].into() - hdr_r[m].clone()));
-            builder.assert_zero(s_e_hdr.clone() * (local[m].into() - hdr_e[m].clone()));
-            builder.assert_zero(s_q_hdr.clone() * (local[m].into() - hdr_q[m].clone()));
-            builder.assert_zero(
-                s_r_salt1.clone() * (local[P2_POST_OFFSET + m].into() - com_r[m].clone()),
-            );
-            builder.assert_zero(
-                s_e_salt1.clone() * (local[P2_POST_OFFSET + m].into() - com_e[m].clone()),
-            );
-            builder.assert_zero(
-                s_q_salt1.clone() * (local[P2_POST_OFFSET + m].into() - com_q[m].clone()),
-            );
-        }
-        for m in P2_RATE..P2_WIDTH {
-            builder.assert_zero(s_hdr_any.clone() * local[m].into());
+        // 1. Lane range constraints (`< Q_VETKD` on `s_qc`, upper limbs zero on `s_short`).
+        for m in 0..4 {
+            let b = COL_LANES_START + m * QC_LANE_COLS;
+            enforce_qc_lane_canonical(folder, s_qc, &local[b..b + QC_LANE_COLS]);
+            folder.assert_zero_base(s_short * local[b + 1]);
+            folder.assert_zero_base(s_short * local[b + 2]);
+            folder.assert_zero_base(s_short * local[b + 3]);
         }
 
-        // 4. Digit range checks on 4 lanes + TIGHT `0..=6` on `(r, e_1)` + `< Q_C` on `Q` + `< 2^32` on salt.
-        let mut local_c0: [AB::Expr; 4] = core::array::from_fn(|_| AB::Expr::ZERO);
-        let mut local_c1: [AB::Expr; 4] = core::array::from_fn(|_| AB::Expr::ZERO);
-        let mut next_coeffs: [AB::Expr; 4] = core::array::from_fn(|_| AB::Expr::ZERO);
-        let mut next_salts: [AB::Expr; 4] = core::array::from_fn(|_| AB::Expr::ZERO);
-
-        for lane in 0..P2_RATE {
-            let base = LANES_START + lane * LANE_STRIDE;
-            for k in 0..8 {
-                assert_base8_digit(builder, local[base + k]);
-            }
-            assert_base4_digit(builder, local[base + 8]);
-            for k in 9..17 {
-                assert_base8_digit(builder, local[base + k]);
-            }
-            assert_base4_digit(builder, local[base + 17]);
-
-            let (x_lo, x_hi, x0, x1, _) = lane_vetkd_exprs::<AB>(local, lane);
-            let (_, _, _, _, next_full) = lane_vetkd_exprs::<AB>(next, lane);
-            local_c0[lane] = x0;
-            local_c1[lane] = x1;
-            next_coeffs[lane] = next_full;
-            next_salts[lane] = lane_salt_u32_expr::<AB>(next, lane);
-
-            // TIGHT range check on `r'` and `e'`: `d[0] ∈ {0..=6}` (already `0..=7`, enforce `d[0] != 7`
-            // via inverse witness `w` at `base + 18`) and `d[1..18] == 0`.
-            let d0: AB::Expr = local[base].into();
-            let w: AB::Expr = local[base + 18].into();
-            let b: AB::Expr = local[base + 19].into();
-            builder.assert_zero(
-                s_short_coeff.clone() * ((d0 - AB::Expr::from_u32(7)) * w.clone() - AB::Expr::ONE),
-            );
-            for k in 1..18 {
-                builder.assert_zero(s_short_coeff.clone() * local[base + k].into());
-            }
-
-            // Canonical `< Q_C = 2^52 - 4095` on `Q` coeff rows.
-            builder.assert_zero(
-                s_q_coeff.clone()
-                    * ((x_hi - AB::Expr::from_u64(X_HI_MAX)) * w + b.clone() - AB::Expr::ONE),
-            );
-            builder.assert_zero(s_q_coeff.clone() * b.clone() * (b.clone() - AB::Expr::ONE));
-            builder.assert_zero(s_q_coeff.clone() * b * x_lo);
-
-            // Strict `< 2^32` on salt rows.
-            for k in 11..18 {
-                builder.assert_zero(s_salt_any.clone() * local[base + k].into());
-            }
-        }
-
-        // 5. Per-challenge 2-limb reduction witnesses `(z0, z1, q0, q1, k0, k1)`.
-        let mut z0_ch: [AB::Expr; 3] = core::array::from_fn(|_| AB::Expr::ZERO);
-        let mut z1_ch: [AB::Expr; 3] = core::array::from_fn(|_| AB::Expr::ZERO);
-        let mut q0_ch: [AB::Expr; 3] = core::array::from_fn(|_| AB::Expr::ZERO);
-        let mut q1_ch: [AB::Expr; 3] = core::array::from_fn(|_| AB::Expr::ZERO);
-        let mut k0_ch: [AB::Expr; 3] = core::array::from_fn(|_| AB::Expr::ZERO);
-        let mut k1_ch: [AB::Expr; 3] = core::array::from_fn(|_| AB::Expr::ZERO);
-        for ch in 0..VETKD_NUM_CHALLENGES {
-            let base = CH_START + ch * CH_STRIDE;
-            z0_ch[ch] = eval_limb26(builder, local, base);
-            z1_ch[ch] = eval_limb26(builder, local, base + LIMB26_COLS);
-            q0_ch[ch] = eval_limb26(builder, local, base + 2 * LIMB26_COLS);
-            q1_ch[ch] = eval_limb30(builder, local, base + 3 * LIMB26_COLS);
-            k0_ch[ch] = eval_limb30(builder, local, base + 3 * LIMB26_COLS + LIMB30_COLS);
-            k1_ch[ch] = eval_limb30(builder, local, base + 3 * LIMB26_COLS + 2 * LIMB30_COLS);
-        }
-
-        // 6. Mod-Q_C equations for `s_coeff_any`, `s_r_fold`, `s_eq_fold`, `s_e_salt1`, `s_q_salt1`.
-        for ch in 0..VETKD_NUM_CHALLENGES {
-            let i0 = 2 * ch;
-            let i1 = 2 * ch + 1;
-            let p_lo: AB::Expr = local[POLY_ACC_START + i0].into();
-            let p_hi: AB::Expr = local[POLY_ACC_START + i1].into();
-            let b_lo: AB::Expr = local[BLOCK_ACC_START + i0].into();
-            let b_hi: AB::Expr = local[BLOCK_ACC_START + i1].into();
-            let g_lo: AB::Expr = local[GRAND_SUM_START + i0].into();
-            let g_hi: AB::Expr = local[GRAND_SUM_START + i1].into();
-
-            // 6a. S_*_COEFF: poly_acc * a4 + c0*a3 + c1*a2 + c2*a1 + c3 (mod Q_C)
-            let p0_c = p_lo.clone() * a4[i0].clone()
-                + local_c0[0].clone() * a3[i0].clone()
-                + local_c0[1].clone() * a2[i0].clone()
-                + local_c0[2].clone() * a1[i0].clone()
-                + local_c0[3].clone();
-            let p1_c = (p_lo.clone() * a4[i1].clone() + p_hi.clone() * a4[i0].clone())
-                + (local_c0[0].clone() * a3[i1].clone() + local_c1[0].clone() * a3[i0].clone())
-                + (local_c0[1].clone() * a2[i1].clone() + local_c1[1].clone() * a2[i0].clone())
-                + (local_c0[2].clone() * a1[i1].clone() + local_c1[2].clone() * a1[i0].clone())
-                + local_c1[3].clone();
-            let p2_c = p_hi.clone() * a4[i1].clone()
-                + local_c1[0].clone() * a3[i1].clone()
-                + local_c1[1].clone() * a2[i1].clone()
-                + local_c1[2].clone() * a1[i1].clone();
-            assert_qc_reduction(
-                builder,
-                s_coeff_any.clone(),
-                p0_c,
-                p1_c,
-                p2_c,
-                &z0_ch[ch],
-                &z1_ch[ch],
-                &q0_ch[ch],
-                &q1_ch[ch],
-                &k0_ch[ch],
-                &k1_ch[ch],
-            );
-
-            // 6b. S_R_FOLD: grand_sum + H_{r_sel} * poly_acc (mod Q_C)
-            let mut h_lo = AB::Expr::ZERO;
-            let mut h_hi = AB::Expr::ZERO;
-            for j in 0..VETKD_CT_K {
-                let sel_j: AB::Expr = local[R_SEL_START + j].into();
-                let pi_lo = h_r_pi[j][i0].clone();
-                let pi_hi = h_r_pi[j][i1].clone();
-                h_lo += sel_j.clone() * pi_lo;
-                h_hi += sel_j * pi_hi;
-            }
-            let p0_r = g_lo.clone() + h_lo.clone() * p_lo.clone();
-            let p1_r = g_hi.clone() + h_lo * p_hi.clone() + h_hi.clone() * p_lo.clone();
-            let p2_r = h_hi * p_hi.clone();
-            assert_qc_reduction(
-                builder,
-                s_r_fold.clone(),
-                p0_r,
-                p1_r,
-                p2_r,
-                &z0_ch[ch],
-                &z1_ch[ch],
-                &q0_ch[ch],
-                &q1_ch[ch],
-                &k0_ch[ch],
-                &k1_ch[ch],
-            );
-
-            // 6c. S_E_FOLD / S_Q_FOLD: block_acc * gamma + poly_acc (mod Q_C)
-            let p0_f = b_lo.clone() * gamma[i0].clone() + p_lo;
-            let p1_f = b_lo.clone() * gamma[i1].clone() + b_hi.clone() * gamma[i0].clone() + p_hi;
-            let p2_f = b_hi.clone() * gamma[i1].clone();
-            assert_qc_reduction(
-                builder,
-                s_eq_fold.clone(),
-                p0_f,
-                p1_f,
-                p2_f,
-                &z0_ch[ch],
-                &z1_ch[ch],
-                &q0_ch[ch],
-                &q1_ch[ch],
-                &k0_ch[ch],
-                &k1_ch[ch],
-            );
-
-            // 6d. S_E_SALT1: grand_sum + W_e * block_acc (mod Q_C)
-            let p0_e = g_lo.clone() + w_e[i0].clone() * b_lo.clone();
-            let p1_e = g_hi.clone()
-                + w_e[i0].clone() * b_hi.clone()
-                + w_e[i1].clone() * b_lo.clone();
-            let p2_e = w_e[i1].clone() * b_hi.clone();
-            assert_qc_reduction(
-                builder,
-                s_e_salt1.clone(),
-                p0_e,
-                p1_e,
-                p2_e,
-                &z0_ch[ch],
-                &z1_ch[ch],
-                &q0_ch[ch],
-                &q1_ch[ch],
-                &k0_ch[ch],
-                &k1_ch[ch],
-            );
-
-            // 6e. S_Q_SALT1: grand_sum + W_q * block_acc (mod Q_C)
-            let p0_q = g_lo + w_q[i0].clone() * b_lo.clone();
-            let p1_q = g_hi + w_q[i0].clone() * b_hi.clone() + w_q[i1].clone() * b_lo;
-            let p2_q = w_q[i1].clone() * b_hi;
-            assert_qc_reduction(
-                builder,
-                s_q_salt1.clone(),
-                p0_q,
-                p1_q,
-                p2_q,
-                &z0_ch[ch],
-                &z1_ch[ch],
-                &q0_ch[ch],
-                &q1_ch[ch],
-                &k0_ch[ch],
-                &k1_ch[ch],
-            );
-        }
-
-        // 7. Boundary constraints.
-        {
-            let mut first = builder.when_first_row();
-            first.assert_eq(local[S_R_HDR], AB::Expr::ONE);
-            for k in 0..6 {
-                first.assert_zero(local[GRAND_SUM_START + k]);
-            }
-            first.assert_eq(local[R_SEL_START], AB::Expr::ONE);
-            for j in 1..VETKD_CT_K {
-                first.assert_zero(local[R_SEL_START + j]);
-            }
-        }
-        {
-            let mut last = builder.when_last_row();
-            last.assert_eq(local[S_PAD], AB::Expr::ONE);
-            for k in 0..6 {
-                last.assert_eq(local[GRAND_SUM_START + k], target_sum_pi[k].clone());
-            }
-        }
-
-        // 8. Row-to-row state-machine transitions.
-        let mut tr = builder.when_transition();
-
-        let next_s_r_coeff: AB::Expr = next[S_R_COEFF].into();
-        let next_s_r_fold: AB::Expr = next[S_R_FOLD].into();
-        let next_s_r_salt0: AB::Expr = next[S_R_SALT0].into();
-        let next_s_r_salt1: AB::Expr = next[S_R_SALT1].into();
-        let next_s_e_hdr: AB::Expr = next[S_E_HDR].into();
-        let next_s_e_coeff: AB::Expr = next[S_E_COEFF].into();
-        let next_s_e_fold: AB::Expr = next[S_E_FOLD].into();
-        let next_s_e_salt0: AB::Expr = next[S_E_SALT0].into();
-        let next_s_e_salt1: AB::Expr = next[S_E_SALT1].into();
-        let next_s_q_hdr: AB::Expr = next[S_Q_HDR].into();
-        let next_s_q_coeff: AB::Expr = next[S_Q_COEFF].into();
-        let next_s_q_fold: AB::Expr = next[S_Q_FOLD].into();
-        let next_s_q_salt0: AB::Expr = next[S_Q_SALT0].into();
-        let next_s_q_salt1: AB::Expr = next[S_Q_SALT1].into();
-        let next_s_pad: AB::Expr = next[S_PAD].into();
-
-        // Helper macro-like closures aren't trivial with `tr`, so write clean phase transitions.
-        // 8a. Phase headers -> first coeff row.
-        for (s_hdr, next_s_coeff) in [
-            (&s_r_hdr, &next_s_r_coeff),
-            (&s_e_hdr, &next_s_e_coeff),
-            (&s_q_hdr, &next_s_q_coeff),
-        ] {
-            tr.assert_zero(s_hdr.clone() * (next_s_coeff.clone() - AB::Expr::ONE));
-            tr.assert_zero(s_hdr.clone() * next[COL_POLY_IDX].into());
-            tr.assert_zero(s_hdr.clone() * next[COL_SUB_STEP].into());
-            for k in 0..6 {
-                tr.assert_zero(s_hdr.clone() * next[POLY_ACC_START + k].into());
-                tr.assert_zero(s_hdr.clone() * next[BLOCK_ACC_START + k].into());
-            }
-            for m in 0..P2_RATE {
-                tr.assert_zero(
-                    s_hdr.clone()
-                        * (next[m].into()
-                            - local[P2_POST_OFFSET + m].into()
-                            - next_coeffs[m].clone()),
+        // 2. Header inputs & commitment outputs for `(r, e, q)`.
+        for j in 0..8 {
+            let mut init_hdr = VarF::ZERO;
+            for ph in 0..3 {
+                init_hdr += prep[PRE_HDR_PHASE_START + ph] * pis[PI_HDR + 8 * ph + j];
+                folder.assert_zero_base(
+                    prep[PRE_SALT1_PHASE_START + ph]
+                        * (local[COL_P2_OUT_START + j] - pis[PI_COM + 8 * ph + j]),
                 );
             }
-            for m in P2_RATE..P2_WIDTH {
-                tr.assert_zero(
-                    s_hdr.clone() * (next[m].into() - local[P2_POST_OFFSET + m].into()),
-                );
-            }
+            folder.assert_zero_base(s_hdr * local[COL_P2_IN_START + j] - init_hdr);
+            folder.assert_zero_base(s_hdr * local[COL_P2_IN_START + 8 + j]);
         }
-        // Preserve `r_sel` across `S_R_HDR` and `S_R_COEFF`.
-        let keep_r_sel = s_r_hdr.clone() + s_r_coeff.clone();
+
+        // 3. Sponge transitions across each phase.
+        let next_is_salt1 = next_prep[PRE_SALT1_PHASE_START]
+            + next_prep[PRE_SALT1_PHASE_START + 1]
+            + next_prep[PRE_SALT1_PHASE_START + 2];
+        let next_is_lane_absorb = next_prep[PRE_COEFF_SHORT]
+            + next_prep[PRE_COEFF_QC]
+            + next_prep[PRE_SALT0]
+            + next_is_salt1;
+        let mut next_is_fold = next_prep[PRE_EQ_FOLD];
         for j in 0..VETKD_CT_K {
-            tr.assert_zero(
-                keep_r_sel.clone()
-                    * (next[R_SEL_START + j].into() - local[R_SEL_START + j].into()),
+            next_is_fold += next_prep[PRE_R_FOLD_J_START + j];
+        }
+
+        let cont_sponge = VarF::ONE - s_salt1 - s_pad;
+        for j in 0..8 {
+            let expected_lo = local[COL_P2_OUT_START + j] + next_is_lane_absorb * next_26[j];
+            folder.assert_zero_tr_base(
+                cont_sponge * (VarF::ONE - next_is_fold) * (next[COL_P2_IN_START + j] - expected_lo),
+            );
+            folder.assert_zero_tr_base(
+                cont_sponge
+                    * (VarF::ONE - next_is_fold)
+                    * (next[COL_P2_IN_START + 8 + j] - local[COL_P2_OUT_START + 8 + j]),
+            );
+            folder.assert_zero_tr_base(
+                cont_sponge * next_is_fold * (next[COL_P2_OUT_START + j] - local[COL_P2_OUT_START + j]),
+            );
+            folder.assert_zero_tr_base(
+                cont_sponge
+                    * next_is_fold
+                    * (next[COL_P2_OUT_START + 8 + j] - local[COL_P2_OUT_START + 8 + j]),
             );
         }
 
-        // 8b. Coeff rows -> next coeff or fold row.
-        for (s_c, next_c, next_f) in [
-            (&s_r_coeff, &next_s_r_coeff, &next_s_r_fold),
-            (&s_e_coeff, &next_s_e_coeff, &next_s_e_fold),
-            (&s_q_coeff, &next_s_q_coeff, &next_s_q_fold),
-        ] {
-            tr.assert_zero(s_c.clone() * (next_c.clone() + next_f.clone() - AB::Expr::ONE));
-            tr.assert_zero(
-                s_c.clone()
-                    * next_f.clone()
-                    * (local[COL_SUB_STEP].into() - AB::Expr::from_usize(SUB_STEPS_PER_POLY - 1)),
-            );
-            tr.assert_zero(
-                s_c.clone()
-                    * next_c.clone()
-                    * (next[COL_SUB_STEP].into() - local[COL_SUB_STEP].into() - AB::Expr::ONE),
-            );
-            tr.assert_zero(
-                s_c.clone() * (next[COL_POLY_IDX].into() - local[COL_POLY_IDX].into()),
-            );
-            for ch in 0..VETKD_NUM_CHALLENGES {
-                tr.assert_zero(
-                    s_c.clone() * (next[POLY_ACC_START + 2 * ch].into() - z0_ch[ch].clone()),
-                );
-                tr.assert_zero(
-                    s_c.clone() * (next[POLY_ACC_START + 2 * ch + 1].into() - z1_ch[ch].clone()),
-                );
+        // 4. 3-challenge radix-8192 `Z_{Q_C}` modular reduction & accumulator transitions.
+        let s_eq_salt1 = s_salt1_e + s_salt1_q;
+        let gate_ch = s_coeff + s_fold + s_eq_salt1;
+
+        for ch in 0..3 {
+            let p_acc: [VarF; 4] = core::array::from_fn(|i| local[COL_POLY_ACC_START + 4 * ch + i]);
+            let b_acc: [VarF; 4] =
+                core::array::from_fn(|i| local[COL_BLOCK_ACC_START + 4 * ch + i]);
+            let g_acc: [VarF; 4] =
+                core::array::from_fn(|i| local[COL_GRAND_SUM_START + 4 * ch + i]);
+            let c_limbs: [[VarF; 4]; 4] = core::array::from_fn(|m| {
+                let b = COL_LANES_START + m * QC_LANE_COLS;
+                [local[b], local[b + 1], local[b + 2], local[b + 3]]
+            });
+
+            let a1: [VarF; 4] = core::array::from_fn(|i| VarF::from(pis[PI_ALPHA1 + 4 * ch + i]));
+            let a2: [VarF; 4] = core::array::from_fn(|i| VarF::from(pis[PI_ALPHA2 + 4 * ch + i]));
+            let a3: [VarF; 4] = core::array::from_fn(|i| VarF::from(pis[PI_ALPHA3 + 4 * ch + i]));
+            let a4: [VarF; 4] = core::array::from_fn(|i| VarF::from(pis[PI_ALPHA4 + 4 * ch + i]));
+            let gm: [VarF; 4] = core::array::from_fn(|i| VarF::from(pis[PI_GAMMA + 4 * ch + i]));
+            let we: [VarF; 4] = core::array::from_fn(|i| VarF::from(pis[PI_W_E + 4 * ch + i]));
+            let wq: [VarF; 4] = core::array::from_fn(|i| VarF::from(pis[PI_W_Q + 4 * ch + i]));
+
+            let mut hr_sel = [VarF::ZERO; 4];
+            for j in 0..VETKD_CT_K {
+                let pj = prep[PRE_R_FOLD_J_START + j];
+                for i in 0..4 {
+                    hr_sel[i] += pj * pis[PI_H_R + 12 * j + 4 * ch + i];
+                }
             }
-            for k in 0..6 {
-                tr.assert_zero(
-                    s_c.clone()
-                        * (next[BLOCK_ACC_START + k].into() - local[BLOCK_ACC_START + k].into()),
-                );
+
+            let mut p_sum = [VarF::ZERO; 7];
+            // `s_coeff`: `poly_acc * a^4 + c0*a^3 + c1*a^2 + c2*a^1 + c3`
+            add_mul_limbs13_expr(&mut p_sum, s_coeff, &p_acc, &a4);
+            add_mul_limbs13_expr(&mut p_sum, s_coeff, &c_limbs[0], &a3);
+            add_mul_limbs13_expr(&mut p_sum, s_coeff, &c_limbs[1], &a2);
+            add_mul_limbs13_expr(&mut p_sum, s_coeff, &c_limbs[2], &a1);
+            for i in 0..4 {
+                p_sum[i] += s_coeff * c_limbs[3][i];
             }
-            for m in 0..P2_RATE {
-                tr.assert_zero(
-                    s_c.clone()
-                        * next_c.clone()
-                        * (next[m].into()
-                            - local[P2_POST_OFFSET + m].into()
-                            - next_coeffs[m].clone()),
-                );
-                tr.assert_zero(
-                    s_c.clone()
-                        * next_f.clone()
-                        * (next[m].into() - local[P2_POST_OFFSET + m].into()),
-                );
+            // `s_r_fold`: `grand_sum + H_r[j] * poly_acc` (`hr_sel` already gated by `PRE_R_FOLD_J`)
+            add_mul_limbs13_expr(&mut p_sum, VarF::ONE, &p_acc, &hr_sel);
+            for i in 0..4 {
+                p_sum[i] += s_r_fold * g_acc[i];
             }
-            for m in P2_RATE..P2_WIDTH {
-                tr.assert_zero(s_c.clone() * (next[m].into() - local[P2_POST_OFFSET + m].into()));
+            // `s_eq_fold`: `block_acc * gamma + poly_acc`
+            add_mul_limbs13_expr(&mut p_sum, s_eq_fold, &b_acc, &gm);
+            for i in 0..4 {
+                p_sum[i] += s_eq_fold * p_acc[i];
+            }
+            // `s_salt1_e`: `grand_sum + W_e * block_acc`
+            add_mul_limbs13_expr(&mut p_sum, s_salt1_e, &b_acc, &we);
+            // `s_salt1_q`: `grand_sum + W_q * block_acc`
+            add_mul_limbs13_expr(&mut p_sum, s_salt1_q, &b_acc, &wq);
+            for i in 0..4 {
+                p_sum[i] += s_eq_salt1 * g_acc[i];
+            }
+
+            let cbase = COL_CH_START + ch * QC_CH_COLS;
+            enforce_qc_channel_constraints(
+                folder,
+                gate_ch,
+                &local[cbase..cbase + QC_CH_COLS],
+                &p_sum,
+            );
+
+            let update_grand = s_r_fold + s_eq_salt1;
+            let reset_blk = s_hdr_e + s_hdr_q;
+            for i in 0..4 {
+                let p_idx = COL_POLY_ACC_START + 4 * ch + i;
+                let b_idx = COL_BLOCK_ACC_START + 4 * ch + i;
+                let g_idx = COL_GRAND_SUM_START + 4 * ch + i;
+                let z_i = local[cbase + i];
+
+                folder.assert_zero_first_base(local[p_idx]);
+                folder.assert_zero_first_base(local[b_idx]);
+                folder.assert_zero_first_base(local[g_idx]);
+                folder.assert_zero_last_base(local[g_idx] - pis[PI_TARGET + 4 * ch + i]);
+
+                folder.assert_zero_tr_base(next[p_idx] - s_coeff * z_i);
+                folder.assert_zero_tr_base(reset_blk * next[b_idx]);
+                folder.assert_zero_tr_base(s_eq_fold * (next[b_idx] - z_i));
+                let hold_blk = VarF::ONE - reset_blk - s_eq_fold;
+                folder.assert_zero_tr_base(hold_blk * (next[b_idx] - local[b_idx]));
+
+                folder.assert_zero_tr_base(
+                    next[g_idx] - (update_grand * z_i + (VarF::ONE - update_grand) * local[g_idx]),
+                );
             }
         }
 
-        // 8c. Fold rows -> next poly coeff row or salt0 row.
-        // R fold updates `grand_sum` and rotates `r_sel`.
-        tr.assert_zero(
-            s_r_fold.clone() * (next_s_r_coeff.clone() + next_s_r_salt0.clone() - AB::Expr::ONE),
+        // 5. LogUp fraction pins (`44` fraction cols).
+        let (lq, s_lane_act, s_ch_act) = build_ct_lane_queries(local, prep);
+        let lq_flat: [VarF; 24] = core::array::from_fn(|idx| lq[idx / 6][idx % 6]);
+        folder.enforce_range13_pairs(&lq_flat, 0, s_lane_act);
+
+        let ch0_q = extract_qc_channel_queries_29(&local[COL_CH_START..COL_CH_START + QC_CH_COLS]);
+        let ch1_q = extract_qc_channel_queries_29(
+            &local[COL_CH_START + QC_CH_COLS..COL_CH_START + 2 * QC_CH_COLS],
         );
-        tr.assert_zero(
-            s_r_fold.clone()
-                * next_s_r_salt0.clone()
-                * (local[R_SEL_START + VETKD_CT_K - 1].into() - AB::Expr::ONE),
+        let ch2_q = extract_qc_channel_queries_29(
+            &local[COL_CH_START + 2 * QC_CH_COLS..COL_CH_START + 3 * QC_CH_COLS],
         );
-        tr.assert_zero(
-            s_r_fold.clone() * next_s_r_coeff.clone() * next[R_SEL_START].into(),
+        let all_ch: [VarF; 87] = core::array::from_fn(|idx| match idx / 29 {
+            0 => ch0_q[idx],
+            1 => ch1_q[idx - 29],
+            _ => ch2_q[idx - 58],
+        });
+        folder.enforce_range13_triples(&all_ch, 12, s_ch_act);
+
+        folder.enforce_range13_table_emissions(
+            prep[PRE_TABLE_ACTIVE],
+            &local[COL_TABLE_MULTS_START..COL_TABLE_MULTS_START + 4],
+            &prep[PRE_TABLE_VAL_START..PRE_TABLE_VAL_START + 4],
+            41,
         );
-        for j in 0..(VETKD_CT_K - 1) {
-            tr.assert_zero(
-                s_r_fold.clone()
-                    * next_s_r_coeff.clone()
-                    * (next[R_SEL_START + j + 1].into() - local[R_SEL_START + j].into()),
-            );
-        }
-        tr.assert_zero(s_r_fold.clone() * next_s_r_coeff.clone() * next[COL_SUB_STEP].into());
-        for k in 0..6 {
-            tr.assert_zero(
-                s_r_fold.clone() * next_s_r_coeff.clone() * next[POLY_ACC_START + k].into(),
-            );
-        }
-        for ch in 0..VETKD_NUM_CHALLENGES {
-            tr.assert_zero(
-                s_r_fold.clone() * (next[GRAND_SUM_START + 2 * ch].into() - z0_ch[ch].clone()),
-            );
-            tr.assert_zero(
-                s_r_fold.clone()
-                    * (next[GRAND_SUM_START + 2 * ch + 1].into() - z1_ch[ch].clone()),
-            );
-        }
-        for m in 0..P2_RATE {
-            tr.assert_zero(
-                s_r_fold.clone()
-                    * next_s_r_coeff.clone()
-                    * (next[m].into() - local[m].into() - next_coeffs[m].clone()),
-            );
-            tr.assert_zero(
-                s_r_fold.clone()
-                    * next_s_r_salt0.clone()
-                    * (next[m].into() - local[m].into() - next_salts[m].clone()),
-            );
-        }
-        for m in P2_RATE..P2_WIDTH {
-            tr.assert_zero(s_r_fold.clone() * (next[m].into() - local[m].into()));
-        }
 
-        // E & Q fold update `block_acc`.
-        for (s_f, next_c, next_salt0) in [
-            (&s_e_fold, &next_s_e_coeff, &next_s_e_salt0),
-            (&s_q_fold, &next_s_q_coeff, &next_s_q_salt0),
-        ] {
-            tr.assert_zero(s_f.clone() * (next_c.clone() + next_salt0.clone() - AB::Expr::ONE));
-            tr.assert_zero(
-                s_f.clone()
-                    * next_salt0.clone()
-                    * (local[COL_POLY_IDX].into() - AB::Expr::from_usize(VETKD_CT_K - 1)),
-            );
-            tr.assert_zero(
-                s_f.clone()
-                    * next_c.clone()
-                    * (next[COL_POLY_IDX].into() - local[COL_POLY_IDX].into() - AB::Expr::ONE),
-            );
-            tr.assert_zero(s_f.clone() * next_c.clone() * next[COL_SUB_STEP].into());
-            for k in 0..6 {
-                tr.assert_zero(s_f.clone() * next_c.clone() * next[POLY_ACC_START + k].into());
-            }
-            for ch in 0..VETKD_NUM_CHALLENGES {
-                tr.assert_zero(
-                    s_f.clone() * (next[BLOCK_ACC_START + 2 * ch].into() - z0_ch[ch].clone()),
-                );
-                tr.assert_zero(
-                    s_f.clone() * (next[BLOCK_ACC_START + 2 * ch + 1].into() - z1_ch[ch].clone()),
-                );
-            }
-            for m in 0..P2_RATE {
-                tr.assert_zero(
-                    s_f.clone()
-                        * next_c.clone()
-                        * (next[m].into() - local[m].into() - next_coeffs[m].clone()),
-                );
-                tr.assert_zero(
-                    s_f.clone()
-                        * next_salt0.clone()
-                        * (next[m].into() - local[m].into() - next_salts[m].clone()),
-                );
-            }
-            for m in P2_RATE..P2_WIDTH {
-                tr.assert_zero(s_f.clone() * (next[m].into() - local[m].into()));
-            }
-        }
+        let p2_act = VarF::ONE - s_fold - s_pad;
+        let p2_inp: [VarF; 16] = core::array::from_fn(|i| local[COL_P2_IN_START + i]);
+        let p2_out: [VarF; 16] = core::array::from_fn(|i| local[COL_P2_OUT_START + i]);
+        let alpha_ef = ExprEF::from(folder.bus_alpha);
+        let d_p2 = poseidon2_16_denom(alpha_ef, folder.beta_powers, &p2_inp, &p2_out);
+        folder.assert_zero(d_p2 * folder.perm_local[1 + 43] - p2_act);
 
-        // 8d. Salt0 -> Salt1.
-        for (s_s0, next_s1) in [
-            (&s_r_salt0, &next_s_r_salt1),
-            (&s_e_salt0, &next_s_e_salt1),
-            (&s_q_salt0, &next_s_q_salt1),
-        ] {
-            tr.assert_zero(s_s0.clone() * (next_s1.clone() - AB::Expr::ONE));
-            for m in 0..P2_RATE {
-                tr.assert_zero(
-                    s_s0.clone()
-                        * (next[m].into()
-                            - local[P2_POST_OFFSET + m].into()
-                            - next_salts[m].clone()),
-                );
-            }
-            for m in P2_RATE..P2_WIDTH {
-                tr.assert_zero(
-                    s_s0.clone() * (next[m].into() - local[P2_POST_OFFSET + m].into()),
-                );
-            }
-            for k in 0..6 {
-                tr.assert_zero(
-                    s_s0.clone()
-                        * (next[BLOCK_ACC_START + k].into() - local[BLOCK_ACC_START + k].into()),
-                );
-            }
-        }
-
-        // 8e. Salt1 -> next phase header (or S_PAD); E_SALT1 & Q_SALT1 fold `block_acc` into `grand_sum`.
-        tr.assert_zero(s_r_salt1.clone() * (next_s_e_hdr - AB::Expr::ONE));
-        tr.assert_zero(s_e_salt1.clone() * (next_s_q_hdr - AB::Expr::ONE));
-        tr.assert_zero(s_q_salt1.clone() * (next_s_pad.clone() - AB::Expr::ONE));
-        let s_eq_salt1 = s_e_salt1.clone() + s_q_salt1.clone();
-        for ch in 0..VETKD_NUM_CHALLENGES {
-            tr.assert_zero(
-                s_eq_salt1.clone() * (next[GRAND_SUM_START + 2 * ch].into() - z0_ch[ch].clone()),
-            );
-            tr.assert_zero(
-                s_eq_salt1.clone()
-                    * (next[GRAND_SUM_START + 2 * ch + 1].into() - z1_ch[ch].clone()),
-            );
-        }
-
-        // 8f. S_PAD -> S_PAD.
-        tr.assert_zero(s_pad.clone() * (next_s_pad - AB::Expr::ONE));
-
-        // 8g. Preserve `grand_sum` on every row that does not update it.
-        let keep_grand = AB::Expr::ONE - s_r_fold - s_e_salt1 - s_q_salt1;
-        for k in 0..6 {
-            tr.assert_zero(
-                keep_grand.clone()
-                    * (next[GRAND_SUM_START + k].into() - local[GRAND_SUM_START + k].into()),
-            );
-        }
+        folder.enforce_logup_accumulator(CT_NUM_FRAC_COLS);
     }
 }
 
-fn fill_limb26(row: &mut [Goldilocks], start: usize, mut val: u64) {
-    debug_assert!(val < VETKD_LIMB_BASE);
-    for k in 0..8 {
-        row[start + k] = Goldilocks::new(val & 7);
-        val >>= 3;
-    }
-    row[start + 8] = Goldilocks::new(val & 3);
-    debug_assert_eq!(val >> 2, 0);
-}
-
-fn fill_limb30(row: &mut [Goldilocks], start: usize, mut val: u64) {
-    debug_assert!(val < (1u64 << 30));
-    for k in 0..10 {
-        row[start + k] = Goldilocks::new(val & 7);
-        val >>= 3;
-    }
-    debug_assert_eq!(val, 0);
-}
-
-fn fill_short_lane(row: &mut [Goldilocks], lane: usize, shifted_val: u64) {
-    debug_assert!(shifted_val <= 6);
-    let base = LANES_START + lane * LANE_STRIDE;
-    row[base] = Goldilocks::new(shifted_val);
-    for k in 1..18 {
-        row[base + k] = Goldilocks::ZERO;
-    }
-    let diff = Goldilocks::new(shifted_val) - Goldilocks::new(7);
-    row[base + 18] = diff.inverse();
-    row[base + 19] = Goldilocks::ZERO;
-}
-
-fn fill_qc_lane(row: &mut [Goldilocks], lane: usize, coeff: u64) {
-    debug_assert!(coeff < Q_VETKD);
-    let base = LANES_START + lane * LANE_STRIDE;
-    let (x0, x1) = split_qc_26(coeff);
-    fill_limb26(row, base, x0);
-    fill_limb26(row, base + 9, x1);
-    let x_hi = coeff >> 12;
-    if x_hi == X_HI_MAX {
-        row[base + 18] = Goldilocks::ZERO;
-        row[base + 19] = Goldilocks::ONE;
-    } else {
-        let diff = Goldilocks::new(x_hi) - Goldilocks::new(X_HI_MAX);
-        row[base + 18] = diff.inverse();
-        row[base + 19] = Goldilocks::ZERO;
-    }
-}
-
-fn fill_salt_lane(row: &mut [Goldilocks], lane: usize, word: u32) {
-    let base = LANES_START + lane * LANE_STRIDE;
-    let w = word as u64;
-    let low26 = w & (VETKD_LIMB_BASE - 1);
-    let hi6 = w >> 26;
-    fill_limb26(row, base, low26);
-    row[base + 9] = Goldilocks::new(hi6 & 7);
-    row[base + 10] = Goldilocks::new((hi6 >> 3) & 7);
-    for k in 11..20 {
-        row[base + k] = Goldilocks::ZERO;
-    }
-}
-
-fn fill_qc_reduction_channel(
-    row: &mut [Goldilocks],
-    ch: usize,
-    p0: u128,
-    p1: u128,
-    p2: u128,
-) -> u64 {
-    let b = VETKD_LIMB_BASE as u128;
-    let qc = Q_VETKD as u128;
-    let total = p0 + b * p1 + b * b * p2;
-    let quot = total / qc;
-    let rem = (total % qc) as u64;
-    let (z0, z1) = split_qc_26(rem);
-    let q0 = (quot & (b - 1)) as u64;
-    let q1 = (quot >> 26) as u64;
-
-    let num0 = p0 + (VETKD_MOD_OFFSET as u128) * (q0 as u128) - (z0 as u128);
-    debug_assert_eq!(num0 % b, 0);
-    let k0 = (num0 / b) as u64;
-
-    let num1 = p1 + (VETKD_MOD_OFFSET as u128) * (q1 as u128) + (k0 as u128) - (z1 as u128);
-    debug_assert_eq!(num1 % b, 0);
-    let k1 = (num1 / b) as u64;
-
-    let base = CH_START + ch * CH_STRIDE;
-    fill_limb26(row, base, z0);
-    fill_limb26(row, base + LIMB26_COLS, z1);
-    fill_limb26(row, base + 2 * LIMB26_COLS, q0);
-    fill_limb30(row, base + 3 * LIMB26_COLS, q1);
-    fill_limb30(row, base + 3 * LIMB26_COLS + LIMB30_COLS, k0);
-    fill_limb30(row, base + 3 * LIMB26_COLS + 2 * LIMB30_COLS, k1);
-    rem
-}
-
-fn split_triple_u128(vals: [u64; 3]) -> [(u128, u128); 3] {
-    core::array::from_fn(|i| {
-        let (lo, hi) = split_qc_26(vals[i]);
-        (lo as u128, hi as u128)
-    })
-}
-
-fn generate_vetkd_ct_trace(
+fn generate_vetkd_ct_traces(
     params: &PreparedVetKdCtParams,
     r_shifted: &[u64],
     e_shifted: &[u64],
@@ -1221,328 +929,250 @@ fn generate_vetkd_ct_trace(
     salt_r: &[u8; 32],
     salt_e: &[u8; 32],
     salt_q: &[u8; 32],
-) -> Result<RowMajorMatrix<Goldilocks>, String> {
-    let mut values =
-        crate::secret_trace::SecretVec(Goldilocks::zero_vec(TRACE_ROWS * VETKD_CT_TRACE_WIDTH));
-    let mut p2_inputs =
-        crate::secret_trace::SecretVec(vec![[Goldilocks::ZERO; P2_WIDTH]; TRACE_ROWS]);
-    let perm = default_goldilocks_poseidon2_8();
+) -> Result<(ZeroizingFlatMatrix<Val>, ZeroizingFlatMatrix<Val>), String> {
+    let mut main_mat = ZeroizingFlatMatrix::<Val>::new_zeroed(TRACE_ROWS, VETKD_CT_TRACE_WIDTH);
+    let mut p2_inputs = SecretVec(vec![[Val::ZERO; P2_WIDTH]; ACTIVE_P2_PERMS]);
+    let hist: Vec<AtomicU32> = (0..RANGE_TABLE_SIZE).map(|_| AtomicU32::new(0)).collect();
+    let hist_arr: &[AtomicU32; RANGE_TABLE_SIZE] = hist.as_slice().try_into().unwrap();
+    let perm = default_koalabear_poseidon2_16();
 
-    let a1_v = params.alphas;
-    let a2_v: [u64; 3] = core::array::from_fn(|i| mul_qc(a1_v[i], a1_v[i]));
-    let a3_v: [u64; 3] = core::array::from_fn(|i| mul_qc(a2_v[i], a1_v[i]));
-    let a4_v: [u64; 3] = core::array::from_fn(|i| mul_qc(a2_v[i], a2_v[i]));
-    let a1_l = split_triple_u128(a1_v);
-    let a2_l = split_triple_u128(a2_v);
-    let a3_l = split_triple_u128(a3_v);
-    let a4_l = split_triple_u128(a4_v);
-    let g_l = split_triple_u128(params.gammas);
-    let we_l = split_triple_u128(params.w_e);
-    let wq_l = split_triple_u128(params.w_q);
+    let a1_l: [[u32; 4]; 3] = core::array::from_fn(|i| split_qc_13(params.alphas[i]));
+    let a2_l: [[u32; 4]; 3] =
+        core::array::from_fn(|i| split_qc_13(mul_qc(params.alphas[i], params.alphas[i])));
+    let a3_l: [[u32; 4]; 3] = core::array::from_fn(|i| {
+        split_qc_13(mul_qc(mul_qc(params.alphas[i], params.alphas[i]), params.alphas[i]))
+    });
+    let a4_l: [[u32; 4]; 3] = core::array::from_fn(|i| {
+        let a2 = mul_qc(params.alphas[i], params.alphas[i]);
+        split_qc_13(mul_qc(a2, a2))
+    });
+    let gm_l: [[u32; 4]; 3] = core::array::from_fn(|i| split_qc_13(params.gammas[i]));
 
-    let mut grand_sum = [0u64; VETKD_NUM_CHALLENGES];
-    let mut row_idx = 0usize;
+    let phases = [
+        (0usize, &params.hdr_r, r_shifted, salt_r),
+        (1usize, &params.hdr_e, e_shifted, salt_e),
+        (2usize, &params.hdr_q, q_coeffs, salt_q),
+    ];
 
-    // --- Phase 0: `r'` (tight `0..=6`, folded with `H_j` directly into `grand_sum`) ---
-    {
-        let mut sponge = [Goldilocks::ZERO; P2_WIDTH];
-        sponge[..P2_RATE].copy_from_slice(&params.hdr_r);
+    let mut grand = [0u64; 3];
+    let mut block_acc = [0u64; 3];
+    let mut poly = [0u64; 3];
+    let mut idx = 0usize;
+    let mut p2_idx = 0usize;
+
+    for (ph, hdr, coeffs, salt) in phases {
+        let mut state = [Val::ZERO; P2_WIDTH];
+        state[..8].copy_from_slice(hdr);
         {
-            let row = &mut values[row_idx * VETKD_CT_TRACE_WIDTH..(row_idx + 1) * VETKD_CT_TRACE_WIDTH];
-            row[S_R_HDR] = Goldilocks::ONE;
-            row[R_SEL_START] = Goldilocks::ONE;
-            row[GRAND_SUM_START..GRAND_SUM_START + 6]
-                .copy_from_slice(&qc_triple_to_limbs(grand_sum));
-            p2_inputs[row_idx] = sponge;
-            sponge = perm.permute(sponge);
-            row_idx += 1;
-        }
-        for poly_idx in 0..VETKD_CT_K {
-            let mut poly_acc = [0u64; VETKD_NUM_CHALLENGES];
-            let poly_slice = &r_shifted[poly_idx * 256..(poly_idx + 1) * 256];
-            for sub in 0..SUB_STEPS_PER_POLY {
-                let c = &poly_slice[sub * P2_RATE..(sub + 1) * P2_RATE];
-                let row =
-                    &mut values[row_idx * VETKD_CT_TRACE_WIDTH..(row_idx + 1) * VETKD_CT_TRACE_WIDTH];
-                row[S_R_COEFF] = Goldilocks::ONE;
-                row[COL_POLY_IDX] = Goldilocks::from_usize(poly_idx);
-                row[COL_SUB_STEP] = Goldilocks::from_usize(sub);
-                row[R_SEL_START + poly_idx] = Goldilocks::ONE;
-                row[POLY_ACC_START..POLY_ACC_START + 6]
-                    .copy_from_slice(&qc_triple_to_limbs(poly_acc));
-                row[GRAND_SUM_START..GRAND_SUM_START + 6]
-                    .copy_from_slice(&qc_triple_to_limbs(grand_sum));
-                for lane in 0..P2_RATE {
-                    fill_short_lane(row, lane, c[lane]);
-                    sponge[lane] += Goldilocks::new(c[lane]);
-                }
-                p2_inputs[row_idx] = sponge;
-                sponge = perm.permute(sponge);
-                for ch in 0..VETKD_NUM_CHALLENGES {
-                    let (p_lo, p_hi) = split_qc_26(poly_acc[ch]);
-                    let p_lo = p_lo as u128;
-                    let p_hi = p_hi as u128;
-                    let c0 = c[0] as u128;
-                    let c1 = c[1] as u128;
-                    let c2 = c[2] as u128;
-                    let c3 = c[3] as u128;
-                    let p0 = p_lo * a4_l[ch].0
-                        + c0 * a3_l[ch].0
-                        + c1 * a2_l[ch].0
-                        + c2 * a1_l[ch].0
-                        + c3;
-                    let p1 = (p_lo * a4_l[ch].1 + p_hi * a4_l[ch].0)
-                        + c0 * a3_l[ch].1
-                        + c1 * a2_l[ch].1
-                        + c2 * a1_l[ch].1;
-                    let p2 = p_hi * a4_l[ch].1;
-                    poly_acc[ch] = fill_qc_reduction_channel(row, ch, p0, p1, p2);
-                }
-                row_idx += 1;
+            let row = &mut main_mat.as_mut_slice()
+                [idx * VETKD_CT_TRACE_WIDTH..(idx + 1) * VETKD_CT_TRACE_WIDTH];
+            row[COL_POLY_ACC_START..COL_POLY_ACC_START + 12]
+                .copy_from_slice(&qc_triple_to_limbs13(poly));
+            row[COL_BLOCK_ACC_START..COL_BLOCK_ACC_START + 12]
+                .copy_from_slice(&qc_triple_to_limbs13(block_acc));
+            row[COL_GRAND_SUM_START..COL_GRAND_SUM_START + 12]
+                .copy_from_slice(&qc_triple_to_limbs13(grand));
+            row[COL_P2_IN_START..COL_P2_IN_START + 16].copy_from_slice(&state);
+            p2_inputs[p2_idx] = state;
+            p2_idx += 1;
+            perm.permute_mut(&mut state);
+            row[COL_P2_OUT_START..COL_P2_OUT_START + 16].copy_from_slice(&state);
+            if ph > 0 {
+                block_acc = [0; 3];
             }
-            // S_R_FOLD
-            let h_l = split_triple_u128(params.h_r[poly_idx]);
-            let row =
-                &mut values[row_idx * VETKD_CT_TRACE_WIDTH..(row_idx + 1) * VETKD_CT_TRACE_WIDTH];
-            row[S_R_FOLD] = Goldilocks::ONE;
-            row[COL_POLY_IDX] = Goldilocks::from_usize(poly_idx);
-            row[R_SEL_START + poly_idx] = Goldilocks::ONE;
-            row[POLY_ACC_START..POLY_ACC_START + 6]
-                .copy_from_slice(&qc_triple_to_limbs(poly_acc));
-            row[GRAND_SUM_START..GRAND_SUM_START + 6]
-                .copy_from_slice(&qc_triple_to_limbs(grand_sum));
-            p2_inputs[row_idx] = sponge; // carried verbatim into `next`
-            for ch in 0..VETKD_NUM_CHALLENGES {
-                let (p_lo, p_hi) = split_qc_26(poly_acc[ch]);
-                let (g_lo, g_hi) = split_qc_26(grand_sum[ch]);
-                let p0 = g_lo as u128 + h_l[ch].0 * (p_lo as u128);
-                let p1 = g_hi as u128
-                    + h_l[ch].0 * (p_hi as u128)
-                    + h_l[ch].1 * (p_lo as u128);
-                let p2 = h_l[ch].1 * (p_hi as u128);
-                grand_sum[ch] = fill_qc_reduction_channel(row, ch, p0, p1, p2);
-            }
-            row_idx += 1;
+            poly = [0; 3];
+            idx += 1;
         }
-        // S_R_SALT0, S_R_SALT1
-        let mut salt_words: [u32; 8] = core::array::from_fn(|i| {
-            u32::from_le_bytes(salt_r[i * 4..(i + 1) * 4].try_into().unwrap())
-        });
-        for (s_sel, chunk) in [(S_R_SALT0, &salt_words[0..4]), (S_R_SALT1, &salt_words[4..8])] {
-            let row =
-                &mut values[row_idx * VETKD_CT_TRACE_WIDTH..(row_idx + 1) * VETKD_CT_TRACE_WIDTH];
-            row[s_sel] = Goldilocks::ONE;
-            row[GRAND_SUM_START..GRAND_SUM_START + 6]
-                .copy_from_slice(&qc_triple_to_limbs(grand_sum));
-            for lane in 0..P2_RATE {
-                fill_salt_lane(row, lane, chunk[lane]);
-                sponge[lane] += Goldilocks::from_u32(chunk[lane]);
-            }
-            p2_inputs[row_idx] = sponge;
-            sponge = perm.permute(sponge);
-            row_idx += 1;
-        }
-        crate::secret_trace::wipe(&mut salt_words);
-        let matches = sponge[..4] == params.com_r_limbs;
-        crate::secret_trace::wipe(&mut sponge);
-        debug_assert!(matches);
-    }
 
-    // --- Phase 1 (`e'`) and Phase 2 (`Q`) share the exact same block-fold + salt1-commit structure ---
-    for (is_short, hdr, coeffs, salt, w_l, expected_com, sels) in [
-        (
-            true,
-            params.hdr_e,
-            e_shifted,
-            salt_e,
-            we_l,
-            params.com_e_limbs,
-            (S_E_HDR, S_E_COEFF, S_E_FOLD, S_E_SALT0, S_E_SALT1),
-        ),
-        (
-            false,
-            params.hdr_q,
-            q_coeffs,
-            salt_q,
-            wq_l,
-            params.com_q_limbs,
-            (S_Q_HDR, S_Q_COEFF, S_Q_FOLD, S_Q_SALT0, S_Q_SALT1),
-        ),
-    ] {
-        let (s_hdr, s_coeff, s_fold, s_salt0, s_salt1) = sels;
-        let mut sponge = [Goldilocks::ZERO; P2_WIDTH];
-        sponge[..P2_RATE].copy_from_slice(&hdr);
-        let mut block_acc = [0u64; VETKD_NUM_CHALLENGES];
-        {
-            let row =
-                &mut values[row_idx * VETKD_CT_TRACE_WIDTH..(row_idx + 1) * VETKD_CT_TRACE_WIDTH];
-            row[s_hdr] = Goldilocks::ONE;
-            row[GRAND_SUM_START..GRAND_SUM_START + 6]
-                .copy_from_slice(&qc_triple_to_limbs(grand_sum));
-            p2_inputs[row_idx] = sponge;
-            sponge = perm.permute(sponge);
-            row_idx += 1;
-        }
-        for poly_idx in 0..VETKD_CT_K {
-            let mut poly_acc = [0u64; VETKD_NUM_CHALLENGES];
-            let poly_slice = &coeffs[poly_idx * 256..(poly_idx + 1) * 256];
-            for sub in 0..SUB_STEPS_PER_POLY {
-                let c = &poly_slice[sub * P2_RATE..(sub + 1) * P2_RATE];
-                let row =
-                    &mut values[row_idx * VETKD_CT_TRACE_WIDTH..(row_idx + 1) * VETKD_CT_TRACE_WIDTH];
-                row[s_coeff] = Goldilocks::ONE;
-                row[COL_POLY_IDX] = Goldilocks::from_usize(poly_idx);
-                row[COL_SUB_STEP] = Goldilocks::from_usize(sub);
-                row[POLY_ACC_START..POLY_ACC_START + 6]
-                    .copy_from_slice(&qc_triple_to_limbs(poly_acc));
-                row[BLOCK_ACC_START..BLOCK_ACC_START + 6]
-                    .copy_from_slice(&qc_triple_to_limbs(block_acc));
-                row[GRAND_SUM_START..GRAND_SUM_START + 6]
-                    .copy_from_slice(&qc_triple_to_limbs(grand_sum));
-                let mut c_limbs = [(0u128, 0u128); 4];
-                for lane in 0..P2_RATE {
-                    if is_short {
-                        fill_short_lane(row, lane, c[lane]);
-                        c_limbs[lane] = (c[lane] as u128, 0);
+        for j in 0..std::hint::black_box(VETKD_CT_K) {
+            for sub in 0..std::hint::black_box(SUB_STEPS_PER_POLY) {
+                let row = &mut main_mat.as_mut_slice()
+                    [idx * VETKD_CT_TRACE_WIDTH..(idx + 1) * VETKD_CT_TRACE_WIDTH];
+                row[COL_POLY_ACC_START..COL_POLY_ACC_START + 12]
+                    .copy_from_slice(&qc_triple_to_limbs13(poly));
+                row[COL_BLOCK_ACC_START..COL_BLOCK_ACC_START + 12]
+                    .copy_from_slice(&qc_triple_to_limbs13(block_acc));
+                row[COL_GRAND_SUM_START..COL_GRAND_SUM_START + 12]
+                    .copy_from_slice(&qc_triple_to_limbs13(grand));
+
+                let c_off = j * 256 + sub * 4;
+                let mut c_l = [[0u32; 4]; 4];
+                for m in 0..4 {
+                    let cv = coeffs[c_off + m];
+                    let b = COL_LANES_START + m * QC_LANE_COLS;
+                    c_l[m] = if ph < 2 {
+                        fill_qc_lane_small7(&mut row[b..b + QC_LANE_COLS], cv, hist_arr)?
                     } else {
-                        fill_qc_lane(row, lane, c[lane]);
-                        let (lo, hi) = split_qc_26(c[lane]);
-                        c_limbs[lane] = (lo as u128, hi as u128);
+                        fill_qc_lane_canonical(&mut row[b..b + QC_LANE_COLS], cv, hist_arr)?
+                    };
+                    let (lo26, hi26) = split_qc_26(cv);
+                    state[2 * m] += Val::new(lo26 as u32);
+                    state[2 * m + 1] += Val::new(hi26 as u32);
+                }
+                row[COL_P2_IN_START..COL_P2_IN_START + 16].copy_from_slice(&state);
+                p2_inputs[p2_idx] = state;
+                p2_idx += 1;
+                perm.permute_mut(&mut state);
+                row[COL_P2_OUT_START..COL_P2_OUT_START + 16].copy_from_slice(&state);
+
+                for ch in 0..3 {
+                    let pa_l = split_qc_13(poly[ch]);
+                    let mut p_sum = [0u64; 7];
+                    add_mul_limbs13_u64(&mut p_sum, &pa_l, &a4_l[ch]);
+                    add_mul_limbs13_u64(&mut p_sum, &c_l[0], &a3_l[ch]);
+                    add_mul_limbs13_u64(&mut p_sum, &c_l[1], &a2_l[ch]);
+                    add_mul_limbs13_u64(&mut p_sum, &c_l[2], &a1_l[ch]);
+                    for d in 0..4 {
+                        p_sum[d] += c_l[3][d] as u64;
                     }
-                    sponge[lane] += Goldilocks::new(c[lane]);
+                    let cbase = COL_CH_START + ch * QC_CH_COLS;
+                    poly[ch] = fill_qc_reduction_24(
+                        &mut row[cbase..cbase + QC_CH_COLS],
+                        &p_sum,
+                        hist_arr,
+                    );
                 }
-                p2_inputs[row_idx] = sponge;
-                sponge = perm.permute(sponge);
-                for ch in 0..VETKD_NUM_CHALLENGES {
-                    let (p_lo, p_hi) = split_qc_26(poly_acc[ch]);
-                    let p_lo = p_lo as u128;
-                    let p_hi = p_hi as u128;
-                    let p0 = p_lo * a4_l[ch].0
-                        + c_limbs[0].0 * a3_l[ch].0
-                        + c_limbs[1].0 * a2_l[ch].0
-                        + c_limbs[2].0 * a1_l[ch].0
-                        + c_limbs[3].0;
-                    let p1 = (p_lo * a4_l[ch].1 + p_hi * a4_l[ch].0)
-                        + (c_limbs[0].0 * a3_l[ch].1 + c_limbs[0].1 * a3_l[ch].0)
-                        + (c_limbs[1].0 * a2_l[ch].1 + c_limbs[1].1 * a2_l[ch].0)
-                        + (c_limbs[2].0 * a1_l[ch].1 + c_limbs[2].1 * a1_l[ch].0)
-                        + c_limbs[3].1;
-                    let p2 = p_hi * a4_l[ch].1
-                        + c_limbs[0].1 * a3_l[ch].1
-                        + c_limbs[1].1 * a2_l[ch].1
-                        + c_limbs[2].1 * a1_l[ch].1;
-                    poly_acc[ch] = fill_qc_reduction_channel(row, ch, p0, p1, p2);
+                idx += 1;
+            }
+
+            // Fold row
+            {
+                let row = &mut main_mat.as_mut_slice()
+                    [idx * VETKD_CT_TRACE_WIDTH..(idx + 1) * VETKD_CT_TRACE_WIDTH];
+                row[COL_POLY_ACC_START..COL_POLY_ACC_START + 12]
+                    .copy_from_slice(&qc_triple_to_limbs13(poly));
+                row[COL_BLOCK_ACC_START..COL_BLOCK_ACC_START + 12]
+                    .copy_from_slice(&qc_triple_to_limbs13(block_acc));
+                row[COL_GRAND_SUM_START..COL_GRAND_SUM_START + 12]
+                    .copy_from_slice(&qc_triple_to_limbs13(grand));
+                row[COL_P2_OUT_START..COL_P2_OUT_START + 16].copy_from_slice(&state);
+
+                for ch in 0..3 {
+                    let pa_l = split_qc_13(poly[ch]);
+                    let mut p_sum = [0u64; 7];
+                    if ph == 0 {
+                        let hl = split_qc_13(params.h_r[j][ch]);
+                        let gl = split_qc_13(grand[ch]);
+                        add_mul_limbs13_u64(&mut p_sum, &pa_l, &hl);
+                        for d in 0..4 {
+                            p_sum[d] += gl[d] as u64;
+                        }
+                        let cbase = COL_CH_START + ch * QC_CH_COLS;
+                        grand[ch] = fill_qc_reduction_24(
+                            &mut row[cbase..cbase + QC_CH_COLS],
+                            &p_sum,
+                            hist_arr,
+                        );
+                    } else {
+                        let bl = split_qc_13(block_acc[ch]);
+                        add_mul_limbs13_u64(&mut p_sum, &bl, &gm_l[ch]);
+                        for d in 0..4 {
+                            p_sum[d] += pa_l[d] as u64;
+                        }
+                        let cbase = COL_CH_START + ch * QC_CH_COLS;
+                        block_acc[ch] = fill_qc_reduction_24(
+                            &mut row[cbase..cbase + QC_CH_COLS],
+                            &p_sum,
+                            hist_arr,
+                        );
+                    }
                 }
-                row_idx += 1;
+                poly = [0; 3];
+                idx += 1;
             }
-            // Fold row: `block_acc = block_acc * gamma + poly_acc (mod Q_C)`
-            let row =
-                &mut values[row_idx * VETKD_CT_TRACE_WIDTH..(row_idx + 1) * VETKD_CT_TRACE_WIDTH];
-            row[s_fold] = Goldilocks::ONE;
-            row[COL_POLY_IDX] = Goldilocks::from_usize(poly_idx);
-            row[POLY_ACC_START..POLY_ACC_START + 6]
-                .copy_from_slice(&qc_triple_to_limbs(poly_acc));
-            row[BLOCK_ACC_START..BLOCK_ACC_START + 6]
-                .copy_from_slice(&qc_triple_to_limbs(block_acc));
-            row[GRAND_SUM_START..GRAND_SUM_START + 6]
-                .copy_from_slice(&qc_triple_to_limbs(grand_sum));
-            p2_inputs[row_idx] = sponge;
-            for ch in 0..VETKD_NUM_CHALLENGES {
-                let (b_lo, b_hi) = split_qc_26(block_acc[ch]);
-                let (p_lo, p_hi) = split_qc_26(poly_acc[ch]);
-                let p0 = (b_lo as u128) * g_l[ch].0 + (p_lo as u128);
-                let p1 = (b_lo as u128) * g_l[ch].1 + (b_hi as u128) * g_l[ch].0 + (p_hi as u128);
-                let p2 = (b_hi as u128) * g_l[ch].1;
-                block_acc[ch] = fill_qc_reduction_channel(row, ch, p0, p1, p2);
-            }
-            row_idx += 1;
         }
-        // Salt0
-        let mut salt_words: [u32; 8] = core::array::from_fn(|i| {
-            u32::from_le_bytes(salt[i * 4..(i + 1) * 4].try_into().unwrap())
-        });
-        {
-            let row =
-                &mut values[row_idx * VETKD_CT_TRACE_WIDTH..(row_idx + 1) * VETKD_CT_TRACE_WIDTH];
-            row[s_salt0] = Goldilocks::ONE;
-            row[BLOCK_ACC_START..BLOCK_ACC_START + 6]
-                .copy_from_slice(&qc_triple_to_limbs(block_acc));
-            row[GRAND_SUM_START..GRAND_SUM_START + 6]
-                .copy_from_slice(&qc_triple_to_limbs(grand_sum));
-            for lane in 0..P2_RATE {
-                fill_salt_lane(row, lane, salt_words[lane]);
-                sponge[lane] += Goldilocks::from_u32(salt_words[lane]);
+
+        // Salt0 & Salt1
+        let salt_u16 = salt_bytes_to_u16_limbs(salt);
+        for s_half in 0..2 {
+            let row = &mut main_mat.as_mut_slice()
+                [idx * VETKD_CT_TRACE_WIDTH..(idx + 1) * VETKD_CT_TRACE_WIDTH];
+            row[COL_BLOCK_ACC_START..COL_BLOCK_ACC_START + 12]
+                .copy_from_slice(&qc_triple_to_limbs13(block_acc));
+            row[COL_GRAND_SUM_START..COL_GRAND_SUM_START + 12]
+                .copy_from_slice(&qc_triple_to_limbs13(grand));
+
+            for m in 0..4 {
+                let wa = salt_u16[s_half * 8 + 2 * m].as_canonical_u32() as u16;
+                let wb = salt_u16[s_half * 8 + 2 * m + 1].as_canonical_u32() as u16;
+                let b = COL_LANES_START + m * QC_LANE_COLS;
+                fill_qc_lane_u16_pair(&mut row[b..b + QC_LANE_COLS], wa, wb, hist_arr);
+                state[2 * m] += salt_u16[s_half * 8 + 2 * m];
+                state[2 * m + 1] += salt_u16[s_half * 8 + 2 * m + 1];
             }
-            p2_inputs[row_idx] = sponge;
-            sponge = perm.permute(sponge);
-            row_idx += 1;
+            row[COL_P2_IN_START..COL_P2_IN_START + 16].copy_from_slice(&state);
+            p2_inputs[p2_idx] = state;
+            p2_idx += 1;
+            perm.permute_mut(&mut state);
+            row[COL_P2_OUT_START..COL_P2_OUT_START + 16].copy_from_slice(&state);
+
+            if s_half == 1 && ph > 0 {
+                let w_vec = if ph == 1 { params.w_e } else { params.w_q };
+                for ch in 0..3 {
+                    let bl = split_qc_13(block_acc[ch]);
+                    let wl = split_qc_13(w_vec[ch]);
+                    let gl = split_qc_13(grand[ch]);
+                    let mut p_sum = [0u64; 7];
+                    add_mul_limbs13_u64(&mut p_sum, &bl, &wl);
+                    for d in 0..4 {
+                        p_sum[d] += gl[d] as u64;
+                    }
+                    let cbase = COL_CH_START + ch * QC_CH_COLS;
+                    grand[ch] = fill_qc_reduction_24(
+                        &mut row[cbase..cbase + QC_CH_COLS],
+                        &p_sum,
+                        hist_arr,
+                    );
+                }
+            }
+            idx += 1;
         }
-        // Salt1: verifies commitment AND updates `grand_sum += W * block_acc (mod Q_C)`
-        {
-            let row =
-                &mut values[row_idx * VETKD_CT_TRACE_WIDTH..(row_idx + 1) * VETKD_CT_TRACE_WIDTH];
-            row[s_salt1] = Goldilocks::ONE;
-            row[BLOCK_ACC_START..BLOCK_ACC_START + 6]
-                .copy_from_slice(&qc_triple_to_limbs(block_acc));
-            row[GRAND_SUM_START..GRAND_SUM_START + 6]
-                .copy_from_slice(&qc_triple_to_limbs(grand_sum));
-            for lane in 0..P2_RATE {
-                fill_salt_lane(row, lane, salt_words[P2_RATE + lane]);
-                sponge[lane] += Goldilocks::from_u32(salt_words[P2_RATE + lane]);
-            }
-            p2_inputs[row_idx] = sponge;
-            sponge = perm.permute(sponge);
-            for ch in 0..VETKD_NUM_CHALLENGES {
-                let (b_lo, b_hi) = split_qc_26(block_acc[ch]);
-                let (g_lo, g_hi) = split_qc_26(grand_sum[ch]);
-                let p0 = (g_lo as u128) + w_l[ch].0 * (b_lo as u128);
-                let p1 = (g_hi as u128) + w_l[ch].0 * (b_hi as u128) + w_l[ch].1 * (b_lo as u128);
-                let p2 = w_l[ch].1 * (b_hi as u128);
-                grand_sum[ch] = fill_qc_reduction_channel(row, ch, p0, p1, p2);
-            }
-            row_idx += 1;
-        }
-        crate::secret_trace::wipe(&mut salt_words);
-        let matches = sponge[..4] == expected_com;
-        crate::secret_trace::wipe(&mut sponge);
-        debug_assert!(matches);
+        wipe(&mut state);
     }
 
-    debug_assert_eq!(row_idx, ACTIVE_ROWS);
-    if grand_sum != params.target_sum {
-        return Err("VETKD_CT_AIR_TARGET_SUM_MISMATCH".into());
+    debug_assert_eq!(idx, ACTIVE_ROWS);
+    debug_assert_eq!(p2_idx, ACTIVE_P2_PERMS);
+    if grand != params.target_sum {
+        return Err("VETKD_CT_TARGET_SUM_MISMATCH".into());
     }
 
-    // Pad remaining rows to `TRACE_ROWS = 2,048`.
-    while row_idx < TRACE_ROWS {
-        let row = &mut values[row_idx * VETKD_CT_TRACE_WIDTH..(row_idx + 1) * VETKD_CT_TRACE_WIDTH];
-        row[S_PAD] = Goldilocks::ONE;
-        row[GRAND_SUM_START..GRAND_SUM_START + 6].copy_from_slice(&qc_triple_to_limbs(grand_sum));
-        row_idx += 1;
+    let final_b = qc_triple_to_limbs13(block_acc);
+    let final_g = qc_triple_to_limbs13(grand);
+    for row in main_mat.as_mut_slice()[idx * VETKD_CT_TRACE_WIDTH..]
+        .chunks_exact_mut(VETKD_CT_TRACE_WIDTH)
+    {
+        row[COL_BLOCK_ACC_START..COL_BLOCK_ACC_START + 12].copy_from_slice(&final_b);
+        row[COL_GRAND_SUM_START..COL_GRAND_SUM_START + 12].copy_from_slice(&final_g);
     }
 
-    // Populate Poseidon2 permutation sub-trace (cols `0..P2_NUM_COLS`).
-    crate::secret_trace::permutation_rows(&mut values, VETKD_CT_TRACE_WIDTH, &p2_inputs);
-    Ok(RowMajorMatrix::new(values.take(), VETKD_CT_TRACE_WIDTH))
+    {
+        let slice = main_mat.as_mut_slice();
+        for r in 0..RANGE_TABLE_ACTIVE_ROWS {
+            let row = &mut slice[r * VETKD_CT_TRACE_WIDTH..(r + 1) * VETKD_CT_TRACE_WIDTH];
+            for t in 0..RANGE_TABLE_LANES {
+                let count = hist_arr[r * RANGE_TABLE_LANES + t].load(Ordering::Relaxed);
+                row[COL_TABLE_MULTS_START + t] = Val::new(count);
+            }
+        }
+    }
+
+    let p2_mat = Poseidon2KoalaSubAir::generate_trace(&p2_inputs);
+    Ok((main_mat, p2_mat))
 }
 
-/// Generates a tight Plonky3 zero-knowledge `VetKdCiphertextAir` STARK proof proving
-/// `||r||_∞ <= 3`, `||e_1||_∞ <= 3`, and `A^T r + e_1 ≡ u (mod X^256 + 1, Q_C)`.
+/// Proves a legacy `VetKdCiphertextAir` statement over `KoalaBear` + LogUp.
 pub fn prove_vetkd_ciphertext(
     stmt: &VetKdCiphertextStatement<'_>,
     witness: &VetKdCiphertextWitness<'_>,
 ) -> Result<Vec<u8>, String> {
-    let mut r_shifted = zeroize::Zeroizing::new(Vec::with_capacity(VETKD_CT_COEFFS));
-    let mut e_shifted = zeroize::Zeroizing::new(Vec::with_capacity(VETKD_CT_COEFFS));
+    let mut r_shifted = Vec::with_capacity(VETKD_CT_COEFFS);
+    let mut e_shifted = Vec::with_capacity(VETKD_CT_COEFFS);
     for i in 0..VETKD_CT_K {
         for &v in &witness.r_signed[i] {
             if !(-VETKD_CT_ENC_ETA..=VETKD_CT_ENC_ETA).contains(&v) {
                 r_shifted.zeroize();
                 e_shifted.zeroize();
-                return Err(format!(
-                    "VETKD_CT_WITNESS_OUT_OF_RANGE: r coeff {} outside [-{}, {}]",
-                    v, VETKD_CT_ENC_ETA, VETKD_CT_ENC_ETA
-                ));
+                return Err(format!("VETKD_CT_WITNESS_OUT_OF_RANGE: r coeff {v}"));
             }
             r_shifted.push((v + VETKD_CT_ENC_ETA) as u64);
         }
@@ -1550,10 +1180,7 @@ pub fn prove_vetkd_ciphertext(
             if !(-VETKD_CT_ENC_ETA..=VETKD_CT_ENC_ETA).contains(&v) {
                 r_shifted.zeroize();
                 e_shifted.zeroize();
-                return Err(format!(
-                    "VETKD_CT_WITNESS_OUT_OF_RANGE: e1 coeff {} outside [-{}, {}]",
-                    v, VETKD_CT_ENC_ETA, VETKD_CT_ENC_ETA
-                ));
+                return Err(format!("VETKD_CT_WITNESS_OUT_OF_RANGE: e1 coeff {v}"));
             }
             e_shifted.push((v + VETKD_CT_ENC_ETA) as u64);
         }
@@ -1581,7 +1208,7 @@ pub fn prove_vetkd_ciphertext(
     let com_q = compute_vetkd_ct_commitment(hdr_q, &q_coeffs, witness.salt_q)?;
 
     let params = prepare_vetkd_ct_params(stmt, &com_r, &com_e, &com_q)?;
-    let trace = generate_vetkd_ct_trace(
+    let traces = generate_vetkd_ct_traces(
         &params,
         &r_shifted,
         &e_shifted,
@@ -1593,26 +1220,26 @@ pub fn prove_vetkd_ciphertext(
     r_shifted.zeroize();
     e_shifted.zeroize();
     q_coeffs.zeroize();
-    let trace = trace?;
+    let (main_mat, p2_mat) = traces?;
 
-    let config = prover_stark_config();
-    let air = VetKdCiphertextAir::new();
     let pi = params.to_public_values();
-    let proof: QtnStarkProof = prove(&config, &air, trace, &pi)
-        .map_err(|e| format!("VETKD_CT_STARK_PROVE_FAILED: {e:?}"))?;
-    let stark_proof =
-        postcard::to_allocvec(&proof).map_err(|e| format!("VETKD_CT_PROOF_ENCODE_FAILED: {e}"))?;
-    let env = VetKdCiphertextProofEnvelope {
-        version: 2,
-        com_r,
-        com_e,
-        com_q,
+    let air_main = VetKdCiphertextAir::new();
+    let air_p2 = Poseidon2KoalaSubAir;
+    let instances: Vec<(&dyn LogUpAirInstance, ZeroizingFlatMatrix<Val>, &[Val])> = vec![
+        (&air_main, main_mat, &pi),
+        (&air_p2, p2_mat, &[]),
+    ];
+    let stark_proof = prove_logup_stark_v3(AIR_ID_VETKD_CIPHERTEXT_LEGACY, instances, &pi)?;
+    let env = VetKdCiphertextProofV3 {
+        com_r: ByteArray::new(com_r),
+        com_e: ByteArray::new(com_e),
+        com_q: ByteArray::new(com_q),
         stark_proof,
     };
-    postcard::to_allocvec(&env).map_err(|e| format!("VETKD_CT_ENVELOPE_ENCODE_FAILED: {e}"))
+    cbor2::to_canonical_vec(&env).map_err(|e| format!("VETKD_CT_ENVELOPE_ENCODE_FAILED: {e}"))
 }
 
-/// Verifies a serialized Plonky3 `VetKdCiphertextAir` proof against `stmt`.
+/// Verifies a serialized `VetKdCiphertextAir` proof against `stmt`.
 pub fn verify_vetkd_ciphertext(
     stmt: &VetKdCiphertextStatement<'_>,
     proof_bytes: &[u8],
@@ -1620,41 +1247,41 @@ pub fn verify_vetkd_ciphertext(
     if proof_bytes.is_empty() || proof_bytes.len() > crate::threshold::MAX_PROOF {
         return Err("invalid proof length".into());
     }
-    let env: VetKdCiphertextProofEnvelope = crate::threshold::strict_postcard(proof_bytes)
+    let env: VetKdCiphertextProofV3 = crate::threshold::decode(proof_bytes, crate::threshold::MAX_PROOF)
         .map_err(|e| format!("VETKD_CT_ENVELOPE_DECODE_FAILED: {e}"))?;
-    if env.version != 2 {
-        return Err(format!(
-            "UNSUPPORTED_VETKD_CT_PROOF_VERSION: {}",
-            env.version
-        ));
-    }
-    let proof: QtnStarkProof = crate::threshold::strict_postcard(&env.stark_proof)
-        .map_err(|e| format!("VETKD_CT_PROOF_DECODE_FAILED: {e}"))?;
-    if proof.degree_bits != TRACE_ROWS.ilog2() as usize + 1 {
-        return Err("VETKD_CT_PROOF_DEGREE_MISMATCH".into());
-    }
     let params = prepare_vetkd_ct_params(stmt, &env.com_r, &env.com_e, &env.com_q)?;
-    let config = verifier_stark_config();
-    let air = VetKdCiphertextAir::new();
     let pi = params.to_public_values();
-    verify(&config, &air, &proof, &pi).map_err(|e| format!("VETKD_CT_STARK_VERIFY_FAILED: {e:?}"))
+    let air_main = VetKdCiphertextAir::new();
+    let air_p2 = Poseidon2KoalaSubAir;
+    let instances: [(&dyn LogUpAirInstance, usize, &[Val]); 2] = [
+        (&air_main, TRACE_ROWS, &pi),
+        (&air_p2, P2_TRACE_ROWS, &[]),
+    ];
+    verify_logup_stark_v3(
+        AIR_ID_VETKD_CIPHERTEXT_LEGACY,
+        &instances,
+        &pi,
+        &env.stark_proof,
+    )
 }
 
 #[cfg(test)]
 pub(crate) fn check_inner_encoding(stmt: &VetKdCiphertextStatement<'_>, bytes: &[u8]) {
-    let mut env: VetKdCiphertextProofEnvelope = crate::threshold::strict_postcard(bytes).unwrap();
-    let mut proof: QtnStarkProof = crate::threshold::strict_postcard(&env.stark_proof).unwrap();
-    env.stark_proof.push(0);
-    assert!(
-        verify_vetkd_ciphertext(stmt, &postcard::to_allocvec(&env).unwrap())
-            .unwrap_err()
-            .contains("DECODE_FAILED")
-    );
-    proof.degree_bits += 1;
-    env.stark_proof = postcard::to_allocvec(&proof).unwrap();
-    assert!(
-        verify_vetkd_ciphertext(stmt, &postcard::to_allocvec(&env).unwrap())
-            .unwrap_err()
-            .contains("DEGREE_MISMATCH")
-    );
+    let mut env: VetKdCiphertextProofV3 =
+        crate::threshold::decode(bytes, crate::threshold::MAX_PROOF).unwrap();
+    env.stark_proof.fri_proof_bytes.push(0);
+    assert!(verify_vetkd_ciphertext(
+        stmt,
+        &cbor2::to_canonical_vec(&env).unwrap()
+    )
+    .is_err());
+
+    let mut env2: VetKdCiphertextProofV3 =
+        crate::threshold::decode(bytes, crate::threshold::MAX_PROOF).unwrap();
+    env2.stark_proof.air_id ^= 1;
+    assert!(verify_vetkd_ciphertext(
+        stmt,
+        &cbor2::to_canonical_vec(&env2).unwrap()
+    )
+    .is_err());
 }

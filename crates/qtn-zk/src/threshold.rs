@@ -1,8 +1,13 @@
-//! Protocol 21 commitments and transcript-derived statements over the existing hiding AIRs.
+//! Protocol 21 commitments and transcript-derived statements over the KoalaBear + LogUp hiding AIRs.
 //! Callers supply the finalized context digest, never the expanded weights.
-use crate::{field_ext::*, mldsa_air::*, poseidon::*, vetkd_air::*};
-use p3_field::PrimeField64;
-use p3_goldilocks::Goldilocks;
+
+use crate::{
+    field_ext::*,
+    mldsa_air::*,
+    poseidon::*,
+    stark_config::{Val, AIR_ID_DKG_BIND, AIR_ID_NONCE_BIND, AIR_ID_SIGN_AND_SHARE},
+    vetkd_air::*,
+};
 use serde::{de::DeserializeOwned, Serialize};
 use serde_bytes::{ByteArray, Bytes};
 use sha3::{Digest, Sha3_256};
@@ -13,7 +18,7 @@ pub const SLOTS: usize = 18;
 pub const MASKS: usize = 6;
 pub const MAX_PROOF: usize = 512 * 1024;
 pub type Hash = [u8; 32];
-type Header = [Goldilocks; 4];
+type Header = [Val; 8];
 
 pub fn hash(domain: &str, value: &impl Serialize) -> Result<Hash, String> {
     if !domain.is_ascii() || domain.is_empty() || domain.len() > u16::MAX as usize {
@@ -57,17 +62,16 @@ pub enum Block {
     Quotient(u8),
     Delivery(u8, u32),
 }
+
 impl Position {
     pub fn profile(self) -> Result<ShareProfile, String> {
         let profile = ShareProfile::from_key_slot_tag(self.slot)?;
-        if !(1..=64).contains(&self.sender)
-            || self.epoch >= Goldilocks::ORDER_U64
-            || self.bundle >= Goldilocks::ORDER_U64
-        {
+        if !(1..=64).contains(&self.sender) {
             return Err("invalid threshold position".into());
         }
         Ok(profile)
     }
+
     pub fn header(self, block: Block) -> Result<Header, String> {
         let profile = self.profile()?;
         let (tag, i) = match block {
@@ -80,24 +84,29 @@ impl Position {
             Block::Mask(i) if i < 6 => (b"QNRM", i),
             Block::Quotient(i) if i < 18 => (b"QSGQ", i),
             Block::Delivery(i, j) if i < 18 && (1..=64).contains(&j) => {
-                let h = (u32::from_be_bytes(*b"QSSU") as u64) << 32
-                    | (self.slot as u64) << 24
-                    | (VERSION as u64) << 16
-                    | (self.sender as u64) << 8
-                    | j as u64;
-                return Ok([h, self.epoch, self.bundle, i as u64].map(Goldilocks::new));
+                return Ok(encode_header_8(
+                    ascii_tag4(b"QSSU"),
+                    self.slot,
+                    ((VERSION as u32) << 12) | (j & 0xFFF),
+                    self.epoch,
+                    self.bundle,
+                    self.sender,
+                    i as u32,
+                ));
             }
             _ => return Err("invalid threshold block".into()),
         };
-        let h = (u32::from_be_bytes(*tag) as u64) << 32 | (self.slot as u64) << 24 | VERSION as u64;
-        Ok([
-            h,
+        Ok(encode_header_8(
+            ascii_tag4(tag),
+            self.slot,
+            VERSION as u32,
             self.epoch,
             self.bundle,
-            (self.sender as u64) << 32 | i as u64,
-        ]
-        .map(Goldilocks::new))
+            self.sender,
+            i as u32,
+        ))
     }
+
     pub fn commit(self, block: Block, opening: &Opening) -> Result<Hash, String> {
         compute_poseidon_commitment(
             self.header(block)?,
@@ -112,6 +121,7 @@ pub struct Opening {
     pub coeffs: Vec<u64>,
     pub salt: Hash,
 }
+
 impl Drop for Opening {
     fn drop(&mut self) {
         self.coeffs.zeroize();
@@ -120,11 +130,12 @@ impl Drop for Opening {
 }
 
 enum Relation {
-    Ml(Vec<StatementBlockMeta>, MlDsaPublicStatement),
-    Vet(Vec<StatementBlockMeta>, VetKdPublicStatement),
+    Ml(u8, Vec<StatementBlockMeta>, MlDsaPublicStatement),
+    Vet(u8, Vec<StatementBlockMeta>, VetKdPublicStatement),
 }
+
 impl Relation {
-    fn ml(meta: Vec<StatementBlockMeta>, alpha: Fq6, gamma: Fq6, target: Fq6) -> Self {
+    fn ml(air_id: u8, meta: Vec<StatementBlockMeta>, alpha: Fq6, gamma: Fq6, target: Fq6) -> Self {
         let stmt = MlDsaPublicStatement {
             num_blocks: meta.len(),
             stmt_digest: compute_statement_digest(&meta),
@@ -132,11 +143,12 @@ impl Relation {
             alpha,
             gamma,
         };
-        Self::Ml(meta, stmt)
+        Self::Ml(air_id, meta, stmt)
     }
+
     fn prove(self, values: &[Opening]) -> Result<Vec<u8>, String> {
         match self {
-            Self::Ml(meta, s) if meta.len() == values.len() => {
+            Self::Ml(air_id, meta, s) if meta.len() == values.len() => {
                 let w: Vec<_> = meta
                     .into_iter()
                     .zip(values)
@@ -146,9 +158,9 @@ impl Relation {
                         salt: o.salt,
                     })
                     .collect();
-                prove_mldsa_linear_relation(&w, &s)
+                prove_mldsa_linear_relation_with_id(air_id, &w, &s)
             }
-            Self::Vet(meta, s) if meta.len() == values.len() => {
+            Self::Vet(air_id, meta, s) if meta.len() == values.len() => {
                 let w: Vec<_> = meta
                     .into_iter()
                     .zip(values)
@@ -158,18 +170,19 @@ impl Relation {
                         salt: o.salt,
                     })
                     .collect();
-                prove_vetkd_linear_relation(&w, &s)
+                prove_vetkd_linear_relation_with_id(air_id, &w, &s)
             }
             _ => Err("incorrect number of openings".into()),
         }
     }
+
     fn verify(self, proof: &[u8]) -> Result<(), String> {
         if proof.len() > MAX_PROOF || proof.is_empty() {
             return Err("invalid proof length".into());
         }
         match self {
-            Self::Ml(_, s) => verify_mldsa_linear_relation(proof, &s),
-            Self::Vet(_, s) => verify_vetkd_linear_relation(proof, &s),
+            Self::Ml(air_id, _, s) => verify_mldsa_linear_relation_with_id(air_id, proof, &s),
+            Self::Vet(air_id, _, s) => verify_vetkd_linear_relation_with_id(air_id, proof, &s),
         }
     }
 }
@@ -199,6 +212,7 @@ pub struct Bind<'a> {
     pub commitments: &'a [Hash],
     pub folded: &'a [Vec<u64>],
 }
+
 pub fn bind_scalars(coin: Hash, profile: ShareProfile, dkg: bool) -> Vec<Vec<u64>> {
     let mut stream = FsChallengeStream::from_seed(coin);
     (0..MASKS)
@@ -209,16 +223,24 @@ pub fn bind_scalars(coin: Hash, profile: ShareProfile, dkg: bool) -> Vec<Vec<u64
         })
         .collect()
 }
+
 impl Bind<'_> {
     pub fn prove(&self, w: &[Opening]) -> Result<Vec<u8>, String> {
         self.relation()?.prove(w)
     }
+
     pub fn verify(&self, proof: &[u8]) -> Result<(), String> {
         self.relation()?.verify(proof)
     }
+
     fn relation(&self) -> Result<Relation, String> {
         let pos = self.pos;
         let profile = pos.profile()?;
+        let air_id = if self.dkg {
+            AIR_ID_DKG_BIND
+        } else {
+            AIR_ID_NONCE_BIND
+        };
         let n = if self.dkg { 1 } else { SLOTS };
         if self.commitments.len() != n + MASKS
             || self.folded.len() != MASKS
@@ -239,7 +261,7 @@ impl Bind<'_> {
             metas.push(StatementBlockMeta {
                 header: pos.header(block)?,
                 commitment: bytes_to_digest(c)?,
-                weight: Fq6::ZERO.to_goldilocks(),
+                weight: Fq6::ZERO.to_koalabear(),
             });
         }
         let mut fs = FsChallengeStream::from_seed(hash(
@@ -271,9 +293,9 @@ impl Bind<'_> {
                 }
             }
             for (meta, w) in metas.iter_mut().zip(weights) {
-                meta.weight = w.to_goldilocks();
+                meta.weight = w.to_koalabear();
             }
-            return Ok(Relation::ml(metas, a, g, target));
+            return Ok(Relation::ml(air_id, metas, a, g, target));
         }
         let mut weights = vec![[0u64; 3]; n + MASKS];
         let mut target = [0; 3];
@@ -303,7 +325,7 @@ impl Bind<'_> {
             alphas,
             gammas,
         };
-        Ok(Relation::Vet(metas, stmt))
+        Ok(Relation::Vet(air_id, metas, stmt))
     }
 }
 
@@ -329,69 +351,24 @@ pub struct SignAndShare<'a> {
     pub challenges: &'a [[u64; 256]],
     pub commitments: &'a [Hash],
 }
-/// Classify *authenticated* proof bytes only. The caller must have matched the
-/// exact signed digest and reconstructed all public inputs from finalized state.
-/// A verifier/configuration fault must never produce a slashing verdict.
-pub(crate) fn signed_mismatch<E: std::fmt::Debug>(
-    bytes: &[u8],
-    degree: usize,
-    verify: impl FnOnce(
-        &crate::stark_config::QtnStarkProof,
-    ) -> Result<(), p3_uni_stark::VerificationError<E>>,
-) -> Result<bool, String> {
-    use p3_uni_stark::{InvalidProofShapeError as Shape, VerificationError as Error};
-    if bytes.len() > MAX_PROOF {
-        // Callers authenticate the exact proof digest and its statement first.
-        return Ok(true);
-    }
-    let Ok(proof) = strict_postcard::<crate::stark_config::QtnStarkProof>(bytes) else {
-        return Ok(true);
-    };
-    if proof.degree_bits != degree {
-        return Ok(true);
-    }
-    match verify(&proof) {
-        Ok(()) => Ok(false),
-        Err(Error::InvalidProofShape(
-            Shape::PreprocessedVerifierKeyInconsistency
-            | Shape::InstanceCountMismatch
-            | Shape::PublicValuesLengthMismatch { .. },
-        )) => Err("invalid verifier configuration".into()),
-        Err(
-            Error::InvalidProofShape(_)
-            | Error::InvalidOpeningArgument(_)
-            | Error::OodEvaluationMismatch { .. }
-            | Error::InvalidOodPowWitness
-            | Error::RandomizationError,
-        ) => Ok(true),
-        Err(_) => Err("inconclusive proof verification".into()),
-    }
-}
 
 impl SignAndShare<'_> {
     pub fn prove(&self, w: &[Opening]) -> Result<Vec<u8>, String> {
         self.relation()?.prove(w)
     }
+
     pub fn verify(&self, proof: &[u8]) -> Result<(), String> {
         self.relation()?.verify(proof)
     }
+
     /// Only use after verifying the signature over the original proof digest.
     pub fn proves_mismatch(&self, bytes: &[u8]) -> Result<bool, String> {
-        let Relation::Ml(_, statement) = self.relation()? else {
+        let Relation::Ml(air_id, _, statement) = self.relation()? else {
             return Err("wrong evidence domain".into());
         };
-        let rows = (statement.num_blocks * MLDSA_ROWS_PER_BLOCK + 1)
-            .next_power_of_two()
-            .max(512);
-        signed_mismatch(bytes, rows.ilog2() as usize + 1, |proof| {
-            p3_uni_stark::verify(
-                &crate::stark_config::verifier_stark_config(),
-                &MlDsaLinearAir::new(),
-                proof,
-                &statement.to_public_values(),
-            )
-        })
+        classify_mldsa_linear_relation_mismatch(air_id, bytes, &statement, MAX_PROOF)
     }
+
     fn relation(&self) -> Result<Relation, String> {
         let p = self.pos;
         let slots = batch_slots(p.slot, self.width, self.batch)?;
@@ -454,16 +431,17 @@ impl SignAndShare<'_> {
             metas.push(StatementBlockMeta {
                 header: p.header(block)?,
                 commitment: bytes_to_digest(com)?,
-                weight: weight.to_goldilocks(),
+                weight: weight.to_koalabear(),
             });
         }
-        Ok(Relation::ml(metas, a, g, Fq6::ZERO))
+        Ok(Relation::ml(AIR_ID_SIGN_AND_SHARE, metas, a, g, Fq6::ZERO))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stark_config::ZkStarkProofV3;
     use std::time::Instant;
 
     #[test]
@@ -480,19 +458,29 @@ mod tests {
         );
         assert_ne!(
             p.header(Block::Nonce(0)).unwrap(),
+            Position {
+                epoch: p.epoch | (1 << 62),
+                ..p
+            }
+            .header(Block::Nonce(0))
+            .unwrap()
+        );
+        assert_ne!(
+            p.header(Block::Nonce(0)).unwrap(),
             p.header(Block::Mask(0)).unwrap()
         );
-        assert!(Position {
-            bundle: Goldilocks::ORDER_U64,
-            ..p
-        }
-        .header(Block::Nonce(0))
-        .is_err());
+        assert!(Position { sender: 0, ..p }
+            .header(Block::Nonce(0))
+            .is_err());
+        assert!(Position { sender: 65, ..p }
+            .header(Block::Nonce(0))
+            .is_err());
         assert!(p.header(Block::Delivery(18, 1)).is_err());
         assert_eq!(batch_slots(1, 5, 3).unwrap(), vec![15, 16, 17]);
         assert!(batch_slots(2, 5, 0).is_err());
         assert!(batch_slots(2, 6, 3).is_err());
     }
+
     #[test]
     fn bind_proofs_require_the_frozen_coin_and_all_six_openings() {
         for (slot, dkg) in [(2, true), (3, true), (2, false)] {
@@ -544,7 +532,7 @@ mod tests {
             let v = Instant::now();
             bind.verify(&proof).unwrap();
             eprintln!(
-                "Bind {slot} dkg={dkg} prove={elapsed:?} verify={:?} bytes={}",
+                "Bind (KoalaBear V3) slot={slot} dkg={dkg} prove={elapsed:?} verify={:?} bytes={}",
                 v.elapsed(),
                 proof.len()
             );
@@ -598,23 +586,35 @@ mod tests {
                 challenges: &challenges,
                 commitments: &commitments,
             };
+            // Warm up preprocessed table once before timing steady-state latency.
+            let _ = stmt.prove(&w).unwrap();
+
             let t = Instant::now();
             let proof = stmt.prove(&w).unwrap();
             let elapsed = t.elapsed();
             let v = Instant::now();
             stmt.verify(&proof).unwrap();
+            let v_elapsed = v.elapsed();
             eprintln!(
-                "SignAndShare {n} prove={elapsed:?} verify={:?} bytes={}",
-                v.elapsed(),
+                "SignAndShare (KoalaBear V3, B=2, n={n}) prove={elapsed:?} verify={v_elapsed:?} bytes={}",
                 proof.len()
             );
             assert!(!stmt.proves_mismatch(&proof).unwrap());
             assert!(stmt.proves_mismatch(&proof[..proof.len() - 2]).unwrap());
-            let mut bad: crate::stark_config::QtnStarkProof = strict_postcard(&proof).unwrap();
-            bad.degree_bits += 1;
+
+            let mut bad_env: ZkStarkProofV3 = decode(&proof, MAX_PROOF).unwrap();
+            bad_env.air_id = AIR_ID_DKG_BIND;
             assert!(stmt
-                .proves_mismatch(&postcard::to_allocvec(&bad).unwrap())
+                .proves_mismatch(&cbor2::to_canonical_vec(&bad_env).unwrap())
                 .unwrap());
+
+            let mut bad_fri: ZkStarkProofV3 = decode(&proof, MAX_PROOF).unwrap();
+            let last_idx = bad_fri.fri_proof_bytes.len() - 1;
+            bad_fri.fri_proof_bytes[last_idx] ^= 0xFF;
+            assert!(stmt
+                .proves_mismatch(&cbor2::to_canonical_vec(&bad_fri).unwrap())
+                .unwrap());
+
             stmt.ciphertext_root[0] ^= 1;
             assert!(stmt.verify(&proof).is_err());
             assert!(stmt.proves_mismatch(&proof).unwrap());

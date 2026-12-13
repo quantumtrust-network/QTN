@@ -44,7 +44,7 @@ p3-commit = "0.8"
 p3-dft = { version = "0.8", features = ["parallel"] }
 p3-field = "0.8"
 p3-fri = { version = "0.8", features = ["parallel"] }
-p3-goldilocks = "0.8"
+p3-koala-bear = "0.8"
 p3-matrix = { version = "0.8", features = ["parallel"] }
 p3-merkle-tree = { version = "0.8", features = ["parallel"] }
 p3-poseidon2 = "0.8"
@@ -69,3 +69,6 @@ commonware-runtime = "2026.11.0"
 commonware-storage = "2026.11.0"
 commonware-stream = "2026.11.0"
 commonware-utils = "2026.11.0"
+
+[profile.release]
+codegen-units = 1

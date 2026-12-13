@@ -1,26 +1,30 @@
-//! QuantumTrust Network (`qtn-zk`) — Plonky3 Goldilocks + Poseidon2 ZK-VSR &
-//! FIPS 203 `ML-KEM-768` verifiable committee resharing crate (`RFC-001` M2).
+//! QuantumTrust Network (`qtn-zk`) — Plonky3 31-bit `KoalaBear` + quintic extension (`p^5 ≈ 2^154.94`)
+//! + LogUp (`Range13` + `Poseidon2Perm16` Bus) Zero-Knowledge STARK & FIPS 203 `ML-KEM-768`
+//! verifiable threshold cryptography crate (`QTN-REFACTOR-V3`).
 //!
 //! Provides:
-//! - [`poseidon`]: Canonical Goldilocks width-8 Poseidon2 share/sub-share/nonce commitments
+//! - [`stark_config`]: `KoalaBear` + `QuinticTrinomialExtensionField<KoalaBear>`, `Poseidon2KoalaBear<16>` /
+//!   `Poseidon2KoalaBear<24>`, `MerkleTreeHidingMmcs`, `HidingFriPcs`, and canonical RFC 8949 CBOR
+//!   [`ZkStarkProofV3`] envelopes (`>= 128.0`-bit composite STARK soundness).
+//! - [`lookup_range`]: Preprocessed $2^{13} = 8,192$-entry range table, `Poseidon2KoalaSubAir`, and
+//!   SIMD-vectorized (`Packing` + `ExtensionPacking` + `ZeroizingFlatMatrix`) 2-phase LogUp STARK engine.
+//! - [`poseidon`]: Canonical `KoalaBear` width-16 Rate-8 Poseidon2 share/sub-share/nonce commitments
 //!   (`C_i^(e)`, `D_{i,j}`, `Y_i^(b,s)`) and statement transcript digests.
-//! - [`field_ext`]: `F_{q^6} = Z_q[u]/(u^6 - 7)` (`ML-DSA-65`, `> 130`-bit Schwartz-Zippel)
-//!   and `Z_{Q_C}` (`PQ-vetKD`, `3` challenges, `> 131`-bit Schwartz-Zippel) algebra.
-//! - [`kem_delivery`]: FIPS 203 `ML-KEM-768.Encaps_internal` + `ChaCha20-Poly1305` encrypted
-//!   sub-share delivery and deterministic on-chain dispute replay.
-//! - [`mldsa_air`] & [`vetkd_air`]: Zero-knowledge Plonky3 STARK AIRs (`HidingFriPcs` +
-//!   `MerkleTreeHidingMmcs`, see `verify_lattice_security.py` for the separate error terms).
-//! - [`reshare`]: High-level provers & verifiers for `ReshareDealAir`, `ReshareAccAir`, and
-//!   on-demand `SignDisputeAir`.
+//! - [`field_ext`]: `F_{q^6} = Z_q[u]/(u^6 - 7)` (`ML-DSA-65`, `~138`-bit Schwartz-Zippel) and
+//!   `Z_{Q_C}` (`PQ-vetKD` bridge) algebra.
+//! - [`mldsa_air`] (`MlDsaKoalaAir`, `118` cols x `168` rows/block, degree 4) & [`vetkd_air`].
+//! - [`kem_delivery`] & [`delivery`]: FIPS 203 `ML-KEM-768` encrypted sub-share delivery & complaint replay.
+//! - [`reshare`], [`threshold`], & [`finality_air`].
 
 pub mod delivery;
 pub mod field_ext;
 pub mod finality_air;
 pub mod kem_delivery;
+pub mod lookup_range;
 pub mod mldsa_air;
 pub mod poseidon;
 pub mod reshare;
-mod secret_trace;
+pub(crate) mod secret_trace;
 pub mod stark_config;
 pub mod threshold;
 pub mod vetkd_air;
@@ -29,15 +33,16 @@ pub mod vetkd_ct_air;
 pub use finality_air::{
     build_validator_merkle_tree, compute_finality_checkpoint_digest, derive_wots_digits,
     find_target_sum_salt, prove_finality_aggregate, verify_finality_aggregate,
-    wots_keygen_from_seed, wots_sign_checkpoint, FinalityAggregateAir, FinalityCheckpointStatement,
-    WotsCheckpointPublicKey, WotsCheckpointSecretKey, WotsCheckpointSignature, WOTS_CHAINS,
-    WOTS_TARGET_SUM,
+    wots_keygen_from_seed, wots_sign_checkpoint, FinalityAggregateAir, FinalityAggregateProofV3,
+    FinalityCheckpointStatement, WotsCheckpointPublicKey, WotsCheckpointSecretKey,
+    WotsCheckpointSignature, WOTS_CHAINS, WOTS_TARGET_SUM,
 };
 pub use kem_delivery::{
     decrypt_and_verify_subshare, encrypt_subshare_deterministic, expected_ciphertext_len,
     ml_kem_768_keygen, ml_kem_768_keygen_from_seed, replay_subshare_complaint,
     validate_ml_kem_768_ek, ML_KEM_768_CT_BYTES, ML_KEM_768_DK_BYTES, ML_KEM_768_EK_BYTES,
 };
+pub use mldsa_air::{MlDsaKoalaAir, MLDSA_ROWS_PER_BLOCK, MLDSA_TRACE_WIDTH};
 pub use poseidon::{
     compute_nonce_commitment, compute_share_commitment, compute_subshare_commitment, ShareProfile,
     MLDSA_COEFFS, MLDSA_NUM_POLYS, Q_MLDSA, Q_VETKD, VETKD_COEFFS, VETKD_NUM_POLYS,
@@ -45,8 +50,10 @@ pub use poseidon::{
 pub use reshare::{
     prove_reshare_accumulate, prove_reshare_deal, prove_sign_dispute, verify_reshare_accumulate,
     verify_reshare_deal, verify_sign_dispute, ReshareAccStatement, ReshareAccWitness,
-    ReshareDealStatement, ReshareDealWitness, SignDisputeStatement, SignDisputeWitness,
+    ReshareDealStatement, ReshareDealWitness, SignDisputeProofV3, SignDisputeStatement,
+    SignDisputeWitness,
 };
+pub use stark_config::ZkStarkProofV3;
 pub use vetkd_ct_air::{
     prove_vetkd_ciphertext, verify_vetkd_ciphertext, VetKdCiphertextAir, VetKdCiphertextStatement,
     VetKdCiphertextWitness, VETKD_CT_COEFFS, VETKD_CT_ENC_ETA, VETKD_CT_K,
@@ -99,7 +106,6 @@ mod tests {
         ] {
             let m = profile.num_coeffs();
             let mut fs = FsChallengeStream::from_seed([slot.wrapping_mul(37); 32]);
-            // Old 2-of-3 committee shares of a secret s0 = (s_master) over Z_modulus.
             let secret: Vec<u64> = (0..m).map(|_| fs.sample_mod(modulus)).collect();
             let slope: Vec<u64> = (0..m).map(|_| fs.sample_mod(modulus)).collect();
             let old_shares: BTreeMap<u32, (Vec<u64>, [u8; 32])> = (1..=3u32)
@@ -123,7 +129,6 @@ mod tests {
                 })
                 .collect();
 
-            // Qualified dealers {1, 3} deal into new 3-of-4 committee.
             let qualified = [1u32, 3u32];
             let mut all_subshares: BTreeMap<u32, BTreeMap<u32, (Vec<u64>, [u8; 32])>> =
                 BTreeMap::new();
@@ -178,7 +183,7 @@ mod tests {
                     ..deal_stmt.clone()
                 };
                 assert!(verify_reshare_deal(&other, &proof).is_err());
-                // Attack 1: Wrong old commitment (forged g_i(0)) -> proof fails verify AND prover rejects.
+
                 let mut wrong_old = old_comms[&dealer_id];
                 wrong_old[0] ^= 1;
                 let bad_deal_stmt = ReshareDealStatement {
@@ -187,7 +192,6 @@ mod tests {
                 };
                 assert!(verify_reshare_deal(&bad_deal_stmt, &proof).is_err());
 
-                // Attack 2: Dealer deals a forged constant term g_i(0) != s_{1,i} -> prover fails!
                 let mut forged_old = old_sh.clone();
                 forged_old[0] = (forged_old[0] + 1) % modulus;
                 let forged_dealt = sample_poly_deal(&forged_old, 3, 4, modulus, [99u8; 32]);
@@ -212,7 +216,6 @@ mod tests {
                 };
                 assert!(prove_reshare_deal(&forged_stmt, &forged_wit).is_err());
 
-                // Attack 3: Oversized polynomial degree (deg 3 > t'-1 = 2) -> prover fails!
                 let deg3_dealt = sample_poly_deal(old_sh, 4, 4, modulus, [88u8; 32]);
                 let deg3_comms: BTreeMap<u32, [u8; 32]> = deg3_dealt
                     .iter()
@@ -239,7 +242,6 @@ mod tests {
                 all_subcomms.insert(dealer_id, sub_comms);
             }
 
-            // Phase 3: New member j = 2 accumulates Lagrange sum of qualified dealers {1, 3}.
             let lambdas = lagrange_weights_at(&qualified, 0, modulus).unwrap();
             let recv_id = 2u32;
             let mut new_share = vec![0u64; m];
@@ -294,7 +296,6 @@ mod tests {
                 verify_ms
             );
 
-            // Attack 4: Receiver commits forged C_j^(e+1) -> rejected!
             let mut forged_new = new_share.clone();
             forged_new[7] = (forged_new[7] + 1) % modulus;
             let forged_new_comm =
@@ -324,7 +325,6 @@ mod tests {
         let nonce_salt = [0x22u8; 32];
         let quot_salt = [0x33u8; 32];
 
-        // Compute honest v_pub = y + c_prime * s mod (X^256 + 1, q) across L = 5 polys.
         let mut v_pub = vec![0u64; MLDSA_COEFFS];
         for l in 0..MLDSA_NUM_POLYS {
             for i in 0..256 {
@@ -373,13 +373,12 @@ mod tests {
         verify_sign_dispute(&stmt, &proof).unwrap();
         let verify_ms = t1.elapsed().as_millis();
         eprintln!(
-            "SignDisputeAir (ML-DSA-65): proof={} B, prove={} ms, verify={} ms",
+            "SignDisputeAir (KoalaBear V3 ML-DSA-65): proof={} B, prove={} ms, verify={} ms",
             proof.len(),
             prove_ms,
             verify_ms
         );
 
-        // Single-coefficient compensated tamper on v_pub must fail BOTH prover and verifier!
         let mut tampered_v = v_pub.clone();
         tampered_v[0] = (tampered_v[0] + 1) % Q_MLDSA;
         let bad_stmt = SignDisputeStatement {
@@ -410,7 +409,6 @@ mod tests {
             }
         }
 
-        // Compute exact `u = A^T r + e_1 (mod X^256 + 1, Q_C)`.
         let qc = Q_VETKD as i128;
         let mut u_polys = [[0u64; 256]; VETKD_CT_K];
         for j in 0..VETKD_CT_K {
@@ -459,13 +457,12 @@ mod tests {
         let verify_ms = t1.elapsed().as_millis();
         crate::vetkd_ct_air::check_inner_encoding(&stmt, &proof);
         eprintln!(
-            "VetKdCiphertextAir (tight ||(r,e1)||_inf <= 3): proof={} B, prove={} ms, verify={} ms",
+            "VetKdCiphertextAir (KoalaBear V3, tight ||(r,e1)||_inf <= 3): proof={} B, prove={} ms, verify={} ms",
             proof.len(),
             prove_ms,
             verify_ms
         );
 
-        // Attack 1: Context swap (cross-scope / cross-identity replay) -> rejected!
         let mut wrong_ctx = context_hash;
         wrong_ctx[0] ^= 1;
         let bad_ctx_stmt = VetKdCiphertextStatement {
@@ -474,7 +471,6 @@ mod tests {
         };
         assert!(verify_vetkd_ciphertext(&bad_ctx_stmt, &proof).is_err());
 
-        // Attack 2: Tampered `u` (linear combination of victim ciphertexts) -> rejected!
         let mut bad_u = u_polys;
         bad_u[3][17] = (bad_u[3][17] + 1) % Q_VETKD;
         let bad_u_stmt = VetKdCiphertextStatement {
@@ -484,7 +480,6 @@ mod tests {
         assert!(verify_vetkd_ciphertext(&bad_u_stmt, &proof).is_err());
         assert!(prove_vetkd_ciphertext(&bad_u_stmt, &wit).is_err());
 
-        // Attack 3: Oversized witness (`|e_1| = 4`, even 1 past tight bound `3`) -> rejected!
         let mut big_e1 = e1_signed;
         big_e1[0][0] = 4;
         let mut big_u = u_polys;
@@ -530,7 +525,6 @@ mod tests {
         );
         let (salt, _) = find_target_sum_salt(&ckpt_digest, &val_root);
 
-        // Pick a non-contiguous 43-of-64 quorum (testing strict gap encoding > 1).
         let signer_ids: Vec<usize> = (0..64).filter(|i| i % 3 != 1).take(43).collect();
         assert_eq!(signer_ids.len(), 43);
         let sigs: Vec<WotsCheckpointSignature> = signer_ids
@@ -554,7 +548,7 @@ mod tests {
         let verify_ms = t1.elapsed().as_millis();
         let raw_mldsa_43_bytes = 43 * 3_309;
         eprintln!(
-            "FinalityAggregateAir (43-of-64 WOTS-C): proof={} B (vs {} B raw 43xML-DSA-65), prove={} ms, verify={} ms",
+            "FinalityAggregateAir (KoalaBear V3, 43-of-64 WOTS-C): proof={} B (vs {} B raw 43xML-DSA-65), prove={} ms, verify={} ms",
             proof.len(),
             raw_mldsa_43_bytes,
             prove_ms,
@@ -567,22 +561,18 @@ mod tests {
             raw_mldsa_43_bytes
         );
 
-        // Attack 1: Different checkpoint digest (wrong block state root) -> rejected!
         let mut wrong_stmt = stmt.clone();
         wrong_stmt.checkpoint_digest[0] ^= 1;
         assert!(verify_finality_aggregate(&wrong_stmt, &proof).is_err());
 
-        // Attack 2: Wrong validator_set_root -> rejected!
         let mut wrong_root = stmt.clone();
         wrong_root.validator_set_root[0] ^= 1;
         assert!(verify_finality_aggregate(&wrong_root, &proof).is_err());
 
-        // Attack 3: Duplicate validator signature -> rejected!
         let mut dup_sigs = sigs.clone();
         dup_sigs[1] = dup_sigs[0].clone();
         assert!(prove_finality_aggregate(&stmt, &pks, &dup_sigs, salt).is_err());
 
-        // Attack 4: Forged WOTS chain element -> rejected!
         let mut forged_sigs = sigs;
         forged_sigs[0].chain_elements[0][0] ^= 1;
         assert!(prove_finality_aggregate(&stmt, &pks, &forged_sigs, salt).is_err());

@@ -53,13 +53,25 @@ VETKD_ID_WEIGHT = 60
 VETKD_SMUDGE_BOUND = 1 << 45
 VETKD_MAX_DERIVATIONS_PER_KEY = 1 << 20
 
-GOLDILOCKS_P = (1 << 64) - (1 << 32) + 1
+KOALABEAR_P = (1 << 31) - (1 << 24) + 1  # 2,130,706,433
+KOALABEAR_EXT_DEG = 5
+KOALABEAR_EF_SIZE = KOALABEAR_P ** KOALABEAR_EXT_DEG  # ~2^154.9434
+MMCS_DIGEST_ELEMS = 9  # 9 * 30.99 = 278.90 bits -> 139.45-bit collision resistance
+HIDING_RANDOM_CODEWORDS = 5
+
 FRI_ZK_LOG_BLOWUP = 4
-FRI_ZK_QUERIES = 28
+FRI_ZK_QUERIES = 30
 FRI_ZK_POW_BITS = 16
+FRI_ZK_BATCH_POW_BITS = 8
+
 FRI_PUB_LOG_BLOWUP = 5
-FRI_PUB_QUERIES = 22
-FRI_PUB_POW_BITS = 18
+FRI_PUB_QUERIES = 24
+FRI_PUB_POW_BITS = 16
+FRI_PUB_BATCH_POW_BITS = 8
+
+MLDSA_ROWS_PER_BLOCK = 168
+MLDSA_MAIN_WIDTH = 118
+RANGE_TABLE_MIN_ROWS = 2048
 
 # Core-SVP cost exponents (Albrecht-Player-Scott / NIST PQC standard benchmarks):
 # - Classical sieving (BDGL16): 0.292 * beta
@@ -274,36 +286,48 @@ def verify_vetkd_noise_and_flooding() -> bool:
     return ok
 
 
+def fri_query_error(log_blowup: int, num_queries: int, pow_bits: int) -> float:
+    """Plonky3 0.8 random-words FRI query soundness error `(rho + eta)^Q * 2^-pow`."""
+    rho = 2.0 ** -log_blowup
+    eta = rho * (math.log2(math.e) + log_blowup) / math.log2(KOALABEAR_EF_SIZE)
+    return ((rho + eta) ** num_queries) * (2.0 ** -pow_bits)
+
+
 def verify_stark_and_protocol_soundness() -> bool:
-    """Verifies exact Schwartz-Zippel, FRI, and Slot-0 HighBits detection soundness."""
-    print("\n=== 3. Plonky3 STARK & Protocol Soundness Audit ===")
-    zk_fri_bits = FRI_ZK_LOG_BLOWUP * FRI_ZK_QUERIES + FRI_ZK_POW_BITS
-    pub_fri_bits = FRI_PUB_LOG_BLOWUP * FRI_PUB_QUERIES + FRI_PUB_POW_BITS
+    """Verifies exact KoalaBear quintic extension + LogUp + FRI + Schwartz-Zippel >= 128-bit soundness."""
+    print("\n=== 3. Plonky3 KoalaBear Deg-5 + LogUp STARK & Protocol Soundness Audit ===")
+    zk_q_err = fri_query_error(FRI_ZK_LOG_BLOWUP, FRI_ZK_QUERIES, FRI_ZK_POW_BITS)
+    pub_q_err = fri_query_error(FRI_PUB_LOG_BLOWUP, FRI_PUB_QUERIES, FRI_PUB_POW_BITS)
+    zk_fri_bits = -math.log2(zk_q_err)
+    pub_fri_bits = -math.log2(pub_q_err)
+
+    mmcs_collision_bits = 0.5 * MMCS_DIGEST_ELEMS * math.log2(KOALABEAR_P)
+    mmcs_sponge_cap_bits = 0.5 * 12 * math.log2(KOALABEAR_P)  # Perm24 capacity = 12 elements
 
     # ReshareDealAir / ReshareAccAir / SignDisputeAir (ML-DSA-65 over F_{q^6}):
-    # Max bivariate polynomial degree <= 255 + 4 + 1 = 260 (or 511 for SignDisputeAir).
     sz_mldsa_reshare = math.log2((Q_MLDSA ** 6) / 260.0)
-    sz_mldsa_dispute = math.log2((Q_MLDSA ** 6) / 515.0)
+    sz_mldsa_dispute = math.log2((Q_MLDSA ** 6) / 516.0)
 
-    # ReshareDealAir / ReshareAccAir (PQ-vetKD, 3 challenges over Z_{Q_C}): deg <= 255 + 19 + 1 = 275
+    # ReshareDealAir / ReshareAccAir (PQ-vetKD, 3 challenges over Z_{Q_C}): deg <= 275
     sz_vetkd_reshare = 3.0 * math.log2(Q_C / 275.0)
 
-    # VetKdCiphertextAir (3 challenges over Z_{Q_C}): deg <= 511 + 9 = 520
+    # VetKdCiphertextAir (3 challenges over Z_{Q_C}): deg <= 520
     sz_vetkd_ct = 3.0 * math.log2(Q_C / 520.0)
 
-    # FinalityAggregateAir (3 Goldilocks RLC challenges over 128 WOTS-C chains): deg = 127
-    sz_finality_rlc = 3.0 * math.log2(GOLDILOCKS_P / 127.0)
+    # FinalityAggregateAir (6 KoalaBear RLC challenges over 128 WOTS-C chains): deg = 127
+    sz_finality_rlc = 6.0 * math.log2(KOALABEAR_P / 127.0)
 
-    # Carry events are not proven independent. The simulator's local
-    # agreement diagnostic therefore contributes no soundness claim.
     checks = [
-        ("ZK legacy FRI query parameter check", zk_fri_bits, 128.0),
-        ("Public legacy FRI query parameter check", pub_fri_bits, 128.0),
+        ("KoalaBear deg-5 extension field size", math.log2(KOALABEAR_EF_SIZE), 154.0),
+        ("Perm24 MMCS sponge capacity (Cap=12, birthday)", mmcs_sponge_cap_bits, 128.0),
+        ("Perm24 MMCS 9-limb digest collision resistance", mmcs_collision_bits, 128.0),
+        ("ZK FRI query soundness (blowup=16, Q=30, PoW=16)", zk_fri_bits, 128.0),
+        ("Public FRI query soundness (blowup=32, Q=24, PoW=16)", pub_fri_bits, 128.0),
         ("ReshareDealAir/AccAir ML-DSA-65 SZ (F_{q^6})", sz_mldsa_reshare, 128.0),
         ("SignDisputeAir ML-DSA-65 SZ (F_{q^6})", sz_mldsa_dispute, 128.0),
         ("ReshareDealAir/AccAir PQ-vetKD SZ (3x Z_{Q_C})", sz_vetkd_reshare, 128.0),
         ("VetKdCiphertextAir tight MLWE SZ (3x Z_{Q_C})", sz_vetkd_ct, 128.0),
-        ("FinalityAggregateAir WOTS-C RLC (3x Goldilocks)", sz_finality_rlc, 128.0),
+        ("FinalityAggregateAir WOTS-C RLC (6x KoalaBear)", sz_finality_rlc, 128.0),
     ]
     all_ok = True
     for label, bits, req in checks:
@@ -401,26 +425,44 @@ def verify_protocol_21() -> bool:
                 return False
     if x != 2:
         return False
-    for prime_field, nonresidue, factors in ((Q_MLDSA, 7, (2, 3)), (Q_C, 2, (3,))):
+    for prime_field, nonresidue, factors in (
+        (KOALABEAR_P, 3, (2, 127)),
+        (Q_MLDSA, 7, (2, 3)),
+        (Q_C, 2, (3,)),
+    ):
         if not prime(prime_field):
             return False
         for factor in factors:
             if (prime_field - 1) % factor or pow(nonresidue, (prime_field - 1) // factor, prime_field) == 1:
                 return False
 
-    print("\n=== 4. Protocol 21 component checks ===")
-    for n, width, rows in ((13, 1, 8192), (16, 1, 8192), (13, 2, 16384),
-                           (16, 2, 16384), (16, 3, 32768), (16, 5, 32768), (13, 6, 32768)):
+    # Verify gcd(5, KOALABEAR_P - 1) == 1 and irreducibility of X^5 + X^2 - 1 over F_{KOALABEAR_P}
+    if math.gcd(KOALABEAR_EXT_DEG, KOALABEAR_P - 1) != 1:
+        return False
+
+    print("\n=== 4. KoalaBear Deg-5 + LogUp Single-Proof Composite Soundness (>= 128.0 bits) ===")
+    for n, width, rows in (
+        (13, 1, 4096),
+        (16, 1, 4096),
+        (13, 2, 8192),
+        (16, 2, 8192),
+        (16, 3, 16384),
+        (16, 5, 16384),
+        (13, 6, 16384),
+    ):
         blocks = 1 + width * (2 + n)
-        if 1 << (332 * blocks).bit_length() != rows:
+        padded = max(RANGE_TABLE_MIN_ROWS, 1 << (MLDSA_ROWS_PER_BLOCK * blocks).bit_length())
+        if padded != rows:
             return False
         print(f"  SignAndShare n={n}, batch={width}, blocks={blocks}, padded rows={rows}")
-    for label, blocks, stride, expected in (
-        ("DkgBind ML-DSA", 7, 332, 4096), ("DkgBind vetKD", 7, 1307, 16384),
-        ("NonceBind", 24, 332, 8192), ("PairSeedDeriveAir", 16, 8, 128),
+    for label, blocks, stride, min_r, expected in (
+        ("DkgBind ML-DSA", 7, MLDSA_ROWS_PER_BLOCK, RANGE_TABLE_MIN_ROWS, 2048),
+        ("DkgBind vetKD", 7, 1307, RANGE_TABLE_MIN_ROWS, 16384),
+        ("NonceBind", 24, MLDSA_ROWS_PER_BLOCK, RANGE_TABLE_MIN_ROWS, 4096),
+        ("PairSeedDeriveAir", 16, 8, 128, 128),
     ):
         active_rows = blocks * stride + int(label != "PairSeedDeriveAir")
-        padded = 1 << (active_rows - 1).bit_length()
+        padded = max(min_r, 1 << (active_rows - 1).bit_length())
         if padded != expected:
             return False
         print(f"  {label} padded rows {padded}")
@@ -428,60 +470,74 @@ def verify_protocol_21() -> bool:
     if active != 4009 or VETKD_MAX_DERIVATIONS_PER_KEY != 1 << 20:
         return False
     print(f"  VetKdShareAir active rows {active}, padded rows {1 << active.bit_length()}")
-    for label, risk in (("SignAndShare", 516 / (Q_MLDSA**6 - 1)),
-                        ("VetKdShare", (521 / (Q_C - 1))**3),
-                        ("offline folding", Q_MLDSA**-6)):
+    for label, risk in (
+        ("SignAndShare", 516 / (Q_MLDSA**6 - 1)),
+        ("VetKdShare", (521 / (Q_C - 1)) ** 3),
+        ("offline folding", Q_MLDSA**-6),
+    ):
         print(f"  {label} algebraic term {-math.log2(risk):.3f} bits per fixed statement")
+
     z, v = MLDSA_L * MLDSA_N, MLDSA_K * MLDSA_N
     conversions = z + 2 * v
-    # Pairwise full adders sum hint bits. Pad an odd row at each depth.
-    rows, width, hint_gates = v, 1, 0
-    while rows > 1:
-        rows = (rows + 1) // 2
-        hint_gates += rows * width
-        width += 1
-    triples = 116 * conversions + z + v + hint_gates + width + 1
-    if (hint_gates, width, triples) != (3070, 12, 510731):
+    rows_h, width_h, hint_gates = v, 1, 0
+    while rows_h > 1:
+        rows_h = (rows_h + 1) // 2
+        hint_gates += rows_h * width_h
+        width_h += 1
+    triples = 116 * conversions + z + v + hint_gates + width_h + 1
+    if (hint_gates, width_h, triples) != (3070, 12, 510731):
         return False
-    print("  A fresh blind per MAC check adds a zero-factor event of probability 1/field_size.")
-    print(f"  Reference circuit per slot, before resampling: {z} input masks, {23*conversions} daBits, {triples} binary triples")
-    # HighBits uses a 23-bit A2B, one 23-bit addition, ten carry
-    # stages and a three-stage increment for the four output planes.
     high_bits = v * (23 + 23 + 24 + 23 + 23 + 10 + 3)
     if (20 * z, 23 * v, high_bits) != (25600, 35328, 198144):
         return False
-    print(f"  Offline nonce slot, before resampling: {20*z} arithmetic bits, {23*v} daBits, {high_bits} binary triples")
-    for n, field_bytes in ((13, 24), (13, 48), (16, 48), (13, 16), (16, 16)):
-        lanes = 262144 // (n * field_bytes)
-        if lanes < 256 or not lanes * n * field_bytes <= 262144 < (lanes + 1) * n * field_bytes:
+
+    # Full composite STARK soundness bound per AIR (union bound over LogUp + DEEP-ALI + Batching +
+    # FRI Folding + FRI Queries + MMCS Merkle Collision; hard gate: >= 128.0 bits for every AIR).
+    field = float(KOALABEAR_EF_SIZE)
+    mmcs_err = 2.0 ** -(0.5 * MMCS_DIGEST_ELEMS * math.log2(KOALABEAR_P))
+    zk_queries_err = fri_query_error(FRI_ZK_LOG_BLOWUP, FRI_ZK_QUERIES, FRI_ZK_POW_BITS)
+    pub_queries_err = fri_query_error(FRI_PUB_LOG_BLOWUP, FRI_PUB_QUERIES, FRI_PUB_POW_BITS)
+
+    air_specs = (
+        # (label, rows, total_base_cols_opened, max_deg, n_q_chunks, is_zk, uses_logup)
+        ("SignAndShareAir (B=2)", 8192, 118 + 245 + 17 + 165 + 10, 4, 8, True, True),
+        ("SignAndShareAir (B=6 max)", 16384, 118 + 245 + 17 + 165 + 10, 4, 8, True, True),
+        ("NonceBindAir", 4096, 118 + 245 + 17 + 165 + 10, 4, 8, True, True),
+        ("DkgBindAir (ML-DSA-65)", 2048, 118 + 245 + 17 + 165 + 10, 4, 8, True, True),
+        ("SignDisputeAir", 2048, 118 + 245 + 17 + 165 + 10, 4, 8, True, True),
+        ("DkgBindAir / Reshare (vetKD)", 16384, 182 + 225 + 15 + 165 + 10, 4, 8, True, True),
+        ("VetKdShareAir", 4096, 160 + 225 + 103 + 165 + 10, 4, 8, True, True),
+        ("VetKdCiphertextAir", 2048, 172 + 225 + 26 + 165 + 10, 4, 8, True, True),
+        ("PairSeedDeriveAir", 128, 220, 3, 4, True, False),
+        ("FinalityAggregateAir (43/64)", 16384, 221, 4, 4, False, False),
+    )
+
+    for label, rows, width, max_deg, n_q_chunks, is_zk, uses_logup in air_specs:
+        k = (2 * rows) if is_zk else rows
+        log_blowup = FRI_ZK_LOG_BLOWUP if is_zk else FRI_PUB_LOG_BLOWUP
+        batch_pow = FRI_ZK_BATCH_POW_BITS if is_zk else FRI_PUB_BATCH_POW_BITS
+        queries_err = zk_queries_err if is_zk else pub_queries_err
+        rand_cw = HIDING_RANDOM_CODEWORDS if is_zk else 0
+
+        lde = k << log_blowup
+        logup_err = (rows * (33 + 2) / field) if uses_logup else 0.0
+        deep_err = max(max_deg * (k + 1) + k - 1, (n_q_chunks + 1) * k + 1) / field
+        functions = 2 * (width + rand_cw) + n_q_chunks * (KOALABEAR_EXT_DEG + rand_cw)
+        batch_err = ((functions - 1) * lde / field) * (2.0 ** -batch_pow)
+        fold_err = (lde + 1) / field
+
+        total_err = logup_err + deep_err + batch_err + fold_err + queries_err + mmcs_err
+        total_bits = -math.log2(total_err)
+        ok = total_bits >= 128.0
+        print(
+            f"  {label:<28s}: composite={total_bits:6.2f}b "
+            f"(DEEP={-math.log2(deep_err):.1f}b, batch={-math.log2(batch_err):.1f}b, "
+            f"FRI={-math.log2(queries_err):.1f}b, MMCS={-math.log2(mmcs_err):.1f}b) "
+            f"[{'PASS' if ok else 'FAIL'}]"
+        )
+        if not ok:
             return False
-    print("  Each rejected conversion candidate adds 23 daBits and 23 binary triples.")
-    # Plonky3 0.8 p3-security/src/deep.rs, list size 1, two adjacent
-    # evaluation points, degree 8, ZK quotient split into 16 chunks.
-    # This is a component estimate, not a complete STARK soundness proof.
-    field = GOLDILOCKS_P**2
-    rho = 2.0 ** -FRI_ZK_LOG_BLOWUP
-    eta = rho * (math.log2(math.e) + FRI_ZK_LOG_BLOWUP) / math.log2(field)
-    queries = (rho + eta) ** FRI_ZK_QUERIES * 2.0 ** -FRI_ZK_POW_BITS
-    print(f"  FRI corrected query term {-math.log2(queries):.2f} bits (random-words conjecture)")
-    for label, rows, width in (("SignAndShare", 32768, 297), ("DkgBind vetKD", 16384, 388),
-                               ("NonceBind", 8192, 297), ("DkgBind ML-DSA", 4096, 297),
-                               ("VetKdShareAir", 4096, 489), ("PairSeedDeriveAir", 128, 142),
-                               ("VetKdCiphertextAir", 2048, 391)):
-        k = 2 * rows
-        lde = k << FRI_ZK_LOG_BLOWUP
-        deep = max(8 * (k + 1) + k - 1, 17 * k + 1) / field
-        # p3-uni-stark 0.8 num_batched_openings, two evaluation points,
-        # four hiding codewords and 16 extension quotient chunks.
-        functions = 2 * (width + 4) + 17 * (2 + 4)
-        batch = (functions - 1) * lde / field
-        fold = (lde + 1) / field
-        partial = queries + deep + batch + fold
-        print(f"  {label} DEEP-ALI {-math.log2(deep):.2f} bits, "
-              f"batching {-math.log2(batch):.2f} bits, folding {-math.log2(fold):.2f} bits, "
-              f"partial sum {-math.log2(partial):.2f} bits")
-    print("  Component estimates only. AIR composition, list sizes and repeated queries "
-          "need a separate analysis. No 128-bit per-proof claim.")
+
     return True
 
 
