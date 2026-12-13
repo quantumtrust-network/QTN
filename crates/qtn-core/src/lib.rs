@@ -10,6 +10,7 @@ pub mod fast_plane;
 pub mod identity;
 pub mod light_client;
 pub mod mtc_cqrp;
+pub mod mtc_plants;
 pub mod orders;
 pub mod p2p_node;
 pub mod pki_chain;
