@@ -29,9 +29,15 @@ pub mod gf2_128_hw;
 pub mod offline;
 pub mod online;
 pub mod shamir_mpc;
+pub mod vetkd_trapdoor_dkg;
 pub mod wire;
 
 pub use dkg::{run_profile_p2_dkg, run_profile_p2_dkg_for_ids, ProfileP2DkgOutput};
+pub use vetkd_trapdoor_dkg::{
+    run_distributed_mp12_trapdoor_dkg_aead, run_distributed_mp12_trapdoor_reshare_aead,
+    run_participant_mp12_trapdoor_dkg, DistributedMp12EpochMemberOut,
+    EncryptedTrapdoorReshareEnvelope, ScopedAeadChannelEndpoint, TrapdoorMpcChannel,
+};
 pub use offline::{
     compute_node_bundle_commit_root, presig_manifest_v3_signing_digest,
     run_aead_presig_bundle_ceremony, AeadParticipantBundleOut, ProfileP2BundleOutput,

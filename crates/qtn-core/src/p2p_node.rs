@@ -2507,7 +2507,7 @@ pub fn spawn_replica_tcp_daemon_on(
                                     let sig = sk
                                         .try_sign(&s_bytes, VETKD_SHARE_SIG_CTX)
                                         .expect("sign vetKD share");
-                                    enc_sh.replica_sig_hex = hex::encode(sig);
+                                    enc_sh.replica_sig = ByteBuf::from(sig.to_vec());
                                     P2pRpcResponse::VetKdEncryptedShare(enc_sh)
                                 }
                                 Err(e) => P2pRpcResponse::Error(e),
@@ -3281,9 +3281,8 @@ impl NetworkedP2pCluster {
             .ok_or_else(|| format!("no auth PK for replica #{}", expected_id))?;
         let pk = ml_dsa_65::PublicKey::try_from_bytes(*pk_bytes)
             .map_err(|_| "invalid replica auth PK".to_string())?;
-        let sig_vec = hex::decode(&s.replica_sig_hex)
-            .map_err(|_| "invalid vetKD share signature hex".to_string())?;
-        let sig_arr: [u8; SIG_BYTES] = sig_vec
+        let sig_arr: [u8; SIG_BYTES] = s
+            .replica_sig
             .as_slice()
             .try_into()
             .map_err(|_| "invalid vetKD share ML-DSA-65 sig length".to_string())?;

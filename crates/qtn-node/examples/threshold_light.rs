@@ -174,8 +174,8 @@ fn derive_key() -> Check {
     let identity = &format!("{}:light", ledger::account(&wallet));
     let message = b"qtn-light-21";
     let ct = pq_vetkd_encrypt(&old, scope, identity, message, &mut rng);
-    verify_ciphertext_zk_proof(&old, scope, identity, &ct)?;
-    assert!(verify_ciphertext_zk_proof(&old, scope, "unrelated", &ct).is_err());
+    ct.validate_structure(scope, identity)?;
+    assert!(ct.validate_structure(scope, "unrelated").is_err());
     assert!(reshare_pq_vetkd_committee(&old, &holders, &[1], 3, 4, &mut rng).is_err());
     let (new, rotated) = reshare_pq_vetkd_committee(&old, &holders, &[1, 3], 3, 4, &mut rng)?;
     assert_eq!(old.master_key_id()?, new.master_key_id()?);

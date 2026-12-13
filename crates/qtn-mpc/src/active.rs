@@ -290,6 +290,32 @@ pub trait MpcTransport {
     fn exchange(&mut self, out: Vec<Packet>) -> Result<Vec<Packet>, String>;
 }
 
+impl<T: MpcTransport> crate::vetkd_trapdoor_dkg::TrapdoorMpcChannel for LocalMpcParticipant<T> {
+    fn local_id(&self) -> u32 {
+        self.id
+    }
+
+    fn member_ids(&self) -> &[u32] {
+        &self.ids
+    }
+
+    fn rng_mut(&mut self) -> &mut ChaCha20Rng {
+        &mut self.rng
+    }
+
+    fn exchange_private(
+        &mut self,
+        phase: u8,
+        out: Vec<Zeroizing<Vec<u8>>>,
+    ) -> Result<Vec<Zeroizing<Vec<u8>>>, String> {
+        self.exchange(23, phase, out)
+    }
+
+    fn broadcast_public(&mut self, phase: u8, payload: &[u8]) -> Result<Vec<Vec<u8>>, String> {
+        self.broadcast_phased(23, phase, payload)
+    }
+}
+
 pub struct LocalMpcParticipant<T> {
     id: u32,
     ids: Vec<u32>,
@@ -421,6 +447,35 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
             Ok(next_root) => {
                 self.root = next_root;
                 Ok(values)
+            }
+            Err(e) => {
+                self.failed = true;
+                Err(e)
+            }
+        }
+    }
+
+    pub(crate) fn broadcast_phased(
+        &mut self,
+        domain: u8,
+        phase: u8,
+        payload: &[u8],
+    ) -> Result<Vec<Vec<u8>>, String> {
+        let values = match self.all(domain, phase, payload) {
+            Ok(v) => v,
+            Err(e) => {
+                self.failed = true;
+                return Err(e);
+            }
+        };
+        let refs: Vec<_> = values.iter().map(|v| Bytes::new(v)).collect();
+        match hash(
+            "MpcEcho",
+            &(Bytes::new(&self.root), self.round, domain, phase, refs),
+        ) {
+            Ok(next_root) => {
+                self.root = next_root;
+                Ok(values.into_iter().map(|z| z.to_vec()).collect())
             }
             Err(e) => {
                 self.failed = true;

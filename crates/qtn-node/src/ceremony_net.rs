@@ -769,7 +769,7 @@ impl Network {
                 KeyOutput::VetKd(m) => (
                     ByteBuf::from(cbor2::to_canonical_vec(&m).map_err(|e| e.to_string())?),
                     Id::new(m.master_key_id()?),
-                    m.rho_ibe,
+                    m.rho_a,
                     Vec::new(),
                 ),
             };

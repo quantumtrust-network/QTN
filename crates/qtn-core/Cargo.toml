@@ -9,6 +9,7 @@ description = "QuantumTrust Network (qtn-core) Devnet Prototype: Self-Sustaining
 
 [dependencies]
 qtn-zk.workspace = true
+chacha20poly1305.workspace = true
 fips204.workspace = true
 p256.workspace = true
 cbor2.workspace = true

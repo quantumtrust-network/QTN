@@ -7,8 +7,8 @@
 //! zero wraparound) with `3` independent bivariate `(alpha, gamma)` challenges (`> 131.6`-bit
 //! Schwartz-Zippel soundness).
 //!
-//! Also exposes shared radix-`8192` `Z_{Q_C}` witness/constraint building blocks for [`share`] and
-//! [`crate::vetkd_ct_air`] until Wave 3A upgrades `PQ-vetKD` to Module-MP12.
+//! Also exposes shared radix-`8192` `Z_{Q_C}` witness/constraint building blocks for [`pair`], while
+//! [`share`] implements the Wave 3A Module-MP12 `VetKdExtractShareAir` (`112 x 2,048` KoalaBear).
 
 use crate::field_ext::{mul_qc, split_qc_26, VETKD_MOD_OFFSET, VETKD_NUM_CHALLENGES};
 use crate::impl_logup_eval_methods;
@@ -55,10 +55,6 @@ pub(crate) const QC_TOP3_MAX_SUM: u32 = 3 * 8191;
 pub(crate) const QC_LO0_SHIFT: u32 = 4095;
 /// `8191 - 7 = 8184` (`v <= 7 <=> v + 8184 <= 8191`, used for `u16` high 3 bits & `q4`).
 pub(crate) const U3_MAX_SHIFT: u32 = 8191 - 7;
-/// `8191 - 6 = 8185` (`v <= 6 <=> v + 8185 <= 8191`, tight `[-3, 3]` shifted to `0..=6`).
-pub(crate) const ETA3_MAX_SHIFT: u32 = 8191 - 6;
-/// `8191 - 127 = 8064` (`x3 <= 127 <=> x3 + 8064 <= 8191`, exact 46-bit smudge `39 + 7 = 46`).
-pub(crate) const SMUDGE46_HI_SHIFT: u32 = 8191 - 127;
 /// `8191 - 24 = 8167` (`k_hi <= 24 <=> k_hi + 8167 <= 8191`, keeping max RHS `1.68e9 < p_KB`).
 pub(crate) const QC_K_HI_SHIFT: u32 = 8191 - 24;
 
@@ -171,53 +167,6 @@ pub(crate) fn fill_qc_lane_u16_pair(
     record_r13(hist, b1);
     record_r13(hist, a1 + U3_MAX_SHIFT);
     record_r13(hist, b1 + U3_MAX_SHIFT);
-}
-
-/// Fills a 7-column lane with a tight `0..=6` value (`[-3, 3]` shifted) and records 6 `Range13` queries.
-#[inline]
-pub(crate) fn fill_qc_lane_small7(
-    dst7: &mut [Val],
-    val: u64,
-    hist: &[AtomicU32; RANGE_TABLE_SIZE],
-) -> Result<[u32; 4], String> {
-    if val > 6 {
-        return Err(format!("SMALL7_OUT_OF_RANGE: {val} > 6"));
-    }
-    let v = val as u32;
-    dst7[0] = Val::new(v);
-    dst7[1..7].fill(Val::ZERO);
-    record_r13(hist, v);
-    record_r13(hist, 0);
-    record_r13(hist, 0);
-    record_r13(hist, 0);
-    record_r13(hist, v + ETA3_MAX_SHIFT);
-    record_r13(hist, 0);
-    Ok([v, 0, 0, 0])
-}
-
-/// Fills a 7-column lane with a 46-bit smudge value (`< 2^46`) and records 6 `Range13` queries.
-#[inline]
-pub(crate) fn fill_qc_lane_smudge46(
-    dst7: &mut [Val],
-    val: u64,
-    hist: &[AtomicU32; RANGE_TABLE_SIZE],
-) -> Result<[u32; 4], String> {
-    if val >= (1u64 << 46) {
-        return Err(format!("SMUDGE46_OUT_OF_RANGE: {val} >= 2^46"));
-    }
-    let l = split_qc_13(val);
-    dst7[0] = Val::new(l[0]);
-    dst7[1] = Val::new(l[1]);
-    dst7[2] = Val::new(l[2]);
-    dst7[3] = Val::new(l[3]);
-    dst7[4..7].fill(Val::ZERO);
-    record_r13(hist, l[0]);
-    record_r13(hist, l[1]);
-    record_r13(hist, l[2]);
-    record_r13(hist, l[3]);
-    record_r13(hist, l[3] + SMUDGE46_HI_SHIFT);
-    record_r13(hist, 0);
-    Ok(l)
 }
 
 /// Multiplies two 4-limb radix-8192 integers into `acc[0..7]`.
@@ -359,19 +308,6 @@ pub(crate) fn extract_qc_channel_queries_29<VarF: Copy + Algebra<Val>>(
 
 /// Enforces `< Q_VETKD` on `z` and the 7 radix-8192 `Z_{Q_C}` modular reduction equations on `ch_slice`,
 /// keeping numerator degree `<= 8H - 4` (`<= 4` committed factors) under `HidingFriPcs`.
-#[inline(never)]
-pub(crate) fn enforce_qc_channel_constraints<VarF, ExprEF>(
-    folder: &mut LogUpConstraintFolder<'_, VarF, ExprEF>,
-    gate: VarF,
-    ch_slice: &[VarF],
-    p: &[VarF; 7],
-) where
-    VarF: Copy + Algebra<Val>,
-    ExprEF: Copy + Algebra<VarF> + Algebra<Challenge>,
-{
-    enforce_qc_channel_constraints_split(folder, gate, VarF::ONE, gate, ch_slice, p);
-}
-
 #[inline(never)]
 pub(crate) fn enforce_qc_channel_constraints_split<VarF, ExprEF>(
     folder: &mut LogUpConstraintFolder<'_, VarF, ExprEF>,

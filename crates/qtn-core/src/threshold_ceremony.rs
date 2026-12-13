@@ -4,8 +4,8 @@ use super::*;
 use crate::{
     committee::CommitteeEpochPhase,
     pq_vetkd::{
-        client_decrypt_with_vetkd_share, generate_transport_keypair, verify_ciphertext_zk_proof,
-        PqTransportPublicKey, PqTransportSecretKey, PqVetKdCiphertext, PqVetKdMasterPublicKey,
+        client_decrypt_with_vetkd_share, generate_transport_keypair, PqTransportPublicKey,
+        PqTransportSecretKey, PqVetKdCiphertext, PqVetKdMasterPublicKey,
     },
 };
 use rand::SeedableRng;
@@ -272,7 +272,7 @@ impl TestGrant {
                     && ct.encrypted_payload.len() == 32
                     && master.master_key_id()? == *t.key_id =>
             {
-                verify_ciphertext_zk_proof(master, SELF_TEST_SCOPE, &t.identity(), ct)?;
+                ct.validate_structure(SELF_TEST_SCOPE, &t.identity())?;
                 Ok(())
             }
             (None, Slot::Root | Slot::Ica) => Ok(()),

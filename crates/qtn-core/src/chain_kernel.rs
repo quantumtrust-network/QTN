@@ -98,7 +98,7 @@ use crate::pki_chain::{
     DAcmeReplicaAttestation, RootTrack, DEFAULT_PUBLIC_CRL_URL, DEFAULT_PUBLIC_ICA_URL,
 };
 use crate::pq_vetkd::{
-    verify_ciphertext_zk_proof, AggregatedEncryptedVetKdShare, PqTransportPublicKey,
+    AggregatedEncryptedVetKdShare, PqTransportPublicKey,
     PqVetKdCiphertext, PqVetKdMasterPublicKey,
 };
 use crate::ring::{
@@ -1228,29 +1228,14 @@ fn hash_bytes(h: &mut Sha3_256, b: &[u8]) {
 }
 
 fn hash_vetkd_ct_and_tpk(h: &mut Sha3_256, ct: &PqVetKdCiphertext, tpk: &PqTransportPublicKey) {
+    sha3::Digest::update(h, [ct.version]);
     hash_str(h, &ct.canister_scope);
     hash_str(h, &ct.identity);
-    sha3::Digest::update(h, (ct.u_vec.len() as u32).to_be_bytes());
-    for p in &ct.u_vec {
-        sha3::Digest::update(h, (p.0.len() as u32).to_be_bytes());
-        for &c in &p.0 {
-            sha3::Digest::update(h, c.to_le_bytes());
-        }
-    }
-    for &c in &ct.v_poly.0 {
-        sha3::Digest::update(h, c.to_le_bytes());
-    }
+    hash_bytes(h, &ct.kem_packed);
     hash_bytes(h, &ct.encrypted_payload);
-    sha3::Digest::update(h, *ct.bchk_cca_tag);
-    sha3::Digest::update(h, *ct.zk_proof.context_hash);
-    hash_bytes(h, &ct.zk_proof.stark_proof);
+    sha3::Digest::update(h, *ct.aead_tag);
     sha3::Digest::update(h, *tpk.rho_tpk);
-    sha3::Digest::update(h, (tpk.b_tpk.len() as u32).to_be_bytes());
-    for p in &tpk.b_tpk {
-        for &c in &p.0 {
-            sha3::Digest::update(h, c.to_le_bytes());
-        }
-    }
+    hash_bytes(h, &tpk.b_tpk_packed);
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
@@ -2283,17 +2268,9 @@ impl ThresholdSyscallReceipt {
                 sha3::Digest::update(&mut h, completed_height.to_be_bytes());
                 hash_str(&mut h, enforced_scope);
                 hash_str(&mut h, identity);
-                sha3::Digest::update(&mut h, (aggregated_share.c1_sum.len() as u64).to_be_bytes());
-                for p in &aggregated_share.c1_sum {
-                    sha3::Digest::update(&mut h, (p.0.len() as u64).to_be_bytes());
-                    for &c in &p.0 {
-                        sha3::Digest::update(&mut h, c.to_le_bytes());
-                    }
-                }
-                sha3::Digest::update(&mut h, (aggregated_share.c2_sum.0.len() as u64).to_be_bytes());
-                for &c in &aggregated_share.c2_sum.0 {
-                    sha3::Digest::update(&mut h, c.to_le_bytes());
-                }
+                sha3::Digest::update(&mut h, aggregated_share.share_count.to_be_bytes());
+                hash_bytes(&mut h, &aggregated_share.u_sum_packed);
+                hash_bytes(&mut h, &aggregated_share.v_sum_packed);
             }
             Self::X509CertificateIssued {
                 call_id,
@@ -2694,9 +2671,9 @@ pub fn validate_vetkd_identity_suffix(suffix: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Complete STAGE-1 validation of a `PQ-vetKD` derivation request: payload size, transport
-/// public key structure (exact `K_IBE` canonical polynomials) and the ciphertext ZK proof bound to
-/// the kernel-enforced `(scope, identity)`. Anything a replica would reject must be rejected here,
+/// Complete STAGE-1 validation of a Module-MP12 `PQ-vetKD` key-extraction request: payload size,
+/// canonical `82.5 KiB` Ring-LWE transport public key structure, and ciphertext scope/identity/KEM
+/// header validation (zero client STARK proof!). Anything a replica would reject is rejected here
 /// BEFORE `Gas` is charged and the call is queued for post-finality execution.
 pub fn validate_vetkd_request(
     mpk: &PqVetKdMasterPublicKey,
@@ -2705,6 +2682,7 @@ pub fn validate_vetkd_request(
     ciphertext: &PqVetKdCiphertext,
     tpk: &PqTransportPublicKey,
 ) -> Result<(), String> {
+    let _ = mpk.master_key_id()?;
     if ciphertext.encrypted_payload.len() > MAX_VETKD_PAYLOAD_BYTES {
         return Err(format!(
             "VETKD_PAYLOAD_TOO_LARGE: {} B > {} B",
@@ -2714,7 +2692,7 @@ pub fn validate_vetkd_request(
     }
     tpk.validate()
         .map_err(|e| format!("INVALID_TRANSPORT_PUBLIC_KEY: {}", e))?;
-    verify_ciphertext_zk_proof(mpk, enforced_scope, enforced_identity, ciphertext)?;
+    ciphertext.validate_structure(enforced_scope, enforced_identity)?;
     Ok(())
 }
 

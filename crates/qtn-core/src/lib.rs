@@ -48,7 +48,7 @@ mod tests {
     };
     use crate::dkg::{proactive_refresh_shares, reshare_to_new_committee, run_distributed_keygen};
     use crate::fast_plane::{
-        ConsensusPurpose, ConsensusSession, FastConsensusPlane, PqIccsaCredential, Q_C,
+        ConsensusPurpose, ConsensusSession, FastConsensusPlane, PqIccsaCredential,
     };
     use crate::mtc_cqrp::{
         issue_threshold_mtc_tree_head, MtcTlsHandshakeBundle, CHROME_2027_MAX_VALIDITY_BLOCKS,
@@ -62,7 +62,7 @@ mod tests {
     use crate::pq_vetkd::{
         aggregate_encrypted_vetkd_shares, client_decrypt_with_vetkd_share,
         generate_transport_keypair, pq_vetkd_encrypt, replica_derive_encrypted_vetkd_share,
-        run_pq_vetkd_dkg, verify_ciphertext_zk_proof, WirePoly64, K_IBE,
+        run_pq_vetkd_dkg, VETKD_SHARE_U_PACKED_BYTES, VETKD_SHARE_V_PACKED_BYTES,
     };
     use crate::ring::{PK_BYTES, SIG_BYTES};
     use crate::shamir::{setup_pairwise_prf_network, NodeId};
@@ -1339,45 +1339,29 @@ mod tests {
             &mut rng,
         )
         .unwrap_err();
-        assert!(cross_err.contains("VETKD_ZK_REJECTED"));
+        assert!(cross_err.contains("VETKD_SCOPE_MISMATCH"));
 
-        // 2. Regression (v0.2.1 15-query chosen-u master key extraction, `u = M * e_0`): a victim's
-        //    proof cannot be transplanted onto a chosen `u`. Note that the proof is *relaxed* and
-        //    does NOT tightly bound `||(r, e_1)||_∞`: zero-mask proofs accept `|e_1| = 2^20 - 181`
-        //    on the first try, and offline challenge grinding on cosine eigenvectors admits even
-        //    larger witnesses (`pq_vetkd::tests::relaxed_proof_admits_zero_mask_and_eigenvector_witnesses`).
-        let mut chosen_ct = ct.clone();
-        chosen_ct.u_vec = (0..K_IBE)
-            .map(|i| {
-                let mut v = vec![0i64; 256];
-                if i == 0 {
-                    v[0] = 1_000_000_000 % Q_C;
-                }
-                WirePoly64(v)
-            })
-            .collect();
-        assert!(verify_ciphertext_zk_proof(
-            &mpk,
-            "sys:vetkd::timelock-seal",
-            "unlock_height:100",
-            &chosen_ct
-        )
-        .is_err());
-
-        // 3. Tampered payload rejected BEFORE decryption share is even computed!
-        let mut tampered_ct = ct.clone();
-        tampered_ct.encrypted_payload[0] ^= 0xFF;
+        // 2. Truncated or malformed KEM header is rejected before share derivation:
+        let mut bad_kem_ct = ct.clone();
+        bad_kem_ct.kem_packed = serde_bytes::ByteBuf::from(vec![0u8; 64]);
+        assert!(bad_kem_ct
+            .validate_structure("sys:vetkd::timelock-seal", "unlock_height:100")
+            .is_err());
         assert!(replica_derive_encrypted_vetkd_share(
             &rep_shares[&1],
             &signer_set,
             11,
             "sys:vetkd::timelock-seal",
             "unlock_height:100",
-            &tampered_ct,
+            &bad_kem_ct,
             &tpk,
             &mut rng,
         )
         .is_err());
+
+        // 3. Tampered payload / KEM ciphertext is rejected by FO IND-CCA2 on client decrypt!
+        let mut tampered_ct = ct.clone();
+        tampered_ct.encrypted_payload.as_mut()[0] ^= 0xFF;
 
         // 4. Legitimate 9-of-13 decryption succeeds with 0% error!
         let enc_shares: Vec<_> = signer_set
@@ -1397,6 +1381,7 @@ mod tests {
             })
             .collect();
         let agg = aggregate_encrypted_vetkd_shares(&enc_shares, 9).unwrap();
+        assert!(client_decrypt_with_vetkd_share(&mpk, &tsk, &tampered_ct, &agg).is_err());
         let recovered = client_decrypt_with_vetkd_share(&mpk, &tsk, &ct, &agg).unwrap();
         assert_eq!(recovered.as_slice(), secret_vault_key);
     }
@@ -2435,7 +2420,7 @@ mod tests {
             .unwrap_err()
             .contains("TIMELOCK_LOCKED"));
 
-        // 2. Cross-module replay via `dmsg-vault` rejected IMMEDIATELY by ZK proof check!
+        // 2. Cross-module replay via `dmsg-vault` rejected IMMEDIATELY by V3 offline IBE scope mandate check!
         let tx_cross = sign_passkey_tx(
             bidder,
             "bidder-cose49",
@@ -2451,7 +2436,7 @@ mod tests {
         assert!(chain
             .produce_and_finalize_block(val_acct, vec![tx_cross])
             .unwrap_err()
-            .contains("VETKD_ZK_REJECTED"));
+            .contains("VETKD_SCOPE_MISMATCH"));
 
         // Advance to block #3, then unlock at block #4, collect receipt at block #5
         let blk3 = chain.produce_and_finalize_block(val_acct, vec![]).unwrap();
@@ -3508,7 +3493,7 @@ mod tests {
 
         // (a) STAGE 1 rejects a malformed transport key BEFORE charging Gas or queueing work.
         let mut bad_tpk = tpk.clone();
-        bad_tpk.b_tpk.pop();
+        bad_tpk.b_tpk_packed = serde_bytes::ByteBuf::from(vec![0u8; 64]);
         assert!(chain
             .produce_and_finalize_block(val_acct, vec![vault_tx("inbox/1", bad_tpk)])
             .unwrap_err()
@@ -3538,7 +3523,7 @@ mod tests {
         //     replica rejects it. The block must still finalize, emit exactly one
         //     `SyscallFailed` receipt and refund the prepaid Gas into consume-only `received_gas`.
         if let QueuedThresholdSyscall::VetKdDerive { tpk, .. } = &mut chain.pending_syscalls[0] {
-            tpk.b_tpk.truncate(1);
+            tpk.b_tpk_packed = serde_bytes::ByteBuf::from(vec![0u8; 64]);
         }
         let recv_before = chain.accounts[&caller].received_gas;
         let minted_before = chain.accounts[&caller].minted_gas;
@@ -4570,26 +4555,15 @@ mod tests {
             .collect();
         let agg = aggregate_encrypted_vetkd_shares(&enc_shares, 3).unwrap();
         let agg_repr = agg.to_repr().unwrap();
-        assert_eq!(agg_repr.c1_sum_packed.len(), K_IBE);
-        assert!(agg_repr.c1_sum_packed.iter().all(|b| b.len() == 1664));
-        assert_eq!(agg_repr.c2_sum_packed.as_ref().unwrap().len(), 1664);
-        assert!(agg_repr.c1_sum_raw.is_empty() && agg_repr.c2_sum_raw.is_none());
+        assert_eq!(agg_repr.u_sum_packed.len(), VETKD_SHARE_U_PACKED_BYTES);
+        assert_eq!(agg_repr.v_sum_packed.len(), VETKD_SHARE_V_PACKED_BYTES);
+        assert_eq!(agg_repr.share_count, 3);
         let agg_cbor = to_canonical_compact_vec(&agg).unwrap();
         let agg_back: AggregatedEncryptedVetKdShare = from_compact_slice(&agg_cbor).unwrap();
         assert_eq!(agg_back, agg);
         assert_eq!(
             client_decrypt_with_vetkd_share(&mpk, &tsk, &ct, &agg_back).unwrap(),
             b"secret-msg"
-        );
-        // Non-canonical fallback
-        let weird_agg = AggregatedEncryptedVetKdShare {
-            c1_sum: vec![WirePoly64(vec![-5, Q_C + 1])],
-            c2_sum: WirePoly64(vec![42]),
-        };
-        let weird_cbor = to_canonical_compact_vec(&weird_agg).unwrap();
-        assert_eq!(
-            from_compact_slice::<AggregatedEncryptedVetKdShare>(&weird_cbor).unwrap(),
-            weird_agg
         );
 
         // 5. Full GatewayPersistentSnapshot + pending_syscalls + leaf-DER PEM chain reconstruction
@@ -4794,10 +4768,9 @@ mod tests {
         assert!(QueuedThresholdSyscall::from_repr(bad_syscall).is_err());
 
         let bad_vetkd = AggregatedVetKdShareRepr {
-            c1_sum_packed: vec![],
-            c2_sum_packed: None,
-            c1_sum_raw: vec![],
-            c2_sum_raw: None,
+            u_sum_packed: ByteBuf::new(),
+            v_sum_packed: ByteBuf::new(),
+            share_count: 0,
         };
         assert!(AggregatedEncryptedVetKdShare::from_repr(bad_vetkd).is_err());
 
@@ -7837,25 +7810,25 @@ mod tests {
     fn test_vetkd_dual_modulus_plonky3_resharing_and_sign_dispute_air() {
         use crate::clock::{unix_now_ms, ChainClock, SLOT_MS};
         use crate::committee::{
-            compute_mldsa_share_commitment, compute_vetkd_share_commitment, mldsa_share_to_u64,
-            verify_sign_dispute_proof, vetkd_share_from_u64, vetkd_share_to_u64,
+            compute_mldsa_share_commitment, mldsa_share_to_u64, verify_sign_dispute_proof,
             CommitteeEpochPhase, CommitteeEpochState, ThresholdKeySlot, VetKdSelfTestAttestation,
         };
         use crate::fast_plane::{lagrange_qc, mod_qc, Q_C};
         use crate::pq_vetkd::{
             aggregate_encrypted_vetkd_shares, client_decrypt_with_vetkd_share,
             generate_transport_keypair, pq_vetkd_encrypt, replica_derive_encrypted_vetkd_share,
-            run_pq_vetkd_dkg, ReplicaVetKdShare,
+            reshare_pq_vetkd_committee_with_ids, run_pq_vetkd_dkg, ReplicaVetKdShare,
         };
         use crate::ring::{compute_c_tilde, compute_mu, mod_q, sample_in_ball, Poly, L};
         use crate::shamir::{inv_mod_q, lagrange_coefficients, setup_pairwise_prf_network};
         use crate::signer::ThresholdSignError;
         use qtn_zk::{
-            compute_nonce_commitment, compute_subshare_commitment, decrypt_and_verify_subshare,
-            encrypt_subshare_deterministic, ml_kem_768_keygen_from_seed, prove_reshare_accumulate,
-            prove_reshare_deal, prove_sign_dispute, ReshareAccStatement, ReshareAccWitness,
-            ReshareDealStatement, ReshareDealWitness, ShareProfile, SignDisputeStatement,
-            SignDisputeWitness, VETKD_COEFFS,
+            compute_nonce_commitment, compute_share_commitment, compute_subshare_commitment,
+            decrypt_and_verify_subshare, encrypt_subshare_deterministic,
+            ml_kem_768_keygen_from_seed, prove_reshare_accumulate, prove_reshare_deal,
+            prove_sign_dispute, ReshareAccStatement, ReshareAccWitness, ReshareDealStatement,
+            ReshareDealWitness, ShareProfile, SignDisputeStatement, SignDisputeWitness,
+            VETKD_COEFFS,
         };
         use rand::RngExt;
         use serde_bytes::{ByteArray, ByteBuf};
@@ -7912,15 +7885,26 @@ mod tests {
         let ct_before_reshare = pq_vetkd_encrypt(&mpk1, scope, identity, secret_msg, &mut rng);
         let mpk_cbor = cbor2::to_canonical_vec(&mpk1).unwrap();
 
+        let vk_old_shares: BTreeMap<NodeId, Vec<u64>> = (1..=3u32)
+            .map(|id| {
+                (
+                    id,
+                    (0..VETKD_COEFFS)
+                        .map(|_| rng.random_range(0..Q_C) as u64)
+                        .collect(),
+                )
+            })
+            .collect();
         let vk_salts1: BTreeMap<NodeId, [u8; 32]> =
             (1..=3u32).map(|id| (id, [0x50 + id as u8; 32])).collect();
         let vk_comms1: BTreeMap<NodeId, ByteArray<32>> = (1..=3u32)
             .map(|id| {
-                let c = compute_vetkd_share_commitment(
+                let c = compute_share_commitment(
+                    ThresholdKeySlot::VetKd.tag_byte(),
+                    ShareProfile::VetKd,
                     1,
                     id,
-                    &reps1[&id].s0_share,
-                    &reps1[&id].s1_share,
+                    &vk_old_shares[&id],
                     &vk_salts1[&id],
                 )
                 .unwrap();
@@ -7978,7 +7962,7 @@ mod tests {
         let mut vk_cts: BTreeMap<(NodeId, NodeId), Vec<u8>> = BTreeMap::new();
         let mut deal_txs = Vec::new();
         for (si, did) in [(0usize, 1u32), (2usize, 3u32)] {
-            let old_u64 = vetkd_share_to_u64(&reps1[&did].s0_share, &reps1[&did].s1_share);
+            let old_u64 = vk_old_shares[&did].clone();
             let mut c1 = vec![0u64; VETKD_COEFFS];
             let mut c2 = vec![0u64; VETKD_COEFFS];
             for k in 0..VETKD_COEFFS {
@@ -8113,11 +8097,22 @@ mod tests {
             .clone();
         let lams_qc = lagrange_qc(&q_dealers);
 
-        let mut prf2 = setup_pairwise_prf_network(4, &mut rng);
-        let mut mpk2 = mpk1.clone();
-        mpk2.threshold = 3;
-        mpk2.num_parties = 4;
-        let mut vk_reps2: BTreeMap<NodeId, ReplicaVetKdShare> = BTreeMap::new();
+        let prf2 = setup_pairwise_prf_network(4, &mut rng);
+        let old_quorum: BTreeMap<NodeId, ReplicaVetKdShare> = [1u32, 3u32]
+            .into_iter()
+            .map(|id| (id, reps1[&id].clone()))
+            .collect();
+        let (mpk2, vk_reps2) = reshare_pq_vetkd_committee_with_ids(
+            &old_quorum,
+            2,
+            3,
+            &[1u32, 2, 3, 4],
+            4,
+            &prf2,
+            &mut rng,
+        )
+        .unwrap();
+        assert_eq!(mpk1, mpk2);
         let mut acc_txs = Vec::new();
         for &(rid, r_si) in &target_idx {
             let mut q_comms = BTreeMap::new();
@@ -8146,19 +8141,16 @@ mod tests {
                 q_comms.insert(did, d_com);
                 q_wits.insert(did, (u, slt));
             }
-            let (s0_new, s1_new) = vetkd_share_from_u64(&acc).unwrap();
             let nsalt = [0xD0 + rid as u8; 32];
-            let ncom = compute_vetkd_share_commitment(2, rid, &s0_new, &s1_new, &nsalt).unwrap();
-            vk_reps2.insert(
+            let ncom = compute_share_commitment(
+                ThresholdKeySlot::VetKd.tag_byte(),
+                ShareProfile::VetKd,
+                2,
                 rid,
-                ReplicaVetKdShare {
-                    node_id: rid,
-                    mpk: mpk2.clone(),
-                    s0_share: s0_new,
-                    s1_share: s1_new,
-                    prf_book: prf2.remove(&rid).unwrap(),
-                },
-            );
+                &acc,
+                &nsalt,
+            )
+            .unwrap();
             let acc_prf = prove_reshare_accumulate(
                 &ReshareAccStatement {
                     rotation_id: *rotation_id,
@@ -9219,7 +9211,7 @@ mod tests {
             .contains("threshold accounting"));
         restored.vetkd_mpk = chain.vetkd_mpk.clone();
         let mut changed = anchor.clone();
-        changed.vetkd_mpk.rho_ibe[0] ^= 1;
+        changed.vetkd_mpk.rho_a[0] ^= 1;
         assert!(restored
             .restore_from_state_entries(&changed, blk.header_hash(), kv_map.clone())
             .is_err());

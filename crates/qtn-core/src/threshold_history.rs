@@ -269,8 +269,8 @@ impl HeaderClaim {
     }
 }
 /// A signed proof can itself fill 512 KiB. Leave room for the authenticated
-/// input, output, paths and votes, below the 1 MiB transaction cap.
-pub const MAX_FRAUD_EVIDENCE_BYTES: usize = qtn_zk::threshold::MAX_PROOF + 256 * 1024;
+/// Module-MP12 anchor opening, output, paths and votes, below the 1 MiB transaction cap.
+pub const MAX_FRAUD_EVIDENCE_BYTES: usize = qtn_zk::threshold::MAX_PROOF + 384 * 1024;
 
 pub struct Verdict {
     pub id: Id,
@@ -559,7 +559,7 @@ impl FraudEvidence {
         let decision = hash("VetKdDecision", d)?;
         let claim = |a: &MaskClaim, peer: u32| -> Result<Id, String> {
             let signer = registration.get(&a.node).ok_or("unknown signer")?;
-            if a.commitments.len() != 12
+            if a.commitments.len() != 2 + d.signers.len()
                 || a.commitments.first() != state.share_commitments.get(&a.node)
             {
                 return Err("incorrect commitment layout".into());
@@ -663,7 +663,7 @@ fn derivation_anchor<'a>(
         || c.key_slot != crate::committee::ThresholdKeySlot::VetKd
         || state.epoch != d.attempt.exec_epoch
         || state.key_slot != c.key_slot
-        || d.signers.len() != 9
+        || d.signers.len() != state.threshold
         || d.pair_version_root != crate::threshold::pair_version_root(state)?
     {
         return Err("wrong derivation anchor".into());

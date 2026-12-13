@@ -8,10 +8,12 @@ use crate::{
 use commonware_storage::Context;
 use qtn_core::{
     chain_kernel::QueuedThresholdSyscall as Call,
-    committee::vetkd_share_from_u64,
+    committee::{
+        compute_vetkd_vault_share_commitment, vetkd_share_from_u64, ThresholdKeySlot as KeySlot,
+    },
     pq_vetkd::{
         protocol::{Contribution, Session},
-        PqVetKdMasterPublicKey, ReplicaVetKdShare,
+        PqVetKdMasterPublicKey,
     },
     ring::os_seeded_rng,
     signing_batch::{SigningBatch, SlotLeaf},
@@ -87,14 +89,18 @@ impl<E: Context> IsolatedSignerVault<E> {
         {
             return Err("incorrect identity or action".into());
         }
-        let share = qtn_zk::compute_share_commitment(
-            self.data.key_slot.tag_byte(),
-            self.data.key_slot.share_profile(),
-            self.data.epoch,
-            id,
-            &self.data.share_coeffs,
-            &self.data.share_salt,
-        )?;
+        let share = if self.data.key_slot == KeySlot::VetKd {
+            compute_vetkd_vault_share_commitment(self.data.epoch, id, &self.data.share_coeffs)?
+        } else {
+            qtn_zk::compute_share_commitment(
+                self.data.key_slot.tag_byte(),
+                self.data.key_slot.share_profile(),
+                self.data.epoch,
+                id,
+                &self.data.share_coeffs,
+                &self.data.share_salt,
+            )?
+        };
         if state.share_commitments.get(&id).map(|v| **v) != Some(share) {
             return Err("inactive share".into());
         }
@@ -134,14 +140,13 @@ impl<E: Context> IsolatedSignerVault<E> {
         if !d.signers.contains(&node) || mpk.master_key_id()? != *e.context.key_id {
             return Err("unauthorized derivation".into());
         }
-        let (s0_share, s1_share) = vetkd_share_from_u64(&self.data.share_coeffs)?;
-        let rep = ReplicaVetKdShare {
-            node_id: node,
-            mpk: mpk.clone(),
-            s0_share,
-            s1_share,
-            prf_book: self.data.pairwise_prf_book(),
-        };
+        let rep = vetkd_share_from_u64(
+            node,
+            auth.state.epoch,
+            mpk,
+            &self.data.share_coeffs,
+            self.data.pairwise_prf_book(),
+        )?;
         let session = Session {
             chain: &e.context.chain_id,
             epoch: auth.state.epoch,

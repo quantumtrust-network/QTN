@@ -144,10 +144,7 @@ fn fixture(
         for i in 1..=n {
             let (coeffs, seeds) = if slot == Slot::VetKd {
                 let rep = &replicas[&i];
-                (
-                    vetkd_share_to_u64(&rep.s0_share, &rep.s1_share),
-                    books[&i].peer_seeds.clone(),
-                )
+                (vetkd_share_to_u64(rep), books[&i].peer_seeds.clone())
             } else {
                 (vec![], BTreeMap::new())
             };
@@ -172,16 +169,7 @@ fn fixture(
                 let rep = &replicas[&i];
                 shares.insert(
                     i,
-                    Id::new(
-                        compute_vetkd_share_commitment(
-                            1,
-                            i,
-                            &rep.s0_share,
-                            &rep.s1_share,
-                            &data.share_salt,
-                        )
-                        .unwrap(),
-                    ),
+                    Id::new(compute_vetkd_share_commitment(1, i, rep).unwrap()),
                 );
                 for j in 1..i {
                     let p =

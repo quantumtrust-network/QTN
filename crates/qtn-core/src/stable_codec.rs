@@ -24,7 +24,6 @@ use crate::chain_kernel::{
     AccountState, ChainLedgerSnapshot, CosePasskeyAlg, EmissionEmaState, FinalizedBlockSummary,
     GasRateState, PasskeyCredential, QueuedThresholdSyscall, ThresholdSyscallReceipt,
 };
-use crate::fast_plane::Q_C;
 use crate::committee::{CommitteeEpochState, L2SignerRegistration, ThresholdKeySlot};
 use crate::identity::IdentityRegistration;
 use crate::rewards::StakingRewardLedger;
@@ -33,7 +32,7 @@ use crate::mtc_cqrp::{IndependentMirrorCosignature, MtcTlsHandshakeBundle, Signe
 use crate::p2p_node::SignedNodeAcmeAttestation;
 use crate::pki_chain::PkiBlockHeader;
 use crate::pq_vetkd::{
-    AggregatedEncryptedVetKdShare, PqTransportPublicKey, PqVetKdCiphertext, WirePoly64,
+    AggregatedEncryptedVetKdShare, PqTransportPublicKey, PqVetKdCiphertext,
 };
 use crate::shamir::NodeId;
 use crate::smt_ct::{CertLifecycleStatus, CtCertRecord, SmtTreeSnapshot};
@@ -47,9 +46,6 @@ use zeroize::Zeroize;
 
 pub type Bytes20 = ByteArray<20>;
 pub type Bytes32 = ByteArray<32>;
-
-const POLY52_COEFFS: usize = 256;
-const POLY52_PACKED_BYTES: usize = POLY52_COEFFS * 52 / 8; // 1,664 bytes
 
 /// Domain type with a dedicated, compact RFC 8949 CBOR storage/wire representation.
 ///
@@ -109,45 +105,6 @@ fn decode_hex_buf(s: &str, field: &str) -> Result<ByteBuf, String> {
 
 fn u64_to_usize(value: u64, field: &str) -> Result<usize, String> {
     usize::try_from(value).map_err(|_| format!("{} overflows usize: {}", field, value))
-}
-
-fn try_pack_poly52(poly: &WirePoly64) -> Option<ByteBuf> {
-    if poly.0.len() != POLY52_COEFFS || !poly.0.iter().all(|&c| (0..Q_C).contains(&c)) {
-        return None;
-    }
-    let mut out = Vec::with_capacity(POLY52_PACKED_BYTES);
-    for pair in poly.0.chunks_exact(2) {
-        let a = pair[0] as u64 as u128;
-        let b = pair[1] as u64 as u128;
-        let packed = a | (b << 52);
-        out.extend_from_slice(&packed.to_le_bytes()[..13]);
-    }
-    Some(ByteBuf::from(out))
-}
-
-fn unpack_poly52(bytes: &[u8]) -> Result<WirePoly64, String> {
-    if bytes.len() != POLY52_PACKED_BYTES {
-        return Err(format!(
-            "invalid packed 52-bit polynomial length: expected {}, got {}",
-            POLY52_PACKED_BYTES,
-            bytes.len()
-        ));
-    }
-    let mask: u128 = (1u128 << 52) - 1;
-    let mut coeffs = Vec::with_capacity(POLY52_COEFFS);
-    for chunk in bytes.chunks_exact(13) {
-        let mut buf = [0u8; 16];
-        buf[..13].copy_from_slice(chunk);
-        let packed = u128::from_le_bytes(buf);
-        let c0 = (packed & mask) as i64;
-        let c1 = ((packed >> 52) & mask) as i64;
-        if !(0..Q_C).contains(&c0) || !(0..Q_C).contains(&c1) {
-            return Err("unpacked 52-bit polynomial coefficient outside [0, Q_C)".into());
-        }
-        coeffs.push(c0);
-        coeffs.push(c1);
-    }
-    Ok(WirePoly64(coeffs))
 }
 
 // =============================================================================
@@ -869,61 +826,37 @@ impl StableCodec for FinalizedBlockSummary {
 
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct AggregatedVetKdShareRepr {
-    /// Tight 52-bit/coeff packed `c1_sum` polynomials (`1,664 B` each).
+    /// Tight 30-bit/coeff packed `u_sum` (`8 * 960 = 7,680 B`).
     #[cbor(key = 1)]
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub c1_sum_packed: Vec<ByteBuf>,
-    /// Tight 52-bit/coeff packed `c2_sum` polynomial (`1,664 B`).
+    pub u_sum_packed: ByteBuf,
+    /// Tight 30-bit/coeff packed `v_sum` (`84 * 960 = 80,640 B`).
     #[cbor(key = 2)]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub c2_sum_packed: Option<ByteBuf>,
-    /// Lossless fallback if any polynomial is non-canonical (`len != 256` or outside `[0, Q_C)`).
+    pub v_sum_packed: ByteBuf,
+    /// Number of encrypted shares summed (`1..=31`).
     #[cbor(key = 3)]
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub c1_sum_raw: Vec<WirePoly64>,
-    #[cbor(key = 4)]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub c2_sum_raw: Option<WirePoly64>,
+    pub share_count: u32,
 }
 
 impl StableCodec for AggregatedEncryptedVetKdShare {
     type Repr = AggregatedVetKdShareRepr;
 
     fn to_repr(&self) -> Result<Self::Repr, String> {
-        let packed_c1: Option<Vec<ByteBuf>> = self.c1_sum.iter().map(try_pack_poly52).collect();
-        let packed_c2 = try_pack_poly52(&self.c2_sum);
-        match (packed_c1, packed_c2) {
-            (Some(c1_sum_packed), Some(c2_sum_packed)) => Ok(AggregatedVetKdShareRepr {
-                c1_sum_packed,
-                c2_sum_packed: Some(c2_sum_packed),
-                c1_sum_raw: Vec::new(),
-                c2_sum_raw: None,
-            }),
-            _ => Ok(AggregatedVetKdShareRepr {
-                c1_sum_packed: Vec::new(),
-                c2_sum_packed: None,
-                c1_sum_raw: self.c1_sum.clone(),
-                c2_sum_raw: Some(self.c2_sum.clone()),
-            }),
-        }
+        self.validate()?;
+        Ok(AggregatedVetKdShareRepr {
+            u_sum_packed: self.u_sum_packed.clone(),
+            v_sum_packed: self.v_sum_packed.clone(),
+            share_count: self.share_count,
+        })
     }
 
     fn from_repr(repr: Self::Repr) -> Result<Self, String> {
-        if let Some(c2_packed) = repr.c2_sum_packed {
-            let mut c1_sum = Vec::with_capacity(repr.c1_sum_packed.len());
-            for b in &repr.c1_sum_packed {
-                c1_sum.push(unpack_poly52(b)?);
-            }
-            let c2_sum = unpack_poly52(&c2_packed)?;
-            Ok(Self { c1_sum, c2_sum })
-        } else if let Some(c2_sum) = repr.c2_sum_raw {
-            Ok(Self {
-                c1_sum: repr.c1_sum_raw,
-                c2_sum,
-            })
-        } else {
-            Err("AggregatedVetKdShareRepr missing both packed and raw c2_sum".into())
-        }
+        let s = Self {
+            u_sum_packed: repr.u_sum_packed,
+            v_sum_packed: repr.v_sum_packed,
+            share_count: repr.share_count,
+        };
+        s.validate()?;
+        Ok(s)
     }
 }
 

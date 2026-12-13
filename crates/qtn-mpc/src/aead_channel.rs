@@ -91,6 +91,18 @@ impl MpcPeerPrivateIdentity {
         sk.try_sign(msg, ctx)
             .map_err(|e| format!("MLDSA65_SIGN_FAILED: {e}"))
     }
+
+    pub fn decaps_kem(&self, kem_ct: &[u8; MLKEM768_CT_BYTES]) -> Result<Zeroizing<[u8; 32]>, String> {
+        let dk = ml_kem_768::DecapsKey::try_from_bytes(*self.kem_dk)
+            .map_err(|e| format!("INVALID_LOCAL_KEM_DK: {e}"))?;
+        let ct = ml_kem_768::CipherText::try_from_bytes(*kem_ct)
+            .map_err(|e| format!("INVALID_INCOMING_KEM_CT: {e}"))?;
+        Ok(Zeroizing::new(
+            dk.try_decaps(&ct)
+                .map_err(|e| format!("MLKEM768_DECAPS_FAILED: {e}"))?
+                .into_bytes(),
+        ))
+    }
 }
 
 /// Canonical CBOR 1-RTT handshake contribution sent from `sender` to `receiver`.
