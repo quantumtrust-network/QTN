@@ -1,0 +1,188 @@
+# `PQ-vetKD`：后量子门限密钥派生与离线身份加密指南（通俗读本）
+
+> **语言**: [English](pq-vetkd.md) | 简体中文 · **关联文档**: [技术白皮书](whitepaper.zh-CN.md) · [门限签名 ML-DSA-65 指南](threshold-mldsa65.zh-CN.md) · [MTC 证书指南](merkle-tree-certificates.zh-CN.md) · [协议蓝图](blueprint.zh-CN.md) · [AccountId 规范](account-id-design.zh-CN.md) · [用户与开发者指南](user-guide.zh-CN.md)
+
+本文面向应用开发者与普通技术读者，通俗讲解 QuantumTrust Network 的 **`PQ-vetKD`**（*Post-Quantum Verifiably Encrypted Threshold Key Derivation*，后量子可验证加密门限密钥派生）子系统：它解决了什么真实痛点、为什么连参与计算的节点都偷看不到你的密钥，以及如何在应用里直接使用它。
+
+---
+
+## 1. 现实痛点：开发者在“中心化托管”与“助记词裸奔”之间的两难
+
+假设你正在开发一款端到端加密云笔记、AI 智能体机密保险箱、跨设备密码同步工具，或者一套密封竞价拍卖系统，今天通常会陷入两难：
+
+- **方案 A —— 中心化云 KMS（如 AWS KMS / 托管 Vault）**：虽然支持权限策略与账号找回，**但主密钥捏在单一云厂商手里**，存在单点泄密、宕机或合规强制调取风险。
+- **方案 B —— 纯本地助记词 / 本地私钥**：虽然去除了中心化托管，**但带来了三大死结**：
+  1. 在对方上线生成并公布公钥之前，你没法提前给某个域名、服务或新设备加密发消息；
+  2. 一旦本地设备遗失且未备份原始私钥，加密数据就永久报废；
+  3. 根本无法实现**去信任的时间锁加密**（例如：“今天加密一份文件，规定在区块高度达到 `500,000` 时自动允许任何人解密，哪怕发送者早已离线”）。
+
+**`PQ-vetKD` 提供了第三条路——抗量子门限身份加密（IBE）与盲化密钥派生**：
+
+- 全网只公布一把极紧凑的**主公钥（`MPK`）**，其背后的格密码主陷门（Master Trapdoor）被拆成碎片分散在独立的 `t-of-n` 质押节点委员会手中，**没有任何单台机器拥有主私钥**。
+- **发送方 100% 本地离线加密**：只需知道 `MPK` 和目标身份字符串（账户路径、域名/智能体 URI 或未来区块高度），在断网设备上花 **约 30 微秒** 就能完成加密（**`0 Gas`、`0 RPC`、`0` 客户端零知识证明**），哪怕接收方此时还没注册密钥！
+- **接收方一次盲化提取、终身离线解密**：当链上授权条件满足时，接收方只需向委员会发起 **1 次**提取请求；各签名节点用接收方的临时抗量子传输公钥将密钥碎片“套上盲盒”并附上 `KoalaBear` STARK 诚实证明，因此**验证节点、网关和网络窃听者连 1 比特的密钥内容都看不到**。
+- 提取并本地校验通过后，接收方即可在本地离线解密该身份名下的**无限条**历史与未来密文（每条仅需 **约 34 微秒**）。
+
+---
+
+## 2. 三大原生授权作用域（`VetKdIdentityScope`）
+
+在 `qtn-core` 中，所有 `PQ-vetKD` 身份都归属于三类强类型链上策略作用域之一（`crates/qtn-core/src/pq_vetkd.rs`）：
+
+| 作用域类型 | 规范身份前缀 | 谁可以加密？ | 谁有权提取解密密钥？ | 典型应用场景 |
+| :--- | :--- | :--- | :--- | :--- |
+| **`AccountPrivate`（账户私有域）** | `"self:<AccountId>"` + `sub_identity` | 任何持有 `MPK` 的离线客户端（通常是用户自己的多台设备） | **仅限账户主人 `owner`**（凭 Passkey `COSE_Sign1` 签名授权；支持守护人社交恢复后找回） | Passkey 可恢复的加密云盘、跨设备端到端加密数据库密钥、确定性应用子密钥 |
+| **`VerifiedDomain`（已核验域名 / 智能体域）** | `"dacme:<identity_uri>"` | 任何持有 `MPK`、知道目标域名或智能体 URI 的发送方 | **仅限通过 `dACME` 多视角 DNS / `IdentityRegistry` 证明拥有该域名或 URI 控制权的账户** | 在服务器或 AI 智能体（`agent://...`、`https://...`）首次启动前向其安全投递启动机密 |
+| **`TimeLock`（区块时间锁域）** | `"timelock:<unlock_height>"` + `sub_identity` | 任何持有 `MPK` 的离线发送方 | 在 `height < unlock_height` 前**全宇宙无人可提取**；到达高度后**任何人均可免许可提取** | 密封招投标与盲拍、定时漏洞披露、抗 MEV 加密交易池、数字遗产/失联开关 |
+
+---
+
+## 3. 核心原理图解：为什么离线能加密、节点也偷看不到密钥？
+
+无需啃读晦涩的格密码论文，只需顺着下面这张时序图看懂四个关键环节：
+
+```mermaid
+sequenceDiagram
+    participant S as "发送方 (100% 离线)"
+    participant C as "QTN L1 共识链"
+    participant K as "t-of-n qtn-signer 委员会"
+    participant R as "接收方 (客户端)"
+
+    Note over S: 本地缓存公开主公钥 MPK = (rho_A, B)
+    S->>S: "1. 哈希 (作用域, 身份名) -> 目标格向量 u_id"
+    S->>R: "直接发送 FO-IBE 密文 (~30 us, 0 Gas, 0 RPC)"
+
+    Note over R: 需要提取可复用的身份私钥 sk_id
+    R->>R: "2. 本地生成一次性 RLWE-2048 传输密钥对 (tpk, tsk)"
+    R->>C: "提交 DeriveVetKdIdentityKey (scope, sub_id, tpk) [预付 50 Gas]"
+    C->>K: "敲定链上授权订单"
+    K->>K: "3. 用 tpk 盲化加密私钥碎片 + 生成 KoalaBear STARK 证明"
+    K->>R: "返回聚合密态份额 AggregatedEncryptedVetKdShare"
+    R->>R: "4. 用 tsk 本地解盲，并检验 [A_0 | B] sk_id == u_id (mod Q)"
+    R->>R: "5. 本地无限次离线极速解密 (~34 us/条)"
+```
+
+### 3.1 格陷门“单向锁”：验证只需一次乘法，反解必须凑齐委员会
+
+`PQ-vetKD` 工作在模 30-bit NTT 友好素数 $Q = 2^{30} - 2^{18} + 1 = 1{,}073{,}479{,}681$ 的 256 次多项式环 $R_Q = \mathbb{Z}_Q[X]/(X^{256}+1)$ 上：
+
+1. **公开主公钥 `MPK = (rho_A, B)`**：定义了一个维度为 $6 \times 42$ 的公开格矩阵 $[A_0 \mid B]$（参数 $k = 6, m_0 = 12, m_1 = 30$）。
+2. **身份目标向量 $\mathbf{u}_{\mathsf{id}}$**：任意带作用域的身份字符串通过 `SHAKE256` 确定性映射为 6 个多项式组成的目标向量 $\mathbf{u}_{\mathsf{id}} \in R_Q^6$。
+3. **身份私钥 $\mathbf{sk}_{\mathsf{id}}$**：是由 42 个**短系数**多项式组成的向量（每个系数的绝对值都不超过 $\|\mathbf{sk}_{\mathsf{id}}\|_\infty \le \beta_{\text{sk}} = 300{,}000$），且恰好满足线性同余方程：
+   $$[A_0 \mid B] \cdot \mathbf{sk}_{\mathsf{id}} \equiv \mathbf{u}_{\mathsf{id}} \pmod Q$$
+
+在没有 **Micciancio-Peikert（`Module-MP12`）格陷门矩阵 $R$** 的情况下，哪怕动用量子计算机也无法算出这个短向量 $\mathbf{sk}_{\mathsf{id}}$（具备经典 `148.0 bits` / 量子 `134.4 bits` Core-SVP 安全强度）；而持有陷门 $R$ 碎片的门限委员会则可以按需协同采样出合法的短原像。
+
+### 3.2 发送方纯离线极速加密（`~30 µs`，`0` STARK，`0` RPC）
+
+因为目标向量 $\mathbf{u}_{\mathsf{id}}$ 完全由身份字符串哈希得到，发送方加密时**根本不需要联网查链**：
+
+- 客户端使用 **Dual-Regev Fujisaki-Okamoto（`FO`）IND-CCA2** 抗选择密文攻击方案（`crates/qtn-core/src/pq_vetkd.rs`），针对 `(MPK, u_id)` 封装一把 `256-bit` 对称会话密钥并完成认证加密。
+- **完全不需要客户端生成零知识证明**：FO 变换在接收方解密重加密校验时会自动拒绝一切畸形密文。
+- 在 Apple M1 Pro（`--release`）实测中，缓存 `A_0` 后单次离线加密仅需 **约 30 微秒**（冷启动约 131 微秒），抗量子密文头固定为 `40,656 字节`。
+
+### 3.3 单轮盲化提取 + `KoalaBear` STARK 诚实证明
+
+如果签名委员会直接把 $\mathbf{sk}_{\mathsf{id}}$ 的明文碎片发到网上，任何帮忙转发消息的网关或验证节点都能把碎片拼起来偷看用户数据！
+
+QuantumTrust 用**“传输公钥盲化 + 零知识证明”**彻底杜绝了中间人窃密：
+
+1. **一次性 `RLWE-2048` 传输盲盒（`tpk`, `tsk`）**：接收方在本地生成一对基于 2048 次多项式环 $\mathbb{Z}_Q[Y]/(Y^{2048}+1)$ 的临时抗量子传输密钥对（每 8 个 256 次多项式紧凑打包进 1 个 2048 次多项式），只把公钥 `tpk` 写进链上请求（预付 `50 Gas`；若因网络异常未成交，每次已终局尝试仅扣 `10 Gas` 并自动退还差额）。
+2. **密态输出 + `VetKdExtractShareAir` 证明**：每个 `qtn-signer` 核验链上授权后，直接用用户的 `tpk` 把自己的密钥碎片加密成 Ring-LWE 密文，并附上一份 **`112 列 × 4,096 行` 的 Plonky3 `KoalaBear` STARK 零知识证明**（复合可靠性 `133.30 bits`，流式证明信封 `<= 384 KiB`），从数学上证明：“盲盒里装的确实是用我已承诺的陷门份额算出来的正确结果”，同时不泄露任何秘密。
+3. **同态聚合**：利用 Ring-LWE 密文在模 $Q$ 下的加法同态性质，法定人数节点的加密碎片直接相加聚合成一份紧凑的 `AggregatedEncryptedVetKdShare`（仅含 `8` 个打包 `u` 多项式 + `84` 个打包 `v` 多项式）。
+
+### 3.4 客户端零信任代数自检与 `~34 µs` 无限离线解密
+
+接收方拿到聚合密文并用本地私钥 `tsk` 解开盲盒得到 $\mathbf{sk}_{\mathsf{id}}$ 后，**完全不需要信任网关或聚合节点**，只需在本地花几微秒检查两条初等算术规则：
+
+1. **代数精确吻合**：$[A_0 \mid B] \cdot \mathbf{sk}_{\mathsf{id}} \equiv \mathbf{u}_{\mathsf{id}} \pmod Q$
+2. **短范数安全界**：$\|\mathbf{sk}_{\mathsf{id}}\|_\infty \le 300{,}000$
+
+只要这两条同时成立，这把 $\mathbf{sk}_{\mathsf{id}}$ 在数学上就百分之百真实有效！此后客户端把 $\mathbf{sk}_{\mathsf{id}}$ 缓存在本地安全存储里，即可离线解密该身份下的任意历史或新增密文（单次解密仅 **约 34 微秒**，`0 Gas`、`0 RPC`）。
+
+---
+
+## 4. `MPK` 永久不变的委员会换届（让跨年时间锁真正落地）
+
+设想你今天加密了一份“三年后解锁”的时间锁档案。在这三年里，后台签名节点不知换届了多少轮。如果每次换届都会改变全网主公钥 `MPK`，那三年前加密的密文就永远打不开了！
+
+QuantumTrust 从底层解决了这一寿命难题：
+
+- 当委员会发生动态 `(t, n) \to (t', n')` 换届时（支持 `NodeId > 20`），成员通过 `ReshareDealAir` / `ReshareAccAir` 在模 $Q = 1{,}073{,}479{,}681$ 上对秘密陷门 $R$ 进行零膨胀重分享，**主公钥 `MPK = (rho_A, B)` 连 1 个比特都不会改变**。
+- 每个主密钥周期内置保守的 **`2^20`（`1,048,576` 次）提取次数硬上限**（`VETKD_MAX_QUERIES_PER_MASTER_KEY`），严格确保多次原像采样下的统计安全性。
+
+---
+
+## 5. 核心参数与性能速查表
+
+| 指标 / 参数 | `qtn` 当前实现规格 | 说明 |
+| :--- | :--- | :--- |
+| **底层格密码构造** | Module-MP12 Gadget 陷门 + Dual-Regev FO-IBE | 多项式环 $R_Q = \mathbb{Z}_Q[X]/(X^{256}+1)$，$Q = 2^{30}-2^{18}+1 < p_{\text{KB}}$ |
+| **矩阵维度与范数界** | $(k, m_0, m_1) = (6, 12, 30)$, $b=64, \ell=5$ | $\mathbf{sk}_{\mathsf{id}} = 42$ 个多项式 · $\sigma_G = 150, \sigma_{\text{pre}} = 50{,}000, \beta_{\text{sk}} = 300{,}000$ |
+| **格密码安全强度（Core-SVP）** | 经典 `148.0 bits` / 量子 `134.4 bits` | 主公钥 `MPK` 与离线 FO-IBE 密文抗量子强度 |
+| **发送方本地离线加密** | **约 `30 µs`**（缓存 `A_0`）/ 约 `131 µs`（冷启动） | 密文 `40,656 B` · `0 Gas` · `0 RPC` · `0` 客户端 STARK |
+| **节点提取证明（`VetKdExtractShareAir`）** | `112 列 × 4,096 行`（`KoalaBear` 5 次扩域） | 复合可靠性 `133.30 bits` · 流式证明信封 `<= 384 KiB` |
+| **链上提取费用与配额** | 预付 `50 Gas`（失败尝试每次仅扣 `10 Gas` 并退余款） | 单主密钥上限 `2^20` 次提取；提取后本地无限次离线解密（**约 `34 µs`/条**） |
+
+---
+
+## 6. 一分钟命令行动手实操
+
+启动本地 `qtn-core` 开发节点后，你可以直接复制以下命令，亲手走完“拉取 `MPK` $\rightarrow$ 断网离线加密 $\rightarrow$ 盲化提取密钥 $\rightarrow$ 本地自检并离线解密”的完整闭环：
+
+```bash
+# 1. 在终端 1 启动本地单机开发节点（默认监听 127.0.0.1:18880）
+cargo run --release -p qtn-core -- --serve --dev-single-host-direct-sign --dev --data-dir /tmp/qtn-dev
+
+# 2. 在终端 2 创建后量子 ML-DSA-65 账户、领水并铸造 Gas
+cargo run --release -p qtn-cli -- keygen --alg mldsa65 --out /tmp/alice.json
+cargo run --release -p qtn-cli -- faucet --key /tmp/alice.json --liquid 50 --bond 20 --pq-lock
+cargo run --release -p qtn-cli -- tx burn-gas --key /tmp/alice.json --gas 200 --cbor
+
+# 3. 一次性保存全网主公钥 MPK，随后即可 100% 本地离线加密！
+ALICE_ID=$(python3 -c 'import json; print(json.load(open("/tmp/alice.json"))["account_id"])')
+curl -s http://127.0.0.1:18880/pki/vetkd/mpk -o /tmp/mpk.json
+
+cargo run --release -p qtn-cli -- vetkd encrypt \
+  --mpk /tmp/mpk.json \
+  --scope-account "$ALICE_ID" \
+  --suffix "vault/notes" \
+  --message "来自后量子离线身份加密的机密消息！" \
+  --out /tmp/cipher.json
+
+# 4. 生成一次性 RLWE-2048 传输密钥对，盲化提取一次身份私钥并完成本地代数自检（50 Gas）
+cargo run --release -p qtn-cli -- vetkd keygen-tpk --out-tpk /tmp/tpk.cbor --out-tsk /tmp/tsk.cbor
+cargo run --release -p qtn-cli -- vetkd extract-key \
+  --key /tmp/alice.json \
+  --mpk /tmp/mpk.json \
+  --scope-account "$ALICE_ID" \
+  --suffix "vault/notes" \
+  --tpk /tmp/tpk.cbor \
+  --tsk /tmp/tsk.cbor \
+  --out /tmp/sk_id.cbor
+
+# 5. 无需联网，无限次纯离线极速解密（约 34 微秒/条）！
+cargo run --release -p qtn-cli -- vetkd decrypt \
+  --mpk /tmp/mpk.json \
+  --sk-id /tmp/sk_id.cbor \
+  --ct /tmp/cipher.json
+```
+
+### 核心代码模块地图
+
+| 代码路径 | 职责说明 |
+| :--- | :--- |
+| [`crates/qtn-core/src/pq_vetkd.rs`](../crates/qtn-core/src/pq_vetkd.rs) | Module-MP12 格陷门、`VetKdIdentityScope`、Dual-Regev FO-IBE 离线加解密、`RLWE-2048` 传输层盲化与客户端代数自检 |
+| [`crates/qtn-mpc/src/vetkd_trapdoor_dkg.rs`](../crates/qtn-mpc/src/vetkd_trapdoor_dkg.rs) | 基于 Schur 补的分布式格陷门生成与 `MPK` 不变的动态 `t-of-n` 委员会重分享 |
+| [`crates/qtn-core/src/vetkd_protocol.rs`](../crates/qtn-core/src/vetkd_protocol.rs) | 门限提取会话状态机、`VetKdSelfTestAttestation` 激活自检与密态份额聚合 |
+| [`crates/qtn-zk/src/vetkd_air.rs`](../crates/qtn-zk/src/vetkd_air.rs) | `112 × 4,096` Plonky3 `KoalaBear` `VetKdExtractShareAir` 密态提取份额零知识证明电路 |
+
+---
+
+## 7. 当前原型边界与主网上线安全门禁
+
+QuantumTrust 如实披露测试网原型阶段尚未冻结的两项密码学加固任务（项目当前处于活跃开发阶段，线上协议、存储 Schema 与签名金库等内部版本号将在公开测试网启动时统一重置为 `1`）：
+
+1. **私有化分布式 `SampleG` 扰动随机源（主网前必做门禁）**：在当前测试网原型中，多方 `SampleG` 扰动使用会话派生种子协调单轮采样以简化离线交互；在主网启动前，必须将其升级为多方秘密共享随机源，使任何外部观察者无法在大量提取查询下公开复算中间目标 `u_eff`。
+2. **稠密化 `RLWE-2048` 传输公钥 `tpk` 秘密/噪声分布（主网前必做门禁）**：当前临时传输密钥采用稀疏三元秘密以适配紧凑的单轮 `112 × 4,096` `VetKdExtractShareAir` 证明电路；主网参数冻结前将升级为稠密秘密与噪声分布，使其抗量子安全余量与 `MPK` 的 `134+ bits` 完全对齐。
+3. **外部独立密码学审计**：多查询格陷门统计安全性证明与 `VetKdExtractShareAir` 电路约束完备性均须通过独立第三方密码学机构审计后方可上线主网。

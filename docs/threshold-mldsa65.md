@@ -1,0 +1,194 @@
+# Threshold `ML-DSA-65` Signing: A Practical Guide
+
+> **Language**: English | [简体中文](threshold-mldsa65.zh-CN.md) · **Related**: [Whitepaper](whitepaper.md) · [PQ-vetKD Guide](pq-vetkd.md) · [MTC Certificates Guide](merkle-tree-certificates.md) · [Protocol Blueprint](blueprint.md) · [Simplex Threshold Protocol](threshold-protocol-21.md) · [RFC-001](multi-node-architecture-rfc.md)
+
+This guide explains how QuantumTrust Network turns **NIST FIPS 204 `ML-DSA-65`** — the primary post-quantum digital signature standard — into a **decentralized threshold Certificate Authority** without single points of compromise, custom verifier plugins, or secret-key leakage. It is written for software engineers and general technical readers who want clear intuition before diving into lattice math or source code.
+
+---
+
+## 1. The Problem: Single-Vault CAs Meet the Quantum Era
+
+Today's Internet trust rests on two fragile assumptions:
+
+1. **Classical signatures (`RSA` and `ECDSA`)**: A cryptographically relevant quantum computer running Shor's algorithm can forge both, allowing an attacker to impersonate any website, software publisher, or cloud service.
+2. **Single-vault private keys**: Traditional Certificate Authorities (CAs) keep their signing key inside a single organization's Hardware Security Module (HSM). If that operator suffers an insider breach, supply-chain compromise, or legal coercion in one jurisdiction, that single key can silently mint trusted certificates for any domain in the world.
+
+**Threshold post-quantum signing** solves both problems at once:
+
+- Instead of one vault holding a complete CA private key, the key is split across an independent committee of staked operators — **`11-of-16`** for the Root CA (tolerating up to 5 faulty or offline operators) and **`9-of-13`** for the Issuing CA (tolerating up to 4).
+- No single server, gateway, or administrator ever sees or reconstructs the private key.
+- Yet when a quorum agrees to sign, the output is a **100% standard `3,309-byte` NIST FIPS 204 `ML-DSA-65` signature** verified against a standard **`1,952-byte` public key**. Browsers, TLS libraries, and `fips204` verifiers need zero custom extensions — they cannot even tell that a distributed committee produced the signature.
+
+---
+
+## 2. Why Threshold Lattice Signing Is Harder Than ECDSA or BLS
+
+If you have worked with elliptic-curve threshold signatures (such as threshold `BLS`), distributed signing looks almost effortless: each node multiplies the message hash by its secret key share, sends back a partial signature, and anyone adds the shares together in one shot.
+
+**Lattice-based signatures (`ML-DSA-65`) break that simple pattern.** Understanding *why* is the key to understanding QuantumTrust's entire threshold architecture.
+
+### 2.1 The Intuition: Hiding Secrets Inside a Bounded Noise Box
+
+In `ML-DSA-65`, arithmetic happens over polynomials of degree 256 modulo $q = 8{,}380{,}417$ ($R_q = \mathbb{Z}_q[X]/(X^{256}+1)$). A signer holds a short secret key vector $s_1$ (whose coefficients are tiny integers in $[-4, 4]$). To sign a message challenge $c$:
+
+1. The signer picks a fresh random masking vector ("blinding noise") $y$ uniformly from a medium-sized box $[-\gamma_1 + 1, \gamma_1]$ (where $\gamma_1 = 2^{19} = 524{,}288$).
+2. The signer computes the candidate signature response:
+   $$z = y + c \cdot s_1$$
+
+Think of $y$ as a thick curtain hiding $s_1$. However, if $y$ happens to land near the edge of the box $[-\gamma_1 + 1, \gamma_1]$, adding $c \cdot s_1$ pushes $z$ slightly toward one side — revealing which direction $s_1$ pointed!
+
+To prevent $z$ from leaking *any* statistical clue about $s_1$, FIPS 204 uses **rejection sampling**:
+
+- Before outputting $z$, the signer checks whether every coordinate of $z$ (and its low-order rounding remainder $r_0$) sits safely inside a stricter inner margin ($||z||_\infty < \gamma_1 - \beta$ and $||r_0||_\infty < \gamma_2 - \beta$).
+- If **even one** of the $1{,}280$ polynomial coefficients touches the danger zone near the boundary, the attempt is **rejected**: the signer discards $z$, picks a brand-new random $y$, and tries again.
+- In standard `ML-DSA-65`, only **~19.6% of single attempts pass** (roughly 1 in 5); on average, signing takes ~4–5 internal tries.
+
+### 2.2 Two Critical Traps When Splitting `ML-DSA-65` Across Nodes
+
+When $s_1 = \sum s_{1,i}$ and $y = \sum y_i$ are split across 13 or 16 independent nodes over a network, naive distributed signing hits two severe security traps:
+
+| Trap | What Happens in a Naive Design | Why It Destroys Security |
+| :--- | :--- | :--- |
+| **Trap 1: Opening Rejected Attempts** | Nodes broadcast their partial shares $z_i = y_i + c \cdot s_{1,i}$ in the clear so an aggregator can sum $z = \sum z_i$ and check if $z$ fits inside the safe box. | Every rejected $z$ failed *specifically because* $y + c \cdot s_1$ crossed the boundary. Collecting thousands of rejected $z$ vectors lets an observer measure the shifted edges of the box and **recover the CA private key $s_1$**. |
+| **Trap 2: Nonce ($y$) Replay After Crash** | A node crashes or rolls back disk state and accidentally uses the same mask share $y_i$ to sign two different challenges $c \neq c'$. | Subtracting the two responses gives $z - z' = (c - c') \cdot s_1$, canceling $y$ completely and **exposing the private key in a single algebraic equation**. |
+
+QuantumTrust's threshold engine (`crates/qtn-mpc`, `crates/qtn-zk`, and `crates/qtn-node`) is purpose-built to eliminate both traps without relying on trusted hardware enclaves for correctness.
+
+---
+
+## 3. How QuantumTrust Threshold `ML-DSA-65` Works Step by Step
+
+```mermaid
+flowchart LR
+    subgraph Offline["1. Offline Pre-Baking (Before Requests Arrive)"]
+        DKG["Dealerless DKG\n(No node ever sees full key)"] --> PRE["16-Slot Nonce Bundle\n(Unbiased 20-bit masks y_0..y_15)"]
+    end
+
+    subgraph Online["2. Single-Round Online Signing"]
+        REQ["Finalized Order +\ndACME & CAA Proof"] --> WAL["128-Byte fsync WAL\n(Burn all 16 slots first)"]
+        WAL --> MPC["Private MPC Bound Check\n(Check z, r_0, hints in secret)"]
+        MPC -->|"Rejected slots stay sealed"| OPEN["Open Lowest Passing Slot\n(~97% bundle hit rate)"]
+        OPEN --> GATE["Independent FIPS 204\nVerification Release Gate"]
+    end
+
+    PRE --> WAL
+    GATE --> SIG["Standard 3,309 B\nML-DSA-65 Signature"]
+```
+
+### Step 1: Dealerless Key Generation (`DKG`)
+
+No "trusted dealer" ever creates the CA key and hands out pieces. During committee initialization:
+
+- Each member samples its own short lattice polynomial contribution and commits to it using `Poseidon2` over the 31-bit `KoalaBear` field (`DkgBind` STARK circuit in `crates/qtn-zk`).
+- Members exchange encrypted sub-shares over mutually authenticated post-quantum channels (`1-RTT` `FIPS 203 ML-KEM-768` + `FIPS 204 ML-DSA-65` + `ChaCha20-Poly1305`) and verify that every contributor's secret coefficients obey the exact FIPS 204 norm bound ($\eta = 4$).
+- The committee publishes the combined `1,952-byte` `ML-DSA-65` public key `pk = (rho, t_1)` while the secret vectors $(s_1, s_2)$ remain permanently fragmented inside each signer's encrypted vault.
+
+### Step 2: Offline 16-Slot Bundle Pre-Computation ("Pre-Baking the Masks")
+
+Waiting for 4–5 network round-trips every time rejection sampling fails would make WAN signing sluggish. Instead, signers do the heavy lifting **offline in the background** before any user asks for a signature:
+
+- Signers jointly pre-compute **bundles of 16 parallel nonce slots** (`SLOTS = 16`, zero-based indices `0..15`).
+- Each slot contains secret-shared, MAC-authenticated masks $y_m$ sampled uniformly across the exact 20-bit FIPS 204 interval $[-\gamma_1 + 1, \gamma_1]$, along with pre-computed high/low rounding helpers for $w = A \cdot y$.
+- Crucially, QuantumTrust applies **zero biased pre-filtering** on $w_0$ during preprocessing so the resulting signature distribution remains statistically faithful to FIPS 204.
+- Because each individual slot passes with ~19.6% probability, running 16 independent slots in parallel boosts the **single-bundle success rate to ~97%** ($1 - (1 - 0.196)^{16} \approx 96.9\%$). Almost every signature finishes on the very first bundle!
+
+### Step 3: Crash-Safe WAL Tombstones (Defeating Trap 2)
+
+When a finalized signing order arrives from the L1 BFT consensus chain:
+
+1. Each isolated `qtn-signer` process independently verifies the consensus finality proof, `dACME` multi-perspective domain attestations, `CAA` policy, and the exact X.509 `To-Be-Signed` (`TBS`) certificate bytes.
+2. **Before computing or releasing a single byte of signature share**, `qtn-signer` appends and `fsync`s a **128-byte fixed-frame Write-Ahead Log (`WAL`) tombstone** (`crates/qtn-node/src/signer_vault.rs`) marking that entire 16-slot bundle as permanently spent.
+3. If `fsync` fails, the vault immediately disables itself (`SIGNER_VAULT_POISONED`) and refuses to sign rather than risk nonce reuse. On restart after a power loss, any reserved or partially used bundle is retired automatically.
+
+### Step 4: Private MPC Bound Checking & Single-Winner Opening (Defeating Trap 1)
+
+Once the WAL tombstone is durable on disk:
+
+- Instead of broadcasting $z_{i,m}$ in the clear, the signers run a **private multi-party bound check** (`crates/qtn-mpc`, authenticated with hardware carryless-multiply `GF(2^128)` SPDZ MACs via ARM `vmull_p64` / x86 `pclmulqdq`).
+- Across all 16 slots simultaneously, the circuit checks the four exact FIPS 204 acceptance rules **without revealing $z_m$ or $r_{0,m}$**:
+  1. Response norm: $||z_m||_\infty < \gamma_1 - \beta$
+  2. Low-bits rounding margin: $||r_{0,m}||_\infty < \gamma_2 - \beta$
+  3. Hint norm bound: $||c \cdot t_0||_\infty < \gamma_2$
+  4. Total hint weight: $\text{weight}(h_m) \le \omega = 55$
+- **Rejected slots never open.** Their partial values stay masked and are erased from RAM, leaking **zero bits** of boundary information.
+- Only the **lowest-index passing slot** $m^* \in \{0..15\}$ is opened to assemble the winning $(c, z_{m^*}, h_{m^*})$ signature. If all 16 slots happen to reject (~3% probability), the ledger cleanly records a rejection receipt and moves to a fresh 16-slot bundle (up to a bounded renewal limit).
+- **Mandatory Release Gate**: Before returning the signature, the node runs an independent `fips204::ml_dsa_65::PublicKey::verify` check against the CA's public key. A malformed signature can never escape to a client or transparency log.
+
+---
+
+## 4. Accountable Committee Rotation & Slashing
+
+Real-world infrastructure operators upgrade hardware, rotate keys, and occasionally go offline. A decentralized CA must survive operator churn **without ever changing its Root or Issuing CA public key** (since root public keys are pinned inside browsers, operating systems, and trust stores for years).
+
+QuantumTrust pairs active MPC with **Plonky3 post-quantum STARK proofs** over the 31-bit `KoalaBear` prime field ($p = 2^{31} - 2^{24} + 1$, quintic extension $|\mathbb{F}_{p^5}| \approx 2^{154.94}$, `Poseidon2KoalaBear<16>` sponge, zero trusted setup):
+
+- **Public-Key-Invariant Resharing (`ReshareDealAir` & `ReshareAccAir`)**: Outgoing committee members re-split their secret shares to the incoming `(t', n')` roster and attach a zero-knowledge STARK proof (`HidingFriPcs`) showing that the re-dealt shares interpolate to the exact same CA key and stay strictly bounded (zero norm growth across arbitrarily many rotations).
+- **Deterministic Delivery Dispute Resolution**: Sub-shares are encrypted under each receiver's `FIPS 203 ML-KEM-768` transport key. If a dishonest dealer sends invalid ciphertext and blames the receiver, the on-chain judge deterministically replays `ML-KEM-768 Encaps_internal` against the committed ciphertext and slashes the dishonest party automatically.
+- **Liveness Without Unfair Penalties (`ExcludeSilent`)**: If a signer goes temporarily offline due to a network outage, the committee automatically routes around the silent member (`ExcludeSilent` roster selection). **Silence alone is never slashed** — bond slashing (`50%` burned + `50%` to `INSURANCE_POOL`) triggers *only* on cryptographically attributable malice (equivocation, invalid share proofs via `SignDisputeAir`, or forged pairwise masks).
+- **Mandatory Epoch Self-Test**: An incoming committee roster gains authority to sign live certificates *only* after passing an on-chain self-test (`QTN-RESHARE-SELFTEST-V1|`) verified against the unchanged CA public key.
+
+---
+
+## 5. Right-Sizing the Workload: MTC vs. Threshold `ML-DSA-65`
+
+A natural engineering question is: *"Can a 13-node MPC committee sign millions of web TLS certificates per day?"*
+
+It doesn't need to — because QuantumTrust stratifies workloads across two complementary post-quantum primitives:
+
+| Workload | Mechanism Used | Why It Fits |
+| :--- | :--- | :--- |
+| **High-volume public web HTTPS (`Track A`)** | **[Merkle Tree Certificates (`MTC`)](merkle-tree-certificates.md)** | Millions of leaf domain certificates carry **zero CA signatures** of their own; instead, they carry a `< 1 KB` Merkle inclusion proof into periodic cosigned subtree checkpoints. |
+| **Root / Issuing CA hierarchy, CRLs, `PQ-ICCSA` agent identities, & `Track B` enterprise X.509** | **Threshold `ML-DSA-65`** (`11-of-16` Root, `9-of-13` ICA) | Protects high-value CA lifecycle operations, revocation lists, mTLS/code-signing X.509 chains, and autonomous AI agent credentials where standard self-contained X.509v3 / FIPS 204 signatures are required. |
+
+---
+
+## 6. Key Parameters & Measured Performance
+
+| Parameter / Metric | Value in `qtn` | Notes |
+| :--- | :--- | :--- |
+| **Signature Standard** | NIST FIPS 204 `ML-DSA-65` | `1,952 B` public key · `3,309 B` signature |
+| **Lattice Security (Core-SVP)** | `182.2 bits` classical / `165.4 bits` quantum | NIST Security Category 3 ($q = 8{,}380{,}417$, $K=6, L=5, \eta=4, \gamma_1=2^{19}$) |
+| **Committee Quorums** | Root `11-of-16` ($f=5$) · ICA `9-of-13` ($f=4$) | BFT honest-majority committees (`MIN_L2_SIGNER_BOND_UQTN = 100 QTN`, 28-day cooldown) |
+| **Bundle Parallelism** | `16` slots (`SLOTS = 16`, indices `0..15`) | ~19.6% unbiased per-slot hit rate $\rightarrow$ **~97% single-bundle hit rate** |
+| **WAL Replay Protection** | `128-byte` fixed-frame `fsync` journal | Appended & synced before share release; retires incomplete slots on crash recovery |
+| **STARK Field & Hash** | `KoalaBear` ($2^{31}-2^{24}+1$, deg-5) + `Poseidon2` | `SignAndShareAir (B=2, n=13)` on M1 Pro (8 threads): `12.5 ms` trace · `1.49 s` full ZK prove · **`8.1 ms` verify** |
+
+---
+
+## 7. Try It Locally & Explore the Code
+
+You can run an isolated in-process active-MPC `ML-DSA-65` self-test (dealerless DKG $\rightarrow$ offline nonce preprocessing $\rightarrow$ private rejection check $\rightarrow$ independent `fips204` signature verification) on a normal laptop in seconds:
+
+```bash
+# 1. Run the standalone 3-of-5 active-MPC ML-DSA-65 ceremony self-test
+cargo run --release -p qtn-node --bin qtn-signer -- --mpc-self-test
+
+# 2. Run the lightweight multi-process threshold & ledger acceptance suite (16 GB RAM safe)
+python3 -B scripts/accept_threshold_light.py
+
+# 3. Query a threshold order or receipt proof on a running multi-node gateway
+cargo run --release -p qtn-cli -- threshold status --call-id 1 --url http://127.0.0.1:18880
+```
+
+### Codebase Map
+
+| Module | Role |
+| :--- | :--- |
+| [`crates/qtn-mpc/`](../crates/qtn-mpc/) | Pure-Rust threshold `ML-DSA-65` MPC engine: hardware `GF(2^128)` SPDZ MACs, `1-RTT` PQ AEAD transport, dealerless DKG, 16-slot offline preprocessing, and private FIPS 204 bound checking |
+| [`crates/qtn-zk/`](../crates/qtn-zk/) | Plonky3 `KoalaBear` STARK circuits: `MlDsaKoalaAir` (`DkgBind`, `NonceBind`, `SignAndShare`), `ReshareDealAir`, `ReshareAccAir`, `SignDisputeAir`, and `PairSeedDeriveAir` |
+| [`crates/qtn-node/src/signer_vault.rs`](../crates/qtn-node/src/signer_vault.rs) | Encrypted ping-pong `QTNVLT21` vault and `128-byte` `fixed::Journal` `fsync` WAL tombstones |
+| [`crates/qtn-node/src/signer_worker.rs`](../crates/qtn-node/src/signer_worker.rs) | Isolated `qtn-signer` worker enforcing consensus finality, `dACME`, `CAA`, and full `TBS` verification before releasing shares |
+| [`crates/qtn-core/src/threshold.rs`](../crates/qtn-core/src/threshold.rs) | On-chain `CommitteeEpochState`, rotation state machine, `ExcludeSilent` roster rules, and attributable slashing verifiers |
+
+---
+
+## 8. Current Prototype Boundaries & Mainnet Gates
+
+QuantumTrust documents its engineering maturity transparently (internal wire-protocol, storage-schema, and vault-format version headers will reset cleanly to `1` when the public testnet launches):
+
+1. **Three Execution Tiers Today**:
+   - **Single-Host Devnet Simulator (`qtn-core --serve --dev-single-host-direct-sign`)**: Derives deterministic test keys from `genesis_seed` in one process for fast local ACME/CLI integration testing — *never for production custody*.
+   - **Multi-Process Reference Stack (`qtn-validator` + `qtn-signer`)**: Runs isolated encrypted vaults, `128 B` WAL tombstones, and the active-security reference MPC backend (`qtn_mpc::active`).
+   - **128-Way Bit-Sliced High-Throughput Engine (`qtn_mpc::{offline,online}`)**: Implements high-throughput 128-way bit-sliced `HighBits`/`LowBits` arithmetic and is currently semi-honest; **converging `signer_worker` onto a single honest-majority malicious-secure bit-sliced engine** is an explicit pre-mainnet milestone.
+2. **STARK Soundness Basis**: Single-proof composite soundness across `qtn-zk` circuits reaches `128.83–134.45 bits` under the standard FRI capacity / proximity-gap conjecture employed by production Plonky3 deployments (corresponding to `~76 bits` under the unconditional provable Johnson bound $\log_2(1/\sqrt{\rho})$).
+3. **Hardware & Audit Prerequisites**: Before mainnet root generation, the stack requires cross-region WAN distributed DKG ceremonies, physical power-cut soak testing, FIPS 140-3 Level 3 HSM / hardware monotonic counter integration for Track A trust anchors, and an independent third-party cryptographic audit.

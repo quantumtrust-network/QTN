@@ -1,8 +1,8 @@
 # QuantumTrust Network (QTN) · 生态参与主体、治理边界与权责规范
 
-**[English](governance-and-roles.md) | [简体中文](governance-and-roles.zh-CN.md)** · [白皮书](whitepaper.zh-CN.md) · [协议与密码学蓝图](blueprint.zh-CN.md) · [用户与开发者指南](user-guide.zh-CN.md) · [AccountId 规范](account-id-design.zh-CN.md) · [API 参考](api-reference.md)
+**[English](governance-and-roles.md) | [简体中文](governance-and-roles.zh-CN.md)** · [白皮书](whitepaper.zh-CN.md) · [协议与密码学蓝图](blueprint.zh-CN.md) · [门限 ML-DSA-65](threshold-mldsa65.zh-CN.md) · [PQ-vetKD](pq-vetkd.zh-CN.md) · [MTC 证书](merkle-tree-certificates.zh-CN.md) · [用户与开发者指南](user-guide.zh-CN.md) · [AccountId 规范](account-id-design.zh-CN.md) · [API 参考](api-reference.md)
 
-> **版本**：v1.0（基于 `qtn v0.5.0` 协议基线）
+> **状态**：活跃开发基线（与 `qtn` 仓库当前代码实现一致；公开测试网启动时内部协议与存储版本号将统一重置为 `1`）
 > **适用范围**：`QuantumTrust Network` 主网上线后的多主体治理架构、链上密码学/经济学权责边界，以及对接公共浏览器根证书库（CCADB / Chrome CQRP / Mozilla / Apple）所需的链下法律契约映射。
 > **合规声明**：本文档为协议架构与治理机制设计规范，旨在对齐密码学状态机与行业标准（RFC 3647 / CA/B Forum BR / WebTrust / ETSI），不构成针对特定司法辖区的执业法律意见；主网正式法律文本须由基金会执业律师审定。
 
@@ -58,7 +58,7 @@ flowchart TB
 | **3. L1 验证与 dACME 节点商** | 区块终局出块与多 ASN 域名控制权核验 | 五池 **`35%`**（`VALIDATOR_POOL`）+ 底价汇率投票权 | 自质押与受托 `QTN`（**14 天**解押期，单商 `15%` 软顶） | 双签或伪造域名核验触发质押罚没 |
 | **4. MTC 归档与镜像共签方** | 透明树全量归档与 CQRP 独立第三方共签 | 五池 **`15%`** + 外部 CA 共签服务收入 | 质押保证金与高可用存储带宽 SLA | 扣减服务激励、移出受信任镜像见证集 |
 | **5. Web2 商业代付商** (`EAB Sponsors`) | 链下法币收单与企业级免持币接入渠道 | 链下法币服务差价与增值运维费（链上零特权） | 自购 `QTN` 库存、链下 KYC / 反欺诈与退单资金池 | 自行承担链下坏账；退回的 `received_gas` 不可二次转卖 |
-| **6. `QTN` 委托质押者** (`Delegators` / `Guardians`) | 网络经济安全资本供给方与可选守护人 | 按比例分得 L1 验证池奖励（无免费 `Gas`、无贿选权） | 锁定委托的 `QTN`（**14 天**解绑冷却） | 主网与所选验证者按比例共担罚没 *（`v0.5.0` 仅扣减验证者自质押）* |
+| **6. `QTN` 委托质押者** (`Delegators` / `Guardians`) | 网络经济安全资本供给方与可选守护人 | 按比例分得 L1 验证池奖励（无免费 `Gas`、无贿选权） | 锁定委托的 `QTN`（**14 天**解绑冷却） | 主网与所选验证者按比例共担罚没 *（当前原型仅扣减验证者自质押）* |
 | **7. 证书订户与应用调用方** (`Subscribers`) | 域名所有者、AI Agent 网络、加密应用 | 无许可签发、`pq_lock` 防降级、永久 **`0 Gas` 紧急吊销** | 预铸 `Gas` 成本、《订户协议》域名真实性与护钥义务 | 虚假申请、私钥泄露或违规用证将被强制吊销 |
 | **8. 依赖方与根库监管方** (`Relying Parties`) | 校验端（浏览器、服务网格、轻客户端） | 离线验签、CRL/MTC 查验、在保险规则内申请误签赔付 | 遵守《依赖方协议》的证书链、有效期与吊销核验义务 | 忽略已发布的 CRL 或过期高度导致的损失自行承担 |
 | **9. 核心研发与安全审计方** | 协议实现、形式化证明与 WebTrust 审计 | 创世团队 `18%`（1+4 年解锁）/ 生态基金 `35%` / 审计费 | 多年期代币锁仓（Cliff + 线性释放）与职业审计资质 | 代码缺陷致生态受损；审计失职吊销执业背书 |
@@ -84,22 +84,22 @@ flowchart TB
 
 L2 签名商直接托管根（`11-of-16`）、签发 CA（`9-of-13`）门限 `ML-DSA-65` 份额以及 `PQ-vetKD`（`9-of-13`）机密派生份额，承担全网最高的安全基线责任，因此享有五池中最高的 **`40%`** 分配权重。
 
-[协议 21](threshold-protocol-21.zh-CN.md) 规定每个密钥槽同时最多有一次待决换届，轮换序号单调递增。激活时复核资格。超时允许中止，处罚需有可独立验证并能归属事发届的证据。 持份者在锁定前联署确切的 MPC 名单。签名可验证且与历史输入绑定的错误份额证明或矛盾承诺可归责。沉默本身不受处罚。冻结名单中的成员联署自测授权。换届激活交易核销已终局的自测回执后，新届才能承接业务。逐人检查实际投票者和贡献者的质押。批次锁定不延长证据窗口。
+[Simplex 门限协议](threshold-protocol-21.zh-CN.md) 规定每个密钥槽同时最多有一次待决换届，轮换序号单调递增。激活时复核资格。超时允许中止，处罚需有可独立验证并能归属事发届的证据。 持份者在锁定前联署确切的 MPC 名单。签名可验证且与历史输入绑定的错误份额证明或矛盾承诺可归责。沉默本身不受处罚。冻结名单中的成员联署自测授权。换届激活交易核销已终局的自测回执后，新届才能承接业务。逐人检查实际投票者和贡献者的质押。批次锁定不延长证据窗口。
 
 - **权利清单**：
   1. **最高权重服务收益权**：按 `is_l2_signer = true` 账户的有效自质押比例，实时累积并提取 `SIGNER_POOL`（占基础排放 + 30 天 EMA 回流总额的 `40%`）质押奖励（`ClaimStakingRewards`）。
-  2. **故障闭锁（Fail-Closed）合规拒签权**：当待签请求缺少链上终局区块背书、违反 EKU 隔离、超出 `<= 100 天` 有效期红线，或 `PQ-vetKD` 请求未通过副本本地 Fiat-Shamir 短向量 MLWE 零知识证明校验时，节点必须且有权拒绝释放部分份额。
+  2. **故障闭锁（Fail-Closed）合规拒签权**：当待签请求缺少链上终局区块背书、同根 `QtnStateDb` 状态证明、EKU 隔离或 `<= 100 天` 有效期红线、8 小时内新鲜 CAA 证据，或 `PQ-vetKD` 请求缺少合法 `VetKdIdentityScope` 授权时，节点必须且有权拒绝释放部分份额。
 - **义务清单**：
   1. **28 天超长解押锁定期**：执行 **`28 天`（`L2_SIGNER_UNBOND_COOLDOWN_BLOCKS = 1,209,600` 块）** 解押冷却期（为 L1 节点的 2 倍，且不可被普通委托解押交易缩短），确保任何滞后暴露的违规签发或审计异常在取证期内仍可全额追溯罚没。
   2. **认证 HSM 托管与物理防篡改义务**：Track A 主网共签节点必须在经认证的 **FIPS 140-3 Level 3 HSM** 硬件安全模块内生成与运行签名密钥，满足双人控制（Dual Control）与机房审计要求。
-  3. **WAL 墓碑强制落盘与内存清零义务**：每次释放格密码预处理槽位或部分签名份额前，必须将单调递增的 WAL 墓碑日志执行 **`fsync` 物理落盘**，彻底杜绝宿主机崩溃重启引发随机数（Nonce）重用泄露私钥；被拒绝采样的中间槽位与临时掩码必须在内存中即时清零（`zeroize`）。
-  4. **在线率与分布式刷新义务**：维持预签名缓冲池（`PreSignatureStash`）水位充足，按协议周期参与无发牌方交互式 MPC 份额刷新（Share Refresh）。
+  3. **WAL 墓碑强制落盘与内存清零义务**：每次释放格密码预签名槽位或 `PQ-vetKD` 提取份额前，必须将单调递增的 WAL 墓碑（`qtn-signer` 采用 `128 B` `fixed::Journal` 定长帧，单机模拟器采用 `wal/replica-*.wal`）执行 **`fsync` 物理落盘**，杜绝崩溃重启导致随机数或扰动槽重用；被拒绝采样的中间槽位与临时掩码必须在内存中即时清零（`zeroize`）。
+  4. **在线率与分布式刷新义务**：维持预签名库存水位充足，通过 `112 × 4,096` `KoalaBear` `VetKdExtractShareAir` STARK 证明 `PQ-vetKD` 提取份额良构性，并按协议周期参与无发牌方交互式 MPC 份额刷新。
 
 ### 3.3 L1 PoS 验证者与多视角 dACME 校验节点商（`35%` `VALIDATOR_POOL`）
 
-L1 验证者负责 `43-of-64` 格密码快速 BFT 终局（`2.0 秒`墙钟槽位）与全球多网络视角域名控制权交叉核验（MPIC）。
+L1 验证者驱动 `43-of-64` 后量子 BFT 终局平面（`2.0 秒`墙钟槽位，多机 `qtn-validator` 运行带可归因 `ML-DSA-65` 投票的 Commonware `simplex` 共识），并承担全球多网络视角域名控制权交叉核验（MPIC）。
 
-> **原型现状（`v0.5.0`）**：L1 验证者尚未运行独立的网络守护进程，因此暂由 13 个 devnet 副本守护进程充当 dACME 证明者（用各自的 P2P 节点认证密钥签名，同一主机、同一解析器），这部分工作也不从 `VALIDATOR_POOL` 领取报酬。代码中证明者已是独立角色：每个 DNS 名称都要各自凑齐不同证明者的 BFT 法定数（`dacme_quorum()` = `n − ⌊(n − 1)/3⌋`，即 13 个中的 9 个），ICA 签名组也不会从证明者中选取。改由分布在独立 ASN 的 L1 验证者出具证明，是 Phase 1 的交付项。
+> **原型现状**：多主机 `qtn-validator` 守护进程已基于 Commonware `simplex` 独立运行，并按 `PublicGenesis` 中独立钉住的见证密钥核验 dACME 证据；在单机 `qtn-core` 模拟器中，暂由 13 个本机环回副本守护进程经单一解析器兼任 dACME 证明者（不从 `VALIDATOR_POOL` 额外领酬）。每个 DNS 名称均须凑齐不同证明者的独立 BFT 法定数（`dacme_quorum()` = `n − ⌊(n − 1)/3⌋`，即 13 个中的 9 个），且 ICA 签名组绝不从证明者集合中抽取。将实时域名核验分散至跨自治系统（Multi-ASN MPIC）仍是主网上线前置门槛。
 
 - **权利清单**：
   1. **出块终局与验证池收益权**：按 `locked_bond + delegated` 比例分得 `VALIDATOR_POOL`（`35%`）奖励，并可按公开费率向委托质押者收取节点运维佣金。
@@ -108,12 +108,12 @@ L1 验证者负责 `43-of-64` 格密码快速 BFT 终局（`2.0 秒`墙钟槽位
   1. **多视角域名核验（MPIC）与防 SSRF 义务**：必须从真实独立自治系统（ASN）发起 `HTTP-01`、`DNS-01`（含通配符与 CNAME 链解析）以及 `finalize` 前 **8 小时内（`CAA_MAX_AGE_SECS`）** 的 `RFC 8659 CAA` 强制复核；公网模式下严格阻断私网/回环 IP（防 SSRF），严禁共谋伪造域名核验结果。
   2. **真实随机熵与确定性算术义务**：出块节点必须注入高强度 **126-bit CSPRNG `block_entropy`**（接近 CA/B Forum 64-bit 下限的两倍）以生成不可预测序列号；严禁运行包含浮点运算或非确定性篡改的分叉客户端。
   3. **`0 Gas` 紧急吊销无条件放行义务**：对订户或根发起的证书吊销操作（`RevokeCert`）必须豁免出块限速并优先打包，严禁延迟、丢弃或勒索额外费用。
-  4. **反中心化约束**：受单运维商 `15%`（`OPERATOR_REWARD_CAP_BPS = 1_500`）奖励权重参考软上限约束 *（`v0.5.0` 仅预留常量，主网启用分发截断）*，且协议拒绝一切 `veToken` 锁仓贿选机制。
+  4. **反中心化约束**：受单运维商 `15%`（`OPERATOR_REWARD_CAP_BPS = 1_500`）奖励权重参考软上限约束 *（当前原型已预留常量，主网启用分发截断）*，且协议拒绝一切 `veToken` 锁仓贿选机制。
 
 ### 3.4 MTC-CT 归档节点与独立镜像共签方（`15%` 归档镜像池）
 
 - **权利清单**：享有五池中 **`15%`** 的归档与镜像共签激励；在向外部第三方 CA 提供去中心化后量子透明日志见证与独立共签（Cosigning-as-a-Service）时获取商业服务收益。
-- **义务清单**：独立拉取 `C2SP mtc-tlog` 瓦片与条目包，校验 RFC 9162 / IETF PLANTS（`draft-ietf-plants-merkle-tree-certs-09`）追加一致性证明及 Track A/B X.509 策略合规性（确认无树分叉 Split-View 后再签署 `"subtree/v1\n\0"` `CosignedSubtree` 独立第三方 `ML-DSA-65` 镜像共签，满足 Chrome CQRP 独立镜像规范）；长期高可用托管完整区块历史、静态 `8,192 B` 瓦片与双层 CRL 分发端点。
+- **义务清单**：独立拉取 `C2SP mtc-tlog` 瓦片与条目包，校验 RFC 9162 / IETF PLANTS（`draft-ietf-plants-merkle-tree-certs`）追加一致性证明及 Track A/B X.509 策略合规性（确认无树分叉 Split-View 后再签署 `"subtree/v1\n\0"` `CosignedSubtree` 独立第三方 `ML-DSA-65` 镜像共签，满足 Chrome CQRP 独立镜像规范）；长期高可用托管完整区块历史、静态 `8,192 B` 瓦片与双层 CRL 分发端点。
 
 ### 3.5 无许可 Web2 商业代付商（`EAB Sponsors`）
 
@@ -132,7 +132,7 @@ L1 验证者负责 `43-of-64` 格密码快速 BFT 终局（`2.0 秒`墙钟槽位
 
 - **权利清单**：自由持有、转移或销毁 `QTN` 自铸 `minted_gas`（零 `Gas` 余额但持有 `QTN` 的账户在调用 `BurnQtnForGas` 时享有内联自动多铸 `1 Gas` 手续费的防锁死保护）；通过 `DelegateStake` 将 `QTN` 委托给 L1 验证者按比例获取质押收益；被指定为 `SetGuardianRecovery` 守护账户时，可在约定条件下协助原账户完成凭证恢复。
 - **义务清单**：
-  1. **审慎择优与罚没共担义务**：委托质押须承受 **14 天**解绑冷却期；主网阶段若被委托的 L1 验证者因双签或作恶遭到 Slashing 罚没，委托人的质押份额按相同比例承担损失 *（`v0.5.0` 原型中 `slash_validator` 仅扣减验证者自身的 `locked_bond_uqtn` 与 `unbonding_uqtn`）*。
+  1. **审慎择优与罚没共担义务**：委托质押须承受 **14 天**解绑冷却期；主网阶段若被委托的 L1 验证者因双签或作恶遭到 Slashing 罚没，委托人的质押份额按相同比例承担损失 *（当前原型中 `slash_validator` 仅扣减验证者自身的 `locked_bond_uqtn` 与 `unbonding_uqtn`）*。
   2. **无免费额度搭便车特权**：质押 `QTN` 仅服务于网络安全与激励分配，**不产生任何每日免费 `Gas` 配额**，一切链上操作与证书签发均须公平消耗预铸 `Gas`。
   3. **守护权限诚实履职义务**：作为 Guardian 仅在账户控制人真实丢失设备且满足恢复规则时协助操作，不得违背委托意图行事。
 
@@ -156,7 +156,7 @@ L1 验证者负责 `43-of-64` 格密码快速 BFT 终局（`2.0 秒`墙钟槽位
 包括公共浏览器（Chrome、Firefox、Safari）以及在 Track B 中集成离线轻客户端校验器的 AI Agent、微服务网关与客户端软件。
 
 - **权利清单**：
-  1. **全离线/在线透明核验权**：免费获取根/签发 CA 证书链、滚动 MTC 树头、不足 `1 KB` 的默克尔包含证明（一亿活跃证书下约 `960 B`）、轻客户端账户状态证明（`GET /chain/account/{id}/proof`）以及双层 CRL（`/pki/crl.pem` 与 `/pki/root-crl.pem`）。
+  1. **全离线/在线透明核验权**：免费获取根/签发 CA 证书链、双轨 IETF PLANTS MTC 树头与 `8,192 B` 不可变 `C2SP tlog-tiles` 瓦片、不足 `1 KB` 的 0 签名 Landmark-Relative MTC 证明（`~300–812 B`，验签 `< 2 µs`）及 Standalone 协签证书、自验证 `QtnStateDb` 轻客户端证明（`GET /chain/account/{id}/proof`、`GET /rpc/cert/{smt_key_hex}/proof`）以及双层 CRL（`/pki/crl.pem` 与 `/pki/root-crl.pem`）。
   2. **误签保险索赔权**：若因节点恶意共谋或违规签发（Mis-issuance）导致依赖方在已尽完整核验义务的前提下仍遭受直接可证实损失，有权依据 CP/CPS 与《依赖方协议》在 **`INSURANCE_POOL`（上限为总流通量的 `5%`）** 额度内申请核定赔付。
 - **义务清单（《依赖方协议》免责前置条件）**：
   1. **完整密码学验签与有效期核查义务**：信任任何连接或载荷前，必须校验 `43-of-64` 终局签名或完整 X.509/MTC 签名链、核对 `notBefore` / `notAfter`（拒绝有效期 `> 100 天` 或 `finalized_block_height > expires_at_height` 的过期凭证），并严格检查 EKU 用途匹配。
@@ -186,7 +186,7 @@ L1 验证者负责 `43-of-64` 格密码快速 BFT 终局（`2.0 秒`墙钟槽位
 | 法律 / 合规文本 | 签约或约束对象 | 与链上协议参数的绑定点 |
 | :--- | :--- | :--- |
 | **1.《证书策略与认证业务声明》(CP / CPS)** | 基金会、CCADB 浏览器根库、审计师、全体节点与用户 | 按 RFC 3647 完整映射双轨根边界、纯 `serverAuth` EKU、`<= 100 天` 有效期、8h `CAA`、双层 CRL 与事件响应 SLA |
-| **2.《ACME 订户协议》(Subscriber Agreement)** | 基金会 ↔ 证书订户（含经由 EAB Sponsor 接入的客户） | 主网将挂载于 `GET /acme/directory` 的 `meta.termsOfService` URL *（`v0.5.0` 尚未输出该字段）*，开户时由订户 JWS 签名确认域名真实性与 `0 Gas` 即时吊销义务 |
+| **2.《ACME 订户协议》(Subscriber Agreement)** | 基金会 ↔ 证书订户（含经由 EAB Sponsor 接入的客户） | 主网将挂载于 `GET /acme/directory` 的 `meta.termsOfService` URL *（当前原型尚未输出该字段）*，开户时由订户 JWS 签名确认域名真实性与 `0 Gas` 即时吊销义务 |
 | **3.《依赖方协议》(Relying Party Agreement)** | 基金会 ↔ 浏览器、应用服务端、轻客户端依赖方 | 随根证书与 `/pki/*` 端点发布，确立验签、CRL/MTC 有效期核查前置义务及以 `INSURANCE_POOL` 为上限的有限责任条款 |
 | **4.《L2 硬件签名商托管与保密协议》(HSM Custody SLA)** | 基金会 ↔ Track A L2 法人签名商 | 在链上 28 天解押锁定期与质押罚没之外，锁定 FIPS 140-3 L3 HSM 物理环境审计配合义务与链下重大过失追偿责任 |
 

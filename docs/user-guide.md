@@ -1,10 +1,10 @@
-# QuantumTrust Network User & Developer Guide (`v0.5.0`)
+# QuantumTrust Network User & Developer Guide
 
-**[English](user-guide.md) | [简体中文](user-guide.zh-CN.md)** · [Whitepaper](whitepaper.md) · [Protocol Blueprint](blueprint.md) · [Governance & Roles](governance-and-roles.md) · [AccountId Spec](account-id-design.md) · [API Reference](api-reference.md)
+**[English](user-guide.md) | [简体中文](user-guide.zh-CN.md)** · [Whitepaper](whitepaper.md) · [Protocol Blueprint](blueprint.md) · [Threshold ML-DSA-65](threshold-mldsa65.md) · [PQ-vetKD](pq-vetkd.md) · [MTC Certificates](merkle-tree-certificates.md) · [Governance & Roles](governance-and-roles.md) · [AccountId Spec](account-id-design.md) · [API Reference](api-reference.md)
 
-> **Version & Security Boundary (`v0.5.0` — Devnet Prototype)**
-> `qtn-core v0.5.0` is a complete **single-host persistent local Devnet**: unified 16-byte `AccountId`, ACME v2 (`ML-DSA-65` + `ES256`, `HTTP-01` + wildcard `DNS-01`, `CAA`, `EAB` sponsorship), Track B `mTLS` / `PQ-ICCSA` / `PQ-vetKD`, `COSE_Sign1` Passkey transactions, staking rewards, replayable blocks, light-client account proofs and `qtn-cli`.
-> **It is a development prototype: never use it as a production TLS trust anchor or to hold real funds.** Threshold signing relies on an in-process **trusted dealer** (compromising the gateway compromises the keys; see [Blueprint §3.1](blueprint.md)). Multi-host BFT networking, malicious-secure distributed MPC DKG, P2P transport encryption (mTLS / `X25519MLKEM768`) and FIPS 140-3 Level 3 HSM integration are covered in [§7.3 Prototype Boundaries & Mainnet Roadmap](#73-prototype-boundaries--mainnet-roadmap).
+> **Development Prototype & Security Boundary**
+> This repository ships both the **single-host persistent ACME simulator** (`qtn-core --serve --dev-single-host-direct-sign`) and the **multi-process Commonware BFT & threshold stack** (`qtn-validator`, `qtn-signer`, `qtn-gateway`), alongside the zero-runtime-dependency `qtn-cli` tool covering unified 16-byte `AccountId`, ACME v2 (`ML-DSA-65` + `ES256`), dual-track IETF PLANTS Merkle Tree Certificates (`MTC`), Track B `PQ-ICCSA` / `mTLS`, Module-MP12 offline `PQ-vetKD`, and light-client state proofs.
+> **It is an unaudited development prototype: never use it as a production TLS trust anchor or to hold real funds.** In single-host simulator mode, all devnet keys derive deterministically from `genesis_seed`; internal storage/wire/vault version headers evolve during development and will reset to `1` at public testnet launch. See [§7.3 Three-Tier Maturity Status & Mainnet Roadmap](#73-three-tier-maturity-status--mainnet-roadmap).
 
 ---
 
@@ -24,33 +24,38 @@
 
 ### 1.1 Prerequisites
 
-- **Rust toolchain**: `rustc` / `cargo` (edition 2021; verified with `rustc 1.99.1`)
+- **Rust toolchain**: standard `rustc` / `cargo` (Rust 2021 edition)
 - **External Python verification (optional)**: Python 3.10+ with `cryptography>=50.0` (bundling **OpenSSL 4.1+** with `ML-DSA-65` support)
 
-### 1.2 Build & Test
+### 1.2 Build & Verify (16 GB RAM Safe Workflow)
+
+> **Workstation RAM Note**: Serialize `cargo` commands (`CARGO_BUILD_JOBS=1`) and avoid running unfiltered `cargo test --workspace` on 16 GB development laptops; reserve full multi-process stress suites for high-memory CI hosts and use `scripts/accept_threshold_light.py` or targeted `-- --test-threads=1` filters locally.
 
 ```bash
 git clone https://github.com/quantumtrust-network/qtn.git
 cd qtn
 
-# 1. Run all 138 cryptography, Plonky3 ZK-VSR, tokenomics, replay, fuzzing, DNS-01 and persistence tests
-cargo test --release --workspace --all-targets
+# 1. Fast workspace compile gate & build all 5 workspace binaries
+CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_BUILD_JOBS=1 cargo check --workspace --all-targets
+CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_BUILD_JOBS=1 cargo build --release --workspace --bins
 
-# 2. Build both binaries: the qtn-core node and the qtn-cli tool
-cargo build --release --workspace --bins
+# 2. (Optional) Run reproducible lattice/STARK security checks & lightweight threshold acceptance
+python3 -B scripts/verify_lattice_security.py
+python3 -B scripts/accept_threshold_light.py
 
-# 3. (Optional) Run the single-host PoS-BFT simulation and export certs_out/ certificates & MTC artifacts
+# 3. (Optional) Export sample certificates & MTC artifacts to certs_out/ and verify with OpenSSL 4.1+ & 16-stage ACME E2E
 ./target/release/qtn-core
-
-# 4. (Optional) Validate with an independent OpenSSL 4.1+ and the 16-stage end-to-end (E2E) suite
 pip install "cryptography>=50.0"
 python3 -B scripts/verify_openssl.py
 python3 -B scripts/e2e_acme_client.py
 ```
 
-The build produces two executables with zero external runtime dependencies:
-- `./target/release/qtn-core` — the unified node (PoS-BFT chain kernel, ACME v2 gateway, Chain RPC and the 13-node `COSE_Sign1` CBOR P2P cluster)
-- `./target/release/qtn-cli` — the user & developer CLI (key management, faucet, staking / transfers / reward claims, ICCSA, offline MTC and account-proof verification, `PQ-vetKD` encryption)
+The build produces five standalone executables:
+- `./target/release/qtn-core` — single-host PoS-BFT simulator, ACME v2 / C2SP MTC gateway, Chain RPC, and isolated local replica cluster
+- `./target/release/qtn-validator` — multi-host Commonware `simplex` L1 BFT validator with four-pillar `QtnStorageEngine`
+- `./target/release/qtn-signer` — isolated L2 threshold `ML-DSA-65` & `PQ-vetKD` signer (`--init-vault`, `--ceremony`, `--endorse-genesis`, `--worker`)
+- `./target/release/qtn-gateway` — stateless horizontal HTTP / RPC / C2SP tile edge proxy
+- `./target/release/qtn-cli` — zero-runtime-dependency user & developer CLI (strictly zero `commonware-*` dependencies)
 
 ### 1.3 Run a Persistent Local Devnet
 
@@ -89,7 +94,7 @@ BOB_ID=$(python3 -c 'import json; print(json.load(open("bob.json"))["account_id"
 ./target/release/qtn-cli status
 ./target/release/qtn-cli tx claim-rewards --key ./alice.json --cbor
 
-# Verify Alice's balance as a light client: account leaf -> Merkle path -> V7 state root -> 43-of-64 finality signature
+# Verify Alice's balance as a light client: account leaf -> Merkle path -> state root -> 43-of-64 finality signature
 ALICE_ID=$(python3 -c 'import json; print(json.load(open("alice.json"))["account_id"])')
 ./target/release/qtn-cli verify account-proof --id "$ALICE_ID"
 ```
@@ -118,7 +123,7 @@ QuantumTrust has no PoW mining. It uses **E-RoT (Equilibrium Root-of-Trust) serv
   - `15%` → MTC-CT archive & independent mirror co-signing pool
   - `7%` → compliance & audit treasury (`TREASURY_POOL`, hard cap `10%`, for Track A WebTrust/ETSI audits and HSMs)
   - `3%` → PKI mis-issuance insurance pool (`INSURANCE_POOL`, capped at **`5%`** of total supply; **overflow is burned automatically** and excluded from the EMA)
-  - Rewards are withdrawn with `tx claim-rewards` (`ClaimStakingRewards`); each reward pool balance always equals its total pending rewards plus a rounding carry. The prototype has no transaction to join the L2 signer tier yet, and the archive / treasury / insurance pools have no spending logic yet.
+  - Rewards are withdrawn with `tx claim-rewards` (`ClaimStakingRewards`); each reward pool balance always equals its total pending rewards plus a rounding carry. L2 signers register on-chain via `RegisterL2Signer`, while automated disbursements from the archive / treasury / insurance pools remain mainnet tasks.
 - **Risk-symmetric tiered staking and slashing (no veToken vote buying)**: self-bond (`bond`) and delegation (`delegate`) only secure PoS consensus and earn rewards; **they never grant free `Gas`**. L1 validator / delegation unbonding takes **14 days (`604,800` blocks)**; L2 threshold-HSM signers (`is_l2_signer = true`) take **28 days (`1,209,600` blocks)**. Slashed stake is split `50%` permanently burned + `50%` into the `INSURANCE_POOL`.
 
 #### Signing-capacity-anchored single-hop `Gas` & dual-layer oracle-free rates
@@ -149,7 +154,7 @@ QuantumTrust has no PoW mining. It uses **E-RoT (Equilibrium Root-of-Trust) serv
 
 - An account may first register a classical **`ES256` (NIST P-256, `COSE -7`)** key for compatibility with existing devices and ACME clients.
 - After adding an **`ML-DSA-65` (`COSE -49`, RFC 9964)** key and enabling `pq_lock = true`, classical `ES256` is **permanently rejected** for **every** state-changing operation (transfers, unbonding, issuance, rotation, adding new classical keys).
-- **Credential guards (`v0.5.0`)**:
+- **Credential guards**:
   - An existing credential id is **never overwritten**, the same public key can not be bound twice, and an account holds at most 16 credentials; ACME `keyChange` goes through the same guards as on-chain transactions;
   - `RevokePasskey` refuses to remove an account's **last credential**, and under `pq_lock = true` its **last `ML-DSA-65` credential**;
   - the credential invariants are re-checked after every transaction;
@@ -157,7 +162,7 @@ QuantumTrust has no PoW mining. It uses **E-RoT (Equilibrium Root-of-Trust) serv
 
 ### 2.4 Blocks, System Ops & Replayability
 
-- Every block carries its full user transactions plus the **system ops** (`SystemOp`: faucet, ACME account opening and welcome burn, EAB sponsor seeding, `AppendMtcLogEntry` height-8 tiled MTC log appends, certificate registry records, certificate ownership, identity bindings, revocations, `keyChange`, validator slashing) the gateway executed since the previous block. Both are committed by the **V8 state root** (`QTN-BLOCK-STATE-ROOT-V8|`); the gateway never mutates the ledger outside of blocks.
+- Every block carries its full user transactions plus the **14 typed `SystemOp` variants** (faucet, ACME account opening and welcome burn, EAB sponsor seeding, `AppendMtcLogEntry` height-8 tiled MTC log appends, certificate registry records, certificate ownership, identity bindings and superseding, revocations, `keyChange`, validator slashing, plus Simplex `Threshold` commands and `EnqueueGatewayOrder` orders). All are committed under the block state root (`QTN-BLOCK-STATE-ROOT-V8|`); the gateway never mutates the ledger outside of blocks.
 - `GET /chain/blocks` lists each block's system-op kinds in `system_op_kinds`; `GET /chain/block/{h}` returns the full block body while the block is still retained in memory (the latest 128 blocks).
 - `QuantumTrustChain::replay_block` re-executes blocks from the parent state and requires identical results. System ops are still authorized by the operator (they are not user-signed), and the replaying party needs the same genesis configuration.
 
@@ -176,7 +181,7 @@ The defaults are the **secure configuration**: public-DNS HTTP-01 (with SSRF blo
 | `--bind <IP:PORT>`           | `127.0.0.1:18880`            | Node HTTP listen address                                                                                    |
 | `--public-url <URL>`         | `http://<bind>`              | External base URL behind a reverse proxy (checked against the ACME JWS `url`; used for certificate AIA/CDP) |
 | `--dns-resolver <IP:PORT>`   | In public mode, the first `/etc/resolv.conf` nameserver is used for CAA | Enables RFC 8555 `dns-01` TXT lookups and RFC 8659 CAA checks (e.g. `1.1.1.1:53`) and unlocks wildcard `*.example.com`; answers are checked for source address and question section, with TCP fallback on truncation |
-| `--data-dir <PATH>`          | in-memory                    | Atomic CBOR persistence (`state.cbor` schema v17, `devnet_keys.cbor`, `vaults/{root,ica,mirrors}/`, `wal/replica-*.wal`) |
+| `--data-dir <PATH>`          | in-memory                    | Atomic CBOR persistence (`state.cbor`, `devnet_keys.cbor`, `vaults/{root,ica,mirrors}/`, `wal/replica-*.wal`) |
 | `--sponsor-eab <KID:SECRET>` | none                         | Registers an HS256 sponsor EAB key (repeatable)                                                             |
 | `--operator-token <TOKEN>`   | none (disabled unless `--dev`) | Operator bearer token (`Authorization: Bearer <TOKEN>`) gating administrative `POST /pki/mtc/advance-landmark` (`401`/`403` otherwise) |
 | `--mtc-landmark-interval-secs <SECS>` | `0` (disabled)      | Optional background periodic landmark advancement interval in seconds                                       |
@@ -231,8 +236,8 @@ acme.example.org {
 | :--------------------- | :--------------------: | :-------------------------- | :--------: | :--------------------------------------------------- |
 | `tls-server` (default) | 90 days (≤ 100-day limit) | pure `serverAuth`        |     no     | Standard `ML-DSA-65` X.509v3 HTTPS servers           |
 | `shortlived`           | 7 days (exactly 604,800 s) | pure `serverAuth`       |     no     | `ML-DSA-65` X.509v3 BR short-lived + ARI renewal     |
-| `mtc`                  | 7 days (Track A `<PEN>.1`) | pure `serverAuth`       |     no     | IETF PLANTS `draft-09` Standalone + 0-sig Landmark MTC (`log 1..=32768`) |
-| `mtc-track-b`          | 7 days (Track B `<PEN>.2`) | `serverAuth`/`clientAuth`|   **yes**  | Sovereign Track B IETF PLANTS `draft-09` MTC (`log 32769..=65535`) |
+| `mtc` (`mtc-track-a`)  | 7 days (Track A `<PEN>.1`) | pure `serverAuth`       |     no     | IETF PLANTS Standalone + 0-sig Landmark MTC (`log 1..=32768`) |
+| `mtc-track-b`          | 7/90 days (Track B `<PEN>.2`) | `serverAuth`/`clientAuth`|   **yes**  | Sovereign Track B IETF PLANTS MTC (`log 32769..=65535`) |
 | `tls-client`           |        90 days         | pure `clientAuth`           |   **yes**  | Track B client / Agent X.509v3 authentication        |
 | `mtls`                 |        90 days         | `serverAuth` + `clientAuth` |   **yes**  | Track B microservice / SPIFFE mutual TLS (not for public browsers) |
 
@@ -291,40 +296,41 @@ Re-binding (rotation or a domain transfer) revokes the old record as `superseded
 
 ```bash
 # 1. Register an Agent credential (the linked ACME kid is created and cached automatically)
-#    agent://planner.dmsg.net/v1 needs an ACME validation of planner.dmsg.net by this account;
-#    without DNS validation use urn:dmsg:planner:v1 or qtn://<your AccountId>/planner instead
+#    agent://planner.dmsg.net/core needs an ACME validation of planner.dmsg.net by this account;
+#    without DNS validation use urn:dmsg:planner or qtn://<your AccountId>/planner instead
 ./target/release/qtn-cli iccsa register \
   --key ./alice.json \
-  --uri "agent://planner.dmsg.net/v1" \
+  --uri "agent://planner.dmsg.net/core" \
   --spki-hash "1111111111111111111111111111111111111111111111111111111111111111"
 
 # 2. Query the credential and its SMT inclusion proof (public)
-./target/release/qtn-cli iccsa get --uri "agent://planner.dmsg.net/v1"
+./target/release/qtn-cli iccsa get --uri "agent://planner.dmsg.net/core"
 
 # 3. Rotate the key (owner account only; the old record is superseded)
 ./target/release/qtn-cli iccsa rotate \
   --key ./alice.json \
-  --uri "agent://planner.dmsg.net/v1" \
+  --uri "agent://planner.dmsg.net/core" \
   --spki-hash "2222222222222222222222222222222222222222222222222222222222222222"
 
 # 4. Revoke the credential (rolls the MTC tree head)
 ./target/release/qtn-cli iccsa revoke \
   --key ./alice.json \
-  --uri "agent://planner.dmsg.net/v1" \
+  --uri "agent://planner.dmsg.net/core" \
   --reason 1
 ```
 
 When verifying `PQ-ICCSA` credentials offline, require a fresh consensus proof (by default at most 1,800 blocks, about 1 hour old) so stale historical state is not accepted.
 
-### 5.2 IETF PLANTS Merkle Tree Certificates (`draft-09`) & `C2SP mtc-tlog` Verification
+### 5.2 IETF PLANTS Merkle Tree Certificates & `C2SP mtc-tlog` Verification
 
 ACME orders with `profile: "mtc"` (Track A `<PEN>.1`, `log_number 1..=32768`) or `profile: "mtc-track-b"` (Track B `<PEN>.2`, `log_number 32769..=65535`) append a canonical `MTCLogEntry` into the height-8 (`8,192 B` immutable tile) `C2SP mtc-tlog` store, immediately return a **Standalone MTC** (`id-alg-mtcProof = 1.3.6.1.5.5.7.6.67`, co-signed by the CA Cosigner + `>= 2` independent Mirror Cosigners) with `Link: <.../acme/cert/{id}/landmark>; rel="acme-optional-alternate"`, and serve a **0-signature Landmark-Relative MTC** (`HTTP 202 Accepted` + `Retry-After` -> `HTTP 200 OK`) once the next Landmark advances:
 
 ```bash
-# Fetch dual-track MTC tree-head metadata, unsigned RFC 9925 MTC CA trust anchor, cosigner roster & C2SP landmarks
+# Fetch dual-track MTC tree-head metadata, unsigned RFC 9925 MTC CA trust anchor, cosigner roster, checkpoint & C2SP landmarks
 ./target/release/qtn-cli mtc tree-head --out ./tree_head.json
 ./target/release/qtn-cli mtc ca --track track-a --out ./track_a_ca.pem
 ./target/release/qtn-cli mtc cosigners --track track-a --out ./track_a_cosigners.json
+./target/release/qtn-cli mtc checkpoint --track track-a --out ./checkpoint.txt
 ./target/release/qtn-cli mtc landmarks --track track-a --out ./landmarks.txt
 
 # Mandatory clock-anchored 12-step verifier (pinned --ca and --cosigners required; verifies Standalone CA + >=2 Mirror Cosigners OR 0-sig Landmark-Relative MTC)
@@ -367,7 +373,7 @@ Senders encrypt **100% offline** in `~30 µs` (**0 STARK proofs, 0 Gas, 0 RPC ca
 
 ### 5.4 Light-Client Account Proofs
 
-`GET /chain/account/{id}/proof` returns the account's canonical CBOR, its `V8StateProof` inclusion proof under `QTN-STATE-V8|ACCT|`, the latest `V8` block header fields (`stateRootHex`, `blockMmbRootHex`, `ctMmbRootHex`), the `BlockFinality` signature and the consensus public key. `qtn-cli` checks, in order: account leaf encoding → `V8` Merkle path to `state_root` → recomputed `QTN-BLOCK-STATE-ROOT-V8` → `43-of-64` signature.
+`GET /chain/account/{id}/proof` returns the account's canonical CBOR, its `V8StateProof` inclusion proof under `QTN-STATE-V8|ACCT|`, the latest block header fields (`stateRootHex`, `blockMmbRootHex`, `ctMmbRootHex`), the `BlockFinality` signature and the consensus public key. `qtn-cli` checks, in order: account leaf encoding → `V8` Merkle path to `state_root` → recomputed `QTN-BLOCK-STATE-ROOT-V8` → `43-of-64` signature.
 
 ```bash
 # First use: obtain the consensus public-key digest from a trusted channel (genesis file / operator announcement) and pin it
@@ -385,6 +391,7 @@ Global flag: `--url <URL>` (default `http://127.0.0.1:18880`). On Unix, key file
 
 | Command               | Purpose                                            | Key arguments                                                                                        |
 | :-------------------- | :------------------------------------------------- | :--------------------------------------------------------------------------------------------------- |
+| `threshold`           | Submit or inspect Simplex threshold orders (`order` / `status`) | `order --cbor-file <f>` or `status --call-id <id> [--validator-keys <json> --chain-id <id>]` |
 | `keygen`              | Create an `ML-DSA-65` or `ES256` key file          | `--alg mldsa65\|es256 --out <file> [--cred-id <id>] [--prefix/--suffix <pat>]`                       |
 | `status`              | Chain height, slot clock, E-RoT emission/burns, the five pools and reward balances, P2P liveness | `[--url <url>]`                                                    |
 | `reserve-votes`       | Validators' `r_reserve` votes and the stake-weighted median | `[--url <url>]`                                                                             |
@@ -392,7 +399,7 @@ Global flag: `--url <URL>` (default `http://127.0.0.1:18880`). On Unix, key file
 | `account`             | `QTN`/`Gas` balances, pending rewards, nonce, delegations and keys | `--key <file>` or `--id <22-b64url>` (`--id=-xxx` supported)                         |
 | `vanity`              | Multi-threaded vanity `AccountId` mining with no private key | `--key <file>` or `--alg <alg> --pubkey <hex>`, with `--prefix/--suffix [--ignore-case] [--threads N]` |
 | `blocks`              | Paginated finalized block summaries (incl. system-op kinds) | `[--from 0] [--limit 20]`                                                                   |
-| `audit-smt`           | Export every transparency-log SMT record and revocation date | `[--url <url>]`                                                                            |
+| `audit-smt`           | Export every certificate registry record and revocation date | `[--url <url>]`                                                                            |
 | `tx burn-gas`         | Burn `QTN` one-way into `minted_gas` (can mint for others) | `--key <f> --gas <UNITS> [--to <22-b64url>] [--max-qtn <QTN>] [--slippage-bps 1250] [--cbor]` |
 | `tx transfer-gas`     | Single-hop transfer `minted_gas → received_gas`    | `--key <f> --to <22-b64url> --gas <UNITS> [--cbor]`                                                  |
 | `tx set-reserve-rate` | Validator Passkey vote on the next epoch's `r_reserve` | `--key <f> --rate <QTN> [--cbor]` (no SSH, no restart)                                           |
@@ -408,9 +415,9 @@ Global flag: `--url <URL>` (default `http://127.0.0.1:18880`). On Unix, key file
 | `tx set-guardian`     | Set or clear the recovery guardian account         | `--key <f> --guardian <22-b64url\|none> [--cbor]`                                                    |
 | `tx register-account` | Open a new on-chain account from your own balance (no new issuance; PoP attached) | `--key <f> --new-key <f2> [--bond <QTN>] [--liquid <QTN>] [--pq-lock] [--cbor]`         |
 | `iccsa`               | `register` / `rotate` / `get` / `revoke`           | See [§5.1](#51-ai-agent-pq-iccsa-credential-lifecycle)                                               |
-| `mtc`                 | `tree-head` / `ca` / `cosigners` / `landmarks` (`--cbor`) | See [§5.2](#52-ietf-plants-merkle-tree-certificates-draft-09--c2sp-mtc-tlog-verification)            |
-| `mtc-verify`          | Clock-anchored 12-step IETF PLANTS `draft-09` verifier | `--cert <pem> --ca <pem> --cosigners <json>` (or explicit `--allow-unpinned`)                         |
-| `vetkd`               | `encrypt` / `extract-key` / `decrypt` / `derive`   | See [§5.3](#53-module-mp12-true-offline-pq-vetkd-fo-ind-cca2) (`--mpk` offline or `--url`)           |
+| `mtc`                 | `tree-head` / `ca` / `cosigners` / `checkpoint` / `landmarks` (`--cbor`) | See [§5.2](#52-ietf-plants-merkle-tree-certificates--c2sp-mtc-tlog-verification)            |
+| `mtc-verify`          | Clock-anchored 12-step IETF PLANTS verifier        | `--cert <pem> --ca <pem> --cosigners <json>` (or explicit `--allow-unpinned`)                         |
+| `vetkd`               | `keygen-tpk` / `encrypt` / `extract-key` / `recover-key` / `decrypt` / `derive` | See [§5.3](#53-module-mp12-true-offline-pq-vetkd-fo-ind-cca2) (`--mpk` offline or `--url`)           |
 | `verify`              | Offline cryptographic checks: `cert` / `mtc` / `account-proof` | `--cert`/`--issuer`, `--cert --ca --cosigners`, or `--id`/`--proof` `[--consensus-pk-digest <hex>]` |
 
 > **Browser WebAuthn / platform Passkeys are not supported yet**: `POST /chain/tx` verifies a standard RFC 9052 `COSE_Sign1` that directly wraps `SignedPasskeyTx::signing_digest()` (`external_aad = "QTN-COSE-TX-V5|" || chain_id || sender || nonce`). A real browser or phone Passkey (`navigator.credentials.get()`, Face ID / Touch ID) signs `authenticatorData || SHA256(clientDataJSON)` and can not produce this signature. Integration needs a future WebAuthn wrapper that places `signing_digest()` in the `challenge`, plus a chain-side verification branch for `authenticatorData || SHA256(clientDataJSON)`. ML-DSA signatures use the context `webauthn-cose-49-mldsa65-rfc9964`; interoperability with generic COSE implementations is still to be confirmed.
@@ -424,7 +431,7 @@ Global flag: `--url <URL>` (default `http://127.0.0.1:18880`). On Unix, key file
 ```text
 <data-dir>/
 ├── devnet_keys.cbor      # 0600, atomic; 32-byte genesis seed + public CA/attestor metadata (NEVER for production!)
-├── state.cbor            # atomic (.tmp + fsync + rename) RFC 8949 canonical CBOR full snapshot (schema_version = 17)
+├── state.cbor            # atomic (.tmp + fsync + rename) RFC 8949 canonical CBOR full snapshot (version-guarded)
 ├── vaults/
 │   ├── root/replica-*.cbor   # isolated 11-of-16 Root CA replica vaults (no private shares in gateway memory)
 │   ├── ica/replica-*.cbor    # isolated 9-of-13 Issuing CA replica vaults + presignature slot shares
@@ -435,8 +442,8 @@ Global flag: `--url <URL>` (default `http://127.0.0.1:18880`). On Unix, key file
     └── replica-13.wal
 ```
 
-- On restart the node reads `state.cbor` (schema `v17`, strictly rejecting older schema versions cleanly), restores the dual-track IETF PLANTS height-8 tiled logs and checkpoints, and validates `ct_mmb_root`, credential invariants and reward-pool conservation. Each Root/ICA replica and external Mirror Cosigner loads its isolated vault + `wal/replica-*.wal` (or 128-byte `fixed::Journal` in `qtn-signer`) and **strictly rejects any replay or overwrite of a consumed `bundle_id` or `vetkd_session_id`**, then refills fresh presignature bundles from `next_bundle_id` with the OS CSPRNG.
-- Memory and disk are bounded: the latest 128 full blocks, 65,536 block summaries, 65,536 syscall receipts and 256 SMT-root consensus signatures are kept, and the RPC anti-replay nonce window is `2^16`.
+- On restart the node reads `state.cbor` (strictly rejecting incompatible schema headers cleanly), restores the dual-track IETF PLANTS height-8 tiled logs and checkpoints, and validates `ct_mmb_root`, credential invariants and reward-pool conservation. Each Root/ICA replica and external Mirror Cosigner loads its isolated vault + `wal/replica-*.wal` (or 128-byte `fixed::Journal` in `qtn-signer`) and **strictly rejects any replay or overwrite of a consumed `bundle_id` or `vetkd_session_id`**, then refills fresh presignature bundles from `next_bundle_id` with the OS CSPRNG.
+- Memory and disk are bounded: the latest 128 full blocks, 65,536 block summaries, 65,536 syscall receipts and 256 consensus signatures are kept in the single-host simulator, and the RPC anti-replay nonce window is `2^16`.
 - The built-in HTTP client of `qtn-cli` speaks plain `http://` only; behind a production `https://` reverse proxy use `curl` or a local TLS tunnel.
 
 ### 7.2 Prometheus Metrics (`GET /metrics`)
@@ -459,7 +466,7 @@ Global flag: `--url <URL>` (default `http://127.0.0.1:18880`). On Unix, key file
 
 ### 7.3 Three-Tier Maturity Status & Mainnet Roadmap
 
-`qtn v0.5.0` cleanly distinguishes **three deployment & security tiers**:
+The current codebase cleanly distinguishes **three deployment & security tiers**:
 1. **Single-host ACME simulator (`qtn-core --serve --dev-single-host-direct-sign`)**: runs Root (`11-of-16`), ICA (`9-of-13`), `PQ-vetKD` (`9-of-13`) and external HTTP `MtcMirrorCosignerDaemon` services over isolated per-replica vaults (`vaults/{root,ica,mirrors}/`, zero private shares in gateway structs) on one machine for rapid local ACME / CLI integration testing.
 2. **Multi-process BFT & Threshold stack (`crates/qtn-node` + `crates/qtn-mpc` + `crates/qtn-zk`)**: runs independent `qtn-validator` (Commonware `simplex` + attributable `ML-DSA-65` votes + four-pillar `QtnStorageEngine`), `qtn-signer` (`--ceremony` dealerless MPC DKG / `--worker` encrypted vault + `128 B` `fixed::Journal` WAL + streamed `VetKdExtractShareAir` witnesses) and stateless `qtn-gateway` daemons over `X25519 + ML-KEM-768 + ML-DSA-65` PQ-hybrid P2P transport.
 3. **Remaining Mainnet Launch Gates (Not Yet Production-Certified)**:

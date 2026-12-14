@@ -1,8 +1,8 @@
 # QuantumTrust Network Unified `AccountId` Specification
 
-**[English](account-id-design.md) | [简体中文](account-id-design.zh-CN.md)** · [Whitepaper](whitepaper.md) · [Protocol Blueprint](blueprint.md) · [Governance & Roles](governance-and-roles.md) · [User Guide](user-guide.md) · [API Reference](api-reference.md)
+**[English](account-id-design.md) | [简体中文](account-id-design.zh-CN.md)** · [Whitepaper](whitepaper.md) · [Protocol Blueprint](blueprint.md) · [Threshold ML-DSA-65](threshold-mldsa65.md) · [PQ-vetKD](pq-vetkd.md) · [MTC Certificates](merkle-tree-certificates.md) · [Governance & Roles](governance-and-roles.md) · [User Guide](user-guide.md) · [API Reference](api-reference.md)
 
-This document is the canonical specification for **QuantumTrust `AccountId`** (`qtn-core v0.5.0`, `STORAGE_SCHEMA_VERSION = 16`).
+This document is the canonical specification for **QuantumTrust `AccountId`** (`qtn-core`).
 
 ---
 
@@ -14,7 +14,7 @@ The implementation enforces six protocol-level invariants:
 
 - **I-1 (Single Namespace)**: There is only one account identifier format across chain state, HTTP/CBOR RPC, and ACME v2 gateways.
 - **I-2 (Strict Three-Way Bijection)**: Raw bytes (`[u8; 16]`), unsigned integer (`u128`), and the canonical 22-character Base64URL string form an exact 1-to-1 bijection. No two distinct strings decode to the same `AccountId`.
-- **I-3 (Big-Endian Order Isomorphism)**: `a.to_bytes() < b.to_bytes()` $\iff$ `a.to_u128() < b.to_u128()`. All consensus ordering (`BTreeMap`, `accounts_root`, KV storage) uses this numeric/byte order.
+- **I-3 (Big-Endian Order Isomorphism)**: `a.to_bytes() < b.to_bytes()` $\iff$ `a.to_u128() < b.to_u128()`. All deterministic in-memory ordering (`BTreeMap`, `OverlayMap`, range scans) uses this numeric/byte order, while unified active state keys hash as `Sha256("QTN-STATE-V8|ACCT|" || id_bytes)` inside `state_root`.
 - **I-4 (Reserved System Range)**: All values in `0..=u32::MAX` are permanently reserved for the protocol and cannot be registered by users.
 - **I-5 (Verifiable Derivation & Proof of Possession)**: Every user account MUST be derived from `derive_account_id(alg, canonical_pk, nonce: u128)`, be outside the reserved range, be unoccupied, and prove private key possession (`COSE_Sign1` PoP for on-chain `RegisterAccount`, or JWS signature for ACME `new-account`).
 - **I-6 (Permanent Occupancy & Key Decoupling)**: Once registered, an `AccountId` never changes across key rotations or post-quantum upgrades, and is never deleted or recycled.
@@ -34,7 +34,7 @@ An `AccountId` is a fixed-width **128-bit (16-byte)** identifier with three equi
 | **Canonical String** | ASCII `str` | **22 characters** | **RFC 4648 §5 Base64URL, no `=` padding** | URLs & ACME `kid`, JSON fields, CLI flags, `vetKD` identity prefix, QR codes, logs |
 
 **Why Big-Endian?**
-1. Byte lexicographic order matches `u128` numeric order directly (`BTreeMap`, KV range scans, `accounts_root`).
+1. Byte lexicographic order matches `u128` numeric order directly (`BTreeMap`, `OverlayMap`, and deterministic KV range scans).
 2. The reserved range `0..=u32::MAX` zeroes the high **12 bytes (96 bits)**. Since $96 = 16 \times 6$ divides 6 evenly, **every system reserved ID begins with exactly `AAAAAAAAAAAAAAAA` (16 `'A'` characters)** in Base64URL.
 3. Vanity prefixes such as `PANDA...` align left-to-right with the most significant bytes (`bytes[0..]`).
 
@@ -229,7 +229,7 @@ flowchart LR
 
 ### 5.1 On-Chain `AccountState` (Single Source of Truth)
 
-Stored in `QuantumTrustChain.accounts: BTreeMap<AccountId, AccountState>` and committed under the `QTN-STATE-V8|ACCT|` namespace of the unified `V8` state root (`state_root`), so a light client can verify inclusion or exclusion of one account against a finalized block (`GET /chain/account/{id}/proof`, `qtn-cli verify account-proof`):
+Stored in `QuantumTrustChain.accounts: BTreeMap<AccountId, AccountState>` and committed under the `QTN-STATE-V8|ACCT|` namespace of the unified state root (`state_root`), so a light client can verify inclusion or exclusion of one account against a finalized block (`GET /chain/account/{id}/proof`, `qtn-cli verify account-proof`):
 
 - **Identity & Auth**: `account_id` (`AccountId`), `credentials` (`BTreeMap<cred_id, PasskeyCredential>`), `pq_lock` (`bool`, irreversible quantum ratchet blocking `ES256` across **both** L1 transactions and ACME requests), `key_epoch` (`u64`), `tx_nonce` (`u64`), `guardian_account` (`Option<AccountId>`, non-self, non-reserved).
 - **Four-State Balances & Tiered Staking (`1 QTN = 1_000_000 uQTN`)**: `liquid_uqtn`, `locked_bond_uqtn`, `delegated_uqtn`, `unbonding_uqtn` + `unbond_unlock_height`, plus `is_l2_signer: bool` (CBOR key `14`: **14-day** cooldown for L1 validators/delegators, **28-day** cooldown for L2 threshold-HSM signers).
@@ -257,7 +257,7 @@ Because ACME JWS verification reads `credentials[active_cred_id]` and `pq_lock` 
   - `POST /acme/acct/{22-b64url}` and `POST /acme/acct/{22-b64url}/orders`
   - ACME `kid`: `{base_url}/acme/acct/{22-b64url}`
 - **Certificate & URI ownership**: `chain.cert_owners` (`serial_be -> AccountId`), `chain.identity_registry` (`identity_uri -> IdentityRegistration`), `cert_id_to_account`, `AcmeOrder.account_id`, and `AcmeAuthz.account_id` all store `AccountId` directly.
-- **`PQ-vetKD` identity binding**: Both on-chain `CallAppVaultDerive` and gateway `POST /pki/vetkd/derive` bind the full 128-bit `AccountId`: `"{22-char-b64url}:{identity_suffix}"`.
+- **`PQ-vetKD` identity binding**: `DeriveVetKdIdentityKey` and `POST /pki/vetkd/derive` bind scoped identities via `VetKdIdentityScope` — `AccountPrivate { owner }` (`"self:{22-char-b64url}"` + `sub_identity`, authorized exclusively by `owner`), `VerifiedDomain { identity_uri }` (`"dacme:{identity_uri}"`, authorized by corroborated DNS / `IdentityRegistry` ownership), and `TimeLock { unlock_height }` (`"timelock:{unlock_height}"`, permissionless once `height >= unlock_height`), while retaining legacy `CallAppVaultDerive` (`"{22-char-b64url}:{identity_suffix}"`) compatibility.
 - **Web2 EAB Sponsors**: Sponsors are standard registered user accounts (`AccountId > u32::MAX`) mapped from EAB `kid -> AccountId` (configured explicitly or derived via `derive_account_id(ML-DSA-65, pk, 0)` on devnet genesis).
 
 ### 5.4 Registration & Mandatory Proof of Possession (PoP)
@@ -324,17 +324,20 @@ sequenceDiagram
 | `QTN-ACCOUNT-POP-V5\|` | `RegisterAccount` `COSE_Sign1` PoP payload digest |
 | `QTN-COSE-POP-V5\|` | `RegisterAccount` `COSE_Sign1` PoP `external_aad` |
 | `QTN-ACCT-V6\|` | `AccountState::canonical_hash()` |
-| `QTN-STATE-V8\|<NS>\|` | Unified 15-namespace `QtnStateDb` / `V8` hashed state keys ([RFC-002](storage-architecture-rfc.md)) |
-| `QTN-STATE-ROOT-V8\|` | Standalone `V8` state root binding `(leaf_count, merkle_root)` |
-| `QTN-STATE-LEAF-V8\|` / `QTN-STATE-NODE-V8\|` | Standalone `V8` binary Merkle leaf & internal node domain tags (`state_delta.rs`) |
+| `QTN-STATE-V8\|<NS>\|` | Unified 15-namespace `QtnStateDb` hashed state keys ([RFC-002](storage-architecture-rfc.md)) |
+| `QTN-STATE-ROOT-V8\|` | Standalone state root binding `(leaf_count, merkle_root)` |
+| `QTN-STATE-LEAF-V8\|` / `QTN-STATE-NODE-V8\|` | Standalone binary Merkle leaf & internal node domain tags (`state_delta.rs`) |
 | `QTN-PASSKEY-TX-V5\|` | `SignedPasskeyTx::signing_digest()` |
 | `QTN-COSE-TX-V5\|` | `SignedPasskeyTx` `COSE_Sign1` `external_aad` |
 | `QTN-SYSTEM-OP-V7\|` | `SystemOp::digest()` (gateway-executed system operation) |
 | `QTN-SYSTEM-OPS-ROOT-V7\|` | `compute_system_ops_root()` (a block's system-op journal) |
 | `QTN-GATEWAY-OP-V7\|` | Unified gateway fee settlement digest |
 | `QTN-TX-SERIAL-V7\|` | `derive_serial_16(block_entropy, tx_index)` (threshold X.509 serials) |
+| `QTN-BLOCK-ACCOUNTING-V8\|` | Per-block E-RoT emission, burn-recycling, and five-pool accounting root (`block.rs`) |
 | `QTN-BLOCK-STATE-ROOT-V8\|` | `FinalizedPublicBlock::compute_state_root()` |
 | `QTN-BLOCK-HEADER-V8\|` | `FinalizedPublicBlock::header_hash()` |
+| `QTN-MTC-DUAL-TRACK-ROOT-V3\|` | Dual-track IETF PLANTS height-8 tiled transparency commitment (`ct_mmb_root`) |
+| `QTN-THRESHOLD-21\|` | Length-prefixed SHA3-256 domain envelope for Simplex threshold protocol orders, votes, and evidence |
 | `QTN-SIG-SHARE-V1\|` | `WireSigShareBundle` replica `COSE_Sign1` `external_aad` |
 | `QTN-WIRE-SIG-SHARE-DIGEST-V1\|` | `WireSigShareBundle::canonical_digest()` (signed payload & equivocation proof) |
 | `QTN-SLOT-MASK-V1\|` | `WireSlotMaskOpening` replica `COSE_Sign1` `external_aad` |
@@ -347,8 +350,8 @@ sequenceDiagram
 | `QTN-ZK-RESHARE-DEAL-FS-V2\|` | Plonky3 `ReshareDealAir` Fiat-Shamir challenge seed (`crates/qtn-zk`) |
 | `QTN-ZK-RESHARE-ACC-FS-V2\|` | Plonky3 `ReshareAccAir` Fiat-Shamir challenge seed (`crates/qtn-zk`) |
 | `QTN-ZK-SIGN-DISPUTE-FS-V1\|` | Plonky3 `SignDisputeAir` Fiat-Shamir challenge seed (after committing `C_Q`) |
-| `QTN-ZK-FS-XOF-V1\|` | `FsChallengeStream` SHA3-256 counter-mode XOF for $\mathbb{F}_{q^6}$ / $\mathbb{Z}_{Q_C}$ challenges |
-| `QTN_SHR1` / `QTN_SUB1` / `QTN_NON1` / `QTN_SGQ1` / `QTN_STM1` | `KoalaBear` `Poseidon2KoalaBear<16>` domain tags for $C_i^{(e)}$, $D_{i,j}$, $Y_i^{(b,s)}$, $C_Q$, and `stmt_digest` |
+| `QTN-ZK-FS-XOF-V1\|` | `FsChallengeStream` SHA3-256 counter-mode XOF for 31-bit `KoalaBear` quintic-extension ($\mathbb{F}_{p^5}$) and lattice ring challenges |
+| `QSHR` / `QSUB` / `QNON` / `QSGQ` / `QVTR` / `QVPT` / `QVEX` | 4-byte `ascii_tag4` `Poseidon2KoalaBear<16>` domain tags (`poseidon.rs`) for $C_i^{(e)}$, $D_{i,j}$, $Y_i^{(b,s)}$, $C_Q$, and Module-MP12 `PQ-vetKD` trapdoor, perturbation, and extraction commitments |
 
 ---
 
@@ -411,4 +414,4 @@ qtn-cli account --id=PANDAx...w
 qtn-cli tx register-account --key ./sponsor.json --new-key ./alice.json --bond 10 --liquid 2 --pq-lock --cbor
 ```
 
-`qtn-cli` keyfiles (`version: 5`) store `account_id` (22-char Base64URL) and `derivation_nonce` (canonical decimal `u128` string). ACME `kid` is derived deterministically as `{base_url}/acme/acct/{account_id}`.
+`qtn-cli` keyfiles store `account_id` (22-char Base64URL) and `derivation_nonce` (canonical decimal `u128` string). ACME `kid` is derived deterministically as `{base_url}/acme/acct/{account_id}`.

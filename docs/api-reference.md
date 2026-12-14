@@ -1,15 +1,15 @@
-# QuantumTrust Network API & Wire Format Reference (`v0.5.0`)
+# QuantumTrust Network API & Wire Format Reference
 
-[Whitepaper (EN)](whitepaper.md) · [白皮书 (中文)](whitepaper.zh-CN.md) · [Protocol Blueprint](blueprint.md) · [Governance & Roles](governance-and-roles.md) · [User Guide (EN)](user-guide.md) · [用户指南 (中文)](user-guide.zh-CN.md) · [AccountId Spec](account-id-design.md)
+[Whitepaper (EN)](whitepaper.md) · [白皮书 (中文)](whitepaper.zh-CN.md) · [Protocol Blueprint](blueprint.md) · [Threshold ML-DSA-65](threshold-mldsa65.md) · [PQ-vetKD](pq-vetkd.md) · [MTC Certificates](merkle-tree-certificates.md) · [Governance & Roles](governance-and-roles.md) · [User Guide (EN)](user-guide.md) · [用户指南 (中文)](user-guide.zh-CN.md) · [AccountId Spec](account-id-design.md)
 
 Default base URL: `http://127.0.0.1:18880` (override externally with `--public-url`).
 HTTP limits: max body **`4 MiB`** (`413 Payload Too Large` on `qtn-core` ACME gateway; `2 MiB` wire / `1 MiB` decoded CBOR on `qtn-validator` / `qtn-gateway` transaction routes), max **64** headers, max **8 KiB** header line, **10 s** I/O timeouts, **128** concurrent connections, **`10,000`** active FIFO `Replay-Nonce`s.
 
 ---
 
-## 1. Endpoint Summary (40 Routes)
+## 1. Endpoint Summary (44 Gateway Routes + 7 Simplex Threshold Protocol Routes)
 
-### 1.1 RFC 8555 ACME v2 & RFC 9773 ARI (14 Routes)
+### 1.1 RFC 8555 ACME v2 & RFC 9773 ARI (15 Routes)
 
 | Method | Path | Auth | Description |
 | :--- | :--- | :--- | :--- |
@@ -26,10 +26,10 @@ HTTP limits: max body **`4 MiB`** (`413 Payload Too Large` on `qtn-core` ACME ga
 | `POST` | `/acme/finalize/{id}` | JWS (`kid`) | Submit `{"csr": "<b64url DER ML-DSA-65 CSR>"}`. Requires every CAA check to be at most **8 h** old (CA/B BR §3.2.2.8). Traditional X.509 profiles (`120 Gas`, `80 Gas` for 7-day `shortlived`) verify fee preflight → threshold `ML-DSA-65` signing → atomic block settlement; IETF PLANTS MTC profiles (`mtc` / `mtc-track-a` 7-day = **`2 Gas`**, `mtc-track-b` 90-day = **`5 Gas`**) settle `AppendMtcLogEntry` + ownership + identity bindings in ONE block, persist durable post-settlement progress (`pending_settled_mtc_orders`, idempotent across restarts without double-charging), and collect `CA + >= 2` external independent Mirror Cosigner signatures (Track A fails closed if mirror quorum is unreachable). Validity is inclusive (`notAfter - notBefore + 1 s = days × 86,400`) |
 | `POST` | `/acme/order/{id}` | JWS (`kid`, POST-as-GET) | Fetch order status (owner-only; cross-account returns `403`) |
 | `POST` | `/acme/cert/{id}` | JWS (`kid`, POST-as-GET) | Download 3-cert `application/pem-certificate-chain` (or Standalone `id-alg-mtcProof` X.509 PEM + `Link: <.../acme/cert/{id}/landmark>; rel="acme-optional-alternate"` for `profile: "mtc"` / `"mtc-track-b"`; owner-only) |
-| `GET` / `POST` | `/acme/cert/{id}/landmark` | Public `GET` or JWS | Poll for the 0-signature Landmark-Relative MTC (`draft-ietf-plants-merkle-tree-certs-09` §6.4.4): returns `202 Accepted` + `Retry-After` until a Landmark covers the entry index, then `200 OK` PEM |
+| `GET` / `POST` | `/acme/cert/{id}/landmark` | Public `GET` or JWS | Poll for the 0-signature Landmark-Relative MTC (`draft-ietf-plants-merkle-tree-certs` §6.4.4): returns `202 Accepted` + `Retry-After` until a Landmark covers the entry index, then `200 OK` PEM |
 | `POST` | `/acme/revoke-cert` | JWS (`kid` or cert `jwk`) | Revoke traditional X.509 or IETF PLANTS MTC certificate `{"certificate": "<b64url DER>", "reason": r}` with `r ∈ {0, 1, 3, 4, 5, 9}` (**`0 Gas`**, prepaid at issuance) |
 
-### 1.2 Public PKI, IETF PLANTS MTC / `C2SP mtc-tlog` & Track B Primitives
+### 1.2 Public PKI, IETF PLANTS MTC / `C2SP mtc-tlog` & Track B Primitives (17 Routes)
 
 | Method | Path | Auth | Content-Type | Description |
 | :--- | :--- | :--- | :--- | :--- |
@@ -58,7 +58,7 @@ HTTP limits: max body **`4 MiB`** (`413 Payload Too Large` on `qtn-core` ACME ga
 | `GET` | `/chain/status` | Public | `application/json` | `chainId`, `height`, `smtCtRootHex`, `totalSupplyUqtn`, `cumulativeBurnedUqtn`, `cumulativeSlashedUqtn`, `totalActiveStakeUqtn`, `gas` (`mintRateUqtn`, `nextBlockMintRateUqtn`, `projectedNextWindowRateUqtn`, `reserveRateUqtn`, `currentVoteMedianUqtn`, `projectedNextReserveRateUqtn`, `reserveEpoch`, `nextReserveEpochHeight`, `reserveVoteCount`, `overhangPressureGas`, window capacity metrics, `totalGasSupply`, fixed `costs`), `emission` (smooth exponential base reward, `burnRecycledPerBlockUqtn`, 30d EMA burns, `poolSharesBps`, `treasuryMaxBps`, `insuranceCapBps`), 5 reward `pools` (incl. `insurancePoolCapUqtn`, `validatorPoolUqtn`, `validatorRewardsPendingUqtn` / `validatorRewardsCarryUqtn`, `signerRewardsPendingUqtn` / `signerRewardsCarryUqtn`), `clock` (`mode`, `genesisUnixMs`, `slotMs = 2000`, `currentSlot`, `lastBlockTimestampMs`), `consensusPkDigestHex` (pin it for light clients), config |
 | `GET` | `/chain/reserve-votes` | Public | `application/json` | Mobile operator app endpoint: active `reserveRateUqtn`, `reserveEpoch`, `nextReserveEpochHeight`, `currentVoteMedianUqtn`, `projectedNextReserveRateUqtn`, `minMintRateUqtn`, `maxMintRateUqtn`, `voteCount`, and `votes: [{ validator, voteUqtn, effectiveStakeUqtn }]` |
 | `GET` | `/chain/account/{22-b64url}` | Public | `application/json` | Account balances (`accountId`, `isSystemReserved`, `systemId`), `liquidUqtn`, `lockedBondUqtn`, `delegatedUqtn`, `unbondingUqtn`, `mintedGas`, `receivedGas`, `totalGas`, `txNonce`, `pqLock`, `isL2Signer`, `guardianAccount`, `reserveRateVoteUqtn`, `pendingStakingRewards` (`validatorUqtn`, `signerUqtn`), credentials (with `coseKeyCborHex`), delegations (`validator`, `amountUqtn`) |
-| `GET` | `/chain/account/{22-b64url}/proof` | Public | `application/json` | Light-client bundle (`proofFormat: "standalone-v8"`): account CBOR, its `V8StateProof` (`QTN-STATE-V8|ACCT|`) inclusion proof, the latest block's `V8` header fields (`stateRootHex`, `blockMmbRootHex`, `ctMmbRootHex`), the `BlockFinality` signature and consensus key (`409` while the account changed after the latest block). Verify with `qtn-cli verify account-proof` |
+| `GET` | `/chain/account/{22-b64url}/proof` | Public | `application/json` | Light-client bundle (`proofFormat: "standalone-v8"`): account CBOR, its `V8StateProof` (`QTN-STATE-V8|ACCT|`) inclusion proof, the latest block's header fields (`stateRootHex`, `blockMmbRootHex`, `ctMmbRootHex`), the `BlockFinality` signature and consensus key (`409` while the account changed after the latest block). Verify with `qtn-cli verify account-proof` |
 | `GET` | `/chain/state/proof/{64-hex}` | Public | `application/json` | Generic 32-byte `QTN-STATE-V8|<NS>|` light-client `V8StateProof` (`Inclusion` or `Exclusion`, `proofFormat: "standalone-v8"`) paired with the latest finalized block header fields and `BlockFinality` signature |
 | `GET` | `/chain/blocks?from=H&limit=N` | Public | `application/json` | Paginated `FinalizedBlockSummary` list (`limit <= 200`; includes `timestamp_unix_ms`, `emission_slots`, `gas_refunded`, `aux_root_hex`, `system_ops_root_hex`, `system_op_kinds`) |
 | `GET` | `/chain/block/{height}` | Public | `application/json` | Single `FinalizedBlockSummary`, plus `body` (`systemOps`, `gatewayFee`, `txs`, `blockEntropyHex`) while the full block is retained in memory (last 128 blocks) |
@@ -153,11 +153,11 @@ Inside `POST /acme/new-account` payload:
 
 ### `POST /pki/iccsa/register` / `rotate` & `revoke` (JWS inner payload)
 ```json
-{ "identity_uri": "agent://planner.dmsg.net/v1", "spki_sha256_hex": "<64-hex>" }
-{ "identity_uri": "agent://planner.dmsg.net/v1", "reason_code": 1 }
+{ "identity_uri": "agent://planner.dmsg.net/core", "spki_sha256_hex": "<64-hex>" }
+{ "identity_uri": "agent://planner.dmsg.net/core", "reason_code": 1 }
 ```
-`agent://planner.dmsg.net/v1` is a DNS-authority identity: the same ACME account must hold a valid
-authorization for `planner.dmsg.net`. Opaque names such as `urn:dmsg:alice:v1` need no DNS proof
+`agent://planner.dmsg.net/core` is a DNS-authority identity: the same ACME account must hold a valid
+authorization for `planner.dmsg.net`. Opaque names such as `urn:dmsg:alice` need no DNS proof
 but stay owned by their first registrant (revocation keeps ownership).
 
 ### `GET /chain/account/{id}/proof` (excerpt)
@@ -226,7 +226,7 @@ signed-passkey-tx = {
   2 => bstr .size 16,   ; sender (AccountId)
   3 => tstr,            ; cred_id
   4 => uint,            ; nonce
-  5 => any,             ; payload (SystemPrimitivePayload, struct-variant fields use integer keys 1..=82: BurnQtnForGas 30..=32, TransferGas 12 & 33, SetReserveGasRateVote 34, shortlived 35, dacme_attestations 29, committee/reshare/dispute/protocol-21 keys 36..=73; CallAppVaultDerive uses key 80 = optional VetKdIdentityScope and key 81 = optional PqVetKdCiphertext with signing-preimage discriminator 0x23 when either is non-default; RegisterMtcCert uses key 82 = optional DER SubjectPublicKeyInfo spki_der; ClaimStakingRewards is a unit variant)
+  5 => any,             ; payload (SystemPrimitivePayload, struct-variant fields use integer keys 1..=82: BurnQtnForGas 30..=32, TransferGas 12 & 33, SetReserveGasRateVote 34, shortlived 35, dacme_attestations 29, committee/reshare/dispute/protocol-21 keys 36..=73; DeriveVetKdIdentityKey uses key 80 = VetKdIdentityScope, key 81 = sub_identity, key 18 = PqTransportPublicKey, and key 29 = optional dacme_attestations with signing-preimage discriminator 0x23; CallAppVaultDerive uses keys 16..=18; CallTimelockDerive uses keys 17..=19; RegisterMtcCert uses key 82 = optional DER SubjectPublicKeyInfo spki_der; ClaimUnbonded & ClaimStakingRewards are unit variants)
   6 => bstr             ; signature (COSE_Sign1 bytes)
 }
 
@@ -271,25 +271,25 @@ mtc-dual-track-tree-head = {
 
 ; Persistent Devnet Keystore (<data-dir>/devnet_keys.cbor, DevnetKeystoreRepr, 0600, atomic write)
 devnet-keys-file = {
-  1 => 17,              ; schema_version (STORAGE_SCHEMA_VERSION = 17)
+  1 => uint,            ; schema_version (resets to 1 at public testnet genesis)
   2 => tstr,            ; warning
   3 => bstr .size 32,   ; genesis_seed (all genesis keys are derived from domain-separated sub-seeds)
   ? 4 => bstr,          ; root_cert_der (genesis Root CA certificate, persisted after the ceremony)
   ? 5 => bstr           ; ica_cert_der (genesis Issuing CA certificate)
 }
 
-; V8 unified state proof (GET /chain/account/{id}/proof & GET /chain/state/proof/{key_hex},
+; Unified state proof (GET /chain/account/{id}/proof & GET /chain/state/proof/{key_hex},
 ; V8StateProof in crates/qtn-core/src/state_delta.rs; root commits leaf_count via QTN-STATE-ROOT-V8|)
-v8-merkle-step = {
+state-merkle-step = {
   1 => bstr .size 32,   ; sibling
   2 => bool             ; sibling_is_left
 }
-v8-leaf-merkle-path = {
+state-leaf-merkle-path = {
   1 => bstr .size 32,   ; state_key = Sha256("QTN-STATE-V8|<NS>|" || canonical_id)
   2 => bstr,            ; encoded_value (tagged preimage-checked CBOR)
   3 => uint,            ; leaf_index
   4 => uint,            ; leaf_count
-  ? 5 => [ * v8-merkle-step ] ; steps
+  ? 5 => [ * state-merkle-step ] ; steps
 }
 
 ; Gateway system operation (FinalizedPublicBlock.system_ops, ChainLedgerSnapshot key 27).
@@ -316,7 +316,7 @@ faucet-opening = { 1 => credential, 2 => bstr .size 16, 3 => bool, 4 => bstr }  
 ; on-chain; key 20 = last_crl_number, key 21 = crl_this_update_unix, key 22 = issued_mtc_certs,
 ; key 23 = mtc_last_landmark_unix, key 24 = pending_settled_mtc_orders), raw bstr (ByteBuf / ByteArray<N>)
 ; for all binary/hash/sig fields, leaf-only X.509 DER for issued certificates (key 16; single-cert PEM preserved for MTCs),
-; V3 Module-MP12 / KoalaBear schemas (STORAGE_SCHEMA_VERSION = 17), omitted zero/empty defaults,
+; Module-MP12 / KoalaBear schemas (schema_version resets to 1 at public testnet genesis), omitted zero/empty defaults,
 ; AccountStateRepr keys 1..=14 (is_l2_signer = 14), AcmeAuthzRepr key 12 = caa_checked_unix,
 ; GasRateStateRepr keys 1..=7 (reserve_epoch = 6, reserve_rate_uqtn = 7),
 ; FinalizedBlockSummaryRepr keys 1..=33 (key 5 = state_root, key 6 = block_mmb_root,
@@ -380,7 +380,7 @@ Chain transaction errors (`POST /chain/tx`, JSON `{"error": …}`) use stable pr
 `DUPLICATE_FRAUD_PROOF`, `L2_SIGNER_KEYS_LOCKED`,
 `NO_BLIND_SIGN`, `VAULT_AUTH_FAILED`, `NONCE_REUSE_ABORT`.
 
-## 6. Simplex threshold protocol 21
+## 6. Simplex Threshold Protocol
 
 The routes below belong to `qtn-gateway` and `qtn-validator`. See [implementation status](threshold-protocol-21.md). The simulator has its own `/chain/receipt/{call_id}` endpoint.
 
@@ -425,7 +425,7 @@ signing-decision = {1 => batch-context, 2 => [+ uint], 3 => [+ uint],
                     4 => headers, 5 => id32, 6 => id32}
 vetkd-decision = {1 => attempt-context, 2 => uint, 3 => [9*9 uint],
                   4 => id32, 5 => uint}
-signing-receipt = {1 => 0..17, 2 => id32, 3 => votes, 4 => bstr .size 3309,
+signing-receipt = {1 => 0..15, 2 => id32, 3 => votes, 4 => bstr .size 3309,
                    5 => votes}
 head-report = {1 => tstr, 2 => uint, 3 => id32, 4 => id32, 5 => id32,
                6 => bstr .size 1952, 7 => bstr .size 3309}
@@ -449,8 +449,8 @@ The integer keys below are local to the named type. Wire enums follow the Rust `
 | `SigningDecision` | 1 batch, 2 senders, 3 participants, 4 headers, 5 ready root, 6 previous result digest |
 | `VetKdDecision` | 1 attempt, 2 session ID, 3 signers, 4 pair version root, 5 use index |
 | `SigningReceipt` | 1 winner, 2 checks root, 3 unanimous opening votes, 4 signature, 5 release acknowledgments |
-| `VetKdAggregatedReceipt` | 1 contributions root, 2 aggregate (10 + 1 polynomials of 256 canonical coefficients), 3 witness votes |
-| `FinalityPacket` | 1 version, 2 Simplex block, 3 V8 summary, 4 certified digest, 5 certificate, 6 proposer seal, 7 transaction root, 8 pending root, 9 receipt root, 10 compact receipts, 11 fast-plane fields. Capped at 8 MiB |
+| `VetKdAggregatedReceipt` | 1 contributions root, 2 aggregate (`AggregatedEncryptedVetKdShare`: 1 `u_sum_packed` `8` MP12 30-bit polys, 2 `v_sum_packed` `84` MP12 30-bit polys, 3 `share_count`), 3 witness votes |
+| `FinalityPacket` | 1 version (resets to 1 at testnet genesis), 2 Simplex block, 3 state summary, 4 certified digest, 5 certificate, 6 proposer seal, 7 transaction root, 8 pending root, 9 receipt root, 10 compact receipts, 11 fast-plane fields. Capped at 8 MiB |
 | `HeadReport` | 1 chain, 2 height, 3 digest, 4 challenge, 5 action, 6 validator public key, 7 signature |
 | `DAcmeReplicaAttestation` | 11 CAA observation time in Unix seconds, included in the signed message. Signed-genesis issuance requires a positive, fresh time. The message and replay domains are `QTN-DACME-CHAIN-V21\|` and `QTN-DACME-DIGEST-V21\|` |
 | `SystemPrimitivePayload` | `AuthorizeThresholdFee` uses 65 request signing digest, 66 maximum Gas and 67 valid-through height. `ReportThresholdFraud` uses 68 encoded `FraudEvidence`. `ProposeCommitteeRotation` uses 69 consent, required with signed genesis. `RequestThresholdX509Cert` also signs 70 leaf profile, 71 URI SANs and 72 email SANs. All six resharing actions after proposal require the exact 32-byte rotation ID at key 73 |
@@ -494,7 +494,7 @@ The integer keys below are local to the named type. Wire enums follow the Rust `
 | `Sweep` | Refresh finality and reclaim expired allocations, including holders outside the chosen group. Returns the status reply |
 | `Status` | Report node, verified height and used vetKD session count |
 
-Use the signed `rotation_id` in `QTN-ZK-RESHARE-DEAL-FS-V2|`, `QTN-ZK-RESHARE-ACC-FS-V2|` and `QTN-RESHARE-SUBSHARE-AAD-V2|`. Each L2 `PQ-vetKD` partial share carries a `112 × 4,096` `KoalaBear` `VetKdExtractShareAir` `ZkStarkProofV3` envelope (`air_id = 5`; legacy client ciphertext STARK `vetkd_ct_air.rs` is retired and deleted in V3). Offline encrypted delivery binds the recipient transport key and derives a key under `QTN-OFFLINE-AEAD-KEY-21|`. Fold fragments are signed and limited to 240 KiB of payload each. Slots are zero-based within a bundle of 16 (`PRESIG_BUNDLE_SLOTS_V3 = 16`, up to 18 in protocol-21 bitmaps).
+Use the signed `rotation_id` in `QTN-ZK-RESHARE-DEAL-FS-V2|`, `QTN-ZK-RESHARE-ACC-FS-V2|` and `QTN-RESHARE-SUBSHARE-AAD-V2|`. Each L2 `PQ-vetKD` partial share carries a `112 × 4,096` `KoalaBear` `VetKdExtractShareAir` STARK proof envelope (`AIR_ID_VETKD_EXTRACT_SHARE = 4`; `ReshareDealAir = 5`, `ReshareAccAir = 6`, `SignDisputeAir = 7`, `PairSeedDeriveAir = 8`, `FinalityAggregateAir = 9`; legacy client ciphertext STARK `vetkd_ct_air.rs` is retired and deleted). Offline encrypted delivery binds the recipient transport key and derives a key under `QTN-OFFLINE-AEAD-KEY-21|`. Fold fragments are signed and limited to 240 KiB of payload each. Slots are zero-based within a bundle of 16 (`qtn_zk::threshold::SLOTS = 16`, indices `0..15`).
 
 The committee domains include `CommitteeTestChallenge`, `TestTransport`, `AuthorizeCommitteeSelfTest`, `CommitteeSelfTest`, `TestPassed` and `CommitteeTestReceipt`. The signing context is `qtn-committee-self-test-21` and the test scope is `sys:vetkd::committee-self-test-21`. Each `BindChecks` map value is a `BindRow` digest over the node ID and a byte string of big-endian u64 coefficients in order. Offline domains include `OfflinePlan`, `OfflineRoster`, `OfflinePeer`, `OfflineDelivery`, `OfflineCiphertexts`, `PairCommit`, `PairAgreement`, `DkgSigningOutput`, `CommitteeKeys`, `CommitteeOutput`, `NoncePublic`, `Preprocessing`, `BundleStored`, `Inventory` and `InventoryDecision`. Peer traffic uses `MpcHandshake`, `MpcLink`, `MpcLinkProof`, `MpcLinkKey` and `MpcFrame`. These direct connections use the pinned roster independently of the validator channel numbers.
 

@@ -1,8 +1,8 @@
 # QuantumTrust Network 统一 `AccountId` 设计规范
 
-**[English](account-id-design.md) | [简体中文](account-id-design.zh-CN.md)** · [白皮书](whitepaper.zh-CN.md) · [协议与密码学蓝图](blueprint.zh-CN.md) · [治理与权责规范](governance-and-roles.zh-CN.md) · [用户与开发者指南](user-guide.zh-CN.md) · [API 参考](api-reference.md)
+**[English](account-id-design.md) | [简体中文](account-id-design.zh-CN.md)** · [白皮书](whitepaper.zh-CN.md) · [协议与密码学蓝图](blueprint.zh-CN.md) · [门限 ML-DSA-65](threshold-mldsa65.zh-CN.md) · [PQ-vetKD](pq-vetkd.zh-CN.md) · [MTC 证书](merkle-tree-certificates.zh-CN.md) · [治理与权责规范](governance-and-roles.zh-CN.md) · [用户与开发者指南](user-guide.zh-CN.md) · [API 参考](api-reference.md)
 
-本文档是 **QuantumTrust `AccountId`** 的唯一权威规范（`qtn-core v0.5.0`，`STORAGE_SCHEMA_VERSION = 16`）。
+本文档是 **QuantumTrust `AccountId`** 的唯一权威规范（`qtn-core`）。
 
 ---
 
@@ -14,7 +14,7 @@ QuantumTrust 在全协议栈使用**单一、统一的 16 字节 `AccountId`**�
 
 - **I-1（全局唯一命名空间）**：链上状态、HTTP/CBOR RPC 与 ACME v2 网关共用同一套账户标识，不存在第二类账户 ID。
 - **I-2（严格三态双射）**：原始字节（`[u8; 16]`）、无符号整数（`u128`）与规范 22 字符 Base64URL 字符串之间构成精确的 1 对 1 双射；不存在两个不同字符串解码为同一个 `AccountId`。
-- **I-3（大端保序同构）**：`a.to_bytes() < b.to_bytes()` $\iff$ `a.to_u128() < b.to_u128()`。所有共识排序（`BTreeMap`、`accounts_root`、KV 存储）均以此数值/字节序为准。
+- **I-3（大端保序同构）**：`a.to_bytes() < b.to_bytes()` $\iff$ `a.to_u128() < b.to_u128()`。所有确定性内存排序（`BTreeMap`、`OverlayMap`、范围扫描）均以此数值/字节序为准；统一活跃状态树键按 `Sha256("QTN-STATE-V8|ACCT|" || id_bytes)` 承诺入 `state_root`。
 - **I-4（系统保留区隔离）**：`0..=u32::MAX` 区间永久保留给协议内部使用，禁止任何用户注册。
 - **I-5（可验证派生与密钥持有证明）**：所有用户账户必须由 `derive_account_id(alg, canonical_pk, nonce: u128)` 派生，且不属于系统保留区、未被占用，并在开户时证明私钥持有（链上 `RegisterAccount` 强制 `COSE_Sign1` PoP；ACME `new-account` 由外层 JWS 签名证明）。
 - **I-6（永久占位与密钥解耦）**：账户一旦注册上链，`AccountId` 永不随密钥轮换或后量子升级而改变，且永不删除或回收重注册。
@@ -34,7 +34,7 @@ QuantumTrust 在全协议栈使用**单一、统一的 16 字节 `AccountId`**�
 | **规范字符串** | ASCII `str` | **22 字符** | **RFC 4648 §5 Base64URL，无 `=` 填充** | URL 与 ACME `kid`、JSON 字段、CLI 参数、`vetKD` 身份前缀、二维码、日志 |
 
 **采用大端序的原因**：
-1. 字节字典序与 `u128` 数值序完全一致（适配 `BTreeMap`、KV 范围扫描与 `accounts_root`）。
+1. 字节字典序与 `u128` 数值序完全一致（适配 `BTreeMap`、`OverlayMap` 与确定性 KV 范围扫描）。
 2. 系统保留区 `0..=u32::MAX` 的高 **12 字节（96 bit）**全为 `0`。由于 $96 = 16 \times 6$ 恰好整除 6，**所有系统保留 ID 在 Base64URL 中精确以 `AAAAAAAAAAAAAAAA`（16 个 `'A'`）开头**。
 3. 靓号前缀（如 `PANDA...`）从左到右直接对应最高有效字节（`bytes[0..]`）。
 
@@ -229,7 +229,7 @@ flowchart LR
 
 ### 5.1 链上 `AccountState`（唯一事实来源）
 
-存于 `QuantumTrustChain.accounts: BTreeMap<AccountId, AccountState>` 并提交至统一 `V8` 状态根（`state_root`）下的 `QTN-STATE-V8|ACCT|` 命名空间，轻客户端可据此针对已终局区块校验单个账户的存在性或不存在性（`GET /chain/account/{id}/proof`、`qtn-cli verify account-proof`）：
+存于 `QuantumTrustChain.accounts: BTreeMap<AccountId, AccountState>` 并提交至统一状态根（`state_root`）下的 `QTN-STATE-V8|ACCT|` 命名空间，轻客户端可据此针对已终局区块校验单个账户的存在性或不存在性（`GET /chain/account/{id}/proof`、`qtn-cli verify account-proof`）：
 
 - **身份与认证**：`account_id`（`AccountId`）、`credentials`（`BTreeMap<cred_id, PasskeyCredential>`）、`pq_lock`（`bool`，不可逆量子棘轮，开启后同时在 L1 交易与 ACME 网关永久禁止 `ES256`）、`key_epoch`（`u64`）、`tx_nonce`（`u64`）、`guardian_account`（`Option<AccountId>`，非自身、非保留区）。
 - **四态资金与分层质押（`1 QTN = 1_000_000 uQTN`）**：`liquid_uqtn`、`locked_bond_uqtn`、`delegated_uqtn`、`unbonding_uqtn` + `unbond_unlock_height`，以及 `is_l2_signer: bool`（CBOR key `14`：L1 验证与委托解押冷却期 **14 天**，L2 门限-HSM 签名者自质押解押冷却期 **28 天**）。
@@ -257,7 +257,7 @@ flowchart LR
   - `POST /acme/acct/{22-b64url}` 与 `POST /acme/acct/{22-b64url}/orders`
   - ACME `kid`：`{base_url}/acme/acct/{22-b64url}`
 - **证书与 URI 归属**：`chain.cert_owners`（`serial_be -> AccountId`）、`chain.identity_registry`（`identity_uri -> IdentityRegistration`）、`cert_id_to_account`、`AcmeOrder.account_id` 与 `AcmeAuthz.account_id` 全部直接存储 `AccountId`。
-- **`PQ-vetKD` 身份绑定**：链上 `CallAppVaultDerive` 与网关 `POST /pki/vetkd/derive` 统一绑定完整 128-bit 标识：`"{22-char-b64url}:{identity_suffix}"`。
+- **`PQ-vetKD` 身份绑定**：`DeriveVetKdIdentityKey` 与网关 `POST /pki/vetkd/derive` 通过强类型 `VetKdIdentityScope` 绑定身份域——`AccountPrivate { owner }`（`"self:{22-char-b64url}"` + `sub_identity`，仅限 `owner` 授权提取）、`VerifiedDomain { identity_uri }`（`"dacme:{identity_uri}"`，须具备经核验的 DNS / `IdentityRegistry` 控制权）与 `TimeLock { unlock_height }`（`"timelock:{unlock_height}"`，达高度后免许可提取），同时向后兼容 `CallAppVaultDerive`（`"{22-char-b64url}:{identity_suffix}"`）。
 - **Web2 EAB Sponsor**：Sponsor 为标准注册用户账户（`AccountId > u32::MAX`），通过 `kid -> AccountId` 映射（可显式配置，或在 Devnet 创世时由 `derive_account_id(ML-DSA-65, pk, 0)` 生成）。
 
 ### 5.4 开户校验与强制密钥持有证明（PoP）
@@ -324,17 +324,20 @@ sequenceDiagram
 | `QTN-ACCOUNT-POP-V5\|` | `RegisterAccount` `COSE_Sign1` PoP 载荷摘要 |
 | `QTN-COSE-POP-V5\|` | `RegisterAccount` `COSE_Sign1` PoP `external_aad` |
 | `QTN-ACCT-V6\|` | `AccountState::canonical_hash()` |
-| `QTN-STATE-V8\|<NS>\|` | 统一 15 命名空间 `QtnStateDb` / `V8` 状态键域分离前缀（[RFC-002](storage-architecture-rfc.zh-CN.md)） |
-| `QTN-STATE-ROOT-V8\|` | 单机 `V8` 状态根域标签（绑定 `(leaf_count, merkle_root)`） |
-| `QTN-STATE-LEAF-V8\|` / `QTN-STATE-NODE-V8\|` | 单机 `V8` 二叉 Merkle 叶子与内部节点域标签（`state_delta.rs`） |
+| `QTN-STATE-V8\|<NS>\|` | 统一 15 命名空间 `QtnStateDb` 状态键域分离前缀（[RFC-002](storage-architecture-rfc.zh-CN.md)） |
+| `QTN-STATE-ROOT-V8\|` | 单机状态根域标签（绑定 `(leaf_count, merkle_root)`） |
+| `QTN-STATE-LEAF-V8\|` / `QTN-STATE-NODE-V8\|` | 单机二叉 Merkle 叶子与内部节点域标签（`state_delta.rs`） |
 | `QTN-PASSKEY-TX-V5\|` | `SignedPasskeyTx::signing_digest()` |
 | `QTN-COSE-TX-V5\|` | `SignedPasskeyTx` `COSE_Sign1` `external_aad` |
 | `QTN-SYSTEM-OP-V7\|` | `SystemOp::digest()`（网关执行的系统操作） |
 | `QTN-SYSTEM-OPS-ROOT-V7\|` | `compute_system_ops_root()`（区块的系统操作日志） |
 | `QTN-GATEWAY-OP-V7\|` | 统一网关扣费结算摘要 |
 | `QTN-TX-SERIAL-V7\|` | `derive_serial_16(block_entropy, tx_index)`（门限 X.509 序列号） |
+| `QTN-BLOCK-ACCOUNTING-V8\|` | 单块 E-RoT 排放、销毁回收与五池分账账务根（`block.rs`） |
 | `QTN-BLOCK-STATE-ROOT-V8\|` | `FinalizedPublicBlock::compute_state_root()` |
 | `QTN-BLOCK-HEADER-V8\|` | `FinalizedPublicBlock::header_hash()` |
+| `QTN-MTC-DUAL-TRACK-ROOT-V3\|` | 双轨 IETF PLANTS 高度-8 瓦片透明日志承诺根（`ct_mmb_root`） |
+| `QTN-THRESHOLD-21\|` | Simplex 门限协议订单、选票与证据的带长度前缀 SHA3-256 域标签 |
 | `QTN-SIG-SHARE-V1\|` | `WireSigShareBundle` 副本 `COSE_Sign1` `external_aad` |
 | `QTN-WIRE-SIG-SHARE-DIGEST-V1\|` | `WireSigShareBundle::canonical_digest()`（签名载荷与双签欺诈证明） |
 | `QTN-SLOT-MASK-V1\|` | `WireSlotMaskOpening` 副本 `COSE_Sign1` `external_aad` |
@@ -347,8 +350,8 @@ sequenceDiagram
 | `QTN-ZK-RESHARE-DEAL-FS-V2\|` | Plonky3 `ReshareDealAir` Fiat-Shamir 挑战种子（`crates/qtn-zk`） |
 | `QTN-ZK-RESHARE-ACC-FS-V2\|` | Plonky3 `ReshareAccAir` Fiat-Shamir 挑战种子（`crates/qtn-zk`） |
 | `QTN-ZK-SIGN-DISPUTE-FS-V1\|` | Plonky3 `SignDisputeAir` Fiat-Shamir 挑战种子（承诺 `C_Q` 后派生） |
-| `QTN-ZK-FS-XOF-V1\|` | `FsChallengeStream` SHA3-256 计数器模式 XOF（$\mathbb{F}_{q^6}$ / $\mathbb{Z}_{Q_C}$ 挑战采样） |
-| `QTN_SHR1` / `QTN_SUB1` / `QTN_NON1` / `QTN_SGQ1` / `QTN_STM1` | `KoalaBear` `Poseidon2KoalaBear<16>` 域标签（分别对应 $C_i^{(e)}$、$D_{i,j}$、$Y_i^{(b,s)}$、$C_Q$ 与 `stmt_digest`） |
+| `QTN-ZK-FS-XOF-V1\|` | `FsChallengeStream` SHA3-256 计数器模式 XOF（31-bit `KoalaBear` 5 次扩域 $\mathbb{F}_{p^5}$ 与格环挑战采样） |
+| `QSHR` / `QSUB` / `QNON` / `QSGQ` / `QVTR` / `QVPT` / `QVEX` | 4 字节 `ascii_tag4` `Poseidon2KoalaBear<16>` 域标签（`poseidon.rs`），分别对应 $C_i^{(e)}$、$D_{i,j}$、$Y_i^{(b,s)}$、$C_Q$ 以及 Module-MP12 `PQ-vetKD` 陷门、扰动与提取承诺 |
 
 ---
 
@@ -411,4 +414,4 @@ qtn-cli account --id=PANDAx...w
 qtn-cli tx register-account --key ./sponsor.json --new-key ./alice.json --bond 10 --liquid 2 --pq-lock --cbor
 ```
 
-`qtn-cli` 密钥文件（`version: 5`）记录 `account_id`（22 字符 Base64URL）与 `derivation_nonce`（规范十进制 `u128` 字符串）；ACME `kid` 始终确定性表示为 `{base_url}/acme/acct/{account_id}`。
+`qtn-cli` 密钥文件记录 `account_id`（22 字符 Base64URL）与 `derivation_nonce`（规范十进制 `u128` 字符串）；ACME `kid` 始终确定性表示为 `{base_url}/acme/acct/{account_id}`。

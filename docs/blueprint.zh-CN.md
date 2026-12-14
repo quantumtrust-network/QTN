@@ -1,8 +1,8 @@
-# QuantumTrust Network 协议、密码学与经济模型规范（`v0.5.0`）
+# QuantumTrust Network 协议、密码学与经济模型规范
 
-**[English](blueprint.md) | [简体中文](blueprint.zh-CN.md)** · [白皮书](whitepaper.zh-CN.md) · [治理与权责规范](governance-and-roles.zh-CN.md) · [用户与开发者指南](user-guide.zh-CN.md) · [AccountId 规范](account-id-design.zh-CN.md) · [API 参考](api-reference.md)
+**[English](blueprint.md) | [简体中文](blueprint.zh-CN.md)** · [白皮书](whitepaper.zh-CN.md) · [门限 ML-DSA-65](threshold-mldsa65.zh-CN.md) · [PQ-vetKD](pq-vetkd.zh-CN.md) · [MTC 证书](merkle-tree-certificates.zh-CN.md) · [治理与权责规范](governance-and-roles.zh-CN.md) · [用户与开发者指南](user-guide.zh-CN.md) · [AccountId 规范](account-id-design.zh-CN.md) · [API 参考](api-reference.md)
 
-> **成熟度声明**：`qtn v0.5.0`（`STORAGE_SCHEMA_VERSION = 17`）是**多主机测试网就绪原型**（包含 `qtn-node` Commonware BFT + `qtn-mpc` Profile P2 + `qtn-zk` Plonky3 `KoalaBear` STARK 多进程栈，以及单机 `qtn-core --dev-single-host-direct-sign` 联调模拟器），并非已完成外部审计的生产主网软件。本文明确区分 *（1）v0.5.0 已实现的多进程测试网能力*、*（2）单机联调模拟器边界* 与 *（3）外部第三方密码学审计、FIPS 140-3 Level 3 HSM 及 CCADB 主网上线前置条件*。
+> **成熟度声明**：`qtn` 当前处于活跃开发阶段的**多主机测试网就绪原型**（包含 `qtn-node` Commonware BFT + `qtn-mpc` Profile P2 + `qtn-zk` Plonky3 `KoalaBear` STARK 多进程栈，以及单机 `qtn-core --dev-single-host-direct-sign` 联调模拟器；线协议、存储 Schema 与签名金库等内部版本号将在公开测试网启动时统一重置为 `1`），并非已完成外部审计的生产主网软件。本文明确区分 *（1）当前已实现的多进程测试网能力*、*（2）单机联调模拟器边界* 与 *（3）外部第三方密码学审计、FIPS 140-3 Level 3 HSM 及 CCADB 主网上线前置条件*。
 
 - **官方域名与 DNS `CAA` 标识**：`quantumtrust.network`（`0 issue "quantumtrust.network"`）
 - **官方代码仓库**：`https://github.com/quantumtrust-network/qtn`
@@ -25,14 +25,14 @@ QuantumTrust Network 定位为一条**去中心化、经济自持续的后量子
 
 ### 1.1 WebPKI 合规对齐（Chrome 2027 CQRP 与 CA/B BR）
 
-针对 Chrome 仅接受默克尔树证书的 [Chrome 抗量子根计划政策 v1.0.0（`CQRP`）](https://googlechrome.github.io/chromerootprogram/cqrp/policy/)（`2026-12-04`）、Chrome 根计划政策 v1.8 于 **`2027-03-15`** 生效的自动化与纯 `serverAuth` 要求，以及 CA/Browser Forum 证书最长有效期缩减路线（`200 天 → 2027 年 3 月 100 天 → 2029 年 3 月 47 天`），`qtn-core v0.5.0` 强制执行：
+针对 Chrome 仅接受默克尔树证书的 [Chrome 抗量子根计划政策（`CQRP`）](https://googlechrome.github.io/chromerootprogram/cqrp/policy/)（`2026-12-04`）、Chrome 根计划政策于 **`2027-03-15`** 生效的自动化与纯 `serverAuth` 要求，以及 CA/Browser Forum 证书最长有效期缩减路线（`200 天 → 2027 年 3 月 100 天 → 2029 年 3 月 47 天`），`qtn-core` 强制执行：
 - **严格 EKU 隔离**：将 `CertProfile::EndEntityTlsServer`（纯 `id-kp-serverAuth`）与 `CertProfile::EndEntitySmime`（纯 `id-kp-emailProtection`）彻底分离，禁止混装叶证书 EKU。
 - **不可伪造的 `<= 100 天` 有效期红线**：X.509 叶证书默认 **90 天**（`3,888,000` 个 2 秒块；CQRP 短期配置为 7 天），IETF PLANTS MTC 配置（`mtc` / `mtc-track-b`）强制执行承诺于 `MTCLogEntry` 内的 7 天短期边界，并由带时钟锚定的 12 步 PLANTS 验证器（`verify_mtc_certificate`）严格核验。
 - **CA/B BR §7.1 序列号熵值**：16 字节正整数序列号，含 **126 bit** CSPRNG 输出（下限 64 bit）。网关签发的证书直接使用网关 CSPRNG；链上交易申请的证书由出块者 CSPRNG 种子派生序列号（`SHA3-256("QTN-TX-SERIAL-V7|" || block_entropy || tx_index)`），出块前不可预测，重放区块时可复现。
 - **含首尾的有效期计算**：`notAfter = notBefore + 天数 × 86,400 − 1 秒`（RFC 5280 / BR §1.6.1 同时计入首尾两端），因此 7 天 profile 恰为 604,800 秒（符合 BR 短期证书定义），90 天叶证书也严格低于 100 天上限。
 - **吊销基础设施**：叶证书 CDP 指向签发 CA 的 CRL（`/pki/crl.pem`）；ICA 证书的 CDP 指向**根 CA 签发的 CRL**（`/pki/root-crl.pem`），中间 CA 本身因此可被吊销。两份 CRL 在每次吊销时以及 7 天 `nextUpdate` 过半之前自动重签，`cRLNumber` 单调递增。订户吊销原因限定为 `{0, 1, 3, 4, 5, 9}`，`unspecified (0)` 时省略 `reasonCode` 扩展。
-- **CAA（RFC 8659）**：在挑战验证前通过配置的解析器检查（处理 CNAME/别名链、`issue` / `issuewild`、critical 标志），签发时要求检查结果不超过 8 小时（BR §3.2.2.8）。v0.5.0 仅为单一视点。
-- **独立第三方镜像共签与 C2SP Profile（`draft-ietf-plants-merkle-tree-certs-09`）**：`MtcCheckpoint` 与 Standalone MTC 在 `"subtree/v1\n\0"` 域上强制要求 `CA Cosigner` + `>= 2` 独立外部 `ML-DSA-65` Mirror Cosigner 协签（Track A 镜像法定人数不足时严格失败关闭），并同步提供 `< 2 µs` 验签的 0 签名 Landmark-Relative MTC，以及基于 QTN `ML-DSA-65` + PEN `64829`（`1.3.6.1.4.1.64829.2.2`）Profile 的高度 8（`8,192 B` 不可变瓦片）`C2SP tlog-tiles` 与 `c2sp.org/signed-note` 检查点。
+- **CAA（RFC 8659）**：在挑战验证前通过配置的解析器检查（处理 CNAME/别名链、`issue` / `issuewild`、critical 标志），签发时要求检查结果不超过 8 小时（BR §3.2.2.8）。当前原型阶段为单一视点。
+- **独立第三方镜像共签与 C2SP Profile（`draft-ietf-plants-merkle-tree-certs`）**：`MtcCheckpoint` 与 Standalone MTC 在 `"subtree/v1\n\0"` 域上强制要求 `CA Cosigner` + `>= 2` 独立外部 `ML-DSA-65` Mirror Cosigner 协签（Track A 镜像法定人数不足时严格失败关闭），并同步提供 `< 2 µs` 验签的 0 签名 Landmark-Relative MTC，以及基于 QTN `ML-DSA-65` + PEN `64829`（`1.3.6.1.4.1.64829.2.2`）Profile 的高度 8（`8,192 B` 不可变瓦片）`C2SP tlog-tiles` 与 `c2sp.org/signed-note` 检查点。
 - **稠密 IETF PLANTS MTC 证明体积缩放（`id-alg-mtcProof = 1.3.6.1.5.5.7.6.67`）**：取代已退役的 256 层稀疏树 `CompressedSmtProof`，追加型高度 8 瓦片树按 `32 B × ⌈log₂(landmark_span)⌉` 对数缩放：
 
 | 单地标窗口内证书规模（`W`） | 包含路径兄弟节点数 | 0 签名 Landmark-Relative `mtcProof` 体积 | Standalone MTC（`CA + 2 Mirrors`） |
@@ -63,7 +63,7 @@ $$\text{外部真实付费流入（法币 / USDC} \rightarrow \text{QTN 买入�
 
 ### 2.2 创世分配、平滑指数发行与五池 Proof-of-Service 结算
 
-在 `v0.2.1` 中，PoW 挖矿将 **40%** 的区块奖励分给了既不托管 HSM、不做多视角 dACME 校验、也不归档 MTC 树的矿工，形成纯结构性抛压。`v0.5.0` 实施完整的 **E-RoT（Equilibrium Root-of-Trust）服务质押型 PoS-BFT 模型**，取消直接手续费分成，彻底消除验证者通过虚假自交易刷量或人为制造拥堵获利的动机：
+在早期混合 PoW 设计中，PoW 挖矿曾将 **40%** 的区块奖励分给既不托管 HSM、不做多视角 dACME 校验、也不归档 MTC 树的矿工，形成纯结构性抛压。QuantumTrust 实施完整的 **E-RoT（Equilibrium Root-of-Trust）服务质押型 PoS-BFT 模型**，取消直接手续费分成，彻底消除验证者通过虚假自交易刷量或人为制造拥堵获利的动机：
 
 - **主网参考创世供应量**（`MAINNET_GENESIS_SUPPLY_UQTN = 100,000,000 QTN`；Devnet `QuantumTrustChain::new()` 仍从 `0` 起步便于单元测试）：
 
@@ -114,10 +114,10 @@ $$\text{外部真实付费流入（法币 / USDC} \rightarrow \text{QTN 买入�
   - **7% — 合规与审计国库池（`TREASURY_POOL`）**（协议硬顶常量 `TREASURY_POOL_MAX_BPS = 1_000` 即 `10%`，专项覆盖 Track A WebTrust/ETSI 审计与 HSM 运维）；
   - **3% — PKI 误签保险池（`INSURANCE_POOL`）**（动态上限 `INSURANCE_POOL_CAP_BPS = 500` 即总供应量的 **`5%`**；达到上限后的**超额部分自动永久销毁**为 `insurance_overflow_burned_uqtn`，不计入 EMA 回收）。
 
-- **按槽位排放与奖励分发（v0.5.0 已实现）**：
+- **按槽位排放与奖励分发**：
   - 区块高度即 **2 秒墙钟槽位**（`height = max(prev + 1, slot(now))`；突发出块最多领先墙钟 300 个槽位，否则返回 `BLOCK_RATE_LIMITED`）。每个区块按**实际经过的槽位数**支付 `R_base` 与销毁回收（单块最多 1,800 槽 = 1 小时），排放与时间挂钩而非与请求数挂钩，所有以区块计的参数（epoch、Gas 窗口、解押冷却、MTC 过期高度）因此恢复墙钟含义。
   - 35% 份额计入 `VALIDATOR_POOL`，按每个质押者的 `locked_bond + delegated` 比例分配；40% 份额计入 `SIGNER_POOL`，按 `is_l2_signer` 账户的自质押比例分配。取整余数结转到下一块，始终满足 `池余额 == Σ 待领取 + 结转`；质押者通过 **`ClaimStakingRewards`**（`qtn-cli tx claim-rewards`）提取。
-  - 原型限制：分配为逐块即时计算（每块 `O(账户数)`，大规模网络需改为惰性奖励指数累加器）；目前尚无加入 L2 签名者层级的交易；dACME 证明者不单独获得奖励；归档/国库/保险池只累积、尚无支出逻辑。
+  - 原型限制：分配为逐块即时计算（每块 `O(账户数)`，大规模网络需改为惰性奖励指数累加器）；L2 签名者已可通过链上 `RegisterL2Signer`（最低保证金 `MIN_L2_SIGNER_BOND_UQTN = 100 QTN`、28 天解押冷却）完成注册，硬件 HSM 远程证明与三池自动化支出逻辑属于主网待办；dACME 证明者不单独获得奖励。
 
 - **风险对称分层质押（拒绝 veToken 贿选）**：
   - 自质押（`locked_bond_uqtn`）与委托质押（`delegated_uqtn`）仅用于共识安全、五池奖励分配与罚没担保，**不赠送免费 `Gas`**。
@@ -146,7 +146,7 @@ $$\text{外部真实付费流入（法币 / USDC} \rightarrow \text{QTN 买入�
 | MTC 7 天短期证书入树（`RegisterMtcCert { shortlived: true }`） | **`2`** | 鼓励 Chrome CQRP 短周期自动化轮换 |
 | MTC 90 天 / `PQ-ICCSA` 入树与轮换（`RegisterMtcCert { shortlived: false }`） | **`5`** | 紧凑 Merkle 透明日志写入 |
 | **证书 / ACME / `PQ-ICCSA` 吊销（`RevokeCert`）** | **`0`** | **签发时已预付，即使 `0 Gas` 账户也永不阻断紧急吊销！** |
-| `sys::pq_vetkd_derive`（加密保险库/时间锁派生） | **`50`** | `9-of-13` ZK 绑定门限 MLWE-KEM 份额派生 |
+| `sys::pq_vetkd_derive`（`DeriveVetKdIdentityKey` / `CallAppVaultDerive` / `CallTimelockDerive`） | **`50`** | `9-of-13` `KoalaBear` STARK 绑定 Module-MP12 可复用身份密钥提取 |
 | `9-of-13` 门限 X.509 7 天短期证书（`shortlived: true`） | **`80`** | `shortlived` ACME profile / 链上短期签发（较 90 天优惠 `33%`） |
 | `9-of-13` 门限 X.509 90 天（`shortlived: false`） | **`120`** | 含多视角 dACME 校验 + `9-of-13` `ML-DSA-65` 门限签名 + 预付吊销 |
 
@@ -162,26 +162,26 @@ $$\text{外部真实付费流入（法币 / USDC} \rightarrow \text{QTN 买入�
        $$D_{\text{eff}} = \max(G_{\text{mint}}, G_{\text{used}}) + P_{\text{stock}}$$
      - **$D_{\text{eff}} > C_{\text{target}}$**：汇率上调（单窗口上限 **`+12.5%`**）；即便攻击者恰好以 `G_mint == C_target` 且零消费的方式连续静默囤积 7 天，存量压力仍会将汇率迅速推至上限 `10.0 QTN/Gas`（成本放大 >30,000×）。
      - **$D_{\text{eff}} < C_{\text{target}}$**：**仅当** $\text{TotalGas} \le 24 \cdot C_{\text{target}}$ 时下调（单窗口上限 **`-12.5%`**），且**严格不得跌破 `reserve_rate_uqtn`**。
-  3. **状态根承诺**：`block_state_root`（`QTN-BLOCK-STATE-ROOT-V8|`，见 §4.1）强制承诺 `total_gas_supply`、`gas_mint_rate_uqtn`、`reserve_rate_uqtn` 以及统一权威状态根 `state_root`（`QtnStateDb::root()` / `V8` 状态根）与 `block_mmb_root`、`ct_mmb_root`；`verify_finalized_block()` 同时校验 `gas_mint_burned_uqtn == gas_minted × gas_mint_rate_uqtn`、`burned_uqtn == gas_mint_burned_uqtn + insurance_overflow_burned_uqtn`、`gas_mint_rate_uqtn >= reserve_rate_uqtn` 与五池严格守恒。
+  3. **状态根承诺**：`block_state_root`（`QTN-BLOCK-STATE-ROOT-V8|`，见 §4.1）强制承诺 `total_gas_supply`、`gas_mint_rate_uqtn`、`reserve_rate_uqtn` 以及统一权威状态根 `state_root`（`QtnStateDb::root()`）与 `block_mmb_root`、`ct_mmb_root`；`verify_finalized_block()` 同时校验 `gas_mint_burned_uqtn == gas_minted × gas_mint_rate_uqtn`、`burned_uqtn == gas_mint_burned_uqtn + insurance_overflow_burned_uqtn`、`gas_mint_rate_uqtn >= reserve_rate_uqtn` 与五池严格守恒。
 
 ---
 
-## 3. 密码学参数与安全强度估算（`v0.5.0`）
+## 3. 密码学参数与安全强度估算
 
 下表采用标准 core-SVP BKZ primal uSVP / SIS 口径（经典 `0.292b`，量子 `0.265b`）：
 
 | 子系统 | 环与模数 | 维数 `N` | 密钥 / 噪声分布 | Dealer 数 | 经典 / 量子安全估算 | 实现状态与边界说明 |
 | :--- | :--- | :---: | :--- | :---: | :--- | :--- |
-| **门限 `ML-DSA-65`**（`dkg`/`stash`/`signer` + `crates/qtn-mpc`） | `q = 8,380,417`（23-bit NTT） | `K=6, L=5`（`1280`） | 精确 `U[-4, 4]`（`σ = 2.58`） | `f + 1`（`5` 或 `6`） | **182.2b / 165.4b** MLWE（FIPS 204 L3） | `crates/qtn-mpc` 已落地硬件加速 `vmull_p64` / `_mm_clmulepi64_si128` `GF(2^128)` SPDZ MAC、1-RTT 双向后量子 AEAD 流 + `EchoTranscriptHasher`、ESC `daBit`（`~4.0` 三元组/daBit）、精确 20-bit 无偏 FIPS 204 16 槽预签名包（单槽 `~19.6%` / 16 槽包 `~97%` 命中率，零泄露 HVZK 的离线 `w_0` 预筛）、非罚没 `ExcludeSilent` 自动隔离重试与零泄露 Pre-Open MAC 门禁（`opened_z_slots == 1`）。 |
+| **门限 `ML-DSA-65`**（`dkg`/`stash`/`signer` + `crates/qtn-mpc`） | `q = 8,380,417`（23-bit NTT） | `K=6, L=5`（`1280`） | 精确 `U[-4, 4]`（`σ = 2.58`） | `f + 1`（`5` 或 `6`） | **182.2b / 165.4b** MLWE（FIPS 204 L3） | `crates/qtn-mpc` 同时包含逐线带 MAC 的 `active` 参考工作进程引擎（`signer_worker.rs`）与硬件加速 128 路位切片 `GF(2^128)` + 1-RTT 后量子 AEAD 16 槽引擎（单槽 `~19.6%` / 16 槽包 `~97%` 命中率、`ExcludeSilent` 自动隔离重试；主网审计前将收敛为单一诚实多数恶意安全位切片引擎）。 |
 | **快速 BFT 平面**（`fast_plane.rs`，仅单机 Devnet） | `Q_C = 2^52 - 4095`（52-bit NTT） | `K=L=10`（`2560`） | 精确 `U[-4, 4]`，噪声淹没界 `2^40` | `f + 1 = 22` | **~146.6b / ~133.0b** MLWE · **~144.0b / ~130.6b** MSIS | 仅保留用于单机 Devnet 兼容；多机 `crates/qtn-node` 已由 Commonware `simplex` + 独立可归因 FIPS 204 `ML-DSA-65` 投票（+ 可选 `43-of-64` Plonky3 `KoalaBear` `FinalityAggregateAir` 检查点）取代。 |
-| **Module-MP12 离线 `PQ-vetKD`**（`pq_vetkd.rs` + `qtn-zk`） | `Q = 2^30 - 2^18 + 1`（30-bit NTT） | `k=6, m_0=12, m_1=30`（`sk=42` 多项式） | 陷门与 IBE `U[-2, 2]`，`SampleG` `σ_G = 150`，`σ_pre = 50,000` | 动态 `t-of-n`（`NodeId > 20`） | **148.0b / 134.4b** MPK 与 FO-IBE · **201.2b / 182.6b** `RLWE-2048` `tpk` · **133.62b** STARK | **V3 真正离线 FO-IBE + `112 × 4,096` `KoalaBear` `VetKdExtractShareAir`。** 发送方本地离线加密约 `30 µs`（0 STARK、0 RPC）；接收方一次提取 `sk_id`（本地执行 `[A_0 | B] sk_id ≡ u_id (mod Q)` 代数自检）后即可无限次离线解密（约 `34 µs`）；`MPK = (rho_A, B)` 跨 `t-of-n -> t'-of-n'` 重分享逐比特不变。 |
+| **Module-MP12 离线 `PQ-vetKD`**（`pq_vetkd.rs` + `qtn-zk`） | `Q = 2^30 - 2^18 + 1`（30-bit NTT） | `k=6, m_0=12, m_1=30`（`sk=42` 多项式） | 陷门与 IBE `U[-2, 2]`，`SampleG` `σ_G = 150`，`σ_pre = 50,000` | 动态 `t-of-n`（`NodeId > 20`） | **148.0b / 134.4b** MPK 与 FO-IBE · `RLWE-2048` `tpk`（主网前升级稠密分布） · **133.30b** STARK | **真正离线 FO-IBE + `112 × 4,096` `KoalaBear` `VetKdExtractShareAir`。** 发送方本地离线加密约 `30 µs`（0 STARK、0 RPC）；接收方一次提取 `sk_id`（本地执行 `[A_0 | B] sk_id ≡ u_id (mod Q)` 代数自检）后即可无限次离线解密（约 `34 µs`）；`MPK = (rho_A, B)` 跨届重分享逐比特不变（私有化 `SampleG` 随机源与稠密 `tpk` 加固为主网上线前置门禁）。 |
 | **Passkey 认证（`cose2`）** | `COSE -7`（`ES256` P-256）+ `COSE -49`（`ML-DSA-65`，**RFC 9964**） | — | OS CSPRNG | — | 真实 NIST P-256（经典）+ FIPS 204 L3（后量子） | `pq_lock` 开启后永久禁止 `COSE -7` 执行**一切**状态修改交易。ML-DSA 签名使用上下文 `webauthn-cose-49-mldsa65-rfc9964`（与通用 COSE ML-DSA 验证器的互通性待确认）；暂不接受 WebAuthn 断言（§2.3）。 |
 
 ### 3.1 已实现的信任模型
 
 依赖上文门限相关结论之前，请先阅读：
 
-- **门限执行。** `qtn-core --serve --dev-single-host-direct-sign` 运行开发模拟器。Simplex 处理有类型的订单、尝试和回执。[协议 21 说明](threshold-protocol-21.zh-CN.md) 列明独立 MPC 参考模块与守护进程各自支持的功能。 每个调用者最多有一笔在途 vetKD 派生。每次终局授权消耗预付 50 Gas 中的 10 Gas。取消的预登记不进入 CRL。已签发证书的撤销按快照高度纳入清单。持份者独立核验 `/rpc/threshold/proofs/{slot}/{call_id}` 的同根证明。未激活的密钥仅允许专门授权的自测。签名者在挑战时限内切换无法提供完整同根证明的数据源。
+- **门限执行。** `qtn-core --serve --dev-single-host-direct-sign` 运行开发模拟器。Simplex 处理有类型的订单、尝试和回执。[Simplex 门限协议说明](threshold-protocol-21.zh-CN.md) 列明独立 MPC 参考模块与守护进程各自支持的功能。 每个调用者最多有一笔在途 vetKD 派生。每次终局授权消耗预付 50 Gas 中的 10 Gas。取消的预登记不进入 CRL。已签发证书的撤销按快照高度纳入清单。持份者独立核验 `/rpc/threshold/proofs/{slot}/{call_id}` 的同根证明。未激活的密钥仅允许专门授权的自测。签名者在挑战时限内切换无法提供完整同根证明的数据源。
 - **可复现安全估算与外部审计。** 全部 Core-SVP MLWE 估算、`PQ-vetKD` 噪声淹没余量与 Plonky3 STARK 安全性均已通过 `python3 -B scripts/verify_lattice_security.py` 可复现核验（支持 `--emit-sage` 导出上游 `malb/lattice-estimator` 脚本）。外部独立第三方密码学审计与 FIPS 140-3 Level 3 HSM / CCADB 合规仍是主网上线前置门槛。
 
 ---
@@ -190,27 +190,27 @@ $$\text{外部真实付费流入（法币 / USDC} \rightarrow \text{QTN 买入�
 
 - **P2P 副本 TCP RPC（`crates/qtn-core/src/p2p_node.rs`）**：采用紧凑 **RFC 8949 二进制 CBOR** 帧（`cbor2::to_vec`），并封装为 **RFC 9052 / RFC 9964 `COSE_Sign1`**（`alg = -49` `ML-DSA-65`，`external_aad = "QTN-P2P-COSE-V3|" || rpc_nonce`），拒绝未鉴权与重放请求。
 - **Passkey 凭证与交易（`crates/qtn-core/src/chain_kernel.rs`）**：凭证支持标准 **`COSE_Key`** 规范 CBOR 导入导出（`-7` 为 `kty = 2 / EC2 / P-256`；`-49` 为 `kty = 7 / AKP`，RFC 9964）。每笔交易签名均为经校验的 **`COSE_Sign1`**，覆盖完整带长度前缀的交易摘要及 `external_aad = (chain_id, sender, nonce)`。
-- **IETF PLANTS MTC 检查点与静态瓦片（`crates/qtn-core/src/mtc_plants/` 与 `crates/qtn-node/src/mtc_tiled_store.rs`）**：支持确定性 RFC 8949 规范 CBOR `MtcCheckpoint`、`C2SP mtc-tlog@v0.2.0` `checkpoint`/`landmarks` 与 `8,192 B` 不可变高度-8 瓦片。
+- **IETF PLANTS MTC 检查点与静态瓦片（`crates/qtn-core/src/mtc_plants/` 与 `crates/qtn-node/src/mtc_tiled_store.rs`）**：支持确定性 RFC 8949 规范 CBOR `MtcCheckpoint`、`C2SP mtc-tlog` `checkpoint`/`landmarks` 与 `8,192 B` 不可变高度-8 瓦片。
 
-### 4.1 区块、轻客户端与确定性重放（`V8` / `RFC-002`）
+### 4.1 区块、轻客户端与确定性重放（`RFC-002`）
 
-- **状态根**（`QTN-BLOCK-STATE-ROOT-V8|`）：链 ID、高度、出块时间、父哈希、统一状态根 `state_root`（覆盖 15 个 `QTN-STATE-V8|<NS>|` 命名空间的 `QtnStateDb::root()`）、`block_mmb_root`、`ct_mmb_root`（双轨 IETF PLANTS 高度-8 瓦片透明日志）、交易 / 待执行系统调用 / 回执根、总供应量、累计销毁、Gas 总量、铸造与保留汇率、退还 Gas、排放槽位数、系统操作根、出块熵与单块账务根（`QTN-BLOCK-ACCOUNTING-V7|`）。轻客户端还会检查高度严格递增、时间戳单调、`emission_slots = clamp(高度差, 1, 1_800)`（1 小时上限）、退还量等于 `SyscallFailed` 回执之和，以及交易 / 系统操作根与区块体一致。
-- **统一 `V8` 状态树与 `QtnStateDb`（[RFC-002](storage-architecture-rfc.zh-CN.md)）**：退役旧版 `merkle.rs` `accounts_root`，收敛为 15 个域分离命名空间（`GLOBAL`、`ACCT`、`DELEG`、`RVOTE`、`CERT`、`IDENT`、`DACME`、`SIGNER`、`COMM`、`SLASH`、`REWARD`、`SYSCALL`、`RECEIPT`、`SYSOP`，键格式 `Sha256("QTN-STATE-V8|<NS>|" || canonical_id)`，运行于 `partitioned::p64k`），单根同时支持当前值包含证明（`KeyValueProof` / `Inclusion`）与不存在性证明（`ExclusionProof`）。
-- **轻客户端**：`GET /chain/account/{id}/proof`（及多机验证节点 `GET /rpc/account/{id}/proof`、`GET /rpc/cert/{smt_key_hex}/proof`）返回账户/证书状态、`V8` 包含或不存在证明、最新 `V8` 区块头字段及其终局签名；`qtn-cli verify account-proof --consensus-pk-digest <hex>` 依次校验叶子 → `state_root` → `QTN-BLOCK-STATE-ROOT-V8|` → 签名。
-- **不再有块外状态变更**：非用户签名的网关动作——devnet 水龙头、ACME 开户与欢迎销毁、EAB 赞助账户初始化、SMT-CT 记录、证书归属、身份绑定、吊销、ACME `keyChange` 与验证者罚没——都是带类型的 `SystemOp`，先记入日志再写入下一个区块（`system_ops_root`）；网关手续费与其操作在同一区块中原子结算。
+- **状态根**（`QTN-BLOCK-STATE-ROOT-V8|`）：链 ID、高度、出块时间、父哈希、统一状态根 `state_root`（覆盖 15 个 `QTN-STATE-V8|<NS>|` 命名空间的 `QtnStateDb::root()`）、`block_mmb_root`、`ct_mmb_root`（双轨 IETF PLANTS 高度-8 瓦片透明日志）、交易 / 待执行系统调用 / 回执根、总供应量、累计销毁、Gas 总量、铸造与保留汇率、退还 Gas、排放槽位数、系统操作根、出块熵与单块账务根（`QTN-BLOCK-ACCOUNTING-V8|`）。轻客户端还会检查高度严格递增、时间戳单调、`emission_slots = clamp(高度差, 1, 1_800)`（1 小时上限）、退还量等于 `SyscallFailed` 回执之和，以及交易 / 系统操作根与区块体一致。
+- **统一状态树与 `QtnStateDb`（[RFC-002](storage-architecture-rfc.zh-CN.md)）**：退役旧版 `merkle.rs` `accounts_root`，收敛为 15 个域分离命名空间（`GLOBAL`、`ACCT`、`DELEG`、`RVOTE`、`CERT`、`IDENT`、`DACME`、`SIGNER`、`COMM`、`SLASH`、`REWARD`、`SYSCALL`、`RECEIPT`、`SYSOP`、`THIST`，键格式 `Sha256("QTN-STATE-V8|<NS>|" || canonical_id)`，运行于 `partitioned::p64k`），单根同时支持当前值包含证明（`KeyValueProof` / `Inclusion`）与不存在性证明（`ExclusionProof`）。
+- **轻客户端**：`GET /chain/account/{id}/proof`（及多机验证节点 `GET /rpc/account/{id}/proof`、`GET /rpc/cert/{smt_key_hex}/proof`）返回账户/证书状态、包含或不存在证明、最新区块头字段及其终局签名；`qtn-cli verify account-proof --consensus-pk-digest <hex>` 依次校验叶子 → `state_root` → `QTN-BLOCK-STATE-ROOT-V8|` → 签名。
+- **不再有块外状态变更**：非直接用户签名的网关与 Simplex 门限动作——全部 **14 类强类型 `SystemOp`**（`FaucetCredit`、`RegisterAccount`、`SeedSponsorAccount`、`MintGasByBurn`、`UpsertCertRecord`、`AppendMtcLogEntry`、`RevokeCertRecord`、`SetCertOwner`、`BindIdentity`、`SupersedeIdentity`、`RotateCredential`、`SlashValidator`、`Threshold` 与 `EnqueueGatewayOrder`）——先记入日志再封装入区块（`system_ops_root`）；网关手续费与其操作在同一区块中原子结算。
 - **重放**：区块携带完整交易、系统操作、网关手续费与出块熵；`QuantumTrustChain::replay_block` 以记录的高度、时间戳、熵与系统调用回执从父状态重新执行区块，并要求结果与记录完全一致。限制：重放方需要相同的创世配置（CA 身份、证明者公钥）；完整区块体只保留最近 128 个（摘要保留 65,536 个），尚无区块体导出/归档格式；系统操作由运营方授权，而非用户签名。
 
 ---
 
 ## 5. 原型边界与主网演进路线图
 
-| 模块 | `v0.5.0` 多机测试网与模拟器现状 | 主网上线前置条件 |
+| 模块 | 当前多机测试网与模拟器现状 | 主网上线前置条件 |
 | :--- | :--- | :--- |
 | **BFT 共识引擎** | 多机 `qtn-validator` 基于 Commonware `simplex` + 可归因 FIPS 204 `ML-DSA-65` 投票（另有单机模拟器 `FastConsensusPlane`） | 跨地域广域网激励测试网压测 + 外部独立共识审计 |
 | **DKG 与门限签名** | `crates/qtn-mpc` Profile P2 无发牌方 DKG、硬件 `GF(2^128)` SPDZ MAC、无偏 20-bit FIPS 204 16 槽 Nonce（整包 `~97%` 命中率）与独立隔离副本金库（被拒槽 `z` 零泄露） | 全量分布式离线预处理压测与外部独立第三方密码学审计 |
 | **传输层机密性** | `qtn-node` 采用 `X25519 + FIPS 203 ML-KEM-768 + ML-DSA-65` 后量子混合传输，`qtn-mpc` 采用 `1-RTT` 双向后量子 AEAD 流 | 外部协议安全复核与硬件密钥库集成 |
-| **持久化与防重放墓碑** | 四支柱 `QtnStorageEngine`（`p64k` QMDB + `zstd` `BlockArchive` + `BlockMmb` + `MtcTiledLogStore`）与 `128 B` `fixed::Journal` WAL（`schema v17`） | 硬件 HSM 单调计数器与物理断电故障全量验收 |
-| **MTC 树结构** | `draft-ietf-plants-merkle-tree-certs-09` 高度-8（`8,192 B` 瓦片）`C2SP mtc-tlog` 双轨追加型日志（`Track A log 1..=32768`、`Track B log 32769..=65535`）+ Standalone 与 0 签名 Landmark-Relative X.509 MTC | 浏览器互通联调与 CCADB / Chrome CQRP 根库合规审计 |
+| **持久化与防重放墓碑** | 四支柱 `QtnStorageEngine`（`p64k` QMDB + `zstd` `BlockArchive` + `BlockMmb` + `MtcTiledLogStore`）与 `128 B` `fixed::Journal` WAL（公开测试网启动时存储与金库版本号统一重置为 `1`） | 硬件 HSM 单调计数器与物理断电故障全量验收 |
+| **MTC 树结构** | `draft-ietf-plants-merkle-tree-certs` 高度-8（`8,192 B` 瓦片）`C2SP mtc-tlog` 双轨追加型日志（`Track A log 1..=32768`、`Track B log 32769..=65535`）+ Standalone 与 0 签名 Landmark-Relative X.509 MTC | 浏览器互通联调与 CCADB / Chrome CQRP 根库合规审计 |
 | **dACME 域名核验** | 默认公网 DNS `HTTP-01`（私网 SSRF 屏蔽；回环模式仅限 `--dev`）+ 加固的 `dns-01`（泛域名、TC→TCP、CNAME）+ 经单一解析器的 RFC 8659 `CAA`；副本守护进程兼任证明者，每个名称各自达到独立法定数（13 个中的 9 个），与 ICA 签名者分离 | 由分布在独立 ASN 的 L1 验证者出具证明：多视点 DNS / HTTP / CAA 交叉核验与 `TLS-ALPN-01` |
 | **区块重放与归档** | 基于内存中保留的完整区块（`qtn-core` 最近 128 个；`qtn-node` 支持持久化 `zstd` `BlockArchive`）的 `replay_block` | 多运营商归档镜像与外部审计工具链 |
 | **网关系统操作** | 由运营方授权、写入区块的 `SystemOp`（水龙头 / 欢迎赠送仅限 devnet 且默认关闭） | 所有状态变更均为用户或验证者签名的交易；不再由运营方铸造 QTN |

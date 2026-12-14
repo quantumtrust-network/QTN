@@ -1,8 +1,8 @@
 # QuantumTrust Network (QTN) · Ecosystem Stakeholders, Governance Boundaries & Rights-Obligations Specification
 
-**[English](governance-and-roles.md) | [简体中文](governance-and-roles.zh-CN.md)** · [Whitepaper](whitepaper.md) · [Protocol Blueprint](blueprint.md) · [User Guide](user-guide.md) · [AccountId Spec](account-id-design.md) · [API Reference](api-reference.md)
+**[English](governance-and-roles.md) | [简体中文](governance-and-roles.zh-CN.md)** · [Whitepaper](whitepaper.md) · [Protocol Blueprint](blueprint.md) · [Threshold ML-DSA-65](threshold-mldsa65.md) · [PQ-vetKD](pq-vetkd.md) · [MTC Certificates](merkle-tree-certificates.md) · [User Guide](user-guide.md) · [AccountId Spec](account-id-design.md) · [API Reference](api-reference.md)
 
-> **Version**: v1.0 (grounded in the `qtn v0.5.0` protocol baseline)
+> **Status**: Active development baseline (grounded in the `qtn` repository implementation; internal protocol and schema version headers reset to `1` at public testnet launch)
 > **Scope**: Multi-party governance topology upon `QuantumTrust Network` mainnet launch, on-chain cryptographic and economic rights/obligations, and off-chain legal contract mappings required for public browser root-store inclusion (CCADB / Chrome CQRP / Mozilla / Apple).
 > **Compliance Notice**: This document specifies protocol architecture, incentive alignment, and industry-standard PKI governance mappings (RFC 3647 / CA/B Forum BR / WebTrust / ETSI). It does not constitute formal legal advice for any specific jurisdiction; binding mainnet legal instruments must be reviewed by qualified legal counsel retained by the Authority.
 
@@ -58,7 +58,7 @@ flowchart TB
 | **3. L1 Validators & dACME Nodes** | Block finality & multi-ASN domain validation | **`35%`** (`VALIDATOR_POOL`) + reserve `Gas` rate vote | Self + delegated `QTN` (**14-day** unbond, `15%` soft cap) | Stake slashing upon equivocation or falsified domain checks |
 | **4. MTC Archive & Mirror Cosigners** | Full transparency archiving & CQRP third-party cosigning | **`15%`** archive pool + external cosigning fees | Service bond & high-availability storage/bandwidth SLA | Reward forfeiture; removal from trusted witness mirror set |
 | **5. Web2 Commercial Sponsors** (`EAB Sponsors`) | Off-chain fiat billing & zero-crypto enterprise onboarding | Off-chain fiat service margin (zero on-chain privilege) | Purchased `QTN` inventory, off-chain KYC & chargeback reserve | Absorbs off-chain fiat defaults; returned `received_gas` is non-resalable |
-| **6. `QTN` Delegators & Guardians** | Economic security capital providers & recovery helpers | Pro-rata share of L1 `VALIDATOR_POOL` (zero free `Gas`) | Locked delegated `QTN` (**14-day** unbonding cooldown) | Pro-rata slashing loss alongside chosen validator *(mainnet target; `v0.5.0` slashes validator self-bond only)* |
+| **6. `QTN` Delegators & Guardians** | Economic security capital providers & recovery helpers | Pro-rata share of L1 `VALIDATOR_POOL` (zero free `Gas`) | Locked delegated `QTN` (**14-day** unbonding cooldown) | Pro-rata slashing loss alongside chosen validator *(mainnet target; current prototype slashes validator self-bond only)* |
 | **7. Subscribers & Protocol Users** | Domain owners, AI-agent networks, encrypted workspaces | Permissionless issuance, `pq_lock`, **`0-Gas` emergency revocation** | Pre-minted `Gas` spend; Subscriber Agreement duties | Mandatory certificate revocation for key compromise or misuse |
 | **8. Relying Parties & Root Stores** | Verifiers (browsers, service meshes, light clients) | Free CRL/MTC verification; capped `INSURANCE_POOL` claims | Relying Party Agreement chain, expiry & CRL check duties | Unverified or expired certificate reliance borne at own risk |
 | **9. Core Contributors & Auditors** | Protocol R&D, formal proofs & WebTrust/ETSI audits | `18%` team (1y cliff + 4y vest) / `35%` ecosystem / audit fees | Multi-year token vesting schedules & professional accreditation | Ecosystem value erosion on bugs; loss of audit accreditation |
@@ -84,22 +84,22 @@ The Foundation serves as the legal bridge between the decentralized PoS-BFT ledg
 
 L2 Signers custody shares of the `11-of-16` Root, `9-of-13` Issuing CA (`ML-DSA-65`), and `9-of-13` `PQ-vetKD` master keys. Because CA mis-issuance or key share leakage carries existential trust impact, L2 Signers earn the largest reward share (**`40%`**) under the strictest lockup and hardware duties.
 
-Under [protocol 21](threshold-protocol-21.md), each slot has one pending rotation and a monotone rotation sequence. Recheck signer eligibility at activation. A timeout permits an abort. Penalties require independently verifiable evidence attributed to the relevant epoch. A holder approves the exact MPC roster before locking. Verified signed violations include malformed share proofs and conflicting commitments. Silence alone never incurs a fine. Members of the frozen target authorize a test. The incoming roster gains business authority only when activation consumes the finalized test receipt. Recheck the bond of each actual voter and contributor. Locking a batch does not extend its evidence window.
+Under the [Simplex threshold protocol](threshold-protocol-21.md), each slot has one pending rotation and a monotone rotation sequence. Recheck signer eligibility at activation. A timeout permits an abort. Penalties require independently verifiable evidence attributed to the relevant epoch. A holder approves the exact MPC roster before locking. Verified signed violations include malformed share proofs and conflicting commitments. Silence alone never incurs a fine. Members of the frozen target authorize a test. The incoming roster gains business authority only when activation consumes the finalized test receipt. Recheck the bond of each actual voter and contributor. Locking a batch does not extend its evidence window.
 
 - **Core Rights**:
   1. **Highest Proof-of-Service Allocation**: Accrues pro-rata rewards from the `40%` `SIGNER_POOL` (funded by base slot emission plus `25%` 30-day EMA burn recycling), claimable on-chain via `ClaimStakingRewards`.
-  2. **Fail-Closed Refusal Right**: Has both the right and protocol mandate to refuse partial share release whenever a signing or `PQ-vetKD` request lacks finalized block settlement, violates EKU / `<= 100-day` lifetime bounds, or fails local Fiat-Shamir short-MLWE zero-knowledge well-formedness verification.
+  2. **Fail-Closed Refusal Right**: Has both the right and protocol mandate to refuse partial share release whenever a signing or `PQ-vetKD` request lacks finalized block settlement, same-root `QtnStateDb` state proofs, valid EKU / `<= 100-day` lifetime bounds, fresh 8-hour CAA evidence, or valid `VetKdIdentityScope` authorization.
 - **Binding Obligations**:
   1. **28-Day Extended Unbonding Cooldown**: Subject to a **`28-day` (`L2_SIGNER_UNBOND_COOLDOWN_BLOCKS = 1,209,600` blocks)** unbonding lockup—twice the L1 duration, and protected against reduction by shorter delegation cooldowns—ensuring delayed discovery of mis-issuance remains fully slashable during forensic investigation.
   2. **Certified Hardware Custody (Track A)**: Track A mainnet cosigners must generate and operate keys inside certified **FIPS 140-3 Level 3 HSMs** under dual-control physical security and audit access.
-  3. **Mandatory `fsync` WAL Tombstones & Zeroization**: Must `fsync` monotonic per-replica WAL signing tombstones to persistent storage *before* releasing any lattice pre-signature slot or partial share (preventing power-loss rollback nonce reuse and secret-key recovery), and must immediately `zeroize` rejected signing slots and ephemeral masks in memory.
-  4. **Liveness & Proactive Share Refresh**: Must maintain `PreSignatureStash` availability and participate in scheduled dealerless MPC share-refresh ceremonies.
+  3. **Mandatory `fsync` WAL Tombstones & Zeroization**: Must `fsync` monotonic per-replica WAL tombstones (`128 B` `fixed::Journal` frames in `qtn-signer`, `wal/replica-*.wal` in the single-host simulator) to persistent storage *before* releasing any lattice pre-signature slot or `PQ-vetKD` extraction share (preventing power-loss rollback nonce/perturbation reuse), and must immediately `zeroize` rejected signing slots and ephemeral masks in memory.
+  4. **Liveness & Proactive Share Refresh**: Must maintain pre-signature inventory availability, prove `PQ-vetKD` share correctness via `112 × 4,096` `KoalaBear` `VetKdExtractShareAir` STARKs, and participate in scheduled dealerless MPC share-refresh ceremonies.
 
 ### 3.3 L1 PoS Validators & Multi-Vantage dACME Operators (`35%` `VALIDATOR_POOL`)
 
-L1 Validators drive the `43-of-64` lattice BFT finality plane (`2.0 s` wall-clock slots) and execute Multi-Perspective Issuance Corroboration (MPIC) domain validation.
+L1 Validators drive the `43-of-64` post-quantum BFT finality plane (`2.0 s` wall-clock slots, running Commonware `simplex` with attributable `ML-DSA-65` votes in `qtn-validator`) and execute Multi-Perspective Issuance Corroboration (MPIC) domain validation.
 
-> **Prototype status (`v0.5.0`)**: L1 validators do not run network daemons yet, so the 13 devnet replica daemons stand in as dACME attestors (signing with their P2P node-auth keys from one host behind one resolver) and earn nothing from `VALIDATOR_POOL` for it. The attestor role is already separate in code: every DNS name needs its own BFT quorum of distinct attestors (`dacme_quorum()` = `n − ⌊(n − 1)/3⌋`, i.e. `9` of `13`), and the ICA signing quorum is never drawn from the attestors. Handing attestation to L1 validators at independent ASNs is a Phase 1 deliverable.
+> **Prototype status**: Multi-host `qtn-validator` daemons run Commonware `simplex` consensus and verify signed dACME evidence against keys pinned in `PublicGenesis` independently of the L1 validator and L2 signer rosters; in the single-host `qtn-core` simulator, the 13 loopback devnet replicas stand in as dACME attestors behind one configured DNS resolver and earn nothing from `VALIDATOR_POOL` for attestation. Every DNS name requires its own BFT quorum of distinct attestors (`dacme_quorum()` = `n − ⌊(n − 1)/3⌋`, i.e. `9` of `13`), and the ICA signing quorum is never drawn from the attestors. Distributing live attestation across geographically independent ASNs (multi-ASN MPIC) remains a mandatory mainnet gate.
 
 - **Core Rights**:
   1. **Consensus & Validation Rewards**: Receives pro-rata `35%` `VALIDATOR_POOL` rewards across `locked_bond + delegated` stake, with transparent validator commission rates.
@@ -108,12 +108,12 @@ L1 Validators drive the `43-of-64` lattice BFT finality plane (`2.0 s` wall-cloc
   1. **Multi-ASN Domain Corroboration & SSRF Blocking**: Must verify `HTTP-01`, `DNS-01` (including wildcards and CNAME chains), and `RFC 8659 CAA` records (fresh within **`CAA_MAX_AGE_SECS = 8 h`** of finalize) from independent ASN vantage points while enforcing private-IP SSRF blocks—never colluding to attest unverified domains.
   2. **CSPRNG Entropy & Deterministic Integer Consensus**: Must supply genuine **126-bit CSPRNG `block_entropy`** (nearly 2× CA/B Forum's 64-bit floor) for unpredictable certificate serials and run strictly deterministic checked-integer consensus logic.
   3. **Unconditional `0-Gas` Revocation Inclusion**: Must prioritize and include **`0-Gas` certificate revocations** without censorship, artificial delay, or block-rate throttling.
-  4. **Anti-Concentration Discipline**: Subject to the `15%` (`OPERATOR_REWARD_CAP_BPS = 1,500`) single-operator reward weight soft cap *(constant reserved in `v0.5.0`; reward-cap enforcement pending mainnet)*, with zero `veToken` vote-bribery mechanics.
+  4. **Anti-Concentration Discipline**: Subject to the `15%` (`OPERATOR_REWARD_CAP_BPS = 1,500`) single-operator reward weight soft cap *(constant reserved in the current prototype; reward-cap enforcement pending mainnet)*, with zero `veToken` vote-bribery mechanics.
 
 ### 3.4 MTC-CT Archive Nodes & Independent Mirror Cosigners (`15%` Archive Pool)
 
 - **Core Rights**: Earns the **`15%`** archive and mirror cosigning pool share, plus commercial fees when providing decentralized post-quantum transparency witnessing (Cosigning-as-a-Service) to external third-party CAs.
-- **Binding Obligations**: Independently pulls `C2SP mtc-tlog` tiles/entry bundles, verifies RFC 9162 / IETF PLANTS (`draft-ietf-plants-merkle-tree-certs-09`) append-only subtree consistency proofs and Track A/B X.509 policy rules before signing `CosignedSubtree` (`"subtree/v1\n\0"`) mirror cosignatures (satisfying Chrome CQRP witness diversity rules), and serves historical blocks, static `8,192 B` tiles, and dual-layer CRLs at high availability.
+- **Binding Obligations**: Independently pulls `C2SP mtc-tlog` tiles/entry bundles, verifies RFC 9162 / IETF PLANTS (`draft-ietf-plants-merkle-tree-certs`) append-only subtree consistency proofs and Track A/B X.509 policy rules before signing `CosignedSubtree` (`"subtree/v1\n\0"`) mirror cosignatures (satisfying Chrome CQRP witness diversity rules), and serves historical blocks, static `8,192 B` tiles, and dual-layer CRLs at high availability.
 
 ### 3.5 Permissionless Web2 Billing Sponsors (`EAB Sponsors`)
 
@@ -132,7 +132,7 @@ Because the chain kernel intentionally decouples fiat/USDC from consensus and gr
 
 - **Core Rights**: Holds, transfers, or burns `QTN` to self-mint `minted_gas` (with inline `1 Gas` fee auto-mint protection when `total_gas() == 0` so funded accounts never soft-lock); delegates `QTN` to L1 Validators via `DelegateStake` for pro-rata staking rewards; acts as a designated recovery helper when appointed via `SetGuardianRecovery`.
 - **Binding Obligations**:
-  1. **Shared Slashing Exposure & 14-Day Cooldown**: Delegated stake is subject to a **14-day** unbonding cooldown and shares pro-rata slashing losses on mainnet if the selected validator equivocates or misbehaves *(in the `v0.5.0` prototype, `slash_validator` debits only the validator's own `locked_bond_uqtn` and `unbonding_uqtn`)*.
+  1. **Shared Slashing Exposure & 14-Day Cooldown**: Delegated stake is subject to a **14-day** unbonding cooldown and shares pro-rata slashing losses on mainnet if the selected validator equivocates or misbehaves *(in the current prototype, `slash_validator` debits only the validator's own `locked_bond_uqtn` and `unbonding_uqtn`)*.
   2. **No Free `Gas` Entitlement**: Staking `QTN` secures consensus and earns Proof-of-Service rewards—it grants **zero free recurring `Gas` quota**.
   3. **Fiduciary Restraint as Guardian**: Designated Guardians may act strictly upon genuine owner-initiated recovery workflows within protocol constraints.
 
@@ -156,7 +156,7 @@ Includes public HTTPS operators, AI-agent networks (`PQ-ICCSA`), multi-cloud SPI
 Includes public web browsers (Track A) and services/SDKs verifying offline light-client proofs (Track B).
 
 - **Core Rights**:
-  1. **Open Cryptographic Verification**: Free access to Root/ICA chains, rolling MTC tree heads, sub-`1 KB` Sparse Merkle inclusion proofs (`~960 B` at 100M active certificates), light-client account proofs (`GET /chain/account/{id}/proof`), and dual-layer CRLs (`/pki/crl.pem` and `/pki/root-crl.pem`).
+  1. **Open Cryptographic Verification**: Free access to Root/ICA chains, dual-track IETF PLANTS MTC tree heads and `8,192 B` immutable `C2SP tlog-tiles`, sub-`1 KB` 0-signature Landmark-Relative MTC proofs (`~300–812 B`, verified in `< 2 µs`) and Standalone cosigned MTCs, self-verifying `QtnStateDb` light-client proofs (`GET /chain/account/{id}/proof`, `GET /rpc/cert/{smt_key_hex}/proof`), and dual-layer CRLs (`/pki/crl.pem` and `/pki/root-crl.pem`).
   2. **Capped Mis-Issuance Insurance Recourse**: Eligible to submit verified direct-damage claims against the on-chain **`INSURANCE_POOL` (capped at `5%` of total supply)** under CP/CPS rules in the event of proven node-collusion mis-issuance.
 - **Binding Obligations (Relying Party Agreement Prerequisites)**:
   1. **Full Path, Lifetime & EKU Validation**: Before trusting a certificate, must verify the `43-of-64` finality signature or Root signature chain, confirm `notBefore` / `notAfter` (`<= 100 days` and `finalized_block_height <= expires_at_height`), and enforce strict EKU isolation.
@@ -183,7 +183,7 @@ Includes public web browsers (Track A) and services/SDKs verifying offline light
 | Legal / Compliance Instrument | Counterparties Bound | Direct Binding to On-Chain Protocol Parameters |
 | :--- | :--- | :--- |
 | **1. Certificate Policy & CPS (RFC 3647)** | Authority, CCADB Root Programs, Auditors, All Operators & Users | Maps Dual-Track isolation, pure `serverAuth` EKU, `<= 100-day` lifetime, 8h `CAA`, dual CRLs, and incident SLAs |
-| **2. ACME Subscriber Agreement** | Authority ↔ Subscribers (including EAB-sponsored enterprises) | To be linked via `GET /acme/directory` `meta.termsOfService` *(not yet emitted in `v0.5.0`)*; JWS-signed at account creation to bind domain control & `0-Gas` revocation duty |
+| **2. ACME Subscriber Agreement** | Authority ↔ Subscribers (including EAB-sponsored enterprises) | To be linked via `GET /acme/directory` `meta.termsOfService` *(not yet emitted in the current prototype)*; JWS-signed at account creation to bind domain control & `0-Gas` revocation duty |
 | **3. Relying Party Agreement** | Authority ↔ Browsers, Application Servers & Light Clients | Published alongside root certificates & `/pki/*`; defines mandatory verification duties and `INSURANCE_POOL` liability cap |
 | **4. L2 HSM Custody & Signer SLA** | Authority ↔ Accredited Track A L2 Corporate Signers | Supplements on-chain 28-day unbonding/slashing with FIPS 140-3 L3 physical audit access and off-chain gross-negligence recourse |
 

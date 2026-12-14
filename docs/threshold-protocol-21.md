@@ -1,8 +1,8 @@
-# Threshold protocol 21
+# Simplex Threshold Protocol
 
-[简体中文](threshold-protocol-21.zh-CN.md) · [API and wire formats](api-reference.md#6-simplex-threshold-protocol-21) · [Storage](storage-architecture-rfc.md)
+**[English](threshold-protocol-21.md) | [简体中文](threshold-protocol-21.zh-CN.md)** · [Threshold ML-DSA-65](threshold-mldsa65.md) · [PQ-vetKD](pq-vetkd.md) · [MTC Certificates](merkle-tree-certificates.md) · [API and wire formats](api-reference.md#6-simplex-threshold-protocol) · [Storage](storage-architecture-rfc.md)
 
-This is a development implementation of the v2.1 / V3 design. The wire version is 21, the storage schema is 17, and the signer vault payload version is 23 (older schemas are rejected cleanly on startup). Use new chain and key material and empty storage partitions. Keep the original keys and consumption journals together. There is no migration tool.
+This document describes the active development implementation of the Simplex threshold protocol. During pre-testnet development, older incompatible disk schemas are rejected cleanly on startup (use fresh chain/key material and empty storage partitions; keep keys and consumption journals paired together). When the public testnet launches, wire-protocol, storage-schema, and signer-vault version headers will reset to `1`.
 
 ## Execution and authorization
 
@@ -16,7 +16,7 @@ This is a development implementation of the v2.1 / V3 design. The wire version i
 
 | Stage | Enforcement |
 | --- | --- |
-| ICA and root | 9 of 13 and 11 of 16 respectively. A bundle has 18 slots. The ledger checks signed manifests, compatible delivery rows and one lock. The sender and MPC sets remain fixed across rejected batches. |
+| ICA and root | 9 of 13 and 11 of 16 respectively. A bundle has 16 slots (`qtn_zk::threshold::SLOTS = 16`, indices `0..15`). The ledger checks signed manifests, compatible delivery rows and one lock. The sender and MPC sets remain fixed across rejected batches. |
 | Private rejection | Each recipient verifies a STARK, ciphertext path and decrypted commitment. The reference circuit uses authenticated openings, sacrificed triples and cross-domain bits. Unanimous `OpenWinner` permits precede opening. At least the threshold number of `ReleaseAck` votes bind the result after independent FIPS 204 verification. |
 | vetKD | Each authorization consumes one master-key use, including aborted attempts. The limit is 2²⁰. Attempts 0–4 occupy the upper byte of the session ID. Supervisors stream nine `VetKdExtractShareAir` STARK-verified encrypted shares one at a time (`<= 384 KiB` streamed witness envelope), check 36 pair matches and produce the signed witness aggregate. L1 checks witness signatures and canonical coefficients. |
 | Attribution | Missing messages, sampling rejection and timeouts carry no penalty. Historical records bind signed headers, delivery replay, proof mismatches and pair disputes to the committee that acted. A pair dispute reveals only one session seed and a proof of its derivation. |
@@ -56,31 +56,32 @@ For context see [MAC checking in MASCOT](https://eprint.iacr.org/2016/505.pdf#pa
 | --- | --- | --- |
 | A0 Recovery | Per-endpoint errors survive mixed rounds. Switching after a refusal consumes fresh material. Timeouts do not incur penalties. | A local error stops the attempt. |
 | A1 Proofs | Binding, share, pair derivation and directed-delivery replay checks | Individual component estimates do not establish lifetime security. |
-| A2 Active MPC | Per-holder VSS, authenticated openings, sacrifice, daBits, distributed DKG and an 18-slot generation path | Full-bundle preprocessing cost and live issuance still need validation. |
+| A2 Active MPC | Per-holder VSS, authenticated openings, sacrifice, daBits, distributed DKG and a 16-slot generation path (`qtn_mpc::active` reference worker backend alongside `qtn_mpc::{offline,online}` bit-sliced simulator) | Unifying a single honest-majority malicious-secure bit-sliced engine, full-bundle preprocessing cost, and live cross-host issuance still need validation. |
 | A3 Protocol | Orders, locks, receipts, refunds, CRLs and historical evidence | Asynchronous TLS profiles cover servers, clients and dual mTLS. Mailbox proof is unavailable. |
-| A4 Storage | Schema 17, durable journal, dual-track PLANTS MTC tiled store + persisted checkpoints, finality checkpoint, per-entry history and restart | Encrypted materials survive restart. Exhaustive power-cut tests remain open. |
+| A4 Storage | Unified four-pillar storage, durable journal, dual-track PLANTS MTC tiled store + persisted checkpoints, finality checkpoint, per-entry history and restart | Encrypted materials survive restart. Exhaustive power-cut tests remain open. |
 | A5 Processes | Signed genesis, isolated holders, same-root proofs, committee tests, derivation delivery and restart | Loopback coverage uses four validators and 13 vetKD holders. Cross-host acceptance is pending. |
 | A6 Release | Independent signature verification, simulator isolation and test scripts | Retiring the original reference paths requires acceptance of their replacements. External review remains pending. |
 
 ### Reference circuit resources
 
-Each evaluated slot needs at least 1,280 input masks, 100,096 daBits and 510,731 binary triples. Each rejected conversion candidate consumes an extra 23 daBits and 23 triples. `ResourcePlan::for_batch` computes the total for a given batch width and resampling allowance. Exhaustion aborts the attempt without revealing rejected responses.
+In the `qtn_mpc::active` reference worker circuit (`signer_worker.rs`), each evaluated slot needs at least 1,280 input masks, 100,096 daBits and 510,731 binary triples. Each rejected conversion candidate consumes an extra 23 daBits and 23 triples. `ResourcePlan::for_batch` computes the total for a given batch width and resampling allowance. Exhaustion aborts the attempt without revealing rejected responses.
 
-A nine-party online test used in-process links, public preprocessing vectors and throwaway keys. It ran signed exchanges, layer openings, blinded MAC checks, unanimous release and independent FIPS 204 verification. One release sample took 18.16 s and 1,237 transport exchanges. This excludes distributed preprocessing and actual network latency. Each residual sum is multiplied by a fresh secret field element before opening. A zero blinding factor adds a possible false acceptance term. Cumulative bounds remain open.
+A nine-party online test of the reference `active` circuit used in-process links, public preprocessing vectors and throwaway keys. It ran signed exchanges, layer openings, blinded MAC checks, unanimous release and independent FIPS 204 verification. One release sample took 18.16 s and 1,237 transport exchanges. This excludes distributed preprocessing and actual network latency. Each residual sum is multiplied by a fresh secret field element before opening. A zero blinding factor adds a possible false acceptance term. Cumulative bounds and convergence onto a single honest-majority bit-sliced active engine remain open.
 
-### Proof samples
+### Proof samples (`KoalaBear` Quintic-Extension Baseline)
 
-Single release-mode test vectors collected on an arm64 development host on 2026-12-12. Rows include trace padding. The signing examples use two slots. Sizes exclude transport and signatures. Other tests shared the host, so timings cannot predict isolated throughput or service latency. The pair derivation test reports size only.
+Serial `--release` medians collected on an Apple M1 Pro (`aarch64-apple-darwin`, `+neon,+aes`, `RAYON_NUM_THREADS=8`, `-- --test-threads=1`) on 2026-12-14 after migrating `crates/qtn-zk` to the 31-bit `KoalaBear` quintic extension ($|\mathbb{F}_{p^5}| \approx 2^{154.94}$) with SIMD LogUp and `HidingFriPcs` (`log_blowup = 4, num_queries = 30, query_pow_bits = 16`). Trace generation (`trace_gen`) is reported separately from end-to-end ZK FRI proving (`full_prove`).
 
-| Proof | Rows | Bytes | Prove (s) | Verify (ms) |
-| --- | ---: | ---: | ---: | ---: |
-| DkgBind · ICA | 4,096 | 220,011 | 8.05 | 11.04 |
-| DkgBind · vetKD | 16,384 | 269,965 | 26.89 | 17.89 |
-| NonceBind · ICA | 8,192 | 233,804 | 10.88 | 11.51 |
-| SignAndShare · ICA · 2 | 16,384 | 245,581 | 18.11 | 13.81 |
-| SignAndShare · Root · 2 | 16,384 | 246,765 | 20.62 | 12.31 |
-| PairSeedDerive | 128 | 122,438 | — | — |
-| VetKdShare | 4,096 | 274,187 | 5.85 | 14.46 |
+| Circuit / Configuration | Padded Rows | Proof Size | `trace_gen` (ms) | `full_prove` (s) | `verify` (ms) | Composite Soundness (Conjectured FRI) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `SignAndShareAir (B=2)` · `n=5, t=3` | 4,096 | ~240 KB | 6.79 | 0.624 | 7.32 | 128.89 bits |
+| `SignAndShareAir (B=2)` · ICA (`n=13, t=9`) | 8,192 | ~255 KB | 12.50 | 1.490 | 8.10 | 128.89 bits |
+| `SignAndShareAir (B=2)` · Root (`n=16, t=11`) | 8,192 | ~255 KB | 13.59 | 1.347 | 8.35 | 128.89 bits |
+| `VetKdExtractShareAir` (`112 cols`, Module-MP12) | 4,096 | <= 384 KiB env | — | ~0.6–1.5 (est.) | ~8–15 | 133.30 bits |
+| `ReshareDealAir` / `ReshareAccAir` | 4,096–8,192 | <= 512 KiB cap | — | — | — | 129.35 bits |
+| `SignDisputeAir` (fault-only) | 4,096 | <= 512 KiB cap | 0 (happy path) | — | — | 128.93 bits |
+| `PairSeedDeriveAir` | 128 | ~122 KB | — | — | — | 134.45 bits |
+| `FinalityAggregateAir` (`43-of-64`) | 4,096 | — | — | — | — | 133.46 bits |
 
 ## Review follow-up for holders
 
@@ -101,13 +102,13 @@ Single release-mode test vectors collected on an arm64 development host on 2026-
 3. Independently verify the genesis digest, then run `--endorse-genesis FILE --expect-digest HEX --vault-dir DIR`. Holders check the local DKG, peer keys, commitments and pair roots, journal one choice and return a `GenesisMember` vote. Validators and workers still verify the full `PublicGenesis` and signatures for every role.
 4. Start `--worker --vault-dir DIR --chain-id ID --genesis FILE --validators PK@IP:PORT,...`. Signing MPC also needs a locally pinned `--mpc-peers PEERS.cbor`. Explicit `--dev` permits 4–63 loopback validators. A local supervisor sends jobs over [private pipes](api-reference.md#63-local-holder-interface). Each holder independently obtains signed reports and verifies finality and same-root proofs. A second check follows long proving operations. The supervisor receives signed results and directed ciphertexts.
 5. Genesis and incoming committees request `AuthorizeCommitteeSelfTest` with `call_id = 0`. The ledger allocates a regular positive ID. The challenge binds the chain, slot, target epoch, roster, rotation and sequence. ML-DSA uses a separate signing context. The vetKD test uses disposable public test transport material and verifies decryption. Tests cost no user Gas. Each authorized vetKD attempt still spends a master use. Genesis success activates that slot. For rotation, the activation transaction rechecks the frozen target and consumes the finalized test receipt.
-6. Use `Prepare` for each signing batch with the exact MPC group. `Allocate` checks all 18 local encrypted slots. After `Send` and `Receive`, collect `ApproveLock` votes and wait for a finalized lock before `Evaluate`. `Release` requires unanimous opening votes. `Answer` checks a signed complaint and retained path for one recipient. Inventory, inbox and winner state are volatile. A restart discards them. `Discard` cannot undo durable barriers.
+6. Use `Prepare` for each signing batch with the exact MPC group. `Allocate` checks all 16 local encrypted slots (`SLOTS = 16`). After `Send` and `Receive`, collect `ApproveLock` votes and wait for a finalized lock before `Evaluate`. `Release` requires unanimous opening votes. `Answer` checks a signed complaint and retained path for one recipient. Inventory, inbox and winner state are volatile. A restart discards them. `Discard` cannot undo durable barriers.
 
-Arithmetic sampling uses the [random-square method](https://www.daimi.au.dk/~ivan/mpc.pdf#page=70). Short sampling opens random squares and rejection flags, discards zero squares and rejects four-bit candidates above eight. Each offline nonce slot needs 25,600 arithmetic bits, 35,328 daBits and 198,144 binary triples before resampling. The correction formula test covers all 8,380,417 residues. The nine-party circuit also checks boundary values. This arithmetic sampler differs from the cross-domain baseline in v2.1 and needs independent analysis.
+Arithmetic sampling uses the [random-square method](https://www.daimi.au.dk/~ivan/mpc.pdf#page=70). Short sampling opens random squares and rejection flags, discards zero squares and rejects four-bit candidates above eight. Each offline nonce slot needs 25,600 arithmetic bits, 35,328 daBits and 198,144 binary triples before resampling. The correction formula test covers all 8,380,417 residues. The nine-party circuit also checks boundary values. This arithmetic sampler differs from an all-cross-domain sampler baseline and needs independent analysis.
 
 ## Proof error estimates
 
-`python3 -B scripts/verify_lattice_security.py` separates error terms under the V3 `KoalaBear` quintic-extension ($|\mathbb{F}_{p^5}| \approx 2^{154.94}$) Plonky3 0.8 parameters (`HidingFriPcs`, `log_blowup = 4, num_queries = 30, query_pow_bits = 16`), achieving `128.83–134.45 bits` single-proof composite soundness (including algebraic Schwartz-Zippel folding terms) across all 9 AIRs. Cumulative lifetime multi-proof bounds, memory transferred internally to Plonky3, and compiler-generated temporary copies still require external cryptographic audit review.
+`python3 -B scripts/verify_lattice_security.py` separates error terms under the `KoalaBear` quintic-extension ($|\mathbb{F}_{p^5}| \approx 2^{154.94}$) Plonky3 parameters (`HidingFriPcs`, `log_blowup = 4, num_queries = 30, query_pow_bits = 16`), achieving `128.83–134.45 bits` single-proof composite soundness (including algebraic Schwartz-Zippel folding terms) across all 9 AIRs under the standard FRI capacity/proximity-gap conjecture (corresponding to `~76 bits` under the unconditional provable Johnson bound $\log_2(1/\sqrt{\rho})$). Cumulative lifetime multi-proof bounds, memory transferred internally to Plonky3, and compiler-generated temporary copies still require external cryptographic audit review.
 
 Short sampling, squares, rejection flags and public outputs use Reed–Solomon consistency for openings. The folding and online paths also use pre-authenticated data. Fold coefficients use 23 or 52 bits each. Encrypted deliveries bind the recipient key and session. Cross-domain bits use a tree of XORs.
 
@@ -128,11 +129,11 @@ The launcher samples total process-group RSS about every 150 ms. The build stops
 | Case | Passing criteria |
 | --- | --- |
 | Parameters | Repository lattice and STARK parameter checks pass |
-| Signing | Two protocol 21 slots pass directed delivery and replay. A substituted header fails. All four commitments match in an in-process Profile P2 3-of-4 dealerless DKG. Each rejection retires a single-slot bundle. The winner passes independent FIPS 204 verification. Wrong contexts and messages fail |
+| Signing | Two threshold signing slots pass directed delivery and replay. A substituted header fails. All four commitments match in an in-process Profile P2 3-of-4 dealerless DKG. Each rejection retires a single-slot bundle. The winner passes independent FIPS 204 verification. Wrong contexts and messages fail |
 | Pair seed | A real `PairSeedDeriveAir` proof verifies only for the expected session |
 | Network | Three loopback child processes simulate nine holders over 36 mutually authenticated links. Both fields exercise VSS, triple sacrifice and MAC-checked opening. All nine signatures, common transcripts and independent interpolation agree. Tampering fails |
 | Restart | After reopening a temporary encrypted vault, the WAL rejects both an exact replay and a new session with a spent use index, then accepts a fresh pair |
-| vetKD and ledger | A protocol 21 mask dispute proof binds the use index. Reference resharing from 2-of-3 to 3-of-4 preserves the master key ID. Check ciphertext STARK, quorum and client decryption of a pre-rotation ciphertext. A separate [order test](../crates/qtn-node/examples/threshold_light/ledger.rs) reuses that public ciphertext to check 3-of-4 finality certificates, four-block replay, standalone V8 proofs, duplicate refusal and exactly one 50 Gas refund on expiry |
+| vetKD and ledger | A threshold mask dispute proof binds the use index. Reference resharing from 2-of-3 to 3-of-4 preserves the master key ID. Check ciphertext STARK, quorum and client decryption of a pre-rotation ciphertext. A separate [order test](../crates/qtn-node/examples/threshold_light/ledger.rs) reuses that public ciphertext to check 3-of-4 finality certificates, four-block replay, standalone state proofs, duplicate refusal and exactly one 50 Gas refund on expiry |
 
 The launcher atomically updates `target/threshold-light/report.json` with the source digest, timings, sampled peaks and exclusions. Require exit code zero and `status = passed` for this run. Incomplete runs, missing process accounting, changed inputs or failed checks cannot pass. Run `python3 -B scripts/test_accept_threshold_light.py` separately to exercise the launcher safeguards.
 

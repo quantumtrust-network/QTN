@@ -2,7 +2,7 @@
 
 > This codebase is yours: what it's for and how it's built are your call, and you'll keep building on it.
 >
-> **Status**: Multi-host testnet-ready prototype (`v0.5.0`, `STORAGE_SCHEMA_VERSION = 17`; **V3 Core Subsystems + RFC-001 M1–M4 & RFC-002 PR-1–PR-4 landed**). Keep security caveats honest in docs and code comments — never claim production FIPS 140-3 Level 3 HSM custody, CCADB/WebTrust audit completion, or external third-party cryptographic audit sign-off until mainnet audits are completed.
+> **Status**: Active-development multi-host testnet-ready prototype (**Core Subsystems + RFC-001 M1–M4 & RFC-002 PR-1–PR-4 landed**; internal wire-protocol, storage-schema, and signer-vault version headers will reset to `1` at public testnet launch). Keep security caveats honest in docs and code comments — never claim production FIPS 140-3 Level 3 HSM custody, CCADB/WebTrust audit completion, or external third-party cryptographic audit sign-off until mainnet audits are completed.
 
 ---
 
@@ -13,44 +13,44 @@ qtn/
 ├── Cargo.toml                 # Cargo virtual workspace (resolver = "2"), shared version & deps
 ├── Cargo.lock                 # Unified Rust lockfile (keep committed)
 ├── crates/
-│   ├── qtn-zk/                # Plonky3 0.8.0 KoalaBear deg-5 + SIMD LogUp STARKs (MlDsaKoalaAir, ReshareDeal/AccAir, SignDisputeAir, VetKdExtractShareAir, FinalityAggregateAir) & FIPS 203 ML-KEM-768 delivery
+│   ├── qtn-zk/                # Plonky3 KoalaBear deg-5 + SIMD LogUp STARKs (MlDsaKoalaAir, ReshareDeal/AccAir, SignDisputeAir, VetKdExtractShareAir, FinalityAggregateAir) & FIPS 203 ML-KEM-768 delivery
 │   ├── qtn-core/              # Core protocol lib + unified node daemon binary (`qtn-core`)
 │   │   └── src/
 │   │       ├── account_id.rs  # 16B unified Base64URL AccountId, derivation, vanity miner
 │   │       ├── chain_kernel.rs# Zero-clone OverlayMap/CertRegistryOverlay E-RoT PoS-BFT state machine, VetKdIdentityScope, Passkey COSE_Sign1, Gas controller, gateway settlement & replay
-│   │       ├── block.rs       # FinalizedPublicBlock, V8 (state_root, block_mmb_root, ct_mmb_root), block verification & replay checks
+│   │       ├── block.rs       # FinalizedPublicBlock, (state_root, block_mmb_root, ct_mmb_root), block verification & replay checks
 │   │       ├── state_delta.rs # 15-namespace QTN-STATE-V8 keyspace, O(1) GlobalEconomicsState, PersistedCertState, StateDelta (incl. AppendedMtcEntry) & V8StateProof
 │   │       ├── system_ops.rs  # Typed gateway SystemOp journal (incl. AppendMtcLogEntry) sealed into blocks
 │   │       ├── clock.rs       # Wall-clock 2 s slot heights (ChainClock) & per-slot emission
 │   │       ├── committee.rs   # L2 signer registry, CommitteeEpochState, Plonky3ReshareProofVerifier, VetKdSelfTestAttestation & fraud proofs
 │   │       ├── rewards.rs     # StakingRewardLedger (35% validator / 40% L2 signer pro-rata rewards)
-│   │       ├── light_client.rs# V8 light-client inclusion & exclusion proof verification
+│   │       ├── light_client.rs# Light-client inclusion & exclusion proof verification
 │   │       ├── identity.rs    # Identity URI registry (DNS / account-scoped / opaque ownership rules)
 │   │       ├── stable_codec.rs# Compact integer-keyed CBOR *Repr codecs (RFC 8949)
-│   │       ├── storage.rs     # Atomic state.cbor + 0600 devnet_keys.cbor persistence (schema v17)
-│   │       ├── acme_server.rs # Unified HTTP gateway (ACME v2 + PLANTS MTC Standalone & 202->200 Landmark routes, C2SP /mtc/* tiles, Chain RPC, V8 proofs, /metrics)
+│   │       ├── storage.rs     # Atomic state.cbor + 0600 devnet_keys.cbor persistence
+│   │       ├── acme_server.rs # Unified HTTP gateway (ACME v2 + PLANTS MTC Standalone & 202->200 Landmark routes, C2SP /mtc/* tiles, Chain RPC, state proofs, /metrics)
 │   │       ├── p2p_node.rs    # 13-node CBOR + COSE_Sign1 TCP daemons, WAL tombstones, DNS-01
 │   │       ├── dkg.rs / stash.rs / signer.rs / ring.rs / shamir.rs
 │   │       ├── fast_plane.rs  # 43-of-64 52-bit NTT lattice BFT finality & PQ-ICCSA
 │   │       ├── pq_vetkd.rs / vetkd_protocol.rs # Module-MP12 true offline FO-IBE (`~30 µs` encrypt / `~34 µs` decrypt) & 112x4096 `VetKdExtractShareAir` 1-round extraction
-│   │       ├── mtc_plants/    # IETF PLANTS (`draft-ietf-plants-merkle-tree-certs-09`) TrustAnchorId, RFC 9925 CA, 12-step clock-anchored verifier, height-8 tiled log & zero-clone ledger overlays
+│   │       ├── mtc_plants/    # IETF PLANTS (`draft-ietf-plants-merkle-tree-certs`) TrustAnchorId, RFC 9925 CA, 12-step clock-anchored verifier, height-8 tiled log & zero-clone ledger overlays
 │   │       ├── x509.rs / csr.rs / pki_chain.rs / time_util.rs
 │   │       ├── lib.rs         # Public module exports & integration test suite
 │   │       └── main.rs        # Simulation exporter & `--serve` node entrypoint
-│   ├── qtn-mpc/               # Hardware-accelerated accountable pure-Rust MPC (`QTN-REFACTOR-TSS-V3` & arXiv:2601.20917)
+│   ├── qtn-mpc/               # Hardware-accelerated accountable pure-Rust MPC (arXiv:2601.20917)
 │   │   └── src/
 │   │       ├── gf2_128_hw.rs / gf256.rs # Hardware `vmull_p64`/`pclmulqdq` GF(2^128) SPDZ MACs, 128-way bit-sliced comparators & SWAR GF(2^8) Shamir/RS checks
 │   │       ├── aead_channel.rs# 1-RTT mutual ML-KEM-768 + ML-DSA-65 handshake -> ChaCha20-Poly1305 streams, EchoTranscriptHasher & dispute frames
 │   │       ├── dabit_esc.rs / shamir_mpc.rs # ESC Cut-and-Choose daBits (~4.0 triples/daBit), Beaver triples & Kogge-Stone/CSA HighBits
 │   │       ├── dkg.rs / vetkd_trapdoor_dkg.rs # Dynamic `t-of-n` ML-DSA-65 DKG (`NodeId > 20`) & Schur-complement Module-MP12 trapdoor DKG + MPK-invariant reshare
-│   │       ├── offline.rs     # Dealerless AEAD 16-slot pre-signature pipeline (`PreSigBundleManifestV3`, unbiased 20-bit FIPS 204 nonces `~97%` bundle hit rate, zero `w_0` leakage)
+│   │       ├── offline.rs     # Dealerless AEAD 16-slot pre-signature pipeline (`PreSigBundleManifest`, unbiased 20-bit FIPS 204 nonces `~97%` bundle hit rate, zero `w_0` leakage)
 │   │       ├── online.rs      # Pre-Open MAC/Echo gated online signing (`ExcludeSilent` liveness retry, zero rejected-`z` leakage, `Equivocation`/`InvalidShare`)
 │   │       └── wire.rs        # Wire framing for Commonware `CH_MPC_OFFLINE`
 │   ├── qtn-node/              # Commonware multi-host BFT stack (`qtn-validator`, `qtn-signer`, `qtn-gateway`) & Byzantine + faulty-storage chaos sim
 │   │   └── src/
 │   │       ├── mldsa_scheme.rs# Attributable deterministic FIPS 204 ML-DSA-65 Simplex Scheme & equivocation bridge
 │   │       ├── pq_transport.rs# Multiplexed commonware-p2p over X25519 + FIPS 203 ML-KEM-768 + ML-DSA-65 PQ-hybrid Upgrader
-│   │       ├── mtc_tiled_store.rs # Height-8 (`8,192 B` immutable tile) `C2SP mtc-tlog@v0.2.0` dual-track store (`Track A log 1..=0x8000`, `Track B log 0x8001..=0xFFFF`) & `MtcMirrorCosignerNode`
+│   │       ├── mtc_tiled_store.rs # Height-8 (`8,192 B` immutable tile) `C2SP mtc-tlog` dual-track store (`Track A log 1..=0x8000`, `Track B log 0x8001..=0xFFFF`) & `MtcMirrorCosignerNode`
 │   │       ├── storage_engine.rs # Four-pillar QtnStorageEngine<E, S> (QtnStateDb p64k/mmb, BlockArchive zstd, BlockMmb BackwardFold, dual-track MtcTiledLogStore + journal, HeadMeta)
 │   │       ├── consensus_node.rs # Simplex Automaton/Relay/Reporter with speculative MerkleizedBatch + MtcDualTrackFrontier pipeline & BlockArchive catch-up
 │   │       ├── signer_vault.rs# Commonware ping-pong Metadata encrypted vault + 128B fixed::Journal<E, ConsumedNonceFrame> WAL + epoch erasure
@@ -111,7 +111,7 @@ python3 -B scripts/verify_openssl.py
 - Prefer `--release` (with `<specific_test_filter>` and `-- --test-threads=1`) when running lattice / threshold `ML-DSA-65` unit tests (debug builds are much slower).
 - Always run Python with **`python3 -B`** to avoid leaving `__pycache__/` in the working tree.
 - Do **not** run `./target/release/qtn-core` without `--serve` unless you specifically need to regenerate `certs_out/` artifacts.
-- `scripts/e2e_acme_client.py` auto-resolves binaries relative to repo root (`CARGO_TARGET_DIR` respected if set) and asserts that `/acme/directory` reports the workspace version (`0.5.0`). Keep version bumps synchronized across root `Cargo.toml`, `acme_server.rs`, and `e2e_acme_client.py`.
+- `scripts/e2e_acme_client.py` auto-resolves binaries relative to repo root (`CARGO_TARGET_DIR` respected if set) and asserts that `/acme/directory` reports the active workspace version from root `Cargo.toml`. Keep workspace version updates synchronized across root `Cargo.toml`, `acme_server.rs`, and `e2e_acme_client.py` (and omit hardcoded version numbers from `docs/` during active pre-testnet development; internal protocol/schema/vault versions reset to `1` at public testnet launch).
 
 ---
 
@@ -157,7 +157,11 @@ python3 -B scripts/verify_openssl.py
 - **Keep bilingual docs synchronized** whenever modifying tokenomics, CLI subcommands, HTTP routes, CBOR keys, `SystemOp` variants or domain-separation tags:
   - `README.md` & `README.zh-CN.md` (overview, quickstart, docs table)
   - `docs/whitepaper.md` & `docs/whitepaper.zh-CN.md`
+  - `docs/threshold-mldsa65.md` & `docs/threshold-mldsa65.zh-CN.md` (general-reader threshold `ML-DSA-65` guide)
+  - `docs/pq-vetkd.md` & `docs/pq-vetkd.zh-CN.md` (general-reader `PQ-vetKD` guide)
+  - `docs/merkle-tree-certificates.md` & `docs/merkle-tree-certificates.zh-CN.md` (general-reader IETF PLANTS `MTC` guide)
   - `docs/blueprint.md` & `docs/blueprint.zh-CN.md`
+  - `docs/threshold-protocol-21.md` & `docs/threshold-protocol-21.zh-CN.md`
   - `docs/multi-node-architecture-rfc.md` & `docs/multi-node-architecture-rfc.zh-CN.md` (multi-host BFT, ZK-VSR resharing & Profile P2 MPC roadmap)
   - `docs/storage-architecture-rfc.md` & `docs/storage-architecture-rfc.zh-CN.md` (RFC-002 four-pillar QMDB Current / MMB / Archive storage engine & fixed-frame WAL)
   - `docs/governance-and-roles.md` & `docs/governance-and-roles.zh-CN.md`
