@@ -133,7 +133,7 @@ use p256::ecdsa::signature::{Signer as P256Signer, Verifier as P256Verifier};
 use p256::ecdsa::{
     Signature as P256Signature, SigningKey as P256SigningKey, VerifyingKey as P256VerifyingKey,
 };
-use p256::EncodedPoint;
+use p256::Sec1Point;
 use rand_chacha::ChaCha20Rng;
 use serde::{Deserialize, Serialize};
 use serde_bytes::{ByteArray, ByteBuf};
@@ -644,7 +644,7 @@ impl PasskeyCredential {
             CosePasskeyAlg::Es256Classical => {
                 let vk = P256VerifyingKey::from_sec1_bytes(&self.public_key_bytes)
                     .map_err(|_| "invalid NIST P-256 SEC1 public key for COSE_Key EC2")?;
-                let pt = vk.to_encoded_point(false);
+                let pt = vk.to_sec1_point(false);
                 let x = pt.x().ok_or("missing P-256 x coordinate")?;
                 let y = pt.y().ok_or("missing P-256 y coordinate")?;
                 key.set_kty(cose_iana::KeyTypeEC2);
@@ -718,13 +718,13 @@ impl PasskeyCredential {
                 .ok_or("COSE_Key EC2 missing y (-3)")?;
             let x_arr: [u8; 32] = x.try_into().map_err(|_| "P-256 x must be 32 bytes")?;
             let y_arr: [u8; 32] = y.try_into().map_err(|_| "P-256 y must be 32 bytes")?;
-            let pt = EncodedPoint::from_affine_coordinates(&x_arr.into(), &y_arr.into(), false);
-            let vk = P256VerifyingKey::from_encoded_point(&pt)
+            let pt = Sec1Point::from_affine_coordinates(&x_arr.into(), &y_arr.into(), false);
+            let vk = P256VerifyingKey::from_sec1_point(&pt)
                 .map_err(|_| "invalid P-256 point in COSE_Key")?;
             Ok(Self {
                 cred_id,
                 alg: CosePasskeyAlg::Es256Classical,
-                public_key_bytes: ByteBuf::from(vk.to_encoded_point(true).as_bytes().to_vec()),
+                public_key_bytes: ByteBuf::from(vk.to_sec1_point(true).as_bytes().to_vec()),
             })
         } else {
             Err("unsupported COSE_Key (kty, alg) combination".into())
@@ -9958,6 +9958,7 @@ impl PresigCoordinator<'_> {
         let mut call_suspects: BTreeSet<NodeId> = BTreeSet::new();
         let mut last_unreachable: Vec<NodeId> = Vec::new();
         let mut last_missing: Vec<NodeId> = Vec::new();
+        let mut last_detail: Option<String> = None;
         let mut tried = 0usize;
         for _ in 0..MAX_P2P_SIGN_ATTEMPTS {
             if members.difference(&call_suspects).count() < threshold {
@@ -10018,6 +10019,9 @@ impl PresigCoordinator<'_> {
                     if let Some(e) = failure.local {
                         return Err(e);
                     }
+                    if failure.detail.is_some() {
+                        last_detail = failure.detail;
+                    }
                     last_missing.clear();
                     last_unreachable.clear();
                     for (id, fault) in failure.endpoints {
@@ -10046,6 +10050,9 @@ impl PresigCoordinator<'_> {
         }
         if !last_missing.is_empty() {
             notes.push(format!("last missing-bundle replicas: {:?}", last_missing));
+        }
+        if let Some(d) = last_detail {
+            notes.push(format!("detail: {d}"));
         }
         let detail = if notes.is_empty() {
             String::new()

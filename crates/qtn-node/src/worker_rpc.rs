@@ -359,13 +359,17 @@ pub fn stream_witness_to_worker(
     shares: &[Contribution],
 ) -> Result<Reply, String> {
     let session_digest = witness_session_digest(call_id, decision, shares)?;
-    let ask = |r: &mut dyn Read, w: &mut dyn Write, job: &Job| -> Result<Reply, String> {
-        let bytes = cbor2::to_canonical_vec(job).map_err(|e| e.to_string())?;
-        if bytes.len() > MAX_JOB {
+    let mut scratch = Vec::with_capacity(4096);
+    let mut ask = |r: &mut dyn Read, w: &mut dyn Write, job: &Job| -> Result<Reply, String> {
+        scratch.clear();
+        scratch.extend_from_slice(&[0u8; 4]);
+        cbor2::to_canonical_vec_into(job, &mut scratch).map_err(|e| e.to_string())?;
+        let payload_len = scratch.len() - 4;
+        if payload_len > MAX_JOB {
             return Err("oversized worker request".into());
         }
-        w.write_all(&(bytes.len() as u32).to_be_bytes())
-            .and_then(|_| w.write_all(&bytes))
+        scratch[..4].copy_from_slice(&(payload_len as u32).to_be_bytes());
+        w.write_all(&scratch)
             .and_then(|_| w.flush())
             .map_err(|e| e.to_string())?;
         let raw = read_frame(&mut *r)?.ok_or("worker closed stream")?;
@@ -433,13 +437,15 @@ pub fn write_frame(
     writer: &mut (impl Write + ?Sized),
     msg: &impl serde::Serialize,
 ) -> Result<(), String> {
-    let bytes = cbor2::to_canonical_vec(msg).map_err(|e| e.to_string())?;
-    if bytes.len() > MAX_JOB {
+    let mut framed = vec![0u8; 4];
+    cbor2::to_canonical_vec_into(msg, &mut framed).map_err(|e| e.to_string())?;
+    let payload_len = framed.len() - 4;
+    if payload_len > MAX_JOB {
         return Err("oversized worker response".into());
     }
+    framed[..4].copy_from_slice(&(payload_len as u32).to_be_bytes());
     writer
-        .write_all(&(bytes.len() as u32).to_be_bytes())
-        .and_then(|_| writer.write_all(&bytes))
+        .write_all(&framed)
         .and_then(|_| writer.flush())
         .map_err(|e| e.to_string())
 }

@@ -94,7 +94,7 @@ mod tests {
             let mut raw = [0u8; 32];
             rng.fill(&mut raw);
             if let Ok(sk) = P256SigningKey::from_slice(&raw) {
-                let pk_sec1 = sk.verifying_key().to_encoded_point(true).as_bytes().to_vec();
+                let pk_sec1 = sk.verifying_key().to_sec1_point(true).as_bytes().to_vec();
                 return (pk_sec1, sk);
             }
         }
@@ -267,11 +267,12 @@ mod tests {
             let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
             addrs.insert(*id, closed);
         }
-        let cluster = crate::p2p_node::NetworkedP2pCluster::new(
+        let mut cluster = crate::p2p_node::NetworkedP2pCluster::new(
             addrs,
             old.node_auth_pks.clone(),
             old.coordinator_sk_bytes,
         );
+        cluster.retain_local_daemons_from(&old);
         let next_nonce = old.next_rpc_nonce.load(std::sync::atomic::Ordering::SeqCst);
         cluster.next_rpc_nonce.store(next_nonce, std::sync::atomic::Ordering::SeqCst);
         cluster.clone_vetkd_verifier_from(&old);
@@ -701,11 +702,12 @@ mod tests {
             rotated.insert(dead, closed);
         }
         let next_nonce = old.next_rpc_nonce.load(std::sync::atomic::Ordering::SeqCst);
-        let fresh_cluster = crate::p2p_node::NetworkedP2pCluster::new(
+        let mut fresh_cluster = crate::p2p_node::NetworkedP2pCluster::new(
             rotated,
             old.node_auth_pks.clone(),
             old.coordinator_sk_bytes,
         );
+        fresh_cluster.retain_local_daemons_from(&old);
         fresh_cluster.next_rpc_nonce.store(next_nonce, std::sync::atomic::Ordering::SeqCst);
         chain.p2p_cluster = std::sync::Arc::new(fresh_cluster);
 
@@ -722,11 +724,12 @@ mod tests {
         // 2. Restore all 13 replicas; simulate replica 2 losing its in-memory share for existing
         //    queued bundles (omit `presig_holders` so coordinator thinks replica 2 holds them).
         let cur_nonce = chain.p2p_cluster.next_rpc_nonce.load(std::sync::atomic::Ordering::SeqCst);
-        let restored = crate::p2p_node::NetworkedP2pCluster::new(
+        let mut restored = crate::p2p_node::NetworkedP2pCluster::new(
             live_addrs,
             old.node_auth_pks.clone(),
             old.coordinator_sk_bytes,
         );
+        restored.retain_local_daemons_from(&old);
         restored.next_rpc_nonce.store(cur_nonce, std::sync::atomic::Ordering::SeqCst);
         chain.p2p_cluster = std::sync::Arc::new(restored);
         chain.public_bundle_queue.clear();
@@ -1607,7 +1610,7 @@ mod tests {
                 replica_derive_encrypted_vetkd_share(
                     &rep_shares[&id],
                     &signer_set,
-                    101,
+                    12,
                     "sys:vetkd::timelock-seal",
                     "unlock_height:100",
                     &ct,
@@ -2718,8 +2721,8 @@ mod tests {
             sign_cosigned_subtree_mldsa65, verify_mtc_certificate, CosignedSubtree, MtcAuthMode,
             MtcCaCertificateParams, MtcCaTrack, MtcCosignerPolicy, MtcCosignerSigAlg,
             MtcCosignature, MtcLogEntry, MtcVerifierContext, MtcVerifyError, TbsCertLogEntryParams,
-            TrustAnchorId, TrustedCosignerKey, DER_ALG_ID_ML_DSA_65, MTC_MAX_SERIAL,
-            MTC_MIN_SERIAL, QTN_DEFAULT_PEN,
+            TrustAnchorId, TrustedCosignerKey, DER_ALG_ID_ML_DSA_65, MTC_MIN_SERIAL,
+            QTN_DEFAULT_PEN, TRACK_A_MAX_SERIAL,
         };
         let mut rng = ChaCha20Rng::seed_from_u64(2027_03_15);
         let mut chain = QuantumTrustPkiBlockchain::genesis(&mut rng);
@@ -2735,7 +2738,7 @@ mod tests {
             not_before_unix: now_unix - 86_400,
             not_after_unix: now_unix + 365 * 86_400,
             min_serial: MTC_MIN_SERIAL,
-            max_serial: MTC_MAX_SERIAL,
+            max_serial: TRACK_A_MAX_SERIAL,
         })
         .unwrap();
 
@@ -4339,7 +4342,7 @@ mod tests {
 
         // 2. Non-canonical 65-byte uncompressed ES256 public key MUST be rejected on-chain
         let (es_comp_pk, es_sk) = keygen_p256(&mut rng);
-        let es_uncomp_pk = es_sk.verifying_key().to_encoded_point(false).as_bytes().to_vec();
+        let es_uncomp_pk = es_sk.verifying_key().to_sec1_point(false).as_bytes().to_vec();
         assert_eq!(es_uncomp_pk.len(), 65);
         let es_id = derive_account_id(CosePasskeyAlg::Es256Classical, &es_comp_pk, 7);
         assert!(chain
@@ -5626,11 +5629,12 @@ mod tests {
         let (crl0, root0, n0) = (st.latest_crl_der.clone(), st.latest_root_crl_der.clone(), st.last_crl_number);
         assert!(!crl0.is_empty() && !root0.is_empty() && n0 > 1_700_000_000);
         // Fresh CRLs are not re-signed ...
-        let t = st.crl_this_update_unix;
-        st.refresh_crls_if_stale_at(t + 60);
+        let t_fresh = st.crl_this_update_unix.min(st.root_crl_this_update_unix);
+        st.refresh_crls_if_stale_at(t_fresh + 60);
         assert_eq!((st.latest_crl_der.clone(), st.last_crl_number), (crl0.clone(), n0));
         // ... but half-way to nextUpdate both are re-signed with higher CRL numbers.
-        st.refresh_crls_if_stale_at(t + crate::acme_server::CRL_REFRESH_SECS + 1);
+        let t_stale = st.crl_this_update_unix.max(st.root_crl_this_update_unix);
+        st.refresh_crls_if_stale_at(t_stale + crate::acme_server::CRL_REFRESH_SECS + 1);
         assert_ne!(st.latest_crl_der, crl0);
         assert_ne!(st.latest_root_crl_der, root0);
         assert!(st.last_crl_number >= n0 + 2);

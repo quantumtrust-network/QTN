@@ -114,15 +114,15 @@ pub struct Delivery<'a> {
 impl Delivery<'_> {
     fn aad(&self) -> Result<Hash, String> {
         self.pos.profile()?;
-        let n = if self.pos.slot == 1 { 16 } else { 13 };
         if self.pos.slot == 3
-            || self.pos.sender > n
-            || self.receiver == 0
-            || self.receiver > n
+            || !(1..=crate::poseidon::MAX_HEADER_NODE_ID).contains(&self.receiver)
             || self.slots.is_empty()
-            || self.slots.len() > (if self.pos.slot == 1 { 5 } else { 6 })
+            || self.slots.len() > crate::threshold::SLOTS
             || self.commitments.len() != self.slots.len()
-            || self.slots.iter().any(|&s| s >= 18)
+            || self
+                .slots
+                .iter()
+                .any(|&s| (s as usize) >= crate::threshold::SLOTS)
             || self.slots.windows(2).any(|p| p[0] + 1 != p[1])
         {
             return Err("bad delivery parameters".into());

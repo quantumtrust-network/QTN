@@ -2067,7 +2067,8 @@ mod tests {
         use qtn_core::{
             chain_kernel::{PasskeyCredential, MICRO_QTN},
             mtc_plants::{
-                cert_smt_key, encode_mtc_serial, CertLifecycleStatus, CtCertRecord, MtcCaTrack,
+                encode_mtc_serial, leaf_or_mtc_cert_smt_key, CertLifecycleStatus, CtCertRecord,
+                MtcCaTrack,
                 MtcLogEntry, TbsCertLogEntryParams, DER_ALG_ID_ML_DSA_65, QTN_DEFAULT_PEN,
             },
             state_delta::{acct_state_key, cert_state_key},
@@ -2175,7 +2176,7 @@ mod tests {
         );
         let mtc_entry_tls = mtc_entry.encode().unwrap();
         let cert_serial = encode_mtc_serial(1, 0).unwrap().to_be_bytes().to_vec();
-        let smt_key = cert_smt_key(&ica_ski, &cert_serial);
+        let smt_key = leaf_or_mtc_cert_smt_key(&ica_ski, QTN_DEFAULT_PEN, &cert_serial);
 
         // =========================================================================
         // Crash 1 (Window A): Commit Block #1 cleanly, then write Block #2 into
@@ -2283,7 +2284,7 @@ mod tests {
                         spki_sha256: ByteArray::new([0x55; 32]),
                         logged_at_height: 2,
                         updated_at_height: 2,
-                        expires_at_height: 50_000,
+                        expires_at_height: 300_002,
                         status: CertLifecycleStatus::Active,
                     };
                     let prep2 = chain
@@ -2419,7 +2420,7 @@ mod tests {
                         spki_sha256: ByteArray::new([0x55; 32]),
                         logged_at_height: 2,
                         updated_at_height: 2,
-                        expires_at_height: 50_000,
+                        expires_at_height: 300_002,
                         status: CertLifecycleStatus::Active,
                     };
                     let prep2 = chain

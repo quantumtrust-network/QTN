@@ -206,13 +206,14 @@ fn derive_key() -> Check {
     let contributions = set
         .iter()
         .map(|id| {
-            replica_derive_encrypted_vetkd_share(
+            qtn_core::pq_vetkd::replica_derive_encrypted_vetkd_share_at_slot(
                 &rotated[id],
                 &set,
                 42,
+                1,
                 scope,
                 identity,
-                &ct,
+                Some(&ct),
                 &tpk,
                 &mut rng,
             )

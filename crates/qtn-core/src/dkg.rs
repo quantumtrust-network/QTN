@@ -534,7 +534,11 @@ mod tests {
                 hist[(center_mod(c) + ETA) as usize] += 1;
             }
         }
-        assert!(hist.iter().all(|&h| h > 200), "{hist:?}");
+        // 4 independent contributors each sample U{-1, 0, +1}, yielding a symmetric
+        // convolution over [-4, +4] with non-empty tails (~35 expected at ±4) and peak at 0.
+        assert_eq!(hist.iter().sum::<usize>(), (L + K) * 256);
+        assert!(hist.iter().all(|&h| h >= 10), "{hist:?}");
+        assert!(hist[ETA as usize] > 400, "{hist:?}");
         assert_ne!(interpolate_s1(&reps, &[1, 2, 3]), s1);
     }
 

@@ -407,7 +407,7 @@ impl PqPreSignatureStash {
                 seed.zeroize();
                 let range_size = (2 * GAMMA1) as u32;
 
-                let (y_master, w1_bytes, w1_polys) = loop {
+                let (mut y_master, w1_bytes, w1_polys) = {
                     let mut y_cand = [Poly::ZERO; L];
                     match mode {
                         NonceSamplingMode::MpcUniformDealerSum { num_dealers } => {
@@ -433,7 +433,7 @@ impl PqPreSignatureStash {
                             for p in &mut w_secret {
                                 p.zeroize();
                             }
-                            break (y_cand, w1_b, w1_p);
+                            (y_cand, w1_b, w1_p)
                         }
                         NonceSamplingMode::UniformFipsBaseline => {
                             y_cand = core::array::from_fn(|_| {
@@ -447,12 +447,11 @@ impl PqPreSignatureStash {
                             for p in &mut w_secret {
                                 p.zeroize();
                             }
-                            break (y_cand, w1_b, w1_p);
+                            (y_cand, w1_b, w1_p)
                         }
                     }
                 };
 
-                let mut y_master = y_master;
                 let y_shares_map = share_poly_vec_for_ids(
                     &y_master,
                     transcript.threshold,

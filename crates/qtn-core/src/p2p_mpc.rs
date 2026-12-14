@@ -622,13 +622,64 @@ impl EncryptedPeerStream {
     }
 }
 
+fn is_transient_enobufs(err: &std::io::Error) -> bool {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        if err.raw_os_error() == Some(55) {
+            return true;
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if err.raw_os_error() == Some(105) {
+            return true;
+        }
+    }
+    #[cfg(windows)]
+    {
+        if err.raw_os_error() == Some(10055) {
+            return true;
+        }
+    }
+    let _ = err;
+    false
+}
+
+fn write_all_chunked_retry(stream: &mut TcpStream, mut data: &[u8]) -> Result<(), String> {
+    const CHUNK: usize = 32 * 1024;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !data.is_empty() {
+        let slice = &data[..data.len().min(CHUNK)];
+        match stream.write(slice) {
+            Ok(0) => return Err("peer TCP write returned EOF".into()),
+            Ok(n) => data = &data[n..],
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if is_transient_enobufs(&e) => {
+                if Instant::now() >= deadline {
+                    return Err(e.to_string());
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Ok(())
+}
+
 fn write_raw_len_frame(stream: &mut TcpStream, bytes: &[u8]) -> Result<(), String> {
     if bytes.len() > MAX_PEER_FRAME_BYTES {
         return Err("PEER_FRAME_EXCEEDS_16MIB_CAP".into());
     }
     let len = (bytes.len() as u32).to_be_bytes();
-    stream.write_all(&len).map_err(|e| e.to_string())?;
-    stream.write_all(bytes).map_err(|e| e.to_string())?;
+    write_all_chunked_retry(stream, &len)?;
+    write_all_chunked_retry(stream, bytes)?;
     stream.flush().map_err(|e| e.to_string())
 }
 
@@ -709,21 +760,21 @@ fn establish_replica_aead_mesh(
             .peer_addr
             .parse()
             .map_err(|e| format!("BAD_PEER_SOCKET_ADDR_{peer}: {e}"))?;
-        let mut s = TcpStream::connect_timeout(&sa, Duration::from_secs(5))
+        let mut s = TcpStream::connect_timeout(&sa, Duration::from_secs(10))
             .map_err(|e| format!("PEER_TCP_CONNECT_FAILED_{peer}: {e}"))?;
         let _ = s.set_nodelay(true);
-        let _ = s.set_read_timeout(Some(Duration::from_secs(15)));
-        let _ = s.set_write_timeout(Some(Duration::from_secs(15)));
+        let _ = s.set_read_timeout(Some(Duration::from_secs(45)));
+        let _ = s.set_write_timeout(Some(Duration::from_secs(45)));
         let mut hdr = [0u8; 36];
         hdr[..32].copy_from_slice(&session_id);
         hdr[32..36].copy_from_slice(&my_id.to_be_bytes());
-        s.write_all(&hdr)
-            .and_then(|_| s.flush())
+        write_all_chunked_retry(&mut s, &hdr)
+            .and_then(|_| s.flush().map_err(|e| e.to_string()))
             .map_err(|e| format!("PEER_TCP_HDR_WRITE_FAILED_{peer}: {e}"))?;
         raw_streams.insert(peer, s);
     }
 
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(30);
     for &peer in roster {
         if peer >= my_id {
             continue;
@@ -743,8 +794,8 @@ fn establish_replica_aead_mesh(
         };
         drop(guard);
         let _ = stream.set_nodelay(true);
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(45)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(45)));
         raw_streams.insert(peer, stream);
     }
 

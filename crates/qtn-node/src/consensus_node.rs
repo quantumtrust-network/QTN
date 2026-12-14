@@ -741,8 +741,10 @@ impl QtnConsensusState {
         let start = usize::try_from(from_height.checked_sub(first)?).ok()?;
         let mut batch = BatchBuilder::default();
         for e in self.finalized_log.get(start..)? {
-            let encoded_len = cbor2::to_canonical_vec(&e.simplex_block)
-                .map_or(usize::MAX, |v| v.len());
+            let encoded_len = cbor2::serialized_size(&e.simplex_block)
+                .ok()
+                .and_then(|n| usize::try_from(n).ok())
+                .unwrap_or(usize::MAX);
             let own_certificate =
                 (e.certified_digest == e.digest).then_some(e.encoded_certificate.as_slice());
             if !batch.push(e.simplex_block.clone(), encoded_len, own_certificate) {
@@ -1216,7 +1218,10 @@ impl QtnConsensusState {
             .iter()
             .take(16)
             .filter(|t| {
-                let Some(size) = cbor2::to_canonical_vec(*t).ok().map(|v| v.len()) else {
+                let Some(size) = cbor2::serialized_size(*t)
+                    .ok()
+                    .and_then(|n| usize::try_from(n).ok())
+                else {
                     return false;
                 };
                 if size > budget {
@@ -1336,7 +1341,7 @@ impl QtnConsensusState {
         // revocations) already have a valid result before any trial.
         let mut selected = Vec::new();
         let mut result = (chain, prepared);
-        let mut bytes = cbor2::to_canonical_vec(&accepted_txs).ok()?.len();
+        let mut bytes = usize::try_from(cbor2::serialized_size(&accepted_txs).ok()?).ok()?;
         let mut commands: Vec<_> = self.threshold_pool.values().collect();
         commands.sort_by_key(|cmd| std::cmp::Reverse(cmd.priority()));
         let ops = commands
@@ -1353,7 +1358,7 @@ impl QtnConsensusState {
             );
         let mut candidates = Vec::new();
         for op in ops {
-            let size = cbor2::to_canonical_vec(&op).ok()?.len();
+            let size = usize::try_from(cbor2::serialized_size(&op).ok()?).ok()?;
             if bytes + size <= MAX_BACKFILL_MSG_BYTES - 512 * 1024 {
                 bytes += size;
                 candidates.push(op);
@@ -1482,10 +1487,8 @@ impl QtnConsensusState {
         }) {
             return Err("unauthorized standalone operation in Simplex proposal".into());
         }
-        if cbor2::to_canonical_vec(block)
-            .map_err(|e| e.to_string())?
-            .len()
-            > MAX_BACKFILL_MSG_BYTES - 256 * 1024
+        if cbor2::serialized_size(block).map_err(|e| e.to_string())?
+            > (MAX_BACKFILL_MSG_BYTES - 256 * 1024) as u64
         {
             return Err("oversized Simplex proposal".into());
         }

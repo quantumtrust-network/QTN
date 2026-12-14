@@ -45,6 +45,10 @@ pub const fn gf256_mul_u64(mut a: u64, mut b: u64) -> u64 {
     p
 }
 
+#[cfg(any(
+    all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"),
+    target_arch = "x86_64"
+))]
 #[inline]
 fn build_split_nibble_tables(c: u8) -> ([u8; 16], [u8; 16]) {
     let mut lo = [0u8; 16];
@@ -58,7 +62,7 @@ fn build_split_nibble_tables(c: u8) -> ([u8; 16], [u8; 16]) {
     (lo, hi)
 }
 
-#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
 #[target_feature(enable = "neon")]
 #[inline]
 unsafe fn gf256_mul_const_xor_neon(c: u8, src: &[u8], dst: &mut [u8]) {
@@ -164,6 +168,16 @@ pub fn gf256_mul_const_xor_slice(c: u8, src: &[u8], dst: &mut [u8]) {
         }
         return;
     }
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: Checked `avx2` availability dynamically.
+            unsafe {
+                gf256_mul_const_xor_avx2(c, src, dst);
+            }
+            return;
+        }
+    }
     #[allow(unreachable_code)]
     {
         let c8 = (c as u64).wrapping_mul(0x0101_0101_0101_0101);
@@ -180,7 +194,7 @@ pub fn gf256_mul_const_xor_slice(c: u8, src: &[u8], dst: &mut [u8]) {
     }
 }
 
-#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
 #[target_feature(enable = "neon")]
 #[inline]
 unsafe fn gf256_horner_step_neon(x: u8, add: &[u8], dst: &mut [u8]) {
@@ -268,6 +282,16 @@ pub fn gf256_horner_step_slice(x: u8, add: &[u8], dst: &mut [u8]) {
         }
         return;
     }
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: Checked `avx2` availability dynamically.
+            unsafe {
+                gf256_horner_step_avx2(x, add, dst);
+            }
+            return;
+        }
+    }
     #[allow(unreachable_code)]
     {
         let x8 = (x as u64).wrapping_mul(0x0101_0101_0101_0101);
@@ -284,7 +308,7 @@ pub fn gf256_horner_step_slice(x: u8, add: &[u8], dst: &mut [u8]) {
     }
 }
 
-#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
 #[target_feature(enable = "neon")]
 #[inline]
 unsafe fn gf256_mul_xor_neon(a: &[u8], b: &[u8], mask: &[u8], dst: &mut [u8]) {

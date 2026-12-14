@@ -273,6 +273,7 @@ const fn canon_signed_2q_mp12(x: i32) -> u32 {
     shrink_q(pos)
 }
 
+#[cfg(target_arch = "aarch64")]
 #[inline(always)]
 const fn sqrdmulh_prime_mp12(w_centered: i32) -> i32 {
     let num = (w_centered as i64) << 31;
@@ -291,7 +292,9 @@ struct Ntt256Tables {
     inv_zetas_shoup: [u32; 256],
     inv_256: u32,
     inv_256_shoup: u32,
+    #[cfg(target_arch = "aarch64")]
     w_signed: [i32; 256],
+    #[cfg(target_arch = "aarch64")]
     wp_signed: [i32; 256],
 }
 
@@ -307,7 +310,9 @@ const fn build_ntt256_tables() -> Ntt256Tables {
     let mut zetas_shoup = [0u32; 256];
     let mut inv_zetas = [0u32; 256];
     let mut inv_zetas_shoup = [0u32; 256];
+    #[cfg(target_arch = "aarch64")]
     let mut w_signed = [0i32; 256];
+    #[cfg(target_arch = "aarch64")]
     let mut wp_signed = [0i32; 256];
     let mut i = 0usize;
     while i < 256 {
@@ -318,9 +323,12 @@ const fn build_ntt256_tables() -> Ntt256Tables {
         zetas_shoup[i] = shoup_quot(z);
         inv_zetas[i] = iz;
         inv_zetas_shoup[i] = shoup_quot(iz);
-        let zc = center_mp12(z);
-        w_signed[i] = zc;
-        wp_signed[i] = sqrdmulh_prime_mp12(zc);
+        #[cfg(target_arch = "aarch64")]
+        {
+            let zc = center_mp12(z);
+            w_signed[i] = zc;
+            wp_signed[i] = sqrdmulh_prime_mp12(zc);
+        }
         i += 1;
     }
     let inv_256 = inv_mp12(256);
@@ -331,7 +339,9 @@ const fn build_ntt256_tables() -> Ntt256Tables {
         inv_zetas_shoup,
         inv_256,
         inv_256_shoup: shoup_quot(inv_256),
+        #[cfg(target_arch = "aarch64")]
         w_signed,
+        #[cfg(target_arch = "aarch64")]
         wp_signed,
     }
 }
@@ -5191,11 +5201,9 @@ pub fn replica_derive_encrypted_vetkd_share<R: Rng>(
     )
 }
 
-/// Ciphertext-optional variant of [`replica_derive_encrypted_vetkd_share`] for true offline IBE
-/// identity-key extraction (`ciphertext == None`, `0` ciphertext bytes uploaded on-chain!).
-#[allow(clippy::too_many_arguments)]
 /// Derives a single-use encrypted vetKD share at an explicit physical perturbation `slot_id`
 /// with **zero modulo wrap-around** (`V01`: rejects immediately if `slot_id` is absent/exhausted).
+/// Supports true offline IBE identity-key extraction when `ciphertext == None`.
 #[allow(clippy::too_many_arguments)]
 pub fn replica_derive_encrypted_vetkd_share_at_slot<R: Rng>(
     rep: &ReplicaVetKdShare,

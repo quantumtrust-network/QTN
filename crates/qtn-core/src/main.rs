@@ -344,7 +344,7 @@ fn run_quantumtrust_v4_simulation() {
     let alice_p256_sk = P256SigningKey::from_slice(&p256_bytes).unwrap();
     let alice_p256_vk_sec1 = alice_p256_sk
         .verifying_key()
-        .to_encoded_point(true)
+        .to_sec1_point(true)
         .as_bytes()
         .to_vec();
     let alice_id = derive_account_id(CosePasskeyAlg::Es256Classical, &alice_p256_vk_sec1, 0);

@@ -482,7 +482,7 @@ pub fn canonicalize_public_key_bytes(
             let vk = P256VerifyingKey::from_sec1_bytes(public_key_bytes).map_err(|_| {
                 AccountIdError::InvalidPublicKey("malformed NIST P-256 SEC1 public key".into())
             })?;
-            Ok(vk.to_encoded_point(true).as_bytes().to_vec())
+            Ok(vk.to_sec1_point(true).as_bytes().to_vec())
         }
     }
 }
@@ -927,7 +927,7 @@ mod tests {
 
         // Uncompressed 65-byte SEC1 for the same P-256 generator G MUST canonicalize to the same ID!
         let vk = P256VerifyingKey::from_sec1_bytes(&p256_g).unwrap();
-        let uncompressed = vk.to_encoded_point(false).as_bytes().to_vec();
+        let uncompressed = vk.to_sec1_point(false).as_bytes().to_vec();
         assert_eq!(uncompressed.len(), 65);
         let id0_from_uncomp =
             try_derive_user_account_id(CosePasskeyAlg::Es256Classical, &uncompressed, 0).unwrap();

@@ -354,7 +354,7 @@ fn missing_dealer_or_adaptive_change_does_not_pass_freeze() {
         low_root: z,
         output_root: z,
         delivery_roots: d.iter().map(|&id| (id, z)).collect(),
-        commitments: p.iter().map(|&id| (id, vec![z; 24])).collect(),
+        commitments: p.iter().map(|&id| (id, vec![z; MASKS + SLOTS])).collect(),
         coins: p.iter().map(|&id| (id, z)).collect(),
     };
     let digest = f.digest().unwrap();

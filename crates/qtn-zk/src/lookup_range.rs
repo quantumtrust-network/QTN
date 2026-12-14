@@ -344,7 +344,7 @@ pub trait LogUpAirInstance: Sync {
     }
 
     /// Generates the Phase-2 LogUp permutation matrix (`height` rows x `5 * perm_ext_width` base
-    /// `KoalaBear` columns) inside a [`ZeroizingFlatMatrix<Val>`] using `ExtensionPacking` SIMD
+    /// `KoalaBear` columns) inside a `ZeroizingFlatMatrix<Val>` using `ExtensionPacking` SIMD
     /// and Montgomery batch inversion, returning `(perm_flat_matrix, instance_terminal)`.
     fn generate_perm_trace_simd(
         &self,
@@ -1124,7 +1124,7 @@ pub fn prove_logup_stark_v3(
 
     challenger.observe(quotient_commit.clone());
     challenger.observe(random_commit.clone());
-    let ood_pow_witness = if OOD_POW_BITS > 0 {
+    let ood_pow_witness = if OOD_POW_BITS != 0 {
         challenger.grind(OOD_POW_BITS)
     } else {
         Val::ZERO
@@ -1417,7 +1417,7 @@ pub fn verify_logup_stark_v3(
 
     challenger.observe(payload.quotient_commit.clone());
     challenger.observe(payload.random_commit.clone());
-    if OOD_POW_BITS > 0 && !challenger.check_witness(OOD_POW_BITS, payload.ood_pow_witness) {
+    if OOD_POW_BITS != 0 && !challenger.check_witness(OOD_POW_BITS, payload.ood_pow_witness) {
         return Err("INVALID_OOD_POW_WITNESS".into());
     } else if OOD_POW_BITS == 0 && payload.ood_pow_witness != Val::ZERO {
         return Err("NONZERO_UNUSED_OOD_POW_WITNESS".into());

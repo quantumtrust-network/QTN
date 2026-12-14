@@ -63,6 +63,18 @@ pub fn to_canonical_compact_vec<T: StableCodec>(value: &T) -> Result<Vec<u8>, St
     cbor2::to_canonical_vec(&repr).map_err(|e| format!("compact CBOR encode error: {}", e))
 }
 
+/// Appends deterministic RFC 8949 canonical CBOR for `value` directly into `out` via its compact
+/// `StableCodec::Repr`, avoiding an intermediate buffer allocation and copy.
+#[inline(never)]
+pub fn to_canonical_compact_vec_into<T: StableCodec>(
+    value: &T,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    let repr = value.to_repr()?;
+    cbor2::to_canonical_vec_into(&repr, out)
+        .map_err(|e| format!("compact CBOR encode error: {}", e))
+}
+
 /// Decodes `value` from compact CBOR bytes via its `StableCodec::Repr`.
 #[inline(never)]
 pub fn from_compact_slice<T: StableCodec>(bytes: &[u8]) -> Result<T, String> {

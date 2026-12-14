@@ -20,7 +20,9 @@ use crate::identity::IdentityRegistration;
 use crate::mtc_plants::{CtCertRecord, Hash256, MtcCaTrack, MtcLogEntry};
 use crate::pq_vetkd::PqVetKdMasterPublicKey;
 use crate::rewards::StakingRewardBalance;
-use crate::stable_codec::{from_compact_slice, to_canonical_compact_vec};
+use crate::stable_codec::{
+    from_compact_slice, to_canonical_compact_vec, to_canonical_compact_vec_into,
+};
 use crate::system_ops::SystemOp;
 use crate::x509::DistinguishedName;
 use cbor2::Cbor;
@@ -300,6 +302,12 @@ struct GlobalEconomicsStateWire {
 
 impl GlobalEconomicsState {
     pub fn to_canonical_bytes(&self) -> Result<Vec<u8>, String> {
+        let mut out = Vec::new();
+        self.to_canonical_bytes_into(&mut out)?;
+        Ok(out)
+    }
+
+    pub fn to_canonical_bytes_into(&self, out: &mut Vec<u8>) -> Result<(), String> {
         let wire = GlobalEconomicsStateWire {
             height: self.height,
             last_block_timestamp_ms: self.last_block_timestamp_ms,
@@ -319,7 +327,8 @@ impl GlobalEconomicsState {
             clock_genesis_unix_ms: self.clock_genesis_unix_ms,
             signer_reward_carry_uqtn: self.signer_reward_carry_uqtn,
         };
-        cbor2::to_canonical_vec(&wire).map_err(|e| format!("encode GlobalEconomicsState: {e}"))
+        cbor2::to_canonical_vec_into(&wire, out)
+            .map_err(|e| format!("encode GlobalEconomicsState: {e}"))
     }
 
     pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, String> {
@@ -374,18 +383,14 @@ struct IdentValueWire {
 // =============================================================================
 
 pub fn encode_global_value(g: &GlobalEconomicsState) -> Result<Vec<u8>, String> {
-    let body = g.to_canonical_bytes()?;
-    let mut out = Vec::with_capacity(1 + body.len());
-    out.push(TAG_GLOBAL);
-    out.extend_from_slice(&body);
+    let mut out = vec![TAG_GLOBAL];
+    g.to_canonical_bytes_into(&mut out)?;
     Ok(out)
 }
 
 pub fn encode_acct_value(acct: &PasskeyAccountState) -> Result<Vec<u8>, String> {
-    let body = to_canonical_compact_vec(acct)?;
-    let mut out = Vec::with_capacity(1 + body.len());
-    out.push(TAG_ACCT);
-    out.extend_from_slice(&body);
+    let mut out = vec![TAG_ACCT];
+    to_canonical_compact_vec_into(acct, &mut out)?;
     Ok(out)
 }
 
@@ -424,10 +429,8 @@ pub fn encode_cert_value(smt_key: &Hash256, state: &PersistedCertState) -> Resul
         record_cbor: ByteBuf::from(to_canonical_compact_vec(&state.record)?),
         revocation_date: state.revocation_date.clone(),
     };
-    let body = cbor2::to_canonical_vec(&wire).map_err(|e| format!("encode CERT record: {e}"))?;
-    let mut out = Vec::with_capacity(1 + body.len());
-    out.push(TAG_CERT);
-    out.extend_from_slice(&body);
+    let mut out = vec![TAG_CERT];
+    cbor2::to_canonical_vec_into(&wire, &mut out).map_err(|e| format!("encode CERT record: {e}"))?;
     Ok(out)
 }
 
@@ -453,10 +456,9 @@ pub fn encode_ident_value(uri: &str, reg: &IdentityRegistration) -> Result<Vec<u
         uri: uri.to_string(),
         registration: reg.clone(),
     };
-    let body = cbor2::to_canonical_vec(&wire).map_err(|e| format!("encode IDENT record: {e}"))?;
-    let mut out = Vec::with_capacity(1 + body.len());
-    out.push(TAG_IDENT);
-    out.extend_from_slice(&body);
+    let mut out = vec![TAG_IDENT];
+    cbor2::to_canonical_vec_into(&wire, &mut out)
+        .map_err(|e| format!("encode IDENT record: {e}"))?;
     Ok(out)
 }
 
@@ -469,18 +471,16 @@ pub fn encode_dacme_value(digest: &Hash256, expires_at_height: u64) -> Vec<u8> {
 }
 
 pub fn encode_signer_value(reg: &L2SignerRegistration) -> Result<Vec<u8>, String> {
-    let body = cbor2::to_canonical_vec(reg).map_err(|e| format!("encode SIGNER record: {e}"))?;
-    let mut out = Vec::with_capacity(1 + body.len());
-    out.push(TAG_SIGNER);
-    out.extend_from_slice(&body);
+    let mut out = vec![TAG_SIGNER];
+    cbor2::to_canonical_vec_into(reg, &mut out)
+        .map_err(|e| format!("encode SIGNER record: {e}"))?;
     Ok(out)
 }
 
 pub fn encode_comm_value(state: &CommitteeEpochState) -> Result<Vec<u8>, String> {
-    let body = cbor2::to_canonical_vec(state).map_err(|e| format!("encode COMM record: {e}"))?;
-    let mut out = Vec::with_capacity(1 + body.len());
-    out.push(TAG_COMM);
-    out.extend_from_slice(&body);
+    let mut out = vec![TAG_COMM];
+    cbor2::to_canonical_vec_into(state, &mut out)
+        .map_err(|e| format!("encode COMM record: {e}"))?;
     Ok(out)
 }
 
@@ -509,27 +509,22 @@ pub fn encode_reward_value(account: &AccountId, bal: StakingRewardBalance) -> Ve
 }
 
 pub fn encode_syscall_value(call: &QueuedThresholdSyscall) -> Result<Vec<u8>, String> {
-    let body = to_canonical_compact_vec(call)?;
-    let mut out = Vec::with_capacity(1 + body.len());
-    out.push(TAG_SYSCALL);
-    out.extend_from_slice(&body);
+    let mut out = vec![TAG_SYSCALL];
+    to_canonical_compact_vec_into(call, &mut out)?;
     Ok(out)
 }
 
 pub fn encode_receipt_value(receipt: &ThresholdSyscallReceipt) -> Result<Vec<u8>, String> {
-    let body = to_canonical_compact_vec(receipt)?;
-    let mut out = Vec::with_capacity(1 + body.len());
-    out.push(TAG_RECEIPT);
-    out.extend_from_slice(&body);
+    let mut out = vec![TAG_RECEIPT];
+    to_canonical_compact_vec_into(receipt, &mut out)?;
     Ok(out)
 }
 
 pub fn encode_sysop_value(seq_idx: u64, op: &SystemOp) -> Result<Vec<u8>, String> {
-    let body = cbor2::to_canonical_vec(op).map_err(|e| format!("encode SYSOP record: {e}"))?;
-    let mut out = Vec::with_capacity(9 + body.len());
+    let mut out = Vec::with_capacity(64);
     out.push(TAG_SYSOP);
     out.extend_from_slice(&seq_idx.to_be_bytes());
-    out.extend_from_slice(&body);
+    cbor2::to_canonical_vec_into(op, &mut out).map_err(|e| format!("encode SYSOP record: {e}"))?;
     Ok(out)
 }
 
@@ -871,7 +866,7 @@ impl StateDelta {
         for (id, record) in &self.threshold_history {
             let enc = if let Some(r) = record {
                 let mut bytes = vec![TAG_THRESHOLD_HISTORY];
-                bytes.extend(cbor2::to_canonical_vec(r).map_err(|e| e.to_string())?);
+                cbor2::to_canonical_vec_into(r, &mut bytes).map_err(|e| e.to_string())?;
                 Some(bytes)
             } else {
                 None

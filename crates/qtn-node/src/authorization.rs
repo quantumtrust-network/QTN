@@ -961,7 +961,11 @@ fn rotated_roster_survives_restart_and_abort_restores_prior_epoch() {
             node: 1,
             epoch: 2,
             commitment,
-            roster: BTreeMap::from([(1, tag)]),
+            roster: BTreeMap::from([
+                (1, tag),
+                (2, Id::new([2; 32])),
+                (3, Id::new([3; 32])),
+            ]),
             pairs: BTreeMap::new(),
             pending: Some(Id::new([88; 32])),
             output: Id::new([6; 32]),

@@ -8,7 +8,6 @@ and Embedded QuantumTrust Network Sparse Merkle CT Extension extraction.
 """
 import datetime
 import os
-import struct
 
 import cryptography
 from cryptography import x509
@@ -19,7 +18,10 @@ from cryptography.x509.verification import PolicyBuilder, Store
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CERTS_OUT_DIR = os.path.join(REPO_ROOT, "certs_out")
 OID_ML_DSA_65 = "2.16.840.1.101.3.4.3.18"
-OID_QTN_SMT_EXT = x509.ObjectIdentifier("1.3.6.1.4.1.56555.1.1")
+OID_ALG_UNSIGNED = "1.3.6.1.5.5.7.6.36"
+OID_ALG_MTC_PROOF = "1.3.6.1.5.5.7.6.67"
+OID_PE_MTC_CA_SHA256 = x509.ObjectIdentifier("1.3.6.1.5.5.7.1.38")
+OID_MTC_LOG_PREFIX = x509.ObjectIdentifier("1.3.6.1.4.1.64829.2.2")
 
 
 def main():
@@ -82,29 +84,44 @@ def main():
         )
         print(f"[RFC 5280 TLS Path Validation]    DNS={dns_target:<24} | Verified Chain: {chain_cns}")
 
-    # 4. Extract & Inspect Embedded Sparse Merkle CT Proof Extension
-    smt_ext = leaf_active.extensions.get_extension_for_oid(OID_QTN_SMT_EXT)
-    der_inner = smt_ext.value.value
-    assert der_inner[0] == 0x04, "Expected ASN.1 OCTET STRING inside extension value"
-    if der_inner[1] < 0x80:
-        raw_proof = der_inner[2:]
-    elif der_inner[1] == 0x81:
-        raw_proof = der_inner[3:]
-    elif der_inner[1] == 0x82:
-        raw_proof = der_inner[4:]
-    else:
-        raise AssertionError("Unexpected ASN.1 length form")
-    assert raw_proof[:4] == b"QTCT", "Invalid QTCT magic"
-    blk_height = struct.unpack(">Q", raw_proof[4:12])[0]
-    state_root_hex = raw_proof[12:44].hex()
-    smt_key_hex = raw_proof[44:76].hex()
-    sib_count = struct.unpack(">H", raw_proof[108:110])[0]
-    print(
-        f"\n[Embedded X.509 SMT-CT Proof]     OID={OID_QTN_SMT_EXT.dotted_string} | Block=#{blk_height} "
-        f"| NonEmptySiblings={sib_count} ({len(raw_proof)} B demo; ~748 B @ 1M certs)"
+    # 4. Inspect & Validate Exported IETF PLANTS MTC Certificates (draft-09 / RFC 9925)
+    mtc_ca = x509.load_pem_x509_certificate(
+        open(os.path.join(CERTS_OUT_DIR, "mtc_track_a_ca.pem"), "rb").read()
     )
-    print(f"  Committed State Root : {state_root_hex}")
-    print(f"  Certificate Leaf Key : {smt_key_hex}")
+    mtc_standalone = x509.load_pem_x509_certificate(
+        open(os.path.join(CERTS_OUT_DIR, "mtc_standalone.pem"), "rb").read()
+    )
+    mtc_landmark = x509.load_pem_x509_certificate(
+        open(os.path.join(CERTS_OUT_DIR, "mtc_landmark.pem"), "rb").read()
+    )
+    mtc_standalone_der = open(os.path.join(CERTS_OUT_DIR, "mtc_standalone.der"), "rb").read()
+    mtc_landmark_der = open(os.path.join(CERTS_OUT_DIR, "mtc_landmark.der"), "rb").read()
+    mtc_checkpoint_cbor = open(os.path.join(CERTS_OUT_DIR, "mtc_checkpoint.cbor"), "rb").read()
+
+    assert mtc_ca.signature_algorithm_oid.dotted_string == OID_ALG_UNSIGNED, (
+        f"MTC CA must use RFC 9925 id-alg-unsigned ({OID_ALG_UNSIGNED})"
+    )
+    mtc_ca_ext = mtc_ca.extensions.get_extension_for_oid(OID_PE_MTC_CA_SHA256)
+    assert mtc_ca_ext.critical, "id-pe-mtcCertificationAuthority-SHA256 must be critical"
+    mtc_prefix_ext = mtc_ca.extensions.get_extension_for_oid(OID_MTC_LOG_PREFIX)
+    assert not mtc_prefix_ext.critical, "C2SP log prefix discovery extension must be non-critical"
+
+    for label, mcert in [("Standalone MTC", mtc_standalone), ("Landmark MTC", mtc_landmark)]:
+        assert mcert.signature_algorithm_oid.dotted_string == OID_ALG_MTC_PROOF, (
+            f"{label} must use id-alg-mtcProof ({OID_ALG_MTC_PROOF})"
+        )
+        assert mcert.serial_number >= (1 << 48), f"{label} serial outside Track A log partition"
+        meku = list(mcert.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value)
+        assert meku == [ExtendedKeyUsageOID.SERVER_AUTH], f"{label} EKU must be pure serverAuth"
+    assert len(mtc_landmark_der) < len(mtc_standalone_der), (
+        "0-signature Landmark MTC must be strictly smaller than Standalone MTC"
+    )
+    assert len(mtc_checkpoint_cbor) > 0, "Missing exported MTC checkpoint CBOR"
+    print(
+        f"\n[IETF PLANTS MTC Track A]         CA=RFC9925(unsigned) | "
+        f"Standalone={len(mtc_standalone_der)} B | Landmark={len(mtc_landmark_der)} B (0 sigs) | "
+        f"CheckpointCBOR={len(mtc_checkpoint_cbor)} B"
+    )
 
     # 5. Verify Threshold-Signed X.509v2 CRL & Revocation Status Lookup
     assert crl.signature_algorithm_oid.dotted_string == OID_ML_DSA_65

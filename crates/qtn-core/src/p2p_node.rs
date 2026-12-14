@@ -62,12 +62,14 @@ use serde::{Deserialize, Serialize};
 use serde_bytes::{ByteArray, ByteBuf};
 use sha3::{Digest as Sha3Digest, Sha3_256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{File, OpenOptions};
+#[cfg(unix)]
+use std::fs::File;
+use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 use zeroize::Zeroize;
@@ -1115,17 +1117,69 @@ impl RpcCallError {
 }
 
 fn encode_frame<T: Serialize>(msg: &T) -> Result<Vec<u8>, String> {
-    let payload = cbor2::to_vec(msg).map_err(|e| e.to_string())?;
-    if payload.len() > MAX_RPC_FRAME_BYTES {
+    let mut framed = vec![0u8; 4];
+    cbor2::to_vec_into(msg, &mut framed).map_err(|e| e.to_string())?;
+    let payload_len = framed.len() - 4;
+    if payload_len > MAX_RPC_FRAME_BYTES {
         return Err("RPC outbound CBOR frame exceeds 32 MiB limit".into());
     }
-    Ok(payload)
+    framed[..4].copy_from_slice(&(payload_len as u32).to_be_bytes());
+    Ok(framed)
 }
 
-fn write_encoded_frame(stream: &mut TcpStream, payload: &[u8]) -> Result<(), String> {
-    let len = (payload.len() as u32).to_be_bytes();
-    stream.write_all(&len).map_err(|e| e.to_string())?;
-    stream.write_all(payload).map_err(|e| e.to_string())?;
+fn is_transient_enobufs(err: &std::io::Error) -> bool {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        if err.raw_os_error() == Some(55) {
+            return true;
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if err.raw_os_error() == Some(105) {
+            return true;
+        }
+    }
+    #[cfg(windows)]
+    {
+        if err.raw_os_error() == Some(10055) {
+            return true;
+        }
+    }
+    let _ = err;
+    false
+}
+
+fn write_all_chunked_retry(stream: &mut TcpStream, mut data: &[u8]) -> Result<(), String> {
+    const CHUNK: usize = 32 * 1024;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !data.is_empty() {
+        let slice = &data[..data.len().min(CHUNK)];
+        match stream.write(slice) {
+            Ok(0) => return Err("RPC TCP write returned EOF".into()),
+            Ok(n) => data = &data[n..],
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if is_transient_enobufs(&e) => {
+                if Instant::now() >= deadline {
+                    return Err(e.to_string());
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Ok(())
+}
+
+fn write_encoded_frame(stream: &mut TcpStream, framed: &[u8]) -> Result<(), String> {
+    write_all_chunked_retry(stream, framed)?;
     stream.flush().map_err(|e| e.to_string())
 }
 
@@ -1165,8 +1219,8 @@ fn call_p2p_rpc_raw_classified(
     let payload = encode_frame(env).map_err(RpcCallError::Local)?;
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
         .map_err(|e| RpcCallError::Transport(e.to_string()))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
     write_encoded_frame(&mut stream, &payload).map_err(RpcCallError::Transport)?;
     recv_frame_classified(&mut stream)
 }
@@ -1908,6 +1962,7 @@ fn append_wal_tombstone(path: &PathBuf, entry: &str) -> Result<(), String> {
     if entry.is_empty() || entry.contains('\n') || entry.contains('\r') {
         return Err("WAL entry must be single-line non-empty ASCII".into());
     }
+    #[cfg_attr(not(unix), allow(unused_variables))]
     let newly_created = match std::fs::metadata(path) {
         Ok(meta) => {
             if !meta.is_file() {
@@ -2177,6 +2232,73 @@ pub(crate) fn spawn_test_legacy_vault_replica_tcp_daemon(
     .expect("spawn test vault replica daemon")
 }
 
+fn poke_listener_addr(addr: SocketAddr) {
+    let target = match addr {
+        SocketAddr::V4(v4) if v4.ip().is_unspecified() => {
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), v4.port())
+        }
+        SocketAddr::V6(v6) if v6.ip().is_unspecified() => {
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), v6.port())
+        }
+        other => other,
+    };
+    let _ = TcpStream::connect_timeout(&target, Duration::from_millis(50));
+}
+
+struct ReplicaDaemonHandle {
+    stop_flag: Arc<AtomicBool>,
+    rpc_addr: SocketAddr,
+    peer_addr: SocketAddr,
+}
+
+impl Drop for ReplicaDaemonHandle {
+    fn drop(&mut self) {
+        if !self.stop_flag.swap(true, Ordering::SeqCst) {
+            poke_listener_addr(self.rpc_addr);
+            poke_listener_addr(self.peer_addr);
+        }
+    }
+}
+
+#[derive(Default)]
+struct LocalReplicaRegistry {
+    pending: BTreeMap<SocketAddr, Arc<ReplicaDaemonHandle>>,
+    active: BTreeMap<SocketAddr, Weak<ReplicaDaemonHandle>>,
+}
+
+static LOCAL_REPLICA_REGISTRY: OnceLock<Mutex<LocalReplicaRegistry>> = OnceLock::new();
+
+fn local_replica_registry() -> &'static Mutex<LocalReplicaRegistry> {
+    LOCAL_REPLICA_REGISTRY.get_or_init(|| Mutex::new(LocalReplicaRegistry::default()))
+}
+
+fn register_local_replica_daemon(rpc_addr: SocketAddr, handle: Arc<ReplicaDaemonHandle>) {
+    let mut reg = local_replica_registry()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    reg.active.retain(|_, w| w.strong_count() > 0);
+    reg.active.insert(rpc_addr, Arc::downgrade(&handle));
+    reg.pending.insert(rpc_addr, handle);
+}
+
+fn claim_local_replica_daemons(
+    addrs: impl IntoIterator<Item = SocketAddr>,
+) -> Vec<Arc<ReplicaDaemonHandle>> {
+    let mut reg = local_replica_registry()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let mut claimed = Vec::new();
+    for addr in addrs {
+        if let Some(h) = reg.pending.remove(&addr) {
+            claimed.push(h);
+        } else if let Some(h) = reg.active.get(&addr).and_then(Weak::upgrade) {
+            claimed.push(h);
+        }
+    }
+    reg.active.retain(|_, w| w.strong_count() > 0);
+    claimed
+}
+
 #[allow(clippy::too_many_arguments)]
 fn try_spawn_replica_tcp_daemon_inner(
     bind_addr: &str,
@@ -2201,6 +2323,12 @@ fn try_spawn_replica_tcp_daemon_inner(
         .map_err(|e| format!("bind replica peer-MPC TCP socket: {e}"))?;
     let peer_listen_addr = peer_listener.local_addr().map_err(|e| e.to_string())?;
     let node_id = replica_state.node_id;
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let daemon_handle = Arc::new(ReplicaDaemonHandle {
+        stop_flag: Arc::clone(&stop_flag),
+        rpc_addr: listen_addr,
+        peer_addr: peer_listen_addr,
+    });
 
     let auth_pk_bytes = identity.auth_pk_bytes;
     let auth_sk_bytes = identity.auth_sk_bytes;
@@ -2215,9 +2343,13 @@ fn try_spawn_replica_tcp_daemon_inner(
     let peer_mailbox: PeerStreamMailbox = Arc::new((Mutex::new(BTreeMap::new()), Condvar::new()));
     {
         let mb = Arc::clone(&peer_mailbox);
+        let peer_stop = Arc::clone(&stop_flag);
         thread::spawn(move || {
             for mut peer_stream in peer_listener.incoming().flatten() {
-                let _ = peer_stream.set_read_timeout(Some(Duration::from_secs(5)));
+                if peer_stop.load(Ordering::Acquire) {
+                    break;
+                }
+                let _ = peer_stream.set_read_timeout(Some(Duration::from_secs(10)));
                 let mut hdr = [0u8; 36];
                 if peer_stream.read_exact(&mut hdr).is_ok() {
                     let mut sid = [0u8; 32];
@@ -2256,9 +2388,14 @@ fn try_spawn_replica_tcp_daemon_inner(
         rng: os_seeded_rng(),
     }));
     let active_conns = Arc::new(AtomicUsize::new(0));
+    let rpc_stop = Arc::clone(&stop_flag);
+    register_local_replica_daemon(listen_addr, daemon_handle);
 
     thread::spawn(move || {
         for incoming in listener.incoming().flatten() {
+            if rpc_stop.load(Ordering::Acquire) {
+                break;
+            }
             if active_conns.fetch_add(1, Ordering::AcqRel) >= MAX_REPLICA_CONNS {
                 active_conns.fetch_sub(1, Ordering::AcqRel);
                 continue;
@@ -2269,8 +2406,8 @@ fn try_spawn_replica_tcp_daemon_inner(
             thread::spawn(move || {
                 let _guard = ConnGuard(conns_ref);
                 let mut stream = incoming;
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-                let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
 
                 let Ok(env) = recv_frame::<AuthenticatedP2pRpcEnvelope>(&mut stream) else {
                     return;
@@ -3316,6 +3453,7 @@ pub enum ReplicaFailure {
 pub struct ReplicaRoundError {
     pub endpoints: BTreeMap<NodeId, ReplicaFailure>,
     pub local: Option<String>,
+    pub detail: Option<String>,
 }
 
 impl ReplicaRoundError {
@@ -3323,6 +3461,7 @@ impl ReplicaRoundError {
         Self {
             endpoints: BTreeMap::new(),
             local: Some(message),
+            detail: None,
         }
     }
 }
@@ -3331,6 +3470,9 @@ impl std::fmt::Display for ReplicaRoundError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         if let Some(e) = &self.local {
             return f.write_str(e);
+        }
+        if let Some(d) = &self.detail {
+            return write!(f, "REPLICA_ROUND_FAILED: {:?} ({d})", self.endpoints);
         }
         write!(f, "REPLICA_ROUND_FAILED: {:?}", self.endpoints)
     }
@@ -3402,11 +3544,14 @@ pub struct NetworkedP2pCluster {
     /// Replicas whose last RPC failed at the transport level, with the time of that failure.
     /// Off-consensus liveness hints for signer selection and provisioning only.
     suspected_down: Mutex<BTreeMap<NodeId, Instant>>,
+    /// Locally spawned in-process replica daemons owned by this cluster (shut down cleanly on drop).
+    owned_local_daemons: Vec<Arc<ReplicaDaemonHandle>>,
 }
 
 impl Drop for NetworkedP2pCluster {
     fn drop(&mut self) {
         self.coordinator_sk_bytes.zeroize();
+        self.owned_local_daemons.clear();
     }
 }
 
@@ -3416,6 +3561,7 @@ impl NetworkedP2pCluster {
         node_auth_pks: BTreeMap<NodeId, [u8; PK_BYTES]>,
         coordinator_sk_bytes: [u8; ml_dsa_65::SK_LEN],
     ) -> Self {
+        let owned_local_daemons = claim_local_replica_daemons(node_addrs.values().copied());
         Self {
             node_addrs,
             node_auth_pks,
@@ -3425,6 +3571,21 @@ impl NetworkedP2pCluster {
             vetkd_verifier_anchor: Mutex::new(None),
             faulty_vetkd_shares: Mutex::new(Vec::new()),
             suspected_down: Mutex::new(BTreeMap::new()),
+            owned_local_daemons,
+        }
+    }
+
+    /// Retains shared ownership of any in-process replica daemons owned by `other` (used when a
+    /// test temporarily replaces a cluster's addresses to simulate replica outages and recovery).
+    pub fn retain_local_daemons_from(&mut self, other: &Self) {
+        for h in &other.owned_local_daemons {
+            if !self
+                .owned_local_daemons
+                .iter()
+                .any(|existing| Arc::ptr_eq(existing, h))
+            {
+                self.owned_local_daemons.push(Arc::clone(h));
+            }
         }
     }
 
@@ -3515,6 +3676,7 @@ impl NetworkedP2pCluster {
         let mut errors = ReplicaRoundError {
             endpoints: BTreeMap::new(),
             local: None,
+            detail: None,
         };
         for (id, outcome) in outcomes {
             let fault = match outcome {
@@ -3529,7 +3691,10 @@ impl NetworkedP2pCluster {
                 }
                 RpcOutcome::Unreachable => ReplicaFailure::Unreachable,
                 RpcOutcome::MissingBundle => ReplicaFailure::MissingBundle,
-                RpcOutcome::Refused(_) => ReplicaFailure::Refused,
+                RpcOutcome::Refused(msg) => {
+                    errors.detail.get_or_insert_with(|| format!("replica #{id}: {msg}"));
+                    ReplicaFailure::Refused
+                }
                 RpcOutcome::InvalidResponse => ReplicaFailure::InvalidResponse,
                 RpcOutcome::BadAuthentication => ReplicaFailure::BadAuthentication,
             };

@@ -1389,7 +1389,7 @@ fn run() -> Result<(), String> {
                                 break k;
                             }
                         };
-                        let pk_sec1 = sk.verifying_key().to_encoded_point(true).as_bytes().to_vec();
+                        let pk_sec1 = sk.verifying_key().to_sec1_point(true).as_bytes().to_vec();
                         let cred_id =
                             get_opt(&args, "--cred-id").unwrap_or_else(|| "es256-key-1".into());
                         let jwk = AcmeJwk::from_p256_sec1(&pk_sec1)?;

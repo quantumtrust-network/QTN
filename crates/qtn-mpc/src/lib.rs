@@ -200,7 +200,7 @@ mod tests {
             "expected >= 10/12 16-slot bundles to accept (~97%), got {accepted_bundles}/{num_fresh_bundles}"
         );
         assert!(z_total_coeffs >= 10 * L * 256);
-        let mean_abs = (z_sum_signed.abs() as usize) / z_total_coeffs;
+        let mean_abs = z_sum_signed.unsigned_abs() / (z_total_coeffs as u64);
         assert!(
             mean_abs < 12_000,
             "accepted z distribution mean must stay centered near 0, got |mean|={mean_abs}"

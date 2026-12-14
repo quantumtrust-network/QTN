@@ -120,7 +120,7 @@ use fips204::ml_dsa_65;
 use fips204::traits::{KeyGen, SerDes, Signer as FipsSigner, Verifier as FipsVerifier};
 use p256::ecdsa::signature::Verifier as P256Verifier;
 use p256::ecdsa::{Signature as P256Signature, VerifyingKey as P256VerifyingKey};
-use p256::EncodedPoint;
+use p256::Sec1Point;
 use rand::RngExt;
 use rand_chacha::ChaCha20Rng;
 use cbor2::Cbor;
@@ -130,7 +130,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -285,10 +285,25 @@ pub struct GatewayShutdownHandle {
     mirror_daemons: Vec<MtcMirrorCosignerDaemonHandle>,
 }
 
+fn poke_gateway_listener(addr: SocketAddr) {
+    let target = match addr {
+        SocketAddr::V4(v4) if v4.ip().is_unspecified() => {
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), v4.port())
+        }
+        SocketAddr::V6(v6) if v6.ip().is_unspecified() => {
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), v6.port())
+        }
+        other => other,
+    };
+    let _ = TcpStream::connect_timeout(&target, Duration::from_millis(100));
+}
+
 impl GatewayShutdownHandle {
     pub fn stop(&self) {
-        self.stop_flag.store(true, Ordering::SeqCst);
-        let _ = TcpStream::connect_timeout(&self.listen_addr, Duration::from_millis(100));
+        if self.stop_flag.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        poke_gateway_listener(self.listen_addr);
         for m in &self.mirror_daemons {
             m.stop();
         }
@@ -408,7 +423,7 @@ impl AcmeJwk {
     pub fn from_p256_sec1(sec1: &[u8]) -> Result<Self, String> {
         let vk = P256VerifyingKey::from_sec1_bytes(sec1)
             .map_err(|_| "invalid NIST P-256 SEC1 public key")?;
-        let pt = vk.to_encoded_point(false);
+        let pt = vk.to_sec1_point(false);
         let x = pt.x().ok_or("missing P-256 x")?;
         let y = pt.y().ok_or("missing P-256 y")?;
         Ok(Self {
@@ -459,11 +474,11 @@ impl AcmeJwk {
                     .map_err(|_| "invalid base64url in EC JWK 'y'")?;
                 let xa: [u8; 32] = xb.try_into().map_err(|_| "P-256 x must be 32 bytes")?;
                 let ya: [u8; 32] = yb.try_into().map_err(|_| "P-256 y must be 32 bytes")?;
-                let pt = EncodedPoint::from_affine_coordinates(&xa.into(), &ya.into(), false);
-                let vk = P256VerifyingKey::from_encoded_point(&pt)
+                let pt = Sec1Point::from_affine_coordinates(&xa.into(), &ya.into(), false);
+                let vk = P256VerifyingKey::from_sec1_point(&pt)
                     .map_err(|_| "invalid P-256 curve point in JWK")?;
                 Ok(DecodedAcmeKey::Es256Sec1(
-                    vk.to_encoded_point(true).as_bytes().to_vec(),
+                    vk.to_sec1_point(true).as_bytes().to_vec(),
                 ))
             }
             other => Err(format!(
@@ -1046,8 +1061,10 @@ pub struct MtcMirrorCosignerDaemonHandle {
 
 impl MtcMirrorCosignerDaemonHandle {
     pub fn stop(&self) {
-        self.stop_flag.store(true, Ordering::SeqCst);
-        let _ = TcpStream::connect_timeout(&self.rpc_addr, Duration::from_millis(100));
+        if self.stop_flag.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        poke_gateway_listener(self.rpc_addr);
     }
 
     /// Simulates network partition / outage on this independent mirror cosigner (`M02`, `M13`).
@@ -2036,10 +2053,14 @@ pub struct AcmeGatewayState {
     pub metrics_certs_revoked: u64,
     pub metrics_vetkd_derived: u64,
     pub rng: ChaCha20Rng,
+    shutdown_handle: Option<GatewayShutdownHandle>,
 }
 
 impl Drop for AcmeGatewayState {
     fn drop(&mut self) {
+        if let Some(h) = self.shutdown_handle.take() {
+            h.stop();
+        }
         self.mtc_track_a_ca_sk.zeroize();
         self.mtc_track_b_ca_sk.zeroize();
     }
@@ -3931,6 +3952,7 @@ pub fn start_gateway_with_config(
         metrics_certs_revoked: 0,
         metrics_vetkd_derived: 0,
         rng: os_rng,
+        shutdown_handle: None,
     };
 
     if let Some(snap) = prior_snap {
@@ -4012,17 +4034,26 @@ pub fn start_gateway_with_config(
     state.persist_snapshot();
 
     let shared = Arc::new(Mutex::new(state));
-    let shared_srv = Arc::clone(&shared);
+    let shared_srv = Arc::downgrade(&shared);
     let view_srv = Arc::clone(&mtc_http_view);
     let active_conns = Arc::new(AtomicUsize::new(0));
     let stop_flag = Arc::new(AtomicBool::new(false));
     let stop_srv = Arc::clone(&stop_flag);
+    let shutdown_handle = GatewayShutdownHandle {
+        stop_flag: Arc::clone(&stop_flag),
+        listen_addr: local_http_addr,
+        mirror_daemons: spawned_mirror_handles,
+    };
+    shared.lock().unwrap().shutdown_handle = Some(shutdown_handle.clone());
 
     thread::spawn(move || {
         for conn in http_listener.incoming() {
             if stop_srv.load(Ordering::SeqCst) {
                 break;
             }
+            let Some(st) = shared_srv.upgrade() else {
+                break;
+            };
             if let Ok(mut stream) = conn {
                 if active_conns.load(Ordering::Relaxed) >= MAX_CONCURRENT_HTTP_CONNS {
                     let _ = stream.write_all(
@@ -4030,7 +4061,6 @@ pub fn start_gateway_with_config(
                     );
                     continue;
                 }
-                let st = Arc::clone(&shared_srv);
                 let vw = Arc::clone(&view_srv);
                 let ctr = Arc::clone(&active_conns);
                 ctr.fetch_add(1, Ordering::Relaxed);
@@ -4063,7 +4093,7 @@ pub fn start_gateway_with_config(
     // policy-cosigned checkpoints so clients polling `/acme/cert/{id}/landmark` transition `202 -> 200`
     // automatically without manual operator POSTs):
     if landmark_interval_secs > 0 {
-        let sched_state = Arc::clone(&shared);
+        let sched_state = Arc::downgrade(&shared);
         let sched_stop = Arc::clone(&stop_flag);
         let poll_ms = (landmark_interval_secs.saturating_mul(250)).clamp(200, 1_000);
         thread::spawn(move || {
@@ -4072,7 +4102,10 @@ pub fn start_gateway_with_config(
                 if sched_stop.load(Ordering::SeqCst) {
                     break;
                 }
-                let Ok(mut st) = sched_state.lock() else {
+                let Some(sched_arc) = sched_state.upgrade() else {
+                    break;
+                };
+                let Ok(mut st) = sched_arc.lock() else {
                     break;
                 };
                 let interval = st.config.mtc_landmark_interval_secs;
@@ -4108,15 +4141,7 @@ pub fn start_gateway_with_config(
         });
     }
 
-    Ok((
-        local_http_addr,
-        shared,
-        GatewayShutdownHandle {
-            stop_flag,
-            listen_addr: local_http_addr,
-            mirror_daemons: spawned_mirror_handles,
-        },
-    ))
+    Ok((local_http_addr, shared, shutdown_handle))
 }
 
 struct HttpRequest {
