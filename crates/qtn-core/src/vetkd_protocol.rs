@@ -39,6 +39,7 @@ pub struct Session<'a> {
     pub epoch: u64,
     pub sid: u64,
     pub use_index: u64,
+    pub slot_id: u64,
     pub decision: Hash,
     pub request: Hash,
     pub signers: &'a [u32],
@@ -64,10 +65,13 @@ pub struct Contribution {
     pub signature: ByteBuf,
     #[cbor(key = 6)]
     pub anchor_opening: VetKdAnchorSlotOpeningV3,
+    #[cbor(key = 7)]
+    #[serde(default)]
+    pub delta_z_packed: ByteBuf,
 }
 
-/// Signed digest header enabling equivocation and pairwise-mask disputes without resubmitting
-/// the 88 KB encrypted share or 259 KB STARK proof.
+/// Signed digest header enabling equivocation and dispute attribution without resubmitting
+/// the 88 KB encrypted share or 259 KB STARK proof (`VK-06`).
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct MaskClaim {
     #[cbor(key = 1)]
@@ -80,6 +84,12 @@ pub struct MaskClaim {
     pub proof_digest: ByteArray<32>,
     #[cbor(key = 5)]
     pub signature: ByteBuf,
+    #[cbor(key = 6)]
+    #[serde(default)]
+    pub delta_z_digest: ByteArray<32>,
+    #[cbor(key = 7)]
+    #[serde(default)]
+    pub is_dispute_proof: bool,
 }
 
 impl Contribution {
@@ -93,11 +103,21 @@ impl Contribution {
             commitments: self.commitments.clone(),
             proof_digest: ByteArray::new(hash("VetKdProof", &self.proof)?),
             signature: self.signature.clone(),
+            delta_z_digest: ByteArray::new(compute_vetkd_delta_z_digest(&self.delta_z_packed)),
+            is_dispute_proof: !self.proof.is_empty(),
         })
     }
 }
 
 impl MaskClaim {
+    pub fn vote_tag(&self) -> &'static str {
+        if self.is_dispute_proof {
+            "VetKdShare"
+        } else {
+            "VetKdOptimisticShare"
+        }
+    }
+
     pub fn message(&self, decision: Hash, sid: u64, use_index: u64) -> Result<Hash, String> {
         hash(
             "VetKdShareHeader",
@@ -109,6 +129,8 @@ impl MaskClaim {
                 self.output_digest,
                 &self.commitments,
                 self.proof_digest,
+                self.delta_z_digest,
+                self.is_dispute_proof,
             ),
         )
     }
@@ -132,10 +154,10 @@ pub struct ShareInput {
 fn verify_contribution_stark(
     mpk: &VetKdIbeMasterPublicKeyV3,
     tpk: &PqTransportPublicKey,
-    context_digest: [u8; 32],
+    base_context_digest: [u8; 32],
     epoch: u64,
     sid: u64,
-    use_index: u64,
+    slot_id: u64,
     signers: &[u32],
     scope: &str,
     identity: &str,
@@ -144,7 +166,9 @@ fn verify_contribution_stark(
     classify_only: bool,
 ) -> Result<bool, String> {
     let expected_comms = 3;
-    if c.commitments.len() != expected_comms
+    if c.proof.is_empty()
+        || c.delta_z_packed.len() != VETKD_DELTA_Z_PACKED_BYTES
+        || c.commitments.len() != expected_comms
         || &*c.commitments[0] != expected_root
         || c.output.share_count != 1
         || c.output.validate().is_err()
@@ -163,23 +187,6 @@ fn verify_contribution_stark(
             Ok(true)
         } else {
             Err("empty perturbation pool in anchor opening".into())
-        };
-    }
-    let Some(slot_id) = use_index.checked_sub(1) else {
-        return if classify_only {
-            Ok(true)
-        } else {
-            Err("invalid zero vetKD use_index".into())
-        };
-    };
-    if slot_id >= c.anchor_opening.total_slots as u64 {
-        return if classify_only {
-            Ok(true)
-        } else {
-            Err(format!(
-                "VETKD_PERTURBATION_POOL_EXHAUSTED: slot_id={slot_id} >= total_slots={}",
-                c.anchor_opening.total_slots
-            ))
         };
     }
     if let Err(e) =
@@ -219,7 +226,7 @@ fn verify_contribution_stark(
             Err("non-canonical zr_packed".into())
         };
     };
-    let Ok(v_off_vec) = unpack_poly_vec_mp12_30(&c.anchor_opening.v_off_packed, VETKD_K_MP12)
+    let Ok(v_tilde_vec) = unpack_poly_vec_mp12_30(&c.anchor_opening.v_off_packed, VETKD_K_MP12)
     else {
         return if classify_only {
             Ok(true)
@@ -227,6 +234,27 @@ fn verify_contribution_stark(
             Err("non-canonical v_off_packed".into())
         };
     };
+    let Ok(delta_vec) = unpack_poly_vec_mp12_30(&c.delta_z_packed, VETKD_M1_MP12) else {
+        return if classify_only {
+            Ok(true)
+        } else {
+            Err("non-canonical delta_z_packed".into())
+        };
+    };
+    let delta_z_modq: Box<[[u32; MP12_N]; VETKD_M1_MP12]> =
+        box_array_from_fn(|n| delta_vec[n].0);
+
+    let u_id = hash_identity_to_syndrome_mp12(&mpk.mpk_digest, scope, identity);
+    let g_delta = gadget_mul_modq(&delta_z_modq);
+    for row in 0..VETKD_K_MP12 {
+        if g_delta[row].add(&v_tilde_vec[row]) != u_id[row] {
+            return if classify_only {
+                Ok(true)
+            } else {
+                Err("VETKD_DELTA_Z_SYNDROME_MISMATCH".into())
+            };
+        }
+    }
 
     let mut yr_polys = box_array([[0u32; MP12_N]; VETKD_M1_MP12]);
     for r in 0..VETKD_K_MP12 {
@@ -241,17 +269,26 @@ fn verify_contribution_stark(
         }
     }
 
-    let u_id = hash_identity_to_syndrome_mp12(&mpk.mpk_digest, scope, identity);
-    let w_syn: [PolyMp12; VETKD_K_MP12] = core::array::from_fn(|r| u_id[r].sub(&v_off_vec[r]));
-    let seed_g =
-        derive_vetkd_sample_g_seed(&mpk.mpk_digest, epoch, sid, slot_id, scope, identity);
-    let (_, z_modq) = sample_g_syndrome(&w_syn, &seed_g);
-
-    let u_ct_v = unpack_poly_vec_mp12_30(&c.output.u_sum_packed, VETKD_K_TPK)?;
-    let v_ct_v = unpack_poly_vec_mp12_30(&c.output.v_sum_packed, VETKD_TPK_COLS)?;
+    let Ok(u_ct_v) = unpack_poly_vec_mp12_30(&c.output.u_sum_packed, VETKD_K_TPK) else {
+        return if classify_only {
+            Ok(true)
+        } else {
+            Err("non-canonical u_sum_packed".into())
+        };
+    };
+    let Ok(v_ct_v) = unpack_poly_vec_mp12_30(&c.output.v_sum_packed, VETKD_TPK_COLS) else {
+        return if classify_only {
+            Ok(true)
+        } else {
+            Err("non-canonical v_sum_packed".into())
+        };
+    };
     let u_ct_polys: [[u32; MP12_N]; VETKD_K_TPK] = core::array::from_fn(|k| u_ct_v[k].0);
     let v_ct_polys: Box<[[u32; MP12_N]; VETKD_TPK_COLS]> =
         box_array_from_fn(|j| v_ct_v[j].0);
+
+    let delta_digest = compute_vetkd_delta_z_digest(&c.delta_z_packed);
+    let context_digest = hash("VetKdStmtCtx", &(base_context_digest, delta_digest))?;
 
     let stmt = VetKdExtractStatementV3 {
         context_digest,
@@ -266,7 +303,7 @@ fn verify_contribution_stark(
         a_pad_polys: &pub_mats.a_pad,
         yr_polys: &yr_polys,
         zr_polys: &zr_polys,
-        z_polys: &z_modq,
+        z_polys: &delta_z_modq,
         a_tpk_polys: &a_tpk_polys,
         b_tpk_polys: &b_tpk_polys,
         u_ct_polys: &u_ct_polys,
@@ -382,7 +419,7 @@ impl ShareInput {
             *self.context,
             state.epoch,
             d.session_id,
-            d.use_index,
+            d.slot_id,
             &d.signers,
             &self.scope,
             &self.identity,
@@ -504,11 +541,65 @@ impl Session<'_> {
         c.claim()?.message(self.decision, self.sid, self.use_index)
     }
 
+    /// Optimistic (`0`-STARK, `< 1.5 ms`) encrypted key-share derivation (`VK-06`), signed under
+    /// `"VetKdOptimisticShare"` after Distributed Secret `SampleG` opens `delta_z_packed` (`VK-01`).
     /// Invoke only after the session WAL barrier.
-    pub fn contribute<R: Rng>(
+    pub fn contribute(
         &self,
         rep: &ReplicaVetKdShare,
-        _salt: Hash,
+        delta_z_packed: &[u8],
+        sk: &[u8; 4032],
+    ) -> Result<Contribution, String> {
+        let _input = self.share_input()?;
+        let id = rep.node_id;
+        if !self.signers.contains(&id)
+            || rep.mpk.mpk_digest != self.master.mpk_digest
+            || rep.epoch != self.epoch
+        {
+            return Err("unselected or mismatched-epoch replica".into());
+        }
+        let root_com = rep.public_anchor.anchor_commitment(self.epoch, id)?;
+        let anchor_opening = rep.public_anchor.open_slot(self.slot_id)?;
+        let enc_sh = replica_derive_encrypted_vetkd_share_with_delta(
+            rep,
+            self.signers,
+            self.sid,
+            self.slot_id,
+            self.scope,
+            self.identity,
+            self.ct,
+            self.tpk,
+            delta_z_packed,
+        )?;
+        let commitments = vec![
+            ByteArray::new(root_com),
+            ByteArray::new([0u8; 32]),
+            ByteArray::new([0u8; 32]),
+        ];
+        let mut c = Contribution {
+            node: id,
+            output: AggregatedEncryptedVetKdShare {
+                u_sum_packed: enc_sh.u_packed,
+                v_sum_packed: enc_sh.v_packed,
+                share_count: 1,
+            },
+            commitments,
+            proof: ByteBuf::new(),
+            signature: ByteBuf::new(),
+            anchor_opening,
+            delta_z_packed: ByteBuf::from(delta_z_packed.to_vec()),
+        };
+        c.signature =
+            sign_threshold_vote(id, "VetKdOptimisticShare", &self.message(&c)?, sk)?;
+        Ok(c)
+    }
+
+    /// Dispute-only Plonky3 `112 x 4,096` `VetKdExtractShareAir` prover (`VK-06`), reproducing the
+    /// exact optimistic `(U_i, V_i)` for `delta_z_packed` and signing under `"VetKdShare"`.
+    pub fn prove_dispute_contribution<R: Rng>(
+        &self,
+        rep: &ReplicaVetKdShare,
+        delta_z_packed: &[u8],
         sk: &[u8; 4032],
         rng: &mut R,
     ) -> Result<Contribution, String> {
@@ -520,32 +611,22 @@ impl Session<'_> {
         {
             return Err("unselected or mismatched-epoch replica".into());
         }
-        if rep.perturbation_pool.is_empty() {
-            return Err("empty perturbation pool".into());
-        }
-        let slot_id = self
-            .use_index
-            .checked_sub(1)
-            .ok_or_else(|| "invalid zero vetKD use_index".to_string())?;
-        if !rep.perturbation_pool.contains_key(&slot_id) {
-            return Err(format!(
-                "VETKD_PERTURBATION_POOL_EXHAUSTED: slot_id={slot_id} unavailable (pool_len={})",
-                rep.perturbation_pool.len()
-            ));
-        }
         let root_com = rep.public_anchor.anchor_commitment(self.epoch, id)?;
+        let delta_digest = compute_vetkd_delta_z_digest(delta_z_packed);
+        let stmt_ctx = hash("VetKdStmtCtx", &(*input.context, delta_digest))?;
 
         let (enc_sh, anchor_opening, aux0_com, quot_com, proof) =
-            replica_derive_and_prove_vetkd_share_optional_ct(
+            replica_prove_dispute_vetkd_share_with_delta(
                 rep,
-                *input.context,
+                stmt_ctx,
                 self.signers,
                 self.sid,
-                slot_id,
+                self.slot_id,
                 self.scope,
                 self.identity,
                 self.ct,
                 self.tpk,
+                delta_z_packed,
                 rng,
             )?;
 
@@ -566,6 +647,7 @@ impl Session<'_> {
             proof: ByteBuf::from(proof),
             signature: ByteBuf::new(),
             anchor_opening,
+            delta_z_packed: ByteBuf::from(delta_z_packed.to_vec()),
         };
         c.signature = sign_threshold_vote(id, "VetKdShare", &self.message(&c)?, sk)?;
         Ok(c)
@@ -585,6 +667,16 @@ impl Session<'_> {
         {
             return Err("wrong contribution set".into());
         }
+        let first_delta = &shares[0].delta_z_packed;
+        if first_delta.len() != VETKD_DELTA_Z_PACKED_BYTES {
+            return Err("invalid delta_z_packed length".into());
+        }
+        let delta_vec = unpack_poly_vec_mp12_30(first_delta, VETKD_M1_MP12)?;
+        let delta_modq: Box<[[u32; MP12_N]; VETKD_M1_MP12]> =
+            box_array_from_fn(|n| delta_vec[n].0);
+        let g_delta = gadget_mul_modq(&delta_modq);
+        let u_id = hash_identity_to_syndrome_mp12(&self.master.mpk_digest, self.scope, self.identity);
+
         let expected_comms = 3;
         let mut u_sum = vec![PolyMp12::ZERO; VETKD_K_TPK];
         let mut v_sum = vec![PolyMp12::ZERO; VETKD_TPK_COLS];
@@ -593,31 +685,50 @@ impl Session<'_> {
             if c.proof.len() > MAX_VETKD_STARK_PROOF_BYTES
                 || c.commitments.len() != expected_comms
                 || roots.get(&c.node) != c.commitments.first()
+                || c.delta_z_packed.as_slice() != first_delta.as_slice()
+                || c.output.share_count != 1
+                || c.output.validate().is_err()
             {
                 return Err("invalid share header".into());
             }
+            let claim = c.claim()?;
             verify_threshold_vote(
                 c.node,
-                "VetKdShare",
+                claim.vote_tag(),
                 &self.message(c)?,
                 &c.signature,
                 auth.get(&c.node).ok_or("unknown contributor")?,
             )?;
             let expected_root = roots.get(&c.node).ok_or("missing share root")?;
-            verify_contribution_stark(
-                self.master,
-                self.tpk,
-                *input.context,
+            c.anchor_opening.verify_against_commitment(
                 self.epoch,
-                self.sid,
-                self.use_index,
-                self.signers,
-                self.scope,
-                self.identity,
+                c.node,
                 expected_root,
-                c,
-                false,
+                self.slot_id,
             )?;
+            let v_tilde_vec =
+                unpack_poly_vec_mp12_30(&c.anchor_opening.v_off_packed, VETKD_K_MP12)?;
+            for row in 0..VETKD_K_MP12 {
+                if g_delta[row].add(&v_tilde_vec[row]) != u_id[row] {
+                    return Err("VETKD_DELTA_Z_SYNDROME_MISMATCH".into());
+                }
+            }
+            if !c.proof.is_empty() {
+                verify_contribution_stark(
+                    self.master,
+                    self.tpk,
+                    *input.context,
+                    self.epoch,
+                    self.sid,
+                    self.slot_id,
+                    self.signers,
+                    self.scope,
+                    self.identity,
+                    expected_root,
+                    c,
+                    false,
+                )?;
+            }
 
             let u_i = unpack_poly_vec_mp12_30(&c.output.u_sum_packed, VETKD_K_TPK)?;
             let v_i = unpack_poly_vec_mp12_30(&c.output.v_sum_packed, VETKD_TPK_COLS)?;
@@ -696,6 +807,7 @@ fn proved_contributions_recover_client_payload_for_dynamic_committee() {
         epoch: 3,
         sid: 11,
         use_index: 2,
+        slot_id: 1,
         decision: [4; 32],
         request: [5; 32],
         signers: &ids,
@@ -706,6 +818,8 @@ fn proved_contributions_recover_client_payload_for_dynamic_committee() {
         tpk: &tpk,
         versions: &versions,
     };
+    let (delta_z_packed, _) =
+        run_quorum_distributed_sample_g(&reps, &ids, 11, 1, "test", "acct", &mut rng).unwrap();
     let mut auth = BTreeMap::new();
     let mut roots = BTreeMap::new();
     let mut contributions = Vec::new();
@@ -720,13 +834,26 @@ fn proved_contributions_recover_client_payload_for_dynamic_committee() {
             ),
         );
         let sk = Zeroizing::new(sk.into_bytes());
-        contributions.push(sess.contribute(rep, [0u8; 32], &sk, &mut rng).unwrap());
+        contributions.push(sess.contribute(rep, &delta_z_packed, &sk).unwrap());
     }
+    // Optimistic aggregation (`0` STARKs) recovers exact client payload!
     let agg = sess.aggregate(&contributions, &auth, &roots).unwrap();
     assert_eq!(
         client_decrypt_with_vetkd_share(&master, &tsk, &ct, &agg).unwrap(),
         b"sealed"
     );
-    contributions[0].output.u_sum_packed.as_mut()[0] ^= 1;
+    // Dispute-proved contribution for `NodeId = 25 > 20` reproduces exact `(U_25, V_25)` and verifies STARK!
+    let (_, sk25) = ml_dsa_65::KG::keygen_from_seed(&[25u8; 32]);
+    let sk25 = Zeroizing::new(sk25.into_bytes());
+    let proved25 = sess
+        .prove_dispute_contribution(&reps[&25], &delta_z_packed, &sk25, &mut rng)
+        .unwrap();
+    assert_eq!(proved25.output, contributions[2].output);
+    contributions[2] = proved25;
+    let agg_mixed = sess.aggregate(&contributions, &auth, &roots).unwrap();
+    assert_eq!(agg_mixed, agg);
+
+    // Tampered dispute ciphertext fails STARK check in `aggregate`:
+    contributions[2].output.u_sum_packed.as_mut()[0] ^= 1;
     assert!(sess.aggregate(&contributions, &auth, &roots).is_err());
 }

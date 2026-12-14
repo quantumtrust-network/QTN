@@ -63,12 +63,15 @@ VETKD_SK_POLYS_MP12 = VETKD_M0_MP12 + VETKD_M1_MP12  # 42
 VETKD_SHORT_ETA = 2  # U[-2, 2] (mod-5 dealerless sum)
 VETKD_SIGMA_G = 150
 VETKD_SIGMA_0 = 2.20
-VETKD_SIGMA_PRE = 50_000
-VETKD_BETA_SK = 300_000
+VETKD_SIGMA_PRE = 150_000
+VETKD_BETA_SK = 1_125_000
+VETKD_MAX_SK_L2_SQ = 268_335_000_000_000
 VETKD_K_TPK = 8  # Z_Q[Y]/(Y^2048 + 1) ~= R_Q^8
 VETKD_TPK_COLS = 2 * VETKD_SK_POLYS_MP12  # 84
 VETKD_TPK_DELTA = 1536
-VETKD_TPK_SPARSE_WEIGHT = 16
+VETKD_TPK_DENSE_TRIT_VAR_NUM = 7
+VETKD_TPK_DENSE_TRIT_VAR_DEN = 32
+VETKD_TPK_DENSE_SIGMA = math.sqrt(VETKD_TPK_DENSE_TRIT_VAR_NUM / VETKD_TPK_DENSE_TRIT_VAR_DEN)
 VETKD_MAX_DERIVATIONS_PER_KEY = 1 << 20
 
 KOALABEAR_P = (1 << 31) - (1 << 24) + 1  # 2,130,706,433
@@ -239,9 +242,9 @@ def qtn_mlwe_instances() -> list[MlweInstance]:
             n=VETKD_K_TPK * MP12_N,
             m_max=VETKD_TPK_COLS * MP12_N,
             q=Q_MP12,
-            sigma_s=uniform_sigma(1),
-            sigma_e=uniform_sigma(1),
-            dist_desc="Uniform(-1, 1)",
+            sigma_s=VETKD_TPK_DENSE_SIGMA,
+            sigma_e=VETKD_TPK_DENSE_SIGMA,
+            dist_desc="DenseTernary(P(+-1)=7/64, Var=7/32)",
             min_classical_bits=175.0,
             min_quantum_bits=160.0,
         ),
@@ -292,31 +295,59 @@ def verify_vetkd_mp12_noise_and_trapdoor_leakage() -> bool:
             else:
                 chol[i][j] = (cov_p[i][j] - s) / chol[j][j]
 
-    # 2. Schur-complement spectral contraction bound `||E||_2 < 0.50` for 8-term binomial `L_R`:
-    gamma_schur = (VETKD_SIGMA_G ** 2) / ((VETKD_SIGMA_PRE ** 2) - (VETKD_SIGMA_G ** 2))
+    # 2. Schur-complement spectral contraction bound `||E||_2 < 0.50` for distributed `t`-signer SampleG (`t = 9` & `t = 11`):
+    gamma_schur_t9 = (9.0 * (VETKD_SIGMA_G ** 2)) / ((VETKD_SIGMA_PRE ** 2) - 9.0 * (VETKD_SIGMA_G ** 2))
+    gamma_schur_t11 = (11.0 * (VETKD_SIGMA_G ** 2)) / ((VETKD_SIGMA_PRE ** 2) - 11.0 * (VETKD_SIGMA_G ** 2))
+    gamma_schur_t21 = (21.0 * (VETKD_SIGMA_G ** 2)) / ((VETKD_SIGMA_PRE ** 2) - 21.0 * (VETKD_SIGMA_G ** 2))
     mp_s1_r = math.sqrt(MP12_N * (uniform_sigma(VETKD_SHORT_ETA) ** 2)) * (
         math.sqrt(VETKD_M1_MP12) + math.sqrt(VETKD_M0_MP12)
     )
-    spectral_e = gamma_schur * (mp_s1_r ** 2)
-    # 8-term binomial remainder bound `<= c_9 * ||E||_2^9` (`c_9 = 715 / 65536 = 0.01091`)
+    spectral_e = gamma_schur_t9 * (mp_s1_r ** 2)
+    spectral_e_t11 = gamma_schur_t11 * (mp_s1_r ** 2)
+    spectral_e_t21 = gamma_schur_t21 * (mp_s1_r ** 2)
+    # 8-term MPC / 16-term local binomial remainder bound `<= c_9 * ||E||_2^9` (`c_9 = 715 / 65536 = 0.01091`)
     binom_rel_err = (715.0 / 65536.0) * (spectral_e ** 9)
 
-    # 3. Offline FO-IBE (exact 30-bit NTT `c`, 8-bit `c_v`) decryption signal-to-noise ratio (`> 25 sigma`):
+    # 3. Offline FO-IBE (exact 30-bit NTT `c`, 8-bit `c_v`) decryption signal-to-noise ratio
+    #    both on average (`Cov(sk_id) = sigma_pre^2 I_{42}`) and at worst-case `VK-09` l_2 bound:
+    assert_rust_const_absent("crates/qtn-core/src/pq_vetkd.rs", "VETKD_TPK_SPARSE_WEIGHT")
+    assert parse_rust_int_const("crates/qtn-core/src/pq_vetkd.rs", "VETKD_SIGMA_G") == VETKD_SIGMA_G
+    assert parse_rust_int_const("crates/qtn-core/src/pq_vetkd.rs", "VETKD_SIGMA_PRE") == VETKD_SIGMA_PRE
+    assert parse_rust_int_const("crates/qtn-core/src/pq_vetkd.rs", "VETKD_BETA_SK") == VETKD_BETA_SK
+    assert parse_rust_int_const("crates/qtn-core/src/pq_vetkd.rs", "VETKD_MAX_SK_L2_SQ") == VETKD_MAX_SK_L2_SQ
+    assert parse_rust_int_const("crates/qtn-core/src/pq_vetkd.rs", "VETKD_IBE_CT_VERSION") == 4
+    assert parse_rust_int_const("crates/qtn-core/src/pq_vetkd.rs", "VETKD_TPK_DENSE_TRIT_VAR_NUM") == VETKD_TPK_DENSE_TRIT_VAR_NUM
+    assert parse_rust_int_const("crates/qtn-core/src/pq_vetkd.rs", "VETKD_TPK_DENSE_TRIT_VAR_DEN") == VETKD_TPK_DENSE_TRIT_VAR_DEN
+    assert parse_rust_int_const("crates/qtn-zk/src/vetkd_share.rs", "VETKD_TPK_DELTA") == VETKD_TPK_DELTA
+
     step_cv8 = Q_MP12 / 256.0
     var_x = uniform_sigma(VETKD_SHORT_ETA) ** 2
     var_inner = (VETKD_SK_POLYS_MP12 * MP12_N) * var_x * (VETKD_SIGMA_PRE ** 2)
     var_cv = var_x + ((step_cv8 ** 2) / 12.0)
     sigma_ibe_noise = math.sqrt(var_inner + var_cv)
     ibe_sigma_margin = (Q_MP12 / 4.0) / sigma_ibe_noise
+    sigma_ibe_worst_l2 = math.sqrt(var_x * VETKD_MAX_SK_L2_SQ + var_cv)
+    ibe_worst_l2_sigma_margin = (Q_MP12 / 4.0) / sigma_ibe_worst_l2
+    beta_sk_sigma_ratio = VETKD_BETA_SK / float(VETKD_SIGMA_PRE)
 
-    # 4. Transport Ring-LWE (`Delta = 1536`, `w = 16` sparse ternary secret/error, `t <= 21` cap `V08`):
+    # 4. Transport Ring-LWE (`Delta = 1536`, dense i.i.d. ternary `P(+-1) = 7/64, Var = 7/32`, `VK-02`, `X-04`):
     max_vetkd_t = parse_rust_usize_const("crates/qtn-core/src/pq_vetkd.rs", "MAX_VETKD_THRESHOLD")
     assert max_vetkd_t == 21, f"MAX_VETKD_THRESHOLD={max_vetkd_t} exceeds verified signal+noise bound"
-    worst_tpk_noise_per_replica = 2 * VETKD_TPK_SPARSE_WEIGHT + 1  # 33
-    worst_tpk_noise_t21 = max_vetkd_t * worst_tpk_noise_per_replica  # 693 < 768 = Delta / 2
-    worst_tpk_signal_plus_noise_t21 = max_vetkd_t * VETKD_TPK_DELTA * 16384 + worst_tpk_noise_t21
-    tpk_no_wraparound = worst_tpk_signal_plus_noise_t21 < (Q_MP12 // 2)
-    tpk_sparse_entropy_bits = math.log2(math.comb(2048, VETKD_TPK_SPARSE_WEIGHT)) + VETKD_TPK_SPARSE_WEIGHT
+    trit_var = VETKD_TPK_DENSE_TRIT_VAR_NUM / float(VETKD_TPK_DENSE_TRIT_VAR_DEN)
+    # Per-replica transport error `r_i * e_pk - s_tpk * e_u,i + e_v,i` in `Z_Q[Y]/(Y^2048 + 1)`:
+    var_tpk_per_replica = 2.0 * 2048.0 * (trit_var ** 2) + trit_var
+    sigma_tpk_t9 = math.sqrt(9.0 * var_tpk_per_replica)
+    sigma_tpk_t21 = math.sqrt(float(max_vetkd_t) * var_tpk_per_replica)
+    tpk_margin_t9 = (VETKD_TPK_DELTA / 2.0) / sigma_tpk_t9
+    tpk_margin_t21 = (VETKD_TPK_DELTA / 2.0) / sigma_tpk_t21
+    max_tpk_signal_plus_18sigma_t21 = int(max_vetkd_t * VETKD_TPK_DELTA * 16384 + math.ceil(18.0 * sigma_tpk_t21))
+    tpk_no_wraparound = max_tpk_signal_plus_18sigma_t21 < (Q_MP12 // 2)
+    # Prange / Stern combinatorial ISD cost on `(s_tpk; e_pk) in {-1, 0, 1}^4096` (`E[wt] = 896`):
+    expected_tpk_hw = int(round(4096.0 * trit_var))  # 896 nonzeros in 4,096 coordinates
+    tpk_isd_classical_bits = math.log2(math.comb(4096, 2048)) - math.log2(
+        math.comb(4096 - expected_tpk_hw, 2048)
+    )
+    tpk_isd_quantum_bits = 0.5 * tpk_isd_classical_bits
 
     # 5. Full-domain `H_id` syndrome collision resistance (`6 * 256` uniform elements mod `Q_MP12`):
     syndrome_birthday_bits = 0.5 * VETKD_K_MP12 * MP12_N * math.log2(Q_MP12)
@@ -324,10 +355,12 @@ def verify_vetkd_mp12_noise_and_trapdoor_leakage() -> bool:
     print(f"  Ring & Modulus:             R_Q (N=256), Q_MP12 = 2^30 - 2^18 + 1 = {Q_MP12:,}")
     print(f"  Module-MP12 Dimensions:     k={VETKD_K_MP12}, m_0={VETKD_M0_MP12}, m_1={VETKD_M1_MP12}, sk={VETKD_SK_POLYS_MP12} polys")
     print(f"  SampleG Short Basis B_q:    g^T B_q = {g_times_bq}, min Cholesky diag^2 = {min_chol_diag_sq:.2f} (> 0)")
-    print(f"  Schur L_R Contraction:      ||E||_2 ~ {spectral_e:.4f} (< 0.50), 8-term binomial err ~ {binom_rel_err:.2e}")
-    print(f"  FO-IBE Noise vs Q/4:        sigma = {sigma_ibe_noise:,.0f} vs {Q_MP12 // 4:,} ({ibe_sigma_margin:.2f} sigma > 25.0 sigma)")
-    print(f"  Transport RLWE (t={max_vetkd_t} max):  worst noise = {worst_tpk_noise_t21} < Delta/2 = {VETKD_TPK_DELTA // 2}, max |sig+noise| = {worst_tpk_signal_plus_noise_t21:,} < Q/2 = {Q_MP12 // 2:,}")
-    print(f"  Transport Sparse Entropy:   {tpk_sparse_entropy_bits:.2f} bits (>= 128.0 bits)")
+    print(f"  Schur L_R Contraction:      t=9 ||E||_2={spectral_e:.4f}, t=11 ||E||_2={spectral_e_t11:.4f} (< 0.50), t=21 ||E||_2={spectral_e_t21:.4f} (< 1.0), err~{binom_rel_err:.2e}")
+    print(f"  sk_id Norm Gates (VK-09):   beta_sk = {VETKD_BETA_SK:,} ({beta_sk_sigma_ratio:.1f} sigma), max ||sk||_2^2 = {VETKD_MAX_SK_L2_SQ:,}")
+    print(f"  FO-IBE Noise vs Q/4:        avg {ibe_sigma_margin:.2f} sigma (DFR < 2^-103), worst-l2 {ibe_worst_l2_sigma_margin:.2f} sigma (DFR < 2^-93)")
+    print(f"  Transport RLWE DFR Margin:  t=9 -> {tpk_margin_t9:.2f} sigma, t={max_vetkd_t} -> {tpk_margin_t21:.2f} sigma (> 11.5 sigma)")
+    print(f"  Transport Wraparound Guard: max |sig+18sigma| = {max_tpk_signal_plus_18sigma_t21:,} < Q/2 = {Q_MP12 // 2:,}")
+    print(f"  Transport Dense ISD Cost:   E[wt]={expected_tpk_hw}/4096 -> {tpk_isd_classical_bits:.1f}b classical / {tpk_isd_quantum_bits:.1f}b quantum ISD")
     print(f"  H_id Syndrome Birthday Sec: {syndrome_birthday_bits:.1f} bits (>= 128.0 bits)")
 
     ok = (
@@ -335,11 +368,16 @@ def verify_vetkd_mp12_noise_and_trapdoor_leakage() -> bool:
         and sample_g_pd
         and min_chol_diag_sq > 25.0
         and spectral_e < 0.50
+        and spectral_e_t11 < 0.50
+        and spectral_e_t21 < 0.90
         and binom_rel_err < 1e-5
-        and ibe_sigma_margin > 25.0
-        and worst_tpk_noise_t21 < (VETKD_TPK_DELTA // 2)
+        and beta_sk_sigma_ratio >= 7.5
+        and ibe_sigma_margin > 12.0
+        and ibe_worst_l2_sigma_margin > 11.4
+        and tpk_margin_t9 >= 18.0
+        and tpk_margin_t21 >= 11.5
         and tpk_no_wraparound
-        and tpk_sparse_entropy_bits >= 128.0
+        and tpk_isd_quantum_bits >= 256.0
         and syndrome_birthday_bits >= 128.0
     )
     print(f"  Status:                     {'PASS' if ok else 'FAIL'}")
@@ -353,17 +391,35 @@ def fri_query_error(log_blowup: int, num_queries: int, pow_bits: int) -> float:
     return ((rho + eta) ** num_queries) * (2.0 ** -pow_bits)
 
 
-def parse_rust_usize_const(rel_path: str, name: str) -> int:
-    """Extracts an exact integer `const <name>: usize = <val>;` from a Rust source file (`Z01`)."""
+def parse_rust_int_const(rel_path: str, name: str) -> int:
+    """Extracts an exact integer `const <name>: <int_ty> = <val>;` from a Rust source file (`Z01`, `X-04`)."""
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     full_path = os.path.join(repo_root, rel_path)
     with open(full_path, "r", encoding="utf-8") as fh:
         src = fh.read()
     import re
-    m = re.search(rf"\bconst\s+{re.escape(name)}\s*:\s*usize\s*=\s*([0-9_]+)\s*;", src)
+    m = re.search(
+        rf"\bconst\s+{re.escape(name)}\s*:\s*(?:usize|u8|u16|u32|u64|u128|i32|i64|i128)\s*=\s*([0-9_]+)\s*;",
+        src,
+    )
     if not m:
-        raise RuntimeError(f"failed to parse constant {name} from {rel_path}")
+        raise RuntimeError(f"failed to parse integer constant {name} from {rel_path}")
     return int(m.group(1).replace("_", ""))
+
+
+def parse_rust_usize_const(rel_path: str, name: str) -> int:
+    return parse_rust_int_const(rel_path, name)
+
+
+def assert_rust_const_absent(rel_path: str, name: str) -> None:
+    """Asserts a removed constant no longer exists anywhere in a Rust source file (`X-04`)."""
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    full_path = os.path.join(repo_root, rel_path)
+    with open(full_path, "r", encoding="utf-8") as fh:
+        src = fh.read()
+    import re
+    if re.search(rf"\bconst\s+{re.escape(name)}\b", src):
+        raise RuntimeError(f"deprecated constant {name} must not exist in {rel_path}")
 
 
 def verify_stark_and_protocol_soundness() -> bool:
@@ -455,10 +511,10 @@ instances = [
                     Xs=ND.Uniform(-{VETKD_SHORT_ETA}, {VETKD_SHORT_ETA}),
                     Xe=ND.Uniform(-{VETKD_SHORT_ETA}, {VETKD_SHORT_ETA}),
                     m={(VETKD_SK_POLYS_MP12 + 1) * MP12_N})),
-    ("PQ-vetKD V3 Transport & Zero-Kernel Pad Ring-LWE (Z_Q[Y]/(Y^2048+1))",
+    ("PQ-vetKD V3 Transport & Zero-Kernel Pad Ring-LWE (Z_Q[Y]/(Y^2048+1), Dense Ternary Var=7/32)",
      LWE.Parameters(n={VETKD_K_TPK * MP12_N}, q={Q_MP12},
-                    Xs=ND.Uniform(-1, 1),
-                    Xe=ND.Uniform(-1, 1),
+                    Xs=ND.SparseTernary(p=224, m=224, n={VETKD_K_TPK * MP12_N}),
+                    Xe=ND.SparseTernary(p=224, m=224, n={VETKD_K_TPK * MP12_N}),
                     m={VETKD_TPK_COLS * MP12_N})),
 ]
 

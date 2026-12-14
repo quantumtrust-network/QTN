@@ -517,15 +517,24 @@ impl FraudEvidence {
                     let message = claim.message(decision, d.session_id, d.use_index)?;
                     verify_threshold_vote(
                         claim.node,
-                        "VetKdShare",
+                        claim.vote_tag(),
                         &message,
                         &claim.signature,
                         &member.auth_pk,
                     )?;
                     Ok(message)
                 };
-                if verify(&left)? == verify(&right)? {
-                    return Err("identical share statement".into());
+                let left_msg = verify(&left)?;
+                let right_msg = verify(&right)?;
+                if left.is_dispute_proof == right.is_dispute_proof {
+                    if left_msg == right_msg {
+                        return Err("identical share statement".into());
+                    }
+                } else if left.output_digest == right.output_digest
+                    && left.delta_z_digest == right.delta_z_digest
+                    && left.commitments[0] == right.commitments[0]
+                {
+                    return Err("consistent optimistic and dispute share".into());
                 }
                 share_verdict(chain, history, d, left.node, member.account)
             }
@@ -625,10 +634,14 @@ fn verify_invalid_derivation(
     }
     let member = registration.get(&c.node).ok_or("unknown signer")?;
     let decision = hash("VetKdDecision", d)?;
+    let claim = c.claim()?;
+    if !claim.is_dispute_proof {
+        return Err("optimistic share cannot be submitted as invalid STARK proof".into());
+    }
     verify_threshold_vote(
         c.node,
         "VetKdShare",
-        &c.claim()?.message(decision, d.session_id, d.use_index)?,
+        &claim.message(decision, d.session_id, d.use_index)?,
         &c.signature,
         &member.auth_pk,
     )?;

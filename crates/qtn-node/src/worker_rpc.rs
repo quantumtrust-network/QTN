@@ -25,7 +25,11 @@ use qtn_core::{
     chain_kernel::{derive_account_id, CosePasskeyAlg, MIN_L2_SIGNER_BOND_UQTN},
     committee::{CommitteeEpochState, L2SignerRegistration, ThresholdKeySlot as Slot},
     p2p_node::sign_threshold_vote,
-    pq_vetkd::protocol::Contribution,
+    pq_vetkd::{
+        combine_vetkd_delta_z_shares, compute_sample_g_transcript_digest,
+        protocol::Contribution, ReplicaSampleGSessionState, VetKdSampleGCheckEval,
+        VetKdSampleGDealPacket, VETKD_DELTA_Z_PACKED_BYTES,
+    },
     state_delta::*,
     threshold::{candidate, Id, Roster, TestGrant, TestTarget, VetKdAggregatedReceipt},
 };
@@ -77,11 +81,46 @@ pub enum Job {
         #[cbor(key = 3)]
         signers: Vec<u32>,
     },
+    VetKdSampleGBegin {
+        #[cbor(key = 2)]
+        call_id: u64,
+        #[cbor(key = 4)]
+        decision: Id,
+    },
+    VetKdSampleGCheck {
+        #[cbor(key = 2)]
+        call_id: u64,
+        #[cbor(key = 4)]
+        decision: Id,
+        #[cbor(key = 18)]
+        transcript_digest: Id,
+        #[cbor(key = 19)]
+        incoming_packets: Vec<VetKdSampleGDealPacket>,
+    },
+    VetKdSampleGOpenDelta {
+        #[cbor(key = 2)]
+        call_id: u64,
+        #[cbor(key = 4)]
+        decision: Id,
+        #[cbor(key = 20)]
+        all_checks: Vec<VetKdSampleGCheckEval>,
+    },
     Derive {
         #[cbor(key = 2)]
         call_id: u64,
         #[cbor(key = 4)]
         decision: Id,
+        #[cbor(key = 21)]
+        #[serde(default)]
+        delta_z_packed: ByteBuf,
+    },
+    ProveDisputedDerivation {
+        #[cbor(key = 2)]
+        call_id: u64,
+        #[cbor(key = 4)]
+        decision: Id,
+        #[cbor(key = 21)]
+        delta_z_packed: ByteBuf,
     },
     Witness {
         #[cbor(key = 2)]
@@ -230,6 +269,8 @@ struct Session {
     inbox: Option<(u64, Inbox)>,
     winner: Option<(u64, CheckedWinner<Mesh>)>,
     staged_witness: Option<(u64, Id, u32, Id, Vec<Contribution>)>,
+    vetkd_sample_g: Option<(u64, Id, ReplicaSampleGSessionState)>,
+    vetkd_ready_slot: Option<(u64, Id)>,
 }
 impl Session {
     fn reap<E: Context>(&mut self, v: &IsolatedSignerVault<E>) {
@@ -329,6 +370,30 @@ pub enum Reply {
         #[cbor(key = 16)]
         accepted: u32,
     },
+    VetKdSampleGDeals {
+        #[cbor(key = 1)]
+        node: u32,
+        #[cbor(key = 17)]
+        mpk_digest: Id,
+        #[cbor(key = 18)]
+        epoch: u64,
+        #[cbor(key = 19)]
+        session_id: u64,
+        #[cbor(key = 20)]
+        slot_id: u64,
+        #[cbor(key = 21)]
+        packets: Vec<VetKdSampleGDealPacket>,
+    },
+    VetKdSampleGChecked {
+        #[cbor(key = 22)]
+        check: VetKdSampleGCheckEval,
+    },
+    VetKdSampleGDelta {
+        #[cbor(key = 1)]
+        node: u32,
+        #[cbor(key = 23)]
+        delta_share: ByteBuf,
+    },
     Discarded,
 }
 
@@ -406,7 +471,7 @@ pub fn stream_witness_to_worker(
             _ => return Err("unexpected WitnessPart reply".into()),
         }
     }
-    ask(
+    return ask(
         reader,
         writer,
         &Job::WitnessFinish {
@@ -414,7 +479,137 @@ pub fn stream_witness_to_worker(
             decision,
             session_digest,
         },
-    )
+    );
+}
+
+/// Drives the 3-micro-step Distributed Secret `SampleG` (`VK-01`) + optimistic `Job::Derive` (`VK-06`)
+/// across `threshold` live `qtn-signer` worker pipes (`0` critical-path STARKs!).
+pub fn drive_distributed_vetkd_derive_on_pipes<R: Read, W: Write>(
+    pipes: &mut [(u32, &mut R, &mut W)],
+    call_id: u64,
+    decision: Id,
+    enforced_scope: &str,
+    enforced_identity: &str,
+) -> Result<(Vec<Contribution>, Vec<u8>), String> {
+    let mut scratch = Vec::with_capacity(4096);
+    let mut ask = |r: &mut dyn Read, w: &mut dyn Write, job: &Job| -> Result<Reply, String> {
+        scratch.clear();
+        scratch.extend_from_slice(&[0u8; 4]);
+        cbor2::to_canonical_vec_into(job, &mut scratch).map_err(|e| e.to_string())?;
+        let payload_len = scratch.len() - 4;
+        if payload_len > MAX_JOB {
+            return Err("oversized worker request".into());
+        }
+        scratch[..4].copy_from_slice(&(payload_len as u32).to_be_bytes());
+        w.write_all(&scratch)
+            .and_then(|_| w.flush())
+            .map_err(|e| e.to_string())?;
+        let raw = read_frame(&mut *r)?.ok_or("worker closed stream")?;
+        decode(&raw, MAX_JOB)
+    };
+
+    let mut signer_ids: Vec<u32> = pipes.iter().map(|(id, _, _)| *id).collect();
+    signer_ids.sort_unstable();
+    let mut all_packets = Vec::with_capacity(pipes.len() * pipes.len());
+    let mut inbox: BTreeMap<u32, Vec<VetKdSampleGDealPacket>> =
+        signer_ids.iter().map(|&id| (id, Vec::new())).collect();
+    let mut meta: Option<(Id, u64, u64, u64)> = None;
+
+    let begin_job = Job::VetKdSampleGBegin { call_id, decision };
+    for (expected_id, r, w) in pipes.iter_mut() {
+        match ask(*r, *w, &begin_job)? {
+            Reply::VetKdSampleGDeals {
+                node,
+                mpk_digest,
+                epoch,
+                session_id,
+                slot_id,
+                packets,
+            } if node == *expected_id => {
+                if let Some((md, ep, sid, sl)) = meta {
+                    if (md, ep, sid, sl) != (mpk_digest, epoch, session_id, slot_id) {
+                        return Err("SampleG metadata disagreement across workers".into());
+                    }
+                } else {
+                    meta = Some((mpk_digest, epoch, session_id, slot_id));
+                }
+                for pkt in packets {
+                    let Some(dst) = inbox.get_mut(&pkt.receiver_id) else {
+                        return Err("SampleG unknown packet receiver".into());
+                    };
+                    all_packets.push(pkt.clone());
+                    dst.push(pkt);
+                }
+            }
+            Reply::Refused { reason } => return Err(reason),
+            _ => return Err("unexpected VetKdSampleGBegin reply".into()),
+        }
+    }
+    let (mpk_digest, epoch, session_id, slot_id) = meta.ok_or("empty worker pipe list")?;
+    let fs_digest = compute_sample_g_transcript_digest(
+        &mpk_digest,
+        epoch,
+        session_id,
+        slot_id,
+        &signer_ids,
+        enforced_scope,
+        enforced_identity,
+        &all_packets,
+    )?;
+
+    let mut all_checks = Vec::with_capacity(pipes.len());
+    for (expected_id, r, w) in pipes.iter_mut() {
+        let chk_job = Job::VetKdSampleGCheck {
+            call_id,
+            decision,
+            transcript_digest: Id::new(fs_digest),
+            incoming_packets: inbox.remove(expected_id).unwrap_or_default(),
+        };
+        match ask(*r, *w, &chk_job)? {
+            Reply::VetKdSampleGChecked { check } if check.node_id == *expected_id => {
+                all_checks.push(check);
+            }
+            Reply::Refused { reason } => return Err(reason),
+            _ => return Err("unexpected VetKdSampleGCheck reply".into()),
+        }
+    }
+
+    let open_job = Job::VetKdSampleGOpenDelta {
+        call_id,
+        decision,
+        all_checks,
+    };
+    let mut delta_shares = BTreeMap::new();
+    for (expected_id, r, w) in pipes.iter_mut() {
+        match ask(*r, *w, &open_job)? {
+            Reply::VetKdSampleGDelta { node, delta_share }
+                if node == *expected_id && delta_share.len() == VETKD_DELTA_Z_PACKED_BYTES =>
+            {
+                delta_shares.insert(node, delta_share.into_vec());
+            }
+            Reply::Refused { reason } => return Err(reason),
+            _ => return Err("unexpected VetKdSampleGOpenDelta reply".into()),
+        }
+    }
+    let (delta_z_packed, _) = combine_vetkd_delta_z_shares(&delta_shares, &signer_ids)?;
+
+    let derive_job = Job::Derive {
+        call_id,
+        decision,
+        delta_z_packed: ByteBuf::from(delta_z_packed.clone()),
+    };
+    let mut shares = Vec::with_capacity(pipes.len());
+    for (expected_id, r, w) in pipes.iter_mut() {
+        match ask(*r, *w, &derive_job)? {
+            Reply::Share { contribution } if contribution.node == *expected_id => {
+                shares.push(contribution);
+            }
+            Reply::Refused { reason } => return Err(reason),
+            _ => return Err("unexpected Job::Derive reply".into()),
+        }
+    }
+    shares.sort_by_key(|c| c.node);
+    Ok((shares, delta_z_packed))
 }
 
 pub fn read_frame(reader: &mut (impl Read + ?Sized)) -> Result<Option<Vec<u8>>, String> {
@@ -1267,7 +1462,21 @@ impl WorkerNetwork {
             Job::ApproveTest { .. } | Job::ApproveDerivation { .. } => {
                 return self.approve(v, &job).await
             }
-            Job::Derive { call_id, decision } => (*call_id, *decision, "Derive"),
+            Job::VetKdSampleGBegin { call_id, decision } => {
+                (*call_id, *decision, "VetKdSampleGBegin")
+            }
+            Job::VetKdSampleGCheck {
+                call_id, decision, ..
+            } => (*call_id, *decision, "VetKdSampleGCheck"),
+            Job::VetKdSampleGOpenDelta {
+                call_id, decision, ..
+            } => (*call_id, *decision, "VetKdSampleGOpenDelta"),
+            Job::Derive {
+                call_id, decision, ..
+            } => (*call_id, *decision, "Derive"),
+            Job::ProveDisputedDerivation {
+                call_id, decision, ..
+            } => (*call_id, *decision, "ProveDisputedDerivation"),
             Job::Witness {
                 call_id,
                 decision,
@@ -1292,8 +1501,89 @@ impl WorkerNetwork {
             false,
         )?;
         match job {
-            Job::Derive { .. } => {
-                let contribution = v.derive_once(auth, &self.genesis.vetkd_mpk).await?;
+            Job::VetKdSampleGBegin { .. } => {
+                let (state, session_id, slot_id, packets) =
+                    v.vetkd_sample_g_begin(auth, &self.genesis.vetkd_mpk).await?;
+                live.vetkd_sample_g = Some((call_id, decision, state));
+                live.vetkd_ready_slot = None;
+                Ok(Reply::VetKdSampleGDeals {
+                    node,
+                    mpk_digest: Id::new(*self.genesis.vetkd_mpk.mpk_digest),
+                    epoch: v.data.epoch,
+                    session_id,
+                    slot_id,
+                    packets,
+                })
+            }
+            Job::VetKdSampleGCheck {
+                transcript_digest,
+                incoming_packets,
+                ..
+            } => {
+                let Some((cid, dec, ref mut st)) = live.vetkd_sample_g else {
+                    return Err("no active VetKdSampleGBegin session".into());
+                };
+                if cid != call_id || dec != decision {
+                    live.vetkd_sample_g = None;
+                    return Err("mismatched VetKdSampleGCheck session".into());
+                }
+                let map: BTreeMap<u32, VetKdSampleGDealPacket> = incoming_packets
+                    .into_iter()
+                    .map(|p| (p.dealer_id, p))
+                    .collect();
+                match v
+                    .vetkd_sample_g_check(auth, &self.genesis.vetkd_mpk, st, &transcript_digest, &map)
+                    .await
+                {
+                    Ok(check) => Ok(Reply::VetKdSampleGChecked { check }),
+                    Err(e) => {
+                        live.vetkd_sample_g = None;
+                        Err(e)
+                    }
+                }
+            }
+            Job::VetKdSampleGOpenDelta { all_checks, .. } => {
+                let Some((cid, dec, st)) = live.vetkd_sample_g.take() else {
+                    return Err("no active VetKdSampleGCheck session".into());
+                };
+                if cid != call_id || dec != decision {
+                    return Err("mismatched VetKdSampleGOpenDelta session".into());
+                }
+                let delta = v
+                    .vetkd_sample_g_open_delta(auth, &self.genesis.vetkd_mpk, st, &all_checks)
+                    .await?;
+                live.vetkd_ready_slot = Some((call_id, decision));
+                Ok(Reply::VetKdSampleGDelta {
+                    node,
+                    delta_share: ByteBuf::from(delta),
+                })
+            }
+            Job::Derive { delta_z_packed, .. } => {
+                let sample_g_ready = live
+                    .vetkd_ready_slot
+                    .take()
+                    .is_some_and(|(cid, dec)| cid == call_id && dec == decision);
+                let contribution = v
+                    .derive_once(auth, &self.genesis.vetkd_mpk, &delta_z_packed, sample_g_ready)
+                    .await?;
+                let (head, proofs) = self.fresh(v, call_id, action)?;
+                let auth = head.authorize(
+                    action,
+                    call_id,
+                    &self.genesis.ica_transcript.pk_bytes,
+                    &[],
+                    &proofs,
+                    *decision,
+                    false,
+                )?;
+                v.pin(&auth, stage).await?;
+                auth.call()?;
+                Ok(Reply::Share { contribution })
+            }
+            Job::ProveDisputedDerivation { delta_z_packed, .. } => {
+                let contribution = v
+                    .prove_disputed_derivation(auth, &self.genesis.vetkd_mpk, &delta_z_packed)
+                    .await?;
                 // Proving can outlive the initial head challenge.
                 let (head, proofs) = self.fresh(v, call_id, action)?;
                 let auth = head.authorize(
@@ -2014,6 +2304,7 @@ mod tests {
                 total_slots: 32,
                 slots_root: ByteArray::new([0x08; 32]),
             },
+            delta_z_packed: ByteBuf::from(vec![0x77; 28_800]),
         }
     }
 

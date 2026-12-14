@@ -107,6 +107,9 @@ pub struct Accounting {
     #[cbor(key = 7)]
     #[serde(with = "slot_map")]
     pub ceremonies: BTreeMap<Slot, CeremonyState>,
+    #[cbor(key = 8)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub vetkd_epoch_used: BTreeMap<u64, u64>,
 }
 
 const MAX_SPENT_RANGES: usize = 4096;
@@ -166,6 +169,7 @@ impl Accounting {
             return Err("master is active or replacement was already used".into());
         }
         self.retired_masters.insert(old.master_key_id, old.clone());
+        self.vetkd_epoch_used.clear();
         self.master = MasterUsage {
             master_key_id: new,
             used: 0,
@@ -189,6 +193,7 @@ impl Accounting {
             crls: BTreeMap::new(),
             ceremonies: BTreeMap::new(),
             rotation_seq: BTreeMap::new(),
+            vetkd_epoch_used: BTreeMap::new(),
         }
     }
     pub fn validate(&self, master: Hash) -> Result<(), String> {
@@ -218,6 +223,15 @@ impl Accounting {
                         })
                 })
             || self.crls.contains_key(&Slot::VetKd)
+            || self
+                .vetkd_epoch_used
+                .iter()
+                .any(|(&ep, &cnt)| ep == 0 || cnt == 0 || cnt > MASTER_LIMIT)
+            || self
+                .vetkd_epoch_used
+                .values()
+                .try_fold(0u64, |acc, &v| acc.checked_add(v))
+                .is_none_or(|sum| sum > self.master.used)
             || !self.signed_genesis && !self.ceremonies.is_empty()
             || self.ceremonies.iter().any(|(&slot, s)| {
                 s.sequence == 0
@@ -318,6 +332,9 @@ pub struct VetKdDecision {
     pub pair_version_root: Id,
     #[cbor(key = 5)]
     pub use_index: u64,
+    #[cbor(key = 6)]
+    #[serde(default)]
+    pub slot_id: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
@@ -1118,6 +1135,11 @@ impl PendingSyscallEntry {
                     .used
                     .checked_add(1)
                     .ok_or("master usage overflow")?;
+                let exec_epoch = a.exec_epoch;
+                let slot_id = *usage.vetkd_epoch_used.get(&exec_epoch).unwrap_or(&0);
+                let next_epoch_used = slot_id
+                    .checked_add(1)
+                    .ok_or("epoch perturbation slot usage overflow")?;
                 let deadline = h
                     .checked_add(ATTEMPT_TTL)
                     .ok_or("attempt deadline overflow")?
@@ -1129,8 +1151,10 @@ impl PendingSyscallEntry {
                     signers: signers.clone(),
                     pair_version_root: pairs,
                     use_index: next,
+                    slot_id,
                 });
                 usage.master.used = next;
+                usage.vetkd_epoch_used.insert(exec_epoch, next_epoch_used);
                 self.next_attempt += 1;
                 self.attempt_deadline = deadline;
             }
@@ -2221,6 +2245,7 @@ mod tests {
             attempt: e.authorization(&roster, &(&ids, pair_root)).unwrap(),
             session_id: 1,
             use_index: 4,
+            slot_id: 3,
             signers: ids,
             pair_version_root: pair_root,
         };
@@ -2232,6 +2257,8 @@ mod tests {
                 output_digest: Id::new([1; 32]),
                 proof_digest: Id::new([2; 32]),
                 signature: ByteBuf::new(),
+                delta_z_digest: Id::new([6; 32]),
+                is_dispute_proof: true,
             };
             claim.signature = sign_threshold_vote(
                 id,

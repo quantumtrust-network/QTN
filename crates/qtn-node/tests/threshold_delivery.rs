@@ -224,6 +224,7 @@ fn authorized_derivation_is_delivered_once_and_replays_without_l2() {
         epoch: 1,
         sid: d.session_id,
         use_index: d.use_index,
+        slot_id: d.slot_id,
         decision: hash("VetKdDecision", d).unwrap(),
         request: *entry.context.request_digest,
         signers: &d.signers,
@@ -234,12 +235,22 @@ fn authorized_derivation_is_delivered_once_and_replays_without_l2() {
         tpk: &tpk,
         versions: &versions,
     };
+    let (delta_z_packed, _) = qtn_core::pq_vetkd::run_quorum_distributed_sample_g(
+        &replicas,
+        &ids,
+        d.session_id,
+        d.slot_id,
+        &scope,
+        &identity,
+        &mut rng,
+    )
+    .unwrap();
     let mut contributions = Vec::new();
     for &id in &ids {
         session.check_local_roots(&replicas[&id], &pairs).unwrap();
         contributions.push(
             session
-                .contribute(&replicas[&id], [id as u8; 32], &secrets[&id], &mut rng)
+                .contribute(&replicas[&id], &delta_z_packed, &secrets[&id])
                 .unwrap(),
         );
     }
@@ -271,7 +282,17 @@ fn authorized_derivation_is_delivered_once_and_replays_without_l2() {
             .unwrap();
         c.signature = sign_threshold_vote(c.node, "VetKdShare", &msg, &secrets[&c.node]).unwrap();
     };
-    let mut bad = contributions[0].clone();
+    // Optimistic (`0`-STARK) shares are domain-separated under `"VetKdOptimisticShare"` and cannot
+    // be falsely slashed by `InvalidVetKdShareProof`.
+    assert!(judge(input.clone(), contributions[0].clone()).is_err());
+    let mut bad = session
+        .prove_dispute_contribution(
+            &replicas[&ids[0]],
+            &delta_z_packed,
+            &secrets[&ids[0]],
+            &mut rng,
+        )
+        .unwrap();
     assert!(judge(input.clone(), bad.clone()).is_err());
     bad.output.v_sum_packed.as_mut()[0] ^= 1;
     assert!(judge(input.clone(), bad.clone()).is_err());

@@ -653,8 +653,9 @@ fn exercise(signing: bool) {
                 },
             },
         );
-        let decision = wait(|| {
+        let (decision, enforced_scope, enforced_identity) = wait(|| {
             let mut d = None;
+            let mut meta = None;
             for a in rpc {
                 let DecodedStateEntry::PendingSyscall(call) = current(a, call_id)? else {
                     return None;
@@ -665,20 +666,34 @@ fn exercise(signing: bool) {
                 assert_eq!(entry.self_test.is_some(), call_id == 1);
                 let digest = Id::new(hash("VetKdDecision", attempt).unwrap());
                 assert_eq!(*d.get_or_insert(digest), digest);
+                let si = qtn_core::pq_vetkd::protocol::ShareInput::from_call(&call, attempt)
+                    .expect("ShareInput::from_call");
+                meta = Some((si.scope, si.identity));
             }
-            d
+            let (sc, id_str) = meta?;
+            Some((d?, sc, id_str))
         });
-        let derive = Job::Derive { call_id, decision };
-        let mut shares = vec![];
-        for group in workers[..9].chunks_mut(3) {
-            for reply in run(group, &derive) {
-                match reply {
-                    Reply::Share { contribution } => shares.push(contribution),
-                    Reply::Refused { reason } => panic!("derivation refused: {reason}"),
-                    _ => panic!("wrong derivation response"),
-                }
-            }
-        }
+        let (shares, delta_z_packed) = {
+            let mut pipes: Vec<_> = workers[..9]
+                .iter_mut()
+                .enumerate()
+                .map(|(idx, w)| {
+                    (
+                        (idx as u32) + 1,
+                        w.0.stdout.as_mut().unwrap(),
+                        w.0.stdin.as_mut().unwrap(),
+                    )
+                })
+                .collect();
+            qtn_node::worker_rpc::drive_distributed_vetkd_derive_on_pipes(
+                &mut pipes,
+                call_id,
+                decision,
+                &enforced_scope,
+                &enforced_identity,
+            )
+            .expect("distributed SampleG + optimistic Derive")
+        };
         if call_id == 1 {
             let _ = workers[0].0.kill();
             workers[0].0.wait().unwrap();
@@ -687,8 +702,22 @@ fn exercise(signing: bool) {
                 request(&mut workers[0], &Job::Status),
                 Reply::Status { consumed: 1, .. }
             ));
-            let Reply::Refused { reason } = request(&mut workers[0], &derive) else {
-                panic!("reused sid")
+            let Reply::Refused { reason } = request(
+                &mut workers[0],
+                &Job::VetKdSampleGBegin { call_id, decision },
+            ) else {
+                panic!("reused sid in SampleGBegin")
+            };
+            assert!(reason.contains("WAL"), "unexpected retry failure {reason}");
+            let Reply::Refused { reason } = request(
+                &mut workers[0],
+                &Job::Derive {
+                    call_id,
+                    decision,
+                    delta_z_packed: delta_z_packed.into(),
+                },
+            ) else {
+                panic!("reused sid in Derive")
             };
             assert!(reason.contains("WAL"), "unexpected retry failure {reason}");
         }

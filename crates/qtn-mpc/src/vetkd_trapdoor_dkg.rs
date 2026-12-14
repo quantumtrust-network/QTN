@@ -42,11 +42,12 @@ use fips203::traits::{Encaps, SerDes as KemSerDes};
 use fips204::ml_dsa_65;
 use fips204::traits::{SerDes as DsaSerDes, Verifier};
 use qtn_core::pq_vetkd::{
-    add_mp12_fast, compute_mpk_digest, expand_mp12_public_matrices, lagrange_mp12_at_zero,
-    mul_fast_mp12, pack_poly_slice_mp12_30, signed_to_mp12, sub_mp12_fast, unpack_poly_vec_mp12_30,
-    Mp12ReplicaPerturbationSlot, NttPolyMp12, PolyMp12, ReplicaVetKdShare,
+    add_mp12_fast, compute_mpk_digest, effective_sample_g_var_for_draws,
+    expand_mp12_public_matrices, lagrange_mp12_at_zero, mul_fast_mp12, pack_poly_slice_mp12_30,
+    sample_unit_gauss_cdt_q20_rng, signed_to_mp12, sub_mp12_fast, unpack_poly_vec_mp12_30,
+    Mp12ReplicaPerturbationSlot, NttPolyMp12, PolyMp12, ReplicaSlotRuntime, ReplicaVetKdShare,
     VetKdIbeMasterPublicKeyV3, VetKdMemberPublicAnchorV3, MAX_VETKD_THRESHOLD, MP12_N, Q_MP12,
-    VETKD_GADGET_DIGITS, VETKD_MPK_B_PACKED_BYTES,
+    VETKD_GADGET_DIGITS, VETKD_MPK_B_PACKED_BYTES, VETKD_SIGMA_PRE,
 };
 use qtn_core::ring::SIG_BYTES;
 use qtn_core::shamir::{NodeId, PairwisePrfBook};
@@ -969,6 +970,12 @@ pub fn run_schur_factor_lr_mpc<C: TrapdoorMpcChannel>(
     r_ntt.zeroize();
     r_conj_ntt.zeroize();
 
+    let threshold = deg + 1;
+    let sg_sq = effective_sample_g_var_for_draws(threshold);
+    let spre_sq: u128 = (VETKD_SIGMA_PRE as u128) * (VETKD_SIGMA_PRE as u128);
+    let den = spre_sq - sg_sq;
+    let gamma_q27 = (((sg_sq << 27) + den / 2) / den) as u32;
+
     let mut scaled_g_upper = Zeroizing::new(Vec::with_capacity(upper_pairs * MP12_N));
     let mut p_idx = 0usize;
     for _pair in 0..upper_pairs {
@@ -982,62 +989,44 @@ pub fn run_schur_factor_lr_mpc<C: TrapdoorMpcChannel>(
         }
         let poly = NttPolyMp12(sum_ntt).inv_ntt();
         for &c in &poly.0 {
-            scaled_g_upper.push(mul_fast_mp12(1208, c));
+            scaled_g_upper.push(mul_fast_mp12(gamma_q27, c));
         }
     }
     let e_upper_q13 = channel_trunc_signed_zero_leakage(ch, deg, f_priv, &scaled_g_upper, 14)?;
     let e1_q13 = unflatten_12x12_hermitian_upper(&e_upper_q13);
 
-    let e2_raw_upper = channel_mul_12x12_hermitian_upper(ch, deg, f_priv, &e1_q13, &e1_q13)?;
-    let e2_upper = channel_trunc_signed_zero_leakage(ch, deg, f_priv, &e2_raw_upper, 13)?;
-    let e2_q13 = unflatten_12x12_hermitian_upper(&e2_upper);
+    // 8-term binomial series `(I - E)^{1/2} = I - \sum_{k=1}^8 c_k E^k` in Q21 (`VK-11`):
+    const C_Q8: [u32; 8] = [128, 32, 16, 10, 7, 5, 4, 3];
+    let mut cur_q13 = e1_q13.clone();
+    let mut pow_terms = Vec::with_capacity(8);
+    pow_terms.push(cur_q13.clone());
+    for _deg_idx in 1..8 {
+        let raw_upper = channel_mul_12x12_hermitian_upper(ch, deg, f_priv, &cur_q13, &e1_q13)?;
+        let next_upper = channel_trunc_signed_zero_leakage(ch, deg, f_priv, &raw_upper, 13)?;
+        cur_q13 = unflatten_12x12_hermitian_upper(&next_upper);
+        pow_terms.push(cur_q13.clone());
+    }
 
-    let e3_raw_upper = channel_mul_12x12_hermitian_upper(ch, deg, f_priv, &e2_q13, &e1_q13)?;
-    let e3_upper = channel_trunc_signed_zero_leakage(ch, deg, f_priv, &e3_raw_upper, 13)?;
-    let e3_q13 = unflatten_12x12_hermitian_upper(&e3_upper);
-
-    let e4_raw_upper = channel_mul_12x12_hermitian_upper(ch, deg, f_priv, &e3_q13, &e1_q13)?;
-    let e4_upper = channel_trunc_signed_zero_leakage(ch, deg, f_priv, &e4_raw_upper, 13)?;
-    let e4_q13 = unflatten_12x12_hermitian_upper(&e4_upper);
-
-    let mut s_q20_upper = Zeroizing::new(Vec::with_capacity(upper_pairs * MP12_N));
+    let mut s_q21_upper = Zeroizing::new(Vec::with_capacity(upper_pairs * MP12_N));
     for i in 0..VETKD_M0_MP12 {
         for j in i..VETKD_M0_MP12 {
             for m in 0..MP12_N {
-                let id_term = if i == j && m == 0 { 1u32 << 20 } else { 0u32 };
-                let sub12 = add_mp12_fast(
-                    mul_fast_mp12(64, e1_q13[i][j][m]),
-                    mul_fast_mp12(16, e2_q13[i][j][m]),
-                );
-                let sub34 = add_mp12_fast(
-                    mul_fast_mp12(8, e3_q13[i][j][m]),
-                    mul_fast_mp12(5, e4_q13[i][j][m]),
-                );
-                s_q20_upper.push(sub_mp12_fast(id_term, add_mp12_fast(sub12, sub34)));
+                let id_term = if i == j && m == 0 { 1u32 << 21 } else { 0u32 };
+                let mut sub_acc = 0u32;
+                for (k_idx, &c_num) in C_Q8.iter().enumerate() {
+                    sub_acc = add_mp12_fast(sub_acc, mul_fast_mp12(c_num, pow_terms[k_idx][i][j][m]));
+                }
+                s_q21_upper.push(sub_mp12_fast(id_term, sub_acc));
             }
         }
     }
-    let s_q11_upper = channel_trunc_signed_zero_leakage(ch, deg, f_priv, &s_q20_upper, 9)?;
-    let mut lr_q11_upper = Zeroizing::new(Vec::with_capacity(s_q11_upper.len()));
-    for &v in s_q11_upper.iter() {
-        lr_q11_upper.push(mul_fast_mp12(50_000, v));
+    let s_q10_upper = channel_trunc_signed_zero_leakage(ch, deg, f_priv, &s_q21_upper, 11)?;
+    let mut lr_q10_upper = Zeroizing::new(Vec::with_capacity(s_q10_upper.len()));
+    for &v in s_q10_upper.iter() {
+        lr_q10_upper.push(mul_fast_mp12(VETKD_SIGMA_PRE as u32, v));
     }
-    let lr_q2_upper = channel_trunc_signed_zero_leakage(ch, deg, f_priv, &lr_q11_upper, 9)?;
+    let lr_q2_upper = channel_trunc_signed_zero_leakage(ch, deg, f_priv, &lr_q10_upper, 8)?;
     Ok(unflatten_12x12_hermitian_upper(&lr_q2_upper))
-}
-
-#[inline]
-fn sample_irwin_hall_q20_rng<R: Rng>(rng: &mut R) -> i64 {
-    let mut buf = [0u8; 36];
-    rng.fill(&mut buf);
-    let mut sum: i64 = 0;
-    for chunk in buf.chunks_exact(3) {
-        let u = ((chunk[0] as i64) | ((chunk[1] as i64) << 8) | (((chunk[2] & 0x1F) as i64) << 16))
-            - (1i64 << 20);
-        sum += u;
-    }
-    buf.zeroize();
-    (sum + 6) >> 1
 }
 
 #[inline]
@@ -1082,18 +1071,24 @@ pub fn run_offline_perturbation_pool_mpc<C: TrapdoorMpcChannel>(
     let num_dealers = (f_priv + 1).min(ids.len());
     let num_slots = pool_slots.max(1);
 
-    let var_p1: u128 = 50_000u128 * 50_000 - 150 * 150;
+    let threshold = deg + 1;
+    let sg_sq: u128 = effective_sample_g_var_for_draws(threshold);
+    let spre_sq: u128 = (VETKD_SIGMA_PRE as u128) * (VETKD_SIGMA_PRE as u128);
+    let var_p1: u128 = spre_sq - sg_sq;
+    let alpha_q21 = (((sg_sq << 21) + var_p1 / 2) / var_p1) as u32;
     let sigma_p1_q20_dealer = isqrt_u128((var_p1 << 40) / (num_dealers as u128)) as i128;
-    // `xi_0` in Q6 (`sigma = 64`, `var = 4,096`) so `lr_q2 * xi_0` is Q8 (`sigma = 12.8M << 2^28`)!
-    let sigma_xi0_q20_dealer = isqrt_u128((4_096u128 << 40) / (num_dealers as u128)) as i128;
+    // `xi_0` in Q4 (`sigma = 16`, `var = 256`) so `lr_q2 * xi_0` is Q6 (`sigma = 9.6M << 2^28`)!
+    let sigma_xi0_q20_dealer = isqrt_u128((256u128 << 40) / (num_dealers as u128)) as i128;
 
-    let per_slot_len = (VETKD_M1_MP12 + VETKD_M0_MP12) * MP12_N;
-    let total_gauss = num_slots * per_slot_len;
-    let mut gauss_acc = Zeroizing::new(vec![0u32; total_gauss]);
+    // Deal `(p_1, xi_0, b_slot)` per slot (`30 + 12 + 30 = 72` polys/slot) across `num_dealers >= f + 1`:
+    let gauss_polys_per_slot = VETKD_M1_MP12 + VETKD_M0_MP12;
+    let per_slot_len = (gauss_polys_per_slot + VETKD_M1_MP12) * MP12_N;
+    let total_scalars = num_slots * per_slot_len;
+    let mut dealt_acc = Zeroizing::new(vec![0u32; total_scalars]);
     let mut higher = Zeroizing::new(vec![0u32; deg]);
 
-    for chunk_start in (0..total_gauss).step_by(MAX_U32_PER_PACKET) {
-        let chunk_len = (total_gauss - chunk_start).min(MAX_U32_PER_PACKET);
+    for chunk_start in (0..total_scalars).step_by(MAX_U32_PER_PACKET) {
+        let chunk_len = (total_scalars - chunk_start).min(MAX_U32_PER_PACKET);
         let mut out_vecs: Vec<Zeroizing<Vec<u32>>> =
             (0..ids.len()).map(|_| Zeroizing::new(Vec::new())).collect();
         if my_pos < num_dealers {
@@ -1103,13 +1098,15 @@ pub fn run_offline_perturbation_pool_mpc<C: TrapdoorMpcChannel>(
             for off in 0..chunk_len {
                 let global_idx = chunk_start + off;
                 let in_slot = global_idx % per_slot_len;
-                let xi_q20 = sample_irwin_hall_q20_rng(ch.rng_mut()) as i128;
-                let sample_i64 = if in_slot < VETKD_M1_MP12 * MP12_N {
-                    ((xi_q20 * sigma_p1_q20_dealer + (1i128 << 39)) >> 40) as i64
+                let s0 = if in_slot < VETKD_M1_MP12 * MP12_N {
+                    let xi_q20 = sample_unit_gauss_cdt_q20_rng(ch.rng_mut()) as i128;
+                    signed_to_mp12(((xi_q20 * sigma_p1_q20_dealer + (1i128 << 39)) >> 40) as i64)
+                } else if in_slot < gauss_polys_per_slot * MP12_N {
+                    let xi_q20 = sample_unit_gauss_cdt_q20_rng(ch.rng_mut()) as i128;
+                    signed_to_mp12(((xi_q20 * sigma_xi0_q20_dealer + (1i128 << 39)) >> 40) as i64)
                 } else {
-                    ((xi_q20 * sigma_xi0_q20_dealer + (1i128 << 39)) >> 40) as i64
+                    ch.rng_mut().random_range(0..Q_MP12)
                 };
-                let s0 = signed_to_mp12(sample_i64);
                 for c in higher.iter_mut() {
                     *c = ch.rng_mut().random_range(0..Q_MP12);
                 }
@@ -1132,7 +1129,7 @@ pub fn run_offline_perturbation_pool_mpc<C: TrapdoorMpcChannel>(
         for row_raw in incoming.iter().take(num_dealers) {
             let row = decode_u32_slice(row_raw, chunk_len)?;
             for j in 0..chunk_len {
-                gauss_acc[chunk_start + j] = add_mp12_fast(gauss_acc[chunk_start + j], row[j]);
+                dealt_acc[chunk_start + j] = add_mp12_fast(dealt_acc[chunk_start + j], row[j]);
             }
         }
     }
@@ -1150,17 +1147,19 @@ pub fn run_offline_perturbation_pool_mpc<C: TrapdoorMpcChannel>(
         }
     }
 
-    let prods_per_slot = VETKD_M0_MP12 * (VETKD_M1_MP12 + VETKD_M0_MP12);
+    // Batch `[R * p_1]`, `[L_R * xi_0]`, AND `[R * b_slot]` in ONE single `channel_mul_scalars_deg` round (`VK-01`):
+    let prods_per_slot = VETKD_M0_MP12 * (VETKD_M1_MP12 + VETKD_M0_MP12 + VETKD_M1_MP12);
     let mut mul_lhs = Zeroizing::new(Vec::with_capacity(num_slots * prods_per_slot * MP12_N));
     let mut mul_rhs = Zeroizing::new(Vec::with_capacity(num_slots * prods_per_slot * MP12_N));
     let mut p1_all: Vec<Vec<[u32; MP12_N]>> = Vec::with_capacity(num_slots);
+    let mut b_mask_all: Vec<Box<[[u32; MP12_N]; VETKD_M1_MP12]>> = Vec::with_capacity(num_slots);
 
     for s_idx in 0..num_slots {
         let base = s_idx * per_slot_len;
         let mut p1_slot = Vec::with_capacity(VETKD_M1_MP12);
         let mut p1_ntt = Vec::with_capacity(VETKD_M1_MP12);
         for n in 0..VETKD_M1_MP12 {
-            let arr: [u32; MP12_N] = gauss_acc[base + n * MP12_N..base + (n + 1) * MP12_N]
+            let arr: [u32; MP12_N] = dealt_acc[base + n * MP12_N..base + (n + 1) * MP12_N]
                 .try_into()
                 .unwrap();
             p1_slot.push(arr);
@@ -1169,16 +1168,27 @@ pub fn run_offline_perturbation_pool_mpc<C: TrapdoorMpcChannel>(
         let xi_base = base + VETKD_M1_MP12 * MP12_N;
         let mut xi_ntt = Vec::with_capacity(VETKD_M0_MP12);
         for k in 0..VETKD_M0_MP12 {
-            let arr: [u32; MP12_N] = gauss_acc[xi_base + k * MP12_N..xi_base + (k + 1) * MP12_N]
+            let arr: [u32; MP12_N] = dealt_acc[xi_base + k * MP12_N..xi_base + (k + 1) * MP12_N]
                 .try_into()
                 .unwrap();
             xi_ntt.push(PolyMp12(arr).ntt().0);
         }
+        let b_base = base + gauss_polys_per_slot * MP12_N;
+        let mut b_slot_box: Box<[[u32; MP12_N]; VETKD_M1_MP12]> =
+            vec![[0u32; MP12_N]; VETKD_M1_MP12]
+                .into_boxed_slice()
+                .try_into()
+                .unwrap();
+        let mut b_ntt_slot = Vec::with_capacity(VETKD_M1_MP12);
+        for n in 0..VETKD_M1_MP12 {
+            let arr: [u32; MP12_N] = dealt_acc[b_base + n * MP12_N..b_base + (n + 1) * MP12_N]
+                .try_into()
+                .unwrap();
+            b_slot_box[n] = arr;
+            b_ntt_slot.push(PolyMp12(arr).ntt().0);
+        }
+
         for l in 0..VETKD_M0_MP12 {
-            for p_ntt in &p1_ntt {
-                // paired below
-                let _ = p_ntt;
-            }
             for n in 0..VETKD_M1_MP12 {
                 mul_lhs.extend_from_slice(&r_ntt[l][n]);
                 mul_rhs.extend_from_slice(&p1_ntt[n]);
@@ -1187,8 +1197,13 @@ pub fn run_offline_perturbation_pool_mpc<C: TrapdoorMpcChannel>(
                 mul_lhs.extend_from_slice(&lr_ntt[l][k]);
                 mul_rhs.extend_from_slice(&xi_ntt[k]);
             }
+            for n in 0..VETKD_M1_MP12 {
+                mul_lhs.extend_from_slice(&r_ntt[l][n]);
+                mul_rhs.extend_from_slice(&b_ntt_slot[n]);
+            }
         }
         p1_all.push(p1_slot);
+        b_mask_all.push(b_slot_box);
     }
     r_ntt.zeroize();
     lr_ntt.zeroize();
@@ -1197,6 +1212,7 @@ pub fn run_offline_perturbation_pool_mpc<C: TrapdoorMpcChannel>(
 
     let mut rp1_flat = Zeroizing::new(Vec::with_capacity(num_slots * VETKD_M0_MP12 * MP12_N));
     let mut lrxi_flat = Zeroizing::new(Vec::with_capacity(num_slots * VETKD_M0_MP12 * MP12_N));
+    let mut rb_flat = Zeroizing::new(Vec::with_capacity(num_slots * VETKD_M0_MP12 * MP12_N));
     let mut cursor = 0usize;
     for _s_idx in 0..num_slots {
         for _l in 0..VETKD_M0_MP12 {
@@ -1219,64 +1235,113 @@ pub fn run_offline_perturbation_pool_mpc<C: TrapdoorMpcChannel>(
                 cursor += 1;
             }
             lrxi_flat.extend_from_slice(&NttPolyMp12(lrxi_ntt).inv_ntt().0);
+
+            let mut rb_ntt = [0u32; MP12_N];
+            for _n in 0..VETKD_M1_MP12 {
+                let sl = &mul_out[cursor * MP12_N..(cursor + 1) * MP12_N];
+                for m in 0..MP12_N {
+                    rb_ntt[m] = add_mp12_fast(rb_ntt[m], sl[m]);
+                }
+                cursor += 1;
+            }
+            rb_flat.extend_from_slice(&NttPolyMp12(rb_ntt).inv_ntt().0);
         }
     }
 
     let rp1_t15 = channel_trunc_signed_zero_leakage(ch, deg, f_priv, &rp1_flat, 15)?;
-    let mut p0_q8 = Zeroizing::new(Vec::with_capacity(rp1_t15.len()));
+    let mut p0_q6 = Zeroizing::new(Vec::with_capacity(rp1_t15.len()));
     for i in 0..rp1_t15.len() {
-        p0_q8.push(sub_mp12_fast(lrxi_flat[i], mul_fast_mp12(75, rp1_t15[i])));
+        p0_q6.push(sub_mp12_fast(lrxi_flat[i], mul_fast_mp12(alpha_q21, rp1_t15[i])));
     }
-    let p0_flat = channel_trunc_signed_zero_leakage(ch, deg, f_priv, &p0_q8, 8)?;
+    let p0_flat = channel_trunc_signed_zero_leakage(ch, deg, f_priv, &p0_q6, 6)?;
 
-    let mut v_off_shares_flat =
+    let mut v_tilde_shares_flat =
         Zeroizing::new(Vec::with_capacity(num_slots * VETKD_K_MP12 * MP12_N));
-    let mut local_p_polys: Vec<Box<[[u32; MP12_N]; VETKD_MP12_PERTURB_POLYS]>> =
+    let mut local_p_tilde: Vec<Box<[[u32; MP12_N]; VETKD_MP12_PERTURB_POLYS]>> =
         Vec::with_capacity(num_slots);
+    let mut local_v_off_share_packed: Vec<Vec<u8>> = Vec::with_capacity(num_slots);
 
     for s_idx in 0..num_slots {
-        let mut p_polys: Box<[[u32; MP12_N]; VETKD_MP12_PERTURB_POLYS]> =
+        let mut p_unmasked: Box<[[u32; MP12_N]; VETKD_MP12_PERTURB_POLYS]> =
+            vec![[0u32; MP12_N]; VETKD_MP12_PERTURB_POLYS]
+                .into_boxed_slice()
+                .try_into()
+                .unwrap();
+        let mut p_tilde: Box<[[u32; MP12_N]; VETKD_MP12_PERTURB_POLYS]> =
             vec![[0u32; MP12_N]; VETKD_MP12_PERTURB_POLYS]
                 .into_boxed_slice()
                 .try_into()
                 .unwrap();
         let p0_base = s_idx * VETKD_M0_MP12 * MP12_N;
         for l in 0..VETKD_M0_MP12 {
-            p_polys[l]
-                .copy_from_slice(&p0_flat[p0_base + l * MP12_N..p0_base + (l + 1) * MP12_N]);
+            let p0_slice = &p0_flat[p0_base + l * MP12_N..p0_base + (l + 1) * MP12_N];
+            let rb_slice = &rb_flat[p0_base + l * MP12_N..p0_base + (l + 1) * MP12_N];
+            p_unmasked[l].copy_from_slice(p0_slice);
+            for m in 0..MP12_N {
+                p_tilde[l][m] = add_mp12_fast(p0_slice[m], rb_slice[m]);
+            }
         }
         for n in 0..VETKD_M1_MP12 {
-            p_polys[VETKD_M0_MP12 + n] = p1_all[s_idx][n];
+            p_unmasked[VETKD_M0_MP12 + n] = p1_all[s_idx][n];
+            for m in 0..MP12_N {
+                p_tilde[VETKD_M0_MP12 + n][m] =
+                    add_mp12_fast(p1_all[s_idx][n][m], b_mask_all[s_idx][n][m]);
+            }
         }
 
-        let p_ntt: Vec<NttPolyMp12> = p_polys.iter().map(|arr| PolyMp12(*arr).ntt()).collect();
+        // Private `v_off^{(i)} = [A_0 | B] * p_unmasked^{(i)} mod Q` (NEVER opened!):
+        let p_un_ntt: Vec<NttPolyMp12> =
+            p_unmasked.iter().map(|arr| PolyMp12(*arr).ntt()).collect();
+        let mut v_off_i_polys = [PolyMp12::ZERO; VETKD_K_MP12];
         for row in 0..VETKD_K_MP12 {
             let mut acc = NttPolyMp12::ZERO;
             for l in 0..VETKD_M0_MP12 {
-                acc.add_assign(&a0_ntt[row][l].pointwise_mul(&p_ntt[l]));
+                acc.add_assign(&a0_ntt[row][l].pointwise_mul(&p_un_ntt[l]));
             }
             for n in 0..VETKD_M1_MP12 {
-                acc.add_assign(&b_ntt[row][n].pointwise_mul(&p_ntt[VETKD_M0_MP12 + n]));
+                acc.add_assign(&b_ntt[row][n].pointwise_mul(&p_un_ntt[VETKD_M0_MP12 + n]));
             }
-            v_off_shares_flat.extend_from_slice(&acc.inv_ntt().0);
+            v_off_i_polys[row] = acc.inv_ntt();
         }
-        local_p_polys.push(p_polys);
+        local_v_off_share_packed.push(pack_poly_slice_mp12_30(&v_off_i_polys));
+        p_unmasked.zeroize();
+
+        // Public `\tilde{v}_{off}^{(i)} = [A_0 | B] * \tilde{p}^{(i)} mod Q` (opened safely; `v_off + G b_slot` is uniform!):
+        let p_tilde_ntt: Vec<NttPolyMp12> =
+            p_tilde.iter().map(|arr| PolyMp12(*arr).ntt()).collect();
+        for row in 0..VETKD_K_MP12 {
+            let mut acc = NttPolyMp12::ZERO;
+            for l in 0..VETKD_M0_MP12 {
+                acc.add_assign(&a0_ntt[row][l].pointwise_mul(&p_tilde_ntt[l]));
+            }
+            for n in 0..VETKD_M1_MP12 {
+                acc.add_assign(&b_ntt[row][n].pointwise_mul(&p_tilde_ntt[VETKD_M0_MP12 + n]));
+            }
+            v_tilde_shares_flat.extend_from_slice(&acc.inv_ntt().0);
+        }
+        local_p_tilde.push(p_tilde);
     }
     for slot_v in p1_all.iter_mut() {
         slot_v.zeroize();
     }
 
-    let v_off_opened = channel_open_degree_checked(ch, 21, deg, &v_off_shares_flat)?;
+    let v_tilde_opened = channel_open_degree_checked(ch, 21, deg, &v_tilde_shares_flat)?;
 
     let mut my_pool = BTreeMap::new();
     let mut v_off_map = BTreeMap::new();
-    for (s_idx, p_polys) in local_p_polys.into_iter().enumerate() {
+    for (((s_idx, p_tilde), b_mask_polys), v_off_share_packed) in local_p_tilde
+        .into_iter()
+        .enumerate()
+        .zip(b_mask_all)
+        .zip(local_v_off_share_packed)
+    {
         let slot_id = s_idx as u64;
         let base = s_idx * VETKD_K_MP12 * MP12_N;
         let v_polys: [PolyMp12; VETKD_K_MP12] = core::array::from_fn(|r| {
-            let arr: [u32; MP12_N] = v_off_opened[base + r * MP12_N..base + (r + 1) * MP12_N]
-                .try_into()
-                .unwrap();
+            let arr: [u32; MP12_N] =
+                v_tilde_opened[base + r * MP12_N..base + (r + 1) * MP12_N]
+                    .try_into()
+                    .unwrap();
             PolyMp12(arr)
         });
         let v_off_packed = pack_poly_slice_mp12_30(&v_polys);
@@ -1285,7 +1350,7 @@ pub fn run_offline_perturbation_pool_mpc<C: TrapdoorMpcChannel>(
         let mut salt_perturb = [0u8; 32];
         ch.rng_mut().fill(&mut salt_perturb);
         let mut flat = Zeroizing::new(Vec::with_capacity(VETKD_MP12_PERTURB_POLYS * MP12_N));
-        for poly in p_polys.iter() {
+        for poly in p_tilde.iter() {
             flat.extend_from_slice(poly);
         }
         let perturbation_commitment =
@@ -1294,7 +1359,9 @@ pub fn run_offline_perturbation_pool_mpc<C: TrapdoorMpcChannel>(
             slot_id,
             Mp12ReplicaPerturbationSlot {
                 slot_id,
-                perturb_polys: p_polys,
+                perturb_polys: p_tilde,
+                b_mask_polys,
+                v_off_share_packed,
                 salt_perturb,
                 perturbation_commitment,
                 v_off_packed,
@@ -1496,6 +1563,30 @@ pub fn finalize_mp12_epoch_from_r_share<C: TrapdoorMpcChannel>(
         all_member_commitments.insert(peer_id, com);
     }
 
+    // Negotiate pairwise PRF seeds over authenticated AEAD channel if not pre-supplied:
+    let mut prf_book = prf_book;
+    let mut prf_out: Vec<Zeroizing<Vec<u8>>> =
+        (0..ids.len()).map(|_| Zeroizing::new(Vec::new())).collect();
+    for (idx, &peer_id) in ids.iter().enumerate() {
+        if peer_id != my_id && my_id < peer_id && !prf_book.peer_seeds.contains_key(&peer_id) {
+            let mut s = [0u8; 32];
+            ch.rng_mut().fill(&mut s);
+            prf_book.peer_seeds.insert(peer_id, s);
+            prf_out[idx] = Zeroizing::new(s.to_vec());
+            s.zeroize();
+        }
+    }
+    let prf_in = ch.exchange_private(25, prf_out)?;
+    for (&peer_id, raw) in ids.iter().zip(&prf_in) {
+        if peer_id != my_id && peer_id < my_id && !prf_book.peer_seeds.contains_key(&peer_id) {
+            let s: [u8; 32] = raw
+                .as_slice()
+                .try_into()
+                .map_err(|_| "INVALID_PAIRWISE_PRF_SEED_LEN".to_string())?;
+            prf_book.peer_seeds.insert(peer_id, s);
+        }
+    }
+
     let replica_share = ReplicaVetKdShare {
         node_id: my_id,
         epoch,
@@ -1507,6 +1598,7 @@ pub fn finalize_mp12_epoch_from_r_share<C: TrapdoorMpcChannel>(
         public_anchor,
         perturbation_pool,
         prf_book,
+        runtime_slots: std::sync::Mutex::new(ReplicaSlotRuntime::default()),
     };
     Ok(DistributedMp12EpochMemberOut {
         mpk,
@@ -2040,12 +2132,10 @@ mod tests {
     use super::*;
     use qtn_core::pq_vetkd::{
         aggregate_encrypted_vetkd_shares, center_mp12, client_decrypt_with_vetkd_share,
-        derive_vetkd_sample_g_seed, expand_transport_public_key_matrices,
-        generate_transport_keypair, hash_identity_to_syndrome_mp12,
-        replica_derive_and_prove_vetkd_share, replica_derive_encrypted_vetkd_share,
-        sample_g_syndrome, vetkd_ibe_encrypt,
+        derive_quorum_encrypted_vetkd_shares, generate_transport_keypair,
+        replica_prove_standalone_vetkd_share_with_delta, verify_replica_vetkd_share_proof_with_delta,
+        vetkd_ibe_encrypt,
     };
-    use qtn_zk::{verify_vetkd_extract_share, VetKdExtractStatementV3};
 
     fn make_peer_identities<R: Rng>(
         ids: &[NodeId],
@@ -2160,118 +2250,49 @@ mod tests {
             }
         }
 
-        // 3. Extract `sk_id` in Epoch 2 from `{5, 21, 27, 42}`, verify a full `VetKdExtractShareAir`
-        //    STARK proof on `NodeId = 42 > 20`, and decrypt the Epoch-1 offline ciphertext!
+        // 3. Extract `sk_id` in Epoch 2 from `{5, 21, 27, 42}` via 3-step Distributed Secret `SampleG`,
+        //    verify a full `VetKdExtractShareAir` dispute STARK proof on `NodeId = 42 > 20`, and decrypt!
         let (tpk, tsk) = generate_transport_keypair(&mut rng);
-        let mut shares2 = Vec::with_capacity(4);
-        for &id in &quorum2 {
-            if id == 42 {
-                let anchor_com = reps2[&id].public_anchor.anchor_commitment(2, id).unwrap();
-                let (enc, opening, aux0_com, quot_com, proof) =
-                    replica_derive_and_prove_vetkd_share(
-                        &reps2[&id],
-                        [0x55u8; 32],
-                        &quorum2,
-                        1, // base_sid = 1 -> slot_id = base_sid - 1 = 0 (`V01`)
-                        0,
-                        scope,
-                        identity,
-                        &ct_epoch1,
-                        &tpk,
-                        &mut rng,
-                    )
-                    .unwrap();
-                opening
-                    .verify_against_commitment(2, id, &anchor_com, 0)
-                    .unwrap();
-
-                let pub_mats = expand_mp12_public_matrices(&mpk2.rho_a);
-                let (a_tpk, b_tpk) = expand_transport_public_key_matrices(&tpk).unwrap();
-                let yr_v =
-                    unpack_poly_vec_mp12_30(&opening.yr_packed, VETKD_K_MP12 * VETKD_M1_MP12)
-                        .unwrap();
-                let zr_v = unpack_poly_vec_mp12_30(
-                    &opening.zr_packed,
-                    VETKD_BIND_ROWS_MP12 * VETKD_M1_MP12,
-                )
-                .unwrap();
-                let mut yr_p: Box<[[[u32; MP12_N]; VETKD_M1_MP12]; VETKD_K_MP12]> =
-                    vec![[[0u32; MP12_N]; VETKD_M1_MP12]; VETKD_K_MP12]
-                        .into_boxed_slice()
-                        .try_into()
-                        .unwrap();
-                let mut zr_p: Box<[[[u32; MP12_N]; VETKD_M1_MP12]; VETKD_BIND_ROWS_MP12]> =
-                    vec![[[0u32; MP12_N]; VETKD_M1_MP12]; VETKD_BIND_ROWS_MP12]
-                        .into_boxed_slice()
-                        .try_into()
-                        .unwrap();
-                for r in 0..VETKD_K_MP12 {
-                    for c in 0..VETKD_M1_MP12 {
-                        yr_p[r][c] = yr_v[r * VETKD_M1_MP12 + c].0;
-                        zr_p[r][c] = zr_v[r * VETKD_M1_MP12 + c].0;
-                    }
-                }
-                let u_id = hash_identity_to_syndrome_mp12(&mpk2.mpk_digest, scope, identity);
-                let v_off_v =
-                    unpack_poly_vec_mp12_30(&opening.v_off_packed, VETKD_K_MP12).unwrap();
-                let w_syn: [PolyMp12; VETKD_K_MP12] =
-                    core::array::from_fn(|r| u_id[r].sub(&v_off_v[r]));
-                let seed_g =
-                    derive_vetkd_sample_g_seed(&mpk2.mpk_digest, 2, 1, 0, scope, identity);
-                let (_, z_modq) = sample_g_syndrome(&w_syn, &seed_g);
-                let u_ct_v = unpack_poly_vec_mp12_30(&enc.u_packed, VETKD_K_TPK).unwrap();
-                let v_ct_v =
-                    unpack_poly_vec_mp12_30(&enc.v_packed, qtn_zk::VETKD_TPK_COLS).unwrap();
-                let u_ct: [[u32; MP12_N]; VETKD_K_TPK] = core::array::from_fn(|k| u_ct_v[k].0);
-                let v_ct: Box<[[u32; MP12_N]; qtn_zk::VETKD_TPK_COLS]> = v_ct_v
-                    .into_iter()
-                    .map(|p| p.0)
-                    .collect::<Vec<_>>()
-                    .into_boxed_slice()
-                    .try_into()
-                    .unwrap();
-
-                let stmt = VetKdExtractStatementV3 {
-                    context_digest: [0x55u8; 32],
-                    epoch: 2,
-                    session_id: 1,
-                    perturb_slot_id: 0,
-                    node_id: 42,
-                    mu_lagrange: lam2[&42],
-                    lambda_lagrange: lam2[&42],
-                    a0_polys: &pub_mats.a0,
-                    a_bind_polys: &pub_mats.a_bind,
-                    a_pad_polys: &pub_mats.a_pad,
-                    yr_polys: &yr_p,
-                    zr_polys: &zr_p,
-                    z_polys: &z_modq,
-                    a_tpk_polys: &a_tpk,
-                    b_tpk_polys: &b_tpk,
-                    u_ct_polys: &u_ct,
-                    v_ct_polys: &v_ct,
-                    epoch_pad_commitment: *opening.epoch_pad_commitment,
-                    perturbation_commitment: *opening.perturb_commitment,
-                    session_aux_commitment: aux0_com,
-                    quotient_commitment: quot_com,
-                };
-                verify_vetkd_extract_share(&stmt, &proof).unwrap();
-                shares2.push(enc);
-            } else {
-                shares2.push(
-                    replica_derive_encrypted_vetkd_share(
-                        &reps2[&id],
-                        &quorum2,
-                        1,
-                        scope,
-                        identity,
-                        &ct_epoch1,
-                        &tpk,
-                        &mut rng,
-                    )
-                    .unwrap(),
-                );
-            }
-        }
+        let (shares2, delta_z2) = derive_quorum_encrypted_vetkd_shares(
+            &reps2,
+            &quorum2,
+            1,
+            0,
+            scope,
+            identity,
+            Some(&ct_epoch1),
+            &tpk,
+            &mut rng,
+        )
+        .unwrap();
+        let anchor_com42 = reps2[&42].public_anchor.anchor_commitment(2, 42).unwrap();
+        let dispute_share42 = replica_prove_standalone_vetkd_share_with_delta(
+            &reps2[&42],
+            &quorum2,
+            1,
+            0,
+            scope,
+            identity,
+            Some(&ct_epoch1),
+            &tpk,
+            &delta_z2,
+            &mut rng,
+        )
+        .unwrap();
+        verify_replica_vetkd_share_proof_with_delta(
+            &mpk2,
+            2,
+            &anchor_com42,
+            &quorum2,
+            1,
+            0,
+            scope,
+            identity,
+            &tpk,
+            &delta_z2,
+            &dispute_share42,
+        )
+        .unwrap();
         let agg2 = aggregate_encrypted_vetkd_shares(&shares2, 4).unwrap();
         let pt = client_decrypt_with_vetkd_share(&mpk2, &tsk, &ct_epoch1, &agg2).unwrap();
         assert_eq!(pt, b"dealerless-mp12-reshare-payload");
@@ -2318,22 +2339,18 @@ mod tests {
         assert_eq!(mpk1.master_key_id().unwrap(), mpk3.master_key_id().unwrap());
         assert_eq!((mpk3.threshold, mpk3.num_parties, mpk3.dealer_count), (3, 4, 4));
         let quorum3 = [7u32, 28, 45];
-        let shares3: Vec<_> = quorum3
-            .iter()
-            .map(|&id| {
-                replica_derive_encrypted_vetkd_share(
-                    &reps3[&id],
-                    &quorum3,
-                    1,
-                    scope,
-                    identity,
-                    &ct_epoch1,
-                    &tpk,
-                    &mut rng,
-                )
-                .unwrap()
-            })
-            .collect();
+        let (shares3, _) = derive_quorum_encrypted_vetkd_shares(
+            &reps3,
+            &quorum3,
+            1,
+            0,
+            scope,
+            identity,
+            Some(&ct_epoch1),
+            &tpk,
+            &mut rng,
+        )
+        .unwrap();
         let agg3 = aggregate_encrypted_vetkd_shares(&shares3, 3).unwrap();
         assert_eq!(
             client_decrypt_with_vetkd_share(&mpk3, &tsk, &ct_epoch1, &agg3).unwrap(),
@@ -2385,22 +2402,18 @@ mod tests {
 
         let (tpk, tsk) = generate_transport_keypair(&mut rng);
         let signers3 = &ids3[..8];
-        let enc_shares: Vec<_> = signers3
-            .iter()
-            .map(|&id| {
-                replica_derive_encrypted_vetkd_share(
-                    &reps3[&id],
-                    signers3,
-                    1,
-                    "chain:qtn|s",
-                    "alice",
-                    &ct,
-                    &tpk,
-                    &mut rng,
-                )
-                .unwrap()
-            })
-            .collect();
+        let (enc_shares, _) = derive_quorum_encrypted_vetkd_shares(
+            &reps3,
+            signers3,
+            1,
+            0,
+            "chain:qtn|s",
+            "alice",
+            Some(&ct),
+            &tpk,
+            &mut rng,
+        )
+        .unwrap();
         let agg = aggregate_encrypted_vetkd_shares(&enc_shares, 8).unwrap();
         assert_eq!(
             client_decrypt_with_vetkd_share(&mpk3, &tsk, &ct, &agg).unwrap(),

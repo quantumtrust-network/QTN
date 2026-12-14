@@ -11,7 +11,9 @@ use qtn_core::{
     committee::vetkd_share_from_vault_bytes,
     pq_vetkd::{
         protocol::{Contribution, Session},
-        PqVetKdMasterPublicKey,
+        replica_sample_g_begin, replica_sample_g_check, replica_sample_g_open_delta,
+        PqVetKdMasterPublicKey, ReplicaSampleGSessionState, VetKdSampleGCheckEval,
+        VetKdSampleGDealPacket,
     },
     ring::os_seeded_rng,
     signing_batch::{SigningBatch, SlotLeaf},
@@ -104,12 +106,23 @@ impl<E: Context> IsolatedSignerVault<E> {
         )?;
         Ok((scope, key))
     }
-    pub async fn derive_once(
+    /// Step 1 of Distributed Secret `SampleG` (`VK-01`): verifies L1 `VetKdDecision`, atomically
+    /// records `derivation_frame(d)` in the `128 B` `fixed::Journal` WAL BEFORE touching the secret
+    /// perturbation slot, and produces pairwise-encrypted Shamir bit deals.
+    pub async fn vetkd_sample_g_begin(
         &mut self,
         auth: VerifiedOrder,
         mpk: &PqVetKdMasterPublicKey,
-    ) -> Result<Contribution, String> {
-        let key = self.pin(&auth, "Derive").await?;
+    ) -> Result<
+        (
+            ReplicaSampleGSessionState,
+            u64,
+            u64,
+            Vec<VetKdSampleGDealPacket>,
+        ),
+        String,
+    > {
+        let _key = self.pin(&auth, "VetKdSampleGBegin").await?;
         let call = auth.call()?;
         let Call::VetKdDerive {
             enforced_scope,
@@ -144,6 +157,7 @@ impl<E: Context> IsolatedSignerVault<E> {
             epoch: auth.state.epoch,
             sid: d.session_id,
             use_index: d.use_index,
+            slot_id: d.slot_id,
             decision: hash("VetKdDecision", d)?,
             request: *e.context.request_digest,
             signers: &d.signers,
@@ -157,9 +171,213 @@ impl<E: Context> IsolatedSignerVault<E> {
         session.check_local_roots(&rep, &auth.state.pairwise_seed_commitments)?;
         self.record_authorized(derivation_frame(d)?).await?;
         auth.call()?;
-        session.contribute(
+        let (state, pkts_map) = replica_sample_g_begin(
             &rep,
-            *self.data.share_salt,
+            &d.signers,
+            d.session_id,
+            d.slot_id,
+            enforced_scope,
+            identity,
+            &mut os_seeded_rng(),
+        )?;
+        Ok((
+            state,
+            d.session_id,
+            d.slot_id,
+            pkts_map.into_values().collect(),
+        ))
+    }
+
+    pub async fn vetkd_sample_g_check(
+        &mut self,
+        auth: VerifiedOrder,
+        mpk: &PqVetKdMasterPublicKey,
+        state: &mut ReplicaSampleGSessionState,
+        transcript_digest: &[u8; 32],
+        incoming: &BTreeMap<u32, VetKdSampleGDealPacket>,
+    ) -> Result<VetKdSampleGCheckEval, String> {
+        let _key = self.pin(&auth, "VetKdSampleGCheck").await?;
+        let raw_payload = self
+            .data
+            .vetkd_mp12_payload
+            .as_ref()
+            .ok_or("unprovisioned VetKd MP12 vault payload")?;
+        let rep = vetkd_share_from_vault_bytes(
+            self.data.node_id,
+            auth.state.epoch,
+            mpk,
+            raw_payload,
+            self.data.pairwise_prf_book(),
+        )?;
+        auth.call()?;
+        replica_sample_g_check(&rep, state, transcript_digest, incoming)
+    }
+
+    pub async fn vetkd_sample_g_open_delta(
+        &mut self,
+        auth: VerifiedOrder,
+        mpk: &PqVetKdMasterPublicKey,
+        state: ReplicaSampleGSessionState,
+        all_checks: &[VetKdSampleGCheckEval],
+    ) -> Result<Vec<u8>, String> {
+        let _key = self.pin(&auth, "VetKdSampleGOpenDelta").await?;
+        let raw_payload = self
+            .data
+            .vetkd_mp12_payload
+            .as_ref()
+            .ok_or("unprovisioned VetKd MP12 vault payload")?;
+        let rep = vetkd_share_from_vault_bytes(
+            self.data.node_id,
+            auth.state.epoch,
+            mpk,
+            raw_payload,
+            self.data.pairwise_prf_book(),
+        )?;
+        auth.call()?;
+        replica_sample_g_open_delta(&rep, state, all_checks)
+    }
+
+    /// Optimistic (`0`-STARK, `< 1.5 ms`) encrypted share derivation after Distributed `SampleG` (`VK-06`).
+    pub async fn derive_once(
+        &mut self,
+        auth: VerifiedOrder,
+        mpk: &PqVetKdMasterPublicKey,
+        delta_z_packed: &[u8],
+        sample_g_ready: bool,
+    ) -> Result<Contribution, String> {
+        let key = self.pin(&auth, "Derive").await?;
+        let call = auth.call()?;
+        let Call::VetKdDerive {
+            enforced_scope,
+            identity,
+            ciphertext,
+            tpk,
+            ..
+        } = call
+        else {
+            return Err("wrong key purpose".into());
+        };
+        let e = call.execution().ok_or("missing execution")?;
+        let d = e.derivation.as_ref().ok_or("missing decision")?;
+        let node = self.data.node_id;
+        if !d.signers.contains(&node) || mpk.master_key_id()? != *e.context.key_id {
+            return Err("unauthorized derivation".into());
+        }
+        let frame = derivation_frame(d)?;
+        if !sample_g_ready {
+            // Re-invoking `record_authorized` triggers the exact `"WAL ..."` single-use rejection
+            // when a session was already consumed (e.g., across process crash & restart), or fails
+            // closed if `SampleG` was bypassed!
+            if self.latest_reservation(&frame).is_some() {
+                self.record_authorized(frame).await?;
+            }
+            return Err("VetKd Distributed SampleG not completed for session".into());
+        }
+        let Some(prior) = self.latest_reservation(&frame) else {
+            return Err("missing WAL reservation for VetKd session".into());
+        };
+        if prior.binding_digest != frame.binding_digest {
+            return Err("conflicting WAL reservation for VetKd session".into());
+        }
+        let raw_payload = self
+            .data
+            .vetkd_mp12_payload
+            .as_ref()
+            .ok_or("unprovisioned VetKd MP12 vault payload")?;
+        let rep = vetkd_share_from_vault_bytes(
+            node,
+            auth.state.epoch,
+            mpk,
+            raw_payload,
+            self.data.pairwise_prf_book(),
+        )?;
+        let session = Session {
+            chain: &e.context.chain_id,
+            epoch: auth.state.epoch,
+            sid: d.session_id,
+            use_index: d.use_index,
+            slot_id: d.slot_id,
+            decision: hash("VetKdDecision", d)?,
+            request: *e.context.request_digest,
+            signers: &d.signers,
+            master: mpk,
+            scope: enforced_scope,
+            identity,
+            ct: ciphertext.as_ref(),
+            tpk,
+            versions: &auth.state.pair_versions,
+        };
+        session.check_local_roots(&rep, &auth.state.pairwise_seed_commitments)?;
+        auth.call()?;
+        session.contribute(&rep, delta_z_packed, key.raw_sk_bytes())
+    }
+
+    /// Dispute-only Plonky3 `112 x 4,096` `VetKdExtractShareAir` STARK prover (`VK-06`), reproducing
+    /// the exact optimistic `(U_i, V_i)` for an already WAL-authorized session.
+    pub async fn prove_disputed_derivation(
+        &mut self,
+        auth: VerifiedOrder,
+        mpk: &PqVetKdMasterPublicKey,
+        delta_z_packed: &[u8],
+    ) -> Result<Contribution, String> {
+        let key = self.pin(&auth, "ProveDisputedDerivation").await?;
+        let call = auth.call()?;
+        let Call::VetKdDerive {
+            enforced_scope,
+            identity,
+            ciphertext,
+            tpk,
+            ..
+        } = call
+        else {
+            return Err("wrong key purpose".into());
+        };
+        let e = call.execution().ok_or("missing execution")?;
+        let d = e.derivation.as_ref().ok_or("missing decision")?;
+        let node = self.data.node_id;
+        if !d.signers.contains(&node) || mpk.master_key_id()? != *e.context.key_id {
+            return Err("unauthorized derivation".into());
+        }
+        let frame = derivation_frame(d)?;
+        let Some(prior) = self.latest_reservation(&frame) else {
+            return Err("dispute proof refused: session was never WAL-authorized on this holder".into());
+        };
+        if prior.binding_digest != frame.binding_digest {
+            return Err("conflicting WAL reservation for disputed VetKd session".into());
+        }
+        let raw_payload = self
+            .data
+            .vetkd_mp12_payload
+            .as_ref()
+            .ok_or("unprovisioned VetKd MP12 vault payload")?;
+        let rep = vetkd_share_from_vault_bytes(
+            node,
+            auth.state.epoch,
+            mpk,
+            raw_payload,
+            self.data.pairwise_prf_book(),
+        )?;
+        let session = Session {
+            chain: &e.context.chain_id,
+            epoch: auth.state.epoch,
+            sid: d.session_id,
+            use_index: d.use_index,
+            slot_id: d.slot_id,
+            decision: hash("VetKdDecision", d)?,
+            request: *e.context.request_digest,
+            signers: &d.signers,
+            master: mpk,
+            scope: enforced_scope,
+            identity,
+            ct: ciphertext.as_ref(),
+            tpk,
+            versions: &auth.state.pair_versions,
+        };
+        session.check_local_roots(&rep, &auth.state.pairwise_seed_commitments)?;
+        auth.call()?;
+        session.prove_dispute_contribution(
+            &rep,
+            delta_z_packed,
             key.raw_sk_bytes(),
             &mut os_seeded_rng(),
         )
@@ -876,6 +1094,7 @@ impl<E: Context> IsolatedSignerVault<E> {
             epoch: auth.state.epoch,
             sid: d.session_id,
             use_index: d.use_index,
+            slot_id: d.slot_id,
             decision: auth.expected,
             request: *e.context.request_digest,
             signers: &d.signers,

@@ -61,7 +61,7 @@ mod tests {
     use crate::pki_chain::{DAcmeReplicaAttestation, QuantumTrustPkiBlockchain};
     use crate::pq_vetkd::{
         aggregate_encrypted_vetkd_shares, client_decrypt_with_vetkd_share,
-        generate_transport_keypair, pq_vetkd_encrypt, replica_derive_encrypted_vetkd_share,
+        derive_quorum_encrypted_vetkd_shares, generate_transport_keypair, pq_vetkd_encrypt,
         run_pq_vetkd_dkg, VETKD_SHARE_U_PACKED_BYTES, VETKD_SHARE_V_PACKED_BYTES,
     };
     use crate::ring::{PK_BYTES, SIG_BYTES};
@@ -1566,15 +1566,16 @@ mod tests {
         let (tpk, tsk) = generate_transport_keypair(&mut rng);
         let signer_set: Vec<NodeId> = vec![1, 2, 4, 5, 7, 8, 10, 11, 13];
 
-        // 1. Regression (v0.2.1 2-query cross-contract attack):
-        // Replaying victim ciphertext under attacker's own scope MUST be rejected BEFORE share release!
-        let cross_err = replica_derive_encrypted_vetkd_share(
-            &rep_shares[&1],
+        // 1. Regression (v0.2.1 2-query cross-contract check):
+        // Replaying ciphertext under mismatched scope MUST be rejected BEFORE share release!
+        let cross_err = derive_quorum_encrypted_vetkd_shares(
+            &rep_shares,
             &signer_set,
             10,
+            0,
             "sys:vetkd::dmsg-vault",
             "attacker:a",
-            &ct,
+            Some(&ct),
             &tpk,
             &mut rng,
         )
@@ -1587,13 +1588,14 @@ mod tests {
         assert!(bad_kem_ct
             .validate_structure("sys:vetkd::timelock-seal", "unlock_height:100")
             .is_err());
-        assert!(replica_derive_encrypted_vetkd_share(
-            &rep_shares[&1],
+        assert!(derive_quorum_encrypted_vetkd_shares(
+            &rep_shares,
             &signer_set,
             11,
+            0,
             "sys:vetkd::timelock-seal",
             "unlock_height:100",
-            &bad_kem_ct,
+            Some(&bad_kem_ct),
             &tpk,
             &mut rng,
         )
@@ -1603,23 +1605,19 @@ mod tests {
         let mut tampered_ct = ct.clone();
         tampered_ct.encrypted_payload.as_mut()[0] ^= 0xFF;
 
-        // 4. Legitimate 9-of-13 decryption succeeds with 0% error!
-        let enc_shares: Vec<_> = signer_set
-            .iter()
-            .map(|&id| {
-                replica_derive_encrypted_vetkd_share(
-                    &rep_shares[&id],
-                    &signer_set,
-                    12,
-                    "sys:vetkd::timelock-seal",
-                    "unlock_height:100",
-                    &ct,
-                    &tpk,
-                    &mut rng,
-                )
-                .unwrap()
-            })
-            .collect();
+        // 4. Legitimate 9-of-13 decryption via 3-step Distributed Secret `SampleG` succeeds with 0% error!
+        let (enc_shares, _) = derive_quorum_encrypted_vetkd_shares(
+            &rep_shares,
+            &signer_set,
+            12,
+            0,
+            "sys:vetkd::timelock-seal",
+            "unlock_height:100",
+            Some(&ct),
+            &tpk,
+            &mut rng,
+        )
+        .unwrap();
         let agg = aggregate_encrypted_vetkd_shares(&enc_shares, 9).unwrap();
         assert!(client_decrypt_with_vetkd_share(&mpk, &tsk, &tampered_ct, &agg).is_err());
         let recovered = client_decrypt_with_vetkd_share(&mpk, &tsk, &ct, &agg).unwrap();
@@ -4798,22 +4796,18 @@ mod tests {
         let ct = pq_vetkd_encrypt(&mpk, "sys:vetkd::test", "id-1", b"secret-msg", &mut rng);
         let (tpk, tsk) = generate_transport_keypair(&mut rng);
         let q_set = vec![1u32, 2, 3];
-        let enc_shares: Vec<_> = q_set
-            .iter()
-            .map(|id| {
-                replica_derive_encrypted_vetkd_share(
-                    &shares_map[id],
-                    &q_set,
-                    1,
-                    "sys:vetkd::test",
-                    "id-1",
-                    &ct,
-                    &tpk,
-                    &mut rng,
-                )
-                .unwrap()
-            })
-            .collect();
+        let (enc_shares, _) = derive_quorum_encrypted_vetkd_shares(
+            &shares_map,
+            &q_set,
+            1,
+            0,
+            "sys:vetkd::test",
+            "id-1",
+            Some(&ct),
+            &tpk,
+            &mut rng,
+        )
+        .unwrap();
         let agg = aggregate_encrypted_vetkd_shares(&enc_shares, 3).unwrap();
         let agg_repr = agg.to_repr().unwrap();
         assert_eq!(agg_repr.u_sum_packed.len(), VETKD_SHARE_U_PACKED_BYTES);
@@ -8453,10 +8447,20 @@ mod tests {
         // ciphertext using unconsumed physical slot 0 from their REAL accumulated vaults!
         let (tpk, tsk) = generate_transport_keypair(&mut rng);
         let new_quorum = [1u32, 4u32, 25u32];
+        let (delta_z_packed, _) = crate::pq_vetkd::run_quorum_distributed_sample_g(
+            &vk_reps2,
+            &new_quorum,
+            1,
+            0,
+            scope,
+            identity,
+            &mut rng,
+        )
+        .unwrap();
         let enc_shares: Vec<_> = new_quorum
             .iter()
             .map(|&id| {
-                let sh = crate::pq_vetkd::replica_derive_and_prove_standalone_vetkd_share_at_slot(
+                let sh = crate::pq_vetkd::replica_prove_standalone_vetkd_share_with_delta(
                     &vk_reps2[&id],
                     &new_quorum,
                     1,
@@ -8465,6 +8469,7 @@ mod tests {
                     identity,
                     Some(&ct_before_reshare),
                     &tpk,
+                    &delta_z_packed,
                     &mut rng,
                 )
                 .unwrap();
@@ -8473,7 +8478,7 @@ mod tests {
                     .as_ref()
                     .unwrap()
                     .new_share_commitments[&id];
-                crate::pq_vetkd::verify_replica_vetkd_share_proof(
+                crate::pq_vetkd::verify_replica_vetkd_share_proof_with_delta(
                     &mpk2,
                     2,
                     &exp_com,
@@ -8483,6 +8488,7 @@ mod tests {
                     scope,
                     identity,
                     &tpk,
+                    &delta_z_packed,
                     &sh,
                 )
                 .unwrap();

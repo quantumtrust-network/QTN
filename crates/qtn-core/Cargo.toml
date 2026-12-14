@@ -7,6 +7,11 @@ repository.workspace = true
 license.workspace = true
 description = "QuantumTrust Network (qtn-core) Devnet Prototype: Self-Sustaining PoS-BFT Post-Quantum PKI Public Blockchain, Dual-Root CQRP MTC, Threshold ML-DSA-65 CA, ZK-Bound PQ-vetKD, ACME v2 (ML-DSA-65 + ES256), and CBOR/COSE Persistence"
 
+[features]
+default = []
+# Exposes single-process simulation reshare helpers strictly for tests and dev examples (`VK-05`).
+dev-single-host = []
+
 [dependencies]
 qtn-zk.workspace = true
 chacha20poly1305.workspace = true

@@ -3382,6 +3382,7 @@ mod tests {
             epoch: 1,
             sid: d.session_id,
             use_index: d.use_index,
+            slot_id: d.slot_id,
             decision: hash("VetKdDecision", &d).unwrap(),
             request: *exec.context.request_digest,
             signers: &d.signers,
@@ -3392,11 +3393,21 @@ mod tests {
             tpk: &tpk,
             versions: &versions,
         };
+        let (delta_z_packed, _) = qtn_core::pq_vetkd::run_quorum_distributed_sample_g(
+            &vetkd_reps,
+            &live_vetkd_quorum,
+            d.session_id,
+            d.slot_id,
+            &scope,
+            &identity,
+            &mut rng,
+        )
+        .unwrap();
         let mut contributions = Vec::with_capacity(3);
         for &id in &live_vetkd_quorum {
             contributions.push(
                 session
-                    .contribute(&vetkd_reps[&id], [id as u8; 32], &secrets[&id], &mut rng)
+                    .contribute(&vetkd_reps[&id], &delta_z_packed, &secrets[&id])
                     .unwrap(),
             );
         }
@@ -3410,8 +3421,10 @@ mod tests {
             b"v3-offline-ibe-ok"
         );
 
-        // Byzantine signer `#4` poisons its encrypted `PQ-vetKD` share & signs the forged header:
-        let mut poisoned_c: Contribution = contributions[1].clone(); // node 4
+        // Faulty signer `#4` alters its dispute-proved `PQ-vetKD` share & signs the modified header:
+        let mut poisoned_c: Contribution = session
+            .prove_dispute_contribution(&vetkd_reps[&4], &delta_z_packed, &secrets[&4], &mut rng)
+            .unwrap();
         assert_eq!(poisoned_c.node, 4);
         poisoned_c.output.v_sum_packed.as_mut()[0] ^= 0x01;
         let forged_msg = poisoned_c
@@ -3425,7 +3438,7 @@ mod tests {
         bad_batch[1] = poisoned_c.clone();
         assert!(
             session.aggregate(&bad_batch, &auth, &roots_ba).is_err(),
-            "aggregator must reject poisoned PQ-vetKD encrypted share"
+            "aggregator must reject altered PQ-vetKD encrypted share"
         );
 
         // Submit `ReportThresholdFraud(InvalidVetKdShareProof)` on-chain -> 50% slash on `#4` ONLY!

@@ -6567,6 +6567,15 @@ fn handle_http_connection(
         let st = shared_state.lock().unwrap();
         let active = st.chain.cert_registry.active_count() as usize;
         let revoked = st.chain.cert_registry.revoked_count() as usize;
+        let min_vetkd_slots = st
+            .chain
+            .p2p_cluster
+            .query_cluster_health()
+            .into_iter()
+            .filter(|h| h.vetkd_enabled)
+            .map(|h| h.available_vetkd_slots)
+            .min()
+            .unwrap_or(0);
         let out = format!(
             "# HELP qtn_block_height Current finalized PoS-BFT block height\n\
              # TYPE qtn_block_height gauge\n\
@@ -6633,7 +6642,10 @@ fn handle_http_connection(
              qtn_certs_revoked_total {}\n\
              # HELP qtn_vetkd_derived_total Successful PQ-vetKD derivations\n\
              # TYPE qtn_vetkd_derived_total counter\n\
-             qtn_vetkd_derived_total {}\n",
+             qtn_vetkd_derived_total {}\n\
+             # HELP qtn_vetkd_perturbation_slots_available Minimum available PQ-vetKD perturbation slots across active replicas\n\
+             # TYPE qtn_vetkd_perturbation_slots_available gauge\n\
+             qtn_vetkd_perturbation_slots_available {}\n",
             st.chain.height,
             st.mtc_window_id,
             active,
@@ -6656,6 +6668,7 @@ fn handle_http_connection(
             st.metrics_certs_issued,
             st.metrics_certs_revoked,
             st.metrics_vetkd_derived,
+            min_vetkd_slots,
         );
         write_http_response(
             &mut stream,
@@ -7592,10 +7605,8 @@ fn handle_http_connection(
                     ct,
                     &vreq.transport_public_key,
                 ),
-                None => st
-                    .chain
-                    .vetkd_mpk
-                    .master_key_id()
+                None => crate::pq_vetkd::ValidatedVetKdMpk::try_new(st.chain.vetkd_mpk.clone())
+                    .and_then(|_| st.chain.vetkd_mpk.master_key_id())
                     .and_then(|_| vreq.transport_public_key.validate()),
             };
             if let Err(e) = val_res {

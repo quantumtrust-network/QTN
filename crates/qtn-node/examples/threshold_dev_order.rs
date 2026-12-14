@@ -698,10 +698,11 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
     )
     .is_some());
 
-    let wait_decision = |call_id: u64| -> Id {
+    let wait_decision = |call_id: u64| -> (Id, String, String) {
         let t0 = Instant::now();
         while t0.elapsed() < Duration::from_secs(60) {
             let mut d = None;
+            let mut meta = None;
             let mut all_ready = true;
             for a in rpc {
                 let Some(DecodedStateEntry::PendingSyscall(c)) = read_current(a, call_id) else {
@@ -718,10 +719,13 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
                 };
                 let dig = Id::new(hash("VetKdDecision", att).unwrap());
                 assert_eq!(*d.get_or_insert(dig), dig);
+                let si = qtn_core::pq_vetkd::protocol::ShareInput::from_call(&c, att)
+                    .expect("ShareInput::from_call");
+                meta = Some((si.scope, si.identity));
             }
             if all_ready {
-                if let Some(dig) = d {
-                    return dig;
+                if let (Some(dig), Some((sc, id_str))) = (d, meta) {
+                    return (dig, sc, id_str);
                 }
             }
             thread::sleep(Duration::from_millis(150));
@@ -729,19 +733,24 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
         panic!("timeout awaiting VetKdDecision for call #{call_id}");
     };
 
-    let dec1 = wait_decision(1);
-    let derive1 = Job::Derive {
-        call_id: 1,
-        decision: dec1,
+    let (dec1, scope1, ident1) = wait_decision(1);
+    let (shares1, delta1) = {
+        let mut pipes: Vec<_> = workers
+            .iter_mut()
+            .filter(|(id, _)| initial_quorum.contains(id))
+            .map(|(&id, w)| {
+                (
+                    id,
+                    w.0.stdout.as_mut().unwrap(),
+                    w.0.stdin.as_mut().unwrap(),
+                )
+            })
+            .collect();
+        qtn_node::worker_rpc::drive_distributed_vetkd_derive_on_pipes(
+            &mut pipes, 1, dec1, &scope1, &ident1,
+        )
+        .expect("distributed SampleG + optimistic Derive(1)")
     };
-    let mut shares1 = Vec::with_capacity(9);
-    for &id in &initial_quorum {
-        match worker_req(workers.get_mut(&id).unwrap(), &derive1) {
-            Reply::Share { contribution } => shares1.push(contribution),
-            Reply::Refused { reason } => panic!("worker #{id} Derive(1) refused: {reason}"),
-            _ => panic!("worker #{id} Derive(1) unexpected reply"),
-        }
-    }
 
     // Single-use WAL durability check across process kill & restart (`A05`):
     drop(workers.remove(&1).unwrap());
@@ -750,7 +759,27 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
         worker_req(workers.get_mut(&1).unwrap(), &Job::Status),
         Reply::Status { consumed: 1, .. }
     ));
-    let Reply::Refused { reason } = worker_req(workers.get_mut(&1).unwrap(), &derive1) else {
+    let Reply::Refused { reason } = worker_req(
+        workers.get_mut(&1).unwrap(),
+        &Job::VetKdSampleGBegin {
+            call_id: 1,
+            decision: dec1,
+        },
+    ) else {
+        panic!("restarted worker #1 must refuse duplicate SampleGBegin on consumed session");
+    };
+    assert!(
+        reason.contains("WAL"),
+        "expected WAL single-use rejection, got: {reason}"
+    );
+    let Reply::Refused { reason } = worker_req(
+        workers.get_mut(&1).unwrap(),
+        &Job::Derive {
+            call_id: 1,
+            decision: dec1,
+            delta_z_packed: delta1.into(),
+        },
+    ) else {
         panic!("restarted worker #1 must refuse duplicate Derive on consumed session");
     };
     assert!(
@@ -893,19 +922,24 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
     )
     .is_some());
 
-    let dec2 = wait_decision(2);
-    let derive2 = Job::Derive {
-        call_id: 2,
-        decision: dec2,
+    let (dec2, scope2, ident2) = wait_decision(2);
+    let (shares2, _delta2) = {
+        let mut pipes: Vec<_> = workers
+            .iter_mut()
+            .filter(|(id, _)| reselected.contains(id))
+            .map(|(&id, w)| {
+                (
+                    id,
+                    w.0.stdout.as_mut().unwrap(),
+                    w.0.stdin.as_mut().unwrap(),
+                )
+            })
+            .collect();
+        qtn_node::worker_rpc::drive_distributed_vetkd_derive_on_pipes(
+            &mut pipes, 2, dec2, &scope2, &ident2,
+        )
+        .expect("distributed SampleG + optimistic Derive(2)")
     };
-    let mut shares2 = Vec::with_capacity(9);
-    for &id in &reselected {
-        match worker_req(workers.get_mut(&id).unwrap(), &derive2) {
-            Reply::Share { contribution } => shares2.push(contribution),
-            Reply::Refused { reason } => panic!("worker #{id} Derive(2) refused: {reason}"),
-            _ => panic!("worker #{id} Derive(2) unexpected reply"),
-        }
-    }
     let mut receipt2 = None;
     for &id in &reselected {
         let w = workers.get_mut(&id).unwrap();

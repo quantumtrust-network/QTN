@@ -184,7 +184,16 @@ fn derive_key() -> Check {
     // domain. Keep the reference aggregate and threshold unchanged.
     let set = [1, 2, 4];
     let anchor1 = rotated[&1].public_anchor.anchor_commitment(2, 1)?;
-    let sh1 = qtn_core::pq_vetkd::replica_derive_and_prove_standalone_vetkd_share_at_slot(
+    let (delta_0, _) = qtn_core::pq_vetkd::run_quorum_distributed_sample_g(
+        &rotated,
+        &set,
+        42,
+        0,
+        scope,
+        identity,
+        &mut rng,
+    )?;
+    let sh1 = qtn_core::pq_vetkd::replica_prove_standalone_vetkd_share_with_delta(
         &rotated[&1],
         &set,
         42,
@@ -193,39 +202,35 @@ fn derive_key() -> Check {
         identity,
         Some(&ct),
         &tpk,
+        &delta_0,
         &mut rng,
     )?;
-    qtn_core::pq_vetkd::verify_replica_vetkd_share_proof(
-        &new, 2, &anchor1, &set, 42, 0, scope, identity, &tpk, &sh1,
+    qtn_core::pq_vetkd::verify_replica_vetkd_share_proof_with_delta(
+        &new, 2, &anchor1, &set, 42, 0, scope, identity, &tpk, &delta_0, &sh1,
     )?;
-    assert!(qtn_core::pq_vetkd::verify_replica_vetkd_share_proof(
-        &new, 2, &anchor1, &set, 42, 1, scope, identity, &tpk, &sh1,
+    assert!(qtn_core::pq_vetkd::verify_replica_vetkd_share_proof_with_delta(
+        &new, 2, &anchor1, &set, 42, 1, scope, identity, &tpk, &delta_0, &sh1,
     )
     .is_err());
-    println!("Protocol 21 vetKD STARK share proof and wrong master-use refusal passed");
-    let contributions = set
-        .iter()
-        .map(|id| {
-            qtn_core::pq_vetkd::replica_derive_encrypted_vetkd_share_at_slot(
-                &rotated[id],
-                &set,
-                42,
-                1,
-                scope,
-                identity,
-                Some(&ct),
-                &tpk,
-                &mut rng,
-            )
-        })
-        .collect::<Check<Vec<_>>>()?;
+    println!("Protocol 21 vetKD dispute STARK share proof and wrong slot refusal passed");
+    let (contributions, _) = qtn_core::pq_vetkd::derive_quorum_encrypted_vetkd_shares(
+        &rotated,
+        &set,
+        42,
+        1,
+        scope,
+        identity,
+        Some(&ct),
+        &tpk,
+        &mut rng,
+    )?;
     assert!(aggregate_encrypted_vetkd_shares(&contributions[..2], 3).is_err());
     let aggregate = aggregate_encrypted_vetkd_shares(&contributions, 3)?;
     assert_eq!(
         client_decrypt_with_vetkd_share(&new, &tsk, &ct, &aggregate)?,
         message
     );
-    println!("vetKD reference 2/3 to 3/4, ciphertext STARK, stable master, quorum checks and client decryption passed");
+    println!("vetKD reference 2/3 to 3/4, optimistic 0-STARK derive, stable master, quorum checks and client decryption passed");
     // Reuse the public ciphertext in a separate ledger-expiry scenario.
     ledger::order(&wallet, old, ct, tpk)
 }
