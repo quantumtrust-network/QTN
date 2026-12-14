@@ -6421,7 +6421,7 @@ impl QuantumTrustChain {
                         let proof: crate::committee::SigningFraudEvidence =
                             qtn_zk::threshold::decode(
                                 evidence,
-                                crate::committee::MAX_RESHARE_PAYLOAD_BYTES,
+                                crate::committee::MAX_SIGNING_FRAUD_EVIDENCE_BYTES,
                             )?;
                         if !matches!(
                             proof,
@@ -10918,7 +10918,7 @@ impl PresigCoordinator<'_> {
             return Err(format!("missing node_id {} in cluster", id));
         }
         let call_start_next_bundle_id = *self.next_bundle_id;
-        let mut call_suspects: BTreeSet<NodeId> = BTreeSet::new();
+        let mut call_suspects: BTreeSet<NodeId> = self.p2p_cluster.quarantined_replicas();
         let mut last_unreachable: Vec<NodeId> = Vec::new();
         let mut last_missing: Vec<NodeId> = Vec::new();
         let mut last_detail: Option<String> = None;
@@ -10974,9 +10974,29 @@ impl PresigCoordinator<'_> {
                     disputed_slot,
                     culprits,
                 }) => {
-                    return Err(format!(
-                        "BYZANTINE_THRESHOLD_SHARE: MaliciousShareDetected {{ disputed_slot: {disputed_slot}, culprits: {culprits:?} }}"
+                    if !culprits.is_empty() {
+                        self.p2p_cluster.record_byzantine_signing_culprits(
+                            pub_b.bundle_id,
+                            disputed_slot,
+                            &culprits,
+                        );
+                        call_suspects.extend(culprits.iter().copied());
+                        last_detail = Some(format!(
+                            "quarantined Byzantine signer(s) {culprits:?} on bundle {} slot {disputed_slot}",
+                            pub_b.bundle_id
+                        ));
+                        continue;
+                    }
+                    self.p2p_cluster.note_unattributed_signing_dispute()?;
+                    last_detail = Some(format!(
+                        "unattributed signing dispute on bundle {} slot {disputed_slot}",
+                        pub_b.bundle_id
                     ));
+                    if members.difference(&call_suspects).count() > threshold {
+                        let rotate_out = signer_set[(tried - 1) % signer_set.len()];
+                        call_suspects.insert(rotate_out);
+                    }
+                    continue;
                 }
                 Err(failure) => {
                     if let Some(e) = failure.local {

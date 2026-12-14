@@ -22,18 +22,25 @@
 //!    Unfiltered exact 20-bit uniform sampling preserves exact FIPS 204 HVZK (`~19.63%` single-slot
 //!    acceptance, $1 - (1 - 0.1963)^{16} \approx 96.95\%$ single-bundle success across 16 slots).
 
-use crate::dkg::{PqKeyTranscript, ReplicaState};
-use crate::ring::{
-    decompose, mat_vec_mul, mod_q, w1_encode, Poly, BETA, GAMMA1, GAMMA2, K, L, PK_BYTES,
-    SIG_BYTES, W1_BYTES,
-};
-use crate::shamir::{share_poly_vec_for_ids, NodeId};
+use crate::dkg::PqKeyTranscript;
+#[cfg(any(test, feature = "dev-dealer"))]
+use crate::dkg::ReplicaState;
+use crate::ring::{decompose, w1_encode, Poly, BETA, GAMMA2, K, L, PK_BYTES, SIG_BYTES, W1_BYTES};
+#[cfg(any(test, feature = "dev-dealer"))]
+use crate::ring::{mat_vec_mul, mod_q, GAMMA1};
+#[cfg(any(test, feature = "dev-dealer"))]
+use crate::shamir::share_poly_vec_for_ids;
+use crate::shamir::NodeId;
 use cbor2::Cbor;
 use fips204::ml_dsa_65;
 use fips204::traits::{SerDes, Verifier};
 use qtn_zk::compute_nonce_commitment;
-use rand::{Rng, RngExt, SeedableRng};
+use rand::Rng;
+#[cfg(any(test, feature = "dev-dealer"))]
+use rand::{RngExt, SeedableRng};
+#[cfg(any(test, feature = "dev-dealer"))]
 use rand_chacha::ChaCha20Rng;
+#[cfg(any(test, feature = "dev-dealer"))]
 use rayon::prelude::*;
 use serde_bytes::{ByteArray, ByteBuf};
 use sha3::{Digest, Sha3_256};
@@ -306,6 +313,7 @@ pub fn compute_slot_nonce_poseidon_commitment(
 /// `ParticipateDealerlessPresig` ceremonies in `p2p_mpc` / `p2p_node`, `T01` & `T03`).
 pub struct PqPreSignatureStash {
     next_bundle_id: u64,
+    #[cfg_attr(not(any(test, feature = "dev-dealer")), allow(dead_code))]
     node_ids: Vec<NodeId>,
     pub available_public: VecDeque<PreSignatureBundlePublic>,
     pub replica_shares: BTreeMap<NodeId, VecDeque<ReplicaNonceBundleShare>>,
@@ -345,6 +353,10 @@ impl PqPreSignatureStash {
 
     /// Generates one `(PreSignatureBundlePublic, per-node secret shares)` pair with bad-boundary
     /// pre-filtering (`OFFLINE_W0_EARLY_MARGIN`) and `Poseidon2KoalaBear` nonce commitments.
+    ///
+    /// Isolated behind `#[cfg(any(test, feature = "dev-dealer"))]` so production signing paths
+    /// strictly use dealerless active MPC (`TS-10`).
+    #[cfg(any(test, feature = "dev-dealer"))]
     pub fn generate_bundle_with_id<R: Rng>(
         bundle_id: u64,
         transcript: &PqKeyTranscript,
@@ -372,6 +384,9 @@ impl PqPreSignatureStash {
     /// Generates one `PreSignatureBundle` of width `bundle_width` in parallel across slots using
     /// `rayon`, discarding high-risk boundary `w_0` candidates in `MpcUniformDealerSum` mode so
     /// every emitted slot achieves **`> 58%`** online single-slot acceptance.
+    ///
+    /// Isolated behind `#[cfg(any(test, feature = "dev-dealer"))]` (`TS-10`).
+    #[cfg(any(test, feature = "dev-dealer"))]
     pub fn replenish_bundle<R: Rng>(
         &mut self,
         transcript: &PqKeyTranscript,

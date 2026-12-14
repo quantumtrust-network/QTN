@@ -25,13 +25,17 @@
 //!    from the replica's persistent identity key bound to `(node_id, bundle_id, signer_set, tbs)` /
 //!    `slot_idx` and verified by [`NetworkedP2pCluster`].
 //!
-//! > **Prototype Transport Notice**: Single-host prototype uses local TCP (`127.0.0.1`) with
-//! > `ML-DSA-65` envelope authentication. Multi-host production deployments MUST add transport
-//! > confidentiality (e.g., mTLS 1.3 with `X25519MLKEM768` / Noise_PQ) so masked threshold
-//! > shares are encrypted in transit.
+//! > **Single-Host Multi-Process Loopback Prototype Notice (`TS-12`)**: `qtn_core::p2p_node` is
+//! > the single-host multi-process loopback (`127.0.0.1`) prototype cluster used by `qtn-core`.
+//! > Inter-replica MPC traffic (`ParticipateDealerlessPresig`, `ParticipatePrivateOnlineSign`)
+//! > runs over 1-RTT mutual FIPS 203 `ML-KEM-768` + FIPS 204 `ML-DSA-65` -> `ChaCha20-Poly1305`
+//! > AEAD streams with locally pinned peer identity keys (`TS-08`), while coordinator-to-replica
+//! > control RPCs bind to `127.0.0.1` authenticated by `AuthenticatedP2pRpcEnvelope`. Multi-host
+//! > WAN deployments use the dedicated `qtn-node` binaries (`qtn-validator` + `qtn-signer`) over
+//! > `pq_transport` (`X25519 + ML-KEM-768 + ML-DSA-65`).
 
 use crate::dkg::{PqKeyTranscript, ReplicaState};
-use crate::p2p_mpc::{
+use crate::bitsliced_mpc::{
     compute_peer_online_session_id, identify_culprits_from_dispute_packets,
     run_replica_peer_online_sign, run_replica_peer_presig_ceremony, PeerMpcEndpoint,
     PeerStreamMailbox, ReplicaOnlineSignOutcome, WireReplicaSlotDisputePacket,
@@ -1110,6 +1114,12 @@ pub enum P2pRpcRequest {
         #[cbor(key = 23)]
         slot0_delta: Option<i32>,
     },
+    /// Write-once pinning of peer `ML-DSA-65` transport authentication keys (`TS-08`).
+    /// Any attempt to overwrite an already-pinned `NodeId` with a different key is rejected.
+    PinPeerAuthPks {
+        #[cbor(key = 30)]
+        peer_auth_pks: BTreeMap<NodeId, ByteArray<PK_BYTES>>,
+    },
     GetHealth,
 }
 
@@ -1887,7 +1897,67 @@ pub fn system_dns_resolver() -> Option<String> {
     })
 }
 
-/// Strictly loads and validates a replica's append-only WAL tombstones (`T10`, `V01`).
+/// Compaction threshold (`TS-09`) for single-host replica WAL tombstone files.
+const WAL_COMPACT_MIN_LINES: usize = 4_096;
+
+fn compact_wal_tombstones_atomic(
+    path: &PathBuf,
+    bundles: &BTreeSet<u64>,
+    vetkd_sessions: &BTreeSet<u64>,
+    vetkd_slots: &BTreeSet<(u64, u64)>,
+) -> Result<(), String> {
+    let mut tmp = path.as_os_str().to_os_string();
+    tmp.push(".compact.tmp");
+    let tmp_path = PathBuf::from(tmp);
+    let mut buf = String::with_capacity(
+        (bundles.len() + vetkd_sessions.len() + vetkd_slots.len()).saturating_mul(20),
+    );
+    for &bid in bundles {
+        buf.push_str("B:");
+        buf.push_str(&bid.to_string());
+        buf.push('\n');
+    }
+    for &(ep, sl) in vetkd_slots {
+        buf.push_str("VS:");
+        buf.push_str(&ep.to_string());
+        buf.push(':');
+        buf.push_str(&sl.to_string());
+        buf.push('\n');
+    }
+    for &sid in vetkd_sessions {
+        buf.push_str("V:");
+        buf.push_str(&sid.to_string());
+        buf.push('\n');
+    }
+    {
+        let mut f = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp_path)
+            .map_err(|e| format!("WAL compaction open failed: {e}"))?;
+        f.write_all(buf.as_bytes())
+            .map_err(|e| format!("WAL compaction write failed: {e}"))?;
+        f.sync_all()
+            .map_err(|e| format!("WAL compaction fsync failed: {e}"))?;
+    }
+    std::fs::rename(&tmp_path, path)
+        .map_err(|e| format!("WAL compaction atomic rename failed: {e}"))?;
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let dir =
+                File::open(parent).map_err(|e| format!("WAL parent dir open failed: {e}"))?;
+            dir.sync_all()
+                .map_err(|e| format!("WAL parent dir fsync failed: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// Strictly loads and validates a replica's append-only WAL tombstones in $O(L)$ linear time,
+/// compacting redundant per-slot lines atomically when line count exceeds [`WAL_COMPACT_MIN_LINES`]
+/// (`T10`, `V01`, `TS-09`).
 ///
 /// Distinguishes first-boot missing files (`ErrorKind::NotFound` -> empty sets) from permission,
 /// I/O, truncation (missing trailing `\n`), or record-syntax errors, which all fail closed with
@@ -1928,11 +1998,10 @@ pub fn load_wal_tombstones(
     let mut bundles = BTreeSet::new();
     let mut vetkd_sessions = BTreeSet::new();
     let mut vetkd_slots = BTreeSet::new();
-    for (idx, raw_line) in text.split('\n').enumerate() {
-        // The final element after trailing `\n` is empty.
-        if idx + 1 == text.split('\n').count() && raw_line.is_empty() {
-            break;
-        }
+    let trimmed_eof = text.strip_suffix('\n').unwrap_or(text);
+    let mut raw_line_count = 0usize;
+    for (idx, raw_line) in trimmed_eof.split('\n').enumerate() {
+        raw_line_count += 1;
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         let line_no = idx + 1;
         if let Some(rest) = line.strip_prefix("B:") {
@@ -2003,6 +2072,10 @@ pub fn load_wal_tombstones(
                 line
             ));
         }
+    }
+    let deduplicated_total = bundles.len() + vetkd_sessions.len() + vetkd_slots.len();
+    if raw_line_count > WAL_COMPACT_MIN_LINES && raw_line_count > deduplicated_total + 512 {
+        compact_wal_tombstones_atomic(path, &bundles, &vetkd_sessions, &vetkd_slots)?;
     }
     Ok((bundles, vetkd_sessions, vetkd_slots))
 }
@@ -2143,6 +2216,7 @@ struct ReplicaVault {
     node_kem_dk_bytes: [u8; ML_KEM_768_DK_BYTES],
     my_peer_endpoint: PeerMpcEndpoint,
     peer_mailbox: PeerStreamMailbox,
+    pinned_peer_auth_pks: BTreeMap<NodeId, [u8; PK_BYTES]>,
     allow_legacy_direct_share_rpc: bool,
     test_poison_slot0_delta: Option<i32>,
     nonce_vault: BTreeMap<u64, ReplicaNonceBundleShare>,
@@ -2151,6 +2225,7 @@ struct ReplicaVault {
     consumed_bundle_ids: BTreeSet<u64>,
     consumed_vetkd_sessions: BTreeSet<u64>,
     consumed_vetkd_slots: BTreeSet<(u64, u64)>,
+    wal_appends_since_compact: usize,
     rpc_nonces: RpcNonceWindow,
     tombstone_wal_path: Option<PathBuf>,
     rng: ChaCha20Rng,
@@ -2257,6 +2332,32 @@ pub fn try_spawn_replica_tcp_daemon_with_identity_on(
         vetkd_share,
         identity,
         coordinator_pk_bytes,
+        BTreeMap::new(),
+        tombstone_wal_path,
+        false,
+    )
+}
+
+/// Spawns an isolated replica TCP daemon with locally pre-pinned peer `ML-DSA-65` transport keys (`TS-08`).
+#[allow(clippy::too_many_arguments)]
+pub fn try_spawn_replica_tcp_daemon_with_pinned_peers_on(
+    bind_addr: &str,
+    transcript: PqKeyTranscript,
+    replica_state: ReplicaState,
+    vetkd_share: Option<ReplicaVetKdShare>,
+    identity: ReplicaTransportIdentity,
+    coordinator_pk_bytes: [u8; PK_BYTES],
+    pinned_peer_auth_pks: BTreeMap<NodeId, [u8; PK_BYTES]>,
+    tombstone_wal_path: Option<PathBuf>,
+) -> Result<(SocketAddr, [u8; PK_BYTES]), String> {
+    try_spawn_replica_tcp_daemon_inner(
+        bind_addr,
+        transcript,
+        replica_state,
+        vetkd_share,
+        identity,
+        coordinator_pk_bytes,
+        pinned_peer_auth_pks,
         tombstone_wal_path,
         false,
     )
@@ -2276,6 +2377,7 @@ pub(crate) fn spawn_test_legacy_vault_replica_tcp_daemon(
         None,
         identity,
         coordinator_pk_bytes,
+        BTreeMap::new(),
         None,
         true,
     )
@@ -2299,6 +2401,20 @@ struct ReplicaDaemonHandle {
     stop_flag: Arc<AtomicBool>,
     rpc_addr: SocketAddr,
     peer_addr: SocketAddr,
+    vault: Weak<Mutex<ReplicaVault>>,
+}
+
+impl ReplicaDaemonHandle {
+    /// Write-once pinning of peer `ML-DSA-65` transport keys on a locally spawned daemon (`TS-08`).
+    fn pin_peer_auth_pks_write_once(&self, peer_pks: &BTreeMap<NodeId, [u8; PK_BYTES]>) {
+        if let Some(vault_arc) = self.vault.upgrade() {
+            if let Ok(mut v) = vault_arc.lock() {
+                for (&id, &pk) in peer_pks {
+                    v.pinned_peer_auth_pks.entry(id).or_insert(pk);
+                }
+            }
+        }
+    }
 }
 
 impl Drop for ReplicaDaemonHandle {
@@ -2357,6 +2473,7 @@ fn try_spawn_replica_tcp_daemon_inner(
     vetkd_share: Option<ReplicaVetKdShare>,
     identity: ReplicaTransportIdentity,
     coordinator_pk_bytes: [u8; PK_BYTES],
+    mut pinned_peer_auth_pks: BTreeMap<NodeId, [u8; PK_BYTES]>,
     tombstone_wal_path: Option<PathBuf>,
     allow_legacy_direct_share_rpc: bool,
 ) -> Result<(SocketAddr, [u8; PK_BYTES]), String> {
@@ -2374,16 +2491,12 @@ fn try_spawn_replica_tcp_daemon_inner(
     let peer_listen_addr = peer_listener.local_addr().map_err(|e| e.to_string())?;
     let node_id = replica_state.node_id;
     let stop_flag = Arc::new(AtomicBool::new(false));
-    let daemon_handle = Arc::new(ReplicaDaemonHandle {
-        stop_flag: Arc::clone(&stop_flag),
-        rpc_addr: listen_addr,
-        peer_addr: peer_listen_addr,
-    });
 
     let auth_pk_bytes = identity.auth_pk_bytes;
     let auth_sk_bytes = identity.auth_sk_bytes;
     let kem_ek_bytes = identity.kem_ek_bytes;
     let kem_dk_bytes = identity.kem_dk_bytes;
+    pinned_peer_auth_pks.entry(node_id).or_insert(auth_pk_bytes);
     let my_peer_endpoint = PeerMpcEndpoint {
         node_id,
         peer_addr: peer_listen_addr.to_string(),
@@ -2426,6 +2539,7 @@ fn try_spawn_replica_tcp_daemon_inner(
         node_kem_dk_bytes: kem_dk_bytes,
         my_peer_endpoint,
         peer_mailbox,
+        pinned_peer_auth_pks,
         allow_legacy_direct_share_rpc,
         test_poison_slot0_delta: None,
         nonce_vault: BTreeMap::new(),
@@ -2434,10 +2548,17 @@ fn try_spawn_replica_tcp_daemon_inner(
         consumed_bundle_ids,
         consumed_vetkd_sessions,
         consumed_vetkd_slots,
+        wal_appends_since_compact: 0,
         rpc_nonces: RpcNonceWindow::default(),
         tombstone_wal_path,
         rng: os_seeded_rng(),
     }));
+    let daemon_handle = Arc::new(ReplicaDaemonHandle {
+        stop_flag: Arc::clone(&stop_flag),
+        rpc_addr: listen_addr,
+        peer_addr: peer_listen_addr,
+        vault: Arc::downgrade(&vault),
+    });
     let active_conns = Arc::new(AtomicUsize::new(0));
     let rpc_stop = Arc::clone(&stop_flag);
     register_local_replica_daemon(listen_addr, daemon_handle);
@@ -3296,12 +3417,34 @@ fn try_spawn_replica_tcp_daemon_inner(
                             )
                         }
                     }
+                    P2pRpcRequest::PinPeerAuthPks { peer_auth_pks } => {
+                        let mut v = vault_ref.lock().unwrap();
+                        let mut conflict = None;
+                        for (&pid, pk) in &peer_auth_pks {
+                            if let Some(existing) = v.pinned_peer_auth_pks.get(&pid) {
+                                if existing != &**pk {
+                                    conflict = Some(pid);
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some(pid) = conflict {
+                            P2pRpcResponse::Error(format!(
+                                "SECURITY_ABORT: conflicting peer auth_pk pin override for replica #{pid}"
+                            ))
+                        } else {
+                            for (pid, pk) in peer_auth_pks {
+                                v.pinned_peer_auth_pks.insert(pid, pk.into_array());
+                            }
+                            P2pRpcResponse::Ack
+                        }
+                    }
                     P2pRpcRequest::ParticipateDealerlessPresig {
                         bundle_id,
                         participants,
                         peer_endpoints,
                     } => {
-                        let (tr_cl, mut auth_sk_cl, mut kem_dk_cl, mb_cl) = {
+                        let (tr_cl, mut auth_sk_cl, mut kem_dk_cl, pinned_cl, mb_cl) = {
                             let v = vault_ref.lock().unwrap();
                             if v.consumed_bundle_ids.contains(&bundle_id) {
                                 let _ = send_frame(
@@ -3336,6 +3479,7 @@ fn try_spawn_replica_tcp_daemon_inner(
                                 v.transcript.clone(),
                                 v.node_auth_sk_bytes,
                                 v.node_kem_dk_bytes,
+                                v.pinned_peer_auth_pks.clone(),
                                 Arc::clone(&v.peer_mailbox),
                             )
                         };
@@ -3348,6 +3492,7 @@ fn try_spawn_replica_tcp_daemon_inner(
                             &kem_dk_cl,
                             &participants,
                             &peer_endpoints,
+                            &pinned_cl,
                             &mb_cl,
                         );
                         auth_sk_cl.zeroize();
@@ -3422,6 +3567,7 @@ fn try_spawn_replica_tcp_daemon_inner(
                             nonce_sh,
                             mut auth_sk_cl,
                             mut kem_dk_cl,
+                            pinned_cl,
                             mb_cl,
                             wal_path_opt,
                             poison_delta,
@@ -3482,12 +3628,25 @@ fn try_spawn_replica_tcp_daemon_inner(
                             }
                             let sh = v.nonce_vault.remove(&native_pub.bundle_id).unwrap();
                             v.consumed_bundle_ids.insert(native_pub.bundle_id);
+                            v.wal_appends_since_compact += 1;
+                            if v.wal_appends_since_compact >= WAL_COMPACT_MIN_LINES {
+                                if let Some(ref wal) = v.tombstone_wal_path {
+                                    let _ = compact_wal_tombstones_atomic(
+                                        wal,
+                                        &v.consumed_bundle_ids,
+                                        &v.consumed_vetkd_sessions,
+                                        &v.consumed_vetkd_slots,
+                                    );
+                                }
+                                v.wal_appends_since_compact = 0;
+                            }
                             (
                                 v.transcript.clone(),
                                 v.replica_state.clone(),
                                 sh,
                                 v.node_auth_sk_bytes,
                                 v.node_kem_dk_bytes,
+                                v.pinned_peer_auth_pks.clone(),
                                 Arc::clone(&v.peer_mailbox),
                                 v.tombstone_wal_path.clone(),
                                 v.test_poison_slot0_delta,
@@ -3507,6 +3666,7 @@ fn try_spawn_replica_tcp_daemon_inner(
                             &ctx,
                             poison_delta,
                             &peer_endpoints,
+                            &pinned_cl,
                             &mb_cl,
                             |rej_slot| {
                                 if let Some(ref wal) = wal_path_opt {
@@ -3720,6 +3880,9 @@ pub fn choose_live_signers(
     Some(chosen)
 }
 
+/// Maximum unattributed threshold signing dispute anomalies tolerated before aborting (`TS-07`).
+pub const MAX_UNATTRIBUTED_SIGNING_DISPUTES: u64 = 4;
+
 pub struct NetworkedP2pCluster {
     pub node_addrs: BTreeMap<NodeId, SocketAddr>,
     pub node_auth_pks: BTreeMap<NodeId, [u8; PK_BYTES]>,
@@ -3732,6 +3895,11 @@ pub struct NetworkedP2pCluster {
     vetkd_verifier_anchor:
         Mutex<Option<(VetKdIbeMasterPublicKeyV3, u64, BTreeMap<NodeId, [u8; 32]>)>>,
     faulty_vetkd_shares: Mutex<Vec<(NodeId, String)>>,
+    /// Permanently quarantined Byzantine threshold signers attributed by `ZkSignDisputeProofV4` (`TS-07`).
+    quarantined_byzantine_replicas: Mutex<BTreeSet<NodeId>>,
+    /// Recorded `(culprit_id, bundle_id, disputed_slot)` evidence tuples for slashing / audit (`TS-07`).
+    faulty_signing_shares: Mutex<Vec<(NodeId, u64, u32)>>,
+    unattributed_dispute_count: AtomicU64,
     /// Replicas whose last RPC failed at the transport level, with the time of that failure.
     /// Off-consensus liveness hints for signer selection and provisioning only.
     suspected_down: Mutex<BTreeMap<NodeId, Instant>>,
@@ -3753,6 +3921,9 @@ impl NetworkedP2pCluster {
         coordinator_sk_bytes: [u8; ml_dsa_65::SK_LEN],
     ) -> Self {
         let owned_local_daemons = claim_local_replica_daemons(node_addrs.values().copied());
+        for h in &owned_local_daemons {
+            h.pin_peer_auth_pks_write_once(&node_auth_pks);
+        }
         Self {
             node_addrs,
             node_auth_pks,
@@ -3761,6 +3932,9 @@ impl NetworkedP2pCluster {
             next_vetkd_perturb_slot: AtomicU64::new(0),
             vetkd_verifier_anchor: Mutex::new(None),
             faulty_vetkd_shares: Mutex::new(Vec::new()),
+            quarantined_byzantine_replicas: Mutex::new(BTreeSet::new()),
+            faulty_signing_shares: Mutex::new(Vec::new()),
+            unattributed_dispute_count: AtomicU64::new(0),
             suspected_down: Mutex::new(BTreeMap::new()),
             owned_local_daemons,
         }
@@ -3810,10 +3984,68 @@ impl NetworkedP2pCluster {
         let snap = other.vetkd_verifier_anchor.lock().unwrap().clone();
         *self.vetkd_verifier_anchor.lock().unwrap() = snap;
         self.advance_min_vetkd_perturb_slot(other.next_vetkd_perturb_slot.load(Ordering::Acquire));
+        let q = other.quarantined_replicas();
+        self.quarantined_byzantine_replicas
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend(q);
     }
 
     pub fn take_faulty_vetkd_shares(&self) -> Vec<(NodeId, String)> {
         core::mem::take(&mut *self.faulty_vetkd_shares.lock().unwrap())
+    }
+
+    /// Permanently quarantined Byzantine threshold signers (`TS-07`).
+    pub fn quarantined_replicas(&self) -> BTreeSet<NodeId> {
+        self.quarantined_byzantine_replicas
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Permanently quarantines attributed share-poisoning culprits and records slashable reports (`TS-07`).
+    pub fn record_byzantine_signing_culprits(
+        &self,
+        bundle_id: u64,
+        disputed_slot: usize,
+        culprits: &[NodeId],
+    ) {
+        let mut q = self
+            .quarantined_byzantine_replicas
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut reports = self
+            .faulty_signing_shares
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for &cid in culprits {
+            q.insert(cid);
+            reports.push((cid, bundle_id, disputed_slot as u32));
+        }
+    }
+
+    /// Drains recorded `(culprit_id, bundle_id, disputed_slot)` Byzantine threshold share reports (`TS-07`).
+    pub fn take_faulty_signing_shares(&self) -> Vec<(NodeId, u64, u32)> {
+        core::mem::take(
+            &mut *self
+                .faulty_signing_shares
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
+    }
+
+    /// Increments and rate-limits unattributed threshold signing dispute anomalies (`TS-07`).
+    pub fn note_unattributed_signing_dispute(&self) -> Result<u64, String> {
+        let count = self
+            .unattributed_dispute_count
+            .fetch_add(1, Ordering::AcqRel)
+            + 1;
+        if count > MAX_UNATTRIBUTED_SIGNING_DISPUTES {
+            return Err(format!(
+                "SECURITY_ABORT: unattributed threshold signing dispute cap ({MAX_UNATTRIBUTED_SIGNING_DISPUTES}) exceeded ({count})"
+            ));
+        }
+        Ok(count)
     }
 
     fn alloc_vetkd_perturb_slot(&self) -> u64 {
@@ -3824,12 +4056,15 @@ impl NetworkedP2pCluster {
         self.next_rpc_nonce.fetch_add(1, Ordering::AcqRel)
     }
 
-    /// Replicas whose last RPC failed at the transport level less than [`REPLICA_SUSPECT_TTL`] ago.
+    /// Replicas whose last RPC failed at the transport level less than [`REPLICA_SUSPECT_TTL`] ago,
+    /// unioned with permanently quarantined Byzantine signers (`TS-07`).
     pub fn suspected_replicas(&self) -> BTreeSet<NodeId> {
         let now = Instant::now();
         let mut down = self.suspected_down.lock().unwrap_or_else(PoisonError::into_inner);
         down.retain(|_, since| now.duration_since(*since) < REPLICA_SUSPECT_TTL);
-        down.keys().copied().collect()
+        let mut out: BTreeSet<NodeId> = down.keys().copied().collect();
+        out.extend(self.quarantined_replicas());
+        out
     }
 
     fn note_reachability(&self, node_id: NodeId, reachable: bool) {
@@ -5864,6 +6099,48 @@ mod tests {
             b"v06-ok"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ts09_wal_recovery_linear_time_and_atomic_compaction() {
+        let dir = std::env::temp_dir().join(format!(
+            "qtn-wal-ts09-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wal_path = dir.join("replica-compact.wal");
+
+        // Write 5,000 redundant per-slot lines across 300 bundles (> WAL_COMPACT_MIN_LINES = 4,096):
+        let mut raw = String::with_capacity(90_000);
+        for i in 0..5_000usize {
+            let bid = (i % 300) as u64 + 1;
+            let slot = i % 16;
+            raw.push_str(&format!("B:{bid}:S:{slot}:REJ\n"));
+        }
+        raw.push_str("VS:2:7\nV:42\n");
+        std::fs::write(&wal_path, raw.as_bytes()).unwrap();
+        let before_bytes = std::fs::metadata(&wal_path).unwrap().len();
+
+        let (bundles, sessions, slots) = load_wal_tombstones(&wal_path).unwrap();
+        assert_eq!(bundles.len(), 300);
+        assert!(sessions.contains(&42));
+        assert!(slots.contains(&(2, 7)));
+
+        let after_bytes = std::fs::metadata(&wal_path).unwrap().len();
+        assert!(
+            after_bytes < before_bytes / 4,
+            "expected compacted WAL (< {} B), got {} B",
+            before_bytes / 4,
+            after_bytes
+        );
+        // Re-loading compacted WAL yields identical tombstone sets:
+        let (b2, s2, sl2) = load_wal_tombstones(&wal_path).unwrap();
+        assert_eq!((b2, s2, sl2), (bundles, sessions, slots));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

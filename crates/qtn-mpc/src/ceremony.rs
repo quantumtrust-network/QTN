@@ -337,6 +337,7 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
             pk_bytes,
             tr: compute_tr(&pk_bytes),
             s1_poseidon_commitments: BTreeMap::new(),
+            pairwise_seed_commitments: BTreeMap::new(),
         });
         Ok((
             KeyOutput::Signing(tr),

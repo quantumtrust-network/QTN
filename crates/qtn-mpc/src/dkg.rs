@@ -19,7 +19,9 @@ use qtn_core::dkg::{PqKeyTranscript, ReplicaState};
 use qtn_core::ring::{
     compute_tr, expand_a, mat_vec_mul, mod_q, pk_encode, power2round_vec, Poly, ETA, K, L,
 };
-use qtn_core::shamir::{setup_pairwise_prf_network_for_ids, NodeId};
+use qtn_core::shamir::{
+    compute_pairwise_seed_commitments_map, setup_pairwise_prf_network_for_ids, NodeId,
+};
 use qtn_zk::{compute_share_commitment, ShareProfile};
 use rand::{Rng, RngExt};
 use std::collections::BTreeMap;
@@ -233,6 +235,8 @@ pub fn run_profile_p2_dkg_for_ids<R: Rng>(
 
     // 4. Bilateral pairwise PRF seeds & per-party `Poseidon2KoalaBear` share commitments.
     let mut prf_books = setup_pairwise_prf_network_for_ids(party_ids, rng);
+    let pairwise_seed_commitments =
+        compute_pairwise_seed_commitments_map(key_slot_tag, 1, &prf_books);
     let mut share_commitments = BTreeMap::new();
     let mut share_salts = BTreeMap::new();
     let mut replicas = BTreeMap::new();
@@ -282,6 +286,7 @@ pub fn run_profile_p2_dkg_for_ids<R: Rng>(
         pk_bytes,
         tr,
         s1_poseidon_commitments: share_commitments.clone(),
+        pairwise_seed_commitments,
     };
 
     Ok(ProfileP2DkgOutput {

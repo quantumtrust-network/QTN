@@ -18,6 +18,7 @@
 //!   `COSE_Sign1` bundle-equivocation proofs and Plonky3 `SignDisputeAir` share-consistency checks.
 
 use crate::account_id::AccountId;
+use crate::bitsliced_mpc::WireReplicaSlotDisputePacket;
 use crate::p2p_node::{
     slot_nonce_manifest_digest, slot_w1_digest, WirePairwiseMaskOpening, WirePoly,
     WireSigShareBundle,
@@ -42,10 +43,12 @@ use crate::shamir::{
 use cbor2::Cbor;
 use fips204::ml_dsa_65;
 use fips204::traits::{SerDes, Signer, Verifier};
+use qtn_zk::field_ext::Fq6;
 use qtn_zk::{
     compute_share_commitment, compute_subshare_commitment, replay_subshare_complaint,
-    verify_reshare_accumulate, verify_reshare_deal, verify_sign_dispute, ReshareAccStatement,
-    ReshareDealStatement, ShareProfile, SignDisputeStatement, MLDSA_COEFFS,
+    verify_reshare_accumulate, verify_reshare_deal, verify_sign_dispute,
+    verify_zk_sign_dispute_v4, ReshareAccStatement, ReshareDealStatement, ShareProfile,
+    SignDisputeStatement, ZkSignDisputeStatementV4, MLDSA_COEFFS,
 };
 use serde::{Deserialize, Serialize};
 use serde_bytes::{ByteArray, ByteBuf};
@@ -64,10 +67,12 @@ pub const MAX_ENDPOINT_HINT_BYTES: usize = 256;
 /// Hard upper bound on threshold committee membership size.
 pub const MAX_COMMITTEE_MEMBERS: usize = 64;
 
-/// Maximum serialized byte size accepted for reshare ZK proofs, ciphertexts, or fraud evidence
-/// (`512 KiB`, comfortably accommodating `128`-bit ZK-hiding Plonky3 STARK proofs for both
-/// `ML-DSA-65` and `PQ-vetKD` committees up to 16+ members).
+/// Maximum serialized byte size accepted for single-party reshare ZK proofs or ciphertexts.
 pub const MAX_RESHARE_PAYLOAD_BYTES: usize = 512 * 1024;
+
+/// Maximum serialized byte size accepted for multi-party `SigningFraudEvidence` payloads
+/// (`8 MiB`, accommodating `t - 1` dual-STARK `ZkSignDisputeProofV4` proofs up to 16+ members).
+pub const MAX_SIGNING_FRAUD_EVIDENCE_BYTES: usize = 8 * 1024 * 1024;
 
 /// Default block-height window (`2 s/slot`) for Phase 1 reshare dealings (`1 hour`).
 pub const RESHARE_DEALING_WINDOW_BLOCKS: u64 = 1_800;
@@ -540,13 +545,15 @@ pub enum SigningFraudEvidence {
         #[cbor(key = 19)]
         sig_b: ByteArray<SIG_BYTES>,
     },
-    /// Non-interactive zero-knowledge share-poisoning fraud proof (`T07`):
-    /// 1) `t` `COSE_Sign1`-signed `WireSigShareBundle`s whose sum violates the deterministic
-    ///    `HighBits` carry envelope (`< 1,536` adjacent matches), proving >= 1 poisoned share,
-    /// 2) Valid `(WirePairwiseMaskOpening, Plonky3 SignDisputeAir STARK proof)` + committed
-    ///    pairwise seeds with `culprit_id` for ALL `t - 1` honest signers `j != culprit_id`,
-    ///    proving by elimination in zero knowledge (`0` secret disclosure) that `culprit_id`
-    ///    signed a poisoned share even if `culprit_id` goes silent afterward.
+    /// Non-interactive zero-`z`-leakage share-poisoning fraud proof (`TS-02`, `TS-06`):
+    /// 1) `>= t - 1` (`>= f + 1` honest) committee-signed [`WireReplicaSlotDisputePacket`]s
+    ///    attesting that `!env_ok` fired on `(bundle_id, slot_idx, signer_set, tbs_der, w1_encoded)`
+    ///    and agreeing on `(alpha_d, gamma_d, rho_d, blinded_evals)` (`0` `masked_z`, `0` `v_pub`,
+    ///    `0` `z` coefficients on-chain!),
+    /// 2) Valid `ZkSignDisputeProofV4` proofs + pairwise mask anti-symmetry + committed pairwise
+    ///    seeds with `culprit_id` for ALL `t - 1` honest signers `j != culprit_id`, proving in
+    ///    zero knowledge by elimination that `culprit_id` poisoned the slot even if `culprit_id`
+    ///    goes silent afterward.
     ProvenInvalidSlotShare {
         #[cbor(key = 8)]
         epoch: u64,
@@ -561,11 +568,7 @@ pub enum SigningFraudEvidence {
         #[cbor(key = 32)]
         nonce_commitments: BTreeMap<NodeId, ByteArray<32>>,
         #[cbor(key = 33)]
-        signed_bundles: Vec<WireSigShareBundle>,
-        #[cbor(key = 34)]
-        exonerated_openings: BTreeMap<NodeId, WirePairwiseMaskOpening>,
-        #[cbor(key = 35)]
-        exonerated_proofs: BTreeMap<NodeId, ByteBuf>,
+        dispute_packets: BTreeMap<NodeId, WireReplicaSlotDisputePacket>,
         #[cbor(key = 36)]
         pair_seeds_with_culprit: BTreeMap<NodeId, ByteArray<32>>,
     },
@@ -1287,7 +1290,7 @@ pub fn verify_signing_fraud_evidence_full<'a>(
     l2_signer_lookup: Option<&'a dyn Fn(&AccountId) -> Option<&'a L2SignerRegistration>>,
     evidence_bytes: &[u8],
 ) -> Result<(), String> {
-    if evidence_bytes.is_empty() || evidence_bytes.len() > MAX_RESHARE_PAYLOAD_BYTES {
+    if evidence_bytes.is_empty() || evidence_bytes.len() > MAX_SIGNING_FRAUD_EVIDENCE_BYTES {
         return Err("INVALID_FRAUD_EVIDENCE: empty or oversized payload".into());
     }
     let evidence: SigningFraudEvidence = cbor2::from_slice(evidence_bytes)
@@ -1496,9 +1499,7 @@ pub fn verify_signing_fraud_evidence_full<'a>(
             tbs_der,
             w1_encoded,
             nonce_commitments,
-            signed_bundles,
-            exonerated_openings,
-            exonerated_proofs,
+            dispute_packets,
             pair_seeds_with_culprit,
         } => {
             if matches!(key_slot, ThresholdKeySlot::VetKd) {
@@ -1512,6 +1513,9 @@ pub fn verify_signing_fraud_evidence_full<'a>(
                 return Err("FRAUD_EVIDENCE_REJECTED: committee epoch mismatch".into());
             }
             validate_signer_set(&signer_set, state.threshold)?;
+            if signer_set.len() < 3 {
+                return Err("FRAUD_EVIDENCE_REJECTED: ProvenInvalidSlotShare requires threshold >= 3".into());
+            }
             if !signer_set.contains(&culprit_id) {
                 return Err("FRAUD_EVIDENCE_REJECTED: culprit_id not in signer_set".into());
             }
@@ -1525,10 +1529,13 @@ pub fn verify_signing_fraud_evidence_full<'a>(
                     return Err("FRAUD_EVIDENCE_REJECTED: culprit_account != committee member".into());
                 }
             }
+            let culprit_reg = signers_reg(&expected_culprit_acct)
+                .ok_or("FRAUD_EVIDENCE_REJECTED: culprit missing L2 registration")?;
+            if *culprit_reg.auth_pk != *culprit_auth_pk {
+                return Err("FRAUD_EVIDENCE_REJECTED: culprit auth_pk mismatch".into());
+            }
             if nonce_commitments.len() != signer_set.len()
-                || signed_bundles.len() != signer_set.len()
-                || exonerated_openings.len() + 1 != signer_set.len()
-                || exonerated_proofs.len() + 1 != signer_set.len()
+                || dispute_packets.len() + 1 < signer_set.len()
             {
                 return Err("FRAUD_EVIDENCE_REJECTED: invalid ProvenInvalidSlotShare map sizes".into());
             }
@@ -1541,95 +1548,129 @@ pub fn verify_signing_fraud_evidence_full<'a>(
                 .as_ref()
                 .try_into()
                 .map_err(|_| "FRAUD_EVIDENCE_REJECTED: w1_encoded must be 768 bytes")?;
-            let signed_w1_digest = slot_w1_digest(&w1_arr);
+            let expected_tbs_sha3: [u8; 32] = Sha3_256::digest(&tbs_der).into();
+            let expected_ctx_sha3: [u8; 32] = Sha3_256::digest(b"").into();
+            let expected_w1_sha3: [u8; 32] = Sha3_256::digest(&w1_arr).into();
             let expected_manifest_digest =
                 slot_nonce_manifest_digest(bundle_id, slot_idx, &w1_arr, &nonce_commitments);
-            let sidx = slot_idx as usize;
 
-            let expected_set: BTreeSet<NodeId> = signer_set.iter().copied().collect();
-            let mut seen = BTreeSet::new();
-            let mut z_sum = [Poly::ZERO; L];
-            let mut masked_by_id: BTreeMap<NodeId, [Poly; L]> = BTreeMap::new();
-
-            for wb in &signed_bundles {
-                if !expected_set.contains(&wb.node_id) || !seen.insert(wb.node_id) {
-                    return Err("FRAUD_EVIDENCE_REJECTED: unexpected or duplicate signed bundle".into());
-                }
-                let acct = state
-                    .members
-                    .get(&wb.node_id)
-                    .ok_or("FRAUD_EVIDENCE_REJECTED: signer not in committee")?;
-                let reg = signers_reg(acct)
-                    .ok_or("FRAUD_EVIDENCE_REJECTED: signer missing L2 registration")?;
-                if wb.node_id == culprit_id && *reg.auth_pk != *culprit_auth_pk {
-                    return Err("FRAUD_EVIDENCE_REJECTED: culprit auth_pk mismatch".into());
-                }
-                wb.verify_signature(wb.node_id, bundle_id, &signer_set, &tbs_der, &reg.auth_pk)?;
-                if sidx >= wb.masked_z_shares.len()
-                    || wb.slots_w1_digest.get(sidx).map(|d| **d) != Some(signed_w1_digest)
-                    || wb.slots_nonce_commitment.get(sidx) != nonce_commitments.get(&wb.node_id)
-                    || wb.slots_nonce_manifest_digest.get(sidx).map(|d| **d)
-                        != Some(expected_manifest_digest)
-                {
-                    return Err("FRAUD_EVIDENCE_REJECTED: signed bundle manifest binding mismatch".into());
-                }
-                let mut arr = [Poly::ZERO; L];
-                for j in 0..L {
-                    arr[j] = wb.masked_z_shares[sidx][j].try_to_poly()?;
-                    z_sum[j] = z_sum[j].add(&arr[j]);
-                }
-                masked_by_id.insert(wb.node_id, arr);
-            }
-
-            // 1. Verify combined `HighBits(w')` actually jumped outside the honest carry envelope!
-            let (rho, t1) = pk_decode(&pk_arr);
-            let a_hat = expand_a(&rho);
             let tr = compute_tr(&pk_arr);
             let mu = compute_mu(&tr, &tbs_der, b"");
             let c_tilde = compute_c_tilde(&mu, &w1_arr);
             let c_poly = sample_in_ball(&c_tilde);
-            let az = mat_vec_mul(&a_hat, &z_sum);
-            let t1_shifted: [Poly; K] = core::array::from_fn(|k| {
-                Poly(core::array::from_fn(|n| mod_q((t1[k].0[n] as i64) << MLDSA_D)))
-            });
-            let w_prime: [Poly; K] = core::array::from_fn(|k| {
-                let ct = poly_mul(&c_poly, &t1_shifted[k]);
-                az[k].sub(&ct)
-            });
-            let r1 = high_bits_vec(&w_prime);
-            let expected_w1 = w1_decode(&w1_arr);
-            if high_bits_adjacent_count(&r1, &expected_w1) >= K * 256 {
-                return Err("FRAUD_EVIDENCE_REJECTED: HighBits within honest envelope".into());
-            }
+            let c_prime_u64: [u64; 256] =
+                core::array::from_fn(|k| mod_q(c_poly.0[k] as i64) as u64);
 
-            // 2. Verify ALL `t - 1` other signers `j != culprit_id` via `SignDisputeAir` +
-            //    pairwise anti-symmetry + committed pairwise seeds with `culprit_id`!
-            let lambdas = lagrange_coefficients(&signer_set);
+            // 1. Verify ALL `t - 1` exonerated signers `id != culprit_id` signed matching
+            //    `WireZeroKnowledgeDisputeAttestation`s (`t - 1 >= f + 1`, so >= 1 honest committee
+            //    member attests `!env_ok` fired and fixes `(alpha_d, gamma_d, rho_d, blinded_evals)`).
+            let mut agreed_coin: Option<(
+                [u64; 6],
+                [u64; 6],
+                [u64; 6],
+                BTreeMap<NodeId, [u64; 6]>,
+            )> = None;
             for &id in &signer_set {
                 if id == culprit_id {
                     continue;
                 }
-                let acct = state.members[&id];
-                let reg = signers_reg(&acct)
+                let acct = state
+                    .members
+                    .get(&id)
+                    .ok_or("FRAUD_EVIDENCE_REJECTED: signer not in committee")?;
+                let reg = signers_reg(acct)
                     .ok_or("FRAUD_EVIDENCE_REJECTED: missing honest signer L2 registration")?;
-                let opening = exonerated_openings
+                let pkt = dispute_packets
                     .get(&id)
-                    .ok_or("FRAUD_EVIDENCE_REJECTED: missing honest pairwise opening")?;
-                let proof = exonerated_proofs
-                    .get(&id)
-                    .ok_or("FRAUD_EVIDENCE_REJECTED: missing honest SignDisputeAir proof")?;
-                opening.verify_signature(id, bundle_id, slot_idx, &signer_set, &reg.auth_pk)?;
+                    .ok_or("FRAUD_EVIDENCE_REJECTED: missing exonerated dispute packet")?;
+                let att = &pkt.attestation;
+                if pkt.node_id != id
+                    || att.signer_id != id
+                    || pkt.bundle_id != bundle_id
+                    || att.bundle_id != bundle_id
+                    || pkt.disputed_slot != slot_idx
+                    || att.slot_idx != slot_idx
+                    || att.key_slot_tag != key_slot.tag_byte()
+                    || att.epoch != epoch
+                    || att.signer_set != signer_set
+                    || *att.tbs_sha3 != expected_tbs_sha3
+                    || *att.ctx_sha3 != expected_ctx_sha3
+                    || *att.w1_digest != expected_w1_sha3
+                    || *att.nonce_manifest_digest != expected_manifest_digest
+                    || !att.verify_signature(&reg.auth_pk)
+                {
+                    return Err(
+                        "FRAUD_EVIDENCE_REJECTED: exonerated dispute attestation binding or signature invalid"
+                            .into(),
+                    );
+                }
+                if let Some((a0, g0, r0, ref ev0)) = agreed_coin {
+                    if att.alpha_d != a0
+                        || att.gamma_d != g0
+                        || att.rho_d != r0
+                        || &att.blinded_evals != ev0
+                    {
+                        return Err(
+                            "FRAUD_EVIDENCE_REJECTED: exonerated signers disagree on dispute coin/evals"
+                                .into(),
+                        );
+                    }
+                } else {
+                    agreed_coin = Some((
+                        att.alpha_d,
+                        att.gamma_d,
+                        att.rho_d,
+                        att.blinded_evals.clone(),
+                    ));
+                }
+            }
+            let (alpha_arr, gamma_arr, rho_arr, agreed_blinded_evals) =
+                agreed_coin.ok_or("FRAUD_EVIDENCE_REJECTED: empty exonerated signer set")?;
+            let alpha_d = Fq6(alpha_arr);
+            let gamma_d = Fq6(gamma_arr);
+            let rho_d = Fq6(rho_arr);
 
-                // Verify `m_{id, culprit_id}` against on-chain `pairwise_seed_commitments` when committed.
+            // Optional culprit packet signature check if included:
+            let verified_culprit_pkt = dispute_packets.get(&culprit_id).filter(|pkt| {
+                let att = &pkt.attestation;
+                pkt.node_id == culprit_id
+                    && att.signer_id == culprit_id
+                    && att.bundle_id == bundle_id
+                    && att.slot_idx == slot_idx
+                    && att.key_slot_tag == key_slot.tag_byte()
+                    && att.epoch == epoch
+                    && att.signer_set == signer_set
+                    && att.alpha_d == alpha_arr
+                    && att.gamma_d == gamma_arr
+                    && att.verify_signature(&culprit_reg.auth_pk)
+            });
+
+            // 2. Verify ALL `t - 1` exonerated signers via `ZkSignDisputeProofV4` + pairwise
+            //    anti-symmetry + committed pairwise seeds with `culprit_id` (`TS-02`, `TS-06`)!
+            for &id in &signer_set {
+                if id == culprit_id {
+                    continue;
+                }
+                let pkt = &dispute_packets[&id];
+                let my_culprit_eval = pkt
+                    .attestation
+                    .pairwise_mask_evals
+                    .get(&culprit_id)
+                    .copied()
+                    .ok_or("FRAUD_EVIDENCE_REJECTED: missing pairwise_mask_eval with culprit")?;
+
                 let pair_key = if id < culprit_id {
                     (id, culprit_id)
                 } else {
                     (culprit_id, id)
                 };
                 if let Some(committed) = state.pairwise_seed_commitments.get(&pair_key) {
-                    let seed = pair_seeds_with_culprit.get(&id).ok_or(
-                        "FRAUD_EVIDENCE_REJECTED: missing pair_seed with culprit for committed pair",
-                    )?;
+                    let seed = pair_seeds_with_culprit
+                        .get(&id)
+                        .or_else(|| pkt.revealed_broken_pair_seeds.get(&culprit_id))
+                        .ok_or(
+                            "FRAUD_EVIDENCE_REJECTED: missing pair_seed with culprit for committed pair",
+                        )?;
                     let actual_com = compute_pairwise_seed_commitment(
                         key_slot.tag_byte(),
                         epoch,
@@ -1649,48 +1690,104 @@ pub fn verify_signing_fraud_evidence_full<'a>(
                         bundle_id,
                         slot_idx,
                     );
-                    if opening.peer_mask_z(culprit_id)? != expected_term {
-                        return Err("FRAUD_EVIDENCE_REJECTED: honest peer mask with culprit mismatch".into());
+                    let expected_u64 = mldsa_share_to_u64(&expected_term);
+                    let expected_eval = Fq6::eval_mldsa_share(&expected_u64, alpha_d, gamma_d);
+                    if Fq6(my_culprit_eval) != expected_eval {
+                        return Err(
+                            "FRAUD_EVIDENCE_REJECTED: honest peer mask eval with culprit mismatch"
+                                .into(),
+                        );
                     }
+                } else if let Some(cpkt) = verified_culprit_pkt {
+                    let c_eval = cpkt
+                        .attestation
+                        .pairwise_mask_evals
+                        .get(&id)
+                        .copied()
+                        .ok_or("FRAUD_EVIDENCE_REJECTED: culprit packet missing peer eval")?;
+                    if Fq6(my_culprit_eval).add(Fq6(c_eval)) != Fq6::ZERO {
+                        return Err(
+                            "FRAUD_EVIDENCE_REJECTED: uncommitted pair with culprit broke anti-symmetry"
+                                .into(),
+                        );
+                    }
+                } else {
+                    return Err(
+                        "FRAUD_EVIDENCE_REJECTED: missing pairwise_seed_commitments to resolve silent culprit"
+                            .into(),
+                    );
                 }
 
-                // Verify anti-symmetry `m_{id, other} + m_{other, id} == 0` with every other honest peer!
                 for &other in &signer_set {
                     if other == culprit_id || other <= id {
                         continue;
                     }
-                    let other_op = exonerated_openings
+                    let other_pkt = &dispute_packets[&other];
+                    let e_ab = pkt
+                        .attestation
+                        .pairwise_mask_evals
                         .get(&other)
-                        .ok_or("FRAUD_EVIDENCE_REJECTED: missing peer opening")?;
-                    let ma = opening.peer_mask_z(other)?;
-                    let mb = other_op.peer_mask_z(id)?;
-                    if !(0..L).all(|j| ma[j].add(&mb[j]) == Poly::ZERO) {
-                        return Err("FRAUD_EVIDENCE_REJECTED: honest pair mask sum non-zero".into());
+                        .copied()
+                        .ok_or("FRAUD_EVIDENCE_REJECTED: missing peer pairwise_mask_eval")?;
+                    let e_ba = other_pkt
+                        .attestation
+                        .pairwise_mask_evals
+                        .get(&id)
+                        .copied()
+                        .ok_or("FRAUD_EVIDENCE_REJECTED: missing reciprocal pairwise_mask_eval")?;
+                    if Fq6(e_ab).add(Fq6(e_ba)) != Fq6::ZERO {
+                        return Err(
+                            "FRAUD_EVIDENCE_REJECTED: honest pair mask eval sum non-zero".into(),
+                        );
                     }
                 }
 
-                let mask_z = opening.sum_mask_z()?;
-                let inv_lam = inv_mod_q(lambdas[&id]);
-                let v_pub: [Poly; L] =
-                    core::array::from_fn(|j| masked_by_id[&id][j].sub(&mask_z[j]).scale(inv_lam));
                 let share_com = state
                     .share_commitments
                     .get(&id)
                     .ok_or("FRAUD_EVIDENCE_REJECTED: missing share commitment")?;
-                let nonce_com = &nonce_commitments[&id];
-                verify_sign_dispute_proof(
-                    key_slot,
+                let nonce_com = nonce_commitments
+                    .get(&id)
+                    .ok_or("FRAUD_EVIDENCE_REJECTED: missing nonce commitment")?;
+                let eval_arr = agreed_blinded_evals
+                    .get(&id)
+                    .copied()
+                    .ok_or("FRAUD_EVIDENCE_REJECTED: missing blinded_eval for honest signer")?;
+                let stmt = ZkSignDisputeStatementV4 {
+                    key_slot_tag: key_slot.tag_byte(),
                     epoch,
                     bundle_id,
-                    id,
+                    node_id: id,
                     slot_idx,
-                    &c_poly,
-                    &v_pub,
-                    share_com,
-                    nonce_com,
-                    proof,
-                )?;
+                    c_prime: &c_prime_u64,
+                    share_commitment: share_com,
+                    nonce_commitment: nonce_com,
+                    v_commitment: &pkt.attestation.v_commitment,
+                    blind_commitment: &pkt.attestation.blind_commitment,
+                    alpha_d,
+                    gamma_d,
+                    rho_d,
+                    blinded_eval: Fq6(eval_arr),
+                };
+                if pkt.zk_sign_dispute_proof.is_empty() {
+                    return Err("FRAUD_EVIDENCE_REJECTED: empty ZkSignDisputeProofV4".into());
+                }
+                verify_zk_sign_dispute_v4(&stmt, &pkt.zk_sign_dispute_proof)?;
             }
+            let _ = (
+                slot_w1_digest,
+                expand_a,
+                high_bits_adjacent_count,
+                high_bits_vec,
+                mat_vec_mul,
+                pk_decode,
+                poly_mul,
+                w1_decode,
+                inv_mod_q,
+                lagrange_coefficients,
+                MLDSA_D,
+                K,
+            );
             Ok(())
         }
     }

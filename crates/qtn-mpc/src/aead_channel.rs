@@ -20,7 +20,7 @@
 
 use cbor2::Cbor;
 use rand::RngExt;
-use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::aead::{Aead, AeadInOut, KeyInit, Payload};
 use chacha20poly1305::ChaCha20Poly1305;
 use fips203::ml_kem_768;
 use fips203::traits::{Decaps, Encaps, KeyGen as KemKeyGen, SerDes as KemSerDes};
@@ -180,8 +180,8 @@ pub struct MpcAeadLink {
     pub peer_id: NodeId,
     pub exec_epoch: u64,
     pub session_id: [u8; 32],
-    tx_key: Zeroizing<[u8; 32]>,
-    rx_key: Zeroizing<[u8; 32]>,
+    tx_cipher: ChaCha20Poly1305,
+    rx_cipher: ChaCha20Poly1305,
     tx_iv_prefix: [u8; 4],
     rx_iv_prefix: [u8; 4],
     tx_seq: u64,
@@ -392,13 +392,18 @@ pub fn finalize_handshake_half(
         (k_high_to_low, iv_high_to_low, k_low_to_high, iv_low_to_high)
     };
 
+    let tx_cipher = ChaCha20Poly1305::new((&*tx_key).into());
+    let rx_cipher = ChaCha20Poly1305::new((&*rx_key).into());
+    drop(tx_key);
+    drop(rx_key);
+
     Ok(MpcAeadLink {
         local_id: pending.local_id,
         peer_id: pending.peer_id,
         exec_epoch: pending.exec_epoch,
         session_id: pending.session_id,
-        tx_key,
-        rx_key,
+        tx_cipher,
+        rx_cipher,
         tx_iv_prefix,
         rx_iv_prefix,
         tx_seq: 0,
@@ -435,8 +440,8 @@ impl MpcAeadLink {
             domain,
             phase,
         );
-        let cipher = ChaCha20Poly1305::new((&*self.tx_key).into());
-        let ct = cipher
+        let ct = self
+            .tx_cipher
             .encrypt(
                 (&nonce_bytes).into(),
                 Payload {
@@ -456,6 +461,52 @@ impl MpcAeadLink {
             domain,
             phase,
             ciphertext_and_tag: ByteBuf::from(ct),
+        })
+    }
+
+    /// Seals an owned plaintext buffer in-place under `ChaCha20-Poly1305` without extra buffer copies.
+    pub fn seal_round_frame_owned(
+        &mut self,
+        round: u64,
+        domain: u8,
+        phase: u8,
+        mut buffer: Vec<u8>,
+    ) -> Result<AeadRoundFrame, String> {
+        let seq = self.tx_seq;
+        self.tx_seq = self
+            .tx_seq
+            .checked_add(1)
+            .ok_or("MPC_AEAD_SEQ_OVERFLOW")?;
+
+        let mut nonce_bytes = [0u8; 12];
+        nonce_bytes[0..4].copy_from_slice(&self.tx_iv_prefix);
+        nonce_bytes[4..12].copy_from_slice(&seq.to_be_bytes());
+
+        let aad = AeadRoundFrame::aad_bytes(
+            self.exec_epoch,
+            &self.session_id,
+            self.local_id,
+            self.peer_id,
+            seq,
+            round,
+            domain,
+            phase,
+        );
+        buffer.reserve(16);
+        self.tx_cipher
+            .encrypt_in_place((&nonce_bytes).into(), &aad, &mut buffer)
+            .map_err(|_| "MPC_AEAD_ENCRYPT_FAILED".to_string())?;
+        nonce_bytes.zeroize();
+
+        Ok(AeadRoundFrame {
+            session_id: ByteArray::new(self.session_id),
+            sender: self.local_id,
+            receiver: self.peer_id,
+            seq,
+            round,
+            domain,
+            phase,
+            ciphertext_and_tag: ByteBuf::from(buffer),
         })
     }
 
@@ -492,8 +543,8 @@ impl MpcAeadLink {
             frame.domain,
             frame.phase,
         );
-        let cipher = ChaCha20Poly1305::new((&*self.rx_key).into());
-        let pt = cipher
+        let pt = self
+            .rx_cipher
             .decrypt(
                 (&nonce_bytes).into(),
                 Payload {
@@ -505,6 +556,47 @@ impl MpcAeadLink {
         nonce_bytes.zeroize();
         self.rx_expected_seq += 1;
         Ok(Zeroizing::new(pt))
+    }
+
+    /// Verifies and decrypts an owned [`AeadRoundFrame`] in-place without extra buffer copies.
+    pub fn open_round_frame_owned(
+        &mut self,
+        expected_round: u64,
+        expected_domain: u8,
+        expected_phase: u8,
+        frame: AeadRoundFrame,
+    ) -> Result<Zeroizing<Vec<u8>>, String> {
+        if *frame.session_id != self.session_id
+            || frame.sender != self.peer_id
+            || frame.receiver != self.local_id
+            || frame.seq != self.rx_expected_seq
+            || frame.round != expected_round
+            || frame.domain != expected_domain
+            || frame.phase != expected_phase
+        {
+            return Err("MPC_AEAD_FRAME_HEADER_OR_SEQ_MISMATCH".into());
+        }
+        let mut nonce_bytes = [0u8; 12];
+        nonce_bytes[0..4].copy_from_slice(&self.rx_iv_prefix);
+        nonce_bytes[4..12].copy_from_slice(&frame.seq.to_be_bytes());
+
+        let aad = AeadRoundFrame::aad_bytes(
+            self.exec_epoch,
+            &self.session_id,
+            frame.sender,
+            frame.receiver,
+            frame.seq,
+            frame.round,
+            frame.domain,
+            frame.phase,
+        );
+        let mut buf = frame.ciphertext_and_tag.into_vec();
+        self.rx_cipher
+            .decrypt_in_place((&nonce_bytes).into(), &aad, &mut buf)
+            .map_err(|_| "MPC_AEAD_TAG_AUTHENTICATION_FAILED".to_string())?;
+        nonce_bytes.zeroize();
+        self.rx_expected_seq += 1;
+        Ok(Zeroizing::new(buf))
     }
 }
 

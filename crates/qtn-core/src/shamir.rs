@@ -384,6 +384,26 @@ pub fn compute_pairwise_seed_commitment(
     sha3::Digest::finalize(h).into()
 }
 
+/// Computes canonical `(lo, hi) -> commitment` entries across all ordered pairs in `prf_books` (`TS-06`).
+pub fn compute_pairwise_seed_commitments_map(
+    key_slot_tag: u8,
+    epoch: u64,
+    prf_books: &BTreeMap<NodeId, PairwisePrfBook>,
+) -> BTreeMap<(NodeId, NodeId), [u8; 32]> {
+    let mut out = BTreeMap::new();
+    for (&a, book) in prf_books {
+        for (&b, seed) in &book.peer_seeds {
+            if a < b {
+                out.insert(
+                    (a, b),
+                    compute_pairwise_seed_commitment(key_slot_tag, epoch, a, b, seed),
+                );
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

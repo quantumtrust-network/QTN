@@ -50,7 +50,7 @@ OPTIONS:
   --passphrase-env <ENV>       Environment variable containing vault passphrase (default: QTN_SIGNER_PASSPHRASE)
   --init-vault                 Generate fresh isolated ML-DSA-65 + ML-KEM-768 keys in encrypted Commonware Metadata vault
   --inspect-vault              Decrypt vault and print public identity metadata (zero secrets), then exit
-  --mpc-self-test              Run an isolated 3-of-5 Profile P2 dealerless DKG + Nonce MPC + private rejection check
+  --mpc-self-test              Run an in-process 3-of-5 Profile P2 simulation self-test (DKG + Nonce MPC + private rejection check)
   --node-id <U32>              1-based replica NodeId for --init-vault (default: 1)
   --slot <root|ica|vetkd>      Threshold key slot for --init-vault (default: ica)
   --epoch <U64>                Initial committee epoch for --init-vault (default: 1)
@@ -344,10 +344,12 @@ fn main() {
             "{}",
             serde_json::to_string_pretty(&json!({
                 "status": "ok",
-                "protocol_version": 21, "signing_ready": false, "mpc_profile": "profile-p2-reference",
+                "protocol_version": 21,
+                "signing_ready": false,
+                "mpc_profile": "profile-p2-in-process-simulation",
                 "committee": "3-of-5",
-                "dealerless_dkg": true,
-                "dealerless_nonce_mpc": true,
+                "simulation": true,
+                "in_process_self_test": true,
                 "private_rejection_mpc": true,
                 "winning_slot": sig.winning_slot,
                 "rejected_slots_zeroized": report.rejected_slots_zeroized,

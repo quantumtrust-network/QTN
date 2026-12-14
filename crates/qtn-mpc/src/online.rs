@@ -25,25 +25,23 @@ use crate::aead_channel::{
 };
 use crate::shamir_mpc::{FqBatch, MpcMetrics, MpcSession};
 use cbor2::Cbor;
-use qtn_core::committee::{mldsa_share_to_u64, verify_sign_dispute_proof, ThresholdKeySlot};
-use qtn_core::dkg::{PqKeyTranscript, ReplicaState};
-use qtn_core::p2p_node::{
-    slot_nonce_manifest_digest, WirePairwiseMaskOpening, WireSigShareBundle,
+use qtn_core::bitsliced_mpc::{
+    identify_culprits_from_dispute_packets, WireReplicaSlotDisputePacket,
 };
+use qtn_core::dkg::{PqKeyTranscript, ReplicaState};
 use qtn_core::ring::{
     compute_c_tilde, compute_mu, make_hint_vec, mat_vec_mul, mod_q, os_seeded_rng, poly_mul,
     sample_in_ball, sig_encode, vec_inf_norm, Poly, BETA, GAMMA1, GAMMA2, K, L, OMEGA, PK_BYTES, Q,
 };
-use qtn_core::shamir::{inv_mod_q, lagrange_coefficients, validate_signer_set, NodeId};
+use qtn_core::shamir::{validate_signer_set, NodeId};
 use qtn_core::signer::{
     identify_single_slot_culprits, release_gate_accepts, replica_create_single_slot_share,
     CombinedThresholdSignature, RejectionEvaluator, SingleSlotSigShare, SlotMaskOpening,
-    ThresholdSigShareBundle, ThresholdSignError,
+    ThresholdSignError,
 };
 use qtn_core::stash::{PreSignatureBundlePublic, ReplicaNonceBundleShare};
-use qtn_zk::{prove_sign_dispute, SignDisputeStatement, SignDisputeWitness};
-use rand::{Rng, RngExt};
-use serde_bytes::{ByteArray, ByteBuf};
+use rand::Rng;
+use serde_bytes::ByteBuf;
 use sha3::{Digest, Sha3_256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::mpsc;
@@ -72,16 +70,15 @@ pub enum ThresholdDisputeEvidence {
         frame_b: SignedDisputeBroadcastFrame,
     },
     /// Active share poisoning detected by Pre-Open MAC / carry-envelope gate and attributed via
-    /// zero-knowledge Plonky3 `SignDisputeAir` proofs against anchored `Poseidon2KoalaBear`
-    /// commitments without inspecting any replica's secret share (`T07`).
+    /// zero-`z`-leakage Plonky3 `ZkSignDisputeProofV4` proofs against anchored `Poseidon2KoalaBear`
+    /// commitments without opening `masked_z`, `v_pub`, or any secret share (`TS-02`, `TS-06`).
     InvalidShare {
         culprit: NodeId,
         bundle_id: u64,
         slot_idx: u32,
         expected_poseidon_commitment: [u8; 32],
         observed_share_digest: [u8; 32],
-        signed_bundles: Vec<WireSigShareBundle>,
-        honest_dispute_responses: BTreeMap<NodeId, (WirePairwiseMaskOpening, Vec<u8>)>,
+        dispute_packets: BTreeMap<NodeId, WireReplicaSlotDisputePacket>,
     },
 }
 
@@ -582,6 +579,9 @@ pub struct OnlineFaultInjection {
     /// Peers that corrupt ONLY their local `GF(2^128)` SPDZ MAC tag share while keeping all
     /// Shamir bit openings and norm envelopes honest (`T06` negative gate test).
     pub corrupt_mac_tag_nodes: BTreeSet<NodeId>,
+    /// Core MPC parties that consistently flip a gate output wire across all `AND` / Pre-Open
+    /// phases (`TS-01` negative gate test: caught by Pre-Open `BGIN19` `dZK` with `0` bits opened).
+    pub corrupt_gate_output_nodes: BTreeSet<NodeId>,
 }
 
 /// Wire envelope carrying a peer's `ML-DSA-65`-signed broadcast frame together with its masked
@@ -593,19 +593,6 @@ struct WireSignedMaskedBroadcast {
     signed_header: SignedDisputeBroadcastFrame,
     #[cbor(key = 2)]
     payload: ByteBuf,
-}
-
-/// Wire envelope exchanged during On-Demand Dispute Mode (`!env_ok`) carrying each isolated
-/// signer's `COSE_Sign1` share bundle, `COSE_Sign1` pairwise mask opening, and zero-knowledge
-/// Plonky3 `SignDisputeAir` proof (`T07`: zero access to private `replicas` / `nonce_shares`).
-#[derive(Clone, Debug, Cbor)]
-struct WireActorDisputePacket {
-    #[cbor(key = 1)]
-    signed_bundle: WireSigShareBundle,
-    #[cbor(key = 2)]
-    pairwise_opening: WirePairwiseMaskOpening,
-    #[cbor(key = 3)]
-    sign_dispute_proof: ByteBuf,
 }
 
 /// Runs ONE online threshold signing attempt across `signer_set` (`|M| = t = 2f + 1`) independent
@@ -735,10 +722,15 @@ pub fn run_aead_online_sign_attempt_with_identities(
 
     let mut hs_txs = BTreeMap::new();
     let mut hs_rxs = BTreeMap::new();
-    let mut frame_txs = BTreeMap::new();
-    let mut frame_rxs = BTreeMap::new();
+    let mut inbox_txs = BTreeMap::new();
+    let mut inbox_rxs = BTreeMap::new();
     let mut permit_txs = BTreeMap::new();
     let mut permit_rxs = BTreeMap::new();
+    for &b in signer_set {
+        let (itx, irx) = mpsc::channel::<AeadRoundFrame>();
+        inbox_txs.insert(b, itx);
+        inbox_rxs.insert(b, irx);
+    }
     for &a in signer_set {
         for &b in signer_set {
             if a == b {
@@ -747,9 +739,6 @@ pub fn run_aead_online_sign_attempt_with_identities(
             let (htx, hrx) = mpsc::channel::<MpcAeadHandshakeMsg>();
             hs_txs.insert((a, b), htx);
             hs_rxs.insert((a, b), hrx);
-            let (ftx, frx) = mpsc::channel::<AeadRoundFrame>();
-            frame_txs.insert((a, b), ftx);
-            frame_rxs.insert((a, b), frx);
             let (ptx, prx) = mpsc::channel::<EchoPermitVote>();
             permit_txs.insert((a, b), ptx);
             permit_rxs.insert((a, b), prx);
@@ -765,12 +754,13 @@ pub fn run_aead_online_sign_attempt_with_identities(
         AllRejected(usize, Vec<OnlineWalEvent>),
         SilentTimeout(BTreeSet<NodeId>, Vec<OnlineWalEvent>),
         EchoDivergence {
+            abort_err: Option<String>,
             wire_signed_frames: Vec<SignedDisputeBroadcastFrame>,
             wal: Vec<OnlineWalEvent>,
         },
         PoisonedSlot {
             slot_idx: usize,
-            dispute_packets: BTreeMap<NodeId, WireActorDisputePacket>,
+            dispute_packets: BTreeMap<NodeId, WireReplicaSlotDisputePacket>,
             wal: Vec<OnlineWalEvent>,
         },
     }
@@ -780,7 +770,7 @@ pub fn run_aead_online_sign_attempt_with_identities(
 
     let actor_results: Vec<(NodeId, ActorResult)> = std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(t);
-        for &my_id in signer_set {
+        for (actor_idx, &my_id) in signer_set.iter().enumerate() {
             let local_ident = privs.remove(&my_id).unwrap();
             let my_rep = replicas[&my_id].clone();
             let my_nonce = nonce_shares[&my_id].clone();
@@ -788,11 +778,21 @@ pub fn run_aead_online_sign_attempt_with_identities(
             let is_equivocator = faults.equivocating_nodes.contains(&my_id);
             let is_poisoner = faults.share_poisoning_nodes.contains(&my_id);
             let is_mac_corruptor = faults.corrupt_mac_tag_nodes.contains(&my_id);
+            let is_gate_corruptor = faults.corrupt_gate_output_nodes.contains(&my_id);
 
             let mut my_hs_tx = BTreeMap::new();
             let mut my_hs_rx = BTreeMap::new();
-            let mut my_ftx = BTreeMap::new();
-            let mut my_frx = BTreeMap::new();
+            let my_ftx: Vec<Option<mpsc::Sender<AeadRoundFrame>>> = signer_set
+                .iter()
+                .map(|&peer| {
+                    if peer == my_id {
+                        None
+                    } else {
+                        Some(inbox_txs[&peer].clone())
+                    }
+                })
+                .collect();
+            let my_inbox_rx = inbox_rxs.remove(&my_id).unwrap();
             let mut my_ptx = BTreeMap::new();
             let mut my_prx = BTreeMap::new();
             for &peer in signer_set {
@@ -801,8 +801,6 @@ pub fn run_aead_online_sign_attempt_with_identities(
                 }
                 my_hs_tx.insert(peer, hs_txs.remove(&(my_id, peer)).unwrap());
                 my_hs_rx.insert(peer, hs_rxs.remove(&(peer, my_id)).unwrap());
-                my_ftx.insert(peer, frame_txs.remove(&(my_id, peer)).unwrap());
-                my_frx.insert(peer, frame_rxs.remove(&(peer, my_id)).unwrap());
                 my_ptx.insert(peer, permit_txs.remove(&(my_id, peer)).unwrap());
                 my_prx.insert(peer, permit_rxs.remove(&(peer, my_id)).unwrap());
             }
@@ -840,10 +838,12 @@ pub fn run_aead_online_sign_attempt_with_identities(
                 if !simulated_wan_rtt.is_zero() {
                     std::thread::sleep(simulated_wan_rtt);
                 }
-                let mut links = BTreeMap::new();
+                let mut links: Vec<Option<crate::aead_channel::MpcAeadLink>> =
+                    Vec::with_capacity(t);
                 let mut silent_detected = BTreeSet::new();
                 for &peer in signer_set {
                     if peer == my_id {
+                        links.push(None);
                         continue;
                     }
                     match my_hs_rx[&peer].recv_timeout(recv_timeout) {
@@ -854,10 +854,11 @@ pub fn run_aead_online_sign_attempt_with_identities(
                                 &pubs_ref[&peer],
                                 &inc,
                             )?;
-                            links.insert(peer, link);
+                            links.push(Some(link));
                         }
                         Err(_) => {
                             silent_detected.insert(peer);
+                            links.push(None);
                         }
                     }
                 }
@@ -867,46 +868,92 @@ pub fn run_aead_online_sign_attempt_with_identities(
 
                 let mut echo = EchoTranscriptHasher::new(chain_id, session_id, signer_set);
                 let round_no = std::cell::Cell::new(0u64);
+                let early_frames = std::cell::RefCell::new(Vec::<AeadRoundFrame>::new());
                 let mut wire_signed_history: Vec<SignedDisputeBroadcastFrame> = Vec::new();
 
                 // Initialize isolated per-actor 128-way bit-sliced Boolean + `GF(2^128)` SPDZ MAC engine.
-                // Pre-reserve 3.25M bit-sliced PRSS Beaver gates so a 2-slot micro-batch executes
+                // Pre-reserve 20.5M bit-sliced PRSS Beaver gates so 4-slot micro-batches execute
                 // with zero mid-circuit refills!
-                let mut engine = match AeadActorMpcEngine::bootstrap(
+                let mut engine = match AeadActorMpcEngine::bootstrap_with_max_words(
                     my_id,
                     signer_set,
                     f,
-                    3_250_000,
-                    |phase, per_peer| {
+                    20_500_000,
+                    65_536,
+                    |phase, mut per_peer| {
                         round_no.set(round_no.get() + 1);
                         let rno = round_no.get();
                         let mut out_map = BTreeMap::new();
-                        for (target, bytes) in per_peer {
-                            if target == my_id {
-                                out_map.insert(my_id, Zeroizing::new(bytes));
-                                continue;
-                            }
-                            let frame = links
-                                .get_mut(&target)
+                        if let Some(self_bytes) = per_peer.remove(&my_id) {
+                            out_map.insert(my_id, Zeroizing::new(self_bytes));
+                        }
+                        for step in 1..t {
+                            let p_idx = (actor_idx + step) % t;
+                            let target = signer_set[p_idx];
+                            let bytes = per_peer.remove(&target).unwrap_or_default();
+                            let frame = links[p_idx]
+                                .as_mut()
                                 .unwrap()
-                                .seal_round_frame(rno, 22, phase, &bytes)?;
-                            let _ = my_ftx[&target].send(frame);
+                                .seal_round_frame_owned(rno, 22, phase, bytes)?;
+                            let _ = my_ftx[p_idx].as_ref().unwrap().send(frame);
                         }
                         if !simulated_wan_rtt.is_zero() {
                             std::thread::sleep(simulated_wan_rtt);
                         }
-                        for &peer in signer_set {
-                            if peer == my_id {
+                        let mut got = 0usize;
+                        {
+                            let mut ef = early_frames.borrow_mut();
+                            let mut idx_e = 0usize;
+                            while idx_e < ef.len() {
+                                if ef[idx_e].round == rno && ef[idx_e].domain == 22 {
+                                    let frame = ef.swap_remove(idx_e);
+                                    let sender = frame.sender;
+                                    let p_idx = signer_set
+                                        .binary_search(&sender)
+                                        .map_err(|_| "UNKNOWN_ONLINE_FRAME_SENDER")?;
+                                    if out_map.contains_key(&sender) {
+                                        return Err("DUPLICATE_ONLINE_ROUND_FRAME".into());
+                                    }
+                                    let pt = links[p_idx]
+                                        .as_mut()
+                                        .unwrap()
+                                        .open_round_frame_owned(rno, 22, phase, frame)?;
+                                    out_map.insert(sender, pt);
+                                    got += 1;
+                                } else {
+                                    idx_e += 1;
+                                }
+                            }
+                        }
+                        while got < t - 1 {
+                            let frame = match my_inbox_rx.recv_timeout(recv_timeout) {
+                                Ok(fr) => fr,
+                                Err(_) => {
+                                    let missing = signer_set
+                                        .iter()
+                                        .copied()
+                                        .find(|&p| p != my_id && !out_map.contains_key(&p))
+                                        .unwrap_or(0);
+                                    return Err(format!("SILENT_PEER_TIMEOUT:{missing}"));
+                                }
+                            };
+                            if frame.round > rno || frame.domain != 22 {
+                                early_frames.borrow_mut().push(frame);
                                 continue;
                             }
-                            let frame = my_frx[&peer]
-                                .recv_timeout(recv_timeout)
-                                .map_err(|_| format!("SILENT_PEER_TIMEOUT:{peer}"))?;
-                            let pt = links
-                                .get_mut(&peer)
+                            let sender = frame.sender;
+                            let p_idx = signer_set
+                                .binary_search(&sender)
+                                .map_err(|_| "UNKNOWN_ONLINE_FRAME_SENDER")?;
+                            if p_idx == actor_idx || out_map.contains_key(&sender) {
+                                return Err("INVALID_OR_DUPLICATE_ONLINE_ROUND_FRAME".into());
+                            }
+                            let pt = links[p_idx]
+                                .as_mut()
                                 .unwrap()
-                                .open_round_frame(rno, 22, phase, &frame)?;
-                            out_map.insert(peer, pt);
+                                .open_round_frame_owned(rno, 22, phase, frame)?;
+                            out_map.insert(sender, pt);
+                            got += 1;
                         }
                         Ok(out_map)
                     },
@@ -927,9 +974,12 @@ pub fn run_aead_online_sign_attempt_with_identities(
                 let mut report = MpcPrivateRejectionReport::default();
                 let num_dealers = engine.num_dealers;
                 let my_idx = engine.my_idx;
+                if is_gate_corruptor {
+                    engine.test_corrupt_gate_mask = Some(1);
+                }
 
-                // Evaluate candidate slots in 2-slot 128-way bit-sliced micro-batches (`zero rejected-z leakage`).
-                const MICRO_BATCH: usize = 2;
+                // Evaluate candidate slots in 4-slot 128-way bit-sliced micro-batches (`zero rejected-z leakage`).
+                const MICRO_BATCH: usize = 4;
                 let mut batch_start = 0usize;
                 while batch_start < pub_bundle.bundle_width {
                     let batch_end = (batch_start + MICRO_BATCH).min(pub_bundle.bundle_width);
@@ -946,6 +996,22 @@ pub fn run_aead_online_sign_attempt_with_identities(
                     let (my_m_u32, dealer_23bit_shares) =
                         match engine.deal_online_23bit_masks(mask_wires) {
                             Ok(pair) => pair,
+                            Err(e) if e.starts_with("SILENT_PEER_TIMEOUT:") => {
+                                let pid: NodeId = e
+                                    .trim_start_matches("SILENT_PEER_TIMEOUT:")
+                                    .parse()
+                                    .unwrap_or(0);
+                                silent_detected.insert(pid);
+                                return Ok((
+                                    my_id,
+                                    ActorResult::SilentTimeout(silent_detected, wal),
+                                ));
+                            }
+                            Err(e) => return Err(e),
+                        };
+                    let dealer_mz_fq_shares_by_dealer =
+                        match engine.deal_per_dealer_mz_fq_shares(&my_m_u32, z_wires) {
+                            Ok(sh) => sh,
                             Err(e) if e.starts_with("SILENT_PEER_TIMEOUT:") => {
                                 let pid: NodeId = e
                                     .trim_start_matches("SILENT_PEER_TIMEOUT:")
@@ -1268,173 +1334,97 @@ pub fn run_aead_online_sign_attempt_with_identities(
                     // 4. Genuine Cross-Party Hardware `GF(2^128)` SPDZ MAC Sacrifice Gate (`T06`)!
                     //    Verifies `XOR_{j=0}^{t-1} sigma_j == 0` strictly BEFORE trusting `[env_ok, accept]`
                     //    or entering `OpenWinner`!
-                    let opened_decisions = engine.authenticate_and_open_bits_with_spdz_mac(
+                    let opened_decisions = match engine.authenticate_and_open_bits_with_spdz_mac(
                         session_id,
                         bcast_round,
                         &decision_bits,
                         is_mac_corruptor,
-                    )?;
+                    ) {
+                        Ok(bits) => bits,
+                        Err(e) if e.starts_with("SILENT_PEER_TIMEOUT:") => {
+                            let pid: NodeId = e
+                                .trim_start_matches("SILENT_PEER_TIMEOUT:")
+                                .parse()
+                                .unwrap_or(0);
+                            silent_detected.insert(pid);
+                            return Ok((
+                                my_id,
+                                ActorResult::SilentTimeout(silent_detected, wal),
+                            ));
+                        }
+                        Err(e) => {
+                            drop(batch_singles);
+                            return Ok((
+                                my_id,
+                                ActorResult::EchoDivergence {
+                                    abort_err: Some(format!(
+                                        "SECURITY_ABORT: PRE_OPEN_GF128_MAC_SACRIFICE_FAILED ({e})"
+                                    )),
+                                    wire_signed_frames: wire_signed_history,
+                                    wal,
+                                },
+                            ));
+                        }
+                    };
 
-                    // 5. Check carry-envelope integrity BEFORE opening any `z`!
+                    // 5. Check carry-envelope integrity BEFORE opening any `z` (`TS-02`: ZERO `masked_z` released!).
                     if let Some(poison_rel) =
                         (0..batch_slots).find(|&rel| opened_decisions[2 * rel] == 0)
                     {
                         let disputed_slot = batch_start + poison_rel;
-                        let my_disputed_single = batch_singles[poison_rel].clone();
-                        drop(batch_singles); // zeroize all other slots immediately!
+                        drop(batch_singles); // immediately zeroize all `masked_z` shares!
 
-                        // Build isolated actor's `COSE_Sign1` share bundle, `COSE_Sign1` pairwise
-                        // mask opening, and zero-knowledge Plonky3 `SignDisputeAir` proof (`T07`)!
-                        let mut z_up_to = vec![[Poly::ZERO; L]; disputed_slot + 1];
-                        z_up_to[disputed_slot] = my_disputed_single.masked_z;
-                        let raw_bundle = ThresholdSigShareBundle {
-                            node_id: my_id,
-                            bundle_id: pub_bundle.bundle_id,
-                            masked_z_shares: z_up_to,
-                        };
-                        let w1_up_to = &pub_bundle.slots_w1_encoded[..=disputed_slot];
-                        let mut my_comms_up_to = Vec::with_capacity(disputed_slot + 1);
-                        let mut manifest_digests_up_to = Vec::with_capacity(disputed_slot + 1);
-                        for s_idx in 0..=disputed_slot {
-                            let cmap = pub_bundle
-                                .nonce_poseidon_commitments
-                                .get(s_idx)
-                                .ok_or("MISSING_BUNDLE_NONCE_COMMITMENTS_FOR_DISPUTE")?;
-                            let my_c = *cmap
-                                .get(&my_id)
-                                .ok_or("MISSING_MY_NONCE_COMMITMENT_FOR_DISPUTE")?;
-                            let bmap: BTreeMap<NodeId, ByteArray<32>> = signer_set
-                                .iter()
-                                .map(|&id| (id, ByteArray::new(cmap[&id])))
-                                .collect();
-                            my_comms_up_to.push(my_c);
-                            manifest_digests_up_to.push(slot_nonce_manifest_digest(
-                                pub_bundle.bundle_id,
-                                s_idx as u32,
-                                &pub_bundle.slots_w1_encoded[s_idx],
-                                &bmap,
-                            ));
+                        let slot_z_byte_s = 3 * poison_rel * (L * 256);
+                        let slot_z_byte_e = slot_z_byte_s + 3 * (L * 256);
+                        let mut slot_blind_z_by_signer = BTreeMap::new();
+                        for &sid in signer_set {
+                            let row = &round_payloads[&sid];
+                            let mut vec_z = Vec::with_capacity(L * 256);
+                            for chunk in row[slot_z_byte_s..slot_z_byte_e].chunks_exact(3) {
+                                let v = (chunk[0] as i32)
+                                    | ((chunk[1] as i32) << 8)
+                                    | ((chunk[2] as i32) << 16);
+                                vec_z.push(v);
+                            }
+                            slot_blind_z_by_signer.insert(sid, vec_z);
                         }
-                        let signed_bundle = WireSigShareBundle::from_signed(
-                            &raw_bundle,
+                        let mut slot_dealer_mz = Zeroizing::new(vec![0i32; num_dealers * L * 256]);
+                        for d in 0..num_dealers {
+                            let src_base = d * z_wires + poison_rel * (L * 256);
+                            slot_dealer_mz[d * (L * 256)..(d + 1) * (L * 256)].copy_from_slice(
+                                &dealer_mz_fq_shares_by_dealer[src_base..src_base + L * 256],
+                            );
+                        }
+
+                        let (_, dispute_packets) = match engine.run_zero_z_online_dispute_ceremony(
+                            session_id,
+                            transcript,
+                            &my_rep,
+                            pub_bundle,
+                            &my_nonce,
+                            local_ident.auth_sk_bytes(),
                             signer_set,
+                            disputed_slot,
+                            &batch_c_polys[poison_rel],
                             msg,
-                            w1_up_to,
-                            &my_comms_up_to,
-                            &manifest_digests_up_to,
-                            local_ident.auth_sk_bytes(),
-                        )?;
-
-                        let mut pairwise_native = BTreeMap::new();
-                        for &peer in signer_set {
-                            if peer == my_id {
-                                continue;
-                            }
-                            let term = my_rep
-                                .prf_book
-                                .derive_single_pair_slot_mask::<L>(
+                            ctx,
+                            &slot_blind_z_by_signer,
+                            &slot_dealer_mz,
+                        ) {
+                            Ok(pair) => pair,
+                            Err(e) if e.starts_with("SILENT_PEER_TIMEOUT:") => {
+                                let pid: NodeId = e
+                                    .trim_start_matches("SILENT_PEER_TIMEOUT:")
+                                    .parse()
+                                    .unwrap_or(0);
+                                silent_detected.insert(pid);
+                                return Ok((
                                     my_id,
-                                    peer,
-                                    signer_set,
-                                    b"online-z-resp",
-                                    pub_bundle.bundle_id,
-                                    disputed_slot as u32,
-                                )
-                                .unwrap_or([Poly::ZERO; L]);
-                            pairwise_native.insert(peer, term);
-                        }
-                        let pairwise_opening = WirePairwiseMaskOpening::from_signed(
-                            my_id,
-                            pub_bundle.bundle_id,
-                            disputed_slot as u32,
-                            signer_set,
-                            &pairwise_native,
-                            local_ident.auth_sk_bytes(),
-                        )?;
-
-                        let mask_z_sum = pairwise_opening.sum_mask_z()?;
-                        let lambdas = lagrange_coefficients(signer_set);
-                        let inv_lam = inv_mod_q(lambdas[&my_id]);
-                        let v_pub: [Poly; L] = core::array::from_fn(|j| {
-                            my_disputed_single.masked_z[j]
-                                .sub(&mask_z_sum[j])
-                                .scale(inv_lam)
-                        });
-                        let c_prime_u64: [u64; 256] = core::array::from_fn(|k| {
-                            mod_q(batch_c_polys[poison_rel].0[k] as i64) as u64
-                        });
-                        let v_pub_u64 = mldsa_share_to_u64(&v_pub);
-                        let share_coeffs = Zeroizing::new(mldsa_share_to_u64(&my_rep.s1_share));
-                        let nonce_coeffs = Zeroizing::new(mldsa_share_to_u64(
-                            &my_nonce.y_shares[disputed_slot],
-                        ));
-                        let mut quot_salt = Zeroizing::new([0u8; 32]);
-                        engine.rng.fill(&mut *quot_salt);
-                        drop(engine);
-                        let my_share_com = *transcript
-                            .s1_poseidon_commitments
-                            .get(&my_id)
-                            .ok_or("MISSING_S1_POSEIDON_COMMITMENT_FOR_DISPUTE")?;
-                        let my_nonce_com = my_comms_up_to[disputed_slot];
-                        let stmt = SignDisputeStatement {
-                            key_slot_tag: transcript.key_slot_tag,
-                            epoch: transcript.generation.max(1),
-                            bundle_id: pub_bundle.bundle_id,
-                            node_id: my_id,
-                            slot_idx: disputed_slot as u32,
-                            c_prime: &c_prime_u64,
-                            v_pub: &v_pub_u64,
-                            share_commitment: &my_share_com,
-                            nonce_commitment: &my_nonce_com,
-                        };
-                        let wit = SignDisputeWitness {
-                            share_coeffs: &share_coeffs,
-                            share_salt: &my_rep.s1_salt,
-                            nonce_coeffs: &nonce_coeffs,
-                            nonce_salt: &my_nonce.y_salts[disputed_slot],
-                            quot_salt: &quot_salt,
-                        };
-                        // Honest signers produce a valid zero-knowledge STARK proof; the poisoner's
-                        // tampered `v_pub != y_i + c * s_{1,i}` fails `prove_sign_dispute`!
-                        let proof_bytes = prove_sign_dispute(&stmt, &wit).unwrap_or_default();
-
-                        let my_pkt = WireActorDisputePacket {
-                            signed_bundle,
-                            pairwise_opening,
-                            sign_dispute_proof: ByteBuf::from(proof_bytes),
-                        };
-                        let my_pkt_bytes =
-                            cbor2::to_canonical_vec(&my_pkt).map_err(|e| e.to_string())?;
-
-                        let disp_round = round_no.get() + 1;
-                        round_no.set(disp_round);
-                        for &peer in signer_set {
-                            if peer == my_id {
-                                continue;
+                                    ActorResult::SilentTimeout(silent_detected, wal),
+                                ));
                             }
-                            let frame = links
-                                .get_mut(&peer)
-                                .unwrap()
-                                .seal_round_frame(disp_round, 9, 1, &my_pkt_bytes)?;
-                            let _ = my_ftx[&peer].send(frame);
-                        }
-                        let dispute_timeout = recv_timeout.max(Duration::from_secs(10));
-                        let mut dispute_packets = BTreeMap::new();
-                        dispute_packets.insert(my_id, my_pkt);
-                        for &peer in signer_set {
-                            if peer == my_id {
-                                continue;
-                            }
-                            if let Ok(frame) = my_frx[&peer].recv_timeout(dispute_timeout) {
-                                let pt = links
-                                    .get_mut(&peer)
-                                    .unwrap()
-                                    .open_round_frame(disp_round, 9, 1, &frame)?;
-                                let decoded: WireActorDisputePacket = cbor2::from_slice(&pt)
-                                    .map_err(|e| format!("INVALID_DISPUTE_PKT_CBOR:{e}"))?;
-                                dispute_packets.insert(peer, decoded);
-                            }
-                        }
+                            Err(e) => return Err(e),
+                        };
                         return Ok((
                             my_id,
                             ActorResult::PoisonedSlot {
@@ -1530,6 +1520,7 @@ pub fn run_aead_online_sign_attempt_with_identities(
                                 return Ok((
                                     my_id,
                                     ActorResult::EchoDivergence {
+                                        abort_err: None,
                                         wire_signed_frames: wire_signed_history,
                                         wal,
                                     },
@@ -1553,31 +1544,56 @@ pub fn run_aead_online_sign_attempt_with_identities(
                             z_bytes.extend_from_slice(&c.to_le_bytes());
                         }
                     }
-                    for &peer in signer_set {
-                        if peer == my_id {
-                            continue;
-                        }
-                        let frame = links
-                            .get_mut(&peer)
+                    for step in 1..t {
+                        let p_idx = (actor_idx + step) % t;
+                        let frame = links[p_idx]
+                            .as_mut()
                             .unwrap()
                             .seal_round_frame(open_round, 1, 0, &z_bytes)?;
-                        let _ = my_ftx[&peer].send(frame);
+                        let _ = my_ftx[p_idx].as_ref().unwrap().send(frame);
                     }
                     if !simulated_wan_rtt.is_zero() {
                         std::thread::sleep(simulated_wan_rtt);
                     }
 
                     let mut z_sum = win_single.masked_z;
-                    for &peer in signer_set {
-                        if peer == my_id {
-                            continue;
+                    let mut seen_open = BTreeSet::new();
+                    for frame in early_frames.into_inner() {
+                        if frame.round == open_round && frame.domain == 1 {
+                            let sender = frame.sender;
+                            let p_idx = signer_set
+                                .binary_search(&sender)
+                                .map_err(|_| "UNKNOWN_OPEN_WINNER_SENDER")?;
+                            let pt = links[p_idx]
+                                .as_mut()
+                                .unwrap()
+                                .open_round_frame_owned(open_round, 1, 0, frame)?;
+                            let mut off = 0usize;
+                            for poly in &mut z_sum {
+                                for dst in &mut poly.0 {
+                                    let v =
+                                        i32::from_le_bytes(pt[off..off + 4].try_into().unwrap());
+                                    *dst = mod_q(*dst as i64 + v as i64);
+                                    off += 4;
+                                }
+                            }
+                            seen_open.insert(sender);
                         }
-                        match my_frx[&peer].recv_timeout(recv_timeout) {
+                    }
+                    while seen_open.len() < t - 1 {
+                        match my_inbox_rx.recv_timeout(recv_timeout) {
                             Ok(frame) => {
-                                let pt = links
-                                    .get_mut(&peer)
+                                let sender = frame.sender;
+                                let p_idx = signer_set
+                                    .binary_search(&sender)
+                                    .map_err(|_| "UNKNOWN_OPEN_WINNER_SENDER")?;
+                                if p_idx == actor_idx || !seen_open.insert(sender) {
+                                    return Err("DUPLICATE_OPEN_WINNER_FRAME".into());
+                                }
+                                let pt = links[p_idx]
+                                    .as_mut()
                                     .unwrap()
-                                    .open_round_frame(open_round, 1, 0, &frame)?;
+                                    .open_round_frame_owned(open_round, 1, 0, frame)?;
                                 let mut off = 0usize;
                                 for poly in &mut z_sum {
                                     for dst in &mut poly.0 {
@@ -1591,7 +1607,12 @@ pub fn run_aead_online_sign_attempt_with_identities(
                             }
                             Err(_) => {
                                 z_sum.iter_mut().for_each(Zeroize::zeroize);
-                                silent_detected.insert(peer);
+                                for &peer in signer_set {
+                                    if peer != my_id && !seen_open.contains(&peer) {
+                                        silent_detected.insert(peer);
+                                    }
+                                }
+                                break;
                             }
                         }
                     }
@@ -1657,7 +1678,9 @@ pub fn run_aead_online_sign_attempt_with_identities(
     let mut all_rejected_count = None;
     let mut silent_union = BTreeSet::new();
     let mut wire_frames_pool: Vec<SignedDisputeBroadcastFrame> = Vec::new();
-    let mut poisoned_view: Option<(usize, BTreeMap<NodeId, WireActorDisputePacket>)> = None;
+    let mut first_pre_open_abort: Option<String> = None;
+    let mut saw_echo_divergence = false;
+    let mut poisoned_view: Option<(usize, BTreeMap<NodeId, WireReplicaSlotDisputePacket>)> = None;
 
     for (id, res) in actor_results {
         match res {
@@ -1674,10 +1697,15 @@ pub fn run_aead_online_sign_attempt_with_identities(
                 silent_union.extend(s);
             }
             ActorResult::EchoDivergence {
+                abort_err,
                 wire_signed_frames,
                 wal,
             } => {
                 wal_by_node.insert(id, wal);
+                saw_echo_divergence = true;
+                if first_pre_open_abort.is_none() {
+                    first_pre_open_abort = abort_err;
+                }
                 wire_frames_pool.extend(wire_signed_frames);
             }
             ActorResult::PoisonedSlot {
@@ -1693,10 +1721,11 @@ pub fn run_aead_online_sign_attempt_with_identities(
         }
     }
 
-    if !wire_frames_pool.is_empty() {
-        // On-Demand Dispute Mode (`T07`): scan ONLY genuine wire-captured `SignedDisputeBroadcastFrame`s
-        // (zero `privs_for_dispute`, zero `faults.equivocating_nodes`) for two conflicting signed
-        // frames from the same `sender` in the same `(session_id, round)`!
+    if saw_echo_divergence {
+        // On-Demand Dispute Mode (`T07`, `TS-01`): scan ONLY genuine wire-captured
+        // `SignedDisputeBroadcastFrame`s for two conflicting signed frames from the same `sender`
+        // in the same `(session_id, round)`. If no broadcast equivocation occurred, surface the
+        // Pre-Open `dZK` / SPDZ-MAC security abort directly!
         let mut found_pair: Option<(
             NodeId,
             SignedDisputeBroadcastFrame,
@@ -1714,143 +1743,37 @@ pub fn run_aead_online_sign_attempt_with_identities(
                 }
             }
         }
-        let (culprit, frame_a, frame_b) =
-            found_pair.ok_or("DISPUTE_EQUIVOCATION_MISSING_WIRE_CONFLICTING_FRAMES")?;
-        return Ok((
-            SignAttemptOutcome::Dispute(ThresholdDisputeEvidence::Equivocation {
-                culprit,
-                frame_a,
-                frame_b,
-            }),
-            wal_by_node,
-        ));
+        if let Some((culprit, frame_a, frame_b)) = found_pair {
+            return Ok((
+                SignAttemptOutcome::Dispute(ThresholdDisputeEvidence::Equivocation {
+                    culprit,
+                    frame_a,
+                    frame_b,
+                }),
+                wal_by_node,
+            ));
+        }
+        if let Some(err) = first_pre_open_abort {
+            return Err(err);
+        }
+        return Err("DISPUTE_EQUIVOCATION_MISSING_WIRE_CONFLICTING_FRAMES".into());
     }
 
     if let Some((slot_idx, dispute_packets)) = poisoned_view {
-        // Zero-Knowledge Plonky3 `SignDisputeAir` Attribution (`T07`):
-        // Verifies ONLY public `COSE_Sign1` signatures, pairwise mask anti-symmetry, and
-        // `verify_sign_dispute_proof` against `transcript.s1_poseidon_commitments` and
-        // `pub_bundle.nonce_poseidon_commitments` — NEVER reads private `replicas` or `nonce_shares`!
-        let key_slot = if transcript.key_slot_tag == 1 {
-            ThresholdKeySlot::Root
-        } else {
-            ThresholdKeySlot::Ica
-        };
-        let mu = compute_mu(&transcript.tr, msg, ctx);
-        let c_tilde = compute_c_tilde(&mu, &pub_bundle.slots_w1_encoded[slot_idx]);
-        let c_poly = sample_in_ball(&c_tilde);
-        let lambdas = lagrange_coefficients(signer_set);
-        let nonce_cmap = pub_bundle
-            .nonce_poseidon_commitments
-            .get(slot_idx)
-            .ok_or("MISSING_PUBLIC_NONCE_COMMITMENTS_AT_DISPUTED_SLOT")?;
-
-        let mut signed_bundles = Vec::with_capacity(t);
-        let mut honest_dispute_responses = BTreeMap::new();
-        let mut culprits = Vec::new();
-
-        for &id in signer_set {
-            let Some(pkt) = dispute_packets.get(&id) else {
-                culprits.push(id);
-                continue;
-            };
-            let pk = &roster_pks[&id];
-            if pkt
-                .signed_bundle
-                .verify_signature(id, pub_bundle.bundle_id, signer_set, msg, pk)
-                .is_err()
-                || pkt
-                    .pairwise_opening
-                    .verify_signature(id, pub_bundle.bundle_id, slot_idx as u32, signer_set, pk)
-                    .is_err()
-            {
-                culprits.push(id);
-                continue;
-            }
-            signed_bundles.push(pkt.signed_bundle.clone());
-
-            let Ok(mask_z) = pkt.pairwise_opening.sum_mask_z() else {
-                culprits.push(id);
-                continue;
-            };
-            let Some(wire_mz) = pkt.signed_bundle.masked_z_shares.get(slot_idx) else {
-                culprits.push(id);
-                continue;
-            };
-            let mut masked_z = [Poly::ZERO; L];
-            let mut poly_ok = true;
-            for j in 0..L {
-                match wire_mz[j].try_to_poly() {
-                    Ok(p) => masked_z[j] = p,
-                    Err(_) => {
-                        poly_ok = false;
-                        break;
-                    }
-                }
-            }
-            if !poly_ok {
-                culprits.push(id);
-                continue;
-            }
-            let inv_lam = inv_mod_q(lambdas[&id]);
-            let v_pub: [Poly; L] =
-                core::array::from_fn(|j| masked_z[j].sub(&mask_z[j]).scale(inv_lam));
-            let share_com = transcript
-                .s1_poseidon_commitments
-                .get(&id)
-                .ok_or("MISSING_PUBLIC_S1_COMMITMENT_FOR_SIGNER")?;
-            let nonce_com = nonce_cmap
-                .get(&id)
-                .ok_or("MISSING_PUBLIC_NONCE_COMMITMENT_FOR_SIGNER")?;
-
-            if verify_sign_dispute_proof(
-                key_slot,
-                transcript.generation.max(1),
-                pub_bundle.bundle_id,
-                id,
-                slot_idx as u32,
-                &c_poly,
-                &v_pub,
-                share_com,
-                nonce_com,
-                &pkt.sign_dispute_proof,
-            )
-            .is_ok()
-            {
-                honest_dispute_responses.insert(
-                    id,
-                    (
-                        pkt.pairwise_opening.clone(),
-                        pkt.sign_dispute_proof.to_vec(),
-                    ),
-                );
-            } else {
-                culprits.push(id);
-            }
-        }
-
-        // Cross-check pairwise mask anti-symmetry `m_{i,j} + m_{j,i} == 0 (mod Q)` across openings.
-        if culprits.is_empty() {
-            for (idx_a, &a) in signer_set.iter().enumerate() {
-                for &b in &signer_set[idx_a + 1..] {
-                    if let (Some(pa), Some(pb)) =
-                        (dispute_packets.get(&a), dispute_packets.get(&b))
-                    {
-                        if let (Ok(ma), Ok(mb)) = (
-                            pa.pairwise_opening.peer_mask_z(b),
-                            pb.pairwise_opening.peer_mask_z(a),
-                        ) {
-                            let zero_sum =
-                                (0..L).all(|j| ma[j].add(&mb[j]) == Poly::ZERO);
-                            if !zero_sum {
-                                culprits.push(a);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
+        // Zero-`z`-leakage Plonky3 `ZkSignDisputeProofV4` Attribution (`TS-02`, `TS-06`):
+        // Verifies ONLY hiding commitments `(V_i, B_i)`, blinded `F_{q^6}` evaluations, pairwise
+        // mask anti-symmetry (+ committed pairwise seeds), and `ZkSignDisputeProofV4` proofs —
+        // NEVER opens or reconstructs `masked_z`, `v_pub`, or `z`!
+        let culprits = identify_culprits_from_dispute_packets(
+            transcript,
+            pub_bundle,
+            signer_set,
+            slot_idx,
+            msg,
+            ctx,
+            &roster_pks,
+            &dispute_packets,
+        );
         let culprit = *culprits
             .first()
             .ok_or("DISPUTE_INVALID_SHARE_MISSING_CULPRIT")?;
@@ -1858,19 +1781,18 @@ pub fn run_aead_online_sign_attempt_with_identities(
             .s1_poseidon_commitments
             .get(&culprit)
             .ok_or("MISSING_CULPRIT_PUBLIC_S1_COMMITMENT")?;
-        let mut h = Sha3_256::new();
-        if let Some(pkt) = dispute_packets.get(&culprit) {
-            h.update(pkt.signed_bundle.canonical_digest());
-        }
+        let observed_share_digest = dispute_packets
+            .get(&culprit)
+            .map(|pkt| pkt.attestation.signing_digest())
+            .unwrap_or([0u8; 32]);
         return Ok((
             SignAttemptOutcome::Dispute(ThresholdDisputeEvidence::InvalidShare {
                 culprit,
                 bundle_id: pub_bundle.bundle_id,
                 slot_idx: slot_idx as u32,
                 expected_poseidon_commitment: expected_s1_com,
-                observed_share_digest: h.finalize().into(),
-                signed_bundles,
-                honest_dispute_responses,
+                observed_share_digest,
+                dispute_packets,
             }),
             wal_by_node,
         ));

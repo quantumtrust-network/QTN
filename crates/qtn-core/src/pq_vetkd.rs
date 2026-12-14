@@ -2691,26 +2691,12 @@ pub fn generate_transport_keypair<R: Rng>(
     let mut xofa = ha.finalize_xof();
     let a_base: [PolyMp12; VETKD_K_TPK] = core::array::from_fn(|_| sample_uniform_poly_xof(&mut xofa));
 
-    // Notice `U = A_tpk^T r + e_U` and `V_m = (B_tpk_blk)^T r + e_V + Delta y`:
-    // For `<U, s_tpk> ≈ <r, B_tpk_blk>` so `V - <U, s_tpk>` cancels `r`, we set:
-    // `B_blk[m] = sum_l A_mat[m][l] * s_tpk[l] + e_tpk[m]` (`B_tpk = A_tpk * S_tpk + E_tpk` where
-    // each block `blk` uses the SAME `a_base` and independent block key or `B_blk(Y) = a^*(Y) s_blk(Y)`!).
-    // Even cleaner: `s_tpk ∈ R_ternary^8` is ONE 8-poly vector (`16` nonzeros total!),
-    // `a_mat = expand_rlwe2048_block_8x8(&a_base)` (`8 x 8`):
-    // Wait: `U[k] = sum_l a_mat[l][k] * r[l] + e_U[k]` (`U = a_mat^T r + e_U`), AND
-    // `V[j] = sum_l b_mat[l][j] * r[l] + e_V[j] + Delta * y[j]` (`V = b_mat^T r + e_V + Delta y`)!
-    // If `b_base(Y) = a_base(Y) * s_tpk(Y) + e_base(Y)` (`ONE` 8-poly block repeated/tweaked? Wait:
-    // if `b_base = a_base * s_tpk + e_base`, then `b_mat = a_mat * S_mat + E_mat`!),
-    // let's check `(b_mat^T r)[m]` vs `<U, s_col_m>`:
-    // `b_mat[l][m] = sum_k a_mat[l][k] * S_mat[k][m] + E_mat[l][m]`!
-    // Check ring multiplication associativity `(a_base(Y) * s_blk(Y)) * r(Y) = a_base(Y) * (s_blk(Y) * r(Y))`!
-    // YES!! Multiplication in the commutative ring `\mathcal{R}_Q = Z_Q[Y]/(Y^2048 + 1)` IS ASSOCIATIVE & COMMUTATIVE!
-    // Specifically: in `expand_rlwe2048_block_8x8(&p)`, `mat(p)^T * r` IS the vector of coefficients of `p(Y) * r(Y)`!
-    // Check `(mat(p)^T * r)[m] = sum_l mat(p)[l][m] * r[l]`:
-    //   `sum_{l <= m} p_{m - l} r_l + X sum_{l > m} p_{8 + m - l} r_l = (p(Y) * r(Y))_m`!!
-    // Therefore:
-    // - `U(Y) = a_base(Y) * r(Y) + e_U(Y)` (`U = a_mat^T r + e_U`)!
-    // - Set `b_blk(Y) = a_base(Y) * s_blk(Y) + e_blk(Y)` for `blk in 0..11` (where `s_blk(Y)` is derived deterministically from ONE 32-byte `tsk_seed` — OR `s_blk(Y) = s_tpk(Y)`? Wait: if all 11 blocks used the exact same `a_base` AND same `s_tpk`, `b_0 - b_1 = e_0 - e_1` would leak `e_0 - e_1`! Using `s_blk(Y)` derived per block `blk = 0..11` from `secret_seed` gives 11 completely independent Ring-LWE instances `(a_base, b_blk = a_base * s_blk + e_blk)`!!)!
+    // Ring-LWE transport key layout over `\mathcal{R}_Q = Z_Q[Y]/(Y^2048 + 1)` (`VK-02`, `X-04`):
+    // In `expand_rlwe2048_block_8x8(&p)`, `(mat(p)^T * r)[m] = (p(Y) * r(Y))_m`. By commutativity
+    // and associativity in `\mathcal{R}_Q`, setting `U(Y) = a_base(Y) * r(Y) + e_U(Y)` and
+    // `b_blk(Y) = a_base(Y) * s_blk(Y) + e_blk(Y)` for each block `blk in 0..VETKD_TPK_BLOCKS`
+    // with independent dense ternary `(s_blk, e_blk)` yields 11 independent Ring-LWE instances
+    // satisfying `V_blk(Y) - U(Y) * s_blk(Y) = Delta * y_blk(Y) + e_V(Y) + r(Y) * e_blk(Y) - e_U(Y) * s_blk(Y)`.
     let mut b_polys = Vec::with_capacity(VETKD_TPK_BLOCKS * VETKD_K_TPK);
     let s0 = sample_dense_ternary_2048(&secret_seed, b"QTN-VETKD-TPK-S-V4|", 0);
     for blk in 0..VETKD_TPK_BLOCKS {

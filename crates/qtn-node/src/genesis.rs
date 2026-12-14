@@ -279,6 +279,7 @@ impl PublicGenesis {
             t0: [Poly::ZERO; K],
             key_slot_tag: qtn_core::committee::ThresholdKeySlot::Ica.tag_byte(),
             s1_poseidon_commitments: BTreeMap::new(),
+            pairwise_seed_commitments: BTreeMap::new(),
         };
         let trust = Trust {
             validator_count: validators.len(),

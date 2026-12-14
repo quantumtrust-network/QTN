@@ -634,8 +634,13 @@ pub fn run_aead_presig_bundle_ceremony_with_identities(
 
     let mut hs_txs = BTreeMap::new();
     let mut hs_rxs = BTreeMap::new();
-    let mut frame_txs = BTreeMap::new();
-    let mut frame_rxs = BTreeMap::new();
+    let mut inbox_txs = BTreeMap::new();
+    let mut inbox_rxs = BTreeMap::new();
+    for &b in participants {
+        let (itx, irx) = mpsc::channel::<AeadRoundFrame>();
+        inbox_txs.insert(b, itx);
+        inbox_rxs.insert(b, irx);
+    }
     for &a in participants {
         for &b in participants {
             if a == b {
@@ -644,9 +649,6 @@ pub fn run_aead_presig_bundle_ceremony_with_identities(
             let (htx, hrx) = mpsc::channel::<MpcAeadHandshakeMsg>();
             hs_txs.insert((a, b), htx);
             hs_rxs.insert((a, b), hrx);
-            let (ftx, frx) = mpsc::channel::<AeadRoundFrame>();
-            frame_txs.insert((a, b), ftx);
-            frame_rxs.insert((a, b), frx);
         }
     }
 
@@ -655,22 +657,29 @@ pub fn run_aead_presig_bundle_ceremony_with_identities(
 
     std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(m);
-        for &my_id in participants {
+        for (my_idx, &my_id) in participants.iter().enumerate() {
             let local_ident = privs.remove(&my_id).unwrap();
             let pubs_map = &pubs_shared;
             let roster = &roster_vec;
             let mut my_hs_tx = BTreeMap::new();
             let mut my_hs_rx = BTreeMap::new();
-            let mut my_ftx = BTreeMap::new();
-            let mut my_frx = BTreeMap::new();
+            let my_ftx: Vec<Option<mpsc::Sender<AeadRoundFrame>>> = participants
+                .iter()
+                .map(|&peer| {
+                    if peer == my_id {
+                        None
+                    } else {
+                        Some(inbox_txs[&peer].clone())
+                    }
+                })
+                .collect();
+            let my_inbox_rx = inbox_rxs.remove(&my_id).unwrap();
             for &peer in participants {
                 if peer == my_id {
                     continue;
                 }
                 my_hs_tx.insert(peer, hs_txs.remove(&(my_id, peer)).unwrap());
                 my_hs_rx.insert(peer, hs_rxs.remove(&(peer, my_id)).unwrap());
-                my_ftx.insert(peer, frame_txs.remove(&(my_id, peer)).unwrap());
-                my_frx.insert(peer, frame_rxs.remove(&(peer, my_id)).unwrap());
             }
 
             handles.push(scope.spawn(move || -> Result<AeadParticipantBundleOut, String> {
@@ -699,9 +708,11 @@ pub fn run_aead_presig_bundle_ceremony_with_identities(
                     pendings.insert(peer, pend);
                 }
                 sleep_rtt(&mut aead_rounds);
-                let mut links = BTreeMap::new();
+                let mut links: Vec<Option<crate::aead_channel::MpcAeadLink>> =
+                    Vec::with_capacity(m);
                 for &peer in roster {
                     if peer == my_id {
+                        links.push(None);
                         continue;
                     }
                     let incoming = my_hs_rx[&peer].recv().map_err(|_| "HS_RECV_ERR")?;
@@ -711,48 +722,91 @@ pub fn run_aead_presig_bundle_ceremony_with_identities(
                         &pubs_map[&peer],
                         &incoming,
                     )?;
-                    links.insert(peer, link);
+                    links.push(Some(link));
                 }
 
                 let mut seq_round_no = 0u64;
-                // Pre-reserve exact 128-way bit-sliced Replicated-PRSS Beaver capacity (`~20.8M`
-                // gates for 9-of-13 via `8191*H` Mersenne fold + Zero-Gate One-Hot selection) so
+                let mut early_frames: Vec<AeadRoundFrame> = Vec::new();
+                // Pre-reserve exact 128-way bit-sliced Replicated-PRSS Beaver capacity (`~22.0M`
+                // gates for 9-of-13 via `8191*H` Mersenne fold + Parallel 3-way Sklansky) so
                 // the 16-slot HighBits circuit executes with 0 mid-circuit refills!
                 let k_dealers = (f + 1).min(7);
-                let est_gates = ((k_dealers.saturating_sub(2)) * 26 + 145)
+                let est_gates = ((k_dealers.saturating_sub(2)) * 24 + 108)
                     * (PRESIG_BUNDLE_SLOTS_V3 * (L + K) * 256)
-                    + 450 * (PRESIG_BUNDLE_SLOTS_V3 * K * 256);
-                let mut engine = AeadActorMpcEngine::bootstrap(
+                    + 565 * (PRESIG_BUNDLE_SLOTS_V3 * K * 256);
+                let mut engine = AeadActorMpcEngine::bootstrap_with_max_words(
                     my_id,
                     roster,
                     f,
                     est_gates,
-                    |phase, per_peer| {
+                    65_536,
+                    |phase, mut per_peer| {
                         seq_round_no += 1;
                         let rno = seq_round_no;
                         let mut out_map = BTreeMap::new();
-                        for (target, bytes) in per_peer {
-                            if target == my_id {
-                                out_map.insert(my_id, Zeroizing::new(bytes));
-                                continue;
-                            }
-                            let frame = links
-                                .get_mut(&target)
+                        if let Some(self_bytes) = per_peer.remove(&my_id) {
+                            out_map.insert(my_id, Zeroizing::new(self_bytes));
+                        }
+                        // Cyclic Latin-square dispatch `(my_idx + step) % m` wakes all `m` actors
+                        // simultaneously on step 1 with zero receiver starvation:
+                        for step in 1..m {
+                            let p_idx = (my_idx + step) % m;
+                            let target = roster[p_idx];
+                            let bytes = per_peer.remove(&target).unwrap_or_default();
+                            let frame = links[p_idx]
+                                .as_mut()
                                 .unwrap()
-                                .seal_round_frame(rno, 21, phase, &bytes)?;
-                            my_ftx[&target].send(frame).map_err(|_| "AEAD_SEND_ERR")?;
+                                .seal_round_frame_owned(rno, 21, phase, bytes)?;
+                            my_ftx[p_idx]
+                                .as_ref()
+                                .unwrap()
+                                .send(frame)
+                                .map_err(|_| "AEAD_SEND_ERR")?;
                         }
                         sleep_rtt(&mut aead_rounds);
-                        for &peer in roster {
-                            if peer == my_id {
+                        // First-arrived, first-decrypted multiplexed MPSC receive eliminates
+                        // head-of-line blocking across heterogeneous P/E cores:
+                        let mut got = 0usize;
+                        let mut idx_e = 0usize;
+                        while idx_e < early_frames.len() {
+                            if early_frames[idx_e].round == rno {
+                                let frame = early_frames.swap_remove(idx_e);
+                                let sender = frame.sender;
+                                let p_idx = roster
+                                    .binary_search(&sender)
+                                    .map_err(|_| "UNKNOWN_FRAME_SENDER")?;
+                                if out_map.contains_key(&sender) {
+                                    return Err("DUPLICATE_PEER_ROUND_FRAME".into());
+                                }
+                                let pt = links[p_idx]
+                                    .as_mut()
+                                    .unwrap()
+                                    .open_round_frame_owned(rno, 21, phase, frame)?;
+                                out_map.insert(sender, pt);
+                                got += 1;
+                            } else {
+                                idx_e += 1;
+                            }
+                        }
+                        while got < m - 1 {
+                            let frame = my_inbox_rx.recv().map_err(|_| "AEAD_RECV_ERR")?;
+                            if frame.round > rno {
+                                early_frames.push(frame);
                                 continue;
                             }
-                            let frame = my_frx[&peer].recv().map_err(|_| "AEAD_RECV_ERR")?;
-                            let pt = links
-                                .get_mut(&peer)
+                            let sender = frame.sender;
+                            let p_idx = roster
+                                .binary_search(&sender)
+                                .map_err(|_| "UNKNOWN_FRAME_SENDER")?;
+                            if p_idx == my_idx || out_map.contains_key(&sender) {
+                                return Err("INVALID_OR_DUPLICATE_PEER_ROUND_FRAME".into());
+                            }
+                            let pt = links[p_idx]
+                                .as_mut()
                                 .unwrap()
-                                .open_round_frame(rno, 21, phase, &frame)?;
-                            out_map.insert(peer, pt);
+                                .open_round_frame_owned(rno, 21, phase, frame)?;
+                            out_map.insert(sender, pt);
+                            got += 1;
                         }
                         Ok(out_map)
                     },
@@ -814,60 +868,68 @@ pub fn run_aead_presig_bundle_ceremony_with_identities(
                 drop(y_deg_target);
                 drop(rw_fq);
 
-                // 3. Open ONLY public `\Delta_w = (w - R_w) mod Q` (Reed-Solomon degree-`f` verified!)
-                //    + per-slot `Poseidon2KoalaBear` nonce commitments (`0.0` bits of `w_0` leaked, `T05`).
-                let delta_and_comm_rows = engine.broadcast_vec(&w_minus_rw_bytes)?;
-                w_minus_rw_bytes.zeroize();
-
-                let mut delta_shares_d: Vec<Vec<i32>> = Vec::with_capacity(m);
+                // 3. Zero-`w_0`-leakage Sklansky `HighBits((S_w + \Delta_w) mod Q)` (`T05`),
+                //    piggybacking Reed-Solomon degree-`f` verified `\Delta_w = (w - R_w) mod Q`
+                //    + per-slot `Poseidon2KoalaBear` nonce commitments onto the 1-RTT `8191*H`
+                //    Mersenne fold + Cross-Party Hardware `GF(2^128)` Pre-Open `dZK` Gate (`T06`)!
                 let mut nonce_poseidon_commitments: Vec<BTreeMap<NodeId, [u8; 32]>> =
                     (0..PRESIG_BUNDLE_SLOTS_V3)
                         .map(|_| BTreeMap::new())
                         .collect();
                 let mut per_node_commit_roots = Vec::with_capacity(m);
-
-                for (p_idx, row) in delta_and_comm_rows.iter().enumerate() {
-                    let peer = roster[p_idx];
-                    let mut d_vec = Vec::with_capacity(w_total);
-                    for chunk in row[..3 * w_total].chunks_exact(3) {
-                        let v = (chunk[0] as i32)
-                            | ((chunk[1] as i32) << 8)
-                            | ((chunk[2] as i32) << 16);
-                        if v >= Q {
-                            return Err("NON_CANONICAL_DELTA_W_SHARE".into());
-                        }
-                        d_vec.push(v);
-                    }
-                    delta_shares_d.push(d_vec);
-
-                    let comm_slice = &row[3 * w_total..];
-                    let mut peer_comms = Vec::with_capacity(PRESIG_BUNDLE_SLOTS_V3);
-                    for s in 0..PRESIG_BUNDLE_SLOTS_V3 {
-                        let c: [u8; 32] = comm_slice[s * 32..(s + 1) * 32].try_into().unwrap();
-                        nonce_poseidon_commitments[s].insert(peer, c);
-                        peer_comms.push(c);
-                    }
-                    per_node_commit_roots.push(ByteArray::new(compute_node_bundle_commit_root(
-                        transcript.key_slot_tag,
-                        exec_epoch,
-                        bundle_id,
-                        peer,
-                        &peer_comms,
-                    )));
-                }
-                let delta_w_i32 = engine.fq_ctx.open_degree_d(&delta_shares_d)?;
-                let delta_w_u32: Vec<u32> =
-                    delta_w_i32.into_iter().map(|v| mod_q(v as i64) as u32).collect();
-
-                // 4. Zero-`w_0`-leakage Sklansky `HighBits((S_w + \Delta_w) mod Q)` (`T05`) +
-                //    Cross-Party Hardware `GF(2^128)` SPDZ MAC Sacrifice Gate (`T06`)!
                 let num_dealers = engine.num_dealers;
                 let is_core = engine.is_core();
-                let w1_bit_planes = engine.reconstruct_sum_high_bits_mod_q(
+                let expected_row_len = 3 * w_total + PRESIG_BUNDLE_SLOTS_V3 * 32;
+                let w1_bit_planes = engine.reconstruct_sum_high_bits_mod_q_with_delta_bcast(
                     &s_w_bits_26,
                     num_dealers,
-                    &delta_w_u32,
+                    w_total,
+                    &w_minus_rw_bytes,
+                    |fq_ctx, delta_and_comm_rows| {
+                        let mut delta_shares_d: Vec<Vec<i32>> = Vec::with_capacity(m);
+                        for (p_idx, row) in delta_and_comm_rows.iter().enumerate() {
+                            if row.len() != expected_row_len {
+                                return Err("INVALID_DELTA_AND_COMM_ROW_LEN".into());
+                            }
+                            let peer = roster[p_idx];
+                            let mut d_vec = Vec::with_capacity(w_total);
+                            for chunk in row[..3 * w_total].chunks_exact(3) {
+                                let v = (chunk[0] as i32)
+                                    | ((chunk[1] as i32) << 8)
+                                    | ((chunk[2] as i32) << 16);
+                                if v >= Q {
+                                    return Err("NON_CANONICAL_DELTA_W_SHARE".into());
+                                }
+                                d_vec.push(v);
+                            }
+                            delta_shares_d.push(d_vec);
+
+                            let comm_slice = &row[3 * w_total..];
+                            let mut peer_comms = Vec::with_capacity(PRESIG_BUNDLE_SLOTS_V3);
+                            for s in 0..PRESIG_BUNDLE_SLOTS_V3 {
+                                let c: [u8; 32] =
+                                    comm_slice[s * 32..(s + 1) * 32].try_into().unwrap();
+                                nonce_poseidon_commitments[s].insert(peer, c);
+                                peer_comms.push(c);
+                            }
+                            per_node_commit_roots.push(ByteArray::new(
+                                compute_node_bundle_commit_root(
+                                    transcript.key_slot_tag,
+                                    exec_epoch,
+                                    bundle_id,
+                                    peer,
+                                    &peer_comms,
+                                ),
+                            ));
+                        }
+                        let delta_w_i32 = fq_ctx.open_degree_d(&delta_shares_d)?;
+                        Ok(delta_w_i32
+                            .into_iter()
+                            .map(|v| mod_q(v as i64) as u32)
+                            .collect())
+                    },
                 )?;
+                w_minus_rw_bytes.zeroize();
                 drop(s_w_bits_26);
 
                 let w1_refs: [&PackedShareBits; 4] = [
@@ -925,17 +987,19 @@ pub fn run_aead_presig_bundle_ceremony_with_identities(
 
                 for (p_idx, sig_bytes) in in_sigs.iter().enumerate() {
                     let peer = roster[p_idx];
-                    let raw_sig: [u8; qtn_core::ring::SIG_BYTES] = sig_bytes
-                        .as_slice()
-                        .try_into()
-                        .map_err(|_| "INVALID_MANIFEST_SIG_LEN".to_string())?;
-                    let pk = fips204::ml_dsa_65::PublicKey::try_from_bytes(
-                        *pubs_map[&peer].auth_pk,
-                    )
-                    .map_err(|_| "INVALID_PEER_PK".to_string())?;
-                    use fips204::traits::{SerDes, Verifier};
-                    if !pk.verify(&freeze_digest, &raw_sig, MANIFEST_ATTEST_CTX) {
-                        return Err(format!("MANIFEST_ATTESTATION_VERIFY_FAILED:{peer}"));
+                    if p_idx != my_idx {
+                        let raw_sig: [u8; qtn_core::ring::SIG_BYTES] = sig_bytes
+                            .as_slice()
+                            .try_into()
+                            .map_err(|_| "INVALID_MANIFEST_SIG_LEN".to_string())?;
+                        let pk = fips204::ml_dsa_65::PublicKey::try_from_bytes(
+                            *pubs_map[&peer].auth_pk,
+                        )
+                        .map_err(|_| "INVALID_PEER_PK".to_string())?;
+                        use fips204::traits::{SerDes, Verifier};
+                        if !pk.verify(&freeze_digest, &raw_sig, MANIFEST_ATTEST_CTX) {
+                            return Err(format!("MANIFEST_ATTESTATION_VERIFY_FAILED:{peer}"));
+                        }
                     }
                     manifest
                         .quorum_attestation_sigs

@@ -9,9 +9,9 @@ pub mod dkg;
 pub mod fast_plane;
 pub mod identity;
 pub mod light_client;
+pub mod bitsliced_mpc;
 pub mod mtc_plants;
 pub mod orders;
-pub mod p2p_mpc;
 pub mod p2p_node;
 pub mod pki_chain;
 pub mod pq_vetkd;
@@ -298,10 +298,17 @@ mod tests {
         assert!(chain.p2p_cluster.suspected_replicas().contains(&3));
 
         // 2. A refill while replica 3 is suspected skips it and records the 12 holders.
+        //    (If all 16 slots of the first refilled bundle happen to reject — ~3.05% probability —
+        //    both refilled bundles are popped; run one more sign so at least 1 refilled bundle
+        //    remains queued for deterministic inspection.)
         chain.public_bundle_queue.clear();
         chain.presig_holders.clear();
         let (sig, _) = chain.p2p_threshold_sign(&preferred, b"tbs-2").unwrap();
         assert!(ica_pk.verify(b"tbs-2", &sig, b""));
+        if chain.presig_holders.is_empty() {
+            let (sig2b, _) = chain.p2p_threshold_sign(&preferred, b"tbs-2b").unwrap();
+            assert!(ica_pk.verify(b"tbs-2b", &sig2b, b""));
+        }
         assert!(!chain.presig_holders.is_empty());
         assert!(chain.presig_holders.values().all(|h| h.len() == 12 && !h.contains(&3)));
 
@@ -366,6 +373,40 @@ mod tests {
             err.contains("THRESHOLD_SIGN_EXHAUSTED") || err.contains("PRESIG_PROVISIONING_FAILED"),
             "{err}"
         );
+    }
+
+    /// `TS-07` regression: when a preferred quorum member poisons its online share, the zero-`z`
+    /// `ZkSignDisputeProofV4` dispute ceremony deterministically attributes the culprit,
+    /// permanently quarantines it on `NetworkedP2pCluster`, records the slashable report, drops
+    /// the tainted bundle, and automatically completes signing on a clean alternate `t`-subset.
+    #[test]
+    fn test_ts07_poisoned_replica_is_quarantined_and_threshold_signing_recovers() {
+        let (mut chain, _) = boot_test_sovereign_chain();
+        let ica_pk = ml_dsa_65::PublicKey::try_from_bytes(chain.ica_transcript.pk_bytes).unwrap();
+        let preferred: Vec<NodeId> = (1..=9).collect();
+
+        // Poison replica #4's slot-0 online response share by `+500_000` (outside carry envelope):
+        chain
+            .p2p_cluster
+            .set_test_replica_share_poison(4, Some(500_000))
+            .unwrap();
+
+        let (sig1, _) = chain
+            .p2p_threshold_sign(&preferred, b"ts07-auto-recover-1")
+            .expect("must quarantine poisoned replica #4 and auto-recover on {1..=3, 5..=10}");
+        assert!(ica_pk.verify(b"ts07-auto-recover-1", &sig1, b""));
+        assert_eq!(chain.p2p_cluster.quarantined_replicas(), [4].into());
+        let reports = chain.p2p_cluster.take_faulty_signing_shares();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].0, 4, "attributed culprit must be replica #4");
+
+        // Subsequent signing calls automatically skip permanently quarantined replica #4 without
+        // triggering another dispute round (`take_faulty_signing_shares()` remains empty):
+        let (sig2, _) = chain
+            .p2p_threshold_sign(&preferred, b"ts07-auto-recover-2")
+            .expect("quarantined replica #4 must stay excluded on subsequent calls");
+        assert!(ica_pk.verify(b"ts07-auto-recover-2", &sig2, b""));
+        assert!(chain.p2p_cluster.take_faulty_signing_shares().is_empty());
     }
 
     /// vetKD derivation survives unreachable replicas on both paths: the gateway call and the

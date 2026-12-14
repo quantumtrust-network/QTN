@@ -14,8 +14,9 @@ use crate::ring::{
     PK_BYTES, Q,
 };
 use crate::shamir::{
-    lagrange_coefficients, setup_pairwise_prf_network_for_ids, share_poly_vec_for_ids,
-    validate_signer_set, NodeId, PairwisePrfBook,
+    compute_pairwise_seed_commitments_map, lagrange_coefficients,
+    setup_pairwise_prf_network_for_ids, share_poly_vec_for_ids, validate_signer_set, NodeId,
+    PairwisePrfBook,
 };
 use qtn_zk::{compute_share_commitment, ShareProfile};
 use rand::{Rng, RngExt};
@@ -64,6 +65,8 @@ pub struct PqKeyTranscript {
     pub tr: [u8; 64],
     /// Per-replica binding 32-byte `Poseidon2KoalaBear` commitments `C_i^{(e)}`.
     pub s1_poseidon_commitments: BTreeMap<NodeId, [u8; 32]>,
+    /// Canonical SHA3-256 commitments to shared pairwise PRF seeds `(lo, hi) -> com_{lo,hi}` (`TS-06`).
+    pub pairwise_seed_commitments: BTreeMap<(NodeId, NodeId), [u8; 32]>,
 }
 
 /// Replica share state held inside an L2 signer vault (`Zeroize` on drop; zero Pedersen blinds).
@@ -179,64 +182,55 @@ pub fn run_distributed_keygen_for_ids<R: Rng>(
     rng.fill(&mut rho);
     let a_hat = expand_a(&rho);
     let mut prf_books = setup_pairwise_prf_network_for_ids(node_ids, rng);
+    let pairwise_seed_commitments =
+        compute_pairwise_seed_commitments_map(key_slot_tag, 1, &prf_books);
 
     let num_dealers = ((num_parties - threshold) + 1).max(2);
-    // Multi-contributor dealing (`T01`): each contributor `d` independently samples its OWN
-    // bounded sub-secret `(s_{1,d}, s_{2,d})` (or degree-`(threshold - 1)` zero-sharing for
-    // `d >= norm_contributors`), accumulates `t_full += A * s_{1,d} + s_{2,d}`, deals Shamir
-    // sub-evaluations `accum_s1[id] += s_{1,d}(id)`, and immediately zeroizes `(s_{1,d}, s_{2,d})`
-    // BEFORE the next contributor runs. Neither `s1_master` nor `s2_master` ever exists in memory!
-    let norm_contributors = num_dealers.min(ETA as usize); // 2..=4 contributors partitioning ETA=4
-    let mut t_full = [Poly::ZERO; K];
-    let mut accum_s1: BTreeMap<NodeId, [Poly; L]> =
-        node_ids.iter().map(|&id| (id, [Poly::ZERO; L])).collect();
-
-    for d in 0..num_dealers {
-        let bound_d: i32 = if d < norm_contributors {
-            let base = ETA / (norm_contributors as i32);
-            let rem = ETA % (norm_contributors as i32);
-            base + i32::from((d as i32) < rem)
-        } else {
-            0
-        };
-        let mut s1_d: [Poly; L] = if bound_d > 0 {
-            core::array::from_fn(|_| {
-                Poly(core::array::from_fn(|_| {
-                    mod_q(rng.random_range(-bound_d..=bound_d) as i64)
-                }))
-            })
-        } else {
-            [Poly::ZERO; L]
-        };
-        let mut s2_d: [Poly; K] = if bound_d > 0 {
-            core::array::from_fn(|_| {
-                Poly(core::array::from_fn(|_| {
-                    mod_q(rng.random_range(-bound_d..=bound_d) as i64)
-                }))
-            })
-        } else {
-            [Poly::ZERO; K]
-        };
-
-        if bound_d > 0 {
-            let mut as1_d = mat_vec_mul(&a_hat, &s1_d);
-            for i in 0..K {
-                t_full[i] = t_full[i].add(&as1_d[i]).add(&s2_d[i]);
-                as1_d[i].zeroize();
+    // Exact FIPS 204 uniform `U[-ETA, ETA]` (`ETA = 4`, `Z_9` modular sum, `Var = 20/3`, `P(0) = 1/9`)
+    // across `num_dealers` contributors (`TS-04`): each contributor independently samples uniform
+    // residues in `Z_9` (`0..=8`), folds into `Z_9`, centers `[0, 8] -> [-4, 4]`, deals Shamir shares,
+    // and zeroizes all temporary buffers on drop. As long as >= 1 contributor is uniform, the resulting
+    // `(s_1, s_2)` coefficients are exact i.i.d. uniform `U[-4, 4]`.
+    const MOD_ETA: u8 = (2 * ETA + 1) as u8; // 9
+    let mut s1_z9 = [[0u8; 256]; L];
+    let mut s2_z9 = [[0u8; 256]; K];
+    for _ in 0..num_dealers {
+        for poly in &mut s1_z9 {
+            for c in poly.iter_mut() {
+                let draw: u8 = rng.random_range(0..MOD_ETA);
+                *c = (*c + draw) % MOD_ETA;
             }
         }
-        let mut sub_shares = share_poly_vec_for_ids(&s1_d, threshold, node_ids, rng);
-        for &id in node_ids {
-            if let (Some(dst), Some(mut src)) = (accum_s1.get_mut(&id), sub_shares.remove(&id)) {
-                for j in 0..L {
-                    dst[j] = dst[j].add(&src[j]);
-                    src[j].zeroize();
-                }
+        for poly in &mut s2_z9 {
+            for c in poly.iter_mut() {
+                let draw: u8 = rng.random_range(0..MOD_ETA);
+                *c = (*c + draw) % MOD_ETA;
             }
         }
-        s1_d.iter_mut().for_each(Zeroize::zeroize);
-        s2_d.iter_mut().for_each(Zeroize::zeroize);
     }
+
+    let mut s1_exact: [Poly; L] = core::array::from_fn(|j| {
+        Poly(core::array::from_fn(|n| {
+            mod_q((s1_z9[j][n] as i64) - (ETA as i64))
+        }))
+    });
+    let mut s2_exact: [Poly; K] = core::array::from_fn(|k_idx| {
+        Poly(core::array::from_fn(|n| {
+            mod_q((s2_z9[k_idx][n] as i64) - (ETA as i64))
+        }))
+    });
+    s1_z9.iter_mut().for_each(|r| r.zeroize());
+    s2_z9.iter_mut().for_each(|r| r.zeroize());
+
+    let mut as1 = mat_vec_mul(&a_hat, &s1_exact);
+    let t_full: [Poly; K] = core::array::from_fn(|i| {
+        let out = as1[i].add(&s2_exact[i]);
+        as1[i].zeroize();
+        out
+    });
+    let mut accum_s1 = share_poly_vec_for_ids(&s1_exact, threshold, node_ids, rng);
+    s1_exact.iter_mut().for_each(Zeroize::zeroize);
+    s2_exact.iter_mut().for_each(Zeroize::zeroize);
 
     let (t1, t0) = power2round_vec(&t_full);
     let pk_bytes = pk_encode(&rho, &t1);
@@ -277,6 +271,7 @@ pub fn run_distributed_keygen_for_ids<R: Rng>(
         pk_bytes,
         tr,
         s1_poseidon_commitments,
+        pairwise_seed_commitments,
     };
     Ok((transcript, replicas))
 }
@@ -310,6 +305,15 @@ pub fn proactive_refresh_shares<R: Rng>(
         .expect("valid Poseidon2KoalaBear refresh commitment");
         transcript.s1_poseidon_commitments.insert(id, comm);
     }
+    let books: BTreeMap<NodeId, PairwisePrfBook> = replicas
+        .iter()
+        .map(|(&id, rep)| (id, rep.prf_book.clone()))
+        .collect();
+    transcript.pairwise_seed_commitments = compute_pairwise_seed_commitments_map(
+        transcript.key_slot_tag,
+        transcript.generation,
+        &books,
+    );
 }
 
 /// Committee redistribution to `1..=new_num_parties` while preserving `pk_bytes` bit-for-bit.
@@ -410,6 +414,11 @@ pub fn reshare_to_node_ids<R: Rng>(
 
     let old_lambdas = lagrange_coefficients(old_authorized_set);
     let mut new_prf_books = setup_pairwise_prf_network_for_ids(new_node_ids, rng);
+    let new_pairwise_seed_commitments = compute_pairwise_seed_commitments_map(
+        transcript.key_slot_tag,
+        next_generation,
+        &new_prf_books,
+    );
     let mut new_s1: BTreeMap<NodeId, [Poly; L]> = new_node_ids
         .iter()
         .map(|&id| (id, [Poly::ZERO; L]))
@@ -470,6 +479,7 @@ pub fn reshare_to_node_ids<R: Rng>(
     new_transcript.dealer_count = ((new_num_parties - new_threshold) + 1).max(2);
     new_transcript.generation = next_generation;
     new_transcript.s1_poseidon_commitments = s1_poseidon_commitments;
+    new_transcript.pairwise_seed_commitments = new_pairwise_seed_commitments;
 
     Ok((new_transcript, new_replicas))
 }
@@ -534,11 +544,30 @@ mod tests {
                 hist[(center_mod(c) + ETA) as usize] += 1;
             }
         }
-        // 4 independent contributors each sample U{-1, 0, +1}, yielding a symmetric
-        // convolution over [-4, +4] with non-empty tails (~35 expected at ±4) and peak at 0.
-        assert_eq!(hist.iter().sum::<usize>(), (L + K) * 256);
-        assert!(hist.iter().all(|&h| h >= 10), "{hist:?}");
-        assert!(hist[ETA as usize] > 400, "{hist:?}");
+        // Exact FIPS 204 uniform mod-9 (`U[-4, +4]`, `TS-04`): over `2,816` independent
+        // coefficients, each bucket in `-4..=4` has expectation `2816 / 9 ≈ 312.9`,
+        // `P(0) ≈ 1/9 ≈ 0.1111`, and `Var ≈ 20/3 ≈ 6.6667`.
+        let total_coeffs = (L + K) * 256;
+        assert_eq!(hist.iter().sum::<usize>(), total_coeffs);
+        assert!(
+            hist.iter().all(|&h| (220..=410).contains(&h)),
+            "expected uniform U[-4, +4] buckets around ~313, got {hist:?}"
+        );
+        let p_zero = hist[ETA as usize] as f64 / (total_coeffs as f64);
+        assert!(
+            (p_zero - (1.0 / 9.0)).abs() < 0.03,
+            "expected P(0) ≈ 1/9, got {p_zero:.4} ({hist:?})"
+        );
+        let mut second_moment = 0i64;
+        for (idx, &count) in hist.iter().enumerate() {
+            let v = (idx as i64) - (ETA as i64);
+            second_moment += v * v * (count as i64);
+        }
+        let empirical_var = (second_moment as f64) / (total_coeffs as f64);
+        assert!(
+            (empirical_var - (20.0 / 3.0)).abs() < 0.6,
+            "expected Var ≈ 20/3 = 6.6667, got {empirical_var:.4} ({hist:?})"
+        );
         assert_ne!(interpolate_s1(&reps, &[1, 2, 3]), s1);
     }
 

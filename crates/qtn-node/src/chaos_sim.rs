@@ -76,7 +76,7 @@ use qtn_core::{
     ring::{compute_c_tilde, compute_mu, mod_q, sample_in_ball, Poly, L},
     shamir::{compute_pairwise_seed_commitment, inv_mod_q, lagrange_coefficients, NodeId},
     signer::{replica_create_single_slot_share, ThresholdSigShareBundle},
-    stash::{NonceSamplingMode, PqPreSignatureStash},
+    stash::{NoncePreprocessor as _, NonceSamplingMode},
     system_ops::SystemOp,
 };
 use qtn_zk::{
@@ -403,13 +403,14 @@ pub fn build_chaos_fixtures(seed: u64) -> Box<ChaosFixtures> {
     let disp_bundle_id = 42u64;
     let qset_9: Vec<NodeId> = (1..=9).collect();
     let tbs = b"qtn-chaos-64l1-13l2-tbs-cert";
-    let (pub_b, nonces_map) = PqPreSignatureStash::generate_bundle_with_id(
-        disp_bundle_id,
-        &ica_tr,
-        1,
-        NonceSamplingMode::UniformFipsBaseline,
-        &mut l2_rng,
-    );
+    let (pub_b, nonces_map) =
+        qtn_mpc::ProfileP2NoncePreprocessor::new(ThresholdKeySlot::Ica.tag_byte()).generate_bundle(
+            disp_bundle_id,
+            &ica_tr,
+            1,
+            NonceSamplingMode::UniformFipsBaseline,
+            &mut l2_rng,
+        );
     let mut nonce_salts: BTreeMap<NodeId, [u8; 32]> = BTreeMap::new();
     let mut nonce_comms: BTreeMap<NodeId, ByteArray<32>> = BTreeMap::new();
     for &id in &qset_9 {
@@ -1745,17 +1746,16 @@ mod tests {
         tr2.s1_poseidon_commitments = new_comms_e2.clone();
 
         let e2_qset: Vec<NodeId> = (1..=9).collect();
-        let mut stash = PqPreSignatureStash::new(target_ids_12.len());
+        let pre_e2 = qtn_mpc::ProfileP2NoncePreprocessor::new(ThresholdKeySlot::Ica.tag_byte());
         let mut selftest_sig = None;
-        for _ in 0..8 {
-            stash.replenish_bundle(
+        for try_bid in 1..=8u64 {
+            let (st_pub, st_nonces) = pre_e2.generate_bundle(
+                1900 + try_bid,
                 &tr2,
-                &e2_reps,
                 16,
                 NonceSamplingMode::MpcUniformDealerSum { num_dealers: 2 },
                 &mut rng,
             );
-            let (st_pub, st_nonces) = stash.consume_bundle().unwrap();
             for slot in 0..st_pub.bundle_width {
                 let shares: Vec<_> = e2_qset
                     .iter()
@@ -1820,7 +1820,7 @@ mod tests {
         // ---------------------------------------------------------------------
         let disp_bundle = 2002u64;
         let tbs2 = b"qtn-chaos-epoch2-9of12-dispute";
-        let (pub2, nonces2) = PqPreSignatureStash::generate_bundle_with_id(
+        let (pub2, nonces2) = pre_e2.generate_bundle(
             disp_bundle,
             &tr2,
             1,

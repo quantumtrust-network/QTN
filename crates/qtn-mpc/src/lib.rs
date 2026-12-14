@@ -723,17 +723,50 @@ mod tests {
             SignAttemptOutcome::Dispute(ThresholdDisputeEvidence::InvalidShare {
                 culprit,
                 expected_poseidon_commitment,
-                honest_dispute_responses,
+                dispute_packets,
                 ..
             }) => {
                 assert_eq!(culprit, 7);
                 assert_eq!(expected_poseidon_commitment, dkg.share_commitments[&7]);
-                // All 8 honest signers in `quorum_9 \ {7}` produced verified ZK SignDisputeAir proofs!
-                assert_eq!(honest_dispute_responses.len(), 8);
-                assert!(!honest_dispute_responses.contains_key(&7));
+                // All 8 honest signers in `quorum_9 \ {7}` produced verified zero-`z` `ZkSignDisputeProofV4` proofs!
+                let honest_proof_cnt = quorum_9
+                    .iter()
+                    .filter(|&&id| id != 7 && !dispute_packets[&id].zk_sign_dispute_proof.is_empty())
+                    .count();
+                assert_eq!(honest_proof_cnt, 8);
+                // Verify wire attestation contains zero 1280-coeff `masked_z` / `v_pub` polynomials (`TS-02`):
+                let att_bytes = cbor2::to_canonical_vec(&dispute_packets[&1].attestation).unwrap();
+                assert!(att_bytes.len() < 4_600, "got {} B", att_bytes.len());
             }
             other => panic!("expected Dispute(InvalidShare), got {other:?}"),
         }
+
+        //    (f) Malicious core party (#1) consistently modifying gate wire values (`TS-01`) ->
+        //        caught by Pre-Open `BGIN19` `dZK` check with ZERO output bits opened!
+        let gate_fault = OnlineFaultInjection {
+            corrupt_gate_output_nodes: BTreeSet::from([1]),
+            ..Default::default()
+        };
+        let gate_err = run_aead_online_sign_attempt(
+            "qtn-devnet-v3",
+            1,
+            0,
+            &dkg.transcript,
+            &dkg.replicas,
+            &b_try1.0,
+            &b_try1.1,
+            &quorum_9,
+            msg,
+            b"",
+            &gate_fault,
+            Duration::from_millis(400),
+            Duration::ZERO,
+        )
+        .expect_err("TS-01 consistent gate wire tampering MUST abort in Pre-Open dZK");
+        assert!(
+            gate_err.contains("DZK") || gate_err.contains("SECURITY_ABORT"),
+            "unexpected TS-01 abort reason: {gate_err}"
+        );
     }
 
     #[test]
@@ -1037,24 +1070,21 @@ mod tests {
             culprit: ps_culprit,
             bundle_id: ps_bid,
             slot_idx: ps_slot,
-            signed_bundles,
-            honest_dispute_responses,
+            dispute_packets,
             ..
         }) = ps_outcome
         else {
             panic!("expected InvalidShare, got {ps_outcome:?}");
         };
         assert_eq!(ps_culprit, 5);
-        let mut exonerated_openings = BTreeMap::new();
-        let mut exonerated_proofs = BTreeMap::new();
         let mut pair_seeds_with_culprit = BTreeMap::new();
-        for (&hid, (op, prf)) in &honest_dispute_responses {
-            exonerated_openings.insert(hid, op.clone());
-            exonerated_proofs.insert(hid, ByteBuf::from(prf.clone()));
-            pair_seeds_with_culprit.insert(
-                hid,
-                ByteArray::new(*dkg.replicas[&hid].prf_book.peer_seed(ps_culprit).unwrap()),
-            );
+        for &hid in &q2 {
+            if hid != ps_culprit {
+                pair_seeds_with_culprit.insert(
+                    hid,
+                    ByteArray::new(*dkg.replicas[&hid].prf_book.peer_seed(ps_culprit).unwrap()),
+                );
+            }
         }
         let nonce_comms_q2: BTreeMap<NodeId, ByteArray<32>> = q2
             .iter()
@@ -1076,9 +1106,7 @@ mod tests {
                 b_ps.public_bundle.slots_w1_encoded[ps_slot as usize].to_vec(),
             ),
             nonce_commitments: nonce_comms_q2,
-            signed_bundles,
-            exonerated_openings,
-            exonerated_proofs,
+            dispute_packets,
             pair_seeds_with_culprit,
         };
         let tx_slash_ps = sign_passkey_tx(

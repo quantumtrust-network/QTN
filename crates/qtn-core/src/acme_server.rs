@@ -3613,6 +3613,7 @@ impl PersistedCommitteeTranscriptCbor {
                 .into_iter()
                 .map(|(id, com)| (id, *com))
                 .collect(),
+            pairwise_seed_commitments: BTreeMap::new(),
         })
     }
 }

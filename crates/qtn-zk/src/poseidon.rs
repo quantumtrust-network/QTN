@@ -73,6 +73,10 @@ pub const DOMAIN_SUBSHARE_COM: u32 = ascii_tag4(b"QSUB");
 pub const DOMAIN_NONCE_COM: u32 = ascii_tag4(b"QNON");
 /// Domain tag for `SignDisputeAir` negacyclic quotient commitments `C_Q` (`"QSGQ"`).
 pub const DOMAIN_SIGN_QUOT_COM: u32 = ascii_tag4(b"QSGQ");
+/// Domain tag for zero-`z`-leakage `ZkSignDisputeProofV4` partial response commitments `V_i^(b,s)` (`"QSGV"`).
+pub const DOMAIN_SIGN_V_COM: u32 = ascii_tag4(b"QSGV");
+/// Domain tag for zero-`z`-leakage `ZkSignDisputeProofV4` uniform blinder commitments `B_i^(b,s)` (`"QSGB"`).
+pub const DOMAIN_SIGN_BLIND_COM: u32 = ascii_tag4(b"QSGB");
 pub const DOMAIN_MP12_TRAP_COM: u32 = ascii_tag4(b"QVTR");
 pub const DOMAIN_MP12_PERTURB_COM: u32 = ascii_tag4(b"QVPT");
 pub const DOMAIN_MP12_EXTRACT_AUX_COM: u32 = ascii_tag4(b"QVEX");
@@ -285,6 +289,48 @@ pub fn sign_quot_commitment_header(
     ))
 }
 
+/// Canonical 8-element header for hiding partial-response commitment `V_i^(b,s)` (`TS-02`).
+pub fn sign_v_commitment_header(
+    key_slot_tag: u8,
+    bundle_id: u64,
+    node_id: u32,
+    slot_idx: u32,
+) -> Result<[KoalaBear; 8], String> {
+    if node_id == 0 || node_id > MAX_HEADER_NODE_ID || slot_idx > MAX_HEADER_NODE_ID {
+        return Err("SLOT_IDX_EXCEEDS_HEADER_BOUND".into());
+    }
+    Ok(encode_header_8(
+        DOMAIN_SIGN_V_COM,
+        key_slot_tag,
+        MLDSA_COEFFS as u32,
+        0,
+        bundle_id,
+        node_id,
+        slot_idx,
+    ))
+}
+
+/// Canonical 8-element header for hiding dispute blinder commitment `B_i^(b,s)` (`TS-02`).
+pub fn sign_blind_commitment_header(
+    key_slot_tag: u8,
+    bundle_id: u64,
+    node_id: u32,
+    slot_idx: u32,
+) -> Result<[KoalaBear; 8], String> {
+    if node_id == 0 || node_id > MAX_HEADER_NODE_ID || slot_idx > MAX_HEADER_NODE_ID {
+        return Err("SLOT_IDX_EXCEEDS_HEADER_BOUND".into());
+    }
+    Ok(encode_header_8(
+        DOMAIN_SIGN_BLIND_COM,
+        key_slot_tag,
+        MLDSA_COEFFS as u32,
+        0,
+        bundle_id,
+        node_id,
+        slot_idx,
+    ))
+}
+
 /// Evaluates the exact width-16 Rate-8 `Poseidon2KoalaBear<16>` add-mode sponge commitment over
 /// `(header, coeffs, salt)`.
 ///
@@ -370,6 +416,32 @@ pub fn compute_share_commitment(
 ) -> Result<[u8; 32], String> {
     let header = share_commitment_header(key_slot_tag, profile, epoch, node_id)?;
     compute_poseidon_commitment(header, coeffs, profile, salt)
+}
+
+/// Convenience helper computing hiding partial-response commitment `V_i^(b,s)` (`TS-02`).
+pub fn compute_sign_v_commitment(
+    key_slot_tag: u8,
+    bundle_id: u64,
+    node_id: u32,
+    slot_idx: u32,
+    v_coeffs: &[u64],
+    salt: &[u8; 32],
+) -> Result<[u8; 32], String> {
+    let header = sign_v_commitment_header(key_slot_tag, bundle_id, node_id, slot_idx)?;
+    compute_poseidon_commitment(header, v_coeffs, ShareProfile::MlDsa65, salt)
+}
+
+/// Convenience helper computing hiding dispute blinder commitment `B_i^(b,s)` (`TS-02`).
+pub fn compute_sign_blind_commitment(
+    key_slot_tag: u8,
+    bundle_id: u64,
+    node_id: u32,
+    slot_idx: u32,
+    blind_coeffs: &[u64],
+    salt: &[u8; 32],
+) -> Result<[u8; 32], String> {
+    let header = sign_blind_commitment_header(key_slot_tag, bundle_id, node_id, slot_idx)?;
+    compute_poseidon_commitment(header, blind_coeffs, ShareProfile::MlDsa65, salt)
 }
 
 /// Losslessly encodes `(tag28, num_coeffs20, epoch64, slot_id64, node_id32)` into an 8-element

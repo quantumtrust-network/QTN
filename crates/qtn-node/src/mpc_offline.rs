@@ -5,9 +5,10 @@
 //! stack:
 //! - [`SignedMpcOfflineEnvelope`]: `ML-DSA-65`-authenticated [`MpcOfflineWireMessage`] packets
 //!   transmitted over [`crate::pq_transport::CH_MPC_OFFLINE`], bound to `(chain_id, channel = 7)`.
-//! - [`ProfileP2CommitteeRuntime`]: Runs dealerless DKG, offline width-16 pre-signature nonce
-//!   preprocessing, and zero-gateway private MPC rejection signing (verified by independent
-//!   `fips204`) while emitting authenticated `CH_MPC_OFFLINE` transcripts.
+//! - [`ProfileP2CommitteeRuntime`]: In-process single-RNG simulation harness (`--mpc-self-test`,
+//!   `TS-11`) exercising Profile P2 DKG, width-16 nonce preprocessing, private rejection signing,
+//!   and `CH_MPC_OFFLINE` envelope framing. Distributed multi-host ceremonies execute via
+//!   `qtn-signer --ceremony` (`ceremony_net`) and `qtn-signer --worker` (`signer_worker`).
 //! - [`LightClientFinalityCheckpoint`]: Asynchronous light-client finality checkpoint compressing
 //!   `43-of-64` validator WOTS-C signatures over a finalized Simplex block header into a compact
 //!   `~88 KB` Plonky3 STARK (`~3 ms` verify).
@@ -116,8 +117,8 @@ impl SignedMpcOfflineEnvelope {
     }
 }
 
-/// Manages a Profile P2 dealerless committee's offline pre-signature pool and private rejection
-/// signing sessions, emitting signed `CH_MPC_OFFLINE` envelopes for multi-host transport.
+/// In-process single-RNG simulation harness for `--mpc-self-test` and `CH_MPC_OFFLINE` wire
+/// envelope verification (`TS-11`; not used for multi-host production signing).
 pub struct ProfileP2CommitteeRuntime {
     pub chain_id: String,
     pub key_slot_tag: u8,

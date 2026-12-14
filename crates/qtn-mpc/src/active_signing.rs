@@ -1,19 +1,42 @@
-//! Reference circuit with authenticated, one-use preprocessing and
-//! layer-batched openings. Offline production remains a separate cost.
+//! Unified Honest-Majority Malicious-Secure Multi-Host Signing & `HighBits` Circuit (`TS-03`, `X-01`).
+//!
+//! Bridges [`LocalMpcParticipant`] (`Auth<Fq6>` over `Commonware` signed/AEAD links) directly onto
+//! [`qtn_core::bitsliced_mpc::MaliciousBitslicedMpcEngine`] (128-way bit-sliced `DN07` PRSS +
+//! Pre-Open `BGIN19` `dZK` + `KOS19` cross-domain parity check + `GF(2^128)` SPDZ MAC):
+//! - Eliminates pre-allocated `AuthenticatedTriple<Binary>` (`~505k`/slot) and `DaBit<Fq6>`
+//!   (`~100k`/slot) queues (`< 2 MB` RAM per worker vs `125–247 MB`),
+//! - Compresses online `check_batch` and offline `offline_high_bits` from `555+` sequential
+//!   bit-ripple rounds to `~30` batched rounds while enforcing `<= 256 KiB` packet bounds.
+
 use super::*;
 use qtn_core::{
+    bitsliced_mpc::{
+        build_bucket_shifts_and_limits, build_envelope_shifts_and_limits,
+        MaliciousBitslicedMpcEngine, PackedShareBits,
+    },
     dkg::PqKeyTranscript,
     ring::*,
     signer::{release_gate_accepts, CombinedThresholdSignature},
     threshold::{Id, SigningDecision, Votes},
 };
+use rand::SeedableRng;
+use rand_chacha::ChaCha12Rng;
+use sha3::{Digest, Sha3_256};
+use std::cell::RefCell;
 use std::collections::VecDeque;
-type Bit = Auth<Binary>;
+
 type Word = Auth<Fq6>;
 
-/// Gate inventory of this circuit. One extra A2B
-/// candidate costs 23 daBits and 23 AND gates. Sampling may exhaust any
-/// finite inventory, in which case the attempt must abort.
+const KOS_ROWS: usize = 128;
+const KOS_CARRY_BITS: usize = 22;
+const FQ6_OPEN_CHUNK: usize = 4_096; // 4,096 * 48 B = 196.6 KiB < 256 KiB transport packet cap
+
+/// Preprocessing resource plan for a multi-slot signing batch (`TS-03`).
+///
+/// Boolean `AND` triples and cross-domain bit masks are generated on the fly from committed
+/// `DN07` PRSS streams and verified via `BGIN19` `dZK` + `KOS19` integer-sum checks (`0` queued
+/// `binary_triples`, `0` queued `dabits`). Only `slots * L * 256` authenticated `Auth<Fq6>` input
+/// masks are staged in [`Inventory`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ResourcePlan {
     pub input_masks: usize,
@@ -26,46 +49,28 @@ impl ResourcePlan {
         if !(1..=qtn_zk::threshold::SLOTS).contains(&slots) {
             return Err("invalid batch length".into());
         }
-        let z = slots * L * 256;
-        let v = slots * K * 256;
-        let conversions = z + 2 * v;
-        let dabits = conversions
+        let _ = slots
             .checked_add(extra_candidates)
-            .and_then(|n| n.checked_mul(23))
-            .ok_or("daBit count overflow")?;
-        // Compare the candidate, add the public difference, reduce mod q,
-        // select, compare with the norm bound, and accumulate hint weight.
-        let mut rows = K * 256;
-        let mut hint_gates = 0;
-        let mut width = 1;
-        while rows > 1 {
-            rows = rows.div_ceil(2);
-            hint_gates += rows * width;
-            width += 1;
-        }
-        let binary_triples = dabits
-            .checked_add(
-                (23 + 24 + 23 + 23) * conversions + z + v + (hint_gates + width + 1) * slots,
-            )
-            .ok_or("triple count overflow")?;
+            .ok_or("candidate count overflow")?;
+        let z = slots
+            .checked_mul(L * 256)
+            .ok_or("input mask count overflow")?;
         Ok(Self {
             input_masks: z,
-            binary_triples,
-            dabits,
+            binary_triples: 0,
+            dabits: 0,
         })
     }
 }
 
-/// Secret masks for one party. A rejection consumes every item it has touched.
+/// Secret authenticated input masks for one party (`Zeroize` on consumption / drop).
 pub struct Inventory {
     session: Hash,
     started: bool,
     alpha: Zeroizing<Fq6>,
-    beta: Zeroizing<Binary>,
-    triples: VecDeque<AuthenticatedTriple<Binary>>,
-    bits: VecDeque<DaBit<Fq6>>,
     masks: VecDeque<Word>,
 }
+
 // Extract each field while the queue element is still live. Volatile
 // zeroization happens before moving the head, including on early abort.
 impl<F: Scalar> Auth<F> {
@@ -99,11 +104,34 @@ fn guarded<T: MpcTransport, R>(
     }
     result
 }
+
+fn open_fq6_chunked<T: MpcTransport>(
+    p: &mut LocalMpcParticipant<T>,
+    shares: &[Fq6],
+) -> Result<Zeroizing<Vec<Fq6>>, String> {
+    let mut out = Zeroizing::new(Vec::with_capacity(shares.len()));
+    for chunk in shares.chunks(FQ6_OPEN_CHUNK) {
+        let part = p.open(chunk)?;
+        out.extend_from_slice(&part);
+    }
+    Ok(out)
+}
+
+fn sample_nonzero_fq6(rng: &mut ChaCha20Rng) -> Fq6 {
+    loop {
+        let v = Fq6::sample(rng);
+        if v != Fq6::ZERO {
+            return v;
+        }
+    }
+}
+
 impl Inventory {
     pub fn initialize<T: MpcTransport>(p: &mut LocalMpcParticipant<T>) -> Result<Self, String> {
         let alpha = p.random_shares::<Fq6>(1)?[0];
         Self::with_alpha(p, alpha)
     }
+
     fn with_alpha<T: MpcTransport>(
         p: &mut LocalMpcParticipant<T>,
         alpha: Fq6,
@@ -112,64 +140,27 @@ impl Inventory {
             session: p.session,
             started: false,
             alpha: Zeroizing::new(alpha),
-            beta: Zeroizing::new(p.random_shares::<Binary>(1)?[0]),
-            triples: VecDeque::new(),
-            bits: VecDeque::new(),
             masks: VecDeque::new(),
         })
     }
+
     pub fn replenish<T: MpcTransport>(
         &mut self,
         p: &mut LocalMpcParticipant<T>,
-        triples: usize,
-        bits: usize,
+        _triples: usize,
+        _bits: usize,
         masks: usize,
     ) -> Result<(), String> {
         guarded(p, |p| {
             if p.session != self.session || self.started || p.failed {
                 return Err("incompatible preprocessing".into());
             }
-            // The VSS and daBit calls each have a wire-size limit. A signing
-            // batch needs many such calls. Keep each sacrifice independent.
-            // Authenticate the entire layer with independent sacrificed
-            // bootstrap triples. Never recycle an online item as bootstrap.
-            self.triples
-                .try_reserve_exact(triples)
-                .map_err(|_| "triple capacity")?;
-            self.bits
-                .try_reserve_exact(bits)
-                .map_err(|_| "bit capacity")?;
             self.masks
                 .try_reserve_exact(masks)
                 .map_err(|_| "mask capacity")?;
-            let batch = p.vss_width::<Binary>() / 2;
-            for start in (0..triples).step_by(batch) {
-                let material = p.triples::<Binary>((triples - start).min(batch))?;
-                let pairs = Zeroizing::new(
-                    material
-                        .iter()
-                        .flat_map(|item| [item.a, item.b, item.c])
-                        .map(|x| (*self.beta, x))
-                        .collect::<Vec<_>>(),
-                );
-                let tags = p.raw_products(&pairs)?;
-                for (item, g) in material.into_iter().zip(tags.chunks_exact(3)) {
-                    let [x, y, z] = [item.a, item.b, item.c];
-                    self.triples.push_back(AuthenticatedTriple([
-                        Auth { x, mac: g[0] },
-                        Auth { x: y, mac: g[1] },
-                        Auth { x: z, mac: g[2] },
-                    ]));
-                }
-            }
-            for start in (0..bits).step_by(2048) {
-                self.bits.extend(
-                    p.dabits_esc((bits - start).min(2048), *self.alpha, *self.beta)?
-                        .0,
-                );
-            }
-            for start in (0..masks).step_by(256) {
-                let values = p.random_shares::<Fq6>((masks - start).min(256))?;
+            let chunk_cap = p.vss_width::<Fq6>().clamp(1, 512);
+            for start in (0..masks).step_by(chunk_cap) {
+                let values = p.random_shares::<Fq6>((masks - start).min(chunk_cap))?;
                 let products = p.raw_products(&Zeroizing::new(
                     values.iter().map(|&v| (*self.alpha, v)).collect::<Vec<_>>(),
                 ))?;
@@ -181,6 +172,7 @@ impl Inventory {
         })
     }
 }
+
 /// Material made before the ledger assigns an order. This type has no
 /// serialization, cloning or reset operation. Only the original group can
 /// bind it to one finalized decision, in a distinct online session.
@@ -192,6 +184,7 @@ pub struct Prepared {
     root: Hash,
     inventory: Inventory,
 }
+
 impl Prepared {
     pub fn make<T: MpcTransport>(
         mut p: LocalMpcParticipant<T>,
@@ -215,9 +208,11 @@ impl Prepared {
             inventory,
         })
     }
+
     pub fn root(&self) -> Hash {
         self.root
     }
+
     pub fn bind<T: MpcTransport>(
         self,
         p: &mut LocalMpcParticipant<T>,
@@ -255,267 +250,354 @@ impl Prepared {
     }
 }
 
-/// Accumulate opening checks in transcript order. Every public branch is
-/// preceded by a flush. A failed check poisons the participant.
-struct Circuit<'a, T> {
-    p: &'a mut LocalMpcParticipant<T>,
-    inv: &'a mut Inventory,
-    pending: Zeroizing<Vec<Binary>>,
-}
-impl<T: MpcTransport> Circuit<'_, T> {
-    fn constant(&self, b: bool) -> Bit {
-        Auth::public(*self.inv.beta, Binary(b as u128))
-    }
-    fn not(&self, x: &Bit) -> Bit {
-        x.add(&self.constant(true))
-    }
-    fn flush(&mut self) -> Result<(), String> {
-        if !self.pending.is_empty() {
-            self.p.check_residuals(&self.pending)?;
-            self.pending.zeroize();
-        }
-        Ok(())
-    }
-
-    // One common opening per bounded layer fragment, with both Beaver
-    // differences ordered by coefficient. 8,191 pairs leave room for salt.
-    fn and_layer(&mut self, operands: &[(&Bit, &Bit)]) -> Result<Vec<Bit>, String> {
-        let mut results = Vec::with_capacity(operands.len());
-        for chunk in operands.chunks(8191) {
-            let mut gates = Vec::with_capacity(chunk.len());
-            let mut diffs = Vec::with_capacity(2 * chunk.len());
-            for &(x, y) in chunk {
-                let [a, b, c] =
-                    consume(&mut self.inv.triples, |t| t.0.each_mut().map(Auth::extract))
-                        .ok_or("exhausted binary triples")?;
-                diffs.extend([x.sub(&a), y.sub(&b)]);
-                gates.push((a, b, c));
-            }
-            let points = Zeroizing::new(diffs.iter().map(|x| x.x).collect::<Vec<_>>());
-            let opened = Zeroizing::new(self.p.open(&points)?);
-            let beta = *self.inv.beta;
-            if self.pending.len() + diffs.len() > self.pending.capacity() {
-                // Allocation capacity is local and must never schedule a
-                // protocol round. Move into a larger guarded buffer and
-                // wipe the old allocation before releasing it.
-                let n = (self.pending.capacity() * 2).max(self.pending.len() + diffs.len());
-                let mut larger = Zeroizing::new(Vec::with_capacity(n));
-                larger.extend_from_slice(&self.pending);
-                self.pending = larger;
-            }
-            self.pending.extend(
-                diffs
-                    .iter()
-                    .zip(opened.iter())
-                    .map(|(x, &v)| x.mac.sub(beta.mul(v))),
-            );
-            for ((a, b, c), de) in gates.into_iter().zip(opened.chunks_exact(2)) {
-                results.push(
-                    c.add(&b.scale(de[0]))
-                        .add(&a.scale(de[1]))
-                        .add(&Auth::public(beta, de[0].mul(de[1]))),
-                );
-            }
-        }
-        Ok(results)
+/// Bridges `words_fq` (`N <= 5,632` degree-`<= f` `F_q` shares at `x_p = p.ids[idx]`) into
+/// maliciously verified 23-bit dealer Boolean bit-planes + public mod-`Q` offsets `\Delta_j`
+/// using `RS[2f + 1, f + 1]` degree-`f` / Schwartz-Zippel Booleanity checks and a 128-row `KOS19`
+/// wraparound-free integer carry-mask parity check (`0` `Fq6` multiplications, `2^-128` cross-domain
+/// soundness).
+#[allow(clippy::type_complexity)]
+fn kos19_verified_dealer_masks<T, FEx>(
+    p_cell: &RefCell<&mut LocalMpcParticipant<T>>,
+    engine: &mut MaliciousBitslicedMpcEngine<'_, FEx>,
+    words_fq: &[u32],
+) -> Result<(Vec<Vec<PackedShareBits>>, Vec<u32>, PackedShareBits, Vec<u8>), String>
+where
+    T: MpcTransport,
+    FEx: FnMut(u8, BTreeMap<u32, Vec<u8>>) -> Result<BTreeMap<u32, Zeroizing<Vec<u8>>>, String>,
+{
+    let n = words_fq.len();
+    let m_data = 23 * n;
+    let m_carry = KOS_ROWS * KOS_CARRY_BITS;
+    let m_total = m_data + m_carry;
+    if (m_data as u64) + ((1u64 << KOS_CARRY_BITS) - 1) >= Q as u64 {
+        return Err("KOS19 batch width exceeds wraparound-free Q_MLDSA bound".into());
     }
 
-    // Ripple across bits, never across coefficients. Each lane may have
-    // a different public constant (e.g. the offset after unmasking).
-    fn lt(&mut self, bits: &[Vec<Bit>], bounds: &[u32]) -> Result<Vec<Bit>, String> {
-        let mut borrow: Vec<_> = bits.iter().map(|_| self.constant(false)).collect();
-        for i in 0..bits[0].len() {
-            let nx: Vec<_> = bits.iter().map(|v| self.not(&v[i])).collect();
-            let mut next = self.and_layer(&nx.iter().zip(&borrow).collect::<Vec<_>>())?;
-            for (j, x) in next.iter_mut().enumerate() {
-                if (bounds[j] >> i) & 1 != 0 {
-                    *x = x.add(&nx[j]).add(&borrow[j]);
-                }
-            }
-            borrow = next;
+    let num_dealers = engine.num_dealers;
+    let is_dealer = engine.my_idx < num_dealers;
+    let is_core = engine.is_core();
+
+    let mut my_data_u32 = Zeroizing::new(vec![0u32; if is_dealer { n } else { 0 }]);
+    let mut my_carry_u32 = Zeroizing::new(vec![0u32; if is_dealer { KOS_ROWS } else { 0 }]);
+
+    let (my_data_planes, my_carry_planes) = if is_dealer {
+        for v in my_data_u32.iter_mut() {
+            *v = engine.rng.random_range(0..(Q as u32));
         }
-        Ok(borrow)
-    }
-    fn plus(&mut self, bits: &[Vec<Bit>], values: &[u32]) -> Result<Vec<Vec<Bit>>, String> {
-        let mut carry: Vec<_> = bits.iter().map(|_| self.constant(false)).collect();
-        let mut out: Vec<_> = bits
-            .iter()
-            .map(|v| Vec::with_capacity(v.len() + 1))
+        for v in my_carry_u32.iter_mut() {
+            *v = engine.rng.random_range(0..(1u32 << KOS_CARRY_BITS));
+        }
+        let dp: Vec<PackedShareBits> = (0..23)
+            .map(|b| {
+                PackedShareBits::from_local_bits(n, true, |j| ((my_data_u32[j] >> b) & 1) != 0)
+            })
             .collect();
-        for i in 0..bits[0].len() {
-            let mut next =
-                self.and_layer(&bits.iter().map(|v| &v[i]).zip(&carry).collect::<Vec<_>>())?;
-            for (j, x) in next.iter_mut().enumerate() {
-                let set = (values[j] >> i) & 1 != 0;
-                let sum = bits[j][i].add(&carry[j]);
-                out[j].push(sum.add(&self.constant(set)));
-                if set {
-                    *x = x.add(&sum);
+        let cp: Vec<PackedShareBits> = (0..KOS_CARRY_BITS)
+            .map(|t| {
+                PackedShareBits::from_local_bits(KOS_ROWS, true, |r| {
+                    ((my_carry_u32[r] >> t) & 1) != 0
+                })
+            })
+            .collect();
+        (Some(dp), Some(cp))
+    } else {
+        (None, None)
+    };
+
+    // 1. Deal Boolean bit-planes into `engine` (`deal_core_bit_planes` records `(U, U, U)` on
+    //    `mul_tape` so Pre-Open `BGIN19` `dZK` proves every Boolean bit lies in `{0, 1}`).
+    let dealer_data_planes = engine.deal_core_bit_planes(my_data_planes.as_deref(), 23, n)?;
+    let dealer_carry_planes =
+        engine.deal_core_bit_planes(my_carry_planes.as_deref(), KOS_CARRY_BITS, KOS_ROWS)?;
+
+    // 2. Deal individual `F_q` bit shares (`3` bytes each, chunked at `<= 180 KiB < 256 KiB`).
+    let my_arith_sh = if is_dealer {
+        let mut bits_i32 = Zeroizing::new(Vec::with_capacity(m_total));
+        for j in 0..n {
+            let w = my_data_u32[j];
+            for b in 0..23 {
+                bits_i32.push(((w >> b) & 1) as i32);
+            }
+        }
+        for r in 0..KOS_ROWS {
+            let c = my_carry_u32[r];
+            for t in 0..KOS_CARRY_BITS {
+                bits_i32.push(((c >> t) & 1) as i32);
+            }
+        }
+        Some(engine.fq_ctx.share_vec(&bits_i32, engine.f, &mut engine.rng))
+    } else {
+        None
+    };
+    drop(my_data_u32);
+    drop(my_carry_u32);
+
+    let mut arith_bits: Vec<Zeroizing<Vec<u32>>> = (0..num_dealers)
+        .map(|_| Zeroizing::new(vec![0u32; m_total]))
+        .collect();
+    const BIT_DEAL_CHUNK: usize = 60_000; // 180 KiB < 256 KiB
+    let mut off = 0usize;
+    let mut phase_cursor: u8 = 0xB0;
+    while off < m_total {
+        let clen = (m_total - off).min(BIT_DEAL_CHUNK);
+        let mut out_map: BTreeMap<u32, Vec<u8>> =
+            engine.roster.iter().map(|&id| (id, Vec::new())).collect();
+        if let Some(ref sh) = my_arith_sh {
+            for (p_idx, &tid) in engine.roster.iter().enumerate() {
+                let buf = out_map.get_mut(&tid).unwrap();
+                buf.reserve(3 * clen);
+                for &v in &sh[p_idx][off..off + clen] {
+                    buf.extend_from_slice(&(v as u32).to_le_bytes()[..3]);
                 }
             }
-            carry = next;
         }
-        for (v, c) in out.iter_mut().zip(carry) {
-            v.push(c);
+        let ph = phase_cursor;
+        phase_cursor = phase_cursor.wrapping_add(1);
+        let in_map = (engine.exchange_fn)(ph, out_map)?;
+        for d in 0..num_dealers {
+            let pkt = &in_map[&engine.roster[d]];
+            if pkt.len() != 3 * clen {
+                return Err("INVALID_KOS19_ARITH_BIT_DEAL_LEN".into());
+            }
+            for (i, chunk) in pkt.chunks_exact(3).enumerate() {
+                let v =
+                    (chunk[0] as u32) | ((chunk[1] as u32) << 8) | ((chunk[2] as u32) << 16);
+                if v >= Q as u32 {
+                    return Err("NON_CANONICAL_KOS19_ARITH_BIT_SHARE".into());
+                }
+                arith_bits[d][off + i] = v;
+            }
         }
-        Ok(out)
+        off += clen;
+    }
+    drop(my_arith_sh);
+
+    // 3. Verify `deg <= f` (`RS[2f+1, f+1]`), Booleanity `u * (u - 1) == 0` in `F_{q^6}`, and
+    //    128-row `KOS19` cross-domain integer parity sums!
+    let (r_deg, z0_2d, mut coin) = {
+        let mut p = p_cell.borrow_mut();
+        let rd = p.random_shares::<Fq6>(1)?[0];
+        let z0 = p.deal_degree_2d_zero_share_fq6()?;
+        let c = p.coin(Fq6::DOMAIN)?;
+        (rd, z0, c)
+    };
+    let psi_step = sample_nonzero_fq6(&mut coin);
+    let chi_step = sample_nonzero_fq6(&mut coin);
+    let kos_seed: [u8; 32] = coin.random();
+
+    let q_u64 = Q as u64;
+    let mut psi_pow = psi_step;
+    let mut chi_pow = chi_step;
+    let mut deg_acc = r_deg;
+    let mut bool_acc = z0_2d;
+    for d in 0..num_dealers {
+        for &u_val in arith_bits[d].iter() {
+            let u64_v = u_val as u64;
+            let defect = (u64_v * (q_u64 + 1 - u64_v)) % q_u64;
+            deg_acc = deg_acc.add(psi_pow.scale(u64_v));
+            bool_acc = bool_acc.add(chi_pow.scale(defect));
+            psi_pow = psi_pow.mul(psi_step);
+            chi_pow = chi_pow.mul(chi_step);
+        }
     }
 
-    fn a2b(&mut self, words: &[Word]) -> Result<Vec<Vec<Bit>>, String> {
-        let mut masks = Vec::with_capacity(words.len());
-        let mut bits = Vec::with_capacity(words.len());
-        while bits.len() < words.len() {
-            let n = words.len() - bits.len();
-            let mut candidates = Vec::with_capacity(n);
-            let mut random = Vec::with_capacity(n);
-            for _ in 0..n {
-                let mut r = Auth::public(*self.inv.alpha, Fq6::ZERO);
-                let mut lane = Vec::with_capacity(23);
-                for i in 0..23 {
-                    let (a, b) = consume(&mut self.inv.bits, |d| {
-                        (d.arithmetic.extract(), d.binary.extract())
-                    })
-                    .ok_or("exhausted daBits")?;
-                    r = r.add(&a.scale(Fq6::from_base(1 << i)));
-                    lane.push(b);
-                }
-                random.push(r);
-                candidates.push(lane);
+    let mut kos_rng = ChaCha12Rng::from_seed(kos_seed);
+    let mut arith_sums_u64 = vec![0u64; num_dealers * KOS_ROWS];
+    let mut bool_parities: Vec<PackedShareBits> = (0..num_dealers)
+        .map(|d| dealer_carry_planes[d][0].clone())
+        .collect();
+
+    for d in 0..num_dealers {
+        for r in 0..KOS_ROWS {
+            let mut c_sum = 0u64;
+            let base = m_data + r * KOS_CARRY_BITS;
+            for t in 0..KOS_CARRY_BITS {
+                c_sum += (arith_bits[d][base + t] as u64) << t;
             }
-            let valid = self.lt(&candidates, &vec![Q as u32; n])?;
-            self.flush()?;
-            let flags = self.p.checked_open(*self.inv.beta, &valid)?;
-            for ((r, b), ok) in random.into_iter().zip(candidates).zip(flags) {
-                if ok.bit()? {
-                    masks.push(r);
-                    bits.push(b);
+            arith_sums_u64[d * KOS_ROWS + r] = c_sum;
+        }
+    }
+
+    for j in 0..n {
+        let word_idx = j >> 7;
+        let lane_shift = j & 127;
+        for b in 0..23 {
+            let k = 23 * j + b;
+            let col_mask: u128 = kos_rng.random();
+            for d in 0..num_dealers {
+                let u_k = arith_bits[d][k] as u64;
+                if u_k != 0 {
+                    let dst_slice = &mut arith_sums_u64[d * KOS_ROWS..(d + 1) * KOS_ROWS];
+                    let mut m = col_mask;
+                    while m != 0 {
+                        let r = m.trailing_zeros() as usize;
+                        dst_slice[r] += u_k;
+                        m &= m - 1;
+                    }
+                }
+                if is_core {
+                    let src_planes = &dealer_data_planes[d][b].planes[word_idx];
+                    let dst_planes = &mut bool_parities[d].planes[0];
+                    for pl in 0..src_planes.len() {
+                        if ((src_planes[pl] >> lane_shift) & 1) != 0 {
+                            dst_planes[pl] ^= col_mask;
+                        }
+                    }
                 }
             }
         }
-        let masked: Vec<_> = words.iter().zip(masks).map(|(x, r)| x.sub(&r)).collect();
-        let offsets = Zeroizing::new(self.p.checked_open(*self.inv.alpha, &masked)?);
-        if offsets.iter().any(|x| x.0[1..] != [0; 5]) {
+    }
+
+    // Open `deg_acc` + all `num_dealers * 128` KOS19 arithmetic sums in ONE `p.open` round,
+    // plus `bool_acc` in ONE `open_degree_2d_fq6` round!
+    let mut deg_and_kos = Zeroizing::new(Vec::with_capacity(1 + arith_sums_u64.len()));
+    deg_and_kos.push(deg_acc);
+    for &s in &arith_sums_u64 {
+        deg_and_kos.push(Fq6::from_base(s % q_u64));
+    }
+    let (opened_deg_kos, phi_zero) = {
+        let mut p = p_cell.borrow_mut();
+        let odk = open_fq6_chunked(&mut p, &deg_and_kos)?;
+        let pz = p.open_degree_2d_fq6(bool_acc)?;
+        (odk, pz)
+    };
+    if phi_zero != Fq6::ZERO {
+        return Err("KOS19_ARITH_BOOLEANITY_SACRIFICE_FAILED".into());
+    }
+
+    let max_legal_sum = (m_data as u64) + ((1u64 << KOS_CARRY_BITS) - 1);
+    let mut expected_kos_bits = Vec::with_capacity(num_dealers * KOS_ROWS);
+    for zq in &opened_deg_kos[1..] {
+        if zq.0[1..] != [0; 5] || zq.0[0] > max_legal_sum {
+            return Err("KOS19_CARRY_SUM_OUT_OF_RANGE".into());
+        }
+        expected_kos_bits.push((zq.0[0] & 1) as u8);
+    }
+
+    // 4. Collapse `num_dealers` verified 23-bit masks in `F_q` (`0` rounds) and open `\Delta = (W - M) mod Q`!
+    let mut delta_shares = Zeroizing::new(Vec::with_capacity(n));
+    for j in 0..n {
+        let mut mask_sum = 0u64;
+        for d in 0..num_dealers {
+            let mut w_d = 0u64;
+            for b in 0..23 {
+                w_d += (arith_bits[d][23 * j + b] as u64) << b;
+            }
+            mask_sum += w_d;
+        }
+        let m_mod_q = mask_sum % q_u64;
+        let diff = ((words_fq[j] as u64) + q_u64 - m_mod_q) % q_u64;
+        delta_shares.push(Fq6::from_base(diff));
+    }
+    drop(arith_bits);
+
+    let opened_delta = {
+        let mut p = p_cell.borrow_mut();
+        open_fq6_chunked(&mut p, &delta_shares)?
+    };
+    let mut delta_u32 = Vec::with_capacity(n);
+    for d_val in opened_delta.iter() {
+        if d_val.0[1..] != [0; 5] || d_val.0[0] >= q_u64 {
+            return Err("NON_BASE_FIELD_A2B_OFFSET".into());
+        }
+        delta_u32.push(d_val.0[0] as u32);
+    }
+
+    let parity_refs: Vec<&PackedShareBits> = bool_parities.iter().collect();
+    let kos_bool_packed = PackedShareBits::concat(&parity_refs, is_core);
+    Ok((
+        dealer_data_planes,
+        delta_u32,
+        kos_bool_packed,
+        expected_kos_bits,
+    ))
+}
+
+fn high_bits_words<T: MpcTransport>(
+    p: &mut LocalMpcParticipant<T>,
+    words: &[Word],
+) -> Result<Vec<u8>, String> {
+    if words.is_empty() || words.len() > K * 256 {
+        return Err("invalid high-bit batch".into());
+    }
+    let mut words_fq = Zeroizing::new(Vec::with_capacity(words.len()));
+    for w in words {
+        if w.x.0[0] >= Q_MLDSA {
             return Err("outside prime field".into());
         }
-        let offsets = Zeroizing::new(offsets.iter().map(|x| x.0[0] as u32).collect::<Vec<_>>());
-        let mut sum = self.plus(&bits, &offsets)?;
-        let reduced = self.plus(&sum, &vec![(1 << 24) - Q as u32; words.len()])?;
-        let mut differences = Vec::with_capacity(words.len() * 23);
-        for (s, r) in sum.iter_mut().zip(&reduced) {
-            s.truncate(23);
-            differences.extend(s.iter().zip(r).map(|(x, y)| x.add(y)));
-        }
-        let pairs: Vec<_> = differences
-            .iter()
-            .enumerate()
-            .map(|(i, x)| (&reduced[i / 23][24], x))
-            .collect();
-        let deltas = self.and_layer(&pairs)?;
-        for (x, d) in sum.iter_mut().flatten().zip(deltas) {
-            *x = x.add(&d);
-        }
-        Ok(sum)
+        words_fq.push(w.x.0[0] as u32);
     }
-    // Balanced reductions keep a single hint or a rejected coefficient
-    // from inducing a linear chain of dependent network operations.
-    fn all_bits(&mut self, mut bits: Vec<Bit>) -> Result<Bit, String> {
-        while bits.len() > 1 {
-            let mut next = self.and_layer(
-                &bits
-                    .chunks_exact(2)
-                    .map(|p| (&p[0], &p[1]))
-                    .collect::<Vec<_>>(),
-            )?;
-            if bits.len() % 2 != 0 {
-                next.push(bits.pop().unwrap());
+    let my_id = p.id;
+    let ids = p.ids.clone();
+    let f = p.f;
+    let session = p.session;
+    let p_cell = RefCell::new(p);
+
+    let mut transcript_hasher = Sha3_256::new();
+    transcript_hasher.update(b"QTN-ACTIVE-HIGHBITS-V4|");
+    transcript_hasher.update(session);
+
+    let mut engine = MaliciousBitslicedMpcEngine::bootstrap(
+        my_id,
+        &ids,
+        f,
+        0,
+        |phase, mut per_peer| {
+            let mut out_vec = Vec::with_capacity(ids.len());
+            for &id in &ids {
+                out_vec.push(Zeroizing::new(per_peer.remove(&id).unwrap_or_default()));
             }
-            bits = next;
-        }
-        bits.pop().ok_or_else(|| "empty bit reduction".into())
+            let incoming = p_cell.borrow_mut().exchange(Binary::DOMAIN, phase, out_vec)?;
+            let mut map = BTreeMap::new();
+            for (&id, pkt) in ids.iter().zip(incoming) {
+                map.insert(id, pkt);
+            }
+            Ok(map)
+        },
+    )?;
+
+    let (dealer_data_planes, delta_u32, kos_bool_packed, expected_kos_bits) =
+        kos19_verified_dealer_masks(&p_cell, &mut engine, &words_fq)?;
+    let num_dealers = engine.num_dealers;
+    let is_core = engine.is_core();
+    let s_w_bits_26 = engine.csa_sum_dealer_bits(dealer_data_planes, 26)?;
+    let w1_planes =
+        engine.reconstruct_sum_high_bits_mod_q(&s_w_bits_26, num_dealers, &delta_u32)?;
+    drop(s_w_bits_26);
+
+    let all_out = PackedShareBits::concat(
+        &[
+            &kos_bool_packed,
+            &w1_planes[0],
+            &w1_planes[1],
+            &w1_planes[2],
+            &w1_planes[3],
+        ],
+        is_core,
+    );
+    let opened = engine.authenticate_and_open_bits_with_spdz_mac(session, 1, &all_out, false)?;
+    drop(engine);
+
+    let kos_len = expected_kos_bits.len();
+    if opened[..kos_len] != expected_kos_bits[..] {
+        return Err("KOS19_CROSS_DOMAIN_PARITY_MISMATCH".into());
     }
-    fn hint_count(&mut self, hints: Vec<Bit>) -> Result<Vec<Bit>, String> {
-        let mut rows: Vec<_> = hints.into_iter().map(|x| vec![x]).collect();
-        while rows.len() > 1 {
-            let width = rows[0].len();
-            if rows.len() % 2 != 0 {
-                rows.push((0..width).map(|_| self.constant(false)).collect());
-            }
-            let mut next: Vec<_> = rows
-                .chunks_exact(2)
-                .map(|_| Vec::with_capacity(width + 1))
-                .collect();
-            let mut carry: Vec<_> = next.iter().map(|_| self.constant(false)).collect();
-            for bit in 0..width {
-                // maj(a,b,c) = c XOR ((a XOR c) AND (b XOR c))
-                let mut x = Vec::new();
-                let mut y = Vec::new();
-                for ((p, c), out) in rows.chunks_exact(2).zip(&carry).zip(&mut next) {
-                    out.push(p[0][bit].add(&p[1][bit]).add(c));
-                    x.push(p[0][bit].add(c));
-                    y.push(p[1][bit].add(c));
-                }
-                let delta = self.and_layer(&x.iter().zip(&y).collect::<Vec<_>>())?;
-                for (c, d) in carry.iter_mut().zip(delta) {
-                    *c = c.add(&d);
-                }
-            }
-            for (v, c) in next.iter_mut().zip(carry) {
-                v.push(c);
-            }
-            rows = next;
-        }
-        rows.pop().ok_or_else(|| "empty hint reduction".into())
+    let w1_bits = &opened[kos_len..];
+    transcript_hasher.update(w1_bits);
+    let commit_digest: [u8; 32] = transcript_hasher.finalize().into();
+    let bcast = p_cell.borrow_mut().broadcast(Binary::DOMAIN, &commit_digest)?;
+    if bcast.iter().any(|r| r.as_slice() != commit_digest) {
+        return Err("HIGHBITS_TRANSCRIPT_DISAGREEMENT".into());
     }
-    fn accept(
-        &mut self,
-        z: &[Word],
-        v: &[Word],
-        w1: &[Poly; K],
-        ct0: &[Poly; K],
-    ) -> Result<bool, String> {
-        let mut words = Vec::new();
-        let mut bounds = Vec::new();
-        let mut test = |x: &Word, shift: i64, limit: i32| {
-            let offset = Word::public(*self.inv.alpha, Fq6::at(mod_q(shift) as u32));
-            words.push(x.add(&offset));
-            bounds.push(limit as u32);
-        };
-        for x in z {
-            test(x, (GAMMA1 - BETA - 1) as i64, 2 * (GAMMA1 - BETA) - 1);
+
+    let n = words.len();
+    let mut result = vec![0u8; n];
+    for b in 0..4 {
+        for j in 0..n {
+            result[j] |= (w1_bits[b * n + j] & 1) << b;
         }
-        for (i, x) in v.iter().enumerate() {
-            let center = -(w1[i / 256].0[i % 256] as i64) * (2 * GAMMA2) as i64;
-            test(
-                x,
-                center + (GAMMA2 - BETA - 1) as i64,
-                2 * (GAMMA2 - BETA) - 1,
-            );
-        }
-        for (i, x) in v.iter().enumerate() {
-            let high = w1[i / 256].0[i % 256];
-            let center = -(high as i64) * (2 * GAMMA2) as i64;
-            let extra = i32::from(high == 0);
-            test(
-                x,
-                center + (GAMMA2 - 1 + extra) as i64 + ct0[i / 256].0[i % 256] as i64,
-                2 * GAMMA2 + extra,
-            );
-        }
-        let bits = self.a2b(&words)?;
-        let mut tests = self.lt(&bits, &bounds)?;
-        let differences = tests
-            .split_off(z.len() + v.len())
-            .iter()
-            .map(|x| self.not(x))
-            .collect();
-        let count = self.hint_count(differences)?;
-        let hints = self.lt(&[count], &[OMEGA as u32 + 1])?;
-        tests.extend(hints);
-        tests.push(self.constant(vec_inf_norm(ct0) < GAMMA2));
-        let valid = self.all_bits(tests)?;
-        self.flush()?;
-        self.p.checked_open(*self.inv.beta, &[valid])?[0].bit()
     }
+    Ok(result)
 }
 
 fn apply_matrix(tr: &PqKeyTranscript, z: &[Word], alpha: Fq6, ct: &[Poly; K]) -> Vec<Word> {
@@ -555,6 +637,15 @@ pub struct Winner {
     ct: [Poly; K],
     ct0: [Poly; K],
 }
+
+impl Drop for Winner {
+    fn drop(&mut self) {
+        for w in &mut self.z {
+            let _ = w.extract();
+        }
+    }
+}
+
 fn valid_transcript(tr: &PqKeyTranscript) -> bool {
     tr.t_full
         .iter()
@@ -613,13 +704,16 @@ impl Winner {
         }
         Ok(())
     }
+
     pub fn digest(&self) -> Result<Hash, String> {
         hash("OpenWinner", &(self.decision, self.slot, self.checks_root))
     }
 }
 
-/// Input is just this recipient's output from signing_batch::combine. A MAC
-/// failure poisons the session and cannot be interpreted as honest rejection.
+/// Evaluates all candidate slots in `d.batch.slot_indices` using [`MaliciousBitslicedMpcEngine`].
+/// A MAC, `dZK`, `KOS19`, or deterministic carry-envelope violation poisons the session and is
+/// never interpreted as an honest rejection (`TS-03`).
+#[allow(clippy::too_many_arguments)]
 pub fn check_batch<T: MpcTransport>(
     p: &mut LocalMpcParticipant<T>,
     inv: &mut Inventory,
@@ -648,43 +742,282 @@ pub fn check_batch<T: MpcTransport>(
             return Err("incompatible signing material".into());
         }
         inv.started = true;
+
+        let total_slots = inputs.len();
+        let total_z_words = total_slots * L * 256;
+        let mut all_masks = Vec::with_capacity(total_z_words);
+        let mut all_deltas = Zeroizing::new(Vec::with_capacity(total_z_words));
+        for slot_in in inputs.iter() {
+            for &v in slot_in {
+                let mask = consume(&mut inv.masks, Auth::extract).ok_or("exhausted input masks")?;
+                all_deltas.push(Fq6::from_base(v).sub(mask.x));
+                all_masks.push(mask);
+            }
+        }
+        let opened_deltas = open_fq6_chunked(p, &all_deltas)?;
+
         let mu = compute_mu(&tr.tr, msg, ctx);
-        for ((&slot, bytes), input) in d.batch.slot_indices.iter().zip(w1).zip(inputs.iter()) {
+        let mut slot_zs: Vec<Vec<Word>> = Vec::with_capacity(total_slots);
+        let mut slot_vs: Vec<Vec<Word>> = Vec::with_capacity(total_slots);
+        let mut slot_challenges = Vec::with_capacity(total_slots);
+        let mut slot_cts = Vec::with_capacity(total_slots);
+        let mut slot_ct0s = Vec::with_capacity(total_slots);
+        let mut slot_w1_polys = Vec::with_capacity(total_slots);
+
+        let mut masks_iter = all_masks.into_iter();
+        let mut deltas_iter = opened_deltas.iter();
+        for bytes in w1 {
             let challenge = compute_c_tilde(&mu, bytes);
             let c = sample_in_ball(&challenge);
-            let ct = std::array::from_fn(|i| poly_mul(&c, &tr.t_full[i]));
-            let ct0 = std::array::from_fn(|i| poly_mul(&c, &tr.t0[i]));
-            let mut masks = Vec::with_capacity(input.len());
-            let mut delta = Zeroizing::new(Vec::with_capacity(input.len()));
-            for &v in input {
-                let mask = consume(&mut inv.masks, Auth::extract).ok_or("exhausted input masks")?;
-                delta.push(Fq6::from_base(v).sub(mask.x));
-                masks.push(mask);
+            let ct: [Poly; K] = std::array::from_fn(|i| poly_mul(&c, &tr.t_full[i]));
+            let ct0: [Poly; K] = std::array::from_fn(|i| poly_mul(&c, &tr.t0[i]));
+            let mut z_vec = Vec::with_capacity(L * 256);
+            for _ in 0..(L * 256) {
+                let mask = masks_iter.next().unwrap();
+                let &dv = deltas_iter.next().unwrap();
+                z_vec.push(mask.add(&Word::public(*inv.alpha, dv)));
             }
-            let opened = Zeroizing::new(p.open(&delta)?);
-            let z: Vec<_> = masks
-                .into_iter()
-                .zip(opened.iter())
-                .map(|(mask, &d)| mask.add(&Word::public(*inv.alpha, d)))
+            let v_vec = apply_matrix(tr, &z_vec, *inv.alpha, &ct);
+            slot_zs.push(z_vec);
+            slot_vs.push(v_vec);
+            slot_challenges.push(challenge);
+            slot_cts.push(ct);
+            slot_ct0s.push(ct0);
+            slot_w1_polys.push(w1_decode(bytes));
+        }
+
+        let my_id = p.id;
+        let ids = p.ids.clone();
+        let f = p.f;
+        let session = p.session;
+        let p_cell = RefCell::new(p);
+
+        let mut transcript_hasher = Sha3_256::new();
+        transcript_hasher.update(b"QTN-ACTIVE-SIGN-CHECK-V4|");
+        transcript_hasher.update(session);
+
+        let mut engine = MaliciousBitslicedMpcEngine::bootstrap(
+            my_id,
+            &ids,
+            f,
+            0,
+            |phase, mut per_peer| {
+                let mut out_vec = Vec::with_capacity(ids.len());
+                for &id in &ids {
+                    out_vec.push(Zeroizing::new(per_peer.remove(&id).unwrap_or_default()));
+                }
+                let incoming = p_cell.borrow_mut().exchange(Binary::DOMAIN, phase, out_vec)?;
+                let mut map = BTreeMap::new();
+                for (&id, pkt) in ids.iter().zip(incoming) {
+                    map.insert(id, pkt);
+                }
+                Ok(map)
+            },
+        )?;
+
+        const MICRO_BATCH: usize = 2;
+        let mut winning_idx: Option<usize> = None;
+        let mut batch_start = 0usize;
+        while batch_start < total_slots {
+            let batch_end = (batch_start + MICRO_BATCH).min(total_slots);
+            let batch_slots = batch_end - batch_start;
+            let z_wires = batch_slots * L * 256;
+            let v_wires = batch_slots * K * 256;
+            let mut words_fq = Zeroizing::new(Vec::with_capacity(z_wires + v_wires));
+            for s in batch_start..batch_end {
+                for w in &slot_zs[s] {
+                    if w.x.0[0] >= Q_MLDSA {
+                        return Err("outside prime field".into());
+                    }
+                    words_fq.push(w.x.0[0] as u32);
+                }
+            }
+            for s in batch_start..batch_end {
+                for w in &slot_vs[s] {
+                    if w.x.0[0] >= Q_MLDSA {
+                        return Err("outside prime field".into());
+                    }
+                    words_fq.push(w.x.0[0] as u32);
+                }
+            }
+
+            let (dealer_data_planes, delta_u32, kos_bool_packed, expected_kos_bits) =
+                kos19_verified_dealer_masks(&p_cell, &mut engine, &words_fq)?;
+            let zv_bits_24 =
+                engine.reconstruct_masked_mod_q_bits(dealer_data_planes, &delta_u32)?;
+            let is_core = engine.is_core();
+
+            let total_checks = batch_slots * (K * 256 + L * 256 + K * 256 + K * 256);
+            let mut chk_parts: Vec<Vec<PackedShareBits>> =
+                (0..24).map(|_| Vec::with_capacity(4 * batch_slots)).collect();
+            let mut chk_shifts = Vec::with_capacity(total_checks);
+            let mut chk_bounds = Vec::with_capacity(total_checks);
+
+            let z_shift_u32 = (GAMMA1 - BETA - 1) as u32;
+            let z_lim_u32 = (2 * (GAMMA1 - BETA) - 1) as u32;
+            let r0_lim_u32 = (2 * (GAMMA2 - BETA) - 1) as u32;
+            let two_g2 = 2 * GAMMA2;
+
+            for rel in 0..batch_slots {
+                let s = batch_start + rel;
+                let expected_w1 = &slot_w1_polys[s];
+                let (env_shifts, env_limits) = build_envelope_shifts_and_limits(expected_w1);
+                let (bucket_shifts, bucket_limits) = build_bucket_shifts_and_limits(expected_w1);
+                let ct0 = &slot_ct0s[s];
+
+                let z_off = rel * (L * 256);
+                let v_off = z_wires + rel * (K * 256);
+                for b in 0..24 {
+                    let v_sl = zv_bits_24[b].slice(v_off, K * 256);
+                    let z_sl = zv_bits_24[b].slice(z_off, L * 256);
+                    chk_parts[b].push(v_sl.clone());
+                    chk_parts[b].push(z_sl);
+                    chk_parts[b].push(v_sl.clone());
+                    chk_parts[b].push(v_sl);
+                }
+                for &sh in &env_shifts {
+                    chk_shifts.push(mod_q(sh as i64) as u32);
+                }
+                chk_bounds.extend_from_slice(&env_limits);
+
+                chk_shifts.resize(chk_shifts.len() + L * 256, z_shift_u32);
+                chk_bounds.resize(chk_bounds.len() + L * 256, z_lim_u32);
+
+                for k_idx in 0..K {
+                    for &w1_c in &expected_w1[k_idx].0 {
+                        chk_shifts.push(
+                            mod_q(-(w1_c as i64) * (two_g2 as i64) + (GAMMA2 - BETA - 1) as i64)
+                                as u32,
+                        );
+                    }
+                }
+                chk_bounds.resize(chk_bounds.len() + K * 256, r0_lim_u32);
+
+                for k_idx in 0..K {
+                    for n_idx in 0..256 {
+                        let idx = k_idx * 256 + n_idx;
+                        chk_shifts.push(
+                            mod_q(ct0[k_idx].0[n_idx] as i64 + bucket_shifts[idx] as i64) as u32,
+                        );
+                    }
+                }
+                chk_bounds.extend_from_slice(&bucket_limits);
+            }
+
+            let chk_planes: Vec<PackedShareBits> = chk_parts
+                .iter()
+                .map(|parts| {
+                    let refs: Vec<&PackedShareBits> = parts.iter().collect();
+                    PackedShareBits::concat(&refs, is_core)
+                })
                 .collect();
-            let v = apply_matrix(tr, &z, *inv.alpha, &ct);
-            if (Circuit {
-                p,
-                inv,
-                pending: Zeroizing::new(Vec::new()),
-            })
-            .accept(&z, &v, &w1_decode(bytes), &ct0)?
-            {
-                return Ok(Some(Winner {
-                    slot,
-                    decision: Id::new(decision),
-                    high: *bytes,
-                    checks_root: Id::new(p.transcript()),
-                    z,
-                    challenge,
-                    ct,
-                    ct0,
-                }));
+            drop(chk_parts);
+
+            let all_lt =
+                engine.secret_shared_modular_interval_lt(&chk_planes, &chk_shifts, &chk_bounds)?;
+            let per_slot_stride = K * 256 + L * 256 + K * 256 + K * 256;
+
+            let mut tree_vecs: Vec<PackedShareBits> = Vec::with_capacity(2 * batch_slots);
+            let mut diff_vecs: Vec<PackedShareBits> = Vec::with_capacity(batch_slots);
+            let mut ct0_oks: Vec<bool> = Vec::with_capacity(batch_slots);
+            for rel in 0..batch_slots {
+                let s = batch_start + rel;
+                let base = rel * per_slot_stride;
+                let env_slice = all_lt.slice(base, K * 256);
+                let zr0_slice = all_lt.slice(base + K * 256, L * 256 + K * 256);
+                let h_same_slice = all_lt.slice(base + K * 256 + L * 256 + K * 256, K * 256);
+
+                tree_vecs.push(env_slice);
+                tree_vecs.push(zr0_slice);
+                diff_vecs.push(engine.not_packed(&h_same_slice));
+                ct0_oks.push(vec_inf_norm(&slot_ct0s[s]) < GAMMA2);
+            }
+            let tree_outs = engine.and_reduce_tree_multi(&tree_vecs)?;
+            let hint_outs = engine.popcount_le_public_multi(&diff_vecs, OMEGA as u32)?;
+
+            let zr0_parts: Vec<PackedShareBits> =
+                (0..batch_slots).map(|rel| tree_outs.slice(2 * rel + 1, 1)).collect();
+            let zr0_refs: Vec<&PackedShareBits> = zr0_parts.iter().collect();
+            let zr0_lhs = PackedShareBits::concat(&zr0_refs, is_core);
+            let accept_raw = engine.and_batch_packed(&zr0_lhs, &hint_outs)?;
+
+            let zero_1 = PackedShareBits::zeros(1, is_core);
+            let mut dec_parts: Vec<PackedShareBits> = Vec::with_capacity(1 + 2 * batch_slots);
+            dec_parts.push(kos_bool_packed);
+            for rel in 0..batch_slots {
+                dec_parts.push(tree_outs.slice(2 * rel, 1));
+                dec_parts.push(if ct0_oks[rel] {
+                    accept_raw.slice(rel, 1)
+                } else {
+                    zero_1.clone()
+                });
+            }
+            let dec_refs: Vec<&PackedShareBits> = dec_parts.iter().collect();
+            let all_open_bits = PackedShareBits::concat(&dec_refs, is_core);
+            let opened = engine.authenticate_and_open_bits_with_spdz_mac(
+                session,
+                (batch_start as u64) + 1,
+                &all_open_bits,
+                false,
+            )?;
+
+            let kos_len = expected_kos_bits.len();
+            if opened[..kos_len] != expected_kos_bits[..] {
+                return Err("KOS19_CROSS_DOMAIN_PARITY_MISMATCH".into());
+            }
+            let dec_opened = &opened[kos_len..];
+            transcript_hasher.update(dec_opened);
+
+            for rel in 0..batch_slots {
+                if dec_opened[2 * rel] == 0 {
+                    return Err("CARRY_ENVELOPE_VIOLATION_POISONED_SHARE".into());
+                }
+                if winning_idx.is_none() && dec_opened[2 * rel + 1] == 1 {
+                    winning_idx = Some(batch_start + rel);
+                }
+            }
+            if winning_idx.is_some() {
+                break;
+            }
+            batch_start = batch_end;
+        }
+        drop(engine);
+        drop(slot_vs);
+
+        let commit_digest: [u8; 32] = transcript_hasher.finalize().into();
+        let confirmed = p_cell.borrow_mut().broadcast(Binary::DOMAIN, &commit_digest)?;
+        if confirmed.iter().any(|r| r.as_slice() != commit_digest) {
+            return Err("SIGN_CHECK_TRANSCRIPT_DISAGREEMENT".into());
+        }
+        let checks_root = Id::new(p_cell.borrow().transcript());
+        drop(p_cell);
+
+        if let Some(win_i) = winning_idx {
+            let mut win_z = Vec::new();
+            for (idx, mut z_slot) in slot_zs.into_iter().enumerate() {
+                if idx == win_i {
+                    win_z = z_slot;
+                } else {
+                    for w in &mut z_slot {
+                        let _ = w.extract();
+                    }
+                }
+            }
+            return Ok(Some(Winner {
+                slot: d.batch.slot_indices[win_i],
+                decision: Id::new(decision),
+                high: w1[win_i],
+                checks_root,
+                z: win_z,
+                challenge: slot_challenges[win_i],
+                ct: slot_cts[win_i],
+                ct0: slot_ct0s[win_i],
+            }));
+        }
+
+        for mut z_slot in slot_zs {
+            for w in &mut z_slot {
+                let _ = w.extract();
             }
         }
         Ok(None)
@@ -693,6 +1026,7 @@ pub fn check_batch<T: MpcTransport>(
 
 /// The durable barrier must re-check current authorization and sync the
 /// OpenWinner record after verifying the complete vote set.
+#[allow(clippy::too_many_arguments)]
 pub fn release_winner<T: MpcTransport>(
     p: &mut LocalMpcParticipant<T>,
     inv: Inventory,
@@ -745,21 +1079,39 @@ pub fn release_winner<T: MpcTransport>(
     })
 }
 
+pub(super) fn offline_high_bits<T: MpcTransport>(
+    p: &mut LocalMpcParticipant<T>,
+    tr: &PqKeyTranscript,
+    nonce: &[Word],
+    alpha: Fq6,
+) -> Result<[u8; W1_BYTES], String> {
+    guarded(p, |p| {
+        if nonce.len() != L * 256 {
+            return Err("wrong nonce width".into());
+        }
+        let y = apply_matrix(tr, nonce, alpha, &[Poly::ZERO; K]);
+        let raw = high_bits_words(p, &y)?;
+        let high =
+            std::array::from_fn(|i| Poly(std::array::from_fn(|j| i32::from(raw[i * 256 + j]))));
+        Ok(w1_encode(&high))
+    })
+}
+
 #[test]
 fn accounting_covers_all_three_comparisons_and_rejected_candidates() {
     let base = ResourcePlan::for_batch(1, 0).unwrap();
     assert_eq!(base.input_masks, 1280);
-    assert_eq!(base.dabits, 100096);
-    assert_eq!(base.binary_triples, 4352 * 116 + 2816 + 3070 + 13);
+    assert_eq!(base.dabits, 0);
+    assert_eq!(base.binary_triples, 0);
     let full = ResourcePlan::for_batch(4, 15).unwrap();
-    assert_eq!(full.binary_triples, base.binary_triples * 4 + 15 * 23);
-    assert_eq!(full.dabits, base.dabits * 4 + 15 * 23);
+    assert_eq!(full.input_masks, 4 * 1280);
+    assert_eq!(full.binary_triples, 0);
+    assert_eq!(full.dabits, 0);
     assert!(ResourcePlan::for_batch(1, usize::MAX).is_err());
     assert!(ResourcePlan::for_batch(17, 0).is_err());
 }
 
-/// End-to-end online circuit test. Fixed public preprocessing is a test vector
-/// only. No protocol secrets, key material or pools from a live network.
+/// End-to-end online circuit test over 9 signed links (`TS-03` unified engine).
 #[test]
 fn full_slot_over_nine_signed_links_checks_and_releases_one_winner() {
     use fips204::{
@@ -778,8 +1130,6 @@ fn full_slot_over_nine_signed_links_checks_and_releases_one_winner() {
     let msg = b"protocol 21 circuit vector";
     let ids: Vec<u32> = (1..=9).collect();
     let lambdas = lagrange_coefficients(&ids);
-    // Zero nonce is used solely to obtain a deterministic accepting vector
-    // with known high bits under a throwaway test key.
     let w1 = [0u8; W1_BYTES];
     let challenge = sample_in_ball(&compute_c_tilde(&compute_mu(&tr.tr, msg, b""), &w1));
     let z = Zeroizing::new(std::array::from_fn::<_, L, _>(|k| {
@@ -864,7 +1214,6 @@ fn full_slot_over_nine_signed_links_checks_and_releases_one_winner() {
             let plan = ResourcePlan::for_batch(1, 32).unwrap();
             let mut shared_rng = ChaCha20Rng::seed_from_u64(71);
             let alpha = *inv.alpha;
-            let beta = *inv.beta;
             for _ in 0..plan.input_masks {
                 inv.masks
                     .push_back(Auth::public(alpha, Fq6::sample(&mut shared_rng)));
@@ -881,29 +1230,10 @@ fn full_slot_over_nine_signed_links_checks_and_releases_one_winner() {
                 Q - GAMMA2,
                 Q - 1,
             ];
-            for _ in 0..plan.dabits + boundary.len() * 23 {
-                let bit = u32::from(shared_rng.random::<bool>());
-                inv.bits.push_back(DaBit {
-                    arithmetic: Auth::public(alpha, Fq6::at(bit)),
-                    binary: Auth::public(beta, Binary::at(bit)),
-                });
-            }
-            for _ in 0..plan.binary_triples + boundary.len() * 129 {
-                let a = Binary::sample(&mut shared_rng);
-                let b = Binary::sample(&mut shared_rng);
-                inv.triples.push_back(AuthenticatedTriple(
-                    [a, b, a.mul(b)].map(|v| Auth::public(beta, v)),
-                ));
-            }
-            let inputs = boundary.map(|x| Auth::public(alpha, Fq6::at(x as u32)));
-            let observed = Circuit {
-                p: &mut p,
-                inv: &mut inv,
-                pending: Zeroizing::new(Vec::new()),
-            }
-            .high_bits(&inputs)
-            .unwrap();
+            let boundary_words = boundary.map(|x| Auth::public(alpha, Fq6::at(x as u32)));
+            let observed = high_bits_words(&mut p, &boundary_words).unwrap();
             assert_eq!(observed, boundary.map(|x| decompose(x).0 as u8));
+
             let start = std::time::Instant::now();
             let before = p.round;
             let winner = check_batch(&mut p, &mut inv, &decision, &tr, msg, b"", &[w1], input)
@@ -913,10 +1243,14 @@ fn full_slot_over_nine_signed_links_checks_and_releases_one_winner() {
             assert!(winner.check_context(&tr, b"changed", b"").is_err());
             assert!(winner.check_context(&tr, msg, b"x").is_err());
             assert!(winner.check_context(&tr, msg, &[0; 256]).is_err());
-            assert_eq!(inv.bits.len(), inv.triples.len());
+            assert!(inv.masks.is_empty());
+            let check_rounds = p.round - before;
+            assert!(
+                check_rounds < 256,
+                "TS-03: unified bitsliced check_batch must run in < 256 rounds (was 555+ per slot), got {check_rounds}"
+            );
             let vote =
                 sign_threshold_vote(i, "OpenWinner", &winner.digest().unwrap(), &p.sk).unwrap();
-            // Approval signatures are a separate exchange over the frozen root.
             let permits = p.all(Binary::DOMAIN, 7, &vote).unwrap();
             let votes = p
                 .ids
@@ -931,10 +1265,9 @@ fn full_slot_over_nine_signed_links_checks_and_releases_one_winner() {
             let out =
                 release_winner(&mut p, inv, winner, &votes, &tr, msg, b"", |_| Ok(())).unwrap();
             assert!(p.failed);
-            assert!(p.round - before < 2048);
             if i == 1 {
                 eprintln!(
-                    "nine-party online vector: {} exchanges, {:?}",
+                    "nine-party unified online vector: {} exchanges, {:?}",
                     p.round - before,
                     start.elapsed()
                 );
@@ -945,84 +1278,6 @@ fn full_slot_over_nine_signed_links_checks_and_releases_one_winner() {
     }
     let signatures: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
     assert!(signatures.windows(2).all(|p| p[0] == p[1]));
-}
-
-/// Open the four HighBits of each coefficient after authenticated A2B.
-/// With D=2^19-512, u=x+GAMMA2-1 and h=u>>19, floor(u/D) is h
-/// plus the carry from ((u>>9) mod 1024) + h + 1. Keep its low four
-/// bits, including the FIPS wrap from 16 back to 0.
-impl<T: MpcTransport> Circuit<'_, T> {
-    fn high_bits(&mut self, words: &[Word]) -> Result<Vec<u8>, String> {
-        if words.is_empty() || words.len() > K * 256 {
-            return Err("invalid high-bit batch".into());
-        }
-        let bits = self.a2b(words)?;
-        let u = self.plus(&bits, &vec![(GAMMA2 - 1) as u32; words.len()])?;
-        let mut carry: Vec<_> = u.iter().map(|_| self.constant(true)).collect();
-        for i in 0..10 {
-            let mut left = Vec::new();
-            let mut right = Vec::new();
-            for (row, c) in u.iter().zip(&carry) {
-                left.push(row[9 + i].add(c));
-                right.push(if i < 5 {
-                    row[19 + i].add(c)
-                } else {
-                    self.constant(false).add(c)
-                });
-            }
-            let delta = self.and_layer(&left.iter().zip(&right).collect::<Vec<_>>())?;
-            for (c, d) in carry.iter_mut().zip(delta) {
-                *c = c.add(&d);
-            }
-        }
-        let mut high = Vec::new();
-        for i in 0..4 {
-            high.extend(u.iter().zip(&carry).map(|(row, c)| row[19 + i].add(c)));
-            if i < 3 {
-                carry = self.and_layer(
-                    &u.iter()
-                        .map(|row| &row[19 + i])
-                        .zip(&carry)
-                        .collect::<Vec<_>>(),
-                )?;
-            }
-        }
-        self.flush()?;
-        let opened = self.p.checked_open(*self.inv.beta, &high)?;
-        let mut result = vec![0; words.len()];
-        for (i, plane) in opened.chunks_exact(words.len()).enumerate() {
-            for (dst, x) in result.iter_mut().zip(plane) {
-                *dst |= u8::from(x.bit()?) << i;
-            }
-        }
-        Ok(result)
-    }
-}
-
-pub(super) fn offline_high_bits<T: MpcTransport>(
-    p: &mut LocalMpcParticipant<T>,
-    tr: &PqKeyTranscript,
-    nonce: &[Word],
-    alpha: Fq6,
-) -> Result<[u8; W1_BYTES], String> {
-    guarded(p, |p| {
-        if nonce.len() != L * 256 {
-            return Err("wrong nonce width".into());
-        }
-        let y = apply_matrix(tr, nonce, alpha, &[Poly::ZERO; K]);
-        let mut inv = Inventory::with_alpha(p, alpha)?;
-        const EXTRA: usize = 32;
-        inv.replenish(p, 129 * K * 256 + 23 * EXTRA, 23 * (K * 256 + EXTRA), 0)?;
-        let mut c = Circuit {
-            p,
-            inv: &mut inv,
-            pending: Zeroizing::new(Vec::new()),
-        };
-        let raw = c.high_bits(&y)?;
-        let high =
-            std::array::from_fn(|i| Poly(std::array::from_fn(|j| i32::from(raw[i * 256 + j]))));
-        Ok(w1_encode(&high))
-    })
 }
 
 #[test]
@@ -1070,9 +1325,6 @@ fn release_mismatch_poisons_before_permit_or_io() {
         session,
         started: true,
         alpha: Zeroizing::new(Fq6::ZERO),
-        beta: Zeroizing::new(Binary(0)),
-        triples: VecDeque::new(),
-        bits: VecDeque::new(),
         masks: VecDeque::new(),
     };
     let high = [0; W1_BYTES];

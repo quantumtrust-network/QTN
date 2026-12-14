@@ -48,17 +48,18 @@ pub use poseidon::{
     compute_mp12_extract_aux0_commitment, compute_mp12_full_trapdoor_commitment,
     compute_mp12_perturbation_commitment, compute_mp12_quotient_commitment,
     compute_mp12_ternary_pad_commitment, compute_mp12_trapdoor_blind_commitment,
-    compute_nonce_commitment, compute_share_commitment, compute_subshare_commitment, ShareProfile,
-    MLDSA_COEFFS, MLDSA_NUM_POLYS, Q_MLDSA, Q_MP12, Q_VETKD, VETKD_COEFFS,
-    VETKD_MP12_BLIND_POLYS, VETKD_MP12_LWE_TRIT_POLYS, VETKD_MP12_PAD_POLYS,
-    VETKD_MP12_PERTURB_POLYS, VETKD_MP12_QUOT_POLYS, VETKD_MP12_TRAPDOOR_POLYS,
-    VETKD_MP12_Y0_LIMB_POLYS, VETKD_NUM_POLYS,
+    compute_nonce_commitment, compute_share_commitment, compute_sign_blind_commitment,
+    compute_sign_v_commitment, compute_subshare_commitment, ShareProfile, MLDSA_COEFFS,
+    MLDSA_NUM_POLYS, Q_MLDSA, Q_MP12, Q_VETKD, VETKD_COEFFS, VETKD_MP12_BLIND_POLYS,
+    VETKD_MP12_LWE_TRIT_POLYS, VETKD_MP12_PAD_POLYS, VETKD_MP12_PERTURB_POLYS,
+    VETKD_MP12_QUOT_POLYS, VETKD_MP12_TRAPDOOR_POLYS, VETKD_MP12_Y0_LIMB_POLYS, VETKD_NUM_POLYS,
 };
 pub use reshare::{
-    prove_reshare_accumulate, prove_reshare_deal, prove_sign_dispute, verify_reshare_accumulate,
-    verify_reshare_deal, verify_sign_dispute, ReshareAccStatement, ReshareAccWitness,
-    ReshareDealStatement, ReshareDealWitness, SignDisputeProofV3, SignDisputeStatement,
-    SignDisputeWitness,
+    prove_reshare_accumulate, prove_reshare_deal, prove_sign_dispute, prove_zk_sign_dispute_v4,
+    verify_reshare_accumulate, verify_reshare_deal, verify_sign_dispute, verify_zk_sign_dispute_v4,
+    ReshareAccStatement, ReshareAccWitness, ReshareDealStatement, ReshareDealWitness,
+    SignDisputeProofV3, SignDisputeStatement, SignDisputeWitness, ZkSignDisputeProofV4,
+    ZkSignDisputeStatementV4, ZkSignDisputeWitnessV4,
 };
 pub use stark_config::ZkStarkProofV3;
 pub use vetkd_air::share::{

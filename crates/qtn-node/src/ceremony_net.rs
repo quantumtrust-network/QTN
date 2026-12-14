@@ -627,6 +627,7 @@ impl StoredKey {
             tr: compute_tr(&pk_bytes),
             key_slot_tag: slot.tag_byte(),
             s1_poseidon_commitments: BTreeMap::new(),
+            pairwise_seed_commitments: BTreeMap::new(),
         }))
     }
 }

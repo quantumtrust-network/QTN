@@ -11,6 +11,8 @@ description = "QuantumTrust Network (qtn-core) Devnet Prototype: Self-Sustaining
 default = []
 # Exposes single-process simulation reshare helpers strictly for tests and dev examples (`VK-05`).
 dev-single-host = []
+# Exposes centralized `PqPreSignatureStash` bundle dealing strictly for tests and dev fixtures (`TS-10`).
+dev-dealer = []
 
 [dependencies]
 qtn-zk.workspace = true

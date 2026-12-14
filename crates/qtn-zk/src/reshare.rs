@@ -14,9 +14,9 @@ use crate::mldsa_air::{
 };
 use crate::poseidon::{
     bytes_to_digest, compute_poseidon_commitment, compute_statement_digest,
-    nonce_commitment_header, share_commitment_header, sign_quot_commitment_header,
-    subshare_commitment_header, ShareProfile, StatementBlockMeta, MLDSA_COEFFS, MLDSA_NUM_POLYS,
-    Q_MLDSA, Q_VETKD,
+    nonce_commitment_header, share_commitment_header, sign_blind_commitment_header,
+    sign_quot_commitment_header, sign_v_commitment_header, subshare_commitment_header,
+    ShareProfile, StatementBlockMeta, MLDSA_COEFFS, MLDSA_NUM_POLYS, Q_MLDSA, Q_VETKD,
 };
 use crate::stark_config::{
     ZkStarkProofV3, AIR_ID_RESHARE_ACC, AIR_ID_RESHARE_DEAL, AIR_ID_SIGN_DISPUTE,
@@ -653,4 +653,301 @@ pub fn verify_sign_dispute(
             .map_err(|e| format!("SIGN_DISPUTE_DECODE_FAILED: {e}"))?;
     let (_, pub_stmt) = prepare_sign_dispute(stmt, &env.quot_commitment)?;
     verify_mldsa_linear_relation_v3(AIR_ID_SIGN_DISPUTE, &env.stark_proof, &pub_stmt)
+}
+
+/// Zero-`z`-leakage V4 `SignDisputeAir` proof envelope (`TS-02`).
+///
+/// Unlike `SignDisputeProofV3` (which accepted plaintext `v_pub` in the public statement),
+/// `ZkSignDisputeProofV4` keeps `v_i = y_i + c' * s_{1,i} mod (X^256 + 1, q)` inside hiding
+/// Poseidon2 commitment `V_i^(b,s)` (`0` coefficients of `v_i`, `y_i`, or `z` revealed):
+/// 1. `relation_proof` (`4` committed blocks: `C_i^(e)`, `Y_i^(b,s)`, `V_i^(b,s)`, `Q_i^(b,s)`):
+///    proves `w_s * E(s_{1,i}) + w_y * E(y_i) - w_y * E(v_i) + w_q * E(q_wrap) == 0` in `F_{q^6}`.
+/// 2. `eval_proof` (`2` committed blocks: `V_i^(b,s)`, `B_i^(b,s)` at post-commitment committee
+///    coin `(alpha_d, gamma_d, rho_d)`): proves `E_{alpha_d, gamma_d}(v_i) + rho_d * E_{alpha_d, gamma_d}(b_i) == blinded_eval`,
+///    where `b_i` is a fresh one-time uniform mask in `F_q^1280` so `blinded_eval` is exact uniform over `F_{q^6}`.
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct ZkSignDisputeProofV4 {
+    #[cbor(key = 1)]
+    pub quot_commitment: ByteArray<32>,
+    #[cbor(key = 2)]
+    pub relation_proof: ZkStarkProofV3,
+    #[cbor(key = 3)]
+    pub eval_proof: ZkStarkProofV3,
+}
+
+/// Zero-`z`-leakage public inputs for `ZkSignDisputeProofV4` (`TS-02`: zero `v_pub` / `z` polynomials).
+#[derive(Clone, Debug)]
+pub struct ZkSignDisputeStatementV4<'a> {
+    pub key_slot_tag: u8,
+    pub epoch: u64,
+    pub bundle_id: u64,
+    pub node_id: u32,
+    pub slot_idx: u32,
+    pub c_prime: &'a [u64; 256],
+    pub share_commitment: &'a [u8; 32],
+    pub nonce_commitment: &'a [u8; 32],
+    pub v_commitment: &'a [u8; 32],
+    pub blind_commitment: &'a [u8; 32],
+    pub alpha_d: Fq6,
+    pub gamma_d: Fq6,
+    pub rho_d: Fq6,
+    pub blinded_eval: Fq6,
+}
+
+/// Private witness for generating a zero-`z`-leakage `ZkSignDisputeProofV4` (`TS-02`).
+pub struct ZkSignDisputeWitnessV4<'a> {
+    pub share_coeffs: &'a [u64],
+    pub share_salt: &'a [u8; 32],
+    pub nonce_coeffs: &'a [u64],
+    pub nonce_salt: &'a [u8; 32],
+    pub v_coeffs: &'a [u64],
+    pub v_salt: &'a [u8; 32],
+    pub blind_coeffs: &'a [u64],
+    pub blind_salt: &'a [u8; 32],
+    pub quot_salt: &'a [u8; 32],
+}
+
+fn validate_canonical_fq6(val: Fq6, require_nonzero: bool) -> Result<(), String> {
+    if val.0.iter().any(|&c| c >= Q_MLDSA) {
+        return Err("NON_CANONICAL_FQ6_PUBLIC_INPUT".into());
+    }
+    if require_nonzero && val == Fq6::ZERO {
+        return Err("ZERO_FQ6_CHALLENGE_REJECTED".into());
+    }
+    Ok(())
+}
+
+fn zk_sign_dispute_v4_fs_seed(
+    stmt: &ZkSignDisputeStatementV4<'_>,
+    quot_commitment: &[u8; 32],
+) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(b"QTN-ZK-SIGN-DISPUTE-FS-V4-ZERO-Z|");
+    h.update([stmt.key_slot_tag]);
+    h.update(stmt.epoch.to_be_bytes());
+    h.update(stmt.bundle_id.to_be_bytes());
+    h.update(stmt.node_id.to_be_bytes());
+    h.update(stmt.slot_idx.to_be_bytes());
+    h.update(stmt.share_commitment);
+    h.update(stmt.nonce_commitment);
+    h.update(stmt.v_commitment);
+    h.update(stmt.blind_commitment);
+    h.update(quot_commitment);
+    for &c in stmt.c_prime {
+        h.update(c.to_le_bytes());
+    }
+    h.finalize().into()
+}
+
+#[allow(clippy::type_complexity)]
+fn prepare_zk_sign_dispute_v4(
+    stmt: &ZkSignDisputeStatementV4<'_>,
+    quot_commitment: &[u8; 32],
+) -> Result<
+    (
+        Vec<StatementBlockMeta>,
+        MlDsaPublicStatement,
+        Vec<StatementBlockMeta>,
+        MlDsaPublicStatement,
+    ),
+    String,
+> {
+    if stmt.c_prime.iter().any(|&c| c >= Q_MLDSA) {
+        return Err("NON_CANONICAL_SIGN_DISPUTE_V4_CPRIME".into());
+    }
+    validate_canonical_fq6(stmt.alpha_d, true)?;
+    validate_canonical_fq6(stmt.gamma_d, true)?;
+    validate_canonical_fq6(stmt.rho_d, true)?;
+    validate_canonical_fq6(stmt.blinded_eval, false)?;
+
+    let mut fs = FsChallengeStream::from_seed(zk_sign_dispute_v4_fs_seed(stmt, quot_commitment));
+    let alpha_fs = fs.sample_fq6();
+    let gamma_fs = fs.sample_fq6();
+    let (w_s, w_y, w_q) = Fq6::eval_sign_dispute_weights(stmt.c_prime, alpha_fs);
+    let neg_w_y = w_y.neg();
+
+    let v_hdr = sign_v_commitment_header(
+        stmt.key_slot_tag,
+        stmt.bundle_id,
+        stmt.node_id,
+        stmt.slot_idx,
+    )?;
+    let v_com_digest = bytes_to_digest(stmt.v_commitment)?;
+
+    let rel_metas = vec![
+        StatementBlockMeta {
+            header: share_commitment_header(
+                stmt.key_slot_tag,
+                ShareProfile::MlDsa65,
+                stmt.epoch,
+                stmt.node_id,
+            )?,
+            commitment: bytes_to_digest(stmt.share_commitment)?,
+            weight: w_s.to_koalabear(),
+        },
+        StatementBlockMeta {
+            header: nonce_commitment_header(
+                stmt.key_slot_tag,
+                stmt.bundle_id,
+                stmt.node_id,
+                stmt.slot_idx,
+            )?,
+            commitment: bytes_to_digest(stmt.nonce_commitment)?,
+            weight: w_y.to_koalabear(),
+        },
+        StatementBlockMeta {
+            header: v_hdr,
+            commitment: v_com_digest,
+            weight: neg_w_y.to_koalabear(),
+        },
+        StatementBlockMeta {
+            header: sign_quot_commitment_header(
+                stmt.key_slot_tag,
+                stmt.bundle_id,
+                stmt.node_id,
+                stmt.slot_idx,
+            )?,
+            commitment: bytes_to_digest(quot_commitment)?,
+            weight: w_q.to_koalabear(),
+        },
+    ];
+    let rel_stmt = MlDsaPublicStatement {
+        num_blocks: 4,
+        stmt_digest: compute_statement_digest(&rel_metas),
+        target_grand_sum: Fq6::ZERO,
+        alpha: alpha_fs,
+        gamma: gamma_fs,
+    };
+
+    let eval_metas = vec![
+        StatementBlockMeta {
+            header: v_hdr,
+            commitment: v_com_digest,
+            weight: Fq6::ONE.to_koalabear(),
+        },
+        StatementBlockMeta {
+            header: sign_blind_commitment_header(
+                stmt.key_slot_tag,
+                stmt.bundle_id,
+                stmt.node_id,
+                stmt.slot_idx,
+            )?,
+            commitment: bytes_to_digest(stmt.blind_commitment)?,
+            weight: stmt.rho_d.to_koalabear(),
+        },
+    ];
+    let eval_stmt = MlDsaPublicStatement {
+        num_blocks: 2,
+        stmt_digest: compute_statement_digest(&eval_metas),
+        target_grand_sum: stmt.blinded_eval,
+        alpha: stmt.alpha_d,
+        gamma: stmt.gamma_d,
+    };
+    Ok((rel_metas, rel_stmt, eval_metas, eval_stmt))
+}
+
+/// Generates a zero-`z`-leakage `ZkSignDisputeProofV4` proof (`TS-02`) without revealing `v_i` or `z`.
+pub fn prove_zk_sign_dispute_v4(
+    stmt: &ZkSignDisputeStatementV4<'_>,
+    witness: &ZkSignDisputeWitnessV4<'_>,
+) -> Result<Vec<u8>, String> {
+    if witness.share_coeffs.len() != MLDSA_COEFFS
+        || witness.nonce_coeffs.len() != MLDSA_COEFFS
+        || witness.v_coeffs.len() != MLDSA_COEFFS
+        || witness.blind_coeffs.len() != MLDSA_COEFFS
+    {
+        return Err("INVALID_SIGN_DISPUTE_V4_WITNESS_LEN".into());
+    }
+    let mut quot_coeffs = Vec::with_capacity(MLDSA_COEFFS);
+    for l in 0..MLDSA_NUM_POLYS {
+        let s_poly: [u64; 256] = witness.share_coeffs[l * 256..(l + 1) * 256]
+            .try_into()
+            .unwrap();
+        let y_poly: [u64; 256] = witness.nonce_coeffs[l * 256..(l + 1) * 256]
+            .try_into()
+            .unwrap();
+        let v_poly: [u64; 256] = witness.v_coeffs[l * 256..(l + 1) * 256]
+            .try_into()
+            .unwrap();
+        let q_poly = compute_negacyclic_quotient(stmt.c_prime, &s_poly, &y_poly, &v_poly)?;
+        quot_coeffs.extend_from_slice(&q_poly);
+    }
+    let quot_hdr = sign_quot_commitment_header(
+        stmt.key_slot_tag,
+        stmt.bundle_id,
+        stmt.node_id,
+        stmt.slot_idx,
+    )?;
+    let quot_commitment = compute_poseidon_commitment(
+        quot_hdr,
+        &quot_coeffs,
+        ShareProfile::MlDsa65,
+        witness.quot_salt,
+    )?;
+    let (rel_metas, rel_stmt, eval_metas, eval_stmt) =
+        prepare_zk_sign_dispute_v4(stmt, &quot_commitment)?;
+
+    let rel_blocks = vec![
+        MlDsaBlockWitness {
+            meta: rel_metas[0],
+            coeffs: witness.share_coeffs.to_vec(),
+            salt: *witness.share_salt,
+        },
+        MlDsaBlockWitness {
+            meta: rel_metas[1],
+            coeffs: witness.nonce_coeffs.to_vec(),
+            salt: *witness.nonce_salt,
+        },
+        MlDsaBlockWitness {
+            meta: rel_metas[2],
+            coeffs: witness.v_coeffs.to_vec(),
+            salt: *witness.v_salt,
+        },
+        MlDsaBlockWitness {
+            meta: rel_metas[3],
+            coeffs: quot_coeffs.clone(),
+            salt: *witness.quot_salt,
+        },
+    ];
+    quot_coeffs.zeroize();
+    let relation_proof =
+        prove_mldsa_linear_relation_v3(AIR_ID_SIGN_DISPUTE, &rel_blocks, &rel_stmt)?;
+
+    let eval_blocks = vec![
+        MlDsaBlockWitness {
+            meta: eval_metas[0],
+            coeffs: witness.v_coeffs.to_vec(),
+            salt: *witness.v_salt,
+        },
+        MlDsaBlockWitness {
+            meta: eval_metas[1],
+            coeffs: witness.blind_coeffs.to_vec(),
+            salt: *witness.blind_salt,
+        },
+    ];
+    let eval_proof =
+        prove_mldsa_linear_relation_v3(AIR_ID_SIGN_DISPUTE, &eval_blocks, &eval_stmt)?;
+
+    let env = ZkSignDisputeProofV4 {
+        quot_commitment: ByteArray::new(quot_commitment),
+        relation_proof,
+        eval_proof,
+    };
+    cbor2::to_canonical_vec(&env).map_err(|e| format!("SIGN_DISPUTE_V4_ENCODE_FAILED: {e}"))
+}
+
+/// Verifies a serialized zero-`z`-leakage `ZkSignDisputeProofV4` envelope (`TS-02`).
+pub fn verify_zk_sign_dispute_v4(
+    stmt: &ZkSignDisputeStatementV4<'_>,
+    proof_bytes: &[u8],
+) -> Result<(), String> {
+    if proof_bytes.is_empty() || proof_bytes.len() > crate::threshold::MAX_PROOF {
+        return Err("invalid proof length".into());
+    }
+    let env: ZkSignDisputeProofV4 =
+        crate::threshold::decode(proof_bytes, crate::threshold::MAX_PROOF)
+            .map_err(|e| format!("SIGN_DISPUTE_V4_DECODE_FAILED: {e}"))?;
+    let (_, rel_stmt, _, eval_stmt) = prepare_zk_sign_dispute_v4(stmt, &env.quot_commitment)?;
+    verify_mldsa_linear_relation_v3(AIR_ID_SIGN_DISPUTE, &env.relation_proof, &rel_stmt)?;
+    verify_mldsa_linear_relation_v3(AIR_ID_SIGN_DISPUTE, &env.eval_proof, &eval_stmt)
 }
