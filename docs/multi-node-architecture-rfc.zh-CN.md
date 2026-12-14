@@ -3,7 +3,7 @@
 **[English](multi-node-architecture-rfc.md) | [简体中文](multi-node-architecture-rfc.zh-CN.md)** · [白皮书](whitepaper.zh-CN.md) · [协议蓝图](blueprint.zh-CN.md) · [治理与权责规范](governance-and-roles.zh-CN.md) · [用户与开发者指南](user-guide.zh-CN.md) · [AccountId 规范](account-id-design.zh-CN.md) · [API 参考](api-reference.md)
 
 - **文档状态**：**全部实施完成（M1、M2、M3、M4 已全部落地 `main`）** — 已满足首个公开多主机测试网启动条件（外部独立审计与 Track A HSM / CCADB 认证作为主网上线门控）
-- **协议基线**：`qtn-core v0.5.0` + `qtn-zk v0.5.0` + `qtn-mpc v0.5.0` + `qtn-node v0.5.0`（`STORAGE_SCHEMA_VERSION = 16`，V3 核心子系统与 [RFC-002](storage-architecture-rfc.zh-CN.md) 四支柱存储架构）
+- **协议基线**：`qtn-core v0.5.0` + `qtn-zk v0.5.0` + `qtn-mpc v0.5.0` + `qtn-node v0.5.0`（`STORAGE_SCHEMA_VERSION = 17`，V3 核心子系统与 [RFC-002](storage-architecture-rfc.zh-CN.md) 四支柱存储架构）
 - **核心技术栈**：
   - **零知识证明后端**：**Plonky3**（纯 Rust 原生 31-bit `KoalaBear` 5 次扩域 + `Poseidon2KoalaBear<16>` + SIMD LogUp AIR STARK；后量子、透明、无信任设置）
   - **多主机 BFT 共识、网络与存储**：**Commonware `2026.11.0`**（`commonware-consensus::simplex`、`commonware-p2p`、`commonware-runtime` 确定性与 `storage::faulty` 混沌仿真器、`commonware-storage` 四支柱 `qmdb::current` + `mmb::full` + `archive` + `fixed::Journal`）

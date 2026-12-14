@@ -2,7 +2,7 @@
 
 > This codebase is yours: what it's for and how it's built are your call, and you'll keep building on it.
 >
-> **Status**: Multi-host testnet-ready prototype (`v0.5.0`, `STORAGE_SCHEMA_VERSION = 16`; **V3 Core Subsystems + RFC-001 M1–M4 & RFC-002 PR-1–PR-4 landed**). Keep security caveats honest in docs and code comments — never claim production FIPS 140-3 Level 3 HSM custody, CCADB/WebTrust audit completion, or external third-party cryptographic audit sign-off until mainnet audits are completed.
+> **Status**: Multi-host testnet-ready prototype (`v0.5.0`, `STORAGE_SCHEMA_VERSION = 17`; **V3 Core Subsystems + RFC-001 M1–M4 & RFC-002 PR-1–PR-4 landed**). Keep security caveats honest in docs and code comments — never claim production FIPS 140-3 Level 3 HSM custody, CCADB/WebTrust audit completion, or external third-party cryptographic audit sign-off until mainnet audits are completed.
 
 ---
 
@@ -27,7 +27,7 @@ qtn/
 │   │       ├── light_client.rs# V8 light-client inclusion & exclusion proof verification
 │   │       ├── identity.rs    # Identity URI registry (DNS / account-scoped / opaque ownership rules)
 │   │       ├── stable_codec.rs# Compact integer-keyed CBOR *Repr codecs (RFC 8949)
-│   │       ├── storage.rs     # Atomic state.cbor + 0600 devnet_keys.cbor persistence (schema v16)
+│   │       ├── storage.rs     # Atomic state.cbor + 0600 devnet_keys.cbor persistence (schema v17)
 │   │       ├── acme_server.rs # Unified HTTP gateway (ACME v2 + PLANTS MTC Standalone & 202->200 Landmark routes, C2SP /mtc/* tiles, Chain RPC, V8 proofs, /metrics)
 │   │       ├── p2p_node.rs    # 13-node CBOR + COSE_Sign1 TCP daemons, WAL tombstones, DNS-01
 │   │       ├── dkg.rs / stash.rs / signer.rs / ring.rs / shamir.rs
@@ -43,7 +43,7 @@ qtn/
 │   │       ├── aead_channel.rs# 1-RTT mutual ML-KEM-768 + ML-DSA-65 handshake -> ChaCha20-Poly1305 streams, EchoTranscriptHasher & dispute frames
 │   │       ├── dabit_esc.rs / shamir_mpc.rs # ESC Cut-and-Choose daBits (~4.0 triples/daBit), Beaver triples & Kogge-Stone/CSA HighBits
 │   │       ├── dkg.rs / vetkd_trapdoor_dkg.rs # Dynamic `t-of-n` ML-DSA-65 DKG (`NodeId > 20`) & Schur-complement Module-MP12 trapdoor DKG + MPK-invariant reshare
-│   │       ├── offline.rs     # 6-round AEAD 16-slot pre-signature pipeline (`PreSigBundleManifestV3`, bad-boundary `w_0` pre-filtering `> 55%` hit rate)
+│   │       ├── offline.rs     # Dealerless AEAD 16-slot pre-signature pipeline (`PreSigBundleManifestV3`, unbiased 20-bit FIPS 204 nonces `~97%` bundle hit rate, zero `w_0` leakage)
 │   │       ├── online.rs      # Pre-Open MAC/Echo gated online signing (`ExcludeSilent` liveness retry, zero rejected-`z` leakage, `Equivocation`/`InvalidShare`)
 │   │       └── wire.rs        # Wire framing for Commonware `CH_MPC_OFFLINE`
 │   ├── qtn-node/              # Commonware multi-host BFT stack (`qtn-validator`, `qtn-signer`, `qtn-gateway`) & Byzantine + faulty-storage chaos sim

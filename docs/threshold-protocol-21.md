@@ -2,7 +2,7 @@
 
 [简体中文](threshold-protocol-21.zh-CN.md) · [API and wire formats](api-reference.md#6-simplex-threshold-protocol-21) · [Storage](storage-architecture-rfc.md)
 
-This is a development implementation of the v2.1 design. The wire version is 21 and the storage schema is 15. The signer vault payload version is 22. Use new chain and key material and empty storage partitions. Keep the original keys and consumption journals together. There is no migration tool.
+This is a development implementation of the v2.1 / V3 design. The wire version is 21, the storage schema is 17, and the signer vault payload version is 23 (older schemas are rejected cleanly on startup). Use new chain and key material and empty storage partitions. Keep the original keys and consumption journals together. There is no migration tool.
 
 ## Execution and authorization
 
@@ -18,7 +18,7 @@ This is a development implementation of the v2.1 design. The wire version is 21 
 | --- | --- |
 | ICA and root | 9 of 13 and 11 of 16 respectively. A bundle has 18 slots. The ledger checks signed manifests, compatible delivery rows and one lock. The sender and MPC sets remain fixed across rejected batches. |
 | Private rejection | Each recipient verifies a STARK, ciphertext path and decrypted commitment. The reference circuit uses authenticated openings, sacrificed triples and cross-domain bits. Unanimous `OpenWinner` permits precede opening. At least the threshold number of `ReleaseAck` votes bind the result after independent FIPS 204 verification. |
-| vetKD | Each authorization consumes one master-key use, including aborted attempts. The limit is 2²⁰. Attempts 0–4 occupy the upper byte of the session ID. Witnesses verify nine encrypted shares, 36 pair matches and the aggregate. L1 checks witness signatures and canonical coefficients. |
+| vetKD | Each authorization consumes one master-key use, including aborted attempts. The limit is 2²⁰. Attempts 0–4 occupy the upper byte of the session ID. Supervisors stream nine `VetKdExtractShareAir` STARK-verified encrypted shares one at a time (`<= 384 KiB` streamed witness envelope), check 36 pair matches and produce the signed witness aggregate. L1 checks witness signatures and canonical coefficients. |
 | Attribution | Missing messages, sampling rejection and timeouts carry no penalty. Historical records bind signed headers, delivery replay, proof mismatches and pair disputes to the committee that acted. A pair dispute reveals only one session seed and a proof of its derivation. |
 
 The first attempt window is 30 slots. A finalized unanimous rejection renews the next batch for up to 30 slots within the existing order and authorization deadlines. The signer WAL uses 128-byte frames. A write or sync failure disables the vault. After recovery, incomplete reservations are spent. A successful activation invalidates older attempts. Reuse of a master public key preserves its usage counter.
@@ -58,7 +58,7 @@ For context see [MAC checking in MASCOT](https://eprint.iacr.org/2016/505.pdf#pa
 | A1 Proofs | Binding, share, pair derivation and directed-delivery replay checks | Individual component estimates do not establish lifetime security. |
 | A2 Active MPC | Per-holder VSS, authenticated openings, sacrifice, daBits, distributed DKG and an 18-slot generation path | Full-bundle preprocessing cost and live issuance still need validation. |
 | A3 Protocol | Orders, locks, receipts, refunds, CRLs and historical evidence | Asynchronous TLS profiles cover servers, clients and dual mTLS. Mailbox proof is unavailable. |
-| A4 Storage | Schema 16, durable journal, dual-track PLANTS MTC tiled store, finality checkpoint, per-entry history and restart | Encrypted materials survive restart. Exhaustive power-cut tests remain open. |
+| A4 Storage | Schema 17, durable journal, dual-track PLANTS MTC tiled store + persisted checkpoints, finality checkpoint, per-entry history and restart | Encrypted materials survive restart. Exhaustive power-cut tests remain open. |
 | A5 Processes | Signed genesis, isolated holders, same-root proofs, committee tests, derivation delivery and restart | Loopback coverage uses four validators and 13 vetKD holders. Cross-host acceptance is pending. |
 | A6 Release | Independent signature verification, simulator isolation and test scripts | Retiring the original reference paths requires acceptance of their replacements. External review remains pending. |
 
@@ -107,7 +107,7 @@ Arithmetic sampling uses the [random-square method](https://www.daimi.au.dk/~iva
 
 ## Proof error estimates
 
-`python3 -B scripts/verify_lattice_security.py` separates error terms under the pinned Plonky3 0.8 parameters. The corrected query estimate is 126.32 bits. For the largest signing batch, DEEP-ALI, batching and folding give about 107.91, 98.54 and 108 bits respectively. Query grinding provides no credit for the other terms. These figures do not establish 128-bit security for one proof or a whole order. The earlier trace measurements predate the column and header changes. Remeasure them before capacity planning. The crate wipes the secret buffers it controls. Memory transferred to Plonky3 and compiler-generated copies need separate review.
+`python3 -B scripts/verify_lattice_security.py` separates error terms under the V3 `KoalaBear` quintic-extension ($|\mathbb{F}_{p^5}| \approx 2^{154.94}$) Plonky3 0.8 parameters (`HidingFriPcs`, `log_blowup = 4, num_queries = 30, query_pow_bits = 16`), achieving `128.83–134.45 bits` single-proof composite soundness (including algebraic Schwartz-Zippel folding terms) across all 9 AIRs. Cumulative lifetime multi-proof bounds, memory transferred internally to Plonky3, and compiler-generated temporary copies still require external cryptographic audit review.
 
 Short sampling, squares, rejection flags and public outputs use Reed–Solomon consistency for openings. The folding and online paths also use pre-authenticated data. Fold coefficients use 23 or 52 bits each. Encrypted deliveries bind the recipient key and session. Cross-domain bits use a tree of XORs.
 

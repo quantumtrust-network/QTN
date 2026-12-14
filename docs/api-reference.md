@@ -3,7 +3,7 @@
 [Whitepaper (EN)](whitepaper.md) · [白皮书 (中文)](whitepaper.zh-CN.md) · [Protocol Blueprint](blueprint.md) · [Governance & Roles](governance-and-roles.md) · [User Guide (EN)](user-guide.md) · [用户指南 (中文)](user-guide.zh-CN.md) · [AccountId Spec](account-id-design.md)
 
 Default base URL: `http://127.0.0.1:18880` (override externally with `--public-url`).
-HTTP limits: max body **`2 MiB`** (`413 Payload Too Large`), max **64** headers, max **8 KiB** header line, **10 s** I/O timeouts, **128** concurrent connections, **`10,000`** active FIFO `Replay-Nonce`s.
+HTTP limits: max body **`4 MiB`** (`413 Payload Too Large` on `qtn-core` ACME gateway; `2 MiB` wire / `1 MiB` decoded CBOR on `qtn-validator` / `qtn-gateway` transaction routes), max **64** headers, max **8 KiB** header line, **10 s** I/O timeouts, **128** concurrent connections, **`10,000`** active FIFO `Replay-Nonce`s.
 
 ---
 
@@ -15,15 +15,15 @@ HTTP limits: max body **`2 MiB`** (`413 Payload Too Large`), max **64** headers,
 | :--- | :--- | :--- | :--- |
 | `GET` | `/acme/directory` | Public | Directory discovery (`newNonce`, `newAccount`, `newOrder`, `revokeCert`, `keyChange`, `renewalInfo`, `meta.profiles`, `meta.supportedAccountJwsAlgs`) |
 | `HEAD` / `GET` | `/acme/new-nonce` | Public | Returns fresh anti-replay `Replay-Nonce` header (`200` for HEAD, `204` for GET) |
-| `GET` | `/acme/renewal-info/{certID}` | Public | Dynamic RFC 9773 ARI (`b64url(AKI).b64url(serial)` or serial hex); includes `Retry-After: 21600`. Shifts immediately to `[now, now+1h]` when revoked |
+| `GET` | `/acme/renewal-info/{certID}` | Public | Dynamic RFC 9773 ARI (`b64url(DER_AKI_keyIdentifier).b64url(minimal_DER_serial_content)` extracted directly from the issued X.509/MTC certificate DER, or serial hex); includes `Retry-After: 21600`. Shifts immediately to `[now, now+1h]` when revoked |
 | `POST` | `/acme/new-account` | JWS (`jwk`) | Create or fetch unified account (`ML-DSA-65` or `ES256`). Optional `accountNonce` (base-10 `u128` string, default `"0"`) & `accountId` assertion for vanity IDs; optional `externalAccountBinding` (`HS256`) for Web2 Sponsor billing. `Location: .../acme/acct/{22-b64url}` |
 | `POST` | `/acme/key-change` | JWS (`kid`) + inner JWS (`jwk`) | Rotate account key (`ES256 → ML-DSA-65` supported). Optional inner `"pqLock": true` enables irreversible quantum ratchet; optional `"revokeOldChainKey": true` also removes previous credential from on-chain `AccountState` |
 | `POST` | `/acme/acct/{id}` | JWS (`kid`) | Fetch account state (`{id}` is the 22-char canonical Base64URL `AccountId`), update `contact`, or set `"status": "deactivated"` (ACME-only; does not freeze on-chain `QTN`) |
 | `POST` | `/acme/acct/{id}/orders` | JWS (`kid`) | List order URLs owned by `{id}` |
-| `POST` | `/acme/new-order` | JWS (`kid`) | Create order with `identifiers` (`dns`, plus `uri` on `tls-client`/`mtls`) and optional `profile` (`tls-server`, `shortlived`, `tls-client`, `mtls`) |
+| `POST` | `/acme/new-order` | JWS (`kid`) | Create order with `identifiers` (`dns`, plus `uri` on `tls-client`/`mtls`/`mtc-track-b`) and optional `profile` (`tls-server`, `shortlived`, `tls-client`, `mtls`, `mtc`, `mtc-track-a`, `mtc-track-b`) |
 | `POST` | `/acme/authz/{id}` | JWS (`kid`, POST-as-GET) | Fetch authorization status and challenges (`http-01` + `dns-01`; wildcards `*.domain` expose `dns-01` only) |
 | `POST` | `/acme/chall/{id}` | JWS (`kid`) | Trigger dACME validation (`http-01` or `dns-01`) of a **pending** authorization by the 13 devnet attestors; it turns `valid` once `dacme_quorum()` (`9`) of them confirm (the challenge moves to `processing`; network I/O runs outside the gateway lock). An RFC 8659 **CAA** check runs first (`issue` / `issuewild` must permit `quantumtrust.network`, else `403 caa`). In `--loopback-http01` dev mode an optional `{"http01Port": <configured_port>}` is accepted; arbitrary ports return `403` |
-| `POST` | `/acme/finalize/{id}` | JWS (`kid`) | Submit `{"csr": "<b64url DER ML-DSA-65 CSR>"}`. Requires every CAA check to be at most **8 h** old (CA/B BR §3.2.2.8). All-or-nothing: the TBS embeds an SMT-CT proof for a pinned block height → read-only fee preflight → threshold signing → ONE block records the SMT-CT entry, certificate owner, identity bindings (`dns:<name>` + URI SANs) and the fee (**`120 Gas`**, `80 Gas` for the 7-day `shortlived` profile; prepaid or Sponsor on-demand `QTN -> Gas` burn). A signing failure charges nothing. Validity is inclusive (`notAfter - notBefore + 1 s = days × 86,400`) |
+| `POST` | `/acme/finalize/{id}` | JWS (`kid`) | Submit `{"csr": "<b64url DER ML-DSA-65 CSR>"}`. Requires every CAA check to be at most **8 h** old (CA/B BR §3.2.2.8). Traditional X.509 profiles (`120 Gas`, `80 Gas` for 7-day `shortlived`) verify fee preflight → threshold `ML-DSA-65` signing → atomic block settlement; IETF PLANTS MTC profiles (`mtc` / `mtc-track-a` 7-day = **`2 Gas`**, `mtc-track-b` 90-day = **`5 Gas`**) settle `AppendMtcLogEntry` + ownership + identity bindings in ONE block, persist durable post-settlement progress (`pending_settled_mtc_orders`, idempotent across restarts without double-charging), and collect `CA + >= 2` external independent Mirror Cosigner signatures (Track A fails closed if mirror quorum is unreachable). Validity is inclusive (`notAfter - notBefore + 1 s = days × 86,400`) |
 | `POST` | `/acme/order/{id}` | JWS (`kid`, POST-as-GET) | Fetch order status (owner-only; cross-account returns `403`) |
 | `POST` | `/acme/cert/{id}` | JWS (`kid`, POST-as-GET) | Download 3-cert `application/pem-certificate-chain` (or Standalone `id-alg-mtcProof` X.509 PEM + `Link: <.../acme/cert/{id}/landmark>; rel="acme-optional-alternate"` for `profile: "mtc"` / `"mtc-track-b"`; owner-only) |
 | `GET` / `POST` | `/acme/cert/{id}/landmark` | Public `GET` or JWS | Poll for the 0-signature Landmark-Relative MTC (`draft-ietf-plants-merkle-tree-certs-09` §6.4.4): returns `202 Accepted` + `Retry-After` until a Landmark covers the entry index, then `200 OK` PEM |
@@ -33,11 +33,11 @@ HTTP limits: max body **`2 MiB`** (`413 Payload Too Large`), max **64** headers,
 
 | Method | Path | Auth | Content-Type | Description |
 | :--- | :--- | :--- | :--- | :--- |
-| `GET` | `/pki/mtc/tree-head` | Public | JSON or `application/cbor` (`?format=cbor` / `Accept`) | Dual-track IETF PLANTS MTC status (`trackA` `log=1..=32768`, `trackB` `log=32769..=65535`, `ctMmbRootHex`, `mirrorCosigners`), or canonical CBOR `MtcCheckpoint` when `?format=cbor` |
-| `GET` | `/pki/mtc/{track}/ca.pem` | Public | `application/x-pem-file` | RFC 9925 unsigned MTC CA trust-anchor certificate (`id-pe-mtcCertificationAuthority-SHA256 = 1.3.6.1.5.5.7.1.38`) for `track-a` (`<PEN>.1`) or `track-b` (`<PEN>.2`) |
-| `GET` | `/pki/mtc/{track}/cosigners.json` | Public | `application/json` | Trusted CA Cosigner, independent Mirror Cosigner public keys, active Landmark subtrees, and retired revoked serial ranges |
-| `POST` | `/pki/mtc/{track}/advance-landmark` | Operator / Devnet | `application/json` | Allocates the next Landmark record covering newly appended MTC log entries |
-| `GET` | `/mtc/{track}/{log_no}/{checkpoint,landmarks,consistency,tile/*}` | Public | `text/plain` / `application/octet-stream` | Static cacheable `C2SP mtc-tlog@v0.2.0` + `tlog-tiles@v1.0.0` endpoints (`8,192 B` immutable full hash tiles `Cache-Control: public, max-age=31536000, immutable`, partial `.p/<W>` tiles, and `tile/entries/*` bundles) |
+| `GET` | `/pki/mtc/tree-head` | Public | JSON or `application/cbor` (`?format=cbor` / `Accept`) | Dual-track IETF PLANTS MTC status (`trackA` `log=1..=32768`, `trackB` `log=32769..=65535`, `ctMmbRootHex`, `mirrorCosigners`), or canonical CBOR `MtcDualTrackTreeHeadCbor` (carrying both tracks' log numbers, sizes, roots, and optional `MtcCheckpoint`s) when `?format=cbor` |
+| `GET` | `/pki/mtc/{track}/ca.pem` | Public | `application/x-pem-file` | RFC 9925 unsigned MTC CA trust-anchor certificate (`id-pe-mtcCertificationAuthority-SHA256 = 1.3.6.1.5.5.7.1.38`, plus non-critical log-prefix discovery extension `1.3.6.1.4.1.64829.2.2` IA5String `{base_url}/mtc/{track}`) for `track-a` (`<PEN>.1`) or `track-b` (`<PEN>.2`) |
+| `GET` | `/pki/mtc/{track}/cosigners.json` | Public | `application/json` | Trusted CA Cosigner, independent Mirror Cosigner public keys, active Landmark subtrees, and **CA-signed revocation & retired-generation feed** (`revokedSerials`, `retiredSerialRanges`, `statusIssuedAtUnix`, `statusExpiresAtUnix`, `statusSignatureHex` over `"QTN-MTC-REVOCATION-STATUS-V3\n\0"`) |
+| `POST` | `/pki/mtc/{track}/advance-landmark` | Operator Bearer (`X-QTN-Operator-Token` / `Authorization: Bearer`) | `application/json` | Promotes the next Landmark strictly up to the latest policy-cosigned checkpoint (`403` when `--operator-token` is unset, `401` on invalid token; periodic background scheduler runs automatically every `--mtc-landmark-interval-secs`) |
+| `GET` | `/mtc/{track}/{log_no}/{checkpoint,landmarks,consistency,tile/*}` | Public | `text/plain` / `application/octet-stream` / `application/cbor` | Static cacheable `c2sp.org/signed-note` checkpoint (`?format=cbor` returns `MtcCheckpoint` CBOR), `landmarks`, `consistency?old=&new=` / `?start=&end=&new=`, and `C2SP tlog-tiles` (`8,192 B` immutable full tiles `Cache-Control: public, max-age=31536000, immutable`; partial `.p/<W>` tiles & mutable checkpoints/landmarks `Cache-Control: no-store`). QTN profile uses **`ML-DSA-65` + QTN PEN (`64829`) `oid/1.3.6.1.4.1.<PEN>...` origin/signer lines** (not `ML-DSA-44`) |
 | `GET` | `/pki/root.pem` | Public | `application/x-pem-file` | Root CA X.509v3 PEM (`ML-DSA-65`) |
 | `GET` | `/pki/ica.pem` | Public | `application/x-pem-file` | Issuing CA X.509v3 PEM (AIA `caIssuers` target) |
 | `GET` | `/pki/crl.pem` | Public | `application/pkix-crl` | Issuing-CA X.509v2 CRL (CDP of leaf certificates). `nextUpdate = thisUpdate + 7 d`; re-signed on every revocation and when fetched after 3.5 d; monotonic `cRLNumber` |
@@ -49,7 +49,7 @@ HTTP limits: max body **`2 MiB`** (`413 Payload Too Large`), max **64** headers,
 | `POST` | `/pki/iccsa/register` | JWS (`kid`) | `application/jose+json` | Register a Track B `identity_uri` in the on-chain identity registry (`5 Gas`). `scheme://<dns-name>/…` and `did:web:<dns-name>` need a current ACME authorization of the SAME account for that host (a fresh proof also transfers ownership); `qtn://<own AccountId>/…` is account-scoped; `urn:` / other `did:` methods are first-come, owner-only; `dns:` is reserved. Re-binding supersedes (revokes, reason 4) the previous record in the same block |
 | `POST` | `/pki/iccsa/rotate` | JWS (`kid`) | `application/jose+json` | Rotate `spki_sha256_hex` for an owned `identity_uri` (`5 Gas`; same rules, old record superseded) |
 | `POST` | `/pki/iccsa/revoke` | JWS (`kid`) | `application/jose+json` | Revoke an owned `identity_uri` (**`0 Gas`**, prepaid at registration; rolls MTC head) |
-| `POST` | `/pki/vetkd/derive` | JWS (`kid`) | `application/jose+json` | One-round `Z_Q[Y]/(Y^2048 + 1)` Ring-LWE transport-blinded Module-MP12 identity-key extraction (`50 Gas`), proved by each replica via `112 × 4,096` `KoalaBear` `VetKdExtractShareAir` (0 client ciphertext STARK required; supports `AccountPrivate` / `VerifiedDomain` / `TimeLock` scopes) |
+| `POST` | `/pki/vetkd/derive` | JWS (`kid`) | `application/jose+json` | One-round `Z_Q[Y]/(Y^2048 + 1)` Ring-LWE transport-blinded Module-MP12 identity-key extraction (`50 Gas`): each participating replica produces and verifies a `112 × 4,096` `KoalaBear` `VetKdExtractShareAir` STARK proof bound to `(epoch, session_id, share_commitment, scope, identity, u_id, tpk)` before aggregation (`0` client ciphertext STARK; `ciphertext` is optional when extracting reusable `sk_id` across `AccountPrivate` / `VerifiedDomain` / `TimeLock` scopes) |
 
 ### 1.3 Sovereign PoS-BFT Chain Ledger RPC & Metrics (12 Routes)
 
@@ -226,22 +226,25 @@ signed-passkey-tx = {
   2 => bstr .size 16,   ; sender (AccountId)
   3 => tstr,            ; cred_id
   4 => uint,            ; nonce
-  5 => any,             ; payload (SystemPrimitivePayload, struct-variant fields use integer keys 1..=69; BurnQtnForGas uses 30..=32, TransferGas uses 12 & 33, SetReserveGasRateVote uses 34, shortlived uses 35, dacme_attestations uses 29 in RegisterMtcCert & RequestThresholdX509Cert; committee epoch & fraud-proof txs RegisterL2Signer / ProposeCommitteeRotation / SubmitReshareDealing / FileReshareComplaint / RespondReshareComplaint / AdvanceResharePhase / CommitResharedEpoch / ActivateResharedEpoch / SubmitSigningFraudProof use keys 36..=56; ClaimStakingRewards is a unit variant)
+  5 => any,             ; payload (SystemPrimitivePayload, struct-variant fields use integer keys 1..=82: BurnQtnForGas 30..=32, TransferGas 12 & 33, SetReserveGasRateVote 34, shortlived 35, dacme_attestations 29, committee/reshare/dispute/protocol-21 keys 36..=73; CallAppVaultDerive uses key 80 = optional VetKdIdentityScope and key 81 = optional PqVetKdCiphertext with signing-preimage discriminator 0x23 when either is non-default; RegisterMtcCert uses key 82 = optional DER SubjectPublicKeyInfo spki_der; ClaimStakingRewards is a unit variant)
   6 => bstr             ; signature (COSE_Sign1 bytes)
 }
 
-; MtcCheckpoint (GET /pki/mtc/tree-head?format=cbor & C2SP mtc-tlog checkpoint, draft-ietf-plants-merkle-tree-certs-09)
+; TrustAnchorId, MtcCheckpoint & Dual-Track Tree Head (GET /pki/mtc/tree-head?format=cbor & /mtc/{track}/{log_no}/checkpoint?format=cbor)
+trust-anchor-id = {
+  1 => bstr             ; DER RELATIVE-OID content octets (1..=32 B, e.g. <PEN>.1 / <PEN>.2)
+}
 mtc-aligned-subtree = {
   1 => uint,            ; start
   2 => uint,            ; end
   3 => bstr .size 32    ; subtree_hash (RFC 9162 SHA-256 MTH)
 }
 mtc-cosignature = {
-  1 => bstr,            ; cosigner_id (DER RELATIVE-OID bytes, 1..=32 B)
+  1 => trust-anchor-id, ; cosigner_id
   2 => bstr             ; signature (raw ML-DSA-65 3,309 B or ML-DSA-44 2,420 B over CosignedSubtree "subtree/v1\n\0")
 }
 mtc-checkpoint = {
-  1 => bstr,            ; ca_id (DER RELATIVE-OID bytes)
+  1 => trust-anchor-id, ; ca_id
   2 => uint,            ; log_number (Track A: 1..=32768, Track B: 32769..=65535)
   3 => uint,            ; timestamp_unix
   4 => uint,            ; prev_tree_size
@@ -253,10 +256,22 @@ mtc-checkpoint = {
   10 => [ * mtc-cosignature ], ; left_subtree_signatures
   11 => [ * mtc-cosignature ]  ; right_subtree_signatures
 }
+mtc-dual-track-tree-head = {
+  1 => uint,            ; mtc_window_id
+  2 => bstr .size 32,   ; ct_mmb_root (QTN-MTC-DUAL-TRACK-ROOT-V3|)
+  3 => uint,            ; track_a_log_number
+  4 => uint,            ; track_a_tree_size
+  5 => bstr .size 32,   ; track_a_root_hash
+  ? 6 => mtc-checkpoint,; track_a_checkpoint (omitted when None)
+  7 => uint,            ; track_b_log_number
+  8 => uint,            ; track_b_tree_size
+  9 => bstr .size 32,   ; track_b_root_hash
+  ? 10 => mtc-checkpoint; track_b_checkpoint (omitted when None)
+}
 
 ; Persistent Devnet Keystore (<data-dir>/devnet_keys.cbor, DevnetKeystoreRepr, 0600, atomic write)
 devnet-keys-file = {
-  1 => 16,              ; schema_version (STORAGE_SCHEMA_VERSION = 16)
+  1 => 17,              ; schema_version (STORAGE_SCHEMA_VERSION = 17)
   2 => tstr,            ; warning
   3 => bstr .size 32,   ; genesis_seed (all genesis keys are derived from domain-separated sub-seeds)
   ? 4 => bstr,          ; root_cert_der (genesis Root CA certificate, persisted after the ceremony)
@@ -289,15 +304,19 @@ system-op = { "FaucetCredit": { 1 => account, ? 2 => faucet-opening, 3 => uint, 
           / { "BindIdentity": { 13 => bstr .size 32, 15 => uint, 19 => account, 20 => tstr } }
           / { "SupersedeIdentity": { 15 => uint, 17 => tstr, 20 => tstr } }
           / { "RotateCredential": { 1 => account, 21 => int, 22 => bstr, 23 => bool, ? 24 => tstr } }
+          / { "AppendMtcLogEntry": { 28 => mtc-track, 29 => uint, 30 => uint, 31 => bstr, 13 => bstr .size 32, 15 => uint, 14 => ct-cert-record, 19 => account } }
           / { "SlashValidator": { 1 => account, 25 => uint } }
+          / { "Threshold": { 26 => threshold-command } }
+          / { "EnqueueGatewayOrder": { 27 => gateway-order } }
 account = bstr .size 16
 faucet-opening = { 1 => credential, 2 => bstr .size 16, 3 => bool, 4 => bstr }  ; 2 = u128 nonce, 4 = COSE_Sign1 PoP
 
 ; Persistent Devnet Snapshot (<data-dir>/state.cbor, GatewaySnapshotRepr in crates/qtn-core/src/stable_codec.rs)
-; Uses integer CBOR map keys (1..=21; keys 9 and 10 are retired since the identity registry moved
-; on-chain; key 20 = last_crl_number, key 21 = crl_this_update_unix), raw bstr (ByteBuf / ByteArray<N>)
-; for all binary/hash/sig fields, leaf-only X.509 DER for issued certificates (key 16), 52-bit packed
-; VetKD shares, omitted zero/empty defaults,
+; Uses integer CBOR map keys (1..=24; keys 9 and 10 are retired since the identity registry moved
+; on-chain; key 20 = last_crl_number, key 21 = crl_this_update_unix, key 22 = issued_mtc_certs,
+; key 23 = mtc_last_landmark_unix, key 24 = pending_settled_mtc_orders), raw bstr (ByteBuf / ByteArray<N>)
+; for all binary/hash/sig fields, leaf-only X.509 DER for issued certificates (key 16; single-cert PEM preserved for MTCs),
+; V3 Module-MP12 / KoalaBear schemas (STORAGE_SCHEMA_VERSION = 17), omitted zero/empty defaults,
 ; AccountStateRepr keys 1..=14 (is_l2_signer = 14), AcmeAuthzRepr key 12 = caa_checked_unix,
 ; GasRateStateRepr keys 1..=7 (reserve_epoch = 6, reserve_rate_uqtn = 7),
 ; FinalizedBlockSummaryRepr keys 1..=33 (key 5 = state_root, key 6 = block_mmb_root,
@@ -317,11 +336,12 @@ faucet-opening = { 1 => credential, 2 => bstr .size 16, 3 => bool, 4 => bstr }  
 ; Multi-host qtn-validator RPC exposes GET /health, GET /rpc/status, GET /rpc/finalized,
 ; GET /rpc/account/{id}, GET /rpc/account/{id}/proof, GET /rpc/cert/{smt_key_hex}/proof,
 ; GET /rpc/state/proof/{state_key_hex}, GET /rpc/mmb/block/{leaf_idx}/proof,
-; GET /rpc/mmb/ct/{leaf_idx}/proof, GET /rpc/block/{height}, and POST /rpc/tx
+; GET /rpc/mmb/ct/{track}/{leaf_idx}/proof (AnchoredMtcInclusionProof), GET /rpc/mtc/{track}/{log_no}/*,
+; GET /rpc/block/{height}, and POST /rpc/tx
 ; (all proof routes return self-verifying proof_format="qmdb-current-v8" bundles carrying
 ; anchor_height, block_summary, certified_digest_hex, certificate_hex, and simplex_block_cbor_hex);
 ; stateless qtn-gateway proxies /chain/{status,finalized,account/*,cert/*,state/proof/*,mmb/*,block/*,tx}
-; (preserving query strings) across upstreams with automatic failover.
+; and /mtc/{track}/{log_no}/* (preserving query strings and upstream Cache-Control headers) across upstreams with automatic failover.
 ; GET /rpc/block/{height} serves any finalized height (the latest 512 from memory, older ones
 ; from the validator's zstd-compressed BlockArchive); certificate_hex finalizes certified_digest_hex, which is
 ; the block's own digest_hex or, for a block finalized as an ancestor, a descendant's digest.
@@ -338,7 +358,7 @@ faucet-opening = { 1 => credential, 2 => bstr .size 16, 3 => bool, 4 => bstr }  
 | :---: | :--- | :--- |
 | `400` | `urn:ietf:params:acme:error:badNonce` | Missing, expired, or replayed `Replay-Nonce` |
 | `400` | `urn:ietf:params:acme:error:badSignatureAlgorithm` | Unsupported `alg` or `alg`/JWK mismatch |
-| `400` | `urn:ietf:params:acme:error:invalidProfile` | Profile not in `{tls-server, shortlived, tls-client, mtls}` |
+| `400` | `urn:ietf:params:acme:error:invalidProfile` | Profile not in `{tls-server, shortlived, tls-client, mtls, mtc, mtc-track-a, mtc-track-b}` |
 | `400` | `urn:ietf:params:acme:error:rejectedIdentifier` | Invalid DNS/URI SAN, or wildcard requested without `--dns-resolver` |
 | `400` | `urn:ietf:params:acme:error:badRevocationReason` | Non-integer, negative, or non-subscriber revocation reason (allowed: `{0, 1, 3, 4, 5, 9}`) |
 | `400` | `urn:ietf:params:acme:error:alreadyRevoked` | Certificate or `PQ-ICCSA` URI already revoked |
@@ -348,7 +368,7 @@ faucet-opening = { 1 => credential, 2 => bstr .size 16, 3 => bool, 4 => bstr }  
 | `403` | `urn:ietf:params:acme:error:unauthorized` | Identity registry: `IDENTITY_DNS_PROOF_REQUIRED`, `IDENTITY_OWNED_BY_ANOTHER_ACCOUNT`, `IDENTITY_ACCOUNT_SCOPE_MISMATCH`, `INVALID_IDENTITY_URI` |
 | `409` | `urn:ietf:params:acme:error:conflict` | `keyChange` target key already belongs to another account |
 | `429` | `urn:ietf:params:acme:error:rateLimited` | `BLOCK_RATE_LIMITED` (block production > 300 slots ahead of the wall clock) or `SYSTEM_OP_BACKLOG` |
-| `413` | `urn:ietf:params:acme:error:malformed` | HTTP body exceeds `2 MiB` |
+| `413` | `urn:ietf:params:acme:error:malformed` | HTTP body exceeds `4 MiB` on `qtn-core` ACME gateway (`2 MiB` wire / `1 MiB` CBOR on `qtn-validator`) |
 | `503` | *(empty body)* | Concurrency limit (`128` active connections) exceeded |
 
 Chain transaction errors (`POST /chain/tx`, JSON `{"error": …}`) use stable prefixes, e.g.
@@ -474,7 +494,7 @@ The integer keys below are local to the named type. Wire enums follow the Rust `
 | `Sweep` | Refresh finality and reclaim expired allocations, including holders outside the chosen group. Returns the status reply |
 | `Status` | Report node, verified height and used vetKD session count |
 
-Use the signed `rotation_id` in `QTN-ZK-RESHARE-DEAL-FS-V2|`, `QTN-ZK-RESHARE-ACC-FS-V2|` and `QTN-RESHARE-SUBSHARE-AAD-V2|`. The vetKD ciphertext proof envelope is version 2. Its three commitment headers absorb the complete domain and context. Offline encrypted delivery binds the recipient transport key and derives a key under `QTN-OFFLINE-AEAD-KEY-21|`. Fold fragments are signed and limited to 240 KiB of payload each. Slots are zero-based within a bundle of 18.
+Use the signed `rotation_id` in `QTN-ZK-RESHARE-DEAL-FS-V2|`, `QTN-ZK-RESHARE-ACC-FS-V2|` and `QTN-RESHARE-SUBSHARE-AAD-V2|`. Each L2 `PQ-vetKD` partial share carries a `112 × 4,096` `KoalaBear` `VetKdExtractShareAir` `ZkStarkProofV3` envelope (`air_id = 5`; legacy client ciphertext STARK `vetkd_ct_air.rs` is retired and deleted in V3). Offline encrypted delivery binds the recipient transport key and derives a key under `QTN-OFFLINE-AEAD-KEY-21|`. Fold fragments are signed and limited to 240 KiB of payload each. Slots are zero-based within a bundle of 16 (`PRESIG_BUNDLE_SLOTS_V3 = 16`, up to 18 in protocol-21 bitmaps).
 
 The committee domains include `CommitteeTestChallenge`, `TestTransport`, `AuthorizeCommitteeSelfTest`, `CommitteeSelfTest`, `TestPassed` and `CommitteeTestReceipt`. The signing context is `qtn-committee-self-test-21` and the test scope is `sys:vetkd::committee-self-test-21`. Each `BindChecks` map value is a `BindRow` digest over the node ID and a byte string of big-endian u64 coefficients in order. Offline domains include `OfflinePlan`, `OfflineRoster`, `OfflinePeer`, `OfflineDelivery`, `OfflineCiphertexts`, `PairCommit`, `PairAgreement`, `DkgSigningOutput`, `CommitteeKeys`, `CommitteeOutput`, `NoncePublic`, `Preprocessing`, `BundleStored`, `Inventory` and `InventoryDecision`. Peer traffic uses `MpcHandshake`, `MpcLink`, `MpcLinkProof`, `MpcLinkKey` and `MpcFrame`. These direct connections use the pinned roster independently of the validator channel numbers.
 

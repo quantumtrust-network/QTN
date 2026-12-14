@@ -363,6 +363,33 @@ impl SignAndShare<'_> {
         self.relation()?.prove(w)
     }
 
+    /// Generates only the `MlDsaKoalaAir` main trace and `Poseidon2KoalaSubAir` trace (without
+    /// running `HidingFriPcs` LDE / FRI proving) and returns `(main_rows, poseidon2_rows)`,
+    /// enabling benchmarks to separate trace generation from full STARK proving (`A02`).
+    pub fn generate_traces_only(&self, values: &[Opening]) -> Result<(usize, usize), String> {
+        let Relation::Ml(_, meta, s) = self.relation()? else {
+            return Err("expected MlDsa relation".into());
+        };
+        if meta.len() != values.len() {
+            return Err("incorrect number of openings".into());
+        }
+        let w: Vec<_> = meta
+            .into_iter()
+            .zip(values)
+            .map(|(meta, o)| MlDsaBlockWitness {
+                meta,
+                coeffs: o.coeffs.clone(),
+                salt: o.salt,
+            })
+            .collect();
+        let (main_mat, p2_mat, grand_sum, stmt_digest) =
+            generate_mldsa_koala_traces(&w, s.alpha, s.gamma)?;
+        if stmt_digest != s.stmt_digest || grand_sum != s.target_grand_sum {
+            return Err("MLDSA_TRACE_STATEMENT_MISMATCH".into());
+        }
+        Ok((main_mat.height(), p2_mat.height()))
+    }
+
     pub fn verify(&self, proof: &[u8]) -> Result<(), String> {
         self.relation()?.verify(proof)
     }
@@ -630,6 +657,10 @@ mod tests {
             // Warm up preprocessed table once before timing steady-state latency.
             let _ = stmt.prove(&w).unwrap();
 
+            let tr_t = Instant::now();
+            let (main_rows, p2_rows) = stmt.generate_traces_only(&w).unwrap();
+            let trace_elapsed = tr_t.elapsed();
+
             let t = Instant::now();
             let proof = stmt.prove(&w).unwrap();
             let elapsed = t.elapsed();
@@ -637,7 +668,7 @@ mod tests {
             stmt.verify(&proof).unwrap();
             let v_elapsed = v.elapsed();
             eprintln!(
-                "SignAndShare (KoalaBear V3, B=2, n={n}, t={threshold}) prove={elapsed:?} verify={v_elapsed:?} bytes={}",
+                "SignAndShare (KoalaBear V3, B=2, n={n}, t={threshold}, main_rows={main_rows}, p2_rows={p2_rows}) trace_gen={trace_elapsed:?} full_prove={elapsed:?} verify={v_elapsed:?} bytes={}",
                 proof.len()
             );
             assert!(!stmt.proves_mismatch(&proof).unwrap());

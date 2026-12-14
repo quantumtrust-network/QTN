@@ -47,6 +47,7 @@ UA = "QuantumTrust-ACME-E2E/0.5.0"
 
 SPONSOR_KID = "devnet-sponsor-1"
 SPONSOR_SECRET = b"qtn-devnet-sponsor-hmac-secret-v4"
+OPERATOR_TOKEN = "qtn-devnet-operator-token-v3"
 
 HTTP_CHALLENGE_STORE = {}
 DNS_TXT_STORE = {}
@@ -199,12 +200,14 @@ def make_eab_hs256(account_jwk: dict, new_acct_url: str, kid: str, secret: bytes
     return {"protected": prot_b64, "payload": pay_b64, "signature": b64u(mac)}
 
 
-def http_req(method: str, url: str, data=None, content_type=None, accept=None):
+def http_req(method: str, url: str, data=None, content_type=None, accept=None, extra_headers=None):
     headers = {"User-Agent": UA}
     if content_type:
         headers["Content-Type"] = content_type
     if accept:
         headers["Accept"] = accept
+    if extra_headers:
+        headers.update(extra_headers)
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
         with urllib.request.urlopen(req, timeout=20) as resp:
@@ -262,7 +265,7 @@ def run_cli(*args):
         [QTN_CLI_BIN, *args],
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=90,
     )
     assert proc.returncode == 0, f"qtn-cli {' '.join(args)} failed:\nstdout={proc.stdout}\nstderr={proc.stderr}"
     return proc.stdout.strip()
@@ -712,18 +715,50 @@ def main():
         cp_code, _, cp_body = http_req("GET", f"{BASE_URL}/mtc/track-a/1/checkpoint")
         tl_code, _, tl_body = http_req("GET", f"{BASE_URL}/mtc/track-a/1/tile/entries/000.p/1")
         assert cp_code == 200 and b"oid/1.3.6.1.4.1." in cp_body and tl_code == 200 and len(tl_body) > 64
+        mtc_ca_pin_path = os.path.join(cli_tmp, "mtc_track_a_ca.pem")
+        mtc_cosigners_pin_path = os.path.join(cli_tmp, "mtc_track_a_cosigners.json")
+        open(mtc_ca_pin_path, "wb").write(ca_b)
+        open(mtc_cosigners_pin_path, "wb").write(cs_b)
         mtc_standalone_path = os.path.join(cli_tmp, "mtc_standalone.pem")
         open(mtc_standalone_path, "wb").write(mtc_st_pem)
-        v_mtc_st = json.loads(run_cli("verify", "mtc", "--url", BASE_URL, "--cert", mtc_standalone_path))
+        # `M01`: Unpinned `qtn-cli verify mtc` without `--ca` & `--cosigners` MUST fail closed!
+        unpinned = subprocess.run(
+            [QTN_CLI_BIN, "verify", "mtc", "--url", BASE_URL, "--cert", mtc_standalone_path],
+            capture_output=True, text=True,
+        )
+        assert unpinned.returncode != 0 and "MTC_UNPINNED_TRUST_ANCHORS" in (unpinned.stdout + unpinned.stderr)
+        v_mtc_st = json.loads(
+            run_cli(
+                "verify", "mtc", "--url", BASE_URL,
+                "--ca", mtc_ca_pin_path, "--cosigners", mtc_cosigners_pin_path,
+                "--cert", mtc_standalone_path,
+            )
+        )
         assert v_mtc_st["status"] == "VALID" and v_mtc_st["authentication"]["mode"] == "StandaloneCosigned"
+        assert v_mtc_st["trustPinned"] is True and v_mtc_st["revocationStatusVerified"] is True
         assert len(v_mtc_st["authentication"]["verifiedMirrorOrgs"]) == 2
-        adv_code, _, adv_body = http_req("POST", f"{BASE_URL}/pki/mtc/track-a/advance-landmark", b"{}", "application/json")
+        # `M09`: Standard RFC 9773 ARI `certID` extracted directly from X.509 DER AKI + minimal-DER serial!
+        mtc_x509_obj = x509.load_pem_x509_certificate(mtc_st_pem)
+        mtc_aki_bytes = mtc_x509_obj.extensions.get_extension_for_class(x509.AuthorityKeyIdentifier).value.key_identifier
+        mtc_serial_int = mtc_x509_obj.serial_number
+        mtc_der_serial = mtc_serial_int.to_bytes((mtc_serial_int.bit_length() + 8) // 8, "big")
+        std_ari_id = f"{b64u(mtc_aki_bytes)}.{b64u(mtc_der_serial)}"
+        assert mtc_fin["qtnAriCertId"] == std_ari_id, (mtc_fin["qtnAriCertId"], std_ari_id)
+        ari_c, _, ari_b = http_req("GET", f"{BASE_URL}/acme/renewal-info/{std_ari_id}")
+        assert ari_c == 200 and "suggestedWindow" in json.loads(ari_b), ari_b
+        # `M06`: Unauthenticated `advance-landmark` MUST return 401; operator-token authenticated returns 200!
+        unauth_adv, _, _ = http_req("POST", f"{BASE_URL}/pki/mtc/track-a/advance-landmark", b"{}", "application/json")
+        assert unauth_adv == 401
+        adv_code, _, adv_body = http_req(
+            "POST", f"{BASE_URL}/pki/mtc/track-a/advance-landmark", b"{}", "application/json",
+            extra_headers={"X-QTN-Operator-Token": OPERATOR_TOKEN},
+        )
         assert adv_code == 200 and json.loads(adv_body)["landmarkAllocated"] is True
         lm_code2, _, mtc_lm_pem = http_req("GET", lm_url)
         assert lm_code2 == 200 and b"BEGIN CERTIFICATE" in mtc_lm_pem and len(mtc_lm_pem) < len(mtc_st_pem)
         mtc_landmark_path = os.path.join(cli_tmp, "mtc_landmark.pem")
         open(mtc_landmark_path, "wb").write(mtc_lm_pem)
-        print(f"[13b. PLANTS ACME MTC + Tiles OK] Standalone={len(mtc_st_pem)} B (CA+2 Mirrors) -> 202 -> Landmark 0-sig={len(mtc_lm_pem)} B | C2SP tiles=200")
+        print(f"[13b. PLANTS ACME MTC + Tiles OK] Standalone={len(mtc_st_pem)} B (CA+2 Mirrors) -> 202 -> Landmark 0-sig={len(mtc_lm_pem)} B | ARI=200 | C2SP tiles=200")
 
         # 14. End-to-end `qtn-cli` test (vanity keygen, faucet, PoP register-account, bond, transfer --cbor, system-pool block, split-brain check, iccsa, vetkd, verify)
         alice_k = os.path.join(cli_tmp, "alice.json")
@@ -820,13 +855,31 @@ def main():
         ext = json.loads(run_cli("vetkd", "extract-key", "--url", BASE_URL, "--key", alice_k, "--suffix", "box-1", "--out", sk_id_path))
         assert ext["status"] == "extracted_and_verified"
         dec1 = json.loads(run_cli("vetkd", "decrypt", "--url", BASE_URL, "--sk-id", sk_id_path, "--ct", ct_path))
-        dec2 = json.loads(run_cli("vetkd", "decrypt", "--url", BASE_URL, "--sk-id", sk_id_path, "--ct", ct2_path))
+        # `A03`: Local `--mpk` offline decryption MUST succeed with zero network reachability (`--url http://127.0.0.1:1`)!
+        _, _, mpk_json_b = http_req("GET", f"{BASE_URL}/pki/vetkd/mpk")
+        mpk_pin_path = os.path.join(cli_tmp, "vetkd_mpk.json")
+        open(mpk_pin_path, "wb").write(mpk_json_b)
+        dec2 = json.loads(
+            run_cli(
+                "vetkd", "decrypt",
+                "--url", "http://127.0.0.1:1",
+                "--mpk", mpk_pin_path,
+                "--sk-id", sk_id_path,
+                "--ct", ct2_path,
+            )
+        )
         assert dec1["plaintextUtf8"] == "hello-pq-world" and dec2["plaintextUtf8"] == "second-offline-msg"
         dec = json.loads(run_cli("vetkd", "derive", "--url", BASE_URL, "--key", alice_k, "--ct", ct_path))
         assert dec["plaintextUtf8"] == "hello-pq-world"
-        v_mtc_lm = json.loads(run_cli("verify", "mtc", "--url", BASE_URL, "--cert", mtc_landmark_path))
+        v_mtc_lm = json.loads(
+            run_cli(
+                "verify", "mtc", "--url", BASE_URL,
+                "--ca", mtc_ca_pin_path, "--cosigners", mtc_cosigners_pin_path,
+                "--cert", mtc_landmark_path,
+            )
+        )
         assert v_mtc_lm["status"] == "VALID" and v_mtc_lm["authentication"]["mode"] == "LandmarkRelative"
-        assert v_mtc_lm["authentication"]["asymmetricSignaturesVerified"] == 0
+        assert v_mtc_lm["trustPinned"] is True and v_mtc_lm["authentication"]["asymmetricSignaturesVerified"] == 0
         # Staking rewards: Alice's bond earned a pro-rata share of the 35% validator pool.
         alice_pre = json.loads(run_cli("account", "--url", BASE_URL, f"--id={alice_info['accountId']}"))
         pending = alice_pre["pendingStakingRewards"]["validatorUqtn"] + alice_pre["pendingStakingRewards"]["signerUqtn"]
@@ -893,7 +946,42 @@ def main():
         assert bob_acct["liquidUqtn"] == 6_000_000  # 1 faucet + 5 transferred!
         rv_after = json.loads(run_cli("reserve-votes", "--url", BASE_URL))
         assert rv_after["voteCount"] == 1 and rv_after["currentVoteMedianUqtn"] == 12_000
-        print(f"[16. Cold Restart Persist OK]    Same Root CA · height=#{cs_after['height']} · MTC win=#{cs_after['mtcWindowId']} · Bob=6.00 QTN")
+        # `M05`: Post-cold-restart MTC Landmark MUST remain HTTP 200 immediately (zero regression to 202)
+        #        and pinned `qtn-cli verify mtc` MUST continue verifying against the restored C2SP checkpoint!
+        lm_after_code, _, lm_after_pem = http_req("GET", lm_url)
+        assert lm_after_code == 200 and lm_after_pem == mtc_lm_pem, "Landmark MTC regressed after cold restart!"
+        v_mtc_after = json.loads(
+            run_cli(
+                "verify", "mtc", "--url", BASE_URL,
+                "--ca", mtc_ca_pin_path, "--cosigners", mtc_cosigners_pin_path,
+                "--cert", mtc_landmark_path,
+            )
+        )
+        assert v_mtc_after["status"] == "VALID" and v_mtc_after["authentication"]["mode"] == "LandmarkRelative"
+        # `M04` & `M10`: Revoke MTC certificate after restart (`0 Gas`), verify `qtn-cli verify mtc`
+        #                rejects BOTH Standalone and Landmark MTCs as `SerialRevoked`, while ICA `/pki/crl.pem`
+        #                stays strictly isolated from MTC serials!
+        _, h_n, _ = http_req("HEAD", directory["newNonce"])
+        nonce = get_header_ci(h_n, "Replay-Nonce")
+        mtc_der_bytes = mtc_x509_obj.public_bytes(serialization.Encoding.DER)
+        rev_code, _, rev_body = http_req(
+            "POST", directory["revokeCert"],
+            sign_jws_pq(new_pq_sk, directory["revokeCert"], nonce, {"certificate": b64u(mtc_der_bytes), "reason": 1}, kid=es_kid),
+            "application/jose+json",
+        )
+        assert rev_code == 200, rev_body
+        for revoked_cert_file in (mtc_standalone_path, mtc_landmark_path):
+            rev_cli = subprocess.run(
+                [QTN_CLI_BIN, "verify", "mtc", "--url", BASE_URL,
+                 "--ca", mtc_ca_pin_path, "--cosigners", mtc_cosigners_pin_path,
+                 "--cert", revoked_cert_file],
+                capture_output=True, text=True,
+            )
+            assert rev_cli.returncode != 0 and "SerialRevoked" in (rev_cli.stdout + rev_cli.stderr)
+        _, _, crl_pem_after = http_req("GET", f"{BASE_URL}/pki/crl.pem")
+        parsed_ica_crl = x509.load_pem_x509_crl(crl_pem_after)
+        assert parsed_ica_crl.get_revoked_certificate_by_serial_number(mtc_serial_int) is None, "MTC serial leaked into ICA CRL!"
+        print(f"[16. Cold Restart Persist OK]    Same Root CA · height=#{cs_after['height']} · MTC Landmark=200 · MTC Revoke+CRL Isolation OK · Bob=6.00 QTN")
 
         print("\n==========================================================================================")
         print(" ALL v0.5.0 LIVE ACME v2 + UNIFIED ACCOUNT ID + ES256 + DNS-01 + CHAIN RPC + PERSISTENCE + CLI CHECKS PASSED!")

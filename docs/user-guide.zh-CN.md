@@ -157,7 +157,7 @@ QuantumTrust 已移除 PoW 挖矿能耗损耗，采用 **E-RoT（均衡信任根
 
 ### 2.4 区块、系统操作与可重放性
 
-- 每个区块携带完整用户交易，以及自上一块以来网关执行的**系统操作**（`SystemOp`：水龙头、ACME 开户与欢迎销毁、EAB 赞助账户初始化、证书 SMT-CT 记录、证书归属、身份绑定、吊销、`keyChange`、验证者罚没），二者都由 **V7 状态根**承诺。网关不会再绕过区块直接修改账本。
+- 每个区块携带完整用户交易，以及自上一块以来网关执行的**系统操作**（`SystemOp`：水龙头、ACME 开户与欢迎销毁、EAB 赞助账户初始化、`AppendMtcLogEntry` 高度-8 瓦片 MTC 日志追加、证书注册表记录、证书归属、身份绑定、吊销、`keyChange`、验证者罚没），二者都由 **V8 状态根**（`QTN-BLOCK-STATE-ROOT-V8|`）承诺。网关绝不会绕过区块直接修改账本。
 - `GET /chain/blocks` 的 `system_op_kinds` 字段列出每块包含的系统操作类型；`GET /chain/block/{h}` 在区块仍保留于内存时（最近 128 块）返回完整区块体。
 - `QuantumTrustChain::replay_block` 可从父状态逐块重新执行并要求结果完全一致；系统操作仍由运营方授权（非用户签名），且重放方需要相同的创世配置。
 
@@ -176,8 +176,10 @@ QuantumTrust 已移除 PoW 挖矿能耗损耗，采用 **E-RoT（均衡信任根
 | `--bind <IP:PORT>`           | `127.0.0.1:18880`            | 节点 HTTP 监听地址                                                                                          |
 | `--public-url <URL>`         | `http://<bind>`              | 反向代理后的对外基础 URL（用于校验 ACME JWS `url` 与生成证书 AIA/CDP）                                      |
 | `--dns-resolver <IP:PORT>`   | 公网模式下使用 `/etc/resolv.conf` 的首个 nameserver 做 CAA | 启用 RFC 8555 `dns-01` TXT 查询与 RFC 8659 CAA 校验（如 `1.1.1.1:53`），解锁泛域名 `*.example.com`；校验应答来源与 question 段，截断时回退 TCP |
-| `--data-dir <PATH>`          | 内存模式                     | 开启原子 CBOR 持久化（`state.cbor`、`devnet_keys.cbor`、`wal/replica-*.wal`）                               |
+| `--data-dir <PATH>`          | 内存模式                     | 开启原子 CBOR 持久化（`state.cbor` 格式 v17、`devnet_keys.cbor`、`vaults/{root,ica,mirrors}/`、`wal/replica-*.wal`） |
 | `--sponsor-eab <KID:SECRET>` | 无                           | 注册 HS256 Sponsor EAB 密钥（可重复传入）                                                                   |
+| `--operator-token <TOKEN>`   | 无（未开启 `--dev` 时禁用）  | 运维鉴权 Bearer Token（`Authorization: Bearer <TOKEN>`），保护 `POST /pki/mtc/advance-landmark`（未授权返回 `401`/`403`） |
+| `--mtc-landmark-interval-secs <SECS>` | `0`（关闭）         | 可选后台周期性自动推进 MTC 地标的间隔秒数                                                                   |
 | `--dev`                      | 关闭                         | **仅限本机开发**：等价于 `--loopback-http01 --enable-faucet --auto-fund --devnet-sponsor`                   |
 | `--loopback-http01`          | 关闭                         | 对**任意域名**都向 `127.0.0.1:<http01-port>` 发起 HTTP-01 校验（仅限本机测试）                               |
 | `--http01-port <PORT>`       | `18881`                      | 回环 HTTP-01 测试端口                                                                                       |
@@ -221,15 +223,17 @@ acme.example.org {
 | **质询类型**            | `http-01`、`dns-01`（含泛域名 `*.example.com`）                                                                                                  | 泛域名仅开放 `dns-01`；`http-01` 多节点并行校验并要求 **全部 SAN 的重叠法定人数 ≥ 9/13**                                                     |
 | **CAA（RFC 8659）**     | `issue` / `issuewild`、CNAME 链、critical 标志                                                                                                   | 发证机构标识为 `quantumtrust.network`；校验在挑战前进行，finalize 时要求结果不超过 8 小时（BR §3.2.2.8）                                     |
 | **外部账户绑定（EAB）** | `HS256`（RFC 8555 §7.3.4）                                                                                                                       | 绑定后由 Sponsor 账户自动代付并销毁 `QTN`                                                                                                    |
-| **X.509 扩展**          | 126-bit 随机序列号、严格 EKU 隔离、**CDP**（叶证书 → `/pki/crl.pem`，ICA → 根 CA 签发的 `/pki/root-crl.pem`）、**AIA `caIssuers`**（`/pki/ica.pem`）、内嵌 SMT-CT 证明（`1.3.6.1.4.1.56555.1.1`） | DV 证书自动剥离未验证的 `O`/`C` 字段，拒绝未验证邮箱 SAN；有效期含首尾计算                                                                   |
+| **X.509 与 MTC 扩展**   | 126-bit 随机 X.509 序列号（或确定性 `(log_number << 48) \| index` MTC 序列号）、严格 EKU 隔离、**CDP**（X.509 叶证书 → `/pki/crl.pem`，ICA → 根 CA 签发的 `/pki/root-crl.pem`；MTC 吊销 → CA 签名的 `/pki/mtc/{track}/cosigners.json`）、**AIA `caIssuers`**（`/pki/ica.pem`）、MTC CA 日志前缀发现扩展（`1.3.6.1.4.1.64829.2.2`） | DV 证书自动剥离未验证的 `O`/`C` 字段，拒绝未验证邮箱 SAN；有效期含首尾计算 |
 
 ### 4.2 证书 Profile 选型（`/acme/new-order` 的 `profile` 字段）
 
-| `profile`            |        有效期         | EKU                         | 允许 `uri` SAN | 适用场景                                          |
+| `profile`            |        有效期         | EKU                         | 允许 `uri` SAN | 格式与适用场景                                    |
 | :------------------- | :-------------------: | :-------------------------- | :------------: | :------------------------------------------------ |
-| `tls-server`（默认） | 90 天（≤ 100 天红线） | 纯 `serverAuth`             |       否       | 标准 HTTPS 服务端                                 |
-| `shortlived`         |  7 天（恰为 604,800 秒）  | 纯 `serverAuth`             |       否       | Chrome CQRP / BR 短期证书 + ARI 自动续期          |
-| `tls-client`         |         90 天         | 纯 `clientAuth`             |     **是**     | Track B 客户端 / Agent 身份认证                   |
+| `tls-server`（默认） | 90 天（≤ 100 天红线） | 纯 `serverAuth`             |       否       | 标准 `ML-DSA-65` X.509v3 HTTPS 服务端             |
+| `shortlived`         | 7 天（恰为 604,800 秒） | 纯 `serverAuth`           |       否       | `ML-DSA-65` X.509v3 BR 短期证书 + ARI 自动续期    |
+| `mtc`                | 7 天（Track A `<PEN>.1`） | 纯 `serverAuth`         |       否       | IETF PLANTS `draft-09` Standalone + 0 签名地标 MTC（`log 1..=32768`） |
+| `mtc-track-b`        | 7 天（Track B `<PEN>.2`） | `serverAuth`/`clientAuth` |   **是**     | 主权 Track B IETF PLANTS `draft-09` MTC（`log 32769..=65535`） |
+| `tls-client`         |         90 天         | 纯 `clientAuth`             |     **是**     | Track B 客户端 / Agent X.509v3 身份认证           |
 | `mtls`               |         90 天         | `serverAuth` + `clientAuth` |     **是**     | Track B 微服务 / SPIFFE 双向 mTLS（非公共浏览器） |
 
 `uri` SAN 的主机部分必须是同一订单中已验证的 DNS 名称（如 `spiffe://gw-1.dmsg.net/agent` 需要订单包含并验证 `gw-1.dmsg.net`）。
@@ -241,7 +245,7 @@ acme.example.org {
 3. **`POST /acme/new-account`** 使用 `ML-DSA-65` 或 `ES256` JWK 开户（可选附带 `externalAccountBinding`）。链上账户以 `RegisterAccount` 系统操作写入区块。
 4. **`POST /acme/new-order`** 提交 `identifiers`（`dns` 及 Track B `uri`）与 `profile`。
 5. **`POST /acme/authz/{id}`** → 部署 `http-01` 文件（`/.well-known/acme-challenge/{token}` 内容 `{token}.{thumbprint}`）或 `dns-01` TXT 记录（`_acme-challenge.{base_domain}` 内容 `base64url(SHA256(keyAuth))`）→ **`POST /acme/chall/{id}`**：先做 CAA 校验（禁止时返回 `urn:ietf:params:acme:error:caa`），随后 13 节点 dACME 并行核验（网络 I/O 不持有全局锁；仅 `pending` 状态的授权可触发）。
-6. **`POST /acme/finalize/{id}`** 提交 `ML-DSA-65` DER CSR。节点依次：确认 CAA 结果在 8 小时内 → 构造内嵌固定高度 SMT 证明的 TBS → 只读预检 `Gas` 余额或 EAB Sponsor（`shortlived` 扣 `80 Gas`，其余扣 `120 Gas`）→ `9-of-13` 门限签名 → 在**同一区块**中原子写入 SMT-CT 记录、证书归属、身份绑定与手续费。签名失败不扣费、不留“幽灵”记录。返回 `certificate`、`qtnSerialHex`、`qtnAriCertId` 与 `qtnFeeReceipt`。
+6. **`POST /acme/finalize/{id}`** 提交 `ML-DSA-65` DER CSR。节点依次：确认 CAA 结果在 8 小时内 → 只读预检 `Gas` 余额或 EAB Sponsor（短期 `mtc`/`mtc-track-b` 扣 `2 Gas`，X.509 `shortlived` 扣 `80 Gas`，90 天 X.509 扣 `120 Gas`）→ 生成 `AppendMtcLogEntry` 并向外部独立 Mirror Cosigner 收集 `CosignedSubtree` 协签（Track A 镜像法定人数 `< 2` 时严格失败关闭，不降级）或执行 `9-of-13` 门限 X.509 签名 → 在**同一区块**中原子写入证书记录、证书归属、身份绑定与手续费。签名失败或镜像不足不扣费、不留“幽灵”记录。返回 `certificate`、`qtnSerialHex`、`qtnAriCertId`（基于 DER `AKI` + 最短 DER 序列号计算的 RFC 9773 ID）与 `qtnFeeReceipt`。
 7. **`GET /acme/renewal-info/{qtnAriCertId}`**（RFC 9773 ARI）：正常证书返回 2/3 生命周期处的建议续期窗口（附 `Retry-After: 21600`）；**一旦证书被吊销，建议窗口立即切换为 `[now, now + 1h]`**。
 8. **`POST /acme/revoke-cert`**：原因码限定 `0, 1, 3, 4, 5, 9`；吊销先落账并记入系统操作日志，**永不因计费或出块限速被阻断**，随后重建 CRL。
 9. **`POST /acme/key-change`**（RFC 8555 §7.3.5）：通过嵌套内层 JWS 将 `ES256` 账户无损升级至 `ML-DSA-65`（内层 payload 加 `"pqLock": true` 可同步开启不可逆量子棘轮）。
@@ -323,12 +327,14 @@ curl -s http://127.0.0.1:18880/pki/root-crl.pem -o root-crl.pem
 ./target/release/qtn-cli mtc cosigners --track track-a --out ./track_a_cosigners.json
 ./target/release/qtn-cli mtc landmarks --track track-a --out ./landmarks.txt
 
-# 强制带时钟锚定的 12 步验证器（兼容 Standalone CA + >=2 独立 Mirror 协签与 < 2 µs 的 0 签名 Landmark-Relative MTC）
+# 强制带时钟锚定的 12 步验证器（默认要求本地钉住 --ca 与 --cosigners；兼容 Standalone CA + >=2 独立 Mirror 协签与 0 签名 Landmark-Relative MTC）
 ./target/release/qtn-cli mtc-verify \
   --cert ./mtc_cert.pem \
   --ca ./track_a_ca.pem \
   --cosigners ./track_a_cosigners.json
 ```
+
+> **C2SP 检查点与扩展 Profile 说明**：QTN 在 `/mtc/{track}/{log_no}/*` 下对外提供标准 `c2sp.org/signed-note` 检查点（`<origin>\n<size>\n<base64_root>\n\n— <signer_name> <base64(key_id_4B || timestamp_u64_be || sig)>`）与高度 8（`8,192 B`）`C2SP tlog-tiles` 静态瓦片，并统一采用 **`ML-DSA-65`** 签名 + QTN PEN（`64829`，OID `1.3.6.1.4.1.64829.2.2` 日志前缀发现扩展）Profile（而非 `ML-DSA-44`），使全栈所有信任平面统一收敛于 NIST Level 3 `ML-DSA-65`。`qtn-cli verify mtc` 与 `qtn-cli mtc-verify` 默认强制要求本地钉住 `--ca` 与 `--cosigners`（仅做无锚结构检查需显式传入 `--allow-unpinned`）。
 
 ### 5.3 Module-MP12 真正离线 `PQ-vetKD` 门限身份加解密（FO IND-CCA2）
 
@@ -357,7 +363,7 @@ curl -s http://127.0.0.1:18880/pki/root-crl.pem -o root-crl.pem
   --ct ./vault.ct.json
 ```
 
-> 紧凑传输体积参考：单条 Module-MP12 FO-IBE 离线密文仅约 `6.1 KB`（每个 30-bit 打包多项式 `960 B`，**0 客户端 STARK 开销**），且 `MPK = (rho_A, B)` 在 `t-of-n -> t'-of-n'` 跨届重分享后逐比特保持不变。
+> 紧凑传输体积与耗时参考：单条 Module-MP12 FO-IBE 离线密文约 `40.7 KB`（`m_0 + m_1 = 42` 个 30-bit 打包多项式 `42 × 960 B = 40,320 B` 加 FO-AEAD 帧头，**0 客户端 STARK 开销**；含每次冷展开 `mpk.validate()` 的完整 `encrypt + decrypt` 实测均值约 `263 µs`，预展开 `A_0` 缓存下约 `30 µs` / `34 µs`），且 `MPK = (rho_A, B)` 在 `t-of-n -> t'-of-n'` 跨届重分享后逐比特保持不变。
 
 ### 5.4 轻客户端账户证明
 
@@ -402,9 +408,10 @@ PK_DIGEST=$(curl -s http://127.0.0.1:18880/chain/status | python3 -c 'import jso
 | `tx set-guardian`     | 设置或清除恢复守护者账户                           | `--key <f> --guardian <22-b64url\|none> [--cbor]`                                                    |
 | `tx register-account` | 用自有余额赞助新开链上账户（零增发，自动附 PoP）   | `--key <f> --new-key <f2> [--bond <QTN>] [--liquid <QTN>] [--pq-lock] [--cbor]`                      |
 | `iccsa`               | `register` / `rotate` / `get` / `revoke`           | 见 [§5.1](#51-ai-agent-pq-iccsa-身份凭证全生命周期)                                                  |
-| `mtc`                 | `tree-head` / `bundle`（支持 `--cbor`）            | 见 [§5.2](#52-实时滚动-mtc-树头与离线验证支持规范-cbor)                                              |
-| `vetkd`               | `encrypt` / `derive`                               | 见 [§5.3](#53-pq-vetkd-zk-绑定门限机密加解密实验性)                                                  |
-| `verify`              | `cert` / `mtc` / `account-proof` 离线密码学校验    | `--cert`/`--issuer`、`--tree-head`/`--bundle`，或 `--id`/`--proof` `[--consensus-pk-digest <hex>]`   |
+| `mtc`                 | `tree-head` / `ca` / `cosigners` / `landmarks`（支持 `--cbor`） | 见 [§5.2](#52-ietf-plants-默克尔树证书draft-09与-c2sp-mtc-tlog-离线验签)                             |
+| `mtc-verify`          | 带时钟锚定的 12 步 IETF PLANTS `draft-09` 离线验签 | `--cert <pem> --ca <pem> --cosigners <json>`（或显式 `--allow-unpinned`）                         |
+| `vetkd`               | `encrypt` / `extract-key` / `decrypt` / `derive`   | 见 [§5.3](#53-module-mp12-真正离线-pq-vetkd-门限身份加解密fo-ind-cca2)（`--mpk` 离线或 `--url`）     |
+| `verify`              | `cert` / `mtc` / `account-proof` 离线密码学校验    | `--cert`/`--issuer`、`--cert --ca --cosigners`，或 `--id`/`--proof` `[--consensus-pk-digest <hex>]`   |
 
 > **浏览器 WebAuthn / 平台 Passkey 尚不支持**：`POST /chain/tx` 当前验证标准 RFC 9052 `COSE_Sign1` 直接包裹 `SignedPasskeyTx::signing_digest()`（`external_aad = "QTN-COSE-TX-V5|" || chain_id || sender || nonce`）。真实浏览器或手机上的 Passkey（`navigator.credentials.get()`，Face ID / Touch ID）签名的是 `authenticatorData || SHA256(clientDataJSON)`，无法直接产生这种签名；对接时需要未来的 WebAuthn 包装器把 `signing_digest()` 填入 `challenge`，并由链端增加 `authenticatorData || SHA256(clientDataJSON)` 验证分支。ML-DSA 签名使用上下文 `webauthn-cose-49-mldsa65-rfc9964`，与通用 COSE 实现的互通性仍需确认。
 
@@ -416,15 +423,19 @@ PK_DIGEST=$(curl -s http://127.0.0.1:18880/chain/status | python3 -c 'import jso
 
 ```text
 <data-dir>/
-├── devnet_keys.cbor      # 权限 0600、原子写入；32B 创世种子（各密钥由域分离子种子派生）+ 创世根/ICA 证书（严禁用于生产！）
-├── state.cbor            # 原子写入（.tmp + fsync + rename）的 RFC 8949 规范 CBOR 全量快照（schema_version = 15）
+├── devnet_keys.cbor      # 权限 0600、原子写入；32B 创世种子 + 公开 CA/证明者元数据（严禁用于生产！）
+├── state.cbor            # 原子写入（.tmp + fsync + rename）的 RFC 8949 规范 CBOR 全量快照（schema_version = 17）
+├── vaults/
+│   ├── root/replica-*.cbor   # 独立隔离的 11-of-16 Root CA 副本金库（网关内存零私钥分片驻留）
+│   ├── ica/replica-*.cbor    # 独立隔离的 9-of-13 Issuing CA 副本金库与预签名槽分片
+│   └── mirrors/mirror-*.cbor # 独立隔离的外部 MtcMirrorCosignerDaemon 金库与已校验默克尔前沿
 └── wal/
     ├── replica-1.wal     # 每副本独立 fsync 追加墓碑日志（B:<bundle_id> / V:<vetkd_session>）
     ├── ...
     └── replica-13.wal
 ```
 
-- 重启时，节点先读取 `state.cbor`（格式 `v16`）并校验双轨 IETF PLANTS `ct_mmb_root`、凭证不变量与奖励池守恒；13 个副本各自加载 `wal/replica-*.wal`（`qtn-signer` 使用 128 字节 `fixed::Journal`），**严格拒绝任何已消耗的 `bundle_id` 或 `vetkd_session_id` 重放或覆盖**，随后从 `next_bundle_id` 起用 OS CSPRNG 自动补充新鲜预签名包。
+- 重启时，节点先读取 `state.cbor`（格式 `v17`，严格拒绝旧版不兼容 schema）并恢复双轨 IETF PLANTS 高度-8 瓦片日志与已签发检查点，校验 `ct_mmb_root`、凭证不变量与奖励池守恒；各 Root/ICA 副本及外部 Mirror Cosigner 各自加载独立隔离金库与 `wal/replica-*.wal`（`qtn-signer` 使用 128 字节 `fixed::Journal`），**严格拒绝任何已消耗的 `bundle_id` 或 `vetkd_session_id` 重放或覆盖**，随后从 `next_bundle_id` 起用 OS CSPRNG 自动补充新鲜预签名包。
 - 内存与磁盘均有上限：完整区块保留最近 128 个、区块摘要 65,536 个、系统调用回执 65,536 个、SMT 根共识签名 256 个，RPC nonce 防重放窗口为 `2^16`。
 - `qtn-cli` 当前内置轻量 HTTP 客户端仅支持明文 `http://`；生产反代 `https://` 下可使用 `curl` 或本地 TLS 隧道。
 
@@ -446,16 +457,15 @@ PK_DIGEST=$(curl -s http://127.0.0.1:18880/chain/status | python3 -c 'import jso
 | `qtn_accounts_total` / `qtn_http_requests_total`                                 | gauge / counter | 链上账户数 / HTTP 请求总数                         |
 | `qtn_certs_issued_total` / `qtn_certs_revoked_total` / `qtn_vetkd_derived_total` | counter         | 签发 / 吊销 / `vetKD` 派生计数                     |
 
-### 7.3 原型边界与主网路线图
+### 7.3 三级成熟度分层与主网路线图
 
-以下能力在 `v0.5.0` 中**尚未达到生产标准**，将在后续版本推进：
-1. **门限签名的信任模型**：DKG 与 nonce 预处理由进程内可信发牌方完成，网关被攻破即等于私钥泄露；副本不独立核对所签内容；承诺对恶意发牌方或恶意副本均不具绑定性、无完备可识别中止。主网需替换为可抵御恶意参与方的交互式 MPC，并完成外部密码学审计与可复现的安全参数估算。
-2. **多主机真分布式网络**：当前 13 个副本与 64 验证者快速平面运行在同一进程内；主网需接入 Malachite / CometBFT BFT 引擎与独立进程/跨机部署。快速平面为单 nonce 结构，对 ROS 类并发攻击的抵抗性未经证明。
-3. **P2P 传输层加密**：TCP RPC 已有 `ML-DSA-65` `COSE_Sign1` 鉴权与防重放，但载荷为明文 CBOR；主网需包裹 mTLS / `X25519MLKEM768`。
-4. **HSM 与公共根库（Track A）**：`draft-ietf-plants-merkle-tree-certs-09` 高度 8 `C2SP mtc-tlog` 瓦片日志树已落地；主网仍需集成 PKCS#11 / KMIP FIPS 140-3 Level 3 HSM、多视点（多 ASN）DNS / HTTP / **CAA** 交叉核验（当前为单一解析器）、**`TLS-ALPN-01`** 与 WebTrust / ETSI / CCADB 审计。
-5. **系统操作与重放**：系统操作由运营方授权；单机模式在内存中保留最近 128 个完整区块体（跨机持久化历史归档请使用 `qtn-node` 的 `qtn-validator --archive-mode`）。
-6. **可编程 `PQ-vetKD` 访问控制合约**：Module-MP12 真正离线 FO-IBE（`AccountPrivate` / `VerifiedDomain` / `TimeLock`）与 `112 × 4,096` `KoalaBear` `VetKdExtractShareAir` 已落地；后续阶段面向自定义 Wasm/Move 访问控制策略合约与外部独立第三方密码学审计签字。
-7. **守护者恢复执行与浏览器 WebAuthn**：已支持设置 `guardian_account`，待补齐时间锁多签恢复执行交易与 `clientDataJSON` 校验；补齐 Rust / TS / Python 独立轻客户端 SDK。
+`qtn v0.5.0` 明确区分以下**三级部署与安全成熟度边界**：
+1. **单机 ACME 模拟器（`qtn-core --serve --dev-single-host-direct-sign`）**：在单台开发机上通过按副本独立隔离的金库（`vaults/{root,ica,mirrors}/`，网关结构体零私钥驻留）及外部独立 HTTP `MtcMirrorCosignerDaemon` 运行 Root（`11-of-16`）、ICA（`9-of-13`）与 `PQ-vetKD`（`9-of-13`），用于本机快速 ACME / CLI 联调。
+2. **多进程分布式 BFT 与门限节点栈（`crates/qtn-node` + `crates/qtn-mpc` + `crates/qtn-zk`）**：通过 `X25519 + ML-KEM-768 + ML-DSA-65` 后量子混合加密传输独立运行 `qtn-validator`（Commonware `simplex` + 可归因 `ML-DSA-65` 投票 + 四支柱 `QtnStorageEngine`）、`qtn-signer`（`--ceremony` 无发牌方 MPC DKG / `--worker` 加密金库 + `128 B` `fixed::Journal` WAL + 流式 `<= 384 KiB` `VetKdExtractShareAir` 见证）与无状态边缘代理 `qtn-gateway`。
+3. **尚未完成的主网上线前置门槛（严禁宣称已完成生产认证）**：
+   - **外部独立第三方密码学审计**：对可追责 `qtn-mpc` Profile P2 电路、Schur 补 Module-MP12 陷门 DKG/重分享及 `KoalaBear` 5 次扩域 Plonky3 AIR 进行正式第三方审计签字。
+   - **认证 HSM、跨 ASN MPIC 与公共根库（Track A）**：集成 PKCS#11 / KMIP **FIPS 140-3 Level 3 HSM**、多视点（跨 ASN）DNS / HTTP / **CAA** 交叉核验（当前为单一解析器）、**`TLS-ALPN-01`** 与 WebTrust / ETSI / CCADB 年度审计。
+   - **去特权 `SystemOp` 退役、守护人恢复与浏览器 WebAuthn**：将运维授权的网关 `SystemOp` 全面迁移为用户/验证者签名交易，补齐时间锁守护人多签恢复执行交易、原生浏览器 WebAuthn `authenticatorData || SHA256(clientDataJSON)` 验签以及自定义 Wasm/Move `PQ-vetKD` 访问控制策略合约。
 
 ### 核验门限订单状态
 

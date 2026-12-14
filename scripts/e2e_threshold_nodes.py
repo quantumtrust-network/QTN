@@ -1,7 +1,11 @@
-"""Exercise real devnet processes, finalization, bounded admission and restart.
+"""Exercise real devnet processes, finalization, bounded admission, restart, and live L2 completion.
 
-Runs on loopback with isolated ephemeral identities. The validator simulation
-genesis carries no live L2 keys. This test does not certify threshold issuance.
+Stage 1 runs on an unsigned devnet genesis (verifying admission, proofs, validator
+restart, expiry and single consume-only refund). Stage 2 runs a signed 4-validator
+genesis with isolated `qtn-signer --worker` processes, exercising committee self-test,
+128 B WAL single-use session consumption across worker restart, worker exit +
+reselection (`{1..=8, 10}`), streamed witness aggregation, and verified `VetKdDerived`
+receipt decryption (`A05`, `V12`).
 """
 import json
 import os
@@ -207,11 +211,25 @@ def run(directory):
         for addr in rpc:
             settled = fetch(addr, account)
             assert settled["total_gas"] == gas and settled["received_gas"] == 50
-        print(f"Four validators agreed through height {receipts[0]['anchor_height']}. "
+        print(f"Stage 1: Four validators agreed through height {receipts[0]['anchor_height']}. "
               "Signed order, proof, replay rejection, restart, expiry and refund passed.")
     finally:
         for proc in processes.values():
             stop(proc)
+
+    # Stage 2 (`A05` / `V12`): Signed genesis with active `qtn-signer --worker` L2 completion,
+    # single-use WAL check across worker restart, worker #9 exit + reselection, and verified receipt.
+    l2_dir = directory / "live_l2"
+    l2_dir.mkdir()
+    l2_out = json.loads(
+        subprocess.check_output([example, "live-l2", str(l2_dir)], env=env, text=True, timeout=300)
+    )
+    assert l2_out["status"] == "ok" and l2_out["call_id"] == 2
+    assert l2_out["reselected_signers"] == [1, 2, 3, 4, 5, 6, 7, 8, 10]
+    assert l2_out["wal_consumed_worker_1"] == 2
+    assert l2_out["plaintext"] == "live-l2-e2e-ok"
+    print(f"Stage 2: Signed-genesis active L2 workers finalized VetKdDerived at height {l2_out['anchor_height']} "
+          f"(worker restart WAL consumed={l2_out['wal_consumed_worker_1']}, reselected={l2_out['reselected_signers']}).")
 
 
 if __name__ == "__main__":

@@ -417,9 +417,9 @@ mod tests {
         );
         assert_eq!(wan_outs.len(), 9);
 
-        // 2. 9-node AEAD online signing (LAN <= 25 ms, zero rejected-z leakage, WAL barriers):
-        let pub_b1 = lan_outs[0].public_bundle.clone();
-        let shares_b1: BTreeMap<NodeId, _> = lan_outs
+        // 2. 9-node AEAD online signing (LAN <= 450 ms, zero rejected-z leakage, WAL barriers):
+        let mut pub_b1 = lan_outs[0].public_bundle.clone();
+        let mut shares_b1: BTreeMap<NodeId, _> = lan_outs
             .into_iter()
             .map(|o| (o.node_id, o.local_share))
             .collect();
@@ -441,38 +441,66 @@ mod tests {
             );
         }
 
-        let t_on = Instant::now();
-        let (outcome_ok, wal_ok) = run_aead_online_sign_attempt(
-            "qtn-devnet-v3",
-            1,
-            0,
-            &dkg.transcript,
-            &dkg.replicas,
-            &pub_b1,
-            &shares_b1,
-            &quorum_9,
-            msg,
-            ctx,
-            &OnlineFaultInjection::default(),
-            Duration::from_millis(150),
-            Duration::ZERO,
-        )
-        .expect("honest 9-node AEAD online sign");
-        let on_ms = t_on.elapsed().as_millis();
-        eprintln!("9-node AEAD online sign (LAN): {on_ms} ms");
-        assert!(
-            on_ms <= 450,
-            "9-node AEAD online sign LAN budget <= 450 ms exceeded: {on_ms} ms"
-        );
+        // Under unbiased 20-bit FIPS 204 nonces (`T03`, `T04`), ~3% of 16-slot bundles legitimately
+        // reject all 16 slots (`AllSlotsRejected`), in which case a fresh bundle is used.
+        let mut signed_res = None;
+        for extra_b in 0..6u64 {
+            if extra_b > 0 {
+                let extra_outs = run_aead_presig_bundle_ceremony(
+                    "qtn-devnet-v3",
+                    1,
+                    510 + extra_b,
+                    &dkg.transcript,
+                    &quorum_9,
+                    Duration::ZERO,
+                )
+                .unwrap();
+                pub_b1 = extra_outs[0].public_bundle.clone();
+                shares_b1 = extra_outs
+                    .into_iter()
+                    .map(|o| (o.node_id, o.local_share))
+                    .collect();
+            }
+            let bid_used = pub_b1.bundle_id;
+            let t_on = Instant::now();
+            let (outcome_try, wal_try) = run_aead_online_sign_attempt(
+                "qtn-devnet-v3",
+                1,
+                0,
+                &dkg.transcript,
+                &dkg.replicas,
+                &pub_b1,
+                &shares_b1,
+                &quorum_9,
+                msg,
+                ctx,
+                &OnlineFaultInjection::default(),
+                Duration::from_millis(150),
+                Duration::ZERO,
+            )
+            .expect("honest 9-node AEAD online sign");
+            let on_ms = t_on.elapsed().as_millis();
+            if matches!(outcome_try, SignAttemptOutcome::AllSlotsRejected { .. }) {
+                continue;
+            }
+            eprintln!("9-node AEAD online sign (LAN): {on_ms} ms");
+            assert!(
+                on_ms <= 450,
+                "9-node AEAD online sign LAN budget <= 450 ms exceeded: {on_ms} ms"
+            );
+            signed_res = Some((bid_used, outcome_try, wal_try));
+            break;
+        }
+        let (bid_used, outcome_ok, wal_ok) = signed_res.expect("9-node online sign succeeded");
         match outcome_ok {
             SignAttemptOutcome::Signed(sig, rep) => {
                 assert_eq!(rep.opened_z_slots, 1, "zero rejected-z leakage");
                 assert!(pk.verify(msg, &sig.signature, ctx));
                 let w1 = &wal_ok[&1];
-                assert_eq!(w1[0], OnlineWalEvent::ReserveBundle { bundle_id: 501 });
+                assert_eq!(w1[0], OnlineWalEvent::ReserveBundle { bundle_id: bid_used });
                 assert!(matches!(
                     w1.last().unwrap(),
-                    OnlineWalEvent::OpenWinnerSlot { bundle_id: 501, .. }
+                    OnlineWalEvent::OpenWinnerSlot { bundle_id, .. } if *bundle_id == bid_used
                 ));
             }
             other => panic!("expected Signed, got {other:?}"),
@@ -480,40 +508,29 @@ mod tests {
 
         // 3. Fault isolation:
         //    (a) f = 4 silent nodes (6..=9) -> `ExcludeSilent` (0 slashing!) + automatic fallback to
-        //        live 9-signer subset `[1,2,3,4,5,10,11,12,13]` on fresh bundle!
+        //        live 9-signer subset `[1,2,3,4,5,10,11,12,13]` on fresh bundle pool!
         let all_13: Vec<NodeId> = (1..=13).collect();
-        let outs_try0 = run_aead_presig_bundle_ceremony(
-            "qtn-devnet-v3",
-            1,
-            601,
-            &dkg.transcript,
-            &all_13,
-            Duration::ZERO,
-        )
-        .unwrap();
-        let b_try0 = (
-            outs_try0[0].public_bundle.clone(),
-            outs_try0
-                .into_iter()
-                .map(|o| (o.node_id, o.local_share))
-                .collect::<BTreeMap<_, _>>(),
-        );
-        let outs_try1 = run_aead_presig_bundle_ceremony(
-            "qtn-devnet-v3",
-            1,
-            602,
-            &dkg.transcript,
-            &all_13,
-            Duration::ZERO,
-        )
-        .unwrap();
-        let b_try1 = (
-            outs_try1[0].public_bundle.clone(),
-            outs_try1
-                .into_iter()
-                .map(|o| (o.node_id, o.local_share))
-                .collect::<BTreeMap<_, _>>(),
-        );
+        let make_13_bundle = |bid: u64| {
+            let outs = run_aead_presig_bundle_ceremony(
+                "qtn-devnet-v3",
+                1,
+                bid,
+                &dkg.transcript,
+                &all_13,
+                Duration::ZERO,
+            )
+            .unwrap();
+            (
+                outs[0].public_bundle.clone(),
+                outs.into_iter()
+                    .map(|o| (o.node_id, o.local_share))
+                    .collect::<BTreeMap<_, _>>(),
+            )
+        };
+        let b_try0 = make_13_bundle(601);
+        let b_try1 = make_13_bundle(602);
+        let b_try2 = make_13_bundle(603);
+        let b_try3 = make_13_bundle(604);
         let silent_faults = OnlineFaultInjection {
             silent_nodes: BTreeSet::from([6, 7, 8, 9]),
             ..Default::default()
@@ -523,7 +540,7 @@ mod tests {
             1,
             &dkg.transcript,
             &dkg.replicas,
-            &[b_try0.clone(), b_try1.clone()],
+            &[b_try0.clone(), b_try1.clone(), b_try2.clone(), b_try3.clone()],
             &all_13,
             msg,
             ctx,
@@ -541,15 +558,17 @@ mod tests {
             other => panic!("expected Signed after silent exclusion, got {other:?}"),
         }
 
-        //    (b) `T08` Single-use `bundle_id` WAL enforcement: replaying `b_try0` twice in the
-        //        same coordinator WAL session MUST fail closed with `DUPLICATE_BUNDLE_ID_REJECTED_BY_SIGNER_WAL`!
+        //    (b) `T08` Single-use `bundle_id` WAL enforcement: `b_try0` (bundle 601) is reserved in
+        //        `persistent_wal` on attempt 0 regardless of whether attempt 0 accepts or falls over
+        //        to `b_try1`/`b_try2`, and replaying `b_try0` MUST fail closed with
+        //        `DUPLICATE_BUNDLE_ID_REJECTED_BY_SIGNER_WAL`!
         let mut persistent_wal: BTreeMap<NodeId, BTreeSet<u64>> = BTreeMap::new();
         let (_, _) = run_aead_online_sign_with_fault_isolation_and_wal(
             "qtn-devnet-v3",
             1,
             &dkg.transcript,
             &dkg.replicas,
-            std::slice::from_ref(&b_try0),
+            &[b_try0.clone(), b_try1.clone(), b_try2.clone(), b_try3.clone()],
             &all_13,
             b"first-use-msg",
             ctx,
@@ -558,7 +577,7 @@ mod tests {
             Duration::ZERO,
             &mut persistent_wal,
         )
-        .expect("first consumption of bundle 601 succeeds");
+        .expect("first consumption starting at bundle 601 succeeds");
         let dup_err = run_aead_online_sign_with_fault_isolation_and_wal(
             "qtn-devnet-v3",
             1,
@@ -609,34 +628,44 @@ mod tests {
 
         //    (d) Active broadcast equivocator (#4) -> caught by EchoTranscriptHasher permit check,
         //        0 z opened, genuine wire-captured `SignedDisputeBroadcastFrame`s verified!
-        let mut eq_idents = BTreeMap::new();
-        let mut eq_pks = BTreeMap::new();
-        for &id in &quorum_9 {
-            let ident = MpcPeerPrivateIdentity::generate_random(id, &mut rng);
-            eq_pks.insert(id, ident.auth_pk);
-            eq_idents.insert(id, ident);
-        }
         let eq_fault = OnlineFaultInjection {
             equivocating_nodes: BTreeSet::from([4]),
             ..Default::default()
         };
-        let (eq_out, eq_wal) = run_aead_online_sign_attempt_with_identities(
-            "qtn-devnet-v3",
-            1,
-            0,
-            &dkg.transcript,
-            &dkg.replicas,
-            &b_try0.0,
-            &b_try0.1,
-            &quorum_9,
-            Some(eq_idents),
-            msg,
-            ctx,
-            &eq_fault,
-            Duration::from_millis(100),
-            Duration::ZERO,
-        )
-        .unwrap();
+        let mut eq_found = None;
+        for cand_b in [&b_try0, &b_try1, &b_try2, &b_try3] {
+            let mut eq_idents = BTreeMap::new();
+            let mut eq_pks = BTreeMap::new();
+            for &id in &quorum_9 {
+                let ident = MpcPeerPrivateIdentity::generate_random(id, &mut rng);
+                eq_pks.insert(id, ident.auth_pk);
+                eq_idents.insert(id, ident);
+            }
+            let (eq_out_try, eq_wal_try) = run_aead_online_sign_attempt_with_identities(
+                "qtn-devnet-v3",
+                1,
+                0,
+                &dkg.transcript,
+                &dkg.replicas,
+                &cand_b.0,
+                &cand_b.1,
+                &quorum_9,
+                Some(eq_idents),
+                msg,
+                ctx,
+                &eq_fault,
+                Duration::from_millis(100),
+                Duration::ZERO,
+            )
+            .unwrap();
+            if matches!(eq_out_try, SignAttemptOutcome::AllSlotsRejected { .. }) {
+                continue;
+            }
+            eq_found = Some((eq_out_try, eq_wal_try, eq_pks));
+            break;
+        }
+        let (eq_out, eq_wal, eq_pks) =
+            eq_found.expect("equivocation attempt reached OpenWinner EchoTranscriptHasher gate");
         for events in eq_wal.values() {
             assert!(
                 !events

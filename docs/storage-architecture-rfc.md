@@ -3,7 +3,7 @@
 **[English](storage-architecture-rfc.md) | [简体中文](storage-architecture-rfc.zh-CN.md)** · [RFC-001 Multi-Node Architecture](multi-node-architecture-rfc.md) · [Whitepaper](whitepaper.md) · [Blueprint](blueprint.md) · [API Reference](api-reference.md)
 
 - **Status**: Implemented (PR-1 through PR-4 landed and verified under deterministic `storage::faulty` torn-write chaos tests)
-- **Baseline**: `qtn-core` / `qtn-node` `v0.5.0` (`STORAGE_SCHEMA_VERSION = 16`, built on `commonware-* = "2026.11.0"`)
+- **Baseline**: `qtn-core` / `qtn-node` `v0.5.0` (`STORAGE_SCHEMA_VERSION = 17`, built on `commonware-* = "2026.11.0"`)
 - **Modules**: `crates/qtn-core/src/state_delta.rs`, `crates/qtn-core/src/mtc_plants/`, `crates/qtn-node/src/mtc_tiled_store.rs`, `crates/qtn-node/src/storage_engine.rs`, `crates/qtn-node/src/consensus_node.rs`, `crates/qtn-node/src/validator_rpc.rs`, `crates/qtn-node/src/signer_vault.rs`
 
 ## 1. Motivation & Design Goals
@@ -29,7 +29,7 @@ flowchart TB
 
     subgraph Pillars["Commonware 2026.11.0 Four-Pillar Persistence"]
         direction TB
-        P1["Pillar 1: BlockMmb & CtMmb (mmb::full::Mmb + BackwardFold)"]
+        P1["Pillar 1: BlockMmb (BackwardFold) & Dual-Track MtcTiledLogStore + Journal (ct_mmb_root)"]
         P2["Pillar 2: BlockArchive (archive::prunable / immutable + zstd level 3)"]
         P3["Pillar 3: QtnStateDb (qmdb::current::ordered::variable::partitioned::p64k over mmb::Family)"]
         P4["Pillar 4: HeadMeta (metadata::Metadata Dual-Blob Ping-Pong + CRC32)"]
@@ -49,7 +49,7 @@ flowchart TB
 | **`BlockArchive`** | Validators: `archive::prunable::Archive<EightCap, E, FixedBytes<32>, StoredBlockRecord>` (28-day window = `1,209,600` blocks); Archivers: `archive::immutable::Archive<...>` (`--archive-mode`) | Immutable finalized blocks (`StoredBlockRecord` v2 binary frame: CBOR `FinalizedBlockSummary` + raw `QtnSimplexBlock` + `MlDsa65Certificate`) | Zero-compaction storage with `zstd` level-3 compression; single-hop `Identifier::Index(height)` and `Identifier::Key(&simplex_digest)` queries gated behind `committed_height` Window-A visibility wall, plus `next_gap` / `missing_items`. |
 | **`BlockMmb`** | `mmb::full::Mmb<E, Sha256Digest, S>` (`StandardHasher::<Sha256>::new(Bagging::BackwardFold)`) | Monotonic 32-byte finalized `header_hash` stream (`leaf_idx = H - 1`) | Succinct `O(log N)` historical block header inclusion proofs with shorter paths for recent blocks via right-deep `BackwardFold`. |
 | **`MtcTiledLogStore` (`ct_mmb_root`)** | Height-8 (`8,192 B` immutable tile) `C2SP mtc-tlog@v0.2.0` dual-track store + `journal::contiguous::variable::Journal<E, Vec<u8>>` (`leaf_ordinal`-indexed) | Block-ordered `AppendedMtcEntry` (`MTCLogEntry` TLS stream across `Track A log 1..=32768` & `Track B log 32769..=65535`) | Speculative `3,104 B` `Copy` `MtcDualTrackFrontier` unifies standalone and Simplex `ct_mmb_root` bit-for-bit; serves `AnchoredMtcInclusionProof`, static `C2SP tlog-tiles`, and `O(1)` retired-generation whole-directory pruning. |
-| **`HeadMeta`** | `metadata::Metadata<E, U64, Vec<u8>>` | `U64(0, 0)` `GenesisStaticAnchor` (with `ica_transcript_pk_sha256`), `U64(1, 0)` `CommitAnchor` mirror, and `U64(2, 0)` genesis Simplex digest | Left/Right dual-blob ping-pong overwrite + `CRC32` integrity under `4 KiB`. |
+| **`HeadMeta`** | `metadata::Metadata<E, U64, Vec<u8>>` | `U64(0, 0)` `GenesisStaticAnchor` (with `ica_transcript_pk_sha256`), `U64(1, 0)` `CommitAnchor` mirror, `U64(2, 0)` genesis Simplex digest, and `PersistedEngineMtcAux` (multi-generation MTC checkpoints, landmarks, rotations & pruned retired ranges) | Left/Right dual-blob ping-pong overwrite + `CRC32` integrity. |
 
 ### 2.2 Retired Legacy Structures & `V8` Header Convergence
 
@@ -92,18 +92,18 @@ Because `partitioned::p64k` routes keys by their leading 2 bytes `key[0..2]` (`6
 
 ### 5.1 Ordered Flush Sequence & Authoritative WAL Commit Point
 
-1. **`BlockMmb` Flush**: Append finalized `header_hash` (`leaf_idx = H - 1`) and `sync().await`.
-2. **`CtMmb` Flush**: If `delta.appended_ct_records` is non-empty, append `canonical_bytes()` and `sync().await`.
+1. **Pre-Commit Release Guard & `BlockMmb` Flush**: Unconditionally verify in release builds that `blk.ct_mmb_root` matches the speculative/recomputed `MtcDualTrackFrontier` before mutating any pillar; then append finalized `header_hash` (`leaf_idx = H - 1`) to `BlockMmb` and `sync().await`.
+2. **Dual-Track `MtcTiledLogStore` + Journal Flush**: Pre-validate `delta.appended_mtc_entries` across Track A and Track B before writing journal frames (`leaf_ordinal`, `track_tag`, `log_number`, `entry_wire`), `sync().await` `mtc_journal`, and commit the atomic dual-track batch into `MtcTiledLogStore`.
 3. **`BlockArchive` Flush**: Dual-index `StoredBlockRecord` under `(height, FixedBytes<32>(simplex_digest))` and `sync().await`.
-4. **`QtnStateDb` Commit (★ Authoritative Commit Point)**: Apply the `MerkleizedBatch` carrying `WalCommitMeta { height, block_mmb_leaves, ct_mmb_leaves, ct_mmb_root }` and await `commit().await`. Once this returns, height $H$ is irrevocably durable.
+4. **`QtnStateDb` Commit (★ Authoritative Commit Point)**: Apply the `MerkleizedBatch` carrying `WalCommitMeta { height, block_mmb_leaves, ct_mmb_leaves, ct_mmb_root, ct_journal_ordinals }` and await `commit().await`. Once this returns, height $H$ is irrevocably durable.
 5. **`HeadMeta` Mirror, `sync_boundary` Pruning & Periodic `db.sync()`**: Every `prune_interval_blocks` (default `1,024`) execute `db.prune(db.sync_boundary()).await` (respecting `mmb::Family`'s delayed-merge settlement bound), **`db.sync().await`** (advancing `variable::Journal`'s recovery watermark and persisting grafted bitmap metadata so cold restarts never replay an unbounded commit tail), and `prunable_archive.prune(H - retention_blocks).await`; then persist `CommitAnchor` in `HeadMeta` (`sync().await`). Any I/O error on an ownership-consuming pillar handle poisons the engine cleanly (`is_poisoned() == true`, returning `STORAGE_ENGINE_POISONED` without panicking).
 
 ### 5.2 Cold-Start Crash Alignment Matrix
 
 | Crash Window | On-Disk State at Restart | Deterministic Recovery Action in `QtnStorageEngine::open` & `commit_block` |
 | :--- | :--- | :--- |
-| **Window A** (crash during Steps 1–3 before Step 4) | `QtnStateDb` remains at $H-1$ while `BlockMmb` / `CtMmb` / `BlockArchive` have uncommitted records for $H$ | Treat `QtnStateDb::get_metadata()` as authoritative and open `BlockMmb` / `CtMmb` via `Mmb::init_at_most(..., MmbLocation::new(wal_meta.*_mmb_leaves))`. `BlockArchive` readers enforce a `height <= committed_height` visibility wall hiding uncommitted height $H$, and `commit_block` pre-verifies any leftover `BlockArchive` record against the finalized `(simplex_digest, header_hash, simplex_block)` before mutating any pillar (failing loudly with `WINDOW_A_ARCHIVE_MISMATCH` on conflict). |
-| **Window B** (crash after Step 4 before Step 5 `HeadMeta::sync`) | `QtnStateDb`, `BlockArchive`, `BlockMmb`, and `CtMmb` are durable at $H$; `HeadMeta` lags at $H-1$ | Reconstruct `CommitAnchor(H)` from `WalCommitMeta(H)` + `BlockArchive::get(Index(H))` (or `meta_genesis_digest_key()` at height `0`) and roll `HeadMeta::sync` forward with **zero data rollback**. |
+| **Window A** (crash during Steps 1–3 before Step 4) | `QtnStateDb` remains at $H-1$ while `BlockMmb` / `mtc_journal` / `BlockArchive` have uncommitted records for $H$ | Treat `QtnStateDb::get_metadata()` as authoritative: open `BlockMmb` via `Mmb::init_at_most(..., MmbLocation::new(wal_meta.block_mmb_leaves))` and replay `mtc_journal` strictly up to `wal_meta.ct_journal_ordinals` on top of `PersistedEngineMtcAux` (ignoring uncommitted Window-A ordinals). `BlockArchive` readers enforce a `height <= committed_height` visibility wall hiding uncommitted height $H$, and `commit_block` pre-verifies any leftover `BlockArchive` record before mutating any pillar (`WINDOW_A_ARCHIVE_MISMATCH`). |
+| **Window B** (crash after Step 4 before Step 5 `HeadMeta::sync`) | `QtnStateDb`, `BlockArchive`, `BlockMmb`, and `mtc_journal` are durable at $H$; `HeadMeta` lags at $H-1$ | Reconstruct `MtcTiledLogStore` to $H$ by replaying `mtc_journal` ordinals `(aux.journal_ordinals .. wal_meta.ct_journal_ordinals)`, rebuild `CommitAnchor(H)` from `WalCommitMeta(H)` + `BlockArchive::get(Index(H))`, and roll `HeadMeta::sync` forward with **zero data rollback**. |
 | **Window C** (crash mid-`prune` in Step 5) | Journal frontier updated while old blob deletion was interrupted | Commonware `2026.11.0` `authenticated::Journal::init` automatically resumes and completes interrupted blob deletions on startup. |
 
 ## 6. L2 `qtn-signer` Fixed-Frame Nonce WAL & Ping-Pong Encrypted Vault
@@ -123,4 +123,4 @@ Before opening storage, validators check the `qtn-validator-v21` directory marke
 - `GET /rpc/cert/{smt_key_hex}/proof` (gateway: `/chain/cert/{smt_key_hex}/proof`): Self-verifying `QtnStateDb` `KeyValueProof` (`"status": "active" | "revoked"`) or `ExclusionProof` (`"status": "never_issued"`).
 - `GET /rpc/state/proof/{state_key_hex}` (gateway: `/chain/state/proof/{state_key_hex}`): Generic 32-byte `QTN-STATE-V8` `KeyValueProof` / `ExclusionProof`.
 - `GET /rpc/mmb/block/{leaf_idx}/proof` (gateway: `/chain/mmb/block/{leaf_idx}/proof`): Self-verifying `BlockMmb` (`BackwardFold`) inclusion proof (using `historical_proof` against the certified head block's `block_mmb_root` for every historical block `leaf_idx + 1 < anchor_height`).
-- `GET /rpc/mmb/ct/{leaf_idx}/proof` (gateway: `/chain/mmb/ct/{leaf_idx}/proof`): Self-verifying `CtMmb` (`BackwardFold`) transparency leaf inclusion proof (`inactive_peaks=0`; `inactive_peaks > 0` returns `400 Bad Request` until block headers commit `ct_inactive_peaks`).
+- `GET /rpc/mmb/ct/{track}/{leaf_idx}/proof` (gateway: `/chain/mmb/ct/{track}/{leaf_idx}/proof`): Self-verifying `AnchoredMtcInclusionProof` (RFC 9162 / IETF PLANTS §4.4 subtree inclusion proof + sibling-track tree head + `historical_generations_digest`) verified directly against the certified block header's `ct_mmb_root`, alongside `GET /rpc/mtc/{track}/{log_no}/*` (gateway: `/mtc/{track}/{log_no}/*`) serving `c2sp.org/signed-note` checkpoints, landmarks, consistency proofs, and `8,192 B` immutable tiles (`Cache-Control: public, max-age=31536000, immutable` vs `no-store`).

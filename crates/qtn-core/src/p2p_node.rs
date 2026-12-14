@@ -4019,8 +4019,11 @@ impl NetworkedP2pCluster {
         sorted_set.sort_unstable();
         let targets = self.round_targets(&sorted_set)?;
         let verifier_cfg = self.vetkd_verifier_anchor.lock().unwrap().clone();
+        // Dispatch sequentially across `targets` so blocking socket reads never occupy Rayon
+        // worker threads needed by `prove_vetkd_extract_share`, and so single-host clusters keep
+        // peak RAM bounded to one active Plonky3 STARK prover at a time (< 200 MB on 16 GB hosts).
         let outcomes = targets
-            .into_par_iter()
+            .into_iter()
             .map(|(expected_id, addr)| {
                 let req = P2pRpcRequest::DeriveEncryptedVetKdShare {
                     session_id,

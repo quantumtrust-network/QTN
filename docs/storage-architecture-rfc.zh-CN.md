@@ -3,7 +3,7 @@
 **[English](storage-architecture-rfc.md) | [简体中文](storage-architecture-rfc.zh-CN.md)** · [RFC-001 多节点架构](multi-node-architecture-rfc.zh-CN.md) · [白皮书](whitepaper.zh-CN.md) · [协议蓝图](blueprint.zh-CN.md) · [API 参考](api-reference.md)
 
 - **状态**：已全量落地实施（PR-1 ~ PR-4 全部完成并通过确定性 `storage::faulty` 页撕裂测试）
-- **适用基线**：`qtn-core` / `qtn-node` `v0.5.0`（`STORAGE_SCHEMA_VERSION = 16`，基于 `commonware-* = "2026.11.0"`）
+- **适用基线**：`qtn-core` / `qtn-node` `v0.5.0`（`STORAGE_SCHEMA_VERSION = 17`，基于 `commonware-* = "2026.11.0"`）
 - **核心模块**：`crates/qtn-core/src/state_delta.rs`、`crates/qtn-core/src/mtc_plants/`、`crates/qtn-node/src/mtc_tiled_store.rs`、`crates/qtn-node/src/storage_engine.rs`、`crates/qtn-node/src/consensus_node.rs`、`crates/qtn-node/src/validator_rpc.rs`、`crates/qtn-node/src/signer_vault.rs`
 
 ## 1. 背景与重构目标
@@ -29,7 +29,7 @@ flowchart TB
 
     subgraph Pillars["Commonware 2026.11.0 四支柱持久化层"]
         direction TB
-        P1["Pillar 1: BlockMmb & CtMmb (mmb::full::Mmb + BackwardFold)"]
+        P1["Pillar 1: BlockMmb (BackwardFold) & 双轨 MtcTiledLogStore + Journal (ct_mmb_root)"]
         P2["Pillar 2: BlockArchive (archive::prunable / immutable + zstd level 3)"]
         P3["Pillar 3: QtnStateDb (qmdb::current::ordered::variable::partitioned::p64k over mmb::Family)"]
         P4["Pillar 4: HeadMeta (metadata::Metadata 双 Blob 乒乓 + CRC32)"]
@@ -49,7 +49,7 @@ flowchart TB
 | **`BlockArchive`** | 验证节点：`archive::prunable::Archive<EightCap, E, FixedBytes<32>, StoredBlockRecord>`（28 天窗口 `1,209,600` 块）；归档节点：`archive::immutable::Archive<...>`（`--archive-mode`） | 不可变历史区块归档（`StoredBlockRecord` v2 二进制帧：CBOR `FinalizedBlockSummary` + 原始 `QtnSimplexBlock` + `MlDsa65Certificate`） | 零 Compaction 写放大，`zstd` 级别 `3` 压缩；`Identifier::Index(height)` 与 `Identifier::Key(&simplex_digest)` 单跳查询受 `committed_height` Window-A 可见性屏障保护，原生支持 `next_gap` / `missing_items`。 |
 | **`BlockMmb`** | `mmb::full::Mmb<E, Sha256Digest, S>`（`StandardHasher::<Sha256>::new(Bagging::BackwardFold)`） | 按高度递增的 32 字节区块 `header_hash`（`leaf_idx = H - 1`） | 提供任意历史区块头的简洁 `MMB` 包含证明，右深折叠显著缩短近期活跃区块路径。 |
 | **`MtcTiledLogStore`（`ct_mmb_root`）** | 高度-8（`8,192 B` 不可变瓦片）`C2SP mtc-tlog@v0.2.0` 双轨日志存储 + `journal::contiguous::variable::Journal<E, Vec<u8>>`（按 `leaf_ordinal` 定序） | 按块内执行顺序追加的 `AppendedMtcEntry`（`Track A log 1..=32768` 与 `Track B log 32769..=65535` 规范 `MTCLogEntry` 流） | 投机期 `3,104 B` `Copy` `MtcDualTrackFrontier` 实现单机网关与 Simplex 共识 `ct_mmb_root` 逐比特统一；原生提供 `AnchoredMtcInclusionProof`、`C2SP tlog-tiles` 静态瓦片服务与按代际 `O(1)` 整目录裁剪。 |
-| **`HeadMeta`** | `metadata::Metadata<E, U64, Vec<u8>>` | `U64(0, 0)` `GenesisStaticAnchor`（含 `ica_transcript_pk_sha256`）、`U64(1, 0)` `CommitAnchor` 镜像与 `U64(2, 0)` 创世 Simplex 摘要 | Left/Right 双 Blob 乒乓覆写 + `CRC32` 校验，单次原子页写低于 `4 KiB`。 |
+| **`HeadMeta`** | `metadata::Metadata<E, U64, Vec<u8>>` | `U64(0, 0)` `GenesisStaticAnchor`（含 `ica_transcript_pk_sha256`）、`U64(1, 0)` `CommitAnchor` 镜像、`U64(2, 0)` 创世 Simplex 摘要与 `PersistedEngineMtcAux`（多代际 MTC 检查点、地标、轮换与已裁剪退役区间快照） | Left/Right 双 Blob 乒乓覆写 + `CRC32` 校验。 |
 
 ### 2.2 已退役的旧结构与 `V8` 区块头收敛
 
@@ -92,18 +92,18 @@ flowchart TB
 
 ### 5.1 五步有序刷盘与权威提交点
 
-1. **`BlockMmb` 刷盘**：追加本块 `header_hash`（`leaf_idx = H - 1`）并 `sync().await`。
-2. **`CtMmb` 刷盘**：若 `delta.appended_ct_records` 非空，追加 `canonical_bytes()` 并 `sync().await`。
+1. **提交前 Release 根校验与 `BlockMmb` 刷盘**：在修改任何支柱前，在 `--release` 模式下无条件核验 `blk.ct_mmb_root` 与投机/重算 `MtcDualTrackFrontier` 一致；随后追加本块 `header_hash`（`leaf_idx = H - 1`）至 `BlockMmb` 并 `sync().await`。
+2. **双轨 `MtcTiledLogStore` + 日志刷盘**：在写入日志前先对 `delta.appended_mtc_entries` 执行跨双轨完整预校验，再按序将帧（`leaf_ordinal`、`track_tag`、`log_number`、`entry_wire`）追加并 `sync().await` 至 `mtc_journal`，最后原子提交至 `MtcTiledLogStore`。
 3. **`BlockArchive` 刷盘**：以 `(height, FixedBytes<32>(simplex_digest))` 双索引写入 `StoredBlockRecord` 并 `sync().await`。
-4. **`QtnStateDb` 提交（★ 唯一权威 WAL 提交点）**：应用携带 `WalCommitMeta { height, block_mmb_leaves, ct_mmb_leaves, ct_mmb_root }` 的 `MerkleizedBatch` 并执行 `commit().await`。一旦此步完成，高度 $H$ 永久生效。
+4. **`QtnStateDb` 提交（★ 唯一权威 WAL 提交点）**：应用携带 `WalCommitMeta { height, block_mmb_leaves, ct_mmb_leaves, ct_mmb_root, ct_journal_ordinals }` 的 `MerkleizedBatch` 并执行 `commit().await`。一旦此步完成，高度 $H$ 永久生效。
 5. **`HeadMeta` 镜像、安全边界剪枝与周期 `db.sync()`**：每隔 `prune_interval_blocks`（生产默认 `1,024` 块）调用 `db.prune(db.sync_boundary()).await`（严格遵守 `mmb::Family` 延迟合并结算上界）、**`db.sync().await`**（推进 `variable::Journal` 恢复水位并落盘嫁接位图元数据，防止冷重启回放无限增长）及 `prunable_archive.prune(H - retention_blocks).await`，再乒乓更新 `HeadMeta` 中的 `CommitAnchor` 并 `sync().await`。任何消耗所有权的支柱 I/O 失败均优雅标记 `is_poisoned() == true`（后续调用返回 `STORAGE_ENGINE_POISONED`，绝不 panic）。
 
 ### 5.2 冷启动崩溃对齐矩阵
 
 | 崩溃窗口 | 磁盘特征 | `QtnStorageEngine::open` 与 `commit_block` 确定性恢复动作 |
 | :--- | :--- | :--- |
-| **Window A**（Step 1–3 间崩溃，未达 Step 4） | `QtnStateDb` 仍停在 $H-1$，`BlockMmb` / `CtMmb` / `BlockArchive` 已多出未提交记录 | 以 `QtnStateDb::get_metadata()` 为权威，通过 `Mmb::init_at_most(..., MmbLocation::new(wal_meta.*_mmb_leaves))` 截断尾部叶子；`BlockArchive` 读接口执行 `height <= committed_height` 可见性隔离屏障隐藏未提交高度 $H$，`commit_block` 在写任何支柱前预校验残留归档与终局 `(simplex_digest, header_hash, simplex_block)` 一致性（冲突则显式返回 `WINDOW_A_ARCHIVE_MISMATCH`）。 |
-| **Window B**（Step 4 已落盘，Step 5 `HeadMeta::sync` 前崩溃） | `QtnStateDb`、`BlockArchive`、`BlockMmb`、`CtMmb` 均已在 $H$，仅 `HeadMeta` 滞后在 $H-1$ | 从 `WalCommitMeta(H)` 与 `BlockArchive::get(Index(H))`（高度 0 时从 `meta_genesis_digest_key()`）重建完整 `CommitAnchor(H)` 并前滚 `HeadMeta::sync`，**零数据回退**。 |
+| **Window A**（Step 1–3 间崩溃，未达 Step 4） | `QtnStateDb` 仍停在 $H-1$，`BlockMmb` / `mtc_journal` / `BlockArchive` 已多出未提交记录 | 以 `QtnStateDb::get_metadata()` 为权威，通过 `Mmb::init_at_most(..., MmbLocation::new(wal_meta.block_mmb_leaves))` 截断区块头叶子，并在 `PersistedEngineMtcAux` 基线上严格仅回放 `< wal_meta.ct_journal_ordinals` 的已提交 MTC 帧（忽略未提交尾部）；`BlockArchive` 读接口执行 `height <= committed_height` 可见性隔离屏障，`commit_block` 写前预校验残留归档冲突（`WINDOW_A_ARCHIVE_MISMATCH`）。 |
+| **Window B**（Step 4 已落盘，Step 5 `HeadMeta::sync` 前崩溃） | `QtnStateDb`、`BlockArchive`、`BlockMmb`、`mtc_journal` 均已在 $H$，仅 `HeadMeta` 滞后在 $H-1$ | 在 `PersistedEngineMtcAux` 之上增量回放 `(aux.journal_ordinals .. wal_meta.ct_journal_ordinals)` 重建 $H$ 高度的 `MtcTiledLogStore`，结合 `WalCommitMeta(H)` 与 `BlockArchive::get(Index(H))` 重建完整 `CommitAnchor(H)` 并前滚 `HeadMeta::sync`，**零数据回退**。 |
 | **Window C**（Step 5 `prune` 中途崩溃） | 日志剪枝水位已推进，旧段文件删除中断 | Commonware `2026.11.0` `authenticated::Journal::init` 自动续扫清理中断删除的残留 Blob。 |
 
 ## 6. L2 `qtn-signer` 定长帧 Nonce WAL 与双 Blob 加密金库
@@ -123,4 +123,4 @@ flowchart TB
 - `GET /rpc/cert/{smt_key_hex}/proof`（网关：`/chain/cert/{smt_key_hex}/proof`）：返回自验证证书 `KeyValueProof`（直接证明当前为 `active` 或 `revoked`）或 `ExclusionProof`（证明 `never_issued`）。
 - `GET /rpc/state/proof/{state_key_hex}`（网关：`/chain/state/proof/{state_key_hex}`）：任意 32 字节 `QTN-STATE-V8` 状态键的通用存在/不存在自验证证明。
 - `GET /rpc/mmb/block/{leaf_idx}/proof`（网关：`/chain/mmb/block/{leaf_idx}/proof`）：自验证区块头 `BlockMmb`（`BackwardFold`）包含证明（对任意历史块 `leaf_idx + 1 < anchor_height`，使用 `historical_proof` 直接锚定至终局头块已签名承诺的 `block_mmb_root`）。
-- `GET /rpc/mmb/ct/{leaf_idx}/proof`（网关：`/chain/mmb/ct/{leaf_idx}/proof`）：自验证透明日志叶子 `CtMmb` 包含证明（`inactive_peaks=0`；在区块头承诺 `ct_inactive_peaks` 前，`inactive_peaks > 0` 返回 `400 Bad Request`）。
+- `GET /rpc/mmb/ct/{track}/{leaf_idx}/proof`（网关：`/chain/mmb/ct/{track}/{leaf_idx}/proof`）：自验证按轨 `AnchoredMtcInclusionProof`（RFC 9162 / IETF PLANTS §4.4 子树包含证明 + 姊妹轨道树头 + `historical_generations_digest`），直接锚定校验终局区块头的 `ct_mmb_root`；同时 `GET /rpc/mtc/{track}/{log_no}/*`（网关：`/mtc/{track}/{log_no}/*`）提供 `c2sp.org/signed-note` 检查点、地标、一致性证明与 `8,192 B` 不可变瓦片（区分 `immutable` 与 `no-store` `Cache-Control` 响应头）。

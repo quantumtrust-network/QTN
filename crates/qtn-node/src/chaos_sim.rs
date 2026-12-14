@@ -3218,10 +3218,12 @@ mod tests {
             .unwrap();
         follower.replay_simplex_block(&b1).unwrap();
 
-        // Attempt 0 tries `{1, 2, 3}`, sees `{1, 2}` offline/silent, excludes `{1, 2}` with 0
-        // slashing, and authorizes live quorum `{3, 4, 5}` on retry (`1 << VETKD_RETRY_SHIFT` safe)!
+        // Attempt 0 authorizes `{1, 2, 3}` (`session_id == 1`, `use_index == 1`), then `{1, 2}` go
+        // offline/silent and deliver 0 shares -> honest live quorum `{3, 4, 5}` closes Attempt 0 via
+        // `CloseThresholdAttempt` with 0 slashing on `{1, 2}`, and re-authorizes Attempt 1 on live
+        // quorum `{3, 4, 5}` under fresh `retry_sid = 1 | (1 << 56)` (`A06`)!
         let silent_vetkd: BTreeSet<u32> = BTreeSet::from([1, 2]);
-        let initial_try = [1u32, 2, 3];
+        let initial_try = vec![1u32, 2, 3];
         assert!(
             initial_try.iter().any(|id| silent_vetkd.contains(id)),
             "initial attempt encounters silent L2 signers"
@@ -3233,19 +3235,10 @@ mod tests {
             .take(3)
             .collect();
         assert_eq!(live_vetkd_quorum, vec![3, 4, 5]);
-        let _retry_sid = 1u64 | (1u64 << 56);
+        let retry_sid = 1u64 | (1u64 << 56);
 
-        let roster = Roster {
-            state: &leader.committee_epochs[&ThresholdKeySlot::VetKd],
-            registrations: &leader.l2_signers,
-        };
-        let auth_entry = leader.pending_syscalls[0]
-            .execution()
-            .unwrap()
-            .authorization(&roster, &(&live_vetkd_quorum, roster.pair_root().unwrap()))
-            .unwrap();
-        let vote_quorum = |purpose: &str, digest: &[u8; 32]| -> Votes {
-            live_vetkd_quorum
+        let vote_for_group = |group: &[u32], purpose: &str, digest: &[u8; 32]| -> Votes {
+            group
                 .iter()
                 .map(|&id| {
                     (
@@ -3255,7 +3248,20 @@ mod tests {
                 })
                 .collect()
         };
-        let b2 = leader
+
+        // Block #2: Finalize Attempt 0 on `{1, 2, 3}` (`session_id = 1`, `use_index = 1`).
+        let auth_attempt_0 = {
+            let roster = Roster {
+                state: &leader.committee_epochs[&ThresholdKeySlot::VetKd],
+                registrations: &leader.l2_signers,
+            };
+            leader.pending_syscalls[0]
+                .execution()
+                .unwrap()
+                .authorization(&roster, &(&initial_try, roster.pair_root().unwrap()))
+                .unwrap()
+        };
+        let b2_attempt0 = leader
             .execute_simplex_block(
                 caller,
                 2,
@@ -3266,8 +3272,85 @@ mod tests {
                     command: Command {
                         call_id: 1,
                         action: Action::AuthorizeVetKdAttempt {
+                            signers: initial_try.clone(),
+                            votes: vote_for_group(
+                                &initial_try,
+                                "AuthorizeVetKdAttempt",
+                                &auth_attempt_0.authorization_id,
+                            ),
+                        },
+                    },
+                }],
+                vec![],
+            )
+            .unwrap();
+        follower.replay_simplex_block(&b2_attempt0).unwrap();
+        let d_attempt0 = leader.pending_syscalls[0]
+            .execution()
+            .unwrap()
+            .derivation
+            .as_ref()
+            .unwrap();
+        assert_eq!(d_attempt0.session_id, 1);
+        assert_eq!(d_attempt0.use_index, 1);
+
+        // Nodes `{1, 2}` go silent (deliver no shares); live quorum `{3, 4, 5}` closes Attempt 0
+        // on-chain via `CloseThresholdAttempt` without falsely slashing `{1, 2}`!
+        let close_digest = hash(
+            "CloseThresholdAttempt",
+            leader.pending_syscalls[0].execution().unwrap(),
+        )
+        .unwrap();
+        let b3_close = leader
+            .execute_simplex_block(
+                caller,
+                3,
+                ts + 6_000,
+                3,
+                [3; 32],
+                vec![SystemOp::Threshold {
+                    command: Command {
+                        call_id: 1,
+                        action: Action::CloseThresholdAttempt {
+                            votes: vote_for_group(
+                                &live_vetkd_quorum,
+                                "CloseThresholdAttempt",
+                                &close_digest,
+                            ),
+                        },
+                    },
+                }],
+                vec![],
+            )
+            .unwrap();
+        follower.replay_simplex_block(&b3_close).unwrap();
+
+        // Block #4: Re-authorize Attempt 1 on live quorum `{3, 4, 5}` -> active `retry_sid`!
+        let auth_entry = {
+            let roster = Roster {
+                state: &leader.committee_epochs[&ThresholdKeySlot::VetKd],
+                registrations: &leader.l2_signers,
+            };
+            leader.pending_syscalls[0]
+                .execution()
+                .unwrap()
+                .authorization(&roster, &(&live_vetkd_quorum, roster.pair_root().unwrap()))
+                .unwrap()
+        };
+        let b4 = leader
+            .execute_simplex_block(
+                caller,
+                4,
+                ts + 8_000,
+                4,
+                [4; 32],
+                vec![SystemOp::Threshold {
+                    command: Command {
+                        call_id: 1,
+                        action: Action::AuthorizeVetKdAttempt {
                             signers: live_vetkd_quorum.clone(),
-                            votes: vote_quorum(
+                            votes: vote_for_group(
+                                &live_vetkd_quorum,
                                 "AuthorizeVetKdAttempt",
                                 &auth_entry.authorization_id,
                             ),
@@ -3277,8 +3360,8 @@ mod tests {
                 vec![],
             )
             .unwrap();
-        follower.replay_simplex_block(&b2).unwrap();
-        // Verify silent nodes `{1, 2}` suffered 0 false slashing!
+        follower.replay_simplex_block(&b4).unwrap();
+        // Verify silent nodes `{1, 2}` suffered 0 false slashing across Attempt 0 close + Attempt 1 retry!
         for silent_id in [1u32, 2u32] {
             assert_eq!(
                 leader.accounts[&members[&silent_id]].locked_bond_uqtn,
@@ -3288,6 +3371,11 @@ mod tests {
 
         let exec = leader.pending_syscalls[0].execution().unwrap();
         let d = exec.derivation.as_ref().unwrap().clone();
+        assert_eq!(
+            d.session_id, retry_sid,
+            "Attempt 1 must actively derive under shifted retry session_id (1 | 1<<56)"
+        );
+        assert_eq!(d.use_index, 2);
         let session = Session {
             chain: chain_id,
             epoch: 1,
@@ -3344,7 +3432,7 @@ mod tests {
         let anchor = *leader
             .threshold_history
             .iter()
-            .find(|(_, e)| matches!(e.body, EvidenceRecord::Derivation { .. }))
+            .find(|(_, e)| matches!(&e.body, EvidenceRecord::Derivation { derivation, .. } if derivation == &d))
             .unwrap()
             .0;
         let fraud_wire = cbor2::to_canonical_vec(&FraudEvidence::InvalidVetKdShareProof {
@@ -3354,13 +3442,13 @@ mod tests {
         })
         .unwrap();
         let culprit_acct = members[&4];
-        let b3 = leader
+        let b5 = leader
             .execute_simplex_block(
                 caller,
-                3,
-                ts + 6_000,
-                3,
-                [3; 32],
+                5,
+                ts + 10_000,
+                5,
+                [5; 32],
                 vec![],
                 vec![sign_tx(
                     3,
@@ -3370,7 +3458,7 @@ mod tests {
                 )],
             )
             .unwrap();
-        follower.replay_simplex_block(&b3).unwrap();
+        follower.replay_simplex_block(&b5).unwrap();
         assert_eq!(
             leader.accounts[&culprit_acct].locked_bond_uqtn,
             MIN_L2_SIGNER_BOND_UQTN / 2,
@@ -3459,6 +3547,16 @@ mod tests {
                 Ok(vec![ca_sig, m1_sig])
             })
             .unwrap();
+        // Publishing / promoting a Track A Landmark MUST also fail closed when missing the 2nd
+        // independent Mirror Cosigner (`M06`, `A06`)!
+        let lm_err = mtc_store
+            .current_log_mut(MtcCaTrack::TrackAPublicWebPki)
+            .allocate_landmark(base_t + 10, TRACK_A_MAX_CERT_LIFETIME_SECS)
+            .unwrap_err();
+        assert!(
+            lm_err.contains("LANDMARK_CHECKPOINT_MISSING_REQUIRED_COSIGNER_QUORUM"),
+            "got: {lm_err}"
+        );
         let under_cosigned_der = mtc_store
             .build_standalone_cert_der(MtcCaTrack::TrackAPublicWebPki, 1, 0, &spki_der)
             .unwrap();
@@ -3756,7 +3854,7 @@ mod tests {
                         )
                         .await
                         .unwrap();
-                    let _ = vault
+                    vault
                         .append_unsynced_frame_for_fault_test(
                             ConsumedNonceFrame::mldsa_bundle_slot(
                                 ThresholdKeySlot::Ica,
@@ -3766,7 +3864,8 @@ mod tests {
                                 [0x55; 7],
                             ),
                         )
-                        .await;
+                        .await
+                        .expect("unsynced WAL frame append before simulated power loss");
                     (sum1.state_root, blk1.ct_mmb_root)
                 }
             });

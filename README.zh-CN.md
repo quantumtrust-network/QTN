@@ -13,7 +13,7 @@
 **信任交给门限，而非单点密钥库。**（*Trust a quorum, not a key vault.*）
 QuantumTrust Network 是开源的后量子证书颁发与机密密钥派生区块链原型，采用 Apache-2.0 许可证。
 
-> [门限协议 21](docs/threshold-protocol-21.zh-CN.md) 采用存储格式 16（V3 核心子系统 Clean-Slate 架构），需使用新分区。各委员会须先通过链上自测。独立持份进程已支持分布式仪式和本地调度，生产签名仍未启用。
+> [门限协议 21](docs/threshold-protocol-21.zh-CN.md) 采用存储格式 17（V3 核心子系统 Clean-Slate 架构），需使用新分区。各委员会须先通过链上自测。请严格区分三个成熟度层级：*（1）* 单机 `--dev-single-host-direct-sign` 开发网仿真、*（2）* 独立多进程 `qtn-signer` 持份者（`--ceremony` / `--worker`）与外置独立镜像共签服务、*（3）* 主网生产就绪（以前置外部独立密码学审计、多 ASN MPIC 与认证 FIPS 140-3 Level 3 HSM / CCADB 合规为门控）。
 
 ---
 
@@ -26,12 +26,12 @@ QuantumTrust Network 是开源的后量子证书颁发与机密密钥派生区�
 **QuantumTrust Network（`QTN`）** 从底层同时解决这两个问题：
 
 - **门限协同签发（`11-of-16` 法定多数，告别单点密钥库）** — 将符合 NIST 标准的 **`ML-DSA-65`（FIPS 204）** 后量子根密钥拆分为 16 个独立分片，必须满 11 个节点达成一致才能签发；每次签发、密钥轮换与吊销都封入可逐块重放审计的 PoS-BFT 区块链。
-- **不足 `1 KB` 的 IETF PLANTS 标准证明与永久免费吊销** — 遵循 **`draft-ietf-plants-merkle-tree-certs-09`** 标准实现默克尔树证书（RFC 9925 无签名 CA 信任锚 `id-pe-mtcCertificationAuthority-SHA256 = 1.3.6.1.5.5.7.1.38`、`id-alg-mtcProof = 1.3.6.1.5.5.7.6.67` Standalone 与 0 签名 Landmark-Relative 证书，以及高度 8 `8,192 B` `C2SP mtc-tlog` 静态瓦片），将后量子证书证明压至 **`< 1 KB`** 且 Landmark 验签低于 `2 µs`。紧急吊销成本在发证时已预付（**恒为 `0 Gas`**），随时可立即免费吊销。
+- **不足 `1 KB` 的 IETF PLANTS 标准证明与永久免费吊销** — 遵循 **`draft-ietf-plants-merkle-tree-certs-09`** 标准实现默克尔树证书（RFC 9925 无签名 CA 信任锚 `id-pe-mtcCertificationAuthority-SHA256 = 1.3.6.1.5.5.7.1.38`、`id-alg-mtcProof = 1.3.6.1.5.5.7.6.67` Standalone 与 0 签名 Landmark-Relative 证书，以及基于 `ML-DSA-65` + QTN PEN `64829` 扩展轮廓的 `c2sp.org/signed-note` 检查点与高度 8 `8,192 B` `C2SP tlog-tiles` 静态瓦片），将后量子证书证明压至 **`< 1 KB`** 且 Landmark 验签低于 `2 µs`。紧急吊销成本在发证时已预付（**恒为 `0 Gas`**），随时可立即免费吊销。
 - **零改造兼容现有工具 + 单向后量子锁（`pq_lock`）** — 原生兼容标准 **RFC 8555 ACME v2** 客户端（如 Certbot、Caddy、Traefik、Kubernetes `cert-manager`）。支持先以传统 `ES256` 平滑接入，升级至 `ML-DSA-65` 后一键开启不可逆 `pq_lock`，永久关闭经典算法降级风险。
 - **双轨并行信任根（今天即可用 + 面向浏览器合规）** — **Track B（主权原生根）** 无需等待浏览器排期，今天即可用于 AI Agent 跨网身份（`PQ-ICCSA`）、微服务 `mTLS`、加密工作台（`dMsg 端密`）与无托管机密密钥派生（`PQ-vetKD`）；**Track A（公共 WebPKI 根）** 从创世块起内置浏览器根库合规红线（`<= 100 天` 有效期、8 小时新鲜 `CAA`、动态 ARI）。
 - **可持续的使用燃料模型（`QTN` → `Gas`）** — 质押 `QTN` 为网络提供安全担保，用户（或通过 ACME EAB 代付法币账单的云服务商）销毁 `QTN` 铸造不可炒作的单跳 **`Gas`** 服务积分（每笔销毁 `75%` 永久通缩，`25%` 平滑奖励服务节点）。
 
-> **当前阶段声明 — 多主机公开测试网候选版（`v0.5.0`，V3 核心子系统与 RFC-001/RFC-002 完工）**：本仓库现已交付单机持久化 Devnet 原型（`qtn-core` + `qtn-cli`）、**Commonware 多主机 BFT 协议栈**（`crates/qtn-node`：独立 `qtn-validator`、隔离 `qtn-signer`、无状态 `qtn-gateway`、高度 8 `C2SP mtc-tlog` `MtcTiledLogStore` 及拜占庭 + `storage::faulty` 混沌仿真器）、**Plonky3 `KoalaBear` 5 次扩域 + SIMD LogUp STARK 证明引擎**（`crates/qtn-zk`：`MlDsaKoalaAir`、`ReshareDealAir`、`ReshareAccAir`、`SignDisputeAir`、`112 × 4,096` `VetKdExtractShareAir` 及 43-of-64 `FinalityAggregateAir`，全电路复合单次可靠性 `>= 132.5 bits`）、**Module-MP12 真正离线 FO-IBE `PQ-vetKD`**（`~30 µs` 0-STARK 纯离线加密与 `~34 µs` 可无限复用离线解密，支持 `AccountPrivate`、`VerifiedDomain`、`TimeLock` 三类链上授权域），以及**硬件加速可归责 MPC**（`crates/qtn-mpc`：`vmull_p64`/`pclmulqdq` `GF(2^128)`、1-RTT 双向后量子 AEAD 流、ESC `daBit`、沉默节点 `ExcludeSilent` 自动隔离重试与零泄露 Pre-Open MAC/回声门禁）。**在完成外部独立密码学审计前，请勿将 `v0.5.0` 直接用于主网或托管真实资金**——独立第三方密码学审计、多网络视角（Multi-ASN）域名核验与认证 FIPS 140-3 Level 3 HSM / CCADB 合规仍是明确的主网上线前置门槛，详见 [RFC-001](docs/multi-node-architecture-rfc.zh-CN.md)、[白皮书 §10–11](docs/whitepaper.zh-CN.md) 与 [协议蓝图 §5](docs/blueprint.zh-CN.md)。
+> **当前阶段声明 — 多主机公开测试网候选版（`v0.5.0`，V3 核心子系统与 RFC-001/RFC-002 完工）**：本仓库现已交付单机持久化 Devnet 原型（`qtn-core` + `qtn-cli`）、**Commonware 多主机 BFT 协议栈**（`crates/qtn-node`：独立 `qtn-validator`、隔离 `qtn-signer`、无状态 `qtn-gateway`、高度 8 `C2SP mtc-tlog` `MtcTiledLogStore` 及拜占庭 + `storage::faulty` 混沌仿真器）、**Plonky3 `KoalaBear` 5 次扩域 + SIMD LogUp STARK 证明引擎**（`crates/qtn-zk`：`MlDsaKoalaAir`、`ReshareDealAir`、`ReshareAccAir`、`SignDisputeAir`、`112 × 4,096` `VetKdExtractShareAir` 及 43-of-64 `FinalityAggregateAir`，计入代数 Schwartz-Zippel 折叠项后全电路单次复合可靠性 `128.83–134.45 bits`）、**Module-MP12 真正离线 FO-IBE `PQ-vetKD`**（`~30 µs` 0-STARK 纯离线加密与 `~34 µs` 可无限复用离线解密，支持 `AccountPrivate`、`VerifiedDomain`、`TimeLock` 三类链上授权域），以及**硬件加速可归责 MPC**（`crates/qtn-mpc`：`vmull_p64`/`pclmulqdq` `GF(2^128)`、1-RTT 双向后量子 AEAD 流、ESC `daBit`、沉默节点 `ExcludeSilent` 自动隔离重试与零泄露 Pre-Open MAC/回声门禁）。**在完成外部独立密码学审计前，请勿将 `v0.5.0` 直接用于主网或托管真实资金**——独立第三方密码学审计、多网络视角（Multi-ASN）域名核验与认证 FIPS 140-3 Level 3 HSM / CCADB 合规仍是明确的主网上线前置门槛，详见 [RFC-001](docs/multi-node-architecture-rfc.zh-CN.md)、[白皮书 §10–11](docs/whitepaper.zh-CN.md) 与 [协议蓝图 §5](docs/blueprint.zh-CN.md)。
 
 ---
 
@@ -89,8 +89,8 @@ qtn/
 | 子库 | 二进制产物 | 职责与核心特性 | 说明文档 |
 | :--- | :--- | :--- | :--- |
 | **`qtn-zk`** | — | Plonky3（`0.8.0`）31-bit `KoalaBear` 5 次扩域 + `Poseidon2KoalaBear<16>` + SIMD LogUp STARK 电路（`MlDsaKoalaAir`、`ReshareDealAir`、`ReshareAccAir`、`SignDisputeAir`、`112 × 4,096` `VetKdExtractShareAir`、43-of-64 `FinalityAggregateAir`、扁平 `ZkStarkProofV3`）与确定性 FIPS 203 `ML-KEM-768` 分发 | [README](crates/qtn-zk/README.md) |
-| **`qtn-core`** | `qtn-core` | E-RoT PoS-BFT 主权账本内核（`STORAGE_SCHEMA_VERSION = 16`、零全表拷贝 `OverlayMap` / `CertRegistryOverlay`、`V8` 三根承诺）、`AccountId`、Passkey `COSE_Sign1`、纯 BME `Gas`、门限 `ML-DSA-65` CA、Module-MP12 离线 FO-IBE `PQ-vetKD`、IETF PLANTS（`draft-09`）双轨 MTC 与 ACME/C2SP HTTP 网关 | [README](crates/qtn-core/README.md) |
-| **`qtn-mpc`** | — | 硬件加速可归责纯 Rust MPC：`vmull_p64` / `_mm_clmulepi64_si128` `GF(2^128)` SPDZ MAC 与 128 路位切片比较器、1-RTT 双向 `ML-KEM-768 + ML-DSA-65` `ChaCha20-Poly1305` 持久流 + `EchoTranscriptHasher`、ESC `daBit`、16 槽边界预筛 Nonce、`ExcludeSilent` 沉默隔离重试及 Module-MP12 陷门 DKG/重分享 | [README](crates/qtn-mpc/README.md) |
+| **`qtn-core`** | `qtn-core` | E-RoT PoS-BFT 主权账本内核（`STORAGE_SCHEMA_VERSION = 17`、零全表拷贝 `OverlayMap` / `CertRegistryOverlay`、`V8` 三根承诺）、`AccountId`、Passkey `COSE_Sign1`、纯 BME `Gas`、门限 `ML-DSA-65` CA、Module-MP12 离线 FO-IBE `PQ-vetKD`、IETF PLANTS（`draft-09`）双轨 MTC、外置独立镜像共签服务与 ACME/C2SP HTTP 网关 | [README](crates/qtn-core/README.md) |
+| **`qtn-mpc`** | — | 硬件加速可归责纯 Rust MPC：`vmull_p64` / `_mm_clmulepi64_si128` `GF(2^128)` SPDZ MAC 与 128 路位切片比较器、1-RTT 双向 `ML-KEM-768 + ML-DSA-65` `ChaCha20-Poly1305` 持久流 + `EchoTranscriptHasher`、ESC `daBit`、无偏 20-bit FIPS 204 16 槽预签名包（整包 `~97%` 命中率）、`ExcludeSilent` 沉默隔离重试及 Module-MP12 陷门 DKG/重分享 | [README](crates/qtn-mpc/README.md) |
 | **`qtn-node`** | `qtn-validator`、`qtn-signer`、`qtn-gateway` | 多主机 Commonware `simplex` 共识（`ML-DSA-65`、`Rayon` 并行）、混合后量子 `X25519 + ML-KEM-768 + ML-DSA-65` P2P、四支柱 `QtnStorageEngine`（`QMDB Current` + `BlockMmb` + 高度 8 `C2SP mtc-tlog` `MtcTiledLogStore` + `BlockArchive`）、128 B `fixed::Journal` 签名 WAL、独立 `MtcMirrorCosignerNode` 与拜占庭 + `storage::faulty` 混沌仿真器 | [README](crates/qtn-node/README.md) |
 | **`qtn-cli`** | `qtn-cli` | 零外部运行时依赖命令行工具（严格零 `commonware-*` 依赖），支持密钥生成、并行靓号 `AccountId` 挖矿、`COSE_Sign1` 交易、`PQ-ICCSA`、带时钟 12 步 PLANTS `mtc-verify`、离线 Module-MP12 `PQ-vetKD`（`encrypt`/`extract-key`/`decrypt`）与轻客户端证明校验 | [README](crates/qtn-cli/README.md) |
 

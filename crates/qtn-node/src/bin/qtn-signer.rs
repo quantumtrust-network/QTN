@@ -594,6 +594,7 @@ fn main() {
         let consumed_bundles = vault.consumed_bundle_count();
         let consumed_vetkd = vault.consumed_vetkd_count();
         let wal_frames = vault.wal_frame_count();
+        let has_active_share = vault.data.has_active_share();
 
         let listener = TcpListener::bind(bind_addr).unwrap_or_else(|e| {
             eprintln!("error: bind qtn-signer status listener {bind_addr}: {e}");
@@ -635,7 +636,8 @@ fn main() {
                     "epoch": epoch,
                     "signer_account_id": acct.to_string(),
                     "blind_signing_allowed": false,
-                    "protocol_version": 21, "signing_ready": true, "mpc_profile": "profile-p2-v3",
+                    "has_active_share": has_active_share,
+                    "protocol_version": 21, "signing_ready": has_active_share, "mpc_profile": "profile-p2-v3",
                     "dealerless_nonce_mpc": true,
                     "private_rejection_mpc": true,
                     "vetkd_extract_share_air": "plonky3-koalabear-mp12-112x4096",

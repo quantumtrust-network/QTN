@@ -308,7 +308,7 @@ fn http_request(
         content_type,
         accept,
         body,
-        Instant::now() + Duration::from_secs(30),
+        Instant::now() + Duration::from_secs(90),
     )
 }
 fn http_until(
@@ -1163,7 +1163,7 @@ fn run_mtc_verify_cli(args: &[String], base_url: &str) -> Result<(), String> {
                         .map_err(|e| e.to_string())?
                         .try_into()
                         .map_err(|_| "landmark subtreeHashHex must be 32 bytes")?;
-                    if end > cp_tree_size || !is_valid_subtree_in_tree(cp_tree_size, start, end) {
+                    if end > cp_tree_size || !is_valid_subtree_in_tree(start, end, cp_tree_size) {
                         return Err("MTC_LANDMARK_OUTSIDE_VERIFIED_CHECKPOINT_TREE".into());
                     }
                     if start == 0 && end == cp_tree_size {
