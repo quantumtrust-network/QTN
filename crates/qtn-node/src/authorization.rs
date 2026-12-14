@@ -871,14 +871,7 @@ impl VerifiedRotation {
             || next.key_slot != self.slot
             || self.roster.get(&self.node) != Some(&tag)
             || !next.pairwise_seeds.keys().eq(self.pairs.keys())
-            || qtn_zk::compute_share_commitment(
-                self.slot.tag_byte(),
-                self.slot.share_profile(),
-                next.epoch,
-                self.node,
-                &next.share_coeffs,
-                &next.share_salt,
-            )? != *self.commitment
+            || next.active_share_commitment()? != *self.commitment
         {
             return Err("rotation data differs from verified target".into());
         }
@@ -978,6 +971,7 @@ fn rotated_roster_survives_restart_and_abort_restores_prior_epoch() {
                 2,
                 shares.clone(),
                 vec![],
+                None,
                 [0; 32],
                 BTreeMap::new(),
                 ek,
@@ -992,6 +986,7 @@ fn rotated_roster_survives_restart_and_abort_restores_prior_epoch() {
             2,
             shares.clone(),
             vec![],
+            None,
             salt,
             BTreeMap::new(),
             ek,
@@ -1020,6 +1015,7 @@ fn rotated_roster_survives_restart_and_abort_restores_prior_epoch() {
             2,
             shares,
             vec![],
+            None,
             salt,
             BTreeMap::new(),
             ek,

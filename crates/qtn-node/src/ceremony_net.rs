@@ -689,7 +689,7 @@ impl Network {
             })
             .collect::<Result<BTreeMap<_, _>, String>>()?;
         let tr = if plan.width == 0 {
-            if !v.data.share_coeffs.is_empty() || v.data.offline.is_some() {
+            if v.data.has_active_share() || v.data.offline.is_some() {
                 return Err("DKG needs an unprovisioned vault".into());
             }
             None
@@ -775,6 +775,10 @@ impl Network {
             };
             let mut data = v.data.clone();
             data.share_coeffs = std::mem::take(&mut result.share.coeffs);
+            if !result.vetkd_vault_bytes.is_empty() {
+                data.vetkd_mp12_payload =
+                    Some(ByteBuf::from(std::mem::take(&mut *result.vetkd_vault_bytes)));
+            }
             data.share_salt = Id::new(result.share.salt);
             data.pairwise_seeds = result
                 .book

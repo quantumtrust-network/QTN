@@ -1214,28 +1214,28 @@ fn prepare_extract_inputs(stmt: &VetKdExtractStatementV3<'_>) -> Result<Prepared
             stmt.epoch,
             2,
             stmt.node_id,
-        ),
+        )?,
         encode_mp12_header_8(
             DOMAIN_MP12_EXTRACT_AUX_COM,
             ((VETKD_MP12_LWE_TRIT_POLYS + VETKD_MP12_Y0_LIMB_POLYS) * 256) as u32,
             stmt.epoch,
             stmt.session_id,
             stmt.node_id,
-        ),
+        )?,
         encode_mp12_header_8(
             DOMAIN_MP12_PERTURB_COM,
             (VETKD_MP12_PERTURB_POLYS * 256) as u32,
             stmt.epoch,
             stmt.perturb_slot_id,
             stmt.node_id,
-        ),
+        )?,
         encode_mp12_header_8(
             DOMAIN_MP12_EXTRACT_AUX_COM,
             (VETKD_MP12_QUOT_POLYS * 256) as u32,
             stmt.epoch,
             stmt.session_id ^ 0x5155_4F54_5F56_3300,
             stmt.node_id,
-        ),
+        )?,
     ];
     for h in &hdrs {
         pvs.extend_from_slice(h);
@@ -1764,28 +1764,28 @@ fn generate_extract_traces(
             stmt.epoch,
             2,
             stmt.node_id,
-        ),
+        )?,
         encode_mp12_header_8(
             DOMAIN_MP12_EXTRACT_AUX_COM,
             ((VETKD_MP12_LWE_TRIT_POLYS + VETKD_MP12_Y0_LIMB_POLYS) * 256) as u32,
             stmt.epoch,
             stmt.session_id,
             stmt.node_id,
-        ),
+        )?,
         encode_mp12_header_8(
             DOMAIN_MP12_PERTURB_COM,
             (VETKD_MP12_PERTURB_POLYS * 256) as u32,
             stmt.epoch,
             stmt.perturb_slot_id,
             stmt.node_id,
-        ),
+        )?,
         encode_mp12_header_8(
             DOMAIN_MP12_EXTRACT_AUX_COM,
             (VETKD_MP12_QUOT_POLYS * 256) as u32,
             stmt.epoch,
             stmt.session_id ^ 0x5155_4F54_5F56_3300,
             stmt.node_id,
-        ),
+        )?,
     ];
     let salts = [wit.salt_pad, wit.salt_aux0, wit.salt_perturb, wit.salt_quot];
     let expected_commits = [

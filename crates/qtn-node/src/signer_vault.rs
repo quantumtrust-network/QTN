@@ -49,7 +49,7 @@ use zeroize::{Zeroize, Zeroizing};
 mod material;
 
 const VAULT_MAGIC: &[u8; 8] = b"QTNVLT21";
-const VAULT_FORMAT_VERSION: u16 = 22;
+const VAULT_FORMAT_VERSION: u16 = 23;
 const VAULT_HEADER_LEN: usize = 8 + 2 + 16 + 12; // magic + version + salt + nonce = 38 B
 pub const VAULT_KDF_ROUNDS: u32 = 100_000;
 const MAX_ENCRYPTED_VAULT_BYTES: usize = 4 * 1024 * 1024;
@@ -434,11 +434,11 @@ pub struct SignerVaultData {
     /// Persistent FIPS 203 `ML-KEM-768` decapsulation key (`2,400 B`).
     #[cbor(key = 6)]
     pub kem_dk: ByteBuf,
-    /// Current epoch canonical share coefficients (`1,280` mod `q` for `Root`/`Ica`, or `5,120`
-    /// mod `Q_C` for `VetKd`).
+    /// Current epoch canonical `ML-DSA-65` share coefficients (`1,280` mod `q` for `Root`/`Ica`;
+    /// strictly empty for `VetKd` format v23).
     #[cbor(key = 7)]
     pub share_coeffs: Vec<u64>,
-    /// Optional Pedersen blinding vector coefficients (`1,536` mod `q` for `ML-DSA-65`).
+    /// Optional legacy blinding vector coefficients (strictly empty for `VetKd` format v23).
     #[cbor(key = 8)]
     pub blind_coeffs: Vec<u64>,
     /// Private 32-byte blinding salt `rho_i^(e)` opening on-chain Poseidon2 commitment `C_i^(e)`.
@@ -449,6 +449,9 @@ pub struct SignerVaultData {
     pub pairwise_seeds: BTreeMap<NodeId, ByteArray<32>>,
     #[cbor(key = 11)]
     pub offline: Option<crate::ceremony_net::StoredKey>,
+    /// Compact Module-MP12 `PQ-vetKD` V3 vault payload (`ByteBuf`, `VAULT_FORMAT_VERSION = 23`).
+    #[cbor(key = 12)]
+    pub vetkd_mp12_payload: Option<ByteBuf>,
 }
 
 impl std::fmt::Debug for SignerVaultData {
@@ -458,6 +461,10 @@ impl std::fmt::Debug for SignerVaultData {
             .field("key_slot", &self.key_slot)
             .field("epoch", &self.epoch)
             .field("share_coeffs_len", &self.share_coeffs.len())
+            .field(
+                "vetkd_mp12_payload_len",
+                &self.vetkd_mp12_payload.as_ref().map_or(0, |b| b.len()),
+            )
             .field(
                 "pairwise_peers",
                 &self.pairwise_seeds.keys().collect::<Vec<_>>(),
@@ -473,6 +480,9 @@ impl Drop for SignerVaultData {
         self.share_coeffs.zeroize();
         self.blind_coeffs.zeroize();
         (*self.share_salt).zeroize();
+        if let Some(ref mut buf) = self.vetkd_mp12_payload {
+            buf.as_mut().zeroize();
+        }
         for seed in self.pairwise_seeds.values_mut() {
             (**seed).zeroize();
         }
@@ -515,6 +525,112 @@ impl SignerVaultData {
                 .into_iter()
                 .map(|(k, v)| (k, ByteArray::new(v)))
                 .collect(),
+            vetkd_mp12_payload: None,
+        }
+    }
+
+    /// Generates a fresh `ThresholdKeySlot::VetKd` format-v23 vault holding a compact binary
+    /// Module-MP12 `vetkd_mp12_payload`.
+    pub fn generate_fresh_vetkd(
+        node_id: NodeId,
+        epoch: u64,
+        mut vetkd_payload: Zeroizing<Vec<u8>>,
+        pairwise_seeds: BTreeMap<NodeId, [u8; 32]>,
+    ) -> Self {
+        let mut data = Self::generate_fresh(
+            node_id,
+            ThresholdKeySlot::VetKd,
+            epoch,
+            Vec::new(),
+            Vec::new(),
+            pairwise_seeds,
+        );
+        if !vetkd_payload.is_empty() {
+            data.vetkd_mp12_payload = Some(ByteBuf::from(std::mem::take(&mut *vetkd_payload)));
+        }
+        data
+    }
+
+    /// Returns `true` iff this vault holds active provisioned secret share material.
+    pub fn has_active_share(&self) -> bool {
+        match self.key_slot {
+            ThresholdKeySlot::VetKd => self
+                .vetkd_mp12_payload
+                .as_ref()
+                .is_some_and(|b| !b.is_empty()),
+            ThresholdKeySlot::Root | ThresholdKeySlot::Ica => !self.share_coeffs.is_empty(),
+        }
+    }
+
+    /// Enforces format-v23 share semantics and algebraically verifies `VetKd` vault openings (`Z07`, `V14`).
+    pub fn validate_share_semantics(&self) -> Result<(), String> {
+        match self.key_slot {
+            ThresholdKeySlot::VetKd => {
+                if !self.share_coeffs.is_empty() || !self.blind_coeffs.is_empty() {
+                    return Err(
+                        "VAULT_CORRUPT: VetKd format v23 vault must not contain legacy u64 share_coeffs/blind_coeffs"
+                            .into(),
+                    );
+                }
+                if let Some(ref raw) = self.vetkd_mp12_payload {
+                    if raw.is_empty() {
+                        return Err("VAULT_CORRUPT: empty VetKd MP12 payload".into());
+                    }
+                    let _ = qtn_core::committee::compute_vetkd_vault_bytes_share_commitment(
+                        self.epoch,
+                        self.node_id,
+                        raw,
+                    )?;
+                }
+                Ok(())
+            }
+            ThresholdKeySlot::Root | ThresholdKeySlot::Ica => {
+                if self.vetkd_mp12_payload.is_some() {
+                    return Err(
+                        "VAULT_CORRUPT: ML-DSA-65 vault must not contain VetKd MP12 payload".into(),
+                    );
+                }
+                if !self.share_coeffs.is_empty() {
+                    if self.share_coeffs.len() != qtn_zk::MLDSA_COEFFS {
+                        return Err(format!(
+                            "VAULT_CORRUPT: expected {} ML-DSA-65 share coeffs, got {}",
+                            qtn_zk::MLDSA_COEFFS,
+                            self.share_coeffs.len()
+                        ));
+                    }
+                    if self.share_coeffs.iter().any(|&c| c >= qtn_zk::Q_MLDSA) {
+                        return Err("VAULT_CORRUPT: non-canonical ML-DSA-65 share coeff".into());
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Computes and verifies this vault's active Poseidon2 share/anchor commitment `C_i^(e)`
+    /// across both `ML-DSA-65` (`Root`/`Ica`) and Module-MP12 `VetKd` (`Z07`, `V13`, `V14`).
+    pub fn active_share_commitment(&self) -> Result<[u8; 32], String> {
+        self.validate_share_semantics()?;
+        match self.key_slot {
+            ThresholdKeySlot::VetKd => {
+                let raw = self
+                    .vetkd_mp12_payload
+                    .as_ref()
+                    .ok_or_else(|| "UNPROVISIONED_VETKD_VAULT_SHARE".to_string())?;
+                qtn_core::committee::compute_vetkd_vault_bytes_share_commitment(
+                    self.epoch,
+                    self.node_id,
+                    raw,
+                )
+            }
+            ThresholdKeySlot::Root | ThresholdKeySlot::Ica => qtn_zk::compute_share_commitment(
+                self.key_slot.tag_byte(),
+                self.key_slot.share_profile(),
+                self.epoch,
+                self.node_id,
+                &self.share_coeffs,
+                &self.share_salt,
+            ),
         }
     }
 
@@ -561,6 +677,7 @@ pub fn encrypt_vault_bytes(
     passphrase: &[u8],
     kdf_rounds: u32,
 ) -> Result<Vec<u8>, String> {
+    data.validate_share_semantics()?;
     let mut rng = os_seeded_rng();
     let mut salt = [0u8; 16];
     let mut nonce_bytes = [0u8; 12];
@@ -630,7 +747,10 @@ pub fn decrypt_vault_bytes(
             )
             .map_err(|_| "VAULT_AUTH_FAILED: wrong passphrase or tampered vault".to_string())?,
     );
-    cbor2::from_slice(&plaintext).map_err(|e| format!("VAULT_CORRUPT: CBOR decode failed: {e}"))
+    let decoded: SignerVaultData = cbor2::from_slice(&plaintext)
+        .map_err(|e| format!("VAULT_CORRUPT: CBOR decode failed: {e}"))?;
+    decoded.validate_share_semantics()?;
+    Ok(decoded)
 }
 
 fn vault_blob_meta_key() -> U64 {
@@ -1291,7 +1411,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         next: SignerVaultData,
         passphrase: &[u8],
     ) -> Result<(), String> {
-        if !self.data.share_coeffs.is_empty()
+        if self.data.has_active_share()
             || self.data.offline.is_some()
             || self.data.key_slot != next.key_slot
             || self.data.node_id != next.node_id
@@ -1340,6 +1460,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             kem_ek: ByteBuf::new(),
             kem_dk: ByteBuf::new(),
             offline: None,
+            vetkd_mp12_payload: None,
         };
         let sealed = encrypt_vault_bytes(&blank, pass, self.kdf_rounds)?;
         self.retire_allocations(None).await?;
@@ -1434,6 +1555,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             new_epoch,
             new_share_coeffs,
             new_blind_coeffs,
+            None,
             new_share_salt,
             new_pairwise_seeds,
             new_kem_ek,
@@ -1443,11 +1565,13 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         )
         .await
     }
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn install_rotation(
         &mut self,
         new_epoch: u64,
         new_share_coeffs: Vec<u64>,
         new_blind_coeffs: Vec<u64>,
+        new_vetkd_payload: Option<ByteBuf>,
         new_share_salt: [u8; 32],
         new_pairwise_seeds: BTreeMap<NodeId, [u8; 32]>,
         new_kem_ek: [u8; ml_kem_768::EK_LEN],
@@ -1472,6 +1596,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
                 .collect(),
             kem_ek: ByteBuf::from(new_kem_ek.to_vec()),
             kem_dk: ByteBuf::from(new_kem_dk.to_vec()),
+            vetkd_mp12_payload: new_vetkd_payload,
         };
         self.check_not_poisoned()?;
         if self.data.epoch.checked_add(1) != Some(new_epoch) {
@@ -2127,5 +2252,58 @@ mod tests {
             recovered.consume_bundle(200).await.unwrap();
             assert!(recovered.is_bundle_consumed(200));
         });
+    }
+
+    #[test]
+    fn vault_v23_rejects_v22_headers_and_mismatched_vetkd_openings() {
+        use qtn_core::committee::vetkd_share_to_vault_bytes;
+        use qtn_core::pq_vetkd::run_pq_vetkd_dkg;
+        use qtn_core::shamir::setup_pairwise_prf_network;
+        use rand::SeedableRng;
+        use rand_chacha::ChaCha20Rng;
+
+        let mut rng = ChaCha20Rng::seed_from_u64(0x5632_3301);
+        let prf = setup_pairwise_prf_network(5, &mut rng);
+        let (_mpk, reps) = run_pq_vetkd_dkg(3, 5, &prf, &mut rng);
+        let good_vetkd = SignerVaultData::generate_fresh_vetkd(
+            1,
+            1,
+            vetkd_share_to_vault_bytes(&reps[&1]),
+            prf[&1].peer_seeds.clone(),
+        );
+        let mut raw_enc = encrypt_vault_bytes(&good_vetkd, b"v23-pass", 50).unwrap();
+        let reopened = decrypt_vault_bytes(&raw_enc, b"v23-pass", 50).unwrap();
+        assert!(reopened.has_active_share());
+        assert_eq!(
+            reopened.active_share_commitment().unwrap(),
+            reps[&1].public_anchor.anchor_commitment(1, 1).unwrap()
+        );
+
+        // Downgrading header version from 23 -> 22 MUST be rejected immediately at open (`Z07`):
+        raw_enc[8..10].copy_from_slice(&22u16.to_be_bytes());
+        let ver_err = decrypt_vault_bytes(&raw_enc, b"v23-pass", 50).unwrap_err();
+        assert!(ver_err.contains("VAULT_UNSUPPORTED_VERSION: 22"));
+
+        // VetKd vault carrying legacy u64 `share_coeffs` MUST be rejected (`Z07`):
+        let legacy_stuffed = SignerVaultData::generate_fresh(
+            1,
+            ThresholdKeySlot::VetKd,
+            1,
+            vec![1, 2, 3],
+            vec![],
+            BTreeMap::new(),
+        );
+        assert!(encrypt_vault_bytes(&legacy_stuffed, b"v23-pass", 50).is_err());
+
+        // Tampered VetKd private trapdoor opening inside vault MUST be rejected (`V14`):
+        let mut bad_rep = reps[&1].clone();
+        bad_rep.s_pad[0][0][0] = if bad_rep.s_pad[0][0][0] == 1 { -1 } else { 1 };
+        let bad_vetkd = SignerVaultData::generate_fresh_vetkd(
+            1,
+            1,
+            vetkd_share_to_vault_bytes(&bad_rep),
+            prf[&1].peer_seeds.clone(),
+        );
+        assert!(encrypt_vault_bytes(&bad_vetkd, b"v23-pass", 50).is_err());
     }
 }

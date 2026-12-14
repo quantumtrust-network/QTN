@@ -86,6 +86,8 @@ pub struct LocalKey {
     pub commitment_root: Id,
     pub commitments: BTreeMap<u32, Id>,
     pub share: Opening,
+    /// Compact Module-MP12 `PQ-vetKD` vault bytes (`VAULT_FORMAT_VERSION = 23`, empty for `ML-DSA-65`).
+    pub vetkd_vault_bytes: Zeroizing<Vec<u8>>,
     pub pair_roots: BTreeMap<(u32, u32), Id>,
     pub book: qtn_core::shamir::PairwisePrfBook,
     pub votes: Votes,
@@ -920,8 +922,10 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
                 &(plan, key_id, commitment_root, &commitments, &pair_roots),
             )?;
             let votes = self.approvals("CommitteeOutput", &completed)?;
+            let vetkd_vault_bytes =
+                qtn_core::committee::vetkd_share_to_vault_bytes(&dkg_out.replica_share);
             let share = Opening {
-                coeffs: qtn_core::committee::vetkd_share_to_u64(&dkg_out.replica_share),
+                coeffs: Vec::new(),
                 salt: dkg_out.replica_share.salt_pad,
             };
             return Ok(LocalKey {
@@ -929,6 +933,7 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
                 commitment_root,
                 commitments,
                 share,
+                vetkd_vault_bytes,
                 pair_roots,
                 book,
                 votes,
@@ -959,6 +964,7 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
             public,
             commitment_root: bound.transcript,
             share: bound.openings.pop().ok_or("missing key")?,
+            vetkd_vault_bytes: Zeroizing::new(Vec::new()),
             commitments,
             book,
             pair_roots,

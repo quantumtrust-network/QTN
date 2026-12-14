@@ -37,10 +37,11 @@ use qtn_core::mtc_plants::{
 };
 use qtn_core::pq_vetkd::{
     client_decrypt_with_vetkd_share, client_recover_and_verify_identity_key,
-    generate_transport_keypair, pq_vetkd_encrypt, vetkd_ibe_decrypt, AggregatedEncryptedVetKdShare,
-    PqTransportPublicKey, PqTransportSecretKey, PqVetKdCiphertext, PqVetKdMasterPublicKey,
-    VetKdDerivedIdentityKeyV3, VetKdIdentityScope,
+    generate_transport_keypair, try_pq_vetkd_encrypt, vetkd_ibe_decrypt,
+    AggregatedEncryptedVetKdShare, PqTransportPublicKey, PqTransportSecretKey, PqVetKdCiphertext,
+    PqVetKdMasterPublicKey, VetKdDerivedIdentityKeyV3, VetKdIdentityScope,
 };
+use zeroize::{Zeroize, Zeroizing};
 use qtn_core::ring::os_seeded_rng;
 use qtn_core::time_util::unix_now_secs;
 use qtn_core::x509::from_pem;
@@ -70,9 +71,17 @@ struct KeyFile {
     jwk: AcmeJwk,
 }
 
+impl Drop for KeyFile {
+    fn drop(&mut self) {
+        self.secret_key_hex.zeroize();
+    }
+}
+
 impl KeyFile {
     fn load(path: &str) -> Result<Self, String> {
-        let data = fs::read_to_string(path).map_err(|e| format!("read key file {}: {}", path, e))?;
+        let data = Zeroizing::new(
+            fs::read_to_string(path).map_err(|e| format!("read key file {}: {}", path, e))?,
+        );
         if let Ok(raw_val) = serde_json::from_str::<Value>(&data) {
             if let Some(v) = raw_val.get("version").and_then(Value::as_u64) {
                 if v != 5 {
@@ -92,7 +101,7 @@ impl KeyFile {
                 fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
         }
-        let body = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
+        let body = Zeroizing::new(serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?);
         // Create the secret key file with mode 0600 at open(2) time (no world-readable window),
         // writing through a sibling temp file + rename so a crash never leaves a torn key file.
         let tmp = format!("{}.tmp", path);
@@ -133,14 +142,18 @@ impl KeyFile {
     fn sign_registration_pop(&self, chain_id: &str, pq_lock: bool) -> Result<Vec<u8>, String> {
         let acct_id = self.account_id()?;
         let dnonce = self.derivation_nonce()?;
-        let sk_raw = hex::decode(&self.secret_key_hex).map_err(|e| e.to_string())?;
+        let mut sk_raw =
+            Zeroizing::new(hex::decode(&self.secret_key_hex).map_err(|e| e.to_string())?);
         let pop = match self.alg.as_str() {
             "ML-DSA-65" => {
-                let sk_arr: [u8; ml_dsa_65::SK_LEN] = sk_raw
+                let mut sk_arr: [u8; ml_dsa_65::SK_LEN] = sk_raw
+                    .as_slice()
                     .try_into()
                     .map_err(|_| "invalid ML-DSA-65 secret key length")?;
-                let sk = ml_dsa_65::PrivateKey::try_from_bytes(sk_arr)
-                    .map_err(|_| "malformed ML-DSA-65 secret key")?;
+                sk_raw.zeroize();
+                let sk_res = ml_dsa_65::PrivateKey::try_from_bytes(sk_arr);
+                sk_arr.zeroize();
+                let sk = sk_res.map_err(|_| "malformed ML-DSA-65 secret key")?;
                 sign_account_registration_pop(
                     chain_id,
                     acct_id,
@@ -188,14 +201,18 @@ impl KeyFile {
     }
 
     fn sign_jws_bytes(&self, signing_input: &[u8]) -> Result<Vec<u8>, String> {
-        let sk_raw = hex::decode(&self.secret_key_hex).map_err(|e| e.to_string())?;
+        let mut sk_raw =
+            Zeroizing::new(hex::decode(&self.secret_key_hex).map_err(|e| e.to_string())?);
         match self.alg.as_str() {
             "ML-DSA-65" => {
-                let sk_arr: [u8; ml_dsa_65::SK_LEN] = sk_raw
+                let mut sk_arr: [u8; ml_dsa_65::SK_LEN] = sk_raw
+                    .as_slice()
                     .try_into()
                     .map_err(|_| "invalid ML-DSA-65 secret key length")?;
-                let sk = ml_dsa_65::PrivateKey::try_from_bytes(sk_arr)
-                    .map_err(|_| "malformed ML-DSA-65 secret key")?;
+                sk_raw.zeroize();
+                let sk_res = ml_dsa_65::PrivateKey::try_from_bytes(sk_arr);
+                sk_arr.zeroize();
+                let sk = sk_res.map_err(|_| "malformed ML-DSA-65 secret key")?;
                 Ok(sk
                     .try_sign(signing_input, b"")
                     .map_err(|_| "ML-DSA-65 JWS sign failed")?
@@ -218,14 +235,18 @@ impl KeyFile {
         payload: SystemPrimitivePayload,
     ) -> Result<qtn_core::chain_kernel::SignedPasskeyTx, String> {
         let sender = self.account_id()?;
-        let sk_raw = hex::decode(&self.secret_key_hex).map_err(|e| e.to_string())?;
+        let mut sk_raw =
+            Zeroizing::new(hex::decode(&self.secret_key_hex).map_err(|e| e.to_string())?);
         let tx = match self.alg.as_str() {
             "ML-DSA-65" => {
-                let sk_arr: [u8; ml_dsa_65::SK_LEN] = sk_raw
+                let mut sk_arr: [u8; ml_dsa_65::SK_LEN] = sk_raw
+                    .as_slice()
                     .try_into()
                     .map_err(|_| "invalid ML-DSA-65 secret key length")?;
-                let sk = ml_dsa_65::PrivateKey::try_from_bytes(sk_arr)
-                    .map_err(|_| "malformed ML-DSA-65 secret key")?;
+                sk_raw.zeroize();
+                let sk_res = ml_dsa_65::PrivateKey::try_from_bytes(sk_arr);
+                sk_arr.zeroize();
+                let sk = sk_res.map_err(|_| "malformed ML-DSA-65 secret key")?;
                 sign_passkey_tx_for_chain(
                     chain_id,
                     sender,
@@ -831,20 +852,22 @@ fn parse_cli_track(s: &str) -> Result<MtcCaTrack, String> {
 }
 
 fn load_vetkd_mpk(args: &[String], base_url: &str) -> Result<PqVetKdMasterPublicKey, String> {
-    if let Some(p) = get_opt(args, "--mpk") {
+    let mpk: PqVetKdMasterPublicKey = if let Some(p) = get_opt(args, "--mpk") {
         let raw = fs::read(&p).map_err(|e| format!("read MPK {}: {}", p, e))?;
         if p.ends_with(".cbor") {
-            cbor2::from_slice(&raw).map_err(|e| format!("decode MPK CBOR: {}", e))
+            cbor2::from_slice(&raw).map_err(|e| format!("decode MPK CBOR: {}", e))?
         } else {
-            serde_json::from_slice(&raw).map_err(|e| format!("decode MPK JSON: {}", e))
+            serde_json::from_slice(&raw).map_err(|e| format!("decode MPK JSON: {}", e))?
         }
     } else {
         let mpk_r = http_request("GET", &format!("{}/pki/vetkd/mpk", base_url), None, None, &[])?;
         if mpk_r.status != 200 {
             return Err(format!("GET /pki/vetkd/mpk failed HTTP {}", mpk_r.status));
         }
-        serde_json::from_slice(&mpk_r.body).map_err(|e| e.to_string())
-    }
+        serde_json::from_slice(&mpk_r.body).map_err(|e| e.to_string())?
+    };
+    mpk.validate()?;
+    Ok(mpk)
 }
 
 fn resolve_cli_vetkd_scope(args: &[String]) -> Result<Option<VetKdIdentityScope>, String> {
@@ -1351,7 +1374,7 @@ fn run() -> Result<(), String> {
         }
         "account" => {
             let id_str = if let Some(kp) = get_opt(&args, "--key") {
-                KeyFile::load(&kp)?.account_id
+                KeyFile::load(&kp)?.account_id.clone()
             } else if let Some(id) = get_opt(&args, "--id") {
                 parse_account_id(&id)?.to_base64url()
             } else {
@@ -1708,7 +1731,7 @@ fn run() -> Result<(), String> {
                         )
                     };
                     let mut rng = os_seeded_rng();
-                    let ct = pq_vetkd_encrypt(&mpk, &scope_str, &identity_str, msg.as_bytes(), &mut rng);
+                    let ct = try_pq_vetkd_encrypt(&mpk, &scope_str, &identity_str, msg.as_bytes(), &mut rng)?;
                     let wire_len = ct.compact_wire_bytes();
                     if out.ends_with(".cbor") {
                         let cbor = cbor2::to_canonical_vec(&ct).map_err(|e| e.to_string())?;
@@ -1751,9 +1774,9 @@ fn run() -> Result<(), String> {
                                 &fs::read(&tpk_p).map_err(|e| e.to_string())?,
                             )
                             .map_err(|e| format!("decode tpk CBOR: {}", e))?;
-                            let tsk = PqTransportSecretKey::from_cbor_bytes(
-                                &fs::read(&tsk_p).map_err(|e| e.to_string())?,
-                            )?;
+                            let tsk_raw =
+                                Zeroizing::new(fs::read(&tsk_p).map_err(|e| e.to_string())?);
+                            let tsk = PqTransportSecretKey::from_cbor_bytes(&tsk_raw)?;
                             (tpk, tsk)
                         }
                         (None, None) => {
@@ -1792,7 +1815,7 @@ fn run() -> Result<(), String> {
                     let sk_id = client_recover_and_verify_identity_key(
                         &mpk, &tsk, &scope_str, &id_str, &agg,
                     )?;
-                    let sk_cbor = sk_id.to_cbor_bytes()?;
+                    let sk_cbor = Zeroizing::new(sk_id.to_cbor_bytes()?);
                     write_secret_0600(&out, &sk_cbor)?;
                     println!(
                         "{}",
@@ -1818,9 +1841,8 @@ fn run() -> Result<(), String> {
                         .ok_or("recover-key requires --identity <sub_identity>")?;
                     let out = get_opt(&args, "--out")
                         .ok_or("recover-key requires --out <sk_id.cbor>")?;
-                    let tsk = PqTransportSecretKey::from_cbor_bytes(
-                        &fs::read(&tsk_p).map_err(|e| e.to_string())?,
-                    )?;
+                    let tsk_raw = Zeroizing::new(fs::read(&tsk_p).map_err(|e| e.to_string())?);
+                    let tsk = PqTransportSecretKey::from_cbor_bytes(&tsk_raw)?;
                     let agg_raw = fs::read(&agg_p).map_err(|e| e.to_string())?;
                     let agg: AggregatedEncryptedVetKdShare = if agg_p.ends_with(".cbor") {
                         cbor2::from_slice(&agg_raw).map_err(|e| e.to_string())?
@@ -1830,7 +1852,7 @@ fn run() -> Result<(), String> {
                     let sk_id = client_recover_and_verify_identity_key(
                         &mpk, &tsk, &scope_str, &id_str, &agg,
                     )?;
-                    let sk_cbor = sk_id.to_cbor_bytes()?;
+                    let sk_cbor = Zeroizing::new(sk_id.to_cbor_bytes()?);
                     write_secret_0600(&out, &sk_cbor)?;
                     println!(
                         "{}",
@@ -1850,10 +1872,8 @@ fn run() -> Result<(), String> {
                         .ok_or("decrypt requires --sk-id <sk_id.cbor>")?;
                     let ct_p = get_opt(&args, "--ct")
                         .ok_or("decrypt requires --ct <ct.cbor|json>")?;
-                    let sk_id = VetKdDerivedIdentityKeyV3::from_cbor_bytes(
-                        &mpk,
-                        &fs::read(&sk_p).map_err(|e| e.to_string())?,
-                    )?;
+                    let sk_raw = Zeroizing::new(fs::read(&sk_p).map_err(|e| e.to_string())?);
+                    let sk_id = VetKdDerivedIdentityKeyV3::from_cbor_bytes(&mpk, &sk_raw)?;
                     let ct_raw = fs::read(&ct_p).map_err(|e| e.to_string())?;
                     let ct: PqVetKdCiphertext = if ct_p.ends_with(".cbor") {
                         cbor2::from_slice(&ct_raw).map_err(|e| e.to_string())?

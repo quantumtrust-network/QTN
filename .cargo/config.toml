@@ -1,5 +1,13 @@
 # Hardware SIMD & carry-less multiplication acceleration for Plonky3 31-bit KoalaBear
 # `Packing` (`PackedKoalaBearAVX2` / `PackedKoalaBearNeon`) and `qtn-mpc` GF(2^128).
+#
+# Minimum CPU ISA baseline for default workspace builds (`Z08`):
+# - `x86_64`: AVX2 + PCLMULQDQ (Intel Haswell 2013+ / AMD Excavator 2015+)
+# - `aarch64`: NEON + FEAT_AES / PMULL (Apple Silicon M1+ / ARMv8-A+Crypto)
+# For generic portable binaries without target-feature elevation (in isolated release packaging CI),
+# build with `--config 'target.cfg(target_arch="x86_64").rustflags=[]'`; `qtn-mpc::gf2_128_hw`
+# automatically falls back to constant-time software carry-less multiplication when hardware
+# intrinsics are unavailable at compile time or runtime.
 [target.'cfg(target_arch = "x86_64")']
 rustflags = ["-C", "target-feature=+avx2,+pclmulqdq"]
 

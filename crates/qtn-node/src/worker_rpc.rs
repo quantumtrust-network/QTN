@@ -45,7 +45,7 @@ use std::{
     net::SocketAddr,
     time::Duration,
 };
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 pub const MAX_BUNDLE: usize = 16 * 1024 * 1024;
 pub const MAX_JOB: usize = 6 * 1024 * 1024;
 type Proofs = BTreeMap<Hash, QtnVerifiableStateProof>;
@@ -742,18 +742,10 @@ impl WorkerNetwork {
         let activate = active
             && local.output == key_output
             && local.roster == roster
-            && state.share_commitments.get(&node).is_some_and(|c| {
-                qtn_zk::compute_share_commitment(
-                    slot.tag_byte(),
-                    slot.share_profile(),
-                    state.epoch,
-                    node,
-                    &next.share_coeffs,
-                    &next.share_salt,
-                )
-                .ok()
-                    == Some(**c)
-            })
+            && state
+                .share_commitments
+                .get(&node)
+                .is_some_and(|c| next.active_share_commitment().ok() == Some(**c))
             && state.transport_keys.get(&node) == Some(&next.kem_ek);
         head.still_fresh()?;
         v.checkpoint(height, digest, usage.master.used, scope)
@@ -766,11 +758,13 @@ impl WorkerNetwork {
 
     /// Local resharing caller supplies only its new private material. Obtain
     /// the replacement public roster independently from the validators.
+    #[allow(clippy::too_many_arguments)]
     pub async fn rotate_epoch<E: Context>(
         &self,
         v: &mut IsolatedSignerVault<E>,
         rotation: Id,
         shares: Vec<u64>,
+        vetkd_payload: Option<ByteBuf>,
         salt: Hash,
         seeds: BTreeMap<u32, Hash>,
         ek: [u8; fips203::ml_kem_768::EK_LEN],
@@ -778,6 +772,7 @@ impl WorkerNetwork {
         passphrase: &[u8],
     ) -> Result<(), String> {
         let mut shares = Zeroizing::new(shares);
+        let mut vetkd_payload = vetkd_payload;
         let mut salt = Zeroizing::new(salt);
         let secrets = Zeroizing::new(seeds.into_iter().collect::<Vec<_>>());
         if v.pending_rotation()?.is_some() {
@@ -787,18 +782,24 @@ impl WorkerNetwork {
         let (head, proofs) = self.fresh(v, 0, action)?;
         let verified = head.rotation(&proofs, rotation, &v.data)?;
         let epoch = v.data.epoch.checked_add(1).ok_or("epoch overflow")?;
-        v.install_rotation(
-            epoch,
-            std::mem::take(&mut *shares),
-            vec![],
-            std::mem::take(&mut *salt),
-            secrets.iter().copied().collect(),
-            ek,
-            dk,
-            Some(verified),
-            passphrase,
-        )
-        .await
+        let res = v
+            .install_rotation(
+                epoch,
+                std::mem::take(&mut *shares),
+                vec![],
+                vetkd_payload.take(),
+                std::mem::take(&mut *salt),
+                secrets.iter().copied().collect(),
+                ek,
+                dk,
+                Some(verified),
+                passphrase,
+            )
+            .await;
+        if let Some(mut buf) = vetkd_payload {
+            buf.as_mut().zeroize();
+        }
+        res
     }
 
     async fn approve<E: Context>(
@@ -1238,6 +1239,7 @@ impl WorkerNetwork {
                         v,
                         rotation,
                         std::mem::take(&mut incoming.share_coeffs),
+                        incoming.vetkd_mp12_payload.take(),
                         *incoming.share_salt,
                         incoming
                             .pairwise_seeds

@@ -77,27 +77,38 @@ qtn/
 
 ## 2. Build, Test & Verification Commands
 
-Run commands from the repository root (`qtn/`):
+> **CRITICAL — 16 GB RAM Host Guardrail (NEVER Run Heavy-Load Tests During Development):**
+> - Local development hosts may have **only 16 GB physical RAM**. **Do NOT** run unfiltered `cargo test --workspace` / `cargo test --release --workspace --all-targets`, multi-GB Plonky3 STARK batch benchmarks, large multi-party distributed DKG/MPC stress runs, or full `64 L1 + 13 L2` (`run_64_l1_13_l2_byzantine_chaos`) mesh simulations during development — they can exhaust RAM, thrash swap, and freeze the host. Reserve full-workspace / heavy-load stress suites strictly for dedicated high-memory CI or benchmark servers unless the user explicitly asks to run a specific heavy test.
+> - **Serialize all Cargo invocations**: NEVER run two `cargo` commands concurrently. Always pass `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_BUILD_JOBS=1` and run filtered tests single-threaded with `-- --test-threads=1` (keep per-test peak RAM `< 500 MB`; cap multi-process E2E helpers with `RAYON_NUM_THREADS=1 TOKIO_WORKER_THREADS=2`).
+> - **NEVER override `RUSTFLAGS` during local development**: `.cargo/config.toml` sets the workspace CPU ISA baseline to `+avx2,+pclmulqdq` (`x86_64` Haswell+) and `+neon,+aes` (`aarch64` ARMv8-A+Crypto / Apple Silicon). Overriding `RUSTFLAGS` invalidates the compiled target cache and forces a full Commonware + Plonky3 rebuild (portable generic binaries without elevated ISA flags should only be built in dedicated release packaging CI; `qtn-mpc` retains constant-time software fallbacks).
+
+Run lightweight, targeted commands from the repository root (`qtn/`):
 
 ```bash
-# Full release test suite (always pass with 0 warnings before finishing Rust changes)
-cargo test --release --workspace --all-targets
+# 1. Fast workspace compile & lint gate (ALWAYS pass with 0 warnings before finishing Rust changes)
+CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_BUILD_JOBS=1 cargo check --workspace --all-targets
 
-# Build all 5 workspace binaries into ./target/release/{qtn-core,qtn-cli,qtn-validator,qtn-signer,qtn-gateway}
-cargo build --release --workspace --bins
+# 2. Targeted single-threaded release tests ONLY for the module/test you touched (< 500 MB RAM)
+CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_BUILD_JOBS=1 \
+  cargo test --release -p <crate> --lib <specific_test_filter> -- --test-threads=1
+# Example lightweight chaos check (use instead of the heavy 64+13 simulation):
+CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_BUILD_JOBS=1 \
+  cargo test --release -p qtn-node --lib v3_lightweight_byzantine_chaos -- --test-threads=1
 
-# 16-stage live E2E test (requires `cryptography>=50.0` with OpenSSL 4.1+)
-python3 -B scripts/e2e_acme_client.py
+# 3. Build workspace binaries when needed for CLI / E2E verification
+CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_BUILD_JOBS=1 cargo build --release --workspace --bins
 
-# Reproducible post-quantum Core-SVP MLWE, PQ-vetKD flooding & Plonky3 STARK soundness audit
+# 4. Lightweight E2E & cryptographic parameter checks
 python3 -B scripts/verify_lattice_security.py
+python3 -B scripts/e2e_acme_client.py
+RAYON_NUM_THREADS=1 TOKIO_WORKER_THREADS=2 python3 -B scripts/e2e_threshold_nodes.py
 
-# External X.509v3 + CRL check (only after exporting certs_out/* via `./target/release/qtn-core`)
+# 5. External X.509v3 + CRL check (only after exporting certs_out/* via `./target/release/qtn-core`)
 python3 -B scripts/verify_openssl.py
 ```
 
 **Operational caveats:**
-- Prefer `--release` when running lattice / threshold ML-DSA-65 tests (debug builds are much slower).
+- Prefer `--release` (with `<specific_test_filter>` and `-- --test-threads=1`) when running lattice / threshold `ML-DSA-65` unit tests (debug builds are much slower).
 - Always run Python with **`python3 -B`** to avoid leaving `__pycache__/` in the working tree.
 - Do **not** run `./target/release/qtn-core` without `--serve` unless you specifically need to regenerate `certs_out/` artifacts.
 - `scripts/e2e_acme_client.py` auto-resolves binaries relative to repo root (`CARGO_TARGET_DIR` respected if set) and asserts that `/acme/directory` reports the workspace version (`0.5.0`). Keep version bumps synchronized across root `Cargo.toml`, `acme_server.rs`, and `e2e_acme_client.py`.

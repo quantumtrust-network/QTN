@@ -110,6 +110,12 @@ impl<T: Copy + Default + Send + Sync> ZeroizingFlatMatrix<T> {
     }
 
     /// Transfers ownership into a [`RowMajorMatrix<T>`] without allocating or copying.
+    ///
+    /// Erasure boundary note (`Z03`): callers MUST only invoke `into_row_major()` at the final
+    /// infallible handoff into upstream Plonky3 (`Pcs::commit` / `p3_uni_stark::prove`) after all
+    /// witness validation and LogUp bus-balance checks have succeeded, so every early `Err` path
+    /// physically wipes all crate-owned buffers via `Drop`. Once moved into upstream Plonky3's
+    /// `RowMajorMatrix`, internal LDE/Merkle scratch buffers are managed by upstream `p3_*` crates.
     #[inline]
     pub fn into_row_major(mut self) -> RowMajorMatrix<T> {
         let width = self.width;

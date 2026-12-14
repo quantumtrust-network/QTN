@@ -1240,7 +1240,10 @@ mod tests {
                 revocation_date: None,
                 owner: None,
             };
-            kv_map.insert(v8_key, cbor2::to_canonical_vec(&persisted).unwrap());
+            kv_map.insert(
+                v8_key,
+                crate::state_delta::encode_cert_value(&smt_key, &persisted).unwrap(),
+            );
             let root = crate::state_delta::compute_standalone_v8_state_root(&kv_map);
             let crate::state_delta::V8StateProof::Inclusion(v8_cert_proof) =
                 crate::state_delta::prove_standalone_v8_state_key(&kv_map, &v8_key)
@@ -4471,6 +4474,7 @@ mod tests {
             signer_set: vec![1, 2, 3],
             tbs_der: ByteBuf::from(vec![0x30u8; 128]),
         };
+        let sender_sk_open = sender_sk.clone();
         let env = AuthenticatedP2pRpcEnvelope::sign(&sender_sk.into_bytes(), 42, &rpc_req).unwrap();
         let env_cbor = cbor2::to_canonical_vec(&env).unwrap();
         let env_val: CborValue = cbor2::from_slice(&env_cbor).unwrap();
@@ -4520,6 +4524,17 @@ mod tests {
 
         // 5. Full GatewayPersistentSnapshot + pending_syscalls + leaf-DER PEM chain reconstruction
         let (mut chain, _sks) = boot_test_sovereign_chain();
+        let opening = test_faucet_opening(
+            &chain.chain_id.clone(),
+            sender_id,
+            "k1",
+            &sender_pk_b,
+            &sender_sk_open,
+            true,
+        );
+        chain
+            .faucet_credit_devnet(sender_id, Some(opening), 0, 500 * MICRO_QTN, 2_000)
+            .unwrap();
         chain
             .pending_syscalls
             .push(QueuedThresholdSyscall::VetKdDerive {
@@ -4676,8 +4691,19 @@ mod tests {
             gw_snap.chain_snapshot.completed_receipts
         );
 
-        // Verify restore_ledger_snapshot rehydrates pending_syscalls cleanly
+        // Verify restore_ledger_snapshot rehydrates pending_syscalls cleanly for funded payer,
+        // and rejects snapshots whose pending_syscalls reference an unknown refund payer (`A01`).
         let expected_pending = chain.pending_syscalls.clone();
+        let mut missing_payer_snap = restored_gw.chain_snapshot.clone();
+        missing_payer_snap
+            .accounts
+            .retain(|a| a.account_id != sender_id);
+        let missing_err = chain.restore_ledger_snapshot(missing_payer_snap).unwrap_err();
+        assert!(
+            missing_err.contains("missing refund payer"),
+            "expected missing refund payer error, got {missing_err}"
+        );
+
         chain.pending_syscalls.clear();
         chain
             .restore_ledger_snapshot(restored_gw.chain_snapshot)

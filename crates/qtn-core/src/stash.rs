@@ -15,20 +15,27 @@
 
 use crate::dkg::{PqKeyTranscript, ReplicaState};
 use crate::ring::{
-    decompose, mat_vec_mul, mod_q, w1_encode, Poly, BETA, GAMMA1, GAMMA2, K, L, W1_BYTES,
+    decompose, mat_vec_mul, mod_q, w1_encode, Poly, BETA, GAMMA1, GAMMA2, K, L, PK_BYTES,
+    SIG_BYTES, W1_BYTES,
 };
 use crate::shamir::{share_poly_vec_for_ids, NodeId};
 use cbor2::Cbor;
+use fips204::ml_dsa_65;
+use fips204::traits::{SerDes, Verifier};
 use qtn_zk::compute_nonce_commitment;
 use rand::{Rng, RngExt, SeedableRng};
 use rand_chacha::ChaCha20Rng;
 use rayon::prelude::*;
 use serde_bytes::{ByteArray, ByteBuf};
+use sha3::{Digest, Sha3_256};
 use std::collections::{BTreeMap, VecDeque};
 use zeroize::Zeroize;
 
 /// Default V3 pre-signature bundle slot count (`QTN-REFACTOR-TSS-V3` §2.2 & §5).
 pub const PRESIG_BUNDLE_SLOTS_V3: usize = 16;
+
+/// Domain-separated FIPS 204 `ML-DSA-65` context string for freezing [`PreSigBundleManifestV3`].
+pub const PRESIG_MANIFEST_ATTEST_CTX: &[u8] = b"qtn-presig-manifest-v3";
 
 /// Default offline bad-boundary margin $\Delta_{\text{early}} = 64$ (`|w_{0,\ell}| <= GAMMA2 - BETA - 64`),
 /// guaranteeing `> 98.5%` conditional `r_0` survival and **`> 58%`** online single-slot hit rate.
@@ -58,18 +65,43 @@ pub struct PreSigBundleManifestV3 {
 }
 
 impl PreSigBundleManifestV3 {
-    /// Validates canonical roster ordering, slot dimensions, and `768 B` `w1Encode` lengths.
+    /// Canonical freeze digest signed by each offline ceremony participant (`Z06`).
+    pub fn signing_digest(&self) -> [u8; 32] {
+        let mut h = Sha3_256::new();
+        h.update(b"QTN-PRESIG-MANIFEST-FREEZE-V3|");
+        h.update([self.key_slot]);
+        h.update(self.exec_epoch.to_be_bytes());
+        h.update(self.bundle_id.to_be_bytes());
+        h.update((self.participants.len() as u32).to_be_bytes());
+        for &id in &self.participants {
+            h.update(id.to_be_bytes());
+        }
+        h.update((self.slot_w1_packed.len() as u32).to_be_bytes());
+        for w1 in &self.slot_w1_packed {
+            h.update((w1.len() as u32).to_be_bytes());
+            h.update(w1.as_slice());
+        }
+        for root in &self.per_node_commit_roots {
+            h.update(root.as_slice());
+        }
+        h.finalize().into()
+    }
+
+    /// Validates canonical roster ordering, fixed 16-slot width (`PRESIG_BUNDLE_SLOTS_V3`),
+    /// `768 B` `w1Encode` lengths, commitment-root alignment, and attestation signature arity (`Z06`).
     pub fn validate_shape(&self, min_quorum: usize) -> Result<(), String> {
         if !matches!(self.key_slot, 1 | 2) || self.exec_epoch == 0 || self.bundle_id == 0 {
             return Err("INVALID_PRESIG_MANIFEST_V3_HEADER".into());
         }
-        if self.participants.len() < min_quorum
+        if min_quorum == 0
+            || self.participants.is_empty()
+            || self.participants.len() < min_quorum
             || self.participants[0] == 0
             || self.participants.windows(2).any(|w| w[0] >= w[1])
         {
             return Err("INVALID_PRESIG_MANIFEST_V3_PARTICIPANTS".into());
         }
-        if self.slot_w1_packed.is_empty()
+        if self.slot_w1_packed.len() != PRESIG_BUNDLE_SLOTS_V3
             || self.slot_w1_packed.iter().any(|w| w.len() != W1_BYTES)
         {
             return Err("INVALID_PRESIG_MANIFEST_V3_W1_SLOTS".into());
@@ -77,17 +109,80 @@ impl PreSigBundleManifestV3 {
         if self.per_node_commit_roots.len() != self.participants.len() {
             return Err("INVALID_PRESIG_MANIFEST_V3_COMMIT_ROOTS".into());
         }
+        if !self.quorum_attestation_sigs.is_empty()
+            && (self.quorum_attestation_sigs.len() != self.participants.len()
+                || self
+                    .quorum_attestation_sigs
+                    .iter()
+                    .any(|s| s.len() != SIG_BYTES))
+        {
+            return Err("INVALID_PRESIG_MANIFEST_V3_ATTESTATION_SIGS".into());
+        }
         Ok(())
     }
 
-    /// Encodes this manifest into deterministic RFC 8949 CBOR (`#[cbor(key = 1..=7)]`).
-    pub fn to_canonical_cbor(&self) -> Result<Vec<u8>, String> {
-        cbor2::to_vec(self).map_err(|e| format!("PRESIG_MANIFEST_V3_CBOR_ENCODE: {e}"))
+    /// Verifies a frozen [`PreSigBundleManifestV3`], checking structural invariants AND every
+    /// participant's FIPS 204 `ML-DSA-65` freeze signature over [`Self::signing_digest`] (`Z06`).
+    pub fn verify_frozen(
+        &self,
+        min_quorum: usize,
+        roster_auth_pks: &BTreeMap<NodeId, [u8; PK_BYTES]>,
+    ) -> Result<(), String> {
+        self.validate_shape(min_quorum)?;
+        if self.quorum_attestation_sigs.len() != self.participants.len() {
+            return Err("UNFROZEN_PRESIG_MANIFEST_V3_MISSING_ATTESTATIONS".into());
+        }
+        let digest = self.signing_digest();
+        for (&node_id, sig_buf) in self
+            .participants
+            .iter()
+            .zip(self.quorum_attestation_sigs.iter())
+        {
+            let pk_bytes = roster_auth_pks
+                .get(&node_id)
+                .ok_or_else(|| format!("UNKNOWN_PRESIG_MANIFEST_SIGNER:{node_id}"))?;
+            let pk = ml_dsa_65::PublicKey::try_from_bytes(*pk_bytes)
+                .map_err(|_| format!("MALFORMED_PRESIG_MANIFEST_SIGNER_PK:{node_id}"))?;
+            let raw_sig: [u8; SIG_BYTES] = sig_buf
+                .as_slice()
+                .try_into()
+                .map_err(|_| "INVALID_PRESIG_MANIFEST_SIG_LEN".to_string())?;
+            if !pk.verify(&digest, &raw_sig, PRESIG_MANIFEST_ATTEST_CTX) {
+                return Err(format!("PRESIG_MANIFEST_SIGNATURE_VERIFY_FAILED:{node_id}"));
+            }
+        }
+        Ok(())
     }
 
-    /// Decodes a canonical RFC 8949 CBOR [`PreSigBundleManifestV3`].
+    /// Encodes this manifest into deterministic RFC 8949 §4.2 CBOR (`#[cbor(key = 1..=7)]`).
+    pub fn to_canonical_cbor(&self) -> Result<Vec<u8>, String> {
+        self.validate_shape(1)?;
+        cbor2::to_canonical_vec(self).map_err(|e| format!("PRESIG_MANIFEST_V3_CBOR_ENCODE: {e}"))
+    }
+
+    /// Decodes a deterministic RFC 8949 §4.2 CBOR [`PreSigBundleManifestV3`], rejecting
+    /// non-canonical encodings and invalid shapes (`Z06`).
     pub fn from_canonical_cbor(bytes: &[u8]) -> Result<Self, String> {
-        cbor2::from_slice(bytes).map_err(|e| format!("PRESIG_MANIFEST_V3_CBOR_DECODE: {e}"))
+        let decoded: Self =
+            cbor2::from_slice(bytes).map_err(|e| format!("PRESIG_MANIFEST_V3_CBOR_DECODE: {e}"))?;
+        decoded.validate_shape(1)?;
+        let reencoded = cbor2::to_canonical_vec(&decoded)
+            .map_err(|e| format!("PRESIG_MANIFEST_V3_CBOR_REENCODE: {e}"))?;
+        if reencoded.as_slice() != bytes {
+            return Err("NON_CANONICAL_PRESIG_MANIFEST_V3_CBOR".into());
+        }
+        Ok(decoded)
+    }
+
+    /// Decodes and cryptographically verifies a frozen [`PreSigBundleManifestV3`] (`Z06`).
+    pub fn from_canonical_cbor_verified(
+        bytes: &[u8],
+        min_quorum: usize,
+        roster_auth_pks: &BTreeMap<NodeId, [u8; PK_BYTES]>,
+    ) -> Result<Self, String> {
+        let decoded = Self::from_canonical_cbor(bytes)?;
+        decoded.verify_frozen(min_quorum, roster_auth_pks)?;
+        Ok(decoded)
     }
 }
 
@@ -520,8 +615,56 @@ mod tests {
             quorum_attestation_sigs: Vec::new(),
         };
         manifest.validate_shape(3).unwrap();
-        let encoded = cbor2::to_canonical_vec(&manifest).unwrap();
-        let decoded: PreSigBundleManifestV3 = cbor2::from_slice(&encoded).unwrap();
+        let encoded = manifest.to_canonical_cbor().unwrap();
+        let decoded = PreSigBundleManifestV3::from_canonical_cbor(&encoded).unwrap();
         assert_eq!(decoded, manifest);
+
+        // Negative Z06 checks: empty roster + min_quorum=0, wrong slot count, non-canonical CBOR,
+        // and unfrozen vs signed frozen verification.
+        let mut empty_roster = manifest.clone();
+        empty_roster.participants.clear();
+        empty_roster.per_node_commit_roots.clear();
+        assert!(empty_roster.validate_shape(0).is_err());
+        assert!(manifest.validate_shape(0).is_err());
+
+        let mut wrong_slots = manifest.clone();
+        wrong_slots.slot_w1_packed.pop();
+        assert!(wrong_slots.validate_shape(3).is_err());
+        assert!(wrong_slots.to_canonical_cbor().is_err());
+
+        // Non-canonical RFC 8949 §4.2 indefinite-length map header (`0xbf ... 0xff`) must be rejected!
+        let mut non_canonical = vec![0xbf];
+        non_canonical.extend_from_slice(&encoded[1..]);
+        non_canonical.push(0xff);
+        assert!(PreSigBundleManifestV3::from_canonical_cbor(&non_canonical).is_err());
+
+        // Cryptographic freeze verification (`verify_frozen`):
+        use fips204::traits::{KeyGen, Signer};
+        let mut auth_pks = BTreeMap::new();
+        let mut sks = BTreeMap::new();
+        for &id in &manifest.participants {
+            let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&[id as u8; 32]);
+            auth_pks.insert(id, pk.into_bytes());
+            sks.insert(id, sk);
+        }
+        assert!(manifest.verify_frozen(3, &auth_pks).is_err());
+        let mut frozen = manifest.clone();
+        let digest = frozen.signing_digest();
+        for &id in &frozen.participants {
+            let sig = sks[&id]
+                .try_sign(&digest, PRESIG_MANIFEST_ATTEST_CTX)
+                .unwrap();
+            frozen
+                .quorum_attestation_sigs
+                .push(ByteBuf::from(sig.to_vec()));
+        }
+        let frozen_cbor = frozen.to_canonical_cbor().unwrap();
+        let verified =
+            PreSigBundleManifestV3::from_canonical_cbor_verified(&frozen_cbor, 3, &auth_pks)
+                .unwrap();
+        assert_eq!(verified, frozen);
+        let mut bad_sig = frozen;
+        bad_sig.quorum_attestation_sigs[2].as_mut()[0] ^= 0x01;
+        assert!(bad_sig.verify_frozen(3, &auth_pks).is_err());
     }
 }

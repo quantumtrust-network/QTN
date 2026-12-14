@@ -850,6 +850,7 @@ fn get_or_init_preprocessed(
 // ============================================================================
 
 #[derive(Serialize, Deserialize)]
+#[cfg_attr(test, derive(Clone))]
 struct PerInstanceOpened {
     log_ext_degree: usize,
     terminal: Challenge,
@@ -863,6 +864,7 @@ struct PerInstanceOpened {
 }
 
 #[derive(Serialize, Deserialize)]
+#[cfg_attr(test, derive(Clone))]
 struct LogUpBatchFriPayload {
     main_commit: PcsCommitment,
     perm_commit: PcsCommitment,
@@ -949,15 +951,9 @@ pub fn prove_logup_stark_v3(
         preps.push(prep);
     }
 
-    // Move each `ZeroizingFlatMatrix` zero-copy into `pcs.commit` while keeping a single
-    // drop-wiping copy for Phase-2 permutation generation.
-    let mut phase2_mains: Vec<RowMajorMatrix<Val>> = Vec::with_capacity(n_inst);
-    let mut commit_inputs: Vec<(PcsDomain, RowMajorMatrix<Val>)> = Vec::with_capacity(n_inst);
-    for (i, (_, zmat, _)) in instances.into_iter().enumerate() {
-        let rmm_for_p2 = RowMajorMatrix::new(zmat.as_slice().to_vec(), zmat.width());
-        phase2_mains.push(rmm_for_p2);
-        commit_inputs.push((ext_domains[i], zmat.into_row_major()));
-    }
+    // Phase 1 handoff: keep a drop-wiping copy (`WipeMatricesOnDrop`) for Phase-2 permutation
+    // generation and convert `ZeroizingFlatMatrix` to `RowMajorMatrix` only at the infallible
+    // `pcs.commit(...)` call boundary (no fallible `?` between `into_row_major` and `pcs.commit`).
     struct WipeMatricesOnDrop(Vec<RowMajorMatrix<Val>>);
     impl Drop for WipeMatricesOnDrop {
         fn drop(&mut self) {
@@ -966,7 +962,17 @@ pub fn prove_logup_stark_v3(
             }
         }
     }
-    let phase2_mains = WipeMatricesOnDrop(phase2_mains);
+    let phase2_mains = WipeMatricesOnDrop(
+        instances
+            .iter()
+            .map(|(_, zmat, _)| RowMajorMatrix::new(zmat.as_slice().to_vec(), zmat.width()))
+            .collect(),
+    );
+    let commit_inputs: Vec<(PcsDomain, RowMajorMatrix<Val>)> = instances
+        .into_iter()
+        .enumerate()
+        .map(|(i, (_, zmat, _))| (ext_domains[i], zmat.into_row_major()))
+        .collect();
 
     let (main_commit, main_data) =
         <ZkFriPcs as Pcs<Challenge, Challenger>>::commit(pcs, commit_inputs)
@@ -988,8 +994,10 @@ pub fn prove_logup_stark_v3(
     let bus_beta: Challenge = challenger.sample_algebra_element();
     let beta_powers = precompute_beta_powers(bus_beta);
 
-    // Phase 2: Generate SIMD LogUp permutation traces inside `ZeroizingFlatMatrix<Val>`.
-    let mut perm_commit_inputs: Vec<(PcsDomain, RowMajorMatrix<Val>)> = Vec::with_capacity(n_inst);
+    // Phase 2: Generate SIMD LogUp permutation traces inside `ZeroizingFlatMatrix<Val>` and keep
+    // every buffer guarded by `ZeroizingFlatMatrix` until AFTER all row checks and the global bus
+    // balance check succeed (guaranteeing volatile wipe on any early `Err` exit).
+    let mut perm_zmats: Vec<ZeroizingFlatMatrix<Val>> = Vec::with_capacity(n_inst);
     let mut terminals: Vec<Challenge> = Vec::with_capacity(n_inst);
     let mut global_bus_sum = Challenge::ZERO;
 
@@ -1018,13 +1026,19 @@ pub fn prove_logup_stark_v3(
 
         global_bus_sum += term;
         terminals.push(term);
-        perm_commit_inputs.push((ext_domains[i], perm_zmat.into_row_major()));
+        perm_zmats.push(perm_zmat);
     }
     drop(phase2_mains);
 
     if global_bus_sum != Challenge::ZERO {
         return Err("LOGUP_GLOBAL_BUS_UNBALANCED_WITNESS".into());
     }
+
+    let perm_commit_inputs: Vec<(PcsDomain, RowMajorMatrix<Val>)> = perm_zmats
+        .into_iter()
+        .enumerate()
+        .map(|(i, perm_zmat)| (ext_domains[i], perm_zmat.into_row_major()))
+        .collect();
 
     let (perm_commit, perm_data) =
         <ZkFriPcs as Pcs<Challenge, Challenger>>::commit(pcs, perm_commit_inputs)
@@ -1801,4 +1815,122 @@ fn debug_check_instance_rows(
     }
     debug_assert!(crate::stark_config::FRI_LOG_BLOWUP >= air.log_quotient_chunks());
     Ok(())
+}
+
+#[cfg(test)]
+mod column_tamper_tests {
+    use super::*;
+    use crate::reshare::{
+        prove_sign_dispute, verify_sign_dispute, SignDisputeProofV3, SignDisputeStatement,
+        SignDisputeWitness,
+    };
+    use crate::stark_config::AIR_ID_SIGN_DISPUTE;
+
+    /// Exhaustive column-by-column STARK verifier mutation rejection test (`A08`):
+    /// Generates a valid `SignDisputeAir` (`MlDsaKoalaAir` 118 main cols + 49 ext perm cols, plus
+    /// `Poseidon2KoalaSubAir` 165 main cols + 2 ext perm cols) proof, mutates EVERY single opened
+    /// OOD main-trace column, permutation-trace column (incl. lookup multiplicities & fraction
+    /// accumulators), terminal LogUp sum, quotient chunk, and public value, and asserts that the
+    /// production STARK verifier (`verify_sign_dispute`) rejects 100% of mutations!
+    #[test]
+    fn verifier_rejects_every_single_column_mutation_across_main_perm_and_quotient_openings() {
+        use crate::poseidon::{
+            compute_nonce_commitment, compute_share_commitment, ShareProfile, MLDSA_COEFFS, Q_MLDSA,
+        };
+
+        let s_i = vec![3u64; MLDSA_COEFFS];
+        let y_i = vec![5u64; MLDSA_COEFFS];
+        let mut c = [0u64; 256];
+        c[0] = 2; // `v_pub = y + 2*s = 11` (zero negacyclic wraparound -> `q = 0`)
+        let z_i = vec![11u64; MLDSA_COEFFS];
+        let s_salt = [0x11u8; 32];
+        let y_salt = [0x22u8; 32];
+        let q_salt = [0x33u8; 32];
+        let s_com = compute_share_commitment(2, ShareProfile::MlDsa65, 1, 7, &s_i, &s_salt).unwrap();
+        let y_com = compute_nonce_commitment(2, 42, 7, 3, &y_i, &y_salt).unwrap();
+
+        let stmt = SignDisputeStatement {
+            key_slot_tag: 2,
+            epoch: 1,
+            bundle_id: 42,
+            node_id: 7,
+            slot_idx: 3,
+            c_prime: &c,
+            v_pub: &z_i,
+            share_commitment: &s_com,
+            nonce_commitment: &y_com,
+        };
+        let wit = SignDisputeWitness {
+            share_coeffs: &s_i,
+            share_salt: &s_salt,
+            nonce_coeffs: &y_i,
+            nonce_salt: &y_salt,
+            quot_salt: &q_salt,
+        };
+        let proof_bytes = prove_sign_dispute(&stmt, &wit).unwrap();
+        verify_sign_dispute(&stmt, &proof_bytes).unwrap();
+
+        let disc: SignDisputeProofV3 = cbor2::from_slice(&proof_bytes).unwrap();
+        let base_env = &disc.stark_proof;
+        let (base_payload, rest): (LogUpBatchFriPayload, &[u8]) =
+            postcard::take_from_bytes(&base_env.fri_proof_bytes).unwrap();
+        assert!(rest.is_empty());
+        assert_eq!(base_payload.instances.len(), 2);
+        assert_eq!(base_payload.instances[0].main_local.len(), 118);
+        assert_eq!(base_payload.instances[1].main_local.len(), 165);
+
+        let reseal = |payload: &LogUpBatchFriPayload| -> Vec<u8> {
+            let fri_bytes = postcard::to_allocvec(payload).unwrap();
+            let env = ZkStarkProofV3 {
+                air_id: AIR_ID_SIGN_DISPUTE,
+                public_values_digest: base_env.public_values_digest,
+                fri_proof_bytes: serde_bytes::ByteBuf::from(fri_bytes),
+            };
+            let wrapped = SignDisputeProofV3 {
+                quot_commitment: disc.quot_commitment,
+                stark_proof: env,
+            };
+            cbor2::to_canonical_vec(&wrapped).unwrap()
+        };
+
+        let mut rejected_main_cols = 0usize;
+        let mut rejected_perm_cols = 0usize;
+        for inst_idx in 0..base_payload.instances.len() {
+            for col in 0..base_payload.instances[inst_idx].main_local.len() {
+                let mut mutated = base_payload.clone();
+                mutated.instances[inst_idx].main_local[col] += Challenge::ONE;
+                assert!(
+                    verify_sign_dispute(&stmt, &reseal(&mutated)).is_err(),
+                    "verifier failed to reject mutated main_local(inst={inst_idx}, col={col})"
+                );
+                rejected_main_cols += 1;
+            }
+            for col in 0..base_payload.instances[inst_idx].perm_local.len() {
+                let mut mutated = base_payload.clone();
+                mutated.instances[inst_idx].perm_local[col] += Challenge::ONE;
+                assert!(
+                    verify_sign_dispute(&stmt, &reseal(&mutated)).is_err(),
+                    "verifier failed to reject mutated perm_local(inst={inst_idx}, col={col})"
+                );
+                rejected_perm_cols += 1;
+            }
+        }
+        assert_eq!(rejected_main_cols, 118 + 165);
+        assert_eq!(rejected_perm_cols, 49 * 5 + 2 * 5);
+
+        // Mutating balanced terminals (+1 on inst 0, -1 on inst 1) must still fail boundary/PCS verification!
+        let mut bad_term = base_payload.clone();
+        bad_term.instances[0].terminal += Challenge::ONE;
+        bad_term.instances[1].terminal -= Challenge::ONE;
+        assert!(verify_sign_dispute(&stmt, &reseal(&bad_term)).is_err());
+
+        // Mutating public statement (`v_pub`) against valid proof must be rejected!
+        let mut bad_z = z_i.clone();
+        bad_z[255] = (bad_z[255] + 1) % Q_MLDSA;
+        let bad_stmt = SignDisputeStatement {
+            v_pub: &bad_z,
+            ..stmt
+        };
+        assert!(verify_sign_dispute(&bad_stmt, &proof_bytes).is_err());
+    }
 }

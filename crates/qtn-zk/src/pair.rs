@@ -252,9 +252,11 @@ impl PairStatement {
             inputs.push(q);
         }
         permutation_rows_koala16(trace_mat.as_mut_slice(), WIDTH, &inputs);
+        drop(inputs); // Physically wipe `SecretVec` permutation inputs immediately before PCS handoff.
 
+        let config = prover_stark_config();
         let proof = prove(
-            &prover_stark_config(),
+            &config,
             &PairSeedDeriveAir::default(),
             trace_mat.into_row_major(),
             &public,

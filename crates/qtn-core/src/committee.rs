@@ -20,8 +20,10 @@
 use crate::account_id::AccountId;
 use crate::p2p_node::{WirePairwiseMaskOpening, WirePoly, WireSigShareBundle};
 use crate::pq_vetkd::{
-    replica_vetkd_share_from_vault_u64, replica_vetkd_share_to_vault_u64,
-    vetkd_vault_u64_anchor_commitment, ReplicaVetKdShare, VetKdIbeMasterPublicKeyV3,
+    replica_vetkd_share_from_vault_bytes, replica_vetkd_share_from_vault_u64,
+    replica_vetkd_share_to_vault_bytes, replica_vetkd_share_to_vault_u64,
+    verify_vetkd_vault_bytes_and_anchor_commitment, vetkd_vault_u64_anchor_commitment,
+    ReplicaVetKdShare, VetKdIbeMasterPublicKeyV3,
 };
 use crate::ring::{Poly, L, PK_BYTES, Q, SIG_BYTES};
 use crate::shamir::{
@@ -542,7 +544,35 @@ pub fn mldsa_share_from_u64(coeffs: &[u64]) -> Result<[Poly; L], String> {
     }))
 }
 
-/// Serializes a Module-MP12 [`ReplicaVetKdShare`] into `u64` words for `SignerVaultData::share_coeffs`.
+/// Serializes a Module-MP12 [`ReplicaVetKdShare`] into compact zeroizing CBOR bytes for
+/// `SignerVaultData::vetkd_mp12_payload` (vault format v23, `Z07`).
+pub fn vetkd_share_to_vault_bytes(rep: &ReplicaVetKdShare) -> zeroize::Zeroizing<Vec<u8>> {
+    replica_vetkd_share_to_vault_bytes(rep)
+}
+
+/// Reconstructs and algebraically verifies a Module-MP12 [`ReplicaVetKdShare`] from compact
+/// vault bytes (`SignerVaultData::vetkd_mp12_payload`, format v23).
+pub fn vetkd_share_from_vault_bytes(
+    node_id: NodeId,
+    epoch: u64,
+    mpk: &VetKdIbeMasterPublicKeyV3,
+    raw_cbor: &[u8],
+    prf_book: PairwisePrfBook,
+) -> Result<ReplicaVetKdShare, String> {
+    replica_vetkd_share_from_vault_bytes(node_id, epoch, mpk, raw_cbor, prf_book)
+}
+
+/// Verifies every private secret opening in `raw_cbor` against the embedded `public_anchor` (`V14`)
+/// and returns the canonical Poseidon2 active anchor commitment `C_i^(e)`.
+pub fn compute_vetkd_vault_bytes_share_commitment(
+    epoch: u64,
+    node_id: NodeId,
+    raw_cbor: &[u8],
+) -> Result<[u8; 32], String> {
+    verify_vetkd_vault_bytes_and_anchor_commitment(epoch, node_id, raw_cbor)
+}
+
+/// Serializes a Module-MP12 [`ReplicaVetKdShare`] into `u64` words (legacy test wrapper).
 pub fn vetkd_share_to_u64(rep: &ReplicaVetKdShare) -> Vec<u64> {
     replica_vetkd_share_to_vault_u64(rep)
 }

@@ -11,7 +11,7 @@ use qtn_core::{
         ThresholdSyscallReceipt as Receipt, MIN_L2_SIGNER_BOND_UQTN,
     },
     committee::{
-        compute_vetkd_share_commitment, vetkd_share_to_u64, CommitteeEpochState,
+        compute_vetkd_share_commitment, vetkd_share_to_vault_bytes, CommitteeEpochState,
         L2SignerRegistration, ThresholdKeySlot as Slot,
     },
     p2p_node::sign_threshold_vote,
@@ -142,13 +142,17 @@ fn fixture(
         let mut shares = BTreeMap::new();
         let mut pairs = BTreeMap::new();
         for i in 1..=n {
-            let (coeffs, seeds) = if slot == Slot::VetKd {
+            let data = if slot == Slot::VetKd {
                 let rep = &replicas[&i];
-                (vetkd_share_to_u64(rep), books[&i].peer_seeds.clone())
+                SignerVaultData::generate_fresh_vetkd(
+                    i,
+                    1,
+                    vetkd_share_to_vault_bytes(rep),
+                    books[&i].peer_seeds.clone(),
+                )
             } else {
-                (vec![], BTreeMap::new())
+                SignerVaultData::generate_fresh(i, slot, 1, vec![], vec![], BTreeMap::new())
             };
-            let data = SignerVaultData::generate_fresh(i, slot, 1, coeffs, vec![], seeds);
             let k = Key::from_seed_bytes(*data.auth_sk_seed);
             let a = account(&mut chain, &k);
             chain.accounts.get_mut(&a).unwrap().is_l2_signer = true;

@@ -161,8 +161,12 @@ pub fn salt_bytes_to_u16_limbs(salt: &[u8; 32]) -> [KoalaBear; 16] {
     })
 }
 
+/// Symmetric maximum `NodeId` / `slot_idx` encoded in `encode_header_8` (`1..=65,535`).
+pub const MAX_HEADER_NODE_ID: u32 = u16::MAX as u32;
+
 /// Encodes `(tag, key_slot, meta20, epoch, bundle, sender, sub_idx)` injectively into 8 canonical
-/// `KoalaBear` elements (`< 2^30 < p_KB`).
+/// `KoalaBear` elements (`< 2^30 < p_KB`), preserving all 64 bits of `epoch` and `bundle` and all
+/// 16 bits of both `sender` and `sub_idx` (`0..=65,535`).
 pub fn encode_header_8(
     tag28: u32,
     key_slot_tag: u8,
@@ -174,6 +178,8 @@ pub fn encode_header_8(
 ) -> [KoalaBear; 8] {
     debug_assert!(tag28 < (1 << 28));
     debug_assert!(meta20 < (1 << 20));
+    debug_assert!(sender <= MAX_HEADER_NODE_ID);
+    debug_assert!(sub_idx <= MAX_HEADER_NODE_ID);
     [
         KoalaBear::new(tag28),
         KoalaBear::new(((key_slot_tag as u32) << 20) | (meta20 & 0xF_FFFF)),
@@ -181,7 +187,11 @@ pub fn encode_header_8(
         KoalaBear::new(((epoch >> 30) & 0x3FFF_FFFF) as u32),
         KoalaBear::new((bundle & 0x3FFF_FFFF) as u32),
         KoalaBear::new(((bundle >> 30) & 0x3FFF_FFFF) as u32),
-        KoalaBear::new((((epoch >> 60) as u32) << 4) | ((bundle >> 60) as u32)),
+        KoalaBear::new(
+            (((sender >> 14) & 0x3) << 8)
+                | (((epoch >> 60) as u32) << 4)
+                | ((bundle >> 60) as u32),
+        ),
         KoalaBear::new(((sender & 0x3FFF) << 16) | (sub_idx & 0xFFFF)),
     ]
 }
@@ -193,7 +203,7 @@ pub fn share_commitment_header(
     epoch: u64,
     node_id: u32,
 ) -> Result<[KoalaBear; 8], String> {
-    if node_id >= (1 << 14) {
+    if node_id == 0 || node_id > MAX_HEADER_NODE_ID {
         return Err("NODE_ID_EXCEEDS_HEADER_BOUND".into());
     }
     Ok(encode_header_8(
@@ -215,7 +225,11 @@ pub fn subshare_commitment_header(
     dealer_id: u32,
     receiver_id: u32,
 ) -> Result<[KoalaBear; 8], String> {
-    if dealer_id >= (1 << 14) || receiver_id >= (1 << 16) {
+    if dealer_id == 0
+        || receiver_id == 0
+        || dealer_id > MAX_HEADER_NODE_ID
+        || receiver_id > MAX_HEADER_NODE_ID
+    {
         return Err("NODE_ID_EXCEEDS_HEADER_BOUND".into());
     }
     Ok(encode_header_8(
@@ -236,7 +250,7 @@ pub fn nonce_commitment_header(
     node_id: u32,
     slot_idx: u32,
 ) -> Result<[KoalaBear; 8], String> {
-    if node_id >= (1 << 14) || slot_idx >= (1 << 16) {
+    if node_id == 0 || node_id > MAX_HEADER_NODE_ID || slot_idx > MAX_HEADER_NODE_ID {
         return Err("SLOT_IDX_EXCEEDS_HEADER_BOUND".into());
     }
     Ok(encode_header_8(
@@ -257,7 +271,7 @@ pub fn sign_quot_commitment_header(
     node_id: u32,
     slot_idx: u32,
 ) -> Result<[KoalaBear; 8], String> {
-    if node_id >= (1 << 14) || slot_idx >= (1 << 16) {
+    if node_id == 0 || node_id > MAX_HEADER_NODE_ID || slot_idx > MAX_HEADER_NODE_ID {
         return Err("SLOT_IDX_EXCEEDS_HEADER_BOUND".into());
     }
     Ok(encode_header_8(
@@ -358,25 +372,31 @@ pub fn compute_share_commitment(
     compute_poseidon_commitment(header, coeffs, profile, salt)
 }
 
-/// Encodes an arbitrary `u32` `node_id` (`1..=u32::MAX`, supporting dynamic `NodeId > 20`) into an
-/// 8-element `KoalaBear` sponge header.
+/// Losslessly encodes `(tag28, num_coeffs20, epoch64, slot_id64, node_id32)` into an 8-element
+/// `KoalaBear` sponge header (preserving all 64 bits of `epoch` and `slot_id`, and all 32 bits of
+/// `node_id` `1..=u32::MAX`).
 pub fn encode_mp12_header_8(
     tag28: u32,
     num_coeffs: u32,
     epoch: u64,
     slot_id: u64,
     node_id: u32,
-) -> [KoalaBear; 8] {
-    [
-        KoalaBear::new(tag28 & 0x0FFF_FFFF),
-        KoalaBear::new(num_coeffs & 0x3FFF_FFFF),
+) -> Result<[KoalaBear; 8], String> {
+    if tag28 >= (1 << 28) || num_coeffs >= (1 << 20) || node_id == 0 {
+        return Err("MP12_HEADER_PARAM_OUT_OF_RANGE".into());
+    }
+    let hi_nibbles = ((((epoch >> 60) as u32) & 0xF) << 20)
+        | ((((slot_id >> 60) as u32) & 0xF) << 24);
+    Ok([
+        KoalaBear::new(tag28),
+        KoalaBear::new((num_coeffs & 0xF_FFFF) | hi_nibbles),
         KoalaBear::new((epoch & 0x3FFF_FFFF) as u32),
         KoalaBear::new(((epoch >> 30) & 0x3FFF_FFFF) as u32),
         KoalaBear::new((slot_id & 0x3FFF_FFFF) as u32),
         KoalaBear::new(((slot_id >> 30) & 0x3FFF_FFFF) as u32),
         KoalaBear::new(node_id & 0xFFFF),
         KoalaBear::new(node_id >> 16),
-    ]
+    ])
 }
 
 /// Computes a direct 1-element-per-coeff Rate-8 `Poseidon2KoalaBear<16>` commitment over `coeffs`
@@ -443,7 +463,7 @@ pub fn compute_mp12_trapdoor_blind_commitment(
         epoch,
         0,
         node_id,
-    );
+    )?;
     compute_mp12_direct_sponge_commitment(hdr, blind_coeffs, Q_MP12 as u32, salt)
 }
 
@@ -463,7 +483,7 @@ pub fn compute_mp12_full_trapdoor_commitment(
         epoch,
         1,
         node_id,
-    );
+    )?;
     compute_mp12_direct_sponge_commitment(hdr, trapdoor_coeffs, Q_MP12 as u32, salt)
 }
 
@@ -484,7 +504,7 @@ pub fn compute_mp12_perturbation_commitment(
         epoch,
         slot_id,
         node_id,
-    );
+    )?;
     compute_mp12_direct_sponge_commitment(hdr, perturb_coeffs, Q_MP12 as u32, salt)
 }
 
@@ -539,7 +559,7 @@ pub fn compute_mp12_ternary_pad_commitment(
         epoch,
         2,
         node_id,
-    );
+    )?;
     let perm = default_koalabear_poseidon2_16();
     let mut state = [KoalaBear::ZERO; P2_WIDTH];
     state[..P2_RATE].copy_from_slice(&hdr);
@@ -579,7 +599,7 @@ pub fn compute_mp12_extract_aux0_commitment(
         epoch,
         session_id,
         node_id,
-    );
+    )?;
     let perm = default_koalabear_poseidon2_16();
     let mut state = [KoalaBear::ZERO; P2_WIDTH];
     state[..P2_RATE].copy_from_slice(&hdr);
@@ -631,7 +651,7 @@ pub fn compute_mp12_quotient_commitment(
         epoch,
         session_id ^ 0x5155_4F54_5F56_3300,
         node_id,
-    );
+    )?;
     compute_mp12_direct_sponge_commitment(hdr, quot_coeffs, Q_MP12 as u32, salt)
 }
 
@@ -747,5 +767,61 @@ mod tests {
         assert!(
             compute_share_commitment(2, ShareProfile::MlDsa65, 1, 1, &bad_coeffs, &salt).is_err()
         );
+    }
+
+    #[test]
+    fn header_encodings_preserve_high_64bit_nibbles_and_symmetric_node_bounds() {
+        let coeffs = vec![3u64; MLDSA_COEFFS];
+        let salt = [0x42u8; 32];
+        // Node IDs up to MAX_HEADER_NODE_ID (65_535, > 16_384) succeed symmetrically for sender & receiver:
+        let s_hi =
+            compute_share_commitment(2, ShareProfile::MlDsa65, 1, 50_000, &coeffs, &salt).unwrap();
+        let s_hi2 =
+            compute_share_commitment(2, ShareProfile::MlDsa65, 1, 50_000 ^ (1 << 14), &coeffs, &salt)
+                .unwrap();
+        assert_ne!(s_hi, s_hi2);
+        let sub_hi = compute_subshare_commitment(
+            2,
+            ShareProfile::MlDsa65,
+            1,
+            50_000,
+            60_000,
+            &coeffs,
+            &salt,
+        )
+        .unwrap();
+        assert_ne!(s_hi, sub_hi);
+        assert!(
+            compute_share_commitment(2, ShareProfile::MlDsa65, 1, 0, &coeffs, &salt).is_err()
+        );
+        assert!(compute_share_commitment(
+            2,
+            ShareProfile::MlDsa65,
+            1,
+            MAX_HEADER_NODE_ID + 1,
+            &coeffs,
+            &salt
+        )
+        .is_err());
+
+        // MP12 header preserves top 4 bits (bits 60..63) of both `epoch` and `slot_id` (`Z05`):
+        let mp12_coeffs = vec![11u32; VETKD_MP12_QUOT_POLYS * 256];
+        let e_lo = 0x0123_4567_89AB_CDEFu64;
+        let e_hi = e_lo ^ (0x9u64 << 60);
+        let q1 = compute_mp12_quotient_commitment(e_lo, 7, 100_000, &mp12_coeffs, &salt).unwrap();
+        let q2 = compute_mp12_quotient_commitment(e_hi, 7, 100_000, &mp12_coeffs, &salt).unwrap();
+        let q3 = compute_mp12_quotient_commitment(
+            e_lo,
+            7 ^ (0x3u64 << 60),
+            100_000,
+            &mp12_coeffs,
+            &salt,
+        )
+        .unwrap();
+        assert_ne!(q1, q2, "top 4 bits of epoch must affect MP12 commitment");
+        assert_ne!(q1, q3, "top 4 bits of slot_id must affect MP12 commitment");
+        assert!(encode_mp12_header_8(1 << 28, 8, 1, 1, 1).is_err());
+        assert!(encode_mp12_header_8(1, 1 << 20, 1, 1, 1).is_err());
+        assert!(encode_mp12_header_8(1, 8, 1, 1, 0).is_err());
     }
 }

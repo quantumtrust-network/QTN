@@ -394,7 +394,13 @@ mod tests {
         let t = QtnGenesisTemplate::deterministic(id, 31, 1_770_000_000_000, BTreeMap::new());
         let mut chain = t.instantiate_chain(&t.genesis_snapshot).unwrap();
         let prf = setup_pairwise_prf_network(13, &mut rng);
-        chain.vetkd_mpk = run_pq_vetkd_dkg(9, 13, &prf, &mut rng).0;
+        let (vetkd_mpk, vetkd_replicas) = run_pq_vetkd_dkg(9, 13, &prf, &mut rng);
+        chain.vetkd_mpk = vetkd_mpk;
+        let (root_tr, root_reps) =
+            qtn_core::dkg::run_distributed_keygen("qtn-root-genesis", 11, 16, &mut rng);
+        let (ica_tr, ica_reps) =
+            qtn_core::dkg::run_distributed_keygen("qtn-ica-genesis", 9, 13, &mut rng);
+        chain.ica_transcript = ica_tr;
         chain.ica_ski = compute_ski_20(&chain.ica_transcript.pk_bytes);
         chain.threshold_accounting = Accounting::genesis(chain.vetkd_mpk.master_key_id().unwrap());
         chain.threshold_accounting.signed_genesis = true;
@@ -433,20 +439,59 @@ mod tests {
                     },
                 );
                 members.insert(node, account);
-                commitments.insert(node, Id::new([seed; 32]));
+                let share_com = match slot {
+                    Slot::Root => qtn_core::committee::compute_mldsa_share_commitment(
+                        Slot::Root,
+                        1,
+                        node,
+                        &root_reps[&node].s1_share,
+                        &[seed; 32],
+                    )
+                    .unwrap(),
+                    Slot::Ica => qtn_core::committee::compute_mldsa_share_commitment(
+                        Slot::Ica,
+                        1,
+                        node,
+                        &ica_reps[&node].s1_share,
+                        &[seed; 32],
+                    )
+                    .unwrap(),
+                    Slot::VetKd => qtn_core::committee::compute_vetkd_share_commitment(
+                        1,
+                        node,
+                        &vetkd_replicas[&node],
+                    )
+                    .unwrap(),
+                };
+                commitments.insert(node, Id::new(share_com));
                 if slot == Slot::VetKd {
                     for j in 1..node {
-                        pairs.insert((j, node), Id::new([seed + j as u8; 32]));
+                        let domain = hash(
+                            "PairRoot",
+                            &(
+                                21u8,
+                                id,
+                                3u8,
+                                chain.vetkd_mpk.master_key_id().unwrap(),
+                                1u64,
+                                j,
+                                node,
+                                1u64,
+                            ),
+                        )
+                        .unwrap();
+                        let pair_seed = prf[&j].peer_seeds[&node];
+                        pairs.insert(
+                            (j, node),
+                            Id::new(qtn_zk::vetkd_air::pair::derive(&domain, &pair_seed)),
+                        );
                     }
                 }
                 holders.insert((slot, node), k);
             }
             let pk = match slot {
                 Slot::Ica => chain.ica_transcript.pk_bytes.to_vec(),
-                Slot::Root => MlDsa65PrivateKey::from_seed_bytes([229; 32])
-                    .public_key()
-                    .as_array()
-                    .to_vec(),
+                Slot::Root => root_tr.pk_bytes.to_vec(),
                 Slot::VetKd => cbor2::to_canonical_vec(&chain.vetkd_mpk).unwrap(),
             };
             transcripts.insert(slot, Id::new([slot.tag_byte(); 32]));

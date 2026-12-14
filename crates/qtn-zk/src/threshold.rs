@@ -66,7 +66,7 @@ pub enum Block {
 impl Position {
     pub fn profile(self) -> Result<ShareProfile, String> {
         let profile = ShareProfile::from_key_slot_tag(self.slot)?;
-        if !(1..=64).contains(&self.sender) {
+        if !(1..=crate::poseidon::MAX_HEADER_NODE_ID).contains(&self.sender) {
             return Err("invalid threshold position".into());
         }
         Ok(profile)
@@ -83,11 +83,13 @@ impl Position {
             Block::Nonce(i) if i < 18 => (b"QNON", i),
             Block::Mask(i) if i < 6 => (b"QNRM", i),
             Block::Quotient(i) if i < 18 => (b"QSGQ", i),
-            Block::Delivery(i, j) if i < 18 && (1..=64).contains(&j) => {
+            Block::Delivery(i, j)
+                if i < 18 && (1..=crate::poseidon::MAX_HEADER_NODE_ID).contains(&j) =>
+            {
                 return Ok(encode_header_8(
                     ascii_tag4(b"QSSU"),
                     self.slot,
-                    ((VERSION as u32) << 12) | (j & 0xFFF),
+                    ((VERSION as u32) << 16) | (j & 0xFFFF),
                     self.epoch,
                     self.bundle,
                     self.sender,

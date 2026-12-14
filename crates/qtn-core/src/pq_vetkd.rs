@@ -45,7 +45,7 @@ use serde_bytes::{ByteArray, ByteBuf};
 use shake::{ExtendableOutput, Shake256, Update, XofReader};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock, RwLock};
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 struct Sha3Hasher(sha3::Sha3_256);
 
@@ -1049,14 +1049,20 @@ fn get_cached_mpk_ntt(mpk: &VetKdIbeMasterPublicKeyV3) -> Result<Arc<CachedMpkNt
     if mpk.version != 3 {
         return Err(format!("UNSUPPORTED_VETKD_MPK_VERSION: {}", mpk.version));
     }
-    if let Some(found) = cache.read().unwrap().get(&*mpk.mpk_digest).cloned() {
-        if mpk.rho_a.as_slice() == &found.rho_a && mpk.b_packed.len() == VETKD_MPK_B_PACKED_BYTES {
-            return Ok(found);
-        }
-        return Err("INVALID_VETKD_MPK_DIGEST".into());
+    if mpk.b_packed.len() != VETKD_MPK_B_PACKED_BYTES {
+        return Err(format!(
+            "INVALID_VETKD_MPK_B_LEN: expected {VETKD_MPK_B_PACKED_BYTES}, got {}",
+            mpk.b_packed.len()
+        ));
     }
     let expected_digest = compute_mpk_digest(&mpk.rho_a, &mpk.b_packed);
     if !ct_eq_bytes(&expected_digest, &*mpk.mpk_digest) {
+        return Err("INVALID_VETKD_MPK_DIGEST".into());
+    }
+    if let Some(found) = cache.read().unwrap().get(&*mpk.mpk_digest).cloned() {
+        if mpk.rho_a.as_slice() == &found.rho_a {
+            return Ok(found);
+        }
         return Err("INVALID_VETKD_MPK_DIGEST".into());
     }
     let b_polys = unpack_poly_vec_mp12_30(&mpk.b_packed, VETKD_K_MP12 * VETKD_M1_MP12)?;
@@ -1564,6 +1570,14 @@ pub struct VetKdIbeMasterPublicKeyV3 {
 
 pub type PqVetKdMasterPublicKey = VetKdIbeMasterPublicKeyV3;
 
+impl VetKdIbeMasterPublicKeyV3 {
+    /// Validates `version == 3`, `b_packed` length & canonical `Q_MP12` limbs, and `mpk_digest`
+    /// identically on both cold and warm cache paths (`V11`).
+    pub fn validate(&self) -> Result<(), String> {
+        get_cached_mpk_ntt(self).map(|_| ())
+    }
+}
+
 /// Hierarchical identity namespace enforced on-chain before key extraction (`QTN-REFACTOR-VETKD-V3` §6).
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub enum VetKdIdentityScope {
@@ -1699,7 +1713,12 @@ impl PqTransportSecretKey {
             #[cbor(key = 2)]
             trits: ByteBuf,
         }
-        let mut raw = Vec::with_capacity(VETKD_TPK_BLOCKS * VETKD_K_TPK * MP12_N);
+        impl Drop for TskWire {
+            fn drop(&mut self) {
+                self.trits.as_mut().zeroize();
+            }
+        }
+        let mut raw = Zeroizing::new(Vec::with_capacity(VETKD_TPK_BLOCKS * VETKD_K_TPK * MP12_N));
         for blk in 0..VETKD_TPK_BLOCKS {
             for k in 0..VETKD_K_TPK {
                 for m in 0..MP12_N {
@@ -1711,12 +1730,11 @@ impl PqTransportSecretKey {
                 }
             }
         }
-        let out = cbor2::to_canonical_vec(&TskWire {
+        let wire = TskWire {
             version: 3,
-            trits: ByteBuf::from(raw),
-        })
-        .map_err(|e| format!("ENCODE_TSK_CBOR_FAILED: {e}"));
-        out
+            trits: ByteBuf::from(core::mem::take(&mut *raw)),
+        };
+        cbor2::to_canonical_vec(&wire).map_err(|e| format!("ENCODE_TSK_CBOR_FAILED: {e}"))
     }
 
     pub fn from_cbor_bytes(bytes: &[u8]) -> Result<Self, String> {
@@ -1727,10 +1745,14 @@ impl PqTransportSecretKey {
             #[cbor(key = 2)]
             trits: ByteBuf,
         }
-        let mut w: TskWire =
+        impl Drop for TskWire {
+            fn drop(&mut self) {
+                self.trits.as_mut().zeroize();
+            }
+        }
+        let w: TskWire =
             cbor2::from_slice(bytes).map_err(|e| format!("DECODE_TSK_CBOR_FAILED: {e}"))?;
         if w.version != 3 || w.trits.len() != VETKD_TPK_BLOCKS * VETKD_K_TPK * MP12_N {
-            w.trits.zeroize();
             return Err("INVALID_TSK_CBOR_ENVELOPE".into());
         }
         let mut s_blocks: Box<[[[i8; MP12_N]; VETKD_K_TPK]; VETKD_TPK_BLOCKS]> =
@@ -1742,14 +1764,13 @@ impl PqTransportSecretKey {
                     let u = w.trits[idx];
                     idx += 1;
                     if u > 2 {
-                        w.trits.zeroize();
+                        s_blocks.zeroize();
                         return Err("INVALID_TSK_TRIT_VALUE".into());
                     }
                     s_blocks[blk][k][m] = (u as i8) - 1;
                 }
             }
         }
-        w.trits.zeroize();
         Ok(Self { s_blocks })
     }
 }
@@ -2693,15 +2714,18 @@ fn verify_deterministic_kem_streaming(
     diff_acc
 }
 
-/// Pure offline Fujisaki-Okamoto IND-CCA2 identity-based encryption (`<= 60 µs`, 0 STARK, 0 Gas, 0 RPC).
-pub fn vetkd_ibe_encrypt<R: Rng>(
+/// Fallible pure offline Fujisaki-Okamoto IND-CCA2 identity-based encryption (`<= 60 µs`, 0 STARK, 0 Gas, 0 RPC).
+///
+/// Validates `mpk` integrity (both on cold and warm cache hits) and returns `Err` instead of
+/// panicking on untrusted file/HTTP MPK inputs (`V11`).
+pub fn try_vetkd_ibe_encrypt<R: Rng>(
     mpk: &VetKdIbeMasterPublicKeyV3,
     canister_scope: &str,
     identity: &str,
     plaintext: &[u8],
     rng: &mut R,
-) -> VetKdIbeCiphertextV3 {
-    let cached = get_cached_mpk_ntt(mpk).expect("valid VetKdIbeMasterPublicKeyV3");
+) -> Result<VetKdIbeCiphertextV3, String> {
+    let cached = get_cached_mpk_ntt(mpk)?;
     let u_cached = get_cached_identity_syndrome_ntt(&mpk.mpk_digest, canister_scope, identity);
 
     let mut seed_m = [0u8; 32];
@@ -2716,22 +2740,37 @@ pub fn vetkd_ibe_encrypt<R: Rng>(
     let cipher = ChaCha20Poly1305::new((&k_aead).into());
     let tag = cipher
         .encrypt_inout_detached((&nonce_bytes).into(), &aad, buf.as_mut_slice().into())
-        .expect("ChaCha20Poly1305 encrypt_inout_detached");
+        .map_err(|_| "VETKD_AEAD_ENCRYPT_FAILED".to_string());
 
     seed_m.zeroize();
     r_coins.zeroize();
     k_aead.zeroize();
+    let tag = tag?;
 
-    VetKdIbeCiphertextV3 {
+    Ok(VetKdIbeCiphertextV3 {
         version: 3,
         canister_scope: canister_scope.to_string(),
         identity: identity.to_string(),
         kem_packed: ByteBuf::from(kem_packed),
         encrypted_payload: ByteBuf::from(buf),
         aead_tag: ByteArray::new(tag.into()),
-    }
+    })
 }
 
+/// Pure offline Fujisaki-Okamoto IND-CCA2 identity-based encryption for pre-validated MPKs.
+/// Prefer [`try_vetkd_ibe_encrypt`] whenever `mpk` originates from external files or network I/O.
+pub fn vetkd_ibe_encrypt<R: Rng>(
+    mpk: &VetKdIbeMasterPublicKeyV3,
+    canister_scope: &str,
+    identity: &str,
+    plaintext: &[u8],
+    rng: &mut R,
+) -> VetKdIbeCiphertextV3 {
+    try_vetkd_ibe_encrypt(mpk, canister_scope, identity, plaintext, rng)
+        .expect("valid VetKdIbeMasterPublicKeyV3")
+}
+
+pub use try_vetkd_ibe_encrypt as try_pq_vetkd_encrypt;
 pub use vetkd_ibe_encrypt as pq_vetkd_encrypt;
 
 /// Deterministically verifies `[A_0 | B] * sk_signed ≡ H_id(MPK, scope, identity) (mod Q_MP12)`
@@ -3535,7 +3574,7 @@ pub fn reshare_pq_vetkd_committee<R: Rng>(
 }
 
 // ============================================================================
-// Vault Codec (`SignerVaultData::share_coeffs` <-> `ReplicaVetKdShare`)
+// Vault Codec (`SignerVaultData::vetkd_mp12_payload` <-> `ReplicaVetKdShare`)
 // ============================================================================
 
 #[derive(Cbor)]
@@ -3552,6 +3591,17 @@ struct PersistedReplicaVetKdVaultV3 {
     public_anchor: VetKdMemberPublicAnchorV3,
     #[cbor(key = 6)]
     pool_slots: Vec<PersistedPerturbSlotV3>,
+    #[cbor(key = 7)]
+    rho_a: ByteArray<32>,
+}
+
+impl Drop for PersistedReplicaVetKdVaultV3 {
+    fn drop(&mut self) {
+        self.r_trap_packed.as_mut().zeroize();
+        self.s_pad_bytes.as_mut().zeroize();
+        self.e_pad_bytes.as_mut().zeroize();
+        (*self.salt_pad).zeroize();
+    }
 }
 
 #[derive(Cbor)]
@@ -3568,17 +3618,29 @@ struct PersistedPerturbSlotV3 {
     v_off_packed: ByteBuf,
 }
 
-pub fn replica_vetkd_share_to_vault_u64(rep: &ReplicaVetKdShare) -> Vec<u64> {
+impl Drop for PersistedPerturbSlotV3 {
+    fn drop(&mut self) {
+        self.perturb_packed.as_mut().zeroize();
+        (*self.salt_perturb).zeroize();
+    }
+}
+
+/// Serializes a Module-MP12 [`ReplicaVetKdShare`] directly into a zeroizing canonical RFC 8949
+/// CBOR binary payload for `SignerVaultData::vetkd_mp12_payload` (vault format v23, `Z04`/`Z07`).
+pub fn replica_vetkd_share_to_vault_bytes(rep: &ReplicaVetKdShare) -> Zeroizing<Vec<u8>> {
     let mut r_polys = Vec::with_capacity(VETKD_M0_MP12 * VETKD_M1_MP12);
     for l in 0..VETKD_M0_MP12 {
         for n in 0..VETKD_M1_MP12 {
             r_polys.push(PolyMp12(rep.r_trap_share[l][n]));
         }
     }
-    let r_trap_packed = pack_poly_slice_mp12_30(&r_polys);
-    r_polys.zeroize();
+    let mut r_trap_packed = Zeroizing::new(pack_poly_slice_mp12_30(&r_polys));
+    for p in &mut r_polys {
+        p.0.zeroize();
+    }
 
-    let mut s_pad_raw = Vec::with_capacity(VETKD_BIND_ROWS_MP12 * VETKD_K_TPK * MP12_N);
+    let mut s_pad_raw =
+        Zeroizing::new(Vec::with_capacity(VETKD_BIND_ROWS_MP12 * VETKD_K_TPK * MP12_N));
     for r in 0..VETKD_BIND_ROWS_MP12 {
         for p in 0..VETKD_K_TPK {
             for &t in &rep.s_pad[r][p] {
@@ -3586,7 +3648,8 @@ pub fn replica_vetkd_share_to_vault_u64(rep: &ReplicaVetKdShare) -> Vec<u64> {
             }
         }
     }
-    let mut e_pad_raw = Vec::with_capacity(VETKD_BIND_ROWS_MP12 * VETKD_M1_MP12 * MP12_N);
+    let mut e_pad_raw =
+        Zeroizing::new(Vec::with_capacity(VETKD_BIND_ROWS_MP12 * VETKD_M1_MP12 * MP12_N));
     for r in 0..VETKD_BIND_ROWS_MP12 {
         for n in 0..VETKD_M1_MP12 {
             for &t in &rep.e_pad[r][n] {
@@ -3598,11 +3661,13 @@ pub fn replica_vetkd_share_to_vault_u64(rep: &ReplicaVetKdShare) -> Vec<u64> {
     let mut pool_slots = Vec::with_capacity(rep.perturbation_pool.len());
     for slot in rep.perturbation_pool.values() {
         let mut p_vec: Vec<PolyMp12> = slot.perturb_polys.iter().map(|&a| PolyMp12(a)).collect();
-        let perturb_packed = pack_poly_slice_mp12_30(&p_vec);
-        p_vec.zeroize();
+        let mut perturb_packed = Zeroizing::new(pack_poly_slice_mp12_30(&p_vec));
+        for p in &mut p_vec {
+            p.0.zeroize();
+        }
         pool_slots.push(PersistedPerturbSlotV3 {
             slot_id: slot.slot_id,
-            perturb_packed: ByteBuf::from(perturb_packed),
+            perturb_packed: ByteBuf::from(core::mem::take(&mut *perturb_packed)),
             salt_perturb: ByteArray::new(slot.salt_perturb),
             perturbation_commitment: ByteArray::new(slot.perturbation_commitment),
             v_off_packed: ByteBuf::from(slot.v_off_packed.clone()),
@@ -3610,89 +3675,63 @@ pub fn replica_vetkd_share_to_vault_u64(rep: &ReplicaVetKdShare) -> Vec<u64> {
     }
 
     let persisted = PersistedReplicaVetKdVaultV3 {
-        r_trap_packed: ByteBuf::from(r_trap_packed),
-        s_pad_bytes: ByteBuf::from(s_pad_raw),
-        e_pad_bytes: ByteBuf::from(e_pad_raw),
+        r_trap_packed: ByteBuf::from(core::mem::take(&mut *r_trap_packed)),
+        s_pad_bytes: ByteBuf::from(core::mem::take(&mut *s_pad_raw)),
+        e_pad_bytes: ByteBuf::from(core::mem::take(&mut *e_pad_raw)),
         salt_pad: ByteArray::new(rep.salt_pad),
         public_anchor: rep.public_anchor.clone(),
         pool_slots,
+        rho_a: rep.mpk.rho_a,
     };
-    let mut raw_cbor = cbor2::to_canonical_vec(&persisted).expect("encode ReplicaVetKdShare vault");
-    let byte_len = raw_cbor.len() as u64;
-    let mut words = Vec::with_capacity(1 + raw_cbor.len().div_ceil(8));
-    words.push(byte_len);
-    for chunk in raw_cbor.chunks(8) {
-        let mut b = [0u8; 8];
-        b[..chunk.len()].copy_from_slice(chunk);
-        words.push(u64::from_le_bytes(b));
-    }
-    raw_cbor.zeroize();
-    words
+    Zeroizing::new(
+        cbor2::to_canonical_vec(&persisted).expect("encode ReplicaVetKdShare vault bytes"),
+    )
 }
 
-pub fn vetkd_vault_u64_anchor_commitment(
-    epoch: u64,
-    node_id: NodeId,
-    words: &[u64],
-) -> Result<[u8; 32], String> {
-    let Some(&byte_len_u64) = words.first() else {
-        return Err("EMPTY_VETKD_VAULT_WORDS".into());
-    };
-    let byte_len = usize::try_from(byte_len_u64).map_err(|_| "INVALID_VETKD_VAULT_BYTE_LEN")?;
-    if byte_len == 0
-        || byte_len > 3 * 1024 * 1024
-        || words.len() != 1 + byte_len.div_ceil(8)
-    {
-        return Err("INVALID_VETKD_VAULT_WORD_COUNT".into());
-    }
-    let mut raw_cbor = Vec::with_capacity(words.len() * 8);
-    for &w in &words[1..] {
-        raw_cbor.extend_from_slice(&w.to_le_bytes());
-    }
-    raw_cbor.truncate(byte_len);
-    let persisted: PersistedReplicaVetKdVaultV3 = cbor2::from_slice(&raw_cbor)
-        .map_err(|e| format!("VETKD_VAULT_CBOR_DECODE_FAILED: {e}"))?;
-    raw_cbor.zeroize();
-    persisted.public_anchor.anchor_commitment(epoch, node_id)
-}
-
-pub fn replica_vetkd_share_from_vault_u64(
+#[allow(clippy::type_complexity)]
+fn decode_and_verify_vetkd_vault_openings(
     node_id: NodeId,
     epoch: u64,
-    mpk: &VetKdIbeMasterPublicKeyV3,
-    words: &[u64],
-    prf_book: PairwisePrfBook,
-) -> Result<ReplicaVetKdShare, String> {
-    let Some(&byte_len_u64) = words.first() else {
-        return Err("EMPTY_VETKD_VAULT_WORDS".into());
-    };
-    let byte_len = usize::try_from(byte_len_u64).map_err(|_| "INVALID_VETKD_VAULT_BYTE_LEN")?;
-    if byte_len == 0
-        || byte_len > 3 * 1024 * 1024
-        || words.len() != 1 + byte_len.div_ceil(8)
-    {
-        return Err("INVALID_VETKD_VAULT_WORD_COUNT".into());
+    raw_cbor: &[u8],
+    expected_mpk: Option<&VetKdIbeMasterPublicKeyV3>,
+) -> Result<
+    (
+        Box<[[[u32; MP12_N]; VETKD_M1_MP12]; VETKD_M0_MP12]>,
+        Box<[[[i8; MP12_N]; VETKD_K_TPK]; VETKD_BIND_ROWS_MP12]>,
+        Box<[[[i8; MP12_N]; VETKD_M1_MP12]; VETKD_BIND_ROWS_MP12]>,
+        [u8; 32],
+        VetKdMemberPublicAnchorV3,
+        BTreeMap<u64, Mp12ReplicaPerturbationSlot>,
+        [u8; 32],
+    ),
+    String,
+> {
+    if raw_cbor.is_empty() || raw_cbor.len() > 3 * 1024 * 1024 {
+        return Err("INVALID_VETKD_VAULT_BYTE_LEN".into());
     }
-    let mut raw_cbor = Vec::with_capacity(words.len() * 8);
-    for &w in &words[1..] {
-        raw_cbor.extend_from_slice(&w.to_le_bytes());
-    }
-    raw_cbor.truncate(byte_len);
-    let persisted: PersistedReplicaVetKdVaultV3 = cbor2::from_slice(&raw_cbor)
+    let persisted: PersistedReplicaVetKdVaultV3 = cbor2::from_slice(raw_cbor)
         .map_err(|e| format!("VETKD_VAULT_CBOR_DECODE_FAILED: {e}"))?;
-    raw_cbor.zeroize();
+    if let Some(mpk) = expected_mpk {
+        let _ = get_cached_mpk_ntt(mpk)?;
+        if !ct_eq_bytes(&*persisted.rho_a, &*mpk.rho_a) {
+            return Err("VETKD_VAULT_RHO_A_MISMATCH".into());
+        }
+    }
 
-    let r_vec = unpack_poly_vec_mp12_30(&persisted.r_trap_packed, VETKD_M0_MP12 * VETKD_M1_MP12)?;
+    let mut r_vec =
+        unpack_poly_vec_mp12_30(&persisted.r_trap_packed, VETKD_M0_MP12 * VETKD_M1_MP12)?;
     let mut r_trap_share: Box<[[[u32; MP12_N]; VETKD_M1_MP12]; VETKD_M0_MP12]> =
         box_array([[0u32; MP12_N]; VETKD_M1_MP12]);
     for l in 0..VETKD_M0_MP12 {
         for n in 0..VETKD_M1_MP12 {
             r_trap_share[l][n] = r_vec[l * VETKD_M1_MP12 + n].0;
+            r_vec[l * VETKD_M1_MP12 + n].0.zeroize();
         }
     }
     if persisted.s_pad_bytes.len() != VETKD_BIND_ROWS_MP12 * VETKD_K_TPK * MP12_N
         || persisted.e_pad_bytes.len() != VETKD_BIND_ROWS_MP12 * VETKD_M1_MP12 * MP12_N
     {
+        r_trap_share.zeroize();
         return Err("INVALID_VETKD_VAULT_PAD_LEN".into());
     }
     let mut s_pad: Box<[[[i8; MP12_N]; VETKD_K_TPK]; VETKD_BIND_ROWS_MP12]> =
@@ -3703,6 +3742,8 @@ pub fn replica_vetkd_share_from_vault_u64(
             for m in 0..MP12_N {
                 let v = persisted.s_pad_bytes[base + m];
                 if v > 2 {
+                    r_trap_share.zeroize();
+                    s_pad.zeroize();
                     return Err("NON_TERNARY_SPAD_IN_VAULT".into());
                 }
                 s_pad[r][p][m] = (v as i8) - 1;
@@ -3717,19 +3758,173 @@ pub fn replica_vetkd_share_from_vault_u64(
             for m in 0..MP12_N {
                 let v = persisted.e_pad_bytes[base + m];
                 if v > 2 {
+                    r_trap_share.zeroize();
+                    s_pad.zeroize();
+                    e_pad.zeroize();
                     return Err("NON_TERNARY_EPAD_IN_VAULT".into());
                 }
                 e_pad[r][n][m] = (v as i8) - 1;
             }
         }
     }
+
+    // 1. Verify `epoch_pad_commitment` against `(s_pad, e_pad, salt_pad)` (`V14`).
+    let mut pad_trits = pack_pad_trit_polys_canonical(&s_pad, &e_pad);
+    let pad_com_res =
+        compute_mp12_ternary_pad_commitment(epoch, node_id, &pad_trits, &persisted.salt_pad);
+    for p in pad_trits.iter_mut() {
+        p.zeroize();
+    }
+    let expected_pad_com = match pad_com_res {
+        Ok(c) => c,
+        Err(e) => {
+            r_trap_share.zeroize();
+            s_pad.zeroize();
+            e_pad.zeroize();
+            return Err(e);
+        }
+    };
+    if !ct_eq_bytes(&expected_pad_com, &*persisted.public_anchor.epoch_pad_commitment) {
+        r_trap_share.zeroize();
+        s_pad.zeroize();
+        e_pad.zeroize();
+        return Err("VETKD_VAULT_PAD_COMMITMENT_MISMATCH".into());
+    }
+
+    // 2. Verify `Y_R^{(i)} == A_0 * R^{(i)}` and `Z_R^{(i)} == A_bind * R^{(i)} + S_pad * A_pad + E_pad` (`V14`).
+    let pub_mats = expand_mp12_public_matrices(&persisted.rho_a);
+    let mut r_i_ntt: Box<[[NttPolyMp12; VETKD_M1_MP12]; VETKD_M0_MP12]> =
+        box_array_from_fn(|l| core::array::from_fn(|n| PolyMp12(r_trap_share[l][n]).ntt()));
+    let mut yr_vec = Vec::with_capacity(VETKD_K_MP12 * VETKD_M1_MP12);
+    for row in 0..VETKD_K_MP12 {
+        for col in 0..VETKD_M1_MP12 {
+            let mut acc = NttPolyMp12::ZERO;
+            for l in 0..VETKD_M0_MP12 {
+                acc.add_assign(&pub_mats.a0_ntt[row][l].pointwise_mul(&r_i_ntt[l][col]));
+            }
+            yr_vec.push(acc.inv_ntt());
+        }
+    }
+    let yr_recomputed = pack_poly_slice_mp12_30(&yr_vec);
+    if yr_recomputed.as_slice() != persisted.public_anchor.yr_packed.as_slice() {
+        r_i_ntt.zeroize();
+        r_trap_share.zeroize();
+        s_pad.zeroize();
+        e_pad.zeroize();
+        return Err("VETKD_VAULT_YR_ANCHOR_MISMATCH".into());
+    }
+
+    let a_bind_ntt: Box<[[NttPolyMp12; VETKD_M0_MP12]; VETKD_BIND_ROWS_MP12]> =
+        box_array_from_fn(|r| core::array::from_fn(|c| PolyMp12(pub_mats.a_bind[r][c]).ntt()));
+    let a_pad_ntt: Box<[[NttPolyMp12; VETKD_M1_MP12]; VETKD_K_TPK]> =
+        box_array_from_fn(|r| core::array::from_fn(|c| PolyMp12(pub_mats.a_pad[r][c]).ntt()));
+    let mut s_pad_ntt: [[NttPolyMp12; VETKD_K_TPK]; VETKD_BIND_ROWS_MP12] =
+        core::array::from_fn(|r| {
+            core::array::from_fn(|p| {
+                PolyMp12(core::array::from_fn(|m| signed_to_mp12(s_pad[r][p][m] as i64))).ntt()
+            })
+        });
+    let mut zr_vec = Vec::with_capacity(VETKD_BIND_ROWS_MP12 * VETKD_M1_MP12);
+    for row in 0..VETKD_BIND_ROWS_MP12 {
+        for col in 0..VETKD_M1_MP12 {
+            let mut acc = NttPolyMp12::ZERO;
+            for l in 0..VETKD_M0_MP12 {
+                acc.add_assign(&a_bind_ntt[row][l].pointwise_mul(&r_i_ntt[l][col]));
+            }
+            for p in 0..VETKD_K_TPK {
+                acc.add_assign(&s_pad_ntt[row][p].pointwise_mul(&a_pad_ntt[p][col]));
+            }
+            let e_poly =
+                PolyMp12(core::array::from_fn(|m| signed_to_mp12(e_pad[row][col][m] as i64)));
+            zr_vec.push(acc.inv_ntt().add(&e_poly));
+        }
+    }
+    r_i_ntt.zeroize();
+    s_pad_ntt.zeroize();
+    let zr_recomputed = pack_poly_slice_mp12_30(&zr_vec);
+    if zr_recomputed.as_slice() != persisted.public_anchor.zr_packed.as_slice() {
+        r_trap_share.zeroize();
+        s_pad.zeroize();
+        e_pad.zeroize();
+        return Err("VETKD_VAULT_ZR_ANCHOR_MISMATCH".into());
+    }
+
+    // 3. Verify every perturbation slot opening, rejecting duplicates or missing/extra anchor slots (`V14`).
+    if persisted.pool_slots.is_empty()
+        || persisted.pool_slots.len() != persisted.public_anchor.perturb_commitments.len()
+        || persisted.pool_slots.len() != persisted.public_anchor.pool_v_off_packed.len()
+    {
+        r_trap_share.zeroize();
+        s_pad.zeroize();
+        e_pad.zeroize();
+        return Err("VETKD_VAULT_POOL_SLOTS_COUNT_MISMATCH".into());
+    }
     let mut perturbation_pool = BTreeMap::new();
-    for sl in persisted.pool_slots {
-        let p_vec = unpack_poly_vec_mp12_30(&sl.perturb_packed, VETKD_MP12_PERTURB_POLYS)?;
+    let mut flat = Zeroizing::new(Vec::with_capacity(VETKD_MP12_PERTURB_POLYS * MP12_N));
+    for sl in &persisted.pool_slots {
+        if perturbation_pool.contains_key(&sl.slot_id) {
+            r_trap_share.zeroize();
+            s_pad.zeroize();
+            e_pad.zeroize();
+            return Err("DUPLICATE_VETKD_PERTURB_SLOT_IN_VAULT".into());
+        }
+        let mut p_vec = match unpack_poly_vec_mp12_30(&sl.perturb_packed, VETKD_MP12_PERTURB_POLYS)
+        {
+            Ok(v) => v,
+            Err(e) => {
+                r_trap_share.zeroize();
+                s_pad.zeroize();
+                e_pad.zeroize();
+                return Err(e);
+            }
+        };
         let mut perturb_polys: Box<[[u32; MP12_N]; VETKD_MP12_PERTURB_POLYS]> =
             box_array([0u32; MP12_N]);
-        for (i, p) in p_vec.into_iter().enumerate() {
+        flat.clear();
+        for (i, p) in p_vec.iter_mut().enumerate() {
             perturb_polys[i] = p.0;
+            flat.extend_from_slice(&p.0);
+            p.0.zeroize();
+        }
+        let com = match compute_mp12_perturbation_commitment(
+            epoch,
+            sl.slot_id,
+            node_id,
+            &flat,
+            &sl.salt_perturb,
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                perturb_polys.zeroize();
+                r_trap_share.zeroize();
+                s_pad.zeroize();
+                e_pad.zeroize();
+                return Err(e);
+            }
+        };
+        let Some(anchor_com) = persisted.public_anchor.perturb_commitments.get(&sl.slot_id) else {
+            perturb_polys.zeroize();
+            r_trap_share.zeroize();
+            s_pad.zeroize();
+            e_pad.zeroize();
+            return Err("VETKD_VAULT_SLOT_MISSING_FROM_ANCHOR".into());
+        };
+        let Some(anchor_voff) = persisted.public_anchor.pool_v_off_packed.get(&sl.slot_id) else {
+            perturb_polys.zeroize();
+            r_trap_share.zeroize();
+            s_pad.zeroize();
+            e_pad.zeroize();
+            return Err("VETKD_VAULT_VOFF_MISSING_FROM_ANCHOR".into());
+        };
+        if !ct_eq_bytes(&com, &*sl.perturbation_commitment)
+            || !ct_eq_bytes(&com, &**anchor_com)
+            || sl.v_off_packed.as_slice() != anchor_voff.as_slice()
+        {
+            perturb_polys.zeroize();
+            r_trap_share.zeroize();
+            s_pad.zeroize();
+            e_pad.zeroize();
+            return Err("VETKD_VAULT_PERTURB_OPENING_MISMATCH".into());
         }
         perturbation_pool.insert(
             sl.slot_id,
@@ -3738,11 +3933,58 @@ pub fn replica_vetkd_share_from_vault_u64(
                 perturb_polys,
                 salt_perturb: *sl.salt_perturb,
                 perturbation_commitment: *sl.perturbation_commitment,
-                v_off_packed: sl.v_off_packed.into_vec(),
+                v_off_packed: sl.v_off_packed.to_vec(),
             },
         );
     }
 
+    let anchor_com = match persisted.public_anchor.anchor_commitment(epoch, node_id) {
+        Ok(c) => c,
+        Err(e) => {
+            r_trap_share.zeroize();
+            s_pad.zeroize();
+            e_pad.zeroize();
+            return Err(e);
+        }
+    };
+    Ok((
+        r_trap_share,
+        s_pad,
+        e_pad,
+        *persisted.salt_pad,
+        persisted.public_anchor.clone(),
+        perturbation_pool,
+        anchor_com,
+    ))
+}
+
+/// Verifies every private secret opening in `raw_cbor` against the embedded `public_anchor` (`V14`)
+/// and returns the replica's canonical Poseidon2 active anchor commitment `C_i^(e)`.
+pub fn verify_vetkd_vault_bytes_and_anchor_commitment(
+    epoch: u64,
+    node_id: NodeId,
+    raw_cbor: &[u8],
+) -> Result<[u8; 32], String> {
+    let (mut r_trap, mut s_pad, mut e_pad, mut salt_pad, _, _pool, anchor_com) =
+        decode_and_verify_vetkd_vault_openings(node_id, epoch, raw_cbor, None)?;
+    r_trap.zeroize();
+    s_pad.zeroize();
+    e_pad.zeroize();
+    salt_pad.zeroize();
+    Ok(anchor_com)
+}
+
+/// Reconstructs and algebraically verifies a Module-MP12 [`ReplicaVetKdShare`] from compact vault
+/// CBOR bytes (`SignerVaultData::vetkd_mp12_payload`, format v23).
+pub fn replica_vetkd_share_from_vault_bytes(
+    node_id: NodeId,
+    epoch: u64,
+    mpk: &VetKdIbeMasterPublicKeyV3,
+    raw_cbor: &[u8],
+    prf_book: PairwisePrfBook,
+) -> Result<ReplicaVetKdShare, String> {
+    let (r_trap_share, s_pad, e_pad, salt_pad, public_anchor, perturbation_pool, _) =
+        decode_and_verify_vetkd_vault_openings(node_id, epoch, raw_cbor, Some(mpk))?;
     Ok(ReplicaVetKdShare {
         node_id,
         epoch,
@@ -3750,11 +3992,64 @@ pub fn replica_vetkd_share_from_vault_u64(
         r_trap_share,
         s_pad,
         e_pad,
-        salt_pad: *persisted.salt_pad,
-        public_anchor: persisted.public_anchor,
+        salt_pad,
+        public_anchor,
         perturbation_pool,
         prf_book,
     })
+}
+
+pub fn replica_vetkd_share_to_vault_u64(rep: &ReplicaVetKdShare) -> Vec<u64> {
+    let raw_cbor = replica_vetkd_share_to_vault_bytes(rep);
+    let byte_len = raw_cbor.len() as u64;
+    let mut words = Vec::with_capacity(1 + raw_cbor.len().div_ceil(8));
+    words.push(byte_len);
+    for chunk in raw_cbor.chunks(8) {
+        let mut b = [0u8; 8];
+        b[..chunk.len()].copy_from_slice(chunk);
+        words.push(u64::from_le_bytes(b));
+        b.zeroize();
+    }
+    words
+}
+
+fn unpack_vault_u64_to_zeroizing_bytes(words: &[u64]) -> Result<Zeroizing<Vec<u8>>, String> {
+    let Some(&byte_len_u64) = words.first() else {
+        return Err("EMPTY_VETKD_VAULT_WORDS".into());
+    };
+    let byte_len = usize::try_from(byte_len_u64).map_err(|_| "INVALID_VETKD_VAULT_BYTE_LEN")?;
+    if byte_len == 0
+        || byte_len > 3 * 1024 * 1024
+        || words.len() != 1 + byte_len.div_ceil(8)
+    {
+        return Err("INVALID_VETKD_VAULT_WORD_COUNT".into());
+    }
+    let mut raw_cbor = Zeroizing::new(Vec::with_capacity(words.len() * 8));
+    for &w in &words[1..] {
+        raw_cbor.extend_from_slice(&w.to_le_bytes());
+    }
+    raw_cbor.truncate(byte_len);
+    Ok(raw_cbor)
+}
+
+pub fn vetkd_vault_u64_anchor_commitment(
+    epoch: u64,
+    node_id: NodeId,
+    words: &[u64],
+) -> Result<[u8; 32], String> {
+    let raw_cbor = unpack_vault_u64_to_zeroizing_bytes(words)?;
+    verify_vetkd_vault_bytes_and_anchor_commitment(epoch, node_id, &raw_cbor)
+}
+
+pub fn replica_vetkd_share_from_vault_u64(
+    node_id: NodeId,
+    epoch: u64,
+    mpk: &VetKdIbeMasterPublicKeyV3,
+    words: &[u64],
+    prf_book: PairwisePrfBook,
+) -> Result<ReplicaVetKdShare, String> {
+    let raw_cbor = unpack_vault_u64_to_zeroizing_bytes(words)?;
+    replica_vetkd_share_from_vault_bytes(node_id, epoch, mpk, &raw_cbor, prf_book)
 }
 
 // ============================================================================
@@ -4271,6 +4566,11 @@ impl VetKdDerivedIdentityKeyV3 {
             #[cbor(key = 5)]
             sk_packed: ByteBuf,
         }
+        impl Drop for SkIdWire<'_> {
+            fn drop(&mut self) {
+                self.sk_packed.as_mut().zeroize();
+            }
+        }
         let id_str = core::str::from_utf8(&self.sub_identity)
             .map_err(|_| "VETKD_IDENTITY_NOT_UTF8".to_string())?;
         let mut polys = Vec::with_capacity(VETKD_SK_POLYS_MP12);
@@ -4281,19 +4581,18 @@ impl VetKdDerivedIdentityKeyV3 {
             }
             polys.push(p);
         }
-        let mut packed = pack_poly_slice_mp12_30(&polys);
+        let mut packed = Zeroizing::new(pack_poly_slice_mp12_30(&polys));
         for p in &mut polys {
             p.0.zeroize();
         }
-        let res = cbor2::to_canonical_vec(&SkIdWire {
+        let wire = SkIdWire {
             version: 3,
             mpk_digest: ByteArray::new(self.mpk_digest),
             canister_scope: &self.canister_scope,
             identity: id_str,
-            sk_packed: ByteBuf::from(core::mem::take(&mut packed)),
-        })
-        .map_err(|e| format!("ENCODE_SK_ID_CBOR_FAILED: {e}"));
-        res
+            sk_packed: ByteBuf::from(core::mem::take(&mut *packed)),
+        };
+        cbor2::to_canonical_vec(&wire).map_err(|e| format!("ENCODE_SK_ID_CBOR_FAILED: {e}"))
     }
 
     /// Loads and re-verifies `[A_0 | B] * sk_id ≡ H_id (mod Q_MP12)` + `||sk_id||_∞ <= 300,000`
@@ -4315,14 +4614,17 @@ impl VetKdDerivedIdentityKeyV3 {
             #[cbor(key = 5)]
             sk_packed: ByteBuf,
         }
-        let mut w: SkIdWire =
+        impl Drop for SkIdWire {
+            fn drop(&mut self) {
+                self.sk_packed.as_mut().zeroize();
+            }
+        }
+        let w: SkIdWire =
             cbor2::from_slice(bytes).map_err(|e| format!("DECODE_SK_ID_CBOR_FAILED: {e}"))?;
         if w.version != 3 || w.mpk_digest != mpk.mpk_digest {
-            w.sk_packed.zeroize();
             return Err("SK_ID_MPK_DIGEST_OR_VERSION_MISMATCH".into());
         }
         let mut polys = unpack_poly_vec_mp12_30(&w.sk_packed, VETKD_SK_POLYS_MP12)?;
-        w.sk_packed.zeroize();
         let mut sk_signed: Box<[[i32; MP12_N]; VETKD_SK_POLYS_MP12]> = box_array([0i32; MP12_N]);
         for k in 0..VETKD_SK_POLYS_MP12 {
             for m in 0..MP12_N {
@@ -4749,5 +5051,18 @@ mod tests {
             restored.public_anchor.anchor_commitment(2, 27).unwrap(),
             reps2[&27].public_anchor.anchor_commitment(2, 27).unwrap()
         );
+
+        // V14 + V11 negative checks: tampered vault secret opening & corrupted warm-cached MPK must fail!
+        let mut tampered_rep = reps2[&27].clone();
+        tampered_rep.r_trap_share[0][0][0] = (tampered_rep.r_trap_share[0][0][0] + 1) % Q_MP12;
+        let tampered_bytes = replica_vetkd_share_to_vault_bytes(&tampered_rep);
+        assert!(
+            verify_vetkd_vault_bytes_and_anchor_commitment(2, 27, &tampered_bytes).is_err(),
+            "vault loader must reject trapdoor share that contradicts embedded Y_R/Z_R anchor"
+        );
+        let mut bad_mpk = mpk2.clone();
+        bad_mpk.b_packed.as_mut()[0] ^= 0x01; // corrupt B while keeping cached mpk_digest & rho_a!
+        assert!(bad_mpk.validate().is_err());
+        assert!(try_vetkd_ibe_encrypt(&bad_mpk, scope, identity, b"x", &mut rng).is_err());
     }
 }

@@ -62,8 +62,9 @@ pub type ValHidingMmcs = MerkleTreeHidingMmcs<
 >;
 pub type ChallengeHidingMmcs = ExtensionMmcs<Val, Challenge, ValHidingMmcs>;
 pub type Dft = Radix2DitParallel<Val>;
-/// Rate-8, Capacity-8 Fiat-Shamir duplex challenger over `Poseidon2KoalaBear<16>`.
-pub type Challenger = DuplexChallenger<Val, Perm16, 16, 8>;
+/// Rate-12, Capacity-12 (`12 * 30.99 = 371.9`-bit capacity, `185.9`-bit sponge birthday bound)
+/// Fiat-Shamir duplex challenger over `Poseidon2KoalaBear<24>`.
+pub type Challenger = DuplexChallenger<Val, Perm24, 24, 12>;
 /// Zero-knowledge hiding FRI PCS (`num_random_codewords = 5 == Challenge::DIMENSION`).
 pub type ZkFriPcs = HidingFriPcs<Val, Dft, ValHidingMmcs, ChallengeHidingMmcs, StdRng>;
 /// Full QTN V3 Zero-Knowledge STARK configuration.
@@ -208,7 +209,7 @@ pub(crate) fn os_seeded_std_rng() -> StdRng {
 }
 
 fn build_config(mmcs_rng: StdRng, pcs_rng: StdRng) -> QtnStarkConfig {
-    let (perm16, perm24) = shared_perms();
+    let (_perm16, perm24) = shared_perms();
     let hash = FieldHash::new(perm24.clone());
     let compress = FieldCompress::new(perm24.clone());
     let val_mmcs = ValHidingMmcs::new(hash, compress, 0, mmcs_rng);
@@ -230,7 +231,7 @@ fn build_config(mmcs_rng: StdRng, pcs_rng: StdRng) -> QtnStarkConfig {
         HIDING_RANDOM_CODEWORDS,
         pcs_rng,
     );
-    let challenger = Challenger::new(perm16.clone());
+    let challenger = Challenger::new(perm24.clone());
     QtnStarkConfig::new(pcs, challenger)
 }
 
@@ -270,7 +271,7 @@ pub const PUBLIC_FRI_BATCH_POW_BITS: usize = 8;
 pub fn public_stark_config() -> &'static QtnPublicStarkConfig {
     static CFG: OnceLock<QtnPublicStarkConfig> = OnceLock::new();
     CFG.get_or_init(|| {
-        let (perm16, perm24) = shared_perms();
+        let (_perm16, perm24) = shared_perms();
         let hash = FieldHash::new(perm24.clone());
         let compress = FieldCompress::new(perm24.clone());
         let val_mmcs = ValPublicMmcs::new(hash, compress, 0);
@@ -286,7 +287,7 @@ pub fn public_stark_config() -> &'static QtnPublicStarkConfig {
             mmcs: challenge_mmcs,
         };
         let pcs = PublicFriPcs::new(shared_dft().clone(), val_mmcs, fri_params);
-        let challenger = Challenger::new(perm16.clone());
+        let challenger = Challenger::new(perm24.clone());
         QtnPublicStarkConfig::new(pcs, challenger)
     })
 }

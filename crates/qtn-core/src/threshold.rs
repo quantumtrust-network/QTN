@@ -1444,9 +1444,24 @@ mod tests {
                 },
             );
             members.insert(id, account);
-            shares.insert(id, ByteArray::new([id as u8; 32]));
+            let share_com = qtn_zk::compute_share_commitment(
+                slot.tag_byte(),
+                slot.share_profile(),
+                1,
+                id,
+                &vec![(id as u64) % qtn_zk::Q_MLDSA; slot.share_profile().num_coeffs()],
+                &[id as u8; 32],
+            )
+            .unwrap();
+            shares.insert(id, ByteArray::new(share_com));
             for j in 1..id {
-                pairs.insert((j, id), ByteArray::new([(j * 13 + id) as u8; 32]));
+                let mut ctx = [0u8; 32];
+                ctx[0] = slot.tag_byte();
+                ctx[1..5].copy_from_slice(&j.to_le_bytes());
+                ctx[5..9].copy_from_slice(&id.to_le_bytes());
+                let pair_root =
+                    qtn_zk::vetkd_air::pair::derive(&ctx, &[(j * 13 + id) as u8; 32]);
+                pairs.insert((j, id), ByteArray::new(pair_root));
             }
         }
         (
@@ -2146,7 +2161,11 @@ mod tests {
         let pairs = state
             .pairwise_seed_commitments
             .keys()
-            .map(|&k| (k, Id::new(hash("test", &k).unwrap())))
+            .map(|&k| {
+                let ctx = hash("test-pair-rot", &k).unwrap();
+                let seed = hash("test-pair-seed", &k).unwrap();
+                (k, Id::new(qtn_zk::vetkd_air::pair::derive(&ctx, &seed)))
+            })
             .collect();
         let mut consent = RotationConsent {
             pair_versions: state.pair_versions.clone(),

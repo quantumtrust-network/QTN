@@ -8,9 +8,7 @@ use crate::{
 use commonware_storage::Context;
 use qtn_core::{
     chain_kernel::QueuedThresholdSyscall as Call,
-    committee::{
-        compute_vetkd_vault_share_commitment, vetkd_share_from_u64, ThresholdKeySlot as KeySlot,
-    },
+    committee::vetkd_share_from_vault_bytes,
     pq_vetkd::{
         protocol::{Contribution, Session},
         PqVetKdMasterPublicKey,
@@ -89,18 +87,7 @@ impl<E: Context> IsolatedSignerVault<E> {
         {
             return Err("incorrect identity or action".into());
         }
-        let share = if self.data.key_slot == KeySlot::VetKd {
-            compute_vetkd_vault_share_commitment(self.data.epoch, id, &self.data.share_coeffs)?
-        } else {
-            qtn_zk::compute_share_commitment(
-                self.data.key_slot.tag_byte(),
-                self.data.key_slot.share_profile(),
-                self.data.epoch,
-                id,
-                &self.data.share_coeffs,
-                &self.data.share_salt,
-            )?
-        };
+        let share = self.data.active_share_commitment()?;
         if state.share_commitments.get(&id).map(|v| **v) != Some(share) {
             return Err("inactive share".into());
         }
@@ -140,11 +127,16 @@ impl<E: Context> IsolatedSignerVault<E> {
         if !d.signers.contains(&node) || mpk.master_key_id()? != *e.context.key_id {
             return Err("unauthorized derivation".into());
         }
-        let rep = vetkd_share_from_u64(
+        let raw_payload = self
+            .data
+            .vetkd_mp12_payload
+            .as_ref()
+            .ok_or("unprovisioned VetKd MP12 vault payload")?;
+        let rep = vetkd_share_from_vault_bytes(
             node,
             auth.state.epoch,
             mpk,
-            &self.data.share_coeffs,
+            raw_payload,
             self.data.pairwise_prf_book(),
         )?;
         let session = Session {
