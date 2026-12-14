@@ -374,26 +374,16 @@ impl CertRegistryLedger {
         Ok(self.upsert_record(*key, rec, new_height))
     }
 
-    pub fn to_snapshot(&self) -> CertRegistrySnapshot {
-        let mut mtc_entries = Vec::new();
-        for track in [
-            MtcCaTrack::TrackAPublicWebPki,
-            MtcCaTrack::TrackBSovereignAgent,
-        ] {
-            let tag = match track {
-                MtcCaTrack::TrackAPublicWebPki => 1u8,
-                MtcCaTrack::TrackBSovereignAgent => 2u8,
-            };
-            for raw in self.mtc_logs.current_log(track).encoded_entries() {
-                mtc_entries.push((tag, ByteBuf::from(raw.clone())));
-            }
-        }
-        let mtc_store_state = self
-            .mtc_logs
-            .to_portable_snapshot_bytes()
-            .ok()
-            .map(ByteBuf::from);
-        CertRegistrySnapshot {
+    /// Exports a deduplicated `CertRegistrySnapshot` without duplicating `mtc_entries` alongside
+    /// `mtc_store_state`, and emits an `O(1)` `< 1 KiB` disk-anchor reference when `mtc_logs` is
+    /// disk-backed (`MT-01`, `MT-02`).
+    pub fn try_to_snapshot(&self) -> Result<CertRegistrySnapshot, String> {
+        let store_bytes = if self.mtc_logs.is_disk_backed() {
+            self.mtc_logs.to_disk_anchor_bytes()?
+        } else {
+            self.mtc_logs.to_portable_snapshot_bytes()?
+        };
+        Ok(CertRegistrySnapshot {
             block_height: self.block_height,
             expected_root: ByteArray::new(self.root()),
             records: self
@@ -406,12 +396,24 @@ impl CertRegistryLedger {
                 .iter()
                 .map(|(k, v)| (ByteArray::new(*k), v.clone()))
                 .collect(),
-            mtc_entries,
-            mtc_store_state,
-        }
+            mtc_entries: Vec::new(),
+            mtc_store_state: Some(ByteBuf::from(store_bytes)),
+        })
+    }
+
+    pub fn to_snapshot(&self) -> CertRegistrySnapshot {
+        self.try_to_snapshot()
+            .expect("CertRegistryLedger::try_to_snapshot failed")
     }
 
     pub fn from_snapshot(snap: CertRegistrySnapshot) -> Result<Self, String> {
+        Self::from_snapshot_with_mtc_dir(snap, None)
+    }
+
+    pub fn from_snapshot_with_mtc_dir(
+        snap: CertRegistrySnapshot,
+        mtc_dir: Option<std::path::PathBuf>,
+    ) -> Result<Self, String> {
         let mut ledger = Self::new();
         for (k, rec) in snap.records {
             let key = k.into_array();
@@ -434,7 +436,19 @@ impl CertRegistryLedger {
             ledger.revocation_dates.insert(key, dt);
         }
         if let Some(ref store_bytes) = snap.mtc_store_state {
-            ledger.mtc_logs = MtcDualTrackTiledStore::from_portable_snapshot_bytes(store_bytes)?;
+            if let Some(ref dir) = mtc_dir {
+                if let Some(disk_store) =
+                    MtcDualTrackTiledStore::open_and_reconcile_disk_anchor(dir.clone(), store_bytes)?
+                {
+                    ledger.mtc_logs = disk_store;
+                } else {
+                    ledger.mtc_logs =
+                        MtcDualTrackTiledStore::from_portable_snapshot_bytes(store_bytes)?;
+                }
+            } else {
+                ledger.mtc_logs =
+                    MtcDualTrackTiledStore::from_portable_snapshot_bytes(store_bytes)?;
+            }
         } else {
             for (track_tag, entry_bytes) in snap.mtc_entries {
                 let track = match track_tag {
@@ -751,6 +765,21 @@ impl<K: Ord, V> OverlayMapDelta<K, V> {
             }
         }
     }
+
+    pub fn apply_reversible(self, target: &mut BTreeMap<K, V>) -> Self
+    where
+        K: Clone,
+    {
+        let mut inverse = BTreeMap::new();
+        for (k, opt) in self.writes {
+            let prev = match opt {
+                Some(v) => target.insert(k.clone(), v),
+                None => target.remove(&k),
+            };
+            inverse.insert(k, prev);
+        }
+        Self { writes: inverse }
+    }
 }
 
 impl<K: Ord + Clone, V: Clone> MapRead<K, V> for OverlayMap<'_, K, V> {
@@ -905,6 +934,28 @@ impl<K: Ord> OverlaySetDelta<K> {
             target.remove(&r);
         }
         target.extend(self.added);
+    }
+
+    pub fn apply_reversible(self, target: &mut BTreeSet<K>) -> Self
+    where
+        K: Clone,
+    {
+        let mut inv_added = BTreeSet::new();
+        let mut inv_removed = BTreeSet::new();
+        for r in self.removed {
+            if target.remove(&r) {
+                inv_added.insert(r);
+            }
+        }
+        for a in self.added {
+            if target.insert(a.clone()) {
+                inv_removed.insert(a);
+            }
+        }
+        Self {
+            added: inv_added,
+            removed: inv_removed,
+        }
     }
 }
 
@@ -1065,11 +1116,62 @@ pub struct CertRegistryDelta {
     pending_mtc_entries: Vec<(MtcCaTrack, MtcLogEntry)>,
 }
 
+/// Inverse `O(Δ)` rollback handle produced by [`CertRegistryDelta::apply_reversible`].
+#[derive(Clone, Debug)]
+pub struct CertRegistryUndo {
+    records: OverlayMapDelta<Hash256, CtCertRecord>,
+    revocation_dates: OverlayMapDelta<Hash256, String>,
+    prev_block_height: u64,
+    prev_active_count: u64,
+    prev_revoked_count: u64,
+    prev_track_a_size: u64,
+    prev_track_b_size: u64,
+}
+
+impl CertRegistryUndo {
+    pub fn rollback(self, target: &mut CertRegistryLedger) {
+        target
+            .mtc_logs
+            .current_log_mut(MtcCaTrack::TrackAPublicWebPki)
+            .truncate_to_size(self.prev_track_a_size)
+            .expect("in-memory Track A MTC log rollback must succeed");
+        target
+            .mtc_logs
+            .current_log_mut(MtcCaTrack::TrackBSovereignAgent)
+            .truncate_to_size(self.prev_track_b_size)
+            .expect("in-memory Track B MTC log rollback must succeed");
+        self.records.apply(&mut target.records);
+        self.revocation_dates.apply(&mut target.revocation_dates);
+        target.block_height = self.prev_block_height;
+        target.active_count = self.prev_active_count;
+        target.revoked_count = self.prev_revoked_count;
+    }
+}
+
 impl CertRegistryDelta {
     pub fn apply(
         self,
         target: &mut CertRegistryLedger,
     ) -> Result<Vec<(MtcCaTrack, MtcLogEntry)>, String> {
+        let (entries, _undo) = self.apply_reversible(target)?;
+        Ok(entries)
+    }
+
+    pub fn apply_reversible(
+        self,
+        target: &mut CertRegistryLedger,
+    ) -> Result<(Vec<(MtcCaTrack, MtcLogEntry)>, CertRegistryUndo), String> {
+        let prev_a = target
+            .mtc_logs
+            .current_log(MtcCaTrack::TrackAPublicWebPki)
+            .tree_size();
+        let prev_b = target
+            .mtc_logs
+            .current_log(MtcCaTrack::TrackBSovereignAgent)
+            .tree_size();
+        let prev_h = target.block_height;
+        let prev_act = target.active_count;
+        let prev_rev = target.revoked_count;
         let mut track_a_batch = Vec::new();
         let mut track_b_batch = Vec::new();
         for (track, ref entry) in &self.pending_mtc_entries {
@@ -1081,15 +1183,36 @@ impl CertRegistryDelta {
         target
             .mtc_logs
             .append_dual_track_atomic(&track_a_batch, &track_b_batch)?;
-        self.records.apply(&mut target.records);
-        self.revocation_dates.apply(&mut target.revocation_dates);
+        let inv_rec = self.records.apply_reversible(&mut target.records);
+        let inv_rev = self.revocation_dates.apply_reversible(&mut target.revocation_dates);
         target.block_height = self.block_height;
         target.active_count = self.active_count;
         target.revoked_count = self.revoked_count;
         if target.root() != self.expected_root {
+            let undo = CertRegistryUndo {
+                records: inv_rec,
+                revocation_dates: inv_rev,
+                prev_block_height: prev_h,
+                prev_active_count: prev_act,
+                prev_revoked_count: prev_rev,
+                prev_track_a_size: prev_a,
+                prev_track_b_size: prev_b,
+            };
+            undo.rollback(target);
             return Err("CERT_REGISTRY_DELTA_ROOT_MISMATCH".into());
         }
-        Ok(self.pending_mtc_entries)
+        Ok((
+            self.pending_mtc_entries,
+            CertRegistryUndo {
+                records: inv_rec,
+                revocation_dates: inv_rev,
+                prev_block_height: prev_h,
+                prev_active_count: prev_act,
+                prev_revoked_count: prev_rev,
+                prev_track_a_size: prev_a,
+                prev_track_b_size: prev_b,
+            },
+        ))
     }
 }
 
@@ -1244,11 +1367,38 @@ pub struct RewardLedgerDelta {
     signer_carry_uqtn: u64,
 }
 
+/// Inverse `O(Δ)` rollback handle produced by [`RewardLedgerDelta::apply_reversible`].
+#[derive(Clone, Debug)]
+pub struct RewardLedgerUndo {
+    pending: OverlayMapDelta<AccountId, StakingRewardBalance>,
+    prev_validator_carry_uqtn: u64,
+    prev_signer_carry_uqtn: u64,
+}
+
+impl RewardLedgerUndo {
+    pub fn rollback(self, target: &mut StakingRewardLedger) {
+        self.pending.apply(&mut target.pending);
+        target.validator_carry_uqtn = self.prev_validator_carry_uqtn;
+        target.signer_carry_uqtn = self.prev_signer_carry_uqtn;
+    }
+}
+
 impl RewardLedgerDelta {
     pub fn apply(self, target: &mut StakingRewardLedger) {
-        self.pending.apply(&mut target.pending);
+        let _ = self.apply_reversible(target);
+    }
+
+    pub fn apply_reversible(self, target: &mut StakingRewardLedger) -> RewardLedgerUndo {
+        let inv = self.pending.apply_reversible(&mut target.pending);
+        let prev_v = target.validator_carry_uqtn;
+        let prev_s = target.signer_carry_uqtn;
         target.validator_carry_uqtn = self.validator_carry_uqtn;
         target.signer_carry_uqtn = self.signer_carry_uqtn;
+        RewardLedgerUndo {
+            pending: inv,
+            prev_validator_carry_uqtn: prev_v,
+            prev_signer_carry_uqtn: prev_s,
+        }
     }
 }
 

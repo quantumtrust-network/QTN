@@ -330,6 +330,8 @@ impl MtcVerifierContext {
             }
         }
 
+        let mut normalized_revoked = revoked_ranges;
+        normalize_revoked_ranges(&mut normalized_revoked);
         let expected_issuer_dn_tlv = parsed.ca_id.to_pkix_dn_der();
         Ok(Self {
             ca_id: parsed.ca_id,
@@ -339,18 +341,26 @@ impl MtcVerifierContext {
             max_serial: parsed.max_serial,
             max_cert_lifetime_secs: enforced_max_lifetime,
             policy: enforced_policy,
-            revoked_ranges,
+            revoked_ranges: normalized_revoked,
             trusted_subtrees,
             trusted_cosigners,
         })
     }
 
+    /// Inserts and merges `range` into the sorted non-overlapping revocation interval set (`MT-07`).
     pub fn add_revoked_range(&mut self, range: RevokedSerialRange) {
-        self.revoked_ranges.push(range);
+        if range.start_inclusive > range.end_inclusive {
+            return;
+        }
+        let idx = self
+            .revoked_ranges
+            .partition_point(|r| r.start_inclusive <= range.start_inclusive);
+        self.revoked_ranges.insert(idx, range);
+        normalize_revoked_ranges(&mut self.revoked_ranges);
     }
 
     pub fn revoke_single_serial(&mut self, serial: u64) {
-        self.revoked_ranges.push(RevokedSerialRange::single(serial));
+        self.add_revoked_range(RevokedSerialRange::single(serial));
     }
 
     pub fn upsert_trusted_landmark_subtree(&mut self, lm: TrustedLandmarkSubtree) -> Result<(), String> {
@@ -378,15 +388,40 @@ impl MtcVerifierContext {
         Ok(())
     }
 
+    /// `O(log R)` binary search over sorted, merged, disjoint `revoked_ranges` (`MT-07`).
     #[inline]
     pub fn is_serial_revoked(&self, serial: u64) -> bool {
-        self.revoked_ranges.iter().any(|r| r.contains(serial))
+        let idx = self
+            .revoked_ranges
+            .partition_point(|r| r.start_inclusive <= serial);
+        idx > 0 && serial <= self.revoked_ranges[idx - 1].end_inclusive
     }
 
     #[inline]
     pub fn trusted_cosigner(&self, cosigner_id_bytes: &[u8]) -> Option<&TrustedCosignerKey> {
         self.trusted_cosigners.get(cosigner_id_bytes)
     }
+}
+
+fn normalize_revoked_ranges(ranges: &mut Vec<RevokedSerialRange>) {
+    ranges.retain(|r| r.start_inclusive <= r.end_inclusive);
+    if ranges.len() <= 1 {
+        return;
+    }
+    ranges.sort_unstable_by_key(|r| (r.start_inclusive, r.end_inclusive));
+    let mut write = 0usize;
+    for read in 1..ranges.len() {
+        let next = ranges[read];
+        if next.start_inclusive <= ranges[write].end_inclusive.saturating_add(1) {
+            if next.end_inclusive > ranges[write].end_inclusive {
+                ranges[write].end_inclusive = next.end_inclusive;
+            }
+        } else {
+            write += 1;
+            ranges[write] = next;
+        }
+    }
+    ranges.truncate(write + 1);
 }
 
 struct BorrowedCosignature<'a> {
@@ -1088,7 +1123,7 @@ mod tests {
         assemble_landmark_relative_mtc_x509_der, assemble_mtc_x509_certificate_der,
         assemble_standalone_mtc_x509_der, build_subtree_inclusion_proof_from_leaf_hashes,
         build_tbs_certificate_log_entry, build_unsigned_mtc_ca_certificate_der,
-        mth_from_leaf_hashes, sign_cosigned_subtree_mldsa65, MtcCaCertificateParams,
+        mth_from_leaf_hashes, sign_cosigned_subtree_mldsa44, MtcCaCertificateParams,
         MtcCosignature, MtcLeafCertParams, MtcLogEntry, MtcProof, OID_ALG_MTC_PROOF,
         OID_ML_DSA_44, QTN_DEFAULT_PEN, TRACK_A_MAX_CERT_LIFETIME_SECS,
         TRACK_A_SHORTLIVED_LIFETIME_SECS,
@@ -1098,7 +1133,7 @@ mod tests {
         OID_KP_SERVER_AUTH,
     };
     use fips204::{
-        ml_dsa_65,
+        ml_dsa_44, ml_dsa_65,
         traits::{KeyGen, SerDes},
     };
     use serde_bytes::ByteBuf;
@@ -1116,24 +1151,24 @@ mod tests {
     struct TrackAFixture {
         ca_id: TrustAnchorId,
         ca_cert_der: Vec<u8>,
-        ca_sk: ml_dsa_65::PrivateKey,
+        ca_sk: ml_dsa_44::PrivateKey,
         mirror1_id: TrustAnchorId,
-        mirror1_sk: ml_dsa_65::PrivateKey,
+        mirror1_sk: ml_dsa_44::PrivateKey,
         mirror1_key: TrustedCosignerKey,
         mirror2_id: TrustAnchorId,
-        mirror2_sk: ml_dsa_65::PrivateKey,
+        mirror2_sk: ml_dsa_44::PrivateKey,
         mirror2_key: TrustedCosignerKey,
-        mirror1_same_org_key2: (TrustAnchorId, ml_dsa_65::PrivateKey, TrustedCosignerKey),
+        mirror1_same_org_key2: (TrustAnchorId, ml_dsa_44::PrivateKey, TrustedCosignerKey),
         leaves: Vec<(super::super::TbsCertificateLogEntry, Vec<u8>)>,
         leaf_hashes: Vec<[u8; 32]>,
     }
 
     fn build_track_a_fixture() -> TrackAFixture {
         let ca_id = MtcCaTrack::TrackAPublicWebPki.ca_id(QTN_DEFAULT_PEN);
-        let (ca_pk, ca_sk) = ml_dsa_65::KG::keygen_from_seed(&[0x11; 32]);
+        let (ca_pk, ca_sk) = ml_dsa_44::KG::keygen_from_seed(&[0x11; 32]);
         let ca_cert_der = build_unsigned_mtc_ca_certificate_der(&MtcCaCertificateParams {
             ca_id: ca_id.clone(),
-            cosigner_alg: MtcCosignerSigAlg::MlDsa65,
+            cosigner_alg: MtcCosignerSigAlg::MlDsa44,
             cosigner_public_key: ca_pk.into_bytes().to_vec(),
             serial_number: 1,
             not_before_unix: 1_750_000_000,
@@ -1144,33 +1179,33 @@ mod tests {
         .unwrap();
 
         let mirror1_id = TrustAnchorId::from_arcs(&[32_473, 1]).unwrap();
-        let (m1_pk, mirror1_sk) = ml_dsa_65::KG::keygen_from_seed(&[0x22; 32]);
+        let (m1_pk, mirror1_sk) = ml_dsa_44::KG::keygen_from_seed(&[0x22; 32]);
         let mirror1_key = TrustedCosignerKey {
             cosigner_id: mirror1_id.clone(),
             operator_org_id: "mirror-org-alpha".into(),
             is_ca_cosigner: false,
-            sig_alg: MtcCosignerSigAlg::MlDsa65,
+            sig_alg: MtcCosignerSigAlg::MlDsa44,
             public_key_bytes: m1_pk.into_bytes().to_vec(),
         };
 
         let mirror2_id = TrustAnchorId::from_arcs(&[44_123, 7, 1]).unwrap();
-        let (m2_pk, mirror2_sk) = ml_dsa_65::KG::keygen_from_seed(&[0x33; 32]);
+        let (m2_pk, mirror2_sk) = ml_dsa_44::KG::keygen_from_seed(&[0x33; 32]);
         let mirror2_key = TrustedCosignerKey {
             cosigner_id: mirror2_id.clone(),
             operator_org_id: "mirror-org-beta".into(),
             is_ca_cosigner: false,
-            sig_alg: MtcCosignerSigAlg::MlDsa65,
+            sig_alg: MtcCosignerSigAlg::MlDsa44,
             public_key_bytes: m2_pk.into_bytes().to_vec(),
         };
 
         // Second key operated by `mirror-org-alpha` (same org — MUST NOT satisfy 2-independent-org quorum!)
         let m1b_id = TrustAnchorId::from_arcs(&[32_473, 2]).unwrap();
-        let (m1b_pk, m1b_sk) = ml_dsa_65::KG::keygen_from_seed(&[0x44; 32]);
+        let (m1b_pk, m1b_sk) = ml_dsa_44::KG::keygen_from_seed(&[0x44; 32]);
         let m1b_key = TrustedCosignerKey {
             cosigner_id: m1b_id.clone(),
             operator_org_id: "mirror-org-alpha".into(),
             is_ca_cosigner: false,
-            sig_alg: MtcCosignerSigAlg::MlDsa65,
+            sig_alg: MtcCosignerSigAlg::MlDsa44,
             public_key_bytes: m1b_pk.into_bytes().to_vec(),
         };
 
@@ -1228,8 +1263,8 @@ mod tests {
             build_subtree_inclusion_proof_from_leaf_hashes(&fx.leaf_hashes[..13], start, end, index)
                 .unwrap();
 
-        let sign_for = |cid: &TrustAnchorId, sk: &ml_dsa_65::PrivateKey| -> MtcCosignature {
-            let sig = sign_cosigned_subtree_mldsa65(
+        let sign_for = |cid: &TrustAnchorId, sk: &ml_dsa_44::PrivateKey| -> MtcCosignature {
+            let sig = sign_cosigned_subtree_mldsa44(
                 sk,
                 &CosignedSubtree {
                     cosigner_id: cid.clone(),
@@ -1285,9 +1320,12 @@ mod tests {
             lm_inc_proof,
         )
         .unwrap();
-        // Landmark-Relative MTC carries 0 signatures, so it is dramatically smaller (< 3.2 KB even with ML-DSA-65 leaf PK!):
+        // Landmark-Relative MTC carries 0 signatures (< 3.2 KB), saving > 7.2 KB vs 3-signature ML-DSA-44 Standalone MTC
+        // (and ML-DSA-44 Standalone MTC itself saves ~2.7 KB vs ML-DSA-65 Standalone MTC; `MT-08`):
         assert!(
-            landmark_der.len() < 3_200 && landmark_der.len() + 9_900 < standalone_der.len(),
+            landmark_der.len() < 3_200
+                && landmark_der.len() + 7_200 < standalone_der.len()
+                && standalone_der.len() < 10_600,
             "landmark_der={} B vs standalone_der={} B",
             landmark_der.len(),
             standalone_der.len()
@@ -1365,11 +1403,11 @@ mod tests {
         let subtree_hash = mth_from_leaf_hashes(&fx.leaf_hashes[0..16]);
         let inc_proof =
             build_subtree_inclusion_proof_from_leaf_hashes(&fx.leaf_hashes, 0, 16, 5).unwrap();
-        let mk_sig = |cid: &TrustAnchorId, sk: &ml_dsa_65::PrivateKey| -> MtcCosignature {
+        let mk_sig = |cid: &TrustAnchorId, sk: &ml_dsa_44::PrivateKey| -> MtcCosignature {
             MtcCosignature {
                 cosigner_id: cid.clone(),
                 signature: ByteBuf::from(
-                    sign_cosigned_subtree_mldsa65(
+                    sign_cosigned_subtree_mldsa44(
                         sk,
                         &CosignedSubtree {
                             cosigner_id: cid.clone(),
@@ -1674,6 +1712,75 @@ mod tests {
         assert_eq!(
             verify_mtc_certificate(&tb_cert, &ctx, valid_now),
             Err(MtcVerifyError::IssuerMismatch)
+        );
+    }
+
+    #[test]
+    fn revoked_ranges_100k_binary_search_stays_sub_5us() {
+        let fx = build_track_a_fixture();
+        let now_unix = 1_780_100_000u64;
+        let lm_subtree_hash = mth_from_leaf_hashes(&fx.leaf_hashes[0..16]);
+        let lm_inc_proof =
+            build_subtree_inclusion_proof_from_leaf_hashes(&fx.leaf_hashes, 0, 16, 10).unwrap();
+        let landmark_der = assemble_landmark_relative_mtc_x509_der(
+            &fx.leaves[10].0,
+            Vec::new(),
+            1,
+            10,
+            &fx.leaves[10].1,
+            0,
+            16,
+            lm_inc_proof,
+        )
+        .unwrap();
+
+        // Build 100,000 unsorted, disjoint + overlapping revoked serial ranges excluding index 10 (`MT-07`):
+        let base_s = 1u64 << 48;
+        let mut ranges = Vec::with_capacity(100_000);
+        for i in (0..100_000u64).rev() {
+            let s = base_s + 1_000 + i * 2;
+            ranges.push(RevokedSerialRange::single(s));
+        }
+        let mut ctx = MtcVerifierContext::from_ca_certificate_der(
+            &fx.ca_cert_der,
+            MtcCaTrack::TrackAPublicWebPki,
+            MtcCosignerPolicy::track_a_cqrp(),
+            TRACK_A_MAX_CERT_LIFETIME_SECS,
+            vec![fx.mirror1_key.clone(), fx.mirror2_key.clone()],
+            vec![TrustedLandmarkSubtree {
+                log_number: 1,
+                landmark_number: 1,
+                start: 0,
+                end: 16,
+                subtree_hash: lm_subtree_hash,
+                expiry_unix: 1_780_000_000 + TRACK_A_SHORTLIVED_LIFETIME_SECS,
+            }],
+            ranges,
+        )
+        .unwrap();
+        // `from_ca_certificate_der` adds 2 guard ranges (`< min_serial` and `> max_serial`):
+        assert_eq!(ctx.revoked_ranges.len(), 100_002);
+
+        let iters = 2_000u32;
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            let v = verify_mtc_certificate(std::hint::black_box(&landmark_der), &ctx, now_unix)
+                .unwrap();
+            std::hint::black_box(v.serial_number);
+        }
+        let avg_us = t0.elapsed().as_secs_f64() * 1e6 / (iters as f64);
+        println!("[MT-07] Landmark-Relative verify with 100k revoked ranges = {avg_us:.3} us");
+        #[cfg(not(debug_assertions))]
+        assert!(
+            avg_us <= 5.0,
+            "O(log R) 100k-revocation verify exceeded 5.0 us gate: {avg_us:.3} us"
+        );
+
+        // Inserting index 10's serial MUST still immediately reject via O(log R) binary search:
+        ctx.add_revoked_range(RevokedSerialRange::single(base_s + 10));
+        assert_eq!(
+            verify_mtc_certificate(&landmark_der, &ctx, now_unix),
+            Err(MtcVerifyError::SerialRevoked(base_s + 10))
         );
     }
 }

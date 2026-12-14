@@ -2865,6 +2865,9 @@ pub struct QuantumTrustChain {
     pub threshold_history: crate::threshold_history::History,
     next_call_id: u64,
     rng: ChaCha20Rng,
+    pub(crate) wal_baseline_state_root: std::sync::Mutex<Option<Hash256>>,
+    pub(crate) wal_unjournaled_mutation: std::sync::atomic::AtomicBool,
+    pub(crate) block_next_bundle_ids: BTreeMap<u64, u64>,
 }
 
 impl QuantumTrustChain {
@@ -2978,6 +2981,9 @@ impl QuantumTrustChain {
             threshold_history: crate::threshold_history::History::default(),
             next_call_id: 1,
             rng: os_seeded_rng(),
+            wal_baseline_state_root: std::sync::Mutex::new(None),
+            wal_unjournaled_mutation: std::sync::atomic::AtomicBool::new(false),
+            block_next_bundle_ids: BTreeMap::new(),
         }
     }
 
@@ -3915,8 +3921,9 @@ impl QuantumTrustChain {
             MtcCaTrack::TrackAPublicWebPki,
             MtcCaTrack::TrackBSovereignAgent,
         ] {
-            for raw in self.cert_registry.mtc_logs.current_log(track).encoded_entries() {
-                if let Ok(entry) = MtcLogEntry::decode(raw) {
+            let log = self.cert_registry.mtc_logs.current_log(track);
+            for idx in 0..log.tree_size() {
+                if let Ok(entry) = log.get_entry(idx) {
                     delta.appended_mtc_entries.push((track, entry));
                 }
             }
@@ -3988,19 +3995,54 @@ impl QuantumTrustChain {
         Ok(prove_standalone_v8_state_key(&kv_map, state_key))
     }
 
+    pub(crate) fn arm_wal_baseline_state_root(&self, root: Hash256) {
+        *self.wal_baseline_state_root.lock().unwrap() = Some(root);
+        self.wal_unjournaled_mutation
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(crate) fn check_unjournaled_mutation_before_step(&self) {
+        if self.pending_system_ops.is_empty()
+            && !self
+                .wal_unjournaled_mutation
+                .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            let expected = *self.wal_baseline_state_root.lock().unwrap();
+            if let Some(exp) = expected {
+                if self.v8_state_root() != exp {
+                    self.wal_unjournaled_mutation
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+        }
+    }
+
     /// Appends a finalized block, keeping at most [`MAX_FULL_BLOCKS_IN_MEMORY`] full blocks (they
     /// carry tens of KB of finality signatures) and [`MAX_BLOCK_SUMMARIES`] summaries. Older
     /// blocks stay committed through the `prev_block_hash` chain.
     fn retain_finalized_block(&mut self, blk: &FinalizedPublicBlock, note: impl Into<String>) {
+        if !self
+            .wal_unjournaled_mutation
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            let mut guard = self.wal_baseline_state_root.lock().unwrap();
+            if guard.is_some() {
+                *guard = Some(blk.state_root);
+            }
+        }
         self.block_summaries.push(blk.to_summary(note));
         if self.block_summaries.len() > MAX_BLOCK_SUMMARIES + RETENTION_PRUNE_BATCH {
             let excess = self.block_summaries.len() - MAX_BLOCK_SUMMARIES;
             self.block_summaries.drain(..excess);
         }
         self.finalized_chain.push(blk.clone());
+        self.block_next_bundle_ids
+            .insert(blk.height, self.next_bundle_id);
         if self.finalized_chain.len() > MAX_FULL_BLOCKS_IN_MEMORY {
             let excess = self.finalized_chain.len() - MAX_FULL_BLOCKS_IN_MEMORY;
-            self.finalized_chain.drain(..excess);
+            for old in self.finalized_chain.drain(..excess) {
+                self.block_next_bundle_ids.remove(&old.height);
+            }
         }
     }
 
@@ -4211,8 +4253,21 @@ impl QuantumTrustChain {
         preferred: &[NodeId],
         msg: &[u8],
     ) -> Result<([u8; SIG_BYTES], usize), String> {
+        self.check_unjournaled_mutation_before_step();
         let _ = Self::provision_one_presig_bundle; // keep method surfaced cleanly without dead_code warnings
-        self.presig_coord().threshold_sign(preferred, msg)
+        let res = self.presig_coord().threshold_sign(preferred, msg);
+        if !self
+            .wal_unjournaled_mutation
+            .load(std::sync::atomic::Ordering::SeqCst)
+            && self.pending_system_ops.is_empty()
+        {
+            let has_base = self.wal_baseline_state_root.lock().unwrap().is_some();
+            if has_base {
+                let refreshed = self.v8_state_root();
+                *self.wal_baseline_state_root.lock().unwrap() = Some(refreshed);
+            }
+        }
+        res
     }
 
     /// Settles a unified gateway service call (`ACME`, `PQ-ICCSA`, `PQ-vetKD`) under the E-RoT
@@ -4299,6 +4354,9 @@ impl QuantumTrustChain {
         at_height: Option<u64>,
         replay: Option<&FinalizedPublicBlock>,
     ) -> Result<(FinalizedPublicBlock, GatewayFeeReceipt), String> {
+        if replay.is_none() {
+            self.check_unjournaled_mutation_before_step();
+        }
         let payer_account = fee.payer_account;
         let sponsor = fee.sponsor();
         let gas_cost = fee.gas_cost;
@@ -4493,9 +4551,10 @@ impl QuantumTrustChain {
         Ok((blk, receipt))
     }
 
-    /// Exports a canonical CBOR-serializable snapshot of all persistent ledger state.
-    pub fn export_ledger_snapshot(&self) -> ChainLedgerSnapshot {
-        ChainLedgerSnapshot {
+    /// Fallible canonical ledger snapshot export propagating `MtcDualTrackTiledStore` errors (`MT-01`).
+    pub fn try_export_ledger_snapshot(&self) -> Result<ChainLedgerSnapshot, String> {
+        let smt_snapshot = self.cert_registry.try_to_snapshot()?;
+        Ok(ChainLedgerSnapshot {
             chain_id: self.chain_id.clone(),
             height: self.height,
             total_liquid_and_locked_supply_uqtn: self.total_liquid_and_locked_supply_uqtn,
@@ -4512,7 +4571,7 @@ impl QuantumTrustChain {
                 .iter()
                 .map(|(s, o)| (ByteBuf::from(s.clone()), *o))
                 .collect(),
-            smt_snapshot: self.cert_registry.to_snapshot(),
+            smt_snapshot,
             next_call_id: self.next_call_id,
             threshold_accounting: self.threshold_accounting.clone(),
             next_bundle_id: self.next_bundle_id,
@@ -4561,7 +4620,13 @@ impl QuantumTrustChain {
                 .map(|(s, c)| (*s, c.clone()))
                 .collect(),
             processed_fraud_proofs: self.processed_fraud_proofs.iter().copied().collect(),
-        }
+        })
+    }
+
+    /// Exports a canonical CBOR-serializable snapshot of all persistent ledger state.
+    pub fn export_ledger_snapshot(&self) -> ChainLedgerSnapshot {
+        self.try_export_ledger_snapshot()
+            .expect("QuantumTrustChain::try_export_ledger_snapshot failed")
     }
 
     /// Proposal and replay must share the same rollback boundary. Threshold
@@ -4609,6 +4674,19 @@ impl QuantumTrustChain {
     /// Restores ledger state from a persisted `ChainLedgerSnapshot` and verifies SMT-CT & Gas invariants.
     pub fn restore_ledger_snapshot(&mut self, snap: ChainLedgerSnapshot) -> Result<(), String> {
         self.restore_ledger_snapshot_inner(snap, None)
+    }
+
+    /// Restores ledger state from a persisted `ChainLedgerSnapshot`, attaching the on-disk
+    /// `MtcDualTrackTiledStore` directory in `O(log N + Δ_wal)` when `mtc_dir` is provided (`MT-02`).
+    pub fn restore_ledger_snapshot_with_mtc_dir(
+        &mut self,
+        mut snap: ChainLedgerSnapshot,
+        mtc_dir: Option<std::path::PathBuf>,
+    ) -> Result<(), String> {
+        let smt_snap =
+            core::mem::replace(&mut snap.smt_snapshot, CertRegistryLedger::new().to_snapshot());
+        let smt = CertRegistryLedger::from_snapshot_with_mtc_dir(smt_snap, mtc_dir)?;
+        self.restore_ledger_snapshot_inner(snap, Some(smt))
     }
 
     fn restore_ledger_snapshot_inner(
@@ -5503,13 +5581,371 @@ impl QuantumTrustChain {
         }
         self.height = seal_inputs.new_height;
         self.last_block_timestamp_ms = seal_inputs.timestamp_unix_ms;
+        let pending_syscalls_root = hash_digest_list(
+            b"QTN-PENDING-SYSCALLS-V3|",
+            &self
+                .pending_syscalls
+                .iter()
+                .map(QueuedThresholdSyscall::digest)
+                .collect::<Vec<_>>(),
+        );
+        let total_active_stake_uqtn = self.total_active_stake_uqtn();
+        let total_gas_supply = self.total_gas_supply;
         let delta = self.build_state_delta_from_dirty(dirty);
         Ok(PreparedSimplexBlock {
             seal_inputs,
             system_ops: drained_ops,
             simplex_view_round: Some(view_round),
             delta,
+            pending_syscalls_root,
+            total_active_stake_uqtn,
+            total_gas_supply,
+            standalone_fallback_commitments: None,
         })
+    }
+
+    /// Executes `prepare_simplex_block` in `O(Δ log N)` and immediately rolls back `self` to its
+    /// exact pre-block state (`MT-01`), returning a self-contained [`PreparedSimplexBlock`] that can
+    /// be sealed without holding a cloned `QuantumTrustChain`.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_simplex_block_speculative(
+        &mut self,
+        proposer_account: AccountId,
+        height: u64,
+        timestamp_unix_ms: u64,
+        view_round: u64,
+        block_entropy: Hash256,
+        system_ops: Vec<SystemOp>,
+        candidate_txs: Vec<SignedPasskeyTx>,
+        precompute_standalone_v8: bool,
+    ) -> Result<PreparedSimplexBlock, String> {
+        if height <= self.height || timestamp_unix_ms < self.last_block_timestamp_ms {
+            return Err(format!(
+                "SIMPLEX_LINKAGE: block #{} (ts {}) does not extend #{} (ts {})",
+                height, timestamp_unix_ms, self.height, self.last_block_timestamp_ms
+            ));
+        }
+        self.clock
+            .check_height(self.height, height, timestamp_unix_ms)
+            .map_err(|e| format!("SIMPLEX_CLOCK: {e}"))?;
+        let pre_existing_sysops = self.pending_system_ops.clone();
+        let prev_height = self.height;
+        let prev_ts = self.last_block_timestamp_ms;
+        let mut dirty = DirtyStateTracker::default();
+        let mut stage4_undo: Option<Stage4OverlayUndo> = None;
+        let seal_inputs = self.with_simplex_ops(system_ops, &mut dirty, |chain, dirty| {
+            chain.execute_tx_block_stage123_inner(
+                proposer_account,
+                candidate_txs,
+                None,
+                Some((height, timestamp_unix_ms, block_entropy, view_round)),
+                Some(dirty),
+                Some(&mut stage4_undo),
+            )
+        })?;
+        let drained_ops = std::mem::take(&mut self.pending_system_ops);
+        for idx in 0..pre_existing_sysops.len() {
+            dirty.pending_sysop_indices.insert(idx as u64);
+        }
+        self.height = seal_inputs.new_height;
+        self.last_block_timestamp_ms = seal_inputs.timestamp_unix_ms;
+        let pending_syscalls_root = hash_digest_list(
+            b"QTN-PENDING-SYSCALLS-V3|",
+            &self
+                .pending_syscalls
+                .iter()
+                .map(QueuedThresholdSyscall::digest)
+                .collect::<Vec<_>>(),
+        );
+        let total_active_stake_uqtn = self.total_active_stake_uqtn();
+        let total_gas_supply = self.total_gas_supply;
+        let standalone_fallback_commitments = if precompute_standalone_v8 {
+            Some(self.standalone_v8_commitments(
+                seal_inputs.prev_block_hash,
+                seal_inputs.new_height,
+            )?)
+        } else {
+            None
+        };
+        let delta = self.build_state_delta_from_dirty(dirty);
+
+        // Roll `self` right back to its exact pre-call state in `O(Δ log N)`:
+        if let Some(u) = stage4_undo {
+            u.rollback(self);
+        }
+        self.height = prev_height;
+        self.last_block_timestamp_ms = prev_ts;
+        self.pending_system_ops = pre_existing_sysops;
+
+        Ok(PreparedSimplexBlock {
+            seal_inputs,
+            system_ops: drained_ops,
+            simplex_view_round: Some(view_round),
+            delta,
+            pending_syscalls_root,
+            total_active_stake_uqtn,
+            total_gas_supply,
+            standalone_fallback_commitments,
+        })
+    }
+
+    /// Applies an incremental [`StateDelta`] onto `self` in `O(Δ log N)` and returns a reversible
+    /// [`SimplexStateUndo`] handle (`MT-01`).
+    pub fn apply_state_delta_reversible(
+        &mut self,
+        delta: &StateDelta,
+        new_header_hash: Hash256,
+        summary: Option<FinalizedBlockSummary>,
+    ) -> Result<SimplexStateUndo, String> {
+        let g = &delta.global_economics;
+        let prev_track_a = self
+            .cert_registry
+            .mtc_logs
+            .current_log(MtcCaTrack::TrackAPublicWebPki)
+            .tree_size();
+        let prev_track_b = self
+            .cert_registry
+            .mtc_logs
+            .current_log(MtcCaTrack::TrackBSovereignAgent)
+            .tree_size();
+        let mut track_a_batch = Vec::new();
+        let mut track_b_batch = Vec::new();
+        for (track, entry) in &delta.appended_mtc_entries {
+            match track {
+                MtcCaTrack::TrackAPublicWebPki => track_a_batch.push(entry.clone()),
+                MtcCaTrack::TrackBSovereignAgent => track_b_batch.push(entry.clone()),
+            }
+        }
+        self.cert_registry
+            .mtc_logs
+            .append_dual_track_atomic(&track_a_batch, &track_b_batch)?;
+
+        let prev_scalars = SimplexScalarUndo {
+            height: self.height,
+            last_block_timestamp_ms: self.last_block_timestamp_ms,
+            last_block_header_hash: self.last_block_header_hash,
+            total_liquid_and_locked_supply_uqtn: self.total_liquid_and_locked_supply_uqtn,
+            cumulative_burned_uqtn: self.cumulative_burned_uqtn,
+            cumulative_slashed_uqtn: self.cumulative_slashed_uqtn,
+            total_gas_supply: self.total_gas_supply,
+            cumulative_gas_minted: self.cumulative_gas_minted,
+            cumulative_gas_consumed: self.cumulative_gas_consumed,
+            cumulative_gas_refunded: self.cumulative_gas_refunded,
+            gas_rate: self.gas_rate.clone(),
+            emission_ema: self.emission_ema.clone(),
+            validator_carry_uqtn: self.staking_rewards.validator_carry_uqtn,
+            signer_carry_uqtn: self.staking_rewards.signer_carry_uqtn,
+            next_call_id: self.next_call_id,
+            threshold_accounting: self.threshold_accounting.clone(),
+            next_bundle_id: self.next_bundle_id,
+            cert_block_height: self.cert_registry.block_height,
+            cert_active_count: self.cert_registry.active_count(),
+            cert_revoked_count: self.cert_registry.revoked_count(),
+        };
+
+        let mut prev_accounts = BTreeMap::new();
+        for (id, opt) in &delta.accounts {
+            let old = match opt {
+                Some(v) => self.accounts.insert(*id, v.clone()),
+                None => self.accounts.remove(id),
+            };
+            prev_accounts.insert(*id, old);
+        }
+        let mut prev_delegations = BTreeMap::new();
+        for (pair, opt) in &delta.delegations {
+            let old = match opt {
+                Some(v) => self.delegations.insert(*pair, *v),
+                None => self.delegations.remove(pair),
+            };
+            prev_delegations.insert(*pair, old);
+        }
+        let mut prev_reserve_votes = BTreeMap::new();
+        for (v, opt) in &delta.reserve_rate_votes {
+            let old = match opt {
+                Some(rate) => self.reserve_rate_votes.insert(*v, *rate),
+                None => self.reserve_rate_votes.remove(v),
+            };
+            prev_reserve_votes.insert(*v, old);
+        }
+        let mut prev_certs = BTreeMap::new();
+        let mut prev_cert_owners = BTreeMap::new();
+        for (smt_key, pcs) in &delta.cert_states {
+            let old_rec = self.cert_registry.records.get(smt_key).cloned();
+            let old_rev = self.cert_registry.revocation_dates.get(smt_key).cloned();
+            prev_certs.insert(*smt_key, (old_rec, old_rev));
+            self.cert_registry
+                .upsert_record(*smt_key, pcs.record.clone(), g.height);
+            match &pcs.revocation_date {
+                Some(dt) => {
+                    self.cert_registry
+                        .revocation_dates
+                        .insert(*smt_key, dt.clone());
+                }
+                None => {
+                    self.cert_registry.revocation_dates.remove(smt_key);
+                }
+            }
+            let serial_vec = pcs.record.serial_bytes.to_vec();
+            prev_cert_owners
+                .entry(serial_vec.clone())
+                .or_insert_with(|| self.cert_owners.get(&serial_vec).copied());
+            if let Some(owner) = pcs.owner {
+                self.cert_owners.insert(serial_vec, owner);
+            }
+        }
+        self.cert_registry.block_height = g.height;
+
+        let mut prev_identities = BTreeMap::new();
+        for (uri, opt) in &delta.identities {
+            let old = match opt {
+                Some(reg) => self.identity_registry.insert(uri.clone(), reg.clone()),
+                None => self.identity_registry.remove(uri),
+            };
+            prev_identities.insert(uri.clone(), old);
+        }
+        let mut prev_dacme = BTreeMap::new();
+        for (d, opt) in &delta.dacme_attestations {
+            let old = match opt {
+                Some(exp) => self.used_dacme_attestations.insert(*d, *exp),
+                None => self.used_dacme_attestations.remove(d),
+            };
+            prev_dacme.insert(*d, old);
+        }
+        let mut prev_l2_signers = BTreeMap::new();
+        for (id, opt) in &delta.l2_signers {
+            let old = match opt {
+                Some(reg) => self.l2_signers.insert(*id, reg.clone()),
+                None => self.l2_signers.remove(id),
+            };
+            prev_l2_signers.insert(*id, old);
+        }
+        let mut prev_committee_epochs = BTreeMap::new();
+        for (slot, st) in &delta.committee_epochs {
+            let old = self.committee_epochs.insert(*slot, st.clone());
+            prev_committee_epochs.insert(*slot, old);
+        }
+        let prev_threshold_history = self.threshold_history.clone();
+        for (id, opt) in &delta.threshold_history {
+            match opt {
+                Some(rec) => self.threshold_history.put(rec.clone()),
+                None => self.threshold_history.remove(id),
+            }
+        }
+        let mut added_fraud_slashes = Vec::new();
+        for item in &delta.new_fraud_slashes {
+            if self.processed_fraud_proofs.insert(*item) {
+                added_fraud_slashes.push(*item);
+            }
+        }
+        let mut prev_staking_rewards = BTreeMap::new();
+        for (acct, opt) in &delta.staking_rewards {
+            let old = match opt {
+                Some(bal) => self.staking_rewards.pending.insert(*acct, *bal),
+                None => self.staking_rewards.pending.remove(acct),
+            };
+            prev_staking_rewards.insert(*acct, old);
+        }
+        let prev_pending_syscalls = self.pending_syscalls.clone();
+        if !delta.pending_syscalls.is_empty() {
+            let mut by_id: BTreeMap<u64, QueuedThresholdSyscall> = self
+                .pending_syscalls
+                .drain(..)
+                .map(|c| (c.call_id(), c))
+                .collect();
+            for (cid, opt) in &delta.pending_syscalls {
+                match opt {
+                    Some(c) => {
+                        by_id.insert(*cid, c.clone());
+                    }
+                    None => {
+                        by_id.remove(cid);
+                    }
+                }
+            }
+            self.pending_syscalls = by_id.into_values().collect();
+        }
+        let mut prev_completed_receipts = BTreeMap::new();
+        for (cid, opt) in &delta.completed_receipts {
+            let old = match opt {
+                Some(rec) => self.completed_receipts.insert(*cid, rec.clone()),
+                None => self.completed_receipts.remove(cid),
+            };
+            prev_completed_receipts.insert(*cid, old);
+        }
+        let prev_pending_system_ops = std::mem::take(&mut self.pending_system_ops);
+        if !delta.pending_system_ops.is_empty() {
+            let mut ops_map: BTreeMap<u64, SystemOp> = BTreeMap::new();
+            for (idx, opt) in &delta.pending_system_ops {
+                if let Some(op) = opt {
+                    ops_map.insert(*idx, op.clone());
+                }
+            }
+            self.pending_system_ops = ops_map.into_values().collect();
+        }
+
+        self.height = g.height;
+        self.last_block_timestamp_ms = g.last_block_timestamp_ms;
+        self.last_block_header_hash = new_header_hash;
+        self.total_liquid_and_locked_supply_uqtn = g.total_liquid_and_locked_supply_uqtn;
+        self.cumulative_burned_uqtn = g.cumulative_burned_uqtn;
+        self.cumulative_slashed_uqtn = g.cumulative_slashed_uqtn;
+        self.total_gas_supply = g.total_gas_supply;
+        self.cumulative_gas_minted = g.cumulative_gas_minted;
+        self.cumulative_gas_consumed = g.cumulative_gas_consumed;
+        self.cumulative_gas_refunded = g.cumulative_gas_refunded;
+        self.gas_rate = g.gas_rate.clone();
+        self.emission_ema = g.emission_ema.clone();
+        self.staking_rewards.validator_carry_uqtn = g.validator_reward_carry_uqtn;
+        self.staking_rewards.signer_carry_uqtn = g.signer_reward_carry_uqtn;
+        self.next_call_id = g.next_call_id;
+        self.threshold_accounting = g.threshold_accounting.clone();
+        self.next_bundle_id = self.next_bundle_id.max(g.next_bundle_id);
+
+        let pushed_summary = if let Some(s) = summary {
+            self.block_summaries.push(s);
+            true
+        } else {
+            false
+        };
+
+        Ok(SimplexStateUndo {
+            prev_scalars,
+            prev_track_a,
+            prev_track_b,
+            prev_accounts,
+            prev_delegations,
+            prev_reserve_votes,
+            prev_certs,
+            prev_cert_owners,
+            prev_identities,
+            prev_dacme,
+            prev_l2_signers,
+            prev_committee_epochs,
+            prev_threshold_history,
+            added_fraud_slashes,
+            prev_staking_rewards,
+            prev_pending_syscalls,
+            prev_completed_receipts,
+            prev_pending_system_ops,
+            pushed_summary,
+        })
+    }
+
+    /// Permanently commits a finalized block's [`StateDelta`] onto `self` in `O(Δ log N)` and bounds
+    /// in-memory `block_summaries` (`MT-01`).
+    pub fn commit_finalized_state_delta(
+        &mut self,
+        delta: &StateDelta,
+        new_header_hash: Hash256,
+        summary: FinalizedBlockSummary,
+    ) -> Result<(), String> {
+        let _ = self.apply_state_delta_reversible(delta, new_header_hash, Some(summary))?;
+        if self.block_summaries.len() > MAX_BLOCK_SUMMARIES + RETENTION_PRUNE_BATCH {
+            let excess = self.block_summaries.len() - MAX_BLOCK_SUMMARIES;
+            self.block_summaries.drain(..excess);
+        }
+        Ok(())
     }
 
     /// Phase 2 of Commonware `simplex` block production (`RFC-002 §4.1`):
@@ -5581,12 +6017,26 @@ impl QuantumTrustChain {
         }
         self.height = seal_inputs.new_height;
         self.last_block_timestamp_ms = seal_inputs.timestamp_unix_ms;
+        let pending_syscalls_root = hash_digest_list(
+            b"QTN-PENDING-SYSCALLS-V3|",
+            &self
+                .pending_syscalls
+                .iter()
+                .map(QueuedThresholdSyscall::digest)
+                .collect::<Vec<_>>(),
+        );
+        let total_active_stake_uqtn = self.total_active_stake_uqtn();
+        let total_gas_supply = self.total_gas_supply;
         let delta = self.build_state_delta_from_dirty(dirty);
         Ok(PreparedSimplexBlock {
             seal_inputs,
             system_ops: drained_ops,
             simplex_view_round: None,
             delta,
+            pending_syscalls_root,
+            total_active_stake_uqtn,
+            total_gas_supply,
+            standalone_fallback_commitments: None,
         })
     }
 
@@ -5690,8 +6140,31 @@ impl QuantumTrustChain {
         candidate_txs: Vec<SignedPasskeyTx>,
         replay: Option<&FinalizedPublicBlock>,
         simplex_slot: Option<(u64, u64, Hash256, u64)>,
-        mut dirty_out: Option<&mut DirtyStateTracker>,
+        dirty_out: Option<&mut DirtyStateTracker>,
     ) -> Result<BlockSealInputs, String> {
+        self.execute_tx_block_stage123_inner(
+            proposer_account,
+            candidate_txs,
+            replay,
+            simplex_slot,
+            dirty_out,
+            None,
+        )
+    }
+
+    #[inline(never)]
+    fn execute_tx_block_stage123_inner(
+        &mut self,
+        proposer_account: AccountId,
+        candidate_txs: Vec<SignedPasskeyTx>,
+        replay: Option<&FinalizedPublicBlock>,
+        simplex_slot: Option<(u64, u64, Hash256, u64)>,
+        mut dirty_out: Option<&mut DirtyStateTracker>,
+        mut stage4_undo_out: Option<&mut Option<Stage4OverlayUndo>>,
+    ) -> Result<BlockSealInputs, String> {
+        if replay.is_none() && simplex_slot.is_none() {
+            self.check_unjournaled_mutation_before_step();
+        }
         let (new_height, timestamp_unix_ms, block_entropy) = match simplex_slot {
             Some((h, ts, ent, _)) => (h, ts, ent),
             None => self.next_block_slot(None, replay)?,
@@ -9169,47 +9642,131 @@ impl QuantumTrustChain {
         let rewards_delta = staged_rewards.detach();
 
         // Commit staged overlays atomically in O(|BlockMutations| log N)
-        let pending_mtc = smt_delta.apply(&mut self.cert_registry)?;
-        tx_dirty.mtc_entries.extend(pending_mtc);
-        accounts_delta.apply(&mut self.accounts);
-        delegations_delta.apply(&mut self.delegations);
-        cert_owners_delta.apply(&mut self.cert_owners);
-        identities_delta.apply(&mut self.identity_registry);
-        used_dacme_delta.apply(&mut self.used_dacme_attestations);
-        l2_signers_delta.apply(&mut self.l2_signers);
-        self.threshold_history = staged_history;
-        committee_epochs_delta.apply(&mut self.committee_epochs);
-        processed_fraud_delta.apply(&mut self.processed_fraud_proofs);
-        self.next_call_id = staged_next_call_id;
-        self.threshold_accounting = accounting;
-        self.gas_rate = staged_gas_rate;
-        self.emission_ema = staged_ema;
-        reserve_votes_delta.apply(&mut self.reserve_rate_votes);
-        self.total_gas_supply = staged_total_gas_supply;
-        self.cumulative_gas_minted = new_cum_gas_minted;
-        self.cumulative_gas_consumed = new_cum_gas_consumed;
-        self.cumulative_gas_refunded = new_cum_gas_refunded;
-        self.cumulative_slashed_uqtn = new_cum_slashed;
-        self.pending_syscalls = newly_queued_syscalls;
-        self.total_liquid_and_locked_supply_uqtn = settlement.new_total_supply;
-        self.cumulative_burned_uqtn = settlement.new_cum_burned;
-        rewards_delta.apply(&mut self.staking_rewards);
-        for rec in &delivered_receipts {
-            tx_dirty.receipts.insert(rec.call_id());
-            self.completed_receipts.insert(rec.call_id(), rec.clone());
-        }
-        while self.completed_receipts.len() > MAX_COMPLETED_RECEIPTS {
-            let Some(evicted_id) = self.completed_receipts.keys().copied().find(|id| {
-                !self
-                    .threshold_accounting
-                    .crls
-                    .values()
-                    .any(|v| v.call_id == *id)
-            }) else {
-                break;
-            };
-            self.completed_receipts.remove(&evicted_id);
-            tx_dirty.receipts.insert(evicted_id);
+        if let Some(undo_slot) = stage4_undo_out.as_deref_mut() {
+            let (pending_mtc, smt_undo) = smt_delta.apply_reversible(&mut self.cert_registry)?;
+            tx_dirty.mtc_entries.extend(pending_mtc);
+            let accounts_undo = accounts_delta.apply_reversible(&mut self.accounts);
+            let delegations_undo = delegations_delta.apply_reversible(&mut self.delegations);
+            let cert_owners_undo = cert_owners_delta.apply_reversible(&mut self.cert_owners);
+            let identities_undo = identities_delta.apply_reversible(&mut self.identity_registry);
+            let used_dacme_undo = used_dacme_delta.apply_reversible(&mut self.used_dacme_attestations);
+            let l2_signers_undo = l2_signers_delta.apply_reversible(&mut self.l2_signers);
+            let prev_history = std::mem::replace(&mut self.threshold_history, staged_history);
+            let committee_epochs_undo =
+                committee_epochs_delta.apply_reversible(&mut self.committee_epochs);
+            let processed_fraud_undo =
+                processed_fraud_delta.apply_reversible(&mut self.processed_fraud_proofs);
+            let prev_next_call_id = std::mem::replace(&mut self.next_call_id, staged_next_call_id);
+            let prev_accounting = std::mem::replace(&mut self.threshold_accounting, accounting);
+            let prev_gas_rate = std::mem::replace(&mut self.gas_rate, staged_gas_rate);
+            let prev_ema = std::mem::replace(&mut self.emission_ema, staged_ema);
+            let reserve_votes_undo =
+                reserve_votes_delta.apply_reversible(&mut self.reserve_rate_votes);
+            let prev_total_gas = std::mem::replace(&mut self.total_gas_supply, staged_total_gas_supply);
+            let prev_cum_minted = std::mem::replace(&mut self.cumulative_gas_minted, new_cum_gas_minted);
+            let prev_cum_consumed =
+                std::mem::replace(&mut self.cumulative_gas_consumed, new_cum_gas_consumed);
+            let prev_cum_refunded =
+                std::mem::replace(&mut self.cumulative_gas_refunded, new_cum_gas_refunded);
+            let prev_cum_slashed = std::mem::replace(&mut self.cumulative_slashed_uqtn, new_cum_slashed);
+            let prev_syscalls = std::mem::replace(&mut self.pending_syscalls, newly_queued_syscalls);
+            let prev_supply = std::mem::replace(
+                &mut self.total_liquid_and_locked_supply_uqtn,
+                settlement.new_total_supply,
+            );
+            let prev_cum_burned =
+                std::mem::replace(&mut self.cumulative_burned_uqtn, settlement.new_cum_burned);
+            let rewards_undo = rewards_delta.apply_reversible(&mut self.staking_rewards);
+            let mut prev_receipts = BTreeMap::new();
+            for rec in &delivered_receipts {
+                tx_dirty.receipts.insert(rec.call_id());
+                let old = self.completed_receipts.insert(rec.call_id(), rec.clone());
+                prev_receipts.entry(rec.call_id()).or_insert(old);
+            }
+            while self.completed_receipts.len() > MAX_COMPLETED_RECEIPTS {
+                let Some(evicted_id) = self.completed_receipts.keys().copied().find(|id| {
+                    !self
+                        .threshold_accounting
+                        .crls
+                        .values()
+                        .any(|v| v.call_id == *id)
+                }) else {
+                    break;
+                };
+                let old = self.completed_receipts.remove(&evicted_id);
+                prev_receipts.entry(evicted_id).or_insert(old);
+                tx_dirty.receipts.insert(evicted_id);
+            }
+            *undo_slot = Some(Stage4OverlayUndo {
+                smt_undo,
+                accounts_undo,
+                delegations_undo,
+                cert_owners_undo,
+                identities_undo,
+                used_dacme_undo,
+                l2_signers_undo,
+                prev_history,
+                committee_epochs_undo,
+                processed_fraud_undo,
+                prev_next_call_id,
+                prev_accounting,
+                prev_gas_rate,
+                prev_ema,
+                reserve_votes_undo,
+                prev_total_gas,
+                prev_cum_minted,
+                prev_cum_consumed,
+                prev_cum_refunded,
+                prev_cum_slashed,
+                prev_syscalls,
+                prev_supply,
+                prev_cum_burned,
+                rewards_undo,
+                prev_receipts,
+            });
+        } else {
+            let pending_mtc = smt_delta.apply(&mut self.cert_registry)?;
+            tx_dirty.mtc_entries.extend(pending_mtc);
+            accounts_delta.apply(&mut self.accounts);
+            delegations_delta.apply(&mut self.delegations);
+            cert_owners_delta.apply(&mut self.cert_owners);
+            identities_delta.apply(&mut self.identity_registry);
+            used_dacme_delta.apply(&mut self.used_dacme_attestations);
+            l2_signers_delta.apply(&mut self.l2_signers);
+            self.threshold_history = staged_history;
+            committee_epochs_delta.apply(&mut self.committee_epochs);
+            processed_fraud_delta.apply(&mut self.processed_fraud_proofs);
+            self.next_call_id = staged_next_call_id;
+            self.threshold_accounting = accounting;
+            self.gas_rate = staged_gas_rate;
+            self.emission_ema = staged_ema;
+            reserve_votes_delta.apply(&mut self.reserve_rate_votes);
+            self.total_gas_supply = staged_total_gas_supply;
+            self.cumulative_gas_minted = new_cum_gas_minted;
+            self.cumulative_gas_consumed = new_cum_gas_consumed;
+            self.cumulative_gas_refunded = new_cum_gas_refunded;
+            self.cumulative_slashed_uqtn = new_cum_slashed;
+            self.pending_syscalls = newly_queued_syscalls;
+            self.total_liquid_and_locked_supply_uqtn = settlement.new_total_supply;
+            self.cumulative_burned_uqtn = settlement.new_cum_burned;
+            rewards_delta.apply(&mut self.staking_rewards);
+            for rec in &delivered_receipts {
+                tx_dirty.receipts.insert(rec.call_id());
+                self.completed_receipts.insert(rec.call_id(), rec.clone());
+            }
+            while self.completed_receipts.len() > MAX_COMPLETED_RECEIPTS {
+                let Some(evicted_id) = self.completed_receipts.keys().copied().find(|id| {
+                    !self
+                        .threshold_accounting
+                        .crls
+                        .values()
+                        .any(|v| v.call_id == *id)
+                }) else {
+                    break;
+                };
+                self.completed_receipts.remove(&evicted_id);
+                tx_dirty.receipts.insert(evicted_id);
+            }
         }
         for pool in [
             self.validator_pool_account,
@@ -9808,6 +10365,10 @@ pub struct PreparedSimplexBlock {
     system_ops: Vec<SystemOp>,
     simplex_view_round: Option<u64>,
     delta: StateDelta,
+    pending_syscalls_root: Hash256,
+    total_active_stake_uqtn: u64,
+    total_gas_supply: u64,
+    standalone_fallback_commitments: Option<ExternalBlockCommitments>,
 }
 
 impl PreparedSimplexBlock {
@@ -9821,6 +10382,408 @@ impl PreparedSimplexBlock {
 
     pub fn prev_block_hash(&self) -> Hash256 {
         self.seal_inputs.prev_block_hash
+    }
+
+    /// Seals a speculatively prepared Simplex block without needing a cloned `QuantumTrustChain` (`MT-01`).
+    pub fn seal_standalone(
+        self,
+        chain_id: &str,
+        external_commitments: Option<ExternalBlockCommitments>,
+    ) -> Result<(FinalizedPublicBlock, StateDelta), String> {
+        let i = self.seal_inputs;
+        let system_ops = self.system_ops;
+        let commitments = match external_commitments.or(self.standalone_fallback_commitments) {
+            Some(c) => c,
+            None => return Err("MISSING_SIMPLEX_BLOCK_COMMITMENTS".into()),
+        };
+        let system_ops_root = compute_system_ops_root(&system_ops);
+        let tx_digests = block_tx_digests(i.new_height, &i.txs, i.gateway_fee.as_ref());
+        let tx_merkle_root = hash_digest_list(b"QTN-TX-ROOT-V3|", &tx_digests);
+        let receipts_root = hash_digest_list(
+            b"QTN-RECEIPTS-ROOT-V3|",
+            &i.delivered_receipts
+                .iter()
+                .map(ThresholdSyscallReceipt::digest)
+                .collect::<Vec<_>>(),
+        );
+        let view_round = self.simplex_view_round.unwrap_or(0);
+        let st = &i.settlement;
+        let pos_seal = ServiceStakedPosSeal {
+            proposer_account: i.proposer_account,
+            epoch: i.new_height / EPOCH_BLOCKS,
+            view_round,
+            total_active_stake_uqtn: self.total_active_stake_uqtn,
+            base_emission_uqtn: st.base_emission,
+        };
+        let accounting_root = FinalizedPublicBlock::compute_accounting_root(&BlockAccountingInputs {
+            pos_seal: &pos_seal,
+            tx_count: tx_digests.len(),
+            gas_minted: i.gas_minted,
+            gas_consumed: i.gas_consumed,
+            gas_mint_burned_uqtn: i.gas_mint_burned_uqtn,
+            insurance_overflow_burned_uqtn: st.insurance_overflow_burned_uqtn,
+            burned_uqtn: st.burned_uqtn,
+            burn_recycled_uqtn: st.burn_recycled_uqtn,
+            validator_pool_uqtn: st.validator_pool_uqtn,
+            signer_pool_uqtn: st.signer_pool_uqtn,
+            archive_pool_uqtn: st.archive_pool_uqtn,
+            treasury_pool_uqtn: st.treasury_pool_uqtn,
+            insurance_pool_uqtn: st.insurance_pool_uqtn,
+        });
+        let block_state_root = FinalizedPublicBlock::compute_state_root(&StateRootInputs {
+            chain_id,
+            height: i.new_height,
+            timestamp_unix_ms: i.timestamp_unix_ms,
+            prev_block_hash: &i.prev_block_hash,
+            state_root: &commitments.state_root,
+            block_mmb_root: &commitments.block_mmb_root,
+            ct_mmb_root: &commitments.ct_mmb_root,
+            tx_merkle_root: &tx_merkle_root,
+            pending_syscalls_root: &self.pending_syscalls_root,
+            receipts_root: &receipts_root,
+            total_supply_uqtn: st.new_total_supply,
+            cumulative_burned_uqtn: st.new_cum_burned,
+            total_gas_supply: self.total_gas_supply,
+            gas_mint_rate_uqtn: i.gas_mint_rate_uqtn,
+            reserve_rate_uqtn: i.reserve_rate_uqtn,
+            gas_refunded: i.gas_refunded,
+            emission_slots: i.emission_slots,
+            system_ops_root: &system_ops_root,
+            block_entropy: &i.block_entropy,
+            accounting_root: &accounting_root,
+        });
+        let fast_plane_finality_sig = ConsensusBlockSignature {
+            block_height: i.new_height,
+            view_round,
+            state_root: ByteArray::new(block_state_root),
+            signer_count: 0,
+            round1_commit_digest: ByteArray::new([0u8; 32]),
+            c_tilde: ByteArray::new(block_state_root),
+            w_commit: Vec::new(),
+            z_resp: Vec::new(),
+            purpose: ConsensusPurpose::BlockFinality as u8,
+        };
+        let blk = FinalizedPublicBlock {
+            chain_id: chain_id.to_string(),
+            height: i.new_height,
+            prev_block_hash: i.prev_block_hash,
+            state_root: commitments.state_root,
+            block_mmb_root: commitments.block_mmb_root,
+            ct_mmb_root: commitments.ct_mmb_root,
+            tx_merkle_root,
+            pending_syscalls_root: self.pending_syscalls_root,
+            receipts_root,
+            block_state_root,
+            tx_count: tx_digests.len(),
+            gas_minted: i.gas_minted,
+            gas_consumed: i.gas_consumed,
+            gas_mint_rate_uqtn: i.gas_mint_rate_uqtn,
+            reserve_rate_uqtn: i.reserve_rate_uqtn,
+            total_gas_supply: self.total_gas_supply,
+            gas_mint_burned_uqtn: i.gas_mint_burned_uqtn,
+            insurance_overflow_burned_uqtn: st.insurance_overflow_burned_uqtn,
+            burned_uqtn: st.burned_uqtn,
+            burn_recycled_uqtn: st.burn_recycled_uqtn,
+            validator_pool_uqtn: st.validator_pool_uqtn,
+            signer_pool_uqtn: st.signer_pool_uqtn,
+            archive_pool_uqtn: st.archive_pool_uqtn,
+            treasury_pool_uqtn: st.treasury_pool_uqtn,
+            insurance_pool_uqtn: st.insurance_pool_uqtn,
+            total_supply_uqtn: st.new_total_supply,
+            cumulative_burned_uqtn: st.new_cum_burned,
+            pos_seal,
+            fast_plane_finality_sig,
+            delivered_receipts: i.delivered_receipts,
+            timestamp_unix_ms: i.timestamp_unix_ms,
+            gas_refunded: i.gas_refunded,
+            emission_slots: i.emission_slots,
+            txs: i.txs,
+            system_ops,
+            system_ops_root,
+            gateway_fee: i.gateway_fee,
+            block_entropy: i.block_entropy,
+        };
+        Ok((blk, self.delta))
+    }
+}
+
+struct Stage4OverlayUndo {
+    smt_undo: crate::mtc_plants::CertRegistryUndo,
+    accounts_undo: crate::mtc_plants::OverlayMapDelta<AccountId, PasskeyAccountState>,
+    delegations_undo: crate::mtc_plants::OverlayMapDelta<(AccountId, AccountId), u64>,
+    cert_owners_undo: crate::mtc_plants::OverlayMapDelta<Vec<u8>, AccountId>,
+    identities_undo: crate::mtc_plants::OverlayMapDelta<String, IdentityRegistration>,
+    used_dacme_undo: crate::mtc_plants::OverlayMapDelta<Hash256, u64>,
+    l2_signers_undo: crate::mtc_plants::OverlayMapDelta<AccountId, L2SignerRegistration>,
+    prev_history: crate::threshold_history::History,
+    committee_epochs_undo:
+        crate::mtc_plants::OverlayMapDelta<ThresholdKeySlot, CommitteeEpochState>,
+    processed_fraud_undo:
+        crate::mtc_plants::OverlaySetDelta<(ThresholdKeySlot, u64, u32, AccountId)>,
+    prev_next_call_id: u64,
+    prev_accounting: crate::threshold::Accounting,
+    prev_gas_rate: GasRateState,
+    prev_ema: EmissionEmaState,
+    reserve_votes_undo: crate::mtc_plants::OverlayMapDelta<AccountId, u64>,
+    prev_total_gas: u64,
+    prev_cum_minted: u64,
+    prev_cum_consumed: u64,
+    prev_cum_refunded: u64,
+    prev_cum_slashed: u64,
+    prev_syscalls: Vec<QueuedThresholdSyscall>,
+    prev_supply: u64,
+    prev_cum_burned: u64,
+    rewards_undo: crate::mtc_plants::RewardLedgerUndo,
+    prev_receipts: BTreeMap<u64, Option<ThresholdSyscallReceipt>>,
+}
+
+impl Stage4OverlayUndo {
+    fn rollback(self, c: &mut QuantumTrustChain) {
+        self.smt_undo.rollback(&mut c.cert_registry);
+        self.accounts_undo.apply(&mut c.accounts);
+        self.delegations_undo.apply(&mut c.delegations);
+        self.cert_owners_undo.apply(&mut c.cert_owners);
+        self.identities_undo.apply(&mut c.identity_registry);
+        self.used_dacme_undo.apply(&mut c.used_dacme_attestations);
+        self.l2_signers_undo.apply(&mut c.l2_signers);
+        c.threshold_history = self.prev_history;
+        self.committee_epochs_undo.apply(&mut c.committee_epochs);
+        self.processed_fraud_undo
+            .apply(&mut c.processed_fraud_proofs);
+        c.next_call_id = self.prev_next_call_id;
+        c.threshold_accounting = self.prev_accounting;
+        c.gas_rate = self.prev_gas_rate;
+        c.emission_ema = self.prev_ema;
+        self.reserve_votes_undo.apply(&mut c.reserve_rate_votes);
+        c.total_gas_supply = self.prev_total_gas;
+        c.cumulative_gas_minted = self.prev_cum_minted;
+        c.cumulative_gas_consumed = self.prev_cum_consumed;
+        c.cumulative_gas_refunded = self.prev_cum_refunded;
+        c.cumulative_slashed_uqtn = self.prev_cum_slashed;
+        c.pending_syscalls = self.prev_syscalls;
+        c.total_liquid_and_locked_supply_uqtn = self.prev_supply;
+        c.cumulative_burned_uqtn = self.prev_cum_burned;
+        self.rewards_undo.rollback(&mut c.staking_rewards);
+        for (cid, opt) in self.prev_receipts {
+            match opt {
+                Some(rec) => {
+                    c.completed_receipts.insert(cid, rec);
+                }
+                None => {
+                    c.completed_receipts.remove(&cid);
+                }
+            }
+        }
+    }
+}
+
+struct SimplexScalarUndo {
+    height: u64,
+    last_block_timestamp_ms: u64,
+    last_block_header_hash: Hash256,
+    total_liquid_and_locked_supply_uqtn: u64,
+    cumulative_burned_uqtn: u64,
+    cumulative_slashed_uqtn: u64,
+    total_gas_supply: u64,
+    cumulative_gas_minted: u64,
+    cumulative_gas_consumed: u64,
+    cumulative_gas_refunded: u64,
+    gas_rate: GasRateState,
+    emission_ema: EmissionEmaState,
+    validator_carry_uqtn: u64,
+    signer_carry_uqtn: u64,
+    next_call_id: u64,
+    threshold_accounting: crate::threshold::Accounting,
+    next_bundle_id: u64,
+    cert_block_height: u64,
+    cert_active_count: u64,
+    cert_revoked_count: u64,
+}
+
+/// Reversible `O(Δ)` undo token returned by [`QuantumTrustChain::apply_state_delta_reversible`] (`MT-01`).
+pub struct SimplexStateUndo {
+    prev_scalars: SimplexScalarUndo,
+    prev_track_a: u64,
+    prev_track_b: u64,
+    prev_accounts: BTreeMap<AccountId, Option<PasskeyAccountState>>,
+    prev_delegations: BTreeMap<(AccountId, AccountId), Option<u64>>,
+    prev_reserve_votes: BTreeMap<AccountId, Option<u64>>,
+    prev_certs: BTreeMap<Hash256, (Option<CtCertRecord>, Option<String>)>,
+    prev_cert_owners: BTreeMap<Vec<u8>, Option<AccountId>>,
+    prev_identities: BTreeMap<String, Option<IdentityRegistration>>,
+    prev_dacme: BTreeMap<Hash256, Option<u64>>,
+    prev_l2_signers: BTreeMap<AccountId, Option<L2SignerRegistration>>,
+    prev_committee_epochs: BTreeMap<ThresholdKeySlot, Option<CommitteeEpochState>>,
+    prev_threshold_history: crate::threshold_history::History,
+    added_fraud_slashes: Vec<(ThresholdKeySlot, u64, u32, AccountId)>,
+    prev_staking_rewards: BTreeMap<AccountId, Option<StakingRewardBalance>>,
+    prev_pending_syscalls: Vec<QueuedThresholdSyscall>,
+    prev_completed_receipts: BTreeMap<u64, Option<ThresholdSyscallReceipt>>,
+    prev_pending_system_ops: Vec<SystemOp>,
+    pushed_summary: bool,
+}
+
+impl SimplexStateUndo {
+    pub fn rollback(self, c: &mut QuantumTrustChain) {
+        if self.pushed_summary {
+            c.block_summaries.pop();
+        }
+        c.cert_registry
+            .mtc_logs
+            .current_log_mut(MtcCaTrack::TrackAPublicWebPki)
+            .truncate_to_size(self.prev_track_a)
+            .expect("in-memory Track A MTC log rollback must succeed");
+        c.cert_registry
+            .mtc_logs
+            .current_log_mut(MtcCaTrack::TrackBSovereignAgent)
+            .truncate_to_size(self.prev_track_b)
+            .expect("in-memory Track B MTC log rollback must succeed");
+        for (id, opt) in self.prev_accounts {
+            match opt {
+                Some(v) => {
+                    c.accounts.insert(id, v);
+                }
+                None => {
+                    c.accounts.remove(&id);
+                }
+            }
+        }
+        for (pair, opt) in self.prev_delegations {
+            match opt {
+                Some(v) => {
+                    c.delegations.insert(pair, v);
+                }
+                None => {
+                    c.delegations.remove(&pair);
+                }
+            }
+        }
+        for (v, opt) in self.prev_reserve_votes {
+            match opt {
+                Some(r) => {
+                    c.reserve_rate_votes.insert(v, r);
+                }
+                None => {
+                    c.reserve_rate_votes.remove(&v);
+                }
+            }
+        }
+        for (k, (old_rec, old_rev)) in self.prev_certs {
+            match old_rec {
+                Some(rec) => {
+                    c.cert_registry.records.insert(k, rec);
+                }
+                None => {
+                    c.cert_registry.records.remove(&k);
+                }
+            }
+            match old_rev {
+                Some(dt) => {
+                    c.cert_registry.revocation_dates.insert(k, dt);
+                }
+                None => {
+                    c.cert_registry.revocation_dates.remove(&k);
+                }
+            }
+        }
+        for (s, opt) in self.prev_cert_owners {
+            match opt {
+                Some(o) => {
+                    c.cert_owners.insert(s, o);
+                }
+                None => {
+                    c.cert_owners.remove(&s);
+                }
+            }
+        }
+        for (uri, opt) in self.prev_identities {
+            match opt {
+                Some(reg) => {
+                    c.identity_registry.insert(uri, reg);
+                }
+                None => {
+                    c.identity_registry.remove(&uri);
+                }
+            }
+        }
+        for (d, opt) in self.prev_dacme {
+            match opt {
+                Some(exp) => {
+                    c.used_dacme_attestations.insert(d, exp);
+                }
+                None => {
+                    c.used_dacme_attestations.remove(&d);
+                }
+            }
+        }
+        for (id, opt) in self.prev_l2_signers {
+            match opt {
+                Some(reg) => {
+                    c.l2_signers.insert(id, reg);
+                }
+                None => {
+                    c.l2_signers.remove(&id);
+                }
+            }
+        }
+        for (slot, opt) in self.prev_committee_epochs {
+            match opt {
+                Some(st) => {
+                    c.committee_epochs.insert(slot, st);
+                }
+                None => {
+                    c.committee_epochs.remove(&slot);
+                }
+            }
+        }
+        c.threshold_history = self.prev_threshold_history;
+        for item in self.added_fraud_slashes {
+            c.processed_fraud_proofs.remove(&item);
+        }
+        for (acct, opt) in self.prev_staking_rewards {
+            match opt {
+                Some(bal) => {
+                    c.staking_rewards.pending.insert(acct, bal);
+                }
+                None => {
+                    c.staking_rewards.pending.remove(&acct);
+                }
+            }
+        }
+        c.pending_syscalls = self.prev_pending_syscalls;
+        for (cid, opt) in self.prev_completed_receipts {
+            match opt {
+                Some(rec) => {
+                    c.completed_receipts.insert(cid, rec);
+                }
+                None => {
+                    c.completed_receipts.remove(&cid);
+                }
+            }
+        }
+        c.pending_system_ops = self.prev_pending_system_ops;
+
+        let s = self.prev_scalars;
+        c.height = s.height;
+        c.last_block_timestamp_ms = s.last_block_timestamp_ms;
+        c.last_block_header_hash = s.last_block_header_hash;
+        c.total_liquid_and_locked_supply_uqtn = s.total_liquid_and_locked_supply_uqtn;
+        c.cumulative_burned_uqtn = s.cumulative_burned_uqtn;
+        c.cumulative_slashed_uqtn = s.cumulative_slashed_uqtn;
+        c.total_gas_supply = s.total_gas_supply;
+        c.cumulative_gas_minted = s.cumulative_gas_minted;
+        c.cumulative_gas_consumed = s.cumulative_gas_consumed;
+        c.cumulative_gas_refunded = s.cumulative_gas_refunded;
+        c.gas_rate = s.gas_rate;
+        c.emission_ema = s.emission_ema;
+        c.staking_rewards.validator_carry_uqtn = s.validator_carry_uqtn;
+        c.staking_rewards.signer_carry_uqtn = s.signer_carry_uqtn;
+        c.next_call_id = s.next_call_id;
+        c.threshold_accounting = s.threshold_accounting;
+        c.next_bundle_id = s.next_bundle_id;
+        c.cert_registry.block_height = s.cert_block_height;
+        c.cert_registry
+            .sync_counts_to(s.cert_active_count, s.cert_revoked_count);
     }
 }
 

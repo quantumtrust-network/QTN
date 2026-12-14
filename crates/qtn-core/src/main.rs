@@ -1,4 +1,4 @@
-use fips204::ml_dsa_65;
+use fips204::{ml_dsa_44, ml_dsa_65};
 use fips204::traits::{KeyGen, SerDes};
 use p256::ecdsa::SigningKey as P256SigningKey;
 use qtn_core::acme_server::{
@@ -11,7 +11,7 @@ use qtn_core::chain_kernel::{
 };
 use qtn_core::mtc_plants::{
     assemble_landmark_relative_mtc_x509_der, assemble_standalone_mtc_x509_der,
-    build_unsigned_mtc_ca_certificate_der, sign_cosigned_subtree_mldsa65, verify_mtc_certificate,
+    build_unsigned_mtc_ca_certificate_der, sign_cosigned_subtree_mldsa44, verify_mtc_certificate,
     CosignedSubtree, MtcAuthMode, MtcCaCertificateParams, MtcCaTrack, MtcCosignerPolicy,
     MtcCosignerSigAlg, MtcCosignature, MtcLogEntry, MtcVerifierContext, TbsCertLogEntryParams,
     TrustAnchorId, TrustedCosignerKey, DER_ALG_ID_ML_DSA_65, MTC_MIN_SERIAL, QTN_DEFAULT_PEN,
@@ -106,10 +106,12 @@ fn export_quantumtrust_webpki_and_mtc_artifacts() {
     let now_unix = unix_now_secs();
     let track_a = MtcCaTrack::TrackAPublicWebPki;
     let ca_id = track_a.ca_id(QTN_DEFAULT_PEN);
-    let (ca_pk, ca_sk) = keygen_ml_dsa_65(&mut rng);
+    let mut ca_seed = [0u8; 32];
+    rng.fill(&mut ca_seed);
+    let (ca_pk, ca_sk) = ml_dsa_44::KG::keygen_from_seed(&ca_seed);
     let ca_der = build_unsigned_mtc_ca_certificate_der(&MtcCaCertificateParams {
         ca_id: ca_id.clone(),
-        cosigner_alg: MtcCosignerSigAlg::MlDsa65,
+        cosigner_alg: MtcCosignerSigAlg::MlDsa44,
         cosigner_public_key: ca_pk.into_bytes().to_vec(),
         serial_number: 1,
         not_before_unix: now_unix.saturating_sub(86_400),
@@ -118,8 +120,12 @@ fn export_quantumtrust_webpki_and_mtc_artifacts() {
         max_serial: TRACK_A_MAX_SERIAL,
     })
     .expect("build unsigned MTC CA cert");
-    let (m1_pk, m1_sk) = keygen_ml_dsa_65(&mut rng);
-    let (m2_pk, m2_sk) = keygen_ml_dsa_65(&mut rng);
+    let mut m1_seed = [0u8; 32];
+    let mut m2_seed = [0u8; 32];
+    rng.fill(&mut m1_seed);
+    rng.fill(&mut m2_seed);
+    let (m1_pk, m1_sk) = ml_dsa_44::KG::keygen_from_seed(&m1_seed);
+    let (m2_pk, m2_sk) = ml_dsa_44::KG::keygen_from_seed(&m2_seed);
     let m1_id = TrustAnchorId::from_arc_list(&[56_556, 1]).unwrap();
     let m2_id = TrustAnchorId::from_arc_list(&[56_557, 1]).unwrap();
     let active_spki_der = encode_spki_ml_dsa_65(&active_pk);
@@ -154,7 +160,7 @@ fn export_quantumtrust_webpki_and_mtc_artifacts() {
             for (cid, sk) in [(&ca_id, &ca_sk), (&m1_id, &m1_sk), (&m2_id, &m2_sk)] {
                 let mut target = sub.clone();
                 target.cosigner_id = cid.clone();
-                let sig = sign_cosigned_subtree_mldsa65(sk, &target)?;
+                let sig = sign_cosigned_subtree_mldsa44(sk, &target)?;
                 out.push(MtcCosignature {
                     cosigner_id: cid.clone(),
                     signature: sig.into(),
@@ -219,14 +225,14 @@ fn export_quantumtrust_webpki_and_mtc_artifacts() {
             cosigner_id: m1_id,
             operator_org_id: "mirror-eu-1.example".into(),
             is_ca_cosigner: false,
-            sig_alg: MtcCosignerSigAlg::MlDsa65,
+            sig_alg: MtcCosignerSigAlg::MlDsa44,
             public_key_bytes: m1_pk.into_bytes().to_vec(),
         },
         TrustedCosignerKey {
             cosigner_id: m2_id,
             operator_org_id: "mirror-us-1.example".into(),
             is_ca_cosigner: false,
-            sig_alg: MtcCosignerSigAlg::MlDsa65,
+            sig_alg: MtcCosignerSigAlg::MlDsa44,
             public_key_bytes: m2_pk.into_bytes().to_vec(),
         },
     ];

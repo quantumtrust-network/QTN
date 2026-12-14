@@ -472,10 +472,15 @@ pub(crate) fn verify_finalization(
     )
 }
 
+#[derive(Clone, Copy, Debug)]
+struct BlockAnchorMeta {
+    height: u64,
+    last_block_timestamp_ms: u64,
+}
+
 struct CachedBlock {
     simplex_block: QtnSimplexBlock,
     ledger_block: FinalizedPublicBlock,
-    post_snapshot: ChainLedgerSnapshot,
     state_delta: StateDelta,
 }
 
@@ -484,7 +489,6 @@ pub(crate) struct PendingProposal {
     proposer_account: AccountId,
     entropy: [u8; 32],
     accepted_txs: Vec<SignedPasskeyTx>,
-    chain: Box<QuantumTrustChain>,
     prepared: PreparedSimplexBlock,
 }
 
@@ -511,8 +515,9 @@ pub struct QtnConsensusState {
     pub template: Arc<QtnGenesisTemplate>,
     pub scheme: MlDsa65SimplexScheme,
     pub genesis_digest: Sha256Digest,
-    /// Post-state snapshot for `genesis_digest` and every verified candidate/finalized digest.
-    snapshots: BTreeMap<Sha256Digest, ChainLedgerSnapshot>,
+    /// Lightweight 16-byte `(height, last_block_timestamp_ms)` anchor for `genesis_digest` and
+    /// every verified candidate/finalized digest (`MT-01`: zero full-state snapshot copies).
+    snapshots: BTreeMap<Sha256Digest, BlockAnchorMeta>,
     /// Verified block cache keyed by [`QtnSimplexBlock::digest`].
     verified_blocks: BTreeMap<Sha256Digest, CachedBlock>,
     /// Raw blocks received over `CH_BACKFILL` awaiting verification or parent resolution.
@@ -552,8 +557,8 @@ pub struct QtnConsensusState {
     sync_suppressed: u32,
     sync_peer_cursor: usize,
     highest_announced_height: u64,
-    /// Latest canonical finalized snapshot.
-    canonical_snapshot: Arc<ChainLedgerSnapshot>,
+    /// Single authoritative finalized ledger state machine (`MT-01`: mutated incrementally in `O(Δ)`).
+    canonical_chain: Box<QuantumTrustChain>,
     /// Attributable Simplex equivocation evidence extracted from `Activity` reports.
     equivocations: Vec<(MlDsa65PublicKey, SigningFraudEvidence)>,
     /// Waiters triggered whenever `finalized_log.len()` reaches or exceeds target count.
@@ -583,9 +588,17 @@ fn transient_proposal_error(err: &str) -> bool {
 impl QtnConsensusState {
     pub fn new(template: QtnGenesisTemplate, scheme: MlDsa65SimplexScheme) -> Self {
         let genesis_digest = template.genesis_digest();
+        let canonical_chain = template
+            .instantiate_chain(&template.genesis_snapshot)
+            .expect("valid QtnGenesisTemplate snapshot");
         let mut snapshots = BTreeMap::new();
-        snapshots.insert(genesis_digest, template.genesis_snapshot.clone());
-        let canonical_snapshot = template.genesis_snapshot.clone();
+        snapshots.insert(
+            genesis_digest,
+            BlockAnchorMeta {
+                height: canonical_chain.height,
+                last_block_timestamp_ms: canonical_chain.last_block_timestamp_ms,
+            },
+        );
         let mut entropy_key = Zeroizing::new([0u8; 32]);
         match scheme.signing_key() {
             Some(sk) => {
@@ -621,7 +634,7 @@ impl QtnConsensusState {
             sync_suppressed: 0,
             sync_peer_cursor: 0,
             highest_announced_height: 0,
-            canonical_snapshot: Arc::new(canonical_snapshot),
+            canonical_chain,
             equivocations: Vec::new(),
             finality_waiters: Vec::new(),
             last_storage_commit: None,
@@ -642,48 +655,46 @@ impl QtnConsensusState {
         true
     }
 
-    /// Returns a clone of the current canonical finalized snapshot.
+    /// Exports a full `ChainLedgerSnapshot` on demand for explicit checkpointing/tests (`MT-01`).
     pub fn canonical_snapshot(&self) -> ChainLedgerSnapshot {
-        (*self.canonical_snapshot).clone()
+        self.canonical_chain
+            .try_export_ledger_snapshot()
+            .expect("canonical_chain snapshot export failed")
+    }
+
+    /// Fallible full snapshot export propagating serialization errors (`MT-01`).
+    pub fn try_canonical_snapshot(&self) -> Result<ChainLedgerSnapshot, String> {
+        self.canonical_chain.try_export_ledger_snapshot()
     }
 
     /// Lightweight status snapshot for `/rpc/status` without cloning `ChainLedgerSnapshot`.
     pub fn status_summary(&self) -> ConsensusStatusSummary {
         ConsensusStatusSummary {
-            chain_id: self.canonical_snapshot.chain_id.clone(),
-            height: self.canonical_snapshot.height,
+            chain_id: self.canonical_chain.chain_id.clone(),
+            height: self.canonical_chain.height,
             finalized_count: self.finalized_total,
-            last_block_header_hash: *self.canonical_snapshot.last_block_header_hash,
-            total_supply_uqtn: self.canonical_snapshot.total_liquid_and_locked_supply_uqtn,
-            total_gas_supply: self.canonical_snapshot.total_gas_supply,
+            last_block_header_hash: self.canonical_chain.last_block_header_hash,
+            total_supply_uqtn: self.canonical_chain.total_liquid_and_locked_supply_uqtn,
+            total_gas_supply: self.canonical_chain.total_gas_supply,
             observed_equivocations: self.equivocations.len(),
             last_storage_commit: self.last_storage_commit.clone(),
         }
     }
 
-    /// Single-account lookup for `/rpc/account/{id}` without cloning `ChainLedgerSnapshot`.
+    /// `O(log A)` single-account lookup for `/rpc/account/{id}` without cloning `ChainLedgerSnapshot`.
     pub fn account_state(&self, id: AccountId) -> Option<PasskeyAccountState> {
-        self.canonical_snapshot
-            .accounts
-            .iter()
-            .find(|a| a.account_id == id)
-            .cloned()
+        self.canonical_chain.accounts.get(&id).cloned()
     }
 
     /// Verifies Passkey signature/nonce/ratchet rules for `tx` against the sender account alone,
     /// avoiding a full `ChainLedgerSnapshot` clone on every `POST /rpc/tx`.
     pub fn verify_passkey_tx(&self, tx: &SignedPasskeyTx) -> Result<(), String> {
         let mut sender_only = BTreeMap::new();
-        if let Some(acct) = self
-            .canonical_snapshot
-            .accounts
-            .iter()
-            .find(|a| a.account_id == tx.sender)
-        {
+        if let Some(acct) = self.canonical_chain.accounts.get(&tx.sender) {
             sender_only.insert(tx.sender, acct.clone());
         }
         QuantumTrustChain::verify_passkey_auth_on(
-            &self.canonical_snapshot.chain_id,
+            &self.canonical_chain.chain_id,
             &sender_only,
             tx,
         )
@@ -805,16 +816,69 @@ impl QtnConsensusState {
     /// `anchor_digest` is the Simplex digest of the finalized block the checkpoint was taken at;
     /// it becomes the finalized ancestor that later blocks are verified and committed on top of.
     pub fn restore_checkpoint(&mut self, anchor_digest: Sha256Digest, snap: ChainLedgerSnapshot) {
-        let restored_height = snap.height;
+        let restored_chain = self
+            .template
+            .instantiate_chain(&snap)
+            .expect("restore_checkpoint failed to instantiate chain");
+        let restored_height = restored_chain.height;
+        let restored_ts = restored_chain.last_block_timestamp_ms;
         self.snapshots.retain(|d, _| *d == anchor_digest);
-        self.snapshots.insert(anchor_digest, snap.clone());
+        self.snapshots.insert(
+            anchor_digest,
+            BlockAnchorMeta {
+                height: restored_height,
+                last_block_timestamp_ms: restored_ts,
+            },
+        );
         self.finalized_digests.clear();
         self.finalized_digests.insert(anchor_digest);
         self.tip_digest = anchor_digest;
         self.tip_epoch = 0;
         self.tip_view = 0;
         self.finalized_total = usize::try_from(restored_height).unwrap_or(usize::MAX);
-        self.canonical_snapshot = Arc::new(snap);
+        self.canonical_chain = restored_chain;
+    }
+
+    /// Temporarily steps `self.canonical_chain` forward from `self.tip_digest` along `0..k`
+    /// unfinalized verified ancestors to `parent_digest` in `O(Δ log N)`, executes `f`, and
+    /// unconditionally rolls back to `self.tip_digest` (`MT-01`).
+    fn with_parent_chain<R>(
+        &mut self,
+        parent_digest: Sha256Digest,
+        f: impl FnOnce(&mut QuantumTrustChain) -> Result<R, String>,
+    ) -> Result<R, String> {
+        let mut path = Vec::new();
+        let mut cursor = parent_digest;
+        while cursor != self.tip_digest {
+            let cached = self
+                .verified_blocks
+                .get(&cursor)
+                .ok_or("MISSING_PARENT_SNAPSHOT")?;
+            let p_next = Sha256Digest::from(*cached.simplex_block.parent_digest);
+            path.push((
+                cached.state_delta.clone(),
+                cached.ledger_block.header_hash(),
+            ));
+            cursor = p_next;
+        }
+        path.reverse();
+        let mut undos = Vec::with_capacity(path.len());
+        for (delta, hh) in &path {
+            match self.canonical_chain.apply_state_delta_reversible(delta, *hh, None) {
+                Ok(u) => undos.push(u),
+                Err(e) => {
+                    for prev_u in undos.into_iter().rev() {
+                        prev_u.rollback(&mut self.canonical_chain);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        let res = f(&mut self.canonical_chain);
+        for u in undos.into_iter().rev() {
+            u.rollback(&mut self.canonical_chain);
+        }
+        res
     }
 
     fn proposer_account_for(&self, leader: &MlDsa65PublicKey) -> AccountId {
@@ -905,7 +969,7 @@ impl QtnConsensusState {
     /// Returns the height to send a forward `RequestFinalized` from, or `None` while an identical
     /// request is outstanding (it is re-sent after [`SYNC_RETRY_AFTER`] suppressed triggers).
     fn next_sync_request(&mut self) -> Option<u64> {
-        let from_height = self.canonical_snapshot.height.saturating_add(1);
+        let from_height = self.canonical_chain.height.saturating_add(1);
         if self.sync_requested == Some(from_height) && self.sync_suppressed < SYNC_RETRY_AFTER {
             self.sync_suppressed += 1;
             return None;
@@ -956,7 +1020,7 @@ impl QtnConsensusState {
     fn retry_sync_after_bad_batch(&mut self) -> Option<u64> {
         self.sync_requested = None;
         self.sync_suppressed = 0;
-        if self.highest_announced_height > self.canonical_snapshot.height
+        if self.highest_announced_height > self.canonical_chain.height
             || !self.deferred_finalizations.is_empty()
         {
             self.next_sync_request()
@@ -971,103 +1035,169 @@ impl QtnConsensusState {
         state: &Mutex<Self>,
         cmd: qtn_core::threshold::Command,
     ) -> Result<bool, String> {
-        let (snap, master) = {
+        enum PreflightContext {
+            SelfTest {
+                chain_id: String,
+                height: u64,
+                accounting: qtn_core::threshold::Accounting,
+                committee: qtn_core::committee::CommitteeEpochState,
+                regs: BTreeMap<AccountId, qtn_core::committee::L2SignerRegistration>,
+            },
+            Order {
+                height: u64,
+                call: qtn_core::chain_kernel::QueuedThresholdSyscall,
+                committee: qtn_core::committee::CommitteeEpochState,
+                registrations: BTreeMap<AccountId, qtn_core::committee::L2SignerRegistration>,
+                accounting: qtn_core::threshold::Accounting,
+                tbs: Option<Vec<u8>>,
+            },
+        }
+
+        let (expected_tip, master, preflight_ctx) = {
             let st = state.lock().map_err(|_| "consensus unavailable")?;
             if !st.may_enqueue(&cmd)? {
                 return Ok(false);
             }
-            (
-                Arc::clone(&st.canonical_snapshot),
-                Arc::clone(&st.template.vetkd_mpk),
-            )
-        };
-        let height = snap.height.checked_add(1).ok_or("height overflow")?;
-        let bonded: BTreeSet<_> = snap
-            .accounts
-            .iter()
-            .filter(|a| a.locked_bond_uqtn >= qtn_core::chain_kernel::MIN_L2_SIGNER_BOND_UQTN)
-            .map(|a| a.account_id)
-            .collect();
-        let eligible = |(id, mut reg): (AccountId, qtn_core::committee::L2SignerRegistration)| {
-            reg.active &= bonded.contains(&id);
-            (id, reg)
-        };
-        if let qtn_core::threshold::Action::AuthorizeCommitteeSelfTest { grant } = &cmd.action {
-            let slot = grant.target.slot;
-            if cmd.call_id != 0
-                || snap.pending_syscalls.iter().any(|q| {
-                    q.execution()
-                        .and_then(|e| e.self_test.as_ref())
-                        .is_some_and(|t| t.slot == slot)
-                })
-            {
-                return Err("invalid or duplicate ceremony grant".into());
-            }
-            let (_, state) = snap
-                .committee_epochs
-                .iter()
-                .find(|(s, _)| *s == slot)
-                .ok_or("missing committee")?;
-            let regs = snap.l2_signers.iter().cloned().map(eligible).collect();
-            grant.verify(
-                &snap.chain_id,
-                height,
-                &snap.threshold_accounting,
-                state,
-                &regs,
-                &master,
-            )?;
-        } else {
-            let call = snap
-                .pending_syscalls
-                .iter()
-                .find(|c| c.call_id() == cmd.call_id)
-                .ok_or("unknown threshold order")?;
-            let e = call.execution().ok_or("inactive threshold order")?;
-            let slot = e.context.key_slot;
-            let (_, committee) = snap
-                .committee_epochs
-                .iter()
-                .find(|(s, _)| *s == slot)
-                .ok_or("inactive committee")?;
-            let projected = e
-                .self_test
-                .as_ref()
-                .map(|test| qtn_core::threshold::candidate(committee, test.rotation, height))
-                .transpose()?;
-            let committee = projected.as_ref().unwrap_or(committee);
-            let members: BTreeSet<_> = committee.members.values().copied().collect();
-            let registrations = snap
-                .l2_signers
-                .iter()
-                .filter(|(k, _)| members.contains(k))
-                .cloned()
-                .map(eligible)
-                .collect();
-            let roster = qtn_core::threshold::Roster {
-                state: committee,
-                registrations: &registrations,
+            let c = &st.canonical_chain;
+            let height = c.height.checked_add(1).ok_or("height overflow")?;
+            let eligible_reg = |id: AccountId, mut reg: qtn_core::committee::L2SignerRegistration| {
+                let bonded = c
+                    .accounts
+                    .get(&id)
+                    .is_some_and(|a| a.locked_bond_uqtn >= qtn_core::chain_kernel::MIN_L2_SIGNER_BOND_UQTN);
+                reg.active &= bonded;
+                (id, reg)
             };
 
-            let mut tbs = None;
-            if let (Some(crl), qtn_core::threshold::Action::DeliverSigningReceipt { .. }) =
-                (&e.crl, &cmd.action)
+            let ctx = if let qtn_core::threshold::Action::AuthorizeCommitteeSelfTest { grant } =
+                &cmd.action
             {
-                let entries =
-                    crl.entries_from_snapshot(&snap.smt_snapshot, e.context.enqueued_height)?;
-                tbs = Some(crl.reconstruct(&entries)?);
+                let slot = grant.target.slot;
+                if cmd.call_id != 0
+                    || c.pending_syscalls.iter().any(|q| {
+                        q.execution()
+                            .and_then(|e| e.self_test.as_ref())
+                            .is_some_and(|t| t.slot == slot)
+                    })
+                {
+                    return Err("invalid or duplicate ceremony grant".into());
+                }
+                let committee = c
+                    .committee_epochs
+                    .get(&slot)
+                    .cloned()
+                    .ok_or("missing committee")?;
+                let regs = c
+                    .l2_signers
+                    .iter()
+                    .map(|(&id, r)| eligible_reg(id, r.clone()))
+                    .collect();
+                PreflightContext::SelfTest {
+                    chain_id: c.chain_id.clone(),
+                    height,
+                    accounting: c.threshold_accounting.clone(),
+                    committee,
+                    regs,
+                }
+            } else {
+                let call = c
+                    .pending_syscalls
+                    .iter()
+                    .find(|q| q.call_id() == cmd.call_id)
+                    .cloned()
+                    .ok_or("unknown threshold order")?;
+                let e = call.execution().ok_or("inactive threshold order")?;
+                let slot = e.context.key_slot;
+                let base_comm = c
+                    .committee_epochs
+                    .get(&slot)
+                    .ok_or("inactive committee")?;
+                let projected = e
+                    .self_test
+                    .as_ref()
+                    .map(|test| qtn_core::threshold::candidate(base_comm, test.rotation, height))
+                    .transpose()?;
+                let committee = projected.unwrap_or_else(|| base_comm.clone());
+                let members: BTreeSet<_> = committee.members.values().copied().collect();
+                let registrations = c
+                    .l2_signers
+                    .iter()
+                    .filter(|(k, _)| members.contains(k))
+                    .map(|(&id, r)| eligible_reg(id, r.clone()))
+                    .collect();
+                let mut tbs = None;
+                if let (Some(crl), qtn_core::threshold::Action::DeliverSigningReceipt { .. }) =
+                    (&e.crl, &cmd.action)
+                {
+                    let entries = qtn_core::orders::CrlOrder::entries_at(
+                        &c.cert_registry,
+                        &crl.issuer_ski,
+                        e.context.enqueued_height,
+                    )?;
+                    tbs = Some(crl.reconstruct(&entries)?);
+                }
+                PreflightContext::Order {
+                    height,
+                    call,
+                    committee,
+                    registrations,
+                    accounting: c.threshold_accounting.clone(),
+                    tbs,
+                }
+            };
+            (
+                st.tip_digest,
+                Arc::clone(&st.template.vetkd_mpk),
+                ctx,
+            )
+        };
+
+        match preflight_ctx {
+            PreflightContext::SelfTest {
+                chain_id,
+                height,
+                accounting,
+                committee,
+                regs,
+            } => {
+                if let qtn_core::threshold::Action::AuthorizeCommitteeSelfTest { grant } =
+                    &cmd.action
+                {
+                    grant.verify(
+                        &chain_id,
+                        height,
+                        &accounting,
+                        &committee,
+                        &regs,
+                        &master,
+                    )?;
+                }
             }
-            cmd.preflight(
+            PreflightContext::Order {
                 height,
                 call,
-                &roster,
-                &snap.threshold_accounting,
-                tbs.as_deref(),
-                &master,
-            )?;
+                committee,
+                registrations,
+                accounting,
+                tbs,
+            } => {
+                let roster = qtn_core::threshold::Roster {
+                    state: &committee,
+                    registrations: &registrations,
+                };
+                cmd.preflight(
+                    height,
+                    &call,
+                    &roster,
+                    &accounting,
+                    tbs.as_deref(),
+                    &master,
+                )?;
+            }
         }
+
         let mut st = state.lock().map_err(|_| "consensus unavailable")?;
-        if !Arc::ptr_eq(&snap, &st.canonical_snapshot) {
+        if st.tip_digest != expected_tip {
             return Err("head advanced, retry against new order".into());
         }
         if !st.may_enqueue(&cmd)? {
@@ -1115,7 +1245,7 @@ impl QtnConsensusState {
         order: qtn_core::threshold::GatewayOrder,
     ) -> Result<bool, String> {
         let id = order.request.signing_digest();
-        let (snap, template, proposer, view, entropy) = {
+        let (expected_tip, chain_id, sender_accts, proposer, view, entropy) = {
             let st = state.lock().map_err(|_| "consensus unavailable")?;
             if st.order_pool.contains_key(&id) {
                 return Ok(false);
@@ -1127,49 +1257,58 @@ impl QtnConsensusState {
                 .ok_or("observer cannot propose")?
                 .public_key();
             let view = st.tip_view.saturating_add(1);
+            let mut sender_accts = BTreeMap::new();
+            for tx in std::iter::once(&order.request).chain(order.fee.as_ref()) {
+                let acct = st
+                    .canonical_chain
+                    .accounts
+                    .get(&tx.sender)
+                    .cloned()
+                    .ok_or("unknown order sender")?;
+                sender_accts.insert(tx.sender, acct);
+            }
             (
-                Arc::clone(&st.canonical_snapshot),
-                Arc::clone(&st.template),
+                st.tip_digest,
+                st.canonical_chain.chain_id.clone(),
+                sender_accts,
                 st.proposer_account_for(&pk),
                 view,
                 st.proposal_entropy(st.tip_epoch, view, &st.tip_digest),
             )
         };
-        // Authenticate before any full-state preparation, including fee grants.
         for tx in std::iter::once(&order.request).chain(order.fee.as_ref()) {
-            let account = snap
-                .accounts
-                .iter()
-                .find(|a| a.account_id == tx.sender)
-                .ok_or("unknown order sender")?;
-            QuantumTrustChain::verify_passkey_auth_on(
-                &snap.chain_id,
-                &BTreeMap::from([(tx.sender, account.clone())]),
-                tx,
-            )?;
+            QuantumTrustChain::verify_passkey_auth_on(&chain_id, &sender_accts, tx)?;
         }
-        let mut chain = template.instantiate_chain(&snap)?;
-        chain.prepare_simplex_block(
-            proposer,
-            snap.height.checked_add(1).ok_or("height overflow")?,
-            snap.last_block_timestamp_ms
-                .checked_add(SLOT_MS)
-                .ok_or("time overflow")?,
-            view,
-            entropy,
-            vec![SystemOp::EnqueueGatewayOrder {
-                order: order.clone(),
-            }],
-            vec![],
-        )?;
         let mut st = state.lock().map_err(|_| "consensus unavailable")?;
-        if !Arc::ptr_eq(&snap, &st.canonical_snapshot) {
+        if st.tip_digest != expected_tip {
             return Err("head advanced, retry against new order".into());
         }
         if st.order_pool.contains_key(&id) {
             return Ok(false);
         }
         st.check_order_capacity(&order)?;
+        let next_h = st
+            .canonical_chain
+            .height
+            .checked_add(1)
+            .ok_or("height overflow")?;
+        let next_ts = st
+            .canonical_chain
+            .last_block_timestamp_ms
+            .checked_add(SLOT_MS)
+            .ok_or("time overflow")?;
+        let _ = st.canonical_chain.prepare_simplex_block_speculative(
+            proposer,
+            next_h,
+            next_ts,
+            view,
+            entropy,
+            vec![SystemOp::EnqueueGatewayOrder {
+                order: order.clone(),
+            }],
+            vec![],
+            false,
+        )?;
         st.order_pool.insert(id, order);
         Ok(true)
     }
@@ -1182,7 +1321,7 @@ impl QtnConsensusState {
         let key = self.scheme.signing_key().ok_or("missing validator key")?;
         let mut report = crate::authorization::HeadReport {
             chain_id: self.template.chain_id.clone(),
-            height: self.canonical_snapshot.height,
+            height: self.canonical_chain.height,
             digest: ByteArray::new(digest_bytes(&self.tip_digest)),
             challenge: ByteArray::new(challenge),
             action: ByteArray::new(action),
@@ -1202,13 +1341,15 @@ impl QtnConsensusState {
         context: &SimplexContext<Sha256Digest, MlDsa65PublicKey>,
     ) -> Option<PendingProposal> {
         let parent_digest = context.parent.1;
-        let parent_snap = self.snapshots.get(&parent_digest)?.clone();
+        let parent_meta = *self.snapshots.get(&parent_digest)?;
         let proposer_account = self.proposer_account_for(&context.leader);
-        let next_height = parent_snap.height.saturating_add(1);
-        let next_ts = parent_snap.last_block_timestamp_ms.saturating_add(SLOT_MS);
+        let next_height = parent_meta.height.saturating_add(1);
+        let next_ts = parent_meta.last_block_timestamp_ms.saturating_add(SLOT_MS);
+        let view_round = context.round.view().get();
+        let need_standalone_v8 = !self.require_external_commitments;
         let entropy = self.proposal_entropy(
             context.round.epoch().get(),
-            context.round.view().get(),
+            view_round,
             &parent_digest,
         );
 
@@ -1232,122 +1373,12 @@ impl QtnConsensusState {
             })
             .cloned()
             .collect();
-        let (chain, prepared, accepted_txs) = if candidate_batch.is_empty() {
-            let mut chain = self.template.instantiate_chain(&parent_snap).ok()?;
-            let prep = chain
-                .prepare_simplex_block(
-                    proposer_account,
-                    next_height,
-                    next_ts,
-                    context.round.view().get(),
-                    entropy,
-                    Vec::new(),
-                    Vec::new(),
-                )
-                .ok()?;
-            (chain, prep, Vec::new())
-        } else {
-            let mut full_chain = self.template.instantiate_chain(&parent_snap).ok()?;
-            match full_chain.prepare_simplex_block(
-                proposer_account,
-                next_height,
-                next_ts,
-                context.round.view().get(),
-                entropy,
-                Vec::new(),
-                candidate_batch.clone(),
-            ) {
-                Ok(prep) => (full_chain, prep, candidate_batch),
-                Err(_) => {
-                    let mut accepted_txs = Vec::new();
-                    let mut permanently_rejected = BTreeSet::new();
-                    let mut deferred_digests = BTreeSet::new();
-                    let parent_nonces: BTreeMap<AccountId, u64> = parent_snap
-                        .accounts
-                        .iter()
-                        .map(|a| (a.account_id, a.tx_nonce))
-                        .collect();
-                    let on_finalized_tip = parent_digest == self.tip_digest;
-                    for tx in candidate_batch {
-                        let mut trial = self.template.instantiate_chain(&parent_snap).ok()?;
-                        let mut combined = accepted_txs.clone();
-                        combined.push(tx.clone());
-                        match trial.prepare_simplex_block(
-                            proposer_account,
-                            next_height,
-                            next_ts,
-                            context.round.view().get(),
-                            entropy,
-                            Vec::new(),
-                            combined,
-                        ) {
-                            Ok(_) => accepted_txs.push(tx),
-                            Err(err) => {
-                                let d = tx.signing_digest();
-                                let expected_nonce = parent_nonces
-                                    .get(&tx.sender)
-                                    .copied()
-                                    .unwrap_or(0)
-                                    .saturating_add(1);
-                                let is_future_nonce = tx.nonce > expected_nonce;
-                                let is_transient_limit = transient_proposal_error(&err);
-                                if on_finalized_tip && !is_future_nonce && !is_transient_limit {
-                                    permanently_rejected.insert(d);
-                                } else {
-                                    deferred_digests.insert(d);
-                                }
-                            }
-                        }
-                    }
-                    let mut chain = self.template.instantiate_chain(&parent_snap).ok()?;
-                    let prep = chain
-                        .prepare_simplex_block(
-                            proposer_account,
-                            next_height,
-                            next_ts,
-                            context.round.view().get(),
-                            entropy,
-                            Vec::new(),
-                            accepted_txs.clone(),
-                        )
-                        .ok()?;
-                    if !permanently_rejected.is_empty() {
-                        self.mempool
-                            .retain(|t| !permanently_rejected.contains(&t.signing_digest()));
-                        for d in &permanently_rejected {
-                            self.mempool_seen.remove(d);
-                        }
-                    }
-                    if !deferred_digests.is_empty() {
-                        let mut deferred_txs = Vec::new();
-                        let mut kept = VecDeque::with_capacity(self.mempool.len());
-                        while let Some(t) = self.mempool.pop_front() {
-                            if deferred_digests.contains(&t.signing_digest()) {
-                                deferred_txs.push(t);
-                            } else {
-                                kept.push_back(t);
-                            }
-                        }
-                        kept.extend(deferred_txs);
-                        self.mempool = kept;
-                    }
-                    (chain, prep, accepted_txs)
-                }
-            }
-        };
 
-        // One trial for the usual case. Bisect a conflicting set with a
-        // bounded retry budget. The ordinary transactions (including
-        // revocations) already have a valid result before any trial.
-        let mut selected = Vec::new();
-        let mut result = (chain, prepared);
-        let mut bytes = usize::try_from(cbor2::serialized_size(&accepted_txs).ok()?).ok()?;
-        let mut commands: Vec<_> = self.threshold_pool.values().collect();
+        let mut commands: Vec<_> = self.threshold_pool.values().cloned().collect();
         commands.sort_by_key(|cmd| std::cmp::Reverse(cmd.priority()));
-        let ops = commands
+        let raw_ops: Vec<SystemOp> = commands
             .into_iter()
             .take(32)
-            .cloned()
             .map(|command| SystemOp::Threshold { command })
             .chain(
                 self.order_pool
@@ -1355,49 +1386,169 @@ impl QtnConsensusState {
                     .take(8)
                     .cloned()
                     .map(|order| SystemOp::EnqueueGatewayOrder { order }),
-            );
-        let mut candidates = Vec::new();
-        for op in ops {
-            let size = usize::try_from(cbor2::serialized_size(&op).ok()?).ok()?;
-            if bytes + size <= MAX_BACKFILL_MSG_BYTES - 512 * 1024 {
-                bytes += size;
-                candidates.push(op);
+            )
+            .collect();
+        let on_finalized_tip = parent_digest == self.tip_digest;
+
+        let (prepared, accepted_txs, permanently_rejected, deferred_digests, stale) = self
+            .with_parent_chain(parent_digest, |chain| {
+                let mut permanently_rejected = BTreeSet::new();
+                let mut deferred_digests = BTreeSet::new();
+                let (mut best_prep, accepted_txs) = if candidate_batch.is_empty() {
+                    let prep = chain.prepare_simplex_block_speculative(
+                        proposer_account,
+                        next_height,
+                        next_ts,
+                        view_round,
+                        entropy,
+                        Vec::new(),
+                        Vec::new(),
+                        need_standalone_v8,
+                    )?;
+                    (prep, Vec::new())
+                } else {
+                    match chain.prepare_simplex_block_speculative(
+                        proposer_account,
+                        next_height,
+                        next_ts,
+                        view_round,
+                        entropy,
+                        Vec::new(),
+                        candidate_batch.clone(),
+                        need_standalone_v8,
+                    ) {
+                        Ok(prep) => (prep, candidate_batch),
+                        Err(_) => {
+                            let mut accepted_txs = Vec::new();
+                            for tx in candidate_batch {
+                                let mut combined = accepted_txs.clone();
+                                combined.push(tx.clone());
+                                match chain.prepare_simplex_block_speculative(
+                                    proposer_account,
+                                    next_height,
+                                    next_ts,
+                                    view_round,
+                                    entropy,
+                                    Vec::new(),
+                                    combined,
+                                    false,
+                                ) {
+                                    Ok(_) => accepted_txs.push(tx),
+                                    Err(err) => {
+                                        let d = tx.signing_digest();
+                                        let expected_nonce = chain
+                                            .accounts
+                                            .get(&tx.sender)
+                                            .map_or(0, |a| a.tx_nonce)
+                                            .saturating_add(1);
+                                        let is_future_nonce = tx.nonce > expected_nonce;
+                                        let is_transient_limit = transient_proposal_error(&err);
+                                        if on_finalized_tip
+                                            && !is_future_nonce
+                                            && !is_transient_limit
+                                        {
+                                            permanently_rejected.insert(d);
+                                        } else {
+                                            deferred_digests.insert(d);
+                                        }
+                                    }
+                                }
+                            }
+                            let prep = chain.prepare_simplex_block_speculative(
+                                proposer_account,
+                                next_height,
+                                next_ts,
+                                view_round,
+                                entropy,
+                                Vec::new(),
+                                accepted_txs.clone(),
+                                need_standalone_v8,
+                            )?;
+                            (prep, accepted_txs)
+                        }
+                    }
+                };
+
+                let mut bytes = usize::try_from(
+                    cbor2::serialized_size(&accepted_txs).map_err(|e| e.to_string())?,
+                )
+                .map_err(|e| e.to_string())?;
+                let mut candidates = Vec::new();
+                for op in raw_ops {
+                    let size = usize::try_from(
+                        cbor2::serialized_size(&op).map_err(|e| e.to_string())?,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    if bytes + size <= MAX_BACKFILL_MSG_BYTES - 512 * 1024 {
+                        bytes += size;
+                        candidates.push(op);
+                    }
+                }
+                let mut selected = Vec::new();
+                let mut stale = Vec::new();
+                let mut work = vec![candidates];
+                for _ in 0..work[0].len().saturating_mul(2).saturating_sub(1) {
+                    let Some(mut group) = work.pop() else { break };
+                    if group.is_empty() {
+                        break;
+                    }
+                    let proposed = selected.iter().chain(&group).cloned().collect();
+                    match chain.prepare_simplex_block_speculative(
+                        proposer_account,
+                        next_height,
+                        next_ts,
+                        view_round,
+                        entropy,
+                        proposed,
+                        accepted_txs.clone(),
+                        need_standalone_v8,
+                    ) {
+                        Ok(p) => {
+                            selected.extend(group);
+                            best_prep = p;
+                        }
+                        Err(_) if group.len() > 1 => {
+                            let right = group.split_off(group.len() / 2);
+                            work.push(right);
+                            work.push(group);
+                        }
+                        Err(err)
+                            if on_finalized_tip && !transient_proposal_error(&err) =>
+                        {
+                            stale.extend(group);
+                        }
+                        Err(_) => {}
+                    }
+                }
+                Ok((
+                    best_prep,
+                    accepted_txs,
+                    permanently_rejected,
+                    deferred_digests,
+                    stale,
+                ))
+            })
+            .ok()?;
+
+        if !permanently_rejected.is_empty() {
+            self.mempool
+                .retain(|t| !permanently_rejected.contains(&t.signing_digest()));
+            for d in &permanently_rejected {
+                self.mempool_seen.remove(d);
             }
         }
-        let mut stale = Vec::new();
-        let mut work = vec![candidates];
-        // A full bisection tree for n leaves contains at most 2n-1
-        // nodes. The selection above bounds n to 40 regardless of backlog.
-        for _ in 0..work[0].len().saturating_mul(2).saturating_sub(1) {
-            let Some(mut group) = work.pop() else { break };
-            if group.is_empty() {
-                break;
+        if !deferred_digests.is_empty() {
+            let mut deferred_txs = Vec::new();
+            let mut kept = VecDeque::with_capacity(self.mempool.len());
+            while let Some(t) = self.mempool.pop_front() {
+                if deferred_digests.contains(&t.signing_digest()) {
+                    deferred_txs.push(t);
+                } else {
+                    kept.push_back(t);
+                }
             }
-            let mut trial = self.template.instantiate_chain(&parent_snap).ok()?;
-            let proposed = selected.iter().chain(&group).cloned().collect();
-            match trial.prepare_simplex_block(
-                proposer_account,
-                next_height,
-                next_ts,
-                context.round.view().get(),
-                entropy,
-                proposed,
-                accepted_txs.clone(),
-            ) {
-                Ok(p) => {
-                    selected.extend(group);
-                    result = (trial, p);
-                }
-                Err(_) if group.len() > 1 => {
-                    let right = group.split_off(group.len() / 2);
-                    work.push(right);
-                    work.push(group);
-                }
-                Err(err) if parent_digest == self.tip_digest && !transient_proposal_error(&err) => {
-                    stale.extend(group)
-                }
-                Err(_) => {}
-            }
+            kept.extend(deferred_txs);
+            self.mempool = kept;
         }
         for op in stale {
             match op {
@@ -1410,13 +1561,11 @@ impl QtnConsensusState {
                 _ => {}
             }
         }
-        let (chain, prepared) = result;
         Some(PendingProposal {
             parent_digest,
             proposer_account,
             entropy,
             accepted_txs,
-            chain,
             prepared,
         })
     }
@@ -1424,17 +1573,16 @@ impl QtnConsensusState {
     pub(crate) fn finish_proposal(
         &mut self,
         context: &SimplexContext<Sha256Digest, MlDsa65PublicKey>,
-        mut pending: PendingProposal,
+        pending: PendingProposal,
         external_commitments: Option<ExternalBlockCommitments>,
     ) -> Option<(Sha256Digest, QtnSimplexBlock, [u8; 32])> {
         let (ledger_block, state_delta) = pending
-            .chain
-            .finalize_prepared_simplex_block(pending.prepared, external_commitments)
+            .prepared
+            .seal_standalone(&self.template.chain_id, external_commitments)
             .ok()?;
         verify_block_body_and_invariants(&ledger_block, None).ok()?;
 
         let header_hash = ledger_block.header_hash();
-        let post_snapshot = pending.chain.export_ledger_snapshot();
         let parent_arr: [u8; 32] = pending.parent_digest.as_ref().try_into().ok()?;
         let simplex_block = QtnSimplexBlock {
             epoch: context.round.epoch().get(),
@@ -1452,13 +1600,18 @@ impl QtnConsensusState {
             expected_header_hash: ByteArray::new(header_hash),
         };
         let digest = simplex_block.digest();
-        self.snapshots.insert(digest, post_snapshot.clone());
+        self.snapshots.insert(
+            digest,
+            BlockAnchorMeta {
+                height: ledger_block.height,
+                last_block_timestamp_ms: ledger_block.timestamp_unix_ms,
+            },
+        );
         self.verified_blocks.insert(
             digest,
             CachedBlock {
                 simplex_block: simplex_block.clone(),
                 ledger_block,
-                post_snapshot,
                 state_delta,
             },
         );
@@ -1476,9 +1629,10 @@ impl QtnConsensusState {
     }
 
     fn prepare_standalone_verification(
-        &self,
+        &mut self,
         block: &QtnSimplexBlock,
-    ) -> Result<Option<(Box<QuantumTrustChain>, PreparedSimplexBlock)>, String> {
+        need_standalone_v8: bool,
+    ) -> Result<Option<PreparedSimplexBlock>, String> {
         if block.system_ops.iter().any(|op| {
             !matches!(
                 op,
@@ -1497,34 +1651,34 @@ impl QtnConsensusState {
             return Ok(None);
         }
         let parent_digest = Sha256Digest::from(*block.parent_digest);
-        let parent_snap = self
+        let parent_meta = *self
             .snapshots
             .get(&parent_digest)
-            .ok_or("MISSING_PARENT_SNAPSHOT")?
-            .clone();
-        if block.height != parent_snap.height.saturating_add(1) {
+            .ok_or("MISSING_PARENT_SNAPSHOT")?;
+        if block.height != parent_meta.height.saturating_add(1) {
             return Err("SIMPLEX_VERIFY: non-contiguous block height".into());
         }
-        if block.timestamp_unix_ms != parent_snap.last_block_timestamp_ms.saturating_add(SLOT_MS) {
+        if block.timestamp_unix_ms != parent_meta.last_block_timestamp_ms.saturating_add(SLOT_MS) {
             return Err("SIMPLEX_VERIFY: block timestamp must be parent timestamp + SLOT_MS".into());
         }
-        let mut chain = self.template.instantiate_chain(&parent_snap)?;
-        let prepared = chain.prepare_simplex_block(
-            block.proposer_account,
-            block.height,
-            block.timestamp_unix_ms,
-            block.view,
-            *block.block_entropy,
-            block.system_ops.clone(),
-            block.txs.clone(),
-        )?;
-        Ok(Some((chain, prepared)))
+        let prepared = self.with_parent_chain(parent_digest, |chain| {
+            chain.prepare_simplex_block_speculative(
+                block.proposer_account,
+                block.height,
+                block.timestamp_unix_ms,
+                block.view,
+                *block.block_entropy,
+                block.system_ops.clone(),
+                block.txs.clone(),
+                need_standalone_v8,
+            )
+        })?;
+        Ok(Some(prepared))
     }
 
     fn finish_standalone_verification(
         &mut self,
         block: &QtnSimplexBlock,
-        mut chain: Box<QuantumTrustChain>,
         prepared: PreparedSimplexBlock,
         external_commitments: Option<ExternalBlockCommitments>,
     ) -> Result<Sha256Digest, String> {
@@ -1533,7 +1687,7 @@ impl QtnConsensusState {
             return Ok(digest);
         }
         let (recomputed, state_delta) =
-            chain.finalize_prepared_simplex_block(prepared, external_commitments)?;
+            prepared.seal_standalone(&self.template.chain_id, external_commitments)?;
         verify_block_body_and_invariants(&recomputed, None)?;
         if recomputed.block_state_root != *block.expected_block_state_root {
             return Err("SIMPLEX_VERIFY: recomputed V8 block_state_root mismatch".into());
@@ -1541,14 +1695,18 @@ impl QtnConsensusState {
         if recomputed.header_hash() != *block.expected_header_hash {
             return Err("SIMPLEX_VERIFY: recomputed header_hash mismatch".into());
         }
-        let post_snapshot = chain.export_ledger_snapshot();
-        self.snapshots.insert(digest, post_snapshot.clone());
+        self.snapshots.insert(
+            digest,
+            BlockAnchorMeta {
+                height: recomputed.height,
+                last_block_timestamp_ms: recomputed.timestamp_unix_ms,
+            },
+        );
         self.verified_blocks.insert(
             digest,
             CachedBlock {
                 simplex_block: block.clone(),
                 ledger_block: recomputed,
-                post_snapshot,
                 state_delta,
             },
         );
@@ -1566,10 +1724,10 @@ impl QtnConsensusState {
                     .into(),
             );
         }
-        let Some((chain, prepared)) = self.prepare_standalone_verification(block)? else {
+        let Some(prepared) = self.prepare_standalone_verification(block, true)? else {
             return Ok(digest);
         };
-        self.finish_standalone_verification(block, chain, prepared, None)
+        self.finish_standalone_verification(block, prepared, None)
     }
 
     fn verify_block_against_context(
@@ -1604,7 +1762,7 @@ impl QtnConsensusState {
     /// and returns the follow-up requests plus newly committed finalizations.
     fn ingest_received_block(&mut self, block: QtnSimplexBlock) -> BackfillActions {
         let digest = block.digest();
-        let tip_height = self.canonical_snapshot.height;
+        let tip_height = self.canonical_chain.height;
         // Blocks at or below the finalized tip are either already finalized or dead forks.
         if block.height <= tip_height {
             return BackfillActions::default();
@@ -1699,7 +1857,7 @@ impl QtnConsensusState {
         if blocks.len() > MAX_SYNC_BATCH_ACCEPT_BLOCKS {
             return Err("SIMPLEX_SYNC: batch exceeds maximum accepted block count".into());
         }
-        let tip_height = self.canonical_snapshot.height;
+        let tip_height = self.canonical_chain.height;
         let blocks: Vec<QtnSimplexBlock> = blocks
             .into_iter()
             .filter(|b| b.height > tip_height)
@@ -1747,7 +1905,7 @@ impl QtnConsensusState {
         // a higher block was announced, or deferred finalizations remain); otherwise avoid an
         // unnecessary archive miss at the tip.
         let still_behind = batch_len >= MAX_SYNC_BATCH_BLOCKS
-            || self.canonical_snapshot.height < self.highest_announced_height
+            || self.canonical_chain.height < self.highest_announced_height
             || !self.deferred_finalizations.is_empty();
         let request_finalized_from = if still_behind {
             self.next_sync_request()
@@ -1810,7 +1968,15 @@ impl QtnConsensusState {
             for td in &tx_digests {
                 self.mempool_seen.remove(td);
             }
-            self.canonical_snapshot = Arc::new(cached.post_snapshot.clone());
+            let (header_hash, summary) = (
+                cached.ledger_block.header_hash(),
+                cached
+                    .ledger_block
+                    .to_summary(format!("simplex-e{epoch}-v{view}")),
+            );
+            self.canonical_chain
+                .commit_finalized_state_delta(&cached.state_delta, header_hash, summary)
+                .ok()?;
             let entry = FinalizedSimplexEntry {
                 epoch: if d == digest {
                     epoch
@@ -1847,50 +2013,41 @@ impl QtnConsensusState {
                     }
                 }
             }
-            let snap = &self.canonical_snapshot;
+            let c = &self.canonical_chain;
             self.threshold_pool.retain(|(id, _), command| {
                 if let qtn_core::threshold::Action::AuthorizeCommitteeSelfTest { grant } =
                     &command.action
                 {
                     let t = &grant.target;
-                    let seq = snap
+                    let seq = c
                         .threshold_accounting
                         .ceremonies
                         .get(&t.slot)
                         .map_or(0, |s| s.sequence);
                     return seq.checked_add(1) == Some(t.sequence)
-                        && snap
-                            .committee_epochs
-                            .iter()
-                            .find(|(slot, _)| *slot == t.slot)
-                            .is_some_and(|(_, state)| {
-                                qtn_core::threshold::candidate(
-                                    state,
-                                    t.rotation,
-                                    snap.height.saturating_add(1),
-                                )
-                                .is_ok_and(|candidate| candidate.epoch == t.epoch)
-                            });
+                        && c.committee_epochs.get(&t.slot).is_some_and(|state| {
+                            qtn_core::threshold::candidate(
+                                state,
+                                t.rotation,
+                                c.height.saturating_add(1),
+                            )
+                            .is_ok_and(|candidate| candidate.epoch == t.epoch)
+                        });
                 }
-                snap.pending_syscalls.iter().any(|c| c.call_id() == *id)
+                c.pending_syscalls.iter().any(|q| q.call_id() == *id)
             });
             // Also sweep any mempool txs whose nonce has been consumed by the newly committed state
             // (including losers of same-nonce races on non-proposing validators).
             if !self.mempool.is_empty() || !self.order_pool.is_empty() {
-                let acct_nonces: BTreeMap<AccountId, u64> = self
-                    .canonical_snapshot
-                    .accounts
-                    .iter()
-                    .map(|a| (a.account_id, a.tx_nonce))
-                    .collect();
+                let accts = &self.canonical_chain.accounts;
                 self.order_pool.retain(|_, order| {
                     std::iter::once(&order.request)
                         .chain(&order.fee)
-                        .all(|t| acct_nonces.get(&t.sender).is_some_and(|&n| t.nonce > n))
+                        .all(|t| accts.get(&t.sender).is_some_and(|a| t.nonce > a.tx_nonce))
                 });
                 let mut stale = Vec::new();
                 self.mempool.retain(|t| {
-                    let is_stale = acct_nonces.get(&t.sender).is_some_and(|&n| t.nonce <= n);
+                    let is_stale = accts.get(&t.sender).is_some_and(|a| t.nonce <= a.tx_nonce);
                     if is_stale {
                         stale.push(t.signing_digest());
                     }
@@ -2140,10 +2297,10 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> QtnSimplexAutomaton<S> {
             return self.state.lock().unwrap().verify_standalone_block(block);
         }
         let prep_opt = {
-            let st = self.state.lock().unwrap();
-            st.prepare_standalone_verification(block)?
+            let mut st = self.state.lock().unwrap();
+            st.prepare_standalone_verification(block, false)?
         };
-        let Some((chain, prepared)) = prep_opt else {
+        let Some(prepared) = prep_opt else {
             return Ok(block.digest());
         };
         let delta_clone = prepared.state_delta().clone();
@@ -2155,7 +2312,7 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> QtnSimplexAutomaton<S> {
         };
         let finish_res = {
             let mut st = self.state.lock().unwrap();
-            st.finish_standalone_verification(block, chain, prepared, Some(commitments))
+            st.finish_standalone_verification(block, prepared, Some(commitments))
         };
         match finish_res {
             Ok(digest) => {
@@ -2512,7 +2669,7 @@ where
                 QtnBackfillMessage::AnnounceBlock { block } => {
                     let should_preverify = {
                         let st = automaton.state.lock().unwrap();
-                        let tip_h = st.canonical_snapshot.height;
+                        let tip_h = st.canonical_chain.height;
                         let digest = block.digest();
                         let valid_proposer = MlDsa65PublicKey::from_bytes(*block.proposer_pk)
                             .ok()
@@ -2613,7 +2770,7 @@ where
                     {
                         let filtered: Option<Vec<QtnSimplexBlock>> = {
                             let st = automaton.state.lock().unwrap();
-                            let tip_h = st.canonical_snapshot.height;
+                            let tip_h = st.canonical_chain.height;
                             let cand: Vec<QtnSimplexBlock> =
                                 blocks.iter().filter(|b| b.height > tip_h).cloned().collect();
                             if let Some(last) = cand.last() {

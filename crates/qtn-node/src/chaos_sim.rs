@@ -2860,7 +2860,7 @@ mod tests {
             committee::compute_vetkd_share_commitment,
             mtc_plants::{
                 build_tbs_certificate_log_entry, build_unsigned_mtc_ca_certificate_der,
-                encode_mtc_serial, sign_cosigned_subtree_mldsa65,
+                encode_mtc_serial, sign_cosigned_subtree_mldsa44,
                 verify_mtc_certificate, CertLifecycleStatus, CosignedSubtree, CtCertRecord,
                 MtcCaCertificateParams, MtcCaTrack, MtcCosignature, MtcCosignerPolicy,
                 MtcCosignerSigAlg, MtcLeafCertParams, MtcLogEntry, MtcVerifierContext,
@@ -3479,10 +3479,10 @@ mod tests {
         // =====================================================================
         let base_t = 1_785_000_000u64;
         let ca_a_id = MtcCaTrack::TrackAPublicWebPki.ca_id(QTN_DEFAULT_PEN);
-        let (ca_pk, ca_sk) = ml_dsa_65::KG::keygen_from_seed(&[0xC1; 32]);
+        let (ca_pk, ca_sk) = fips204::ml_dsa_44::KG::keygen_from_seed(&[0xC1; 32]);
         let ca_der = build_unsigned_mtc_ca_certificate_der(&MtcCaCertificateParams {
             ca_id: ca_a_id.clone(),
-            cosigner_alg: MtcCosignerSigAlg::MlDsa65,
+            cosigner_alg: MtcCosignerSigAlg::MlDsa44,
             cosigner_public_key: ca_pk.into_bytes().to_vec(),
             serial_number: 1,
             not_before_unix: base_t - 86_400,
@@ -3534,7 +3534,7 @@ mod tests {
                 let ca_sig = MtcCosignature {
                     cosigner_id: ca_a_id.clone(),
                     signature: ByteBuf::from(
-                        sign_cosigned_subtree_mldsa65(
+                        sign_cosigned_subtree_mldsa44(
                             &ca_sk,
                             &CosignedSubtree {
                                 cosigner_id: ca_a_id.clone(),

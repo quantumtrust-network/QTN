@@ -57,6 +57,13 @@ impl History {
         self.expiry.insert_mut((r.until, r.id), ());
         self.records.insert_mut(r.id, r);
     }
+    pub(crate) fn remove(&mut self, id: &Id) {
+        if let Some(old) = self.records.get(id) {
+            let until = old.until;
+            self.expiry.remove_mut(&(until, *id));
+            self.records.remove_mut(id);
+        }
+    }
     pub(crate) fn restore(&mut self, id: Id, record: Record) -> Result<(), String> {
         if id != record.id || self.contains_key(&id) {
             return Err("duplicate or mismatched history".into());

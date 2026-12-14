@@ -59,6 +59,7 @@ use crate::fast_plane::{
     PqIccsaCredential,
 };
 use crate::identity::{authorize_identity_claim, authorize_vetkd_verified_domain_extraction};
+use crate::block::FinalizedPublicBlock;
 use crate::mtc_plants::tiled_log::{
     format_c2sp_entry_bundle_path, MtcCheckpoint, MtcDualTrackTiledStore, MtcLandmarkBundle,
     MtcSingleLogFrontier, MTC_TILE_WIDTH,
@@ -68,14 +69,15 @@ use crate::mtc_plants::{
     build_unsigned_mtc_ca_certificate_der_with_log_prefix, cert_smt_key, encode_mtc_serial,
     encode_mtc_revocation_status_signing_payload, extract_mtc_x509_serial_and_mldsa65_pk,
     extract_x509_aki_and_der_serial_content, find_covering_subtrees, is_valid_subtree_in_tree,
-    leaf_or_mtc_cert_smt_key, mtc_issuer_ski_20, mtc_leaf_hash, parse_unsigned_mtc_ca_certificate_der,
-    sign_cosigned_subtree_mldsa65, verify_mtc_certificate, verify_subtree_consistency_proof,
+    leaf_or_mtc_cert_smt_key, mtc_issuer_ski_20, mtc_leaf_hash,
+    sign_cosigned_subtree_mldsa44, verify_mtc_certificate, verify_subtree_consistency_proof,
     CertLifecycleStatus, CertRegistryLedger, CosignedSubtree, CtCertRecord, Hash256,
     MtcCaCertificateParams, MtcCaTrack, MtcCosignerPolicy, MtcCosignerSigAlg, MtcCosignature,
     MtcLogEntry, MtcLogEntryPayload, MtcVerifierContext, RevokedSerialRange, TbsCertLogEntryParams,
     TbsCertificateLogEntry, TrustAnchorId, TrustedCosignerKey, CHROME_CQRP_SHORTLIVED_BLOCKS,
-    DEFAULT_LEAF_VALIDITY_BLOCKS, DER_ALG_ID_ML_DSA_65, MTC_MAX_SERIAL,
-    MTC_MIN_SERIAL, MTC_REVOCATION_STATUS_TTL_SECS, QTN_DEFAULT_PEN,
+    DEFAULT_LEAF_VALIDITY_BLOCKS, DER_ALG_ID_ML_DSA_65, ML_DSA_44_PK_BYTES, ML_DSA_44_SIG_BYTES,
+    ML_DSA_44_SK_BYTES, MTC_MAX_SERIAL, MTC_MIN_SERIAL, MTC_REVOCATION_STATUS_TTL_SECS,
+    QTN_DEFAULT_PEN,
 };
 use crate::p2p_node::{
     check_caa_issuance, is_safe_acme_dns_identifier, load_wal_tombstones, system_dns_resolver,
@@ -116,7 +118,7 @@ use crate::x509::{
 };
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use fips204::ml_dsa_65;
+use fips204::{ml_dsa_44, ml_dsa_65};
 use fips204::traits::{KeyGen, SerDes, Signer as FipsSigner, Verifier as FipsVerifier};
 use p256::ecdsa::signature::Verifier as P256Verifier;
 use p256::ecdsa::{Signature as P256Signature, VerifyingKey as P256VerifyingKey};
@@ -129,13 +131,14 @@ use serde_bytes::{ByteArray, ByteBuf};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use zeroize::Zeroize;
 
 const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
@@ -143,6 +146,15 @@ const MAX_HTTP_HEADERS: usize = 64;
 const MAX_HEADER_LINE_BYTES: usize = 8 * 1024;
 const MAX_ACTIVE_NONCES: usize = 10_000;
 const MAX_CONCURRENT_HTTP_CONNS: usize = 128;
+
+const MAX_MIRROR_RPC_BODY_BYTES: usize = 16 * 1024;
+const MAX_MIRROR_UPSTREAM_BODY_BYTES: usize = 1024 * 1024;
+const MIRROR_HTTP_DEADLINE: Duration = Duration::from_secs(10);
+const MAX_MIRROR_CONCURRENT_CONNS: usize = 16;
+const MIRROR_MAX_CLOCK_SKEW_SECS: u64 = 300;
+const MIRROR_NONCE_REPLAY_CACHE_CAP: usize = 256;
+const GATEWAY_WAL_COMPACT_INTERVAL: u32 = 64;
+const GATEWAY_WAL_FRAME_MAGIC: [u8; 4] = *b"GWL1";
 
 pub const DEFAULT_DEVNET_SPONSOR_KID: &str = "devnet-sponsor-1";
 pub const DEFAULT_DEVNET_SPONSOR_SECRET: &str = "qtn-devnet-sponsor-hmac-secret-v4";
@@ -978,31 +990,52 @@ pub(crate) struct GatewayPersistentSnapshot {
 /// Default Landmark progression interval (`1 hour = 3,600 s`, `draft-09` §6.4.2).
 pub const DEFAULT_MTC_LANDMARK_INTERVAL_SECS: u64 = 3_600;
 
-/// Public endpoint metadata for an independent external Mirror Cosigner service (`M02`:
-/// `AcmeGatewayState` holds ONLY public key + TCP/HTTP address, NEVER mirror private keys!).
+/// Public endpoint metadata for an independent external Mirror Cosigner service (`M02`, `MT-08`:
+/// `AcmeGatewayState` holds ONLY `ML-DSA-44` public key + TCP/HTTP address, NEVER mirror private keys!).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExternalMirrorCosignerEndpoint {
     pub cosigner_id: TrustAnchorId,
     pub operator_org: String,
-    pub pk_bytes: [u8; PK_BYTES],
+    pub pk_bytes: [u8; ML_DSA_44_PK_BYTES],
     pub rpc_addr: SocketAddr,
 }
 
+/// Authenticated `/cosign` RPC trigger (`MT-05`: carries NO `source_http_addr`, NO `ca_pk_bytes`,
+/// and NO caller-supplied `now_unix`, preventing SSRF, TOFU key poisoning, and clock spoofing).
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 struct MirrorCosignRpcRequest {
     #[cbor(key = 1)]
-    source_http_addr: String,
-    #[cbor(key = 2)]
     track: MtcCaTrack,
-    #[cbor(key = 3)]
+    #[cbor(key = 2)]
     log_no: u16,
+    #[cbor(key = 3)]
+    request_unix_secs: u64,
     #[cbor(key = 4)]
-    ca_pk_bytes: ByteArray<PK_BYTES>,
+    request_nonce: ByteArray<16>,
     #[cbor(key = 5)]
-    now_unix: u64,
+    ca_auth_sig: ByteBuf,
 }
 
-/// Full checkpoint + covering-subtree cosignature bundle returned by an independent Mirror Cosigner (`M03`).
+fn encode_mirror_cosign_auth_msg(
+    track: MtcCaTrack,
+    log_no: u16,
+    request_unix_secs: u64,
+    request_nonce: &[u8; 16],
+) -> [u8; 54] {
+    let mut out = [0u8; 54];
+    out[..27].copy_from_slice(b"QTN-MIRROR-COSIGN-AUTH-V2|\x00");
+    out[26] = match track {
+        MtcCaTrack::TrackAPublicWebPki => 1,
+        MtcCaTrack::TrackBSovereignAgent => 2,
+    };
+    out[27..29].copy_from_slice(&log_no.to_be_bytes());
+    out[29..37].copy_from_slice(&request_unix_secs.to_be_bytes());
+    out[37..53].copy_from_slice(request_nonce);
+    out[53] = 0x44;
+    out
+}
+
+/// Full checkpoint + covering-subtree cosignature bundle returned by an independent Mirror Cosigner (`M03`, `MT-08`).
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct MirrorCosignBundle {
     #[cbor(key = 1)]
@@ -1013,6 +1046,9 @@ pub struct MirrorCosignBundle {
     #[cbor(key = 3)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub right_covering_sig: Option<MtcCosignature>,
+    /// Independent witness observation timestamp signed into `checkpoint_sig` (`MT-08`).
+    #[cbor(key = 4)]
+    pub witness_timestamp_unix: u64,
 }
 
 #[derive(Clone, Cbor)]
@@ -1036,7 +1072,7 @@ struct PersistedMirrorVaultCbor {
     #[cbor(key = 3)]
     operator_org: String,
     #[cbor(key = 4)]
-    pk_bytes: ByteArray<PK_BYTES>,
+    pk_bytes: ByteArray<ML_DSA_44_PK_BYTES>,
     #[cbor(key = 5)]
     sk_bytes: ByteBuf,
     #[cbor(key = 6)]
@@ -1077,25 +1113,26 @@ impl MtcMirrorCosignerDaemonHandle {
     }
 }
 
-/// Standalone pull-based HTTP Mirror Cosigner auditor & signer (`M02`, `M03`, `draft-09` §5.3).
+/// Standalone pull-based HTTP Mirror Cosigner auditor & `ML-DSA-44` signer (`M02`, `M03`, `MT-05..08`).
 ///
-/// Pulls `/mtc/{track}/{log_no}/{checkpoint,landmarks,consistency,tile/*}` over TCP/HTTP,
+/// Requires locally pinned CA Cosigner public keys (zero TOFU over HTTP), pulls
+/// `/mtc/{track}/{log_no}/{checkpoint,landmarks,consistency,tile/*}` over bounded-deadline TCP/HTTP,
 /// verifies the CA Cosigner signature, enforces same-size root equality (`tree_size == prev_size`),
 /// verifies RFC 9162 consistency proof (`prev_size -> tree_size`) + covering subtree inclusion,
 /// advances its persisted [`MtcSingleLogFrontier`] leaf-by-leaf over audited incremental entries
 /// `prev_size..tree_size` to prove `frontier.root_hash() == cp.root_hash`, persists the frontier
-/// before signing, and emits BOTH `timestamp > 0` checkpoint AND `timestamp == 0` covering-subtree
-/// cosignatures.
+/// before signing, and emits BOTH `witness_timestamp_unix > 0` checkpoint AND `timestamp == 0`
+/// covering-subtree `ML-DSA-44` cosignatures.
 pub struct MtcHttpMirrorCosignerClient {
     pub cosigner_id: TrustAnchorId,
     pub operator_org: String,
     pub ca_id: TrustAnchorId,
     pub track: MtcCaTrack,
     pub pen: u64,
-    pub pk_bytes: [u8; PK_BYTES],
-    sk_bytes: [u8; ml_dsa_65::SK_LEN],
+    pub pk_bytes: [u8; ML_DSA_44_PK_BYTES],
+    sk_bytes: [u8; ML_DSA_44_SK_BYTES],
     verified_frontiers: BTreeMap<(MtcCaTrack, u16), MtcSingleLogFrontier>,
-    pinned_ca_pks: BTreeMap<MtcCaTrack, [u8; PK_BYTES]>,
+    pinned_ca_pks: BTreeMap<MtcCaTrack, [u8; ML_DSA_44_PK_BYTES]>,
     vault_path: Option<PathBuf>,
 }
 
@@ -1113,7 +1150,7 @@ impl MtcHttpMirrorCosignerClient {
         track: MtcCaTrack,
         pen: u64,
     ) -> Self {
-        let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(seed);
+        let (pk, sk) = ml_dsa_44::KG::keygen_from_seed(seed);
         Self {
             cosigner_id,
             operator_org: operator_org.into(),
@@ -1129,7 +1166,7 @@ impl MtcHttpMirrorCosignerClient {
     }
 
     /// Loads an existing `0o600` isolated mirror vault from `vault_path`, or generates a fresh
-    /// independent `ML-DSA-65` keypair directly from OS CSPRNG (NEVER from `genesis_seed`, `M02`)!
+    /// independent `ML-DSA-44` keypair directly from OS CSPRNG (NEVER from `genesis_seed`, `M02`, `MT-08`)!
     pub fn load_or_generate_isolated(
         vault_path: Option<PathBuf>,
         cosigner_id: TrustAnchorId,
@@ -1148,14 +1185,14 @@ impl MtcHttpMirrorCosignerClient {
                 if loaded.cosigner_id != cosigner_id {
                     return Err("MIRROR_VAULT_COSIGNER_ID_MISMATCH".into());
                 }
-                let mut sk_arr = [0u8; ml_dsa_65::SK_LEN];
-                if loaded.sk_bytes.len() != ml_dsa_65::SK_LEN {
+                let mut sk_arr = [0u8; ML_DSA_44_SK_BYTES];
+                if loaded.sk_bytes.len() != ML_DSA_44_SK_BYTES {
                     return Err("MIRROR_VAULT_INVALID_SK_LEN".into());
                 }
                 sk_arr.copy_from_slice(&loaded.sk_bytes);
-                let _ = ml_dsa_65::PublicKey::try_from_bytes(*loaded.pk_bytes)
+                let _ = ml_dsa_44::PublicKey::try_from_bytes(*loaded.pk_bytes)
                     .map_err(|_| "MIRROR_VAULT_INVALID_PK".to_string())?;
-                let _ = ml_dsa_65::PrivateKey::try_from_bytes(sk_arr)
+                let _ = ml_dsa_44::PrivateKey::try_from_bytes(sk_arr)
                     .map_err(|_| {
                         sk_arr.zeroize();
                         "MIRROR_VAULT_INVALID_SK".to_string()
@@ -1193,7 +1230,7 @@ impl MtcHttpMirrorCosignerClient {
         let mut rng = os_seeded_rng();
         let mut xi = [0u8; 32];
         rng.fill(&mut xi);
-        let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&xi);
+        let (pk, sk) = ml_dsa_44::KG::keygen_from_seed(&xi);
         xi.zeroize();
         let client = Self {
             cosigner_id,
@@ -1211,7 +1248,7 @@ impl MtcHttpMirrorCosignerClient {
         Ok(client)
     }
 
-    pub fn pin_ca_public_key(&mut self, track: MtcCaTrack, ca_pk: [u8; PK_BYTES]) {
+    pub fn pin_ca_public_key(&mut self, track: MtcCaTrack, ca_pk: [u8; ML_DSA_44_PK_BYTES]) {
         self.pinned_ca_pks.insert(track, ca_pk);
     }
 
@@ -1245,299 +1282,75 @@ impl MtcHttpMirrorCosignerClient {
             cosigner_id: self.cosigner_id.clone(),
             operator_org_id: self.operator_org.clone(),
             is_ca_cosigner: false,
-            sig_alg: MtcCosignerSigAlg::MlDsa65,
+            sig_alg: MtcCosignerSigAlg::MlDsa44,
             public_key_bytes: self.pk_bytes.to_vec(),
         }
     }
 
-    fn resolve_ca_pk_for_track(
-        &mut self,
-        addr: SocketAddr,
-        track: MtcCaTrack,
-        explicit_ca_pk: Option<[u8; PK_BYTES]>,
-    ) -> Result<[u8; PK_BYTES], String> {
-        if let Some(&pinned) = self.pinned_ca_pks.get(&track) {
-            if let Some(exp) = explicit_ca_pk {
-                if exp != pinned {
-                    return Err("MIRROR_PINNED_CA_PK_MISMATCH".into());
-                }
-            }
-            return Ok(pinned);
-        }
-        if let Some(exp) = explicit_ca_pk {
-            self.pinned_ca_pks.insert(track, exp);
-            return Ok(exp);
-        }
-        let (st_ca, pem_bytes) = http_get_raw(
-            addr,
-            &format!("/pki/mtc/{}/ca.pem", track.slug()),
-            Some("application/x-pem-file"),
-        )?;
-        if st_ca != 200 {
-            return Err(format!("MIRROR_HTTP_CA_PEM_STATUS_{st_ca}"));
-        }
-        let pem_str = String::from_utf8(pem_bytes).map_err(|_| "MIRROR_CA_PEM_NOT_UTF8")?;
-        let (_, ca_der) = crate::x509::from_pem(&pem_str)?;
-        let parsed = parse_unsigned_mtc_ca_certificate_der(&ca_der)?;
-        track.validate_ca_id_and_serial_bounds(&parsed.ca_id, parsed.min_serial, parsed.max_serial)?;
-        let pk_arr: [u8; PK_BYTES] = parsed
-            .cosigner_public_key
-            .as_slice()
-            .try_into()
-            .map_err(|_| "MIRROR_CA_PK_NOT_ML_DSA_65".to_string())?;
-        self.pinned_ca_pks.insert(track, pk_arr);
-        Ok(pk_arr)
+    fn resolve_pinned_ca_pk(&self, track: MtcCaTrack) -> Result<[u8; ML_DSA_44_PK_BYTES], String> {
+        self.pinned_ca_pks
+            .get(&track)
+            .copied()
+            .ok_or_else(|| format!("MIRROR_CA_PK_NOT_PINNED: track={}", track.slug()))
     }
 
-    /// Pulls `/mtc/{track}/{log_no}/{checkpoint,landmarks,consistency,tile/entries/*}` from `addr`,
-    /// verifies the CA Cosigner signature, same-size root equality, append-only consistency,
-    /// leaf-by-leaf incremental root matching via [`MtcSingleLogFrontier`], and covering-subtree
-    /// proofs, persists the frontier, and returns BOTH checkpoint (`timestamp > 0`) AND covering-subtree
-    /// (`timestamp == 0`) cosignatures (`M03`).
-    pub fn pull_audit_and_cosign_bundle_for_track(
-        &mut self,
-        addr: SocketAddr,
+    fn snapshot_audit_state(
+        &self,
         track: MtcCaTrack,
         log_no: u16,
-        explicit_ca_pk: Option<[u8; PK_BYTES]>,
-        now_unix: u64,
-    ) -> Result<(MtcCheckpoint, MirrorCosignBundle), String> {
+    ) -> Result<([u8; ML_DSA_44_PK_BYTES], MtcSingleLogFrontier, u64), String> {
         if !track.allows_log_number(log_no) {
             return Err(format!("MIRROR_LOG_NUMBER_OUTSIDE_TRACK_PARTITION: {log_no}"));
         }
-        let ca_id = track.ca_id(self.pen);
-        let ca_pk_arr = self.resolve_ca_pk_for_track(addr, track, explicit_ca_pk)?;
-        let ca_pk = ml_dsa_65::PublicKey::try_from_bytes(ca_pk_arr)
-            .map_err(|_| "MIRROR_INVALID_CA_ML_DSA_65_PK".to_string())?;
-
-        let slug = track.slug();
-        let (status_cp, cp_bytes) = http_get_raw(
-            addr,
-            &format!("/mtc/{slug}/{log_no}/checkpoint"),
-            Some("application/cbor"),
-        )?;
-        if status_cp != 200 {
-            return Err(format!("MIRROR_HTTP_CHECKPOINT_STATUS_{status_cp}"));
-        }
-        let cp: MtcCheckpoint =
-            cbor2::from_slice(&cp_bytes).map_err(|e| format!("MIRROR_DECODE_CHECKPOINT: {e}"))?;
-        if cp.ca_id != ca_id || cp.log_number != log_no || cp.timestamp_unix == 0 {
-            return Err("MIRROR_CHECKPOINT_ORIGIN_OR_TIMESTAMP_MISMATCH".into());
-        }
-
-        // 1. Verify CA Cosigner signature on full checkpoint (`timestamp > 0`) AND covering subtrees (`timestamp == 0`, `M03`):
-        let log_id = ca_id.issuance_log_id(log_no)?;
-        verify_ca_cosig_in_list(
-            &ca_id,
-            &ca_pk,
-            &CosignedSubtree {
-                cosigner_id: ca_id.clone(),
-                timestamp: cp.timestamp_unix,
-                log_id: log_id.clone(),
-                start: 0,
-                end: cp.tree_size,
-                subtree_hash: *cp.root_hash,
-            },
-            &cp.checkpoint_signatures,
-        )?;
-        if cp.left_covering.start < cp.left_covering.end {
-            verify_ca_cosig_in_list(
-                &ca_id,
-                &ca_pk,
-                &CosignedSubtree {
-                    cosigner_id: ca_id.clone(),
-                    timestamp: 0,
-                    log_id: log_id.clone(),
-                    start: cp.left_covering.start,
-                    end: cp.left_covering.end,
-                    subtree_hash: *cp.left_covering.subtree_hash,
-                },
-                &cp.left_subtree_signatures,
-            )?;
-        }
-        let right_needed = cp.right_covering.start < cp.right_covering.end
-            && !(cp.left_covering.start == 0
-                && cp.left_covering.end == cp.tree_size
-                && cp.right_covering.start == cp.right_covering.end);
-        if right_needed {
-            verify_ca_cosig_in_list(
-                &ca_id,
-                &ca_pk,
-                &CosignedSubtree {
-                    cosigner_id: ca_id.clone(),
-                    timestamp: 0,
-                    log_id: log_id.clone(),
-                    start: cp.right_covering.start,
-                    end: cp.right_covering.end,
-                    subtree_hash: *cp.right_covering.subtree_hash,
-                },
-                &cp.right_subtree_signatures,
-            )?;
-        }
-
-        let (status_lm, lm_bytes) =
-            http_get_raw(addr, &format!("/mtc/{slug}/{log_no}/landmarks"), None)?;
-        if status_lm != 200 {
-            return Err(format!("MIRROR_HTTP_LANDMARKS_STATUS_{status_lm}"));
-        }
-        let lm_text =
-            String::from_utf8(lm_bytes).map_err(|_| "MIRROR_LANDMARKS_NOT_UTF8".to_string())?;
-        let _ = MtcLandmarkBundle::decode_c2sp_landmarks_text(&lm_text, now_unix)?;
-
+        let ca_pk_arr = self.resolve_pinned_ca_pk(track)?;
         let prev_frontier = self
             .verified_frontiers
             .get(&(track, log_no))
             .copied()
             .unwrap_or_else(|| MtcSingleLogFrontier::new(log_no));
-        let prev_size = prev_frontier.tree_size;
-        let prev_root = prev_frontier.root_hash();
+        Ok((ca_pk_arr, prev_frontier, self.pen))
+    }
 
-        if cp.tree_size < prev_size {
+    #[allow(clippy::too_many_arguments)]
+    fn commit_audited_and_sign(
+        &mut self,
+        track: MtcCaTrack,
+        log_no: u16,
+        base_prev_size: u64,
+        staged_frontier: Option<MtcSingleLogFrontier>,
+        cp: &MtcCheckpoint,
+        right_needed: bool,
+        witness_timestamp_unix: u64,
+    ) -> Result<MirrorCosignBundle, String> {
+        let cur_frontier = self
+            .verified_frontiers
+            .get(&(track, log_no))
+            .copied()
+            .unwrap_or_else(|| MtcSingleLogFrontier::new(log_no));
+        if cp.tree_size < cur_frontier.tree_size {
             return Err("MIRROR_SPLIT_VIEW_TREE_SIZE_REGRESSION".into());
         }
-        if cp.tree_size == prev_size {
-            if *cp.root_hash != prev_root {
+        if cp.tree_size == cur_frontier.tree_size {
+            if *cp.root_hash != cur_frontier.root_hash() {
                 return Err("MIRROR_SPLIT_VIEW_SAME_SIZE_ROOT_MISMATCH".into());
             }
-        } else {
-            if prev_size > 0 {
-                let (st_cons, proof) = http_get_raw(
-                    addr,
-                    &format!(
-                        "/mtc/{slug}/{log_no}/consistency?old={prev_size}&new={}",
-                        cp.tree_size
-                    ),
-                    None,
-                )?;
-                if st_cons != 200 {
-                    return Err(format!("MIRROR_HTTP_CONSISTENCY_STATUS_{st_cons}"));
-                }
-                verify_subtree_consistency_proof(
-                    cp.tree_size,
-                    0,
-                    prev_size,
-                    &prev_root,
-                    &*cp.root_hash,
-                    &proof,
-                )
-                .map_err(|e| format!("MIRROR_HTTP_CONSISTENCY_FAILED: {e:?}"))?;
+        } else if let Some(next_frontier) = staged_frontier {
+            if cur_frontier.tree_size != base_prev_size {
+                return Err("MIRROR_CONCURRENT_FRONTIER_ADVANCE_RETRY".into());
             }
-
-            // Advance `staged_frontier` leaf-by-leaf strictly over audited incremental entries
-            // `prev_size..cp.tree_size` and verify `staged_frontier.root_hash() == cp.root_hash` (`M03`)!
-            let mut staged_frontier = prev_frontier;
-            let first_tile = prev_size / (MTC_TILE_WIDTH as u64);
-            let skip_in_first_tile = (prev_size % (MTC_TILE_WIDTH as u64)) as usize;
-            let total_full_tiles = cp.tree_size / (MTC_TILE_WIDTH as u64);
-            let rem_entries = (cp.tree_size % (MTC_TILE_WIDTH as u64)) as u16;
-            for t_idx in first_tile..total_full_tiles {
-                let rel = format_c2sp_entry_bundle_path(t_idx, None);
-                let (st_t, bundle) =
-                    http_get_raw(addr, &format!("/mtc/{slug}/{log_no}/{rel}"), None)?;
-                if st_t != 200 {
-                    return Err(format!("MIRROR_HTTP_FULL_ENTRY_TILE_STATUS_{st_t}"));
-                }
-                let skip = if t_idx == first_tile { skip_in_first_tile } else { 0 };
-                audit_and_fold_entry_bundle(
-                    &bundle,
-                    MTC_TILE_WIDTH,
-                    skip,
-                    track,
-                    &ca_id,
-                    &mut staged_frontier,
-                )?;
-            }
-            if rem_entries > 0 {
-                let rel = format_c2sp_entry_bundle_path(total_full_tiles, Some(rem_entries));
-                let (st_t, bundle) =
-                    http_get_raw(addr, &format!("/mtc/{slug}/{log_no}/{rel}"), None)?;
-                if st_t != 200 {
-                    return Err(format!("MIRROR_HTTP_PARTIAL_ENTRY_TILE_STATUS_{st_t}"));
-                }
-                let skip = if total_full_tiles == first_tile {
-                    skip_in_first_tile
-                } else {
-                    0
-                };
-                audit_and_fold_entry_bundle(
-                    &bundle,
-                    rem_entries as usize,
-                    skip,
-                    track,
-                    &ca_id,
-                    &mut staged_frontier,
-                )?;
-            }
-            if staged_frontier.tree_size != cp.tree_size
-                || staged_frontier.root_hash() != *cp.root_hash
-            {
-                return Err("MIRROR_INCREMENTAL_LEAF_ROOT_HASH_MISMATCH".into());
-            }
-            self.verified_frontiers.insert((track, log_no), staged_frontier);
+            self.verified_frontiers.insert((track, log_no), next_frontier);
             self.persist_vault()?;
         }
 
-        // Verify that `cp.left_covering` & `cp.right_covering` match `find_covering_subtrees` and
-        // are cryptographically included in `cp.root_hash` (`M03`):
-        let ((exp_ls, exp_le), (exp_rs, exp_re)) =
-            find_covering_subtrees(cp.prev_tree_size, cp.tree_size)?;
-        if (cp.left_covering.start, cp.left_covering.end) != (exp_ls, exp_le)
-            || (cp.right_covering.start, cp.right_covering.end) != (exp_rs, exp_re)
-        {
-            return Err("MIRROR_COVERING_SUBTREE_BOUNDS_MISMATCH".into());
-        }
-        for (s, e, sub_hash) in [
-            (
-                cp.left_covering.start,
-                cp.left_covering.end,
-                *cp.left_covering.subtree_hash,
-            ),
-            (
-                cp.right_covering.start,
-                cp.right_covering.end,
-                *cp.right_covering.subtree_hash,
-            ),
-        ] {
-            if s < e {
-                if !is_valid_subtree_in_tree(s, e, cp.tree_size) {
-                    return Err("MIRROR_INVALID_COVERING_SUBTREE_RANGE".into());
-                }
-                if s == 0 && e == cp.tree_size {
-                    if sub_hash != *cp.root_hash {
-                        return Err("MIRROR_FULL_COVERING_SUBTREE_HASH_MISMATCH".into());
-                    }
-                } else {
-                    let (st_sub, sub_proof) = http_get_raw(
-                        addr,
-                        &format!(
-                            "/mtc/{slug}/{log_no}/consistency?start={s}&end={e}&new={}",
-                            cp.tree_size
-                        ),
-                        None,
-                    )?;
-                    if st_sub != 200 {
-                        return Err(format!("MIRROR_COVERING_CONSISTENCY_STATUS_{st_sub}"));
-                    }
-                    verify_subtree_consistency_proof(
-                        cp.tree_size,
-                        s,
-                        e,
-                        &sub_hash,
-                        &*cp.root_hash,
-                        &sub_proof,
-                    )
-                    .map_err(|e| format!("MIRROR_COVERING_SUBTREE_PROOF_FAILED: {e:?}"))?;
-                }
-            }
-        }
-
-        let sk = ml_dsa_65::PrivateKey::try_from_bytes(self.sk_bytes)
+        let ca_id = track.ca_id(self.pen);
+        let log_id = ca_id.issuance_log_id(log_no)?;
+        let sk = ml_dsa_44::PrivateKey::try_from_bytes(self.sk_bytes)
             .map_err(|_| "INVALID_MIRROR_SK".to_string())?;
-        let cp_sig = sign_cosigned_subtree_mldsa65(
+        let cp_sig = sign_cosigned_subtree_mldsa44(
             &sk,
             &CosignedSubtree {
                 cosigner_id: self.cosigner_id.clone(),
-                timestamp: cp.timestamp_unix,
+                timestamp: witness_timestamp_unix,
                 log_id: log_id.clone(),
                 start: 0,
                 end: cp.tree_size,
@@ -1549,7 +1362,7 @@ impl MtcHttpMirrorCosignerClient {
             signature: ByteBuf::from(cp_sig),
         };
         let left_covering_sig = if cp.left_covering.start < cp.left_covering.end {
-            let s = sign_cosigned_subtree_mldsa65(
+            let s = sign_cosigned_subtree_mldsa44(
                 &sk,
                 &CosignedSubtree {
                     cosigner_id: self.cosigner_id.clone(),
@@ -1568,7 +1381,7 @@ impl MtcHttpMirrorCosignerClient {
             None
         };
         let right_covering_sig = if right_needed {
-            let s = sign_cosigned_subtree_mldsa65(
+            let s = sign_cosigned_subtree_mldsa44(
                 &sk,
                 &CosignedSubtree {
                     cosigner_id: self.cosigner_id.clone(),
@@ -1587,14 +1400,47 @@ impl MtcHttpMirrorCosignerClient {
             None
         };
 
-        Ok((
-            cp,
-            MirrorCosignBundle {
-                checkpoint_sig,
-                left_covering_sig,
-                right_covering_sig,
-            },
-        ))
+        Ok(MirrorCosignBundle {
+            checkpoint_sig,
+            left_covering_sig,
+            right_covering_sig,
+            witness_timestamp_unix,
+        })
+    }
+
+    /// Pulls `/mtc/{track}/{log_no}/{checkpoint,landmarks,consistency,tile/entries/*}` from `addr`,
+    /// verifies the pinned CA Cosigner signature, same-size root equality, append-only consistency,
+    /// leaf-by-leaf incremental root matching via [`MtcSingleLogFrontier`], and covering-subtree
+    /// proofs, persists the frontier, and returns BOTH checkpoint (`witness_timestamp_unix > 0`) AND
+    /// covering-subtree (`timestamp == 0`) `ML-DSA-44` cosignatures (`M03`, `MT-05..08`).
+    pub fn pull_audit_and_cosign_bundle_for_track(
+        &mut self,
+        addr: SocketAddr,
+        track: MtcCaTrack,
+        log_no: u16,
+        witness_now_unix: u64,
+    ) -> Result<(MtcCheckpoint, MirrorCosignBundle), String> {
+        let witness_ts = witness_now_unix.max(1);
+        let (ca_pk_arr, prev_frontier, pen) = self.snapshot_audit_state(track, log_no)?;
+        let (cp, staged_frontier, right_needed) = audit_upstream_mtc_log_without_lock(
+            addr,
+            track,
+            log_no,
+            pen,
+            ca_pk_arr,
+            prev_frontier,
+            witness_ts,
+        )?;
+        let bundle = self.commit_audited_and_sign(
+            track,
+            log_no,
+            prev_frontier.tree_size,
+            staged_frontier,
+            &cp,
+            right_needed,
+            witness_ts,
+        )?;
+        Ok((cp, bundle))
     }
 
     /// Convenience wrapper auditing `self.track` at `log_no` and returning `(checkpoint, checkpoint_sig)`.
@@ -1606,15 +1452,248 @@ impl MtcHttpMirrorCosignerClient {
     ) -> Result<(MtcCheckpoint, MtcCosignature), String> {
         let track = self.track;
         let (cp, bundle) =
-            self.pull_audit_and_cosign_bundle_for_track(addr, track, log_no, None, now_unix)?;
+            self.pull_audit_and_cosign_bundle_for_track(addr, track, log_no, now_unix)?;
         Ok((cp, bundle.checkpoint_sig))
     }
 }
 
-/// Independent TCP/HTTP Mirror Cosigner daemon (`M02`, `M03`).
+/// Lock-free upstream HTTP pull and cryptographic audit (`MT-06`: executes completely outside the
+/// mirror daemon's frontier `Mutex` so slow upstream network I/O never stalls other threads).
+fn audit_upstream_mtc_log_without_lock(
+    addr: SocketAddr,
+    track: MtcCaTrack,
+    log_no: u16,
+    pen: u64,
+    ca_pk_arr: [u8; ML_DSA_44_PK_BYTES],
+    prev_frontier: MtcSingleLogFrontier,
+    witness_now_unix: u64,
+) -> Result<(MtcCheckpoint, Option<MtcSingleLogFrontier>, bool), String> {
+    let ca_id = track.ca_id(pen);
+    let ca_pk = ml_dsa_44::PublicKey::try_from_bytes(ca_pk_arr)
+        .map_err(|_| "MIRROR_INVALID_CA_ML_DSA_44_PK".to_string())?;
+
+    let slug = track.slug();
+    let (status_cp, cp_bytes) = http_get_raw(
+        addr,
+        &format!("/mtc/{slug}/{log_no}/checkpoint"),
+        Some("application/cbor"),
+    )?;
+    if status_cp != 200 {
+        return Err(format!("MIRROR_HTTP_CHECKPOINT_STATUS_{status_cp}"));
+    }
+    let cp: MtcCheckpoint =
+        cbor2::from_slice(&cp_bytes).map_err(|e| format!("MIRROR_DECODE_CHECKPOINT: {e}"))?;
+    if cp.ca_id != ca_id || cp.log_number != log_no || cp.timestamp_unix == 0 {
+        return Err("MIRROR_CHECKPOINT_ORIGIN_OR_TIMESTAMP_MISMATCH".into());
+    }
+    if witness_now_unix.abs_diff(cp.timestamp_unix) > MIRROR_MAX_CLOCK_SKEW_SECS {
+        return Err(format!(
+            "MIRROR_CHECKPOINT_CLOCK_SKEW_EXCEEDED: witness={witness_now_unix}, ca={}",
+            cp.timestamp_unix
+        ));
+    }
+
+    let log_id = ca_id.issuance_log_id(log_no)?;
+    verify_ca_cosig_in_list(
+        &ca_id,
+        &ca_pk,
+        &CosignedSubtree {
+            cosigner_id: ca_id.clone(),
+            timestamp: cp.timestamp_unix,
+            log_id: log_id.clone(),
+            start: 0,
+            end: cp.tree_size,
+            subtree_hash: *cp.root_hash,
+        },
+        &cp.checkpoint_signatures,
+    )?;
+    if cp.left_covering.start < cp.left_covering.end {
+        verify_ca_cosig_in_list(
+            &ca_id,
+            &ca_pk,
+            &CosignedSubtree {
+                cosigner_id: ca_id.clone(),
+                timestamp: 0,
+                log_id: log_id.clone(),
+                start: cp.left_covering.start,
+                end: cp.left_covering.end,
+                subtree_hash: *cp.left_covering.subtree_hash,
+            },
+            &cp.left_subtree_signatures,
+        )?;
+    }
+    let right_needed = cp.right_covering.start < cp.right_covering.end
+        && !(cp.left_covering.start == 0
+            && cp.left_covering.end == cp.tree_size
+            && cp.right_covering.start == cp.right_covering.end);
+    if right_needed {
+        verify_ca_cosig_in_list(
+            &ca_id,
+            &ca_pk,
+            &CosignedSubtree {
+                cosigner_id: ca_id.clone(),
+                timestamp: 0,
+                log_id,
+                start: cp.right_covering.start,
+                end: cp.right_covering.end,
+                subtree_hash: *cp.right_covering.subtree_hash,
+            },
+            &cp.right_subtree_signatures,
+        )?;
+    }
+
+    let (status_lm, lm_bytes) =
+        http_get_raw(addr, &format!("/mtc/{slug}/{log_no}/landmarks"), None)?;
+    if status_lm != 200 {
+        return Err(format!("MIRROR_HTTP_LANDMARKS_STATUS_{status_lm}"));
+    }
+    let lm_text =
+        String::from_utf8(lm_bytes).map_err(|_| "MIRROR_LANDMARKS_NOT_UTF8".to_string())?;
+    let _ = MtcLandmarkBundle::decode_c2sp_landmarks_text(&lm_text, witness_now_unix)?;
+
+    let prev_size = prev_frontier.tree_size;
+    let prev_root = prev_frontier.root_hash();
+    if cp.tree_size < prev_size {
+        return Err("MIRROR_SPLIT_VIEW_TREE_SIZE_REGRESSION".into());
+    }
+    let next_frontier_opt = if cp.tree_size == prev_size {
+        if *cp.root_hash != prev_root {
+            return Err("MIRROR_SPLIT_VIEW_SAME_SIZE_ROOT_MISMATCH".into());
+        }
+        None
+    } else {
+        if prev_size > 0 {
+            let (st_cons, proof) = http_get_raw(
+                addr,
+                &format!(
+                    "/mtc/{slug}/{log_no}/consistency?old={prev_size}&new={}",
+                    cp.tree_size
+                ),
+                None,
+            )?;
+            if st_cons != 200 {
+                return Err(format!("MIRROR_HTTP_CONSISTENCY_STATUS_{st_cons}"));
+            }
+            verify_subtree_consistency_proof(
+                cp.tree_size,
+                0,
+                prev_size,
+                &prev_root,
+                &*cp.root_hash,
+                &proof,
+            )
+            .map_err(|e| format!("MIRROR_HTTP_CONSISTENCY_FAILED: {e:?}"))?;
+        }
+
+        let mut staged_frontier = prev_frontier;
+        let first_tile = prev_size / (MTC_TILE_WIDTH as u64);
+        let skip_in_first_tile = (prev_size % (MTC_TILE_WIDTH as u64)) as usize;
+        let total_full_tiles = cp.tree_size / (MTC_TILE_WIDTH as u64);
+        let rem_entries = (cp.tree_size % (MTC_TILE_WIDTH as u64)) as u16;
+        for t_idx in first_tile..total_full_tiles {
+            let rel = format_c2sp_entry_bundle_path(t_idx, None);
+            let (st_t, bundle) =
+                http_get_raw(addr, &format!("/mtc/{slug}/{log_no}/{rel}"), None)?;
+            if st_t != 200 {
+                return Err(format!("MIRROR_HTTP_FULL_ENTRY_TILE_STATUS_{st_t}"));
+            }
+            let skip = if t_idx == first_tile { skip_in_first_tile } else { 0 };
+            audit_and_fold_entry_bundle(
+                &bundle,
+                MTC_TILE_WIDTH,
+                skip,
+                track,
+                &ca_id,
+                &mut staged_frontier,
+            )?;
+        }
+        if rem_entries > 0 {
+            let rel = format_c2sp_entry_bundle_path(total_full_tiles, Some(rem_entries));
+            let (st_t, bundle) =
+                http_get_raw(addr, &format!("/mtc/{slug}/{log_no}/{rel}"), None)?;
+            if st_t != 200 {
+                return Err(format!("MIRROR_HTTP_PARTIAL_ENTRY_TILE_STATUS_{st_t}"));
+            }
+            let skip = if total_full_tiles == first_tile {
+                skip_in_first_tile
+            } else {
+                0
+            };
+            audit_and_fold_entry_bundle(
+                &bundle,
+                rem_entries as usize,
+                skip,
+                track,
+                &ca_id,
+                &mut staged_frontier,
+            )?;
+        }
+        if staged_frontier.tree_size != cp.tree_size || staged_frontier.root_hash() != *cp.root_hash {
+            return Err("MIRROR_INCREMENTAL_LEAF_ROOT_HASH_MISMATCH".into());
+        }
+        Some(staged_frontier)
+    };
+
+    let ((exp_ls, exp_le), (exp_rs, exp_re)) =
+        find_covering_subtrees(cp.prev_tree_size, cp.tree_size)?;
+    if (cp.left_covering.start, cp.left_covering.end) != (exp_ls, exp_le)
+        || (cp.right_covering.start, cp.right_covering.end) != (exp_rs, exp_re)
+    {
+        return Err("MIRROR_COVERING_SUBTREE_BOUNDS_MISMATCH".into());
+    }
+    for (s, e, sub_hash) in [
+        (
+            cp.left_covering.start,
+            cp.left_covering.end,
+            *cp.left_covering.subtree_hash,
+        ),
+        (
+            cp.right_covering.start,
+            cp.right_covering.end,
+            *cp.right_covering.subtree_hash,
+        ),
+    ] {
+        if s < e {
+            if !is_valid_subtree_in_tree(s, e, cp.tree_size) {
+                return Err("MIRROR_INVALID_COVERING_SUBTREE_RANGE".into());
+            }
+            if s == 0 && e == cp.tree_size {
+                if sub_hash != *cp.root_hash {
+                    return Err("MIRROR_FULL_COVERING_SUBTREE_HASH_MISMATCH".into());
+                }
+            } else {
+                let (st_sub, sub_proof) = http_get_raw(
+                    addr,
+                    &format!(
+                        "/mtc/{slug}/{log_no}/consistency?start={s}&end={e}&new={}",
+                        cp.tree_size
+                    ),
+                    None,
+                )?;
+                if st_sub != 200 {
+                    return Err(format!("MIRROR_COVERING_CONSISTENCY_STATUS_{st_sub}"));
+                }
+                verify_subtree_consistency_proof(
+                    cp.tree_size,
+                    s,
+                    e,
+                    &sub_hash,
+                    &*cp.root_hash,
+                    &sub_proof,
+                )
+                .map_err(|e| format!("MIRROR_COVERING_SUBTREE_PROOF_FAILED: {e:?}"))?;
+            }
+        }
+    }
+
+    Ok((cp, next_frontier_opt, right_needed))
+}
+
+/// Independent TCP/HTTP Mirror Cosigner daemon (`M02`, `M03`, `MT-05..08`).
 ///
-/// Owns its isolated `ML-DSA-65` private key (`0o600` vault) and audited [`MtcSingleLogFrontier`]
-/// state in a separate service listener; the gateway communicates with it strictly over TCP/HTTP.
+/// Owns its isolated `ML-DSA-44` private key (`0o600` vault), pinned upstream `source_http_addr`,
+/// pinned CA Cosigner `ML-DSA-44` public keys, and audited [`MtcSingleLogFrontier`] state in a
+/// separate service listener; rejects unauthenticated, SSRF, or oversized HTTP requests.
 pub struct MtcMirrorCosignerDaemon;
 
 impl MtcMirrorCosignerDaemon {
@@ -1624,8 +1703,12 @@ impl MtcMirrorCosignerDaemon {
         cosigner_id: TrustAnchorId,
         operator_org: impl Into<String>,
         pen: u64,
-        pinned_ca_pks: BTreeMap<MtcCaTrack, [u8; PK_BYTES]>,
+        pinned_source_http_addr: SocketAddr,
+        pinned_ca_pks: BTreeMap<MtcCaTrack, [u8; ML_DSA_44_PK_BYTES]>,
     ) -> Result<(ExternalMirrorCosignerEndpoint, MtcMirrorCosignerDaemonHandle), String> {
+        if pinned_ca_pks.is_empty() {
+            return Err("MIRROR_DAEMON_REQUIRES_PINNED_CA_PKS".into());
+        }
         let org = operator_org.into();
         let mut client = MtcHttpMirrorCosignerClient::load_or_generate_isolated(
             vault_path,
@@ -1633,7 +1716,7 @@ impl MtcMirrorCosignerDaemon {
             org.clone(),
             pen,
         )?;
-        for (track, pk) in pinned_ca_pks {
+        for (&track, &pk) in &pinned_ca_pks {
             client.pin_ca_public_key(track, pk);
         }
         let pk_bytes = client.pk_bytes;
@@ -1645,6 +1728,10 @@ impl MtcMirrorCosignerDaemon {
         let stop_srv = Arc::clone(&stop_flag);
         let online_srv = Arc::clone(&online_flag);
         let shared_client = Arc::new(Mutex::new(client));
+        let pinned_map = Arc::new(pinned_ca_pks);
+        let replay_nonces: Arc<Mutex<VecDeque<([u8; 16], u64)>>> =
+            Arc::new(Mutex::new(VecDeque::new()));
+        let active_workers = Arc::new(AtomicUsize::new(0));
 
         thread::spawn(move || {
             for conn in listener.incoming() {
@@ -1665,10 +1752,63 @@ impl MtcMirrorCosignerDaemon {
                     );
                     continue;
                 }
-                let Ok(req) = read_http_request(&mut stream) else {
+                if active_workers.load(Ordering::Relaxed) >= MAX_MIRROR_CONCURRENT_CONNS {
+                    write_http_response(
+                        &mut stream,
+                        503,
+                        "Service Unavailable",
+                        "text/plain",
+                        &[],
+                        b"MIRROR_COSIGNER_BUSY",
+                    );
                     continue;
-                };
-                if req.method == "POST" && req.path == "/cosign" {
+                }
+                let worker_ctr = Arc::clone(&active_workers);
+                worker_ctr.fetch_add(1, Ordering::Relaxed);
+                let client_arc = Arc::clone(&shared_client);
+                let pinned_arc = Arc::clone(&pinned_map);
+                let nonces_arc = Arc::clone(&replay_nonces);
+
+                thread::spawn(move || {
+                    struct WorkerGuard(Arc<AtomicUsize>);
+                    impl Drop for WorkerGuard {
+                        fn drop(&mut self) {
+                            self.0.fetch_sub(1, Ordering::Relaxed);
+                        }
+                    }
+                    let _guard = WorkerGuard(worker_ctr);
+
+                    let deadline = Instant::now() + MIRROR_HTTP_DEADLINE;
+                    let req = match read_http_request_with_limits(
+                        &mut stream,
+                        deadline,
+                        MAX_MIRROR_RPC_BODY_BYTES,
+                    ) {
+                        Ok(r) => r,
+                        Err(HttpReadError::PayloadTooLarge) => {
+                            write_http_response(
+                                &mut stream,
+                                413,
+                                "Payload Too Large",
+                                "text/plain",
+                                &[],
+                                b"MIRROR_RPC_PAYLOAD_TOO_LARGE",
+                            );
+                            return;
+                        }
+                        Err(HttpReadError::Malformed) => return,
+                    };
+                    if req.method != "POST" || req.path != "/cosign" {
+                        write_http_response(
+                            &mut stream,
+                            404,
+                            "Not Found",
+                            "text/plain",
+                            &[],
+                            b"not found",
+                        );
+                        return;
+                    }
                     let rpc_req: MirrorCosignRpcRequest = match cbor2::from_slice(&req.body) {
                         Ok(r) => r,
                         Err(e) => {
@@ -1680,32 +1820,156 @@ impl MtcMirrorCosignerDaemon {
                                 &[],
                                 e.to_string().as_bytes(),
                             );
-                            continue;
+                            return;
                         }
                     };
-                    let Ok(src_addr) = rpc_req.source_http_addr.parse::<SocketAddr>() else {
+                    let Some(&pinned_ca_pk_arr) = pinned_arc.get(&rpc_req.track) else {
                         write_http_response(
                             &mut stream,
-                            400,
-                            "Bad Request",
+                            403,
+                            "Forbidden",
                             "text/plain",
                             &[],
-                            b"INVALID_SOURCE_HTTP_ADDR",
+                            b"MIRROR_TRACK_CA_NOT_PINNED",
                         );
-                        continue;
+                        return;
                     };
-                    let res = shared_client
+                    let mirror_now = unix_now_secs().max(1);
+                    if mirror_now.abs_diff(rpc_req.request_unix_secs) > MIRROR_MAX_CLOCK_SKEW_SECS {
+                        write_http_response(
+                            &mut stream,
+                            401,
+                            "Unauthorized",
+                            "text/plain",
+                            &[],
+                            b"MIRROR_AUTH_TIMESTAMP_SKEW",
+                        );
+                        return;
+                    }
+                    let Ok(ca_pk) = ml_dsa_44::PublicKey::try_from_bytes(pinned_ca_pk_arr) else {
+                        write_http_response(
+                            &mut stream,
+                            500,
+                            "Error",
+                            "text/plain",
+                            &[],
+                            b"MIRROR_PINNED_CA_PK_CORRUPT",
+                        );
+                        return;
+                    };
+                    let Ok(sig_arr) =
+                        <[u8; ML_DSA_44_SIG_BYTES]>::try_from(rpc_req.ca_auth_sig.as_slice())
+                    else {
+                        write_http_response(
+                            &mut stream,
+                            401,
+                            "Unauthorized",
+                            "text/plain",
+                            &[],
+                            b"MIRROR_AUTH_SIG_LEN_INVALID",
+                        );
+                        return;
+                    };
+                    let auth_msg = encode_mirror_cosign_auth_msg(
+                        rpc_req.track,
+                        rpc_req.log_no,
+                        rpc_req.request_unix_secs,
+                        &rpc_req.request_nonce,
+                    );
+                    if !ca_pk.verify(&auth_msg, &sig_arr, b"") {
+                        write_http_response(
+                            &mut stream,
+                            401,
+                            "Unauthorized",
+                            "text/plain",
+                            &[],
+                            b"MIRROR_AUTH_SIGNATURE_INVALID",
+                        );
+                        return;
+                    }
+                    {
+                        let mut nonces = nonces_arc.lock().unwrap();
+                        while let Some(&(_, ts)) = nonces.front() {
+                            if mirror_now.saturating_sub(ts) > MIRROR_MAX_CLOCK_SKEW_SECS {
+                                nonces.pop_front();
+                            } else {
+                                break;
+                            }
+                        }
+                        if nonces.iter().any(|(n, _)| n == &*rpc_req.request_nonce) {
+                            write_http_response(
+                                &mut stream,
+                                401,
+                                "Unauthorized",
+                                "text/plain",
+                                &[],
+                                b"MIRROR_AUTH_REPLAYED_NONCE",
+                            );
+                            return;
+                        }
+                        if nonces.len() >= MIRROR_NONCE_REPLAY_CACHE_CAP {
+                            nonces.pop_front();
+                        }
+                        nonces.push_back((*rpc_req.request_nonce, mirror_now));
+                    }
+
+                    // Step 1: Read lightweight frontier snapshot under brief lock.
+                    let snap_res = client_arc
                         .lock()
                         .unwrap()
-                        .pull_audit_and_cosign_bundle_for_track(
-                            src_addr,
-                            rpc_req.track,
-                            rpc_req.log_no,
-                            Some(*rpc_req.ca_pk_bytes),
-                            rpc_req.now_unix,
-                        );
-                    match res {
-                        Ok((_cp, bundle)) => {
+                        .snapshot_audit_state(rpc_req.track, rpc_req.log_no);
+                    let (ca_pk_snap, prev_frontier, pen_snap) = match snap_res {
+                        Ok(v) => v,
+                        Err(e) => {
+                            write_http_response(
+                                &mut stream,
+                                422,
+                                "Unprocessable Entity",
+                                "text/plain",
+                                &[],
+                                e.as_bytes(),
+                            );
+                            return;
+                        }
+                    };
+
+                    // Step 2: Pull & audit upstream log WITHOUT holding `client_arc` Mutex (`MT-06`)!
+                    let audit_res = audit_upstream_mtc_log_without_lock(
+                        pinned_source_http_addr,
+                        rpc_req.track,
+                        rpc_req.log_no,
+                        pen_snap,
+                        ca_pk_snap,
+                        prev_frontier,
+                        mirror_now,
+                    );
+                    let (cp, staged_frontier, right_needed) = match audit_res {
+                        Ok(v) => v,
+                        Err(e) => {
+                            write_http_response(
+                                &mut stream,
+                                422,
+                                "Unprocessable Entity",
+                                "text/plain",
+                                &[],
+                                e.as_bytes(),
+                            );
+                            return;
+                        }
+                    };
+
+                    // Step 3: Commit audited frontier & emit `ML-DSA-44` signatures under brief lock.
+                    let commit_res = client_arc.lock().unwrap().commit_audited_and_sign(
+                        rpc_req.track,
+                        rpc_req.log_no,
+                        prev_frontier.tree_size,
+                        staged_frontier,
+                        &cp,
+                        right_needed,
+                        mirror_now,
+                    );
+                    match commit_res {
+                        Ok(bundle) => {
                             let body = cbor2::to_canonical_vec(&bundle).unwrap();
                             write_http_response(
                                 &mut stream,
@@ -1727,9 +1991,7 @@ impl MtcMirrorCosignerDaemon {
                             );
                         }
                     }
-                } else {
-                    write_http_response(&mut stream, 404, "Not Found", "text/plain", &[], b"not found");
-                }
+                });
             }
         });
 
@@ -1753,14 +2015,14 @@ impl MtcMirrorCosignerDaemon {
 
 fn verify_ca_cosig_in_list(
     ca_id: &TrustAnchorId,
-    ca_pk: &ml_dsa_65::PublicKey,
+    ca_pk: &ml_dsa_44::PublicKey,
     target: &CosignedSubtree,
     sigs: &[MtcCosignature],
 ) -> Result<(), String> {
     let Some(ca_sig) = sigs.iter().find(|s| &s.cosigner_id == ca_id) else {
         return Err("MIRROR_CHECKPOINT_MISSING_CA_COSIGNATURE".into());
     };
-    let sig_arr: [u8; SIG_BYTES] = ca_sig
+    let sig_arr: [u8; ML_DSA_44_SIG_BYTES] = ca_sig
         .signature
         .as_slice()
         .try_into()
@@ -1774,16 +2036,16 @@ fn verify_ca_cosig_in_list(
 
 fn verify_mirror_cosig_for_subtree(
     mirror_id: &TrustAnchorId,
-    mirror_pk_bytes: &[u8; PK_BYTES],
+    mirror_pk_bytes: &[u8; ML_DSA_44_PK_BYTES],
     sub: &CosignedSubtree,
     cosig: &MtcCosignature,
 ) -> Result<(), String> {
     if &cosig.cosigner_id != mirror_id {
         return Err("MIRROR_RESPONSE_COSIGNER_ID_MISMATCH".into());
     }
-    let pk = ml_dsa_65::PublicKey::try_from_bytes(*mirror_pk_bytes)
+    let pk = ml_dsa_44::PublicKey::try_from_bytes(*mirror_pk_bytes)
         .map_err(|_| "MIRROR_INVALID_PK".to_string())?;
-    let sig_arr: [u8; SIG_BYTES] = cosig
+    let sig_arr: [u8; ML_DSA_44_SIG_BYTES] = cosig
         .signature
         .as_slice()
         .try_into()
@@ -1797,13 +2059,113 @@ fn verify_mirror_cosig_for_subtree(
     Ok(())
 }
 
+/// Bounded HTTP/1.1 response reader with strict wall-clock deadline, bounded header line lengths,
+/// bounded header count, and pre-allocation `Content-Length` cap (`MT-06`).
+fn read_bounded_http_response(
+    stream: TcpStream,
+    deadline: Instant,
+    max_body_bytes: usize,
+    err_prefix: &str,
+) -> Result<(u16, Vec<u8>), String> {
+    let refresh_deadline = |s: &TcpStream| -> Result<(), String> {
+        let rem = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| format!("{err_prefix}_DEADLINE_EXCEEDED"))?;
+        s.set_read_timeout(Some(rem)).map_err(|e| e.to_string())
+    };
+    let read_hdr_line = |reader: &mut BufReader<TcpStream>| -> Result<String, String> {
+        refresh_deadline(reader.get_ref())?;
+        let mut buf = Vec::new();
+        let n = reader
+            .take((MAX_HEADER_LINE_BYTES + 1) as u64)
+            .read_until(b'\n', &mut buf)
+            .map_err(|e| format!("{err_prefix}_READ_HEADER_FAILED: {e}"))?;
+        if n == 0 {
+            return Err(format!("{err_prefix}_UNEXPECTED_EOF"));
+        }
+        if buf.len() > MAX_HEADER_LINE_BYTES {
+            return Err(format!("{err_prefix}_HEADER_LINE_TOO_LONG"));
+        }
+        String::from_utf8(buf).map_err(|_| format!("{err_prefix}_HEADER_NOT_UTF8"))
+    };
+
+    let mut reader = BufReader::new(stream);
+    let status_line = read_hdr_line(&mut reader)?;
+    let status_code: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|c| c.parse().ok())
+        .ok_or_else(|| format!("{err_prefix}_BAD_STATUS_LINE"))?;
+
+    let mut content_len: Option<usize> = None;
+    let mut header_count = 0usize;
+    loop {
+        let line = read_hdr_line(&mut reader)?;
+        if line == "\r\n" || line == "\n" {
+            break;
+        }
+        header_count += 1;
+        if header_count > MAX_HTTP_HEADERS {
+            return Err(format!("{err_prefix}_TOO_MANY_HEADERS"));
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                let parsed: usize = v
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("{err_prefix}_INVALID_CONTENT_LENGTH"))?;
+                if parsed > max_body_bytes {
+                    return Err(format!(
+                        "{err_prefix}_BODY_TOO_LARGE: {parsed} > {max_body_bytes}"
+                    ));
+                }
+                content_len = Some(parsed);
+            }
+        }
+    }
+
+    let target_cap = content_len.unwrap_or(0).min(64 * 1024);
+    let mut body = Vec::with_capacity(target_cap);
+    let mut chunk = [0u8; 8192];
+    if let Some(expected_len) = content_len {
+        while body.len() < expected_len {
+            refresh_deadline(reader.get_ref())?;
+            let want = (expected_len - body.len()).min(chunk.len());
+            let n = reader
+                .read(&mut chunk[..want])
+                .map_err(|e| format!("{err_prefix}_READ_BODY_FAILED: {e}"))?;
+            if n == 0 {
+                return Err(format!("{err_prefix}_TRUNCATED_BODY"));
+            }
+            body.extend_from_slice(&chunk[..n]);
+        }
+    } else {
+        loop {
+            refresh_deadline(reader.get_ref())?;
+            let n = reader
+                .read(&mut chunk)
+                .map_err(|e| format!("{err_prefix}_READ_BODY_FAILED: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            if body.len() + n > max_body_bytes {
+                return Err(format!("{err_prefix}_BODY_TOO_LARGE_NO_CL"));
+            }
+            body.extend_from_slice(&chunk[..n]);
+        }
+    }
+    Ok((status_code, body))
+}
+
 fn call_external_mirror_cosigner(
     endpoint: &ExternalMirrorCosignerEndpoint,
     req_cbor: &[u8],
 ) -> Result<MirrorCosignBundle, String> {
+    let deadline = Instant::now() + MIRROR_HTTP_DEADLINE;
     let mut s = TcpStream::connect_timeout(&endpoint.rpc_addr, Duration::from_secs(5))
         .map_err(|e| format!("MIRROR_RPC_CONNECT_FAILED({}): {e}", endpoint.operator_org))?;
-    s.set_read_timeout(Some(Duration::from_secs(5)))
+    s.set_write_timeout(Some(Duration::from_secs(5)))
         .map_err(|e| e.to_string())?;
     let hdr = format!(
         "POST /cosign HTTP/1.1\r\nHost: {}\r\nContent-Type: application/cbor\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -1813,36 +2175,8 @@ fn call_external_mirror_cosigner(
     s.write_all(hdr.as_bytes())
         .and_then(|()| s.write_all(req_cbor))
         .map_err(|e| format!("MIRROR_RPC_WRITE_FAILED({}): {e}", endpoint.operator_org))?;
-    let mut reader = BufReader::new(s);
-    let mut status_line = String::new();
-    reader
-        .read_line(&mut status_line)
-        .map_err(|e| format!("MIRROR_RPC_READ_STATUS_FAILED({}): {e}", endpoint.operator_org))?;
-    let status_code: u16 = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|c| c.parse().ok())
-        .ok_or_else(|| format!("MIRROR_RPC_BAD_STATUS_LINE: {status_line}"))?;
-    let mut content_len: Option<usize> = None;
-    loop {
-        let mut line = String::new();
-        let n = reader.read_line(&mut line).map_err(|e| e.to_string())?;
-        if n == 0 || line == "\r\n" || line == "\n" {
-            break;
-        }
-        if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("content-length") {
-                content_len = v.trim().parse().ok();
-            }
-        }
-    }
-    let mut body = Vec::new();
-    if let Some(len) = content_len {
-        body.resize(len, 0);
-        reader.read_exact(&mut body).map_err(|e| e.to_string())?;
-    } else {
-        reader.read_to_end(&mut body).map_err(|e| e.to_string())?;
-    }
+    let (status_code, body) =
+        read_bounded_http_response(s, deadline, MAX_MIRROR_RPC_BODY_BYTES, "MIRROR_RPC")?;
     if status_code != 200 {
         return Err(format!(
             "MIRROR_RPC_REJECTED({}, HTTP {}): {}",
@@ -1903,9 +2237,10 @@ fn http_get_raw(
     path: &str,
     accept: Option<&str>,
 ) -> Result<(u16, Vec<u8>), String> {
+    let deadline = Instant::now() + MIRROR_HTTP_DEADLINE;
     let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
         .map_err(|e| format!("MIRROR_HTTP_CONNECT_FAILED: {e}"))?;
-    s.set_read_timeout(Some(Duration::from_secs(5)))
+    s.set_write_timeout(Some(Duration::from_secs(5)))
         .map_err(|e| e.to_string())?;
     let acc_hdr = accept
         .map(|a| format!("Accept: {a}\r\n"))
@@ -1913,37 +2248,7 @@ fn http_get_raw(
     let req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\n{acc_hdr}Connection: close\r\n\r\n");
     s.write_all(req.as_bytes())
         .map_err(|e| format!("MIRROR_HTTP_WRITE_FAILED: {e}"))?;
-    let mut reader = BufReader::new(s);
-    let mut status_line = String::new();
-    reader
-        .read_line(&mut status_line)
-        .map_err(|e| format!("MIRROR_HTTP_READ_STATUS_FAILED: {e}"))?;
-    let status_code: u16 = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|c| c.parse().ok())
-        .ok_or_else(|| format!("MIRROR_BAD_HTTP_STATUS_LINE: {status_line}"))?;
-    let mut content_len: Option<usize> = None;
-    loop {
-        let mut line = String::new();
-        let n = reader.read_line(&mut line).map_err(|e| e.to_string())?;
-        if n == 0 || line == "\r\n" || line == "\n" {
-            break;
-        }
-        if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("content-length") {
-                content_len = v.trim().parse().ok();
-            }
-        }
-    }
-    let mut body = Vec::new();
-    if let Some(len) = content_len {
-        body.resize(len, 0);
-        reader.read_exact(&mut body).map_err(|e| e.to_string())?;
-    } else {
-        reader.read_to_end(&mut body).map_err(|e| e.to_string())?;
-    }
-    Ok((status_code, body))
+    read_bounded_http_response(s, deadline, MAX_MIRROR_UPSTREAM_BODY_BYTES, "MIRROR_HTTP")
 }
 
 /// Cap on unsealed zero-Gas gateway operations (`new-account`, `key-change`) buffered within a
@@ -2005,13 +2310,13 @@ pub struct AcmeGatewayState {
     root_next_bundle_id: u64,
     root_presig_generated: u64,
     pub root_pk_bytes: [u8; PK_BYTES],
-    /// Track A (`<PEN>.1`) and Track B (`<PEN>.2`) RFC 9925 unsigned MTC CA Trust Anchor DERs.
+    /// Track A (`<PEN>.1`) and Track B (`<PEN>.2`) RFC 9925 unsigned MTC CA Trust Anchor DERs (`ML-DSA-44`; `MT-08`).
     pub mtc_track_a_ca_der: Vec<u8>,
     pub mtc_track_b_ca_der: Vec<u8>,
-    pub mtc_track_a_ca_pk: [u8; PK_BYTES],
-    pub mtc_track_b_ca_pk: [u8; PK_BYTES],
-    mtc_track_a_ca_sk: [u8; ml_dsa_65::SK_LEN],
-    mtc_track_b_ca_sk: [u8; ml_dsa_65::SK_LEN],
+    pub mtc_track_a_ca_pk: [u8; ML_DSA_44_PK_BYTES],
+    pub mtc_track_b_ca_pk: [u8; ML_DSA_44_PK_BYTES],
+    mtc_track_a_ca_sk: [u8; ML_DSA_44_SK_BYTES],
+    mtc_track_b_ca_sk: [u8; ML_DSA_44_SK_BYTES],
     /// Independent external Mirror Cosigner TCP/HTTP endpoints (`0` mirror secret keys in gateway memory, `M02`).
     pub mtc_mirrors: Vec<ExternalMirrorCosignerEndpoint>,
     pub mtc_last_landmark_unix: BTreeMap<MtcCaTrack, u64>,
@@ -2053,6 +2358,7 @@ pub struct AcmeGatewayState {
     pub metrics_certs_revoked: u64,
     pub metrics_vetkd_derived: u64,
     pub rng: ChaCha20Rng,
+    wal_tracker: Mutex<GatewayWalTracker>,
     shutdown_handle: Option<GatewayShutdownHandle>,
 }
 
@@ -2120,43 +2426,49 @@ impl AcmeGatewayState {
             MtcCaTrack::TrackAPublicWebPki => (self.mtc_track_a_ca_pk, self.mtc_track_a_ca_sk),
             MtcCaTrack::TrackBSovereignAgent => (self.mtc_track_b_ca_pk, self.mtc_track_b_ca_sk),
         };
-        let ca_sk = ml_dsa_65::PrivateKey::try_from_bytes(ca_sk_bytes)
+        let ca_sk = ml_dsa_44::PrivateKey::try_from_bytes(ca_sk_bytes)
             .map_err(|_| "INVALID_MTC_CA_COSIGNER_SK".to_string())?;
 
-        // Stage a CA-only signed checkpoint on a cloned store and publish it to `mtc_http_view`
-        // so external HTTP mirror daemons can pull & verify CA signatures before we commit (`M03`):
+        // Stage a CA-only signed checkpoint in memory on a cloned store and publish it to
+        // `mtc_http_view` (without writing `meta.cbor` to disk before mirror quorum succeeds; `MT-02`, `M03`):
         let mut staged_store = self.chain.cert_registry.mtc_logs.clone();
-        let staged_cp = staged_store
+        let mut staged_cp = staged_store
             .current_log_mut(track)
-            .mint_checkpoint(now_unix, |sub: &CosignedSubtree| {
+            .mint_checkpoint_in_memory_only(now_unix, |sub: &CosignedSubtree| {
                 let mut ca_sub = sub.clone();
                 ca_sub.cosigner_id = ca_id.clone();
-                let ca_sig = sign_cosigned_subtree_mldsa65(&ca_sk, &ca_sub)?;
+                let ca_sig = sign_cosigned_subtree_mldsa44(&ca_sk, &ca_sub)?;
                 Ok(vec![MtcCosignature {
                     cosigner_id: ca_id.clone(),
                     signature: ByteBuf::from(ca_sig),
                 }])
             })?;
+        staged_cp.record_cosigner_note_meta(
+            ca_id.clone(),
+            MtcCosignerSigAlg::MlDsa44,
+            &ca_pk_bytes,
+            staged_cp.timestamp_unix,
+        )?;
+        staged_store.current_log_mut(track).latest_checkpoint = Some(staged_cp.clone());
         *self.mtc_http_view.write().unwrap() = staged_store;
 
+        let req_unix = unix_now_secs().max(1);
+        let mut req_nonce = [0u8; 16];
+        self.rng.fill(&mut req_nonce);
+        let auth_msg = encode_mirror_cosign_auth_msg(track, log_no, req_unix, &req_nonce);
+        let ca_auth_sig = ca_sk
+            .try_sign(&auth_msg, b"")
+            .map_err(|_| "MTC_CA_MIRROR_AUTH_SIGN_FAILED".to_string())?;
         let rpc_req = cbor2::to_canonical_vec(&MirrorCosignRpcRequest {
-            source_http_addr: self.local_http_addr.to_string(),
             track,
             log_no,
-            ca_pk_bytes: ByteArray::new(ca_pk_bytes),
-            now_unix,
+            request_unix_secs: req_unix,
+            request_nonce: ByteArray::new(req_nonce),
+            ca_auth_sig: ByteBuf::from(ca_auth_sig.to_vec()),
         })
         .map_err(|e| format!("encode MirrorCosignRpcRequest: {e}"))?;
 
         let log_id = ca_id.issuance_log_id(log_no)?;
-        let cp_sub = CosignedSubtree {
-            cosigner_id: ca_id.clone(),
-            timestamp: staged_cp.timestamp_unix,
-            log_id: log_id.clone(),
-            start: 0,
-            end: staged_cp.tree_size,
-            subtree_hash: *staged_cp.root_hash,
-        };
         let left_needed = staged_cp.left_covering.start < staged_cp.left_covering.end;
         let right_needed = staged_cp.right_covering.start < staged_cp.right_covering.end
             && !(staged_cp.left_covering.start == 0
@@ -2168,6 +2480,26 @@ impl AcmeGatewayState {
         for endpoint in &self.mtc_mirrors {
             match call_external_mirror_cosigner(endpoint, &rpc_req) {
                 Ok(bundle) => {
+                    if bundle.witness_timestamp_unix == 0
+                        || bundle
+                            .witness_timestamp_unix
+                            .abs_diff(staged_cp.timestamp_unix)
+                            > MIRROR_MAX_CLOCK_SKEW_SECS
+                    {
+                        mirror_errors.push(format!(
+                            "{}: invalid witness_timestamp_unix {}",
+                            endpoint.operator_org, bundle.witness_timestamp_unix
+                        ));
+                        continue;
+                    }
+                    let cp_sub = CosignedSubtree {
+                        cosigner_id: ca_id.clone(),
+                        timestamp: bundle.witness_timestamp_unix,
+                        log_id: log_id.clone(),
+                        start: 0,
+                        end: staged_cp.tree_size,
+                        subtree_hash: *staged_cp.root_hash,
+                    };
                     if let Err(e) = verify_mirror_cosig_for_subtree(
                         &endpoint.cosigner_id,
                         &endpoint.pk_bytes,
@@ -2255,16 +2587,16 @@ impl AcmeGatewayState {
             ));
         }
 
-        let cp = self
+        let mut cp = self
             .chain
             .cert_registry
             .mtc_logs
             .current_log_mut(track)
-            .mint_checkpoint(staged_cp.timestamp_unix, |sub: &CosignedSubtree| {
+            .mint_checkpoint_in_memory_only(staged_cp.timestamp_unix, |sub: &CosignedSubtree| {
                 let mut sigs = Vec::with_capacity(1 + mirror_bundles.len());
                 let mut ca_sub = sub.clone();
                 ca_sub.cosigner_id = ca_id.clone();
-                let ca_sig = sign_cosigned_subtree_mldsa65(&ca_sk, &ca_sub)?;
+                let ca_sig = sign_cosigned_subtree_mldsa44(&ca_sk, &ca_sub)?;
                 sigs.push(MtcCosignature {
                     cosigner_id: ca_id.clone(),
                     signature: ByteBuf::from(ca_sig),
@@ -2288,6 +2620,25 @@ impl AcmeGatewayState {
                 }
                 Ok(sigs)
             })?;
+        cp.record_cosigner_note_meta(
+            ca_id,
+            MtcCosignerSigAlg::MlDsa44,
+            &ca_pk_bytes,
+            staged_cp.timestamp_unix,
+        )?;
+        for (ep, bundle) in &mirror_bundles {
+            cp.record_cosigner_note_meta(
+                ep.cosigner_id.clone(),
+                MtcCosignerSigAlg::MlDsa44,
+                &ep.pk_bytes,
+                bundle.witness_timestamp_unix,
+            )?;
+        }
+        {
+            let log = self.chain.cert_registry.mtc_logs.current_log_mut(track);
+            log.latest_checkpoint = Some(cp.clone());
+            log.flush_checkpoint_note_meta(staged_cp.timestamp_unix)?;
+        }
         self.mtc_window_id = self.mtc_window_id.saturating_add(1);
         self.sync_mtc_http_view();
         Ok(cp)
@@ -2359,7 +2710,7 @@ impl AcmeGatewayState {
                 cosigner_id: m.cosigner_id.clone(),
                 operator_org_id: m.operator_org.clone(),
                 is_ca_cosigner: false,
-                sig_alg: MtcCosignerSigAlg::MlDsa65,
+                sig_alg: MtcCosignerSigAlg::MlDsa44,
                 public_key_bytes: m.pk_bytes.to_vec(),
             })
             .collect();
@@ -2451,7 +2802,6 @@ impl AcmeGatewayState {
         let serial_be = prog.serial_u64.to_be_bytes().to_vec();
         let serial_hex = hex::encode(&serial_be);
         let ari_cert_id = compute_rfc9773_cert_id_from_der(&standalone_der)?;
-        let standalone_pem = to_pem("CERTIFICATE", &standalone_der);
         let cert_id = prog.cert_id.clone();
         let account_id = self
             .orders
@@ -2460,8 +2810,14 @@ impl AcmeGatewayState {
             .ok_or("settled ACME order missing")?;
         let profile_name = self.orders[order_id].profile_name.clone();
 
-        self.issued_certs_pem_chain
-            .insert(cert_id.clone(), standalone_pem);
+        // Offload `standalone_der` to `<data_dir>/certs/{cert_id}.der` when disk-backed, and never
+        // duplicate MTC certificates in `issued_certs_pem_chain` (`MT-02`).
+        let offloaded = self.persist_offloaded_cert_der(&cert_id, &standalone_der)?;
+        let mem_standalone_der = if offloaded {
+            ByteBuf::new()
+        } else {
+            ByteBuf::from(standalone_der)
+        };
         self.issued_mtc_certs.insert(
             cert_id.clone(),
             IssuedMtcCertMeta {
@@ -2472,7 +2828,7 @@ impl AcmeGatewayState {
                 serial_u64: prog.serial_u64,
                 tbs_entry_der: prog.tbs_entry_der,
                 spki_der: prog.spki_der,
-                standalone_cert_der: ByteBuf::from(standalone_der),
+                standalone_cert_der: mem_standalone_der,
                 issued_unix: now_unix,
                 not_after_unix: prog.not_after_unix,
                 subject_pk: prog.subject_pk,
@@ -2501,6 +2857,7 @@ impl AcmeGatewayState {
         let ord_clone = ord_mut.clone();
         self.pending_settled_mtc_orders.remove(order_id);
         self.metrics_certs_issued += 1;
+        self.prune_expired_ephemeral_acme_state(now_unix);
         self.sync_mtc_http_view();
         self.persist_snapshot();
 
@@ -2679,11 +3036,162 @@ impl AcmeGatewayState {
         sig
     }
 
-    /// Atomically persists gateway + chain ledger state to `<data_dir>/state.cbor` if configured.
-    pub fn persist_snapshot(&self) {
+    fn offloaded_cert_der_path(dir: &Path, cert_id: &str) -> Result<PathBuf, String> {
+        if cert_id.is_empty()
+            || !cert_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err("INVALID_CERT_ID_CHARS".into());
+        }
+        Ok(dir.join("certs").join(format!("{cert_id}.der")))
+    }
+
+    /// Writes `der` once to `<data_dir>/certs/{cert_id}.der` when `--data-dir` is configured (`MT-02`).
+    fn persist_offloaded_cert_der(&self, cert_id: &str, der: &[u8]) -> Result<bool, String> {
+        let Some(ref dir) = self.config.data_dir else {
+            return Ok(false);
+        };
+        let cert_path = Self::offloaded_cert_der_path(dir, cert_id)?;
+        if let Some(parent) = cert_path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("create certs dir {}: {e}", parent.display()))?;
+        }
+        let tmp_path = cert_path.with_extension("der.tmp");
+        let mut f = File::create(&tmp_path)
+            .map_err(|e| format!("create {}: {e}", tmp_path.display()))?;
+        f.write_all(der)
+            .and_then(|()| f.sync_data())
+            .map_err(|e| format!("write {}: {e}", tmp_path.display()))?;
+        fs::rename(&tmp_path, &cert_path)
+            .map_err(|e| format!("rename {}: {e}", cert_path.display()))?;
+        Ok(true)
+    }
+
+    /// Loads an issued certificate's PEM chain on demand from in-memory map, `IssuedMtcCertMeta`,
+    /// or `<data_dir>/certs/{cert_id}.der` (`MT-02`).
+    pub fn load_issued_cert_pem_chain(&self, cert_id: &str) -> Option<String> {
+        if let Some(pem) = self.issued_certs_pem_chain.get(cert_id) {
+            return Some(pem.clone());
+        }
+        if let Some(meta) = self.issued_mtc_certs.get(cert_id) {
+            if !meta.standalone_cert_der.is_empty() {
+                return Some(to_pem("CERTIFICATE", &meta.standalone_cert_der));
+            }
+            if let Some(ref dir) = self.config.data_dir {
+                if let Ok(path) = Self::offloaded_cert_der_path(dir, cert_id) {
+                    if let Ok(der) = fs::read(&path) {
+                        return Some(to_pem("CERTIFICATE", &der));
+                    }
+                }
+            }
+            return None;
+        }
+        if self.cert_id_to_account.contains_key(cert_id) {
+            if let Some(ref dir) = self.config.data_dir {
+                if let Ok(path) = Self::offloaded_cert_der_path(dir, cert_id) {
+                    if let Ok(leaf_der) = fs::read(&path) {
+                        return Some(format!(
+                            "{}{}{}",
+                            to_pem("CERTIFICATE", &leaf_der),
+                            to_pem("CERTIFICATE", &self.chain.ica_cert_der),
+                            to_pem("CERTIFICATE", &self.chain.root_cert_der),
+                        ));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Prunes expired ACME `orders` (> 24 h past `expires_rfc3339`), orphaned `authzs` /
+    /// `chall_to_authz`, and caps `self.blocks` to prevent unbounded in-RAM growth (`MT-02`).
+    pub fn prune_expired_ephemeral_acme_state(&mut self, now_unix: u64) {
+        let cutoff_rfc3339 = format_rfc3339_from_unix(now_unix.saturating_sub(86_400));
+        let pending = &self.pending_settled_mtc_orders;
+        self.orders.retain(|oid, ord| {
+            ord.expires_rfc3339.as_str() >= cutoff_rfc3339.as_str() || pending.contains_key(oid)
+        });
+        let live_orders = &self.orders;
+        self.authzs
+            .retain(|_, az| live_orders.contains_key(&az.order_id));
+        let live_authzs = &self.authzs;
+        self.chall_to_authz
+            .retain(|_, (aid, _)| live_authzs.contains_key(aid));
+        if self.blocks.len() > MAX_BLOCK_SUMMARIES + RETENTION_PRUNE_BATCH {
+            let excess = self.blocks.len() - MAX_BLOCK_SUMMARIES;
+            self.blocks.drain(..excess);
+        }
+    }
+
+    fn build_ephemeral_meta_cbor(&self) -> Result<GatewayWalEphemeralMetaCbor, String> {
+        let mtc_disk_anchor = if self.chain.cert_registry.mtc_logs.is_disk_backed() {
+            Some(ByteBuf::from(
+                self.chain.cert_registry.mtc_logs.to_disk_anchor_bytes()?,
+            ))
+        } else {
+            None
+        };
+        Ok(GatewayWalEphemeralMetaCbor {
+            latest_crl_der: ByteBuf::from(self.latest_crl_der.clone()),
+            mtc_window_id: self.mtc_window_id,
+            next_vetkd_session: self.next_vetkd_session,
+            sponsor_accounts: self
+                .sponsor_accounts
+                .iter()
+                .map(|(k, v)| (k.clone(), *v))
+                .collect(),
+            blocks: self.blocks.clone(),
+            accounts: self.accounts.values().cloned().collect(),
+            orders: self.orders.values().cloned().collect(),
+            authzs: self.authzs.values().cloned().collect(),
+            chall_to_authz: self
+                .chall_to_authz
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            issued_certs_pem_chain: self
+                .issued_certs_pem_chain
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            cert_id_to_account: self
+                .cert_id_to_account
+                .iter()
+                .map(|(k, v)| (k.clone(), *v))
+                .collect(),
+            cert_ari_meta: self.cert_ari_by_id.values().cloned().collect(),
+            last_crl_number: self.last_crl_number,
+            crl_this_update_unix: self.crl_this_update_unix,
+            issued_mtc_certs: self.issued_mtc_certs.values().cloned().collect(),
+            mtc_last_landmark_unix: self
+                .mtc_last_landmark_unix
+                .iter()
+                .map(|(&t, &ts)| (t, ts))
+                .collect(),
+            pending_settled_mtc_orders: self
+                .pending_settled_mtc_orders
+                .values()
+                .cloned()
+                .collect(),
+            mtc_disk_anchor,
+        })
+    }
+
+    /// Writes a full compacted `<data_dir>/state.cbor` checkpoint and truncates `<data_dir>/gateway.wal` (`MT-02`).
+    pub fn persist_full_compacted_snapshot(&self) {
         let Some(ref dir) = self.config.data_dir else {
             return;
         };
+        let mut tracker = self.wal_tracker.lock().unwrap();
+        self.persist_full_compacted_snapshot_locked(dir, &mut tracker);
+    }
+
+    fn persist_full_compacted_snapshot_locked(
+        &self,
+        dir: &Path,
+        tracker: &mut GatewayWalTracker,
+    ) {
         let snap = GatewayPersistentSnapshot {
             schema_version: STORAGE_SCHEMA_VERSION,
             root_cert_der: ByteBuf::from(self.chain.root_cert_der.clone()),
@@ -2734,6 +3242,149 @@ impl AcmeGatewayState {
         let path = state_snapshot_path(dir);
         if let Err(e) = save_compact_cbor_atomic(&path, &snap, false) {
             eprintln!("[qtn-core] WARNING: failed to persist {}: {}", path.display(), e);
+            return;
+        }
+        let wal_path = gateway_wal_path(dir);
+        match OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&wal_path)
+        {
+            Ok(f) => {
+                let _ = f.sync_data();
+                tracker.wal_file = Some(f);
+                tracker.last_persisted_chain_height = self.chain.height;
+                tracker.last_persisted_header_hash = self.chain.last_block_header_hash;
+                tracker.frames_since_compact = 0;
+                tracker.initialized = true;
+                self.chain
+                    .arm_wal_baseline_state_root(self.chain.v8_state_root());
+            }
+            Err(e) => {
+                eprintln!(
+                    "[qtn-core] WARNING: failed to reset {}: {}",
+                    wal_path.display(),
+                    e
+                );
+            }
+        }
+    }
+
+    /// Persists gateway + chain ledger mutations incrementally to `<data_dir>/gateway.wal` (skipping
+    /// full `export_ledger_snapshot()` on 63/64 operations) and compacts to `state.cbor` every
+    /// [`GATEWAY_WAL_COMPACT_INTERVAL`] frames (`MT-02`).
+    pub fn persist_snapshot(&self) {
+        let Some(ref dir) = self.config.data_dir else {
+            return;
+        };
+        let mut tracker = self.wal_tracker.lock().unwrap();
+        let cur_state_root = self.chain.v8_state_root();
+        let expected_baseline = *self.chain.wal_baseline_state_root.lock().unwrap();
+        if !tracker.initialized
+            || tracker.frames_since_compact + 1 >= GATEWAY_WAL_COMPACT_INTERVAL
+            || !self.chain.pending_system_ops.is_empty()
+            || self.chain.height < tracker.last_persisted_chain_height
+            || self.chain.wal_unjournaled_mutation.load(Ordering::SeqCst)
+            || expected_baseline != Some(cur_state_root)
+        {
+            self.persist_full_compacted_snapshot_locked(dir, &mut tracker);
+            return;
+        }
+
+        let delta_blocks_res: Result<Vec<PersistedWalBlockCbor>, String> =
+            if self.chain.height == tracker.last_persisted_chain_height {
+                if self.chain.last_block_header_hash != tracker.last_persisted_header_hash {
+                    Err("same-height header hash mismatch".into())
+                } else {
+                    Ok(Vec::new())
+                }
+            } else {
+                let slice: Vec<&FinalizedPublicBlock> = self
+                    .chain
+                    .finalized_chain
+                    .iter()
+                    .filter(|b| b.height > tracker.last_persisted_chain_height)
+                    .collect();
+                if slice.is_empty() || slice.last().unwrap().height != self.chain.height {
+                    Err("missing finalized blocks in memory".into())
+                } else {
+                    let mut prev_hash = tracker.last_persisted_header_hash;
+                    let mut out = Vec::with_capacity(slice.len());
+                    let mut link_err: Option<String> = None;
+                    for b in slice {
+                        if b.prev_block_hash != prev_hash {
+                            link_err = Some("WAL delta block hash linkage gap".into());
+                            break;
+                        }
+                        prev_hash = b.header_hash();
+                        let b_next_bid = self
+                            .chain
+                            .block_next_bundle_ids
+                            .get(&b.height)
+                            .copied()
+                            .unwrap_or(self.chain.next_bundle_id);
+                        match PersistedWalBlockCbor::from_block(b, b_next_bid) {
+                            Ok(wb) => out.push(wb),
+                            Err(e) => {
+                                link_err = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                    match link_err {
+                        Some(e) => Err(e),
+                        None if prev_hash != self.chain.last_block_header_hash => {
+                            Err("WAL head hash mismatch".into())
+                        }
+                        None => Ok(out),
+                    }
+                }
+            };
+        let (Ok(new_blocks), Ok(meta)) = (delta_blocks_res, self.build_ephemeral_meta_cbor()) else {
+            self.persist_full_compacted_snapshot_locked(dir, &mut tracker);
+            return;
+        };
+
+        let frame = GatewayWalFrameCbor {
+            base_height: tracker.last_persisted_chain_height,
+            target_height: self.chain.height,
+            new_blocks,
+            meta,
+        };
+        let Ok(payload) = cbor2::to_canonical_vec(&frame) else {
+            self.persist_full_compacted_snapshot_locked(dir, &mut tracker);
+            return;
+        };
+        let Ok(len_u32) = u32::try_from(payload.len()) else {
+            self.persist_full_compacted_snapshot_locked(dir, &mut tracker);
+            return;
+        };
+        let digest: [u8; 32] = Sha256::digest(&payload).into();
+        let mut record = Vec::with_capacity(40 + payload.len());
+        record.extend_from_slice(&GATEWAY_WAL_FRAME_MAGIC);
+        record.extend_from_slice(&len_u32.to_be_bytes());
+        record.extend_from_slice(&digest);
+        record.extend_from_slice(&payload);
+
+        if tracker.wal_file.is_none() {
+            let wal_path = gateway_wal_path(dir);
+            if let Ok(f) = OpenOptions::new().create(true).append(true).open(&wal_path) {
+                tracker.wal_file = Some(f);
+            }
+        }
+        let wrote_ok = if let Some(ref mut f) = tracker.wal_file {
+            f.write_all(&record).and_then(|()| f.sync_data()).is_ok()
+        } else {
+            false
+        };
+        if wrote_ok {
+            tracker.last_persisted_chain_height = self.chain.height;
+            tracker.last_persisted_header_hash = self.chain.last_block_header_hash;
+            tracker.frames_since_compact += 1;
+        } else {
+            tracker.wal_file = None;
+            self.persist_full_compacted_snapshot_locked(dir, &mut tracker);
         }
     }
 
@@ -3719,16 +4370,19 @@ pub fn start_gateway_with_config(
         }
     }
 
-    // Derive Track A (`<PEN>.1`) & Track B (`<PEN>.2`) MTC CA Cosigners; independent Mirror
-    // Cosigner daemons use their OWN isolated OS-CSPRNG `0o600` vaults (NEVER `genesis_seed`, `M02`)!
-    let derive_mldsa = |label: &str| -> ([u8; PK_BYTES], [u8; ml_dsa_65::SK_LEN]) {
-        let mut xi = derive_subseed(&genesis_seed, label);
-        let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&xi);
-        xi.zeroize();
-        (pk.into_bytes(), sk.into_bytes())
-    };
-    let (mtc_track_a_ca_pk, mtc_track_a_ca_sk) = derive_mldsa("mtc/v3/ca-cosigner/track-a");
-    let (mtc_track_b_ca_pk, mtc_track_b_ca_sk) = derive_mldsa("mtc/v3/ca-cosigner/track-b");
+    // Derive Track A (`<PEN>.1`) & Track B (`<PEN>.2`) MTC CA Cosigners (`ML-DSA-44`, `MT-08`);
+    // independent Mirror Cosigner daemons use their OWN isolated OS-CSPRNG `0o600` vaults (`M02`)!
+    let derive_mtc_ca_mldsa44 =
+        |label: &str| -> ([u8; ML_DSA_44_PK_BYTES], [u8; ML_DSA_44_SK_BYTES]) {
+            let mut xi = derive_subseed(&genesis_seed, label);
+            let (pk, sk) = ml_dsa_44::KG::keygen_from_seed(&xi);
+            xi.zeroize();
+            (pk.into_bytes(), sk.into_bytes())
+        };
+    let (mtc_track_a_ca_pk, mtc_track_a_ca_sk) =
+        derive_mtc_ca_mldsa44("mtc/v3/ca-cosigner/track-a");
+    let (mtc_track_b_ca_pk, mtc_track_b_ca_sk) =
+        derive_mtc_ca_mldsa44("mtc/v3/ca-cosigner/track-b");
 
     let fast_consensus = FastConsensusPlane::bootstrap(
         43,
@@ -3756,7 +4410,8 @@ pub fn start_gateway_with_config(
     chain.clock = ChainClock::WallClock {
         genesis_unix_ms: unix_now_ms(),
     };
-    if let Some(ref snap) = prior_snap {
+    let mut prior_snap = prior_snap;
+    if let Some(ref mut snap) = prior_snap {
         // Keep the cryptographically verified genesis certificates loaded from `devnet_keys.cbor`;
         // refuse any snapshot whose stored Root/ICA DER bytes diverge from the verified ceremony.
         if snap.root_cert_der.as_slice() != chain.root_cert_der.as_slice()
@@ -3767,7 +4422,11 @@ pub fn start_gateway_with_config(
                     .into(),
             );
         }
-        chain.restore_ledger_snapshot(snap.chain_snapshot.clone())?;
+        let mtc_dir = config.data_dir.as_ref().map(|d| d.join("mtc_tiles"));
+        chain.restore_ledger_snapshot_with_mtc_dir(snap.chain_snapshot.clone(), mtc_dir)?;
+        if let Some(ref dir) = config.data_dir {
+            replay_gateway_wal_if_exists(dir, &mut chain, snap)?;
+        }
         chain.next_bundle_id = chain.next_bundle_id.max(min_next_ica_bundle_id);
         if chain.clock == ChainClock::Manual {
             chain.clock = ChainClock::WallClock {
@@ -3781,6 +4440,10 @@ pub fn start_gateway_with_config(
             .max(min_next_root_bundle_id)
             .max(snap.mtc_window_id.saturating_add(16));
     } else {
+        if let Some(ref dir) = config.data_dir {
+            chain.cert_registry.mtc_logs =
+                MtcDualTrackTiledStore::open_or_init(dir.join("mtc_tiles"), QTN_DEFAULT_PEN)?;
+        }
         chain.public_bundle_queue = VecDeque::new();
 
         // Seed devnet EAB sponsor accounts as standard derived user accounts (10,000 QTN liquid each)
@@ -3837,7 +4500,7 @@ pub fn start_gateway_with_config(
     let mtc_track_a_ca_der = build_unsigned_mtc_ca_certificate_der_with_log_prefix(
         &MtcCaCertificateParams {
             ca_id: MtcCaTrack::TrackAPublicWebPki.ca_id(QTN_DEFAULT_PEN),
-            cosigner_alg: MtcCosignerSigAlg::MlDsa65,
+            cosigner_alg: MtcCosignerSigAlg::MlDsa44,
             cosigner_public_key: mtc_track_a_ca_pk.to_vec(),
             serial_number: 1,
             not_before_unix: ca_nb_unix,
@@ -3850,7 +4513,7 @@ pub fn start_gateway_with_config(
     let mtc_track_b_ca_der = build_unsigned_mtc_ca_certificate_der_with_log_prefix(
         &MtcCaCertificateParams {
             ca_id: MtcCaTrack::TrackBSovereignAgent.ca_id(QTN_DEFAULT_PEN),
-            cosigner_alg: MtcCosignerSigAlg::MlDsa65,
+            cosigner_alg: MtcCosignerSigAlg::MlDsa44,
             cosigner_public_key: mtc_track_b_ca_pk.to_vec(),
             serial_number: 2,
             not_before_unix: ca_nb_unix,
@@ -3862,7 +4525,7 @@ pub fn start_gateway_with_config(
     )?;
 
     // Connect to configured external independent Mirror Cosigner services or spawn 2 isolated
-    // TCP/HTTP Mirror Cosigner daemons with OS-CSPRNG `0o600` vaults (`M02`, `M03`):
+    // TCP/HTTP Mirror Cosigner daemons with OS-CSPRNG `0o600` vaults (`M02`, `M03`, `MT-05..08`):
     let mut spawned_mirror_handles = Vec::new();
     let mtc_mirrors: Vec<ExternalMirrorCosignerEndpoint> = if !config.external_mtc_mirrors.is_empty() {
         config.external_mtc_mirrors.clone()
@@ -3885,6 +4548,7 @@ pub fn start_gateway_with_config(
                 TrustAnchorId::from_arc_list(&[pen_m, 1])?,
                 org,
                 QTN_DEFAULT_PEN,
+                local_http_addr,
                 pinned_ca_pks.clone(),
             )?;
             eps.push(ep);
@@ -3952,6 +4616,7 @@ pub fn start_gateway_with_config(
         metrics_certs_revoked: 0,
         metrics_vetkd_derived: 0,
         rng: os_rng,
+        wal_tracker: Mutex::new(GatewayWalTracker::default()),
         shutdown_handle: None,
     };
 
@@ -4028,10 +4693,10 @@ pub fn start_gateway_with_config(
         state.rebuild_and_sign_crl(&now_utc)?;
         state.persist_snapshot();
     }
-    // The Root CRL is cheap to re-sign and not persisted: issue it on every start and persist
-    // the bumped `last_crl_number` so immediate restarts remain strictly monotonic.
+    // The Root CRL is cheap to re-sign and not persisted: issue it on every start and compact
+    // `state.cbor` + truncate `gateway.wal` so subsequent operations stream lightweight WAL frames.
     state.rebuild_and_sign_root_crl()?;
-    state.persist_snapshot();
+    state.persist_full_compacted_snapshot();
 
     let shared = Arc::new(Mutex::new(state));
     let shared_srv = Arc::downgrade(&shared);
@@ -4144,6 +4809,365 @@ pub fn start_gateway_with_config(
     Ok((local_http_addr, shared, shutdown_handle))
 }
 
+#[derive(Default)]
+struct GatewayWalTracker {
+    initialized: bool,
+    last_persisted_chain_height: u64,
+    last_persisted_header_hash: Hash256,
+    frames_since_compact: u32,
+    wal_file: Option<File>,
+}
+
+fn gateway_wal_path(dir: &Path) -> PathBuf {
+    dir.join("gateway.wal")
+}
+
+#[derive(Clone, Debug, Cbor)]
+struct GatewayWalEphemeralMetaCbor {
+    #[cbor(key = 1)]
+    latest_crl_der: ByteBuf,
+    #[cbor(key = 2)]
+    mtc_window_id: u64,
+    #[cbor(key = 3)]
+    next_vetkd_session: u64,
+    #[cbor(key = 4)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    sponsor_accounts: Vec<(String, AccountId)>,
+    #[cbor(key = 5)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    blocks: Vec<PkiBlockHeader>,
+    #[cbor(key = 6)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    accounts: Vec<AcmeAccountMeta>,
+    #[cbor(key = 7)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    orders: Vec<AcmeOrder>,
+    #[cbor(key = 8)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    authzs: Vec<AcmeAuthz>,
+    #[cbor(key = 9)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    chall_to_authz: Vec<(String, (String, String))>,
+    #[cbor(key = 10)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    issued_certs_pem_chain: Vec<(String, String)>,
+    #[cbor(key = 11)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    cert_id_to_account: Vec<(String, AccountId)>,
+    #[cbor(key = 12)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    cert_ari_meta: Vec<CertAriMeta>,
+    #[cbor(key = 13)]
+    last_crl_number: u64,
+    #[cbor(key = 14)]
+    crl_this_update_unix: u64,
+    #[cbor(key = 15)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    issued_mtc_certs: Vec<IssuedMtcCertMeta>,
+    #[cbor(key = 16)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    mtc_last_landmark_unix: Vec<(MtcCaTrack, u64)>,
+    #[cbor(key = 17)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pending_settled_mtc_orders: Vec<SettledMtcOrderProgress>,
+    #[cbor(key = 18)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mtc_disk_anchor: Option<ByteBuf>,
+}
+
+#[derive(Clone, Debug, Cbor)]
+struct PersistedWalBlockCbor {
+    #[cbor(key = 1)]
+    chain_id: String,
+    #[cbor(key = 2)]
+    height: u64,
+    #[cbor(key = 3)]
+    prev_block_hash: ByteArray<32>,
+    #[cbor(key = 4)]
+    state_root: ByteArray<32>,
+    #[cbor(key = 5)]
+    block_mmb_root: ByteArray<32>,
+    #[cbor(key = 6)]
+    ct_mmb_root: ByteArray<32>,
+    #[cbor(key = 7)]
+    tx_merkle_root: ByteArray<32>,
+    #[cbor(key = 8)]
+    pending_syscalls_root: ByteArray<32>,
+    #[cbor(key = 9)]
+    receipts_root: ByteArray<32>,
+    #[cbor(key = 10)]
+    block_state_root: ByteArray<32>,
+    #[cbor(key = 11)]
+    tx_count: u64,
+    #[cbor(key = 12)]
+    gas_minted: u64,
+    #[cbor(key = 13)]
+    gas_consumed: u64,
+    #[cbor(key = 14)]
+    gas_mint_rate_uqtn: u64,
+    #[cbor(key = 15)]
+    reserve_rate_uqtn: u64,
+    #[cbor(key = 16)]
+    total_gas_supply: u64,
+    #[cbor(key = 17)]
+    gas_mint_burned_uqtn: u64,
+    #[cbor(key = 18)]
+    insurance_overflow_burned_uqtn: u64,
+    #[cbor(key = 19)]
+    burned_uqtn: u64,
+    #[cbor(key = 20)]
+    burn_recycled_uqtn: u64,
+    #[cbor(key = 21)]
+    validator_pool_uqtn: u64,
+    #[cbor(key = 22)]
+    signer_pool_uqtn: u64,
+    #[cbor(key = 23)]
+    archive_pool_uqtn: u64,
+    #[cbor(key = 24)]
+    treasury_pool_uqtn: u64,
+    #[cbor(key = 25)]
+    insurance_pool_uqtn: u64,
+    #[cbor(key = 26)]
+    total_supply_uqtn: u64,
+    #[cbor(key = 27)]
+    cumulative_burned_uqtn: u64,
+    #[cbor(key = 28)]
+    pos_seal: crate::block::ServiceStakedPosSeal,
+    #[cbor(key = 29)]
+    fast_plane_finality_sig: ConsensusBlockSignature,
+    #[cbor(key = 30)]
+    delivered_receipts: Vec<crate::stable_codec::ThresholdSyscallReceiptRepr>,
+    #[cbor(key = 31)]
+    timestamp_unix_ms: u64,
+    #[cbor(key = 32)]
+    gas_refunded: u64,
+    #[cbor(key = 33)]
+    emission_slots: u64,
+    #[cbor(key = 34)]
+    txs: Vec<SignedPasskeyTx>,
+    #[cbor(key = 35)]
+    system_ops: Vec<SystemOp>,
+    #[cbor(key = 36)]
+    system_ops_root: ByteArray<32>,
+    #[cbor(key = 37)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    gateway_fee: Option<crate::system_ops::GatewayFeeRecord>,
+    #[cbor(key = 38)]
+    block_entropy: ByteArray<32>,
+    #[cbor(key = 39)]
+    #[serde(default)]
+    next_bundle_id: u64,
+}
+
+impl PersistedWalBlockCbor {
+    fn from_block(b: &FinalizedPublicBlock, next_bundle_id: u64) -> Result<Self, String> {
+        use crate::stable_codec::StableCodec;
+        let mut delivered_receipts = Vec::with_capacity(b.delivered_receipts.len());
+        for r in &b.delivered_receipts {
+            delivered_receipts.push(r.to_repr()?);
+        }
+        Ok(Self {
+            chain_id: b.chain_id.clone(),
+            height: b.height,
+            prev_block_hash: ByteArray::new(b.prev_block_hash),
+            state_root: ByteArray::new(b.state_root),
+            block_mmb_root: ByteArray::new(b.block_mmb_root),
+            ct_mmb_root: ByteArray::new(b.ct_mmb_root),
+            tx_merkle_root: ByteArray::new(b.tx_merkle_root),
+            pending_syscalls_root: ByteArray::new(b.pending_syscalls_root),
+            receipts_root: ByteArray::new(b.receipts_root),
+            block_state_root: ByteArray::new(b.block_state_root),
+            tx_count: b.tx_count as u64,
+            gas_minted: b.gas_minted,
+            gas_consumed: b.gas_consumed,
+            gas_mint_rate_uqtn: b.gas_mint_rate_uqtn,
+            reserve_rate_uqtn: b.reserve_rate_uqtn,
+            total_gas_supply: b.total_gas_supply,
+            gas_mint_burned_uqtn: b.gas_mint_burned_uqtn,
+            insurance_overflow_burned_uqtn: b.insurance_overflow_burned_uqtn,
+            burned_uqtn: b.burned_uqtn,
+            burn_recycled_uqtn: b.burn_recycled_uqtn,
+            validator_pool_uqtn: b.validator_pool_uqtn,
+            signer_pool_uqtn: b.signer_pool_uqtn,
+            archive_pool_uqtn: b.archive_pool_uqtn,
+            treasury_pool_uqtn: b.treasury_pool_uqtn,
+            insurance_pool_uqtn: b.insurance_pool_uqtn,
+            total_supply_uqtn: b.total_supply_uqtn,
+            cumulative_burned_uqtn: b.cumulative_burned_uqtn,
+            pos_seal: b.pos_seal.clone(),
+            fast_plane_finality_sig: b.fast_plane_finality_sig.clone(),
+            delivered_receipts,
+            timestamp_unix_ms: b.timestamp_unix_ms,
+            gas_refunded: b.gas_refunded,
+            emission_slots: b.emission_slots,
+            txs: b.txs.clone(),
+            system_ops: b.system_ops.clone(),
+            system_ops_root: ByteArray::new(b.system_ops_root),
+            gateway_fee: b.gateway_fee.clone(),
+            block_entropy: ByteArray::new(b.block_entropy),
+            next_bundle_id,
+        })
+    }
+
+    fn into_block(self) -> Result<FinalizedPublicBlock, String> {
+        use crate::stable_codec::StableCodec;
+        let mut delivered_receipts = Vec::with_capacity(self.delivered_receipts.len());
+        for r in self.delivered_receipts {
+            delivered_receipts.push(crate::chain_kernel::ThresholdSyscallReceipt::from_repr(r)?);
+        }
+        Ok(FinalizedPublicBlock {
+            chain_id: self.chain_id,
+            height: self.height,
+            prev_block_hash: *self.prev_block_hash,
+            state_root: *self.state_root,
+            block_mmb_root: *self.block_mmb_root,
+            ct_mmb_root: *self.ct_mmb_root,
+            tx_merkle_root: *self.tx_merkle_root,
+            pending_syscalls_root: *self.pending_syscalls_root,
+            receipts_root: *self.receipts_root,
+            block_state_root: *self.block_state_root,
+            tx_count: self.tx_count as usize,
+            gas_minted: self.gas_minted,
+            gas_consumed: self.gas_consumed,
+            gas_mint_rate_uqtn: self.gas_mint_rate_uqtn,
+            reserve_rate_uqtn: self.reserve_rate_uqtn,
+            total_gas_supply: self.total_gas_supply,
+            gas_mint_burned_uqtn: self.gas_mint_burned_uqtn,
+            insurance_overflow_burned_uqtn: self.insurance_overflow_burned_uqtn,
+            burned_uqtn: self.burned_uqtn,
+            burn_recycled_uqtn: self.burn_recycled_uqtn,
+            validator_pool_uqtn: self.validator_pool_uqtn,
+            signer_pool_uqtn: self.signer_pool_uqtn,
+            archive_pool_uqtn: self.archive_pool_uqtn,
+            treasury_pool_uqtn: self.treasury_pool_uqtn,
+            insurance_pool_uqtn: self.insurance_pool_uqtn,
+            total_supply_uqtn: self.total_supply_uqtn,
+            cumulative_burned_uqtn: self.cumulative_burned_uqtn,
+            pos_seal: self.pos_seal,
+            fast_plane_finality_sig: self.fast_plane_finality_sig,
+            delivered_receipts,
+            timestamp_unix_ms: self.timestamp_unix_ms,
+            gas_refunded: self.gas_refunded,
+            emission_slots: self.emission_slots,
+            txs: self.txs,
+            system_ops: self.system_ops,
+            system_ops_root: *self.system_ops_root,
+            gateway_fee: self.gateway_fee,
+            block_entropy: *self.block_entropy,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Cbor)]
+struct GatewayWalFrameCbor {
+    #[cbor(key = 1)]
+    base_height: u64,
+    #[cbor(key = 2)]
+    target_height: u64,
+    #[cbor(key = 3)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    new_blocks: Vec<PersistedWalBlockCbor>,
+    #[cbor(key = 4)]
+    meta: GatewayWalEphemeralMetaCbor,
+}
+
+fn replay_gateway_wal_if_exists(
+    dir: &Path,
+    chain: &mut QuantumTrustChain,
+    snap: &mut GatewayPersistentSnapshot,
+) -> Result<(), String> {
+    let wal_path = gateway_wal_path(dir);
+    if !wal_path.exists() {
+        return Ok(());
+    }
+    let raw = fs::read(&wal_path)
+        .map_err(|e| format!("read {}: {e}", wal_path.display()))?;
+    if raw.is_empty() {
+        return Ok(());
+    }
+    let consensus_pk = chain.fast_consensus.pk.clone();
+    let mut pos = 0usize;
+    let mut last_meta: Option<GatewayWalEphemeralMetaCbor> = None;
+    while pos < raw.len() {
+        if pos + 40 > raw.len() {
+            // Torn trailing header from abrupt power loss before `fsync`.
+            break;
+        }
+        if raw[pos..pos + 4] != GATEWAY_WAL_FRAME_MAGIC {
+            return Err("corrupt gateway.wal: invalid frame magic".into());
+        }
+        let frame_len = u32::from_be_bytes(raw[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        let expected_digest = &raw[pos + 8..pos + 40];
+        if pos + 40 + frame_len > raw.len() {
+            // Torn trailing payload before `fsync`.
+            break;
+        }
+        let payload = &raw[pos + 40..pos + 40 + frame_len];
+        let actual_digest: [u8; 32] = Sha256::digest(payload).into();
+        if !ct_eq_bytes(&actual_digest, expected_digest) {
+            return Err("corrupt gateway.wal: frame SHA-256 checksum mismatch".into());
+        }
+        pos += 40 + frame_len;
+
+        let frame: GatewayWalFrameCbor = cbor2::from_slice(payload)
+            .map_err(|e| format!("decode gateway.wal frame: {e}"))?;
+        if frame.target_height < chain.height {
+            continue;
+        }
+        if frame.base_height > chain.height {
+            return Err(format!(
+                "corrupt gateway.wal: height gap (chain={}, frame_base={})",
+                chain.height, frame.base_height
+            ));
+        }
+        for wb in frame.new_blocks {
+            let wb_next_bid = wb.next_bundle_id;
+            let blk = wb.into_block()?;
+            if blk.height <= chain.height {
+                continue;
+            }
+            if wb_next_bid > chain.next_bundle_id {
+                chain.next_bundle_id = wb_next_bid;
+            }
+            chain.replay_block(&blk, &consensus_pk)?;
+        }
+        if chain.height != frame.target_height {
+            return Err(format!(
+                "corrupt gateway.wal: post-replay height {} != target {}",
+                chain.height, frame.target_height
+            ));
+        }
+        last_meta = Some(frame.meta);
+    }
+
+    if let Some(meta) = last_meta {
+        if let Some(ref anchor) = meta.mtc_disk_anchor {
+            chain
+                .cert_registry
+                .mtc_logs
+                .apply_disk_anchor_meta(anchor)?;
+        }
+        snap.latest_crl_der = meta.latest_crl_der;
+        snap.mtc_window_id = meta.mtc_window_id;
+        snap.next_vetkd_session = meta.next_vetkd_session;
+        snap.sponsor_accounts = meta.sponsor_accounts;
+        snap.blocks = meta.blocks;
+        snap.accounts = meta.accounts;
+        snap.orders = meta.orders;
+        snap.authzs = meta.authzs;
+        snap.chall_to_authz = meta.chall_to_authz;
+        snap.issued_certs_pem_chain = meta.issued_certs_pem_chain;
+        snap.cert_id_to_account = meta.cert_id_to_account;
+        snap.cert_ari_meta = meta.cert_ari_meta;
+        snap.last_crl_number = meta.last_crl_number;
+        snap.crl_this_update_unix = meta.crl_this_update_unix;
+        snap.issued_mtc_certs = meta.issued_mtc_certs;
+        snap.mtc_last_landmark_unix = meta.mtc_last_landmark_unix;
+        snap.pending_settled_mtc_orders = meta.pending_settled_mtc_orders;
+    }
+    Ok(())
+}
+
 struct HttpRequest {
     method: String,
     path: String,
@@ -4157,7 +5181,15 @@ enum HttpReadError {
     PayloadTooLarge,
 }
 
-fn read_bounded_line(reader: &mut BufReader<&mut TcpStream>, max_bytes: usize) -> Option<String> {
+fn read_bounded_line_with_deadline(
+    reader: &mut BufReader<&mut TcpStream>,
+    deadline: Instant,
+    max_bytes: usize,
+) -> Option<String> {
+    let rem = deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())?;
+    let _ = reader.get_ref().set_read_timeout(Some(rem));
     let mut buf = Vec::new();
     let n = reader.take((max_bytes + 1) as u64).read_until(b'\n', &mut buf).ok()?;
     if n == 0 || buf.len() > max_bytes {
@@ -4182,10 +5214,21 @@ fn parse_query_params(raw_q: &str) -> BTreeMap<String, String> {
 }
 
 fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, HttpReadError> {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    read_http_request_with_limits(
+        stream,
+        Instant::now() + Duration::from_secs(10),
+        MAX_HTTP_BODY_BYTES,
+    )
+}
+
+fn read_http_request_with_limits(
+    stream: &mut TcpStream,
+    deadline: Instant,
+    max_body_bytes: usize,
+) -> Result<HttpRequest, HttpReadError> {
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
     let mut reader = BufReader::new(stream);
-    let req_line = read_bounded_line(&mut reader, MAX_HEADER_LINE_BYTES)
+    let req_line = read_bounded_line_with_deadline(&mut reader, deadline, MAX_HEADER_LINE_BYTES)
         .ok_or(HttpReadError::Malformed)?;
     let parts: Vec<&str> = req_line.split_whitespace().collect();
     if parts.len() < 2 {
@@ -4201,7 +5244,7 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, HttpReadErro
     let mut headers = BTreeMap::new();
     let mut header_count = 0usize;
     loop {
-        let line = read_bounded_line(&mut reader, MAX_HEADER_LINE_BYTES)
+        let line = read_bounded_line_with_deadline(&mut reader, deadline, MAX_HEADER_LINE_BYTES)
             .ok_or(HttpReadError::Malformed)?;
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -4216,18 +5259,29 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, HttpReadErro
         }
     }
 
-    let content_len: usize = headers
-        .get("content-length")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0);
-    if content_len > MAX_HTTP_BODY_BYTES {
+    let content_len: usize = match headers.get("content-length") {
+        Some(v) => v.parse().map_err(|_| HttpReadError::Malformed)?,
+        None => 0,
+    };
+    if content_len > max_body_bytes {
         return Err(HttpReadError::PayloadTooLarge);
     }
-    let mut body = vec![0u8; content_len];
-    if content_len > 0 {
-        reader
-            .read_exact(&mut body)
+    let mut body = Vec::with_capacity(content_len.min(64 * 1024));
+    let mut chunk = [0u8; 8192];
+    while body.len() < content_len {
+        let rem = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or(HttpReadError::Malformed)?;
+        let _ = reader.get_ref().set_read_timeout(Some(rem));
+        let want = (content_len - body.len()).min(chunk.len());
+        let n = reader
+            .read(&mut chunk[..want])
             .map_err(|_| HttpReadError::Malformed)?;
+        if n == 0 {
+            return Err(HttpReadError::Malformed);
+        }
+        body.extend_from_slice(&chunk[..n]);
     }
 
     Ok(HttpRequest {
@@ -5149,7 +6203,7 @@ fn handle_http_connection(
                 json!({
                     "cosignerIdRelOidHex": hex::encode(m.cosigner_id.as_bytes()),
                     "operatorOrg": m.operator_org,
-                    "alg": "ML-DSA-65",
+                    "alg": "ML-DSA-44",
                     "publicKeyHex": hex::encode(m.pk_bytes),
                 })
             })
@@ -5248,7 +6302,7 @@ fn handle_http_connection(
                         return;
                     }
                 };
-                let Ok(ca_sk) = ml_dsa_65::PrivateKey::try_from_bytes(ca_sk_bytes) else {
+                let Ok(ca_sk) = ml_dsa_44::PrivateKey::try_from_bytes(ca_sk_bytes) else {
                     write_http_response(&mut stream, 500, "Error", "text/plain", &[], b"CA SK error");
                     return;
                 };
@@ -5272,7 +6326,7 @@ fn handle_http_connection(
                         json!({
                             "cosignerIdRelOidHex": hex::encode(m.cosigner_id.as_bytes()),
                             "operatorOrg": m.operator_org,
-                            "alg": "ML-DSA-65",
+                            "alg": "ML-DSA-44",
                             "publicKeyHex": hex::encode(m.pk_bytes),
                         })
                     })
@@ -8396,7 +9450,17 @@ fn handle_http_connection(
             }
         };
 
-        st.issued_certs_pem_chain.insert(cert_id.clone(), full_chain_pem);
+        let offloaded_leaf = match st.persist_offloaded_cert_der(&cert_id, &leaf_der) {
+            Ok(flag) => flag,
+            Err(e) => {
+                send_acme_problem(&mut stream, &mut st, 500, "urn:ietf:params:acme:error:serverInternal", &e);
+                return;
+            }
+        };
+        if !offloaded_leaf {
+            st.issued_certs_pem_chain
+                .insert(cert_id.clone(), full_chain_pem);
+        }
         st.cert_id_to_account.insert(cert_id.clone(), acct.account_id);
         st.cert_ari_by_serial
             .insert(serial_be.clone(), ari_cert_id.clone());
@@ -8419,6 +9483,7 @@ fn handle_http_connection(
         ord_mut.ari_cert_id = Some(ari_cert_id);
         let ord_clone = ord_mut.clone();
         st.metrics_certs_issued += 1;
+        st.prune_expired_ephemeral_acme_state(unix_now_secs());
         st.persist_snapshot();
 
         let mut resp = format_order_json(&st.base_url, &ord_clone);
@@ -8583,7 +9648,7 @@ fn handle_http_connection(
             return;
         }
 
-        let Some(pem) = st.issued_certs_pem_chain.get(cert_id).cloned() else {
+        let Some(pem) = st.load_issued_cert_pem_chain(cert_id) else {
             send_acme_problem(&mut stream, &mut st, 404, "urn:ietf:params:acme:error:malformed", "cert not found");
             return;
         };

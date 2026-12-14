@@ -2718,21 +2718,24 @@ mod tests {
     fn test_chrome_cqrp_mtc_committed_expiry_cbor_and_cosignatures() {
         use crate::mtc_plants::{
             assemble_standalone_mtc_x509_der, build_unsigned_mtc_ca_certificate_der,
-            sign_cosigned_subtree_mldsa65, verify_mtc_certificate, CosignedSubtree, MtcAuthMode,
+            sign_cosigned_subtree_mldsa44, verify_mtc_certificate, CosignedSubtree, MtcAuthMode,
             MtcCaCertificateParams, MtcCaTrack, MtcCosignerPolicy, MtcCosignerSigAlg,
             MtcCosignature, MtcLogEntry, MtcVerifierContext, MtcVerifyError, TbsCertLogEntryParams,
             TrustAnchorId, TrustedCosignerKey, DER_ALG_ID_ML_DSA_65, MTC_MIN_SERIAL,
             QTN_DEFAULT_PEN, TRACK_A_MAX_SERIAL,
         };
+        use fips204::ml_dsa_44;
         let mut rng = ChaCha20Rng::seed_from_u64(2027_03_15);
         let mut chain = QuantumTrustPkiBlockchain::genesis(&mut rng);
         let now_unix = 1_800_000_000u64;
         let track = MtcCaTrack::TrackAPublicWebPki;
         let ca_id = track.ca_id(QTN_DEFAULT_PEN);
-        let (ca_pk, ca_sk) = keygen_ml_dsa_65(&mut rng);
+        let mut ca_seed = [0u8; 32];
+        rng.fill(&mut ca_seed);
+        let (ca_pk, ca_sk) = ml_dsa_44::KG::keygen_from_seed(&ca_seed);
         let ca_der = build_unsigned_mtc_ca_certificate_der(&MtcCaCertificateParams {
             ca_id: ca_id.clone(),
-            cosigner_alg: MtcCosignerSigAlg::MlDsa65,
+            cosigner_alg: MtcCosignerSigAlg::MlDsa44,
             cosigner_public_key: ca_pk.into_bytes().to_vec(),
             serial_number: 1,
             not_before_unix: now_unix - 86_400,
@@ -2742,8 +2745,12 @@ mod tests {
         })
         .unwrap();
 
-        let (m1_pk, m1_sk) = keygen_ml_dsa_65(&mut rng);
-        let (m2_pk, m2_sk) = keygen_ml_dsa_65(&mut rng);
+        let mut m1_seed = [0u8; 32];
+        let mut m2_seed = [0u8; 32];
+        rng.fill(&mut m1_seed);
+        rng.fill(&mut m2_seed);
+        let (m1_pk, m1_sk) = ml_dsa_44::KG::keygen_from_seed(&m1_seed);
+        let (m2_pk, m2_sk) = ml_dsa_44::KG::keygen_from_seed(&m2_seed);
         let m1_id = TrustAnchorId::from_arc_list(&[56_556, 1]).unwrap();
         let m2_id = TrustAnchorId::from_arc_list(&[56_557, 1]).unwrap();
 
@@ -2787,7 +2794,7 @@ mod tests {
                 for (cid, sk) in [(&ca_id, &ca_sk), (&m1_id, &m1_sk), (&m2_id, &m2_sk)] {
                     let mut target = sub.clone();
                     target.cosigner_id = cid.clone();
-                    let s = sign_cosigned_subtree_mldsa65(sk, &target)?;
+                    let s = sign_cosigned_subtree_mldsa44(sk, &target)?;
                     sigs.push(MtcCosignature {
                         cosigner_id: cid.clone(),
                         signature: s.into(),
@@ -2831,14 +2838,14 @@ mod tests {
                     cosigner_id: m1_id,
                     operator_org_id: "mirror-a".into(),
                     is_ca_cosigner: false,
-                    sig_alg: MtcCosignerSigAlg::MlDsa65,
+                    sig_alg: MtcCosignerSigAlg::MlDsa44,
                     public_key_bytes: m1_pk.into_bytes().to_vec(),
                 },
                 TrustedCosignerKey {
                     cosigner_id: m2_id,
                     operator_org_id: "mirror-b".into(),
                     is_ca_cosigner: false,
-                    sig_alg: MtcCosignerSigAlg::MlDsa65,
+                    sig_alg: MtcCosignerSigAlg::MlDsa44,
                     public_key_bytes: m2_pk.into_bytes().to_vec(),
                 },
             ],
@@ -3655,7 +3662,59 @@ mod tests {
                 let health = st.chain.p2p_cluster.query_cluster_health();
                 assert!(health.iter().all(|h| h.persistent_tombstone_wal));
             }
+            // Exercise incremental `gateway.wal` (`MT-02`) across a journaled `SystemOp` + block seal:
+            let (height_2, hdr_2, next_bid_2);
+            {
+                let mut st = st_arc.lock().unwrap();
+                st.chain
+                    .settle_gateway_operation(
+                        AccountId::GATEWAY_PROPOSER,
+                        crate::chain_kernel::GatewayOperation {
+                            payer_account: u_acct,
+                            gas_cost: GAS_COST_MTC_ENTRY,
+                            note: "incremental-wal-test-op".into(),
+                            ops: vec![crate::system_ops::SystemOp::FaucetCredit {
+                                account: u_acct,
+                                opening: None,
+                                add_bond_uqtn: 0,
+                                add_liquid_uqtn: 3 * MICRO_QTN,
+                                add_gas: 20,
+                            }],
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+                st.persist_snapshot();
+                height_2 = st.chain.height;
+                hdr_2 = st.chain.last_block_header_hash;
+                next_bid_2 = st.chain.next_bundle_id;
+            }
             shutdown.stop();
+
+            // `gateway.wal` must carry the incremental frame (> 40-byte header) without rewriting `state.cbor`:
+            let wal_bytes = std::fs::metadata(dir.join("gateway.wal")).unwrap().len();
+            assert!(
+                wal_bytes > 40,
+                "expected incremental gateway.wal frame on disk, got {wal_bytes} B"
+            );
+
+            // Second cold restart must replay `gateway.wal` (`replay_block` verifies `blk.state_root`)
+            // and preserve `last_block_header_hash`, balances, and monotonic `next_bundle_id`!
+            let cfg2 = GatewayConfig {
+                bind_addr: "127.0.0.1:0".into(),
+                data_dir: Some(dir.clone()),
+                ..GatewayConfig::default()
+            };
+            let (_, st_arc_2, shutdown_2) = start_gateway_with_config(cfg2).unwrap();
+            {
+                let st2 = st_arc_2.lock().unwrap();
+                assert_eq!(st2.chain.height, height_2);
+                assert_eq!(st2.chain.last_block_header_hash, hdr_2);
+                assert!(st2.chain.next_bundle_id >= next_bid_2);
+                assert_eq!(st2.chain.accounts[&u_acct].liquid_uqtn, 28 * MICRO_QTN);
+                assert_eq!(st2.chain.accounts[&u_acct].minted_gas, 60);
+            }
+            shutdown_2.stop();
         }
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -10270,6 +10329,57 @@ mod tests {
             MtcCaTrack::TrackAPublicWebPki,
             QTN_DEFAULT_PEN,
         );
+        // MT-05 regression: unpinned mirror client MUST fail closed (no TOFU over plaintext HTTP)!
+        let unpinned_err = ext_mirror_1
+            .pull_audit_and_cosign_over_http(gw_addr, 1, now_unix)
+            .unwrap_err();
+        assert!(
+            unpinned_err.contains("MIRROR_CA_PK_NOT_PINNED"),
+            "got: {unpinned_err}"
+        );
+        let (pinned_track_a_ca_pk, mirror_rpc_addr) = {
+            let st = shared_st.lock().unwrap();
+            (st.mtc_track_a_ca_pk, st.mtc_mirrors[0].rpc_addr)
+        };
+        // MT-06 regression: oversized Content-Length (> 16 KiB) to MtcMirrorCosignerDaemon MUST return 413 without OOM!
+        {
+            let mut m_sock = std::net::TcpStream::connect(mirror_rpc_addr).unwrap();
+            m_sock
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let bogus = format!(
+                "POST /cosign HTTP/1.1\r\nHost: {mirror_rpc_addr}\r\nContent-Type: application/cbor\r\nContent-Length: 104857600\r\nConnection: close\r\n\r\n"
+            );
+            m_sock.write_all(bogus.as_bytes()).unwrap();
+            let mut resp_buf = String::new();
+            m_sock.read_to_string(&mut resp_buf).unwrap();
+            assert!(
+                resp_buf.starts_with("HTTP/1.1 413"),
+                "expected 413 Payload Too Large, got: {resp_buf}"
+            );
+        }
+        // MT-05 regression: unauthenticated / tampered `/cosign` CBOR payload MUST return 401/400!
+        {
+            let mut m_sock = std::net::TcpStream::connect(mirror_rpc_addr).unwrap();
+            m_sock
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let fake_cbor = [0xa5, 0x01, 0x01, 0x02, 0x01, 0x03, 0x1a, 0x6a, 0x00, 0x00, 0x00, 0x04, 0x50, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x05, 0x44, 1, 2, 3, 4];
+            let hdr = format!(
+                "POST /cosign HTTP/1.1\r\nHost: {mirror_rpc_addr}\r\nContent-Type: application/cbor\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                fake_cbor.len()
+            );
+            m_sock.write_all(hdr.as_bytes()).unwrap();
+            m_sock.write_all(&fake_cbor).unwrap();
+            let mut resp_buf = String::new();
+            m_sock.read_to_string(&mut resp_buf).unwrap();
+            assert!(
+                resp_buf.starts_with("HTTP/1.1 401") || resp_buf.starts_with("HTTP/1.1 400"),
+                "expected 401/400 on unauthenticated /cosign, got: {resp_buf}"
+            );
+        }
+
+        ext_mirror_1.pin_ca_public_key(MtcCaTrack::TrackAPublicWebPki, pinned_track_a_ca_pk);
         let mut ext_mirror_2 = MtcHttpMirrorCosignerClient::from_seed(
             &[0x42; 32],
             TrustAnchorId::from_arc_list(&[56_559, 1]).unwrap(),
@@ -10277,6 +10387,7 @@ mod tests {
             MtcCaTrack::TrackAPublicWebPki,
             QTN_DEFAULT_PEN,
         );
+        ext_mirror_2.pin_ca_public_key(MtcCaTrack::TrackAPublicWebPki, pinned_track_a_ca_pk);
         let (pulled_cp, cosig_1) = ext_mirror_1
             .pull_audit_and_cosign_over_http(gw_addr, 1, now_unix)
             .unwrap();
@@ -10313,8 +10424,8 @@ mod tests {
             .lines()
             .any(|l| l.to_ascii_lowercase().starts_with("x-mtc-landmark-number: 1")));
         let (_, lm_der) = from_pem(&String::from_utf8(lm_pem_bytes).unwrap()).unwrap();
-        // 0-signature Landmark-Relative MTC is > 9 KB smaller than 3-signature ML-DSA-65 Standalone MTC!
-        assert!(lm_der.len() + 9_000 < standalone_der.len());
+        // 0-signature Landmark-Relative MTC is > 7.2 KB smaller than 3-signature ML-DSA-44 Standalone MTC (`MT-08`)!
+        assert!(lm_der.len() + 7_200 < standalone_der.len());
 
         // 7b. Standard RFC 9773 ARI `certID` extracted directly from the actual X.509 DER `AKI`
         //     (`ca_id` octets) and minimal-DER MTC serial (`7 B` on Track A) MUST return HTTP 200 (`M09`)!

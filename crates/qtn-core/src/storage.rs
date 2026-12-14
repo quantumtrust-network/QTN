@@ -28,9 +28,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroize;
 
-/// Clean-Slate V3.1 (`IETF PLANTS MTC` persistent landmarks/generations/checkpoints, isolated
-/// per-replica `0o600` vaults, offline Module-MP12 `PQ-vetKD`, KoalaBear STARKs).
-pub const STORAGE_SCHEMA_VERSION: u32 = 17;
+/// Clean-Slate V3.2 (`ML-DSA-44` MTC cosigners, frontier/LRU tiled log + group-commit WAL,
+/// honest-majority malicious-secure MPC engine, distributed secret `SampleG` & dense `tpk` `PQ-vetKD`).
+pub const STORAGE_SCHEMA_VERSION: u32 = 18;
 
 /// `<data_dir>/devnet_keys.cbor` (encoded via `stable_codec::DevnetKeystoreRepr`).
 #[derive(Clone, Debug, PartialEq, Eq)]

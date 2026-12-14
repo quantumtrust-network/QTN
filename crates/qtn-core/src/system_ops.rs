@@ -286,6 +286,7 @@ impl QuantumTrustChain {
         op: SystemOp,
         mut dirty: Option<&mut DirtyStateTracker>,
     ) -> Result<(), String> {
+        self.check_unjournaled_mutation_before_step();
         // Certificate revocations are NEVER blocked by the pending system-op backlog cap.
         if !matches!(op, SystemOp::RevokeCertRecord { .. })
             && self.pending_system_ops.len() >= MAX_PENDING_SYSTEM_OPS

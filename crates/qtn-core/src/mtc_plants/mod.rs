@@ -40,8 +40,9 @@ use std::net::IpAddr;
 
 pub use ledger::{
     cert_smt_key, Bytes32, CertLifecycleStatus, CertRegistryLedger, CertRegistryOverlay,
-    CertRegistryRead, CertRegistrySnapshot, CertRegistryWrite, CtCertRecord, Hash256, MapRead,
-    MapWrite, OverlayMap, OverlaySet, RewardLedgerOverlay, CHROME_CQRP_SHORTLIVED_BLOCKS,
+    CertRegistryRead, CertRegistrySnapshot, CertRegistryUndo, CertRegistryWrite, CtCertRecord,
+    Hash256, MapRead, MapWrite, OverlayMap, OverlayMapDelta, OverlaySet, OverlaySetDelta,
+    RewardLedgerOverlay, RewardLedgerUndo, CHROME_CQRP_SHORTLIVED_BLOCKS,
     DEFAULT_LEAF_VALIDITY_BLOCKS,
 };
 pub use subtree::{
@@ -71,11 +72,12 @@ pub const DER_ALG_ID_MTC_PROOF: [u8; 12] = [
 pub const OID_EXT_MTC_CA_SHA256: &[u8] = &[0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x01, 0x26];
 
 /// `c2sp.org/mtc-tlog@v0.2.0` non-critical log URL prefix extension (`1.3.6.1.4.1.64829.2.2`,
-/// `extnValue` = DER `IA5String` URL prefix for `/checkpoint`, `/landmarks`, and `/tile/*`, `M07`).
+/// `extnValue` = DER `IA5String` URL prefix for `/checkpoint`, `/landmarks`, and `/tile/*`, `M07`, `MT-08`).
 ///
-/// > **Interoperability Profile Notice (`M07`)**: QTN's MTC profile uses `ML-DSA-65` cosigners and
-/// > QTN PEN `TrustAnchorId` (`1.3.6.1.4.1.56555.<track>`) over standard `c2sp.org/signed-note`
-/// > checkpoint framing + height-8 `C2SP tlog-tiles` layout, rather than `ML-DSA-44`.
+/// > **Interoperability Profile Notice (`M07`, `MT-08`)**: QTN's default MTC profile uses
+/// > `ML-DSA-44` cosigners (matching `c2sp.org/mtc-tlog` / Chrome CQRP) and QTN PEN `TrustAnchorId`
+/// > (`1.3.6.1.4.1.56555.<track>`) over standard `c2sp.org/signed-note` checkpoint framing (with
+/// > PK-bound 4-byte key IDs and per-mirror witness timestamps) + height-8 `C2SP tlog-tiles` layout.
 pub const OID_EXT_C2SP_MTC_LOG_PREFIX: &[u8] =
     &[0x2B, 0x06, 0x01, 0x04, 0x01, 0x83, 0xFA, 0x3D, 0x02, 0x02];
 
@@ -102,8 +104,9 @@ pub const DER_ALG_ID_ML_DSA_65: [u8; 13] = [
     0x30, 0x0B, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x12,
 ];
 
-/// `ML-DSA-44` raw public key & signature byte sizes (FIPS 204).
+/// `ML-DSA-44` raw public key, secret key, and signature byte sizes (FIPS 204).
 pub const ML_DSA_44_PK_BYTES: usize = 1_312;
+pub const ML_DSA_44_SK_BYTES: usize = 2_560;
 pub const ML_DSA_44_SIG_BYTES: usize = 2_420;
 
 /// Minimum allowed MTC serial number (`2^48 = 281,474,976,710,656`, `log_number = 1, index = 0`).
@@ -565,6 +568,24 @@ impl MtcCosignerSigAlg {
         match self {
             Self::MlDsa65 => SIG_BYTES,
             Self::MlDsa44 => ML_DSA_44_SIG_BYTES,
+        }
+    }
+
+    #[inline]
+    pub const fn sk_len(self) -> usize {
+        match self {
+            Self::MlDsa65 => 4_032,
+            Self::MlDsa44 => ML_DSA_44_SK_BYTES,
+        }
+    }
+
+    /// Algorithm-specific key-type discriminator byte hashed into `c2sp.org/signed-note` 4-byte
+    /// key IDs (`SHA-256(name || "\n" || [type_byte] || raw_pk)[0..4]`, distinct from `0x04` Ed25519; `MT-08`).
+    #[inline]
+    pub const fn c2sp_note_type_byte(self) -> u8 {
+        match self {
+            Self::MlDsa44 => 0x44,
+            Self::MlDsa65 => 0x65,
         }
     }
 
@@ -1417,6 +1438,60 @@ pub fn sign_cosigned_subtree_mldsa65(
         .try_sign(&msg, b"")
         .map_err(|_| "ML_DSA_65_COSIGN_FAILED".to_string())?;
     Ok(sig.to_vec())
+}
+
+/// Signs a `CosignedSubtree` with pure deterministic `ML-DSA-44` (`ctx = b""`; `MT-08`).
+pub fn sign_cosigned_subtree_mldsa44(
+    sk: &ml_dsa_44::PrivateKey,
+    target: &CosignedSubtree,
+) -> Result<Vec<u8>, String> {
+    let msg = target.to_signing_bytes()?;
+    let sig = sk
+        .try_sign(&msg, b"")
+        .map_err(|_| "ML_DSA_44_COSIGN_FAILED".to_string())?;
+    Ok(sig.to_vec())
+}
+
+/// Signs an arbitrary raw message under `(alg, sk_bytes)` (`ctx = b""`).
+pub fn sign_raw_cosigner_msg(
+    alg: MtcCosignerSigAlg,
+    sk_bytes: &[u8],
+    msg: &[u8],
+) -> Result<Vec<u8>, String> {
+    match alg {
+        MtcCosignerSigAlg::MlDsa44 => {
+            let sk_arr: [u8; ML_DSA_44_SK_BYTES] = sk_bytes
+                .try_into()
+                .map_err(|_| "INVALID_ML_DSA_44_SK_LEN".to_string())?;
+            let sk = ml_dsa_44::PrivateKey::try_from_bytes(sk_arr)
+                .map_err(|_| "MALFORMED_ML_DSA_44_SK".to_string())?;
+            let sig = sk
+                .try_sign(msg, b"")
+                .map_err(|_| "ML_DSA_44_SIGN_FAILED".to_string())?;
+            Ok(sig.to_vec())
+        }
+        MtcCosignerSigAlg::MlDsa65 => {
+            let sk_arr: [u8; 4_032] = sk_bytes
+                .try_into()
+                .map_err(|_| "INVALID_ML_DSA_65_SK_LEN".to_string())?;
+            let sk = ml_dsa_65::PrivateKey::try_from_bytes(sk_arr)
+                .map_err(|_| "MALFORMED_ML_DSA_65_SK".to_string())?;
+            let sig = sk
+                .try_sign(msg, b"")
+                .map_err(|_| "ML_DSA_65_SIGN_FAILED".to_string())?;
+            Ok(sig.to_vec())
+        }
+    }
+}
+
+/// Signs a `CosignedSubtree` under `(alg, sk_bytes)` (`ctx = b""`).
+pub fn sign_cosigned_subtree(
+    alg: MtcCosignerSigAlg,
+    sk_bytes: &[u8],
+    target: &CosignedSubtree,
+) -> Result<Vec<u8>, String> {
+    let msg = target.to_signing_bytes()?;
+    sign_raw_cosigner_msg(alg, sk_bytes, &msg)
 }
 
 /// Verifies a cosigner signature (`ML-DSA-65` or `ML-DSA-44`, `ctx = b""`) over `CosignedSubtree`.

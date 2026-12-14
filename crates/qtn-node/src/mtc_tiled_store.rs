@@ -10,7 +10,7 @@
 //!   consistency proofs, audits Track A / Track B X.509 policy compliance on every new entry,
 //!   and signs `CosignedSubtree` checkpoints and batch covering subtrees.
 
-use fips204::ml_dsa_65;
+use fips204::ml_dsa_44;
 use fips204::traits::{KeyGen, SerDes};
 pub use qtn_core::mtc_plants::tiled_log::{
     format_c2sp_entry_bundle_path, format_c2sp_hash_tile_path, format_c2sp_tile_index_path,
@@ -20,9 +20,9 @@ pub use qtn_core::mtc_plants::tiled_log::{
 };
 use qtn_core::mtc_plants::{
     assemble_landmark_relative_mtc_x509_der, assemble_standalone_mtc_x509_der,
-    sign_cosigned_subtree_mldsa65, verify_subtree_consistency_proof, CosignedSubtree, MtcCaTrack,
+    sign_cosigned_subtree_mldsa44, verify_subtree_consistency_proof, CosignedSubtree, MtcCaTrack,
     MtcCosignature, MtcCosignerSigAlg, MtcLogEntry, MtcLogEntryPayload, RevokedSerialRange,
-    TrustAnchorId, TrustedCosignerKey, EMPTY_TREE_SHA256, QTN_DEFAULT_PEN,
+    TrustAnchorId, TrustedCosignerKey, EMPTY_TREE_SHA256, ML_DSA_44_SK_BYTES, QTN_DEFAULT_PEN,
 };
 use qtn_core::ring::ct_eq_bytes;
 use serde_bytes::ByteBuf;
@@ -363,7 +363,7 @@ impl MtcTiledLogStore {
 pub struct MtcMirrorCosignerNode {
     pub cosigner_id: TrustAnchorId,
     pub operator_org_id: String,
-    sk_bytes: [u8; fips204::ml_dsa_65::SK_LEN],
+    sk_bytes: [u8; ML_DSA_44_SK_BYTES],
     pub pk_bytes: Vec<u8>,
     /// Verified consistent `(tree_size, root_hash)` per `(track, log_number)`.
     verified_views: BTreeMap<(MtcCaTrack, u16), (u64, [u8; 32])>,
@@ -381,7 +381,7 @@ impl MtcMirrorCosignerNode {
         operator_org_id: impl Into<String>,
         seed: [u8; 32],
     ) -> Self {
-        let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&seed);
+        let (pk, sk) = ml_dsa_44::KG::keygen_from_seed(&seed);
         Self {
             cosigner_id,
             operator_org_id: operator_org_id.into(),
@@ -396,7 +396,7 @@ impl MtcMirrorCosignerNode {
             cosigner_id: self.cosigner_id.clone(),
             operator_org_id: self.operator_org_id.clone(),
             is_ca_cosigner: false,
-            sig_alg: MtcCosignerSigAlg::MlDsa65,
+            sig_alg: MtcCosignerSigAlg::MlDsa44,
             public_key_bytes: self.pk_bytes.clone(),
         }
     }
@@ -461,8 +461,8 @@ impl MtcMirrorCosignerNode {
             &sub_proof,
         )?;
 
-        // 4. Sign `CosignedSubtree` under this Mirror Cosigner's `cosigner_id`:
-        let sk = ml_dsa_65::PrivateKey::try_from_bytes(self.sk_bytes)
+        // 4. Sign `CosignedSubtree` under this Mirror Cosigner's `cosigner_id` (`ML-DSA-44`, `MT-08`):
+        let sk = ml_dsa_44::PrivateKey::try_from_bytes(self.sk_bytes)
             .map_err(|_| "MIRROR_SK_DECODE_FAILED".to_string())?;
         let my_target = CosignedSubtree {
             cosigner_id: self.cosigner_id.clone(),
@@ -472,7 +472,7 @@ impl MtcMirrorCosignerNode {
             end: target.end,
             subtree_hash: target.subtree_hash,
         };
-        let sig = sign_cosigned_subtree_mldsa65(&sk, &my_target)?;
+        let sig = sign_cosigned_subtree_mldsa44(&sk, &my_target)?;
         Ok(MtcCosignature {
             cosigner_id: self.cosigner_id.clone(),
             signature: ByteBuf::from(sig),
@@ -528,12 +528,13 @@ mod tests {
         );
 
         let ca_id = MtcCaTrack::TrackAPublicWebPki.ca_id(QTN_DEFAULT_PEN);
-        let (ca_pk, ca_sk) = ml_dsa_65::KG::keygen_from_seed(&[0x51; 32]);
+        let (ca_pk, ca_sk) = ml_dsa_44::KG::keygen_from_seed(&[0x51; 32]);
+        let ca_pk_bytes = ca_pk.into_bytes();
         let base_t = 1_785_000_000u64;
         let ca_cert_der = build_unsigned_mtc_ca_certificate_der(&MtcCaCertificateParams {
             ca_id: ca_id.clone(),
-            cosigner_alg: MtcCosignerSigAlg::MlDsa65,
-            cosigner_public_key: ca_pk.into_bytes().to_vec(),
+            cosigner_alg: MtcCosignerSigAlg::MlDsa44,
+            cosigner_public_key: ca_pk_bytes.to_vec(),
             serial_number: 1,
             not_before_unix: base_t - 86_400,
             not_after_unix: base_t + 365 * 86_400,
@@ -542,7 +543,7 @@ mod tests {
         })
         .unwrap();
 
-        let (leaf_pk, _) = ml_dsa_65::KG::keygen_from_seed(&[0x62; 32]);
+        let (leaf_pk, _) = fips204::ml_dsa_65::KG::keygen_from_seed(&[0x62; 32]);
         let leaf_pk_bytes = leaf_pk.into_bytes();
         let mut entries_1000 = Vec::with_capacity(1_000);
         let mut spki_1000 = Vec::new();
@@ -600,8 +601,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp_dir);
         {
             let mut disk_store = MtcTiledLogStore::open_or_init(&tmp_dir, QTN_DEFAULT_PEN).unwrap();
+            let fsync_before = disk_store
+                .current_log(MtcCaTrack::TrackAPublicWebPki)
+                .fsync_count();
             let disk_out = disk_store.commit_pending_batch(&batch).unwrap();
             assert_eq!(disk_out.ct_mmb_root, outcome.ct_mmb_root);
+            // MT-03 + MT-04 regression assertions:
+            // - Only unsealed tail (< 256 entries) stays permanently resident outside bounded LRU!
+            // - Group-commit WAL executes 1 WAL fsync + 2*3 immutable 256-item tile fsyncs = 7 fsyncs
+            //   total for a 1,000-entry block (0 partial `.p/` renames, 0 `meta.cbor` rewrites)!
+            let disk_log = disk_store.current_log(MtcCaTrack::TrackAPublicWebPki);
+            assert_eq!(disk_log.uncached_resident_entry_count(), 232);
+            assert_eq!(
+                disk_log.fsync_count() - fsync_before,
+                7,
+                "expected 1 WAL fsync + 6 sealed 256-item tile fsyncs, got {}",
+                disk_log.fsync_count() - fsync_before
+            );
 
             // Verify 3 sealed full `8,192 B` tiles (`000`, `001`, `002`) + partial `003.p/232` (`3*256 + 232 = 1000`):
             for full_idx in 0..3u64 {
@@ -661,17 +677,19 @@ mod tests {
                 .unwrap()
                 .is_none());
 
-            // Mint Checkpoint with CA Cosigner + 2 independent Mirror Cosigners:
+            // Mint Checkpoint with CA Cosigner + 2 independent Mirror Cosigners (`ML-DSA-44` + distinct witness timestamps; `MT-08`):
             let log_ref_clone = disk_store
                 .current_log(MtcCaTrack::TrackAPublicWebPki)
                 .clone();
-            disk_store
+            let m1_ts = base_t + 11;
+            let m2_ts = base_t + 12;
+            let mut cp = disk_store
                 .current_log_mut(MtcCaTrack::TrackAPublicWebPki)
                 .mint_checkpoint(base_t + 10, |target| {
                     let ca_sig = MtcCosignature {
                         cosigner_id: ca_id.clone(),
                         signature: ByteBuf::from(
-                            sign_cosigned_subtree_mldsa65(
+                            sign_cosigned_subtree_mldsa44(
                                 &ca_sk,
                                 &CosignedSubtree {
                                     cosigner_id: ca_id.clone(),
@@ -681,11 +699,45 @@ mod tests {
                             .unwrap(),
                         ),
                     };
-                    let m1_sig = mirror_a.sync_audit_and_cosign(&log_ref_clone, target)?;
-                    let m2_sig = mirror_b.sync_audit_and_cosign(&log_ref_clone, target)?;
+                    let mut t1 = target.clone();
+                    if t1.timestamp > 0 {
+                        t1.timestamp = m1_ts;
+                    }
+                    let mut t2 = target.clone();
+                    if t2.timestamp > 0 {
+                        t2.timestamp = m2_ts;
+                    }
+                    let m1_sig = mirror_a.sync_audit_and_cosign(&log_ref_clone, &t1)?;
+                    let m2_sig = mirror_b.sync_audit_and_cosign(&log_ref_clone, &t2)?;
                     Ok(vec![ca_sig, m1_sig, m2_sig])
                 })
                 .unwrap();
+            cp.record_cosigner_note_meta(
+                ca_id.clone(),
+                MtcCosignerSigAlg::MlDsa44,
+                &ca_pk_bytes,
+                base_t + 10,
+            )
+            .unwrap();
+            cp.record_cosigner_note_meta(
+                mirror_a.cosigner_id.clone(),
+                MtcCosignerSigAlg::MlDsa44,
+                &mirror_a.pk_bytes,
+                m1_ts,
+            )
+            .unwrap();
+            cp.record_cosigner_note_meta(
+                mirror_b.cosigner_id.clone(),
+                MtcCosignerSigAlg::MlDsa44,
+                &mirror_b.pk_bytes,
+                m2_ts,
+            )
+            .unwrap();
+            {
+                let log = disk_store.current_log_mut(MtcCaTrack::TrackAPublicWebPki);
+                log.latest_checkpoint = Some(cp.clone());
+                log.flush_checkpoint_note_meta(base_t + 10).unwrap();
+            }
 
             // Standalone MTC for entry `777` verifies immediately!
             let standalone_777 = disk_store
@@ -768,6 +820,39 @@ mod tests {
                 .rotate_to_next_log(MtcCaTrack::TrackAPublicWebPki)
                 .unwrap();
             assert_eq!(next_no, 2);
+            // Sub-tile batch (16 entries in log-2, no 256-entry boundary) executes EXACTLY 1 group-commit fsync (`MT-04`):
+            {
+                let log2 = reopened.current_log_mut(MtcCaTrack::TrackAPublicWebPki);
+                let ca2 = log2.ca_id.clone();
+                let mut sub_entries = Vec::with_capacity(16);
+                for k in 0..16u64 {
+                    let dn = DistinguishedName {
+                        country: String::new(),
+                        organization: String::new(),
+                        common_name: format!("sub-{k}.quantumtrust.network"),
+                    }
+                    .to_der();
+                    let (tbs, _) = build_tbs_certificate_log_entry(
+                        &MtcLeafCertParams::track_a_tls_server_mldsa65(
+                            ca2.clone(),
+                            dn,
+                            &leaf_pk_bytes,
+                            vec![format!("sub-{k}.quantumtrust.network")],
+                            Vec::new(),
+                            base_t,
+                            base_t + TRACK_A_SHORTLIVED_LIFETIME_SECS,
+                        ),
+                    )
+                    .unwrap();
+                    sub_entries.push(MtcLogEntry {
+                        payload: qtn_core::mtc_plants::MtcLogEntryPayload::TbsCertEntry(tbs),
+                        extensions: Vec::new(),
+                    });
+                }
+                let f0 = log2.fsync_count();
+                let _ = log2.append_entries(&sub_entries).unwrap();
+                assert_eq!(log2.fsync_count() - f0, 1);
+            }
 
             // Before `log-1` expires (`base_t + 100`), pruning does NOT touch `log-1`!
             assert!(reopened
