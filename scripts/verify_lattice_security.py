@@ -85,6 +85,11 @@ FRI_ZK_QUERIES = 30
 FRI_ZK_POW_BITS = 16
 FRI_ZK_BATCH_POW_BITS = 8
 
+FRI_JOHNSON_LOG_BLOWUP = 4
+FRI_JOHNSON_QUERIES = 58
+FRI_JOHNSON_POW_BITS = 16
+FRI_JOHNSON_BATCH_POW_BITS = 8
+
 FRI_PUB_LOG_BLOWUP = 5
 FRI_PUB_QUERIES = 24
 FRI_PUB_POW_BITS = 16
@@ -385,10 +390,16 @@ def verify_vetkd_mp12_noise_and_trapdoor_leakage() -> bool:
 
 
 def fri_query_error(log_blowup: int, num_queries: int, pow_bits: int) -> float:
-    """Plonky3 0.8 random-words FRI query soundness error `(rho + eta)^Q * 2^-pow`."""
+    """Plonky3 0.8 conjectured proximity-gap FRI query soundness error `(rho + eta)^Q * 2^-pow`."""
     rho = 2.0 ** -log_blowup
     eta = rho * (math.log2(math.e) + log_blowup) / math.log2(KOALABEAR_EF_SIZE)
     return ((rho + eta) ** num_queries) * (2.0 ** -pow_bits)
+
+
+def fri_johnson_error(log_blowup: int, num_queries: int, pow_bits: int) -> float:
+    """Unconditional Proven Johnson-Bound FRI query soundness error `(sqrt(rho))^Q * 2^-pow` (`ZK-01`)."""
+    sqrt_rho = 2.0 ** (-0.5 * log_blowup)
+    return (sqrt_rho ** num_queries) * (2.0 ** -pow_bits)
 
 
 def parse_rust_int_const(rel_path: str, name: str) -> int:
@@ -431,12 +442,25 @@ def verify_stark_and_protocol_soundness() -> bool:
     assert parse_rust_usize_const("crates/qtn-zk/src/stark_config.rs", "FRI_LOG_BLOWUP") == FRI_ZK_LOG_BLOWUP
     assert parse_rust_usize_const("crates/qtn-zk/src/stark_config.rs", "FRI_NUM_QUERIES") == FRI_ZK_QUERIES
     assert parse_rust_usize_const("crates/qtn-zk/src/stark_config.rs", "FRI_QUERY_POW_BITS") == FRI_ZK_POW_BITS
+    assert parse_rust_usize_const("crates/qtn-zk/src/stark_config.rs", "JOHNSON_FRI_LOG_BLOWUP") == FRI_JOHNSON_LOG_BLOWUP
+    assert parse_rust_usize_const("crates/qtn-zk/src/stark_config.rs", "JOHNSON_FRI_NUM_QUERIES") == FRI_JOHNSON_QUERIES
+    assert parse_rust_usize_const("crates/qtn-zk/src/stark_config.rs", "JOHNSON_FRI_QUERY_POW_BITS") == FRI_JOHNSON_POW_BITS
+    assert parse_rust_usize_const("crates/qtn-zk/src/stark_config.rs", "JOHNSON_FRI_BATCH_POW_BITS") == FRI_JOHNSON_BATCH_POW_BITS
+    assert_rust_const_absent("crates/qtn-zk/src/stark_config.rs", "AIR_ID_VETKD_CIPHERTEXT_LEGACY")
     assert parse_rust_usize_const("crates/qtn-zk/src/mldsa_air.rs", "NUM_FRAC_COLS") == 48
 
     zk_q_err = fri_query_error(FRI_ZK_LOG_BLOWUP, FRI_ZK_QUERIES, FRI_ZK_POW_BITS)
+    zk_johnson_q_err = fri_johnson_error(FRI_ZK_LOG_BLOWUP, FRI_ZK_QUERIES, FRI_ZK_POW_BITS)
+    slashing_conj_q_err = fri_query_error(FRI_JOHNSON_LOG_BLOWUP, FRI_JOHNSON_QUERIES, FRI_JOHNSON_POW_BITS)
+    slashing_johnson_q_err = fri_johnson_error(FRI_JOHNSON_LOG_BLOWUP, FRI_JOHNSON_QUERIES, FRI_JOHNSON_POW_BITS)
     pub_q_err = fri_query_error(FRI_PUB_LOG_BLOWUP, FRI_PUB_QUERIES, FRI_PUB_POW_BITS)
+    pub_johnson_q_err = fri_johnson_error(FRI_PUB_LOG_BLOWUP, FRI_PUB_QUERIES, FRI_PUB_POW_BITS)
     zk_fri_bits = -math.log2(zk_q_err)
+    zk_johnson_bits = -math.log2(zk_johnson_q_err)
+    slashing_conj_bits = -math.log2(slashing_conj_q_err)
+    slashing_johnson_bits = -math.log2(slashing_johnson_q_err)
     pub_fri_bits = -math.log2(pub_q_err)
+    pub_johnson_bits = -math.log2(pub_johnson_q_err)
 
     mmcs_collision_bits = 0.5 * MMCS_DIGEST_ELEMS * math.log2(KOALABEAR_P)
     mmcs_sponge_cap_bits = 0.5 * 12 * math.log2(KOALABEAR_P)  # Perm24 capacity = 12 elements (MMCS & Challenger)
@@ -462,8 +486,12 @@ def verify_stark_and_protocol_soundness() -> bool:
         ("Perm24 MMCS 9-limb digest collision resistance", mmcs_collision_bits, 128.0),
         ("Perm16 8-limb target 2nd-preimage / eTCR (WOTS+)", p2_16_etcr_preimage_bits, 240.0),
         ("Perm16 8-limb free-collision birthday bound (Note)", p2_16_free_collision_bits, 123.9),
-        ("ZK FRI query soundness (blowup=16, Q=30, PoW=16)", zk_fri_bits, 128.0),
-        ("Public FRI query soundness (blowup=32, Q=24, PoW=16)", pub_fri_bits, 128.0),
+        ("Slashing/Reshare FRI [Proven Johnson] (B=16, Q=58, PoW=16)", slashing_johnson_bits, 128.0),
+        ("Slashing/Reshare FRI [Conjectured]    (B=16, Q=58, PoW=16)", slashing_conj_bits, 128.0),
+        ("Worker/Dispute-vetKD FRI [Conjectured](B=16, Q=30, PoW=16)", zk_fri_bits, 128.0),
+        ("Worker/Dispute-vetKD FRI [Johnson Note](B=16, Q=30, PoW=16)", zk_johnson_bits, 76.0),
+        ("Public Checkpoint FRI [Conjectured]   (B=32, Q=24, PoW=16)", pub_fri_bits, 128.0),
+        ("Public Checkpoint FRI [Johnson Note]  (B=32, Q=24, PoW=16)", pub_johnson_bits, 76.0),
         ("ReshareDealAir/AccAir ML-DSA-65 SZ (F_{q^6})", sz_mldsa_reshare, 128.0),
         ("SignDisputeAir ML-DSA-65 SZ (F_{q^6})", sz_mldsa_dispute, 128.0),
         ("ReshareDealAir/AccAir 52-bit SZ (3x Z_{Q_C})", sz_vetkd_reshare, 128.0),
@@ -594,7 +622,7 @@ def verify_protocol_21() -> bool:
     if math.gcd(KOALABEAR_EXT_DEG, KOALABEAR_P - 1) != 1:
         return False
 
-    print("\n=== 4. KoalaBear Deg-5 + LogUp Single-Proof Composite Soundness (>= 128.0 bits) ===")
+    print("\n=== 4. KoalaBear Deg-5 + LogUp Dual-Regime Composite Soundness Audit (ZK-01) ===")
     for n, width, rows in (
         (13, 1, 4096),
         (16, 1, 4096),
@@ -632,8 +660,8 @@ def verify_protocol_21() -> bool:
     print(f"  VetKdExtractShareAir (112 cols) active rows {extract_active_rows}, padded rows 4096")
 
     for label, risk in (
-        ("SignAndShare", 516 / (Q_MLDSA**6 - 1)),
-        ("VetKdExtractShareAir", 350 / (Q_MP12**5 - 1)),
+        ("SignAndShare / ZkSignDisputeV4", 516 / (Q_MLDSA**6 - 1)),
+        ("VetKdExtractShareAir (dispute-only)", 350 / (Q_MP12**5 - 1)),
         ("offline folding", Q_MLDSA**-6),
     ):
         print(f"  {label} algebraic term {-math.log2(risk):.3f} bits per fixed statement")
@@ -641,30 +669,50 @@ def verify_protocol_21() -> bool:
     field = float(KOALABEAR_EF_SIZE)
     mmcs_err = 2.0 ** -(0.5 * MMCS_DIGEST_ELEMS * math.log2(KOALABEAR_P))
     challenger_cap_err = 2.0 ** -(0.5 * 12 * math.log2(KOALABEAR_P))  # Perm24 DuplexChallenger (Cap=12)
-    zk_queries_err = fri_query_error(FRI_ZK_LOG_BLOWUP, FRI_ZK_QUERIES, FRI_ZK_POW_BITS)
-    pub_queries_err = fri_query_error(FRI_PUB_LOG_BLOWUP, FRI_PUB_QUERIES, FRI_PUB_POW_BITS)
+
+    zk_conj_err = fri_query_error(FRI_ZK_LOG_BLOWUP, FRI_ZK_QUERIES, FRI_ZK_POW_BITS)
+    zk_john_err = fri_johnson_error(FRI_ZK_LOG_BLOWUP, FRI_ZK_QUERIES, FRI_ZK_POW_BITS)
+    slash_conj_err = fri_query_error(FRI_JOHNSON_LOG_BLOWUP, FRI_JOHNSON_QUERIES, FRI_JOHNSON_POW_BITS)
+    slash_john_err = fri_johnson_error(FRI_JOHNSON_LOG_BLOWUP, FRI_JOHNSON_QUERIES, FRI_JOHNSON_POW_BITS)
+    pub_conj_err = fri_query_error(FRI_PUB_LOG_BLOWUP, FRI_PUB_QUERIES, FRI_PUB_POW_BITS)
+    pub_john_err = fri_johnson_error(FRI_PUB_LOG_BLOWUP, FRI_PUB_QUERIES, FRI_PUB_POW_BITS)
 
     mldsa_frac_cols = parse_rust_usize_const("crates/qtn-zk/src/mldsa_air.rs", "NUM_FRAC_COLS")
     vetkd_frac_cols = parse_rust_usize_const("crates/qtn-zk/src/vetkd_share.rs", "NUM_FRAC_COLS")
 
     air_specs = (
-        # (label, rows, total_base_cols_opened, max_deg, q_chunks_per_inst, is_zk, bus_events_per_row, max_tuple_w, alg_err)
-        ("SignAndShareAir (B=2)", 8192, 118 + 245 + 17 + 165 + 10, 4, (8, 4), True, (mldsa_frac_cols * 3 + 1), 33, 516.0 / (Q_MLDSA**6 - 1)),
-        ("SignAndShareAir (B=6 max)", 16384, 118 + 245 + 17 + 165 + 10, 4, (8, 4), True, (mldsa_frac_cols * 3 + 1), 33, 516.0 / (Q_MLDSA**6 - 1)),
-        ("NonceBindAir", 4096, 118 + 245 + 17 + 165 + 10, 4, (8, 4), True, (mldsa_frac_cols * 3 + 1), 33, 280.0 / (Q_MLDSA**6 - 1)),
-        ("DkgBindAir (ML-DSA-65)", 2048, 118 + 245 + 17 + 165 + 10, 4, (8, 4), True, (mldsa_frac_cols * 3 + 1), 33, 263.0 / (Q_MLDSA**6 - 1)),
-        ("SignDisputeAir", 2048, 118 + 245 + 17 + 165 + 10, 4, (8, 4), True, (mldsa_frac_cols * 3 + 1), 33, 516.0 / (Q_MLDSA**6 - 1)),
-        ("ReshareDeal/AccAir", 16384, 182 + 225 + 15 + 165 + 10, 4, (8, 4), True, (mldsa_frac_cols * 3 + 1), 33, 341.0 / (Q_MLDSA**6 - 1)),
-        ("VetKdExtractShareAir (112c)", 4096, 112 + 225 + (1 + vetkd_frac_cols) * 5 + 165 + 10, 4, (8, 4), True, (vetkd_frac_cols * 3 + 1), 33, 350.0 / (Q_MP12**5 - 1)),
-        ("PairSeedDeriveAir", 128, 220, 3, (4,), True, 0, 0, 0.0),
-        ("FinalityAggregateAir (43/64)", 16384, 221, 4, (4,), False, 0, 0, (127.0 / KOALABEAR_P) ** 6),
+        # (label, rows, total_base_cols_opened, max_deg, q_chunks_per_inst, profile, stark_mult, bus_events_per_row, max_tuple_w, alg_err, min_johnson_bits)
+        # profile: "johnson" (slashing/resharing: >= 128b Proven Johnson Bound), "zk" (worker/dispute-vetKD), "pub" (finality)
+        ("ZkSignDisputeProofV4 (2xSTARK)", 2048, 118 + 245 + 17 + 165 + 10, 4, (8, 4), "johnson", 2, (mldsa_frac_cols * 3 + 1), 33, 514.0 / (Q_MLDSA**6 - 1), 128.0),
+        ("SignDisputeAir (1xSTARK)", 2048, 118 + 245 + 17 + 165 + 10, 4, (8, 4), "johnson", 1, (mldsa_frac_cols * 3 + 1), 33, 514.0 / (Q_MLDSA**6 - 1), 128.0),
+        ("ReshareDeal/AccAir (Q=58)", 16384, 182 + 225 + 15 + 165 + 10, 4, (8, 4), "johnson", 1, (mldsa_frac_cols * 3 + 1), 33, 341.0 / (Q_MLDSA**6 - 1), 128.0),
+        ("VetKdExtractShareAir (112c)", 4096, 112 + 225 + (1 + vetkd_frac_cols) * 5 + 165 + 10, 4, (8, 4), "zk", 1, (vetkd_frac_cols * 3 + 1), 33, 350.0 / (Q_MP12**5 - 1), 75.5),
+        ("SignAndShareAir (B=2)", 8192, 118 + 245 + 17 + 165 + 10, 4, (8, 4), "zk", 1, (mldsa_frac_cols * 3 + 1), 33, 516.0 / (Q_MLDSA**6 - 1), 75.5),
+        ("SignAndShareAir (B=6 max)", 16384, 118 + 245 + 17 + 165 + 10, 4, (8, 4), "zk", 1, (mldsa_frac_cols * 3 + 1), 33, 516.0 / (Q_MLDSA**6 - 1), 75.5),
+        ("NonceBindAir", 4096, 118 + 245 + 17 + 165 + 10, 4, (8, 4), "zk", 1, (mldsa_frac_cols * 3 + 1), 33, 280.0 / (Q_MLDSA**6 - 1), 75.5),
+        ("DkgBindAir (ML-DSA-65)", 2048, 118 + 245 + 17 + 165 + 10, 4, (8, 4), "zk", 1, (mldsa_frac_cols * 3 + 1), 33, 263.0 / (Q_MLDSA**6 - 1), 75.5),
+        ("PairSeedDeriveAir", 128, 220, 3, (4,), "zk", 1, 0, 0, 0.0, 75.5),
+        ("FinalityAggregateAir (43/64)", 16384, 221, 4, (4,), "pub", 1, 0, 0, (127.0 / KOALABEAR_P) ** 6, 75.5),
     )
 
-    for label, rows, width, max_deg, q_chunks_tuple, is_zk, bus_events_per_row, max_tuple_w, alg_err in air_specs:
+    for label, rows, width, max_deg, q_chunks_tuple, profile, stark_mult, bus_events_per_row, max_tuple_w, alg_err, min_johnson_bits in air_specs:
+        is_zk = profile != "pub"
         k = (2 * rows) if is_zk else rows
-        log_blowup = FRI_ZK_LOG_BLOWUP if is_zk else FRI_PUB_LOG_BLOWUP
-        batch_pow = FRI_ZK_BATCH_POW_BITS if is_zk else FRI_PUB_BATCH_POW_BITS
-        queries_err = zk_queries_err if is_zk else pub_queries_err
+        if profile == "johnson":
+            log_blowup = FRI_JOHNSON_LOG_BLOWUP
+            batch_pow = FRI_JOHNSON_BATCH_POW_BITS
+            conj_q_err = slash_conj_err
+            john_q_err = slash_john_err
+        elif profile == "zk":
+            log_blowup = FRI_ZK_LOG_BLOWUP
+            batch_pow = FRI_ZK_BATCH_POW_BITS
+            conj_q_err = zk_conj_err
+            john_q_err = zk_john_err
+        else:
+            log_blowup = FRI_PUB_LOG_BLOWUP
+            batch_pow = FRI_PUB_BATCH_POW_BITS
+            conj_q_err = pub_conj_err
+            john_q_err = pub_john_err
         rand_cw = HIDING_RANDOM_CODEWORDS if is_zk else 0
 
         lde = k << log_blowup
@@ -676,15 +724,15 @@ def verify_protocol_21() -> bool:
         batch_err = ((functions - 1) * lde / field) * (2.0 ** -batch_pow)
         fold_err = (lde + 1) / field
 
-        stark_only_err = logup_err + deep_err + batch_err + fold_err + queries_err + mmcs_err + challenger_cap_err
-        total_err = stark_only_err + alg_err
-        stark_bits = -math.log2(stark_only_err)
-        total_bits = -math.log2(total_err)
-        ok = total_bits >= 128.0
+        per_stark_non_fri = logup_err + deep_err + batch_err + fold_err + mmcs_err + challenger_cap_err
+        conj_total_bits = -math.log2(stark_mult * (per_stark_non_fri + conj_q_err) + alg_err)
+        john_total_bits = -math.log2(stark_mult * (per_stark_non_fri + john_q_err) + alg_err)
+        ok = conj_total_bits >= 128.0 and john_total_bits >= min_johnson_bits
         alg_str = f"{-math.log2(alg_err):.1f}b" if alg_err > 0 else "exact"
+        regime_tag = "Proven>=128b" if min_johnson_bits >= 128.0 else "Conj>=128b  "
         print(
-            f"  {label:<28s}: composite={total_bits:6.2f}b (STARK={stark_bits:6.2f}b, alg={alg_str}, "
-            f"FRI={-math.log2(queries_err):.1f}b, MMCS={-math.log2(mmcs_err):.1f}b) "
+            f"  {label:<30s}: Conjectured={conj_total_bits:6.2f}b | Proven-Johnson={john_total_bits:6.2f}b "
+            f"(alg={alg_str}, MMCS={-math.log2(mmcs_err):.1f}b, {regime_tag}) "
             f"[{'PASS' if ok else 'FAIL'}]"
         )
         if not ok:

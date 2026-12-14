@@ -22,6 +22,7 @@ qtn-mpc = { path = "crates/qtn-mpc", version = "0.5.0" }
 fips203 = "0.5"
 fips204 = "0.5"
 chacha20poly1305 = { version = "0.11", features = ["zeroize"] }
+argon2 = "0.5"
 p256 = { version = "0.14", features = ["ecdsa"] }
 cbor2 = { version = "1", features = ["derive"] }
 cose2 = "1"

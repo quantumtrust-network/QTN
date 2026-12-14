@@ -122,7 +122,9 @@ def run(directory):
         subprocess.run([example, "verify"], input=json.dumps(bundle), text=True, check=True)
 
     vault = directory / "vault"
-    signer_env = dict(env, QTN_SIGNER_PASSPHRASE=secrets.token_hex(32))
+    passphrase_file = directory / "signer.passphrase"
+    passphrase_file.write_text(secrets.token_hex(32) + "\n", encoding="utf-8")
+    os.chmod(passphrase_file, 0o600)
     try:
         foreign = directory / "foreign"
         foreign.mkdir()
@@ -135,10 +137,11 @@ def run(directory):
         for i in range(4):
             launch(i)
         spawn("edge", [BIN / "qtn-gateway", "--validators", ",".join(rpc), "--bind", edge], env)
-        subprocess.run([BIN / "qtn-signer", "--init-vault", "--vault-dir", vault],
-                       check=True, stdout=subprocess.DEVNULL, env=signer_env)
-        spawn("signer", [BIN / "qtn-signer", "--vault-dir", vault, "--validator-rpc", rpc[0],
-                         "--bind", signer], signer_env)
+        subprocess.run([BIN / "qtn-signer", "--init-vault", "--vault-dir", vault,
+                        "--passphrase-file", passphrase_file],
+                       check=True, stdout=subprocess.DEVNULL, env=env)
+        spawn("signer", [BIN / "qtn-signer", "--vault-dir", vault, "--passphrase-file", passphrase_file,
+                         "--validator-rpc", rpc[0], "--bind", signer], env)
         wait_until(lambda: all(fetch(a, "/rpc/status")["height"] >= 2 for a in rpc))
         wait_until(lambda: fetch(signer, "/health")["validator_height"] >= 2)
         health = fetch(signer, "/health")

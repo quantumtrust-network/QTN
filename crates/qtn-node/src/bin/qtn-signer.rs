@@ -47,7 +47,9 @@ USAGE:
 
 OPTIONS:
   --vault-dir <DIR>            Directory holding Commonware Metadata vault & fixed::Journal Nonce WAL (default: ./qtn-signer-vault)
-  --passphrase-env <ENV>       Environment variable containing vault passphrase (default: QTN_SIGNER_PASSPHRASE)
+  --passphrase-file <PATH>     Read vault passphrase from a 0600/0400 file, FIFO, or systemd credential path (recommended)
+  --passphrase-stdin           Read single-line vault passphrase from stdin (not compatible with --worker)
+  --passphrase-env <ENV>       [Deprecated] Environment variable containing vault passphrase (default fallback: QTN_SIGNER_PASSPHRASE)
   --init-vault                 Generate fresh isolated ML-DSA-65 + ML-KEM-768 keys in encrypted Commonware Metadata vault
   --inspect-vault              Decrypt vault and print public identity metadata (zero secrets), then exit
   --mpc-self-test              Run an in-process 3-of-5 Profile P2 simulation self-test (DKG + Nonce MPC + private rejection check)
@@ -70,13 +72,86 @@ OPTIONS:
   -h, --help                   Show this help message
 ";
 
-fn read_passphrase(env_var: &str) -> Zeroizing<Vec<u8>> {
-    match std::env::var(env_var) {
-        Ok(val) if !val.is_empty() => Zeroizing::new(val.into_bytes()),
-        _ => {
-            eprintln!("error: vault passphrase environment variable '{env_var}' is unset or empty");
-            std::process::exit(2);
+#[derive(Clone, Debug)]
+enum PassphraseSource {
+    File(PathBuf),
+    Stdin,
+    Env(String),
+}
+
+fn trim_single_trailing_newline(buf: &mut Vec<u8>) {
+    if buf.last() == Some(&b'\n') {
+        buf.pop();
+        if buf.last() == Some(&b'\r') {
+            buf.pop();
         }
+    }
+}
+
+fn read_passphrase_from_file(path: &std::path::Path) -> Result<Zeroizing<Vec<u8>>, String> {
+    let meta = std::fs::metadata(path)
+        .map_err(|e| format!("cannot stat --passphrase-file {}: {e}", path.display()))?;
+    #[cfg(unix)]
+    if meta.is_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode() & 0o777;
+        if (mode & 0o077) != 0 {
+            return Err(format!(
+                "SECURITY_BOUNDARY: --passphrase-file {} has insecure permissions {:04o}; chmod 0600 or 0400 required",
+                path.display(),
+                mode
+            ));
+        }
+    }
+    let mut raw = Zeroizing::new(
+        std::fs::read(path)
+            .map_err(|e| format!("failed to read --passphrase-file {}: {e}", path.display()))?,
+    );
+    trim_single_trailing_newline(&mut raw);
+    if raw.is_empty() {
+        return Err(format!("--passphrase-file {} is empty", path.display()));
+    }
+    Ok(raw)
+}
+
+fn read_passphrase(src: &PassphraseSource) -> Zeroizing<Vec<u8>> {
+    match src {
+        PassphraseSource::File(path) => read_passphrase_from_file(path).unwrap_or_else(|e| {
+            eprintln!("error: {e}");
+            std::process::exit(2);
+        }),
+        PassphraseSource::Stdin => {
+            use std::io::BufRead;
+            let mut line = Zeroizing::new(String::new());
+            if let Err(e) = std::io::stdin().lock().read_line(&mut line) {
+                eprintln!("error: failed to read vault passphrase from stdin: {e}");
+                std::process::exit(2);
+            }
+            let mut raw = Zeroizing::new(core::mem::take(&mut *line).into_bytes());
+            trim_single_trailing_newline(&mut raw);
+            if raw.is_empty() {
+                eprintln!("error: vault passphrase read from --passphrase-stdin is empty");
+                std::process::exit(2);
+            }
+            raw
+        }
+        PassphraseSource::Env(env_var) => match std::env::var(env_var) {
+            Ok(val) if !val.is_empty() => {
+                eprintln!(
+                    "warning: [X-03] reading vault passphrase from environment variable '{env_var}' \
+                     is deprecated (visible via process environ / child inheritance); prefer \
+                     --passphrase-file <0600-PATH> or --passphrase-stdin"
+                );
+                Zeroizing::new(val.into_bytes())
+            }
+            _ => {
+                eprintln!(
+                    "error: pass --passphrase-file <0600-PATH> or --passphrase-stdin \
+                     (or deprecated '{env_var}' env var)"
+                );
+                std::process::exit(2);
+            }
+        },
     }
 }
 
@@ -116,7 +191,7 @@ fn parse_slot(raw: &str) -> Result<ThresholdKeySlot, String> {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut vault_dir = PathBuf::from("./qtn-signer-vault");
-    let mut passphrase_env = "QTN_SIGNER_PASSPHRASE".to_string();
+    let mut passphrase_src: Option<PassphraseSource> = None;
     let mut ceremony = None;
     let mut worker = false;
     let mut endorse = None;
@@ -209,12 +284,38 @@ fn main() {
                 }));
                 idx += 1;
             }
+            "--passphrase-file" => {
+                idx += 1;
+                let p = args.get(idx).map(PathBuf::from).unwrap_or_else(|| {
+                    eprintln!("error: --passphrase-file requires a path");
+                    std::process::exit(2);
+                });
+                if passphrase_src.replace(PassphraseSource::File(p)).is_some() {
+                    eprintln!("error: specify at most one of --passphrase-file, --passphrase-stdin, --passphrase-env");
+                    std::process::exit(2);
+                }
+                idx += 1;
+            }
+            "--passphrase-stdin" => {
+                if passphrase_src.replace(PassphraseSource::Stdin).is_some() {
+                    eprintln!("error: specify at most one of --passphrase-file, --passphrase-stdin, --passphrase-env");
+                    std::process::exit(2);
+                }
+                idx += 1;
+            }
             "--passphrase-env" => {
                 idx += 1;
-                passphrase_env = args.get(idx).cloned().unwrap_or_else(|| {
+                let env_name = args.get(idx).cloned().unwrap_or_else(|| {
                     eprintln!("error: --passphrase-env requires an env var name");
                     std::process::exit(2);
                 });
+                if passphrase_src
+                    .replace(PassphraseSource::Env(env_name))
+                    .is_some()
+                {
+                    eprintln!("error: specify at most one of --passphrase-file, --passphrase-stdin, --passphrase-env");
+                    std::process::exit(2);
+                }
                 idx += 1;
             }
             "--node-id" => {
@@ -382,7 +483,13 @@ fn main() {
         std::process::exit(1);
     }
 
-    let passphrase = read_passphrase(&passphrase_env);
+    if worker && matches!(passphrase_src, Some(PassphraseSource::Stdin)) {
+        eprintln!("error: --passphrase-stdin cannot be combined with --worker (stdin carries CBOR jobs); use --passphrase-file");
+        std::process::exit(2);
+    }
+    let resolved_passphrase_src =
+        passphrase_src.unwrap_or_else(|| PassphraseSource::Env("QTN_SIGNER_PASSPHRASE".to_string()));
+    let passphrase = read_passphrase(&resolved_passphrase_src);
     let vault_dir_display = vault_dir.display().to_string();
     let rt_cfg = cw_tokio::Config::default().with_storage_directory(vault_dir);
     let runner = cw_tokio::Runner::new(rt_cfg);
@@ -657,4 +764,31 @@ fn main() {
         });
         let _ = done_rx.await;
     });
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn passphrase_file_enforces_0600_and_trims_trailing_newline() {
+        let path = std::env::temp_dir().join(format!(
+            "qtn-signer-pwd-test-{}-{}",
+            std::process::id(),
+            qtn_core::clock::unix_now_ms()
+        ));
+        std::fs::write(&path, b"battery-staple-secret\r\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let err = read_passphrase_from_file(&path).unwrap_err();
+        assert!(
+            err.contains("SECURITY_BOUNDARY"),
+            "world-readable passphrase file must be rejected: {err}"
+        );
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let ok = read_passphrase_from_file(&path).unwrap();
+        assert_eq!(ok.as_slice(), b"battery-staple-secret");
+        let _ = std::fs::remove_file(&path);
+    }
 }

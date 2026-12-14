@@ -1,7 +1,9 @@
 //! Threshold `ML-DSA-65` Key Transcript & `Poseidon2KoalaBear` Share Commitments (`QTN-REFACTOR-TSS-V3`).
 //!
 //! Ring-Pedersen commitments have been replaced by 128-bit binding `Poseidon2KoalaBear` share
-//! commitments (`s1_poseidon_commitments`) verified by `MlDsaKoalaAir` (`DkgBindAir` / `SignAndShareAir`).
+//! commitments (`s1_poseidon_commitments`) opened and verified inside `MlDsaKoalaAir` across
+//! `ZkSignDisputeProofV4` / `SignDisputeAir`, `ReshareDealAir`, `ReshareAccAir`, and worker
+//! ceremony bindings (`Bind` / `SignAndShare`).
 //!
 //! > **Security Boundary Notice**: `run_distributed_keygen` and `reshare_to_node_ids` in `qtn-core`
 //! > are single-process fixture/genesis helpers (each component zeroized on drop). Multi-host

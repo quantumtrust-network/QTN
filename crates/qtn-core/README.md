@@ -18,19 +18,22 @@ Core protocol library and unified single-host Devnet node binary for **QuantumTr
   - Clean-Slate `V8` block commitments `(state_root, block_mmb_root, ct_mmb_root)`, zero-clone block execution (`OverlayMap` / `CertRegistryOverlay` + `MtcDualTrackFrontier`), incremental 15-namespace `StateDelta` write-through collector (`QTN-STATE-V8|<NS>|`, including `AppendedMtcEntry`), `V8StateProof` inclusion/exclusion light-client proofs, compact integer-keyed canonical CBOR (`cbor2`) persistence (`state.cbor`, `0600` `devnet_keys.cbor`, schema `v16`), and `prepare_simplex_block` / `restore_from_state_entries` hooks for Commonware BFT (`RFC-002`).
 - **Unified HTTP Gateway (`acme_server`)**: RFC 8555 ACME v2 (`ML-DSA-65` + `ES256`, `HTTP-01` + RFC 1035 `DNS-01` wildcards, `EAB`, `keyChange`, `profile: "mtc"` / `"mtc-track-b"` returning Standalone MTC + `Link: rel="acme-optional-alternate"` `202 -> 200` 0-signature Landmark-Relative `/acme/cert/{id}/landmark`), static `C2SP mtc-tlog` `/mtc/{track}/{log_no}/{checkpoint,landmarks,consistency,tile/*}` & `/pki/mtc/{track}/{ca.pem,cosigners.json,advance-landmark}`, Track B `mTLS` / `PQ-ICCSA` / offline `PQ-vetKD`, Chain Ledger RPC, and Prometheus `/metrics`.
 
-## Build, Test & Run
+## Build, Test & Run (16 GB RAM Host Guardrail)
 
-Run from the workspace root:
+Run targeted single-threaded `--release` tests from the workspace root:
 
 ```bash
-# Run all unit, security regression, replay, DNS-01, tokenomics & persistence tests
-cargo test --release -p qtn-core
+# Run targeted single-threaded release unit tests (< 500 MB RAM)
+CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_BUILD_JOBS=1 \
+  cargo test --release -p qtn-core --lib mtc_plants -- --test-threads=1
 
-# Build the unified node binary (./target/release/qtn-core)
-cargo build --release -p qtn-core --bins
+# Build the single-host devnet simulator binary (./target/release/qtn-core)
+CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_BUILD_JOBS=1 \
+  cargo build --release -p qtn-core --bins
 
-# Start a persistent single-host Devnet node
-./target/release/qtn-core --serve --dev-single-host-direct-sign \
+# Start a persistent single-host Devnet simulator (requires BOTH --dev-single-host-direct-sign
+# and --dev; all single-host Root/ICA ML-DSA-65 & PQ-vetKD keys derive from genesis_seed)
+./target/release/qtn-core --serve --dev-single-host-direct-sign --dev \
   --bind 127.0.0.1:18880 \
   --http01-port 18881 \
   --data-dir ./my-qtn-devnet \

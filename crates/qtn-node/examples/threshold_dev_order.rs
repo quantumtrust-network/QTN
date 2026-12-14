@@ -512,14 +512,22 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
     );
 
     let spawn_worker = |idx_1based: usize| -> GuardedChild {
+        let pwd_path = dir.join(format!("s{idx_1based}.pass"));
+        std::fs::write(&pwd_path, passphrases[idx_1based - 1].as_bytes()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&pwd_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
         GuardedChild(
             Process::new(&signer_bin)
                 .args(["--worker", "--dev", "--chain-id", LIVE_CHAIN, "--genesis"])
                 .arg(&genesis_path)
                 .arg("--vault-dir")
                 .arg(dir.join(format!("s{idx_1based}")))
+                .arg("--passphrase-file")
+                .arg(&pwd_path)
                 .args(["--validators", &validator_pins])
-                .env("QTN_SIGNER_PASSPHRASE", &passphrases[idx_1based - 1])
                 .env("RAYON_NUM_THREADS", "1")
                 .env("TOKIO_WORKER_THREADS", "2")
                 .stdin(Stdio::piped())

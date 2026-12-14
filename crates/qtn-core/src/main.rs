@@ -653,8 +653,8 @@ fn print_usage() {
 
 USAGE:
   qtn-core                              Run local PoS-BFT simulation & export certs_out/*
-  qtn-core --serve --dev-single-host-direct-sign [OPTIONS]   Start the isolated ACME and Chain RPC simulator
-  qtn-core --serve <PORT> <HTTP01_PORT> --dev-single-host-direct-sign [OPTIONS]
+  qtn-core --serve --dev-single-host-direct-sign --dev [OPTIONS]   Start the isolated ACME and Chain RPC simulator
+  qtn-core --serve <PORT> <HTTP01_PORT> --dev-single-host-direct-sign --dev [OPTIONS]
   qtn-core --help | -h                  Show this help message
 
 SERVE OPTIONS (secure defaults: public-DNS HTTP-01 + SSRF guard, no faucet, no grants, no EAB keys):
@@ -665,9 +665,9 @@ SERVE OPTIONS (secure defaults: public-DNS HTTP-01 + SSRF guard, no faucet, no g
   --data-dir <PATH>             Enable atomic CBOR persistence (state.cbor, devnet_keys.cbor, wal/*.wal)
   --sponsor-eab <KID:SECRET>    Register an RFC 8555 EAB HMAC-SHA256 sponsor (repeatable)
 
-LOCAL DEVELOPMENT ONLY (never on a network-reachable node):
-  --dev-single-host-direct-sign  Explicitly enable the isolated development signer
-  --dev                         = --loopback-http01 --enable-faucet --auto-fund --devnet-sponsor
+LOCAL DEVELOPMENT ONLY (never on a network-reachable node; all single-host Root/ICA & vetKD keys derive from genesis_seed):
+  --dev-single-host-direct-sign  Explicitly enable the isolated single-host development signer (requires --dev)
+  --dev                         Acknowledge single-host dev simulation + enable --loopback-http01 --enable-faucet --auto-fund --devnet-sponsor
   --loopback-http01             Validate HTTP-01 against 127.0.0.1:<http01-port> for ANY domain
   --http01-port <PORT>          Loopback HTTP-01 challenge port (default: 18881)
   --enable-faucet               Enable the unauthenticated POST /chain/faucet endpoint
@@ -682,6 +682,7 @@ TIP: Use `qtn-cli --help` to manage Passkey keys, stake, submit CBOR/COSE txs, v
 fn parse_serve_config(args: &[String]) -> Result<GatewayConfig, String> {
     let mut cfg = GatewayConfig::default();
     let mut direct_sign = false;
+    let mut dev_mode = false;
     let mut i = 0usize;
     // Support legacy positional shorthand: `--serve 18880 18881`
     if let Some(first) = args.first() {
@@ -718,7 +719,10 @@ fn parse_serve_config(args: &[String]) -> Result<GatewayConfig, String> {
             }
             "--public-http01" => cfg.allow_loopback_http01 = false,
             "--dev-single-host-direct-sign" => direct_sign = true,
-            "--dev" => cfg.enable_devnet_conveniences(),
+            "--dev" => {
+                dev_mode = true;
+                cfg.enable_devnet_conveniences();
+            }
             "--loopback-http01" => cfg.allow_loopback_http01 = true,
             "--enable-faucet" => cfg.devnet_faucet_enabled = true,
             "--auto-fund" => cfg.auto_fund_devnet_acme = true,
@@ -772,8 +776,12 @@ fn parse_serve_config(args: &[String]) -> Result<GatewayConfig, String> {
         }
         i += 1;
     }
-    if !direct_sign {
-        return Err("the combined server requires --dev-single-host-direct-sign and isolated development keys".into());
+    if !direct_sign || !dev_mode {
+        return Err(
+            "the single-host simulator requires BOTH --dev-single-host-direct-sign AND --dev \
+             (all single-host Root/ICA ML-DSA-65 and PQ-vetKD keys derive from genesis_seed)"
+                .into(),
+        );
     }
     Ok(cfg)
 }
@@ -781,11 +789,31 @@ fn parse_serve_config(args: &[String]) -> Result<GatewayConfig, String> {
 #[test]
 fn direct_sign_requires_a_standalone_option() {
     let flag = "--dev-single-host-direct-sign".to_owned();
+    let dev = "--dev".to_owned();
     assert!(parse_serve_config(&[]).is_err());
-    assert!(parse_serve_config(&["--dev".to_owned()]).is_err());
+    assert!(parse_serve_config(&[dev.clone()]).is_err());
+    // X-02: --dev-single-host-direct-sign alone MUST fail closed without --dev!
+    assert!(parse_serve_config(&[flag.clone()]).is_err());
     assert!(parse_serve_config(&["--data-dir".to_owned(), flag.clone()]).is_err());
-    let cfg = parse_serve_config(&[flag]).unwrap();
-    assert!(!cfg.devnet_faucet_enabled && !cfg.allow_loopback_http01);
+    let dev_cfg = parse_serve_config(&[flag.clone(), dev.clone()]).unwrap();
+    assert!(
+        dev_cfg.dev_simulation_acknowledged
+            && dev_cfg.devnet_faucet_enabled
+            && dev_cfg.allow_loopback_http01
+    );
+    let strict_cfg = parse_serve_config(&[
+        flag,
+        dev,
+        "--public-http01".to_owned(),
+        "--no-faucet".to_owned(),
+        "--strict-billing".to_owned(),
+    ])
+    .unwrap();
+    assert!(
+        strict_cfg.dev_simulation_acknowledged
+            && !strict_cfg.devnet_faucet_enabled
+            && !strict_cfg.allow_loopback_http01
+    );
 }
 
 fn main() {

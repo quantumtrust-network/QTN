@@ -67,12 +67,17 @@ pub const MAX_ENDPOINT_HINT_BYTES: usize = 256;
 /// Hard upper bound on threshold committee membership size.
 pub const MAX_COMMITTEE_MEMBERS: usize = 64;
 
-/// Maximum serialized byte size accepted for single-party reshare ZK proofs or ciphertexts.
-pub const MAX_RESHARE_PAYLOAD_BYTES: usize = 512 * 1024;
+/// Maximum serialized byte size accepted for single-party reshare ZK proofs or ciphertexts (`1 MiB`,
+/// accommodating 58-query 128-bit Proven Johnson-Bound `ReshareDealAir` / `ReshareAccAir` proofs).
+pub const MAX_RESHARE_PAYLOAD_BYTES: usize = 1024 * 1024;
+
+/// Maximum serialized byte size accepted for a single `ZkSignDisputeProofV4` / `SignDisputeProofV3`
+/// proof (`2 MiB`, accommodating co-committed dual 58-query Proven Johnson-Bound STARKs).
+pub const MAX_SIGN_DISPUTE_PROOF_BYTES: usize = 2 * 1024 * 1024;
 
 /// Maximum serialized byte size accepted for multi-party `SigningFraudEvidence` payloads
-/// (`8 MiB`, accommodating `t - 1` dual-STARK `ZkSignDisputeProofV4` proofs up to 16+ members).
-pub const MAX_SIGNING_FRAUD_EVIDENCE_BYTES: usize = 8 * 1024 * 1024;
+/// (`16 MiB`, accommodating `t - 1` dual-STARK `ZkSignDisputeProofV4` proofs up to 16+ members).
+pub const MAX_SIGNING_FRAUD_EVIDENCE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Default block-height window (`2 s/slot`) for Phase 1 reshare dealings (`1 hour`).
 pub const RESHARE_DEALING_WINDOW_BLOCKS: u64 = 1_800;
@@ -721,7 +726,7 @@ pub fn verify_sign_dispute_proof(
     nonce_commitment: &[u8; 32],
     proof_bytes: &[u8],
 ) -> Result<(), String> {
-    if proof_bytes.is_empty() || proof_bytes.len() > MAX_RESHARE_PAYLOAD_BYTES {
+    if proof_bytes.is_empty() || proof_bytes.len() > MAX_SIGN_DISPUTE_PROOF_BYTES {
         return Err("INVALID_SIGN_DISPUTE_PROOF: empty or oversized payload".into());
     }
     let c_prime_u64: [u64; 256] =
@@ -1769,8 +1774,12 @@ pub fn verify_signing_fraud_evidence_full<'a>(
                     rho_d,
                     blinded_eval: Fq6(eval_arr),
                 };
-                if pkt.zk_sign_dispute_proof.is_empty() {
-                    return Err("FRAUD_EVIDENCE_REJECTED: empty ZkSignDisputeProofV4".into());
+                if pkt.zk_sign_dispute_proof.is_empty()
+                    || pkt.zk_sign_dispute_proof.len() > MAX_SIGN_DISPUTE_PROOF_BYTES
+                {
+                    return Err(
+                        "FRAUD_EVIDENCE_REJECTED: empty or oversized ZkSignDisputeProofV4".into(),
+                    );
                 }
                 verify_zk_sign_dispute_v4(&stmt, &pkt.zk_sign_dispute_proof)?;
             }

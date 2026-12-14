@@ -98,7 +98,7 @@ pub struct LocalKey {
     pub commitment_root: Id,
     pub commitments: BTreeMap<u32, Id>,
     pub share: Opening,
-    /// Compact Module-MP12 `PQ-vetKD` vault bytes (`VAULT_FORMAT_VERSION = 23`, empty for `ML-DSA-65`).
+    /// Compact Module-MP12 `PQ-vetKD` vault bytes (`VAULT_FORMAT_VERSION = 24`, empty for `ML-DSA-65`).
     pub vetkd_vault_bytes: Zeroizing<Vec<u8>>,
     pub pair_roots: BTreeMap<(u32, u32), Id>,
     pub book: qtn_core::shamir::PairwisePrfBook,

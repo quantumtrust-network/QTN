@@ -73,11 +73,19 @@ fn main() {
         let addr = socket.local_addr().unwrap().to_string();
         sockets.push(socket);
         let pwd = Zeroizing::new(hex::encode(os_seeded_rng().random::<[u8; 32]>()));
+        let pwd_path = dir.0.join(format!("p{id}.pass"));
+        std::fs::write(&pwd_path, pwd.as_bytes()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&pwd_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
         let launch = || {
             let mut c = Command::new(&signer);
             c.arg("--vault-dir")
                 .arg(dir.0.join(format!("p{id}")))
-                .env("QTN_SIGNER_PASSPHRASE", pwd.as_str())
+                .arg("--passphrase-file")
+                .arg(&pwd_path)
                 .env("TOKIO_WORKER_THREADS", "1")
                 .env("RAYON_NUM_THREADS", "1");
             c

@@ -39,6 +39,7 @@ use qtn_core::{
     ring::{os_seeded_rng, Poly, L},
     shamir::{NodeId, PairwisePrfBook},
 };
+use argon2::{Algorithm, Argon2, Params, Version};
 use rand::RngExt;
 use serde_bytes::{ByteArray, ByteBuf};
 use sha3::{Digest, Sha3_256};
@@ -49,9 +50,15 @@ use zeroize::{Zeroize, Zeroizing};
 mod material;
 
 const VAULT_MAGIC: &[u8; 8] = b"QTNVLT21";
-const VAULT_FORMAT_VERSION: u16 = 23;
+const VAULT_FORMAT_VERSION: u16 = 24;
 const VAULT_HEADER_LEN: usize = 8 + 2 + 16 + 12; // magic + version + salt + nonce = 38 B
 pub const VAULT_KDF_ROUNDS: u32 = 100_000;
+/// Production RFC 9106 Argon2id memory parameter (`65,536 KiB` = `64 MiB`, `X-03`).
+pub const VAULT_ARGON2_M_COST_KIB: u32 = 65_536;
+/// Production RFC 9106 Argon2id time cost (`3` passes over 64 MiB memory, `X-03`).
+pub const VAULT_ARGON2_T_COST: u32 = 3;
+/// Production RFC 9106 Argon2id parallelism (`1` lane, deterministic memory footprint).
+pub const VAULT_ARGON2_P_COST: u32 = 1;
 const MAX_ENCRYPTED_VAULT_BYTES: usize = 4 * 1024 * 1024;
 const VAULT_BLOB_META_KEY_PREFIX: u8 = 0;
 
@@ -460,7 +467,7 @@ pub struct SignerVaultData {
     pub pairwise_seeds: BTreeMap<NodeId, ByteArray<32>>,
     #[cbor(key = 11)]
     pub offline: Option<crate::ceremony_net::StoredKey>,
-    /// Compact Module-MP12 `PQ-vetKD` V3 vault payload (`ByteBuf`, `VAULT_FORMAT_VERSION = 23`).
+    /// Compact Module-MP12 `PQ-vetKD` V3 vault payload (`ByteBuf`, `VAULT_FORMAT_VERSION = 24`).
     #[cbor(key = 12)]
     pub vetkd_mp12_payload: Option<ByteBuf>,
 }
@@ -662,24 +669,42 @@ impl SignerVaultData {
     }
 }
 
-fn derive_vault_key(passphrase: &[u8], salt: &[u8; 16], rounds: u32) -> Zeroizing<[u8; 32]> {
-    let mut state = Zeroizing::new([0u8; 32]);
-    let mut h = Sha3_256::new();
-    h.update(b"QTN-SIGNER-VAULT-KDF-V1|");
-    h.update(salt);
-    h.update((passphrase.len() as u64).to_be_bytes());
-    h.update(passphrase);
-    state.copy_from_slice(&h.finalize());
-
-    for round in 0..rounds {
-        let mut rh = Sha3_256::new();
-        rh.update(b"QTN-SIGNER-VAULT-KDF-ROUND|");
-        rh.update(round.to_be_bytes());
-        rh.update(salt);
-        rh.update(&*state);
-        state.copy_from_slice(&rh.finalize());
+fn derive_vault_key(
+    passphrase: &[u8],
+    salt: &[u8; 16],
+    kdf_rounds: u32,
+) -> Result<Zeroizing<[u8; 32]>, String> {
+    if kdf_rounds == 0 {
+        return Err("VAULT_KDF_INVALID: kdf_rounds must be >= 1".into());
     }
-    state
+    let (m_cost_kib, t_cost, p_cost) = if kdf_rounds >= VAULT_KDF_ROUNDS {
+        (
+            VAULT_ARGON2_M_COST_KIB,
+            VAULT_ARGON2_T_COST,
+            VAULT_ARGON2_P_COST,
+        )
+    } else {
+        // Lightweight deterministic test profile (`256 KiB`, `1` pass) used exclusively when
+        // tests call `create_with_rounds(..., < 100_000)` under the 16 GB RAM host guardrail.
+        (256u32, 1u32, 1u32)
+    };
+    let params = Params::new(m_cost_kib, t_cost, p_cost, Some(32))
+        .map_err(|e| format!("VAULT_KDF_PARAMS_INVALID: {e}"))?;
+    let mut domain_salt = Zeroizing::new([0u8; 32]);
+    let mut h = Sha3_256::new();
+    h.update(b"QTN-SIGNER-VAULT-ARGON2ID-V24|");
+    h.update(VAULT_FORMAT_VERSION.to_be_bytes());
+    h.update(m_cost_kib.to_be_bytes());
+    h.update(t_cost.to_be_bytes());
+    h.update(p_cost.to_be_bytes());
+    h.update(salt);
+    domain_salt.copy_from_slice(&h.finalize());
+
+    let mut out_key = Zeroizing::new([0u8; 32]);
+    Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
+        .hash_password_into(passphrase, domain_salt.as_slice(), &mut *out_key)
+        .map_err(|e| format!("VAULT_ARGON2ID_FAILED: {e}"))?;
+    Ok(out_key)
 }
 
 /// Encrypts `data` into the canonical `QTNVLT21` wire format with fresh random salt & nonce.
@@ -704,7 +729,7 @@ pub fn encrypt_vault_bytes(
     let plaintext = Zeroizing::new(
         cbor2::to_canonical_vec(data).map_err(|e| format!("vault CBOR encode failed: {e}"))?,
     );
-    let key = derive_vault_key(passphrase, &salt, kdf_rounds);
+    let key = derive_vault_key(passphrase, &salt, kdf_rounds)?;
     let cipher = ChaCha20Poly1305::new_from_slice(&*key)
         .map_err(|_| "vault AEAD key init failed".to_string())?;
     let ciphertext = cipher
@@ -744,7 +769,7 @@ pub fn decrypt_vault_bytes(
     let header = &raw[..VAULT_HEADER_LEN];
     let ciphertext = &raw[VAULT_HEADER_LEN..];
 
-    let key = derive_vault_key(passphrase, &salt, kdf_rounds);
+    let key = derive_vault_key(passphrase, &salt, kdf_rounds)?;
     let cipher = ChaCha20Poly1305::new_from_slice(&*key)
         .map_err(|_| "vault AEAD key init failed".to_string())?;
     let plaintext = Zeroizing::new(
@@ -2290,7 +2315,12 @@ mod tests {
             reps[&1].public_anchor.anchor_commitment(1, 1).unwrap()
         );
 
-        // Downgrading header version from 23 -> 22 MUST be rejected immediately at open (`Z07`):
+        // Downgrading header version from 24 -> 23 (or 22) MUST be rejected immediately at open (`Z07`, `X-03`),
+        // and `kdf_rounds == 0` must fail closed:
+        assert!(encrypt_vault_bytes(&good_vetkd, b"v24-pass", 0).is_err());
+        raw_enc[8..10].copy_from_slice(&23u16.to_be_bytes());
+        let ver23_err = decrypt_vault_bytes(&raw_enc, b"v23-pass", 50).unwrap_err();
+        assert!(ver23_err.contains("VAULT_UNSUPPORTED_VERSION: 23"));
         raw_enc[8..10].copy_from_slice(&22u16.to_be_bytes());
         let ver_err = decrypt_vault_bytes(&raw_enc, b"v23-pass", 50).unwrap_err();
         assert!(ver_err.contains("VAULT_UNSUPPORTED_VERSION: 22"));

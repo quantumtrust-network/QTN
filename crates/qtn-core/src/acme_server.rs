@@ -203,6 +203,10 @@ pub struct GatewayConfig {
     /// startup spawns 2 isolated `MtcMirrorCosignerDaemon` services with independent OS-CSPRNG keys
     /// persisted in `<data_dir>/mirrors/mirror-*.cbor` (zero gateway access to mirror private keys).
     pub external_mtc_mirrors: Vec<ExternalMirrorCosignerEndpoint>,
+    /// Explicit acknowledgement (`--dev` or [`GatewayConfig::devnet_local`]) that this single-host
+    /// `qtn-core` simulator derives Root/ICA `ML-DSA-65` and `PQ-vetKD` trapdoor keys from a local
+    /// `genesis_seed` (`X-02`). Defaults to `false` (fails closed in [`start_gateway_with_config`]).
+    pub dev_simulation_acknowledged: bool,
 }
 
 impl Default for GatewayConfig {
@@ -221,6 +225,7 @@ impl Default for GatewayConfig {
             operator_bearer_token: None,
             mtc_landmark_interval_secs: DEFAULT_MTC_LANDMARK_INTERVAL_SECS,
             external_mtc_mirrors: Vec::new(),
+            dev_simulation_acknowledged: false,
         }
     }
 }
@@ -236,6 +241,7 @@ impl GatewayConfig {
 
     /// Turns on every insecure local-development convenience (see [`Self::devnet_local`]).
     pub fn enable_devnet_conveniences(&mut self) {
+        self.dev_simulation_acknowledged = true;
         self.allow_loopback_http01 = true;
         self.devnet_faucet_enabled = true;
         self.auto_fund_devnet_acme = true;
@@ -4004,6 +4010,19 @@ fn build_or_restore_genesis_registry(
 pub fn start_gateway_with_config(
     config: GatewayConfig,
 ) -> Result<(SocketAddr, Arc<Mutex<AcmeGatewayState>>, GatewayShutdownHandle), String> {
+    if !config.dev_simulation_acknowledged {
+        return Err(
+            "SECURITY_BOUNDARY: single-host qtn-core simulator derives Root/ICA ML-DSA-65 and PQ-vetKD \
+             trapdoor keys from genesis_seed; pass --dev (or GatewayConfig::devnet_local) to acknowledge \
+             isolated development simulation"
+                .into(),
+        );
+    }
+    eprintln!(
+        "[qtn-core] [DEV-SIMULATION-ONLY] Single-host simulator active: Root/ICA ML-DSA-65 & PQ-vetKD \
+         trapdoor shares in this process derive from genesis_seed. Use multi-host qtn-validator + \
+         qtn-signer + qtn-gateway for non-simulation deployments."
+    );
     let mut os_rng = os_seeded_rng();
     let (mut keystore, fresh_keystore) = if let Some(ref dir) = config.data_dir {
         load_or_create_devnet_keystore(dir, &mut os_rng)?

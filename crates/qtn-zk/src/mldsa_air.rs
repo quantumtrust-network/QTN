@@ -14,16 +14,20 @@ use crate::impl_logup_eval_methods;
 use crate::lookup_range::{
     classify_logup_stark_mismatch, decompose_u26_bounded, extract_packed_challenge,
     finalize_perm_prefix_sums, pack_matrix_rows_wrap, poseidon2_16_denom, prove_logup_stark_v3,
-    verify_logup_stark, verify_logup_stark_v3, write_ext_to_base, LogUpAirInstance,
-    LogUpConstraintFolder, PackedChallenge, PackedVal, Poseidon2KoalaSubAir, RANGE_MASK,
-    RANGE_TABLE_ACTIVE_ROWS, RANGE_TABLE_LANES, RANGE_TABLE_SIZE,
+    prove_logup_stark_v3_with_config, verify_logup_stark, verify_logup_stark_v3,
+    verify_logup_stark_v3_with_config, verify_logup_stark_with_config, write_ext_to_base,
+    LogUpAirInstance, LogUpConstraintFolder, PackedChallenge, PackedVal, Poseidon2KoalaSubAir,
+    RANGE_MASK, RANGE_TABLE_ACTIVE_ROWS, RANGE_TABLE_LANES, RANGE_TABLE_SIZE,
 };
 use crate::poseidon::{
     compress_koala16, salt_bytes_to_u16_limbs, StatementBlockMeta, MLDSA_COEFFS, MLDSA_NUM_POLYS,
     P2_RATE, P2_WIDTH, Q_MLDSA,
 };
 use crate::secret_trace::{wipe, SecretVec, ZeroizingFlatMatrix};
-use crate::stark_config::{Challenge, Val, ZkStarkProofV3, AIR_ID_SIGN_AND_SHARE};
+use crate::stark_config::{
+    prover_johnson_stark_config, verifier_johnson_stark_config, Challenge, QtnStarkConfig, Val,
+    ZkStarkProofV3, AIR_ID_SIGN_AND_SHARE,
+};
 use p3_field::{
     batch_multiplicative_inverse, Algebra, Field, PackedValue, PrimeCharacteristicRing,
     PrimeField32,
@@ -1583,6 +1587,60 @@ pub fn prove_mldsa_linear_relation_v3(
     prove_logup_stark_v3(air_id, instances, &public_values)
 }
 
+fn prove_mldsa_linear_relation_v3_with_config(
+    config: QtnStarkConfig,
+    air_id: u8,
+    witnesses: &[MlDsaBlockWitness],
+    statement: &MlDsaPublicStatement,
+) -> Result<ZkStarkProofV3, String> {
+    if witnesses.len() != statement.num_blocks {
+        return Err("WITNESS_BLOCK_COUNT_MISMATCH".into());
+    }
+    let public_values = statement.to_public_values()?;
+    let (main_mat, p2_mat, grand_sum, stmt_digest) =
+        generate_mldsa_koala_traces(witnesses, statement.alpha, statement.gamma)?;
+    if stmt_digest != statement.stmt_digest {
+        return Err("MLDSA_STMT_DIGEST_MISMATCH".into());
+    }
+    if grand_sum != statement.target_grand_sum {
+        return Err("MLDSA_LINEAR_RELATION_UNSATISFIED".into());
+    }
+
+    let air_main = MlDsaKoalaAir::new();
+    let air_p2 = Poseidon2KoalaSubAir;
+    let instances: Vec<(&dyn LogUpAirInstance, ZeroizingFlatMatrix<Val>, &[Val])> = vec![
+        (&air_main, main_mat, &public_values),
+        (&air_p2, p2_mat, &[]),
+    ];
+    prove_logup_stark_v3_with_config(config, air_id, instances, &public_values)
+}
+
+/// Proves an `ML-DSA-65` linear commitment statement under the 128-bit **Proven Johnson-Bound**
+/// STARK configuration (`ZK-01`) and returns an unserialized [`ZkStarkProofV3`] struct.
+pub fn prove_mldsa_linear_relation_v3_johnson(
+    air_id: u8,
+    witnesses: &[MlDsaBlockWitness],
+    statement: &MlDsaPublicStatement,
+) -> Result<ZkStarkProofV3, String> {
+    prove_mldsa_linear_relation_v3_with_config(
+        prover_johnson_stark_config(),
+        air_id,
+        witnesses,
+        statement,
+    )
+}
+
+/// Proves an `ML-DSA-65` linear commitment statement under the 128-bit **Proven Johnson-Bound**
+/// STARK configuration (`ZK-01`) and encodes canonical RFC 8949 CBOR [`ZkStarkProofV3`] bytes.
+pub fn prove_mldsa_linear_relation_with_id_johnson(
+    air_id: u8,
+    witnesses: &[MlDsaBlockWitness],
+    statement: &MlDsaPublicStatement,
+) -> Result<Vec<u8>, String> {
+    let env = prove_mldsa_linear_relation_v3_johnson(air_id, witnesses, statement)?;
+    cbor2::to_canonical_vec(&env).map_err(|e| format!("ZK_PROOF_V3_CBOR_ENCODE: {e}"))
+}
+
 /// Proves an `ML-DSA-65` linear commitment statement and wraps it in canonical RFC 8949 CBOR
 /// [`ZkStarkProofV3`] bytes under `air_id`.
 pub fn prove_mldsa_linear_relation_with_id(
@@ -1613,6 +1671,62 @@ pub fn verify_mldsa_linear_relation_v3(
         (&air_p2, h_p2, &[]),
     ];
     verify_logup_stark_v3(expected_air_id, &instances, &public_values, env)
+}
+
+/// Verifies an already-decoded [`ZkStarkProofV3`] struct under the 128-bit **Proven Johnson-Bound**
+/// STARK configuration (`ZK-01`).
+pub fn verify_mldsa_linear_relation_v3_johnson(
+    expected_air_id: u8,
+    env: &ZkStarkProofV3,
+    statement: &MlDsaPublicStatement,
+) -> Result<(), String> {
+    if statement.num_blocks == 0 {
+        return Err("EMPTY_MLDSA_STATEMENT".into());
+    }
+    let public_values = statement.to_public_values()?;
+    let h_main = MlDsaKoalaAir::trace_height_for_blocks(statement.num_blocks);
+    let h_p2 = MlDsaKoalaAir::p2_trace_height_for_blocks(statement.num_blocks);
+    let air_main = MlDsaKoalaAir::new();
+    let air_p2 = Poseidon2KoalaSubAir;
+    let instances: [(&dyn LogUpAirInstance, usize, &[Val]); 2] = [
+        (&air_main, h_main, &public_values),
+        (&air_p2, h_p2, &[]),
+    ];
+    verify_logup_stark_v3_with_config(
+        verifier_johnson_stark_config(),
+        expected_air_id,
+        &instances,
+        &public_values,
+        env,
+    )
+}
+
+/// Verifies a serialized [`ZkStarkProofV3`] proof under the 128-bit **Proven Johnson-Bound**
+/// STARK configuration (`ZK-01`).
+pub fn verify_mldsa_linear_relation_with_id_johnson(
+    expected_air_id: u8,
+    proof_bytes: &[u8],
+    statement: &MlDsaPublicStatement,
+) -> Result<(), String> {
+    if statement.num_blocks == 0 {
+        return Err("EMPTY_MLDSA_STATEMENT".into());
+    }
+    let public_values = statement.to_public_values()?;
+    let h_main = MlDsaKoalaAir::trace_height_for_blocks(statement.num_blocks);
+    let h_p2 = MlDsaKoalaAir::p2_trace_height_for_blocks(statement.num_blocks);
+    let air_main = MlDsaKoalaAir::new();
+    let air_p2 = Poseidon2KoalaSubAir;
+    let instances: [(&dyn LogUpAirInstance, usize, &[Val]); 2] = [
+        (&air_main, h_main, &public_values),
+        (&air_p2, h_p2, &[]),
+    ];
+    verify_logup_stark_with_config(
+        verifier_johnson_stark_config(),
+        expected_air_id,
+        &instances,
+        &public_values,
+        proof_bytes,
+    )
 }
 
 /// Verifies a serialized [`ZkStarkProofV3`] proof for [`MlDsaKoalaAir`].

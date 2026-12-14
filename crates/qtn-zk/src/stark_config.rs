@@ -2,6 +2,20 @@
 //! + quintic extension (`QuinticTrinomialExtensionField<KoalaBear>`, `p^5 ≈ 2^154.94`),
 //! `Poseidon2KoalaBear<16>` / `Poseidon2KoalaBear<24>`, `MerkleTreeHidingMmcs`, `HidingFriPcs`,
 //! and the canonical single-envelope [`ZkStarkProofV3`] wire format.
+//!
+//! ### Dual FRI Soundness Regimes (`ZK-01`)
+//! `qtn-zk` explicitly distinguishes and audits both FRI soundness models in
+//! `scripts/verify_lattice_security.py`:
+//! 1. **128-bit Proven Johnson-Bound Profile** ([`prover_johnson_stark_config`] /
+//!    [`verifier_johnson_stark_config`]: `log_blowup = 4`, `num_queries = 58`, `16`-bit query PoW,
+//!    `8`-bit batch PoW -> `58 * 2 + 16 = 132.0` bits FRI query soundness under the unconditional
+//!    $\sqrt{\rho} = 2^{-2}$ Johnson bound, yielding `>= 131.8` bits composite single-proof
+//!    soundness): mandatory for all slashing and epoch-resharing STARKs (`ZkSignDisputeProofV4`,
+//!    `SignDisputeProofV3`, `ReshareDealAir`, `ReshareAccAir`).
+//! 2. **Conjectured Proximity-Gap Profile** ([`prover_stark_config`] / [`verifier_stark_config`]:
+//!    `log_blowup = 4`, `num_queries = 30`, `16`-bit query PoW -> `134.51` bits under Plonky3's
+//!    conjectured random-words proximity gap, `76.0` bits under the unconditional Johnson bound):
+//!    used for worker ceremony bindings (`Bind`, `SignAndShare`) and `VetKdExtractShareAir`.
 
 use cbor2::Cbor;
 use p3_challenger::DuplexChallenger;
@@ -83,6 +97,15 @@ pub const FRI_BATCH_POW_BITS: usize = 8;
 /// Number of independent random codewords per hiding FRI commitment (`== Challenge::DIMENSION = 5`).
 pub const HIDING_RANDOM_CODEWORDS: usize = 5;
 
+/// Proven Johnson-Bound FRI blowup factor (`2^4 = 16`, unconditional $\sqrt{\rho} = 2^{-2}$ = 2 bits/query).
+pub const JOHNSON_FRI_LOG_BLOWUP: usize = 4;
+/// Number of FRI query rounds for slashing & resharing STARKs (`58 * 2 + 16 = 132.0` bits Proven Johnson Bound).
+pub const JOHNSON_FRI_NUM_QUERIES: usize = 58;
+/// Query-phase grinding PoW bits for Proven Johnson-Bound STARKs (`16` bits).
+pub const JOHNSON_FRI_QUERY_POW_BITS: usize = 16;
+/// Batch-combination grinding PoW bits for Proven Johnson-Bound STARKs (`8` bits).
+pub const JOHNSON_FRI_BATCH_POW_BITS: usize = 8;
+
 /// Canonical AIR identifiers for [`ZkStarkProofV3::air_id`].
 pub const AIR_ID_DKG_BIND: u8 = 1;
 pub const AIR_ID_NONCE_BIND: u8 = 2;
@@ -93,7 +116,6 @@ pub const AIR_ID_RESHARE_ACC: u8 = 6;
 pub const AIR_ID_SIGN_DISPUTE: u8 = 7;
 pub const AIR_ID_PAIR_SEED_DERIVE: u8 = 8;
 pub const AIR_ID_FINALITY_AGGREGATE: u8 = 9;
-pub const AIR_ID_VETKD_CIPHERTEXT_LEGACY: u8 = 10;
 
 /// Unified V3 KoalaBear STARK proof envelope (RFC 8949 §4.2 deterministic CBOR, zero nested
 /// double-`postcard` wrapping).
@@ -208,20 +230,27 @@ pub(crate) fn os_seeded_std_rng() -> StdRng {
     rng
 }
 
-fn build_config(mmcs_rng: StdRng, pcs_rng: StdRng) -> QtnStarkConfig {
+fn build_config_with_params(
+    log_blowup: usize,
+    num_queries: usize,
+    query_pow_bits: usize,
+    batch_pow_bits: usize,
+    mmcs_rng: StdRng,
+    pcs_rng: StdRng,
+) -> QtnStarkConfig {
     let (_perm16, perm24) = shared_perms();
     let hash = FieldHash::new(perm24.clone());
     let compress = FieldCompress::new(perm24.clone());
     let val_mmcs = ValHidingMmcs::new(hash, compress, 0, mmcs_rng);
     let challenge_mmcs = ChallengeHidingMmcs::new(val_mmcs.clone());
     let fri_params = FriParameters {
-        log_blowup: FRI_LOG_BLOWUP,
+        log_blowup,
         log_final_poly_len: 3,
         max_log_arity: 2,
-        num_queries: FRI_NUM_QUERIES,
-        batch_proof_of_work_bits: FRI_BATCH_POW_BITS,
+        num_queries,
+        batch_proof_of_work_bits: batch_pow_bits,
         commit_proof_of_work_bits: 0,
-        query_proof_of_work_bits: FRI_QUERY_POW_BITS,
+        query_proof_of_work_bits: query_pow_bits,
         mmcs: challenge_mmcs,
     };
     let pcs = ZkFriPcs::new(
@@ -235,6 +264,28 @@ fn build_config(mmcs_rng: StdRng, pcs_rng: StdRng) -> QtnStarkConfig {
     QtnStarkConfig::new(pcs, challenger)
 }
 
+fn build_config(mmcs_rng: StdRng, pcs_rng: StdRng) -> QtnStarkConfig {
+    build_config_with_params(
+        FRI_LOG_BLOWUP,
+        FRI_NUM_QUERIES,
+        FRI_QUERY_POW_BITS,
+        FRI_BATCH_POW_BITS,
+        mmcs_rng,
+        pcs_rng,
+    )
+}
+
+fn build_johnson_config(mmcs_rng: StdRng, pcs_rng: StdRng) -> QtnStarkConfig {
+    build_config_with_params(
+        JOHNSON_FRI_LOG_BLOWUP,
+        JOHNSON_FRI_NUM_QUERIES,
+        JOHNSON_FRI_QUERY_POW_BITS,
+        JOHNSON_FRI_BATCH_POW_BITS,
+        mmcs_rng,
+        pcs_rng,
+    )
+}
+
 /// Builds a prover STARK config seeded from fresh OS kernel CSPRNG entropy while reusing the
 /// process-wide [`Radix2DitParallel`] twiddle cache and Poseidon2 round constants.
 pub fn prover_stark_config() -> QtnStarkConfig {
@@ -245,6 +296,19 @@ pub fn prover_stark_config() -> QtnStarkConfig {
 pub fn verifier_stark_config() -> &'static QtnStarkConfig {
     static CFG: OnceLock<QtnStarkConfig> = OnceLock::new();
     CFG.get_or_init(|| build_config(StdRng::seed_from_u64(0), StdRng::seed_from_u64(0)))
+}
+
+/// Builds a 128-bit **Proven Johnson-Bound** prover STARK config (`58` FRI queries, `log_blowup = 4`,
+/// `16`-bit query PoW -> `>= 131.8`-bit unconditional composite soundness, `ZK-01`) for slashing
+/// and resharing STARKs (`ZkSignDisputeProofV4`, `SignDisputeProofV3`, `ReshareDeal/AccAir`).
+pub fn prover_johnson_stark_config() -> QtnStarkConfig {
+    build_johnson_config(os_seeded_std_rng(), os_seeded_std_rng())
+}
+
+/// Returns the deterministic 128-bit **Proven Johnson-Bound** verifier STARK config (`ZK-01`).
+pub fn verifier_johnson_stark_config() -> &'static QtnStarkConfig {
+    static CFG: OnceLock<QtnStarkConfig> = OnceLock::new();
+    CFG.get_or_init(|| build_johnson_config(StdRng::seed_from_u64(0), StdRng::seed_from_u64(0)))
 }
 
 /// Non-hiding Merkle-tree MMCS for public-witness finality checkpoint STARKs (`FinalityAggregateAir`).

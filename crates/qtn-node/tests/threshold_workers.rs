@@ -285,6 +285,13 @@ fn fixture(
     )
 }
 fn worker(dir: &Path, pins: &str, i: usize, pwd: &str) -> ChildProcess {
+    let pwd_path = dir.join(format!("s{i}.pass"));
+    std::fs::write(&pwd_path, pwd.as_bytes()).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&pwd_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
     let mut command = Process::new(env!("CARGO_BIN_EXE_qtn-signer"));
     let peers = dir.join("peers.cbor");
     if peers.is_file() {
@@ -296,8 +303,9 @@ fn worker(dir: &Path, pins: &str, i: usize, pwd: &str) -> ChildProcess {
             .arg(dir.join("genesis"))
             .arg("--vault-dir")
             .arg(dir.join(format!("s{i}")))
+            .arg("--passphrase-file")
+            .arg(&pwd_path)
             .args(["--validators", pins])
-            .env("QTN_SIGNER_PASSPHRASE", pwd)
             .env("RAYON_NUM_THREADS", "2")
             .env("TOKIO_WORKER_THREADS", "2")
             .stdin(Stdio::piped())

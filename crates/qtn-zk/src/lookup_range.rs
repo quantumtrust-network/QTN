@@ -822,6 +822,11 @@ fn get_or_init_preprocessed(
     assert_eq!(matrix.height(), height);
     assert_eq!(matrix.width(), air.prep_width());
 
+    debug_assert_eq!(
+        crate::stark_config::FRI_LOG_BLOWUP,
+        crate::stark_config::JOHNSON_FRI_LOG_BLOWUP,
+        "preprocessed LDE commitment cache assumes matching log_blowup across STARK configs"
+    );
     let cfg = verifier_stark_config();
     let pcs = cfg.pcs();
     let ext_domain = <ZkFriPcs as Pcs<Challenge, Challenger>>::natural_domain_for_degree(
@@ -897,10 +902,26 @@ fn observe_transcript_header(
     }
 }
 
-/// Proves 1 or more co-committed [`LogUpAirInstance`]s sharing the global LogUp Bus and returns
-/// the unserialized [`ZkStarkProofV3`] struct (for direct canonical CBOR embedding without
-/// nested byte-string wrapping).
+/// Proves 1 or more co-committed [`LogUpAirInstance`]s sharing the global LogUp Bus under the
+/// default [`prover_stark_config`] and returns the unserialized [`ZkStarkProofV3`] struct.
 pub fn prove_logup_stark_v3(
+    air_id: u8,
+    instances: Vec<(&dyn LogUpAirInstance, ZeroizingFlatMatrix<Val>, &[Val])>,
+    envelope_public_values: &[Val],
+) -> Result<ZkStarkProofV3, String> {
+    prove_logup_stark_v3_with_config(
+        prover_stark_config(),
+        air_id,
+        instances,
+        envelope_public_values,
+    )
+}
+
+/// Proves 1 or more co-committed [`LogUpAirInstance`]s sharing the global LogUp Bus under an
+/// explicit [`QtnStarkConfig`] (e.g. [`crate::stark_config::prover_johnson_stark_config`], `ZK-01`)
+/// and returns the unserialized [`ZkStarkProofV3`] struct.
+pub fn prove_logup_stark_v3_with_config(
+    config: QtnStarkConfig,
     air_id: u8,
     instances: Vec<(&dyn LogUpAirInstance, ZeroizingFlatMatrix<Val>, &[Val])>,
     envelope_public_values: &[Val],
@@ -908,7 +929,6 @@ pub fn prove_logup_stark_v3(
     if instances.is_empty() {
         return Err("EMPTY_LOGUP_STARK_INSTANCES".into());
     }
-    let config: QtnStarkConfig = prover_stark_config();
     let pcs = config.pcs();
     let n_inst = instances.len();
 
@@ -1280,12 +1300,46 @@ pub fn prove_logup_stark(
     instances: Vec<(&dyn LogUpAirInstance, ZeroizingFlatMatrix<Val>, &[Val])>,
     envelope_public_values: &[Val],
 ) -> Result<Vec<u8>, String> {
-    let env = prove_logup_stark_v3(air_id, instances, envelope_public_values)?;
+    prove_logup_stark_with_config(
+        prover_stark_config(),
+        air_id,
+        instances,
+        envelope_public_values,
+    )
+}
+
+/// Proves 1 or more co-committed [`LogUpAirInstance`]s under an explicit [`QtnStarkConfig`] and
+/// seals the result into a canonical RFC 8949 CBOR [`ZkStarkProofV3`] byte vector (`ZK-01`).
+pub fn prove_logup_stark_with_config(
+    config: QtnStarkConfig,
+    air_id: u8,
+    instances: Vec<(&dyn LogUpAirInstance, ZeroizingFlatMatrix<Val>, &[Val])>,
+    envelope_public_values: &[Val],
+) -> Result<Vec<u8>, String> {
+    let env = prove_logup_stark_v3_with_config(config, air_id, instances, envelope_public_values)?;
     cbor2::to_canonical_vec(&env).map_err(|e| format!("ZK_PROOF_V3_CBOR_ENCODE: {e}"))
 }
 
 /// Verifies an already-decoded [`ZkStarkProofV3`] struct produced by [`prove_logup_stark_v3`].
 pub fn verify_logup_stark_v3(
+    expected_air_id: u8,
+    instances: &[(&dyn LogUpAirInstance, usize, &[Val])],
+    envelope_public_values: &[Val],
+    env: &ZkStarkProofV3,
+) -> Result<(), String> {
+    verify_logup_stark_v3_with_config(
+        verifier_stark_config(),
+        expected_air_id,
+        instances,
+        envelope_public_values,
+        env,
+    )
+}
+
+/// Verifies an already-decoded [`ZkStarkProofV3`] struct under an explicit [`QtnStarkConfig`]
+/// (e.g. [`crate::stark_config::verifier_johnson_stark_config`], `ZK-01`).
+pub fn verify_logup_stark_v3_with_config(
+    config: &QtnStarkConfig,
     expected_air_id: u8,
     instances: &[(&dyn LogUpAirInstance, usize, &[Val])],
     envelope_public_values: &[Val],
@@ -1311,7 +1365,6 @@ pub fn verify_logup_stark_v3(
         return Err("INSTANCE_COUNT_MISMATCH".into());
     }
 
-    let config = verifier_stark_config();
     let pcs = config.pcs();
     let n_inst = instances.len();
 
@@ -1539,8 +1592,26 @@ pub fn verify_logup_stark(
     envelope_public_values: &[Val],
     proof_bytes: &[u8],
 ) -> Result<(), String> {
+    verify_logup_stark_with_config(
+        verifier_stark_config(),
+        expected_air_id,
+        instances,
+        envelope_public_values,
+        proof_bytes,
+    )
+}
+
+/// Verifies a canonical RFC 8949 CBOR [`ZkStarkProofV3`] envelope under an explicit [`QtnStarkConfig`]
+/// (`ZK-01`).
+pub fn verify_logup_stark_with_config(
+    config: &QtnStarkConfig,
+    expected_air_id: u8,
+    instances: &[(&dyn LogUpAirInstance, usize, &[Val])],
+    envelope_public_values: &[Val],
+    proof_bytes: &[u8],
+) -> Result<(), String> {
     let env = ZkStarkProofV3::open_and_check(expected_air_id, envelope_public_values, proof_bytes)?;
-    verify_logup_stark_v3(expected_air_id, instances, envelope_public_values, &env)
+    verify_logup_stark_v3_with_config(config, expected_air_id, instances, envelope_public_values, &env)
 }
 
 /// Classifies *authenticated* LogUp STARK proof bytes for slashing evidence without ever

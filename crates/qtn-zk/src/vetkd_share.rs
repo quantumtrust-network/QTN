@@ -19,6 +19,12 @@
 //!   `< 0.12 ms` without `O(256^2)` double loops.
 //! - **Single-pass `F_{Q^5} = F_Q[u]/(u^5 - 2)` (`|F_{Q^5}| ≈ 2^150`, `> 142.8`-bit Schwartz-Zippel
 //!   soundness)** variable-radix `[0, 11, 22, 34]` telescoping Horner accumulator.
+//! - **Dispute-Only Optimistic Role & LDE / LogUp Trade-Off (`VK-06`, `ZK-03`)**: On the normal
+//!   optimistic extraction path, `0` STARKs are generated (`derive_vetkd_ibe_secret_key` verifies
+//!   the interpolated preimage `A * [sk_0; sk_1] == u(id) mod Q` and `||sk||_inf <= B_derived`
+//!   directly in `< 1 ms`). `VetKdExtractShareAir` is invoked exclusively on dispute (`log_blowup = 4`
+//!   required by degree-4 constraints with `is_zk = 1`, and `57` quintic LogUp fraction columns
+//!   grouping 3 queries per degree-4 product constraint to keep proof verification `< 8 ms`).
 
 use crate::field_ext::FsChallengeStream;
 use crate::impl_logup_eval_methods;

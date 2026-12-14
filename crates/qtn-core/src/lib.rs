@@ -3605,6 +3605,7 @@ mod tests {
             let cfg = GatewayConfig {
                 bind_addr: "127.0.0.1:0".into(),
                 data_dir: Some(dir.clone()),
+                dev_simulation_acknowledged: true,
                 ..GatewayConfig::default()
             };
             let (_, st_arc, shutdown) = start_gateway_with_config(cfg).unwrap();
@@ -3674,6 +3675,7 @@ mod tests {
             let cfg = GatewayConfig {
                 bind_addr: "127.0.0.1:0".into(),
                 data_dir: Some(dir.clone()),
+                dev_simulation_acknowledged: true,
                 ..GatewayConfig::default()
             };
             let (_, st_arc, shutdown) = start_gateway_with_config(cfg).unwrap();
@@ -3742,6 +3744,7 @@ mod tests {
             let cfg2 = GatewayConfig {
                 bind_addr: "127.0.0.1:0".into(),
                 data_dir: Some(dir.clone()),
+                dev_simulation_acknowledged: true,
                 ..GatewayConfig::default()
             };
             let (_, st_arc_2, shutdown_2) = start_gateway_with_config(cfg2).unwrap();

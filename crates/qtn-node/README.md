@@ -32,11 +32,13 @@ Built on [Commonware](https://commonware.xyz) (`2026.11.0`, `simplex` BFT, `auth
 For [lightweight protocol 21 acceptance](../../docs/threshold-protocol-21.md#lightweight-acceptance) from the workspace root, run `python3 -B scripts/accept_threshold_light.py` alone on Linux or macOS. The launcher builds only the [disposable example](examples/threshold_light.rs) and its dependencies. Use a dedicated machine for the release suite below.
 
 ```bash
-# Run all 20 multi-host consensus, PQ-P2P, four-pillar QtnStorageEngine, fixed-frame WAL & chaos tests
-cargo test --release -p qtn-node
+# Run targeted lightweight multi-host consensus, storage & chaos check (< 500 MB RAM)
+CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_BUILD_JOBS=1 \
+  cargo test --release -p qtn-node --lib v3_lightweight_byzantine_chaos -- --test-threads=1
 
 # Build all 3 isolated binaries into ./target/release/
-cargo build --release -p qtn-node --bins
+CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_BUILD_JOBS=1 \
+  cargo build --release -p qtn-node --bins
 
 # 1. Run the standalone 3-of-5 Profile P2 MPC self-test
 ./target/release/qtn-signer --mpc-self-test
@@ -44,11 +46,10 @@ cargo build --release -p qtn-node --bins
 # 2. Print a validator's ML-DSA-65 public key & AccountId
 ./target/release/qtn-validator --dev --key-seed 0101010101010101010101010101010101010101010101010101010101010101 --print-pubkey
 
-# 3. Initialize and inspect an isolated encrypted Commonware L2 signer vault
-QTN_SIGNER_PASSPHRASE="replace-with-strong-passphrase" \
-  ./target/release/qtn-signer --init-vault --vault-dir ./signer-1 --node-id 1 --slot ica --epoch 1
-QTN_SIGNER_PASSPHRASE="replace-with-strong-passphrase" \
-  ./target/release/qtn-signer --inspect-vault --vault-dir ./signer-1
+# 3. Initialize and inspect an isolated Argon2id-encrypted Commonware L2 signer vault
+(umask 077 && printf '%s\n' "replace-with-strong-passphrase" > ./signer-1.pass)
+./target/release/qtn-signer --init-vault --vault-dir ./signer-1 --passphrase-file ./signer-1.pass --node-id 1 --slot ica --epoch 1
+./target/release/qtn-signer --inspect-vault --vault-dir ./signer-1 --passphrase-file ./signer-1.pass
 
 # 4. Run a stateless edge gateway proxying one or more validators
 ./target/release/qtn-gateway --validators 127.0.0.1:26657 --bind 127.0.0.1:8443

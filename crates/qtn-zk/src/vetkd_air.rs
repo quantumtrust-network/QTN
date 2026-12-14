@@ -14,15 +14,18 @@ use crate::field_ext::{mul_qc, split_qc_26, VETKD_MOD_OFFSET, VETKD_NUM_CHALLENG
 use crate::impl_logup_eval_methods;
 use crate::lookup_range::{
     extract_packed_challenge, finalize_perm_prefix_sums, pack_matrix_rows_wrap, poseidon2_16_denom,
-    prove_logup_stark, verify_logup_stark, write_ext_to_base, LogUpAirInstance,
-    LogUpConstraintFolder, PackedChallenge, PackedVal, Poseidon2KoalaSubAir, RANGE_MASK,
-    RANGE_TABLE_ACTIVE_ROWS, RANGE_TABLE_LANES, RANGE_TABLE_SIZE,
+    prove_logup_stark, prove_logup_stark_with_config, verify_logup_stark,
+    verify_logup_stark_with_config, write_ext_to_base, LogUpAirInstance, LogUpConstraintFolder,
+    PackedChallenge, PackedVal, Poseidon2KoalaSubAir, RANGE_MASK, RANGE_TABLE_ACTIVE_ROWS,
+    RANGE_TABLE_LANES, RANGE_TABLE_SIZE,
 };
 use crate::poseidon::{
     salt_bytes_to_u16_limbs, StatementBlockMeta, P2_WIDTH, Q_VETKD, VETKD_COEFFS, VETKD_NUM_POLYS,
 };
 use crate::secret_trace::{wipe, SecretVec, ZeroizingFlatMatrix};
-use crate::stark_config::{Challenge, Val, AIR_ID_RESHARE_DEAL};
+use crate::stark_config::{
+    prover_johnson_stark_config, verifier_johnson_stark_config, Challenge, Val, AIR_ID_RESHARE_DEAL,
+};
 use p3_field::{
     batch_multiplicative_inverse, Algebra, Field, PackedValue, PrimeCharacteristicRing,
     PrimeField32,
@@ -1399,6 +1402,33 @@ pub fn prove_vetkd_linear_relation_with_id(
     prove_logup_stark(air_id, instances, &public_values)
 }
 
+pub fn prove_vetkd_linear_relation_with_id_johnson(
+    air_id: u8,
+    witnesses: &[VetKdBlockWitness],
+    statement: &VetKdPublicStatement,
+) -> Result<Vec<u8>, String> {
+    if witnesses.len() != statement.num_blocks {
+        return Err("VETKD_WITNESS_BLOCK_COUNT_MISMATCH".into());
+    }
+    let public_values = statement.to_public_values();
+    let (main_mat, p2_mat, grand_sum, stmt_digest) =
+        generate_vetkd_koala_traces(witnesses, statement.alphas, statement.gammas)?;
+    if stmt_digest != statement.stmt_digest {
+        return Err("VETKD_STMT_DIGEST_MISMATCH".into());
+    }
+    if grand_sum != statement.target_grand_sum {
+        return Err("VETKD_LINEAR_RELATION_UNSATISFIED".into());
+    }
+
+    let air_main = VetKdLinearAir::new();
+    let air_p2 = Poseidon2KoalaSubAir;
+    let instances: Vec<(&dyn LogUpAirInstance, ZeroizingFlatMatrix<Val>, &[Val])> = vec![
+        (&air_main, main_mat, &public_values),
+        (&air_p2, p2_mat, &[]),
+    ];
+    prove_logup_stark_with_config(prover_johnson_stark_config(), air_id, instances, &public_values)
+}
+
 pub fn verify_vetkd_linear_relation_with_id(
     expected_air_id: u8,
     proof_bytes: &[u8],
@@ -1417,6 +1447,32 @@ pub fn verify_vetkd_linear_relation_with_id(
         (&air_p2, h_p2, &[]),
     ];
     verify_logup_stark(expected_air_id, &instances, &public_values, proof_bytes)
+}
+
+pub fn verify_vetkd_linear_relation_with_id_johnson(
+    expected_air_id: u8,
+    proof_bytes: &[u8],
+    statement: &VetKdPublicStatement,
+) -> Result<(), String> {
+    if statement.num_blocks == 0 {
+        return Err("EMPTY_VETKD_STATEMENT".into());
+    }
+    let public_values = statement.to_public_values();
+    let h_main = VetKdLinearAir::trace_height_for_blocks(statement.num_blocks);
+    let h_p2 = VetKdLinearAir::p2_trace_height_for_blocks(statement.num_blocks);
+    let air_main = VetKdLinearAir::new();
+    let air_p2 = Poseidon2KoalaSubAir;
+    let instances: [(&dyn LogUpAirInstance, usize, &[Val]); 2] = [
+        (&air_main, h_main, &public_values),
+        (&air_p2, h_p2, &[]),
+    ];
+    verify_logup_stark_with_config(
+        verifier_johnson_stark_config(),
+        expected_air_id,
+        &instances,
+        &public_values,
+        proof_bytes,
+    )
 }
 
 pub fn prove_vetkd_linear_relation(

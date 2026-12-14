@@ -16,7 +16,7 @@ use zeroize::Zeroize;
 pub const VERSION: u8 = 21;
 pub const SLOTS: usize = 16;
 pub const MASKS: usize = 6;
-pub const MAX_PROOF: usize = 512 * 1024;
+pub const MAX_PROOF: usize = 2 * 1024 * 1024;
 pub type Hash = [u8; 32];
 type Header = [Val; 8];
 

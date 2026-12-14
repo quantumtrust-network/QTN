@@ -8,9 +8,9 @@ use crate::field_ext::{
     Fq6, FsChallengeStream, VETKD_NUM_CHALLENGES,
 };
 use crate::mldsa_air::{
-    prove_mldsa_linear_relation_v3, prove_mldsa_linear_relation_with_id,
-    verify_mldsa_linear_relation_v3, verify_mldsa_linear_relation_with_id, MlDsaBlockWitness,
-    MlDsaPublicStatement,
+    prove_mldsa_linear_relation_v3_johnson, prove_mldsa_linear_relation_with_id_johnson,
+    verify_mldsa_linear_relation_v3_johnson, verify_mldsa_linear_relation_with_id_johnson,
+    MlDsaBlockWitness, MlDsaPublicStatement,
 };
 use crate::poseidon::{
     bytes_to_digest, compute_poseidon_commitment, compute_statement_digest,
@@ -22,8 +22,8 @@ use crate::stark_config::{
     ZkStarkProofV3, AIR_ID_RESHARE_ACC, AIR_ID_RESHARE_DEAL, AIR_ID_SIGN_DISPUTE,
 };
 use crate::vetkd_air::{
-    prove_vetkd_linear_relation_with_id, qc_triple_to_limbs, verify_vetkd_linear_relation_with_id,
-    VetKdBlockWitness, VetKdPublicStatement,
+    prove_vetkd_linear_relation_with_id_johnson, qc_triple_to_limbs,
+    verify_vetkd_linear_relation_with_id_johnson, VetKdBlockWitness, VetKdPublicStatement,
 };
 use cbor2::Cbor;
 use serde_bytes::ByteArray;
@@ -301,7 +301,7 @@ pub fn prove_reshare_deal(
                     salt: *salt,
                 });
             }
-            prove_mldsa_linear_relation_with_id(AIR_ID_RESHARE_DEAL, &blocks, &pub_stmt)
+            prove_mldsa_linear_relation_with_id_johnson(AIR_ID_RESHARE_DEAL, &blocks, &pub_stmt)
         }
         ShareProfile::VetKd => {
             let (metas, pub_stmt, target_ids) = prepare_deal_vetkd(stmt)?;
@@ -322,7 +322,7 @@ pub fn prove_reshare_deal(
                     salt: *salt,
                 });
             }
-            prove_vetkd_linear_relation_with_id(AIR_ID_RESHARE_DEAL, &blocks, &pub_stmt)
+            prove_vetkd_linear_relation_with_id_johnson(AIR_ID_RESHARE_DEAL, &blocks, &pub_stmt)
         }
     }
 }
@@ -335,11 +335,11 @@ pub fn verify_reshare_deal(
     match stmt.profile {
         ShareProfile::MlDsa65 => {
             let (_, pub_stmt, _) = prepare_deal_mldsa(stmt)?;
-            verify_mldsa_linear_relation_with_id(AIR_ID_RESHARE_DEAL, proof_bytes, &pub_stmt)
+            verify_mldsa_linear_relation_with_id_johnson(AIR_ID_RESHARE_DEAL, proof_bytes, &pub_stmt)
         }
         ShareProfile::VetKd => {
             let (_, pub_stmt, _) = prepare_deal_vetkd(stmt)?;
-            verify_vetkd_linear_relation_with_id(AIR_ID_RESHARE_DEAL, proof_bytes, &pub_stmt)
+            verify_vetkd_linear_relation_with_id_johnson(AIR_ID_RESHARE_DEAL, proof_bytes, &pub_stmt)
         }
     }
 }
@@ -473,7 +473,7 @@ pub fn prove_reshare_accumulate(
                 coeffs: witness.new_share.to_vec(),
                 salt: *witness.new_salt,
             });
-            prove_mldsa_linear_relation_with_id(AIR_ID_RESHARE_ACC, &blocks, &pub_stmt)
+            prove_mldsa_linear_relation_with_id_johnson(AIR_ID_RESHARE_ACC, &blocks, &pub_stmt)
         }
         ShareProfile::VetKd => {
             let (metas, pub_stmt, dealer_ids) = prepare_acc_vetkd(stmt)?;
@@ -494,7 +494,7 @@ pub fn prove_reshare_accumulate(
                 coeffs: witness.new_share.to_vec(),
                 salt: *witness.new_salt,
             });
-            prove_vetkd_linear_relation_with_id(AIR_ID_RESHARE_ACC, &blocks, &pub_stmt)
+            prove_vetkd_linear_relation_with_id_johnson(AIR_ID_RESHARE_ACC, &blocks, &pub_stmt)
         }
     }
 }
@@ -507,11 +507,11 @@ pub fn verify_reshare_accumulate(
     match stmt.profile {
         ShareProfile::MlDsa65 => {
             let (_, pub_stmt, _) = prepare_acc_mldsa(stmt)?;
-            verify_mldsa_linear_relation_with_id(AIR_ID_RESHARE_ACC, proof_bytes, &pub_stmt)
+            verify_mldsa_linear_relation_with_id_johnson(AIR_ID_RESHARE_ACC, proof_bytes, &pub_stmt)
         }
         ShareProfile::VetKd => {
             let (_, pub_stmt, _) = prepare_acc_vetkd(stmt)?;
-            verify_vetkd_linear_relation_with_id(AIR_ID_RESHARE_ACC, proof_bytes, &pub_stmt)
+            verify_vetkd_linear_relation_with_id_johnson(AIR_ID_RESHARE_ACC, proof_bytes, &pub_stmt)
         }
     }
 }
@@ -632,7 +632,8 @@ pub fn prove_sign_dispute(
         },
     ];
     quot_coeffs.zeroize();
-    let stark_proof = prove_mldsa_linear_relation_v3(AIR_ID_SIGN_DISPUTE, &blocks, &pub_stmt)?;
+    let stark_proof =
+        prove_mldsa_linear_relation_v3_johnson(AIR_ID_SIGN_DISPUTE, &blocks, &pub_stmt)?;
     let env = SignDisputeProofV3 {
         quot_commitment: ByteArray::new(quot_commitment),
         stark_proof,
@@ -652,7 +653,7 @@ pub fn verify_sign_dispute(
         crate::threshold::decode(proof_bytes, crate::threshold::MAX_PROOF)
             .map_err(|e| format!("SIGN_DISPUTE_DECODE_FAILED: {e}"))?;
     let (_, pub_stmt) = prepare_sign_dispute(stmt, &env.quot_commitment)?;
-    verify_mldsa_linear_relation_v3(AIR_ID_SIGN_DISPUTE, &env.stark_proof, &pub_stmt)
+    verify_mldsa_linear_relation_v3_johnson(AIR_ID_SIGN_DISPUTE, &env.stark_proof, &pub_stmt)
 }
 
 /// Zero-`z`-leakage V4 `SignDisputeAir` proof envelope (`TS-02`).
@@ -911,7 +912,7 @@ pub fn prove_zk_sign_dispute_v4(
     ];
     quot_coeffs.zeroize();
     let relation_proof =
-        prove_mldsa_linear_relation_v3(AIR_ID_SIGN_DISPUTE, &rel_blocks, &rel_stmt)?;
+        prove_mldsa_linear_relation_v3_johnson(AIR_ID_SIGN_DISPUTE, &rel_blocks, &rel_stmt)?;
 
     let eval_blocks = vec![
         MlDsaBlockWitness {
@@ -926,7 +927,7 @@ pub fn prove_zk_sign_dispute_v4(
         },
     ];
     let eval_proof =
-        prove_mldsa_linear_relation_v3(AIR_ID_SIGN_DISPUTE, &eval_blocks, &eval_stmt)?;
+        prove_mldsa_linear_relation_v3_johnson(AIR_ID_SIGN_DISPUTE, &eval_blocks, &eval_stmt)?;
 
     let env = ZkSignDisputeProofV4 {
         quot_commitment: ByteArray::new(quot_commitment),
@@ -936,7 +937,7 @@ pub fn prove_zk_sign_dispute_v4(
     cbor2::to_canonical_vec(&env).map_err(|e| format!("SIGN_DISPUTE_V4_ENCODE_FAILED: {e}"))
 }
 
-/// Verifies a serialized zero-`z`-leakage `ZkSignDisputeProofV4` envelope (`TS-02`).
+/// Verifies a serialized zero-`z`-leakage `ZkSignDisputeProofV4` envelope (`TS-02`, `ZK-01`).
 pub fn verify_zk_sign_dispute_v4(
     stmt: &ZkSignDisputeStatementV4<'_>,
     proof_bytes: &[u8],
@@ -948,6 +949,6 @@ pub fn verify_zk_sign_dispute_v4(
         crate::threshold::decode(proof_bytes, crate::threshold::MAX_PROOF)
             .map_err(|e| format!("SIGN_DISPUTE_V4_DECODE_FAILED: {e}"))?;
     let (_, rel_stmt, _, eval_stmt) = prepare_zk_sign_dispute_v4(stmt, &env.quot_commitment)?;
-    verify_mldsa_linear_relation_v3(AIR_ID_SIGN_DISPUTE, &env.relation_proof, &rel_stmt)?;
-    verify_mldsa_linear_relation_v3(AIR_ID_SIGN_DISPUTE, &env.eval_proof, &eval_stmt)
+    verify_mldsa_linear_relation_v3_johnson(AIR_ID_SIGN_DISPUTE, &env.relation_proof, &rel_stmt)?;
+    verify_mldsa_linear_relation_v3_johnson(AIR_ID_SIGN_DISPUTE, &env.eval_proof, &eval_stmt)
 }
