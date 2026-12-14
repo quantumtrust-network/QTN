@@ -230,6 +230,22 @@ pub fn replica_wal_path(data_dir: &Path, node_id: u32) -> PathBuf {
     data_dir.join("wal").join(format!("replica-{}.wal", node_id))
 }
 
+pub fn root_replica_wal_path(data_dir: &Path, node_id: u32) -> PathBuf {
+    data_dir
+        .join("wal")
+        .join(format!("root-replica-{}.wal", node_id))
+}
+
+pub fn replica_vault_path(data_dir: &Path, role: &str, node_id: u32) -> PathBuf {
+    data_dir
+        .join("replicas")
+        .join(format!("{}-replica-{}.cbor", role, node_id))
+}
+
+pub fn committee_transcripts_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("replicas").join("committee_transcripts.cbor")
+}
+
 pub fn state_snapshot_path(data_dir: &Path) -> PathBuf {
     data_dir.join("state.cbor")
 }

@@ -1,5 +1,5 @@
-//! V3 Pre-Signature Bundle Manifest (`PreSigBundleManifestV3`), Bad-Boundary `w_0` Pre-Filtering,
-//! and `Poseidon2KoalaBear`-Bound Nonce Shares (`QTN-REFACTOR-TSS-V3` §4.1 & §5).
+//! V3 Pre-Signature Bundle Manifest (`PreSigBundleManifestV3`), Exact FIPS 204 Uniform Mask
+//! Sampling, and `Poseidon2KoalaBear`-Bound Nonce Shares (`QTN-REFACTOR-TSS-V3` §4.1 & §5).
 //!
 //! Single-process trusted nonce dealers and ring-Pedersen nonce blinders have been physically removed.
 //!
@@ -8,10 +8,19 @@
 //!    keys `1..=7`, `ByteBuf`/`ByteArray<32>` binary fields, zero `_hex` string fields.
 //! 2. **Never reveal raw `w = A * y` or `w_0 = LowBits(A * y)`**: Only `w_1 = HighBits(A * y, 2*GAMMA2)`
 //!    and binding 32-byte `Poseidon2KoalaBear` nonce commitments `Y_i^{(b,s)}` are published.
-//! 3. **Offline Bad-Boundary Pre-Filtering (`is_safe_offline_w0_slot`)**: Candidate slots with any
-//!    coefficient $|w_{0,\ell}| > \gamma_2 - \beta - \Delta_{\text{early}}$ are discarded during
-//!    offline generation before freezing the 16-slot bundle, raising single-slot online FIPS 204
-//!    acceptance from ~20% to **`> 58%` (`> 55%`)** and 2-slot batch acceptance to **`> 84%`**.
+//! 3. **Exact NIST FIPS 204 `ExpandMask` Uniform Sampling & Zero `w_0` Pre-Filtering (`T03`)**:
+//!    Each masking polynomial coordinate is sampled uniformly over $[-(\gamma_1 - 1), \gamma_1]$
+//!    by combining $\ge f + 1$ independent 20-bit uniform contributions modulo $2 \gamma_1 = 2^{20}$
+//!    (giving **0.0 bits of statistical bias** even if up to $f$ active dealers are malicious, since
+//!    $(\mathbb{Z}_{2^{20}}, +)$ is a finite group and at least one contributor is honest).
+//!    Offline `w_0` boundary pre-filtering is **disabled (`OFFLINE_W0_EARLY_MARGIN = 0`, no offline
+//!    `w_0` rejection)**: for an accepted $(c, z)$, $A y = (A z - c t) + c s_2$, so discarding any
+//!    $|w_0(A y)| > B_{\text{off}}$ offline without tightening online $|r_0(A z - c t)| < B_{\text{off}} - \beta$
+//!    would make survival near $r_0 \in [B_{\text{off}} - \beta, \gamma_2 - \beta)$ depend on secret
+//!    $c s_2$ (violating HVZK), whereas tightening $B_{\text{on}} = B_{\text{off}} - \beta$ leaves the
+//!    conditional $r_0$ survival unchanged at $(1 - \beta / B_{\text{off}})^{1536} \approx 31.6\%$.
+//!    Unfiltered exact 20-bit uniform sampling preserves exact FIPS 204 HVZK (`~19.63%` single-slot
+//!    acceptance, $1 - (1 - 0.1963)^{16} \approx 96.95\%$ single-bundle success across 16 slots).
 
 use crate::dkg::{PqKeyTranscript, ReplicaState};
 use crate::ring::{
@@ -37,9 +46,9 @@ pub const PRESIG_BUNDLE_SLOTS_V3: usize = 16;
 /// Domain-separated FIPS 204 `ML-DSA-65` context string for freezing [`PreSigBundleManifestV3`].
 pub const PRESIG_MANIFEST_ATTEST_CTX: &[u8] = b"qtn-presig-manifest-v3";
 
-/// Default offline bad-boundary margin $\Delta_{\text{early}} = 64$ (`|w_{0,\ell}| <= GAMMA2 - BETA - 64`),
-/// guaranteeing `> 98.5%` conditional `r_0` survival and **`> 58%`** online single-slot hit rate.
-pub const OFFLINE_W0_EARLY_MARGIN: i32 = 64;
+/// Offline `w_0` pre-filtering margin (`0` — offline `w_0` pre-filtering is disabled to preserve
+/// exact NIST FIPS 204 HVZK boundary independence from secret $c s_2$; see module docs & `T03`).
+pub const OFFLINE_W0_EARLY_MARGIN: i32 = 0;
 
 /// Canonical RFC 8949 §4.2 CBOR Pre-Signature Bundle Manifest (`QTN-REFACTOR-TSS-V3` §5).
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
@@ -292,7 +301,9 @@ pub fn compute_slot_nonce_poseidon_commitment(
     out
 }
 
-/// FIFO queue holding pre-signature bundles for local simulation / test harnesses (zero Pedersen blinds).
+/// Single-process test/simulation fixture holding pre-signature bundles (NEVER called by
+/// production `PresigCoordinator` or `AcmeGatewayState`, which use dealerless replica-to-replica
+/// `ParticipateDealerlessPresig` ceremonies in `p2p_mpc` / `p2p_node`, `T01` & `T03`).
 pub struct PqPreSignatureStash {
     next_bundle_id: u64,
     node_ids: Vec<NodeId>,
@@ -417,17 +428,12 @@ impl PqPreSignatureStash {
                                 y_acc[j].zeroize();
                             }
                             let mut w_secret = mat_vec_mul(&transcript.a_hat, &y_cand);
-                            let check =
-                                extract_safe_w1_if_interior(&w_secret, OFFLINE_W0_EARLY_MARGIN);
+                            let w1_p = crate::ring::high_bits_vec(&w_secret);
+                            let w1_b = w1_encode(&w1_p);
                             for p in &mut w_secret {
                                 p.zeroize();
                             }
-                            if let Some((w1_b, w1_p)) = check {
-                                break (y_cand, w1_b, w1_p);
-                            }
-                            for p in &mut y_cand {
-                                p.zeroize();
-                            }
+                            break (y_cand, w1_b, w1_p);
                         }
                         NonceSamplingMode::UniformFipsBaseline => {
                             y_cand = core::array::from_fn(|_| {
@@ -582,10 +588,6 @@ mod tests {
                 assert!(cc >= -(GAMMA1 - 1) && cc <= GAMMA1);
             }
             let w = mat_vec_mul(&tr.a_hat, &y);
-            assert!(
-                extract_safe_w1_if_interior(&w, OFFLINE_W0_EARLY_MARGIN).is_some(),
-                "every pre-filtered slot must lie safely inside the w_0 bucket interior"
-            );
             assert_eq!(high_bits_vec(&w), pub_b.slots_w1_polys[slot]);
             for (&id, sh) in &shares {
                 let expected = compute_slot_nonce_poseidon_commitment(

@@ -503,7 +503,7 @@ fn network() -> Check {
         proving_parallelism: 1,
     };
     let mut too_small = plan.clone();
-    too_small.participants.pop();
+    too_small.participants.truncate(2);
     assert!(too_small.session().is_err());
     let net = Network { plan, peers };
     for child in &mut group.0 {

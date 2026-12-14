@@ -118,9 +118,12 @@ impl MpcOfflineWireMessage {
             | Self::PrivateSignFinalized {
                 winning_slot: slot_idx,
                 ..
-            } if *slot_idx >= 18 => return Err("invalid MPC nonce slot".into()),
+            } if (*slot_idx as usize) >= qtn_zk::threshold::SLOTS => {
+                return Err("invalid MPC nonce slot".into())
+            }
             _ => {}
         }
+        let max_node = qtn_zk::poseidon::MAX_HEADER_NODE_ID;
         match &msg {
             Self::DkgShareContribution {
                 from_node, to_node, ..
@@ -130,21 +133,16 @@ impl MpcOfflineWireMessage {
             }
             | Self::PrivateSignSlotReshare {
                 from_node, to_node, ..
-            } if !(1..=64).contains(from_node) || !(1..=64).contains(to_node) => {
+            } if !(1..=max_node).contains(from_node) || !(1..=max_node).contains(to_node) => {
                 return Err("invalid MPC endpoint".into())
             }
-            Self::DkgPublicTShare {
-                from_node: 0 | 65..,
-                ..
+            Self::DkgPublicTShare { from_node, .. }
+            | Self::NonceSlotFinalized { from_node, .. }
+            | Self::PrivateSignAcceptBitShare { from_node, .. }
+                if !(1..=max_node).contains(from_node) =>
+            {
+                return Err("invalid MPC sender".into())
             }
-            | Self::NonceSlotFinalized {
-                from_node: 0 | 65..,
-                ..
-            }
-            | Self::PrivateSignAcceptBitShare {
-                from_node: 0 | 65..,
-                ..
-            } => return Err("invalid MPC sender".into()),
             Self::NonceSlotFinalized { w1_encoded, .. } if w1_encoded.len() != W1_BYTES => {
                 return Err(format!(
                     "MPC_WIRE_INVALID_W1_LEN: expected {}, got {}",
@@ -170,15 +168,51 @@ impl MpcOfflineWireMessage {
 // Leave room for signatures and Merkle paths inside a 256 KiB MPC packet.
 pub const FRAGMENT_BYTES: usize = 240 * 1024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
 pub enum FoldedDeal {
-    Root = 1,
-    Ica = 2,
-    VetKd = 3,
+    Root,
+    Ica,
+    VetKd,
+    DynamicMlDsa { slot_tag: u8, degree: u8 },
+    DynamicVetKd { degree: u8 },
 }
 impl FoldedDeal {
+    pub fn for_slot_degree(
+        slot: qtn_core::committee::ThresholdKeySlot,
+        degree: usize,
+    ) -> Result<Self, String> {
+        use qtn_core::committee::ThresholdKeySlot;
+        let d_u8: u8 = degree.try_into().map_err(|_| "fold degree overflow")?;
+        if d_u8 == 0 || d_u8 > 63 {
+            return Err("invalid fold degree".into());
+        }
+        Ok(match (slot, d_u8) {
+            (ThresholdKeySlot::Root, 10) => Self::Root,
+            (ThresholdKeySlot::Ica, 8) => Self::Ica,
+            (ThresholdKeySlot::VetKd, 8) => Self::VetKd,
+            (ThresholdKeySlot::VetKd, d) => Self::DynamicVetKd { degree: d },
+            (s, d) => Self::DynamicMlDsa {
+                slot_tag: s.tag_byte(),
+                degree: d,
+            },
+        })
+    }
+
+    pub fn kind_tag(self) -> u8 {
+        match self {
+            Self::Root => 1,
+            Self::Ica => 2,
+            Self::VetKd => 3,
+            Self::DynamicMlDsa { slot_tag, degree } => (slot_tag << 6) | (degree & 0x3F),
+            Self::DynamicVetKd { degree } => (3u8 << 6) | (degree & 0x3F),
+        }
+    }
+
+    fn is_vetkd(self) -> bool {
+        matches!(self, Self::VetKd | Self::DynamicVetKd { .. })
+    }
+
     pub fn pack(self, coeffs: &[u64]) -> Result<Vec<u8>, String> {
-        let (bits, modulus) = if self == Self::VetKd {
+        let (bits, modulus) = if self.is_vetkd() {
             (52, qtn_zk::Q_VETKD)
         } else {
             (23, qtn_zk::Q_MLDSA)
@@ -206,7 +240,7 @@ impl FoldedDeal {
         if data.len() != self.bytes() {
             return Err("wrong folded length".into());
         }
-        let (bits, modulus) = if self == Self::VetKd {
+        let (bits, modulus) = if self.is_vetkd() {
             (52, qtn_zk::Q_VETKD)
         } else {
             (23, qtn_zk::Q_MLDSA)
@@ -234,6 +268,10 @@ impl FoldedDeal {
             Self::Ica => 176_640,
             Self::Root => 220_800,
             Self::VetKd => 1_597_440,
+            // `MASKS(6) * degree * 1280 * 23 / 8 = degree * 22_080`.
+            Self::DynamicMlDsa { degree, .. } => (degree as usize) * 22_080,
+            // `MASKS(6) * degree * 5120 * 52 / 8 = degree * 199_680`.
+            Self::DynamicVetKd { degree } => (degree as usize) * 199_680,
         }
     }
 }
@@ -287,9 +325,10 @@ impl Fragment {
         bytes: &[u8],
         sk: &[u8; 4032],
     ) -> Result<Vec<Self>, String> {
+        let max_node = qtn_zk::poseidon::MAX_HEADER_NODE_ID;
         if bytes.len() != kind.bytes()
-            || !(1..=64).contains(&sender)
-            || !(1..=64).contains(&receiver)
+            || !(1..=max_node).contains(&sender)
+            || !(1..=max_node).contains(&receiver)
             || session == [0; 32]
         {
             return Err("bad offline object".into());
@@ -304,7 +343,7 @@ impl Fragment {
                 session: ByteArray::new(session),
                 sender,
                 receiver,
-                kind: kind as u8,
+                kind: kind.kind_tag(),
                 index: i as u8,
                 count,
                 total: bytes.len() as u32,
@@ -338,9 +377,10 @@ impl Assembly {
         root: Hash,
         timeout: std::time::Duration,
     ) -> Result<Self, String> {
+        let max_node = qtn_zk::poseidon::MAX_HEADER_NODE_ID;
         if session == [0; 32]
-            || !(1..=64).contains(&sender)
-            || !(1..=64).contains(&receiver)
+            || !(1..=max_node).contains(&sender)
+            || !(1..=max_node).contains(&receiver)
             || root == [0; 32]
             || timeout.is_zero()
         {
@@ -371,7 +411,7 @@ impl Assembly {
             || *part.root != self.root
             || part.sender != self.sender
             || part.receiver != self.receiver
-            || part.kind != self.kind as u8
+            || part.kind != self.kind.kind_tag()
             || part.count as usize != self.parts.len()
             || i >= self.parts.len()
             || part.total as usize != self.kind.bytes()

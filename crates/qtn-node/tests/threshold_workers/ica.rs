@@ -80,7 +80,7 @@ pub(super) fn install(
     let mut peers = BTreeMap::new();
     let mut roster = BTreeMap::new();
     let mut vaults = Vec::new();
-    let mut leaves: Vec<_> = (0..18u8)
+    let mut leaves: Vec<_> = (0..16u8)
         .map(|slot| SlotLeaf {
             slot,
             w1: ByteArray::new([0; W1_BYTES]),

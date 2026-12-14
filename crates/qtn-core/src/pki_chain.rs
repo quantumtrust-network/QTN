@@ -10,18 +10,17 @@
 //! - Preserves each revoked certificate's original RFC 5280 `revocationDate` on CRL regeneration.
 
 use crate::account_id::AccountId;
+use crate::chain_kernel::PresigCoordinator;
 use crate::csr::verify_and_extract_x509_cert_serial_and_pk;
-use crate::dkg::{run_distributed_keygen, PqKeyTranscript, ReplicaState};
+use crate::dkg::{run_distributed_keygen, PqKeyTranscript};
 use crate::mtc_plants::{
     cert_smt_key, CertLifecycleStatus, CertRegistryLedger, CtCertRecord, Hash256,
     DEFAULT_LEAF_VALIDITY_BLOCKS,
 };
+use crate::p2p_node::{try_spawn_replica_tcp_daemon_on, NetworkedP2pCluster};
 use crate::ring::{hedged_rng, subseed_rng, PK_BYTES, SIG_BYTES};
 use crate::shamir::{validate_signer_set, NodeId};
-use crate::signer::{
-    evaluate_single_slot_shares, replica_create_single_slot_share, ThresholdSignError,
-};
-use crate::stash::{NonceSamplingMode, PqPreSignatureStash, PRESIG_BUNDLE_SLOTS_V3};
+use crate::stash::PreSignatureBundlePublic;
 use crate::time_util::{
     leaf_validity_window, x509_offset_days_utc, DEFAULT_LEAF_VALIDITY_DAYS,
 };
@@ -37,7 +36,8 @@ use rand::{Rng, RngExt};
 use serde::{Deserialize, Serialize};
 use serde_bytes::{ByteArray, ByteBuf};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
 use zeroize::Zeroize;
 
 pub const DEFAULT_PUBLIC_CRL_URL: &str = "https://pki.quantumtrust.network/crl.pem";
@@ -269,35 +269,36 @@ pub struct IssuedPkiCertificate {
     pub winning_bundle_slot: usize,
 }
 
-/// Width (number of parallel nonce slots) of every pre-signature bundle.
-pub const PRESIG_BUNDLE_WIDTH: usize = 18;
+/// Width (number of parallel nonce slots) of every pre-signature bundle (`16` slots).
+pub const PRESIG_BUNDLE_WIDTH: usize = 16;
 /// Upper bound on pre-signature bundles consumed by ONE signing request before giving up.
-/// With `B = 18` slots the per-bundle all-reject probability is `~2%` (`ML-DSA-65` needs `~5.1`
-/// attempts per signature), so exhausting 32 bundles (`~10^-55`) only happens under a
-/// fault/attack — never loop forever while holding locks.
+/// With `B = 16` slots (`~19.63%` single-slot exact FIPS 204 acceptance -> `~97.0%` per-bundle
+/// success), exhausting 32 bundles (`~2.3e-49`) only happens under a fault/attack — never loop
+/// forever while holding locks.
 pub const MAX_THRESHOLD_SIGN_ATTEMPTS: usize = 32;
 
-/// In-process trusted-dealer threshold CA committee (devnet Root CA and simulations).
+/// Networked threshold CA committee backed by isolated replica TCP daemons (`T01`, `T02`).
 ///
-/// > **Trust model**: this struct holds EVERY replica share plus the dealer-side nonce generator in
-/// > a single process. It demonstrates the threshold signing math only; it does NOT provide
-/// > threshold security against compromise of the hosting process.
+/// Every replica share is moved into its own isolated TCP daemon on [`Self::bootstrap`]; this
+/// coordinator struct holds **zero** `ReplicaState` secret shares, **zero** nonce shares, and
+/// signs exclusively via dealerless replica-to-replica pre-signature + zero-rejected-`z`
+/// peer-MPC ceremonies over [`NetworkedP2pCluster`].
 pub struct ThresholdCaCommittee {
     pub name: String,
     pub transcript: PqKeyTranscript,
-    pub replicas: BTreeMap<NodeId, ReplicaState>,
+    pub p2p_cluster: Arc<NetworkedP2pCluster>,
     pub validator_auth_pks: BTreeMap<NodeId, [u8; PK_BYTES]>,
-    pub validator_auth_sks: BTreeMap<NodeId, [u8; ml_dsa_65::SK_LEN]>,
+    validator_auth_sks: BTreeMap<NodeId, [u8; ml_dsa_65::SK_LEN]>,
+    public_bundle_queue: VecDeque<PreSignatureBundlePublic>,
+    presig_holders: BTreeMap<u64, BTreeSet<NodeId>>,
     next_bundle_id: u64,
+    presig_bundles_generated: u64,
     pub dn: DistinguishedName,
     pub ski: [u8; 20],
-    /// Long-term secret mixed into every hedged nonce stream ([`hedged_rng`]).
-    nonce_secret: [u8; 32],
 }
 
 impl Drop for ThresholdCaCommittee {
     fn drop(&mut self) {
-        self.nonce_secret.zeroize();
         for sk in self.validator_auth_sks.values_mut() {
             sk.zeroize();
         }
@@ -312,9 +313,18 @@ impl ThresholdCaCommittee {
         dn: DistinguishedName,
         rng: &mut R,
     ) -> Self {
-        let (transcript, replicas) = run_distributed_keygen(name, threshold, num_parties, rng);
+        let (transcript, mut replicas) = run_distributed_keygen(name, threshold, num_parties, rng);
         let ski = compute_ski_20(&transcript.pk_bytes);
 
+        let mut coord_seed = [0u8; 32];
+        rng.fill(&mut coord_seed);
+        let (coord_pk, coord_sk) = ml_dsa_65::KG::keygen_from_seed(&coord_seed);
+        coord_seed.zeroize();
+        let coord_pk_bytes = coord_pk.into_bytes();
+        let coord_sk_bytes = coord_sk.into_bytes();
+
+        let mut node_addrs = BTreeMap::new();
+        let mut node_auth_pks = BTreeMap::new();
         let mut validator_auth_pks = BTreeMap::new();
         let mut validator_auth_sks = BTreeMap::new();
         for id in 1..=(num_parties as u32) {
@@ -324,20 +334,39 @@ impl ThresholdCaCommittee {
             seed.zeroize();
             validator_auth_pks.insert(id, pk.into_bytes());
             validator_auth_sks.insert(id, sk.into_bytes());
+
+            let rep_secret = replicas.remove(&id).expect("replica state");
+            let (sock, auth_pk) = try_spawn_replica_tcp_daemon_on(
+                "127.0.0.1:0",
+                transcript.clone(),
+                rep_secret,
+                None,
+                coord_pk_bytes,
+                None,
+            )
+            .expect("spawn isolated ThresholdCaCommittee replica TCP daemon");
+            node_addrs.insert(id, sock);
+            node_auth_pks.insert(id, auth_pk);
         }
-        let mut nonce_secret = [0u8; 32];
-        rng.fill(&mut nonce_secret);
+        assert!(replicas.is_empty());
+        let p2p_cluster = Arc::new(NetworkedP2pCluster::new(
+            node_addrs,
+            node_auth_pks,
+            coord_sk_bytes,
+        ));
 
         Self {
             name: name.to_string(),
             transcript,
-            replicas,
+            p2p_cluster,
             validator_auth_pks,
             validator_auth_sks,
+            public_bundle_queue: VecDeque::new(),
+            presig_holders: BTreeMap::new(),
             next_bundle_id: 1,
+            presig_bundles_generated: 0,
             dn,
             ski,
-            nonce_secret,
         }
     }
 
@@ -365,12 +394,8 @@ impl ThresholdCaCommittee {
         )
     }
 
-    /// Executes an in-process threshold `ML-DSA-65` signature over `msg` with context `ctx`.
-    ///
-    /// - Pre-signature nonces are ALWAYS drawn from a fresh [`hedged_rng`] (OS entropy mixed with
-    ///   the committee secret) — never from a caller-supplied or deterministic stream.
-    /// - Retries on FIPS 204 rejection are bounded by [`MAX_THRESHOLD_SIGN_ATTEMPTS`].
-    /// - Any identifiable-abort / input error aborts immediately (never retried).
+    /// Executes a threshold `ML-DSA-65` signature over `msg` with context `ctx` across isolated
+    /// replica TCP daemons (`0` coordinator secret shares, `0` pre-rejection `z_sum` exposure).
     pub fn threshold_sign(
         &mut self,
         signer_set: &[NodeId],
@@ -384,66 +409,24 @@ impl ThresholdCaCommittee {
             return Err("invalid threshold signing inputs".into());
         }
         validate_signer_set(signer_set, self.transcript.threshold)?;
-        if let Some(missing) = signer_set.iter().find(|id| !self.replicas.contains_key(id)) {
-            return Err(format!("signer {} is not a member of committee {}", missing, self.name));
+        if let Some(missing) = signer_set
+            .iter()
+            .find(|id| !self.p2p_cluster.node_addrs.contains_key(id))
+        {
+            return Err(format!(
+                "signer {} is not a member of committee {}",
+                missing, self.name
+            ));
         }
-        let min_dealers = (self.transcript.num_parties - self.transcript.threshold) + 1;
-        let mut nonce_rng = hedged_rng(&format!("{}/presig-nonce", self.name), &self.nonce_secret);
-        for _ in 0..MAX_THRESHOLD_SIGN_ATTEMPTS {
-            let bid = self.next_bundle_id;
-            self.next_bundle_id = self
-                .next_bundle_id
-                .checked_add(1)
-                .ok_or("bundle_id overflow")?;
-            let (pub_b, nonces_b) = PqPreSignatureStash::generate_bundle_with_id(
-                bid,
-                &self.transcript,
-                PRESIG_BUNDLE_SLOTS_V3,
-                NonceSamplingMode::MpcUniformDealerSum {
-                    num_dealers: min_dealers,
-                },
-                &mut nonce_rng,
-            );
-            for slot in 0..pub_b.bundle_width {
-                let shares: Vec<_> = signer_set
-                    .iter()
-                    .map(|&id| {
-                        replica_create_single_slot_share(
-                            &self.transcript,
-                            &self.replicas[&id],
-                            &pub_b,
-                            &nonces_b[&id],
-                            signer_set,
-                            slot,
-                            msg,
-                            ctx,
-                        )
-                    })
-                    .collect::<Result<_, _>>()
-                    .map_err(|e| format!("THRESHOLD_SIGN_ABORTED ({}): {:?}", self.name, e))?;
-                match evaluate_single_slot_shares(
-                    &self.transcript,
-                    &pub_b,
-                    signer_set,
-                    slot,
-                    &shares,
-                    None,
-                    Some(&self.replicas),
-                    Some(&nonces_b),
-                    msg,
-                    ctx,
-                ) {
-                    Ok(Some(done)) => return Ok((done.signature, done.winning_slot)),
-                    Ok(None) => continue,
-                    Err(ThresholdSignError::AllSlotsRejected { .. }) => break,
-                    Err(e) => return Err(format!("THRESHOLD_SIGN_ABORTED ({}): {:?}", self.name, e)),
-                }
-            }
-        }
-        Err(format!(
-            "THRESHOLD_SIGN_EXHAUSTED ({}): no accepted slot after {} pre-signature bundles",
-            self.name, MAX_THRESHOLD_SIGN_ATTEMPTS
-        ))
+        let mut coord = PresigCoordinator {
+            p2p_cluster: &self.p2p_cluster,
+            ica_transcript: &self.transcript,
+            public_bundle_queue: &mut self.public_bundle_queue,
+            presig_holders: &mut self.presig_holders,
+            next_bundle_id: &mut self.next_bundle_id,
+            presig_bundles_generated: &mut self.presig_bundles_generated,
+        };
+        coord.threshold_sign_with_ctx(signer_set, msg, ctx)
     }
 
     /// Threshold `ML-DSA-65` signature over an X.509 `TBSCertificate`/`TBSCertList`

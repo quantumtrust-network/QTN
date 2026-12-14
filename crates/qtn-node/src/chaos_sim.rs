@@ -2896,8 +2896,8 @@ mod tests {
             run_profile_p2_dkg_for_ids("qtn-v3-chaos-3of5", 2, 3, &committee_ids, &mut rng)
                 .unwrap();
         let pre = ProfileP2NoncePreprocessor::new(2);
-        let mut bundles = Vec::with_capacity(4);
-        for b_id in 501..=504u64 {
+        let mut bundles = Vec::with_capacity(8);
+        for b_id in 501..=508u64 {
             let out = pre
                 .generate_bundle_with_commitments(
                     b_id,
@@ -2925,7 +2925,7 @@ mod tests {
             1,
             &dkg.transcript,
             &dkg.replicas,
-            &bundles[0..2],
+            &bundles[0..3],
             &committee_ids,
             msg,
             ctx,
@@ -2951,52 +2951,71 @@ mod tests {
         // Poisoning -> `0` Secret / Rejected-`z` Leakage & Exact Attribution!
         // =====================================================================
         let active_quorum = [3u32, 4, 5];
+        let mut ident_seeds = BTreeMap::new();
+        let mut pks_for_verify = BTreeMap::new();
+        for &id in &active_quorum {
+            let s_auth = [id as u8 + 0x40; 32];
+            let s_kem = [id as u8 + 0x50; 64];
+            let ident =
+                qtn_mpc::aead_channel::MpcPeerPrivateIdentity::from_seeds(id, &s_auth, &s_kem);
+            pks_for_verify.insert(id, ident.auth_pk);
+            ident_seeds.insert(id, (s_auth, s_kem));
+        }
         let equiv_fault = OnlineFaultInjection {
             equivocating_nodes: BTreeSet::from([4u32]),
             ..Default::default()
         };
-        let (equiv_out, equiv_wal) = run_aead_online_sign_attempt(
-            "qtn-v3-chaos",
-            1,
-            0,
-            &dkg.transcript,
-            &dkg.replicas,
-            &bundles[2].0,
-            &bundles[2].1,
-            &active_quorum,
-            msg,
-            ctx,
-            &equiv_fault,
-            Duration::from_millis(200),
-            Duration::ZERO,
-        )
-        .unwrap();
-        // Zero `OpenWinnerSlot` WAL event -> `0` winning or rejected `z` shares ever opened!
-        assert!(equiv_wal.values().all(|events| !events
-            .iter()
-            .any(|ev| matches!(ev, qtn_mpc::OnlineWalEvent::OpenWinnerSlot { .. }))));
-        let SignAttemptOutcome::Dispute(ThresholdDisputeEvidence::Equivocation {
-            culprit: eq_culprit,
-            frame_a,
-            frame_b,
-        }) = equiv_out
-        else {
-            panic!("expected Equivocation dispute evidence, got {equiv_out:?}");
-        };
+        let mut equiv_evidence = None;
+        for (attempt_idx, (pub_b, sh_b)) in bundles[3..7].iter().enumerate() {
+            let equiv_idents: BTreeMap<_, _> = active_quorum
+                .iter()
+                .map(|&id| {
+                    let (sa, sk) = ident_seeds[&id];
+                    (
+                        id,
+                        qtn_mpc::aead_channel::MpcPeerPrivateIdentity::from_seeds(id, &sa, &sk),
+                    )
+                })
+                .collect();
+            let (equiv_out, equiv_wal) =
+                qtn_mpc::online::run_aead_online_sign_attempt_with_identities(
+                    "qtn-v3-chaos",
+                    1,
+                    attempt_idx as u8,
+                    &dkg.transcript,
+                    &dkg.replicas,
+                    pub_b,
+                    sh_b,
+                    &active_quorum,
+                    Some(equiv_idents),
+                    msg,
+                    ctx,
+                    &equiv_fault,
+                    Duration::from_millis(200),
+                    Duration::ZERO,
+                )
+                .unwrap();
+            // Zero `OpenWinnerSlot` WAL event -> `0` winning or rejected `z` shares ever opened!
+            assert!(equiv_wal.values().all(|events| !events
+                .iter()
+                .any(|ev| matches!(ev, qtn_mpc::OnlineWalEvent::OpenWinnerSlot { .. }))));
+            match equiv_out {
+                SignAttemptOutcome::AllSlotsRejected { .. } => continue,
+                SignAttemptOutcome::Dispute(ThresholdDisputeEvidence::Equivocation {
+                    culprit,
+                    frame_a,
+                    frame_b,
+                }) => {
+                    equiv_evidence = Some((culprit, frame_a, frame_b));
+                    break;
+                }
+                other => panic!("expected Equivocation dispute evidence, got {other:?}"),
+            }
+        }
+        let (eq_culprit, frame_a, frame_b) =
+            equiv_evidence.expect("expected Equivocation across 4 independent 16-slot bundles");
         assert_eq!(eq_culprit, 4);
         assert_ne!(frame_a.payload_sha3, frame_b.payload_sha3);
-        let mut pks_for_verify = BTreeMap::new();
-        for &id in &active_quorum {
-            let mut ds = [0u8; 32];
-            ds[0..4].copy_from_slice(&id.to_le_bytes());
-            ds[4..12].copy_from_slice(&1u64.to_le_bytes());
-            ds[15] = 0x77;
-            let mut ks = [0u8; 64];
-            ks[0..4].copy_from_slice(&id.to_le_bytes());
-            ks[32..40].copy_from_slice(&1u64.to_le_bytes());
-            let ident = qtn_mpc::aead_channel::MpcPeerPrivateIdentity::from_seeds(id, &ds, &ks);
-            pks_for_verify.insert(id, ident.auth_pk);
-        }
         assert_eq!(
             verify_broadcast_equivocation_evidence(&frame_a, &frame_b, &pks_for_verify),
             Some(4)
@@ -3012,8 +3031,8 @@ mod tests {
             0,
             &dkg.transcript,
             &dkg.replicas,
-            &bundles[3].0,
-            &bundles[3].1,
+            &bundles[7].0,
+            &bundles[7].1,
             &active_quorum,
             msg,
             ctx,

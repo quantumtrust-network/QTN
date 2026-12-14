@@ -26,22 +26,46 @@ pub const ESC_CHECK_ROWS: usize = 128;
 /// Carry-mask bit-width blinding each integer subset sum (`2^15 = 32,768 >> B`, `< Q_MLDSA = 8,380,417`).
 pub const ESC_CARRY_MASK_BITS: usize = 15;
 
-/// Accounting report emitted by [`generate_esc_dabits`] to verify the `~4.2` triples/daBit budget.
+/// Full accounting report emitted by [`LocalMpcParticipant::dabits_esc`], separating core
+/// arithmetic XOR folding triples (`fq6_triples_used = d * len`) from total end-to-end resource
+/// consumption (`total_fq6_triples_used`, `total_binary_triples_used`, `vss_deals_executed`, and
+/// `carry_mask_bits_dealt`, `A04`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EscDaBitMetrics {
     pub dabits_produced: usize,
     pub dealers_combined: usize,
+    /// Core arithmetic XOR-folding `Fq6` triples (`d * dabits_produced`).
     pub fq6_triples_used: usize,
+    /// Core `Binary` SPDZ MAC authentication products (`dabits_produced`).
     pub binary_triples_used: usize,
+    /// Total `Fq6` multiplications/triples including final SPDZ MAC authentication (`(d + 1) * len`).
+    pub total_fq6_triples_used: usize,
+    /// Total `Binary` multiplications/triples including SPDZ MAC authentication (`len`).
+    pub total_binary_triples_used: usize,
+    /// Total carry-mask bits dealt across active dealers for the `128`-row KOS19 parity check.
+    pub carry_mask_bits_dealt: usize,
+    /// Total checked VSS batch deals (`a_rows` + `b_rows`).
+    pub vss_deals_executed: usize,
+    /// Number of protocol exchange rounds consumed by this `dabits_esc` invocation.
+    pub rounds_consumed: u64,
 }
 
 impl EscDaBitMetrics {
-    /// Amortized $\mathbb{F}_{q^6}$ triples consumed per output `daBit` (excluding the 1 final SPDZ MAC tag).
+    /// Core folding $\mathbb{F}_{q^6}$ triples per output `daBit` (`x100`, excluding SPDZ MAC tag).
     pub fn core_fq6_triples_per_dabit_x100(&self) -> usize {
         if self.dabits_produced == 0 {
             0
         } else {
             (self.fq6_triples_used * 100) / self.dabits_produced
+        }
+    }
+
+    /// End-to-end total $\mathbb{F}_{q^6}$ triples per output `daBit` (`x100`, including SPDZ MAC tag).
+    pub fn total_fq6_triples_per_dabit_x100(&self) -> usize {
+        if self.dabits_produced == 0 {
+            0
+        } else {
+            (self.total_fq6_triples_used * 100) / self.dabits_produced
         }
     }
 }
@@ -69,6 +93,7 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
         if len == 0 || len > 2048 {
             return Err("INVALID_ESC_DABIT_BATCH_LEN".into());
         }
+        let round_before = self.round;
         let d = self.degree_f();
         let num_dealers = d + 1;
         let mask_bits_per_dealer = ESC_CHECK_ROWS * ESC_CARRY_MASK_BITS;
@@ -212,6 +237,11 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
             dealers_combined: num_dealers,
             fq6_triples_used: core_fq6_triples,
             binary_triples_used: len,
+            total_fq6_triples_used: core_fq6_triples + len,
+            total_binary_triples_used: len,
+            carry_mask_bits_dealt: num_dealers * mask_bits_per_dealer,
+            vss_deals_executed: 2 * total_per_dealer,
+            rounds_consumed: self.round.saturating_sub(round_before),
         };
         Ok((dabits, metrics))
     }
@@ -244,8 +274,16 @@ mod tests {
                 let (dabits, metrics) = p.dabits_esc(256, alpha, beta).unwrap();
                 assert_eq!(metrics.dabits_produced, 256);
                 assert_eq!(metrics.dealers_combined, f + 1);
-                // Core folding triples = `f * len` (`2.0` at f=2, `4.0` at f=4 — `<= 4.2`!).
+                // Core folding triples = `f * len` (`2.0` at f=2, `4.0` at f=4), and total end-to-end
+                // `Fq6` triples (including SPDZ MAC authentication) = `(f + 1) * len` (`A04`).
                 assert_eq!(metrics.fq6_triples_used, f * 256);
+                assert_eq!(metrics.total_fq6_triples_used, (f + 1) * 256);
+                assert_eq!(metrics.total_binary_triples_used, 256);
+                assert_eq!(
+                    metrics.carry_mask_bits_dealt,
+                    (f + 1) * ESC_CHECK_ROWS * ESC_CARRY_MASK_BITS
+                );
+                assert!(metrics.rounds_consumed > 0);
 
                 let (arith, bin): (Vec<_>, Vec<_>) =
                     dabits.into_iter().map(DaBit::into_parts).unzip();

@@ -37,7 +37,7 @@ use crate::chain_kernel::{
     acct_state_key, block_base_emission_uqtn, derive_account_id,
     validate_vetkd_identity_suffix, validate_vetkd_request, AccountId,
     ChainLedgerSnapshot, CosePasskeyAlg, FaucetAccountOpening, GatewayFeeReceipt,
-    GatewayOperation, PasskeyCredential, QuantumTrustChain, SignedPasskeyTx,
+    GatewayOperation, PasskeyCredential, PresigCoordinator, QuantumTrustChain, SignedPasskeyTx,
     SystemPrimitivePayload, BURN_RECYCLE_BPS,
     EMISSION_DECAY_STEP_BLOCKS, EPOCH_BLOCKS, GAS_COST_LIGHT_STATE, GAS_COST_MTC_ENTRY,
     GAS_COST_MTC_SHORTLIVED, GAS_COST_PQ_VETKD, GAS_COST_REVOCATION, GAS_COST_THRESHOLD_X509,
@@ -47,7 +47,12 @@ use crate::chain_kernel::{
     POOL_SHARE_SIGNER_BPS, POOL_SHARE_TREASURY_BPS, POOL_SHARE_VALIDATOR_BPS,
     TAIL_BLOCK_REWARD_UQTN, TREASURY_POOL_MAX_BPS,
 };
+use crate::committee::{
+    compute_mldsa_share_commitment, mldsa_share_from_u64, mldsa_share_to_u64,
+    vetkd_share_from_vault_bytes, vetkd_share_to_vault_bytes, ThresholdKeySlot,
+};
 use crate::csr::{parse_and_verify_mldsa65_csr, verify_and_extract_x509_cert_serial_and_pk};
+use crate::dkg::{run_distributed_keygen, PqKeyTranscript, ReplicaState};
 use crate::system_ops::SystemOp;
 use crate::fast_plane::{
     ConsensusBlockSignature, ConsensusPurpose, ConsensusSession, FastConsensusPlane,
@@ -62,38 +67,47 @@ use crate::mtc_plants::{
     build_unsigned_mtc_ca_certificate_der, cert_smt_key, encode_mtc_serial,
     extract_mtc_x509_serial_and_mldsa65_pk, mtc_leaf_hash, mth_from_leaf_hashes,
     sign_cosigned_subtree_mldsa65, verify_mtc_certificate, verify_subtree_consistency_proof,
-    CertLifecycleStatus, CosignedSubtree, CtCertRecord, Hash256, MtcCaCertificateParams,
-    MtcCaTrack, MtcCosignerPolicy, MtcCosignerSigAlg, MtcCosignature, MtcLogEntry,
-    MtcLogEntryPayload, MtcVerifierContext, RevokedSerialRange, TbsCertLogEntryParams,
+    CertLifecycleStatus, CertRegistryLedger, CosignedSubtree, CtCertRecord, Hash256,
+    MtcCaCertificateParams, MtcCaTrack, MtcCosignerPolicy, MtcCosignerSigAlg, MtcCosignature,
+    MtcLogEntry, MtcLogEntryPayload, MtcVerifierContext, RevokedSerialRange, TbsCertLogEntryParams,
     TbsCertificateLogEntry, TrustAnchorId, TrustedCosignerKey, CHROME_CQRP_SHORTLIVED_BLOCKS,
     DEFAULT_LEAF_VALIDITY_BLOCKS, DER_ALG_ID_ML_DSA_65, EMPTY_TREE_SHA256, MTC_MAX_SERIAL,
     MTC_MIN_SERIAL, QTN_DEFAULT_PEN,
 };
 use crate::p2p_node::{
-    check_caa_issuance, is_safe_acme_dns_identifier, system_dns_resolver,
-    NetworkedP2pCluster, SignedNodeAcmeAttestation, CAA_ISSUER_DOMAIN,
-    GATEWAY_VETKD_SESSION_NAMESPACE, VETKD_BASE_SESSION_LIMIT,
+    check_caa_issuance, is_safe_acme_dns_identifier, load_wal_tombstones, system_dns_resolver,
+    try_spawn_replica_tcp_daemon_with_identity_on, NetworkedP2pCluster, ReplicaTransportIdentity,
+    SignedNodeAcmeAttestation, CAA_ISSUER_DOMAIN, GATEWAY_VETKD_SESSION_NAMESPACE,
+    VETKD_BASE_SESSION_LIMIT,
 };
-use crate::pki_chain::{PkiBlockHeader, QuantumTrustPkiBlockchain, ThresholdCaCommittee};
+use crate::pki_chain::{
+    GenesisCertificates, PkiBlockHeader, QuantumTrustPkiBlockchain, DEFAULT_PUBLIC_ROOT_CRL_URL,
+};
 use crate::pq_vetkd::{
-    run_pq_vetkd_dkg, PqTransportPublicKey, PqVetKdCiphertext, VetKdIdentityScope,
+    run_pq_vetkd_dkg, PqTransportPublicKey, PqVetKdCiphertext, VetKdIbeMasterPublicKeyV3,
+    VetKdIdentityScope,
 };
-use crate::ring::{ct_eq_bytes, derive_subseed, os_seeded_rng, subseed_rng, PK_BYTES, SIG_BYTES};
-use crate::shamir::{setup_pairwise_prf_network, NodeId};
+use crate::ring::{
+    compute_tr, ct_eq_bytes, derive_subseed, expand_a, hedged_rng, os_seeded_rng, pk_encode,
+    power2round_vec, subseed_rng, Poly, K, PK_BYTES, Q, SIG_BYTES,
+};
+use crate::shamir::{setup_pairwise_prf_network, NodeId, PairwisePrfBook};
+use crate::stash::PreSignatureBundlePublic;
 use crate::state_delta::{cert_state_key, prove_standalone_v8_state_key, V8StateProof};
 use crate::storage::{
-    load_compact_cbor_if_exists, load_or_create_devnet_keystore, persist_genesis_certificates,
-    replica_wal_path, save_compact_cbor_atomic, state_snapshot_path, DevnetKeystoreFile,
-    STORAGE_SCHEMA_VERSION,
+    committee_transcripts_path, load_cbor_if_exists, load_compact_cbor_if_exists,
+    load_or_create_devnet_keystore, persist_genesis_certificates, replica_vault_path,
+    replica_wal_path, root_replica_wal_path, save_cbor_atomic, save_compact_cbor_atomic,
+    state_snapshot_path, DevnetKeystoreFile, STORAGE_SCHEMA_VERSION,
 };
 use crate::time_util::{
     compute_ari_window_rfc3339, format_rfc3339_from_unix, format_x509_time_from_unix,
-    leaf_validity_window, parse_x509_time, unix_now_secs, x509_now_utc,
+    leaf_validity_window, parse_x509_time, unix_now_secs, x509_now_utc, x509_offset_days_utc,
     DEFAULT_LEAF_VALIDITY_DAYS, SHORTLIVED_LEAF_VALIDITY_DAYS,
 };
 use crate::x509::{
     assemble_x509_certificate_der, assemble_x509_crl_der, build_tbs_certificate_der,
-    build_tbs_crl_der, encode_spki_ml_dsa_65, generate_random_serial_16, to_pem,
+    build_tbs_crl_der, compute_ski_20, encode_spki_ml_dsa_65, generate_random_serial_16, to_pem,
     validate_subscriber_revocation_reason, CertProfile, DistinguishedName, RevokedEntry,
     TbsCertParams,
 };
@@ -1179,9 +1193,15 @@ pub struct AcmeGatewayState {
     /// **Single source of truth** for the PoS-BFT ledger, accounts, pure-BME `Gas`, SMT-CT tree,
     /// `43-of-64` consensus plane, `13`-node P2P TCP cluster, `PQ-vetKD` MPK, and pre-sig stash!
     pub chain: QuantumTrustChain,
-    /// Devnet Root CA committee kept in-process ONLY so `latest_mtc_tree_head` rolls automatically
-    /// after every issuance/revocation (production uses remote offline/HSM root window ceremonies).
-    root_ca: Box<ThresholdCaCommittee>,
+    /// Isolated `11-of-16` Root CA P2P TCP cluster (`0` in-process secret shares on the gateway, `T01`).
+    pub root_p2p_cluster: Arc<NetworkedP2pCluster>,
+    pub root_transcript: PqKeyTranscript,
+    pub root_dn: DistinguishedName,
+    pub root_ski: [u8; 20],
+    root_bundle_queue: VecDeque<PreSignatureBundlePublic>,
+    root_presig_holders: BTreeMap<u64, BTreeSet<NodeId>>,
+    root_next_bundle_id: u64,
+    root_presig_generated: u64,
     pub root_pk_bytes: [u8; PK_BYTES],
     /// Track A (`<PEN>.1`) and Track B (`<PEN>.2`) RFC 9925 unsigned MTC CA Trust Anchor DERs.
     pub mtc_track_a_ca_der: Vec<u8>,
@@ -1491,11 +1511,12 @@ impl AcmeGatewayState {
     }
 
     /// Signs the Root CA's CRL: every revoked SMT-CT record issued by the Root (i.e. CA
-    /// certificates, keyed `cert_smt_key(root_ski, serial)`).
+    /// certificates, keyed `cert_smt_key(root_ski, serial)`), executed across the isolated
+    /// `11-of-16` `root_p2p_cluster` TCP replica daemons (`0` secret shares on the gateway, `T01`).
     fn rebuild_and_sign_root_crl(&mut self) -> Result<(), String> {
         let this_unix = unix_now_secs();
         let this_update_utc = format_x509_time_from_unix(this_unix);
-        let root_ski = self.root_ca.ski;
+        let root_ski = self.root_ski;
         let revoked_entries: Vec<RevokedEntry> = self
             .chain
             .cert_registry
@@ -1519,15 +1540,23 @@ impl AcmeGatewayState {
             .collect();
         let crl_number = self.next_crl_number();
         let tbs_crl = build_tbs_crl_der(
-            &self.root_ca.dn,
+            &self.root_dn,
             &root_ski,
             &this_update_utc,
             &format_x509_time_from_unix(this_unix + CRL_VALIDITY_DAYS * 86_400),
             crl_number,
             &revoked_entries,
         );
-        let root_quorum: Vec<NodeId> = (1..=self.root_ca.transcript.threshold as u32).collect();
-        let (sig, _) = self.root_ca.threshold_sign_x509_tbs(&root_quorum, &tbs_crl)?;
+        let root_quorum: Vec<NodeId> = (1..=self.root_transcript.threshold as u32).collect();
+        let mut root_coord = PresigCoordinator {
+            p2p_cluster: &self.root_p2p_cluster,
+            ica_transcript: &self.root_transcript,
+            public_bundle_queue: &mut self.root_bundle_queue,
+            presig_holders: &mut self.root_presig_holders,
+            next_bundle_id: &mut self.root_next_bundle_id,
+            presig_bundles_generated: &mut self.root_presig_generated,
+        };
+        let (sig, _) = root_coord.threshold_sign(&root_quorum, &tbs_crl)?;
         self.latest_root_crl_der = assemble_x509_crl_der(&tbs_crl, &sig);
         self.root_crl_this_update_unix = this_unix;
         Ok(())
@@ -1786,16 +1815,482 @@ pub fn start_networked_qtn_acme_cluster(
     (addr, st)
 }
 
-/// Launches the full `v0.5.0` Unified ACME v2 + 13-Node CBOR/`COSE_Sign1` P2P Cluster + Chain RPC.
-/// If `config.data_dir` is set, reloads keys, WAL tombstones, and canonical CBOR state snapshot!
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+struct PersistedCommitteeTranscriptCbor {
+    #[cbor(key = 1)]
+    key_id: String,
+    #[cbor(key = 2)]
+    key_slot_tag: u8,
+    #[cbor(key = 3)]
+    threshold: usize,
+    #[cbor(key = 4)]
+    num_parties: usize,
+    #[cbor(key = 5)]
+    dealer_count: usize,
+    #[cbor(key = 6)]
+    generation: u64,
+    #[cbor(key = 7)]
+    rho: ByteArray<32>,
+    #[cbor(key = 8)]
+    t_full_coeffs: Vec<u64>,
+    #[cbor(key = 9)]
+    pk_bytes: ByteArray<PK_BYTES>,
+    #[cbor(key = 10)]
+    s1_poseidon_commitments: BTreeMap<NodeId, ByteArray<32>>,
+}
+
+impl PersistedCommitteeTranscriptCbor {
+    fn from_native(tr: &PqKeyTranscript) -> Self {
+        let mut t_full_coeffs = Vec::with_capacity(K * 256);
+        for poly in &tr.t_full {
+            for &c in &poly.0 {
+                t_full_coeffs.push(crate::ring::mod_q(c as i64) as u64);
+            }
+        }
+        Self {
+            key_id: tr.key_id.clone(),
+            key_slot_tag: tr.key_slot_tag,
+            threshold: tr.threshold,
+            num_parties: tr.num_parties,
+            dealer_count: tr.dealer_count,
+            generation: tr.generation,
+            rho: ByteArray::new(tr.rho),
+            t_full_coeffs,
+            pk_bytes: ByteArray::new(tr.pk_bytes),
+            s1_poseidon_commitments: tr
+                .s1_poseidon_commitments
+                .iter()
+                .map(|(&id, &com)| (id, ByteArray::new(com)))
+                .collect(),
+        }
+    }
+
+    fn try_into_native(self) -> Result<PqKeyTranscript, String> {
+        if self.t_full_coeffs.len() != K * 256 || self.t_full_coeffs.iter().any(|&c| c >= Q as u64) {
+            return Err("CORRUPT_COMMITTEE_TRANSCRIPT: invalid t_full_coeffs".into());
+        }
+        let t_full: [Poly; K] = core::array::from_fn(|k| {
+            Poly(core::array::from_fn(|i| self.t_full_coeffs[k * 256 + i] as i32))
+        });
+        let rho = *self.rho;
+        let (t1, t0) = power2round_vec(&t_full);
+        let pk_bytes = pk_encode(&rho, &t1);
+        if pk_bytes != *self.pk_bytes {
+            return Err("CORRUPT_COMMITTEE_TRANSCRIPT: pk_bytes mismatch".into());
+        }
+        let tr = compute_tr(&pk_bytes);
+        let a_hat = expand_a(&rho);
+        Ok(PqKeyTranscript {
+            key_id: self.key_id,
+            key_slot_tag: self.key_slot_tag,
+            threshold: self.threshold,
+            num_parties: self.num_parties,
+            dealer_count: self.dealer_count,
+            generation: self.generation,
+            rho,
+            a_hat,
+            t_full,
+            t1,
+            t0,
+            pk_bytes,
+            tr,
+            s1_poseidon_commitments: self
+                .s1_poseidon_commitments
+                .into_iter()
+                .map(|(id, com)| (id, *com))
+                .collect(),
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+struct PersistedCommitteeDirectoryCbor {
+    #[cbor(key = 1)]
+    schema_version: u32,
+    #[cbor(key = 2)]
+    root_transcript: PersistedCommitteeTranscriptCbor,
+    #[cbor(key = 3)]
+    ica_transcript: PersistedCommitteeTranscriptCbor,
+    #[cbor(key = 4)]
+    vetkd_mpk: VetKdIbeMasterPublicKeyV3,
+    #[cbor(key = 5)]
+    vetkd_epoch: u64,
+    #[cbor(key = 6)]
+    vetkd_anchor_comms: BTreeMap<NodeId, ByteArray<32>>,
+}
+
+/// Per-replica isolated `0o600` vault file (`<data_dir>/replicas/{root,ica}-replica-{id}.cbor`,
+/// `T01`). Holds strictly ONE replica's own key share + transport identity (`Zeroize` on drop).
+#[derive(Clone, PartialEq, Eq, Cbor)]
+struct PersistedLocalReplicaVaultCbor {
+    #[cbor(key = 1)]
+    schema_version: u32,
+    #[cbor(key = 2)]
+    node_id: NodeId,
+    #[cbor(key = 3)]
+    key_slot_tag: u8,
+    #[cbor(key = 4)]
+    generation: u64,
+    #[cbor(key = 5)]
+    auth_pk_bytes: ByteArray<PK_BYTES>,
+    #[cbor(key = 6)]
+    auth_sk_bytes: ByteBuf,
+    #[cbor(key = 7)]
+    kem_ek_bytes: ByteBuf,
+    #[cbor(key = 8)]
+    kem_dk_bytes: ByteBuf,
+    #[cbor(key = 9)]
+    s1_share_coeffs: Vec<u64>,
+    #[cbor(key = 10)]
+    s1_salt: ByteArray<32>,
+    #[cbor(key = 11)]
+    mldsa_pairwise_seeds: BTreeMap<NodeId, ByteArray<32>>,
+    #[cbor(key = 12)]
+    vetkd_mp12_payload: Option<ByteBuf>,
+    #[cbor(key = 13)]
+    vetkd_pairwise_seeds: BTreeMap<NodeId, ByteArray<32>>,
+}
+
+impl Drop for PersistedLocalReplicaVaultCbor {
+    fn drop(&mut self) {
+        self.auth_sk_bytes.as_mut().zeroize();
+        self.kem_dk_bytes.as_mut().zeroize();
+        self.s1_share_coeffs.zeroize();
+        (*self.s1_salt).zeroize();
+        for s in self.mldsa_pairwise_seeds.values_mut() {
+            (**s).zeroize();
+        }
+        if let Some(ref mut raw) = self.vetkd_mp12_payload {
+            raw.as_mut().zeroize();
+        }
+        for s in self.vetkd_pairwise_seeds.values_mut() {
+            (**s).zeroize();
+        }
+    }
+}
+
+impl PersistedLocalReplicaVaultCbor {
+    fn from_native(
+        key_slot_tag: u8,
+        generation: u64,
+        rep: &ReplicaState,
+        identity: &ReplicaTransportIdentity,
+        vetkd: Option<&crate::pq_vetkd::ReplicaVetKdShare>,
+    ) -> Self {
+        let (vetkd_mp12_payload, vetkd_pairwise_seeds) = match vetkd {
+            Some(vs) => {
+                let mut raw = vetkd_share_to_vault_bytes(vs);
+                let payload = ByteBuf::from(std::mem::take(&mut *raw));
+                let seeds = vs
+                    .prf_book
+                    .peer_seeds
+                    .iter()
+                    .map(|(&peer, &s)| (peer, ByteArray::new(s)))
+                    .collect();
+                (Some(payload), seeds)
+            }
+            None => (None, BTreeMap::new()),
+        };
+        Self {
+            schema_version: STORAGE_SCHEMA_VERSION,
+            node_id: rep.node_id,
+            key_slot_tag,
+            generation,
+            auth_pk_bytes: ByteArray::new(identity.auth_pk_bytes),
+            auth_sk_bytes: ByteBuf::from(identity.auth_sk_bytes.to_vec()),
+            kem_ek_bytes: ByteBuf::from(identity.kem_ek_bytes.to_vec()),
+            kem_dk_bytes: ByteBuf::from(identity.kem_dk_bytes.to_vec()),
+            s1_share_coeffs: mldsa_share_to_u64(&rep.s1_share),
+            s1_salt: ByteArray::new(rep.s1_salt),
+            mldsa_pairwise_seeds: rep
+                .prf_book
+                .peer_seeds
+                .iter()
+                .map(|(&peer, &s)| (peer, ByteArray::new(s)))
+                .collect(),
+            vetkd_mp12_payload,
+            vetkd_pairwise_seeds,
+        }
+    }
+
+    fn into_verified_native(
+        self,
+        expected_node_id: NodeId,
+        expected_slot: ThresholdKeySlot,
+        transcript: &PqKeyTranscript,
+        vetkd_opt: Option<(&VetKdIbeMasterPublicKeyV3, u64, &[u8; 32])>,
+    ) -> Result<
+        (
+            ReplicaState,
+            ReplicaTransportIdentity,
+            Option<crate::pq_vetkd::ReplicaVetKdShare>,
+        ),
+        String,
+    > {
+        if self.schema_version != STORAGE_SCHEMA_VERSION {
+            return Err(format!(
+                "unsupported replica vault schema_version {} (expected {})",
+                self.schema_version, STORAGE_SCHEMA_VERSION
+            ));
+        }
+        if self.node_id != expected_node_id
+            || self.key_slot_tag != expected_slot.tag_byte()
+            || self.generation != transcript.generation
+        {
+            return Err(format!(
+                "REPLICA_VAULT_HEADER_MISMATCH for node #{}",
+                expected_node_id
+            ));
+        }
+        let auth_sk_bytes: [u8; ml_dsa_65::SK_LEN] = self
+            .auth_sk_bytes
+            .as_slice()
+            .try_into()
+            .map_err(|_| "REPLICA_VAULT_CORRUPT: invalid auth_sk length".to_string())?;
+        let kem_ek_bytes: [u8; qtn_zk::ML_KEM_768_EK_BYTES] = self
+            .kem_ek_bytes
+            .as_slice()
+            .try_into()
+            .map_err(|_| "REPLICA_VAULT_CORRUPT: invalid kem_ek length".to_string())?;
+        let kem_dk_bytes: [u8; qtn_zk::ML_KEM_768_DK_BYTES] = self
+            .kem_dk_bytes
+            .as_slice()
+            .try_into()
+            .map_err(|_| "REPLICA_VAULT_CORRUPT: invalid kem_dk length".to_string())?;
+        let s1_share = mldsa_share_from_u64(&self.s1_share_coeffs)?;
+        let s1_salt = *self.s1_salt;
+        let actual_com = compute_mldsa_share_commitment(
+            expected_slot,
+            self.generation,
+            expected_node_id,
+            &s1_share,
+            &s1_salt,
+        )?;
+        let expected_com = transcript
+            .s1_poseidon_commitments
+            .get(&expected_node_id)
+            .ok_or_else(|| format!("missing commitment for replica #{expected_node_id}"))?;
+        if !ct_eq_bytes(&actual_com, expected_com) {
+            return Err(format!(
+                "REPLICA_VAULT_COMMITMENT_MISMATCH for replica #{}",
+                expected_node_id
+            ));
+        }
+        let rep = ReplicaState {
+            node_id: expected_node_id,
+            s1_share,
+            s1_salt,
+            prf_book: PairwisePrfBook {
+                peer_seeds: self
+                    .mldsa_pairwise_seeds
+                    .iter()
+                    .map(|(&peer, s)| (peer, **s))
+                    .collect(),
+            },
+        };
+        let identity = ReplicaTransportIdentity {
+            auth_pk_bytes: *self.auth_pk_bytes,
+            auth_sk_bytes,
+            kem_ek_bytes,
+            kem_dk_bytes,
+        };
+        let vetkd_share = match vetkd_opt {
+            Some((mpk, vet_epoch, expected_anchor)) => {
+                let raw = self
+                    .vetkd_mp12_payload
+                    .as_ref()
+                    .ok_or_else(|| "REPLICA_VAULT_MISSING_VETKD_PAYLOAD".to_string())?;
+                let prf = PairwisePrfBook {
+                    peer_seeds: self
+                        .vetkd_pairwise_seeds
+                        .iter()
+                        .map(|(&peer, s)| (peer, **s))
+                        .collect(),
+                };
+                let vs = vetkd_share_from_vault_bytes(
+                    expected_node_id,
+                    vet_epoch,
+                    mpk,
+                    raw.as_slice(),
+                    prf,
+                )?;
+                let anchor_com = vs
+                    .public_anchor
+                    .anchor_commitment(vet_epoch, expected_node_id)?;
+                if !ct_eq_bytes(&anchor_com, expected_anchor) {
+                    return Err(format!(
+                        "REPLICA_VAULT_VETKD_ANCHOR_MISMATCH for replica #{}",
+                        expected_node_id
+                    ));
+                }
+                Some(vs)
+            }
+            None => None,
+        };
+        Ok((rep, identity, vetkd_share))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_or_restore_genesis_registry(
+    root_dn: &DistinguishedName,
+    root_ski: &[u8; 20],
+    root_transcript: &PqKeyTranscript,
+    ica_dn: &DistinguishedName,
+    ica_transcript: &PqKeyTranscript,
+    persisted: Option<&GenesisCertificates>,
+    root_p2p_cluster: &Arc<NetworkedP2pCluster>,
+    root_bundle_queue: &mut VecDeque<PreSignatureBundlePublic>,
+    root_presig_holders: &mut BTreeMap<u64, BTreeSet<NodeId>>,
+    root_next_bundle_id: &mut u64,
+    root_presig_generated: &mut u64,
+) -> Result<(CertRegistryLedger, Vec<PkiBlockHeader>, GenesisCertificates), String> {
+    let (root_cert_der, ica_cert_der, root_serial, ica_serial) = match persisted {
+        Some(certs) => {
+            let root_pk = root_transcript.pk_bytes;
+            let (rs, r_sub_pk) =
+                verify_and_extract_x509_cert_serial_and_pk(&certs.root_cert_der, &root_pk)
+                    .map_err(|e| format!("persisted Root CA certificate rejected: {e}"))?;
+            if r_sub_pk != root_pk {
+                return Err(
+                    "persisted Root CA certificate does not match the Root committee key".into(),
+                );
+            }
+            let (is, i_sub_pk) =
+                verify_and_extract_x509_cert_serial_and_pk(&certs.ica_cert_der, &root_pk)
+                    .map_err(|e| format!("persisted Issuing CA certificate rejected: {e}"))?;
+            if i_sub_pk != ica_transcript.pk_bytes {
+                return Err(
+                    "persisted Issuing CA certificate does not match the ICA committee key".into(),
+                );
+            }
+            (
+                certs.root_cert_der.clone(),
+                certs.ica_cert_der.clone(),
+                rs,
+                is,
+            )
+        }
+        None => {
+            let mut serial_rng = hedged_rng("pki/genesis-serials", &[]);
+            let rs = generate_random_serial_16(&mut serial_rng);
+            let is = generate_random_serial_16(&mut serial_rng);
+            let ca_not_before = x509_offset_days_utc(-1);
+            let root_not_after = x509_offset_days_utc(10 * 365);
+            let ica_not_after = x509_offset_days_utc(5 * 365);
+
+            let root_tbs = build_tbs_certificate_der(&TbsCertParams {
+                serial_be: rs.clone(),
+                issuer: root_dn.clone(),
+                subject: root_dn.clone(),
+                not_before_utc: ca_not_before.clone(),
+                not_after_utc: root_not_after,
+                subject_pk: root_transcript.pk_bytes,
+                issuer_ski: *root_ski,
+                profile: CertProfile::RootCa { path_len: 1 },
+                dns_sans: vec![],
+                email_sans: vec![],
+                uri_sans: vec![],
+                crl_dp_url: None,
+                ca_issuers_url: None,
+            });
+            let ica_tbs = build_tbs_certificate_der(&TbsCertParams {
+                serial_be: is.clone(),
+                issuer: root_dn.clone(),
+                subject: ica_dn.clone(),
+                not_before_utc: ca_not_before,
+                not_after_utc: ica_not_after,
+                subject_pk: ica_transcript.pk_bytes,
+                issuer_ski: *root_ski,
+                profile: CertProfile::IntermediateCa { path_len: 0 },
+                dns_sans: vec![],
+                email_sans: vec![],
+                uri_sans: vec![],
+                crl_dp_url: Some(DEFAULT_PUBLIC_ROOT_CRL_URL.to_string()),
+                ca_issuers_url: None,
+            });
+
+            let root_quorum: Vec<NodeId> = (1..=root_transcript.threshold as u32).collect();
+            let mut root_coord = PresigCoordinator {
+                p2p_cluster: root_p2p_cluster,
+                ica_transcript: root_transcript,
+                public_bundle_queue: root_bundle_queue,
+                presig_holders: root_presig_holders,
+                next_bundle_id: root_next_bundle_id,
+                presig_bundles_generated: root_presig_generated,
+            };
+            let (root_sig, _) = root_coord.threshold_sign(&root_quorum, &root_tbs)?;
+            let (ica_sig, _) = root_coord.threshold_sign(&root_quorum, &ica_tbs)?;
+            (
+                assemble_x509_certificate_der(&root_tbs, &root_sig),
+                assemble_x509_certificate_der(&ica_tbs, &ica_sig),
+                rs,
+                is,
+            )
+        }
+    };
+
+    let root_spki_hash: Hash256 =
+        Sha256::digest(encode_spki_ml_dsa_65(&root_transcript.pk_bytes)).into();
+    let root_rec = CtCertRecord {
+        serial_bytes: ByteBuf::from(root_serial.clone()),
+        subject_dn: root_dn.display_dn(),
+        spki_sha256: ByteArray::new(root_spki_hash),
+        logged_at_height: 1,
+        updated_at_height: 1,
+        expires_at_height: 1 + 10 * 365 * 43_200,
+        status: CertLifecycleStatus::Active,
+    };
+    let ica_spki_hash: Hash256 =
+        Sha256::digest(encode_spki_ml_dsa_65(&ica_transcript.pk_bytes)).into();
+    let ica_rec = CtCertRecord {
+        serial_bytes: ByteBuf::from(ica_serial.clone()),
+        subject_dn: ica_dn.display_dn(),
+        spki_sha256: ByteArray::new(ica_spki_hash),
+        logged_at_height: 2,
+        updated_at_height: 2,
+        expires_at_height: 2 + 5 * 365 * 43_200,
+        status: CertLifecycleStatus::Active,
+    };
+
+    let mut cert_registry = CertRegistryLedger::new();
+    let r1 = cert_registry.upsert_record(cert_smt_key(root_ski, &root_serial), root_rec, 1);
+    let r2 = cert_registry.upsert_record(cert_smt_key(root_ski, &ica_serial), ica_rec, 2);
+    let blocks = vec![
+        PkiBlockHeader {
+            height: 1,
+            smt_ct_state_root: ByteArray::new(r1),
+            active_certs: 1,
+            revoked_certs: 0,
+        },
+        PkiBlockHeader {
+            height: 2,
+            smt_ct_state_root: ByteArray::new(r2),
+            active_certs: 2,
+            revoked_certs: 0,
+        },
+    ];
+    Ok((
+        cert_registry,
+        blocks,
+        GenesisCertificates {
+            root_cert_der,
+            ica_cert_der,
+        },
+    ))
+}
+
+/// Launches the full `v0.5.0` Unified ACME v2 + Isolated Root (`11-of-16`) & ICA (`9-of-13`)
+/// P2P Replica Clusters + Chain RPC (`T01`, `T02`).
+///
+/// If `config.data_dir` is set, reloads each replica from its own `0o600` vault file
+/// (`<data_dir>/replicas/{root,ica}-replica-{id}.cbor`) + WAL tombstones without re-running DKG
+/// from a master seed, and restores the canonical CBOR state snapshot!
 pub fn start_gateway_with_config(
     config: GatewayConfig,
 ) -> Result<(SocketAddr, Arc<Mutex<AcmeGatewayState>>, GatewayShutdownHandle), String> {
     let mut os_rng = os_seeded_rng();
-    // Keystore: 32-byte genesis seed (+ the Root/ICA certificates once the ONE-TIME genesis
-    // ceremony has run). Every key component below is derived from its OWN sub-seed, and every
-    // signing nonce is hedged with fresh OS entropy, so a restart can never replay a nonce.
-    let (mut keystore, _fresh_keystore) = if let Some(ref dir) = config.data_dir {
+    let (mut keystore, fresh_keystore) = if let Some(ref dir) = config.data_dir {
         load_or_create_devnet_keystore(dir, &mut os_rng)?
     } else {
         let mut s = [0u8; 32];
@@ -1812,14 +2307,354 @@ pub fn start_gateway_with_config(
     };
     let mut genesis_seed: [u8; 32] = *keystore.genesis_seed;
     let persisted_genesis = keystore.genesis_certificates();
-    let mut genesis_pki =
-        QuantumTrustPkiBlockchain::genesis_from_seed(&genesis_seed, persisted_genesis.as_ref())?;
+    let (root_dn, ica_dn) = QuantumTrustPkiBlockchain::genesis_dns();
+
+    let mut coord_seed = derive_subseed(&genesis_seed, "p2p/coordinator-identity");
+    let (coord_pk, coord_sk) = ml_dsa_65::KG::keygen_from_seed(&coord_seed);
+    coord_seed.zeroize();
+    let coord_pk_bytes = coord_pk.into_bytes();
+    let coord_sk_bytes = coord_sk.into_bytes();
+
+    // Load prior snapshot BEFORE provisioning nonce bundles so we skip all WAL-consumed IDs!
+    let prior_snap: Option<GatewayPersistentSnapshot> = if let Some(ref dir) = config.data_dir {
+        let sp = state_snapshot_path(dir);
+        let loaded = load_compact_cbor_if_exists::<GatewayPersistentSnapshot>(&sp)?;
+        if let Some(ref s) = loaded {
+            if s.schema_version != STORAGE_SCHEMA_VERSION {
+                return Err(format!(
+                    "unsupported state.cbor schema_version {} (expected {}; clean --data-dir for pure-BME Gas genesis)",
+                    s.schema_version, STORAGE_SCHEMA_VERSION
+                ));
+            }
+        }
+        loaded
+    } else {
+        None
+    };
+
+    // Either reload each isolated Root (`1..=16`) & ICA (`1..=13`) replica from its own `0o600`
+    // vault file on cold restart, OR run multi-contributor DKG once on fresh boot and persist
+    // per-replica `0o600` vaults before moving every share into isolated TCP daemons (`T01`).
+    let loaded_dir_opt: Option<PersistedCommitteeDirectoryCbor> = match config.data_dir.as_ref() {
+        Some(dir) if !fresh_keystore => {
+            let cp = committee_transcripts_path(dir);
+            let dir_meta = load_cbor_if_exists::<PersistedCommitteeDirectoryCbor>(&cp)?
+                .ok_or_else(|| {
+                    format!(
+                        "missing isolated committee transcripts {} for existing --data-dir",
+                        cp.display()
+                    )
+                })?;
+            if dir_meta.schema_version != STORAGE_SCHEMA_VERSION {
+                return Err(format!(
+                    "unsupported committee_transcripts.cbor schema_version {} (expected {})",
+                    dir_meta.schema_version, STORAGE_SCHEMA_VERSION
+                ));
+            }
+            Some(dir_meta)
+        }
+        _ => None,
+    };
+
+    let (
+        root_transcript,
+        ica_transcript,
+        vetkd_mpk,
+        vetkd_epoch,
+        vetkd_anchor_comms,
+        root_p2p_cluster,
+        p2p_cluster,
+        min_next_root_bundle_id,
+        min_next_ica_bundle_id,
+    ) = if let (Some(dir), Some(dir_meta)) = (config.data_dir.as_ref(), loaded_dir_opt) {
+        let root_tr = dir_meta.root_transcript.try_into_native()?;
+        let ica_tr = dir_meta.ica_transcript.try_into_native()?;
+        let v_mpk = dir_meta.vetkd_mpk;
+        let v_epoch = dir_meta.vetkd_epoch;
+        let v_anchors: BTreeMap<NodeId, [u8; 32]> = dir_meta
+            .vetkd_anchor_comms
+            .into_iter()
+            .map(|(id, com)| (id, *com))
+            .collect();
+
+        let mut root_addrs = BTreeMap::new();
+        let mut root_auth_pks = BTreeMap::new();
+        let mut min_root_bid = 1u64;
+        for id in 1..=(root_tr.num_parties as u32) {
+            let vp = replica_vault_path(dir, "root", id);
+            let vault_cbor = load_cbor_if_exists::<PersistedLocalReplicaVaultCbor>(&vp)?
+                .ok_or_else(|| format!("missing Root replica vault {}", vp.display()))?;
+            let (rep_secret, identity, _) =
+                vault_cbor.into_verified_native(id, ThresholdKeySlot::Root, &root_tr, None)?;
+            let wal_p = root_replica_wal_path(dir, id);
+            let (consumed_bids, _, _) = load_wal_tombstones(&wal_p)?;
+            if let Some(&max_b) = consumed_bids.iter().next_back() {
+                min_root_bid = min_root_bid.max(max_b.saturating_add(1));
+            }
+            let (sock, auth_pk) = try_spawn_replica_tcp_daemon_with_identity_on(
+                "127.0.0.1:0",
+                root_tr.clone(),
+                rep_secret,
+                None,
+                identity,
+                coord_pk_bytes,
+                Some(wal_p),
+            )?;
+            root_addrs.insert(id, sock);
+            root_auth_pks.insert(id, auth_pk);
+        }
+
+        let mut node_addrs = BTreeMap::new();
+        let mut node_auth_pks = BTreeMap::new();
+        let mut min_ica_bid = 1u64;
+        let mut min_next_vetkd_slot = 0u64;
+        for id in 1..=(ica_tr.num_parties as u32) {
+            let vp = replica_vault_path(dir, "ica", id);
+            let vault_cbor = load_cbor_if_exists::<PersistedLocalReplicaVaultCbor>(&vp)?
+                .ok_or_else(|| format!("missing ICA replica vault {}", vp.display()))?;
+            let expected_anchor = v_anchors
+                .get(&id)
+                .ok_or_else(|| format!("missing vetKD anchor commitment for replica #{id}"))?;
+            let (rep_secret, identity, vet_secret) = vault_cbor.into_verified_native(
+                id,
+                ThresholdKeySlot::Ica,
+                &ica_tr,
+                Some((&v_mpk, v_epoch, expected_anchor)),
+            )?;
+            let wal_p = replica_wal_path(dir, id);
+            let (consumed_bids, _, slots) = load_wal_tombstones(&wal_p)?;
+            if let Some(&max_b) = consumed_bids.iter().next_back() {
+                min_ica_bid = min_ica_bid.max(max_b.saturating_add(1));
+            }
+            for &(_ep, sl) in &slots {
+                min_next_vetkd_slot = min_next_vetkd_slot.max(sl.saturating_add(1));
+            }
+            let (sock, auth_pk) = try_spawn_replica_tcp_daemon_with_identity_on(
+                "127.0.0.1:0",
+                ica_tr.clone(),
+                rep_secret,
+                vet_secret,
+                identity,
+                coord_pk_bytes,
+                Some(wal_p),
+            )?;
+            node_addrs.insert(id, sock);
+            node_auth_pks.insert(id, auth_pk);
+        }
+
+        let root_cluster = Arc::new(NetworkedP2pCluster::new(
+            root_addrs,
+            root_auth_pks,
+            coord_sk_bytes,
+        ));
+        let ica_cluster = Arc::new(NetworkedP2pCluster::new(
+            node_addrs,
+            node_auth_pks,
+            coord_sk_bytes,
+        ));
+        ica_cluster.configure_vetkd_verifier(
+            v_mpk.clone(),
+            v_epoch,
+            v_anchors.clone(),
+            min_next_vetkd_slot,
+        );
+        (
+            root_tr,
+            ica_tr,
+            v_mpk,
+            v_epoch,
+            v_anchors,
+            root_cluster,
+            ica_cluster,
+            min_root_bid,
+            min_ica_bid,
+        )
+    } else {
+        let (root_tr, mut root_replicas) = run_distributed_keygen(
+            "root-ca-g1",
+            11,
+            16,
+            &mut subseed_rng(&genesis_seed, "pki/root-ca-g1"),
+        );
+        let (ica_tr, mut ica_replicas) = run_distributed_keygen(
+            "ica-apac-g1",
+            9,
+            13,
+            &mut subseed_rng(&genesis_seed, "pki/ica-apac-g1"),
+        );
+        let vetkd_prf =
+            setup_pairwise_prf_network(13, &mut subseed_rng(&genesis_seed, "vetkd/pairwise-prf"));
+        let (v_mpk, mut vetkd_rep_shares) = run_pq_vetkd_dkg(
+            9,
+            13,
+            &vetkd_prf,
+            &mut subseed_rng(&genesis_seed, "vetkd/dkg-9-of-13"),
+        );
+
+        let mut v_anchors = BTreeMap::new();
+        let mut v_epoch = 1u64;
+        for (&id, vs) in &vetkd_rep_shares {
+            v_epoch = vs.epoch;
+            let com = vs
+                .public_anchor
+                .anchor_commitment(vs.epoch, id)
+                .map_err(|e| format!("compute vetKD anchor commitment for replica #{id}: {e}"))?;
+            v_anchors.insert(id, com);
+        }
+
+        let mut root_addrs = BTreeMap::new();
+        let mut root_auth_pks = BTreeMap::new();
+        let mut min_root_bid = 1u64;
+        for id in 1..=(root_tr.num_parties as u32) {
+            let rep_secret = root_replicas.remove(&id).unwrap();
+            let identity = ReplicaTransportIdentity::generate()?;
+            if let Some(ref dir) = config.data_dir {
+                let vault_cbor = PersistedLocalReplicaVaultCbor::from_native(
+                    ThresholdKeySlot::Root.tag_byte(),
+                    root_tr.generation,
+                    &rep_secret,
+                    &identity,
+                    None,
+                );
+                save_cbor_atomic(&replica_vault_path(dir, "root", id), &vault_cbor, true)?;
+            }
+            let wal_opt = config.data_dir.as_ref().map(|d| root_replica_wal_path(d, id));
+            if let Some(ref wp) = wal_opt {
+                let (consumed_bids, _, _) = load_wal_tombstones(wp)?;
+                if let Some(&max_b) = consumed_bids.iter().next_back() {
+                    min_root_bid = min_root_bid.max(max_b.saturating_add(1));
+                }
+            }
+            let (sock, auth_pk) = try_spawn_replica_tcp_daemon_with_identity_on(
+                "127.0.0.1:0",
+                root_tr.clone(),
+                rep_secret,
+                None,
+                identity,
+                coord_pk_bytes,
+                wal_opt,
+            )?;
+            root_addrs.insert(id, sock);
+            root_auth_pks.insert(id, auth_pk);
+        }
+
+        let mut node_addrs = BTreeMap::new();
+        let mut node_auth_pks = BTreeMap::new();
+        let mut min_ica_bid = 1u64;
+        let mut min_next_vetkd_slot = 0u64;
+        for id in 1..=(ica_tr.num_parties as u32) {
+            let rep_secret = ica_replicas.remove(&id).unwrap();
+            let vet_secret = vetkd_rep_shares.remove(&id);
+            let identity = ReplicaTransportIdentity::generate()?;
+            if let Some(ref dir) = config.data_dir {
+                let vault_cbor = PersistedLocalReplicaVaultCbor::from_native(
+                    ThresholdKeySlot::Ica.tag_byte(),
+                    ica_tr.generation,
+                    &rep_secret,
+                    &identity,
+                    vet_secret.as_ref(),
+                );
+                save_cbor_atomic(&replica_vault_path(dir, "ica", id), &vault_cbor, true)?;
+            }
+            let wal_opt = config.data_dir.as_ref().map(|d| replica_wal_path(d, id));
+            if let Some(ref wp) = wal_opt {
+                let (consumed_bids, _, slots) = load_wal_tombstones(wp)?;
+                if let Some(&max_b) = consumed_bids.iter().next_back() {
+                    min_ica_bid = min_ica_bid.max(max_b.saturating_add(1));
+                }
+                for &(_ep, sl) in &slots {
+                    min_next_vetkd_slot = min_next_vetkd_slot.max(sl.saturating_add(1));
+                }
+            }
+            let (sock, auth_pk) = try_spawn_replica_tcp_daemon_with_identity_on(
+                "127.0.0.1:0",
+                ica_tr.clone(),
+                rep_secret,
+                vet_secret,
+                identity,
+                coord_pk_bytes,
+                wal_opt,
+            )?;
+            node_addrs.insert(id, sock);
+            node_auth_pks.insert(id, auth_pk);
+        }
+
+        assert!(
+            root_replicas.is_empty() && ica_replicas.is_empty() && vetkd_rep_shares.is_empty(),
+            "Gateway MUST hold zero Root CA, zero ICA, and zero PQ-vetKD secret shares"
+        );
+
+        if let Some(ref dir) = config.data_dir {
+            let dir_meta = PersistedCommitteeDirectoryCbor {
+                schema_version: STORAGE_SCHEMA_VERSION,
+                root_transcript: PersistedCommitteeTranscriptCbor::from_native(&root_tr),
+                ica_transcript: PersistedCommitteeTranscriptCbor::from_native(&ica_tr),
+                vetkd_mpk: v_mpk.clone(),
+                vetkd_epoch: v_epoch,
+                vetkd_anchor_comms: v_anchors
+                    .iter()
+                    .map(|(&id, &com)| (id, ByteArray::new(com)))
+                    .collect(),
+            };
+            save_cbor_atomic(&committee_transcripts_path(dir), &dir_meta, true)?;
+        }
+
+        let root_cluster = Arc::new(NetworkedP2pCluster::new(
+            root_addrs,
+            root_auth_pks,
+            coord_sk_bytes,
+        ));
+        let ica_cluster = Arc::new(NetworkedP2pCluster::new(
+            node_addrs,
+            node_auth_pks,
+            coord_sk_bytes,
+        ));
+        ica_cluster.configure_vetkd_verifier(
+            v_mpk.clone(),
+            v_epoch,
+            v_anchors.clone(),
+            min_next_vetkd_slot,
+        );
+        (
+            root_tr,
+            ica_tr,
+            v_mpk,
+            v_epoch,
+            v_anchors,
+            root_cluster,
+            ica_cluster,
+            min_root_bid,
+            min_ica_bid,
+        )
+    };
+    let _ = (vetkd_epoch, vetkd_anchor_comms);
+
+    let root_pk_bytes = root_transcript.pk_bytes;
+    let root_ski = compute_ski_20(&root_pk_bytes);
+    let ica_ski = compute_ski_20(&ica_transcript.pk_bytes);
+    let mut root_bundle_queue = VecDeque::new();
+    let mut root_presig_holders = BTreeMap::new();
+    let mut root_next_bundle_id = min_next_root_bundle_id.max(1);
+    let mut root_presig_generated = 0u64;
+
+    let (genesis_cert_registry, genesis_blocks, genesis_certs) = build_or_restore_genesis_registry(
+        &root_dn,
+        &root_ski,
+        &root_transcript,
+        &ica_dn,
+        &ica_transcript,
+        persisted_genesis.as_ref(),
+        &root_p2p_cluster,
+        &mut root_bundle_queue,
+        &mut root_presig_holders,
+        &mut root_next_bundle_id,
+        &mut root_presig_generated,
+    )?;
     if persisted_genesis.is_none() {
         if let Some(ref dir) = config.data_dir {
-            persist_genesis_certificates(dir, &mut keystore, &genesis_pki.genesis_certificates())?;
+            persist_genesis_certificates(dir, &mut keystore, &genesis_certs)?;
         }
     }
-    let root_pk_bytes = genesis_pki.root_ca.transcript.pk_bytes;
 
     // 2 independent mirror witnesses (Chrome CQRP requirement)
     // Derive deterministic Track A (`<PEN>.1`) & Track B (`<PEN>.2`) MTC CA Cosigners +
@@ -1874,97 +2709,20 @@ pub fn start_gateway_with_config(
         64,
         &mut subseed_rng(&genesis_seed, "consensus/fast-plane-43-of-64"),
     );
-    let vetkd_prf = setup_pairwise_prf_network(13, &mut subseed_rng(&genesis_seed, "vetkd/pairwise-prf"));
-    let (vetkd_mpk, mut vetkd_rep_shares) = run_pq_vetkd_dkg(
-        9,
-        13,
-        &vetkd_prf,
-        &mut subseed_rng(&genesis_seed, "vetkd/dkg-9-of-13"),
-    );
-
-    let mut coord_seed = derive_subseed(&genesis_seed, "p2p/coordinator-identity");
-    let (coord_pk, coord_sk) = ml_dsa_65::KG::keygen_from_seed(&coord_seed);
-    coord_seed.zeroize();
-    let coord_pk_bytes = coord_pk.into_bytes();
-    let coord_sk_bytes = coord_sk.into_bytes();
-
-    // Load prior snapshot BEFORE provisioning nonce bundles so we skip all WAL-consumed IDs!
-    let prior_snap: Option<GatewayPersistentSnapshot> = if let Some(ref dir) = config.data_dir {
-        let sp = state_snapshot_path(dir);
-        let loaded = load_compact_cbor_if_exists::<GatewayPersistentSnapshot>(&sp)?;
-        if let Some(ref s) = loaded {
-            if s.schema_version != STORAGE_SCHEMA_VERSION {
-                return Err(format!(
-                    "unsupported state.cbor schema_version {} (expected {}; clean --data-dir for pure-BME Gas genesis)",
-                    s.schema_version, STORAGE_SCHEMA_VERSION
-                ));
-            }
-        }
-        loaded
-    } else {
-        None
-    };
-
-    let ica_transcript = genesis_pki.ica_apac.transcript.clone();
-    let mut node_addrs = BTreeMap::new();
-    let mut node_auth_pks = BTreeMap::new();
-    let mut vetkd_anchor_comms = BTreeMap::new();
-    let mut vetkd_epoch = 1u64;
-    let mut min_next_vetkd_slot = 0u64;
-    for id in 1..=(ica_transcript.num_parties as u32) {
-        let rep_secret = genesis_pki.ica_apac.replicas.remove(&id).unwrap();
-        let vet_secret = vetkd_rep_shares.remove(&id);
-        if let Some(ref vs) = vet_secret {
-            vetkd_epoch = vs.epoch;
-            let com = vs
-                .public_anchor
-                .anchor_commitment(vs.epoch, id)
-                .map_err(|e| format!("compute vetKD anchor commitment for replica #{id}: {e}"))?;
-            vetkd_anchor_comms.insert(id, com);
-        }
-        let wal_opt = config.data_dir.as_ref().map(|d| replica_wal_path(d, id));
-        if let Some(ref wp) = wal_opt {
-            let (_, _, slots) = crate::p2p_node::load_wal_tombstones(wp)?;
-            for &(_ep, sl) in &slots {
-                min_next_vetkd_slot = min_next_vetkd_slot.max(sl.saturating_add(1));
-            }
-        }
-        let (sock, auth_pk) = crate::p2p_node::try_spawn_replica_tcp_daemon_on(
-            "127.0.0.1:0",
-            ica_transcript.clone(),
-            rep_secret,
-            vet_secret,
-            coord_pk_bytes,
-            wal_opt,
-        )?;
-        node_addrs.insert(id, sock);
-        node_auth_pks.insert(id, auth_pk);
-    }
-    assert!(
-        genesis_pki.ica_apac.replicas.is_empty() && vetkd_rep_shares.is_empty(),
-        "Gateway MUST hold zero ML-DSA and zero PQ-vetKD secret shares"
-    );
-
-    let p2p_cluster = Arc::new(NetworkedP2pCluster::new(node_addrs, node_auth_pks, coord_sk_bytes));
-    p2p_cluster.configure_vetkd_verifier(
-        vetkd_mpk.clone(),
-        vetkd_epoch,
-        vetkd_anchor_comms,
-        min_next_vetkd_slot,
-    );
 
     let mut chain = QuantumTrustChain::new(
-        genesis_pki.cert_registry,
+        genesis_cert_registry,
         fast_consensus,
         p2p_cluster,
         ica_transcript,
-        genesis_pki.ica_apac.dn.clone(),
-        genesis_pki.ica_apac.ski,
-        genesis_pki.root_cert_der,
-        genesis_pki.ica_cert_der,
+        ica_dn,
+        ica_ski,
+        genesis_certs.root_cert_der,
+        genesis_certs.ica_cert_der,
         vetkd_mpk,
         VecDeque::new(),
     );
+    chain.next_bundle_id = chain.next_bundle_id.max(min_next_ica_bundle_id);
 
     // Ensure `next_bundle_id` starts strictly past any persisted/WAL-consumed bundle IDs!
     let mut sponsor_accounts: BTreeMap<String, AccountId> = config.sponsor_account_overrides.clone();
@@ -1984,6 +2742,7 @@ pub fn start_gateway_with_config(
             );
         }
         chain.restore_ledger_snapshot(snap.chain_snapshot.clone())?;
+        chain.next_bundle_id = chain.next_bundle_id.max(min_next_ica_bundle_id);
         if chain.clock == ChainClock::Manual {
             chain.clock = ChainClock::WallClock {
                 genesis_unix_ms: unix_now_ms(),
@@ -1992,14 +2751,11 @@ pub fn start_gateway_with_config(
         for (kid, aid) in &snap.sponsor_accounts {
             sponsor_accounts.entry(kid.clone()).or_insert(*aid);
         }
-        // Root CA stash IDs only label in-process bundles; nonces themselves are hedged with fresh
-        // OS entropy, so a reused ID can never reuse a nonce.
-        genesis_pki
-            .root_ca
-            .set_next_bundle_id(snap.mtc_window_id.saturating_add(16));
+        root_next_bundle_id = root_next_bundle_id
+            .max(min_next_root_bundle_id)
+            .max(snap.mtc_window_id.saturating_add(16));
     } else {
         chain.public_bundle_queue = VecDeque::new();
-        chain.ensure_presig_bundles(4, 4)?;
 
         // Seed devnet EAB sponsor accounts as standard derived user accounts (10,000 QTN liquid each)
         for kid in config.sponsor_eab_keys.keys() {
@@ -2032,8 +2788,8 @@ pub fn start_gateway_with_config(
     genesis_seed.zeroize();
     drop(keystore);
 
-    // Ensure at least 6 fresh pre-signature bundles ready on restart (fresh OS CSPRNG nonces!)
-    chain.ensure_presig_bundles(6, 6)?;
+    // Ensure 2 dealerless 16-slot pre-signature bundles (32 parallel slots) are warm on startup.
+    chain.ensure_presig_bundles(2, 2)?;
 
     let http_listener = TcpListener::bind(&config.bind_addr)
         .map_err(|e| format!("bind ACME HTTP listener {}: {}", config.bind_addr, e))?;
@@ -2056,7 +2812,14 @@ pub fn start_gateway_with_config(
         base_url,
         config,
         chain,
-        root_ca: genesis_pki.root_ca,
+        root_p2p_cluster,
+        root_transcript,
+        root_dn,
+        root_ski,
+        root_bundle_queue,
+        root_presig_holders,
+        root_next_bundle_id,
+        root_presig_generated,
         root_pk_bytes,
         mtc_track_a_ca_der,
         mtc_track_b_ca_der,
@@ -2077,7 +2840,7 @@ pub fn start_gateway_with_config(
         next_vetkd_session: 1,
         inflight_vetkd_gas: BTreeMap::new(),
         sponsor_accounts,
-        blocks: genesis_pki.blocks,
+        blocks: genesis_blocks,
         active_nonces: BTreeSet::new(),
         nonce_order: VecDeque::new(),
         accounts: BTreeMap::new(),

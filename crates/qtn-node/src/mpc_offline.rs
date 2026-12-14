@@ -5,7 +5,7 @@
 //! stack:
 //! - [`SignedMpcOfflineEnvelope`]: `ML-DSA-65`-authenticated [`MpcOfflineWireMessage`] packets
 //!   transmitted over [`crate::pq_transport::CH_MPC_OFFLINE`], bound to `(chain_id, channel = 7)`.
-//! - [`ProfileP2CommitteeRuntime`]: Runs dealerless DKG, offline width-18 pre-signature nonce
+//! - [`ProfileP2CommitteeRuntime`]: Runs dealerless DKG, offline width-16 pre-signature nonce
 //!   preprocessing, and zero-gateway private MPC rejection signing (verified by independent
 //!   `fips204`) while emitting authenticated `CH_MPC_OFFLINE` transcripts.
 //! - [`LightClientFinalityCheckpoint`]: Asynchronous light-client finality checkpoint compressing
@@ -360,8 +360,8 @@ mod tests {
         )
         .unwrap();
 
-        let (bundle, envelopes) = rt.preprocess_offline_bundle(18, &mut rng).unwrap();
-        assert_eq!(envelopes.len(), 18);
+        let (bundle, envelopes) = rt.preprocess_offline_bundle(16, &mut rng).unwrap();
+        assert_eq!(envelopes.len(), 16);
         let pk1 = rt.signer_keys[&1].public_key();
         let decoded = envelopes[0]
             .verify_and_decode("qtn-testnet-1", &pk1)

@@ -14,7 +14,7 @@ use sha3::{Digest, Sha3_256};
 use zeroize::Zeroize;
 
 pub const VERSION: u8 = 21;
-pub const SLOTS: usize = 18;
+pub const SLOTS: usize = 16;
 pub const MASKS: usize = 6;
 pub const MAX_PROOF: usize = 512 * 1024;
 pub type Hash = [u8; 32];
@@ -80,11 +80,11 @@ impl Position {
             }
             Block::DkgMask(i) if i < 6 => (b"QDRM", i),
             _ if self.slot == 3 => return Err("not an ML-DSA slot".into()),
-            Block::Nonce(i) if i < 18 => (b"QNON", i),
+            Block::Nonce(i) if (i as usize) < SLOTS => (b"QNON", i),
             Block::Mask(i) if i < 6 => (b"QNRM", i),
-            Block::Quotient(i) if i < 18 => (b"QSGQ", i),
+            Block::Quotient(i) if (i as usize) < SLOTS => (b"QSGQ", i),
             Block::Delivery(i, j)
-                if i < 18 && (1..=crate::poseidon::MAX_HEADER_NODE_ID).contains(&j) =>
+                if (i as usize) < SLOTS && (1..=crate::poseidon::MAX_HEADER_NODE_ID).contains(&j) =>
             {
                 return Ok(encode_header_8(
                     ascii_tag4(b"QSSU"),
@@ -332,22 +332,26 @@ impl Bind<'_> {
 }
 
 pub fn batch_slots(slot: u8, width: u8, batch: u32) -> Result<Vec<u8>, String> {
-    if !matches!((slot, width), (1, 1 | 2 | 5) | (2, 1 | 2 | 6)) {
+    if !matches!((slot, width), (1 | 2, 1 | 2 | 4 | 8 | 16)) {
         return Err("invalid batch width".into());
     }
     let start = batch
         .checked_mul(width as u32)
-        .filter(|&x| x < 18)
+        .filter(|&x| (x as usize) < SLOTS)
         .ok_or("invalid batch")? as u8;
-    Ok((start..(start + width).min(18)).collect())
+    Ok((start..(start + width).min(SLOTS as u8)).collect())
 }
 
 /// Challenges are reconstructed by qtn-core from the authorized message, ctx and
-/// manifest. Positions follow C, then (Y, quotient, D_1 ... D_n) for each slot.
+/// manifest. Positions follow C, then `(Y, quotient, D_{m_0} ... D_{m_{n-1}})` for each slot
+/// across the active committee's strictly ordered `members` (`1..=65,535`, supporting dynamic
+/// non-contiguous `NodeId > 20`).
 pub struct SignAndShare<'a> {
     pub pos: Position,
     pub width: u8,
     pub batch: u32,
+    pub members: &'a [u32],
+    pub threshold: usize,
     pub context: Hash,
     pub ciphertext_root: Hash,
     pub challenges: &'a [[u64; 256]],
@@ -374,16 +378,29 @@ impl SignAndShare<'_> {
     fn relation(&self) -> Result<Relation, String> {
         let p = self.pos;
         let slots = batch_slots(p.slot, self.width, self.batch)?;
-        let n = if p.slot == 1 { 16 } else { 13 };
-        let d = (n - 1) / 3;
-        let basis: Vec<_> = (1..=d + 1).map(|i| i as u32).collect();
-        if p.sender > n as u32
+        let n = self.members.len();
+        if n < 2
+            || n > 64
+            || self.threshold < 2
+            || self.threshold > n
+            || self
+                .members
+                .iter()
+                .any(|&id| !(1..=crate::poseidon::MAX_HEADER_NODE_ID).contains(&id))
+            || self.members.windows(2).any(|w| w[0] >= w[1])
+            || !self.members.contains(&p.sender)
+        {
+            return Err("invalid signing roster or threshold".into());
+        }
+        let d = (self.threshold - 1) / 2;
+        if d + 1 > n
             || self.challenges.len() != slots.len()
             || self.commitments.len() != 1 + slots.len() * (n + 2)
             || self.challenges.iter().flatten().any(|&x| x >= Q_MLDSA)
         {
             return Err("invalid signing statement".into());
         }
+        let basis = &self.members[..=d];
         let c: Vec<_> = self.challenges.iter().map(|c| c.as_slice()).collect();
         let seed = hash(
             "SignAndShare",
@@ -395,6 +412,8 @@ impl SignAndShare<'_> {
                 p.sender,
                 self.width,
                 self.batch,
+                self.threshold as u32,
+                self.members,
                 Bytes::new(&self.context),
                 Bytes::new(&self.ciphertext_root),
                 c,
@@ -410,22 +429,22 @@ impl SignAndShare<'_> {
             blocks[0].1 = blocks[0].1.add(mu.mul(ws));
             blocks.push((Block::Nonce(s), mu.mul(wy)));
             blocks.push((Block::Quotient(s), mu.mul(wq)));
-            let mut w: Vec<_> = lagrange_weights_at(&basis, 0, Q_MLDSA)?
+            let mut w: Vec<_> = lagrange_weights_at(basis, 0, Q_MLDSA)?
                 .into_iter()
                 .map(|l| mu.mul(wy).neg().scale(l))
                 .collect();
-            for x in d + 2..=n {
+            for &member_id in &self.members[d + 1..] {
                 let mx = fs.sample_fq6();
                 for (wr, l) in w
                     .iter_mut()
-                    .zip(lagrange_weights_at(&basis, x as u32, Q_MLDSA)?)
+                    .zip(lagrange_weights_at(basis, member_id, Q_MLDSA)?)
                 {
                     *wr = wr.sub(mx.scale(l));
                 }
                 w.push(mx);
             }
-            for (i, v) in w.into_iter().enumerate() {
-                blocks.push((Block::Delivery(s, i as u32 + 1), v));
+            for (&member_id, v) in self.members.iter().zip(w) {
+                blocks.push((Block::Delivery(s, member_id), v));
             }
         }
         let mut metas = Vec::new();
@@ -474,13 +493,23 @@ mod tests {
         assert!(Position { sender: 0, ..p }
             .header(Block::Nonce(0))
             .is_err());
-        assert!(Position { sender: 65, ..p }
-            .header(Block::Nonce(0))
-            .is_err());
-        assert!(p.header(Block::Delivery(18, 1)).is_err());
-        assert_eq!(batch_slots(1, 5, 3).unwrap(), vec![15, 16, 17]);
+        assert!(Position {
+            sender: crate::poseidon::MAX_HEADER_NODE_ID + 1,
+            ..p
+        }
+        .header(Block::Nonce(0))
+        .is_err());
+        assert!(Position {
+            sender: 1024,
+            ..p
+        }
+        .header(Block::Nonce(0))
+        .is_ok());
+        assert!(p.header(Block::Delivery(16, 1)).is_err());
+        assert_eq!(batch_slots(1, 4, 3).unwrap(), vec![12, 13, 14, 15]);
+        assert_eq!(batch_slots(2, 8, 1).unwrap(), vec![8, 9, 10, 11, 12, 13, 14, 15]);
         assert!(batch_slots(2, 5, 0).is_err());
-        assert!(batch_slots(2, 6, 3).is_err());
+        assert!(batch_slots(2, 4, 4).is_err());
     }
 
     #[test]
@@ -548,14 +577,22 @@ mod tests {
 
     #[test]
     fn sign_and_share_hides_the_constant_and_checks_every_point() {
-        for slot in [2, 1] {
+        let cases: &[(u8, usize, Vec<u32>)] = &[
+            (2, 9, (1..=13).collect()),
+            (1, 11, (1..=16).collect()),
+            (2, 3, vec![3, 9, 17, 25, 42]),
+        ];
+        for (slot, threshold, members) in cases {
+            let slot = *slot;
+            let threshold = *threshold;
+            let n = members.len();
+            let d = (threshold - 1) / 2;
             let pos = Position {
                 slot,
                 epoch: 3,
                 bundle: 7,
-                sender: 1,
+                sender: members[0],
             };
-            let n = if slot == 2 { 13 } else { 16 };
             let mut w = Vec::new();
             let mut commitments = Vec::new();
             let mut push = |block, value| {
@@ -572,10 +609,10 @@ mod tests {
                 challenges[s as usize][0] = s as u64 + 1;
                 push(Block::Nonce(s), 5);
                 push(Block::Quotient(s), 0);
-                for j in 1..=n {
+                for &j in members {
                     push(
                         Block::Delivery(s, j),
-                        5 + 3 * (s as u64 + 1) + (j as u64).pow((n - 1) / 3),
+                        5 + 3 * (s as u64 + 1) + (j as u64).pow(d as u32),
                     );
                 }
             }
@@ -583,6 +620,8 @@ mod tests {
                 pos,
                 width: 2,
                 batch: 0,
+                members,
+                threshold,
                 context: [10; 32],
                 ciphertext_root: [11; 32],
                 challenges: &challenges,
@@ -598,7 +637,7 @@ mod tests {
             stmt.verify(&proof).unwrap();
             let v_elapsed = v.elapsed();
             eprintln!(
-                "SignAndShare (KoalaBear V3, B=2, n={n}) prove={elapsed:?} verify={v_elapsed:?} bytes={}",
+                "SignAndShare (KoalaBear V3, B=2, n={n}, t={threshold}) prove={elapsed:?} verify={v_elapsed:?} bytes={}",
                 proof.len()
             );
             assert!(!stmt.proves_mismatch(&proof).unwrap());
@@ -624,7 +663,8 @@ mod tests {
             let last = w.last_mut().unwrap();
             last.coeffs[8] += 1;
             let mut forged = commitments.clone();
-            *forged.last_mut().unwrap() = pos.commit(Block::Delivery(1, n), last).unwrap();
+            let last_member = *members.last().unwrap();
+            *forged.last_mut().unwrap() = pos.commit(Block::Delivery(1, last_member), last).unwrap();
             stmt.commitments = &forged;
             assert!(stmt.prove(&w).is_err());
         }

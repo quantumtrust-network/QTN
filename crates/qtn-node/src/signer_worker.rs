@@ -20,7 +20,7 @@ use qtn_core::{
 use qtn_core::{
     dkg::PqKeyTranscript,
     p2p_node::sign_threshold_vote,
-    signing_batch::{combine, DirectedCiphertext, Received, SignedHeader},
+    signing_batch::{DirectedCiphertext, Received, SignedHeader},
     threshold::{DeliveryReady, SigningDecision, VetKdAggregatedReceipt, Votes},
 };
 use qtn_mpc::active::{
@@ -202,6 +202,7 @@ impl<E: Context> IsolatedSignerVault<E> {
         let batch = SigningBatch {
             context: &s.batch,
             width: s.manifest.width,
+            threshold: auth.state.threshold,
             slots_root: s.manifest.slots_root,
             leaves,
             paths,
@@ -473,6 +474,7 @@ impl<E: Context> IsolatedSignerVault<E> {
         let batch = SigningBatch {
             context: &s.batch,
             width: s.manifest.width,
+            threshold: auth.state.threshold,
             slots_root: s.manifest.slots_root,
             leaves,
             paths,
@@ -601,7 +603,12 @@ impl<E: Context> IsolatedSignerVault<E> {
             .iter()
             .map(|id| inbox.inputs.remove(id).ok_or("missing locked share"))
             .collect::<Result<Vec<_>, _>>()?;
-        let inputs = combine(&lock, self.data.node_id, selected)?;
+        let inputs = qtn_core::signing_batch::combine_with_threshold(
+            &lock,
+            auth.state.threshold,
+            self.data.node_id,
+            selected,
+        )?;
         let keys = lock
             .participants
             .iter()
@@ -613,7 +620,7 @@ impl<E: Context> IsolatedSignerVault<E> {
             })
             .collect::<Result<BTreeMap<_, _>, _>>()?;
         let issuer = auth.state.public_key_bytes.to_vec();
-        let f = (auth.state.members.len() - 1) / 3;
+        let f = (auth.state.threshold - 1) / 2;
         let digest = self.accept_decision(auth).await?;
         let sk = MlDsa65PrivateKey::from_seed_bytes(*self.data.auth_sk_seed);
         let participant = LocalMpcParticipant::new(

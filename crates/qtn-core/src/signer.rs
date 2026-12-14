@@ -455,10 +455,13 @@ mod tests {
         let pk = ml_dsa_65::PublicKey::try_from_bytes(tr.pk_bytes).unwrap();
         let set = [1u32, 3, 5];
 
-        // 1. Measure online single-slot hit rate on pre-filtered 16-slot bundles (`> 55%` target!).
+        // 1. Measure online single-slot & 16-slot bundle acceptance on unbiased 20-bit uniform
+        //    FIPS 204 bundles (`T03`, `A04`: `~19.6%` single-slot, `~97%` 16-slot bundle!).
         let mut accepted_slots = 0usize;
-        let total_trials = 64usize;
-        for b in 1..=4u64 {
+        let mut accepted_bundles = 0usize;
+        let num_bundles = 8usize;
+        let total_trials = num_bundles * PRESIG_BUNDLE_SLOTS_V3;
+        for b in 1..=(num_bundles as u64) {
             let (pub_b, nonces) = PqPreSignatureStash::generate_bundle_with_id(
                 b,
                 &tr,
@@ -466,6 +469,7 @@ mod tests {
                 MODE,
                 &mut rng,
             );
+            let mut bundle_won = false;
             for slot in 0..PRESIG_BUNDLE_SLOTS_V3 {
                 let msg = format!("msg-{b}-{slot}");
                 let shares: Vec<_> = set
@@ -500,13 +504,20 @@ mod tests {
                 {
                     assert!(pk.verify(msg.as_bytes(), &sig.signature, b""));
                     accepted_slots += 1;
+                    bundle_won = true;
                 }
             }
+            if bundle_won {
+                accepted_bundles += 1;
+            }
         }
-        // `> 55%` of 64 pre-filtered slots is `>= 36`!
         assert!(
-            accepted_slots * 100 >= total_trials * 55,
-            "expected > 55% single-slot hit rate, got {accepted_slots}/{total_trials}"
+            accepted_slots * 100 >= total_trials * 10 && accepted_slots * 100 <= total_trials * 35,
+            "unbiased FIPS 204 single-slot hit rate must be within 10%..=35% (~19.6%), got {accepted_slots}/{total_trials}"
+        );
+        assert!(
+            accepted_bundles + 1 >= num_bundles,
+            "expected >= 7/8 16-slot bundles to contain at least one accepting slot, got {accepted_bundles}/{num_bundles}"
         );
 
         // 2. Tampered share is caught by deterministic carry envelope and attributed via Poseidon2 audit.

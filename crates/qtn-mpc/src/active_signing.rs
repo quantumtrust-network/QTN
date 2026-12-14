@@ -23,7 +23,7 @@ pub struct ResourcePlan {
 
 impl ResourcePlan {
     pub fn for_batch(slots: usize, extra_candidates: usize) -> Result<Self, String> {
-        if !(1..=6).contains(&slots) {
+        if !(1..=qtn_zk::threshold::SLOTS).contains(&slots) {
             return Err("invalid batch length".into());
         }
         let z = slots * L * 256;
@@ -567,16 +567,20 @@ fn valid_transcript(tr: &PqKeyTranscript) -> bool {
 
 fn validate_signing_input(d: &SigningDecision, tr: &PqKeyTranscript) -> Result<(), String> {
     let slot = d.batch.attempt.order.key_slot;
-    let n = match slot {
-        qtn_core::committee::ThresholdKeySlot::Root => 16,
-        qtn_core::committee::ThresholdKeySlot::Ica => 13,
-        _ => return Err("not a signing key".into()),
-    };
-    if !(1..=6).any(|w| {
+    if !matches!(
+        slot,
+        qtn_core::committee::ThresholdKeySlot::Root | qtn_core::committee::ThresholdKeySlot::Ica
+    ) {
+        return Err("not a signing key".into());
+    }
+    if ![1u8, 2, 4, 8, 16].into_iter().any(|w| {
         qtn_zk::threshold::batch_slots(slot.tag_byte(), w, d.batch.batch_idx)
             .is_ok_and(|s| s == d.batch.slot_indices)
-    }) || tr.threshold != 2 * (n - 1) / 3 + 1
-        || tr.num_parties != n
+    }) || tr.threshold < 2
+        || tr.threshold > tr.num_parties
+        || tr.num_parties > qtn_core::committee::MAX_COMMITTEE_MEMBERS
+        || d.senders.len() != tr.threshold
+        || d.participants.len() < tr.threshold
         || *d.batch.attempt.order.key_id
             != hash("IssuerKey", &serde_bytes::Bytes::new(&tr.pk_bytes))?
         || !valid_transcript(tr)
@@ -747,11 +751,11 @@ fn accounting_covers_all_three_comparisons_and_rejected_candidates() {
     assert_eq!(base.input_masks, 1280);
     assert_eq!(base.dabits, 100096);
     assert_eq!(base.binary_triples, 4352 * 116 + 2816 + 3070 + 13);
-    let full = ResourcePlan::for_batch(6, 17).unwrap();
-    assert_eq!(full.binary_triples, base.binary_triples * 6 + 17 * 23);
-    assert_eq!(full.dabits, base.dabits * 6 + 17 * 23);
+    let full = ResourcePlan::for_batch(4, 15).unwrap();
+    assert_eq!(full.binary_triples, base.binary_triples * 4 + 15 * 23);
+    assert_eq!(full.dabits, base.dabits * 4 + 15 * 23);
     assert!(ResourcePlan::for_batch(1, usize::MAX).is_err());
-    assert!(ResourcePlan::for_batch(7, 0).is_err());
+    assert!(ResourcePlan::for_batch(17, 0).is_err());
 }
 
 /// End-to-end online circuit test. Fixed public preprocessing is a test vector
@@ -820,7 +824,7 @@ fn full_slot_over_nine_signed_links_checks_and_releases_one_winner() {
         previous_result_digest: id,
     };
     validate_signing_input(&decision, &tr).unwrap();
-    for slots in [vec![], vec![0, 0], vec![1, 0], vec![18], (0..7).collect()] {
+    for slots in [vec![], vec![0, 0], vec![1, 0], vec![16], (0..5).collect()] {
         let mut corrupt = decision.clone();
         corrupt.batch.slot_indices = slots;
         assert!(validate_signing_input(&corrupt, &tr).is_err());

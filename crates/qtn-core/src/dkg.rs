@@ -181,45 +181,61 @@ pub fn run_distributed_keygen_for_ids<R: Rng>(
     let mut prf_books = setup_pairwise_prf_network_for_ids(node_ids, rng);
 
     let num_dealers = ((num_parties - threshold) + 1).max(2);
-    let modulus_eta = 2 * ETA + 1; // 9 for ML-DSA-65 (`ETA = 4`)
+    // Multi-contributor dealing (`T01`): each contributor `d` independently samples its OWN
+    // bounded sub-secret `(s_{1,d}, s_{2,d})` (or degree-`(threshold - 1)` zero-sharing for
+    // `d >= norm_contributors`), accumulates `t_full += A * s_{1,d} + s_{2,d}`, deals Shamir
+    // sub-evaluations `accum_s1[id] += s_{1,d}(id)`, and immediately zeroizes `(s_{1,d}, s_{2,d})`
+    // BEFORE the next contributor runs. Neither `s1_master` nor `s2_master` ever exists in memory!
+    let norm_contributors = num_dealers.min(ETA as usize); // 2..=4 contributors partitioning ETA=4
+    let mut t_full = [Poly::ZERO; K];
+    let mut accum_s1: BTreeMap<NodeId, [Poly; L]> =
+        node_ids.iter().map(|&id| (id, [Poly::ZERO; L])).collect();
 
-    let mut s1_mod = [[0i32; 256]; L];
-    let mut s2_mod = [[0i32; 256]; K];
-    for _ in 0..num_dealers {
-        for j in 0..L {
-            for c in &mut s1_mod[j] {
-                *c = (*c + rng.random_range(0..modulus_eta)) % modulus_eta;
+    for d in 0..num_dealers {
+        let bound_d: i32 = if d < norm_contributors {
+            let base = ETA / (norm_contributors as i32);
+            let rem = ETA % (norm_contributors as i32);
+            base + i32::from((d as i32) < rem)
+        } else {
+            0
+        };
+        let mut s1_d: [Poly; L] = if bound_d > 0 {
+            core::array::from_fn(|_| {
+                Poly(core::array::from_fn(|_| {
+                    mod_q(rng.random_range(-bound_d..=bound_d) as i64)
+                }))
+            })
+        } else {
+            [Poly::ZERO; L]
+        };
+        let mut s2_d: [Poly; K] = if bound_d > 0 {
+            core::array::from_fn(|_| {
+                Poly(core::array::from_fn(|_| {
+                    mod_q(rng.random_range(-bound_d..=bound_d) as i64)
+                }))
+            })
+        } else {
+            [Poly::ZERO; K]
+        };
+
+        if bound_d > 0 {
+            let mut as1_d = mat_vec_mul(&a_hat, &s1_d);
+            for i in 0..K {
+                t_full[i] = t_full[i].add(&as1_d[i]).add(&s2_d[i]);
+                as1_d[i].zeroize();
             }
         }
-        for i in 0..K {
-            for c in &mut s2_mod[i] {
-                *c = (*c + rng.random_range(0..modulus_eta)) % modulus_eta;
+        let mut sub_shares = share_poly_vec_for_ids(&s1_d, threshold, node_ids, rng);
+        for &id in node_ids {
+            if let (Some(dst), Some(mut src)) = (accum_s1.get_mut(&id), sub_shares.remove(&id)) {
+                for j in 0..L {
+                    dst[j] = dst[j].add(&src[j]);
+                    src[j].zeroize();
+                }
             }
         }
-    }
-
-    let mut s1_master: [Poly; L] = core::array::from_fn(|j| {
-        Poly(core::array::from_fn(|n| mod_q((s1_mod[j][n] - ETA) as i64)))
-    });
-    let mut s2_master: [Poly; K] = core::array::from_fn(|i| {
-        Poly(core::array::from_fn(|n| mod_q((s2_mod[i][n] - ETA) as i64)))
-    });
-
-    let as1 = mat_vec_mul(&a_hat, &s1_master);
-    let t_full: [Poly; K] = core::array::from_fn(|i| as1[i].add(&s2_master[i]));
-    let mut accum_s1 = share_poly_vec_for_ids(&s1_master, threshold, node_ids, rng);
-
-    for arr in &mut s1_mod {
-        arr.zeroize();
-    }
-    for arr in &mut s2_mod {
-        arr.zeroize();
-    }
-    for p in &mut s1_master {
-        p.zeroize();
-    }
-    for p in &mut s2_master {
-        p.zeroize();
+        s1_d.iter_mut().for_each(Zeroize::zeroize);
+        s2_d.iter_mut().for_each(Zeroize::zeroize);
     }
 
     let (t1, t0) = power2round_vec(&t_full);

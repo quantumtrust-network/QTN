@@ -62,6 +62,7 @@ pub struct Outbox {
 pub struct SigningBatch<'a> {
     pub context: &'a BatchContext,
     pub width: u8,
+    pub threshold: usize,
     pub slots_root: Id,
     pub leaves: &'a [SlotLeaf],
     pub paths: &'a [Vec<Id>],
@@ -73,7 +74,9 @@ pub struct SigningBatch<'a> {
 }
 impl SlotLeaf {
     pub fn tree(leaves: &[Self]) -> Result<Tree, String> {
-        if leaves.len() != 18 || leaves.iter().enumerate().any(|(i, l)| i != l.slot as usize) {
+        if leaves.len() != qtn_zk::threshold::SLOTS
+            || leaves.iter().enumerate().any(|(i, l)| i != l.slot as usize)
+        {
             return Err("bad manifest ordering".into());
         }
         let bytes = leaves
@@ -92,22 +95,26 @@ impl SigningBatch<'_> {
             sender,
         }
     }
-    fn n(&self) -> usize {
-        if self.context.attempt.order.key_slot.tag_byte() == 1 {
-            16
-        } else {
-            13
-        }
+    fn members(&self) -> Vec<u32> {
+        self.shares.keys().copied().collect()
     }
     fn challenges(&self, sender: u32) -> Result<Vec<[u64; 256]>, String> {
         let slots = batch_slots(self.pos(sender).slot, self.width, self.context.batch_idx)?;
+        let n = self.shares.len();
         if self.context.slot_indices != slots
             || self.leaves.len() != slots.len()
             || self.paths.len() != slots.len()
             || self.tbs.is_empty()
             || !(self.ctx.is_empty() || self.ctx == crate::threshold::SELF_TEST_CTX)
             || *self.context.attempt.order.key_id != hash("IssuerKey", &Bytes::new(self.issuer))?
-            || !self.shares.keys().copied().eq(1..=self.n() as u32)
+            || n < 2
+            || n > crate::committee::MAX_COMMITTEE_MEMBERS
+            || self.threshold < 2
+            || self.threshold > n
+            || self
+                .shares
+                .keys()
+                .any(|&id| !(1..=qtn_zk::poseidon::MAX_HEADER_NODE_ID).contains(&id))
             || !self.transport.keys().eq(self.shares.keys())
             || !self.shares.contains_key(&sender)
         {
@@ -123,7 +130,7 @@ impl SigningBatch<'_> {
                 "SigningSlots",
                 self.slots_root,
                 slot as usize,
-                18,
+                qtn_zk::threshold::SLOTS,
                 &cbor2::to_canonical_vec(l).map_err(|e| e.to_string())?,
                 path,
             )?;
@@ -186,8 +193,9 @@ impl SigningBatch<'_> {
     ) -> Result<Outbox, String> {
         let challenges = self.challenges(sender)?;
         let pos = self.pos(sender);
-        let n = self.n();
-        let degree = (n - 1) / 3;
+        let members = self.members();
+        let n = members.len();
+        let degree = (self.threshold - 1) / 2;
         let mut rng = os_seeded_rng();
         if nonces.len() != challenges.len()
             || pos.commit(Block::Secret, &secret)? != *self.shares[&sender]
@@ -228,8 +236,8 @@ impl SigningBatch<'_> {
                             .map(|_| rng.random_range(0..Q_MLDSA))
                             .collect::<Vec<_>>(),
                     );
-                    for (idx, o) in shares.iter_mut().enumerate() {
-                        let x = idx as u64 + 1;
+                    for (&member_id, o) in members.iter().zip(shares.iter_mut()) {
+                        let x = member_id as u64;
                         let high = higher.iter().fold(0, |a, &y| (a * x + y) % Q_MLDSA);
                         o.coeffs.push((high * x + constant) % Q_MLDSA);
                     }
@@ -239,9 +247,9 @@ impl SigningBatch<'_> {
             witness.push(nonce);
             com.push(ByteArray::new(pos.commit(Block::Quotient(s), &q)?));
             witness.push(q);
-            for (i, o) in shares.into_iter().enumerate() {
+            for (&member_id, o) in members.iter().zip(shares) {
                 com.push(ByteArray::new(
-                    pos.commit(Block::Delivery(s, i as u32 + 1), &o)?,
+                    pos.commit(Block::Delivery(s, member_id), &o)?,
                 ));
                 witness.push(o);
             }
@@ -249,16 +257,16 @@ impl SigningBatch<'_> {
         let core = self.core(sender, &com)?;
         let mut ciphertexts = Vec::new();
         let mut seeds = Zeroizing::new(Vec::new());
-        for j in 1..=n {
+        for (idx, &receiver_id) in members.iter().enumerate() {
             let indices: Vec<_> = (0..challenges.len())
-                .map(|i| 3 + i * (n + 2) + j - 1)
+                .map(|i| 3 + i * (n + 2) + idx)
                 .collect();
             let values: Vec<_> = indices.iter().map(|&i| &witness[i]).collect();
             let cs: Vec<_> = indices.iter().map(|&i| *com[i]).collect();
             seeds.push(rng.random());
             ciphertexts.push(
-                self.delivery(core, sender, j as u32, &cs)?
-                    .encrypt(&seeds[j - 1], &values)?,
+                self.delivery(core, sender, receiver_id, &cs)?
+                    .encrypt(&seeds[idx], &values)?,
             );
         }
         let tree = Tree::new("SigningCiphertexts", &ciphertexts)?;
@@ -267,6 +275,8 @@ impl SigningBatch<'_> {
             pos,
             width: self.width,
             batch: self.context.batch_idx,
+            members: &members,
+            threshold: self.threshold,
             context: core,
             ciphertext_root: *tree.root(),
             challenges: &challenges,
@@ -286,7 +296,7 @@ impl SigningBatch<'_> {
         let mut deliveries = Vec::new();
         for (i, ct) in ciphertexts.into_iter().enumerate() {
             deliveries.push(DirectedCiphertext {
-                receiver: i as u32 + 1,
+                receiver: members[i],
                 ciphertext: ByteBuf::from(ct),
                 path: tree.path(i)?,
             });
@@ -305,11 +315,12 @@ impl SigningBatch<'_> {
         dk: &[u8],
     ) -> Result<Received, String> {
         let challenges = self.challenges(h.sender)?;
-        let n = self.n();
-        let j = delivery.receiver as usize;
-        if j == 0
-            || j > n
-            || h.proof.len() > MAX_PROOF
+        let members = self.members();
+        let n = members.len();
+        let Ok(idx) = members.binary_search(&delivery.receiver) else {
+            return Err("invalid signed header".into());
+        };
+        if h.proof.len() > MAX_PROOF
             || h.commitments.len() != 1 + challenges.len() * (n + 2)
             || h.commitments[0] != self.shares[&h.sender]
             || delivery.ciphertext.len() != 1104 + 3712 * challenges.len()
@@ -323,12 +334,12 @@ impl SigningBatch<'_> {
             if h.commitments[1 + i * (n + 2)] != leaf.nonces[&h.sender] {
                 return Err("manifest nonce mismatch".into());
             }
-            cs.push(*h.commitments[2 + j + i * (n + 2)]);
+            cs.push(*h.commitments[3 + idx + i * (n + 2)]);
         }
         Tree::verify(
             "SigningCiphertexts",
             h.ciphertext_root,
-            j - 1,
+            idx,
             n,
             &delivery.ciphertext,
             &delivery.path,
@@ -339,6 +350,8 @@ impl SigningBatch<'_> {
             pos: self.pos(h.sender),
             width: self.width,
             batch: self.context.batch_idx,
+            members: &members,
+            threshold: self.threshold,
             context: core,
             ciphertext_root: *h.ciphertext_root,
             challenges: &challenges,
@@ -369,16 +382,24 @@ pub fn combine(
     receiver: u32,
     inputs: Vec<Received>,
 ) -> Result<Zeroizing<Vec<Vec<u64>>>, String> {
+    combine_with_threshold(d, d.senders.len(), receiver, inputs)
+}
+
+/// Computes this recipient's degree-`f` evaluations while checking the authoritative `threshold`.
+pub fn combine_with_threshold(
+    d: &SigningDecision,
+    threshold: usize,
+    receiver: u32,
+    inputs: Vec<Received>,
+) -> Result<Zeroizing<Vec<Vec<u64>>>, String> {
     let slots = d.batch.slot_indices.len();
-    let t = if d.batch.attempt.order.key_slot.tag_byte() == 1 {
-        11
-    } else {
-        9
-    };
     if slots == 0
-        || slots > 6
+        || slots > qtn_zk::threshold::SLOTS
+        || threshold < 2
+        || d.senders.len() != threshold
+        || d.participants.len() < threshold
+        || d.senders.windows(2).any(|w| w[0] >= w[1])
         || !d.participants.contains(&receiver)
-        || d.senders.len() != t
         || !inputs
             .iter()
             .map(|v| v.sender)
@@ -457,13 +478,23 @@ fn sender_proves_and_recipient_opens_only_its_directed_share() {
     };
     let mut transport = BTreeMap::new();
     let mut shares = Headers::new();
-    for i in 1..=13 {
-        let (ek, _) = ml_kem_768_keygen_from_seed([i as u8; 32], [4; 32]);
-        transport.insert(i, ByteBuf::from(ek.to_vec()));
-        shares.insert(i, Id::new([i as u8; 32]));
+    let dynamic_ids = [3u32, 9, 17, 25, 42];
+    let pos = Position {
+        slot: pos.slot,
+        epoch: pos.epoch,
+        bundle: pos.bundle,
+        sender: dynamic_ids[0],
+    };
+    for (idx, &id) in dynamic_ids.iter().enumerate() {
+        let (ek, _) = ml_kem_768_keygen_from_seed([(idx + 1) as u8; 32], [4; 32]);
+        transport.insert(id, ByteBuf::from(ek.to_vec()));
+        shares.insert(id, Id::new([id as u8; 32]));
     }
-    shares.insert(1, Id::new(pos.commit(Block::Secret, &secret).unwrap()));
-    let mut leaves: Vec<_> = (0..18)
+    shares.insert(
+        dynamic_ids[0],
+        Id::new(pos.commit(Block::Secret, &secret).unwrap()),
+    );
+    let mut leaves: Vec<_> = (0..16)
         .map(|slot| SlotLeaf {
             slot,
             w1: ByteArray::new([1; 768]),
@@ -472,11 +503,12 @@ fn sender_proves_and_recipient_opens_only_its_directed_share() {
         .collect();
     leaves[0]
         .nonces
-        .insert(1, Id::new(pos.commit(Block::Nonce(0), &nonce).unwrap()));
+        .insert(dynamic_ids[0], Id::new(pos.commit(Block::Nonce(0), &nonce).unwrap()));
     let t = SlotLeaf::tree(&leaves).unwrap();
     let mut b = SigningBatch {
         context: &context,
         width: 1,
+        threshold: 3,
         slots_root: t.root(),
         leaves: &leaves[..1],
         paths: &[t.path(0).unwrap()],
@@ -486,17 +518,23 @@ fn sender_proves_and_recipient_opens_only_its_directed_share() {
         shares: &shares,
         transport: &transport,
     };
-    b.preflight(1).unwrap();
+    b.preflight(dynamic_ids[0]).unwrap();
     b.ctx = crate::threshold::SELF_TEST_CTX;
-    b.preflight(1).unwrap();
+    b.preflight(dynamic_ids[0]).unwrap();
     b.ctx = crate::committee::RESHARE_SELFTEST_SIG_CTX;
-    assert!(b.preflight(1).is_err());
+    assert!(b.preflight(dynamic_ids[0]).is_err());
     b.ctx = crate::threshold::SELF_TEST_CTX;
     let out = b
-        .send(1, secret, vec![nonce], &Zeroizing::new(sk.into_bytes()))
+        .send(
+            dynamic_ids[0],
+            secret,
+            vec![nonce],
+            &Zeroizing::new(sk.into_bytes()),
+        )
         .unwrap();
     let (_, dk) = ml_kem_768_keygen_from_seed([3; 32], [4; 32]);
     let msg = &out.deliveries[2];
+    assert_eq!(msg.receiver, dynamic_ids[2]);
     let got = b.receive(&out.header, msg, &issuer, &dk).unwrap();
     assert_eq!(got.values.len(), 1);
     assert!(b
@@ -512,7 +550,11 @@ fn both_issuer_tests_preflight_before_nonce_consumption() {
         committee::ThresholdKeySlot as Slot,
         threshold::{AttemptContext, OrderContext, SELF_TEST_CTX},
     };
-    for (slot, n) in [(Slot::Root, 16u32), (Slot::Ica, 13u32)] {
+    for (slot, threshold, ids) in [
+        (Slot::Root, 11usize, (1..=16u32).collect::<Vec<_>>()),
+        (Slot::Ica, 9usize, (1..=13u32).collect::<Vec<_>>()),
+        (Slot::Ica, 3usize, vec![4u32, 11, 23, 37, 51]),
+    ] {
         let issuer = [5; PK_BYTES];
         let z = Id::new([0; 32]);
         let order = OrderContext {
@@ -541,10 +583,13 @@ fn both_issuer_tests_preflight_before_nonce_consumption() {
             slot_indices: vec![0],
             mpc_material_root: z,
         };
-        let shares: Headers = (1..=n).map(|i| (i, z)).collect();
+        let shares: Headers = ids.iter().map(|&i| (i, z)).collect();
         let ek = qtn_zk::ml_kem_768_keygen_from_seed([1; 32], [2; 32]).0;
-        let transport = (1..=n).map(|i| (i, ByteBuf::from(ek.to_vec()))).collect();
-        let leaves: Vec<_> = (0..18)
+        let transport = ids
+            .iter()
+            .map(|&i| (i, ByteBuf::from(ek.to_vec())))
+            .collect();
+        let leaves: Vec<_> = (0..16)
             .map(|slot| SlotLeaf {
                 slot,
                 w1: ByteArray::new([0; W1_BYTES]),
@@ -556,6 +601,7 @@ fn both_issuer_tests_preflight_before_nonce_consumption() {
         let mut batch = SigningBatch {
             context: &context,
             width: 1,
+            threshold,
             slots_root: tree.root(),
             leaves: &leaves[..1],
             paths: &paths,
@@ -565,14 +611,15 @@ fn both_issuer_tests_preflight_before_nonce_consumption() {
             shares: &shares,
             transport: &transport,
         };
-        batch.preflight(n).unwrap();
+        let last_id = *ids.last().unwrap();
+        batch.preflight(last_id).unwrap();
         batch.ctx = b"";
-        batch.preflight(n).unwrap();
+        batch.preflight(last_id).unwrap();
         batch.ctx = crate::committee::RESHARE_SELFTEST_SIG_CTX;
-        assert!(batch.preflight(n).is_err());
+        assert!(batch.preflight(last_id).is_err());
         batch.ctx = SELF_TEST_CTX;
         let wrong = [tree.path(1).unwrap()];
         batch.paths = &wrong;
-        assert!(batch.preflight(n).is_err());
+        assert!(batch.preflight(last_id).is_err());
     }
 }

@@ -328,7 +328,7 @@ fn main() {
             std::process::exit(1);
         });
         let (bundle, _) = rt
-            .preprocess_offline_bundle(18, &mut rng)
+            .preprocess_offline_bundle(16, &mut rng)
             .unwrap_or_else(|e| {
                 eprintln!("error: Profile P2 offline Nonce MPC failed: {e}");
                 std::process::exit(1);

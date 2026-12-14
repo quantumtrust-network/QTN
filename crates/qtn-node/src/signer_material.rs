@@ -31,7 +31,7 @@ fn nonce_key(epoch: u64, bundle: u64, slot: u8) -> U64 {
     U64::new(bank(epoch) + FIRST_NONCE + slot, bundle)
 }
 fn delivery_key(s: &SigningAttempt, header: Id) -> Result<U64, String> {
-    if s.batch.batch_idx >= 18 {
+    if (s.batch.batch_idx as usize) >= qtn_zk::threshold::SLOTS {
         return Err("invalid delivery batch".into());
     }
     let id = hash("DisputeIndex", &(&s.batch, header))?;
@@ -175,12 +175,13 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         let bundle = m.bundle_id;
         let node = self.data.node_id;
         let meta = self.vault_meta.as_ref().ok_or("missing vault")?;
+        let slots_len = qtn_zk::threshold::SLOTS;
         if bundle == 0
             || self.data.key_slot == ThresholdKeySlot::VetKd
             || key_id == [0; 32]
             || !m.holders.contains(&node)
-            || leaves.len() != 18
-            || nonces.len() != 18
+            || leaves.len() != slots_len
+            || nonces.len() != slots_len
             || self.is_bundle_consumed(bundle)
             || meta.keys().any(|k| {
                 (bank(self.data.epoch) + FIRST_NONCE..=bank(self.data.epoch) + ALLOCATION)
@@ -194,8 +195,8 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
                         .contains(&k.prefix())
                 })
                 .count()
-                + 18
-                > MAX_BUNDLES * 18
+                + slots_len
+                > MAX_BUNDLES * slots_len
         {
             return Err("invalid, spent or excess nonce bundle".into());
         }
@@ -377,7 +378,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         if self.is_bundle_consumed(m.bundle_id) || !m.holders.contains(&self.data.node_id) {
             return Err("spent or unheld bundle".into());
         }
-        self.check_slots(key_id, m, 0..18)
+        self.check_slots(key_id, m, 0..qtn_zk::threshold::SLOTS as u8)
     }
     fn check_slots(
         &self,
@@ -457,18 +458,24 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         let until = s.batch.attempt.order.expires_at_height;
         let meta = self.vault_meta.as_ref().ok_or("missing vault")?;
         let n = out.deliveries.len();
+        let max_node = qtn_zk::poseidon::MAX_HEADER_NODE_ID;
         if meta.get(&k).is_some()
             || meta.keys().filter(|k| k.prefix() >= FIRST_DELIVERY).count() >= MAX_DISPUTE_BATCHES
             || out.seeds.len() != n
-            || !matches!(n, 13 | 16)
+            || !(2..=qtn_core::committee::MAX_COMMITTEE_MEMBERS).contains(&n)
+            || out
+                .deliveries
+                .iter()
+                .any(|d| !(1..=max_node).contains(&d.receiver))
+            || out
+                .deliveries
+                .windows(2)
+                .any(|w| w[0].receiver >= w[1].receiver)
         {
             return Err("invalid or full delivery retention".into());
         }
         let mut sealed = until.to_be_bytes().to_vec();
         for (i, (delivery, seed)) in out.deliveries.iter().zip(out.seeds.iter()).enumerate() {
-            if delivery.receiver as usize != i + 1 {
-                return Err("bad recipient".into());
-            }
             Tree::verify(
                 "SigningCiphertexts",
                 out.header.ciphertext_root,
@@ -478,6 +485,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
                 &delivery.path,
             )?;
             let aad = delivery_aad(&s.batch, until, header, delivery)?;
+            sealed.extend(delivery.receiver.to_be_bytes());
             sealed.extend(self.data.seal_material(&k, &aad, seed)?);
         }
         let mut meta = self.take_vault_meta()?;
@@ -499,15 +507,18 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             .and_then(|m| m.get(&k))
             .ok_or("delivery seed unavailable")?;
         let until = s.batch.attempt.order.expires_at_height;
+        let entry_len = 4 + SEALED_SEED;
         if data.get(..8) != Some(until.to_be_bytes().as_slice())
             || height >= until
-            || !(1..=16).contains(&delivery.receiver)
+            || !(1..=qtn_zk::poseidon::MAX_HEADER_NODE_ID).contains(&delivery.receiver)
+            || (data.len() - 8) % entry_len != 0
         {
             return Err("expired or invalid complaint".into());
         }
-        let start = 8 + (delivery.receiver as usize - 1) * SEALED_SEED;
-        let raw = data
-            .get(start..start + SEALED_SEED)
+        let raw = data[8..]
+            .chunks_exact(entry_len)
+            .find(|chunk| u32::from_be_bytes(chunk[..4].try_into().unwrap()) == delivery.receiver)
+            .map(|chunk| &chunk[4..])
             .ok_or("unknown receiver")?;
         let plain =
             self.data
@@ -556,7 +567,7 @@ fn sealed_slots_and_individual_complaints_survive_only_their_windows() {
             bundle: 17,
             sender: 1,
         };
-        let nonces: Vec<_> = (0..18)
+        let nonces: Vec<_> = (0..16)
             .map(|i| Opening {
                 coeffs: vec![i; 1280],
                 salt: [i as u8; 32],

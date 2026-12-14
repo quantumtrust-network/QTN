@@ -45,7 +45,88 @@ pub const fn gf256_mul_u64(mut a: u64, mut b: u64) -> u64 {
     p
 }
 
-/// Constant-time SWAR slice multiply-accumulate: `dst[i] ^= gf256_mul(c, src[i])`.
+#[inline]
+fn build_split_nibble_tables(c: u8) -> ([u8; 16], [u8; 16]) {
+    let mut lo = [0u8; 16];
+    let mut hi = [0u8; 16];
+    let mut k = 0usize;
+    while k < 16 {
+        lo[k] = gf256_mul(c, k as u8);
+        hi[k] = gf256_mul(c, (k as u8) << 4);
+        k += 1;
+    }
+    (lo, hi)
+}
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn gf256_mul_const_xor_neon(c: u8, src: &[u8], dst: &mut [u8]) {
+    use core::arch::aarch64::{
+        vandq_u8, vdupq_n_u8, veorq_u8, vld1q_u8, vqtbl1q_u8, vshrq_n_u8, vst1q_u8,
+    };
+    let (lo_arr, hi_arr) = build_split_nibble_tables(c);
+    let lo_tbl = vld1q_u8(lo_arr.as_ptr());
+    let hi_tbl = vld1q_u8(hi_arr.as_ptr());
+    let mask_0f = vdupq_n_u8(0x0F);
+
+    let len = src.len();
+    let chunks = len / 16;
+    let s_ptr = src.as_ptr();
+    let d_ptr = dst.as_mut_ptr();
+    for idx in 0..chunks {
+        let off = idx * 16;
+        let v = vld1q_u8(s_ptr.add(off));
+        let d = vld1q_u8(d_ptr.add(off));
+        let prod = veorq_u8(
+            vqtbl1q_u8(lo_tbl, vandq_u8(v, mask_0f)),
+            vqtbl1q_u8(hi_tbl, vshrq_n_u8::<4>(v)),
+        );
+        vst1q_u8(d_ptr.add(off), veorq_u8(d, prod));
+    }
+    for i in (chunks * 16)..len {
+        let v = src[i];
+        dst[i] ^= lo_arr[(v & 0x0F) as usize] ^ hi_arr[(v >> 4) as usize];
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn gf256_mul_const_xor_avx2(c: u8, src: &[u8], dst: &mut [u8]) {
+    use core::arch::x86_64::{
+        _mm256_and_si256, _mm256_broadcastsi128_si256, _mm256_loadu_si256, _mm256_set1_epi8,
+        _mm256_shuffle_epi8, _mm256_srli_epi16, _mm256_storeu_si256, _mm256_xor_si256,
+        _mm_loadu_si128, __m128i, __m256i,
+    };
+    let (lo_arr, hi_arr) = build_split_nibble_tables(c);
+    let lo_tbl = _mm256_broadcastsi128_si256(_mm_loadu_si128(lo_arr.as_ptr() as *const __m128i));
+    let hi_tbl = _mm256_broadcastsi128_si256(_mm_loadu_si128(hi_arr.as_ptr() as *const __m128i));
+    let mask_0f = _mm256_set1_epi8(0x0F);
+
+    let len = src.len();
+    let chunks = len / 32;
+    let s_ptr = src.as_ptr();
+    let d_ptr = dst.as_mut_ptr();
+    for idx in 0..chunks {
+        let off = idx * 32;
+        let v = _mm256_loadu_si256(s_ptr.add(off) as *const __m256i);
+        let d = _mm256_loadu_si256(d_ptr.add(off) as *const __m256i);
+        let lo_idx = _mm256_and_si256(v, mask_0f);
+        let hi_idx = _mm256_and_si256(_mm256_srli_epi16::<4>(v), mask_0f);
+        let prod = _mm256_xor_si256(
+            _mm256_shuffle_epi8(lo_tbl, lo_idx),
+            _mm256_shuffle_epi8(hi_tbl, hi_idx),
+        );
+        _mm256_storeu_si256(d_ptr.add(off) as *mut __m256i, _mm256_xor_si256(d, prod));
+    }
+    for i in (chunks * 32)..len {
+        let v = src[i];
+        dst[i] ^= lo_arr[(v & 0x0F) as usize] ^ hi_arr[(v >> 4) as usize];
+    }
+}
+
+/// Constant-time SIMD/SWAR slice multiply-accumulate: `dst[i] ^= gf256_mul(c, src[i])`.
 #[inline]
 pub fn gf256_mul_const_xor_slice(c: u8, src: &[u8], dst: &mut [u8]) {
     debug_assert_eq!(src.len(), dst.len());
@@ -65,53 +146,214 @@ pub fn gf256_mul_const_xor_slice(c: u8, src: &[u8], dst: &mut [u8]) {
         }
         return;
     }
-    let c8 = (c as u64).wrapping_mul(0x0101_0101_0101_0101);
-    let chunks = src.len() / 8;
-    for idx in 0..chunks {
-        let off = idx * 8;
-        let s = u64::from_ne_bytes(src[off..off + 8].try_into().unwrap());
-        let d = u64::from_ne_bytes(dst[off..off + 8].try_into().unwrap());
-        dst[off..off + 8].copy_from_slice(&(d ^ gf256_mul_u64(s, c8)).to_ne_bytes());
+    #[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
+    {
+        // SAFETY: `+neon` is enabled at compile time via `.cargo/config.toml`; register-only `TBL`
+        // has zero data-dependent memory accesses.
+        unsafe {
+            gf256_mul_const_xor_neon(c, src, dst);
+        }
+        return;
     }
-    for i in (chunks * 8)..src.len() {
-        dst[i] ^= gf256_mul(c, src[i]);
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        // SAFETY: `+avx2` is enabled at compile time via `.cargo/config.toml`; register-only `VPSHUFB`
+        // has zero data-dependent memory accesses.
+        unsafe {
+            gf256_mul_const_xor_avx2(c, src, dst);
+        }
+        return;
+    }
+    #[allow(unreachable_code)]
+    {
+        let c8 = (c as u64).wrapping_mul(0x0101_0101_0101_0101);
+        let chunks = src.len() / 8;
+        for idx in 0..chunks {
+            let off = idx * 8;
+            let s = u64::from_ne_bytes(src[off..off + 8].try_into().unwrap());
+            let d = u64::from_ne_bytes(dst[off..off + 8].try_into().unwrap());
+            dst[off..off + 8].copy_from_slice(&(d ^ gf256_mul_u64(s, c8)).to_ne_bytes());
+        }
+        for i in (chunks * 8)..src.len() {
+            dst[i] ^= gf256_mul(c, src[i]);
+        }
     }
 }
 
-/// Constant-time SWAR Horner step: `dst[i] = gf256_mul(dst[i], x) ^ add[i]`.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn gf256_horner_step_neon(x: u8, add: &[u8], dst: &mut [u8]) {
+    use core::arch::aarch64::{
+        vandq_u8, vdupq_n_u8, veorq_u8, vld1q_u8, vqtbl1q_u8, vshrq_n_u8, vst1q_u8,
+    };
+    let (lo_arr, hi_arr) = build_split_nibble_tables(x);
+    let lo_tbl = vld1q_u8(lo_arr.as_ptr());
+    let hi_tbl = vld1q_u8(hi_arr.as_ptr());
+    let mask_0f = vdupq_n_u8(0x0F);
+
+    let len = add.len();
+    let chunks = len / 16;
+    let a_ptr = add.as_ptr();
+    let d_ptr = dst.as_mut_ptr();
+    for idx in 0..chunks {
+        let off = idx * 16;
+        let d = vld1q_u8(d_ptr.add(off));
+        let a = vld1q_u8(a_ptr.add(off));
+        let prod = veorq_u8(
+            vqtbl1q_u8(lo_tbl, vandq_u8(d, mask_0f)),
+            vqtbl1q_u8(hi_tbl, vshrq_n_u8::<4>(d)),
+        );
+        vst1q_u8(d_ptr.add(off), veorq_u8(prod, a));
+    }
+    for i in (chunks * 16)..len {
+        let v = dst[i];
+        dst[i] = lo_arr[(v & 0x0F) as usize] ^ hi_arr[(v >> 4) as usize] ^ add[i];
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn gf256_horner_step_avx2(x: u8, add: &[u8], dst: &mut [u8]) {
+    use core::arch::x86_64::{
+        _mm256_and_si256, _mm256_broadcastsi128_si256, _mm256_loadu_si256, _mm256_set1_epi8,
+        _mm256_shuffle_epi8, _mm256_srli_epi16, _mm256_storeu_si256, _mm256_xor_si256,
+        _mm_loadu_si128, __m128i, __m256i,
+    };
+    let (lo_arr, hi_arr) = build_split_nibble_tables(x);
+    let lo_tbl = _mm256_broadcastsi128_si256(_mm_loadu_si128(lo_arr.as_ptr() as *const __m128i));
+    let hi_tbl = _mm256_broadcastsi128_si256(_mm_loadu_si128(hi_arr.as_ptr() as *const __m128i));
+    let mask_0f = _mm256_set1_epi8(0x0F);
+
+    let len = add.len();
+    let chunks = len / 32;
+    let a_ptr = add.as_ptr();
+    let d_ptr = dst.as_mut_ptr();
+    for idx in 0..chunks {
+        let off = idx * 32;
+        let d = _mm256_loadu_si256(d_ptr.add(off) as *const __m256i);
+        let a = _mm256_loadu_si256(a_ptr.add(off) as *const __m256i);
+        let lo_idx = _mm256_and_si256(d, mask_0f);
+        let hi_idx = _mm256_and_si256(_mm256_srli_epi16::<4>(d), mask_0f);
+        let prod = _mm256_xor_si256(
+            _mm256_shuffle_epi8(lo_tbl, lo_idx),
+            _mm256_shuffle_epi8(hi_tbl, hi_idx),
+        );
+        _mm256_storeu_si256(d_ptr.add(off) as *mut __m256i, _mm256_xor_si256(prod, a));
+    }
+    for i in (chunks * 32)..len {
+        let v = dst[i];
+        dst[i] = lo_arr[(v & 0x0F) as usize] ^ hi_arr[(v >> 4) as usize] ^ add[i];
+    }
+}
+
+/// Constant-time SIMD/SWAR Horner step: `dst[i] = gf256_mul(dst[i], x) ^ add[i]`.
 #[inline]
 pub fn gf256_horner_step_slice(x: u8, add: &[u8], dst: &mut [u8]) {
     debug_assert_eq!(add.len(), dst.len());
-    let x8 = (x as u64).wrapping_mul(0x0101_0101_0101_0101);
-    let chunks = add.len() / 8;
-    for idx in 0..chunks {
-        let off = idx * 8;
-        let d = u64::from_ne_bytes(dst[off..off + 8].try_into().unwrap());
-        let a = u64::from_ne_bytes(add[off..off + 8].try_into().unwrap());
-        dst[off..off + 8].copy_from_slice(&(gf256_mul_u64(d, x8) ^ a).to_ne_bytes());
+    #[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
+    {
+        // SAFETY: `+neon` is enabled at compile time via `.cargo/config.toml`.
+        unsafe {
+            gf256_horner_step_neon(x, add, dst);
+        }
+        return;
     }
-    for i in (chunks * 8)..add.len() {
-        dst[i] = gf256_mul(dst[i], x) ^ add[i];
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        // SAFETY: `+avx2` is enabled at compile time via `.cargo/config.toml`.
+        unsafe {
+            gf256_horner_step_avx2(x, add, dst);
+        }
+        return;
+    }
+    #[allow(unreachable_code)]
+    {
+        let x8 = (x as u64).wrapping_mul(0x0101_0101_0101_0101);
+        let chunks = add.len() / 8;
+        for idx in 0..chunks {
+            let off = idx * 8;
+            let d = u64::from_ne_bytes(dst[off..off + 8].try_into().unwrap());
+            let a = u64::from_ne_bytes(add[off..off + 8].try_into().unwrap());
+            dst[off..off + 8].copy_from_slice(&(gf256_mul_u64(d, x8) ^ a).to_ne_bytes());
+        }
+        for i in (chunks * 8)..add.len() {
+            dst[i] = gf256_mul(dst[i], x) ^ add[i];
+        }
     }
 }
 
-/// Constant-time SWAR pointwise product + mask: `dst[i] = gf256_mul(a[i], b[i]) ^ mask[i]`.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn gf256_mul_xor_neon(a: &[u8], b: &[u8], mask: &[u8], dst: &mut [u8]) {
+    use core::arch::aarch64::{
+        vdup_n_p8, vdupq_n_p8, veorq_u8, vget_low_p8, vld1q_u8, vmull_high_p8, vmull_p8, vmulq_p8,
+        vreinterpretq_p8_u8, vreinterpretq_u8_p16, vreinterpretq_u8_p8, vst1q_u8, vuzp1q_u8,
+        vuzp2q_u8,
+    };
+    let poly_8 = vdup_n_p8(AES_POLY);
+    let poly_16 = vdupq_n_p8(AES_POLY);
+    let len = a.len();
+    let chunks = len / 16;
+    let a_ptr = a.as_ptr();
+    let b_ptr = b.as_ptr();
+    let m_ptr = mask.as_ptr();
+    let d_ptr = dst.as_mut_ptr();
+    for idx in 0..chunks {
+        let off = idx * 16;
+        let va = vreinterpretq_p8_u8(vld1q_u8(a_ptr.add(off)));
+        let vb = vreinterpretq_p8_u8(vld1q_u8(b_ptr.add(off)));
+        let vm = vld1q_u8(m_ptr.add(off));
+
+        let p0 = vreinterpretq_u8_p16(vmull_p8(vget_low_p8(va), vget_low_p8(vb)));
+        let p1 = vreinterpretq_u8_p16(vmull_high_p8(va, vb));
+        let p_lo = vuzp1q_u8(p0, p1);
+        let p_hi = vreinterpretq_p8_u8(vuzp2q_u8(p0, p1));
+
+        let q1_0 = vreinterpretq_u8_p16(vmull_p8(vget_low_p8(p_hi), poly_8));
+        let q1_1 = vreinterpretq_u8_p16(vmull_high_p8(p_hi, poly_16));
+        let q1_lo = vuzp1q_u8(q1_0, q1_1);
+        let q1_hi = vreinterpretq_p8_u8(vuzp2q_u8(q1_0, q1_1));
+
+        let q2_lo = vreinterpretq_u8_p8(vmulq_p8(q1_hi, poly_16));
+        let prod = veorq_u8(veorq_u8(p_lo, q1_lo), q2_lo);
+        vst1q_u8(d_ptr.add(off), veorq_u8(prod, vm));
+    }
+    for i in (chunks * 16)..len {
+        dst[i] = gf256_mul(a[i], b[i]) ^ mask[i];
+    }
+}
+
+/// Constant-time SIMD/SWAR pointwise product + mask: `dst[i] = gf256_mul(a[i], b[i]) ^ mask[i]`.
 #[inline]
 pub fn gf256_mul_xor_slice(a: &[u8], b: &[u8], mask: &[u8], dst: &mut [u8]) {
     let len = a.len();
     debug_assert_eq!(len, b.len());
     debug_assert_eq!(len, mask.len());
     debug_assert_eq!(len, dst.len());
-    let chunks = len / 8;
-    for idx in 0..chunks {
-        let off = idx * 8;
-        let av = u64::from_ne_bytes(a[off..off + 8].try_into().unwrap());
-        let bv = u64::from_ne_bytes(b[off..off + 8].try_into().unwrap());
-        let mv = u64::from_ne_bytes(mask[off..off + 8].try_into().unwrap());
-        dst[off..off + 8].copy_from_slice(&(gf256_mul_u64(av, bv) ^ mv).to_ne_bytes());
+    #[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
+    {
+        // SAFETY: `+neon` is enabled at compile time via `.cargo/config.toml`.
+        unsafe {
+            gf256_mul_xor_neon(a, b, mask, dst);
+        }
+        return;
     }
-    for i in (chunks * 8)..len {
-        dst[i] = gf256_mul(a[i], b[i]) ^ mask[i];
+    #[allow(unreachable_code)]
+    {
+        let chunks = len / 8;
+        for idx in 0..chunks {
+            let off = idx * 8;
+            let av = u64::from_ne_bytes(a[off..off + 8].try_into().unwrap());
+            let bv = u64::from_ne_bytes(b[off..off + 8].try_into().unwrap());
+            let mv = u64::from_ne_bytes(mask[off..off + 8].try_into().unwrap());
+            dst[off..off + 8].copy_from_slice(&(gf256_mul_u64(av, bv) ^ mv).to_ne_bytes());
+        }
+        for i in (chunks * 8)..len {
+            dst[i] = gf256_mul(a[i], b[i]) ^ mask[i];
+        }
     }
 }
 
@@ -401,5 +643,38 @@ mod tests {
         let mut tampered_2d = prod_sh;
         tampered_2d[11][3] ^= 1;
         assert!(ctx.open_degree_2d(&tampered_2d).is_err());
+
+        // Exhaustively verify SIMD `gf256_mul_xor_slice`, `gf256_mul_const_xor_slice`, and
+        // `gf256_horner_step_slice` across all `65,536` `(a, b)` byte pairs + odd tails!
+        let mut all_a = Vec::with_capacity(65_539);
+        let mut all_b = Vec::with_capacity(65_539);
+        let mut all_m = Vec::with_capacity(65_539);
+        for a_val in 0..=255u8 {
+            for b_val in 0..=255u8 {
+                all_a.push(a_val);
+                all_b.push(b_val);
+                all_m.push(a_val.wrapping_mul(17) ^ b_val);
+            }
+        }
+        all_a.extend_from_slice(&[0xFF, 0x80, 0x1B]);
+        all_b.extend_from_slice(&[0xFF, 0x7F, 0x53]);
+        all_m.extend_from_slice(&[0xA5, 0x5A, 0x3C]);
+        let mut out_simd = vec![0u8; all_a.len()];
+        gf256_mul_xor_slice(&all_a, &all_b, &all_m, &mut out_simd);
+        for i in 0..all_a.len() {
+            assert_eq!(out_simd[i], gf256_mul(all_a[i], all_b[i]) ^ all_m[i]);
+        }
+        for c in [0u8, 1, 2, 0x1B, 0x53, 0x80, 0xFF] {
+            let mut dst = all_m[..275].to_vec();
+            gf256_mul_const_xor_slice(c, &all_a[..275], &mut dst);
+            for i in 0..275 {
+                assert_eq!(dst[i], all_m[i] ^ gf256_mul(c, all_a[i]));
+            }
+            let mut h_dst = all_a[..275].to_vec();
+            gf256_horner_step_slice(c, &all_b[..275], &mut h_dst);
+            for i in 0..275 {
+                assert_eq!(h_dst[i], gf256_mul(all_a[i], c) ^ all_b[i]);
+            }
+        }
     }
 }

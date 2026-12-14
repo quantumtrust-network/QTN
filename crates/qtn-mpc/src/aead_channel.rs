@@ -19,6 +19,7 @@
 //!    without false slashing.
 
 use cbor2::Cbor;
+use rand::RngExt;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::ChaCha20Poly1305;
 use fips203::ml_kem_768;
@@ -77,6 +78,16 @@ impl MpcPeerPrivateIdentity {
         }
     }
 
+    /// Generates a fresh random L2 signer identity pair from `rng` (`T04`: independent OS entropy,
+    /// zero derivation from public `node_id` / `epoch` / `bundle_id` parameters).
+    pub fn generate_random<R: rand::Rng>(node_id: NodeId, rng: &mut R) -> Self {
+        let mut dsa_seed = Zeroizing::new([0u8; 32]);
+        let mut kem_seed = Zeroizing::new([0u8; 64]);
+        rng.fill(&mut *dsa_seed);
+        rng.fill(&mut *kem_seed);
+        Self::from_seeds(node_id, &dsa_seed, &kem_seed)
+    }
+
     pub fn public_identity(&self) -> MpcPeerPublicIdentity {
         MpcPeerPublicIdentity {
             node_id: self.node_id,
@@ -102,6 +113,13 @@ impl MpcPeerPrivateIdentity {
                 .map_err(|e| format!("MLKEM768_DECAPS_FAILED: {e}"))?
                 .into_bytes(),
         ))
+    }
+
+    /// Borrows this actor's isolated `ML-DSA-65` secret key inside its own actor thread for
+    /// signing `COSE_Sign1` dispute responses (`WireSigShareBundle` / `WirePairwiseMaskOpening`).
+    #[inline]
+    pub fn auth_sk_bytes(&self) -> &[u8; MLDSA65_SK_BYTES] {
+        &self.auth_sk
     }
 }
 

@@ -322,7 +322,7 @@ pub struct LocalMpcParticipant<T> {
     f: usize,
     session: Hash,
     root: Hash,
-    round: u64,
+    pub(crate) round: u64,
     failed: bool,
     keys: BTreeMap<u32, [u8; PK_BYTES]>,
     sk: Zeroizing<[u8; 4032]>,

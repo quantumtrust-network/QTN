@@ -46,8 +46,19 @@ pub struct Plan {
 }
 impl Plan {
     pub fn session(&self) -> Result<Hash, String> {
-        let f = if self.slot == Slot::Root { 5 } else { 4 };
-        check_roster(&self.participants, f)?;
+        let m = self.participants.len();
+        if m < 3 || m > qtn_core::committee::MAX_COMMITTEE_MEMBERS {
+            return Err("invalid ceremony plan".into());
+        }
+        let min_f = if self.width == 0 {
+            if m < 4 {
+                return Err("DKG plan requires at least 4 BFT committee members".into());
+            }
+            (qtn_core::committee::bft_quorum(m) - 1) / 2
+        } else {
+            1
+        };
+        check_roster(&self.participants, min_f)?;
         if self.proving_parallelism == 0
             || self.proving_parallelism as usize > self.participants.len()
             || self.chain.is_empty()
@@ -55,14 +66,15 @@ impl Plan {
             || self.number == 0
             || self.key == Id::new([0; 32])
             || self.roster_root == Id::new([0; 32])
-            || self.width == 0 && self.participants.len() != 3 * f + 1
         {
             return Err("invalid ceremony plan".into());
         }
         if self.width != 0 {
             qtn_zk::threshold::batch_slots(self.slot.tag_byte(), self.width, 0)?;
         }
-        self.pos(self.participants[0]).profile()?;
+        for &id in &self.participants {
+            self.pos(id).profile()?;
+        }
         hash("OfflinePlan", &(21u8, self))
     }
     fn pos(&self, sender: u32) -> Position {
@@ -489,10 +501,12 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
     }
 
     fn start_plan(&mut self, plan: &Plan) -> Result<(), String> {
+        check_roster(&plan.participants, self.f)?;
         if self.round != 0
             || plan.participants != self.ids
             || plan.session()? != self.session
-            || self.f != if plan.slot == Slot::Root { 5 } else { 4 }
+            || (plan.width == 0
+                && self.f != (qtn_core::committee::bft_quorum(self.ids.len()) - 1) / 2)
         {
             return Err("incorrect offline roster or session".into());
         }
@@ -696,11 +710,7 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
         }
         coeff.zeroize();
         let mut dealers = BTreeMap::new();
-        let kind = match plan.slot {
-            Slot::Root => crate::wire::FoldedDeal::Root,
-            Slot::Ica => crate::wire::FoldedDeal::Ica,
-            Slot::VetKd => crate::wire::FoldedDeal::VetKd,
-        };
+        let kind = crate::wire::FoldedDeal::for_slot_degree(plan.slot, degree)?;
         for (i, assembly) in self.gather_folds(kind, &g)? {
             let mut poly = Zeroizing::new(kind.unpack(&assembly.finish()?)?);
             let fold_recv = fold(&points[&i], width, &theta, p);
@@ -985,8 +995,10 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
     ) -> Result<LocalBundle, String> {
         if plan.width == 0
             || plan.slot == Slot::VetKd
-            || tr.threshold != 2 * self.f + 1
-            || tr.num_parties != 3 * self.f + 1
+            || tr.threshold < 2 * self.f + 1
+            || tr.threshold > tr.num_parties
+            || self.ids.len() < tr.threshold
+            || self.ids.len() > tr.num_parties
             || tr.generation != plan.epoch
             || hash("IssuerKey", &Bytes::new(&tr.pk_bytes))? != *plan.key
             || pk_encode(&tr.rho, &tr.t1) != tr.pk_bytes
@@ -1000,29 +1012,23 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
         let alpha = self.random_shares::<Fq6>(1)?[0];
         let mut low = Zeroizing::new(Vec::with_capacity(SLOTS * L * 256));
         let mut outputs = Vec::with_capacity(SLOTS);
-        let num_dealers = self.f + 1;
-        let my_idx = self.participant_index()?;
-        let bound_per_dealer = ((qtn_core::ring::GAMMA1 - 1) / (num_dealers as i32)) as i64;
+        // Exact NIST FIPS 204 Algorithm 34 `ExpandMask` / `BitUnpack(gamma1 - 1, gamma1)`
+        // distribution (`T03`): sample 20 independent unbiased random-square bits `b_0..b_19` per
+        // coefficient (`u = sum_{k=0}^{19} b_k * 2^k in [0, 2^20)`), and set
+        // `y = GAMMA1 - u in [-(GAMMA1 - 1), GAMMA1]`, with ZERO `w_0` pre-filtering so conditional
+        // online acceptance preserves exact FIPS 204 HVZK and 0.0 bits of active-dealer bias.
         for _ in 0..SLOTS {
-            let local_contrib = Zeroizing::new(
-                (0..(L * 256))
-                    .map(|_| {
-                        if my_idx < num_dealers {
-                            let v = self.rng.random_range(-bound_per_dealer..=bound_per_dealer);
-                            Fq6::base(qtn_core::ring::mod_q(v) as u64)
-                        } else {
-                            Fq6::ZERO
-                        }
+            let bits = self.random_bits::<Fq6>(20 * L * 256)?;
+            let nonce = Zeroizing::new(
+                bits.chunks_exact(20)
+                    .map(|b| {
+                        let u = b.iter().enumerate().fold(Fq6::ZERO, |acc, (k, &bit)| {
+                            acc.add(bit.mul(Fq6::at(1u32 << k)))
+                        });
+                        Fq6::at(qtn_core::ring::GAMMA1 as u32).sub(u)
                     })
                     .collect::<Vec<_>>(),
             );
-            let rows = self.vss_checked(&local_contrib)?;
-            let mut nonce = Zeroizing::new(vec![Fq6::ZERO; L * 256]);
-            for row in rows.iter().take(num_dealers) {
-                for (dst, &v) in nonce.iter_mut().zip(row.iter()) {
-                    *dst = dst.add(v);
-                }
-            }
             low.extend(nonce.iter().map(|x| x.limb()));
             let auth = self.authenticate_row(alpha, &nonce)?;
             let w1 = signing::offline_high_bits(&mut self, tr, &auth, alpha)?;

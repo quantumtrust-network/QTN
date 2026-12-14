@@ -127,7 +127,7 @@ pub const fn slot_from_u8(raw: u8) -> Result<ThresholdKeySlot, CodecError> {
     }
 }
 
-pub const ALL_SLOTS: u32 = (1 << 18) - 1;
+pub const ALL_SLOTS: u32 = (1 << (qtn_zk::threshold::SLOTS as u32)) - 1;
 
 /// Protocol 21 fixed journal record. Integer fields are big endian. Version,
 /// flags and reserved bytes are implicit constants in the in-memory type.
@@ -193,7 +193,8 @@ impl ConsumedNonceFrame {
                     && (if self.sub_slot == WHOLE_BUNDLE_SUB_SLOT {
                         self.bitmap == ALL_SLOTS
                     } else {
-                        self.sub_slot < 18 && self.bitmap == 1 << self.sub_slot
+                        (self.sub_slot as usize) < qtn_zk::threshold::SLOTS
+                            && self.bitmap == 1 << self.sub_slot
                     })
             }
             VetKdSession => {
@@ -211,7 +212,9 @@ impl ConsumedNonceFrame {
                 self.epoch == 1 && self.primary_id == 1 && self.bitmap == 0 && self.sub_slot == 0
             }
             SenderAdvance => {
-                self.key_slot != ThresholdKeySlot::VetKd && self.sub_slot < 17 && self.bitmap != 0
+                self.key_slot != ThresholdKeySlot::VetKd
+                    && (self.sub_slot as usize) + 1 < qtn_zk::threshold::SLOTS
+                    && self.bitmap != 0
             }
             OfflineStart | OfflineFreeze => {
                 self.primary_id != 0 && self.bitmap == 0 && self.sub_slot == 0
@@ -220,17 +223,19 @@ impl ConsumedNonceFrame {
                 self.key_slot != ThresholdKeySlot::VetKd
                     && self.primary_id > 0
                     && self.bitmap == 0
-                    && self.sub_slot < 18
+                    && (self.sub_slot as usize) < qtn_zk::threshold::SLOTS
             }
             Material => self.bitmap == 0,
             Ready => {
                 self.bitmap.is_power_of_two()
                     && self.bitmap <= 1 << 15
-                    && self.sub_slot < 18
+                    && (self.sub_slot as usize) < qtn_zk::threshold::SLOTS
                     && self.key_slot != ThresholdKeySlot::VetKd
             }
             Reserve => self.sub_slot == 0 && self.bitmap == 0,
-            Decision | ConsumeSlots | OpenWinner => self.bitmap != 0 && self.sub_slot < 18,
+            Decision | ConsumeSlots | OpenWinner => {
+                self.bitmap != 0 && (self.sub_slot as usize) < qtn_zk::threshold::SLOTS
+            }
             Close => self.bitmap == ALL_SLOTS,
         }
     }
@@ -1249,7 +1254,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
                     material::bank(frame.epoch) + material::ALLOCATION,
                     frame.primary_id,
                 ));
-                for i in 1..=18 {
+                for i in 1..=(qtn_zk::threshold::SLOTS as u8) {
                     meta.remove(&U64::new(material::bank(frame.epoch) + i, frame.primary_id));
                 }
             }

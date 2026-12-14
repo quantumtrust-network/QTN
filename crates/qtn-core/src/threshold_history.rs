@@ -713,7 +713,7 @@ fn verify_invalid_share(
             "SigningSlots",
             s.manifest.slots_root,
             slot as usize,
-            18,
+            qtn_zk::threshold::SLOTS,
             &cbor2::to_canonical_vec(leaf).map_err(|e| e.to_string())?,
             path,
         )?;
@@ -725,6 +725,7 @@ fn verify_invalid_share(
         );
     }
     let commitments: Vec<_> = claim.commitments.iter().map(|x| **x).collect();
+    let members: Vec<u32> = state.members.keys().copied().collect();
     let stmt = SignAndShare {
         pos: Position {
             slot: c.key_slot.tag_byte(),
@@ -734,6 +735,8 @@ fn verify_invalid_share(
         },
         width: s.manifest.width,
         batch: s.batch.batch_idx,
+        members: &members,
+        threshold: state.threshold,
         context: *core,
         ciphertext_root: *claim.ciphertext_root,
         challenges: &challenges,

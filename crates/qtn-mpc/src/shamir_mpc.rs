@@ -46,6 +46,20 @@ pub struct FqShamirContext {
     pub check_2d_rows: Vec<(usize, Vec<i32>)>,
 }
 
+/// Division-free Barrett reduction modulo `Q = 8,380,417` for any `0 <= x < 2^56`.
+#[inline(always)]
+pub const fn barrett_mod_q_u64(x: u64) -> i32 {
+    const Q_U64: u64 = Q as u64;
+    const M56: u128 = (1u128 << 56) / (Q_U64 as u128); // `8_598_330_387`
+    let q_est = ((x as u128 * M56) >> 56) as u64;
+    let r = x - q_est * Q_U64;
+    if r >= Q_U64 {
+        (r - Q_U64) as i32
+    } else {
+        r as i32
+    }
+}
+
 /// Computes Lagrange weights `L_i(eval_x)` over `F_q` for distinct 1-based `NodeId`s.
 pub fn fq_lagrange_weights_at(xs: &[NodeId], eval_x: u32) -> Result<Vec<i32>, String> {
     if xs.is_empty() {
@@ -126,17 +140,17 @@ impl FqShamirContext {
             }
         }
         for (p, &id) in self.party_ids.iter().enumerate() {
-            let x = id as i64;
+            let x = id as u64;
             let dst = &mut out[p];
             dst.copy_from_slice(&coeffs[deg - 1]);
             for k in (0..(deg - 1)).rev() {
                 let ck = &coeffs[k];
                 for i in 0..len {
-                    dst[i] = mod_q((dst[i] as i64) * x + (ck[i] as i64));
+                    dst[i] = barrett_mod_q_u64((dst[i] as u64) * x + (ck[i] as u64));
                 }
             }
             for i in 0..len {
-                dst[i] = mod_q((dst[i] as i64) * x + (secrets[i] as i64));
+                dst[i] = barrett_mod_q_u64((dst[i] as u64) * x + (secrets[i] as u64));
             }
         }
         for c in &mut coeffs {
@@ -152,11 +166,11 @@ impl FqShamirContext {
         for (k, row) in &self.check_d_rows {
             let actual = &shares[*k];
             for i in 0..len {
-                let mut acc = 0i64;
+                let mut acc = 0u64;
                 for p in 0..need {
-                    acc += (row[p] as i64) * (shares[p][i] as i64);
+                    acc += (row[p] as u64) * (shares[p][i] as u64);
                 }
-                if mod_q(acc) != actual[i] {
+                if barrett_mod_q_u64(acc) != actual[i] {
                     return Err(format!(
                         "FQ_RS_DEGREE_D_FAULT: party idx {} wire {} inconsistent",
                         k, i
@@ -166,11 +180,11 @@ impl FqShamirContext {
         }
         let mut out = vec![0i32; len];
         for i in 0..len {
-            let mut acc = 0i64;
+            let mut acc = 0u64;
             for p in 0..need {
-                acc += (self.rec_d_weights[p] as i64) * (shares[p][i] as i64);
+                acc += (self.rec_d_weights[p] as u64) * (shares[p][i] as u64);
             }
-            out[i] = mod_q(acc);
+            out[i] = barrett_mod_q_u64(acc);
         }
         Ok(out)
     }
@@ -185,11 +199,11 @@ impl FqShamirContext {
         for (k, row) in &self.check_2d_rows {
             let actual = &shares[*k];
             for i in 0..len {
-                let mut acc = 0i64;
+                let mut acc = 0u64;
                 for p in 0..need {
-                    acc += (row[p] as i64) * (shares[p][i] as i64);
+                    acc += (row[p] as u64) * (shares[p][i] as u64);
                 }
-                if mod_q(acc) != actual[i] {
+                if barrett_mod_q_u64(acc) != actual[i] {
                     return Err(format!(
                         "FQ_RS_DEGREE_2D_FAULT: party idx {} wire {} inconsistent",
                         k, i
@@ -199,11 +213,11 @@ impl FqShamirContext {
         }
         let mut out = vec![0i32; len];
         for i in 0..len {
-            let mut acc = 0i64;
+            let mut acc = 0u64;
             for p in 0..need {
-                acc += (rec_w[p] as i64) * (shares[p][i] as i64);
+                acc += (rec_w[p] as u64) * (shares[p][i] as u64);
             }
-            out[i] = mod_q(acc);
+            out[i] = barrett_mod_q_u64(acc);
         }
         Ok(out)
     }

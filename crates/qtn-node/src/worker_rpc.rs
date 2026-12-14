@@ -1652,7 +1652,7 @@ impl WorkerNetwork {
         {
             return Err("local test workers permit at most two prepared slots".into());
         }
-        if live.prep.len() >= 18
+        if live.prep.len() >= qtn_zk::threshold::SLOTS
             || live.prep.keys().any(|k| k.0 != m.bundle_id)
             || live.inbox.is_some()
             || live.winner.is_some()
@@ -1912,7 +1912,8 @@ impl WorkerNetwork {
                     CheckedBatch::Rejected { checks_root, vote } => {
                         let lock = s.lock.as_ref().ok_or("missing lock")?;
                         let previous = Id::new(hash("BatchRejected", &(lock, checks_root))?);
-                        live.rejected = if s.batch.slot_indices.last() == Some(&17) {
+                        live.rejected =
+                            if s.batch.slot_indices.last() == Some(&(qtn_zk::threshold::SLOTS as u8 - 1)) {
                             None
                         } else {
                             let expected = Id::new(hash("BatchContext", &s.next_batch(previous)?)?);

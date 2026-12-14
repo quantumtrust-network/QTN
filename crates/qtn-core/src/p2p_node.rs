@@ -31,21 +31,31 @@
 //! > shares are encrypted in transit.
 
 use crate::dkg::{PqKeyTranscript, ReplicaState};
+use crate::p2p_mpc::{
+    compute_peer_online_session_id, identify_culprits_from_dispute_packets,
+    run_replica_peer_online_sign, run_replica_peer_presig_ceremony, PeerMpcEndpoint,
+    PeerStreamMailbox, ReplicaOnlineSignOutcome, WireReplicaSlotDisputePacket,
+    WireSlotAcceptPermit,
+};
 use crate::pq_vetkd::{
     aggregate_encrypted_vetkd_shares, replica_derive_and_prove_standalone_vetkd_share_at_slot,
     verify_replica_vetkd_share_proof, AggregatedEncryptedVetKdShare, PqTransportPublicKey,
     PqVetKdCiphertext, ReplicaEncryptedVetKdShare, ReplicaVetKdShare, VetKdIbeMasterPublicKeyV3,
 };
-use crate::ring::{os_seeded_rng, Poly, L, PK_BYTES, Q, SIG_BYTES, W1_BYTES};
+use crate::ring::{os_seeded_rng, w1_decode, Poly, L, PK_BYTES, Q, SIG_BYTES, W1_BYTES};
 use crate::shamir::{signer_set_digest, validate_signer_set, NodeId};
 use crate::signer::{
-    replica_create_single_slot_share, SingleSlotSigShare, SlotMaskOpening, ThresholdSigShareBundle,
+    evaluate_single_slot_shares, replica_create_single_slot_share, SingleSlotSigShare,
+    SlotMaskOpening, ThresholdSigShareBundle, ThresholdSignError,
 };
 use crate::stash::{PreSignatureBundlePublic, ReplicaNonceBundleShare};
 use cbor2::Cbor;
 use cose2::{iana as cose_iana, Error as CoseError, Label as CoseLabel, Sign1Message};
 use fips204::ml_dsa_65;
 use fips204::traits::{KeyGen, SerDes, Signer, Verifier};
+use qtn_zk::{
+    ml_kem_768_keygen, validate_ml_kem_768_ek, ML_KEM_768_DK_BYTES, ML_KEM_768_EK_BYTES,
+};
 use rand_chacha::ChaCha20Rng;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -57,7 +67,7 @@ use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 use zeroize::Zeroize;
@@ -156,7 +166,7 @@ impl WireNonceShare {
     }
 }
 
-#[derive(Clone, Cbor)]
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct WirePublicBundle {
     #[cbor(key = 1)]
     pub bundle_id: u64,
@@ -164,6 +174,9 @@ pub struct WirePublicBundle {
     pub bundle_width: usize,
     #[cbor(key = 3)]
     pub slots_w1_encoded: Vec<ByteBuf>,
+    #[cbor(key = 4)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nonce_poseidon_commitments: Vec<BTreeMap<NodeId, ByteArray<32>>>,
 }
 
 impl From<&PreSignatureBundlePublic> for WirePublicBundle {
@@ -176,7 +189,47 @@ impl From<&PreSignatureBundlePublic> for WirePublicBundle {
                 .iter()
                 .map(|a| ByteBuf::from(a.to_vec()))
                 .collect(),
+            nonce_poseidon_commitments: b
+                .nonce_poseidon_commitments
+                .iter()
+                .map(|m| m.iter().map(|(&id, &c)| (id, ByteArray::new(c))).collect())
+                .collect(),
         }
+    }
+}
+
+impl WirePublicBundle {
+    pub fn try_into_native(self) -> Result<PreSignatureBundlePublic, String> {
+        if self.bundle_width == 0 || self.slots_w1_encoded.len() != self.bundle_width {
+            return Err("WirePublicBundle bundle_width mismatch".into());
+        }
+        let mut slots_w1_encoded = Vec::with_capacity(self.bundle_width);
+        let mut slots_w1_polys = Vec::with_capacity(self.bundle_width);
+        for w in &self.slots_w1_encoded {
+            let arr: [u8; W1_BYTES] = w
+                .as_slice()
+                .try_into()
+                .map_err(|_| "invalid w1 slot length (expected 768 B)".to_string())?;
+            slots_w1_polys.push(w1_decode(&arr));
+            slots_w1_encoded.push(arr);
+        }
+        if !self.nonce_poseidon_commitments.is_empty()
+            && self.nonce_poseidon_commitments.len() != self.bundle_width
+        {
+            return Err("WirePublicBundle nonce_poseidon_commitments length mismatch".into());
+        }
+        let nonce_poseidon_commitments = self
+            .nonce_poseidon_commitments
+            .into_iter()
+            .map(|m| m.into_iter().map(|(id, c)| (id, c.into_array())).collect())
+            .collect();
+        Ok(PreSignatureBundlePublic {
+            bundle_id: self.bundle_id,
+            bundle_width: self.bundle_width,
+            slots_w1_encoded,
+            slots_w1_polys,
+            nonce_poseidon_commitments,
+        })
     }
 }
 
@@ -981,6 +1034,38 @@ pub enum P2pRpcRequest {
         #[serde(default)]
         slot_id: u64,
     },
+    GetPeerMpcEndpoint,
+    ParticipateDealerlessPresig {
+        #[cbor(key = 12)]
+        bundle_id: u64,
+        #[cbor(key = 20)]
+        participants: Vec<NodeId>,
+        #[cbor(key = 21)]
+        peer_endpoints: BTreeMap<NodeId, PeerMpcEndpoint>,
+    },
+    PrepareOnlineSignSession {
+        #[cbor(key = 12)]
+        bundle_id: u64,
+        #[cbor(key = 22)]
+        bundle_width: usize,
+    },
+    ParticipatePrivateOnlineSign {
+        #[cbor(key = 9)]
+        pub_bundle: WirePublicBundle,
+        #[cbor(key = 10)]
+        signer_set: Vec<NodeId>,
+        #[cbor(key = 11)]
+        tbs_der: ByteBuf,
+        #[cbor(key = 21)]
+        peer_endpoints: BTreeMap<NodeId, PeerMpcEndpoint>,
+        #[cbor(key = 24)]
+        #[serde(default)]
+        ctx: ByteBuf,
+    },
+    SetTestSharePoisonDelta {
+        #[cbor(key = 23)]
+        slot0_delta: Option<i32>,
+    },
     GetHealth,
 }
 
@@ -992,6 +1077,22 @@ pub enum P2pRpcResponse {
     DisputedSlotMask(WireSlotMaskOpening),
     PairwiseSlotMasks(WirePairwiseMaskOpening),
     VetKdEncryptedShare(ReplicaEncryptedVetKdShare),
+    PeerMpcEndpointInfo(PeerMpcEndpoint),
+    PresigBundlePublicReady(WirePublicBundle),
+    OnlineSignPrepared(PeerMpcEndpoint),
+    PrivateSignWinner {
+        winning_slot: usize,
+        rejected_slots_zeroized: usize,
+        share: WireSigShareBundle,
+        permits: Vec<WireSlotAcceptPermit>,
+    },
+    PrivateSignAllRejected {
+        evaluated_slots: usize,
+    },
+    PrivateSignDispute {
+        disputed_slot: usize,
+        packet: WireReplicaSlotDisputePacket,
+    },
     Health(NodeHealthInfo),
     Error(String),
 }
@@ -1064,7 +1165,7 @@ fn call_p2p_rpc_raw_classified(
     let payload = encode_frame(env).map_err(RpcCallError::Local)?;
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
         .map_err(|e| RpcCallError::Transport(e.to_string()))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
     write_encoded_frame(&mut stream, &payload).map_err(RpcCallError::Transport)?;
     recv_frame_classified(&mut stream)
@@ -1736,11 +1837,27 @@ pub fn load_wal_tombstones(
             let valid = match parts.as_slice() {
                 [bid] => bid.parse::<u64>().ok(),
                 [bid, "S", slot] if slot.parse::<usize>().is_ok() => bid.parse::<u64>().ok(),
+                [bid, "S", slot, "REJ"] if slot.parse::<usize>().is_ok() => bid.parse::<u64>().ok(),
                 _ => None,
             };
             let Some(id) = valid else {
                 return Err(format!(
                     "WAL_CORRUPT_RECORD: {}:{} malformed bundle tombstone '{}'",
+                    path.display(),
+                    line_no,
+                    line
+                ));
+            };
+            bundles.insert(id);
+        } else if let Some(rest) = line.strip_prefix("W:") {
+            let parts: Vec<&str> = rest.split(':').collect();
+            let valid = match parts.as_slice() {
+                [bid, "S", slot] if slot.parse::<usize>().is_ok() => bid.parse::<u64>().ok(),
+                _ => None,
+            };
+            let Some(id) = valid else {
+                return Err(format!(
+                    "WAL_CORRUPT_RECORD: {}:{} malformed winner-slot tombstone '{}'",
                     path.display(),
                     line_no,
                     line
@@ -1882,6 +1999,36 @@ struct ActiveSlotSession {
     nonce_share: ReplicaNonceBundleShare,
 }
 
+/// Persistent `ML-DSA-65` + FIPS 203 `ML-KEM-768` transport identity held exclusively inside an
+/// isolated replica vault (`Zeroize` on drop).
+pub struct ReplicaTransportIdentity {
+    pub auth_pk_bytes: [u8; PK_BYTES],
+    pub auth_sk_bytes: [u8; ml_dsa_65::SK_LEN],
+    pub kem_ek_bytes: [u8; ML_KEM_768_EK_BYTES],
+    pub kem_dk_bytes: [u8; ML_KEM_768_DK_BYTES],
+}
+
+impl Drop for ReplicaTransportIdentity {
+    fn drop(&mut self) {
+        self.auth_sk_bytes.zeroize();
+        self.kem_dk_bytes.zeroize();
+    }
+}
+
+impl ReplicaTransportIdentity {
+    pub fn generate() -> Result<Self, String> {
+        let (auth_pk, auth_sk) = ml_dsa_65::KG::try_keygen()
+            .map_err(|e| format!("generate replica ML-DSA-65 identity: {e}"))?;
+        let (kem_ek_bytes, kem_dk_bytes) = ml_kem_768_keygen()?;
+        Ok(Self {
+            auth_pk_bytes: auth_pk.into_bytes(),
+            auth_sk_bytes: auth_sk.into_bytes(),
+            kem_ek_bytes,
+            kem_dk_bytes,
+        })
+    }
+}
+
 struct ReplicaVault {
     transcript: PqKeyTranscript,
     replica_state: ReplicaState,
@@ -1889,6 +2036,11 @@ struct ReplicaVault {
     vetkd_derivations: u64,
     coordinator_pk_bytes: [u8; PK_BYTES],
     node_auth_sk_bytes: [u8; ml_dsa_65::SK_LEN],
+    node_kem_dk_bytes: [u8; ML_KEM_768_DK_BYTES],
+    my_peer_endpoint: PeerMpcEndpoint,
+    peer_mailbox: PeerStreamMailbox,
+    allow_legacy_direct_share_rpc: bool,
+    test_poison_slot0_delta: Option<i32>,
     nonce_vault: BTreeMap<u64, ReplicaNonceBundleShare>,
     active_slot_session: Option<ActiveSlotSession>,
     consumed_bundle_ids: BTreeSet<u64>,
@@ -1902,6 +2054,7 @@ struct ReplicaVault {
 impl Drop for ReplicaVault {
     fn drop(&mut self) {
         self.node_auth_sk_bytes.zeroize();
+        self.node_kem_dk_bytes.zeroize();
     }
 }
 
@@ -1969,6 +2122,72 @@ pub fn try_spawn_replica_tcp_daemon_on(
     coordinator_pk_bytes: [u8; PK_BYTES],
     tombstone_wal_path: Option<PathBuf>,
 ) -> Result<(SocketAddr, [u8; PK_BYTES]), String> {
+    let identity = ReplicaTransportIdentity::generate()?;
+    try_spawn_replica_tcp_daemon_with_identity_on(
+        bind_addr,
+        transcript,
+        replica_state,
+        vetkd_share,
+        identity,
+        coordinator_pk_bytes,
+        tombstone_wal_path,
+    )
+}
+
+/// Spawns an isolated replica TCP daemon using a pre-loaded [`ReplicaTransportIdentity`] (reloaded
+/// from that replica's own `0o600` vault file across cold restarts, `T01`).
+pub fn try_spawn_replica_tcp_daemon_with_identity_on(
+    bind_addr: &str,
+    transcript: PqKeyTranscript,
+    replica_state: ReplicaState,
+    vetkd_share: Option<ReplicaVetKdShare>,
+    identity: ReplicaTransportIdentity,
+    coordinator_pk_bytes: [u8; PK_BYTES],
+    tombstone_wal_path: Option<PathBuf>,
+) -> Result<(SocketAddr, [u8; PK_BYTES]), String> {
+    try_spawn_replica_tcp_daemon_inner(
+        bind_addr,
+        transcript,
+        replica_state,
+        vetkd_share,
+        identity,
+        coordinator_pk_bytes,
+        tombstone_wal_path,
+        false,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn spawn_test_legacy_vault_replica_tcp_daemon(
+    transcript: PqKeyTranscript,
+    replica_state: ReplicaState,
+    coordinator_pk_bytes: [u8; PK_BYTES],
+) -> (SocketAddr, [u8; PK_BYTES]) {
+    let identity = ReplicaTransportIdentity::generate().expect("generate test replica identity");
+    try_spawn_replica_tcp_daemon_inner(
+        "127.0.0.1:0",
+        transcript,
+        replica_state,
+        None,
+        identity,
+        coordinator_pk_bytes,
+        None,
+        true,
+    )
+    .expect("spawn test vault replica daemon")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_spawn_replica_tcp_daemon_inner(
+    bind_addr: &str,
+    transcript: PqKeyTranscript,
+    replica_state: ReplicaState,
+    vetkd_share: Option<ReplicaVetKdShare>,
+    identity: ReplicaTransportIdentity,
+    coordinator_pk_bytes: [u8; PK_BYTES],
+    tombstone_wal_path: Option<PathBuf>,
+    allow_legacy_direct_share_rpc: bool,
+) -> Result<(SocketAddr, [u8; PK_BYTES]), String> {
     let (consumed_bundle_ids, consumed_vetkd_sessions, consumed_vetkd_slots) =
         match tombstone_wal_path.as_ref() {
             Some(p) => load_wal_tombstones(p)?,
@@ -1978,12 +2197,41 @@ pub fn try_spawn_replica_tcp_daemon_on(
     let listener =
         TcpListener::bind(bind_addr).map_err(|e| format!("bind replica TCP socket: {e}"))?;
     let listen_addr = listener.local_addr().map_err(|e| e.to_string())?;
+    let peer_listener = TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| format!("bind replica peer-MPC TCP socket: {e}"))?;
+    let peer_listen_addr = peer_listener.local_addr().map_err(|e| e.to_string())?;
     let node_id = replica_state.node_id;
 
-    let (auth_pk, auth_sk) =
-        ml_dsa_65::KG::try_keygen().expect("generate replica ML-DSA-65 identity");
-    let auth_pk_bytes = auth_pk.into_bytes();
-    let auth_sk_bytes = auth_sk.into_bytes();
+    let auth_pk_bytes = identity.auth_pk_bytes;
+    let auth_sk_bytes = identity.auth_sk_bytes;
+    let kem_ek_bytes = identity.kem_ek_bytes;
+    let kem_dk_bytes = identity.kem_dk_bytes;
+    let my_peer_endpoint = PeerMpcEndpoint {
+        node_id,
+        peer_addr: peer_listen_addr.to_string(),
+        auth_pk: ByteArray::new(auth_pk_bytes),
+        kem_ek: ByteBuf::from(kem_ek_bytes.to_vec()),
+    };
+    let peer_mailbox: PeerStreamMailbox = Arc::new((Mutex::new(BTreeMap::new()), Condvar::new()));
+    {
+        let mb = Arc::clone(&peer_mailbox);
+        thread::spawn(move || {
+            for mut peer_stream in peer_listener.incoming().flatten() {
+                let _ = peer_stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut hdr = [0u8; 36];
+                if peer_stream.read_exact(&mut hdr).is_ok() {
+                    let mut sid = [0u8; 32];
+                    sid.copy_from_slice(&hdr[..32]);
+                    let from_id = u32::from_be_bytes(hdr[32..36].try_into().unwrap());
+                    let (lock, cvar) = &*mb;
+                    if let Ok(mut guard) = lock.lock() {
+                        guard.insert((sid, from_id), peer_stream);
+                        cvar.notify_all();
+                    }
+                }
+            }
+        });
+    }
 
     let initial_derivations = consumed_vetkd_sessions.len().max(consumed_vetkd_slots.len()) as u64;
     let vault = Arc::new(Mutex::new(ReplicaVault {
@@ -1993,6 +2241,11 @@ pub fn try_spawn_replica_tcp_daemon_on(
         vetkd_derivations: initial_derivations,
         coordinator_pk_bytes,
         node_auth_sk_bytes: auth_sk_bytes,
+        node_kem_dk_bytes: kem_dk_bytes,
+        my_peer_endpoint,
+        peer_mailbox,
+        allow_legacy_direct_share_rpc,
+        test_poison_slot0_delta: None,
         nonce_vault: BTreeMap::new(),
         active_slot_session: None,
         consumed_bundle_ids,
@@ -2047,41 +2300,45 @@ pub fn try_spawn_replica_tcp_daemon_on(
 
                 let resp = match req {
                     P2pRpcRequest::ProvisionNonceShare(wire_sh) => {
-                        let native = match wire_sh.try_into_native() {
-                            Ok(n) => n,
-                            Err(e) => {
-                                let _ = send_frame(&mut stream, &P2pRpcResponse::Error(e));
-                                return;
-                            }
-                        };
-                        let mut v = vault_ref.lock().unwrap();
-                        if v.consumed_bundle_ids.contains(&native.bundle_id) {
+                        if !vault_ref.lock().unwrap().allow_legacy_direct_share_rpc {
                             P2pRpcResponse::Error(
-                                "SECURITY_ABORT: cannot re-provision consumed bundle_id".into(),
-                            )
-                        } else if v.nonce_vault.contains_key(&native.bundle_id) {
-                            P2pRpcResponse::Error(
-                                "SECURITY_ABORT: cannot overwrite existing provisioned bundle_id"
-                                    .into(),
-                            )
-                        } else if v.nonce_vault.len() >= MAX_REPLICA_NONCE_VAULT
-                            && v.nonce_vault
-                                .first_key_value()
-                                .is_some_and(|(&oldest, _)| native.bundle_id <= oldest)
-                        {
-                            P2pRpcResponse::Error(
-                                "replica nonce_vault full; cannot insert older bundle_id".into(),
+                                "SECURITY_ABORT: coordinator-dealt ProvisionNonceShare disabled (T01); use dealerless ParticipateDealerlessPresig".into(),
                             )
                         } else {
-                            while v.nonce_vault.len() >= MAX_REPLICA_NONCE_VAULT {
-                                if let Some((evicted_id, _)) = v.nonce_vault.pop_first() {
-                                    // Mark evicted IDs consumed in memory so they cannot be re-provisioned;
-                                    // the dropped ReplicaNonceBundleShare zeroizes itself.
-                                    v.consumed_bundle_ids.insert(evicted_id);
+                            let native = match wire_sh.try_into_native() {
+                                Ok(n) => n,
+                                Err(e) => {
+                                    let _ = send_frame(&mut stream, &P2pRpcResponse::Error(e));
+                                    return;
                                 }
+                            };
+                            let mut v = vault_ref.lock().unwrap();
+                            if v.consumed_bundle_ids.contains(&native.bundle_id) {
+                                P2pRpcResponse::Error(
+                                    "SECURITY_ABORT: cannot re-provision consumed bundle_id".into(),
+                                )
+                            } else if v.nonce_vault.contains_key(&native.bundle_id) {
+                                P2pRpcResponse::Error(
+                                    "SECURITY_ABORT: cannot overwrite existing provisioned bundle_id"
+                                        .into(),
+                                )
+                            } else if v.nonce_vault.len() >= MAX_REPLICA_NONCE_VAULT
+                                && v.nonce_vault
+                                    .first_key_value()
+                                    .is_some_and(|(&oldest, _)| native.bundle_id <= oldest)
+                            {
+                                P2pRpcResponse::Error(
+                                    "replica nonce_vault full; cannot insert older bundle_id".into(),
+                                )
+                            } else {
+                                while v.nonce_vault.len() >= MAX_REPLICA_NONCE_VAULT {
+                                    if let Some((evicted_id, _)) = v.nonce_vault.pop_first() {
+                                        v.consumed_bundle_ids.insert(evicted_id);
+                                    }
+                                }
+                                v.nonce_vault.insert(native.bundle_id, native);
+                                P2pRpcResponse::Ack
                             }
-                            v.nonce_vault.insert(native.bundle_id, native);
-                            P2pRpcResponse::Ack
                         }
                     }
                     P2pRpcRequest::VerifyHttp01 {
@@ -2159,6 +2416,15 @@ pub fn try_spawn_replica_tcp_daemon_on(
                         signer_set,
                         tbs_der,
                     } => {
+                        if !vault_ref.lock().unwrap().allow_legacy_direct_share_rpc {
+                            let _ = send_frame(
+                                &mut stream,
+                                &P2pRpcResponse::Error(
+                                    "SECURITY_ABORT: pre-rejection z-share export disabled (T02); use peer-MPC ParticipatePrivateOnlineSign".into(),
+                                ),
+                            );
+                            return;
+                        }
                         let slots_w1: Result<Vec<[u8; W1_BYTES]>, String> = pub_bundle
                             .slots_w1_encoded
                             .iter()
@@ -2306,6 +2572,15 @@ pub fn try_spawn_replica_tcp_daemon_on(
                         signer_set,
                         tbs_der,
                     } => {
+                        if !vault_ref.lock().unwrap().allow_legacy_direct_share_rpc {
+                            let _ = send_frame(
+                                &mut stream,
+                                &P2pRpcResponse::Error(
+                                    "SECURITY_ABORT: pre-rejection z-share export disabled (T02); use peer-MPC ParticipatePrivateOnlineSign".into(),
+                                ),
+                            );
+                            return;
+                        }
                         let slots_w1: Result<Vec<[u8; W1_BYTES]>, String> = pub_bundle
                             .slots_w1_encoded
                             .iter()
@@ -2678,6 +2953,307 @@ pub fn try_spawn_replica_tcp_daemon_on(
                             P2pRpcResponse::Error("PQ-vetKD share not provisioned on replica".into())
                         }
                     }
+                    P2pRpcRequest::GetPeerMpcEndpoint => {
+                        let ep = vault_ref.lock().unwrap().my_peer_endpoint.clone();
+                        P2pRpcResponse::PeerMpcEndpointInfo(ep)
+                    }
+                    P2pRpcRequest::SetTestSharePoisonDelta { slot0_delta } => {
+                        #[cfg(test)]
+                        {
+                            vault_ref.lock().unwrap().test_poison_slot0_delta = slot0_delta;
+                            P2pRpcResponse::Ack
+                        }
+                        #[cfg(not(test))]
+                        {
+                            let _ = slot0_delta;
+                            P2pRpcResponse::Error(
+                                "SECURITY_ABORT: test fault injection disabled in non-test builds"
+                                    .into(),
+                            )
+                        }
+                    }
+                    P2pRpcRequest::ParticipateDealerlessPresig {
+                        bundle_id,
+                        participants,
+                        peer_endpoints,
+                    } => {
+                        let (tr_cl, mut auth_sk_cl, mut kem_dk_cl, mb_cl) = {
+                            let v = vault_ref.lock().unwrap();
+                            if v.consumed_bundle_ids.contains(&bundle_id) {
+                                let _ = send_frame(
+                                    &mut stream,
+                                    &P2pRpcResponse::Error(
+                                        "SECURITY_ABORT: cannot re-provision consumed bundle_id"
+                                            .into(),
+                                    ),
+                                );
+                                return;
+                            }
+                            if v.nonce_vault.contains_key(&bundle_id) {
+                                let _ = send_frame(
+                                    &mut stream,
+                                    &P2pRpcResponse::Error(
+                                        "SECURITY_ABORT: cannot overwrite existing provisioned bundle_id"
+                                            .into(),
+                                    ),
+                                );
+                                return;
+                            }
+                            if !participants.contains(&node_id) {
+                                let _ = send_frame(
+                                    &mut stream,
+                                    &P2pRpcResponse::Error(format!(
+                                        "replica #{node_id} not in presig participants"
+                                    )),
+                                );
+                                return;
+                            }
+                            (
+                                v.transcript.clone(),
+                                v.node_auth_sk_bytes,
+                                v.node_kem_dk_bytes,
+                                Arc::clone(&v.peer_mailbox),
+                            )
+                        };
+
+                        let ceremony_res = run_replica_peer_presig_ceremony(
+                            bundle_id,
+                            &tr_cl,
+                            node_id,
+                            &auth_sk_cl,
+                            &kem_dk_cl,
+                            &participants,
+                            &peer_endpoints,
+                            &mb_cl,
+                        );
+                        auth_sk_cl.zeroize();
+                        kem_dk_cl.zeroize();
+
+                        match ceremony_res {
+                            Ok((pub_b, local_sh)) => {
+                                let mut v = vault_ref.lock().unwrap();
+                                if v.consumed_bundle_ids.contains(&bundle_id)
+                                    || v.nonce_vault.contains_key(&bundle_id)
+                                {
+                                    P2pRpcResponse::Error(
+                                        "SECURITY_ABORT: concurrent bundle_id collision".into(),
+                                    )
+                                } else {
+                                    while v.nonce_vault.len() >= MAX_REPLICA_NONCE_VAULT {
+                                        if let Some((evicted_id, _)) = v.nonce_vault.pop_first() {
+                                            v.consumed_bundle_ids.insert(evicted_id);
+                                        }
+                                    }
+                                    v.nonce_vault.insert(bundle_id, local_sh);
+                                    P2pRpcResponse::PresigBundlePublicReady(WirePublicBundle::from(
+                                        &pub_b,
+                                    ))
+                                }
+                            }
+                            Err(e) => P2pRpcResponse::Error(e),
+                        }
+                    }
+                    P2pRpcRequest::PrepareOnlineSignSession {
+                        bundle_id,
+                        bundle_width,
+                    } => {
+                        let v = vault_ref.lock().unwrap();
+                        if v.consumed_bundle_ids.contains(&bundle_id) {
+                            P2pRpcResponse::Error(format!(
+                                "SECURITY_ABORT: duplicate bundle_id {} rejected by replica #{}",
+                                bundle_id, node_id
+                            ))
+                        } else if let Some(sh) = v.nonce_vault.get(&bundle_id) {
+                            if sh.y_shares.len() != bundle_width {
+                                P2pRpcResponse::Error(
+                                    "bundle_width does not match provisioned nonce share".into(),
+                                )
+                            } else {
+                                P2pRpcResponse::OnlineSignPrepared(v.my_peer_endpoint.clone())
+                            }
+                        } else {
+                            P2pRpcResponse::Error(format!(
+                                "{}{} on replica #{}",
+                                MISSING_BUNDLE_ERR_PREFIX, bundle_id, node_id
+                            ))
+                        }
+                    }
+                    P2pRpcRequest::ParticipatePrivateOnlineSign {
+                        pub_bundle,
+                        signer_set,
+                        tbs_der,
+                        peer_endpoints,
+                        ctx,
+                    } => {
+                        let native_pub = match pub_bundle.try_into_native() {
+                            Ok(p) => p,
+                            Err(e) => {
+                                let _ = send_frame(&mut stream, &P2pRpcResponse::Error(e));
+                                return;
+                            }
+                        };
+                        let (
+                            tr_cl,
+                            rep_cl,
+                            nonce_sh,
+                            mut auth_sk_cl,
+                            mut kem_dk_cl,
+                            mb_cl,
+                            wal_path_opt,
+                            poison_delta,
+                        ) = {
+                            let mut v = vault_ref.lock().unwrap();
+                            if let Err(e) = validate_signer_set(&signer_set, v.transcript.threshold)
+                            {
+                                let _ = send_frame(&mut stream, &P2pRpcResponse::Error(e));
+                                return;
+                            }
+                            if !signer_set.contains(&node_id) {
+                                let _ = send_frame(
+                                    &mut stream,
+                                    &P2pRpcResponse::Error(format!(
+                                        "replica #{node_id} not in signer_set"
+                                    )),
+                                );
+                                return;
+                            }
+                            if v.consumed_bundle_ids.contains(&native_pub.bundle_id) {
+                                let _ = send_frame(
+                                    &mut stream,
+                                    &P2pRpcResponse::Error(format!(
+                                        "SECURITY_ABORT: duplicate bundle_id {} rejected by replica #{}",
+                                        native_pub.bundle_id, node_id
+                                    )),
+                                );
+                                return;
+                            }
+                            let Some(peek) = v.nonce_vault.get(&native_pub.bundle_id) else {
+                                let _ = send_frame(
+                                    &mut stream,
+                                    &P2pRpcResponse::Error(format!(
+                                        "{}{} on replica #{}",
+                                        MISSING_BUNDLE_ERR_PREFIX, native_pub.bundle_id, node_id
+                                    )),
+                                );
+                                return;
+                            };
+                            if peek.y_shares.len() != native_pub.bundle_width {
+                                let _ = send_frame(
+                                    &mut stream,
+                                    &P2pRpcResponse::Error(
+                                        "bundle_width does not match provisioned nonce share".into(),
+                                    ),
+                                );
+                                return;
+                            }
+                            // Durable `fsync`ed WAL reservation BEFORE any network packet (`T08`, `T10`)!
+                            if let Some(ref wal) = v.tombstone_wal_path {
+                                if let Err(e) = append_wal_tombstone(
+                                    wal,
+                                    &format!("B:{}", native_pub.bundle_id),
+                                ) {
+                                    let _ = send_frame(&mut stream, &P2pRpcResponse::Error(e));
+                                    return;
+                                }
+                            }
+                            let sh = v.nonce_vault.remove(&native_pub.bundle_id).unwrap();
+                            v.consumed_bundle_ids.insert(native_pub.bundle_id);
+                            (
+                                v.transcript.clone(),
+                                v.replica_state.clone(),
+                                sh,
+                                v.node_auth_sk_bytes,
+                                v.node_kem_dk_bytes,
+                                Arc::clone(&v.peer_mailbox),
+                                v.tombstone_wal_path.clone(),
+                                v.test_poison_slot0_delta,
+                            )
+                        };
+
+                        let bid = native_pub.bundle_id;
+                        let sign_res = run_replica_peer_online_sign(
+                            &tr_cl,
+                            &rep_cl,
+                            &native_pub,
+                            &nonce_sh,
+                            &auth_sk_cl,
+                            &kem_dk_cl,
+                            &signer_set,
+                            &tbs_der,
+                            &ctx,
+                            poison_delta,
+                            &peer_endpoints,
+                            &mb_cl,
+                            |rej_slot| {
+                                if let Some(ref wal) = wal_path_opt {
+                                    append_wal_tombstone(
+                                        wal,
+                                        &format!("B:{bid}:S:{rej_slot}:REJ"),
+                                    )?;
+                                }
+                                Ok(())
+                            },
+                            |win_slot| {
+                                if let Some(ref wal) = wal_path_opt {
+                                    append_wal_tombstone(wal, &format!("W:{bid}:S:{win_slot}"))?;
+                                }
+                                Ok(())
+                            },
+                        );
+                        kem_dk_cl.zeroize();
+
+                        match sign_res {
+                            Ok(ReplicaOnlineSignOutcome::Winner {
+                                winning_slot,
+                                rejected_slots_zeroized,
+                                masked_z,
+                                permits,
+                            }) => {
+                                let one_bundle = ThresholdSigShareBundle {
+                                    node_id,
+                                    bundle_id: bid,
+                                    masked_z_shares: vec![masked_z],
+                                };
+                                let signed_res = WireSigShareBundle::from_signed(
+                                    &one_bundle,
+                                    &signer_set,
+                                    &tbs_der,
+                                    &[native_pub.slots_w1_encoded[winning_slot]],
+                                    &[],
+                                    &[],
+                                    &auth_sk_cl,
+                                );
+                                auth_sk_cl.zeroize();
+                                match signed_res {
+                                    Ok(share) => P2pRpcResponse::PrivateSignWinner {
+                                        winning_slot,
+                                        rejected_slots_zeroized,
+                                        share,
+                                        permits,
+                                    },
+                                    Err(e) => P2pRpcResponse::Error(e),
+                                }
+                            }
+                            Ok(ReplicaOnlineSignOutcome::AllRejected { evaluated_slots }) => {
+                                auth_sk_cl.zeroize();
+                                P2pRpcResponse::PrivateSignAllRejected { evaluated_slots }
+                            }
+                            Ok(ReplicaOnlineSignOutcome::Dispute {
+                                disputed_slot,
+                                packet,
+                            }) => {
+                                auth_sk_cl.zeroize();
+                                P2pRpcResponse::PrivateSignDispute {
+                                    disputed_slot,
+                                    packet,
+                                }
+                            }
+                            Err(e) => {
+                                auth_sk_cl.zeroize();
+                                P2pRpcResponse::Error(e)
+                            }
+                        }
+                    }
                     P2pRpcRequest::GetHealth => {
                         let v = vault_ref.lock().unwrap();
                         P2pRpcResponse::Health(NodeHealthInfo {
@@ -3017,45 +3593,6 @@ impl NetworkedP2pCluster {
             | RpcOutcome::InvalidResponse
             | RpcOutcome::BadAuthentication => unreachable!(),
         }
-    }
-
-    /// Sends `ProvisionNonceShare` to every target in parallel. Returns `(delivered, unreachable)`.
-    /// Local signing/encoding errors fail immediately without marking replicas suspected.
-    pub(crate) fn provision_nonce_shares_parallel(
-        &self,
-        targets: &[(NodeId, ReplicaNonceBundleShare)],
-    ) -> Result<(BTreeSet<NodeId>, Vec<NodeId>), String> {
-        let results: Vec<(NodeId, RpcOutcome<()>)> = targets
-            .par_iter()
-            .map(|(id, share)| (*id, self.provision_nonce_share_outcome(*id, share)))
-            .collect();
-        let mut delivered = BTreeSet::new();
-        let mut unreachable = Vec::new();
-        let mut local_err = None;
-        for (id, outcome) in results {
-            match outcome {
-                RpcOutcome::Answered(()) => {
-                    delivered.insert(id);
-                }
-                RpcOutcome::Unreachable => unreachable.push(id),
-                RpcOutcome::LocalFailure(e) => {
-                    if local_err.is_none() {
-                        local_err = Some(e);
-                    }
-                }
-                RpcOutcome::Refused(_)
-                | RpcOutcome::MissingBundle
-                | RpcOutcome::InvalidResponse
-                | RpcOutcome::BadAuthentication => {
-                    self.note_reachability(id, false);
-                    unreachable.push(id);
-                }
-            }
-        }
-        if let Some(e) = local_err {
-            return Err(e);
-        }
-        Ok((delivered, unreachable))
     }
 
     pub fn broadcast_verify_http01(
@@ -3696,6 +4233,574 @@ impl NetworkedP2pCluster {
             })
             .collect()
     }
+
+    #[cfg(test)]
+    pub fn set_test_replica_share_poison(
+        &self,
+        node_id: NodeId,
+        slot0_delta: Option<i32>,
+    ) -> Result<(), String> {
+        let addr = *self
+            .node_addrs
+            .get(&node_id)
+            .ok_or_else(|| format!("unknown node_id {node_id}"))?;
+        match call_p2p_rpc(
+            addr,
+            &self.coordinator_sk_bytes,
+            self.alloc_nonce(),
+            &P2pRpcRequest::SetTestSharePoisonDelta { slot0_delta },
+        )? {
+            P2pRpcResponse::Ack => Ok(()),
+            P2pRpcResponse::Error(e) => Err(e),
+            _ => Err("unexpected response to SetTestSharePoisonDelta".into()),
+        }
+    }
+
+    /// Queries `GetPeerMpcEndpoint` across `candidate_ids` in parallel, authenticating every
+    /// endpoint's `ML-DSA-65` key against `self.node_auth_pks` and validating its `ML-KEM-768`
+    /// encapsulation key. Returns `(live_endpoints, unreachable_ids)`.
+    pub fn discover_live_peer_mpc_endpoints(
+        &self,
+        candidate_ids: &[NodeId],
+    ) -> Result<(BTreeMap<NodeId, PeerMpcEndpoint>, Vec<NodeId>), String> {
+        let outcomes: Vec<(NodeId, RpcOutcome<PeerMpcEndpoint>)> = candidate_ids
+            .par_iter()
+            .map(|&id| {
+                let Some(&addr) = self.node_addrs.get(&id) else {
+                    return (id, RpcOutcome::LocalFailure(format!("unknown node_id {id}")));
+                };
+                let Some(&expected_pk) = self.node_auth_pks.get(&id) else {
+                    return (
+                        id,
+                        RpcOutcome::LocalFailure(format!("missing auth key for {id}")),
+                    );
+                };
+                let outcome = match call_p2p_rpc_classified(
+                    addr,
+                    &self.coordinator_sk_bytes,
+                    self.alloc_nonce(),
+                    &P2pRpcRequest::GetPeerMpcEndpoint,
+                ) {
+                    Err(RpcCallError::Local(e)) => RpcOutcome::LocalFailure(e),
+                    Err(RpcCallError::Transport(_)) => {
+                        self.note_reachability(id, false);
+                        RpcOutcome::Unreachable
+                    }
+                    Err(RpcCallError::Protocol(e)) => {
+                        self.note_reachability(id, false);
+                        RpcOutcome::Refused(e)
+                    }
+                    Ok(P2pRpcResponse::PeerMpcEndpointInfo(ep)) => {
+                        if ep.node_id != id
+                            || *ep.auth_pk != expected_pk
+                            || validate_ml_kem_768_ek(&ep.kem_ek).is_err()
+                        {
+                            self.note_reachability(id, false);
+                            RpcOutcome::BadAuthentication
+                        } else {
+                            self.note_reachability(id, true);
+                            RpcOutcome::Answered(ep)
+                        }
+                    }
+                    Ok(P2pRpcResponse::Error(e)) => {
+                        self.note_reachability(id, false);
+                        RpcOutcome::Refused(e)
+                    }
+                    Ok(_) => {
+                        self.note_reachability(id, false);
+                        RpcOutcome::InvalidResponse
+                    }
+                };
+                (id, outcome)
+            })
+            .collect();
+
+        let mut live = BTreeMap::new();
+        let mut unreachable = Vec::new();
+        let mut local_err = None;
+        for (id, out) in outcomes {
+            match out {
+                RpcOutcome::Answered(ep) => {
+                    live.insert(id, ep);
+                }
+                RpcOutcome::LocalFailure(e) => {
+                    if local_err.is_none() {
+                        local_err = Some(e);
+                    }
+                }
+                _ => unreachable.push(id),
+            }
+        }
+        if let Some(e) = local_err {
+            return Err(e);
+        }
+        Ok((live, unreachable))
+    }
+
+    /// Runs a dealerless 16-slot peer-to-peer pre-signature ceremony across reachable replicas in
+    /// `primary_ids` (falling back to `deferred_ids` if `primary_ids` yields `< threshold` live
+    /// replicas). The coordinator NEVER generates, holds, or observes `y`, `y_share`, or `w_0` (`T01`, `T05`).
+    pub fn provision_dealerless_presig_bundle(
+        &self,
+        bundle_id: u64,
+        primary_ids: &[NodeId],
+        deferred_ids: &[NodeId],
+        threshold: usize,
+    ) -> Result<(PreSignatureBundlePublic, BTreeSet<NodeId>, Vec<NodeId>), String> {
+        let (mut live_eps, mut unreachable) = self.discover_live_peer_mpc_endpoints(primary_ids)?;
+        if live_eps.len() < threshold && !deferred_ids.is_empty() {
+            let (extra_eps, unreach2) = self.discover_live_peer_mpc_endpoints(deferred_ids)?;
+            live_eps.extend(extra_eps);
+            unreachable.extend(unreach2);
+        }
+        if live_eps.len() < threshold {
+            return Err(format!(
+                "PRESIG_PROVISIONING_FAILED: bundle {} reached only {}/{} replicas (signing needs {})",
+                bundle_id,
+                live_eps.len(),
+                self.node_addrs.len(),
+                threshold
+            ));
+        }
+
+        let participants: Vec<NodeId> = live_eps.keys().copied().collect();
+        // IMPORTANT: Every participant in a synchronous peer-to-peer MPC ceremony MUST run on its
+        // own dedicated OS thread (`std::thread::scope`), NEVER on Rayon's bounded CPU thread pool
+        // (`par_iter` deadlocks whenever `participants.len() > rayon::current_num_threads()`, such
+        // as 13-node ICA / 16-node Root CA on <=12-core hosts or under `RAYON_NUM_THREADS=1`).
+        let outcomes: Vec<(NodeId, RpcOutcome<WirePublicBundle>)> = thread::scope(|s| {
+            let handles: Vec<_> = participants
+                .iter()
+                .map(|&id| {
+                    let addr = self.node_addrs[&id];
+                    let parts = participants.clone();
+                    let eps = live_eps.clone();
+                    s.spawn(move || {
+                        let req = P2pRpcRequest::ParticipateDealerlessPresig {
+                            bundle_id,
+                            participants: parts,
+                            peer_endpoints: eps,
+                        };
+                        let outcome = match call_p2p_rpc_classified(
+                            addr,
+                            &self.coordinator_sk_bytes,
+                            self.alloc_nonce(),
+                            &req,
+                        ) {
+                            Err(RpcCallError::Local(e)) => RpcOutcome::LocalFailure(e),
+                            Err(RpcCallError::Transport(_)) => {
+                                self.note_reachability(id, false);
+                                RpcOutcome::Unreachable
+                            }
+                            Err(RpcCallError::Protocol(e)) => RpcOutcome::Refused(e),
+                            Ok(P2pRpcResponse::PresigBundlePublicReady(w)) => {
+                                self.note_reachability(id, true);
+                                RpcOutcome::Answered(w)
+                            }
+                            Ok(P2pRpcResponse::Error(e)) => RpcOutcome::Refused(e),
+                            Ok(_) => RpcOutcome::InvalidResponse,
+                        };
+                        (id, outcome)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("dealerless presig RPC worker thread"))
+                .collect()
+        });
+
+        let mut agreed_wire: Option<WirePublicBundle> = None;
+        let mut holders = BTreeSet::new();
+        for (id, out) in outcomes {
+            match out {
+                RpcOutcome::Answered(w) => {
+                    if let Some(ref first) = agreed_wire {
+                        if first != &w {
+                            return Err(format!(
+                                "PRESIG_PROVISIONING_MISMATCH: replica #{id} reported divergent w1/commitments for bundle {bundle_id}"
+                            ));
+                        }
+                    } else {
+                        agreed_wire = Some(w);
+                    }
+                    holders.insert(id);
+                }
+                RpcOutcome::LocalFailure(e) => return Err(e),
+                RpcOutcome::Unreachable => {
+                    unreachable.push(id);
+                }
+                RpcOutcome::Refused(e) => {
+                    return Err(format!(
+                        "PRESIG_PROVISIONING_FAILED: replica #{id} refused bundle {bundle_id}: {e}"
+                    ));
+                }
+                _ => {
+                    unreachable.push(id);
+                }
+            }
+        }
+        if holders.len() < threshold {
+            return Err(format!(
+                "PRESIG_PROVISIONING_FAILED: bundle {} completed on only {}/{} replicas (signing needs {})",
+                bundle_id,
+                holders.len(),
+                self.node_addrs.len(),
+                threshold
+            ));
+        }
+        let pub_bundle = agreed_wire
+            .ok_or("PRESIG_PROVISIONING_FAILED: no public bundle returned")?
+            .try_into_native()?;
+        Ok((pub_bundle, holders, unreachable))
+    }
+
+    /// Executes a zero-rejected-`z`-leakage online signing round across `signer_set` (`T02`, `T07`):
+    /// 1. Preflights `PrepareOnlineSignSession` across `signer_set` so unreachable or `MissingBundle`
+    ///    replicas are classified in `< 1 ms` without hanging peer sockets or leaking shares.
+    /// 2. Dispatches `ParticipatePrivateOnlineSign`: replicas evaluate all norm/hint/envelope
+    ///    predicates peer-to-peer inside bit-sliced MPC + `GF(2^128)` SPDZ MAC.
+    ///    - Rejected slots transmit **0 `z` bytes** to the coordinator.
+    ///    - Poisoned slots (`!env_ok`) return `COSE_Sign1` shares + pairwise mask openings +
+    ///      Plonky3 `SignDisputeAir` ZK proofs, deterministically attributing `culprits`.
+    ///    - Winning slot returns ONLY the single permitted slot's `COSE_Sign1` `masked_z` share +
+    ///      `threshold` `WireSlotAcceptPermit`s, verified here and gated by `release_gate_accepts`.
+    pub fn sign_threshold_tbs_private_mpc(
+        &self,
+        transcript: &PqKeyTranscript,
+        pub_bundle: &PreSignatureBundlePublic,
+        signer_set: &[NodeId],
+        tbs_der: &[u8],
+    ) -> Result<PrivateOnlineSignClusterOutcome, ReplicaRoundError> {
+        self.sign_threshold_tbs_private_mpc_with_ctx(
+            transcript,
+            pub_bundle,
+            signer_set,
+            tbs_der,
+            b"",
+        )
+    }
+
+    pub fn sign_threshold_tbs_private_mpc_with_ctx(
+        &self,
+        transcript: &PqKeyTranscript,
+        pub_bundle: &PreSignatureBundlePublic,
+        signer_set: &[NodeId],
+        tbs_der: &[u8],
+        ctx: &[u8],
+    ) -> Result<PrivateOnlineSignClusterOutcome, ReplicaRoundError> {
+        if ctx.len() > 255 {
+            return Err(ReplicaRoundError::fatal(
+                "FIPS 204 context exceeds 255 bytes".into(),
+            ));
+        }
+        let targets = self.round_targets(signer_set)?;
+        let prep_outcomes: Vec<(NodeId, RpcOutcome<PeerMpcEndpoint>)> = targets
+            .par_iter()
+            .map(|&(expected_id, addr)| {
+                let req = P2pRpcRequest::PrepareOnlineSignSession {
+                    bundle_id: pub_bundle.bundle_id,
+                    bundle_width: pub_bundle.bundle_width,
+                };
+                let outcome = match call_p2p_rpc_classified(
+                    addr,
+                    &self.coordinator_sk_bytes,
+                    self.alloc_nonce(),
+                    &req,
+                ) {
+                    Err(RpcCallError::Local(e)) => RpcOutcome::LocalFailure(e),
+                    Err(RpcCallError::Transport(_)) => RpcOutcome::Unreachable,
+                    Err(RpcCallError::Protocol(_)) => RpcOutcome::InvalidResponse,
+                    Ok(P2pRpcResponse::OnlineSignPrepared(ep)) => {
+                        let pk_ok = self
+                            .node_auth_pks
+                            .get(&expected_id)
+                            .is_some_and(|pk| *ep.auth_pk == *pk);
+                        if ep.node_id == expected_id
+                            && pk_ok
+                            && validate_ml_kem_768_ek(&ep.kem_ek).is_ok()
+                        {
+                            RpcOutcome::Answered(ep)
+                        } else {
+                            RpcOutcome::BadAuthentication
+                        }
+                    }
+                    Ok(P2pRpcResponse::Error(e)) if e.starts_with(MISSING_BUNDLE_ERR_PREFIX) => {
+                        RpcOutcome::MissingBundle
+                    }
+                    Ok(P2pRpcResponse::Error(e)) => RpcOutcome::Refused(e),
+                    Ok(_) => RpcOutcome::InvalidResponse,
+                };
+                (expected_id, outcome)
+            })
+            .collect();
+        let prep_eps = self.settle_round(prep_outcomes)?;
+        let peer_endpoints: BTreeMap<NodeId, PeerMpcEndpoint> =
+            prep_eps.into_iter().map(|ep| (ep.node_id, ep)).collect();
+
+        let wire_pub = WirePublicBundle::from(pub_bundle);
+        enum RawNodeSignReply {
+            Winner {
+                winning_slot: usize,
+                rejected_slots_zeroized: usize,
+                share: WireSigShareBundle,
+                permits: Vec<WireSlotAcceptPermit>,
+            },
+            AllRejected {
+                evaluated_slots: usize,
+            },
+            Dispute {
+                disputed_slot: usize,
+                packet: WireReplicaSlotDisputePacket,
+            },
+        }
+
+        let sign_outcomes: Vec<(NodeId, RpcOutcome<RawNodeSignReply>)> = thread::scope(|s| {
+            let handles: Vec<_> = targets
+                .into_iter()
+                .map(|(expected_id, addr)| {
+                    let wp = wire_pub.clone();
+                    let sset = signer_set.to_vec();
+                    let tbs_b = ByteBuf::from(tbs_der.to_vec());
+                    let eps = peer_endpoints.clone();
+                    let ctx_b = ByteBuf::from(ctx.to_vec());
+                    s.spawn(move || {
+                        let req = P2pRpcRequest::ParticipatePrivateOnlineSign {
+                            pub_bundle: wp,
+                            signer_set: sset,
+                            tbs_der: tbs_b,
+                            peer_endpoints: eps,
+                            ctx: ctx_b,
+                        };
+                        let outcome = match call_p2p_rpc_classified(
+                            addr,
+                            &self.coordinator_sk_bytes,
+                            self.alloc_nonce(),
+                            &req,
+                        ) {
+                            Err(RpcCallError::Local(e)) => RpcOutcome::LocalFailure(e),
+                            Err(RpcCallError::Transport(_)) => RpcOutcome::Unreachable,
+                            Err(RpcCallError::Protocol(_)) => RpcOutcome::InvalidResponse,
+                            Ok(P2pRpcResponse::PrivateSignWinner {
+                                winning_slot,
+                                rejected_slots_zeroized,
+                                share,
+                                permits,
+                            }) => RpcOutcome::Answered(RawNodeSignReply::Winner {
+                                winning_slot,
+                                rejected_slots_zeroized,
+                                share,
+                                permits,
+                            }),
+                            Ok(P2pRpcResponse::PrivateSignAllRejected { evaluated_slots }) => {
+                                RpcOutcome::Answered(RawNodeSignReply::AllRejected {
+                                    evaluated_slots,
+                                })
+                            }
+                            Ok(P2pRpcResponse::PrivateSignDispute {
+                                disputed_slot,
+                                packet,
+                            }) => RpcOutcome::Answered(RawNodeSignReply::Dispute {
+                                disputed_slot,
+                                packet,
+                            }),
+                            Ok(P2pRpcResponse::Error(e))
+                                if e.starts_with(MISSING_BUNDLE_ERR_PREFIX) =>
+                            {
+                                RpcOutcome::MissingBundle
+                            }
+                            Ok(P2pRpcResponse::Error(e)) => RpcOutcome::Refused(e),
+                            Ok(_) => RpcOutcome::InvalidResponse,
+                        };
+                        (expected_id, outcome)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("private online sign RPC worker thread"))
+                .collect()
+        });
+
+        let replies = self.settle_round(sign_outcomes)?;
+        if replies
+            .iter()
+            .any(|r| matches!(r, RawNodeSignReply::Dispute { .. }))
+        {
+            let mut disputed_slot = 0usize;
+            let mut packets = BTreeMap::new();
+            for r in replies {
+                if let RawNodeSignReply::Dispute {
+                    disputed_slot: ds,
+                    packet,
+                } = r
+                {
+                    disputed_slot = ds;
+                    packets.insert(packet.node_id, packet);
+                }
+            }
+            let culprits = identify_culprits_from_dispute_packets(
+                transcript,
+                pub_bundle,
+                signer_set,
+                disputed_slot,
+                tbs_der,
+                ctx,
+                &self.node_auth_pks,
+                &packets,
+            );
+            return Ok(PrivateOnlineSignClusterOutcome::MaliciousShareDetected {
+                disputed_slot,
+                culprits,
+            });
+        }
+
+        if replies
+            .iter()
+            .all(|r| matches!(r, RawNodeSignReply::AllRejected { .. }))
+        {
+            let evaluated_slots = replies
+                .iter()
+                .find_map(|r| match r {
+                    RawNodeSignReply::AllRejected { evaluated_slots } => Some(*evaluated_slots),
+                    _ => None,
+                })
+                .unwrap_or(pub_bundle.bundle_width);
+            return Ok(PrivateOnlineSignClusterOutcome::AllSlotsRejected { evaluated_slots });
+        }
+
+        let session_id = compute_peer_online_session_id(
+            transcript,
+            pub_bundle.bundle_id,
+            signer_set,
+            tbs_der,
+            ctx,
+        );
+        let mut agreed_slot: Option<usize> = None;
+        let mut rejected_zeroized = 0usize;
+        let mut winner_shares = Vec::with_capacity(signer_set.len());
+
+        for (&expected_id, reply) in signer_set.iter().zip(replies.into_iter()) {
+            let RawNodeSignReply::Winner {
+                winning_slot,
+                rejected_slots_zeroized: rej_cnt,
+                share,
+                permits,
+            } = reply
+            else {
+                return Err(ReplicaRoundError::fatal(
+                    "inconsistent replica online sign outcomes across quorum".into(),
+                ));
+            };
+            if let Some(s0) = agreed_slot {
+                if s0 != winning_slot {
+                    return Err(ReplicaRoundError::fatal(
+                        "divergent winning_slot across online sign quorum".into(),
+                    ));
+                }
+            } else {
+                agreed_slot = Some(winning_slot);
+                rejected_zeroized = rej_cnt;
+            }
+            if winning_slot >= pub_bundle.bundle_width || permits.len() != signer_set.len() {
+                return Err(ReplicaRoundError::fatal(
+                    "invalid winning_slot or quorum permit count".into(),
+                ));
+            }
+            let expected_echo = permits[0].echo_digest;
+            for (&pid, permit) in signer_set.iter().zip(permits.iter()) {
+                let Some(pk_b) = self.node_auth_pks.get(&pid) else {
+                    return Err(ReplicaRoundError::fatal(format!("missing PK for {pid}")));
+                };
+                if permit.signer_id != pid
+                    || permit.bundle_id != pub_bundle.bundle_id
+                    || permit.slot_idx != winning_slot as u32
+                    || permit.echo_digest != expected_echo
+                    || !permit.verify(&session_id, pk_b)
+                {
+                    return Err(ReplicaRoundError::fatal(format!(
+                        "invalid WireSlotAcceptPermit from replica #{pid}"
+                    )));
+                }
+            }
+            let expected_w1_dig = slot_w1_digest(&pub_bundle.slots_w1_encoded[winning_slot]);
+            if share.masked_z_shares.len() != 1
+                || share.slots_w1_digest.len() != 1
+                || *share.slots_w1_digest[0] != expected_w1_dig
+            {
+                return Err(ReplicaRoundError::fatal(format!(
+                    "replica #{expected_id} winning share w1 digest mismatch"
+                )));
+            }
+            let pk_bytes = &self.node_auth_pks[&expected_id];
+            let mut native = share
+                .verify_and_into_native(
+                    expected_id,
+                    pub_bundle.bundle_id,
+                    signer_set,
+                    tbs_der,
+                    pk_bytes,
+                )
+                .map_err(ReplicaRoundError::fatal)?;
+            winner_shares.push(SingleSlotSigShare {
+                node_id: expected_id,
+                bundle_id: pub_bundle.bundle_id,
+                slot_idx: winning_slot,
+                masked_z: native.masked_z_shares.pop().unwrap(),
+            });
+        }
+
+        let win_slot = agreed_slot.unwrap();
+        match evaluate_single_slot_shares(
+            transcript,
+            pub_bundle,
+            signer_set,
+            win_slot,
+            &winner_shares,
+            None,
+            None,
+            None,
+            tbs_der,
+            ctx,
+        ) {
+            Ok(Some(done)) => Ok(PrivateOnlineSignClusterOutcome::Signed {
+                signature: done.signature,
+                winning_slot: done.winning_slot,
+                rejected_slots_zeroized: rejected_zeroized,
+            }),
+            Ok(None) => Err(ReplicaRoundError::fatal(
+                "SECURITY_ABORT: quorum-permitted winning slot failed coordinator FIPS 204 check"
+                    .into(),
+            )),
+            Err(ThresholdSignError::MaliciousShareDetected {
+                disputed_slot,
+                culprits,
+            }) => Ok(PrivateOnlineSignClusterOutcome::MaliciousShareDetected {
+                disputed_slot,
+                culprits,
+            }),
+            Err(e) => Err(ReplicaRoundError::fatal(format!(
+                "coordinator FIPS 204 release gate rejected winning slot: {e:?}"
+            ))),
+        }
+    }
+}
+
+/// Outcome of one zero-rejected-`z` peer-MPC signing round over [`NetworkedP2pCluster`].
+#[derive(Clone, Debug)]
+pub enum PrivateOnlineSignClusterOutcome {
+    Signed {
+        signature: [u8; SIG_BYTES],
+        winning_slot: usize,
+        rejected_slots_zeroized: usize,
+    },
+    AllSlotsRejected {
+        evaluated_slots: usize,
+    },
+    MaliciousShareDetected {
+        disputed_slot: usize,
+        culprits: Vec<NodeId>,
+    },
 }
 
 #[cfg(test)]

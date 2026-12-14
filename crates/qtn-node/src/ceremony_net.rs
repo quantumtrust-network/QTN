@@ -84,6 +84,14 @@ impl Network {
                 return Err("invalid or duplicate ceremony peer".into());
             }
         }
+        if p.width != 0 {
+            if let Some(stored) = &local.offline {
+                let required = qtn_core::committee::bft_quorum(stored.roster.len());
+                if p.participants.len() < required {
+                    return Err("ceremony participants below committee threshold".into());
+                }
+            }
+        }
         Ok(session)
     }
 }
@@ -599,13 +607,17 @@ impl StoredKey {
         if hash("IssuerKey", &Bytes::new(&pk_bytes))? != *self.key_id {
             return Err("wrong stored issuer".into());
         }
-        let f = if slot == Slot::Root { 5 } else { 4 };
+        let n = self.roster.len();
+        if n < 3 || n > qtn_core::committee::MAX_COMMITTEE_MEMBERS {
+            return Err("invalid stored offline roster size".into());
+        }
+        let threshold = qtn_core::committee::bft_quorum(n);
         Ok(Box::new(PqKeyTranscript {
             key_id: hex::encode(*self.key_id),
-            threshold: 2 * f + 1,
-            num_parties: 3 * f + 1,
+            threshold,
+            num_parties: n,
             generation: epoch,
-            dealer_count: 3 * f + 1,
+            dealer_count: n,
             rho: *self.rho,
             a_hat: expand_a(&self.rho),
             t1,
@@ -675,7 +687,16 @@ impl Network {
     ) -> Result<PublicOutput, String> {
         let session = self.validate(&v.data)?;
         let plan = &self.plan;
-        let f = if plan.slot == Slot::Root { 5 } else { 4 };
+        let full_n = if plan.width == 0 {
+            plan.participants.len()
+        } else {
+            v.data
+                .offline
+                .as_ref()
+                .map(|s| s.roster.len())
+                .unwrap_or(plan.participants.len())
+        };
+        let f = (qtn_core::committee::bft_quorum(full_n) - 1) / 2;
         let key = MlDsa65PrivateKey::from_seed_bytes(*v.data.auth_sk_seed);
         let node = v.data.node_id;
         let roster = self

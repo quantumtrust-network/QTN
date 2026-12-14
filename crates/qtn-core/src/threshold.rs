@@ -1501,7 +1501,7 @@ mod tests {
         use crate::signing_batch::{SignedHeader, SlotLeaf};
         use crate::threshold_history::FraudEvidence;
         use qtn_zk::delivery::Tree;
-        let leaves: Vec<_> = (0..18)
+        let leaves: Vec<_> = (0..qtn_zk::threshold::SLOTS as u8)
             .map(|slot| SlotLeaf {
                 slot,
                 w1: ByteArray::new([slot; crate::ring::W1_BYTES]),

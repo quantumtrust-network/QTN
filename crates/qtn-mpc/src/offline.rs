@@ -1,18 +1,22 @@
 //! V3 Dealerless Offline 16-Slot Pre-Signature MPC (`QTN-REFACTOR-TSS-V3` §4.1 & §5).
 //!
-//! Eliminates trusted nonce dealers, ring-Pedersen blinders, and the 400M-triple bit-by-bit `daBit`
-//! bottleneck:
-//! 1. **Bounded Dealer Sum / `mod 2*GAMMA1` Masking**: `>= f + 1` active contributors deal masked
-//!    polynomials without any single party observing `y`.
-//! 2. **Offline Bad-Boundary `w_0` Pre-Filtering**: Candidate slots whose secret `w_0 = LowBits(A*y)`
-//!    falls within `OFFLINE_W0_EARLY_MARGIN` (`64`) of `+- (GAMMA2 - BETA)` are discarded privately
-//!    inside MPC (opening ONLY `keep_slot = 0` with `w_1` zero-masked), raising online single-slot
-//!    FIPS 204 acceptance from ~20% to **`> 58%` (`> 55%`)** and 2-slot batch acceptance to **`> 84%`**.
-//! 3. **6-Round AEAD Multi-Party Pipeline (`run_aead_presig_bundle_ceremony`)**: Executes across
+//! Eliminates trusted nonce dealers, ring-Pedersen blinders, HVZK-leaking offline `w_0` filters,
+//! deterministic actor RNG seeds, and cleartext `w` openings:
+//! 1. **Exact 20-Bit FIPS 204 `ExpandMask` Uniform Sampling (`T03`, `T04`)**: `>= f + 1` active
+//!    contributors sample exact 20-bit uniform $y \sim U[-(\Gamma_1 - 1), \Gamma_1]^L$ via isolated
+//!    per-actor OS-CSPRNGs (`os_seeded_rng()`) with **0.0 bits of dealer bias** and **zero offline
+//!    `w_0` pre-filtering** (preserving exact FIPS 204 HVZK boundary independence, `~19.6%`
+//!    single-slot and `~97%` 16-slot bundle online acceptance).
+//! 2. **Zero-`w_0`-Leakage `HighBits` & `GF(2^128)` SPDZ MAC Gate (`T05`, `T06`)**: `w = A * y` is
+//!    masked by an exact uniform multi-dealer $\mathbb{Z}_Q$ pad $R_w \in [0, Q)$ before opening
+//!    public $\Delta_w = (w - R_w) \bmod Q$ (`0.0` bits of `w_0` leaked), `w_1 = HighBits(w)` is
+//!    extracted via Sklansky Boolean MPC, and `w_1` is opened exclusively through the cross-party
+//!    hardware `GF(2^128)` SPDZ MAC commitment-and-open gate (`authenticate_and_open_bits_with_spdz_mac`).
+//! 3. **Distributed Multi-Actor AEAD Pipeline (`run_aead_presig_bundle_ceremony`)**: Executes across
 //!    independent signer threads over mutually authenticated `ML-KEM-768` + `ML-DSA-65` ->
-//!    `ChaCha20-Poly1305` streams (`<= 350 ms` LAN, `<= 1.2 s` at `30 ms` WAN RTT for 9-of-13) and
-//!    emits a canonical RFC 8949 CBOR [`PreSigBundleManifestV3`] (zero `_hex` strings).
+//!    `ChaCha20-Poly1305` streams and emits a frozen RFC 8949 CBOR [`PreSigBundleManifestV3`].
 
+use crate::aead_bitsliced_circuit::{AeadActorMpcEngine, PackedShareBits};
 use crate::aead_channel::{
     finalize_handshake_half, initiate_handshake_half, AeadRoundFrame, MpcAeadHandshakeMsg,
     MpcPeerPrivateIdentity, MpcPeerPublicIdentity,
@@ -20,14 +24,14 @@ use crate::aead_channel::{
 use crate::shamir_mpc::{BitBatch, FqBatch, MpcMetrics, MpcSession};
 use qtn_core::dkg::PqKeyTranscript;
 use qtn_core::ring::{
-    decompose, mat_vec_mul, mod_q, w1_decode, w1_encode, Poly, BETA, GAMMA1, GAMMA2, K, L, Q,
+    mat_vec_mul, mod_q, os_seeded_rng, w1_decode, w1_encode, Poly, BETA, GAMMA1, GAMMA2, K, L, Q,
     W1_BYTES,
 };
-use qtn_core::shamir::{lagrange_coefficients, share_poly_vec_for_ids, NodeId};
+use qtn_core::shamir::NodeId;
 use qtn_core::stash::{
     compute_slot_nonce_poseidon_commitment, NoncePreprocessor, NonceSamplingMode,
     PreSigBundleManifestV3, PreSignatureBundlePublic, ReplicaNonceBundleShare,
-    OFFLINE_W0_EARLY_MARGIN, PRESIG_BUNDLE_SLOTS_V3,
+    PRESIG_BUNDLE_SLOTS_V3,
 };
 use rand::{Rng, RngExt, SeedableRng};
 use rand_chacha::ChaCha20Rng;
@@ -144,11 +148,12 @@ impl ProfileP2NoncePreprocessor {
             ));
         }
         let min_dealers = ((num_parties - threshold) + 1).max(2).min(num_parties);
+        // `T03` HVZK invariant: NEVER pre-filter `w_0` offline without tightening online `r_0`
+        // bounds (`prefilter_margin = None` preserves exact FIPS 204 uniform HVZK).
         let (dealer_count, prefilter_margin) = match mode {
-            NonceSamplingMode::MpcUniformDealerSum { num_dealers } => (
-                num_dealers.max(min_dealers).min(num_parties),
-                Some(OFFLINE_W0_EARLY_MARGIN),
-            ),
+            NonceSamplingMode::MpcUniformDealerSum { num_dealers } => {
+                (num_dealers.max(min_dealers).min(num_parties), None)
+            }
             NonceSamplingMode::UniformFipsBaseline => (min_dealers, None),
         };
         let key_slot_tag = self.key_slot_tag;
@@ -541,11 +546,10 @@ pub struct AeadParticipantBundleOut {
     pub aead_rounds: u64,
 }
 
-/// Executes a fixed **6-round AEAD** distributed 16-slot pre-signature generation ceremony across
+/// Executes the distributed 16-slot AEAD pre-signature generation ceremony across
 /// `participants.len()` (`>= 2f + 1`, e.g. `9` threads for `9-of-13`) independent actors
 /// communicating exclusively over pairwise `ML-KEM-768` + `ML-DSA-65` -> `ChaCha20-Poly1305`
-/// [`MpcAeadLink`](crate::aead_channel::MpcAeadLink) channels, with optional `simulated_wan_rtt`
-/// injected on every network RTT (`<= 350 ms` LAN, `<= 1.2 s` at `30 ms` WAN RTT).
+/// [`MpcAeadLink`](crate::aead_channel::MpcAeadLink) channels with fresh OS-CSPRNG identities (`T04`).
 pub fn run_aead_presig_bundle_ceremony(
     chain_id: &str,
     exec_epoch: u64,
@@ -554,14 +558,43 @@ pub fn run_aead_presig_bundle_ceremony(
     participants: &[NodeId],
     simulated_wan_rtt: Duration,
 ) -> Result<Vec<AeadParticipantBundleOut>, String> {
+    run_aead_presig_bundle_ceremony_with_identities(
+        chain_id,
+        exec_epoch,
+        bundle_id,
+        transcript,
+        participants,
+        None,
+        simulated_wan_rtt,
+    )
+}
+
+/// Distributed 16-slot AEAD pre-signature ceremony accepting pre-provisioned actor identities
+/// (or generating fresh OS-CSPRNG identities per actor when `peer_identities` is `None`, `T04`).
+///
+/// Guarantees:
+/// - **Exact 20-bit uniform `y` & zero offline `w_0` pre-filtering** (`T03`),
+/// - **Isolated per-actor `os_seeded_rng()`** (`T04`),
+/// - **Zero `w_0` / cleartext `w` opening** (`\Delta_w = (w - R_w) \bmod Q` + Boolean `HighBits`, `T05`),
+/// - **Cross-party hardware `GF(2^128)` SPDZ MAC check** before trusting `w_1` (`T06`).
+pub fn run_aead_presig_bundle_ceremony_with_identities(
+    chain_id: &str,
+    exec_epoch: u64,
+    bundle_id: u64,
+    transcript: &PqKeyTranscript,
+    participants: &[NodeId],
+    peer_identities: Option<BTreeMap<NodeId, MpcPeerPrivateIdentity>>,
+    simulated_wan_rtt: Duration,
+) -> Result<Vec<AeadParticipantBundleOut>, String> {
     let m = participants.len();
     let t = transcript.threshold;
     if t < 2 || m < t || participants[0] == 0 || participants.windows(2).any(|w| w[0] >= w[1]) {
         return Err("INVALID_AEAD_PRESIG_ROSTER".into());
     }
-    let f = (t - 1) / 2;
-    let num_dealers = (f + 1).max(2).min(m);
-    let cand_slots = 176usize; // ~21.8% survival => mu = 38.3 (> 4.08 sigma above 16) in 1 pass!
+    let f = ((t - 1) / 2).max(1);
+    if m < 2 * f + 1 {
+        return Err("AEAD_OFFLINE_REQUIRES_2F_PLUS_1_PARTICIPANTS".into());
+    }
 
     let mut session_id = [0u8; 32];
     {
@@ -573,19 +606,30 @@ pub fn run_aead_presig_bundle_ceremony(
         session_id.copy_from_slice(&h.finalize());
     }
 
-    // Provision isolated per-actor private identities & pairwise AEAD frame queues.
+    // Provision isolated per-actor private identities (`T04`: fresh OS-CSPRNG when not supplied).
     let mut privs = BTreeMap::new();
     let mut pubs = BTreeMap::new();
-    for &id in participants {
-        let mut dsa_seed = [0u8; 32];
-        dsa_seed[0..4].copy_from_slice(&id.to_le_bytes());
-        dsa_seed[4..12].copy_from_slice(&exec_epoch.to_le_bytes());
-        let mut kem_seed = [0u8; 64];
-        kem_seed[0..4].copy_from_slice(&id.to_le_bytes());
-        kem_seed[32..40].copy_from_slice(&bundle_id.to_le_bytes());
-        let ident = MpcPeerPrivateIdentity::from_seeds(id, &dsa_seed, &kem_seed);
-        pubs.insert(id, ident.public_identity());
-        privs.insert(id, ident);
+    match peer_identities {
+        Some(mut provided) => {
+            for &id in participants {
+                let ident = provided
+                    .remove(&id)
+                    .ok_or_else(|| format!("MISSING_PEER_IDENTITY_FOR_NODE_{id}"))?;
+                if ident.node_id != id {
+                    return Err("MISMATCHED_PEER_IDENTITY_NODE_ID".into());
+                }
+                pubs.insert(id, ident.public_identity());
+                privs.insert(id, ident);
+            }
+        }
+        None => {
+            let mut id_rng = os_seeded_rng();
+            for &id in participants {
+                let ident = MpcPeerPrivateIdentity::generate_random(id, &mut id_rng);
+                pubs.insert(id, ident.public_identity());
+                privs.insert(id, ident);
+            }
+        }
     }
 
     let mut hs_txs = BTreeMap::new();
@@ -611,7 +655,7 @@ pub fn run_aead_presig_bundle_ceremony(
 
     std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(m);
-        for (my_idx, &my_id) in participants.iter().enumerate() {
+        for &my_id in participants {
             let local_ident = privs.remove(&my_id).unwrap();
             let pubs_map = &pubs_shared;
             let roster = &roster_vec;
@@ -670,12 +714,22 @@ pub fn run_aead_presig_bundle_ceremony(
                     links.insert(peer, link);
                 }
 
-                // Helper for 1-RTT point-to-point / broadcast exchange over `ChaCha20-Poly1305`.
-                let mut exchange_aead =
-                    |round_no: u64,
-                     phase: u8,
-                     per_peer: BTreeMap<NodeId, Vec<u8>>|
-                     -> Result<BTreeMap<NodeId, Zeroizing<Vec<u8>>>, String> {
+                let mut seq_round_no = 0u64;
+                // Pre-reserve exact 128-way bit-sliced Replicated-PRSS Beaver capacity (`~20.8M`
+                // gates for 9-of-13 via `8191*H` Mersenne fold + Zero-Gate One-Hot selection) so
+                // the 16-slot HighBits circuit executes with 0 mid-circuit refills!
+                let k_dealers = (f + 1).min(7);
+                let est_gates = ((k_dealers.saturating_sub(2)) * 26 + 145)
+                    * (PRESIG_BUNDLE_SLOTS_V3 * (L + K) * 256)
+                    + 450 * (PRESIG_BUNDLE_SLOTS_V3 * K * 256);
+                let mut engine = AeadActorMpcEngine::bootstrap(
+                    my_id,
+                    roster,
+                    f,
+                    est_gates,
+                    |phase, per_peer| {
+                        seq_round_no += 1;
+                        let rno = seq_round_no;
                         let mut out_map = BTreeMap::new();
                         for (target, bytes) in per_peer {
                             if target == my_id {
@@ -685,7 +739,7 @@ pub fn run_aead_presig_bundle_ceremony(
                             let frame = links
                                 .get_mut(&target)
                                 .unwrap()
-                                .seal_round_frame(round_no, 21, phase, &bytes)?;
+                                .seal_round_frame(rno, 21, phase, &bytes)?;
                             my_ftx[&target].send(frame).map_err(|_| "AEAD_SEND_ERR")?;
                         }
                         sleep_rtt(&mut aead_rounds);
@@ -697,258 +751,99 @@ pub fn run_aead_presig_bundle_ceremony(
                             let pt = links
                                 .get_mut(&peer)
                                 .unwrap()
-                                .open_round_frame(round_no, 21, phase, &frame)?;
+                                .open_round_frame(rno, 21, phase, &frame)?;
                             out_map.insert(peer, pt);
                         }
                         Ok(out_map)
-                    };
-
-                // Seed actor-private CSPRNG.
-                let mut seed = [0u8; 32];
-                seed[0..4].copy_from_slice(&my_id.to_le_bytes());
-                seed[4..12].copy_from_slice(&bundle_id.to_le_bytes());
-                seed[12..20].copy_from_slice(&exec_epoch.to_le_bytes());
-                seed[31] = 0xCC;
-                let mut rng = ChaCha20Rng::from_seed(seed);
-
-                // --- Round 2: `d + 1` Bounded Statistical Masking Deal (`y` + zero-sum mask) ---
-                // Each active contributor `j < num_dealers` samples `cand_slots` polynomials in
-                // `[-bound, bound]^5` (`bound = (GAMMA1 - 1) / num_dealers`) and deals degree-`t-1`
-                // Shamir shares over `ChaCha20-Poly1305`!
-                let bound = (GAMMA1 - 1) / (num_dealers as i32);
-                let mut outbound_r2: BTreeMap<NodeId, Vec<u8>> = roster
-                    .iter()
-                    .map(|&id| {
-                        (
-                            id,
-                            Vec::with_capacity(if my_idx < num_dealers {
-                                cand_slots * L * 256 * 4
-                            } else {
-                                0
-                            }),
-                        )
-                    })
-                    .collect();
-                if my_idx < num_dealers {
-                    for _ in 0..cand_slots {
-                        let mut y_j: [Poly; L] = core::array::from_fn(|_| {
-                            Poly(core::array::from_fn(|_| {
-                                mod_q(rng.random_range(-bound..=bound) as i64)
-                            }))
-                        });
-                        let shares = share_poly_vec_for_ids(&y_j, t, roster, &mut rng);
-                        for p in &mut y_j {
-                            p.zeroize();
-                        }
-                        for (&target, arr) in &shares {
-                            let buf = outbound_r2.get_mut(&target).unwrap();
-                            for poly in arr {
-                                for &c in &poly.0 {
-                                    buf.extend_from_slice(&c.to_le_bytes());
-                                }
-                            }
-                        }
-                    }
-                }
-                let inbound_r2 = exchange_aead(1, 1, outbound_r2)?;
-
-                let mut my_y_cands = vec![[Poly::ZERO; L]; cand_slots];
-                for (d_idx, &dealer_id) in roster.iter().enumerate().take(num_dealers) {
-                    let payload = &inbound_r2[&dealer_id];
-                    if payload.len() != cand_slots * L * 256 * 4 {
-                        return Err(format!("INVALID_R2_DEAL_LEN from {d_idx}"));
-                    }
-                    let mut off = 0usize;
-                    for slot_arr in &mut my_y_cands {
-                        for poly in slot_arr {
-                            for dst in &mut poly.0 {
-                                let v = i32::from_le_bytes(
-                                    payload[off..off + 4].try_into().unwrap(),
-                                );
-                                *dst = mod_q(*dst as i64 + v as i64);
-                                off += 4;
-                            }
-                        }
-                    }
-                }
-
-                // Local NTT `w^{(i)} = A * y^{(i)} (mod q)` (`0` network rounds!).
-                let my_w_cands: Vec<[Poly; K]> = my_y_cands
-                    .iter()
-                    .map(|y_i| mat_vec_mul(&transcript.a_hat, y_i))
-                    .collect();
-
-                // --- Round 3: Joint Random Masking Deal for Bucket & Bad-Boundary Check ---
-                // First `num_dealers` contributors deal random masking shares `[M]_q` and their
-                // paired masked evaluation shares so `(keep_slot, w_1)` can be evaluated without
-                // any single actor reconstructing raw `w_0` outside the distributed quorum!
-                let quorum_t = &roster[..t];
-                let lambdas = lagrange_coefficients(quorum_t);
-                let my_lam = lambdas.get(&my_id).copied().unwrap_or(0);
-
-                // Round 3: Deal degree-`d` zero-sum blinding shares `z0_i` over `MpcAeadLink`.
-                let mut out_r3: BTreeMap<NodeId, Vec<u8>> =
-                    roster.iter().map(|&id| (id, Vec::new())).collect();
-                if my_idx < num_dealers {
-                    let zero_k = [Poly::ZERO; K];
-                    let z_sh = share_poly_vec_for_ids(&zero_k, f + 1, roster, &mut rng);
-                    for (&target, arr) in &z_sh {
-                        let buf = out_r3.get_mut(&target).unwrap();
-                        for poly in arr {
-                            for &c in &poly.0 {
-                                buf.extend_from_slice(&c.to_le_bytes());
-                            }
-                        }
-                    }
-                }
-                let in_r3 = exchange_aead(2, 2, out_r3)?;
-                let mut zero_mask = [Poly::ZERO; K];
-                for &dealer_id in roster.iter().take(num_dealers) {
-                    let payload = &in_r3[&dealer_id];
-                    let mut off = 0usize;
-                    for poly in &mut zero_mask {
-                        for dst in &mut poly.0 {
-                            let v = i32::from_le_bytes(payload[off..off + 4].try_into().unwrap());
-                            *dst = mod_q(*dst as i64 + v as i64);
-                            off += 4;
-                        }
-                    }
-                }
-
-                // --- Round 4: Exchange blinded evaluation contributions across the `t`-quorum ---
-                let mut contrib_bytes = Vec::with_capacity(
-                    if my_lam != 0 {
-                        cand_slots * K * 256 * 4
-                    } else {
-                        0
                     },
-                );
-                if my_lam != 0 {
-                    for w_i in &my_w_cands {
-                        for (k_idx, poly) in w_i.iter().enumerate() {
-                            for (n, &c) in poly.0.iter().enumerate() {
-                                let scaled = mod_q(
-                                    ((c as i64) + (zero_mask[k_idx].0[n] as i64))
-                                        * (my_lam as i64),
-                                );
-                                contrib_bytes.extend_from_slice(&scaled.to_le_bytes());
-                            }
-                        }
-                    }
-                }
-                zero_mask.iter_mut().for_each(Zeroize::zeroize);
-                let out_r4: BTreeMap<NodeId, Vec<u8>> = roster
-                    .iter()
-                    .map(|&id| (id, contrib_bytes.clone()))
-                    .collect();
-                contrib_bytes.zeroize();
-                let in_r4 = exchange_aead(3, 0, out_r4)?;
+                )?;
 
-                // Extract ONLY `(keep_slot, w1_encoded)` for the first 16 safe-interior slots and
-                // IMMEDIATELY zeroize every `w` accumulator & rejected `y` share!
-                let max_abs_w0 = GAMMA2 - BETA - OFFLINE_W0_EARLY_MARGIN;
-                let mut kept_indices = Vec::with_capacity(PRESIG_BUNDLE_SLOTS_V3);
-                let mut slots_w1_encoded = Vec::with_capacity(PRESIG_BUNDLE_SLOTS_V3);
-                let mut slots_w1_polys = Vec::with_capacity(PRESIG_BUNDLE_SLOTS_V3);
+                // 1. Sample exact 20-bit uniform `y` (`PRESIG_BUNDLE_SLOTS_V3 = 16` slots, zero
+                //    `w_0` pre-filtering `T03`) + uniform mod-Q `R_w` masks (`T05`).
+                let y_total = PRESIG_BUNDLE_SLOTS_V3 * L * 256;
+                let w_total = PRESIG_BUNDLE_SLOTS_V3 * K * 256;
+                let (y_deg_f, y_deg_target, rw_fq, s_w_bits_26) =
+                    engine.sample_offline_20bit_y_and_w_masks(y_total, w_total, t - 1)?;
 
-                for c_idx in 0..cand_slots {
-                    if kept_indices.len() == PRESIG_BUNDLE_SLOTS_V3 {
-                        break;
-                    }
-                    let base_off = c_idx * K * 256 * 4;
-                    let mut w_rec = [Poly::ZERO; K];
-                    for &qid in quorum_t {
-                        let pbytes = &in_r4[&qid];
-                        let mut off = base_off;
-                        for poly in &mut w_rec {
-                            for dst in &mut poly.0 {
-                                let v =
-                                    i32::from_le_bytes(pbytes[off..off + 4].try_into().unwrap());
-                                *dst = mod_q(*dst as i64 + v as i64);
-                                off += 4;
-                            }
-                        }
-                    }
-                    let mut w1_p = [Poly::ZERO; K];
-                    let mut safe = true;
-                    'check: for k_idx in 0..K {
-                        for n in 0..256 {
-                            let (w1, w0) = decompose(w_rec[k_idx].0[n]);
-                            if w0.abs() > max_abs_w0 {
-                                safe = false;
-                                break 'check;
-                            }
-                            w1_p[k_idx].0[n] = w1;
-                        }
-                    }
-                    w_rec.iter_mut().for_each(Zeroize::zeroize);
-                    if safe {
-                        kept_indices.push(c_idx);
-                        slots_w1_encoded.push(w1_encode(&w1_p));
-                        slots_w1_polys.push(w1_p);
-                    } else {
-                        w1_p.iter_mut().for_each(Zeroize::zeroize);
-                    }
-                }
-                drop(in_r4);
-                if kept_indices.len() < PRESIG_BUNDLE_SLOTS_V3 {
-                    my_y_cands
-                        .iter_mut()
-                        .flatten()
-                        .for_each(Zeroize::zeroize);
-                    return Err("INSUFFICIENT_SAFE_INTERIOR_CANDIDATES".into());
-                }
-
-                // Retain ONLY the 16 kept `y_shares`; wipe all 80 unused/rejected candidates!
+                // 2. Local NTT `[w]_f = A * [y]_f (mod Q)` (`0` network rounds) + local Poseidon2
+                //    nonce commitments `Y_i^{(b,s)}` over `y_deg_target` with OS-CSPRNG salts (`T04`).
                 let mut y_shares = Vec::with_capacity(PRESIG_BUNDLE_SLOTS_V3);
                 let mut y_salts = Vec::with_capacity(PRESIG_BUNDLE_SLOTS_V3);
                 let mut my_slot_comms = Vec::with_capacity(PRESIG_BUNDLE_SLOTS_V3);
-                for (out_slot, &c_idx) in kept_indices.iter().enumerate() {
-                    let y_s = my_y_cands[c_idx];
+                let mut w_minus_rw_bytes = Vec::with_capacity(3 * w_total + PRESIG_BUNDLE_SLOTS_V3 * 32);
+
+                for slot in 0..PRESIG_BUNDLE_SLOTS_V3 {
+                    let y_base = slot * L * 256;
+                    let w_base = slot * K * 256;
+                    let mut yf_polys: [Poly; L] = core::array::from_fn(|j| {
+                        Poly(core::array::from_fn(|n| y_deg_f[y_base + j * 256 + n]))
+                    });
+                    let mut wf_polys = mat_vec_mul(&transcript.a_hat, &yf_polys);
+                    yf_polys.iter_mut().for_each(Zeroize::zeroize);
+
+                    for k_idx in 0..K {
+                        for n in 0..256 {
+                            let idx = w_base + k_idx * 256 + n;
+                            let diff = mod_q(wf_polys[k_idx].0[n] as i64 - rw_fq[idx] as i64) as u32;
+                            w_minus_rw_bytes.extend_from_slice(&diff.to_le_bytes()[..3]);
+                        }
+                    }
+                    wf_polys.iter_mut().for_each(Zeroize::zeroize);
+
+                    let yt_polys: [Poly; L] = core::array::from_fn(|j| {
+                        Poly(core::array::from_fn(|n| y_deg_target[y_base + j * 256 + n]))
+                    });
                     let mut salt = [0u8; 32];
-                    rng.fill(&mut salt);
+                    engine.rng.fill(&mut salt);
                     let comm = compute_slot_nonce_poseidon_commitment(
                         transcript.key_slot_tag,
                         bundle_id,
                         my_id,
-                        out_slot as u32,
-                        &y_s,
+                        slot as u32,
+                        &yt_polys,
                         &salt,
                     )?;
-                    y_shares.push(y_s);
+                    y_shares.push(yt_polys);
                     y_salts.push(salt);
                     my_slot_comms.push(comm);
                 }
-                for slot_arr in &mut my_y_cands {
-                    for p in slot_arr {
-                        p.zeroize();
-                    }
-                }
-
-                // --- Round 5: Broadcast per-slot `Poseidon2KoalaBear` `Y_i^{(b,s)}` commitments ---
-                let mut comm_payload = Vec::with_capacity(PRESIG_BUNDLE_SLOTS_V3 * 32);
                 for c in &my_slot_comms {
-                    comm_payload.extend_from_slice(c);
+                    w_minus_rw_bytes.extend_from_slice(c);
                 }
-                let out_r5: BTreeMap<NodeId, Vec<u8>> = roster
-                    .iter()
-                    .map(|&id| (id, comm_payload.clone()))
-                    .collect();
-                let in_r5 = exchange_aead(4, 0, out_r5)?;
+                drop(y_deg_f);
+                drop(y_deg_target);
+                drop(rw_fq);
 
+                // 3. Open ONLY public `\Delta_w = (w - R_w) mod Q` (Reed-Solomon degree-`f` verified!)
+                //    + per-slot `Poseidon2KoalaBear` nonce commitments (`0.0` bits of `w_0` leaked, `T05`).
+                let delta_and_comm_rows = engine.broadcast_vec(&w_minus_rw_bytes)?;
+                w_minus_rw_bytes.zeroize();
+
+                let mut delta_shares_d: Vec<Vec<i32>> = Vec::with_capacity(m);
                 let mut nonce_poseidon_commitments: Vec<BTreeMap<NodeId, [u8; 32]>> =
                     (0..PRESIG_BUNDLE_SLOTS_V3)
                         .map(|_| BTreeMap::new())
                         .collect();
                 let mut per_node_commit_roots = Vec::with_capacity(m);
-                for &peer in roster {
-                    let raw = &in_r5[&peer];
-                    if raw.len() != PRESIG_BUNDLE_SLOTS_V3 * 32 {
-                        return Err("INVALID_R5_COMMIT_PAYLOAD".into());
+
+                for (p_idx, row) in delta_and_comm_rows.iter().enumerate() {
+                    let peer = roster[p_idx];
+                    let mut d_vec = Vec::with_capacity(w_total);
+                    for chunk in row[..3 * w_total].chunks_exact(3) {
+                        let v = (chunk[0] as i32)
+                            | ((chunk[1] as i32) << 8)
+                            | ((chunk[2] as i32) << 16);
+                        if v >= Q {
+                            return Err("NON_CANONICAL_DELTA_W_SHARE".into());
+                        }
+                        d_vec.push(v);
                     }
+                    delta_shares_d.push(d_vec);
+
+                    let comm_slice = &row[3 * w_total..];
                     let mut peer_comms = Vec::with_capacity(PRESIG_BUNDLE_SLOTS_V3);
                     for s in 0..PRESIG_BUNDLE_SLOTS_V3 {
-                        let c: [u8; 32] = raw[s * 32..(s + 1) * 32].try_into().unwrap();
+                        let c: [u8; 32] = comm_slice[s * 32..(s + 1) * 32].try_into().unwrap();
                         nonce_poseidon_commitments[s].insert(peer, c);
                         peer_comms.push(c);
                     }
@@ -960,28 +855,76 @@ pub fn run_aead_presig_bundle_ceremony(
                         &peer_comms,
                     )));
                 }
+                let delta_w_i32 = engine.fq_ctx.open_degree_d(&delta_shares_d)?;
+                let delta_w_u32: Vec<u32> =
+                    delta_w_i32.into_iter().map(|v| mod_q(v as i64) as u32).collect();
 
+                // 4. Zero-`w_0`-leakage Sklansky `HighBits((S_w + \Delta_w) mod Q)` (`T05`) +
+                //    Cross-Party Hardware `GF(2^128)` SPDZ MAC Sacrifice Gate (`T06`)!
+                let num_dealers = engine.num_dealers;
+                let is_core = engine.is_core();
+                let w1_bit_planes = engine.reconstruct_sum_high_bits_mod_q(
+                    &s_w_bits_26,
+                    num_dealers,
+                    &delta_w_u32,
+                )?;
+                drop(s_w_bits_26);
+
+                let w1_refs: [&PackedShareBits; 4] = [
+                    &w1_bit_planes[0],
+                    &w1_bit_planes[1],
+                    &w1_bit_planes[2],
+                    &w1_bit_planes[3],
+                ];
+                let w1_packed = PackedShareBits::concat(&w1_refs, is_core);
+                let mut slots_w1_encoded = Vec::with_capacity(PRESIG_BUNDLE_SLOTS_V3);
+                let mut slots_w1_polys = Vec::with_capacity(PRESIG_BUNDLE_SLOTS_V3);
                 let mut manifest = PreSigBundleManifestV3 {
                     key_slot: transcript.key_slot_tag,
                     exec_epoch,
                     bundle_id,
                     participants: roster.clone(),
-                    slot_w1_packed: slots_w1_encoded
-                        .iter()
-                        .map(|w| ByteBuf::from(w.to_vec()))
-                        .collect(),
+                    slot_w1_packed: Vec::new(),
                     per_node_commit_roots,
                     quorum_attestation_sigs: Vec::new(),
                 };
-                let freeze_digest = presig_manifest_v3_signing_digest(&manifest);
-                let my_sig = local_ident.sign_context(MANIFEST_ATTEST_CTX, &freeze_digest)?;
+                let mut freeze_digest = [0u8; 32];
 
-                // --- Round 6: Exchange Quorum Freeze Signatures over `MpcAeadLink` ---
-                let out_r6: BTreeMap<NodeId, Vec<u8>> =
-                    roster.iter().map(|&id| (id, my_sig.to_vec())).collect();
-                let in_r6 = exchange_aead(5, 0, out_r6)?;
-                for &peer in roster {
-                    let sig_bytes = &in_r6[&peer];
+                let (_opened_w1_bits, in_sigs) = engine
+                    .authenticate_and_open_bits_with_spdz_mac_and_piggyback(
+                        session_id,
+                        bundle_id,
+                        &w1_packed,
+                        false,
+                        |cand_bits| {
+                            for slot in 0..PRESIG_BUNDLE_SLOTS_V3 {
+                                let w_base = slot * K * 256;
+                                let w1_p: [Poly; K] = core::array::from_fn(|k_idx| {
+                                    Poly(core::array::from_fn(|n| {
+                                        let idx = w_base + k_idx * 256 + n;
+                                        let mut val = 0i32;
+                                        for b in 0..4 {
+                                            val |= (cand_bits[b * w_total + idx] as i32) << b;
+                                        }
+                                        val
+                                    }))
+                                });
+                                slots_w1_encoded.push(w1_encode(&w1_p));
+                                slots_w1_polys.push(w1_p);
+                            }
+                            manifest.slot_w1_packed = slots_w1_encoded
+                                .iter()
+                                .map(|w| ByteBuf::from(w.to_vec()))
+                                .collect();
+                            freeze_digest = presig_manifest_v3_signing_digest(&manifest);
+                            Ok(local_ident
+                                .sign_context(MANIFEST_ATTEST_CTX, &freeze_digest)?
+                                .to_vec())
+                        },
+                    )?;
+
+                for (p_idx, sig_bytes) in in_sigs.iter().enumerate() {
+                    let peer = roster[p_idx];
                     let raw_sig: [u8; qtn_core::ring::SIG_BYTES] = sig_bytes
                         .as_slice()
                         .try_into()
@@ -996,13 +939,10 @@ pub fn run_aead_presig_bundle_ceremony(
                     }
                     manifest
                         .quorum_attestation_sigs
-                        .push(ByteBuf::from(sig_bytes.to_vec()));
+                        .push(ByteBuf::from(sig_bytes.clone()));
                 }
                 manifest.validate_shape(t)?;
-
-                // Ensure `w1_decode` roundtrips cleanly.
                 debug_assert_eq!(w1_decode(&slots_w1_encoded[0]), slots_w1_polys[0]);
-                let _ = Q;
 
                 Ok(AeadParticipantBundleOut {
                     node_id: my_id,
