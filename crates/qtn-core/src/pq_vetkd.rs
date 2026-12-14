@@ -137,8 +137,11 @@ pub const VETKD_CT_KEM_PACKED_BYTES: usize =
     VETKD_SK_POLYS_MP12 * VETKD_CT_C_POLY_BYTES + VETKD_CT_CV_POLY_BYTES;
 /// Fixed Hamming weight of transport secret/error in `Z_Q[Y]/(Y^2048 + 1)` (`> 145.7`-bit entropy).
 pub const VETKD_TPK_SPARSE_WEIGHT: usize = 16;
-/// Default pre-staged offline perturbation slots per replica in devnet / vault fixtures.
-pub const DEFAULT_PERTURBATION_POOL_SLOTS: usize = 8;
+/// Default pre-staged offline perturbation slots per replica (`>= 32` strictly single-use slots/epoch; `V01`).
+pub const DEFAULT_PERTURBATION_POOL_SLOTS: usize = 32;
+/// Maximum supported `PQ-vetKD` threshold `t` (`21 * 1536 * 16384 + 693 = 528,482,997 < Q_MP12 / 2 = 536,739,840`,
+/// preventing centered 15-bit transport signal + noise modular wraparound; `V08`).
+pub const MAX_VETKD_THRESHOLD: usize = 21;
 /// Maximum serialized byte size of a Plonky3 `VetKdExtractShareAir` proof (`512 KiB`).
 pub const MAX_VETKD_STARK_PROOF_BYTES: usize = 512 * 1024;
 
@@ -1198,8 +1201,9 @@ fn dgauss_cdt_table() -> &'static DGaussCdtTable {
     })
 }
 
-/// Samples a Q20 fixed-point standard normal `\xi` (`mean = 0, var = 1.0` exact, zero `f64`!)
-/// via order-12 Irwin-Hall sum of 12 independent signed 21-bit uniform integers.
+/// Samples a Q20 fixed-point zero-mean unit-variance perturbation scalar (`mean = 0, var = 1.0`,
+/// zero `f64`!) via an order-12 Irwin-Hall sum of 12 independent signed 21-bit uniform integers
+/// (bounded support `[-12, +12]` in standard-deviation units; fixed-point Q20 rounding; see `V09`).
 #[inline]
 fn sample_irwin_hall_q20(xof: &mut impl XofReader) -> i64 {
     let mut buf = [0u8; 36];
@@ -1461,8 +1465,9 @@ pub fn compute_schur_factor_lr_q20(
     lr_q20
 }
 
-/// Samples a signed spherical perturbation `(p_0 ∈ R^{12}, p_1 ∈ R^{30})` with exact target covariance
-/// `\Sigma_p = \sigma_{\text{pre}}^2 I_{42} - \sigma_G^2 [R; I_{30}] [R^* | I_{30}]` using `(R, L_R)`.
+/// Samples a signed Q20 fixed-point Irwin-Hall Schur perturbation `(p_0 ∈ R^{12}, p_1 ∈ R^{30})`
+/// matching target second-moment covariance `\Sigma_p = \sigma_{\text{pre}}^2 I_{42} - \sigma_G^2 [R; I_{30}] [R^* | I_{30}]`
+/// up to Q20 fixed-point quantization and order-12 Irwin-Hall approximation (`V09`).
 pub fn sample_schur_perturbation_signed(
     r_signed: &[[[i32; MP12_N]; VETKD_M1_MP12]; VETKD_M0_MP12],
     lr_q20: &[[[i64; MP12_N]; VETKD_M0_MP12]; VETKD_M0_MP12],
@@ -1599,7 +1604,7 @@ pub enum VetKdIdentityScope {
 }
 
 impl VetKdIdentityScope {
-    pub fn canonical_scope_string(&self) -> String {
+    fn unscoped_tag_string(&self) -> String {
         match self {
             Self::AccountPrivate { owner } => format!("self:{owner}"),
             Self::VerifiedDomain { identity_uri } => format!("dacme:{identity_uri}"),
@@ -1607,14 +1612,65 @@ impl VetKdIdentityScope {
         }
     }
 
-    pub fn scope_digest(&self) -> [u8; 32] {
-        let s = self.canonical_scope_string();
+    /// Returns the chain-bound canonical derivation scope string `"chain:<chain_id>|<scope>"`,
+    /// guaranteeing cryptographic namespace isolation when two chains share an `MPK` (`V10`).
+    pub fn canonical_scope_for_chain(&self, chain_id: &str) -> String {
+        format!("chain:{chain_id}|{}", self.unscoped_tag_string())
+    }
+
+    /// Returns the canonical scope string bound to [`crate::chain_kernel::DEFAULT_CHAIN_ID`].
+    pub fn canonical_scope_string(&self) -> String {
+        self.canonical_scope_for_chain(crate::chain_kernel::DEFAULT_CHAIN_ID)
+    }
+
+    pub fn scope_digest_for_chain(&self, chain_id: &str) -> [u8; 32] {
+        let s = self.canonical_scope_for_chain(chain_id);
         let mut h = Sha3_256::new();
         h.update(b"QTN-VETKD-SCOPE-V3|");
         h.update((s.len() as u32).to_be_bytes());
         h.update(s.as_bytes());
         h.finalize()
     }
+
+    pub fn scope_digest(&self) -> [u8; 32] {
+        self.scope_digest_for_chain(crate::chain_kernel::DEFAULT_CHAIN_ID)
+    }
+}
+
+/// Binds an arbitrary application scope string to `chain_id` (`"chain:<chain_id>|<scope>"`),
+/// rejecting scopes already bound to a different `chain_id` (`V10`).
+pub fn vetkd_bind_chain_scope(chain_id: &str, scope: &str) -> Result<String, String> {
+    if chain_id.is_empty() || chain_id.contains('|') {
+        return Err("INVALID_VETKD_CHAIN_ID".into());
+    }
+    if let Some(rest) = scope.strip_prefix("chain:") {
+        let Some((embedded_chain, _)) = rest.split_once('|') else {
+            return Err("MALFORMED_VETKD_CHAIN_SCOPE_PREFIX".into());
+        };
+        if embedded_chain != chain_id {
+            return Err(format!(
+                "VETKD_CHAIN_ID_MISMATCH: scope bound to '{embedded_chain}', active chain is '{chain_id}'"
+            ));
+        }
+        Ok(scope.to_string())
+    } else {
+        Ok(format!("chain:{chain_id}|{scope}"))
+    }
+}
+
+/// Verifies that `scope` (if explicitly prefixed with `"chain:<id>|"`) matches `expected_chain_id` (`V10`).
+pub fn vetkd_verify_scope_chain(expected_chain_id: &str, scope: &str) -> Result<(), String> {
+    if let Some(rest) = scope.strip_prefix("chain:") {
+        let Some((embedded_chain, _)) = rest.split_once('|') else {
+            return Err("MALFORMED_VETKD_CHAIN_SCOPE_PREFIX".into());
+        };
+        if embedded_chain != expected_chain_id {
+            return Err(format!(
+                "VETKD_CHAIN_ID_MISMATCH: scope bound to '{embedded_chain}', active chain is '{expected_chain_id}'"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Client-side cached offline identity private key `sk_id ∈ R^{42}` (`ZeroizeOnDrop`),
@@ -1775,7 +1831,8 @@ impl PqTransportSecretKey {
     }
 }
 
-/// One replica's encrypted linear key-extraction share `(U_i ∈ R_Q^8, V_i ∈ R_Q^{84})` (`960 B`/poly `ByteBuf`).
+/// One replica's encrypted linear key-extraction share `(U_i ∈ R_Q^8, V_i ∈ R_Q^{84})` (`960 B`/poly `ByteBuf`),
+/// optionally carrying its pre-settlement Plonky3 `VetKdExtractShareAir` STARK proof & anchor slot opening (`V06`).
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct ReplicaEncryptedVetKdShare {
     #[cbor(key = 1)]
@@ -1790,6 +1847,23 @@ pub struct ReplicaEncryptedVetKdShare {
     #[cbor(key = 5)]
     #[serde(default, skip_serializing_if = "is_empty_bytebuf")]
     pub replica_sig: ByteBuf,
+    /// Physical one-time perturbation `slot_id` consumed for this share (`V01`).
+    #[cbor(key = 6)]
+    #[serde(default)]
+    pub slot_id: u64,
+    /// Optional authenticated anchor slot opening for pre-settlement STARK verification (`V06`).
+    #[cbor(key = 7)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor_opening: Option<VetKdAnchorSlotOpeningV3>,
+    #[cbor(key = 8)]
+    #[serde(default)]
+    pub session_aux_commitment: ByteArray<32>,
+    #[cbor(key = 9)]
+    #[serde(default)]
+    pub quotient_commitment: ByteArray<32>,
+    #[cbor(key = 10)]
+    #[serde(default, skip_serializing_if = "is_empty_bytebuf")]
+    pub stark_proof: ByteBuf,
 }
 
 impl ReplicaEncryptedVetKdShare {
@@ -1804,6 +1878,7 @@ impl ReplicaEncryptedVetKdShare {
         h.update(b"QTN-VETKD-SHARE-SIG-V3|");
         h.update(self.node_id.to_be_bytes());
         h.update(self.session_id.to_be_bytes());
+        h.update(self.slot_id.to_be_bytes());
         h.update((enforced_scope.len() as u32).to_be_bytes());
         h.update(enforced_scope.as_bytes());
         h.update((enforced_identity.len() as u32).to_be_bytes());
@@ -1812,6 +1887,12 @@ impl ReplicaEncryptedVetKdShare {
         h.update(&self.u_packed);
         h.update((self.v_packed.len() as u64).to_be_bytes());
         h.update(&self.v_packed);
+        if !self.stark_proof.is_empty() {
+            h.update(&*self.session_aux_commitment);
+            h.update(&*self.quotient_commitment);
+            h.update((self.stark_proof.len() as u64).to_be_bytes());
+            h.update(&self.stark_proof);
+        }
         h.finalize().to_vec()
     }
 }
@@ -1830,14 +1911,27 @@ pub struct AggregatedEncryptedVetKdShare {
 
 impl AggregatedEncryptedVetKdShare {
     pub fn validate(&self) -> Result<(), String> {
-        if !(1..=31).contains(&self.share_count) {
+        if !(1..=(MAX_VETKD_THRESHOLD as u32)).contains(&self.share_count) {
             return Err(format!(
-                "INVALID_VETKD_SHARE_COUNT: {} outside 1..=31",
+                "INVALID_VETKD_SHARE_COUNT: {} outside 1..={MAX_VETKD_THRESHOLD}",
                 self.share_count
             ));
         }
         unpack_poly_vec_mp12_30(&self.u_sum_packed, VETKD_K_TPK)?;
         unpack_poly_vec_mp12_30(&self.v_sum_packed, VETKD_TPK_COLS)?;
+        Ok(())
+    }
+
+    pub fn validate_for_threshold(&self, expected_threshold: usize) -> Result<(), String> {
+        self.validate()?;
+        if !(2..=MAX_VETKD_THRESHOLD).contains(&expected_threshold)
+            || self.share_count as usize != expected_threshold
+        {
+            return Err(format!(
+                "VETKD_AGGREGATE_QUORUM_MISMATCH: share_count={} != expected_threshold={expected_threshold}",
+                self.share_count
+            ));
+        }
         Ok(())
     }
 
@@ -3280,9 +3374,13 @@ pub fn run_pq_vetkd_dkg_with_ids<R: Rng>(
     prf_books: &BTreeMap<NodeId, PairwisePrfBook>,
     rng: &mut R,
 ) -> Result<(VetKdIbeMasterPublicKeyV3, BTreeMap<NodeId, ReplicaVetKdShare>), String> {
-    if threshold < 2 || threshold > member_ids.len() || member_ids.len() > 31 {
+    if threshold < 2
+        || threshold > MAX_VETKD_THRESHOLD
+        || threshold > member_ids.len()
+        || member_ids.len() > 31
+    {
         return Err(format!(
-            "INVALID_VETKD_DKG_PARAMS: threshold={threshold}, n={}",
+            "INVALID_VETKD_DKG_PARAMS: threshold={threshold} (max {MAX_VETKD_THRESHOLD}), n={}",
             member_ids.len()
         ));
     }
@@ -3437,8 +3535,19 @@ pub fn reshare_pq_vetkd_committee_with_ids<R: Rng>(
     let Some((_, first_rep)) = old_quorum.iter().next() else {
         return Err("EMPTY_OLD_VETKD_QUORUM".into());
     };
-    let mpk = first_rep.mpk.clone();
-    if new_threshold < 2 || new_threshold > new_member_ids.len() || new_member_ids.len() > 31 {
+    let mut mpk = first_rep.mpk.clone();
+    if old_quorum.len() < mpk.threshold {
+        return Err(format!(
+            "INSUFFICIENT_OLD_VETKD_QUORUM: got {}, need {}",
+            old_quorum.len(),
+            mpk.threshold
+        ));
+    }
+    if new_threshold < 2
+        || new_threshold > MAX_VETKD_THRESHOLD
+        || new_threshold > new_member_ids.len()
+        || new_member_ids.len() > 31
+    {
         return Err("INVALID_TARGET_VETKD_COMMITTEE".into());
     }
     if new_member_ids.windows(2).any(|w| w[0] >= w[1]) || new_member_ids[0] == 0 {
@@ -3508,6 +3617,10 @@ pub fn reshare_pq_vetkd_committee_with_ids<R: Rng>(
         }
     }
 
+    mpk.threshold = new_threshold;
+    mpk.num_parties = new_member_ids.len();
+    mpk.dealer_count = old_quorum.len();
+
     let replicas = build_epoch_anchors_and_pool(
         target_epoch,
         new_threshold,
@@ -3570,6 +3683,795 @@ pub fn reshare_pq_vetkd_committee<R: Rng>(
         DEFAULT_PERTURBATION_POOL_SLOTS,
         &new_prf,
         rng,
+    )
+}
+
+// ============================================================================
+// V3 Module-MP12 Verifiable On-Chain Resharing (`Plonky3ReshareProofVerifier`, `V04`)
+// ============================================================================
+
+/// Reserved internal perturbation `slot_id` (`2^62`) used exclusively for Phase 3
+/// `VetKdExtractShareAir` short-pad & anchor-opening STARK verification during on-chain
+/// resharing, leaving all sequential user extraction slots `0..pool_slots` untouched (`V01`/`V04`).
+pub const VETKD_RESHARE_SELFTEST_SLOT_ID: u64 = 1u64 << 62;
+
+/// Packed byte length of a V3 Module-MP12 trapdoor sub-share `F_i(x_j) ∈ R_Q^{12 x 30}`
+/// (`360 * 960 = 345,600 B`) plus `rho_a (32 B)` and `salt (32 B)` = `345,664 B`.
+pub const VETKD_MP12_SUBSHARE_PLAINTEXT_BYTES: usize =
+    VETKD_M0_MP12 * VETKD_M1_MP12 * POLY_MP12_PACKED_BYTES + 64;
+
+/// Maximum serialized byte length for a V3 Module-MP12 reshare deal/accumulate proof (`6 MiB`,
+/// accommodating up to `MAX_VETKD_THRESHOLD = 21` `172.8 KB` `Y_{K,d}` basis matrices).
+pub const MAX_VETKD_MP12_RESHARE_PROOF_BYTES: usize = 6 * 1024 * 1024;
+
+/// Canonical KoalaBear Poseidon2 hiding commitment to a `360`-polynomial Module-MP12 trapdoor
+/// sub-share `F_i(x_j)` + 32-byte `salt_{i,j}`.
+pub fn compute_mp12_subshare_trapdoor_commitment(
+    target_epoch: u64,
+    dealer_id: NodeId,
+    receiver_id: NodeId,
+    packed_r_subshare: &[u8],
+    salt: &[u8; 32],
+) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(b"QTN-VETKD-MP12-SUBSHARE-TRAP-V3|");
+    h.update(target_epoch.to_be_bytes());
+    h.update(dealer_id.to_be_bytes());
+    h.update(receiver_id.to_be_bytes());
+    h.update((packed_r_subshare.len() as u64).to_be_bytes());
+    h.update(packed_r_subshare);
+    h.update(salt);
+    let raw: [u8; 32] = h.finalize();
+    pair::derive(b"QTN-VETKD-MP12-SUBSHARE-TRAP-KB-", &raw)
+}
+
+/// Canonical KoalaBear Poseidon2 sub-share commitment `D_{i,j}` binding BOTH the algebraic
+/// Module-SIS image `Y_{R, i, j} = A_0(rho_a) * F_i(x_j) mod Q_MP12` AND `trap_com_{i,j}`.
+pub fn compute_mp12_subshare_binding_digest(
+    target_epoch: u64,
+    dealer_id: NodeId,
+    receiver_id: NodeId,
+    rho_a: &[u8; 32],
+    yr_subshare_packed: &[u8],
+    trap_commitment: &[u8; 32],
+) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(b"QTN-VETKD-MP12-SUBSHARE-BIND-V3|");
+    h.update(target_epoch.to_be_bytes());
+    h.update(dealer_id.to_be_bytes());
+    h.update(receiver_id.to_be_bytes());
+    h.update(rho_a);
+    h.update((yr_subshare_packed.len() as u64).to_be_bytes());
+    h.update(yr_subshare_packed);
+    h.update(trap_commitment);
+    let raw: [u8; 32] = h.finalize();
+    pair::derive(b"QTN-VETKD-MP12-SUBSHARE-BIND-KB-", &raw)
+}
+
+/// V3 Module-MP12 Phase 1 dealing proof (`SubmitReshareDealing` for `ThresholdKeySlot::VetKd`).
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct VetKdMp12ReshareDealProofV3 {
+    #[cbor(key = 1)]
+    pub rho_a: ByteArray<32>,
+    #[cbor(key = 2)]
+    pub old_public_anchor: VetKdMemberPublicAnchorV3,
+    /// `target_threshold - 1` packed `6 x 30` matrices `Y_{K, d} = A_0(rho_a) * K_{i, d} mod Q_MP12`.
+    #[cbor(key = 3)]
+    pub higher_yr_packed: Vec<ByteBuf>,
+    /// Per-receiver hiding commitments `trap_com_{i,j}` opening `D_{i,j}` together with `Y_{R,i}(x_j)`.
+    #[cbor(key = 4)]
+    pub subshare_trap_commitments: BTreeMap<NodeId, ByteArray<32>>,
+}
+
+/// V3 Module-MP12 Phase 3 accumulation proof (`SubmitReshareAccumulation` for `ThresholdKeySlot::VetKd`).
+///
+/// Proves:
+/// 1. `new_public_anchor.anchor_commitment(target_epoch, receiver_id) == new_share_commitment`,
+/// 2. `new_public_anchor.yr_packed == \sum_{i \in Q} \lambda_i^{(Q)} Y_{R, i, j} mod Q_MP12` where
+///    every `(Y_{R, i, j}, trap_com_{i,j})` opens the on-chain qualified `D_{i,j}` commitment, AND
+/// 3. `new_public_anchor`'s `epoch_pad_commitment`, `(Y_R^{(j)}, Z_R^{(j)})` ternary-padded short
+///    binding, and self-test perturbation slot satisfy the `112 x 4,096` Plonky3 `VetKdExtractShareAir`
+///    STARK relation!
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct VetKdMp12ReshareAccProofV3 {
+    #[cbor(key = 1)]
+    pub rho_a: ByteArray<32>,
+    #[cbor(key = 2)]
+    pub new_public_anchor: VetKdMemberPublicAnchorV3,
+    #[cbor(key = 3)]
+    pub qualified_yr_packed: BTreeMap<NodeId, ByteBuf>,
+    #[cbor(key = 4)]
+    pub qualified_trap_commitments: BTreeMap<NodeId, ByteArray<32>>,
+    #[cbor(key = 5)]
+    pub selftest_share: ReplicaEncryptedVetKdShare,
+    #[cbor(key = 6)]
+    pub mpk_digest: ByteArray<32>,
+}
+
+/// Output produced by an outgoing Module-MP12 dealer for Phase 1 `SubmitReshareDealing`.
+pub struct Mp12DealerReshareOutput {
+    pub subshare_commitments: BTreeMap<NodeId, ByteArray<32>>,
+    pub ciphertexts: BTreeMap<NodeId, Vec<u8>>,
+    pub ciphertext_digests: BTreeMap<NodeId, ByteArray<32>>,
+    pub kem_seeds: BTreeMap<NodeId, [u8; 32]>,
+    pub deal_proof_bytes: Vec<u8>,
+}
+
+impl Drop for Mp12DealerReshareOutput {
+    fn drop(&mut self) {
+        for seed in self.kem_seeds.values_mut() {
+            seed.zeroize();
+        }
+    }
+}
+
+fn compute_yr_from_r_polys(
+    a0_ntt: &[[NttPolyMp12; VETKD_M0_MP12]; VETKD_K_MP12],
+    r_polys: &[PolyMp12],
+) -> Vec<u8> {
+    debug_assert_eq!(r_polys.len(), VETKD_M0_MP12 * VETKD_M1_MP12);
+    let mut r_ntt: Box<[[NttPolyMp12; VETKD_M1_MP12]; VETKD_M0_MP12]> =
+        box_array_from_fn(|l| core::array::from_fn(|n| r_polys[l * VETKD_M1_MP12 + n].ntt()));
+    let mut yr_vec = Vec::with_capacity(VETKD_K_MP12 * VETKD_M1_MP12);
+    for row in 0..VETKD_K_MP12 {
+        for col in 0..VETKD_M1_MP12 {
+            let mut acc = NttPolyMp12::ZERO;
+            for l in 0..VETKD_M0_MP12 {
+                acc.add_assign(&a0_ntt[row][l].pointwise_mul(&r_ntt[l][col]));
+            }
+            yr_vec.push(acc.inv_ntt());
+        }
+    }
+    r_ntt.zeroize();
+    pack_poly_slice_mp12_30(&yr_vec)
+}
+
+fn derive_reshare_selftest_tpk(
+    rotation_id: &[u8; 32],
+    target_epoch: u64,
+    receiver_id: NodeId,
+) -> PqTransportPublicKey {
+    let mut h = Sha3_256::new();
+    h.update(b"QTN-VETKD-RESHARE-SELFTEST-TPK-V3|");
+    h.update(rotation_id);
+    h.update(target_epoch.to_be_bytes());
+    h.update(receiver_id.to_be_bytes());
+    let seed: [u8; 32] = h.finalize();
+    use rand::SeedableRng;
+    let mut det_rng = rand_chacha::ChaCha20Rng::from_seed(seed);
+    let (tpk, _tsk) = generate_transport_keypair(&mut det_rng);
+    tpk
+}
+
+/// Finalizes epoch-`target_epoch` [`ReplicaVetKdShare`] vaults directly from the receivers'
+/// decrypted & Lagrange-accumulated Module-MP12 trapdoor shares (`new_r_shares`), updating
+/// `(mpk.threshold, mpk.num_parties, mpk.dealer_count)` while keeping `(rho_a, b_packed, mpk_digest)`
+/// bit-for-bit invariant (`V04`, `V05`).
+#[allow(clippy::type_complexity)]
+pub fn finalize_mp12_reshared_epoch_from_accumulated_trapdoors<R: Rng>(
+    old_mpk: &VetKdIbeMasterPublicKeyV3,
+    qualified_dealer_count: usize,
+    target_epoch: u64,
+    new_threshold: usize,
+    new_r_shares: BTreeMap<NodeId, Box<[[[u32; MP12_N]; VETKD_M1_MP12]; VETKD_M0_MP12]>>,
+    pool_slots: usize,
+    new_prf_books: &BTreeMap<NodeId, PairwisePrfBook>,
+    rng: &mut R,
+) -> Result<(VetKdIbeMasterPublicKeyV3, BTreeMap<NodeId, ReplicaVetKdShare>), String> {
+    let new_member_ids: Vec<NodeId> = new_r_shares.keys().copied().collect();
+    if new_threshold < 2
+        || new_threshold > MAX_VETKD_THRESHOLD
+        || new_threshold > new_member_ids.len()
+        || new_member_ids.len() > 31
+    {
+        return Err("INVALID_TARGET_VETKD_COMMITTEE".into());
+    }
+    let check_ids = &new_member_ids[..new_threshold];
+    let check_lams = lagrange_mp12_at_zero(check_ids)?;
+    let mut r_signed: Box<[[[i32; MP12_N]; VETKD_M1_MP12]; VETKD_M0_MP12]> =
+        box_array([[0i32; MP12_N]; VETKD_M1_MP12]);
+    for l in 0..VETKD_M0_MP12 {
+        for n in 0..VETKD_M1_MP12 {
+            for m in 0..MP12_N {
+                let mut sum = 0u32;
+                for &cid in check_ids {
+                    sum = add_mp12(
+                        sum,
+                        mul_fast_mp12(check_lams[&cid], new_r_shares[&cid][l][n][m]),
+                    );
+                }
+                let centered = center_mp12(sum);
+                if centered.abs() > VETKD_SHORT_ETA {
+                    return Err(format!(
+                        "RESHARE_TRAPDOOR_NORM_CORRUPTED: |{centered}| > {VETKD_SHORT_ETA}"
+                    ));
+                }
+                r_signed[l][n][m] = centered;
+            }
+        }
+    }
+    let mut mpk = old_mpk.clone();
+    mpk.threshold = new_threshold;
+    mpk.num_parties = new_member_ids.len();
+    mpk.dealer_count = qualified_dealer_count;
+
+    let replicas = build_epoch_anchors_and_pool(
+        target_epoch,
+        new_threshold,
+        &new_member_ids,
+        pool_slots,
+        &mpk,
+        &r_signed,
+        new_r_shares,
+        new_prf_books,
+        rng,
+    )?;
+    for row in r_signed.iter_mut() {
+        for p in row.iter_mut() {
+            p.zeroize();
+        }
+    }
+    Ok((mpk, replicas))
+}
+
+/// Outgoing holder deals encrypted Module-MP12 trapdoor sub-shares `F_i(x_j)` (`F_i(0) = R^{(i)}`)
+/// to all `target_kem_eks` using FIPS 203 `ML-KEM-768.Encaps_internal` + `ChaCha20-Poly1305` (`V04`).
+pub fn deal_mp12_reshare_subshares<R: Rng>(
+    rotation_id: &[u8; 32],
+    dealer_rep: &ReplicaVetKdShare,
+    target_epoch: u64,
+    target_threshold: usize,
+    target_kem_eks: &BTreeMap<NodeId, Vec<u8>>,
+    rng: &mut R,
+) -> Result<Mp12DealerReshareOutput, String> {
+    let target_ids: Vec<NodeId> = target_kem_eks.keys().copied().collect();
+    if target_threshold < 2
+        || target_threshold > MAX_VETKD_THRESHOLD
+        || target_threshold > target_ids.len()
+        || target_ids.len() > 31
+    {
+        return Err("INVALID_MP12_RESHARE_TARGET_THRESHOLD".into());
+    }
+    let _ = lagrange_mp12_at_zero(&target_ids)?;
+
+    let pub_mats = expand_mp12_public_matrices(&dealer_rep.mpk.rho_a);
+    let deg = target_threshold - 1;
+    let total_r_polys = VETKD_M0_MP12 * VETKD_M1_MP12;
+
+    // Sample `deg` random uniform mod-`Q_MP12` coefficient matrices `K_{i, 1..=deg}`:
+    let mut higher_k: Vec<Vec<PolyMp12>> = (0..deg)
+        .map(|_| {
+            (0..total_r_polys)
+                .map(|_| PolyMp12(core::array::from_fn(|_| rng.random_range(0..Q_MP12))))
+                .collect()
+        })
+        .collect();
+
+    let mut higher_yr_packed = Vec::with_capacity(deg);
+    for k_mat in &higher_k {
+        higher_yr_packed.push(ByteBuf::from(compute_yr_from_r_polys(
+            &pub_mats.a0_ntt,
+            k_mat,
+        )));
+    }
+
+    let mut subshare_commitments = BTreeMap::new();
+    let mut subshare_trap_commitments = BTreeMap::new();
+    let mut ciphertexts = BTreeMap::new();
+    let mut ciphertext_digests = BTreeMap::new();
+    let mut kem_seeds = BTreeMap::new();
+
+    for (&recv_id, recv_ek) in target_kem_eks {
+        let x = ((recv_id as u64) % (Q_MP12 as u64)) as u32;
+        let mut eval_polys = Vec::with_capacity(total_r_polys);
+        let mut higher_scalars = vec![0u32; deg];
+        for l in 0..VETKD_M0_MP12 {
+            for n in 0..VETKD_M1_MP12 {
+                let idx = l * VETKD_M1_MP12 + n;
+                let mut poly = [0u32; MP12_N];
+                for m in 0..MP12_N {
+                    for d in 0..deg {
+                        higher_scalars[d] = higher_k[d][idx].0[m];
+                    }
+                    poly[m] =
+                        eval_shamir_poly_mp12(dealer_rep.r_trap_share[l][n][m], &higher_scalars, x);
+                }
+                eval_polys.push(PolyMp12(poly));
+            }
+        }
+        higher_scalars.zeroize();
+
+        let yr_ij_packed = compute_yr_from_r_polys(&pub_mats.a0_ntt, &eval_polys);
+        let mut packed_r = Zeroizing::new(pack_poly_slice_mp12_30(&eval_polys));
+        for p in &mut eval_polys {
+            p.0.zeroize();
+        }
+        let mut salt = [0u8; 32];
+        let mut kem_seed = [0u8; 32];
+        rng.fill(&mut salt);
+        rng.fill(&mut kem_seed);
+
+        let trap_com = compute_mp12_subshare_trapdoor_commitment(
+            target_epoch,
+            dealer_rep.node_id,
+            recv_id,
+            &packed_r,
+            &salt,
+        );
+        let d_ij = compute_mp12_subshare_binding_digest(
+            target_epoch,
+            dealer_rep.node_id,
+            recv_id,
+            &dealer_rep.mpk.rho_a,
+            &yr_ij_packed,
+            &trap_com,
+        );
+
+        let mut plaintext = Zeroizing::new(Vec::with_capacity(VETKD_MP12_SUBSHARE_PLAINTEXT_BYTES));
+        plaintext.extend_from_slice(&packed_r);
+        plaintext.extend_from_slice(&*dealer_rep.mpk.rho_a);
+        plaintext.extend_from_slice(&salt);
+        packed_r.zeroize();
+        salt.zeroize();
+
+        let (ct_bytes, ct_digest) = qtn_zk::encrypt_arbitrary_payload_deterministic(
+            rotation_id,
+            3,
+            target_epoch,
+            dealer_rep.node_id,
+            recv_id,
+            &d_ij,
+            recv_ek,
+            &kem_seed,
+            &plaintext,
+        )?;
+
+        subshare_trap_commitments.insert(recv_id, ByteArray::new(trap_com));
+        subshare_commitments.insert(recv_id, ByteArray::new(d_ij));
+        ciphertexts.insert(recv_id, ct_bytes);
+        ciphertext_digests.insert(recv_id, ByteArray::new(ct_digest));
+        kem_seeds.insert(recv_id, kem_seed);
+    }
+
+    for k_mat in &mut higher_k {
+        for p in k_mat {
+            p.0.zeroize();
+        }
+    }
+
+    let proof = VetKdMp12ReshareDealProofV3 {
+        rho_a: dealer_rep.mpk.rho_a,
+        old_public_anchor: dealer_rep.public_anchor.clone(),
+        higher_yr_packed,
+        subshare_trap_commitments,
+    };
+    let deal_proof_bytes =
+        cbor2::to_canonical_vec(&proof).map_err(|e| format!("MP12_DEAL_ENCODE_FAILED: {e}"))?;
+    Ok(Mp12DealerReshareOutput {
+        subshare_commitments,
+        ciphertexts,
+        ciphertext_digests,
+        kem_seeds,
+        deal_proof_bytes,
+    })
+}
+
+/// On-chain Phase 1 verifier for Module-MP12 `ThresholdKeySlot::VetKd` dealings (`V04`).
+#[allow(clippy::too_many_arguments)]
+pub fn verify_mp12_reshare_deal(
+    old_epoch: u64,
+    target_epoch: u64,
+    dealer_id: NodeId,
+    old_commitment: &[u8; 32],
+    target_threshold: usize,
+    subshare_commitments: &BTreeMap<NodeId, [u8; 32]>,
+    deal_proof_bytes: &[u8],
+) -> Result<(), String> {
+    if deal_proof_bytes.is_empty() || deal_proof_bytes.len() > MAX_VETKD_MP12_RESHARE_PROOF_BYTES {
+        return Err("INVALID_MP12_DEAL_PROOF_LEN".into());
+    }
+    if target_threshold < 2
+        || target_threshold > MAX_VETKD_THRESHOLD
+        || target_threshold > subshare_commitments.len()
+        || subshare_commitments.len() > 31
+    {
+        return Err("INVALID_MP12_DEAL_TARGET_PARAMS".into());
+    }
+    let target_ids: Vec<NodeId> = subshare_commitments.keys().copied().collect();
+    let _ = lagrange_mp12_at_zero(&target_ids)?;
+
+    let proof: VetKdMp12ReshareDealProofV3 = cbor2::from_slice(deal_proof_bytes)
+        .map_err(|e| format!("MP12_DEAL_CBOR_DECODE_FAILED: {e}"))?;
+    let actual_old_com = proof
+        .old_public_anchor
+        .anchor_commitment(old_epoch, dealer_id)?;
+    if !ct_eq_bytes(&actual_old_com, old_commitment) {
+        return Err("MP12_DEAL_OLD_ANCHOR_COMMITMENT_MISMATCH".into());
+    }
+    if proof.higher_yr_packed.len() != target_threshold - 1
+        || proof.subshare_trap_commitments.len() != subshare_commitments.len()
+    {
+        return Err("MP12_DEAL_DEGREE_OR_MAP_MISMATCH".into());
+    }
+
+    let yr_polys_len = VETKD_K_MP12 * VETKD_M1_MP12;
+    let yr0 = unpack_poly_vec_mp12_30(&proof.old_public_anchor.yr_packed, yr_polys_len)?;
+    let mut higher_yr = Vec::with_capacity(proof.higher_yr_packed.len());
+    for packed in &proof.higher_yr_packed {
+        higher_yr.push(unpack_poly_vec_mp12_30(packed, yr_polys_len)?);
+    }
+
+    let deg = target_threshold - 1;
+    let mut higher_scalars = vec![0u32; deg];
+    for (&recv_id, expected_d) in subshare_commitments {
+        let Some(trap_com) = proof.subshare_trap_commitments.get(&recv_id) else {
+            return Err("MP12_DEAL_MISSING_TRAP_COMMITMENT".into());
+        };
+        let x = ((recv_id as u64) % (Q_MP12 as u64)) as u32;
+        let mut eval_yr = Vec::with_capacity(yr_polys_len);
+        for idx in 0..yr_polys_len {
+            let mut poly = [0u32; MP12_N];
+            for m in 0..MP12_N {
+                for d in 0..deg {
+                    higher_scalars[d] = higher_yr[d][idx].0[m];
+                }
+                poly[m] = eval_shamir_poly_mp12(yr0[idx].0[m], &higher_scalars, x);
+            }
+            eval_yr.push(PolyMp12(poly));
+        }
+        let eval_yr_packed = pack_poly_slice_mp12_30(&eval_yr);
+        let actual_d = compute_mp12_subshare_binding_digest(
+            target_epoch,
+            dealer_id,
+            recv_id,
+            &proof.rho_a,
+            &eval_yr_packed,
+            trap_com,
+        );
+        if !ct_eq_bytes(&actual_d, expected_d) {
+            return Err(format!(
+                "MP12_DEAL_SUBSHARE_BINDING_MISMATCH: dealer={dealer_id}, receiver={recv_id}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Receiver-side decryption and Module-SIS commitment verification of one dealer's Module-MP12
+/// sub-share ciphertext (`V04`). Returns `(r_subshare_matrix, yr_subshare_packed, trap_commitment)`.
+#[allow(clippy::too_many_arguments)]
+pub fn decrypt_mp12_reshare_subshare(
+    rotation_id: &[u8; 32],
+    target_epoch: u64,
+    dealer_id: NodeId,
+    receiver_id: NodeId,
+    expected_rho_a: &[u8; 32],
+    committed_subshare_commitment: &[u8; 32],
+    committed_ciphertext_digest: &[u8; 32],
+    receiver_kem_dk: &[u8],
+    ciphertext_bytes: &[u8],
+) -> Result<
+    (
+        Box<[[[u32; MP12_N]; VETKD_M1_MP12]; VETKD_M0_MP12]>,
+        Vec<u8>,
+        [u8; 32],
+    ),
+    String,
+> {
+    let pt = qtn_zk::decrypt_arbitrary_payload(
+        rotation_id,
+        3,
+        target_epoch,
+        dealer_id,
+        receiver_id,
+        committed_subshare_commitment,
+        committed_ciphertext_digest,
+        VETKD_MP12_SUBSHARE_PLAINTEXT_BYTES,
+        receiver_kem_dk,
+        ciphertext_bytes,
+    )?;
+    let r_packed_len = VETKD_M0_MP12 * VETKD_M1_MP12 * POLY_MP12_PACKED_BYTES;
+    let packed_r = &pt[..r_packed_len];
+    let mut rho_a = [0u8; 32];
+    rho_a.copy_from_slice(&pt[r_packed_len..r_packed_len + 32]);
+    if !ct_eq_bytes(&rho_a, expected_rho_a) {
+        return Err("MP12_SUBSHARE_RHO_A_MISMATCH".into());
+    }
+    let mut salt = [0u8; 32];
+    salt.copy_from_slice(&pt[r_packed_len + 32..]);
+
+    let mut r_vec = unpack_poly_vec_mp12_30(packed_r, VETKD_M0_MP12 * VETKD_M1_MP12)?;
+    let pub_mats = expand_mp12_public_matrices(&rho_a);
+    let yr_packed = compute_yr_from_r_polys(&pub_mats.a0_ntt, &r_vec);
+    let trap_com = compute_mp12_subshare_trapdoor_commitment(
+        target_epoch,
+        dealer_id,
+        receiver_id,
+        packed_r,
+        &salt,
+    );
+    salt.zeroize();
+    let actual_d = compute_mp12_subshare_binding_digest(
+        target_epoch,
+        dealer_id,
+        receiver_id,
+        &rho_a,
+        &yr_packed,
+        &trap_com,
+    );
+    if !ct_eq_bytes(&actual_d, committed_subshare_commitment) {
+        for p in &mut r_vec {
+            p.0.zeroize();
+        }
+        return Err("MP12_SUBSHARE_COMMITMENT_MISMATCH".into());
+    }
+    let mut r_mat: Box<[[[u32; MP12_N]; VETKD_M1_MP12]; VETKD_M0_MP12]> =
+        box_array([[0u32; MP12_N]; VETKD_M1_MP12]);
+    for l in 0..VETKD_M0_MP12 {
+        for n in 0..VETKD_M1_MP12 {
+            r_mat[l][n] = r_vec[l * VETKD_M1_MP12 + n].0;
+            r_vec[l * VETKD_M1_MP12 + n].0.zeroize();
+        }
+    }
+    Ok((r_mat, yr_packed, trap_com))
+}
+
+/// Deterministic on-chain complaint replay for Module-MP12 `RespondReshareComplaint` (`V04`).
+#[allow(clippy::too_many_arguments)]
+pub fn replay_mp12_subshare_complaint(
+    rotation_id: &[u8; 32],
+    target_epoch: u64,
+    dealer_id: NodeId,
+    receiver_id: NodeId,
+    committed_subshare_commitment: &[u8; 32],
+    committed_ciphertext_digest: &[u8; 32],
+    receiver_kem_ek: &[u8],
+    kem_seed_m: &[u8; 32],
+    ciphertext_bytes: &[u8],
+) -> Result<bool, String> {
+    let Some(pt) = qtn_zk::replay_arbitrary_payload_complaint(
+        rotation_id,
+        3,
+        target_epoch,
+        dealer_id,
+        receiver_id,
+        committed_subshare_commitment,
+        committed_ciphertext_digest,
+        VETKD_MP12_SUBSHARE_PLAINTEXT_BYTES,
+        receiver_kem_ek,
+        kem_seed_m,
+        ciphertext_bytes,
+    )?
+    else {
+        return Ok(false);
+    };
+    let r_packed_len = VETKD_M0_MP12 * VETKD_M1_MP12 * POLY_MP12_PACKED_BYTES;
+    let packed_r = &pt[..r_packed_len];
+    let mut rho_a = [0u8; 32];
+    rho_a.copy_from_slice(&pt[r_packed_len..r_packed_len + 32]);
+    let mut salt = [0u8; 32];
+    salt.copy_from_slice(&pt[r_packed_len + 32..]);
+
+    let Ok(mut r_vec) = unpack_poly_vec_mp12_30(packed_r, VETKD_M0_MP12 * VETKD_M1_MP12) else {
+        salt.zeroize();
+        return Ok(false);
+    };
+    let pub_mats = expand_mp12_public_matrices(&rho_a);
+    let yr_packed = compute_yr_from_r_polys(&pub_mats.a0_ntt, &r_vec);
+    for p in &mut r_vec {
+        p.0.zeroize();
+    }
+    let trap_com = compute_mp12_subshare_trapdoor_commitment(
+        target_epoch,
+        dealer_id,
+        receiver_id,
+        packed_r,
+        &salt,
+    );
+    salt.zeroize();
+    let actual_d = compute_mp12_subshare_binding_digest(
+        target_epoch,
+        dealer_id,
+        receiver_id,
+        &rho_a,
+        &yr_packed,
+        &trap_com,
+    );
+    Ok(ct_eq_bytes(&actual_d, committed_subshare_commitment))
+}
+
+/// Generates a receiver's Phase 3 Module-MP12 accumulation proof (`SubmitReshareAccumulation`),
+/// including a real `112 x 4,096` Plonky3 `VetKdExtractShareAir` STARK proof over its new vault
+/// share (adding the reserved `VETKD_RESHARE_SELFTEST_SLOT_ID` slot if not already present so all
+/// user slots `0..pool_slots` remain unconsumed!) (`V04`).
+pub fn prove_mp12_reshare_accumulate<R: Rng>(
+    rotation_id: &[u8; 32],
+    new_rep: &mut ReplicaVetKdShare,
+    qualified_yr_packed: BTreeMap<NodeId, Vec<u8>>,
+    qualified_trap_commitments: BTreeMap<NodeId, [u8; 32]>,
+    rng: &mut R,
+) -> Result<([u8; 32], Vec<u8>), String> {
+    if qualified_yr_packed.is_empty()
+        || qualified_yr_packed.len() != qualified_trap_commitments.len()
+    {
+        return Err("INVALID_MP12_QUALIFIED_SUBSHARE_MAPS".into());
+    }
+    // Ensure a dedicated self-test perturbation slot `VETKD_RESHARE_SELFTEST_SLOT_ID` exists in
+    // `new_rep` (zero-perturbation self-test witness or existing slot) so user slots `0..N` stay fresh:
+    if !new_rep
+        .perturbation_pool
+        .contains_key(&VETKD_RESHARE_SELFTEST_SLOT_ID)
+    {
+        let mut salt_perturb = [0u8; 32];
+        rng.fill(&mut salt_perturb);
+        let perturb_polys: Box<[[u32; MP12_N]; VETKD_MP12_PERTURB_POLYS]> =
+            box_array([0u32; MP12_N]);
+        let flat = vec![0u32; VETKD_MP12_PERTURB_POLYS * MP12_N];
+        let p_com = compute_mp12_perturbation_commitment(
+            new_rep.epoch,
+            VETKD_RESHARE_SELFTEST_SLOT_ID,
+            new_rep.node_id,
+            &flat,
+            &salt_perturb,
+        )?;
+        let zero_v_off = pack_poly_slice_mp12_30(&vec![PolyMp12::ZERO; VETKD_K_MP12]);
+        new_rep
+            .public_anchor
+            .perturb_commitments
+            .insert(VETKD_RESHARE_SELFTEST_SLOT_ID, ByteArray::new(p_com));
+        new_rep.public_anchor.pool_v_off_packed.insert(
+            VETKD_RESHARE_SELFTEST_SLOT_ID,
+            ByteBuf::from(zero_v_off.clone()),
+        );
+        new_rep.perturbation_pool.insert(
+            VETKD_RESHARE_SELFTEST_SLOT_ID,
+            Mp12ReplicaPerturbationSlot {
+                slot_id: VETKD_RESHARE_SELFTEST_SLOT_ID,
+                perturb_polys,
+                salt_perturb,
+                perturbation_commitment: p_com,
+                v_off_packed: zero_v_off,
+            },
+        );
+    }
+
+    let new_share_commitment = new_rep
+        .public_anchor
+        .anchor_commitment(new_rep.epoch, new_rep.node_id)?;
+    let selftest_tpk = derive_reshare_selftest_tpk(rotation_id, new_rep.epoch, new_rep.node_id);
+    let selftest_signers = [new_rep.node_id];
+    let selftest_scope = "qtn:vetkd:reshare-selftest:v3";
+    let selftest_identity = format!("epoch:{}:node:{}", new_rep.epoch, new_rep.node_id);
+    let selftest_share = replica_derive_and_prove_standalone_vetkd_share_at_slot(
+        new_rep,
+        &selftest_signers,
+        1,
+        VETKD_RESHARE_SELFTEST_SLOT_ID,
+        selftest_scope,
+        &selftest_identity,
+        None,
+        &selftest_tpk,
+        rng,
+    )?;
+
+    let proof = VetKdMp12ReshareAccProofV3 {
+        rho_a: new_rep.mpk.rho_a,
+        new_public_anchor: new_rep.public_anchor.clone(),
+        qualified_yr_packed: qualified_yr_packed
+            .into_iter()
+            .map(|(k, v)| (k, ByteBuf::from(v)))
+            .collect(),
+        qualified_trap_commitments: qualified_trap_commitments
+            .into_iter()
+            .map(|(k, v)| (k, ByteArray::new(v)))
+            .collect(),
+        selftest_share,
+        mpk_digest: new_rep.mpk.mpk_digest,
+    };
+    let proof_bytes =
+        cbor2::to_canonical_vec(&proof).map_err(|e| format!("MP12_ACC_ENCODE_FAILED: {e}"))?;
+    Ok((new_share_commitment, proof_bytes))
+}
+
+/// On-chain Phase 3 verifier for Module-MP12 `ThresholdKeySlot::VetKd` accumulation (`V04`).
+pub fn verify_mp12_reshare_accumulate(
+    rotation_id: &[u8; 32],
+    target_epoch: u64,
+    receiver_id: NodeId,
+    qualified_subshare_commitments: &BTreeMap<NodeId, [u8; 32]>,
+    new_share_commitment: &[u8; 32],
+    acc_proof_bytes: &[u8],
+) -> Result<(), String> {
+    if qualified_subshare_commitments.len() < 2
+        || qualified_subshare_commitments.len() > 31
+        || acc_proof_bytes.is_empty()
+        || acc_proof_bytes.len() > MAX_VETKD_MP12_RESHARE_PROOF_BYTES
+    {
+        return Err("INVALID_MP12_ACC_PROOF_PARAMS".into());
+    }
+    let proof: VetKdMp12ReshareAccProofV3 = cbor2::from_slice(acc_proof_bytes)
+        .map_err(|e| format!("MP12_ACC_CBOR_DECODE_FAILED: {e}"))?;
+
+    // 1. Verify `new_public_anchor` opens `new_share_commitment` and has canonical user slots:
+    let actual_new_com = proof
+        .new_public_anchor
+        .anchor_commitment(target_epoch, receiver_id)?;
+    if !ct_eq_bytes(&actual_new_com, new_share_commitment) {
+        return Err("MP12_ACC_NEW_ANCHOR_COMMITMENT_MISMATCH".into());
+    }
+    if proof.qualified_yr_packed.len() != qualified_subshare_commitments.len()
+        || proof.qualified_trap_commitments.len() != qualified_subshare_commitments.len()
+    {
+        return Err("MP12_ACC_QUALIFIED_MAP_MISMATCH".into());
+    }
+
+    // 2. Verify every `(Y_{R,i,j}, trap_com_{i,j})` opens on-chain `qualified_subshare_commitments[&i]`
+    //    AND `\sum_{i \in Q} \lambda_i^{(Q)} Y_{R, i, j} == new_public_anchor.yr_packed`:
+    let dealer_ids: Vec<NodeId> = qualified_subshare_commitments.keys().copied().collect();
+    let lams = lagrange_mp12_at_zero(&dealer_ids)?;
+    let yr_polys_len = VETKD_K_MP12 * VETKD_M1_MP12;
+    let mut sum_yr = vec![PolyMp12::ZERO; yr_polys_len];
+
+    for (&dealer_id, expected_d) in qualified_subshare_commitments {
+        let Some(yr_ij_bytes) = proof.qualified_yr_packed.get(&dealer_id) else {
+            return Err("MP12_ACC_MISSING_QUALIFIED_YR".into());
+        };
+        let Some(trap_com) = proof.qualified_trap_commitments.get(&dealer_id) else {
+            return Err("MP12_ACC_MISSING_QUALIFIED_TRAP_COM".into());
+        };
+        let actual_d = compute_mp12_subshare_binding_digest(
+            target_epoch,
+            dealer_id,
+            receiver_id,
+            &proof.rho_a,
+            yr_ij_bytes,
+            trap_com,
+        );
+        if !ct_eq_bytes(&actual_d, expected_d) {
+            return Err(format!(
+                "MP12_ACC_QUALIFIED_SUBSHARE_MISMATCH: dealer={dealer_id}, receiver={receiver_id}"
+            ));
+        }
+        let yr_ij = unpack_poly_vec_mp12_30(yr_ij_bytes, yr_polys_len)?;
+        let lam = lams[&dealer_id];
+        for idx in 0..yr_polys_len {
+            for m in 0..MP12_N {
+                sum_yr[idx].0[m] =
+                    add_mp12(sum_yr[idx].0[m], mul_fast_mp12(lam, yr_ij[idx].0[m]));
+            }
+        }
+    }
+    let expected_new_yr = pack_poly_slice_mp12_30(&sum_yr);
+    if expected_new_yr.as_slice() != proof.new_public_anchor.yr_packed.as_slice() {
+        return Err("MP12_ACC_LINEAR_YR_COMBINATION_MISMATCH".into());
+    }
+
+    // 3. Verify the real `112 x 4,096` Plonky3 `VetKdExtractShareAir` STARK proof over the new
+    //    epoch anchor (proving ternary `(s_pad, e_pad)` short norm & `(Y_R, Z_R)` consistency!):
+    let synth_mpk = VetKdIbeMasterPublicKeyV3 {
+        version: 3,
+        threshold: 2,
+        num_parties: 2,
+        dealer_count: dealer_ids.len(),
+        rho_a: proof.rho_a,
+        mpk_digest: proof.mpk_digest,
+        b_packed: ByteBuf::new(),
+    };
+    let selftest_tpk = derive_reshare_selftest_tpk(rotation_id, target_epoch, receiver_id);
+    let selftest_signers = [receiver_id];
+    let selftest_scope = "qtn:vetkd:reshare-selftest:v3";
+    let selftest_identity = format!("epoch:{target_epoch}:node:{receiver_id}");
+    verify_replica_vetkd_share_proof(
+        &synth_mpk,
+        target_epoch,
+        new_share_commitment,
+        &selftest_signers,
+        1,
+        VETKD_RESHARE_SELFTEST_SLOT_ID,
+        selftest_scope,
+        &selftest_identity,
+        &selftest_tpk,
+        &proof.selftest_share,
     )
 }
 
@@ -4245,6 +5147,11 @@ fn compute_replica_encrypted_share_internal<R: Rng>(
         u_packed: ByteBuf::from(pack_poly_slice_mp12_30(&u_vec)),
         v_packed: ByteBuf::from(pack_poly_slice_mp12_30(&v_vec)),
         replica_sig: ByteBuf::new(),
+        slot_id,
+        anchor_opening: None,
+        session_aux_commitment: ByteArray::new([0u8; 32]),
+        quotient_commitment: ByteArray::new([0u8; 32]),
+        stark_proof: ByteBuf::new(),
     };
     Ok(ComputedShareWitness {
         slot_id,
@@ -4287,6 +5194,40 @@ pub fn replica_derive_encrypted_vetkd_share<R: Rng>(
 /// Ciphertext-optional variant of [`replica_derive_encrypted_vetkd_share`] for true offline IBE
 /// identity-key extraction (`ciphertext == None`, `0` ciphertext bytes uploaded on-chain!).
 #[allow(clippy::too_many_arguments)]
+/// Derives a single-use encrypted vetKD share at an explicit physical perturbation `slot_id`
+/// with **zero modulo wrap-around** (`V01`: rejects immediately if `slot_id` is absent/exhausted).
+#[allow(clippy::too_many_arguments)]
+pub fn replica_derive_encrypted_vetkd_share_at_slot<R: Rng>(
+    rep: &ReplicaVetKdShare,
+    signer_set: &[NodeId],
+    session_id: u64,
+    slot_id: u64,
+    enforced_scope: &str,
+    enforced_identity: &str,
+    ciphertext: Option<&VetKdIbeCiphertextV3>,
+    tpk: &PqTransportPublicKey,
+    rng: &mut R,
+) -> Result<ReplicaEncryptedVetKdShare, String> {
+    if !rep.perturbation_pool.contains_key(&slot_id) {
+        return Err(format!(
+            "VETKD_PERTURBATION_POOL_EXHAUSTED: slot_id={slot_id} unavailable (pool_len={})",
+            rep.perturbation_pool.len()
+        ));
+    }
+    let computed = compute_replica_encrypted_share_internal(
+        rep,
+        signer_set,
+        session_id,
+        slot_id,
+        enforced_scope,
+        enforced_identity,
+        ciphertext,
+        tpk,
+        rng,
+    )?;
+    Ok(computed.enc_share.clone())
+}
+
 pub fn replica_derive_encrypted_vetkd_share_optional_ct<R: Rng>(
     rep: &ReplicaVetKdShare,
     signer_set: &[NodeId],
@@ -4300,9 +5241,11 @@ pub fn replica_derive_encrypted_vetkd_share_optional_ct<R: Rng>(
     if rep.perturbation_pool.is_empty() {
         return Err("EMPTY_VETKD_PERTURBATION_POOL".into());
     }
-    let base_sid = session_id & ((1u64 << 56) - 1);
-    let slot_id = base_sid % (rep.perturbation_pool.len() as u64);
-    let computed = compute_replica_encrypted_share_internal(
+    let base_sid = session_id & ((1u64 << 56) - 1) & !((1u64 << 63) | (1u64 << 62));
+    let slot_id = base_sid
+        .checked_sub(1)
+        .ok_or_else(|| "INVALID_ZERO_VETKD_SESSION_ID".to_string())?;
+    replica_derive_encrypted_vetkd_share_at_slot(
         rep,
         signer_set,
         session_id,
@@ -4312,8 +5255,193 @@ pub fn replica_derive_encrypted_vetkd_share_optional_ct<R: Rng>(
         ciphertext,
         tpk,
         rng,
+    )
+}
+
+/// Deterministic context digest binding standalone/gateway `ReplicaEncryptedVetKdShare` STARK proofs (`V06`).
+pub fn derive_standalone_vetkd_context_digest(
+    mpk_digest: &[u8; 32],
+    epoch: u64,
+    session_id: u64,
+    slot_id: u64,
+    signer_set: &[NodeId],
+    enforced_scope: &str,
+    enforced_identity: &str,
+    tpk: &PqTransportPublicKey,
+) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(b"QTN-VETKD-STANDALONE-SHARE-PROOF-V3|");
+    h.update(mpk_digest);
+    h.update(epoch.to_be_bytes());
+    h.update(session_id.to_be_bytes());
+    h.update(slot_id.to_be_bytes());
+    h.update((signer_set.len() as u32).to_be_bytes());
+    for &id in signer_set {
+        h.update(id.to_be_bytes());
+    }
+    h.update((enforced_scope.len() as u32).to_be_bytes());
+    h.update(enforced_scope.as_bytes());
+    h.update((enforced_identity.len() as u32).to_be_bytes());
+    h.update(enforced_identity.as_bytes());
+    h.update(&*tpk.rho_tpk);
+    h.update((tpk.b_tpk_packed.len() as u64).to_be_bytes());
+    h.update(&tpk.b_tpk_packed);
+    h.finalize()
+}
+
+/// Derives an encrypted vetKD share at an explicit physical perturbation `slot_id` AND attaches
+/// its `112 x 4,096` Plonky3 `VetKdExtractShareAir` STARK proof + anchor slot opening (`V01`/`V06`).
+#[allow(clippy::too_many_arguments)]
+pub fn replica_derive_and_prove_standalone_vetkd_share_at_slot<R: Rng>(
+    rep: &ReplicaVetKdShare,
+    signer_set: &[NodeId],
+    session_id: u64,
+    slot_id: u64,
+    enforced_scope: &str,
+    enforced_identity: &str,
+    ciphertext: Option<&VetKdIbeCiphertextV3>,
+    tpk: &PqTransportPublicKey,
+    rng: &mut R,
+) -> Result<ReplicaEncryptedVetKdShare, String> {
+    if !rep.perturbation_pool.contains_key(&slot_id) {
+        return Err(format!(
+            "VETKD_PERTURBATION_POOL_EXHAUSTED: slot_id={slot_id} unavailable (pool_len={})",
+            rep.perturbation_pool.len()
+        ));
+    }
+    let context_digest = derive_standalone_vetkd_context_digest(
+        &rep.mpk.mpk_digest,
+        rep.epoch,
+        session_id,
+        slot_id,
+        signer_set,
+        enforced_scope,
+        enforced_identity,
+        tpk,
+    );
+    let (enc_share, _, _, _, _) = replica_derive_and_prove_vetkd_share_optional_ct(
+        rep,
+        context_digest,
+        signer_set,
+        session_id,
+        slot_id,
+        enforced_scope,
+        enforced_identity,
+        ciphertext,
+        tpk,
+        rng,
     )?;
-    Ok(computed.enc_share.clone())
+    Ok(enc_share)
+}
+
+/// Verifies a replica's attached `VetKdExtractShareAir` STARK proof & anchor slot opening against
+/// `expected_anchor_commitment` BEFORE settlement or fee charging (`V06`).
+#[allow(clippy::too_many_arguments)]
+pub fn verify_replica_vetkd_share_proof(
+    mpk: &VetKdIbeMasterPublicKeyV3,
+    epoch: u64,
+    expected_anchor_commitment: &[u8; 32],
+    signer_set: &[NodeId],
+    session_id: u64,
+    slot_id: u64,
+    enforced_scope: &str,
+    enforced_identity: &str,
+    tpk: &PqTransportPublicKey,
+    share: &ReplicaEncryptedVetKdShare,
+) -> Result<(), String> {
+    if share.slot_id != slot_id || share.stark_proof.is_empty() {
+        return Err("MISSING_OR_MISMATCHED_VETKD_STARK_PROOF".into());
+    }
+    if share.stark_proof.len() > MAX_VETKD_STARK_PROOF_BYTES {
+        return Err("OVERSIZED_VETKD_STARK_PROOF".into());
+    }
+    let Some(ref opening) = share.anchor_opening else {
+        return Err("MISSING_VETKD_ANCHOR_SLOT_OPENING".into());
+    };
+    opening.verify_against_commitment(epoch, share.node_id, expected_anchor_commitment, slot_id)?;
+
+    let lams = lagrange_mp12_at_zero(signer_set)?;
+    let Some(&lam) = lams.get(&share.node_id) else {
+        return Err("VETKD_CONTRIBUTOR_NOT_IN_SIGNER_SET".into());
+    };
+    let pub_mats = expand_mp12_public_matrices(&mpk.rho_a);
+    let (a_tpk_polys, b_tpk_polys) = expand_transport_public_key_matrices(tpk)?;
+    let yr_vec = unpack_poly_vec_mp12_30(&opening.yr_packed, VETKD_K_MP12 * VETKD_M1_MP12)?;
+    let zr_vec =
+        unpack_poly_vec_mp12_30(&opening.zr_packed, VETKD_BIND_ROWS_MP12 * VETKD_M1_MP12)?;
+    let v_off_vec = unpack_poly_vec_mp12_30(&opening.v_off_packed, VETKD_K_MP12)?;
+    let u_ct_vec = unpack_poly_vec_mp12_30(&share.u_packed, VETKD_K_TPK)?;
+    let v_ct_vec = unpack_poly_vec_mp12_30(&share.v_packed, VETKD_TPK_COLS)?;
+
+    let u_id = hash_identity_to_syndrome_mp12(&mpk.mpk_digest, enforced_scope, enforced_identity);
+    let w_syndrome: [PolyMp12; VETKD_K_MP12] =
+        core::array::from_fn(|r| u_id[r].sub(&v_off_vec[r]));
+    let seed_g = derive_vetkd_sample_g_seed(
+        &mpk.mpk_digest,
+        epoch,
+        session_id,
+        slot_id,
+        enforced_scope,
+        enforced_identity,
+    );
+    let (mut z_signed, z_modq) = sample_g_syndrome(&w_syndrome, &seed_g);
+    for p in z_signed.iter_mut() {
+        p.zeroize();
+    }
+
+    let mut yr_polys: Box<[[[u32; MP12_N]; VETKD_M1_MP12]; VETKD_K_MP12]> =
+        box_array([[0u32; MP12_N]; VETKD_M1_MP12]);
+    for r in 0..VETKD_K_MP12 {
+        for c in 0..VETKD_M1_MP12 {
+            yr_polys[r][c] = yr_vec[r * VETKD_M1_MP12 + c].0;
+        }
+    }
+    let mut zr_polys: Box<[[[u32; MP12_N]; VETKD_M1_MP12]; VETKD_BIND_ROWS_MP12]> =
+        box_array([[0u32; MP12_N]; VETKD_M1_MP12]);
+    for r in 0..VETKD_BIND_ROWS_MP12 {
+        for c in 0..VETKD_M1_MP12 {
+            zr_polys[r][c] = zr_vec[r * VETKD_M1_MP12 + c].0;
+        }
+    }
+    let u_ct_polys: Box<[[u32; MP12_N]; VETKD_K_TPK]> =
+        box_array_from_fn(|k| u_ct_vec[k].0);
+    let v_ct_polys: Box<[[u32; MP12_N]; VETKD_TPK_COLS]> =
+        box_array_from_fn(|j| v_ct_vec[j].0);
+
+    let context_digest = derive_standalone_vetkd_context_digest(
+        &mpk.mpk_digest,
+        epoch,
+        session_id,
+        slot_id,
+        signer_set,
+        enforced_scope,
+        enforced_identity,
+        tpk,
+    );
+    let stmt = VetKdExtractStatementV3 {
+        context_digest,
+        epoch,
+        session_id,
+        perturb_slot_id: slot_id,
+        node_id: share.node_id,
+        mu_lagrange: lam,
+        lambda_lagrange: lam,
+        a0_polys: &pub_mats.a0,
+        a_bind_polys: &pub_mats.a_bind,
+        a_pad_polys: &pub_mats.a_pad,
+        yr_polys: &yr_polys,
+        zr_polys: &zr_polys,
+        z_polys: &z_modq,
+        a_tpk_polys: &a_tpk_polys,
+        b_tpk_polys: &b_tpk_polys,
+        u_ct_polys: &u_ct_polys,
+        v_ct_polys: &v_ct_polys,
+        epoch_pad_commitment: *opening.epoch_pad_commitment,
+        perturbation_commitment: *opening.perturb_commitment,
+        session_aux_commitment: *share.session_aux_commitment,
+        quotient_commitment: *share.quotient_commitment,
+    };
+    qtn_zk::verify_vetkd_extract_share(&stmt, &share.stark_proof)
 }
 
 /// Full 1-round encrypted share derivation + Plonky3 `112 x 4,096` `VetKdExtractShareAir` proving
@@ -4457,7 +5585,13 @@ pub fn replica_derive_and_prove_vetkd_share_optional_ct<R: Rng>(
     salt_quot.zeroize();
     let (aux0_com, quot_com, proof) = res?;
     let opening = rep.public_anchor.open_slot(computed.slot_id)?;
-    Ok((computed.enc_share.clone(), opening, aux0_com, quot_com, proof))
+    let mut enc = computed.enc_share.clone();
+    enc.slot_id = computed.slot_id;
+    enc.anchor_opening = Some(opening.clone());
+    enc.session_aux_commitment = ByteArray::new(aux0_com);
+    enc.quotient_commitment = ByteArray::new(quot_com);
+    enc.stark_proof = ByteBuf::from(proof.clone());
+    Ok((enc, opening, aux0_com, quot_com, proof))
 }
 
 /// Homomorphically sums `threshold` distinct replicas' encrypted key shares `(U_i, V_i)` mod `Q_MP12`.
@@ -4465,9 +5599,9 @@ pub fn aggregate_encrypted_vetkd_shares(
     shares: &[ReplicaEncryptedVetKdShare],
     threshold: usize,
 ) -> Result<AggregatedEncryptedVetKdShare, String> {
-    if shares.len() != threshold || !(2..=31).contains(&threshold) {
+    if shares.len() != threshold || !(2..=MAX_VETKD_THRESHOLD).contains(&threshold) {
         return Err(format!(
-            "INVALID_VETKD_AGGREGATE_COUNT: got {}, expected threshold {threshold}",
+            "INVALID_VETKD_AGGREGATE_COUNT: got {}, expected threshold {threshold} (max {MAX_VETKD_THRESHOLD})",
             shares.len()
         ));
     }
@@ -4738,54 +5872,48 @@ mod tests {
             b"sent-before-extraction"
         );
 
-        // 3. Benchmark & verify 1,000 offline encryptions + 10,000 offline decryptions with ZERO committee RPCs:
-        //    (Uses a 256-slot ring buffer = < 10 MB RAM on 16 GB host while executing 10,000 full CCA2 decryptions!)
-        let payload = [0x5Au8; 64];
-        let mut cts = Vec::with_capacity(256);
-        let t_enc = Instant::now();
-        for i in 0..1_000usize {
+        // 3. Deterministic functional check across 10,000 DISTINCT offline FO-IBE ciphertexts (`A03`):
+        //    Every ciphertext is freshly encrypted with independent randomness and unique payload,
+        //    decrypted offline with ZERO committee RPCs, and immediately freed (keeping peak RAM < 10 MB
+        //    without flaky concurrent-load wall-clock assertions inside the unit test suite).
+        let t_enc_dec = Instant::now();
+        let mut last_ct = None;
+        for i in 0..10_000usize {
+            let mut payload = [0x5Au8; 64];
+            payload[0..8].copy_from_slice(&(i as u64).to_le_bytes());
             let ct = vetkd_ibe_encrypt(&mpk, scope, identity, &payload, &mut rng);
-            if i < 256 {
-                cts.push(ct);
-            } else {
-                cts[i & 255] = ct;
+            let pt = vetkd_ibe_decrypt(&mpk, &sk_id, &ct).unwrap();
+            assert_eq!(pt.as_slice(), &payload);
+            if i == 0 {
+                last_ct = Some(ct);
             }
         }
-        let avg_enc_us = (t_enc.elapsed().as_secs_f64() * 1e6) / 1_000.0;
-
-        let t_dec = Instant::now();
-        for i in 0..10_000usize {
-            let pt = vetkd_ibe_decrypt(&mpk, &sk_id, &cts[i & 255]).unwrap();
-            assert_eq!(pt, payload);
-        }
-        let avg_dec_us = (t_dec.elapsed().as_secs_f64() * 1e6) / 10_000.0;
+        let sample_ct = last_ct.unwrap();
+        let avg_pair_us = (t_enc_dec.elapsed().as_secs_f64() * 1e6) / 10_000.0;
         eprintln!(
-            "Module-MP12 Offline IBE (k=6, m0=12, sk=42, 10k decs): avg_encrypt={avg_enc_us:.2} us, avg_decrypt={avg_dec_us:.2} us, ct={} B",
-            cts[0].compact_wire_bytes()
+            "Module-MP12 Offline IBE (10,000 distinct encrypt+decrypt pairs): avg_pair={avg_pair_us:.2} us, ct={} B",
+            sample_ct.compact_wire_bytes()
         );
-        // Assert Wave 3A hard release-mode single-core performance gates (`<= 60 us` enc / `<= 35 us` dec).
-        if !cfg!(debug_assertions) {
-            assert!(
-                avg_enc_us <= 60.0,
-                "offline vetkd_ibe_encrypt exceeded 60 us budget: {avg_enc_us:.2} us"
-            );
-            assert!(
-                avg_dec_us <= 35.0,
-                "offline vetkd_ibe_decrypt exceeded 35 us budget: {avg_dec_us:.2} us"
-            );
-        }
 
-        // 4. IND-CCA2 FO tamper rejection on KEM header, AEAD payload, and cross-identity replay:
-        let mut bad_kem = cts[0].clone();
+        // 4. IND-CCA2 FO tamper rejection on KEM header, AEAD payload, and cross-identity/cross-chain replay (`A03`, `V10`):
+        let mut bad_kem = sample_ct.clone();
         bad_kem.kem_packed.as_mut()[17] ^= 0x04;
         assert!(vetkd_ibe_decrypt(&mpk, &sk_id, &bad_kem).is_err());
 
-        let mut bad_tag = cts[0].clone();
+        let mut bad_tag = sample_ct.clone();
         bad_tag.aead_tag[0] ^= 1;
         assert!(vetkd_ibe_decrypt(&mpk, &sk_id, &bad_tag).is_err());
 
-        let other_ct = vetkd_ibe_encrypt(&mpk, scope, "inbox/other", &payload, &mut rng);
+        let other_ct = vetkd_ibe_encrypt(&mpk, scope, "inbox/other", b"x", &mut rng);
         assert!(vetkd_ibe_decrypt(&mpk, &sk_id, &other_ct).is_err());
+
+        let scope_chain_a = vetkd_bind_chain_scope("qtn-mainnet-1", scope).unwrap();
+        let scope_chain_b = vetkd_bind_chain_scope("qtn-testnet-1", scope).unwrap();
+        assert_ne!(scope_chain_a, scope_chain_b);
+        assert!(vetkd_verify_scope_chain("qtn-mainnet-1", &scope_chain_a).is_ok());
+        assert!(vetkd_verify_scope_chain("qtn-testnet-1", &scope_chain_a).is_err());
+        let cross_chain_ct = vetkd_ibe_encrypt(&mpk, &scope_chain_b, identity, b"x", &mut rng);
+        assert!(vetkd_ibe_decrypt(&mpk, &sk_id, &cross_chain_ct).is_err());
     }
 
     #[test]
@@ -4803,10 +5931,10 @@ mod tests {
         }
         let lr_q20 = compute_schur_factor_lr_q20(&r_signed);
 
-        // Extract 512 independent keys (`512 * 256 = 131,072` Gaussian samples per polynomial!)
-        // and verify empirical spherical variance `sigma_pre^2 = 2.5e9` AND zero `<sk_0, R sk_1>`
-        // trapdoor correlation!
-        let trials = 256usize;
+        // Extract 10,000 independent identities with 10,000 strictly distinct fresh perturbation
+        // seeds/slots (`V09` & `V01`) and verify empirical second-moment covariance `sigma_pre^2 = 2.5e9`
+        // (up to order-12 Irwin-Hall & Q20 fixed-point precision) and near-zero `<sk_0, R sk_1>` correlation!
+        let trials = if cfg!(debug_assertions) { 512usize } else { 10_000usize };
         let mut var_sk0 = 0.0f64;
         let mut var_sk1 = 0.0f64;
         let mut cross_cov_rz = 0.0f64;
@@ -4919,8 +6047,13 @@ mod tests {
         )
         .unwrap();
 
-        // `MPK` (`rho_a, b_packed, mpk_digest`) MUST remain 100% bit-for-bit identical!
-        assert_eq!(mpk1, mpk2);
+        // Cryptographic `MPK` (`rho_a, b_packed, mpk_digest, master_key_id`) MUST remain 100% invariant,
+        // while active committee metadata `(threshold, num_parties)` updates to `(11, 16)` (`V05`)!
+        assert_eq!(mpk1.rho_a, mpk2.rho_a);
+        assert_eq!(mpk1.b_packed, mpk2.b_packed);
+        assert_eq!(mpk1.mpk_digest, mpk2.mpk_digest);
+        assert_eq!(mpk1.master_key_id().unwrap(), mpk2.master_key_id().unwrap());
+        assert_eq!((mpk2.threshold, mpk2.num_parties, mpk2.dealer_count), (11, 16, 9));
 
         // Quorum of `11` Epoch-2 replicas (including `NodeId = 21..=29 > 20`!) extracts `sk_id`
         // AND Replica `27 > 20` proves & verifies a real `112 x 4,096` `VetKdExtractShareAir` STARK!

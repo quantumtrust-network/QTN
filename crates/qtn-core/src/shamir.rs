@@ -72,15 +72,21 @@ pub fn lagrange_coefficients(signer_set: &[NodeId]) -> BTreeMap<NodeId, i32> {
     out
 }
 
-/// Shares a secret polynomial `secret` onto arbitrary distinct `node_ids` (`NodeId > 0`, including
-/// dynamic `NodeId > 20`) using degree `threshold - 1` Shamir secret sharing over `Z_q`.
-pub fn share_poly_for_ids<R: Rng>(
+/// Fallible Shamir secret sharing over `Z_q` onto arbitrary distinct `node_ids` (`0 < id < Q`),
+/// returning an explicit error instead of panicking on out-of-field or duplicate `NodeId`s (`T09`).
+pub fn try_share_poly_for_ids<R: Rng>(
     secret: &Poly,
     threshold: usize,
     node_ids: &[NodeId],
     rng: &mut R,
-) -> BTreeMap<NodeId, Poly> {
-    assert!(threshold >= 1 && threshold <= node_ids.len());
+) -> Result<BTreeMap<NodeId, Poly>, String> {
+    if threshold < 1 || threshold > node_ids.len() {
+        return Err(format!(
+            "INVALID_SHAMIR_THRESHOLD: threshold={threshold}, parties={}",
+            node_ids.len()
+        ));
+    }
+    validate_signer_set(node_ids, node_ids.len())?;
     let mut coeffs: Vec<Poly> = Vec::with_capacity(threshold);
     coeffs.push(Poly(core::array::from_fn(|k| mod_q(secret.0[k] as i64))));
     for _ in 1..threshold {
@@ -90,7 +96,6 @@ pub fn share_poly_for_ids<R: Rng>(
 
     let mut shares = BTreeMap::new();
     for &party in node_ids {
-        assert!(party > 0 && (party as i64) < (Q as i64));
         let x = party as i64;
         let mut eval = [0i32; 256];
         for k in 0..256 {
@@ -105,7 +110,19 @@ pub fn share_poly_for_ids<R: Rng>(
     for c in &mut coeffs {
         c.zeroize();
     }
-    shares
+    Ok(shares)
+}
+
+/// Shares a secret polynomial `secret` onto arbitrary distinct `node_ids` (`0 < id < Q`) using
+/// degree `threshold - 1` Shamir secret sharing over `Z_q`.
+pub fn share_poly_for_ids<R: Rng>(
+    secret: &Poly,
+    threshold: usize,
+    node_ids: &[NodeId],
+    rng: &mut R,
+) -> BTreeMap<NodeId, Poly> {
+    try_share_poly_for_ids(secret, threshold, node_ids, rng)
+        .expect("valid Shamir evaluation points in 1..Q")
 }
 
 /// Shares a secret polynomial `secret` into `1..=num_parties` shares using degree `threshold - 1`
@@ -120,20 +137,32 @@ pub fn share_poly<R: Rng>(
     share_poly_for_ids(secret, threshold, &ids, rng)
 }
 
+pub fn try_share_poly_vec_for_ids<const N: usize, R: Rng>(
+    secret: &[Poly; N],
+    threshold: usize,
+    node_ids: &[NodeId],
+    rng: &mut R,
+) -> Result<BTreeMap<NodeId, [Poly; N]>, String> {
+    let mut per_coord = Vec::with_capacity(N);
+    for s in secret {
+        per_coord.push(try_share_poly_for_ids(s, threshold, node_ids, rng)?);
+    }
+    let mut result = BTreeMap::new();
+    for &party in node_ids {
+        let arr: [Poly; N] = core::array::from_fn(|idx| per_coord[idx][&party]);
+        result.insert(party, arr);
+    }
+    Ok(result)
+}
+
 pub fn share_poly_vec_for_ids<const N: usize, R: Rng>(
     secret: &[Poly; N],
     threshold: usize,
     node_ids: &[NodeId],
     rng: &mut R,
 ) -> BTreeMap<NodeId, [Poly; N]> {
-    let per_coord: [BTreeMap<NodeId, Poly>; N] =
-        core::array::from_fn(|idx| share_poly_for_ids(&secret[idx], threshold, node_ids, rng));
-    let mut result = BTreeMap::new();
-    for &party in node_ids {
-        let arr: [Poly; N] = core::array::from_fn(|idx| per_coord[idx][&party]);
-        result.insert(party, arr);
-    }
-    result
+    try_share_poly_vec_for_ids(secret, threshold, node_ids, rng)
+        .expect("valid Shamir evaluation points in 1..Q")
 }
 
 pub fn share_poly_vec<const N: usize, R: Rng>(

@@ -14,9 +14,13 @@
 //!      `[S_q20] = 2^20 I_{12} - 64 [E_q13] - 16 [E_q13^2] - 8 [E_q13^3] - 5 [E_q13^4]`
 //!      using information-theoretically uniform full-field masked truncation
 //!      `C = (X_biased + R_full) mod Q` (`0` bits leaked!).
-//! 3. **1-Round Offline Perturbation Syndrome Pool**:
-//!    - Generates identity-independent spherical perturbations `([p_0^{(i)}], [p_1^{(i)}])` and opens
-//!      only the public 6-polynomial syndrome `v_off = [A_0 | B] * (p_0, p_1) mod Q` (`5,760 B`),
+//! 3. **5-Exchange Offline Perturbation Syndrome Pool -> 1-Round Online Key Extraction (`V09`)**:
+//!    - Offline ceremony (`run_offline_perturbation_pool_mpc`): samples quantized Irwin-Hall
+//!      12-uniform-sum Gaussian approximations (`Q20` fixed-point), executes 1 private Shamir
+//!      sub-share distribution + 1 degree-`d` Beaver multiplication exchange + 2 information-theoretically
+//!      masked fixed-point truncations (`Q15` and `Q8`) + 1 public syndrome opening (`5` offline
+//!      communication exchanges total; **online** identity-key extraction remains strictly `1` round!).
+//!    - Opens only the public 6-polynomial syndrome `v_off = [A_0 | B] * (p_0, p_1) mod Q` (`5,760 B`),
 //!      anchoring `(Y_R^{(i)}, Z_R^{(i)}, C_pad_i^{(e)}, P_vetkd_i^{(slot)}, v_off)` into each
 //!      member's on-chain `Poseidon2KoalaBear` commitment.
 //! 4. **Zero-Norm-Growth Dynamic `t-of-n -> t'-of-n'` Trapdoor Resharing (`NodeId > 20`)**:
@@ -41,8 +45,8 @@ use qtn_core::pq_vetkd::{
     add_mp12_fast, compute_mpk_digest, expand_mp12_public_matrices, lagrange_mp12_at_zero,
     mul_fast_mp12, pack_poly_slice_mp12_30, signed_to_mp12, sub_mp12_fast, unpack_poly_vec_mp12_30,
     Mp12ReplicaPerturbationSlot, NttPolyMp12, PolyMp12, ReplicaVetKdShare,
-    VetKdIbeMasterPublicKeyV3, VetKdMemberPublicAnchorV3, MP12_N, Q_MP12, VETKD_GADGET_DIGITS,
-    VETKD_MPK_B_PACKED_BYTES,
+    VetKdIbeMasterPublicKeyV3, VetKdMemberPublicAnchorV3, MAX_VETKD_THRESHOLD, MP12_N, Q_MP12,
+    VETKD_GADGET_DIGITS, VETKD_MPK_B_PACKED_BYTES,
 };
 use qtn_core::ring::SIG_BYTES;
 use qtn_core::shamir::{NodeId, PairwisePrfBook};
@@ -1773,9 +1777,13 @@ pub fn run_distributed_mp12_trapdoor_reshare_aead<R: Rng>(
             preserved_mpk.threshold
         ));
     }
-    if new_threshold < 2 || new_threshold > new_priv_ids.len() {
+    if new_threshold < 2
+        || new_threshold > MAX_VETKD_THRESHOLD
+        || new_threshold > new_priv_ids.len()
+        || new_priv_ids.len() > 31
+    {
         return Err(format!(
-            "INVALID_NEW_VETKD_THRESHOLD: {new_threshold} of {}",
+            "INVALID_NEW_VETKD_THRESHOLD: {new_threshold} of {} (max threshold {MAX_VETKD_THRESHOLD})",
             new_priv_ids.len()
         ));
     }
@@ -1785,6 +1793,10 @@ pub fn run_distributed_mp12_trapdoor_reshare_aead<R: Rng>(
         .copied()
         .take(preserved_mpk.threshold)
         .collect();
+    let mut target_mpk = preserved_mpk.clone();
+    target_mpk.threshold = new_threshold;
+    target_mpk.num_parties = new_priv_ids.len();
+    target_mpk.dealer_count = old_quorum_ids.len();
     let old_lams = lagrange_mp12_at_zero(&old_quorum_ids)?;
     let new_member_ids: Vec<NodeId> = new_priv_ids.keys().copied().collect();
     let new_eval_xs: Vec<u32> = new_member_ids
@@ -1969,7 +1981,7 @@ pub fn run_distributed_mp12_trapdoor_reshare_aead<R: Rng>(
             let mut handles = Vec::with_capacity(endpoints.len());
             for (id, mut ep) in endpoints {
                 let r_j = new_r_shares.remove(&id).unwrap();
-                let mpk_clone = preserved_mpk.clone();
+                let mpk_clone = target_mpk.clone();
                 let book = new_prf_books
                     .get(&id)
                     .cloned()
@@ -2004,7 +2016,11 @@ pub fn run_distributed_mp12_trapdoor_reshare_aead<R: Rng>(
     let mut coms_common: Option<BTreeMap<NodeId, [u8; 32]>> = None;
     for (id, res) in results {
         let out = res?;
-        if out.mpk != preserved_mpk {
+        if out.mpk.rho_a != preserved_mpk.rho_a
+            || out.mpk.b_packed != preserved_mpk.b_packed
+            || out.mpk.mpk_digest != preserved_mpk.mpk_digest
+            || out.mpk != target_mpk
+        {
             return Err("RESHARE_MUTATED_MPK".into());
         }
         if let Some(ref exp_c) = coms_common {
@@ -2016,7 +2032,7 @@ pub fn run_distributed_mp12_trapdoor_reshare_aead<R: Rng>(
         }
         replicas.insert(id, out.replica_share);
     }
-    Ok((preserved_mpk, replicas))
+    Ok((target_mpk, replicas))
 }
 
 #[cfg(test)]
@@ -2118,8 +2134,13 @@ mod tests {
         )
         .expect("zero-norm-growth cross-epoch trapdoor reshare");
 
-        // `MPK` (`rho_a, b_packed, mpk_digest`) MUST be 100% bit-for-bit identical!
-        assert_eq!(mpk1, mpk2);
+        // Cryptographic `MPK` (`rho_a, b_packed, mpk_digest, master_key_id`) MUST be 100% invariant,
+        // while active committee metadata `(threshold, num_parties)` updates to `(4, 6)` (`V05`)!
+        assert_eq!(mpk1.rho_a, mpk2.rho_a);
+        assert_eq!(mpk1.b_packed, mpk2.b_packed);
+        assert_eq!(mpk1.mpk_digest, mpk2.mpk_digest);
+        assert_eq!(mpk1.master_key_id().unwrap(), mpk2.master_key_id().unwrap());
+        assert_eq!((mpk2.threshold, mpk2.num_parties, mpk2.dealer_count), (4, 6, 3));
 
         // Verify zero norm growth on `R` in Epoch 2 (`||R_epoch2||_∞ == 2`)!
         let quorum2 = [5u32, 21, 27, 42];
@@ -2151,8 +2172,8 @@ mod tests {
                         &reps2[&id],
                         [0x55u8; 32],
                         &quorum2,
-                        1, // base_sid = 1 -> slot_id = 1 % 2 = 1
-                        1,
+                        1, // base_sid = 1 -> slot_id = base_sid - 1 = 0 (`V01`)
+                        0,
                         scope,
                         identity,
                         &ct_epoch1,
@@ -2161,7 +2182,7 @@ mod tests {
                     )
                     .unwrap();
                 opening
-                    .verify_against_commitment(2, id, &anchor_com, 1)
+                    .verify_against_commitment(2, id, &anchor_com, 0)
                     .unwrap();
 
                 let pub_mats = expand_mp12_public_matrices(&mpk2.rho_a);
@@ -2196,7 +2217,7 @@ mod tests {
                 let w_syn: [PolyMp12; VETKD_K_MP12] =
                     core::array::from_fn(|r| u_id[r].sub(&v_off_v[r]));
                 let seed_g =
-                    derive_vetkd_sample_g_seed(&mpk2.mpk_digest, 2, 1, 1, scope, identity);
+                    derive_vetkd_sample_g_seed(&mpk2.mpk_digest, 2, 1, 0, scope, identity);
                 let (_, z_modq) = sample_g_syndrome(&w_syn, &seed_g);
                 let u_ct_v = unpack_poly_vec_mp12_30(&enc.u_packed, VETKD_K_TPK).unwrap();
                 let v_ct_v =
@@ -2214,7 +2235,7 @@ mod tests {
                     context_digest: [0x55u8; 32],
                     epoch: 2,
                     session_id: 1,
-                    perturb_slot_id: 1,
+                    perturb_slot_id: 0,
                     node_id: 42,
                     mu_lagrange: lam2[&42],
                     lambda_lagrange: lam2[&42],
@@ -2254,5 +2275,136 @@ mod tests {
         let agg2 = aggregate_encrypted_vetkd_shares(&shares2, 4).unwrap();
         let pt = client_decrypt_with_vetkd_share(&mpk2, &tsk, &ct_epoch1, &agg2).unwrap();
         assert_eq!(pt, b"dealerless-mp12-reshare-payload");
+
+        // 4. Epoch 3 (`4-of-6` -> `3-of-4` `[7, 19, 28, 45]`): verify under-quorum (3 < 4) is
+        //    rejected (`V05`!) and full 4-dealer quorum succeeds and decrypts `ct_epoch1`!
+        let under_quorum2: BTreeMap<NodeId, ReplicaVetKdShare> = [5u32, 21, 27]
+            .into_iter()
+            .map(|id| (id, reps2[&id].clone()))
+            .collect();
+        let epoch3_ids = [7u32, 19, 28, 45];
+        let priv3 = make_peer_identities(&epoch3_ids, &mut rng);
+        assert!(run_distributed_mp12_trapdoor_reshare_aead(
+            "qtn-v3-vetkd-aead",
+            &under_quorum2,
+            &priv2,
+            3,
+            3,
+            1,
+            [0xC3u8; 32],
+            &priv3,
+            &BTreeMap::new(),
+            &mut rng,
+        )
+        .is_err());
+
+        let full_quorum2: BTreeMap<NodeId, ReplicaVetKdShare> = quorum2
+            .into_iter()
+            .map(|id| (id, reps2[&id].clone()))
+            .collect();
+        let (mpk3, reps3) = run_distributed_mp12_trapdoor_reshare_aead(
+            "qtn-v3-vetkd-aead",
+            &full_quorum2,
+            &priv2,
+            3,
+            3,
+            1,
+            [0xC4u8; 32],
+            &priv3,
+            &BTreeMap::new(),
+            &mut rng,
+        )
+        .expect("epoch-3 4/6 -> 3/4 reshare must use updated epoch-2 threshold = 4");
+        assert_eq!(mpk1.master_key_id().unwrap(), mpk3.master_key_id().unwrap());
+        assert_eq!((mpk3.threshold, mpk3.num_parties, mpk3.dealer_count), (3, 4, 4));
+        let quorum3 = [7u32, 28, 45];
+        let shares3: Vec<_> = quorum3
+            .iter()
+            .map(|&id| {
+                replica_derive_encrypted_vetkd_share(
+                    &reps3[&id],
+                    &quorum3,
+                    1,
+                    scope,
+                    identity,
+                    &ct_epoch1,
+                    &tpk,
+                    &mut rng,
+                )
+                .unwrap()
+            })
+            .collect();
+        let agg3 = aggregate_encrypted_vetkd_shares(&shares3, 3).unwrap();
+        assert_eq!(
+            client_decrypt_with_vetkd_share(&mpk3, &tsk, &ct_epoch1, &agg3).unwrap(),
+            b"dealerless-mp12-reshare-payload"
+        );
+    }
+
+    #[test]
+    fn three_epoch_9_of_13_to_11_of_16_to_8_of_12_reshare_updates_quorum_and_preserves_mpk() {
+        use qtn_core::pq_vetkd::{reshare_pq_vetkd_committee_with_ids, run_pq_vetkd_dkg_with_ids};
+        use qtn_core::shamir::setup_pairwise_prf_network_for_ids;
+        use rand::SeedableRng;
+        use rand_chacha::ChaCha20Rng;
+
+        let mut rng = ChaCha20Rng::seed_from_u64(0x9131_1168);
+        let ids1: Vec<NodeId> = (1..=13).collect();
+        let prf1 = setup_pairwise_prf_network_for_ids(&ids1, &mut rng);
+        let (mpk1, reps1) = run_pq_vetkd_dkg_with_ids(1, 9, &ids1, 1, &prf1, &mut rng).unwrap();
+        let ct = vetkd_ibe_encrypt(&mpk1, "chain:qtn|s", "alice", b"three-epoch-9-11-8", &mut rng);
+
+        // Epoch 1 -> Epoch 2 (`9/13 -> 11/16`, with NodeIds > 20):
+        let q1: BTreeMap<NodeId, ReplicaVetKdShare> = (1..=9u32)
+            .map(|id| (id, reps1[&id].clone()))
+            .collect();
+        let ids2: Vec<NodeId> = vec![1, 2, 3, 5, 7, 9, 11, 13, 15, 18, 21, 24, 27, 30, 33, 36];
+        let prf2 = setup_pairwise_prf_network_for_ids(&ids2, &mut rng);
+        let (mpk2, reps2) =
+            reshare_pq_vetkd_committee_with_ids(&q1, 2, 11, &ids2, 1, &prf2, &mut rng).unwrap();
+        assert_eq!(mpk1.master_key_id().unwrap(), mpk2.master_key_id().unwrap());
+        assert_eq!((mpk2.threshold, mpk2.num_parties), (11, 16));
+
+        // Epoch 2 -> Epoch 3 (`11/16 -> 8/12`): 9 dealers MUST fail (`9 < 11`), 11 dealers MUST succeed!
+        let under_q2: BTreeMap<NodeId, ReplicaVetKdShare> = ids2[..9]
+            .iter()
+            .map(|&id| (id, reps2[&id].clone()))
+            .collect();
+        let ids3: Vec<NodeId> = vec![2, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44];
+        let prf3 = setup_pairwise_prf_network_for_ids(&ids3, &mut rng);
+        assert!(reshare_pq_vetkd_committee_with_ids(&under_q2, 3, 8, &ids3, 1, &prf3, &mut rng).is_err());
+
+        let q2: BTreeMap<NodeId, ReplicaVetKdShare> = ids2[..11]
+            .iter()
+            .map(|&id| (id, reps2[&id].clone()))
+            .collect();
+        let (mpk3, reps3) =
+            reshare_pq_vetkd_committee_with_ids(&q2, 3, 8, &ids3, 1, &prf3, &mut rng).unwrap();
+        assert_eq!(mpk1.master_key_id().unwrap(), mpk3.master_key_id().unwrap());
+        assert_eq!((mpk3.threshold, mpk3.num_parties), (8, 12));
+
+        let (tpk, tsk) = generate_transport_keypair(&mut rng);
+        let signers3 = &ids3[..8];
+        let enc_shares: Vec<_> = signers3
+            .iter()
+            .map(|&id| {
+                replica_derive_encrypted_vetkd_share(
+                    &reps3[&id],
+                    signers3,
+                    1,
+                    "chain:qtn|s",
+                    "alice",
+                    &ct,
+                    &tpk,
+                    &mut rng,
+                )
+                .unwrap()
+            })
+            .collect();
+        let agg = aggregate_encrypted_vetkd_shares(&enc_shares, 8).unwrap();
+        assert_eq!(
+            client_decrypt_with_vetkd_share(&mpk3, &tsk, &ct, &agg).unwrap(),
+            b"three-epoch-9-11-8"
+        );
     }
 }

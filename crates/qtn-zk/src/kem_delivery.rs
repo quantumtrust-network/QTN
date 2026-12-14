@@ -481,6 +481,194 @@ pub fn replay_subshare_complaint(
     Ok(actual_d == *committed_subshare_commitment)
 }
 
+/// Deterministically encrypts an arbitrary binary sub-share payload (such as a V3 Module-MP12
+/// `512`-polynomial trapdoor sub-share + 32-byte salt) to `receiver_kem_ek` using FIPS 203
+/// `ML-KEM-768.Encaps_internal(ek_j, kem_seed_m)` + `ChaCha20-Poly1305` bound to `subshare_commitment`.
+///
+/// Returns `(ciphertext_bytes, ciphertext_sha3_digest)`.
+#[allow(clippy::too_many_arguments)]
+pub fn encrypt_arbitrary_payload_deterministic(
+    rotation_id: &[u8; 32],
+    key_slot_tag: u8,
+    target_epoch: u64,
+    dealer_id: u32,
+    receiver_id: u32,
+    subshare_commitment: &[u8; 32],
+    receiver_kem_ek: &[u8],
+    kem_seed_m: &[u8; 32],
+    plaintext_payload: &[u8],
+) -> Result<(Vec<u8>, [u8; 32]), String> {
+    let ek_arr: [u8; ML_KEM_768_EK_BYTES] = receiver_kem_ek
+        .try_into()
+        .map_err(|_| "INVALID_ML_KEM_768_EK: wrong byte length")?;
+    let ek = ml_kem_768::EncapsKey::try_from_bytes(ek_arr)
+        .map_err(|e| format!("INVALID_ML_KEM_768_EK: {e}"))?;
+
+    let (ssk, kem_ct) = ek.encaps_from_seed(kem_seed_m);
+    let mut ssk_bytes = ssk.into_bytes();
+    let kem_ct_bytes = kem_ct.into_bytes();
+    let mut aead_key = derive_aead_key(&ssk_bytes, &kem_ct_bytes);
+    ssk_bytes.zeroize();
+
+    let cipher = ChaCha20Poly1305::new(&Key::from(aead_key));
+    aead_key.zeroize();
+
+    let aad = build_subshare_aad(
+        rotation_id,
+        key_slot_tag,
+        target_epoch,
+        dealer_id,
+        receiver_id,
+        subshare_commitment,
+    );
+    let nonce = Nonce::from([0u8; 12]);
+    let c_sym = cipher
+        .encrypt(
+            &nonce,
+            Payload {
+                msg: plaintext_payload,
+                aad: aad.as_slice(),
+            },
+        )
+        .map_err(|_| "AEAD_ENCRYPT_FAILED".to_string())?;
+
+    let mut ct_bytes = Vec::with_capacity(ML_KEM_768_CT_BYTES + c_sym.len());
+    ct_bytes.extend_from_slice(&kem_ct_bytes);
+    ct_bytes.extend_from_slice(&c_sym);
+    let digest: [u8; 32] = Sha3_256::digest(&ct_bytes).into();
+    Ok((ct_bytes, digest))
+}
+
+/// Receiver-side decryption of an arbitrary-length sub-share payload encrypted with
+/// [`encrypt_arbitrary_payload_deterministic`]. Caller verifies the opened commitment.
+#[allow(clippy::too_many_arguments)]
+pub fn decrypt_arbitrary_payload(
+    rotation_id: &[u8; 32],
+    key_slot_tag: u8,
+    target_epoch: u64,
+    dealer_id: u32,
+    receiver_id: u32,
+    committed_subshare_commitment: &[u8; 32],
+    committed_ciphertext_digest: &[u8; 32],
+    expected_plaintext_len: usize,
+    receiver_kem_dk: &[u8],
+    ciphertext_bytes: &[u8],
+) -> Result<zeroize::Zeroizing<Vec<u8>>, String> {
+    let expected_ct_len = ML_KEM_768_CT_BYTES + expected_plaintext_len + AEAD_TAG_BYTES;
+    if ciphertext_bytes.len() != expected_ct_len {
+        return Err("SUBSHARE_CT_LENGTH_MISMATCH".into());
+    }
+    let actual_digest: [u8; 32] = Sha3_256::digest(ciphertext_bytes).into();
+    if actual_digest != *committed_ciphertext_digest {
+        return Err("SUBSHARE_CT_DIGEST_MISMATCH".into());
+    }
+    let mut dk_arr: [u8; ML_KEM_768_DK_BYTES] = receiver_kem_dk
+        .try_into()
+        .map_err(|_| "INVALID_ML_KEM_768_DK: wrong byte length")?;
+    let dk_res = ml_kem_768::DecapsKey::try_from_bytes(dk_arr);
+    dk_arr.zeroize();
+    let dk = dk_res.map_err(|e| format!("INVALID_ML_KEM_768_DK: {e}"))?;
+
+    let kem_ct_arr: [u8; ML_KEM_768_CT_BYTES] = ciphertext_bytes[..ML_KEM_768_CT_BYTES]
+        .try_into()
+        .unwrap();
+    let kem_ct = ml_kem_768::CipherText::try_from_bytes(kem_ct_arr)
+        .map_err(|e| format!("INVALID_ML_KEM_768_CT: {e}"))?;
+    let mut ssk_bytes = dk
+        .try_decaps(&kem_ct)
+        .map_err(|e| format!("ML_KEM_DECAPS_FAILED: {e}"))?
+        .into_bytes();
+    let mut aead_key = derive_aead_key(&ssk_bytes, &kem_ct_arr);
+    ssk_bytes.zeroize();
+
+    let cipher = ChaCha20Poly1305::new(&Key::from(aead_key));
+    aead_key.zeroize();
+
+    let aad = build_subshare_aad(
+        rotation_id,
+        key_slot_tag,
+        target_epoch,
+        dealer_id,
+        receiver_id,
+        committed_subshare_commitment,
+    );
+    let nonce = Nonce::from([0u8; 12]);
+    let plaintext = cipher
+        .decrypt(
+            &nonce,
+            Payload {
+                msg: &ciphertext_bytes[ML_KEM_768_CT_BYTES..],
+                aad: aad.as_slice(),
+            },
+        )
+        .map_err(|_| "SUBSHARE_AEAD_DECRYPT_FAILED".to_string())?;
+    Ok(zeroize::Zeroizing::new(plaintext))
+}
+
+/// Deterministic on-chain complaint replay for arbitrary-payload sub-share ciphertexts:
+/// verifies `receiver_kem_ek`, `ciphertext_bytes` length & SHA3-256 digest, re-encapsulated
+/// `ML-KEM-768` header equality, and `ChaCha20-Poly1305` decryption, returning `Ok(Some(plaintext))`
+/// if decryption succeeds or `Ok(None)` if the dealer's ciphertext/seed is fraudulent.
+#[allow(clippy::too_many_arguments)]
+pub fn replay_arbitrary_payload_complaint(
+    rotation_id: &[u8; 32],
+    key_slot_tag: u8,
+    target_epoch: u64,
+    dealer_id: u32,
+    receiver_id: u32,
+    committed_subshare_commitment: &[u8; 32],
+    committed_ciphertext_digest: &[u8; 32],
+    expected_plaintext_len: usize,
+    receiver_kem_ek: &[u8],
+    kem_seed_m: &[u8; 32],
+    ciphertext_bytes: &[u8],
+) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>, String> {
+    let ek_arr: [u8; ML_KEM_768_EK_BYTES] = receiver_kem_ek
+        .try_into()
+        .map_err(|_| "INVALID_ML_KEM_768_EK: wrong byte length")?;
+    let ek = ml_kem_768::EncapsKey::try_from_bytes(ek_arr)
+        .map_err(|e| format!("INVALID_ML_KEM_768_EK: {e}"))?;
+
+    let expected_ct_len = ML_KEM_768_CT_BYTES + expected_plaintext_len + AEAD_TAG_BYTES;
+    if ciphertext_bytes.len() != expected_ct_len {
+        return Ok(None);
+    }
+    let actual_digest: [u8; 32] = Sha3_256::digest(ciphertext_bytes).into();
+    if actual_digest != *committed_ciphertext_digest {
+        return Ok(None);
+    }
+    let (ssk, expected_kem_ct) = ek.encaps_from_seed(kem_seed_m);
+    let expected_kem_ct_bytes = expected_kem_ct.into_bytes();
+    if ciphertext_bytes[..ML_KEM_768_CT_BYTES] != expected_kem_ct_bytes {
+        return Ok(None);
+    }
+    let mut ssk_bytes = ssk.into_bytes();
+    let mut aead_key = derive_aead_key(&ssk_bytes, &expected_kem_ct_bytes);
+    ssk_bytes.zeroize();
+    let cipher = ChaCha20Poly1305::new(&Key::from(aead_key));
+    aead_key.zeroize();
+
+    let aad = build_subshare_aad(
+        rotation_id,
+        key_slot_tag,
+        target_epoch,
+        dealer_id,
+        receiver_id,
+        committed_subshare_commitment,
+    );
+    let nonce = Nonce::from([0u8; 12]);
+    let Ok(plaintext) = cipher.decrypt(
+        &nonce,
+        Payload {
+            msg: &ciphertext_bytes[ML_KEM_768_CT_BYTES..],
+            aad: aad.as_slice(),
+        },
+    ) else {
+        return Ok(None);
+    };
+    Ok(Some(zeroize::Zeroizing::new(plaintext)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

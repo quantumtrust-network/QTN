@@ -47,7 +47,10 @@ use std::{
 };
 use zeroize::{Zeroize, Zeroizing};
 pub const MAX_BUNDLE: usize = 16 * 1024 * 1024;
-pub const MAX_JOB: usize = 6 * 1024 * 1024;
+/// Maximum single worker RPC frame (`18 MiB`, comfortably accommodating up to
+/// `MAX_VETKD_THRESHOLD = 21` `~706 KB` Module-MP12 `Contribution`s; callers may also stream one
+/// contribution per frame via [`Job::WitnessBegin`]/[`Job::WitnessPart`]/[`Job::WitnessFinish`], `V12`).
+pub const MAX_JOB: usize = 18 * 1024 * 1024;
 type Proofs = BTreeMap<Hash, QtnVerifiableStateProof>;
 
 #[derive(Cbor)]
@@ -87,6 +90,36 @@ pub enum Job {
         decision: Id,
         #[cbor(key = 5)]
         shares: Vec<Contribution>,
+    },
+    /// Chunked per-contribution witness session open (`V12`), keeping each wire frame `< 1 MiB`
+    /// while binding `(call_id, decision, total_shares, ordered indices, session_digest)`.
+    WitnessBegin {
+        #[cbor(key = 2)]
+        call_id: u64,
+        #[cbor(key = 4)]
+        decision: Id,
+        #[cbor(key = 14)]
+        total_shares: u32,
+        #[cbor(key = 15)]
+        session_digest: Id,
+    },
+    WitnessPart {
+        #[cbor(key = 2)]
+        call_id: u64,
+        #[cbor(key = 4)]
+        decision: Id,
+        #[cbor(key = 16)]
+        index: u32,
+        #[cbor(key = 17)]
+        share: Contribution,
+    },
+    WitnessFinish {
+        #[cbor(key = 2)]
+        call_id: u64,
+        #[cbor(key = 4)]
+        decision: Id,
+        #[cbor(key = 15)]
+        session_digest: Id,
     },
     Status,
     /// Refresh the authenticated height even on an otherwise idle holder.
@@ -196,6 +229,7 @@ struct Session {
     prep: BTreeMap<(u64, u32), (Hash, Prepared, usize)>,
     inbox: Option<(u64, Inbox)>,
     winner: Option<(u64, CheckedWinner<Mesh>)>,
+    staged_witness: Option<(u64, Id, u32, Id, Vec<Contribution>)>,
 }
 impl Session {
     fn reap<E: Context>(&mut self, v: &IsolatedSignerVault<E>) {
@@ -291,10 +325,95 @@ pub enum Reply {
         #[cbor(key = 15)]
         ack: ByteBuf,
     },
+    WitnessAck {
+        #[cbor(key = 16)]
+        accepted: u32,
+    },
     Discarded,
 }
 
-pub fn read_frame(reader: &mut impl Read) -> Result<Option<Vec<u8>>, String> {
+/// Computes the deterministic stream digest binding `(call_id, decision, total_shares, ordered shares)`
+/// for chunked [`Job::WitnessBegin`] / [`Job::WitnessPart`] / [`Job::WitnessFinish`] streaming (`V12`).
+pub fn witness_session_digest(
+    call_id: u64,
+    decision: Id,
+    shares: &[Contribution],
+) -> Result<Id, String> {
+    let mut claims = Vec::with_capacity(shares.len());
+    for (idx, c) in shares.iter().enumerate() {
+        claims.push((idx as u32, c.node, c.claim()?));
+    }
+    Ok(Id::new(hash(
+        "WitnessStreamV3",
+        &(call_id, decision, shares.len() as u32, claims),
+    )?))
+}
+
+/// Streams a `Contribution` slice to a worker over `WitnessBegin -> WitnessPart* -> WitnessFinish`
+/// so every individual CBOR wire frame stays `< 1 MiB` regardless of committee threshold (`V12`).
+pub fn stream_witness_to_worker(
+    reader: &mut impl Read,
+    writer: &mut impl Write,
+    call_id: u64,
+    decision: Id,
+    shares: &[Contribution],
+) -> Result<Reply, String> {
+    let session_digest = witness_session_digest(call_id, decision, shares)?;
+    let ask = |r: &mut dyn Read, w: &mut dyn Write, job: &Job| -> Result<Reply, String> {
+        let bytes = cbor2::to_canonical_vec(job).map_err(|e| e.to_string())?;
+        if bytes.len() > MAX_JOB {
+            return Err("oversized worker request".into());
+        }
+        w.write_all(&(bytes.len() as u32).to_be_bytes())
+            .and_then(|_| w.write_all(&bytes))
+            .and_then(|_| w.flush())
+            .map_err(|e| e.to_string())?;
+        let raw = read_frame(&mut *r)?.ok_or("worker closed stream")?;
+        decode(&raw, MAX_JOB)
+    };
+    match ask(
+        reader,
+        writer,
+        &Job::WitnessBegin {
+            call_id,
+            decision,
+            total_shares: shares.len() as u32,
+            session_digest,
+        },
+    )? {
+        Reply::WitnessAck { accepted: 0 } => {}
+        Reply::Refused { reason } => return Ok(Reply::Refused { reason }),
+        _ => return Err("unexpected WitnessBegin reply".into()),
+    }
+    for (idx, share) in shares.iter().enumerate() {
+        let exp = (idx + 1) as u32;
+        match ask(
+            reader,
+            writer,
+            &Job::WitnessPart {
+                call_id,
+                decision,
+                index: idx as u32,
+                share: share.clone(),
+            },
+        )? {
+            Reply::WitnessAck { accepted } if accepted == exp => {}
+            Reply::Refused { reason } => return Ok(Reply::Refused { reason }),
+            _ => return Err("unexpected WitnessPart reply".into()),
+        }
+    }
+    ask(
+        reader,
+        writer,
+        &Job::WitnessFinish {
+            call_id,
+            decision,
+            session_digest,
+        },
+    )
+}
+
+pub fn read_frame(reader: &mut (impl Read + ?Sized)) -> Result<Option<Vec<u8>>, String> {
     let mut len = [0; 4];
     if reader.read(&mut len[..1]).map_err(|e| e.to_string())? == 0 {
         return Ok(None);
@@ -310,7 +429,10 @@ pub fn read_frame(reader: &mut impl Read) -> Result<Option<Vec<u8>>, String> {
     reader.read_exact(&mut bytes).map_err(|e| e.to_string())?;
     Ok(Some(bytes))
 }
-pub fn write_frame(writer: &mut impl Write, msg: &impl serde::Serialize) -> Result<(), String> {
+pub fn write_frame(
+    writer: &mut (impl Write + ?Sized),
+    msg: &impl serde::Serialize,
+) -> Result<(), String> {
     let bytes = cbor2::to_canonical_vec(msg).map_err(|e| e.to_string())?;
     if bytes.len() > MAX_JOB {
         return Err("oversized worker response".into());
@@ -816,7 +938,7 @@ impl WorkerNetwork {
             Job::ApproveDerivation { call_id, signers }
                 if *call_id > 0
                     && slot == Slot::VetKd
-                    && signers.len() == 9
+                    && (2..=qtn_core::pq_vetkd::MAX_VETKD_THRESHOLD).contains(&signers.len())
                     && signers.windows(2).all(|w| w[0] < w[1])
                     && signers.contains(&node) =>
             {
@@ -1144,7 +1266,9 @@ impl WorkerNetwork {
                 call_id,
                 decision,
                 shares,
-            } if shares.len() == 9 => (*call_id, *decision, "WitnessDerivation"),
+            } if (2..=qtn_core::pq_vetkd::MAX_VETKD_THRESHOLD).contains(&shares.len()) => {
+                (*call_id, *decision, "WitnessDerivation")
+            }
             _ => return Err("invalid job".into()),
         };
         if v.data.key_slot != Slot::VetKd || call_id == 0 {
@@ -1197,6 +1321,79 @@ impl WorkerNetwork {
         job: Job,
     ) -> Result<Reply, String> {
         match job {
+            Job::WitnessBegin {
+                call_id,
+                decision,
+                total_shares,
+                session_digest,
+            } => {
+                if v.data.key_slot != Slot::VetKd
+                    || call_id == 0
+                    || !(2..=qtn_core::pq_vetkd::MAX_VETKD_THRESHOLD as u32)
+                        .contains(&total_shares)
+                {
+                    return Err("invalid WitnessBegin parameters".into());
+                }
+                live.staged_witness = Some((
+                    call_id,
+                    decision,
+                    total_shares,
+                    session_digest,
+                    Vec::with_capacity(total_shares as usize),
+                ));
+                return Ok(Reply::WitnessAck { accepted: 0 });
+            }
+            Job::WitnessPart {
+                call_id,
+                decision,
+                index,
+                share,
+            } => {
+                let Some((cid, dec, total, _, ref mut collected)) = live.staged_witness else {
+                    return Err("no active WitnessBegin stream".into());
+                };
+                if cid != call_id
+                    || dec != decision
+                    || index != collected.len() as u32
+                    || index >= total
+                {
+                    live.staged_witness = None;
+                    return Err("out-of-order or mismatched WitnessPart".into());
+                }
+                collected.push(share);
+                return Ok(Reply::WitnessAck {
+                    accepted: collected.len() as u32,
+                });
+            }
+            Job::WitnessFinish {
+                call_id,
+                decision,
+                session_digest,
+            } => {
+                let Some((cid, dec, total, exp_digest, collected)) = live.staged_witness.take()
+                else {
+                    return Err("no active WitnessBegin stream".into());
+                };
+                if cid != call_id
+                    || dec != decision
+                    || exp_digest != session_digest
+                    || collected.len() != total as usize
+                    || witness_session_digest(call_id, decision, &collected)? != session_digest
+                {
+                    return Err("WitnessFinish digest or share count mismatch".into());
+                }
+                return self
+                    .run(
+                        v,
+                        live,
+                        Job::Witness {
+                            call_id,
+                            decision,
+                            shares: collected,
+                        },
+                    )
+                    .await;
+            }
             Job::StageRotation {
                 rotation,
                 encrypted,
@@ -1773,5 +1970,156 @@ impl WorkerNetwork {
             }
             SigningStep::Close => unreachable!(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use qtn_core::pq_vetkd::{AggregatedEncryptedVetKdShare, VetKdAnchorSlotOpeningV3};
+    use serde_bytes::ByteArray;
+
+    fn realistic_full_size_contribution(node: u32) -> Contribution {
+        Contribution {
+            node,
+            output: AggregatedEncryptedVetKdShare {
+                u_sum_packed: ByteBuf::from(vec![0x11; 8 * 960]),
+                v_sum_packed: ByteBuf::from(vec![0x22; 84 * 960]),
+                share_count: 1,
+            },
+            commitments: vec![
+                ByteArray::new([0x01; 32]),
+                ByteArray::new([0x02; 32]),
+                ByteArray::new([0x03; 32]),
+            ],
+            // Real 112x4096 VetKdExtractShareAir STARK proof is ~260-264 KB:
+            proof: ByteBuf::from(vec![node as u8; 264_000]),
+            signature: ByteBuf::from(vec![0x5A; 3_400]),
+            anchor_opening: VetKdAnchorSlotOpeningV3 {
+                yr_packed: ByteBuf::from(vec![0x33; 172_800]),
+                zr_packed: ByteBuf::from(vec![0x44; 172_800]),
+                epoch_pad_commitment: ByteArray::new([0x04; 32]),
+                slot_id: 0,
+                perturb_commitment: ByteArray::new([0x05; 32]),
+                v_off_packed: ByteBuf::from(vec![0x66; 5_760]),
+                slot_merkle_siblings: vec![ByteArray::new([0x07; 32]); 5],
+                slot_index: 0,
+                total_slots: 32,
+                slots_root: ByteArray::new([0x08; 32]),
+            },
+        }
+    }
+
+    #[test]
+    fn nine_of_thirteen_vetkd_contributions_round_trip_both_streamed_and_framed() {
+        let shares: Vec<Contribution> = (1..=9).map(realistic_full_size_contribution).collect();
+        let decision = Id::new([0xAB; 32]);
+
+        // 1. Single-frame `Job::Witness` with 9 full-size (~707 KB each, > 6.35 MB total)
+        //    Module-MP12 contributions succeeds cleanly through `write_frame` -> `read_frame` (`V12`).
+        let full_job = Job::Witness {
+            call_id: 7,
+            decision,
+            shares: shares.clone(),
+        };
+        let mut wire = Vec::new();
+        write_frame(&mut wire, &full_job).expect("9-share Job::Witness must fit MAX_JOB");
+        assert!(wire.len() > 6 * 1024 * 1024);
+        let mut cursor = std::io::Cursor::new(wire);
+        let raw = read_frame(&mut cursor).unwrap().unwrap();
+        let decoded: Job = decode(&raw, MAX_JOB).unwrap();
+        match decoded {
+            Job::Witness {
+                call_id,
+                shares: dec_shares,
+                ..
+            } => {
+                assert_eq!(call_id, 7);
+                assert_eq!(dec_shares.len(), 9);
+            }
+            _ => panic!("expected Job::Witness"),
+        }
+
+        // 2. Chunked per-contribution `stream_witness_to_worker` keeps EVERY individual frame < 800 KiB
+        //    and binds exact count, order, and `session_digest` (`V12`).
+        let expected_digest = witness_session_digest(7, decision, &shares).unwrap();
+        let mut swapped = shares.clone();
+        swapped.swap(0, 1);
+        assert_ne!(
+            witness_session_digest(7, decision, &swapped).unwrap(),
+            expected_digest,
+            "reordering contributions must invalidate witness_session_digest"
+        );
+
+        let (mut client_sock, mut worker_sock) =
+            std::os::unix::net::UnixStream::pair().expect("unix socket pair");
+        let server_shares = shares.clone();
+        let handle = std::thread::spawn(move || {
+            let mut staged: Option<(u64, Id, u32, Id, Vec<Contribution>)> = None;
+            loop {
+                let frame = read_frame(&mut worker_sock).unwrap().unwrap();
+                assert!(
+                    frame.len() < 800 * 1024,
+                    "chunked witness frame must stay < 800 KiB, got {} B",
+                    frame.len()
+                );
+                let job: Job = decode(&frame, MAX_JOB).unwrap();
+                match job {
+                    Job::WitnessBegin {
+                        call_id,
+                        decision,
+                        total_shares,
+                        session_digest,
+                    } => {
+                        staged = Some((
+                            call_id,
+                            decision,
+                            total_shares,
+                            session_digest,
+                            Vec::new(),
+                        ));
+                        write_frame(&mut worker_sock, &Reply::WitnessAck { accepted: 0 }).unwrap();
+                    }
+                    Job::WitnessPart { index, share, .. } => {
+                        let (_, _, _, _, ref mut vec) = staged.as_mut().unwrap();
+                        assert_eq!(index, vec.len() as u32);
+                        vec.push(share);
+                        write_frame(
+                            &mut worker_sock,
+                            &Reply::WitnessAck {
+                                accepted: vec.len() as u32,
+                            },
+                        )
+                        .unwrap();
+                    }
+                    Job::WitnessFinish {
+                        call_id,
+                        decision,
+                        session_digest,
+                    } => {
+                        let (cid, dec, tot, exp, vec) = staged.take().unwrap();
+                        assert_eq!((cid, dec, tot as usize, exp), (call_id, decision, vec.len(), session_digest));
+                        assert_eq!(witness_session_digest(call_id, decision, &vec).unwrap(), session_digest);
+                        assert_eq!(vec, server_shares);
+                        write_frame(
+                            &mut worker_sock,
+                            &Reply::Status {
+                                node: 5,
+                                height: 42,
+                                consumed: 1,
+                            },
+                        )
+                        .unwrap();
+                        break;
+                    }
+                    _ => panic!("unexpected job variant"),
+                }
+            }
+        });
+        let mut reader = client_sock.try_clone().unwrap();
+        let reply =
+            stream_witness_to_worker(&mut reader, &mut client_sock, 7, decision, &shares).unwrap();
+        assert!(matches!(reply, Reply::Status { node: 5, height: 42, .. }));
+        handle.join().unwrap();
     }
 }

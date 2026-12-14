@@ -20,10 +20,12 @@
 use crate::account_id::AccountId;
 use crate::p2p_node::{WirePairwiseMaskOpening, WirePoly, WireSigShareBundle};
 use crate::pq_vetkd::{
-    replica_vetkd_share_from_vault_bytes, replica_vetkd_share_from_vault_u64,
-    replica_vetkd_share_to_vault_bytes, replica_vetkd_share_to_vault_u64,
+    replay_mp12_subshare_complaint, replica_vetkd_share_from_vault_bytes,
+    replica_vetkd_share_from_vault_u64, replica_vetkd_share_to_vault_bytes,
+    replica_vetkd_share_to_vault_u64, verify_mp12_reshare_accumulate, verify_mp12_reshare_deal,
     verify_vetkd_vault_bytes_and_anchor_commitment, vetkd_vault_u64_anchor_commitment,
-    ReplicaVetKdShare, VetKdIbeMasterPublicKeyV3,
+    ReplicaVetKdShare, VetKdIbeMasterPublicKeyV3, MAX_VETKD_MP12_RESHARE_PROOF_BYTES,
+    MAX_VETKD_THRESHOLD,
 };
 use crate::ring::{Poly, L, PK_BYTES, Q, SIG_BYTES};
 use crate::shamir::{
@@ -713,8 +715,9 @@ pub fn validate_endpoint_hint(hint: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Validates that `members` has contiguous `1..=n` Shamir evaluation points (`2 <= threshold <= n`),
-/// distinct non-reserved `AccountId`s, and `n <= MAX_COMMITTEE_MEMBERS`.
+/// Validates that `members` has strictly positive distinct `NodeId` Shamir evaluation points
+/// (`1 <= id <= 65_535`, non-colliding mod `q` and mod `Q_MP12`), `2 <= threshold <= n`,
+/// distinct non-reserved `AccountId`s, and `n <= MAX_COMMITTEE_MEMBERS` (`T09`, `V03`).
 pub fn validate_committee_membership(
     members: &BTreeMap<NodeId, AccountId>,
     threshold: usize,
@@ -727,13 +730,22 @@ pub fn validate_committee_membership(
         ));
     }
     let mut seen_accounts = BTreeSet::new();
-    for expected_id in 1..=(n as u32) {
-        let Some(&acct) = members.get(&expected_id) else {
+    let mut seen_mod_q = BTreeSet::new();
+    for (&node_id, &acct) in members {
+        if node_id == 0 || node_id > qtn_zk::poseidon::MAX_HEADER_NODE_ID {
             return Err(format!(
-                "INVALID_COMMITTEE_MEMBERS: expected contiguous NodeId 1..={}, missing {}",
-                n, expected_id
+                "INVALID_COMMITTEE_MEMBERS: NodeId {} outside 1..={}",
+                node_id,
+                qtn_zk::poseidon::MAX_HEADER_NODE_ID
             ));
-        };
+        }
+        let x_q = (node_id as i64).rem_euclid(Q as i64);
+        if x_q == 0 || !seen_mod_q.insert(x_q) {
+            return Err(format!(
+                "INVALID_COMMITTEE_MEMBERS: colliding or zero Shamir evaluation point for NodeId {}",
+                node_id
+            ));
+        }
         if acct.is_system_reserved() {
             return Err(
                 "ACCOUNT_ID_SYSTEM_RESERVED: committee member cannot be a system account".into(),
@@ -859,11 +871,22 @@ impl ReshareProofVerifier for Plonky3ReshareProofVerifier {
         ciphertext_digests: &BTreeMap<NodeId, ByteArray<32>>,
         deal_proof: &[u8],
     ) -> Result<[u8; 32], String> {
-        if deal_proof.is_empty() || deal_proof.len() > MAX_RESHARE_PAYLOAD_BYTES {
+        let max_deal_bytes = if key_slot == ThresholdKeySlot::VetKd {
+            MAX_VETKD_MP12_RESHARE_PROOF_BYTES
+        } else {
+            MAX_RESHARE_PAYLOAD_BYTES
+        };
+        if deal_proof.is_empty() || deal_proof.len() > max_deal_bytes {
             return Err(format!(
                 "INVALID_DEAL_PROOF: length {} outside 1..={}",
                 deal_proof.len(),
-                MAX_RESHARE_PAYLOAD_BYTES
+                max_deal_bytes
+            ));
+        }
+        if key_slot == ThresholdKeySlot::VetKd && target_threshold > MAX_VETKD_THRESHOLD {
+            return Err(format!(
+                "INVALID_DEAL_PROOF: VetKd threshold {} exceeds MAX_VETKD_THRESHOLD {}",
+                target_threshold, MAX_VETKD_THRESHOLD
             ));
         }
         if subshare_commitments.len() != target_members.len()
@@ -886,6 +909,20 @@ impl ReshareProofVerifier for Plonky3ReshareProofVerifier {
                 ));
             }
             raw_sub_comms.insert(*id, **comm);
+        }
+
+        if key_slot == ThresholdKeySlot::VetKd {
+            verify_mp12_reshare_deal(
+                old_epoch,
+                target_epoch,
+                dealer_id,
+                old_commitment,
+                target_threshold,
+                &raw_sub_comms,
+                deal_proof,
+            )
+            .map_err(|e| format!("INVALID_DEAL_PROOF: Module-MP12 reshare deal rejected: {e}"))?;
+            return Ok(Sha3_256::digest(deal_proof).into());
         }
 
         let stmt = ReshareDealStatement {
@@ -918,12 +955,28 @@ impl ReshareProofVerifier for Plonky3ReshareProofVerifier {
         if qualified_subshare_commitments.is_empty() {
             return Err("INVALID_ACC_PROOF: empty qualified dealer set".into());
         }
-        if acc_proof.is_empty() || acc_proof.len() > MAX_RESHARE_PAYLOAD_BYTES {
+        let max_acc_bytes = if key_slot == ThresholdKeySlot::VetKd {
+            MAX_VETKD_MP12_RESHARE_PROOF_BYTES
+        } else {
+            MAX_RESHARE_PAYLOAD_BYTES
+        };
+        if acc_proof.is_empty() || acc_proof.len() > max_acc_bytes {
             return Err(format!(
                 "INVALID_ACC_PROOF: length {} outside 1..={}",
                 acc_proof.len(),
-                MAX_RESHARE_PAYLOAD_BYTES
+                max_acc_bytes
             ));
+        }
+        if key_slot == ThresholdKeySlot::VetKd {
+            return verify_mp12_reshare_accumulate(
+                rotation_id,
+                target_epoch,
+                receiver_id,
+                qualified_subshare_commitments,
+                new_share_commitment,
+                acc_proof,
+            )
+            .map_err(|e| format!("INVALID_ACC_PROOF: Module-MP12 reshare accumulate rejected: {e}"));
         }
         let stmt = ReshareAccStatement {
             rotation_id: *rotation_id,
@@ -951,9 +1004,27 @@ impl ReshareProofVerifier for Plonky3ReshareProofVerifier {
         kem_seed_m: &[u8; 32],
         ciphertext_bytes: &[u8],
     ) -> Result<bool, String> {
-        if ciphertext_bytes.is_empty() || ciphertext_bytes.len() > MAX_RESHARE_PAYLOAD_BYTES {
+        let max_ct_bytes = if key_slot == ThresholdKeySlot::VetKd {
+            MAX_VETKD_MP12_RESHARE_PROOF_BYTES
+        } else {
+            MAX_RESHARE_PAYLOAD_BYTES
+        };
+        if ciphertext_bytes.is_empty() || ciphertext_bytes.len() > max_ct_bytes {
             validate_ml_kem_768_ek(receiver_kem_ek)?;
             return Ok(false);
+        }
+        if key_slot == ThresholdKeySlot::VetKd {
+            return replay_mp12_subshare_complaint(
+                rotation_id,
+                target_epoch,
+                dealer_id,
+                receiver_id,
+                committed_subshare_commitment,
+                committed_ciphertext_digest,
+                receiver_kem_ek,
+                kem_seed_m,
+                ciphertext_bytes,
+            );
         }
         replay_subshare_complaint(
             rotation_id,

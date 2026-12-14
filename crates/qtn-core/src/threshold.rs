@@ -480,30 +480,19 @@ impl Roster<'_> {
     pub fn root(&self) -> Result<Id, String> {
         let s = self.state;
         let t = s.threshold;
-        if s.key_slot == Slot::VetKd {
-            let member_ids: Vec<u32> = s.members.keys().copied().collect();
-            if s.epoch == 0
-                || t < 2
-                || t > member_ids.len()
+        let member_ids: Vec<u32> = s.members.keys().copied().collect();
+        if s.epoch == 0
+            || crate::committee::validate_committee_membership(&s.members, t).is_err()
+            || !s.share_commitments.keys().eq(s.members.keys())
+        {
+            return Err("invalid committee shape".into());
+        }
+        if s.key_slot == Slot::VetKd
+            && (t > crate::pq_vetkd::MAX_VETKD_THRESHOLD
                 || member_ids.len() > 31
-                || crate::pq_vetkd::lagrange_mp12_at_zero(&member_ids).is_err()
-                || !s.share_commitments.keys().eq(s.members.keys())
-            {
-                return Err("invalid committee shape".into());
-            }
-        } else {
-            let (n, expected_t) = if s.key_slot == Slot::Root {
-                (16, 11)
-            } else {
-                (13, 9)
-            };
-            if t != expected_t
-                || s.epoch == 0
-                || !s.members.keys().copied().eq(1..=n)
-                || !s.share_commitments.keys().eq(s.members.keys())
-            {
-                return Err("invalid committee shape".into());
-            }
+                || crate::pq_vetkd::lagrange_mp12_at_zero(&member_ids).is_err())
+        {
+            return Err("invalid committee shape".into());
         }
         let mut auth = BTreeSet::new();
         let mut kem = BTreeSet::new();
@@ -774,13 +763,13 @@ impl Call {
             let b = &s.batch;
             let a = &b.attempt;
             let m = &s.manifest;
-            let (n, threshold) = match c.key_slot {
-                Slot::Root => (16, 11),
-                Slot::Ica => (13, 9),
-                Slot::VetKd => return Err("vetKD cannot contain a signing attempt".into()),
-            };
+            if c.key_slot == Slot::VetKd {
+                return Err("vetKD cannot contain a signing attempt".into());
+            }
             let ordered = |ids: &[u32]| {
-                ids.iter().all(|id| (1..=n).contains(id)) && ids.windows(2).all(|p| p[0] < p[1])
+                ids.iter()
+                    .all(|&id| id > 0 && id <= qtn_zk::poseidon::MAX_HEADER_NODE_ID)
+                    && ids.windows(2).all(|p| p[0] < p[1])
             };
             let material = if b.batch_idx == 0 {
                 m.prep_id
@@ -791,12 +780,14 @@ impl Call {
             if a.order != *c
                 || a.policy_version != VERSION
                 || a.attempt.checked_add(1) != Some(e.next_attempt)
-                || m.holders.len() < threshold
+                || m.holders.len() < 2
+                || m.holders.len() > crate::committee::MAX_COMMITTEE_MEMBERS
                 || !ordered(&m.holders)
                 || b.mpc_material_root != material
                 || (selected
-                    && (s.senders.len() != threshold
-                        || s.participants.len() < threshold
+                    && (s.senders.len() < 2
+                        || s.senders.len() > m.holders.len()
+                        || s.participants.len() < s.senders.len()
                         || !ordered(&s.senders)
                         || !ordered(&s.participants)
                         || s.senders
@@ -2202,11 +2193,10 @@ mod tests {
     #[test]
     fn mask_evidence_requires_both_signed_headers_and_an_authenticated_session_opening() {
         use crate::{
-            pq_vetkd::protocol::{MaskClaim, Pair},
+            pq_vetkd::protocol::MaskClaim,
             threshold_history::{EvidenceRecord, FraudEvidence, History, Record},
         };
-        let (mut state, regs, keys) = members(Slot::VetKd);
-        state.pair_versions.insert((1, 2), 77);
+        let (state, regs, keys) = members(Slot::VetKd);
         let mut call = base_call();
         let usage = Accounting::genesis([31; 32]);
         call.enqueue(
@@ -2226,42 +2216,23 @@ mod tests {
             state: &state,
             registrations: &regs,
         };
-        let mut d = VetKdDecision {
-            attempt: e.authorization(&roster, &ids).unwrap(),
+        let pair_root = roster.pair_root().unwrap();
+        let d = VetKdDecision {
+            attempt: e.authorization(&roster, &(&ids, pair_root)).unwrap(),
             session_id: 1,
             use_index: 4,
             signers: ids,
-            pair_version_root: roster.pair_root().unwrap(),
+            pair_version_root: pair_root,
         };
-        // The root omits session data. Fix it before deriving the signed session.
-        let k = [18; 32];
-        let root = Pair::at(&d, (1, 2), 77).unwrap().example(k).0;
-        state
-            .pairwise_seed_commitments
-            .insert((1, 2), Id::new(root));
-        let roster = Roster {
-            state: &state,
-            registrations: &regs,
-        };
-        d.pair_version_root = roster.pair_root().unwrap();
-        d.attempt = e
-            .authorization(&roster, &(&d.signers, d.pair_version_root))
-            .unwrap();
-        let pair = Pair::at(&d, (1, 2), 77).unwrap();
-        let (_, seed, proof) = pair.example(k);
-        let good = pair.resolve(root, seed, &proof).unwrap();
         let decision = hash("VetKdDecision", &d).unwrap();
-        let expected_comms = 2 + d.signers.len();
-        let make = |id, mask| {
+        let make = |id, aux_tag| {
             let mut claim = MaskClaim {
                 node: id,
-                commitments: vec![Id::new([4; 32]); expected_comms],
+                commitments: vec![state.share_commitments[&id], Id::new(aux_tag), Id::new([4; 32])],
                 output_digest: Id::new([1; 32]),
                 proof_digest: Id::new([2; 32]),
                 signature: ByteBuf::new(),
             };
-            claim.commitments[0] = state.share_commitments[&id];
-            claim.commitments[3] = Id::new(mask);
             claim.signature = sign_threshold_vote(
                 id,
                 "VetKdShare",
@@ -2271,52 +2242,44 @@ mod tests {
             .unwrap();
             claim
         };
-        let members = Record::committee(2, &state, &regs).unwrap();
+        let members_rec = Record::committee(2, &state, &regs).unwrap();
         let entry = Record::new(
             2,
             EvidenceRecord::Derivation {
                 derivation: d,
                 input_digest: Id::new([77; 32]),
-                roster: members.id,
+                roster: members_rec.id,
             },
         )
         .unwrap();
         let anchor = entry.id;
         let mut history = History::default();
-        history.put(members);
+        history.put(members_rec);
         history.put(entry);
-        let wire = |subject, seed| {
-            cbor2::to_canonical_vec(&FraudEvidence::VetKdPairwiseMaskForgery {
-                anchor,
-                left: make(1, good),
-                right: make(2, [7; 32]),
-                session_seed: Id::new(seed),
-                proof: ByteBuf::from(proof.clone()),
-                subject,
-            })
-            .unwrap()
-        };
-        assert!(FraudEvidence::verify("test", 3, &history, &wire(1, seed)).is_err());
-        assert!(FraudEvidence::verify("test", 3, &history, &wire(2, [2; 32])).is_err());
-        let verdict = FraudEvidence::verify("test", 3, &history, &wire(2, seed)).unwrap();
-        assert_eq!(verdict.culprit, state.members[&2]);
-        let double = |mask| {
+
+        // Wrong commitment length (!= 3) or wrong root commitment is rejected (`V07`).
+        let mut bad_layout = make(2, [7; 32]);
+        bad_layout.commitments.push(Id::new([8; 32]));
+        let bad_wire = cbor2::to_canonical_vec(&FraudEvidence::VetKdShareEquivocation {
+            anchor,
+            left: make(2, [7; 32]),
+            right: bad_layout,
+        })
+        .unwrap();
+        assert!(FraudEvidence::verify("test", 3, &history, &bad_wire).is_err());
+
+        let double = |aux_tag| {
             cbor2::to_canonical_vec(&FraudEvidence::VetKdShareEquivocation {
                 anchor,
                 left: make(2, [7; 32]),
-                right: make(2, mask),
+                right: make(2, aux_tag),
             })
             .unwrap()
         };
         assert!(FraudEvidence::verify("test", 3, &history, &double([7; 32])).is_err());
-        assert_eq!(
-            FraudEvidence::verify("test", 3, &history, &double([9; 32]))
-                .unwrap()
-                .id,
-            verdict.id
-        );
+        let verdict = FraudEvidence::verify("test", 3, &history, &double([9; 32])).unwrap();
+        assert_eq!(verdict.culprit, state.members[&2]);
         history.put(Record::new(3, EvidenceRecord::Slash { event: verdict.id }).unwrap());
-        assert!(FraudEvidence::verify("test", 4, &history, &wire(2, seed)).is_err());
         assert!(FraudEvidence::verify("test", 4, &history, &double([9; 32])).is_err());
     }
     #[test]
@@ -2402,15 +2365,16 @@ impl RotationConsent {
         threshold: usize,
     ) -> Result<Id, String> {
         let state = current.state;
-        let (n, t) = if state.key_slot == Slot::Root {
-            (16, 11)
-        } else {
-            (13, 9)
-        };
-        if target.len() != n
-            || threshold != t
+        if target.len() < 2
+            || threshold < 2
+            || threshold > target.len()
             || !target.keys().eq(self.transport.keys())
             || seq == 0
+        {
+            return Err("invalid rotation shape".into());
+        }
+        if state.key_slot == Slot::VetKd
+            && (threshold > crate::pq_vetkd::MAX_VETKD_THRESHOLD || target.len() > 31)
         {
             return Err("invalid rotation shape".into());
         }
@@ -2436,13 +2400,15 @@ impl RotationConsent {
             rows.push((i, acct, &reg.auth_pk, key));
         }
         if state.key_slot == Slot::VetKd {
-            if self.pairs.len() != 78
+            let expected_pairs = target.len().saturating_mul(target.len().saturating_sub(1)) / 2;
+            if self.pairs.len() != expected_pairs
                 || !self.pair_versions.keys().eq(self.pairs.keys())
                 || self.pair_versions.values().any(|&v| v == 0)
                 || self.pairs.iter().any(|(&(i, j), root)| {
                     i == 0
                         || i >= j
-                        || j > 13
+                        || !target.contains_key(&i)
+                        || !target.contains_key(&j)
                         || qtn_zk::poseidon::bytes_to_digest(root).is_err()
                         || state.pairwise_seed_commitments.get(&(i, j)) == Some(root)
                 })

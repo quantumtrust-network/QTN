@@ -875,7 +875,12 @@ impl<E: Context> IsolatedSignerVault<E> {
             || state.members.len() != local.roster.len()
             || slot == Slot::VetKd
                 && (g.anchor.vetkd_mpk.master_key_id()? != *local.key_id
-                    || state.pair_versions.len() != 78
+                    || state.pair_versions.len()
+                        != state
+                            .members
+                            .len()
+                            .saturating_mul(state.members.len().saturating_sub(1))
+                            / 2
                     || state.pair_versions.values().any(|&x| x != 1))
         {
             return Err("genesis differs from the agreed DKG".into());

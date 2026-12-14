@@ -53,7 +53,7 @@ use crate::fast_plane::{
     ConsensusBlockSignature, ConsensusPurpose, ConsensusSession, FastConsensusPlane,
     PqIccsaCredential,
 };
-use crate::identity::authorize_identity_claim;
+use crate::identity::{authorize_identity_claim, authorize_vetkd_verified_domain_extraction};
 use crate::mtc_plants::tiled_log::{
     format_c2sp_entry_bundle_path, MtcCheckpoint, MtcLandmarkBundle, MTC_TILE_WIDTH,
 };
@@ -70,7 +70,7 @@ use crate::mtc_plants::{
     MTC_MIN_SERIAL, QTN_DEFAULT_PEN,
 };
 use crate::p2p_node::{
-    check_caa_issuance, is_safe_acme_dns_identifier, spawn_replica_tcp_daemon, system_dns_resolver,
+    check_caa_issuance, is_safe_acme_dns_identifier, system_dns_resolver,
     NetworkedP2pCluster, SignedNodeAcmeAttestation, CAA_ISSUER_DOMAIN,
     GATEWAY_VETKD_SESSION_NAMESPACE, VETKD_BASE_SESSION_LIMIT,
 };
@@ -1908,17 +1908,35 @@ pub fn start_gateway_with_config(
     let ica_transcript = genesis_pki.ica_apac.transcript.clone();
     let mut node_addrs = BTreeMap::new();
     let mut node_auth_pks = BTreeMap::new();
+    let mut vetkd_anchor_comms = BTreeMap::new();
+    let mut vetkd_epoch = 1u64;
+    let mut min_next_vetkd_slot = 0u64;
     for id in 1..=(ica_transcript.num_parties as u32) {
         let rep_secret = genesis_pki.ica_apac.replicas.remove(&id).unwrap();
         let vet_secret = vetkd_rep_shares.remove(&id);
+        if let Some(ref vs) = vet_secret {
+            vetkd_epoch = vs.epoch;
+            let com = vs
+                .public_anchor
+                .anchor_commitment(vs.epoch, id)
+                .map_err(|e| format!("compute vetKD anchor commitment for replica #{id}: {e}"))?;
+            vetkd_anchor_comms.insert(id, com);
+        }
         let wal_opt = config.data_dir.as_ref().map(|d| replica_wal_path(d, id));
-        let (sock, auth_pk) = spawn_replica_tcp_daemon(
+        if let Some(ref wp) = wal_opt {
+            let (_, _, slots) = crate::p2p_node::load_wal_tombstones(wp)?;
+            for &(_ep, sl) in &slots {
+                min_next_vetkd_slot = min_next_vetkd_slot.max(sl.saturating_add(1));
+            }
+        }
+        let (sock, auth_pk) = crate::p2p_node::try_spawn_replica_tcp_daemon_on(
+            "127.0.0.1:0",
             ica_transcript.clone(),
             rep_secret,
             vet_secret,
             coord_pk_bytes,
             wal_opt,
-        );
+        )?;
         node_addrs.insert(id, sock);
         node_auth_pks.insert(id, auth_pk);
     }
@@ -1928,6 +1946,12 @@ pub fn start_gateway_with_config(
     );
 
     let p2p_cluster = Arc::new(NetworkedP2pCluster::new(node_addrs, node_auth_pks, coord_sk_bytes));
+    p2p_cluster.configure_vetkd_verifier(
+        vetkd_mpk.clone(),
+        vetkd_epoch,
+        vetkd_anchor_comms,
+        min_next_vetkd_slot,
+    );
 
     let mut chain = QuantumTrustChain::new(
         genesis_pki.cert_registry,
@@ -2077,6 +2101,10 @@ pub fn start_gateway_with_config(
         state.crl_this_update_unix = snap.crl_this_update_unix;
         state.mtc_window_id = snap.mtc_window_id;
         state.next_vetkd_session = snap.next_vetkd_session;
+        state
+            .chain
+            .p2p_cluster
+            .advance_min_vetkd_perturb_slot(snap.next_vetkd_session.saturating_sub(1));
         state.blocks = snap.blocks;
         state.accounts = snap
             .accounts
@@ -4350,7 +4378,11 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
             }
             let (scope, bound_id) = match &vreq.scope {
                 None => (
-                    "sys:vetkd::acme-gateway".to_string(),
+                    crate::pq_vetkd::vetkd_bind_chain_scope(
+                        &st.chain.chain_id,
+                        "sys:vetkd::acme-gateway",
+                    )
+                    .unwrap_or_else(|_| "sys:vetkd::acme-gateway".to_string()),
                     format!("{}:{}", acct.account_id, vreq.identity_suffix),
                 ),
                 Some(sc) => {
@@ -4369,10 +4401,17 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
                         }
                         VetKdIdentityScope::VerifiedDomain { identity_uri } => {
                             let now_rfc3339 = format_rfc3339_from_unix(unix_now_secs());
-                            if let Err(e) = authorize_identity_claim(
+                            let check_height = st
+                                .chain
+                                .next_block_height()
+                                .unwrap_or(st.chain.height.saturating_add(1));
+                            if let Err(e) = authorize_vetkd_verified_domain_extraction(
                                 &st.chain.identity_registry,
+                                &st.chain.cert_registry.records,
                                 identity_uri,
                                 acct.account_id,
+                                check_height,
+                                false,
                                 |host| st.account_dns_authorization(acct.account_id, host, &now_rfc3339),
                             ) {
                                 send_acme_problem(
@@ -4402,7 +4441,10 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
                             }
                         }
                     }
-                    (sc.canonical_scope_string(), vreq.identity_suffix.clone())
+                    (
+                        sc.canonical_scope_for_chain(&st.chain.chain_id),
+                        vreq.identity_suffix.clone(),
+                    )
                 }
             };
             let val_res = match &vreq.ciphertext {
@@ -4466,7 +4508,13 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
 
         let (cluster, threshold) = {
             let st = shared_state.lock().unwrap();
-            (Arc::clone(&st.chain.p2p_cluster), st.chain.vetkd_mpk.threshold)
+            let active_t = st
+                .chain
+                .committee_epochs
+                .get(&crate::committee::ThresholdKeySlot::VetKd)
+                .map(|s| s.threshold)
+                .unwrap_or(st.chain.vetkd_mpk.threshold);
+            (Arc::clone(&st.chain.p2p_cluster), active_t)
         };
         let agg_res = cluster.derive_vetkd_with_live_quorum_optional_ct(
             session_id,

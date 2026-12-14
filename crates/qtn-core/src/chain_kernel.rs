@@ -70,7 +70,10 @@ use crate::fast_plane::{
     ConsensusBlockSignature, ConsensusPublicKey, ConsensusPurpose, ConsensusSession,
     FastConsensusPlane,
 };
-use crate::identity::{authorize_identity_claim, IdentityRegistration, IdentityRegistry};
+use crate::identity::{
+    authorize_identity_claim, authorize_vetkd_verified_domain_extraction, IdentityRegistration,
+    IdentityRegistry,
+};
 use crate::rewards::{StakingRewardBalance, StakingRewardLedger};
 pub use crate::state_delta::{
     acct_state_key, cert_state_key, comm_state_key, compute_standalone_v8_state_root,
@@ -6073,57 +6076,51 @@ impl QuantumTrustChain {
                                     MAX_DACME_ATTESTATIONS_PER_TX
                                 ));
                             }
-                            let active_owned = staged_identities.get(identity_uri).is_some_and(|reg| {
-                                reg.owner == tx.sender
-                                    && staged_smt
-                                        .records
-                                        .get(&*reg.record_key)
-                                        .is_some_and(|r| r.status == CertLifecycleStatus::Active)
-                            });
-                            if !(active_owned && dacme_attestations.is_empty()) {
-                                let quorum = self.dacme_quorum();
-                                let tpk_bytes = cbor2::to_canonical_vec(tpk)
-                                    .map_err(|e| format!("ENCODE_TPK_FAILED: {e}"))?;
-                                let tpk_sha256: Hash256 =
-                                    <Sha256 as sha2::Digest>::digest(&tpk_bytes).into();
-                                let mut consumed_for_tx: Vec<(Hash256, u64)> = Vec::new();
-                                let fresh: Vec<_> = dacme_attestations
-                                    .iter()
-                                    .filter(|a| {
-                                        !accounting.signed_genesis
-                                            || a.caa_valid_through(timestamp_unix_ms / 1000).is_some()
-                                    })
-                                    .cloned()
-                                    .collect();
-                                authorize_identity_claim(
-                                    &staged_identities,
-                                    identity_uri,
-                                    tx.sender,
-                                    |host| {
-                                        let (ids, used_pairs) = self.collect_valid_dacme_attestations(
-                                            &staged_used_dacme,
-                                            host,
-                                            &tpk_sha256,
-                                            tx.sender,
-                                            new_height,
-                                            &fresh,
-                                        );
-                                        if ids.len() >= quorum {
-                                            consumed_for_tx.extend(used_pairs);
-                                            Ok(())
-                                        } else {
-                                            Err(format!(
-                                                "DACME_QUORUM_REQUIRED: {}/{} fresh tpk-bound attestations from distinct dACME attestors",
-                                                ids.len(),
-                                                quorum
-                                            ))
-                                        }
-                                    },
-                                )?;
-                                for (d, exp) in consumed_for_tx {
-                                    staged_used_dacme.insert(d, exp);
-                                    tx_dirty.dacme_attestations.insert(d);
-                                }
+                            let quorum = self.dacme_quorum();
+                            let tpk_bytes = cbor2::to_canonical_vec(tpk)
+                                .map_err(|e| format!("ENCODE_TPK_FAILED: {e}"))?;
+                            let tpk_sha256: Hash256 =
+                                <Sha256 as sha2::Digest>::digest(&tpk_bytes).into();
+                            let mut consumed_for_tx: Vec<(Hash256, u64)> = Vec::new();
+                            let fresh: Vec<_> = dacme_attestations
+                                .iter()
+                                .filter(|a| {
+                                    !accounting.signed_genesis
+                                        || a.caa_valid_through(timestamp_unix_ms / 1000).is_some()
+                                })
+                                .cloned()
+                                .collect();
+                            authorize_vetkd_verified_domain_extraction(
+                                &staged_identities,
+                                &staged_smt.records,
+                                identity_uri,
+                                tx.sender,
+                                new_height,
+                                !dacme_attestations.is_empty(),
+                                |host| {
+                                    let (ids, used_pairs) = self.collect_valid_dacme_attestations(
+                                        &staged_used_dacme,
+                                        host,
+                                        &tpk_sha256,
+                                        tx.sender,
+                                        new_height,
+                                        &fresh,
+                                    );
+                                    if ids.len() >= quorum {
+                                        consumed_for_tx.extend(used_pairs);
+                                        Ok(())
+                                    } else {
+                                        Err(format!(
+                                            "DACME_QUORUM_REQUIRED: {}/{} fresh tpk-bound attestations from distinct dACME attestors",
+                                            ids.len(),
+                                            quorum
+                                        ))
+                                    }
+                                },
+                            )?;
+                            for (d, exp) in consumed_for_tx {
+                                staged_used_dacme.insert(d, exp);
+                                tx_dirty.dacme_attestations.insert(d);
                             }
                         }
                         VetKdIdentityScope::TimeLock { unlock_height } => {
@@ -7825,7 +7822,7 @@ impl QuantumTrustChain {
                 } => {
                     let call_id = allocate_call_id(&mut staged_next_call_id)?;
                     tx_dirty.syscalls.insert(call_id);
-                    let enforced_scope = scope.canonical_scope_string();
+                    let enforced_scope = scope.canonical_scope_for_chain(&self.chain_id);
                     newly_queued_syscalls.push(QueuedThresholdSyscall::VetKdDerive {
                         call_id,
                         enqueued_height: new_height,
@@ -8783,7 +8780,15 @@ impl QuantumTrustChain {
                                 identity: ci,
                                 ..
                             },
-                        ) => rs == cs && ri == ci && aggregated_share.validate().is_ok(),
+                        ) => {
+                            let expected_t = staged_committee_epochs
+                                .get(&ThresholdKeySlot::VetKd)
+                                .map(|s| s.threshold)
+                                .unwrap_or(self.vetkd_mpk.threshold);
+                            rs == cs
+                                && ri == ci
+                                && aggregated_share.validate_for_threshold(expected_t).is_ok()
+                        }
                         (
                             ThresholdSyscallReceipt::X509CertificateIssued {
                                 serial_hex,
@@ -8867,7 +8872,10 @@ impl QuantumTrustChain {
                                 *call_id,
                                 enforced_scope,
                                 identity,
-                                self.vetkd_mpk.threshold,
+                                staged_committee_epochs
+                                    .get(&ThresholdKeySlot::VetKd)
+                                    .map(|s| s.threshold)
+                                    .unwrap_or(self.vetkd_mpk.threshold),
                                 ciphertext.as_ref(),
                                 tpk,
                             )

@@ -38,8 +38,9 @@ pub use finality_air::{
     WotsCheckpointSignature, WOTS_CHAINS, WOTS_TARGET_SUM,
 };
 pub use kem_delivery::{
-    decrypt_and_verify_subshare, encrypt_subshare_deterministic, expected_ciphertext_len,
-    ml_kem_768_keygen, ml_kem_768_keygen_from_seed, replay_subshare_complaint,
+    decrypt_and_verify_subshare, decrypt_arbitrary_payload, encrypt_arbitrary_payload_deterministic,
+    encrypt_subshare_deterministic, expected_ciphertext_len, ml_kem_768_keygen,
+    ml_kem_768_keygen_from_seed, replay_arbitrary_payload_complaint, replay_subshare_complaint,
     validate_ml_kem_768_ek, ML_KEM_768_CT_BYTES, ML_KEM_768_DK_BYTES, ML_KEM_768_EK_BYTES,
 };
 pub use mldsa_air::{MlDsaKoalaAir, MLDSA_ROWS_PER_BLOCK, MLDSA_TRACE_WIDTH};

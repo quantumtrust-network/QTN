@@ -1713,9 +1713,11 @@ fn run() -> Result<(), String> {
                         .ok_or("encrypt requires --message <text>")?;
                     let out = get_opt(&args, "--out")
                         .ok_or("encrypt requires --out <ct.json|cbor>")?;
+                    let chain_id = get_opt(&args, "--chain-id")
+                        .unwrap_or_else(|| qtn_core::chain_kernel::DEFAULT_CHAIN_ID.to_string());
                     let explicit_scope = resolve_cli_vetkd_scope(&args)?;
                     let (scope_str, identity_str, scope_opt) = if let Some(sc) = explicit_scope {
-                        let s = sc.canonical_scope_string();
+                        let s = sc.canonical_scope_for_chain(&chain_id);
                         (s, suffix.clone(), Some(sc))
                     } else if let Some(raw_sc) = get_opt(&args, "--raw-scope") {
                         (raw_sc, suffix.clone(), None)
@@ -1725,7 +1727,10 @@ fn run() -> Result<(), String> {
                         )?;
                         let kf = KeyFile::load(&kp)?;
                         (
-                            "sys:vetkd::acme-gateway".to_string(),
+                            qtn_core::pq_vetkd::vetkd_bind_chain_scope(
+                                &chain_id,
+                                "sys:vetkd::acme-gateway",
+                            )?,
                             format!("{}:{}", kf.account_id, suffix),
                             None,
                         )
@@ -1805,10 +1810,15 @@ fn run() -> Result<(), String> {
                     }
                     let agg: AggregatedEncryptedVetKdShare =
                         serde_json::from_slice(&r.body).map_err(|e| e.to_string())?;
+                    let chain_id = get_opt(&args, "--chain-id")
+                        .unwrap_or_else(|| qtn_core::chain_kernel::DEFAULT_CHAIN_ID.to_string());
                     let (scope_str, id_str) = match &explicit_scope {
-                        Some(sc) => (sc.canonical_scope_string(), suffix.clone()),
+                        Some(sc) => (sc.canonical_scope_for_chain(&chain_id), suffix.clone()),
                         None => (
-                            "sys:vetkd::acme-gateway".to_string(),
+                            qtn_core::pq_vetkd::vetkd_bind_chain_scope(
+                                &chain_id,
+                                "sys:vetkd::acme-gateway",
+                            )?,
                             format!("{}:{}", kf.account_id, suffix),
                         ),
                     };

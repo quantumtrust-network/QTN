@@ -161,13 +161,16 @@ fn sign_dispute_fs_seed(stmt: &SignDisputeStatement<'_>, quot_commitment: &[u8; 
     h.finalize().into()
 }
 
-fn validate_contiguous_target_ids(ids: &[u32], threshold: usize) -> Result<(), String> {
+fn validate_sorted_target_ids(ids: &[u32], threshold: usize) -> Result<(), String> {
     if threshold < 2 || threshold > ids.len() {
         return Err("INVALID_DEAL_THRESHOLD".into());
     }
     for (idx, &id) in ids.iter().enumerate() {
-        if id != (idx as u32) + 1 {
-            return Err("NON_CONTIGUOUS_TARGET_IDS".into());
+        if id == 0 || id > crate::poseidon::MAX_HEADER_NODE_ID {
+            return Err("TARGET_ID_OUT_OF_HEADER_RANGE".into());
+        }
+        if idx > 0 && ids[idx - 1] >= id {
+            return Err("UNSORTED_OR_DUPLICATE_TARGET_IDS".into());
         }
     }
     Ok(())
@@ -177,7 +180,7 @@ fn prepare_deal_mldsa(
     stmt: &ReshareDealStatement<'_>,
 ) -> Result<(Vec<StatementBlockMeta>, MlDsaPublicStatement, Vec<u32>), String> {
     let target_ids: Vec<u32> = stmt.subshare_commitments.keys().copied().collect();
-    validate_contiguous_target_ids(&target_ids, stmt.target_threshold)?;
+    validate_sorted_target_ids(&target_ids, stmt.target_threshold)?;
 
     let mut fs = FsChallengeStream::from_seed(deal_fs_seed(stmt));
     let alpha = fs.sample_fq6();
@@ -223,7 +226,7 @@ fn prepare_deal_vetkd(
     stmt: &ReshareDealStatement<'_>,
 ) -> Result<(Vec<StatementBlockMeta>, VetKdPublicStatement, Vec<u32>), String> {
     let target_ids: Vec<u32> = stmt.subshare_commitments.keys().copied().collect();
-    validate_contiguous_target_ids(&target_ids, stmt.target_threshold)?;
+    validate_sorted_target_ids(&target_ids, stmt.target_threshold)?;
 
     let mut fs = FsChallengeStream::from_seed(deal_fs_seed(stmt));
     let alphas = [

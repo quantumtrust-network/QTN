@@ -427,7 +427,7 @@ impl HeaderEvidence {
     }
 }
 
-use crate::pq_vetkd::protocol::{Contribution, MaskClaim, Pair, ShareInput};
+use crate::pq_vetkd::protocol::{Contribution, MaskClaim, ShareInput};
 
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub enum FraudEvidence {
@@ -461,20 +461,6 @@ pub enum FraudEvidence {
         #[cbor(key = 4)]
         right: MaskClaim,
     },
-    VetKdPairwiseMaskForgery {
-        #[cbor(key = 2)]
-        anchor: Id,
-        #[cbor(key = 3)]
-        left: MaskClaim,
-        #[cbor(key = 4)]
-        right: MaskClaim,
-        #[cbor(key = 5)]
-        session_seed: Id,
-        #[cbor(key = 6)]
-        proof: ByteBuf,
-        #[cbor(key = 7)]
-        subject: u32,
-    },
 }
 impl FraudEvidence {
     pub fn verify(
@@ -484,42 +470,43 @@ impl FraudEvidence {
         bytes: &[u8],
     ) -> Result<Verdict, String> {
         let evidence: Self = decode(bytes, MAX_FRAUD_EVIDENCE_BYTES)?;
-        let (anchor, left, right, session_seed, proof, subject) = match evidence {
-            Self::Signing { header } => return header.evaluate(chain, height, history),
+        match evidence {
+            Self::Signing { header } => header.evaluate(chain, height, history),
             Self::InvalidShareProof {
                 anchor,
                 signed,
                 leaves,
                 paths,
-            } => {
-                return verify_invalid_share(chain, height, history, anchor, signed, leaves, paths)
-            }
+            } => verify_invalid_share(chain, height, history, anchor, signed, leaves, paths),
             Self::InvalidVetKdShareProof {
                 anchor,
                 input,
                 contribution,
-            } => {
-                return verify_invalid_derivation(
-                    chain,
-                    height,
-                    history,
-                    anchor,
-                    &input,
-                    &contribution,
-                )
-            }
+            } => verify_invalid_derivation(
+                chain,
+                height,
+                history,
+                anchor,
+                &input,
+                &contribution,
+            ),
             Self::VetKdShareEquivocation {
                 anchor,
                 left,
                 right,
             } => {
-                let (d, _, regs, _) = derivation_anchor(chain, height, history, anchor)?;
+                let (d, state, regs, _) = derivation_anchor(chain, height, history, anchor)?;
                 if left.node != right.node || !d.signers.contains(&left.node) {
                     return Err("wrong share position".into());
                 }
                 let member = regs.get(&left.node).ok_or("unknown issuer")?;
                 let decision = hash("VetKdDecision", d)?;
                 let verify = |claim: &MaskClaim| -> Result<_, String> {
+                    if claim.commitments.len() != 3
+                        || claim.commitments.first() != state.share_commitments.get(&claim.node)
+                    {
+                        return Err("incorrect commitment layout".into());
+                    }
                     let message = claim.message(decision, d.session_id, d.use_index)?;
                     verify_threshold_vote(
                         claim.node,
@@ -533,64 +520,9 @@ impl FraudEvidence {
                 if verify(&left)? == verify(&right)? {
                     return Err("identical share statement".into());
                 }
-                return share_verdict(chain, history, d, left.node, member.account);
+                share_verdict(chain, history, d, left.node, member.account)
             }
-            Self::VetKdPairwiseMaskForgery {
-                anchor,
-                left,
-                right,
-                session_seed,
-                proof,
-                subject,
-            } => (anchor, left, right, session_seed, proof, subject),
-        };
-        let (d, state, registration, _) = derivation_anchor(chain, height, history, anchor)?;
-        let ab = (left.node, right.node);
-        if ab.0 >= ab.1
-            || ![ab.0, ab.1].contains(&subject)
-            || !d.signers.contains(&ab.0)
-            || !d.signers.contains(&ab.1)
-        {
-            return Err("wrong pair or version".into());
         }
-        let root = state
-            .pairwise_seed_commitments
-            .get(&ab)
-            .ok_or("unknown root")?;
-        let decision = hash("VetKdDecision", d)?;
-        let claim = |a: &MaskClaim, peer: u32| -> Result<Id, String> {
-            let signer = registration.get(&a.node).ok_or("unknown signer")?;
-            if a.commitments.len() != 2 + d.signers.len()
-                || a.commitments.first() != state.share_commitments.get(&a.node)
-            {
-                return Err("incorrect commitment layout".into());
-            }
-            verify_threshold_vote(
-                a.node,
-                "VetKdShare",
-                &a.message(decision, d.session_id, d.use_index)?,
-                &a.signature,
-                &signer.auth_pk,
-            )?;
-            let pos = d
-                .signers
-                .iter()
-                .filter(|&&n| n != a.node)
-                .position(|&n| n == peer)
-                .ok_or("wrong peer")?;
-            Ok(a.commitments[3 + pos])
-        };
-        let x = claim(&left, ab.1)?;
-        let y = claim(&right, ab.0)?;
-        if x == y {
-            return Err("no pair conflict".into());
-        }
-        let expected =
-            Pair::at(d, ab, state.pair_versions[&ab])?.resolve(**root, *session_seed, &proof)?;
-        if expected == *(if subject == ab.0 { x } else { y }) {
-            return Err("claim matches proven mask".into());
-        }
-        share_verdict(chain, history, d, subject, registration[&subject].account)
     }
 }
 

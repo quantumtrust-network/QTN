@@ -10,12 +10,11 @@ use crate::p2p_node::{sign_threshold_vote, verify_threshold_vote};
 use crate::ring::PK_BYTES;
 use qtn_zk::{
     classify_vetkd_extract_share_mismatch,
-    threshold::{hash, Hash, Opening, VERSION},
+    threshold::{hash, Hash, VERSION},
     verify_vetkd_extract_share,
     vetkd_air::pair,
 };
 use serde_bytes::Bytes;
-use zeroize::Zeroizing;
 
 impl VetKdIbeMasterPublicKeyV3 {
     pub fn master_key_id(&self) -> Result<Hash, String> {
@@ -144,7 +143,7 @@ fn verify_contribution_stark(
     c: &Contribution,
     classify_only: bool,
 ) -> Result<bool, String> {
-    let expected_comms = 2 + signers.len();
+    let expected_comms = 3;
     if c.commitments.len() != expected_comms
         || &*c.commitments[0] != expected_root
         || c.output.share_count != 1
@@ -166,7 +165,23 @@ fn verify_contribution_stark(
             Err("empty perturbation pool in anchor opening".into())
         };
     }
-    let slot_id = (use_index - 1) % (c.anchor_opening.total_slots as u64);
+    let Some(slot_id) = use_index.checked_sub(1) else {
+        return if classify_only {
+            Ok(true)
+        } else {
+            Err("invalid zero vetKD use_index".into())
+        };
+    };
+    if slot_id >= c.anchor_opening.total_slots as u64 {
+        return if classify_only {
+            Ok(true)
+        } else {
+            Err(format!(
+                "VETKD_PERTURBATION_POOL_EXHAUSTED: slot_id={slot_id} >= total_slots={}",
+                c.anchor_opening.total_slots
+            ))
+        };
+    }
     if let Err(e) =
         c.anchor_opening
             .verify_against_commitment(epoch, c.node, expected_root, slot_id)
@@ -380,10 +395,6 @@ impl ShareInput {
 
 pub(crate) struct Pair {
     root: Hash,
-    session: Hash,
-    mask: Hash,
-    stream: Hash,
-    salt: Hash,
 }
 
 impl Pair {
@@ -394,11 +405,11 @@ impl Pair {
         epoch: u64,
         ab: (u32, u32),
         version: u64,
-        request: Hash,
-        sid: u64,
-        use_index: u64,
-        signers: &[u32],
-        decision: Hash,
+        _request: Hash,
+        _sid: u64,
+        _use_index: u64,
+        _signers: &[u32],
+        _decision: Hash,
     ) -> Result<Self, String> {
         let p = (
             VERSION,
@@ -410,97 +421,9 @@ impl Pair {
             ab.1,
             version,
         );
-        let s = hash("VetKdSigners", &signers)?;
-        let ctx = (
-            p,
-            Bytes::new(&request),
-            sid,
-            use_index,
-            Bytes::new(&s),
-            Bytes::new(&decision),
-        );
         Ok(Self {
             root: hash("PairRoot", &p)?,
-            session: hash("PairSession", &ctx)?,
-            mask: hash("PairMaskCommit", &ctx)?,
-            stream: hash("PairMask", &ctx)?,
-            salt: hash("PairSalt", &ctx)?,
         })
-    }
-
-    pub(crate) fn at(
-        d: &crate::threshold::VetKdDecision,
-        ab: (u32, u32),
-        version: u64,
-    ) -> Result<Self, String> {
-        let c = &d.attempt.order;
-        let epoch = d.attempt.exec_epoch;
-        Self::from_context(
-            &c.chain_id,
-            *c.key_id,
-            epoch,
-            ab,
-            version,
-            *c.request_digest,
-            d.session_id,
-            d.use_index,
-            &d.signers,
-            hash("VetKdDecision", d)?,
-        )
-    }
-
-    pub(crate) fn resolve(
-        &self,
-        root: Hash,
-        session_seed: Hash,
-        proof: &[u8],
-    ) -> Result<Hash, String> {
-        pair::PairStatement {
-            root_context: self.root,
-            session_context: self.session,
-            root,
-            session_seed,
-        }
-        .verify(proof)?;
-        let o = self.opening(&session_seed);
-        pair::mask_commitment(&self.mask, &o.coeffs, &o.salt)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn example(&self, k: Hash) -> (Hash, Hash, Vec<u8>) {
-        let root = pair::derive(&self.root, &k);
-        let session_seed = pair::derive(&self.session, &k);
-        let proof = pair::PairStatement {
-            root_context: self.root,
-            session_context: self.session,
-            root,
-            session_seed,
-        }
-        .prove(&k)
-        .unwrap();
-        (root, session_seed, proof)
-    }
-
-    fn opening(&self, k: &Hash) -> Opening {
-        let stream = |d: &Hash| {
-            let mut shake = Shake256::default();
-            shake.update(d);
-            shake.update(k);
-            shake.finalize_xof()
-        };
-        let mut salt = [0; 32];
-        stream(&self.salt).read(&mut salt);
-        let mut xof = stream(&self.stream);
-        let mut coeffs = Vec::with_capacity(MP12_N);
-        while coeffs.len() < MP12_N {
-            let mut w = [0u8; 4];
-            xof.read(&mut w);
-            let v = u32::from_le_bytes(w) & 0x3FFF_FFFF;
-            if v < Q_MP12 {
-                coeffs.push(v as u64);
-            }
-        }
-        Opening { coeffs, salt }
     }
 }
 
@@ -538,22 +461,8 @@ impl Session<'_> {
         Ok(())
     }
 
-    pub fn verify_disputed_mask(
-        &self,
-        a: u32,
-        b: u32,
-        root: Hash,
-        seed: Hash,
-        proof: &[u8],
-    ) -> Result<Hash, String> {
-        self.dispute_statement(a, b, root, seed)?.verify(proof)?;
-        let pair = self.pair(a, b)?;
-        let opening = pair.opening(&seed);
-        pair::mask_commitment(&pair.mask, &opening.coeffs, &opening.salt)
-    }
-
     fn share_input(&self) -> Result<ShareInput, String> {
-        if !(2..=31).contains(&self.signers.len())
+        if !(2..=MAX_VETKD_THRESHOLD).contains(&self.signers.len())
             || self.signers.windows(2).any(|w| w[0] >= w[1])
             || self.signers[0] == 0
             || self.sid >> 56 >= 5
@@ -567,6 +476,7 @@ impl Session<'_> {
         if self.scope.is_empty() || self.identity.is_empty() {
             return Err("empty vetKD scope or identity".into());
         }
+        vetkd_verify_scope_chain(self.chain, self.scope)?;
         if let Some(ct) = self.ct {
             ct.validate_structure(self.scope, self.identity)?;
         }
@@ -613,7 +523,16 @@ impl Session<'_> {
         if rep.perturbation_pool.is_empty() {
             return Err("empty perturbation pool".into());
         }
-        let slot_id = (self.use_index - 1) % (rep.perturbation_pool.len() as u64);
+        let slot_id = self
+            .use_index
+            .checked_sub(1)
+            .ok_or_else(|| "invalid zero vetKD use_index".to_string())?;
+        if !rep.perturbation_pool.contains_key(&slot_id) {
+            return Err(format!(
+                "VETKD_PERTURBATION_POOL_EXHAUSTED: slot_id={slot_id} unavailable (pool_len={})",
+                rep.perturbation_pool.len()
+            ));
+        }
         let root_com = rep.public_anchor.anchor_commitment(self.epoch, id)?;
 
         let (enc_sh, anchor_opening, aux0_com, quot_com, proof) =
@@ -630,20 +549,11 @@ impl Session<'_> {
                 rng,
             )?;
 
-        let mut commitments = Vec::with_capacity(2 + self.signers.len());
-        commitments.push(ByteArray::new(root_com));
-        commitments.push(ByteArray::new(aux0_com));
-        commitments.push(ByteArray::new(quot_com));
-        for j in self.peers(id) {
-            let pair = self.pair(id, j)?;
-            let k = Zeroizing::new(pair::derive(
-                &pair.session,
-                rep.prf_book.peer_seed(j).ok_or("missing pair seed")?,
-            ));
-            let o = pair.opening(&k);
-            let m_com = pair::mask_commitment(&pair.mask, &o.coeffs, &o.salt)?;
-            commitments.push(ByteArray::new(m_com));
-        }
+        let commitments = vec![
+            ByteArray::new(root_com),
+            ByteArray::new(aux0_com),
+            ByteArray::new(quot_com),
+        ];
 
         let mut c = Contribution {
             node: id,
@@ -675,8 +585,7 @@ impl Session<'_> {
         {
             return Err("wrong contribution set".into());
         }
-        let expected_comms = 2 + self.signers.len();
-        let mut h = BTreeMap::new();
+        let expected_comms = 3;
         let mut u_sum = vec![PolyMp12::ZERO; VETKD_K_TPK];
         let mut v_sum = vec![PolyMp12::ZERO; VETKD_TPK_COLS];
 
@@ -694,15 +603,6 @@ impl Session<'_> {
                 &c.signature,
                 auth.get(&c.node).ok_or("unknown contributor")?,
             )?;
-            for (m, j) in self.peers(c.node).enumerate() {
-                let _ = self.pair(c.node, j)?;
-                let mask = c.commitments[3 + m];
-                if c.node < j {
-                    h.insert((c.node, j), mask);
-                } else if h.remove(&(j, c.node)) != Some(mask) {
-                    return Err("pair commitment mismatch".into());
-                }
-            }
             let expected_root = roots.get(&c.node).ok_or("missing share root")?;
             verify_contribution_stark(
                 self.master,
@@ -733,25 +633,6 @@ impl Session<'_> {
             u_sum_packed: ByteBuf::from(pack_poly_slice_mp12_30(&u_sum)),
             v_sum_packed: ByteBuf::from(pack_poly_slice_mp12_30(&v_sum)),
             share_count: shares.len() as u32,
-        })
-    }
-
-    pub fn dispute_statement(
-        &self,
-        a: u32,
-        b: u32,
-        root: Hash,
-        session_seed: Hash,
-    ) -> Result<pair::PairStatement, String> {
-        if a >= b || !self.signers.contains(&a) || !self.signers.contains(&b) {
-            return Err("invalid dispute pair".into());
-        }
-        let pair = self.pair(a, b)?;
-        Ok(pair::PairStatement {
-            root_context: pair.root,
-            session_context: pair.session,
-            root,
-            session_seed,
         })
     }
 }

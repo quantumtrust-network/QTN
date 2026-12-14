@@ -300,6 +300,7 @@ struct JournalIndex {
     materials: BTreeSet<(ThresholdKeySlot, [u8; 32], u64, [u8; 32])>,
     derived: BTreeSet<([u8; 32], u64)>,
     uses: BTreeSet<([u8; 32], u32)>,
+    epoch_slots: BTreeSet<([u8; 32], u64, u32)>,
 }
 impl JournalIndex {
     fn accept(&mut self, f: ConsumedNonceFrame) -> Result<(), String> {
@@ -351,13 +352,18 @@ impl JournalIndex {
                 .materials
                 .insert((f.key_slot, f.key_id, f.epoch, f.binding_digest)),
             VetKdSession => {
+                let Some(slot_id) = f.sub_slot.checked_sub(1) else {
+                    return Err("invalid zero vetKD use_index".into());
+                };
                 if self.derived.contains(&(f.key_id, f.primary_id))
                     || self.uses.contains(&(f.key_id, f.sub_slot))
+                    || self.epoch_slots.contains(&(f.key_id, f.epoch, slot_id))
                 {
                     false
                 } else {
                     self.derived.insert((f.key_id, f.primary_id));
                     self.uses.insert((f.key_id, f.sub_slot));
+                    self.epoch_slots.insert((f.key_id, f.epoch, slot_id));
                     true
                 }
             }

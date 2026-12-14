@@ -141,8 +141,10 @@ impl PublicGenesis {
             || !snapshot.threshold_accounting.ceremonies.is_empty()
             || !snapshot.threshold_accounting.rotation_seq.is_empty()
             || snapshot.committee_epochs.len() != 3
-            || g.anchor.vetkd_mpk.threshold != 9
-            || g.anchor.vetkd_mpk.num_parties != 13
+            || !(2..=qtn_core::pq_vetkd::MAX_VETKD_THRESHOLD)
+                .contains(&g.anchor.vetkd_mpk.threshold)
+            || g.anchor.vetkd_mpk.threshold > g.anchor.vetkd_mpk.num_parties
+            || g.anchor.vetkd_mpk.num_parties > 31
         {
             return Err("invalid fresh genesis state".into());
         }

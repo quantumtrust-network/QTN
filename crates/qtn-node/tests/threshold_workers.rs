@@ -693,14 +693,13 @@ fn exercise(signing: bool) {
             assert!(reason.contains("WAL"), "unexpected retry failure {reason}");
         }
         let mut result = None;
-        for reply in run(
-            &mut workers[4..],
-            &Job::Witness {
-                call_id,
-                decision,
-                shares,
-            },
-        ) {
+        for w in &mut workers[4..] {
+            let stdin = w.0.stdin.as_mut().unwrap();
+            let stdout = w.0.stdout.as_mut().unwrap();
+            let reply = qtn_node::worker_rpc::stream_witness_to_worker(
+                stdout, stdin, call_id, decision, &shares,
+            )
+            .expect("streamed per-contribution witness RPC");
             match reply {
                 Reply::Witness { receipt } => {
                     let combined = result.get_or_insert_with(|| receipt.clone());

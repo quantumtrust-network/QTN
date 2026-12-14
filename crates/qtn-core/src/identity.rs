@@ -17,7 +17,7 @@
 //!   Every other scheme without an authority component (`mailto:`, ...) is rejected.
 
 use crate::account_id::AccountId;
-use crate::mtc_plants::MapRead;
+use crate::mtc_plants::{CertLifecycleStatus, CtCertRecord, Hash256, MapRead};
 use crate::p2p_node::is_safe_dns_name;
 use cbor2::Cbor;
 use serde_bytes::ByteArray;
@@ -197,6 +197,98 @@ pub fn uri_authority_within(uri: &str, validated_dns_names: &[String]) -> bool {
     matches!(classify_identity_uri(uri), Ok(IdentityAuthority::Dns(host)) if validated_dns_names.contains(&host))
 }
 
+/// Authorizes `PQ-vetKD` key extraction under [`crate::pq_vetkd::VetKdIdentityScope::VerifiedDomain`]
+/// identically across both on-chain transactions (`chain_kernel`) and HTTP gateway requests (`acme_server`) (`V02`).
+///
+/// Unlike [`authorize_identity_claim`] (which checks eligibility to *register* a new binding),
+/// extraction never creates a binding and therefore requires **existing active, non-expired
+/// ownership** or **fresh proof of DNS control**:
+/// - `IdentityAuthority::Account(owner)` (`qtn://<AccountId>/...`): `owner == requester` (no DNS evidence allowed).
+/// - `IdentityAuthority::Opaque` (`urn:`, non-web `did:`): must ALREADY exist in `identities` with
+///   `reg.owner == requester` AND an `Active` `cert_records` entry with `current_height <= rec.expires_at_height`.
+///   Unregistered, expired, revoked, or third-party opaque identities are strictly rejected.
+/// - `IdentityAuthority::Dns(host)` (`scheme://<dns>/...`, `did:web:<dns>`): allowed either when
+///   `identities` holds an `Active`, non-expired (`current_height <= rec.expires_at_height`) binding
+///   owned by `requester` (with `!has_extra_dns_evidence`), OR when `prove_fresh_dns(host)` succeeds.
+pub fn authorize_vetkd_verified_domain_extraction<RI, RC>(
+    identities: &RI,
+    cert_records: &RC,
+    uri: &str,
+    requester: AccountId,
+    current_height: u64,
+    has_extra_dns_evidence: bool,
+    prove_fresh_dns: impl FnOnce(&str) -> Result<(), String>,
+) -> Result<IdentityAuthority, String>
+where
+    RI: MapRead<String, IdentityRegistration>,
+    RC: MapRead<Hash256, CtCertRecord>,
+{
+    let authority = classify_identity_uri(uri)?;
+    let active_unexpired_owned = match identities.map_get(uri) {
+        Some(reg) if reg.owner == requester => cert_records.map_get(&*reg.record_key).is_some_and(
+            |rec| {
+                rec.status == CertLifecycleStatus::Active
+                    && current_height <= rec.expires_at_height
+            },
+        ),
+        _ => false,
+    };
+
+    match &authority {
+        IdentityAuthority::Account(owner) => {
+            if has_extra_dns_evidence {
+                return Err(
+                    "VETKD_UNEXPECTED_DACME_EVIDENCE: account-scoped qtn:// URI does not accept DNS attestations"
+                        .into(),
+                );
+            }
+            if *owner != requester {
+                return Err(format!(
+                    "IDENTITY_ACCOUNT_SCOPE_MISMATCH: '{}' belongs to account {}",
+                    uri, owner
+                ));
+            }
+        }
+        IdentityAuthority::Opaque => {
+            if has_extra_dns_evidence {
+                return Err(
+                    "VETKD_UNEXPECTED_DACME_EVIDENCE: opaque URI does not accept DNS attestations"
+                        .into(),
+                );
+            }
+            let Some(reg) = identities.map_get(uri) else {
+                return Err(format!(
+                    "VETKD_UNREGISTERED_IDENTITY: '{}' has no active on-chain identity binding",
+                    uri
+                ));
+            };
+            if reg.owner != requester {
+                return Err(format!(
+                    "IDENTITY_OWNED_BY_ANOTHER_ACCOUNT: '{}' is registered to {}",
+                    uri, reg.owner
+                ));
+            }
+            if !active_unexpired_owned {
+                return Err(format!(
+                    "VETKD_INACTIVE_OR_EXPIRED_IDENTITY: '{}' binding is revoked or expired at height {}",
+                    uri, current_height
+                ));
+            }
+        }
+        IdentityAuthority::Dns(host) => {
+            if !(active_unexpired_owned && !has_extra_dns_evidence) {
+                prove_fresh_dns(host).map_err(|e| {
+                    format!(
+                        "IDENTITY_DNS_PROOF_REQUIRED: active unexpired binding or fresh DNS proof required for '{}': {}",
+                        host, e
+                    )
+                })?;
+            }
+        }
+    }
+    Ok(authority)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -293,5 +385,161 @@ mod tests {
             "spiffe://quantumtrust.network/agent",
             &["gw-1.dmsg.net".to_string()]
         ));
+    }
+
+    #[test]
+    fn vetkd_verified_domain_extraction_rejects_unregistered_expired_revoked_and_foreign_bindings() {
+        use serde_bytes::ByteBuf;
+
+        let alice = AccountId::from_bytes([10u8; 16]);
+        let mallory = AccountId::from_bytes([20u8; 16]);
+        let mut reg = IdentityRegistry::new();
+        let mut certs: BTreeMap<Hash256, CtCertRecord> = BTreeMap::new();
+
+        // 1. Unregistered `urn:` and non-web `did:` MUST be rejected (`V02`)!
+        for uri in ["urn:qtn:service:vault", "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK"] {
+            let err = authorize_vetkd_verified_domain_extraction(
+                &reg,
+                &certs,
+                uri,
+                alice,
+                100,
+                false,
+                |_| Ok(()),
+            )
+            .unwrap_err();
+            assert!(err.contains("VETKD_UNREGISTERED_IDENTITY"), "{err}");
+        }
+
+        // 2. Active unexpired `urn:` binding succeeds for owner, fails for other account, fails after expiry or revocation!
+        let k_urn = [0x11u8; 32];
+        reg.insert(
+            "urn:qtn:service:vault".into(),
+            IdentityRegistration {
+                owner: alice,
+                record_key: ByteArray::new(k_urn),
+                registered_height: 10,
+                updated_height: 10,
+            },
+        );
+        certs.insert(
+            k_urn,
+            CtCertRecord {
+                serial_bytes: ByteBuf::from(vec![1]),
+                subject_dn: "CN=vault".into(),
+                spki_sha256: ByteArray::new([0xAA; 32]),
+                logged_at_height: 10,
+                updated_at_height: 10,
+                expires_at_height: 200,
+                status: CertLifecycleStatus::Active,
+            },
+        );
+        assert!(authorize_vetkd_verified_domain_extraction(
+            &reg,
+            &certs,
+            "urn:qtn:service:vault",
+            alice,
+            200,
+            false,
+            |_| Err("no dns".into()),
+        )
+        .is_ok());
+        // Foreign caller rejected:
+        assert!(authorize_vetkd_verified_domain_extraction(
+            &reg,
+            &certs,
+            "urn:qtn:service:vault",
+            mallory,
+            100,
+            false,
+            |_| Ok(()),
+        )
+        .unwrap_err()
+        .contains("IDENTITY_OWNED_BY_ANOTHER_ACCOUNT"));
+        // Expired at height 201 rejected!
+        assert!(authorize_vetkd_verified_domain_extraction(
+            &reg,
+            &certs,
+            "urn:qtn:service:vault",
+            alice,
+            201,
+            false,
+            |_| Ok(()),
+        )
+        .unwrap_err()
+        .contains("VETKD_INACTIVE_OR_EXPIRED_IDENTITY"));
+        // Revoked record rejected even before height 200!
+        certs.get_mut(&k_urn).unwrap().status = CertLifecycleStatus::Revoked { reason_code: 4 };
+        assert!(authorize_vetkd_verified_domain_extraction(
+            &reg,
+            &certs,
+            "urn:qtn:service:vault",
+            alice,
+            150,
+            false,
+            |_| Ok(()),
+        )
+        .unwrap_err()
+        .contains("VETKD_INACTIVE_OR_EXPIRED_IDENTITY"));
+
+        // 3. DNS URI: active unexpired binding succeeds without fresh DNS; once expired or re-bound to mallory, requires fresh DNS!
+        let k_dns = [0x22u8; 32];
+        reg.insert(
+            "https://api.bank.example/v1".into(),
+            IdentityRegistration {
+                owner: alice,
+                record_key: ByteArray::new(k_dns),
+                registered_height: 50,
+                updated_height: 50,
+            },
+        );
+        certs.insert(
+            k_dns,
+            CtCertRecord {
+                serial_bytes: ByteBuf::from(vec![2]),
+                subject_dn: "CN=api.bank.example".into(),
+                spki_sha256: ByteArray::new([0xBB; 32]),
+                logged_at_height: 50,
+                updated_at_height: 50,
+                expires_at_height: 300,
+                status: CertLifecycleStatus::Active,
+            },
+        );
+        assert!(authorize_vetkd_verified_domain_extraction(
+            &reg,
+            &certs,
+            "https://api.bank.example/v1",
+            alice,
+            300,
+            false,
+            |_| Err("no fresh dns".into()),
+        )
+        .is_ok());
+        // Expired at 301 without fresh DNS -> rejected!
+        assert!(authorize_vetkd_verified_domain_extraction(
+            &reg,
+            &certs,
+            "https://api.bank.example/v1",
+            alice,
+            301,
+            false,
+            |_| Err("no fresh dns".into()),
+        )
+        .unwrap_err()
+        .contains("IDENTITY_DNS_PROOF_REQUIRED"));
+        // Fresh DNS proof succeeds even after expiry or domain transfer to mallory:
+        assert!(authorize_vetkd_verified_domain_extraction(
+            &reg,
+            &certs,
+            "https://api.bank.example/v1",
+            mallory,
+            301,
+            true,
+            |h| {
+                assert_eq!(h, "api.bank.example");
+                Ok(())
+            },
+        )
+        .is_ok());
     }
 }

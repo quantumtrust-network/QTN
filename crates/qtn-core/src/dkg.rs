@@ -173,6 +173,7 @@ pub fn run_distributed_keygen_for_ids<R: Rng>(
     if node_ids[0] == 0 || node_ids.windows(2).any(|w| w[0] >= w[1]) {
         return Err("node_ids must be strictly increasing and > 0".into());
     }
+    crate::shamir::validate_signer_set(node_ids, num_parties)?;
 
     let mut rho = [0u8; 32];
     rng.fill(&mut rho);

@@ -309,9 +309,13 @@ def verify_vetkd_mp12_noise_and_trapdoor_leakage() -> bool:
     sigma_ibe_noise = math.sqrt(var_inner + var_cv)
     ibe_sigma_margin = (Q_MP12 / 4.0) / sigma_ibe_noise
 
-    # 4. Transport Ring-LWE (`Delta = 1536`, `w = 16` sparse ternary secret/error) deterministic bound:
+    # 4. Transport Ring-LWE (`Delta = 1536`, `w = 16` sparse ternary secret/error, `t <= 21` cap `V08`):
+    max_vetkd_t = parse_rust_usize_const("crates/qtn-core/src/pq_vetkd.rs", "MAX_VETKD_THRESHOLD")
+    assert max_vetkd_t == 21, f"MAX_VETKD_THRESHOLD={max_vetkd_t} exceeds verified signal+noise bound"
     worst_tpk_noise_per_replica = 2 * VETKD_TPK_SPARSE_WEIGHT + 1  # 33
-    worst_tpk_noise_t21 = 21 * worst_tpk_noise_per_replica  # 693 < 768 = Delta / 2
+    worst_tpk_noise_t21 = max_vetkd_t * worst_tpk_noise_per_replica  # 693 < 768 = Delta / 2
+    worst_tpk_signal_plus_noise_t21 = max_vetkd_t * VETKD_TPK_DELTA * 16384 + worst_tpk_noise_t21
+    tpk_no_wraparound = worst_tpk_signal_plus_noise_t21 < (Q_MP12 // 2)
     tpk_sparse_entropy_bits = math.log2(math.comb(2048, VETKD_TPK_SPARSE_WEIGHT)) + VETKD_TPK_SPARSE_WEIGHT
 
     # 5. Full-domain `H_id` syndrome collision resistance (`6 * 256` uniform elements mod `Q_MP12`):
@@ -322,7 +326,7 @@ def verify_vetkd_mp12_noise_and_trapdoor_leakage() -> bool:
     print(f"  SampleG Short Basis B_q:    g^T B_q = {g_times_bq}, min Cholesky diag^2 = {min_chol_diag_sq:.2f} (> 0)")
     print(f"  Schur L_R Contraction:      ||E||_2 ~ {spectral_e:.4f} (< 0.50), 8-term binomial err ~ {binom_rel_err:.2e}")
     print(f"  FO-IBE Noise vs Q/4:        sigma = {sigma_ibe_noise:,.0f} vs {Q_MP12 // 4:,} ({ibe_sigma_margin:.2f} sigma > 25.0 sigma)")
-    print(f"  Transport RLWE (t=21 max):  worst noise = {worst_tpk_noise_t21} < Delta/2 = {VETKD_TPK_DELTA // 2} (0% failure)")
+    print(f"  Transport RLWE (t={max_vetkd_t} max):  worst noise = {worst_tpk_noise_t21} < Delta/2 = {VETKD_TPK_DELTA // 2}, max |sig+noise| = {worst_tpk_signal_plus_noise_t21:,} < Q/2 = {Q_MP12 // 2:,}")
     print(f"  Transport Sparse Entropy:   {tpk_sparse_entropy_bits:.2f} bits (>= 128.0 bits)")
     print(f"  H_id Syndrome Birthday Sec: {syndrome_birthday_bits:.1f} bits (>= 128.0 bits)")
 
@@ -334,6 +338,7 @@ def verify_vetkd_mp12_noise_and_trapdoor_leakage() -> bool:
         and binom_rel_err < 1e-5
         and ibe_sigma_margin > 25.0
         and worst_tpk_noise_t21 < (VETKD_TPK_DELTA // 2)
+        and tpk_no_wraparound
         and tpk_sparse_entropy_bits >= 128.0
         and syndrome_birthday_bits >= 128.0
     )

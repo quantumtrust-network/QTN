@@ -32,9 +32,9 @@
 
 use crate::dkg::{PqKeyTranscript, ReplicaState};
 use crate::pq_vetkd::{
-    aggregate_encrypted_vetkd_shares, replica_derive_encrypted_vetkd_share_optional_ct,
-    AggregatedEncryptedVetKdShare, PqTransportPublicKey, PqVetKdCiphertext,
-    ReplicaEncryptedVetKdShare, ReplicaVetKdShare,
+    aggregate_encrypted_vetkd_shares, replica_derive_and_prove_standalone_vetkd_share_at_slot,
+    verify_replica_vetkd_share_proof, AggregatedEncryptedVetKdShare, PqTransportPublicKey,
+    PqVetKdCiphertext, ReplicaEncryptedVetKdShare, ReplicaVetKdShare, VetKdIbeMasterPublicKeyV3,
 };
 use crate::ring::{os_seeded_rng, Poly, L, PK_BYTES, Q, SIG_BYTES, W1_BYTES};
 use crate::shamir::{signer_set_digest, validate_signer_set, NodeId};
@@ -53,7 +53,7 @@ use serde_bytes::{ByteArray, ByteBuf};
 use sha3::{Digest as Sha3Digest, Sha3_256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -977,6 +977,9 @@ pub enum P2pRpcRequest {
         ciphertext: Option<PqVetKdCiphertext>,
         #[cbor(key = 18)]
         tpk: PqTransportPublicKey,
+        #[cbor(key = 19)]
+        #[serde(default)]
+        slot_id: u64,
     },
     GetHealth,
 }
@@ -1680,27 +1683,124 @@ pub fn system_dns_resolver() -> Option<String> {
     })
 }
 
-fn load_wal_tombstones(path: &PathBuf) -> (BTreeSet<u64>, BTreeSet<u64>) {
+/// Strictly loads and validates a replica's append-only WAL tombstones (`T10`, `V01`).
+///
+/// Distinguishes first-boot missing files (`ErrorKind::NotFound` -> empty sets) from permission,
+/// I/O, truncation (missing trailing `\n`), or record-syntax errors, which all fail closed with
+/// `Err(...)` so a replica with an incomplete or corrupt tombstone table NEVER starts serving.
+pub fn load_wal_tombstones(
+    path: &PathBuf,
+) -> Result<(BTreeSet<u64>, BTreeSet<u64>, BTreeSet<(u64, u64)>), String> {
+    let raw = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((BTreeSet::new(), BTreeSet::new(), BTreeSet::new()));
+        }
+        Err(e) => {
+            return Err(format!(
+                "WAL_RECOVERY_FAILED: cannot read {}: {}",
+                path.display(),
+                e
+            ));
+        }
+    };
+    if raw.is_empty() {
+        return Ok((BTreeSet::new(), BTreeSet::new(), BTreeSet::new()));
+    }
+    if !raw.ends_with(b"\n") {
+        return Err(format!(
+            "WAL_TRUNCATED_RECORD: {} missing trailing newline",
+            path.display()
+        ));
+    }
+    let text = std::str::from_utf8(&raw).map_err(|e| {
+        format!(
+            "WAL_CORRUPT_UTF8: {} contains invalid UTF-8: {}",
+            path.display(),
+            e
+        )
+    })?;
+
     let mut bundles = BTreeSet::new();
     let mut vetkd_sessions = BTreeSet::new();
-    if let Ok(file) = File::open(path) {
-        for line in BufReader::new(file).lines().map_while(Result::ok) {
-            if let Some(rest) = line.strip_prefix("B:") {
-                let id_part = rest.split(':').next().unwrap_or(rest);
-                if let Ok(id) = id_part.trim().parse::<u64>() {
-                    bundles.insert(id);
-                }
-            } else if let Some(rest) = line.strip_prefix("V:") {
-                if let Ok(sid) = rest.trim().parse::<u64>() {
-                    vetkd_sessions.insert(sid);
-                }
-            }
+    let mut vetkd_slots = BTreeSet::new();
+    for (idx, raw_line) in text.split('\n').enumerate() {
+        // The final element after trailing `\n` is empty.
+        if idx + 1 == text.split('\n').count() && raw_line.is_empty() {
+            break;
+        }
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let line_no = idx + 1;
+        if let Some(rest) = line.strip_prefix("B:") {
+            let parts: Vec<&str> = rest.split(':').collect();
+            let valid = match parts.as_slice() {
+                [bid] => bid.parse::<u64>().ok(),
+                [bid, "S", slot] if slot.parse::<usize>().is_ok() => bid.parse::<u64>().ok(),
+                _ => None,
+            };
+            let Some(id) = valid else {
+                return Err(format!(
+                    "WAL_CORRUPT_RECORD: {}:{} malformed bundle tombstone '{}'",
+                    path.display(),
+                    line_no,
+                    line
+                ));
+            };
+            bundles.insert(id);
+        } else if let Some(rest) = line.strip_prefix("VS:") {
+            let Some((ep_s, sl_s)) = rest.split_once(':') else {
+                return Err(format!(
+                    "WAL_CORRUPT_RECORD: {}:{} malformed vetKD slot tombstone '{}'",
+                    path.display(),
+                    line_no,
+                    line
+                ));
+            };
+            let (Ok(ep), Ok(sl)) = (ep_s.parse::<u64>(), sl_s.parse::<u64>()) else {
+                return Err(format!(
+                    "WAL_CORRUPT_RECORD: {}:{} non-integer vetKD slot tombstone '{}'",
+                    path.display(),
+                    line_no,
+                    line
+                ));
+            };
+            vetkd_slots.insert((ep, sl));
+        } else if let Some(rest) = line.strip_prefix("V:") {
+            let Ok(sid) = rest.parse::<u64>() else {
+                return Err(format!(
+                    "WAL_CORRUPT_RECORD: {}:{} non-integer vetKD session tombstone '{}'",
+                    path.display(),
+                    line_no,
+                    line
+                ));
+            };
+            vetkd_sessions.insert(sid);
+        } else {
+            return Err(format!(
+                "WAL_CORRUPT_RECORD: {}:{} unrecognized record '{}'",
+                path.display(),
+                line_no,
+                line
+            ));
         }
     }
-    (bundles, vetkd_sessions)
+    Ok((bundles, vetkd_sessions, vetkd_slots))
 }
 
 fn append_wal_tombstone(path: &PathBuf, entry: &str) -> Result<(), String> {
+    if entry.is_empty() || entry.contains('\n') || entry.contains('\r') {
+        return Err("WAL entry must be single-line non-empty ASCII".into());
+    }
+    let newly_created = match std::fs::metadata(path) {
+        Ok(meta) => {
+            if !meta.is_file() {
+                return Err(format!("WAL path {} is not a regular file", path.display()));
+            }
+            false
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(e) => return Err(format!("WAL stat failed: {}", e)),
+    };
     let mut file = OpenOptions::new()
         .create(true)
         .append(true)
@@ -1708,7 +1808,19 @@ fn append_wal_tombstone(path: &PathBuf, entry: &str) -> Result<(), String> {
         .map_err(|e| format!("WAL open failed: {}", e))?;
     writeln!(file, "{}", entry).map_err(|e| format!("WAL write failed: {}", e))?;
     file.sync_all()
-        .map_err(|e| format!("WAL fsync failed: {}", e))
+        .map_err(|e| format!("WAL fsync failed: {}", e))?;
+    #[cfg(unix)]
+    if newly_created {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let dir = File::open(parent)
+                    .map_err(|e| format!("WAL parent dir open failed: {}", e))?;
+                dir.sync_all()
+                    .map_err(|e| format!("WAL parent dir fsync failed: {}", e))?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Hard cap on vetKD derivations a replica serves under one key share (counted from the
@@ -1781,6 +1893,7 @@ struct ReplicaVault {
     active_slot_session: Option<ActiveSlotSession>,
     consumed_bundle_ids: BTreeSet<u64>,
     consumed_vetkd_sessions: BTreeSet<u64>,
+    consumed_vetkd_slots: BTreeSet<(u64, u64)>,
     rpc_nonces: RpcNonceWindow,
     tombstone_wal_path: Option<PathBuf>,
     rng: ChaCha20Rng,
@@ -1835,8 +1948,36 @@ pub fn spawn_replica_tcp_daemon_on(
     coordinator_pk_bytes: [u8; PK_BYTES],
     tombstone_wal_path: Option<PathBuf>,
 ) -> (SocketAddr, [u8; PK_BYTES]) {
-    let listener = TcpListener::bind(bind_addr).expect("bind replica TCP socket");
-    let listen_addr = listener.local_addr().unwrap();
+    try_spawn_replica_tcp_daemon_on(
+        bind_addr,
+        transcript,
+        replica_state,
+        vetkd_share,
+        coordinator_pk_bytes,
+        tombstone_wal_path,
+    )
+    .expect("spawn replica TCP daemon with intact WAL")
+}
+
+/// Fallible replica startup that refuses to serve if an existing WAL is unreadable, truncated,
+/// or contains corrupt tombstone records (`T10`).
+pub fn try_spawn_replica_tcp_daemon_on(
+    bind_addr: &str,
+    transcript: PqKeyTranscript,
+    replica_state: ReplicaState,
+    vetkd_share: Option<ReplicaVetKdShare>,
+    coordinator_pk_bytes: [u8; PK_BYTES],
+    tombstone_wal_path: Option<PathBuf>,
+) -> Result<(SocketAddr, [u8; PK_BYTES]), String> {
+    let (consumed_bundle_ids, consumed_vetkd_sessions, consumed_vetkd_slots) =
+        match tombstone_wal_path.as_ref() {
+            Some(p) => load_wal_tombstones(p)?,
+            None => (BTreeSet::new(), BTreeSet::new(), BTreeSet::new()),
+        };
+
+    let listener =
+        TcpListener::bind(bind_addr).map_err(|e| format!("bind replica TCP socket: {e}"))?;
+    let listen_addr = listener.local_addr().map_err(|e| e.to_string())?;
     let node_id = replica_state.node_id;
 
     let (auth_pk, auth_sk) =
@@ -1844,22 +1985,19 @@ pub fn spawn_replica_tcp_daemon_on(
     let auth_pk_bytes = auth_pk.into_bytes();
     let auth_sk_bytes = auth_sk.into_bytes();
 
-    let (consumed_bundle_ids, consumed_vetkd_sessions) = tombstone_wal_path
-        .as_ref()
-        .map(load_wal_tombstones)
-        .unwrap_or_default();
-
+    let initial_derivations = consumed_vetkd_sessions.len().max(consumed_vetkd_slots.len()) as u64;
     let vault = Arc::new(Mutex::new(ReplicaVault {
         transcript,
         replica_state,
         vetkd_share,
-        vetkd_derivations: 0,
+        vetkd_derivations: initial_derivations,
         coordinator_pk_bytes,
         node_auth_sk_bytes: auth_sk_bytes,
         nonce_vault: BTreeMap::new(),
         active_slot_session: None,
         consumed_bundle_ids,
         consumed_vetkd_sessions,
+        consumed_vetkd_slots,
         rpc_nonces: RpcNonceWindow::default(),
         tombstone_wal_path,
         rng: os_seeded_rng(),
@@ -2465,6 +2603,7 @@ pub fn spawn_replica_tcp_daemon_on(
                         signer_set,
                         ciphertext,
                         tpk,
+                        slot_id,
                     } => {
                         let mut v = vault_ref.lock().unwrap();
                         if v.consumed_vetkd_sessions.contains(&session_id) {
@@ -2478,40 +2617,62 @@ pub fn spawn_replica_tcp_daemon_on(
                                 MAX_VETKD_DERIVATIONS_PER_KEY
                             ))
                         } else if let Some(vet_sh) = v.vetkd_share.clone() {
-                            match replica_derive_encrypted_vetkd_share_optional_ct(
-                                &vet_sh,
-                                &signer_set,
-                                session_id,
-                                &enforced_scope,
-                                &enforced_identity,
-                                ciphertext.as_ref(),
-                                &tpk,
-                                &mut v.rng,
-                            ) {
-                                Ok(mut enc_sh) => {
-                                    if let Some(ref wal) = v.tombstone_wal_path {
-                                        if let Err(e) =
-                                            append_wal_tombstone(wal, &format!("V:{}", session_id))
-                                        {
-                                            let _ =
-                                                send_frame(&mut stream, &P2pRpcResponse::Error(e));
-                                            return;
-                                        }
+                            if v.consumed_vetkd_slots.contains(&(vet_sh.epoch, slot_id)) {
+                                P2pRpcResponse::Error(format!(
+                                    "SECURITY_ABORT: duplicate vetKD physical perturbation slot ({}, {}) rejected",
+                                    vet_sh.epoch, slot_id
+                                ))
+                            } else if !vet_sh.perturbation_pool.contains_key(&slot_id) {
+                                P2pRpcResponse::Error(format!(
+                                    "VETKD_PERTURBATION_POOL_EXHAUSTED: slot_id={} unavailable (pool_len={})",
+                                    slot_id,
+                                    vet_sh.perturbation_pool.len()
+                                ))
+                            } else {
+                                // Atomically reserve & fsync physical `(epoch, slot_id)` and `session_id`
+                                // BEFORE deriving or releasing any share material (`V01`, `T10`)!
+                                if let Some(ref wal) = v.tombstone_wal_path {
+                                    if let Err(e) = append_wal_tombstone(
+                                        wal,
+                                        &format!("VS:{}:{}", vet_sh.epoch, slot_id),
+                                    )
+                                    .and_then(|_| {
+                                        append_wal_tombstone(wal, &format!("V:{}", session_id))
+                                    }) {
+                                        let _ = send_frame(&mut stream, &P2pRpcResponse::Error(e));
+                                        return;
                                     }
-                                    v.consumed_vetkd_sessions.insert(session_id);
-                                    v.vetkd_derivations += 1;
-                                    let sk =
-                                        ml_dsa_65::PrivateKey::try_from_bytes(v.node_auth_sk_bytes)
-                                            .unwrap();
-                                    let s_bytes =
-                                        enc_sh.signing_bytes(&enforced_scope, &enforced_identity);
-                                    let sig = sk
-                                        .try_sign(&s_bytes, VETKD_SHARE_SIG_CTX)
-                                        .expect("sign vetKD share");
-                                    enc_sh.replica_sig = ByteBuf::from(sig.to_vec());
-                                    P2pRpcResponse::VetKdEncryptedShare(enc_sh)
                                 }
-                                Err(e) => P2pRpcResponse::Error(e),
+                                v.consumed_vetkd_slots.insert((vet_sh.epoch, slot_id));
+                                v.consumed_vetkd_sessions.insert(session_id);
+                                v.vetkd_derivations += 1;
+
+                                match replica_derive_and_prove_standalone_vetkd_share_at_slot(
+                                    &vet_sh,
+                                    &signer_set,
+                                    session_id,
+                                    slot_id,
+                                    &enforced_scope,
+                                    &enforced_identity,
+                                    ciphertext.as_ref(),
+                                    &tpk,
+                                    &mut v.rng,
+                                ) {
+                                    Ok(mut enc_sh) => {
+                                        let sk = ml_dsa_65::PrivateKey::try_from_bytes(
+                                            v.node_auth_sk_bytes,
+                                        )
+                                        .unwrap();
+                                        let s_bytes = enc_sh
+                                            .signing_bytes(&enforced_scope, &enforced_identity);
+                                        let sig = sk
+                                            .try_sign(&s_bytes, VETKD_SHARE_SIG_CTX)
+                                            .expect("sign vetKD share");
+                                        enc_sh.replica_sig = ByteBuf::from(sig.to_vec());
+                                        P2pRpcResponse::VetKdEncryptedShare(enc_sh)
+                                    }
+                                    Err(e) => P2pRpcResponse::Error(e),
+                                }
                             }
                         } else {
                             P2pRpcResponse::Error("PQ-vetKD share not provisioned on replica".into())
@@ -2537,7 +2698,7 @@ pub fn spawn_replica_tcp_daemon_on(
         }
     });
 
-    (listen_addr, auth_pk_bytes)
+    Ok((listen_addr, auth_pk_bytes))
 }
 
 struct ConnGuard(Arc<AtomicUsize>);
@@ -2655,6 +2816,13 @@ pub struct NetworkedP2pCluster {
     pub node_auth_pks: BTreeMap<NodeId, [u8; PK_BYTES]>,
     pub coordinator_sk_bytes: [u8; ml_dsa_65::SK_LEN],
     pub next_rpc_nonce: AtomicU64,
+    /// Monotonically advancing physical one-time `PQ-vetKD` perturbation `slot_id` (`V01`),
+    /// allocated fresh on EVERY attempt and retry so no two sessions or retries ever share a slot.
+    pub next_vetkd_perturb_slot: AtomicU64,
+    #[allow(clippy::type_complexity)]
+    vetkd_verifier_anchor:
+        Mutex<Option<(VetKdIbeMasterPublicKeyV3, u64, BTreeMap<NodeId, [u8; 32]>)>>,
+    faulty_vetkd_shares: Mutex<Vec<(NodeId, String)>>,
     /// Replicas whose last RPC failed at the transport level, with the time of that failure.
     /// Off-consensus liveness hints for signer selection and provisioning only.
     suspected_down: Mutex<BTreeMap<NodeId, Instant>>,
@@ -2677,8 +2845,51 @@ impl NetworkedP2pCluster {
             node_auth_pks,
             coordinator_sk_bytes,
             next_rpc_nonce: AtomicU64::new(1),
+            next_vetkd_perturb_slot: AtomicU64::new(0),
+            vetkd_verifier_anchor: Mutex::new(None),
+            faulty_vetkd_shares: Mutex::new(Vec::new()),
             suspected_down: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    pub fn configure_vetkd_verifier(
+        &self,
+        mpk: VetKdIbeMasterPublicKeyV3,
+        epoch: u64,
+        anchor_commitments: BTreeMap<NodeId, [u8; 32]>,
+        initial_next_slot: u64,
+    ) {
+        *self.vetkd_verifier_anchor.lock().unwrap() = Some((mpk, epoch, anchor_commitments));
+        self.advance_min_vetkd_perturb_slot(initial_next_slot);
+    }
+
+    pub fn advance_min_vetkd_perturb_slot(&self, min_next_slot: u64) {
+        let mut cur = self.next_vetkd_perturb_slot.load(Ordering::Acquire);
+        while cur < min_next_slot {
+            match self.next_vetkd_perturb_slot.compare_exchange_weak(
+                cur,
+                min_next_slot,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    pub fn clone_vetkd_verifier_from(&self, other: &Self) {
+        let snap = other.vetkd_verifier_anchor.lock().unwrap().clone();
+        *self.vetkd_verifier_anchor.lock().unwrap() = snap;
+        self.advance_min_vetkd_perturb_slot(other.next_vetkd_perturb_slot.load(Ordering::Acquire));
+    }
+
+    pub fn take_faulty_vetkd_shares(&self) -> Vec<(NodeId, String)> {
+        core::mem::take(&mut *self.faulty_vetkd_shares.lock().unwrap())
+    }
+
+    fn alloc_vetkd_perturb_slot(&self) -> u64 {
+        self.next_vetkd_perturb_slot.fetch_add(1, Ordering::AcqRel)
     }
 
     fn alloc_nonce(&self) -> u64 {
@@ -3244,7 +3455,33 @@ impl NetworkedP2pCluster {
         ciphertext: Option<&PqVetKdCiphertext>,
         tpk: &PqTransportPublicKey,
     ) -> Result<AggregatedEncryptedVetKdShare, ReplicaRoundError> {
-        let targets = self.round_targets(signer_set)?;
+        let slot_id = self.alloc_vetkd_perturb_slot();
+        self.request_vetkd_aggregated_share_at_slot_optional_ct(
+            session_id,
+            slot_id,
+            enforced_scope,
+            enforced_identity,
+            signer_set,
+            ciphertext,
+            tpk,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn request_vetkd_aggregated_share_at_slot_optional_ct(
+        &self,
+        session_id: u64,
+        slot_id: u64,
+        enforced_scope: &str,
+        enforced_identity: &str,
+        signer_set: &[NodeId],
+        ciphertext: Option<&PqVetKdCiphertext>,
+        tpk: &PqTransportPublicKey,
+    ) -> Result<AggregatedEncryptedVetKdShare, ReplicaRoundError> {
+        let mut sorted_set = signer_set.to_vec();
+        sorted_set.sort_unstable();
+        let targets = self.round_targets(&sorted_set)?;
+        let verifier_cfg = self.vetkd_verifier_anchor.lock().unwrap().clone();
         let outcomes = targets
             .into_par_iter()
             .map(|(expected_id, addr)| {
@@ -3252,9 +3489,10 @@ impl NetworkedP2pCluster {
                     session_id,
                     enforced_scope: enforced_scope.to_string(),
                     enforced_identity: enforced_identity.to_string(),
-                    signer_set: signer_set.to_vec(),
+                    signer_set: sorted_set.clone(),
                     ciphertext: ciphertext.cloned(),
                     tpk: tpk.clone(),
+                    slot_id,
                 };
                 let outcome = match call_p2p_rpc_classified(
                     addr,
@@ -3265,12 +3503,26 @@ impl NetworkedP2pCluster {
                     Err(RpcCallError::Local(e)) => RpcOutcome::LocalFailure(e),
                     Err(RpcCallError::Transport(_)) => RpcOutcome::Unreachable,
                     Err(RpcCallError::Protocol(_)) => RpcOutcome::InvalidResponse,
-                    Ok(P2pRpcResponse::VetKdEncryptedShare(s)) => {
-                        match self.check_vetkd_share(&s, expected_id, session_id, enforced_scope, enforced_identity) {
-                            Ok(()) => RpcOutcome::Answered(s),
-                            Err(_) => RpcOutcome::BadAuthentication,
+                    Ok(P2pRpcResponse::VetKdEncryptedShare(s)) => match self.check_vetkd_share(
+                        &s,
+                        expected_id,
+                        session_id,
+                        slot_id,
+                        &sorted_set,
+                        enforced_scope,
+                        enforced_identity,
+                        tpk,
+                        verifier_cfg.as_ref(),
+                    ) {
+                        Ok(()) => RpcOutcome::Answered(s),
+                        Err(reason) => {
+                            self.faulty_vetkd_shares
+                                .lock()
+                                .unwrap()
+                                .push((expected_id, reason));
+                            RpcOutcome::BadAuthentication
                         }
-                    }
+                    },
                     Ok(P2pRpcResponse::Error(e)) => RpcOutcome::Refused(e),
                     Ok(_) => RpcOutcome::InvalidResponse,
                 };
@@ -3278,22 +3530,28 @@ impl NetworkedP2pCluster {
             })
             .collect();
         let shares = self.settle_round(outcomes)?;
-        aggregate_encrypted_vetkd_shares(&shares, signer_set.len())
+        aggregate_encrypted_vetkd_shares(&shares, sorted_set.len())
             .map_err(ReplicaRoundError::fatal)
     }
 
-    /// Checks that a vetKD share answers this session and carries a valid `ML-DSA-65`
-    /// authentication signature from the replica it claims to come from.
+    /// Checks that a vetKD share answers `(session_id, slot_id)`, carries a valid `ML-DSA-65`
+    /// authentication signature from the replica, AND passes Plonky3 `VetKdExtractShareAir` STARK
+    /// + anchor slot opening verification BEFORE aggregation or fee settlement (`V06`).
+    #[allow(clippy::too_many_arguments)]
     fn check_vetkd_share(
         &self,
         s: &ReplicaEncryptedVetKdShare,
         expected_id: NodeId,
         session_id: u64,
+        slot_id: u64,
+        sorted_signer_set: &[NodeId],
         enforced_scope: &str,
         enforced_identity: &str,
+        tpk: &PqTransportPublicKey,
+        verifier_cfg: Option<&(VetKdIbeMasterPublicKeyV3, u64, BTreeMap<NodeId, [u8; 32]>)>,
     ) -> Result<(), String> {
-        if s.node_id != expected_id || s.session_id != session_id {
-            return Err("vetKD share node_id/session_id mismatch".into());
+        if s.node_id != expected_id || s.session_id != session_id || s.slot_id != slot_id {
+            return Err("vetKD share node_id/session_id/slot_id mismatch".into());
         }
         let pk_bytes = self
             .node_auth_pks
@@ -3312,6 +3570,28 @@ impl NetworkedP2pCluster {
             return Err(format!(
                 "replica #{} vetKD share ML-DSA-65 signature invalid",
                 expected_id
+            ));
+        }
+        if let Some((mpk, epoch, anchor_comms)) = verifier_cfg {
+            let expected_com = anchor_comms
+                .get(&expected_id)
+                .ok_or_else(|| format!("missing vetKD anchor commitment for replica #{expected_id}"))?;
+            verify_replica_vetkd_share_proof(
+                mpk,
+                *epoch,
+                expected_com,
+                sorted_signer_set,
+                session_id,
+                slot_id,
+                enforced_scope,
+                enforced_identity,
+                tpk,
+                s,
+            )
+            .map_err(|e| format!("replica #{expected_id} failed VetKdExtractShareAir proof: {e}"))?;
+        } else if s.stark_proof.is_empty() || s.anchor_opening.is_none() {
+            return Err(format!(
+                "replica #{expected_id} omitted mandatory VetKdExtractShareAir STARK proof"
             ));
         }
         Ok(())
@@ -3633,6 +3913,252 @@ mod tests {
         assert!(bad_mask
             .verify_and_into_native(1, 42, 3, &set, &pk1_bytes)
             .is_err());
+    }
+
+    #[test]
+    fn wal_recovery_fails_closed_on_truncation_corruption_and_permissions_and_enforces_single_use_slots() {
+        use crate::dkg::run_distributed_keygen;
+        use crate::pq_vetkd::{generate_transport_keypair, run_pq_vetkd_dkg_with_ids};
+        use crate::shamir::setup_pairwise_prf_network_for_ids;
+        use rand::SeedableRng;
+
+        let dir = std::env::temp_dir().join(format!(
+            "qtn-wal-t10-v01-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wal_path = dir.join("replica-1.wal");
+
+        // 1. Non-existent WAL -> clean first-boot initialization (`Ok(empty)`).
+        let (b, vs, slots) = load_wal_tombstones(&wal_path).unwrap();
+        assert!(b.is_empty() && vs.is_empty() && slots.is_empty());
+
+        // 2. Valid tombstones round-trip with parent-dir fsync on first creation (`T10`).
+        append_wal_tombstone(&wal_path, "B:11:S:0").unwrap();
+        append_wal_tombstone(&wal_path, "VS:1:0").unwrap();
+        append_wal_tombstone(&wal_path, "V:99").unwrap();
+        let (b, vs, slots) = load_wal_tombstones(&wal_path).unwrap();
+        assert!(b.contains(&11));
+        assert!(vs.contains(&99));
+        assert!(slots.contains(&(1, 0)));
+
+        // 3. Truncated trailing record (no `\n`) MUST fail closed (`T10`).
+        let bad_trunc = dir.join("trunc.wal");
+        std::fs::write(&bad_trunc, b"B:1\nVS:1:2").unwrap();
+        assert!(load_wal_tombstones(&bad_trunc)
+            .unwrap_err()
+            .contains("WAL_TRUNCATED_RECORD"));
+
+        // 4. Malformed line MUST fail closed instead of being skipped (`T10`).
+        let bad_line = dir.join("corrupt.wal");
+        std::fs::write(&bad_line, b"B:1\nCORRUPT_GARBAGE\nV:2\n").unwrap();
+        assert!(load_wal_tombstones(&bad_line)
+            .unwrap_err()
+            .contains("WAL_CORRUPT_RECORD"));
+
+        let mut rng = ChaCha20Rng::seed_from_u64(0x710_0106);
+        let (coord_pk, coord_sk) = ml_dsa_65::KG::keygen_from_seed(&[0x33; 32]);
+        let coord_pk_bytes = coord_pk.into_bytes();
+        let coord_sk_bytes = coord_sk.into_bytes();
+        let (tr, mut reps) = run_distributed_keygen("wal-t10", 2, 3, &mut rng);
+        let rep1 = reps.remove(&1).unwrap();
+
+        // Replica refuses to spawn when WAL is corrupt or unreadable (`T10`):
+        assert!(try_spawn_replica_tcp_daemon_on(
+            "127.0.0.1:0",
+            tr.clone(),
+            rep1.clone(),
+            None,
+            coord_pk_bytes,
+            Some(bad_line.clone()),
+        )
+        .is_err());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let unreadable = dir.join("no-perm.wal");
+            std::fs::write(&unreadable, b"B:1\n").unwrap();
+            std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
+            // Skip permission assertion only if running as root (uid 0 bypasses mode 0000).
+            if std::fs::File::open(&unreadable).is_err() {
+                assert!(load_wal_tombstones(&unreadable)
+                    .unwrap_err()
+                    .contains("WAL_RECOVERY_FAILED"));
+            }
+            let _ = std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o600));
+        }
+
+        // 5. Physical perturbation slot single-use across retries & exhaustion (`V01` + `V06`):
+        //    Pool has ONLY 2 slots (`0` and `1`). After 2 derivations, the 3rd MUST fail closed
+        //    with `VETKD_PERTURBATION_POOL_EXHAUSTED` instead of wrapping modulo 2!
+        let ids = [1u32, 2, 3];
+        let prf = setup_pairwise_prf_network_for_ids(&ids, &mut rng);
+        let (mpk, mut vet_reps) = run_pq_vetkd_dkg_with_ids(1, 2, &ids, 2, &prf, &mut rng).unwrap();
+        let mut addrs = BTreeMap::new();
+        let mut pks = BTreeMap::new();
+        let mut anchors = BTreeMap::new();
+        let (tr2, mut dsa_reps) = run_distributed_keygen("wal-v01", 2, 3, &mut rng);
+        for &id in &ids {
+            let vs = vet_reps.remove(&id).unwrap();
+            anchors.insert(id, vs.public_anchor.anchor_commitment(1, id).unwrap());
+            let wp = dir.join(format!("vet-rep-{id}.wal"));
+            let (sock, apk) = try_spawn_replica_tcp_daemon_on(
+                "127.0.0.1:0",
+                tr2.clone(),
+                dsa_reps.remove(&id).unwrap(),
+                Some(vs),
+                coord_pk_bytes,
+                Some(wp),
+            )
+            .unwrap();
+            addrs.insert(id, sock);
+            pks.insert(id, apk);
+        }
+        let cluster = NetworkedP2pCluster::new(addrs, pks, coord_sk_bytes);
+        cluster.configure_vetkd_verifier(mpk.clone(), 1, anchors, 0);
+        let (tpk, _tsk) = generate_transport_keypair(&mut rng);
+        assert!(cluster
+            .derive_vetkd_with_live_quorum_optional_ct(1, "chain:qtn|s", "id1", 2, None, &tpk)
+            .is_ok());
+        assert!(cluster
+            .derive_vetkd_with_live_quorum_optional_ct(2, "chain:qtn|s", "id2", 2, None, &tpk)
+            .is_ok());
+        // 3rd call (slot_id = 2 >= pool_slots = 2) MUST fail closed with zero modulo wrap-around!
+        let exhausted = cluster
+            .derive_vetkd_with_live_quorum_optional_ct(3, "chain:qtn|s", "id3", 2, None, &tpk)
+            .unwrap_err();
+        assert!(
+            exhausted.contains("VETKD_QUORUM_UNREACHABLE")
+                || exhausted.contains("VETKD_PERTURBATION_POOL_EXHAUSTED"),
+            "expected exhaustion refusal, got: {exhausted}"
+        );
+        // Verify WAL recorded distinct physical slots `VS:1:0` and `VS:1:1`:
+        let (_, _, slots_rep1) = load_wal_tombstones(&dir.join("vet-rep-1.wal")).unwrap();
+        assert_eq!(
+            slots_rep1,
+            BTreeSet::from([(1, 0), (1, 1)]),
+            "each physical perturbation slot must be reserved and used at most once"
+        );
+
+        // 6. Pre-settlement STARK verification (`V06`): a Byzantine replica (#1) returning a
+        //    VALIDLY `ML-DSA-65`-signed `ReplicaEncryptedVetKdShare` with an invalid share/proof
+        //    is caught before aggregation, attributed in `take_faulty_vetkd_shares()`, excluded,
+        //    and retried on a fresh physical `slot_id` across honest replicas `{2, 3}`!
+        let (mpk_b, mut vet_reps_b) =
+            run_pq_vetkd_dkg_with_ids(1, 2, &ids, 4, &prf, &mut rng).unwrap();
+        let (tr_b, mut dsa_reps_b) = run_distributed_keygen("wal-v06", 2, 3, &mut rng);
+        let mut addrs_b = BTreeMap::new();
+        let mut pks_b = BTreeMap::new();
+        let mut anchors_b = BTreeMap::new();
+        for &id in &[2u32, 3u32] {
+            let vs = vet_reps_b.remove(&id).unwrap();
+            anchors_b.insert(id, vs.public_anchor.anchor_commitment(1, id).unwrap());
+            let (sock, apk) = try_spawn_replica_tcp_daemon_on(
+                "127.0.0.1:0",
+                tr_b.clone(),
+                dsa_reps_b.remove(&id).unwrap(),
+                Some(vs),
+                coord_pk_bytes,
+                None,
+            )
+            .unwrap();
+            addrs_b.insert(id, sock);
+            pks_b.insert(id, apk);
+        }
+        // Spawn Byzantine replica #1 with a real ML-DSA-65 signature over garbage share bytes:
+        let vs1 = vet_reps_b.remove(&1).unwrap();
+        anchors_b.insert(1, vs1.public_anchor.anchor_commitment(1, 1).unwrap());
+        let (byz_pk, byz_sk) = ml_dsa_65::KG::keygen_from_seed(&[0x99; 32]);
+        let byz_pk_bytes = byz_pk.into_bytes();
+        let byz_sk_bytes = byz_sk.into_bytes();
+        let byz_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let byz_addr = byz_listener.local_addr().unwrap();
+        thread::spawn(move || {
+            if let Some(Ok(mut stream)) = byz_listener.incoming().next() {
+                let env: AuthenticatedP2pRpcEnvelope = recv_frame(&mut stream).unwrap();
+                let req = env.verify(&coord_pk_bytes).unwrap();
+                if let P2pRpcRequest::DeriveEncryptedVetKdShare {
+                    session_id,
+                    enforced_scope,
+                    enforced_identity,
+                    signer_set,
+                    tpk,
+                    slot_id,
+                    ..
+                } = req
+                {
+                    let mut forged = crate::pq_vetkd::replica_derive_encrypted_vetkd_share_at_slot(
+                        &vs1,
+                        &signer_set,
+                        session_id,
+                        slot_id,
+                        &enforced_scope,
+                        &enforced_identity,
+                        None,
+                        &tpk,
+                        &mut os_seeded_rng(),
+                    )
+                    .unwrap();
+                    // Valid canonical polynomial bytes + valid ML-DSA-65 signature, but invalid/missing STARK proof!
+                    forged.stark_proof = ByteBuf::from(vec![0xDE, 0xAD, 0xBE, 0xEF]);
+                    let sk = ml_dsa_65::PrivateKey::try_from_bytes(byz_sk_bytes).unwrap();
+                    let sig = sk
+                        .try_sign(
+                            &forged.signing_bytes(&enforced_scope, &enforced_identity),
+                            VETKD_SHARE_SIG_CTX,
+                        )
+                        .unwrap();
+                    forged.replica_sig = ByteBuf::from(sig.to_vec());
+                    let _ = send_frame(&mut stream, &P2pRpcResponse::VetKdEncryptedShare(forged));
+                }
+            }
+        });
+        addrs_b.insert(1, byz_addr);
+        pks_b.insert(1, byz_pk_bytes);
+
+        let cluster_b = NetworkedP2pCluster::new(addrs_b, pks_b, coord_sk_bytes);
+        cluster_b.configure_vetkd_verifier(mpk_b.clone(), 1, anchors_b, 0);
+        let (tpk_b, tsk_b) = generate_transport_keypair(&mut rng);
+        let agg_b = cluster_b
+            .derive_vetkd_with_live_quorum_optional_ct(
+                10,
+                "chain:qtn|v06",
+                "alice",
+                2,
+                None,
+                &tpk_b,
+            )
+            .expect("must reject validly-signed forged share from #1 and retry on fresh slot with {2, 3}");
+        let faulty = cluster_b.take_faulty_vetkd_shares();
+        assert_eq!(faulty.len(), 1);
+        assert_eq!(faulty[0].0, 1, "attributable culprit must be replica #1");
+        // Attempt 0 consumed slot 0 (aborted on #1), retry attempt 1 consumed fresh slot 1 (`next == 2`):
+        assert_eq!(
+            cluster_b.next_vetkd_perturb_slot.load(Ordering::Acquire),
+            2,
+            "retry after bad share must advance to a fresh physical perturbation slot"
+        );
+        let sk_recovered = crate::pq_vetkd::client_recover_and_verify_identity_key(
+            &mpk_b,
+            &tsk_b,
+            "chain:qtn|v06",
+            "alice",
+            &agg_b,
+        )
+        .expect("retried honest quorum {2, 3} must produce a valid identity key");
+        let ct_v06 =
+            crate::pq_vetkd::vetkd_ibe_encrypt(&mpk_b, "chain:qtn|v06", "alice", b"v06-ok", &mut rng);
+        assert_eq!(
+            crate::pq_vetkd::vetkd_ibe_decrypt(&mpk_b, &sk_recovered, &ct_v06).unwrap(),
+            b"v06-ok"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

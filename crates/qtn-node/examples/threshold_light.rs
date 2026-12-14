@@ -183,36 +183,26 @@ fn derive_key() -> Check {
     // Verify the protocol 21 dispute derivation under the actual session
     // domain. Keep the reference aggregate and threshold unchanged.
     let set = [1, 2, 4];
-    let versions = BTreeMap::from([((1, 2), 1)]);
-    let mut session = protocol::Session {
-        chain: CHAIN,
-        epoch: 2,
-        sid: 42,
-        use_index: 1,
-        request: [2; 32],
-        decision: [3; 32],
-        signers: &set,
-        master: &new,
+    let anchor1 = rotated[&1].public_anchor.anchor_commitment(2, 1)?;
+    let sh1 = qtn_core::pq_vetkd::replica_derive_and_prove_standalone_vetkd_share_at_slot(
+        &rotated[&1],
+        &set,
+        42,
+        0,
         scope,
         identity,
-        ct: Some(&ct),
-        tpk: &tpk,
-        versions: &versions,
-    };
-    let pair_key = rotated[&1]
-        .prf_book
-        .peer_seed(2)
-        .ok_or("missing peer seed")?;
-    let mut stmt = session.dispute_statement(1, 2, [0; 32], [0; 32])?;
-    stmt.root = derive(&stmt.root_context, pair_key);
-    stmt.session_seed = derive(&stmt.session_context, pair_key);
-    let proof = stmt.prove(pair_key)?;
-    session.verify_disputed_mask(1, 2, stmt.root, stmt.session_seed, &proof)?;
-    session.use_index += 1;
-    assert!(session
-        .verify_disputed_mask(1, 2, stmt.root, stmt.session_seed, &proof)
-        .is_err());
-    println!("Protocol 21 vetKD dispute proof and wrong master-use refusal passed");
+        Some(&ct),
+        &tpk,
+        &mut rng,
+    )?;
+    qtn_core::pq_vetkd::verify_replica_vetkd_share_proof(
+        &new, 2, &anchor1, &set, 42, 0, scope, identity, &tpk, &sh1,
+    )?;
+    assert!(qtn_core::pq_vetkd::verify_replica_vetkd_share_proof(
+        &new, 2, &anchor1, &set, 42, 1, scope, identity, &tpk, &sh1,
+    )
+    .is_err());
+    println!("Protocol 21 vetKD STARK share proof and wrong master-use refusal passed");
     let contributions = set
         .iter()
         .map(|id| {
