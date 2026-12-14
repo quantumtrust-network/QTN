@@ -312,6 +312,7 @@ pub fn build_tbs_certificate_der(params: &TbsCertParams) -> Vec<u8> {
         encode_x509_time(&params.not_after_utc),
     ]);
     let subject = params.subject.to_der();
+    let san_critical = subject == [0x30, 0x00];
     let spki = encode_spki_ml_dsa_65(&params.subject_pk);
 
     let subject_ski = compute_ski_20(&params.subject_pk);
@@ -368,7 +369,7 @@ pub fn build_tbs_certificate_der(params: &TbsCertParams) -> Vec<u8> {
             if !general_names.is_empty() {
                 exts.push(encode_x509_ext(
                     OID_EXT_SAN,
-                    false,
+                    san_critical,
                     &der_seq(&general_names),
                 ));
             }
@@ -388,7 +389,7 @@ pub fn build_tbs_certificate_der(params: &TbsCertParams) -> Vec<u8> {
             if !general_names.is_empty() {
                 exts.push(encode_x509_ext(
                     OID_EXT_SAN,
-                    false,
+                    san_critical,
                     &der_seq(&general_names),
                 ));
             }
@@ -408,7 +409,7 @@ pub fn build_tbs_certificate_der(params: &TbsCertParams) -> Vec<u8> {
             if !general_names.is_empty() {
                 exts.push(encode_x509_ext(
                     OID_EXT_SAN,
-                    false,
+                    san_critical,
                     &der_seq(&general_names),
                 ));
             }
@@ -425,7 +426,7 @@ pub fn build_tbs_certificate_der(params: &TbsCertParams) -> Vec<u8> {
             if !general_names.is_empty() {
                 exts.push(encode_x509_ext(
                     OID_EXT_SAN,
-                    false,
+                    san_critical,
                     &der_seq(&general_names),
                 ));
             }

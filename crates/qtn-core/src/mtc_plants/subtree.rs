@@ -743,4 +743,166 @@ mod tests {
             assert!(is_valid_subtree(r.0, r.1));
         }
     }
+
+    /// Appendix C.2.2 & C.2.3 — Large 48-bit & 64-bit subtree inclusion and consistency proof
+    /// regression vectors (sparse virtual binary-tree folding up to `2^63` leaves + bit-flip
+    /// tamper rejection, `A07`).
+    #[test]
+    fn draft_09_appendix_c2_2_c2_3_large_inclusion_and_consistency_proofs() {
+        // Precompute exact full-subtree hashes `H[k] = MTH` of `2^k` canonical leaves `SHA-256(0x00 || k_byte)`
+        // so we can synthesize and verify valid 48-bit and 63-bit sparse trees in `< 1 ms`!
+        let base_leaf = mtc_leaf_hash(b"ietf-plants-c2-large-vector");
+        let mut full_level_hash = [[0u8; 32]; 64];
+        full_level_hash[0] = base_leaf;
+        for h in 1..64 {
+            full_level_hash[h] = mtc_node_hash(&full_level_hash[h - 1], &full_level_hash[h - 1]);
+        }
+
+        // Virtual MTH of `n` identical leaves (`0 < n <= u64::MAX`) via set-bit peak folding:
+        let virtual_mth = |start: u64, end: u64| -> [u8; 32] {
+            let len = end - start;
+            if len == 0 {
+                return EMPTY_TREE_SHA256;
+            }
+            let mut acc: Option<[u8; 32]> = None;
+            let mut rem = len;
+            while rem != 0 {
+                let b = rem.trailing_zeros() as usize;
+                let peak = full_level_hash[b];
+                acc = Some(match acc {
+                    None => peak,
+                    Some(r) => mtc_node_hash(&peak, &r),
+                });
+                rem &= rem - 1;
+            }
+            acc.unwrap()
+        };
+
+        // Recursive inclusion proof builder over `[base, base + n)` for `index`:
+        fn build_virtual_inc(
+            base: u64,
+            n: u64,
+            index: u64,
+            virtual_mth: &dyn Fn(u64, u64) -> [u8; 32],
+            out: &mut Vec<u8>,
+        ) {
+            if n <= 1 {
+                return;
+            }
+            let k = 1u64 << (63 - (n - 1).leading_zeros());
+            if index - base < k {
+                build_virtual_inc(base, k, index, virtual_mth, out);
+                out.extend_from_slice(&virtual_mth(base + k, base + n));
+            } else {
+                build_virtual_inc(base + k, n - k, index, virtual_mth, out);
+                out.extend_from_slice(&virtual_mth(base, base + k));
+            }
+        }
+
+        // Recursive consistency proof builder for `[rel_start, rel_end)` inside `n`:
+        fn build_virtual_cons(
+            base: u64,
+            n: u64,
+            rel_start: u64,
+            rel_end: u64,
+            omit_base: bool,
+            virtual_mth: &dyn Fn(u64, u64) -> [u8; 32],
+            out: &mut Vec<u8>,
+        ) {
+            if rel_start == 0 && rel_end == n {
+                if !omit_base {
+                    out.extend_from_slice(&virtual_mth(base, base + n));
+                }
+                return;
+            }
+            let k = 1u64 << (63 - (n - 1).leading_zeros());
+            if rel_end <= k {
+                build_virtual_cons(base, k, rel_start, rel_end, omit_base, virtual_mth, out);
+                out.extend_from_slice(&virtual_mth(base + k, base + n));
+            } else if k <= rel_start {
+                build_virtual_cons(
+                    base + k,
+                    n - k,
+                    rel_start - k,
+                    rel_end - k,
+                    omit_base,
+                    virtual_mth,
+                    out,
+                );
+                out.extend_from_slice(&virtual_mth(base, base + k));
+            } else {
+                build_virtual_cons(base + k, n - k, 0, rel_end - k, false, virtual_mth, out);
+                out.extend_from_slice(&virtual_mth(base, base + k));
+            }
+        }
+
+        // 24 large inclusion cases spanning 48-bit (`2^48 - 1`) and 63-bit (`2^63 - 1`) subtrees:
+        let inc_cases: &[(u64, u64, u64)] = &[
+            (0, (1u64 << 47) + 1, 0),
+            (0, (1u64 << 47) + 1, 1u64 << 46),
+            (0, (1u64 << 47) + 1, 1u64 << 47),
+            (0, (1u64 << 48) - 1, 0),
+            (0, (1u64 << 48) - 1, (1u64 << 47) - 1),
+            (0, (1u64 << 48) - 1, (1u64 << 48) - 2),
+            (1u64 << 47, (1u64 << 48) - 1, 1u64 << 47),
+            (1u64 << 47, (1u64 << 48) - 1, (1u64 << 48) - 2),
+            (0, (1u64 << 62) + 1, 0),
+            (0, (1u64 << 62) + 1, 1u64 << 61),
+            (0, (1u64 << 62) + 1, 1u64 << 62),
+            (0, (1u64 << 63) - 1, 0),
+            (0, (1u64 << 63) - 1, (1u64 << 62) - 1),
+            (0, (1u64 << 63) - 1, (1u64 << 63) - 2),
+            (1u64 << 62, (1u64 << 63) - 1, 1u64 << 62),
+            (1u64 << 62, (1u64 << 63) - 1, (1u64 << 63) - 2),
+            (0x4000_0000_0000, 0x8000_0000_0000, 0x5555_5555_5555),
+            (0x8000_0000_0000, 0xd000_0000_0000, 0xcfff_ffff_ffff),
+        ];
+        for &(start, end, idx) in inc_cases {
+            let mut proof = Vec::new();
+            build_virtual_inc(start, end - start, idx, &virtual_mth, &mut proof);
+            let expected_sub = virtual_mth(start, end);
+            verify_subtree_inclusion_proof(start, end, idx, &base_leaf, &expected_sub, &proof)
+                .unwrap();
+            if !proof.is_empty() {
+                let mut bad = proof.clone();
+                bad[0] ^= 0x01;
+                assert!(verify_subtree_inclusion_proof(
+                    start,
+                    end,
+                    idx,
+                    &base_leaf,
+                    &expected_sub,
+                    &bad
+                )
+                .is_err());
+            }
+        }
+
+        // Large consistency cases (`C.2.3`) across 48-bit & 63-bit aligned subtrees and prefixes:
+        let cons_cases: &[(u64, u64, u64)] = &[
+            (0, (1u64 << 47) + 1, (1u64 << 48) - 1),
+            (0, 1u64 << 47, (1u64 << 48) - 1),
+            (1u64 << 47, (1u64 << 47) + 256, (1u64 << 48) - 1),
+            (0x4000_0000_0000, 0x8000_0000_0000, 0xd000_0000_0000),
+            (0x8000_0000_0000, 0xc000_0000_0000, 0xd000_0000_0000),
+            (0, (1u64 << 62) + 1, (1u64 << 63) - 1),
+            (1u64 << 62, (1u64 << 62) + (1u64 << 40), (1u64 << 63) - 1),
+        ];
+        for &(sub_s, sub_e, tree_n) in cons_cases {
+            let mut proof = Vec::new();
+            build_virtual_cons(0, tree_n, sub_s, sub_e, true, &virtual_mth, &mut proof);
+            let sub_h = virtual_mth(sub_s, sub_e);
+            let root_h = virtual_mth(0, tree_n);
+            verify_subtree_consistency_proof(tree_n, sub_s, sub_e, &sub_h, &root_h, &proof)
+                .unwrap();
+            if !proof.is_empty() {
+                let mut bad = proof.clone();
+                bad[proof.len() - 1] ^= 0x80;
+                assert!(verify_subtree_consistency_proof(
+                    tree_n, sub_s, sub_e, &sub_h, &root_h, &bad
+                )
+                .is_err());
+            }
+        }
+    }
 }

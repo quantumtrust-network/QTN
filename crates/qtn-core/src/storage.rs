@@ -1,4 +1,4 @@
-//! Atomic RFC 8949 Canonical CBOR Disk Persistence (`cbor2`, `schema_version = 16`).
+//! Atomic RFC 8949 Canonical CBOR Disk Persistence (`cbor2`, `schema_version = 17`).
 //!
 //! Persists single-host Devnet state across restarts so Root/ICA certificates, Passkey accounts,
 //! `QTN` balances, pure-BME `Gas` balances & rate controller state, delegations, SMT-CT transparency tree,
@@ -28,9 +28,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroize;
 
-/// Clean-Slate V3 (`IETF PLANTS MTC` dual-track tiled logs, offline Module-MP12 `PQ-vetKD`,
-/// KoalaBear STARKs & zero-clone `CertRegistryLedger`). Fresh genesis only.
-pub const STORAGE_SCHEMA_VERSION: u32 = 16;
+/// Clean-Slate V3.1 (`IETF PLANTS MTC` persistent landmarks/generations/checkpoints, isolated
+/// per-replica `0o600` vaults, offline Module-MP12 `PQ-vetKD`, KoalaBear STARKs).
+pub const STORAGE_SCHEMA_VERSION: u32 = 17;
 
 /// `<data_dir>/devnet_keys.cbor` (encoded via `stable_codec::DevnetKeystoreRepr`).
 #[derive(Clone, Debug, PartialEq, Eq)]

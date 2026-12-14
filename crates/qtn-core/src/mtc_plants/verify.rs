@@ -11,7 +11,7 @@
 //!    `extensions` including every secondary SAN and EKU) in `<= 5 µs` on Landmark-Relative MTCs.
 
 use super::{
-    compare_cosigner_ids, decode_mtc_serial, evaluate_subtree_inclusion_proof,
+    compare_cosigner_ids, decode_mtc_serial, encode_mtc_serial, evaluate_subtree_inclusion_proof,
     extract_spki_alg_and_key_bytes, is_valid_subtree, parse_der_positive_u64,
     parse_der_validity_seq, parse_unsigned_mtc_ca_certificate_der, parse_x509_extension_seq,
     read_uint48_be, validate_der_bit_string, verify_cosigned_subtree_signature, CosignedSubtree,
@@ -222,6 +222,11 @@ impl MtcVerifierContext {
         mut revoked_ranges: Vec<RevokedSerialRange>,
     ) -> Result<Self, String> {
         let parsed = parse_unsigned_mtc_ca_certificate_der(ca_cert_der)?;
+        track.validate_ca_id_and_serial_bounds(
+            &parsed.ca_id,
+            parsed.min_serial,
+            parsed.max_serial,
+        )?;
         let enforced_policy = match track {
             MtcCaTrack::TrackAPublicWebPki => MtcCosignerPolicy {
                 require_ca_cosigner: true,
@@ -247,7 +252,11 @@ impl MtcVerifierContext {
             ));
         }
 
+        let ca_pen = super::decode_relative_oid_arcs(parsed.ca_id.as_bytes())?[0];
         let mut trusted_cosigners = BTreeMap::new();
+        let mut seen_public_keys = BTreeSet::new();
+        let mut pen_to_org: BTreeMap<u64, String> = BTreeMap::new();
+        seen_public_keys.insert(parsed.cosigner_public_key.clone());
         // `draft-09` §5.4 & §7.1: CA Cosigner ID is identical to CA ID!
         trusted_cosigners.insert(
             parsed.ca_id.as_bytes().to_vec(),
@@ -263,11 +272,29 @@ impl MtcVerifierContext {
             if mc.is_ca_cosigner || mc.cosigner_id == parsed.ca_id {
                 return Err("MIRROR_COSIGNER_MUST_NOT_COLLIDE_WITH_CA_COSIGNER".into());
             }
-            if mc.operator_org_id.trim().is_empty() || mc.operator_org_id == "__ca_cosigner__" {
+            let mc_pen = super::decode_relative_oid_arcs(mc.cosigner_id.as_bytes())?[0];
+            if mc_pen == ca_pen {
+                return Err("MIRROR_COSIGNER_MUST_NOT_SHARE_CA_ENTERPRISE_PEN".into());
+            }
+            let norm_org = mc.operator_org_id.trim().to_ascii_lowercase();
+            if norm_org.is_empty() || norm_org == "__ca_cosigner__" {
                 return Err("MIRROR_COSIGNER_REQUIRES_DISTINCT_OPERATOR_ORG_ID".into());
             }
             if mc.public_key_bytes.len() != mc.sig_alg.pk_len() {
                 return Err("MIRROR_COSIGNER_INVALID_PK_LEN".into());
+            }
+            if trusted_cosigners.contains_key(mc.cosigner_id.as_bytes()) {
+                return Err("MIRROR_COSIGNER_DUPLICATE_COSIGNER_ID".into());
+            }
+            if !seen_public_keys.insert(mc.public_key_bytes.clone()) {
+                return Err("MIRROR_COSIGNER_DUPLICATE_PUBLIC_KEY".into());
+            }
+            if let Some(prev_org) = pen_to_org.get(&mc_pen) {
+                if prev_org != &norm_org {
+                    return Err("MIRROR_COSIGNER_PEN_OPERATOR_ORG_CONFLICT".into());
+                }
+            } else {
+                pen_to_org.insert(mc_pen, norm_org);
             }
             trusted_cosigners.insert(mc.cosigner_id.as_bytes().to_vec(), mc);
         }
@@ -277,11 +304,30 @@ impl MtcVerifierContext {
             if lm.log_number == 0 || !is_valid_subtree(lm.start, lm.end) {
                 return Err("INVALID_TRUSTED_LANDMARK_SUBTREE".into());
             }
+            if !track.allows_log_number(lm.log_number) {
+                return Err(format!(
+                    "TRUSTED_LANDMARK_LOG_NUMBER_TRACK_MISMATCH: log {} not allowed on {}",
+                    lm.log_number,
+                    track.slug()
+                ));
+            }
             // Landmark 0 (`[0, 0)`, `expiry = 0`) is never active (`draft-09` §6.4.1):
             if lm.landmark_number == 0 || lm.start == lm.end {
                 continue;
             }
-            trusted_subtrees.insert((lm.log_number, lm.start, lm.end), lm);
+            let max_idx_serial = encode_mtc_serial(lm.log_number, lm.end - 1)?;
+            let min_idx_serial = encode_mtc_serial(lm.log_number, lm.start)?;
+            if min_idx_serial < parsed.min_serial || max_idx_serial > parsed.max_serial {
+                return Err("TRUSTED_LANDMARK_SUBTREE_OUTSIDE_CA_SERIAL_BOUNDS".into());
+            }
+            let key = (lm.log_number, lm.start, lm.end);
+            if let Some(prev) = trusted_subtrees.get(&key) {
+                if prev != &lm {
+                    return Err("CONFLICTING_DUPLICATE_TRUSTED_LANDMARK_SUBTREE".into());
+                }
+            } else {
+                trusted_subtrees.insert(key, lm);
+            }
         }
 
         let expected_issuer_dn_tlv = parsed.ca_id.to_pkix_dn_der();
@@ -311,9 +357,23 @@ impl MtcVerifierContext {
         if lm.log_number == 0 || !is_valid_subtree(lm.start, lm.end) {
             return Err("INVALID_TRUSTED_LANDMARK_SUBTREE".into());
         }
+        if !self.track.allows_log_number(lm.log_number) {
+            return Err("TRUSTED_LANDMARK_LOG_NUMBER_TRACK_MISMATCH".into());
+        }
         if lm.landmark_number > 0 && lm.start < lm.end {
-            self.trusted_subtrees
-                .insert((lm.log_number, lm.start, lm.end), lm);
+            let max_idx_serial = encode_mtc_serial(lm.log_number, lm.end - 1)?;
+            let min_idx_serial = encode_mtc_serial(lm.log_number, lm.start)?;
+            if min_idx_serial < self.min_serial || max_idx_serial > self.max_serial {
+                return Err("TRUSTED_LANDMARK_SUBTREE_OUTSIDE_CA_SERIAL_BOUNDS".into());
+            }
+            let key = (lm.log_number, lm.start, lm.end);
+            if let Some(prev) = self.trusted_subtrees.get(&key) {
+                if prev != &lm {
+                    return Err("CONFLICTING_DUPLICATE_TRUSTED_LANDMARK_SUBTREE".into());
+                }
+            } else {
+                self.trusted_subtrees.insert(key, lm);
+            }
         }
         Ok(())
     }
@@ -321,6 +381,11 @@ impl MtcVerifierContext {
     #[inline]
     pub fn is_serial_revoked(&self, serial: u64) -> bool {
         self.revoked_ranges.iter().any(|r| r.contains(serial))
+    }
+
+    #[inline]
+    pub fn trusted_cosigner(&self, cosigner_id_bytes: &[u8]) -> Option<&TrustedCosignerKey> {
+        self.trusted_cosigners.get(cosigner_id_bytes)
     }
 }
 
@@ -530,6 +595,7 @@ fn validate_relative_oid_fast(raw: &[u8]) -> Result<(), MtcVerifyError> {
 /// with zero heap allocations.
 fn validate_leaf_extensions_policy(
     exts_seq: &[u8],
+    subject_is_empty: bool,
     track: MtcCaTrack,
 ) -> Result<(), MtcVerifyError> {
     if exts_seq.is_empty() {
@@ -620,6 +686,11 @@ fn validate_leaf_extensions_policy(
             if saw_san {
                 return Err(MtcVerifyError::PolicyViolation("duplicate SubjectAltName"));
             }
+            if subject_is_empty && !critical {
+                return Err(MtcVerifyError::PolicyViolation(
+                    "RFC 5280 §4.2.1.6: SubjectAltName MUST be critical when Subject is empty",
+                ));
+            }
             saw_san = true;
             let mut sanr = DerReader::new(val_octets);
             let (san_seq, _) = sanr
@@ -672,6 +743,11 @@ fn validate_leaf_extensions_policy(
         }
     }
 
+    if !saw_bc {
+        return Err(MtcVerifyError::PolicyViolation(
+            "leaf MTC MUST contain BasicConstraints (cA = FALSE)",
+        ));
+    }
     if !saw_san {
         return Err(MtcVerifyError::PolicyViolation(
             "leaf MTC MUST contain SubjectAltName",
@@ -836,7 +912,11 @@ pub fn verify_mtc_certificate(
                         "trailing bytes inside extensions [3]",
                     ));
                 }
-                validate_leaf_extensions_policy(exts_seq, ctx.track)?;
+                validate_leaf_extensions_policy(
+                    exts_seq,
+                    subject_tlv == [0x30, 0x00],
+                    ctx.track,
+                )?;
                 saw_extensions = true;
                 last_opt_tag = 0xA3;
             }
@@ -868,6 +948,9 @@ pub fn verify_mtc_certificate(
     // Step 5: Split `serial = (log_number << 48) | index`
     let (log_number, entry_index) =
         decode_mtc_serial(serial).map_err(|_| MtcVerifyError::InvalidSerialLogNumber)?;
+    if !ctx.track.allows_log_number(log_number) {
+        return Err(MtcVerifyError::InvalidSerialLogNumber);
+    }
 
     // Steps 7–9 (Single-Pass `entry_hash` equivalence per `draft-09` §7.2 lines 2776–2817):
     let spki_sha256: [u8; 32] = Sha256::digest(spki_tlv).into();
@@ -1366,8 +1449,20 @@ mod tests {
             Err(MtcVerifyError::CertificateNotYetValid { .. })
         ));
 
-        // 1b. Active certificate against an EXPIRED landmark MUST ALSO BE REJECTED!
+        // 1b. Conflicting duplicate landmark insertion MUST fail closed (`M15`), and an active
+        //     certificate against an EXPIRED landmark MUST ALSO BE REJECTED!
         let mut ctx_expired_lm = ctx.clone();
+        assert!(ctx_expired_lm
+            .upsert_trusted_landmark_subtree(TrustedLandmarkSubtree {
+                log_number: 1,
+                landmark_number: 1,
+                start: 0,
+                end: 16,
+                subtree_hash,
+                expiry_unix: valid_now,
+            })
+            .is_err());
+        ctx_expired_lm.trusted_subtrees.clear();
         ctx_expired_lm
             .upsert_trusted_landmark_subtree(TrustedLandmarkSubtree {
                 log_number: 1,

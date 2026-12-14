@@ -150,6 +150,11 @@ pub struct CertRegistrySnapshot {
     #[cbor(key = 5)]
     #[serde(default)]
     pub mtc_entries: Vec<(u8, ByteBuf)>,
+    /// Full portable multi-generation dual-track MTC store snapshot (landmarks, checkpoints,
+    /// historical rotated logs, and retired serial ranges; `M05`, `S05`).
+    #[cbor(key = 6)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtc_store_state: Option<ByteBuf>,
 }
 
 /// Dual-Track IETF PLANTS MTC & X.509 Certificate Lifecycle Registry with `O(1)` statistics.
@@ -383,6 +388,11 @@ impl CertRegistryLedger {
                 mtc_entries.push((tag, ByteBuf::from(raw.clone())));
             }
         }
+        let mtc_store_state = self
+            .mtc_logs
+            .to_portable_snapshot_bytes()
+            .ok()
+            .map(ByteBuf::from);
         CertRegistrySnapshot {
             block_height: self.block_height,
             expected_root: ByteArray::new(self.root()),
@@ -397,6 +407,7 @@ impl CertRegistryLedger {
                 .map(|(k, v)| (ByteArray::new(*k), v.clone()))
                 .collect(),
             mtc_entries,
+            mtc_store_state,
         }
     }
 
@@ -422,18 +433,22 @@ impl CertRegistryLedger {
             }
             ledger.revocation_dates.insert(key, dt);
         }
-        for (track_tag, entry_bytes) in snap.mtc_entries {
-            let track = match track_tag {
-                1 => MtcCaTrack::TrackAPublicWebPki,
-                2 => MtcCaTrack::TrackBSovereignAgent,
-                other => {
-                    return Err(format!(
-                        "invalid MtcCaTrack tag {other} in CertRegistrySnapshot"
-                    ))
-                }
-            };
-            let entry = MtcLogEntry::decode(&entry_bytes)?;
-            ledger.append_mtc_entry(track, &entry, snap.block_height)?;
+        if let Some(ref store_bytes) = snap.mtc_store_state {
+            ledger.mtc_logs = MtcDualTrackTiledStore::from_portable_snapshot_bytes(store_bytes)?;
+        } else {
+            for (track_tag, entry_bytes) in snap.mtc_entries {
+                let track = match track_tag {
+                    1 => MtcCaTrack::TrackAPublicWebPki,
+                    2 => MtcCaTrack::TrackBSovereignAgent,
+                    other => {
+                        return Err(format!(
+                            "invalid MtcCaTrack tag {other} in CertRegistrySnapshot"
+                        ))
+                    }
+                };
+                let entry = MtcLogEntry::decode(&entry_bytes)?;
+                ledger.append_mtc_entry(track, &entry, snap.block_height)?;
+            }
         }
         ledger.block_height = snap.block_height;
         if ledger.root() != *snap.expected_root {
@@ -1055,17 +1070,25 @@ impl CertRegistryDelta {
         self,
         target: &mut CertRegistryLedger,
     ) -> Result<Vec<(MtcCaTrack, MtcLogEntry)>, String> {
+        let mut track_a_batch = Vec::new();
+        let mut track_b_batch = Vec::new();
         for (track, ref entry) in &self.pending_mtc_entries {
-            target
-                .mtc_logs
-                .append_to_current_log(*track, std::slice::from_ref(entry))?;
+            match track {
+                MtcCaTrack::TrackAPublicWebPki => track_a_batch.push(entry.clone()),
+                MtcCaTrack::TrackBSovereignAgent => track_b_batch.push(entry.clone()),
+            }
         }
+        target
+            .mtc_logs
+            .append_dual_track_atomic(&track_a_batch, &track_b_batch)?;
         self.records.apply(&mut target.records);
         self.revocation_dates.apply(&mut target.revocation_dates);
         target.block_height = self.block_height;
         target.active_count = self.active_count;
         target.revoked_count = self.revoked_count;
-        debug_assert_eq!(target.root(), self.expected_root);
+        if target.root() != self.expected_root {
+            return Err("CERT_REGISTRY_DELTA_ROOT_MISMATCH".into());
+        }
         Ok(self.pending_mtc_entries)
     }
 }

@@ -30,10 +30,13 @@ use qtn_core::chain_kernel::{
 };
 use qtn_core::csr::{parse_x509_cert_serial_and_pk, verify_and_extract_x509_cert_serial_and_pk};
 use qtn_core::light_client::verify_account_proof_json;
+use qtn_core::mtc_plants::tiled_log::MtcCheckpoint;
 use qtn_core::mtc_plants::{
-    verify_mtc_certificate, MtcAuthMode, MtcCaTrack, MtcCosignerPolicy, MtcCosignerSigAlg,
-    MtcVerifierContext, RevokedSerialRange, TrustAnchorId, TrustedCosignerKey,
-    TrustedLandmarkSubtree,
+    extract_mtc_x509_serial_and_mldsa65_pk, is_valid_subtree_in_tree,
+    parse_unsigned_mtc_ca_certificate_der, verify_mtc_certificate,
+    verify_mtc_revocation_status_signature, verify_subtree_consistency_proof, MtcAuthMode,
+    MtcCaTrack, MtcCosignerPolicy, MtcCosignerSigAlg, MtcVerifierContext, RevokedSerialRange,
+    TrustAnchorId, TrustedCosignerKey, TrustedLandmarkSubtree,
 };
 use qtn_core::pq_vetkd::{
     client_decrypt_with_vetkd_share, client_recover_and_verify_identity_key,
@@ -792,9 +795,12 @@ COMMANDS:
       checkpoint [--track track-a|track-b] [--log 1] [--out <checkpoint.txt>]
       landmarks  [--track track-a|track-b] [--log 1] [--out <landmarks.txt>]
 
-  mtc-verify --cert <mtc.pem|der> [--ca <ca.pem|der>] [--cosigners <cosigners.json>] [--track track-a|track-b] [--now <unix>]
+  mtc-verify --cert <mtc.pem|der> --ca <ca.pem|der> --cosigners <cosigners.json> [--revocation-status <status.json>] [--track track-a|track-b] [--now <unix>] [--allow-unpinned] [--allow-missing-revocation]
       Mandatory clock-anchored 12-step IETF PLANTS (`draft-ietf-plants-merkle-tree-certs-09`)
       verifier for both Standalone cosigned MTCs and 0-signature Landmark-Relative MTCs.
+      Requires locally pinned `--ca` and `--cosigners`, verifies `c2sp.org/signed-note` checkpoints
+      & `/consistency` proofs before trusting any Landmark (`§7.4`), and enforces CA-signed fresh
+      revocation & retired-generation status.
 
   vetkd <keygen-tpk|encrypt|extract-key|recover-key|decrypt|derive>
       keygen-tpk  --out-tpk <tpk.cbor> --out-tsk <tsk.cbor>
@@ -887,7 +893,7 @@ fn resolve_cli_vetkd_scope(args: &[String]) -> Result<Option<VetKdIdentityScope>
 }
 
 fn run_mtc_verify_cli(args: &[String], base_url: &str) -> Result<(), String> {
-    let cert_p = get_opt(args, "--cert").ok_or("mtc-verify requires --cert <mtc.pem|der>")?;
+    let cert_p = get_opt_checked(args, "--cert")?.ok_or("mtc-verify requires --cert <mtc.pem|der>")?;
     let cert_der = load_cert_der(&cert_p)?;
     let now_unix: u64 = match get_opt_checked(args, "--now")? {
         Some(s) => s
@@ -895,14 +901,33 @@ fn run_mtc_verify_cli(args: &[String], base_url: &str) -> Result<(), String> {
             .map_err(|_| format!("invalid --now UNIX timestamp '{}'", s))?,
         None => unix_now_secs(),
     };
-    let explicit_track = get_opt(args, "--track")
+    let explicit_track = get_opt_checked(args, "--track")?
         .map(|s| parse_cli_track(&s))
         .transpose()?;
-    let track_for_fetch = explicit_track.unwrap_or(MtcCaTrack::TrackAPublicWebPki);
+    let ca_opt = get_opt_checked(args, "--ca")?;
+    let cosigners_opt = get_opt_checked(args, "--cosigners")?;
+    let allow_unpinned = has_flag(args, "--allow-unpinned");
+    let allow_missing_revocation = has_flag(args, "--allow-missing-revocation");
+    let trust_pinned = ca_opt.is_some() && cosigners_opt.is_some();
+    if !trust_pinned && !allow_unpinned {
+        return Err(
+            "MTC_UNPINNED_TRUST_ANCHORS: pass locally pinned --ca <ca.pem> and --cosigners <cosigners.json> (or pass --allow-unpinned for structural-only inspection)"
+                .into(),
+        );
+    }
 
-    let cosigners_json: Value = match get_opt(args, "--cosigners") {
+    let (cert_serial_u64, _) = extract_mtc_x509_serial_and_mldsa65_pk(&cert_der)?;
+    let cert_log_no = (cert_serial_u64 >> 48) as u16;
+    let inferred_track = if MtcCaTrack::TrackAPublicWebPki.allows_log_number(cert_log_no) {
+        MtcCaTrack::TrackAPublicWebPki
+    } else {
+        MtcCaTrack::TrackBSovereignAgent
+    };
+    let track_for_fetch = explicit_track.unwrap_or(inferred_track);
+
+    let cosigners_json: Value = match &cosigners_opt {
         Some(cp) => {
-            let raw = fs::read(&cp).map_err(|e| format!("read {}: {}", cp, e))?;
+            let raw = fs::read(cp).map_err(|e| format!("read {}: {}", cp, e))?;
             serde_json::from_slice(&raw).map_err(|e| format!("parse {}: {}", cp, e))?
         }
         None => {
@@ -923,8 +948,8 @@ fn run_mtc_verify_cli(args: &[String], base_url: &str) -> Result<(), String> {
         },
     };
 
-    let ca_der = match get_opt(args, "--ca") {
-        Some(ca_p) => load_cert_der(&ca_p)?,
+    let ca_der = match &ca_opt {
+        Some(ca_p) => load_cert_der(ca_p)?,
         None => {
             let url = format!("{}/pki/mtc/{}/ca.pem", base_url, track.slug());
             let r = http_request("GET", &url, None, None, &[])?;
@@ -935,6 +960,7 @@ fn run_mtc_verify_cli(args: &[String], base_url: &str) -> Result<(), String> {
             from_pem(&pem_s)?.1
         }
     };
+    let parsed_ca = parse_unsigned_mtc_ca_certificate_der(&ca_der)?;
 
     let mut mirror_cosigners = Vec::new();
     if let Some(arr) = cosigners_json["mirrorCosigners"].as_array() {
@@ -967,27 +993,30 @@ fn run_mtc_verify_cli(args: &[String], base_url: &str) -> Result<(), String> {
         }
     }
 
-    let mut landmarks = Vec::new();
-    if let Some(arr) = cosigners_json["activeLandmarkSubtrees"].as_array() {
-        for item in arr {
-            let h_hex = item["subtreeHashHex"]
-                .as_str()
-                .ok_or("activeLandmarkSubtrees entry missing subtreeHashHex")?;
-            let subtree_hash: [u8; 32] = hex::decode(h_hex)
-                .map_err(|e| e.to_string())?
-                .try_into()
-                .map_err(|_| "landmark subtreeHashHex must be 32 bytes")?;
-            landmarks.push(TrustedLandmarkSubtree {
-                log_number: item["logNumber"].as_u64().ok_or("missing logNumber")? as u16,
-                landmark_number: item["landmarkNumber"].as_u64().ok_or("missing landmarkNumber")?,
-                start: item["start"].as_u64().ok_or("missing start")?,
-                end: item["end"].as_u64().ok_or("missing end")?,
-                subtree_hash,
-                expiry_unix: item["expiryUnix"].as_u64().ok_or("missing expiryUnix")?,
-            });
+    // Discover C2SP log prefix URL from `--log-prefix`, explicit `--url`, or CA extension `1.3.6.1.4.1.64829.2.2` (`M07`):
+    let explicit_url = get_opt_checked(args, "--url")?;
+    let log_prefix_url = if let Some(lp) = get_opt_checked(args, "--log-prefix")? {
+        lp.trim_end_matches('/').to_string()
+    } else if let Some(ref u) = explicit_url {
+        format!("{}/mtc/{}", u.trim_end_matches('/'), track.slug())
+    } else if let Some(ref ext_prefix) = parsed_ca.log_prefix_url {
+        if ext_prefix.starts_with("http://") || ext_prefix.starts_with("https://") {
+            ext_prefix.trim_end_matches('/').to_string()
+        } else {
+            format!("{}/mtc/{}", base_url.trim_end_matches('/'), track.slug())
         }
-    }
+    } else {
+        format!("{}/mtc/{}", base_url.trim_end_matches('/'), track.slug())
+    };
+    let gateway_base_for_status = if let Some(ref u) = explicit_url {
+        u.trim_end_matches('/').to_string()
+    } else if let Some(stripped) = log_prefix_url.strip_suffix(&format!("/mtc/{}", track.slug())) {
+        stripped.to_string()
+    } else {
+        base_url.trim_end_matches('/').to_string()
+    };
 
+    // Enforce CA-signed fresh revocation & retired-generation status (`M04`):
     let mut revoked_ranges = Vec::new();
     if let Some(rev_s) = get_opt_checked(args, "--revoked-serial")? {
         let serial = rev_s
@@ -995,20 +1024,187 @@ fn run_mtc_verify_cli(args: &[String], base_url: &str) -> Result<(), String> {
             .map_err(|_| format!("invalid --revoked-serial '{}'", rev_s))?;
         revoked_ranges.push(RevokedSerialRange::single(serial));
     }
+    let rev_status_doc: Option<Value> = if let Some(rp) = get_opt_checked(args, "--revocation-status")? {
+        let raw = fs::read(&rp).map_err(|e| format!("read {}: {}", rp, e))?;
+        Some(serde_json::from_slice(&raw).map_err(|e| format!("parse {}: {}", rp, e))?)
+    } else {
+        let status_url = format!(
+            "{}/pki/mtc/{}/cosigners.json",
+            gateway_base_for_status,
+            track.slug()
+        );
+        match http_request("GET", &status_url, None, None, &[]) {
+            Ok(r) if r.status == 200 => {
+                Some(serde_json::from_slice(&r.body).map_err(|e| e.to_string())?)
+            }
+            Ok(r) if allow_missing_revocation => {
+                let _ = r;
+                None
+            }
+            Ok(r) => {
+                return Err(format!(
+                    "MTC_REVOCATION_STATUS_UNAVAILABLE: GET {} returned HTTP {}",
+                    status_url, r.status
+                ));
+            }
+            Err(_) if allow_missing_revocation => None,
+            Err(e) => {
+                return Err(format!(
+                    "MTC_REVOCATION_STATUS_UNAVAILABLE: {} (pass --revocation-status <file> or --allow-missing-revocation)",
+                    e
+                ));
+            }
+        }
+    };
+
+    let mut revocation_verified = false;
+    if let Some(ref sdoc) = rev_status_doc {
+        let sig_hex = sdoc["statusSignatureHex"].as_str().ok_or(
+            "MTC_REVOCATION_STATUS_UNSIGNED: missing statusSignatureHex in revocation status response",
+        )?;
+        let sig_bytes = hex::decode(sig_hex).map_err(|e| format!("bad statusSignatureHex: {e}"))?;
+        let issued_at = sdoc["statusIssuedAtUnix"]
+            .as_u64()
+            .ok_or("missing statusIssuedAtUnix")?;
+        let expires_at = sdoc["statusExpiresAtUnix"]
+            .as_u64()
+            .ok_or("missing statusExpiresAtUnix")?;
+        let cur_log_u64 = sdoc["currentLogNumber"]
+            .as_u64()
+            .ok_or("missing currentLogNumber")?;
+        let cur_log_no =
+            u16::try_from(cur_log_u64).map_err(|_| "currentLogNumber out of u16 range")?;
+        let mut rev_serials = Vec::new();
+        if let Some(arr) = sdoc["revokedSerials"].as_array() {
+            for v in arr {
+                let s = v.as_u64().ok_or("invalid revokedSerials entry")?;
+                rev_serials.push(s);
+            }
+        }
+        let mut ret_ranges = Vec::new();
+        if let Some(arr) = sdoc["retiredSerialRanges"].as_array() {
+            for item in arr {
+                let start_inc = item["startInclusive"]
+                    .as_u64()
+                    .ok_or("missing retiredSerialRanges.startInclusive")?;
+                let end_inc = item["endInclusive"]
+                    .as_u64()
+                    .ok_or("missing retiredSerialRanges.endInclusive")?;
+                if start_inc > end_inc {
+                    return Err("INVALID_RETIRED_SERIAL_RANGE_ORDER".into());
+                }
+                ret_ranges.push(RevokedSerialRange::inclusive(start_inc, end_inc));
+            }
+        }
+        verify_mtc_revocation_status_signature(
+            &parsed_ca.ca_id,
+            parsed_ca.cosigner_alg,
+            &parsed_ca.cosigner_public_key,
+            issued_at,
+            expires_at,
+            cur_log_no,
+            &rev_serials,
+            &ret_ranges,
+            &sig_bytes,
+            now_unix,
+        )?;
+        for s in rev_serials {
+            revoked_ranges.push(RevokedSerialRange::single(s));
+        }
+        revoked_ranges.extend(ret_ranges);
+        revocation_verified = true;
+    }
 
     let policy = match track {
         MtcCaTrack::TrackAPublicWebPki => MtcCosignerPolicy::track_a_cqrp(),
         MtcCaTrack::TrackBSovereignAgent => MtcCosignerPolicy::track_b_default(),
     };
-    let ctx = MtcVerifierContext::from_ca_certificate_der(
+    // Initialize verifier context with ZERO pre-trusted landmarks (`M01`); landmarks are admitted
+    // ONLY after verifying a policy-cosigned `c2sp.org/signed-note` checkpoint AND RFC 9162
+    // consistency proof against that checkpoint root (`PLANTS draft-09` §7.4)!
+    let mut ctx = MtcVerifierContext::from_ca_certificate_der(
         &ca_der,
         track,
         policy,
         track.default_max_lifetime_secs(),
         mirror_cosigners,
-        landmarks,
+        Vec::new(),
         revoked_ranges,
     )?;
+
+    // Attempt `draft-09` §7.4 Landmark discovery & consistency verification against `{log_prefix_url}/{cert_log_no}`:
+    let cp_url = format!("{}/{}/checkpoint", log_prefix_url, cert_log_no);
+    if let Ok(cp_resp) = http_request("GET", &cp_url, None, Some("text/plain"), &[]) {
+        if cp_resp.status == 200 {
+            let cp_text =
+                String::from_utf8(cp_resp.body).map_err(|_| "checkpoint not valid UTF-8")?;
+            let (cp_tree_size, cp_root_hash, _cp_timestamp) =
+                MtcCheckpoint::parse_and_verify_c2sp_signed_note(&cp_text, &ctx, cert_log_no)?;
+            // Fetch candidate landmark subtrees (preferring live status doc, falling back to cosigners_json):
+            let lm_source = rev_status_doc.as_ref().unwrap_or(&cosigners_json);
+            if let Some(arr) = lm_source["activeLandmarkSubtrees"].as_array() {
+                for item in arr {
+                    let raw_log_no = item["logNumber"].as_u64().ok_or("missing logNumber")?;
+                    let lm_log_no = u16::try_from(raw_log_no)
+                        .map_err(|_| format!("landmark logNumber {} exceeds u16::MAX", raw_log_no))?;
+                    if lm_log_no != cert_log_no {
+                        continue;
+                    }
+                    let lm_no = item["landmarkNumber"]
+                        .as_u64()
+                        .ok_or("missing landmarkNumber")?;
+                    let start = item["start"].as_u64().ok_or("missing start")?;
+                    let end = item["end"].as_u64().ok_or("missing end")?;
+                    let expiry_unix = item["expiryUnix"].as_u64().ok_or("missing expiryUnix")?;
+                    let h_hex = item["subtreeHashHex"]
+                        .as_str()
+                        .ok_or("activeLandmarkSubtrees entry missing subtreeHashHex")?;
+                    let subtree_hash: [u8; 32] = hex::decode(h_hex)
+                        .map_err(|e| e.to_string())?
+                        .try_into()
+                        .map_err(|_| "landmark subtreeHashHex must be 32 bytes")?;
+                    if end > cp_tree_size || !is_valid_subtree_in_tree(cp_tree_size, start, end) {
+                        return Err("MTC_LANDMARK_OUTSIDE_VERIFIED_CHECKPOINT_TREE".into());
+                    }
+                    if start == 0 && end == cp_tree_size {
+                        if subtree_hash != cp_root_hash {
+                            return Err("MTC_LANDMARK_ROOT_MISMATCH_WITH_SIGNED_CHECKPOINT".into());
+                        }
+                    } else {
+                        let cons_url = format!(
+                            "{}/{}/consistency?start={}&end={}&new={}",
+                            log_prefix_url, cert_log_no, start, end, cp_tree_size
+                        );
+                        let cons_resp = http_request("GET", &cons_url, None, None, &[])?;
+                        if cons_resp.status != 200 {
+                            return Err(format!(
+                                "MTC_LANDMARK_CONSISTENCY_FETCH_FAILED: HTTP {}",
+                                cons_resp.status
+                            ));
+                        }
+                        verify_subtree_consistency_proof(
+                            cp_tree_size,
+                            start,
+                            end,
+                            &subtree_hash,
+                            &cp_root_hash,
+                            &cons_resp.body,
+                        )
+                        .map_err(|e| format!("MTC_LANDMARK_CONSISTENCY_PROOF_INVALID: {e}"))?;
+                    }
+                    ctx.upsert_trusted_landmark_subtree(TrustedLandmarkSubtree {
+                        log_number: lm_log_no,
+                        landmark_number: lm_no,
+                        start,
+                        end,
+                        subtree_hash,
+                        expiry_unix,
+                    })?;
+                }
+            }
+        }
+    }
+
     let verified = verify_mtc_certificate(&cert_der, &ctx, now_unix)
         .map_err(|e| format!("MTC_VERIFY_FAILED: {}", e))?;
 
@@ -1028,10 +1224,18 @@ fn run_mtc_verify_cli(args: &[String], base_url: &str) -> Result<(), String> {
         }),
     };
 
+    let status_str = if trust_pinned {
+        "VALID"
+    } else {
+        "STRUCTURAL_VALID_UNPINNED"
+    };
     println!(
         "{}",
         serde_json::to_string_pretty(&json!({
-            "status": "VALID",
+            "status": status_str,
+            "trustPinned": trust_pinned,
+            "revocationStatusVerified": revocation_verified,
+            "discoveredLogPrefixUrl": log_prefix_url,
             "standard": "draft-ietf-plants-merkle-tree-certs-09",
             "track": verified.track.slug(),
             "caIdRelOidHex": hex::encode(verified.ca_id.as_bytes()),

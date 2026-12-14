@@ -199,9 +199,25 @@ pub fn write_http_response(
     content_type: &str,
     body: &[u8],
 ) {
+    write_http_response_with_cache(stream, status, reason, content_type, None, body);
+}
+
+/// Writes an HTTP/1.1 response with an optional `Cache-Control` header (`S09`).
+pub fn write_http_response_with_cache(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    content_type: &str,
+    cache_control: Option<&str>,
+    body: &[u8],
+) {
+    let cache_line = cache_control
+        .map(|cc| format!("Cache-Control: {cc}\r\n"))
+        .unwrap_or_default();
     let header = format!(
         "HTTP/1.1 {status} {reason}\r\n\
          Content-Type: {content_type}\r\n\
+         {cache_line}\
          Content-Length: {}\r\n\
          Connection: close\r\n\
          X-QTN-Version: {}\r\n\r\n",
@@ -516,6 +532,7 @@ fn serialize_anchored_mtc_proof_json(anchored: &AnchoredMtcInclusionProof) -> se
         "sibling_track_log_number": anchored.sibling_track_log_number,
         "sibling_track_tree_size": anchored.sibling_track_tree_size,
         "sibling_track_root_hash_hex": hex::encode(anchored.sibling_track_root_hash),
+        "historical_generations_digest_hex": hex::encode(anchored.historical_generations_digest),
         "encoded_entry_hex": hex::encode(&anchored.encoded_entry),
         "inclusion_proof_hex": hex::encode(&anchored.inclusion_proof),
         "anchored_to_header_root": true,
@@ -980,7 +997,11 @@ fn handle_validator_rpc_connection(
                 );
                 return;
             };
-            let subpath_owned = subpath.to_string();
+            let subpath_owned = if req.query.is_empty() {
+                subpath.to_string()
+            } else {
+                format!("{subpath}?{}", req.query)
+            };
             let now_unix = unix_now_secs();
             let Some(res) = query_archive_blocking(archive, |tx| ArchiveRequest::ServeMtcTlog {
                 track,
@@ -998,11 +1019,24 @@ fn handle_validator_rpc_connection(
                 return;
             };
             match res {
-                Ok((ct, _is_immutable, bytes)) => {
-                    write_http_response(stream, 200, "OK", ct, &bytes);
+                Ok((ct, is_immutable, bytes)) => {
+                    let cc = if is_immutable {
+                        "public, max-age=31536000, immutable"
+                    } else {
+                        "no-store"
+                    };
+                    write_http_response_with_cache(stream, 200, "OK", ct, Some(cc), &bytes);
                 }
                 Err(e) => {
-                    write_json(stream, 404, "Not Found", json!({ "error": e }));
+                    let (code, reason) = if e.starts_with("INVALID_C2SP_")
+                        || e.starts_with("MALFORMED_")
+                        || e.starts_with("UNKNOWN_C2SP_")
+                    {
+                        (400, "Bad Request")
+                    } else {
+                        (404, "Not Found")
+                    };
+                    write_json(stream, code, reason, json!({ "error": e }));
                 }
             }
         }
@@ -1263,7 +1297,7 @@ mod tests {
     use qtn_core::{
         chain_kernel::{derive_account_id, CosePasskeyAlg, PasskeyCredential, MICRO_QTN},
         mtc_plants::{
-            cert_smt_key, encode_mtc_serial, CertLifecycleStatus, CtCertRecord, MtcLogEntry,
+            encode_mtc_serial, CertLifecycleStatus, CtCertRecord, MtcLogEntry,
             TbsCertLogEntryParams, DER_ALG_ID_ML_DSA_65, QTN_DEFAULT_PEN,
         },
         system_ops::SystemOp,
@@ -1396,14 +1430,18 @@ mod tests {
             );
             let mtc_entry_bytes = mtc_entry.encode().unwrap();
             let serial = encode_mtc_serial(1, 0).unwrap().to_be_bytes().to_vec();
-            let smt_key = cert_smt_key(&ica_ski, &serial);
+            let smt_key = qtn_core::mtc_plants::leaf_or_mtc_cert_smt_key(
+                &ica_ski,
+                QTN_DEFAULT_PEN,
+                &serial,
+            );
             let ct_rec = CtCertRecord {
                 serial_bytes: serial.clone().into(),
                 subject_dn: "CN=rpc-proof.qtn.network".into(),
                 spki_sha256: ByteArray::new([0x77; 32]),
                 logged_at_height: 1,
                 updated_at_height: 1,
-                expires_at_height: 100_000,
+                expires_at_height: 1 + (1_750_600_000 - 1_750_000_000 + 1) / 2,
                 status: CertLifecycleStatus::Active,
             };
             let sys_ops = vec![SystemOp::AppendMtcLogEntry {
@@ -1739,6 +1777,12 @@ mod tests {
                     sibling_track_tree_size: ctv["sibling_track_tree_size"].as_u64().unwrap(),
                     sibling_track_root_hash: hex::decode(
                         ctv["sibling_track_root_hash_hex"].as_str().unwrap(),
+                    )
+                    .unwrap()
+                    .try_into()
+                    .unwrap(),
+                    historical_generations_digest: hex::decode(
+                        ctv["historical_generations_digest_hex"].as_str().unwrap(),
                     )
                     .unwrap()
                     .try_into()

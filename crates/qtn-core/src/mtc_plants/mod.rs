@@ -70,6 +70,15 @@ pub const DER_ALG_ID_MTC_PROOF: [u8; 12] = [
 /// `id-pe-mtcCertificationAuthority-SHA256` (`1.3.6.1.5.5.7.1.38`, CRITICAL = TRUE; `draft-09` §5.5).
 pub const OID_EXT_MTC_CA_SHA256: &[u8] = &[0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x01, 0x26];
 
+/// `c2sp.org/mtc-tlog@v0.2.0` non-critical log URL prefix extension (`1.3.6.1.4.1.64829.2.2`,
+/// `extnValue` = DER `IA5String` URL prefix for `/checkpoint`, `/landmarks`, and `/tile/*`, `M07`).
+///
+/// > **Interoperability Profile Notice (`M07`)**: QTN's MTC profile uses `ML-DSA-65` cosigners and
+/// > QTN PEN `TrustAnchorId` (`1.3.6.1.4.1.56555.<track>`) over standard `c2sp.org/signed-note`
+/// > checkpoint framing + height-8 `C2SP tlog-tiles` layout, rather than `ML-DSA-44`.
+pub const OID_EXT_C2SP_MTC_LOG_PREFIX: &[u8] =
+    &[0x2B, 0x06, 0x01, 0x04, 0x01, 0x83, 0xFA, 0x3D, 0x02, 0x02];
+
 /// `id-rdna-trustAnchorID` (`1.3.6.1.5.5.7.25.3`, value type `RELATIVE-OID` tag `0x0D`;
 /// `draft-ietf-tls-trust-anchor-ids-08` §4.1).
 pub const OID_RDNA_TRUST_ANCHOR_ID: &[u8] = &[0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x19, 0x03];
@@ -188,6 +197,93 @@ impl MtcCaTrack {
     pub fn ca_id(self, pen: u64) -> TrustAnchorId {
         TrustAnchorId::from_arcs(&[pen, self.arc()]).expect("valid 2-arc PEN CA TrustAnchorId")
     }
+
+    #[inline]
+    pub const fn initial_log_number(self) -> u16 {
+        match self {
+            Self::TrackAPublicWebPki => TRACK_A_INITIAL_LOG_NUMBER,
+            Self::TrackBSovereignAgent => TRACK_B_INITIAL_LOG_NUMBER,
+        }
+    }
+
+    /// Returns `true` iff `log_number` belongs to this track's disjoint partition (`1..=0x8000`
+    /// for Track A, `0x8001..=0xFFFF` for Track B; `M14`).
+    #[inline]
+    pub const fn allows_log_number(self, log_number: u16) -> bool {
+        match self {
+            Self::TrackAPublicWebPki => {
+                log_number >= TRACK_A_INITIAL_LOG_NUMBER && log_number <= TRACK_A_MAX_LOG_NUMBER
+            }
+            Self::TrackBSovereignAgent => log_number >= TRACK_B_INITIAL_LOG_NUMBER,
+        }
+    }
+
+    /// Validates that `ca_id` has sub-arc `1` (Track A) or `2` (Track B) and that `[min_serial, max_serial]`
+    /// falls strictly inside this track's disjoint 64-bit serial partition (`M14`).
+    pub fn validate_ca_id_and_serial_bounds(
+        self,
+        ca_id: &TrustAnchorId,
+        min_serial: u64,
+        max_serial: u64,
+    ) -> Result<(), String> {
+        let arcs = decode_relative_oid_arcs(ca_id.as_bytes())?;
+        if arcs.len() < 2 || arcs[1] != self.arc() {
+            return Err(format!(
+                "MTC_CA_ID_TRACK_MISMATCH: CA ID arcs {arcs:?} do not match track {} (expected arc {})",
+                self.slug(),
+                self.arc()
+            ));
+        }
+        let (part_min, part_max) = match self {
+            Self::TrackAPublicWebPki => (MTC_MIN_SERIAL, TRACK_A_MAX_SERIAL),
+            Self::TrackBSovereignAgent => (TRACK_B_MIN_SERIAL, MTC_MAX_SERIAL),
+        };
+        if min_serial < part_min || max_serial > part_max || min_serial > max_serial {
+            return Err(format!(
+                "MTC_CA_SERIAL_BOUNDS_TRACK_MISMATCH: [{min_serial:#x}, {max_serial:#x}] outside {} partition [{part_min:#x}, {part_max:#x}]",
+                self.slug()
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Deterministic 20-byte ledger namespace key for an MTC CA (`SHA-256("QTN-MTC-ISSUER-SKI-V3|" || ca_id)[..20]`),
+/// isolating Track A and Track B MTC records from the traditional X.509 ICA CRL (`M10`).
+pub fn mtc_issuer_ski_20(ca_id: &TrustAnchorId) -> [u8; 20] {
+    let mut h = Sha256::new();
+    h.update(b"QTN-MTC-ISSUER-SKI-V3|");
+    h.update(ca_id.as_bytes());
+    let d = h.finalize();
+    d[..20].try_into().unwrap()
+}
+
+/// Resolves the authoritative 20-byte ledger issuer SKI for `serial_be`:
+/// - 8-byte MTC serials `>= MTC_MIN_SERIAL` map to `mtc_issuer_ski_20(&track.ca_id(pen))`
+///   via `log_number = (serial >> 48) as u16` (`1..=0x8000` -> Track A, `0x8001..=0xFFFF` -> Track B),
+///   keeping MTC revocations completely isolated from the traditional X.509 ICA CRL (`M10`).
+/// - Traditional 16-byte X.509 leaf serials map to `*ica_ski`.
+pub fn resolve_leaf_or_mtc_issuer_ski(ica_ski: &[u8; 20], pen: u64, serial_be: &[u8]) -> [u8; 20] {
+    if let Ok(arr) = <[u8; 8]>::try_from(serial_be) {
+        let s = u64::from_be_bytes(arr);
+        if s >= MTC_MIN_SERIAL {
+            let log_no = (s >> 48) as u16;
+            let track = if MtcCaTrack::TrackAPublicWebPki.allows_log_number(log_no) {
+                MtcCaTrack::TrackAPublicWebPki
+            } else {
+                MtcCaTrack::TrackBSovereignAgent
+            };
+            return mtc_issuer_ski_20(&track.ca_id(pen));
+        }
+    }
+    *ica_ski
+}
+
+/// Computes the canonical 32-byte `CertRegistryLedger` key for either a traditional ICA leaf serial
+/// or a 64-bit PLANTS MTC serial (`M10`).
+pub fn leaf_or_mtc_cert_smt_key(ica_ski: &[u8; 20], pen: u64, serial_be: &[u8]) -> Hash256 {
+    let ski = resolve_leaf_or_mtc_issuer_ski(ica_ski, pen, serial_be);
+    cert_smt_key(&ski, serial_be)
 }
 
 /// Canonical comparison of binary `TrustAnchorID` / `cosigner_id` byte slices (`draft-09` §6.2):
@@ -521,6 +617,7 @@ pub struct ParsedMtcCaCertificate {
     pub not_after_unix: u64,
     pub min_serial: u64,
     pub max_serial: u64,
+    pub log_prefix_url: Option<String>,
 }
 
 fn encode_x509_ext(oid: &[u8], critical: bool, extn_value_der: &[u8]) -> Vec<u8> {
@@ -545,6 +642,20 @@ fn encode_x509_ext(oid: &[u8], critical: bool, extn_value_der: &[u8]) -> Vec<u8>
 ///   `subjectKeyIdentifier` = binary `ca_id`, and critical `id-pe-mtcCertificationAuthority-SHA256`
 pub fn build_unsigned_mtc_ca_certificate_der(
     params: &MtcCaCertificateParams,
+) -> Result<Vec<u8>, String> {
+    let default_slug = match decode_relative_oid_arcs(params.ca_id.as_bytes()) {
+        Ok(arcs) if arcs.get(1) == Some(&2) => "track-b",
+        _ => "track-a",
+    };
+    let default_prefix = format!("https://pki.quantumtrust.network/mtc/{default_slug}");
+    build_unsigned_mtc_ca_certificate_der_with_log_prefix(params, Some(&default_prefix))
+}
+
+/// Builds an RFC 9925 unsigned X.509v3 MTC CA Trust Anchor Certificate with an explicit non-critical
+/// `1.3.6.1.4.1.64829.2.2` log URL prefix extension (`M07`).
+pub fn build_unsigned_mtc_ca_certificate_der_with_log_prefix(
+    params: &MtcCaCertificateParams,
+    log_prefix_url: Option<&str>,
 ) -> Result<Vec<u8>, String> {
     if params.serial_number == 0 {
         return Err("CA_CERT_SERIAL_MUST_BE_POSITIVE".into());
@@ -597,8 +708,19 @@ pub fn build_unsigned_mtc_ca_certificate_der(
         der_uint_u64(params.max_serial),
     ]);
     let mtc_ca_ext = encode_x509_ext(OID_EXT_MTC_CA_SHA256, true, &mtc_ca_ext_val);
+    let mut ca_exts = vec![bc_ext, ku_ext, ski_ext, mtc_ca_ext];
 
-    let exts_wrapper = der_tlv(0xA3, &der_seq(&[bc_ext, ku_ext, ski_ext, mtc_ca_ext]));
+    // 5. Non-critical `1.3.6.1.4.1.64829.2.2` log prefix URL (`IA5String`, `M07`):
+    if let Some(prefix) = log_prefix_url {
+        let trimmed = prefix.trim_end_matches('/');
+        if trimmed.is_empty() || !trimmed.is_ascii() {
+            return Err("INVALID_MTC_CA_LOG_PREFIX_URL".into());
+        }
+        let prefix_ia5 = der_tlv(0x16, trimmed.as_bytes());
+        ca_exts.push(encode_x509_ext(OID_EXT_C2SP_MTC_LOG_PREFIX, false, &prefix_ia5));
+    }
+
+    let exts_wrapper = der_tlv(0xA3, &der_seq(&ca_exts));
     let tbs = der_seq(&[
         version,
         serial,
@@ -669,6 +791,7 @@ pub fn parse_unsigned_mtc_ca_certificate_der(
     let mut saw_bc = false;
     let mut saw_ku = false;
     let mut mtc_ca_params: Option<(MtcCosignerSigAlg, u64, u64)> = None;
+    let mut log_prefix_url: Option<String> = None;
 
     let mut er = DerReader::new(exts_seq);
     while !er.is_empty() {
@@ -743,6 +866,24 @@ pub fn parse_unsigned_mtc_ca_certificate_der(
                 return Err("INVALID_MTC_CA_SERIAL_RANGE".into());
             }
             mtc_ca_params = Some((ext_alg, min_s, max_s));
+        } else if oid == OID_EXT_C2SP_MTC_LOG_PREFIX {
+            if critical {
+                return Err("MTC_CA_LOG_PREFIX_EXTENSION_MUST_NOT_BE_CRITICAL".into());
+            }
+            if log_prefix_url.is_some() {
+                return Err("DUPLICATE_MTC_CA_LOG_PREFIX_EXTENSION".into());
+            }
+            let mut pr = DerReader::new(val_octets);
+            let (ptag, pbytes, _) = pr.next_tlv()?;
+            if !pr.is_empty() || (ptag != 0x16 && ptag != 0x0C) {
+                return Err("INVALID_MTC_CA_LOG_PREFIX_EXTENSION_VALUE".into());
+            }
+            let s = std::str::from_utf8(pbytes)
+                .map_err(|_| "NON_UTF8_MTC_CA_LOG_PREFIX_URL".to_string())?;
+            if s.is_empty() || (ptag == 0x16 && !s.is_ascii()) {
+                return Err("INVALID_MTC_CA_LOG_PREFIX_URL_STRING".into());
+            }
+            log_prefix_url = Some(s.trim_end_matches('/').to_string());
         } else if critical {
             return Err("UNRECOGNIZED_CRITICAL_EXTENSION_IN_MTC_CA".into());
         }
@@ -765,6 +906,7 @@ pub fn parse_unsigned_mtc_ca_certificate_der(
         not_after_unix,
         min_serial,
         max_serial,
+        log_prefix_url,
     })
 }
 
@@ -1059,14 +1201,17 @@ impl TbsCertificateLogEntry {
                 exts_body_opt = Some(seq);
             }
         }
+        let subject_is_empty = self.subject_tlv.as_slice() == [0x30, 0x00];
         let exts_seq = exts_body_opt.ok_or("MTC_ENTRY_MISSING_EXTENSIONS")?;
         let mut er = DerReader::new(exts_seq);
         let mut saw_san = false;
         let mut saw_eku = false;
+        let mut saw_bc = false;
         while !er.is_empty() {
             let (ext_body, _) = er.expect_tag(0x30)?;
-            let (oid, _crit, val) = parse_x509_extension_seq(ext_body)?;
+            let (oid, crit, val) = parse_x509_extension_seq(ext_body)?;
             if oid == OID_EXT_BASIC_CONSTRAINTS {
+                saw_bc = true;
                 let mut bcr = DerReader::new(val);
                 let (bc_seq, _) = bcr.expect_tag(0x30)?;
                 if !bc_seq.is_empty() {
@@ -1077,6 +1222,9 @@ impl TbsCertificateLogEntry {
                     }
                 }
             } else if oid == OID_EXT_SAN {
+                if subject_is_empty && !crit {
+                    return Err("RFC5280_EMPTY_SUBJECT_REQUIRES_CRITICAL_SAN".into());
+                }
                 saw_san = true;
                 let mut sr = DerReader::new(val);
                 let (gn_seq, _) = sr.expect_tag(0x30)?;
@@ -1104,6 +1252,9 @@ impl TbsCertificateLogEntry {
                     }
                 }
             }
+        }
+        if !saw_bc {
+            return Err("MTC_ENTRY_MISSING_BASIC_CONSTRAINTS".into());
         }
         if !saw_san {
             return Err("MTC_ENTRY_MISSING_SAN".into());
@@ -1653,7 +1804,8 @@ pub fn build_tbs_certificate_log_entry(
             IpAddr::V6(v6) => gns.push(der_tlv(0x87, &v6.octets())),
         }
     }
-    exts.push(encode_x509_ext(OID_EXT_SAN, false, &der_seq(&gns)));
+    let san_critical = params.subject_der.as_slice() == [0x30, 0x00];
+    exts.push(encode_x509_ext(OID_EXT_SAN, san_critical, &der_seq(&gns)));
 
     if let Some(ref cdp_url) = params.crl_dp_url {
         let uri_gn = der_tlv(0x86, cdp_url.as_bytes());
@@ -1849,7 +2001,8 @@ impl TbsCertLogEntryParams {
                 IpAddr::V6(v6) => gns.push(der_tlv(0x87, &v6.octets())),
             }
         }
-        exts.push(encode_x509_ext(OID_EXT_SAN, false, &der_seq(&gns)));
+        let san_critical = subject_der.as_slice() == [0x30, 0x00];
+        exts.push(encode_x509_ext(OID_EXT_SAN, san_critical, &der_seq(&gns)));
 
         if let Some(ref aia_url) = self.aia_ca_issuers_url {
             let access_desc = der_seq(&[
@@ -1872,6 +2025,137 @@ impl TbsCertLogEntryParams {
         entry.validate_for_track(self.track)?;
         Ok(entry)
     }
+}
+
+/// Domain-separation prefix for CA-signed MTC revocation & retired-generation status responses (`M04`).
+pub const MTC_REVOCATION_STATUS_SIG_LABEL: &[u8; 30] = b"QTN-MTC-REVOCATION-STATUS-V3\n\0";
+
+/// Default freshness TTL (`3,600 s` = 1 hour) for CA-signed MTC revocation status responses (`M04`).
+pub const MTC_REVOCATION_STATUS_TTL_SECS: u64 = 3_600;
+
+/// Encodes the canonical binary message signed by the Track's MTC CA Cosigner over
+/// `(ca_id, issued_at_unix, expires_at_unix, current_log_number, revoked_serials, retired_ranges)` (`M04`).
+pub fn encode_mtc_revocation_status_signing_payload(
+    ca_id: &TrustAnchorId,
+    issued_at_unix: u64,
+    expires_at_unix: u64,
+    current_log_number: u16,
+    revoked_serials: &[u64],
+    retired_ranges: &[RevokedSerialRange],
+) -> Result<Vec<u8>, String> {
+    if expires_at_unix < issued_at_unix {
+        return Err("INVALID_MTC_REVOCATION_STATUS_WINDOW".into());
+    }
+    let ca_bytes = ca_id.as_bytes();
+    let ca_len = u8::try_from(ca_bytes.len()).map_err(|_| "CA_ID_TOO_LONG")?;
+    let rev_len =
+        u32::try_from(revoked_serials.len()).map_err(|_| "TOO_MANY_MTC_REVOKED_SERIALS")?;
+    let ret_len =
+        u32::try_from(retired_ranges.len()).map_err(|_| "TOO_MANY_MTC_RETIRED_RANGES")?;
+    let mut out = Vec::with_capacity(
+        30 + 1 + ca_bytes.len() + 8 + 8 + 2 + 4 + revoked_serials.len() * 8 + 4 + retired_ranges.len() * 16,
+    );
+    out.extend_from_slice(MTC_REVOCATION_STATUS_SIG_LABEL);
+    out.push(ca_len);
+    out.extend_from_slice(ca_bytes);
+    out.extend_from_slice(&issued_at_unix.to_be_bytes());
+    out.extend_from_slice(&expires_at_unix.to_be_bytes());
+    out.extend_from_slice(&current_log_number.to_be_bytes());
+    out.extend_from_slice(&rev_len.to_be_bytes());
+    for &s in revoked_serials {
+        out.extend_from_slice(&s.to_be_bytes());
+    }
+    out.extend_from_slice(&ret_len.to_be_bytes());
+    for r in retired_ranges {
+        out.extend_from_slice(&r.start_inclusive.to_be_bytes());
+        out.extend_from_slice(&r.end_inclusive.to_be_bytes());
+    }
+    Ok(out)
+}
+
+/// Verifies a CA-signed MTC revocation status payload under `(cosigner_alg, ca_cosigner_pk)`
+/// and enforces the freshness window `[issued_at_unix - skew, expires_at_unix]` at `now_unix` (`M04`).
+#[allow(clippy::too_many_arguments)]
+pub fn verify_mtc_revocation_status_signature(
+    ca_id: &TrustAnchorId,
+    cosigner_alg: MtcCosignerSigAlg,
+    ca_cosigner_pk: &[u8],
+    issued_at_unix: u64,
+    expires_at_unix: u64,
+    current_log_number: u16,
+    revoked_serials: &[u64],
+    retired_ranges: &[RevokedSerialRange],
+    signature_bytes: &[u8],
+    now_unix: u64,
+) -> Result<(), String> {
+    const MAX_CLOCK_SKEW_SECS: u64 = 300;
+    if now_unix.saturating_add(MAX_CLOCK_SKEW_SECS) < issued_at_unix {
+        return Err("MTC_REVOCATION_STATUS_IN_FUTURE".into());
+    }
+    if now_unix > expires_at_unix {
+        return Err("MTC_REVOCATION_STATUS_EXPIRED".into());
+    }
+    let msg = encode_mtc_revocation_status_signing_payload(
+        ca_id,
+        issued_at_unix,
+        expires_at_unix,
+        current_log_number,
+        revoked_serials,
+        retired_ranges,
+    )?;
+    verify_raw_cosigner_sig(cosigner_alg, ca_cosigner_pk, &msg, signature_bytes)
+}
+
+fn verify_raw_cosigner_sig(
+    alg: MtcCosignerSigAlg,
+    pk_bytes: &[u8],
+    msg: &[u8],
+    sig_bytes: &[u8],
+) -> Result<(), String> {
+    match alg {
+        MtcCosignerSigAlg::MlDsa65 => {
+            let pk_arr: [u8; PK_BYTES] = pk_bytes
+                .try_into()
+                .map_err(|_| "INVALID_ML_DSA_65_PK_LEN".to_string())?;
+            let sig_arr: [u8; SIG_BYTES] = sig_bytes
+                .try_into()
+                .map_err(|_| "INVALID_ML_DSA_65_SIG_LEN".to_string())?;
+            let pk = ml_dsa_65::PublicKey::try_from_bytes(pk_arr)
+                .map_err(|_| "MALFORMED_ML_DSA_65_PK".to_string())?;
+            if pk.verify(msg, &sig_arr, b"") {
+                Ok(())
+            } else {
+                Err("MTC_REVOCATION_STATUS_SIGNATURE_INVALID".into())
+            }
+        }
+        MtcCosignerSigAlg::MlDsa44 => {
+            let pk_arr: [u8; ML_DSA_44_PK_BYTES] = pk_bytes
+                .try_into()
+                .map_err(|_| "INVALID_ML_DSA_44_PK_LEN".to_string())?;
+            let sig_arr: [u8; ML_DSA_44_SIG_BYTES] = sig_bytes
+                .try_into()
+                .map_err(|_| "INVALID_ML_DSA_44_SIG_LEN".to_string())?;
+            let pk = ml_dsa_44::PublicKey::try_from_bytes(pk_arr)
+                .map_err(|_| "MALFORMED_ML_DSA_44_PK".to_string())?;
+            if pk.verify(msg, &sig_arr, b"") {
+                Ok(())
+            } else {
+                Err("MTC_REVOCATION_STATUS_SIGNATURE_INVALID".into())
+            }
+        }
+    }
+}
+
+/// Validates a full DER `SubjectPublicKeyInfo` and returns `(spki_alg_tlv, spki_sha256, subject_ski_20)`
+/// from a single verified DER parse (`M12`).
+pub fn validate_and_extract_leaf_spki_der(
+    spki_der: &[u8],
+) -> Result<(Vec<u8>, [u8; 32], [u8; 20]), String> {
+    let (alg_tlv, spk_raw) = extract_spki_alg_and_key_bytes(spki_der)?;
+    let spki_sha256: [u8; 32] = Sha256::digest(spki_der).into();
+    let ski_digest = Sha256::digest(spk_raw);
+    let subject_ski: [u8; 20] = ski_digest[..20].try_into().unwrap();
+    Ok((alg_tlv.to_vec(), spki_sha256, subject_ski))
 }
 
 /// Extracts `(serial_number_u64, ml_dsa_65_subject_pk)` from an `id-alg-mtcProof` X.509v3
@@ -1910,6 +2194,62 @@ pub fn extract_mtc_x509_serial_and_mldsa65_pk(
         .try_into()
         .map_err(|_| "INVALID_ML_DSA_65_PK_LEN_IN_MTC".to_string())?;
     Ok((serial, pk))
+}
+
+/// Extracts `(authority_key_identifier_octets, der_serial_number_content_octets)` directly from any
+/// X.509v3 certificate DER (traditional or MTC `id-alg-mtcProof`) for exact RFC 9773 §4.1 `certID`
+/// construction (`base64url(aki_key_id) || "." || base64url(der_serial_content)`, `M09`).
+pub fn extract_x509_aki_and_der_serial_content(
+    cert_der: &[u8],
+) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let mut top = DerReader::new(cert_der);
+    let (cert_seq, _) = top.expect_tag(0x30)?;
+    if !top.is_empty() {
+        return Err("TRAILING_BYTES_IN_X509_CERTIFICATE".into());
+    }
+    let mut cr = DerReader::new(cert_seq);
+    let (tbs_body, _) = cr.expect_tag(0x30)?;
+    let _ = cr.expect_tag(0x30)?;
+    let _ = cr.expect_tag(0x03)?;
+    if !cr.is_empty() {
+        return Err("EXTRA_FIELDS_IN_X509_CERTIFICATE".into());
+    }
+    let mut tr = DerReader::new(tbs_body);
+    let _ = tr.expect_tag(0xA0)?; // version [0]
+    let (serial_content, _) = tr.expect_tag(0x02)?;
+    validate_minimal_der_integer(serial_content)?;
+    if (serial_content[0] & 0x80) != 0 {
+        return Err("NEGATIVE_X509_SERIAL_FORBIDDEN".into());
+    }
+    let _ = tr.expect_tag(0x30)?; // signature
+    let _ = tr.expect_tag(0x30)?; // issuer
+    let _ = tr.expect_tag(0x30)?; // validity
+    let _ = tr.expect_tag(0x30)?; // subject
+    let _ = tr.expect_tag(0x30)?; // subjectPublicKeyInfo
+    while !tr.is_empty() {
+        let (tag, body, _) = tr.next_tlv()?;
+        if tag == 0xA3 {
+            let mut er_outer = DerReader::new(body);
+            let (exts_seq, _) = er_outer.expect_tag(0x30)?;
+            let mut er = DerReader::new(exts_seq);
+            while !er.is_empty() {
+                let (ext_body, _) = er.expect_tag(0x30)?;
+                let (oid, _crit, val_octets) = parse_x509_extension_seq(ext_body)?;
+                if oid == OID_EXT_AKI {
+                    let mut ar = DerReader::new(val_octets);
+                    let (aki_seq, _) = ar.expect_tag(0x30)?;
+                    let mut kr = DerReader::new(aki_seq);
+                    while !kr.is_empty() {
+                        let (ktag, kbody, _) = kr.next_tlv()?;
+                        if ktag == 0x80 && !kbody.is_empty() {
+                            return Ok((kbody.to_vec(), serial_content.to_vec()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Err("X509_CERT_MISSING_AKI_KEY_IDENTIFIER".into())
 }
 
 /// Assembles a **0-signature Landmark-Relative MTC** (`draft-09` §6.4.4).

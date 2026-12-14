@@ -17,7 +17,7 @@
 use crate::account_id::AccountId;
 use crate::acme_server::{
     AcmeAccountMeta, AcmeAccountStatus, AcmeAuthz, AcmeOrder, CertAriMeta,
-    GatewayPersistentSnapshot, IssuedMtcCertMeta,
+    GatewayPersistentSnapshot, IssuedMtcCertMeta, SettledMtcOrderProgress,
 };
 use crate::chain_kernel::{
     AccountState, ChainLedgerSnapshot, CosePasskeyAlg, EmissionEmaState, FinalizedBlockSummary,
@@ -404,6 +404,9 @@ pub struct CertRegistrySnapshotRepr {
     #[cbor(key = 5)]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mtc_entries: Vec<(u8, ByteBuf)>,
+    #[cbor(key = 6)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtc_store_state: Option<ByteBuf>,
 }
 
 impl StableCodec for CertRegistrySnapshot {
@@ -420,6 +423,7 @@ impl StableCodec for CertRegistrySnapshot {
             records,
             revocation_dates: self.revocation_dates.iter().cloned().collect(),
             mtc_entries: self.mtc_entries.clone(),
+            mtc_store_state: self.mtc_store_state.clone(),
         })
     }
 
@@ -434,6 +438,7 @@ impl StableCodec for CertRegistrySnapshot {
             records,
             revocation_dates: repr.revocation_dates.into_iter().collect(),
             mtc_entries: repr.mtc_entries,
+            mtc_store_state: repr.mtc_store_state,
         })
     }
 }
@@ -1549,6 +1554,14 @@ pub struct GatewaySnapshotRepr {
     #[cbor(key = 22)]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub issued_mtc_certs: Vec<IssuedMtcCertMeta>,
+    /// Persisted per-track last Landmark promotion timestamp (`M05`, `M06`).
+    #[cbor(key = 23)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mtc_last_landmark_unix: Vec<(crate::mtc_plants::MtcCaTrack, u64)>,
+    /// Persisted settled MTC orders awaiting idempotent post-settlement checkpoint/DER completion (`M13`).
+    #[cbor(key = 24)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_settled_mtc_orders: Vec<SettledMtcOrderProgress>,
 }
 
 fn encode_chall_kind(kind: &str) -> Result<u8, String> {
@@ -1703,6 +1716,8 @@ impl StableCodec for GatewayPersistentSnapshot {
             last_crl_number: self.last_crl_number,
             crl_this_update_unix: self.crl_this_update_unix,
             issued_mtc_certs: self.issued_mtc_certs.clone(),
+            mtc_last_landmark_unix: self.mtc_last_landmark_unix.clone(),
+            pending_settled_mtc_orders: self.pending_settled_mtc_orders.clone(),
         })
     }
 
@@ -1784,17 +1799,26 @@ impl StableCodec for GatewayPersistentSnapshot {
 
         let ica_pem = to_pem("CERTIFICATE", &repr.ica_cert_der);
         let root_pem = to_pem("CERTIFICATE", &repr.root_cert_der);
+        let mtc_cert_ids: std::collections::BTreeSet<&str> = repr
+            .issued_mtc_certs
+            .iter()
+            .map(|m| m.cert_id.as_str())
+            .collect();
         let issued_certs_pem_chain = repr
             .issued_certs_leaf_der
             .into_iter()
             .map(|(cert_id, leaf_der)| {
-                let full_chain = format!(
-                    "{}{}{}",
-                    to_pem("CERTIFICATE", &leaf_der),
-                    ica_pem,
-                    root_pem
-                );
-                (cert_id, full_chain)
+                let chain_pem = if mtc_cert_ids.contains(cert_id.as_str()) {
+                    to_pem("CERTIFICATE", &leaf_der)
+                } else {
+                    format!(
+                        "{}{}{}",
+                        to_pem("CERTIFICATE", &leaf_der),
+                        ica_pem,
+                        root_pem
+                    )
+                };
+                (cert_id, chain_pem)
             })
             .collect();
 
@@ -1832,6 +1856,8 @@ impl StableCodec for GatewayPersistentSnapshot {
             last_crl_number: repr.last_crl_number,
             crl_this_update_unix: repr.crl_this_update_unix,
             issued_mtc_certs: repr.issued_mtc_certs,
+            mtc_last_landmark_unix: repr.mtc_last_landmark_unix,
+            pending_settled_mtc_orders: repr.pending_settled_mtc_orders,
         })
     }
 }

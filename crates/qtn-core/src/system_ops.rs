@@ -433,16 +433,35 @@ impl QuantumTrustChain {
                 if record.serial_bytes.as_slice() != expected_serial_be {
                     return Err("INVALID_SYSTEM_OP: record.serial_bytes != (log_number << 48) | index".into());
                 }
-                if **record_key != cert_smt_key(&self.ica_ski, &expected_serial_be) {
-                    return Err("INVALID_SYSTEM_OP: record_key != cert_smt_key(ica_ski, serial)".into());
+                let expected_mtc_ski =
+                    crate::mtc_plants::mtc_issuer_ski_20(&track.ca_id(crate::mtc_plants::QTN_DEFAULT_PEN));
+                if **record_key != cert_smt_key(&expected_mtc_ski, &expected_serial_be) {
+                    return Err(
+                        "INVALID_SYSTEM_OP: record_key != cert_smt_key(mtc_issuer_ski, serial)"
+                            .into(),
+                    );
                 }
                 if self.cert_registry.records.contains_key(&**record_key)
                     || self.cert_owners.contains_key(expected_serial_be.as_slice())
                 {
                     return Err("SERIAL_ALREADY_REGISTERED".into());
                 }
+                if record.status != crate::mtc_plants::CertLifecycleStatus::Active
+                    || record.logged_at_height != *height
+                    || record.updated_at_height != *height
+                    || record.expires_at_height <= *height
+                    || record.subject_dn.trim().is_empty()
+                {
+                    return Err(
+                        "INVALID_SYSTEM_OP: MTC CtCertRecord lifecycle/height metadata mismatch"
+                            .into(),
+                    );
+                }
                 let cur_log = self.cert_registry.mtc_logs.current_log(*track);
-                if cur_log.log_number != *expected_log_number || cur_log.tree_size() != *expected_index {
+                if !track.allows_log_number(*expected_log_number)
+                    || cur_log.log_number != *expected_log_number
+                    || cur_log.tree_size() != *expected_index
+                {
                     return Err(format!(
                         "MTC_LOG_POSITION_MISMATCH: expected ({}, {}), actual ({}, {})",
                         expected_log_number,
@@ -452,6 +471,40 @@ impl QuantumTrustChain {
                     ));
                 }
                 let entry = MtcLogEntry::decode(entry_tls)?;
+                if !entry.extensions.is_empty() {
+                    return Err("APPEND_MTC_LOG_ENTRY_NON_EMPTY_EXTENSIONS_FORBIDDEN".into());
+                }
+                let crate::mtc_plants::MtcLogEntryPayload::TbsCertEntry(ref tbs) = entry.payload
+                else {
+                    return Err(
+                        "APPEND_MTC_LOG_ENTRY_REQUIRES_TBS_CERT_ENTRY: NullEntry forbidden in certificate issuance"
+                            .into(),
+                    );
+                };
+                if tbs.issuer_ca_id()? != track.ca_id(crate::mtc_plants::QTN_DEFAULT_PEN) {
+                    return Err("APPEND_MTC_LOG_ENTRY_CA_ID_MISMATCH".into());
+                }
+                tbs.validate_for_track(*track)?;
+                if *tbs.spki_sha256 != *record.spki_sha256 {
+                    return Err(
+                        "APPEND_MTC_LOG_ENTRY_SPKI_SHA256_MISMATCH: TBS spki_sha256 != CtCertRecord.spki_sha256"
+                            .into(),
+                    );
+                }
+                let (nb, na) = tbs.validity_unix()?;
+                let lifetime_secs = na
+                    .checked_sub(nb)
+                    .and_then(|d| d.checked_add(1))
+                    .ok_or("APPEND_MTC_LOG_ENTRY_INVALID_VALIDITY_SPAN")?;
+                let expected_expires = height
+                    .checked_add(lifetime_secs / 2)
+                    .ok_or("APPEND_MTC_LOG_ENTRY_EXPIRY_OVERFLOW")?;
+                if record.expires_at_height != expected_expires {
+                    return Err(format!(
+                        "APPEND_MTC_LOG_ENTRY_EXPIRY_MISMATCH: record expires_at_height={} != expected={}",
+                        record.expires_at_height, expected_expires
+                    ));
+                }
                 let (log_no, idx, serial_u64) =
                     self.cert_registry.append_mtc_entry(*track, &entry, *height)?;
                 debug_assert_eq!(
@@ -492,7 +545,11 @@ impl QuantumTrustChain {
                 }
                 self.cert_owners.insert(serial_be.to_vec(), *owner);
                 if let Some(d) = dirty.as_deref_mut() {
-                    d.certs.insert(cert_smt_key(&self.ica_ski, serial_be));
+                    d.certs.insert(crate::mtc_plants::leaf_or_mtc_cert_smt_key(
+                        &self.ica_ski,
+                        crate::mtc_plants::QTN_DEFAULT_PEN,
+                        serial_be,
+                    ));
                 }
             }
             SystemOp::BindIdentity {

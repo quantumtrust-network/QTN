@@ -1014,6 +1014,12 @@ pub enum SystemPrimitivePayload {
         #[cbor(key = 35)]
         #[serde(default)]
         shortlived: bool,
+        /// Optional full DER `SubjectPublicKeyInfo` (`M12`). When supplied, the kernel validates
+        /// canonical DER SPKI structure, verifies `SHA-256(spki_der) == spki_sha256`, and derives
+        /// `spki_alg_tlv` and 20-byte `subjectKeyIdentifier` directly from `spki_der`.
+        #[cbor(key = 82)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spki_der: Option<ByteBuf>,
     },
     /// High-priority emergency certificate revocation (caller must own the certificate; **`0 Gas`**,
     /// prepaid at issuance for zero-friction WebPKI compromise response!).
@@ -1436,6 +1442,7 @@ impl SignedPasskeyTx {
                 spki_sha256,
                 dacme_attestations,
                 shortlived,
+                spki_der,
             } => {
                 sha3::Digest::update(&mut h, [0x07]);
                 sha3::Digest::update(&mut h, [*root_track as u8]);
@@ -1446,6 +1453,10 @@ impl SignedPasskeyTx {
                 for att in dacme_attestations {
                     hash_bytes(&mut h, &att.canonical_message());
                     hash_bytes(&mut h, &att.signature);
+                }
+                if let Some(spki) = spki_der {
+                    sha3::Digest::update(&mut h, [1u8]);
+                    hash_bytes(&mut h, spki);
                 }
             }
             SystemPrimitivePayload::RevokeCert {
@@ -3805,11 +3816,10 @@ impl QuantumTrustChain {
         }
     }
 
-    /// Exports the complete current chain state as a full `StateDelta` (used to seed `QtnStateDb`
-    /// at genesis height `0` or build standalone V8 proofs).
-    pub fn export_full_state_delta(&self) -> StateDelta {
+    /// Exports active `(QtnStateDb key -> encoded value)` state without sorting historical CT events
+    /// or decoding historical `MtcLogEntry` leaves (`S01`).
+    fn export_active_state_delta_without_history(&self) -> StateDelta {
         let mut cert_states = BTreeMap::new();
-        let mut ordered_ct: Vec<(u64, Hash256, CtCertRecord)> = Vec::new();
         for (smt_key, rec) in &self.cert_registry.records {
             cert_states.insert(
                 *smt_key,
@@ -3819,19 +3829,6 @@ impl QuantumTrustChain {
                     revocation_date: self.cert_registry.revocation_dates.get(smt_key).cloned(),
                 },
             );
-            ordered_ct.push((rec.updated_at_height, *smt_key, rec.clone()));
-        }
-        ordered_ct.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
-        let mut appended_mtc_entries = Vec::new();
-        for track in [
-            MtcCaTrack::TrackAPublicWebPki,
-            MtcCaTrack::TrackBSovereignAgent,
-        ] {
-            for raw in self.cert_registry.mtc_logs.current_log(track).encoded_entries() {
-                if let Ok(entry) = MtcLogEntry::decode(raw) {
-                    appended_mtc_entries.push((track, entry));
-                }
-            }
         }
         StateDelta {
             global_economics: self.export_global_economics_state(),
@@ -3897,14 +3894,40 @@ impl QuantumTrustChain {
                 .enumerate()
                 .map(|(idx, op)| (idx as u64, Some(op.clone())))
                 .collect(),
-            appended_ct_records: ordered_ct.into_iter().map(|(_, _, r)| r).collect(),
-            appended_mtc_entries,
+            appended_ct_records: Vec::new(),
+            appended_mtc_entries: Vec::new(),
         }
     }
 
-    /// Builds the sorted active `(QtnStateDb key -> encoded value)` map for standalone `V8` roots & proofs.
+    /// Exports the complete current chain state as a full `StateDelta` (used only to seed `QtnStateDb`
+    /// and `MtcTiledLogStore` at genesis height `0`).
+    pub fn export_full_state_delta(&self) -> StateDelta {
+        let mut delta = self.export_active_state_delta_without_history();
+        let mut ordered_ct: Vec<(u64, Hash256, CtCertRecord)> = self
+            .cert_registry
+            .records
+            .iter()
+            .map(|(smt_key, rec)| (rec.updated_at_height, *smt_key, rec.clone()))
+            .collect();
+        ordered_ct.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+        delta.appended_ct_records = ordered_ct.into_iter().map(|(_, _, r)| r).collect();
+        for track in [
+            MtcCaTrack::TrackAPublicWebPki,
+            MtcCaTrack::TrackBSovereignAgent,
+        ] {
+            for raw in self.cert_registry.mtc_logs.current_log(track).encoded_entries() {
+                if let Ok(entry) = MtcLogEntry::decode(raw) {
+                    delta.appended_mtc_entries.push((track, entry));
+                }
+            }
+        }
+        delta
+    }
+
+    /// Builds the sorted active `(QtnStateDb key -> encoded value)` map for standalone `V8` roots & proofs
+    /// without reconstructing historical CT or MTC append streams (`S01`).
     pub fn build_standalone_v8_kv_map(&self) -> Result<BTreeMap<Hash256, Vec<u8>>, String> {
-        let writes = self.export_full_state_delta().to_kv_writes()?;
+        let writes = self.export_active_state_delta_without_history().to_kv_writes()?;
         let mut map = BTreeMap::new();
         for (k, opt) in writes {
             if let Some(v) = opt {
@@ -5255,6 +5278,7 @@ impl QuantumTrustChain {
                 records: Vec::new(),
                 revocation_dates: Vec::new(),
                 mtc_entries: Vec::new(),
+                mtc_store_state: None,
             },
             next_call_id: g.next_call_id,
             threshold_accounting: g.threshold_accounting,
@@ -6490,8 +6514,18 @@ impl QuantumTrustChain {
                     identity_uri,
                     spki_sha256,
                     dacme_attestations,
+                    spki_der,
                     ..
                 } => {
+                    if let Some(ref raw_spki) = spki_der {
+                        let (_alg_tlv, actual_sha256, _ski) =
+                            crate::mtc_plants::validate_and_extract_leaf_spki_der(raw_spki)?;
+                        if actual_sha256 != **spki_sha256 {
+                            return Err(
+                                "MTC_SPKI_SHA256_MISMATCH: SHA-256(spki_der) != spki_sha256".into(),
+                            );
+                        }
+                    }
                     if dacme_attestations.len() > MAX_DACME_ATTESTATIONS_PER_TX {
                         return Err(format!(
                             "DACME_REJECTED: at most {} attestations per transaction",
@@ -7828,6 +7862,7 @@ impl QuantumTrustChain {
                     identity_uri,
                     spki_sha256,
                     shortlived,
+                    spki_der,
                     ..
                 } => {
                     let mtc_track = match root_track {
@@ -7862,8 +7897,23 @@ impl QuantumTrustChain {
                             (String::new(), Vec::new(), vec![identity_uri.clone()])
                         }
                     };
+                    let (spki_alg_tlv, subject_key_id) = match spki_der {
+                        Some(ref raw_spki) => {
+                            let (alg_tlv, actual_sha256, ski) =
+                                crate::mtc_plants::validate_and_extract_leaf_spki_der(raw_spki)?;
+                            if actual_sha256 != *spki_sha256 {
+                                return Err(
+                                    "MTC_SPKI_SHA256_MISMATCH: SHA-256(spki_der) != spki_sha256"
+                                        .into(),
+                                );
+                            }
+                            (alg_tlv, Some(ski))
+                        }
+                        None => (DER_ALG_ID_ML_DSA_65.to_vec(), None),
+                    };
+                    let issuer_ca_id = mtc_track.ca_id(QTN_DEFAULT_PEN);
                     let tbs_entry = TbsCertLogEntryParams {
-                        issuer_ca_id: mtc_track.ca_id(QTN_DEFAULT_PEN),
+                        issuer_ca_id: issuer_ca_id.clone(),
                         track: mtc_track,
                         not_before_unix: nb_unix,
                         not_after_unix: na_unix,
@@ -7872,9 +7922,9 @@ impl QuantumTrustChain {
                         ip_sans: Vec::new(),
                         uri_sans,
                         email_sans: Vec::new(),
-                        spki_alg_tlv: DER_ALG_ID_ML_DSA_65.to_vec(),
+                        spki_alg_tlv,
                         spki_sha256: *spki_sha256,
-                        subject_key_id: None,
+                        subject_key_id,
                         authority_key_id: None,
                         aia_ca_issuers_url: None,
                     }
@@ -7883,7 +7933,10 @@ impl QuantumTrustChain {
                     let (_log_no, _idx, serial_u64) =
                         staged_smt.append_mtc_entry(mtc_track, mtc_entry, new_height)?;
                     let serial_be = serial_u64.to_be_bytes().to_vec();
-                    let smt_key = cert_smt_key(&self.ica_ski, &serial_be);
+                    let smt_key = cert_smt_key(
+                        &crate::mtc_plants::mtc_issuer_ski_20(&issuer_ca_id),
+                        &serial_be,
+                    );
                     if staged_smt.records.contains_key(&smt_key)
                         || staged_cert_owners.contains_key(&serial_be)
                     {
@@ -7936,7 +7989,11 @@ impl QuantumTrustChain {
                     revocation_utc,
                 } => {
                     let _ = revocation_utc; // informational only (validated above)
-                    let smt_key = cert_smt_key(&self.ica_ski, &serial_be);
+                    let smt_key = crate::mtc_plants::leaf_or_mtc_cert_smt_key(
+                        &self.ica_ski,
+                        QTN_DEFAULT_PEN,
+                        &serial_be,
+                    );
                     staged_smt
                         .revoke_certificate_at(&smt_key, reason_code, &block_time_utc, new_height)
                         .map_err(|e| e.to_string())?;
@@ -9523,7 +9580,11 @@ impl LedgerUndo {
                             c,
                             &mut cert_records,
                             &mut revocation_dates,
-                            cert_smt_key(&c.ica_ski, &sb),
+                            crate::mtc_plants::leaf_or_mtc_cert_smt_key(
+                                &c.ica_ski,
+                                QTN_DEFAULT_PEN,
+                                &sb,
+                            ),
                         );
                     }
                 }
@@ -9621,16 +9682,16 @@ impl LedgerUndo {
                 }
             }
         }
-        let _ = c
-            .cert_registry
+        c.cert_registry
             .mtc_logs
             .current_log_mut(MtcCaTrack::TrackAPublicWebPki)
-            .truncate_to_size(self.mtc_tree_sizes.0);
-        let _ = c
-            .cert_registry
+            .truncate_to_size(self.mtc_tree_sizes.0)
+            .expect("in-memory Track A MTC log rollback must succeed");
+        c.cert_registry
             .mtc_logs
             .current_log_mut(MtcCaTrack::TrackBSovereignAgent)
-            .truncate_to_size(self.mtc_tree_sizes.1);
+            .truncate_to_size(self.mtc_tree_sizes.1)
+            .expect("in-memory Track B MTC log rollback must succeed");
         for (k, opt) in self.cert_records {
             match opt {
                 Some(rec) => {

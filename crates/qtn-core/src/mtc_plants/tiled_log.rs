@@ -18,17 +18,18 @@ use super::subtree::{
     find_covering_subtrees, is_valid_subtree_in_tree, mtc_leaf_hash, mtc_node_hash,
     EMPTY_TREE_SHA256,
 };
-use super::verify::{RevokedSerialRange, TrustedLandmarkSubtree};
+use super::verify::{MtcVerifierContext, RevokedSerialRange, TrustedLandmarkSubtree};
 use super::{
-    encode_mtc_serial, CosignedSubtree, MtcCaTrack, MtcCosignature, MtcLogEntry,
-    MtcLogEntryPayload, TrustAnchorId, MTC_MAX_LOG_ENTRY_BYTES, MTC_MAX_TREE_SIZE, QTN_DEFAULT_PEN,
-    TRACK_A_INITIAL_LOG_NUMBER, TRACK_A_MAX_LOG_NUMBER, TRACK_B_INITIAL_LOG_NUMBER,
-    TRACK_B_MAX_LOG_NUMBER,
+    encode_mtc_serial, verify_cosigned_subtree_signature, CosignedSubtree, MtcCaTrack,
+    MtcCosignature, MtcLogEntry, MtcLogEntryPayload, TrustAnchorId, MTC_MAX_LOG_ENTRY_BYTES,
+    MTC_MAX_TREE_SIZE, QTN_DEFAULT_PEN, TRACK_A_INITIAL_LOG_NUMBER, TRACK_A_MAX_LOG_NUMBER,
+    TRACK_B_INITIAL_LOG_NUMBER, TRACK_B_MAX_LOG_NUMBER,
 };
+use crate::ring::ct_eq_bytes;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine;
 use cbor2::Cbor;
-use serde_bytes::ByteArray;
+use serde_bytes::{ByteArray, ByteBuf};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
@@ -167,7 +168,21 @@ fn parse_c2sp_index_and_partial(s: &str) -> Result<(u64, Option<u16>), String> {
             .and_then(|v| v.checked_add(val))
             .ok_or("TILE_INDEX_OVERFLOW_U64")?;
     }
+    let max_tile_index = MTC_MAX_TREE_SIZE / (MTC_TILE_WIDTH as u64);
+    if acc > max_tile_index {
+        return Err("TILE_INDEX_EXCEEDS_UINT48_TREE_DOMAIN".into());
+    }
     Ok((acc, partial_width))
+}
+
+/// Computes the deterministic 4-byte `c2sp.org/signed-note` key identifier for an MTC cosigner
+/// (`SHA-256(cosigner_name || "\n\x04")[0..4]`, `M07`).
+pub fn compute_c2sp_cosigner_key_id(cosigner_name: &str) -> [u8; 4] {
+    let mut h = Sha256::new();
+    h.update(cosigner_name.as_bytes());
+    h.update(b"\n\x04");
+    let d = h.finalize();
+    [d[0], d[1], d[2], d[3]]
 }
 
 ///Aligned subtree descriptor `(start, end, subtree_hash)`.
@@ -212,7 +227,12 @@ pub struct MtcCheckpoint {
 }
 
 impl MtcCheckpoint {
-    /// Formats the `c2sp.org/tlog-checkpoint` text body (`<origin>\n<tree_size>\n<base64(root_hash)>\n`).
+    /// Formats the `c2sp.org/tlog-checkpoint` + `c2sp.org/signed-note` text document (`M07`):
+    /// - 3-line body: `<origin>\n<tree_size>\n<base64(root_hash)>\n`
+    /// - Blank line separator `\n`
+    /// - Standard `signed-note` signature lines:
+    ///   `— <signer_name> <base64(key_id_4B || timestamp_u64_be || signature_bytes)>\n`
+    ///   (no extra whitespace-separated timestamp column; `ML-DSA-65` + QTN PEN profile).
     pub fn to_c2sp_checkpoint_text(&self) -> Result<String, String> {
         let log_id = self.ca_id.issuance_log_id(self.log_number)?;
         let origin = log_id.to_mtc_origin_string()?;
@@ -222,11 +242,142 @@ impl MtcCheckpoint {
             text.push('\n');
             for cs in &self.checkpoint_signatures {
                 let cname = cs.cosigner_id.to_mtc_origin_string()?;
-                let sig_b64 = BASE64_STD.encode(&cs.signature);
-                text.push_str(&format!("— {cname} {} {sig_b64}\n", self.timestamp_unix));
+                let key_id = compute_c2sp_cosigner_key_id(&cname);
+                let mut raw_sig = Vec::with_capacity(4 + 8 + cs.signature.len());
+                raw_sig.extend_from_slice(&key_id);
+                raw_sig.extend_from_slice(&self.timestamp_unix.to_be_bytes());
+                raw_sig.extend_from_slice(&cs.signature);
+                let sig_b64 = BASE64_STD.encode(&raw_sig);
+                text.push_str(&format!("— {cname} {sig_b64}\n"));
             }
         }
         Ok(text)
+    }
+
+    /// Strictly parses and cryptographically verifies a `c2sp.org/signed-note` MTC checkpoint
+    /// against `ctx`'s CA Trust Anchor and independent Mirror Cosigner quorum policy (`M01`, `M07`).
+    /// Returns `(tree_size, root_hash, verified_timestamp_unix)`.
+    pub fn parse_and_verify_c2sp_signed_note(
+        text: &str,
+        ctx: &MtcVerifierContext,
+        expected_log_number: u16,
+    ) -> Result<(u64, [u8; 32], u64), String> {
+        if !text.ends_with('\n') || text.contains('\r') {
+            return Err("INVALID_SIGNED_NOTE_NEWLINE_TERMINATION".into());
+        }
+        let Some((note_body, sig_block)) = text.split_once("\n\n") else {
+            return Err("UNSIGNED_C2SP_CHECKPOINT_NOTE".into());
+        };
+        let body_lines: Vec<&str> = note_body.split('\n').collect();
+        if body_lines.len() != 3 {
+            return Err("INVALID_C2SP_CHECKPOINT_BODY_LINE_COUNT".into());
+        }
+        let expected_log_id = ctx.ca_id.issuance_log_id(expected_log_number)?;
+        let expected_origin = expected_log_id.to_mtc_origin_string()?;
+        if body_lines[0] != expected_origin {
+            return Err(format!(
+                "CHECKPOINT_ORIGIN_MISMATCH: expected '{}', got '{}'",
+                expected_origin, body_lines[0]
+            ));
+        }
+        let size_s = body_lines[1];
+        if size_s.is_empty() || (size_s.len() > 1 && size_s.starts_with('0')) {
+            return Err("NON_CANONICAL_CHECKPOINT_TREE_SIZE".into());
+        }
+        let tree_size: u64 = size_s
+            .parse()
+            .map_err(|_| "INVALID_CHECKPOINT_TREE_SIZE".to_string())?;
+        if tree_size > MTC_MAX_TREE_SIZE {
+            return Err("CHECKPOINT_TREE_SIZE_EXCEEDS_UINT48".into());
+        }
+        let root_vec = BASE64_STD
+            .decode(body_lines[2])
+            .map_err(|_| "INVALID_CHECKPOINT_ROOT_BASE64".to_string())?;
+        let root_hash: [u8; 32] = root_vec
+            .try_into()
+            .map_err(|_| "INVALID_CHECKPOINT_ROOT_HASH_LEN".to_string())?;
+
+        let sig_block_trimmed = &sig_block[..sig_block.len() - 1];
+        if sig_block_trimmed.is_empty() {
+            return Err("EMPTY_SIGNED_NOTE_SIGNATURE_BLOCK".into());
+        }
+
+        let mut ca_ok = false;
+        let mut mirror_orgs = std::collections::BTreeSet::new();
+        let mut seen_signers = std::collections::BTreeSet::new();
+        let mut min_ts = u64::MAX;
+
+        for line in sig_block_trimmed.split('\n') {
+            let Some(rest) = line.strip_prefix("— ") else {
+                return Err("MALFORMED_SIGNED_NOTE_SIGNATURE_PREFIX".into());
+            };
+            let Some((signer_name, b64_blob)) = rest.split_once(' ') else {
+                return Err("MALFORMED_SIGNED_NOTE_SIGNATURE_COLUMNS".into());
+            };
+            if signer_name.is_empty() || b64_blob.is_empty() || b64_blob.contains(' ') {
+                return Err("SIGNED_NOTE_EXTRA_SIGNATURE_COLUMNS_FORBIDDEN".into());
+            }
+            let Some(dotted) = signer_name.strip_prefix(super::MTC_PEN_ORIGIN_PREFIX) else {
+                continue; // Ignore unrecognized non-PEN note signers
+            };
+            let Ok(cosigner_id) = TrustAnchorId::from_dotted_ascii(dotted) else {
+                continue;
+            };
+            if !seen_signers.insert(cosigner_id.as_bytes().to_vec()) {
+                return Err("DUPLICATE_COSIGNER_LINE_IN_SIGNED_NOTE".into());
+            }
+            let raw = BASE64_STD
+                .decode(b64_blob)
+                .map_err(|_| "INVALID_SIGNED_NOTE_SIGNATURE_BASE64".to_string())?;
+            if raw.len() <= 12 {
+                return Err("TRUNCATED_SIGNED_NOTE_COSIGNATURE_BLOB".into());
+            }
+            let expected_kid = compute_c2sp_cosigner_key_id(signer_name);
+            if raw[0..4] != expected_kid {
+                return Err("SIGNED_NOTE_KEY_ID_MISMATCH".into());
+            }
+            let ts = u64::from_be_bytes(raw[4..12].try_into().unwrap());
+            if ts == 0 {
+                return Err("CHECKPOINT_COSIGNATURE_TIMESTAMP_MUST_BE_NONZERO".into());
+            }
+            let sig_bytes = &raw[12..];
+            let Some(trusted) = ctx.trusted_cosigner(cosigner_id.as_bytes()) else {
+                continue;
+            };
+            let target = CosignedSubtree {
+                cosigner_id: trusted.cosigner_id.clone(),
+                timestamp: ts,
+                log_id: expected_log_id.clone(),
+                start: 0,
+                end: tree_size,
+                subtree_hash: root_hash,
+            };
+            if verify_cosigned_subtree_signature(
+                trusted.sig_alg,
+                &trusted.public_key_bytes,
+                &target,
+                sig_bytes,
+            )
+            .is_ok()
+            {
+                min_ts = min_ts.min(ts);
+                if trusted.is_ca_cosigner {
+                    ca_ok = true;
+                } else {
+                    mirror_orgs.insert(trusted.operator_org_id.as_str());
+                }
+            }
+        }
+
+        let ca_satisfied = !ctx.policy.require_ca_cosigner || ca_ok;
+        if !ca_satisfied || mirror_orgs.len() < ctx.policy.min_independent_mirror_orgs {
+            return Err(format!(
+                "CHECKPOINT_QUORUM_INSUFFICIENT: ca_ok={ca_ok}, verified_mirror_orgs={}/{}",
+                mirror_orgs.len(),
+                ctx.policy.min_independent_mirror_orgs
+            ));
+        }
+        Ok((tree_size, root_hash, if min_ts == u64::MAX { 0 } else { min_ts }))
     }
 
     /// Selects the covering subtree & cosignatures for an entry `index` in `[prev_tree_size, tree_size)`.
@@ -364,18 +515,33 @@ impl MtcLandmarkBundle {
         out
     }
 
-    /// Parses and validates a `c2sp.org/mtc-tlog` `landmarks` text document at `now_unix`,
-    /// returning `(landmark_number, tree_size, expiry_unix)` entries in descending landmark order.
+    /// Strictly parses and validates a `c2sp.org/mtc-tlog` `landmarks` text document at `now_unix`
+    /// (`M15`: enforces trailing `\n`, forbids `\r`, whitespace padding, empty lines, leading zeros,
+    /// and `tree_size > MTC_MAX_TREE_SIZE`), returning `(landmark_number, tree_size, expiry_unix)`
+    /// entries in descending landmark order.
     pub fn decode_c2sp_landmarks_text(
         text: &str,
         now_unix: u64,
     ) -> Result<Vec<(u64, u64, u64)>, String> {
-        let mut lines = text.lines();
+        if text.is_empty() || !text.ends_with('\n') || text.contains('\r') {
+            return Err("INVALID_C2SP_LANDMARKS_NEWLINE_FORMAT".into());
+        }
+        let parse_strict_u64 = |s: &str, err_tag: &'static str| -> Result<u64, String> {
+            if s.is_empty()
+                || !s.bytes().all(|b| b.is_ascii_digit())
+                || (s.len() > 1 && s.starts_with('0'))
+            {
+                return Err(err_tag.into());
+            }
+            s.parse::<u64>().map_err(|_| err_tag.to_string())
+        };
+        let body = &text[..text.len() - 1];
+        let mut lines = body.split('\n');
         let first = lines.next().ok_or("EMPTY_C2SP_LANDMARKS_DOC")?;
-        let latest: u64 = first
-            .trim()
-            .parse()
-            .map_err(|_| "INVALID_LATEST_LANDMARK_HEADER".to_string())?;
+        let latest = parse_strict_u64(first, "INVALID_LATEST_LANDMARK_HEADER")?;
+        if latest > MTC_MAX_TREE_SIZE {
+            return Err("LANDMARK_NUMBER_EXCEEDS_UINT48_BOUND".into());
+        }
         let mut out = Vec::new();
         let mut prev_size: Option<u64> = None;
         let mut prev_exp: Option<u64> = None;
@@ -383,7 +549,7 @@ impl MtcLandmarkBundle {
 
         for (i, line) in lines.enumerate() {
             if line.is_empty() {
-                continue;
+                return Err("EMPTY_LINE_FORBIDDEN_IN_C2SP_LANDMARKS".into());
             }
             let lm_no = latest
                 .checked_sub(i as u64)
@@ -391,14 +557,19 @@ impl MtcLandmarkBundle {
             let (sz_s, exp_s) = line
                 .split_once(' ')
                 .ok_or("MALFORMED_C2SP_LANDMARK_ENTRY_LINE")?;
-            let sz: u64 = sz_s
-                .parse()
-                .map_err(|_| "INVALID_LANDMARK_TREE_SIZE".to_string())?;
-            let exp: u64 = exp_s
-                .parse()
-                .map_err(|_| "INVALID_LANDMARK_EXPIRY".to_string())?;
+            if exp_s.contains(' ') {
+                return Err("EXTRA_COLUMNS_IN_C2SP_LANDMARK_LINE".into());
+            }
+            let sz = parse_strict_u64(sz_s, "INVALID_LANDMARK_TREE_SIZE")?;
+            if sz > MTC_MAX_TREE_SIZE {
+                return Err("LANDMARK_TREE_SIZE_EXCEEDS_UINT48_CAPACITY".into());
+            }
+            let exp = parse_strict_u64(exp_s, "INVALID_LANDMARK_EXPIRY")?;
             if lm_no == 0 && (sz != 0 || exp != 0) {
                 return Err("LANDMARK_ZERO_MUST_BE_0_0".into());
+            }
+            if lm_no > 0 && sz == 0 {
+                return Err("POSITIVE_LANDMARK_MUST_HAVE_NONZERO_TREE_SIZE".into());
             }
             if let (Some(ps), Some(pe)) = (prev_size, prev_exp) {
                 if sz >= ps || exp > pe {
@@ -491,10 +662,41 @@ impl MtcTiledIssuanceLog {
 
     /// Recovers an existing `MtcTiledIssuanceLog` generation from its on-disk `C2SP tlog-tiles` directory.
     pub fn open_from_dir(log_dir: PathBuf) -> Result<Self, String> {
+        Self::open_from_dir_internal(log_dir, None)
+    }
+
+    /// Recovers and cross-verifies an on-disk generation against caller-pinned `(ca_id, track, log_number)` (`S04`).
+    pub fn open_from_dir_verified(
+        log_dir: PathBuf,
+        expected_ca_id: &TrustAnchorId,
+        expected_track: MtcCaTrack,
+        expected_log_number: u16,
+    ) -> Result<Self, String> {
+        Self::open_from_dir_internal(
+            log_dir,
+            Some((expected_ca_id, expected_track, expected_log_number)),
+        )
+    }
+
+    fn open_from_dir_internal(
+        log_dir: PathBuf,
+        expected: Option<(&TrustAnchorId, MtcCaTrack, u16)>,
+    ) -> Result<Self, String> {
         let meta_bytes = fs::read(log_dir.join("meta.cbor"))
             .map_err(|e| format!("READ_LOG_META_FAILED: {e}"))?;
         let meta: PersistedGenerationMeta = cbor2::from_slice(&meta_bytes)
             .map_err(|e| format!("DECODE_LOG_META_FAILED: {e}"))?;
+        if !meta.track.allows_log_number(meta.log_number) {
+            return Err("DISK_LOG_META_TRACK_LOG_NUMBER_MISMATCH".into());
+        }
+        if let Some((exp_ca, exp_track, exp_no)) = expected {
+            if &meta.ca_id != exp_ca || meta.track != exp_track || meta.log_number != exp_no {
+                return Err("DISK_LOG_META_IDENTITY_MISMATCH".into());
+            }
+        }
+        if meta.tree_size > MTC_MAX_TREE_SIZE {
+            return Err("DISK_LOG_META_TREE_SIZE_EXCEEDS_UINT48".into());
+        }
         let n = meta.tree_size as usize;
         let full_bundles = (n / MTC_TILE_WIDTH) as u64;
         let rem = n % MTC_TILE_WIDTH;
@@ -514,7 +716,16 @@ impl MtcTiledIssuanceLog {
         }
 
         let mut levels: Vec<Vec<[u8; 32]>> = vec![Vec::with_capacity(n)];
+        let mut recomputed_max_na = 0u64;
         for entry_wire in &encoded_entries {
+            let entry = MtcLogEntry::decode(entry_wire)?;
+            if let MtcLogEntryPayload::TbsCertEntry(ref tbs) = entry.payload {
+                if tbs.issuer_ca_id()? != meta.ca_id {
+                    return Err("DISK_LOG_ENTRY_ISSUER_MISMATCH".into());
+                }
+                let (_, na) = tbs.validity_unix()?;
+                recomputed_max_na = recomputed_max_na.max(na);
+            }
             levels[0].push(mtc_leaf_hash(entry_wire));
         }
         rebuild_upper_levels_from(&mut levels);
@@ -527,19 +738,69 @@ impl MtcTiledIssuanceLog {
             }
         }
 
-        Ok(Self {
+        let out = Self {
             ca_id: meta.ca_id,
             track: meta.track,
             log_number: meta.log_number,
             levels,
             encoded_entries,
-            max_not_after_unix: meta.max_not_after_unix,
+            max_not_after_unix: meta.max_not_after_unix.max(recomputed_max_na),
             latest_checkpoint: meta.latest_checkpoint,
             landmarks: meta.landmarks,
             flushed_full_hash_tiles,
             flushed_full_entry_tiles: full_bundles,
             log_dir: Some(log_dir),
-        })
+        };
+        out.validate_landmarks_and_checkpoint_integrity()?;
+        Ok(out)
+    }
+
+    /// Validates that persisted `landmarks` and `latest_checkpoint` match this log's rebuilt Merkle tree (`M05`, `S04`).
+    pub fn validate_landmarks_and_checkpoint_integrity(&self) -> Result<(), String> {
+        let cur_n = self.tree_size();
+        if self.landmarks.log_number != self.log_number || self.landmarks.records.is_empty() {
+            return Err("CORRUPT_LANDMARK_BUNDLE_HEADER".into());
+        }
+        if self.landmarks.records[0] != MtcLandmarkRecord::landmark_zero() {
+            return Err("CORRUPT_LANDMARK_ZERO_ANCHOR".into());
+        }
+        for (idx, rec) in self.landmarks.records.iter().enumerate().skip(1) {
+            let prev = &self.landmarks.records[idx - 1];
+            if rec.landmark_number != idx as u64
+                || rec.tree_size <= prev.tree_size
+                || rec.tree_size > cur_n
+                || rec.expiry_unix < prev.expiry_unix
+            {
+                return Err("CORRUPT_LANDMARK_SEQUENCE_MONOTONICITY".into());
+            }
+            for sub in [rec.left_subtree, rec.right_subtree] {
+                if sub.start < sub.end {
+                    let expected = self.subtree_hash(sub.start, sub.end)?;
+                    if !ct_eq_bytes(&expected, &*sub.subtree_hash) {
+                        return Err("CORRUPT_LANDMARK_SUBTREE_HASH_MISMATCH".into());
+                    }
+                } else if sub.start != sub.end || *sub.subtree_hash != EMPTY_TREE_SHA256 {
+                    return Err("CORRUPT_EMPTY_LANDMARK_SUBTREE".into());
+                }
+            }
+        }
+        if let Some(ref cp) = self.latest_checkpoint {
+            if cp.ca_id != self.ca_id || cp.log_number != self.log_number || cp.tree_size > cur_n {
+                return Err("CORRUPT_CHECKPOINT_METADATA_BOUNDS".into());
+            }
+            if cp.tree_size == cur_n && !ct_eq_bytes(&*cp.root_hash, &self.root_hash()) {
+                return Err("CORRUPT_CHECKPOINT_ROOT_HASH_MISMATCH".into());
+            }
+            for sub in [cp.left_covering, cp.right_covering] {
+                if sub.start < sub.end {
+                    let expected = self.subtree_hash(sub.start, sub.end)?;
+                    if !ct_eq_bytes(&expected, &*sub.subtree_hash) {
+                        return Err("CORRUPT_CHECKPOINT_COVERING_SUBTREE_MISMATCH".into());
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     #[inline]
@@ -571,8 +832,8 @@ impl MtcTiledIssuanceLog {
         }
     }
 
-    /// Truncates an in-memory log back to `target_size` leaves (used for `O(1)` gateway rollback
-    /// without cloning `MtcTiledIssuanceLog`, and for torn-write WAL recovery).
+    /// Truncates an in-memory log back to `target_size` leaves and restores exact
+    /// `max_not_after_unix` / `latest_checkpoint` metadata (`S03`).
     pub fn truncate_to_size(&mut self, target_size: u64) -> Result<(), String> {
         let cur = self.tree_size();
         if target_size > cur {
@@ -586,11 +847,33 @@ impl MtcTiledIssuanceLog {
         if self.log_dir.is_some() {
             return Err("MTC_TRUNCATE_DISK_BACKED_UNSUPPORTED".into());
         }
+        if self.landmarks.latest_tree_size() > target_size {
+            return Err("MTC_TRUNCATE_PAST_PUBLISHED_LANDMARK_FORBIDDEN".into());
+        }
         let n = target_size as usize;
         self.encoded_entries.truncate(n);
         self.levels.truncate(1);
         self.levels[0].truncate(n);
         rebuild_upper_levels_from(&mut self.levels);
+
+        let mut recomputed_max_na = 0u64;
+        for wire in &self.encoded_entries {
+            if let Ok(entry) = MtcLogEntry::decode(wire) {
+                if let MtcLogEntryPayload::TbsCertEntry(ref tbs) = entry.payload {
+                    if let Ok((_, na)) = tbs.validity_unix() {
+                        recomputed_max_na = recomputed_max_na.max(na);
+                    }
+                }
+            }
+        }
+        self.max_not_after_unix = recomputed_max_na;
+        if self
+            .latest_checkpoint
+            .as_ref()
+            .is_some_and(|cp| cp.tree_size > target_size)
+        {
+            self.latest_checkpoint = None;
+        }
         Ok(())
     }
 
@@ -600,31 +883,42 @@ impl MtcTiledIssuanceLog {
             .expect("0..tree_size is always a valid aligned subtree")
     }
 
-    /// Appends a batch of `MtcLogEntry` records atomically, returning `(first_index, serial_numbers)`
-    /// and flushing any newly sealed `8,192 B` immutable tiles to disk (`<= 2 ms` per 1,000 entries).
-    pub fn append_entries(&mut self, entries: &[MtcLogEntry]) -> Result<(u64, Vec<u64>), String> {
-        if entries.is_empty() {
-            return Ok((self.tree_size(), Vec::new()));
-        }
+    /// Pre-validates an append batch without mutating in-memory or on-disk log state (`S08`).
+    pub fn validate_append_batch(&self, entries: &[MtcLogEntry]) -> Result<(), String> {
+        let _ = self.prepare_append_batch(entries)?;
+        Ok(())
+    }
+
+    fn prepare_append_batch(
+        &self,
+        entries: &[MtcLogEntry],
+    ) -> Result<(u64, Vec<Vec<u8>>, Vec<[u8; 32]>, u64, Vec<u64>), String> {
         let start_index = self.tree_size();
+        if entries.is_empty() {
+            return Ok((
+                start_index,
+                Vec::new(),
+                Vec::new(),
+                self.max_not_after_unix,
+                Vec::new(),
+            ));
+        }
         let new_size = start_index
             .checked_add(entries.len() as u64)
             .ok_or("MTC_TREE_SIZE_U64_OVERFLOW")?;
         if new_size > MTC_MAX_TREE_SIZE {
             return Err("MTC_LOG_EXCEEDS_UINT48_CAPACITY".into());
         }
-
-        // Validate & encode all entries BEFORE mutating state (atomic rollback safety):
         let mut batch_wires = Vec::with_capacity(entries.len());
         let mut batch_leaves = Vec::with_capacity(entries.len());
         let mut batch_max_na = self.max_not_after_unix;
         let mut serials = Vec::with_capacity(entries.len());
-
         for (off, entry) in entries.iter().enumerate() {
             if let MtcLogEntryPayload::TbsCertEntry(ref tbs) = entry.payload {
                 if tbs.issuer_ca_id()? != self.ca_id {
                     return Err("LOG_ENTRY_ISSUER_DOES_NOT_MATCH_CA_ID".into());
                 }
+                tbs.validate_for_track(self.track)?;
                 let (_, na) = tbs.validity_unix()?;
                 if na > batch_max_na {
                     batch_max_na = na;
@@ -638,15 +932,53 @@ impl MtcTiledIssuanceLog {
                 start_index + (off as u64),
             )?);
         }
+        Ok((start_index, batch_wires, batch_leaves, batch_max_na, serials))
+    }
 
+    fn apply_prepared_append(
+        &mut self,
+        start_index: u64,
+        batch_wires: Vec<Vec<u8>>,
+        batch_leaves: Vec<[u8; 32]>,
+        batch_max_na: u64,
+    ) -> Result<(), String> {
+        if batch_wires.is_empty() {
+            return Ok(());
+        }
+        let prev_max_na = self.max_not_after_unix;
+        let prev_hash_flushed = self.flushed_full_hash_tiles;
+        let prev_entry_flushed = self.flushed_full_entry_tiles;
         self.levels[0].extend_from_slice(&batch_leaves);
         self.encoded_entries.extend(batch_wires);
         self.max_not_after_unix = batch_max_na;
         rebuild_upper_levels_from(&mut self.levels);
 
         if self.log_dir.is_some() {
-            self.flush_newly_sealed_tiles_and_tails(0)?;
+            if let Err(e) = self.flush_newly_sealed_tiles_and_tails(0) {
+                // Roll back in-memory buffers so memory never advances ahead of failed disk I/O (`S02`):
+                let n = start_index as usize;
+                self.encoded_entries.truncate(n);
+                self.levels.truncate(1);
+                self.levels[0].truncate(n);
+                rebuild_upper_levels_from(&mut self.levels);
+                self.max_not_after_unix = prev_max_na;
+                self.flushed_full_hash_tiles = prev_hash_flushed;
+                self.flushed_full_entry_tiles = prev_entry_flushed;
+                return Err(e);
+            }
         }
+        Ok(())
+    }
+
+    /// Appends a batch of `MtcLogEntry` records atomically, returning `(first_index, serial_numbers)`
+    /// and flushing any newly sealed `8,192 B` immutable tiles to disk (`<= 2 ms` per 1,000 entries).
+    pub fn append_entries(&mut self, entries: &[MtcLogEntry]) -> Result<(u64, Vec<u64>), String> {
+        if entries.is_empty() {
+            return Ok((self.tree_size(), Vec::new()));
+        }
+        let (start_index, batch_wires, batch_leaves, batch_max_na, serials) =
+            self.prepare_append_batch(entries)?;
+        self.apply_prepared_append(start_index, batch_wires, batch_leaves, batch_max_na)?;
         Ok((start_index, serials))
     }
 
@@ -783,15 +1115,22 @@ impl MtcTiledIssuanceLog {
         if tree_h >= self.levels.len() {
             return Err("HASH_TILE_LEVEL_NOT_YET_POPULATED".into());
         }
-        let start = (tile_index as usize)
-            .checked_mul(MTC_TILE_WIDTH)
+        let start_u64 = tile_index
+            .checked_mul(MTC_TILE_WIDTH as u64)
             .ok_or("HASH_TILE_INDEX_OVERFLOW")?;
-        let end = start + width;
-        if end > self.levels[tree_h].len() {
-            return Err("HASH_TILE_OUT_OF_BOUNDS".into());
+        let end_u64 = start_u64
+            .checked_add(width as u64)
+            .ok_or("HASH_TILE_END_OVERFLOW")?;
+        if end_u64 > MTC_MAX_TREE_SIZE {
+            return Err("HASH_TILE_EXCEEDS_UINT48_CAPACITY".into());
         }
+        let start = usize::try_from(start_u64).map_err(|_| "HASH_TILE_INDEX_USIZE_OVERFLOW")?;
+        let end = usize::try_from(end_u64).map_err(|_| "HASH_TILE_END_USIZE_OVERFLOW")?;
+        let slice = self.levels[tree_h]
+            .get(start..end)
+            .ok_or("HASH_TILE_OUT_OF_BOUNDS")?;
         let mut out = Vec::with_capacity(width * 32);
-        for h in &self.levels[tree_h][start..end] {
+        for h in slice {
             out.extend_from_slice(h);
         }
         Ok(out)
@@ -808,14 +1147,22 @@ impl MtcTiledIssuanceLog {
             Some(w) if (1..=255).contains(&w) => w as usize,
             _ => return Err("INVALID_ENTRY_BUNDLE_PARTIAL_WIDTH".into()),
         };
-        let start = (tile_index as usize)
-            .checked_mul(MTC_TILE_WIDTH)
+        let start_u64 = tile_index
+            .checked_mul(MTC_TILE_WIDTH as u64)
             .ok_or("ENTRY_BUNDLE_INDEX_OVERFLOW")?;
-        let end = start + width;
-        if end > self.encoded_entries.len() {
-            return Err("ENTRY_BUNDLE_OUT_OF_BOUNDS".into());
+        let end_u64 = start_u64
+            .checked_add(width as u64)
+            .ok_or("ENTRY_BUNDLE_END_OVERFLOW")?;
+        if end_u64 > MTC_MAX_TREE_SIZE {
+            return Err("ENTRY_BUNDLE_EXCEEDS_UINT48_CAPACITY".into());
         }
-        Ok(encode_entry_bundle_slice(&self.encoded_entries[start..end]))
+        let start = usize::try_from(start_u64).map_err(|_| "ENTRY_BUNDLE_INDEX_USIZE_OVERFLOW")?;
+        let end = usize::try_from(end_u64).map_err(|_| "ENTRY_BUNDLE_END_USIZE_OVERFLOW")?;
+        let slice = self
+            .encoded_entries
+            .get(start..end)
+            .ok_or("ENTRY_BUNDLE_OUT_OF_BOUNDS")?;
+        Ok(encode_entry_bundle_slice(slice))
     }
 
     /// Serves any `C2SP tlog-tiles` relative path (`tile/<L>/...` or `tile/entries/...`).
@@ -941,31 +1288,56 @@ impl MtcTiledIssuanceLog {
         Ok(cp)
     }
 
-    /// Allocates a new Landmark at `self.tree_size()` if entries were added since the previous
-    /// Landmark (`draft-09` §6.4.2).
+    /// Allocates a new Landmark strictly up to the latest policy-cosigned checkpoint boundary
+    /// (`draft-09` §6.4.2, `M06` — uncheckpointed leaves are never promoted to Landmarks!).
     pub fn allocate_landmark(
         &mut self,
         now_unix: u64,
         max_cert_lifetime_secs: u64,
     ) -> Result<Option<MtcLandmarkRecord>, String> {
-        let cur_size = self.tree_size();
         let prev_rec = self.landmarks.records.last().unwrap();
-        if cur_size == prev_rec.tree_size {
+        let Some(ref cp) = self.latest_checkpoint else {
+            if self.tree_size() == prev_rec.tree_size {
+                return Ok(None);
+            }
+            return Err("LANDMARK_REQUIRES_COSIGNED_CHECKPOINT".into());
+        };
+        let has_ca_sig = cp
+            .checkpoint_signatures
+            .iter()
+            .any(|s| s.cosigner_id == self.ca_id);
+        let mirror_sig_count = cp
+            .checkpoint_signatures
+            .iter()
+            .filter(|s| s.cosigner_id != self.ca_id)
+            .count();
+        let min_mirrors = match self.track {
+            MtcCaTrack::TrackAPublicWebPki => 2,
+            MtcCaTrack::TrackBSovereignAgent => 0,
+        };
+        if !has_ca_sig || mirror_sig_count < min_mirrors {
+            return Err("LANDMARK_CHECKPOINT_MISSING_REQUIRED_COSIGNER_QUORUM".into());
+        }
+        let target_size = cp.tree_size;
+        if target_size > self.tree_size() {
+            return Err("LANDMARK_CHECKPOINT_EXCEEDS_LOG_TREE_SIZE".into());
+        }
+        if target_size <= prev_rec.tree_size {
             return Ok(None);
         }
         let prev_size = prev_rec.tree_size;
         let prev_exp = prev_rec.expiry_unix;
         let lm_number = prev_rec.landmark_number + 1;
-        // `draft-09` §6.4.1: expiry MUST be >= previous landmark expiry AND >= every entry's `notAfter`!
+        // `draft-09` §6.4.1: expiry MUST be >= previous landmark expiry AND >= every covered entry's `notAfter`!
         let expiry_unix = now_unix
             .saturating_add(max_cert_lifetime_secs)
             .max(self.max_not_after_unix.saturating_add(1))
             .max(prev_exp);
 
-        let ((ls, le), (rs, re)) = find_covering_subtrees(prev_size, cur_size)?;
+        let ((ls, le), (rs, re)) = find_covering_subtrees(prev_size, target_size)?;
         let rec = MtcLandmarkRecord {
             landmark_number: lm_number,
-            tree_size: cur_size,
+            tree_size: target_size,
             expiry_unix,
             left_subtree: AlignedSubtreeDigest {
                 start: ls,
@@ -1145,8 +1517,52 @@ fn atomic_write_file(target: &Path, bytes: &[u8]) -> Result<(), String> {
         let mut f = fs::File::create(&tmp).map_err(|e| format!("CREATE_TMP_FAILED: {e}"))?;
         f.write_all(bytes)
             .map_err(|e| format!("WRITE_TMP_FAILED: {e}"))?;
+        f.sync_all()
+            .map_err(|e| format!("FSYNC_TMP_FAILED: {e}"))?;
     }
-    fs::rename(&tmp, target).map_err(|e| format!("ATOMIC_RENAME_FAILED: {e}"))
+    fs::rename(&tmp, target).map_err(|e| format!("ATOMIC_RENAME_FAILED: {e}"))?;
+    #[cfg(unix)]
+    if let Some(parent) = target.parent() {
+        if !parent.as_os_str().is_empty() {
+            let dir =
+                fs::File::open(parent).map_err(|e| format!("OPEN_PARENT_DIR_FAILED: {e}"))?;
+            dir.sync_all()
+                .map_err(|e| format!("FSYNC_PARENT_DIR_FAILED: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+struct PortableGenerationSnapshot {
+    #[cbor(key = 1)]
+    log_number: u16,
+    #[cbor(key = 2)]
+    encoded_entries: Vec<ByteBuf>,
+    #[cbor(key = 3)]
+    max_not_after_unix: u64,
+    #[cbor(key = 4)]
+    latest_checkpoint: Option<MtcCheckpoint>,
+    #[cbor(key = 5)]
+    landmarks: MtcLandmarkBundle,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+struct PortableDualTrackStoreSnapshot {
+    #[cbor(key = 1)]
+    pen: u64,
+    #[cbor(key = 2)]
+    track_a_current_log: u16,
+    #[cbor(key = 3)]
+    track_a_retired_ranges: Vec<RevokedSerialRange>,
+    #[cbor(key = 4)]
+    track_a_generations: Vec<PortableGenerationSnapshot>,
+    #[cbor(key = 5)]
+    track_b_current_log: u16,
+    #[cbor(key = 6)]
+    track_b_retired_ranges: Vec<RevokedSerialRange>,
+    #[cbor(key = 7)]
+    track_b_generations: Vec<PortableGenerationSnapshot>,
 }
 
 #[derive(Clone, Debug, Cbor)]
@@ -1230,17 +1646,51 @@ impl MtcDualTrackTiledStore {
             let raw = fs::read(&index_path).map_err(|e| format!("READ_STORE_INDEX_FAILED: {e}"))?;
             let idx: PersistedDualTrackIndex =
                 cbor2::from_slice(&raw).map_err(|e| format!("DECODE_STORE_INDEX_FAILED: {e}"))?;
+            if idx.pen != pen {
+                return Err(format!(
+                    "STORE_INDEX_PEN_MISMATCH: disk {} != caller {}",
+                    idx.pen, pen
+                ));
+            }
+            if !MtcCaTrack::TrackAPublicWebPki.allows_log_number(idx.track_a_current_log)
+                || !MtcCaTrack::TrackBSovereignAgent.allows_log_number(idx.track_b_current_log)
+            {
+                return Err("STORE_INDEX_CURRENT_LOG_TRACK_PARTITION_INVALID".into());
+            }
+            if !idx.track_a_active_logs.contains(&idx.track_a_current_log)
+                || !idx.track_b_active_logs.contains(&idx.track_b_current_log)
+            {
+                return Err("CORRUPT_STORE_INDEX_MISSING_CURRENT_GENERATION".into());
+            }
+            let ca_a = MtcCaTrack::TrackAPublicWebPki.ca_id(pen);
+            let ca_b = MtcCaTrack::TrackBSovereignAgent.ca_id(pen);
             let mut track_a_logs = BTreeMap::new();
             for log_no in idx.track_a_active_logs {
                 let dir = Self::generation_dir(&base_dir, MtcCaTrack::TrackAPublicWebPki, log_no);
-                track_a_logs.insert(log_no, MtcTiledIssuanceLog::open_from_dir(dir)?);
+                track_a_logs.insert(
+                    log_no,
+                    MtcTiledIssuanceLog::open_from_dir_verified(
+                        dir,
+                        &ca_a,
+                        MtcCaTrack::TrackAPublicWebPki,
+                        log_no,
+                    )?,
+                );
             }
             let mut track_b_logs = BTreeMap::new();
             for log_no in idx.track_b_active_logs {
                 let dir = Self::generation_dir(&base_dir, MtcCaTrack::TrackBSovereignAgent, log_no);
-                track_b_logs.insert(log_no, MtcTiledIssuanceLog::open_from_dir(dir)?);
+                track_b_logs.insert(
+                    log_no,
+                    MtcTiledIssuanceLog::open_from_dir_verified(
+                        dir,
+                        &ca_b,
+                        MtcCaTrack::TrackBSovereignAgent,
+                        log_no,
+                    )?,
+                );
             }
-            return Ok(Self {
+            let reopened = Self {
                 pen: idx.pen,
                 base_dir: Some(base_dir),
                 track_a_logs,
@@ -1249,7 +1699,9 @@ impl MtcDualTrackTiledStore {
                 track_b_logs,
                 track_b_current_log: idx.track_b_current_log,
                 track_b_retired_ranges: idx.track_b_retired_ranges,
-            });
+            };
+            reopened.sweep_retired_directories();
+            return Ok(reopened);
         }
 
         let ca_a = MtcCaTrack::TrackAPublicWebPki.ca_id(pen);
@@ -1372,15 +1824,102 @@ impl MtcDualTrackTiledStore {
         Ok((log_no, first_idx, serials))
     }
 
-    /// Deterministically commits the dual-track active log state into the unified 32-byte
-    /// `ct_mmb_root` (`[0u8; 32]` when both logs are empty at initial genesis).
+    /// Atomically pre-validates and commits `track_a_entries` and `track_b_entries` across both
+    /// tracks (`S02`): if either track fails validation or disk tile flushing, neither track advances!
+    pub fn append_dual_track_atomic(
+        &mut self,
+        track_a_entries: &[MtcLogEntry],
+        track_b_entries: &[MtcLogEntry],
+    ) -> Result<((u16, u64, Vec<u64>), (u16, u64, Vec<u64>)), String> {
+        let log_a_no = self.track_a_current_log;
+        let log_b_no = self.track_b_current_log;
+        let prep_a = self
+            .track_a_logs
+            .get(&log_a_no)
+            .ok_or("MISSING_ACTIVE_TRACK_A_GENERATION")?
+            .prepare_append_batch(track_a_entries)?;
+        let prep_b = self
+            .track_b_logs
+            .get(&log_b_no)
+            .ok_or("MISSING_ACTIVE_TRACK_B_GENERATION")?
+            .prepare_append_batch(track_b_entries)?;
+
+        let prev_a_max_na = self.track_a_logs[&log_a_no].max_not_after_unix;
+        self.track_a_logs
+            .get_mut(&log_a_no)
+            .unwrap()
+            .apply_prepared_append(prep_a.0, prep_a.1, prep_a.2, prep_a.3)?;
+
+        if let Err(e) = self
+            .track_b_logs
+            .get_mut(&log_b_no)
+            .unwrap()
+            .apply_prepared_append(prep_b.0, prep_b.1, prep_b.2, prep_b.3)
+        {
+            if !track_a_entries.is_empty() {
+                let la = self.track_a_logs.get_mut(&log_a_no).unwrap();
+                let n = prep_a.0 as usize;
+                la.encoded_entries.truncate(n);
+                la.levels.truncate(1);
+                la.levels[0].truncate(n);
+                rebuild_upper_levels_from(&mut la.levels);
+                la.max_not_after_unix = prev_a_max_na;
+            }
+            return Err(e);
+        }
+        Ok(((log_a_no, prep_a.0, prep_a.4), (log_b_no, prep_b.0, prep_b.4)))
+    }
+
+    /// Commits all retained non-current generations and retired serial ranges into a compact 32-byte
+    /// digest (`[0u8; 32]` when only the current active generations exist with zero retired ranges, `S05`).
+    pub fn historical_generations_digest(&self) -> [u8; 32] {
+        let has_hist_a = self.track_a_logs.len() > 1 || !self.track_a_retired_ranges.is_empty();
+        let has_hist_b = self.track_b_logs.len() > 1 || !self.track_b_retired_ranges.is_empty();
+        if !has_hist_a && !has_hist_b {
+            return [0u8; 32];
+        }
+        let mut h = Sha256::new();
+        h.update(b"QTN-MTC-HIST-GENS-V3|");
+        h.update((self.track_a_logs.len().saturating_sub(1) as u32).to_be_bytes());
+        for (&no, log) in &self.track_a_logs {
+            if no != self.track_a_current_log {
+                h.update(no.to_be_bytes());
+                h.update(log.tree_size().to_be_bytes());
+                h.update(log.root_hash());
+            }
+        }
+        h.update((self.track_a_retired_ranges.len() as u32).to_be_bytes());
+        for r in &self.track_a_retired_ranges {
+            h.update(r.start_inclusive.to_be_bytes());
+            h.update(r.end_inclusive.to_be_bytes());
+        }
+        h.update((self.track_b_logs.len().saturating_sub(1) as u32).to_be_bytes());
+        for (&no, log) in &self.track_b_logs {
+            if no != self.track_b_current_log {
+                h.update(no.to_be_bytes());
+                h.update(log.tree_size().to_be_bytes());
+                h.update(log.root_hash());
+            }
+        }
+        h.update((self.track_b_retired_ranges.len() as u32).to_be_bytes());
+        for r in &self.track_b_retired_ranges {
+            h.update(r.start_inclusive.to_be_bytes());
+            h.update(r.end_inclusive.to_be_bytes());
+        }
+        h.finalize().into()
+    }
+
+    /// Deterministically commits the dual-track active + retained historical log state into the
+    /// unified 32-byte `ct_mmb_root` (`[0u8; 32]` when both logs are empty at initial genesis, `S05`).
     pub fn ct_commitment_root(&self) -> [u8; 32] {
         let la = self.current_log(MtcCaTrack::TrackAPublicWebPki);
         let lb = self.current_log(MtcCaTrack::TrackBSovereignAgent);
+        let hist = self.historical_generations_digest();
         if self.track_a_current_log == TRACK_A_INITIAL_LOG_NUMBER
             && self.track_b_current_log == TRACK_B_INITIAL_LOG_NUMBER
             && la.tree_size() == 0
             && lb.tree_size() == 0
+            && hist == [0u8; 32]
         {
             return [0u8; 32];
         }
@@ -1393,6 +1932,9 @@ impl MtcDualTrackTiledStore {
         h.update(self.track_b_current_log.to_be_bytes());
         h.update(lb.tree_size().to_be_bytes());
         h.update(lb.root_hash());
+        if hist != [0u8; 32] {
+            h.update(hist);
+        }
         h.finalize().into()
     }
 
@@ -1428,60 +1970,215 @@ impl MtcDualTrackTiledStore {
         Ok(next)
     }
 
-    /// `O(1)` whole-directory pruning of historical issuance logs (`log_no < current_log_number`)
-    /// whose `max_not_after_unix < now_unix`: removes `<base_dir>/<track>/log-<log_no>/`, drops
-    /// in-memory tiles, and records `[log_no << 48, (log_no << 48) | 0xFFFF_FFFF_FFFF]` into
-    /// `retired_ranges` so pruned serials are permanently rejected (`QTN-REFACTOR-MTC-V3` §4.2).
+    fn sweep_retired_directories(&self) {
+        let Some(ref base) = self.base_dir else {
+            return;
+        };
+        for (track, ranges) in [
+            (MtcCaTrack::TrackAPublicWebPki, &self.track_a_retired_ranges),
+            (MtcCaTrack::TrackBSovereignAgent, &self.track_b_retired_ranges),
+        ] {
+            for r in ranges {
+                let no = (r.start_inclusive >> 48) as u16;
+                if r.start_inclusive == ((no as u64) << 48)
+                    && r.end_inclusive == (((no as u64) << 48) | 0x0000_FFFF_FFFF_FFFF)
+                {
+                    let dir = Self::generation_dir(base, track, no);
+                    if dir.exists() {
+                        let _ = fs::remove_dir_all(&dir);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Two-phase generation retirement (`S06`):
+    /// 1. **Logical retirement (`O(1)` per expired generation)**: atomically records
+    ///    `[log_no << 48, (log_no << 48) | 0xFFFF_FFFF_FFFF]` into `retired_ranges`, drops `log_no`
+    ///    from the active generation index, and `fsync`s `store_index.cbor` **before** unlinking
+    ///    any files on disk (so an interrupted prune can never leave `store_index.cbor` pointing
+    ///    at a deleted directory!).
+    /// 2. **Physical reclamation (idempotent, proportional to generation tile count)**: removes
+    ///    `<base_dir>/<track>/log-<log_no>/` (also retried automatically by `sweep_retired_directories`).
     pub fn prune_expired_logs(
         &mut self,
         track: MtcCaTrack,
         now_unix: u64,
     ) -> Result<Vec<u16>, String> {
         let cur_no = self.current_log_number(track);
-        let (logs, retired) = match track {
-            MtcCaTrack::TrackAPublicWebPki => (
-                &mut self.track_a_logs,
-                &mut self.track_a_retired_ranges,
-            ),
-            MtcCaTrack::TrackBSovereignAgent => (
-                &mut self.track_b_logs,
-                &mut self.track_b_retired_ranges,
-            ),
+        let candidates: Vec<u16> = {
+            let logs = match track {
+                MtcCaTrack::TrackAPublicWebPki => &self.track_a_logs,
+                MtcCaTrack::TrackBSovereignAgent => &self.track_b_logs,
+            };
+            logs.iter()
+                .filter_map(|(&no, log)| {
+                    (no < cur_no && now_unix > log.max_not_after_unix).then_some(no)
+                })
+                .collect()
         };
+        if candidates.is_empty() {
+            self.sweep_retired_directories();
+            return Ok(Vec::new());
+        }
 
-        let candidates: Vec<u16> = logs
-            .iter()
-            .filter_map(|(&no, log)| {
-                (no < cur_no && now_unix > log.max_not_after_unix).then_some(no)
-            })
-            .collect();
-
-        for &no in &candidates {
-            if let Some(removed) = logs.remove(&no) {
-                if let Some(ref dir) = removed.log_dir {
-                    if dir.exists() {
-                        fs::remove_dir_all(dir)
-                            .map_err(|e| format!("PRUNE_REMOVE_DIR_FAILED: {e}"))?;
+        let mut dirs_to_unlink = Vec::with_capacity(candidates.len());
+        {
+            let (logs, retired) = match track {
+                MtcCaTrack::TrackAPublicWebPki => (
+                    &mut self.track_a_logs,
+                    &mut self.track_a_retired_ranges,
+                ),
+                MtcCaTrack::TrackBSovereignAgent => (
+                    &mut self.track_b_logs,
+                    &mut self.track_b_retired_ranges,
+                ),
+            };
+            for &no in &candidates {
+                let start_s = (no as u64) << 48;
+                let end_s = start_s | 0x0000_FFFF_FFFF_FFFF;
+                let range = RevokedSerialRange::inclusive(start_s, end_s);
+                if !retired.contains(&range) {
+                    retired.push(range);
+                }
+                if let Some(removed) = logs.remove(&no) {
+                    if let Some(dir) = removed.log_dir {
+                        dirs_to_unlink.push(dir);
                     }
                 }
             }
-            let start_s = (no as u64) << 48;
-            let end_s = start_s | 0x0000_FFFF_FFFF_FFFF;
-            retired.push(RevokedSerialRange::inclusive(start_s, end_s));
         }
-        if !candidates.is_empty() {
-            self.persist_index()?;
+        // Persist logical retirement index FIRST before unlinking directories (`S06`):
+        self.persist_index()?;
+
+        for dir in dirs_to_unlink {
+            if dir.exists() {
+                fs::remove_dir_all(&dir)
+                    .map_err(|e| format!("PRUNE_REMOVE_DIR_FAILED: {e}"))?;
+            }
         }
         Ok(candidates)
     }
 
-    /// Exports the compact `Copy` (`3,104 B`) dual-track binary-carry peak frontier for `O(1)`
+    /// Serializes all retained generations, entries, landmarks, checkpoints, and retired ranges into
+    /// canonical CBOR bytes for `CertRegistrySnapshot` / `QtnStorageEngine` recovery (`M05`, `S05`).
+    pub fn to_portable_snapshot_bytes(&self) -> Result<Vec<u8>, String> {
+        let export_gens = |map: &BTreeMap<u16, MtcTiledIssuanceLog>| -> Vec<PortableGenerationSnapshot> {
+            map.iter()
+                .map(|(&no, log)| PortableGenerationSnapshot {
+                    log_number: no,
+                    encoded_entries: log
+                        .encoded_entries
+                        .iter()
+                        .map(|e| ByteBuf::from(e.clone()))
+                        .collect(),
+                    max_not_after_unix: log.max_not_after_unix,
+                    latest_checkpoint: log.latest_checkpoint.clone(),
+                    landmarks: log.landmarks.clone(),
+                })
+                .collect()
+        };
+        let snap = PortableDualTrackStoreSnapshot {
+            pen: self.pen,
+            track_a_current_log: self.track_a_current_log,
+            track_a_retired_ranges: self.track_a_retired_ranges.clone(),
+            track_a_generations: export_gens(&self.track_a_logs),
+            track_b_current_log: self.track_b_current_log,
+            track_b_retired_ranges: self.track_b_retired_ranges.clone(),
+            track_b_generations: export_gens(&self.track_b_logs),
+        };
+        cbor2::to_canonical_vec(&snap).map_err(|e| format!("ENCODE_MTC_STORE_SNAPSHOT: {e}"))
+    }
+
+    /// Reconstructs and cryptographically verifies an in-memory `MtcDualTrackTiledStore` (including
+    /// historical rotated generations, active landmarks, checkpoints, and retired ranges; `M05`, `S05`).
+    pub fn from_portable_snapshot_bytes(bytes: &[u8]) -> Result<Self, String> {
+        let snap: PortableDualTrackStoreSnapshot =
+            cbor2::from_slice(bytes).map_err(|e| format!("DECODE_MTC_STORE_SNAPSHOT: {e}"))?;
+        if !MtcCaTrack::TrackAPublicWebPki.allows_log_number(snap.track_a_current_log)
+            || !MtcCaTrack::TrackBSovereignAgent.allows_log_number(snap.track_b_current_log)
+        {
+            return Err("MTC_STORE_SNAPSHOT_INVALID_CURRENT_LOG_PARTITION".into());
+        }
+        let restore_gens = |track: MtcCaTrack,
+                            gens: Vec<PortableGenerationSnapshot>,
+                            current_no: u16|
+         -> Result<BTreeMap<u16, MtcTiledIssuanceLog>, String> {
+            let ca_id = track.ca_id(snap.pen);
+            let mut out = BTreeMap::new();
+            for g in gens {
+                if !track.allows_log_number(g.log_number) || out.contains_key(&g.log_number) {
+                    return Err("MTC_STORE_SNAPSHOT_INVALID_OR_DUPLICATE_GENERATION".into());
+                }
+                let n = g.encoded_entries.len();
+                let mut encoded_entries = Vec::with_capacity(n);
+                let mut levels = vec![Vec::with_capacity(n)];
+                let mut recomputed_max_na = 0u64;
+                for raw in g.encoded_entries {
+                    let v = raw.into_vec();
+                    let entry = MtcLogEntry::decode(&v)?;
+                    if let MtcLogEntryPayload::TbsCertEntry(ref tbs) = entry.payload {
+                        if tbs.issuer_ca_id()? != ca_id {
+                            return Err("MTC_STORE_SNAPSHOT_ENTRY_CA_ID_MISMATCH".into());
+                        }
+                        let (_, na) = tbs.validity_unix()?;
+                        recomputed_max_na = recomputed_max_na.max(na);
+                    }
+                    levels[0].push(mtc_leaf_hash(&v));
+                    encoded_entries.push(v);
+                }
+                rebuild_upper_levels_from(&mut levels);
+                let log = MtcTiledIssuanceLog {
+                    ca_id: ca_id.clone(),
+                    track,
+                    log_number: g.log_number,
+                    levels,
+                    encoded_entries,
+                    max_not_after_unix: g.max_not_after_unix.max(recomputed_max_na),
+                    latest_checkpoint: g.latest_checkpoint,
+                    landmarks: g.landmarks,
+                    flushed_full_hash_tiles: [0; 7],
+                    flushed_full_entry_tiles: 0,
+                    log_dir: None,
+                };
+                log.validate_landmarks_and_checkpoint_integrity()?;
+                out.insert(g.log_number, log);
+            }
+            if !out.contains_key(&current_no) {
+                return Err("MTC_STORE_SNAPSHOT_MISSING_CURRENT_GENERATION".into());
+            }
+            Ok(out)
+        };
+        let track_a_logs = restore_gens(
+            MtcCaTrack::TrackAPublicWebPki,
+            snap.track_a_generations,
+            snap.track_a_current_log,
+        )?;
+        let track_b_logs = restore_gens(
+            MtcCaTrack::TrackBSovereignAgent,
+            snap.track_b_generations,
+            snap.track_b_current_log,
+        )?;
+        Ok(Self {
+            pen: snap.pen,
+            base_dir: None,
+            track_a_logs,
+            track_a_current_log: snap.track_a_current_log,
+            track_a_retired_ranges: snap.track_a_retired_ranges,
+            track_b_logs,
+            track_b_current_log: snap.track_b_current_log,
+            track_b_retired_ranges: snap.track_b_retired_ranges,
+        })
+    }
+
+    /// Exports the compact `Copy` (`3,136 B`) dual-track binary-carry peak frontier for `O(1)`
     /// speculative block execution without cloning any tile buffers (`W4.1` + `W4.2`).
     pub fn frontier(&self) -> MtcDualTrackFrontier {
         MtcDualTrackFrontier {
             pen: self.pen,
             track_a: self.current_log(MtcCaTrack::TrackAPublicWebPki).frontier(),
             track_b: self.current_log(MtcCaTrack::TrackBSovereignAgent).frontier(),
+            historical_generations_digest: self.historical_generations_digest(),
         }
     }
 
@@ -1579,6 +2276,7 @@ pub struct MtcDualTrackFrontier {
     pub pen: u64,
     pub track_a: MtcSingleLogFrontier,
     pub track_b: MtcSingleLogFrontier,
+    pub historical_generations_digest: [u8; 32],
 }
 
 impl MtcDualTrackFrontier {
@@ -1587,6 +2285,7 @@ impl MtcDualTrackFrontier {
             pen,
             track_a: MtcSingleLogFrontier::new(TRACK_A_INITIAL_LOG_NUMBER),
             track_b: MtcSingleLogFrontier::new(TRACK_B_INITIAL_LOG_NUMBER),
+            historical_generations_digest: [0u8; 32],
         }
     }
 
@@ -1619,6 +2318,7 @@ impl MtcDualTrackFrontier {
             && self.track_b.log_number == TRACK_B_INITIAL_LOG_NUMBER
             && self.track_a.tree_size == 0
             && self.track_b.tree_size == 0
+            && self.historical_generations_digest == [0u8; 32]
         {
             return [0u8; 32];
         }
@@ -1631,6 +2331,9 @@ impl MtcDualTrackFrontier {
         h.update(self.track_b.log_number.to_be_bytes());
         h.update(self.track_b.tree_size.to_be_bytes());
         h.update(self.track_b.root_hash());
+        if self.historical_generations_digest != [0u8; 32] {
+            h.update(self.historical_generations_digest);
+        }
         h.finalize().into()
     }
 }

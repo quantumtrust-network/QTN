@@ -113,6 +113,7 @@ pub const DEFAULT_PRODUCTION_PAGE_CACHE_MB: usize = 256;
 const META_PREFIX_GENESIS: u8 = 0;
 const META_PREFIX_ANCHOR: u8 = 1;
 const META_PREFIX_GENESIS_DIGEST: u8 = 2;
+const META_PREFIX_MTC_AUX: u8 = 3;
 
 fn meta_genesis_key() -> U64 {
     U64::new(META_PREFIX_GENESIS, 0)
@@ -124,6 +125,10 @@ fn meta_commit_anchor_key() -> U64 {
 
 fn meta_genesis_digest_key() -> U64 {
     U64::new(META_PREFIX_GENESIS_DIGEST, 0)
+}
+
+fn meta_mtc_aux_key() -> U64 {
+    U64::new(META_PREFIX_MTC_AUX, 0)
 }
 
 /// Authoritative active state database (`RFC-002 §2.1 Pillar 3`).
@@ -279,6 +284,23 @@ struct WalCommitMeta {
     pub ct_mmb_leaves: u64,
     #[cbor(key = 4)]
     pub ct_mmb_root: ByteArray<32>,
+    #[cbor(key = 5)]
+    #[serde(default)]
+    pub ct_journal_ordinals: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+struct PersistedEngineMtcAux {
+    #[cbor(key = 1)]
+    committed_height: u64,
+    #[cbor(key = 2)]
+    journal_ordinals: u64,
+    #[cbor(key = 3)]
+    post_ct_mmb_leaves: u64,
+    #[cbor(key = 4)]
+    post_ct_mmb_root: ByteArray<32>,
+    #[cbor(key = 5)]
+    portable_store_bytes: ByteBuf,
 }
 
 /// Cross-pillar crash-recovery commit anchor mirrored in `HeadMeta` (`RFC-002 §5.1`).
@@ -466,11 +488,15 @@ struct PersistedMtcJournalRecord {
     entry_wire: ByteBuf,
     #[cbor(key = 3)]
     leaf_ordinal: u64,
+    #[cbor(key = 4)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    log_number: Option<u16>,
 }
 
 fn encode_mtc_journal_frame(
     leaf_ordinal: u64,
     track: MtcCaTrack,
+    log_number: u16,
     entry: &MtcLogEntry,
 ) -> Result<Vec<u8>, String> {
     let track_tag = match track {
@@ -482,11 +508,12 @@ fn encode_mtc_journal_frame(
         track_tag,
         entry_wire: ByteBuf::from(wire),
         leaf_ordinal,
+        log_number: Some(log_number),
     })
     .map_err(|e| format!("encode PersistedMtcJournalRecord: {e}"))
 }
 
-fn decode_mtc_journal_frame(raw: &[u8]) -> Result<(u64, MtcCaTrack, MtcLogEntry), String> {
+fn decode_mtc_journal_frame(raw: &[u8]) -> Result<(u64, MtcCaTrack, u16, MtcLogEntry), String> {
     let rec: PersistedMtcJournalRecord =
         cbor2::from_slice(raw).map_err(|e| format!("decode PersistedMtcJournalRecord: {e}"))?;
     let track = match rec.track_tag {
@@ -494,8 +521,12 @@ fn decode_mtc_journal_frame(raw: &[u8]) -> Result<(u64, MtcCaTrack, MtcLogEntry)
         2 => MtcCaTrack::TrackBSovereignAgent,
         other => return Err(format!("invalid PersistedMtcJournalRecord track_tag {other}")),
     };
+    let log_no = rec.log_number.unwrap_or_else(|| track.initial_log_number());
+    if !track.allows_log_number(log_no) {
+        return Err(format!("invalid PersistedMtcJournalRecord log_number {log_no}"));
+    }
     let entry = MtcLogEntry::decode(&rec.entry_wire)?;
-    Ok((rec.leaf_ordinal, track, entry))
+    Ok((rec.leaf_ordinal, track, log_no, entry))
 }
 
 /// Atomically anchored IETF PLANTS (`draft-ietf-plants-merkle-tree-certs-09` §4.4 / RFC 9162)
@@ -513,6 +544,7 @@ pub struct AnchoredMtcInclusionProof {
     pub sibling_track_log_number: u16,
     pub sibling_track_tree_size: u64,
     pub sibling_track_root_hash: [u8; 32],
+    pub historical_generations_digest: [u8; 32],
     pub encoded_entry: Vec<u8>,
     /// Concatenated 32-byte RFC 9162 / PLANTS §4.4 sibling hashes (`inclusion_proof<0..2^16-1>`).
     pub inclusion_proof: Vec<u8>,
@@ -564,6 +596,9 @@ impl AnchoredMtcInclusionProof {
         sha2::Digest::update(&mut h, b_log.to_be_bytes());
         sha2::Digest::update(&mut h, b_sz.to_be_bytes());
         sha2::Digest::update(&mut h, b_root);
+        if self.historical_generations_digest != [0u8; 32] {
+            sha2::Digest::update(&mut h, self.historical_generations_digest);
+        }
         let computed_ct_root: [u8; 32] = sha2::Digest::finalize(h).into();
         if &computed_ct_root != expected_ct_mmb_root {
             return Err("MTC_DUAL_TRACK_CT_ROOT_MISMATCH".into());
@@ -724,6 +759,7 @@ struct PreparedSpeculativeBatch<S: Strategy> {
     parent_simplex_digest: [u8; 32],
     qmdb_batch: QtnQmdbBatchArc<S>,
     post_mtc_frontier: MtcDualTrackFrontier,
+    post_ct_journal_ordinals: u64,
     parent_block_mmb_batch: Option<QtnMmbBatchArc<S>>,
 }
 
@@ -734,6 +770,7 @@ struct RegisteredSpeculativeBatch<S: Strategy> {
     header_hash: [u8; 32],
     qmdb_batch: QtnQmdbBatchArc<S>,
     post_mtc_frontier: MtcDualTrackFrontier,
+    post_ct_journal_ordinals: u64,
     post_block_mmb_batch: QtnMmbBatchArc<S>,
 }
 
@@ -743,6 +780,7 @@ pub struct QtnStorageEngine<E: StorageContext + Spawner + Supervisor, S: Strateg
     block_mmb: Option<QtnMmb<E, S>>,
     mtc_store: MtcTiledLogStore,
     mtc_journal: Option<VariableJournal<E, Vec<u8>>>,
+    mtc_journal_ordinals: u64,
     archive: Option<BlockArchiveBackend<E>>,
     head_meta: Option<Metadata<E, U64, Vec<u8>>>,
     hasher: MmbHasher<Sha256>,
@@ -919,18 +957,72 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
         .await
         .map_err(|e| format!("MtcTiledLogStore journal init failed: {e}"))?;
 
+        let target_journal_ordinals = wal_meta
+            .as_ref()
+            .map(|wm| {
+                if wm.ct_journal_ordinals > 0 {
+                    wm.ct_journal_ordinals
+                } else {
+                    wm.ct_mmb_leaves
+                }
+            })
+            .unwrap_or(0);
         let j_bounds = mtc_journal.bounds();
-        if j_bounds.start != 0 || mtc_journal.size() < target_ct_leaves {
+        if j_bounds.start != 0 || mtc_journal.size() < target_journal_ordinals {
             return Err(format!(
                 "4-pillar invariant violation: MtcTiledLogStore journal size {} < WalCommitMeta {}",
                 mtc_journal.size(),
-                target_ct_leaves
+                target_journal_ordinals
             ));
         }
 
-        let mut mtc_store = MtcTiledLogStore::new_in_memory(QTN_DEFAULT_PEN);
-        if target_ct_leaves > 0 && j_bounds.start < j_bounds.end {
-            let mut by_ordinal: BTreeMap<u64, (MtcCaTrack, MtcLogEntry)> = BTreeMap::new();
+        let persisted_mtc_aux: Option<PersistedEngineMtcAux> = head_meta
+            .get(&meta_mtc_aux_key())
+            .and_then(|raw| cbor2::from_slice(raw).ok())
+            .filter(|aux: &PersistedEngineMtcAux| {
+                wal_meta
+                    .as_ref()
+                    .is_some_and(|wm| aux.committed_height <= wm.height && aux.journal_ordinals <= target_journal_ordinals)
+            });
+
+        let (mut mtc_store, replay_from_ord, expected_recovered_ct_leaves, expected_recovered_ct_root) =
+            if let Some(ref aux) = persisted_mtc_aux {
+                let inner = qtn_core::mtc_plants::tiled_log::MtcDualTrackTiledStore::from_portable_snapshot_bytes(
+                    &aux.portable_store_bytes,
+                )?;
+                if inner.ct_commitment_root() != *aux.post_ct_mmb_root
+                    || inner.total_active_entries() != aux.post_ct_mmb_leaves
+                {
+                    return Err(
+                        "4-pillar invariant violation: PersistedEngineMtcAux snapshot root/leaves mismatch"
+                            .into(),
+                    );
+                }
+                let wm = wal_meta.as_ref().unwrap();
+                let (exp_leaves, exp_root) = if aux.committed_height == wm.height
+                    && aux.journal_ordinals == target_journal_ordinals
+                {
+                    (aux.post_ct_mmb_leaves, *aux.post_ct_mmb_root)
+                } else {
+                    (wm.ct_mmb_leaves, *wm.ct_mmb_root)
+                };
+                (
+                    MtcTiledLogStore::from_inner(inner),
+                    aux.journal_ordinals,
+                    exp_leaves,
+                    Some(exp_root),
+                )
+            } else {
+                (
+                    MtcTiledLogStore::new_in_memory(QTN_DEFAULT_PEN),
+                    0,
+                    target_ct_leaves,
+                    wal_meta.as_ref().map(|wm| *wm.ct_mmb_root),
+                )
+            };
+
+        if replay_from_ord < target_journal_ordinals && j_bounds.start < j_bounds.end {
+            let mut by_ordinal: BTreeMap<u64, (MtcCaTrack, u16, MtcLogEntry)> = BTreeMap::new();
             let stream = mtc_journal
                 .replay(j_bounds, NZUsize!(64 * 1024), ReadOptions::default())
                 .await
@@ -940,22 +1032,26 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
                 let batch = batch_res
                     .map_err(|e| format!("corrupt frame in MtcTiledLogStore journal: {e}"))?;
                 for raw in batch.items {
-                    let (ord, track, entry) = decode_mtc_journal_frame(&raw)?;
-                    if ord < target_ct_leaves {
-                        by_ordinal.insert(ord, (track, entry));
+                    let (ord, track, log_no, entry) = decode_mtc_journal_frame(&raw)?;
+                    if ord >= replay_from_ord && ord < target_journal_ordinals {
+                        by_ordinal.insert(ord, (track, log_no, entry));
                     }
                 }
             }
-            let mut replayed = MtcPendingLogBatch::new();
-            for ord in 0..target_ct_leaves {
-                let (track, entry) = by_ordinal.remove(&ord).ok_or_else(|| {
+            for ord in replay_from_ord..target_journal_ordinals {
+                let (track, log_no, entry) = by_ordinal.remove(&ord).ok_or_else(|| {
                     format!(
                         "4-pillar invariant violation: MtcTiledLogStore journal missing committed leaf_ordinal {ord}"
                     )
                 })?;
-                replayed.push(track, entry);
+                while mtc_store.current_log_number(track) < log_no {
+                    mtc_store.rotate_to_next_log(track)?;
+                }
+                let log = mtc_store.log_mut(track, log_no).ok_or_else(|| {
+                    format!("MtcTiledLogStore journal references missing generation {log_no}")
+                })?;
+                log.append_entries(std::slice::from_ref(&entry))?;
             }
-            mtc_store.commit_pending_batch(&replayed)?;
         }
 
         if *block_mmb.leaves() != target_block_leaves {
@@ -965,11 +1061,11 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
                 target_block_leaves
             ));
         }
-        if mtc_store.inner().total_active_entries() != target_ct_leaves {
+        if mtc_store.inner().total_active_entries() != expected_recovered_ct_leaves {
             return Err(format!(
-                "4-pillar invariant violation: MtcTiledLogStore leaves {} != WalCommitMeta {}",
+                "4-pillar invariant violation: MtcTiledLogStore leaves {} != expected {}",
                 mtc_store.inner().total_active_entries(),
-                target_ct_leaves
+                expected_recovered_ct_leaves
             ));
         }
 
@@ -1039,9 +1135,10 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
                 .map_err(|e| format!("BlockMmb root failed: {e}"))?
                 .into();
             let ct_mmb_root_arr: [u8; 32] = mtc_store.ct_mmb_root();
-            if ct_mmb_root_arr != *wm.ct_mmb_root {
+            let expected_wm_ct_root = expected_recovered_ct_root.unwrap_or(*wm.ct_mmb_root);
+            if ct_mmb_root_arr != expected_wm_ct_root {
                 return Err(
-                    "4-pillar invariant violation: MtcTiledLogStore root disagrees with WalCommitMeta"
+                    "4-pillar invariant violation: MtcTiledLogStore root disagrees with WalCommitMeta / PersistedEngineMtcAux"
                         .into(),
                 );
             }
@@ -1056,7 +1153,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
                         && *a.state_root == state_root_arr
                         && a.block_mmb_leaves == wm.block_mmb_leaves
                         && *a.block_mmb_root == block_mmb_root_arr
-                        && a.ct_mmb_leaves == wm.ct_mmb_leaves
+                        && a.ct_mmb_leaves == expected_recovered_ct_leaves
                         && *a.ct_mmb_root == ct_mmb_root_arr =>
                 {
                     a
@@ -1097,7 +1194,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
                         state_root: ByteArray::new(state_root_arr),
                         block_mmb_leaves: wm.block_mmb_leaves,
                         block_mmb_root: ByteArray::new(block_mmb_root_arr),
-                        ct_mmb_leaves: wm.ct_mmb_leaves,
+                        ct_mmb_leaves: expected_recovered_ct_leaves,
                         ct_mmb_root: ByteArray::new(ct_mmb_root_arr),
                     };
                     let encoded = cbor2::to_canonical_vec(&rebuilt)
@@ -1120,6 +1217,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
             block_mmb: Some(block_mmb),
             mtc_store,
             mtc_journal: Some(mtc_journal),
+            mtc_journal_ordinals: target_journal_ordinals,
             archive: Some(archive),
             head_meta: Some(head_meta),
             hasher,
@@ -1180,17 +1278,34 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
         if entries.is_empty() {
             return Ok(());
         }
-        let base_ord = self.mtc_store.inner().total_active_entries();
+        let base_ord = self.mtc_journal_ordinals;
+        let log_a_no = self.mtc_store.current_log_number(MtcCaTrack::TrackAPublicWebPki);
+        let log_b_no = self.mtc_store.current_log_number(MtcCaTrack::TrackBSovereignAgent);
         let mut frames = Vec::with_capacity(entries.len());
         let mut batch = MtcPendingLogBatch::new();
         for (i, (track, entry)) in entries.iter().enumerate() {
+            let log_no = match track {
+                MtcCaTrack::TrackAPublicWebPki => log_a_no,
+                MtcCaTrack::TrackBSovereignAgent => log_b_no,
+            };
             frames.push(encode_mtc_journal_frame(
                 base_ord + (i as u64),
                 *track,
+                log_no,
                 entry,
             )?);
             batch.push(*track, entry.clone());
         }
+        // Pre-validate the entire dual-track batch BEFORE writing or syncing `mtc_journal` (`S08`):
+        self.mtc_store
+            .inner()
+            .current_log(MtcCaTrack::TrackAPublicWebPki)
+            .validate_append_batch(&batch.track_a_entries)?;
+        self.mtc_store
+            .inner()
+            .current_log(MtcCaTrack::TrackBSovereignAgent)
+            .validate_append_batch(&batch.track_b_entries)?;
+
         let mut journal = self.take_mtc_journal()?;
         for frame in &frames {
             match journal.append(frame).await {
@@ -1209,8 +1324,134 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
             }
         };
         self.mtc_journal = Some(journal);
-        self.mtc_store.commit_pending_batch(&batch)?;
+        if let Err(e) = self.mtc_store.commit_pending_batch(&batch) {
+            self.poisoned = true;
+            return Err(e);
+        }
+        self.mtc_journal_ordinals = base_ord + (entries.len() as u64);
         Ok(())
+    }
+
+    /// Persists the full multi-generation MTC store metadata (checkpoints, landmarks, rotations,
+    /// retired serial ranges) into `HeadMeta` so cold restarts recover all active & historical
+    /// generations losslessly (`S05`, `M08`).
+    async fn persist_mtc_aux_metadata(&mut self) -> Result<(), String> {
+        self.check_not_poisoned()?;
+        let portable = self.mtc_store.inner().to_portable_snapshot_bytes()?;
+        let ct_root = self.mtc_store.ct_mmb_root();
+        let ct_leaves = self.mtc_store.inner().total_active_entries();
+        let cur_h = self.committed_height();
+        let aux = PersistedEngineMtcAux {
+            committed_height: cur_h,
+            journal_ordinals: self.mtc_journal_ordinals,
+            post_ct_mmb_leaves: ct_leaves,
+            post_ct_mmb_root: ByteArray::new(ct_root),
+            portable_store_bytes: ByteBuf::from(portable),
+        };
+        let aux_bytes =
+            cbor2::to_canonical_vec(&aux).map_err(|e| format!("encode PersistedEngineMtcAux: {e}"))?;
+        let mut meta = self.take_head_meta()?;
+        meta.put(meta_mtc_aux_key(), aux_bytes);
+        if let Some(ref mut anchor) = self.commit_anchor {
+            anchor.ct_mmb_leaves = ct_leaves;
+            anchor.ct_mmb_root = ByteArray::new(ct_root);
+            let anchor_bytes = cbor2::to_canonical_vec(anchor)
+                .map_err(|e| format!("encode updated CommitAnchor: {e}"))?;
+            meta.put(meta_commit_anchor_key(), anchor_bytes);
+        }
+        match meta.sync().await {
+            Ok(m) => {
+                self.head_meta = Some(m);
+                Ok(())
+            }
+            Err(e) => {
+                self.poisoned = true;
+                Err(format!("HeadMeta sync for PersistedEngineMtcAux failed: {e}"))
+            }
+        }
+    }
+
+    /// Mints and durably persists a cosigned `MtcCheckpoint` on `track`'s current active generation (`M08`, `S05`).
+    pub async fn mint_mtc_checkpoint_durable<F>(
+        &mut self,
+        track: MtcCaTrack,
+        timestamp_unix: u64,
+        sign_fn: F,
+    ) -> Result<qtn_core::mtc_plants::tiled_log::MtcCheckpoint, String>
+    where
+        F: FnMut(
+            &qtn_core::mtc_plants::CosignedSubtree,
+        ) -> Result<Vec<qtn_core::mtc_plants::MtcCosignature>, String>,
+    {
+        self.check_not_poisoned()?;
+        let cp = self
+            .mtc_store
+            .current_log_mut(track)
+            .mint_checkpoint(timestamp_unix, sign_fn)?;
+        self.persist_mtc_aux_metadata().await?;
+        Ok(cp)
+    }
+
+    /// Installs an externally assembled & verified `MtcCheckpoint` on `(track, cp.log_number)` and
+    /// durably persists it in `HeadMeta` (`M08`).
+    pub async fn publish_mtc_checkpoint_durable(
+        &mut self,
+        track: MtcCaTrack,
+        cp: qtn_core::mtc_plants::tiled_log::MtcCheckpoint,
+    ) -> Result<(), String> {
+        self.check_not_poisoned()?;
+        let log = self
+            .mtc_store
+            .log_mut(track, cp.log_number)
+            .ok_or_else(|| format!("UNKNOWN_MTC_LOG: {}/{}", track.slug(), cp.log_number))?;
+        if cp.ca_id != log.ca_id || cp.tree_size > log.tree_size() {
+            return Err("PUBLISHED_CHECKPOINT_EXCEEDS_LOG_TREE_SIZE".into());
+        }
+        log.latest_checkpoint = Some(cp);
+        log.validate_landmarks_and_checkpoint_integrity()?;
+        self.persist_mtc_aux_metadata().await
+    }
+
+    /// Allocates a new Landmark strictly up to `track`'s latest cosigned checkpoint and durably
+    /// persists it (`M06`, `M08`, `S05`).
+    pub async fn allocate_mtc_landmark_durable(
+        &mut self,
+        track: MtcCaTrack,
+        now_unix: u64,
+        max_cert_lifetime_secs: u64,
+    ) -> Result<Option<qtn_core::mtc_plants::tiled_log::MtcLandmarkRecord>, String> {
+        self.check_not_poisoned()?;
+        let rec = self
+            .mtc_store
+            .current_log_mut(track)
+            .allocate_landmark(now_unix, max_cert_lifetime_secs)?;
+        if rec.is_some() {
+            self.persist_mtc_aux_metadata().await?;
+        }
+        Ok(rec)
+    }
+
+    /// Rotates `track` to `current_log_number + 1` and durably persists the generation boundary (`S05`).
+    pub async fn rotate_mtc_log_durable(&mut self, track: MtcCaTrack) -> Result<u16, String> {
+        self.check_not_poisoned()?;
+        let next = self.mtc_store.rotate_to_next_log(track)?;
+        self.persist_mtc_aux_metadata().await?;
+        Ok(next)
+    }
+
+    /// Prunes expired non-current generations (`now_unix > max_not_after_unix`) and durably persists
+    /// their retired serial ranges (`S05`, `S06`).
+    pub async fn prune_expired_mtc_logs_durable(
+        &mut self,
+        track: MtcCaTrack,
+        now_unix: u64,
+    ) -> Result<Vec<u16>, String> {
+        self.check_not_poisoned()?;
+        let pruned = self.mtc_store.prune_expired_logs(track, now_unix)?;
+        if !pruned.is_empty() {
+            self.persist_mtc_aux_metadata().await?;
+        }
+        Ok(pruned)
     }
 
     fn try_archive_ref(&self) -> Result<&BlockArchiveBackend<E>, String> {
@@ -1399,6 +1640,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
             block_mmb_leaves: 0,
             ct_mmb_leaves,
             ct_mmb_root: ByteArray::new(ct_mmb_root_arr),
+            ct_journal_ordinals: self.mtc_journal_ordinals,
         };
         let wal_meta_bytes = cbor2::to_canonical_vec(&wal_meta)
             .map_err(|e| format!("encode genesis WalCommitMeta: {e}"))?;
@@ -1517,6 +1759,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
         let (
             mut qmdb_unmerkleized,
             mut mtc_frontier,
+            parent_ct_journal_ordinals,
             parent_block_mmb_batch,
             parent_block_mmb_leaves,
             block_mmb_root_arr,
@@ -1526,6 +1769,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
             (
                 self.try_db_ref()?.new_batch(),
                 self.mtc_store.inner().frontier(),
+                self.mtc_journal_ordinals,
                 None,
                 b_leaves,
                 b_root,
@@ -1546,6 +1790,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
             (
                 parent.qmdb_batch.new_batch::<Sha256>(),
                 parent.post_mtc_frontier,
+                parent.post_ct_journal_ordinals,
                 Some(Arc::clone(&parent.post_block_mmb_batch)),
                 b_leaves,
                 b_root,
@@ -1557,6 +1802,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
             (
                 self.try_db_ref()?.new_batch(),
                 self.mtc_store.inner().frontier(),
+                self.mtc_journal_ordinals,
                 None,
                 b_leaves,
                 b_root,
@@ -1575,6 +1821,9 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
         }
         let ct_mmb_leaves = mtc_frontier.total_leaves();
         let ct_mmb_root_arr: [u8; 32] = mtc_frontier.ct_commitment_root();
+        let post_ct_journal_ordinals = parent_ct_journal_ordinals
+            .checked_add(delta.appended_mtc_entries.len() as u64)
+            .ok_or_else(|| "MtcTiledLogStore journal ordinal overflow".to_string())?;
 
         let next_block_mmb_leaves = parent_block_mmb_leaves
             .checked_add(1)
@@ -1584,6 +1833,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
             block_mmb_leaves: next_block_mmb_leaves,
             ct_mmb_leaves,
             ct_mmb_root: ByteArray::new(ct_mmb_root_arr),
+            ct_journal_ordinals: post_ct_journal_ordinals,
         };
         let wal_meta_bytes = cbor2::to_canonical_vec(&wal_meta)
             .map_err(|e| format!("encode speculative WalCommitMeta: {e}"))?;
@@ -1612,6 +1862,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
                 parent_simplex_digest,
                 qmdb_batch,
                 post_mtc_frontier: mtc_frontier,
+                post_ct_journal_ordinals,
                 parent_block_mmb_batch,
             },
         );
@@ -1666,6 +1917,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
                 header_hash,
                 qmdb_batch: prep.qmdb_batch,
                 post_mtc_frontier: prep.post_mtc_frontier,
+                post_ct_journal_ordinals: prep.post_ct_journal_ordinals,
                 post_block_mmb_batch,
             },
         );
@@ -1762,6 +2014,26 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
                         .is_some_and(|db| db.validate_batch(&c.qmdb_batch).is_ok())
             });
 
+        // Pre-verify `blk.ct_mmb_root` unconditionally in release builds BEFORE mutating
+        // `BlockMmb` or `MtcTiledLogStore` (`S07`):
+        let expected_post_ct_root = if let Some(ref c) = cached {
+            c.post_mtc_frontier.ct_commitment_root()
+        } else {
+            let mut frontier = self.mtc_store.inner().frontier();
+            for (track, entry) in &delta.appended_mtc_entries {
+                frontier.append_entry(*track, entry)?;
+            }
+            frontier.ct_commitment_root()
+        };
+        if expected_post_ct_root != blk.ct_mmb_root {
+            return Err(format!(
+                "CT_MMB_ROOT_MISMATCH: finalized block #{} carries ct_mmb_root={}, computed frontier={}",
+                height,
+                hex::encode(blk.ct_mmb_root),
+                hex::encode(expected_post_ct_root),
+            ));
+        }
+
         // =====================================================================
         // Step 1: Append finalized `header_hash` (`leaf_idx = H - 1`) to `BlockMmb` & sync.
         // =====================================================================
@@ -1802,11 +2074,21 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
         // =====================================================================
         self.append_mtc_entries_durable(&delta.appended_mtc_entries)
             .await?;
+        let actual_post_ct_root = self.mtc_store.ct_mmb_root();
+        if actual_post_ct_root != blk.ct_mmb_root {
+            self.poisoned = true;
+            return Err(format!(
+                "CT_MMB_ROOT_POST_APPEND_MISMATCH: store ct_mmb_root={} != block #{} ct_mmb_root={}",
+                hex::encode(actual_post_ct_root),
+                height,
+                hex::encode(blk.ct_mmb_root),
+            ));
+        }
         if let Some(ref c) = cached {
-            debug_assert_eq!(
-                self.mtc_store.ct_mmb_root(),
-                c.post_mtc_frontier.ct_commitment_root()
-            );
+            if actual_post_ct_root != c.post_mtc_frontier.ct_commitment_root() {
+                self.poisoned = true;
+                return Err("CT_MMB_ROOT_SPECULATIVE_FRONTIER_MISMATCH".into());
+            }
         }
 
         let block_mmb_leaves = self.try_block_mmb_leaves()?;
@@ -1850,6 +2132,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
                     block_mmb_leaves,
                     ct_mmb_leaves,
                     ct_mmb_root: ByteArray::new(ct_mmb_root_arr),
+                    ct_journal_ordinals: self.mtc_journal_ordinals,
                 };
                 let wal_meta_bytes = cbor2::to_canonical_vec(&wal_meta)
                     .map_err(|e| format!("encode WalCommitMeta: {e}"))?;
@@ -2375,6 +2658,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
             sibling_track_log_number: sib_log.log_number,
             sibling_track_tree_size: sib_log.tree_size(),
             sibling_track_root_hash: sib_log.root_hash(),
+            historical_generations_digest: self.mtc_store.inner().historical_generations_digest(),
             encoded_entry,
             inclusion_proof,
         })
@@ -2552,6 +2836,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
             block_mmb_leaves,
             ct_mmb_leaves,
             ct_mmb_root: ByteArray::new(ct_mmb_root_arr),
+            ct_journal_ordinals: self.mtc_journal_ordinals,
         };
         let wal_meta_bytes =
             cbor2::to_canonical_vec(&wal_meta).map_err(|e| format!("encode WalCommitMeta: {e}"))?;
@@ -2600,8 +2885,8 @@ mod tests {
         dkg::run_distributed_keygen,
         fast_plane::FastConsensusPlane,
         mtc_plants::{
-            cert_smt_key, encode_mtc_serial, CertLifecycleStatus, CertRegistryLedger, CtCertRecord,
-            TbsCertLogEntryParams, DER_ALG_ID_ML_DSA_65,
+            cert_smt_key, encode_mtc_serial, leaf_or_mtc_cert_smt_key, CertLifecycleStatus,
+            CertRegistryLedger, CtCertRecord, TbsCertLogEntryParams, DER_ALG_ID_ML_DSA_65,
         },
         p2p_node::{spawn_replica_tcp_daemon, NetworkedP2pCluster},
         pq_vetkd::run_pq_vetkd_dkg,
@@ -2728,14 +3013,14 @@ mod tests {
             let entry_a = MtcLogEntry::new_tbs_cert(tbs_a);
             let serial_u64 = encode_mtc_serial(1, 0).unwrap();
             let serial = serial_u64.to_be_bytes().to_vec();
-            let smt_key = cert_smt_key(&chain.ica_ski, &serial);
+            let smt_key = leaf_or_mtc_cert_smt_key(&chain.ica_ski, QTN_DEFAULT_PEN, &serial);
             let ct_rec = CtCertRecord {
                 serial_bytes: serial.clone().into(),
                 subject_dn: "CN=storage.qtn.network".into(),
                 spki_sha256: ByteArray::new([0x33; 32]),
                 logged_at_height: 1,
                 updated_at_height: 1,
-                expires_at_height: 10_000,
+                expires_at_height: 1 + (1_750_600_000 - 1_750_000_000 + 1) / 2,
                 status: CertLifecycleStatus::Active,
             };
             let sys_ops = vec![SystemOp::AppendMtcLogEntry {
@@ -2939,14 +3224,15 @@ mod tests {
                 .unwrap(),
             );
             let serial_a = encode_mtc_serial(1, 0).unwrap().to_be_bytes().to_vec();
-            let smt_key = cert_smt_key(&chain.ica_ski, &serial_a);
+            let smt_key = leaf_or_mtc_cert_smt_key(&chain.ica_ski, QTN_DEFAULT_PEN, &serial_a);
+            let exp_h = 1 + (1_750_600_000 - 1_750_000_000 + 1) / 2;
             let issued = CtCertRecord {
                 serial_bytes: serial_a.clone().into(),
                 subject_dn: "CN=same-block.qtn.network".into(),
                 spki_sha256: ByteArray::new([0x44; 32]),
                 logged_at_height: 1,
                 updated_at_height: 1,
-                expires_at_height: 10_000,
+                expires_at_height: exp_h,
                 status: CertLifecycleStatus::Active,
             };
             let serial_b =
@@ -2960,10 +3246,10 @@ mod tests {
                 spki_sha256: ByteArray::new([0x45; 32]),
                 logged_at_height: 1,
                 updated_at_height: 1,
-                expires_at_height: 10_000,
+                expires_at_height: exp_h,
                 status: CertLifecycleStatus::Active,
             };
-            let smt_key_b = cert_smt_key(&chain.ica_ski, &serial_b);
+            let smt_key_b = leaf_or_mtc_cert_smt_key(&chain.ica_ski, QTN_DEFAULT_PEN, &serial_b);
             let revoked = CtCertRecord {
                 status: CertLifecycleStatus::Revoked { reason_code: 1 },
                 ..issued.clone()
@@ -3224,6 +3510,233 @@ mod tests {
             let mut huge = got2.clone();
             huge.simplex_block = ByteBuf::from(vec![0u8; MAX_STORED_BLOCK_RECORD_BYTES + 1]);
             assert!(huge.validate_encoded_size().is_err());
+        });
+    }
+
+    #[test]
+    fn mtc_multi_generation_rotation_pruning_checkpoint_persistence_and_s07_ct_root_guard() {
+        use fips204::traits::Signer as _;
+        use qtn_core::mtc_plants::{MtcCosignature, TrustAnchorId};
+
+        let runner = deterministic::Runner::seeded(0x90DB_0005);
+        runner.start(|context| async move {
+            let mut chain = make_small_chain(99);
+            let (alice_pk, _) = ml_dsa_65::KG::keygen_from_seed(&[0xC9; 32]);
+            let alice_pk_bytes = alice_pk.into_bytes().to_vec();
+            let alice = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &alice_pk_bytes, 0);
+            let proposer = AccountId::GATEWAY_PROPOSER;
+            chain
+                .apply_system_op(SystemOp::RegisterAccount {
+                    account: alice,
+                    add_bond_uqtn: 100 * MICRO_QTN,
+                    add_liquid_uqtn: 500 * MICRO_QTN,
+                    credential: PasskeyCredential {
+                        cred_id: "alice-0".into(),
+                        alg: CosePasskeyAlg::MlDsa65PostQuantum,
+                        public_key_bytes: alice_pk_bytes.into(),
+                    },
+                    derivation_nonce: 0,
+                    pq_lock: true,
+                })
+                .unwrap();
+
+            let genesis_digest = [0x50u8; 32];
+            let mut store =
+                QtnStorageEngine::open_simulation(context.child("rot_run1"), "val-rot")
+                    .await
+                    .unwrap();
+            store
+                .seed_genesis_if_empty(&chain, genesis_digest)
+                .await
+                .unwrap();
+
+            let track_a = MtcCaTrack::TrackAPublicWebPki;
+            let entry_g1 = MtcLogEntry::new_tbs_cert(
+                (TbsCertLogEntryParams {
+                    issuer_ca_id: track_a.ca_id(QTN_DEFAULT_PEN),
+                    track: track_a,
+                    not_before_unix: 1_750_000_000,
+                    not_after_unix: 1_750_100_000,
+                    common_name: "gen1.qtn.network".into(),
+                    dns_sans: vec!["gen1.qtn.network".into()],
+                    ip_sans: vec![],
+                    uri_sans: vec![],
+                    email_sans: vec![],
+                    spki_alg_tlv: DER_ALG_ID_ML_DSA_65.to_vec(),
+                    spki_sha256: [0x61; 32],
+                    subject_key_id: None,
+                    authority_key_id: None,
+                    aia_ca_issuers_url: None,
+                })
+                .encode_entry()
+                .unwrap(),
+            );
+            let serial_g1 = encode_mtc_serial(1, 0).unwrap().to_be_bytes().to_vec();
+            let key_g1 = leaf_or_mtc_cert_smt_key(&chain.ica_ski, QTN_DEFAULT_PEN, &serial_g1);
+            let rec_g1 = CtCertRecord {
+                serial_bytes: serial_g1.into(),
+                subject_dn: "CN=gen1.qtn.network".into(),
+                spki_sha256: ByteArray::new([0x61; 32]),
+                logged_at_height: 1,
+                updated_at_height: 1,
+                expires_at_height: 1 + (1_750_100_000 - 1_750_000_000 + 1) / 2,
+                status: CertLifecycleStatus::Active,
+            };
+            let prep1 = chain
+                .prepare_simplex_block(
+                    proposer,
+                    1,
+                    2_000,
+                    1,
+                    [0x71; 32],
+                    vec![SystemOp::AppendMtcLogEntry {
+                        track: track_a,
+                        expected_log_number: 1,
+                        expected_index: 0,
+                        entry_tls: ByteBuf::from(entry_g1.encode().unwrap()),
+                        record_key: ByteArray::new(key_g1),
+                        height: 1,
+                        record: rec_g1,
+                        owner: alice,
+                    }],
+                    vec![],
+                )
+                .unwrap();
+            let (tok1, c1) = store
+                .prepare_speculative_block(genesis_digest, 1, prep1.state_delta())
+                .await
+                .unwrap();
+            let (blk1, delta1) = chain
+                .finalize_prepared_simplex_block(prep1, Some(c1))
+                .unwrap();
+
+            // `S07`: Tampering `blk.ct_mmb_root` MUST fail closed BEFORE Step 1 without poisoning!
+            let mut tampered_blk1 = blk1.clone();
+            tampered_blk1.ct_mmb_root = [0xFE; 32];
+            let s07_err = store
+                .commit_block(
+                    FinalizedBlockArchive {
+                        ledger_block: &tampered_blk1,
+                        simplex_digest: [0xEE; 32],
+                        simplex_block: b"tampered",
+                        certificate: b"cert",
+                        certified_digest: [0xEE; 32],
+                    },
+                    &delta1,
+                )
+                .await
+                .unwrap_err();
+            assert!(s07_err.contains("CT_MMB_ROOT_MISMATCH"), "got: {s07_err}");
+            assert!(!store.is_poisoned(), "pre-Step-1 S07 check must not poison store");
+            assert_eq!(store.block_mmb_leaves(), 0);
+
+            // Commit legitimate Block #1.
+            let d1 = [0xE1; 32];
+            store
+                .register_speculative_block(tok1, d1, blk1.header_hash())
+                .unwrap();
+            store
+                .commit_block(
+                    FinalizedBlockArchive {
+                        ledger_block: &blk1,
+                        simplex_digest: d1,
+                        simplex_block: b"blk-1",
+                        certificate: b"cert-1",
+                        certified_digest: d1,
+                    },
+                    &delta1,
+                )
+                .await
+                .unwrap();
+
+            // Mint checkpoint + landmark on gen 1 (`M06` enforces CA + >= 2 mirrors on Track A),
+            // rotate 2x (gen 1 -> gen 2 -> gen 3), and prune expired gen 1 & gen 2 (`S05`, `S06`, `M08`)!
+            let (_ca_pk, ca_sk) = ml_dsa_65::KG::keygen_from_seed(&[0x71; 32]);
+            let (_m1_pk, m1_sk) = ml_dsa_65::KG::keygen_from_seed(&[0x72; 32]);
+            let (_m2_pk, m2_sk) = ml_dsa_65::KG::keygen_from_seed(&[0x73; 32]);
+            let tai = track_a.ca_id(QTN_DEFAULT_PEN);
+            let m1_id = TrustAnchorId::from_arc_list(&[56_558, 1]).unwrap();
+            let m2_id = TrustAnchorId::from_arc_list(&[56_559, 1]).unwrap();
+            store
+                .mint_mtc_checkpoint_durable(track_a, 1_750_000_050, |sub| {
+                    let msg = sub.to_signing_bytes()?;
+                    let sig = ca_sk.try_sign(&msg, b"").map_err(|e| e.to_string())?;
+                    Ok(vec![MtcCosignature {
+                        cosigner_id: tai.clone(),
+                        signature: ByteBuf::from(sig.to_vec()),
+                    }])
+                })
+                .await
+                .unwrap();
+            let under_cosigned_err = store
+                .allocate_mtc_landmark_durable(
+                    track_a,
+                    1_750_000_060,
+                    track_a.default_max_lifetime_secs(),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                under_cosigned_err.contains("LANDMARK_CHECKPOINT_MISSING_REQUIRED_COSIGNER_QUORUM"),
+                "got: {under_cosigned_err}"
+            );
+
+            store
+                .mint_mtc_checkpoint_durable(track_a, 1_750_000_100, |sub| {
+                    let mut out = Vec::with_capacity(3);
+                    for (id, sk) in [(&tai, &ca_sk), (&m1_id, &m1_sk), (&m2_id, &m2_sk)] {
+                        let mut s = sub.clone();
+                        s.cosigner_id = id.clone();
+                        let msg = s.to_signing_bytes()?;
+                        let sig = sk.try_sign(&msg, b"").map_err(|e| e.to_string())?;
+                        out.push(MtcCosignature {
+                            cosigner_id: id.clone(),
+                            signature: ByteBuf::from(sig.to_vec()),
+                        });
+                    }
+                    Ok(out)
+                })
+                .await
+                .unwrap();
+            let lm = store
+                .allocate_mtc_landmark_durable(
+                    track_a,
+                    1_750_000_200,
+                    track_a.default_max_lifetime_secs(),
+                )
+                .await
+                .unwrap();
+            assert!(lm.is_some());
+            assert_eq!(store.rotate_mtc_log_durable(track_a).await.unwrap(), 2);
+            assert_eq!(store.rotate_mtc_log_durable(track_a).await.unwrap(), 3);
+            let pruned = store
+                .prune_expired_mtc_logs_durable(track_a, 1_750_200_000)
+                .await
+                .unwrap();
+            assert_eq!(pruned, vec![1, 2]);
+            let expected_root_after_prune = store.ct_mmb_root().unwrap();
+            let expected_retired = store
+                .mtc_tiled_store()
+                .inner()
+                .track_a_retired_ranges
+                .clone();
+            assert!(!expected_retired.is_empty());
+
+            // Cold restart MUST recover active generation #3, retired serial ranges, and exact `ct_mmb_root` (`S05`)!
+            drop(store);
+            let reopened =
+                QtnStorageEngine::open_simulation(context.child("rot_run2"), "val-rot")
+                    .await
+                    .unwrap();
+            assert_eq!(reopened.ct_mmb_root().unwrap(), expected_root_after_prune);
+            assert_eq!(reopened.mtc_tiled_store().current_log_number(track_a), 3);
+            assert_eq!(
+                reopened
+                    .mtc_tiled_store()
+                    .inner()
+                    .track_a_retired_ranges,
+                expected_retired
+            );
         });
     }
 }

@@ -2859,7 +2859,7 @@ mod tests {
             committee::compute_vetkd_share_commitment,
             mtc_plants::{
                 build_tbs_certificate_log_entry, build_unsigned_mtc_ca_certificate_der,
-                cert_smt_key, encode_mtc_serial, sign_cosigned_subtree_mldsa65,
+                encode_mtc_serial, sign_cosigned_subtree_mldsa65,
                 verify_mtc_certificate, CertLifecycleStatus, CosignedSubtree, CtCertRecord,
                 MtcCaCertificateParams, MtcCaTrack, MtcCosignature, MtcCosignerPolicy,
                 MtcCosignerSigAlg, MtcLeafCertParams, MtcLogEntry, MtcVerifierContext,
@@ -3619,8 +3619,16 @@ mod tests {
                         .unwrap()
                         .to_be_bytes()
                         .to_vec();
-                    let key_a = cert_smt_key(&chain.ica_ski, &serial_a);
-                    let key_b = cert_smt_key(&chain.ica_ski, &serial_b);
+                    let key_a = qtn_core::mtc_plants::leaf_or_mtc_cert_smt_key(
+                        &chain.ica_ski,
+                        QTN_DEFAULT_PEN,
+                        &serial_a,
+                    );
+                    let key_b = qtn_core::mtc_plants::leaf_or_mtc_cert_smt_key(
+                        &chain.ica_ski,
+                        QTN_DEFAULT_PEN,
+                        &serial_b,
+                    );
                     let prep1 = chain
                         .prepare_simplex_block(
                             proposer,
@@ -3642,7 +3650,7 @@ mod tests {
                                         spki_sha256: ByteArray::new([0xA1; 32]),
                                         logged_at_height: 1,
                                         updated_at_height: 1,
-                                        expires_at_height: 10_000,
+                                        expires_at_height: 1 + (7 * 86_400) / 2,
                                         status: CertLifecycleStatus::Active,
                                     },
                                     owner: proposer,
@@ -3660,7 +3668,7 @@ mod tests {
                                         spki_sha256: ByteArray::new([0xB2; 32]),
                                         logged_at_height: 1,
                                         updated_at_height: 1,
-                                        expires_at_height: 10_000,
+                                        expires_at_height: 1 + (30 * 86_400) / 2,
                                         status: CertLifecycleStatus::Active,
                                     },
                                     owner: proposer,
@@ -3695,7 +3703,11 @@ mod tests {
 
                     // Inject Window-A crash on Block #2 + unsynced WAL frame right before power loss:
                     let serial_a2 = encode_mtc_serial(1, 1).unwrap().to_be_bytes().to_vec();
-                    let key_a2 = cert_smt_key(&chain.ica_ski, &serial_a2);
+                    let key_a2 = qtn_core::mtc_plants::leaf_or_mtc_cert_smt_key(
+                        &chain.ica_ski,
+                        QTN_DEFAULT_PEN,
+                        &serial_a2,
+                    );
                     let prep2 = chain
                         .prepare_simplex_block(
                             proposer,
@@ -3716,7 +3728,7 @@ mod tests {
                                     spki_sha256: ByteArray::new([0xC3; 32]),
                                     logged_at_height: 2,
                                     updated_at_height: 2,
-                                    expires_at_height: 10_000,
+                                    expires_at_height: 2 + (7 * 86_400) / 2,
                                     status: CertLifecycleStatus::Active,
                                 },
                                 owner: proposer,

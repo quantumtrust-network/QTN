@@ -5,9 +5,10 @@
 //!
 //! In multi-host `qtn-node` deployments, `StateDelta::to_kv_writes()` feeds Commonware's grafted
 //! `QtnStateDb` (`qmdb::current::ordered::variable::partitioned::p64k::Db<mmb::Family, ...>`) and
-//! `StateDelta::appended_ct_records` feeds `CtMmb` (`mmb::full::Mmb`). In single-host `qtn-core`
-//! mode, the identical `(Hash256, Vec<u8>)` active map powers deterministic V8 state commitments
-//! and inclusion/exclusion proofs without pulling `commonware-*` into `qtn-core` or `qtn-cli`.
+//! `StateDelta::appended_mtc_entries` feeds the dual-track `MtcTiledLogStore` (`ct_mmb_root`). In
+//! single-host `qtn-core` mode, the identical `(Hash256, Vec<u8>)` active map powers deterministic
+//! V8 state commitments and inclusion/exclusion proofs without pulling `commonware-*` into
+//! `qtn-core` or `qtn-cli`.
 
 use crate::account_id::AccountId;
 use crate::chain_kernel::{
@@ -779,7 +780,8 @@ pub struct ExternalBlockCommitments {
     pub state_root: Hash256,
     /// `BlockMmb::root()` committing all finalized block headers `1..H` prior to sealing block `H`.
     pub block_mmb_root: Hash256,
-    /// `CtMmb::root()` committing all appended `CtCertRecord` lifecycle leaves through block `H`.
+    /// Dual-track `MtcTiledLogStore::ct_commitment_root()` committing Track A & Track B MTC logs
+    /// (plus retained historical generations / retired serial ranges) through block `H`.
     pub ct_mmb_root: Hash256,
 }
 
@@ -787,7 +789,9 @@ pub struct ExternalBlockCommitments {
 ///
 /// Replaces full-state `ChainLedgerSnapshot` cloning: `Some(v)` upserts a live record in
 /// `QtnStateDb`, `None` deletes an expired or zero-balance record (`DELEG = 0`, expired `DACME`),
-/// and `appended_ct_records` streams certificate issuance/revocation events to `CtMmb` in order.
+/// and `appended_mtc_entries` streams dual-track IETF PLANTS `MtcLogEntry` leaves to
+/// `MtcTiledLogStore` in exact execution order (`appended_ct_records` retains per-block certificate
+/// lifecycle transition events for explorer/audit consumers).
 #[derive(Clone, Debug)]
 pub struct StateDelta {
     pub global_economics: GlobalEconomicsState,

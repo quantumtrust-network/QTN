@@ -1448,7 +1448,11 @@ mod tests {
             quorum.sort_unstable();
 
             let serial = vec![0x40, 0, 0, 0, 0, 0, 0, height as u8];
-            let smt_key = cert_smt_key(&issuer_ski, &serial);
+            let smt_key = crate::mtc_plants::leaf_or_mtc_cert_smt_key(
+                &issuer_ski,
+                crate::mtc_plants::QTN_DEFAULT_PEN,
+                &serial,
+            );
             let uri = format!("did:qtn:agent-{}", height);
             let spki_hash = [height as u8; 32];
             let expires = height + DEFAULT_LEAF_VALIDITY_BLOCKS;
@@ -2477,6 +2481,7 @@ mod tests {
                 spki_sha256: [0xAB; 32].into(),
                 dacme_attestations: vec![],
                 shortlived: true,
+                spki_der: None,
             },
             Some(&v_sk),
             None,
@@ -2530,7 +2535,11 @@ mod tests {
             .find(|(_, owner)| **owner == voter)
             .map(|(s, _)| s.clone())
             .unwrap();
-        let mtc_rec = &chain.cert_registry.records[&cert_smt_key(&chain.ica_ski, &mtc_serial)];
+        let mtc_rec = &chain.cert_registry.records[&crate::mtc_plants::leaf_or_mtc_cert_smt_key(
+            &chain.ica_ski,
+            crate::mtc_plants::QTN_DEFAULT_PEN,
+            &mtc_serial,
+        )];
         assert_eq!(
             mtc_rec.expires_at_height,
             blk_short.height + CHROME_CQRP_SHORTLIVED_BLOCKS
@@ -4048,6 +4057,7 @@ mod tests {
                 spki_sha256: [0x42; 32].into(),
                 dacme_attestations: vec![],
                 shortlived: false,
+                spki_der: None,
             },
             Some(&sk),
             None,
@@ -4089,7 +4099,11 @@ mod tests {
         chain
             .produce_and_finalize_block(val_acct, vec![revoke(5, "991231235959Z")])
             .unwrap();
-        let key = cert_smt_key(&chain.ica_ski, &serial);
+        let key = crate::mtc_plants::leaf_or_mtc_cert_smt_key(
+            &chain.ica_ski,
+            crate::mtc_plants::QTN_DEFAULT_PEN,
+            &serial,
+        );
         let stored = parse_x509_time(&chain.cert_registry.revocation_dates[&key]).unwrap();
         assert!(stored >= before && stored <= unix_now_secs() + 1);
 
@@ -4160,6 +4174,7 @@ mod tests {
                     spki_sha256: spki.into(),
                     dacme_attestations: atts,
                     shortlived: false,
+                    spki_der: None,
                 },
                 Some(sk),
                 None,
@@ -4885,6 +4900,8 @@ mod tests {
             }],
             chain_snapshot: chain.export_ledger_snapshot(),
             issued_mtc_certs: Vec::new(),
+            mtc_last_landmark_unix: Vec::new(),
+            pending_settled_mtc_orders: Vec::new(),
         };
 
         let raw_domain_cbor = cbor2::to_canonical_vec(&gw_snap).unwrap();
@@ -5307,6 +5324,7 @@ mod tests {
                             spki_sha256: [0x55; 32].into(),
                             dacme_attestations: vec![],
                             shortlived: false,
+                            spki_der: None,
                         },
                     ),
                     tx(
@@ -9983,31 +10001,38 @@ mod tests {
         let base_url = format!("http://{}", gw_addr);
         shared_st.lock().unwrap().config.dns_resolver = None;
 
+        let http_req_hdr =
+            |method: &str, path: &str, ctype: &str, extra_hdr: Option<&str>, body: &[u8]| -> (u16, String, Vec<u8>) {
+                let mut s = TcpStream::connect(gw_addr).unwrap();
+                s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                let extra = extra_hdr
+                    .map(|h| format!("{h}\r\n"))
+                    .unwrap_or_default();
+                let req = format!(
+                    "{} {} HTTP/1.1\r\nHost: {}\r\nContent-Type: {}\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    method, path, gw_addr, ctype, extra, body.len()
+                );
+                s.write_all(req.as_bytes()).unwrap();
+                s.write_all(body).unwrap();
+                s.flush().unwrap();
+                let mut raw = Vec::new();
+                s.read_to_end(&mut raw).unwrap();
+                let split_idx = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+                let hdrs = String::from_utf8_lossy(&raw[..split_idx]).into_owned();
+                let resp_body = raw[split_idx + 4..].to_vec();
+                let code: u16 = hdrs
+                    .lines()
+                    .next()
+                    .unwrap()
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                (code, hdrs, resp_body)
+            };
         let http_req = |method: &str, path: &str, ctype: &str, body: &[u8]| -> (u16, String, Vec<u8>) {
-            let mut s = TcpStream::connect(gw_addr).unwrap();
-            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-            let req = format!(
-                "{} {} HTTP/1.1\r\nHost: {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                method, path, gw_addr, ctype, body.len()
-            );
-            s.write_all(req.as_bytes()).unwrap();
-            s.write_all(body).unwrap();
-            s.flush().unwrap();
-            let mut raw = Vec::new();
-            s.read_to_end(&mut raw).unwrap();
-            let split_idx = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
-            let hdrs = String::from_utf8_lossy(&raw[..split_idx]).into_owned();
-            let resp_body = raw[split_idx + 4..].to_vec();
-            let code: u16 = hdrs
-                .lines()
-                .next()
-                .unwrap()
-                .split_whitespace()
-                .nth(1)
-                .unwrap()
-                .parse()
-                .unwrap();
-            (code, hdrs, resp_body)
+            http_req_hdr(method, path, ctype, None, body)
         };
         let get_nonce = || -> String {
             let (code, hdrs, _) = http_req("HEAD", "/acme/new-nonce", "text/plain", b"");
@@ -10257,9 +10282,21 @@ mod tests {
         assert_eq!(pulled_cp.tree_size, 1);
         assert_ne!(cosig_1.cosigner_id, cosig_2.cosigner_id);
 
-        // 7. Advance Landmark via `POST /pki/mtc/track-a/advance-landmark` -> `202` transitions to `200` 0-signature MTC!
-        let (c_adv, _, adv_body) =
+        // 7. Advance Landmark via `POST /pki/mtc/track-a/advance-landmark`:
+        //    unauthenticated request MUST return 401 (`M06`), authenticated returns 200 and promotes `202` -> `200`!
+        let (c_adv_unauth, _, _) =
             http_req("POST", "/pki/mtc/track-a/advance-landmark", "application/json", b"{}");
+        assert_eq!(c_adv_unauth, 401);
+        let (c_adv, _, adv_body) = http_req_hdr(
+            "POST",
+            "/pki/mtc/track-a/advance-landmark",
+            "application/json",
+            Some(&format!(
+                "X-QTN-Operator-Token: {}",
+                crate::acme_server::DEFAULT_DEVNET_OPERATOR_TOKEN
+            )),
+            b"{}",
+        );
         assert_eq!(c_adv, 200, "{}", String::from_utf8_lossy(&adv_body));
         let (c_lm_post, lm_post_hdrs, lm_pem_bytes) = http_req(
             "POST",
@@ -10274,6 +10311,34 @@ mod tests {
         let (_, lm_der) = from_pem(&String::from_utf8(lm_pem_bytes).unwrap()).unwrap();
         // 0-signature Landmark-Relative MTC is > 9 KB smaller than 3-signature ML-DSA-65 Standalone MTC!
         assert!(lm_der.len() + 9_000 < standalone_der.len());
+
+        // 7b. Standard RFC 9773 ARI `certID` extracted directly from the actual X.509 DER `AKI`
+        //     (`ca_id` octets) and minimal-DER MTC serial (`7 B` on Track A) MUST return HTTP 200 (`M09`)!
+        let (der_aki_octets, der_serial_content) =
+            crate::mtc_plants::extract_x509_aki_and_der_serial_content(&standalone_der).unwrap();
+        assert_eq!(
+            der_aki_octets,
+            MtcCaTrack::TrackAPublicWebPki.ca_id(QTN_DEFAULT_PEN).as_bytes(),
+            "MTC X.509 AKI must match MTC CA SKI (ca_id RELATIVE-OID octets)"
+        );
+        assert_eq!(
+            der_serial_content.len(),
+            7,
+            "Track A log=1 idx=0 minimal DER serial must be 7 bytes"
+        );
+        let ari_cert_id = format!(
+            "{}.{}",
+            URL_SAFE_NO_PAD.encode(&der_aki_octets),
+            URL_SAFE_NO_PAD.encode(&der_serial_content)
+        );
+        assert_eq!(fin_v["qtnAriCertId"].as_str().unwrap(), ari_cert_id);
+        let (c_ari, _, ari_body) = http_req(
+            "GET",
+            &format!("/acme/renewal-info/{ari_cert_id}"),
+            "application/json",
+            b"",
+        );
+        assert_eq!(c_ari, 200, "RFC 9773 ARI lookup failed: {}", String::from_utf8_lossy(&ari_body));
 
         let now_lm = unix_now_secs();
         let active_lms = shared_st
@@ -10304,7 +10369,9 @@ mod tests {
             MtcAuthMode::LandmarkRelative { landmark_number: 1 }
         );
 
-        // 8. Free 0-Gas revocation on `/acme/revoke-cert` immediately marks the MTC serial revoked!
+        // 8. Free 0-Gas revocation on `/acme/revoke-cert` immediately marks the MTC serial revoked
+        //    in CA-signed `/pki/mtc/track-a/cosigners.json` (`M04`) while keeping ICA `/pki/crl.pem`
+        //    strictly isolated from MTC serials (`M10`)!
         let rev_payload = serde_json::to_string(&serde_json::json!({
             "certificate": URL_SAFE_NO_PAD.encode(&standalone_der),
             "reason": 1,
@@ -10328,6 +10395,142 @@ mod tests {
             Err(MtcVerifyError::SerialRevoked(_))
         ));
 
+        let (c_cos, _, cos_body) = http_req("GET", "/pki/mtc/track-a/cosigners.json", "application/json", b"");
+        assert_eq!(c_cos, 200);
+        let cos_json: serde_json::Value = serde_json::from_slice(&cos_body).unwrap();
+        let rev_list: Vec<u64> = cos_json["revokedSerials"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap())
+            .collect();
+        assert!(rev_list.contains(&v_sa.serial_number));
+        let status_issued = cos_json["statusIssuedAtUnix"].as_u64().unwrap();
+        let status_expires = cos_json["statusExpiresAtUnix"].as_u64().unwrap();
+        let cur_log_no = cos_json["currentLogNumber"].as_u64().unwrap() as u16;
+        let status_sig = hex::decode(cos_json["statusSignatureHex"].as_str().unwrap()).unwrap();
+        let ca_parsed = crate::mtc_plants::parse_unsigned_mtc_ca_certificate_der(&ca_der).unwrap();
+        crate::mtc_plants::verify_mtc_revocation_status_signature(
+            &ca_parsed.ca_id,
+            ca_parsed.cosigner_alg,
+            &ca_parsed.cosigner_public_key,
+            status_issued,
+            status_expires,
+            cur_log_no,
+            &rev_list,
+            &[],
+            &status_sig,
+            now_rev,
+        )
+        .expect("CA-signed MTC revocation status feed must verify");
+
+        let (c_crl, _, crl_pem_bytes) = http_req("GET", "/pki/crl.pem", "application/x-pem-file", b"");
+        assert_eq!(c_crl, 200);
+        let (_, crl_der) = from_pem(&String::from_utf8(crl_pem_bytes).unwrap()).unwrap();
+        assert!(
+            !crl_der
+                .windows(der_serial_content.len())
+                .any(|w| w == der_serial_content.as_slice()),
+            "ICA CRL must NOT contain 8-byte MTC serials (cross-issuer namespace isolation M10)"
+        );
+
         stop.store(true, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn test_mtc_dual_track_atomic_rollback_and_ledger_undo_restores_max_not_after() {
+        use crate::mtc_plants::tiled_log::MtcDualTrackTiledStore;
+        use crate::mtc_plants::{
+            encode_mtc_serial, leaf_or_mtc_cert_smt_key, MtcCaTrack, MtcLogEntry,
+            TbsCertLogEntryParams, DER_ALG_ID_ML_DSA_65, QTN_DEFAULT_PEN,
+        };
+        let track_a = MtcCaTrack::TrackAPublicWebPki;
+        let valid_a = MtcLogEntry::new_tbs_cert(
+            (TbsCertLogEntryParams {
+                issuer_ca_id: track_a.ca_id(QTN_DEFAULT_PEN),
+                track: track_a,
+                not_before_unix: 1_750_000_000,
+                not_after_unix: 1_750_500_000,
+                common_name: "atomic-a.qtn.example".into(),
+                dns_sans: vec!["atomic-a.qtn.example".into()],
+                ip_sans: vec![],
+                uri_sans: vec![],
+                email_sans: vec![],
+                spki_alg_tlv: DER_ALG_ID_ML_DSA_65.to_vec(),
+                spki_sha256: [0x11; 32],
+                subject_key_id: None,
+                authority_key_id: None,
+                aia_ca_issuers_url: None,
+            })
+            .encode_entry()
+            .unwrap(),
+        );
+        // Invalid Track B entry: encoded with Track A CA ID so Track B append validation rejects it!
+        let invalid_b = valid_a.clone();
+
+        let tmp = std::env::temp_dir().join(format!(
+            "qtn-r4-atomic-dual-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut store = MtcDualTrackTiledStore::open_or_init(&tmp, QTN_DEFAULT_PEN).unwrap();
+        let root_before = store.ct_commitment_root();
+        let err = store.append_dual_track_atomic(&[valid_a.clone()], &[invalid_b]);
+        assert!(err.is_err(), "mismatched Track B CA ID must fail dual-track atomic append");
+        assert_eq!(
+            store.current_log(track_a).tree_size(),
+            0,
+            "Track A must roll back cleanly to 0 when Track B fails (`S02`)"
+        );
+        assert_eq!(store.ct_commitment_root(), root_before);
+        drop(store);
+        let reopened = MtcDualTrackTiledStore::open_or_init(&tmp, QTN_DEFAULT_PEN).unwrap();
+        assert_eq!(reopened.current_log(track_a).tree_size(), 0);
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        // Verify `truncate_to_size` / `LedgerUndo` restores `max_not_after_unix` accurately (`S03`)!
+        let mut mem_store = MtcDualTrackTiledStore::new_in_memory(QTN_DEFAULT_PEN);
+        let later_a = MtcLogEntry::new_tbs_cert(
+            (TbsCertLogEntryParams {
+                issuer_ca_id: track_a.ca_id(QTN_DEFAULT_PEN),
+                track: track_a,
+                not_before_unix: 1_750_000_000,
+                not_after_unix: 1_750_800_000,
+                common_name: "later-a.qtn.example".into(),
+                dns_sans: vec!["later-a.qtn.example".into()],
+                ip_sans: vec![],
+                uri_sans: vec![],
+                email_sans: vec![],
+                spki_alg_tlv: DER_ALG_ID_ML_DSA_65.to_vec(),
+                spki_sha256: [0x22; 32],
+                subject_key_id: None,
+                authority_key_id: None,
+                aia_ca_issuers_url: None,
+            })
+            .encode_entry()
+            .unwrap(),
+        );
+        mem_store
+            .current_log_mut(track_a)
+            .append_entries(&[valid_a, later_a])
+            .unwrap();
+        assert_eq!(mem_store.current_log(track_a).max_not_after_unix, 1_750_800_000);
+        mem_store.current_log_mut(track_a).truncate_to_size(1).unwrap();
+        assert_eq!(
+            mem_store.current_log(track_a).max_not_after_unix,
+            1_750_500_000,
+            "truncate_to_size(1) must recompute max_not_after_unix from surviving leaf #0 (`S03`)"
+        );
+        mem_store.current_log_mut(track_a).truncate_to_size(0).unwrap();
+        assert_eq!(mem_store.current_log(track_a).max_not_after_unix, 0);
+
+        let s8 = encode_mtc_serial(1, 0).unwrap().to_be_bytes();
+        assert_ne!(
+            leaf_or_mtc_cert_smt_key(&[0xAA; 20], QTN_DEFAULT_PEN, &s8),
+            crate::mtc_plants::cert_smt_key(&[0xAA; 20], &s8),
+            "8-byte MTC serials must isolate from 20B ICA SKI (`M10`)"
+        );
     }
 }

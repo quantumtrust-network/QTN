@@ -9,7 +9,7 @@
 //! - Serves RFC 8555 `/acme/directory` metadata referencing this stateless edge.
 
 use crate::validator_rpc::{
-    write_http_response, write_json, SimpleHttpRequest, MAX_RPC_BODY_BYTES,
+    write_http_response_with_cache, write_json, SimpleHttpRequest, MAX_RPC_BODY_BYTES,
 };
 use serde_json::json;
 use std::io::{Read, Write};
@@ -77,6 +77,20 @@ pub fn forward_http_once(
     body: &[u8],
     timeout: Duration,
 ) -> Result<(u16, String, String, Vec<u8>), String> {
+    let (code, reason, ct, _cc, resp_body) =
+        forward_http_once_with_cache(host_port, method, path, content_type, body, timeout)?;
+    Ok((code, reason, ct, resp_body))
+}
+
+/// Same as [`forward_http_once`], also returning any upstream `Cache-Control` header (`S09`).
+pub fn forward_http_once_with_cache(
+    host_port: &str,
+    method: &str,
+    path: &str,
+    content_type: &str,
+    body: &[u8],
+    timeout: Duration,
+) -> Result<(u16, String, String, Option<String>, Vec<u8>), String> {
     let deadline = std::time::Instant::now()
         .checked_add(timeout)
         .ok_or("invalid timeout")?;
@@ -160,15 +174,18 @@ pub fn forward_http_once(
     let reason = status_parts.next().unwrap_or("OK").to_string();
 
     let mut resp_ct = "application/json".to_string();
+    let mut resp_cc: Option<String> = None;
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
             if k.trim().eq_ignore_ascii_case("content-type") {
                 resp_ct = v.trim().to_string();
+            } else if k.trim().eq_ignore_ascii_case("cache-control") {
+                resp_cc = Some(v.trim().to_string());
             }
         }
     }
     let resp_body = raw[header_end + 4..].to_vec();
-    Ok((status_code, reason, resp_ct, resp_body))
+    Ok((status_code, reason, resp_ct, resp_cc, resp_body))
 }
 
 fn forward_with_failover(
@@ -179,7 +196,7 @@ fn forward_with_failover(
     content_type: &str,
     body: &[u8],
     timeout: Duration,
-) -> Result<(u16, String, String, Vec<u8>), String> {
+) -> Result<(u16, String, String, Option<String>, Vec<u8>), String> {
     if upstreams.is_empty() {
         return Err("no upstream qtn-validator RPC endpoints configured".into());
     }
@@ -195,7 +212,8 @@ fn forward_with_failover(
         if left.is_zero() {
             break;
         }
-        match forward_http_once(&upstreams[idx], method, path, content_type, body, left) {
+        match forward_http_once_with_cache(&upstreams[idx], method, path, content_type, body, left)
+        {
             Ok(response)
                 if response.0 == 404
                     && method == "GET"
@@ -208,10 +226,10 @@ fn forward_with_failover(
             {
                 missing = Some(response)
             }
-            Ok((status, reason, ct, resp_body)) if status < 500 => {
-                return Ok((status, reason, ct, resp_body));
+            Ok((status, reason, ct, cc, resp_body)) if status < 500 => {
+                return Ok((status, reason, ct, cc, resp_body));
             }
-            Ok((status, reason, _, _)) => {
+            Ok((status, reason, _, _, _)) => {
                 last_err = format!("upstream {} returned {status} {reason}", upstreams[idx]);
             }
             Err(e) => {
@@ -535,8 +553,8 @@ fn proxy_to_validators(
         body,
         timeout,
     ) {
-        Ok((status, reason, ct, resp_body)) => {
-            write_http_response(stream, status, &reason, &ct, &resp_body);
+        Ok((status, reason, ct, cc, resp_body)) => {
+            write_http_response_with_cache(stream, status, &reason, &ct, cc.as_deref(), &resp_body);
         }
         Err(e) => {
             write_json(stream, 502, "Bad Gateway", json!({ "error": e }));

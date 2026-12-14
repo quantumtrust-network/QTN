@@ -17,7 +17,7 @@
 //! > in-process for single-machine prototyping. Mainnet deployment integrates an external BFT
 //! > networking & consensus engine (e.g., Malachite / CometBFT) with per-validator isolated keystores.
 
-use crate::mtc_plants::{cert_smt_key, CertLifecycleStatus, CtCertRecord, Hash256};
+use crate::mtc_plants::{CertLifecycleStatus, CtCertRecord, Hash256};
 use crate::shamir::signer_set_digest;
 use crate::state_delta::{
     cert_state_key, decode_state_db_entry, verify_v8_leaf_path, DecodedStateEntry, V8LeafMerklePath,
@@ -1001,7 +1001,11 @@ impl PqIccsaCredential {
         if self.block_consensus_sig.block_height > self.expires_at_height {
             return false;
         }
-        let smt_key = cert_smt_key(issuer_ski, &self.record_serial);
+        let smt_key = crate::mtc_plants::leaf_or_mtc_cert_smt_key(
+            issuer_ski,
+            crate::mtc_plants::QTN_DEFAULT_PEN,
+            &self.record_serial,
+        );
         let expected_v8_key = cert_state_key(&smt_key);
         if *self.v8_cert_proof.key != expected_v8_key
             || !verify_v8_leaf_path(&self.v8_cert_proof, &self.block_consensus_sig.state_root)

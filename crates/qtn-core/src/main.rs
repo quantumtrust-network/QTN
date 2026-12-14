@@ -14,8 +14,8 @@ use qtn_core::mtc_plants::{
     build_unsigned_mtc_ca_certificate_der, sign_cosigned_subtree_mldsa65, verify_mtc_certificate,
     CosignedSubtree, MtcAuthMode, MtcCaCertificateParams, MtcCaTrack, MtcCosignerPolicy,
     MtcCosignerSigAlg, MtcCosignature, MtcLogEntry, MtcVerifierContext, TbsCertLogEntryParams,
-    TrustAnchorId, TrustedCosignerKey, DER_ALG_ID_ML_DSA_65, MTC_MAX_SERIAL, MTC_MIN_SERIAL,
-    QTN_DEFAULT_PEN,
+    TrustAnchorId, TrustedCosignerKey, DER_ALG_ID_ML_DSA_65, MTC_MIN_SERIAL, QTN_DEFAULT_PEN,
+    TRACK_A_MAX_SERIAL,
 };
 use qtn_core::pki_chain::{DAcmeReplicaAttestation, QuantumTrustPkiBlockchain};
 use qtn_core::pq_vetkd::{
@@ -115,7 +115,7 @@ fn export_quantumtrust_webpki_and_mtc_artifacts() {
         not_before_unix: now_unix.saturating_sub(86_400),
         not_after_unix: now_unix + 365 * 86_400,
         min_serial: MTC_MIN_SERIAL,
-        max_serial: MTC_MAX_SERIAL,
+        max_serial: TRACK_A_MAX_SERIAL,
     })
     .expect("build unsigned MTC CA cert");
     let (m1_pk, m1_sk) = keygen_ml_dsa_65(&mut rng);
@@ -737,6 +737,26 @@ fn parse_serve_config(args: &[String]) -> Result<GatewayConfig, String> {
                     .ok_or("--sponsor-eab format must be <KID:SECRET>")?;
                 cfg.sponsor_eab_keys
                     .insert(kid.to_string(), secret.as_bytes().to_vec());
+            }
+            "--operator-token" => {
+                i += 1;
+                let tok = args
+                    .get(i)
+                    .ok_or("--operator-token requires <BEARER_TOKEN>")?
+                    .clone();
+                if tok.trim().is_empty() {
+                    return Err("--operator-token must not be empty".into());
+                }
+                cfg.operator_bearer_token = Some(tok);
+            }
+            "--mtc-landmark-interval-secs" => {
+                i += 1;
+                let s = args
+                    .get(i)
+                    .ok_or("--mtc-landmark-interval-secs requires <SECS>")?;
+                cfg.mtc_landmark_interval_secs = s
+                    .parse()
+                    .map_err(|_| format!("invalid --mtc-landmark-interval-secs '{}'", s))?;
             }
             "--help" | "-h" => {
                 print_usage();

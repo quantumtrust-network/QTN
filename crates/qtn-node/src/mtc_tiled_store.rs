@@ -12,7 +12,6 @@
 
 use fips204::ml_dsa_65;
 use fips204::traits::{KeyGen, SerDes};
-use qtn_core::csr::DerReader;
 pub use qtn_core::mtc_plants::tiled_log::{
     format_c2sp_entry_bundle_path, format_c2sp_hash_tile_path, format_c2sp_tile_index_path,
     parse_c2sp_tile_rel_path, AlignedSubtreeDigest, C2spTileRequest, MtcCheckpoint,
@@ -24,12 +23,8 @@ use qtn_core::mtc_plants::{
     sign_cosigned_subtree_mldsa65, verify_subtree_consistency_proof, CosignedSubtree, MtcCaTrack,
     MtcCosignature, MtcCosignerSigAlg, MtcLogEntry, MtcLogEntryPayload, RevokedSerialRange,
     TrustAnchorId, TrustedCosignerKey, EMPTY_TREE_SHA256, QTN_DEFAULT_PEN,
-    TRACK_A_MAX_CERT_LIFETIME_SECS, TRACK_B_MAX_CERT_LIFETIME_SECS,
 };
 use qtn_core::ring::ct_eq_bytes;
-use qtn_core::x509::{
-    OID_EXT_BASIC_CONSTRAINTS, OID_EXT_EKU, OID_EXT_SAN, OID_KP_SERVER_AUTH,
-};
 use serde_bytes::ByteBuf;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -86,6 +81,11 @@ impl MtcTiledLogStore {
         }
     }
 
+    /// Wraps an existing [`MtcDualTrackTiledStore`] (used by cold-restart snapshot recovery).
+    pub fn from_inner(inner: MtcDualTrackTiledStore) -> Self {
+        Self { inner }
+    }
+
     /// Creates an in-memory dual-track tiled MTC store under [`QTN_DEFAULT_PEN`].
     pub fn default_in_memory() -> Self {
         Self::new_in_memory(QTN_DEFAULT_PEN)
@@ -124,6 +124,11 @@ impl MtcTiledLogStore {
     }
 
     #[inline]
+    pub fn current_log_number(&self, track: MtcCaTrack) -> u16 {
+        self.inner.current_log(track).log_number
+    }
+
+    #[inline]
     pub fn current_log_mut(&mut self, track: MtcCaTrack) -> &mut MtcTiledIssuanceLog {
         self.inner.current_log_mut(track)
     }
@@ -143,17 +148,17 @@ impl MtcTiledLogStore {
     }
 
     /// Atomically appends a block's staged Track A and Track B entries and returns the updated
-    /// deterministic `ct_mmb_root` (`<= 2 ms` per 1,000 entries).
+    /// deterministic `ct_mmb_root` (`<= 2 ms` per 1,000 entries, all-or-nothing across tracks, `S02`).
     pub fn commit_pending_batch(
         &mut self,
         batch: &MtcPendingLogBatch,
     ) -> Result<MtcCommittedBatchOutcome, String> {
-        let (track_a_log_number, track_a_first_index, track_a_serials) = self
+        let (
+            (track_a_log_number, track_a_first_index, track_a_serials),
+            (track_b_log_number, track_b_first_index, track_b_serials),
+        ) = self
             .inner
-            .append_to_current_log(MtcCaTrack::TrackAPublicWebPki, &batch.track_a_entries)?;
-        let (track_b_log_number, track_b_first_index, track_b_serials) = self
-            .inner
-            .append_to_current_log(MtcCaTrack::TrackBSovereignAgent, &batch.track_b_entries)?;
+            .append_dual_track_atomic(&batch.track_a_entries, &batch.track_b_entries)?;
         let ct_mmb_root = self.inner.ct_commitment_root();
         Ok(MtcCommittedBatchOutcome {
             track_a_log_number,
@@ -166,7 +171,8 @@ impl MtcTiledLogStore {
         })
     }
 
-    /// Serves a static `C2SP tlog-tiles` resource (`checkpoint`, `landmarks`, `tile/<L>/...`, `tile/entries/...`).
+    /// Serves a `C2SP mtc-tlog@v0.2.0` / `tlog-tiles@v1.0.0` resource (`checkpoint`, `landmarks`,
+    /// `consistency`, `tile/<L>/...`, `tile/entries/...`, `M08`, `S09`).
     pub fn serve_http_resource(
         &self,
         track: MtcCaTrack,
@@ -177,17 +183,27 @@ impl MtcTiledLogStore {
         let log = self
             .log(track, log_number)
             .ok_or_else(|| format!("UNKNOWN_OR_PRUNED_MTC_LOG: {}/{log_number}", track.slug()))?;
-        match subpath {
+        let (subpath_only, query_str) = subpath.split_once('?').unwrap_or((subpath, ""));
+        match subpath_only {
             "checkpoint" => {
                 let cp = log
                     .latest_checkpoint
                     .as_ref()
                     .ok_or_else(|| "CHECKPOINT_NOT_YET_MINTED".to_string())?;
-                Ok((
-                    "text/plain; charset=utf-8",
-                    false,
-                    cp.to_c2sp_checkpoint_text()?.into_bytes(),
-                ))
+                let wants_cbor = query_str
+                    .split('&')
+                    .any(|kv| kv.eq_ignore_ascii_case("format=cbor"));
+                if wants_cbor {
+                    let cbor = cbor2::to_canonical_vec(cp)
+                        .map_err(|e| format!("ENCODE_CHECKPOINT_CBOR: {e}"))?;
+                    Ok(("application/cbor", false, cbor))
+                } else {
+                    Ok((
+                        "text/plain; charset=utf-8",
+                        false,
+                        cp.to_c2sp_checkpoint_text()?.into_bytes(),
+                    ))
+                }
             }
             "landmarks" => Ok((
                 "text/plain; charset=utf-8",
@@ -196,6 +212,45 @@ impl MtcTiledLogStore {
                     .encode_c2sp_landmarks_text(now_unix)
                     .into_bytes(),
             )),
+            "consistency" => {
+                let mut old_opt: Option<u64> = None;
+                let mut start_opt: Option<u64> = None;
+                let mut end_opt: Option<u64> = None;
+                let mut new_opt: Option<u64> = None;
+                for pair in query_str.split('&') {
+                    if pair.is_empty() {
+                        continue;
+                    }
+                    let Some((k, v)) = pair.split_once('=') else {
+                        return Err("INVALID_C2SP_CONSISTENCY_QUERY".into());
+                    };
+                    let parsed = v
+                        .parse::<u64>()
+                        .map_err(|_| format!("INVALID_C2SP_CONSISTENCY_PARAM: '{k}'"))?;
+                    match k {
+                        "old" => old_opt = Some(parsed),
+                        "start" => start_opt = Some(parsed),
+                        "end" => end_opt = Some(parsed),
+                        "new" => new_opt = Some(parsed),
+                        _ => {}
+                    }
+                }
+                let range = if let (Some(s), Some(e)) = (start_opt, end_opt) {
+                    Some((s, e))
+                } else {
+                    old_opt.map(|o| (0u64, o))
+                };
+                let (Some((start_sz, end_sz)), Some(new_sz)) = (range, new_opt) else {
+                    return Err(
+                        "INVALID_C2SP_CONSISTENCY_QUERY: need ?old=&new= or ?start=&end=&new="
+                            .into(),
+                    );
+                };
+                let proof = log
+                    .build_consistency_proof(new_sz, start_sz, end_sz)
+                    .map_err(|e| format!("INVALID_C2SP_CONSISTENCY_RANGE: {e}"))?;
+                Ok(("application/octet-stream", false, proof))
+            }
             other if other.starts_with("tile/") => {
                 let req = parse_c2sp_tile_rel_path(other)?;
                 let is_immutable = match req {
@@ -205,7 +260,7 @@ impl MtcTiledLogStore {
                 let body = log.serve_c2sp_tile_path(other)?;
                 Ok(("application/octet-stream", is_immutable, body))
             }
-            _ => Err(format!("UNSUPPORTED_MTC_TLOG_RESOURCE: '{subpath}'")),
+            _ => Err(format!("UNSUPPORTED_MTC_TLOG_RESOURCE: '{subpath_only}'")),
         }
     }
 
@@ -439,66 +494,7 @@ fn audit_log_entry_for_track(
             if &tbs.issuer_ca_id()? != expected_ca_id {
                 return Err("MIRROR_REJECTS_ENTRY_ISSUER_MISMATCH".into());
             }
-            let (nb, na) = tbs.validity_unix()?;
-            let max_life = match track {
-                MtcCaTrack::TrackAPublicWebPki => TRACK_A_MAX_CERT_LIFETIME_SECS,
-                MtcCaTrack::TrackBSovereignAgent => TRACK_B_MAX_CERT_LIFETIME_SECS,
-            };
-            if na.saturating_sub(nb).saturating_add(1) > max_life {
-                return Err("MIRROR_REJECTS_EXCESSIVE_CERT_LIFETIME".into());
-            }
-
-            // Audit extensions (`cA == FALSE` — no unauthorized subordinate CA bypass per `draft-09` §12.9!):
-            let mut tr = DerReader::new(&tbs.tail_tlvs);
-            let mut saw_exts = false;
-            while !tr.is_empty() {
-                let (tag, body, _) = tr.next_tlv()?;
-                if tag == 0xA3 {
-                    saw_exts = true;
-                    let mut er = DerReader::new(body);
-                    let (exts_seq, _) = er.expect_tag(0x30)?;
-                    let mut xr = DerReader::new(exts_seq);
-                    while !xr.is_empty() {
-                        let (ext_b, _) = xr.expect_tag(0x30)?;
-                        let mut xir = DerReader::new(ext_b);
-                        let (oid, _) = xir.expect_tag(0x06)?;
-                        let (nt, nv, _) = xir.next_tlv()?;
-                        let oct = if nt == 0x01 {
-                            let (o, _) = xir.expect_tag(0x04)?;
-                            o
-                        } else {
-                            nv
-                        };
-                        if oid == OID_EXT_BASIC_CONSTRAINTS && oct != [0x30, 0x00] {
-                            return Err("MIRROR_REJECTS_SUBORDINATE_CA_IN_MTC_LOG".into());
-                        }
-                        if track == MtcCaTrack::TrackAPublicWebPki && oid == OID_EXT_EKU {
-                            let mut ek = DerReader::new(oct);
-                            let (s, _) = ek.expect_tag(0x30)?;
-                            let mut sr = DerReader::new(s);
-                            let (kp, _) = sr.expect_tag(0x06)?;
-                            if kp != OID_KP_SERVER_AUTH || !sr.is_empty() {
-                                return Err("MIRROR_REJECTS_NON_SERVER_AUTH_ON_TRACK_A".into());
-                            }
-                        }
-                        if track == MtcCaTrack::TrackAPublicWebPki && oid == OID_EXT_SAN {
-                            let mut sn = DerReader::new(oct);
-                            let (s, _) = sn.expect_tag(0x30)?;
-                            let mut gr = DerReader::new(s);
-                            while !gr.is_empty() {
-                                let (gt, _, _) = gr.next_tlv()?;
-                                if gt != 0x82 && gt != 0x87 {
-                                    return Err("MIRROR_REJECTS_FORBIDDEN_SAN_ON_TRACK_A".into());
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            if !saw_exts {
-                return Err("MIRROR_REJECTS_EXTENSIONLESS_TBS_ENTRY".into());
-            }
-            Ok(())
+            tbs.validate_for_track(track)
         }
     }
 }
@@ -510,7 +506,7 @@ mod tests {
         build_tbs_certificate_log_entry, build_unsigned_mtc_ca_certificate_der,
         verify_mtc_certificate, MtcAuthMode, MtcCaCertificateParams, MtcCosignerPolicy,
         MtcLeafCertParams, MtcVerifierContext, MtcVerifyError, MTC_MIN_SERIAL,
-        TRACK_A_SHORTLIVED_LIFETIME_SECS,
+        TRACK_A_MAX_CERT_LIFETIME_SECS, TRACK_A_SHORTLIVED_LIFETIME_SECS,
     };
     use qtn_core::x509::DistinguishedName;
     use std::time::Instant;
