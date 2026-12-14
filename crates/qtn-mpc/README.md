@@ -8,14 +8,14 @@ Hardware-accelerated accountable Multiparty Computation (MPC) for single-stack t
 
 ## What's Included
 
-- **Hardware `GF(2^128)` SPDZ MACs & 128-Way Bit-Sliced Comparators (`gf2_128_hw`, `gf256`)**:
-  - `aarch64` `vmull_p64` and `x86_64` `_mm_clmulepi64_si128` carryless `GF(2^128)` multiplication (with verified constant-time portable fallback), 128-way bit-sliced 24-bit modular interval comparators, and SWAR `GF(2^8)` Shamir + Reed-Solomon syndrome checks.
-- **1-RTT Mutually Authenticated PQ AEAD Channels & Echo Transcript Gate (`aead_channel`)**:
-  - Session-level 1-RTT `ML-KEM-768` + `ML-DSA-65` mutual handshake establishing direction-isolated `ChaCha20-Poly1305` streams, incremental `EchoTranscriptHasher` quorum permits (`1` signature per signer before `OpenWinner`), and `SignedDisputeBroadcastFrame` equivocation evidence.
-- **ESC Cut-and-Choose `daBit` & 16-Slot Pre-Filtered Offline Nonces (`dabit_esc`, `offline`, `shamir_mpc`)**:
-  - Extended Sacrificing & Cut-and-Choose `daBit` compiler (~`4.0` core `Fq6` triples per `daBit` at `f = 4`), 6-round AEAD 16-slot pre-signature pipeline (`PreSigBundleManifestV3`), and offline bad-boundary `w_0` pre-filtering raising online first-slot FIPS 204 acceptance above `55%` (`> 62%` measured).
-- **Pre-Open MAC Gate & Fault-Isolated Online Signing (`online`, `active`)**:
-  - Evaluates all four FIPS 204 rejection predicates privately inside MPC (`opened_z_slots == 1`; rejected slots NEVER open `z` and immediately `Zeroize`). Unresponsive peers trigger non-slashable `ExcludeSilent` liveness retry, while active broadcast equivocation or share poisoning freezes before `OpenWinner` and emits verifiable `Equivocation` / `InvalidShare` evidence.
+- **Unified Active-Secure `GF(2^4) \subset GF(2^128)` Bit-Sliced Engine (`gf2_128_hw`, `offline`, `online`, `active`)**:
+  - `aarch64` `vmull_p64` and `x86_64` `_mm_clmulepi64_si128` carryless `GF(2^128)` multiplication (with constant-time portable fallback), `DN07` double-shared PRSS, `BBCG+19` / `BGIN19` recursive `dZK` multiplication sacrifice, and 128-way bit-sliced parallel Sklansky Mersenne-`q` arithmetic & FIPS 204 interval comparators (`51 RTTs` offline ceremony).
+- **1-RTT Mutually Authenticated PQ AEAD Channels & Full 256-Bit Echo Gate (`aead_channel`)**:
+  - Session-level 1-RTT `ML-KEM-768` + `ML-DSA-65` mutual handshake establishing direction-isolated `ChaCha20-Poly1305` streams, versioned full 256-bit `EchoTranscriptHasher` quorum permits (`1` signature per signer before `OpenWinner`), and `SignedDisputeBroadcastFrame` equivocation evidence.
+- **Unbiased 20-Bit FIPS 204 16-Slot Offline Nonces (`dabit_esc`, `offline`, `shamir_mpc`)**:
+  - Extended Sacrificing & Cut-and-Choose `daBit` compiler (~`4.0` core `Fq6` triples per `daBit` at `f = 4`), unbiased 25-plane 16-slot pre-signature pipeline (`PreSigBundleManifestV3`, zero `w_0` pre-filter bias, `~19.6%` per-slot / `~97%` single-bundle hit rate).
+- **Pre-Open `dZK`/MAC Gate & Zero-`z`-Leakage Fault-Isolated Online Signing (`online`, `active`)**:
+  - Evaluates all four FIPS 204 rejection predicates privately inside malicious-secure bit-sliced MPC (`opened_z_slots == 1`; rejected slots NEVER open `z` or `v_pub` and immediately `Zeroize`). Unresponsive peers trigger non-slashable `ExcludeSilent` liveness retry, while active broadcast equivocation or share poisoning freezes before `OpenWinner` and emits verifiable `Equivocation` / zero-`z`-leakage `ZkSignDisputeProofV4` `InvalidShare` evidence.
 - **Dynamic `ML-DSA-65` & Module-MP12 Trapdoor DKG / Resharing (`dkg`, `vetkd_trapdoor_dkg`)**:
   - `run_profile_p2_dkg_for_ids` (`Poseidon2KoalaBear` share commitments, arbitrary `NodeId > 20`) and Schur-complement `12 × 12` Module-MP12 trapdoor DKG + cross-epoch `MPK = (rho_A, B)` bit-invariant `t-of-n -> t'-of-n'` resharing (`run_distributed_mp12_trapdoor_dkg_aead` / `run_distributed_mp12_trapdoor_reshare_aead`).
 
@@ -24,8 +24,9 @@ Hardware-accelerated accountable Multiparty Computation (MPC) for single-stack t
 Run from the workspace root (`--release` strongly recommended):
 
 ```bash
-# Run all hardware GF(2^128), AEAD channel, ESC daBit, MP12 trapdoor & Byzantine fault-isolation tests
-cargo test --release -p qtn-mpc -- --test-threads=1
+# Targeted single-threaded release test for 9-node AEAD offline/online signing & fault isolation
+RAYON_NUM_THREADS=1 CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_BUILD_JOBS=1 \
+  cargo test --release -p qtn-mpc --lib aead_9_node_offline_presig_and_online_sign_fault_isolation_gates -- --test-threads=1
 
 # Run the standalone qtn-signer 3-of-5 Profile P2 MPC self-test
 cargo build --release -p qtn-node --bin qtn-signer

@@ -120,7 +120,7 @@ QuantumTrust's offline verifier (`verify_mtc_certificate` in `crates/qtn-core/sr
 5. Reconstructs the exact `MTCLogEntry` leaf directly from the X.509 `TBS` fields (so a certificate cannot lie about any field);
 6. Recomputes the RFC 9162 / PLANTS SHA-256 Merkle subtree root from the proof hashes and verifies either:
    - **Landmark-Relative (0-sig)**: exact match against a locally trusted Landmark `(start=0, end, root_hash)`, or
-   - **Standalone**: valid `CA Cosigner` signature **plus** `>= 2` distinct trusted Mirror Cosigner signatures (`ML-DSA-65` or `ML-DSA-44`) over `"subtree/v1\n\0"`.
+   - **Standalone**: valid `CA Cosigner` signature **plus** `>= 2` distinct trusted Mirror Cosigner `ML-DSA-44` signatures (`2,420 B` each, matching `c2sp.org/mtc-tlog` & Chrome CQRP, with PK-bound `signed-note` 4-byte `key_id` and independent mirror witness timestamps) over `"subtree/v1\n\0"`.
 
 **Emergency Revocation Is Permanently `0 Gas`**: Reporting a compromised TLS key is a public security good. `POST /acme/revoke-cert` costs **`0 Gas`**, immediately publishing the serial into the CA-signed MTC revocation feed and setting `replaced: true` on RFC 9773 ACME Renewal Info (`GET /acme/renewal-info/{certID}`) so automated clients rotate within minutes.
 

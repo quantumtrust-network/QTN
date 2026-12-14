@@ -18,7 +18,7 @@
 | --- | --- |
 | ICA 与根 | 门限分别为 9/13 和 11/16。每包 16 槽（`qtn_zk::threshold::SLOTS = 16`，下标 `0..15`），账本校验签名清单、覆盖一致的投递回执与唯一执行锁。后续批次沿用锁定的发送者和 MPC 成员。 |
 | 私有拒绝采样 | 收件人核验 STARK、密文路径和解封结果的承诺。参考电路使用认证打开、三元组牺牲和跨域位。开放前需要全体 `OpenWinner` 许可。独立 FIPS 204 验签后，至少门限数量的 `ReleaseAck` 绑定最终结果。 |
-| vetKD | 每次授权都消耗一次主密钥用量，中止不退。上限为 2²⁰。尝试号 0–4 占用会话编号的高字节。调度端以流式逐份投递 9 份 `VetKdExtractShareAir` STARK 加密份额（单帧上限 `<= 384 KiB`），见证者核验 36 对掩码并签发聚合回执。L1 核验见证签名与系数规范性。 |
+| vetKD | 每次授权都消耗一次主密钥用量，中止不退。上限为 2²⁰。尝试号 0–4 占用会话编号的高字节。各持份者抽取各自独立的私有 `SampleG` 扰动并投递稠密三元 Ring-LWE 传输盲化份额（乐观正常路径 `0` STARK，争议裁决按需触发 `112 × 4,096` `VetKdExtractShareAir`，单帧上限 `<= 384 KiB`），见证者核验 36 对掩码并签发聚合回执。L1 核验见证签名与系数规范性。 |
 | 归责 | 缺失消息、正常拒绝采样、超时均免罚。历史记录将签名头、投递重演、证明不匹配和成对争议绑定到事发届。成对争议只揭示该次会话种子及其派生证明。 |
 
 首次授权有 30 槽。正常拒绝经全员联署并终局后，下一微批重新获得最多 30 槽，受原订单和授权截止高度限制。签名者 WAL 使用 128 字节帧。写入或同步失败停用金库。重启将未完成的预留视为已消费。换届激活使旧尝试失效，沿用同一主公钥时继承累计用量。
@@ -108,7 +108,7 @@
 
 ## 证明误差估算
 
-`python3 -B scripts/verify_lattice_security.py` 按 `KoalaBear` 5 次扩域（$|\mathbb{F}_{p^5}| \approx 2^{154.94}$）Plonky3 参数（`HidingFriPcs`，`log_blowup = 4, num_queries = 30, query_pow_bits = 16`）分别核算误差，计入代数 Schwartz-Zippel 折叠项后，在标准 FRI 接近容量猜想口径下全部 9 类 AIR 的单次复合证明可靠性达到 `128.83–134.45 bits`（若按无条件可证明的 Johnson 界 $\log_2(1/\sqrt{\rho})$ 计，则约为 `~76 bits`）。跨全寿命多次查询累计界、移交给 Plonky3 后的内部缓冲区与编译器生成的临时副本仍待外部密码学审计复核。
+`python3 -B scripts/verify_lattice_security.py` 在 `KoalaBear` 5 次扩域（$|\mathbb{F}_{p^5}| \approx 2^{154.94}$）Plonky3 参数下同时分别核算双口径误差（`ZK-01`）：涉及链上罚没与换届重分享的 STARK（`ZkSignDisputeProofV4`、`SignDisputeAir`、`ReshareDealAir`、`ReshareAccAir`）采用 `log_blowup = 4, num_queries = 58, query_pow_bits = 16`，在**无条件可证明的 Proven Johnson 界**口径下复合证明可靠性达到 **`>= 128.6 bits`**（接近容量猜想口径 `>= 128.9 bits`）；工作进程绑定（`Bind`、`SignAndShare`）、争议按需触发的 `VetKdExtractShareAir` 与 `FinalityAggregateAir` 采用 `30` / `24` 次查询，在标准 FRI 接近容量猜想口径下复合证明可靠性达 `128.83–134.45 bits`（无条件 Johnson 界口径为 `76.0 bits`）。跨全寿命多次查询累计界、移交给 Plonky3 后的内部缓冲区与编译器生成的临时副本仍待外部密码学审计复核。
 
 离线短秘密采样、平方、拒绝标志和公开输出使用 Reed–Solomon 一致性打开。折叠与在线打开另行使用预先认证的数据。折叠系数使用 23 或 52 位打包，按接收方公钥和会话绑定加密。跨域位使用树形异或归约。
 

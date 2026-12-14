@@ -118,7 +118,7 @@ QuantumTrust 的离线验证器（`crates/qtn-core/src/mtc_plants/verify.rs` 中
 5. 直接从待验 X.509 `TBS` 证书正文中确定性重建 `MTCLogEntry` 叶子字节（确保证书上的每一个字段都无法篡改）；
 6. 沿默克尔兄弟哈希重算子树根，并校验：
    - **0 签名地标模式**：计算出的根与本地钉住的可信 Landmark `(0, end, root_hash)` 逐字节完全相等；或
-   - **Standalone 自包含模式**：通过 `CA Cosigner` **加** `>= 2` 家不同可信镜像共签机构（支持 `ML-DSA-65` 与 `ML-DSA-44`）在 `"subtree/v1\n\0"` 上的独立验签。
+   - **Standalone 自包含模式**：通过 `CA Cosigner` **加** `>= 2` 家不同可信镜像共签机构的标准 `ML-DSA-44` 签名（单签名 `2,420 B`，对齐 `c2sp.org/mtc-tlog` 与 Chrome CQRP，并绑定公钥哈希 `key_id` 与镜像自身独立见证时间戳）在 `"subtree/v1\n\0"` 上的独立验签。
 
 **紧急吊销永久 `0 Gas`**：私钥泄露后的紧急吊销属于全网公共安全基础设施，绝不应因运维人员账户里没钱买代币而被卡住。`POST /acme/revoke-cert` 在协议层永久免收 `Gas`，吊销一经确认即同步写入签名吊销源，并自动将 RFC 9773 ACME 续期信息（`GET /acme/renewal-info/{certID}`）标记为 `replaced: true`，驱动自动化运维客户端在数分钟内完成无感换证。
 

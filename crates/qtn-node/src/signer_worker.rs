@@ -268,12 +268,12 @@ impl<E: Context> IsolatedSignerVault<E> {
             // Re-invoking `record_authorized` triggers the exact `"WAL ..."` single-use rejection
             // when a session was already consumed (e.g., across process crash & restart), or fails
             // closed if `SampleG` was bypassed!
-            if self.latest_reservation(&frame).is_some() {
+            if self.latest_vetkd_session(&frame).is_some() {
                 self.record_authorized(frame).await?;
             }
             return Err("VetKd Distributed SampleG not completed for session".into());
         }
-        let Some(prior) = self.latest_reservation(&frame) else {
+        let Some(prior) = self.latest_vetkd_session(&frame) else {
             return Err("missing WAL reservation for VetKd session".into());
         };
         if prior.binding_digest != frame.binding_digest {
@@ -339,7 +339,7 @@ impl<E: Context> IsolatedSignerVault<E> {
             return Err("unauthorized derivation".into());
         }
         let frame = derivation_frame(d)?;
-        let Some(prior) = self.latest_reservation(&frame) else {
+        let Some(prior) = self.latest_vetkd_session(&frame) else {
             return Err("dispute proof refused: session was never WAL-authorized on this holder".into());
         };
         if prior.binding_digest != frame.binding_digest {

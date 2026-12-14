@@ -3,7 +3,7 @@
 **[English](user-guide.md) | [简体中文](user-guide.zh-CN.md)** · [Whitepaper](whitepaper.md) · [Protocol Blueprint](blueprint.md) · [Threshold ML-DSA-65](threshold-mldsa65.md) · [PQ-vetKD](pq-vetkd.md) · [MTC Certificates](merkle-tree-certificates.md) · [Governance & Roles](governance-and-roles.md) · [AccountId Spec](account-id-design.md) · [API Reference](api-reference.md)
 
 > **Development Prototype & Security Boundary**
-> This repository ships both the **single-host persistent ACME simulator** (`qtn-core --serve --dev-single-host-direct-sign`) and the **multi-process Commonware BFT & threshold stack** (`qtn-validator`, `qtn-signer`, `qtn-gateway`), alongside the zero-runtime-dependency `qtn-cli` tool covering unified 16-byte `AccountId`, ACME v2 (`ML-DSA-65` + `ES256`), dual-track IETF PLANTS Merkle Tree Certificates (`MTC`), Track B `PQ-ICCSA` / `mTLS`, Module-MP12 offline `PQ-vetKD`, and light-client state proofs.
+> This repository ships both the **single-host persistent ACME simulator** (`qtn-core --serve --dev-single-host-direct-sign --dev`) and the **multi-process Commonware BFT & threshold stack** (`qtn-validator`, `qtn-signer`, `qtn-gateway`), alongside the zero-runtime-dependency `qtn-cli` tool covering unified 16-byte `AccountId`, ACME v2 (`ML-DSA-65` + `ES256`), dual-track IETF PLANTS Merkle Tree Certificates (`MTC`), Track B `PQ-ICCSA` / `mTLS`, Module-MP12 offline `PQ-vetKD`, and light-client state proofs.
 > **It is an unaudited development prototype: never use it as a production TLS trust anchor or to hold real funds.** In single-host simulator mode, all devnet keys derive deterministically from `genesis_seed`; internal storage/wire/vault version headers evolve during development and will reset to `1` at public testnet launch. See [§7.3 Three-Tier Maturity Status & Mainnet Roadmap](#73-three-tier-maturity-status--mainnet-roadmap).
 
 ---
@@ -172,7 +172,7 @@ QuantumTrust has no PoW mining. It uses **E-RoT (Equilibrium Root-of-Trust) serv
 
 ### 3.1 `qtn-core --serve` Flags
 
-The simulator requires `--dev-single-host-direct-sign` even with `--dev`. Start with an empty directory. The [multi-process guide](threshold-protocol-21.md) covers `--genesis`, signer status and how to submit and query asynchronous orders. Use `--dev --genesis <file>` only for a signed loopback test network with 4–63 validators. Public genesis still requires 64. A failed vetKD order refunds 50 Gas minus 10 per finalized attempt. Use `--ceremony` with a locally checked plan. Verify the digest before `--endorse-genesis`. Reserve `--worker` for a trusted local supervisor. Wait for the relevant slot to pass its test before sending a business request. Use the local `Sweep` job on idle holders to reclaim expired allocations.
+The single-host simulator requires **both** `--dev-single-host-direct-sign` and `--dev` (`X-02`, acknowledging that all single-host Root/ICA & `PQ-vetKD` keys derive from `genesis_seed`). Start with an empty directory. The [multi-process guide](threshold-protocol-21.md) covers `--genesis`, signer status (`Argon2id` vault unlocked via `0600` `--passphrase-file`) and how to submit and query asynchronous orders. Use `--dev --genesis <file>` only for a signed loopback test network with 4–63 validators. Public genesis still requires 64. A failed vetKD order refunds 50 Gas minus 10 per finalized attempt. Use `--ceremony` with a locally checked plan. Verify the digest before `--endorse-genesis`. Reserve `--worker` for a trusted local supervisor. Wait for the relevant slot to pass its test before sending a business request. Use the local `Sweep` job on idle holders to reclaim expired allocations.
 
 The defaults are the **secure configuration**: public-DNS HTTP-01 (with SSRF blocking), CAA checking, no faucet, no welcome grant and no EAB keys.
 
@@ -199,7 +199,8 @@ The defaults are the **secure configuration**: public-DNS HTTP-01 (with SSRF blo
 Use this HTTPS configuration for isolated integration tests. Restrict access to the reverse proxy and keep development signing keys away from public services.
 
 ```bash
-./target/release/qtn-core --serve --dev-single-host-direct-sign \
+./target/release/qtn-core --serve --dev-single-host-direct-sign --dev \
+  --public-http01 --no-faucet --strict-billing \
   --bind 127.0.0.1:18880 \
   --public-url https://acme.example.org \
   --dns-resolver 1.1.1.1:53 \
@@ -340,11 +341,11 @@ ACME orders with `profile: "mtc"` (Track A `<PEN>.1`, `log_number 1..=32768`) or
   --cosigners ./track_a_cosigners.json
 ```
 
-> **C2SP & Checkpoint Profile Note**: QTN serves standard `c2sp.org/signed-note` checkpoints (`<origin>\n<size>\n<base64_root>\n\n— <signer_name> <base64(key_id_4B || timestamp_u64_be || sig)>`) and height-8 (`8,192 B`) `C2SP tlog-tiles` under `/mtc/{track}/{log_no}/*` using an **`ML-DSA-65`** signature + QTN PEN (`64829`, OID `1.3.6.1.4.1.64829.2.2` log-prefix discovery) profile (rather than `ML-DSA-44`), aligning every trust plane in QTN on NIST Level 3 `ML-DSA-65`. `qtn-cli verify mtc` and `qtn-cli mtc-verify` require locally pinned `--ca` and `--cosigners` files by default (`--allow-unpinned` must be passed explicitly for structural-only inspection).
+> **C2SP & Checkpoint Profile Note**: QTN serves standard `c2sp.org/signed-note` checkpoints (`<origin>\n<size>\n<base64_root>\n\n— <signer_name> <base64(key_id_4B || timestamp_u64_be || sig)>`) and height-8 (`8,192 B`) `C2SP tlog-tiles` under `/mtc/{track}/{log_no}/*` using **`ML-DSA-44` (`2,420 B` signature)** for CA & external Mirror Cosigners (with PK-bound 4-byte `key_id` and independent per-mirror witness timestamps, matching `c2sp.org/mtc-tlog` & Chrome CQRP, `MT-08`) + QTN PEN (`64829`, OID `1.3.6.1.4.1.64829.2.2` log-prefix discovery), while classic X.509 CA keys and Passkey accounts remain on NIST Level 3 `ML-DSA-65`. `qtn-cli verify mtc` and `qtn-cli mtc-verify` require locally pinned `--ca` and `--cosigners` files by default (`--allow-unpinned` must be passed explicitly for structural-only inspection).
 
 ### 5.3 Module-MP12 True Offline `PQ-vetKD` (FO IND-CCA2)
 
-Senders encrypt **100% offline** in `~30 µs` (**0 STARK proofs, 0 Gas, 0 RPC calls**) against the static `MPK = (rho_A, B = G - A_0 R mod Q)` (`k = 6, m_0 = 12, b = 64, ell = 5, m_1 = 30, sk = 42` over `Q = 2^30 - 2^18 + 1`, `134.4`-bit quantum / `148.0`-bit classical Core-SVP) under `AccountPrivate`, `VerifiedDomain`, or `TimeLock` scopes. Receivers extract their reusable identity secret key `sk_id` **once** (transport-blinded under `Z_Q[Y]/(Y^2048 + 1)` Ring-LWE and proved by each replica via the `112 × 4,096` `KoalaBear` `VetKdExtractShareAir` STARK, then algebraically self-verified via `[A_0 | B] sk_id ≡ u_id (mod Q)`), and decrypt unlimited past and future ciphertexts **100% offline** in `~34 µs`:
+Senders encrypt **100% offline** in `~30 µs` (`ValidatedMpk`, **0 STARK proofs, 0 Gas, 0 RPC calls**) against the static `MPK = (rho_A, B = G - A_0 R mod Q)` (`k = 6, m_0 = 12, b = 64, ell = 5, m_1 = 30, sk = 42` over `Q = 2^30 - 2^18 + 1`, `134.4`-bit quantum / `148.0`-bit classical Core-SVP) under `AccountPrivate`, `VerifiedDomain`, or `TimeLock` scopes. Receivers extract their reusable identity secret key `sk_id` **once** (using private distributed `SampleG` draws and dense-ternary `Z_Q[Y]/(Y^2048 + 1)` Ring-LWE transport blinding with `0` STARKs on the optimistic happy path — `112 × 4,096` `VetKdExtractShareAir` is dispute-only — and algebraically self-verified via `[A_0 | B] sk_id ≡ u_id (mod Q)` and norm bounds), and decrypt unlimited past and future ciphertexts **100% offline** in `~34 µs`:
 
 ```bash
 # 1. Pure offline encryption (~30 µs, 0 STARK, 0 Gas; supports --scope-account / --scope-domain / --scope-timelock)
@@ -467,8 +468,8 @@ Global flag: `--url <URL>` (default `http://127.0.0.1:18880`). On Unix, key file
 ### 7.3 Three-Tier Maturity Status & Mainnet Roadmap
 
 The current codebase cleanly distinguishes **three deployment & security tiers**:
-1. **Single-host ACME simulator (`qtn-core --serve --dev-single-host-direct-sign`)**: runs Root (`11-of-16`), ICA (`9-of-13`), `PQ-vetKD` (`9-of-13`) and external HTTP `MtcMirrorCosignerDaemon` services over isolated per-replica vaults (`vaults/{root,ica,mirrors}/`, zero private shares in gateway structs) on one machine for rapid local ACME / CLI integration testing.
-2. **Multi-process BFT & Threshold stack (`crates/qtn-node` + `crates/qtn-mpc` + `crates/qtn-zk`)**: runs independent `qtn-validator` (Commonware `simplex` + attributable `ML-DSA-65` votes + four-pillar `QtnStorageEngine`), `qtn-signer` (`--ceremony` dealerless MPC DKG / `--worker` encrypted vault + `128 B` `fixed::Journal` WAL + streamed `VetKdExtractShareAir` witnesses) and stateless `qtn-gateway` daemons over `X25519 + ML-KEM-768 + ML-DSA-65` PQ-hybrid P2P transport.
+1. **Single-host ACME simulator (`qtn-core --serve --dev-single-host-direct-sign --dev`)**: requires `--dev` and runs Root (`11-of-16`), ICA (`9-of-13`), `PQ-vetKD` (`9-of-13`) and external HTTP `MtcMirrorCosignerDaemon` services over isolated per-replica vaults (`vaults/{root,ica,mirrors}/`, zero private shares in gateway structs; all simulator keys derive from `genesis_seed`) on one machine for rapid local ACME / CLI integration testing.
+2. **Multi-process BFT & Threshold stack (`crates/qtn-node` + `crates/qtn-mpc` + `crates/qtn-zk`)**: runs independent `qtn-validator` (Commonware `simplex` + attributable `ML-DSA-65` votes + four-pillar `QtnStorageEngine`), `qtn-signer` (`--ceremony` dealerless MPC DKG / `--worker` RFC 9106 `Argon2id` `64 MiB` encrypted vault unlocked via `0600` `--passphrase-file` + `128 B` `fixed::Journal` WAL + optimistic `PQ-vetKD` with dispute-only `VetKdExtractShareAir`) and stateless `qtn-gateway` daemons over `X25519 + ML-KEM-768 + ML-DSA-65` PQ-hybrid P2P transport.
 3. **Remaining Mainnet Launch Gates (Not Yet Production-Certified)**:
    - **External third-party cryptographic audit**: formal external review of the accountable `qtn-mpc` Profile P2 circuit, Schur-complement Module-MP12 trapdoor DKG/reshare, and `KoalaBear` quintic-extension Plonky3 AIRs.
    - **HSMs, Multi-ASN MPIC & Public Root Stores (Track A)**: PKCS#11 / KMIP **FIPS 140-3 Level 3 HSM** ceremonies, multi-perspective (multi-ASN) DNS / HTTP / **CAA** corroboration (single resolver today), **`TLS-ALPN-01`**, and WebTrust / ETSI / CCADB audits.

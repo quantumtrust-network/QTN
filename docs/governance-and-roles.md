@@ -93,7 +93,7 @@ Under the [Simplex threshold protocol](threshold-protocol-21.md), each slot has 
   1. **28-Day Extended Unbonding Cooldown**: Subject to a **`28-day` (`L2_SIGNER_UNBOND_COOLDOWN_BLOCKS = 1,209,600` blocks)** unbonding lockup—twice the L1 duration, and protected against reduction by shorter delegation cooldowns—ensuring delayed discovery of mis-issuance remains fully slashable during forensic investigation.
   2. **Certified Hardware Custody (Track A)**: Track A mainnet cosigners must generate and operate keys inside certified **FIPS 140-3 Level 3 HSMs** under dual-control physical security and audit access.
   3. **Mandatory `fsync` WAL Tombstones & Zeroization**: Must `fsync` monotonic per-replica WAL tombstones (`128 B` `fixed::Journal` frames in `qtn-signer`, `wal/replica-*.wal` in the single-host simulator) to persistent storage *before* releasing any lattice pre-signature slot or `PQ-vetKD` extraction share (preventing power-loss rollback nonce/perturbation reuse), and must immediately `zeroize` rejected signing slots and ephemeral masks in memory.
-  4. **Liveness & Proactive Share Refresh**: Must maintain pre-signature inventory availability, prove `PQ-vetKD` share correctness via `112 × 4,096` `KoalaBear` `VetKdExtractShareAir` STARKs, and participate in scheduled dealerless MPC share-refresh ceremonies.
+  4. **Liveness & Proactive Share Refresh**: Must maintain pre-signature & perturbation-pool inventory availability, respond to `PQ-vetKD` extraction disputes via `112 × 4,096` `KoalaBear` `VetKdExtractShareAir` STARKs, and participate in scheduled dealerless MPC share-refresh ceremonies.
 
 ### 3.3 L1 PoS Validators & Multi-Vantage dACME Operators (`35%` `VALIDATOR_POOL`)
 

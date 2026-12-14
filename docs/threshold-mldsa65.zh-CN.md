@@ -184,9 +184,8 @@ cargo run --release -p qtn-cli -- threshold status --call-id 1 --url http://127.
 
 QuantumTrust 坚持如实披露工程成熟度边界（当前项目处于测试网前活跃开发阶段，线上协议、存储 Schema 与签名金库等内部版本号将在公开测试网启动时统一重置为 `1`）：
 
-1. **严格区分当前三层运行形态**：
-   - **单机开发模拟器（`qtn-core --serve --dev-single-host-direct-sign`）**：在单进程内从 `genesis_seed` 派生测试密钥以方便本地快速联调 ACME 与 CLI，**绝不可用于生产密钥托管**。
-   - **多进程参考协议栈（`qtn-validator` + `qtn-signer`）**：已启用独立进程加密金库、`128 B` WAL 墓碑以及主动安全参考 MPC 后端（`qtn_mpc::active`）。
-   - **128 路位切片高吞吐引擎（`qtn_mpc::{offline,online}`）**：已实现 128 路并行位切片 `HighBits`/`LowBits` 算术管线（当前为半诚实模型）；**将 `signer_worker` 统一收敛至单一诚实大多数主动安全位切片引擎**是主网上线前的明确工程里程碑。
-2. **STARK 可靠性假设口径**：在生产级 Plonky3 普遍采用的标准 FRI 接近容量猜想（Proximity-Gap Conjecture）下，`qtn-zk` 全部电路的单次复合证明可靠性达 `128.83–134.45 bits`（若按无条件可证明的 Johnson 界 $\log_2(1/\sqrt{\rho})$ 计算，则约为 `~76 bits`）。
+1. **严格区分当前两层运行形态**：
+   - **单机开发模拟器（`qtn-core --serve --dev-single-host-direct-sign --dev`）**：强制要求同时传入 `--dev` 确认仿真身份，在单进程内从本地 `genesis_seed` 派生测试密钥以方便快速联调 ACME 与 CLI，**绝不可用于生产密钥托管**。
+   - **多进程主动安全协议栈（`qtn-validator` + `qtn-signer`）**：启用独立进程 RFC 9106 `Argon2id`（`64 MiB`）加密金库（`--passphrase-file`）、`128 B` 定长 WAL 墓碑以及统一的诚实大多数主动安全 128 路位切片 `GF(2^4) \subset GF(2^{128})` MPC 引擎（`bitsliced_mpc.rs` + `qtn-mpc`，在任何公开揭示前执行 `BBCG+19`/`BGIN19` `dZK` 乘法校验，并在争议路径采用零 `z` 泄露的 `ZkSignDisputeProofV4`）。
+2. **STARK 双口径可靠性（`ZK-01`）**：涉及罚没与换届的 STARK（`ZkSignDisputeProofV4`、`SignDisputeAir`、`ReshareDealAir`、`ReshareAccAir`）均采用 `58` 次 FRI 查询（`log_blowup = 4`、`16-bit` PoW），在**无条件可证明的 Proven Johnson 界**口径下复合可靠性达 **`>= 128.6 bits`**（接近容量猜想口径 `>= 128.9 bits`）；工作进程绑定证明（`Bind`、`SignAndShare`）采用 `30` 次查询（接近容量猜想口径 `>= 128.8 bits`，无条件 Johnson 界口径 `76.0 bits`）。
 3. **硬件托管与第三方审计门禁**：在主网创世之前，系统还需完成跨洲广域网分布式 DKG 演练、物理断电故障压测、Track A 信任锚的 FIPS 140-3 Level 3 HSM / 硬件单调计数器集成，以及独立第三方密码学安全审计。

@@ -76,10 +76,10 @@ const DEFAULT_MAX_WORDS_PER_MPC_ROUND: usize = 3_072;
 const MULTI_KING_MIN_WORDS: usize = 8_000;
 const BGIN19_R0_WORDS: usize = 16;
 const BGIN19_R0_QUOT_COEFFS: usize = BGIN19_R0_WORDS - 1; // 15
-const BGIN19_FAN_IN_R1: usize = 16;
-const BGIN19_COEFFS_R1: usize = 2 * BGIN19_FAN_IN_R1 - 1; // 31
-const BGIN19_FAN_IN_LATE: usize = 256;
-const BGIN19_MAX_DIRECT_SACRIFICE: usize = 512;
+const BGIN19_FAN_IN_R1: usize = 8;
+const BGIN19_COEFFS_R1: usize = 2 * BGIN19_FAN_IN_R1 - 1; // 15
+const BGIN19_FAN_IN_LATE: usize = 64;
+const BGIN19_MAX_DIRECT_SACRIFICE: usize = 3_200;
 
 /// Mailbox routing inbound peer-to-peer ceremony TCP connections by `(session_id, sender_node_id)`.
 pub type PeerStreamMailbox = Arc<(Mutex<BTreeMap<([u8; 32], NodeId), TcpStream>>, Condvar)>;
@@ -1024,6 +1024,21 @@ static GF16_INTERP_COEFFS: [[u8; 16]; 15] = build_gf16_interp_coeffs();
 fn interp_gf16_16(
     vals: &[[u128; SHAMIR_SUBFIELD_PLANES]; 16],
 ) -> [[u128; SHAMIR_SUBFIELD_PLANES]; 16] {
+    interp_gf16_16_from(vals, 1)
+}
+
+#[inline]
+fn interp_gf16_16_upper8(
+    vals: &[[u128; SHAMIR_SUBFIELD_PLANES]; 16],
+) -> [[u128; SHAMIR_SUBFIELD_PLANES]; 16] {
+    interp_gf16_16_from(vals, 8)
+}
+
+#[inline]
+fn interp_gf16_16_from(
+    vals: &[[u128; SHAMIR_SUBFIELD_PLANES]; 16],
+    d_start: usize,
+) -> [[u128; SHAMIR_SUBFIELD_PLANES]; 16] {
     let mut out = [[0u128; SHAMIR_SUBFIELD_PLANES]; 16];
     out[0] = vals[0];
     out[15] = vals[0];
@@ -1034,7 +1049,7 @@ fn interp_gf16_16(
         }
         gf16_xor_in_place(&mut out[15], vu);
         let ns = gf256_nibble_sums(vu[0], vu[1], vu[2], vu[3]);
-        for d in 1..15usize {
+        for d in d_start..15usize {
             let s = GF16_INTERP_COEFFS[d][u] as usize;
             let m = &GF16_SCALE_MASKS[s];
             out[d][0] ^= ns[m[0] as usize];
@@ -1242,46 +1257,6 @@ fn karatsuba_gf128_64(a: &[u128; 64], b: &[u128; 64]) -> [u128; 127] {
         out[i] ^= z0[i];
         out[64 + i] ^= z2[i];
         out[32 + i] ^= z1[i] ^ z0[i] ^ z2[i];
-    }
-    out
-}
-
-#[inline]
-fn karatsuba_gf128_128(a: &[u128; 128], b: &[u128; 128]) -> [u128; 255] {
-    let a0: &[u128; 64] = a[0..64].try_into().unwrap();
-    let a1: &[u128; 64] = a[64..128].try_into().unwrap();
-    let b0: &[u128; 64] = b[0..64].try_into().unwrap();
-    let b1: &[u128; 64] = b[64..128].try_into().unwrap();
-    let asum: [u128; 64] = core::array::from_fn(|i| a0[i] ^ a1[i]);
-    let bsum: [u128; 64] = core::array::from_fn(|i| b0[i] ^ b1[i]);
-    let z0 = karatsuba_gf128_64(a0, b0);
-    let z2 = karatsuba_gf128_64(a1, b1);
-    let z1 = karatsuba_gf128_64(&asum, &bsum);
-    let mut out = [0u128; 255];
-    for i in 0..127 {
-        out[i] ^= z0[i];
-        out[128 + i] ^= z2[i];
-        out[64 + i] ^= z1[i] ^ z0[i] ^ z2[i];
-    }
-    out
-}
-
-#[inline]
-fn karatsuba_gf128_256(a: &[u128; 256], b: &[u128; 256]) -> [u128; 511] {
-    let a0: &[u128; 128] = a[0..128].try_into().unwrap();
-    let a1: &[u128; 128] = a[128..256].try_into().unwrap();
-    let b0: &[u128; 128] = b[0..128].try_into().unwrap();
-    let b1: &[u128; 128] = b[128..256].try_into().unwrap();
-    let asum: [u128; 128] = core::array::from_fn(|i| a0[i] ^ a1[i]);
-    let bsum: [u128; 128] = core::array::from_fn(|i| b0[i] ^ b1[i]);
-    let z0 = karatsuba_gf128_128(a0, b0);
-    let z2 = karatsuba_gf128_128(a1, b1);
-    let z1 = karatsuba_gf128_128(&asum, &bsum);
-    let mut out = [0u128; 511];
-    for i in 0..255 {
-        out[i] ^= z0[i];
-        out[256 + i] ^= z2[i];
-        out[128 + i] ^= z1[i] ^ z0[i] ^ z2[i];
     }
     out
 }
@@ -2554,6 +2529,7 @@ pub struct MaliciousBitslicedMpcEngine<'a, FExchange> {
     dn07_gf16_cursor: usize,
     dn07_gf16_avail: usize,
     extra_base_sharings: Vec<PackedShareBits>,
+    cached_sw_h_pairs: Option<(usize, PackedShareBits)>,
     mul_tape: Vec<RecordedMulWordBatch>,
     phase_seq: u8,
     /// Test-only fault-injection mask applied consistently to the party's next gate output (`TS-01`).
@@ -2678,6 +2654,7 @@ where
             mul_tape: Vec::new(),
             phase_seq: 0x40,
             test_corrupt_gate_mask: None,
+            cached_sw_h_pairs: None,
             exchange_fn,
         };
         if initial_gates > 0 {
@@ -2969,13 +2946,42 @@ where
             let mut targets_f = Vec::with_capacity(1 + rest_f.len());
             targets_f.push(d);
             targets_f.extend_from_slice(&rest_f);
-            for &tp in &targets_f {
-                let w_f = gf16_lagrange_weights_at(&xs_f, self.core_xs_gf16[tp]);
-                let mut tp_ev = vec![[0u128; SHAMIR_SUBFIELD_PLANES]; deal_chunk];
-                gf16_scale_acc_slice(&mut tp_ev, &secrets, w_f[0]);
-                for (b_idx, bev) in basis_f_evals.iter().enumerate() {
-                    gf16_scale_acc_slice(&mut tp_ev, bev, w_f[1 + b_idx]);
+            let weights_by_t: Vec<Vec<u8>> = targets_f
+                .iter()
+                .map(|&tp| gf16_lagrange_weights_at(&xs_f, self.core_xs_gf16[tp]))
+                .collect();
+            let mut tp_evals: Vec<Vec<[u128; SHAMIR_SUBFIELD_PLANES]>> = (0..targets_f.len())
+                .map(|_| vec![[0u128; SHAMIR_SUBFIELD_PLANES]; deal_chunk])
+                .collect();
+            for w in 0..deal_chunk {
+                let s0 = &secrets[w];
+                let sums0 = gf256_nibble_sums(s0[0], s0[1], s0[2], s0[3]);
+                for (t_idx, wt) in weights_by_t.iter().enumerate() {
+                    let m = &GF16_SCALE_MASKS[(wt[0] & 0x0F) as usize];
+                    tp_evals[t_idx][w] = [
+                        sums0[m[0] as usize],
+                        sums0[m[1] as usize],
+                        sums0[m[2] as usize],
+                        sums0[m[3] as usize],
+                    ];
                 }
+            }
+            for (b_idx, bev) in basis_f_evals.iter().enumerate() {
+                for w in 0..deal_chunk {
+                    let bw = &bev[w];
+                    let sums = gf256_nibble_sums(bw[0], bw[1], bw[2], bw[3]);
+                    for (t_idx, wt) in weights_by_t.iter().enumerate() {
+                        let m = &GF16_SCALE_MASKS[(wt[1 + b_idx] & 0x0F) as usize];
+                        let dst = &mut tp_evals[t_idx][w];
+                        dst[0] ^= sums[m[0] as usize];
+                        dst[1] ^= sums[m[1] as usize];
+                        dst[2] ^= sums[m[2] as usize];
+                        dst[3] ^= sums[m[3] as usize];
+                    }
+                }
+            }
+            for (t_idx, &tp) in targets_f.iter().enumerate() {
+                let mut tp_ev = core::mem::take(&mut tp_evals[t_idx]);
                 if tp == d {
                     my_self_df = tp_ev;
                 } else {
@@ -3220,22 +3226,28 @@ where
             const VAND_TILE: usize = 512;
             for tile_s in (0..deal_chunk).step_by(VAND_TILE) {
                 let tile_len = (deal_chunk - tile_s).min(VAND_TILE);
-                let tile_e = tile_s + tile_len;
-                for c in 0..batch_out {
-                    let dst_s = base_off + c * deal_chunk + tile_s;
-                    let dst_e = dst_s + tile_len;
-                    for d in 0..m_core {
-                        let v_cd = self.vandermonde_gf16[c][d];
-                        gf16_scale_acc_slice(
-                            &mut next_rf[dst_s..dst_e],
-                            &df_by_dealer[d][tile_s..tile_e],
-                            v_cd,
-                        );
-                        gf16_scale_acc_slice(
-                            &mut next_r2f[dst_s..dst_e],
-                            &d2f_by_dealer[d][tile_s..tile_e],
-                            v_cd,
-                        );
+                for d in 0..m_core {
+                    let src_f = &df_by_dealer[d][tile_s..tile_s + tile_len];
+                    let src_2f = &d2f_by_dealer[d][tile_s..tile_s + tile_len];
+                    for rel_w in 0..tile_len {
+                        let af = &src_f[rel_w];
+                        let a2f = &src_2f[rel_w];
+                        let sums_f = gf256_nibble_sums(af[0], af[1], af[2], af[3]);
+                        let sums_2f = gf256_nibble_sums(a2f[0], a2f[1], a2f[2], a2f[3]);
+                        for c in 0..batch_out {
+                            let idx = base_off + c * deal_chunk + tile_s + rel_w;
+                            let m = &GF16_SCALE_MASKS[(self.vandermonde_gf16[c][d] & 0x0F) as usize];
+                            let (m0, m1, m2, m3) =
+                                (m[0] as usize, m[1] as usize, m[2] as usize, m[3] as usize);
+                            next_rf[idx][0] ^= sums_f[m0];
+                            next_rf[idx][1] ^= sums_f[m1];
+                            next_rf[idx][2] ^= sums_f[m2];
+                            next_rf[idx][3] ^= sums_f[m3];
+                            next_r2f[idx][0] ^= sums_2f[m0];
+                            next_r2f[idx][1] ^= sums_2f[m1];
+                            next_r2f[idx][2] ^= sums_2f[m2];
+                            next_r2f[idx][3] ^= sums_2f[m3];
+                        }
                     }
                 }
             }
@@ -3248,6 +3260,17 @@ where
             self.dn07_gf16_cursor = 0;
         }
         self.dn07_gf16_avail += produced;
+        Ok(())
+    }
+
+    /// Ensures at least `min_gates` correlated `GF(2^4)` `DN07` double-sharings are pre-buffered
+    /// in a single bulk 1-RTT refill so subsequent circuit evaluation incurs zero mid-circuit refills.
+    pub fn ensure_gate_capacity(&mut self, min_gates: usize) -> Result<(), String> {
+        let min_words = min_gates.div_ceil(128);
+        if self.dn07_gf16_avail < min_words {
+            let need = min_words - self.dn07_gf16_avail;
+            self.refill_dn07_gf16_pool(need)?;
+        }
         Ok(())
     }
 
@@ -3517,10 +3540,41 @@ where
         rhs: &PackedShareBits,
         extra_bcast: &[u8],
     ) -> Result<(PackedShareBits, Vec<Vec<u8>>), String> {
+        self.and_batch_packed_with_bcast_inner(lhs, rhs, extra_bcast, None)
+    }
+
+    fn and_batch_packed_with_core_bcast(
+        &mut self,
+        lhs: &PackedShareBits,
+        rhs: &PackedShareBits,
+        core_extra_bcast: &[u8],
+        core_extra_len: usize,
+    ) -> Result<(PackedShareBits, Vec<Vec<u8>>), String> {
+        self.and_batch_packed_with_bcast_inner(
+            lhs,
+            rhs,
+            core_extra_bcast,
+            Some(core_extra_len),
+        )
+    }
+
+    fn and_batch_packed_with_bcast_inner(
+        &mut self,
+        lhs: &PackedShareBits,
+        rhs: &PackedShareBits,
+        extra_bcast: &[u8],
+        core_only_extra_len: Option<usize>,
+    ) -> Result<(PackedShareBits, Vec<Vec<u8>>), String> {
         assert_eq!(lhs.bit_len, rhs.bit_len);
         let bit_len = lhs.bit_len;
         if bit_len == 0 {
-            let b = if extra_bcast.is_empty() {
+            let b = if let Some(core_len) = core_only_extra_len {
+                if core_len == 0 {
+                    Vec::new()
+                } else {
+                    self.broadcast_core_to_all(core_len, extra_bcast)?
+                }
+            } else if extra_bcast.is_empty() {
                 Vec::new()
             } else {
                 self.broadcast_vec(extra_bcast)?
@@ -3541,7 +3595,11 @@ where
             let chunk_words = (total_words - word_start).min(self.max_words_per_round);
             let word_end = word_start + chunk_words;
 
-            let attach_extra = !sent_extra && !extra_bcast.is_empty();
+            let has_extra = match core_only_extra_len {
+                Some(cl) => cl > 0,
+                None => !extra_bcast.is_empty(),
+            };
+            let attach_extra = !sent_extra && has_extra;
             let extra_slice = if attach_extra { extra_bcast } else { &[] };
             sent_extra = true;
 
@@ -3595,10 +3653,22 @@ where
                         } else {
                             0
                         };
-                        if pkt.len() != m_len + extra_slice.len() {
+                        let exp_extra = match core_only_extra_len {
+                            Some(cl) => {
+                                if p_idx < m_core {
+                                    cl
+                                } else {
+                                    0
+                                }
+                            }
+                            None => extra_slice.len(),
+                        };
+                        if pkt.len() != m_len + exp_extra {
                             return Err("INVALID_DN07_MULTIKING_R1_EXTRA_LEN".into());
                         }
-                        extra_rows.push(pkt[m_len..].to_vec());
+                        if core_only_extra_len.is_none() || p_idx < m_core {
+                            extra_rows.push(pkt[m_len..].to_vec());
+                        }
                     }
                 }
 
@@ -3730,10 +3800,22 @@ where
                         } else {
                             0
                         };
-                        if pkt.len() != m_len + extra_slice.len() {
+                        let exp_extra = match core_only_extra_len {
+                            Some(cl) => {
+                                if p_idx < self.m_core {
+                                    cl
+                                } else {
+                                    0
+                                }
+                            }
+                            None => extra_slice.len(),
+                        };
+                        if pkt.len() != m_len + exp_extra {
                             return Err("INVALID_DN07_ALL_TO_ALL_PACKET_LEN".into());
                         }
-                        extra_rows.push(pkt[m_len..].to_vec());
+                        if core_only_extra_len.is_none() || p_idx < self.m_core {
+                            extra_rows.push(pkt[m_len..].to_vec());
+                        }
                     }
                 } else if is_core {
                     for p_idx in 0..self.m_core {
@@ -3974,14 +4056,42 @@ where
             let mut targets = Vec::with_capacity(1 + rest_peers.len());
             targets.push(self.my_idx);
             targets.extend_from_slice(&rest_peers);
-
-            for &tp in &targets {
-                let weights = gf16_lagrange_weights_at(&basis_xs, self.core_xs_gf16[tp]);
-                let mut tp_eval = vec![[0u128; SHAMIR_SUBFIELD_PLANES]; total_deal_words];
-                gf16_scale_acc_slice(&mut tp_eval, &my_flat_secret, weights[0]);
-                for (r_idx, b_vec) in basis_evals.iter().enumerate() {
-                    gf16_scale_acc_slice(&mut tp_eval, b_vec, weights[1 + r_idx]);
+            let weights_by_t: Vec<Vec<u8>> = targets
+                .iter()
+                .map(|&tp| gf16_lagrange_weights_at(&basis_xs, self.core_xs_gf16[tp]))
+                .collect();
+            let mut tp_evals: Vec<Vec<[u128; SHAMIR_SUBFIELD_PLANES]>> = (0..targets.len())
+                .map(|_| vec![[0u128; SHAMIR_SUBFIELD_PLANES]; total_deal_words])
+                .collect();
+            for w in 0..total_deal_words {
+                let s0 = &my_flat_secret[w];
+                let sums0 = gf256_nibble_sums(s0[0], s0[1], s0[2], s0[3]);
+                for (t_idx, wt) in weights_by_t.iter().enumerate() {
+                    let m = &GF16_SCALE_MASKS[(wt[0] & 0x0F) as usize];
+                    tp_evals[t_idx][w] = [
+                        sums0[m[0] as usize],
+                        sums0[m[1] as usize],
+                        sums0[m[2] as usize],
+                        sums0[m[3] as usize],
+                    ];
                 }
+            }
+            for (r_idx, b_vec) in basis_evals.iter().enumerate() {
+                for w in 0..total_deal_words {
+                    let bw = &b_vec[w];
+                    let sums = gf256_nibble_sums(bw[0], bw[1], bw[2], bw[3]);
+                    for (t_idx, wt) in weights_by_t.iter().enumerate() {
+                        let m = &GF16_SCALE_MASKS[(wt[1 + r_idx] & 0x0F) as usize];
+                        let dst = &mut tp_evals[t_idx][w];
+                        dst[0] ^= sums[m[0] as usize];
+                        dst[1] ^= sums[m[1] as usize];
+                        dst[2] ^= sums[m[2] as usize];
+                        dst[3] ^= sums[m[3] as usize];
+                    }
+                }
+            }
+            for (t_idx, &tp) in targets.iter().enumerate() {
+                let mut tp_eval = core::mem::take(&mut tp_evals[t_idx]);
                 if tp == self.my_idx {
                     my_self_flat = tp_eval;
                 } else {
@@ -5414,15 +5524,52 @@ where
         }
         let uc_fq_final = uc_fq_streams.pop().unwrap();
 
+        let s_w_bits_26: Vec<PackedShareBits> = (0..26)
+            .map(|b| joint_sum_26[b].slice(y_count, w_count))
+            .collect();
+
         // `e = y_carry ^ uc` is unconditionally one-time-pad masked by honest dealers' uniform
-        // `uc_{d*} ~ U({0, 1}^{3 * y_count})`; open `e` with degree-`f` RS verification and keep
-        // `base_sharings` + `mul_tape` armed for the unified Pre-Open `dZK` gate before `w_1` opens (`TS-01`).
+        // `uc_{d*} ~ U({0, 1}^{3 * y_count})`; fuse its degree-`f` RS-checked opening into the
+        // 1-RTT `[h0, h0, h1] & [h1, h2, h2]` Mersenne pre-fold on `s_w_bits_26[23..=25]` (`-1` RTT),
+        // keeping `base_sharings` + `mul_tape` armed for the unified Pre-Open `dZK` gate (`TS-01`)!
         let c0 = joint_sum_26[20].slice(0, y_count);
         let c1 = joint_sum_26[21].slice(0, y_count);
         let c2 = joint_sum_26[22].slice(0, y_count);
         let y_carry_packed = PackedShareBits::concat(&[&c0, &c1, &c2], is_core);
         let e_share_packed = Self::xor_packed(&y_carry_packed, &uc_xor_share);
-        let e_open_bits = self.open_one_time_padded_bits_deferred_dzk(&e_share_packed)?;
+        let e_words = e_share_packed.bit_len.div_ceil(128);
+        let (e_open_bits, sw_h_pairs) = if e_words <= self.max_words_per_round && w_count > 0 {
+            self.extra_base_sharings.push(e_share_packed.clone());
+            let my_e_bytes = if is_core {
+                PackedShareBits {
+                    planes: e_share_packed.planes.clone(),
+                    bit_len: e_words * 128,
+                }
+                .to_bytes()
+            } else {
+                Vec::new()
+            };
+            let expected_core_len = e_words * WORD_WIRE_BYTES;
+            let h0 = &s_w_bits_26[23];
+            let h1 = &s_w_bits_26[24];
+            let h2 = &s_w_bits_26[25];
+            let (hp, core_rows_vec) = self.and_batch_packed_with_core_bcast(
+                &PackedShareBits::concat(&[h0, h0, h1], is_core),
+                &PackedShareBits::concat(&[h1, h2, h2], is_core),
+                &my_e_bytes,
+                expected_core_len,
+            )?;
+            let core_rows: Vec<&[u8]> = core_rows_vec.iter().map(|v| v.as_slice()).collect();
+            let e_bits =
+                self.decode_rs_boolean_core_rows(&core_rows, e_words, e_share_packed.bit_len)?;
+            (e_bits, Some((w_count, hp)))
+        } else {
+            (
+                self.open_one_time_padded_bits_deferred_dzk(&e_share_packed)?,
+                None,
+            )
+        };
+        self.cached_sw_h_pairs = sw_h_pairs;
 
         let shift_neg = mod_q(-(GAMMA1 - 1) as i64) as i64;
         let two20 = 1i64 << 20;
@@ -5447,9 +5594,6 @@ where
             y_deg_target.push(yt);
         }
 
-        let s_w_bits_26: Vec<PackedShareBits> = (0..26)
-            .map(|b| joint_sum_26[b].slice(y_count, w_count))
-            .collect();
         Ok((y_deg_f, y_deg_target, rw_fq_sum, s_w_bits_26))
     }
 
@@ -5512,14 +5656,20 @@ where
         let h0 = &s_w_bits_26[23];
         let h1 = &s_w_bits_26[24];
         let h2 = &s_w_bits_26[25];
-        // Degree-2 ANF for `8191 * H` (`H in {0..6}`, `1` RTT, piggybacking `extra_bcast` = `\Delta_w` + comms):
-        let (h_pairs, extra_rows) = self.and_batch_packed_with_bcast(
-            &PackedShareBits::concat(&[h0, h0, h1], is_core),
-            &PackedShareBits::concat(&[h1, h2, h2], is_core),
-            extra_bcast,
-        )?;
-        let delta_mod_q = decode_delta_fn(&self.fq_ctx, extra_rows)?;
-        assert_eq!(delta_mod_q.len(), n);
+        let pre_h_pairs = match self.cached_sw_h_pairs.take() {
+            Some((cached_n, hp)) if piggyback_final_dzk_coin0 && cached_n == n => Some(hp),
+            _ => None,
+        };
+        let (h_pairs, early_extra_rows) = if let Some(hp) = pre_h_pairs {
+            (hp, None)
+        } else {
+            let (hp, rows) = self.and_batch_packed_with_bcast(
+                &PackedShareBits::concat(&[h0, h0, h1], is_core),
+                &PackedShareBits::concat(&[h1, h2, h2], is_core),
+                extra_bcast,
+            )?;
+            (hp, Some(rows))
+        };
 
         let h01 = h_pairs.slice(0, n);
         let h02 = h_pairs.slice(n, n);
@@ -5552,6 +5702,29 @@ where
             m15,
         ];
 
+        // Algebraic CSA carry decomposition `carry(A, B, C) = (A & B) ^ (A & C) ^ (B & C)` for
+        // public `C = pub_delta_planes[bit]`: `(A & B)` is independent of `C`, letting us piggyback
+        // `extra_bcast` (`\Delta_w` + Poseidon2 commitments) onto `ab_prod` (`-1` RTT, `0` clones)!
+        let sw_lhs_refs: Vec<&PackedShareBits> = s_w_bits_26[..16].iter().collect();
+        let m_rhs_refs: Vec<&PackedShareBits> = m_bits_16.iter().collect();
+        let (ab_prod, delta_mod_q) = if let Some(rows) = early_extra_rows {
+            let dm = decode_delta_fn(&self.fq_ctx, rows)?;
+            let prod = self.and_batch_packed(
+                &PackedShareBits::concat(&sw_lhs_refs, is_core),
+                &PackedShareBits::concat(&m_rhs_refs, is_core),
+            )?;
+            (prod, dm)
+        } else {
+            let (prod, rows) = self.and_batch_packed_with_bcast(
+                &PackedShareBits::concat(&sw_lhs_refs, is_core),
+                &PackedShareBits::concat(&m_rhs_refs, is_core),
+                extra_bcast,
+            )?;
+            let dm = decode_delta_fn(&self.fq_ctx, rows)?;
+            (prod, dm)
+        };
+        assert_eq!(delta_mod_q.len(), n);
+
         let mut pub_delta_planes = vec![vec![0u128; wlen]; 23];
         for (i, &d) in delta_mod_q.iter().enumerate() {
             let bit = 1u128 << (i & 127);
@@ -5561,27 +5734,16 @@ where
                 }
             }
         }
-        let mut csa_ac = Vec::with_capacity(16);
-        let mut csa_bc = Vec::with_capacity(16);
-        for bit in 0..16 {
-            csa_ac.push(self.xor_public_packed(&s_w_bits_26[bit], &pub_delta_planes[bit]));
-            csa_bc.push(self.xor_public_packed(&m_bits_16[bit], &pub_delta_planes[bit]));
-        }
-        let csa_lhs_refs: Vec<&PackedShareBits> = csa_ac.iter().collect();
-        let csa_rhs_refs: Vec<&PackedShareBits> = csa_bc.iter().collect();
-        let csa_prod = self.and_batch_packed(
-            &PackedShareBits::concat(&csa_lhs_refs, is_core),
-            &PackedShareBits::concat(&csa_rhs_refs, is_core),
-        )?;
 
         let mut sum_a = vec![PackedShareBits::zeros(n, is_core); 24];
         let mut carry_b = vec![PackedShareBits::zeros(n, is_core); 24];
         for bit in 0..23 {
             if bit < 16 {
-                let ab = Self::xor_packed(&s_w_bits_26[bit], &m_bits_16[bit]);
-                sum_a[bit] = self.xor_public_packed(&ab, &pub_delta_planes[bit]);
-                let prod = csa_prod.slice(bit * n, n);
-                carry_b[bit + 1] = self.xor_public_packed(&prod, &pub_delta_planes[bit]);
+                let ab_xor = Self::xor_packed(&s_w_bits_26[bit], &m_bits_16[bit]);
+                sum_a[bit] = self.xor_public_packed(&ab_xor, &pub_delta_planes[bit]);
+                let ab_and = ab_prod.slice(bit * n, n);
+                let ab_c = self.and_public_packed(&ab_xor, &pub_delta_planes[bit]);
+                carry_b[bit + 1] = Self::xor_packed(&ab_and, &ab_c);
             } else {
                 sum_a[bit] = self.xor_public_packed(&s_w_bits_26[bit], &pub_delta_planes[bit]);
                 carry_b[bit + 1] = self.and_public_packed(&s_w_bits_26[bit], &pub_delta_planes[bit]);
@@ -5922,6 +6084,55 @@ where
             |_| Ok(Vec::new()),
         )?;
         Ok(bits)
+    }
+
+    fn decode_rs_boolean_core_rows(
+        &self,
+        core_rows: &[&[u8]],
+        chunk_w: usize,
+        k_len: usize,
+    ) -> Result<Vec<u8>, String> {
+        let mut parsed = Vec::with_capacity(self.m_core);
+        for r in core_rows {
+            parsed.push(PackedShareBits::from_bytes(r, chunk_w * 128)?);
+        }
+        let need = self.f + 1;
+        for (k, w_row) in &self.check_f_gf16 {
+            for w in 0..chunk_w {
+                let mut acc = [0u128; SHAMIR_SUBFIELD_PLANES];
+                for p in 0..need {
+                    let term = gf16_scale_bitsliced(&parsed[p].planes[w], w_row[p]);
+                    gf16_xor_in_place(&mut acc, &term);
+                }
+                if acc != parsed[*k].planes[w] {
+                    return Err(format!("OPEN_OUTPUT_GF16_DEGREE_F_RS_FAILED_PARTY_{k}"));
+                }
+            }
+        }
+        let mut out_bits_words = vec![0u128; chunk_w];
+        for w in 0..chunk_w {
+            let mut acc = [0u128; SHAMIR_SUBFIELD_PLANES];
+            for p in 0..need {
+                let term = gf16_scale_bitsliced(&parsed[p].planes[w], self.rec_f_gf16[p]);
+                gf16_xor_in_place(&mut acc, &term);
+            }
+            for plane_hi in &acc[1..] {
+                if *plane_hi != 0 {
+                    return Err("OPEN_OUTPUT_NON_BOOLEAN_GF16_SECRET".into());
+                }
+            }
+            out_bits_words[w] = acc[0];
+        }
+        if let Some(last) = out_bits_words.last() {
+            if (*last & !tail_mask(k_len)) != 0 {
+                return Err("OPEN_OUTPUT_NON_ZERO_TAIL_BITS".into());
+            }
+        }
+        let mut out_bits = Vec::with_capacity(k_len);
+        for idx in 0..k_len {
+            out_bits.push(((out_bits_words[idx >> 7] >> (idx & 127)) & 1) as u8);
+        }
+        Ok(out_bits)
     }
 
     /// Degree-`f` Reed-Solomon verified opening of `packed_bits` (used both for one-time-pad
@@ -6310,8 +6521,8 @@ where
                             }
                         }
                     }
-                    let pa = interp_gf16_16(bx);
                     if all_sq {
+                        let pa = interp_gf16_16_upper8(bx);
                         for half in 0..8usize {
                             let hk = gf16_sq_bitsliced(&pa[8 + half]);
                             let k = 2 * half;
@@ -6326,6 +6537,7 @@ where
                             }
                         }
                     } else {
+                        let pa = interp_gf16_16(bx);
                         let qb = interp_gf16_16(by);
                         let prod = karatsuba_gf16_16(&pa, &qb);
                         for k in 0..BGIN19_R0_QUOT_COEFFS {
@@ -6535,7 +6747,7 @@ where
                     let mut blk_poly = [0u128; BGIN19_COEFFS_R1];
                     for g in 0..R1_GROUPS {
                         let base = g * BGIN19_FAN_IN_R1;
-                        let a16: [u128; BGIN19_FAN_IN_R1] = core::array::from_fn(|u| {
+                        let a8: [u128; BGIN19_FAN_IN_R1] = core::array::from_fn(|u| {
                             let p = px_in[base + u];
                             if p != 0 {
                                 gf2_128_mul(p, tau_pows[base + u])
@@ -6543,9 +6755,9 @@ where
                                 0
                             }
                         });
-                        let b16_rev: [u128; BGIN19_FAN_IN_R1] =
+                        let b8_rev: [u128; BGIN19_FAN_IN_R1] =
                             core::array::from_fn(|u| qy_in[base + BGIN19_FAN_IN_R1 - 1 - u]);
-                        let prod = karatsuba_gf128_16(&a16, &b16_rev);
+                        let prod = karatsuba_gf128_8(&a8, &b8_rev);
                         for d in 0..BGIN19_COEFFS_R1 {
                             blk_poly[d] ^= prod[d];
                         }
@@ -6710,17 +6922,17 @@ where
                 let mut h_2f = vec![0u128; n_coeffs];
                 if self.is_core() {
                     for blk in 0..next_len {
-                        let base = blk * 256;
-                        let mut ba = [0u128; 256];
-                        let mut bb_rev = [0u128; 256];
-                        for u in 0..256 {
+                        let base = blk * BGIN19_FAN_IN_LATE;
+                        let mut ba = [0u128; BGIN19_FAN_IN_LATE];
+                        let mut bb_rev = [0u128; BGIN19_FAN_IN_LATE];
+                        for u in 0..BGIN19_FAN_IN_LATE {
                             if base + u < cur_len {
                                 ba[u] = vec_a[base + u];
-                                bb_rev[255 - u] = vec_b[base + u];
+                                bb_rev[BGIN19_FAN_IN_LATE - 1 - u] = vec_b[base + u];
                             }
                         }
-                        let prod = karatsuba_gf128_256(&ba, &bb_rev);
-                        for d in 0..511 {
+                        let prod = karatsuba_gf128_64(&ba, &bb_rev);
+                        for d in 0..n_coeffs {
                             h_2f[d] ^= prod[d];
                         }
                     }
@@ -7279,9 +7491,18 @@ pub fn run_replica_peer_presig_ceremony(
 
     let mut seq_round_no = 0u64;
     let k_dealers = (f + 1).min(7);
-    let est_gates = ((k_dealers.saturating_sub(2)) * 26 + 145)
-        * (PRESIG_BUNDLE_SLOTS_V3 * (L + K) * 256)
-        + 450 * (PRESIG_BUNDLE_SLOTS_V3 * K * 256);
+    let mut csa_triples = 0usize;
+    let mut rem_ops = k_dealers;
+    while rem_ops > 2 {
+        let tr = rem_ops / 3;
+        csa_triples += tr;
+        rem_ops = 2 * tr + (rem_ops % 3);
+    }
+    let y_total_est = PRESIG_BUNDLE_SLOTS_V3 * L * 256;
+    let w_total_est = PRESIG_BUNDLE_SLOTS_V3 * K * 256;
+    let est_gates = (csa_triples * 25 + 109) * (y_total_est + w_total_est)
+        + 489 * w_total_est
+        + 4_096;
     let mut engine = MaliciousBitslicedMpcEngine::bootstrap(
         my_id,
         participants,

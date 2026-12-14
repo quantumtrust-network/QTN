@@ -13,7 +13,7 @@ qtn/
 ├── Cargo.toml                 # Cargo virtual workspace (resolver = "2"), shared version & deps
 ├── Cargo.lock                 # Unified Rust lockfile (keep committed)
 ├── crates/
-│   ├── qtn-zk/                # Plonky3 KoalaBear deg-5 + SIMD LogUp STARKs (MlDsaKoalaAir, ReshareDeal/AccAir, SignDisputeAir, VetKdExtractShareAir, FinalityAggregateAir) & FIPS 203 ML-KEM-768 delivery
+│   ├── qtn-zk/                # Plonky3 KoalaBear deg-5 + SIMD LogUp STARKs (58-query Proven Johnson-Bound ZkSignDisputeProofV4 / ReshareDeal/AccAir, MlDsaKoalaAir, dispute-only VetKdExtractShareAir, FinalityAggregateAir) & FIPS 203 ML-KEM-768 delivery
 │   ├── qtn-core/              # Core protocol lib + unified node daemon binary (`qtn-core`)
 │   │   └── src/
 │   │       ├── account_id.rs  # 16B unified Base64URL AccountId, derivation, vanity miner
@@ -27,13 +27,14 @@ qtn/
 │   │       ├── light_client.rs# Light-client inclusion & exclusion proof verification
 │   │       ├── identity.rs    # Identity URI registry (DNS / account-scoped / opaque ownership rules)
 │   │       ├── stable_codec.rs# Compact integer-keyed CBOR *Repr codecs (RFC 8949)
-│   │       ├── storage.rs     # Atomic state.cbor + 0600 devnet_keys.cbor persistence
+│   │       ├── storage.rs     # Atomic state.cbor + incremental gateway.wal + 0600 devnet_keys.cbor persistence
 │   │       ├── acme_server.rs # Unified HTTP gateway (ACME v2 + PLANTS MTC Standalone & 202->200 Landmark routes, C2SP /mtc/* tiles, Chain RPC, state proofs, /metrics)
-│   │       ├── p2p_node.rs    # 13-node CBOR + COSE_Sign1 TCP daemons, WAL tombstones, DNS-01
+│   │       ├── bitsliced_mpc.rs# Unified active-secure GF(2^4) \subset GF(2^128) DN07/BBCG+19/BGIN19 bit-sliced MPC engine & zero-z-leakage dispute bridge
+│   │       ├── p2p_node.rs    # Pinned-identity CBOR + COSE_Sign1 TCP daemons, WAL tombstones, bounded quarantine, DNS-01
 │   │       ├── dkg.rs / stash.rs / signer.rs / ring.rs / shamir.rs
 │   │       ├── fast_plane.rs  # 43-of-64 52-bit NTT lattice BFT finality & PQ-ICCSA
-│   │       ├── pq_vetkd.rs / vetkd_protocol.rs # Module-MP12 true offline FO-IBE (`~30 µs` encrypt / `~34 µs` decrypt) & 112x4096 `VetKdExtractShareAir` 1-round extraction
-│   │       ├── mtc_plants/    # IETF PLANTS (`draft-ietf-plants-merkle-tree-certs`) TrustAnchorId, RFC 9925 CA, 12-step clock-anchored verifier, height-8 tiled log & zero-clone ledger overlays
+│   │       ├── pq_vetkd.rs / vetkd_protocol.rs # Module-MP12 true offline FO-IBE (`ValidatedMpk` `~30 µs` enc / `~34 µs` dec), private distributed SampleG, dense RLWE-2048 tpk, optimistic 0-STARK derive & dispute-only 112x4096 VetKdExtractShareAir
+│   │       ├── mtc_plants/    # IETF PLANTS (`draft-ietf-plants-merkle-tree-certs`) TrustAnchorId, RFC 9925 CA, ML-DSA-44 cosigners, 12-step clock-anchored O(log R) verifier, height-8 tiled log & zero-clone ledger overlays
 │   │       ├── x509.rs / csr.rs / pki_chain.rs / time_util.rs
 │   │       ├── lib.rs         # Public module exports & integration test suite
 │   │       └── main.rs        # Simulation exporter & `--serve` node entrypoint
@@ -53,7 +54,7 @@ qtn/
 │   │       ├── mtc_tiled_store.rs # Height-8 (`8,192 B` immutable tile) `C2SP mtc-tlog` dual-track store (`Track A log 1..=0x8000`, `Track B log 0x8001..=0xFFFF`) & `MtcMirrorCosignerNode`
 │   │       ├── storage_engine.rs # Four-pillar QtnStorageEngine<E, S> (QtnStateDb p64k/mmb, BlockArchive zstd, BlockMmb BackwardFold, dual-track MtcTiledLogStore + journal, HeadMeta)
 │   │       ├── consensus_node.rs # Simplex Automaton/Relay/Reporter with speculative MerkleizedBatch + MtcDualTrackFrontier pipeline & BlockArchive catch-up
-│   │       ├── signer_vault.rs# Commonware ping-pong Metadata encrypted vault + 128B fixed::Journal<E, ConsumedNonceFrame> WAL + epoch erasure
+│   │       ├── signer_vault.rs# Commonware ping-pong Metadata Argon2id (64 MiB) encrypted vault + 128B fixed::Journal<E, ConsumedNonceFrame> WAL + epoch erasure
 │   │       ├── local_tbs.rs   # Independent local X.509/CRL TBS reconstruction (no blind signing)
 │   │       ├── mpc_offline.rs # Signed `CH_MPC_OFFLINE` Profile P2 runtime & `FinalityAggregateAir` light-client checkpoints
 │   │       ├── validator_rpc.rs / gateway_edge.rs # Verifiable KeyValueProof/ExclusionProof/MMB/AnchoredMtcInclusionProof + C2SP `/mtc/*` RPC & stateless gateway proxy

@@ -2,7 +2,7 @@
 
 **[English](blueprint.md) | [简体中文](blueprint.zh-CN.md)** · [白皮书](whitepaper.zh-CN.md) · [门限 ML-DSA-65](threshold-mldsa65.zh-CN.md) · [PQ-vetKD](pq-vetkd.zh-CN.md) · [MTC 证书](merkle-tree-certificates.zh-CN.md) · [治理与权责规范](governance-and-roles.zh-CN.md) · [用户与开发者指南](user-guide.zh-CN.md) · [AccountId 规范](account-id-design.zh-CN.md) · [API 参考](api-reference.md)
 
-> **成熟度声明**：`qtn` 当前处于活跃开发阶段的**多主机测试网就绪原型**（包含 `qtn-node` Commonware BFT + `qtn-mpc` Profile P2 + `qtn-zk` Plonky3 `KoalaBear` STARK 多进程栈，以及单机 `qtn-core --dev-single-host-direct-sign` 联调模拟器；线协议、存储 Schema 与签名金库等内部版本号将在公开测试网启动时统一重置为 `1`），并非已完成外部审计的生产主网软件。本文明确区分 *（1）当前已实现的多进程测试网能力*、*（2）单机联调模拟器边界* 与 *（3）外部第三方密码学审计、FIPS 140-3 Level 3 HSM 及 CCADB 主网上线前置条件*。
+> **成熟度声明**：`qtn` 当前处于活跃开发阶段的**多主机测试网就绪原型**（包含 `qtn-node` Commonware BFT + 统一主动安全 `GF(2^4) \subset GF(2^128)` `qtn-mpc` + `qtn-zk` Plonky3 `KoalaBear` STARK 多进程栈，以及单机 `qtn-core --serve --dev-single-host-direct-sign --dev` 联调模拟器；线协议、存储 Schema 与签名金库等内部版本号将在公开测试网启动时统一重置为 `1`），并非已完成外部审计的生产主网软件。本文明确区分 *（1）当前已实现的多进程测试网能力*、*（2）单机联调模拟器边界* 与 *（3）外部第三方密码学审计、FIPS 140-3 Level 3 HSM 及 CCADB 主网上线前置条件*。
 
 - **官方域名与 DNS `CAA` 标识**：`quantumtrust.network`（`0 issue "quantumtrust.network"`）
 - **官方代码仓库**：`https://github.com/quantumtrust-network/qtn`
@@ -32,7 +32,7 @@ QuantumTrust Network 定位为一条**去中心化、经济自持续的后量子
 - **含首尾的有效期计算**：`notAfter = notBefore + 天数 × 86,400 − 1 秒`（RFC 5280 / BR §1.6.1 同时计入首尾两端），因此 7 天 profile 恰为 604,800 秒（符合 BR 短期证书定义），90 天叶证书也严格低于 100 天上限。
 - **吊销基础设施**：叶证书 CDP 指向签发 CA 的 CRL（`/pki/crl.pem`）；ICA 证书的 CDP 指向**根 CA 签发的 CRL**（`/pki/root-crl.pem`），中间 CA 本身因此可被吊销。两份 CRL 在每次吊销时以及 7 天 `nextUpdate` 过半之前自动重签，`cRLNumber` 单调递增。订户吊销原因限定为 `{0, 1, 3, 4, 5, 9}`，`unspecified (0)` 时省略 `reasonCode` 扩展。
 - **CAA（RFC 8659）**：在挑战验证前通过配置的解析器检查（处理 CNAME/别名链、`issue` / `issuewild`、critical 标志），签发时要求检查结果不超过 8 小时（BR §3.2.2.8）。当前原型阶段为单一视点。
-- **独立第三方镜像共签与 C2SP Profile（`draft-ietf-plants-merkle-tree-certs`）**：`MtcCheckpoint` 与 Standalone MTC 在 `"subtree/v1\n\0"` 域上强制要求 `CA Cosigner` + `>= 2` 独立外部 `ML-DSA-65` Mirror Cosigner 协签（Track A 镜像法定人数不足时严格失败关闭），并同步提供 `< 2 µs` 验签的 0 签名 Landmark-Relative MTC，以及基于 QTN `ML-DSA-65` + PEN `64829`（`1.3.6.1.4.1.64829.2.2`）Profile 的高度 8（`8,192 B` 不可变瓦片）`C2SP tlog-tiles` 与 `c2sp.org/signed-note` 检查点。
+- **独立第三方镜像共签与 C2SP Profile（`draft-ietf-plants-merkle-tree-certs`）**：`MtcCheckpoint` 与 Standalone MTC 在 `"subtree/v1\n\0"` 域上强制要求 `CA Cosigner` + `>= 2` 独立外部 `ML-DSA-44` Mirror Cosigner 协签（Track A 镜像法定人数不足时严格失败关闭，并绑定公钥哈希 `key_id` 与镜像自身独立见证时间戳），同步提供 `< 2 µs` 验签、$O(\log R)$ 二分吊销查询的 0 签名 Landmark-Relative MTC，以及基于 QTN `ML-DSA-44` + PEN `64829`（`1.3.6.1.4.1.64829.2.2`）Profile 的高度 8（`8,192 B` 不可变瓦片）`C2SP tlog-tiles` 与 `c2sp.org/signed-note` 检查点。
 - **稠密 IETF PLANTS MTC 证明体积缩放（`id-alg-mtcProof = 1.3.6.1.5.5.7.6.67`）**：取代已退役的 256 层稀疏树 `CompressedSmtProof`，追加型高度 8 瓦片树按 `32 B × ⌈log₂(landmark_span)⌉` 对数缩放：
 
 | 单地标窗口内证书规模（`W`） | 包含路径兄弟节点数 | 0 签名 Landmark-Relative `mtcProof` 体积 | Standalone MTC（`CA + 2 Mirrors`） |
@@ -174,14 +174,14 @@ $$\text{外部真实付费流入（法币 / USDC} \rightarrow \text{QTN 买入�
 | :--- | :--- | :---: | :--- | :---: | :--- | :--- |
 | **门限 `ML-DSA-65`**（`dkg`/`stash`/`signer` + `crates/qtn-mpc`） | `q = 8,380,417`（23-bit NTT） | `K=6, L=5`（`1280`） | 精确 `U[-4, 4]`（`σ = 2.58`） | `f + 1`（`5` 或 `6`） | **182.2b / 165.4b** MLWE（FIPS 204 L3） | `crates/qtn-mpc` 同时包含逐线带 MAC 的 `active` 参考工作进程引擎（`signer_worker.rs`）与硬件加速 128 路位切片 `GF(2^128)` + 1-RTT 后量子 AEAD 16 槽引擎（单槽 `~19.6%` / 16 槽包 `~97%` 命中率、`ExcludeSilent` 自动隔离重试；主网审计前将收敛为单一诚实多数恶意安全位切片引擎）。 |
 | **快速 BFT 平面**（`fast_plane.rs`，仅单机 Devnet） | `Q_C = 2^52 - 4095`（52-bit NTT） | `K=L=10`（`2560`） | 精确 `U[-4, 4]`，噪声淹没界 `2^40` | `f + 1 = 22` | **~146.6b / ~133.0b** MLWE · **~144.0b / ~130.6b** MSIS | 仅保留用于单机 Devnet 兼容；多机 `crates/qtn-node` 已由 Commonware `simplex` + 独立可归因 FIPS 204 `ML-DSA-65` 投票（+ 可选 `43-of-64` Plonky3 `KoalaBear` `FinalityAggregateAir` 检查点）取代。 |
-| **Module-MP12 离线 `PQ-vetKD`**（`pq_vetkd.rs` + `qtn-zk`） | `Q = 2^30 - 2^18 + 1`（30-bit NTT） | `k=6, m_0=12, m_1=30`（`sk=42` 多项式） | 陷门与 IBE `U[-2, 2]`，`SampleG` `σ_G = 150`，`σ_pre = 50,000` | 动态 `t-of-n`（`NodeId > 20`） | **148.0b / 134.4b** MPK 与 FO-IBE · `RLWE-2048` `tpk`（主网前升级稠密分布） · **133.30b** STARK | **真正离线 FO-IBE + `112 × 4,096` `KoalaBear` `VetKdExtractShareAir`。** 发送方本地离线加密约 `30 µs`（0 STARK、0 RPC）；接收方一次提取 `sk_id`（本地执行 `[A_0 | B] sk_id ≡ u_id (mod Q)` 代数自检）后即可无限次离线解密（约 `34 µs`）；`MPK = (rho_A, B)` 跨届重分享逐比特不变（私有化 `SampleG` 随机源与稠密 `tpk` 加固为主网上线前置门禁）。 |
+| **Module-MP12 离线 `PQ-vetKD`**（`pq_vetkd.rs` + `qtn-zk`） | `Q = 2^30 - 2^18 + 1`（30-bit NTT） | `k=6, m_0=12, m_1=30`（`sk=42` 多项式） | 陷门与 IBE `U[-2, 2]`，私有分布式 `SampleG` `σ_G = 150`，`σ_pre = 50,000`，稠密三元 `tpk` `P(±1)=7/64` | 动态 `t-of-n`（`NodeId > 20`） | **148.0b / 134.4b** MPK 与 FO-IBE · **188.3b / 170.9b** 稠密 `RLWE-2048` `tpk` · **133.30b** 争议 STARK | **真正离线 FO-IBE + 乐观提取（争议按需触发 `112 × 4,096` `VetKdExtractShareAir`）。** 发送方本地离线加密约 `30 µs`（`ValidatedMpk`、0 STARK、0 RPC）；接收方一次乐观提取 `sk_id`（正常路径 0 STARK，本地执行 `[A_0 | B] sk_id ≡ u_id (mod Q)` 与范数界自检）后即可无限次离线解密（约 `34 µs`）；`MPK = (rho_A, B)` 跨届重分享逐比特不变。 |
 | **Passkey 认证（`cose2`）** | `COSE -7`（`ES256` P-256）+ `COSE -49`（`ML-DSA-65`，**RFC 9964**） | — | OS CSPRNG | — | 真实 NIST P-256（经典）+ FIPS 204 L3（后量子） | `pq_lock` 开启后永久禁止 `COSE -7` 执行**一切**状态修改交易。ML-DSA 签名使用上下文 `webauthn-cose-49-mldsa65-rfc9964`（与通用 COSE ML-DSA 验证器的互通性待确认）；暂不接受 WebAuthn 断言（§2.3）。 |
 
 ### 3.1 已实现的信任模型
 
 依赖上文门限相关结论之前，请先阅读：
 
-- **门限执行。** `qtn-core --serve --dev-single-host-direct-sign` 运行开发模拟器。Simplex 处理有类型的订单、尝试和回执。[Simplex 门限协议说明](threshold-protocol-21.zh-CN.md) 列明独立 MPC 参考模块与守护进程各自支持的功能。 每个调用者最多有一笔在途 vetKD 派生。每次终局授权消耗预付 50 Gas 中的 10 Gas。取消的预登记不进入 CRL。已签发证书的撤销按快照高度纳入清单。持份者独立核验 `/rpc/threshold/proofs/{slot}/{call_id}` 的同根证明。未激活的密钥仅允许专门授权的自测。签名者在挑战时限内切换无法提供完整同根证明的数据源。
+- **门限执行。** `qtn-core --serve --dev-single-host-direct-sign --dev` 运行开发模拟器（必须显式附带 `--dev`）。Simplex 处理有类型的订单、尝试和回执。[Simplex 门限协议说明](threshold-protocol-21.zh-CN.md) 列明独立 MPC 参考模块与守护进程各自支持的功能。 每个调用者最多有一笔在途 vetKD 派生。每次终局授权消耗预付 50 Gas 中的 10 Gas。取消的预登记不进入 CRL。已签发证书的撤销按快照高度纳入清单。持份者独立核验 `/rpc/threshold/proofs/{slot}/{call_id}` 的同根证明。未激活的密钥仅允许专门授权的自测。签名者在挑战时限内切换无法提供完整同根证明的数据源。
 - **可复现安全估算与外部审计。** 全部 Core-SVP MLWE 估算、`PQ-vetKD` 噪声淹没余量与 Plonky3 STARK 安全性均已通过 `python3 -B scripts/verify_lattice_security.py` 可复现核验（支持 `--emit-sage` 导出上游 `malb/lattice-estimator` 脚本）。外部独立第三方密码学审计与 FIPS 140-3 Level 3 HSM / CCADB 合规仍是主网上线前置门槛。
 
 ---
@@ -216,5 +216,5 @@ $$\text{外部真实付费流入（法币 / USDC} \rightarrow \text{QTN 买入�
 | **网关系统操作** | 由运营方授权、写入区块的 `SystemOp`（水龙头 / 欢迎赠送仅限 devnet 且默认关闭） | 所有状态变更均为用户或验证者签名的交易；不再由运营方铸造 QTN |
 | **L2 签名者层级** | 链上 `RegisterL2Signer` 与 Plonky3 `KoalaBear` ZK-VSR 重分享（`qtn-node` / `qtn-zk`） | 认证 HSM 硬件证明与主网准入治理 |
 | **WebAuthn Passkey** | 对交易摘要的原始 `COSE_Sign1`（CLI / SDK 密钥） | 支持平台 Passkey 的 WebAuthn 断言校验（`authenticatorData` + `clientDataJSON`） |
-| **可复用密钥离线 IBE** | Module-MP12 真正离线 FO-IBE（约 `30 µs` 加密 / `34 µs` 解密）+ `112 × 4,096` `KoalaBear` `VetKdExtractShareAir` + Schur 补陷门 DKG/重分享 | 外部独立第三方密码学审计签字与可编程访问策略 |
+| **可复用密钥离线 IBE** | Module-MP12 真正离线 FO-IBE（`ValidatedMpk` 约 `30 µs` 加密 / `34 µs` 解密）+ 私有分布式 `SampleG` + 稠密三元 `RLWE-2048` `tpk` + 乐观 0-STARK 提取（争议按需触发 `112 × 4,096` `VetKdExtractShareAir`）+ Schur 补陷门 DKG/重分享 | 外部独立第三方密码学审计签字与可编程访问策略 |
 | **HSM 托管与审计** | 纯软件原型（`fips_140_3_l3_hsm_attested = false`） | PKCS#11 / FIPS 140-3 Level 3 HSM 集成 + 独立第三方密码学与 WebTrust / ETSI 审计 |

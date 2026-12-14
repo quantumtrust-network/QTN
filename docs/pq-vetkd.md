@@ -79,24 +79,24 @@ Because $\mathbf{u}_{\mathsf{id}}$ can be computed from the identity string alon
 
 - Using **Dual-Regev Fujisaki-Okamoto (`FO`) IND-CCA2** encryption (`crates/qtn-core/src/pq_vetkd.rs`), the sender encapsulates a `256-bit` symmetric key to `(MPK, u_id)` and encrypts the payload with authenticated symmetric encryption.
 - **No client STARK proof is required**: FO re-encryption during decryption automatically rejects malformed ciphertexts with full IND-CCA2 security.
-- Measured on Apple Silicon (`--release`), offline encryption takes **~30 µs** when `A_0` is cached (~131 µs cold) and produces a `40,656-byte` post-quantum ciphertext header.
+- Measured on Apple Silicon (`--release`), offline encryption takes **~30 µs** with pre-expanded `ValidatedMpk` (~131 µs cold) and produces a `40,656-byte` post-quantum ciphertext header (or `80 bytes` per subsequent message when paired with `vetkd_seal_session_key` + `VetKdSymmetricRatchet`).
 
-### 3.3 Blinded 1-Round Extraction + `KoalaBear` STARK Proof
+### 3.3 Optimistic 1-Round Blinded Extraction & Dispute-Only `KoalaBear` STARK
 
 If signers simply returned their partial shares of $\mathbf{sk}_{\mathsf{id}}$ in plaintext over the network, any validator or gateway relaying the response could assemble $\mathbf{sk}_{\mathsf{id}}$ and read the user's messages!
 
-QuantumTrust prevents this using **verifiably encrypted shares**:
+QuantumTrust prevents this using **dense-ternary Ring-LWE transport blinding + optimistic algebraic verification**:
 
-1. **Ephemeral Ring-LWE Transport Key (`tpk`, `tsk`)**: Before requesting extraction, the client generates a fresh post-quantum transport keypair over the larger degree-2048 polynomial ring $\mathbb{Z}_Q[Y]/(Y^{2048}+1)$. Eight degree-256 polynomials pack cleanly into a single degree-2048 polynomial.
-2. **Blinded Partial Share + Zero-Knowledge Proof**: Each signer checks that the L1 block finalized the user's authorization (`50 Gas` prepaid; failed attempts consume only `10 Gas` per finalized attempt and refund the remainder), encrypts its partial lattice share directly under `tpk`, and proves in zero knowledge via **`VetKdExtractShareAir`** (`112 columns × 4,096 rows` over 31-bit `KoalaBear`, `133.30-bit` composite soundness, `<= 384 KiB` streamed proof envelope) that the ciphertext genuinely contains a well-formed share derived from its committed trapdoor share.
-3. **Homomorphic Aggregation**: Because Ring-LWE ciphertexts are additively homomorphic modulo $Q$, the verified encrypted shares combine cleanly into one compact `AggregatedEncryptedVetKdShare` (`8` packed `u` polynomials + `84` packed `v` polynomials).
+1. **Ephemeral Dense-Ternary Ring-LWE Transport Key (`tpk`, `tsk`)**: Before requesting extraction, the client generates a fresh post-quantum transport keypair over the degree-2048 polynomial ring $\mathbb{Z}_Q[Y]/(Y^{2048}+1)$ with dense ternary secrets ($P(\pm 1) = 7/64$, `188.3-bit` classical / `170.9-bit` quantum Core-SVP, `> 539-bit` quantum ISD). Eight degree-256 polynomials pack cleanly into a single degree-2048 polynomial.
+2. **Private Distributed `SampleG` & Optimistic Blinded Share (`0` Happy-Path STARKs)**: Each signer checks that the L1 block finalized the user's authorization (`50 Gas` prepaid; failed attempts consume only `10 Gas` per finalized attempt and refund the remainder), draws its own private `SampleG` lattice perturbation from a streaming encrypted perturbation pool (never exposing a public `SampleG` seed), and encrypts its partial lattice share directly under `tpk`. On the normal optimistic path, **zero STARK proofs are generated**; the **`VetKdExtractShareAir`** (`112 columns × 4,096 rows` over 31-bit `KoalaBear`, `133.30-bit` conjectured proximity-gap soundness, `<= 384 KiB` streamed proof envelope) is invoked **strictly on dispute** if a malformed share fails aggregation self-check.
+3. **Homomorphic Aggregation**: Because Ring-LWE ciphertexts are additively homomorphic modulo $Q$, the encrypted shares combine cleanly into one compact `AggregatedEncryptedVetKdShare` (`8` packed `u` polynomials + `84` packed `v` polynomials).
 
 ### 3.4 Zero-Trust Local Verification & Unlimited Offline Decryption
 
-When the receiver downloads the aggregated ciphertext and decrypts it locally with `tsk` to obtain $\mathbf{sk}_{\mathsf{id}}$, **the client does not have to trust the gateway or aggregator at all**. It immediately checks two elementary equations in microseconds:
+When the receiver downloads the aggregated ciphertext and decrypts it locally with `tsk` to obtain $\mathbf{sk}_{\mathsf{id}}$, **the client does not have to trust the gateway or aggregator at all**. It immediately checks exact algebraic and Euclidean/infinity norm bounds in microseconds:
 
 1. **Exact algebraic match**: $[A_0 \mid B] \cdot \mathbf{sk}_{\mathsf{id}} \equiv \mathbf{u}_{\mathsf{id}} \pmod Q$
-2. **Short norm bound**: $\|\mathbf{sk}_{\mathsf{id}}\|_\infty \le 300{,}000$
+2. **Calibrated norm bounds**: $\|\mathbf{sk}_{\mathsf{id}}\|_\infty \le 1{,}125{,}000$ ($7.5\sigma$) and bounded $\ell_2^2$ norm
 
 If both pass, $\mathbf{sk}_{\mathsf{id}}$ is mathematically guaranteed to decrypt every FO-IBE ciphertext ever created for that identity — completely offline, in **~34 µs** per message, forever.
 
@@ -118,10 +118,10 @@ In QuantumTrust:
 | Parameter / Metric | Value in `qtn` | Notes |
 | :--- | :--- | :--- |
 | **Lattice Construction** | Module-MP12 Gadget Trapdoor + Dual-Regev FO-IBE | Ring $R_Q = \mathbb{Z}_Q[X]/(X^{256}+1)$, $Q = 2^{30}-2^{18}+1 < p_{\text{KB}}$ |
-| **Dimensions & Bounds** | $(k, m_0, m_1) = (6, 12, 30)$, $b=64, \ell=5$ | $\mathbf{sk}_{\mathsf{id}} = 42$ polys · $\sigma_G = 150, \sigma_{\text{pre}} = 50{,}000, \beta_{\text{sk}} = 300{,}000$ |
-| **Lattice Security (Core-SVP)** | `148.0 bits` classical / `134.4 bits` quantum | Master public key & offline FO-IBE ciphertext security |
-| **Offline Sender Encryption** | **~30 µs** (cached `A_0`) / ~131 µs (cold) | `40,656 B` ciphertext · `0 Gas` · `0 RPC` · `0` client STARK |
-| **Extraction Proof (`VetKdExtractShareAir`)** | `112 cols × 4,096 rows` (`KoalaBear` deg-5) | `133.30-bit` composite soundness · `<= 384 KiB` streamed proof |
+| **Dimensions & Bounds** | $(k, m_0, m_1) = (6, 12, 30)$, $b=64, \ell=5$ | $\mathbf{sk}_{\mathsf{id}} = 42$ polys (`~43 KB` compact secret) · $\sigma_G = 150, \sigma_{\text{pre}} = 50{,}000, \beta_{\text{sk}} = 1{,}125{,}000$ |
+| **Lattice Security (Core-SVP)** | `148.0b` / `134.4b` MPK & FO-IBE · `188.3b` / `170.9b` dense `tpk` | Master public key, FO-IBE ciphertext & dense ternary `RLWE-2048` transport blinding |
+| **Offline Sender Encryption** | **~30 µs** (`ValidatedMpk`) / ~131 µs (cold) | `40,656 B` header (`80 B`/msg via `VetKdSymmetricRatchet`) · `0 Gas` · `0 RPC` · `0` client STARK |
+| **Dispute Proof (`VetKdExtractShareAir`)** | `112 cols × 4,096 rows` (`KoalaBear` deg-5) | `0` STARKs on optimistic happy path; `133.30-bit` conjectured soundness on dispute |
 | **Extraction Cost & Query Cap** | `50 Gas` (`10 Gas` per finalized failed attempt) | `2^20` extractions per master key; unlimited offline decrypts thereafter (**~34 µs**) |
 
 ---
@@ -181,8 +181,8 @@ cargo run --release -p qtn-cli -- vetkd decrypt \
 
 ## 7. Prototype Boundaries & Pre-Mainnet Security Gates
 
-QuantumTrust maintains strict transparency about pre-mainnet cryptographic hardening items (note that internal wire-protocol, storage-schema, and vault-format version headers will reset to `1` when the public testnet launches):
+QuantumTrust maintains strict transparency about pre-mainnet launch gates (internal wire-protocol, storage-schema, and vault-format version headers will reset to `1` when the public testnet launches):
 
-1. **Private Distributed `SampleG` Perturbation (Pre-Mainnet Gate)**: In the current testnet prototype, multi-party `SampleG` perturbation uses a session-derived seed so replicas coordinate single-round sampling without an extra offline preprocessing sub-protocol. Before mainnet launch, `SampleG` perturbation randomness must be generated via secret distributed randomness so `u_eff` cannot be publicly recomputed across large numbers of extractions under the same master key.
-2. **Dense `RLWE-2048` Transport Key (`tpk`) Distribution (Pre-Mainnet Gate)**: Ephemeral transport keys currently use sparse ternary secrets to fit comfortably inside the compact single-round `112 × 4,096` `VetKdExtractShareAir` trace budget; upgrading `tpk` to a dense secret/error distribution to match the `134+ bit` quantum target of `MPK` is scheduled before mainnet freeze.
-3. **External Cryptographic Audit**: Full multi-query lattice trapdoor statistical analysis and Plonky3 `VetKdExtractShareAir` constraint verification by an independent third-party cryptography auditor are mandatory mainnet launch gates.
+1. **Single-Host Simulator vs. Multi-Host Signer Custody**: `qtn-core --serve --dev-single-host-direct-sign --dev` derives all test keys deterministically from a local `genesis_seed` for rapid development simulation; non-simulation deployments must run isolated multi-host `qtn-signer` nodes with `Argon2id`-encrypted vaults (`--passphrase-file`) and dealerless distributed trapdoor DKG (`qtn_mpc::vetkd_trapdoor_dkg`).
+2. **Soundness Regimes**: While resharing STARKs (`ReshareDealAir` / `ReshareAccAir`) run at `58` FRI queries (`>= 129.1-bit` unconditional Proven Johnson Bound), dispute-only `VetKdExtractShareAir` runs at `30` FRI queries (`133.30-bit` conjectured proximity-gap soundness, `76.0-bit` unconditional Johnson bound).
+3. **External Cryptographic Audit**: Full multi-query distributed `SampleG` lattice trapdoor statistical analysis and Plonky3 `VetKdExtractShareAir` constraint verification by an independent third-party cryptography auditor remain mandatory mainnet launch gates.

@@ -112,14 +112,16 @@ sequenceDiagram
 
 ### 2.3 统一 Plonky3 零知识子系统（`crates/qtn-zk`）
 
-统一采用基于 31-bit **`KoalaBear`** 素域（$p = 2^{31} - 2^{24} + 1$）及其 5 次扩域（`BinomialExtensionField<KoalaBear, 5>`，$p^5 \approx 2^{154.94}$）、`Poseidon2KoalaBear<16>` 与 SIMD 向量化 LogUp 范围查表（`Range13` / `Range15`）的 **Plonky3**，计入代数 Schwartz-Zippel 折叠项后，在标准 FRI 接近容量猜想口径下全部零知识电路的单次复合可靠性达到 **`128.83–134.45 bits`**（无条件 Johnson 界口径约为 `~76 bits`）：
+统一采用基于 31-bit **`KoalaBear`** 素域（$p = 2^{31} - 2^{24} + 1$）及其 5 次扩域（`QuinticTrinomialExtensionField<KoalaBear>`，$p^5 \approx 2^{154.94}$）、`Poseidon2KoalaBear<16>` / `Poseidon2KoalaBear<24>` 与 SIMD 向量化 LogUp 范围查表（`Range13` / `Range15`）的 **Plonky3**，并按职责显式区分两档经脚本审计的 FRI 可靠性配置（`ZK-01`）：
+- **128-bit 无条件 Proven Johnson-Bound 配置**（`log_blowup = 4`、`58` 次查询、`16-bit` PoW $\rightarrow$ 无条件 Proven Johnson 界复合可靠性 **`>= 128.6 bits`**）：强制用于所有涉及链上罚没与换届重分享的 STARK（`ZkSignDisputeProofV4`、`SignDisputeAir`、`ReshareDealAir`、`ReshareAccAir`）。
+- **接近容量猜想配置**（`log_blowup = 4`、`30` 次查询、`16-bit` PoW $\rightarrow$ 接近容量猜想口径复合可靠性 **`128.83–134.45 bits`**，无条件 Johnson 界口径 `76.0 bits`）：用于工作进程绑定证明（`Bind`、`SignAndShare`）、争议按需触发的 `VetKdExtractShareAir` 以及 `FinalityAggregateAir`：
 
 | `crates/qtn-zk` 电路 | 触发频率 | 协议职责 | 实测 / 目标性能预算 |
 | :--- | :--- | :--- | :--- |
 | **`MlDsaKoalaAir`（`DkgBind` / `NonceBind` / `SignAndShare`）** | DKG / 预签名包 / 在线份额 | Rate-8（`118 列 × 168 行/块`）可验证 `ML-DSA-65` DKG、Nonce 绑定与签名份额证明（`B=2` 复合可靠性 `128.89 bits`，扁平 STARK 证明信封） | **实测（`--release`，M1 Pro 8 线程）**：`SignAndShare (B=2, 8192 行)` `trace_gen = 12.50 ms` · 完整 `HidingFriPcs` `full_prove = 1.49 s` · `verify = 8.10 ms` |
 | **`ReshareDealAir` & `ReshareAccAir`** *（M2 交付，已升级至 `KoalaBear`）* | 低频（委员会轮换） | `ML-DSA-65`（$q$, $\mathbb{F}_{p^5}$）与 `PQ-vetKD` 零范数膨胀可追责轮换（全零知识 `HidingFriPcs`，复合可靠性 `129.35 bits`） | `MAX_RESHARE_PAYLOAD_BYTES = 512 KiB` |
 | **`SignDisputeAir`（按需触发）** *（M2/M3 交付）* | 仅故障路径 | 故障路径按需证明（复合可靠性 `128.93 bits`），实现在线签名 **0 日常开销 + 100% 精准罚没** | **实测（`--release`）**：正常路径 `0 ms` |
-| **`VetKdExtractShareAir`** *（Module-MP12，替代已删除的 `VetKdCiphertextAir`）* | 每次单轮 `PQ-vetKD` 身份密钥提取（副本端生成） | `112 列 × 4,096 行`（复合可靠性 `133.30 bits`），证明 $Q = 2^{30} - 2^{18} + 1$ 上 `Z_Q[Y]/(Y^{2048}+1)` Ring-LWE 传输盲化 Module-MP12 提取份额良构性（发送方 `~30 µs` 离线 FO-IBE 加密实现 **0 客户端 STARK**） | 支持任意动态 `t-of-n` 与 `NodeId > 20`；流式见证信封 `<= 384 KiB` |
+| **`VetKdExtractShareAir`** *（Module-MP12，`VK-06` 升级为争议按需触发）* | `PQ-vetKD` 身份密钥提取争议裁决（乐观正常路径 `0` STARK） | `112 列 × 4,096 行`（猜想口径复合可靠性 `133.30 bits`），证明 $Q = 2^{30} - 2^{18} + 1$ 上稠密三元 `Z_Q[Y]/(Y^{2048}+1)` Ring-LWE 传输盲化 Module-MP12 提取份额良构性 | 支持任意动态 `t-of-n` 与 `NodeId > 20`；流式见证信封 `<= 384 KiB` |
 | **`FinalityAggregateAir`** *（M4 交付，已升级至 `KoalaBear`）* | 可选（轻客户端检查点） | 将 `43-of-64` 后量子 WOTS-C 终局检查点签名（复合可靠性 `133.46 bits`）压缩至单个毫秒级验证 STARK 证明 | 紧凑轻客户端终局检查点 |
 
 #### 模拟器中的首槽诊断
@@ -143,7 +145,7 @@ Simplex 门限协议将签名头绑定到批次、承诺列表、证明和密文
 | :--- | :---: | :--- | :--- |
 | **L1 BFT 共识（`43-of-64`）** | 否（链内逐票验签；轻客户端用 STARK 检查点） | **Commonware `simplex` + 独立可归因 `ML-DSA-65` 签名**（可选叠加 Plonky3 `FinalityAggregateAir`） | **不需要。** 彻底淘汰 `fast_plane.rs` 的未证明 ROS/Wagner 风险，双签天然可归因罚没。 |
 | **Track A 公共根与 PLANTS MTC 检查点** | MTC 共签不需要；Root CA 签发 ICA / Root CRL 极低频 | **现成认证 FIPS 140-3 L3 HSM 执行 `CA + >= 2` 独立标准 `ML-DSA-65` Mirror 共签**（[mtc_plants](../crates/qtn-core/src/mtc_plants/mod.rs)） | **不需要。** 直接对齐 `draft-ietf-plants-merkle-tree-certs` 与 Chrome CQRP 硬件合规要求。 |
-| **Module-MP12 离线 `PQ-vetKD`（`t-of-n`）** | 长期固定 `MPK = (rho_A, B)`，**无在线拒绝采样** | 0-STARK 离线 FO-IBE + 单轮 `VetKdExtractShareAir` + Schur 补陷门 DKG 与 MPK 不变重分享 | **仅需线性陷门重分享**（无需 `ML-DSA-65` `HighBits` Nonce MPC）。 |
+| **Module-MP12 离线 `PQ-vetKD`（`t-of-n`）** | 长期固定 `MPK = (rho_A, B)`，**无在线拒绝采样** | 0-STARK 离线 FO-IBE + 乐观 0-STARK 提取（争议按需触发 `VetKdExtractShareAir`）+ Schur 补陷门 DKG 与 MPK 不变重分享 | **仅需线性陷门重分享**（无需 `ML-DSA-65` `HighBits` Nonce MPC）。 |
 | **在线 X.509 ICA 与 Track B 门限 CA（`9-of-13` / `11-of-16`）** | **是** — RFC 9881 X.509v3 与 CRL 严格仅允许 1 个 `3,309 B` FIPS 204 `signatureValue` | **`arXiv:2601.20917` Profile P2 离线 MPC 预签名池** + 1 轮在线签名 + 短周期 ICA 轮换 | **需要**（`crates/qtn-mpc` 的核心目标）。 |
 
 ### 3.2 无发牌方门限 `ML-DSA-65` 三大路线对比

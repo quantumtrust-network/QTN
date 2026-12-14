@@ -310,7 +310,7 @@ struct JournalIndex {
     frozen: BTreeSet<ReservationKey>,
     ready: BTreeMap<(ReservationKey, u32), BTreeMap<u32, [u8; 32]>>,
     materials: BTreeSet<(ThresholdKeySlot, [u8; 32], u64, [u8; 32])>,
-    derived: BTreeSet<([u8; 32], u64)>,
+    derived: BTreeMap<([u8; 32], u64), ConsumedNonceFrame>,
     uses: BTreeSet<([u8; 32], u32)>,
     epoch_slots: BTreeSet<([u8; 32], u64, u32)>,
 }
@@ -367,13 +367,13 @@ impl JournalIndex {
                 let Some(slot_id) = f.sub_slot.checked_sub(1) else {
                     return Err("invalid zero vetKD use_index".into());
                 };
-                if self.derived.contains(&(f.key_id, f.primary_id))
+                if self.derived.contains_key(&(f.key_id, f.primary_id))
                     || self.uses.contains(&(f.key_id, f.sub_slot))
                     || self.epoch_slots.contains(&(f.key_id, f.epoch, slot_id))
                 {
                     false
                 } else {
-                    self.derived.insert((f.key_id, f.primary_id));
+                    self.derived.insert((f.key_id, f.primary_id), f);
                     self.uses.insert((f.key_id, f.sub_slot));
                     self.epoch_slots.insert((f.key_id, f.epoch, slot_id));
                     true
@@ -1183,6 +1183,17 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             .reservations
             .get(&(frame.key_slot, frame.key_id, frame.epoch, frame.primary_id))
             .copied()
+    }
+
+    pub(crate) fn latest_vetkd_session(
+        &self,
+        frame: &ConsumedNonceFrame,
+    ) -> Option<ConsumedNonceFrame> {
+        self.journal_index
+            .derived
+            .get(&(frame.key_id, frame.primary_id))
+            .copied()
+            .filter(|f| f.key_slot == frame.key_slot && f.epoch == frame.epoch)
     }
 
     pub(crate) async fn confirm_headers(

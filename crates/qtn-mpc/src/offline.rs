@@ -731,9 +731,18 @@ pub fn run_aead_presig_bundle_ceremony_with_identities(
                 // gates for 9-of-13 via `8191*H` Mersenne fold + Parallel 3-way Sklansky) so
                 // the 16-slot HighBits circuit executes with 0 mid-circuit refills!
                 let k_dealers = (f + 1).min(7);
-                let est_gates = ((k_dealers.saturating_sub(2)) * 24 + 108)
-                    * (PRESIG_BUNDLE_SLOTS_V3 * (L + K) * 256)
-                    + 565 * (PRESIG_BUNDLE_SLOTS_V3 * K * 256);
+                let mut csa_triples = 0usize;
+                let mut rem_ops = k_dealers;
+                while rem_ops > 2 {
+                    let tr = rem_ops / 3;
+                    csa_triples += tr;
+                    rem_ops = 2 * tr + (rem_ops % 3);
+                }
+                let y_total_est = PRESIG_BUNDLE_SLOTS_V3 * L * 256;
+                let w_total_est = PRESIG_BUNDLE_SLOTS_V3 * K * 256;
+                let est_gates = (csa_triples * 25 + 109) * (y_total_est + w_total_est)
+                    + 489 * w_total_est
+                    + 4_096;
                 let mut engine = AeadActorMpcEngine::bootstrap_with_max_words(
                     my_id,
                     roster,
