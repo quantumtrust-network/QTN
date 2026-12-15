@@ -31,9 +31,9 @@
 
 | 作用域类型 | 规范身份前缀 | 谁可以加密？ | 谁有权提取解密密钥？ | 典型应用场景 |
 | :--- | :--- | :--- | :--- | :--- |
-| **`AccountPrivate`（账户私有域）** | `"self:<AccountId>"` + `sub_identity` | 任何持有 `MPK` 的离线客户端（通常是用户自己的多台设备） | **仅限账户主人 `owner`**（凭 Passkey `COSE_Sign1` 签名授权；支持守护人社交恢复后找回） | Passkey 可恢复的加密云盘、跨设备端到端加密数据库密钥、确定性应用子密钥 |
-| **`VerifiedDomain`（已核验域名 / 智能体域）** | `"dacme:<identity_uri>"` | 任何持有 `MPK`、知道目标域名或智能体 URI 的发送方 | **仅限通过 `dACME` 多视角 DNS / `IdentityRegistry` 证明拥有该域名或 URI 控制权的账户** | 在服务器或 AI 智能体（`agent://...`、`https://...`）首次启动前向其安全投递启动机密 |
-| **`TimeLock`（区块高度时间锁域）** | `"timelock:<unlock_height>"` + `sub_identity` | 任何持有 `MPK` 的离线发送方 | 在 `height < unlock_height` 前**全宇宙无人可提取**；到达高度后**任何人均可免许可提取** | 按区块高度解锁的密封竞价、定时披露、失联开关 |
+| **`AccountPrivate`（账户私有域）** | `"chain:<chain_id>\|self:<AccountId>"` + `sub_identity` | 任何持有 `MPK` 的离线客户端（通常是用户自己的多台设备） | **仅限账户主人 `owner`**（凭 Passkey `COSE_Sign1` 签名授权；支持守护人社交恢复后找回） | Passkey 可恢复的加密云盘、跨设备端到端加密数据库密钥、确定性应用子密钥 |
+| **`VerifiedDomain`（已核验域名 / 智能体域）** | `"chain:<chain_id>\|dacme:<identity_uri>"` | 任何持有 `MPK`、知道目标域名或智能体 URI 的发送方 | **仅限通过 `dACME` 多视角 DNS / `IdentityRegistry` 证明拥有该域名或 URI 控制权的账户** | 在服务器或 AI 智能体（`agent://...`、`https://...`）首次启动前向其安全投递启动机密 |
+| **`TimeLock`（区块高度时间锁域）** | `"chain:<chain_id>\|timelock:<unlock_height>"` + `sub_identity` | 任何持有 `MPK` 的离线发送方 | 在 `height < unlock_height` 前**全宇宙无人可提取**；到达高度后**任何人均可免许可提取** | 按区块高度解锁的密封竞价、定时披露、失联开关 |
 | **`TimeLockUnixSec`（UTC 物理时间锁域）** | `"chain:<chain_id>\|timelock-utc:<secs>"`（默认子身份 `"public"`） | 任何持有 `MPK` 的离线发送方（指向任意未来 Unix UTC 秒级时间戳，`0 Gas`） | 在 BFT 终局时钟达到 `unlock_unix_secs * 1000` 前返回 `HTTP 425 Too Early`；到点后**任何人可免许可提取**（首次 `--public-tpk` 提取一次写死归档入 `NS_BEACON`，纯格载荷 `29,568 B`；`GET /chain/timelock/utc/{secs}` 返回 JSON 带 `Cache-Control: public, max-age=60` + `Vary: Accept`，原始 CBOR `?format=cbor` 带 `Cache-Control: public, max-age=31536000, immutable`） | 后量子 `tlock`、定时安全漏洞/新闻解禁、密封治理投票、UTC 定时揭盲 |
 | **`BeaconRound`（共识强信标保留域）** | `"chain:<chain_id>\|beacon-round:<round>"`（默认子身份 `"seed"`） | 已认证 L1 验证者（`beacon_l1_validators`，质押 `>= 10 QTN`）向 `NS_BEACON_BUF` 提交加密 32 B 随机熵种子 | **仅限共识内核自动触发（`0 Gas`）**，采用确定性公开传输密钥对 `tpk_pub`（`derive_public_transport_keypair`）；外部用户交易直接拒绝（`VETKD_RESERVED_BEACON_SCOPE`） | 跨签名子集结果恒定一致的后量子强随机信标（`StrongBeacon`） |
 
@@ -81,7 +81,7 @@ sequenceDiagram
 
 - 客户端使用 **Dual-Regev Fujisaki-Okamoto（`FO`）IND-CCA2** 抗选择密文攻击方案（`crates/qtn-core/src/pq_vetkd.rs`），针对 `(MPK, u_id)` 封装一把 `256-bit` 对称会话密钥并完成认证加密。
 - **完全不需要客户端生成零知识证明**：FO 变换在接收方解密重加密校验时会自动拒绝一切畸形密文。
-- 在 Apple M1 Pro（`--release`）实测中，使用预展开 `ValidatedMpk` 时单次离线加密仅需 **约 30 微秒**（冷启动约 131 微秒），抗量子密文头固定为 `40,656 字节`（若配合混合会话密钥棘轮 `vetkd_seal_session_key` + `VetKdSymmetricRatchet`，首包之后每条消息仅增加 `80 字节` 对称 AEAD 开销）。
+- 在 Apple M1 Pro（`--release`）实测中，使用预展开 `ValidatedMpk` 时单次离线加密仅需 **约 30 微秒**（冷启动约 131 微秒），紧凑二进制开销为 `40,592 字节`，含 40,576 字节 KEM 和 16 字节标签，64 字节明文的总长度为 40,656 字节（若配合混合会话密钥棘轮 `vetkd_seal_session_key` + `VetKdSymmetricRatchet`，首包之后每条消息仅增加 `80 字节` 对称 AEAD 开销）。
 
 ### 3.3 乐观路径 0-STARK 单轮盲化提取 + 争议按需 `KoalaBear` STARK 追责
 
@@ -100,7 +100,7 @@ QuantumTrust 用**“稠密三元传输公钥盲化 + 乐观代数自检 + 争�
 1. **代数精确吻合**：$[A_0 \mid B] \cdot \mathbf{sk}_{\mathsf{id}} \equiv \mathbf{u}_{\mathsf{id}} \pmod Q$
 2. **校准短范数安全界**：$\|\mathbf{sk}_{\mathsf{id}}\|_\infty \le 1{,}125{,}000$（$7.5\sigma$）及欧氏范数上限 $\|\mathbf{sk}_{\mathsf{id}}\|_2^2 \le 268{,}335{,}000{,}000{,}000$（`VETKD_MAX_SK_L2_SQ`）
 
-只要这两条同时成立，这把 $\mathbf{sk}_{\mathsf{id}}$ 在数学上就百分之百真实有效！此后客户端把 $\mathbf{sk}_{\mathsf{id}}$ 缓存在本地安全存储里，即可离线解密该身份下的任意历史或新增密文（单次解密仅 **约 34 微秒**，`0 Gas`、`0 RPC`）。针对需要全网公开广播的场景（`BeaconRound` 共识强随机信标与 `TimeLockUnixSec` 公共 UTC 时间锁归档），`derive_public_transport_keypair(chain_id, scope, identity)` 从公开参数确定性导出 `(tpk_pub, tsk_pub)`，使所有 L1 节点可在不改动任何 L2 `qtn-signer` 金库或 `VetKdExtractShareAir` 电路的前提下链上一致解盲并校验同一份 `AggregatedEncryptedVetKdShare`，并通过 22-bit 偏移二进制 `PackedVetKdIdentityKeyV3` 将 42 个多项式无损压缩至 `29,568 B`。
+通过检查的密钥可离线复用于同一 MPK、链和身份。每条密文仍须单独完成 FO 重加密检查和标签验证，解密失败率与参数假设见第 7 节。针对需要全网公开广播的场景（`BeaconRound` 共识强随机信标与 `TimeLockUnixSec` 公共 UTC 时间锁归档），`derive_public_transport_keypair(chain_id, scope, identity)` 从公开参数确定性导出 `(tpk_pub, tsk_pub)`，使所有 L1 节点可在不改动任何 L2 `qtn-signer` 金库或 `VetKdExtractShareAir` 电路的前提下链上一致解盲并校验同一份 `AggregatedEncryptedVetKdShare`，并通过 22-bit 偏移二进制 `PackedVetKdIdentityKeyV3` 将 42 个多项式无损压缩至 `29,568 B`。
 
 ---
 
@@ -115,6 +115,10 @@ QuantumTrust 从底层解决了这一寿命难题：
 
 ---
 
+“一轮”指用户提交一次请求后等待回执。委员会内部有多轮同步交互。以 9 人、首次随机位足够为例，约有 155 次内部交换。大门限按整轮 16 MiB 标量预算切分，每片有独立轮次和签名。耗时还取决于链头与证明查询、内存、网络和终局速度。普通 API 的加解密配对耗时不能直接换算为预展开接口的单项延迟，JSON 和 CBOR 也有额外开销。
+
+同一公钥的 `rho_a`、`b_packed` 和 `mpk_digest` 保持不变。提取的 `threshold` 和 `num_parties` 随已证明的 epoch 更新，校验旧回执需保留对应 epoch 的参数。离线使用本地 `--mpk` 时，非默认链须显式提供 `--chain-id`。空 UTC 子身份归一为 `public`，其他后缀为 1 到 128 字节，字符集为 `[A-Za-z0-9._:/@+-]`。可用 `try_vetkd_ibe_encrypt_scoped` 和 `client_recover_scoped_identity_key_for_chain` 指定链。[补池操作](threshold-protocol-21.zh-CN.md#pool-replenish)需在当前 epoch 的可恢复容量内进行。
+
 ## 5. 核心参数与性能速查表
 
 | 指标 / 参数 | `qtn` 当前实现规格 | 说明 |
@@ -122,7 +126,7 @@ QuantumTrust 从底层解决了这一寿命难题：
 | **底层格密码构造** | Module-MP12 Gadget 陷门 + Dual-Regev FO-IBE | 多项式环 $R_Q = \mathbb{Z}_Q[X]/(X^{256}+1)$，$Q = 2^{30}-2^{18}+1 < p_{\text{KB}}$ |
 | **矩阵维度与范数界** | $(k, m_0, m_1) = (6, 12, 30)$, $b=64, \ell=5$ | $\mathbf{sk}_{\mathsf{id}} = 42$ 个多项式（22-bit 紧凑打包纯格载荷 `29,568 B`）· $\sigma_G = 150, \sigma_{\text{pre}} = 150{,}000, \beta_{\text{sk}} = 1{,}125{,}000$（不经意 `SampleG`, `sample_g_draws = 1`） |
 | **格密码安全强度（Core-SVP）** | MPK 与 FO-IBE `148.0b / 134.4b` · 稠密 `tpk` `188.3b / 170.9b` | 主公钥 `MPK`、离线 FO-IBE 密文与稠密三元 `RLWE-2048` 传输盲化强度 |
-| **发送方本地离线加密** | **约 `30 µs`**（`ValidatedMpk`）/ 约 `131 µs`（冷启动） | 密文头 `40,656 B`（棘轮会话后续每条仅 `80 B`）· `0 Gas` · `0 RPC` · `0` 客户端 STARK（仅指离线发送端；在线提取另含 MPC 与 L1 终局时延） |
+| **发送方本地离线加密** | **约 `30 µs`**（`ValidatedMpk`）/ 约 `131 µs`（冷启动） | 紧凑长度 `40,592 B + 明文长度`（棘轮会话后续每条仅 `80 B`）· `0 Gas` · `0 RPC` · `0` 客户端 STARK（仅指离线发送端；在线提取另含 MPC 与 L1 终局时延） |
 | **争议提取证明（`VetKdExtractShareAir`）** | `112 列 × 4,096 行`（`KoalaBear` 5 次扩域，`58` 次 FRI 查询） | 乐观正常路径 `0` STARK；争议裁决按需触发（**Proven Johnson 界 `131.70 bits`** / 猜想口径 `134.12 bits`） |
 | **链上提取费用与配额** | 预付 `50 Gas`（失败尝试每次仅扣 `10 Gas` 并退余款） | 单主密钥上限 `2^20` 次提取；提取后本地无限次离线解密（**约 `34 µs`/条**） |
 

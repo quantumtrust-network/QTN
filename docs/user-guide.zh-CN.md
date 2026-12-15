@@ -341,6 +341,8 @@ curl -s http://127.0.0.1:18880/pki/root-crl.pem -o root-crl.pem
   --cosigners ./track_a_cosigners.json
 ```
 
+`mtc-verify` 加 `--save-evidence proof.json` 可导出本张证书的验证材料。离线时使用相同证书、CA 和镜像公钥，改传 `--evidence proof.json`，撤销状态过期须更新。Track B 默认日志号为 32769。自定义链用本地 MPK 离线加密时须指定 `--chain-id`。签名节点的 `--issuer-jobs` 和 `tx replenish-vetkd` 步骤见[操作说明](threshold-protocol-21.zh-CN.md#issuer-driver)。
+
 > **C2SP 检查点与扩展 Profile 说明**：QTN 在 `/mtc/{track}/{log_no}/*` 下对外提供标准 `c2sp.org/signed-note` 检查点（`<origin>\n<size>\n<base64_root>\n\n— <signer_name> <base64(key_id_4B || timestamp_u64_be || sig)>`）与高度 8（`8,192 B`）`C2SP tlog-tiles` 静态瓦片，MTC CA 共签与独立镜像共签统一采用 C2SP **`0x06` `ML-DSA-44`（`2,420 B` 签名）**（绑定 `0x06` 公钥哈希 4 字节 `key_id` 与镜像独立见证时间戳，对齐 `c2sp.org/mtc-tlog` 与 Chrome CQRP，`MT-08`），使用 QTN PEN `56555`（CA ID `56555.<track>`，日志 `56555.<track>.0.<log_no>`，以及 C2SP 日志前缀扩展 OID `1.3.6.1.4.1.64829.2.2` 的 ASN.1 `SEQUENCE OF IA5String` 编码），而传统 X.509 CA 密钥与账户凭证保持 NIST Level 3 `ML-DSA-65`。`qtn-cli verify mtc` 与 `qtn-cli mtc-verify` 默认强制要求本地钉住 `--ca` 与 `--cosigners`（同时支持 `--checkpoint-file` / `--landmarks-file` / `--revocation-status` 纯离线验签；仅做无锚结构检查需显式传入 `--allow-unpinned`）。同理，`qtn-cli beacon verify`、`beacon verify-tsa` 与 `verify account-proof` / `timestamp-token` 在未传入 `--consensus-pk-digest` / `--validator-set-digest` / `--trusted-pk`（或显式 `--allow-unpinned`）时默认输出 `"status": "UNPINNED"` 并返回非零退出码。
 
 ### 5.3 Module-MP12 真正离线 `PQ-vetKD` 门限身份加解密（FO IND-CCA2）

@@ -62,7 +62,9 @@ OPTIONS:
   --ceremony <PLAN.cbor>       Run one locally pinned DKG or nonce ceremony, output public CBOR
   --successor-peers <FILE>     Locally pinned candidate peer roster for the worker
   --worker                     Serve bounded CBOR jobs on a private stdin/stdout pipe
-  --driver                     Run restartable autonomous L2 threshold/StrongBeacon order driver loop (B12)
+  --driver                     Drive vetKD and StrongBeacon orders by default
+  --issuer-jobs <DIR>          Drive leaf and CRL orders for --slot ica|root using local IssuerJob inputs
+  --replenish-vetkd <CAPACITY> Run with --worker and --mpc-peers on every holder, output CBOR tx payload
   --worker-specs <JSON>        JSON array of {node_id, vault_dir, passphrase_file, genesis, chain_id, validators, dev?} for --driver
   --gateway <HOST:PORT>        Target gateway/validator RPC for submitting /chain/threshold commands (default: --validator-rpc)
   --poll-ms <U64>              Polling interval in ms for --driver (default: 1000)
@@ -199,8 +201,10 @@ fn main() {
     let mut passphrase_src: Option<PassphraseSource> = None;
     let mut ceremony = None;
     let mut worker = false;
+    let mut replenish = None;
     let mut driver = false;
     let mut worker_specs_path: Option<PathBuf> = None;
+    let mut issuer_jobs = None;
     let mut gateway_rpc: Option<String> = None;
     let mut poll_ms: u64 = 1_000;
     let mut endorse = None;
@@ -250,6 +254,17 @@ fn main() {
                 }
                 idx += 2;
             }
+            "--replenish-vetkd" => {
+                replenish = Some(
+                    args.get(idx + 1)
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or_else(|| {
+                            eprintln!("--replenish-vetkd requires a new total capacity");
+                            std::process::exit(2);
+                        }),
+                );
+                idx += 2;
+            }
             "--worker" => {
                 worker = true;
                 idx += 1;
@@ -257,6 +272,13 @@ fn main() {
             "--driver" => {
                 driver = true;
                 idx += 1;
+            }
+            "--issuer-jobs" => {
+                issuer_jobs = Some(args.get(idx + 1).map(PathBuf::from).unwrap_or_else(|| {
+                    eprintln!("--issuer-jobs requires an input directory");
+                    std::process::exit(2)
+                }));
+                idx += 2;
             }
             "--worker-specs" => {
                 worker_specs_path = Some(args.get(idx + 1).map(PathBuf::from).unwrap_or_else(|| {
@@ -419,7 +441,9 @@ fn main() {
         }
     }
 
-    if endorse.is_some() != expected.is_some()
+    if issuer_jobs.is_some() && (!driver || key_slot == ThresholdKeySlot::VetKd)
+        || (replenish.is_some() && !worker)
+        || endorse.is_some() != expected.is_some()
         || [
             endorse.is_some(),
             ceremony.is_some(),
@@ -455,9 +479,13 @@ fn main() {
             std::process::exit(2);
         });
         let submit_target = gateway_rpc.unwrap_or_else(|| upstream.clone());
-        if let Err(e) =
-            run_autonomous_order_driver(&upstream, &submit_target, &specs_file, poll_ms)
-        {
+        if let Err(e) = run_autonomous_order_driver(
+            &upstream,
+            &submit_target,
+            &specs_file,
+            poll_ms,
+            issuer_jobs.map(|p| (key_slot, p)),
+        ) {
             eprintln!("qtn-signer --driver stopped: {e}");
             std::process::exit(1);
         }
@@ -719,6 +747,14 @@ fn main() {
             )
             .await?;
             config.reconcile_rotation(&mut vault, &passphrase).await?;
+            config.reconcile_pool(&mut vault, &passphrase).await?;
+            if let Some(capacity) = replenish {
+                let op = config
+                    .replenish_pool(&mut vault, &passphrase, capacity)
+                    .await?;
+                let raw = cbor2::to_canonical_vec(&op).map_err(|e| e.to_string())?;
+                return std::io::stdout().write_all(&raw).map_err(|e| e.to_string());
+            }
             config
                 .serve(&mut vault, &passphrase, std::io::stdin(), std::io::stdout())
                 .await
@@ -846,67 +882,30 @@ fn strip_http_prefix(raw: &str) -> String {
         .to_string()
 }
 
-fn driver_worker_rpc(
-    child: &mut std::process::Child,
-    job: &qtn_node::worker_rpc::Job,
-) -> Result<qtn_node::worker_rpc::Reply, String> {
-    let stdin = child.stdin.as_mut().ok_or("worker stdin closed")?;
-    let stdout = child.stdout.as_mut().ok_or("worker stdout closed")?;
-    let payload = cbor2::to_canonical_vec(job).map_err(|e| e.to_string())?;
-    stdin
-        .write_all(&(payload.len() as u32).to_be_bytes())
-        .and_then(|_| stdin.write_all(&payload))
-        .and_then(|_| stdin.flush())
-        .map_err(|e| format!("worker write failed: {e}"))?;
-    let mut len_buf = [0u8; 4];
-    std::io::Read::read_exact(stdout, &mut len_buf)
-        .map_err(|e| format!("worker read len failed: {e}"))?;
-    let len = u32::from_be_bytes(len_buf) as usize;
-    if len == 0 || len > 8 * 1024 * 1024 {
-        return Err(format!("invalid worker reply length {len}"));
-    }
-    let mut raw = vec![0u8; len];
-    std::io::Read::read_exact(stdout, &mut raw)
-        .map_err(|e| format!("worker read body failed: {e}"))?;
-    qtn_zk::threshold::decode(&raw, 8 * 1024 * 1024)
+use qtn_core::threshold::{Action, Command as ThresholdCommand, Id, VetKdAggregatedReceipt};
+use qtn_node::worker_rpc::{self, Job, Reply};
+use std::{
+    process::{Child, Command, Stdio},
+    sync::{mpsc, Arc},
+    time::Instant,
+};
+
+// One bounded mailbox per worker. The supervisor can kill a wedged child
+// even while the pipe thread is blocked in read_exact or write_all.
+struct DriverWorker {
+    child: Child,
+    requests: mpsc::SyncSender<Arc<Vec<u8>>>,
+    replies: mpsc::Receiver<Result<Reply, String>>,
 }
-
-/// Restartable autonomous L2 threshold & `StrongBeacon` order driver (`B12`).
-///
-/// Discovers pending on-chain threshold orders via `GET /rpc/threshold/pending`, recovers any
-/// in-flight authorizations or timeouts from finalized chain state across restarts, enforces
-/// perturbation-pool headroom (`vetkd_epoch_remaining_slots > 0`), and relies on each worker's
-/// durable WAL tombstones so sessions and perturbation slots are strictly single-use.
-fn run_autonomous_order_driver(
-    validator_rpc: &str,
-    submit_target: &str,
-    specs_path: &std::path::Path,
-    poll_ms: u64,
-) -> Result<(), String> {
-    use qtn_core::threshold::{Action, Command as ThreshCmd};
-    use qtn_node::worker_rpc::{drive_distributed_vetkd_derive_on_pipes, Job, Reply};
-    use std::collections::BTreeSet;
-    use std::process::{Command, Stdio};
-
-    let raw_specs = std::fs::read_to_string(specs_path)
-        .map_err(|e| format!("read {}: {e}", specs_path.display()))?;
-    let specs: Vec<DriverWorkerSpec> =
-        serde_json::from_str(&raw_specs).map_err(|e| format!("parse worker-specs JSON: {e}"))?;
-    if specs.is_empty() {
-        return Err("worker-specs array must not be empty".into());
+impl Drop for DriverWorker {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
-    let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
-    let upstream = strip_http_prefix(validator_rpc);
-    let submit = strip_http_prefix(submit_target);
-    let submit_path = if submit == upstream {
-        "/rpc/threshold"
-    } else {
-        "/chain/threshold"
-    };
-
-    let mut workers: BTreeMap<u32, std::process::Child> = BTreeMap::new();
-    for sp in &specs {
-        let mut cmd = Command::new(&exe);
+}
+impl DriverWorker {
+    fn start(sp: &DriverWorkerSpec) -> Result<Self, String> {
+        let mut cmd = Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
         cmd.arg("--worker")
             .arg("--vault-dir")
             .arg(&sp.vault_dir)
@@ -924,28 +923,332 @@ fn run_autonomous_order_driver(
         if sp.dev {
             cmd.arg("--dev");
         }
-        let child = cmd
+        let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()
-            .map_err(|e| format!("spawn worker #{}: {e}", sp.node_id))?;
-        workers.insert(sp.node_id, child);
+            .map_err(|e| format!("worker {}: {e}", sp.node_id))?;
+        let mut input = child.stdin.take().ok_or("no worker stdin")?;
+        let mut output = child.stdout.take().ok_or("no worker stdout")?;
+        let (requests, rx) = mpsc::sync_channel::<Arc<Vec<u8>>>(1);
+        let (tx, replies) = mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            while let Ok(frame) = rx.recv() {
+                let reply = (|| {
+                    input
+                        .write_all(&frame)
+                        .and_then(|_| input.flush())
+                        .map_err(|e| e.to_string())?;
+                    let bytes = worker_rpc::read_frame(&mut output)?.ok_or("worker exited")?;
+                    qtn_zk::threshold::decode(&bytes, worker_rpc::MAX_JOB)
+                })();
+                let failed = reply.is_err();
+                if tx.send(reply).is_err() || failed {
+                    break;
+                }
+            }
+        });
+        Ok(Self {
+            child,
+            requests,
+            replies,
+        })
     }
+}
 
-    println!(
-        "qtn-signer --driver running | workers={} | validator_rpc={} | submit={}{} | poll_ms={}",
-        workers.len(),
-        upstream,
-        submit,
-        submit_path,
-        poll_ms
+type Workers = BTreeMap<u32, DriverWorker>;
+fn exchange(workers: &mut Workers, ids: &[u32], job: &Job) -> Result<Vec<(u32, Reply)>, String> {
+    let mut frame = Vec::new();
+    worker_rpc::write_frame(&mut frame, job)?;
+    let frame = Arc::new(frame);
+    let mut replies = Vec::with_capacity(ids.len());
+    let mut failure = None;
+    // Mesh phases require every participant to connect before any peer can finish.
+    let mesh = matches!(
+        job,
+        Job::Prepare { .. }
+            | Job::Signing {
+                step: worker_rpc::SigningStep::Evaluate | worker_rpc::SigningStep::Release { .. },
+                ..
+            }
     );
+    let fanout = if mesh { ids.len().max(1) } else { 4 };
+    for group in ids.chunks(fanout) {
+        let mut pending = Vec::new();
+        let until = Instant::now()
+            + Duration::from_secs(
+                if matches!(job, Job::Signing { .. } | Job::Prepare { .. }) {
+                    180
+                } else {
+                    30
+                },
+            );
+        for &id in group {
+            if workers
+                .get(&id)
+                .is_some_and(|w| w.requests.try_send(frame.clone()).is_ok())
+            {
+                pending.push(id);
+            } else {
+                workers.remove(&id);
+                failure = Some(format!("worker {id} unavailable"));
+            }
+        }
+        // Drain every peer even if another refused, so cancellation cannot
+        // consume a stale reply from the last round.
+        for id in pending {
+            match workers[&id]
+                .replies
+                .recv_timeout(until.saturating_duration_since(Instant::now()))
+            {
+                Ok(Ok(reply)) => replies.push((id, reply)),
+                _ => {
+                    workers.remove(&id);
+                    failure = Some(format!("worker {id} exited or timed out"));
+                }
+            }
+        }
+    }
+    // A failed transport may be replaced before authorization. A close
+    // only needs a quorum. Every MPC barrier still requires all replies.
+    if let Some(e) = failure {
+        if !matches!(job, Job::ApproveDerivation { .. } | Job::CloseVetKd { .. }) {
+            return Err(e);
+        }
+    }
+    Ok(replies)
+}
 
-    let mut authorized_calls: BTreeMap<u64, u64> = BTreeMap::new();
-    let mut driven_auth_ids: BTreeSet<[u8; 32]> = BTreeSet::new();
+fn approve_derivation(
+    workers: &mut Workers,
+    call_id: u64,
+    threshold: usize,
+    offset: usize,
+) -> Result<Action, String> {
+    let mut candidates: Vec<_> = workers.keys().copied().collect();
+    if !candidates.is_empty() {
+        let start = offset % candidates.len();
+        candidates.rotate_left(start);
+    }
+    while candidates.len() >= threshold {
+        let mut signers = candidates[..threshold].to_vec();
+        signers.sort_unstable();
+        let job = Job::ApproveDerivation {
+            call_id,
+            signers: signers.clone(),
+        };
+        let mut votes = BTreeMap::new();
+        let mut agreed = None;
+        for (id, reply) in exchange(workers, &signers, &job)? {
+            if let Reply::Vote {
+                node,
+                digest,
+                signature,
+            } = reply
+            {
+                if node == id && *agreed.get_or_insert(digest) == digest {
+                    votes.insert(id, signature);
+                }
+            }
+        }
+        if votes.len() == threshold {
+            return Ok(Action::AuthorizeVetKdAttempt { signers, votes });
+        }
+        // No session has been consumed yet. Replace unavailable holders
+        // and ask everyone to approve the new, exact signer set.
+        candidates.retain(|i| !signers.contains(i) || votes.contains_key(i));
+    }
+    Err("insufficient holders with the next perturbation slot".into())
+}
 
+fn derive_receipt(
+    workers: &mut Workers,
+    signers: &[u32],
+    call_id: u64,
+    decision: Id,
+) -> Result<Action, String> {
+    let start = Instant::now();
+    let mut rounds = 0usize;
+    let (shares, _) = worker_rpc::drive_vetkd_rounds(call_id, decision, |job| {
+        rounds += usize::from(matches!(job, Job::VetKdSampleGStep { .. }));
+        exchange(workers, signers, job)
+    })?;
+    let mut combined: Option<VetKdAggregatedReceipt> = None;
+    for (id, reply) in exchange(
+        workers,
+        signers,
+        &Job::Witness {
+            call_id,
+            decision,
+            shares,
+        },
+    )? {
+        let Reply::Witness { receipt } = reply else {
+            return Err(format!("witness {id} refused"));
+        };
+        if receipt.witnesses.len() != 1 || !receipt.witnesses.contains_key(&id) {
+            return Err("wrong witness".into());
+        }
+        if let Some(c) = combined.as_mut() {
+            if c.contributions_root != receipt.contributions_root
+                || c.aggregate != receipt.aggregate
+            {
+                return Err("witness aggregate mismatch".into());
+            }
+            c.witnesses.extend(receipt.witnesses);
+        } else {
+            combined = Some(receipt);
+        }
+    }
+    eprintln!(
+        "[driver] call={call_id} rounds={rounds} workers={} derive_and_witness_ms={}",
+        signers.len(),
+        start.elapsed().as_millis()
+    );
+    Ok(Action::DeliverVetKdReceipt {
+        derivation: combined.ok_or("no witnesses")?,
+    })
+}
+
+fn close_attempt(
+    workers: &mut Workers,
+    call_id: u64,
+    decision: Id,
+    threshold: usize,
+) -> Result<Action, String> {
+    let ids: Vec<_> = workers.keys().copied().collect();
+    let mut votes = BTreeMap::new();
+    for (id, r) in exchange(workers, &ids, &Job::CloseVetKd { call_id, decision })? {
+        if let Reply::Vote {
+            node, signature, ..
+        } = r
+        {
+            if node == id {
+                votes.insert(id, signature);
+            }
+        }
+    }
+    if votes.len() < threshold {
+        return Err("no close quorum".into());
+    }
+    Ok(Action::CloseThresholdAttempt { votes })
+}
+
+fn save_driver_command(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    let temp = path.with_extension("tmp");
+    let mut file = std::fs::File::create(&temp).map_err(|e| e.to_string())?;
+    file.write_all(bytes)
+        .and_then(|_| file.sync_all())
+        .and_then(|_| std::fs::rename(&temp, path))
+        .and_then(|_| std::fs::File::open(path.parent().unwrap()).and_then(|dir| dir.sync_all()))
+        .map_err(|e| format!("persist driver command: {e}"))
+}
+
+fn pending_command(
+    workers: &mut Workers,
+    path: &std::path::Path,
+    call_id: u64,
+    threshold: usize,
+    attempt: u64,
+    decision: Option<Id>,
+    order: &serde_json::Value,
+) -> Result<Vec<u8>, String> {
+    let saved = match std::fs::read(path) {
+        Ok(bytes) => Some(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.to_string()),
+    };
+    if let Some(bytes) = saved.as_ref().filter(|b| !b.is_empty()) {
+        let cmd: ThresholdCommand = qtn_zk::threshold::decode(bytes, 1024 * 1024)?;
+        if cmd.call_id != call_id {
+            return Err("wrong persisted call".into());
+        }
+        return Ok(bytes.clone());
+    }
+    let action = if let Some(decision) = decision {
+        if saved.is_some() {
+            // Crash or failed round after Begin. Only a fresh attempt may
+            // consume more material. Never rerun the old derivation.
+            close_attempt(workers, call_id, decision, threshold)?
+        } else {
+            let signers: Vec<u32> = serde_json::from_value(order["active_signers"].clone())
+                .map_err(|e| e.to_string())?;
+            if signers.len() != threshold
+                || signers.windows(2).any(|x| x[0] >= x[1])
+                || signers.iter().any(|i| !workers.contains_key(i))
+            {
+                return Err("missing assigned workers".into());
+            }
+            save_driver_command(path, &[])?;
+            derive_receipt(workers, &signers, call_id, decision)?
+        }
+    } else {
+        approve_derivation(workers, call_id, threshold, attempt as usize)?
+    };
+    let bytes = cbor2::to_canonical_vec(&ThresholdCommand { call_id, action })
+        .map_err(|e| e.to_string())?;
+    save_driver_command(path, &bytes)?;
+    Ok(bytes)
+}
+
+#[path = "signer/issuer.rs"]
+mod issuer;
+
+fn run_autonomous_order_driver(
+    validator_rpc: &str,
+    submit_target: &str,
+    specs_path: &std::path::Path,
+    poll_ms: u64,
+    issuer_jobs: Option<(ThresholdKeySlot, PathBuf)>,
+) -> Result<(), String> {
+    let specs: Vec<DriverWorkerSpec> =
+        serde_json::from_slice(&std::fs::read(specs_path).map_err(|e| e.to_string())?)
+            .map_err(|e| format!("worker specs: {e}"))?;
+    let chain = &specs.first().ok_or("no worker specs")?.chain_id;
+    let mut ids = std::collections::BTreeSet::new();
+    if specs
+        .iter()
+        .any(|s| &s.chain_id != chain || !ids.insert(s.node_id))
+    {
+        return Err("worker specs require one chain and distinct IDs".into());
+    }
+    let upstream = strip_http_prefix(validator_rpc);
+    let submit = strip_http_prefix(submit_target);
+    let submit_path = if submit == upstream {
+        "/rpc/threshold"
+    } else {
+        "/chain/threshold"
+    };
+    let dir = specs_path.with_extension("driver");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("driver outbox: {e}"))?;
+    let mut workers = Workers::new();
+    let mut retry = BTreeMap::<PathBuf, Instant>::new();
+    let mut last_capacity = None;
+    if let Some((slot, input)) = &issuer_jobs {
+        if !input.is_dir() {
+            return Err("missing issuer input directory".into());
+        }
+        eprintln!(
+            "[driver] {slot:?} issuer coordinator, inputs {}",
+            input.display()
+        );
+    } else {
+        eprintln!("[driver] vetKD and StrongBeacon enabled. Use a separate --issuer-jobs driver for each issuer.");
+    }
+    let mut issuer = issuer::Scheduler::default();
     loop {
+        workers.retain(|_, w| matches!(w.child.try_wait(), Ok(None)));
+        for sp in &specs {
+            if let std::collections::btree_map::Entry::Vacant(entry) = workers.entry(sp.node_id) {
+                match DriverWorker::start(sp) {
+                    Ok(w) => {
+                        entry.insert(w);
+                    }
+                    Err(e) => eprintln!("[driver] {e}"),
+                }
+            }
+        }
         if let Ok((200, _, _, body)) = forward_http_once(
             &upstream,
             "GET",
@@ -955,231 +1258,141 @@ fn run_autonomous_order_driver(
             Duration::from_secs(5),
         ) {
             if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body) {
-                let height = v["height"].as_u64().unwrap_or(0);
                 let threshold = v["vetkd_threshold"].as_u64().unwrap_or(0) as usize;
-                let remaining_slots = v["vetkd_epoch_remaining_slots"].as_u64().unwrap_or(0);
-                let orders = v["pending_orders"]
-                    .as_array()
-                    .cloned()
-                    .unwrap_or_default();
-
-                for ord in orders {
-                    if ord["kind"].as_str() != Some("vetkd_derive") {
-                        continue;
+                if let (Some(orders), Some(height), Some(remaining)) = (
+                    v["pending_orders"].as_array(),
+                    v["height"].as_u64(),
+                    v["vetkd_epoch_remaining_slots"].as_u64(),
+                ) {
+                    if v["chain_id"].as_str() != Some(chain.as_str())
+                        || !(2..=qtn_core::pq_vetkd::MAX_VETKD_THRESHOLD).contains(&threshold)
+                    {
+                        return Err("unexpected chain or invalid threshold".into());
                     }
-                    let Some(call_id) = ord["call_id"].as_u64() else {
-                        continue;
-                    };
-                    let expires = ord["expires_at_height"].as_u64().unwrap_or(0);
-                    if height > expires {
-                        continue;
-                    }
-                    let attempt_deadline = ord["attempt_deadline"].as_u64().unwrap_or(0);
-                    let next_attempt = ord["next_attempt"].as_u64().unwrap_or(0);
-
-                    if let Some(auth_hex) = ord["active_authorization_id_hex"].as_str() {
-                        let Ok(auth_bytes) = hex::decode(auth_hex) else {
-                            continue;
-                        };
-                        let Ok(auth_id) = <[u8; 32]>::try_from(auth_bytes) else {
-                            continue;
-                        };
-                        if height > attempt_deadline {
-                            let mut close_votes = BTreeMap::new();
-                            for (&id, ch) in &mut workers {
-                                if let Ok(Reply::Vote { signature, .. }) = driver_worker_rpc(
-                                    ch,
-                                    &Job::CloseVetKd {
-                                        call_id,
-                                        decision: qtn_core::threshold::Id::new(auth_id),
-                                    },
-                                ) {
-                                    close_votes.insert(id, signature);
-                                    if close_votes.len() >= threshold {
-                                        break;
-                                    }
-                                }
-                            }
-                            if close_votes.len() >= threshold {
-                                if let Ok(cmd_bytes) = cbor2::to_canonical_vec(&ThreshCmd {
-                                    call_id,
-                                    action: Action::CloseThresholdAttempt { votes: close_votes },
-                                }) {
-                                    let _ = forward_http_once(
-                                        &submit,
-                                        "POST",
-                                        submit_path,
-                                        "application/cbor",
-                                        &cmd_bytes,
-                                        Duration::from_secs(5),
-                                    );
-                                }
-                            }
-                            continue;
-                        }
-                        if driven_auth_ids.contains(&auth_id) {
-                            continue;
-                        }
-                        let Some(scope) = ord["enforced_scope"].as_str() else {
-                            continue;
-                        };
-                        let Some(ident) = ord["identity"].as_str() else {
-                            continue;
-                        };
-                        let signers: Vec<u32> = ord["active_signers"]
-                            .as_array()
-                            .map(|a| {
-                                a.iter()
-                                    .filter_map(|x| x.as_u64().map(|n| n as u32))
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        if signers.len() < threshold
-                            || !signers.iter().all(|id| workers.contains_key(id))
-                        {
-                            continue;
-                        }
-                        let mut pipes: Vec<_> = workers
-                            .iter_mut()
-                            .filter(|(id, _)| signers.contains(id))
-                            .filter_map(|(&id, ch)| {
-                                let out = ch.stdout.as_mut()?;
-                                let inp = ch.stdin.as_mut()?;
-                                Some((id, out, inp))
-                            })
-                            .collect();
-                        if pipes.len() < threshold {
-                            continue;
-                        }
-                        match drive_distributed_vetkd_derive_on_pipes(
-                            &mut pipes,
-                            call_id,
-                            qtn_core::threshold::Id::new(auth_id),
-                            scope,
-                            ident,
-                        ) {
-                            Ok((shares, _delta)) => {
-                                let mut combined: Option<qtn_core::threshold::VetKdAggregatedReceipt> =
-                                    None;
-                                let mut witness_ok = true;
-                                for &id in &signers {
-                                    let Some(ch) = workers.get_mut(&id) else {
-                                        witness_ok = false;
-                                        break;
-                                    };
-                                    match driver_worker_rpc(
-                                        ch,
-                                        &Job::Witness {
-                                            call_id,
-                                            decision: qtn_core::threshold::Id::new(auth_id),
-                                            shares: shares.clone(),
-                                        },
-                                    ) {
-                                        Ok(Reply::Witness { receipt }) => {
-                                            let c =
-                                                combined.get_or_insert_with(|| receipt.clone());
-                                            c.witnesses.extend(receipt.witnesses);
-                                        }
-                                        Ok(_) | Err(_) => {
-                                            witness_ok = false;
-                                            break;
-                                        }
-                                    }
-                                }
-                                if witness_ok {
-                                    if let Some(derivation) = combined {
-                                        if let Ok(cmd_bytes) =
-                                            cbor2::to_canonical_vec(&ThreshCmd {
-                                                call_id,
-                                                action: Action::DeliverVetKdReceipt { derivation },
-                                            })
-                                        {
-                                            if forward_http_once(
-                                                &submit,
-                                                "POST",
-                                                submit_path,
-                                                "application/cbor",
-                                                &cmd_bytes,
-                                                Duration::from_secs(5),
-                                            )
-                                            .is_ok_and(|(code, _, _, _)| (200..300).contains(&code))
-                                            {
-                                                driven_auth_ids.insert(auth_id);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                eprintln!(
-                                    "[qtn-signer --driver] call_id={call_id} derivation attempt failed: {e}"
-                                );
-                            }
-                        }
-                    } else {
-                        if remaining_slots == 0 {
-                            eprintln!(
-                                "[qtn-signer --driver] VETKD_PERTURBATION_POOL_EXHAUSTED: pausing call_id={call_id} until pool replenish or epoch rotation"
-                            );
-                            continue;
-                        }
-                        if authorized_calls.get(&call_id) == Some(&next_attempt) {
-                            continue;
-                        }
-                        let mut live_ids = Vec::new();
-                        for (&id, ch) in &mut workers {
-                            if matches!(driver_worker_rpc(ch, &Job::Status), Ok(Reply::Status { .. }))
-                            {
-                                live_ids.push(id);
-                                if live_ids.len() >= threshold {
-                                    break;
-                                }
-                            }
-                        }
-                        if live_ids.len() < threshold || threshold == 0 {
-                            continue;
-                        }
-                        let mut votes = BTreeMap::new();
-                        for &id in &live_ids {
-                            if let Some(ch) = workers.get_mut(&id) {
-                                if let Ok(Reply::Vote { signature, .. }) = driver_worker_rpc(
-                                    ch,
-                                    &Job::ApproveDerivation {
-                                        call_id,
-                                        signers: live_ids.clone(),
-                                    },
-                                ) {
-                                    votes.insert(id, signature);
-                                }
-                            }
-                        }
-                        if votes.len() >= threshold {
-                            if let Ok(cmd_bytes) = cbor2::to_canonical_vec(&ThreshCmd {
-                                call_id,
-                                action: Action::AuthorizeVetKdAttempt {
-                                    signers: live_ids,
-                                    votes,
-                                },
-                            }) {
-                                if forward_http_once(
+                    if let Some((slot, input)) = &issuer_jobs {
+                        match issuer.poll(&mut workers, orders, *slot, height, input, &dir) {
+                            Ok(Some(bytes)) => {
+                                if !forward_http_once(
                                     &submit,
                                     "POST",
                                     submit_path,
                                     "application/cbor",
-                                    &cmd_bytes,
+                                    &bytes,
                                     Duration::from_secs(5),
                                 )
                                 .is_ok_and(|(code, _, _, _)| (200..300).contains(&code))
                                 {
-                                    authorized_calls.insert(call_id, next_attempt);
+                                    eprintln!("[driver] issuer submission unconfirmed");
                                 }
                             }
+                            Ok(None) => {}
+                            Err(e) => eprintln!("[driver] issuer: {e}"),
+                        }
+                        std::thread::sleep(Duration::from_millis(poll_ms.max(100)));
+                        continue;
+                    }
+                    let current = (v["vetkd_epoch"].as_u64(), v["vetkd_capacity"].as_u64());
+                    if last_capacity != Some(current) {
+                        let all: Vec<_> = workers.keys().copied().collect();
+                        if exchange(&mut workers, &all, &Job::ReconcileRotation).is_ok_and(
+                            |replies| {
+                                replies
+                                    .iter()
+                                    .all(|(_, r)| matches!(r, Reply::Status { .. }))
+                            },
+                        ) {
+                            last_capacity = Some(current);
+                        }
+                    }
+                    let mut active = std::collections::BTreeSet::new();
+                    for ord in orders {
+                        if ord["kind"] != "vetkd_derive" {
+                            continue;
+                        }
+                        let Some(call_id) = ord["call_id"].as_u64() else {
+                            continue;
+                        };
+                        let attempt = ord["next_attempt"].as_u64().unwrap_or_default();
+                        let decision = if ord["active_authorization_id_hex"].is_string() {
+                            let Some(raw) = ord["active_decision_hex"].as_str() else {
+                                continue;
+                            };
+                            let mut digest = [0; 32];
+                            if hex::decode_to_slice(raw, &mut digest).is_err() {
+                                continue;
+                            }
+                            Some(Id::new(digest))
+                        } else {
+                            None
+                        };
+                        // Replenishment changes roster commitments even without
+                        // changing the attempt number. Rebuild only the proposal.
+                        let tag = decision.map_or_else(
+                            || {
+                                format!(
+                                    "a{attempt}-{}-{}",
+                                    current.0.unwrap_or_default(),
+                                    current.1.unwrap_or_default()
+                                )
+                            },
+                            |d| hex::encode(*d),
+                        );
+                        let path = dir.join(format!("call-{call_id}-{tag}.cbor"));
+                        active.insert(path.clone());
+                        if height >= ord["expires_at_height"].as_u64().unwrap_or(0)
+                            || decision.is_some()
+                                && height >= ord["attempt_deadline"].as_u64().unwrap_or(0)
+                            || decision.is_none() && remaining == 0
+                            || retry.get(&path).is_some_and(|t| *t > Instant::now())
+                        {
+                            continue;
+                        }
+                        retry.insert(path.clone(), Instant::now() + Duration::from_secs(5));
+                        match pending_command(
+                            &mut workers,
+                            &path,
+                            call_id,
+                            threshold,
+                            attempt,
+                            decision,
+                            ord,
+                        ) {
+                            Ok(bytes) => {
+                                let result = forward_http_once(
+                                    &submit,
+                                    "POST",
+                                    submit_path,
+                                    "application/cbor",
+                                    &bytes,
+                                    Duration::from_secs(5),
+                                );
+                                if !result.is_ok_and(|(code, _, _, _)| (200..300).contains(&code)) {
+                                    eprintln!("[driver] call={call_id} submission unconfirmed");
+                                }
+                            }
+                            Err(e) => eprintln!("[driver] call={call_id} {e}"),
+                        }
+                    }
+                    // Only a change in finalized state retires an admitted command.
+                    retry.retain(|p, _| active.contains(p));
+                    for entry in std::fs::read_dir(&dir)
+                        .map_err(|e| e.to_string())?
+                        .flatten()
+                    {
+                        let path = entry.path();
+                        if entry
+                            .file_name()
+                            .to_str()
+                            .is_some_and(|s| s.starts_with("call-") && s.ends_with(".cbor"))
+                            && !active.contains(&path)
+                        {
+                            std::fs::remove_file(path).map_err(|e| e.to_string())?;
                         }
                     }
                 }
             }
         }
-        std::thread::sleep(Duration::from_millis(poll_ms));
+        std::thread::sleep(Duration::from_millis(poll_ms.max(100)));
     }
 }
 
@@ -1187,6 +1400,108 @@ fn run_autonomous_order_driver(
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn driver_reselects_before_authorization_on_exit_and_empty_inventory() {
+        // Exercise the same framed job queue as a real worker. One channel
+        // closes, one holder refuses, and the others approve the final set.
+        let mut workers = Workers::new();
+        for node in 1..=5 {
+            let child = Command::new(std::env::current_exe().unwrap())
+                .arg("--list")
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap();
+            let (requests, rx) = mpsc::sync_channel::<Arc<Vec<u8>>>(1);
+            let (tx, replies) = mpsc::sync_channel(1);
+            if node == 1 {
+                drop(rx);
+            } else {
+                std::thread::spawn(move || {
+                    while let Ok(bytes) = rx.recv() {
+                        let raw = worker_rpc::read_frame(&mut bytes.as_slice())
+                            .unwrap()
+                            .unwrap();
+                        let Job::ApproveDerivation { call_id, signers } =
+                            qtn_zk::threshold::decode(&raw, worker_rpc::MAX_JOB).unwrap()
+                        else {
+                            panic!("cannot consume a session during selection")
+                        };
+                        assert_eq!(call_id, 8);
+                        let reply = if node == 2 {
+                            Reply::Refused {
+                                reason: "no available slot".into(),
+                            }
+                        } else {
+                            Reply::Vote {
+                                node,
+                                digest: Id::new([signers[0] as u8; 32]),
+                                signature: vec![signers[0] as u8].into(),
+                            }
+                        };
+                        if tx.send(Ok(reply)).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+            workers.insert(
+                node,
+                DriverWorker {
+                    child,
+                    requests,
+                    replies,
+                },
+            );
+        }
+        let Action::AuthorizeVetKdAttempt { signers, votes } =
+            approve_derivation(&mut workers, 8, 3, 0).unwrap()
+        else {
+            panic!("missing proposal")
+        };
+        assert_eq!(signers, [3, 4, 5]);
+        assert!(votes.values().all(|v| v.as_slice() == [3]));
+    }
+
+    #[test]
+    fn outbox_replays_exact_bytes_without_new_worker_calls() {
+        let dir = std::env::temp_dir().join(format!(
+            "qtn-driver-{}-{}",
+            std::process::id(),
+            qtn_core::clock::unix_now_ms()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("call-42-a1.cbor");
+        let cmd = ThresholdCommand {
+            call_id: 42,
+            action: Action::AuthorizeVetKdAttempt {
+                signers: vec![1, 2, 3],
+                votes: BTreeMap::new(),
+            },
+        };
+        let bytes = cbor2::to_canonical_vec(&cmd).unwrap();
+        save_driver_command(&path, &bytes).unwrap();
+        let mut workers = Workers::new();
+        for _ in 0..2 {
+            assert_eq!(
+                pending_command(&mut workers, &path, 42, 3, 1, None, &json!({})).unwrap(),
+                bytes
+            );
+        }
+        save_driver_command(&path, &[]).unwrap();
+        assert!(pending_command(
+            &mut workers,
+            &path,
+            42,
+            3,
+            1,
+            Some(Id::new([5; 32])),
+            &json!({})
+        )
+        .unwrap_err()
+        .contains("close quorum"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn passphrase_file_enforces_0600_and_trims_trailing_newline() {

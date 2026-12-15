@@ -82,6 +82,8 @@ The Foundation serves as the legal bridge between the decentralized PoS-BFT ledg
 
 ### 3.2 L2 Threshold & FIPS HSM Signer Operators (`40%` `SIGNER_POOL`)
 
+Each issuer manages its pre-signature bundles, evidence and CRL schedule. Each vetKD holder persists new material and confirms the same commitment map before a transaction sender submits the signed proposal. Holders check finality before activating the additional capacity. See [pool replenishment](threshold-protocol-21.md#pool-replenish).
+
 L2 Signers custody shares of the `11-of-16` Root, `9-of-13` Issuing CA (`ML-DSA-65`), and `9-of-13` `PQ-vetKD` master keys. Because CA mis-issuance or key share leakage carries existential trust impact, L2 Signers earn the largest reward share (**`40%`**) under the strictest lockup and hardware duties.
 
 Under the [Simplex threshold protocol](threshold-protocol-21.md), each slot has one pending rotation and a monotone rotation sequence. Recheck signer eligibility at activation. A timeout permits an abort. Penalties require independently verifiable evidence attributed to the relevant epoch. A holder approves the exact MPC roster before locking. Verified signed violations include malformed share proofs and conflicting commitments. Silence alone never incurs a fine. Members of the frozen target authorize a test. The incoming roster gains business authority only when activation consumes the finalized test receipt. Recheck the bond of each actual voter and contributor. Locking a batch does not extend its evidence window.

@@ -413,6 +413,7 @@ The routes below belong to `qtn-gateway` and `qtn-validator`. See [implementatio
 | GET | `/chain/threshold/finality/{height}` | `/rpc/threshold/finality/{height}` | CBOR `FinalityPacket` for a retained finalized block. Returns 404 outside the local window |
 | POST | Direct to validator | `/rpc/threshold/head` | Raw 32-byte challenge followed by a 32-byte action digest. Returns canonical CBOR `HeadReport` |
 | GET | Direct to validator | `/rpc/threshold/proofs/{slot}/0/{anchor}` | Current proofs for the immutable batch and its historical roster. The anchor is a hex-encoded 32-byte history record ID |
+| GET | Direct to validator | `/rpc/threshold/pending` | Finalized scheduler hints including height, `vetkd_epoch`, `vetkd_capacity`, `vetkd_threshold`, `vetkd_epoch_remaining_slots` and `pending_orders` |
 | GET | Direct to validator | `/rpc/threshold/proofs/{slot}/{call_id}` | Canonical CBOR `ProofBundle` at a single Current root. Use ID 0 before a test grant. Missing material, excessive size or a path longer than 32 blocks returns 503 |
 
 Admission returns HTTP 202 with `accepted` and `deduplicated`. It supplies no execution authority. A malformed or ineligible submission returns 400 and a JSON `error`. Raw threshold commands and orders are limited to 1 MiB. Transaction requests allow 2 MiB on the wire and 1 MiB of decoded CBOR. Oversized bodies return 413. Other validator requests default to 512 KiB. Status can return 404 for a call absent from Current, or 503 when a proof is unavailable. Absence gives no authority to retry with old signing material.
@@ -498,16 +499,23 @@ The integer keys below are local to the named type. Wire enums follow the Rust `
 
 ### 6.3 Local holder interface
 
-`qtn-signer --worker` reads a 4-byte unsigned big-endian length and a canonical CBOR `Job` from a private pipe. It replies with one framed `Reply`. Both frames have a 6 MiB payload limit. See [the typed messages](../crates/qtn-node/src/worker_rpc.rs) for the exact enum representation. Never publish the pipe on the network. `--mpc-peers` reads a local map of node IDs to `Peer` values. The worker rejects endpoints outside that map. Offline `--ceremony` returns a single unframed canonical `PublicOutput`. `--endorse-genesis` returns the raw member vote.
+For vetKD, `active_authorization_id_hex` identifies the voting proposal. `active_decision_hex` hashes the full finalized `VetKdDecision` and binds Begin, Step, Derive, Witness and Close. For `x509_sign`, `key_slot`, `issuer_threshold`, `signing_purpose` (leaf, crl or self_test) and `signing_batch` (bundle_id, batch, context_hex, lock_hex) select the next operation. Each worker independently verifies authorization.
+
+The [issuer driver](threshold-protocol-21.md#issuer-driver) reads canonical CBOR `IssuerJob` files with keys 1 authorization ID, 2 manifest, 3 ordered slot leaves, 4 dACME evidence and 5 CRL tuples (serial bytes, UTC, reason). The encrypted stored key adds optional key 8 for the confirmed threshold. The [pool ceremony](threshold-protocol-21.md#pool-replenish) returns an unframed canonical `ReplenishVetKdPerturbationPool` payload for `qtn-cli tx replenish-vetkd --cbor-file FILE --key KEY`. Its fields are epoch (84), new total capacity (85), member commitments (86) and votes (87).
+
+`mtc-verify --save-evidence FILE` exports JSON with `serialNumber`, signed `revocationStatus`, `checkpoint` and `activeLandmarkSubtrees` for the target proof. Non-root subtrees include `consistencyProofHex`. Offline `--evidence FILE` requires local CA and cosigner pins and checks freshness. Standalone needs no checkpoint. The raw C2SP landmarks endpoint retains its text format.
+
+`qtn-signer --worker` reads a 4-byte unsigned big-endian length and a canonical CBOR `Job` from a private pipe. It replies with one framed `Reply`. Both frames have an 18 MiB payload limit. SampleG caps scalar payloads at 16 MiB across all participants per round. See [the typed messages](../crates/qtn-node/src/worker_rpc.rs) for the exact enum representation. Never publish the pipe on the network. `--mpc-peers` reads a local map of node IDs to `Peer` values. The worker rejects endpoints outside that map. Offline `--ceremony` returns a single unframed canonical `PublicOutput`. `--endorse-genesis` returns the raw member vote.
 
 | Job | Required binding |
 | --- | --- |
 | `ApproveTest` | Target and optional test ciphertext, with an empty votes map |
-| `ApproveDerivation` | Positive call ID and nine ordered signers |
-| `Derive` / `Witness` | Call ID and `VetKdDecision` digest. Witnesses also need all nine contributions |
+| `ApproveDerivation` | Positive call ID and exactly the epoch threshold of ordered signers |
+| `Derive` / `Witness` | Call ID and `VetKdDecision` digest. Witnesses also need all contributions from that exact signer set |
 | `StageRotation` | Key 11 rotation ID, 12 encrypted successor vault payload. A zero ID is reserved for catching up to an already activated successor |
 | `Candidate` | Key 11 staged ID, 13 canonical job bytes. Separate volatile session. Administrative jobs cannot nest |
 | `ReconcileRotation` | Resolve promotion or abort from verified Current proofs |
+| `CancelVetKd` | Key 2 call ID and key 4 decision digest. Discards volatile state for this pair and preserves durable consumption |
 | `CloseVetKd` | Key 2 call ID, 4 exact `VetKdDecision` digest. Vote to close, without deriving another share |
 | `Prepare` | Held manifest, zero-based batch and ordered prospective MPC group. After reservation, only the next batch following a locally checked, finalized rejection can be prepared. The worker binds `PrepareNextBatch` to the successor `BatchContext` |
 | `Signing` | Call ID, digest, dACME evidence and typed step. Allocate uses the `Authorization` digest. Evaluate and Release use `SigningDecision`. Answer uses the historical Batch record ID and the original signed complaint. Other steps including Close use `BatchContext` |

@@ -30,13 +30,16 @@ type Word = Auth<Fq6>;
 const KOS_ROWS: usize = 128;
 
 /// Structured telemetry for online active-secure threshold signing (`S05`):
-/// tracks online wire bytes sent/received, interactive rounds, total MPC elapsed time,
+/// tracks online wire bytes sent/received, interactive rounds, batch preparation and check times,
 /// evaluated micro-batches, and first accepted slot position.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OnlineSignTelemetry {
     pub bytes_sent: u64,
     pub bytes_received: u64,
     pub rounds: u32,
+    pub preparation_us: u64,
+    pub precomputed_slots: usize,
+    /// From the first binary check through transcript confirmation, excluding release.
     pub mpc_elapsed_us: u64,
     pub evaluated_slots: usize,
     pub accepted_slot: Option<usize>,
@@ -652,6 +655,7 @@ fn apply_matrix(tr: &PqKeyTranscript, z: &[Word], alpha: Fq6, ct: &[Poly; K]) ->
 }
 
 pub struct Winner {
+    evaluated_slots: usize,
     pub slot: u8,
     pub checks_root: Id,
     decision: Id,
@@ -767,6 +771,7 @@ pub fn check_batch<T: MpcTransport>(
         }
         inv.started = true;
 
+        let preparation_start = std::time::Instant::now();
         let total_slots = inputs.len();
         let total_z_words = total_slots * L * 256;
         let mut all_masks = Vec::with_capacity(total_z_words);
@@ -1034,6 +1039,11 @@ pub fn check_batch<T: MpcTransport>(
                 bytes_sent: bytes_sent_cell.get(),
                 bytes_received: bytes_recv_cell.get(),
                 rounds: rounds_cell.get(),
+                preparation_us: t_start
+                    .duration_since(preparation_start)
+                    .as_micros()
+                    .min(u64::MAX as u128) as u64,
+                precomputed_slots: total_slots,
                 mpc_elapsed_us: t_start.elapsed().as_micros().min(u64::MAX as u128) as u64,
                 evaluated_slots,
                 accepted_slot: winning_idx.map(|i| d.batch.slot_indices[i] as usize),
@@ -1052,6 +1062,7 @@ pub fn check_batch<T: MpcTransport>(
                 }
             }
             return Ok(Some(Winner {
+                evaluated_slots,
                 slot: d.batch.slot_indices[win_i],
                 decision: Id::new(decision),
                 high: w1[win_i],
@@ -1122,7 +1133,7 @@ pub fn release_winner<T: MpcTransport>(
         Ok(CombinedThresholdSignature {
             signature: *signature,
             winning_slot: w.slot as usize,
-            evaluated_slots: w.slot as usize + 1,
+            evaluated_slots: w.evaluated_slots,
         })
     })
 }
@@ -1380,6 +1391,7 @@ fn release_mismatch_poisons_before_permit_or_io() {
     let c = sample_in_ball(&challenge);
     let root = Id::new(p.transcript());
     let winner = || Winner {
+        evaluated_slots: 1,
         slot: 0,
         decision: Id::new(session),
         checks_root: root,

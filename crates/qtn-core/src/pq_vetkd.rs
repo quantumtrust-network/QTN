@@ -15,7 +15,7 @@
 //! 2. **Zero Statistical Trapdoor Leakage (Schur-Complement Perturbation + `MP12` `SampleG`)**:
 //!    - Combines `MP12` §4.2 exact integer `SampleG` (`sigma_G = 150`) with a pre-factored `12 x 12`
 //!      Schur-complement ring perturbation `(p_0, p_1)` (`M_R = sigma_pre^2 I_{12} - sigma_G^2 (1 + alpha) R R^*`,
-//!      `sigma_pre = 50,000, beta_sk = 300,000`) so `Cov(sk_id) = sigma_pre^2 I_{42}` is spherical
+//!      `sigma_pre = 150,000, beta_sk = 1,125,000`) so `Cov(sk_id) = sigma_pre^2 I_{42}` is spherical
 //!      and statistically independent of `R`.
 //! 3. **Dynamic `t-of-n` & Arbitrary `NodeId` (`1..=u32::MAX`, including `NodeId > 20`)**:
 //!    - Zero `9-of-13` or `NodeId <= 13` caps; cross-epoch linear trapdoor resharing preserves
@@ -1956,6 +1956,27 @@ pub struct VetKdIbeMasterPublicKeyV3 {
 pub type PqVetKdMasterPublicKey = VetKdIbeMasterPublicKeyV3;
 
 impl VetKdIbeMasterPublicKeyV3 {
+    /// Bind quorum metadata to a proven epoch without changing the identity of
+    /// the public encryption key. Genesis parameters still describe old receipts.
+    pub fn for_epoch(
+        &self,
+        state: &crate::committee::CommitteeEpochState,
+    ) -> Result<std::borrow::Cow<'_, Self>, String> {
+        let n = state.members.len();
+        if state.key_slot != crate::committee::ThresholdKeySlot::VetKd
+            || !(2..=n.min(MAX_VETKD_THRESHOLD)).contains(&state.threshold)
+        {
+            return Err("invalid vetKD committee".into());
+        }
+        if (self.threshold, self.num_parties) == (state.threshold, n) {
+            return Ok(std::borrow::Cow::Borrowed(self));
+        }
+        let mut current = self.clone();
+        current.threshold = state.threshold;
+        current.num_parties = n;
+        Ok(std::borrow::Cow::Owned(current))
+    }
+
     /// Validates `version == 3`, `b_packed` length & canonical `Q_MP12` limbs, and `mpk_digest`
     /// identically on both cold and warm cache paths (`V11`).
     pub fn validate(&self) -> Result<(), String> {
@@ -2038,6 +2059,20 @@ impl VetKdIdentityScope {
     /// Returns the canonical scope string bound to [`crate::chain_kernel::DEFAULT_CHAIN_ID`].
     pub fn canonical_scope_string(&self) -> String {
         self.canonical_scope_for_chain(crate::chain_kernel::DEFAULT_CHAIN_ID)
+    }
+
+    /// Canonical input for both offline encryption and on-chain extraction.
+    pub fn extraction_input<'a>(
+        &self,
+        chain_id: &str,
+        suffix: &'a str,
+    ) -> Result<(String, &'a str), String> {
+        let identity = normalize_vetkd_sub_identity(self, suffix);
+        crate::chain_kernel::validate_vetkd_identity_suffix(identity)?;
+        Ok((
+            vetkd_bind_chain_scope(chain_id, &self.unscoped_tag_string())?,
+            identity,
+        ))
     }
 
     pub fn scope_digest_for_chain(&self, chain_id: &str) -> [u8; 32] {
@@ -5086,7 +5121,7 @@ impl Drop for PersistedReplicaVetKdVaultV3 {
     }
 }
 
-const MAX_VETKD_VAULT_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_VETKD_VAULT_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Cbor)]
 struct PersistedPerturbSlotV3 {
@@ -5458,6 +5493,12 @@ pub fn replenish_vetkd_perturbation_pool_dev<R: Rng>(
 /// Serializes a Module-MP12 [`ReplicaVetKdShare`] directly into a zeroizing canonical RFC 8949
 /// CBOR binary payload for `SignerVaultData::vetkd_mp12_payload` (vault format v23, `Z04`/`Z07`).
 pub fn replica_vetkd_share_to_vault_bytes(rep: &ReplicaVetKdShare) -> Zeroizing<Vec<u8>> {
+    try_replica_vetkd_share_to_vault_bytes(rep).expect("recoverable vetKD vault")
+}
+
+pub fn try_replica_vetkd_share_to_vault_bytes(
+    rep: &ReplicaVetKdShare,
+) -> Result<Zeroizing<Vec<u8>>, String> {
     let mut r_polys = Vec::with_capacity(VETKD_M0_MP12 * VETKD_M1_MP12);
     for l in 0..VETKD_M0_MP12 {
         for n in 0..VETKD_M1_MP12 {
@@ -5495,9 +5536,7 @@ pub fn replica_vetkd_share_to_vault_bytes(rep: &ReplicaVetKdShare) -> Zeroizing<
     }
     let mut pool_slots = Vec::with_capacity(all_sids.len());
     for sid in all_sids {
-        let slot = rep
-            .load_slot_clone(sid)
-            .expect("load ReplicaVetKdShare slot for vault encode");
+        let slot = rep.load_slot_clone(sid)?;
         pool_slots.push(encode_persisted_slot_v3(&slot));
     }
 
@@ -5510,9 +5549,11 @@ pub fn replica_vetkd_share_to_vault_bytes(rep: &ReplicaVetKdShare) -> Zeroizing<
         pool_slots,
         rho_a: rep.mpk.rho_a,
     };
-    Zeroizing::new(
-        cbor2::to_canonical_vec(&persisted).expect("encode ReplicaVetKdShare vault bytes"),
-    )
+    let bytes = Zeroizing::new(cbor2::to_canonical_vec(&persisted).map_err(|e| e.to_string())?);
+    if bytes.len() > MAX_VETKD_VAULT_BYTES {
+        return Err("INVALID_VETKD_VAULT_BYTE_LEN".into());
+    }
+    Ok(bytes)
 }
 
 #[allow(clippy::type_complexity)]
@@ -7143,7 +7184,7 @@ pub fn aggregate_encrypted_vetkd_shares(
 
 /// Decrypts an [`AggregatedEncryptedVetKdShare`] using `tsk`, recovers `sk_id ∈ R^{42}`, and
 /// executes the 0-STARK algebraic self-check `[A_0 | B] * sk_id ≡ H_id (mod Q_MP12)` +
-/// `||sk_id||_∞ <= 300,000` before returning the reusable offline [`VetKdDerivedIdentityKeyV3`].
+/// `||sk_id||_∞ <= 1,125,000` before returning the reusable offline [`VetKdDerivedIdentityKeyV3`].
 pub fn client_recover_and_verify_identity_key(
     mpk: &VetKdIbeMasterPublicKeyV3,
     tsk: &PqTransportSecretKey,
@@ -7459,13 +7500,27 @@ pub fn vetkd_ibe_encrypt_scoped<R: Rng>(
     plaintext: &[u8],
     rng: &mut R,
 ) -> VetKdIbeCiphertextV3 {
-    vetkd_ibe_encrypt(
+    try_vetkd_ibe_encrypt_scoped(
         mpk,
-        &scope.canonical_scope_string(),
+        crate::chain_kernel::DEFAULT_CHAIN_ID,
+        scope,
         sub_identity,
         plaintext,
         rng,
     )
+    .expect("valid default-chain scoped vetKD encryption input")
+}
+
+pub fn try_vetkd_ibe_encrypt_scoped<R: Rng>(
+    mpk: &VetKdIbeMasterPublicKeyV3,
+    chain_id: &str,
+    scope: &VetKdIdentityScope,
+    suffix: &str,
+    plaintext: &[u8],
+    rng: &mut R,
+) -> Result<VetKdIbeCiphertextV3, String> {
+    let (scope, identity) = scope.extraction_input(chain_id, suffix)?;
+    try_vetkd_ibe_encrypt(mpk, &scope, identity, plaintext, rng)
 }
 
 /// Client-side key recovery helper scoped directly to a [`VetKdIdentityScope`] + `sub_identity`.
@@ -7476,13 +7531,41 @@ pub fn client_recover_scoped_identity_key(
     sub_identity: &str,
     agg: &AggregatedEncryptedVetKdShare,
 ) -> Result<VetKdDerivedIdentityKeyV3, String> {
-    client_recover_and_verify_identity_key(
+    client_recover_scoped_identity_key_for_chain(
         mpk,
         tsk,
-        &scope.canonical_scope_string(),
+        crate::chain_kernel::DEFAULT_CHAIN_ID,
+        scope,
         sub_identity,
         agg,
     )
+}
+
+pub fn client_recover_scoped_identity_key_for_chain(
+    mpk: &VetKdIbeMasterPublicKeyV3,
+    tsk: &PqTransportSecretKey,
+    chain_id: &str,
+    scope: &VetKdIdentityScope,
+    suffix: &str,
+    agg: &AggregatedEncryptedVetKdShare,
+) -> Result<VetKdDerivedIdentityKeyV3, String> {
+    let (scope, identity) = scope.extraction_input(chain_id, suffix)?;
+    client_recover_and_verify_identity_key(mpk, tsk, &scope, identity, agg)
+}
+
+#[test]
+fn scoped_extraction_inputs_match_gateway() {
+    let s = VetKdIdentityScope::TimeLockUnixSec {
+        unlock_unix_secs: 42,
+    };
+    assert_eq!(
+        s.extraction_input("custom", "").unwrap(),
+        ("chain:custom|timelock-utc:42".into(), "public")
+    );
+    assert!(s.extraction_input("custom", &"a".repeat(128)).is_ok());
+    assert!(s.extraction_input("custom", &"a".repeat(129)).is_err());
+    assert!(s.extraction_input("custom", "a b").is_err());
+    assert!(s.extraction_input("a|b", "ok").is_err());
 }
 
 /// One-shot convenience helper: recovers and algebraically verifies `sk_id` from `agg`, then

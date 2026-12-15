@@ -31,9 +31,9 @@ Every `PQ-vetKD` identity belongs to one of five strongly-typed on-chain authori
 
 | Scope Variant | Canonical Identity Prefix | Who Can Encrypt? | Who Can Extract the Decryption Key? | Everyday Use Cases |
 | :--- | :--- | :--- | :--- | :--- |
-| **`AccountPrivate`** | `"self:<AccountId>"` + `sub_identity` | Anyone offline with `MPK` (usually the account owner across devices) | **Only `owner`**, proven via a Passkey (`COSE_Sign1`) or account transaction (including after guardian social recovery) | Passkey-recoverable app vaults, cross-device E2EE database keys, deterministic agent sub-keys |
-| **`VerifiedDomain`** | `"dacme:<identity_uri>"` | Anyone offline with `MPK` knowing the target domain or agent URI | **Only the account proving live `dACME` DNS / `IdentityRegistry` ownership** of that domain or URI | Bootstrapping secrets to a server or AI agent (`agent://...`, `https://...`) before its first boot |
-| **`TimeLock`** | `"timelock:<unlock_height>"` + `sub_identity` | Anyone offline with `MPK` | **Nobody** before `height < unlock_height`; **anyone permissionlessly** once `height >= unlock_height` | Height-locked sealed-bid auctions, scheduled disclosures, dead-man switches |
+| **`AccountPrivate`** | `"chain:<chain_id>\|self:<AccountId>"` + `sub_identity` | Anyone offline with `MPK` (usually the account owner across devices) | **Only `owner`**, proven via a Passkey (`COSE_Sign1`) or account transaction (including after guardian social recovery) | Passkey-recoverable app vaults, cross-device E2EE database keys, deterministic agent sub-keys |
+| **`VerifiedDomain`** | `"chain:<chain_id>\|dacme:<identity_uri>"` | Anyone offline with `MPK` knowing the target domain or agent URI | **Only the account proving live `dACME` DNS / `IdentityRegistry` ownership** of that domain or URI | Bootstrapping secrets to a server or AI agent (`agent://...`, `https://...`) before its first boot |
+| **`TimeLock`** | `"chain:<chain_id>\|timelock:<unlock_height>"` + `sub_identity` | Anyone offline with `MPK` | **Nobody** before `height < unlock_height`; **anyone permissionlessly** once `height >= unlock_height` | Height-locked sealed-bid auctions, scheduled disclosures, dead-man switches |
 | **`TimeLockUnixSec`** | `"chain:<chain_id>\|timelock-utc:<secs>"` (default sub-identity `"public"`) | Anyone offline with `MPK` for any future Unix UTC timestamp (`0 Gas`) | **Nobody** before BFT finalized clock reaches `unlock_unix_secs * 1000` (`HTTP 425 Too Early`); **anyone permissionlessly** thereafter (first `--public-tpk` extraction writes once into `NS_BEACON` as a `29,568 B` 22-bit packed lattice payload; `GET /chain/timelock/utc/{secs}` serves JSON with `Cache-Control: public, max-age=60` + `Vary: Accept`, and raw CBOR `?format=cbor` with `Cache-Control: public, max-age=31536000, immutable`) | Post-quantum `tlock`, embargoed CVE/press releases, sealed governance ballots, UTC-scheduled decryption |
 | **`BeaconRound`** | `"chain:<chain_id>\|beacon-round:<round>"` (default sub-identity `"seed"`) | Certified L1 validators (`beacon_l1_validators`, `>= 10 QTN` bond) submitting encrypted 32 B entropy seeds to `NS_BEACON_BUF` | **Consensus-only (`0 Gas` automatic syscall)** using deterministic public transport keypair `tpk_pub` (`derive_public_transport_keypair`); direct user transactions are rejected (`VETKD_RESERVED_BEACON_SCOPE`) | Subset-invariant post-quantum randomness beacon (`StrongBeacon`) |
 
@@ -81,7 +81,7 @@ Because $\mathbf{u}_{\mathsf{id}}$ can be computed from the identity string alon
 
 - Using **Dual-Regev Fujisaki-Okamoto (`FO`) IND-CCA2** encryption (`crates/qtn-core/src/pq_vetkd.rs`), the sender encapsulates a `256-bit` symmetric key to `(MPK, u_id)` and encrypts the payload with authenticated symmetric encryption.
 - **No client STARK proof is required**: FO re-encryption during decryption automatically rejects malformed ciphertexts with full IND-CCA2 security.
-- Measured on Apple Silicon (`--release`), offline encryption takes **~30 µs** with pre-expanded `ValidatedMpk` (~131 µs cold) and produces a `40,656-byte` post-quantum ciphertext header (or `80 bytes` per subsequent message when paired with `vetkd_seal_session_key` + `VetKdSymmetricRatchet`).
+- Measured on Apple Silicon (`--release`), offline encryption takes **~30 µs** with pre-expanded `ValidatedMpk` (~131 µs cold) and produces 40,592 bytes of compact overhead (40,576-byte KEM plus a 16-byte tag), totaling 40,656 bytes for a 64-byte message (or `80 bytes` per subsequent message when paired with `vetkd_seal_session_key` + `VetKdSymmetricRatchet`).
 
 ### 3.3 Optimistic 1-Round Blinded Extraction & Dispute-Only `KoalaBear` STARK
 
@@ -100,7 +100,7 @@ When the receiver downloads the aggregated ciphertext and decrypts it locally wi
 1. **Exact algebraic match**: $[A_0 \mid B] \cdot \mathbf{sk}_{\mathsf{id}} \equiv \mathbf{u}_{\mathsf{id}} \pmod Q$
 2. **Calibrated norm bounds**: $\|\mathbf{sk}_{\mathsf{id}}\|_\infty \le 1{,}125{,}000$ ($7.5\sigma$) and Euclidean norm $\|\mathbf{sk}_{\mathsf{id}}\|_2^2 \le 268{,}335{,}000{,}000{,}000$ (`VETKD_MAX_SK_L2_SQ`)
 
-If both pass, $\mathbf{sk}_{\mathsf{id}}$ is mathematically guaranteed to decrypt every FO-IBE ciphertext ever created for that identity — completely offline, in **~34 µs** per message, forever. For public broadcast scopes (`BeaconRound` and public `TimeLockUnixSec` archival), `derive_public_transport_keypair(chain_id, scope, identity)` deterministically derives `(tpk_pub, tsk_pub)` from public inputs so every L1 node can unblind and verify the exact same `AggregatedEncryptedVetKdShare` without modifying any L2 `qtn-signer` vault or `VetKdExtractShareAir` circuit, and `PackedVetKdIdentityKeyV3` packs the 42-polynomial key in 22-bit offset-binary (`29,568 B` raw lattice payload).
+After verification the key is reusable offline for the same MPK, chain and identity. Each ciphertext still requires FO re-encryption and authentication checks. Section 7 discusses failure probabilities and parameter assumptions. For public broadcast scopes (`BeaconRound` and public `TimeLockUnixSec` archival), `derive_public_transport_keypair(chain_id, scope, identity)` deterministically derives `(tpk_pub, tsk_pub)` from public inputs so every L1 node can unblind and verify the exact same `AggregatedEncryptedVetKdShare` without modifying any L2 `qtn-signer` vault or `VetKdExtractShareAir` circuit, and `PackedVetKdIdentityKeyV3` packs the 42-polynomial key in 22-bit offset-binary (`29,568 B` raw lattice payload).
 
 ---
 
@@ -115,6 +115,10 @@ In QuantumTrust:
 
 ---
 
+One round describes the user request and receipt. Internally, nine holders perform about 155 synchronized exchanges when the first random-bit batch suffices. Larger quorums split work within a 16 MiB scalar budget per round, with a distinct signed round for each chunk. Include head and proof requests, transport and finality in end-to-end timing. Ordinary API encryption/decryption pair timings and pre-expanded single-operation timings measure different work. JSON and CBOR add framing overhead.
+
+The public `rho_a`, `b_packed` and `mpk_digest` stay fixed. Extraction uses the proven epoch’s `threshold` and `num_parties`. Retain the corresponding epoch parameters for historical receipts. With offline `--mpk`, pass `--chain-id` for a custom chain. An empty UTC suffix becomes `public`. Other suffixes are 1–128 bytes from `[A-Za-z0-9._:/@+-]`. The chain-aware helpers are `try_vetkd_ibe_encrypt_scoped` and `client_recover_scoped_identity_key_for_chain`. [Pool replenishment](threshold-protocol-21.md#pool-replenish) must fit a recoverable epoch snapshot.
+
 ## 5. Key Parameters & Performance Summary
 
 | Parameter / Metric | Value in `qtn` | Notes |
@@ -122,7 +126,7 @@ In QuantumTrust:
 | **Lattice Construction** | Module-MP12 Gadget Trapdoor + Dual-Regev FO-IBE | Ring $R_Q = \mathbb{Z}_Q[X]/(X^{256}+1)$, $Q = 2^{30}-2^{18}+1 < p_{\text{KB}}$ |
 | **Dimensions & Bounds** | $(k, m_0, m_1) = (6, 12, 30)$, $b=64, \ell=5$ | $\mathbf{sk}_{\mathsf{id}} = 42$ polys (`29,568 B` 22-bit packed `PackedVetKdIdentityKeyV3` payload) · $\sigma_G = 150, \sigma_{\text{pre}} = 150{,}000, \beta_{\text{sk}} = 1{,}125{,}000$ (`sample_g_draws = 1` oblivious `SampleG`) |
 | **Lattice Security (Core-SVP)** | `148.0b` / `134.4b` MPK & FO-IBE · `188.3b` / `170.9b` dense `tpk` | Master public key, FO-IBE ciphertext & dense ternary `RLWE-2048` transport blinding |
-| **Offline Sender Encryption** | **~30 µs** (`ValidatedMpk`) / ~131 µs (cold) | `40,656 B` header (`80 B`/msg via `VetKdSymmetricRatchet`) · `0 Gas` · `0 RPC` · `0` client STARK (sender-side only; online extraction adds MPC + L1 finality latency) |
+| **Offline Sender Encryption** | **~30 µs** (`ValidatedMpk`) / ~131 µs (cold) | `40,592 B + plaintext length` (`80 B`/msg via `VetKdSymmetricRatchet`) · `0 Gas` · `0 RPC` · `0` client STARK (sender-side only; online extraction adds MPC + L1 finality latency) |
 | **Dispute Proof (`VetKdExtractShareAir`)** | `112 cols × 4,096 rows` (`KoalaBear` deg-5, `58` FRI queries) | `0` STARKs on optimistic happy path; **`131.70-bit` Proven Johnson-Bound** (`134.12-bit` conjectured) on dispute |
 | **Extraction Cost & Query Cap** | `50 Gas` (`10 Gas` per finalized failed attempt) | `2^20` extractions per master key; unlimited offline decrypts thereafter (**~34 µs**) |
 

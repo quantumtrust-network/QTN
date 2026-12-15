@@ -10857,12 +10857,7 @@ impl QuantumTrustChain {
                         committee.is_none()
                             || (slot == ThresholdKeySlot::VetKd && accounting.master.retired)
                     } else if let Some(crl) = &e.crl {
-                        let entries = crate::orders::CrlOrder::entries_at(
-                            &staged_smt,
-                            &crl.issuer_ski,
-                            e.context.enqueued_height,
-                        )?;
-                        crl_tbs = crl.reconstruct(&entries).ok();
+                        crl_tbs = staged_smt.frozen_crl_tbs(crl, e.context.enqueued_height)?;
                         crl_tbs.is_none()
                             || committee.is_none_or(|c| {
                                 qtn_zk::threshold::hash("IssuerKey", &c.public_key_bytes).ok()
@@ -10993,13 +10988,12 @@ impl QuantumTrustChain {
                                 }
                             }
                             let rec = if let Some(t) = &e.self_test {
-                                call.finish_test(
-                                    t,
-                                    &mut accounting,
-                                    &self.vetkd_mpk,
-                                    new_height,
-                                    action,
-                                )?
+                                let master = if slot == ThresholdKeySlot::VetKd {
+                                    self.vetkd_mpk.for_epoch(state)?
+                                } else {
+                                    std::borrow::Cow::Borrowed(&self.vetkd_mpk)
+                                };
+                                call.finish_test(t, &mut accounting, &master, new_height, action)?
                             } else {
                                 rec
                             };
@@ -11406,6 +11400,15 @@ impl QuantumTrustChain {
                         },
                     ) = (call, &rec)
                     {
+                        let master = if simplex {
+                            self.vetkd_mpk.for_epoch(
+                                staged_committee_epochs
+                                    .get(&ThresholdKeySlot::VetKd)
+                                    .ok_or("missing vetKD epoch")?,
+                            )?
+                        } else {
+                            std::borrow::Cow::Borrowed(&self.vetkd_mpk)
+                        };
                         let beacon_round = execution
                             .as_ref()
                             .and_then(|e| e.beacon_round)
@@ -11441,33 +11444,36 @@ impl QuantumTrustChain {
                                         .into(),
                                 );
                             }
-                            let sk_beacon = match crate::pq_vetkd::client_recover_and_verify_identity_key(
-                                &self.vetkd_mpk,
-                                &pub_tsk,
-                                enforced_scope,
-                                identity,
-                                aggregated_share,
-                            ) {
-                                Ok(sk) => sk,
-                                Err(e) if !simplex => {
-                                    // `R2-VK-02`: Single-host fallback degrades cleanly to `SyscallFailed`
-                                    // instead of aborting block production on a poisoned share.
-                                    staged_active_round_start_height = new_height;
-                                    staged_active_round_start_slot = effective_slot;
-                                    delivered_receipts.push(ThresholdSyscallReceipt::SyscallFailed {
-                                        debited_account: call.caller_account(),
-                                        call_id: call.call_id(),
-                                        completed_height: new_height,
-                                        caller_account: call.caller_account(),
-                                        error: truncate_error(&format!(
-                                            "STRONG_BEACON_KEY_RECOVERY_FAILED: {e}"
-                                        )),
-                                        refunded_gas: 0,
-                                    });
-                                    continue;
-                                }
-                                Err(e) => return Err(e),
-                            };
+                            let sk_beacon =
+                                match crate::pq_vetkd::client_recover_and_verify_identity_key(
+                                    &master,
+                                    &pub_tsk,
+                                    enforced_scope,
+                                    identity,
+                                    aggregated_share,
+                                ) {
+                                    Ok(sk) => sk,
+                                    Err(e) if !simplex => {
+                                        // `R2-VK-02`: Single-host fallback degrades cleanly to `SyscallFailed`
+                                        // instead of aborting block production on a poisoned share.
+                                        staged_active_round_start_height = new_height;
+                                        staged_active_round_start_slot = effective_slot;
+                                        delivered_receipts.push(
+                                            ThresholdSyscallReceipt::SyscallFailed {
+                                                debited_account: call.caller_account(),
+                                                call_id: call.call_id(),
+                                                completed_height: new_height,
+                                                caller_account: call.caller_account(),
+                                                error: truncate_error(&format!(
+                                                    "STRONG_BEACON_KEY_RECOVERY_FAILED: {e}"
+                                                )),
+                                                refunded_gas: 0,
+                                            },
+                                        );
+                                        continue;
+                                    }
+                                    Err(e) => return Err(e),
+                                };
                             let sk_digest = sk_beacon.canonical_sk_digest()?;
                             let enqueued_h = call.enqueued_height();
                             let round_commits: Vec<BeaconSeedCommitmentRecord> =
@@ -11613,7 +11619,7 @@ impl QuantumTrustChain {
                                     let tl_key = timelock_utc_state_key(unlock_unix_secs);
                                     if !staged_beacon_entries.contains_key(&tl_key) {
                                         let sk_tl = match crate::pq_vetkd::client_recover_and_verify_identity_key(
-                                            &self.vetkd_mpk,
+                                            &master,
                                             &pub_tsk,
                                             enforced_scope,
                                             identity,
@@ -11769,15 +11775,14 @@ impl QuantumTrustChain {
                     };
                     let ski = crate::x509::compute_ski_20(pk);
                     let now = timestamp_unix_ms / 1000;
-                    let entries = crate::orders::CrlOrder::entries(&staged_smt, &ski)?;
-                    let version = crate::orders::CrlOrder::version(&entries)?;
                     let old = accounting.crls.get(&slot);
-                    if old.is_some_and(|v| {
-                        v.revocations == version
-                            && now.saturating_sub(v.issued) < crate::orders::CRL_LIFETIME / 2
-                    }) {
+                    let recent = old
+                        .filter(|v| now.saturating_sub(v.issued) < crate::orders::CRL_LIFETIME / 2);
+                    let Some(entries) =
+                        staged_smt.crl_entries_if_changed(&ski, recent.map(|v| v.revocations))?
+                    else {
                         continue;
-                    }
+                    };
                     let Some(number) = old.map_or(0, |v| v.number).checked_add(1) else {
                         continue;
                     };

@@ -14,6 +14,10 @@ use sha3::{Digest, Sha3_256};
 use zeroize::Zeroize;
 
 pub const VERSION: u8 = 21;
+// Protocol 21 uses the low version nibble in QSSU's 20-bit metadata.
+// Preserve the original release encoding. Revisit this layout on a version bump.
+const _: () = assert!(VERSION == 21);
+const DELIVERY_VERSION: u32 = (VERSION & 0x0f) as u32;
 pub const SLOTS: usize = 16;
 pub const MASKS: usize = 6;
 pub const MAX_PROOF: usize = 2 * 1024 * 1024;
@@ -89,7 +93,7 @@ impl Position {
                 return Ok(encode_header_8(
                     ascii_tag4(b"QSSU"),
                     self.slot,
-                    ((VERSION as u32) << 16) | (j & 0xFFFF),
+                    (DELIVERY_VERSION << 16) | j,
                     self.epoch,
                     self.bundle,
                     self.sender,
@@ -532,6 +536,13 @@ mod tests {
         }
         .header(Block::Nonce(0))
         .is_ok());
+        use p3_field::PrimeField32;
+        for j in [1, 256, 65535] {
+            let h = p.header(Block::Delivery(15, j)).unwrap();
+            assert_eq!(h[1].as_canonical_u32(), 0x15_0000 | j);
+            assert_eq!(h[7].as_canonical_u32(), (16 << 16) | 15);
+        }
+        assert!(p.header(Block::Delivery(0, 65536)).is_err());
         assert!(p.header(Block::Delivery(16, 1)).is_err());
         assert_eq!(batch_slots(1, 4, 3).unwrap(), vec![12, 13, 14, 15]);
         assert_eq!(batch_slots(2, 8, 1).unwrap(), vec![8, 9, 10, 11, 12, 13, 14, 15]);

@@ -74,12 +74,9 @@ impl<E: Context> IsolatedSignerVault<E> {
     ) -> Result<(Hash, MlDsa65PrivateKey), String> {
         let id = self.data.node_id;
         let key = MlDsa65PrivateKey::from_seed_bytes(*self.data.auth_sk_seed);
-        if self
-            .data
-            .offline
-            .as_ref()
-            .is_some_and(|v| v.chain != chain || v.key_id != key_id)
-        {
+        if self.data.offline.as_ref().is_some_and(|v| {
+            v.chain != chain || v.key_id != key_id || v.threshold() != state.threshold
+        }) {
             return Err("foreign DKG material".into());
         }
         if !member.active
@@ -90,7 +87,7 @@ impl<E: Context> IsolatedSignerVault<E> {
         {
             return Err("incorrect identity or action".into());
         }
-        let share = self.data.active_share_commitment()?;
+        let share = self.verified_commitment()?;
         if state.share_commitments.get(&id).map(|v| **v) != Some(share) {
             return Err("inactive share".into());
         }

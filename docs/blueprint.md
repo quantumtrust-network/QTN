@@ -204,6 +204,8 @@ Read this before relying on the threshold claims above:
 
 ## 5. Honest Prototype Boundaries & Mainnet Roadmap
 
+Local workers use canonical CBOR. See the [holder interface](api-reference.md#63-local-holder-interface) for the five integer keys of `IssuerJob` and the order and decision fields of `CancelVetKd`. Optional stored transcript key 8 carries the rotation threshold. The 20-bit QSSU metadata combines the low version nibble with a 16-bit recipient.
+
 | Component | Current Multi-Host Testnet & Simulator State | Mainnet Prerequisite |
 | :--- | :--- | :--- |
 | **BFT Consensus Engine** | Multi-host `qtn-validator` over Commonware `simplex` + attributable FIPS 204 `ML-DSA-65` votes (plus in-process `FastConsensusPlane` in `qtn-core --serve --dev-single-host-direct-sign --dev`) | Cross-region WAN incentivized testnet soak + external consensus audit |

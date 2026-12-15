@@ -204,6 +204,8 @@ $$\text{外部真实付费流入（法币 / USDC} \rightarrow \text{QTN 买入�
 
 ## 5. 原型边界与主网演进路线图
 
+本地 worker 输入使用规范 CBOR。`IssuerJob` 的 5 个整数键和 `CancelVetKd` 的订单、决策字段见[接口定义](api-reference.md#63-local-holder-interface)。签名转录的可选键 8 记录换届门限，QSSU 交付头的 20 位元数据分配给版本低 4 位和接收方 16 位。
+
 | 模块 | 当前多机测试网与模拟器现状 | 主网上线前置条件 |
 | :--- | :--- | :--- |
 | **BFT 共识引擎** | 多机 `qtn-validator` 基于 Commonware `simplex` + 可归因 FIPS 204 `ML-DSA-65` 投票（另有单机模拟器 `FastConsensusPlane`） | 跨地域广域网激励测试网压测 + 外部独立共识审计 |

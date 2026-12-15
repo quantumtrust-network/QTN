@@ -68,7 +68,7 @@ flowchart TB
 | 证书形态 | ACME 获取方式 | 证明字段（`id-alg-mtcProof`）里装了什么 | 体积与验签耗时 | 适用时机 |
 | :--- | :--- | :--- | :--- | :--- |
 | **1. Standalone MTC（独立自包含证书）** | 订单 `finalize` 完成后访问 `GET /acme/cert/{id}` **秒级立即返回**（`200 OK`），响应头附带 `Link: <.../acme/cert/{id}/landmark>; rel="acme-optional-alternate"` | 通向当前最新树头的默克尔路径 **+** `CA + >= 2` 家独立镜像共签者在 `"subtree/v1\n\0"` 上的 `ML-DSA` 共签 | 完整 DER 约 `10.3–12.3 KB`（依然显著小于传统后量子多级签名链 + SCT！） | **第 0 秒即刻上线**：新业务启动无需等待任何地标周期 |
-| **2. Landmark-Relative MTC（0 签名地标相对证书）** | 后台轮询 `GET /acme/cert/{id}/landmark`：地标未覆盖前返回 `202 Accepted` + `Retry-After`；一旦地标推进覆盖该叶子，立即返回 `200 OK` PEM | **0 个签名！** 仅含地标区间 `(0, landmark_size)` + 若干个 32 字节 SHA-256 兄弟哈希 | 证明仅 **`~300–812 B`（`< 1 KB`）** · 完整证书 DER **`~2.4 KB`** · 验签 **`~1.69 µs`** | **稳态极致性能**：ACME 客户端拿到 `200 OK` 后在后台热替换，享受亚千字节极速握手 |
+| **2. Landmark-Relative MTC（0 签名地标相对证书）** | 后台轮询 `GET /acme/cert/{id}/landmark`：地标未覆盖前返回 `202 Accepted` + `Retry-After`；一旦地标推进覆盖该叶子，立即返回 `200 OK` PEM | **0 个签名！** 仅含覆盖目标叶子的左或右子树区间 `[start, end)` + 若干个 32 字节 SHA-256 兄弟哈希 | 证明仅 **`~300–812 B`（`< 1 KB`）** · 完整证书 DER **`~2.4 KB`** · 验签 **`~1.69 µs`** | **稳态极致性能**：ACME 客户端拿到 `200 OK` 后在后台热替换，享受亚千字节极速握手 |
 
 ---
 
@@ -98,7 +98,7 @@ $$\text{serial} = (\text{log\_number} \ll 48) \;\mid\; \text{leaf\_index} \quad 
   - `/mtc/{track}/{log_no}/tile/entries/{index...}`
 - 任何普通对象存储（S3 / R2）、Nginx 或静态 CDN 都能以接近零成本镜像全网证书透明树。
 - **多机磁盘瓦片持久化与 `O(Δ)` 零拷贝回滚**：在多机 `qtn-validator` 节点中，内存链以 `frontier_only` 模式运行（内存仅保留 `O(log N)` 前沿哈希），完整叶子条目与高度-8 瓦片全部直落 `QtnStorageEngine.mtc_tiles`（`MtcTiledLogStore`），配合投机批 `O(Δ)` 回滚与多机显式检查点发布接口（`POST /rpc/mtc/{track}/publish-checkpoint`）。
-- **$O(1)$ 零写放大过期代际裁剪**：由于证书都是短期证书（$\le 47$ 天），当某一代 `log_number` 内的所有证书全部自然过期后，节点只需在文件系统层面 **$O(1)$ 整目录删除**该退役代际的旧瓦片，并在元数据中记录带签名的 `RetiredSerialRange`，既永久释放磁盘空间，又彻底封死旧代际过期证书重放。
+- **按代退休**。Track A 最长 47 天，Track B 最长 90 天。旧代次在 `now_unix > max_not_after_unix` 后才可退休。先持久化退休区间并移出服务目录，再后台删除，重启时重试。清理成本取决于目录和文件数量。历史日志有独立的保留周期。正常投机回滚按增量处理，磁盘截断仍需按瓦片流式扫描保留前缀。
 
 ### 4.3 RFC 9925 无签名 MTC CA 信任锚
 
@@ -146,20 +146,24 @@ cargo run --release -p qtn-cli -- mtc cosigners --track track-a --out /tmp/track
 cargo run --release -p qtn-cli -- mtc checkpoint --track track-a --log 1
 cargo run --release -p qtn-cli -- mtc landmarks --track track-a --log 1
 
-# 4. 导出示例 MTC 证书产物（至 certs_out/）并运行 12 步时钟锚定离线验证器
-cargo run --release -p qtn-core
-cargo run --release -p qtn-cli -- mtc-verify \
-  --cert certs_out/mtc_standalone.pem \
-  --ca /tmp/track_a_ca.pem \
-  --cosigners /tmp/track_a_cosigners.json
+# 4. 用该网关已签发的证书导出验证材料。CA 和镜像公钥需事先独立核对。
+qtn-cli mtc-verify --cert issued.pem --ca /tmp/track_a_ca.pem \
+  --cosigners /tmp/track_a_cosigners.json --save-evidence /tmp/issued.json
+qtn-cli mtc-verify --cert issued.pem --ca /tmp/track_a_ca.pem \
+  --cosigners /tmp/track_a_cosigners.json --evidence /tmp/issued.json \
+  --url http://127.0.0.1:1
 ```
+
+`--evidence` 全程离线，仍校验签名、当前时间与撤销状态的新鲜度。材料过期后须重新导出。Standalone 只需要撤销状态，Landmark 还保存同代签名检查点及目标区间的一致性证明。原始 `mtc landmarks --out` 保存 C2SP 文本，`--landmarks-file` 读取带证明的 JSON。双轨缺省日志号为 1 和 32769，轮换后用 `--log` 指定代次。
+
+多机部署由日志运营方收集镜像签名并调用验证节点的发布接口。需要同步分配地标时加 `?landmark=1`。若返回 `CHECKPOINT_COMMITTED_LANDMARK_PENDING`，检查点已提交，重投相同请求即可补办。部署时核对 ACME 端与瓦片端的轨道、代次、树大小及根。
 
 ### 核心代码模块地图
 
 | 代码路径 | 职责说明 |
 | :--- | :--- |
 | [`crates/qtn-core/src/mtc_plants/`](../crates/qtn-core/src/mtc_plants/) | IETF PLANTS 核心实现：`TrustAnchorId`、`MTCLogEntry`、RFC 9925 无签名 CA 构造器、Standalone 与 Landmark-Relative `id-alg-mtcProof` X.509 编码器、高度-8 瓦片树算法以及 12 步离线验证器 `verify.rs` |
-| [`crates/qtn-node/src/mtc_tiled_store.rs`](../crates/qtn-node/src/mtc_tiled_store.rs) | 持久化双轨 `C2SP tlog-tiles` 存储引擎（`8,192 B` 不可变瓦片）、`MtcDualTrackFrontier` 投机承诺、多代际日志轮换与 $O(1)$ 退役目录裁剪 |
+| [`crates/qtn-node/src/mtc_tiled_store.rs`](../crates/qtn-node/src/mtc_tiled_store.rs) | 持久化双轨 `C2SP tlog-tiles` 存储引擎（`8,192 B` 不可变瓦片）、`MtcDualTrackFrontier` 投机承诺、多代际日志轮换与 后台退役目录清理 |
 | [`crates/qtn-core/src/acme_server.rs`](../crates/qtn-core/src/acme_server.rs) | 标准 RFC 8555 ACME v2 网关路由、`202 -> 200` `/acme/cert/{id}/landmark` 升级轮询、`/mtc/{track}/{log_no}/*` 静态瓦片服务与 CA 签名 `cosigners.json` 吊销状态源 |
 
 ---

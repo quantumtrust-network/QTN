@@ -7,7 +7,7 @@ This document describes the active development implementation of the Simplex thr
 ## Execution and authorization
 
 1. Submit a passkey transaction or a `GatewayOrder` containing a signed request. A different payer signs its own spend limit, request digest and expiration. ICA leaf issuance costs 120 Gas for 90 days or 80 for 7 days. Derivation costs 50. Revocation costs zero.
-2. The block assigns a call ID and a 150-slot deadline. X.509 serials bind chain, issuer key, proposer entropy and call ID. The DNS server profile requires a quorum for each SAN from the independent dACME registry. Signed-genesis attestations bind the observation time. CAA expires after 8 hours. `QTPR` proves the pending registration against the intermediate SMT root in the order. Current validity requires success and a separate status check.
+2. The block assigns a call ID and a 150-block deadline. X.509 serials bind chain, issuer key, proposer entropy and call ID. The DNS server profile requires a quorum for each SAN from the independent dACME registry. Signed-genesis attestations bind the observation time. CAA expires after 8 hours. `QTPR` proves the pending registration against the intermediate SMT root in the order. Current validity requires success and a separate status check.
 3. Simplex applies ordinary transactions before threshold commands and processes at most one command per old order, ordered by call ID. Revocation takes precedence over delivery. A valid receipt can settle on the last slot. A later block expires a skipped order. Failure or expiry returns the refundable balance once to the payer as `received_gas`. Each caller can have one pending vetKD order. Each finalized authorization costs 10 of the 50 prepaid Gas. A failed order refunds 50 before authorization, 40 after one use and zero after five. Success costs 50 in total. No QTN is redeemed.
 4. A holder checks 43 distinct fresh reports from the 64 pinned validators, verifies the finalized payload and its ancestry, and checks current state proofs under one root. A separate authorization is needed before opening a winner. Local deadlines stop new actions at the cutoff. The ledger validates delivery again.
 5. Signed-genesis CRL orders bind issuer, sorted revocations, update time and number. The list covers revocations through the enqueue height. Later revocations apply immediately and trigger the next list in the block that publishes this one. Canceled registrations retain serial and reason outside the CRL. The ICA and root use separate keys. Publishing a CRL requires a current lock and signature.
@@ -21,7 +21,7 @@ This document describes the active development implementation of the Simplex thr
 | vetKD | Each authorization consumes one master-key use, including aborted attempts. The limit is 2²⁰. Attempts 0–4 occupy the upper byte of the session ID. Signers verify `slot_id < capacity`, run active-secure oblivious `SampleG` (`mp12_mpc.rs`, `sample_g_draws = 1`), and release dense-ternary Ring-LWE transport-blinded shares (`0` STARKs on the optimistic happy path; `58`-query Proven Johnson-Bound `112 × 4,096` `VetKdExtractShareAir` invoked strictly on post-delivery challenge/dispute, `<= 384 KiB` streamed witness envelope), check 36 pair matches and produce the signed witness aggregate. L1 checks witness signatures and canonical coefficients. |
 | Attribution | Missing messages, sampling rejection and timeouts carry no penalty. Historical records bind signed headers, delivery replay, proof mismatches and pair disputes to the committee that acted. A pair dispute reveals only one session seed and a proof of its derivation. |
 
-The first attempt window is 30 slots. A finalized unanimous rejection renews the next batch for up to 30 slots within the existing order and authorization deadlines. The signer WAL uses 128-byte frames. A write or sync failure disables the vault. After recovery, incomplete reservations are spent. A successful activation invalidates older attempts. Reuse of a master public key preserves its usage counter.
+The first attempt window is 30 blocks. A finalized unanimous rejection renews the next batch for up to 30 blocks within the existing order and authorization deadlines. The signer WAL uses 128-byte frames. A write or sync failure disables the vault. After recovery, incomplete reservations are spent. A successful activation invalidates older attempts. Reuse of a master public key preserves its usage counter.
 
 ## Rules after review
 
@@ -105,6 +105,38 @@ Serial `--release` medians collected on an Apple M1 Pro (`aarch64-apple-darwin`,
 6. Use `Prepare` for each signing batch with the exact MPC group. `Allocate` checks all 16 local encrypted slots (`SLOTS = 16`). After `Send` and `Receive`, collect `ApproveLock` votes and wait for a finalized lock before `Evaluate`. `Release` requires unanimous opening votes. `Answer` checks a signed complaint and retained path for one recipient. Inventory, inbox and winner state are volatile. A restart discards them. `Discard` cannot undo durable barriers.
 
 Arithmetic sampling uses the [random-square method](https://www.daimi.au.dk/~ivan/mpc.pdf#page=70). Short sampling opens random squares and rejection flags, discards zero squares and rejects four-bit candidates above eight. Each offline nonce slot needs 25,600 arithmetic bits, 35,328 daBits and 198,144 binary triples before resampling. The correction formula test covers all 8,380,417 residues. The nine-party circuit also checks boundary values. This arithmetic sampler differs from an all-cross-domain sampler baseline and needs independent analysis.
+
+<a id="issuer-driver"></a>
+
+### Operating the issuer and derivation drivers
+
+Run one supervisor per role. Each specs file lists local workers with `node_id`, `vault_dir`, `passphrase_file`, `genesis`, `chain_id`, `validators` and, for signing, `mpc_peers`. Each worker needs exclusive use of its vault. Use distinct writable paths for the specs and their adjacent `.driver` outboxes. Keep the outboxes through restarts.
+
+```sh
+qtn-signer --driver --validator-rpc "$RPC" --worker-specs vetkd.json
+qtn-signer --driver --validator-rpc "$RPC" --worker-specs ica.json --slot ica --issuer-jobs ica/
+qtn-signer --driver --validator-rpc "$RPC" --worker-specs root.json --slot root --issuer-jobs root/
+```
+
+The offline scheduler supplies a canonical [`IssuerJob`](../crates/qtn-node/src/worker_rpc.rs) file named `<call_id>-<attempt>.cbor` before allocation, starting with attempt 0. Use the confirmed order’s `authorization(&roster, &manifest).authorization_id`, an exact-threshold sorted holder list, the 16 public slot leaves, dACME attestations and frozen CRL entries as applicable. Keep this file through all batches. The issuer completes its live inventory before allocating another, preferring a waiting CRL. A rejected final batch closes the attempt. Supply a fresh bundle and file for the next attempt. A restarted worker cannot recover volatile MPC state. The driver requests closure if continuation fails. Never reuse a reserved bundle. Coordinate candidate self-tests separately through `Candidate`.
+
+The ledger uses block heights for the 150-block order bound and 30-block attempt bound. The driver checks finalized orders and resubmits the identical saved command after five seconds while its stage is unchanged. HTTP 202 only records admission. A durable empty marker before vetKD Begin prevents rerunning a partially consumed session. Worker failures trigger targeted cancellation. Closed decisions require fresh material. QSSU metadata encodes the low version nibble and a 16-bit recipient. This preserves existing release commitments.
+
+<a id="pool-replenish"></a>
+
+### Replenishing a vetKD epoch
+
+1. Read `vetkd_epoch`, `vetkd_capacity` and `vetkd_epoch_remaining_slots` from `GET /rpc/threshold/pending`. Schedule a maintenance window without active extractions or rotation. Stop the driver using these vaults. The new capacity is an absolute total.
+2. On each holder, run the same operation with its own local parameters. Every member of the active roster must participate. The example raises a 64-slot pool to 68.
+
+```sh
+qtn-signer --worker --vault-dir "$VAULT" --passphrase-file "$PASS" \
+  --genesis "$GENESIS" --chain-id "$CHAIN" --validators "$PINS" \
+  --mpc-peers peers.cbor --replenish-vetkd 68 > pool.cbor
+```
+
+3. Each holder checks its first added slot after decoding the snapshot, stages the encrypted candidate and exchanges readiness before signing the commitment map. If interrupted, rerun the same operation on all holders. A complete staged set can resume. Never submit competing proposals. After successful completion submit one output using `qtn-cli tx replenish-vetkd --key operator.json --cbor-file pool.cbor --url "$GATEWAY"`.
+4. Wait for the new capacity in finalized state, restart the driver and check the first subsequent receipt. Workers promote a staged pool only after matching the local and committee commitments against authenticated state. The old vault remains active until then. Old openings remain available for disputes until retirement. Both the packed snapshot and encrypted envelope must fit 32 MiB. Rotate before exceeding that bound. The master use limit remains independent.
 
 ## Proof error estimates
 

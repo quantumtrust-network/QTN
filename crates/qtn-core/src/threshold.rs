@@ -329,6 +329,12 @@ pub struct BatchContext {
     pub mpc_material_root: Id,
 }
 
+impl BatchContext {
+    pub fn is_last(&self) -> bool {
+        self.slot_indices.last().copied() == Some(qtn_zk::threshold::SLOTS as u8 - 1)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct SigningDecision {
     #[cbor(key = 1)]
@@ -1172,6 +1178,12 @@ impl Command {
         let mut pending = call.execution().ok_or("inactive order")?.clone();
         let mut staged = usage.clone();
         if let Some(rcpt) = pending.advance(h, call, r, &mut staged, &self.action, crl_tbs)? {
+            let current_master = if r.state.key_slot == Slot::VetKd {
+                master.for_epoch(r.state)?
+            } else {
+                std::borrow::Cow::Borrowed(master)
+            };
+            let master = current_master.as_ref();
             if let Some(t) = &pending.self_test {
                 call.finish_test(t, &mut staged, master, h, &self.action)?;
             } else if let (
@@ -1472,9 +1484,7 @@ impl PendingSyscallEntry {
                 r.check("BatchRejected", result, votes, Some(&s.participants), true)?;
                 self.previous = ByteArray::new(result);
                 s.lock = None;
-                if h >= c.expires_at_height.min(self.valid_through)
-                    || s.batch.slot_indices.last() == Some(&17)
-                {
+                if h >= c.expires_at_height.min(self.valid_through) || s.batch.is_last() {
                     self.close()?;
                 } else {
                     // Only a finalized unanimous rejection renews the per-batch
@@ -2222,6 +2232,32 @@ mod tests {
                 let result = hash("BatchRejected", &(d, checks_root)).unwrap();
                 let votes = sign("BatchRejected", &result, &holders, &keys);
                 let reject = Action::RecordBatchRejection { checks_root, votes };
+                for width in [1, 2, 4, 8, 16] {
+                    let mut last = e.clone();
+                    let s = last.signing.as_mut().unwrap();
+                    s.manifest.width = width;
+                    for idx in 0..(16 / width) {
+                        s.batch.batch_idx = idx as u32;
+                        s.batch.slot_indices =
+                            qtn_zk::threshold::batch_slots(1, width, idx as u32).unwrap();
+                        assert_eq!(s.batch.is_last(), (idx + 1) * width == 16);
+                    }
+                    let lock = s.lock.as_mut().unwrap();
+                    lock.batch = s.batch.clone();
+                    let digest = hash("BatchRejected", &(lock, checks_root)).unwrap();
+                    let votes = sign("BatchRejected", &digest, &holders, &keys);
+                    assert!(last.valid_through > 123 && last.context.expires_at_height > 123);
+                    last.advance(
+                        123,
+                        &call,
+                        &r,
+                        &mut usage,
+                        &Action::RecordBatchRejection { checks_root, votes },
+                        None,
+                    )
+                    .unwrap();
+                    assert!(last.signing.is_none());
+                }
                 let mut final_slot = e.clone();
                 final_slot.valid_through = 123;
                 final_slot
@@ -2456,11 +2492,11 @@ mod tests {
             pair_version_root: pair_root,
         };
         let decision = hash("VetKdDecision", &d).unwrap();
-        let make = |id, aux_tag| {
+        let make = |id, aux_tag, output| {
             let mut claim = MaskClaim {
                 node: id,
                 commitments: vec![state.share_commitments[&id], Id::new(aux_tag), Id::new([4; 32])],
-                output_digest: Id::new([1; 32]),
+                output_digest: Id::new(output),
                 proof_digest: Id::new([2; 32]),
                 signature: ByteBuf::new(),
                 delta_z_digest: Id::new([6; 32]),
@@ -2491,29 +2527,33 @@ mod tests {
         history.put(entry);
 
         // Wrong commitment length (!= 3) or wrong root commitment is rejected (`V07`).
-        let mut bad_layout = make(2, [7; 32]);
+        let mut bad_layout = make(2, [7; 32], [1; 32]);
         bad_layout.commitments.push(Id::new([8; 32]));
         let bad_wire = cbor2::to_canonical_vec(&FraudEvidence::VetKdShareEquivocation {
             anchor,
-            left: make(2, [7; 32]),
+            left: make(2, [7; 32], [1; 32]),
             right: bad_layout,
         })
         .unwrap();
         assert!(FraudEvidence::verify("test", 3, &history, &bad_wire).is_err());
 
-        let double = |aux_tag| {
+        let double = |aux_tag, output| {
             cbor2::to_canonical_vec(&FraudEvidence::VetKdShareEquivocation {
                 anchor,
-                left: make(2, [7; 32]),
-                right: make(2, aux_tag),
+                left: make(2, [7; 32], [1; 32]),
+                right: make(2, aux_tag, output),
             })
             .unwrap()
         };
-        assert!(FraudEvidence::verify("test", 3, &history, &double([7; 32])).is_err());
-        let verdict = FraudEvidence::verify("test", 3, &history, &double([9; 32])).unwrap();
+        assert!(FraudEvidence::verify("test", 3, &history, &double([7; 32], [1; 32])).is_err());
+        // A regenerated proof can change its auxiliary commitment while
+        // authenticating the same semantic output. Only different outputs conflict.
+        assert!(FraudEvidence::verify("test", 3, &history, &double([9; 32], [1; 32])).is_err());
+        let divergent = double([9; 32], [3; 32]);
+        let verdict = FraudEvidence::verify("test", 3, &history, &divergent).unwrap();
         assert_eq!(verdict.culprit, state.members[&2]);
         history.put(Record::new(3, EvidenceRecord::Slash { event: verdict.id }).unwrap());
-        assert!(FraudEvidence::verify("test", 4, &history, &double([9; 32])).is_err());
+        assert!(FraudEvidence::verify("test", 4, &history, &divergent).is_err());
     }
     #[test]
     fn master_budget_is_global_and_spent_before_delivery() {

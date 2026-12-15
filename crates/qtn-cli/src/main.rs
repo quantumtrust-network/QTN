@@ -665,6 +665,7 @@ fn fetch_next_nonce(base_url: &str, account_id: &str) -> Result<(String, u64), S
     let st_v: Value = serde_json::from_slice(&st_r.body).map_err(|e| e.to_string())?;
     let chain_id = st_v["chainId"]
         .as_str()
+        .or_else(|| st_v["chain_id"].as_str())
         .unwrap_or(DEFAULT_CHAIN_ID)
         .to_string();
 
@@ -683,8 +684,14 @@ fn fetch_next_nonce(base_url: &str, account_id: &str) -> Result<(String, u64), S
         ));
     }
     let ac_v: Value = serde_json::from_slice(&ac_r.body).map_err(|e| e.to_string())?;
-    let cur_nonce = ac_v["txNonce"].as_u64().unwrap_or(0);
-    Ok((chain_id, cur_nonce + 1))
+    let cur_nonce = ac_v["txNonce"]
+        .as_u64()
+        .or_else(|| ac_v["tx_nonce"].as_u64())
+        .ok_or("missing account nonce")?;
+    Ok((
+        chain_id,
+        cur_nonce.checked_add(1).ok_or("account nonce overflow")?,
+    ))
 }
 
 fn submit_signed_tx(
@@ -705,7 +712,7 @@ fn submit_signed_tx(
         http_request("POST", &url, Some("application/json"), Some("application/json"), &json_bytes)?
     };
     println!("{}", String::from_utf8_lossy(&resp.body));
-    if resp.status != 200 {
+    if !matches!(resp.status, 200 | 202) {
         return Err(format!("transaction rejected (HTTP {})", resp.status));
     }
     Ok(())
@@ -767,6 +774,7 @@ COMMANDS:
 
   tx <SUBCOMMAND> --key <key.json> [--cbor]
       Sign & submit a COSE_Sign1 transaction (use --cbor for compact RFC 8949 binary CBOR):
+        replenish-vetkd  --cbor-file <pool.cbor> (committee-approved capacity change)
         burn-gas         --gas <UNITS> [--to <22-b64url>] [--max-qtn <QTN>] [--slippage-bps 1250]
                          (100% permanent QTN burn -> 1-hop minted_gas; works even at 0 Gas balance!)
         transfer-gas     --to <22-b64url> --gas <UNITS>
@@ -796,10 +804,10 @@ COMMANDS:
       tree-head  [--out <file>]
       ca         [--track track-a|track-b] [--out <ca.pem>]
       cosigners  [--track track-a|track-b] [--out <cosigners.json>]
-      checkpoint [--track track-a|track-b] [--log 1] [--out <checkpoint.txt>]
-      landmarks  [--track track-a|track-b] [--log 1] [--out <landmarks.txt>]
+      checkpoint [--track track-a|track-b] [--log <number>] [--out <checkpoint.txt>]
+      landmarks  [--track track-a|track-b] [--log <number>] [--out <landmarks.txt>]
 
-  mtc-verify --cert <mtc.pem|der> --ca <ca.pem|der> --cosigners <cosigners.json> [--revocation-status <status.json>] [--track track-a|track-b] [--now <unix>] [--allow-unpinned] [--allow-missing-revocation]
+  mtc-verify --cert <mtc.pem|der> --ca <ca.pem|der> --cosigners <cosigners.json> [--revocation-status <status.json>] [--save-evidence <file> | --evidence <file>] [--track track-a|track-b] [--now <unix>] [--allow-unpinned] [--allow-missing-revocation]
       Mandatory clock-anchored 12-step IETF PLANTS (`draft-ietf-plants-merkle-tree-certs-09`)
       verifier for both Standalone cosigned MTCs and 0-signature Landmark-Relative MTCs.
       Requires locally pinned `--ca` and `--cosigners`, verifies `c2sp.org/signed-note` checkpoints
@@ -863,12 +871,54 @@ fn write_secret_0600(path: &str, body: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+fn mtc_log_number(track: MtcCaTrack, explicit: Option<String>) -> Result<u16, String> {
+    let Some(s) = explicit else {
+        return Ok(track.initial_log_number());
+    };
+    let n = s.parse().map_err(|_| format!("invalid --log {s}"))?;
+    if !track.allows_log_number(n) {
+        return Err(format!("log {n} does not belong to {}", track.slug()));
+    }
+    Ok(n)
+}
+
+#[test]
+fn mtc_log_defaults_and_explicit_generations() {
+    use MtcCaTrack::*;
+    assert_eq!(mtc_log_number(TrackAPublicWebPki, None).unwrap(), 1);
+    assert_eq!(mtc_log_number(TrackBSovereignAgent, None).unwrap(), 32769);
+    assert_eq!(
+        mtc_log_number(TrackBSovereignAgent, Some("32770".into())).unwrap(),
+        32770
+    );
+    for bad in ["x", "0", "32768", "65536"] {
+        assert!(mtc_log_number(TrackBSovereignAgent, Some(bad.into())).is_err());
+    }
+}
+
 fn parse_cli_track(s: &str) -> Result<MtcCaTrack, String> {
     match s.trim() {
         "track-a" | "a" | "A" => Ok(MtcCaTrack::TrackAPublicWebPki),
         "track-b" | "b" | "B" => Ok(MtcCaTrack::TrackBSovereignAgent),
         other => Err(format!("unknown MTC track '{}' (expected track-a or track-b)", other)),
     }
+}
+
+fn vetkd_chain_id(args: &[String], base_url: &str, offline: bool) -> Result<String, String> {
+    if let Some(id) = get_opt_checked(args, "--chain-id")? {
+        qtn_core::pq_vetkd::vetkd_bind_chain_scope(&id, "check")?;
+        return Ok(id);
+    }
+    if offline && get_opt_checked(args, "--mpk")?.is_some() {
+        return Ok(DEFAULT_CHAIN_ID.to_owned());
+    }
+    let response = http_request("GET", &format!("{base_url}/chain/status"), None, None, &[])?;
+    let status: Value = serde_json::from_slice(&response.body).map_err(|e| e.to_string())?;
+    status["chainId"]
+        .as_str()
+        .or_else(|| status["chain_id"].as_str())
+        .map(str::to_owned)
+        .ok_or_else(|| "missing chainId, specify --chain-id".into())
 }
 
 fn load_vetkd_mpk(args: &[String], base_url: &str) -> Result<PqVetKdMasterPublicKey, String> {
@@ -1008,6 +1058,23 @@ fn run_mtc_verify_cli(args: &[String], base_url: &str) -> Result<(), String> {
 
     let (cert_serial_u64, _) = extract_mtc_x509_serial_and_spki(&cert_der)?;
     let cert_log_no = (cert_serial_u64 >> 48) as u16;
+    let target =
+        qtn_core::mtc_plants::verify::mtc_landmark_target(&cert_der).map_err(|e| e.to_string())?;
+    let evidence = get_opt_checked(args, "--evidence")?
+        .map(|p| -> Result<Value, String> {
+            if !trust_pinned {
+                return Err("--evidence requires pinned --ca and --cosigners".into());
+            }
+            let doc: Value = serde_json::from_slice(&fs::read(&p).map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?;
+            if doc["serialNumber"].as_u64() != Some(cert_serial_u64) {
+                return Err("wrong MTC evidence serial".into());
+            }
+            Ok(doc)
+        })
+        .transpose()?;
+    let mut exported_checkpoint = None;
+    let mut exported_subtrees = Vec::new();
     let inferred_track = if MtcCaTrack::TrackAPublicWebPki.allows_log_number(cert_log_no) {
         MtcCaTrack::TrackAPublicWebPki
     } else {
@@ -1123,7 +1190,9 @@ fn run_mtc_verify_cli(args: &[String], base_url: &str) -> Result<(), String> {
             .map_err(|_| format!("invalid --revoked-serial '{}'", rev_s))?;
         revoked_ranges.push(RevokedSerialRange::single(serial));
     }
-    let rev_status_doc: Option<Value> = if let Some(rp) = get_opt_checked(args, "--revocation-status")? {
+    let rev_status_doc: Option<Value> = if let Some(doc) = &evidence {
+        Some(doc["revocationStatus"].clone())
+    } else if let Some(rp) = get_opt_checked(args, "--revocation-status")? {
         let raw = fs::read(&rp).map_err(|e| format!("read {}: {}", rp, e))?;
         Some(serde_json::from_slice(&raw).map_err(|e| format!("parse {}: {}", rp, e))?)
     } else {
@@ -1250,7 +1319,16 @@ fn run_mtc_verify_cli(args: &[String], base_url: &str) -> Result<(), String> {
 
     // Load signed-note checkpoint from offline `--checkpoint-file <path>` (`M15`) or discover via HTTP:
     let mut landmark_discovery_error: Option<String> = None;
-    let cp_text_opt: Option<String> = if let Some(ref cp_path) = checkpoint_file_opt {
+    let cp_text_opt: Option<String> = if target.is_none() {
+        None
+    } else if let Some(doc) = &evidence {
+        Some(
+            doc["checkpoint"]
+                .as_str()
+                .ok_or("missing signed checkpoint in evidence")?
+                .to_owned(),
+        )
+    } else if let Some(ref cp_path) = checkpoint_file_opt {
         let raw = fs::read_to_string(cp_path)
             .map_err(|e| format!("read --checkpoint-file {cp_path}: {e}"))?;
         Some(raw)
@@ -1283,8 +1361,10 @@ fn run_mtc_verify_cli(args: &[String], base_url: &str) -> Result<(), String> {
     if let Some(cp_text) = cp_text_opt {
         let (cp_tree_size, cp_root_hash, _cp_timestamp) =
             MtcCheckpoint::parse_and_verify_c2sp_signed_note(&cp_text, &ctx, cert_log_no)?;
-        let lm_source = offline_landmarks_doc
+        exported_checkpoint = Some(cp_text);
+        let lm_source = evidence
             .as_ref()
+            .or(offline_landmarks_doc.as_ref())
             .or(rev_status_doc.as_ref())
             .unwrap_or(&cosigners_json);
         let lm_array = lm_source
@@ -1292,6 +1372,12 @@ fn run_mtc_verify_cli(args: &[String], base_url: &str) -> Result<(), String> {
             .or_else(|| lm_source["activeLandmarkSubtrees"].as_array());
         if let Some(arr) = lm_array {
             for item in arr {
+                if item["logNumber"].as_u64() != Some(cert_log_no as u64)
+                    || item["start"].as_u64().zip(item["end"].as_u64()) != target
+                {
+                    continue;
+                }
+                let mut exported = item.clone();
                 let raw_log_no = item["logNumber"].as_u64().ok_or("missing logNumber")?;
                 let lm_log_no = u16::try_from(raw_log_no)
                     .map_err(|_| format!("landmark logNumber {} exceeds u16::MAX", raw_log_no))?;
@@ -1324,7 +1410,7 @@ fn run_mtc_verify_cli(args: &[String], base_url: &str) -> Result<(), String> {
                     let proof_bytes = if let Some(pf_hex) = item["consistencyProofHex"].as_str() {
                         hex::decode(pf_hex)
                             .map_err(|e| format!("invalid landmark consistencyProofHex: {e}"))?
-                    } else if checkpoint_file_opt.is_some() {
+                    } else if checkpoint_file_opt.is_some() || evidence.is_some() {
                         return Err(format!(
                             "MTC_OFFLINE_LANDMARK_MISSING_CONSISTENCY_PROOF: landmark #{lm_no} [{start},{end}) requires consistencyProofHex when checkpoint tree_size={cp_tree_size}"
                         ));
@@ -1342,6 +1428,7 @@ fn run_mtc_verify_cli(args: &[String], base_url: &str) -> Result<(), String> {
                         }
                         cons_resp.body
                     };
+                    exported["consistencyProofHex"] = json!(hex::encode(&proof_bytes));
                     verify_subtree_consistency_proof(
                         cp_tree_size,
                         start,
@@ -1360,6 +1447,8 @@ fn run_mtc_verify_cli(args: &[String], base_url: &str) -> Result<(), String> {
                     subtree_hash,
                     expiry_unix,
                 })?;
+                exported_subtrees.push(exported);
+                break;
             }
         }
     }
@@ -1372,6 +1461,21 @@ fn run_mtc_verify_cli(args: &[String], base_url: &str) -> Result<(), String> {
         }
     })?;
 
+    if let Some(path) = get_opt_checked(args, "--save-evidence")? {
+        if !revocation_verified || !trust_pinned {
+            return Err(
+                "evidence export requires pinned trust and signed revocation status".into(),
+            );
+        }
+        let doc = json!({
+            "serialNumber": cert_serial_u64,
+            "revocationStatus": rev_status_doc,
+            "checkpoint": exported_checkpoint,
+            "activeLandmarkSubtrees": exported_subtrees,
+        });
+        fs::write(path, serde_json::to_vec(&doc).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+    }
     let auth_json = match verified.auth_mode {
         MtcAuthMode::LandmarkRelative { landmark_number } => json!({
             "mode": "LandmarkRelative",
@@ -1793,9 +1897,24 @@ fn run() -> Result<(), String> {
             let sub = args.get(1).ok_or("tx requires a subcommand (see --help)")?;
             let kp = get_opt(&args, "--key").ok_or("tx requires --key <key.json>")?;
             let kf = KeyFile::load(&kp)?;
-            let use_cbor = has_flag(&args, "--cbor");
+            let use_cbor = has_flag(&args, "--cbor") || sub == "replenish-vetkd";
             let (chain_id, nonce) = fetch_next_nonce(&base_url, &kf.account_id)?;
             let payload = match sub.as_str() {
+                "replenish-vetkd" => {
+                    let file =
+                        get_opt_checked(&args, "--cbor-file")?.ok_or("expected --cbor-file")?;
+                    let raw = fs::read(file).map_err(|e| e.to_string())?;
+                    let payload: SystemPrimitivePayload =
+                        cbor2::from_slice(&raw).map_err(|e| e.to_string())?;
+                    if !matches!(
+                        payload,
+                        SystemPrimitivePayload::ReplenishVetKdPerturbationPool { .. }
+                    ) || cbor2::to_canonical_vec(&payload).map_err(|e| e.to_string())? != raw
+                    {
+                        return Err("expected canonical ReplenishVetKdPerturbationPool".into());
+                    }
+                    payload
+                }
                 "burn-gas" => {
                     let gas_amount: u64 = get_opt(&args, "--gas")
                         .ok_or("burn-gas requires --gas <UNITS>")?
@@ -2012,9 +2131,7 @@ fn run() -> Result<(), String> {
                 .map(|s| parse_cli_track(&s))
                 .transpose()?
                 .unwrap_or(MtcCaTrack::TrackAPublicWebPki);
-            let log_no: u16 = get_opt(&args, "--log")
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(1);
+            let log_no = mtc_log_number(track, get_opt_checked(&args, "--log")?)?;
             let url = match sub.as_str() {
                 "tree-head" => format!("{}/pki/mtc/tree-head", base_url),
                 "ca" => format!("{}/pki/mtc/{}/ca.pem", base_url, track.slug()),
@@ -2081,15 +2198,15 @@ fn run() -> Result<(), String> {
                         .ok_or("encrypt requires --message <text>")?;
                     let out = get_opt(&args, "--out")
                         .ok_or("encrypt requires --out <ct.json|cbor>")?;
-                    let chain_id = get_opt(&args, "--chain-id")
-                        .unwrap_or_else(|| qtn_core::chain_kernel::DEFAULT_CHAIN_ID.to_string());
+                    let chain_id = vetkd_chain_id(&args, &base_url, true)?;
                     let explicit_scope = resolve_cli_vetkd_scope(&args)?;
                     let (scope_str, identity_str, scope_opt) = if let Some(sc) = explicit_scope {
-                        let s = sc.canonical_scope_for_chain(&chain_id);
-                        (s, suffix.clone(), Some(sc))
+                        let (s, id) = sc.extraction_input(&chain_id, &suffix)?;
+                        (s, id.to_owned(), Some(sc))
                     } else if let Some(raw_sc) = get_opt(&args, "--raw-scope") {
                         (raw_sc, suffix.clone(), None)
                     } else {
+                        qtn_core::chain_kernel::validate_vetkd_identity_suffix(&suffix)?;
                         let kp = get_opt(&args, "--key").ok_or(
                             "encrypt requires --key <key.json> or an offline scope (--scope-account / --scope-domain / --scope-timelock)",
                         )?;
@@ -2148,14 +2265,14 @@ fn run() -> Result<(), String> {
                     };
                     let out = get_opt(&args, "--out")
                         .ok_or("extract-key requires --out <sk_id.cbor>")?;
-                    let chain_id = get_opt(&args, "--chain-id")
-                        .unwrap_or_else(|| {
-                            http_request("GET", &format!("{}/chain/status", base_url), None, None, &[])
-                                .ok()
-                                .and_then(|r| serde_json::from_slice::<Value>(&r.body).ok())
-                                .and_then(|v| v["chainId"].as_str().map(str::to_string))
-                                .unwrap_or_else(|| qtn_core::chain_kernel::DEFAULT_CHAIN_ID.to_string())
-                        });
+                    let chain_id = vetkd_chain_id(&args, &base_url, false)?;
+                    let suffix = match &explicit_scope {
+                        Some(sc) => sc.extraction_input(&chain_id, &suffix)?.1.to_owned(),
+                        None => {
+                            qtn_core::chain_kernel::validate_vetkd_identity_suffix(&suffix)?;
+                            suffix
+                        }
+                    };
                     let (scope_str, id_str) = match &explicit_scope {
                         Some(sc) => (sc.canonical_scope_for_chain(&chain_id), suffix.clone()),
                         None => (
@@ -2368,8 +2485,7 @@ fn run() -> Result<(), String> {
                         .ok_or("timelock-encrypt requires --unlock-utc <unix_secs>")?
                         .parse()
                         .map_err(|_| "invalid --unlock-utc UNIX timestamp")?;
-                    let chain_id = get_opt(&args, "--chain-id")
-                        .unwrap_or_else(|| qtn_core::chain_kernel::DEFAULT_CHAIN_ID.to_string());
+                    let chain_id = vetkd_chain_id(&args, &base_url, true)?;
                     let identity_str = get_opt(&args, "--identity")
                         .unwrap_or_else(|| DEFAULT_PUBLIC_TIMELOCK_IDENTITY.to_string());
                     let plain: Vec<u8> = if let Some(in_p) = get_opt(&args, "--in") {
@@ -2382,7 +2498,8 @@ fn run() -> Result<(), String> {
                     let out = get_opt(&args, "--out")
                         .ok_or("timelock-encrypt requires --out <ct.cbor|json>")?;
                     let scope = VetKdIdentityScope::TimeLockUnixSec { unlock_unix_secs };
-                    let scope_str = scope.canonical_scope_for_chain(&chain_id);
+                    let (scope_str, identity_str) =
+                        scope.extraction_input(&chain_id, &identity_str)?;
                     let mut rng = os_seeded_rng();
                     let ct = try_pq_vetkd_encrypt(&mpk, &scope_str, &identity_str, &plain, &mut rng)?;
                     let wire_len = ct.compact_wire_bytes();

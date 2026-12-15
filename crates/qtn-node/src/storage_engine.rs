@@ -127,6 +127,81 @@ fn meta_genesis_digest_key() -> U64 {
     U64::new(META_PREFIX_GENESIS_DIGEST, 0)
 }
 
+// Legacy releases wrote a whole anchor to key 0. Keep reading those
+// snapshots, but atomically publish new large anchors in bounded chunks.
+const MAX_MTC_AUX_BYTES: usize = 64 * QTN_STATE_MAX_VALUE_BYTES;
+fn mtc_aux_parts(raw: &[u8]) -> Result<usize, String> {
+    if !raw.starts_with(b"MAUX") {
+        return Ok(0);
+    }
+    if raw.len() != 8 {
+        return Err("invalid MTC anchor index".into());
+    }
+    let len = u32::from_be_bytes(raw[4..].try_into().unwrap()) as usize;
+    if !(QTN_STATE_MAX_VALUE_BYTES + 1..=MAX_MTC_AUX_BYTES).contains(&len) {
+        return Err("invalid MTC anchor size".into());
+    }
+    Ok(len.div_ceil(QTN_STATE_MAX_VALUE_BYTES))
+}
+
+fn read_mtc_aux<E: commonware_storage::Context>(
+    meta: &Metadata<E, U64, Vec<u8>>,
+) -> Result<Option<PersistedEngineMtcAux>, String> {
+    let Some(raw) = meta.get(&meta_mtc_aux_key()) else {
+        return Ok(None);
+    };
+    let count = mtc_aux_parts(raw)?;
+    let mut joined = Vec::new();
+    let bytes = if count == 0 {
+        raw
+    } else {
+        for i in 1..=count {
+            let part = meta
+                .get(&U64::new(META_PREFIX_MTC_AUX, i as u64))
+                .ok_or("missing MTC anchor chunk")?;
+            if part.len() > QTN_STATE_MAX_VALUE_BYTES {
+                return Err("oversized MTC anchor chunk".into());
+            }
+            joined.extend_from_slice(part);
+        }
+        if joined.len() != u32::from_be_bytes(raw[4..].try_into().unwrap()) as usize {
+            return Err("incomplete MTC anchor".into());
+        }
+        &joined
+    };
+    cbor2::from_slice(bytes)
+        .map(Some)
+        .map_err(|e| format!("decode MTC anchor: {e}"))
+}
+
+fn write_mtc_aux<E: commonware_storage::Context>(
+    meta: &mut Metadata<E, U64, Vec<u8>>,
+    bytes: Vec<u8>,
+) -> Result<(), String> {
+    if bytes.len() > MAX_MTC_AUX_BYTES {
+        return Err("MTC anchor exceeds storage budget".into());
+    }
+    let old = meta
+        .get(&meta_mtc_aux_key())
+        .map_or(Ok(0), |v| mtc_aux_parts(v))?;
+    let mut count = 0;
+    if bytes.len() > QTN_STATE_MAX_VALUE_BYTES {
+        for part in bytes.chunks(QTN_STATE_MAX_VALUE_BYTES) {
+            count += 1;
+            meta.put(U64::new(META_PREFIX_MTC_AUX, count as u64), part.to_vec());
+        }
+        let mut index = b"MAUX".to_vec();
+        index.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+        meta.put(meta_mtc_aux_key(), index);
+    } else {
+        meta.put(meta_mtc_aux_key(), bytes);
+    }
+    for i in count + 1..=old {
+        meta.remove(&U64::new(META_PREFIX_MTC_AUX, i as u64));
+    }
+    Ok(())
+}
+
 fn meta_mtc_aux_key() -> U64 {
     U64::new(META_PREFIX_MTC_AUX, 0)
 }
@@ -885,7 +960,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
             context.child("head_meta"),
             MetadataConfig {
                 partition: format!("{partition_prefix}-head-meta"),
-                codec_config: ((0..=QTN_STATE_MAX_VALUE_BYTES).into(), ()),
+                codec_config: ((0..=MAX_MTC_AUX_BYTES).into(), ()),
             },
         )
         .await
@@ -954,21 +1029,6 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
         .await
         .map_err(|e| format!("BlockMmb init_at_most({target_block_leaves}) failed: {e}"))?;
 
-        let mtc_journal = VariableJournal::<E, Vec<u8>>::init(
-            context.child("mtc_tlog_journal"),
-            VariableJournalConfig {
-                partition: format!("{partition_prefix}-mtc-tlog-journal"),
-                items_per_section: qmdb_items_per_section,
-                write_buffer: write_buf,
-                replay_buffer: replay_buf,
-                compression: None,
-                codec_config: ((0..=QTN_STATE_MAX_VALUE_BYTES).into(), ()),
-                page_cache: page_cache.clone(),
-            },
-        )
-        .await
-        .map_err(|e| format!("MtcTiledLogStore journal init failed: {e}"))?;
-
         let target_journal_ordinals = wal_meta
             .as_ref()
             .map(|wm| {
@@ -979,23 +1039,36 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
                 }
             })
             .unwrap_or(0);
+        let mtc_journal = VariableJournal::<E, Vec<u8>>::init_at_most(
+            context.child("mtc_tlog_journal"),
+            VariableJournalConfig {
+                partition: format!("{partition_prefix}-mtc-tlog-journal"),
+                items_per_section: qmdb_items_per_section,
+                write_buffer: write_buf,
+                replay_buffer: replay_buf,
+                compression: None,
+                codec_config: ((0..=QTN_STATE_MAX_VALUE_BYTES).into(), ()),
+                page_cache: page_cache.clone(),
+            },
+            target_journal_ordinals,
+        )
+        .await
+        .map_err(|e| format!("MtcTiledLogStore journal init failed: {e}"))?;
+
         let j_bounds = mtc_journal.bounds();
-        if j_bounds.start != 0 || mtc_journal.size() < target_journal_ordinals {
+        if j_bounds.start != 0 || mtc_journal.size() != target_journal_ordinals {
             return Err(format!(
-                "4-pillar invariant violation: MtcTiledLogStore journal size {} < WalCommitMeta {}",
+                "4-pillar invariant violation: MtcTiledLogStore journal size {} != WalCommitMeta {}",
                 mtc_journal.size(),
                 target_journal_ordinals
             ));
         }
 
-        let persisted_mtc_aux: Option<PersistedEngineMtcAux> = head_meta
-            .get(&meta_mtc_aux_key())
-            .and_then(|raw| cbor2::from_slice(raw).ok())
-            .filter(|aux: &PersistedEngineMtcAux| {
-                wal_meta
-                    .as_ref()
-                    .is_some_and(|wm| aux.committed_height <= wm.height && aux.journal_ordinals <= target_journal_ordinals)
-            });
+        let persisted_mtc_aux = read_mtc_aux(&head_meta)?.filter(|aux: &PersistedEngineMtcAux| {
+            wal_meta.as_ref().is_some_and(|wm| {
+                aux.committed_height <= wm.height && aux.journal_ordinals <= target_journal_ordinals
+            })
+        });
 
         let (
             mut mtc_store,
@@ -1205,7 +1278,11 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
             };
 
             let stream = mtc_journal
-                .replay(j_bounds, NZUsize!(64 * 1024), ReadOptions::default())
+                .replay(
+                    replay_from_ord..target_journal_ordinals,
+                    NZUsize!(64 * 1024),
+                    ReadOptions::default(),
+                )
                 .await
                 .map_err(|e| format!("MtcTiledLogStore journal replay failed: {e}"))?;
             pin_mut!(stream);
@@ -1217,9 +1294,6 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
                         break 'replay_loop;
                     }
                     let (ord, track, log_no, entry) = decode_mtc_journal_frame(&raw)?;
-                    if ord < replay_from_ord {
-                        continue;
-                    }
                     if ord != expected_ord {
                         return Err(format!(
                             "4-pillar invariant violation: MtcTiledLogStore journal expected ordinal {expected_ord}, got {ord}"
@@ -1343,6 +1417,8 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
                 );
             }
 
+            // Both tracks have been replayed and checked against the committed root.
+            mtc_store.inner().persist_dual_commit_marker()?;
             let existing_head: Option<CommitAnchor> = head_meta
                 .get(&meta_commit_anchor_key())
                 .and_then(|raw| cbor2::from_slice(raw).ok());
@@ -1507,9 +1583,13 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
             .validate_append_batch(&batch.track_b_entries)?;
 
         let mut journal = self.take_mtc_journal()?;
-        for frame in &frames {
+        for (i, frame) in frames.iter().enumerate() {
             match journal.append(frame).await {
-                Ok((j, _pos)) => journal = j,
+                Ok((j, pos)) if pos == base_ord + i as u64 => journal = j,
+                Ok(_) => {
+                    self.poisoned = true;
+                    return Err("MTC physical journal position differs from ordinal".into());
+                }
                 Err(e) => {
                     self.poisoned = true;
                     return Err(format!("MtcTiledLogStore journal append failed: {e}"));
@@ -1532,9 +1612,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
         Ok(())
     }
 
-    /// Persists compact multi-generation MTC metadata (`b"MTDA"`, `< 2 KiB` — frontiers,
-    /// checkpoints, landmarks, rotations, retired serial ranges, ZERO full entry wires) into
-    /// `HeadMeta` so checkpoints/rotations stay `O(1)` in disk I/O and RAM (`R2-MT-02`, `M08`).
+    /// Persist the frontiers and publication history in the same Metadata sync as the anchor.
     async fn persist_mtc_aux_metadata(&mut self) -> Result<(), String> {
         self.check_not_poisoned()?;
         let compact_anchor = self.mtc_store.inner().to_disk_anchor_bytes()?;
@@ -1548,10 +1626,13 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
             post_ct_mmb_root: ByteArray::new(ct_root),
             portable_store_bytes: ByteBuf::from(compact_anchor),
         };
-        let aux_bytes =
-            cbor2::to_canonical_vec(&aux).map_err(|e| format!("encode PersistedEngineMtcAux: {e}"))?;
+        let aux_bytes = cbor2::to_canonical_vec(&aux)
+            .map_err(|e| format!("encode PersistedEngineMtcAux: {e}"))?;
+        write_mtc_aux(
+            self.head_meta.as_mut().ok_or("missing HeadMeta")?,
+            aux_bytes,
+        )?;
         let mut meta = self.take_head_meta()?;
-        meta.put(meta_mtc_aux_key(), aux_bytes);
         if let Some(ref mut anchor) = self.commit_anchor {
             anchor.ct_mmb_leaves = ct_leaves;
             anchor.ct_mmb_root = ByteArray::new(ct_root);
@@ -1607,15 +1688,8 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
         if cp.ca_id != log.ca_id || cp.tree_size > log.tree_size() {
             return Err("PUBLISHED_CHECKPOINT_EXCEEDS_LOG_TREE_SIZE".into());
         }
-        log.record_published_checkpoint(cp);
-        log.validate_landmarks_and_checkpoint_integrity()?;
-        if log
-            .latest_checkpoint
-            .as_ref()
-            .is_some_and(|c| c.has_complete_note_meta())
-        {
-            let _ = log.flush_checkpoint_note_meta(0);
-        }
+        let now = cp.timestamp_unix;
+        log.install_checkpoint(cp, now)?;
         self.persist_mtc_aux_metadata().await
     }
 
@@ -1632,9 +1706,8 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
             .mtc_store
             .current_log_mut(track)
             .allocate_landmark(now_unix, max_cert_lifetime_secs)?;
-        if rec.is_some() {
-            self.persist_mtc_aux_metadata().await?;
-        }
+        // An identical retry may be repairing an interrupted HeadMeta sync.
+        self.persist_mtc_aux_metadata().await?;
         Ok(rec)
     }
 
@@ -3152,6 +3225,37 @@ mod tests {
     }
 
     #[test]
+    fn mtc_large_anchor_round_trips_and_removes_old_chunks() {
+        deterministic::Runner::seeded(9961).start(|context| async move {
+            let config = || MetadataConfig {
+                partition: "large-anchor".into(),
+                codec_config: ((0..=QTN_STATE_MAX_VALUE_BYTES).into(), ()),
+            };
+            let mut meta = Metadata::<_, U64, Vec<u8>>::init(context.child("write"), config())
+                .await
+                .unwrap();
+            let mut aux = PersistedEngineMtcAux {
+                committed_height: 3,
+                journal_ordinals: 256,
+                post_ct_mmb_leaves: 256,
+                post_ct_mmb_root: ByteArray::new([8; 32]),
+                // Two tracks, 64 checkpoints with 3 signatures each on the root and both covers.
+                portable_store_bytes: ByteBuf::from(vec![7; 2 * 64 * 3 * 3 * 2420]),
+            };
+            write_mtc_aux(&mut meta, cbor2::to_canonical_vec(&aux).unwrap()).unwrap();
+            drop(meta.sync().await.unwrap());
+            let mut meta = Metadata::<_, U64, Vec<u8>>::init(context.child("read"), config())
+                .await
+                .unwrap();
+            assert_eq!(read_mtc_aux(&meta).unwrap().unwrap(), aux);
+            aux.portable_store_bytes = ByteBuf::from(vec![7; 10]);
+            write_mtc_aux(&mut meta, cbor2::to_canonical_vec(&aux).unwrap()).unwrap();
+            assert!(meta.get(&U64::new(META_PREFIX_MTC_AUX, 1)).is_none());
+            assert_eq!(read_mtc_aux(&meta).unwrap().unwrap(), aux);
+        });
+    }
+
+    #[test]
     fn four_pillar_storage_engine_speculative_pipeline_proofs_and_cold_restart() {
         let runner = deterministic::Runner::seeded(0x90DB_0002);
         runner.start(|context| async move {
@@ -3560,11 +3664,42 @@ mod tests {
                 .cloned()
                 .unwrap_or_default();
             assert!(pending_before.total().unwrap() > 0);
+            // Simulate a synced but uncommitted dual-track journal suffix.
+            store
+                .append_mtc_entries_durable(&[
+                    (track_a, entry_a.clone()),
+                    (track_b, entry_b.clone()),
+                ])
+                .await
+                .unwrap();
+            assert_eq!(store.mtc_journal.as_ref().unwrap().size(), 4);
             drop(store);
-            let reopened =
-                QtnStorageEngine::open_simulation(context.child("store_ct2"), "val-ct")
-                    .await
-                    .unwrap();
+            let dir = std::env::temp_dir().join(format!(
+                "qtn-ct-replay-{}-{}",
+                std::process::id(),
+                qtn_core::clock::unix_now_ms()
+            ));
+            let open = |label| {
+                QtnStorageEngine::open_with_mtc_dir(
+                    context.child(label),
+                    "val-ct",
+                    Sequential,
+                    StorageProfile::simulation_default(),
+                    Some(dir.clone()),
+                )
+            };
+            let first = open("store_ct2").await.unwrap();
+            assert_eq!(first.mtc_journal.as_ref().unwrap().size(), 2);
+            assert_eq!(
+                first.mtc_tiled_store().ct_mmb_root(),
+                chain.cert_registry.root()
+            );
+            drop(first);
+            // Opening tiles alone exercises the dual marker without journal repair.
+            let tiles = MtcTiledLogStore::open_or_init(&dir, QTN_DEFAULT_PEN).unwrap();
+            assert_eq!(tiles.ct_mmb_root(), chain.cert_registry.root());
+            drop(tiles);
+            let reopened = open("store_ct3").await.unwrap();
             let mut restored = make_small_chain(77);
             reopened.restore_chain_state(&mut restored).await.unwrap();
             assert_eq!(
@@ -3577,6 +3712,8 @@ mod tests {
                 pending_before
             );
             assert_eq!(restored.v8_state_root(), chain.v8_state_root());
+            drop(reopened);
+            std::fs::remove_dir_all(dir).unwrap();
         });
     }
 
@@ -3881,6 +4018,26 @@ mod tests {
                 })
                 .await
                 .unwrap();
+            let saved = store
+                .mtc_tiled_store()
+                .current_log(track_a)
+                .latest_checkpoint
+                .clone()
+                .unwrap();
+            let mut invalid = saved.clone();
+            invalid.root_hash = ByteArray::new([0; 32]);
+            assert!(store
+                .publish_mtc_checkpoint_durable(track_a, invalid)
+                .await
+                .is_err());
+            assert_eq!(
+                store
+                    .mtc_tiled_store()
+                    .current_log(track_a)
+                    .latest_checkpoint
+                    .as_ref(),
+                Some(&saved)
+            );
             let under_cosigned_err = store
                 .allocate_mtc_landmark_durable(
                     track_a,

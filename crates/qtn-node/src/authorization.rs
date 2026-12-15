@@ -697,6 +697,7 @@ pub(crate) struct VerifiedRotation {
     epoch: u64,
     slot: qtn_core::committee::ThresholdKeySlot,
     roster: BTreeMap<u32, Id>,
+    threshold: usize,
     output: Id,
     commitment: Id,
     pairs: BTreeMap<u32, (u64, Id)>,
@@ -842,6 +843,7 @@ impl VerifiedHead {
             node,
             epoch: target.epoch,
             slot,
+            threshold: target.threshold,
             roster: hashes,
             output,
             commitment: target.share_commitments[&node],
@@ -895,6 +897,7 @@ impl VerifiedRotation {
         }
         let mut updated = old.clone();
         updated.roster = self.roster.clone();
+        updated.epoch_threshold = Some(self.threshold);
         updated.output = self.output;
         Ok(updated)
     }
@@ -956,6 +959,7 @@ fn rotated_roster_survives_restart_and_abort_restores_prior_epoch() {
             scope: [5; 32],
             used: 0,
             chain: "rotation".into(),
+            threshold: 2,
             key,
             slot: Slot::Ica,
             node: 1,
@@ -1008,6 +1012,7 @@ fn rotated_roster_survives_restart_and_abort_restores_prior_epoch() {
         assert_eq!(v.data, old);
         let offline = v.staged.as_ref().unwrap().offline.as_ref().unwrap();
         assert_eq!(offline.roster[&1], tag);
+        assert_eq!(offline.threshold(), 2);
         assert_eq!(
             offline.signing_transcript(Slot::Ica, 2).unwrap().generation,
             2

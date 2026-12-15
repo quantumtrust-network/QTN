@@ -465,8 +465,28 @@ fn newer_revocation_changes_next_crl_but_preserves_frozen_snapshot() {
         },
         1,
     );
+    let before = crate::mtc_plants::CertRegistryOverlay::new(&tree);
+    assert!(before
+        .crl_entries_if_changed(&[42; 20], Some(c.revocations))
+        .unwrap()
+        .is_none());
+    let frozen = before.frozen_crl_tbs(&c, 2).unwrap().unwrap();
+    assert!(std::sync::Arc::ptr_eq(
+        &frozen,
+        &before.frozen_crl_tbs(&c, 2).unwrap().unwrap()
+    ));
     tree.revoke_certificate_at(&k, 4, "250101000000Z", 3)
         .unwrap();
+    let after = crate::mtc_plants::CertRegistryOverlay::new(&tree);
+    assert_eq!(
+        after
+            .crl_entries_if_changed(&[42; 20], Some(c.revocations))
+            .unwrap()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(after.frozen_crl_tbs(&c, 2).unwrap().unwrap(), frozen);
     c.reconstruct(&CrlOrder::entries_at(&tree, &[42; 20], 2).unwrap())
         .unwrap();
     assert_eq!(CrlOrder::entries_at(&tree, &[42; 20], 3).unwrap().len(), 1);

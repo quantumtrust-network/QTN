@@ -358,6 +358,8 @@ Bridging a decentralized PoS-BFT state machine with regulated public browser roo
 
 ## 10. Threat Analysis & Prototype Honesty Boundaries
 
+Threshold delivery is established by a finalized receipt. Issuers provide pre-signature bundles and order evidence. The extraction committee replenishes single-use material jointly. MTC clients may [export verification evidence](merkle-tree-certificates.md) for a certificate. Offline verification still requires fresh revocation status.
+
 Public trust infrastructure cannot afford vague claims. Below we separate architectural protocol defenses from the explicit engineering boundaries of the current development prototype.
 
 ### 10.1 Core Threat Mitigation Matrix

@@ -11,8 +11,7 @@
 //! - [`dkg`]: Dealerless `mod 9` `U[-4, 4]` `ML-DSA-65` DKG (`run_profile_p2_dkg`,
 //!   `run_profile_p2_dkg_for_ids` supporting dynamic `NodeId > 20`) + `Poseidon2KoalaBear` commitments.
 //! - [`offline`]: 6-round AEAD 16-slot pre-signature pipeline (`run_aead_presig_bundle_ceremony` &
-//!   `ProfileP2NoncePreprocessor`) with offline bad-boundary `w_0` pre-filtering (`> 55%` online
-//!   single-slot hit rate) and canonical CBOR [`qtn_core::stash::PreSigBundleManifestV3`].
+//!   `ProfileP2NoncePreprocessor`) without offline `w_0` filtering and with canonical CBOR [`qtn_core::stash::PreSigBundleManifestV3`].
 //! - [`online`]: Pre-Open `GF(2^128)` MAC Sacrifice + Echo-Transcript gated online signing
 //!   (`run_aead_online_sign_attempt`, `run_aead_online_sign_with_fault_isolation`,
 //!   `mpc_sign_bundle_private`, `ProfileP2RejectionEvaluator`) with **zero rejected-`z` leakage**,

@@ -570,7 +570,8 @@ impl MtcLandmarkBundle {
     /// Exports all active landmark subtrees (`expiry_unix > now_unix`) for relying-party verification.
     pub fn active_trusted_subtrees(&self, now_unix: u64) -> Vec<TrustedLandmarkSubtree> {
         let mut out = Vec::new();
-        for rec in &self.records {
+        let first = self.records.partition_point(|r| r.expiry_unix <= now_unix);
+        for rec in &self.records[first..] {
             if !rec.is_active(now_unix) {
                 continue;
             }
@@ -596,17 +597,12 @@ impl MtcLandmarkBundle {
         &self,
         index: u64,
     ) -> Option<(u64, AlignedSubtreeDigest)> {
-        for rec in self.records.iter().skip(1) {
-            if rec.tree_size > index {
-                if index >= rec.left_subtree.start && index < rec.left_subtree.end {
-                    return Some((rec.landmark_number, rec.left_subtree));
-                }
-                if index >= rec.right_subtree.start && index < rec.right_subtree.end {
-                    return Some((rec.landmark_number, rec.right_subtree));
-                }
-            }
-        }
-        None
+        let pos = self.records.partition_point(|r| r.tree_size <= index);
+        let rec = self.records.get(pos)?;
+        [rec.left_subtree, rec.right_subtree]
+            .into_iter()
+            .find(|s| (s.start..s.end).contains(&index))
+            .map(|s| (rec.landmark_number, s))
     }
 
     /// Formats the `c2sp.org/mtc-tlog` `landmarks` document.
@@ -1033,15 +1029,35 @@ impl MtcTiledIssuanceLog {
         // any torn trailing bytes before accepting subsequent appends (`M06`):
         let wal_path = log_dir.join("append.wal");
         if wal_path.exists() {
-            let wal_bytes =
-                fs::read(&wal_path).map_err(|e| format!("READ_APPEND_WAL_FAILED: {e}"))?;
-            let valid_pos = out.replay_wal_bytes(&wal_bytes)?;
-            if valid_pos < wal_bytes.len() {
+            use std::io::Read;
+            let file =
+                fs::File::open(&wal_path).map_err(|e| format!("READ_APPEND_WAL_FAILED: {e}"))?;
+            let len = file.metadata().map_err(|e| e.to_string())?.len();
+            let mut reader = std::io::BufReader::new(file);
+            let mut valid_pos = 0u64;
+            let mut frame = Vec::new();
+            while len - valid_pos >= 40 {
+                frame.resize(40, 0);
+                reader.read_exact(&mut frame).map_err(|e| e.to_string())?;
+                let size = u32::from_be_bytes(frame[4..8].try_into().unwrap()) as usize;
+                if frame[..4] != WAL_FRAME_MAGIC {
+                    return Err("CORRUPT_MTC_APPEND_WAL_MAGIC".into());
+                }
+                if size as u64 > len - valid_pos - 40 {
+                    break;
+                }
+                frame.resize(40 + size, 0);
+                reader
+                    .read_exact(&mut frame[40..])
+                    .map_err(|e| e.to_string())?;
+                valid_pos += out.replay_wal_bytes(&frame)? as u64;
+            }
+            if valid_pos < len {
                 let f = OpenOptions::new()
                     .write(true)
                     .open(&wal_path)
                     .map_err(|e| format!("TRUNCATE_TORN_MTC_WAL_OPEN_FAILED: {e}"))?;
-                f.set_len(valid_pos as u64)
+                f.set_len(valid_pos)
                     .map_err(|e| format!("TRUNCATE_TORN_MTC_WAL_LEN_FAILED: {e}"))?;
                 f.sync_all()
                     .map_err(|e| format!("TRUNCATE_TORN_MTC_WAL_SYNC_FAILED: {e}"))?;
@@ -1188,7 +1204,24 @@ impl MtcTiledIssuanceLog {
         if self.landmarks.latest_tree_size() > target_size {
             return Err("MTC_TRUNCATE_PAST_PUBLISHED_LANDMARK_FORBIDDEN".into());
         }
-        let surviving_wires = self.collect_all_entry_wires_up_to(target_size)?;
+        // Rebuild one tile at a time before touching the live log or files.
+        let mut rebuilt = Self::new(self.ca_id.clone(), self.track, self.log_number, None)?;
+        rebuilt.log_dir = self.log_dir.clone();
+        for idx in 0..target_size.div_ceil(MTC_TILE_WIDTH as u64) {
+            let n = (target_size - idx * MTC_TILE_WIDTH as u64).min(MTC_TILE_WIDTH as u64) as usize;
+            let raw = self.read_entry_bundle(idx, (n < MTC_TILE_WIDTH).then_some(n as u16))?;
+            let mut wires = Vec::with_capacity(n);
+            decode_entry_bundle_unchecked(&raw, n, &mut wires)?;
+            let mut leaves = Vec::with_capacity(n);
+            let mut max_na = 0;
+            for wire in &wires {
+                if let MtcLogEntryPayload::TbsCertEntry(tbs) = MtcLogEntry::decode(wire)?.payload {
+                    max_na = max_na.max(tbs.validity_unix()?.1);
+                }
+                leaves.push(mtc_leaf_hash(wire));
+            }
+            rebuilt.ingest_validated_batch_in_memory(&wires, &leaves, max_na, false)?;
+        }
         if let Some(ref dir) = self.log_dir {
             let old_entry_bundles = cur / (MTC_TILE_WIDTH as u64);
             let new_entry_bundles = target_size / (MTC_TILE_WIDTH as u64);
@@ -1205,37 +1238,12 @@ impl MtcTiledIssuanceLog {
             }
             *self.disk_cache.lock().unwrap() = BoundedTileLruCache::default();
         }
-        self.frontier = MtcSingleLogFrontier::new(self.log_number);
-        for t in &mut self.tail_hash_tiles {
-            t.clear();
-        }
-        self.tail_entries.clear();
-        for m in &mut self.mem_hash_tiles {
-            m.clear();
-        }
-        self.mem_entry_tiles.clear();
-
-        let mut recomputed_max_na = 0u64;
-        let mut leaves = Vec::with_capacity(surviving_wires.len());
-        for wire in &surviving_wires {
-            if let Ok(entry) = MtcLogEntry::decode(wire) {
-                if let MtcLogEntryPayload::TbsCertEntry(ref tbs) = entry.payload {
-                    if let Ok((_, na)) = tbs.validity_unix() {
-                        recomputed_max_na = recomputed_max_na.max(na);
-                    }
-                }
-            }
-            leaves.push(mtc_leaf_hash(wire));
-        }
-        self.max_not_after_unix = 0;
-        if !surviving_wires.is_empty() {
-            let _ = self.ingest_validated_batch_in_memory(
-                &surviving_wires,
-                &leaves,
-                recomputed_max_na,
-                false,
-            )?;
-        }
+        self.frontier = rebuilt.frontier;
+        self.tail_entries = rebuilt.tail_entries;
+        self.tail_hash_tiles = rebuilt.tail_hash_tiles;
+        self.mem_hash_tiles = rebuilt.mem_hash_tiles;
+        self.mem_entry_tiles = rebuilt.mem_entry_tiles;
+        self.max_not_after_unix = rebuilt.max_not_after_unix;
         if self
             .latest_checkpoint
             .as_ref()
@@ -2065,11 +2073,30 @@ impl MtcTiledIssuanceLog {
             right_subtree_signatures: right_sigs,
             checkpoint_note_meta: Vec::new(),
         };
-        self.record_published_checkpoint(cp.clone());
-        if persist_on_disk && self.log_dir.is_some() {
-            self.persist_checkpoint_and_compact_wal(timestamp_unix, false)?;
+        if persist_on_disk {
+            self.install_checkpoint(cp.clone(), timestamp_unix)?;
+        } else {
+            self.record_published_checkpoint(cp.clone());
         }
         Ok(cp)
+    }
+
+    /// Validate the candidate before changing the published history. Keep
+    /// only the bounded previous checkpoint ring for rollback.
+    pub fn install_checkpoint(&mut self, cp: MtcCheckpoint, now: u64) -> Result<(), String> {
+        let previous = self.latest_checkpoint.replace(cp.clone());
+        if let Err(e) = self.validate_landmarks_and_checkpoint_integrity() {
+            self.latest_checkpoint = previous;
+            return Err(e);
+        }
+        let history = self.recent_checkpoints.clone();
+        self.record_published_checkpoint(cp);
+        if let Err(e) = self.persist_checkpoint_and_compact_wal(now, false) {
+            self.latest_checkpoint = previous;
+            self.recent_checkpoints = history;
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// Records `cp` as the latest checkpoint and retains it in the bounded `recent_checkpoints`
@@ -2203,7 +2230,10 @@ impl MtcTiledIssuanceLog {
         };
         self.landmarks.records.push(rec.clone());
         if self.log_dir.is_some() {
-            self.persist_checkpoint_and_compact_wal(now_unix, false)?;
+            if let Err(e) = self.persist_checkpoint_and_compact_wal(now_unix, false) {
+                self.landmarks.records.pop();
+                return Err(e);
+            }
         }
         Ok(Some(rec))
     }
@@ -2240,7 +2270,6 @@ impl MtcTiledIssuanceLog {
         };
         let meta_cbor = cbor2::to_canonical_vec(&meta)
             .map_err(|e| format!("ENCODE_LOG_META_CBOR_FAILED: {e}"))?;
-        atomic_write_file_counted(&dir.join("meta.cbor"), &meta_cbor, &self.fsync_ops)?;
 
         let lm_text = self.landmarks.encode_c2sp_landmarks_text(now_unix);
         atomic_write_file_counted(&dir.join("landmarks"), lm_text.as_bytes(), &self.fsync_ops)?;
@@ -2252,6 +2281,8 @@ impl MtcTiledIssuanceLog {
             }
         }
 
+        // Publish the authoritative metadata only after all derived files succeeded.
+        atomic_write_file_counted(&dir.join("meta.cbor"), &meta_cbor, &self.fsync_ops)?;
         // Truncate `append.wal` now that `meta.cbor` durably anchors `tree_size` + tails (`MT-04`):
         let wal_path = dir.join("append.wal");
         if wal_path.exists() {
@@ -2370,7 +2401,7 @@ fn decode_entry_bundle_unchecked(
     Ok(())
 }
 
-fn canonicalize_cosigs(sigs: &mut Vec<MtcCosignature>) -> Result<(), String> {
+pub(crate) fn canonicalize_cosigs(sigs: &mut Vec<MtcCosignature>) -> Result<(), String> {
     sigs.sort_by(|a, b| {
         super::compare_cosigner_ids(a.cosigner_id.as_bytes(), b.cosigner_id.as_bytes())
     });
@@ -2700,7 +2731,7 @@ impl MtcDualTrackTiledStore {
         self.base_dir.as_deref()
     }
 
-    fn persist_dual_commit_marker(&self) -> Result<(), String> {
+    pub fn persist_dual_commit_marker(&self) -> Result<(), String> {
         let Some(ref base) = self.base_dir else {
             return Ok(());
         };
@@ -2997,6 +3028,22 @@ impl MtcDualTrackTiledStore {
         Ok(next)
     }
 
+    // The retired index is already durable. Rename first so serving stops
+    // immediately. A later sweep retries interrupted physical deletion.
+    fn retire_directory(dir: &Path) {
+        let retired = dir.with_extension("retired");
+        if dir.exists() && fs::rename(dir, &retired).is_err() {
+            return;
+        }
+        if retired.exists() {
+            let _ = std::thread::Builder::new()
+                .name("mtc-prune".into())
+                .spawn(move || {
+                    let _ = fs::remove_dir_all(retired);
+                });
+        }
+    }
+
     fn sweep_retired_directories(&self) {
         let Some(ref base) = self.base_dir else {
             return;
@@ -3011,9 +3058,7 @@ impl MtcDualTrackTiledStore {
                     && r.end_inclusive == (((no as u64) << 48) | 0x0000_FFFF_FFFF_FFFF)
                 {
                     let dir = Self::generation_dir(base, track, no);
-                    if dir.exists() {
-                        let _ = fs::remove_dir_all(&dir);
-                    }
+                    Self::retire_directory(&dir);
                 }
             }
         }
@@ -3068,9 +3113,7 @@ impl MtcDualTrackTiledStore {
         self.persist_index()?;
 
         for dir in dirs_to_unlink {
-            if dir.exists() {
-                fs::remove_dir_all(&dir).map_err(|e| format!("PRUNE_REMOVE_DIR_FAILED: {e}"))?;
-            }
+            Self::retire_directory(&dir);
         }
         Ok(candidates)
     }

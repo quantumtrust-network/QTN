@@ -17,6 +17,8 @@ QuantumTrust Network is an open-source (Apache-2.0) post-quantum CA and confiden
 
 ---
 
+> Deploy a separate `qtn-signer --driver --issuer-jobs` process for each issuer alongside the vetKD and StrongBeacon driver. See [issuer inputs and pool replenishment](docs/threshold-protocol-21.md#issuer-driver) and [offline MTC export and verification](docs/merkle-tree-certificates.md) with `--save-evidence` and `--evidence`.
+
 ## Why QuantumTrust?
 
 Today's digital trust has two structural weak points:

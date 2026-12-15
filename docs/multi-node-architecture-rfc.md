@@ -256,6 +256,8 @@ The monolithic `qtn-core` daemon splits into three independent binaries with str
 
 ## 5. Implementation Roadmap (M1–M4 → First Public Multi-Host Testnet)
 
+Deploy separate vaults and supervisors for Root, ICA and vetKD. The two issuers consume offline job files. The vetKD driver handles both user and StrongBeacon extractions. Retain the command outboxes across restarts. Workers verify proofs at each stage. See [operating instructions](threshold-protocol-21.md#issuer-driver).
+
 All four milestones are 100% self-contained pure-Rust engineering with **zero external hardware, vendor, or regulatory blockers**. The first public multi-host testnet launches only after M1–M4 are complete so the network debuts directly on its zero-hardware-trust endgame architecture.
 
 ```mermaid

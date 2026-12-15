@@ -796,6 +796,18 @@ impl QtnConsensusState {
                 serde_json::json!({
                     "call_id": call.call_id(),
                     "kind": kind,
+                    "signing_purpose": exec.and_then(|e| (kind == "x509_sign").then_some(
+                        if e.crl.is_some() { "crl" } else if e.self_test.is_some() { "self_test" } else { "leaf" }
+                    )),
+                    "key_slot": exec.map(|e| e.context.key_slot.tag_byte()),
+                    "issuer_threshold": exec.filter(|_| kind == "x509_sign")
+                        .and_then(|e| self.canonical_chain.committee_epochs.get(&e.context.key_slot)).map(|s| s.threshold),
+                    "signing_batch": exec.and_then(|e| e.signing.as_ref()).map(|s| serde_json::json!({
+                        "bundle_id": s.manifest.bundle_id,
+                        "batch": s.batch.batch_idx,
+                        "context_hex": qtn_zk::threshold::hash("BatchContext", &s.batch).ok().map(hex::encode),
+                        "lock_hex": s.lock.as_ref().and_then(|l| qtn_zk::threshold::hash("SigningDecision", l).ok()).map(hex::encode)
+                    })),
                     "enqueued_height": call.enqueued_height(),
                     "expires_at_height": expires_at_height,
                     "beacon_round": beacon_round,
@@ -804,6 +816,8 @@ impl QtnConsensusState {
                     "next_attempt": attempt,
                     "attempt_deadline": attempt_deadline,
                     "active_authorization_id_hex": active_authorization_id_hex,
+                    "active_decision_hex": exec.and_then(|e| e.derivation.as_ref())
+                        .and_then(|d| qtn_zk::threshold::hash("VetKdDecision", d).ok()).map(hex::encode),
                     "active_signers": active_signers,
                 })
             })
@@ -812,6 +826,7 @@ impl QtnConsensusState {
             "chain_id": self.canonical_chain.chain_id,
             "height": self.canonical_chain.height,
             "vetkd_epoch": vetkd_epoch,
+            "vetkd_capacity": self.canonical_chain.threshold_accounting.vetkd_epoch_pool_capacity(vetkd_epoch),
             "vetkd_threshold": vetkd_threshold,
             "vetkd_epoch_remaining_slots": remaining_slots,
             "pending_orders": orders,
@@ -3587,7 +3602,7 @@ where
                                         now_unix.max(1),
                                         track.default_max_lifetime_secs(),
                                     )
-                                    .await
+                                    .await.map_err(|e| format!("CHECKPOINT_COMMITTED_LANDMARK_PENDING: {e}"))
                             } else {
                                 Ok(None)
                             }

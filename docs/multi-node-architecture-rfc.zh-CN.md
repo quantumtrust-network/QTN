@@ -256,6 +256,8 @@ flowchart TB
 
 ## 5. 分阶段实施路线图（M1–M4 → 首个公开多机测试网上线）
 
+部署时为 Root、ICA 和 vetKD 分配独立的金库与协调进程。前两者读取离线任务目录，后者处理用户提取和 StrongBeacon。待提交目录跨重启保留，worker 每个阶段独立校验证明。详见[运行步骤](threshold-protocol-21.zh-CN.md#issuer-driver)。
+
 全部四个里程碑均为纯 Rust 自研工程，**无任何外部硬件、厂商或监管阻塞项**。首个公开多主机测试网在 M1–M4 全部完工后直接以零硬件信任终局架构上线。
 
 ```mermaid

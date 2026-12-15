@@ -68,7 +68,7 @@ A practical question immediately pops up: *"If Landmarks are published periodica
 | Mode | How ACME Delivers It | What's Inside the Proof (`id-alg-mtcProof`) | Typical Size & Speed | When to Use |
 | :--- | :--- | :--- | :--- | :--- |
 | **1. Standalone MTC** *(Instant at Second 0)* | Returned immediately (`200 OK`) by `GET /acme/cert/{id}` as soon as the order finalizes, with `Link: <.../acme/cert/{id}/landmark>; rel="acme-optional-alternate"` | Merkle inclusion path to the current tree head **plus** `CA + >= 2` independent Mirror Cosigner `ML-DSA` signatures over `"subtree/v1\n\0"` | `~10.3–12.3 KB` total DER (still smaller than a legacy PQ X.509 + SCT chain!) | **Zero-wait startup**: deploy your new pod or domain the instant `acme finalize` completes |
-| **2. Landmark-Relative MTC** *(0-Signature Steady State)* | Poll `GET /acme/cert/{id}/landmark`: returns `202 Accepted` + `Retry-After` until a Landmark covers your leaf index, then `200 OK` PEM | **Zero signatures!** Only `(start=0, end=landmark_size)` + raw 32-byte SHA-256 Merkle sibling hashes | Proof **`~300–812 B` (`< 1 KB`)** · Full X.509 DER **`~2.4 KB`** · Verified in **`~1.69 µs`** | **High-speed steady state**: ACME client hot-swaps this in once the next Landmark lands |
+| **2. Landmark-Relative MTC** *(0-Signature Steady State)* | Poll `GET /acme/cert/{id}/landmark`: returns `202 Accepted` + `Retry-After` until a Landmark covers your leaf index, then `200 OK` PEM | **Zero signatures!** Only the left or right covering interval `[start, end)` + raw 32-byte SHA-256 Merkle sibling hashes | Proof **`~300–812 B` (`< 1 KB`)** · Full X.509 DER **`~2.4 KB`** · Verified in **`~1.69 µs`** | **High-speed steady state**: ACME client hot-swaps this in once the next Landmark lands |
 
 ---
 
@@ -98,7 +98,7 @@ Instead of forcing billions of clients or mirrors to query a live SQL/RPC databa
   - `/mtc/{track}/{log_no}/tile/entries/{index...}`
 - Any off-the-shelf CDN, S3/R2 bucket, or nginx cache can mirror the entire global PKI effortlessly.
 - **Disk-Backed Multi-Host Validator Storage & `O(Δ)` Zero-Clone Rollback**: On multi-host `qtn-validator` nodes, the in-memory chain runs in `frontier_only` mode (keeping only `O(log N)` frontier hashes in RAM) while full entries and height-8 tiles persist directly in `QtnStorageEngine.mtc_tiles` (`MtcTiledLogStore`), with speculative `O(Δ)` batch rollback and explicit multi-host checkpoint publishing (`POST /rpc/mtc/{track}/publish-checkpoint`).
-- **Zero-Compaction Generation Pruning**: Because certificates have short lifetimes ($\le 47$ days), once an entire `log_number` generation expires, nodes retire its whole tile directory in **$O(1)$ filesystem operations** while recording a signed `RetiredSerialRange` so old certificates from retired generations can never be replayed.
+- **Generation retirement.** The maximum lifetime is 47 days for Track A and 90 days for Track B. An older generation is eligible when `now_unix > max_not_after_unix`. Persist the retired ranges, rename the directory, then remove files in the background with retry on reopen. Work scales with the file count. Historical journals have separate retention. Normal speculative rollback uses the append delta. Disk truncation streams the surviving prefix one tile at a time.
 
 ### 4.3 RFC 9925 Unsigned MTC CA Anchor
 
@@ -148,20 +148,24 @@ cargo run --release -p qtn-cli -- mtc cosigners --track track-a --out /tmp/track
 cargo run --release -p qtn-cli -- mtc checkpoint --track track-a --log 1
 cargo run --release -p qtn-cli -- mtc landmarks --track track-a --log 1
 
-# 4. Export sample MTC certificates (to certs_out/) and run the 12-step offline PLANTS verifier
-cargo run --release -p qtn-core
-cargo run --release -p qtn-cli -- mtc-verify \
-  --cert certs_out/mtc_standalone.pem \
-  --ca /tmp/track_a_ca.pem \
-  --cosigners /tmp/track_a_cosigners.json
+# 4. Export evidence for a certificate issued by this gateway. Verify trust pins independently.
+qtn-cli mtc-verify --cert issued.pem --ca /tmp/track_a_ca.pem \
+  --cosigners /tmp/track_a_cosigners.json --save-evidence /tmp/issued.json
+qtn-cli mtc-verify --cert issued.pem --ca /tmp/track_a_ca.pem \
+  --cosigners /tmp/track_a_cosigners.json --evidence /tmp/issued.json \
+  --url http://127.0.0.1:1
 ```
+
+`--evidence` uses local inputs only. Verification still enforces signatures, time and fresh revocation status. Export again after expiry. Standalone needs signed status. Landmark evidence also carries the generation’s signed checkpoint and the target interval’s consistency proof. Raw `mtc landmarks --out` writes C2SP text. The separate `--landmarks-file` input expects JSON with proofs. The two default log numbers are 1 and 32769. Use `--log` after rotation.
+
+In multi-host deployments the log operator collects mirror signatures and submits the checkpoint to the validator publication route. Add `?landmark=1` to allocate a Landmark. On `CHECKPOINT_COMMITTED_LANDMARK_PENDING`, retry the same request to complete allocation. Check that the ACME and tile services agree on track, generation, size and root.
 
 ### Codebase Map
 
 | Module | Role |
 | :--- | :--- |
 | [`crates/qtn-core/src/mtc_plants/`](../crates/qtn-core/src/mtc_plants/) | Core IETF PLANTS implementation: `TrustAnchorId`, `MTCLogEntry`, RFC 9925 unsigned CA builder, Standalone & Landmark-Relative `id-alg-mtcProof` X.509 encoder, height-8 tiled math, and 12-step clock-anchored `verify.rs` |
-| [`crates/qtn-node/src/mtc_tiled_store.rs`](../crates/qtn-node/src/mtc_tiled_store.rs) | Persistent dual-track `C2SP tlog-tiles` store (`8,192 B` immutable tiles), `MtcDualTrackFrontier`, multi-generation rotation, and `O(1)` retired-generation pruning |
+| [`crates/qtn-node/src/mtc_tiled_store.rs`](../crates/qtn-node/src/mtc_tiled_store.rs) | Persistent dual-track `C2SP tlog-tiles` store (`8,192 B` immutable tiles), `MtcDualTrackFrontier`, multi-generation rotation, and background retired-generation pruning |
 | [`crates/qtn-core/src/acme_server.rs`](../crates/qtn-core/src/acme_server.rs) | Standard RFC 8555 ACME v2 endpoints, `202 -> 200` `/acme/cert/{id}/landmark` polling, `/mtc/{track}/{log_no}/*` static tile routes, and CA-signed `cosigners.json` revocation feed |
 
 ---

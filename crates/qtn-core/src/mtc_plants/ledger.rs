@@ -175,6 +175,21 @@ pub struct CertRegistryLedger {
     active_count: u64,
     revoked_count: u64,
     pub mtc_logs: MtcDualTrackTiledStore,
+    crl_cache: CrlCache,
+}
+
+// Derived data only. Independent clones and restored ledgers start cold.
+// Cache the current version and at most one frozen order per issuer.
+#[derive(Default, Debug)]
+struct CrlCache {
+    versions: std::sync::Mutex<BTreeMap<[u8; 20], crate::threshold::Id>>,
+    frozen:
+        std::sync::Mutex<BTreeMap<[u8; 20], (u64, crate::orders::CrlOrder, std::sync::Arc<[u8]>)>>,
+}
+impl Clone for CrlCache {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
 }
 
 impl PartialEq for CertRegistryLedger {
@@ -209,6 +224,7 @@ impl CertRegistryLedger {
             active_count: 0,
             revoked_count: 0,
             mtc_logs: MtcDualTrackTiledStore::new_in_memory(pen),
+            crl_cache: CrlCache::default(),
         }
     }
 
@@ -226,6 +242,9 @@ impl CertRegistryLedger {
 
     #[inline]
     pub(crate) fn sync_counts_to(&mut self, active: u64, revoked: u64) {
+        if self.revoked_count != revoked {
+            self.crl_cache = CrlCache::default();
+        }
         self.active_count = active;
         self.revoked_count = revoked;
     }
@@ -272,6 +291,11 @@ impl CertRegistryLedger {
         self.block_height = new_height;
         let new_status = record.status;
         let old = self.records.insert(key, record).map(|r| r.status);
+        if matches!(old, Some(CertLifecycleStatus::Revoked { .. }))
+            || matches!(new_status, CertLifecycleStatus::Revoked { .. })
+        {
+            self.crl_cache = CrlCache::default();
+        }
         Self::adjust_counts_for_transition(
             &mut self.active_count,
             &mut self.revoked_count,
@@ -980,6 +1004,7 @@ impl<K: Ord> OverlaySetDelta<K> {
 /// transitions, a `Copy` `3,104 B` [`MtcDualTrackFrontier`], and `pending_mtc_entries` without ever
 /// cloning `CertRegistryLedger::records` or `MtcDualTrackTiledStore`.
 pub struct CertRegistryOverlay<'a> {
+    crl_cache: &'a CrlCache,
     pub records: OverlayMap<'a, Hash256, CtCertRecord>,
     pub revocation_dates: OverlayMap<'a, Hash256, String>,
     pub block_height: u64,
@@ -990,8 +1015,59 @@ pub struct CertRegistryOverlay<'a> {
 }
 
 impl<'a> CertRegistryOverlay<'a> {
+    pub(crate) fn crl_entries_if_changed(
+        &self,
+        ski: &[u8; 20],
+        previous: Option<crate::threshold::Id>,
+    ) -> Result<Option<Vec<crate::x509::RevokedEntry>>, String> {
+        let clean = self.revocation_dates.writes.is_empty();
+        if clean
+            && previous.is_some()
+            && self.crl_cache.versions.lock().unwrap().get(ski).copied() == previous
+        {
+            return Ok(None);
+        }
+        let entries = crate::orders::CrlOrder::entries(self, ski)?;
+        let version = crate::orders::CrlOrder::version(&entries)?;
+        if clean {
+            self.crl_cache
+                .versions
+                .lock()
+                .unwrap()
+                .insert(*ski, version);
+        }
+        Ok((Some(version) != previous).then_some(entries))
+    }
+
+    pub(crate) fn frozen_crl_tbs(
+        &self,
+        crl: &crate::orders::CrlOrder,
+        height: u64,
+    ) -> Result<Option<std::sync::Arc<[u8]>>, String> {
+        let ski = *crl.issuer_ski;
+        if let Some((h, saved, bytes)) = self.crl_cache.frozen.lock().unwrap().get(&ski) {
+            if *h == height && saved == crl {
+                return Ok(Some(bytes.clone()));
+            }
+        }
+        let entries = crate::orders::CrlOrder::entries_at(self, &ski, height)?;
+        let Ok(tbs) = crl.reconstruct(&entries) else {
+            return Ok(None);
+        };
+        let bytes: std::sync::Arc<[u8]> = tbs.into();
+        if self.revocation_dates.writes.is_empty() {
+            self.crl_cache
+                .frozen
+                .lock()
+                .unwrap()
+                .insert(ski, (height, crl.clone(), bytes.clone()));
+        }
+        Ok(Some(bytes))
+    }
+
     pub fn new(base: &'a CertRegistryLedger) -> Self {
         Self {
+            crl_cache: &base.crl_cache,
             records: OverlayMap::new(&base.records),
             revocation_dates: OverlayMap::new(&base.revocation_dates),
             block_height: base.block_height,
@@ -1146,6 +1222,7 @@ impl CertRegistryUndo {
     pub fn rollback(self, target: &mut CertRegistryLedger) -> Result<(), String> {
         let mtc_res = target.mtc_logs.rollback_dual_track_undo(self.mtc_undo);
         self.records.apply(&mut target.records);
+        target.crl_cache = CrlCache::default();
         self.revocation_dates.apply(&mut target.revocation_dates);
         target.block_height = self.prev_block_height;
         target.active_count = self.prev_active_count;
@@ -1182,6 +1259,9 @@ impl CertRegistryDelta {
             .mtc_logs
             .append_dual_track_atomic_reversible(&track_a_batch, &track_b_batch)?;
         let inv_rec = self.records.apply_reversible(&mut target.records);
+        if !self.revocation_dates.writes.is_empty() {
+            target.crl_cache = CrlCache::default();
+        }
         let inv_rev = self.revocation_dates.apply_reversible(&mut target.revocation_dates);
         target.block_height = self.block_height;
         target.active_count = self.active_count;

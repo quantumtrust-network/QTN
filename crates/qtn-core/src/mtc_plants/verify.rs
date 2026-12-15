@@ -728,14 +728,18 @@ fn validate_leaf_extensions_policy(
     })
 }
 
-/// Mandatory clock-anchored 12-step IETF PLANTS MTC verifier (`draft-ietf-plants-merkle-tree-certs-09` §7.2).
-///
-/// Requires explicit wall-clock `now_unix` (seconds since UNIX Epoch) and [`MtcVerifierContext`].
-pub fn verify_mtc_certificate(
+/// Unverified discovery hint only. Call verify_mtc_certificate before trusting any field.
+pub fn mtc_landmark_target(cert_der: &[u8]) -> Result<Option<(u64, u64)>, MtcVerifyError> {
+    let (_, proof) = parse_certificate_proof(cert_der)?;
+    Ok(proof
+        .signatures_wire
+        .is_empty()
+        .then_some((proof.start, proof.end)))
+}
+
+fn parse_certificate_proof(
     cert_der: &[u8],
-    ctx: &MtcVerifierContext,
-    now_unix: u64,
-) -> Result<VerifiedMtcCertificate, MtcVerifyError> {
+) -> Result<(&[u8], BorrowedMtcProof<'_>), MtcVerifyError> {
     // Outer `Certificate ::= SEQUENCE { tbsCertificate, signatureAlgorithm, signatureValue }`
     let mut top = DerReader::new(cert_der);
     let (cert_seq, _) = top
@@ -776,6 +780,19 @@ pub fn verify_mtc_certificate(
         ));
     }
     let proof = BorrowedMtcProof::parse(&sig_bs_body[1..])?;
+
+    Ok((tbs_body, proof))
+}
+
+/// Mandatory clock-anchored 12-step IETF PLANTS MTC verifier (`draft-ietf-plants-merkle-tree-certs-09` §7.2).
+///
+/// Requires explicit wall-clock `now_unix` (seconds since UNIX Epoch) and [`MtcVerifierContext`].
+pub fn verify_mtc_certificate(
+    cert_der: &[u8],
+    ctx: &MtcVerifierContext,
+    now_unix: u64,
+) -> Result<VerifiedMtcCertificate, MtcVerifyError> {
+    let (tbs_body, proof) = parse_certificate_proof(cert_der)?;
 
     // Parse `TBSCertificate` in strict DER order:
     let mut tr = DerReader::new(tbs_body);

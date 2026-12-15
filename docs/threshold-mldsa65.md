@@ -64,9 +64,9 @@ flowchart LR
         DKG["Dealerless DKG\n(No node ever sees full key)"] --> PRE["16-Slot Nonce Bundle\n(Unbiased 20-bit masks y_0..y_15)"]
     end
 
-    subgraph Online["2. Single-Round Online Signing"]
-        REQ["Finalized Order +\ndACME & CAA Proof"] --> WAL["128-Byte fsync WAL\n(Burn all 16 slots first)"]
-        WAL --> MPC["Private MPC Bound Check\n(Check z, r_0, hints in secret)"]
+    subgraph Online["2. Batched Online Signing"]
+        REQ["Finalized Order +\ndACME & CAA Proof"] --> WAL["128-Byte fsync WAL\n(Reserve once, consume by batch)"]
+        WAL --> MPC["Private MPC Bound Check\n(1/2/4/8/16 slots per batch, up to 2 per check)"]
         MPC -->|"Rejected slots stay sealed"| OPEN["Open Lowest Passing Slot\n(~97% bundle hit rate)"]
         OPEN --> GATE["Independent FIPS 204\nVerification Release Gate"]
     end
@@ -87,17 +87,17 @@ No "trusted dealer" ever creates the CA key and hands out pieces. During committ
 
 Waiting for 4–5 network round-trips every time rejection sampling fails would make WAN signing sluggish. Instead, signers do the heavy lifting **offline in the background** before any user asks for a signature:
 
-- Signers jointly pre-compute **bundles of 16 parallel nonce slots** (`SLOTS = 16`, zero-based indices `0..15`).
+- Signers jointly pre-compute **bundles of 16 nonce slots** (`SLOTS = 16`, zero-based indices `0..15`).
 - Each slot contains secret-shared, MAC-authenticated masks $y_m$ sampled uniformly across the exact 20-bit FIPS 204 interval $[-\gamma_1 + 1, \gamma_1]$, along with pre-computed high/low rounding helpers for $w = A \cdot y$.
 - Crucially, QuantumTrust applies **zero biased pre-filtering** on $w_0$ during preprocessing so the resulting signature distribution remains statistically faithful to FIPS 204.
-- Because each individual slot passes with ~19.6% probability, running 16 independent slots in parallel boosts the **single-bundle rejection-sampling hit rate to ~97%** ($1 - (1 - 0.196)^{16} \approx 96.9\%$). Note that ~97% measures the mathematical acceptance rate of a 16-slot bundle — end-to-end WAN signing latency also includes the online active-MPC micro-batch conversion (`check_batch`) and finality settlement.
+- Because each individual slot passes with ~19.6% probability, having 16 independent candidates boosts the **single-bundle rejection-sampling hit rate to ~97%** ($1 - (1 - 0.196)^{16} \approx 96.9\%$). Note that ~97% measures the mathematical acceptance rate of a 16-slot bundle — end-to-end WAN signing latency also includes the online active-MPC micro-batch conversion (`check_batch`) and finality settlement.
 
 ### Step 3: Crash-Safe WAL Tombstones (Defeating Trap 2)
 
 When a finalized signing order arrives from the L1 BFT consensus chain:
 
 1. Each isolated `qtn-signer` process independently verifies the consensus finality proof, `dACME` multi-perspective domain attestations, `CAA` policy, and the exact X.509 `To-Be-Signed` (`TBS`) certificate bytes.
-2. **Before computing or releasing a single byte of signature share**, `qtn-signer` appends and `fsync`s a **128-byte fixed-frame Write-Ahead Log (`WAL`) tombstone** (`crates/qtn-node/src/signer_vault.rs`) marking that entire 16-slot bundle as permanently spent.
+2. The chain assigns the entire bundle to one attempt. Each worker reserves it and journals the cumulative consumed-slot bitmap per batch. Each WAL frame is 128 bytes. Ready-header confirmation stages only new senders and syncs the WAL and metadata watermark before replying.
 3. If `fsync` fails, the vault immediately disables itself (`SIGNER_VAULT_POISONED`) and refuses to sign rather than risk nonce reuse. On restart after a power loss, any reserved or partially used bundle is retired automatically.
 
 ### Step 4: Private MPC Bound Checking & Single-Winner Opening (Defeating Trap 1)
@@ -105,18 +105,20 @@ When a finalized signing order arrives from the L1 BFT consensus chain:
 Once the WAL tombstone is durable on disk:
 
 - Instead of broadcasting $z_{i,m}$ in the clear, the signers run a **private multi-party bound check** (`crates/qtn-mpc`, authenticated with hardware carryless-multiply `GF(2^128)` SPDZ MACs via ARM `vmull_p64` / x86 `pclmulqdq`).
-- Across all 16 slots simultaneously, the circuit checks the four exact FIPS 204 acceptance rules **without revealing $z_m$ or $r_{0,m}$**:
+- In groups of at most two slots, the circuit checks the four exact FIPS 204 acceptance rules **without revealing $z_m$ or $r_{0,m}$**:
   1. Response norm: $||z_m||_\infty < \gamma_1 - \beta$
   2. Low-bits rounding margin: $||r_{0,m}||_\infty < \gamma_2 - \beta$
   3. Hint norm bound: $||c \cdot t_0||_\infty < \gamma_2$
   4. Total hint weight: $\text{weight}(h_m) \le \omega = 55$
 - **Honest-Majority Signing-Session Privacy Threshold & `t <= 15` Field Limit**: Inside each `t`-party online bit-sliced MPC session (`crates/qtn-core/src/bitsliced_mpc.rs`), the active-secure core comprises `2 f_s + 1` parties where $f_s = \lfloor (t - 1) / 2 \rfloor$. Consequently, **signing-session privacy holds against up to $f_s$ colluding core signers** (for example, up to `4` of `9` in the `9-of-13` ICA session or `5` of `11` in the `11-of-16` Root session — **not** `(t - 1)` dishonest-majority privacy). Because bit-sliced sharing operates over $\mathbb{F}_{2^4} \subset \mathbb{F}_{2^{128}}$, which has `15` non-zero evaluation points, active bit-sliced sessions support **`t <= 15`** (covering both `9-of-13` ICA and `11-of-16` Root; `t >= 16` requires an extension field).
-- **Independent CRL Signing Path**: Revocation list (`CRL`) issuance uses its own independent threshold path so a stalled or rejected leaf certificate order can never block emergency revocation signing.
+- **CRL scheduling.** Root and ICA have separate inventories. Each issuer finishes its live bundle and gives CRLs priority at the next allocation. Revocation is effective immediately. Publishing the signed list still requires issuer capacity.
 - **Rejected slots never open.** Before any opening, all parties execute post-commit `BBCG+19`/`BGIN19` `dZK` multiplication checks. Rejected slots stay masked and are erased from RAM, leaking **zero bits** of boundary information.
-- Only the **lowest-index passing slot** $m^* \in \{0..15\}$ is opened to assemble the winning $(c, z_{m^*}, h_{m^*})$ signature. If all 16 slots happen to reject (~3% probability), the ledger cleanly records a rejection receipt and moves to a fresh 16-slot bundle (up to a bounded renewal limit).
+- Only the **lowest-index passing slot** $m^* \in \{0..15\}$ is opened to assemble the winning $(c, z_{m^*}, h_{m^*})$ signature. If all 16 slots happen to reject (~3% probability), the ledger cleanly closes the attempt and the coordinator must use a fresh bundle (up to a bounded renewal limit).
 - **Mandatory Release Gate**: Before returning the signature, the node runs an independent `fips204::ml_dsa_65::PublicKey::verify` check against the CA's public key. A malformed signature can never escape to a client or transparency log.
 
 ---
+
+Allowed batch widths are 1, 2, 4, 8 and 16. Workers prepare the batch, then stop at the first passing group of at most two slots. Report `precomputed_slots`, `evaluated_slots` and the absolute winning index `accepted_slot` separately. The `preparation_us` and `mpc_elapsed_us` counters cover preparation and checking. End-to-end measurements also include WAL sync, locking, release and receipt finality. A rotated issuer uses the confirmed epoch threshold for preparation and signing. See [issuer processes and job files](threshold-protocol-21.md#issuer-driver).
 
 ## 4. Accountable Committee Rotation & Slashing
 
@@ -151,7 +153,7 @@ It doesn't need to — because QuantumTrust stratifies workloads across two comp
 | **Signature Standard** | NIST FIPS 204 `ML-DSA-65` | `1,952 B` public key · `3,309 B` signature |
 | **Lattice Security (Core-SVP)** | `182.2 bits` classical / `165.4 bits` quantum | NIST Security Category 3 ($q = 8{,}380{,}417$, $K=6, L=5, \eta=4, \gamma_1=2^{19}$) |
 | **Committee Quorums & MPC Privacy** | Root `11-of-16` ($f_s=5$) · ICA `9-of-13` ($f_s=4$) | BFT committees (`MIN_L2_SIGNER_BOND_UQTN = 100 QTN`, 28-day cooldown); bit-sliced MPC session privacy tolerates $f_s = \lfloor(t-1)/2\rfloor$ colluding core signers (`t <= 15` over $\mathbb{F}_{2^4}$) |
-| **Bundle Parallelism** | `16` slots (`SLOTS = 16`, indices `0..15`) | ~19.6% unbiased per-slot hit rate $\rightarrow$ **~97% single-bundle rejection-sampling hit rate** (distinct from WAN round-trip latency) |
+| **Bundle capacity** | `16` slots (`SLOTS = 16`, indices `0..15`) | ~19.6% unbiased per-slot hit rate $\rightarrow$ **~97% single-bundle rejection-sampling hit rate** (distinct from WAN round-trip latency) |
 | **WAL Replay Protection** | `128-byte` fixed-frame `fsync` journal | Appended & synced before share release; retires incomplete slots on crash recovery |
 | **STARK Field & Hash** | `KoalaBear` ($2^{31}-2^{24}+1$, deg-5) + `Poseidon2` | `SignAndShareAir (B=2, n=13)` on M1 Pro (8 threads): `12.5 ms` trace · `1.49 s` full ZK prove · **`8.1 ms` verify** |
 

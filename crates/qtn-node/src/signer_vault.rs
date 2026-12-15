@@ -653,9 +653,11 @@ impl SignerVaultData {
     /// Computes and verifies this vault's active Poseidon2 share/anchor commitment `C_i^(e)`
     /// across both `ML-DSA-65` (`Root`/`Ica`) and Module-MP12 `VetKd` (`Z07`, `V13`, `V14`).
     pub fn active_share_commitment(&self) -> Result<[u8; 32], String> {
-        self.validate_share_semantics()?;
         match self.key_slot {
             ThresholdKeySlot::VetKd => {
+                if !self.share_coeffs.is_empty() || !self.blind_coeffs.is_empty() {
+                    return Err("legacy vetKD vault share".into());
+                }
                 let raw = self
                     .vetkd_mp12_payload
                     .as_ref()
@@ -666,14 +668,17 @@ impl SignerVaultData {
                     raw,
                 )
             }
-            ThresholdKeySlot::Root | ThresholdKeySlot::Ica => qtn_zk::compute_share_commitment(
-                self.key_slot.tag_byte(),
-                self.key_slot.share_profile(),
-                self.epoch,
-                self.node_id,
-                &self.share_coeffs,
-                &self.share_salt,
-            ),
+            ThresholdKeySlot::Root | ThresholdKeySlot::Ica => {
+                self.validate_share_semantics()?;
+                qtn_zk::compute_share_commitment(
+                    self.key_slot.tag_byte(),
+                    self.key_slot.share_profile(),
+                    self.epoch,
+                    self.node_id,
+                    &self.share_coeffs,
+                    &self.share_salt,
+                )
+            }
         }
     }
 
@@ -754,6 +759,9 @@ pub fn encrypt_vault_bytes(
     let plaintext = Zeroizing::new(
         cbor2::to_canonical_vec(data).map_err(|e| format!("vault CBOR encode failed: {e}"))?,
     );
+    if plaintext.len() > MAX_ENCRYPTED_VAULT_BYTES - VAULT_HEADER_LEN - 16 {
+        return Err("vault exceeds recoverable metadata limit".into());
+    }
     let key = derive_vault_key(passphrase, &salt, kdf_rounds)?;
     let cipher = ChaCha20Poly1305::new_from_slice(&*key)
         .map_err(|_| "vault AEAD key init failed".to_string())?;
@@ -779,7 +787,7 @@ pub fn decrypt_vault_bytes(
     passphrase: &[u8],
     kdf_rounds: u32,
 ) -> Result<SignerVaultData, String> {
-    if raw.len() < VAULT_HEADER_LEN + 16 {
+    if raw.len() < VAULT_HEADER_LEN + 16 || raw.len() > MAX_ENCRYPTED_VAULT_BYTES {
         return Err("VAULT_CORRUPT: payload shorter than header + AEAD tag".into());
     }
     if &raw[..8] != VAULT_MAGIC {
@@ -848,15 +856,15 @@ pub struct IsolatedSignerVault<E: StorageContext> {
     consumed_whole_bundles: BTreeSet<u64>,
     consumed_any_slot_bundles: BTreeSet<u64>,
     consumed_vetkd_sessions: BTreeSet<u64>,
-    /// In-memory verified cache of the decoded Module-MP12 [`ReplicaVetKdShare`] keyed by
-    /// `(node_id, epoch, payload_sha3, mpk_digest)` (`V09`: eliminates 4x vault decode/verify per derivation).
-    cached_vetkd_share: Option<(
-        NodeId,
-        u64,
-        [u8; 32],
-        [u8; 32],
-        Arc<qtn_core::pq_vetkd::ReplicaVetKdShare>,
-    )>,
+    cached_vetkd_share: Option<VerifiedPool>,
+}
+
+// The public data field is also used by fixture builders. Compare the exact
+// serialized value so replacing a payload cannot reuse the prior verification.
+struct VerifiedPool {
+    bytes: Zeroizing<Vec<u8>>,
+    commitment: [u8; 32],
+    share: Arc<qtn_core::pq_vetkd::ReplicaVetKdShare>,
 }
 
 impl<E: StorageContext> IsolatedSignerVault<E> {
@@ -888,8 +896,25 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             .ok_or_else(|| "SIGNER_VAULT_POISONED: signer vault Metadata handle missing".into())
     }
 
-    /// Loads and caches the verified Module-MP12 [`ReplicaVetKdShare`] in RAM keyed by
-    /// `(node_id, epoch, payload_sha3, mpk_digest)` (`V09`).
+    fn matching_pool(&self) -> Option<&VerifiedPool> {
+        let cached = self.cached_vetkd_share.as_ref()?;
+        let data = &self.data;
+        (data.key_slot == ThresholdKeySlot::VetKd
+            && data.node_id == cached.share.node_id
+            && data.epoch == cached.share.epoch
+            && data.share_coeffs.is_empty()
+            && data.blind_coeffs.is_empty()
+            && cached.bytes.as_slice() == data.vetkd_mp12_payload.as_ref()?.as_slice())
+        .then_some(cached)
+    }
+
+    pub(crate) fn verified_commitment(&self) -> Result<[u8; 32], String> {
+        if let Some(cached) = self.matching_pool() {
+            return Ok(cached.commitment);
+        }
+        self.data.active_share_commitment()
+    }
+
     pub fn load_cached_vetkd_share(
         &mut self,
         epoch: u64,
@@ -900,12 +925,10 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             .vetkd_mp12_payload
             .as_ref()
             .ok_or("unprovisioned VetKd MP12 vault payload")?;
-        let payload_sha3: [u8; 32] = Sha3_256::digest(raw_payload.as_slice()).into();
         let node = self.data.node_id;
-        let mpk_digest = *mpk.mpk_digest;
-        if let Some((cn, ce, cp, cm, ref arc)) = self.cached_vetkd_share {
-            if cn == node && ce == epoch && cp == payload_sha3 && cm == mpk_digest {
-                return Ok(Arc::clone(arc));
+        if let Some(cached) = self.matching_pool() {
+            if cached.share.epoch == epoch && &cached.share.mpk == mpk {
+                return Ok(Arc::clone(&cached.share));
             }
         }
         let rep = qtn_core::committee::vetkd_share_from_vault_bytes(
@@ -916,7 +939,11 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             self.data.pairwise_prf_book(),
         )?;
         let arc = Arc::new(rep);
-        self.cached_vetkd_share = Some((node, epoch, payload_sha3, mpk_digest, Arc::clone(&arc)));
+        self.cached_vetkd_share = Some(VerifiedPool {
+            commitment: arc.public_anchor.anchor_commitment(epoch, node)?,
+            share: Arc::clone(&arc),
+            bytes: Zeroizing::new(raw_payload.to_vec()),
+        });
         Ok(arc)
     }
 
@@ -1275,6 +1302,9 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
                 return Err("rollback or foreign vault".into());
             }
         }
+        if self.verified_checkpoint()? == Some((h, digest, usage, scope)) {
+            return Ok(());
+        }
         self.retire_allocations(Some(h)).await?;
         let mut meta = self.take_vault_meta()?;
         self.poisoned = true;
@@ -1362,7 +1392,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
 
     /// Atomically validates, appends, and syncs a batch of frames with ONE WAL `sync()` and ONE
     /// Metadata watermark `sync()` (`S06`: preserves persist-before-release ordering).
-    pub async fn record_authorized_batch(
+    async fn record_authorized_batch(
         &mut self,
         frames: &[ConsumedNonceFrame],
     ) -> Result<u64, String> {
@@ -1378,10 +1408,23 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
                 return Err("invalid WAL frame".into());
             }
         }
-        // Pre-validate the entire batch on a cloned check against `journal_index` before mutating disk.
-        let mut staged_index = self.journal_index.clone();
+        // Ready rows only insert new (reservation, batch, sender) keys. Check
+        // against history by lookup and detect duplicates locally in O(batch) space.
+        let mut staged = JournalIndex::default();
         for &frame in frames {
-            staged_index.accept(frame)?;
+            if frame.kind != NonceTombstoneKind::Ready {
+                return Err("only ready headers can be batched".into());
+            }
+            let k = (frame.key_slot, frame.key_id, frame.epoch, frame.primary_id);
+            if self
+                .journal_index
+                .ready
+                .get(&(k, frame.sub_slot))
+                .is_some_and(|row| row.contains_key(&frame.bitmap))
+            {
+                return Err("replayed ready header".into());
+            }
+            staged.accept(frame)?;
         }
         let wal = self.take_wal()?;
         self.poisoned = true;
@@ -1406,35 +1449,18 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
                 return Err(format!("sync signer WAL frame batch failed: {e}"));
             }
         };
-        let needs_meta_sync = frames.iter().any(|f| f.key_id != [0; 32]);
-        if needs_meta_sync {
-            let mut meta = self.vault_meta.take().ok_or("vault metadata missing")?;
-            for frame in frames {
-                if frame.key_id != [0; 32]
-                    && matches!(
-                        frame.kind,
-                        NonceTombstoneKind::Close | NonceTombstoneKind::OpenWinner
-                    )
-                {
-                    meta.remove(&U64::new(
-                        material::bank(frame.epoch) + material::ALLOCATION,
-                        frame.primary_id,
-                    ));
-                    for i in 1..=(qtn_zk::threshold::SLOTS as u8) {
-                        meta.remove(&U64::new(material::bank(frame.epoch) + i, frame.primary_id));
-                    }
-                }
-            }
-            meta.put(U64::new(0, 1), wal.size().to_be_bytes().to_vec());
-            self.vault_meta = Some(
-                meta.sync()
-                    .await
-                    .map_err(|e| format!("sync WAL watermark batch: {e}"))?,
-            );
-        }
+        let mut meta = self.vault_meta.take().ok_or("vault metadata missing")?;
+        meta.put(U64::new(0, 1), wal.size().to_be_bytes().to_vec());
+        self.vault_meta = Some(
+            meta.sync()
+                .await
+                .map_err(|e| format!("sync WAL watermark batch: {e}"))?,
+        );
         self.wal = Some(wal);
+        for (key, row) in staged.ready {
+            self.journal_index.ready.entry(key).or_default().extend(row);
+        }
         self.poisoned = false;
-        self.journal_index = staged_index;
         for frame in frames {
             self.record_frame_in_memory(frame);
         }
@@ -1691,6 +1717,66 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         self.poisoned = false;
         Ok(())
     }
+    /// The pool candidate is encrypted independently and never replaces the
+    /// active vault until its exact commitment is observed in finalized state.
+    pub(crate) fn pending_pool(&self, pass: &[u8]) -> Result<Option<SignerVaultData>, String> {
+        let meta = self.vault_meta.as_ref().ok_or("missing vault")?;
+        meta.get(&U64::new(0, 6))
+            .map(|raw| decrypt_vault_bytes(raw, pass, self.kdf_rounds))
+            .transpose()
+    }
+
+    pub(crate) async fn stage_pool(
+        &mut self,
+        next: &SignerVaultData,
+        pass: &[u8],
+    ) -> Result<(), String> {
+        if next.node_id != self.data.node_id
+            || next.epoch != self.data.epoch
+            || next.key_slot != ThresholdKeySlot::VetKd
+            || self.data.key_slot != next.key_slot
+            || self.pending_rotation()?.is_some()
+        {
+            return Err("wrong pool epoch".into());
+        }
+        let blob = encrypt_vault_bytes(next, pass, self.kdf_rounds)?;
+        let mut meta = self.take_vault_meta()?;
+        self.poisoned = true;
+        meta.put(U64::new(0, 6), blob);
+        self.vault_meta = Some(meta.sync().await.map_err(|e| format!("stage pool: {e}"))?);
+        self.poisoned = false;
+        Ok(())
+    }
+
+    pub(crate) async fn accept_pool(
+        &mut self,
+        next: SignerVaultData,
+        expected: [u8; 32],
+    ) -> Result<(), String> {
+        if next.node_id != self.data.node_id
+            || next.epoch != self.data.epoch
+            || next.key_slot != ThresholdKeySlot::VetKd
+            || next.active_share_commitment()? != expected
+        {
+            return Err("pool candidate commitment mismatch".into());
+        }
+        let mut meta = self.take_vault_meta()?;
+        self.poisoned = true;
+        let key = U64::new(0, 6);
+        let enc = meta.get(&key).ok_or("missing staged pool")?.clone();
+        meta.put(vault_blob_meta_key(), enc);
+        meta.remove(&key);
+        self.vault_meta = Some(
+            meta.sync()
+                .await
+                .map_err(|e| format!("activate pool: {e}"))?,
+        );
+        self.data = next;
+        self.cached_vetkd_share = None;
+        self.poisoned = false;
+        Ok(())
+    }
+
     pub(crate) fn pending_rotation(&self) -> Result<Option<serde_bytes::ByteArray<32>>, String> {
         let meta = self.vault_meta.as_ref().ok_or("missing vault")?;
         match (meta.get(&U64::new(0, 3)), meta.get(&U64::new(0, 4))) {
@@ -1725,8 +1811,10 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         let mut meta = self.take_vault_meta()?;
         self.poisoned = true;
         material::discard_retired(&mut meta, 0, Some(self.data.epoch));
+        meta.remove(&U64::new(0, 6));
         meta.put(vault_blob_meta_key(), sealed);
         self.vault_meta = Some(meta.sync().await.map_err(|e| format!("retire sync: {e}"))?);
+        self.cached_vetkd_share = None;
         self.data = blank;
         self.poisoned = false;
         Ok(())
@@ -1734,6 +1822,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
 
     pub(crate) fn swap_staged(&mut self) -> Result<(), String> {
         let next = self.staged.as_mut().ok_or("no staged epoch")?;
+        self.cached_vetkd_share = None;
         std::mem::swap(&mut self.data, next);
         self.using_staged = !self.using_staged;
         Ok(())
@@ -1778,6 +1867,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         self.poisoned = true;
         material::discard_retired(&mut meta, 0, Some(epoch));
         if active {
+            meta.remove(&U64::new(0, 6));
             meta.put(vault_blob_meta_key(), raw);
         }
         meta.remove(&U64::new(0, 3));
@@ -1788,6 +1878,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
                 .map_err(|e| format!("rotation sync: {e}"))?,
         );
         if active {
+            self.cached_vetkd_share = None;
             self.data = self.staged.take().ok_or("missing activated epoch")?;
         }
         self.staged = None;
@@ -1902,6 +1993,9 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             material::discard_retired(&mut meta, 0, Some(self.data.epoch));
             meta.put(vault_blob_meta_key(), enc);
         }
+        if pending.is_none() {
+            meta.remove(&U64::new(0, 6));
+        }
         meta.put(U64::new(0, 5), new_epoch.to_be_bytes().to_vec());
         match meta.sync().await {
             Ok(meta) => self.vault_meta = Some(meta),
@@ -1914,6 +2008,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         if pending.is_some() {
             self.staged = Some(next);
         } else {
+            self.cached_vetkd_share = None;
             self.data = next;
         }
         self.poisoned = false;
@@ -2568,6 +2663,92 @@ mod tests {
             prf[&1].peer_seeds.clone(),
         );
         assert!(encrypt_vault_bytes(&bad_vetkd, b"v23-pass", 50).is_err());
+    }
+
+    #[test]
+    fn staged_pool_survives_restart_and_needs_finalized_commitment() {
+        use qtn_core::pq_vetkd::{
+            replenish_vetkd_perturbation_pool_dev, run_pq_vetkd_dkg,
+            try_replica_vetkd_share_to_vault_bytes,
+        };
+        use rand::SeedableRng;
+        let mut rng = rand_chacha::ChaCha20Rng::seed_from_u64(3921);
+        let books = qtn_core::shamir::setup_pairwise_prf_network(4, &mut rng);
+        let (master, mut replicas) = run_pq_vetkd_dkg(3, 4, &books, &mut rng);
+        let old = SignerVaultData::generate_fresh_vetkd(
+            1,
+            1,
+            try_replica_vetkd_share_to_vault_bytes(&replicas[&1]).unwrap(),
+            books[&1].peer_seeds.clone(),
+        );
+        let first = replenish_vetkd_perturbation_pool_dev(&mut replicas, 1, &mut rng).unwrap()[0];
+        let dir = std::env::temp_dir().join(format!(
+            "qtn-stage-test-{}-{}",
+            std::process::id(),
+            qtn_core::clock::unix_now_ms()
+        ));
+        assert!(
+            replicas
+                .get_mut(&1)
+                .unwrap()
+                .attach_perturbation_spill_dir(&dir)
+                .unwrap()
+                > 0
+        );
+        let mut next = old.clone();
+        let mut bytes = try_replica_vetkd_share_to_vault_bytes(&replicas[&1]).unwrap();
+        next.vetkd_mp12_payload.as_mut().unwrap().as_mut().zeroize();
+        next.vetkd_mp12_payload = Some(ByteBuf::from(std::mem::take(&mut *bytes)));
+        let expected = next.active_share_commitment().unwrap();
+        drop(replicas);
+        std::fs::remove_dir_all(dir).unwrap();
+        commonware_runtime::deterministic::Runner::seeded(123).start(|context| async move {
+            let mut vault = IsolatedSignerVault::create_with_rounds(
+                context.child("initial"),
+                "pool",
+                old,
+                b"pass",
+                50,
+            )
+            .await
+            .unwrap();
+            vault.stage_pool(&next, b"pass").await.unwrap();
+            drop(vault);
+            let mut vault = IsolatedSignerVault::open_with_rounds(
+                context.child("recovery"),
+                "pool",
+                b"pass",
+                50,
+            )
+            .await
+            .unwrap();
+            assert!(!vault
+                .load_cached_vetkd_share(1, &master)
+                .unwrap()
+                .has_available_slot(first));
+            let staged = vault.pending_pool(b"pass").unwrap().unwrap();
+            assert!(vault.accept_pool(staged, [0; 32]).await.is_err());
+            let staged = vault.pending_pool(b"pass").unwrap().unwrap();
+            vault.accept_pool(staged, expected).await.unwrap();
+            assert!(vault
+                .load_cached_vetkd_share(1, &master)
+                .unwrap()
+                .has_available_slot(first));
+            drop(vault);
+            let mut vault = IsolatedSignerVault::open_with_rounds(
+                context.child("activated"),
+                "pool",
+                b"pass",
+                50,
+            )
+            .await
+            .unwrap();
+            assert!(vault.pending_pool(b"pass").unwrap().is_none());
+            assert!(vault
+                .load_cached_vetkd_share(1, &master)
+                .unwrap()
+                .has_available_slot(first));
+        });
     }
 
     #[test]

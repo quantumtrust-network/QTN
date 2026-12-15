@@ -87,8 +87,8 @@ impl Network {
         if p.width != 0 {
             if let Some(stored) = &local.offline {
                 let full_n = stored.roster.len();
-                let required = qtn_core::committee::bft_quorum(full_n);
-                let f = (required - 1) / 2;
+                let required = stored.threshold();
+                let f = required.checked_sub(1).ok_or("missing threshold")? / 2;
                 if p.participants.len() < required || p.participants.len() > full_n {
                     return Err("ceremony participants below committee threshold".into());
                 }
@@ -576,6 +576,11 @@ pub struct StoredKey {
     full: Vec<u32>,
     #[cbor(key = 7)]
     pub(crate) output: Id,
+    // Legacy vaults used the default BFT threshold. Rotations persist
+    // the threshold authenticated by the candidate committee proof.
+    #[cbor(key = 8)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) epoch_threshold: Option<usize>,
 }
 impl Drop for StoredKey {
     fn drop(&mut self) {
@@ -593,10 +598,16 @@ impl StoredKey {
             transcript_root: Id::new([1; 32]),
             roster: BTreeMap::from([(1, Id::new([4; 32]))]),
             output: Id::new([2; 32]),
+            epoch_threshold: None,
             rho,
             full: vec![0; K * 256],
         }
     }
+    pub(crate) fn threshold(&self) -> usize {
+        self.epoch_threshold
+            .unwrap_or_else(|| qtn_core::committee::bft_quorum(self.roster.len()))
+    }
+
     pub fn signing_transcript(
         &self,
         slot: Slot,
@@ -619,7 +630,10 @@ impl StoredKey {
         if n < 3 || n > qtn_core::committee::MAX_COMMITTEE_MEMBERS {
             return Err("invalid stored offline roster size".into());
         }
-        let threshold = qtn_core::committee::bft_quorum(n);
+        let threshold = self.threshold();
+        if !(2..=n).contains(&threshold) {
+            return Err("invalid stored signing threshold".into());
+        }
         Ok(Box::new(PqKeyTranscript {
             key_id: hex::encode(*self.key_id),
             threshold,
@@ -696,16 +710,16 @@ impl Network {
     ) -> Result<PublicOutput, String> {
         let session = self.validate(&v.data)?;
         let plan = &self.plan;
-        let full_n = if plan.width == 0 {
-            plan.participants.len()
+        let required = if plan.width == 0 {
+            qtn_core::committee::bft_quorum(plan.participants.len())
         } else {
             v.data
                 .offline
                 .as_ref()
-                .map(|s| s.roster.len())
-                .unwrap_or(plan.participants.len())
+                .ok_or("unprovisioned signing key")?
+                .threshold()
         };
-        let f = (qtn_core::committee::bft_quorum(full_n) - 1) / 2;
+        let f = required.checked_sub(1).ok_or("missing threshold")? / 2;
         let key = MlDsa65PrivateKey::from_seed_bytes(*v.data.auth_sk_seed);
         let node = v.data.node_id;
         let roster = self
@@ -824,6 +838,7 @@ impl Network {
                 chain: plan.chain.clone(),
                 key_id,
                 transcript_root: result.commitment_root,
+                epoch_threshold: Some(2 * f + 1),
                 roster,
                 rho,
                 full,
@@ -901,6 +916,7 @@ impl<E: Context> IsolatedSignerVault<E> {
             ),
         )?);
         if output != local.output
+            || state.threshold != local.threshold()
             || state.pending_reshare.is_some()
             || state.members.len() != local.roster.len()
             || slot == Slot::VetKd
@@ -1004,6 +1020,7 @@ mod tests {
                 key_id,
                 transcript_root: Id::new([0x22; 32]),
                 roster: stored_roster,
+                epoch_threshold: Some(min_q),
                 rho: Id::new([0x11; 32]),
                 full: vec![0; K * 256],
                 output: Id::new([0x33; 32]),
@@ -1031,6 +1048,10 @@ mod tests {
 
             // 1. Minimum BFT quorum (9/13 ICA, 11/16 Root) MUST pass BOTH `Plan::session` & `Network::validate`:
             let min_net = build_net(min_q);
+            let mut custom = local.clone();
+            custom.offline.as_mut().unwrap().epoch_threshold = Some(min_q + 1);
+            assert!(min_net.validate(&custom).is_err());
+            assert!(build_net(min_q + 1).validate(&custom).is_ok());
             assert!(
                 min_net.plan.session().is_ok(),
                 "S01: {slot:?} min quorum {min_q}/{full_n} Plan::session must pass"

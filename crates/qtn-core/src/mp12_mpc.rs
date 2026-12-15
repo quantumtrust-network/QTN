@@ -27,9 +27,9 @@
 use crate::pq_vetkd::{
     add_mp12, box_array, canonicalize_sample_g_signers, compute_vetkd_delta_z_digest,
     hash_identity_to_syndrome_mp12, mul_fast_mp12, pack_poly_slice_mp12_30,
-    unpack_poly_vec_mp12_30, verify_degree_at_most_f, Mp12ReplicaPerturbationSlot, PolyMp12,
-    ReplicaVetKdShare, VetKdSampleGDealPacket, MP12_N, Q_MP12, VETKD_DELTA_Z_PACKED_BYTES,
-    VETKD_GADGET_DIGITS, VETKD_K_MP12, VETKD_M1_MP12, VETKD_RESHARE_SELFTEST_SLOT_ID,
+    unpack_poly_vec_mp12_30, Mp12ReplicaPerturbationSlot, PolyMp12, ReplicaVetKdShare,
+    VetKdSampleGDealPacket, MP12_N, Q_MP12, VETKD_DELTA_Z_PACKED_BYTES, VETKD_GADGET_DIGITS,
+    VETKD_K_MP12, VETKD_M1_MP12, VETKD_RESHARE_SELFTEST_SLOT_ID,
 };
 use qtn_zk::{inv_mp12, sub_mp12};
 use crate::ring::{os_seeded_rng, PK_BYTES};
@@ -94,6 +94,32 @@ const SAMPLEG_ROUND_SIG_CTX: &[u8] = b"QTN-VETKD-OBLIVIOUS-SAMPLEG-ROUND-V5";
 #[inline]
 pub fn signed_to_mp12_i64(v: i64) -> u32 {
     v.rem_euclid(Q_MP12 as i64) as u32
+}
+
+// Budget 16 MiB for all parties' scalar data, leaving 2 MiB for the
+// envelopes, signatures and CBOR in an 18 MiB worker frame. A double-random
+// column emits t-f-1 P points and t-2f Q points per dealer for f+1 outputs.
+// Split BEFORE sealing so each chunk uses its own signed transcript round.
+fn round_scalar_limit(t: usize, f: usize) -> usize {
+    let words = (16 * 1024 * 1024) / (4 * t);
+    words.min(words / ((t - f - 1) + (t - 2 * f)) * (f + 1))
+}
+
+#[test]
+fn sample_g_round_budget_covers_all_quorums() {
+    for t in 2..=crate::pq_vetkd::MAX_VETKD_THRESHOLD {
+        let f = (t - 1) / 2;
+        let limit = round_scalar_limit(t, f);
+        assert!(limit > 0);
+        let private = limit.div_ceil(f + 1) * (2 * t - 3 * f - 1);
+        assert!(4 * t * limit.max(private) <= 16 * 1024 * 1024);
+        if t == 9 {
+            assert!(limit >= 449_776);
+        }
+        if t >= 11 {
+            assert!(limit < 449_776);
+        }
+    }
 }
 
 /// Computes Lagrange weights `\lambda_j(target)` over `eval_xs` in `F_{Q_MP12}`.
@@ -559,9 +585,20 @@ where
         if count == 0 {
             return Ok((Zeroizing::new(Vec::new()), Zeroizing::new(Vec::new())));
         }
-        let round = self.next_round();
         let t = self.signers.len();
         let f = self.f;
+        let limit = round_scalar_limit(t, f);
+        if count > limit {
+            let mut left = Zeroizing::new(Vec::with_capacity(count));
+            let mut right = Zeroizing::new(Vec::with_capacity(count));
+            while left.len() < count {
+                let (x, y) = self.gen_double_random(limit.min(count - left.len()))?;
+                left.extend_from_slice(&x);
+                right.extend_from_slice(&y);
+            }
+            return Ok((left, right));
+        }
+        let round = self.next_round();
         let batch_out = f + 1;
         let cols = count.div_ceil(batch_out);
 
@@ -766,6 +803,14 @@ where
         if n == 0 {
             return Ok(Zeroizing::new(Vec::new()));
         }
+        let limit = round_scalar_limit(self.signers.len(), self.f);
+        if n > limit {
+            let mut values = Zeroizing::new(Vec::with_capacity(n));
+            for (x, y) in xs.chunks(limit).zip(ys.chunks(limit)) {
+                values.extend_from_slice(&self.mul_batch(x, y, record_tape)?);
+            }
+            return Ok(values);
+        }
         let (r_f, r_2f) = self.gen_double_random(n)?;
         let t = self.signers.len();
         let in_basis = self.my_pos < self.basis_len;
@@ -843,28 +888,43 @@ where
         if n == 0 {
             return Ok(Vec::new());
         }
+        let limit = round_scalar_limit(self.signers.len(), self.f);
+        if n > limit {
+            let mut values = Vec::with_capacity(n);
+            for chunk in shares.chunks(limit) {
+                values.extend(self.open_degree_f(chunk)?);
+            }
+            return Ok(values);
+        }
         let round = self.next_round();
         let (bcast, _priv, tr) = (self.exchange)(round, pack_u32_vec(shares), BTreeMap::new())?;
         self.last_transcript = tr;
-        let t = self.signers.len();
-        let mut rows = Vec::with_capacity(t);
-        for (_id, raw) in &bcast {
-            rows.push(unpack_u32_vec(raw, n)?);
+        if !bcast.iter().map(|(id, _)| id).eq(self.signers.iter()) {
+            return Err("MP12_MPC_OPEN_ROSTER_MISMATCH".into());
         }
-        let mut out = Vec::with_capacity(n);
-        let mut col = vec![0u32; t];
-        for i in 0..n {
-            for p in 0..t {
-                col[p] = rows[p][i];
+        // All columns use the same ordered evaluation points. Keep only
+        // the interpolation basis and check each remaining row as it arrives.
+        let mut basis = Vec::with_capacity(self.f + 1);
+        let mut out = vec![0; n];
+        for (p, (_, raw)) in bcast.into_iter().enumerate() {
+            let row = unpack_u32_vec(&raw, n)?;
+            if p <= self.f {
+                let weight = self.lam_f_at_0[p];
+                for (dst, &x) in out.iter_mut().zip(&row) {
+                    *dst = add_mp12(*dst, mul_fast_mp12(weight, x));
+                }
+                basis.push(row);
+            } else {
+                for (i, &actual) in row.iter().enumerate() {
+                    let expected = basis
+                        .iter()
+                        .zip(&self.lam_f_to_peers[p])
+                        .fold(0, |acc, (r, &w)| add_mp12(acc, mul_fast_mp12(w, r[i])));
+                    if actual != expected {
+                        return Err(format!("MP12_MPC_DEGREE_F_RS_CHECK_FAILED: index={i}"));
+                    }
+                }
             }
-            if !verify_degree_at_most_f(&self.eval_xs, &col, self.f) {
-                return Err(format!("MP12_MPC_DEGREE_F_RS_CHECK_FAILED: index={i}"));
-            }
-            let mut val = 0u32;
-            for u in 0..=self.f {
-                val = add_mp12(val, mul_fast_mp12(self.lam_f_at_0[u], col[u]));
-            }
-            out.push(val);
         }
         Ok(out)
     }
@@ -996,7 +1056,8 @@ where
 
         for lane in 0..MP12_ACTIVE_CHECK_LANES {
             let mut a = Vec::with_capacity(total_len);
-            let mut b = Vec::with_capacity(total_len);
+            // In fold zero only the 16 blinders differ across B lanes.
+            let mut b = Vec::with_capacity(FOLD_FAN_IN);
             let mut t_acc = 0u32;
             let b_off = lane * FOLD_FAN_IN;
             for u in 0..FOLD_FAN_IN {
@@ -1007,7 +1068,6 @@ where
             for i in 0..n {
                 let rho = ch_rng.random_range(1..Q_MP12);
                 a.push(mul_fast_mp12(rho, tape_x[i]));
-                b.push(tape_y[i]);
                 t_acc = add_mp12(t_acc, mul_fast_mp12(rho, tape_z[i]));
             }
             a_lanes.push(a);
@@ -1015,7 +1075,7 @@ where
             t_lanes[lane] = t_acc;
         }
         drop(tape_x);
-        drop(tape_y);
+        let mut shared_y = tape_y;
         drop(tape_z);
 
         // Precompute Lagrange interpolation weights from domain `0..16` to points `16..31`:
@@ -1046,7 +1106,11 @@ where
                     for u in 0..FOLD_FAN_IN {
                         if base + u < cur_len {
                             fa[u] = a[base + u];
-                            gb[u] = b[base + u];
+                            gb[u] = if fold_step == 0 && base != 0 {
+                                shared_y[base + u - FOLD_FAN_IN]
+                            } else {
+                                b[base + u]
+                            };
                         }
                     }
                     for u in 0..FOLD_FAN_IN {
@@ -1132,7 +1196,12 @@ where
                     for u in 0..FOLD_FAN_IN {
                         if base + u < cur_len {
                             fa = add_mp12(fa, mul_fast_mp12(w16_at_r[u], a[base + u]));
-                            gb = add_mp12(gb, mul_fast_mp12(w16_at_r[u], b[base + u]));
+                            let y = if fold_step == 0 && base != 0 {
+                                shared_y[base + u - FOLD_FAN_IN]
+                            } else {
+                                b[base + u]
+                            };
+                            gb = add_mp12(gb, mul_fast_mp12(w16_at_r[u], y));
                         }
                     }
                     next_a.push(fa);
@@ -1140,6 +1209,9 @@ where
                 }
                 a_lanes[lane] = next_a;
                 b_lanes[lane] = next_b;
+            }
+            if fold_step == 0 {
+                drop(core::mem::take(&mut shared_y));
             }
             fold_step = fold_step.wrapping_add(1);
         }
