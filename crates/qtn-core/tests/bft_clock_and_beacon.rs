@@ -1192,6 +1192,7 @@ fn r2_tb_clock_jump_recovery_wall_block_verify_cross_day_burn_and_portable_simpl
         latest_strong_beacon: ByteArray::new([0x77; 32]),
         latest_strong_beacon_round: 2,
         settled_strong_beacon: None,
+        chain_id: chain.chain_id.clone(),
     };
     let pblock_cbor = cbor2::to_canonical_vec(&pblock).unwrap();
     let pblock_digest = PortableSimplexBlock::digest_of_raw_cbor(&pblock_cbor);
@@ -1243,6 +1244,14 @@ fn r2_tb_clock_jump_recovery_wall_block_verify_cross_day_burn_and_portable_simpl
     assert!(sv_beacon.strong_beacon_verified);
     assert_eq!(sv_beacon.latest_strong_beacon, [0x77; 32]);
     assert_eq!(sv_beacon.strong_beacon_round, 2);
+    let mut spoofed_chain_bundle = simplex_beacon_bundle.clone();
+    spoofed_chain_bundle["chainId"] = json!("spoofed-chain-id");
+    assert!(verify_randomness_beacon_proof_json(
+        &spoofed_chain_bundle,
+        Some(&val_set_digest),
+        Some(("multi-host-raffle", b"r1")),
+    )
+    .is_err());
 
     let simplex_tsa_bundle = json!({
         "proofFormat": "simplex-mldsa65-v1",
@@ -1268,4 +1277,287 @@ fn r2_tb_clock_jump_recovery_wall_block_verify_cross_day_burn_and_portable_simpl
     assert!(sv_tsa.consensus_pk_pinned);
     assert_eq!(sv_tsa.anchored_height, 1);
     assert_eq!(sv_tsa.submitter, alice);
+}
+
+#[test]
+fn test_frontier_only_mtc_ledger_undo_and_expired_strong_beacon_retirement() {
+    use qtn_core::mtc_plants::{
+        encode_mtc_serial, leaf_or_mtc_cert_smt_key, CertLifecycleStatus, CtCertRecord, MtcCaTrack,
+        MtcLogEntry, TbsCertLogEntryParams, DER_ALG_ID_ML_DSA_65, QTN_DEFAULT_PEN,
+    };
+
+    let (mut full_chain, mut rng) = build_headless_test_chain(0x862D_BE21);
+    let (mut frontier_chain, _) = build_headless_test_chain(0x862D_BE21);
+    let genesis_ms = 1_780_000_000_000u64;
+    full_chain.genesis_unix_ms = genesis_ms;
+    full_chain.last_block_timestamp_ms = genesis_ms;
+    frontier_chain.genesis_unix_ms = genesis_ms;
+    frontier_chain.last_block_timestamp_ms = genesis_ms;
+
+    let (alice_pk, _alice_sk) = ml_dsa_65::KG::keygen_from_seed(&rng.random());
+    let alice = derive_account_id(
+        CosePasskeyAlg::MlDsa65PostQuantum,
+        &alice_pk.into_bytes(),
+        0,
+    );
+
+    frontier_chain.cert_registry.mtc_logs = frontier_chain
+        .cert_registry
+        .mtc_logs
+        .to_frontier_only_clone();
+    assert!(frontier_chain.cert_registry.mtc_logs.is_frontier_only());
+
+    // Build 2 Track A MTC entries and apply across 2 consecutive Simplex blocks (`prev_size == 1`
+    // on block #2 exercises `LedgerUndo::capture` on a non-empty `frontier_only` MTC log, plus an
+    // explicit failed block rollback at `prev_size == 1` to exercise `LedgerUndo::restore`!).
+    let track_a = MtcCaTrack::TrackAPublicWebPki;
+    for idx in 0..2u64 {
+        let h = idx + 1;
+        let nb = 1_780_000_000u64;
+        let na = nb + 2_000 - 1; // lifetime_secs = 2_000 -> expected_expires = h + 1_000
+        let spki_hash = [0x40 + idx as u8; 32];
+        let cn = format!("undo-{idx}.example.com");
+        let tbs_entry = (TbsCertLogEntryParams {
+            issuer_ca_id: track_a.ca_id(QTN_DEFAULT_PEN),
+            track: track_a,
+            not_before_unix: nb,
+            not_after_unix: na,
+            common_name: cn.clone(),
+            dns_sans: vec![cn.clone()],
+            ip_sans: vec![],
+            uri_sans: vec![],
+            email_sans: vec![],
+            spki_alg_tlv: DER_ALG_ID_ML_DSA_65.to_vec(),
+            spki_sha256: spki_hash,
+            subject_key_id: None,
+            authority_key_id: None,
+            aia_ca_issuers_url: None,
+        })
+        .encode_entry()
+        .unwrap();
+        let entry_tls = MtcLogEntry::new_tbs_cert(tbs_entry).encode().unwrap();
+        let serial_be = encode_mtc_serial(1, idx).unwrap().to_be_bytes();
+        let smt_key = leaf_or_mtc_cert_smt_key(&full_chain.ica_ski, QTN_DEFAULT_PEN, &serial_be);
+        let op = SystemOp::AppendMtcLogEntry {
+            track: track_a,
+            expected_log_number: 1,
+            expected_index: idx,
+            entry_tls: ByteBuf::from(entry_tls),
+            record_key: ByteArray::new(smt_key),
+            height: h,
+            record: CtCertRecord {
+                serial_bytes: ByteBuf::from(serial_be.to_vec()),
+                subject_dn: format!("CN={cn}"),
+                spki_sha256: ByteArray::new(spki_hash),
+                logged_at_height: h,
+                updated_at_height: h,
+                expires_at_height: h + 1_000,
+                status: CertLifecycleStatus::Active,
+                expires_at_unix_secs: na,
+            },
+            owner: alice,
+        };
+        let ts = genesis_ms + h * 2_000;
+        if idx == 1 {
+            // Exercise `LedgerUndo::restore` when `frontier_only` Track A already has `prev_size == 1`:
+            let bad_follow_op = SystemOp::RevokeCertRecord {
+                record_key: ByteArray::new([0xFF; 32]),
+                height: h,
+                reason_code: 1,
+                revocation_utc: "20260601000000Z".into(),
+            };
+            assert!(frontier_chain
+                .prepare_simplex_block(
+                    AccountId::GATEWAY_PROPOSER,
+                    h,
+                    ts,
+                    h,
+                    [0x99; 32],
+                    vec![op.clone(), bad_follow_op],
+                    vec![],
+                )
+                .is_err());
+            assert_eq!(
+                frontier_chain.cert_registry.mtc_logs.current_log(track_a).tree_size(),
+                1
+            );
+        }
+        let prep_full = full_chain
+            .prepare_simplex_block(
+                AccountId::GATEWAY_PROPOSER,
+                h,
+                ts,
+                h,
+                [0x20 + idx as u8; 32],
+                vec![op.clone()],
+                vec![],
+            )
+            .unwrap();
+        let (blk_full, _) = full_chain
+            .finalize_prepared_simplex_block(prep_full, None)
+            .unwrap();
+
+        let prep_fo = frontier_chain
+            .prepare_simplex_block(
+                AccountId::GATEWAY_PROPOSER,
+                h,
+                ts,
+                h,
+                [0x20 + idx as u8; 32],
+                vec![op],
+                vec![],
+            )
+            .unwrap();
+        let (blk_fo, _) = frontier_chain
+            .finalize_prepared_simplex_block(prep_fo, None)
+            .unwrap();
+        assert_eq!(blk_fo.ct_mmb_root, blk_full.ct_mmb_root);
+        assert_eq!(blk_fo.block_state_root, blk_full.block_state_root);
+    }
+
+    // Verify `StrongBeacon` syscall expiry retires `round = 1` as `weak = true`, purges
+    // `beacon_buffer`, leaves `latest_strong_beacon` unchanged, and advances to `round = 2`!
+    let (mut bchain, mut brng) = build_headless_test_chain(0x862D_BE22);
+    bchain.genesis_unix_ms = genesis_ms;
+    bchain.last_block_timestamp_ms = genesis_ms;
+    bchain.beacon_window_slots = 2;
+    let mpk_cbor = cbor2::to_canonical_vec(&bchain.vetkd_mpk).unwrap();
+    let mut members = BTreeMap::new();
+    let mut share_coms = BTreeMap::new();
+    for i in 1..=13u32 {
+        let (s_acct, s_pk, _) =
+            register_pq_account(&mut bchain, &mut brng, &format!("bl2-{i}"), 5_000 * MICRO_QTN, 0);
+        bchain.accounts.get_mut(&s_acct).unwrap().is_l2_signer = true;
+        let ek = qtn_zk::kem_delivery::ml_kem_768_keygen_from_seed([i as u8; 32], [i as u8; 32]).0;
+        bchain.l2_signers.insert(
+            s_acct,
+            L2SignerRegistration {
+                account: s_acct,
+                auth_pk: ByteArray::new(s_pk),
+                kem_ek: ByteBuf::from(ek.to_vec()),
+                endpoint_hint: format!("127.0.0.1:{}", 31000 + i),
+                registered_height: 0,
+                active: true,
+                key_lock_until_height: 0,
+            },
+        );
+        members.insert(i, s_acct);
+        share_coms.insert(i, ByteArray::new([i as u8; 32]));
+    }
+    bchain
+        .bootstrap_committee_epoch(CommitteeEpochState {
+            key_slot: ThresholdKeySlot::VetKd,
+            epoch: 1,
+            threshold: 9,
+            public_key_bytes: mpk_cbor.into(),
+            members,
+            share_commitments: share_coms,
+            pending_reshare: None,
+            transport_keys: BTreeMap::new(),
+            pair_versions: BTreeMap::new(),
+            pairwise_seed_commitments: BTreeMap::new(),
+            active_signing_disputes: BTreeMap::new(),
+        })
+        .unwrap();
+    let (val, _, vsk) =
+        register_pq_account(&mut bchain, &mut brng, "val-1", 20 * MICRO_QTN, 50 * MICRO_QTN);
+    bchain.beacon_l1_validators = vec![val].into_iter().collect();
+    let round1_scope = VetKdIdentityScope::BeaconRound { round: 1 }
+        .canonical_scope_for_chain(&bchain.chain_id);
+    let ct1 = pq_vetkd_encrypt(
+        &bchain.vetkd_mpk,
+        &round1_scope,
+        DEFAULT_STRONG_BEACON_IDENTITY,
+        &[0x55u8; 32],
+        &mut brng,
+    );
+    let burn_tx = qtn_core::chain_kernel::sign_passkey_tx_for_chain(
+        &bchain.chain_id,
+        val,
+        "val-1",
+        1,
+        SystemPrimitivePayload::BurnQtnForGas {
+            recipient: val,
+            gas_amount: 20,
+            max_burn_uqtn: 5 * MICRO_QTN,
+        },
+        Some(&vsk),
+        None,
+    );
+    let seed_tx = qtn_core::chain_kernel::sign_passkey_tx_for_chain(
+        &bchain.chain_id,
+        val,
+        "val-1",
+        2,
+        SystemPrimitivePayload::SubmitBeaconSeed {
+            beacon_round: 1,
+            ciphertext: ct1,
+        },
+        Some(&vsk),
+        None,
+    );
+    // Block #1 at +2s seals pending genesis accounts + commits seed for round 1:
+    let _ = bchain
+        .execute_simplex_block(
+            AccountId::GATEWAY_PROPOSER,
+            1,
+            genesis_ms + 2_000,
+            1,
+            [1; 32],
+            vec![],
+            vec![burn_tx, seed_tx],
+        )
+        .unwrap();
+    assert_eq!(bchain.beacon_buffer.len(), 1);
+    let orig_strong = bchain.latest_strong_beacon;
+    // Block #2 at +6s (`effective_slot = 3 >= 2`) enqueues StrongBeacon syscall for round 1:
+    let _ = bchain
+        .execute_simplex_block(
+            AccountId::GATEWAY_PROPOSER,
+            2,
+            genesis_ms + 6_000,
+            2,
+            [2; 32],
+            vec![],
+            vec![],
+        )
+        .unwrap();
+    assert_eq!(bchain.pending_syscalls.len(), 1);
+    let round1_call_id = bchain.pending_syscalls[0].call_id();
+    let exp_h = bchain.pending_syscalls[0]
+        .execution()
+        .unwrap()
+        .context
+        .expires_at_height;
+    // Advance strictly past `exp_h` (`exp_h + 1`) without delivering threshold receipt -> round 1 expires cleanly!
+    for h in 3..=(exp_h + 1) {
+        let _ = bchain
+            .execute_simplex_block(
+                AccountId::GATEWAY_PROPOSER,
+                h,
+                genesis_ms + (h + 4) * 2_000,
+                h,
+                [3; 32],
+                vec![],
+                vec![],
+            )
+            .unwrap();
+    }
+    assert!(
+        bchain.pending_syscalls.iter().all(|c| c.call_id() != round1_call_id),
+        "expired round 1 StrongBeacon syscall must be retired"
+    );
+    assert!(
+        bchain.beacon_buffer.is_empty(),
+        "expired StrongBeacon round must purge NS_BEACON_BUF"
+    );
+    assert_eq!(bchain.latest_strong_beacon_round, 1);
+    assert_eq!(bchain.latest_strong_beacon, orig_strong);
+    let Some(BeaconNamespaceEntry::StrongBeacon { strong_beacon }) =
+        bchain.beacon_entries.get(&beacon_round_state_key(1))
+    else {
+        panic!("expected retired weak StrongBeaconRecord for round 1");
+    };
+    assert!(strong_beacon.weak);
+    assert_eq!(strong_beacon.contributor_count, 0);
 }

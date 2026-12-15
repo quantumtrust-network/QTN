@@ -140,7 +140,7 @@ qtn-signer --worker --vault-dir "$VAULT" --passphrase-file "$PASS" \
 
 ## 证明误差估算
 
-`python3 -B scripts/verify_lattice_security.py` 在 `KoalaBear` 5 次扩域（$|\mathbb{F}_{p^5}| \approx 2^{154.94}$）Plonky3 参数下同时分别核算双口径误差（`ZK-01`、`R2-ZK-01`）：涉及链上罚没、换届重分享与争议态 vetKD 的 STARK（`ZkSignDisputeProofV4`、`SignDisputeAir`、`ReshareDealAir`、`ReshareAccAir`、`VetKdExtractShareAir`）均采用 `log_blowup = 4, num_queries = 58, query_pow_bits = 16`，在**无条件可证明的 Proven Johnson 界**口径下复合证明可靠性达到 **`>= 128.6 bits`**（`VetKdExtractShareAir` 为 `131.70 bits`；接近容量猜想口径 `>= 128.9–134.12 bits`）；工作进程绑定（`Bind`、`SignAndShare`）与 `FinalityAggregateAir` 采用 `30` / `24` 次查询，在标准 FRI 接近容量猜想口径下复合证明可靠性达 `128.83–134.45 bits`（无条件 Johnson 界口径为 `76.0 bits`）。跨全寿命多次查询累计界、移交给 Plonky3 后的内部缓冲区与编译器生成的临时副本仍待外部密码学审计复核。
+`python3 -B scripts/verify_lattice_security.py` 在 `KoalaBear` 5 次扩域（$|\mathbb{F}_{p^5}| \approx 2^{154.94}$）Plonky3 参数下同时分别核算双口径误差（`ZK-01`、`R2-ZK-01`）：涉及链上罚没、换届重分享、在线份额绑定与争议态 vetKD 的 STARK（`ZkSignDisputeProofV4`、`SignDisputeAir`、`SignAndShareAir`、`ReshareDealAir`、`ReshareAccAir`、`VetKdExtractShareAir`）均采用 `log_blowup = 4, num_queries = 58, query_pow_bits = 16`，在**无条件可证明的 Proven Johnson 界**口径下复合证明可靠性达到 **`>= 128.6 bits`**（`VetKdExtractShareAir` 为 `131.70 bits`；接近容量猜想口径 `>= 128.9–134.12 bits`）；离线预处理工作进程绑定（`DkgBind`、`NonceBind`、`PairSeedDeriveAir`）与 `FinalityAggregateAir` 采用 `30` / `24` 次查询，在标准 FRI 接近容量猜想口径下复合证明可靠性达 `128.83–134.45 bits`（无条件 Johnson 界口径为 `76.0 bits`）。跨全寿命多次查询累计界、移交给 Plonky3 后的内部缓冲区与编译器生成的临时副本仍待外部密码学审计复核。
 
 离线短秘密采样、平方、拒绝标志和公开输出使用 Reed–Solomon 一致性打开。折叠与在线打开另行使用预先认证的数据。折叠系数使用 23 或 52 位打包，按接收方公钥和会话绑定加密。跨域位使用树形异或归约。
 

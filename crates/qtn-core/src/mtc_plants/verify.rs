@@ -411,6 +411,12 @@ impl MtcVerifierContext {
         signature_bytes: &[u8],
         now_unix: u64,
     ) -> Result<(), String> {
+        if self
+            .revocation_status_issued_at_unix
+            .is_some_and(|prev| issued_at_unix < prev)
+        {
+            return Err("STALE_MTC_REVOCATION_STATUS_ROLLBACK".into());
+        }
         let ca_key = self
             .trusted_cosigners
             .get(self.ca_id.as_bytes())

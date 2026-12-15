@@ -1812,16 +1812,7 @@ pub fn run_aead_online_sign_attempt_with_identities(
             &roster_pks,
             &dispute_packets,
         );
-        let culprit = if let Some(&c) = attr.confirmed_culprits.first() {
-            c
-        } else if attr.unverified_participants.len() == 1
-            && dispute_packets.contains_key(&attr.unverified_participants[0])
-        {
-            // All `t - 1` other participants mathematically exonerated themselves via 58-query
-            // `ZkSignDisputeProofV4`, leaving one signed-attestation signer unable to exonerate
-            // (passed upstream for on-chain `ProvenInvalidSlotShare` / `OpenSigningDispute`).
-            attr.unverified_participants[0]
-        } else {
+        let Some(&culprit) = attr.confirmed_culprits.first() else {
             return Err("DISPUTE_INVALID_SHARE_MISSING_CULPRIT".into());
         };
         let expected_s1_com = *transcript

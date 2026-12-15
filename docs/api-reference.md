@@ -329,7 +329,7 @@ faucet-opening = { 1 => credential, 2 => bstr .size 16, 3 => bool, 4 => bstr }  
 ; AccountStateRepr keys 1..=17 (is_l2_signer = 14, unbond_unlock_unix_ms = 15, randao_nonce = 16, randao_commit = 17), AcmeAuthzRepr key 12 = caa_checked_unix,
 ; GasRateStateRepr keys 1..=7 (reserve_epoch = 6, reserve_rate_uqtn = 7),
 ; ServiceStakedPosSeal keys 1..=7 (randao_reveal = 6, next_randao_commit = 7),
-; QtnSimplexBlock keys 1..=18 (randao_reveal = 14, next_randao_commit = 15, latest_strong_beacon = 16, latest_strong_beacon_round = 17, settled_strong_beacon = 18),
+; QtnSimplexBlock keys 1..=19 (randao_reveal = 14, next_randao_commit = 15, latest_strong_beacon = 16, latest_strong_beacon_round = 17, settled_strong_beacon = 18, chain_id = 19),
 ; VetKdIdentityScope variants: AccountPrivate { 1 => account }, VerifiedDomain { 2 => tstr }, TimeLock { 3 => uint }, TimeLockUnixSec { 4 => uint }, BeaconRound { 5 => uint } (reserved for consensus StrongBeacon),
 ; FinalizedBlockSummaryRepr keys 1..=35 (key 5 = state_root, key 6 = block_mmb_root,
 ; key 7 = block_state_root, 28 = timestamp_unix_ms, 29 = gas_refunded, 30 = emission_slots,
@@ -343,11 +343,13 @@ faucet-opening = { 1 => credential, 2 => bstr .size 16, 3 => bool, 4 => bstr }  
 ; (CommitteeEpochState keys 1..=10: pairwise_seed_commitments = 8, active_signing_disputes = 9, transport_keys = 10;
 ; SigningDisputeSession keys 1..=14, signer_accounts = 13, signer_auth_pks = 14),
 ; processed_fraud_proofs = 31, threshold_accounting = 32, threshold_history = 33,
-; fast_beacon = 34, latest_strong_beacon = 35, latest_strong_beacon_round = 36,
-; beacon_window_blocks = 37, beacon_buffer = 38, beacon_entries = 39,
+; genesis_unix_ms = 34, fast_beacon = 35, latest_strong_beacon = 36, latest_strong_beacon_round = 37,
+; beacon_window_blocks = 38, beacon_buffer = 39, beacon_entries = 40,
 ; beacon_l1_validators = 41, beacon_window_slots = 42, active_beacon_round_start_height = 43, active_beacon_round_start_slot = 44).
 ; SystemPrimitivePayload keys 57..=64 cover online signing dispute transactions:
-; OpenSigningDispute (57..=61), RespondSigningDispute (62..=64), FinalizeSigningDispute.
+; OpenSigningDispute (57..=61), RespondSigningDispute (62..=64), FinalizeSigningDispute;
+; SubmitBeaconSeed uses keys 83 (beacon_round) and 17 (ciphertext); ReplenishVetKdPerturbationPool uses 84..=87;
+; ChallengeDeliveredVetKd (88), SubmitVetKdDisputeProof (88..=90), FinalizeVetKdChallenge (88, optional 92 refund_proof), AnchorTimestampDigest (91).
 ; Multi-host qtn-validator RPC exposes GET /health, GET /rpc/status, GET /rpc/finalized,
 ; GET /rpc/account/{id}, GET /rpc/account/{id}/proof, GET /rpc/cert/{smt_key_hex}/proof,
 ; GET /rpc/state/proof/{state_key_hex}, GET /rpc/randomness/{latest,{height},round/{round}},
@@ -471,7 +473,7 @@ The integer keys below are local to the named type. Wire enums follow the Rust `
 | `SigningDecision` | 1 batch, 2 senders, 3 participants, 4 headers, 5 ready root, 6 previous result digest |
 | `VetKdDecision` | 1 attempt, 2 session ID, 3 signers, 4 pair version root, 5 use index |
 | `SigningReceipt` | 1 winner, 2 checks root, 3 unanimous opening votes, 4 signature, 5 release acknowledgments |
-| `VetKdAggregatedReceipt` | 1 contributions root, 2 aggregate (`AggregatedEncryptedVetKdShare`: 1 `u_sum_packed` `8` MP12 30-bit polys, 2 `v_sum_packed` `84` MP12 30-bit polys, 3 `share_count`), 3 witness votes |
+| `VetKdAggregatedReceipt` | 1 contributions root, 2 aggregate (`AggregatedEncryptedVetKdShare`: 1 `u_sum_packed` `8` MP12 30-bit polys, 2 `v_sum_packed` `84` MP12 30-bit polys, 3 `share_count`), 3 witness votes, 4 per-signer `output_digests` map (`u32 => id32`) |
 | `FinalityPacket` | 1 version (resets to 1 at testnet genesis), 2 Simplex block, 3 state summary, 4 certified digest, 5 certificate, 6 proposer seal, 7 transaction root, 8 pending root, 9 receipt root, 10 compact receipts, 11 fast-plane fields. Capped at 8 MiB |
 | `HeadReport` | 1 chain, 2 height, 3 digest, 4 challenge, 5 action, 6 validator public key, 7 signature |
 | `DAcmeReplicaAttestation` | 11 CAA observation time in Unix seconds, included in the signed message. Signed-genesis issuance requires a positive, fresh time. The message and replay domains are `QTN-DACME-CHAIN-V21\|` and `QTN-DACME-DIGEST-V21\|` |

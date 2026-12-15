@@ -2830,6 +2830,42 @@ pub fn generate_transport_keypair<R: Rng>(
     )
 }
 
+/// Verifies that `tsk` is the valid short ternary Ring-LWE secret opening (`s_blk, e_blk ∈ {-1, 0, 1}`)
+/// of `tpk` (`b_blk(Y) == a_base(Y) * s_blk(Y) + e_blk(Y) mod (Y^2048 + 1, Q_MP12)`).
+pub fn verify_transport_keypair(
+    tpk: &PqTransportPublicKey,
+    tsk: &PqTransportSecretKey,
+) -> Result<(), String> {
+    let b_polys = unpack_poly_vec_mp12_30(&tpk.b_tpk_packed, VETKD_TPK_BLOCKS * VETKD_K_TPK)?;
+    let mut ha = Shake256::default();
+    ha.update(b"QTN-VETKD-TPK-A-V3|");
+    ha.update(&*tpk.rho_tpk);
+    let mut xofa = ha.finalize_xof();
+    let a_base: [PolyMp12; VETKD_K_TPK] =
+        core::array::from_fn(|_| sample_uniform_poly_xof(&mut xofa));
+
+    for blk in 0..VETKD_TPK_BLOCKS {
+        for k in 0..VETKD_K_TPK {
+            for m in 0..MP12_N {
+                if !(-1..=1).contains(&tsk.s_blocks[blk][k][m]) {
+                    return Err("TSK_TRIT_OUT_OF_RANGE".into());
+                }
+            }
+        }
+        let prod = rlwe2048_mul(&a_base, &tsk.s_blocks[blk]);
+        for u in 0..VETKD_K_TPK {
+            let diff = b_polys[blk * VETKD_K_TPK + u].sub(&prod[u]);
+            for m in 0..MP12_N {
+                let e = center_mp12(diff.0[m]);
+                if !(-1..=1).contains(&e) {
+                    return Err("TPK_TSK_RLWE_NOISE_BOUND_MISMATCH".into());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Deterministically derives the 32-byte public transport seed for a public-opening `PQ-vetKD`
 /// ceremony (`StrongBeacon` round or public `TimeLockUnixSec` pulse).
 pub fn derive_public_transport_rho(

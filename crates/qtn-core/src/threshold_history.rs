@@ -203,6 +203,21 @@ pub enum EvidenceRecord {
         #[cbor(key = 18)]
         #[serde(default)]
         resolved: bool,
+        #[cbor(key = 19)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        debited_account: Option<AccountId>,
+        #[cbor(key = 20)]
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        output_digests: BTreeMap<u32, Id>,
+        #[cbor(key = 21)]
+        #[serde(default)]
+        aggregate_digest: Id,
+        #[cbor(key = 22)]
+        #[serde(default)]
+        public_tpk_verified: bool,
+        #[cbor(key = 23)]
+        #[serde(default)]
+        enqueued_height: u64,
     },
 }
 
@@ -718,13 +733,15 @@ fn verify_invalid_derivation(
 }
 
 /// Evaluates a signer's post-delivery dispute STARK submission (`V05`):
-/// returns `Ok(None)` if the STARK proof is valid (exonerating `c.node`), or `Ok(Some(Verdict))`
-/// if the signed proof fails `VetKdExtractShareAir` verification (immediately slashable!).
+/// returns `Ok(None)` if the STARK proof is valid AND matches the witness-certified
+/// `expected_output_digest` (exonerating `c.node`), or `Ok(Some(Verdict))` if the signed proof
+/// equivocates against `expected_output_digest` or fails `VetKdExtractShareAir` verification.
 pub fn evaluate_vetkd_challenge_proof(
     chain: &str,
     height: u64,
     history: &History,
     derivation_anchor_id: Id,
+    expected_output_digest: Option<&Id>,
     input: &ShareInput,
     c: &Contribution,
 ) -> Result<Option<Verdict>, String> {
@@ -746,35 +763,54 @@ pub fn evaluate_vetkd_challenge_proof(
         &c.signature,
         &member.auth_pk,
     )?;
-    if input.mismatch(d, state, c)? {
+    let output_mismatch =
+        expected_output_digest.is_some_and(|exp| *claim.output_digest != **exp);
+    if output_mismatch || input.mismatch(d, state, c)? {
         Ok(Some(share_verdict(chain, history, d, c.node, member.account)?))
     } else {
         Ok(None)
     }
 }
 
-/// Builds slashing verdicts for every signer in `d.signers` that failed to answer an open
-/// post-delivery challenge with a valid STARK proof before `response_deadline_height` (`V05`).
-pub fn collect_unanswered_vetkd_challenge_verdicts(
+/// Validates an optional post-delivery invalid-aggregate refund proof (`V05`): verifies that
+/// `input` matches `derivation_anchor_id`, `delivered_aggregate` hashes to `expected_aggregate_digest`,
+/// `tsk_cbor` is the unique valid ternary Ring-LWE secret key for `input.tpk`, and key recovery
+/// under `(master, tsk)` genuinely fails (`is_err()`), preventing false refund claims on valid deliveries.
+pub fn verify_vetkd_invalid_delivery_refund_proof(
     chain: &str,
     height: u64,
     history: &History,
     derivation_anchor_id: Id,
-    proven_signers: &[u32],
-) -> Result<Vec<Verdict>, String> {
-    let (d, _state, registration, _) =
+    expected_aggregate_digest: Id,
+    base_mpk: &crate::pq_vetkd::VetKdIbeMasterPublicKeyV3,
+    input: &ShareInput,
+    delivered_aggregate: &crate::pq_vetkd::AggregatedEncryptedVetKdShare,
+    tsk_cbor: &[u8],
+) -> Result<(), String> {
+    let (_d, state, _registration, digest) =
         derivation_anchor(chain, height, history, derivation_anchor_id)?;
-    let mut verdicts = Vec::new();
-    for &node in &d.signers {
-        if proven_signers.contains(&node) {
-            continue;
-        }
-        let member = registration.get(&node).ok_or("unknown signer")?;
-        if let Ok(v) = share_verdict(chain, history, d, node, member.account) {
-            verdicts.push(v);
-        }
+    if input.digest()? != digest {
+        return Err("VETKD_REFUND_PROOF_INPUT_MISMATCH".into());
     }
-    Ok(verdicts)
+    let agg_digest = Id::new(hash("VetKdAggregate", delivered_aggregate)?);
+    if agg_digest != expected_aggregate_digest {
+        return Err("VETKD_REFUND_PROOF_AGGREGATE_MISMATCH".into());
+    }
+    let tsk = crate::pq_vetkd::PqTransportSecretKey::from_cbor_bytes(tsk_cbor)?;
+    crate::pq_vetkd::verify_transport_keypair(&input.tpk, &tsk)?;
+    let master = base_mpk.for_epoch(state)?;
+    if crate::pq_vetkd::client_recover_and_verify_identity_key(
+        &master,
+        &tsk,
+        &input.scope,
+        &input.identity,
+        delivered_aggregate,
+    )
+    .is_ok()
+    {
+        return Err("VETKD_DELIVERED_AGGREGATE_IS_VALID".into());
+    }
+    Ok(())
 }
 
 fn verify_invalid_share(

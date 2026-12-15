@@ -260,6 +260,11 @@ impl QtnGenesisTemplate {
         chain.genesis_unix_ms = genesis_unix_ms;
         chain.last_block_timestamp_ms = genesis_unix_ms;
         chain.beacon_window_blocks = qtn_core::chain_kernel::DEFAULT_STRONG_BEACON_WINDOW_BLOCKS;
+        chain.beacon_window_slots = if genesis_unix_ms > 0 {
+            qtn_core::chain_kernel::DEFAULT_STRONG_BEACON_WINDOW_SLOTS
+        } else {
+            0
+        };
         chain
     }
 
@@ -323,6 +328,10 @@ pub struct QtnSimplexBlock {
     #[cbor(key = 18)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settled_strong_beacon: Option<qtn_core::state_delta::StrongBeaconRecord>,
+    /// Authoritative `chain_id` committed inside the finalized Simplex block digest (`R2-TB-04`).
+    #[cbor(key = 19)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub chain_id: String,
 }
 
 impl QtnSimplexBlock {
@@ -1964,6 +1973,7 @@ impl QtnConsensusState {
             latest_strong_beacon: state_delta.global_economics.latest_strong_beacon,
             latest_strong_beacon_round: state_delta.global_economics.latest_strong_beacon_round,
             settled_strong_beacon,
+            chain_id: self.template.chain_id.clone(),
         };
         let digest = simplex_block.digest();
         self.snapshots.insert(
@@ -2075,7 +2085,8 @@ impl QtnConsensusState {
             }
             _ => None,
         });
-        if recomputed.block_entropy != *block.block_entropy
+        if (!block.chain_id.is_empty() && block.chain_id != self.template.chain_id)
+            || recomputed.block_entropy != *block.block_entropy
             || recomputed.pos_seal.randao_reveal != block.randao_reveal
             || recomputed.pos_seal.next_randao_commit != block.next_randao_commit
             || block.latest_strong_beacon != state_delta.global_economics.latest_strong_beacon
@@ -3594,6 +3605,7 @@ where
                             if !checkpoint.has_complete_note_meta() {
                                 return Err("MISSING_CHECKPOINT_NOTE_KEY_ID_META".to_string());
                             }
+                            let _ = checkpoint.to_c2sp_checkpoint_text()?;
                             store.publish_mtc_checkpoint_durable(track, checkpoint).await?;
                             if allocate_landmark {
                                 store

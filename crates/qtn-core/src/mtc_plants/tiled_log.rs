@@ -289,14 +289,15 @@ impl MtcCheckpoint {
         Ok(())
     }
 
-    /// Returns `true` iff every signature in `checkpoint_signatures` has a recorded PK-bound
-    /// `MtcSignedNoteMeta` entry (`M03`, `R2-MT-05`).
+    /// Returns `true` iff `checkpoint_signatures` is non-empty and every signature has a recorded
+    /// PK-bound `MtcSignedNoteMeta` entry (`M03`, `R2-MT-05`).
     pub fn has_complete_note_meta(&self) -> bool {
-        self.checkpoint_signatures.iter().all(|cs| {
-            self.checkpoint_note_meta
-                .iter()
-                .any(|m| m.cosigner_id == cs.cosigner_id)
-        })
+        !self.checkpoint_signatures.is_empty()
+            && self.checkpoint_signatures.iter().all(|cs| {
+                self.checkpoint_note_meta
+                    .iter()
+                    .any(|m| m.cosigner_id == cs.cosigner_id)
+            })
     }
 
     /// Formats the `c2sp.org/tlog-checkpoint` + `c2sp.org/signed-note` text document (`M03`, `M07`, `MT-08`, `R2-MT-05`):
@@ -1163,15 +1164,25 @@ impl MtcTiledIssuanceLog {
             if cp.ca_id != self.ca_id || cp.log_number != self.log_number || cp.tree_size > cur_n {
                 return Err("CORRUPT_CHECKPOINT_METADATA_BOUNDS".into());
             }
-            if cp.tree_size == cur_n && !ct_eq_bytes(&*cp.root_hash, &self.root_hash()) {
+            let expected_root = if cp.tree_size == cur_n {
+                self.root_hash()
+            } else {
+                self.subtree_hash_internal(0, cp.tree_size)?
+            };
+            if !ct_eq_bytes(&*cp.root_hash, &expected_root) {
                 return Err("CORRUPT_CHECKPOINT_ROOT_HASH_MISMATCH".into());
             }
             for sub in [cp.left_covering, cp.right_covering] {
+                if sub.start > sub.end || sub.end > cp.tree_size {
+                    return Err("CORRUPT_CHECKPOINT_COVERING_SUBTREE_BOUNDS".into());
+                }
                 if sub.start < sub.end {
                     let expected = self.subtree_hash(sub.start, sub.end)?;
                     if !ct_eq_bytes(&expected, &*sub.subtree_hash) {
                         return Err("CORRUPT_CHECKPOINT_COVERING_SUBTREE_MISMATCH".into());
                     }
+                } else if *sub.subtree_hash != EMPTY_TREE_SHA256 {
+                    return Err("CORRUPT_EMPTY_CHECKPOINT_COVERING_SUBTREE".into());
                 }
             }
         }
@@ -1436,6 +1447,27 @@ impl MtcTiledIssuanceLog {
         Ok((newly_sealed_hashes, newly_sealed_entries))
     }
 
+    /// Captures an `O(1)` in-memory / WAL undo snapshot of this log generation (`R2-MT-01`),
+    /// supporting both `frontier_only` validator logs and full tiled logs without reading entry tiles.
+    pub fn capture_undo(&self) -> MtcSingleLogUndo {
+        let saved_wal_len = if let Some(ref dir) = self.log_dir {
+            let wal_path = dir.join("append.wal");
+            Some(fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0))
+        } else {
+            None
+        };
+        MtcSingleLogUndo {
+            log_number: self.log_number,
+            prev_frontier: self.frontier,
+            prev_tail_hash_tiles: self.tail_hash_tiles.clone(),
+            prev_tail_entries: self.tail_entries.clone(),
+            prev_mem_hash_lens: core::array::from_fn(|i| self.mem_hash_tiles[i].len()),
+            prev_mem_entry_len: self.mem_entry_tiles.len(),
+            prev_max_not_after_unix: self.max_not_after_unix,
+            prev_wal_len: saved_wal_len,
+        }
+    }
+
     fn apply_prepared_append(
         &mut self,
         start_index: u64,
@@ -1446,22 +1478,7 @@ impl MtcTiledIssuanceLog {
         if batch_wires.is_empty() {
             return Ok(None);
         }
-        let saved_wal_len = if let Some(ref dir) = self.log_dir {
-            let wal_path = dir.join("append.wal");
-            Some(fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0))
-        } else {
-            None
-        };
-        let undo = MtcSingleLogUndo {
-            log_number: self.log_number,
-            prev_frontier: self.frontier,
-            prev_tail_hash_tiles: self.tail_hash_tiles.clone(),
-            prev_tail_entries: self.tail_entries.clone(),
-            prev_mem_hash_lens: core::array::from_fn(|i| self.mem_hash_tiles[i].len()),
-            prev_mem_entry_len: self.mem_entry_tiles.len(),
-            prev_max_not_after_unix: self.max_not_after_unix,
-            prev_wal_len: saved_wal_len,
-        };
+        let undo = self.capture_undo();
 
         let res = (|| -> Result<(), String> {
             let (sealed_h, sealed_e) = self.ingest_validated_batch_in_memory(
@@ -2084,6 +2101,13 @@ impl MtcTiledIssuanceLog {
     /// Validate the candidate before changing the published history. Keep
     /// only the bounded previous checkpoint ring for rollback.
     pub fn install_checkpoint(&mut self, cp: MtcCheckpoint, now: u64) -> Result<(), String> {
+        if self
+            .latest_checkpoint
+            .as_ref()
+            .is_some_and(|prev| cp.tree_size < prev.tree_size)
+        {
+            return Err("CHECKPOINT_TREE_SIZE_REGRESSION".into());
+        }
         let previous = self.latest_checkpoint.replace(cp.clone());
         if let Err(e) = self.validate_landmarks_and_checkpoint_integrity() {
             self.latest_checkpoint = previous;
@@ -2895,6 +2919,17 @@ impl MtcDualTrackTiledStore {
         ))
     }
 
+    /// Captures an `O(1)` dual-track undo checkpoint before applying `SystemOp::AppendMtcLogEntry`
+    /// (`R2-MT-01`, `R2-MT-02`), working identically on `frontier_only` and full tiled stores.
+    pub fn capture_dual_track_undo(&self, touch_a: bool, touch_b: bool) -> MtcDualTrackUndo {
+        MtcDualTrackUndo {
+            track_a: touch_a
+                .then(|| self.current_log(MtcCaTrack::TrackAPublicWebPki).capture_undo()),
+            track_b: touch_b
+                .then(|| self.current_log(MtcCaTrack::TrackBSovereignAgent).capture_undo()),
+        }
+    }
+
     /// Reverts a dual-track append in **`O(Δ)`** time without re-reading existing tiles (`R2-MT-01`).
     pub fn rollback_dual_track_undo(&mut self, undo: MtcDualTrackUndo) -> Result<(), String> {
         let mut first_err: Option<String> = None;
@@ -3008,11 +3043,18 @@ impl MtcDualTrackTiledStore {
         }
         let next = cur + 1;
         let ca_id = track.ca_id(self.pen);
-        let dir = self
-            .base_dir
-            .as_ref()
-            .map(|b| Self::generation_dir(b, track, next));
-        let new_log = MtcTiledIssuanceLog::new(ca_id, track, next, dir)?;
+        let was_frontier_only = self.current_log(track).is_frontier_only();
+        let dir = if was_frontier_only {
+            None
+        } else {
+            self.base_dir
+                .as_ref()
+                .map(|b| Self::generation_dir(b, track, next))
+        };
+        let mut new_log = MtcTiledIssuanceLog::new(ca_id, track, next, dir)?;
+        if was_frontier_only {
+            new_log = new_log.to_frontier_only_clone();
+        }
         match track {
             MtcCaTrack::TrackAPublicWebPki => {
                 self.track_a_logs.insert(next, new_log);

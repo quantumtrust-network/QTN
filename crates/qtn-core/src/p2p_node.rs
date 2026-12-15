@@ -2291,7 +2291,8 @@ struct ReplicaVault {
     test_poison_slot0_delta: Option<i32>,
     nonce_vault: BTreeMap<u64, ReplicaNonceBundleShare>,
     active_slot_session: Option<ActiveSlotSession>,
-    active_sample_g_sessions: BTreeMap<u64, InteractiveObliviousSampleG>,
+    active_sample_g_sessions: BTreeMap<u64, (u64, InteractiveObliviousSampleG)>,
+    completed_sample_g_sessions: BTreeMap<u64, (u64, [u8; 32])>,
     consumed_bundle_ids: BTreeSet<u64>,
     consumed_vetkd_sessions: BTreeSet<u64>,
     consumed_vetkd_slots: BTreeSet<(u64, u64)>,
@@ -2620,6 +2621,7 @@ fn try_spawn_replica_tcp_daemon_inner(
         nonce_vault: BTreeMap::new(),
         active_slot_session: None,
         active_sample_g_sessions: BTreeMap::new(),
+        completed_sample_g_sessions: BTreeMap::new(),
         consumed_bundle_ids,
         consumed_vetkd_sessions,
         consumed_vetkd_slots,
@@ -3323,7 +3325,7 @@ fn try_spawn_replica_tcp_daemon_inner(
                                     peer_pks,
                                 ) {
                                     Ok((st, round0_msg)) => {
-                                        v.active_sample_g_sessions.insert(session_id, st);
+                                        v.active_sample_g_sessions.insert(session_id, (slot_id, st));
                                         P2pRpcResponse::VetKdSampleGRound {
                                             mpk_digest: vet_sh.mpk.mpk_digest,
                                             epoch: vet_sh.epoch,
@@ -3351,13 +3353,16 @@ fn try_spawn_replica_tcp_daemon_inner(
                             );
                             return;
                         };
-                        let Some(st) = v.active_sample_g_sessions.get_mut(&session_id) else {
+                        let Some((bound_slot_id, st)) =
+                            v.active_sample_g_sessions.get_mut(&session_id)
+                        else {
                             let _ = send_frame(
                                 &mut stream,
                                 &P2pRpcResponse::Error("UNKNOWN_SAMPLEG_SESSION".into()),
                             );
                             return;
                         };
+                        let bound_slot_id = *bound_slot_id;
                         match st.step(incoming) {
                             Ok(ObliviousSampleGStepOut::NextRound(msg)) => {
                                 P2pRpcResponse::VetKdSampleGRound {
@@ -3372,6 +3377,15 @@ fn try_spawn_replica_tcp_daemon_inner(
                                 final_transcript_digest,
                             }) => {
                                 v.active_sample_g_sessions.remove(&session_id);
+                                if v.completed_sample_g_sessions.len() >= 64 {
+                                    if let Some(&oldest) =
+                                        v.completed_sample_g_sessions.keys().next()
+                                    {
+                                        v.completed_sample_g_sessions.remove(&oldest);
+                                    }
+                                }
+                                v.completed_sample_g_sessions
+                                    .insert(session_id, (bound_slot_id, delta_z_digest));
                                 P2pRpcResponse::VetKdSampleGDone {
                                     delta_z_packed: ByteBuf::from(delta_z_packed),
                                     delta_z_digest: ByteArray::new(delta_z_digest),
@@ -3396,7 +3410,12 @@ fn try_spawn_replica_tcp_daemon_inner(
                         prove_dispute_stark,
                     } => {
                         let mut v = vault_ref.lock().unwrap();
-                        if !v.consumed_vetkd_sessions.contains(&session_id) {
+                        let expected_delta_digest =
+                            crate::pq_vetkd::compute_vetkd_delta_z_digest(&delta_z_packed);
+                        if !v.consumed_vetkd_sessions.contains(&session_id)
+                            || v.completed_sample_g_sessions.get(&session_id).copied()
+                                != Some((slot_id, expected_delta_digest))
+                        {
                             P2pRpcResponse::Error(
                                 "VETKD_SAMPLEG_NOT_COMPLETED_FOR_SESSION".into(),
                             )
@@ -5416,6 +5435,7 @@ impl NetworkedP2pCluster {
 
         let mut agreed_wire: Option<WirePublicBundle> = None;
         let mut holders = BTreeSet::new();
+        let mut refused_errors: Vec<(NodeId, String)> = Vec::new();
         for (id, out) in outcomes {
             match out {
                 RpcOutcome::Answered(w) => {
@@ -5435,14 +5455,25 @@ impl NetworkedP2pCluster {
                     unreachable.push(id);
                 }
                 RpcOutcome::Refused(e) => {
-                    return Err(format!(
-                        "PRESIG_PROVISIONING_FAILED: replica #{id} refused bundle {bundle_id}: {e}"
-                    ));
+                    refused_errors.push((id, e));
                 }
                 _ => {
                     unreachable.push(id);
                 }
             }
+        }
+        if !refused_errors.is_empty() {
+            let (id, e) = refused_errors
+                .iter()
+                .find(|(_, msg)| {
+                    !msg.contains("Connection reset by peer")
+                        && !msg.contains("Broken pipe")
+                        && !msg.contains("unexpected end of file")
+                })
+                .unwrap_or(&refused_errors[0]);
+            return Err(format!(
+                "PRESIG_PROVISIONING_FAILED: replica #{id} refused bundle {bundle_id}: {e}"
+            ));
         }
         if holders.len() < threshold {
             return Err(format!(

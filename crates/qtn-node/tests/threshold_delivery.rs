@@ -293,6 +293,7 @@ fn authorized_derivation_is_delivered_once_and_replays_without_l2() {
             &mut rng,
         )
         .unwrap();
+    let honest_proved = bad.clone();
     assert!(judge(input.clone(), bad.clone()).is_err());
     bad.output.v_sum_packed.as_mut()[0] ^= 1;
     assert!(judge(input.clone(), bad.clone()).is_err());
@@ -305,18 +306,24 @@ fn authorized_derivation_is_delivered_once_and_replays_without_l2() {
     assert!(judge(wrong_input, bad.clone()).is_err());
     bad.proof = ByteBuf::from(vec![0; 64]);
     resign(&mut bad);
-    assert_eq!(judge(input, bad).unwrap().id, verdict.id);
+    let share_input_for_challenge = input.clone();
+    assert_eq!(judge(input, bad.clone()).unwrap().id, verdict.id);
     let aggregate = session.aggregate(&contributions, &auth, &roots).unwrap();
+    let output_digests: BTreeMap<u32, Id> = contributions
+        .iter()
+        .map(|c| (c.node, Id::new(*c.claim().unwrap().output_digest)))
+        .collect();
     let contributions_root = Id::new(hash("VetKdContributions", &contributions).unwrap());
     let ack = hash(
         "VetKdAggregatedReceipt",
-        &(d, contributions_root, &aggregate),
+        &(d, contributions_root, &output_digests, &aggregate),
     )
     .unwrap();
     let receipt = VetKdAggregatedReceipt {
         contributions_root,
         aggregate,
         witnesses: votes("VetKdAggregatedReceipt", &ack),
+        output_digests,
     };
     let mut invalid = receipt.clone();
     invalid.witnesses.remove(&1);
@@ -353,7 +360,140 @@ fn authorized_derivation_is_delivered_once_and_replays_without_l2() {
         client_decrypt_with_vetkd_share(&master, &tsk, &ct, aggregated_share).unwrap(),
         b"verified"
     );
+    let delivered_agg = aggregated_share.clone();
     assert!(leader
         .execute_simplex_block(caller, 4, ts + 8000, 4, [11; 32], ops, vec![])
         .is_err());
+
+    // Post-delivery challenge (`V05`) regressions:
+    // 1. Open challenge without revealing `tsk`, exonerate honest `ids[0]`, reject false refund
+    //    claim on valid aggregate, and verify `FinalizeVetKdChallenge(None)` never slashes silence.
+    let delivery_anchor = *leader
+        .threshold_history
+        .iter()
+        .find(|(_, entry)| matches!(entry.body, EvidenceRecord::VetKdDelivery { .. }))
+        .unwrap()
+        .0;
+    let challenge_blk = leader
+        .execute_simplex_block(
+            caller,
+            4,
+            ts + 8000,
+            4,
+            [11; 32],
+            vec![],
+            vec![sign(3, Tx::ChallengeDeliveredVetKd { delivery_anchor })],
+        )
+        .unwrap();
+    follower.replay_simplex_block(&challenge_blk).unwrap();
+
+    let mut silent_fork = genesis
+        .instantiate_chain(&leader.export_ledger_snapshot())
+        .unwrap();
+    let pre_slashed = silent_fork.cumulative_slashed_uqtn;
+    let exon_blk = silent_fork
+        .execute_simplex_block(
+            caller,
+            5,
+            ts + 10000,
+            5,
+            [12; 32],
+            vec![],
+            vec![sign(
+                4,
+                Tx::SubmitVetKdDisputeProof {
+                    delivery_anchor,
+                    share_input: share_input_for_challenge.clone(),
+                    contribution: honest_proved,
+                },
+            )],
+        )
+        .unwrap();
+    assert_eq!(silent_fork.cumulative_slashed_uqtn, pre_slashed);
+    assert_eq!(exon_blk.gas_refunded, 0);
+    silent_fork.beacon_window_slots = 0;
+    for h in 6..306u64 {
+        silent_fork
+            .execute_simplex_block(caller, h, ts + h * 2000, h, [12; 32], vec![], vec![])
+            .unwrap();
+    }
+    let false_refund = qtn_core::chain_kernel::VetKdInvalidDeliveryProof {
+        share_input: share_input_for_challenge.clone(),
+        delivered_aggregate: delivered_agg,
+        tsk_cbor: ByteBuf::from(tsk.to_cbor_bytes().unwrap()),
+    };
+    let false_refund_err = silent_fork
+        .execute_simplex_block(
+            caller,
+            306,
+            ts + 612000,
+            306,
+            [13; 32],
+            vec![],
+            vec![sign(
+                5,
+                Tx::FinalizeVetKdChallenge {
+                    delivery_anchor,
+                    refund_proof: Some(false_refund),
+                },
+            )],
+        )
+        .unwrap_err();
+    assert!(
+        false_refund_err.contains("VETKD_DELIVERED_AGGREGATE_IS_VALID"),
+        "expected honest aggregate refund proof rejection, got: {false_refund_err}"
+    );
+    let pre_finalize_bond = silent_fork.accounts[&caller].locked_bond_uqtn;
+    let close_blk = silent_fork
+        .execute_simplex_block(
+            caller,
+            306,
+            ts + 612000,
+            306,
+            [13; 32],
+            vec![],
+            vec![sign(
+                5,
+                Tx::FinalizeVetKdChallenge {
+                    delivery_anchor,
+                    refund_proof: None,
+                },
+            )],
+        )
+        .unwrap();
+    assert_eq!(silent_fork.cumulative_slashed_uqtn, pre_slashed);
+    assert_eq!(close_blk.gas_refunded, 0);
+    assert_eq!(
+        silent_fork.accounts[&caller].locked_bond_uqtn,
+        pre_finalize_bond
+    );
+
+    // 2. Submitting an invalid STARK (or a valid STARK whose `output_digest` mismatches a
+    //    poisoned delivery) slashes the culprit and refunds `paid_gas` strictly into `received_gas`!
+    let pre_minted = leader.accounts[&caller].minted_gas;
+    let pre_received = leader.accounts[&caller].received_gas;
+    let pre_leader_slashed = leader.cumulative_slashed_uqtn;
+    let slash_blk = leader
+        .execute_simplex_block(
+            caller,
+            5,
+            ts + 10000,
+            5,
+            [14; 32],
+            vec![],
+            vec![sign(
+                4,
+                Tx::SubmitVetKdDisputeProof {
+                    delivery_anchor,
+                    share_input: share_input_for_challenge,
+                    contribution: bad,
+                },
+            )],
+        )
+        .unwrap();
+    follower.replay_simplex_block(&slash_blk).unwrap();
+    assert!(leader.cumulative_slashed_uqtn > pre_leader_slashed);
+    assert_eq!(slash_blk.gas_refunded, 50);
+    assert_eq!(leader.accounts[&caller].received_gas, pre_received + 50);
+    assert_eq!(leader.accounts[&caller].minted_gas, pre_minted - 1);
 }

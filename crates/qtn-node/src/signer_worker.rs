@@ -1141,10 +1141,14 @@ impl<E: Context> IsolatedSignerVault<E> {
             versions: &auth.state.pair_versions,
         };
         let aggregate = session.aggregate(shares, &keys, &auth.state.share_commitments)?;
+        let output_digests: BTreeMap<u32, Id> = shares
+            .iter()
+            .map(|c| Ok((c.node, Id::new(*c.claim()?.output_digest))))
+            .collect::<Result<_, String>>()?;
         let contributions_root = Id::new(hash("VetKdContributions", &shares)?);
         let message = hash(
             "VetKdAggregatedReceipt",
-            &(d, contributions_root, &aggregate),
+            &(d, contributions_root, &output_digests, &aggregate),
         )?;
         auth.call()?;
         let id = self.data.node_id;
@@ -1153,6 +1157,7 @@ impl<E: Context> IsolatedSignerVault<E> {
             contributions_root,
             aggregate,
             witnesses: BTreeMap::from([(id, vote)]),
+            output_digests,
         })
     }
 }

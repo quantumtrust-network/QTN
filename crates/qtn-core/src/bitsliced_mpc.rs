@@ -1885,17 +1885,36 @@ fn establish_replica_aead_mesh(
             .peer_addr
             .parse()
             .map_err(|e| format!("BAD_PEER_SOCKET_ADDR_{peer}: {e}"))?;
-        let mut s = TcpStream::connect_timeout(&sa, Duration::from_secs(10))
-            .map_err(|e| format!("PEER_TCP_CONNECT_FAILED_{peer}: {e}"))?;
-        let _ = s.set_nodelay(true);
-        let _ = s.set_read_timeout(Some(Duration::from_secs(45)));
-        let _ = s.set_write_timeout(Some(Duration::from_secs(45)));
         let mut hdr = [0u8; 36];
         hdr[..32].copy_from_slice(&session_id);
         hdr[32..36].copy_from_slice(&my_id.to_be_bytes());
-        write_all_chunked_retry(&mut s, &hdr)
-            .and_then(|_| s.flush().map_err(|e| e.to_string()))
-            .map_err(|e| format!("PEER_TCP_HDR_WRITE_FAILED_{peer}: {e}"))?;
+        let mut last_conn_err = String::new();
+        let mut connected = None;
+        for attempt in 0..6u64 {
+            match TcpStream::connect_timeout(&sa, Duration::from_secs(10)) {
+                Ok(mut s) => {
+                    let _ = s.set_nodelay(true);
+                    let _ = s.set_read_timeout(Some(Duration::from_secs(45)));
+                    let _ = s.set_write_timeout(Some(Duration::from_secs(45)));
+                    match write_all_chunked_retry(&mut s, &hdr)
+                        .and_then(|_| s.flush().map_err(|e| e.to_string()))
+                    {
+                        Ok(()) => {
+                            connected = Some(s);
+                            break;
+                        }
+                        Err(e) => {
+                            last_conn_err = format!("PEER_TCP_HDR_WRITE_FAILED_{peer}: {e}");
+                        }
+                    }
+                }
+                Err(e) => {
+                    last_conn_err = format!("PEER_TCP_CONNECT_FAILED_{peer}: {e}");
+                }
+            }
+            std::thread::sleep(Duration::from_millis(3 * (attempt + 1)));
+        }
+        let s = connected.ok_or(last_conn_err)?;
         raw_streams.insert(peer, s);
     }
 
@@ -6467,14 +6486,14 @@ where
         ctx_buf[32..40].copy_from_slice(&context_tag.to_be_bytes());
         ctx_buf[40..72].copy_from_slice(&self.prss_commit_echo);
 
-        // `R2-TS-07`: Drop consumed `DN07` pregen buffers before allocating BGIN19 folding state.
-        if self.dn07_gf16_cursor >= self.dn07_gf16_avail {
+        // `R2-TS-07`: Drop fully consumed `DN07` pregen buffers before allocating BGIN19 folding
+        // state, gated on `dn07_gf16_avail == 0` so core and non-core parties stay in lockstep.
+        if self.dn07_gf16_avail == 0 {
             self.dn07_gf16_r_f.clear();
             self.dn07_gf16_r_f.shrink_to_fit();
             self.dn07_gf16_r_2f.clear();
             self.dn07_gf16_r_2f.shrink_to_fit();
             self.dn07_gf16_cursor = 0;
-            self.dn07_gf16_avail = 0;
         }
 
         let mut tape = core::mem::take(&mut self.mul_tape);
@@ -7281,12 +7300,19 @@ where
         }
         let pair_rows = self.broadcast_vec(&pair_eval_bytes)?;
         self.verify_broadcast_echo(b"DISPUTE-PAIR-EVALS", &pair_rows)?;
+        let expected_pair_peers = signer_set.len().saturating_sub(1);
         let mut all_pair_evals: BTreeMap<NodeId, BTreeMap<NodeId, Fq6>> = BTreeMap::new();
         for (p_idx, row) in pair_rows.iter().enumerate() {
             let sid = self.roster[p_idx];
+            if row.len() != expected_pair_peers * 52 {
+                return Err("MALFORMED_DISPUTE_PAIR_MASK_ROW_LEN".into());
+            }
             let mut m = BTreeMap::new();
             for rec in row.chunks_exact(52) {
                 let peer = u32::from_be_bytes(rec[0..4].try_into().unwrap());
+                if peer == sid || !signer_set.contains(&peer) {
+                    return Err("INVALID_DISPUTE_PAIR_MASK_PEER_ID".into());
+                }
                 let mut limbs = [0u64; 6];
                 for l in 0..6 {
                     limbs[l] = u64::from_le_bytes(rec[4 + l * 8..12 + l * 8].try_into().unwrap());
@@ -7294,7 +7320,12 @@ where
                         return Err("NON_CANONICAL_DISPUTE_PAIR_MASK_EVAL".into());
                     }
                 }
-                m.insert(peer, Fq6(limbs));
+                if m.insert(peer, Fq6(limbs)).is_some() {
+                    return Err("DUPLICATE_DISPUTE_PAIR_MASK_PEER_ID".into());
+                }
+            }
+            if m.len() != expected_pair_peers {
+                return Err("INCOMPLETE_DISPUTE_PAIR_MASK_PEER_SET".into());
             }
             all_pair_evals.insert(sid, m);
         }
@@ -8533,10 +8564,12 @@ pub fn identify_dispute_attribution_with_pair_coms(
             continue;
         };
         if pkt.zk_sign_dispute_proof.is_empty() {
-            // `S04`: Empty proof without a cryptographically falsified STARK could reflect a
-            // local prover failure rather than Byzantine poisoning — exclude temporarily instead
-            // of permanently quarantining.
-            unverified.insert(id);
+            // `TS-06` & `S04`: Real local prover failures return `Err` without signing an
+            // empty-proof packet (`run_zero_z_online_dispute_ceremony`), landing in `unverified`
+            // via `!valid_pkts.contains_key(&id)`. A validly signed attestation matching the
+            // quorum transcript with an empty proof proves `MLDSA_LINEAR_RELATION_UNSATISFIED`
+            // (or deliberate proof stripping) on `id`'s own broadcast share.
+            culprits.insert(id);
             continue;
         }
         let stmt = ZkSignDisputeStatementV4 {

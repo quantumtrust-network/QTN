@@ -202,17 +202,17 @@ pub fn sqrt_canonical_mp12(a: u32) -> Option<u32> {
 }
 
 /// Samples one slot's oblivious Q12 Gaussian `r_g ∈ R^{30}` (`30 x 256` signed scalars in mod `Q_MP12`)
-/// using `CBD_32 + 4-bit uniform dither` and [`OBLIVIOUS_RG_L_Q12`] (`R2-VK-01`).
+/// using `CBD_8 + 6-bit uniform dither` (`sample_g_draws = 1`) and [`OBLIVIOUS_RG_L_Q12`] (`R2-VK-01`).
 pub fn sample_oblivious_rg_q12_polys<R: Rng>(rng: &mut R) -> Box<[[u32; MP12_N]; VETKD_M1_MP12]> {
     let mut out: Box<[[u32; MP12_N]; VETKD_M1_MP12]> = box_array([0u32; MP12_N]);
     for row in 0..VETKD_K_MP12 {
         for m in 0..MP12_N {
             let mut xi = [0i32; 5];
             for k in 0..5 {
-                let r64: u64 = rng.random();
-                let r4: u8 = rng.random::<u8>() & 0x0F;
-                let cbd32 = (r64.count_ones() as i32) - 32;
-                xi[k] = 32 * cbd32 + (2 * (r4 as i32) - 15);
+                let r16: u16 = rng.random();
+                let r6: u8 = rng.random::<u8>() & 0x3F;
+                let cbd8 = (r16.count_ones() as i32) - 8;
+                xi[k] = 128 * cbd8 + (2 * (r6 as i32) - 63);
             }
             for d in 0..VETKD_GADGET_DIGITS {
                 let mut acc = 0i64;
@@ -1168,16 +1168,17 @@ where
                 }
             }
 
-            // Sample post-opening folding challenge `r_fold ∈ F_Q \ {0..31}`:
+            // Sample independent post-opening folding challenges `r_fold_lane ∈ F_Q \ {0..31}`
+            // per lane so no single low-degree polynomial root collision can pass all 6 lanes
+            // simultaneously (`< (90 / (Q_MP12 - 31))^6 < 2^-141` active soundness):
             let f_coin = self.sample_public_coin(&[b'F', fold_step])?;
             let mut f_rng = ChaCha20Rng::from_seed(f_coin);
-            let r_fold = f_rng.random_range((FOLD_EVALS as u32)..Q_MP12);
-
-            let w16_at_r = lagrange_weights_at_mp12_slice(&dom16, r_fold)?;
             let dom31: Vec<u32> = (0..FOLD_EVALS as u32).collect();
-            let w31_at_r = lagrange_weights_at_mp12_slice(&dom31, r_fold)?;
 
             for lane in 0..MP12_ACTIVE_CHECK_LANES {
+                let r_fold = f_rng.random_range((FOLD_EVALS as u32)..Q_MP12);
+                let w16_at_r = lagrange_weights_at_mp12_slice(&dom16, r_fold)?;
+                let w31_at_r = lagrange_weights_at_mp12_slice(&dom31, r_fold)?;
                 let h_slice = &h_opened[lane * FOLD_EVALS..(lane + 1) * FOLD_EVALS];
                 let mut new_t = 0u32;
                 for u in 0..FOLD_EVALS {

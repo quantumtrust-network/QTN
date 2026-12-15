@@ -1139,6 +1139,20 @@ impl AccountState {
     }
 }
 
+/// Optional algebraic fault proof for [`SystemPrimitivePayload::FinalizeVetKdChallenge`] (`V05`):
+/// proves on-chain that a delivered `PQ-vetKD` aggregate fails key recovery under the order's
+/// committed Ring-LWE transport public key `tpk`, entitling `debited_account` to a `received_gas`
+/// refund when all signers stayed silent (while never penalizing silence on signer stake).
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct VetKdInvalidDeliveryProof {
+    #[cbor(key = 1)]
+    pub share_input: crate::pq_vetkd::protocol::ShareInput,
+    #[cbor(key = 2)]
+    pub delivered_aggregate: AggregatedEncryptedVetKdShare,
+    #[cbor(key = 3)]
+    pub tsk_cbor: ByteBuf,
+}
+
 /// First-class On-Chain System Primitives (`sys::qtn`).
 /// Calling module scope (`caller_module_id`) is kernel-injected — never user-spoofable.
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
@@ -1525,8 +1539,8 @@ pub enum SystemPrimitivePayload {
         #[cbor(key = 54)]
         slot_idx: u32,
     },
-    /// Submits an L1 validator's 32-byte encrypted `StrongBeacon` seed pre-commitment for
-    /// `beacon_round` (`0 Gas` for bonded L1 validators; at most one commitment per validator per round).
+    /// Submits a certified L1 validator's 32-byte encrypted `StrongBeacon` seed pre-commitment for
+    /// `beacon_round` (`1 Gas` tx fee; at most one commitment per validator per round).
     SubmitBeaconSeed {
         #[cbor(key = 83)]
         beacon_round: u64,
@@ -1551,8 +1565,9 @@ pub enum SystemPrimitivePayload {
         delivery_anchor: crate::threshold::Id,
     },
     /// Submits a signer's deterministic `VetKdExtractShareAir` dispute STARK proof answering an
-    /// open post-delivery challenge (`V05`): valid proof exonerates the signer; invalid proof
-    /// slashes the signer and refunds `paid_gas` to the requester.
+    /// open post-delivery challenge (`V05`): valid proof matching the delivered `output_digest`
+    /// exonerates the signer; invalid or equivocated proof slashes the signer and refunds
+    /// `paid_gas` into `debited_account.received_gas`.
     SubmitVetKdDisputeProof {
         #[cbor(key = 88)]
         delivery_anchor: crate::threshold::Id,
@@ -1561,11 +1576,15 @@ pub enum SystemPrimitivePayload {
         #[cbor(key = 90)]
         contribution: crate::pq_vetkd::protocol::Contribution,
     },
-    /// Closes an expired post-delivery `PQ-vetKD` challenge (`V05`), slashing any signer that
-    /// failed to prove its share within the response window and refunding `paid_gas` to requester.
+    /// Closes an expired post-delivery `PQ-vetKD` challenge without penalizing silence (`V05`),
+    /// optionally verifying an algebraic [`VetKdInvalidDeliveryProof`] to refund `paid_gas` into
+    /// `debited_account.received_gas` when no signer answered.
     FinalizeVetKdChallenge {
         #[cbor(key = 88)]
         delivery_anchor: crate::threshold::Id,
+        #[cbor(key = 92)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        refund_proof: Option<VetKdInvalidDeliveryProof>,
     },
     /// Anchors a 32-byte digest into `NS_BEACON` bound to the executing finalized block's BFT
     /// height, millisecond timestamp, and beacons (`1 Gas`, multi-host PQ TSA — `R2-TB-06`, `B11`).
@@ -2085,9 +2104,20 @@ impl SignedPasskeyTx {
                     hash_bytes(&mut h, &raw);
                 }
             }
-            SystemPrimitivePayload::FinalizeVetKdChallenge { delivery_anchor } => {
+            SystemPrimitivePayload::FinalizeVetKdChallenge {
+                delivery_anchor,
+                refund_proof,
+            } => {
                 sha3::Digest::update(&mut h, [0x28]);
                 sha3::Digest::update(&mut h, &**delivery_anchor);
+                if let Some(rp) = refund_proof {
+                    sha3::Digest::update(&mut h, [1u8]);
+                    if let Ok(raw) = cbor2::to_canonical_vec(rp) {
+                        hash_bytes(&mut h, &raw);
+                    }
+                } else {
+                    sha3::Digest::update(&mut h, [0u8]);
+                }
             }
             SystemPrimitivePayload::AnchorTimestampDigest { digest } => {
                 sha3::Digest::update(&mut h, [0x29]);
@@ -4764,7 +4794,11 @@ impl QuantumTrustChain {
             signer_reward_carry_uqtn: self.staking_rewards.signer_carry_uqtn,
             next_call_id: self.next_call_id,
             threshold_accounting: self.threshold_accounting.clone(),
-            next_bundle_id: self.next_bundle_id,
+            // Local single-host `PresigCoordinator` prefetch water-marks (`self.next_bundle_id`,
+            // persisted in `state.cbor`, `gateway.wal`, and `wal/replica-*.wal`) must never
+            // perturb consensus `NS_GLOBAL` / `v8_state_root`, so `replay_block` reproduces every
+            // block from `FinalizedPublicBlock` + recorded receipts alone.
+            next_bundle_id: 0,
             clock_genesis_unix_ms: self.clock.genesis_unix_ms(),
             genesis_unix_ms: self.genesis_unix_ms,
             fast_beacon: ByteArray::new(self.fast_beacon),
@@ -7491,6 +7525,127 @@ impl QuantumTrustChain {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn retire_failed_strong_beacon_round(
+        &self,
+        round: u64,
+        enqueued_height: u64,
+        frozen_seed_set_root: Option<crate::threshold::Id>,
+        new_height: u64,
+        timestamp_unix_ms: u64,
+        effective_slot: u64,
+        staged_accounts: &OverlayMap<'_, AccountId, PasskeyAccountState>,
+        staged_beacon_buffer: &mut OverlayMap<'_, (u64, AccountId), BeaconSeedCommitmentRecord>,
+        staged_beacon_entries: &mut OverlayMap<'_, Hash256, BeaconNamespaceEntry>,
+        tx_dirty: &mut DirtyStateTracker,
+        staged_latest_strong_beacon: Hash256,
+        staged_latest_strong_beacon_round: &mut u64,
+        staged_active_round_start_height: &mut u64,
+        staged_active_round_start_slot: &mut u64,
+    ) {
+        let round_commits: Vec<BeaconSeedCommitmentRecord> = staged_beacon_buffer
+            .iter()
+            .filter(|((r, _), _)| *r == round)
+            .map(|(_, rec)| rec.clone())
+            .collect();
+        let seed_set_root = frozen_seed_set_root
+            .map(|id| *id)
+            .unwrap_or_else(|| {
+                let refs: Vec<(&AccountId, &BeaconSeedCommitmentRecord)> =
+                    round_commits.iter().map(|r| (&r.contributor, r)).collect();
+                compute_beacon_seed_set_root(round, &refs)
+            });
+        for rec in &round_commits {
+            let key = (round, rec.contributor);
+            staged_beacon_buffer.remove(&key);
+            tx_dirty.beacon_buffer.insert(key);
+        }
+        let min_contributors = self.max_beacon_seed_contributors_on(staged_accounts) as u32;
+        let bkey = beacon_round_state_key(round);
+        if !staged_beacon_entries.contains_key(&bkey) {
+            staged_beacon_entries.insert(
+                bkey,
+                BeaconNamespaceEntry::StrongBeacon {
+                    strong_beacon: StrongBeaconRecord {
+                        round,
+                        target_height: enqueued_height,
+                        resolved_height: new_height,
+                        resolved_timestamp_unix_ms: timestamp_unix_ms,
+                        contributor_count: 0,
+                        beacon_output: ByteArray::new(staged_latest_strong_beacon),
+                        sk_digest: ByteArray::new([0u8; 32]),
+                        slashed_contributors: Vec::new(),
+                        weak: true,
+                        min_contributors,
+                        seed_set_root: ByteArray::new(seed_set_root),
+                    },
+                },
+            );
+            tx_dirty.beacon_entries.insert(bkey);
+        }
+        if round > *staged_latest_strong_beacon_round {
+            *staged_latest_strong_beacon_round = round;
+        }
+        *staged_active_round_start_height = new_height;
+        *staged_active_round_start_slot = effective_slot;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn credit_vetkd_challenge_refund_received_gas(
+        genesis_unix_ms: u64,
+        new_height: u64,
+        call_id: u64,
+        caller_account: AccountId,
+        error: &'static str,
+        staged_accounts: &mut OverlayMap<'_, AccountId, PasskeyAccountState>,
+        staged_gas_rate: &mut GasRateState,
+        staged_total_gas_supply: &mut u64,
+        block_gas_refunded: &mut u64,
+        delivered_receipts: &mut Vec<ThresholdSyscallReceipt>,
+        dirty_accounts: &mut BTreeSet<AccountId>,
+        payer: AccountId,
+        refunded: u64,
+        enqueued_height: u64,
+    ) -> Result<(), String> {
+        let acct = staged_accounts
+            .get_mut(&payer)
+            .ok_or("refund payer missing")?;
+        acct.received_gas = acct
+            .received_gas
+            .checked_add(refunded)
+            .ok_or("refund overflow")?;
+        acct.received_gas
+            .checked_add(acct.minted_gas)
+            .ok_or("payer gas overflow")?;
+        *staged_total_gas_supply = staged_total_gas_supply
+            .checked_add(refunded)
+            .ok_or("gas supply overflow")?;
+        *block_gas_refunded = block_gas_refunded
+            .checked_add(refunded)
+            .ok_or("block refund overflow")?;
+        delivered_receipts.push(ThresholdSyscallReceipt::SyscallFailed {
+            call_id,
+            completed_height: new_height,
+            caller_account,
+            debited_account: payer,
+            error: error.to_string(),
+            refunded_gas: refunded,
+        });
+        dirty_accounts.insert(payer);
+        let open_h = staged_gas_rate.window_open_height.max(if genesis_unix_ms == 0 {
+            staged_gas_rate.window_index * GAS_RATE_WINDOW_BLOCKS
+        } else {
+            0
+        });
+        if enqueued_height > 0 && enqueued_height >= open_h {
+            staged_gas_rate.window_gas_consumed = staged_gas_rate
+                .window_gas_consumed
+                .checked_sub(refunded)
+                .ok_or("refund exceeds window consumption")?;
+        }
+        Ok(())
+    }
+
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn execute_tx_block_stage123_inner(
@@ -7617,9 +7772,23 @@ impl QuantumTrustChain {
                 if new_height <= e.context.expires_at_height {
                     continue;
                 }
-                if e.beacon_round.is_some() {
-                    staged_active_round_start_height = new_height;
-                    staged_active_round_start_slot = effective_slot;
+                if let Some(round) = e.beacon_round {
+                    self.retire_failed_strong_beacon_round(
+                        round,
+                        call.enqueued_height(),
+                        e.beacon_seed_set_root,
+                        new_height,
+                        timestamp_unix_ms,
+                        effective_slot,
+                        &staged_accounts,
+                        &mut staged_beacon_buffer,
+                        &mut staged_beacon_entries,
+                        &mut tx_dirty,
+                        staged_latest_strong_beacon,
+                        &mut staged_latest_strong_beacon_round,
+                        &mut staged_active_round_start_height,
+                        &mut staged_active_round_start_slot,
+                    );
                 }
                 call.validate_pending(&self.chain_id, &accounting, &self.ica_transcript.pk_bytes)?;
                 let payer = e.debited_account;
@@ -7911,8 +8080,7 @@ impl QuantumTrustChain {
             let mut verified_verdict = None;
             let mut verified_vetkd_challenge_verdict: Option<crate::threshold_history::Verdict> =
                 None;
-            let mut verified_vetkd_timeout_verdicts: Vec<crate::threshold_history::Verdict> =
-                Vec::new();
+            let mut verified_vetkd_refund_due = false;
             let mut rotation_id = None;
             let mut verified_deal_proof_digest: Option<[u8; 32]> = None;
             let mut verified_complaint_replay: Option<bool> = None;
@@ -9528,6 +9696,8 @@ impl QuantumTrustChain {
                         .ok_or("UNKNOWN_OR_EXPIRED_VETKD_DELIVERY_ANCHOR")?;
                     let EvidenceRecord::VetKdDelivery {
                         requester,
+                        debited_account,
+                        public_tpk_verified,
                         challenge_until_height,
                         response_deadline_height,
                         resolved,
@@ -9536,13 +9706,17 @@ impl QuantumTrustChain {
                     else {
                         return Err("INVALID_VETKD_DELIVERY_ANCHOR_TYPE".into());
                     };
+                    if *public_tpk_verified {
+                        return Err("VETKD_DELIVERY_ALREADY_VERIFIED_ON_CHAIN".into());
+                    }
                     if *resolved || *response_deadline_height > 0 {
                         return Err("VETKD_DELIVERY_CHALLENGE_ALREADY_OPEN_OR_RESOLVED".into());
                     }
                     if new_height > *challenge_until_height {
                         return Err("VETKD_DELIVERY_CHALLENGE_WINDOW_CLOSED".into());
                     }
-                    if tx.sender != *requester {
+                    let payer_acct = debited_account.unwrap_or(*requester);
+                    if tx.sender != *requester && tx.sender != payer_acct {
                         return Err("VETKD_DELIVERY_CHALLENGE_ONLY_REQUESTER".into());
                     }
                 }
@@ -9557,6 +9731,7 @@ impl QuantumTrustChain {
                         .ok_or("UNKNOWN_OR_EXPIRED_VETKD_DELIVERY_ANCHOR")?;
                     let EvidenceRecord::VetKdDelivery {
                         derivation_anchor,
+                        output_digests,
                         response_deadline_height,
                         proven_signers,
                         resolved,
@@ -9580,19 +9755,23 @@ impl QuantumTrustChain {
                             new_height,
                             &staged_history,
                             *derivation_anchor,
+                            output_digests.get(&contribution.node),
                             share_input,
                             contribution,
                         )?;
                 }
-                SystemPrimitivePayload::FinalizeVetKdChallenge { delivery_anchor } => {
+                SystemPrimitivePayload::FinalizeVetKdChallenge {
+                    delivery_anchor,
+                    refund_proof,
+                } => {
                     let rec = staged_history
                         .get(delivery_anchor)
                         .filter(|r| new_height <= r.until)
                         .ok_or("UNKNOWN_OR_EXPIRED_VETKD_DELIVERY_ANCHOR")?;
                     let EvidenceRecord::VetKdDelivery {
                         derivation_anchor,
+                        aggregate_digest,
                         response_deadline_height,
-                        proven_signers,
                         resolved,
                         ..
                     } = &rec.body
@@ -9605,14 +9784,20 @@ impl QuantumTrustChain {
                     if new_height <= *response_deadline_height {
                         return Err("VETKD_DELIVERY_RESPONSE_WINDOW_STILL_OPEN".into());
                     }
-                    verified_vetkd_timeout_verdicts =
-                        crate::threshold_history::collect_unanswered_vetkd_challenge_verdicts(
+                    if let Some(rp) = refund_proof {
+                        crate::threshold_history::verify_vetkd_invalid_delivery_refund_proof(
                             &self.chain_id,
                             new_height,
                             &staged_history,
                             *derivation_anchor,
-                            proven_signers,
+                            *aggregate_digest,
+                            &self.vetkd_mpk,
+                            &rp.share_input,
+                            &rp.delivered_aggregate,
+                            &rp.tsk_cbor,
                         )?;
+                        verified_vetkd_refund_due = true;
+                    }
                 }
             }
 
@@ -10676,15 +10861,26 @@ impl QuantumTrustChain {
                     ..
                 } => {
                     let mut rec = staged_history.get(&delivery_anchor).unwrap().clone();
-                    let (derivation_anchor_id, requester_acct, paid_gas_amt) = match &rec.body {
-                        EvidenceRecord::VetKdDelivery {
-                            derivation_anchor,
-                            requester,
-                            paid_gas,
-                            ..
-                        } => (*derivation_anchor, *requester, *paid_gas),
-                        _ => unreachable!(),
-                    };
+                    let (derivation_anchor_id, call_id, requester_acct, refund_acct, paid_gas_amt, enqueued_h) =
+                        match &rec.body {
+                            EvidenceRecord::VetKdDelivery {
+                                derivation_anchor,
+                                call_id,
+                                requester,
+                                debited_account,
+                                paid_gas,
+                                enqueued_height,
+                                ..
+                            } => (
+                                *derivation_anchor,
+                                *call_id,
+                                *requester,
+                                debited_account.unwrap_or(*requester),
+                                *paid_gas,
+                                *enqueued_height,
+                            ),
+                            _ => unreachable!(),
+                        };
                     if let Some(v) = verified_vetkd_challenge_verdict.take() {
                         let event =
                             Record::new(new_height, EvidenceRecord::Slash { event: v.id })?;
@@ -10704,13 +10900,22 @@ impl QuantumTrustChain {
                         tx_dirty.threshold_history.insert(event.id);
                         staged_history.put(event);
                         if paid_gas_amt > 0 {
-                            if let Some(req_acct) = staged_accounts.get_mut(&requester_acct) {
-                                req_acct.minted_gas =
-                                    req_acct.minted_gas.saturating_add(paid_gas_amt);
-                                staged_total_gas_supply =
-                                    staged_total_gas_supply.saturating_add(paid_gas_amt);
-                                tx_dirty.accounts.insert(requester_acct);
-                            }
+                            Self::credit_vetkd_challenge_refund_received_gas(
+                                self.genesis_unix_ms,
+                                new_height,
+                                call_id,
+                                requester_acct,
+                                "VETKD_CHALLENGE_SLASHED",
+                                &mut staged_accounts,
+                                &mut staged_gas_rate,
+                                &mut staged_total_gas_supply,
+                                &mut block_gas_refunded,
+                                &mut delivered_receipts,
+                                &mut tx_dirty.accounts,
+                                refund_acct,
+                                paid_gas_amt,
+                                enqueued_h,
+                            )?;
                         }
                         if let EvidenceRecord::VetKdDelivery { resolved, .. } = &mut rec.body {
                             *resolved = true;
@@ -10742,43 +10947,49 @@ impl QuantumTrustChain {
                     tx_dirty.threshold_history.insert(rec.id);
                     staged_history.put(rec);
                 }
-                SystemPrimitivePayload::FinalizeVetKdChallenge { delivery_anchor } => {
+                SystemPrimitivePayload::FinalizeVetKdChallenge {
+                    delivery_anchor, ..
+                } => {
                     let mut rec = staged_history.get(&delivery_anchor).unwrap().clone();
-                    let (requester_acct, paid_gas_amt) = match &rec.body {
-                        EvidenceRecord::VetKdDelivery {
-                            requester,
-                            paid_gas,
-                            ..
-                        } => (*requester, *paid_gas),
-                        _ => unreachable!(),
-                    };
-                    let had_fault = !verified_vetkd_timeout_verdicts.is_empty();
-                    for v in verified_vetkd_timeout_verdicts.drain(..) {
-                        let event =
-                            Record::new(new_height, EvidenceRecord::Slash { event: v.id })?;
-                        Self::slash_account_on_staged(
+                    let (call_id, requester_acct, refund_acct, paid_gas_amt, enqueued_h) =
+                        match &rec.body {
+                            EvidenceRecord::VetKdDelivery {
+                                call_id,
+                                requester,
+                                debited_account,
+                                paid_gas,
+                                enqueued_height,
+                                ..
+                            } => (
+                                *call_id,
+                                *requester,
+                                debited_account.unwrap_or(*requester),
+                                *paid_gas,
+                                *enqueued_height,
+                            ),
+                            _ => unreachable!(),
+                        };
+                    // Protocol 21 silence rule (`FinalizeSigningDispute`): no authenticated
+                    // contradiction can be inferred from silence, so signer bonds are never
+                    // slashed on timeout; `paid_gas` is refunded as 0-hop `received_gas` iff
+                    // `verified_vetkd_refund_due` proved the delivered aggregate invalid.
+                    if verified_vetkd_refund_due && paid_gas_amt > 0 {
+                        Self::credit_vetkd_challenge_refund_received_gas(
+                            self.genesis_unix_ms,
+                            new_height,
+                            call_id,
+                            requester_acct,
+                            "VETKD_CHALLENGE_INVALID_DELIVERY",
                             &mut staged_accounts,
-                            &mut staged_l2_signers,
-                            self.insurance_pool_account,
-                            v.culprit,
-                            v.bps,
-                            &mut block_slashed_uqtn,
-                            &mut block_slash_burned_uqtn,
+                            &mut staged_gas_rate,
+                            &mut staged_total_gas_supply,
+                            &mut block_gas_refunded,
+                            &mut delivered_receipts,
+                            &mut tx_dirty.accounts,
+                            refund_acct,
+                            paid_gas_amt,
+                            enqueued_h,
                         )?;
-                        tx_dirty
-                            .accounts
-                            .extend([v.culprit, self.insurance_pool_account]);
-                        tx_dirty.l2_signers.insert(v.culprit);
-                        tx_dirty.threshold_history.insert(event.id);
-                        staged_history.put(event);
-                    }
-                    if had_fault && paid_gas_amt > 0 {
-                        if let Some(req_acct) = staged_accounts.get_mut(&requester_acct) {
-                            req_acct.minted_gas = req_acct.minted_gas.saturating_add(paid_gas_amt);
-                            staged_total_gas_supply =
-                                staged_total_gas_supply.saturating_add(paid_gas_amt);
-                            tx_dirty.accounts.insert(requester_acct);
-                        }
                     }
                     if let EvidenceRecord::VetKdDelivery { resolved, .. } = &mut rec.body {
                         *resolved = true;
@@ -10954,9 +11165,9 @@ impl QuantumTrustChain {
                             {
                                 let members =
                                     Record::committee(new_height, roster.state, &staged_l2_signers)?;
-                                let input_digest =
-                                    crate::pq_vetkd::protocol::ShareInput::from_call(&call, d)?
-                                        .digest()?;
+                                let input =
+                                    crate::pq_vetkd::protocol::ShareInput::from_call(&call, d)?;
+                                let input_digest = input.digest()?;
                                 let deriv_rec = Record::new(
                                     new_height,
                                     EvidenceRecord::Derivation {
@@ -10965,6 +11176,23 @@ impl QuantumTrustChain {
                                         roster: members.id,
                                     },
                                 )?;
+                                let is_public_tpk = e.beacon_round.is_some()
+                                    || parse_chain_timelock_utc_scope(&self.chain_id, &input.scope)
+                                        .is_some_and(|_| {
+                                            (input.identity.is_empty()
+                                                || input.identity
+                                                    == crate::pq_vetkd::DEFAULT_PUBLIC_TIMELOCK_IDENTITY)
+                                                && input.tpk
+                                                    == crate::pq_vetkd::derive_public_transport_keypair(
+                                                        &self.chain_id,
+                                                        &input.scope,
+                                                        &input.identity,
+                                                    )
+                                                    .0
+                                        });
+                                let aggregate_digest = crate::threshold::Id::new(
+                                    qtn_zk::threshold::hash("VetKdAggregate", &x.aggregate)?,
+                                );
                                 let delivery_rec = Record::new(
                                     new_height,
                                     EvidenceRecord::VetKdDelivery {
@@ -10980,6 +11208,11 @@ impl QuantumTrustChain {
                                         response_deadline_height: 0,
                                         proven_signers: Vec::new(),
                                         resolved: false,
+                                        debited_account: Some(e.debited_account),
+                                        output_digests: x.output_digests.clone(),
+                                        aggregate_digest,
+                                        public_tpk_verified: is_public_tpk,
+                                        enqueued_height: call.enqueued_height(),
                                     },
                                 )?;
                                 for entry in [members, deriv_rec, delivery_rec] {
@@ -11196,20 +11429,22 @@ impl QuantumTrustChain {
         }
 
         // Replay: the threshold network is not re-queried; the recorded receipts (committed in
-        // `receipts_root`) must answer exactly the queued calls, in order.
+        // `receipts_root`) must match any deterministic Stage-1 challenge refund receipts plus
+        // exactly the queued Stage-2 calls, in order.
+        let stage1_receipts_len = delivered_receipts.len();
         let recorded_receipts = replay.filter(|_| !simplex).map(|b| &b.delivered_receipts);
         if let Some(rec) = recorded_receipts {
-            if rec.len() != ready_syscalls.len() {
-                let expected_len = ready_syscalls.len();
+            let expected_len = stage1_receipts_len + ready_syscalls.len();
+            if rec.len() != expected_len || rec[..stage1_receipts_len] != delivered_receipts[..] {
                 return Err(format!(
-                    "REPLAY_DIVERGED: block #{} receipt count {} != queued syscalls {}",
+                    "REPLAY_DIVERGED: block #{} receipt count {} != expected {}",
                     new_height,
                     rec.len(),
                     expected_len
                 ));
             }
             let mut bad_call_id = None;
-            for (r, c) in rec.iter().zip(&ready_syscalls) {
+            for (r, c) in rec[stage1_receipts_len..].iter().zip(&ready_syscalls) {
                 let valid_match = r.call_id() == c.call_id()
                     && r.completed_height() == new_height
                     && match (r, c) {
@@ -11303,7 +11538,7 @@ impl QuantumTrustChain {
                 Err("ORDER_REVOKED".into())
             } else {
                 match recorded_receipts {
-                    Some(rec) => match &rec[call_index] {
+                    Some(rec) => match &rec[stage1_receipts_len + call_index] {
                         ThresholdSyscallReceipt::SyscallFailed { error, .. } => Err(error.clone()),
                         ok => Ok(ok.clone()),
                     },
@@ -11454,10 +11689,25 @@ impl QuantumTrustChain {
                                 ) {
                                     Ok(sk) => sk,
                                     Err(e) if !simplex => {
-                                        // `R2-VK-02`: Single-host fallback degrades cleanly to `SyscallFailed`
-                                        // instead of aborting block production on a poisoned share.
-                                        staged_active_round_start_height = new_height;
-                                        staged_active_round_start_slot = effective_slot;
+                                        // `R2-VK-02` & `R2-TB-01`: Single-host fallback degrades cleanly
+                                        // to `SyscallFailed` while retiring `round` (`weak = true`) and
+                                        // purging `NS_BEACON_BUF` so seed collection never re-opens on `round`.
+                                        self.retire_failed_strong_beacon_round(
+                                            round,
+                                            call.enqueued_height(),
+                                            execution.as_ref().and_then(|ex| ex.beacon_seed_set_root),
+                                            new_height,
+                                            timestamp_unix_ms,
+                                            effective_slot,
+                                            &staged_accounts,
+                                            &mut staged_beacon_buffer,
+                                            &mut staged_beacon_entries,
+                                            &mut tx_dirty,
+                                            staged_latest_strong_beacon,
+                                            &mut staged_latest_strong_beacon_round,
+                                            &mut staged_active_round_start_height,
+                                            &mut staged_active_round_start_slot,
+                                        );
                                         delivered_receipts.push(
                                             ThresholdSyscallReceipt::SyscallFailed {
                                                 debited_account: call.caller_account(),
@@ -11721,12 +11971,26 @@ impl QuantumTrustChain {
                                 .push(staged_smt.records[&smt_key].clone());
                         }
                     }
-                    if call
+                    if let Some((round, frozen_root)) = call
                         .execution()
-                        .is_some_and(|e| e.beacon_round.is_some())
+                        .and_then(|ex| ex.beacon_round.map(|r| (r, ex.beacon_seed_set_root)))
                     {
-                        staged_active_round_start_height = new_height;
-                        staged_active_round_start_slot = effective_slot;
+                        self.retire_failed_strong_beacon_round(
+                            round,
+                            call.enqueued_height(),
+                            frozen_root,
+                            new_height,
+                            timestamp_unix_ms,
+                            effective_slot,
+                            &staged_accounts,
+                            &mut staged_beacon_buffer,
+                            &mut staged_beacon_entries,
+                            &mut tx_dirty,
+                            staged_latest_strong_beacon,
+                            &mut staged_latest_strong_beacon_round,
+                            &mut staged_active_round_start_height,
+                            &mut staged_active_round_start_slot,
+                        );
                     }
                     if simplex && e == "ORDER_EXPIRED" {
                         delivered_receipts.push(ThresholdSyscallReceipt::Expired {
@@ -12469,7 +12733,7 @@ struct LedgerUndo {
     beacon_buffer: BTreeMap<(u64, AccountId), Option<BeaconSeedCommitmentRecord>>,
     beacon_entries: BTreeMap<Hash256, Option<BeaconNamespaceEntry>>,
     cert_counts: (u64, u64, u64),
-    mtc_tree_sizes: (u64, u64),
+    mtc_undo: Option<crate::mtc_plants::tiled_log::MtcDualTrackUndo>,
     gas_rate: GasRateState,
     emission_ema: EmissionEmaState,
     totals: [u64; 7],
@@ -12509,6 +12773,8 @@ impl LedgerUndo {
                 .or_insert_with(|| c.cert_owners.get(s).copied());
         };
 
+        let mut touch_mtc_a = false;
+        let mut touch_mtc_b = false;
         for op in ops {
             match op {
                 SystemOp::Threshold { .. } | SystemOp::EnqueueGatewayOrder { .. } => {}
@@ -12531,12 +12797,17 @@ impl LedgerUndo {
                     save_owner(&record.serial_bytes);
                 }
                 SystemOp::AppendMtcLogEntry {
+                    track,
                     record_key,
                     record,
                     expected_log_number,
                     expected_index,
                     ..
                 } => {
+                    match track {
+                        MtcCaTrack::TrackAPublicWebPki => touch_mtc_a = true,
+                        MtcCaTrack::TrackBSovereignAgent => touch_mtc_b = true,
+                    }
                     save_cert_key_into(c, &mut cert_records, &mut revocation_dates, **record_key);
                     save_owner(&record.serial_bytes);
                     if let Ok(su) =
@@ -12622,16 +12893,11 @@ impl LedgerUndo {
             }
         }
 
-        let track_a_sz = c
-            .cert_registry
-            .mtc_logs
-            .current_log(MtcCaTrack::TrackAPublicWebPki)
-            .tree_size();
-        let track_b_sz = c
-            .cert_registry
-            .mtc_logs
-            .current_log(MtcCaTrack::TrackBSovereignAgent)
-            .tree_size();
+        let mtc_undo = (touch_mtc_a || touch_mtc_b).then(|| {
+            c.cert_registry
+                .mtc_logs
+                .capture_dual_track_undo(touch_mtc_a, touch_mtc_b)
+        });
         Self {
             accounts,
             cert_records,
@@ -12645,7 +12911,7 @@ impl LedgerUndo {
                 c.cert_registry.active_count(),
                 c.cert_registry.revoked_count(),
             ),
-            mtc_tree_sizes: (track_a_sz, track_b_sz),
+            mtc_undo,
             gas_rate: c.gas_rate.clone(),
             emission_ema: c.emission_ema.clone(),
             totals: [
@@ -12672,16 +12938,12 @@ impl LedgerUndo {
                 }
             }
         }
-        c.cert_registry
-            .mtc_logs
-            .current_log_mut(MtcCaTrack::TrackAPublicWebPki)
-            .truncate_to_size(self.mtc_tree_sizes.0)
-            .expect("in-memory Track A MTC log rollback must succeed");
-        c.cert_registry
-            .mtc_logs
-            .current_log_mut(MtcCaTrack::TrackBSovereignAgent)
-            .truncate_to_size(self.mtc_tree_sizes.1)
-            .expect("in-memory Track B MTC log rollback must succeed");
+        if let Some(mtc_undo) = self.mtc_undo {
+            c.cert_registry
+                .mtc_logs
+                .rollback_dual_track_undo(mtc_undo)
+                .expect("in-memory/frontier-only MTC log rollback must succeed");
+        }
         for (k, opt) in self.cert_records {
             match opt {
                 Some(rec) => {

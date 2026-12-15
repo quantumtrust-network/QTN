@@ -8021,10 +8021,28 @@ fn handle_http_connection(
         };
         let mut st = shared_state.lock().unwrap();
         let prev_smt_root = st.chain.cert_registry.root();
-        let revoked_serial_opt = match &tx.payload {
-            SystemPrimitivePayload::RevokeCert { serial_be, .. } => Some(serial_be.to_vec()),
-            _ => None,
+        let mut revoked_serials: Vec<Vec<u8>> = match &tx.payload {
+            SystemPrimitivePayload::RevokeCert { serial_be, .. } => vec![serial_be.to_vec()],
+            SystemPrimitivePayload::RegisterMtcCert { identity_uri, .. } => st
+                .chain
+                .identity_registry
+                .get(identity_uri)
+                .and_then(|reg| st.chain.cert_registry.records.get(&*reg.record_key))
+                .map(|r| vec![r.serial_bytes.to_vec()])
+                .unwrap_or_default(),
+            SystemPrimitivePayload::RequestThresholdX509Cert { uri_sans, .. } => uri_sans
+                .iter()
+                .filter_map(|uri| {
+                    st.chain
+                        .identity_registry
+                        .get(uri)
+                        .and_then(|reg| st.chain.cert_registry.records.get(&*reg.record_key))
+                        .map(|r| r.serial_bytes.to_vec())
+                })
+                .collect(),
+            _ => Vec::new(),
         };
+        let is_explicit_revoke = matches!(&tx.payload, SystemPrimitivePayload::RevokeCert { .. });
         match st
             .chain
             .produce_and_finalize_block(GATEWAY_PROPOSER_ACCOUNT, vec![tx])
@@ -8036,22 +8054,24 @@ fn handle_http_connection(
                 if smt_root != prev_smt_root {
                     st.roll_mtc_tree_head();
                 }
-                if let Some(serial_be) = revoked_serial_opt {
+                for serial_be in revoked_serials.drain(..) {
                     st.note_revoked_cert_serial(&serial_be);
                     if let Some(ari_id) = st.cert_ari_by_serial.get(&serial_be).cloned() {
                         if let Some(meta) = st.cert_ari_by_id.get_mut(&ari_id) {
                             meta.revoked = true;
                         }
                     }
-                    let rev_utc = format_x509_time_from_unix(blk.timestamp_unix_ms / 1_000);
-                    if let Err(e) = st.rebuild_and_sign_crl(&rev_utc) {
-                        st.crl_this_update_unix = 0; // force retry on next GET /pki/crl.pem
-                        eprintln!(
-                            "[qtn-core] WARNING: ICA CRL refresh after on-chain RevokeCert failed: {}",
-                            e
-                        );
+                    if is_explicit_revoke {
+                        let rev_utc = format_x509_time_from_unix(blk.timestamp_unix_ms / 1_000);
+                        if let Err(e) = st.rebuild_and_sign_crl(&rev_utc) {
+                            st.crl_this_update_unix = 0; // force retry on next GET /pki/crl.pem
+                            eprintln!(
+                                "[qtn-core] WARNING: ICA CRL refresh after on-chain RevokeCert failed: {}",
+                                e
+                            );
+                        }
+                        st.metrics_certs_revoked += 1;
                     }
-                    st.metrics_certs_revoked += 1;
                 }
                 if let Err(persist_err) = st.try_persist_snapshot() {
                     let body = serde_json::to_vec_pretty(&json!({
@@ -8189,6 +8209,12 @@ fn handle_http_connection(
         } else {
             format!("iccsa-register:{}", reg_req.identity_uri)
         };
+        let superseded_serial_opt = st
+            .chain
+            .identity_registry
+            .get(&reg_req.identity_uri)
+            .and_then(|reg| st.chain.cert_registry.records.get(&*reg.record_key))
+            .map(|r| r.serial_bytes.to_vec());
         // Rotation / DNS-proven transfer: the previous identity record is superseded (reason 4)
         // in the same block, so its old offline credentials stop verifying against fresh roots.
         let ops = vec![
@@ -8227,6 +8253,9 @@ fn handle_http_connection(
             let (code, kind) = gateway_op_problem(&e);
             send_acme_problem(&mut stream, &mut st, code, kind, &e);
             return;
+        }
+        if let Some(old_s) = superseded_serial_opt {
+            st.note_revoked_cert_serial(&old_s);
         }
         st.sync_block_header_snapshot();
         st.roll_mtc_tree_head();
@@ -8479,6 +8508,22 @@ fn handle_http_connection(
                         VetKdIdentityScope::TimeLockUnixSec { unlock_unix_secs } => {
                             // `B08`: Gate single-host UTC timelock extraction strictly on finalized
                             // BFT chain timestamp (matching multi-host validator_rpc & chain kernel).
+                            // On an idle `WallClock` gateway where physical wall time has already reached
+                            // `unlock_unix_secs`, seal a clock-advance block first so `last_block_timestamp_ms`
+                            // reflects current finalized time.
+                            if matches!(st.chain.clock, ChainClock::WallClock { .. })
+                                && st.chain.last_block_timestamp_ms / 1_000 < *unlock_unix_secs
+                                && crate::clock::monotonic_unix_now_ms() / 1_000 >= *unlock_unix_secs
+                                && st.chain.can_seal_without_run_ahead()
+                            {
+                                if let Ok(blk) = st
+                                    .chain
+                                    .produce_and_finalize_block(GATEWAY_PROPOSER_ACCOUNT, vec![])
+                                {
+                                    st.certify_smt_root(blk.height, blk.state_root);
+                                    st.sync_block_header_snapshot();
+                                }
+                            }
                             let bft_ts_ms = st.chain.last_block_timestamp_ms;
                             let bft_secs = bft_ts_ms / 1_000;
                             if bft_secs < *unlock_unix_secs {
@@ -10556,6 +10601,16 @@ fn handle_http_connection(
                 expires_at_unix_secs: na_unix,
             };
 
+            let superseded_mtc_serials: Vec<Vec<u8>> = final_uri_sans
+                .iter()
+                .filter_map(|uri| {
+                    st.chain
+                        .identity_registry
+                        .get(uri)
+                        .and_then(|reg| st.chain.cert_registry.records.get(&*reg.record_key))
+                        .map(|r| r.serial_bytes.to_vec())
+                })
+                .collect();
             let mut ops: Vec<SystemOp> = final_uri_sans
                 .iter()
                 .map(|uri| SystemOp::SupersedeIdentity {
@@ -10608,6 +10663,9 @@ fn handle_http_connection(
                     return;
                 }
             };
+            for old_s in superseded_mtc_serials {
+                st.note_revoked_cert_serial(&old_s);
+            }
             st.sync_block_header_snapshot();
             st.sync_mtc_http_view();
 
@@ -10717,6 +10775,16 @@ fn handle_http_connection(
             }
         };
 
+        let superseded_x509_serials: Vec<Vec<u8>> = final_uri_sans
+            .iter()
+            .filter_map(|uri| {
+                st.chain
+                    .identity_registry
+                    .get(uri)
+                    .and_then(|reg| st.chain.cert_registry.records.get(&*reg.record_key))
+                    .map(|r| r.serial_bytes.to_vec())
+            })
+            .collect();
         let mut ops: Vec<SystemOp> = final_uri_sans
             .iter()
             .map(|uri| SystemOp::SupersedeIdentity {
@@ -10767,6 +10835,9 @@ fn handle_http_connection(
                 return;
             }
         };
+        for old_s in superseded_x509_serials {
+            st.note_revoked_cert_serial(&old_s);
+        }
         st.sync_block_header_snapshot();
         st.roll_mtc_tree_head();
 
@@ -11092,6 +11163,11 @@ fn handle_http_connection(
                                     break;
                                 }
                                 Err(crate::mtc_plants::MtcVerifyError::SerialRevoked(_)) => {
+                                    let sb = s_u64.to_be_bytes().to_vec();
+                                    if st.unpersisted_revocations.contains(&sb) {
+                                        mtc_verified = Some((sb, spk));
+                                        break;
+                                    }
                                     send_acme_problem(
                                         &mut stream,
                                         &mut st,
@@ -11250,11 +11326,12 @@ fn handle_http_connection(
             );
             return;
         }
-        st.unpersisted_revocations.clear();
         if let Err(e) = crl_res {
+            st.unpersisted_revocations.insert(serial_be);
             send_acme_problem(&mut stream, &mut st, 500, "urn:ietf:params:acme:error:serverInternal", &e);
             return;
         }
+        st.unpersisted_revocations.remove(&serial_be);
 
         let nonce = st.issue_nonce();
         write_http_response(

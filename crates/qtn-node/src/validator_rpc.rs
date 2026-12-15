@@ -513,7 +513,7 @@ fn attach_portable_simplex_proof_fields(
     state: &Arc<Mutex<QtnConsensusState>>,
     archive: Option<&ArchiveSender>,
     target_height: u64,
-) {
+) -> bool {
     let (chain_id, pks, info_opt, suffix_opt) = {
         let st = state.lock().unwrap();
         let cid = st.status_summary().chain_id;
@@ -527,7 +527,7 @@ fn attach_portable_simplex_proof_fields(
     let Some(info) = info_opt
         .or_else(|| query_archive_blocking(archive, |tx| ArchiveRequest::Info(target_height, tx)))
     else {
-        return;
+        return false;
     };
     let mut suffix_blocks = match suffix_opt {
         Some(s) => s,
@@ -552,26 +552,29 @@ fn attach_portable_simplex_proof_fields(
                 h = h.saturating_add(1);
             }
             if !reached {
-                return;
+                return false;
             }
             acc
         }
     };
     let Ok(cert) = MlDsa65Certificate::decode_cfg(info.encoded_certificate.clone(), &pks.len())
     else {
-        return;
+        return false;
     };
     let Ok(target_cbor) = cbor2::to_canonical_vec(&info.simplex_block) else {
-        return;
+        return false;
     };
-    let ancestor_hex: Vec<String> = suffix_blocks
-        .drain(..)
-        .filter_map(|b| cbor2::to_canonical_vec(&b).ok().map(hex::encode))
-        .collect();
+    let mut ancestor_hex = Vec::with_capacity(suffix_blocks.len());
+    for b in suffix_blocks.drain(..) {
+        let Ok(raw) = cbor2::to_canonical_vec(&b) else {
+            return false;
+        };
+        ancestor_hex.push(hex::encode(raw));
+    }
     let mut sig_entries = Vec::with_capacity(cert.signatures.len());
     for (signer, lazy_sig) in cert.signers.iter().zip(cert.signatures.iter()) {
         let Some(sig) = lazy_sig.get() else {
-            return;
+            return false;
         };
         sig_entries.push(json!({
             "signerIndex": usize::from(signer) as u64,
@@ -587,6 +590,7 @@ fn attach_portable_simplex_proof_fields(
     body["simplexBlockCborHex"] = json!(hex::encode(target_cbor));
     body["ancestorChainCborHex"] = json!(ancestor_hex);
     body["certificateSignatures"] = json!(sig_entries);
+    true
 }
 
 fn serialize_anchored_state_proof_json(anchored: &AnchoredStateProof) -> serde_json::Value {
@@ -1059,7 +1063,15 @@ fn handle_validator_rpc_connection(
                     body["beacon_window_slots"] = json!(g.beacon_window_slots);
                 }
             }
-            attach_portable_simplex_proof_fields(&mut body, state, archive, proven_height);
+            if !attach_portable_simplex_proof_fields(&mut body, state, archive, proven_height) {
+                write_json(
+                    stream,
+                    503,
+                    "Service Unavailable",
+                    json!({ "error": "portable Simplex finality proof unavailable" }),
+                );
+                return;
+            }
             write_json(stream, 200, "OK", body);
         }
         ("GET", p) if p.starts_with("/rpc/randomness/round/") => {
@@ -1111,12 +1123,20 @@ fn handle_validator_rpc_connection(
                     body["slashed_count"] = json!(strong_beacon.slashed_contributors.len());
                     body["slashed_contributors"] = json!(strong_beacon.slashed_contributors);
                     body["sk_digest_hex"] = json!(hex::encode(*strong_beacon.sk_digest));
-                    attach_portable_simplex_proof_fields(
+                    if !attach_portable_simplex_proof_fields(
                         &mut body,
                         state,
                         archive,
                         strong_beacon.resolved_height,
-                    );
+                    ) {
+                        write_json(
+                            stream,
+                            503,
+                            "Service Unavailable",
+                            json!({ "error": "portable Simplex finality proof unavailable (historical block pruned)" }),
+                        );
+                        return;
+                    }
                     write_json(stream, 200, "OK", body);
                     return;
                 }
@@ -1163,7 +1183,15 @@ fn handle_validator_rpc_connection(
             body["randao_reveal_hex"] = json!(hex::encode(*info.simplex_block.randao_reveal));
             body["next_randao_commit_hex"] =
                 json!(hex::encode(*info.simplex_block.next_randao_commit));
-            attach_portable_simplex_proof_fields(&mut body, state, archive, height);
+            if !attach_portable_simplex_proof_fields(&mut body, state, archive, height) {
+                write_json(
+                    stream,
+                    503,
+                    "Service Unavailable",
+                    json!({ "error": "portable Simplex finality proof unavailable (historical block pruned)" }),
+                );
+                return;
+            }
             write_json(stream, 200, "OK", body);
         }
         ("GET", p) if p.starts_with("/rpc/tsa/") => {
@@ -1201,12 +1229,20 @@ fn handle_validator_rpc_connection(
                     body["fastBeaconHex"] = json!(hex::encode(*timestamp_anchor.fast_beacon));
                     body["latestStrongBeaconHex"] =
                         json!(hex::encode(*timestamp_anchor.latest_strong_beacon));
-                    attach_portable_simplex_proof_fields(
+                    if !attach_portable_simplex_proof_fields(
                         &mut body,
                         state,
                         archive,
                         timestamp_anchor.anchored_height,
-                    );
+                    ) {
+                        write_json(
+                            stream,
+                            503,
+                            "Service Unavailable",
+                            json!({ "error": "portable Simplex finality proof unavailable (historical block pruned)" }),
+                        );
+                        return;
+                    }
                     write_json(stream, 200, "OK", body);
                     return;
                 }
@@ -1984,6 +2020,7 @@ mod tests {
                 latest_strong_beacon: ByteArray::new(chain.latest_strong_beacon),
                 latest_strong_beacon_round: chain.latest_strong_beacon_round,
                 settled_strong_beacon: None,
+                chain_id: chain.chain_id.clone(),
             };
             let sdigest1 = sblock1.digest();
             archive_tx
@@ -2053,6 +2090,7 @@ mod tests {
                 latest_strong_beacon: ByteArray::new(chain.latest_strong_beacon),
                 latest_strong_beacon_round: chain.latest_strong_beacon_round,
                 settled_strong_beacon: None,
+                chain_id: chain.chain_id.clone(),
             };
             let sdigest2 = sblock2.digest();
             archive_tx

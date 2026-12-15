@@ -1092,6 +1092,7 @@ fn derive_receipt(
         }
         if let Some(c) = combined.as_mut() {
             if c.contributions_root != receipt.contributions_root
+                || c.output_digests != receipt.output_digests
                 || c.aggregate != receipt.aggregate
             {
                 return Err("witness aggregate mismatch".into());

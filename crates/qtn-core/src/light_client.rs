@@ -333,6 +333,10 @@ pub struct PortableSimplexBlock {
     #[cbor(key = 18)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settled_strong_beacon: Option<StrongBeaconRecord>,
+    /// Authoritative `chain_id` committed inside the finalized Simplex block digest (`R2-TB-04`).
+    #[cbor(key = 19)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub chain_id: String,
 }
 
 impl PortableSimplexBlock {
@@ -430,6 +434,12 @@ fn verify_simplex_mldsa65_finality(
     .map_err(|e| format!("SIMPLEX_PROOF_MALFORMED: simplexBlockCborHex hex: {e}"))?;
     let target_block: PortableSimplexBlock = cbor2::from_slice(&raw_target)
         .map_err(|e| format!("SIMPLEX_PROOF_MALFORMED: simplexBlockCborHex CBOR: {e}"))?;
+    if target_block.chain_id != chain_id {
+        return Err(
+            "SIMPLEX_PROOF_INVALID: target block committed chain_id mismatches bundle chainId"
+                .into(),
+        );
+    }
     let mut prev_digest = PortableSimplexBlock::digest_of_raw_cbor(&raw_target);
     if !raw_pks.iter().any(|pk| ct_eq_bytes(pk, &*target_block.proposer_pk)) {
         return Err("SIMPLEX_PROOF_INVALID: target block proposer_pk not in validator set".into());
@@ -456,7 +466,8 @@ fn verify_simplex_mldsa65_finality(
             .map_err(|e| format!("SIMPLEX_PROOF_MALFORMED: ancestor[{i}] hex: {e}"))?;
             let next: PortableSimplexBlock = cbor2::from_slice(&raw_next)
                 .map_err(|e| format!("SIMPLEX_PROOF_MALFORMED: ancestor[{i}] CBOR: {e}"))?;
-            if next.epoch != certified_block.epoch
+            if next.chain_id != chain_id
+                || next.epoch != certified_block.epoch
                 || next.view <= certified_block.view
                 || next.parent_view != certified_block.view
                 || certified_block.height.checked_add(1) != Some(next.height)

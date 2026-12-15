@@ -391,6 +391,7 @@ mod tests {
             latest_strong_beacon: ByteArray::new(chain.latest_strong_beacon),
             latest_strong_beacon_round: chain.latest_strong_beacon_round,
             settled_strong_beacon: None,
+            chain_id: chain.chain_id.clone(),
         };
         let digest = sblk.digest();
         let prop = Proposal::new(

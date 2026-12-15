@@ -63,6 +63,7 @@ fn certify(
         latest_strong_beacon: Id::new([0u8; 32]),
         latest_strong_beacon_round: 0,
         settled_strong_beacon: None,
+        chain_id: CHAIN.to_string(),
     };
     let digest = payload.digest();
     let proposal = Proposal::new(

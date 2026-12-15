@@ -466,6 +466,11 @@ pub struct VetKdAggregatedReceipt {
     pub aggregate: AggregatedEncryptedVetKdShare,
     #[cbor(key = 3)]
     pub witnesses: Votes,
+    /// Per-signer signed `MaskClaim.output_digest` certified by the witnesses (`V05`), preventing a
+    /// Byzantine poisoner from answering a post-delivery challenge with an honest substitute share.
+    #[cbor(key = 4)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub output_digests: BTreeMap<u32, Id>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
@@ -1621,9 +1626,12 @@ impl PendingSyscallEntry {
                 }
                 // `R2-VK-04`: Enforce exact `share_count == r.state.threshold` on settlement!
                 x.aggregate.validate_for_threshold(r.state.threshold)?;
+                if !x.output_digests.keys().copied().eq(d.signers.iter().copied()) {
+                    return Err("vetKD receipt output_digests must match authorized signers".into());
+                }
                 let result = hash(
                     "VetKdAggregatedReceipt",
-                    &(d, x.contributions_root, &x.aggregate),
+                    &(d, x.contributions_root, &x.output_digests, &x.aggregate),
                 )?;
                 r.check("VetKdAggregatedReceipt", result, &x.witnesses, None, false)?;
                 return Ok(Some(Receipt::VetKdDerived {
