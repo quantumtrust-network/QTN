@@ -222,8 +222,26 @@ def run(directory):
         for addr in rpc:
             settled = fetch(addr, account)
             assert settled["total_gas"] == gas and settled["received_gas"] == 50
+        # Fetch through the gateway, then verify offline using only the local anchor cache.
+        beacon = [BIN / "qtn-cli", "beacon"]
+        anchors = directory / "landmarks.cbor"
+        proof = directory / "beacon.cbor"
+        landmarks = json.loads(subprocess.check_output(beacon + [
+            "landmarks", "--trusted-pk", pins, "--cbor", "--out", anchors,
+        ] + gateway, env=env))
+        assert landmarks["status"] == "VALID" and landmarks["count"] > 0
+        landmark = landmarks["landmarks"][0]
+        subprocess.check_call(beacon + [
+            "get", "--height", "1", "--known-landmark", str(landmark["landmarkId"]),
+            "--cbor", "--out", proof,
+        ] + gateway, stdout=subprocess.DEVNULL, env=env)
+        verified_beacon = json.loads(subprocess.check_output(beacon + [
+            "verify", "--proof", proof, "--landmarks", anchors,
+        ], env=env))
+        assert verified_beacon["status"] == "VALID" and verified_beacon["height"] == 1
+        assert verified_beacon["proofHeight"] == landmark["treeSize"]
         print(f"Stage 1: Four validators agreed through height {receipts[0]['anchor_height']}. "
-              "Signed order, proof, replay rejection, restart, expiry and refund passed.")
+              "Signed order, proof, replay rejection, restart, expiry, refund and offline landmark verification passed.")
     finally:
         for proc in processes.values():
             stop(proc)

@@ -27,6 +27,10 @@ Built on [Commonware](https://commonware.xyz) (`2026.11.0`, `simplex` BFT, `auth
 - **`validator_rpc` & `gateway_edge`**: HTTP RPC server for validators (including `/rpc/account/{id}/proof`, `/rpc/cert/{smt_key_hex}/proof`, `/rpc/state/proof/{state_key_hex}`, `/rpc/mmb/block/{leaf_idx}/proof`, `/rpc/mmb/ct/{leaf_idx}/proof`, and `/rpc/mtc/{track}/{log_no}/{checkpoint,landmarks,tile/*}`) and stateless failover reverse proxy (`/mtc/*`, `/chain/*`) for edge gateways.
 - **`chaos_sim`**: Deterministic Byzantine chaos simulators covering `f` silent L2 signer 1-retry exclusion (`0` false slashing), active MPC equivocation / share poisoning & poisoned `PQ-vetKD` share on-chain slashing (`0` secret leakage), missing Mirror Cosigner rejection, and `commonware_runtime::storage::faulty` partial-page torn-write crash recovery across all 4 storage pillars and L2 Nonce/vetKD WAL.
 
+### Landmark aggregation
+
+For optional WOTS aggregation, each validator uses a separate 32-byte seed in `QTN_LANDMARK_WOTS_SEED` (hex). Before signing genesis, run `qtn-validator --print-pubkey --peers <full-roster> --epoch <epoch>` on each validator. Put the public `wots_epoch_root_hex` values in `validator_index` order in optional `PublicGenesis` CBOR key 10 as `[epoch, [root, ...]]`, with each root encoded as 32 bytes. All validator and committee votes cover this field. The node checks its own root at startup. Keep each seed private and unique to the network and epoch. With no roster, a different epoch or exhausted slots, the validator retains the ML-DSA quorum certificate. The backup prover can take over after five seconds.
+
 ## Build, Test & Quick Start
 
 For [lightweight protocol 21 acceptance](../../docs/threshold-protocol-21.md#lightweight-acceptance) from the workspace root, run `python3 -B scripts/accept_threshold_light.py` alone on Linux or macOS. The launcher builds only the [disposable example](examples/threshold_light.rs) and its dependencies. Use a dedicated machine for the release suite below.

@@ -3159,6 +3159,8 @@ pub struct PoolSettlement {
 
 /// Everything a block producer hands to `seal_block` (ledger state already committed).
 struct BlockSealInputs {
+    /// The witness root cannot be reconstructed after pruning.
+    canonical_header_digest: Option<Hash256>,
     proposer_account: AccountId,
     new_height: u64,
     economic_epoch: u64,
@@ -4757,15 +4759,15 @@ impl QuantumTrustChain {
             }
         }
         self.last_block_header_hash = blk.header_hash();
-        if external_commitments.is_none() {
+        if let Some(digest) = i.canonical_header_digest {
+            self.advance_header_log_with_simplex_digest(&digest)?;
+        } else if external_commitments.is_none() {
             let standalone_hdr = blk.to_standalone_simplex_header(
                 self.latest_strong_beacon,
                 self.latest_strong_beacon_round,
                 None,
             );
-            let _ = self
-                .header_log_frontier
-                .append_leaf_hash(standalone_hdr.header_leaf_hash());
+            self.advance_header_log_with_simplex_digest(&standalone_hdr.simplex_digest())?;
         }
         self.retain_finalized_block(&blk, i.note);
         Ok(blk)
@@ -5177,6 +5179,26 @@ impl QuantumTrustChain {
     /// Rejects the entire transaction if ANY `dACME` attestation attributed to an active attestor
     /// in `self.dacme_attestor_pks` carries an invalid `ML-DSA-65` signature (`RFC-004` §3.3),
     /// eliminating silent skip divergence between live execution and witness-pruned replay.
+    fn validate_dacme_witnesses(
+        pks: &BTreeMap<NodeId, [u8; PK_BYTES]>,
+        attestations: &[DAcmeReplicaAttestation],
+    ) -> Result<(), String> {
+        if attestations.windows(2).any(|pair| {
+            (&pair[0].domain, pair[0].validator_id) >= (&pair[1].domain, pair[1].validator_id)
+        }) {
+            return Err(
+                "DACME_NON_CANONICAL: expected strictly increasing (domain, validator_id)".into(),
+            );
+        }
+        if attestations
+            .iter()
+            .any(|a| !pks.contains_key(&a.validator_id))
+        {
+            return Err("DACME_UNKNOWN_ATTESTOR".into());
+        }
+        Ok(())
+    }
+
     fn enforce_active_dacme_signatures_valid(
         &self,
         attestations: &[DAcmeReplicaAttestation],
@@ -5666,6 +5688,7 @@ impl QuantumTrustChain {
         let note = fee.note.clone();
         let blk = self.seal_block(
             BlockSealInputs {
+            canonical_header_digest: None,
             proposer_account,
             new_height,
             economic_epoch,
@@ -7976,6 +7999,9 @@ impl QuantumTrustChain {
     ) -> Result<(FinalizedPublicBlock, PreparedSimplexBlock), String> {
         let recorded = canonical.to_witness_free_ledger_block()?;
         verify_block_body_and_invariants_with_clock(&recorded, None, self.genesis_unix_ms)?;
+        if recorded.block_mmb_root != self.header_log_frontier.root_hash() {
+            return Err("REPLAY_LINKAGE: parent header log root mismatch".into());
+        }
         if recorded.chain_id != self.chain_id {
             return Err("REPLAY_LINKAGE: chain_id mismatch".into());
         }
@@ -7996,7 +8022,7 @@ impl QuantumTrustChain {
             );
         }
         let mut dirty = DirtyStateTracker::default();
-        let seal_inputs = self.with_simplex_ops(
+        let mut seal_inputs = self.with_simplex_ops(
             recorded.system_ops[done..].to_vec(),
             &mut dirty,
             |chain, dirty| {
@@ -8013,6 +8039,7 @@ impl QuantumTrustChain {
                 )
             },
         )?;
+        seal_inputs.canonical_header_digest = Some(canonical.header.simplex_digest());
         let drained_ops = std::mem::take(&mut self.pending_system_ops);
         for idx in 0..done {
             dirty.pending_sysop_indices.insert(idx as u64);
@@ -8050,13 +8077,9 @@ impl QuantumTrustChain {
         canonical: &StoredCanonicalBlock,
         external_commitments: Option<ExternalBlockCommitments>,
     ) -> Result<(FinalizedPublicBlock, StateDelta), String> {
-        let has_ext = external_commitments.is_some();
         let (recorded, prepared) = self.prepare_replay_canonical_block(canonical)?;
         let delta =
             self.finalize_replayed_simplex_block(prepared, &recorded, external_commitments)?;
-        if has_ext {
-            self.advance_header_log_with_simplex_digest(&canonical.header.simplex_digest())?;
-        }
         Ok((recorded, delta))
     }
 
@@ -10621,6 +10644,15 @@ impl QuantumTrustChain {
                         verified_vetkd_refund_due = true;
                     }
                 }
+            }
+
+            // Preserve the per-domain quorum errors above, then check the entire list,
+            // including any surplus attestations, before committing the transaction.
+            if let SystemPrimitivePayload::DeriveVetKdIdentityKey { dacme_attestations, .. }
+            | SystemPrimitivePayload::RequestThresholdX509Cert { dacme_attestations, .. }
+            | SystemPrimitivePayload::RegisterMtcCert { dacme_attestations, .. } = &tx.payload
+            {
+                Self::validate_dacme_witnesses(&self.dacme_attestor_pks, dacme_attestations)?;
             }
 
             // Pure BME one-hop `Gas` debit (`received_gas` is always spent before `minted_gas`;
@@ -13628,6 +13660,7 @@ impl QuantumTrustChain {
         let economic_epoch = effective_slot / EPOCH_BLOCKS;
         let note = format!("passkey-txs:{}", applied_txs.len());
         Ok(BlockSealInputs {
+            canonical_header_digest: None,
             proposer_account,
             new_height,
             economic_epoch,
@@ -14421,14 +14454,16 @@ impl ChainAuthSnapshot {
                         MAX_DACME_ATTESTATIONS_PER_TX
                     ));
                 }
+                QuantumTrustChain::validate_dacme_witnesses(
+                    &self.dacme_attestor_pks,
+                    dacme_attestations,
+                )?;
                 for att in dacme_attestations {
-                    if let Some(pk) = self.dacme_attestor_pks.get(&att.validator_id) {
-                        if !att.verify(pk) {
-                            return Err(format!(
-                                "DACME_REJECTED: invalid ML-DSA-65 signature on attestation from validator {}",
-                                att.validator_id
-                            ));
-                        }
+                    if !att.verify(&self.dacme_attestor_pks[&att.validator_id]) {
+                        return Err(format!(
+                            "DACME_REJECTED: invalid ML-DSA-65 signature on attestation from validator {}",
+                            att.validator_id
+                        ));
                     }
                 }
             }

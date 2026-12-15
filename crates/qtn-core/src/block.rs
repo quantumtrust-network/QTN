@@ -930,10 +930,9 @@ impl L1LandmarkRecord {
         if target_header.height == 0 || target_header.height > self.tree_size {
             return Err("SIMPLEX_LANDMARK_TARGET_HEIGHT_OUT_OF_RANGE".into());
         }
-        if target_header.height == self.tree_size {
-            if !inclusion_proof.is_empty() {
-                return Err("SIMPLEX_LANDMARK_NON_EMPTY_PROOF_AT_EXACT_LANDMARK".into());
-            }
+        // A full record also permits the exact-header shortcut. The tiled log
+        // supplies the normal rightmost-leaf path even at the landmark itself.
+        if target_header.height == self.tree_size && inclusion_proof.is_empty() {
             if target_header.simplex_digest() != self.header.simplex_digest() {
                 return Err("SIMPLEX_LANDMARK_EXACT_HEADER_MISMATCH".into());
             }

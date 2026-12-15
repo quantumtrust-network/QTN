@@ -51,6 +51,8 @@ flowchart TB
 | **`MtcTiledLogStore`（`ct_mmb_root`）** | 高度-8（`8,192 B` 不可变瓦片）`C2SP mtc-tlog` 双轨日志存储 + `journal::contiguous::variable::Journal<E, Vec<u8>>`（按 `leaf_ordinal` 定序） | 按块内执行顺序追加的 `AppendedMtcEntry`（`Track A log 1..=32768` 与 `Track B log 32769..=65535` 规范 `MTCLogEntry` 流） | 投机期 `3,104 B` `Copy` `MtcDualTrackFrontier` 实现单机网关与 Simplex 共识 `ct_mmb_root` 逐比特统一；原生提供 `AnchoredMtcInclusionProof`、`C2SP tlog-tiles` 静态瓦片服务与按代退休、后台删除目录。 |
 | **`HeadMeta`** | `metadata::Metadata<E, U64, Vec<u8>>` | `U64(0, 0)` `GenesisStaticAnchor`（含 `ica_transcript_pk_sha256`）、`U64(1, 0)` `CommitAnchor` 镜像、`U64(2, 0)` 创世 Simplex 摘要与 `PersistedEngineMtcAux`（多代际 MTC 检查点、地标、轮换与已裁剪退役区间快照） | Left/Right 双 Blob 乒乓覆写 + `CRC32` 校验。 |
 
+`GET /chain/tlog/landmarks` 默认返回最近 8 个地标，按 ID 升序排列。使用 `?after=0` 从头读取，每页最多 8 条。下一页的 `after` 取上一页的最后一个 ID，空页表示结束。CLI 自动翻页。
+
 `HeadMeta` 在 `U64(3,0)` 读取旧版单值锚点。新写入超过 1 MiB 时，该键保存 `MAUX` 和大端 32 位总长度，分块从 `U64(3,1)` 开始，每块最多 1 MiB，总计最多 64 MiB，同步时一并清除多余旧块。恢复先把 MTC 日志物理尾部截至已提交序号，再从锚点重放后缀。核对两轨叶数与根后才更新共同标记。每代 `append.wal` 按帧读取。金库元数据 `U64(0,6)` 保存待链上确认的加密补池快照，签名转录可选键 8 保存 epoch 门限。
 
 ### 2.2 已退役的旧结构与三根区块头收敛

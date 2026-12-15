@@ -703,24 +703,12 @@ fn deliver_to_primary_and_backup(
     cbor_body: &[u8],
     deadline: Instant,
 ) -> Result<UpstreamHttpReply, String> {
-    let mut candidate_order = Vec::with_capacity(upstreams.len());
-    candidate_order.push(primary);
-    if upstreams.len() >= 2 && backup != primary {
-        candidate_order.push(backup);
-    }
-    for idx in 0..upstreams.len() {
-        if idx != primary && idx != backup {
-            candidate_order.push(idx);
-        }
-    }
-
-    let mut last_err = String::new();
-    for (pos, &idx) in candidate_order.iter().enumerate() {
+    let deliver = |idx: usize| {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
-            break;
+            return Err("upstream delivery timed out".to_string());
         }
-        match pool.forward_http(
+        let reply = pool.forward_http(
             &upstreams[idx],
             "POST",
             path,
@@ -728,31 +716,38 @@ fn deliver_to_primary_and_backup(
             "",
             cbor_body,
             left,
-        ) {
-            Ok(reply) if reply.0 < 500 => {
-                // When primary succeeds (2xx), also deliver to backup so backup's 250 ms
-                // silent-dedup watch queue protects against primary censorship/partition (`§6.1`).
-                if pos == 0 && reply.0 < 400 && upstreams.len() >= 2 && backup != primary {
-                    let backup_left = deadline.saturating_duration_since(Instant::now());
-                    if !backup_left.is_zero() {
-                        let _ = pool.forward_http(
-                            &upstreams[backup],
-                            "POST",
-                            path,
-                            "application/cbor",
-                            "",
-                            cbor_body,
-                            backup_left,
-                        );
-                    }
-                }
-                return Ok(reply);
-            }
-            Ok((status, reason, _, _, _, _)) => {
-                last_err = format!("upstream {} returned {status} {reason}", upstreams[idx]);
-            }
-            Err(e) => {
-                last_err = e;
+        )?;
+        if reply.0 >= 500 {
+            return Err(format!(
+                "upstream {} returned {} {}",
+                upstreams[idx], reply.0, reply.1
+            ));
+        }
+        Ok(reply)
+    };
+    // Both deliveries share one deadline. The backup's watch window must start
+    // even if the primary accepts the connection and never replies.
+    let pair = if primary == backup {
+        deliver(primary)
+    } else {
+        thread::scope(|scope| {
+            let other = scope.spawn(|| deliver(backup));
+            let first = deliver(primary);
+            let second = other
+                .join()
+                .map_err(|_| "backup delivery failed".to_string())?;
+            first.or(second)
+        })
+    };
+    let mut last_err = match pair {
+        Ok(reply) => return Ok(reply),
+        Err(e) => e,
+    };
+    for idx in 0..upstreams.len() {
+        if idx != primary && idx != backup && Instant::now() < deadline {
+            match deliver(idx) {
+                Ok(reply) => return Ok(reply),
+                Err(e) => last_err = e,
             }
         }
     }
@@ -1736,6 +1731,41 @@ mod tests {
     };
     use std::collections::BTreeMap;
     use std::sync::Mutex;
+
+    #[test]
+    fn backup_receives_transaction_while_primary_is_stalled() {
+        let stalled = TcpListener::bind("127.0.0.1:0").unwrap();
+        let backup = TcpListener::bind("127.0.0.1:0").unwrap();
+        let upstreams = [
+            stalled.local_addr().unwrap().to_string(),
+            backup.local_addr().unwrap().to_string(),
+        ];
+        let stop = Arc::new(AtomicBool::new(false));
+        let shutdown = stop.clone();
+        let server = thread::spawn(move || {
+            crate::validator_rpc::serve_http(
+                backup,
+                &shutdown,
+                MAX_RPC_BODY_BYTES,
+                |stream, req| {
+                    assert_eq!(req.body, b"tx");
+                    write_json(stream, 202, "Accepted", json!({"accepted": true}));
+                },
+            );
+        });
+        let reply = deliver_to_primary_and_backup(
+            &upstreams,
+            &UpstreamKeepAlivePool::new(),
+            0,
+            1,
+            "/rpc/tx",
+            b"tx",
+            Instant::now() + Duration::from_millis(500),
+        );
+        stop.store(true, Ordering::Release);
+        server.join().unwrap();
+        assert_eq!(reply.unwrap().0, 202);
+    }
 
     #[test]
     fn stateless_gateway_proxies_to_validator_with_failover_and_verifies_passkey_tx() {

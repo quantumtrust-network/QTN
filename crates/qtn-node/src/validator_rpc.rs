@@ -606,115 +606,37 @@ fn attach_portable_simplex_proof_fields(
     archive: Option<&ArchiveSender>,
     target_height: u64,
 ) -> bool {
-    let (chain_id, pks, info_opt, inmem_ancestry_opt) = {
-        let st = state.lock().unwrap();
-        let cid = st.status_summary().chain_id;
-        let pks = st.validator_pks_sorted();
-        let info = st.finalized_info_at(target_height);
-        let inmem_anc = info.as_ref().and_then(|i| {
-            if i.digest == i.certified_digest {
-                return None;
-            }
-            let suffix = st.finalized_ancestry_suffix(
-                i.simplex_block.height,
-                i.digest,
-                i.certified_digest,
-            )?;
-            let cert_blk = suffix.last()?;
-            let cert_hdr = cert_blk.effective_simplex_header();
-            let mut log = qtn_core::mtc_plants::L1HeaderTiledLog::new_in_memory();
-            for h in 1..cert_hdr.height {
-                let hi = st.finalized_info_at(h)?;
-                log.append_header_digest(&crate::consensus_node::digest_bytes(&hi.digest))
-                    .ok()?;
-            }
-            let proof_bytes = log
-                .build_inclusion_proof_at_size(cert_hdr.height - 1, target_height - 1)
-                .ok()?;
-            Some(qtn_core::block::SimplexAncestryProof {
-                certified_header: cert_hdr,
-                inclusion_proof: serde_bytes::ByteBuf::from(proof_bytes),
-            })
-        });
-        (cid, pks, info, inmem_anc)
-    };
-    let Some(info) = info_opt
-        .or_else(|| query_archive_blocking(archive, |tx| ArchiveRequest::Info(target_height, tx)))
+    let Some((
+        header,
+        qtn_core::light_client::SimplexProofAuthCbor::Mldsa65 {
+            validator_set_digest,
+            validator_pks,
+            ancestry_proof,
+            signatures,
+        },
+    )) = build_simplex_header_and_auth(state, archive, target_height, None, false, false)
     else {
         return false;
     };
-    let target_header = info.simplex_block.effective_simplex_header();
-    let Ok(target_hdr_cbor) = cbor2::to_canonical_vec(&target_header) else {
+    let Ok(target_hdr_cbor) = cbor2::to_canonical_vec(&header) else {
         return false;
     };
-    let (ancestry_proof_opt, sig_entries) = if !info.encoded_certificate.is_empty() {
-        let anc = if info.digest == info.certified_digest {
-            None
-        } else if let Some(anc) = inmem_ancestry_opt {
-            Some(anc)
-        } else {
-            let cert_d = crate::consensus_node::digest_bytes(&info.certified_digest);
-            let Some(anc) = query_archive_blocking(archive, |tx| {
-                ArchiveRequest::BuildAncestryProof {
-                    target_height,
-                    certified_digest: cert_d,
-                    reply: tx,
-                }
-            }) else {
-                return false;
-            };
-            Some(anc)
-        };
-        let Ok(cert) = MlDsa65Certificate::decode_cfg(info.encoded_certificate.clone(), &pks.len())
-        else {
-            return false;
-        };
-        let Some(raw_sigs) = crate::consensus_node::extract_cert_signatures(&cert) else {
-            return false;
-        };
-        let entries: Vec<serde_json::Value> = raw_sigs
-            .into_iter()
-            .map(|(idx, sig)| {
-                json!({
-                    "signerIndex": idx as u64,
-                    "signatureHex": hex::encode(sig.as_slice()),
-                })
-            })
-            .collect();
-        (anc, entries)
-    } else {
-        // Cold (>24h pruned) block fallback: anchor via covering permanent `L1LandmarkRecord`.
-        let Some((lm, _post_proof, qc_anc)) =
-            query_archive_blocking(archive, |tx| ArchiveRequest::ResolveLandmarkAuth {
-                target_height,
-                known_landmark_id: None,
-                reply: tx,
-            })
-        else {
-            return false;
-        };
-        let qtn_core::block::L1LandmarkAuthProof::QuorumCert { signatures, .. } = lm.auth else {
-            return false;
-        };
-        let entries: Vec<serde_json::Value> = signatures
-            .into_iter()
-            .map(|(idx, sig)| {
-                json!({
-                    "signerIndex": idx as u64,
-                    "signatureHex": hex::encode(sig.as_slice()),
-                })
-            })
-            .collect();
-        (qc_anc, entries)
-    };
-    let pk_digest = compute_simplex_validator_set_digest(&pks);
-    let pk_hexes: Vec<String> = pks.iter().map(hex::encode).collect();
+    let pk_hexes: Vec<String> = validator_pks.iter().map(hex::encode).collect();
+    let sig_entries: Vec<_> = signatures
+        .into_iter()
+        .map(|(idx, sig)| json!({ "signerIndex": idx, "signatureHex": hex::encode(sig) }))
+        .collect();
+    // The portable proof already carries the certificate and signed header.
+    if let Some(fields) = body.as_object_mut() {
+        fields.remove("simplex_block_cbor_hex");
+        fields.remove("certificate_hex");
+    }
     body["proofFormat"] = json!("simplex-mldsa65");
-    body["chainId"] = json!(chain_id);
+    body["chainId"] = json!(header.chain_id);
     body["validatorPublicKeysHex"] = json!(pk_hexes);
-    body["consensusPkDigestHex"] = json!(hex::encode(pk_digest));
+    body["consensusPkDigestHex"] = json!(hex::encode(*validator_set_digest));
     body["simplexHeaderCborHex"] = json!(hex::encode(target_hdr_cbor));
-    if let Some(anc) = ancestry_proof_opt {
+    if let Some(anc) = ancestry_proof {
         let Ok(anc_cbor) = cbor2::to_canonical_vec(&anc) else {
             return false;
         };
@@ -728,12 +650,13 @@ fn attach_portable_simplex_proof_fields(
 /// 1. When `known_landmark_id` covers `target_height`, emits `"simplex-landmark"` (`0` sigs, `< 5 µs`).
 /// 2. When a `Stark`-upgraded Landmark covers `target_height`, emits `"simplex-stark"`.
 /// 3. Otherwise emits `"simplex-mldsa65"` (omitting `validator_pks` when `omit_pks == true`).
-fn build_simplex_header_and_auth_cbor(
+fn build_simplex_header_and_auth(
     state: &Arc<Mutex<QtnConsensusState>>,
     archive: Option<&ArchiveSender>,
     target_height: u64,
     known_landmark_id: Option<u64>,
     omit_pks: bool,
+    prefer_stark: bool,
 ) -> Option<(
     qtn_core::block::SimplexHeader,
     qtn_core::light_client::SimplexProofAuthCbor,
@@ -743,7 +666,9 @@ fn build_simplex_header_and_auth_cbor(
         let pks = st.validator_pks_sorted();
         let info = st.finalized_info_at(target_height);
         let inmem_anc = info.as_ref().and_then(|i| {
-            if i.digest == i.certified_digest {
+            // Use the existing tiled log on storage-backed nodes. Reconstructing
+            // every previous block while holding the state lock blocks voting.
+            if archive.is_some() || i.digest == i.certified_digest {
                 return None;
             }
             let suffix = st.finalized_ancestry_suffix(
@@ -769,8 +694,9 @@ fn build_simplex_header_and_auth_cbor(
         });
         (pks, info, inmem_anc)
     };
-    let info = info_opt
-        .or_else(|| query_archive_blocking(archive, |tx| ArchiveRequest::Info(target_height, tx)))?;
+    let mut info = info_opt.or_else(|| {
+        query_archive_blocking(archive, |tx| ArchiveRequest::Info(target_height, tx))
+    })?;
     let target_header = info.simplex_block.effective_simplex_header();
 
     if let Some(lm_id) = known_landmark_id {
@@ -798,7 +724,7 @@ fn build_simplex_header_and_auth_cbor(
         reply: tx,
     });
     if let Some((ref lm, ref post_proof, _)) = covering_lm {
-        if matches!(lm.auth, qtn_core::block::L1LandmarkAuthProof::Stark { .. }) {
+        if prefer_stark && matches!(lm.auth, qtn_core::block::L1LandmarkAuthProof::Stark { .. }) {
             return Some((
                 target_header,
                 qtn_core::light_client::SimplexProofAuthCbor::Stark {
@@ -817,6 +743,22 @@ fn build_simplex_header_and_auth_cbor(
             .map(|k| serde_bytes::ByteBuf::from(k.to_vec()))
             .collect()
     };
+
+    // JSON clients use the ML-DSA roster. After a STARK upgrade and hot pruning,
+    // a more recent certified header can still prove the same historical leaf.
+    if info.encoded_certificate.is_empty()
+        && covering_lm.as_ref().is_some_and(|(lm, _, _)| {
+            matches!(lm.auth, qtn_core::block::L1LandmarkAuthProof::Stark { .. })
+        })
+    {
+        let tip = state.lock().unwrap().last_storage_commit()?.height;
+        let cut = query_archive_blocking(archive, |tx| ArchiveRequest::Info(tip, tx))?;
+        if cut.simplex_block.epoch != target_header.epoch || tip <= target_height {
+            return None;
+        }
+        info.encoded_certificate = cut.encoded_certificate;
+        info.certified_digest = cut.certified_digest;
+    }
 
     if !info.encoded_certificate.is_empty() {
         let ancestry_proof = if info.digest == info.certified_digest {
@@ -1428,11 +1370,15 @@ fn handle_validator_rpc_connection(
             }
         }
         ("GET", p) if p.starts_with("/rpc/tlog/") || p.starts_with("/chain/tlog/") => {
-            let subpath = p
+            let mut subpath = p
                 .strip_prefix("/rpc/tlog/")
                 .or_else(|| p.strip_prefix("/chain/tlog/"))
                 .unwrap_or("")
                 .to_string();
+            if subpath == "landmarks" && !req.query.is_empty() {
+                subpath.push('?');
+                subpath.push_str(&req.query);
+            }
             let want_cbor = wants_cbor(&req);
             let Some(res) = query_archive_blocking(archive, |tx| ArchiveRequest::ServeL1HeaderTlog {
                 subpath,
@@ -1457,7 +1403,8 @@ fn handle_validator_rpc_connection(
                     write_http_response_with_cache(stream, 200, "OK", ct, Some(cc), &bytes);
                 }
                 Err(e) => {
-                    let (code, reason) = if e.starts_with("INVALID_C2SP_")
+                    let (code, reason) = if e == "INVALID_LANDMARK_CURSOR"
+                        || e.starts_with("INVALID_C2SP_")
                         || e.starts_with("MALFORMED_")
                         || e.starts_with("UNKNOWN_L1_TLOG_")
                     {
@@ -1501,12 +1448,13 @@ fn handle_validator_rpc_connection(
                 }
             }
             if wants_cbor(&req) {
-                let Some((target_header, auth)) = build_simplex_header_and_auth_cbor(
+                let Some((target_header, auth)) = build_simplex_header_and_auth(
                     state,
                     archive,
                     proven_height,
                     known_lm,
                     wants_omit_pks(&req),
+                    true,
                 ) else {
                     write_json(
                         stream,
@@ -1601,12 +1549,13 @@ fn handle_validator_rpc_connection(
                 })) = decode_state_db_entry(&state_key, encoded_value.as_slice())
                 {
                     if wants_cbor(&req) {
-                        let Some((target_header, auth)) = build_simplex_header_and_auth_cbor(
+                        let Some((target_header, auth)) = build_simplex_header_and_auth(
                             state,
                             archive,
                             strong_beacon.resolved_height,
                             known_lm,
                             wants_omit_pks(&req),
+                            true,
                         ) else {
                             write_json(
                                 stream,
@@ -1702,12 +1651,13 @@ fn handle_validator_rpc_connection(
                 return;
             };
             if wants_cbor(&req) {
-                let Some((target_header, auth)) = build_simplex_header_and_auth_cbor(
+                let Some((target_header, auth)) = build_simplex_header_and_auth(
                     state,
                     archive,
                     height,
                     known_lm,
                     wants_omit_pks(&req),
+                    true,
                 ) else {
                     write_json(
                         stream,
@@ -1810,12 +1760,13 @@ fn handle_validator_rpc_connection(
                             );
                             return;
                         };
-                        let Some((target_header, auth)) = build_simplex_header_and_auth_cbor(
+                        let Some((target_header, auth)) = build_simplex_header_and_auth(
                             state,
                             archive,
                             timestamp_anchor.anchored_height,
                             known_lm,
                             wants_omit_pks(&req),
+                            true,
                         ) else {
                             write_json(
                                 stream,
@@ -2330,12 +2281,13 @@ fn handle_validator_rpc_connection(
                 );
                 return;
             };
-            let Some((target_header, auth)) = build_simplex_header_and_auth_cbor(
+            let Some((target_header, auth)) = build_simplex_header_and_auth(
                 state,
                 archive,
                 height,
                 known_lm,
                 wants_omit_pks(&req),
+                true,
             ) else {
                 write_json(
                     stream,
@@ -2588,12 +2540,7 @@ fn handle_validator_rpc_connection(
 
             // Parallel Rayon signature verification completely OUTSIDE `Mutex<QtnConsensusState>`!
             let auth_snap = auth_handle.read().unwrap().clone();
-            let verifications: Vec<Result<(), String>> = {
-                use rayon::prelude::*;
-                txs.par_iter()
-                    .map(|tx| auth_snap.verify_mempool_tx_admission(tx).map(|_| ()))
-                    .collect()
-            };
+            let verifications = auth_snap.preverify_tx_batch_parallel(&txs);
 
             let mut accepted_count = 0usize;
             let mut deduplicated_count = 0usize;
@@ -2603,9 +2550,11 @@ fn handle_validator_rpc_connection(
                 let mut st = state.lock().unwrap();
                 for (tx, ver) in txs.into_iter().zip(verifications.into_iter()) {
                     let tx_id_hex = hex::encode(tx.signing_digest());
-                    match ver {
-                        Ok(()) => {
-                            let inserted = st.submit_tx(tx);
+                    let result = ver
+                        .map_err(|e| format!("PASSKEY_AUTH_REJECTED: {e}"))
+                        .and_then(|_| st.try_submit_tx(tx).map_err(str::to_owned));
+                    match result {
+                        Ok(inserted) => {
                             accepted_count += 1;
                             if !inserted {
                                 deduplicated_count += 1;
@@ -2621,7 +2570,7 @@ fn handle_validator_rpc_connection(
                             results.push(json!({
                                 "accepted": false,
                                 "tx_digest_hex": tx_id_hex,
-                                "error": format!("PASSKEY_AUTH_REJECTED: {e}"),
+                                "error": e,
                             }));
                         }
                     }
@@ -2715,7 +2664,14 @@ fn handle_validator_rpc_connection(
                 return;
             }
             let digest_hex = hex::encode(tx.signing_digest());
-            let inserted = state.lock().unwrap().submit_tx(tx);
+            let submission = state.lock().unwrap().try_submit_tx(tx);
+            let inserted = match submission {
+                Ok(inserted) => inserted,
+                Err(e) => {
+                    write_json(stream, 503, "Service Unavailable", json!({ "error": e }));
+                    return;
+                }
+            };
             write_json(
                 stream,
                 202,
@@ -3626,6 +3582,14 @@ mod tests {
                 let lms: Vec<qtn_core::block::L1LandmarkRecord> =
                     cbor2::from_slice(&lm_body).unwrap();
                 assert_eq!(lms.len(), 1);
+                let (page_code, _, page) = http_get_with_accept(
+                    &gw_clone,
+                    "/chain/tlog/landmarks?after=1",
+                    "application/cbor",
+                );
+                assert_eq!(page_code, 200);
+                assert!(cbor2::from_slice::<Vec<qtn_core::block::L1LandmarkRecord>>(&page)
+                    .unwrap().is_empty());
                 let anchor = qtn_core::light_client::verify_l1_landmark_record(
                     &lms[0],
                     Some(std::slice::from_ref(&raw_pk)),
@@ -3741,6 +3705,26 @@ mod tests {
                     qtn_core::light_client::verify_randomness_beacon_proof_cbor(&fb_body, &trust, None)
                         .unwrap();
                 assert_eq!(fb_verified.height, 12);
+                let (code, _, raw) = http_get_with_accept(
+                    &gw_clone, "/chain/randomness/12", "application/json",
+                );
+                assert_eq!(code, 200);
+                let proof: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+                assert!(proof.get("simplex_block_cbor_hex").is_none());
+                let beacon = qtn_core::light_client::verify_randomness_beacon_proof_json(
+                    &proof, Some(&pk_digest), None,
+                ).unwrap();
+                assert_eq!(beacon.fast_beacon, verified_beacon.fast_beacon);
+                let (code, _, raw) = http_get_with_accept(
+                    &gw_clone, &format!("/pki/tsa/timestamp/{}", hex::encode(tsa_digest)),
+                    "application/json",
+                );
+                assert_eq!(code, 200);
+                let token: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+                let tsa = qtn_core::light_client::verify_timestamp_token_json(
+                    &token, Some(&tsa_digest), Some(&pk_digest),
+                ).unwrap();
+                assert_eq!(tsa.anchored_height, verified_tsa.anchored_height);
                 }));
                 let _ = done_tx.send(outcome);
             });

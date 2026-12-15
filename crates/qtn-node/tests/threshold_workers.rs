@@ -260,6 +260,7 @@ fn fixture(
         dkg_transcripts: transcripts,
         member_votes: BTreeMap::new(),
         validator_votes: Votes::new(),
+        landmark_wots: None,
     };
     let digest = g.digest().unwrap();
     for ((slot, i), k) in identities {

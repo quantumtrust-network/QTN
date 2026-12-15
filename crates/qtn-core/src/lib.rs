@@ -11257,6 +11257,37 @@ mod tests {
             Some(&alice_sk),
             None,
         );
+        let auth = crate::chain_kernel::ChainAuthSnapshot::from_chain(&live_chain);
+        for ids in [
+            vec![2, 1, 3, 4, 5, 6, 7, 8, 9],
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 9],
+        ] {
+            let mut payload = tx_mtc.payload.clone();
+            let SystemPrimitivePayload::RegisterMtcCert {
+                dacme_attestations, ..
+            } = &mut payload
+            else {
+                unreachable!()
+            };
+            *dacme_attestations = make_atts("mtb.dmsg.net", &ids, 2);
+            let tx = crate::chain_kernel::sign_passkey_tx_for_chain(
+                &chain_id,
+                alice,
+                "alice-k0",
+                1,
+                payload,
+                Some(&alice_sk),
+                None,
+            );
+            assert!(auth
+                .verify_mempool_tx_admission(&tx)
+                .unwrap_err()
+                .contains("DACME_NON_CANONICAL"));
+            assert!(live_chain
+                .produce_and_finalize_block(AccountId::GATEWAY_PROPOSER, vec![tx])
+                .unwrap_err()
+                .contains("DACME_NON_CANONICAL"));
+        }
 
         let tx_tsa = crate::chain_kernel::sign_passkey_tx_for_chain(
             &chain_id,
@@ -11407,6 +11438,37 @@ mod tests {
         );
         assert_eq!(live_chain.accounts.len(), replay_chain.accounts.len());
         assert_eq!(live_chain.pending_syscalls.len(), replay_chain.pending_syscalls.len());
+        assert_eq!(
+            replay_chain.header_log_frontier.root_hash(),
+            live_chain.header_log_frontier.root_hash(),
+            "replay must append the original header including its witness commitment"
+        );
+        let child = live_chain
+            .execute_simplex_block(
+                AccountId::GATEWAY_PROPOSER,
+                next_h + 1,
+                next_ts + 2_000,
+                next_h + 1,
+                [0x56; 32],
+                vec![],
+                vec![],
+            )
+            .unwrap();
+        let child_header = child.to_standalone_simplex_header(
+            live_chain.latest_strong_beacon,
+            live_chain.latest_strong_beacon_round,
+            None,
+        );
+        replay_chain
+            .replay_canonical_block(
+                &StoredCanonicalBlock::from_finalized(child_header, &child, "segwit-child"),
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            live_chain.last_block_header_hash,
+            replay_chain.last_block_header_hash
+        );
 
         // 4. Unified `L1HeaderTiledLog` + `k = 50`-block indirect descendant `SimplexAncestryProof` (< 1.1 KB):
         let mut header_log = L1HeaderTiledLog::new_in_memory();

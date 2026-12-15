@@ -44,6 +44,10 @@ pub struct PublicGenesis {
     pub member_votes: BTreeMap<(Slot, u32), ByteBuf>,
     #[cbor(key = 9)]
     pub validator_votes: BTreeMap<u32, ByteBuf>,
+    /// Optional Simplex epoch and public WOTS roots in sorted validator order.
+    #[cbor(key = 10)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landmark_wots: Option<(u64, Vec<Id>)>,
 }
 
 #[derive(Clone)]
@@ -52,6 +56,13 @@ pub(crate) struct Trust {
     pub anchor: GenesisStaticAnchor,
     pub attestors: BTreeMap<u32, [u8; PK_BYTES]>,
     pub digest: [u8; 32],
+    pub landmark_wots: Option<(u64, Vec<Id>)>,
+}
+
+impl QtnGenesisTemplate {
+    pub fn landmark_wots(&self) -> Option<&(u64, Vec<Id>)> {
+        self.trust.as_ref()?.landmark_wots.as_ref()
+    }
 }
 
 /// Computes a genesis validator's initial stateless-seed `RANDAO` commitment `C_0` (`nonce = 0`).
@@ -67,18 +78,19 @@ pub fn initial_validator_randao_commit(
 
 impl PublicGenesis {
     pub fn digest(&self) -> Result<[u8; 32], String> {
-        hash(
-            "Genesis",
-            &(
-                self.version,
-                self.schema,
-                &self.anchor,
-                &self.snapshot,
-                &self.validators,
-                &self.attestors,
-                &self.dkg_transcripts,
-            ),
-        )
+        let body = (
+            self.version,
+            self.schema,
+            &self.anchor,
+            &self.snapshot,
+            &self.validators,
+            &self.attestors,
+            &self.dkg_transcripts,
+        );
+        match &self.landmark_wots {
+            Some(roster) => hash("Genesis", &(body, roster)),
+            None => hash("Genesis", &body),
+        }
     }
     pub fn load(
         bytes: &[u8],
@@ -126,6 +138,16 @@ impl PublicGenesis {
         {
             return Err("untrusted genesis configuration".into());
         }
+        if let Some((epoch, roots)) = &g.landmark_wots {
+            if *epoch > (u64::MAX >> qtn_zk::WOTS_SLOT_TREE_DEPTH)
+                || roots.len() != validators.len()
+                || roots.iter().collect::<BTreeSet<_>>().len() != roots.len()
+            {
+                return Err("invalid genesis WOTS roster".into());
+            }
+            let leaves: Vec<_> = roots.iter().map(|r| **r).collect();
+            qtn_zk::build_validator_merkle_tree(&leaves)?;
+        }
         let digest = g.digest()?;
         for (&id, vote) in &g.validator_votes {
             let pk = g
@@ -138,6 +160,8 @@ impl PublicGenesis {
         if to_canonical_compact_vec(&snapshot)? != g.snapshot.as_slice()
             || snapshot.chain_id != chain_id
             || snapshot.height != 0
+            || snapshot.header_log_tree_size != 0
+            || !snapshot.header_log_peaks.is_empty()
             || snapshot.genesis_unix_ms == 0
             || snapshot.last_block_timestamp_ms < snapshot.genesis_unix_ms
             || snapshot.beacon_window_blocks == 0
@@ -300,6 +324,7 @@ impl PublicGenesis {
             pairwise_seed_commitments: BTreeMap::new(),
         };
         let trust = Trust {
+            landmark_wots: g.landmark_wots,
             validator_count: validators.len(),
             anchor: g.anchor.clone(),
             attestors: g.attestors.into_iter().map(|(i, p)| (i, *p)).collect(),
@@ -559,6 +584,10 @@ mod tests {
             dkg_transcripts: transcripts,
             member_votes: BTreeMap::new(),
             validator_votes: BTreeMap::new(),
+            landmark_wots: (n == 4).then(|| {
+                let roots = (0..n).map(|i| Id::new([i + 1; 32])).collect();
+                (0, roots)
+            }),
         };
         let digest = g.digest().unwrap();
         for (&(slot, i), k) in &holders {
@@ -586,6 +615,12 @@ mod tests {
             }
         };
         let loaded = load(&g).unwrap();
+        assert_eq!(loaded.landmark_wots(), g.landmark_wots.as_ref());
+        if g.landmark_wots.is_some() {
+            let mut changed = g.clone();
+            changed.landmark_wots = None;
+            assert!(load(&changed).is_err());
+        }
         let mut primary = loaded.instantiate_chain(&loaded.genesis_snapshot).unwrap();
         let mut replica = loaded.instantiate_chain(&loaded.genesis_snapshot).unwrap();
         let (first_pk, &first_acct) = validators.iter().next().unwrap();

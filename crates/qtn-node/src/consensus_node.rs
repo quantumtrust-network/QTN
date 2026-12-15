@@ -434,7 +434,11 @@ impl QtnSimplexBlock {
         if let Some(ref h) = self.header {
             return h.clone();
         }
-        let tx_ids = self.tx_ids();
+        let tx_ids: Vec<_> = self
+            .txs
+            .iter()
+            .map(SignedPasskeyTx::signing_digest)
+            .collect();
         let sys_root = if !self.canonical_sys_ops.is_empty() {
             qtn_core::system_ops::compute_canonical_system_ops_root(&self.canonical_sys_ops)
         } else {
@@ -519,6 +523,81 @@ impl QtnSimplexBlock {
         } else {
             self.txs.iter().map(SignedPasskeyTx::signing_digest).collect()
         }
+    }
+
+    fn verify_envelope(
+        &self,
+        scheme: &MlDsa65SimplexScheme,
+        chain_id: &str,
+        witness_free_replay: bool,
+    ) -> Result<(), String> {
+        let block = self;
+        let hdr = block
+            .header
+            .as_ref()
+            .ok_or("SIMPLEX_VERIFY: missing SimplexHeader")?;
+        if hdr.version != SIMPLEX_HEADER_VERSION
+            || hdr.chain_id != chain_id
+            || hdr.chain_id != block.chain_id
+            || hdr.tx_count as usize > MAX_PROPOSAL_USER_TXS
+            || hdr.epoch != block.epoch
+            || hdr.view != block.view
+            || hdr.parent_view != block.parent_view
+            || hdr.parent_digest != block.parent_digest
+            || hdr.proposer_account != block.proposer_account
+            || hdr.height != block.height
+            || hdr.timestamp_unix_ms != block.timestamp_unix_ms
+            || hdr.block_state_root != block.expected_block_state_root
+            || hdr.header_hash != block.expected_header_hash
+            || hdr.block_entropy != block.block_entropy
+            || hdr.randao_reveal != block.randao_reveal
+            || hdr.next_randao_commit != block.next_randao_commit
+            || hdr.latest_strong_beacon != block.latest_strong_beacon
+            || hdr.latest_strong_beacon_round != block.latest_strong_beacon_round
+            || hdr.settled_strong_beacon != block.settled_strong_beacon
+            || hdr.tx_count as usize != block.canonical_txs.len()
+            || hdr.system_op_count as usize != block.canonical_sys_ops.len()
+            || !block.txs.is_empty()
+            || !block.system_ops.is_empty()
+        {
+            return Err("SIMPLEX_VERIFY: SimplexHeader envelope mismatch".into());
+        }
+        let participants = scheme.participants();
+        let idx = hdr.proposer_validator_idx as usize;
+        if idx >= participants.len() || participants[idx].as_array() != &*block.proposer_pk {
+            return Err("SIMPLEX_VERIFY: proposer_validator_idx mismatches proposer_pk".into());
+        }
+        if !witness_free_replay {
+            let Some(ref witnesses) = block.detached_witnesses else {
+                return Err(
+                    "SIMPLEX_VERIFY: detached_witnesses required on SimplexHeader block".into(),
+                );
+            };
+            if witnesses.subtree_root() != *hdr.witness_subtree_root {
+                return Err("SIMPLEX_VERIFY: witness_subtree_root mismatch".into());
+            }
+        }
+        for tx in &block.canonical_txs {
+            tx.payload.validate_canonical()?;
+        }
+        if compute_tx_subtree_root(&block.tx_ids()) != *hdr.tx_subtree_root {
+            return Err("SIMPLEX_VERIFY: tx_subtree_root mismatch".into());
+        }
+        if !verify_canonical_sysops_root(&block.canonical_sys_ops, &hdr.system_ops_subtree_root) {
+            return Err("SIMPLEX_VERIFY: system_ops_subtree_root mismatch".into());
+        }
+        Ok(())
+    }
+
+    fn matches_ledger_roots(&self, ledger: &FinalizedPublicBlock) -> bool {
+        self.header.as_ref().is_none_or(|hdr| {
+            ledger.state_root == *hdr.state_root
+                && ledger.block_mmb_root == *hdr.parent_header_log_root
+                && ledger.ct_mmb_root == *hdr.ct_mmb_root
+                && ledger.tx_merkle_root == *hdr.tx_subtree_root
+                && ledger.system_ops_root == *hdr.system_ops_subtree_root
+                && ledger.receipts_root == *hdr.receipts_subtree_root
+        })
     }
 
     pub fn reconstruct_txs(&self) -> Result<Vec<SignedPasskeyTx>, String> {
@@ -1024,6 +1103,15 @@ impl CompactProposal {
         if self.batch_slices.len() > MAX_COMPACT_PROPOSAL_BATCH_SLICES {
             return Err("COMPACT_PROPOSAL_TOO_MANY_BATCH_SLICES".into());
         }
+        if self.header.tx_count as usize > MAX_PROPOSAL_USER_TXS
+            || self.header.system_op_count as usize
+                > MAX_PROPOSAL_THRESHOLD_CMDS + MAX_PROPOSAL_GATEWAY_ORDERS + 1
+        {
+            return Err("COMPACT_PROPOSAL_TOO_MANY_ENTRIES".into());
+        }
+        for tx in &self.inline_txs {
+            tx.payload.validate_canonical()?;
+        }
         if self.inline_txs.len() > MAX_COMPACT_PROPOSAL_INLINE_TXS {
             return Err("COMPACT_PROPOSAL_TOO_MANY_INLINE_TXS".into());
         }
@@ -1259,6 +1347,12 @@ impl BatchBuilder {
         encoded_len: usize,
         own_certificate: Option<&[u8]>,
     ) -> bool {
+        // Cold catch-up entries have neither witnesses nor a direct certificate.
+        // A later hot cut cannot authenticate them in strict replay mode.
+        if block.header.is_some() && block.detached_witnesses.is_none() {
+            return false;
+        }
+        let own_certificate = own_certificate.filter(|cert| !cert.is_empty());
         let next_bytes = self.bytes.saturating_add(encoded_len);
         let cert_len = own_certificate.map_or(0, <[u8]>::len);
         let total_with_cert = next_bytes.saturating_add(cert_len).saturating_add(64);
@@ -1323,15 +1417,23 @@ pub(crate) fn extract_cert_signatures(cert: &MlDsa65Certificate) -> Option<Vec<(
     Some(out)
 }
 
-pub(crate) fn is_l1_landmark_boundary(entry: &FinalizedSimplexEntry) -> bool {
-    entry.height > 0
-        && (entry.simplex_block.settled_strong_beacon.is_some()
-            || entry
-                .height
-                .is_multiple_of(qtn_core::chain_kernel::DEFAULT_STRONG_BEACON_WINDOW_BLOCKS))
+fn is_l1_landmark_boundary(
+    genesis_ms: u64,
+    height: u64,
+    timestamp_ms: u64,
+    emission_slots: u64,
+) -> bool {
+    if genesis_ms == 0 {
+        return height > 0
+            && height.is_multiple_of(qtn_core::chain_kernel::DEFAULT_STRONG_BEACON_WINDOW_BLOCKS);
+    }
+    let slot = qtn_core::clock::wall_slot(genesis_ms, timestamp_ms);
+    let window = qtn_core::chain_kernel::DEFAULT_STRONG_BEACON_WINDOW_SLOTS;
+    // Even after a long gap the emission cap spans more than one complete window.
+    slot / window > slot.saturating_sub(emission_slots) / window
 }
 
-    /// Checks that `certificate` is a valid Simplex finalization of `header`.
+/// Checks that `certificate` is a valid Simplex finalization of `header`.
 pub(crate) fn verify_header_finalization(
     scheme: &MlDsa65SimplexScheme,
     header: &SimplexHeader,
@@ -1435,6 +1537,7 @@ pub struct QtnConsensusState {
     /// Pending user / fraud-proof transactions waiting for inclusion in a proposed block.
     mempool: VecDeque<SignedPasskeyTx>,
     threshold_pool: BTreeMap<(u64, u8), qtn_core::threshold::Command>,
+    threshold_revision: u64,
     order_pool: BTreeMap<[u8; 32], qtn_core::threshold::GatewayOrder>,
     mempool_seen: BTreeSet<[u8; 32]>,
     /// Most recent canonical finalized chain entries (consecutive heights), capped at
@@ -1507,7 +1610,7 @@ pub(crate) struct PrebuiltNextProposal {
     pub parent_view: u64,
     pub parent_digest: Sha256Digest,
     pub predicted_ts_ms: u64,
-    pub threshold_pool_len: usize,
+    pub threshold_revision: u64,
     pub prep_token: Option<u64>,
     pub digest: Sha256Digest,
     pub block: QtnSimplexBlock,
@@ -1571,6 +1674,7 @@ impl QtnConsensusState {
             waiting_on_parent: BTreeMap::new(),
             mempool: VecDeque::new(),
             threshold_pool: BTreeMap::new(),
+            threshold_revision: 0,
             order_pool: BTreeMap::new(),
             mempool_seen: BTreeSet::new(),
             finalized_log: Vec::new(),
@@ -1632,9 +1736,16 @@ impl QtnConsensusState {
     /// Enqueues a signed transaction into this validator's local mempool (deduplicated and capped
     /// at [`MAX_MEMPOOL_TXS`]) and stages it for `CH_MEMPOOL_BATCH` primary/backup dissemination.
     pub fn submit_tx(&mut self, tx: SignedPasskeyTx) -> bool {
+        self.try_submit_tx(tx).unwrap_or(false)
+    }
+
+    pub(crate) fn try_submit_tx(&mut self, tx: SignedPasskeyTx) -> Result<bool, &'static str> {
         let digest = tx.signing_digest();
-        if self.mempool_seen.contains(&digest) || self.mempool.len() >= MAX_MEMPOOL_TXS {
-            return false;
+        if self.mempool_seen.contains(&digest) {
+            return Ok(false);
+        }
+        if self.mempool.len() >= MAX_MEMPOOL_TXS {
+            return Err("MEMPOOL_FULL");
         }
         self.mempool_seen.insert(digest);
         if self.micro_batch_outbox.len() >= MAX_MEMPOOL_TXS {
@@ -1642,7 +1753,7 @@ impl QtnConsensusState {
         }
         self.micro_batch_outbox.push_back(tx.clone());
         self.mempool.push_back(tx);
-        true
+        Ok(true)
     }
 
     /// Ingests pre-verified transactions from a network [`MicroBatch`] into `mempool` without
@@ -2564,6 +2675,7 @@ impl QtnConsensusState {
             return Ok(false);
         }
         st.threshold_pool.insert(cmd.pool_key(), cmd);
+        st.threshold_revision = st.threshold_revision.wrapping_add(1);
         Ok(true)
     }
 
@@ -3039,56 +3151,7 @@ impl QtnConsensusState {
         need_standalone_v8: bool,
         witness_free_replay: bool,
     ) -> Result<Option<PreparedSimplexBlock>, String> {
-        if let Some(ref hdr) = block.header {
-            if hdr.version != SIMPLEX_HEADER_VERSION
-                || hdr.chain_id != self.template.chain_id
-                || hdr.epoch != block.epoch
-                || hdr.view != block.view
-                || hdr.parent_view != block.parent_view
-                || hdr.parent_digest != block.parent_digest
-                || hdr.proposer_account != block.proposer_account
-                || hdr.height != block.height
-                || hdr.timestamp_unix_ms != block.timestamp_unix_ms
-                || hdr.block_state_root != block.expected_block_state_root
-                || hdr.header_hash != block.expected_header_hash
-                || hdr.block_entropy != block.block_entropy
-                || hdr.randao_reveal != block.randao_reveal
-                || hdr.next_randao_commit != block.next_randao_commit
-                || hdr.latest_strong_beacon != block.latest_strong_beacon
-                || hdr.latest_strong_beacon_round != block.latest_strong_beacon_round
-                || hdr.settled_strong_beacon != block.settled_strong_beacon
-                || hdr.tx_count as usize != block.canonical_txs.len()
-                || hdr.system_op_count as usize != block.canonical_sys_ops.len()
-                || !block.txs.is_empty()
-                || !block.system_ops.is_empty()
-            {
-                return Err("SIMPLEX_VERIFY: SimplexHeader envelope mismatch".into());
-            }
-            let participants = self.scheme.participants();
-            let idx = hdr.proposer_validator_idx as usize;
-            if idx >= participants.len()
-                || participants[idx].as_array() != &*block.proposer_pk
-            {
-                return Err("SIMPLEX_VERIFY: proposer_validator_idx mismatches proposer_pk".into());
-            }
-            if !witness_free_replay {
-                let Some(ref witnesses) = block.detached_witnesses else {
-                    return Err(
-                        "SIMPLEX_VERIFY: detached_witnesses required on SimplexHeader block".into(),
-                    );
-                };
-                if witnesses.subtree_root() != *hdr.witness_subtree_root {
-                    return Err("SIMPLEX_VERIFY: witness_subtree_root mismatch".into());
-                }
-            }
-            if compute_tx_subtree_root(&block.tx_ids()) != *hdr.tx_subtree_root {
-                return Err("SIMPLEX_VERIFY: tx_subtree_root mismatch".into());
-            }
-            if !verify_canonical_sysops_root(&block.canonical_sys_ops, &hdr.system_ops_subtree_root)
-            {
-                return Err("SIMPLEX_VERIFY: system_ops_subtree_root mismatch".into());
-            }
-        }
+        block.verify_envelope(&self.scheme, &self.template.chain_id, witness_free_replay)?;
         let (reconstructed_sys_ops, reconstructed_txs) = if witness_free_replay {
             (
                 block.reconstruct_witness_free_system_ops()?,
@@ -3190,16 +3253,10 @@ impl QtnConsensusState {
         if recomputed.header_hash() != *block.expected_header_hash {
             return Err("SIMPLEX_VERIFY: recomputed header_hash mismatch".into());
         }
-        if let Some(ref hdr) = block.header {
-            if recomputed.state_root != *hdr.state_root
-                || recomputed.block_mmb_root != *hdr.parent_header_log_root
-                || recomputed.ct_mmb_root != *hdr.ct_mmb_root
-                || recomputed.tx_merkle_root != *hdr.tx_subtree_root
-                || recomputed.system_ops_root != *hdr.system_ops_subtree_root
-                || recomputed.receipts_root != *hdr.receipts_subtree_root
-            {
-                return Err("SIMPLEX_VERIFY: recomputed SimplexHeader subtree/state roots mismatch".into());
-            }
+        if !block.matches_ledger_roots(&recomputed) {
+            return Err(
+                "SIMPLEX_VERIFY: recomputed SimplexHeader subtree/state roots mismatch".into(),
+            );
         }
         self.snapshots.insert(
             digest,
@@ -3232,7 +3289,15 @@ impl QtnConsensusState {
         witness_free_replay: bool,
     ) -> Result<Sha256Digest, String> {
         let digest = block.digest();
-        if self.verified_blocks.contains_key(&digest) {
+        if let Some(cached) = self.verified_blocks.get(&digest) {
+            // Only the header is hashed. A different envelope needs its own checks.
+            if cached.simplex_block != *block {
+                block.verify_envelope(
+                    &self.scheme,
+                    &self.template.chain_id,
+                    witness_free_replay,
+                )?;
+            }
             return Ok(digest);
         }
         if self.require_external_commitments {
@@ -3600,13 +3665,10 @@ impl QtnConsensusState {
             self.canonical_chain
                 .advance_header_log_with_simplex_digest(&digest_bytes(&d))
                 .ok()?;
-            if !cached.state_delta.accounts.is_empty() {
-                let next_auth = {
-                    let cur = self.auth_snapshot.read().unwrap();
-                    Arc::new(cur.updated_with_delta(&cached.state_delta))
-                };
-                *self.auth_snapshot.write().unwrap() = next_auth;
-            }
+            let next_auth = self
+                .current_auth_snapshot()
+                .updated_with_delta(&cached.state_delta);
+            *self.auth_snapshot.write().unwrap() = Arc::new(next_auth);
             let entry = FinalizedSimplexEntry {
                 epoch: if d == digest {
                     epoch
@@ -3851,6 +3913,7 @@ pub struct QtnSimplexAutomaton<S: P2pSender<PublicKey = MlDsa65PublicKey>> {
     pace_proposals: bool,
     pub(crate) prebuilt_next: Arc<Mutex<Option<PrebuiltNextProposal>>>,
     prebuilt_hits: Arc<std::sync::atomic::AtomicU64>,
+    prebuild_tx: Option<futures::channel::mpsc::Sender<(u64, u64, Sha256Digest)>>,
 }
 
 impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> QtnSimplexAutomaton<S> {
@@ -3874,10 +3937,27 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> QtnSimplexAutomaton<S> {
             pace_proposals,
             prebuilt_next: Arc::new(Mutex::new(None)),
             prebuilt_hits: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            prebuild_tx: None,
         }
     }
 
-    /// Number of zero-latency `PrebuiltNextProposal` cache hits achieved by `Automaton::propose`.
+    fn with_prebuild_worker(mut self, context: impl Spawner) -> Self {
+        // A busy worker can skip a speculative opportunity. Voting never waits
+        // for preparation of the next proposal or for its storage reply.
+        let (tx, mut rx) = futures::channel::mpsc::channel(1);
+        let worker = self.clone();
+        context.spawn(move |_| async move {
+            while let Some((epoch, view, parent)) = rx.next().await {
+                worker
+                    .prebuild_next_leader_proposal(epoch, view, parent)
+                    .await;
+            }
+        });
+        self.prebuild_tx = Some(tx);
+        self
+    }
+
+    /// Number of cached proposals reused by `Automaton::propose`.
     pub fn prebuilt_proposal_hits(&self) -> u64 {
         self.prebuilt_hits
             .load(std::sync::atomic::Ordering::Relaxed)
@@ -3956,7 +4036,7 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> QtnSimplexAutomaton<S> {
             let Some(&parent_meta) = st.snapshots.get(&parent_digest) else {
                 return false;
             };
-            let threshold_pool_len = st.threshold_pool.len();
+            let threshold_revision = st.threshold_revision;
             let has_pending_work = !st.mempool.is_empty()
                 || !st.threshold_pool.is_empty()
                 || !st.order_pool.is_empty();
@@ -3985,9 +4065,9 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> QtnSimplexAutomaton<S> {
             else {
                 return false;
             };
-            Some((next_ctx, predicted_ts_ms, threshold_pool_len, pending))
+            Some((next_ctx, predicted_ts_ms, threshold_revision, pending))
         };
-        let Some((next_ctx, predicted_ts_ms, threshold_pool_len, pending)) = setup else {
+        let Some((next_ctx, predicted_ts_ms, threshold_revision, pending)) = setup else {
             return false;
         };
         let Ok(opt_spec) = self
@@ -4018,7 +4098,7 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> QtnSimplexAutomaton<S> {
             parent_view,
             parent_digest,
             predicted_ts_ms,
-            threshold_pool_len,
+            threshold_revision,
             prep_token,
             digest,
             block,
@@ -4339,7 +4419,7 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> Automaton for QtnSimplexAutomat
                     && pre.parent_view == context.parent.0.get()
                     && pre.parent_digest == context.parent.1
                     && ts_ok
-                    && st.threshold_pool.len() <= pre.threshold_pool_len
+                    && st.threshold_revision == pre.threshold_revision
             };
             if reuse_ok {
                 if let Some(tok) = pre.prep_token {
@@ -4435,13 +4515,13 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> Automaton for QtnSimplexAutomat
             };
             tx.send_lossy(ok);
             if ok {
-                let _ = self
-                    .prebuild_next_leader_proposal(
+                if let Some(worker) = &mut self.prebuild_tx {
+                    let _ = worker.try_send((
                         context.round.epoch().get(),
                         context.round.view().get(),
                         payload,
-                    )
-                    .await;
+                    ));
+                }
             }
             return rx;
         }
@@ -4979,6 +5059,9 @@ where
         let mut primary_queue: VecDeque<SignedPasskeyTx> = VecDeque::new();
         let mut backup_watch_queue: VecDeque<(Duration, SignedPasskeyTx)> = VecDeque::new();
         let start_now = ctx.current();
+        let flush_interval = Duration::from_millis(MICRO_BATCH_PRIMARY_WINDOW_MS);
+        let mut next_flush = start_now + flush_interval;
+        let mut requested_batches = VecDeque::new();
 
         let flush_chunks =
             |queue: &mut VecDeque<SignedPasskeyTx>,
@@ -5010,21 +5093,23 @@ where
                         MicroBatch::from_txs_and_sysops(my_idx, epoch, *seq, &[], &chunk)
                     {
                         *seq = seq.saturating_add(1);
-                        {
+                        if let Ok(wire) = cbor2::to_canonical_vec(
+                            &MicroBatchWireMessage::AnnounceMicroBatch { batch: batch.clone() },
+                        ) {
+                            // Larger individual transactions use the full-block path. Never
+                            // reference a batch the receiving actor would discard.
+                            if wire.len() > MAX_MICRO_BATCH_BYTES + 16 * 1024 {
+                                continue;
+                            }
                             let mut bs = bs_arc.lock().unwrap();
-                            bs.insert_verified_batch(batch.clone());
+                            bs.insert_verified_batch(batch);
                             bs.broadcast_count = bs.broadcast_count.saturating_add(1);
                             if is_failover {
                                 bs.backup_failover_broadcast_count =
                                     bs.backup_failover_broadcast_count.saturating_add(1);
                             }
-                        }
-                        if let Ok(wire) = cbor2::to_canonical_vec(
-                            &MicroBatchWireMessage::AnnounceMicroBatch { batch },
-                        ) {
-                            if wire.len() <= MAX_BACKFILL_MSG_BYTES {
-                                let _ = sender.send(Recipients::All, IoBuf::from(wire), true);
-                            }
+                            drop(bs);
+                            let _ = sender.send(Recipients::All, IoBuf::from(wire), true);
                         }
                     }
                 }
@@ -5038,8 +5123,8 @@ where
                 Closed,
             }
             let ev = {
-                let mut tick_fut =
-                    std::pin::pin!(ctx.sleep(Duration::from_millis(MICRO_BATCH_PRIMARY_WINDOW_MS)));
+                // Receiving a batch or a fetch request must not postpone the next flush.
+                let mut tick_fut = std::pin::pin!(ctx.sleep_until(next_flush));
                 let mut fetch_fut = std::pin::pin!(fetch_rx.next());
                 let mut net_fut = std::pin::pin!(receiver.recv());
                 match futures::future::select(
@@ -5068,12 +5153,22 @@ where
                 MbEvent::Closed => break,
                 MbEvent::Fetch((targets, msg)) => {
                     if !targets.is_empty() {
+                        if let MicroBatchWireMessage::RequestMicroBatch { batch_digest, .. } = &msg
+                        {
+                            if requested_batches.len()
+                                >= MAX_PENDING_BATCH_ASSEMBLIES * MAX_COMPACT_PROPOSAL_BATCH_SLICES
+                            {
+                                requested_batches.pop_front();
+                            }
+                            requested_batches.push_back(**batch_digest);
+                        }
                         if let Ok(wire) = cbor2::to_canonical_vec(&msg) {
                             let _ = sender.send(Recipients::Some(targets), IoBuf::from(wire), true);
                         }
                     }
                 }
                 MbEvent::Tick => {
+                    next_flush = ctx.current() + flush_interval;
                     let Some(my_idx) = my_idx_opt else {
                         continue;
                     };
@@ -5164,10 +5259,17 @@ where
                     match msg {
                         MicroBatchWireMessage::AnnounceMicroBatch { batch } => {
                             let orig = batch.origin_validator_idx as usize;
-                            if orig >= participants.len() || participants[orig] != peer_pk {
+                            if orig >= participants.len() {
                                 continue;
                             }
                             let digest = batch.batch_digest();
+                            // A compact proposal requests the same content from both its
+                            // proposer and the origin. Only accept relays for requested hashes.
+                            if participants[orig] != peer_pk && !requested_batches.contains(&digest)
+                            {
+                                continue;
+                            }
+                            requested_batches.retain(|d| *d != digest);
                             if batch_store.lock().unwrap().contains_batch(&digest) {
                                 continue;
                             }
@@ -5241,9 +5343,8 @@ async fn archived_range<E: StorageContext + Spawner + Supervisor, S: Strategy>(
             let Ok(block) = cbor2::from_slice::<QtnSimplexBlock>(&rec.simplex_block) else {
                 break;
             };
-            let own_certificate = (rec.certified_digest == rec.simplex_digest
-                && !rec.simplex_finality_cert.is_empty())
-            .then_some(rec.simplex_finality_cert.as_ref());
+            let own_certificate = (rec.certified_digest == rec.simplex_digest)
+                .then_some(rec.simplex_finality_cert.as_ref());
             if !batch.push(block, rec.simplex_block.len(), own_certificate) {
                 break;
             }
@@ -5267,7 +5368,7 @@ async fn archived_range<E: StorageContext + Spawner + Supervisor, S: Strategy>(
         if !blocks.is_empty() && next_bytes > MAX_SYNC_BATCH_BYTES {
             break;
         }
-        if next_bytes > MAX_SYNC_BATCH_HARD_BYTES {
+        if next_bytes > MAX_SYNC_BATCH_FIRST_CUT_BYTES {
             break;
         }
         let Ok(block) = cbor2::from_slice::<QtnSimplexBlock>(&rec.simplex_block) else {
@@ -5316,6 +5417,47 @@ async fn archived_info<E: StorageContext + Spawner + Supervisor, S: Strategy>(
         certificate_signers,
         encoded_certificate: rec.simplex_finality_cert.into_vec(),
     })
+}
+
+async fn persist_certified_landmark<E: StorageContext + Spawner + Supervisor, S: Strategy>(
+    store: &mut QtnStorageEngine<E, S>,
+    header: SimplexHeader,
+    certified: &FinalizedSimplexEntry,
+) -> Result<L1LandmarkRecord, String> {
+    let latest = store.latest_landmark();
+    let height = header.height;
+    let ancestry_proof = if height == certified.height {
+        None
+    } else {
+        Some(SimplexAncestryProof {
+            certified_header: certified.simplex_block.effective_simplex_header(),
+            inclusion_proof: store
+                .prove_header_inclusion_at_size(certified.height - 1, height - 1)?
+                .into(),
+        })
+    };
+    let record = L1LandmarkRecord {
+        landmark_id: latest.map_or(1, |r| r.landmark_id.saturating_add(1)),
+        epoch: header.epoch,
+        epoch_landmark_idx: latest
+            .filter(|r| r.epoch == header.epoch)
+            .map_or(0, |r| r.epoch_landmark_idx.saturating_add(1)),
+        tree_size: height,
+        post_header_log_root: store.header_log().historical_root(height)?.into(),
+        prev_frontier_peaks: store.header_log().active_peaks_at_size(height - 1)?,
+        header,
+        auth: L1LandmarkAuthProof::QuorumCert {
+            certified_epoch: certified.epoch,
+            certified_view: certified.view,
+            certified_parent_view: certified.simplex_block.parent_view,
+            certified_digest: digest_bytes(&certified.digest).into(),
+            ancestry_proof,
+            signatures: extract_cert_signatures(&certified.certificate)
+                .ok_or("L1_LANDMARK_CERTIFICATE_DECODE_FAILED")?,
+        },
+    };
+    store.persist_l1_landmark(record.clone()).await?;
+    Ok(record)
 }
 
 /// Spawns the durable four-pillar [`QtnStorageEngine`] task (`RFC-002 §4.1 & §5.2`):
@@ -5469,164 +5611,30 @@ where
                         match store.commit_block(archived, &delta).await {
                             Ok(summary) => {
                                 state.lock().unwrap().set_last_storage_commit(summary);
-                                // Automatic L1 Landmark persistence on 30-slot/block boundaries (`RFC-004` §4.1–§4.3):
                                 if !entry.encoded_certificate.is_empty() {
-                                    let entry_digest_arr = digest_bytes(&entry.digest);
-                                    let cert_digest_arr = digest_bytes(&entry.certified_digest);
-                                    if is_l1_landmark_boundary(&entry) {
-                                        let lm_hdr = entry.simplex_block.effective_simplex_header();
-                                        if entry.certified_digest == entry.digest {
-                                            if let (
-                                                Some(sigs),
-                                                Ok(prev_peaks),
-                                                Ok(post_root),
-                                            ) = (
-                                                extract_cert_signatures(&entry.certificate),
-                                                store
-                                                    .header_log()
-                                                    .active_peaks_at_size(entry.height - 1),
-                                                store.header_log().historical_root(entry.height),
-                                            ) {
-                                                let existing = store.landmarks_list();
-                                                if !existing.iter().any(|r| r.tree_size == entry.height) {
-                                                    let next_id = existing
-                                                        .last()
-                                                        .map_or(1, |r| r.landmark_id.saturating_add(1));
-                                                    let epoch_idx = existing
-                                                        .iter()
-                                                        .rev()
-                                                        .find(|r| r.epoch == entry.epoch)
-                                                        .map_or(0, |r| r.epoch_landmark_idx.saturating_add(1));
-                                                    let lm_rec = L1LandmarkRecord {
-                                                        landmark_id: next_id,
-                                                        epoch: entry.epoch,
-                                                        epoch_landmark_idx: epoch_idx,
-                                                        tree_size: entry.height,
-                                                        post_header_log_root: ByteArray::new(post_root),
-                                                        header: lm_hdr,
-                                                        prev_frontier_peaks: prev_peaks,
-                                                        auth: L1LandmarkAuthProof::QuorumCert {
-                                                            certified_epoch: entry.epoch,
-                                                            certified_view: entry.view,
-                                                            certified_parent_view: entry
-                                                                .simplex_block
-                                                                .parent_view,
-                                                            certified_digest: ByteArray::new(
-                                                                cert_digest_arr,
-                                                            ),
-                                                            ancestry_proof: None,
-                                                            signatures: sigs,
-                                                        },
-                                                    };
-                                                    if store
-                                                        .persist_l1_landmark(lm_rec.clone())
-                                                        .await
-                                                        .is_ok()
-                                                    {
-                                                        state
-                                                            .lock()
-                                                            .unwrap()
-                                                            .notify_landmark_persisted(&lm_rec);
-                                                    }
-                                                }
-                                            }
-                                        } else {
-                                            pending_landmark_boundaries
-                                                .push((lm_hdr, cert_digest_arr));
-                                        }
+                                    if is_l1_landmark_boundary(
+                                        delta.global_economics.genesis_unix_ms,
+                                        entry.height,
+                                        entry.ledger_block.timestamp_unix_ms,
+                                        entry.ledger_block.emission_slots,
+                                    ) {
+                                        pending_landmark_boundaries.push((
+                                            entry.simplex_block.effective_simplex_header(),
+                                            digest_bytes(&entry.certified_digest),
+                                        ));
                                     }
-                                    if !pending_landmark_boundaries.is_empty()
-                                        && entry.certified_digest == entry.digest
-                                    {
-                                        let cert_hdr =
-                                            entry.simplex_block.effective_simplex_header();
-                                        let sigs_opt = extract_cert_signatures(&entry.certificate);
-                                        let mut still_pending = Vec::new();
-                                        for (lm_hdr, needed_cert_digest) in
-                                            pending_landmark_boundaries.drain(..)
-                                        {
-                                            if needed_cert_digest != entry_digest_arr {
-                                                if lm_hdr.height + 512 > entry.height {
-                                                    still_pending
-                                                        .push((lm_hdr, needed_cert_digest));
-                                                }
+                                    // One certificate may finalize several boundaries. Assign their
+                                    // ids and WOTS slots in height order, including the direct cut.
+                                    if entry.certified_digest == entry.digest {
+                                        for (header, cert_digest) in pending_landmark_boundaries.drain(..) {
+                                            if cert_digest != digest_bytes(&entry.digest) {
                                                 continue;
                                             }
-                                            if let (
-                                                Some(ref sigs),
-                                                Ok(prev_peaks),
-                                                Ok(post_root),
-                                                Ok(anc_proof_bytes),
-                                            ) = (
-                                                &sigs_opt,
-                                                store
-                                                    .header_log()
-                                                    .active_peaks_at_size(lm_hdr.height - 1),
-                                                store.header_log().historical_root(lm_hdr.height),
-                                                store.prove_header_inclusion_at_size(
-                                                    cert_hdr.height - 1,
-                                                    lm_hdr.height - 1,
-                                                ),
-                                            ) {
-                                                let existing = store.landmarks_list();
-                                                if !existing
-                                                    .iter()
-                                                    .any(|r| r.tree_size == lm_hdr.height)
-                                                {
-                                                    let next_id = existing.last().map_or(1, |r| {
-                                                        r.landmark_id.saturating_add(1)
-                                                    });
-                                                    let epoch_idx = existing
-                                                        .iter()
-                                                        .rev()
-                                                        .find(|r| r.epoch == lm_hdr.epoch)
-                                                        .map_or(0, |r| {
-                                                            r.epoch_landmark_idx.saturating_add(1)
-                                                        });
-                                                    let lm_rec = L1LandmarkRecord {
-                                                        landmark_id: next_id,
-                                                        epoch: lm_hdr.epoch,
-                                                        epoch_landmark_idx: epoch_idx,
-                                                        tree_size: lm_hdr.height,
-                                                        post_header_log_root: ByteArray::new(
-                                                            post_root,
-                                                        ),
-                                                        header: lm_hdr,
-                                                        prev_frontier_peaks: prev_peaks,
-                                                        auth: L1LandmarkAuthProof::QuorumCert {
-                                                            certified_epoch: cert_hdr.epoch,
-                                                            certified_view: cert_hdr.view,
-                                                            certified_parent_view: cert_hdr
-                                                                .parent_view,
-                                                            certified_digest: ByteArray::new(
-                                                                entry_digest_arr,
-                                                            ),
-                                                            ancestry_proof: Some(
-                                                                SimplexAncestryProof {
-                                                                    certified_header: cert_hdr
-                                                                        .clone(),
-                                                                    inclusion_proof: ByteBuf::from(
-                                                                        anc_proof_bytes,
-                                                                    ),
-                                                                },
-                                                            ),
-                                                            signatures: sigs.clone(),
-                                                        },
-                                                    };
-                                                    if store
-                                                        .persist_l1_landmark(lm_rec.clone())
-                                                        .await
-                                                        .is_ok()
-                                                    {
-                                                        state
-                                                            .lock()
-                                                            .unwrap()
-                                                            .notify_landmark_persisted(&lm_rec);
-                                                    }
-                                                }
+                                            match persist_certified_landmark(&mut store, header, &entry).await {
+                                                Ok(record) => state.lock().unwrap().notify_landmark_persisted(&record),
+                                                Err(e) => eprintln!("[qtn-validator] L1 landmark persistence failed: {e}"),
                                             }
                                         }
-                                        pending_landmark_boundaries = still_pending;
                                     }
                                 }
                                 if !delta.appended_mtc_entries.is_empty() {
@@ -5718,12 +5726,12 @@ where
                         reply.send_lossy(Some(res));
                     }
                     ArchiveRequest::PersistLandmark(lm) => {
-                        if !store
-                            .landmarks_list()
-                            .iter()
-                            .any(|r| r.landmark_id == lm.landmark_id || r.tree_size == lm.tree_size)
+                        if store.landmark_by_id(lm.landmark_id).is_none()
+                            && store.max_landmark_covered_height() < lm.tree_size
                         {
-                            let _ = store.persist_l1_landmark(*lm).await;
+                            if let Err(e) = store.persist_l1_landmark(*lm).await {
+                                eprintln!("[qtn-validator] L1 landmark persistence failed: {e}");
+                            }
                         }
                     }
                     ArchiveRequest::UpgradeLandmarkStark {
@@ -5732,19 +5740,16 @@ where
                         stark_proof,
                         reply,
                     } => {
-                        let pinned_root = state.lock().unwrap().wots_validator_set_root();
-                        let res = if let Some(pin) = pinned_root {
-                            if *statement.validator_set_root != pin {
-                                Err("L1_LANDMARK_UNTRUSTED_WOTS_VALIDATOR_SET_ROOT".into())
-                            } else {
-                                store
-                                    .upgrade_l1_landmark_stark(landmark_id, statement, stark_proof)
-                                    .await
-                            }
+                        let (root, pks) = {
+                            let st = state.lock().unwrap();
+                            (st.wots_validator_set_root(), st.validator_pks_sorted())
+                        };
+                        let res = if let Some(pin) = root {
+                            store.upgrade_l1_landmark_stark(
+                                landmark_id, statement, stark_proof, &pks, &pin,
+                            ).await
                         } else {
-                            store
-                                .upgrade_l1_landmark_stark(landmark_id, statement, stark_proof)
-                                .await
+                            Err("L1_LANDMARK_MISSING_WOTS_VALIDATOR_SET_ROOT".into())
                         };
                         reply.send_lossy(Some(res));
                     }
@@ -5936,6 +5941,12 @@ impl LandmarkWotsNodeConfig {
         validator_wots_epoch_roots: Vec<[u8; 32]>,
         quorum_threshold: u32,
     ) -> Result<Self, String> {
+        let local_seed = Zeroizing::new(local_seed);
+        if quorum_threshold as usize
+            != qtn_core::committee::bft_quorum(validator_wots_epoch_roots.len())
+        {
+            return Err("LANDMARK_WOTS_INVALID_QUORUM".into());
+        }
         let local_tree = qtn_zk::ValidatorWotsEpochTree::build_from_seed(
             &local_seed,
             local_validator_id,
@@ -5951,7 +5962,7 @@ impl LandmarkWotsNodeConfig {
             qtn_zk::build_validator_merkle_tree(&validator_wots_epoch_roots)?;
         Ok(Self {
             local_validator_id,
-            local_seed: Arc::new(Zeroizing::new(local_seed)),
+            local_seed: Arc::new(local_seed),
             local_tree: Arc::new(local_tree),
             validator_wots_epoch_roots: Arc::new(validator_wots_epoch_roots),
             wots_validator_set_root,
@@ -5972,7 +5983,7 @@ pub fn spawn_landmark_wots_actor<E, S, R>(
     mut receiver: R,
 ) -> Handle<()>
 where
-    E: Spawner,
+    E: Spawner + Clock,
     S: P2pSender<PublicKey = MlDsa65PublicKey>,
     R: P2pReceiver<PublicKey = MlDsa65PublicKey>,
 {
@@ -5981,7 +5992,9 @@ where
         st.set_wots_validator_set_root(cfg.wots_validator_set_root);
         st.subscribe_landmarks()
     };
-    context.spawn(move |_| async move {
+    context.shared(true).spawn(move |ctx| async move {
+        let mut fallback_timers = futures::stream::FuturesUnordered::new();
+        let mut eligible = BTreeSet::new();
         let mut local_landmarks: BTreeMap<u64, (L1LandmarkRecord, [u8; 32], u64)> = BTreeMap::new();
         let mut collected_shares: BTreeMap<u64, BTreeMap<u32, qtn_zk::LandmarkWotsShare>> =
             BTreeMap::new();
@@ -5995,18 +6008,15 @@ where
              ckpt_digest: [u8; 32],
              salt: u64,
              shares_map: &BTreeMap<u32, qtn_zk::LandmarkWotsShare>,
+             eligible: &BTreeSet<u64>,
              proven_set: &mut BTreeSet<u64>,
              cfg: &LandmarkWotsNodeConfig,
              archive: &ArchiveSender,
              sender: &mut S| {
-                if proven_set.contains(&lm_id)
+                if !eligible.contains(&lm_id)
+                    || proven_set.contains(&lm_id)
                     || (shares_map.len() as u32) < cfg.quorum_threshold
                 {
-                    return;
-                }
-                let n_vals = cfg.validator_wots_epoch_roots.len().max(1);
-                let designated_prover = (lm_id as usize) % n_vals == cfg.local_validator_id as usize;
-                if !designated_prover {
                     return;
                 }
                 let selected: Vec<qtn_zk::LandmarkWotsShare> = shares_map
@@ -6054,7 +6064,37 @@ where
             let event = {
                 let mut next_lm = std::pin::pin!(lm_rx.next());
                 let mut recv_p2p = std::pin::pin!(receiver.recv());
-                match futures::future::select(next_lm.as_mut(), recv_p2p.as_mut()).await {
+                let mut inbound =
+                    std::pin::pin!(futures::future::select(next_lm.as_mut(), recv_p2p.as_mut()));
+                let inbound = if fallback_timers.is_empty() {
+                    inbound.await
+                } else {
+                    match futures::future::select(fallback_timers.next(), inbound.as_mut()).await {
+                        futures::future::Either::Left((Some(id), _)) => {
+                            eligible.insert(id);
+                            if let (Some((lm, digest, salt)), Some(shares)) =
+                                (local_landmarks.get(&id), collected_shares.get(&id))
+                            {
+                                try_prove_and_broadcast(
+                                    id,
+                                    lm,
+                                    *digest,
+                                    *salt,
+                                    shares,
+                                    &eligible,
+                                    &mut proven_landmarks,
+                                    &cfg,
+                                    &archive,
+                                    &mut sender,
+                                );
+                            }
+                            continue;
+                        }
+                        futures::future::Either::Left((None, _)) => continue,
+                        futures::future::Either::Right((msg, _)) => msg,
+                    }
+                };
+                match inbound {
                     futures::future::Either::Left((lm_opt, _)) => {
                         let Some(lm) = lm_opt else {
                             break;
@@ -6091,6 +6131,17 @@ where
                     let (salt, _) =
                         qtn_zk::find_target_sum_salt(&ckpt_digest, &cfg.wots_validator_set_root);
                     let lm_id = lm.landmark_id;
+                    let count = cfg.validator_wots_epoch_roots.len() as u64;
+                    let primary = lm_id % count;
+                    if primary == u64::from(cfg.local_validator_id) {
+                        eligible.insert(lm_id);
+                    } else if (primary + 1) % count == u64::from(cfg.local_validator_id) {
+                        let timer = ctx.sleep(Duration::from_secs(5));
+                        fallback_timers.push(async move {
+                            timer.await;
+                            lm_id
+                        });
+                    }
                     if let Ok(my_share) = cfg.local_tree.sign_landmark_share(
                         &cfg.local_seed,
                         lm_id,
@@ -6142,6 +6193,7 @@ where
                             ckpt_digest,
                             salt,
                             map,
+                            &eligible,
                             &mut proven_landmarks,
                             &cfg,
                             &archive,
@@ -6189,6 +6241,7 @@ where
                                         *ckpt_digest,
                                         *salt,
                                         entry_map,
+                                        &eligible,
                                         &mut proven_landmarks,
                                         &cfg,
                                         &archive,
@@ -6210,14 +6263,18 @@ where
                             if *statement.validator_set_root != cfg.wots_validator_set_root {
                                 continue;
                             }
-                            proven_landmarks.insert(landmark_id);
-                            let (tx, _rx) = oneshot::channel();
-                            let _ = archive.unbounded_send(ArchiveRequest::UpgradeLandmarkStark {
-                                landmark_id,
-                                statement,
-                                stark_proof: stark_proof.into_vec(),
-                                reply: tx,
-                            });
+                            let upgraded = query_archive(Some(&archive), |reply| {
+                                ArchiveRequest::UpgradeLandmarkStark {
+                                    landmark_id,
+                                    statement,
+                                    stark_proof: stark_proof.into_vec(),
+                                    reply,
+                                }
+                            })
+                            .await;
+                            if matches!(upgraded, Some(Ok(true))) {
+                                proven_landmarks.insert(landmark_id);
+                            }
                         }
                     }
                 }
@@ -6282,6 +6339,7 @@ where
     RR: P2pReceiver<PublicKey = MlDsa65PublicKey>,
     SB: P2pSender<PublicKey = MlDsa65PublicKey>,
 {
+    let automaton = automaton.with_prebuild_worker(context.child("prebuild"));
     let cfg = simplex::Config {
         scheme,
         elector: RoundRobin::<Sha256>::default(),
@@ -6357,6 +6415,51 @@ where
     )
 }
 
+fn matches_finalized_ledger(
+    verifier: &MlDsa65SimplexScheme,
+    entry: &FinalizedSimplexEntry,
+) -> bool {
+    let first = &entry.simplex_block;
+    let l = &entry.ledger_block;
+    let Ok(rec_txs) = first.reconstruct_txs() else {
+        return false;
+    };
+    let Ok(rec_sysops) = first.reconstruct_system_ops() else {
+        return false;
+    };
+    if first.header.is_some() {
+        if first.verify_envelope(verifier, &l.chain_id, false).is_err()
+            || !first.matches_ledger_roots(l)
+        {
+            return false;
+        }
+    } else if !first.canonical_txs.is_empty()
+        || !first.canonical_sys_ops.is_empty()
+        || first.detached_witnesses.is_some()
+    {
+        return false;
+    }
+    if entry.digest != first.digest()
+        || (entry.epoch, entry.view, entry.height) != (first.epoch, first.view, first.height)
+        || first.view <= first.parent_view
+        || l.height != first.height
+        || l.timestamp_unix_ms != first.timestamp_unix_ms
+        || l.block_entropy != *first.block_entropy
+        || l.pos_seal.proposer_account != first.proposer_account
+        || l.pos_seal.randao_reveal != first.randao_reveal
+        || l.pos_seal.next_randao_commit != first.next_randao_commit
+        || l.txs != rec_txs
+        || l.system_ops != rec_sysops
+        || l.block_state_root != *first.expected_block_state_root
+        || l.header_hash() != *first.expected_header_hash
+        || l.recompute_state_root() != l.block_state_root
+        || verify_block_body_and_invariants(l, None).is_err()
+    {
+        return false;
+    }
+    true
+}
+
 /// Helper verifying that a [`FinalizedSimplexEntry`]'s `MlDsa65Certificate` passes independent
 /// FIPS 204 quorum verification under `verifier` (used by L2 `qtn-signer`s & light clients).
 /// The entry's `digest`, `epoch`, `view` and `height` must all match its Simplex block. Only
@@ -6376,32 +6479,10 @@ pub fn verify_finalized_header_ancestry(
     entry: &FinalizedSimplexEntry,
     ancestry_proof: Option<&SimplexAncestryProof>,
 ) -> bool {
-    let first = &entry.simplex_block;
-    let l = &entry.ledger_block;
-    let Ok(rec_txs) = first.reconstruct_txs() else {
-        return false;
-    };
-    let Ok(rec_sysops) = first.reconstruct_system_ops() else {
-        return false;
-    };
-    if entry.digest != first.digest()
-        || (entry.epoch, entry.view, entry.height) != (first.epoch, first.view, first.height)
-        || first.view <= first.parent_view
-        || l.height != first.height
-        || l.timestamp_unix_ms != first.timestamp_unix_ms
-        || l.block_entropy != *first.block_entropy
-        || l.pos_seal.proposer_account != first.proposer_account
-        || l.pos_seal.randao_reveal != first.randao_reveal
-        || l.pos_seal.next_randao_commit != first.next_randao_commit
-        || l.txs != rec_txs
-        || l.system_ops != rec_sysops
-        || l.block_state_root != *first.expected_block_state_root
-        || l.header_hash() != *first.expected_header_hash
-        || l.recompute_state_root() != l.block_state_root
-        || verify_block_body_and_invariants(l, None).is_err()
-    {
+    if !matches_finalized_ledger(verifier, entry) {
         return false;
     }
+    let first = &entry.simplex_block;
     let target_hdr = first.effective_simplex_header();
     match ancestry_proof {
         None => {
@@ -6425,35 +6506,17 @@ pub fn verify_finalized_ancestry(
     entry: &FinalizedSimplexEntry,
     suffix: &[QtnSimplexBlock],
 ) -> bool {
-    let first = &entry.simplex_block;
-    let l = &entry.ledger_block;
-    let Ok(rec_txs) = first.reconstruct_txs() else {
-        return false;
-    };
-    let Ok(rec_sysops) = first.reconstruct_system_ops() else {
-        return false;
-    };
-    if entry.digest != first.digest()
-        || (entry.epoch, entry.view, entry.height) != (first.epoch, first.view, first.height)
-        || first.view <= first.parent_view
-        || l.height != first.height
-        || l.timestamp_unix_ms != first.timestamp_unix_ms
-        || l.block_entropy != *first.block_entropy
-        || l.pos_seal.proposer_account != first.proposer_account
-        || l.pos_seal.randao_reveal != first.randao_reveal
-        || l.pos_seal.next_randao_commit != first.next_randao_commit
-        || l.txs != rec_txs
-        || l.system_ops != rec_sysops
-        || l.block_state_root != *first.expected_block_state_root
-        || l.header_hash() != *first.expected_header_hash
-        || l.recompute_state_root() != l.block_state_root
-        || verify_block_body_and_invariants(l, None).is_err()
-    {
+    if !matches_finalized_ledger(verifier, entry) {
         return false;
     }
+    let first = &entry.simplex_block;
     let mut prev = first;
     for next in suffix {
-        if next.epoch != prev.epoch
+        if (first.header.is_some()
+            && next
+                .verify_envelope(verifier, &first.chain_id, false)
+                .is_err())
+            || next.epoch != prev.epoch
             || next.view <= prev.view
             || next.parent_view != prev.view
             || prev.height.checked_add(1) != Some(next.height)
@@ -6487,6 +6550,16 @@ mod tests {
         },
         system_ops::SystemOp,
     };
+
+    #[test]
+    fn landmark_boundaries_follow_elapsed_slots_including_bursts_and_gaps() {
+        let genesis = 1_750_000_000_000;
+        assert!(!is_l1_landmark_boundary(genesis, 30, genesis + 7_500, 0));
+        assert!(is_l1_landmark_boundary(genesis, 113, genesis + 60_000, 1));
+        assert!(!is_l1_landmark_boundary(genesis, 114, genesis + 60_250, 0));
+        assert!(is_l1_landmark_boundary(genesis, 115, genesis + 124_000, 32));
+        assert!(is_l1_landmark_boundary(0, 30, 0, 1));
+    }
 
     #[test]
     fn simplex_4_validators_finalize_blocks_with_mldsa65_certs_and_qmdb_mmr() {
@@ -6758,6 +6831,11 @@ mod tests {
         }
         assert!(verifier.verify_standalone_block(&skewed).is_err());
         verifier.verify_standalone_block(&block).unwrap();
+        // A digest hit cannot make a different envelope valid.
+        assert!(verifier.verify_standalone_block(&desynced).is_err());
+        let mut missing = block.clone();
+        missing.detached_witnesses = None;
+        assert!(verifier.verify_standalone_block(&missing).is_err());
     }
 
     #[test]
@@ -6952,6 +7030,14 @@ mod tests {
             assert_eq!(committed.len(), 70);
             let entry = |h: usize| committed[h - 1].0.clone();
             assert!(verify_finalized_simplex_entry(&schemes[1], &entry(6)));
+            let mut inconsistent = entry(6);
+            inconsistent.simplex_block.latest_strong_beacon_round += 1;
+            assert!(!verify_finalized_simplex_entry(&schemes[1], &inconsistent));
+            assert!(!verify_finalized_header_ancestry(
+                &schemes[1],
+                &inconsistent,
+                None
+            ));
             assert_eq!(entry(5).certified_digest, entry(6).digest);
             assert!(!verify_finalized_simplex_entry(&schemes[1], &entry(5)));
             assert!(verify_finalized_ancestry(
@@ -7589,11 +7675,10 @@ mod tests {
                 .register(CH_LANDMARK_WOTS, quota)
                 .await
                 .unwrap();
-            // Landmark #1 has `landmark_id = 1`, so `1 % 4 == 1` designates validator 1 (or we run actor on val 1 & forward).
-            // Here we run `spawn_landmark_wots_actor` on val0 and also test `UpgradeLandmarkStark` + `StarkReady` over `CH_LANDMARK_WOTS`!
+            // Run the backup prover (WOTS index 2 for landmark 1) on the source.
             spawn_landmark_wots_actor(
                 context.child("val0_wots"),
-                wots_cfgs[0].clone(),
+                wots_cfgs[2].clone(),
                 Arc::clone(&val0_state),
                 val0_arch_tx.clone(),
                 w0_tx,
@@ -7735,7 +7820,7 @@ mod tests {
                 &pinned_wots_root,
             );
             let (salt, _) = qtn_zk::find_target_sum_salt(&ckpt_digest, &pinned_wots_root);
-            let shares: Vec<qtn_zk::LandmarkWotsShare> = (0..3usize)
+            let shares: Vec<qtn_zk::LandmarkWotsShare> = (0..2usize)
                 .map(|vid| {
                     wots_cfgs[vid]
                         .local_tree
@@ -7760,17 +7845,18 @@ mod tests {
                 slot_tree_depth: qtn_zk::WOTS_SLOT_TREE_DEPTH,
                 epoch_landmark_idx: 0,
             };
-            let stark_proof =
-                qtn_zk::prove_landmark_finality_aggregate(&stmt, &wots_roots, &shares, salt)
-                    .unwrap();
-            let stark_wire = cbor2::to_canonical_vec(&LandmarkWotsWireMessage::StarkReady {
+            // An unsuccessful upgrade must leave the fallback timer active.
+            let early = cbor2::to_canonical_vec(&LandmarkWotsWireMessage::StarkReady {
                 landmark_id: 1,
                 statement: stmt,
-                stark_proof: ByteBuf::from(stark_proof),
-            })
-            .unwrap();
-            let _ = w1_tx.send(Recipients::One(pks[0].clone()), IoBuf::from(stark_wire), true);
-            let _ = &mut w2_tx;
+                stark_proof: ByteBuf::new(),
+            }).unwrap();
+            let _ = w1_tx.send(Recipients::One(pks[0].clone()), IoBuf::from(early), true);
+            for (share, tx) in shares.into_iter().zip([&mut w1_tx, &mut w2_tx]) {
+                let wire = cbor2::to_canonical_vec(&LandmarkWotsWireMessage::Share { share }).unwrap();
+                let _ = tx.send(Recipients::One(pks[0].clone()), IoBuf::from(wire), true);
+            }
+            context.sleep(Duration::from_secs(5)).await;
             for _ in 0..50 {
                 let lms = query_archive(Some(&val0_arch_tx), ArchiveRequest::GetLandmarks)
                     .await
@@ -7787,6 +7873,27 @@ mod tests {
                 matches!(upgraded_lms[0].auth, L1LandmarkAuthProof::Stark { .. }),
                 "Landmark #1 must upgrade cleanly to 58-query FinalityAggregateAir STARK"
             );
+            let lm = &upgraded_lms[0];
+            let roster = val0_state.lock().unwrap().validator_pks_sorted();
+            assert!(qtn_core::light_client::verify_l1_landmark_record(
+                lm, Some(&roster), None,
+            ).is_err());
+            let mut wrong_quorum = lm.clone();
+            if let L1LandmarkAuthProof::Stark { statement, .. } = &mut wrong_quorum.auth {
+                statement.quorum_threshold = 1;
+            }
+            assert_eq!(
+                qtn_core::light_client::verify_l1_landmark_record(
+                    &wrong_quorum, Some(&roster), Some(&pinned_wots_root),
+                ).unwrap_err(),
+                "L1_LANDMARK_INVALID_QUORUM"
+            );
+            let (_, path, _) = query_archive(Some(&val0_arch_tx), |reply| {
+                ArchiveRequest::ResolveLandmarkAuth {
+                    target_height: lm.tree_size, known_landmark_id: None, reply,
+                }
+            }).await.unwrap();
+            lm.verify_header_inclusion(&lm.header, &path).unwrap();
 
             // Now boot a fresh Validator 3 at height 0 (with `pinned_wots_root`) and trigger catch-up from Validator 0!
             let val3_state = Arc::new(Mutex::new(QtnConsensusState::new(
@@ -7856,6 +7963,14 @@ mod tests {
                 1,
                 "catching-up Validator 3 must also persist verified L1LandmarkRecord #1"
             );
+            // A node that caught up from cold history must be able to bootstrap the next node.
+            assert!(val3_state.lock().unwrap().finalized_range(1).is_none());
+            let relayed = query_archive(Some(&val3_arch_tx), |tx| ArchiveRequest::Range(1, tx))
+                .await
+                .unwrap();
+            assert!(matches!(relayed.auth, Some(BatchFinalityAuth::LandmarkAnchored { .. })));
+            assert_eq!(relayed.blocks.last().unwrap().height, 30);
+            assert!(!val3_state.lock().unwrap().finalized_range(31).unwrap().certificate.is_empty());
         });
     }
 
@@ -8011,7 +8126,19 @@ mod tests {
             //    observes within 250 ms and performs ZERO duplicate broadcasts!
             states[primary].lock().unwrap().submit_tx(tx1.clone());
             states[backup].lock().unwrap().submit_tx(tx1.clone());
-            context.sleep(Duration::from_millis(320)).await;
+            // Fetch traffic arrives more often than the flush interval.
+            let store = states[primary].lock().unwrap().batch_store.clone();
+            let requester = store.lock().unwrap().requester.clone().unwrap();
+            for _ in 0..16 {
+                requester.unbounded_send((
+                    vec![],
+                    MicroBatchWireMessage::RequestMicroBatch {
+                        origin_validator_idx: primary as u16,
+                        batch_digest: ByteArray::new([0xEE; 32]),
+                    },
+                )).unwrap();
+                context.sleep(Duration::from_millis(20)).await;
+            }
 
             for idx in 0..4 {
                 let has_tx1 = states[idx]
@@ -8201,9 +8328,11 @@ mod tests {
             );
             states[leader2_idx].lock().unwrap().submit_tx(tx3);
 
-            let mut auto2 = automatons[leader2_idx].clone();
+            let mut auto2 = automatons[leader2_idx].clone()
+                .with_prebuild_worker(context.child("prebuild"));
             let ver1_rx = auto2.verify(ctx1.clone(), d1).await;
             assert!(ver1_rx.await.unwrap(), "leader2 must verify Block #1");
+            context.sleep(Duration::from_millis(10)).await;
 
             // Now trigger `propose` for `view = 2` on `leader2` — must hit `PrebuiltNextProposal` in ~0 ms!
             let ctx2 = SimplexContext {

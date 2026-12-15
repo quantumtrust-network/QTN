@@ -2891,6 +2891,10 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
         self.landmarks.values().cloned().collect()
     }
 
+    pub(crate) fn latest_landmark(&self) -> Option<&L1LandmarkRecord> {
+        self.landmarks.values().next_back()
+    }
+
     /// Looks up a permanently retained `L1LandmarkRecord` by `landmark_id`.
     pub fn landmark_by_id(&self, landmark_id: u64) -> Option<&L1LandmarkRecord> {
         self.landmarks.get(&landmark_id)
@@ -2964,6 +2968,8 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
         landmark_id: u64,
         statement: qtn_zk::FinalityCheckpointStatement,
         stark_proof: Vec<u8>,
+        validator_pks: &[[u8; qtn_core::ring::PK_BYTES]],
+        pinned_root: &[u8; 32],
     ) -> Result<bool, String> {
         self.check_not_poisoned()?;
         let Some(mut existing) = self.landmarks.get(&landmark_id).cloned() else {
@@ -2973,7 +2979,11 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
             statement,
             stark_proof: ByteBuf::from(stark_proof),
         };
-        let _ = qtn_core::light_client::verify_l1_landmark_record(&existing, None, None)?;
+        qtn_core::light_client::verify_l1_landmark_record(
+            &existing,
+            Some(validator_pks),
+            Some(pinned_root),
+        )?;
         self.persist_l1_landmark(existing).await?;
         Ok(true)
     }
@@ -3052,7 +3062,24 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
                 }
             }
             "landmarks" => {
-                let list = self.landmarks_list();
+                // A 64-validator quorum certificate alone takes ~142 KB. Page
+                // records before serialization to stay below the proxy's 16 MiB limit.
+                let after = subpath.split_once('?').and_then(|(_, query)| {
+                    query.split('&').find_map(|kv| kv.strip_prefix("after="))
+                });
+                let mut list: Vec<_> = if let Some(raw) = after {
+                    let id = raw.parse::<u64>().map_err(|_| "INVALID_LANDMARK_CURSOR")?;
+                    self.landmarks
+                        .range((std::ops::Bound::Excluded(id), std::ops::Bound::Unbounded))
+                        .take(8)
+                        .map(|(_, record)| record)
+                        .collect()
+                } else {
+                    self.landmarks.values().rev().take(8).collect()
+                };
+                if after.is_none() {
+                    list.reverse();
+                }
                 if want_cbor {
                     let bytes = cbor2::to_canonical_vec(&list).map_err(|e| e.to_string())?;
                     Ok(("application/cbor", false, bytes))

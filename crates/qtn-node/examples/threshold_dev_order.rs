@@ -444,6 +444,7 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
         dkg_transcripts: transcripts,
         member_votes: BTreeMap::new(),
         validator_votes: Votes::new(),
+        landmark_wots: None,
     };
     let g_digest = g.digest().unwrap();
     for ((slot, i), k) in identities {

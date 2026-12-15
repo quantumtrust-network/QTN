@@ -1500,15 +1500,36 @@ pub fn verify_l1_landmark_record(
     pinned_wots_validator_root: Option<&Hash256>,
 ) -> Result<TrustedLandmarkAnchor, String> {
     record.verify_frontier_step()?;
+    if let Some(pks) = validator_pks {
+        if pks.is_empty() || pks.len() > 256 || pks.windows(2).any(|w| w[0] >= w[1]) {
+            return Err("L1_LANDMARK_INVALID_VALIDATOR_SET".into());
+        }
+        if record.header.proposer_validator_idx as usize >= pks.len() {
+            return Err("L1_LANDMARK_PROPOSER_OUT_OF_RANGE".into());
+        }
+    }
     match &record.auth {
         L1LandmarkAuthProof::Stark {
             statement,
             stark_proof,
         } => {
-            if let Some(pin) = pinned_wots_validator_root {
-                if !ct_eq_bytes(pin, &*statement.validator_set_root) {
-                    return Err("L1_LANDMARK_UNTRUSTED_WOTS_VALIDATOR_SET_ROOT".into());
-                }
+            let pin =
+                pinned_wots_validator_root.ok_or("L1_LANDMARK_MISSING_WOTS_VALIDATOR_SET_ROOT")?;
+            if !ct_eq_bytes(pin, &*statement.validator_set_root) {
+                return Err("L1_LANDMARK_UNTRUSTED_WOTS_VALIDATOR_SET_ROOT".into());
+            }
+            // With only a root pin the tree may be padded. Use its full capacity
+            // unless a local roster supplies the actual number of validators.
+            if !(1..=8).contains(&statement.tree_depth) {
+                return Err("L1_LANDMARK_INVALID_TREE_DEPTH".into());
+            }
+            let capacity = 1usize << statement.tree_depth;
+            let n = validator_pks.map_or(capacity, <[_]>::len);
+            if n.next_power_of_two().max(2) != capacity
+                || (statement.quorum_threshold as usize) < bft_quorum(n)
+                || statement.quorum_threshold as usize > n
+            {
+                return Err("L1_LANDMARK_INVALID_QUORUM".into());
             }
             let expected_slot =
                 qtn_zk::landmark_checkpoint_slot(record.epoch, record.epoch_landmark_idx);
@@ -1546,12 +1567,6 @@ pub fn verify_l1_landmark_record(
         } => {
             let pks = validator_pks
                 .ok_or("L1_LANDMARK_MISSING_PINNED_VALIDATOR_PKS_FOR_QUORUM_CERT")?;
-            if pks.is_empty() {
-                return Err("L1_LANDMARK_EMPTY_VALIDATOR_SET".into());
-            }
-            if (record.header.proposer_validator_idx as usize) >= pks.len() {
-                return Err("L1_LANDMARK_PROPOSER_OUT_OF_RANGE".into());
-            }
             if let Some(anc) = ancestry_proof {
                 if (anc.certified_header.proposer_validator_idx as usize) >= pks.len()
                     || anc.certified_header.view <= anc.certified_header.parent_view
@@ -1722,22 +1737,23 @@ impl SimplexProofAuthCbor {
                 landmark,
                 inclusion_proof,
             } => {
-                if !matches!(landmark.auth, L1LandmarkAuthProof::Stark { .. }) {
+                let L1LandmarkAuthProof::Stark { statement, .. } = &landmark.auth else {
                     return Err("SIMPLEX_STARK_PROOF_MISSING_STARK_AUTH".into());
-                }
+                };
+                // Inline proofs report whether the caller actually supplied a pin.
                 let anchor = verify_l1_landmark_record(
                     landmark,
                     trust.cached_validator_pks,
-                    trust.pinned_wots_validator_root,
+                    Some(
+                        trust
+                            .pinned_wots_validator_root
+                            .unwrap_or(&statement.validator_set_root),
+                    ),
                 )?;
                 landmark.verify_header_inclusion(target_header, inclusion_proof)?;
-                let root_digest = match &landmark.auth {
-                    L1LandmarkAuthProof::Stark { statement, .. } => *statement.validator_set_root,
-                    _ => *anchor.post_header_log_root,
-                };
                 Ok((
                     anchor.tree_size,
-                    root_digest,
+                    *statement.validator_set_root,
                     trust.pinned_wots_validator_root.is_some(),
                 ))
             }
@@ -2027,7 +2043,10 @@ pub fn verify_tx_proof_cbor(
     if env.version != 1 {
         return Err("TX_PROOF_CBOR_UNSUPPORTED_VERSION".into());
     }
-    let (proven_at_height, _, _) = env.auth.verify_header(&env.target_header, trust)?;
+    let (proven_at_height, _, pinned) = env.auth.verify_header(&env.target_header, trust)?;
+    if !pinned {
+        return Err("TX_PROOF_UNPINNED".into());
+    }
     env.tx_entry.payload.validate_canonical()?;
     if env.tx_entry.chain_id != env.target_header.chain_id {
         return Err("TX_PROOF_CBOR_CHAIN_ID_MISMATCH".into());

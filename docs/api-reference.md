@@ -354,6 +354,9 @@ faucet-opening = { 1 => credential, 2 => bstr .size 16, 3 => bool, 4 => bstr }  
 ; GET /rpc/validators (/chain/validators), GET /rpc/tlog/{checkpoint,landmarks,tile/*} (/chain/tlog/*),
 ; GET /rpc/account/{id}, GET /rpc/account/{id}/proof, GET /rpc/cert/{smt_key_hex}/proof,
 ; GET /rpc/state/proof/{state_key_hex}, GET /rpc/randomness/{latest,{height},round/{round}},
+; /chain/tlog/landmarks returns the most recent eight records by default, in ascending ID order.
+; To page through history start with ?after=0 and repeat with the last ID until an empty page.
+; Each page has at most eight records in either JSON or CBOR.
 ; GET /rpc/timelock/utc/{unlock_unix_secs}, GET /rpc/tsa/{digest_hex}, GET /rpc/tx/{height}/{ordinal}/proof,
 ; GET /rpc/threshold/pending, POST /rpc/mtc/{track}/publish-checkpoint, GET /rpc/mmb/block/{leaf_idx}/proof,
 ; GET /rpc/mmb/ct/{track}/{leaf_idx}/proof (AnchoredMtcInclusionProof), GET /rpc/mtc/{track}/{log_no}/*,
@@ -367,10 +370,14 @@ faucet-opening = { 1 => credential, 2 => bstr .size 16, 3 => bool, 4 => bstr }  
 ; (`UpstreamKeepAlivePool`) with sender-hashed `(primary, backup)` dual-delivery on `POST /chain/tx` & `POST /chain/tx/batch`.
 ; GET /rpc/block/{height} serves any finalized height (the latest 512 from memory, older ones
 ; from the validator's zstd-compressed ColdCanonicalArchive + PrunableAuthArchive); certificate_hex finalizes certified_digest_hex.
-; Validator-to-validator P2P channels: CH_BACKFILL (1) carries AnnounceBlock, RequestBlock, RequestFinalized, FinalizedBatch
+; Validator-to-validator P2P channels: CH_BACKFILL (3) carries AnnounceBlock, RequestBlock, RequestFinalized, FinalizedBatch
 ; (hot certified or cold LandmarkAnchored), and AnnounceCompactProposal (~1.35 KB slice-referenced proposal);
 ; CH_MEMPOOL_BATCH (9) carries primary 50 ms / backup 250 ms silent-dedup MicroBatch dissemination;
-; CH_LANDMARK_WOTS (10) carries piggybacked LandmarkWotsShare & 58-query FinalityAggregateAir StarkReady broadcasts.
+; CH_LANDMARK_WOTS (10) carries LandmarkWotsShare and 58-query FinalityAggregateAir StarkReady broadcasts.
+; Optional signed PublicGenesis key 10 is [epoch: uint, validator_roots: [1* bstr .size 32]] in validator PK order.
+; With key 10 the Genesis hash covers [original_body, landmark_wots]. Omitting it preserves the original hash.
+; A validator checks its local WOTS root before starting the actor. Quorum certificates cover other epochs.
+; dACME attestations in a user transaction must be ordered strictly by (domain, validator_id) and all belong to the active roster.
 ```
 
 ---

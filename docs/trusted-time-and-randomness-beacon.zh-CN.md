@@ -205,11 +205,11 @@ sleep 4
   --consensus-pk-digest "$PK_PIN"
 
 # 6. 多机集群 < 1 KB 0 签名地标锚定原生二进制 CBOR 随机信标与 TSA 证明（RFC-004 L1 MTB）
-./target/release/qtn-cli beacon landmarks --validator-keys ./validators.json --out /tmp/landmarks.cbor
+./target/release/qtn-cli beacon landmarks --cbor --trusted-pk ./validators.json --out /tmp/landmarks.cbor
 ./target/release/qtn-cli beacon get --height 12 --cbor --known-landmark 1 --out /tmp/beacon_lm.cbor
-./target/release/qtn-cli beacon verify --proof /tmp/beacon_lm.cbor --landmarks-file /tmp/landmarks.cbor
+./target/release/qtn-cli beacon verify --proof /tmp/beacon_lm.cbor --landmarks /tmp/landmarks.cbor
 ./target/release/qtn-cli beacon tsa-get --file /tmp/sealed.ct.json --cbor --known-landmark 1 --out /tmp/tsa_lm.cbor
-./target/release/qtn-cli verify timestamp-token --token /tmp/tsa_lm.cbor --file /tmp/sealed.ct.json --landmarks-file /tmp/landmarks.cbor
+./target/release/qtn-cli verify timestamp-token --token /tmp/tsa_lm.cbor --file /tmp/sealed.ct.json --landmarks /tmp/landmarks.cbor
 ```
 
 ### 核心代码模块地图

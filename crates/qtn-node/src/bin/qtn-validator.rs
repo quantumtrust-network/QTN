@@ -34,9 +34,9 @@ use qtn_core::{
 };
 use qtn_node::{
     consensus_node::{
-        spawn_backfill_actor, spawn_micro_batch_actor, spawn_qmdb_committer,
-        start_simplex_engine_with_strategy, QtnConsensusState, QtnGenesisTemplate,
-        QtnSimplexAutomaton, SimplexTimingConfig,
+        spawn_backfill_actor, spawn_landmark_wots_actor, spawn_micro_batch_actor,
+        spawn_qmdb_committer, start_simplex_engine_with_strategy, LandmarkWotsNodeConfig,
+        QtnConsensusState, QtnGenesisTemplate, QtnSimplexAutomaton, SimplexTimingConfig,
     },
     mldsa_scheme::{
         default_simplex_namespace, MlDsa65PrivateKey, MlDsa65PublicKey, MlDsa65SimplexScheme,
@@ -76,6 +76,7 @@ OPTIONS:
   --threads <N>                    Rayon parallel worker threads for QtnStateDb/MMB merkleization & ML-DSA-65 batch verify
   --verify-threshold-status        Verify a local CLI status proof on stdin and exit
   --print-pubkey                   Derive and print this validator's ML-DSA-65 public key hex & AccountId, then exit
+                                   With --peers and QTN_LANDMARK_WOTS_SEED, also print the --epoch WOTS root
   -V, --version                    Print version
   -h, --help                       Show this help message
 ";
@@ -310,7 +311,7 @@ fn main() {
     let pk = sk.public_key();
     let acct = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, pk.as_array(), 0);
 
-    if print_pubkey {
+    if print_pubkey && peers_spec.is_empty() {
         println!("account_id={acct}");
         println!("ml_dsa_65_pk_hex={}", hex::encode(pk.as_array()));
         return;
@@ -338,6 +339,33 @@ fn main() {
             eprintln!("error: duplicate peer public keys: {e}");
             std::process::exit(2);
         });
+    let local_idx = participants
+        .iter()
+        .position(|p| p == &pk)
+        .expect("local peer") as u32;
+    let wots_seed = || {
+        let raw = Zeroizing::new(std::env::var("QTN_LANDMARK_WOTS_SEED").unwrap_or_default());
+        parse_seed_hex(&raw).unwrap_or_else(|_| {
+            eprintln!("expected a dedicated 32-byte QTN_LANDMARK_WOTS_SEED in hex");
+            std::process::exit(2)
+        })
+    };
+    if print_pubkey {
+        println!("account_id={acct}");
+        println!("ml_dsa_65_pk_hex={}", hex::encode(pk.as_array()));
+        if std::env::var_os("QTN_LANDMARK_WOTS_SEED").is_some() {
+            let tree = qtn_zk::ValidatorWotsEpochTree::build_from_seed(
+                &wots_seed(),
+                local_idx,
+                epoch,
+                qtn_zk::WOTS_SLOT_TREE_DEPTH,
+            )
+            .expect("valid WOTS tree depth");
+            println!("validator_index={local_idx}");
+            println!("wots_epoch_root_hex={}", hex::encode(tree.wots_epoch_root));
+        }
+        return;
+    }
     let peer_map: Map<MlDsa65PublicKey, Address> = peers_list
         .iter()
         .map(|(p, a)| (p.clone(), (*a).into()))
@@ -418,6 +446,19 @@ fn main() {
         eprintln!("choose a signed --genesis file or the isolated --dev mode");
         std::process::exit(2)
     };
+    let landmark_cfg = template.landmark_wots().map(|(signed_epoch, roots)| {
+        LandmarkWotsNodeConfig::build_for_epoch(
+            local_idx,
+            *signed_epoch,
+            *wots_seed(),
+            roots.iter().map(|root| **root).collect(),
+            qtn_core::committee::bft_quorum(participants.len()) as u32,
+        )
+        .unwrap_or_else(|e| {
+            eprintln!("invalid validator WOTS configuration: {e}");
+            std::process::exit(2)
+        })
+    });
     let genesis_digest = template.genesis_digest();
     let genesis_digest_bytes: [u8; 32] = genesis_digest
         .as_ref()
@@ -500,7 +541,7 @@ fn main() {
         let _mpc = p2p_net.register(CH_MPC_OFFLINE, quota);
         let _vetkd = p2p_net.register(CH_VETKD, quota);
         let (mb_tx, mb_rx) = p2p_net.register(CH_MEMPOOL_BATCH, quota);
-        let _landmark_wots = p2p_net.register(CH_LANDMARK_WOTS, quota);
+        let (wots_tx, wots_rx) = p2p_net.register(CH_LANDMARK_WOTS, quota);
 
         let mtc_tile_dir = std::path::PathBuf::from(&data_dir_display).join("mtc_tiles");
         let mut store = QtnStorageEngine::open_with_mtc_dir(
@@ -567,6 +608,16 @@ fn main() {
             archive_rx,
         );
         let signed = state.lock().unwrap().is_signed_genesis();
+        if let Some(cfg) = landmark_cfg {
+            spawn_landmark_wots_actor(
+                context.child("landmark_wots"),
+                cfg,
+                Arc::clone(&state),
+                archive_tx.clone(),
+                wots_tx,
+                wots_rx,
+            );
+        }
         let automaton = QtnSimplexAutomaton::new(Arc::clone(&state), bf_tx, Some(archive_tx))
             .with_slot_timer(context.child("slot_timer"));
         let _backfill = spawn_backfill_actor(context.child("backfill"), automaton.clone(), bf_rx);
