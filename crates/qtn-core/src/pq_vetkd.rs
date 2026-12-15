@@ -5377,6 +5377,24 @@ impl ReplicaVetKdShare {
         self.load_slot_clone(slot_id)
     }
 
+    /// Single-use slot discipline for oblivious `SampleG`: a perturbation slot already bound to a
+    /// share for one session (`consumed_slots`) must never start `SampleG` for another session.
+    /// Re-running the same session is harmless, because the share step binds the exact
+    /// `delta_z` digest and rejects any different one.
+    pub(crate) fn ensure_slot_unconsumed_for_session(
+        &self,
+        slot_id: u64,
+        session_id: u64,
+    ) -> Result<(), String> {
+        let rt = self.runtime_slots.lock().unwrap();
+        match rt.consumed_slots.get(&slot_id) {
+            Some(&(bound_sid, _)) if bound_sid != session_id => Err(format!(
+                "VETKD_PERTURB_SLOT_ALREADY_CONSUMED: slot_id={slot_id}"
+            )),
+            _ => Ok(()),
+        }
+    }
+
     /// Lightweight clone holding only `(node_id, epoch, mpk, prf_book)` for oblivious `SampleG`
     /// round encryption/decryption (zero cloning of trapdoor `R` or perturbation pool).
     pub(crate) fn clone_lightweight_for_sample_g(&self) -> Self {
@@ -7839,10 +7857,12 @@ mod tests {
         }
         let lr_q20 = compute_schur_factor_lr_q20(&r_signed);
 
-        // Extract 10,000 independent identities with 10,000 strictly distinct fresh perturbation
+        // Extract 2,000 independent identities with 2,000 strictly distinct fresh perturbation
         // seeds/slots (`V09` & `V01`) and verify empirical second-moment covariance `sigma_pre^2 = 2.5e9`
         // (up to order-12 Irwin-Hall & Q20 fixed-point precision) and near-zero `<sk_0, R sk_1>` correlation!
-        let trials = if cfg!(debug_assertions) { 512usize } else { 10_000usize };
+        // 2,000 keys already give >= 6.1M coefficient samples per moment (relative standard error
+        // ~0.06% against the 3% / 0.02 gates); 10,000 keys exceeded nextest's 720 s cap on 2-vCPU CI.
+        let trials = if cfg!(debug_assertions) { 512usize } else { 2_000usize };
         let mut var_sk0 = 0.0f64;
         let mut var_sk1 = 0.0f64;
         let mut cross_cov_rz = 0.0f64;

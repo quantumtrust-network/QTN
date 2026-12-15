@@ -15,12 +15,21 @@ final-status-level = "flaky"
 slow-timeout = { period = "60s", terminate-after = 6 }
 
 [[profile.default.overrides]]
-filter = 'test(/(64_l1_13_l2|byzantine_chaos|stark|reshare|dispute_proof|bft_clock_and_beacon|networked_qtn_acme|block_replay_reproduces|full_committee|threshold_workers|mldsa_air|vetkd_share|finality_aggregate|active_signing)/) | binary(bft_clock_and_beacon) | binary(threshold_workers)'
+filter = 'test(/(64_l1_13_l2|byzantine_chaos|stark|reshare|dispute_proof|bft_clock_and_beacon|networked_qtn_acme|block_replay_reproduces|full_committee|threshold_workers|mldsa_air|vetkd_share|finality_aggregate|active_signing|pool_replenish)/) | binary(bft_clock_and_beacon) | binary(threshold_workers)'
 test-group = "heavy-mem"
 
+# VK-03 runs 45 sequential distributed vetKD extractions (~190 s alone on Apple M-series using ~3
+# cores); give it a longer budget than the 360 s default when other tests share the CPUs.
+[[profile.default.overrides]]
+filter = 'test(/pool_replenish/)'
+slow-timeout = { period = "60s", terminate-after = 15 }
+
 [profile.ci]
-# GitHub Actions hosted runners (4 vCPU / 16 GB Linux, 3-4 vCPU / 14 GB macOS):
-# Parallelize lightweight tests across all CPUs while keeping `heavy-mem` tests serialized.
+# GitHub Actions hosted runners (private repos: 2 vCPU / 7-8 GB Linux, 3 vCPU / 7 GB macOS):
+# Parallelize lightweight tests across all CPUs, but run every `heavy-mem` test EXCLUSIVELY
+# (`threads-required = "num-test-threads"`): overlapping a 64+13 chaos mesh or a STARK batch with
+# other tests starved the Linux runner agent ("The hosted runner lost communication with the
+# server") and SIGKILLed the job.
 test-threads = "num-cpus"
 retries = 0
 fail-fast = false
@@ -29,5 +38,11 @@ final-status-level = "slow"
 slow-timeout = { period = "90s", terminate-after = 8 }
 
 [[profile.ci.overrides]]
-filter = 'test(/(64_l1_13_l2|byzantine_chaos|stark|reshare|dispute_proof|bft_clock_and_beacon|networked_qtn_acme|block_replay_reproduces|full_committee|threshold_workers|mldsa_air|vetkd_share|finality_aggregate|active_signing)/) | binary(bft_clock_and_beacon) | binary(threshold_workers)'
+filter = 'test(/(64_l1_13_l2|byzantine_chaos|stark|reshare|dispute_proof|bft_clock_and_beacon|networked_qtn_acme|block_replay_reproduces|full_committee|threshold_workers|mldsa_air|vetkd_share|finality_aggregate|active_signing|pool_replenish)/) | binary(bft_clock_and_beacon) | binary(threshold_workers)'
 test-group = "heavy-mem"
+threads-required = "num-test-threads"
+
+# VK-03 took 539 s of the 720 s cap on a 2-vCPU runner; keep a safety margin.
+[[profile.ci.overrides]]
+filter = 'test(/pool_replenish/)'
+slow-timeout = { period = "90s", terminate-after = 15 }

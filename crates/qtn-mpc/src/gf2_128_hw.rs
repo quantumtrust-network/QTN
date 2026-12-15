@@ -63,7 +63,7 @@ unsafe fn gf2_128_mul_pmull(a: u128, b: u128) -> u128 {
 #[target_feature(enable = "pclmulqdq")]
 #[inline]
 unsafe fn gf2_128_mul_pclmul(a: u128, b: u128) -> u128 {
-    use core::arch::x86_64::{_mm_clmulepi64_si128, _mm_set_epi64x, _mm_xor_si128};
+    use core::arch::x86_64::{__m128i, _mm_clmulepi64_si128, _mm_set_epi64x, _mm_xor_si128};
     let a0 = a as i64;
     let a1 = (a >> 64) as i64;
     let b0 = b as i64;
@@ -79,7 +79,10 @@ unsafe fn gf2_128_mul_pclmul(a: u128, b: u128) -> u128 {
     let pm = _mm_clmulepi64_si128::<0x00>(v_am, v_bm);
     let p1: u128 = core::mem::transmute(_mm_xor_si128(
         pm,
-        _mm_xor_si128(core::mem::transmute(p0), core::mem::transmute(p2)),
+        _mm_xor_si128(
+            core::mem::transmute::<u128, __m128i>(p0),
+            core::mem::transmute::<u128, __m128i>(p2),
+        ),
     ));
 
     let lo = p0 ^ (p1 << 64);

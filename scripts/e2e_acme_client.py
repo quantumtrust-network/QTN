@@ -200,6 +200,11 @@ def make_eab_hs256(account_jwk: dict, new_acct_url: str, kid: str, secret: bytes
     return {"protected": prot_b64, "payload": pay_b64, "signature": b64u(mac)}
 
 
+# Threshold-signed finalize / revoke calls run the in-process MPC (~7 s on a 10-core workstation);
+# 2-vCPU hosted CI runners need several times longer.
+HTTP_TIMEOUT_SECS = float(os.environ.get("QTN_E2E_HTTP_TIMEOUT_SECS", "180"))
+
+
 def http_req(method: str, url: str, data=None, content_type=None, accept=None, extra_headers=None):
     headers = {"User-Agent": UA}
     if content_type:
@@ -210,7 +215,7 @@ def http_req(method: str, url: str, data=None, content_type=None, accept=None, e
         headers.update(extra_headers)
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=20) as resp:
+        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_SECS) as resp:
             return resp.status, dict(resp.headers), resp.read()
     except urllib.error.HTTPError as e:
         return e.code, dict(e.headers), e.read()
@@ -240,17 +245,30 @@ def build_mldsa65_csr_der(sk, cn: str, dns_sans, emails=None, uris=None) -> byte
     return builder.sign(sk, None).public_bytes(serialization.Encoding.DER)
 
 
-def wait_for_server(base_url: str, timeout_s: float = 20.0):
+def wait_for_server(base_url: str, proc=None, timeout_s: float | None = None):
+    # Fresh genesis runs the full single-host threshold MPC (Root/ICA certificates, CRLs and
+    # vetKD bootstrap) before the gateway binds. That takes ~20 s on a 10-core workstation and
+    # several minutes on a 2-vCPU hosted CI runner, so the default budget is generous and the
+    # loop fails fast (with the server's stderr) if the process exits early.
+    if timeout_s is None:
+        timeout_s = float(os.environ.get("QTN_E2E_READY_TIMEOUT_SECS", "420"))
     deadline = time.time() + timeout_s
     while time.time() < deadline:
+        if proc is not None and proc.poll() is not None:
+            raise RuntimeError(
+                f"qtn-core server exited with code {proc.returncode} before becoming ready:\n"
+                + server_log_tail()
+            )
         try:
             code, _, body = http_req("GET", f"{base_url}/acme/directory")
             if code == 200:
                 return json.loads(body)
         except Exception:
             pass
-        time.sleep(0.15)
-    raise RuntimeError("qtn-core server did not become ready in time")
+        time.sleep(0.25)
+    raise RuntimeError(
+        f"qtn-core server did not become ready within {timeout_s:.0f}s:\n" + server_log_tail()
+    )
 
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -270,27 +288,47 @@ def run_cli(*args):
         [QTN_CLI_BIN, *args],
         capture_output=True,
         text=True,
-        timeout=90,
+        timeout=300,
     )
     assert proc.returncode == 0, f"qtn-cli {' '.join(args)} failed:\nstdout={proc.stdout}\nstderr={proc.stderr}"
     return proc.stdout.strip()
 
 
+SERVER_LOG_PATH = None
+
+
+def server_log_tail(max_bytes: int = 6000) -> str:
+    if not SERVER_LOG_PATH or not os.path.exists(SERVER_LOG_PATH):
+        return "(no server log)"
+    with open(SERVER_LOG_PATH, "rb") as f:
+        f.seek(0, os.SEEK_END)
+        f.seek(max(0, f.tell() - max_bytes))
+        return f.read().decode(errors="replace")
+
+
 def start_node(data_dir: str):
-    return subprocess.Popen(
-        [
-            QTN_CORE_BIN,
-            "--serve",
-            "--dev-single-host-direct-sign",
-            "--dev",
-            "--bind", f"127.0.0.1:{ACME_PORT}",
-            "--http01-port", str(HTTP01_PORT),
-            "--dns-resolver", f"127.0.0.1:{DNS01_PORT}",
-            "--data-dir", data_dir,
-        ],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-    )
+    # Send stderr to a file instead of an undrained PIPE: a chatty server would otherwise block
+    # once the 64 KiB pipe buffer fills, and the log is needed to diagnose startup failures.
+    global SERVER_LOG_PATH
+    SERVER_LOG_PATH = data_dir.rstrip(os.sep) + ".stderr.log"
+    log = open(SERVER_LOG_PATH, "ab")
+    try:
+        return subprocess.Popen(
+            [
+                QTN_CORE_BIN,
+                "--serve",
+                "--dev-single-host-direct-sign",
+                "--dev",
+                "--bind", f"127.0.0.1:{ACME_PORT}",
+                "--http01-port", str(HTTP01_PORT),
+                "--dns-resolver", f"127.0.0.1:{DNS01_PORT}",
+                "--data-dir", data_dir,
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=log,
+        )
+    finally:
+        log.close()
 
 
 def main():
@@ -309,7 +347,7 @@ def main():
     cli_tmp = tempfile.mkdtemp(prefix="qtn-cli-v4-")
     server_proc = start_node(data_dir)
     try:
-        directory = wait_for_server(BASE_URL)
+        directory = wait_for_server(BASE_URL, server_proc)
         assert "0.5.0" in directory["meta"]["version"]
         assert "keyChange" in directory and "renewalInfo" in directory
         assert set(directory["meta"]["supportedAccountJwsAlgs"]) == {"ML-DSA-65", "ES256"}
@@ -1112,9 +1150,9 @@ def main():
 
         # 16. Cold restart persistence test (`--data-dir`)!
         server_proc.terminate()
-        server_proc.wait(timeout=5)
+        server_proc.wait(timeout=30)
         server_proc = start_node(data_dir)
-        wait_for_server(BASE_URL)
+        wait_for_server(BASE_URL, server_proc)
         _, _, cs_after_b = http_req("GET", f"{BASE_URL}/chain/status")
         cs_after = json.loads(cs_after_b)
         _, _, root_pem_after = http_req("GET", f"{BASE_URL}/pki/root.pem")
@@ -1181,6 +1219,8 @@ def main():
             server_proc.kill()
         shutil.rmtree(data_dir, ignore_errors=True)
         shutil.rmtree(cli_tmp, ignore_errors=True)
+        if SERVER_LOG_PATH and os.path.exists(SERVER_LOG_PATH):
+            os.remove(SERVER_LOG_PATH)
 
 
 if __name__ == "__main__":

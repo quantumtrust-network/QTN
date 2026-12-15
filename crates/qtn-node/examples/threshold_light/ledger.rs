@@ -177,15 +177,18 @@ pub(super) fn order(
         order: GatewayOrder { request, fee: None },
     };
     let mut parent = genesis.genesis_digest();
-    // Use elapsed wall-clock slots to expire a pending order without sleeping.
+    // Simplex heights are contiguous (`SIMPLEX_LINKAGE`), and the order deadline is height-based
+    // (`expires_at_height = enqueued + TTL`), so seal one empty filler block per height until the
+    // pending order expires. Fillers are certified and replayed like any other block.
     let expiry = 2 + qtn_core::threshold::TTL;
     let mut paid = 0;
-    for (view, height, ops, txs) in [
-        (1, 1, vec![], vec![mint]),
-        (2, 2, vec![order.clone()], vec![]),
-        (3, expiry, vec![], vec![]),
-        (4, expiry + 1, vec![], vec![]),
-    ] {
+    for height in 1..=expiry + 1 {
+        let view = height;
+        let (ops, txs) = match height {
+            1 => (vec![], vec![mint.clone()]),
+            2 => (vec![order.clone()], vec![]),
+            _ => (vec![], vec![]),
+        };
         let block = chain.execute_simplex_block(
             proposer,
             height,
@@ -201,6 +204,9 @@ pub(super) fn order(
         follower.replay_simplex_block(block)?;
         assert_eq!(follower.v8_state_root(), block.state_root);
         assert_eq!(chain.v8_state_root(), block.state_root);
+        if (3..expiry).contains(&height) {
+            continue;
+        }
         let pending = syscall_state_key(1);
         let receipt = receipt_state_key(1);
         let read = |key| -> Check<_> {
@@ -210,7 +216,7 @@ pub(super) fn order(
                 .map(|bytes| decode_state_db_entry(&key, bytes))
                 .transpose()
         };
-        match view {
+        match height {
             1 => paid = chain.accounts[&caller].total_gas(),
             2 => {
                 assert!(matches!(
@@ -243,11 +249,14 @@ pub(super) fn order(
                         }
                     ))
                 ));
-                assert_eq!(block.gas_refunded, if view == 3 { 50 } else { 0 });
+                assert_eq!(block.gas_refunded, if height == expiry { 50 } else { 0 });
                 assert_eq!(chain.accounts[&caller].total_gas(), paid);
             }
         }
     }
-    println!("Simplex 3/4 certificates, independent replay of four blocks, standalone V8 proofs, duplicate refusal, single 50 Gas refund and tamper rejection passed");
+    println!(
+        "Simplex 3/4 certificates, independent replay of {} contiguous blocks, standalone V8 proofs, duplicate refusal, single 50 Gas refund and tamper rejection passed",
+        expiry + 1
+    );
     Ok(())
 }

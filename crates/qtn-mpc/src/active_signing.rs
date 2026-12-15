@@ -1033,7 +1033,7 @@ pub fn check_batch<T: MpcTransport>(
             return Err("SIGN_CHECK_TRANSCRIPT_DISAGREEMENT".into());
         }
         let checks_root = Id::new(p_cell.borrow().transcript());
-        drop(p_cell);
+        // `p_cell` (a `RefCell<&mut _>`, no drop glue) releases its borrow after this last use.
         if let Ok(mut guard) = LAST_ONLINE_SIGN_TELEMETRY.lock() {
             *guard = Some(OnlineSignTelemetry {
                 bytes_sent: bytes_sent_cell.get(),

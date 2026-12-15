@@ -26,6 +26,11 @@ OUTPUT = ROOT / "target" / "threshold-light"
 BUILD_MIB = 1050
 GITHUB_HOSTED_BUILD_MIB = 2048
 RUN_MIB = 768
+CASE_TIMEOUT = 240
+# The vetKD case runs a full 2/3 -> 3/4 reshare, distributed SampleG, a dispute STARK and a
+# 150-block expiry ledger with qtn-core in the dev profile: ~3 min on an Apple M-series core and
+# well over 240 s on a hosted 2-vCPU runner.
+CASE_TIMEOUTS = {"vetkd": 900}
 POLL = 0.15
 CASES = ("parameters", "sign", "pair", "network", "recovery", "vetkd")
 EXCLUDED = [
@@ -152,6 +157,15 @@ def build_example(row):
         "--config", "profile.dev.package.qtn-mpc.opt-level=2",
         "--config", "profile.dev.package.fips204.opt-level=2",
         "--config", "profile.dev.package.rand_chacha.opt-level=2",
+        # SHAKE/Keccak and the Plonky3 KoalaBear field dominate the vetKD case when unoptimized.
+        "--config", "profile.dev.package.tiny-keccak.opt-level=2",
+        "--config", "profile.dev.package.keccak.opt-level=2",
+        "--config", "profile.dev.package.sha3.opt-level=2",
+        "--config", "profile.dev.package.p3-field.opt-level=2",
+        "--config", "profile.dev.package.p3-monty-31.opt-level=2",
+        "--config", "profile.dev.package.p3-koala-bear.opt-level=2",
+        "--config", "profile.dev.package.p3-poseidon2.opt-level=2",
+        "--config", "profile.dev.package.p3-dft.opt-level=2",
     ]
     binaries = []
     for line in run_phase(row, command, 1200, build_limit_mib()).splitlines():
@@ -164,16 +178,20 @@ def build_example(row):
     return binaries[0]
 
 
+def case_timeout(name):
+    return CASE_TIMEOUTS.get(name, CASE_TIMEOUT)
+
+
 def run_case(row, binary):
     name = row["name"]
     if name == "parameters":
         result = run_phase(row, [sys.executable, "-B", "scripts/verify_lattice_security.py"],
-                           240, RUN_MIB)
+                           case_timeout(name), RUN_MIB)
         expected = "QTN PARAMETER CHECKS: ALL CHECKS PASSED"
         if not result.rstrip().endswith(expected):
             raise RuntimeError("missing parameter check result")
         return expected
-    output = run_phase(row, [str(binary), name], 240, RUN_MIB).strip().splitlines()
+    output = run_phase(row, [str(binary), name], case_timeout(name), RUN_MIB).strip().splitlines()
     if len(output) < 2 or output[-1] != f"QTN-LIGHT-PASS {name}":
         raise RuntimeError(f"missing completion marker for {name}")
     return "\n".join(output[:-1])

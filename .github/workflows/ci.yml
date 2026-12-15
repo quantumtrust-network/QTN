@@ -16,11 +16,15 @@ env:
   # `+neon,+aes` on aarch64), making Plonky3 STARK & qtn-mpc tests 3-6x slower!
   # Compiler warnings are strictly denied by the `lint` (`clippy -D warnings`) and `docs` jobs.
   RAYON_NUM_THREADS: "2"
-
+  # `Swatinem/rust-cache` uses `cache-on-failure: true` everywhere: several jobs only fail in
+  # their last test step, and without it every rerun pays a cold 15-20 min `ci`-profile build.
 jobs:
   test:
     name: test (${{ matrix.platform.os }}, ${{ matrix.suite.name }})
     runs-on: ${{ matrix.platform.os }}
+    # core-cli takes ~90 min on a 2-vCPU private-repo runner; cap hung or starved runners well
+    # below the 6 h GitHub default.
+    timeout-minutes: 150
     strategy:
       fail-fast: false
       matrix:
@@ -43,6 +47,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ci-${{ matrix.suite.name }}
+          cache-on-failure: true
       - name: Run tests for ${{ matrix.suite.name }} (nextest + ci profile)
         run: cargo nextest run --cargo-profile ci --profile ci --all-targets ${{ matrix.suite.packages }}
       - name: Run workspace doc tests
@@ -66,6 +71,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: msrv-1.95.0
+          cache-on-failure: true
       - name: Check entire workspace compiles on MSRV 1.95.0
         run: cargo check --workspace --all-targets
       - name: Run smoke unit tests on MSRV 1.95.0
@@ -74,7 +80,7 @@ jobs:
   e2e-threshold-nodes:
     name: multi-process threshold nodes E2E
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 60
     env:
       QTN_PROFILE: ci
       RAYON_NUM_THREADS: "1"
@@ -85,10 +91,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ci-e2e-nodes
+          cache-on-failure: true
+      # One Cargo invocation: a separate `-p qtn-node --example` build resolves a different
+      # feature set and recompiles qtn-core / qtn-mpc / qtn-node from scratch.
       - name: Build multi-host binaries & threshold fixture (ci profile)
-        run: |
-          cargo build --profile ci --locked --workspace --bins
-          cargo build --profile ci --locked -p qtn-node --example threshold_dev_order
+        run: cargo build --profile ci --locked --workspace --bins --example threshold_dev_order
       - name: Run loopback threshold order and recovery E2E
         run: python3 -B scripts/e2e_threshold_nodes.py
 
@@ -104,6 +111,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: threshold-light
+          cache-on-failure: true
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -129,6 +137,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ci-windows-portable
+          cache-on-failure: true
       # qtn-node depends on Unix-only commonware-runtime I/O (`FileExt` / `preadv2`);
       # qtn-zk, qtn-core, qtn-mpc, and qtn-cli stay portable across Windows.
       - name: Check portable crates
@@ -147,6 +156,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ci-e2e-acme
+          cache-on-failure: true
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -175,6 +185,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ci-clippy
+          cache-on-failure: true
       # Denies all rustc warnings, clippy::correctness, and clippy::suspicious.
       # Style/complexity/perf and `cargo fmt --all --check` can be promoted to
       # blocking after a dedicated formatting & clippy cleanup pass.
@@ -189,6 +200,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ci-docs
+          cache-on-failure: true
       - run: cargo doc --workspace --no-deps
         env:
           RUSTDOCFLAGS: -Dwarnings

@@ -360,7 +360,7 @@ pub fn chain_sample_g_round_transcript(
     Ok(h.finalize().into())
 }
 
-/// Output of advancing [`ObliviousSampleGMachine`] by one round.
+/// Output of advancing [`InteractiveObliviousSampleG`] by one round.
 #[derive(Clone, Debug)]
 pub enum ObliviousSampleGStepOut {
     /// Protocol requires another round; send this message to all peers (with private envelopes routed).
@@ -1899,6 +1899,11 @@ pub fn run_quorum_oblivious_sample_g<R: Rng>(
     }
     let epoch = first.epoch;
     let mpk_digest = *first.mpk.mpk_digest;
+    for &id in &sorted_s {
+        reps.get(&id)
+            .ok_or_else(|| format!("UNKNOWN_VETKD_REPLICA: {id}"))?
+            .ensure_slot_unconsumed_for_session(slot_id, session_id)?;
+    }
     let u_id = hash_identity_to_syndrome_mp12(&mpk_digest, enforced_scope, enforced_identity);
     let f = (sorted_s.len() - 1) / 2;
 
@@ -2112,6 +2117,7 @@ impl InteractiveObliviousSampleG {
         if !sorted_s.contains(&rep.node_id) {
             return Err(format!("REPLICA_NOT_IN_SIGNER_SET: node_id={}", rep.node_id));
         }
+        rep.ensure_slot_unconsumed_for_session(slot_id, session_id)?;
         let slot = rep.load_slot_clone_pub(slot_id)?;
         let epoch = rep.epoch;
         let node_id = rep.node_id;

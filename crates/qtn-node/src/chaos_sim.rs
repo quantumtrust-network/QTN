@@ -1320,15 +1320,25 @@ mod tests {
         let mut cur_height = 0u64;
         let base_ts = 1_750_000_000_000u64;
 
+        // Simplex heights are strictly contiguous (`SIMPLEX_LINKAGE`), so jumping over a
+        // complaint / dispute window seals one empty block per skipped height first.
         let mut exec_block = |chain: &mut qtn_core::chain_kernel::QuantumTrustChain,
                               h: u64,
                               txs: Vec<qtn_core::chain_kernel::SignedPasskeyTx>| {
-            let ts = base_ts + h * SLOT_MS;
-            let ent = seed_bytes(b"L2-LC-ENT|", seed, h);
-            let blk = chain
-                .execute_simplex_block(proposer, h, ts, h, ent, Vec::new(), txs)
-                .unwrap();
-            recorded_blocks.push(blk);
+            let mut seal = |chain: &mut qtn_core::chain_kernel::QuantumTrustChain,
+                            bh: u64,
+                            txs: Vec<qtn_core::chain_kernel::SignedPasskeyTx>| {
+                let ts = base_ts + bh * SLOT_MS;
+                let ent = seed_bytes(b"L2-LC-ENT|", seed, bh);
+                let blk = chain
+                    .execute_simplex_block(proposer, bh, ts, bh, ent, Vec::new(), txs)
+                    .unwrap();
+                recorded_blocks.push(blk);
+            };
+            for gap_h in chain.height.saturating_add(1)..h {
+                seal(chain, gap_h, Vec::new());
+            }
+            seal(chain, h, txs);
         };
 
         // ---------------------------------------------------------------------

@@ -1953,7 +1953,7 @@ fn compact_wal_tombstones_atomic(
 }
 
 /// Strictly loads and validates a replica's append-only WAL tombstones in $O(L)$ linear time,
-/// compacting redundant per-slot lines atomically when line count exceeds [`WAL_COMPACT_MIN_LINES`]
+/// compacting redundant per-slot lines atomically when line count exceeds `WAL_COMPACT_MIN_LINES` (4,096)
 /// (`T10`, `V01`, `TS-09`).
 ///
 /// Distinguishes first-boot missing files (`ErrorKind::NotFound` -> empty sets) from permission,
@@ -3911,6 +3911,17 @@ impl std::fmt::Display for ReplicaRoundError {
     }
 }
 
+/// Extracts the leading `UPPER_SNAKE_CASE` error code from an untrusted remote refusal message,
+/// discarding any free-form text that follows (`None` when the message has no such code).
+fn remote_error_code(msg: &str) -> Option<&str> {
+    let end = msg
+        .find(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
+        .unwrap_or(msg.len());
+    let code = &msg[..end.min(96)];
+    (code.len() >= 3 && code.contains('_') && code.starts_with(|c: char| c.is_ascii_uppercase()))
+        .then_some(code)
+}
+
 /// One replica's answer within a round.
 enum RpcOutcome<T> {
     Answered(T),
@@ -4255,7 +4266,11 @@ impl NetworkedP2pCluster {
                 RpcOutcome::Unreachable => ReplicaFailure::Unreachable,
                 RpcOutcome::MissingBundle => ReplicaFailure::MissingBundle,
                 RpcOutcome::Refused(msg) => {
-                    errors.detail.get_or_insert_with(|| format!("replica #{id}: {msg}"));
+                    // Remote refusal text is untrusted and may echo request material: keep only
+                    // its leading machine-readable error code (e.g. `VETKD_PERTURB_SLOT_ALREADY_CONSUMED`).
+                    if let Some(code) = remote_error_code(&msg) {
+                        errors.detail.get_or_insert_with(|| format!("replica #{id}: {code}"));
+                    }
                     ReplicaFailure::Refused
                 }
                 RpcOutcome::InvalidResponse => ReplicaFailure::InvalidResponse,
@@ -5917,6 +5932,22 @@ mod tests {
         );
         assert_eq!(c.suspected_replicas(), [2, 4, 5].into());
         assert!(!format!("{err:?}").contains("secret"));
+    }
+
+    #[test]
+    fn remote_refusal_detail_keeps_only_the_error_code() {
+        assert_eq!(
+            remote_error_code("VETKD_PERTURB_SLOT_ALREADY_CONSUMED: slot_id=7 secret"),
+            Some("VETKD_PERTURB_SLOT_ALREADY_CONSUMED")
+        );
+        assert_eq!(remote_error_code("secret remote data"), None);
+        assert_eq!(remote_error_code("OK"), None);
+        assert_eq!(remote_error_code(""), None);
+        let c = NetworkedP2pCluster::new(BTreeMap::new(), BTreeMap::new(), [0; ml_dsa_65::SK_LEN]);
+        let err = c
+            .settle_round::<()>(vec![(4, RpcOutcome::Refused("BUNDLE_SPENT: secret".into()))])
+            .unwrap_err();
+        assert_eq!(err.detail.as_deref(), Some("replica #4: BUNDLE_SPENT"));
     }
 
     #[test]

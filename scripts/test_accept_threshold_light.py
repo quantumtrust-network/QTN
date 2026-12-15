@@ -52,7 +52,8 @@ class LightAcceptanceTests(unittest.TestCase):
                 run.return_value = ("QTN PARAMETER CHECKS: ALL CHECKS PASSED" if name == "parameters"
                                     else f"done\nQTN-LIGHT-PASS {name}")
                 light.run_case({"name": name}, binary)
-                self.assertEqual(run.call_args.args[2:], (240, 768))
+                self.assertEqual(run.call_args.args[2:], (light.case_timeout(name), 768))
+                self.assertLessEqual(light.case_timeout(name), 900)
 
     def test_replay_hosted_build_rss_sample(self):
         # Replay the first over-budget sample from job 150644188990 without a real build.
