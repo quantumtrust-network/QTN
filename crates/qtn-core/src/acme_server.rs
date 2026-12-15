@@ -4423,13 +4423,17 @@ pub fn start_gateway_with_config(
         VecDeque::new(),
     );
     chain.next_bundle_id = chain.next_bundle_id.max(min_next_ica_bundle_id);
+    chain.set_local_randao_seed_from_genesis(&genesis_seed);
 
     // Ensure `next_bundle_id` starts strictly past any persisted/WAL-consumed bundle IDs!
     let mut sponsor_accounts: BTreeMap<String, AccountId> = config.sponsor_account_overrides.clone();
     // Wall-clock slot heights on the gateway (a restored snapshot keeps its original genesis).
+    let initial_genesis_ms = unix_now_ms();
     chain.clock = ChainClock::WallClock {
-        genesis_unix_ms: unix_now_ms(),
+        genesis_unix_ms: initial_genesis_ms,
     };
+    chain.genesis_unix_ms = initial_genesis_ms;
+    chain.beacon_window_blocks = crate::chain_kernel::DEFAULT_STRONG_BEACON_WINDOW_BLOCKS;
     let mut prior_snap = prior_snap;
     if let Some(ref mut snap) = prior_snap {
         // Keep the cryptographically verified genesis certificates loaded from `devnet_keys.cbor`;
@@ -4449,10 +4453,27 @@ pub fn start_gateway_with_config(
         }
         chain.next_bundle_id = chain.next_bundle_id.max(min_next_ica_bundle_id);
         if chain.clock == ChainClock::Manual {
+            let g_ms = if chain.genesis_unix_ms > 0 {
+                chain.genesis_unix_ms
+            } else {
+                unix_now_ms()
+            };
             chain.clock = ChainClock::WallClock {
-                genesis_unix_ms: unix_now_ms(),
+                genesis_unix_ms: g_ms,
             };
         }
+        if chain.genesis_unix_ms == 0 {
+            let clock_g = chain.clock.genesis_unix_ms();
+            chain.genesis_unix_ms = if clock_g > 0 {
+                clock_g
+            } else {
+                initial_genesis_ms
+            };
+        }
+        if chain.beacon_window_blocks == 0 {
+            chain.beacon_window_blocks = crate::chain_kernel::DEFAULT_STRONG_BEACON_WINDOW_BLOCKS;
+        }
+        chain.set_local_randao_seed_from_genesis(&genesis_seed);
         for (kid, aid) in &snap.sponsor_accounts {
             sponsor_accounts.entry(kid.clone()).or_insert(*aid);
         }
@@ -5329,12 +5350,21 @@ fn write_http_response(
     extra_headers: &[(&str, String)],
     body: &[u8],
 ) {
+    let has_custom_cc = extra_headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("Cache-Control"));
+    let default_cc = if has_custom_cc {
+        ""
+    } else {
+        "Cache-Control: no-store\r\n"
+    };
     let mut head = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n",
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n{}Connection: close\r\n",
         status_code,
         status_text,
         content_type,
-        body.len()
+        body.len(),
+        default_cc
     );
     for (k, v) in extra_headers {
         let safe_v = v.replace(['\r', '\n'], "");
@@ -6111,6 +6141,9 @@ fn handle_http_connection(
                 "mtcTrackBCa": format!("{}/pki/mtc/track-b/ca.pem", base_url),
                 "chainStatus": format!("{}/chain/status", base_url),
                 "reserveVotes": format!("{}/chain/reserve-votes", base_url),
+                "randomnessLatest": format!("{}/chain/randomness/latest", base_url),
+                "timelockUtcPrefix": format!("{}/chain/timelock/utc/", base_url),
+                "timestampAuthority": format!("{}/pki/tsa/timestamp", base_url),
             }
         }))
         .unwrap();
@@ -6783,17 +6816,27 @@ fn handle_http_connection(
             "treasuryPoolAccount": c.treasury_pool_account,
             "treasuryPoolUqtn": c.accounts.get(&c.treasury_pool_account).map(|a| a.liquid_uqtn).unwrap_or(0),
         });
+        let beacon_json = json!({
+            "fastBeaconHex": hex::encode(c.fast_beacon),
+            "latestStrongBeaconHex": hex::encode(c.latest_strong_beacon),
+            "latestStrongBeaconRound": c.latest_strong_beacon_round,
+            "beaconWindowBlocks": c.beacon_window_blocks,
+            "pendingBeaconSeedsInBuffer": c.beacon_buffer.len(),
+            "archivedBeaconNamespaceEntries": c.beacon_entries.len(),
+        });
+        let clock_json = json!({
+            "mode": if c.clock == ChainClock::Manual { "manual" } else { "wall-clock" },
+            "genesisUnixMs": if c.genesis_unix_ms > 0 { c.genesis_unix_ms } else { c.clock.genesis_unix_ms() },
+            "slotMs": SLOT_MS,
+            "currentSlot": c.clock.slot_at(unix_now_ms()),
+            "lastBlockTimestampMs": c.last_block_timestamp_ms,
+        });
         let body = serde_json::to_vec_pretty(&json!({
             "version": "0.5.0-devnet-prototype",
             "chainId": c.chain_id,
             "height": c.height,
-            "clock": {
-                "mode": if c.clock == ChainClock::Manual { "manual" } else { "wall-clock" },
-                "genesisUnixMs": c.clock.genesis_unix_ms(),
-                "slotMs": SLOT_MS,
-                "currentSlot": c.clock.slot_at(unix_now_ms()),
-                "lastBlockTimestampMs": c.last_block_timestamp_ms,
-            },
+            "clock": clock_json,
+            "beacon": beacon_json,
             "consensusPkDigestHex": hex::encode(c.fast_consensus.pk.digest()),
             "smtCtRootHex": hex::encode(c.cert_registry.root()),
             "ctMmbRootHex": hex::encode(c.cert_registry.root()),
@@ -6885,6 +6928,228 @@ fn handle_http_connection(
         };
         let bytes = serde_json::to_vec_pretty(&body).unwrap();
         write_http_response(&mut stream, code, reason, "application/json", &[], &bytes);
+        return;
+    }
+
+    // Public PQ-drand randomness beacon endpoints (`QTN-BFT-CLOCK-BEACON-V1` §4.1).
+    if req.method == "GET" && req.path == "/chain/randomness/latest" {
+        let st = shared_state.lock().unwrap();
+        let c = &st.chain;
+        let (code, reason, body) = match state_proof_json(c, &crate::state_delta::global_state_key())
+        {
+            Ok(mut bundle) => {
+                bundle["beaconKind"] = json!("latest");
+                bundle["chainId"] = json!(c.chain_id);
+                bundle["height"] = json!(c.height);
+                bundle["timestampUnixMs"] = json!(c.last_block_timestamp_ms);
+                bundle["fastBeaconHex"] = json!(hex::encode(c.fast_beacon));
+                bundle["latestStrongBeaconHex"] = json!(hex::encode(c.latest_strong_beacon));
+                bundle["strongBeaconRound"] = json!(c.latest_strong_beacon_round);
+                bundle["beaconWindowBlocks"] = json!(c.beacon_window_blocks);
+                (200, "OK", bundle)
+            }
+            Err((409, e)) => (409, "Conflict", json!({ "error": e })),
+            Err((code, e)) => (code, "Internal Server Error", json!({ "error": e })),
+        };
+        let bytes = serde_json::to_vec_pretty(&body).unwrap();
+        write_http_response(&mut stream, code, reason, "application/json", &[], &bytes);
+        return;
+    }
+
+    if req.method == "GET" && req.path.starts_with("/chain/randomness/round/") {
+        let round_str = req
+            .path
+            .strip_prefix("/chain/randomness/round/")
+            .unwrap_or("");
+        let Ok(round) = round_str.parse::<u64>().ok().filter(|r| *r > 0).ok_or(()) else {
+            let body =
+                serde_json::to_vec_pretty(&json!({ "error": "round must be a positive integer" }))
+                    .unwrap();
+            write_http_response(&mut stream, 400, "Bad Request", "application/json", &[], &body);
+            return;
+        };
+        let st = shared_state.lock().unwrap();
+        let c = &st.chain;
+        let round_key = crate::state_delta::beacon_round_state_key(round);
+        let Some(crate::state_delta::BeaconNamespaceEntry::StrongBeacon { strong_beacon }) =
+            c.beacon_entries.get(&round_key)
+        else {
+            let body = serde_json::to_vec_pretty(&json!({
+                "error": format!("StrongBeacon round {} not yet resolved", round),
+                "latestStrongBeaconRound": c.latest_strong_beacon_round,
+            }))
+            .unwrap();
+            write_http_response(&mut stream, 404, "Not Found", "application/json", &[], &body);
+            return;
+        };
+        let (code, reason, body) = match state_proof_json(c, &round_key) {
+            Ok(mut bundle) => {
+                bundle["beaconKind"] = json!("round");
+                bundle["chainId"] = json!(c.chain_id);
+                bundle["strongBeaconRound"] = json!(strong_beacon.round);
+                bundle["targetHeight"] = json!(strong_beacon.target_height);
+                bundle["resolvedHeight"] = json!(strong_beacon.resolved_height);
+                bundle["resolvedTimestampUnixMs"] = json!(strong_beacon.resolved_timestamp_unix_ms);
+                bundle["strongBeaconHex"] = json!(hex::encode(*strong_beacon.beacon_output));
+                bundle["contributorCount"] = json!(strong_beacon.contributor_count);
+                bundle["slashedCount"] = json!(strong_beacon.slashed_contributors.len());
+                bundle["slashedContributors"] = json!(strong_beacon.slashed_contributors);
+                bundle["skDigestHex"] = json!(hex::encode(*strong_beacon.sk_digest));
+                (200, "OK", bundle)
+            }
+            Err((409, e)) => (409, "Conflict", json!({ "error": e })),
+            Err((code, e)) => (code, "Internal Server Error", json!({ "error": e })),
+        };
+        let bytes = serde_json::to_vec_pretty(&body).unwrap();
+        write_http_response(&mut stream, code, reason, "application/json", &[], &bytes);
+        return;
+    }
+
+    if req.method == "GET" && req.path.starts_with("/chain/randomness/") {
+        let h_str = req.path.strip_prefix("/chain/randomness/").unwrap_or("");
+        let Ok(target_h) = h_str.parse::<u64>().ok().filter(|h| *h > 0).ok_or(()) else {
+            let body =
+                serde_json::to_vec_pretty(&json!({ "error": "height must be a positive integer" }))
+                    .unwrap();
+            write_http_response(&mut stream, 400, "Bad Request", "application/json", &[], &body);
+            return;
+        };
+        let st = shared_state.lock().unwrap();
+        let c = &st.chain;
+        let Some(blk) = c.finalized_chain.iter().find(|b| b.height == target_h) else {
+            let body = serde_json::to_vec_pretty(&json!({
+                "error": format!("finalized block #{} not found", target_h),
+                "currentHeight": c.height,
+            }))
+            .unwrap();
+            write_http_response(&mut stream, 404, "Not Found", "application/json", &[], &body);
+            return;
+        };
+        let sig_cbor = cbor2::to_canonical_vec(&blk.fast_plane_finality_sig).unwrap_or_default();
+        let pk_cbor = cbor2::to_canonical_vec(&c.fast_consensus.pk).unwrap_or_default();
+        let block_json = finalized_block_proof_header_json(blk);
+        let mut bundle = json!({
+            "proofFormat": "standalone-v8",
+            "beaconKind": "height",
+            "chainId": c.chain_id,
+            "height": blk.height,
+            "timestampUnixMs": blk.timestamp_unix_ms,
+            "fastBeaconHex": hex::encode(blk.block_entropy),
+            "randaoRevealHex": hex::encode(*blk.pos_seal.randao_reveal),
+            "nextRandaoCommitHex": hex::encode(*blk.pos_seal.next_randao_commit),
+            "latestStrongBeaconHex": hex::encode(c.latest_strong_beacon),
+            "strongBeaconRound": c.latest_strong_beacon_round,
+            "block": block_json,
+            "finalitySignatureCborHex": hex::encode(sig_cbor),
+            "consensusPublicKeyCborHex": hex::encode(pk_cbor),
+            "consensusPkDigestHex": hex::encode(c.fast_consensus.pk.digest()),
+        });
+        if blk.height == c.height {
+            if let Ok(tip_proof) = state_proof_json(c, &crate::state_delta::global_state_key()) {
+                bundle["stateKeyHex"] = tip_proof["stateKeyHex"].clone();
+                bundle["stateProofCborHex"] = tip_proof["stateProofCborHex"].clone();
+            }
+        }
+        let bytes = serde_json::to_vec_pretty(&bundle).unwrap();
+        write_http_response(&mut stream, 200, "OK", "application/json", &[], &bytes);
+        return;
+    }
+
+    // Public PQ UTC Timelock release endpoint (`QTN-BFT-CLOCK-BEACON-V1` §4.2).
+    if req.method == "GET"
+        && (req.path.starts_with("/chain/timelock/utc/") || req.path.starts_with("/chain/timelock/"))
+    {
+        let raw_secs = req
+            .path
+            .strip_prefix("/chain/timelock/utc/")
+            .or_else(|| req.path.strip_prefix("/chain/timelock/"))
+            .unwrap_or("");
+        let Ok(unlock_unix_secs) = raw_secs.parse::<u64>() else {
+            let body = serde_json::to_vec_pretty(&json!({
+                "error": "unlock_unix_secs must be an unsigned integer"
+            }))
+            .unwrap();
+            write_http_response(&mut stream, 400, "Bad Request", "application/json", &[], &body);
+            return;
+        };
+        let st = shared_state.lock().unwrap();
+        let c = &st.chain;
+        let tl_key = crate::state_delta::timelock_utc_state_key(unlock_unix_secs);
+        if let Some(crate::state_delta::BeaconNamespaceEntry::PublicTimelockKey { timelock_key }) =
+            c.beacon_entries.get(&tl_key)
+        {
+            let wants_cbor = req.query.get("format").is_some_and(|f| f == "cbor")
+                || req
+                    .headers
+                    .get("accept")
+                    .is_some_and(|a| a.contains("application/cbor"));
+            let cache_hdr = [(
+                "Cache-Control",
+                "public, max-age=31536000, immutable".to_string(),
+            )];
+            if wants_cbor {
+                write_http_response(
+                    &mut stream,
+                    200,
+                    "OK",
+                    "application/cbor",
+                    &cache_hdr,
+                    &timelock_key.packed_sk_cbor,
+                );
+                return;
+            }
+            let enforced_scope = VetKdIdentityScope::TimeLockUnixSec { unlock_unix_secs }
+                .canonical_scope_for_chain(&c.chain_id);
+            let mut body = state_proof_json(c, &tl_key).unwrap_or_else(|_| json!({}));
+            body["status"] = json!("unlocked");
+            body["unlockUnixSecs"] = json!(unlock_unix_secs);
+            body["extractedHeight"] = json!(timelock_key.resolved_height);
+            body["extractedTimestampUnixMs"] = json!(timelock_key.resolved_timestamp_unix_ms);
+            body["mpkDigestHex"] = json!(hex::encode(*timelock_key.mpk_digest));
+            body["enforcedScope"] = json!(enforced_scope);
+            body["identity"] = json!(crate::pq_vetkd::DEFAULT_PUBLIC_TIMELOCK_IDENTITY);
+            body["packedSkBytes"] = json!(timelock_key.packed_sk_cbor.len());
+            body["packedSkCborHex"] = json!(hex::encode(&timelock_key.packed_sk_cbor));
+            let bytes = serde_json::to_vec_pretty(&body).unwrap();
+            write_http_response(
+                &mut stream,
+                200,
+                "OK",
+                "application/json",
+                &cache_hdr,
+                &bytes,
+            );
+            return;
+        }
+        let now_ms = crate::clock::unix_now_ms().max(c.last_block_timestamp_ms);
+        let now_secs = now_ms / 1_000;
+        if now_secs < unlock_unix_secs {
+            let retry_after = unlock_unix_secs - now_secs;
+            let body = serde_json::to_vec_pretty(&json!({
+                "status": "locked",
+                "unlockUnixSecs": unlock_unix_secs,
+                "bftTimestampUnixMs": now_ms,
+                "retryAfterSecs": retry_after,
+            }))
+            .unwrap();
+            write_http_response(
+                &mut stream,
+                425,
+                "Too Early",
+                "application/json",
+                &[("Retry-After", retry_after.to_string())],
+                &body,
+            );
+            return;
+        }
+        let body = serde_json::to_vec_pretty(&json!({
+            "status": "awaiting_extraction",
+            "unlockUnixSecs": unlock_unix_secs,
+            "bftTimestampUnixMs": now_ms,
+            "detail": "timelock UTC reached; extract once via POST /pki/vetkd/derive with public tpk to archive permanently",
+        }))
+        .unwrap();
+        write_http_response(&mut stream, 404, "Not Found", "application/json", &[], &body);
         return;
     }
 
@@ -7542,9 +7807,15 @@ fn handle_http_connection(
                 send_acme_problem(&mut stream, &mut st, 400, "urn:ietf:params:acme:error:malformed", "bad vetkd derive json");
                 return;
             };
-            if let Err(e) = validate_vetkd_identity_suffix(&vreq.identity_suffix) {
-                send_acme_problem(&mut stream, &mut st, 403, "urn:ietf:params:acme:error:unauthorized", &e);
-                return;
+            let allow_empty_tl = matches!(
+                vreq.scope,
+                Some(VetKdIdentityScope::TimeLockUnixSec { .. })
+            ) && vreq.identity_suffix.is_empty();
+            if !allow_empty_tl {
+                if let Err(e) = validate_vetkd_identity_suffix(&vreq.identity_suffix) {
+                    send_acme_problem(&mut stream, &mut st, 403, "urn:ietf:params:acme:error:unauthorized", &e);
+                    return;
+                }
             }
             let (scope, bound_id) = match &vreq.scope {
                 None => (
@@ -7610,11 +7881,63 @@ fn handle_http_connection(
                                 return;
                             }
                         }
+                        VetKdIdentityScope::TimeLockUnixSec { unlock_unix_secs } => {
+                            let now_ms = crate::clock::unix_now_ms()
+                                .max(st.chain.last_block_timestamp_ms);
+                            let now_secs = now_ms / 1_000;
+                            if now_secs < *unlock_unix_secs {
+                                let retry_after = unlock_unix_secs - now_secs;
+                                let fresh_nonce = st.issue_nonce();
+                                let detail = format!(
+                                    "TIMELOCK_LOCKED: current BFT UTC {} < required unlock_unix_secs {}",
+                                    now_secs, unlock_unix_secs
+                                );
+                                let body = serde_json::to_vec_pretty(&json!({
+                                    "type": "urn:ietf:params:acme:error:unauthorized",
+                                    "detail": detail,
+                                    "status": 425,
+                                    "bft_timestamp_unix_ms": now_ms,
+                                    "unlock_unix_secs": unlock_unix_secs,
+                                    "retry_after_secs": retry_after,
+                                }))
+                                .unwrap();
+                                write_http_response(
+                                    &mut stream,
+                                    425,
+                                    "Too Early",
+                                    "application/problem+json",
+                                    &[
+                                        ("Replay-Nonce", fresh_nonce),
+                                        ("Retry-After", retry_after.to_string()),
+                                    ],
+                                    &body,
+                                );
+                                return;
+                            }
+                        }
+                        VetKdIdentityScope::BeaconRound { .. } => {
+                            send_acme_problem(
+                                &mut stream,
+                                &mut st,
+                                403,
+                                "urn:ietf:params:acme:error:unauthorized",
+                                "VETKD_RESERVED_BEACON_SCOPE: BeaconRound keys are extracted exclusively by L1 StrongBeacon consensus",
+                            );
+                            return;
+                        }
                     }
-                    (
-                        sc.canonical_scope_for_chain(&st.chain.chain_id),
-                        vreq.identity_suffix.clone(),
-                    )
+                let bound_identity = match sc {
+                    VetKdIdentityScope::TimeLockUnixSec { .. }
+                        if vreq.identity_suffix.is_empty() =>
+                    {
+                        crate::pq_vetkd::DEFAULT_PUBLIC_TIMELOCK_IDENTITY.to_string()
+                    }
+                    _ => vreq.identity_suffix.clone(),
+                };
+                (
+                    sc.canonical_scope_for_chain(&st.chain.chain_id),
+                    bound_identity,
+                )
                 }
             };
             let val_res = match &vreq.ciphertext {
@@ -7696,6 +8019,45 @@ fn handle_http_connection(
         vetkd_guard.release_locked(&mut st);
         match agg_res {
             Ok(agg) => {
+                let mut ops = Vec::new();
+                let mut pinned_height = None;
+                if let Some(VetKdIdentityScope::TimeLockUnixSec { unlock_unix_secs }) = &vreq.scope
+                {
+                    if enforced_identity.is_empty()
+                        || enforced_identity == crate::pq_vetkd::DEFAULT_PUBLIC_TIMELOCK_IDENTITY
+                    {
+                        let (pub_tpk, pub_tsk) = crate::pq_vetkd::derive_public_transport_keypair(
+                            &st.chain.chain_id,
+                            &enforced_scope,
+                            &enforced_identity,
+                        );
+                        if vreq.transport_public_key == pub_tpk {
+                            if let Ok(next_h) = st.chain.next_block_height() {
+                                if let Ok(sk_tl) =
+                                    crate::pq_vetkd::client_recover_and_verify_identity_key(
+                                        &st.chain.vetkd_mpk,
+                                        &pub_tsk,
+                                        &enforced_scope,
+                                        &enforced_identity,
+                                        &agg,
+                                    )
+                                {
+                                    if let Ok(packed_cbor) = sk_tl.to_compact_cbor_bytes() {
+                                        let now_ms = crate::clock::unix_now_ms()
+                                            .max(st.chain.last_block_timestamp_ms);
+                                        pinned_height = Some(next_h);
+                                        ops.push(SystemOp::ArchivePublicTimelockKey {
+                                            unlock_unix_secs: *unlock_unix_secs,
+                                            height: next_h,
+                                            timestamp_unix_ms: now_ms,
+                                            packed_sk_cbor: ByteBuf::from(packed_cbor),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 let sponsor = st.resolve_sponsor(&acct);
                 if let Err(e) = st.chain.settle_gateway_operation(
                     GATEWAY_PROPOSER_ACCOUNT,
@@ -7704,7 +8066,8 @@ fn handle_http_connection(
                         sponsor,
                         gas_cost: GAS_COST_PQ_VETKD,
                         note: format!("vetkd-derive:{}", vreq.identity_suffix),
-                        ..Default::default()
+                        ops,
+                        at_height: pinned_height,
                     },
                 ) {
                     let (code, kind) = gateway_op_problem(&e);
@@ -7732,6 +8095,130 @@ fn handle_http_connection(
                 send_acme_problem(&mut stream, &mut st, 403, "urn:ietf:params:acme:error:unauthorized", &e);
             }
         }
+        return;
+    }
+
+    // Post-Quantum Trusted Timestamp Authority (`QTN-BFT-CLOCK-BEACON-V1` §4.3).
+    if req.method == "POST" && req.path == "/pki/tsa/timestamp" {
+        let mut st = shared_state.lock().unwrap();
+        let (caller, payload) = match verify_acme_jws(&mut st, &req.path, &req.body, false) {
+            Ok(v) => v,
+            Err((c, t, d)) => {
+                send_acme_problem(&mut stream, &mut st, c, &t, &d);
+                return;
+            }
+        };
+        let VerifiedJwsCaller::ExistingAccount(acct) = caller else {
+            return;
+        };
+        let Ok(p_json) = serde_json::from_slice::<Value>(&payload) else {
+            send_acme_problem(
+                &mut stream,
+                &mut st,
+                400,
+                "urn:ietf:params:acme:error:malformed",
+                "bad /pki/tsa/timestamp JSON payload",
+            );
+            return;
+        };
+        let raw_hex = p_json
+            .get("digestHex")
+            .or_else(|| p_json.get("digest_hex"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let Ok(digest) = hex::decode(raw_hex.trim())
+            .ok()
+            .and_then(|b| <[u8; 32]>::try_from(b).ok())
+            .ok_or(())
+        else {
+            send_acme_problem(
+                &mut stream,
+                &mut st,
+                400,
+                "urn:ietf:params:acme:error:malformed",
+                "digestHex must be 32 bytes (64 hex chars)",
+            );
+            return;
+        };
+        let tsa_key = crate::state_delta::tsa_digest_state_key(&digest);
+        if st.chain.beacon_entries.contains_key(&tsa_key) {
+            send_acme_problem(
+                &mut stream,
+                &mut st,
+                409,
+                "urn:ietf:params:acme:error:malformed",
+                "TSA_DIGEST_ALREADY_ANCHORED: digest has already been timestamped on-chain",
+            );
+            return;
+        }
+        let target_height = match st.chain.next_block_height() {
+            Ok(h) => h,
+            Err(e) => {
+                let (code, kind) = gateway_op_problem(&e);
+                send_acme_problem(&mut stream, &mut st, code, kind, &e);
+                return;
+            }
+        };
+        let anchor_ts_ms =
+            crate::clock::unix_now_ms().max(st.chain.last_block_timestamp_ms.saturating_add(1));
+        let pre_fast_beacon = st.chain.fast_beacon;
+        let pre_strong_beacon = st.chain.latest_strong_beacon;
+        let sponsor = st.resolve_sponsor(&acct);
+        if let Err(e) = st.chain.settle_gateway_operation(
+            GATEWAY_PROPOSER_ACCOUNT,
+            GatewayOperation {
+                payer_account: acct.account_id,
+                sponsor,
+                gas_cost: GAS_COST_LIGHT_STATE,
+                note: format!("tsa-anchor:{}", &hex::encode(digest)[..16]),
+                ops: vec![SystemOp::AnchorTimestampDigest {
+                    digest: ByteArray::new(digest),
+                    height: target_height,
+                    timestamp_unix_ms: anchor_ts_ms,
+                    owner: acct.account_id,
+                }],
+                at_height: Some(target_height),
+            },
+        ) {
+            let (code, kind) = gateway_op_problem(&e);
+            send_acme_problem(&mut stream, &mut st, code, kind, &e);
+            return;
+        }
+        let ch = st.chain.height;
+        let cr = st.chain.v8_state_root();
+        st.certify_smt_root(ch, cr);
+        st.sync_block_header_snapshot();
+        st.persist_snapshot();
+        let mut token = match state_proof_json(&st.chain, &tsa_key) {
+            Ok(v) => v,
+            Err((c, e)) => {
+                send_acme_problem(
+                    &mut stream,
+                    &mut st,
+                    c,
+                    "urn:ietf:params:acme:error:serverInternal",
+                    &e,
+                );
+                return;
+            }
+        };
+        token["status"] = json!("anchored");
+        token["digestHex"] = json!(hex::encode(digest));
+        token["submitter"] = json!(acct.account_id.to_string());
+        token["anchoredHeight"] = json!(target_height);
+        token["anchoredTimestampUnixMs"] = json!(anchor_ts_ms);
+        token["fastBeaconHex"] = json!(hex::encode(pre_fast_beacon));
+        token["latestStrongBeaconHex"] = json!(hex::encode(pre_strong_beacon));
+        let nonce = st.issue_nonce();
+        let body = serde_json::to_vec_pretty(&token).unwrap();
+        write_http_response(
+            &mut stream,
+            200,
+            "OK",
+            "application/json",
+            &[("Replay-Nonce", nonce)],
+            &body,
+        );
         return;
     }
 
@@ -8617,7 +9104,23 @@ fn handle_http_connection(
             let expected_account = acct.account_id;
             let expected_thumbprint = acct.thumbprint.clone();
             let ka = format!("{}.{}", authz.token, acct.thumbprint);
-            let attestor_pks = st.chain.dacme_attestor_pks.clone();
+            let candidate_ids: Vec<NodeId> = st.chain.dacme_attestor_pks.keys().copied().collect();
+            let subset_cap = candidate_ids
+                .len()
+                .min(13usize.max(st.chain.dacme_quorum().saturating_add(4)));
+            let selected_ids = crate::chain_kernel::select_dacme_attestor_subset(
+                &candidate_ids,
+                subset_cap,
+                &st.chain.chain_id,
+                st.chain.height,
+                &st.chain.fast_beacon,
+                &st.chain.latest_strong_beacon,
+                authz.domain.as_bytes(),
+            );
+            let attestor_pks: BTreeMap<NodeId, [u8; PK_BYTES]> = selected_ids
+                .into_iter()
+                .filter_map(|id| st.chain.dacme_attestor_pks.get(&id).map(|pk| (id, *pk)))
+                .collect();
             let task = if ctype == "dns-01" {
                 let Some(resolver_addr) = st.config.dns_resolver.clone() else {
                     send_acme_problem(

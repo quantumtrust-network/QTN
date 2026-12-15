@@ -33,6 +33,7 @@ use crate::pq_vetkd::{
 };
 use crate::rewards::StakingRewardLedger;
 use crate::shamir::NodeId;
+use crate::state_delta::{BeaconNamespaceEntry, BeaconSeedCommitmentRecord};
 use crate::storage::DevnetKeystoreFile;
 use crate::system_ops::SystemOp;
 use crate::x509::{from_pem, to_pem};
@@ -93,6 +94,10 @@ fn is_zero_u64(value: &u64) -> bool {
 
 fn is_empty_bytes(value: &ByteBuf) -> bool {
     value.is_empty()
+}
+
+fn is_zero_bytes32(value: &Bytes32) -> bool {
+    **value == [0u8; 32]
 }
 
 fn decode_hex_array<const N: usize>(s: &str, field: &str) -> Result<ByteArray<N>, String> {
@@ -254,6 +259,15 @@ pub struct AccountStateRepr {
     #[cbor(key = 14)]
     #[serde(default, skip_serializing_if = "is_false")]
     pub is_l2_signer: bool,
+    #[cbor(key = 24)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub randao_nonce: u64,
+    #[cbor(key = 25)]
+    #[serde(default, skip_serializing_if = "is_zero_bytes32")]
+    pub randao_commit: Bytes32,
+    #[cbor(key = 26)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub unbond_unlock_unix_ms: u64,
 }
 
 impl AccountStateRepr {
@@ -277,6 +291,9 @@ impl AccountStateRepr {
             received_gas: acct.received_gas,
             guardian_account: acct.guardian_account,
             is_l2_signer: acct.is_l2_signer,
+            randao_nonce: acct.randao_nonce,
+            randao_commit: acct.randao_commit,
+            unbond_unlock_unix_ms: acct.unbond_unlock_unix_ms,
         }
     }
 
@@ -301,6 +318,9 @@ impl AccountStateRepr {
             received_gas: self.received_gas,
             guardian_account: self.guardian_account,
             is_l2_signer: self.is_l2_signer,
+            randao_nonce: self.randao_nonce,
+            randao_commit: self.randao_commit,
+            unbond_unlock_unix_ms: self.unbond_unlock_unix_ms,
         })
     }
 }
@@ -1113,6 +1133,9 @@ pub struct GasRateStateRepr {
     pub reserve_epoch: u64,
     #[cbor(key = 7)]
     pub reserve_rate_uqtn: u64,
+    #[cbor(key = 8)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub window_open_height: u64,
 }
 
 impl StableCodec for GasRateState {
@@ -1127,6 +1150,7 @@ impl StableCodec for GasRateState {
             window_gas_consumed: self.window_gas_consumed,
             reserve_epoch: self.reserve_epoch,
             reserve_rate_uqtn: self.reserve_rate_uqtn,
+            window_open_height: self.window_open_height,
         })
     }
 
@@ -1139,6 +1163,7 @@ impl StableCodec for GasRateState {
             window_gas_consumed: repr.window_gas_consumed,
             reserve_epoch: repr.reserve_epoch,
             reserve_rate_uqtn: repr.reserve_rate_uqtn,
+            window_open_height: repr.window_open_height,
         })
     }
 }
@@ -1275,6 +1300,27 @@ pub struct ChainLedgerSnapshotRepr {
     #[cbor(key = 31)]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub processed_fraud_proofs: Vec<(ThresholdKeySlot, u64, u32, AccountId)>,
+    #[cbor(key = 34)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub genesis_unix_ms: u64,
+    #[cbor(key = 35)]
+    #[serde(default, skip_serializing_if = "is_zero_bytes32")]
+    pub fast_beacon: Bytes32,
+    #[cbor(key = 36)]
+    #[serde(default, skip_serializing_if = "is_zero_bytes32")]
+    pub latest_strong_beacon: Bytes32,
+    #[cbor(key = 37)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub latest_strong_beacon_round: u64,
+    #[cbor(key = 38)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub beacon_window_blocks: u64,
+    #[cbor(key = 39)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub beacon_buffer: Vec<BeaconSeedCommitmentRecord>,
+    #[cbor(key = 40)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub beacon_entries: Vec<BeaconNamespaceEntry>,
 }
 
 impl StableCodec for ChainLedgerSnapshot {
@@ -1331,6 +1377,13 @@ impl StableCodec for ChainLedgerSnapshot {
             l2_signers: self.l2_signers.iter().cloned().collect(),
             committee_epochs: self.committee_epochs.iter().cloned().collect(),
             processed_fraud_proofs: self.processed_fraud_proofs.clone(),
+            genesis_unix_ms: self.genesis_unix_ms,
+            fast_beacon: self.fast_beacon,
+            latest_strong_beacon: self.latest_strong_beacon,
+            latest_strong_beacon_round: self.latest_strong_beacon_round,
+            beacon_window_blocks: self.beacon_window_blocks,
+            beacon_buffer: self.beacon_buffer.clone(),
+            beacon_entries: self.beacon_entries.clone(),
         })
     }
 
@@ -1385,6 +1438,13 @@ impl StableCodec for ChainLedgerSnapshot {
             l2_signers: repr.l2_signers.into_iter().collect(),
             committee_epochs: repr.committee_epochs.into_iter().collect(),
             processed_fraud_proofs: repr.processed_fraud_proofs,
+            genesis_unix_ms: repr.genesis_unix_ms,
+            fast_beacon: repr.fast_beacon,
+            latest_strong_beacon: repr.latest_strong_beacon,
+            latest_strong_beacon_round: repr.latest_strong_beacon_round,
+            beacon_window_blocks: repr.beacon_window_blocks,
+            beacon_buffer: repr.beacon_buffer,
+            beacon_entries: repr.beacon_entries,
         })
     }
 }

@@ -227,12 +227,17 @@ def run(directory):
     l2_out = json.loads(
         subprocess.check_output([example, "live-l2", str(l2_dir)], env=env, text=True, timeout=300)
     )
-    assert l2_out["status"] == "ok" and l2_out["call_id"] == 2
+    assert l2_out["status"] == "ok" and {l2_out["call_id"], l2_out["strong_beacon_call_id"]} == {2, 3}
     assert l2_out["reselected_signers"] == [1, 2, 3, 4, 5, 6, 7, 8, 10]
     assert l2_out["wal_consumed_worker_1"] == 2
+    assert l2_out["wal_consumed_worker_1_final"] == 3
+    assert l2_out["strong_beacon_round"] == 1 and len(l2_out["strong_beacon_hex"]) == 64
+    assert l2_out["strong_beacon_contributors"] >= 1 and l2_out["strong_beacon_slashed"] == 1
+    assert l2_out["beacon_buffer_remaining"] == 0
     assert l2_out["plaintext"] == "live-l2-e2e-ok"
-    print(f"Stage 2: Signed-genesis active L2 workers finalized VetKdDerived at height {l2_out['anchor_height']} "
-          f"(worker restart WAL consumed={l2_out['wal_consumed_worker_1']}, reselected={l2_out['reselected_signers']}).")
+    print(f"Stage 2: Signed-genesis active L2 workers finalized VetKdDerived + StrongBeacon_1 "
+          f"(contributors={l2_out['strong_beacon_contributors']}, slashed={l2_out['strong_beacon_slashed']}, "
+          f"WAL consumed={l2_out['wal_consumed_worker_1_final']}, reselected={l2_out['reselected_signers']}).")
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 # `PQ-vetKD`：后量子门限密钥派生与离线身份加密指南（通俗读本）
 
-> **语言**: [English](pq-vetkd.md) | 简体中文 · **关联文档**: [技术白皮书](whitepaper.zh-CN.md) · [门限签名 ML-DSA-65 指南](threshold-mldsa65.zh-CN.md) · [MTC 证书指南](merkle-tree-certificates.zh-CN.md) · [协议蓝图](blueprint.zh-CN.md) · [AccountId 规范](account-id-design.zh-CN.md) · [用户与开发者指南](user-guide.zh-CN.md)
+> **语言**: [English](pq-vetkd.md) | 简体中文 · **关联文档**: [技术白皮书](whitepaper.zh-CN.md) · [门限签名 ML-DSA-65 指南](threshold-mldsa65.zh-CN.md) · [MTC 证书指南](merkle-tree-certificates.zh-CN.md) · [可信时间与随机信标指南](trusted-time-and-randomness-beacon.zh-CN.md) · [协议蓝图](blueprint.zh-CN.md) · [AccountId 规范](account-id-design.zh-CN.md) · [用户与开发者指南](user-guide.zh-CN.md)
 
 本文面向应用开发者与普通技术读者，通俗讲解 QuantumTrust Network 的 **`PQ-vetKD`**（*Post-Quantum Verifiably Encrypted Threshold Key Derivation*，后量子可验证加密门限密钥派生）子系统：它解决了什么真实痛点、为什么连参与计算的节点都偷看不到你的密钥，以及如何在应用里直接使用它。
 
@@ -25,15 +25,17 @@
 
 ---
 
-## 2. 三大原生授权作用域（`VetKdIdentityScope`）
+## 2. 五大原生授权作用域（`VetKdIdentityScope`）
 
-在 `qtn-core` 中，所有 `PQ-vetKD` 身份都归属于三类强类型链上策略作用域之一（`crates/qtn-core/src/pq_vetkd.rs`）：
+在 `qtn-core` 中，所有 `PQ-vetKD` 身份都归属于五类强类型链上策略作用域之一（`crates/qtn-core/src/pq_vetkd.rs`）：
 
 | 作用域类型 | 规范身份前缀 | 谁可以加密？ | 谁有权提取解密密钥？ | 典型应用场景 |
 | :--- | :--- | :--- | :--- | :--- |
 | **`AccountPrivate`（账户私有域）** | `"self:<AccountId>"` + `sub_identity` | 任何持有 `MPK` 的离线客户端（通常是用户自己的多台设备） | **仅限账户主人 `owner`**（凭 Passkey `COSE_Sign1` 签名授权；支持守护人社交恢复后找回） | Passkey 可恢复的加密云盘、跨设备端到端加密数据库密钥、确定性应用子密钥 |
 | **`VerifiedDomain`（已核验域名 / 智能体域）** | `"dacme:<identity_uri>"` | 任何持有 `MPK`、知道目标域名或智能体 URI 的发送方 | **仅限通过 `dACME` 多视角 DNS / `IdentityRegistry` 证明拥有该域名或 URI 控制权的账户** | 在服务器或 AI 智能体（`agent://...`、`https://...`）首次启动前向其安全投递启动机密 |
-| **`TimeLock`（区块时间锁域）** | `"timelock:<unlock_height>"` + `sub_identity` | 任何持有 `MPK` 的离线发送方 | 在 `height < unlock_height` 前**全宇宙无人可提取**；到达高度后**任何人均可免许可提取** | 密封招投标与盲拍、定时漏洞披露、抗 MEV 加密交易池、数字遗产/失联开关 |
+| **`TimeLock`（区块高度时间锁域）** | `"timelock:<unlock_height>"` + `sub_identity` | 任何持有 `MPK` 的离线发送方 | 在 `height < unlock_height` 前**全宇宙无人可提取**；到达高度后**任何人均可免许可提取** | 按区块高度解锁的密封竞价、定时披露、失联开关 |
+| **`TimeLockUnixSec`（UTC 物理时间锁域）** | `"pub:vetkd::timelock_utc:<secs>"` + `sub_identity` | 任何持有 `MPK` 的离线发送方（指向任意未来 Unix UTC 秒级时间戳，`0 Gas`） | 在 BFT 终局时钟达到 `unlock_unix_secs * 1000` 前返回 `HTTP 425 Too Early`；到点后**任何人可免许可提取**（配合 `--public-tpk` 提取一次后将以 `29,568 B` 22-bit 紧凑编码永久归档入 `NS_BEACON`，后续全网通过 `GET /chain/timelock/utc/{secs}` `Cache-Control: immutable` 免费拉取离线解密） | 后量子 `tlock`、定时安全漏洞/新闻解禁、密封治理投票、UTC 定时揭盲 |
+| **`BeaconRound`（共识强信标保留域）** | `"sys:vetkd::beacon:<round>"`（`beacon-v1`） | L1 验证者向 `NS_BEACON_BUF` 提交加密 32 B 随机熵种子 | **仅限共识内核自动触发（`0 Gas`）**，采用确定性公开传输密钥对 `tpk_pub`（`derive_public_transport_keypair`）；外部用户交易直接拒绝（`VETKD_RESERVED_BEACON_SCOPE`） | 零偏置、跨签名子集结果恒定一致的后量子强随机信标（`StrongBeacon`） |
 
 ---
 
@@ -96,9 +98,9 @@ QuantumTrust 用**“稠密三元传输公钥盲化 + 乐观代数自检 + 争�
 接收方拿到聚合密文并用本地私钥 `tsk` 解开盲盒得到 $\mathbf{sk}_{\mathsf{id}}$ 后，**完全不需要信任网关或聚合节点**，只需在本地花几微秒检查代数等式与欧氏/无穷范数安全界：
 
 1. **代数精确吻合**：$[A_0 \mid B] \cdot \mathbf{sk}_{\mathsf{id}} \equiv \mathbf{u}_{\mathsf{id}} \pmod Q$
-2. **校准短范数安全界**：$\|\mathbf{sk}_{\mathsf{id}}\|_\infty \le 1{,}125{,}000$（$7.5\sigma$）及对应的 $\ell_2^2$ 范数上限
+2. **校准短范数安全界**：$\|\mathbf{sk}_{\mathsf{id}}\|_\infty \le 1{,}125{,}000$（$7.5\sigma$）及欧氏范数上限 $\|\mathbf{sk}_{\mathsf{id}}\|_2^2 \le 268{,}335{,}000{,}000{,}000$（`VETKD_MAX_SK_L2_SQ`）
 
-只要这两条同时成立，这把 $\mathbf{sk}_{\mathsf{id}}$ 在数学上就百分之百真实有效！此后客户端把 $\mathbf{sk}_{\mathsf{id}}$ 缓存在本地安全存储里，即可离线解密该身份下的任意历史或新增密文（单次解密仅 **约 34 微秒**，`0 Gas`、`0 RPC`）。
+只要这两条同时成立，这把 $\mathbf{sk}_{\mathsf{id}}$ 在数学上就百分之百真实有效！此后客户端把 $\mathbf{sk}_{\mathsf{id}}$ 缓存在本地安全存储里，即可离线解密该身份下的任意历史或新增密文（单次解密仅 **约 34 微秒**，`0 Gas`、`0 RPC`）。针对需要全网公开广播的场景（`BeaconRound` 共识强随机信标与 `TimeLockUnixSec` 公共 UTC 时间锁归档），`derive_public_transport_keypair(chain_id, scope, identity)` 从公开参数确定性导出 `(tpk_pub, tsk_pub)`，使所有 L1 节点可在不改动任何 L2 `qtn-signer` 金库或 `VetKdExtractShareAir` 电路的前提下链上一致解盲并校验同一份 `AggregatedEncryptedVetKdShare`，并通过 22-bit 偏移二进制 `PackedVetKdIdentityKeyV3` 将 42 个多项式无损压缩至 `29,568 B`。
 
 ---
 
@@ -118,7 +120,7 @@ QuantumTrust 从底层解决了这一寿命难题：
 | 指标 / 参数 | `qtn` 当前实现规格 | 说明 |
 | :--- | :--- | :--- |
 | **底层格密码构造** | Module-MP12 Gadget 陷门 + Dual-Regev FO-IBE | 多项式环 $R_Q = \mathbb{Z}_Q[X]/(X^{256}+1)$，$Q = 2^{30}-2^{18}+1 < p_{\text{KB}}$ |
-| **矩阵维度与范数界** | $(k, m_0, m_1) = (6, 12, 30)$, $b=64, \ell=5$ | $\mathbf{sk}_{\mathsf{id}} = 42$ 个多项式（紧凑存储约 `43 KB`）· $\sigma_G = 150, \sigma_{\text{pre}} = 50{,}000, \beta_{\text{sk}} = 1{,}125{,}000$ |
+| **矩阵维度与范数界** | $(k, m_0, m_1) = (6, 12, 30)$, $b=64, \ell=5$ | $\mathbf{sk}_{\mathsf{id}} = 42$ 个多项式（22-bit 紧凑打包 `PackedVetKdIdentityKeyV3` 仅 `29,568 B`）· $\sigma_G = 150, \sigma_{\text{pre}} = 50{,}000, \beta_{\text{sk}} = 1{,}125{,}000$ |
 | **格密码安全强度（Core-SVP）** | MPK 与 FO-IBE `148.0b / 134.4b` · 稠密 `tpk` `188.3b / 170.9b` | 主公钥 `MPK`、离线 FO-IBE 密文与稠密三元 `RLWE-2048` 传输盲化强度 |
 | **发送方本地离线加密** | **约 `30 µs`**（`ValidatedMpk`）/ 约 `131 µs`（冷启动） | 密文头 `40,656 B`（棘轮会话后续每条仅 `80 B`）· `0 Gas` · `0 RPC` · `0` 客户端 STARK |
 | **争议提取证明（`VetKdExtractShareAir`）** | `112 列 × 4,096 行`（`KoalaBear` 5 次扩域） | 乐观正常路径 `0` STARK；争议裁决按需触发（猜想口径复合可靠性 `133.30 bits`） |
@@ -166,6 +168,25 @@ cargo run --release -p qtn-cli -- vetkd decrypt \
   --mpk /tmp/mpk.json \
   --sk-id /tmp/sk_id.cbor \
   --ct /tmp/cipher.json
+
+# 6. 后量子公共 UTC 时间锁（离线指向 Unix 时间戳加密；到点归档后全网免 Gas 离线解密）
+UNLOCK_UTC=$(($(date +%s) + 2))
+cargo run --release -p qtn-cli -- vetkd timelock-encrypt \
+  --mpk /tmp/mpk.json \
+  --chain-id qtn-sovereign-devnet-5 \
+  --unlock-utc "$UNLOCK_UTC" \
+  --message "定时解禁的后量子安全公告！" \
+  --out /tmp/timelock_ct.json
+sleep 3
+cargo run --release -p qtn-cli -- vetkd extract-key \
+  --key /tmp/alice.json \
+  --mpk /tmp/mpk.json \
+  --scope-timelock-utc "$UNLOCK_UTC" \
+  --public-tpk \
+  --out /tmp/timelock_sk.cbor
+cargo run --release -p qtn-cli -- vetkd timelock-decrypt \
+  --mpk /tmp/mpk.json \
+  --ct /tmp/timelock_ct.json
 ```
 
 ### 核心代码模块地图

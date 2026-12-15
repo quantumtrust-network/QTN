@@ -193,12 +193,12 @@ QTN 基于 **Module-MP12 格陷门**（`k = 6, m_0 = 12, b = 64, ell = 5, m_1 = 
 
 QTN 严守**“账本是唯一事实来源、严禁块外静默改账”**的工程铁律。每个终局区块头（[RFC-002](storage-architecture-rfc.zh-CN.md)）提交统一状态根承诺，完整覆盖：
 
-- **`state_root`**：统一 15 命名空间活跃状态根（`QtnStateDb::root()`，单根同时支持 `KeyValueProof` 与 `ExclusionProof`，覆盖 `GLOBAL`、`ACCT`、`DELEG`、`RVOTE`、`CERT`、`IDENT`、`DACME`、`SIGNER`、`COMM`、`SLASH`、`REWARD`、`SYSCALL`、`RECEIPT`、`SYSOP` 与 `THIST`）；
+- **`state_root`**：统一 17 命名空间活跃状态根（`QtnStateDb::root()`，单根同时支持 `KeyValueProof` 与 `ExclusionProof`，覆盖 `GLOBAL`、`ACCT`、`DELEG`、`RVOTE`、`CERT`、`IDENT`、`DACME`、`SIGNER`、`COMM`、`SLASH`、`REWARD`、`SYSCALL`、`RECEIPT`、`SYSOP`、`THIST`、`BBUF` 与 `BEACON`）；
 - **`block_mmb_root` 与 `ct_mmb_root`**：右深折叠（`BackwardFold`）历史区块头 MMB 根与双轨 IETF PLANTS 高度-8 瓦片透明日志承诺根（`MtcDualTrackTiledStore` / `MtcDualTrackFrontier`）；
 - [Simplex 门限协议](threshold-protocol-21.zh-CN.md)对付款人、截止高度、执行锁、主密钥用量和历史证据作承诺。每次 vetKD 终局授权消耗预付 50 Gas 中的 10 Gas；失败或过期时向付款人退回余额。签名创世网络中各密钥槽初始处于未激活态，仅在链上委员会自测验证通过后激活。
 - **`tx_merkle_root`、`pending_syscalls_root` 与 `receipts_root`**：用户 `COSE_Sign1` 签名交易（或网关费用结算单）、异步门限调用队列及完成/失败退款回执根；
-- **`system_ops_root`**：精确记录全部 **14 类强类型系统操作（`SystemOp`）**——包括水龙头注资（`FaucetCredit`）、ACME 开户（`RegisterAccount`）、EAB 赞助商初始化（`SeedSponsorAccount`）、欢迎燃料销毁铸造（`MintGasByBurn`）、证书注册表写入（`UpsertCertRecord`）、高度-8 瓦片 MTC 日志追加（`AppendMtcLogEntry`）、吊销（`RevokeCertRecord`）、证书归属登记（`SetCertOwner`）、身份绑定与取代（`BindIdentity` / `SupersedeIdentity`）、ACME `keyChange` 密钥轮换（`RotateCredential`）、验证者罚没（`SlashValidator`）以及 Simplex 门限命令与订单（`Threshold` / `EnqueueGatewayOrder`）；
-- **区块账务根与全局守恒指标**：当块槽位排放、`30 天 EMA` 回流额、五池分账明细、保险池超额自动销毁额、全网流通总量、累计永久销毁量、未消耗 `Gas` 总存量、当前铸造汇率与保留底价，以及出块 CSPRNG `block_entropy`。
+- **`system_ops_root`**：精确记录全部 **17 类强类型系统操作（`SystemOp`）**——包括水龙头注资（`FaucetCredit`）、ACME 开户（`RegisterAccount`）、EAB 赞助商初始化（`SeedSponsorAccount`）、欢迎燃料销毁铸造（`MintGasByBurn`）、证书注册表写入（`UpsertCertRecord`）、高度-8 瓦片 MTC 日志追加（`AppendMtcLogEntry`）、吊销（`RevokeCertRecord`）、证书归属登记（`SetCertOwner`）、身份绑定与取代（`BindIdentity` / `SupersedeIdentity`）、ACME `keyChange` 密钥轮换（`RotateCredential`）、验证者罚没（`SlashValidator`）、随机信标种子提交（`SubmitBeaconSeed`）、后量子时间戳锚定（`AnchorTimestampDigest`）、公共 UTC 时间锁归档（`ArchivePublicTimelockKey`）以及 Simplex 门限命令与订单（`Threshold` / `EnqueueGatewayOrder`）；
+- **区块账务根、BFT 可信时钟与双层后量子随机信标**：按 2 秒物理墙钟槽位计算的排放（同槽突发快块排放为 `0`）、`30 天 EMA` 回流额、五池分账明细、保险池超额自动销毁额、全网流通总量、累计永久销毁量、未消耗 `Gas` 总存量、当前铸造汇率与保留底价，以及由提案者无状态种子 `RANDAO` 揭示值与零偏置 `PQ-vetKD` `StrongBeacon` 混合导出的 `block_entropy`（`FastBeacon`）。
 
 通过 `QuantumTrustChain::replay_block`，任何审计节点均可从父状态起逐块确定性重放全部系统操作与交易并复现完全一致的状态根；轻客户端则可通过 `GET /chain/account/{id}/proof` 与 `qtn-cli verify account-proof` 离线校验任意账户余额与状态。
 
@@ -387,7 +387,7 @@ QTN 拒绝以营销日历倒推安全发布，严格按**可公开复核的安�
 
 | 演进阶段 | 核心工程范围 | 准出安全门控（Mandatory Exit Gate） |
 | :--- | :--- | :--- |
-| **Phase 0：全栈核心子系统与多节点 BFT 原型底座**<br>*（仓库当前已落地）* | 开源 `qtn-zk`（`KoalaBear` 5 次扩域 + SIMD LogUp STARK）、`qtn-core`、`qtn-mpc`、`qtn-node`（Commonware `simplex` BFT、混合后量子 P2P、四支柱 `QtnStorageEngine`）与零依赖 `qtn-cli`；44 条网关路由 + 7 条 Simplex 门限路由；统一 16B `AccountId`；Module-MP12 离线 FO-IBE `PQ-vetKD`；双轨 IETF PLANTS 高度-8 瓦片 MTC；动态 ARI、双层 CRL 与纯整数 E-RoT 经济内核 | 可复现格密码/STARK 安全核算脚本、门限轻量验收、OpenSSL 4.1+ 独立 X.509v3/CRL 核验、16 阶段实机 ACME E2E 与拜占庭 + `storage::faulty` 混沌测试全绿通过 |
+| **Phase 0：全栈核心子系统与多节点 BFT 原型底座**<br>*（仓库当前已落地）* | 开源 `qtn-zk`（`KoalaBear` 5 次扩域 + SIMD LogUp STARK）、`qtn-core`、`qtn-mpc`、`qtn-node`（Commonware `simplex` BFT、有界单调时钟 + `RANDAO`、混合后量子 P2P、四支柱 `QtnStorageEngine`）与零依赖 `qtn-cli`；49 条网关路由 + 7 条 Simplex 门限路由；统一 16B `AccountId`；Module-MP12 离线 FO-IBE `PQ-vetKD`、零偏置 `StrongBeacon`、公共 UTC 时间锁与后量子 TSA；双轨 IETF PLANTS 高度-8 瓦片 MTC；动态 ARI、双层 CRL 与纯整数 E-RoT 经济内核 | 可复现格密码/STARK 安全核算脚本、门限轻量验收、OpenSSL 4.1+ 独立 X.509v3/CRL 核验、16 阶段实机 ACME E2E 与拜占庭 + `storage::faulty` 混沌测试全绿通过 |
 | **Phase 1：密码加固与公开多机测试网**<br>*（公开测试网创世时版本号统一重置为 `1`）* | 单一诚实多数恶意安全位切片 MPC 引擎收敛、私有 `SampleG` 与稠密 `tpk` `PQ-vetKD` + 乐观 STARK、共识与瓦片日志增量 $O(\Delta)$ 内存/组提交 I/O 优化、跨分布式 L1 验证者的多 ASN MPIC 域名校验网络及首轮独立第三方密码学审计 | 跨云独立验证者与门限签名集群经广域网混沌故障注入持续零分叉运行，全部严重/高危密码审计发现项闭环修复 |
 | **Phase 2：Track B 主权主网上线**<br>*（Track B Sovereign Mainnet）* | QTN 主网创世启动（`100M QTN` + `5M INSURANCE_POOL` 首日种子）；Track B 正式投产服务 `PQ-ICCSA` AI 智能体、`dMsg 端密` 加密工作台、离线 `PQ-vetKD` 与多云零信任 `mTLS`；发布多语言轻客户端 SDK | 无发牌方创世仪式公开可复核存证发布，链上双层汇率控制器、L2 节点准入与五池奖励结算稳定运行 |
 | **Phase 3：Track A HSM 硬件仪式与公共根库准入**<br>*（Public WebPKI & `CQRP` Inclusion）* | `QuantumTrust Authority` 在经认证的跨司法辖区 FIPS 140-3 Level 3 HSM 集群上执行见证仪式，完成浏览器 MTC 互通验收与 WebTrust / ETSI 年度审计，向 Chrome `CQRP`、Mozilla 与 Apple 提交根库申请 | 取得无保留意见 WebTrust / ETSI 审计报告，正式进入主流公共浏览器抗量子信任锚列表 |

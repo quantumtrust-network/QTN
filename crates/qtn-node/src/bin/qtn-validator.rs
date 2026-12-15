@@ -440,6 +440,10 @@ fn main() {
         template.clone(),
         scheme.clone(),
     )));
+    state
+        .lock()
+        .unwrap()
+        .set_wall_clock(qtn_core::clock::monotonic_unix_now_ms);
 
     let (archive_tx, archive_rx) = futures::channel::mpsc::unbounded();
     let rpc_handle = spawn_validator_rpc_server(

@@ -386,6 +386,8 @@ mod tests {
             txs: Vec::new(),
             expected_block_state_root: ByteArray::new(ledger_block.block_state_root),
             expected_header_hash: ByteArray::new(ledger_block.header_hash()),
+            randao_reveal: ledger_block.pos_seal.randao_reveal,
+            next_randao_commit: ledger_block.pos_seal.next_randao_commit,
         };
         let digest = sblk.digest();
         let prop = Proposal::new(

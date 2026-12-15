@@ -18,7 +18,7 @@ use crate::chain_kernel::{
 use crate::committee::{CommitteeEpochState, L2SignerRegistration, ThresholdKeySlot};
 use crate::identity::IdentityRegistration;
 use crate::mtc_plants::{CtCertRecord, Hash256, MtcCaTrack, MtcLogEntry};
-use crate::pq_vetkd::PqVetKdMasterPublicKey;
+use crate::pq_vetkd::{PqVetKdCiphertext, PqVetKdMasterPublicKey};
 use crate::rewards::StakingRewardBalance;
 use crate::stable_codec::{
     from_compact_slice, to_canonical_compact_vec, to_canonical_compact_vec_into,
@@ -48,6 +48,8 @@ pub const NS_SYSCALL: &str = "SYSCALL";
 pub const NS_RECEIPT: &str = "RECEIPT";
 pub const NS_THRESHOLD_HISTORY: &str = "THIST";
 pub const NS_SYSOP: &str = "SYSOP";
+pub const NS_BEACON_BUF: &str = "BBUF";
+pub const NS_BEACON: &str = "BEACON";
 
 // Value-prefix discriminants so `QtnStateDb::stream_range(..)` can losslessly reconstruct
 // preimage-keyed records from hashed 32-byte keys and verify key preimage integrity on cold boot.
@@ -66,6 +68,8 @@ const TAG_SYSCALL: u8 = 0x0C;
 const TAG_RECEIPT: u8 = 0x0D;
 const TAG_THRESHOLD_HISTORY: u8 = 0x0F;
 const TAG_SYSOP: u8 = 0x0E;
+const TAG_BEACON_BUF: u8 = 0x10;
+const TAG_BEACON: u8 = 0x11;
 
 /// Computes the canonical 32-byte `QtnStateDb` key `Sha256("QTN-STATE-V8|<ns>|" || canonical_id)`.
 pub fn state_db_key(ns: &str, canonical_id: &[u8]) -> Hash256 {
@@ -164,6 +168,35 @@ pub fn sysop_state_key(seq_idx: u64) -> Hash256 {
     state_db_key(NS_SYSOP, &seq_idx.to_be_bytes())
 }
 
+#[inline]
+pub fn beacon_buf_state_key(round: u64, contributor: &AccountId) -> Hash256 {
+    let mut id = [0u8; 24];
+    id[..8].copy_from_slice(&round.to_be_bytes());
+    id[8..].copy_from_slice(contributor.as_bytes());
+    state_db_key(NS_BEACON_BUF, &id)
+}
+
+#[inline]
+pub fn beacon_round_state_key(round: u64) -> Hash256 {
+    state_db_key(NS_BEACON, &round.to_be_bytes())
+}
+
+#[inline]
+pub fn timelock_utc_state_key(unlock_unix_secs: u64) -> Hash256 {
+    let mut id = [0u8; 11];
+    id[..3].copy_from_slice(b"TL|");
+    id[3..].copy_from_slice(&unlock_unix_secs.to_be_bytes());
+    state_db_key(NS_BEACON, &id)
+}
+
+#[inline]
+pub fn tsa_digest_state_key(digest: &Hash256) -> Hash256 {
+    let mut id = [0u8; 36];
+    id[..4].copy_from_slice(b"TSA|");
+    id[4..].copy_from_slice(digest);
+    state_db_key(NS_BEACON, &id)
+}
+
 fn slot_from_tag_byte(b: u8) -> Result<ThresholdKeySlot, String> {
     match b {
         1 => Ok(ThresholdKeySlot::Root),
@@ -260,6 +293,110 @@ pub struct GlobalEconomicsState {
     pub threshold_accounting: crate::threshold::Accounting,
     pub next_bundle_id: u64,
     pub clock_genesis_unix_ms: u64,
+    pub genesis_unix_ms: u64,
+    pub fast_beacon: ByteArray<32>,
+    pub latest_strong_beacon: ByteArray<32>,
+    pub latest_strong_beacon_round: u64,
+    pub beacon_window_blocks: u64,
+}
+
+/// Temporary encrypted seed pre-commitment stored in `NS_BEACON_BUF` during round `r` collection
+/// and unconditionally deleted in the same `StateDelta` that resolves `StrongBeaconRecord(r)`.
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct BeaconSeedCommitmentRecord {
+    #[cbor(key = 1)]
+    pub round: u64,
+    #[cbor(key = 2)]
+    pub contributor: AccountId,
+    #[cbor(key = 3)]
+    pub committed_height: u64,
+    #[cbor(key = 4)]
+    pub ciphertext: PqVetKdCiphertext,
+}
+
+/// Permanent verifiable summary of a resolved zero-bias `StrongBeacon` round (`~96 B` in `NS_BEACON`).
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct StrongBeaconRecord {
+    #[cbor(key = 1)]
+    pub round: u64,
+    #[cbor(key = 2)]
+    pub target_height: u64,
+    #[cbor(key = 3)]
+    pub resolved_height: u64,
+    #[cbor(key = 4)]
+    pub resolved_timestamp_unix_ms: u64,
+    #[cbor(key = 5)]
+    pub contributor_count: u32,
+    #[cbor(key = 6)]
+    pub beacon_output: ByteArray<32>,
+    #[cbor(key = 7)]
+    pub sk_digest: ByteArray<32>,
+    #[cbor(key = 8)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slashed_contributors: Vec<AccountId>,
+}
+
+/// Publicly extracted `TimeLockUnixSec` identity private key archived in `NS_BEACON` (`"TL|" || secs_be64`).
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct PublicTimelockKeyRecord {
+    #[cbor(key = 1)]
+    pub unlock_unix_secs: u64,
+    #[cbor(key = 2)]
+    pub resolved_height: u64,
+    #[cbor(key = 3)]
+    pub resolved_timestamp_unix_ms: u64,
+    #[cbor(key = 4)]
+    pub mpk_digest: ByteArray<32>,
+    #[cbor(key = 5)]
+    pub packed_sk_cbor: ByteBuf,
+}
+
+/// Verifiable post-quantum timestamping anchor record stored in `NS_BEACON` (`"TSA|" || digest_32B`).
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct TimestampAnchorRecord {
+    #[cbor(key = 1)]
+    pub digest: ByteArray<32>,
+    #[cbor(key = 2)]
+    pub anchored_height: u64,
+    #[cbor(key = 3)]
+    pub timestamp_unix_ms: u64,
+    #[cbor(key = 4)]
+    pub submitter: AccountId,
+    #[cbor(key = 5)]
+    pub fast_beacon: ByteArray<32>,
+    #[cbor(key = 6)]
+    pub latest_strong_beacon: ByteArray<32>,
+}
+
+/// Discriminated record stored under `NS_BEACON`.
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub enum BeaconNamespaceEntry {
+    StrongBeacon {
+        #[cbor(key = 1)]
+        strong_beacon: StrongBeaconRecord,
+    },
+    PublicTimelockKey {
+        #[cbor(key = 2)]
+        timelock_key: PublicTimelockKeyRecord,
+    },
+    TimestampAnchor {
+        #[cbor(key = 3)]
+        timestamp_anchor: TimestampAnchorRecord,
+    },
+}
+
+impl BeaconNamespaceEntry {
+    pub fn state_key(&self) -> Hash256 {
+        match self {
+            Self::StrongBeacon { strong_beacon } => beacon_round_state_key(strong_beacon.round),
+            Self::PublicTimelockKey { timelock_key } => {
+                timelock_utc_state_key(timelock_key.unlock_unix_secs)
+            }
+            Self::TimestampAnchor { timestamp_anchor } => {
+                tsa_digest_state_key(timestamp_anchor.digest.as_ref())
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
@@ -298,6 +435,21 @@ struct GlobalEconomicsStateWire {
     clock_genesis_unix_ms: u64,
     #[cbor(key = 16)]
     signer_reward_carry_uqtn: u64,
+    #[cbor(key = 28)]
+    #[serde(default)]
+    genesis_unix_ms: u64,
+    #[cbor(key = 29)]
+    #[serde(default)]
+    fast_beacon: ByteArray<32>,
+    #[cbor(key = 30)]
+    #[serde(default)]
+    latest_strong_beacon: ByteArray<32>,
+    #[cbor(key = 31)]
+    #[serde(default)]
+    latest_strong_beacon_round: u64,
+    #[cbor(key = 32)]
+    #[serde(default)]
+    beacon_window_blocks: u64,
 }
 
 impl GlobalEconomicsState {
@@ -326,6 +478,11 @@ impl GlobalEconomicsState {
             next_bundle_id: self.next_bundle_id,
             clock_genesis_unix_ms: self.clock_genesis_unix_ms,
             signer_reward_carry_uqtn: self.signer_reward_carry_uqtn,
+            genesis_unix_ms: self.genesis_unix_ms,
+            fast_beacon: self.fast_beacon,
+            latest_strong_beacon: self.latest_strong_beacon,
+            latest_strong_beacon_round: self.latest_strong_beacon_round,
+            beacon_window_blocks: self.beacon_window_blocks,
         };
         cbor2::to_canonical_vec_into(&wire, out)
             .map_err(|e| format!("encode GlobalEconomicsState: {e}"))
@@ -352,6 +509,11 @@ impl GlobalEconomicsState {
             threshold_accounting: wire.threshold_accounting,
             next_bundle_id: wire.next_bundle_id,
             clock_genesis_unix_ms: wire.clock_genesis_unix_ms,
+            genesis_unix_ms: wire.genesis_unix_ms,
+            fast_beacon: wire.fast_beacon,
+            latest_strong_beacon: wire.latest_strong_beacon,
+            latest_strong_beacon_round: wire.latest_strong_beacon_round,
+            beacon_window_blocks: wire.beacon_window_blocks,
         })
     }
 }
@@ -528,6 +690,20 @@ pub fn encode_sysop_value(seq_idx: u64, op: &SystemOp) -> Result<Vec<u8>, String
     Ok(out)
 }
 
+pub fn encode_beacon_buf_value(rec: &BeaconSeedCommitmentRecord) -> Result<Vec<u8>, String> {
+    let mut out = vec![TAG_BEACON_BUF];
+    cbor2::to_canonical_vec_into(rec, &mut out)
+        .map_err(|e| format!("encode BBUF record: {e}"))?;
+    Ok(out)
+}
+
+pub fn encode_beacon_entry_value(entry: &BeaconNamespaceEntry) -> Result<Vec<u8>, String> {
+    let mut out = vec![TAG_BEACON];
+    cbor2::to_canonical_vec_into(entry, &mut out)
+        .map_err(|e| format!("encode BEACON record: {e}"))?;
+    Ok(out)
+}
+
 /// Decoded live entry from `QtnStateDb::stream_range(..)`.
 #[derive(Clone, Debug)]
 pub enum DecodedStateEntry {
@@ -573,6 +749,8 @@ pub enum DecodedStateEntry {
         seq_idx: u64,
         op: SystemOp,
     },
+    BeaconSeedCommitment(BeaconSeedCommitmentRecord),
+    BeaconEntry(BeaconNamespaceEntry),
 }
 
 /// Decodes a `QtnStateDb` record and verifies that its embedded preimage hashes to `expected_key`.
@@ -764,6 +942,22 @@ pub fn decode_state_db_entry(
                 cbor2::from_slice(&body[8..]).map_err(|e| format!("decode SYSOP record: {e}"))?;
             Ok(DecodedStateEntry::PendingSystemOp { seq_idx, op })
         }
+        TAG_BEACON_BUF => {
+            let rec: BeaconSeedCommitmentRecord =
+                cbor2::from_slice(body).map_err(|e| format!("decode BBUF record: {e}"))?;
+            if &beacon_buf_state_key(rec.round, &rec.contributor) != expected_key {
+                return Err("corrupt QtnStateDb BBUF key mismatch".into());
+            }
+            Ok(DecodedStateEntry::BeaconSeedCommitment(rec))
+        }
+        TAG_BEACON => {
+            let entry: BeaconNamespaceEntry =
+                cbor2::from_slice(body).map_err(|e| format!("decode BEACON record: {e}"))?;
+            if &entry.state_key() != expected_key {
+                return Err("corrupt QtnStateDb BEACON key mismatch".into());
+            }
+            Ok(DecodedStateEntry::BeaconEntry(entry))
+        }
         other => Err(format!("corrupt QtnStateDb entry: unknown tag 0x{other:02x}")),
     }
 }
@@ -804,6 +998,10 @@ pub struct StateDelta {
     pub pending_syscalls: BTreeMap<u64, Option<QueuedThresholdSyscall>>,
     pub completed_receipts: BTreeMap<u64, Option<ThresholdSyscallReceipt>>,
     pub pending_system_ops: BTreeMap<u64, Option<SystemOp>>,
+    /// Temporary `NS_BEACON_BUF` encrypted seed commitments (`None` = deleted upon round resolution).
+    pub beacon_buffer: BTreeMap<(u64, AccountId), Option<BeaconSeedCommitmentRecord>>,
+    /// Permanent `NS_BEACON` records (`StrongBeaconRecord`, `PublicTimelockKeyRecord`, `TimestampAnchorRecord`), keyed by `entry.state_key()`.
+    pub beacon_entries: BTreeMap<Hash256, Option<BeaconNamespaceEntry>>,
     pub appended_ct_records: Vec<CtCertRecord>,
     /// Ordered dual-track IETF PLANTS `MtcLogEntry` leaves appended in this block (`W4.2`).
     pub appended_mtc_entries: Vec<(MtcCaTrack, MtcLogEntry)>,
@@ -908,6 +1106,20 @@ impl StateDelta {
                 None => None,
             };
             writes.insert(sysop_state_key(seq_idx), val);
+        }
+        for (&(round, contributor), opt) in &self.beacon_buffer {
+            let val = match opt {
+                Some(rec) => Some(encode_beacon_buf_value(rec)?),
+                None => None,
+            };
+            writes.insert(beacon_buf_state_key(round, &contributor), val);
+        }
+        for (state_key, opt) in &self.beacon_entries {
+            let val = match opt {
+                Some(entry) => Some(encode_beacon_entry_value(entry)?),
+                None => None,
+            };
+            writes.insert(*state_key, val);
         }
         Ok(writes.into_iter().collect())
     }

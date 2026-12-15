@@ -827,22 +827,25 @@ pub fn validate_committee_membership(
 }
 
 /// Derives the deterministic Phase 4 self-test challenge signed by the new committee before
-/// activating `target_epoch`.
+/// activating `target_epoch`, binding both per-block `fast_beacon` (`block_entropy`) and the
+/// zero-bias threshold `latest_strong_beacon`.
 pub fn compute_reshare_selftest_digest(
     chain_id: &str,
     key_slot: ThresholdKeySlot,
     target_epoch: u64,
     attempt: u32,
     block_entropy: &[u8; 32],
+    latest_strong_beacon: &[u8; 32],
 ) -> [u8; 32] {
     let mut h = Sha3_256::new();
-    h.update(b"QTN-RESHARE-SELFTEST-V1|");
+    h.update(b"QTN-RESHARE-SELFTEST-V2|");
     h.update((chain_id.len() as u32).to_be_bytes());
     h.update(chain_id.as_bytes());
     h.update([key_slot.tag_byte()]);
     h.update(target_epoch.to_be_bytes());
     h.update(attempt.to_be_bytes());
     h.update(block_entropy);
+    h.update(latest_strong_beacon);
     h.finalize().into()
 }
 

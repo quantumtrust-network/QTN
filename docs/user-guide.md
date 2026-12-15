@@ -124,7 +124,7 @@ QuantumTrust has no PoW mining. It uses **E-RoT (Equilibrium Root-of-Trust) serv
   - `7%` → compliance & audit treasury (`TREASURY_POOL`, hard cap `10%`, for Track A WebTrust/ETSI audits and HSMs)
   - `3%` → PKI mis-issuance insurance pool (`INSURANCE_POOL`, capped at **`5%`** of total supply; **overflow is burned automatically** and excluded from the EMA)
   - Rewards are withdrawn with `tx claim-rewards` (`ClaimStakingRewards`); each reward pool balance always equals its total pending rewards plus a rounding carry. L2 signers register on-chain via `RegisterL2Signer`, while automated disbursements from the archive / treasury / insurance pools remain mainnet tasks.
-- **Risk-symmetric tiered staking and slashing (no veToken vote buying)**: self-bond (`bond`) and delegation (`delegate`) only secure PoS consensus and earn rewards; **they never grant free `Gas`**. L1 validator / delegation unbonding takes **14 days (`604,800` blocks)**; L2 threshold-HSM signers (`is_l2_signer = true`) take **28 days (`1,209,600` blocks)**. Slashed stake is split `50%` permanently burned + `50%` into the `INSURANCE_POOL`.
+- **Risk-symmetric tiered staking and slashing (no veToken vote buying)**: self-bond (`bond`) and delegation (`delegate`) only secure PoS consensus and earn rewards; **they never grant free `Gas`**. L1 validator / delegation unbonding takes **14 days** (`UNBOND_COOLDOWN_MS`, enforced against physical BFT wall-clock `unbond_unlock_unix_ms`, or `604,800` slots on clockless test snapshots); L2 threshold-HSM signers (`is_l2_signer = true`) take **28 days**. Slashed stake is split `50%` permanently burned + `50%` into the `INSURANCE_POOL`.
 
 #### Signing-capacity-anchored single-hop `Gas` & dual-layer oracle-free rates
 
@@ -142,7 +142,7 @@ QuantumTrust has no PoW mining. It uses **E-RoT (Equilibrium Root-of-Trust) serv
 | :--------------------------------------------------------------------------------------------------------------------- | :--------: | :----------------------------------: |
 | Light transactions (transfer, `burn-gas`, `transfer-gas`, `set-reserve-rate`, bond, delegate, claim rewards, rotate/revoke keys, open accounts, set guardian) |   **`1`**  |              `0.01 QTN`              |
 | 7-day short-lived MTC registration (`shortlived: true`)                                                                 |   **`2`**  |              `0.02 QTN`              |
-| 90-day MTC / `PQ-ICCSA` registration and rotation                                                                       |   **`5`**  |              `0.05 QTN`              |
+| 90-day MTC / `PQ-ICCSA` registration & rotation / PQ TSA timestamp (`POST /pki/tsa/timestamp`)                           |   **`5`**  |              `0.05 QTN`              |
 | **Certificate / ACME / `PQ-ICCSA` revocation (prepaid at issuance; emergency revocation is never blocked)**              |   **`0`**  |              `0.00 QTN`              |
 | `PQ-vetKD` threshold secret-key derivation                                                                              |  **`50`**  |              `0.50 QTN`              |
 | `9-of-13` threshold X.509 7-day short-lived certificate (`shortlived` profile)                                          |  **`80`**  |              `0.80 QTN`              |
@@ -162,7 +162,7 @@ QuantumTrust has no PoW mining. It uses **E-RoT (Equilibrium Root-of-Trust) serv
 
 ### 2.4 Blocks, System Ops & Replayability
 
-- Every block carries its full user transactions plus the **14 typed `SystemOp` variants** (faucet, ACME account opening and welcome burn, EAB sponsor seeding, `AppendMtcLogEntry` height-8 tiled MTC log appends, certificate registry records, certificate ownership, identity bindings and superseding, revocations, `keyChange`, validator slashing, plus Simplex `Threshold` commands and `EnqueueGatewayOrder` orders). All are committed under the block state root (`QTN-BLOCK-STATE-ROOT-V8|`); the gateway never mutates the ledger outside of blocks.
+- Every block carries its full user transactions plus the **17 typed `SystemOp` variants** (faucet, ACME account opening and welcome burn, EAB sponsor seeding, `AppendMtcLogEntry` height-8 tiled MTC log appends, certificate registry records, certificate ownership, identity bindings and superseding, revocations, `keyChange`, validator slashing, `SubmitBeaconSeed` encrypted validator randomness seeds, `AnchorTimestampDigest` PQ TSA anchors, `ArchivePublicTimelockKey` public UTC timelock keys, plus Simplex `Threshold` commands and `EnqueueGatewayOrder` orders). All are committed under the block state root (`QTN-BLOCK-STATE-ROOT-V8|`); the gateway never mutates the ledger outside of blocks.
 - `GET /chain/blocks` lists each block's system-op kinds in `system_op_kinds`; `GET /chain/block/{h}` returns the full block body while the block is still retained in memory (the latest 128 blocks).
 - `QuantumTrustChain::replay_block` re-executes blocks from the parent state and requires identical results. System ops are still authorized by the operator (they are not user-signed), and the replaying party needs the same genesis configuration.
 
@@ -368,6 +368,26 @@ Senders encrypt **100% offline** in `~30 µs` (`ValidatedMpk`, **0 STARK proofs,
 ./target/release/qtn-cli vetkd derive \
   --key ./alice.json \
   --ct ./vault.ct.json
+
+# 3. Public UTC Timelock (encrypt offline to a Unix timestamp; archive once via --public-tpk; anyone decrypts via /chain/timelock/utc/{secs}):
+UNLOCK_UTC=$(($(date +%s) + 2))
+./target/release/qtn-cli vetkd timelock-encrypt \
+  --unlock-utc "$UNLOCK_UTC" \
+  --message "embargoed-release-secret" \
+  --out ./timelock.ct.json
+sleep 3
+./target/release/qtn-cli vetkd extract-key \
+  --key ./alice.json \
+  --scope-timelock-utc "$UNLOCK_UTC" \
+  --public-tpk \
+  --out ./timelock.sk.cbor
+./target/release/qtn-cli vetkd timelock-decrypt --ct ./timelock.ct.json
+
+# 4. PQ Randomness Beacon & Trusted Timestamp Authority (TSA):
+./target/release/qtn-cli beacon get --out ./beacon_latest.json
+./target/release/qtn-cli beacon verify --proof ./beacon_latest.json --domain "raffle-v1"
+./target/release/qtn-cli beacon tsa --key ./alice.json --file ./vault.ct.json --out ./tsa_token.json
+./target/release/qtn-cli verify timestamp-token --token ./tsa_token.json --file ./vault.ct.json
 ```
 
 > Compact wire sizes & timings for reference: one offline Module-MP12 FO-IBE ciphertext is ~`40.7 KB` (`42 × 960 B = 40,320 B` for `m_0 + m_1 = 42` packed 30-bit polynomials plus FO-AEAD framing, **0 client STARK overhead**; full uncached `mpk.validate()` + `encrypt` + `decrypt` pair averages `~263 µs`, or `~30 µs` / `~34 µs` with pre-expanded `A_0`), and `MPK = (rho_A, B)` remains bit-for-bit invariant across `t-of-n -> t'-of-n'` committee reshares.
@@ -418,8 +438,9 @@ Global flag: `--url <URL>` (default `http://127.0.0.1:18880`). On Unix, key file
 | `iccsa`               | `register` / `rotate` / `get` / `revoke`           | See [§5.1](#51-ai-agent-pq-iccsa-credential-lifecycle)                                               |
 | `mtc`                 | `tree-head` / `ca` / `cosigners` / `checkpoint` / `landmarks` (`--cbor`) | See [§5.2](#52-ietf-plants-merkle-tree-certificates--c2sp-mtc-tlog-verification)            |
 | `mtc-verify`          | Clock-anchored 12-step IETF PLANTS verifier        | `--cert <pem> --ca <pem> --cosigners <json>` (or explicit `--allow-unpinned`)                         |
-| `vetkd`               | `keygen-tpk` / `encrypt` / `extract-key` / `recover-key` / `decrypt` / `derive` | See [§5.3](#53-module-mp12-true-offline-pq-vetkd-fo-ind-cca2) (`--mpk` offline or `--url`)           |
-| `verify`              | Offline cryptographic checks: `cert` / `mtc` / `account-proof` | `--cert`/`--issuer`, `--cert --ca --cosigners`, or `--id`/`--proof` `[--consensus-pk-digest <hex>]` |
+| `vetkd`               | `keygen-tpk` / `encrypt` / `extract-key` / `recover-key` / `decrypt` / `derive` / `timelock-encrypt` / `timelock-decrypt` | See [§5.3](#53-module-mp12-true-offline-pq-vetkd-fo-ind-cca2) (`--mpk` offline, `--scope-timelock-utc <secs>`, `--public-tpk`) |
+| `beacon`              | `get` / `verify` / `tsa` / `verify-tsa` (PQ randomness beacon & TSA) | `get [--round R\|--height H]`, `verify --proof <f>`, `tsa --key <f> --file <f> --out <tok>`          |
+| `verify`              | Offline cryptographic checks: `cert` / `mtc` / `account-proof` / `timestamp-token` | `--cert`/`--issuer`, `--cert --ca --cosigners`, `--id`/`--proof`, or `--token <f> [--file <f>]`      |
 
 > **Browser WebAuthn / platform Passkeys are not supported yet**: `POST /chain/tx` verifies a standard RFC 9052 `COSE_Sign1` that directly wraps `SignedPasskeyTx::signing_digest()` (`external_aad = "QTN-COSE-TX-V5|" || chain_id || sender || nonce`). A real browser or phone Passkey (`navigator.credentials.get()`, Face ID / Touch ID) signs `authenticatorData || SHA256(clientDataJSON)` and can not produce this signature. Integration needs a future WebAuthn wrapper that places `signing_digest()` in the `challenge`, plus a chain-side verification branch for `authenticatorData || SHA256(clientDataJSON)`. ML-DSA signatures use the context `webauthn-cose-49-mldsa65-rfc9964`; interoperability with generic COSE implementations is still to be confirmed.
 

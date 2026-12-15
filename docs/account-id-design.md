@@ -232,7 +232,7 @@ flowchart LR
 Stored in `QuantumTrustChain.accounts: BTreeMap<AccountId, AccountState>` and committed under the `QTN-STATE-V8|ACCT|` namespace of the unified state root (`state_root`), so a light client can verify inclusion or exclusion of one account against a finalized block (`GET /chain/account/{id}/proof`, `qtn-cli verify account-proof`):
 
 - **Identity & Auth**: `account_id` (`AccountId`), `credentials` (`BTreeMap<cred_id, PasskeyCredential>`), `pq_lock` (`bool`, irreversible quantum ratchet blocking `ES256` across **both** L1 transactions and ACME requests), `key_epoch` (`u64`), `tx_nonce` (`u64`), `guardian_account` (`Option<AccountId>`, non-self, non-reserved).
-- **Four-State Balances & Tiered Staking (`1 QTN = 1_000_000 uQTN`)**: `liquid_uqtn`, `locked_bond_uqtn`, `delegated_uqtn`, `unbonding_uqtn` + `unbond_unlock_height`, plus `is_l2_signer: bool` (CBOR key `14`: **14-day** cooldown for L1 validators/delegators, **28-day** cooldown for L2 threshold-HSM signers).
+- **Four-State Balances, Tiered Staking & `RANDAO` State (`1 QTN = 1_000_000 uQTN`)**: `liquid_uqtn`, `locked_bond_uqtn`, `delegated_uqtn`, `unbonding_uqtn` + `unbond_unlock_unix_ms` (CBOR key `15`, physical BFT wall-clock unlock timestamp; `unbond_unlock_height` retained as clockless fallback), `is_l2_signer: bool` (CBOR key `14`: **14-day** cooldown for L1 validators/delegators, **28-day** cooldown for L2 threshold-HSM signers), and proposer stateless-seed `RANDAO` fields `randao_nonce: u64` (key `16`) + `randao_commit: [u8; 32]` (key `17`).
 - **Pure-BME One-Hop `Gas`**: `minted_gas: u64` (1-hop transferable, minted via 100% permanent `QTN` burns in `BurnQtnForGas`) and `received_gas: u64` (0-hop consume-only, credited by `TransferGas`; spent **before** `minted_gas`). All accounts have identical rights; bonded stake does **not** mint free `Gas`.
 - **Staking rewards** are not an `AccountState` field: they accrue in the separate `StakingRewardLedger` (committed under `QTN-STATE-V8|REWARD|` inside `state_root`) and are withdrawn with `ClaimStakingRewards`; `GET /chain/account/{id}` reports them as `pendingStakingRewards` (`validatorUqtn`, `signerUqtn`).
 - `derivation_nonce` is verified once at account creation and is not stored in hot `AccountState`.
@@ -257,7 +257,7 @@ Because ACME JWS verification reads `credentials[active_cred_id]` and `pq_lock` 
   - `POST /acme/acct/{22-b64url}` and `POST /acme/acct/{22-b64url}/orders`
   - ACME `kid`: `{base_url}/acme/acct/{22-b64url}`
 - **Certificate & URI ownership**: `chain.cert_owners` (`serial_be -> AccountId`), `chain.identity_registry` (`identity_uri -> IdentityRegistration`), `cert_id_to_account`, `AcmeOrder.account_id`, and `AcmeAuthz.account_id` all store `AccountId` directly.
-- **`PQ-vetKD` identity binding**: `DeriveVetKdIdentityKey` and `POST /pki/vetkd/derive` bind scoped identities via `VetKdIdentityScope` — `AccountPrivate { owner }` (`"self:{22-char-b64url}"` + `sub_identity`, authorized exclusively by `owner`), `VerifiedDomain { identity_uri }` (`"dacme:{identity_uri}"`, authorized by corroborated DNS / `IdentityRegistry` ownership), and `TimeLock { unlock_height }` (`"timelock:{unlock_height}"`, permissionless once `height >= unlock_height`), while retaining legacy `CallAppVaultDerive` (`"{22-char-b64url}:{identity_suffix}"`) compatibility.
+- **`PQ-vetKD` identity binding**: `DeriveVetKdIdentityKey` and `POST /pki/vetkd/derive` bind scoped identities via `VetKdIdentityScope` — `AccountPrivate { owner }` (`"self:{22-char-b64url}"` + `sub_identity`, authorized exclusively by `owner`), `VerifiedDomain { identity_uri }` (`"dacme:{identity_uri}"`, authorized by corroborated DNS / `IdentityRegistry` ownership), `TimeLock { unlock_height }` (`"timelock:{unlock_height}"`, permissionless once `height >= unlock_height`), `TimeLockUnixSec { unlock_unix_secs }` (`"pub:vetkd::timelock_utc:{secs}"`, permissionless once BFT clock reaches `unlock_unix_secs * 1000` and archivable into `NS_BEACON`), and consensus-only `BeaconRound { round }` (`"sys:vetkd::beacon:{round}"`), while retaining legacy `CallAppVaultDerive` (`"{22-char-b64url}:{identity_suffix}"`) compatibility.
 - **Web2 EAB Sponsors**: Sponsors are standard registered user accounts (`AccountId > u32::MAX`) mapped from EAB `kid -> AccountId` (configured explicitly or derived via `derive_account_id(ML-DSA-65, pk, 0)` on devnet genesis).
 
 ### 5.4 Registration & Mandatory Proof of Possession (PoP)
@@ -324,7 +324,10 @@ sequenceDiagram
 | `QTN-ACCOUNT-POP-V5\|` | `RegisterAccount` `COSE_Sign1` PoP payload digest |
 | `QTN-COSE-POP-V5\|` | `RegisterAccount` `COSE_Sign1` PoP `external_aad` |
 | `QTN-ACCT-V6\|` | `AccountState::canonical_hash()` |
-| `QTN-STATE-V8\|<NS>\|` | Unified 15-namespace `QtnStateDb` hashed state keys ([RFC-002](storage-architecture-rfc.md)) |
+| `QTN-STATE-V8\|<NS>\|` | Unified 17-namespace `QtnStateDb` hashed state keys ([RFC-002](storage-architecture-rfc.md)) |
+| `QTN-RANDAO-SEED-V1\|` / `QTN-RANDAO-REVEAL-V1\|` / `QTN-RANDAO-COMMIT-V1\|` | Validator stateless-seed `RANDAO` derivation & commitment verification |
+| `QTN-FAST-BEACON-V1\|` / `QTN-STRONG-BEACON-V1\|` / `QTN-RANDOM-TAPE-V1\|` | Per-block `FastBeacon`, zero-bias `PQ-vetKD` `StrongBeacon`, and `derive_onchain_randomness` |
+| `QTN-VETKD-PUBLIC-TPK-SEED-V1\|` | Deterministic public `RLWE-2048` transport keypair `derive_public_transport_keypair` |
 | `QTN-STATE-ROOT-V8\|` | Standalone state root binding `(leaf_count, merkle_root)` |
 | `QTN-STATE-LEAF-V8\|` / `QTN-STATE-NODE-V8\|` | Standalone binary Merkle leaf & internal node domain tags (`state_delta.rs`) |
 | `QTN-PASSKEY-TX-V5\|` | `SignedPasskeyTx::signing_digest()` |

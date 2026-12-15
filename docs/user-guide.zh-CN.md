@@ -124,7 +124,7 @@ QuantumTrust 已移除 PoW 挖矿能耗损耗，采用 **E-RoT（均衡信任根
   - `7%` → 合规与审计国库池（`TREASURY_POOL`，硬顶 `10%`，用于 Track A WebTrust/ETSI 审计与 HSM）
   - `3%` → PKI 误签保险池（`INSURANCE_POOL`，上限为总供应量 **`5%`**，**超额自动永久销毁**且不计入 EMA）
   - 奖励通过 `tx claim-rewards`（`ClaimStakingRewards`）提取；奖励池余额恒等于“待领取总额 + 取整结转”。L2 签名者已支持通过链上 `RegisterL2Signer` 注册，归档/国库/保险池的自动化拨付逻辑属于主网待办。
-- **风险对称分层质押与罚没（拒绝 veToken 贿选）**：自质押（`bond`）与委托（`delegate`）仅用于 PoS 共识安全与收益分配，**不赠送免费 `Gas`**。L1 验证 / 委托解押冷却期为 **14 天（`604,800` 块）**，L2 门限-HSM 签名者（`is_l2_signer = true`）解押冷却期为 **28 天（`1,209,600` 块）**。违规节点罚没 `50%` 永久销毁 + `50%` 注入 `INSURANCE_POOL`。
+- **风险对称分层质押与罚没（拒绝 veToken 贿选）**：自质押（`bond`）与委托（`delegate`）仅用于 PoS 共识安全与收益分配，**不赠送免费 `Gas`**。L1 验证 / 委托解押冷却期为 **14 天**（`UNBOND_COOLDOWN_MS`，按 BFT 物理时钟 `unbond_unlock_unix_ms` 强制执行，无墙钟测试快照回退为 `604,800` 槽），L2 门限-HSM 签名者（`is_l2_signer = true`）解押冷却期为 **28 天**。违规节点罚没 `50%` 永久销毁 + `50%` 注入 `INSURANCE_POOL`。
 
 #### 签名能力锚定单跳 `Gas` 与双层零预言机动态汇率
 
@@ -142,7 +142,7 @@ QuantumTrust 已移除 PoW 挖矿能耗损耗，采用 **E-RoT（均衡信任根
 | :-------------------------------------------------------------------------------------------------------- | :--------: | :----------------------------: |
 | 轻量交易（转账、`burn-gas`、`transfer-gas`、`set-reserve-rate`、质押、委托、领奖励、轮换/撤销密钥、开户、设守护者） |   **`1`**  |           `0.01 QTN`           |
 | MTC 7 天短期证书注册（`shortlived: true`）                                                                 |   **`2`**  |           `0.02 QTN`           |
-| MTC 90 天 / `PQ-ICCSA` 注册与轮换                                                                         |   **`5`**  |           `0.05 QTN`           |
+| MTC 90 天 / `PQ-ICCSA` 注册与轮换 / 后量子 TSA 时间戳（`POST /pki/tsa/timestamp`）                        |   **`5`**  |           `0.05 QTN`           |
 | **证书 / ACME / `PQ-ICCSA` 吊销（签发时预付，永不阻断紧急吊销）**                                          |   **`0`**  |           `0.00 QTN`           |
 | `PQ-vetKD` 门限机密密钥派生                                                                                |  **`50`**  |           `0.50 QTN`           |
 | `9-of-13` 门限 X.509 7 天短期证书（`shortlived` profile）                                                  |  **`80`**  |           `0.80 QTN`           |
@@ -162,7 +162,7 @@ QuantumTrust 已移除 PoW 挖矿能耗损耗，采用 **E-RoT（均衡信任根
 
 ### 2.4 区块、系统操作与可重放性
 
-- 每个区块携带完整用户交易，以及全部 **14 类强类型系统操作（`SystemOp`）**（水龙头、ACME 开户与欢迎销毁、EAB 赞助账户初始化、`AppendMtcLogEntry` 高度-8 瓦片 MTC 日志追加、证书注册表记录、证书归属、身份绑定与取代、吊销、`keyChange`、验证者罚没，以及 Simplex `Threshold` 命令与 `EnqueueGatewayOrder` 订单），统一由区块状态根（`QTN-BLOCK-STATE-ROOT-V8|`）承诺。网关绝不会绕过区块直接修改账本。
+- 每个区块携带完整用户交易，以及全部 **17 类强类型系统操作（`SystemOp`）**（水龙头、ACME 开户与欢迎销毁、EAB 赞助账户初始化、`AppendMtcLogEntry` 高度-8 瓦片 MTC 日志追加、证书注册表记录、证书归属、身份绑定与取代、吊销、`keyChange`、验证者罚没、`SubmitBeaconSeed` 验证者加密随机熵种子、`AnchorTimestampDigest` 后量子 TSA 时间戳锚定、`ArchivePublicTimelockKey` 公共 UTC 时间锁密钥归档，以及 Simplex `Threshold` 命令与 `EnqueueGatewayOrder` 订单），统一由区块状态根（`QTN-BLOCK-STATE-ROOT-V8|`）承诺。网关绝不会绕过区块直接修改账本。
 - `GET /chain/blocks` 的 `system_op_kinds` 字段列出每块包含的系统操作类型；`GET /chain/block/{h}` 在区块仍保留于内存时（最近 128 块）返回完整区块体。
 - `QuantumTrustChain::replay_block` 可从父状态逐块重新执行并要求结果完全一致；系统操作仍由运营方授权（非用户签名），且重放方需要相同的创世配置。
 
@@ -368,6 +368,26 @@ curl -s http://127.0.0.1:18880/pki/root-crl.pem -o root-crl.pem
 ./target/release/qtn-cli vetkd derive \
   --key ./alice.json \
   --ct ./vault.ct.json
+
+# 3. 公共 UTC 物理时间锁（离线指向 Unix 时间戳加密；经 --public-tpk 归档一次后全网可经 /chain/timelock/utc/{secs} 离线解密）：
+UNLOCK_UTC=$(($(date +%s) + 2))
+./target/release/qtn-cli vetkd timelock-encrypt \
+  --unlock-utc "$UNLOCK_UTC" \
+  --message "embargoed-release-secret" \
+  --out ./timelock.ct.json
+sleep 3
+./target/release/qtn-cli vetkd extract-key \
+  --key ./alice.json \
+  --scope-timelock-utc "$UNLOCK_UTC" \
+  --public-tpk \
+  --out ./timelock.sk.cbor
+./target/release/qtn-cli vetkd timelock-decrypt --ct ./timelock.ct.json
+
+# 4. 后量子随机信标与可信时间戳服务（PQ TSA）：
+./target/release/qtn-cli beacon get --out ./beacon_latest.json
+./target/release/qtn-cli beacon verify --proof ./beacon_latest.json --domain "raffle-v1"
+./target/release/qtn-cli beacon tsa --key ./alice.json --file ./vault.ct.json --out ./tsa_token.json
+./target/release/qtn-cli verify timestamp-token --token ./tsa_token.json --file ./vault.ct.json
 ```
 
 > 紧凑传输体积与耗时参考：单条 Module-MP12 FO-IBE 离线密文约 `40.7 KB`（`m_0 + m_1 = 42` 个 30-bit 打包多项式 `42 × 960 B = 40,320 B` 加 FO-AEAD 帧头，**0 客户端 STARK 开销**；含每次冷展开 `mpk.validate()` 的完整 `encrypt + decrypt` 实测均值约 `263 µs`，预展开 `A_0` 缓存下约 `30 µs` / `34 µs`），且 `MPK = (rho_A, B)` 在 `t-of-n -> t'-of-n'` 跨届重分享后逐比特保持不变。
@@ -418,8 +438,9 @@ PK_DIGEST=$(curl -s http://127.0.0.1:18880/chain/status | python3 -c 'import jso
 | `iccsa`               | `register` / `rotate` / `get` / `revoke`           | 见 [§5.1](#51-ai-agent-pq-iccsa-身份凭证全生命周期)                                                  |
 | `mtc`                 | `tree-head` / `ca` / `cosigners` / `checkpoint` / `landmarks`（支持 `--cbor`） | 见 [§5.2](#52-ietf-plants-默克尔树证书与-c2sp-mtc-tlog-离线验签)                             |
 | `mtc-verify`          | 带时钟锚定的 12 步 IETF PLANTS 离线验签            | `--cert <pem> --ca <pem> --cosigners <json>`（或显式 `--allow-unpinned`）                         |
-| `vetkd`               | `keygen-tpk` / `encrypt` / `extract-key` / `recover-key` / `decrypt` / `derive` | 见 [§5.3](#53-module-mp12-真正离线-pq-vetkd-门限身份加解密fo-ind-cca2)（`--mpk` 离线或 `--url`）     |
-| `verify`              | `cert` / `mtc` / `account-proof` 离线密码学校验    | `--cert`/`--issuer`、`--cert --ca --cosigners`，或 `--id`/`--proof` `[--consensus-pk-digest <hex>]`   |
+| `vetkd`               | `keygen-tpk` / `encrypt` / `extract-key` / `recover-key` / `decrypt` / `derive` / `timelock-encrypt` / `timelock-decrypt` | 见 [§5.3](#53-module-mp12-真正离线-pq-vetkd-门限身份加解密fo-ind-cca2)（支持 `--mpk` 离线、`--scope-timelock-utc <secs>`、`--public-tpk`） |
+| `beacon`              | `get` / `verify` / `tsa` / `verify-tsa`（后量子随机信标与 TSA 时间戳） | `get [--round R\|--height H]`、`verify --proof <f>`、`tsa --key <f> --file <f> --out <tok>`          |
+| `verify`              | `cert` / `mtc` / `account-proof` / `timestamp-token` 离线密码学校验 | `--cert`/`--issuer`、`--cert --ca --cosigners`、`--id`/`--proof`，或 `--token <f> [--file <f>]`      |
 
 > **浏览器 WebAuthn / 平台 Passkey 尚不支持**：`POST /chain/tx` 当前验证标准 RFC 9052 `COSE_Sign1` 直接包裹 `SignedPasskeyTx::signing_digest()`（`external_aad = "QTN-COSE-TX-V5|" || chain_id || sender || nonce`）。真实浏览器或手机上的 Passkey（`navigator.credentials.get()`，Face ID / Touch ID）签名的是 `authenticatorData || SHA256(clientDataJSON)`，无法直接产生这种签名；对接时需要未来的 WebAuthn 包装器把 `signing_digest()` 填入 `challenge`，并由链端增加 `authenticatorData || SHA256(clientDataJSON)` 验证分支。ML-DSA 签名使用上下文 `webauthn-cose-49-mldsa65-rfc9964`，与通用 COSE 实现的互通性仍需确认。
 

@@ -2,7 +2,7 @@
 
 > This codebase is yours: what it's for and how it's built are your call, and you'll keep building on it.
 >
-> **Status**: Active-development multi-host testnet-ready prototype (**Core Subsystems + RFC-001 M1–M4 & RFC-002 PR-1–PR-4 landed**; internal wire-protocol, storage-schema, and signer-vault version headers will reset to `1` at public testnet launch). Keep security caveats honest in docs and code comments — never claim production FIPS 140-3 Level 3 HSM custody, CCADB/WebTrust audit completion, or external third-party cryptographic audit sign-off until mainnet audits are completed.
+> **Status**: Active-development multi-host testnet-ready prototype (**Core Subsystems + RFC-001 M1–M4, RFC-002 PR-1–PR-4 & BFT Wall-Clock / PQ Randomness Beacon RFC landed**; internal wire-protocol, storage-schema, and signer-vault version headers will reset to `1` at public testnet launch). Keep security caveats honest in docs and code comments — never claim production FIPS 140-3 Level 3 HSM custody, CCADB/WebTrust audit completion, or external third-party cryptographic audit sign-off until mainnet audits are completed.
 
 ---
 
@@ -18,10 +18,10 @@ qtn/
 │   │   └── src/
 │   │       ├── account_id.rs  # 16B unified Base64URL AccountId, derivation, vanity miner
 │   │       ├── chain_kernel.rs# Zero-clone OverlayMap/CertRegistryOverlay E-RoT PoS-BFT state machine, VetKdIdentityScope, Passkey COSE_Sign1, Gas controller, gateway settlement & replay
-│   │       ├── block.rs       # FinalizedPublicBlock, (state_root, block_mmb_root, ct_mmb_root), block verification & replay checks
-│   │       ├── state_delta.rs # 15-namespace QTN-STATE-V8 keyspace, O(1) GlobalEconomicsState, PersistedCertState, StateDelta (incl. AppendedMtcEntry) & V8StateProof
-│   │       ├── system_ops.rs  # Typed gateway SystemOp journal (incl. AppendMtcLogEntry) sealed into blocks
-│   │       ├── clock.rs       # Wall-clock 2 s slot heights (ChainClock) & per-slot emission
+│   │       ├── block.rs       # FinalizedPublicBlock, (state_root, block_mmb_root, ct_mmb_root), RANDAO seal & block verification
+│   │       ├── state_delta.rs # 17-namespace QTN-STATE-V8 keyspace (incl. NS_BEACON_BUF & NS_BEACON), O(1) GlobalEconomicsState, PersistedCertState, StateDelta & V8StateProof
+│   │       ├── system_ops.rs  # Typed gateway SystemOp journal (incl. AppendMtcLogEntry, SubmitBeaconSeed, AnchorTimestampDigest, ArchivePublicTimelockKey) sealed into blocks
+│   │       ├── clock.rs       # Bounded monotonic BFT wall-clock milliseconds & 2 s wall-slot emission (ChainClock)
 │   │       ├── committee.rs   # L2 signer registry, CommitteeEpochState, Plonky3ReshareProofVerifier, VetKdSelfTestAttestation & fraud proofs
 │   │       ├── rewards.rs     # StakingRewardLedger (35% validator / 40% L2 signer pro-rata rewards)
 │   │       ├── light_client.rs# Light-client inclusion & exclusion proof verification
@@ -61,7 +61,7 @@ qtn/
 │   │       ├── chaos_sim.rs   # Deterministic Byzantine + silent-exclusion + active-slashing + `storage::faulty` torn-write chaos simulation suites
 │   │       └── bin/{qtn-validator,qtn-signer,qtn-gateway}.rs
 │   └── qtn-cli/               # Standalone zero-runtime-dependency CLI binary (`qtn-cli`, strictly zero `commonware-*` deps)
-│       └── src/main.rs        # Uses only `qtn_core::*` public APIs (incl. PLANTS `mtc-verify` & offline Module-MP12 `vetkd`)
+│       └── src/main.rs        # Uses only `qtn_core::*` public APIs (incl. PLANTS `mtc-verify`, `beacon` / PQ TSA & offline Module-MP12 `vetkd`)
 ├── sdks/                      # Multi-language SDKs (rust, ts, python, go, swift, kotlin)
 ├── apps/                      # First-party clients (mobile/PWA operator app, explorer, wallet)
 ├── scripts/
@@ -126,9 +126,10 @@ python3 -B scripts/verify_openssl.py
    - Revocation (`GAS_COST_REVOCATION`) is **`0 Gas`** (prepaid at issuance) and must never be blocked.
    - Five-pool Proof-of-Service split is **`35 / 40 / 15 / 7 / 3`** (`validator / signer / archive / treasury / insurance`). `INSURANCE_POOL` overflow above `5%` of total supply is auto-burned (`insurance_overflow_burned_uqtn`) and **excluded** from `EmissionEmaState` burn recycling.
    - Dual-layer `GasRateState`: `mint_rate_uqtn >= reserve_rate_uqtn` always; both are committed into `block_state_root` (`QTN-BLOCK-STATE-ROOT-V8|`).
-   - Tiered unbonding: L1/delegation = `14 days`, L2 signer (`is_l2_signer = true`) = `28 days`; never allow a shorter cooldown tx to reduce an already-longer `unbond_unlock_height`.
+   - Tiered unbonding: L1/delegation = `14 days`, L2 signer (`is_l2_signer = true`) = `28 days`; enforced against physical BFT wall-clock milliseconds (`unbond_unlock_unix_ms` when `genesis_unix_ms > 0`, falling back to `unbond_unlock_height` only on clockless test snapshots). Never allow a shorter cooldown tx to reduce an already-longer unlock timestamp/height.
    - Staking rewards (`rewards.rs`): the `35%` share accrues in `VALIDATOR_POOL` (pro rata to `locked_bond_uqtn + delegated_uqtn`) and the `40%` share in `SIGNER_POOL` (pro rata to L2 signers' bond); each pool balance must always equal its pending rewards + rounding carry (checked on restore and by `assert_reward_pools_solvent` in tests). Rewards leave the pools only through `ClaimStakingRewards`.
-   - Wall-clock slot heights (`clock.rs`): a block height is a `SLOT_MS = 2 s` slot number; blocks may run at most `MAX_RUN_AHEAD_SLOTS` ahead of the wall clock (`BLOCK_RATE_LIMITED`), and emission is paid per elapsed slot (capped by `MAX_EMISSION_SLOTS_PER_BLOCK`). Gateway code that embeds a height (SMT proofs, certificate expiry) must pin it with `next_block_height()` + `GatewayOperation.at_height`, never `height + 1`.
+   - Bounded monotonic BFT wall clock & slot decoupling (`clock.rs`, `consensus_node.rs`): Simplex block `height` advances contiguously (`1, 2, 3, ...`), while `timestamp_unix_ms` is strictly monotonic (`ts > parent_ts`) and bounded by `MAX_FUTURE_CLOCK_SKEW_MS = 5_000` on live BFT voting (never against local `SystemTime::now()` during historical catch-up/replay). Emission (`wall_slot_emission_slots`), 1 h `GasRateState` windows, 24 h `EmissionEmaState` epochs, and 30 d decay steps advance by 2-second wall slots (`wall_slot(genesis_unix_ms, timestamp_unix_ms)`), so same-slot burst blocks emit `0` slots (`emission_slots == 0`) without inflating supply. Gateway code that embeds a height (SMT proofs, height-locked calls) must pin it with `next_block_height()` + `GatewayOperation.at_height`, never `height + 1`.
+   - Two-layer PQ randomness beacon (`FastBeacon` + `StrongBeacon`) & UTC timelock: every block commits a proposer stateless-seed `RANDAO` preimage (`ServiceStakedPosSeal.{randao_reveal, next_randao_commit}`, `QtnSimplexBlock.{randao_reveal, next_randao_commit}`) mixed with `latest_strong_beacon` into `fast_beacon` (`block.block_entropy == fast_beacon`). Every `W` blocks (`DEFAULT_BEACON_WINDOW_BLOCKS = 32`), `StrongBeacon` resolves via deterministic public transport keypair `tpk_pub` (`derive_public_transport_keypair` over `sys:vetkd::beacon:<round>`), decrypting `NS_BEACON_BUF` validator seed ciphertexts with subset-invariant FO-IBE outputs, slashing garbage ciphertexts (`SLASH_BPS_BEACON_GARBAGE = 100`), and deleting `NS_BEACON_BUF` in the same `StateDelta`. Public UTC timelocks (`VetKdIdentityScope::TimeLockUnixSec`, `pub:vetkd::timelock_utc:<secs>`) archive `29,568 B` 22-bit packed keys (`PackedVetKdIdentityKeyV3`) in `NS_BEACON` once `last_block_timestamp_ms >= unlock_unix_secs * 1_000`.
 3. **Single source of truth & `AccountId` safety**:
    - `AcmeGatewayState` reads authoritative `credentials` and `pq_lock` directly from `QuantumTrustChain.accounts` — never duplicate keys or ratchet state in off-chain maps.
    - System reserved IDs `0..=u32::MAX` (`AccountId::is_system_reserved()`) must remain rejected as tx senders, registration targets, transfer/mint recipients, guardians, and delegation targets.
@@ -146,7 +147,7 @@ python3 -B scripts/verify_openssl.py
    - Preserve per-replica `fsync`ed WAL tombstones (`fixed::Journal<E, ConsumedNonceFrame>` in `qtn-signer`, `wal/replica-*.wal` in single-host `qtn-core`), private-IP SSRF blocking for public HTTP-01 (the default; loopback only with `--loopback-http01` / `--dev`), minimal-DER CSR validation, and pure `serverAuth` EKU isolation on Track A profiles.
    - Threshold signing: every threshold `ML-DSA-65` signature passes the release gate (independent `fips204` verification under the committee key) inside `aggregate_bundle_and_finalize` before it is returned. Pre-signature bundles and vetKD session ids are single-use: after a failed round, retry with a fresh bundle or session (`VETKD_RETRY_SHIFT`, base IDs strictly `< VETKD_BASE_SESSION_LIMIT = 2^56`) and other replicas, never re-send one to a different signer set. Signer selection (`choose_live_signers`, per-call exclusion, suspected replicas) only affects liveness; replay checks the recorded receipts, not who signed.
    - Secure defaults: the faucet, ACME welcome grant, loopback HTTP-01 and the well-known devnet EAB key stay **off** unless `--dev` (or the individual flag) is passed.
-   - WebPKI rules: RFC 8659 CAA is checked before the challenge and must be at most `CAA_MAX_AGE_SECS` (8 h) old at finalize; validity periods are inclusive (`notAfter = notBefore + days * 86_400 - 1`); serials derive from the proposer's CSPRNG `block_entropy` (never from public data); subscriber revocation reasons are limited to `0, 1, 3, 4, 5, 9` (`validate_subscriber_revocation_reason`) and revocation is never blocked by billing or the block rate; the ICA CRL is signed by the ICA and the ICA's own revocation status by the root (`/pki/root-crl.pem`); CRLs are re-signed on every revocation and, when served, once older than half of their 7-day validity, with strictly increasing `cRLNumber`s.
+   - WebPKI rules: RFC 8659 CAA is checked before the challenge and must be at most `CAA_MAX_AGE_SECS` (8 h) old at finalize; validity periods are inclusive (`notAfter = notBefore + days * 86_400 - 1`); serials derive from `block_entropy` (`fast_beacon`, binding `latest_strong_beacon` + `RANDAO` reveal, never from predictable public data alone); subscriber revocation reasons are limited to `0, 1, 3, 4, 5, 9` (`validate_subscriber_revocation_reason`) and revocation is never blocked by billing or the block rate; the ICA CRL is signed by the ICA and the ICA's own revocation status by the root (`/pki/root-crl.pem`); CRLs are re-signed on every revocation and, when served, once older than half of their 7-day validity, with strictly increasing `cRLNumber`s.
    - dACME attestors only corroborate domain control: every DNS name needs its own quorum of distinct attestors from `dacme_attestor_pks` (`dacme_quorum()` = `bft_quorum(dacme_attestor_pks.len())`, `9` of `13` on the devnet; empty set fails closed on both on-chain and HTTP ACME paths). Never derive that quorum from a signing threshold, and never draw a signing quorum from the attestors.
    - Avoid adding new external dependencies unless strictly justified.
    - Keep `stack` usage small in lattice code (heap-allocate large NTT matrices so unit tests pass under the default 2 MiB Rust thread stack).
@@ -161,6 +162,7 @@ python3 -B scripts/verify_openssl.py
   - `docs/threshold-mldsa65.md` & `docs/threshold-mldsa65.zh-CN.md` (general-reader threshold `ML-DSA-65` guide)
   - `docs/pq-vetkd.md` & `docs/pq-vetkd.zh-CN.md` (general-reader `PQ-vetKD` guide)
   - `docs/merkle-tree-certificates.md` & `docs/merkle-tree-certificates.zh-CN.md` (general-reader IETF PLANTS `MTC` guide)
+  - `docs/trusted-time-and-randomness-beacon.md` & `docs/trusted-time-and-randomness-beacon.zh-CN.md` (general-reader BFT trusted time, `FastBeacon` / `StrongBeacon`, UTC `tlock` & PQ TSA guide)
   - `docs/blueprint.md` & `docs/blueprint.zh-CN.md`
   - `docs/threshold-protocol-21.md` & `docs/threshold-protocol-21.zh-CN.md`
   - `docs/multi-node-architecture-rfc.md` & `docs/multi-node-architecture-rfc.zh-CN.md` (multi-host BFT, ZK-VSR resharing & Profile P2 MPC roadmap)

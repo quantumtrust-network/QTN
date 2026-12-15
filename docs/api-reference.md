@@ -1,13 +1,13 @@
 # QuantumTrust Network API & Wire Format Reference
 
-[Whitepaper (EN)](whitepaper.md) · [白皮书 (中文)](whitepaper.zh-CN.md) · [Protocol Blueprint](blueprint.md) · [Threshold ML-DSA-65](threshold-mldsa65.md) · [PQ-vetKD](pq-vetkd.md) · [MTC Certificates](merkle-tree-certificates.md) · [Governance & Roles](governance-and-roles.md) · [User Guide (EN)](user-guide.md) · [用户指南 (中文)](user-guide.zh-CN.md) · [AccountId Spec](account-id-design.md)
+[Whitepaper (EN)](whitepaper.md) · [白皮书 (中文)](whitepaper.zh-CN.md) · [Protocol Blueprint](blueprint.md) · [Threshold ML-DSA-65](threshold-mldsa65.md) · [PQ-vetKD](pq-vetkd.md) · [MTC Certificates](merkle-tree-certificates.md) · [Trusted Time & Beacon](trusted-time-and-randomness-beacon.md) · [Governance & Roles](governance-and-roles.md) · [User Guide (EN)](user-guide.md) · [用户指南 (中文)](user-guide.zh-CN.md) · [AccountId Spec](account-id-design.md)
 
 Default base URL: `http://127.0.0.1:18880` (override externally with `--public-url`).
 HTTP limits: max body **`4 MiB`** (`413 Payload Too Large` on `qtn-core` ACME gateway; `2 MiB` wire / `1 MiB` decoded CBOR on `qtn-validator` / `qtn-gateway` transaction routes), max **64** headers, max **8 KiB** header line, **10 s** I/O timeouts, **128** concurrent connections, **`10,000`** active FIFO `Replay-Nonce`s.
 
 ---
 
-## 1. Endpoint Summary (44 Gateway Routes + 7 Simplex Threshold Protocol Routes)
+## 1. Endpoint Summary (49 Gateway Routes + 7 Simplex Threshold Protocol Routes)
 
 ### 1.1 RFC 8555 ACME v2 & RFC 9773 ARI (15 Routes)
 
@@ -29,7 +29,7 @@ HTTP limits: max body **`4 MiB`** (`413 Payload Too Large` on `qtn-core` ACME ga
 | `GET` / `POST` | `/acme/cert/{id}/landmark` | Public `GET` or JWS | Poll for the 0-signature Landmark-Relative MTC (`draft-ietf-plants-merkle-tree-certs` §6.4.4): returns `202 Accepted` + `Retry-After` until a Landmark covers the entry index, then `200 OK` PEM |
 | `POST` | `/acme/revoke-cert` | JWS (`kid` or cert `jwk`) | Revoke traditional X.509 or IETF PLANTS MTC certificate `{"certificate": "<b64url DER>", "reason": r}` with `r ∈ {0, 1, 3, 4, 5, 9}` (**`0 Gas`**, prepaid at issuance) |
 
-### 1.2 Public PKI, IETF PLANTS MTC / `C2SP mtc-tlog` & Track B Primitives (17 Routes)
+### 1.2 Public PKI, IETF PLANTS MTC / `C2SP mtc-tlog` & Track B Primitives (18 Routes)
 
 | Method | Path | Auth | Content-Type | Description |
 | :--- | :--- | :--- | :--- | :--- |
@@ -49,17 +49,22 @@ HTTP limits: max body **`4 MiB`** (`413 Payload Too Large` on `qtn-core` ACME ga
 | `POST` | `/pki/iccsa/register` | JWS (`kid`) | `application/jose+json` | Register a Track B `identity_uri` in the on-chain identity registry (`5 Gas`). `scheme://<dns-name>/…` and `did:web:<dns-name>` need a current ACME authorization of the SAME account for that host (a fresh proof also transfers ownership); `qtn://<own AccountId>/…` is account-scoped; `urn:` / other `did:` methods are first-come, owner-only; `dns:` is reserved. Re-binding supersedes (revokes, reason 4) the previous record in the same block |
 | `POST` | `/pki/iccsa/rotate` | JWS (`kid`) | `application/jose+json` | Rotate `spki_sha256_hex` for an owned `identity_uri` (`5 Gas`; same rules, old record superseded) |
 | `POST` | `/pki/iccsa/revoke` | JWS (`kid`) | `application/jose+json` | Revoke an owned `identity_uri` (**`0 Gas`**, prepaid at registration; rolls MTC head) |
-| `POST` | `/pki/vetkd/derive` | JWS (`kid`) | `application/jose+json` | One-round dense-ternary `Z_Q[Y]/(Y^2048 + 1)` Ring-LWE transport-blinded Module-MP12 identity-key extraction (`50 Gas`): each participating replica draws its own private `SampleG` perturbation and releases a blinded share (`0` STARKs on the optimistic happy path; `112 × 4,096` `KoalaBear` `VetKdExtractShareAir` invoked strictly on dispute; `0` client ciphertext STARK; `ciphertext` is optional when extracting reusable `sk_id` across `AccountPrivate` / `VerifiedDomain` / `TimeLock` scopes) |
+| `POST` | `/pki/vetkd/derive` | JWS (`kid`) | `application/jose+json` | One-round dense-ternary `Z_Q[Y]/(Y^2048 + 1)` Ring-LWE transport-blinded Module-MP12 identity-key extraction (`50 Gas`): each participating replica draws its own private `SampleG` perturbation and releases a blinded share (`0` STARKs on the optimistic happy path; `112 × 4,096` `KoalaBear` `VetKdExtractShareAir` invoked strictly on dispute; `0` client ciphertext STARK; `ciphertext` is optional when extracting reusable `sk_id` across `AccountPrivate` / `VerifiedDomain` / `TimeLock` / `TimeLockUnixSec` scopes). For `"scope": "timelock-utc"` (`unlock_unix_secs` before finalized BFT clock returns `425 Too Early` `TIMELOCK_LOCKED`), `"public_tpk": true` uses `derive_public_transport_keypair` and permanently archives the `29,568 B` 22-bit packed `PublicTimelockKeyRecord` into `NS_BEACON` |
+| `POST` | `/pki/tsa/timestamp` | JWS (`kid`) | `application/jose+json` | Post-Quantum Trusted Timestamp Authority (`5 Gas`): anchors a 32-byte `digest_hex` into `NS_BEACON` (`TimestampAnchorRecord` binding `anchored_height`, `timestamp_unix_ms`, `fast_beacon`, `latest_strong_beacon`, and submitter `AccountId`) via `SystemOp::AnchorTimestampDigest`, returning an offline-verifiable `V8StateProof` + `BlockFinality` timestamp token (`409` `TSA_DIGEST_ALREADY_ANCHORED` on duplicate digest) |
 
-### 1.3 Sovereign PoS-BFT Chain Ledger RPC & Metrics (12 Routes)
+### 1.3 Sovereign PoS-BFT Chain Ledger RPC, Randomness Beacon & Metrics (16 Routes)
 
 | Method | Path | Auth | Content-Type | Description |
 | :--- | :--- | :--- | :--- | :--- |
-| `GET` | `/chain/status` | Public | `application/json` | `chainId`, `height`, `smtCtRootHex`, `totalSupplyUqtn`, `cumulativeBurnedUqtn`, `cumulativeSlashedUqtn`, `totalActiveStakeUqtn`, `gas` (`mintRateUqtn`, `nextBlockMintRateUqtn`, `projectedNextWindowRateUqtn`, `reserveRateUqtn`, `currentVoteMedianUqtn`, `projectedNextReserveRateUqtn`, `reserveEpoch`, `nextReserveEpochHeight`, `reserveVoteCount`, `overhangPressureGas`, window capacity metrics, `totalGasSupply`, fixed `costs`), `emission` (smooth exponential base reward, `burnRecycledPerBlockUqtn`, 30d EMA burns, `poolSharesBps`, `treasuryMaxBps`, `insuranceCapBps`), 5 reward `pools` (incl. `insurancePoolCapUqtn`, `validatorPoolUqtn`, `validatorRewardsPendingUqtn` / `validatorRewardsCarryUqtn`, `signerRewardsPendingUqtn` / `signerRewardsCarryUqtn`), `clock` (`mode`, `genesisUnixMs`, `slotMs = 2000`, `currentSlot`, `lastBlockTimestampMs`), `consensusPkDigestHex` (pin it for light clients), config |
+| `GET` | `/chain/status` | Public | `application/json` | `chainId`, `height`, `smtCtRootHex`, `totalSupplyUqtn`, `cumulativeBurnedUqtn`, `cumulativeSlashedUqtn`, `totalActiveStakeUqtn`, `gas` (`mintRateUqtn`, `nextBlockMintRateUqtn`, `projectedNextWindowRateUqtn`, `reserveRateUqtn`, `currentVoteMedianUqtn`, `projectedNextReserveRateUqtn`, `reserveEpoch`, `nextReserveEpochHeight`, `reserveVoteCount`, `overhangPressureGas`, window capacity metrics, `totalGasSupply`, fixed `costs`), `emission` (smooth exponential base reward, `burnRecycledPerBlockUqtn`, 30d EMA burns, `poolSharesBps`, `treasuryMaxBps`, `insuranceCapBps`), 5 reward `pools` (incl. `insurancePoolCapUqtn`, `validatorPoolUqtn`, `validatorRewardsPendingUqtn` / `validatorRewardsCarryUqtn`, `signerRewardsPendingUqtn` / `signerRewardsCarryUqtn`), `clock` (`mode`, `genesisUnixMs`, `slotMs = 2000`, `currentSlot`, `lastBlockTimestampMs`), `beacon` (`fastBeaconHex`, `latestStrongBeaconHex`, `latestStrongBeaconRound`, `beaconWindowBlocks`, `bufferedSeedsCount`), `consensusPkDigestHex` (pin it for light clients), config |
 | `GET` | `/chain/reserve-votes` | Public | `application/json` | Mobile operator app endpoint: active `reserveRateUqtn`, `reserveEpoch`, `nextReserveEpochHeight`, `currentVoteMedianUqtn`, `projectedNextReserveRateUqtn`, `minMintRateUqtn`, `maxMintRateUqtn`, `voteCount`, and `votes: [{ validator, voteUqtn, effectiveStakeUqtn }]` |
 | `GET` | `/chain/account/{22-b64url}` | Public | `application/json` | Account balances (`accountId`, `isSystemReserved`, `systemId`), `liquidUqtn`, `lockedBondUqtn`, `delegatedUqtn`, `unbondingUqtn`, `mintedGas`, `receivedGas`, `totalGas`, `txNonce`, `pqLock`, `isL2Signer`, `guardianAccount`, `reserveRateVoteUqtn`, `pendingStakingRewards` (`validatorUqtn`, `signerUqtn`), credentials (with `coseKeyCborHex`), delegations (`validator`, `amountUqtn`) |
 | `GET` | `/chain/account/{22-b64url}/proof` | Public | `application/json` | Light-client bundle (`proofFormat: "standalone-v8"`): account CBOR, its `V8StateProof` (`QTN-STATE-V8|ACCT|`) inclusion proof, the latest block's header fields (`stateRootHex`, `blockMmbRootHex`, `ctMmbRootHex`), the `BlockFinality` signature and consensus key (`409` while the account changed after the latest block). Verify with `qtn-cli verify account-proof` |
 | `GET` | `/chain/state/proof/{64-hex}` | Public | `application/json` | Generic 32-byte `QTN-STATE-V8|<NS>|` light-client `V8StateProof` (`Inclusion` or `Exclusion`, `proofFormat: "standalone-v8"`) paired with the latest finalized block header fields and `BlockFinality` signature |
+| `GET` | `/chain/randomness/latest` | Public | `application/json` | Latest PQ-`drand` randomness beacon bundle (`beaconKind: "latest"`): `fastBeaconHex`, `latestStrongBeaconHex`, `strongBeaconRound`, `height`, `timestampUnixMs`, and anchored `NS_GLOBAL` state proof (`standalone-v8` on `qtn-core`, `qmdb-current-v8` on `qtn-validator`/`qtn-gateway`) |
+| `GET` | `/chain/randomness/{height}` | Public | `application/json` | Historical per-block `FastBeacon` (`blockEntropyHex`, `timestampUnixMs`, `randaoRevealHex`, `nextRandaoCommitHex`) for a finalized height |
+| `GET` | `/chain/randomness/round/{round}` | Public | `application/json` | Resolved zero-bias `StrongBeaconRecord` (`beaconKind: "round"`, `strongBeaconHex`, `resolvedHeight`, `resolvedTimestampUnixMs`, `contributorCount`, `slashedContributors`, `skDigestHex`) with anchored `NS_BEACON` inclusion proof |
+| `GET` | `/chain/timelock/utc/{unlock_unix_secs}` | Public | `application/json` | Public UTC timelock decryption key lookup (`pub:vetkd::timelock_utc:<secs>`): returns `425 Too Early` + `Retry-After` while `last_block_timestamp_ms < unlock_unix_secs * 1000`, `404` when unlocked and awaiting first `public_tpk` extraction, and `200 OK` + `Cache-Control: public, max-age=31536000, immutable` once `PublicTimelockKeyRecord` (`29,568 B` 22-bit `PackedVetKdIdentityKeyV3` + `NS_BEACON` state proof) is archived |
 | `GET` | `/chain/blocks?from=H&limit=N` | Public | `application/json` | Paginated `FinalizedBlockSummary` list (`limit <= 200`; includes `timestamp_unix_ms`, `emission_slots`, `gas_refunded`, `aux_root_hex`, `system_ops_root_hex`, `system_op_kinds`) |
 | `GET` | `/chain/block/{height}` | Public | `application/json` | Single `FinalizedBlockSummary`, plus `body` (`systemOps`, `gatewayFee`, `txs`, `blockEntropyHex`) while the full block is retained in memory (last 128 blocks) |
 | `GET` | `/chain/receipt/{call_id}` | Public | `application/json` | Async post-finality threshold syscall receipt (`VetKdDerived` / `X509CertificateIssued`) |
@@ -308,6 +313,9 @@ system-op = { "FaucetCredit": { 1 => account, ? 2 => faucet-opening, 3 => uint, 
           / { "SlashValidator": { 1 => account, 25 => uint } }
           / { "Threshold": { 26 => threshold-command } }
           / { "EnqueueGatewayOrder": { 27 => gateway-order } }
+          / { "SubmitBeaconSeed": { 32 => uint, 1 => account, 33 => vetkd-ibe-ciphertext } }
+          / { "AnchorTimestampDigest": { 34 => bstr .size 32, 15 => uint, 35 => uint, 19 => account } }
+          / { "ArchivePublicTimelockKey": { 36 => uint, 15 => uint, 35 => uint, 37 => bstr } }
 account = bstr .size 16
 faucet-opening = { 1 => credential, 2 => bstr .size 16, 3 => bool, 4 => bstr }  ; 2 = u128 nonce, 4 = COSE_Sign1 PoP
 
@@ -317,11 +325,14 @@ faucet-opening = { 1 => credential, 2 => bstr .size 16, 3 => bool, 4 => bstr }  
 ; key 23 = mtc_last_landmark_unix, key 24 = pending_settled_mtc_orders), raw bstr (ByteBuf / ByteArray<N>)
 ; for all binary/hash/sig fields, leaf-only X.509 DER for issued certificates (key 16; single-cert PEM preserved for MTCs),
 ; Module-MP12 / KoalaBear schemas (schema_version resets to 1 at public testnet genesis), omitted zero/empty defaults,
-; AccountStateRepr keys 1..=14 (is_l2_signer = 14), AcmeAuthzRepr key 12 = caa_checked_unix,
+; AccountStateRepr keys 1..=17 (is_l2_signer = 14, unbond_unlock_unix_ms = 15, randao_nonce = 16, randao_commit = 17), AcmeAuthzRepr key 12 = caa_checked_unix,
 ; GasRateStateRepr keys 1..=7 (reserve_epoch = 6, reserve_rate_uqtn = 7),
-; FinalizedBlockSummaryRepr keys 1..=33 (key 5 = state_root, key 6 = block_mmb_root,
+; ServiceStakedPosSeal keys 1..=7 (randao_reveal = 6, next_randao_commit = 7),
+; QtnSimplexBlock keys 1..=15 (randao_reveal = 14, next_randao_commit = 15),
+; VetKdIdentityScope variants: AccountPrivate { 1 => account }, VerifiedDomain { 2 => tstr }, TimeLock { 3 => uint }, TimeLockUnixSec { 4 => uint }, BeaconRound { 5 => uint } (reserved for consensus StrongBeacon),
+; FinalizedBlockSummaryRepr keys 1..=35 (key 5 = state_root, key 6 = block_mmb_root,
 ; key 7 = block_state_root, 28 = timestamp_unix_ms, 29 = gas_refunded, 30 = emission_slots,
-; 31 = ct_mmb_root, 32 = system_ops_root, 33 = system_op_kinds), and ChainLedgerSnapshotRepr keys 1..=33
+; 31 = ct_mmb_root, 32 = system_ops_root, 33 = system_op_kinds, 34 = randao_reveal, 35 = next_randao_commit), and ChainLedgerSnapshotRepr keys 1..=39
 ; (pending_syscalls = 15, total_gas_supply = 16, cumulative_gas_minted = 17,
 ; cumulative_gas_consumed = 18, gas_rate = 19, emission_ema = 20, reserve_rate_votes = 21,
 ; cumulative_gas_refunded = 22, identity_registry = 23, clock_genesis_unix_ms = 24,
@@ -330,18 +341,21 @@ faucet-opening = { 1 => credential, 2 => bstr .size 16, 3 => bool, 4 => bstr }  
 ; committee_epochs = 30
 ; (CommitteeEpochState keys 1..=10: pairwise_seed_commitments = 8, active_signing_disputes = 9, transport_keys = 10;
 ; SigningDisputeSession keys 1..=14, signer_accounts = 13, signer_auth_pks = 14),
-; processed_fraud_proofs = 31, threshold_accounting = 32, threshold_history = 33).
+; processed_fraud_proofs = 31, threshold_accounting = 32, threshold_history = 33,
+; fast_beacon = 34, latest_strong_beacon = 35, latest_strong_beacon_round = 36,
+; beacon_window_blocks = 37, beacon_buffer = 38, beacon_entries = 39).
 ; SystemPrimitivePayload keys 57..=64 cover online signing dispute transactions:
 ; OpenSigningDispute (57..=61), RespondSigningDispute (62..=64), FinalizeSigningDispute.
 ; Multi-host qtn-validator RPC exposes GET /health, GET /rpc/status, GET /rpc/finalized,
 ; GET /rpc/account/{id}, GET /rpc/account/{id}/proof, GET /rpc/cert/{smt_key_hex}/proof,
-; GET /rpc/state/proof/{state_key_hex}, GET /rpc/mmb/block/{leaf_idx}/proof,
+; GET /rpc/state/proof/{state_key_hex}, GET /rpc/randomness/{latest,{height},round/{round}},
+; GET /rpc/timelock/utc/{unlock_unix_secs}, GET /rpc/mmb/block/{leaf_idx}/proof,
 ; GET /rpc/mmb/ct/{track}/{leaf_idx}/proof (AnchoredMtcInclusionProof), GET /rpc/mtc/{track}/{log_no}/*,
 ; GET /rpc/block/{height}, and POST /rpc/tx
 ; (all proof routes return self-verifying proof_format="qmdb-current-v8" bundles carrying
 ; anchor_height, block_summary, certified_digest_hex, certificate_hex, and simplex_block_cbor_hex);
-; stateless qtn-gateway proxies /chain/{status,finalized,account/*,cert/*,state/proof/*,mmb/*,block/*,tx}
-; and /mtc/{track}/{log_no}/* (preserving query strings and upstream Cache-Control headers) across upstreams with automatic failover.
+; stateless qtn-gateway proxies /chain/{status,finalized,account/*,cert/*,state/proof/*,randomness/*,timelock/*,mmb/*,block/*,tx}
+; and /mtc/{track}/{log_no}/* (preserving query strings and upstream Cache-Control / Retry-After headers) across upstreams with automatic failover.
 ; GET /rpc/block/{height} serves any finalized height (the latest 512 from memory, older ones
 ; from the validator's zstd-compressed BlockArchive); certificate_hex finalizes certified_digest_hex, which is
 ; the block's own digest_hex or, for a block finalized as an ancestor, a descendant's digest.
@@ -366,7 +380,8 @@ faucet-opening = { 1 => credential, 2 => bstr .size 16, 3 => bool, 4 => bstr }  
 | `403` | `urn:ietf:params:acme:error:unauthorized` | Invalid signature, cross-account access, SSRF port override, `pq_lock` rejection, forged cert revocation, invalid `PQ-vetKD` ZK proof, invalid EAB, `INSUFFICIENT_GAS`, `INSUFFICIENT_MINTED_GAS`, `GAS_WINDOW_MINT_CAP_EXCEEDED`, `INSUFFICIENT_LIQUID_QTN`, `INVALID_RESERVE_RATE_VOTE`, or `INSUFFICIENT_VALIDATOR_STAKE` |
 | `403` | `urn:ietf:params:acme:error:caa` | RFC 8659 CAA forbids `quantumtrust.network`, or the CAA check is older than 8 h at finalize |
 | `403` | `urn:ietf:params:acme:error:unauthorized` | Identity registry: `IDENTITY_DNS_PROOF_REQUIRED`, `IDENTITY_OWNED_BY_ANOTHER_ACCOUNT`, `IDENTITY_ACCOUNT_SCOPE_MISMATCH`, `INVALID_IDENTITY_URI` |
-| `409` | `urn:ietf:params:acme:error:conflict` | `keyChange` target key already belongs to another account |
+| `409` | `urn:ietf:params:acme:error:conflict` | `keyChange` target key already belongs to another account, or `TSA_DIGEST_ALREADY_ANCHORED` on `POST /pki/tsa/timestamp` |
+| `425` | `urn:ietf:params:acme:error:rejectedIdentifier` | `TIMELOCK_LOCKED` (`unlock_unix_secs` has not yet been reached by finalized BFT wall-clock `last_block_timestamp_ms`; includes `Retry-After`) |
 | `429` | `urn:ietf:params:acme:error:rateLimited` | `BLOCK_RATE_LIMITED` (block production > 300 slots ahead of the wall clock) or `SYSTEM_OP_BACKLOG` |
 | `413` | `urn:ietf:params:acme:error:malformed` | HTTP body exceeds `4 MiB` on `qtn-core` ACME gateway (`2 MiB` wire / `1 MiB` CBOR on `qtn-validator`) |
 | `503` | *(empty body)* | Concurrency limit (`128` active connections) exceeded |
@@ -378,6 +393,7 @@ Chain transaction errors (`POST /chain/tx`, JSON `{"error": …}`) use stable pr
 `INVALID_DEAL_PROOF`, `INVALID_ACC_PROOF`, `SELFTEST_SIG_REJECTED`,
 `SIGNING_DISPUTE_REJECTED`, `INVALID_SIGN_DISPUTE_PROOF`, `FRAUD_EVIDENCE_REJECTED`,
 `DUPLICATE_FRAUD_PROOF`, `L2_SIGNER_KEYS_LOCKED`,
+`INVALID_RANDAO_REVEAL`, `TIMELOCK_LOCKED`, `VETKD_RESERVED_BEACON_SCOPE`, `TSA_DIGEST_ALREADY_ANCHORED`,
 `NO_BLIND_SIGN`, `VAULT_AUTH_FAILED`, `NONCE_REUSE_ABORT`.
 
 ## 6. Simplex Threshold Protocol
@@ -454,7 +470,7 @@ The integer keys below are local to the named type. Wire enums follow the Rust `
 | `HeadReport` | 1 chain, 2 height, 3 digest, 4 challenge, 5 action, 6 validator public key, 7 signature |
 | `DAcmeReplicaAttestation` | 11 CAA observation time in Unix seconds, included in the signed message. Signed-genesis issuance requires a positive, fresh time. The message and replay domains are `QTN-DACME-CHAIN-V21\|` and `QTN-DACME-DIGEST-V21\|` |
 | `SystemPrimitivePayload` | `AuthorizeThresholdFee` uses 65 request signing digest, 66 maximum Gas and 67 valid-through height. `ReportThresholdFraud` uses 68 encoded `FraudEvidence`. `ProposeCommitteeRotation` uses 69 consent, required with signed genesis. `RequestThresholdX509Cert` also signs 70 leaf profile, 71 URI SANs and 72 email SANs. All six resharing actions after proposal require the exact 32-byte rotation ID at key 73 |
-| `PendingSyscallEntry` | 1 context, 2 debited account, 3 paid Gas, 4 next attempt, 5 attempt deadline, 6 previous digest, 7 signing, 8 derivation, 9 valid-through height, 10 specification, 11 fee digest, 12 CRL metadata, 13 optional test target |
+| `PendingSyscallEntry` | 1 context, 2 debited account, 3 paid Gas, 4 next attempt, 5 attempt deadline, 6 previous digest, 7 signing, 8 derivation, 9 valid-through height, 10 specification, 11 fee digest, 12 CRL metadata, 13 optional test target, 14 optional `StrongBeacon` round |
 | `AuthorizedOrderSpec` | 1–4 issuer country, organization, CN and SKI, 5 entropy, 6 issue time, 7 days, 8 subject key, 9 CN, 10 DNS names, 11 registration, 12 SMT path, 13 transaction index, 14 CDP, 15 AIA, 16 evidence digest, 17 TBS SHA-256, 18 CAA deadline in seconds, 19 profile, 20 URI SANs, 21 email SANs, 22 previous identity records (nullable, in URI order) |
 | `Accounting` | 1 master usage, 2 spent interval maps by [slot, key ID, epoch], 3 retired master usage by key ID, 4 rotation sequences, 5 signed genesis, 6 latest CRLs by issuer, 7 ceremony states by slot. Slot keys are integers 1, 2 and 3 for root, ICA and vetKD |
 | `CeremonyState` | 1 active epoch (0 while inactive), 2 last test sequence, 3 optional rotation pass with target and receipt digest |

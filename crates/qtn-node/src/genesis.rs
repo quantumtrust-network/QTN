@@ -54,6 +54,17 @@ pub(crate) struct Trust {
     pub digest: [u8; 32],
 }
 
+/// Computes a genesis validator's initial stateless-seed `RANDAO` commitment `C_0` (`nonce = 0`).
+pub fn initial_validator_randao_commit(
+    chain_id: &str,
+    account: AccountId,
+    sk: &crate::mldsa_scheme::MlDsa65PrivateKey,
+) -> [u8; 32] {
+    let seed = qtn_core::chain_kernel::derive_validator_randao_master_seed(sk.seed_bytes());
+    let (r0, _) = qtn_core::chain_kernel::derive_randao_step(&seed, chain_id, account, 0);
+    qtn_core::chain_kernel::compute_randao_commit(chain_id, account, 0, &r0)
+}
+
 impl PublicGenesis {
     pub fn digest(&self) -> Result<[u8; 32], String> {
         hash(
@@ -127,6 +138,11 @@ impl PublicGenesis {
         if to_canonical_compact_vec(&snapshot)? != g.snapshot.as_slice()
             || snapshot.chain_id != chain_id
             || snapshot.height != 0
+            || snapshot.genesis_unix_ms == 0
+            || snapshot.last_block_timestamp_ms < snapshot.genesis_unix_ms
+            || snapshot.beacon_window_blocks == 0
+            || !snapshot.beacon_buffer.is_empty()
+            || !snapshot.beacon_entries.is_empty()
             || !snapshot.threshold_accounting.signed_genesis
             || !snapshot.threshold_history.is_empty()
             || snapshot.next_call_id != 1
@@ -169,9 +185,11 @@ impl PublicGenesis {
                 0,
             );
             if derived != *account
-                || accounts
-                    .get(account)
-                    .is_none_or(|a| a.locked_bond_uqtn == 0)
+                || accounts.get(account).is_none_or(|a| {
+                    a.locked_bond_uqtn == 0
+                        || a.randao_nonce != 0
+                        || *a.randao_commit == [0u8; 32]
+                })
             {
                 return Err("missing or mismatched validator account".into());
             }
@@ -412,7 +430,10 @@ mod tests {
         let mut holders = BTreeMap::new();
         for i in 1..=n {
             let k = MlDsa65PrivateKey::from_seed_bytes([i; 32]);
-            validators.insert(k.public_key(), register(&mut chain, &k));
+            let acct = register(&mut chain, &k);
+            chain.accounts.get_mut(&acct).unwrap().randao_commit =
+                ByteArray::new(initial_validator_randao_commit(id, acct, &k));
+            validators.insert(k.public_key(), acct);
             keys.insert(k.public_key(), k);
         }
         let mut transcripts = BTreeMap::new();
@@ -567,14 +588,38 @@ mod tests {
         let loaded = load(&g).unwrap();
         let mut primary = loaded.instantiate_chain(&loaded.genesis_snapshot).unwrap();
         let mut replica = loaded.instantiate_chain(&loaded.genesis_snapshot).unwrap();
+        let (first_pk, &first_acct) = validators.iter().next().unwrap();
+        let first_seed = qtn_core::chain_kernel::derive_validator_randao_master_seed(
+            keys[first_pk].seed_bytes(),
+        );
+        let (r0, c1) =
+            qtn_core::chain_kernel::derive_randao_step(&first_seed, id, first_acct, 0);
+        assert!(primary
+            .execute_simplex_block(first_acct, 1, loaded.genesis_unix_ms + 2000, 1, [9; 32], vec![], vec![])
+            .is_err());
+        let mut bad_r0 = r0;
+        bad_r0[0] ^= 1;
+        assert!(primary
+            .execute_simplex_block_with_randao(
+                first_acct,
+                1,
+                loaded.genesis_unix_ms + 2000,
+                1,
+                [9; 32],
+                Some((bad_r0, c1)),
+                vec![],
+                vec![],
+            )
+            .is_err());
         let apply = |chain: &mut QuantumTrustChain| {
             chain
-                .execute_simplex_block(
-                    *validators.values().next().unwrap(),
+                .execute_simplex_block_with_randao(
+                    first_acct,
                     1,
                     loaded.genesis_unix_ms + 2000,
                     1,
                     [9; 32],
+                    Some((r0, c1)),
                     vec![],
                     vec![],
                 )

@@ -5112,6 +5112,9 @@ mod tests {
             received_gas: 0,
             guardian_account: None,
             is_l2_signer: false,
+            randao_nonce: 0,
+            randao_commit: ByteArray::new([0u8; 32]),
+            unbond_unlock_unix_ms: 0,
         };
         assert!(crate::chain_kernel::AccountState::from_repr(bad_acct).is_err());
     }

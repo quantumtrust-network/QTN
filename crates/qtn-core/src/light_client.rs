@@ -10,13 +10,16 @@
 //! 4. the 43-of-64 fast-plane `BlockFinality` signature over `(height, block_state_root)` verifies
 //!    under the consensus public key.
 
-use crate::chain_kernel::{AccountId, AccountState, FinalizedPublicBlock, StateRootInputs};
+use crate::chain_kernel::{
+    derive_onchain_randomness, AccountId, AccountState, FinalizedPublicBlock, StateRootInputs,
+};
 use crate::fast_plane::{ConsensusBlockSignature, ConsensusPublicKey, ConsensusPurpose};
-use crate::ring::ct_eq_bytes;
 use crate::mtc_plants::Hash256;
+use crate::ring::ct_eq_bytes;
 use crate::state_delta::{
-    acct_state_key, decode_state_db_entry, encode_acct_value, verify_standalone_v8_state_proof,
-    DecodedStateEntry, V8StateProof,
+    acct_state_key, beacon_round_state_key, decode_state_db_entry, encode_acct_value,
+    global_state_key, tsa_digest_state_key, verify_standalone_v8_state_proof,
+    BeaconNamespaceEntry, DecodedStateEntry, V8StateProof,
 };
 use serde_json::Value;
 
@@ -266,6 +269,300 @@ pub fn verify_v8_state_proof_json(
         chain_id,
         height,
         timestamp_unix_ms,
+        state_root,
+        block_state_root,
+        consensus_pk_digest,
+        consensus_pk_pinned,
+    })
+}
+
+/// Offline verification result for `GET /chain/randomness/{latest,{height},round/{round}}`.
+#[derive(Clone, Debug)]
+pub struct VerifiedRandomnessBeaconProof {
+    pub kind: String,
+    pub chain_id: String,
+    pub height: u64,
+    pub timestamp_unix_ms: u64,
+    pub fast_beacon: Hash256,
+    pub latest_strong_beacon: Hash256,
+    pub strong_beacon_round: u64,
+    pub derived_randomness: Option<Hash256>,
+    pub state_root: Hash256,
+    pub block_state_root: Hash256,
+    pub consensus_pk_digest: Hash256,
+    pub consensus_pk_pinned: bool,
+}
+
+/// Offline verification result for `POST /pki/tsa/timestamp` tokens.
+#[derive(Clone, Debug)]
+pub struct VerifiedTimestampToken {
+    pub digest: Hash256,
+    pub submitter: AccountId,
+    pub anchored_height: u64,
+    pub anchored_timestamp_unix_ms: u64,
+    pub fast_beacon: Hash256,
+    pub latest_strong_beacon: Hash256,
+    pub chain_id: String,
+    pub proven_at_height: u64,
+    pub state_root: Hash256,
+    pub block_state_root: Hash256,
+    pub consensus_pk_digest: Hash256,
+    pub consensus_pk_pinned: bool,
+}
+
+/// Verifies a randomness beacon proof bundle (`GET /chain/randomness/{latest,{height},round/{round}}`)
+/// offline against the `V8` unified `state_root`, `block_state_root`, and 43-of-64 `BlockFinality`
+/// signature (`QTN-BFT-CLOCK-BEACON-V1` §4.1 & §4.4).
+pub fn verify_randomness_beacon_proof_json(
+    bundle: &Value,
+    pinned_consensus_pk_digest: Option<&Hash256>,
+    derive_domain_and_context: Option<(&str, &[u8])>,
+) -> Result<VerifiedRandomnessBeaconProof, String> {
+    let beacon_kind = bundle
+        .get("beaconKind")
+        .and_then(Value::as_str)
+        .unwrap_or("latest")
+        .to_string();
+    let (
+        chain_id,
+        block_height,
+        block_ts_ms,
+        state_root,
+        block_state_root,
+        consensus_pk_digest,
+        consensus_pk_pinned,
+    ) = verify_v8_block_and_finality(bundle, pinned_consensus_pk_digest)?;
+
+    let blk = field(bundle, "block")?;
+    let block_entropy = hash_field(blk, "blockEntropyHex")?;
+
+    let (target_height, target_ts_ms, fast_beacon, latest_strong_beacon, strong_beacon_round) =
+        match beacon_kind.as_str() {
+            "latest" => {
+                let fast = hash_field(bundle, "fastBeaconHex")?;
+                let strong = hash_field(bundle, "latestStrongBeaconHex")?;
+                let round = u64_field(bundle, "strongBeaconRound")?;
+                let h = u64_field(bundle, "height")?;
+                if h != block_height || !ct_eq_bytes(&fast, &block_entropy) {
+                    return Err(
+                        "BEACON_PROOF_INVALID: fastBeaconHex or height mismatches finalized block header"
+                            .into(),
+                    );
+                }
+                let expected_key = global_state_key();
+                let key = hash_field(bundle, "stateKeyHex")?;
+                if !ct_eq_bytes(&key, &expected_key) {
+                    return Err(
+                        "BEACON_PROOF_INVALID: stateKeyHex does not match GLOBAL V8 key".into(),
+                    );
+                }
+                let proof: V8StateProof = cbor_field(bundle, "stateProofCborHex")?;
+                let raw = verify_standalone_v8_state_proof(&proof, &expected_key, &state_root)?
+                    .ok_or("BEACON_PROOF_INVALID: exclusion proof supplied for GLOBAL state")?;
+                let DecodedStateEntry::Global(g) = decode_state_db_entry(&expected_key, raw)? else {
+                    return Err("BEACON_PROOF_INVALID: state entry is not Global".into());
+                };
+                if g.height != block_height
+                    || !ct_eq_bytes(&*g.fast_beacon, &fast)
+                    || !ct_eq_bytes(&*g.latest_strong_beacon, &strong)
+                    || g.latest_strong_beacon_round != round
+                {
+                    return Err(
+                        "BEACON_PROOF_INVALID: GlobalEconomicsState fields mismatch reported beacon"
+                            .into(),
+                    );
+                }
+                (block_height, block_ts_ms, fast, strong, round)
+            }
+            "height" => {
+                let fast = hash_field(bundle, "fastBeaconHex")?;
+                let h = u64_field(bundle, "height")?;
+                let ts = u64_field(bundle, "timestampUnixMs")?;
+                if h != block_height
+                    || ts != block_ts_ms
+                    || !ct_eq_bytes(&fast, &block_entropy)
+                {
+                    return Err(
+                        "BEACON_PROOF_INVALID: historical block header mismatches height/timestamp/fastBeaconHex"
+                            .into(),
+                    );
+                }
+                let strong = bundle
+                    .get("latestStrongBeaconHex")
+                    .and_then(Value::as_str)
+                    .map(|_| hash_field(bundle, "latestStrongBeaconHex"))
+                    .transpose()?
+                    .unwrap_or([0u8; 32]);
+                let round = bundle
+                    .get("strongBeaconRound")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                if bundle.get("stateProofCborHex").is_some() {
+                    let expected_key = global_state_key();
+                    let proof: V8StateProof = cbor_field(bundle, "stateProofCborHex")?;
+                    let raw = verify_standalone_v8_state_proof(&proof, &expected_key, &state_root)?
+                        .ok_or("BEACON_PROOF_INVALID: exclusion proof supplied for GLOBAL state")?;
+                    let DecodedStateEntry::Global(g) = decode_state_db_entry(&expected_key, raw)?
+                    else {
+                        return Err("BEACON_PROOF_INVALID: state entry is not Global".into());
+                    };
+                    if g.height != h
+                        || !ct_eq_bytes(&*g.fast_beacon, &fast)
+                        || !ct_eq_bytes(&*g.latest_strong_beacon, &strong)
+                        || g.latest_strong_beacon_round != round
+                    {
+                        return Err(
+                            "BEACON_PROOF_INVALID: GlobalEconomicsState mismatches tip height proof"
+                                .into(),
+                        );
+                    }
+                }
+                (h, ts, fast, strong, round)
+            }
+            "round" => {
+                let round = u64_field(bundle, "strongBeaconRound")?;
+                let strong = hash_field(bundle, "strongBeaconHex")?;
+                let resolved_h = u64_field(bundle, "resolvedHeight")?;
+                let resolved_ts = u64_field(bundle, "resolvedTimestampUnixMs")?;
+                let expected_key = beacon_round_state_key(round);
+                let key = hash_field(bundle, "stateKeyHex")?;
+                if !ct_eq_bytes(&key, &expected_key) {
+                    return Err(
+                        "BEACON_PROOF_INVALID: stateKeyHex does not match BEACON round key".into(),
+                    );
+                }
+                let proof: V8StateProof = cbor_field(bundle, "stateProofCborHex")?;
+                let raw = verify_standalone_v8_state_proof(&proof, &expected_key, &state_root)?
+                    .ok_or("BEACON_PROOF_INVALID: exclusion proof supplied for StrongBeacon round")?;
+                let DecodedStateEntry::BeaconEntry(BeaconNamespaceEntry::StrongBeacon {
+                    strong_beacon,
+                }) = decode_state_db_entry(&expected_key, raw)?
+                else {
+                    return Err("BEACON_PROOF_INVALID: state entry is not StrongBeacon".into());
+                };
+                if strong_beacon.round != round
+                    || strong_beacon.resolved_height != resolved_h
+                    || strong_beacon.resolved_timestamp_unix_ms != resolved_ts
+                    || !ct_eq_bytes(&*strong_beacon.beacon_output, &strong)
+                {
+                    return Err(
+                        "BEACON_PROOF_INVALID: proven StrongBeaconRecord mismatches bundle fields"
+                            .into(),
+                    );
+                }
+                (resolved_h, resolved_ts, block_entropy, strong, round)
+            }
+            other => {
+                return Err(format!(
+                    "BEACON_PROOF_MALFORMED: unknown beaconKind '{}'",
+                    other
+                ))
+            }
+        };
+
+    let derived_randomness = derive_domain_and_context.map(|(domain, ctx)| {
+        derive_onchain_randomness(
+            &chain_id,
+            target_height,
+            &fast_beacon,
+            &latest_strong_beacon,
+            domain,
+            ctx,
+        )
+    });
+
+    Ok(VerifiedRandomnessBeaconProof {
+        kind: beacon_kind,
+        chain_id,
+        height: target_height,
+        timestamp_unix_ms: target_ts_ms,
+        fast_beacon,
+        latest_strong_beacon,
+        strong_beacon_round,
+        derived_randomness,
+        state_root,
+        block_state_root,
+        consensus_pk_digest,
+        consensus_pk_pinned,
+    })
+}
+
+/// Computes `SHA3-256(data)` for offline CLI document hashing (`POST /pki/tsa/timestamp`).
+pub fn sha3_256_digest(data: &[u8]) -> Hash256 {
+    use sha3::{Digest, Sha3_256};
+    Sha3_256::digest(data).into()
+}
+
+/// Verifies a PQ Timestamp Authority token (`POST /pki/tsa/timestamp`) offline against the `V8`
+/// unified `state_root`, `block_state_root`, and 43-of-64 `BlockFinality` signature.
+pub fn verify_timestamp_token_json(
+    bundle: &Value,
+    expected_digest: Option<&Hash256>,
+    pinned_consensus_pk_digest: Option<&Hash256>,
+) -> Result<VerifiedTimestampToken, String> {
+    let digest = hash_field(bundle, "digestHex")?;
+    if let Some(exp) = expected_digest {
+        if !ct_eq_bytes(exp, &digest) {
+            return Err(format!(
+                "TSA_TOKEN_INVALID: token covers digest {}, expected {}",
+                hex::encode(digest),
+                hex::encode(exp)
+            ));
+        }
+    }
+    let submitter: AccountId = str_field(bundle, "submitter")?
+        .parse()
+        .map_err(|e| format!("TSA_TOKEN_MALFORMED: submitter: {e}"))?;
+    let anchored_height = u64_field(bundle, "anchoredHeight")?;
+    let anchored_timestamp_unix_ms = u64_field(bundle, "anchoredTimestampUnixMs")?;
+    let fast_beacon = hash_field(bundle, "fastBeaconHex")?;
+    let latest_strong_beacon = hash_field(bundle, "latestStrongBeaconHex")?;
+
+    let (
+        chain_id,
+        proven_at_height,
+        _block_ts_ms,
+        state_root,
+        block_state_root,
+        consensus_pk_digest,
+        consensus_pk_pinned,
+    ) = verify_v8_block_and_finality(bundle, pinned_consensus_pk_digest)?;
+
+    let expected_key = tsa_digest_state_key(&digest);
+    let key = hash_field(bundle, "stateKeyHex")?;
+    if !ct_eq_bytes(&key, &expected_key) {
+        return Err("TSA_TOKEN_INVALID: stateKeyHex does not match TSA V8 key".into());
+    }
+    let proof: V8StateProof = cbor_field(bundle, "stateProofCborHex")?;
+    let raw = verify_standalone_v8_state_proof(&proof, &expected_key, &state_root)?
+        .ok_or("TSA_TOKEN_INVALID: exclusion proof supplied for timestamp anchor")?;
+    let DecodedStateEntry::BeaconEntry(BeaconNamespaceEntry::TimestampAnchor {
+        timestamp_anchor,
+    }) = decode_state_db_entry(&expected_key, raw)?
+    else {
+        return Err("TSA_TOKEN_INVALID: state entry is not TimestampAnchor".into());
+    };
+    if !ct_eq_bytes(&*timestamp_anchor.digest, &digest)
+        || timestamp_anchor.submitter != submitter
+        || timestamp_anchor.anchored_height != anchored_height
+        || timestamp_anchor.timestamp_unix_ms != anchored_timestamp_unix_ms
+        || !ct_eq_bytes(&*timestamp_anchor.fast_beacon, &fast_beacon)
+        || !ct_eq_bytes(&*timestamp_anchor.latest_strong_beacon, &latest_strong_beacon)
+    {
+        return Err(
+            "TSA_TOKEN_INVALID: proven TimestampAnchorRecord mismatches token metadata".into(),
+        );
+    }
+
+    Ok(VerifiedTimestampToken {
+        digest,
+        submitter,
+        anchored_height,
+        anchored_timestamp_unix_ms,
+        fast_beacon,
+        latest_strong_beacon,
+        chain_id,
+        proven_at_height,
         state_root,
         block_state_root,
         consensus_pk_digest,

@@ -12,10 +12,11 @@ Built strictly on top of `qtn-core`'s public Rust APIs with **zero `commonware-*
   - `Gas` & E-RoT pricing: `burn-gas` (100% permanent `QTN` burn, works even at `0 Gas`), `transfer-gas` (1-hop `minted_gas → received_gas`), `set-reserve-rate` (validator Passkey vote on next 24h epoch `r_reserve` floor).
   - Transfers & staking: `transfer`, `bond`, `unbond` (`14d` L1 / `28d` L2 signer cooldown), `claim` (unbonded stake), `claim-rewards` (validator / L2 signer staking rewards), `delegate`, `undelegate`.
   - Passkey lifecycle & onboarding: `add-key` (with optional `--enable-pq-lock`), `revoke-key`, `set-guardian`, `register-account` (automatically attaches mandatory `COSE_Sign1` PoP).
-- **IETF PLANTS MTC & Offline Module-MP12 `PQ-vetKD`**:
+- **IETF PLANTS MTC, PQ Randomness Beacon, PQ TSA & Offline Module-MP12 `PQ-vetKD`**:
   - `mtc` (`tree-head`, `ca`, `cosigners`, `checkpoint`, `landmarks` across `--track track-a|track-b`).
-  - `vetkd` (`keygen-tpk`, pure offline `encrypt` with `--scope-account` / `--scope-domain` / `--scope-timelock`, one-time `extract-key` / `recover-key`, infinite 0-RPC offline `decrypt`, and single-step `derive`).
-- **Offline Verification**: `verify cert` (RFC 9881 `ML-DSA-65`), `mtc-verify` / `verify mtc` (clock-anchored 12-step `draft-ietf-plants-merkle-tree-certs-09` verifier supporting both Standalone `CA + >= 2 Mirror Cosigners` and 0-signature Landmark-Relative certificates) and `verify account-proof` (light client: account leaf → Merkle path → `V8` block state root → `43-of-64` `BlockFinality` signature; pin the consensus key with `--consensus-pk-digest`).
+  - `vetkd` (`keygen-tpk`, pure offline `encrypt` with `--scope-account` / `--scope-domain` / `--scope-timelock` / `--scope-timelock-utc`, one-time `extract-key` (`--public-tpk`) / `recover-key`, infinite 0-RPC offline `decrypt`, single-step `derive`, and `timelock-encrypt` / `timelock-decrypt`).
+  - `beacon` (`get` latest / `--round` / `--height`, offline `verify`, PQ TSA `tsa`, and `verify-tsa`).
+- **Offline Verification**: `verify cert` (RFC 9881 `ML-DSA-65`), `mtc-verify` / `verify mtc` (clock-anchored 12-step `draft-ietf-plants-merkle-tree-certs-09` verifier supporting both Standalone `CA + >= 2 Mirror Cosigners` and 0-signature Landmark-Relative certificates), `verify timestamp-token` (offline PQ TSA anchor verification), and `verify account-proof` (light client: account leaf → Merkle path → `V8` block state root → `43-of-64` `BlockFinality` signature; pin the consensus key with `--consensus-pk-digest`).
 
 ## Build & Quick Start
 

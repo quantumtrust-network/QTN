@@ -185,11 +185,15 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
             L2SignerRegistration, ThresholdKeySlot as Slot,
         },
         p2p_node::sign_threshold_vote,
-        pq_vetkd::{client_decrypt_with_vetkd_share, run_pq_vetkd_dkg},
+        pq_vetkd::{
+            client_decrypt_with_vetkd_share, run_pq_vetkd_dkg, VetKdIdentityScope,
+            DEFAULT_STRONG_BEACON_IDENTITY,
+        },
         shamir::setup_pairwise_prf_network,
         stable_codec::to_canonical_compact_vec,
         state_delta::{
-            decode_state_db_entry, receipt_state_key, syscall_state_key, DecodedStateEntry,
+            beacon_round_state_key, decode_state_db_entry, receipt_state_key, syscall_state_key,
+            BeaconNamespaceEntry, DecodedStateEntry,
         },
         storage::STORAGE_SCHEMA_VERSION,
         system_ops::SystemOp,
@@ -281,8 +285,15 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
     let wallet = mk_key(&mut rng);
     let caller = reg_acct(&mut chain, &wallet);
     let mut val_map = BTreeMap::new();
-    for k in &validators {
-        reg_acct(&mut chain, k);
+    let mut val0_acct = caller;
+    for (idx, k) in validators.iter().enumerate() {
+        let acct = reg_acct(&mut chain, k);
+        if idx == 0 {
+            val0_acct = acct;
+        }
+        chain.accounts.get_mut(&acct).unwrap().randao_commit = ByteArray::new(
+            qtn_node::genesis::initial_validator_randao_commit(LIVE_CHAIN, acct, k),
+        );
         val_map.insert(k.public_key(), k);
     }
 
@@ -293,6 +304,7 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
     chain.ica_ski = qtn_core::x509::compute_ski_20(&chain.ica_transcript.pk_bytes);
     chain.threshold_accounting = Accounting::genesis(*master_id);
     chain.threshold_accounting.signed_genesis = true;
+    chain.beacon_window_blocks = 28;
 
     let mut transcripts = BTreeMap::new();
     let mut identities = BTreeMap::new();
@@ -412,7 +424,9 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
         &mut rng,
     );
     chain.pending_system_ops.clear();
-    chain.last_block_timestamp_ms = qtn_core::clock::unix_now_ms();
+    let now_ms = qtn_core::clock::monotonic_unix_now_ms();
+    chain.genesis_unix_ms = now_ms;
+    chain.last_block_timestamp_ms = now_ms;
     let mut g = PublicGenesis {
         version: 21,
         schema: STORAGE_SCHEMA_VERSION,
@@ -814,6 +828,105 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
         assert_eq!(comb.aggregate, receipt.aggregate);
         comb.witnesses.extend(receipt.witnesses);
     }
+    // Pre-fund Gas (`tx_nonce = 1`) and buffer 1 garbage `SubmitBeaconSeed` (`tx_nonce = 2`, 0 Gas)
+    // BEFORE delivering `call_id = 1` self-test so `garbage_ct` is deterministically buffered in
+    // `NS_BEACON_BUF` before `VetKd` activation allows `StrongBeacon` Round 1 to auto-enqueue!
+    let sk = ml_dsa_65::PrivateKey::try_from_bytes(*wallet.raw_sk_bytes()).unwrap();
+    let sign_tx = |n, payload| {
+        sign_passkey_tx_for_chain(LIVE_CHAIN, caller, "holder", n, payload, Some(&sk), None)
+    };
+    let caller_bond_before: u64 = serde_json::from_slice::<serde_json::Value>(
+        &http_call(&rpc[0], &format!("/rpc/account/{caller}"), &[]).unwrap(),
+    )
+    .unwrap()["locked_bond_uqtn"]
+        .as_u64()
+        .unwrap();
+    let r1_scope = VetKdIdentityScope::BeaconRound { round: 1 }.canonical_scope_for_chain(LIVE_CHAIN);
+    let honest_val0_ct = pq_vetkd_encrypt(
+        &master,
+        &r1_scope,
+        DEFAULT_STRONG_BEACON_IDENTITY,
+        &[0xA1; 32],
+        &mut rng,
+    );
+    let val0_sk = ml_dsa_65::PrivateKey::try_from_bytes(*validators[0].raw_sk_bytes()).unwrap();
+    assert!(http_call(
+        edge,
+        "/chain/tx",
+        &cbor2::to_canonical_vec(&sign_passkey_tx_for_chain(
+            LIVE_CHAIN,
+            val0_acct,
+            "holder",
+            1,
+            Tx::SubmitBeaconSeed {
+                beacon_round: 1,
+                ciphertext: honest_val0_ct,
+            },
+            Some(&val0_sk),
+            None,
+        ))
+        .unwrap()
+    )
+    .is_some());
+    let mut garbage_ct = pq_vetkd_encrypt(
+        &master,
+        &r1_scope,
+        DEFAULT_STRONG_BEACON_IDENTITY,
+        &[0xEE; 32],
+        &mut rng,
+    );
+    garbage_ct.encrypted_payload[0] ^= 0xFF;
+    assert!(http_call(
+        edge,
+        "/chain/tx",
+        &cbor2::to_canonical_vec(&sign_tx(
+            1,
+            Tx::BurnQtnForGas {
+                recipient: caller,
+                gas_amount: 100,
+                max_burn_uqtn: 5_000_000,
+            }
+        ))
+        .unwrap()
+    )
+    .is_some());
+    wait_for(Box::new(|| {
+        rpc.iter()
+            .all(|a| {
+                http_call(a, &format!("/rpc/account/{caller}"), &[]).is_some_and(|b| {
+                    serde_json::from_slice::<serde_json::Value>(&b).unwrap()["tx_nonce"] == 1
+                })
+            })
+            .then_some(())
+    }));
+    assert!(http_call(
+        edge,
+        "/chain/tx",
+        &cbor2::to_canonical_vec(&sign_tx(
+            2,
+            Tx::SubmitBeaconSeed {
+                beacon_round: 1,
+                ciphertext: garbage_ct,
+            }
+        ))
+        .unwrap()
+    )
+    .is_some());
+    wait_for(Box::new(|| {
+        rpc.iter()
+            .all(|a| {
+                let c_ok = http_call(a, &format!("/rpc/account/{caller}"), &[]).is_some_and(|b| {
+                    serde_json::from_slice::<serde_json::Value>(&b).unwrap()["tx_nonce"] == 2
+                });
+                let v_ok =
+                    http_call(a, &format!("/rpc/account/{val0_acct}"), &[]).is_some_and(|b| {
+                        serde_json::from_slice::<serde_json::Value>(&b).unwrap()["tx_nonce"] == 1
+                    });
+                c_ok && v_ok
+            })
+            .then_some(())
+    }));
+
     assert!(http_call(
         edge,
         "/chain/threshold",
@@ -840,33 +953,6 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
     }));
 
     // 2. Real User `CallAppVaultDerive` Order + Worker `#9` Exit & Reselection to `{1..=8, 10}` (`A05`)!
-    let sk = ml_dsa_65::PrivateKey::try_from_bytes(*wallet.raw_sk_bytes()).unwrap();
-    let sign_tx = |n, payload| {
-        sign_passkey_tx_for_chain(LIVE_CHAIN, caller, "holder", n, payload, Some(&sk), None)
-    };
-    assert!(http_call(
-        edge,
-        "/chain/tx",
-        &cbor2::to_canonical_vec(&sign_tx(
-            1,
-            Tx::BurnQtnForGas {
-                recipient: caller,
-                gas_amount: 100,
-                max_burn_uqtn: 5_000_000,
-            }
-        ))
-        .unwrap()
-    )
-    .is_some());
-    wait_for(Box::new(|| {
-        rpc.iter()
-            .all(|a| {
-                http_call(a, &format!("/rpc/account/{caller}"), &[]).is_some_and(|b| {
-                    serde_json::from_slice::<serde_json::Value>(&b).unwrap()["tx_nonce"] == 1
-                })
-            })
-            .then_some(())
-    }));
     let gas_before: u64 = serde_json::from_slice::<serde_json::Value>(
         &http_call(&rpc[0], &format!("/rpc/account/{caller}"), &[]).unwrap(),
     )
@@ -884,7 +970,7 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
     let (tpk, tsk) = generate_transport_keypair(&mut rng);
     let user_order = GatewayOrder {
         request: sign_tx(
-            2,
+            3,
             Tx::CallAppVaultDerive {
                 identity_suffix: "live-e2e".into(),
                 ciphertext: user_ct.clone(),
@@ -899,11 +985,26 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
         &cbor2::to_canonical_vec(&user_order).unwrap()
     )
     .is_some());
+
+    // Discover `user_cid` (`caller_account == caller`) regardless of whether `StrongBeacon` Round 1
+    // auto-enqueued as `call_id == 2` or `call_id == 3`!
+    let user_cid_cell = std::cell::Cell::new(0u64);
     wait_for(Box::new(|| {
-        rpc.iter()
-            .all(|a| matches!(read_current(a, 2), Some(DecodedStateEntry::PendingSyscall(_))))
-            .then_some(())
+        for cand in [2u64, 3u64] {
+            let found = rpc.iter().all(|a| {
+                matches!(
+                    read_current(a, cand),
+                    Some(DecodedStateEntry::PendingSyscall(ref c)) if c.caller_account() == caller
+                )
+            });
+            if found {
+                user_cid_cell.set(cand);
+                return Some(());
+            }
+        }
+        None
     }));
+    let user_cid = user_cid_cell.get();
 
     // Simulate worker `#9` crashing/exiting and reselect `{1, 2, 3, 4, 5, 6, 7, 8, 10}`!
     drop(workers.remove(&9).unwrap());
@@ -912,7 +1013,7 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
         &mut workers,
         &reselected,
         &Job::ApproveDerivation {
-            call_id: 2,
+            call_id: user_cid,
             signers: reselected.clone(),
         },
     );
@@ -920,7 +1021,7 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
         edge,
         "/chain/threshold",
         &cbor2::to_canonical_vec(&ThreshCmd {
-            call_id: 2,
+            call_id: user_cid,
             action: Action::AuthorizeVetKdAttempt {
                 signers: reselected.clone(),
                 votes: permits_2,
@@ -930,7 +1031,7 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
     )
     .is_some());
 
-    let (dec2, scope2, ident2) = wait_decision(2);
+    let (dec2, scope2, ident2) = wait_decision(user_cid);
     let (shares2, _delta2) = {
         let mut pipes: Vec<_> = workers
             .iter_mut()
@@ -944,9 +1045,9 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
             })
             .collect();
         qtn_node::worker_rpc::drive_distributed_vetkd_derive_on_pipes(
-            &mut pipes, 2, dec2, &scope2, &ident2,
+            &mut pipes, user_cid, dec2, &scope2, &ident2,
         )
-        .expect("distributed SampleG + optimistic Derive(2)")
+        .expect("distributed SampleG + optimistic Derive(user)")
     };
     let mut receipt2 = None;
     for &id in &reselected {
@@ -954,13 +1055,13 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
         let rep = stream_witness_to_worker(
             w.0.stdout.as_mut().unwrap(),
             w.0.stdin.as_mut().unwrap(),
-            2,
+            user_cid,
             dec2,
             &shares2,
         )
         .expect("streamed V12 witness RPC");
         let Reply::Witness { receipt } = rep else {
-            panic!("worker #{id} Witness(2) failed");
+            panic!("worker #{id} Witness({user_cid}) failed");
         };
         let comb = receipt2.get_or_insert_with(|| receipt.clone());
         assert_eq!(comb.contributions_root, receipt.contributions_root);
@@ -971,7 +1072,7 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
         edge,
         "/chain/threshold",
         &cbor2::to_canonical_vec(&ThreshCmd {
-            call_id: 2,
+            call_id: user_cid,
             action: Action::DeliverVetKdReceipt {
                 derivation: receipt2.unwrap(),
             },
@@ -984,7 +1085,7 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
         rpc.iter()
             .all(|a| {
                 matches!(
-                    read_current(a, 2),
+                    read_current(a, user_cid),
                     Some(DecodedStateEntry::CompletedReceipt(
                         Receipt::VetKdDerived { .. }
                     ))
@@ -994,7 +1095,7 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
     }));
 
     // Verify receipt + finality certificate + QMDB Current proof through `qtn-gateway`!
-    let status_raw = fetch_edge_finalized("/chain/threshold/2");
+    let status_raw = fetch_edge_finalized(&format!("/chain/threshold/{user_cid}"));
     let status_json: serde_json::Value = serde_json::from_slice(&status_raw).unwrap();
     assert_eq!(status_json["type"], "receipt");
     let anchor_h = status_json["anchor_height"].as_u64().unwrap();
@@ -1026,19 +1127,20 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
         2 * 1024 * 1024,
     )
     .unwrap();
-    let rcpt_key = receipt_state_key(2);
+    let rcpt_key = receipt_state_key(user_cid);
     let proven_val = qmdb_proof
         .verify(&rcpt_key, &Digest::from(fin_entry.ledger_block.state_root))
         .unwrap()
         .unwrap();
     let DecodedStateEntry::CompletedReceipt(Receipt::VetKdDerived {
-        call_id: 2,
+        call_id: proven_cid,
         aggregated_share,
         ..
     }) = decode_state_db_entry(&rcpt_key, proven_val).unwrap()
     else {
         panic!("expected proven VetKdDerived receipt");
     };
+    assert_eq!(proven_cid, user_cid);
     let pt = client_decrypt_with_vetkd_share(&master, &tsk, &user_ct, &aggregated_share).unwrap();
     assert_eq!(pt, b"live-l2-e2e-ok");
 
@@ -1058,14 +1160,186 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
         .unwrap();
     assert_eq!(gas_after, gas_before - 50);
 
+    // 3. Live Multi-Process `StrongBeacon` Round 1 with Worker `#9` STILL Offline
+    //    + 1 Garbage Ciphertext Contributor Slashed (`100 bps`) + `NS_BEACON_BUF` Zero-Residue Check!
+    let sb_cid = if user_cid == 2 { 3 } else { 2 };
+    wait_for(Box::new(|| {
+        rpc.iter()
+            .all(|a| {
+                matches!(
+                    read_current(a, sb_cid),
+                    Some(DecodedStateEntry::PendingSyscall(ref c))
+                        if c.execution().and_then(|e| e.beacon_round) == Some(1)
+                )
+            })
+            .then_some(())
+    }));
+
+    let permits_3 = collect_votes(
+        &mut workers,
+        &reselected,
+        &Job::ApproveDerivation {
+            call_id: sb_cid,
+            signers: reselected.clone(),
+        },
+    );
+    assert!(http_call(
+        edge,
+        "/chain/threshold",
+        &cbor2::to_canonical_vec(&ThreshCmd {
+            call_id: sb_cid,
+            action: Action::AuthorizeVetKdAttempt {
+                signers: reselected.clone(),
+                votes: permits_3,
+            },
+        })
+        .unwrap()
+    )
+    .is_some());
+
+    let (dec3, scope3, ident3) = wait_decision(sb_cid);
+    assert_eq!(scope3, r1_scope);
+    assert_eq!(ident3, DEFAULT_STRONG_BEACON_IDENTITY);
+    let (shares3, _delta3) = {
+        let mut pipes: Vec<_> = workers
+            .iter_mut()
+            .filter(|(id, _)| reselected.contains(id))
+            .map(|(&id, w)| {
+                (
+                    id,
+                    w.0.stdout.as_mut().unwrap(),
+                    w.0.stdin.as_mut().unwrap(),
+                )
+            })
+            .collect();
+        qtn_node::worker_rpc::drive_distributed_vetkd_derive_on_pipes(
+            &mut pipes, sb_cid, dec3, &scope3, &ident3,
+        )
+        .expect("distributed SampleG + optimistic Derive(sb) for StrongBeacon_1")
+    };
+    let mut receipt3 = None;
+    for &id in &reselected {
+        let w = workers.get_mut(&id).unwrap();
+        let rep = stream_witness_to_worker(
+            w.0.stdout.as_mut().unwrap(),
+            w.0.stdin.as_mut().unwrap(),
+            sb_cid,
+            dec3,
+            &shares3,
+        )
+        .expect("streamed V12 witness RPC for StrongBeacon_1");
+        let Reply::Witness { receipt } = rep else {
+            panic!("worker #{id} Witness({sb_cid}) failed");
+        };
+        let comb = receipt3.get_or_insert_with(|| receipt.clone());
+        assert_eq!(comb.contributions_root, receipt.contributions_root);
+        assert_eq!(comb.aggregate, receipt.aggregate);
+        comb.witnesses.extend(receipt.witnesses);
+    }
+    assert!(http_call(
+        edge,
+        "/chain/threshold",
+        &cbor2::to_canonical_vec(&ThreshCmd {
+            call_id: sb_cid,
+            action: Action::DeliverVetKdReceipt {
+                derivation: receipt3.unwrap(),
+            },
+        })
+        .unwrap()
+    )
+    .is_some());
+
+    wait_for(Box::new(|| {
+        rpc.iter()
+            .all(|a| {
+                http_call(a, "/rpc/status", &[]).is_some_and(|b| {
+                    let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
+                    v["latest_strong_beacon_round"] == 1 && v["beacon_buffer_count"] == 0
+                })
+            })
+            .then_some(())
+    }));
+
+    let round1_raw = fetch_edge_finalized("/chain/randomness/round/1");
+    let round1_json: serde_json::Value = serde_json::from_slice(&round1_raw).unwrap();
+    let sb_hex = round1_json["strong_beacon_hex"].as_str().unwrap().to_string();
+    assert_eq!(sb_hex.len(), 64);
+    assert_ne!(sb_hex, "00".repeat(32));
+    assert!(round1_json["contributor_count"].as_u64().unwrap() >= 1);
+    assert_eq!(round1_json["slashed_count"].as_u64().unwrap(), 1);
+
+    // Independently verify the QMDB Current inclusion proof for `beacon_round_state_key(1)`!
+    let sb_anchor_h = round1_json["anchor_height"].as_u64().unwrap();
+    let sb_pkt_raw = fetch_edge_finalized(&format!("/chain/threshold/finality/{sb_anchor_h}"));
+    let mut sb_suffix: Vec<QtnSimplexBlock> = Vec::new();
+    let mut sb_cur_dig = round1_json["simplex_digest_hex"].as_str().unwrap().to_string();
+    let sb_cert_dig = round1_json["certified_digest_hex"].as_str().unwrap();
+    while sb_cur_dig != sb_cert_dig {
+        let b_raw = fetch_edge_finalized(&format!(
+            "/chain/block/{}",
+            sb_anchor_h + 1 + sb_suffix.len() as u64
+        ));
+        let b_json: serde_json::Value = serde_json::from_slice(&b_raw).unwrap();
+        let sb = hex::decode(b_json["simplex_block_cbor_hex"].as_str().unwrap()).unwrap();
+        sb_suffix.push(decode(&sb, 4 * 1024 * 1024).unwrap());
+        sb_cur_dig = b_json["digest_hex"].as_str().unwrap().to_string();
+    }
+    let sb_fin_entry =
+        FinalityPacket::verify(&sb_pkt_raw, &scheme, LIVE_CHAIN, sb_anchor_h, &sb_suffix).unwrap();
+    let sb_qmdb_proof: QtnVerifiableStateProof = decode(
+        &hex::decode(round1_json["verifiable_proof_cbor_hex"].as_str().unwrap()).unwrap(),
+        2 * 1024 * 1024,
+    )
+    .unwrap();
+    let sb_key = beacon_round_state_key(1);
+    let sb_proven_val = sb_qmdb_proof
+        .verify(&sb_key, &Digest::from(sb_fin_entry.ledger_block.state_root))
+        .unwrap()
+        .unwrap();
+    let DecodedStateEntry::BeaconEntry(BeaconNamespaceEntry::StrongBeacon { strong_beacon }) =
+        decode_state_db_entry(&sb_key, sb_proven_val).unwrap()
+    else {
+        panic!("expected proven StrongBeaconRecord round 1");
+    };
+    assert_eq!(hex::encode(*strong_beacon.beacon_output), sb_hex);
+    assert_eq!(strong_beacon.slashed_contributors, vec![caller]);
+
+    let caller_bond_after: u64 = serde_json::from_slice::<serde_json::Value>(
+        &http_call(&rpc[0], &format!("/rpc/account/{caller}"), &[]).unwrap(),
+    )
+    .unwrap()["locked_bond_uqtn"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(
+        caller_bond_after,
+        caller_bond_before - caller_bond_before / 100,
+        "garbage ciphertext contributor must be slashed 1% (100 bps) on-chain"
+    );
+
+    let Reply::Status {
+        consumed: w1_consumed_final,
+        ..
+    } = worker_req(workers.get_mut(&1).unwrap(), &Job::Status)
+    else {
+        panic!("expected worker #1 final status");
+    };
+    assert_eq!(w1_consumed_final, 3);
+
     println!(
         "{}",
         serde_json::json!({
             "status": "ok",
-            "call_id": 2,
+            "call_id": user_cid,
+            "strong_beacon_call_id": sb_cid,
+            "strong_beacon_round": 1,
+            "strong_beacon_hex": sb_hex,
+            "strong_beacon_contributors": strong_beacon.contributor_count,
+            "strong_beacon_slashed": 1,
+            "beacon_buffer_remaining": 0,
             "anchor_height": anchor_h,
             "reselected_signers": reselected,
             "wal_consumed_worker_1": w1_consumed,
+            "wal_consumed_worker_1_final": w1_consumed_final,
             "plaintext": String::from_utf8(pt).unwrap(),
         })
     );

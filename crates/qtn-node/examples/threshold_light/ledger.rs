@@ -58,6 +58,8 @@ fn certify(
         txs: ledger.txs.clone(),
         expected_block_state_root: Id::new(ledger.block_state_root),
         expected_header_hash: Id::new(ledger.header_hash()),
+        randao_reveal: ledger.pos_seal.randao_reveal,
+        next_randao_commit: ledger.pos_seal.next_randao_commit,
     };
     let digest = payload.digest();
     let proposal = Proposal::new(

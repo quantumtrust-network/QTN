@@ -119,7 +119,9 @@ fn fixture(
     let caller = account(&mut chain, &wallet);
     let mut val = BTreeMap::new();
     for k in validators {
-        account(&mut chain, k);
+        let acct = account(&mut chain, k);
+        chain.accounts.get_mut(&acct).unwrap().randao_commit =
+            ByteArray::new(qtn_node::genesis::initial_validator_randao_commit(CHAIN, acct, k));
         val.insert(k.public_key(), k);
     }
     let books = setup_pairwise_prf_network(13, &mut rng);
@@ -241,7 +243,9 @@ fn fixture(
         )
     });
     chain.pending_system_ops.clear();
-    chain.last_block_timestamp_ms = qtn_core::clock::unix_now_ms();
+    let now_ms = qtn_core::clock::monotonic_unix_now_ms();
+    chain.genesis_unix_ms = now_ms;
+    chain.last_block_timestamp_ms = now_ms;
     let mut g = PublicGenesis {
         version: 21,
         schema: qtn_core::storage::STORAGE_SCHEMA_VERSION,

@@ -29,7 +29,10 @@ use qtn_core::chain_kernel::{
     PasskeyCredential, SystemPrimitivePayload, DEFAULT_CHAIN_ID, MICRO_QTN,
 };
 use qtn_core::csr::{parse_x509_cert_serial_and_pk, verify_and_extract_x509_cert_serial_and_pk};
-use qtn_core::light_client::verify_account_proof_json;
+use qtn_core::light_client::{
+    sha3_256_digest, verify_account_proof_json, verify_randomness_beacon_proof_json,
+    verify_timestamp_token_json,
+};
 use qtn_core::mtc_plants::tiled_log::MtcCheckpoint;
 use qtn_core::mtc_plants::{
     extract_mtc_x509_serial_and_mldsa65_pk, is_valid_subtree_in_tree,
@@ -40,9 +43,10 @@ use qtn_core::mtc_plants::{
 };
 use qtn_core::pq_vetkd::{
     client_decrypt_with_vetkd_share, client_recover_and_verify_identity_key,
-    generate_transport_keypair, try_pq_vetkd_encrypt, vetkd_ibe_decrypt,
-    AggregatedEncryptedVetKdShare, PqTransportPublicKey, PqTransportSecretKey, PqVetKdCiphertext,
-    PqVetKdMasterPublicKey, VetKdDerivedIdentityKeyV3, VetKdIdentityScope,
+    derive_public_transport_keypair, generate_transport_keypair, try_pq_vetkd_encrypt,
+    vetkd_ibe_decrypt, AggregatedEncryptedVetKdShare, PqTransportPublicKey, PqTransportSecretKey,
+    PqVetKdCiphertext, PqVetKdMasterPublicKey, VetKdDerivedIdentityKeyV3, VetKdIdentityScope,
+    DEFAULT_PUBLIC_TIMELOCK_IDENTITY,
 };
 use zeroize::{Zeroize, Zeroizing};
 use qtn_core::ring::os_seeded_rng;
@@ -802,21 +806,30 @@ COMMANDS:
       & `/consistency` proofs before trusting any Landmark (`§7.4`), and enforces CA-signed fresh
       revocation & retired-generation status.
 
-  vetkd <keygen-tpk|encrypt|extract-key|recover-key|decrypt|derive>
-      keygen-tpk  --out-tpk <tpk.cbor> --out-tsk <tsk.cbor>
-      encrypt     [--mpk <mpk.cbor|json>] [--key <key.json>] [--scope-account <id> | --scope-domain <uri> | --scope-timelock <h>] --suffix <id> --message <text> --out <ct.json|cbor>
-                  (0-STARK, 0-Gas pure offline Module-MP12 FO-IBE encryption!)
-      extract-key --key <key.json> --suffix <id> [--scope-account <id> | --scope-domain <uri> | --scope-timelock <h>] --out <sk_id.cbor>
-                  (1-round RLWE-blinded extraction with zero ciphertext uploaded + 0-STARK algebraic check)
-      recover-key --mpk <mpk.cbor|json> --tsk <tsk.cbor> --agg-share <agg.cbor|json> --scope <str> --identity <str> --out <sk_id.cbor>
-      decrypt     --mpk <mpk.cbor|json> --sk-id <sk_id.cbor> --ct <ct.json|cbor>
-                  (100% offline reusable identity-key decryption in ~34 us!)
-      derive      --key <key.json> --ct <ct.json>
+  vetkd <keygen-tpk|encrypt|extract-key|recover-key|decrypt|derive|timelock-encrypt|timelock-decrypt>
+      keygen-tpk       --out-tpk <tpk.cbor> --out-tsk <tsk.cbor>
+      encrypt          [--mpk <mpk.cbor|json>] [--key <key.json>] [--scope-account <id> | --scope-domain <uri> | --scope-timelock <h> | --scope-timelock-utc <secs>] --suffix <id> --message <text> --out <ct.json|cbor>
+                       (0-STARK, 0-Gas pure offline Module-MP12 FO-IBE encryption!)
+      extract-key      --key <key.json> [--suffix <id>] [--scope-account <id> | --scope-domain <uri> | --scope-timelock <h> | --scope-timelock-utc <secs>] [--public-tpk] --out <sk_id.cbor>
+                       (1-round RLWE-blinded extraction with zero ciphertext uploaded + 0-STARK algebraic check)
+      recover-key      --mpk <mpk.cbor|json> --tsk <tsk.cbor> --agg-share <agg.cbor|json> --scope <str> --identity <str> --out <sk_id.cbor>
+      decrypt          --mpk <mpk.cbor|json> --sk-id <sk_id.cbor> --ct <ct.json|cbor>
+                       (100% offline reusable identity-key decryption in ~34 us!)
+      derive           --key <key.json> --ct <ct.json>
+      timelock-encrypt --mpk <mpk.cbor|json> --unlock-utc <unix_secs> [--chain-id <id>] [--identity <id>] (--in <plain> | --message <text>) --out <ct.cbor|json>
+      timelock-decrypt --mpk <mpk.cbor|json> --key <tl_key.cbor|json> --in <ct.cbor|json> --out <plain>
 
-  verify <cert|mtc|account-proof>
-      cert          --cert <leaf.pem|der> --issuer <ica.pem|der>
-      mtc           --cert <mtc.pem|der> [--ca <ca.pem|der>] [--cosigners <cosigners.json>] [--track track-a|track-b] [--now <unix>]
-      account-proof (--id <22-b64url> | --proof <proof.json>) [--consensus-pk-digest <64-hex>]"#
+  beacon <get|verify|tsa|verify-tsa>
+      get        [--height <h> | --round <r>] [--out <proof.json>]
+      verify     --proof <proof.json> [--trusted-pk <pk.cbor> | --consensus-pk-digest <64-hex>] [--domain <str>] [--context-hex <hex>]
+      tsa        --key <key.json> (--file <doc> | --digest-hex <64-hex>) [--out <token.json>]
+      verify-tsa --token <token.json> [--file <doc> | --digest-hex <64-hex>] [--trusted-pk <pk.cbor> | --consensus-pk-digest <64-hex>]
+
+  verify <cert|mtc|account-proof|timestamp-token>
+      cert            --cert <leaf.pem|der> --issuer <ica.pem|der>
+      mtc             --cert <mtc.pem|der> [--ca <ca.pem|der>] [--cosigners <cosigners.json>] [--track track-a|track-b] [--now <unix>]
+      account-proof   (--id <22-b64url> | --proof <proof.json>) [--consensus-pk-digest <64-hex>]
+      timestamp-token --token <token.json> [--file <doc> | --digest-hex <64-hex>] [--consensus-pk-digest <64-hex>]"#
     );
 }
 
@@ -887,9 +900,53 @@ fn resolve_cli_vetkd_scope(args: &[String]) -> Result<Option<VetKdIdentityScope>
             .parse::<u64>()
             .map_err(|_| format!("invalid --scope-timelock height '{}'", h_s))?;
         Ok(Some(VetKdIdentityScope::TimeLock { unlock_height }))
+    } else if let Some(utc_s) = get_opt(args, "--scope-timelock-utc") {
+        let unlock_unix_secs = utc_s
+            .parse::<u64>()
+            .map_err(|_| format!("invalid --scope-timelock-utc UNIX timestamp '{}'", utc_s))?;
+        Ok(Some(VetKdIdentityScope::TimeLockUnixSec { unlock_unix_secs }))
     } else {
         Ok(None)
     }
+}
+
+fn resolve_cli_pinned_consensus_digest(args: &[String]) -> Result<Option<[u8; 32]>, String> {
+    if let Some(pk_path) = get_opt_checked(args, "--trusted-pk")? {
+        let raw = fs::read(&pk_path).map_err(|e| format!("read {}: {}", pk_path, e))?;
+        if let Ok(s) = std::str::from_utf8(&raw) {
+            if let Ok(bytes) = hex::decode(s.trim()) {
+                if let Ok(arr) = <[u8; 32]>::try_from(bytes.as_slice()) {
+                    return Ok(Some(arr));
+                }
+                if let Ok(pk) =
+                    cbor2::from_slice::<qtn_core::fast_plane::ConsensusPublicKey>(&bytes)
+                {
+                    return Ok(Some(pk.digest()));
+                }
+            }
+            if let Ok(v) = serde_json::from_str::<Value>(s) {
+                if let Some(hex_d) = v.get("consensusPkDigestHex").and_then(Value::as_str) {
+                    let bytes = hex::decode(hex_d.trim())
+                        .map_err(|e| format!("decode consensusPkDigestHex: {e}"))?;
+                    let arr: [u8; 32] = bytes
+                        .try_into()
+                        .map_err(|_| "consensusPkDigestHex must be 32 bytes")?;
+                    return Ok(Some(arr));
+                }
+            }
+        }
+        let pk: qtn_core::fast_plane::ConsensusPublicKey = cbor2::from_slice(&raw)
+            .map_err(|e| format!("decode ConsensusPublicKey CBOR {}: {}", pk_path, e))?;
+        return Ok(Some(pk.digest()));
+    }
+    if let Some(h) = get_opt_checked(args, "--consensus-pk-digest")? {
+        let arr: [u8; 32] = hex::decode(h.trim())
+            .ok()
+            .and_then(|b| b.try_into().ok())
+            .ok_or("--consensus-pk-digest must be 64 hex characters")?;
+        return Ok(Some(arr));
+    }
+    Ok(None)
 }
 
 fn run_mtc_verify_cli(args: &[String], base_url: &str) -> Result<(), String> {
@@ -1972,27 +2029,60 @@ fn run() -> Result<(), String> {
                     let kf = KeyFile::load(&kp)?;
                     ensure_acme_account(&kf, &base_url)?;
                     let mpk = load_vetkd_mpk(&args, &base_url)?;
-                    let suffix = get_opt(&args, "--suffix")
-                        .ok_or("extract-key requires --suffix <id>")?;
+                    let explicit_scope = resolve_cli_vetkd_scope(&args)?;
+                    let is_utc_timelock = matches!(
+                        explicit_scope,
+                        Some(VetKdIdentityScope::TimeLockUnixSec { .. })
+                    );
+                    let suffix = match get_opt(&args, "--suffix") {
+                        Some(s) => s,
+                        None if is_utc_timelock => DEFAULT_PUBLIC_TIMELOCK_IDENTITY.to_string(),
+                        None => return Err("extract-key requires --suffix <id>".into()),
+                    };
                     let out = get_opt(&args, "--out")
                         .ok_or("extract-key requires --out <sk_id.cbor>")?;
-                    let explicit_scope = resolve_cli_vetkd_scope(&args)?;
-                    let (tpk, tsk) = match (get_opt(&args, "--tpk"), get_opt(&args, "--tsk")) {
-                        (Some(tpk_p), Some(tsk_p)) => {
-                            let tpk: PqTransportPublicKey = cbor2::from_slice(
-                                &fs::read(&tpk_p).map_err(|e| e.to_string())?,
-                            )
-                            .map_err(|e| format!("decode tpk CBOR: {}", e))?;
-                            let tsk_raw =
-                                Zeroizing::new(fs::read(&tsk_p).map_err(|e| e.to_string())?);
-                            let tsk = PqTransportSecretKey::from_cbor_bytes(&tsk_raw)?;
-                            (tpk, tsk)
+                    let chain_id = get_opt(&args, "--chain-id")
+                        .unwrap_or_else(|| {
+                            http_request("GET", &format!("{}/chain/status", base_url), None, None, &[])
+                                .ok()
+                                .and_then(|r| serde_json::from_slice::<Value>(&r.body).ok())
+                                .and_then(|v| v["chainId"].as_str().map(str::to_string))
+                                .unwrap_or_else(|| qtn_core::chain_kernel::DEFAULT_CHAIN_ID.to_string())
+                        });
+                    let (scope_str, id_str) = match &explicit_scope {
+                        Some(sc) => (sc.canonical_scope_for_chain(&chain_id), suffix.clone()),
+                        None => (
+                            qtn_core::pq_vetkd::vetkd_bind_chain_scope(
+                                &chain_id,
+                                "sys:vetkd::acme-gateway",
+                            )?,
+                            format!("{}:{}", kf.account_id, suffix),
+                        ),
+                    };
+                    let use_public_tpk = has_flag(&args, "--public-tpk")
+                        || (is_utc_timelock
+                            && get_opt(&args, "--tpk").is_none()
+                            && get_opt(&args, "--tsk").is_none());
+                    let (tpk, tsk) = if use_public_tpk {
+                        derive_public_transport_keypair(&chain_id, &scope_str, &id_str)
+                    } else {
+                        match (get_opt(&args, "--tpk"), get_opt(&args, "--tsk")) {
+                            (Some(tpk_p), Some(tsk_p)) => {
+                                let tpk: PqTransportPublicKey = cbor2::from_slice(
+                                    &fs::read(&tpk_p).map_err(|e| e.to_string())?,
+                                )
+                                .map_err(|e| format!("decode tpk CBOR: {}", e))?;
+                                let tsk_raw =
+                                    Zeroizing::new(fs::read(&tsk_p).map_err(|e| e.to_string())?);
+                                let tsk = PqTransportSecretKey::from_cbor_bytes(&tsk_raw)?;
+                                (tpk, tsk)
+                            }
+                            (None, None) => {
+                                let mut rng = os_seeded_rng();
+                                generate_transport_keypair(&mut rng)
+                            }
+                            _ => return Err("pass both --tpk and --tsk, or omit both".into()),
                         }
-                        (None, None) => {
-                            let mut rng = os_seeded_rng();
-                            generate_transport_keypair(&mut rng)
-                        }
-                        _ => return Err("pass both --tpk and --tsk, or omit both".into()),
                     };
                     let url = format!("{}/pki/vetkd/derive", base_url);
                     let nonce = fetch_acme_nonce(&base_url)?;
@@ -2014,22 +2104,14 @@ fn run() -> Result<(), String> {
                     }
                     let agg: AggregatedEncryptedVetKdShare =
                         serde_json::from_slice(&r.body).map_err(|e| e.to_string())?;
-                    let chain_id = get_opt(&args, "--chain-id")
-                        .unwrap_or_else(|| qtn_core::chain_kernel::DEFAULT_CHAIN_ID.to_string());
-                    let (scope_str, id_str) = match &explicit_scope {
-                        Some(sc) => (sc.canonical_scope_for_chain(&chain_id), suffix.clone()),
-                        None => (
-                            qtn_core::pq_vetkd::vetkd_bind_chain_scope(
-                                &chain_id,
-                                "sys:vetkd::acme-gateway",
-                            )?,
-                            format!("{}:{}", kf.account_id, suffix),
-                        ),
-                    };
                     let sk_id = client_recover_and_verify_identity_key(
                         &mpk, &tsk, &scope_str, &id_str, &agg,
                     )?;
-                    let sk_cbor = Zeroizing::new(sk_id.to_cbor_bytes()?);
+                    let sk_cbor = Zeroizing::new(if use_public_tpk || has_flag(&args, "--compact") {
+                        sk_id.to_compact_cbor_bytes()?
+                    } else {
+                        sk_id.to_cbor_bytes()?
+                    });
                     write_secret_0600(&out, &sk_cbor)?;
                     println!(
                         "{}",
@@ -2037,6 +2119,7 @@ fn run() -> Result<(), String> {
                             "status": "extracted_and_verified",
                             "scope": scope_str,
                             "identity": id_str,
+                            "publicTransportKey": use_public_tpk,
                             "skIdCborBytes": sk_cbor.len(),
                             "outPath": out,
                         }))
@@ -2172,7 +2255,301 @@ fn run() -> Result<(), String> {
                         .unwrap()
                     );
                 }
+                "timelock-encrypt" => {
+                    let mpk = load_vetkd_mpk(&args, &base_url)?;
+                    let unlock_unix_secs: u64 = get_opt(&args, "--unlock-utc")
+                        .ok_or("timelock-encrypt requires --unlock-utc <unix_secs>")?
+                        .parse()
+                        .map_err(|_| "invalid --unlock-utc UNIX timestamp")?;
+                    let chain_id = get_opt(&args, "--chain-id")
+                        .unwrap_or_else(|| qtn_core::chain_kernel::DEFAULT_CHAIN_ID.to_string());
+                    let identity_str = get_opt(&args, "--identity")
+                        .unwrap_or_else(|| DEFAULT_PUBLIC_TIMELOCK_IDENTITY.to_string());
+                    let plain: Vec<u8> = if let Some(in_p) = get_opt(&args, "--in") {
+                        fs::read(&in_p).map_err(|e| format!("read {}: {}", in_p, e))?
+                    } else if let Some(m) = get_opt(&args, "--message").or_else(|| get_opt(&args, "--msg")) {
+                        m.into_bytes()
+                    } else {
+                        return Err("timelock-encrypt requires --in <plain_file> or --message <text>".into());
+                    };
+                    let out = get_opt(&args, "--out")
+                        .ok_or("timelock-encrypt requires --out <ct.cbor|json>")?;
+                    let scope = VetKdIdentityScope::TimeLockUnixSec { unlock_unix_secs };
+                    let scope_str = scope.canonical_scope_for_chain(&chain_id);
+                    let mut rng = os_seeded_rng();
+                    let ct = try_pq_vetkd_encrypt(&mpk, &scope_str, &identity_str, &plain, &mut rng)?;
+                    let wire_len = ct.compact_wire_bytes();
+                    if out.ends_with(".cbor") || out.ends_with(".ct") {
+                        let cbor = cbor2::to_canonical_vec(&ct).map_err(|e| e.to_string())?;
+                        fs::write(&out, &cbor).map_err(|e| e.to_string())?;
+                    } else {
+                        let envelope = json!({
+                            "identitySuffix": identity_str,
+                            "unlockUnixSecs": unlock_unix_secs,
+                            "scope": scope,
+                            "enforcedScope": scope_str,
+                            "enforcedIdentity": identity_str,
+                            "compactWireBytes": wire_len,
+                            "ciphertext": ct,
+                        });
+                        fs::write(&out, serde_json::to_vec_pretty(&envelope).unwrap())
+                            .map_err(|e| e.to_string())?;
+                    }
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "status": "timelock_encrypted_offline",
+                            "unlockUnixSecs": unlock_unix_secs,
+                            "chainId": chain_id,
+                            "enforcedScope": scope_str,
+                            "identity": identity_str,
+                            "plaintextBytes": plain.len(),
+                            "compactWireBytes": wire_len,
+                            "outPath": out,
+                        }))
+                        .unwrap()
+                    );
+                }
+                "timelock-decrypt" => {
+                    let mpk = load_vetkd_mpk(&args, &base_url)?;
+                    let in_p = get_opt(&args, "--in")
+                        .or_else(|| get_opt(&args, "--ct"))
+                        .ok_or("timelock-decrypt requires --in <ct.cbor|json>")?;
+                    let ct_raw = fs::read(&in_p).map_err(|e| format!("read {}: {}", in_p, e))?;
+                    let ct_env_json = serde_json::from_slice::<Value>(&ct_raw).ok();
+                    let ct: PqVetKdCiphertext = if let Some(ref env_v) = ct_env_json {
+                        if env_v.get("ciphertext").is_some() {
+                            serde_json::from_value(env_v["ciphertext"].clone())
+                                .map_err(|e| e.to_string())?
+                        } else {
+                            serde_json::from_value(env_v.clone()).map_err(|e| e.to_string())?
+                        }
+                    } else {
+                        cbor2::from_slice(&ct_raw).map_err(|e| e.to_string())?
+                    };
+                    let key_raw: Zeroizing<Vec<u8>> = if let Some(key_p) = get_opt(&args, "--key") {
+                        Zeroizing::new(
+                            fs::read(&key_p).map_err(|e| format!("read {}: {}", key_p, e))?,
+                        )
+                    } else {
+                        let unlock_secs = get_opt(&args, "--unlock-utc")
+                            .and_then(|s| s.parse::<u64>().ok())
+                            .or_else(|| {
+                                ct_env_json
+                                    .as_ref()
+                                    .and_then(|v| v.get("unlockUnixSecs").and_then(Value::as_u64))
+                            })
+                            .or_else(|| {
+                                ct.canister_scope
+                                    .rsplit(':')
+                                    .next()
+                                    .and_then(|s| s.parse::<u64>().ok())
+                            })
+                            .ok_or("timelock-decrypt requires --key <tl_key.cbor|json> or --unlock-utc <secs>")?;
+                        let r = http_request(
+                            "GET",
+                            &format!("{}/chain/timelock/utc/{}", base_url, unlock_secs),
+                            None,
+                            Some("application/json"),
+                            &[],
+                        )?;
+                        if r.status != 200 {
+                            return Err(format!(
+                                "GET /chain/timelock/utc/{} returned HTTP {}: {}",
+                                unlock_secs,
+                                r.status,
+                                String::from_utf8_lossy(&r.body)
+                            ));
+                        }
+                        Zeroizing::new(r.body)
+                    };
+                    let sk_cbor: Zeroizing<Vec<u8>> =
+                        if let Ok(v) = serde_json::from_slice::<Value>(&key_raw) {
+                            let hex_s = v
+                                .get("packedSkCborHex")
+                                .or_else(|| v.get("packed_sk_cbor_hex"))
+                                .and_then(Value::as_str)
+                                .ok_or("timelock key JSON missing packedSkCborHex")?;
+                            Zeroizing::new(hex::decode(hex_s.trim()).map_err(|e| e.to_string())?)
+                        } else {
+                            key_raw
+                        };
+                    let sk_id = VetKdDerivedIdentityKeyV3::from_cbor_bytes(&mpk, &sk_cbor)?;
+                    let pt = Zeroizing::new(vetkd_ibe_decrypt(&mpk, &sk_id, &ct)?);
+                    let out_opt = get_opt(&args, "--out");
+                    if let Some(ref out_p) = out_opt {
+                        fs::write(out_p, &*pt).map_err(|e| format!("write {}: {}", out_p, e))?;
+                    }
+                    let mut resp = json!({
+                        "status": "timelock_decrypted_offline",
+                        "scope": sk_id.canister_scope,
+                        "plaintextBytes": pt.len(),
+                        "outPath": out_opt,
+                    });
+                    if out_opt.is_none() {
+                        resp["plaintextUtf8"] = json!(String::from_utf8_lossy(&pt));
+                    }
+                    println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+                }
                 other => return Err(format!("unknown vetkd subcommand '{}'", other)),
+            }
+        }
+        "beacon" => {
+            let sub = args
+                .get(1)
+                .ok_or("beacon requires get|verify|tsa|verify-tsa")?;
+            match sub.as_str() {
+                "get" => {
+                    let path = if let Some(r) = get_opt(&args, "--round") {
+                        format!("{}/chain/randomness/round/{}", base_url, r)
+                    } else if let Some(h) = get_opt(&args, "--height") {
+                        format!("{}/chain/randomness/{}", base_url, h)
+                    } else {
+                        format!("{}/chain/randomness/latest", base_url)
+                    };
+                    let r = http_request("GET", &path, None, Some("application/json"), &[])?;
+                    if r.status != 200 {
+                        return Err(format!(
+                            "beacon get failed HTTP {}: {}",
+                            r.status,
+                            String::from_utf8_lossy(&r.body)
+                        ));
+                    }
+                    if let Some(out) = get_opt(&args, "--out") {
+                        fs::write(&out, &r.body).map_err(|e| format!("write {}: {}", out, e))?;
+                    }
+                    println!("{}", String::from_utf8_lossy(&r.body));
+                }
+                "verify" => {
+                    let proof_path = get_opt(&args, "--proof")
+                        .ok_or("beacon verify requires --proof <proof.json>")?;
+                    let bundle: Value = serde_json::from_slice(
+                        &fs::read(&proof_path)
+                            .map_err(|e| format!("read {}: {}", proof_path, e))?,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    let pin = resolve_cli_pinned_consensus_digest(&args)?;
+                    let domain_opt = get_opt(&args, "--domain");
+                    let ctx_bytes = if let Some(h) = get_opt(&args, "--context-hex") {
+                        hex::decode(h.trim()).map_err(|e| format!("context-hex: {e}"))?
+                    } else if let Some(c) = get_opt(&args, "--context") {
+                        c.into_bytes()
+                    } else {
+                        Vec::new()
+                    };
+                    let derive_arg = domain_opt
+                        .as_deref()
+                        .map(|d| (d, ctx_bytes.as_slice()));
+                    let v = verify_randomness_beacon_proof_json(
+                        &bundle,
+                        pin.as_ref(),
+                        derive_arg,
+                    )?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "status": "VALID",
+                            "beaconKind": v.kind,
+                            "chainId": v.chain_id,
+                            "height": v.height,
+                            "timestampUnixMs": v.timestamp_unix_ms,
+                            "fastBeaconHex": hex::encode(v.fast_beacon),
+                            "latestStrongBeaconHex": hex::encode(v.latest_strong_beacon),
+                            "strongBeaconRound": v.strong_beacon_round,
+                            "derivedRandomnessHex": v.derived_randomness.map(hex::encode),
+                            "stateRootHex": hex::encode(v.state_root),
+                            "blockStateRootHex": hex::encode(v.block_state_root),
+                            "consensusPkDigestHex": hex::encode(v.consensus_pk_digest),
+                            "consensusKeyPinned": v.consensus_pk_pinned,
+                        }))
+                        .unwrap()
+                    );
+                }
+                "tsa" => {
+                    let kp = get_opt(&args, "--key")
+                        .ok_or("beacon tsa requires --key <key.json>")?;
+                    let kf = KeyFile::load(&kp)?;
+                    ensure_acme_account(&kf, &base_url)?;
+                    let digest: [u8; 32] = if let Some(fp) = get_opt(&args, "--file") {
+                        let data = fs::read(&fp).map_err(|e| format!("read {}: {}", fp, e))?;
+                        sha3_256_digest(&data)
+                    } else if let Some(dh) = get_opt(&args, "--digest-hex") {
+                        hex::decode(dh.trim())
+                            .ok()
+                            .and_then(|b| b.try_into().ok())
+                            .ok_or("--digest-hex must be 64 hex characters")?
+                    } else {
+                        return Err(
+                            "beacon tsa requires --file <doc> or --digest-hex <64-hex>".into(),
+                        );
+                    };
+                    let url = format!("{}/pki/tsa/timestamp", base_url);
+                    let nonce = fetch_acme_nonce(&base_url)?;
+                    let pay = serde_json::to_vec(&json!({
+                        "digestHex": hex::encode(digest),
+                    }))
+                    .unwrap();
+                    let jws = make_jws_with_base(&kf, &base_url, &url, &nonce, false, &pay)?;
+                    let r = http_request("POST", &url, Some("application/jose+json"), None, &jws)?;
+                    if r.status != 200 {
+                        return Err(format!(
+                            "beacon tsa failed HTTP {}: {}",
+                            r.status,
+                            String::from_utf8_lossy(&r.body)
+                        ));
+                    }
+                    if let Some(out) = get_opt(&args, "--out") {
+                        fs::write(&out, &r.body).map_err(|e| format!("write {}: {}", out, e))?;
+                    }
+                    println!("{}", String::from_utf8_lossy(&r.body));
+                }
+                "verify-tsa" => {
+                    let token_path = get_opt(&args, "--token")
+                        .ok_or("beacon verify-tsa requires --token <token.json>")?;
+                    let bundle: Value = serde_json::from_slice(
+                        &fs::read(&token_path)
+                            .map_err(|e| format!("read {}: {}", token_path, e))?,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    let expected_digest: Option<[u8; 32]> =
+                        if let Some(fp) = get_opt(&args, "--file") {
+                            let data = fs::read(&fp).map_err(|e| format!("read {}: {}", fp, e))?;
+                            Some(sha3_256_digest(&data))
+                        } else if let Some(dh) = get_opt(&args, "--digest-hex") {
+                            Some(
+                                hex::decode(dh.trim())
+                                    .ok()
+                                    .and_then(|b| b.try_into().ok())
+                                    .ok_or("--digest-hex must be 64 hex characters")?,
+                            )
+                        } else {
+                            None
+                        };
+                    let pin = resolve_cli_pinned_consensus_digest(&args)?;
+                    let v = verify_timestamp_token_json(
+                        &bundle,
+                        expected_digest.as_ref(),
+                        pin.as_ref(),
+                    )?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "status": "VALID",
+                            "digestHex": hex::encode(v.digest),
+                            "submitter": v.submitter.to_string(),
+                            "anchoredHeight": v.anchored_height,
+                            "anchoredTimestampUnixMs": v.anchored_timestamp_unix_ms,
+                            "fastBeaconHex": hex::encode(v.fast_beacon),
+                            "latestStrongBeaconHex": hex::encode(v.latest_strong_beacon),
+                            "chainId": v.chain_id,
+                            "provenAtHeight": v.proven_at_height,
+                            "consensusPkDigestHex": hex::encode(v.consensus_pk_digest),
+                            "consensusKeyPinned": v.consensus_pk_pinned,
+                        }))
+                        .unwrap()
+                    );
+                }
+                other => return Err(format!("unknown beacon subcommand '{}'", other)),
             }
         }
         "verify" => {
@@ -2274,6 +2651,52 @@ fn run() -> Result<(), String> {
                             hex::encode(v.consensus_pk_digest)
                         );
                     }
+                }
+                "timestamp-token" => {
+                    let token_path = get_opt(&args, "--token")
+                        .ok_or("verify timestamp-token requires --token <token.json>")?;
+                    let bundle: Value = serde_json::from_slice(
+                        &fs::read(&token_path)
+                            .map_err(|e| format!("read {}: {}", token_path, e))?,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    let expected_digest: Option<[u8; 32]> =
+                        if let Some(fp) = get_opt(&args, "--file") {
+                            let data = fs::read(&fp).map_err(|e| format!("read {}: {}", fp, e))?;
+                            Some(sha3_256_digest(&data))
+                        } else if let Some(dh) = get_opt(&args, "--digest-hex") {
+                            Some(
+                                hex::decode(dh.trim())
+                                    .ok()
+                                    .and_then(|b| b.try_into().ok())
+                                    .ok_or("--digest-hex must be 64 hex characters")?,
+                            )
+                        } else {
+                            None
+                        };
+                    let pin = resolve_cli_pinned_consensus_digest(&args)?;
+                    let v = verify_timestamp_token_json(
+                        &bundle,
+                        expected_digest.as_ref(),
+                        pin.as_ref(),
+                    )?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "status": "VALID",
+                            "digestHex": hex::encode(v.digest),
+                            "submitter": v.submitter.to_string(),
+                            "anchoredHeight": v.anchored_height,
+                            "anchoredTimestampUnixMs": v.anchored_timestamp_unix_ms,
+                            "fastBeaconHex": hex::encode(v.fast_beacon),
+                            "latestStrongBeaconHex": hex::encode(v.latest_strong_beacon),
+                            "chainId": v.chain_id,
+                            "provenAtHeight": v.proven_at_height,
+                            "consensusPkDigestHex": hex::encode(v.consensus_pk_digest),
+                            "consensusKeyPinned": v.consensus_pk_pinned,
+                        }))
+                        .unwrap()
+                    );
                 }
                 other => return Err(format!("unknown verify subcommand '{}'", other)),
             }

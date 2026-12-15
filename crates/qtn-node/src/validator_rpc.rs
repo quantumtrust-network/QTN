@@ -17,7 +17,11 @@ use qtn_core::{
     account_id::AccountId,
     chain_kernel::SignedPasskeyTx,
     mtc_plants::{CertLifecycleStatus, MtcCaTrack},
-    state_delta::{acct_state_key, cert_state_key, decode_acct_value, decode_cert_value},
+    state_delta::{
+        acct_state_key, beacon_round_state_key, cert_state_key, decode_acct_value,
+        decode_cert_value, decode_state_db_entry, global_state_key, timelock_utc_state_key,
+        BeaconNamespaceEntry, DecodedStateEntry,
+    },
     time_util::unix_now_secs,
 };
 use serde_json::json;
@@ -211,13 +215,30 @@ pub fn write_http_response_with_cache(
     cache_control: Option<&str>,
     body: &[u8],
 ) {
+    write_http_response_with_headers(stream, status, reason, content_type, cache_control, None, body);
+}
+
+/// Writes an HTTP/1.1 response with optional `Cache-Control` and `Retry-After` headers.
+pub fn write_http_response_with_headers(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    content_type: &str,
+    cache_control: Option<&str>,
+    retry_after: Option<&str>,
+    body: &[u8],
+) {
     let cache_line = cache_control
         .map(|cc| format!("Cache-Control: {cc}\r\n"))
+        .unwrap_or_default();
+    let retry_line = retry_after
+        .map(|ra| format!("Retry-After: {ra}\r\n"))
         .unwrap_or_default();
     let header = format!(
         "HTTP/1.1 {status} {reason}\r\n\
          Content-Type: {content_type}\r\n\
          {cache_line}\
+         {retry_line}\
          Content-Length: {}\r\n\
          Connection: close\r\n\
          X-QTN-Version: {}\r\n\r\n",
@@ -586,8 +607,15 @@ fn handle_validator_rpc_connection(
                     "chain_id": summary.chain_id,
                     "height": summary.height,
                     "finalized_count": summary.finalized_count,
+                    "genesis_unix_ms": summary.genesis_unix_ms,
+                    "last_block_timestamp_ms": summary.last_block_timestamp_ms,
                     "validator_pk_hex": validator_pk_hex,
                     "last_block_header_hash_hex": hex::encode(summary.last_block_header_hash),
+                    "fast_beacon_hex": hex::encode(summary.fast_beacon),
+                    "latest_strong_beacon_hex": hex::encode(summary.latest_strong_beacon),
+                    "latest_strong_beacon_round": summary.latest_strong_beacon_round,
+                    "beacon_window_blocks": summary.beacon_window_blocks,
+                    "beacon_buffer_count": summary.beacon_buffer_count,
                     "total_supply_uqtn": summary.total_supply_uqtn,
                     "total_gas_supply": summary.total_gas_supply,
                     "observed_equivocations": summary.observed_equivocations,
@@ -899,6 +927,217 @@ fn handle_validator_rpc_connection(
                     json!({"error":"call not in current state"}),
                 );
             }
+        }
+        ("GET", "/rpc/randomness/latest") => {
+            let state_key = global_state_key();
+            if let Some(anchored) =
+                query_archive_blocking(archive, |tx| ArchiveRequest::ProveState(state_key, tx))
+            {
+                let mut body = serialize_anchored_state_proof_json(&anchored);
+                body["beacon_kind"] = json!("latest");
+                if let QtnVerifiableStateProof::Inclusion { encoded_value, .. } = &anchored.proof {
+                    if let Ok(DecodedStateEntry::Global(g)) =
+                        decode_state_db_entry(&state_key, encoded_value.as_slice())
+                    {
+                        body["height"] = json!(g.height);
+                        body["timestamp_unix_ms"] = json!(g.last_block_timestamp_ms);
+                        body["fast_beacon_hex"] = json!(hex::encode(*g.fast_beacon));
+                        body["latest_strong_beacon_hex"] =
+                            json!(hex::encode(*g.latest_strong_beacon));
+                        body["strong_beacon_round"] = json!(g.latest_strong_beacon_round);
+                        body["beacon_window_blocks"] = json!(g.beacon_window_blocks);
+                    }
+                }
+                write_json(stream, 200, "OK", body);
+            } else {
+                let s = state.lock().unwrap().status_summary();
+                write_json(
+                    stream,
+                    200,
+                    "OK",
+                    json!({
+                        "beacon_kind": "latest",
+                        "chain_id": s.chain_id,
+                        "height": s.height,
+                        "timestamp_unix_ms": s.last_block_timestamp_ms,
+                        "fast_beacon_hex": hex::encode(s.fast_beacon),
+                        "latest_strong_beacon_hex": hex::encode(s.latest_strong_beacon),
+                        "strong_beacon_round": s.latest_strong_beacon_round,
+                        "beacon_window_blocks": s.beacon_window_blocks,
+                    }),
+                );
+            }
+        }
+        ("GET", p) if p.starts_with("/rpc/randomness/round/") => {
+            let raw_r = &p["/rpc/randomness/round/".len()..];
+            let Ok(round) = raw_r.parse::<u64>().ok().filter(|r| *r > 0).ok_or(()) else {
+                write_json(
+                    stream,
+                    400,
+                    "Bad Request",
+                    json!({ "error": "round must be a positive integer" }),
+                );
+                return;
+            };
+            let state_key = beacon_round_state_key(round);
+            let Some(anchored) =
+                query_archive_blocking(archive, |tx| ArchiveRequest::ProveState(state_key, tx))
+            else {
+                write_json(
+                    stream,
+                    503,
+                    "Service Unavailable",
+                    json!({ "error": "storage proof engine unavailable" }),
+                );
+                return;
+            };
+            let mut body = serialize_anchored_state_proof_json(&anchored);
+            body["beacon_kind"] = json!("round");
+            body["strong_beacon_round"] = json!(round);
+            if let QtnVerifiableStateProof::Inclusion { encoded_value, .. } = &anchored.proof {
+                if let Ok(DecodedStateEntry::BeaconEntry(BeaconNamespaceEntry::StrongBeacon {
+                    strong_beacon,
+                })) = decode_state_db_entry(&state_key, encoded_value.as_slice())
+                {
+                    body["target_height"] = json!(strong_beacon.target_height);
+                    body["resolved_height"] = json!(strong_beacon.resolved_height);
+                    body["resolved_timestamp_unix_ms"] =
+                        json!(strong_beacon.resolved_timestamp_unix_ms);
+                    body["strong_beacon_hex"] = json!(hex::encode(*strong_beacon.beacon_output));
+                    body["contributor_count"] = json!(strong_beacon.contributor_count);
+                    body["slashed_count"] = json!(strong_beacon.slashed_contributors.len());
+                    body["slashed_contributors"] = json!(strong_beacon.slashed_contributors);
+                    body["sk_digest_hex"] = json!(hex::encode(*strong_beacon.sk_digest));
+                    write_json(stream, 200, "OK", body);
+                    return;
+                }
+            }
+            write_json(stream, 404, "Not Found", body);
+        }
+        ("GET", p) if p.starts_with("/rpc/randomness/") => {
+            let raw_h = &p["/rpc/randomness/".len()..];
+            let Ok(height) = raw_h.parse::<u64>().ok().filter(|h| *h > 0).ok_or(()) else {
+                write_json(
+                    stream,
+                    400,
+                    "Bad Request",
+                    json!({ "error": "height must be a positive integer" }),
+                );
+                return;
+            };
+            let info = state
+                .lock()
+                .unwrap()
+                .finalized_info_at(height)
+                .or_else(|| query_archive_blocking(archive, |tx| ArchiveRequest::Info(height, tx)));
+            let Some(info) = info else {
+                write_json(
+                    stream,
+                    404,
+                    "Not Found",
+                    json!({ "error": format!("finalized block #{height} not found") }),
+                );
+                return;
+            };
+            let mut body = finalized_block_json(&info);
+            body["beacon_kind"] = json!("height");
+            body["fast_beacon_hex"] = json!(hex::encode(*info.simplex_block.block_entropy));
+            body["randao_reveal_hex"] = json!(hex::encode(*info.simplex_block.randao_reveal));
+            body["next_randao_commit_hex"] =
+                json!(hex::encode(*info.simplex_block.next_randao_commit));
+            write_json(stream, 200, "OK", body);
+        }
+        ("GET", p)
+            if p.starts_with("/rpc/timelock/utc/") || p.starts_with("/rpc/timelock/") =>
+        {
+            let raw_secs = p
+                .strip_prefix("/rpc/timelock/utc/")
+                .or_else(|| p.strip_prefix("/rpc/timelock/"))
+                .unwrap_or("");
+            let Ok(unlock_unix_secs) = raw_secs.parse::<u64>() else {
+                write_json(
+                    stream,
+                    400,
+                    "Bad Request",
+                    json!({ "error": "unlock_unix_secs must be an unsigned integer" }),
+                );
+                return;
+            };
+            let state_key = timelock_utc_state_key(unlock_unix_secs);
+            if let Some(anchored) =
+                query_archive_blocking(archive, |tx| ArchiveRequest::ProveState(state_key, tx))
+            {
+                if let QtnVerifiableStateProof::Inclusion { encoded_value, .. } = &anchored.proof {
+                    if let Ok(DecodedStateEntry::BeaconEntry(
+                        BeaconNamespaceEntry::PublicTimelockKey { timelock_key },
+                    )) = decode_state_db_entry(&state_key, encoded_value.as_slice())
+                    {
+                        if parse_query_str(&req.query, "format") == Some("cbor") {
+                            write_http_response_with_cache(
+                                stream,
+                                200,
+                                "OK",
+                                "application/cbor",
+                                Some("public, max-age=31536000, immutable"),
+                                &timelock_key.packed_sk_cbor,
+                            );
+                            return;
+                        }
+                        let mut body = serialize_anchored_state_proof_json(&anchored);
+                        body["status"] = json!("unlocked");
+                        body["unlock_unix_secs"] = json!(unlock_unix_secs);
+                        body["extracted_height"] = json!(timelock_key.resolved_height);
+                        body["extracted_timestamp_unix_ms"] =
+                            json!(timelock_key.resolved_timestamp_unix_ms);
+                        body["mpk_digest_hex"] = json!(hex::encode(*timelock_key.mpk_digest));
+                        body["packed_sk_bytes"] = json!(timelock_key.packed_sk_cbor.len());
+                        body["packed_sk_cbor_hex"] =
+                            json!(hex::encode(&timelock_key.packed_sk_cbor));
+                        let bytes = serde_json::to_vec(&body).unwrap_or_default();
+                        write_http_response_with_cache(
+                            stream,
+                            200,
+                            "OK",
+                            "application/json",
+                            Some("public, max-age=31536000, immutable"),
+                            &bytes,
+                        );
+                        return;
+                    }
+                }
+            }
+            let summary = state.lock().unwrap().status_summary();
+            let bft_secs = summary.last_block_timestamp_ms / 1_000;
+            if bft_secs < unlock_unix_secs {
+                let retry = (unlock_unix_secs - bft_secs).to_string();
+                let bytes = serde_json::to_vec(&json!({
+                    "status": "locked",
+                    "unlock_unix_secs": unlock_unix_secs,
+                    "bft_timestamp_unix_ms": summary.last_block_timestamp_ms,
+                    "retry_after_secs": unlock_unix_secs - bft_secs,
+                }))
+                .unwrap_or_default();
+                write_http_response_with_headers(
+                    stream,
+                    425,
+                    "Too Early",
+                    "application/json",
+                    None,
+                    Some(&retry),
+                    &bytes,
+                );
+                return;
+            }
+            write_json(
+                stream,
+                404,
+                "Not Found",
+                json!({
+                    "status": "awaiting_extraction",
+                    "unlock_unix_secs": unlock_unix_secs,
+                    "bft_timestamp_unix_ms": summary.last_block_timestamp_ms,
+                }),
+            );
         }
         ("GET", p) if p.starts_with("/rpc/state/proof/") => {
             let key_hex = &p["/rpc/state/proof/".len()..];
@@ -1492,6 +1731,8 @@ mod tests {
                 txs: vec![],
                 expected_block_state_root: ByteArray::new(blk1.block_state_root),
                 expected_header_hash: ByteArray::new(blk1.header_hash()),
+                randao_reveal: blk1.pos_seal.randao_reveal,
+                next_randao_commit: blk1.pos_seal.next_randao_commit,
             };
             let sdigest1 = sblock1.digest();
             archive_tx
@@ -1556,6 +1797,8 @@ mod tests {
                 txs: vec![],
                 expected_block_state_root: ByteArray::new(blk2.block_state_root),
                 expected_header_hash: ByteArray::new(blk2.header_hash()),
+                randao_reveal: blk2.pos_seal.randao_reveal,
+                next_randao_commit: blk2.pos_seal.next_randao_commit,
             };
             let sdigest2 = sblock2.digest();
             archive_tx

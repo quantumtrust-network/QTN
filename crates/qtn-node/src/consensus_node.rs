@@ -66,7 +66,10 @@ use qtn_core::{
         ChainLedgerSnapshot, ExternalBlockCommitments, PasskeyAccountState, PreparedSimplexBlock,
         QuantumTrustChain, SignedPasskeyTx, StateDelta,
     },
-    clock::{ChainClock, SLOT_MS},
+    clock::{
+        ChainClock, MAX_FUTURE_CLOCK_SKEW_MS, MIN_BLOCK_TIMESTAMP_STEP_MS, MIN_BURST_PACE_MS,
+        SLOT_MS, TARGET_SIMPLEX_PACE_MS,
+    },
     committee::SigningFraudEvidence,
     dkg::{run_distributed_keygen, PqKeyTranscript},
     fast_plane::FastConsensusPlane,
@@ -251,7 +254,9 @@ impl QtnGenesisTemplate {
         ));
         chain.chain_id = chain_id.to_string();
         chain.clock = ChainClock::Manual;
+        chain.genesis_unix_ms = genesis_unix_ms;
         chain.last_block_timestamp_ms = genesis_unix_ms;
+        chain.beacon_window_blocks = qtn_core::chain_kernel::DEFAULT_STRONG_BEACON_WINDOW_BLOCKS;
         chain
     }
 
@@ -297,6 +302,12 @@ pub struct QtnSimplexBlock {
     pub expected_block_state_root: ByteArray<32>,
     #[cbor(key = 13)]
     pub expected_header_hash: ByteArray<32>,
+    #[cbor(key = 14)]
+    #[serde(default)]
+    pub randao_reveal: ByteArray<32>,
+    #[cbor(key = 15)]
+    #[serde(default)]
+    pub next_randao_commit: ByteArray<32>,
 }
 
 impl QtnSimplexBlock {
@@ -487,7 +498,6 @@ struct CachedBlock {
 pub(crate) struct PendingProposal {
     parent_digest: Sha256Digest,
     proposer_account: AccountId,
-    entropy: [u8; 32],
     accepted_txs: Vec<SignedPasskeyTx>,
     prepared: PreparedSimplexBlock,
 }
@@ -503,7 +513,14 @@ pub struct ConsensusStatusSummary {
     pub chain_id: String,
     pub height: u64,
     pub finalized_count: usize,
+    pub genesis_unix_ms: u64,
+    pub last_block_timestamp_ms: u64,
     pub last_block_header_hash: [u8; 32],
+    pub fast_beacon: [u8; 32],
+    pub latest_strong_beacon: [u8; 32],
+    pub latest_strong_beacon_round: u64,
+    pub beacon_window_blocks: u64,
+    pub beacon_buffer_count: usize,
     pub total_supply_uqtn: u64,
     pub total_gas_supply: u64,
     pub observed_equivocations: usize,
@@ -568,9 +585,13 @@ pub struct QtnConsensusState {
     /// When `true` (storage-backed consensus node), synchronous `verify_standalone_block`
     /// MUST reject any un-preverified block instead of silently hashing standalone V8 roots.
     require_external_commitments: bool,
-    /// Secret PRF key for this validator's proposal `block_entropy` (certificate serials must not
-    /// be derivable from public data).
-    entropy_key: Zeroizing<[u8; 32]>,
+    /// Secret master seed for this validator's stateless-seed `RANDAO` chain (`r_k`, `C_{k+1}`)
+    /// and deterministic `StrongBeacon` FO-IBE seed encryption.
+    randao_master_seed: Zeroizing<[u8; 32]>,
+    /// Optional monotonic wall-clock source (unix ms). Used ONLY for proposal timestamp selection
+    /// (`max(parent_ts + 1, now_ms)`) and live `+5s` (`MAX_FUTURE_CLOCK_SKEW_MS`) consensus voting;
+    /// historical replay / catch-up never reads `wall_clock_ms`.
+    wall_clock_ms: Option<Arc<dyn Fn() -> u64 + Send + Sync>>,
 }
 
 fn transient_proposal_error(err: &str) -> bool {
@@ -599,15 +620,13 @@ impl QtnConsensusState {
                 last_block_timestamp_ms: canonical_chain.last_block_timestamp_ms,
             },
         );
-        let mut entropy_key = Zeroizing::new([0u8; 32]);
+        let mut randao_master_seed = Zeroizing::new([0u8; 32]);
         match scheme.signing_key() {
             Some(sk) => {
-                let mut h = Sha3_256::new();
-                h.update(b"QTN-SIMPLEX-ENTROPY-KEY-V1|");
-                h.update(sk.seed_bytes());
-                entropy_key.copy_from_slice(&h.finalize());
+                randao_master_seed =
+                    qtn_core::chain_kernel::derive_validator_randao_master_seed(sk.seed_bytes());
             }
-            None => os_seeded_rng().fill(&mut *entropy_key),
+            None => os_seeded_rng().fill(&mut *randao_master_seed),
         }
         Self {
             template: Arc::new(template),
@@ -639,7 +658,8 @@ impl QtnConsensusState {
             finality_waiters: Vec::new(),
             last_storage_commit: None,
             require_external_commitments: false,
-            entropy_key,
+            randao_master_seed,
+            wall_clock_ms: None,
         }
     }
 
@@ -673,7 +693,14 @@ impl QtnConsensusState {
             chain_id: self.canonical_chain.chain_id.clone(),
             height: self.canonical_chain.height,
             finalized_count: self.finalized_total,
+            genesis_unix_ms: self.canonical_chain.genesis_unix_ms,
+            last_block_timestamp_ms: self.canonical_chain.last_block_timestamp_ms,
             last_block_header_hash: self.canonical_chain.last_block_header_hash,
+            fast_beacon: self.canonical_chain.fast_beacon,
+            latest_strong_beacon: self.canonical_chain.latest_strong_beacon,
+            latest_strong_beacon_round: self.canonical_chain.latest_strong_beacon_round,
+            beacon_window_blocks: self.canonical_chain.beacon_window_blocks,
+            beacon_buffer_count: self.canonical_chain.beacon_buffer.len(),
             total_supply_uqtn: self.canonical_chain.total_liquid_and_locked_supply_uqtn,
             total_gas_supply: self.canonical_chain.total_gas_supply,
             observed_equivocations: self.equivocations.len(),
@@ -704,6 +731,20 @@ impl QtnConsensusState {
     /// Configures whether synchronous verification forbids fallback to standalone `None` commitments.
     pub fn set_require_external_commitments(&mut self, required: bool) {
         self.require_external_commitments = required;
+    }
+
+    /// Attaches a monotonic wall-clock source (unix ms) for proposal timestamp selection and live
+    /// `+5s` (`MAX_FUTURE_CLOCK_SKEW_MS`) future-skew vote gating (`QTN-BFT-CLOCK-BEACON-V1` §2.1).
+    pub fn set_wall_clock(&mut self, clock: impl Fn() -> u64 + Send + Sync + 'static) {
+        self.wall_clock_ms = Some(Arc::new(clock));
+    }
+
+    fn next_proposal_timestamp_ms(&self, parent_ts_ms: u64) -> u64 {
+        let floor = parent_ts_ms.saturating_add(MIN_BLOCK_TIMESTAMP_STEP_MS);
+        match &self.wall_clock_ms {
+            Some(clock) => clock().max(floor),
+            None => parent_ts_ms.saturating_add(SLOT_MS),
+        }
     }
 
     /// Returns the number of finalized L1 blocks observed by this validator.
@@ -889,17 +930,100 @@ impl QtnConsensusState {
             .unwrap_or(AccountId::GATEWAY_PROPOSER)
     }
 
-    /// This proposer's `block_entropy` for `(epoch, view, parent)`: a keyed PRF only the
-    /// proposer can evaluate, so certificate serials are not derivable from public data while
-    /// re-proposing the same round stays deterministic.
-    fn proposal_entropy(&self, epoch: u64, view: u64, parent: &Sha256Digest) -> [u8; 32] {
+    /// Fallback proposal `block_entropy` used only in synthetic unsigned tests where the proposer
+    /// account is not registered in `chain.accounts`; registered validators always derive
+    /// stateless-seed `RANDAO` (`r_k`, `C_{k+1}`) and set `block_entropy = fast_beacon_h`.
+    fn fallback_proposal_entropy(&self, epoch: u64, view: u64, parent: &Sha256Digest) -> [u8; 32] {
         let mut h = Sha3_256::new();
         h.update(b"QTN-SIMPLEX-ENTROPY-V2|");
-        h.update(*self.entropy_key);
+        h.update(*self.randao_master_seed);
         h.update(epoch.to_be_bytes());
         h.update(view.to_be_bytes());
         h.update(parent.as_ref());
         h.finalize().into()
+    }
+
+    /// Deterministically builds an FO-IBE encrypted 32-byte `StrongBeacon` seed `SystemOp` for
+    /// `proposer_account` on `chain` when an active `VetKd` committee is collecting seeds for
+    /// `latest_strong_beacon_round + 1`.
+    fn maybe_build_beacon_seed_sysop(
+        randao_master_seed: &[u8; 32],
+        chain: &QuantumTrustChain,
+        proposer_account: AccountId,
+    ) -> Option<SystemOp> {
+        if chain.beacon_window_blocks == 0 || proposer_account.is_system_reserved() {
+            return None;
+        }
+        let acct = chain.accounts.get(&proposer_account)?;
+        if acct.locked_bond_uqtn == 0 {
+            return None;
+        }
+        let vetkd_ready = chain
+            .committee_epochs
+            .get(&qtn_core::committee::ThresholdKeySlot::VetKd)
+            .is_some_and(|st| {
+                (!chain.threshold_accounting.signed_genesis
+                    || chain
+                        .threshold_accounting
+                        .active(qtn_core::committee::ThresholdKeySlot::VetKd, st.epoch))
+                    && !chain.threshold_accounting.master.retired
+                    && chain.threshold_accounting.master.used
+                        < chain.threshold_accounting.master.limit
+            });
+        if !vetkd_ready {
+            return None;
+        }
+        let active_round = chain.latest_strong_beacon_round.saturating_add(1);
+        let already_pending = chain
+            .pending_syscalls
+            .iter()
+            .any(|q| q.execution().is_some_and(|e| e.beacon_round == Some(active_round)));
+        if already_pending || chain.beacon_buffer.contains_key(&(active_round, proposer_account)) {
+            return None;
+        }
+        let current_count = chain
+            .beacon_buffer
+            .keys()
+            .filter(|(r, _)| *r == active_round)
+            .count();
+        if current_count >= chain.max_beacon_seed_contributors() {
+            return None;
+        }
+
+        let mut seed_h = Sha3_256::new();
+        seed_h.update(b"QTN-STRONG-BEACON-VALIDATOR-SEED-V1|");
+        seed_h.update(randao_master_seed);
+        seed_h.update((chain.chain_id.len() as u32).to_be_bytes());
+        seed_h.update(chain.chain_id.as_bytes());
+        seed_h.update(proposer_account.as_bytes());
+        seed_h.update(active_round.to_be_bytes());
+        let secret_seed = Zeroizing::new(<[u8; 32]>::from(seed_h.finalize()));
+
+        let mut rng_h = Sha3_256::new();
+        rng_h.update(b"QTN-STRONG-BEACON-IBE-RNG-V1|");
+        rng_h.update(randao_master_seed);
+        rng_h.update((chain.chain_id.len() as u32).to_be_bytes());
+        rng_h.update(chain.chain_id.as_bytes());
+        rng_h.update(proposer_account.as_bytes());
+        rng_h.update(active_round.to_be_bytes());
+        let mut enc_rng = ChaCha20Rng::from_seed(rng_h.finalize().into());
+
+        let enforced_scope = qtn_core::pq_vetkd::VetKdIdentityScope::BeaconRound {
+            round: active_round,
+        }
+        .canonical_scope_for_chain(&chain.chain_id);
+        let ciphertext = qtn_core::pq_vetkd::pq_vetkd_encrypt(
+            &chain.vetkd_mpk,
+            &enforced_scope,
+            qtn_core::pq_vetkd::DEFAULT_STRONG_BEACON_IDENTITY,
+            secret_seed.as_slice(),
+            &mut enc_rng,
+        );
+        Some(SystemOp::SubmitBeaconSeed {
+            round: active_round,
+            account: proposer_account,
+            ciphertext,
+        })
     }
 
     /// Drops cached snapshots / blocks at or below the finalized tip (keeping the tip itself as
@@ -1245,7 +1369,7 @@ impl QtnConsensusState {
         order: qtn_core::threshold::GatewayOrder,
     ) -> Result<bool, String> {
         let id = order.request.signing_digest();
-        let (expected_tip, chain_id, sender_accts, proposer, view, entropy) = {
+        let (expected_tip, chain_id, sender_accts, proposer, view, fallback_entropy) = {
             let st = state.lock().map_err(|_| "consensus unavailable")?;
             if st.order_pool.contains_key(&id) {
                 return Ok(false);
@@ -1273,7 +1397,7 @@ impl QtnConsensusState {
                 sender_accts,
                 st.proposer_account_for(&pk),
                 view,
-                st.proposal_entropy(st.tip_epoch, view, &st.tip_digest),
+                st.fallback_proposal_entropy(st.tip_epoch, view, &st.tip_digest),
             )
         };
         for tx in std::iter::once(&order.request).chain(order.fee.as_ref()) {
@@ -1292,23 +1416,30 @@ impl QtnConsensusState {
             .height
             .checked_add(1)
             .ok_or("height overflow")?;
-        let next_ts = st
+        let next_ts = st.next_proposal_timestamp_ms(st.canonical_chain.last_block_timestamp_ms);
+        let randao_pair = st.canonical_chain.accounts.get(&proposer).map(|acct| {
+            qtn_core::chain_kernel::derive_randao_step(
+                &st.randao_master_seed,
+                &st.canonical_chain.chain_id,
+                proposer,
+                acct.randao_nonce,
+            )
+        });
+        let _ = st
             .canonical_chain
-            .last_block_timestamp_ms
-            .checked_add(SLOT_MS)
-            .ok_or("time overflow")?;
-        let _ = st.canonical_chain.prepare_simplex_block_speculative(
-            proposer,
-            next_h,
-            next_ts,
-            view,
-            entropy,
-            vec![SystemOp::EnqueueGatewayOrder {
-                order: order.clone(),
-            }],
-            vec![],
-            false,
-        )?;
+            .prepare_simplex_block_speculative_with_randao(
+                proposer,
+                next_h,
+                next_ts,
+                view,
+                fallback_entropy,
+                randao_pair,
+                vec![SystemOp::EnqueueGatewayOrder {
+                    order: order.clone(),
+                }],
+                vec![],
+                false,
+            )?;
         st.order_pool.insert(id, order);
         Ok(true)
     }
@@ -1344,14 +1475,15 @@ impl QtnConsensusState {
         let parent_meta = *self.snapshots.get(&parent_digest)?;
         let proposer_account = self.proposer_account_for(&context.leader);
         let next_height = parent_meta.height.saturating_add(1);
-        let next_ts = parent_meta.last_block_timestamp_ms.saturating_add(SLOT_MS);
+        let next_ts = self.next_proposal_timestamp_ms(parent_meta.last_block_timestamp_ms);
         let view_round = context.round.view().get();
         let need_standalone_v8 = !self.require_external_commitments;
-        let entropy = self.proposal_entropy(
+        let fallback_entropy = self.fallback_proposal_entropy(
             context.round.epoch().get(),
             view_round,
             &parent_digest,
         );
+        let local_randao_seed = Zeroizing::new(*self.randao_master_seed);
 
         let mut budget = MAX_BACKFILL_MSG_BYTES - 512 * 1024;
         let candidate_batch: Vec<SignedPasskeyTx> = self
@@ -1392,27 +1524,40 @@ impl QtnConsensusState {
 
         let (prepared, accepted_txs, permanently_rejected, deferred_digests, stale) = self
             .with_parent_chain(parent_digest, |chain| {
+                let randao_pair = chain.accounts.get(&proposer_account).map(|acct| {
+                    qtn_core::chain_kernel::derive_randao_step(
+                        &local_randao_seed,
+                        &chain.chain_id,
+                        proposer_account,
+                        acct.randao_nonce,
+                    )
+                });
+                let beacon_seed_op =
+                    Self::maybe_build_beacon_seed_sysop(&local_randao_seed, chain, proposer_account);
+
                 let mut permanently_rejected = BTreeSet::new();
                 let mut deferred_digests = BTreeSet::new();
                 let (mut best_prep, accepted_txs) = if candidate_batch.is_empty() {
-                    let prep = chain.prepare_simplex_block_speculative(
+                    let prep = chain.prepare_simplex_block_speculative_with_randao(
                         proposer_account,
                         next_height,
                         next_ts,
                         view_round,
-                        entropy,
+                        fallback_entropy,
+                        randao_pair,
                         Vec::new(),
                         Vec::new(),
                         need_standalone_v8,
                     )?;
                     (prep, Vec::new())
                 } else {
-                    match chain.prepare_simplex_block_speculative(
+                    match chain.prepare_simplex_block_speculative_with_randao(
                         proposer_account,
                         next_height,
                         next_ts,
                         view_round,
-                        entropy,
+                        fallback_entropy,
+                        randao_pair,
                         Vec::new(),
                         candidate_batch.clone(),
                         need_standalone_v8,
@@ -1423,12 +1568,13 @@ impl QtnConsensusState {
                             for tx in candidate_batch {
                                 let mut combined = accepted_txs.clone();
                                 combined.push(tx.clone());
-                                match chain.prepare_simplex_block_speculative(
+                                match chain.prepare_simplex_block_speculative_with_randao(
                                     proposer_account,
                                     next_height,
                                     next_ts,
                                     view_round,
-                                    entropy,
+                                    fallback_entropy,
+                                    randao_pair,
                                     Vec::new(),
                                     combined,
                                     false,
@@ -1454,12 +1600,13 @@ impl QtnConsensusState {
                                     }
                                 }
                             }
-                            let prep = chain.prepare_simplex_block_speculative(
+                            let prep = chain.prepare_simplex_block_speculative_with_randao(
                                 proposer_account,
                                 next_height,
                                 next_ts,
                                 view_round,
-                                entropy,
+                                fallback_entropy,
+                                randao_pair,
                                 Vec::new(),
                                 accepted_txs.clone(),
                                 need_standalone_v8,
@@ -1474,7 +1621,7 @@ impl QtnConsensusState {
                 )
                 .map_err(|e| e.to_string())?;
                 let mut candidates = Vec::new();
-                for op in raw_ops {
+                for op in beacon_seed_op.into_iter().chain(raw_ops) {
                     let size = usize::try_from(
                         cbor2::serialized_size(&op).map_err(|e| e.to_string())?,
                     )
@@ -1493,12 +1640,13 @@ impl QtnConsensusState {
                         break;
                     }
                     let proposed = selected.iter().chain(&group).cloned().collect();
-                    match chain.prepare_simplex_block_speculative(
+                    match chain.prepare_simplex_block_speculative_with_randao(
                         proposer_account,
                         next_height,
                         next_ts,
                         view_round,
-                        entropy,
+                        fallback_entropy,
+                        randao_pair,
                         proposed,
                         accepted_txs.clone(),
                         need_standalone_v8,
@@ -1564,7 +1712,6 @@ impl QtnConsensusState {
         Some(PendingProposal {
             parent_digest,
             proposer_account,
-            entropy,
             accepted_txs,
             prepared,
         })
@@ -1593,11 +1740,13 @@ impl QtnConsensusState {
             proposer_account: pending.proposer_account,
             height: ledger_block.height,
             timestamp_unix_ms: ledger_block.timestamp_unix_ms,
-            block_entropy: ByteArray::new(pending.entropy),
+            block_entropy: ByteArray::new(ledger_block.block_entropy),
             system_ops: ledger_block.system_ops.clone(),
             txs: pending.accepted_txs,
             expected_block_state_root: ByteArray::new(ledger_block.block_state_root),
             expected_header_hash: ByteArray::new(header_hash),
+            randao_reveal: ledger_block.pos_seal.randao_reveal,
+            next_randao_commit: ledger_block.pos_seal.next_randao_commit,
         };
         let digest = simplex_block.digest();
         self.snapshots.insert(
@@ -1636,7 +1785,9 @@ impl QtnConsensusState {
         if block.system_ops.iter().any(|op| {
             !matches!(
                 op,
-                SystemOp::Threshold { .. } | SystemOp::EnqueueGatewayOrder { .. }
+                SystemOp::Threshold { .. }
+                    | SystemOp::EnqueueGatewayOrder { .. }
+                    | SystemOp::SubmitBeaconSeed { .. }
             )
         }) {
             return Err("unauthorized standalone operation in Simplex proposal".into());
@@ -1658,16 +1809,25 @@ impl QtnConsensusState {
         if block.height != parent_meta.height.saturating_add(1) {
             return Err("SIMPLEX_VERIFY: non-contiguous block height".into());
         }
-        if block.timestamp_unix_ms != parent_meta.last_block_timestamp_ms.saturating_add(SLOT_MS) {
-            return Err("SIMPLEX_VERIFY: block timestamp must be parent timestamp + SLOT_MS".into());
+        if block.timestamp_unix_ms <= parent_meta.last_block_timestamp_ms {
+            return Err(
+                "SIMPLEX_VERIFY: block timestamp must strictly exceed parent timestamp".into(),
+            );
         }
+        let randao_pair =
+            if *block.randao_reveal != [0u8; 32] || *block.next_randao_commit != [0u8; 32] {
+                Some((*block.randao_reveal, *block.next_randao_commit))
+            } else {
+                None
+            };
         let prepared = self.with_parent_chain(parent_digest, |chain| {
-            chain.prepare_simplex_block_speculative(
+            chain.prepare_simplex_block_speculative_with_randao(
                 block.proposer_account,
                 block.height,
                 block.timestamp_unix_ms,
                 block.view,
                 *block.block_entropy,
+                randao_pair,
                 block.system_ops.clone(),
                 block.txs.clone(),
                 need_standalone_v8,
@@ -1689,6 +1849,14 @@ impl QtnConsensusState {
         let (recomputed, state_delta) =
             prepared.seal_standalone(&self.template.chain_id, external_commitments)?;
         verify_block_body_and_invariants(&recomputed, None)?;
+        if recomputed.block_entropy != *block.block_entropy
+            || recomputed.pos_seal.randao_reveal != block.randao_reveal
+            || recomputed.pos_seal.next_randao_commit != block.next_randao_commit
+        {
+            return Err(
+                "SIMPLEX_VERIFY: recomputed RANDAO / fast_beacon header fields mismatch".into(),
+            );
+        }
         if recomputed.block_state_root != *block.expected_block_state_root {
             return Err("SIMPLEX_VERIFY: recomputed V8 block_state_root mismatch".into());
         }
@@ -1753,6 +1921,15 @@ impl QtnConsensusState {
         let expected_proposer = self.proposer_account_for(&context.leader);
         if block.proposer_account != expected_proposer {
             return Err("SIMPLEX_VERIFY: proposer account mismatch".into());
+        }
+        if let Some(clock) = &self.wall_clock_ms {
+            let max_allowed = clock().saturating_add(MAX_FUTURE_CLOCK_SKEW_MS);
+            if block.timestamp_unix_ms > max_allowed {
+                return Err(format!(
+                    "SIMPLEX_VERIFY: proposal timestamp {} exceeds MAX_FUTURE_CLOCK_SKEW_MS (+5s) above local clock (max {})",
+                    block.timestamp_unix_ms, max_allowed
+                ));
+            }
         }
         self.verify_standalone_block(block)?;
         Ok(())
@@ -2172,6 +2349,7 @@ pub struct QtnSimplexAutomaton<S: P2pSender<PublicKey = MlDsa65PublicKey>> {
     archive: Option<ArchiveSender>,
     use_storage_commitments: bool,
     slot_timer: Option<Arc<dyn Fn(u64) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>>,
+    pace_proposals: bool,
 }
 
 impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> QtnSimplexAutomaton<S> {
@@ -2181,27 +2359,28 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> QtnSimplexAutomaton<S> {
         archive: Option<ArchiveSender>,
     ) -> Self {
         let use_storage_commitments = archive.is_some();
-        state
-            .lock()
-            .unwrap()
-            .set_require_external_commitments(use_storage_commitments);
+        let pace_proposals = {
+            let mut st = state.lock().unwrap();
+            st.set_require_external_commitments(use_storage_commitments);
+            st.template.trust.is_some()
+        };
         Self {
             state,
             backfill_sender: Arc::new(Mutex::new(backfill_sender)),
             archive,
             use_storage_commitments,
             slot_timer: None,
+            pace_proposals,
         }
     }
 
-    /// Signed networks pace proposals with an async clock. Replay remains
-    /// deterministic and needs no wall-clock reads.
+    /// Signed networks pace proposals with an async clock (`2,000 ms` idle, `250 ms` when
+    /// mempool / threshold / gateway work is queued), and all live networks damp run-ahead skew.
+    /// Replay remains deterministic and needs no wall-clock reads.
     pub fn with_slot_timer<C: Clock + Send + Sync + 'static>(mut self, clock: C) -> Self {
-        if self.state.lock().unwrap().template.trust.is_some() {
-            self.slot_timer = Some(Arc::new(move |ms| {
-                Box::pin(clock.sleep_until(std::time::UNIX_EPOCH + Duration::from_millis(ms)))
-            }));
-        }
+        self.slot_timer = Some(Arc::new(move |ms| {
+            Box::pin(clock.sleep_until(std::time::UNIX_EPOCH + Duration::from_millis(ms)))
+        }));
         self
     }
 
@@ -2450,13 +2629,36 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> Automaton for QtnSimplexAutomat
     async fn propose(&mut self, context: Self::Context) -> oneshot::Receiver<Self::Digest> {
         let (tx, rx) = oneshot::channel();
         if let Some(timer) = &self.slot_timer {
-            let next = self
-                .state
-                .lock()
-                .unwrap()
-                .snapshots
-                .get(&context.parent.1)
-                .and_then(|s| s.last_block_timestamp_ms.checked_add(SLOT_MS));
+            let next = {
+                let st = self.state.lock().unwrap();
+                let parent_ts = st
+                    .snapshots
+                    .get(&context.parent.1)
+                    .map(|s| s.last_block_timestamp_ms);
+                if self.pace_proposals {
+                    let has_pending_work = !st.mempool.is_empty()
+                        || !st.threshold_pool.is_empty()
+                        || !st.order_pool.is_empty();
+                    let pace = if has_pending_work {
+                        MIN_BURST_PACE_MS
+                    } else {
+                        TARGET_SIMPLEX_PACE_MS
+                    };
+                    parent_ts.and_then(|ts| ts.checked_add(pace))
+                } else if let (Some(ts), Some(clock)) = (parent_ts, &st.wall_clock_ms) {
+                    let now = clock();
+                    let half_skew = MAX_FUTURE_CLOCK_SKEW_MS / 2;
+                    if ts.saturating_add(MIN_BLOCK_TIMESTAMP_STEP_MS)
+                        > now.saturating_add(half_skew)
+                    {
+                        Some(ts.saturating_sub(half_skew))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
             if let Some(ms) = next {
                 timer(ms).await;
             }
@@ -3250,6 +3452,8 @@ pub fn verify_finalized_ancestry(
         || l.timestamp_unix_ms != first.timestamp_unix_ms
         || l.block_entropy != *first.block_entropy
         || l.pos_seal.proposer_account != first.proposer_account
+        || l.pos_seal.randao_reveal != first.randao_reveal
+        || l.pos_seal.next_randao_commit != first.next_randao_commit
         || l.txs != first.txs
         || l.system_ops != first.system_ops
         || l.block_state_root != *first.expected_block_state_root
@@ -3265,7 +3469,7 @@ pub fn verify_finalized_ancestry(
             || next.view <= prev.view
             || next.parent_view != prev.view
             || prev.height.checked_add(1) != Some(next.height)
-            || prev.timestamp_unix_ms.checked_add(SLOT_MS) != Some(next.timestamp_unix_ms)
+            || next.timestamp_unix_ms <= prev.timestamp_unix_ms
             || *next.parent_digest != digest_bytes(&prev.digest())
         {
             return false;
@@ -3543,13 +3747,67 @@ mod tests {
         assert_eq!(block.txs.len(), 1);
         assert_eq!(proposer.mempool.len(), 1, "the conflicting tx must be evicted");
 
-        // An independent verifier accepts the honest block but not a skewed block time.
+        // An independent verifier accepts the honest block, rejects non-monotonic timestamps,
+        // and rejects tampered timestamps.
         let mut verifier = QtnConsensusState::new(template, scheme);
+        let mut non_monotonic = block.clone();
+        non_monotonic.timestamp_unix_ms = 1_750_000_000_000;
+        let err = verifier.verify_standalone_block(&non_monotonic).unwrap_err();
+        assert!(err.contains("timestamp"), "{err}");
+
         let mut skewed = block.clone();
         skewed.timestamp_unix_ms += 3_600_000;
-        let err = verifier.verify_standalone_block(&skewed).unwrap_err();
-        assert!(err.contains("timestamp"), "{err}");
+        assert!(verifier.verify_standalone_block(&skewed).is_err());
         verifier.verify_standalone_block(&block).unwrap();
+    }
+
+    #[test]
+    fn malicious_future_timestamp_rejected_by_voters_while_lagging_catchup_succeeds() {
+        use commonware_consensus::types::Round;
+
+        let (template, schemes) = four_validator_setup(0x71);
+        let base_ms = 1_750_000_000_000u64;
+        let leader_pk = schemes[0].signing_key().unwrap().public_key();
+        let ctx = SimplexContext {
+            round: Round::new(Epoch::new(0), View::new(1)),
+            leader: leader_pk.clone(),
+            parent: (View::new(0), template.genesis_digest()),
+        };
+
+        // Case 1: Malicious leader sets its wall clock +60s into the future and builds a
+        // state-root-consistent proposal. Honest voters at `base_ms + 2_000` MUST refuse to vote.
+        let mut malicious_leader = QtnConsensusState::new(template.clone(), schemes[0].clone());
+        malicious_leader.set_wall_clock(move || base_ms + 60_000);
+        let (bad_digest, bad_block) = malicious_leader.build_proposal(&ctx).expect("bad proposal");
+        assert_eq!(bad_block.timestamp_unix_ms, base_ms + 60_000);
+
+        for scheme in &schemes[1..] {
+            let mut honest_voter = QtnConsensusState::new(template.clone(), scheme.clone());
+            honest_voter.set_wall_clock(move || base_ms + 2_000);
+            let err = honest_voter
+                .verify_block_against_context(&ctx, bad_digest, &bad_block)
+                .unwrap_err();
+            assert!(
+                err.contains("MAX_FUTURE_CLOCK_SKEW_MS"),
+                "unexpected vote error: {err}"
+            );
+        }
+
+        // Case 2: Honest quorum finalizes a block at `base_ms + 2_000`. A lagging validator whose
+        // local wall clock is 30 seconds behind (`base_ms - 28_000`) MUST still accept the
+        // 3-of-4 certified FinalizedBatch during catch-up!
+        let mut honest_leader = QtnConsensusState::new(template.clone(), schemes[0].clone());
+        honest_leader.set_wall_clock(move || base_ms + 2_000);
+        let (good_digest, good_block) = honest_leader.build_proposal(&ctx).expect("good proposal");
+        let cert = finalization_certificate(&schemes, &good_block, good_digest);
+
+        let mut lagging_validator = QtnConsensusState::new(template, schemes[3].clone());
+        lagging_validator.set_wall_clock(move || base_ms - 28_000);
+        let actions = lagging_validator
+            .apply_finalized_batch(vec![good_block], cert.encode().as_ref())
+            .expect("lagging validator catch-up must never consult local wall clock");
+        assert_eq!(actions.committed.len(), 1);
+        assert_eq!(lagging_validator.canonical_chain.height, 1);
     }
 
     /// Wires one validator into the simulated network: consensus state, QMDB/MMR archive task,

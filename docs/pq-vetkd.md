@@ -1,6 +1,6 @@
 # `PQ-vetKD`: Post-Quantum Threshold Key Derivation & Offline Encryption
 
-> **Language**: English | [简体中文](pq-vetkd.zh-CN.md) · **Related**: [Whitepaper](whitepaper.md) · [Threshold ML-DSA-65 Guide](threshold-mldsa65.md) · [MTC Certificates Guide](merkle-tree-certificates.md) · [Protocol Blueprint](blueprint.md) · [AccountId Spec](account-id-design.md) · [User Guide](user-guide.md)
+> **Language**: English | [简体中文](pq-vetkd.zh-CN.md) · **Related**: [Whitepaper](whitepaper.md) · [Threshold ML-DSA-65 Guide](threshold-mldsa65.md) · [MTC Certificates Guide](merkle-tree-certificates.md) · [Trusted Time & Beacon Guide](trusted-time-and-randomness-beacon.md) · [Protocol Blueprint](blueprint.md) · [AccountId Spec](account-id-design.md) · [User Guide](user-guide.md)
 
 This guide introduces **`PQ-vetKD`** (*Post-Quantum Verifiably Encrypted Threshold Key Derivation*), QuantumTrust Network's decentralized key-derivation and offline Identity-Based Encryption (`IBE`) subsystem. It is written for application developers and general technical readers who want to understand what `PQ-vetKD` unlocks, how it stays private even from the nodes running it, and how to use it in real applications.
 
@@ -25,15 +25,17 @@ Suppose you are building an encrypted cloud vault, an autonomous AI agent secret
 
 ---
 
-## 2. Three Built-In Policy Scopes (`VetKdIdentityScope`)
+## 2. Five Built-In Policy Scopes (`VetKdIdentityScope`)
 
-Every `PQ-vetKD` identity belongs to one of three strongly-typed on-chain authorization scopes (`crates/qtn-core/src/pq_vetkd.rs`):
+Every `PQ-vetKD` identity belongs to one of five strongly-typed on-chain authorization scopes (`crates/qtn-core/src/pq_vetkd.rs`):
 
 | Scope Variant | Canonical Identity Prefix | Who Can Encrypt? | Who Can Extract the Decryption Key? | Everyday Use Cases |
 | :--- | :--- | :--- | :--- | :--- |
 | **`AccountPrivate`** | `"self:<AccountId>"` + `sub_identity` | Anyone offline with `MPK` (usually the account owner across devices) | **Only `owner`**, proven via a Passkey (`COSE_Sign1`) or account transaction (including after guardian social recovery) | Passkey-recoverable app vaults, cross-device E2EE database keys, deterministic agent sub-keys |
 | **`VerifiedDomain`** | `"dacme:<identity_uri>"` | Anyone offline with `MPK` knowing the target domain or agent URI | **Only the account proving live `dACME` DNS / `IdentityRegistry` ownership** of that domain or URI | Bootstrapping secrets to a server or AI agent (`agent://...`, `https://...`) before its first boot |
-| **`TimeLock`** | `"timelock:<unlock_height>"` + `sub_identity` | Anyone offline with `MPK` | **Nobody** before `height < unlock_height`; **anyone permissionlessly** once `height >= unlock_height` | Sealed-bid auctions, scheduled vulnerability disclosures, encrypted mempools, dead-man switches |
+| **`TimeLock`** | `"timelock:<unlock_height>"` + `sub_identity` | Anyone offline with `MPK` | **Nobody** before `height < unlock_height`; **anyone permissionlessly** once `height >= unlock_height` | Height-locked sealed-bid auctions, scheduled disclosures, dead-man switches |
+| **`TimeLockUnixSec`** | `"pub:vetkd::timelock_utc:<secs>"` + `sub_identity` | Anyone offline with `MPK` for any future Unix UTC timestamp (`0 Gas`) | **Nobody** before BFT finalized clock reaches `unlock_unix_secs * 1000` (`HTTP 425 Too Early`); **anyone permissionlessly** thereafter (and when extracted with `--public-tpk`, archived permanently in `NS_BEACON` as a `29,568 B` 22-bit packed key served at `GET /chain/timelock/utc/{secs}` with `Cache-Control: immutable`) | Post-quantum `tlock`, embargoed CVE/press releases, sealed governance ballots, UTC-scheduled decryption |
+| **`BeaconRound`** | `"sys:vetkd::beacon:<round>"` (`beacon-v1`) | L1 validators submitting encrypted 32 B entropy seeds to `NS_BEACON_BUF` | **Consensus-only (`0 Gas` automatic syscall)** using deterministic public transport keypair `tpk_pub` (`derive_public_transport_keypair`); direct user transactions are rejected (`VETKD_RESERVED_BEACON_SCOPE`) | Zero-bias subset-invariant post-quantum randomness beacon (`StrongBeacon`) |
 
 ---
 
@@ -96,9 +98,9 @@ QuantumTrust prevents this using **dense-ternary Ring-LWE transport blinding + o
 When the receiver downloads the aggregated ciphertext and decrypts it locally with `tsk` to obtain $\mathbf{sk}_{\mathsf{id}}$, **the client does not have to trust the gateway or aggregator at all**. It immediately checks exact algebraic and Euclidean/infinity norm bounds in microseconds:
 
 1. **Exact algebraic match**: $[A_0 \mid B] \cdot \mathbf{sk}_{\mathsf{id}} \equiv \mathbf{u}_{\mathsf{id}} \pmod Q$
-2. **Calibrated norm bounds**: $\|\mathbf{sk}_{\mathsf{id}}\|_\infty \le 1{,}125{,}000$ ($7.5\sigma$) and bounded $\ell_2^2$ norm
+2. **Calibrated norm bounds**: $\|\mathbf{sk}_{\mathsf{id}}\|_\infty \le 1{,}125{,}000$ ($7.5\sigma$) and Euclidean norm $\|\mathbf{sk}_{\mathsf{id}}\|_2^2 \le 268{,}335{,}000{,}000{,}000$ (`VETKD_MAX_SK_L2_SQ`)
 
-If both pass, $\mathbf{sk}_{\mathsf{id}}$ is mathematically guaranteed to decrypt every FO-IBE ciphertext ever created for that identity — completely offline, in **~34 µs** per message, forever.
+If both pass, $\mathbf{sk}_{\mathsf{id}}$ is mathematically guaranteed to decrypt every FO-IBE ciphertext ever created for that identity — completely offline, in **~34 µs** per message, forever. For public broadcast scopes (`BeaconRound` and public `TimeLockUnixSec` archival), `derive_public_transport_keypair(chain_id, scope, identity)` deterministically derives `(tpk_pub, tsk_pub)` from public inputs so every L1 node can unblind and verify the exact same `AggregatedEncryptedVetKdShare` without modifying any L2 `qtn-signer` vault or `VetKdExtractShareAir` circuit, and `PackedVetKdIdentityKeyV3` packs the 42-polynomial key in 22-bit offset-binary (`29,568 B` raw lattice payload).
 
 ---
 
@@ -118,7 +120,7 @@ In QuantumTrust:
 | Parameter / Metric | Value in `qtn` | Notes |
 | :--- | :--- | :--- |
 | **Lattice Construction** | Module-MP12 Gadget Trapdoor + Dual-Regev FO-IBE | Ring $R_Q = \mathbb{Z}_Q[X]/(X^{256}+1)$, $Q = 2^{30}-2^{18}+1 < p_{\text{KB}}$ |
-| **Dimensions & Bounds** | $(k, m_0, m_1) = (6, 12, 30)$, $b=64, \ell=5$ | $\mathbf{sk}_{\mathsf{id}} = 42$ polys (`~43 KB` compact secret) · $\sigma_G = 150, \sigma_{\text{pre}} = 50{,}000, \beta_{\text{sk}} = 1{,}125{,}000$ |
+| **Dimensions & Bounds** | $(k, m_0, m_1) = (6, 12, 30)$, $b=64, \ell=5$ | $\mathbf{sk}_{\mathsf{id}} = 42$ polys (`29,568 B` 22-bit packed `PackedVetKdIdentityKeyV3`) · $\sigma_G = 150, \sigma_{\text{pre}} = 50{,}000, \beta_{\text{sk}} = 1{,}125{,}000$ |
 | **Lattice Security (Core-SVP)** | `148.0b` / `134.4b` MPK & FO-IBE · `188.3b` / `170.9b` dense `tpk` | Master public key, FO-IBE ciphertext & dense ternary `RLWE-2048` transport blinding |
 | **Offline Sender Encryption** | **~30 µs** (`ValidatedMpk`) / ~131 µs (cold) | `40,656 B` header (`80 B`/msg via `VetKdSymmetricRatchet`) · `0 Gas` · `0 RPC` · `0` client STARK |
 | **Dispute Proof (`VetKdExtractShareAir`)** | `112 cols × 4,096 rows` (`KoalaBear` deg-5) | `0` STARKs on optimistic happy path; `133.30-bit` conjectured soundness on dispute |
@@ -166,6 +168,25 @@ cargo run --release -p qtn-cli -- vetkd decrypt \
   --mpk /tmp/mpk.json \
   --sk-id /tmp/sk_id.cbor \
   --ct /tmp/cipher.json
+
+# 6. Post-Quantum UTC Public Timelock (encrypt offline to a Unix timestamp; anyone decrypts once unlocked)
+UNLOCK_UTC=$(($(date +%s) + 2))
+cargo run --release -p qtn-cli -- vetkd timelock-encrypt \
+  --mpk /tmp/mpk.json \
+  --chain-id qtn-sovereign-devnet-5 \
+  --unlock-utc "$UNLOCK_UTC" \
+  --message "Embargoed post-quantum advisory!" \
+  --out /tmp/timelock_ct.json
+sleep 3
+cargo run --release -p qtn-cli -- vetkd extract-key \
+  --key /tmp/alice.json \
+  --mpk /tmp/mpk.json \
+  --scope-timelock-utc "$UNLOCK_UTC" \
+  --public-tpk \
+  --out /tmp/timelock_sk.cbor
+cargo run --release -p qtn-cli -- vetkd timelock-decrypt \
+  --mpk /tmp/mpk.json \
+  --ct /tmp/timelock_ct.json
 ```
 
 ### Codebase Map

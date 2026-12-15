@@ -1,4 +1,4 @@
-//! Atomic RFC 8949 Canonical CBOR Disk Persistence (`cbor2`, `schema_version = 17`).
+//! Atomic RFC 8949 Canonical CBOR Disk Persistence (`cbor2`, `schema_version = 19`).
 //!
 //! Persists single-host Devnet state across restarts so Root/ICA certificates, Passkey accounts,
 //! `QTN` balances, pure-BME `Gas` balances & rate controller state, delegations, SMT-CT transparency tree,
@@ -28,9 +28,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroize;
 
-/// Clean-Slate V3.2 (`ML-DSA-44` MTC cosigners, frontier/LRU tiled log + group-commit WAL,
-/// honest-majority malicious-secure MPC engine, distributed secret `SampleG` & dense `tpk` `PQ-vetKD`).
-pub const STORAGE_SCHEMA_VERSION: u32 = 18;
+/// Clean-Slate V3.3 (Simplex BFT bounded monotonic wall clock, wall-slot integer emission,
+/// stateless-seed RANDAO `FastBeacon`, `PQ-vetKD` public `tpk_pub` `StrongBeacon`, and `TimeLockUnixSec`).
+pub const STORAGE_SCHEMA_VERSION: u32 = 19;
 
 /// `<data_dir>/devnet_keys.cbor` (encoded via `stable_codec::DevnetKeystoreRepr`).
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -9,6 +9,7 @@ use crate::fast_plane::{ConsensusBlockSignature, ConsensusPublicKey, ConsensusPu
 use crate::mtc_plants::Hash256;
 use crate::system_ops::{compute_system_ops_root, GatewayFeeRecord, SystemOp};
 use cbor2::Cbor;
+use serde_bytes::ByteArray;
 use sha3::Sha3_256;
 
 /// Service-Staked PoS-BFT Block Proposal Seal.
@@ -24,6 +25,14 @@ pub struct ServiceStakedPosSeal {
     pub total_active_stake_uqtn: u64,
     #[cbor(key = 5)]
     pub base_emission_uqtn: u64,
+    /// Stateless-seed RANDAO preimage `r_k` matching `proposer_account.randao_commit` (`C_k`).
+    #[cbor(key = 6)]
+    #[serde(default)]
+    pub randao_reveal: ByteArray<32>,
+    /// Next stateless-seed RANDAO commitment `C_{k+1}` anchored on `proposer_account`.
+    #[cbor(key = 7)]
+    #[serde(default)]
+    pub next_randao_commit: ByteArray<32>,
 }
 
 /// Compact serializable block header summary (`V8` Clean-Slate commitments: `state_root`,
@@ -214,6 +223,8 @@ impl FinalizedPublicBlock {
         sha3::Digest::update(&mut h, a.pos_seal.view_round.to_be_bytes());
         sha3::Digest::update(&mut h, a.pos_seal.total_active_stake_uqtn.to_be_bytes());
         sha3::Digest::update(&mut h, a.pos_seal.base_emission_uqtn.to_be_bytes());
+        sha3::Digest::update(&mut h, a.pos_seal.randao_reveal.as_slice());
+        sha3::Digest::update(&mut h, a.pos_seal.next_randao_commit.as_slice());
         sha3::Digest::update(&mut h, (a.tx_count as u64).to_be_bytes());
         sha3::Digest::update(&mut h, a.gas_minted.to_be_bytes());
         sha3::Digest::update(&mut h, a.gas_consumed.to_be_bytes());
@@ -370,11 +381,23 @@ pub fn verify_block_body_and_invariants(
                 prev.height, block.height
             ));
         }
-        if block.timestamp_unix_ms < prev.timestamp_unix_ms {
-            return Err("block timestamp went backwards".into());
-        }
-        if block.emission_slots != crate::clock::emission_slots(prev.height, block.height) {
-            return Err("emission_slots does not match the height gap".into());
+        if block.fast_plane_finality_sig.signer_count == 0 {
+            if block.height != prev.height.saturating_add(1) {
+                return Err(format!(
+                    "non-contiguous Simplex block height: prev {}, got {}",
+                    prev.height, block.height
+                ));
+            }
+            if block.timestamp_unix_ms <= prev.timestamp_unix_ms {
+                return Err("Simplex block timestamp must strictly exceed parent timestamp".into());
+            }
+        } else {
+            if block.timestamp_unix_ms < prev.timestamp_unix_ms {
+                return Err("block timestamp went backwards".into());
+            }
+            if block.emission_slots != crate::clock::emission_slots(prev.height, block.height) {
+                return Err("emission_slots does not match the height gap".into());
+            }
         }
         if block.prev_block_hash != prev.header_hash() {
             return Err("prev_block_hash mismatch".into());
@@ -421,10 +444,11 @@ pub fn verify_block_body_and_invariants(
     if expected_refunds != block.gas_refunded {
         return Err("gas_refunded does not match the terminal receipts".into());
     }
-    if block.emission_slots == 0
-        || block.emission_slots > crate::clock::MAX_EMISSION_SLOTS_PER_BLOCK
-    {
+    if block.emission_slots > crate::clock::MAX_EMISSION_SLOTS_PER_BLOCK {
         return Err("emission_slots out of range".into());
+    }
+    if block.emission_slots == 0 && block.pos_seal.base_emission_uqtn != 0 {
+        return Err("zero emission_slots block cannot mint non-zero base_emission_uqtn".into());
     }
     let expected_state_root = block.recompute_state_root();
     if expected_state_root != block.block_state_root {
@@ -515,12 +539,21 @@ pub(crate) fn replay_mismatch(
     a: &FinalizedPublicBlock,
     b: &FinalizedPublicBlock,
 ) -> Option<&'static str> {
-    let checks: [(&'static str, bool); 19] = [
+    let checks: [(&'static str, bool); 22] = [
         ("state_root", a.state_root == b.state_root),
         ("block_mmb_root", a.block_mmb_root == b.block_mmb_root),
         ("ct_mmb_root", a.ct_mmb_root == b.ct_mmb_root),
         ("block_state_root", a.block_state_root == b.block_state_root),
         ("header_hash", a.header_hash() == b.header_hash()),
+        ("block_entropy", a.block_entropy == b.block_entropy),
+        (
+            "pos_seal.randao_reveal",
+            a.pos_seal.randao_reveal == b.pos_seal.randao_reveal,
+        ),
+        (
+            "pos_seal.next_randao_commit",
+            a.pos_seal.next_randao_commit == b.pos_seal.next_randao_commit,
+        ),
         ("tx_count", a.tx_count == b.tx_count),
         ("gas_minted", a.gas_minted == b.gas_minted),
         ("gas_consumed", a.gas_consumed == b.gas_consumed),

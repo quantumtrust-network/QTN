@@ -9,7 +9,7 @@
 //! - Serves RFC 8555 `/acme/directory` metadata referencing this stateless edge.
 
 use crate::validator_rpc::{
-    write_http_response_with_cache, write_json, SimpleHttpRequest, MAX_RPC_BODY_BYTES,
+    write_http_response_with_headers, write_json, SimpleHttpRequest, MAX_RPC_BODY_BYTES,
 };
 use serde_json::json;
 use std::io::{Read, Write};
@@ -91,6 +91,19 @@ pub fn forward_http_once_with_cache(
     body: &[u8],
     timeout: Duration,
 ) -> Result<(u16, String, String, Option<String>, Vec<u8>), String> {
+    let (code, reason, ct, cc, _ra, resp_body) =
+        forward_http_once_with_headers(host_port, method, path, content_type, body, timeout)?;
+    Ok((code, reason, ct, cc, resp_body))
+}
+
+fn forward_http_once_with_headers(
+    host_port: &str,
+    method: &str,
+    path: &str,
+    content_type: &str,
+    body: &[u8],
+    timeout: Duration,
+) -> Result<(u16, String, String, Option<String>, Option<String>, Vec<u8>), String> {
     let deadline = std::time::Instant::now()
         .checked_add(timeout)
         .ok_or("invalid timeout")?;
@@ -134,6 +147,8 @@ pub fn forward_http_once_with_cache(
     let limit = if method == "GET"
         && (path.starts_with("/rpc/threshold/")
             || path.starts_with("/rpc/block/")
+            || path.starts_with("/rpc/randomness/")
+            || path.starts_with("/rpc/timelock/")
             || path.starts_with("/rpc/state/proof/")
             || path.starts_with("/rpc/mtc/")
             || path.starts_with("/mtc/")
@@ -175,17 +190,20 @@ pub fn forward_http_once_with_cache(
 
     let mut resp_ct = "application/json".to_string();
     let mut resp_cc: Option<String> = None;
+    let mut resp_ra: Option<String> = None;
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
             if k.trim().eq_ignore_ascii_case("content-type") {
                 resp_ct = v.trim().to_string();
             } else if k.trim().eq_ignore_ascii_case("cache-control") {
                 resp_cc = Some(v.trim().to_string());
+            } else if k.trim().eq_ignore_ascii_case("retry-after") {
+                resp_ra = Some(v.trim().to_string());
             }
         }
     }
     let resp_body = raw[header_end + 4..].to_vec();
-    Ok((status_code, reason, resp_ct, resp_cc, resp_body))
+    Ok((status_code, reason, resp_ct, resp_cc, resp_ra, resp_body))
 }
 
 fn forward_with_failover(
@@ -196,7 +214,7 @@ fn forward_with_failover(
     content_type: &str,
     body: &[u8],
     timeout: Duration,
-) -> Result<(u16, String, String, Option<String>, Vec<u8>), String> {
+) -> Result<(u16, String, String, Option<String>, Option<String>, Vec<u8>), String> {
     if upstreams.is_empty() {
         return Err("no upstream qtn-validator RPC endpoints configured".into());
     }
@@ -212,7 +230,7 @@ fn forward_with_failover(
         if left.is_zero() {
             break;
         }
-        match forward_http_once_with_cache(&upstreams[idx], method, path, content_type, body, left)
+        match forward_http_once_with_headers(&upstreams[idx], method, path, content_type, body, left)
         {
             Ok(response)
                 if response.0 == 404
@@ -222,14 +240,16 @@ fn forward_with_failover(
                             .next()
                             .is_some_and(|id| id.parse::<u64>().is_ok())
                     }) || path.starts_with("/rpc/threshold/finality/")
-                        || path.starts_with("/rpc/block/")) =>
+                        || path.starts_with("/rpc/block/")
+                        || path.starts_with("/rpc/randomness/")
+                        || path.starts_with("/rpc/timelock/")) =>
             {
                 missing = Some(response)
             }
-            Ok((status, reason, ct, cc, resp_body)) if status < 500 => {
-                return Ok((status, reason, ct, cc, resp_body));
+            Ok((status, reason, ct, cc, ra, resp_body)) if status < 500 => {
+                return Ok((status, reason, ct, cc, ra, resp_body));
             }
-            Ok((status, reason, _, _, _)) => {
+            Ok((status, reason, _, _, _, _)) => {
                 last_err = format!("upstream {} returned {status} {reason}", upstreams[idx]);
             }
             Err(e) => {
@@ -464,6 +484,38 @@ fn handle_gateway_connection(
                 timeout,
             );
         }
+        ("GET", p) if p.starts_with("/chain/randomness/") => {
+            let upstream_path = append_query(
+                format!("/rpc/randomness/{}", &p["/chain/randomness/".len()..]),
+                &req.query,
+            );
+            proxy_to_validators(
+                stream,
+                upstreams,
+                rr_cursor,
+                "GET",
+                &upstream_path,
+                "",
+                &[],
+                timeout,
+            );
+        }
+        ("GET", p) if p.starts_with("/chain/timelock/") => {
+            let upstream_path = append_query(
+                format!("/rpc/timelock/{}", &p["/chain/timelock/".len()..]),
+                &req.query,
+            );
+            proxy_to_validators(
+                stream,
+                upstreams,
+                rr_cursor,
+                "GET",
+                &upstream_path,
+                "",
+                &[],
+                timeout,
+            );
+        }
         ("GET", p) if p.starts_with("/chain/block/") => {
             let upstream_path = append_query(
                 format!("/rpc/block/{}", &p["/chain/block/".len()..]),
@@ -553,8 +605,16 @@ fn proxy_to_validators(
         body,
         timeout,
     ) {
-        Ok((status, reason, ct, cc, resp_body)) => {
-            write_http_response_with_cache(stream, status, &reason, &ct, cc.as_deref(), &resp_body);
+        Ok((status, reason, ct, cc, ra, resp_body)) => {
+            write_http_response_with_headers(
+                stream,
+                status,
+                &reason,
+                &ct,
+                cc.as_deref(),
+                ra.as_deref(),
+                &resp_body,
+            );
         }
         Err(e) => {
             write_json(stream, 502, "Bad Gateway", json!({ "error": e }));

@@ -403,6 +403,9 @@ pub struct PendingSyscallEntry {
     pub crl: Option<crate::orders::CrlOrder>,
     #[cbor(key = 13)]
     pub self_test: Option<TestTarget>,
+    #[cbor(key = 14)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub beacon_round: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
@@ -608,7 +611,7 @@ impl Call {
         let spent = match self {
             Self::VetKdDerive {
                 execution: Some(e), ..
-            } if e.self_test.is_none() => u64::from(e.next_attempt)
+            } if e.self_test.is_none() && e.beacon_round.is_none() => u64::from(e.next_attempt)
                 .checked_mul(crate::chain_kernel::GAS_COST_PQ_VETKD / 5)
                 .ok_or("vetKD charge overflow")?,
             _ => 0,
@@ -708,8 +711,70 @@ impl Call {
             fee_digest,
             crl: None,
             self_test: None,
+            beacon_round: None,
         });
         Ok(())
+    }
+    pub(crate) fn enqueue_strong_beacon(
+        chain: &str,
+        call_id: u64,
+        h: u64,
+        round: u64,
+        usage: &Accounting,
+    ) -> Result<Self, String> {
+        if round == 0 {
+            return Err("invalid zero StrongBeacon round".into());
+        }
+        if usage.master.retired || usage.master.used >= usage.master.limit {
+            return Err("MASTER_EXHAUSTED".into());
+        }
+        let payer = AccountId::GATEWAY_PROPOSER;
+        let enforced_scope = crate::pq_vetkd::VetKdIdentityScope::BeaconRound { round }
+            .canonical_scope_for_chain(chain);
+        let identity = crate::pq_vetkd::DEFAULT_STRONG_BEACON_IDENTITY.to_string();
+        let (tpk, _tsk) =
+            crate::pq_vetkd::derive_public_transport_keypair(chain, &enforced_scope, &identity);
+        let key_id = usage.master.master_key_id;
+        let context = OrderContext {
+            version: VERSION,
+            chain_id: chain.into(),
+            key_slot: Slot::VetKd,
+            key_id,
+            call_id,
+            enqueued_height: h,
+            expires_at_height: h.checked_add(TTL).ok_or("deadline overflow")?,
+            request_digest: Id::new(hash(
+                "StrongBeaconRequest",
+                &(chain, call_id, h, key_id, round),
+            )?),
+        };
+        let e = PendingSyscallEntry {
+            context,
+            debited_account: payer,
+            paid_gas: 0,
+            next_attempt: 0,
+            attempt_deadline: 0,
+            previous: Id::new([0; 32]),
+            signing: None,
+            derivation: None,
+            valid_through: u64::MAX,
+            spec: None,
+            fee_digest: Id::new([0; 32]),
+            crl: None,
+            self_test: None,
+            beacon_round: Some(round),
+        };
+        Ok(Self::VetKdDerive {
+            call_id,
+            enqueued_height: h,
+            caller_account: payer,
+            enforced_scope,
+            identity,
+            ciphertext: None,
+            tpk,
+            paid_gas: 0,
+            execution: Some(e),
+        })
     }
     pub(crate) fn enqueue_crl(
         chain: &str,
@@ -748,6 +813,7 @@ impl Call {
             fee_digest: Id::new([0; 32]),
             crl: Some(order),
             self_test: None,
+            beacon_round: None,
         };
         Ok(Self::ThresholdX509Sign {
             call_id,
@@ -868,6 +934,65 @@ impl Call {
                     )?
             {
                 return Err("invalid CRL authorization".into());
+            }
+            return Ok(());
+        }
+        if let Some(round) = e.beacon_round {
+            let expected_scope = crate::pq_vetkd::VetKdIdentityScope::BeaconRound { round }
+                .canonical_scope_for_chain(chain);
+            let expected_id = crate::pq_vetkd::DEFAULT_STRONG_BEACON_IDENTITY;
+            let (expected_tpk, _tsk) = crate::pq_vetkd::derive_public_transport_keypair(
+                chain,
+                &expected_scope,
+                expected_id,
+            );
+            if round == 0
+                || e.valid_through != u64::MAX
+                || self.caller_account() != AccountId::GATEWAY_PROPOSER
+                || e.debited_account != self.caller_account()
+                || *e.fee_digest != [0; 32]
+                || c.version != VERSION
+                || c.chain_id != chain
+                || c.call_id != self.call_id()
+                || c.enqueued_height != self.enqueued_height()
+                || c.enqueued_height.checked_add(TTL) != Some(c.expires_at_height)
+                || c.key_slot != Slot::VetKd
+                || c.key_id != usage.master.master_key_id
+                || e.spec.is_some()
+                || e.crl.is_some()
+                || e.signing.is_some()
+                || e.paid_gas != 0
+                || e.next_attempt > 5
+                || !matches!(
+                    self,
+                    Self::VetKdDerive {
+                        enforced_scope,
+                        identity,
+                        ciphertext: None,
+                        tpk,
+                        paid_gas: 0,
+                        ..
+                    } if enforced_scope == &expected_scope
+                        && identity == expected_id
+                        && tpk == &expected_tpk
+                )
+                || *c.request_digest
+                    != hash(
+                        "StrongBeaconRequest",
+                        &(chain, c.call_id, c.enqueued_height, c.key_id, round),
+                    )?
+            {
+                return Err("invalid StrongBeacon authorization".into());
+            }
+            if let Some(d) = &e.derivation {
+                if d.use_index == 0
+                    || d.use_index > usage.master.used
+                    || d.attempt.order != *c
+                    || d.attempt.attempt.checked_add(1) != Some(e.next_attempt)
+                    || d.session_id != (c.call_id | ((d.attempt.attempt as u64) << 56))
+                {
+                    return Err("invalid derivation decision".into());
+                }
             }
             return Ok(());
         }
@@ -997,12 +1122,35 @@ impl Command {
         }
         let mut pending = call.execution().ok_or("inactive order")?.clone();
         let mut staged = usage.clone();
-        if pending
-            .advance(h, call, r, &mut staged, &self.action, crl_tbs)?
-            .is_some()
-        {
+        if let Some(rcpt) = pending.advance(h, call, r, &mut staged, &self.action, crl_tbs)? {
             if let Some(t) = &pending.self_test {
                 call.finish_test(t, &mut staged, master, h, &self.action)?;
+            } else if let (
+                Call::VetKdDerive {
+                    enforced_scope,
+                    identity,
+                    tpk,
+                    ..
+                },
+                Receipt::VetKdDerived {
+                    aggregated_share, ..
+                },
+            ) = (call, &rcpt)
+            {
+                let (pub_tpk, pub_tsk) = crate::pq_vetkd::derive_public_transport_keypair(
+                    &pending.context.chain_id,
+                    enforced_scope,
+                    identity,
+                );
+                if tpk == &pub_tpk {
+                    crate::pq_vetkd::client_recover_and_verify_identity_key(
+                        master,
+                        &pub_tsk,
+                        enforced_scope,
+                        identity,
+                        aggregated_share,
+                    )?;
+                }
             }
         }
         Ok(())

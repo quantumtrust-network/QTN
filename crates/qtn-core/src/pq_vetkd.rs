@@ -1939,6 +1939,13 @@ impl VetKdIbeMasterPublicKeyV3 {
     }
 }
 
+/// Default sub-identity for public `TimeLockUnixSec` UTC timelock pulses (`"public"`).
+pub const DEFAULT_PUBLIC_TIMELOCK_IDENTITY: &str = "public";
+/// Default sub-identity for periodic L1->L2 `StrongBeacon` rounds (`"seed"`).
+pub const DEFAULT_STRONG_BEACON_IDENTITY: &str = "seed";
+/// Exact packed byte length of a 22-bit offset-binary signed `sk_id ∈ R^{42}` (`42 * 256 * 22 / 8 = 29,568 B`).
+pub const VETKD_PACKED_SK_22BIT_BYTES: usize = (VETKD_SK_POLYS_MP12 * MP12_N * 22) / 8;
+
 /// Hierarchical identity namespace enforced on-chain before key extraction (`QTN-REFACTOR-VETKD-V3` §6).
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub enum VetKdIdentityScope {
@@ -1957,6 +1964,19 @@ pub enum VetKdIdentityScope {
         #[cbor(key = 3)]
         unlock_height: u64,
     },
+    /// Wall-clock UTC second time-lock namespace: permissionlessly extractable once finalized
+    /// `block.timestamp_unix_ms >= unlock_unix_secs * 1000`.
+    TimeLockUnixSec {
+        #[cbor(key = 4)]
+        unlock_unix_secs: u64,
+    },
+    /// Protocol-reserved periodic `StrongBeacon` round namespace (`BeaconRound { round }`).
+    /// Never directly extractable by user `DeriveVetKdIdentityKey` / `/pki/vetkd/derive` requests;
+    /// triggered exclusively by L1 consensus once `height >= round * beacon_window_blocks`.
+    BeaconRound {
+        #[cbor(key = 5)]
+        round: u64,
+    },
 }
 
 impl VetKdIdentityScope {
@@ -1965,6 +1985,10 @@ impl VetKdIdentityScope {
             Self::AccountPrivate { owner } => format!("self:{owner}"),
             Self::VerifiedDomain { identity_uri } => format!("dacme:{identity_uri}"),
             Self::TimeLock { unlock_height } => format!("timelock:{unlock_height}"),
+            Self::TimeLockUnixSec { unlock_unix_secs } => {
+                format!("timelock-utc:{unlock_unix_secs}")
+            }
+            Self::BeaconRound { round } => format!("beacon-round:{round}"),
         }
     }
 
@@ -2732,6 +2756,41 @@ pub fn generate_transport_keypair<R: Rng>(
         },
         PqTransportSecretKey { s_blocks },
     )
+}
+
+/// Deterministically derives the 32-byte public transport seed for a public-opening `PQ-vetKD`
+/// ceremony (`StrongBeacon` round or public `TimeLockUnixSec` pulse).
+pub fn derive_public_transport_rho(
+    chain_id: &str,
+    enforced_scope: &str,
+    identity: &str,
+) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(b"QTN-VETKD-PUBLIC-TPK-SEED-V1|");
+    h.update((chain_id.len() as u32).to_be_bytes());
+    h.update(chain_id.as_bytes());
+    h.update((enforced_scope.len() as u32).to_be_bytes());
+    h.update(enforced_scope.as_bytes());
+    h.update((identity.len() as u32).to_be_bytes());
+    h.update(identity.as_bytes());
+    h.finalize()
+}
+
+/// Deterministically derives a public-opening Ring-LWE transport keypair `(tpk_pub, tsk_pub)`
+/// for public `PQ-vetKD` ceremonies (`StrongBeacon` and `TimeLockUnixSec`).
+///
+/// Requires **zero** changes to L2 `qtn-signer` vaults, `VetKdSessionKey` WAL tombstones, or
+/// Plonky3 `VetKdExtractShareAir` STARK circuits while enabling L1 consensus and offline light
+/// clients to unblind and algebraically verify the extracted identity key `sk_id`.
+pub fn derive_public_transport_keypair(
+    chain_id: &str,
+    enforced_scope: &str,
+    identity: &str,
+) -> (PqTransportPublicKey, PqTransportSecretKey) {
+    use rand::SeedableRng;
+    let seed = derive_public_transport_rho(chain_id, enforced_scope, identity);
+    let mut det_rng = rand_chacha::ChaCha20Rng::from_seed(seed);
+    generate_transport_keypair(&mut det_rng)
 }
 
 // ============================================================================
@@ -7091,6 +7150,116 @@ pub fn client_recover_and_verify_identity_key(
     build_derived_identity_key(mpk, canister_scope, identity, sk_signed)
 }
 
+/// Packs `sk_signed ∈ R^{42}` (`|coeff| <= VETKD_BETA_SK = 1,125,000`) into exact 22-bit
+/// offset-binary form (`u = (coeff + VETKD_BETA_SK) as u32 ∈ [0, 2,250,000] < 2^22`, `29,568 B`).
+pub fn pack_sk_signed_22bit(
+    sk_signed: &[[i32; MP12_N]; VETKD_SK_POLYS_MP12],
+) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(VETKD_PACKED_SK_22BIT_BYTES);
+    let mut bit_buf = 0u64;
+    let mut bit_len = 0u32;
+    for poly in sk_signed.iter() {
+        for &coeff in poly.iter() {
+            if coeff < -VETKD_BETA_SK || coeff > VETKD_BETA_SK {
+                return Err("VETKD_SK_NORM_EXCEEDED".into());
+            }
+            let u = (coeff + VETKD_BETA_SK) as u64;
+            bit_buf |= (u & 0x3F_FFFF) << bit_len;
+            bit_len += 22;
+            while bit_len >= 8 {
+                out.push((bit_buf & 0xFF) as u8);
+                bit_buf >>= 8;
+                bit_len -= 8;
+            }
+        }
+    }
+    debug_assert_eq!(bit_len, 0);
+    debug_assert_eq!(out.len(), VETKD_PACKED_SK_22BIT_BYTES);
+    Ok(out)
+}
+
+/// Unpacks a `29,568`-byte 22-bit offset-binary buffer into `sk_signed ∈ R^{42}`, enforcing
+/// `|coeff| <= VETKD_BETA_SK`.
+pub fn unpack_sk_signed_22bit(
+    packed: &[u8],
+) -> Result<Box<[[i32; MP12_N]; VETKD_SK_POLYS_MP12]>, String> {
+    if packed.len() != VETKD_PACKED_SK_22BIT_BYTES {
+        return Err(format!(
+            "INVALID_PACKED_SK_22BIT_LEN: expected {VETKD_PACKED_SK_22BIT_BYTES}, got {}",
+            packed.len()
+        ));
+    }
+    let mut sk_signed: Box<[[i32; MP12_N]; VETKD_SK_POLYS_MP12]> = box_array([0i32; MP12_N]);
+    let mut bit_buf = 0u64;
+    let mut bit_len = 0u32;
+    let mut byte_idx = 0usize;
+    let max_u = (2 * VETKD_BETA_SK) as u32;
+    for k in 0..VETKD_SK_POLYS_MP12 {
+        for m in 0..MP12_N {
+            while bit_len < 22 {
+                bit_buf |= (packed[byte_idx] as u64) << bit_len;
+                bit_len += 8;
+                byte_idx += 1;
+            }
+            let u = (bit_buf & 0x3F_FFFF) as u32;
+            bit_buf >>= 22;
+            bit_len -= 22;
+            if u > max_u {
+                sk_signed.zeroize();
+                return Err("VETKD_PACKED_SK_22BIT_COEFF_OUT_OF_RANGE".into());
+            }
+            sk_signed[k][m] = (u as i32) - VETKD_BETA_SK;
+        }
+    }
+    Ok(sk_signed)
+}
+
+/// Compact 22-bit wire envelope (`~29.0 KiB`) for publicly archived identity private keys
+/// (`PublicTimelockKeyRecord` in `NS_BEACON` and HTTP `GET /chain/timelock/utc/{secs}`).
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct PackedVetKdIdentityKeyV3 {
+    #[cbor(key = 1)]
+    pub version: u8,
+    #[cbor(key = 2)]
+    pub mpk_digest: ByteArray<32>,
+    #[cbor(key = 3)]
+    pub canister_scope: String,
+    #[cbor(key = 4)]
+    pub identity: String,
+    #[cbor(key = 5)]
+    pub sk_packed_22bit: ByteBuf,
+}
+
+impl PackedVetKdIdentityKeyV3 {
+    pub fn from_derived_key(sk: &VetKdDerivedIdentityKeyV3) -> Result<Self, String> {
+        let id_str = core::str::from_utf8(&sk.sub_identity)
+            .map_err(|_| "VETKD_IDENTITY_NOT_UTF8".to_string())?;
+        let mut sk_signed = sk.reconstruct_sk_signed();
+        let packed_res = pack_sk_signed_22bit(&sk_signed);
+        for p in sk_signed.iter_mut() {
+            p.zeroize();
+        }
+        Ok(Self {
+            version: 4,
+            mpk_digest: ByteArray::new(sk.mpk_digest),
+            canister_scope: sk.canister_scope.clone(),
+            identity: id_str.to_string(),
+            sk_packed_22bit: ByteBuf::from(packed_res?),
+        })
+    }
+
+    pub fn into_verified_key(
+        &self,
+        mpk: &VetKdIbeMasterPublicKeyV3,
+    ) -> Result<VetKdDerivedIdentityKeyV3, String> {
+        if self.version != 4 || self.mpk_digest != mpk.mpk_digest {
+            return Err("PACKED_SK_ID_MPK_DIGEST_OR_VERSION_MISMATCH".into());
+        }
+        let sk_signed = unpack_sk_signed_22bit(&self.sk_packed_22bit)?;
+        build_derived_identity_key(mpk, &self.canister_scope, &self.identity, sk_signed)
+    }
+}
+
 impl VetKdDerivedIdentityKeyV3 {
     /// Reconstructs centered time-domain `sk_signed ∈ R^{42}` on demand from `sk_ntt_mont_centered` (`VK-10`).
     pub fn reconstruct_sk_signed(&self) -> Box<[[i32; MP12_N]; VETKD_SK_POLYS_MP12]> {
@@ -7108,6 +7277,33 @@ impl VetKdDerivedIdentityKeyV3 {
         }
         ntt_buf.zeroize();
         out
+    }
+
+    /// Canonical SHA3-256 digest of this verified identity private key (`sk_id ∈ R^{42}`).
+    pub fn canonical_sk_digest(&self) -> Result<[u8; 32], String> {
+        let mut sk_signed = self.reconstruct_sk_signed();
+        let packed_res = pack_sk_signed_22bit(&sk_signed);
+        for p in sk_signed.iter_mut() {
+            p.zeroize();
+        }
+        let mut packed = Zeroizing::new(packed_res?);
+        let mut h = Sha3_256::new();
+        h.update(b"QTN-VETKD-SK-DIGEST-V1|");
+        h.update(&self.mpk_digest);
+        h.update(&self.scope_digest);
+        h.update((self.sub_identity.len() as u32).to_be_bytes());
+        h.update(&self.sub_identity);
+        h.update(&*packed);
+        packed.zeroize();
+        Ok(h.finalize())
+    }
+
+    /// Serializes this verified identity key into the compact 22-bit CBOR format (`version = 4`,
+    /// `~29.0 KiB`), compatible with [`Self::from_cbor_bytes`].
+    pub fn to_compact_cbor_bytes(&self) -> Result<Vec<u8>, String> {
+        let packed = PackedVetKdIdentityKeyV3::from_derived_key(self)?;
+        cbor2::to_canonical_vec(&packed)
+            .map_err(|e| format!("ENCODE_COMPACT_SK_ID_CBOR_FAILED: {e}"))
     }
 
     /// Serializes this verified offline identity key (`sk_id ∈ R^{42}`) to canonical RFC 8949 CBOR
@@ -7157,8 +7353,9 @@ impl VetKdDerivedIdentityKeyV3 {
         cbor2::to_canonical_vec(&wire).map_err(|e| format!("ENCODE_SK_ID_CBOR_FAILED: {e}"))
     }
 
-    /// Loads and re-verifies `[A_0 | B] * sk_id ≡ H_id (mod Q_MP12)` + `||sk_id||_∞ <= 300,000`
-    /// from canonical RFC 8949 CBOR bytes.
+    /// Loads and re-verifies `[A_0 | B] * sk_id ≡ H_id (mod Q_MP12)` + `||sk_id||_∞ <= VETKD_BETA_SK`
+    /// + `||sk_id||_2^2 <= VETKD_MAX_SK_L2_SQ` from canonical RFC 8949 CBOR bytes (`version = 3`
+    /// 30-bit or `version = 4` compact 22-bit [`PackedVetKdIdentityKeyV3`]).
     pub fn from_cbor_bytes(
         mpk: &VetKdIbeMasterPublicKeyV3,
         bytes: &[u8],
@@ -7183,17 +7380,25 @@ impl VetKdDerivedIdentityKeyV3 {
         }
         let w: SkIdWire =
             cbor2::from_slice(bytes).map_err(|e| format!("DECODE_SK_ID_CBOR_FAILED: {e}"))?;
-        if w.version != 3 || w.mpk_digest != mpk.mpk_digest {
+        if w.mpk_digest != mpk.mpk_digest {
             return Err("SK_ID_MPK_DIGEST_OR_VERSION_MISMATCH".into());
         }
-        let mut polys = unpack_poly_vec_mp12_30(&w.sk_packed, VETKD_SK_POLYS_MP12)?;
-        let mut sk_signed: Box<[[i32; MP12_N]; VETKD_SK_POLYS_MP12]> = box_array([0i32; MP12_N]);
-        for k in 0..VETKD_SK_POLYS_MP12 {
-            for m in 0..MP12_N {
-                sk_signed[k][m] = center_mp12(polys[k].0[m]);
+        let sk_signed = match w.version {
+            3 => {
+                let mut polys = unpack_poly_vec_mp12_30(&w.sk_packed, VETKD_SK_POLYS_MP12)?;
+                let mut signed: Box<[[i32; MP12_N]; VETKD_SK_POLYS_MP12]> =
+                    box_array([0i32; MP12_N]);
+                for k in 0..VETKD_SK_POLYS_MP12 {
+                    for m in 0..MP12_N {
+                        signed[k][m] = center_mp12(polys[k].0[m]);
+                    }
+                    polys[k].0.zeroize();
+                }
+                signed
             }
-            polys[k].0.zeroize();
-        }
+            4 => unpack_sk_signed_22bit(&w.sk_packed)?,
+            _ => return Err("SK_ID_MPK_DIGEST_OR_VERSION_MISMATCH".into()),
+        };
         build_derived_identity_key(mpk, &w.canister_scope, &w.identity, sk_signed)
     }
 }

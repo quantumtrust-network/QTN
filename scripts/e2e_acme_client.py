@@ -309,6 +309,8 @@ def main():
         assert "keyChange" in directory and "renewalInfo" in directory
         assert set(directory["meta"]["supportedAccountJwsAlgs"]) == {"ML-DSA-65", "ES256"}
         assert set(directory["meta"]["supportedChallenges"]) == {"http-01", "dns-01"}
+        assert "randomnessLatest" in directory["meta"] and "timelockUtcPrefix" in directory["meta"]
+        assert "timestampAuthority" in directory["meta"]
         print(f"[1. ACME Directory + Profiles]   version={directory['meta']['version']} | algs=ML-DSA-65,ES256 | dns-01=ON")
 
         # 1b. IETF PLANTS Dual-Track MTC Tree Head, CA Trust Anchor & Mirror Cosigner Metadata
@@ -899,7 +901,110 @@ def main():
             capture_output=True, text=True,
         )
         assert bad_pin.returncode != 0 and "ACCOUNT_PROOF_UNTRUSTED_KEY" in (bad_pin.stdout + bad_pin.stderr)
-        print(f"[14. qtn-cli Full Workflow OK]   vanity({alice_info['accountId']}) · PoP register · reserved block · no split-brain · vetkd · verify mtc · rewards {pending/1e6:.3f} QTN · account proof")
+
+        # 14b. Randomness Beacon (`FastBeacon` + `qtn-cli beacon get/verify`), PQ UTC Timelock
+        #      (`timelock-encrypt` -> `425 Too Early` -> public `tpk_pub` archival -> `timelock-decrypt`),
+        #      and Post-Quantum Timestamp Authority (`POST /pki/tsa/timestamp` + `beacon verify-tsa`)!
+        beacon_latest_path = os.path.join(cli_tmp, "beacon_latest.json")
+        beacon_h1_path = os.path.join(cli_tmp, "beacon_h1.json")
+        run_cli("beacon", "get", "--url", BASE_URL, "--out", beacon_latest_path)
+        v_beacon = json.loads(
+            run_cli(
+                "beacon", "verify",
+                "--proof", beacon_latest_path,
+                "--consensus-pk-digest", pk_digest,
+                "--domain", "raffle-v1",
+                "--context-hex", "deadbeef",
+            )
+        )
+        assert v_beacon["status"] == "VALID" and v_beacon["consensusKeyPinned"] is True
+        assert v_beacon["fastBeaconHex"] != "00" * 32 and len(v_beacon["derivedRandomnessHex"]) == 64
+        first_blk_h = json.loads(http_req("GET", f"{BASE_URL}/chain/blocks?limit=5")[2])["blocks"][0]["height"]
+        run_cli("beacon", "get", "--url", BASE_URL, "--height", str(first_blk_h), "--out", beacon_h1_path)
+        v_beacon_h1 = json.loads(
+            run_cli("beacon", "verify", "--proof", beacon_h1_path, "--consensus-pk-digest", pk_digest)
+        )
+        assert v_beacon_h1["status"] == "VALID" and v_beacon_h1["height"] == first_blk_h
+
+        future_utc = int(time.time()) + 3600
+        tl_early_code, tl_early_hdrs, _ = http_req("GET", f"{BASE_URL}/chain/timelock/utc/{future_utc}")
+        assert tl_early_code == 425 and get_header_ci(tl_early_hdrs, "Retry-After"), tl_early_code
+        early_extract = subprocess.run(
+            [QTN_CLI_BIN, "vetkd", "extract-key", "--url", BASE_URL, "--key", alice_k,
+             "--scope-timelock-utc", str(future_utc), "--out", os.path.join(cli_tmp, "early.sk.cbor")],
+            capture_output=True, text=True,
+        )
+        assert early_extract.returncode != 0 and "TIMELOCK_LOCKED" in (early_extract.stdout + early_extract.stderr)
+
+        unlock_utc = int(time.time()) - 2
+        tl_plain_path = os.path.join(cli_tmp, "tl_plain.bin")
+        tl_ct_path = os.path.join(cli_tmp, "tl_cipher.ct")
+        tl_sk_path = os.path.join(cli_tmp, "tl_key.sk.cbor")
+        tl_pub_json_path = os.path.join(cli_tmp, "tl_public.json")
+        tl_dec_path = os.path.join(cli_tmp, "tl_recovered.bin")
+        tl_plain_bytes = b"quantumtrust-utc-timelock-sealed-bid-v1\x00\xff"
+        open(tl_plain_path, "wb").write(tl_plain_bytes)
+        tl_enc = json.loads(
+            run_cli(
+                "vetkd", "timelock-encrypt",
+                "--url", "http://127.0.0.1:1",
+                "--mpk", mpk_pin_path,
+                "--unlock-utc", str(unlock_utc),
+                "--in", tl_plain_path,
+                "--out", tl_ct_path,
+            )
+        )
+        assert tl_enc["status"] == "timelock_encrypted_offline"
+        tl_wait_code, _, _ = http_req("GET", f"{BASE_URL}/chain/timelock/utc/{unlock_utc}")
+        assert tl_wait_code == 404, tl_wait_code
+        tl_ext = json.loads(
+            run_cli(
+                "vetkd", "extract-key",
+                "--url", BASE_URL,
+                "--key", alice_k,
+                "--scope-timelock-utc", str(unlock_utc),
+                "--out", tl_sk_path,
+            )
+        )
+        assert tl_ext["publicTransportKey"] is True and 29_568 <= tl_ext["skIdCborBytes"] < 30_000
+        tl_pub_code, tl_pub_hdrs, tl_pub_body = http_req("GET", f"{BASE_URL}/chain/timelock/utc/{unlock_utc}")
+        assert tl_pub_code == 200 and "immutable" in get_header_ci(tl_pub_hdrs, "Cache-Control")
+        open(tl_pub_json_path, "wb").write(tl_pub_body)
+        tl_dec = json.loads(
+            run_cli(
+                "vetkd", "timelock-decrypt",
+                "--url", "http://127.0.0.1:1",
+                "--mpk", mpk_pin_path,
+                "--key", tl_pub_json_path,
+                "--in", tl_ct_path,
+                "--out", tl_dec_path,
+            )
+        )
+        assert tl_dec["status"] == "timelock_decrypted_offline"
+        assert open(tl_dec_path, "rb").read() == tl_plain_bytes
+
+        tsa_doc_path = os.path.join(cli_tmp, "tsa_contract.bin")
+        tsa_tok_path = os.path.join(cli_tmp, "tsa_token.json")
+        open(tsa_doc_path, "wb").write(b"QuantumTrust post-quantum timestamped artifact 2026")
+        tsa_tok = json.loads(
+            run_cli("beacon", "tsa", "--url", BASE_URL, "--key", alice_k, "--file", tsa_doc_path, "--out", tsa_tok_path)
+        )
+        assert tsa_tok["status"] == "anchored"
+        dup_tsa = subprocess.run(
+            [QTN_CLI_BIN, "beacon", "tsa", "--url", BASE_URL, "--key", alice_k, "--file", tsa_doc_path],
+            capture_output=True, text=True,
+        )
+        assert dup_tsa.returncode != 0 and "TSA_DIGEST_ALREADY_ANCHORED" in (dup_tsa.stdout + dup_tsa.stderr)
+        v_tsa = json.loads(
+            run_cli(
+                "beacon", "verify-tsa",
+                "--token", tsa_tok_path,
+                "--file", tsa_doc_path,
+                "--consensus-pk-digest", pk_digest,
+            )
+        )
+        assert v_tsa["status"] == "VALID" and v_tsa["consensusKeyPinned"] is True
+        print(f"[14. qtn-cli Full Workflow OK]   vanity({alice_info['accountId']}) · PoP register · reserved block · no split-brain · vetkd · beacon+timelock+TSA · verify mtc · rewards {pending/1e6:.3f} QTN · account proof")
 
         # 15. Verify `/chain/status` burns & Prometheus `/metrics` BEFORE cold restart
         _, _, cs_before_b = http_req("GET", f"{BASE_URL}/chain/status")
@@ -909,6 +1014,7 @@ def main():
         assert cs_before["gas"]["costs"]["thresholdX509Shortlived"] == 80 and cs_before["gas"]["costs"]["thresholdX509"] == 120
         assert cs_before["emission"]["burnRecycleBps"] == 2_500 and cs_before["pools"]["treasuryPoolUqtn"] > 0
         assert cs_before["clock"]["mode"] == "wall-clock" and cs_before["clock"]["slotMs"] == 2_000
+        assert cs_before["beacon"]["fastBeaconHex"] != "00" * 32
         assert cs_before["height"] <= cs_before["clock"]["currentSlot"] + 300, "heights must track wall-clock slots"
         pools = cs_before["pools"]
         assert pools["validatorPoolUqtn"] == pools["validatorRewardsPendingUqtn"] + pools["validatorRewardsCarryUqtn"]
@@ -918,7 +1024,8 @@ def main():
         blocks = json.loads(blocks_b)["blocks"]
         op_kinds = {k for blk in blocks for k in blk.get("system_op_kinds", [])}
         for kind in ("FaucetCredit", "RegisterAccount", "UpsertCertRecord", "AppendMtcLogEntry",
-                     "BindIdentity", "SetCertOwner", "RevokeCertRecord", "SupersedeIdentity", "RotateCredential"):
+                     "BindIdentity", "SetCertOwner", "RevokeCertRecord", "SupersedeIdentity",
+                     "RotateCredential", "ArchivePublicTimelockKey", "AnchorTimestampDigest"):
             assert kind in op_kinds, f"missing system op {kind}: {sorted(op_kinds)}"
         faucet_h = next(blk["height"] for blk in blocks if "FaucetCredit" in blk.get("system_op_kinds", []))
         _, _, fb = http_req("GET", f"{BASE_URL}/chain/block/{faucet_h}")
@@ -942,6 +1049,9 @@ def main():
         assert cs_after["mtcWindowId"] == cs_before["mtcWindowId"]
         assert cs_after["clock"]["genesisUnixMs"] == cs_before["clock"]["genesisUnixMs"], "slot clock must survive restart"
         assert cs_after["clock"]["lastBlockTimestampMs"] == cs_before["clock"]["lastBlockTimestampMs"]
+        assert cs_after["beacon"]["fastBeaconHex"] == cs_before["beacon"]["fastBeaconHex"]
+        tl_after_code, _, _ = http_req("GET", f"{BASE_URL}/chain/timelock/utc/{unlock_utc}")
+        assert tl_after_code == 200, "archived public timelock key must survive cold restart"
         bob_acct = json.loads(run_cli("account", "--url", BASE_URL, "--key", bob_k))
         assert bob_acct["liquidUqtn"] == 6_000_000  # 1 faucet + 5 transferred!
         rv_after = json.loads(run_cli("reserve-votes", "--url", BASE_URL))

@@ -367,6 +367,7 @@ impl TestGrant {
             crl: None,
             fee_digest: Id::new([0; 32]),
             self_test: Some(t.clone()),
+            beacon_round: None,
         });
         let s = usage.ceremonies.entry(t.slot).or_default();
         s.sequence = t.sequence;

@@ -190,6 +190,40 @@ pub enum SystemOp {
         #[cbor(key = 25)]
         slash_uqtn: u64,
     },
+    /// Pre-commits an L1 validator's 32-byte encrypted `StrongBeacon` seed under `BeaconRound { round }`.
+    /// In Simplex BFT proposals, `account` MUST equal `block.proposer_account`.
+    SubmitBeaconSeed {
+        #[cbor(key = 32)]
+        round: u64,
+        #[cbor(key = 1)]
+        account: AccountId,
+        #[cbor(key = 33)]
+        ciphertext: crate::pq_vetkd::PqVetKdCiphertext,
+    },
+    /// Anchors an immutable 32-byte document digest into `NS_BEACON` (`"TSA|" || digest`) for
+    /// post-quantum trusted timestamping (`POST /pki/tsa/timestamp`).
+    AnchorTimestampDigest {
+        #[cbor(key = 34)]
+        digest: ByteArray<32>,
+        #[cbor(key = 15)]
+        height: u64,
+        #[cbor(key = 35)]
+        timestamp_unix_ms: u64,
+        #[cbor(key = 19)]
+        owner: AccountId,
+    },
+    /// Archives a verified public `TimeLockUnixSec` identity private key (`PackedVetKdIdentityKeyV3`)
+    /// into `NS_BEACON` (`"TL|" || unlock_unix_secs_be64`).
+    ArchivePublicTimelockKey {
+        #[cbor(key = 36)]
+        unlock_unix_secs: u64,
+        #[cbor(key = 15)]
+        height: u64,
+        #[cbor(key = 35)]
+        timestamp_unix_ms: u64,
+        #[cbor(key = 37)]
+        packed_sk_cbor: ByteBuf,
+    },
 }
 
 impl SystemOp {
@@ -210,6 +244,9 @@ impl SystemOp {
             Self::RotateCredential { .. } => "RotateCredential",
             Self::AppendMtcLogEntry { .. } => "AppendMtcLogEntry",
             Self::SlashValidator { .. } => "SlashValidator",
+            Self::SubmitBeaconSeed { .. } => "SubmitBeaconSeed",
+            Self::AnchorTimestampDigest { .. } => "AnchorTimestampDigest",
+            Self::ArchivePublicTimelockKey { .. } => "ArchivePublicTimelockKey",
         }
     }
 
@@ -623,6 +660,96 @@ impl QuantumTrustChain {
                 if let Some(d) = dirty.as_deref_mut() {
                     d.accounts.insert(*account);
                     d.accounts.insert(self.insurance_pool_account);
+                }
+            }
+            SystemOp::SubmitBeaconSeed {
+                round,
+                account,
+                ciphertext,
+            } => {
+                self.record_beacon_seed_commitment(
+                    *round,
+                    *account,
+                    self.height.saturating_add(1),
+                    ciphertext.clone(),
+                )?;
+                if let Some(d) = dirty.as_deref_mut() {
+                    d.beacon_buffer.insert((*round, *account));
+                }
+            }
+            SystemOp::AnchorTimestampDigest {
+                digest,
+                height,
+                timestamp_unix_ms,
+                owner,
+            } => {
+                future_height(*height)?;
+                if owner.is_system_reserved() {
+                    return Err(
+                        "INVALID_SYSTEM_OP: timestamp submitter must be a user account".into(),
+                    );
+                }
+                let tsa_key = crate::state_delta::tsa_digest_state_key(&**digest);
+                if self.beacon_entries.contains_key(&tsa_key) {
+                    return Err("TSA_DIGEST_ALREADY_ANCHORED".into());
+                }
+                let entry = crate::state_delta::BeaconNamespaceEntry::TimestampAnchor {
+                    timestamp_anchor: crate::state_delta::TimestampAnchorRecord {
+                        digest: *digest,
+                        anchored_height: *height,
+                        timestamp_unix_ms: *timestamp_unix_ms,
+                        submitter: *owner,
+                        fast_beacon: ByteArray::new(self.fast_beacon),
+                        latest_strong_beacon: ByteArray::new(self.latest_strong_beacon),
+                    },
+                };
+                self.beacon_entries.insert(tsa_key, entry);
+                if let Some(d) = dirty.as_deref_mut() {
+                    d.beacon_entries.insert(tsa_key);
+                }
+            }
+            SystemOp::ArchivePublicTimelockKey {
+                unlock_unix_secs,
+                height,
+                timestamp_unix_ms,
+                packed_sk_cbor,
+            } => {
+                future_height(*height)?;
+                if timestamp_unix_ms / 1_000 < *unlock_unix_secs {
+                    return Err("TIMELOCK_LOCKED: cannot archive public timelock key before unlock_unix_secs".into());
+                }
+                let expected_scope = crate::pq_vetkd::VetKdIdentityScope::TimeLockUnixSec {
+                    unlock_unix_secs: *unlock_unix_secs,
+                }
+                .canonical_scope_for_chain(&self.chain_id);
+                let sk = crate::pq_vetkd::VetKdDerivedIdentityKeyV3::from_cbor_bytes(
+                    &self.vetkd_mpk,
+                    packed_sk_cbor,
+                )?;
+                let id_str = core::str::from_utf8(&sk.sub_identity)
+                    .map_err(|_| "INVALID_UTF8_IDENTITY".to_string())?;
+                if sk.canister_scope != expected_scope
+                    || !(id_str.is_empty()
+                        || id_str == crate::pq_vetkd::DEFAULT_PUBLIC_TIMELOCK_IDENTITY)
+                {
+                    return Err(
+                        "TIMELOCK_KEY_SCOPE_MISMATCH: archived key does not match canonical public timelock scope"
+                            .into(),
+                    );
+                }
+                let tl_key = crate::state_delta::timelock_utc_state_key(*unlock_unix_secs);
+                let entry = crate::state_delta::BeaconNamespaceEntry::PublicTimelockKey {
+                    timelock_key: crate::state_delta::PublicTimelockKeyRecord {
+                        unlock_unix_secs: *unlock_unix_secs,
+                        resolved_height: *height,
+                        resolved_timestamp_unix_ms: *timestamp_unix_ms,
+                        mpk_digest: self.vetkd_mpk.mpk_digest,
+                        packed_sk_cbor: packed_sk_cbor.clone(),
+                    },
+                };
+                self.beacon_entries.insert(tl_key, entry);
+                if let Some(d) = dirty.as_deref_mut() {
+                    d.beacon_entries.insert(tl_key);
                 }
             }
         }
