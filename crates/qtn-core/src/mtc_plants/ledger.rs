@@ -622,15 +622,43 @@ impl<K: Ord + Clone, V: Clone> MapWrite<K, V> for BTreeMap<K, V> {
     }
 }
 
+/// Three-state per-transaction savepoint for [`OverlayMap`] (`RFC-004` §5.1).
+///
+/// Records `prev_len` and the pre-transaction state of each key on its **first** write within
+/// the active savepoint:
+/// - `None`: key was absent from `self.writes` before the savepoint (unmodified pass-through to `base`);
+/// - `Some(Some(old_v))`: `self.writes` already held an updated/inserted value `old_v`;
+/// - `Some(None)`: `self.writes` already held a deletion tombstone `None`.
+#[derive(Clone, Debug)]
+pub struct MapSavepoint<K, V> {
+    prev_len: usize,
+    recorded: BTreeSet<K>,
+    undo: Vec<(K, Option<Option<V>>)>,
+}
+
+impl<K, V> Default for MapSavepoint<K, V> {
+    fn default() -> Self {
+        Self {
+            prev_len: 0,
+            recorded: BTreeSet::new(),
+            undo: Vec::new(),
+        }
+    }
+}
+
 /// Copy-on-Write write-set overlay over an immutable `&'a BTreeMap<K, V>`.
 ///
 /// Setup is **`O(1)` with zero allocations**; `get_mut` clones ONLY the single touched `V` on its
 /// first mutation in the block; `commit_into` applies only `writes` in `O(|writes| log N)`.
+/// Supports `O(|tx_writes|)` three-state per-transaction savepoints via [`Self::begin_savepoint`],
+/// [`Self::commit_savepoint`], and [`Self::rollback_savepoint`].
 #[derive(Clone, Debug)]
 pub struct OverlayMap<'a, K, V> {
     base: &'a BTreeMap<K, V>,
     writes: BTreeMap<K, Option<V>>,
     len: usize,
+    savepoint_active: bool,
+    savepoint_buf: Option<Box<MapSavepoint<K, V>>>,
 }
 
 impl<'a, K: Ord + Clone, V: Clone> OverlayMap<'a, K, V> {
@@ -640,6 +668,67 @@ impl<'a, K: Ord + Clone, V: Clone> OverlayMap<'a, K, V> {
             base,
             writes: BTreeMap::new(),
             len: base.len(),
+            savepoint_active: false,
+            savepoint_buf: None,
+        }
+    }
+
+    /// Starts a per-transaction three-state savepoint, reusing internal undo buffers across txs.
+    #[inline]
+    pub fn begin_savepoint(&mut self) {
+        let cur_len = self.len;
+        let sp = self
+            .savepoint_buf
+            .get_or_insert_with(|| Box::new(MapSavepoint::default()));
+        sp.prev_len = cur_len;
+        sp.recorded.clear();
+        sp.undo.clear();
+        self.savepoint_active = true;
+    }
+
+    /// Commits the active per-transaction savepoint, retaining internal buffer capacity for reuse.
+    #[inline]
+    pub fn commit_savepoint(&mut self) {
+        if self.savepoint_active {
+            self.savepoint_active = false;
+            if let Some(ref mut sp) = self.savepoint_buf {
+                sp.recorded.clear();
+                sp.undo.clear();
+            }
+        }
+    }
+
+    /// Rolls back all mutations since [`Self::begin_savepoint`], restoring `self.writes` and
+    /// `self.len` bit-for-bit without leaving phantom `None` tombstones.
+    pub fn rollback_savepoint(&mut self) {
+        if !self.savepoint_active {
+            return;
+        }
+        self.savepoint_active = false;
+        if let Some(ref mut sp) = self.savepoint_buf {
+            self.len = sp.prev_len;
+            for (k, prior) in sp.undo.drain(..).rev() {
+                match prior {
+                    None => {
+                        self.writes.remove(&k);
+                    }
+                    Some(prev_entry) => {
+                        self.writes.insert(k, prev_entry);
+                    }
+                }
+            }
+            sp.recorded.clear();
+        }
+    }
+
+    #[inline]
+    fn record_for_savepoint(&mut self, key: &K) {
+        if self.savepoint_active {
+            if let Some(ref mut sp) = self.savepoint_buf {
+                if sp.recorded.insert(key.clone()) {
+                    sp.undo.push((key.clone(), self.writes.get(key).cloned()));
+                }
+            }
         }
     }
 
@@ -675,6 +764,15 @@ impl<'a, K: Ord + Clone, V: Clone> OverlayMap<'a, K, V> {
     }
 
     pub fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+        let exists = match self.writes.get(key) {
+            Some(Some(_)) => true,
+            Some(None) => false,
+            None => self.base.contains_key(key),
+        };
+        if !exists {
+            return None;
+        }
+        self.record_for_savepoint(key);
         if !self.writes.contains_key(key) {
             let cloned = self.base.get(key)?.clone();
             self.writes.insert(key.clone(), Some(cloned));
@@ -685,6 +783,7 @@ impl<'a, K: Ord + Clone, V: Clone> OverlayMap<'a, K, V> {
     }
 
     pub fn entry_or_insert_with(&mut self, key: K, default: impl FnOnce() -> V) -> &mut V {
+        self.record_for_savepoint(&key);
         if !self.writes.contains_key(&key) {
             match self.base.get(&key) {
                 Some(existing) => {
@@ -713,6 +812,7 @@ impl<'a, K: Ord + Clone, V: Clone> OverlayMap<'a, K, V> {
     }
 
     pub fn insert(&mut self, key: K, val: V) -> Option<V> {
+        self.record_for_savepoint(&key);
         match self.writes.insert(key.clone(), Some(val)) {
             Some(Some(prev)) => Some(prev),
             Some(None) => {
@@ -734,7 +834,11 @@ impl<'a, K: Ord + Clone, V: Clone> OverlayMap<'a, K, V> {
         K: Borrow<Q>,
         Q: Ord + ToOwned<Owned = K> + ?Sized,
     {
+        if !self.contains_key(key) {
+            return None;
+        }
         let owned = key.to_owned();
+        self.record_for_savepoint(&owned);
         match self.writes.insert(owned, None) {
             Some(Some(prev)) => {
                 self.len -= 1;
@@ -908,12 +1012,29 @@ impl<'a, K: Ord, V> Iterator for OverlayMapIter<'a, K, V> {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct SetSavepoint<K> {
+    recorded: BTreeSet<K>,
+    undo: Vec<(K, bool, bool)>,
+}
+
+impl<K> Default for SetSavepoint<K> {
+    fn default() -> Self {
+        Self {
+            recorded: BTreeSet::new(),
+            undo: Vec::new(),
+        }
+    }
+}
+
 /// Copy-on-Write write-set overlay over an immutable `&'a BTreeSet<K>`.
 #[derive(Clone, Debug)]
 pub struct OverlaySet<'a, K> {
     base: &'a BTreeSet<K>,
     added: BTreeSet<K>,
     removed: BTreeSet<K>,
+    savepoint_active: bool,
+    savepoint_buf: Option<Box<SetSavepoint<K>>>,
 }
 
 impl<'a, K: Ord + Clone> OverlaySet<'a, K> {
@@ -923,6 +1044,64 @@ impl<'a, K: Ord + Clone> OverlaySet<'a, K> {
             base,
             added: BTreeSet::new(),
             removed: BTreeSet::new(),
+            savepoint_active: false,
+            savepoint_buf: None,
+        }
+    }
+
+    #[inline]
+    pub fn begin_savepoint(&mut self) {
+        let sp = self
+            .savepoint_buf
+            .get_or_insert_with(|| Box::new(SetSavepoint::default()));
+        sp.recorded.clear();
+        sp.undo.clear();
+        self.savepoint_active = true;
+    }
+
+    #[inline]
+    pub fn commit_savepoint(&mut self) {
+        if self.savepoint_active {
+            self.savepoint_active = false;
+            if let Some(ref mut sp) = self.savepoint_buf {
+                sp.recorded.clear();
+                sp.undo.clear();
+            }
+        }
+    }
+
+    pub fn rollback_savepoint(&mut self) {
+        if !self.savepoint_active {
+            return;
+        }
+        self.savepoint_active = false;
+        if let Some(ref mut sp) = self.savepoint_buf {
+            for (k, was_added, was_removed) in sp.undo.drain(..).rev() {
+                if was_added {
+                    self.added.insert(k.clone());
+                } else {
+                    self.added.remove(&k);
+                }
+                if was_removed {
+                    self.removed.insert(k);
+                } else {
+                    self.removed.remove(&k);
+                }
+            }
+            sp.recorded.clear();
+        }
+    }
+
+    #[inline]
+    fn record_for_savepoint(&mut self, value: &K) {
+        if self.savepoint_active {
+            if let Some(ref mut sp) = self.savepoint_buf {
+                if sp.recorded.insert(value.clone()) {
+                    let was_added = self.added.contains(value);
+                    let was_removed = self.removed.contains(value);
+                    sp.undo.push((value.clone(), was_added, was_removed));
+                }
+            }
         }
     }
 
@@ -940,11 +1119,29 @@ impl<'a, K: Ord + Clone> OverlaySet<'a, K> {
 
     pub fn insert(&mut self, value: K) -> bool {
         let existed = self.contains(&value);
+        self.record_for_savepoint(&value);
         self.removed.remove(&value);
         if !self.base.contains(&value) {
             self.added.insert(value);
         }
         !existed
+    }
+
+    pub fn remove<Q>(&mut self, value: &Q) -> bool
+    where
+        K: Borrow<Q>,
+        Q: Ord + ToOwned<Owned = K> + ?Sized,
+    {
+        if !self.contains(value) {
+            return false;
+        }
+        let owned = value.to_owned();
+        self.record_for_savepoint(&owned);
+        self.added.remove(value);
+        if self.base.contains(value) {
+            self.removed.insert(owned);
+        }
+        true
     }
 
     #[inline]
@@ -998,6 +1195,15 @@ impl<K: Ord> OverlaySetDelta<K> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct CertOverlayScalarSavepoint {
+    block_height: u64,
+    active_count: u64,
+    revoked_count: u64,
+    mtc_frontier: MtcDualTrackFrontier,
+    pending_mtc_len: usize,
+}
+
 /// Zero-clone block-staging overlay for [`CertRegistryLedger`] (`W4.1` + `W4.2`).
 ///
 /// Tracks touched `CtCertRecord`s, touched `revocation_dates`, `O(1)` `active_count` / `revoked_count`
@@ -1012,6 +1218,7 @@ pub struct CertRegistryOverlay<'a> {
     revoked_count: u64,
     mtc_frontier: MtcDualTrackFrontier,
     pending_mtc_entries: Vec<(MtcCaTrack, MtcLogEntry)>,
+    scalar_savepoint: Option<CertOverlayScalarSavepoint>,
 }
 
 impl<'a> CertRegistryOverlay<'a> {
@@ -1075,6 +1282,39 @@ impl<'a> CertRegistryOverlay<'a> {
             revoked_count: base.revoked_count(),
             mtc_frontier: base.frontier(),
             pending_mtc_entries: Vec::new(),
+            scalar_savepoint: None,
+        }
+    }
+
+    #[inline]
+    pub fn begin_savepoint(&mut self) {
+        self.records.begin_savepoint();
+        self.revocation_dates.begin_savepoint();
+        self.scalar_savepoint = Some(CertOverlayScalarSavepoint {
+            block_height: self.block_height,
+            active_count: self.active_count,
+            revoked_count: self.revoked_count,
+            mtc_frontier: self.mtc_frontier,
+            pending_mtc_len: self.pending_mtc_entries.len(),
+        });
+    }
+
+    #[inline]
+    pub fn commit_savepoint(&mut self) {
+        self.records.commit_savepoint();
+        self.revocation_dates.commit_savepoint();
+        self.scalar_savepoint = None;
+    }
+
+    pub fn rollback_savepoint(&mut self) {
+        self.records.rollback_savepoint();
+        self.revocation_dates.rollback_savepoint();
+        if let Some(sp) = self.scalar_savepoint.take() {
+            self.block_height = sp.block_height;
+            self.active_count = sp.active_count;
+            self.revoked_count = sp.revoked_count;
+            self.mtc_frontier = sp.mtc_frontier;
+            self.pending_mtc_entries.truncate(sp.pending_mtc_len);
         }
     }
 
@@ -1327,6 +1567,7 @@ pub struct RewardLedgerOverlay<'a> {
     pub pending: OverlayMap<'a, AccountId, StakingRewardBalance>,
     pub validator_carry_uqtn: u64,
     pub signer_carry_uqtn: u64,
+    carry_savepoint: Option<(u64, u64)>,
 }
 
 impl<'a> RewardLedgerOverlay<'a> {
@@ -1335,6 +1576,27 @@ impl<'a> RewardLedgerOverlay<'a> {
             pending: OverlayMap::new(&base.pending),
             validator_carry_uqtn: base.validator_carry_uqtn,
             signer_carry_uqtn: base.signer_carry_uqtn,
+            carry_savepoint: None,
+        }
+    }
+
+    #[inline]
+    pub fn begin_savepoint(&mut self) {
+        self.pending.begin_savepoint();
+        self.carry_savepoint = Some((self.validator_carry_uqtn, self.signer_carry_uqtn));
+    }
+
+    #[inline]
+    pub fn commit_savepoint(&mut self) {
+        self.pending.commit_savepoint();
+        self.carry_savepoint = None;
+    }
+
+    pub fn rollback_savepoint(&mut self) {
+        self.pending.rollback_savepoint();
+        if let Some((v, s)) = self.carry_savepoint.take() {
+            self.validator_carry_uqtn = v;
+            self.signer_carry_uqtn = s;
         }
     }
 
@@ -1509,5 +1771,80 @@ mod tests {
         ov.commit_into(&mut target);
         let expected: Vec<(u32, String)> = target.into_iter().collect();
         assert_eq!(merged, expected);
+    }
+
+    #[test]
+    fn overlay_map_three_state_savepoint_preserves_len_and_leaves_zero_phantom_tombstones() {
+        let mut base = BTreeMap::new();
+        for i in 0..5u32 {
+            base.insert(i, format!("base-{i}"));
+        }
+        let mut ov = OverlayMap::new(&base);
+        assert_eq!(ov.len(), 5);
+
+        // Tx 1 (committed): mutate key 1, delete key 2, insert new key 10.
+        ov.begin_savepoint();
+        ov.get_mut(&1).unwrap().push_str("-tx1");
+        assert_eq!(ov.remove(&2), Some("base-2".into()));
+        assert_eq!(ov.insert(10, "new-10".into()), None);
+        assert_eq!(ov.len(), 5);
+        ov.commit_savepoint();
+
+        let snap_writes_after_tx1 = ov.writes.clone();
+        let snap_merged_after_tx1: Vec<(u32, String)> =
+            ov.iter().map(|(&k, v)| (k, v.clone())).collect();
+
+        // Tx 2 (rolled back): exercises all 3 prior states in `self.writes`!
+        // - Unmodified key 0 (absent from `writes`): mutated via `get_mut` and then deleted
+        // - Unmodified non-existent key 99 (absent from `writes` and `base`): inserted then mutated
+        // - Modified key 1 (`Some(Some("base-1-tx1"))` in `writes`): mutated twice in-place + overwritten
+        // - Tombstoned key 2 (`Some(None)` in `writes`): re-inserted via `entry_or_insert_with`
+        // - Inserted key 10 (`Some(Some("new-10"))` in `writes`): removed
+        ov.begin_savepoint();
+        ov.get_mut(&0).unwrap().push_str("-tx2");
+        assert_eq!(ov.remove(&0), Some("base-0-tx2".into()));
+        assert_eq!(ov.insert(99, "phantom-99".into()), None);
+        ov.get_mut(&99).unwrap().push_str("-mut");
+        ov.get_mut(&1).unwrap().push_str("-tx2a");
+        ov.get_mut(&1).unwrap().push_str("-tx2b");
+        ov.insert(1, "overwritten-1".into());
+        ov.entry_or_insert_with(2, || "resurrected-2".into())
+            .push_str("!");
+        assert_eq!(ov.remove(&10), Some("new-10".into()));
+        assert_eq!(ov.len(), 5);
+
+        // Roll back Tx 2:
+        ov.rollback_savepoint();
+
+        // Exact 3-state invariant: `len`, `writes` (zero phantom `None` for 0 or 99!), and `iter()`
+        // match the post-Tx1 state bit-for-bit!
+        assert_eq!(ov.len(), 5);
+        assert!(!ov.writes.contains_key(&0), "key 0 must remain absent from writes");
+        assert!(!ov.writes.contains_key(&99), "key 99 must not leave a None tombstone");
+        assert_eq!(ov.writes, snap_writes_after_tx1);
+        let merged_after_rollback: Vec<(u32, String)> =
+            ov.iter().map(|(&k, v)| (k, v.clone())).collect();
+        assert_eq!(merged_after_rollback, snap_merged_after_tx1);
+
+        // OverlaySet 3-state savepoint check:
+        let base_set: BTreeSet<u32> = [1, 2, 3].into_iter().collect();
+        let mut oset = OverlaySet::new(&base_set);
+        oset.begin_savepoint();
+        assert!(oset.insert(4));
+        assert!(oset.remove(&2));
+        oset.commit_savepoint();
+
+        oset.begin_savepoint();
+        assert!(oset.insert(2));
+        assert!(oset.insert(5));
+        assert!(oset.remove(&1));
+        assert!(oset.remove(&4));
+        oset.rollback_savepoint();
+
+        assert!(oset.contains(&1));
+        assert!(!oset.contains(&2));
+        assert!(oset.contains(&3));
+        assert!(oset.contains(&4));
+        assert!(!oset.contains(&5));
     }
 }

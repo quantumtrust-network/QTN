@@ -288,6 +288,20 @@ impl TestGrant {
         regs: &BTreeMap<AccountId, L2SignerRegistration>,
         master: &PqVetKdMasterPublicKey,
     ) -> Result<(), String> {
+        self.verify_with_mode(chain, h, usage, state, regs, master, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_with_mode(
+        &self,
+        chain: &str,
+        h: u64,
+        usage: &Accounting,
+        state: &CommitteeEpochState,
+        regs: &BTreeMap<AccountId, L2SignerRegistration>,
+        master: &PqVetKdMasterPublicKey,
+        witness_free: bool,
+    ) -> Result<(), String> {
         if self.target != TestTarget::next(chain, usage, state, regs, h)? {
             return Err("wrong test target".into());
         }
@@ -296,12 +310,13 @@ impl TestGrant {
             state: &target,
             registrations: regs,
         };
-        r.check(
+        r.check_with_mode(
             "AuthorizeCommitteeSelfTest",
             self.digest()?,
             &self.votes,
             None,
             false,
+            witness_free,
         )?;
         if self.target.slot == Slot::VetKd && usage.master.used >= usage.master.limit {
             return Err("MASTER_EXHAUSTED".into());
@@ -507,7 +522,7 @@ impl Call {
             (Call::ThresholdX509Sign { .. }, Action::DeliverSigningReceipt { .. }) => {}
             _ => return Err("unexpected self-test result".into()),
         }
-        let proof = Id::new(hash("TestPassed", &(t, self.call_id(), h, action))?);
+        let proof = compute_test_passed_proof(t, self.call_id(), h, action)?;
         let s = usage
             .ceremonies
             .get_mut(&t.slot)

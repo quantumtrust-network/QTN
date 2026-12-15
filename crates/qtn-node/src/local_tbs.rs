@@ -274,7 +274,7 @@ pub fn verify_and_reconstruct_leaf_with_ancestry(
         || order.cdp_url.as_ref() != Some(&spec.cdp)
         || order.aia_issuer_url.as_ref() != Some(&spec.aia)
         || *spec.authorization_digest
-            != qtn_zk::threshold::hash("DacmeEvidence", &order.dacme_attestations)?
+            != qtn_core::pki_chain::compute_dacme_evidence_digest(&order.dacme_attestations)?
     {
         return Err("NO_BLIND_SIGN: mismatched authorization".into());
     }
@@ -392,6 +392,10 @@ mod tests {
             latest_strong_beacon_round: chain.latest_strong_beacon_round,
             settled_strong_beacon: None,
             chain_id: chain.chain_id.clone(),
+            header: None,
+            canonical_sys_ops: Vec::new(),
+            canonical_txs: Vec::new(),
+            detached_witnesses: None,
         };
         let digest = sblk.digest();
         let prop = Proposal::new(

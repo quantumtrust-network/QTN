@@ -205,6 +205,13 @@ sleep 4
   --token /tmp/tsa_token.json \
   --file /tmp/sealed.ct.json \
   --consensus-pk-digest "$PK_PIN"
+
+# 6. Multi-host < 1 KB 0-signature Landmark-anchored binary CBOR Beacon & TSA proofs (RFC-004 L1 MTB)
+./target/release/qtn-cli beacon landmarks --validator-keys ./validators.json --out /tmp/landmarks.cbor
+./target/release/qtn-cli beacon get --height 12 --cbor --known-landmark 1 --out /tmp/beacon_lm.cbor
+./target/release/qtn-cli beacon verify --proof /tmp/beacon_lm.cbor --landmarks-file /tmp/landmarks.cbor
+./target/release/qtn-cli beacon tsa-get --file /tmp/sealed.ct.json --cbor --known-landmark 1 --out /tmp/tsa_lm.cbor
+./target/release/qtn-cli verify timestamp-token --token /tmp/tsa_lm.cbor --file /tmp/sealed.ct.json --landmarks-file /tmp/landmarks.cbor
 ```
 
 ### Codebase Map

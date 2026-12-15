@@ -1338,6 +1338,12 @@ pub struct ChainLedgerSnapshotRepr {
     #[cbor(key = 44)]
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub active_beacon_round_start_slot: u64,
+    #[cbor(key = 45)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub header_log_peaks: Vec<Bytes32>,
+    #[cbor(key = 46)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub header_log_tree_size: u64,
 }
 
 impl StableCodec for ChainLedgerSnapshot {
@@ -1405,6 +1411,8 @@ impl StableCodec for ChainLedgerSnapshot {
             beacon_window_slots: self.beacon_window_slots,
             active_beacon_round_start_height: self.active_beacon_round_start_height,
             active_beacon_round_start_slot: self.active_beacon_round_start_slot,
+            header_log_peaks: self.header_log_peaks.clone(),
+            header_log_tree_size: self.header_log_tree_size,
         })
     }
 
@@ -1470,6 +1478,8 @@ impl StableCodec for ChainLedgerSnapshot {
             beacon_window_slots: repr.beacon_window_slots,
             active_beacon_round_start_height: repr.active_beacon_round_start_height,
             active_beacon_round_start_slot: repr.active_beacon_round_start_slot,
+            header_log_peaks: repr.header_log_peaks,
+            header_log_tree_size: repr.header_log_tree_size,
         })
     }
 }

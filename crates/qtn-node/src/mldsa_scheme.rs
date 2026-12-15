@@ -343,6 +343,18 @@ pub struct MlDsa65Certificate {
     pub signatures: Vec<Lazy<MlDsa65Signature>>,
 }
 
+impl MlDsa65Certificate {
+    /// Empty placeholder certificate (`signers.count() == 0`, `encoded_certificate.is_empty()`)
+    /// used in memory for cold (>24h pruned) blocks synchronized via `BatchFinalityAuth::LandmarkAnchored`.
+    pub fn empty_placeholder(participants: usize) -> Self {
+        Self {
+            signers: Signers::new(participants as u32, std::iter::empty())
+                .expect("empty Signers::new is infallible"),
+            signatures: Vec::new(),
+        }
+    }
+}
+
 impl Write for MlDsa65Certificate {
     fn write(&self, writer: &mut impl BufMut) {
         self.signers.write(writer);

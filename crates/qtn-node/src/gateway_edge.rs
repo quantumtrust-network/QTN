@@ -10,16 +10,378 @@
 
 use crate::validator_rpc::{
     write_http_response_with_headers, write_json, SimpleHttpRequest, MAX_RPC_BODY_BYTES,
+    MAX_TX_CBOR_BYTES,
 };
+use qtn_core::chain_kernel::SignedPasskeyTx;
 use serde_json::json;
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::{
-    atomic::{AtomicBool, AtomicUsize, Ordering},
-    Arc,
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    Arc, Mutex,
 };
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// Maximum pooled idle HTTP/1.1 Keep-Alive sockets retained per upstream `qtn-validator` endpoint.
+pub const MAX_KEEPALIVE_CONNS_PER_UPSTREAM: usize = 4;
+
+type UpstreamHttpReply = (
+    u16,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Vec<u8>,
+);
+
+enum KeepAliveAttemptErr {
+    /// Socket broke before a response started (e.g., idle server timeout / peer close); safe to
+    /// discard the pooled socket and retry once on a fresh TCP connection.
+    Retryable(String),
+    /// Protocol or mid-response error; do not replay non-idempotent requests blindly.
+    Fatal(String),
+}
+
+impl KeepAliveAttemptErr {
+    fn into_message(self) -> String {
+        match self {
+            Self::Retryable(m) | Self::Fatal(m) => m,
+        }
+    }
+}
+
+/// Bounded per-upstream HTTP/1.1 Keep-Alive connection pool eliminating per-request TCP handshakes
+/// between `qtn-gateway` and `qtn-validator` (`RFC-004` §6.2).
+pub struct UpstreamKeepAlivePool {
+    idle: Mutex<BTreeMap<String, Vec<TcpStream>>>,
+    reused_connections: AtomicU64,
+    total_requests: AtomicU64,
+}
+
+impl Default for UpstreamKeepAlivePool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl UpstreamKeepAlivePool {
+    pub fn new() -> Self {
+        Self {
+            idle: Mutex::new(BTreeMap::new()),
+            reused_connections: AtomicU64::new(0),
+            total_requests: AtomicU64::new(0),
+        }
+    }
+
+    pub fn reused_connections(&self) -> u64 {
+        self.reused_connections.load(Ordering::Relaxed)
+    }
+
+    pub fn total_requests(&self) -> u64 {
+        self.total_requests.load(Ordering::Relaxed)
+    }
+
+    pub fn idle_connection_count(&self) -> usize {
+        self.idle
+            .lock()
+            .unwrap()
+            .values()
+            .map(std::vec::Vec::len)
+            .sum()
+    }
+
+    fn checkout(&self, host_port: &str) -> Option<TcpStream> {
+        let mut guard = self.idle.lock().unwrap();
+        let sock = guard.get_mut(host_port).and_then(std::vec::Vec::pop)?;
+        let _ = sock.set_nonblocking(false);
+        Some(sock)
+    }
+
+    fn checkin(&self, host_port: &str, stream: TcpStream) {
+        let mut guard = self.idle.lock().unwrap();
+        let bucket = guard.entry(host_port.to_string()).or_default();
+        if bucket.len() < MAX_KEEPALIVE_CONNS_PER_UPSTREAM {
+            bucket.push(stream);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_http(
+        &self,
+        host_port: &str,
+        method: &str,
+        path: &str,
+        content_type: &str,
+        accept: &str,
+        body: &[u8],
+        timeout: Duration,
+    ) -> Result<UpstreamHttpReply, String> {
+        self.total_requests.fetch_add(1, Ordering::Relaxed);
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or("invalid timeout")?;
+
+        if let Some(mut pooled) = self.checkout(host_port) {
+            match send_and_read_keepalive_http(
+                &mut pooled,
+                host_port,
+                method,
+                path,
+                content_type,
+                accept,
+                body,
+                deadline,
+            ) {
+                Ok((reply, can_recycle)) => {
+                    self.reused_connections.fetch_add(1, Ordering::Relaxed);
+                    if can_recycle {
+                        self.checkin(host_port, pooled);
+                    }
+                    return Ok(reply);
+                }
+                Err(KeepAliveAttemptErr::Retryable(_)) => {
+                    // Stale idle socket closed by upstream; fall through to fresh connect.
+                }
+                Err(KeepAliveAttemptErr::Fatal(e)) => return Err(e),
+            }
+        }
+
+        let addr = host_port
+            .to_socket_addrs()
+            .map_err(|e| format!("resolve {host_port}: {e}"))?
+            .next()
+            .ok_or_else(|| format!("no socket address for {host_port}"))?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(format!("connect {host_port}: timeout expired"));
+        }
+        let mut conn = TcpStream::connect_timeout(&addr, remaining)
+            .map_err(|e| format!("connect {host_port}: {e}"))?;
+        let _ = conn.set_nodelay(true);
+        match send_and_read_keepalive_http(
+            &mut conn,
+            host_port,
+            method,
+            path,
+            content_type,
+            accept,
+            body,
+            deadline,
+        ) {
+            Ok((reply, can_recycle)) => {
+                if can_recycle {
+                    self.checkin(host_port, conn);
+                }
+                Ok(reply)
+            }
+            Err(e) => Err(e.into_message()),
+        }
+    }
+}
+
+fn upstream_response_body_limit(method: &str, path: &str) -> usize {
+    if method == "GET"
+        && (path.starts_with("/rpc/threshold/")
+            || path.starts_with("/rpc/block/")
+            || path.starts_with("/rpc/randomness/")
+            || path.starts_with("/rpc/timelock/")
+            || path.starts_with("/rpc/tsa/")
+            || path.starts_with("/rpc/validators")
+            || path.starts_with("/rpc/tlog/")
+            || path.starts_with("/rpc/tx/")
+            || path.starts_with("/rpc/state/proof/")
+            || path.starts_with("/rpc/mtc/")
+            || path.starts_with("/mtc/")
+            || path.ends_with("/proof"))
+    {
+        16 * 1024 * 1024
+    } else {
+        MAX_RPC_BODY_BYTES
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_and_read_keepalive_http(
+    stream: &mut TcpStream,
+    host_port: &str,
+    method: &str,
+    path: &str,
+    content_type: &str,
+    accept: &str,
+    body: &[u8],
+    deadline: Instant,
+) -> Result<(UpstreamHttpReply, bool), KeepAliveAttemptErr> {
+    let mut conn = crate::deadline_io::Timed::until(stream, deadline);
+    let ct_header = if content_type.is_empty() {
+        "application/json"
+    } else {
+        content_type
+    };
+    let accept_line = if accept.is_empty() {
+        String::new()
+    } else {
+        format!("Accept: {accept}\r\n")
+    };
+    let req_head = format!(
+        "{method} {path} HTTP/1.1\r\n\
+         Host: {host_port}\r\n\
+         Content-Type: {ct_header}\r\n\
+         {accept_line}\
+         Content-Length: {}\r\n\
+         Connection: keep-alive\r\n\r\n",
+        body.len()
+    );
+    conn.write_all(req_head.as_bytes())
+        .map_err(|e| KeepAliveAttemptErr::Retryable(format!("write header: {e}")))?;
+    if !body.is_empty() {
+        conn.write_all(body)
+            .map_err(|e| KeepAliveAttemptErr::Retryable(format!("write body: {e}")))?;
+    }
+    conn.flush()
+        .map_err(|e| KeepAliveAttemptErr::Retryable(format!("flush: {e}")))?;
+
+    const MAX_RESP_HEADER_BYTES: usize = 64 * 1024;
+    let body_limit = upstream_response_body_limit(method, path);
+    let mut raw = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        match conn.read(&mut chunk) {
+            Ok(0) => {
+                if raw.is_empty() {
+                    return Err(KeepAliveAttemptErr::Retryable(
+                        "upstream closed idle keep-alive connection".into(),
+                    ));
+                }
+                return Err(KeepAliveAttemptErr::Fatal(
+                    "malformed upstream HTTP response (EOF before headers)".into(),
+                ));
+            }
+            Ok(n) => {
+                let search_from = raw.len().saturating_sub(3);
+                raw.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = raw[search_from..].windows(4).position(|w| w == b"\r\n\r\n") {
+                    break search_from + pos;
+                }
+                if raw.len() > MAX_RESP_HEADER_BYTES {
+                    return Err(KeepAliveAttemptErr::Fatal(
+                        "upstream HTTP response headers exceeded 64 KiB".into(),
+                    ));
+                }
+            }
+            Err(e) => {
+                if raw.is_empty() {
+                    return Err(KeepAliveAttemptErr::Retryable(format!(
+                        "read upstream header: {e}"
+                    )));
+                }
+                return Err(KeepAliveAttemptErr::Fatal(format!(
+                    "read upstream response: {e}"
+                )));
+            }
+        }
+    };
+
+    let head_str = std::str::from_utf8(&raw[..header_end])
+        .map_err(|_| KeepAliveAttemptErr::Fatal("non-UTF8 upstream headers".into()))?;
+    let mut lines = head_str.split("\r\n");
+    let status_line = lines
+        .next()
+        .ok_or_else(|| KeepAliveAttemptErr::Fatal("missing upstream status line".into()))?;
+    let mut status_parts = status_line.splitn(3, ' ');
+    let _http_ver = status_parts
+        .next()
+        .ok_or_else(|| KeepAliveAttemptErr::Fatal("missing HTTP version".into()))?;
+    let status_code = status_parts
+        .next()
+        .ok_or_else(|| KeepAliveAttemptErr::Fatal("missing status code".into()))?
+        .parse::<u16>()
+        .map_err(|_| KeepAliveAttemptErr::Fatal("invalid status code".into()))?;
+    let reason = status_parts.next().unwrap_or("OK").to_string();
+
+    let mut resp_ct = "application/json".to_string();
+    let mut resp_cc: Option<String> = None;
+    let mut resp_ra: Option<String> = None;
+    let mut content_length: Option<usize> = None;
+    let mut resp_conn_close = false;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let kt = k.trim();
+            let vt = v.trim();
+            if kt.eq_ignore_ascii_case("content-type") {
+                resp_ct = vt.to_string();
+            } else if kt.eq_ignore_ascii_case("cache-control") {
+                resp_cc = Some(vt.to_string());
+            } else if kt.eq_ignore_ascii_case("retry-after") {
+                resp_ra = Some(vt.to_string());
+            } else if kt.eq_ignore_ascii_case("content-length") {
+                let parsed = vt.parse::<usize>().map_err(|_| {
+                    KeepAliveAttemptErr::Fatal("invalid upstream Content-Length".into())
+                })?;
+                content_length = Some(parsed);
+            } else if kt.eq_ignore_ascii_case("connection") {
+                resp_conn_close = vt.to_ascii_lowercase().contains("close");
+            }
+        }
+    }
+
+    let body_start = header_end + 4;
+    let (resp_body, can_recycle) = if let Some(cl) = content_length {
+        if cl > body_limit {
+            return Err(KeepAliveAttemptErr::Fatal(
+                "upstream response Content-Length exceeded size bound".into(),
+            ));
+        }
+        let target_total = body_start + cl;
+        while raw.len() < target_total {
+            let need = (target_total - raw.len()).min(chunk.len());
+            match conn.read(&mut chunk[..need]) {
+                Ok(0) => {
+                    return Err(KeepAliveAttemptErr::Fatal(
+                        "unexpected EOF while reading upstream response body".into(),
+                    ))
+                }
+                Ok(n) => raw.extend_from_slice(&chunk[..n]),
+                Err(e) => {
+                    return Err(KeepAliveAttemptErr::Fatal(format!(
+                        "read upstream body: {e}"
+                    )))
+                }
+            }
+        }
+        let exact_match = raw.len() == target_total;
+        (
+            raw[body_start..target_total].to_vec(),
+            !resp_conn_close && exact_match,
+        )
+    } else {
+        loop {
+            match conn.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if (raw.len() - body_start).saturating_add(n) > body_limit {
+                        return Err(KeepAliveAttemptErr::Fatal(
+                            "upstream response exceeded size bound".into(),
+                        ));
+                    }
+                    raw.extend_from_slice(&chunk[..n]);
+                }
+                Err(e) => {
+                    return Err(KeepAliveAttemptErr::Fatal(format!(
+                        "read upstream body: {e}"
+                    )))
+                }
+            }
+        }
+        (raw[body_start..].to_vec(), false)
+    };
+
+    Ok((
+        (status_code, reason, resp_ct, resp_cc, resp_ra, resp_body),
+        can_recycle,
+    ))
+}
 
 /// Configuration for a stateless `qtn-gateway` edge node.
 #[derive(Clone, Debug)]
@@ -108,6 +470,26 @@ fn forward_http_once_with_headers(
     body: &[u8],
     timeout: Duration,
 ) -> Result<(u16, String, String, Option<String>, Option<String>, Vec<u8>), String> {
+    forward_http_once_with_headers_and_accept(
+        host_port,
+        method,
+        path,
+        content_type,
+        "",
+        body,
+        timeout,
+    )
+}
+
+fn forward_http_once_with_headers_and_accept(
+    host_port: &str,
+    method: &str,
+    path: &str,
+    content_type: &str,
+    accept: &str,
+    body: &[u8],
+    timeout: Duration,
+) -> Result<(u16, String, String, Option<String>, Option<String>, Vec<u8>), String> {
     let deadline = std::time::Instant::now()
         .checked_add(timeout)
         .ok_or("invalid timeout")?;
@@ -128,10 +510,16 @@ fn forward_http_once_with_headers(
     } else {
         content_type
     };
+    let accept_line = if accept.is_empty() {
+        String::new()
+    } else {
+        format!("Accept: {accept}\r\n")
+    };
     let req_head = format!(
         "{method} {path} HTTP/1.1\r\n\
          Host: {host_port}\r\n\
          Content-Type: {ct_header}\r\n\
+         {accept_line}\
          Content-Length: {}\r\n\
          Connection: close\r\n\r\n",
         body.len()
@@ -153,6 +541,10 @@ fn forward_http_once_with_headers(
             || path.starts_with("/rpc/block/")
             || path.starts_with("/rpc/randomness/")
             || path.starts_with("/rpc/timelock/")
+            || path.starts_with("/rpc/tsa/")
+            || path.starts_with("/rpc/validators")
+            || path.starts_with("/rpc/tlog/")
+            || path.starts_with("/rpc/tx/")
             || path.starts_with("/rpc/state/proof/")
             || path.starts_with("/rpc/mtc/")
             || path.starts_with("/mtc/")
@@ -210,15 +602,18 @@ fn forward_http_once_with_headers(
     Ok((status_code, reason, resp_ct, resp_cc, resp_ra, resp_body))
 }
 
-fn forward_with_failover(
+#[allow(clippy::too_many_arguments)]
+fn forward_with_failover_accept(
     upstreams: &[String],
     rr_cursor: &AtomicUsize,
+    pool: &UpstreamKeepAlivePool,
     method: &str,
     path: &str,
     content_type: &str,
+    accept: &str,
     body: &[u8],
     timeout: Duration,
-) -> Result<(u16, String, String, Option<String>, Option<String>, Vec<u8>), String> {
+) -> Result<UpstreamHttpReply, String> {
     if upstreams.is_empty() {
         return Err("no upstream qtn-validator RPC endpoints configured".into());
     }
@@ -234,8 +629,15 @@ fn forward_with_failover(
         if left.is_zero() {
             break;
         }
-        match forward_http_once_with_headers(&upstreams[idx], method, path, content_type, body, left)
-        {
+        match pool.forward_http(
+            &upstreams[idx],
+            method,
+            path,
+            content_type,
+            accept,
+            body,
+            left,
+        ) {
             Ok(response)
                 if (response.0 == 404 || response.0 == 425)
                     && method == "GET"
@@ -247,6 +649,8 @@ fn forward_with_failover(
                         || path.starts_with("/rpc/block/")
                         || path.starts_with("/rpc/randomness/")
                         || path.starts_with("/rpc/timelock/")
+                        || path.starts_with("/rpc/tlog/")
+                        || path.starts_with("/rpc/tx/")
                         || path.starts_with("/rpc/tsa/")) =>
             {
                 // Fall through across validators when an older/lagging replica reports 404 or
@@ -265,6 +669,406 @@ fn forward_with_failover(
         }
     }
     missing.ok_or_else(|| format!("all upstream validators failed: {last_err}"))
+}
+
+fn decode_single_tx_for_routing(req: &SimpleHttpRequest) -> Option<(SignedPasskeyTx, Vec<u8>)> {
+    if req
+        .content_type
+        .to_ascii_lowercase()
+        .contains("application/cbor")
+    {
+        if req.body.len() > MAX_TX_CBOR_BYTES {
+            return None;
+        }
+        let tx: SignedPasskeyTx = cbor2::from_slice(&req.body).ok()?;
+        Some((tx, req.body.clone()))
+    } else {
+        let v: serde_json::Value = serde_json::from_slice(&req.body).ok()?;
+        let hex_str = v.get("tx_cbor_hex")?.as_str()?;
+        let raw = hex::decode(hex_str.trim()).ok()?;
+        if raw.len() > MAX_TX_CBOR_BYTES {
+            return None;
+        }
+        let tx: SignedPasskeyTx = cbor2::from_slice(&raw).ok()?;
+        Some((tx, raw))
+    }
+}
+
+fn deliver_to_primary_and_backup(
+    upstreams: &[String],
+    pool: &UpstreamKeepAlivePool,
+    primary: usize,
+    backup: usize,
+    path: &str,
+    cbor_body: &[u8],
+    deadline: Instant,
+) -> Result<UpstreamHttpReply, String> {
+    let mut candidate_order = Vec::with_capacity(upstreams.len());
+    candidate_order.push(primary);
+    if upstreams.len() >= 2 && backup != primary {
+        candidate_order.push(backup);
+    }
+    for idx in 0..upstreams.len() {
+        if idx != primary && idx != backup {
+            candidate_order.push(idx);
+        }
+    }
+
+    let mut last_err = String::new();
+    for (pos, &idx) in candidate_order.iter().enumerate() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        match pool.forward_http(
+            &upstreams[idx],
+            "POST",
+            path,
+            "application/cbor",
+            "",
+            cbor_body,
+            left,
+        ) {
+            Ok(reply) if reply.0 < 500 => {
+                // When primary succeeds (2xx), also deliver to backup so backup's 250 ms
+                // silent-dedup watch queue protects against primary censorship/partition (`§6.1`).
+                if pos == 0 && reply.0 < 400 && upstreams.len() >= 2 && backup != primary {
+                    let backup_left = deadline.saturating_duration_since(Instant::now());
+                    if !backup_left.is_zero() {
+                        let _ = pool.forward_http(
+                            &upstreams[backup],
+                            "POST",
+                            path,
+                            "application/cbor",
+                            "",
+                            cbor_body,
+                            backup_left,
+                        );
+                    }
+                }
+                return Ok(reply);
+            }
+            Ok((status, reason, _, _, _, _)) => {
+                last_err = format!("upstream {} returned {status} {reason}", upstreams[idx]);
+            }
+            Err(e) => {
+                last_err = e;
+            }
+        }
+    }
+    Err(format!("all upstream validators failed: {last_err}"))
+}
+
+fn proxy_tx_primary_backup(
+    stream: &mut TcpStream,
+    upstreams: &[String],
+    rr_cursor: &AtomicUsize,
+    pool: &UpstreamKeepAlivePool,
+    req: &SimpleHttpRequest,
+    timeout: Duration,
+) {
+    let Some((tx, raw_cbor)) = decode_single_tx_for_routing(req) else {
+        // Malformed payload: forward once so validator returns its canonical 400/413 error JSON.
+        proxy_to_validators(
+            stream,
+            upstreams,
+            rr_cursor,
+            pool,
+            "POST",
+            "/rpc/tx",
+            &req.content_type,
+            &req.body,
+            timeout,
+        );
+        return;
+    };
+    let Some(deadline) = Instant::now().checked_add(timeout) else {
+        write_json(
+            stream,
+            502,
+            "Bad Gateway",
+            json!({ "error": "invalid timeout" }),
+        );
+        return;
+    };
+    let (primary, backup) =
+        crate::consensus_node::primary_backup_validators_for_sender(&tx.sender, upstreams.len());
+    match deliver_to_primary_and_backup(
+        upstreams, pool, primary, backup, "/rpc/tx", &raw_cbor, deadline,
+    ) {
+        Ok((status, reason, ct, cc, ra, resp_body)) => {
+            write_http_response_with_headers(
+                stream,
+                status,
+                &reason,
+                &ct,
+                cc.as_deref(),
+                ra.as_deref(),
+                &resp_body,
+            );
+        }
+        Err(e) => {
+            write_json(stream, 502, "Bad Gateway", json!({ "error": e }));
+        }
+    }
+}
+
+fn handle_gateway_tx_batch(
+    stream: &mut TcpStream,
+    upstreams: &[String],
+    pool: &UpstreamKeepAlivePool,
+    req: &SimpleHttpRequest,
+    timeout: Duration,
+) {
+    let txs: Vec<SignedPasskeyTx> = if req
+        .content_type
+        .to_ascii_lowercase()
+        .contains("application/cbor")
+    {
+        match cbor2::from_slice(&req.body) {
+            Ok(v) => v,
+            Err(e) => {
+                write_json(
+                    stream,
+                    400,
+                    "Bad Request",
+                    json!({ "error": format!("invalid CBOR Vec<SignedPasskeyTx>: {e}") }),
+                );
+                return;
+            }
+        }
+    } else {
+        let parsed_json: serde_json::Value = match serde_json::from_slice(&req.body) {
+            Ok(v) => v,
+            Err(e) => {
+                write_json(
+                    stream,
+                    400,
+                    "Bad Request",
+                    json!({ "error": format!("expected application/cbor or JSON {{txs_cbor_hex}}: {e}") }),
+                );
+                return;
+            }
+        };
+        let Some(arr) = parsed_json
+            .get("txs_cbor_hex")
+            .and_then(serde_json::Value::as_array)
+            .or_else(|| parsed_json.as_array())
+        else {
+            write_json(
+                stream,
+                400,
+                "Bad Request",
+                json!({ "error": "expected JSON {txs_cbor_hex: [...]}" }),
+            );
+            return;
+        };
+        if arr.len() > crate::consensus_node::MAX_MICRO_BATCH_TXS {
+            write_json(
+                stream,
+                413,
+                "Payload Too Large",
+                json!({
+                    "error": format!(
+                        "tx batch count {} exceeds MAX_MICRO_BATCH_TXS ({})",
+                        arr.len(),
+                        crate::consensus_node::MAX_MICRO_BATCH_TXS
+                    )
+                }),
+            );
+            return;
+        }
+        let mut decoded = Vec::with_capacity(arr.len());
+        for (i, item) in arr.iter().enumerate() {
+            let Some(h) = item.as_str() else {
+                write_json(
+                    stream,
+                    400,
+                    "Bad Request",
+                    json!({ "error": format!("txs_cbor_hex[{i}] must be a hex string") }),
+                );
+                return;
+            };
+            let Ok(raw) = hex::decode(h.trim()) else {
+                write_json(
+                    stream,
+                    400,
+                    "Bad Request",
+                    json!({ "error": format!("txs_cbor_hex[{i}] invalid hex") }),
+                );
+                return;
+            };
+            if raw.len() > MAX_TX_CBOR_BYTES {
+                write_json(
+                    stream,
+                    413,
+                    "Payload Too Large",
+                    json!({ "error": format!("tx[{i}] exceeds 1 MiB") }),
+                );
+                return;
+            }
+            match cbor2::from_slice::<SignedPasskeyTx>(&raw) {
+                Ok(tx) => decoded.push(tx),
+                Err(e) => {
+                    write_json(
+                        stream,
+                        400,
+                        "Bad Request",
+                        json!({ "error": format!("tx[{i}] invalid CBOR: {e}") }),
+                    );
+                    return;
+                }
+            }
+        }
+        decoded
+    };
+
+    if txs.is_empty() {
+        write_json(
+            stream,
+            400,
+            "Bad Request",
+            json!({ "error": "tx batch must not be empty" }),
+        );
+        return;
+    }
+    if txs.len() > crate::consensus_node::MAX_MICRO_BATCH_TXS {
+        write_json(
+            stream,
+            413,
+            "Payload Too Large",
+            json!({
+                "error": format!(
+                    "tx batch count {} exceeds MAX_MICRO_BATCH_TXS ({})",
+                    txs.len(),
+                    crate::consensus_node::MAX_MICRO_BATCH_TXS
+                )
+            }),
+        );
+        return;
+    }
+
+    let Some(deadline) = Instant::now().checked_add(timeout) else {
+        write_json(
+            stream,
+            502,
+            "Bad Gateway",
+            json!({ "error": "invalid timeout" }),
+        );
+        return;
+    };
+
+    let total_txs = txs.len();
+    let mut grouped: BTreeMap<(usize, usize), Vec<(usize, SignedPasskeyTx)>> = BTreeMap::new();
+    for (orig_idx, tx) in txs.into_iter().enumerate() {
+        let pair = crate::consensus_node::primary_backup_validators_for_sender(
+            &tx.sender,
+            upstreams.len(),
+        );
+        grouped.entry(pair).or_default().push((orig_idx, tx));
+    }
+
+    let mut ordered_results: Vec<Option<serde_json::Value>> = vec![None; total_txs];
+    let mut accepted_count = 0usize;
+    let mut deduplicated_count = 0usize;
+    let mut rejected_count = 0usize;
+
+    for ((primary, backup), entries) in grouped {
+        let indices: Vec<usize> = entries.iter().map(|(i, _)| *i).collect();
+        let sub_txs: Vec<SignedPasskeyTx> = entries.into_iter().map(|(_, t)| t).collect();
+        let Ok(sub_cbor) = cbor2::to_canonical_vec(&sub_txs) else {
+            write_json(
+                stream,
+                500,
+                "Internal Server Error",
+                json!({ "error": "encode sub-batch CBOR failed" }),
+            );
+            return;
+        };
+        let reply = match deliver_to_primary_and_backup(
+            upstreams,
+            pool,
+            primary,
+            backup,
+            "/rpc/tx/batch",
+            &sub_cbor,
+            deadline,
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                write_json(stream, 502, "Bad Gateway", json!({ "error": e }));
+                return;
+            }
+        };
+        let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&reply.5) else {
+            write_json(
+                stream,
+                502,
+                "Bad Gateway",
+                json!({ "error": "invalid JSON reply from upstream /rpc/tx/batch" }),
+            );
+            return;
+        };
+        let Some(sub_results) = parsed.get("results").and_then(serde_json::Value::as_array) else {
+            // Upstream returned a top-level 4xx error without per-item `results`.
+            let err_msg = parsed
+                .get("error")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("batch rejected by validator");
+            for (local_i, &orig_idx) in indices.iter().enumerate() {
+                rejected_count += 1;
+                ordered_results[orig_idx] = Some(json!({
+                    "accepted": false,
+                    "tx_digest_hex": hex::encode(sub_txs[local_i].signing_digest()),
+                    "error": err_msg,
+                }));
+            }
+            continue;
+        };
+        for (local_i, &orig_idx) in indices.iter().enumerate() {
+            let item = sub_results.get(local_i).cloned().unwrap_or_else(|| {
+                json!({
+                    "accepted": false,
+                    "tx_digest_hex": hex::encode(sub_txs[local_i].signing_digest()),
+                    "error": "missing per-tx result from validator",
+                })
+            });
+            if item.get("accepted").and_then(serde_json::Value::as_bool) == Some(true) {
+                accepted_count += 1;
+                if item
+                    .get("deduplicated")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true)
+                {
+                    deduplicated_count += 1;
+                }
+            } else {
+                rejected_count += 1;
+            }
+            ordered_results[orig_idx] = Some(item);
+        }
+    }
+
+    let final_results: Vec<serde_json::Value> = ordered_results
+        .into_iter()
+        .map(|opt| opt.unwrap_or_else(|| json!({ "accepted": false, "error": "unprocessed" })))
+        .collect();
+    let (code, reason) = if accepted_count > 0 {
+        (202, "Accepted")
+    } else {
+        (400, "Bad Request")
+    };
+    write_json(
+        stream,
+        code,
+        reason,
+        json!({
+            "accepted_count": accepted_count,
+            "deduplicated_count": deduplicated_count,
+            "rejected_count": rejected_count,
+            "results": final_results,
+        }),
+    );
 }
 
 /// Spawns the stateless `qtn-gateway` HTTP edge server on `config.bind_addr`.
@@ -300,6 +1104,7 @@ pub fn spawn_gateway_edge_server(config: GatewayEdgeConfig) -> Result<GatewayEdg
     let stop = Arc::new(AtomicBool::new(false));
     let stop_bg = Arc::clone(&stop);
     let rr_cursor = Arc::new(AtomicUsize::new(0));
+    let keepalive_pool = Arc::new(UpstreamKeepAlivePool::new());
 
     let join = thread::spawn(move || {
         crate::validator_rpc::serve_http(listener, &stop_bg, MAX_RPC_BODY_BYTES, |stream, req| {
@@ -310,6 +1115,7 @@ pub fn spawn_gateway_edge_server(config: GatewayEdgeConfig) -> Result<GatewayEdg
                 &upstreams,
                 acme_upstream.as_deref(),
                 &rr_cursor,
+                &keepalive_pool,
                 timeout,
             )
         });
@@ -471,6 +1277,7 @@ fn proxy_to_acme_upstream(
     let _ = stream.flush();
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_gateway_connection(
     stream: &mut TcpStream,
     req: SimpleHttpRequest,
@@ -478,6 +1285,7 @@ fn handle_gateway_connection(
     upstreams: &[String],
     acme_upstream: Option<&str>,
     rr_cursor: &AtomicUsize,
+    pool: &UpstreamKeepAlivePool,
     timeout: Duration,
 ) {
     match (req.method.as_str(), req.path.as_str()) {
@@ -502,8 +1310,8 @@ fn handle_gateway_connection(
             let mut unreachable = Vec::new();
             let mut max_height = 0u64;
             for u in upstreams {
-                match forward_http_once(u, "GET", "/rpc/status", "", &[], timeout) {
-                    Ok((200, _, _, body)) => {
+                match pool.forward_http(u, "GET", "/rpc/status", "", "", &[], timeout) {
+                    Ok((200, _, _, _, _, body)) => {
                         if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body) {
                             if let Some(h) = v.get("height").and_then(|x| x.as_u64()) {
                                 max_height = max_height.max(h);
@@ -525,6 +1333,9 @@ fn handle_gateway_connection(
                     "healthy_validators": healthy,
                     "unreachable_validators": unreachable,
                     "observed_max_height": max_height,
+                    "keepalive_reused_connections": pool.reused_connections(),
+                    "keepalive_idle_connections": pool.idle_connection_count(),
+                    "keepalive_total_requests": pool.total_requests(),
                 }),
             );
         }
@@ -535,13 +1346,15 @@ fn handle_gateway_connection(
                 .or_else(|| p.strip_prefix("/chain/tsa/"))
                 .unwrap_or("");
             let upstream_path = append_query(format!("/rpc/tsa/{digest_hex}"), &req.query);
-            proxy_to_validators(
+            proxy_to_validators_accept(
                 stream,
                 upstreams,
                 rr_cursor,
+                pool,
                 "GET",
                 &upstream_path,
                 "",
+                &req.accept,
                 &[],
                 timeout,
             );
@@ -579,6 +1392,7 @@ fn handle_gateway_connection(
             stream,
             upstreams,
             rr_cursor,
+            pool,
             "GET",
             "/rpc/status",
             "",
@@ -589,6 +1403,7 @@ fn handle_gateway_connection(
             stream,
             upstreams,
             rr_cursor,
+            pool,
             "GET",
             "/rpc/finalized",
             "",
@@ -604,6 +1419,7 @@ fn handle_gateway_connection(
                 stream,
                 upstreams,
                 rr_cursor,
+                pool,
                 "GET",
                 &upstream_path,
                 "",
@@ -620,6 +1436,7 @@ fn handle_gateway_connection(
                 stream,
                 upstreams,
                 rr_cursor,
+                pool,
                 "GET",
                 &upstream_path,
                 "",
@@ -636,6 +1453,7 @@ fn handle_gateway_connection(
                 stream,
                 upstreams,
                 rr_cursor,
+                pool,
                 "GET",
                 &upstream_path,
                 "",
@@ -652,6 +1470,7 @@ fn handle_gateway_connection(
                 stream,
                 upstreams,
                 rr_cursor,
+                pool,
                 "GET",
                 &upstream_path,
                 "",
@@ -668,9 +1487,61 @@ fn handle_gateway_connection(
                 stream,
                 upstreams,
                 rr_cursor,
+                pool,
                 "GET",
                 &upstream_path,
                 "",
+                &[],
+                timeout,
+            );
+        }
+        ("GET", p) if p.starts_with("/chain/validators") => {
+            let upstream_path = append_query("/rpc/validators".to_string(), &req.query);
+            proxy_to_validators_accept(
+                stream,
+                upstreams,
+                rr_cursor,
+                pool,
+                "GET",
+                &upstream_path,
+                "",
+                &req.accept,
+                &[],
+                timeout,
+            );
+        }
+        ("GET", p) if p.starts_with("/chain/tlog/") => {
+            let upstream_path = append_query(
+                format!("/rpc/tlog/{}", &p["/chain/tlog/".len()..]),
+                &req.query,
+            );
+            proxy_to_validators_accept(
+                stream,
+                upstreams,
+                rr_cursor,
+                pool,
+                "GET",
+                &upstream_path,
+                "",
+                &req.accept,
+                &[],
+                timeout,
+            );
+        }
+        ("GET", p) if p.starts_with("/chain/tx/") && p.ends_with("/proof") => {
+            let upstream_path = append_query(
+                format!("/rpc/tx/{}", &p["/chain/tx/".len()..]),
+                &req.query,
+            );
+            proxy_to_validators_accept(
+                stream,
+                upstreams,
+                rr_cursor,
+                pool,
+                "GET",
+                &upstream_path,
+                "",
+                &req.accept,
                 &[],
                 timeout,
             );
@@ -680,13 +1551,15 @@ fn handle_gateway_connection(
                 format!("/rpc/randomness/{}", &p["/chain/randomness/".len()..]),
                 &req.query,
             );
-            proxy_to_validators(
+            proxy_to_validators_accept(
                 stream,
                 upstreams,
                 rr_cursor,
+                pool,
                 "GET",
                 &upstream_path,
                 "",
+                &req.accept,
                 &[],
                 timeout,
             );
@@ -700,6 +1573,7 @@ fn handle_gateway_connection(
                 stream,
                 upstreams,
                 rr_cursor,
+                pool,
                 "GET",
                 &upstream_path,
                 "",
@@ -716,6 +1590,7 @@ fn handle_gateway_connection(
                 stream,
                 upstreams,
                 rr_cursor,
+                pool,
                 "GET",
                 &upstream_path,
                 "",
@@ -725,12 +1600,15 @@ fn handle_gateway_connection(
         }
         ("GET", p) if p.starts_with("/chain/threshold/") => {
             let path = format!("/rpc/threshold/{}", &p["/chain/threshold/".len()..]);
-            proxy_to_validators(stream, upstreams, rr_cursor, "GET", &path, "", &[], timeout)
+            proxy_to_validators(
+                stream, upstreams, rr_cursor, pool, "GET", &path, "", &[], timeout,
+            )
         }
         ("POST", "/chain/threshold/order") => proxy_to_validators(
             stream,
             upstreams,
             rr_cursor,
+            pool,
             "POST",
             "/rpc/threshold/order",
             &req.content_type,
@@ -741,22 +1619,19 @@ fn handle_gateway_connection(
             stream,
             upstreams,
             rr_cursor,
+            pool,
             "POST",
             "/rpc/threshold",
             &req.content_type,
             &req.body,
             timeout,
         ),
-        ("POST", "/chain/tx") => proxy_to_validators(
-            stream,
-            upstreams,
-            rr_cursor,
-            "POST",
-            "/rpc/tx",
-            &req.content_type,
-            &req.body,
-            timeout,
-        ),
+        ("POST", "/chain/tx/batch") => {
+            handle_gateway_tx_batch(stream, upstreams, pool, &req, timeout);
+        }
+        ("POST", "/chain/tx") => {
+            proxy_tx_primary_backup(stream, upstreams, rr_cursor, pool, &req, timeout);
+        }
         _ => {
             write_json(
                 stream,
@@ -781,18 +1656,48 @@ fn proxy_to_validators(
     stream: &mut TcpStream,
     upstreams: &[String],
     rr_cursor: &AtomicUsize,
+    pool: &UpstreamKeepAlivePool,
     method: &str,
     upstream_path: &str,
     content_type: &str,
     body: &[u8],
     timeout: Duration,
 ) {
-    match forward_with_failover(
+    proxy_to_validators_accept(
+        stream,
         upstreams,
         rr_cursor,
+        pool,
         method,
         upstream_path,
         content_type,
+        "",
+        body,
+        timeout,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn proxy_to_validators_accept(
+    stream: &mut TcpStream,
+    upstreams: &[String],
+    rr_cursor: &AtomicUsize,
+    pool: &UpstreamKeepAlivePool,
+    method: &str,
+    upstream_path: &str,
+    content_type: &str,
+    accept: &str,
+    body: &[u8],
+    timeout: Duration,
+) {
+    match forward_with_failover_accept(
+        upstreams,
+        rr_cursor,
+        pool,
+        method,
+        upstream_path,
+        content_type,
+        accept,
         body,
         timeout,
     ) {
@@ -972,5 +1877,225 @@ mod tests {
 
         gw_handle.shutdown();
         val_handle.shutdown();
+    }
+
+    #[test]
+    fn wave_l1_4_gateway_keepalive_pool_and_sender_hashed_batch_dual_delivery() {
+        let sks: Vec<MlDsa65PrivateKey> = (0..3)
+            .map(|i| MlDsa65PrivateKey::from_seed_bytes([0x71 + i as u8; 32]))
+            .collect();
+        let pks: Vec<_> = sks.iter().map(|s| s.public_key()).collect();
+        let participants: Set<_> = pks.iter().cloned().try_collect().unwrap();
+
+        let user_seeds = [[0xA1; 32], [0xB2; 32], [0xC3; 32]];
+        let user_sks: Vec<MlDsa65PrivateKey> = user_seeds
+            .iter()
+            .map(|s| MlDsa65PrivateKey::from_seed_bytes(*s))
+            .collect();
+        let user_accts: Vec<_> = user_sks
+            .iter()
+            .map(|sk| {
+                derive_account_id(
+                    CosePasskeyAlg::MlDsa65PostQuantum,
+                    sk.public_key().as_array(),
+                    0,
+                )
+            })
+            .collect();
+
+        let mut val_accts = BTreeMap::new();
+        for pk in &pks {
+            val_accts.insert(
+                pk.clone(),
+                derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, pk.as_array(), 0),
+            );
+        }
+        let mut template = QtnGenesisTemplate::deterministic(
+            DEFAULT_CHAIN_ID,
+            0x8888,
+            1_750_000_000_000,
+            val_accts,
+        );
+        let mut chain = template
+            .instantiate_chain(&template.genesis_snapshot)
+            .unwrap();
+        for (i, (&acct, sk)) in user_accts.iter().zip(user_sks.iter()).enumerate() {
+            chain
+                .apply_system_op(SystemOp::RegisterAccount {
+                    account: acct,
+                    add_bond_uqtn: 50 * MICRO_QTN,
+                    add_liquid_uqtn: 50 * MICRO_QTN,
+                    credential: PasskeyCredential {
+                        cred_id: format!("user-{i}"),
+                        alg: CosePasskeyAlg::MlDsa65PostQuantum,
+                        public_key_bytes: sk.public_key().as_array().to_vec().into(),
+                    },
+                    derivation_nonce: 0,
+                    pq_lock: true,
+                })
+                .unwrap();
+        }
+        let mint_rate = chain.next_block_gas_mint_rate_uqtn();
+        template.set_genesis_state_from_chain(&mut chain);
+
+        let mut states = Vec::new();
+        let mut val_handles = Vec::new();
+        let mut upstream_urls = Vec::new();
+        for i in 0..3 {
+            let scheme = MlDsa65SimplexScheme::signer(
+                default_simplex_namespace(),
+                participants.clone(),
+                sks[i].clone(),
+            )
+            .unwrap();
+            let st = Arc::new(Mutex::new(QtnConsensusState::new(template.clone(), scheme)));
+            let h = spawn_validator_rpc_server(
+                "127.0.0.1:0".parse().unwrap(),
+                Arc::clone(&st),
+                pks[i].clone(),
+                None,
+            )
+            .unwrap();
+            upstream_urls.push(h.local_addr.to_string());
+            states.push(st);
+            val_handles.push(h);
+        }
+
+        let gw_handle = spawn_gateway_edge_server(GatewayEdgeConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            public_base_url: "https://edge-w4.qtn.test".into(),
+            upstream_validators: upstream_urls,
+            acme_upstream: None,
+            upstream_timeout: Duration::from_secs(3),
+        })
+        .unwrap();
+        let gw = gw_handle.local_addr.to_string();
+
+        // 1. Single `POST /chain/tx` routes deterministically to `(primary, backup)` (2 of 3 validators, NOT all 3!).
+        let fips0 =
+            fips204::ml_dsa_65::PrivateKey::try_from_bytes(*user_sks[0].raw_sk_bytes()).unwrap();
+        let tx0 = sign_passkey_tx(
+            user_accts[0],
+            "user-0",
+            1,
+            SystemPrimitivePayload::BurnQtnForGas {
+                recipient: user_accts[0],
+                gas_amount: 5,
+                max_burn_uqtn: 10 * mint_rate,
+            },
+            Some(&fips0),
+            None,
+        );
+        let tx0_cbor = cbor2::to_canonical_vec(&tx0).unwrap();
+        let (st, _, _, _) = forward_http_once(
+            &gw,
+            "POST",
+            "/chain/tx",
+            "application/cbor",
+            &tx0_cbor,
+            Duration::from_secs(3),
+        )
+        .unwrap();
+        assert_eq!(st, 202);
+        let (p0, b0) =
+            crate::consensus_node::primary_backup_validators_for_sender(&user_accts[0], 3);
+        let third0 = (0..3).find(|&i| i != p0 && i != b0).unwrap();
+        assert_eq!(states[p0].lock().unwrap().mempool_len(), 1);
+        assert_eq!(states[b0].lock().unwrap().mempool_len(), 1);
+        assert_eq!(
+            states[third0].lock().unwrap().mempool_len(),
+            0,
+            "non-(primary, backup) validator must receive 0 copies from gateway"
+        );
+
+        // 2. `POST /chain/tx/batch` groups heterogeneous senders by `(primary, backup)` over Keep-Alive,
+        //    preserves caller input order, and handles mixed valid + invalid txs!
+        let fips1 =
+            fips204::ml_dsa_65::PrivateKey::try_from_bytes(*user_sks[1].raw_sk_bytes()).unwrap();
+        let fips2 =
+            fips204::ml_dsa_65::PrivateKey::try_from_bytes(*user_sks[2].raw_sk_bytes()).unwrap();
+        let b_tx1 = sign_passkey_tx(
+            user_accts[1],
+            "user-1",
+            1,
+            SystemPrimitivePayload::BurnQtnForGas {
+                recipient: user_accts[1],
+                gas_amount: 5,
+                max_burn_uqtn: 10 * mint_rate,
+            },
+            Some(&fips1),
+            None,
+        );
+        let mut forged_tx = b_tx1.clone();
+        forged_tx.nonce = 99;
+        let b_tx2 = sign_passkey_tx(
+            user_accts[2],
+            "user-2",
+            1,
+            SystemPrimitivePayload::BurnQtnForGas {
+                recipient: user_accts[2],
+                gas_amount: 5,
+                max_burn_uqtn: 10 * mint_rate,
+            },
+            Some(&fips2),
+            None,
+        );
+        // Include duplicate `tx0`, valid `b_tx1`, invalid `forged_tx`, valid `b_tx2`:
+        let batch_vec = vec![tx0.clone(), b_tx1.clone(), forged_tx.clone(), b_tx2.clone()];
+        let batch_cbor = cbor2::to_canonical_vec(&batch_vec).unwrap();
+        let (st, _, _, body) = forward_http_once(
+            &gw,
+            "POST",
+            "/chain/tx/batch",
+            "application/cbor",
+            &batch_cbor,
+            Duration::from_secs(3),
+        )
+        .unwrap();
+        assert_eq!(st, 202);
+        let resp: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(resp["accepted_count"], 3);
+        assert_eq!(resp["deduplicated_count"], 1);
+        assert_eq!(resp["rejected_count"], 1);
+        let results = resp["results"].as_array().unwrap();
+        assert_eq!(results.len(), 4);
+        assert_eq!(results[0]["accepted"], true);
+        assert_eq!(results[0]["deduplicated"], true);
+        assert_eq!(
+            results[0]["tx_digest_hex"],
+            hex::encode(tx0.signing_digest())
+        );
+        assert_eq!(results[1]["accepted"], true);
+        assert_eq!(results[1]["deduplicated"], false);
+        assert_eq!(
+            results[1]["tx_digest_hex"],
+            hex::encode(b_tx1.signing_digest())
+        );
+        assert_eq!(results[2]["accepted"], false);
+        assert_eq!(results[3]["accepted"], true);
+        assert_eq!(
+            results[3]["tx_digest_hex"],
+            hex::encode(b_tx2.signing_digest())
+        );
+
+        // 3. Issue two `/gateway/status` probes and verify persistent HTTP/1.1 Keep-Alive connection reuse!
+        let _ =
+            forward_http_once(&gw, "GET", "/gateway/status", "", &[], Duration::from_secs(3))
+                .unwrap();
+        let (st, _, _, status_body) =
+            forward_http_once(&gw, "GET", "/gateway/status", "", &[], Duration::from_secs(3))
+                .unwrap();
+        assert_eq!(st, 200);
+        let gw_status: serde_json::Value = serde_json::from_slice(&status_body).unwrap();
+        let reused = gw_status["keepalive_reused_connections"].as_u64().unwrap();
+        assert!(
+            reused >= 4,
+            "UpstreamKeepAlivePool must reuse persistent HTTP/1.1 sockets across upstream calls (got reused={reused})"
+        );
+
+        gw_handle.shutdown();
+        for h in val_handles {
+            h.shutdown();
+        }
     }
 }

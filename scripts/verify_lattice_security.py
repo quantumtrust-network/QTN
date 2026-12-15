@@ -90,8 +90,8 @@ FRI_JOHNSON_QUERIES = 58
 FRI_JOHNSON_POW_BITS = 16
 FRI_JOHNSON_BATCH_POW_BITS = 8
 
-FRI_PUB_LOG_BLOWUP = 5
-FRI_PUB_QUERIES = 24
+FRI_PUB_LOG_BLOWUP = 4
+FRI_PUB_QUERIES = 58
 FRI_PUB_POW_BITS = 16
 FRI_PUB_BATCH_POW_BITS = 8
 
@@ -441,6 +441,12 @@ def verify_stark_and_protocol_soundness() -> bool:
     assert parse_rust_usize_const("crates/qtn-zk/src/stark_config.rs", "JOHNSON_FRI_NUM_QUERIES") == FRI_JOHNSON_QUERIES
     assert parse_rust_usize_const("crates/qtn-zk/src/stark_config.rs", "JOHNSON_FRI_QUERY_POW_BITS") == FRI_JOHNSON_POW_BITS
     assert parse_rust_usize_const("crates/qtn-zk/src/stark_config.rs", "JOHNSON_FRI_BATCH_POW_BITS") == FRI_JOHNSON_BATCH_POW_BITS
+    assert parse_rust_usize_const("crates/qtn-zk/src/stark_config.rs", "PUBLIC_FRI_LOG_BLOWUP") == FRI_PUB_LOG_BLOWUP
+    assert parse_rust_usize_const("crates/qtn-zk/src/stark_config.rs", "PUBLIC_FRI_NUM_QUERIES") == FRI_PUB_QUERIES
+    assert parse_rust_usize_const("crates/qtn-zk/src/stark_config.rs", "PUBLIC_FRI_QUERY_POW_BITS") == FRI_PUB_POW_BITS
+    assert parse_rust_usize_const("crates/qtn-zk/src/stark_config.rs", "PUBLIC_FRI_BATCH_POW_BITS") == FRI_PUB_BATCH_POW_BITS
+    assert parse_rust_usize_const("crates/qtn-zk/src/finality_air.rs", "FINALITY_TRACE_WIDTH") == 223
+    assert parse_rust_usize_const("crates/qtn-zk/src/finality_air.rs", "WOTS_SLOT_TREE_DEPTH") == 11
     assert_rust_const_absent("crates/qtn-zk/src/stark_config.rs", "AIR_ID_VETKD_CIPHERTEXT_LEGACY")
     assert parse_rust_usize_const("crates/qtn-zk/src/mldsa_air.rs", "NUM_FRAC_COLS") == 48
 
@@ -485,8 +491,8 @@ def verify_stark_and_protocol_soundness() -> bool:
         ("Slashing/Reshare/Dispute-vetKD FRI [Conj]    (B=16,Q=58,PoW=16)", slashing_conj_bits, 128.0),
         ("Worker Internal FRI [Conjectured]            (B=16,Q=30,PoW=16)", zk_fri_bits, 128.0),
         ("Worker Internal FRI [Johnson Note]           (B=16,Q=30,PoW=16)", zk_johnson_bits, 76.0),
-        ("Public Checkpoint FRI [Conjectured]          (B=32,Q=24,PoW=16)", pub_fri_bits, 128.0),
-        ("Public Checkpoint FRI [Johnson Note]         (B=32,Q=24,PoW=16)", pub_johnson_bits, 76.0),
+        ("Public Landmark FRI [Proven Johnson]         (B=16,Q=58,PoW=16)", pub_johnson_bits, 128.0),
+        ("Public Landmark FRI [Conjectured]            (B=16,Q=58,PoW=16)", pub_fri_bits, 128.0),
         ("ReshareDealAir/AccAir ML-DSA-65 SZ (F_{q^6})", sz_mldsa_reshare, 128.0),
         ("SignDisputeAir ML-DSA-65 SZ (F_{q^6})", sz_mldsa_dispute, 128.0),
         ("ReshareDealAir/AccAir 52-bit SZ (3x Z_{Q_C})", sz_vetkd_reshare, 128.0),
@@ -687,7 +693,7 @@ def verify_protocol_21() -> bool:
         ("NonceBindAir", 4096, 118 + 245 + 17 + 165 + 10, 4, (8, 4), "zk", 1, (mldsa_frac_cols * 3 + 1), 33, 280.0 / (Q_MLDSA**6 - 1), 75.5),
         ("DkgBindAir (ML-DSA-65)", 2048, 118 + 245 + 17 + 165 + 10, 4, (8, 4), "zk", 1, (mldsa_frac_cols * 3 + 1), 33, 263.0 / (Q_MLDSA**6 - 1), 75.5),
         ("PairSeedDeriveAir", 128, 220, 3, (4,), "zk", 1, 0, 0, 0.0, 75.5),
-        ("FinalityAggregateAir (43/64)", 16384, 221, 4, (4,), "pub", 1, 0, 0, (127.0 / KOALABEAR_P) ** 6, 75.5),
+        ("FinalityAggregateAir (43/64)", 16384, 223, 4, (4,), "pub", 1, 0, 0, (127.0 / KOALABEAR_P) ** 6, 128.0),
     )
 
     for label, rows, width, max_deg, q_chunks_tuple, profile, stark_mult, bus_events_per_row, max_tuple_w, alg_err, min_johnson_bits in air_specs:

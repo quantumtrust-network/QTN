@@ -1087,7 +1087,7 @@ pub fn run_64_l1_13_l2_byzantine_chaos_with_fixtures(
         let mmb_ok = QtnStorageEngine::<deterministic::Context>::verify_mmb_inclusion(
             &mmb_proof,
             0,
-            &ref_entries[0].ledger_block.header_hash(),
+            &crate::consensus_node::digest_bytes(&ref_entries[0].digest),
             &mmb_root,
         );
         assert!(mmb_ok);
@@ -2644,16 +2644,15 @@ mod tests {
                 let (_, excl_proof) = store.prove_state_key(&missing_cert_key).await.unwrap();
                 assert!(excl_proof.verify(&missing_cert_key, &root).unwrap().is_none());
 
-                // BlockMmb inclusion proof for Block #4 (`leaf_idx = 3`):
+                // Unified RFC 9162 L1HeaderTiledLog inclusion proof for Block #4 (`leaf_idx = 3`):
                 let b4_rec = store.get_block_record(4).await.unwrap().unwrap();
-                let b4_hdr = hex::decode(&b4_rec.summary.header_hash_hex).unwrap();
                 let b4_mmb_proof = store.prove_block_inclusion(3).await.unwrap();
                 let b4_mmb_root = store.block_mmb_root().unwrap();
                 assert!(
                     QtnStorageEngine::<deterministic::Context>::verify_mmb_inclusion(
                         &b4_mmb_proof,
                         3,
-                        &b4_hdr,
+                        &*b4_rec.simplex_digest,
                         &b4_mmb_root,
                     )
                 );

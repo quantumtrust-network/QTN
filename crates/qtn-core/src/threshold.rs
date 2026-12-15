@@ -526,6 +526,504 @@ pub struct Command {
     pub action: Action,
 }
 
+/// Computes the signature-invariant `"ReadyRoot"` commitment over `(signer_id, &row.headers)`
+/// (`RFC-004` §3.3), allowing `DeliveryReady.signature` to be detached into `SysOpWitnessEntry`
+/// without altering `SigningDecision.ready_root` or `LockSelection` digests.
+pub fn compute_ready_root(ready: &BTreeMap<u32, DeliveryReady>) -> Result<Hash, String> {
+    let rows: Vec<(u32, &Headers)> = ready.iter().map(|(&id, row)| (id, &row.headers)).collect();
+    hash("ReadyRoot", &rows)
+}
+
+/// Computes the vote-signature-invariant `"TestPassed"` receipt proof (`RFC-004` §3.3).
+pub fn compute_test_passed_proof(
+    test: &TestTarget,
+    call_id: u64,
+    h: u64,
+    action: &Action,
+) -> Result<Id, String> {
+    match action {
+        Action::DeliverSigningReceipt { signing: x } => {
+            let open_ids: Vec<u32> = x.open_winner.keys().copied().collect();
+            let ack_ids: Vec<u32> = x.release_ack.keys().copied().collect();
+            Ok(Id::new(hash(
+                "TestPassed",
+                &(
+                    test,
+                    call_id,
+                    h,
+                    0u8,
+                    x.slot,
+                    x.checks_root,
+                    &x.signature,
+                    open_ids,
+                    ack_ids,
+                ),
+            )?))
+        }
+        Action::DeliverVetKdReceipt { derivation: x } => {
+            let witness_ids: Vec<u32> = x.witnesses.keys().copied().collect();
+            Ok(Id::new(hash(
+                "TestPassed",
+                &(
+                    test,
+                    call_id,
+                    h,
+                    1u8,
+                    x.contributions_root,
+                    &x.aggregate,
+                    &x.output_digests,
+                    witness_ids,
+                ),
+            )?))
+        }
+        _ => Err("unexpected action for CommitteeTestPassed proof".into()),
+    }
+}
+
+fn votes_to_sorted_ids(v: &Votes) -> Vec<u32> {
+    v.keys().copied().collect()
+}
+
+fn reattach_votes(ids: &[u32], sigs: &[ByteBuf]) -> Result<Votes, String> {
+    if ids.len() != sigs.len() {
+        return Err("THRESHOLD_WITNESS_MISMATCH: voter_ids length differs from vote_sigs".into());
+    }
+    let mut out = Votes::new();
+    for (&id, sig) in ids.iter().zip(sigs.iter()) {
+        if out.insert(id, sig.clone()).is_some() {
+            return Err("THRESHOLD_WITNESS_MISMATCH: duplicate voter_id in canonical command".into());
+        }
+    }
+    Ok(out)
+}
+
+fn empty_votes_for_ids(ids: &[u32]) -> Votes {
+    ids.iter().map(|&id| (id, ByteBuf::new())).collect()
+}
+
+/// Signature-stripped `TestGrant` stored inside [`CanonicalThresholdCommand`] (`RFC-004` §3.3).
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct CanonicalTestGrant {
+    #[cbor(key = 1)]
+    pub target: TestTarget,
+    #[cbor(key = 2)]
+    pub ciphertext: Option<crate::pq_vetkd::PqVetKdCiphertext>,
+    #[cbor(key = 3)]
+    pub voter_ids: Vec<u32>,
+}
+
+/// Signature-stripped `SigningReceipt` keeping the finalized X.509/CRL `signature` while moving
+/// transient `open_winner` and `release_ack` quorum vote signatures into [`ThresholdActionWitness`].
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct CanonicalSigningReceipt {
+    #[cbor(key = 1)]
+    pub slot: u8,
+    #[cbor(key = 2)]
+    pub checks_root: Id,
+    #[cbor(key = 3)]
+    pub open_winner_ids: Vec<u32>,
+    #[cbor(key = 4)]
+    pub signature: ByteBuf,
+    #[cbor(key = 5)]
+    pub release_ack_ids: Vec<u32>,
+}
+
+/// Signature-stripped `VetKdAggregatedReceipt` keeping `aggregate` and `output_digests` while
+/// moving transient `witnesses` vote signatures into [`ThresholdActionWitness`].
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct CanonicalVetKdReceipt {
+    #[cbor(key = 1)]
+    pub contributions_root: Id,
+    #[cbor(key = 2)]
+    pub aggregate: AggregatedEncryptedVetKdShare,
+    #[cbor(key = 3)]
+    pub witness_ids: Vec<u32>,
+    #[cbor(key = 4)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub output_digests: BTreeMap<u32, Id>,
+}
+
+/// Signature-stripped threshold state-machine action (`RFC-004` §3.3).
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub enum CanonicalThresholdAction {
+    AuthorizeCommitteeSelfTest {
+        #[cbor(key = 9)]
+        grant: CanonicalTestGrant,
+    },
+    BeginSigningAttempt {
+        #[cbor(key = 1)]
+        manifest: Manifest,
+        #[cbor(key = 2)]
+        voter_ids: Vec<u32>,
+    },
+    LockSigningBatch {
+        #[cbor(key = 3)]
+        headers: Headers,
+        #[cbor(key = 4)]
+        ready_headers: BTreeMap<u32, Headers>,
+        #[cbor(key = 2)]
+        voter_ids: Vec<u32>,
+    },
+    RecordBatchRejection {
+        #[cbor(key = 5)]
+        checks_root: Id,
+        #[cbor(key = 2)]
+        voter_ids: Vec<u32>,
+    },
+    AuthorizeVetKdAttempt {
+        #[cbor(key = 6)]
+        signers: Vec<u32>,
+        #[cbor(key = 2)]
+        voter_ids: Vec<u32>,
+    },
+    CloseThresholdAttempt {
+        #[cbor(key = 2)]
+        voter_ids: Vec<u32>,
+    },
+    DeliverSigningReceipt {
+        #[cbor(key = 7)]
+        signing: CanonicalSigningReceipt,
+    },
+    DeliverVetKdReceipt {
+        #[cbor(key = 8)]
+        derivation: CanonicalVetKdReceipt,
+    },
+}
+
+/// Detached transient `ML-DSA-65` vote / ready signatures for a [`CanonicalThresholdCommand`].
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub enum ThresholdActionWitness {
+    VotesOnly {
+        #[cbor(key = 1)]
+        vote_sigs: Vec<ByteBuf>,
+    },
+    LockSigningBatch {
+        #[cbor(key = 1)]
+        vote_sigs: Vec<ByteBuf>,
+        #[cbor(key = 2)]
+        ready_sigs: Vec<ByteBuf>,
+    },
+    DeliverSigningReceipt {
+        #[cbor(key = 3)]
+        open_winner_sigs: Vec<ByteBuf>,
+        #[cbor(key = 4)]
+        release_ack_sigs: Vec<ByteBuf>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct CanonicalThresholdCommand {
+    #[cbor(key = 1)]
+    pub call_id: u64,
+    #[cbor(key = 2)]
+    pub action: CanonicalThresholdAction,
+}
+
+impl Command {
+    pub fn split_witness(&self) -> (CanonicalThresholdCommand, ThresholdActionWitness) {
+        let (action, witness) = match &self.action {
+            Action::AuthorizeCommitteeSelfTest { grant } => (
+                CanonicalThresholdAction::AuthorizeCommitteeSelfTest {
+                    grant: CanonicalTestGrant {
+                        target: grant.target.clone(),
+                        ciphertext: grant.ciphertext.clone(),
+                        voter_ids: votes_to_sorted_ids(&grant.votes),
+                    },
+                },
+                ThresholdActionWitness::VotesOnly {
+                    vote_sigs: grant.votes.values().cloned().collect(),
+                },
+            ),
+            Action::BeginSigningAttempt { manifest, votes } => (
+                CanonicalThresholdAction::BeginSigningAttempt {
+                    manifest: manifest.clone(),
+                    voter_ids: votes_to_sorted_ids(votes),
+                },
+                ThresholdActionWitness::VotesOnly {
+                    vote_sigs: votes.values().cloned().collect(),
+                },
+            ),
+            Action::LockSigningBatch {
+                headers,
+                ready,
+                votes,
+            } => (
+                CanonicalThresholdAction::LockSigningBatch {
+                    headers: headers.clone(),
+                    ready_headers: ready
+                        .iter()
+                        .map(|(&id, row)| (id, row.headers.clone()))
+                        .collect(),
+                    voter_ids: votes_to_sorted_ids(votes),
+                },
+                ThresholdActionWitness::LockSigningBatch {
+                    vote_sigs: votes.values().cloned().collect(),
+                    ready_sigs: ready.values().map(|r| r.signature.clone()).collect(),
+                },
+            ),
+            Action::RecordBatchRejection { checks_root, votes } => (
+                CanonicalThresholdAction::RecordBatchRejection {
+                    checks_root: *checks_root,
+                    voter_ids: votes_to_sorted_ids(votes),
+                },
+                ThresholdActionWitness::VotesOnly {
+                    vote_sigs: votes.values().cloned().collect(),
+                },
+            ),
+            Action::AuthorizeVetKdAttempt { signers, votes } => (
+                CanonicalThresholdAction::AuthorizeVetKdAttempt {
+                    signers: signers.clone(),
+                    voter_ids: votes_to_sorted_ids(votes),
+                },
+                ThresholdActionWitness::VotesOnly {
+                    vote_sigs: votes.values().cloned().collect(),
+                },
+            ),
+            Action::CloseThresholdAttempt { votes } => (
+                CanonicalThresholdAction::CloseThresholdAttempt {
+                    voter_ids: votes_to_sorted_ids(votes),
+                },
+                ThresholdActionWitness::VotesOnly {
+                    vote_sigs: votes.values().cloned().collect(),
+                },
+            ),
+            Action::DeliverSigningReceipt { signing } => (
+                CanonicalThresholdAction::DeliverSigningReceipt {
+                    signing: CanonicalSigningReceipt {
+                        slot: signing.slot,
+                        checks_root: signing.checks_root,
+                        open_winner_ids: votes_to_sorted_ids(&signing.open_winner),
+                        signature: signing.signature.clone(),
+                        release_ack_ids: votes_to_sorted_ids(&signing.release_ack),
+                    },
+                },
+                ThresholdActionWitness::DeliverSigningReceipt {
+                    open_winner_sigs: signing.open_winner.values().cloned().collect(),
+                    release_ack_sigs: signing.release_ack.values().cloned().collect(),
+                },
+            ),
+            Action::DeliverVetKdReceipt { derivation } => (
+                CanonicalThresholdAction::DeliverVetKdReceipt {
+                    derivation: CanonicalVetKdReceipt {
+                        contributions_root: derivation.contributions_root,
+                        aggregate: derivation.aggregate.clone(),
+                        witness_ids: votes_to_sorted_ids(&derivation.witnesses),
+                        output_digests: derivation.output_digests.clone(),
+                    },
+                },
+                ThresholdActionWitness::VotesOnly {
+                    vote_sigs: derivation.witnesses.values().cloned().collect(),
+                },
+            ),
+        };
+        (
+            CanonicalThresholdCommand {
+                call_id: self.call_id,
+                action,
+            },
+            witness,
+        )
+    }
+}
+
+impl CanonicalThresholdCommand {
+    pub fn reattach_witness(&self, w: &ThresholdActionWitness) -> Result<Command, String> {
+        let action = match (&self.action, w) {
+            (
+                CanonicalThresholdAction::AuthorizeCommitteeSelfTest { grant },
+                ThresholdActionWitness::VotesOnly { vote_sigs },
+            ) => Action::AuthorizeCommitteeSelfTest {
+                grant: TestGrant {
+                    target: grant.target.clone(),
+                    ciphertext: grant.ciphertext.clone(),
+                    votes: reattach_votes(&grant.voter_ids, vote_sigs)?,
+                },
+            },
+            (
+                CanonicalThresholdAction::BeginSigningAttempt {
+                    manifest,
+                    voter_ids,
+                },
+                ThresholdActionWitness::VotesOnly { vote_sigs },
+            ) => Action::BeginSigningAttempt {
+                manifest: manifest.clone(),
+                votes: reattach_votes(voter_ids, vote_sigs)?,
+            },
+            (
+                CanonicalThresholdAction::LockSigningBatch {
+                    headers,
+                    ready_headers,
+                    voter_ids,
+                },
+                ThresholdActionWitness::LockSigningBatch {
+                    vote_sigs,
+                    ready_sigs,
+                },
+            ) => {
+                if ready_headers.len() != ready_sigs.len() {
+                    return Err("THRESHOLD_WITNESS_MISMATCH: ready_sigs count mismatch".into());
+                }
+                let ready = ready_headers
+                    .iter()
+                    .zip(ready_sigs.iter())
+                    .map(|((&id, hdrs), sig)| {
+                        (
+                            id,
+                            DeliveryReady {
+                                headers: hdrs.clone(),
+                                signature: sig.clone(),
+                            },
+                        )
+                    })
+                    .collect();
+                Action::LockSigningBatch {
+                    headers: headers.clone(),
+                    ready,
+                    votes: reattach_votes(voter_ids, vote_sigs)?,
+                }
+            }
+            (
+                CanonicalThresholdAction::RecordBatchRejection {
+                    checks_root,
+                    voter_ids,
+                },
+                ThresholdActionWitness::VotesOnly { vote_sigs },
+            ) => Action::RecordBatchRejection {
+                checks_root: *checks_root,
+                votes: reattach_votes(voter_ids, vote_sigs)?,
+            },
+            (
+                CanonicalThresholdAction::AuthorizeVetKdAttempt { signers, voter_ids },
+                ThresholdActionWitness::VotesOnly { vote_sigs },
+            ) => Action::AuthorizeVetKdAttempt {
+                signers: signers.clone(),
+                votes: reattach_votes(voter_ids, vote_sigs)?,
+            },
+            (
+                CanonicalThresholdAction::CloseThresholdAttempt { voter_ids },
+                ThresholdActionWitness::VotesOnly { vote_sigs },
+            ) => Action::CloseThresholdAttempt {
+                votes: reattach_votes(voter_ids, vote_sigs)?,
+            },
+            (
+                CanonicalThresholdAction::DeliverSigningReceipt { signing },
+                ThresholdActionWitness::DeliverSigningReceipt {
+                    open_winner_sigs,
+                    release_ack_sigs,
+                },
+            ) => Action::DeliverSigningReceipt {
+                signing: SigningReceipt {
+                    slot: signing.slot,
+                    checks_root: signing.checks_root,
+                    open_winner: reattach_votes(&signing.open_winner_ids, open_winner_sigs)?,
+                    signature: signing.signature.clone(),
+                    release_ack: reattach_votes(&signing.release_ack_ids, release_ack_sigs)?,
+                },
+            },
+            (
+                CanonicalThresholdAction::DeliverVetKdReceipt { derivation },
+                ThresholdActionWitness::VotesOnly { vote_sigs },
+            ) => Action::DeliverVetKdReceipt {
+                derivation: VetKdAggregatedReceipt {
+                    contributions_root: derivation.contributions_root,
+                    aggregate: derivation.aggregate.clone(),
+                    witnesses: reattach_votes(&derivation.witness_ids, vote_sigs)?,
+                    output_digests: derivation.output_digests.clone(),
+                },
+            },
+            _ => return Err("THRESHOLD_WITNESS_MISMATCH: action/witness variant mismatch".into()),
+        };
+        Ok(Command {
+            call_id: self.call_id,
+            action,
+        })
+    }
+
+    pub fn into_witness_free_command(&self) -> Command {
+        let action = match &self.action {
+            CanonicalThresholdAction::AuthorizeCommitteeSelfTest { grant } => {
+                Action::AuthorizeCommitteeSelfTest {
+                    grant: TestGrant {
+                        target: grant.target.clone(),
+                        ciphertext: grant.ciphertext.clone(),
+                        votes: empty_votes_for_ids(&grant.voter_ids),
+                    },
+                }
+            }
+            CanonicalThresholdAction::BeginSigningAttempt {
+                manifest,
+                voter_ids,
+            } => Action::BeginSigningAttempt {
+                manifest: manifest.clone(),
+                votes: empty_votes_for_ids(voter_ids),
+            },
+            CanonicalThresholdAction::LockSigningBatch {
+                headers,
+                ready_headers,
+                voter_ids,
+            } => Action::LockSigningBatch {
+                headers: headers.clone(),
+                ready: ready_headers
+                    .iter()
+                    .map(|(&id, hdrs)| {
+                        (
+                            id,
+                            DeliveryReady {
+                                headers: hdrs.clone(),
+                                signature: ByteBuf::new(),
+                            },
+                        )
+                    })
+                    .collect(),
+                votes: empty_votes_for_ids(voter_ids),
+            },
+            CanonicalThresholdAction::RecordBatchRejection {
+                checks_root,
+                voter_ids,
+            } => Action::RecordBatchRejection {
+                checks_root: *checks_root,
+                votes: empty_votes_for_ids(voter_ids),
+            },
+            CanonicalThresholdAction::AuthorizeVetKdAttempt { signers, voter_ids } => {
+                Action::AuthorizeVetKdAttempt {
+                    signers: signers.clone(),
+                    votes: empty_votes_for_ids(voter_ids),
+                }
+            }
+            CanonicalThresholdAction::CloseThresholdAttempt { voter_ids } => {
+                Action::CloseThresholdAttempt {
+                    votes: empty_votes_for_ids(voter_ids),
+                }
+            }
+            CanonicalThresholdAction::DeliverSigningReceipt { signing } => {
+                Action::DeliverSigningReceipt {
+                    signing: SigningReceipt {
+                        slot: signing.slot,
+                        checks_root: signing.checks_root,
+                        open_winner: empty_votes_for_ids(&signing.open_winner_ids),
+                        signature: signing.signature.clone(),
+                        release_ack: empty_votes_for_ids(&signing.release_ack_ids),
+                    },
+                }
+            }
+            CanonicalThresholdAction::DeliverVetKdReceipt { derivation } => {
+                Action::DeliverVetKdReceipt {
+                    derivation: VetKdAggregatedReceipt {
+                        contributions_root: derivation.contributions_root,
+                        aggregate: derivation.aggregate.clone(),
+                        witnesses: empty_votes_for_ids(&derivation.witness_ids),
+                        output_digests: derivation.output_digests.clone(),
+                    },
+                }
+            }
+        };
+        Command {
+            call_id: self.call_id,
+            action,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct GatewayOrder {
     #[cbor(key = 1)]
@@ -607,6 +1105,18 @@ impl Roster<'_> {
         allowed: Option<&[u32]>,
         all: bool,
     ) -> Result<(), String> {
+        self.check_with_mode(domain, digest, votes, allowed, all, false)
+    }
+
+    pub(crate) fn check_with_mode(
+        &self,
+        domain: &str,
+        digest: Hash,
+        votes: &Votes,
+        allowed: Option<&[u32]>,
+        all: bool,
+        witness_free: bool,
+    ) -> Result<(), String> {
         if votes.len() < self.state.threshold
             || (all && allowed.is_none_or(|a| a.len() != votes.len()))
         {
@@ -616,7 +1126,10 @@ impl Roster<'_> {
             if allowed.is_some_and(|a| !a.contains(&i)) {
                 return Err("ineligible vote".into());
             }
-            verify_threshold_vote(i, domain, &digest, sig, self.member(i)?)?;
+            let pk = self.member(i)?;
+            if !witness_free {
+                verify_threshold_vote(i, domain, &digest, sig, pk)?;
+            }
         }
         Ok(())
     }
@@ -1159,7 +1672,7 @@ impl SigningAttempt {
                 &self.batch,
                 headers,
                 ready.keys().copied().collect::<Vec<_>>(),
-                Id::new(hash("ReadyRoot", &ready)?),
+                Id::new(compute_ready_root(ready)?),
             ),
         )
     }
@@ -1293,6 +1806,20 @@ impl PendingSyscallEntry {
         action: &Action,
         crl_tbs: Option<&[u8]>,
     ) -> Result<Option<Receipt>, String> {
+        self.advance_with_mode(h, call, r, usage, action, crl_tbs, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn advance_with_mode(
+        &mut self,
+        h: u64,
+        call: &Call,
+        r: &Roster<'_>,
+        usage: &mut Accounting,
+        action: &Action,
+        crl_tbs: Option<&[u8]>,
+        witness_free: bool,
+    ) -> Result<Option<Receipt>, String> {
         let c = &self.context;
         if h <= c.enqueued_height
             || h > c.expires_at_height
@@ -1337,12 +1864,13 @@ impl PendingSyscallEntry {
                 let pairs = r.pair_root()?;
                 let a = self.authorization(r, &(signers, pairs))?;
                 r.group(signers, true)?;
-                r.check(
+                r.check_with_mode(
                     "AuthorizeVetKdAttempt",
                     *a.authorization_id,
                     votes,
                     None,
                     false,
+                    witness_free,
                 )?;
                 let exec_epoch = a.exec_epoch;
                 let slot_id = *usage.vetkd_epoch_used.get(&exec_epoch).unwrap_or(&0);
@@ -1391,12 +1919,13 @@ impl PendingSyscallEntry {
                 }
                 let a = self.authorization(r, m)?;
                 r.group(&m.holders, false)?;
-                r.check(
+                r.check_with_mode(
                     "BeginSigningAttempt",
                     *a.authorization_id,
                     votes,
                     Some(&m.holders),
                     false,
+                    witness_free,
                 )?;
                 let slots = batch_slots(c.key_slot.tag_byte(), m.width, 0)?;
                 let root = ByteArray::new(hash(
@@ -1448,12 +1977,13 @@ impl PendingSyscallEntry {
                 {
                     return Err("incompatible participant set".into());
                 }
-                r.check(
+                r.check_with_mode(
                     "LockSelection",
                     s.selection_digest(headers, ready)?,
                     votes,
                     Some(&participants),
                     true,
+                    witness_free,
                 )?;
                 for (&id, row) in ready {
                     if row.headers.keys().any(|i| !s.manifest.holders.contains(i))
@@ -1461,14 +1991,17 @@ impl PendingSyscallEntry {
                     {
                         return Err("header coverage mismatch".into());
                     }
-                    let digest = hash("DeliveryReady", &(&s.batch, id, &row.headers))?;
-                    verify_threshold_vote(
-                        id,
-                        "DeliveryReady",
-                        &digest,
-                        &row.signature,
-                        r.member(id)?,
-                    )?;
+                    let pk = r.member(id)?;
+                    if !witness_free {
+                        let digest = hash("DeliveryReady", &(&s.batch, id, &row.headers))?;
+                        verify_threshold_vote(
+                            id,
+                            "DeliveryReady",
+                            &digest,
+                            &row.signature,
+                            pk,
+                        )?;
+                    }
                 }
                 s.senders = senders.clone();
                 s.participants = participants.clone();
@@ -1477,7 +2010,7 @@ impl PendingSyscallEntry {
                     senders,
                     participants,
                     headers: headers.clone(),
-                    ready_root: ByteArray::new(hash("ReadyRoot", &ready)?),
+                    ready_root: ByteArray::new(compute_ready_root(ready)?),
                     previous_result_digest: self.previous,
                 });
             }
@@ -1486,7 +2019,14 @@ impl PendingSyscallEntry {
                 let d = s.lock.as_ref().ok_or("unlocked batch")?;
                 r.group(&d.senders, true)?;
                 let result = hash("BatchRejected", &(d, checks_root))?;
-                r.check("BatchRejected", result, votes, Some(&s.participants), true)?;
+                r.check_with_mode(
+                    "BatchRejected",
+                    result,
+                    votes,
+                    Some(&s.participants),
+                    true,
+                    witness_free,
+                )?;
                 self.previous = ByteArray::new(result);
                 s.lock = None;
                 if h >= c.expires_at_height.min(self.valid_through) || s.batch.is_last() {
@@ -1503,12 +2043,13 @@ impl PendingSyscallEntry {
                 }
             }
             Action::CloseThresholdAttempt { votes } => {
-                r.check(
+                r.check_with_mode(
                     "CloseThresholdAttempt",
                     hash("CloseThresholdAttempt", &self)?,
                     votes,
                     None,
                     false,
+                    witness_free,
                 )?;
                 self.close()?;
             }
@@ -1521,12 +2062,13 @@ impl PendingSyscallEntry {
                 }
                 let decision = ByteArray::new(hash("SigningDecision", d)?);
                 let open = hash("OpenWinner", &(decision, x.slot, x.checks_root))?;
-                r.check(
+                r.check_with_mode(
                     "OpenWinner",
                     open,
                     &x.open_winner,
                     Some(&s.participants),
                     true,
+                    witness_free,
                 )?;
                 let Call::ThresholdX509Sign {
                     serial_be, tbs_der, ..
@@ -1564,18 +2106,19 @@ impl PendingSyscallEntry {
                         Bytes::new(&Sha256::digest(sig)),
                     ),
                 )?;
-                r.check(
+                r.check_with_mode(
                     "ReleaseAck",
                     ack,
                     &x.release_ack,
                     Some(&s.participants),
                     false,
+                    witness_free,
                 )?;
                 if let Some(test) = &self.self_test {
                     return Ok(Some(Receipt::CommitteeTestPassed {
                         call_id: c.call_id,
                         completed_height: h,
-                        proof: Id::new(hash("TestPassed", &(test, c.call_id, h, action))?),
+                        proof: compute_test_passed_proof(test, c.call_id, h, action)?,
                     }));
                 }
                 if let Some(crl) = &self.crl {
@@ -1633,7 +2176,14 @@ impl PendingSyscallEntry {
                     "VetKdAggregatedReceipt",
                     &(d, x.contributions_root, &x.output_digests, &x.aggregate),
                 )?;
-                r.check("VetKdAggregatedReceipt", result, &x.witnesses, None, false)?;
+                r.check_with_mode(
+                    "VetKdAggregatedReceipt",
+                    result,
+                    &x.witnesses,
+                    None,
+                    false,
+                    witness_free,
+                )?;
                 return Ok(Some(Receipt::VetKdDerived {
                     call_id: c.call_id,
                     completed_height: h,

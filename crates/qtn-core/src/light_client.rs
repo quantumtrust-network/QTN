@@ -10,6 +10,10 @@
 //! 4. the 43-of-64 fast-plane `BlockFinality` signature over `(height, block_state_root)` verifies
 //!    under the consensus public key.
 
+use crate::block::{
+    verify_tx_inclusion_proof, CanonicalTxEntry, CanonicalTxPayload, L1LandmarkAuthProof,
+    L1LandmarkRecord, SimplexAncestryProof, SimplexHeader, SIMPLEX_HEADER_VERSION,
+};
 use crate::chain_kernel::{
     bft_quorum, derive_onchain_randomness, derive_strong_beacon_round_randomness, AccountId,
     AccountState, FinalizedPublicBlock, SignedPasskeyTx, StateRootInputs, SystemPrimitivePayload,
@@ -18,7 +22,7 @@ use crate::committee::{
     qtn_mldsa65_namespaced_payload, QTN_COMMONWARE_MLDSA65_CTX, QTN_SIMPLEX_BASE_NAMESPACE,
 };
 use crate::fast_plane::{ConsensusBlockSignature, ConsensusPublicKey, ConsensusPurpose};
-use crate::mtc_plants::Hash256;
+use crate::mtc_plants::{evaluate_subtree_inclusion_proof, Hash256};
 use crate::ring::{ct_eq_bytes, PK_BYTES, SIG_BYTES};
 use crate::state_delta::{
     acct_state_key, beacon_round_state_key, decode_state_db_entry, encode_acct_value,
@@ -29,7 +33,7 @@ use crate::system_ops::SystemOp;
 use cbor2::Cbor;
 use fips204::ml_dsa_65;
 use fips204::traits::{SerDes, Verifier as FipsVerifier};
-use serde_bytes::ByteArray;
+use serde_bytes::{ByteArray, ByteBuf};
 use serde_json::Value;
 use sha2::Sha256;
 use std::collections::BTreeSet;
@@ -371,10 +375,60 @@ fn encode_commonware_varint_u64(mut val: u64, out: &mut Vec<u8>) {
     out.push(val as u8);
 }
 
+enum VerifiedSimplexTarget {
+    Header(SimplexHeader),
+    LegacyBlock(PortableSimplexBlock),
+}
+
+impl VerifiedSimplexTarget {
+    fn height(&self) -> u64 {
+        match self {
+            Self::Header(h) => h.height,
+            Self::LegacyBlock(b) => b.height,
+        }
+    }
+    fn timestamp_unix_ms(&self) -> u64 {
+        match self {
+            Self::Header(h) => h.timestamp_unix_ms,
+            Self::LegacyBlock(b) => b.timestamp_unix_ms,
+        }
+    }
+    fn block_entropy(&self) -> Hash256 {
+        match self {
+            Self::Header(h) => *h.block_entropy,
+            Self::LegacyBlock(b) => *b.block_entropy,
+        }
+    }
+    fn latest_strong_beacon(&self) -> Hash256 {
+        match self {
+            Self::Header(h) => *h.latest_strong_beacon,
+            Self::LegacyBlock(b) => *b.latest_strong_beacon,
+        }
+    }
+    fn latest_strong_beacon_round(&self) -> u64 {
+        match self {
+            Self::Header(h) => h.latest_strong_beacon_round,
+            Self::LegacyBlock(b) => b.latest_strong_beacon_round,
+        }
+    }
+    fn settled_strong_beacon(&self) -> Option<&StrongBeaconRecord> {
+        match self {
+            Self::Header(h) => h.settled_strong_beacon.as_ref(),
+            Self::LegacyBlock(b) => b.settled_strong_beacon.as_ref(),
+        }
+    }
+    fn block_state_root(&self) -> Hash256 {
+        match self {
+            Self::Header(h) => *h.block_state_root,
+            Self::LegacyBlock(b) => *b.expected_block_state_root,
+        }
+    }
+}
+
 fn verify_simplex_mldsa65_finality(
     bundle: &Value,
     pinned_consensus_pk_digest: Option<&Hash256>,
-) -> Result<(String, PortableSimplexBlock, u64, Hash256, bool), String> {
+) -> Result<(String, VerifiedSimplexTarget, u64, Hash256, bool), String> {
     let chain_id = bundle
         .get("chainId")
         .or_else(|| bundle.get("chain_id"))
@@ -424,66 +478,117 @@ fn verify_simplex_mldsa65_finality(
         }
     }
 
-    let raw_target = hex::decode(
-        bundle
-            .get("simplexBlockCborHex")
-            .or_else(|| bundle.get("simplex_block_cbor_hex"))
+    let (target, certified_epoch, certified_view, certified_parent_view, certified_height, certified_digest) =
+        if let Some(hdr_hex_str) = bundle
+            .get("simplexHeaderCborHex")
+            .or_else(|| bundle.get("simplex_header_cbor_hex"))
             .and_then(Value::as_str)
-            .ok_or("SIMPLEX_PROOF_MALFORMED: missing simplexBlockCborHex")?,
-    )
-    .map_err(|e| format!("SIMPLEX_PROOF_MALFORMED: simplexBlockCborHex hex: {e}"))?;
-    let target_block: PortableSimplexBlock = cbor2::from_slice(&raw_target)
-        .map_err(|e| format!("SIMPLEX_PROOF_MALFORMED: simplexBlockCborHex CBOR: {e}"))?;
-    if target_block.chain_id != chain_id {
-        return Err(
-            "SIMPLEX_PROOF_INVALID: target block committed chain_id mismatches bundle chainId"
-                .into(),
-        );
-    }
-    let mut prev_digest = PortableSimplexBlock::digest_of_raw_cbor(&raw_target);
-    if !raw_pks.iter().any(|pk| ct_eq_bytes(pk, &*target_block.proposer_pk)) {
-        return Err("SIMPLEX_PROOF_INVALID: target block proposer_pk not in validator set".into());
-    }
-    if target_block.view <= target_block.parent_view {
-        return Err("SIMPLEX_PROOF_INVALID: target block view <= parent_view".into());
-    }
-
-    let mut certified_block = target_block.clone();
-    let mut certified_digest = prev_digest;
-    if let Some(chain_arr) = bundle
-        .get("ancestorChainCborHex")
-        .or_else(|| bundle.get("ancestor_chain_cbor_hex"))
-        .and_then(Value::as_array)
-    {
-        if chain_arr.len() > 64 {
-            return Err("SIMPLEX_PROOF_MALFORMED: ancestorChainCborHex exceeds limit 64".into());
-        }
-        for (i, item) in chain_arr.iter().enumerate() {
-            let raw_next = hex::decode(
-                item.as_str()
-                    .ok_or("SIMPLEX_PROOF_MALFORMED: ancestor block must be hex string")?,
-            )
-            .map_err(|e| format!("SIMPLEX_PROOF_MALFORMED: ancestor[{i}] hex: {e}"))?;
-            let next: PortableSimplexBlock = cbor2::from_slice(&raw_next)
-                .map_err(|e| format!("SIMPLEX_PROOF_MALFORMED: ancestor[{i}] CBOR: {e}"))?;
-            if next.chain_id != chain_id
-                || next.epoch != certified_block.epoch
-                || next.view <= certified_block.view
-                || next.parent_view != certified_block.view
-                || certified_block.height.checked_add(1) != Some(next.height)
-                || next.timestamp_unix_ms <= certified_block.timestamp_unix_ms
-                || !ct_eq_bytes(&*next.parent_digest, &prev_digest)
-                || !raw_pks.iter().any(|pk| ct_eq_bytes(pk, &*next.proposer_pk))
-            {
-                return Err(format!(
-                    "SIMPLEX_PROOF_INVALID: broken ancestry link at suffix index {i}"
-                ));
+        {
+            let raw_hdr = hex::decode(hdr_hex_str)
+                .map_err(|e| format!("SIMPLEX_PROOF_MALFORMED: simplexHeaderCborHex hex: {e}"))?;
+            let target_hdr: SimplexHeader = cbor2::from_slice(&raw_hdr)
+                .map_err(|e| format!("SIMPLEX_PROOF_MALFORMED: simplexHeaderCborHex CBOR: {e}"))?;
+            if target_hdr.version != SIMPLEX_HEADER_VERSION || target_hdr.chain_id != chain_id {
+                return Err(
+                    "SIMPLEX_PROOF_INVALID: SimplexHeader version or chain_id mismatch".into(),
+                );
             }
-            prev_digest = PortableSimplexBlock::digest_of_raw_cbor(&raw_next);
-            certified_block = next;
-            certified_digest = prev_digest;
-        }
-    }
+            if (target_hdr.proposer_validator_idx as usize) >= raw_pks.len() {
+                return Err(
+                    "SIMPLEX_PROOF_INVALID: target proposer_validator_idx out of bounds".into(),
+                );
+            }
+            if target_hdr.view <= target_hdr.parent_view {
+                return Err("SIMPLEX_PROOF_INVALID: target header view <= parent_view".into());
+            }
+            let target_digest = SimplexHeader::digest_of_raw_cbor(&raw_hdr);
+            if let Some(anc_hex_str) = bundle
+                .get("ancestryProofCborHex")
+                .or_else(|| bundle.get("ancestry_proof_cbor_hex"))
+                .and_then(Value::as_str)
+            {
+                let raw_anc = hex::decode(anc_hex_str).map_err(|e| {
+                    format!("SIMPLEX_PROOF_MALFORMED: ancestryProofCborHex hex: {e}")
+                })?;
+                let anc: SimplexAncestryProof = cbor2::from_slice(&raw_anc).map_err(|e| {
+                    format!("SIMPLEX_PROOF_MALFORMED: ancestryProofCborHex CBOR: {e}")
+                })?;
+                if (anc.certified_header.proposer_validator_idx as usize) >= raw_pks.len()
+                    || anc.certified_header.view <= anc.certified_header.parent_view
+                {
+                    return Err(
+                        "SIMPLEX_PROOF_INVALID: certified header proposer/view invalid".into(),
+                    );
+                }
+                anc.verify_target(&target_hdr)
+                    .map_err(|e| format!("SIMPLEX_PROOF_INVALID: {e}"))?;
+                let cert_d = anc.certified_header.simplex_digest();
+                let ch = &anc.certified_header;
+                (
+                    VerifiedSimplexTarget::Header(target_hdr),
+                    ch.epoch,
+                    ch.view,
+                    ch.parent_view,
+                    ch.height,
+                    cert_d,
+                )
+            } else {
+                let (ep, vw, pvw, ht) = (
+                    target_hdr.epoch,
+                    target_hdr.view,
+                    target_hdr.parent_view,
+                    target_hdr.height,
+                );
+                (
+                    VerifiedSimplexTarget::Header(target_hdr),
+                    ep,
+                    vw,
+                    pvw,
+                    ht,
+                    target_digest,
+                )
+            }
+        } else {
+            let raw_target = hex::decode(
+                bundle
+                    .get("simplexBlockCborHex")
+                    .or_else(|| bundle.get("simplex_block_cbor_hex"))
+                    .and_then(Value::as_str)
+                    .ok_or("SIMPLEX_PROOF_MALFORMED: missing simplexHeaderCborHex / simplexBlockCborHex")?,
+            )
+            .map_err(|e| format!("SIMPLEX_PROOF_MALFORMED: simplexBlockCborHex hex: {e}"))?;
+            let target_block: PortableSimplexBlock = cbor2::from_slice(&raw_target)
+                .map_err(|e| format!("SIMPLEX_PROOF_MALFORMED: simplexBlockCborHex CBOR: {e}"))?;
+            if target_block.chain_id != chain_id {
+                return Err(
+                    "SIMPLEX_PROOF_INVALID: target block committed chain_id mismatches bundle chainId"
+                        .into(),
+                );
+            }
+            let prev_digest = PortableSimplexBlock::digest_of_raw_cbor(&raw_target);
+            if !raw_pks.iter().any(|pk| ct_eq_bytes(pk, &*target_block.proposer_pk)) {
+                return Err(
+                    "SIMPLEX_PROOF_INVALID: target block proposer_pk not in validator set".into(),
+                );
+            }
+            if target_block.view <= target_block.parent_view {
+                return Err("SIMPLEX_PROOF_INVALID: target block view <= parent_view".into());
+            }
+            let (ep, vw, pvw, ht) = (
+                target_block.epoch,
+                target_block.view,
+                target_block.parent_view,
+                target_block.height,
+            );
+            (
+                VerifiedSimplexTarget::LegacyBlock(target_block),
+                ep,
+                vw,
+                pvw,
+                ht,
+                prev_digest,
+            )
+        };
 
     let base_ns = match bundle
         .get("simplexNamespaceHex")
@@ -497,9 +602,9 @@ fn verify_simplex_mldsa65_finality(
     let mut finalize_ns = base_ns;
     finalize_ns.extend_from_slice(b"_FINALIZE");
     let mut msg = Vec::with_capacity(64);
-    encode_commonware_varint_u64(certified_block.epoch, &mut msg);
-    encode_commonware_varint_u64(certified_block.view, &mut msg);
-    encode_commonware_varint_u64(certified_block.parent_view, &mut msg);
+    encode_commonware_varint_u64(certified_epoch, &mut msg);
+    encode_commonware_varint_u64(certified_view, &mut msg);
+    encode_commonware_varint_u64(certified_parent_view, &mut msg);
     msg.extend_from_slice(&certified_digest);
     let payload = qtn_mldsa65_namespaced_payload(&finalize_ns, &msg);
 
@@ -555,8 +660,8 @@ fn verify_simplex_mldsa65_finality(
 
     Ok((
         chain_id,
-        target_block,
-        certified_block.height,
+        target,
+        certified_height,
         validator_set_digest,
         pinned_consensus_pk_digest.is_some(),
     ))
@@ -628,20 +733,23 @@ pub fn verify_randomness_beacon_proof_json(
         .and_then(Value::as_str)
         .unwrap_or("standalone-v8");
 
-    if proof_format == "simplex-mldsa65-v1"
+    if matches!(proof_format, "simplex-mldsa65" | "simplex-mldsa65-v1")
         || bundle.get("validatorPublicKeysHex").is_some()
         || bundle.get("validator_public_keys_hex").is_some()
     {
-        let (chain_id, target_block, certified_height, consensus_pk_digest, consensus_pk_pinned) =
+        let (chain_id, target, certified_height, consensus_pk_digest, consensus_pk_pinned) =
             verify_simplex_mldsa65_finality(bundle, pinned_consensus_pk_digest)?;
-        let block_state_root = *target_block.expected_block_state_root;
-        let state_root = bundle
-            .get("state_root_hex")
-            .or_else(|| bundle.get("stateRootHex"))
-            .and_then(Value::as_str)
-            .and_then(|s| hex::decode(s).ok())
-            .and_then(|b| <[u8; 32]>::try_from(b).ok())
-            .unwrap_or([0u8; 32]);
+        let block_state_root = target.block_state_root();
+        let state_root = match &target {
+            VerifiedSimplexTarget::Header(h) => *h.state_root,
+            VerifiedSimplexTarget::LegacyBlock(_) => bundle
+                .get("state_root_hex")
+                .or_else(|| bundle.get("stateRootHex"))
+                .and_then(Value::as_str)
+                .and_then(|s| hex::decode(s).ok())
+                .and_then(|b| <[u8; 32]>::try_from(b).ok())
+                .unwrap_or([0u8; 32]),
+        };
         let (
             target_height,
             target_ts_ms,
@@ -653,11 +761,11 @@ pub fn verify_randomness_beacon_proof_json(
             min_contributors,
         ) = match beacon_kind.as_str() {
             "latest" | "height" => {
-                let fast = *target_block.block_entropy;
-                let strong = *target_block.latest_strong_beacon;
-                let round = target_block.latest_strong_beacon_round;
+                let fast = target.block_entropy();
+                let strong = target.latest_strong_beacon();
+                let round = target.latest_strong_beacon_round();
                 if let Some(h) = bundle.get("height").and_then(Value::as_u64) {
-                    if h != target_block.height {
+                    if h != target.height() {
                         return Err(
                             "BEACON_PROOF_INVALID: height mismatches finalized Simplex block".into(),
                         );
@@ -668,7 +776,7 @@ pub fn verify_randomness_beacon_proof_json(
                     .or_else(|| bundle.get("timestamp_unix_ms"))
                     .and_then(Value::as_u64)
                 {
-                    if ts != target_block.timestamp_unix_ms {
+                    if ts != target.timestamp_unix_ms() {
                         return Err(
                             "BEACON_PROOF_INVALID: timestamp mismatches finalized Simplex block"
                                 .into(),
@@ -720,8 +828,8 @@ pub fn verify_randomness_beacon_proof_json(
                     }
                 }
                 (
-                    target_block.height,
-                    target_block.timestamp_unix_ms,
+                    target.height(),
+                    target.timestamp_unix_ms(),
                     fast,
                     strong,
                     round,
@@ -731,7 +839,7 @@ pub fn verify_randomness_beacon_proof_json(
                 )
             }
             "round" => {
-                let sb = target_block.settled_strong_beacon.as_ref().ok_or(
+                let sb = target.settled_strong_beacon().ok_or(
                     "BEACON_PROOF_INVALID: finalized Simplex block does not carry settled_strong_beacon",
                 )?;
                 let round = bundle
@@ -740,8 +848,8 @@ pub fn verify_randomness_beacon_proof_json(
                     .and_then(Value::as_u64)
                     .unwrap_or(sb.round);
                 if sb.round != round
-                    || sb.resolved_height != target_block.height
-                    || sb.resolved_timestamp_unix_ms != target_block.timestamp_unix_ms
+                    || sb.resolved_height != target.height()
+                    || sb.resolved_timestamp_unix_ms != target.timestamp_unix_ms()
                 {
                     return Err(
                         "BEACON_PROOF_INVALID: settled StrongBeaconRecord mismatches finalized Simplex block"
@@ -767,7 +875,7 @@ pub fn verify_randomness_beacon_proof_json(
                 (
                     sb.resolved_height,
                     sb.resolved_timestamp_unix_ms,
-                    *target_block.block_entropy,
+                    target.block_entropy(),
                     *sb.beacon_output,
                     sb.round,
                     sb.weak,
@@ -1134,57 +1242,112 @@ pub fn verify_timestamp_token_json(
         .and_then(Value::as_str)
         .unwrap_or("standalone-v8");
 
-    if proof_format == "simplex-mldsa65-v1"
+    if matches!(proof_format, "simplex-mldsa65" | "simplex-mldsa65-v1")
         || bundle.get("validatorPublicKeysHex").is_some()
         || bundle.get("validator_public_keys_hex").is_some()
     {
-        let (chain_id, target_block, certified_height, consensus_pk_digest, consensus_pk_pinned) =
+        let (chain_id, target, certified_height, consensus_pk_digest, consensus_pk_pinned) =
             verify_simplex_mldsa65_finality(bundle, pinned_consensus_pk_digest)?;
-        if target_block.height != anchored_height
-            || target_block.timestamp_unix_ms != anchored_timestamp_unix_ms
-            || !ct_eq_bytes(&*target_block.block_entropy, &fast_beacon)
-            || !ct_eq_bytes(&*target_block.latest_strong_beacon, &latest_strong_beacon)
+        if target.height() != anchored_height
+            || target.timestamp_unix_ms() != anchored_timestamp_unix_ms
+            || !ct_eq_bytes(&target.block_entropy(), &fast_beacon)
+            || !ct_eq_bytes(&target.latest_strong_beacon(), &latest_strong_beacon)
         {
             return Err(
                 "TSA_TOKEN_INVALID: token height/timestamp/beacons mismatch finalized Simplex anchoring block"
                     .into(),
             );
         }
-        let anchored_in_txs = target_block.txs.iter().any(|tx| {
-            tx.sender == submitter
-                && matches!(
-                    &tx.payload,
-                    SystemPrimitivePayload::AnchorTimestampDigest { digest: d }
-                        if ct_eq_bytes(&**d, &digest)
+        let state_root = match &target {
+            VerifiedSimplexTarget::Header(hdr) => {
+                let ord = bundle
+                    .get("tsaTxOrdinal")
+                    .or_else(|| bundle.get("tsa_tx_ordinal"))
+                    .and_then(Value::as_u64)
+                    .ok_or("TSA_TOKEN_MALFORMED: missing tsaTxOrdinal")?;
+                let raw_entry = hex::decode(
+                    bundle
+                        .get("tsaTxEntryCborHex")
+                        .or_else(|| bundle.get("tsa_tx_entry_cbor_hex"))
+                        .and_then(Value::as_str)
+                        .ok_or("TSA_TOKEN_MALFORMED: missing tsaTxEntryCborHex")?,
                 )
-        });
-        let anchored_in_sysops = target_block.system_ops.iter().any(|op| {
-            matches!(
-                op,
-                SystemOp::AnchorTimestampDigest {
-                    digest: d,
-                    height,
-                    timestamp_unix_ms,
-                    owner,
-                } if ct_eq_bytes(&**d, &digest)
-                    && *owner == submitter
-                    && *height == target_block.height
-                    && *timestamp_unix_ms == target_block.timestamp_unix_ms
-            )
-        });
-        if !anchored_in_txs && !anchored_in_sysops {
-            return Err(
-                "TSA_TOKEN_INVALID: finalized Simplex block does not contain matching AnchorTimestampDigest"
-                    .into(),
-            );
-        }
-        let state_root = bundle
-            .get("state_root_hex")
-            .or_else(|| bundle.get("stateRootHex"))
-            .and_then(Value::as_str)
-            .and_then(|s| hex::decode(s).ok())
-            .and_then(|b| <[u8; 32]>::try_from(b).ok())
-            .unwrap_or([0u8; 32]);
+                .map_err(|e| format!("TSA_TOKEN_MALFORMED: tsaTxEntryCborHex hex: {e}"))?;
+                let entry: CanonicalTxEntry = cbor2::from_slice(&raw_entry)
+                    .map_err(|e| format!("TSA_TOKEN_MALFORMED: tsaTxEntryCborHex CBOR: {e}"))?;
+                entry
+                    .payload
+                    .validate_canonical()
+                    .map_err(|e| format!("TSA_TOKEN_INVALID: {e}"))?;
+                let ok_payload = entry.sender == submitter
+                    && entry.chain_id == chain_id
+                    && matches!(
+                        &entry.payload,
+                        CanonicalTxPayload::Standard {
+                            payload: SystemPrimitivePayload::AnchorTimestampDigest { digest: d }
+                        } if ct_eq_bytes(&**d, &digest)
+                    );
+                if !ok_payload {
+                    return Err(
+                        "TSA_TOKEN_INVALID: tsaTxEntryCborHex does not match submitter/digest"
+                            .into(),
+                    );
+                }
+                let inc_proof = hex::decode(
+                    bundle
+                        .get("tsaTxInclusionProofHex")
+                        .or_else(|| bundle.get("tsa_tx_inclusion_proof_hex"))
+                        .and_then(Value::as_str)
+                        .ok_or("TSA_TOKEN_MALFORMED: missing tsaTxInclusionProofHex")?,
+                )
+                .map_err(|e| format!("TSA_TOKEN_MALFORMED: tsaTxInclusionProofHex hex: {e}"))?;
+                verify_tx_inclusion_proof(
+                    &*hdr.tx_subtree_root,
+                    hdr.tx_count as u64,
+                    ord,
+                    &entry.tx_id(),
+                    &inc_proof,
+                )?;
+                *hdr.state_root
+            }
+            VerifiedSimplexTarget::LegacyBlock(target_block) => {
+                let anchored_in_txs = target_block.txs.iter().any(|tx| {
+                    tx.sender == submitter
+                        && matches!(
+                            &tx.payload,
+                            SystemPrimitivePayload::AnchorTimestampDigest { digest: d }
+                                if ct_eq_bytes(&**d, &digest)
+                        )
+                });
+                let anchored_in_sysops = target_block.system_ops.iter().any(|op| {
+                    matches!(
+                        op,
+                        SystemOp::AnchorTimestampDigest {
+                            digest: d,
+                            height,
+                            timestamp_unix_ms,
+                            owner,
+                        } if ct_eq_bytes(&**d, &digest)
+                            && *owner == submitter
+                            && *height == target_block.height
+                            && *timestamp_unix_ms == target_block.timestamp_unix_ms
+                    )
+                });
+                if !anchored_in_txs && !anchored_in_sysops {
+                    return Err(
+                        "TSA_TOKEN_INVALID: finalized Simplex block does not contain matching AnchorTimestampDigest"
+                            .into(),
+                    );
+                }
+                bundle
+                    .get("state_root_hex")
+                    .or_else(|| bundle.get("stateRootHex"))
+                    .and_then(Value::as_str)
+                    .and_then(|s| hex::decode(s).ok())
+                    .and_then(|b| <[u8; 32]>::try_from(b).ok())
+                    .unwrap_or([0u8; 32])
+            }
+        };
         return Ok(VerifiedTimestampToken {
             digest,
             submitter,
@@ -1195,7 +1358,7 @@ pub fn verify_timestamp_token_json(
             chain_id,
             proven_at_height: certified_height,
             state_root,
-            block_state_root: *target_block.expected_block_state_root,
+            block_state_root: target.block_state_root(),
             consensus_pk_digest,
             consensus_pk_pinned,
         });
@@ -1274,4 +1437,612 @@ pub fn verify_timestamp_token_json(
         consensus_pk_digest,
         consensus_pk_pinned,
     })
+}
+
+// =========================================================================
+// Wave L1-3 (`RFC-004` §4.2): Three-Tier Offline Proof Envelopes (`Accept: application/cbor`)
+//   1. `"simplex-landmark"` — `0` signatures, `0` STARKs, `~1.0–1.3 KB` CBOR, `< 5 µs` verify!
+//   2. `"simplex-stark"`    — `1` 58-query Proven Johnson-Bound `FinalityAggregateAir` STARK (`< 8 ms`).
+//   3. `"simplex-mldsa65"`  — `43` attributable `ML-DSA-65` sigs (supports pinned validator set, `0 B` PK list).
+// =========================================================================
+
+/// Client-cached `80 B` trusted L1 Landmark anchor (`GET /chain/tlog/landmarks`).
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct TrustedLandmarkAnchor {
+    #[cbor(key = 1)]
+    pub chain_id: String,
+    #[cbor(key = 2)]
+    pub landmark_id: u64,
+    #[cbor(key = 3)]
+    pub tree_size: u64,
+    #[cbor(key = 4)]
+    pub post_header_log_root: ByteArray<32>,
+}
+
+impl TrustedLandmarkAnchor {
+    /// Verifies in `< 5 µs` (`0` signatures!) that `target_header` (`1 <= H <= tree_size`) is
+    /// committed inside `self.post_header_log_root`.
+    pub fn verify_target_header(
+        &self,
+        target_header: &SimplexHeader,
+        inclusion_proof: &[u8],
+    ) -> Result<(), String> {
+        if target_header.version != SIMPLEX_HEADER_VERSION {
+            return Err("SIMPLEX_LANDMARK_UNSUPPORTED_HEADER_VERSION".into());
+        }
+        if target_header.chain_id != self.chain_id {
+            return Err("SIMPLEX_LANDMARK_CHAIN_ID_MISMATCH".into());
+        }
+        if target_header.height == 0 || target_header.height > self.tree_size {
+            return Err("SIMPLEX_LANDMARK_TARGET_HEIGHT_OUT_OF_RANGE".into());
+        }
+        let root = evaluate_subtree_inclusion_proof(
+            0,
+            self.tree_size,
+            target_header.height - 1,
+            &target_header.header_leaf_hash(),
+            inclusion_proof,
+        )
+        .map_err(|e| format!("SIMPLEX_LANDMARK_INCLUSION_INVALID: {e}"))?;
+        if !ct_eq_bytes(&root, &*self.post_header_log_root) {
+            return Err("SIMPLEX_LANDMARK_HEADER_LOG_ROOT_MISMATCH".into());
+        }
+        Ok(())
+    }
+}
+
+/// Cryptographically verifies a published [`L1LandmarkRecord`] against either a pinned
+/// `wots_validator_set_root` (`L1LandmarkAuthProof::Stark`) or a pinned sorted `validator_pks`
+/// roster (`L1LandmarkAuthProof::QuorumCert`), returning a reusable [`TrustedLandmarkAnchor`].
+pub fn verify_l1_landmark_record(
+    record: &L1LandmarkRecord,
+    validator_pks: Option<&[[u8; PK_BYTES]]>,
+    pinned_wots_validator_root: Option<&Hash256>,
+) -> Result<TrustedLandmarkAnchor, String> {
+    record.verify_frontier_step()?;
+    match &record.auth {
+        L1LandmarkAuthProof::Stark {
+            statement,
+            stark_proof,
+        } => {
+            if let Some(pin) = pinned_wots_validator_root {
+                if !ct_eq_bytes(pin, &*statement.validator_set_root) {
+                    return Err("L1_LANDMARK_UNTRUSTED_WOTS_VALIDATOR_SET_ROOT".into());
+                }
+            }
+            let expected_slot =
+                qtn_zk::landmark_checkpoint_slot(record.epoch, record.epoch_landmark_idx);
+            if statement.checkpoint_slot != expected_slot
+                || statement.epoch_landmark_idx != record.epoch_landmark_idx
+                || statement.slot_tree_depth != qtn_zk::WOTS_SLOT_TREE_DEPTH
+            {
+                return Err("L1_LANDMARK_STARK_SLOT_BINDING_MISMATCH".into());
+            }
+            let expected_digest = qtn_zk::compute_landmark_checkpoint_digest(
+                &record.header.chain_id,
+                record.epoch,
+                record.landmark_id,
+                record.epoch_landmark_idx,
+                record.tree_size,
+                &record.header.simplex_digest(),
+                &record.post_header_log_root,
+                &record.header.state_root,
+                &record.header.ct_mmb_root,
+                &record.header.latest_strong_beacon,
+                &statement.validator_set_root,
+            );
+            if !ct_eq_bytes(&expected_digest, &*statement.checkpoint_digest) {
+                return Err("L1_LANDMARK_STARK_CHECKPOINT_DIGEST_MISMATCH".into());
+            }
+            qtn_zk::verify_finality_aggregate(statement, stark_proof)?;
+        }
+        L1LandmarkAuthProof::QuorumCert {
+            certified_epoch,
+            certified_view,
+            certified_parent_view,
+            certified_digest,
+            ancestry_proof,
+            signatures,
+        } => {
+            let pks = validator_pks
+                .ok_or("L1_LANDMARK_MISSING_PINNED_VALIDATOR_PKS_FOR_QUORUM_CERT")?;
+            if pks.is_empty() {
+                return Err("L1_LANDMARK_EMPTY_VALIDATOR_SET".into());
+            }
+            if (record.header.proposer_validator_idx as usize) >= pks.len() {
+                return Err("L1_LANDMARK_PROPOSER_OUT_OF_RANGE".into());
+            }
+            if let Some(anc) = ancestry_proof {
+                if (anc.certified_header.proposer_validator_idx as usize) >= pks.len()
+                    || anc.certified_header.view <= anc.certified_header.parent_view
+                {
+                    return Err("L1_LANDMARK_CERTIFIED_HEADER_INVALID".into());
+                }
+                anc.verify_target(&record.header)?;
+                if !ct_eq_bytes(&anc.certified_header.simplex_digest(), &**certified_digest)
+                    || anc.certified_header.epoch != *certified_epoch
+                    || anc.certified_header.view != *certified_view
+                    || anc.certified_header.parent_view != *certified_parent_view
+                {
+                    return Err("L1_LANDMARK_CERTIFIED_SUBJECT_MISMATCH".into());
+                }
+            } else if !ct_eq_bytes(&record.header.simplex_digest(), &**certified_digest)
+                || record.header.epoch != *certified_epoch
+                || record.header.view != *certified_view
+                || record.header.parent_view != *certified_parent_view
+            {
+                return Err("L1_LANDMARK_DIRECT_SUBJECT_MISMATCH".into());
+            }
+            verify_raw_simplex_quorum_signatures(
+                pks,
+                *certified_epoch,
+                *certified_view,
+                *certified_parent_view,
+                certified_digest,
+                signatures,
+            )?;
+        }
+    }
+    Ok(TrustedLandmarkAnchor {
+        chain_id: record.header.chain_id.clone(),
+        landmark_id: record.landmark_id,
+        tree_size: record.tree_size,
+        post_header_log_root: record.post_header_log_root,
+    })
+}
+
+fn verify_raw_simplex_quorum_signatures(
+    raw_pks: &[[u8; PK_BYTES]],
+    epoch: u64,
+    view: u64,
+    parent_view: u64,
+    certified_digest: &[u8; 32],
+    signatures: &[(u16, ByteBuf)],
+) -> Result<(), String> {
+    let mut parsed_pks = Vec::with_capacity(raw_pks.len());
+    for (i, raw) in raw_pks.iter().enumerate() {
+        let pk = ml_dsa_65::PublicKey::try_from_bytes(*raw)
+            .map_err(|_| format!("SIMPLEX_PROOF_MALFORMED: validator PK[{i}] invalid"))?;
+        parsed_pks.push(pk);
+    }
+    let mut finalize_ns = QTN_SIMPLEX_BASE_NAMESPACE.to_vec();
+    finalize_ns.extend_from_slice(b"_FINALIZE");
+    let mut msg = Vec::with_capacity(64);
+    encode_commonware_varint_u64(epoch, &mut msg);
+    encode_commonware_varint_u64(view, &mut msg);
+    encode_commonware_varint_u64(parent_view, &mut msg);
+    msg.extend_from_slice(certified_digest);
+    let payload = qtn_mldsa65_namespaced_payload(&finalize_ns, &msg);
+
+    let required_quorum = bft_quorum(parsed_pks.len());
+    let mut seen = BTreeSet::new();
+    for (idx_u16, sig_buf) in signatures {
+        let idx = *idx_u16 as usize;
+        if idx >= parsed_pks.len() {
+            return Err(format!("SIMPLEX_PROOF_INVALID: signerIndex {idx} out of bounds"));
+        }
+        if !seen.insert(idx) {
+            return Err(format!("SIMPLEX_PROOF_INVALID: duplicate signerIndex {idx}"));
+        }
+        let sig_arr: [u8; SIG_BYTES] = sig_buf
+            .as_slice()
+            .try_into()
+            .map_err(|_| "SIMPLEX_PROOF_MALFORMED: signature must be 3309 B".to_string())?;
+        if !parsed_pks[idx].verify(&payload, &sig_arr, QTN_COMMONWARE_MLDSA65_CTX) {
+            return Err(format!(
+                "SIMPLEX_PROOF_INVALID: ML-DSA-65 finality signature failed for validator {idx}"
+            ));
+        }
+    }
+    if seen.len() < required_quorum {
+        return Err(format!(
+            "SIMPLEX_PROOF_INVALID: insufficient quorum {}/{}",
+            seen.len(),
+            required_quorum
+        ));
+    }
+    Ok(())
+}
+
+/// Three-tier binary CBOR finality authentication envelope (`Accept: application/cbor`, `RFC-004` §4.2).
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub enum SimplexProofAuthCbor {
+    /// Tier 1 (`"simplex-landmark"`): `0` signatures, `0` STARKs, `< 5 µs` verification!
+    Landmark {
+        #[cbor(key = 1)]
+        landmark_id: u64,
+        #[cbor(key = 2)]
+        landmark_tree_size: u64,
+        #[cbor(key = 3)]
+        inclusion_proof: ByteBuf,
+    },
+    /// Tier 2 (`"simplex-stark"`): single 58-query Proven Johnson-Bound Landmark STARK + `< 640 B` path.
+    Stark {
+        #[cbor(key = 4)]
+        landmark: Box<L1LandmarkRecord>,
+        #[cbor(key = 3)]
+        inclusion_proof: ByteBuf,
+    },
+    /// Tier 3 (`"simplex-mldsa65"`): real-time tip finality (`validator_pks` omitted when pinned!).
+    Mldsa65 {
+        #[cbor(key = 6)]
+        validator_set_digest: ByteArray<32>,
+        #[cbor(key = 7)]
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        validator_pks: Vec<ByteBuf>,
+        #[cbor(key = 8)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ancestry_proof: Option<SimplexAncestryProof>,
+        #[cbor(key = 9)]
+        signatures: Vec<(u16, ByteBuf)>,
+    },
+}
+
+/// Trust context supplied by an offline verifier (`qtn-cli` / light client) when checking binary CBOR proofs.
+#[derive(Default)]
+pub struct SimplexVerifierTrust<'a> {
+    pub pinned_validator_set_digest: Option<&'a Hash256>,
+    pub cached_validator_pks: Option<&'a [[u8; PK_BYTES]]>,
+    pub pinned_wots_validator_root: Option<&'a Hash256>,
+    pub trusted_landmarks: Option<&'a std::collections::BTreeMap<u64, TrustedLandmarkAnchor>>,
+}
+
+impl SimplexProofAuthCbor {
+    /// Verifies `target_header` against `trust`, returning `(proof_height, trust_anchor_digest, is_pinned)`.
+    pub fn verify_header(
+        &self,
+        target_header: &SimplexHeader,
+        trust: &SimplexVerifierTrust<'_>,
+    ) -> Result<(u64, Hash256, bool), String> {
+        if target_header.version != SIMPLEX_HEADER_VERSION {
+            return Err("SIMPLEX_CBOR_PROOF_UNSUPPORTED_HEADER_VERSION".into());
+        }
+        if target_header.view <= target_header.parent_view || target_header.height == 0 {
+            return Err("SIMPLEX_CBOR_PROOF_INVALID_TARGET_HEADER_VIEW_OR_HEIGHT".into());
+        }
+        match self {
+            Self::Landmark {
+                landmark_id,
+                landmark_tree_size,
+                inclusion_proof,
+            } => {
+                let anchor = trust
+                    .trusted_landmarks
+                    .and_then(|m| m.get(landmark_id))
+                    .ok_or_else(|| {
+                        format!("SIMPLEX_LANDMARK_UNKNOWN_ANCHOR: landmark #{landmark_id} not in trusted cache")
+                    })?;
+                if anchor.tree_size != *landmark_tree_size {
+                    return Err("SIMPLEX_LANDMARK_TREE_SIZE_MISMATCH".into());
+                }
+                anchor.verify_target_header(target_header, inclusion_proof)?;
+                Ok((anchor.tree_size, *anchor.post_header_log_root, true))
+            }
+            Self::Stark {
+                landmark,
+                inclusion_proof,
+            } => {
+                if !matches!(landmark.auth, L1LandmarkAuthProof::Stark { .. }) {
+                    return Err("SIMPLEX_STARK_PROOF_MISSING_STARK_AUTH".into());
+                }
+                let anchor = verify_l1_landmark_record(
+                    landmark,
+                    trust.cached_validator_pks,
+                    trust.pinned_wots_validator_root,
+                )?;
+                landmark.verify_header_inclusion(target_header, inclusion_proof)?;
+                let root_digest = match &landmark.auth {
+                    L1LandmarkAuthProof::Stark { statement, .. } => *statement.validator_set_root,
+                    _ => *anchor.post_header_log_root,
+                };
+                Ok((
+                    anchor.tree_size,
+                    root_digest,
+                    trust.pinned_wots_validator_root.is_some(),
+                ))
+            }
+            Self::Mldsa65 {
+                validator_set_digest,
+                validator_pks,
+                ancestry_proof,
+                signatures,
+            } => {
+                let owned_pks: Vec<[u8; PK_BYTES]>;
+                let pks_slice: &[[u8; PK_BYTES]] = if !validator_pks.is_empty() {
+                    let mut v = Vec::with_capacity(validator_pks.len());
+                    for b in validator_pks {
+                        let arr: [u8; PK_BYTES] = b
+                            .as_slice()
+                            .try_into()
+                            .map_err(|_| "SIMPLEX_CBOR_PROOF_BAD_PK_LEN".to_string())?;
+                        v.push(arr);
+                    }
+                    owned_pks = v;
+                    &owned_pks
+                } else {
+                    trust
+                        .cached_validator_pks
+                        .ok_or("SIMPLEX_CBOR_PROOF_MISSING_VALIDATOR_PKS")?
+                };
+                for w in pks_slice.windows(2) {
+                    if w[0] >= w[1] {
+                        return Err("SIMPLEX_CBOR_PROOF_UNSORTED_VALIDATOR_PKS".into());
+                    }
+                }
+                let computed_digest = compute_simplex_validator_set_digest(pks_slice);
+                if !ct_eq_bytes(&computed_digest, &**validator_set_digest) {
+                    return Err("SIMPLEX_CBOR_PROOF_VALIDATOR_SET_DIGEST_MISMATCH".into());
+                }
+                if let Some(pin) = trust.pinned_validator_set_digest {
+                    if !ct_eq_bytes(pin, &computed_digest) {
+                        return Err("SIMPLEX_CBOR_PROOF_UNTRUSTED_VALIDATOR_SET".into());
+                    }
+                }
+                if (target_header.proposer_validator_idx as usize) >= pks_slice.len() {
+                    return Err("SIMPLEX_CBOR_PROOF_PROPOSER_IDX_OUT_OF_RANGE".into());
+                }
+                let (ep, vw, pvw, cert_h, cert_d) = if let Some(anc) = ancestry_proof {
+                    if (anc.certified_header.proposer_validator_idx as usize) >= pks_slice.len()
+                        || anc.certified_header.view <= anc.certified_header.parent_view
+                    {
+                        return Err("SIMPLEX_CBOR_PROOF_INVALID_CERTIFIED_HEADER".into());
+                    }
+                    anc.verify_target(target_header)?;
+                    let ch = &anc.certified_header;
+                    (
+                        ch.epoch,
+                        ch.view,
+                        ch.parent_view,
+                        ch.height,
+                        ch.simplex_digest(),
+                    )
+                } else {
+                    (
+                        target_header.epoch,
+                        target_header.view,
+                        target_header.parent_view,
+                        target_header.height,
+                        target_header.simplex_digest(),
+                    )
+                };
+                verify_raw_simplex_quorum_signatures(pks_slice, ep, vw, pvw, &cert_d, signatures)?;
+                Ok((
+                    cert_h,
+                    computed_digest,
+                    trust.pinned_validator_set_digest.is_some(),
+                ))
+            }
+        }
+    }
+}
+
+/// Compact binary CBOR randomness beacon proof (`Accept: application/cbor`, `~680 B` under `"simplex-landmark"`).
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct SimplexBeaconProofCbor {
+    #[cbor(key = 1)]
+    pub version: u8,
+    #[cbor(key = 2)]
+    pub beacon_kind: String,
+    #[cbor(key = 3)]
+    pub target_header: SimplexHeader,
+    #[cbor(key = 4)]
+    pub auth: SimplexProofAuthCbor,
+}
+
+/// Compact binary CBOR PQ Timestamp Authority token (`Accept: application/cbor`, `~1.1 KB` under `"simplex-landmark"`).
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct SimplexTsaProofCbor {
+    #[cbor(key = 1)]
+    pub version: u8,
+    #[cbor(key = 2)]
+    pub digest: ByteArray<32>,
+    #[cbor(key = 3)]
+    pub submitter: AccountId,
+    #[cbor(key = 4)]
+    pub target_header: SimplexHeader,
+    #[cbor(key = 5)]
+    pub tx_ordinal: u32,
+    #[cbor(key = 6)]
+    pub tx_entry: CanonicalTxEntry,
+    #[cbor(key = 7)]
+    pub tx_inclusion_proof: ByteBuf,
+    #[cbor(key = 8)]
+    pub auth: SimplexProofAuthCbor,
+}
+
+/// Compact binary CBOR transaction inclusion proof (`GET /rpc/tx/{height}/{ordinal}/proof`).
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct SimplexTxProofCbor {
+    #[cbor(key = 1)]
+    pub version: u8,
+    #[cbor(key = 2)]
+    pub target_header: SimplexHeader,
+    #[cbor(key = 3)]
+    pub tx_ordinal: u32,
+    #[cbor(key = 4)]
+    pub tx_entry: CanonicalTxEntry,
+    #[cbor(key = 5)]
+    pub tx_inclusion_proof: ByteBuf,
+    #[cbor(key = 6)]
+    pub auth: SimplexProofAuthCbor,
+}
+
+/// Verifies a binary CBOR randomness beacon proof (`Accept: application/cbor`) offline (`< 5 µs` on Landmark).
+pub fn verify_randomness_beacon_proof_cbor(
+    raw_cbor: &[u8],
+    trust: &SimplexVerifierTrust<'_>,
+    derive_domain_and_context: Option<(&str, &[u8])>,
+) -> Result<VerifiedRandomnessBeaconProof, String> {
+    let env: SimplexBeaconProofCbor =
+        cbor2::from_slice(raw_cbor).map_err(|e| format!("BEACON_CBOR_DECODE_FAILED: {e}"))?;
+    if env.version != 1 {
+        return Err("BEACON_CBOR_UNSUPPORTED_VERSION".into());
+    }
+    let (proof_height, consensus_pk_digest, consensus_pk_pinned) =
+        env.auth.verify_header(&env.target_header, trust)?;
+    let hdr = &env.target_header;
+    let (target_h, target_ts, fast, strong, round, weak, contrib, min_c) =
+        match env.beacon_kind.as_str() {
+            "latest" | "height" => (
+                hdr.height,
+                hdr.timestamp_unix_ms,
+                *hdr.block_entropy,
+                *hdr.latest_strong_beacon,
+                hdr.latest_strong_beacon_round,
+                false,
+                None,
+                None,
+            ),
+            "round" => {
+                let sb = hdr
+                    .settled_strong_beacon
+                    .as_ref()
+                    .ok_or("BEACON_CBOR_MISSING_SETTLED_STRONG_BEACON")?;
+                if sb.resolved_height != hdr.height
+                    || sb.resolved_timestamp_unix_ms != hdr.timestamp_unix_ms
+                {
+                    return Err("BEACON_CBOR_SETTLED_RECORD_MISMATCH".into());
+                }
+                (
+                    sb.resolved_height,
+                    sb.resolved_timestamp_unix_ms,
+                    *hdr.block_entropy,
+                    *sb.beacon_output,
+                    sb.round,
+                    sb.weak,
+                    Some(sb.contributor_count),
+                    Some(sb.min_contributors),
+                )
+            }
+            other => return Err(format!("BEACON_CBOR_UNKNOWN_KIND: {other}")),
+        };
+    let derived_randomness = match derive_domain_and_context {
+        Some((domain, ctx)) => {
+            if env.beacon_kind == "round" {
+                if weak {
+                    return Err("BEACON_ROUND_WEAK".into());
+                }
+                Some(derive_strong_beacon_round_randomness(
+                    &hdr.chain_id,
+                    round,
+                    target_h,
+                    &strong,
+                    domain,
+                    ctx,
+                ))
+            } else {
+                Some(derive_onchain_randomness(
+                    &hdr.chain_id,
+                    target_h,
+                    &fast,
+                    &strong,
+                    domain,
+                    ctx,
+                ))
+            }
+        }
+        None => None,
+    };
+    Ok(VerifiedRandomnessBeaconProof {
+        kind: env.beacon_kind,
+        chain_id: hdr.chain_id.clone(),
+        height: target_h,
+        proof_height,
+        timestamp_unix_ms: target_ts,
+        fast_beacon: fast,
+        latest_strong_beacon: strong,
+        strong_beacon_round: round,
+        strong_beacon_verified: true,
+        weak,
+        contributor_count: contrib,
+        min_contributors: min_c,
+        derived_randomness,
+        state_root: *hdr.state_root,
+        block_state_root: *hdr.block_state_root,
+        consensus_pk_digest,
+        consensus_pk_pinned,
+    })
+}
+
+/// Verifies a binary CBOR PQ Timestamp Authority token (`Accept: application/cbor`, `~1.1 KB`, `< 5 µs` on Landmark).
+pub fn verify_timestamp_token_cbor(
+    raw_cbor: &[u8],
+    expected_digest: Option<&Hash256>,
+    trust: &SimplexVerifierTrust<'_>,
+) -> Result<VerifiedTimestampToken, String> {
+    let env: SimplexTsaProofCbor =
+        cbor2::from_slice(raw_cbor).map_err(|e| format!("TSA_CBOR_DECODE_FAILED: {e}"))?;
+    if env.version != 1 {
+        return Err("TSA_CBOR_UNSUPPORTED_VERSION".into());
+    }
+    if let Some(exp) = expected_digest {
+        if !ct_eq_bytes(exp, &*env.digest) {
+            return Err("TSA_CBOR_DIGEST_MISMATCH".into());
+        }
+    }
+    let (proven_at_height, consensus_pk_digest, consensus_pk_pinned) =
+        env.auth.verify_header(&env.target_header, trust)?;
+    env.tx_entry.payload.validate_canonical()?;
+    let ok_payload = env.tx_entry.sender == env.submitter
+        && env.tx_entry.chain_id == env.target_header.chain_id
+        && matches!(
+            &env.tx_entry.payload,
+            CanonicalTxPayload::Standard {
+                payload: SystemPrimitivePayload::AnchorTimestampDigest { digest: d }
+            } if ct_eq_bytes(&**d, &*env.digest)
+        );
+    if !ok_payload {
+        return Err("TSA_CBOR_TX_ENTRY_MISMATCH".into());
+    }
+    verify_tx_inclusion_proof(
+        &*env.target_header.tx_subtree_root,
+        env.target_header.tx_count as u64,
+        env.tx_ordinal as u64,
+        &env.tx_entry.tx_id(),
+        &env.tx_inclusion_proof,
+    )?;
+    Ok(VerifiedTimestampToken {
+        digest: *env.digest,
+        submitter: env.submitter,
+        anchored_height: env.target_header.height,
+        anchored_timestamp_unix_ms: env.target_header.timestamp_unix_ms,
+        fast_beacon: *env.target_header.block_entropy,
+        latest_strong_beacon: *env.target_header.latest_strong_beacon,
+        chain_id: env.target_header.chain_id,
+        proven_at_height,
+        state_root: *env.target_header.state_root,
+        block_state_root: *env.target_header.block_state_root,
+        consensus_pk_digest,
+        consensus_pk_pinned,
+    })
+}
+
+/// Verifies a binary CBOR transaction inclusion proof (`GET /rpc/tx/{height}/{ordinal}/proof`) offline.
+pub fn verify_tx_proof_cbor(
+    raw_cbor: &[u8],
+    trust: &SimplexVerifierTrust<'_>,
+) -> Result<(SimplexHeader, u32, CanonicalTxEntry, u64), String> {
+    let env: SimplexTxProofCbor =
+        cbor2::from_slice(raw_cbor).map_err(|e| format!("TX_PROOF_CBOR_DECODE_FAILED: {e}"))?;
+    if env.version != 1 {
+        return Err("TX_PROOF_CBOR_UNSUPPORTED_VERSION".into());
+    }
+    let (proven_at_height, _, _) = env.auth.verify_header(&env.target_header, trust)?;
+    env.tx_entry.payload.validate_canonical()?;
+    if env.tx_entry.chain_id != env.target_header.chain_id {
+        return Err("TX_PROOF_CBOR_CHAIN_ID_MISMATCH".into());
+    }
+    verify_tx_inclusion_proof(
+        &*env.target_header.tx_subtree_root,
+        env.target_header.tx_count as u64,
+        env.tx_ordinal as u64,
+        &env.tx_entry.tx_id(),
+        &env.tx_inclusion_proof,
+    )?;
+    Ok((
+        env.target_header,
+        env.tx_ordinal,
+        env.tx_entry,
+        proven_at_height,
+    ))
 }

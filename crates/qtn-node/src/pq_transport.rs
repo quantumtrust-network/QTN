@@ -46,6 +46,10 @@ pub const CH_RESHARE: u64 = 5;
 pub const CH_SIGNING: u64 = 6;
 pub const CH_MPC_OFFLINE: u64 = 7;
 pub const CH_VETKD: u64 = 8;
+/// Dedicated primary/backup deduplicated micro-batch dissemination channel (`RFC-004` §6.1).
+pub const CH_MEMPOOL_BATCH: u64 = 9;
+/// Dedicated piggybacked Landmark WOTS-C share & async STARK broadcast channel (`RFC-004` §4.1).
+pub const CH_LANDMARK_WOTS: u64 = 10;
 
 /// FIPS 203 `ML-KEM-768` encapsulation key size (`1,184 B`).
 const ML_KEM_EK_BYTES: usize = ml_kem_768::EK_LEN;

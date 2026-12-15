@@ -15,7 +15,7 @@ Built strictly on top of `qtn-core`'s public Rust APIs with **zero `commonware-*
 - **IETF PLANTS MTC, PQ Randomness Beacon, PQ TSA & Offline Module-MP12 `PQ-vetKD`**:
   - `mtc` (`tree-head`, `ca`, `cosigners`, `checkpoint`, `landmarks` across `--track track-a|track-b`).
   - `vetkd` (`keygen-tpk`, pure offline `encrypt` with `--scope-account` / `--scope-domain` / `--scope-timelock` / `--scope-timelock-utc`, one-time `extract-key` (`--public-tpk`) / `recover-key`, infinite 0-RPC offline `decrypt`, single-step `derive`, and `timelock-encrypt` / `timelock-decrypt`).
-  - `beacon` (`get` latest / `--round` / `--height`, offline `verify`, PQ TSA `tsa`, and `verify-tsa`).
+  - `beacon` (`landmarks` Fetch & pin verified `L1LandmarkRecord`s; `get` latest / `--round` / `--height` with `--cbor` & `--known-landmark` `< 1 KB` 0-sig Landmark proofs; offline `verify`; PQ TSA `tsa`, `tsa-get` `--cbor` `--known-landmark`, and `verify-tsa`).
 - **Offline Verification**: `verify cert` (RFC 9881 `ML-DSA-65`), `mtc-verify` / `verify mtc` (clock-anchored 12-step `draft-ietf-plants-merkle-tree-certs-09` verifier supporting both Standalone `CA + >= 2 Mirror Cosigners` and 0-signature Landmark-Relative certificates), `verify timestamp-token` (offline PQ TSA anchor verification), and `verify account-proof` (light client: account leaf → Merkle path → `V8` block state root → `43-of-64` `BlockFinality` signature; pin the consensus key with `--consensus-pk-digest`).
 
 ## Build & Quick Start

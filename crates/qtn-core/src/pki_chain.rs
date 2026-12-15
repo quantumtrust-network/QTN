@@ -135,6 +135,23 @@ impl DAcmeReplicaAttestation {
         (self.caa_authorized && checked != 0 && checked <= now && now <= expires).then_some(expires)
     }
 
+    /// Strips the `3,309 B` `ML-DSA-65` signature into a `~103 B` [`StrippedDAcmeAttestation`] for
+    /// `CanonicalTxEntry` (`RFC-004` §3.3).
+    pub fn strip_signature(&self) -> StrippedDAcmeAttestation {
+        StrippedDAcmeAttestation {
+            validator_id: self.validator_id,
+            domain: self.domain.clone(),
+            caa_authorized: self.caa_authorized,
+            challenge_verified: self.challenge_verified,
+            spki_sha256: self.spki_sha256,
+            issued_at_height: self.issued_at_height,
+            expires_at_height: self.expires_at_height,
+            requester_account: self.requester_account,
+            nonce: self.nonce,
+            caa_checked_unix_secs: self.caa_checked_unix_secs,
+        }
+    }
+
     /// Signs a fresh, account-bound, single-use `dACME` attestation for on-chain redemption.
     #[allow(clippy::too_many_arguments)]
     pub fn sign_bound(
@@ -244,6 +261,76 @@ impl DAcmeReplicaAttestation {
         };
         pk.verify(&self.canonical_message(), &sig_arr, DACME_ATT_CTX)
     }
+}
+
+/// Signature-stripped `dACME` attestation metadata (`~103 B` vs `3,415 B`, `RFC-004` §3.3)
+/// stored inside `CanonicalTxEntry` while the `3,309 B` `ML-DSA-65` signature lives in `DetachedWitnessBundle`.
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct StrippedDAcmeAttestation {
+    #[cbor(key = 1)]
+    pub validator_id: NodeId,
+    #[cbor(key = 2)]
+    pub domain: String,
+    #[cbor(key = 3)]
+    pub caa_authorized: bool,
+    #[cbor(key = 4)]
+    pub challenge_verified: bool,
+    #[cbor(key = 5)]
+    pub spki_sha256: ByteArray<32>,
+    #[cbor(key = 7)]
+    #[serde(default)]
+    pub issued_at_height: u64,
+    #[cbor(key = 8)]
+    #[serde(default)]
+    pub expires_at_height: u64,
+    #[cbor(key = 9)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requester_account: Option<AccountId>,
+    #[cbor(key = 10)]
+    #[serde(default)]
+    pub nonce: u64,
+    #[cbor(key = 11)]
+    pub caa_checked_unix_secs: u64,
+}
+
+impl StrippedDAcmeAttestation {
+    pub fn with_signature(self, signature: ByteBuf) -> DAcmeReplicaAttestation {
+        DAcmeReplicaAttestation {
+            validator_id: self.validator_id,
+            domain: self.domain,
+            caa_authorized: self.caa_authorized,
+            challenge_verified: self.challenge_verified,
+            spki_sha256: self.spki_sha256,
+            signature,
+            issued_at_height: self.issued_at_height,
+            expires_at_height: self.expires_at_height,
+            requester_account: self.requester_account,
+            nonce: self.nonce,
+            caa_checked_unix_secs: self.caa_checked_unix_secs,
+        }
+    }
+
+    pub fn into_witness_free_attestation(self) -> DAcmeReplicaAttestation {
+        self.with_signature(ByteBuf::new())
+    }
+
+    pub fn digest(&self) -> Hash256 {
+        self.clone().into_witness_free_attestation().digest()
+    }
+}
+
+/// Computes the signature-invariant `"DacmeEvidence"` commitment over ordered `dACME` attestation
+/// digests (`RFC-004` §3.3), ensuring `AuthorizedOrderSpec.authorization_digest` matches bit-for-bit
+/// across live full-witness execution, L2 `qtn-signer` TBS verification, and witness-pruned
+/// `replay_canonical_block`.
+pub fn compute_dacme_evidence_digest(
+    attestations: &[DAcmeReplicaAttestation],
+) -> Result<[u8; 32], String> {
+    let digests: Vec<ByteArray<32>> = attestations
+        .iter()
+        .map(|a| ByteArray::new(a.digest()))
+        .collect();
+    qtn_zk::threshold::hash("DacmeEvidence", &digests)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]

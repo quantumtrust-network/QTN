@@ -28,10 +28,11 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroize;
 
-/// Clean-Slate V3.4 (oblivious `SampleG` PQ-vetKD, C2SP `0x06` ML-DSA-44 MTCs + disk-backed
-/// tiled log, certified L1 StrongBeacon roster & `seed_set_root` + `weak` flag, wall-slot cadence,
-/// portable `simplex-mldsa65-v1` offline proofs, and `AnchorTimestampDigest` tx).
-pub const STORAGE_SCHEMA_VERSION: u32 = 20;
+/// Clean-Slate V3.5 / RFC-004 (`L1HeaderTiledLog` RFC 9162 block header transparency log,
+/// `SimplexHeader`, surgical PQ detached witnesses & `CanonicalTxEntry::tx_id() == signing_digest()`,
+/// intra-block RFC 9162 subtrees, two-layer asymmetric `FinalityAggregateAir` landmarks, and
+/// `Accept: application/cbor` 0-signature `"simplex-landmark"` proofs).
+pub const STORAGE_SCHEMA_VERSION: u32 = 21;
 
 /// `<data_dir>/devnet_keys.cbor` (encoded via `stable_codec::DevnetKeystoreRepr`).
 #[derive(Clone, Debug, PartialEq, Eq)]

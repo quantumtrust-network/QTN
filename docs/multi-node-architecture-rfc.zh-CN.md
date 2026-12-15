@@ -216,7 +216,7 @@ flowchart TB
 | Commonware 原语 | 替换单机模拟器中的组件 | 具体集成设计 |
 | :--- | :--- | :--- |
 | **`commonware-consensus::simplex`** | 进程内 [fast_plane.rs](../crates/qtn-core/src/fast_plane.rs)（`43-of-64`）与 [chain_kernel.rs](../crates/qtn-core/src/chain_kernel.rs) 单机出块循环 | 实现封装 FIPS 204 `ML-DSA-65` 的自定义后量子可归因 **`Scheme`**（支持逐验证者双签罚没）；以 `QuantumTrustChain` 实现 `Automaton`（复用 `replay_block` 确定性核验）；通过 `Marshal` 实现终局区块有序交付与追块同步（2 跳公证、3 跳终局，稳定落入 `2.0 s` 墙钟槽位）。 |
-| **`commonware-p2p`** | [p2p_node.rs](../crates/qtn-core/src/p2p_node.rs) 星型本机明文 TCP | 拆分独立多路复用 Channel（`CH_CONSENSUS`、`CH_BACKFILL`、`CH_DACME`、`CH_RESHARE`、`CH_SIGNING`、`CH_MPC_OFFLINE`、`CH_VETKD`）避免大载荷阻塞共识；传输层启用后量子混合加密（`X25519MLKEM768` / `Noise_PQ`），应用层全部副本回包强制携带绑定 `(chain_id, epoch, bundle_id, signer_set_digest)` 的 `COSE_Sign1` 签名。 |
+| **`commonware-p2p`** | [p2p_node.rs](../crates/qtn-core/src/p2p_node.rs) 星型本机明文 TCP | 拆分独立多路复用 Channel（`CH_CONSENSUS_*`、`CH_BACKFILL`、`CH_DACME`、`CH_RESHARE`、`CH_SIGNING`、`CH_MPC_OFFLINE`、`CH_VETKD`、`CH_MEMPOOL_BATCH = 9`、`CH_LANDMARK_WOTS = 10`），将主备静默去重微批分发（`primary 50 ms` / `backup 250 ms`）、`CompactProposal` 拼装、地标 WOTS 顺风车 STARK 聚合与离线 MPC 流量同共识投票物理隔离；传输层启用后量子混合加密（`X25519MLKEM768` / `Noise_PQ`），应用层回包强制携带 `COSE_Sign1` 签名。 |
 | **`commonware-storage`（`QMDB` / `MMR`）** | [storage.rs](../crates/qtn-core/src/storage.rs) 单文件 `state.cbor` 与内存 128 块窗口 | 使用 **QMDB** 持久化账户、证书归属、身份注册表、委员会 Epoch 与罚没账本；使用 **MMR** 归档完整历史区块体与追加型透明日志，平滑衔接 Track A 向 IETF PLANTS 稠密追加型默克尔树证书演进。 |
 | **`commonware-runtime`** | 本机临时多线程与静态单测 | 生产运行 Tokio，CI 零改代码切换至 Commonware **确定性仿真运行时**，可在单机上确定性模拟 64 个 L1 节点 + 13 个 L2 节点的丢包、分区、时钟偏移、恶意发牌、恶意诬告、补偿篡改与崩溃重启，凭单一 `u64` seed 100% 复现任意故障。 |
 
@@ -225,14 +225,14 @@ flowchart TB
 将单体 `qtn-core` 按信任边界拆分为三个独立二进制进程：
 
 1. **`qtn-validator`（L1 共识）**
-   - 运行 Commonware `simplex` + `chain_kernel` + `QMDB/MMR`；
-   - 内存中只保留最近 `512` 个终局块（以及有界 `finalized_digests` 与交易池）；每个终局 Simplex 区块及其终局证书按高度和 digest 归档到 `QMDB`，`CH_BACKFILL` 对等节点与 `GET /rpc/block/{height}` 可以取到任意终局块。落后对等节点超过 `32` 块的验证者通过多节点轮询的 `RequestFinalized` → `FinalizedBatch` 分批追块（软上限 `64` 块 / 接收硬上限 `256` 块，止于由自身证书终局的区块），校验终局证书和从本地终局 tip 起的父 digest 链并逐块重算后再提交；归档读盘回复并发限流且写入持久化优先，防止读洪泛拖慢终局落盘；
+   - 运行 Commonware `simplex`（对 `~460 B` `SimplexHeader::simplex_digest()` 投票、`1,024` 笔/块单遍三态 `MapSavepoint` 过滤、`RoundRobin` 下一任 Leader 投票空窗期预构建 `PrebuiltNextProposal`）+ `chain_kernel` + 四支柱 `QtnStorageEngine`；
+   - 内存仅保留最近 `512` 个终局块（及有界 `finalized_digests`、`16,384` 笔交易池与 `<= 32 MiB` `VerifiedBatchStore`）；分离见证后的紧凑规范块归档于 `ColdCanonicalArchive`，最近 24 小时热窗口终局证书与见证包存放于 `PrunableAuthArchive`，每 30 槽生成的永久地标锚点 `L1LandmarkRecord`（在 `CH_LANDMARK_WOTS` 后台异步升级为 58-query Proven Johnson-Bound `FinalityAggregateAir` STARK）存放于 `LandmarkAnchorStore`。落后验证者可跨越热证书区间与 `> 24h` 已裁剪冷区间（`BatchFinalityAuth::LandmarkAnchored` + 无见证 `replay_canonical_block`）平滑追块，零死锁；
    - 按签名创世文件指定的独立见证密钥核验 dACME 证据。见证者名单与 L1 验证者及 L2 委员会分离。
 2. **`qtn-signer`（L2 门限签名与 `PQ-vetKD` 副本）**：
    - Commonware 元数据分别保存现役与候选届的 `QTNVLT21` 加密载荷（公开测试网启动时金库格式版本号将重置为 `1`），日志使用 128 字节帧。初始化只生成身份和传输密钥，此时没有现役份额。
    - 守护进程提供状态服务。工作模块在释放份额前核验当前授权、dACME、CAA 和完整 TBS。网络调度及完整分布式预处理仍待接入。
 3. **`qtn-gateway`（无状态代理）**
-   - 转发已实现的链、`C2SP /mtc/*` 瓦片和证明接口，包括 `/chain/threshold/*`。完整本地 ACME 与 PKI 接口由隔离的 `qtn-core` 模拟器运行。
+   - 基于持久 `UpstreamKeepAlivePool` HTTP/1.1 长连接池转发链查询、`C2SP /mtc/*` 与 `/chain/tlog/*` 瓦片、二进制 CBOR/JSON 证明，以及按 `sender` 哈希确定的 `(primary, backup)` 双投递交易路由（`POST /chain/tx` 与 `POST /chain/tx/batch`）。完整本地 ACME 与 PKI 接口可通过 `--acme-upstream` 反代隔离进程。
    - 不持有任何私钥份额、不生成任何明文 nonce、不具备特权 `SystemOp` 改账权限，支持任意水平扩展。
 
 ### 4.3 链上委员会 Epoch 与自动罚没状态机

@@ -31,11 +31,14 @@ pub mod threshold;
 pub mod vetkd_air;
 
 pub use finality_air::{
-    build_validator_merkle_tree, compute_finality_checkpoint_digest, derive_wots_digits,
-    find_target_sum_salt, prove_finality_aggregate, verify_finality_aggregate,
-    wots_keygen_from_seed, wots_sign_checkpoint, FinalityAggregateAir, FinalityAggregateProofV3,
-    FinalityCheckpointStatement, WotsCheckpointPublicKey, WotsCheckpointSecretKey,
-    WotsCheckpointSignature, WOTS_CHAINS, WOTS_TARGET_SUM,
+    build_validator_merkle_tree, compute_finality_checkpoint_digest,
+    compute_landmark_checkpoint_digest, derive_wots_digits, find_target_sum_salt,
+    landmark_checkpoint_slot, prove_finality_aggregate, prove_landmark_finality_aggregate,
+    verify_finality_aggregate, verify_landmark_wots_share, wots_keygen_from_seed,
+    wots_sign_checkpoint, FinalityAggregateAir, FinalityAggregateProofV3,
+    FinalityCheckpointStatement, LandmarkWotsShare, ValidatorWotsEpochTree,
+    WotsCheckpointPublicKey, WotsCheckpointSecretKey, WotsCheckpointSignature, WOTS_CHAINS,
+    WOTS_SLOTS_PER_EPOCH, WOTS_SLOT_TREE_DEPTH, WOTS_TARGET_SUM,
 };
 pub use kem_delivery::{
     decrypt_and_verify_subshare, decrypt_arbitrary_payload, encrypt_arbitrary_payload_deterministic,
@@ -440,11 +443,13 @@ mod tests {
             .collect();
 
         let stmt = FinalityCheckpointStatement {
-            validator_set_root: val_root,
-            checkpoint_digest: ckpt_digest,
+            validator_set_root: val_root.into(),
+            checkpoint_digest: ckpt_digest.into(),
             checkpoint_slot: ckpt_slot,
             quorum_threshold: quorum,
             tree_depth,
+            slot_tree_depth: 0,
+            epoch_landmark_idx: 0,
         };
 
         let t0 = Instant::now();
@@ -453,27 +458,35 @@ mod tests {
         let t1 = Instant::now();
         verify_finality_aggregate(&stmt, &proof).unwrap();
         let verify_ms = t1.elapsed().as_millis();
-        let raw_mldsa_43_bytes = 43 * 3_309;
+        let unpinned_mldsa_43_of_64_bytes = 43 * 3_309 + 64 * 1_952;
         eprintln!(
-            "FinalityAggregateAir (KoalaBear V3, 43-of-64 WOTS-C): proof={} B (vs {} B raw 43xML-DSA-65), prove={} ms, verify={} ms",
+            "FinalityAggregateAir (KoalaBear Q=58 Proven-Johnson, 43-of-64 WOTS-C): proof={} B (vs {} B unpinned 43xML-DSA-65 + 64xPK), prove={} ms, verify={} ms",
             proof.len(),
-            raw_mldsa_43_bytes,
+            unpinned_mldsa_43_of_64_bytes,
             prove_ms,
             verify_ms
         );
         assert!(
-            proof.len() < raw_mldsa_43_bytes,
-            "aggregated finality STARK ({} B) must compress below 43 raw ML-DSA-65 sigs ({} B)",
+            proof.len() < unpinned_mldsa_43_of_64_bytes,
+            "58-query Johnson-Bound finality STARK ({} B) must stay below unpinned 43-of-64 ML-DSA-65 cert+PKs ({} B)",
             proof.len(),
-            raw_mldsa_43_bytes
+            unpinned_mldsa_43_of_64_bytes
         );
 
         let mut wrong_stmt = stmt.clone();
-        wrong_stmt.checkpoint_digest[0] ^= 1;
+        wrong_stmt.checkpoint_digest = {
+            let mut d = *wrong_stmt.checkpoint_digest;
+            d[0] ^= 1;
+            d.into()
+        };
         assert!(verify_finality_aggregate(&wrong_stmt, &proof).is_err());
 
         let mut wrong_root = stmt.clone();
-        wrong_root.validator_set_root[0] ^= 1;
+        wrong_root.validator_set_root = {
+            let mut r = *wrong_root.validator_set_root;
+            r[0] ^= 1;
+            r.into()
+        };
         assert!(verify_finality_aggregate(&wrong_root, &proof).is_err());
 
         let mut dup_sigs = sigs.clone();

@@ -35,7 +35,7 @@ use commonware_codec::{Decode, Encode};
 use commonware_consensus::{
     simplex::{
         self,
-        elector::RoundRobin,
+        elector::{Config as ElectorConfig, Elector as _, RoundRobin},
         types::{Activity, Context as SimplexContext, Proposal, Subject as SimplexSubject},
         ForwardPolicy, Plan, SkipBudget, SkipPolicy,
     },
@@ -61,10 +61,15 @@ use fips204::ml_dsa_65;
 use futures::StreamExt as _;
 use qtn_core::{
     account_id::AccountId,
-    block::{verify_block_body_and_invariants, FinalizedPublicBlock},
+    block::{
+        compute_tx_subtree_root, verify_block_body_and_invariants, verify_canonical_sysops_root,
+        CanonicalSysOpEntry, CanonicalTxEntry, DetachedWitnessBundle, FinalizedPublicBlock,
+        L1LandmarkAuthProof, L1LandmarkRecord, SimplexAncestryProof, SimplexHeader,
+        SIMPLEX_HEADER_VERSION,
+    },
     chain_kernel::{
-        ChainLedgerSnapshot, ExternalBlockCommitments, PasskeyAccountState, PreparedSimplexBlock,
-        QuantumTrustChain, SignedPasskeyTx, StateDelta,
+        ChainAuthSnapshot, ChainLedgerSnapshot, ExternalBlockCommitments, PasskeyAccountState,
+        PreparedSimplexBlock, QuantumTrustChain, SignedPasskeyTx, StateDelta,
     },
     clock::{
         ChainClock, MAX_FUTURE_CLOCK_SKEW_MS, MIN_BLOCK_TIMESTAMP_STEP_MS, MIN_BURST_PACE_MS,
@@ -87,7 +92,7 @@ use sha3::{Digest as Sha3Digest, Sha3_256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use zeroize::Zeroizing;
 
@@ -102,8 +107,26 @@ pub const MAX_FINALIZED_LOG_ENTRIES: usize = 512;
 /// Upper bound on not-yet-verified blocks buffered from `CH_BACKFILL` peers.
 pub const MAX_RECEIVED_RAW_BLOCKS: usize = 1_024;
 
-/// Upper bound on pending transactions buffered in the local validator mempool.
-pub const MAX_MEMPOOL_TXS: usize = 4_096;
+/// Upper bound on pending transactions buffered in the local validator mempool (`RFC-004` §8).
+pub const MAX_MEMPOOL_TXS: usize = 16_384;
+
+/// Maximum user transactions considered in a single Simplex block proposal (`RFC-004` §5.2).
+pub const MAX_PROPOSAL_USER_TXS: usize = 1_024;
+
+/// Maximum `SystemOp::Threshold` commands considered in a single Simplex block proposal.
+pub const MAX_PROPOSAL_THRESHOLD_CMDS: usize = 128;
+
+/// Maximum `SystemOp::EnqueueGatewayOrder` items considered in a single Simplex block proposal.
+pub const MAX_PROPOSAL_GATEWAY_ORDERS: usize = 64;
+
+/// Maximum queued threshold commands in `QtnConsensusState::threshold_pool`.
+const MAX_THRESHOLD_POOL_CMDS: usize = 256;
+
+/// Maximum queued gateway orders in `QtnConsensusState::order_pool`.
+const MAX_GATEWAY_ORDER_POOL: usize = 256;
+
+/// Wire framing reserve inside `MAX_BACKFILL_MSG_BYTES` (`4 MiB`).
+const PROPOSAL_WIRE_RESERVE_BYTES: usize = 384 * 1024;
 
 /// Largest gap above the finalized tip that is closed by walking parent digests backward over
 /// `CH_BACKFILL`; a validator further behind catches up with forward `RequestFinalized` batches
@@ -141,6 +164,60 @@ const MAX_CONCURRENT_ARCHIVE_REPLIES: usize = 8;
 
 /// Maximum queued read requests retained in `spawn_qmdb_committer` behind prioritized commits.
 const MAX_QUEUED_ARCHIVE_READS: usize = 128;
+
+/// Maximum user transactions per `CH_MEMPOOL_BATCH` [`MicroBatch`] (`RFC-004` §6.1).
+pub const MAX_MICRO_BATCH_TXS: usize = 64;
+
+/// Maximum system operations per [`MicroBatch`] (`RFC-004` §6.1).
+pub const MAX_MICRO_BATCH_SYSOPS: usize = 32;
+
+/// Soft wire-size cap of one [`MicroBatch`] (`256 KiB`, `RFC-004` §6.1).
+pub const MAX_MICRO_BATCH_BYTES: usize = 256 * 1024;
+
+/// Total memory ceiling of [`VerifiedBatchStore`] (`32 MiB`, `RFC-004` §8).
+pub const MAX_VERIFIED_BATCH_STORE_BYTES: usize = 32 * 1024 * 1024;
+
+/// Per-validator batch retention cap in [`VerifiedBatchStore`] (`16` batches/validator, `RFC-004` §8).
+pub const MAX_BATCHES_PER_VALIDATOR: usize = 16;
+
+/// Hard upper bound on [`MicroBatchSliceRef`] references per [`CompactProposal`] (`32 * 64 = 2,048` txs).
+pub const MAX_COMPACT_PROPOSAL_BATCH_SLICES: usize = 32;
+
+/// Hard upper bound on unbatched inline tail transactions in a [`CompactProposal`] (`<= 16` txs).
+pub const MAX_COMPACT_PROPOSAL_INLINE_TXS: usize = 16;
+
+/// Hard upper bound on unbatched inline CBOR payload in a [`CompactProposal`] (`<= 64 KiB`).
+pub const MAX_COMPACT_PROPOSAL_INLINE_BYTES: usize = 64 * 1024;
+
+/// Primary validator micro-batch flush cadence (`50 ms`, `RFC-004` §6.1).
+pub const MICRO_BATCH_PRIMARY_WINDOW_MS: u64 = 50;
+
+/// Backup validator silent deduplication observation window (`250 ms`, `RFC-004` §6.1).
+pub const MICRO_BATCH_BACKUP_DEDUP_WINDOW_MS: u64 = 250;
+
+/// Retry interval for non-blocking missing `MicroBatch` pulls (`150 ms`, `RFC-004` §6.2).
+pub const COMPACT_PROPOSAL_FETCH_RETRY_MS: u64 = 150;
+
+/// Global upper bound on concurrent [`CompactProposal`] assemblies awaiting missing micro-batches.
+pub const MAX_PENDING_BATCH_ASSEMBLIES: usize = 16;
+
+/// Deterministic sender-hashed `(primary, backup)` validator index assignment (`RFC-004` §6.1):
+/// `primary = u64::from_le_bytes(sender[0..8]) % N`, `backup = (primary + 1) % N`.
+#[inline]
+pub fn primary_backup_validators_for_sender(
+    sender: &AccountId,
+    n_validators: usize,
+) -> (usize, usize) {
+    let n = n_validators.max(1);
+    let prefix = u64::from_le_bytes(
+        sender.as_bytes()[0..8]
+            .try_into()
+            .expect("AccountId is 16 bytes"),
+    );
+    let primary = (prefix % (n as u64)) as usize;
+    let backup = (primary + 1) % n;
+    (primary, backup)
+}
 
 /// Shared genesis parameters needed by every validator to boot an identical headless
 /// [`QuantumTrustChain`] state machine with zero local TCP sockets.
@@ -281,7 +358,8 @@ impl QtnGenesisTemplate {
     }
 }
 
-/// Canonical CBOR block proposal ordered by Commonware `simplex` and replicated over `CH_BACKFILL`.
+/// Canonical CBOR block proposal ordered by Commonware `simplex` and replicated over `CH_BACKFILL`
+/// (`RFC-004` §3.2–§3.3: `SimplexHeader` voting + surgical detached PQ witnesses).
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct QtnSimplexBlock {
     #[cbor(key = 1)]
@@ -303,8 +381,10 @@ pub struct QtnSimplexBlock {
     #[cbor(key = 9)]
     pub block_entropy: ByteArray<32>,
     #[cbor(key = 10)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub system_ops: Vec<SystemOp>,
     #[cbor(key = 11)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub txs: Vec<SignedPasskeyTx>,
     #[cbor(key = 12)]
     pub expected_block_state_root: ByteArray<32>,
@@ -332,13 +412,746 @@ pub struct QtnSimplexBlock {
     #[cbor(key = 19)]
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub chain_id: String,
+    /// Fixed-size (`~460 B`) `SimplexHeader` directly signed by Simplex `Notarize` / `Finalize` votes (`RFC-004` §3.2).
+    #[cbor(key = 20)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header: Option<SimplexHeader>,
+    #[cbor(key = 21)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub canonical_sys_ops: Vec<CanonicalSysOpEntry>,
+    #[cbor(key = 22)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub canonical_txs: Vec<CanonicalTxEntry>,
+    #[cbor(key = 23)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detached_witnesses: Option<DetachedWitnessBundle>,
 }
 
 impl QtnSimplexBlock {
-    /// Deterministic SHA-256 commitment used as the Commonware `simplex` payload digest.
+    /// Returns the committed `~460 B` [`SimplexHeader`] (synthesizing one deterministically if
+    /// constructed from a legacy struct-literal unit test without `header`).
+    pub fn effective_simplex_header(&self) -> SimplexHeader {
+        if let Some(ref h) = self.header {
+            return h.clone();
+        }
+        let tx_ids = self.tx_ids();
+        let sys_root = if !self.canonical_sys_ops.is_empty() {
+            qtn_core::system_ops::compute_canonical_system_ops_root(&self.canonical_sys_ops)
+        } else {
+            qtn_core::system_ops::compute_system_ops_root(&self.system_ops)
+        };
+        let wit_root = match &self.detached_witnesses {
+            Some(w) => w.subtree_root(),
+            None => {
+                let mut sysop_witnesses = Vec::with_capacity(self.system_ops.len());
+                for op in &self.system_ops {
+                    sysop_witnesses.push(op.split_witness().1);
+                }
+                let mut tx_witnesses = Vec::with_capacity(self.txs.len());
+                for tx in &self.txs {
+                    tx_witnesses.push(tx.split_witness().1);
+                }
+                DetachedWitnessBundle {
+                    sysop_witnesses,
+                    tx_witnesses,
+                }
+                .subtree_root()
+            }
+        };
+        SimplexHeader {
+            version: SIMPLEX_HEADER_VERSION,
+            chain_id: self.chain_id.clone(),
+            epoch: self.epoch,
+            view: self.view,
+            parent_view: self.parent_view,
+            parent_digest: self.parent_digest,
+            proposer_validator_idx: 0,
+            proposer_account: self.proposer_account,
+            height: self.height,
+            timestamp_unix_ms: self.timestamp_unix_ms,
+            block_state_root: self.expected_block_state_root,
+            header_hash: self.expected_header_hash,
+            state_root: ByteArray::new([0u8; 32]),
+            parent_header_log_root: ByteArray::new([0u8; 32]),
+            ct_mmb_root: ByteArray::new([0u8; 32]),
+            tx_subtree_root: ByteArray::new(compute_tx_subtree_root(&tx_ids)),
+            system_ops_subtree_root: ByteArray::new(sys_root),
+            receipts_subtree_root: ByteArray::new(qtn_core::mtc_plants::EMPTY_TREE_SHA256),
+            witness_subtree_root: ByteArray::new(wit_root),
+            tx_count: self.tx_count() as u32,
+            system_op_count: self.system_op_count() as u32,
+            block_entropy: self.block_entropy,
+            randao_reveal: self.randao_reveal,
+            next_randao_commit: self.next_randao_commit,
+            latest_strong_beacon: self.latest_strong_beacon,
+            latest_strong_beacon_round: self.latest_strong_beacon_round,
+            settled_strong_beacon: self.settled_strong_beacon.clone(),
+        }
+    }
+
+    /// Deterministic SHA-256 commitment used as the Commonware `simplex` voting payload digest:
+    /// signs `SimplexHeader::simplex_digest()` (`"QTN-SIMPLEX-HEADER|" || cbor`, `RFC-004` §3.2).
     pub fn digest(&self) -> Sha256Digest {
-        let bytes = cbor2::to_canonical_vec(self).expect("QtnSimplexBlock canonical CBOR");
-        Sha256::hash(&[b"QTN-SIMPLEX-BLOCK-V1|", &bytes])
+        Sha256Digest::from(self.effective_simplex_header().simplex_digest())
+    }
+
+    #[inline]
+    pub fn tx_count(&self) -> usize {
+        if self.header.is_some() || !self.canonical_txs.is_empty() {
+            self.canonical_txs.len()
+        } else {
+            self.txs.len()
+        }
+    }
+
+    #[inline]
+    pub fn system_op_count(&self) -> usize {
+        if self.header.is_some() || !self.canonical_sys_ops.is_empty() {
+            self.canonical_sys_ops.len()
+        } else {
+            self.system_ops.len()
+        }
+    }
+
+    pub fn tx_ids(&self) -> Vec<[u8; 32]> {
+        if self.header.is_some() || !self.canonical_txs.is_empty() {
+            self.canonical_txs.iter().map(CanonicalTxEntry::tx_id).collect()
+        } else {
+            self.txs.iter().map(SignedPasskeyTx::signing_digest).collect()
+        }
+    }
+
+    pub fn reconstruct_txs(&self) -> Result<Vec<SignedPasskeyTx>, String> {
+        if !self.txs.is_empty() && self.canonical_txs.is_empty() {
+            return Ok(self.txs.clone());
+        }
+        let Some(ref w) = self.detached_witnesses else {
+            if self.canonical_txs.is_empty() {
+                return Ok(Vec::new());
+            }
+            return Err("SIMPLEX_BLOCK_MISSING_WITNESSES: detached_witnesses absent".into());
+        };
+        if self.canonical_txs.len() != w.tx_witnesses.len() {
+            return Err("SIMPLEX_BLOCK_WITNESS_COUNT_MISMATCH: tx_witnesses count".into());
+        }
+        self.canonical_txs
+            .iter()
+            .zip(w.tx_witnesses.iter())
+            .map(|(c, tw)| c.reattach_witness(tw))
+            .collect()
+    }
+
+    pub fn reconstruct_system_ops(&self) -> Result<Vec<SystemOp>, String> {
+        if !self.system_ops.is_empty() && self.canonical_sys_ops.is_empty() {
+            return Ok(self.system_ops.clone());
+        }
+        let Some(ref w) = self.detached_witnesses else {
+            if self.canonical_sys_ops.is_empty() {
+                return Ok(Vec::new());
+            }
+            return Err("SIMPLEX_BLOCK_MISSING_WITNESSES: detached_witnesses absent".into());
+        };
+        if self.canonical_sys_ops.len() != w.sysop_witnesses.len() {
+            return Err("SIMPLEX_BLOCK_WITNESS_COUNT_MISMATCH: sysop_witnesses count".into());
+        }
+        self.canonical_sys_ops
+            .iter()
+            .zip(w.sysop_witnesses.iter())
+            .map(|(c, sw)| c.reattach_witness(sw))
+            .collect()
+    }
+
+    pub fn reconstruct_witness_free_txs(&self) -> Result<Vec<SignedPasskeyTx>, String> {
+        if !self.txs.is_empty() && self.canonical_txs.is_empty() {
+            return Ok(self.txs.clone());
+        }
+        self.canonical_txs
+            .iter()
+            .map(CanonicalTxEntry::into_witness_free_tx)
+            .collect()
+    }
+
+    pub fn reconstruct_witness_free_system_ops(&self) -> Result<Vec<SystemOp>, String> {
+        if !self.system_ops.is_empty() && self.canonical_sys_ops.is_empty() {
+            return Ok(self.system_ops.clone());
+        }
+        self.canonical_sys_ops
+            .iter()
+            .map(CanonicalSysOpEntry::into_witness_free_sysop)
+            .collect()
+    }
+}
+
+/// Finality authentication carried by [`QtnBackfillMessage::FinalizedBatch`] (`RFC-004` §4.3).
+///
+/// Eliminates the >24h catch-up deadlock after `PrunableAuthArchive` prunes per-block
+/// `MlDsa65Certificate`s and `DetachedWitnessBundle`s: cold batches authenticate directly against
+/// the next permanently retained [`L1LandmarkRecord`].
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub enum BatchFinalityAuth {
+    /// Hot-window direct `MlDsa65Certificate` over the last block in `blocks`.
+    DirectQuorumCert {
+        #[cbor(key = 1)]
+        certificate: ByteBuf,
+    },
+    /// Cold-window (>24h, witness-pruned) permanent Landmark anchor covering `last_block.height <= landmark.tree_size`.
+    LandmarkAnchored {
+        #[cbor(key = 2)]
+        landmark: Box<L1LandmarkRecord>,
+        #[cbor(key = 3)]
+        end_header_inclusion_proof: ByteBuf,
+    },
+}
+
+/// Wire protocol messages carried on the dedicated `CH_LANDMARK_WOTS = 10` P2P channel (`RFC-004` §4.1).
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub enum LandmarkWotsWireMessage {
+    /// Piggybacked per-validator WOTS-C share + 11-level local slot Merkle siblings (`~4.48 KB`).
+    Share {
+        #[cbor(key = 1)]
+        share: qtn_zk::LandmarkWotsShare,
+    },
+    /// Asynchronously aggregated 58-query Proven Johnson-Bound `FinalityAggregateAir` STARK proof.
+    StarkReady {
+        #[cbor(key = 2)]
+        landmark_id: u64,
+        #[cbor(key = 3)]
+        statement: qtn_zk::FinalityCheckpointStatement,
+        #[cbor(key = 4)]
+        stark_proof: ByteBuf,
+    },
+}
+
+/// Pre-disseminated transaction micro-batch broadcast on `CH_MEMPOOL_BATCH = 9` (`RFC-004` §6.1).
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct MicroBatch {
+    #[cbor(key = 1)]
+    pub origin_validator_idx: u16,
+    #[cbor(key = 2)]
+    pub epoch: u64,
+    #[cbor(key = 3)]
+    pub batch_seq: u64,
+    #[cbor(key = 4)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sys_ops: Vec<CanonicalSysOpEntry>,
+    #[cbor(key = 5)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tx_entries: Vec<CanonicalTxEntry>,
+    #[cbor(key = 6)]
+    pub witnesses: DetachedWitnessBundle,
+}
+
+impl MicroBatch {
+    /// Splits `sys_ops` (`<= 32`) and `txs` (`<= 64`) into a canonical [`MicroBatch`].
+    pub fn from_txs_and_sysops(
+        origin_validator_idx: u16,
+        epoch: u64,
+        batch_seq: u64,
+        sys_ops: &[SystemOp],
+        txs: &[SignedPasskeyTx],
+    ) -> Result<Self, String> {
+        if txs.is_empty() && sys_ops.is_empty() {
+            return Err("MICRO_BATCH_EMPTY".into());
+        }
+        if txs.len() > MAX_MICRO_BATCH_TXS {
+            return Err("MICRO_BATCH_TOO_MANY_TXS".into());
+        }
+        if sys_ops.len() > MAX_MICRO_BATCH_SYSOPS {
+            return Err("MICRO_BATCH_TOO_MANY_SYSOPS".into());
+        }
+        let mut c_sys = Vec::with_capacity(sys_ops.len());
+        let mut w_sys = Vec::with_capacity(sys_ops.len());
+        for op in sys_ops {
+            let (c, w) = op.split_witness();
+            c_sys.push(c);
+            w_sys.push(w);
+        }
+        let mut c_txs = Vec::with_capacity(txs.len());
+        let mut w_txs = Vec::with_capacity(txs.len());
+        for tx in txs {
+            let (c, w) = tx.split_witness();
+            c_txs.push(c);
+            w_txs.push(w);
+        }
+        Ok(Self {
+            origin_validator_idx,
+            epoch,
+            batch_seq,
+            sys_ops: c_sys,
+            tx_entries: c_txs,
+            witnesses: DetachedWitnessBundle {
+                sysop_witnesses: w_sys,
+                tx_witnesses: w_txs,
+            },
+        })
+    }
+
+    /// Deterministic SHA-256 digest committing the full `MicroBatch` (including witnesses).
+    pub fn batch_digest(&self) -> [u8; 32] {
+        let raw = cbor2::to_canonical_vec(self).expect("MicroBatch canonical CBOR");
+        digest_bytes(&Sha256::hash(&[b"QTN-MICRO-BATCH-V1|", &raw]))
+    }
+
+    pub fn reconstruct_txs(&self) -> Result<Vec<SignedPasskeyTx>, String> {
+        if self.tx_entries.len() > MAX_MICRO_BATCH_TXS
+            || self.tx_entries.len() != self.witnesses.tx_witnesses.len()
+        {
+            return Err("MICRO_BATCH_TX_WITNESS_COUNT_MISMATCH".into());
+        }
+        self.tx_entries
+            .iter()
+            .zip(self.witnesses.tx_witnesses.iter())
+            .map(|(c, w)| c.reattach_witness(w))
+            .collect()
+    }
+
+    pub fn reconstruct_sys_ops(&self) -> Result<Vec<SystemOp>, String> {
+        if self.sys_ops.len() > MAX_MICRO_BATCH_SYSOPS
+            || self.sys_ops.len() != self.witnesses.sysop_witnesses.len()
+        {
+            return Err("MICRO_BATCH_SYSOP_WITNESS_COUNT_MISMATCH".into());
+        }
+        self.sys_ops
+            .iter()
+            .zip(self.witnesses.sysop_witnesses.iter())
+            .map(|(c, w)| c.reattach_witness(w))
+            .collect()
+    }
+}
+
+/// Wire protocol messages carried on `CH_MEMPOOL_BATCH = 9` (`RFC-004` §6.1–§6.2).
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub enum MicroBatchWireMessage {
+    AnnounceMicroBatch {
+        #[cbor(key = 1)]
+        batch: MicroBatch,
+    },
+    RequestMicroBatch {
+        #[cbor(key = 2)]
+        origin_validator_idx: u16,
+        #[cbor(key = 3)]
+        batch_digest: ByteArray<32>,
+    },
+}
+
+/// `54 B` logical micro-batch slice reference inside a [`CompactProposal`] (`RFC-004` §6.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Cbor)]
+pub struct MicroBatchSliceRef {
+    #[cbor(key = 1)]
+    pub origin_validator_idx: u16,
+    #[cbor(key = 2)]
+    pub batch_seq: u64,
+    #[cbor(key = 3)]
+    pub batch_digest: ByteArray<32>,
+    /// Bit `i == 1` selects `batch.tx_entries[i]` (`<= 64` txs).
+    #[cbor(key = 4)]
+    pub tx_accept_mask: u64,
+    /// Bit `j == 1` selects `batch.sys_ops[j]` (`<= 32` ops).
+    #[cbor(key = 5)]
+    pub sysop_accept_mask: u32,
+}
+
+/// Compact micro-batch-referenced Simplex block proposal (`~1.35 KB` for 1,000 txs, `RFC-004` §6.2).
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct CompactProposal {
+    #[cbor(key = 1)]
+    pub version: u8,
+    #[cbor(key = 2)]
+    pub header: SimplexHeader,
+    #[cbor(key = 3)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub batch_slices: Vec<MicroBatchSliceRef>,
+    #[cbor(key = 4)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inline_sys_ops: Vec<CanonicalSysOpEntry>,
+    #[cbor(key = 5)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inline_txs: Vec<CanonicalTxEntry>,
+    #[cbor(key = 6)]
+    pub inline_witnesses: DetachedWitnessBundle,
+}
+
+#[derive(Clone)]
+struct StoredMicroBatch {
+    batch: MicroBatch,
+    encoded_bytes: usize,
+    tx_pos: BTreeMap<[u8; 32], usize>,
+}
+
+type BatchFetchRequest = (Vec<MlDsa65PublicKey>, MicroBatchWireMessage);
+
+/// Dual-capped (`<= 32 MiB`, `<= 16` batches/validator) verified micro-batch cache (`RFC-004` §6.1–§6.2).
+#[derive(Default)]
+pub struct VerifiedBatchStore {
+    batches: BTreeMap<[u8; 32], StoredMicroBatch>,
+    global_fifo: VecDeque<[u8; 32]>,
+    per_validator_fifo: BTreeMap<u16, VecDeque<[u8; 32]>>,
+    tx_to_batch: BTreeMap<[u8; 32], ([u8; 32], usize)>,
+    observed_tx_ids: BTreeSet<[u8; 32]>,
+    observed_tx_fifo: VecDeque<[u8; 32]>,
+    total_bytes: usize,
+    micro_batch_enabled: bool,
+    requester: Option<futures::channel::mpsc::UnboundedSender<BatchFetchRequest>>,
+    broadcast_count: u64,
+    backup_failover_broadcast_count: u64,
+    backup_silent_dedup_count: u64,
+}
+
+impl VerifiedBatchStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    pub fn batch_count(&self) -> usize {
+        self.batches.len()
+    }
+
+    pub fn validator_batch_count(&self, validator_idx: u16) -> usize {
+        self.per_validator_fifo
+            .get(&validator_idx)
+            .map_or(0, VecDeque::len)
+    }
+
+    pub fn stats(&self) -> (u64, u64, u64) {
+        (
+            self.broadcast_count,
+            self.backup_failover_broadcast_count,
+            self.backup_silent_dedup_count,
+        )
+    }
+
+    pub fn contains_batch(&self, digest: &[u8; 32]) -> bool {
+        self.batches.contains_key(digest)
+    }
+
+    pub fn get_batch(&self, digest: &[u8; 32]) -> Option<&MicroBatch> {
+        self.batches.get(digest).map(|s| &s.batch)
+    }
+
+    pub fn has_observed_tx(&self, tx_id: &[u8; 32]) -> bool {
+        self.observed_tx_ids.contains(tx_id)
+    }
+
+    fn evict_digest(&mut self, digest: &[u8; 32]) {
+        if let Some(removed) = self.batches.remove(digest) {
+            self.total_bytes = self.total_bytes.saturating_sub(removed.encoded_bytes);
+            if let Some(vf) = self
+                .per_validator_fifo
+                .get_mut(&removed.batch.origin_validator_idx)
+            {
+                vf.retain(|d| d != digest);
+            }
+            for tx_id in removed.tx_pos.keys() {
+                if self
+                    .tx_to_batch
+                    .get(tx_id)
+                    .is_some_and(|(bd, _)| bd == digest)
+                {
+                    self.tx_to_batch.remove(tx_id);
+                }
+            }
+        }
+        self.global_fifo.retain(|d| d != digest);
+    }
+
+    /// Inserts an already-verified [`MicroBatch`] while enforcing `<= 16` batches/validator and `<= 32 MiB` total.
+    pub fn insert_verified_batch(&mut self, batch: MicroBatch) -> [u8; 32] {
+        let digest = batch.batch_digest();
+        if self.batches.contains_key(&digest) {
+            return digest;
+        }
+        let encoded_bytes = cbor2::serialized_size(&batch)
+            .ok()
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(1024);
+        if encoded_bytes > MAX_VERIFIED_BATCH_STORE_BYTES {
+            return digest;
+        }
+        while self.validator_batch_count(batch.origin_validator_idx) >= MAX_BATCHES_PER_VALIDATOR {
+            let Some(oldest) = self
+                .per_validator_fifo
+                .get_mut(&batch.origin_validator_idx)
+                .and_then(VecDeque::pop_front)
+            else {
+                break;
+            };
+            self.evict_digest(&oldest);
+        }
+        while self.total_bytes.saturating_add(encoded_bytes) > MAX_VERIFIED_BATCH_STORE_BYTES {
+            let Some(oldest) = self.global_fifo.pop_front() else {
+                break;
+            };
+            self.evict_digest(&oldest);
+        }
+        let mut tx_pos = BTreeMap::new();
+        for (idx, entry) in batch.tx_entries.iter().enumerate() {
+            let tx_id = entry.tx_id();
+            tx_pos.insert(tx_id, idx);
+            self.tx_to_batch.insert(tx_id, (digest, idx));
+            if self.observed_tx_ids.insert(tx_id) {
+                self.observed_tx_fifo.push_back(tx_id);
+                while self.observed_tx_fifo.len() > MAX_MEMPOOL_TXS * 2 {
+                    if let Some(old_tx) = self.observed_tx_fifo.pop_front() {
+                        self.observed_tx_ids.remove(&old_tx);
+                    }
+                }
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_add(encoded_bytes);
+        self.global_fifo.push_back(digest);
+        self.per_validator_fifo
+            .entry(batch.origin_validator_idx)
+            .or_default()
+            .push_back(digest);
+        self.batches.insert(
+            digest,
+            StoredMicroBatch {
+                batch,
+                encoded_bytes,
+                tx_pos,
+            },
+        );
+        digest
+    }
+}
+
+impl CompactProposal {
+    /// Compresses a sealed [`QtnSimplexBlock`] into a `~1.35 KB` [`CompactProposal`] referencing
+    /// known [`MicroBatch`]es in `store` (`RFC-004` §6.2). Returns `None` if more than `16`
+    /// transactions (`> 64 KiB`) are unbatched so the caller can fall back to `AnnounceBlock`.
+    pub fn from_block_and_store(
+        block: &QtnSimplexBlock,
+        store: &VerifiedBatchStore,
+    ) -> Option<Self> {
+        let header = block.header.clone()?;
+        let witnesses = block.detached_witnesses.as_ref()?;
+        if block.canonical_txs.len() != witnesses.tx_witnesses.len()
+            || block.canonical_sys_ops.len() != witnesses.sysop_witnesses.len()
+        {
+            return None;
+        }
+        let mut batch_slices: Vec<MicroBatchSliceRef> = Vec::new();
+        let mut cursor = 0usize;
+        while cursor < block.canonical_txs.len()
+            && batch_slices.len() < MAX_COMPACT_PROPOSAL_BATCH_SLICES
+        {
+            let first_id = block.canonical_txs[cursor].tx_id();
+            let Some(&(bd, first_pos)) = store.tx_to_batch.get(&first_id) else {
+                break;
+            };
+            let Some(stored) = store.batches.get(&bd) else {
+                break;
+            };
+            if first_pos >= 64
+                || stored.batch.tx_entries.get(first_pos) != Some(&block.canonical_txs[cursor])
+                || stored.batch.witnesses.tx_witnesses.get(first_pos)
+                    != Some(&witnesses.tx_witnesses[cursor])
+            {
+                break;
+            }
+            let mut mask = 1u64 << first_pos;
+            let mut last_pos = first_pos;
+            cursor += 1;
+            while cursor < block.canonical_txs.len() {
+                let next_id = block.canonical_txs[cursor].tx_id();
+                let Some(&(nbd, npos)) = store.tx_to_batch.get(&next_id) else {
+                    break;
+                };
+                if nbd != bd
+                    || npos <= last_pos
+                    || npos >= 64
+                    || stored.batch.tx_entries.get(npos) != Some(&block.canonical_txs[cursor])
+                    || stored.batch.witnesses.tx_witnesses.get(npos)
+                        != Some(&witnesses.tx_witnesses[cursor])
+                {
+                    break;
+                }
+                mask |= 1u64 << npos;
+                last_pos = npos;
+                cursor += 1;
+            }
+            batch_slices.push(MicroBatchSliceRef {
+                origin_validator_idx: stored.batch.origin_validator_idx,
+                batch_seq: stored.batch.batch_seq,
+                batch_digest: ByteArray::new(bd),
+                tx_accept_mask: mask,
+                sysop_accept_mask: 0,
+            });
+        }
+
+        let rem_txs = block.canonical_txs.len() - cursor;
+        if rem_txs > MAX_COMPACT_PROPOSAL_INLINE_TXS {
+            return None;
+        }
+        let inline_sys_ops = block.canonical_sys_ops.clone();
+        let inline_txs = block.canonical_txs[cursor..].to_vec();
+        let inline_witnesses = DetachedWitnessBundle {
+            sysop_witnesses: witnesses.sysop_witnesses.clone(),
+            tx_witnesses: witnesses.tx_witnesses[cursor..].to_vec(),
+        };
+        let inline_bytes = cbor2::serialized_size(&(&inline_sys_ops, &inline_txs, &inline_witnesses))
+            .ok()
+            .and_then(|n| usize::try_from(n).ok())?;
+        if inline_bytes > MAX_COMPACT_PROPOSAL_INLINE_BYTES {
+            return None;
+        }
+        Some(Self {
+            version: 1,
+            header,
+            batch_slices,
+            inline_sys_ops,
+            inline_txs,
+            inline_witnesses,
+        })
+    }
+
+    /// Attempts to assemble the full [`QtnSimplexBlock`] from `store`.
+    /// - Returns `Ok(Ok(block))` when all referenced micro-batches are present and match all header roots.
+    /// - Returns `Ok(Err(missing))` (`Vec<(origin_validator_idx, batch_digest)>`) when batches are missing.
+    /// - Returns `Err(reason)` if the proposal violates structural bounds or header subtree roots.
+    pub fn try_assemble_block(
+        &self,
+        store: &VerifiedBatchStore,
+        participants: &[MlDsa65PublicKey],
+    ) -> Result<Result<QtnSimplexBlock, Vec<(u16, [u8; 32])>>, String> {
+        if self.version != 1 || self.header.version != SIMPLEX_HEADER_VERSION {
+            return Err("COMPACT_PROPOSAL_UNSUPPORTED_VERSION".into());
+        }
+        if self.batch_slices.len() > MAX_COMPACT_PROPOSAL_BATCH_SLICES {
+            return Err("COMPACT_PROPOSAL_TOO_MANY_BATCH_SLICES".into());
+        }
+        if self.inline_txs.len() > MAX_COMPACT_PROPOSAL_INLINE_TXS {
+            return Err("COMPACT_PROPOSAL_TOO_MANY_INLINE_TXS".into());
+        }
+        if self.inline_txs.len() != self.inline_witnesses.tx_witnesses.len()
+            || self.inline_sys_ops.len() != self.inline_witnesses.sysop_witnesses.len()
+        {
+            return Err("COMPACT_PROPOSAL_INLINE_WITNESS_COUNT_MISMATCH".into());
+        }
+        let inline_sz = cbor2::serialized_size(&(
+            &self.inline_sys_ops,
+            &self.inline_txs,
+            &self.inline_witnesses,
+        ))
+        .map_err(|e| e.to_string())?;
+        if inline_sz > MAX_COMPACT_PROPOSAL_INLINE_BYTES as u64 {
+            return Err("COMPACT_PROPOSAL_INLINE_PAYLOAD_TOO_LARGE".into());
+        }
+        let prop_idx = self.header.proposer_validator_idx as usize;
+        let proposer_pk = participants
+            .get(prop_idx)
+            .ok_or("COMPACT_PROPOSAL_PROPOSER_OUT_OF_RANGE")?;
+
+        let mut missing = Vec::new();
+        for s in &self.batch_slices {
+            if (s.origin_validator_idx as usize) >= participants.len() {
+                return Err("COMPACT_PROPOSAL_SLICE_ORIGIN_OUT_OF_RANGE".into());
+            }
+            if !store.contains_batch(&s.batch_digest) {
+                if !missing.iter().any(|(_, d)| d == &*s.batch_digest) {
+                    missing.push((s.origin_validator_idx, *s.batch_digest));
+                }
+            }
+        }
+        if !missing.is_empty() {
+            return Ok(Err(missing));
+        }
+
+        let mut canonical_sys_ops = Vec::with_capacity(self.header.system_op_count as usize);
+        let mut sysop_witnesses = Vec::with_capacity(self.header.system_op_count as usize);
+        let mut canonical_txs = Vec::with_capacity(self.header.tx_count as usize);
+        let mut tx_witnesses = Vec::with_capacity(self.header.tx_count as usize);
+
+        for s in &self.batch_slices {
+            let batch = store
+                .get_batch(&s.batch_digest)
+                .ok_or("COMPACT_PROPOSAL_MISSING_BATCH")?;
+            if batch.origin_validator_idx != s.origin_validator_idx
+                || batch.batch_seq != s.batch_seq
+            {
+                return Err("COMPACT_PROPOSAL_SLICE_META_MISMATCH".into());
+            }
+            if s.sysop_accept_mask != 0 {
+                if batch.sys_ops.len() < 32
+                    && (s.sysop_accept_mask >> batch.sys_ops.len()) != 0
+                {
+                    return Err("COMPACT_PROPOSAL_SYSOP_MASK_OUT_OF_BOUNDS".into());
+                }
+                for j in 0..batch.sys_ops.len() {
+                    if ((s.sysop_accept_mask >> j) & 1) == 1 {
+                        canonical_sys_ops.push(batch.sys_ops[j].clone());
+                        sysop_witnesses.push(batch.witnesses.sysop_witnesses[j].clone());
+                    }
+                }
+            }
+            if s.tx_accept_mask != 0 {
+                if batch.tx_entries.len() < 64
+                    && (s.tx_accept_mask >> batch.tx_entries.len()) != 0
+                {
+                    return Err("COMPACT_PROPOSAL_TX_MASK_OUT_OF_BOUNDS".into());
+                }
+                for i in 0..batch.tx_entries.len() {
+                    if ((s.tx_accept_mask >> i) & 1) == 1 {
+                        canonical_txs.push(batch.tx_entries[i].clone());
+                        tx_witnesses.push(batch.witnesses.tx_witnesses[i].clone());
+                    }
+                }
+            }
+        }
+        canonical_sys_ops.extend_from_slice(&self.inline_sys_ops);
+        sysop_witnesses.extend_from_slice(&self.inline_witnesses.sysop_witnesses);
+        canonical_txs.extend_from_slice(&self.inline_txs);
+        tx_witnesses.extend_from_slice(&self.inline_witnesses.tx_witnesses);
+
+        if canonical_txs.len() != self.header.tx_count as usize
+            || canonical_sys_ops.len() != self.header.system_op_count as usize
+        {
+            return Err("COMPACT_PROPOSAL_ASSEMBLED_COUNT_MISMATCH".into());
+        }
+        let tx_ids: Vec<[u8; 32]> = canonical_txs.iter().map(CanonicalTxEntry::tx_id).collect();
+        if compute_tx_subtree_root(&tx_ids) != *self.header.tx_subtree_root {
+            return Err("COMPACT_PROPOSAL_TX_SUBTREE_ROOT_MISMATCH".into());
+        }
+        if !verify_canonical_sysops_root(&canonical_sys_ops, &self.header.system_ops_subtree_root) {
+            return Err("COMPACT_PROPOSAL_SYSOPS_SUBTREE_ROOT_MISMATCH".into());
+        }
+        let detached = DetachedWitnessBundle {
+            sysop_witnesses,
+            tx_witnesses,
+        };
+        if detached.subtree_root() != *self.header.witness_subtree_root {
+            return Err("COMPACT_PROPOSAL_WITNESS_SUBTREE_ROOT_MISMATCH".into());
+        }
+
+        Ok(Ok(QtnSimplexBlock {
+            epoch: self.header.epoch,
+            view: self.header.view,
+            parent_view: self.header.parent_view,
+            parent_digest: self.header.parent_digest,
+            proposer_pk: ByteArray::new(*proposer_pk.as_array()),
+            proposer_account: self.header.proposer_account,
+            height: self.header.height,
+            timestamp_unix_ms: self.header.timestamp_unix_ms,
+            block_entropy: self.header.block_entropy,
+            system_ops: Vec::new(),
+            txs: Vec::new(),
+            expected_block_state_root: self.header.block_state_root,
+            expected_header_hash: self.header.header_hash,
+            randao_reveal: self.header.randao_reveal,
+            next_randao_commit: self.header.next_randao_commit,
+            latest_strong_beacon: self.header.latest_strong_beacon,
+            latest_strong_beacon_round: self.header.latest_strong_beacon_round,
+            settled_strong_beacon: self.header.settled_strong_beacon.clone(),
+            chain_id: self.header.chain_id.clone(),
+            header: Some(self.header.clone()),
+            canonical_sys_ops,
+            canonical_txs,
+            detached_witnesses: Some(detached),
+        }))
     }
 }
 
@@ -360,14 +1173,22 @@ pub enum QtnBackfillMessage {
         #[cbor(key = 3)]
         from_height: u64,
     },
-    /// Consecutive finalized blocks answering `RequestFinalized`. `certificate` is the encoded
-    /// Simplex finalization of the last block, which commits to the others through their parent
-    /// digests.
+    /// Consecutive finalized blocks answering `RequestFinalized`. Authenticated either by the last
+    /// block's direct `certificate` (hot window) or by `auth = Some(LandmarkAnchored { .. })` (cold >24h window).
     FinalizedBatch {
         #[cbor(key = 4)]
         blocks: Vec<QtnSimplexBlock>,
         #[cbor(key = 5)]
+        #[serde(default)]
         certificate: ByteBuf,
+        #[cbor(key = 6)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auth: Option<BatchFinalityAuth>,
+    },
+    /// Broadcasts a compact micro-batch-referenced proposal (`~1.35 KB` for 1,000 txs, `RFC-004` §6.2).
+    AnnounceCompactProposal {
+        #[cbor(key = 7)]
+        proposal: CompactProposal,
     },
 }
 
@@ -412,11 +1233,13 @@ impl From<&FinalizedSimplexEntry> for FinalizedBlockInfo {
     }
 }
 
-/// Consecutive finalized blocks ending at a block finalized by its own `certificate`.
+/// Consecutive finalized blocks authenticated either by the last block's `MlDsa65Certificate` or
+/// by a permanent `L1LandmarkRecord` (`RFC-004` §4.3).
 #[derive(Clone, Debug)]
 pub struct FinalizedRange {
     pub blocks: Vec<QtnSimplexBlock>,
     pub certificate: Vec<u8>,
+    pub auth: Option<BatchFinalityAuth>,
 }
 
 /// Accumulates consecutive finalized blocks for a `FinalizedBatch`, cutting only after a block
@@ -468,6 +1291,7 @@ impl BatchBuilder {
         Some(FinalizedRange {
             blocks: self.blocks,
             certificate,
+            auth: None,
         })
     }
 }
@@ -481,10 +1305,50 @@ struct BackfillActions {
     request_finalized_from: Option<u64>,
     /// Newly finalized entries and their incremental [`StateDelta`]s to persist.
     committed: Vec<(FinalizedSimplexEntry, StateDelta)>,
+    /// Verified permanent [`L1LandmarkRecord`]s obtained during cold `LandmarkAnchored` catch-up.
+    landmarks_to_persist: Vec<L1LandmarkRecord>,
 }
 
 pub(crate) fn digest_bytes(digest: &Sha256Digest) -> [u8; 32] {
     digest.as_ref().try_into().expect("32-byte digest")
+}
+
+pub(crate) fn extract_cert_signatures(cert: &MlDsa65Certificate) -> Option<Vec<(u16, ByteBuf)>> {
+    let mut out = Vec::with_capacity(cert.signatures.len());
+    for (signer, lazy_sig) in cert.signers.iter().zip(cert.signatures.iter()) {
+        let sig = lazy_sig.get()?;
+        let idx = u16::try_from(usize::from(signer)).ok()?;
+        out.push((idx, ByteBuf::from(sig.as_ref().to_vec())));
+    }
+    Some(out)
+}
+
+pub(crate) fn is_l1_landmark_boundary(entry: &FinalizedSimplexEntry) -> bool {
+    entry.height > 0
+        && (entry.simplex_block.settled_strong_beacon.is_some()
+            || entry
+                .height
+                .is_multiple_of(qtn_core::chain_kernel::DEFAULT_STRONG_BEACON_WINDOW_BLOCKS))
+}
+
+    /// Checks that `certificate` is a valid Simplex finalization of `header`.
+pub(crate) fn verify_header_finalization(
+    scheme: &MlDsa65SimplexScheme,
+    header: &SimplexHeader,
+    certificate: &MlDsa65Certificate,
+) -> bool {
+    let digest = Sha256Digest::from(header.simplex_digest());
+    let round = Round::new(Epoch::new(header.epoch), View::new(header.view));
+    let proposal = Proposal::new(round, View::new(header.parent_view), digest);
+    let mut rng = ChaCha20Rng::seed_from_u64(0x5EED_F1A1);
+    scheme.verify_certificate(
+        &mut rng,
+        SimplexSubject::Finalize {
+            proposal: &proposal,
+        },
+        certificate,
+        &Sequential,
+    )
 }
 
 /// Checks that `certificate` is a valid Simplex finalization of `block` (with digest `digest`).
@@ -601,6 +1465,9 @@ pub struct QtnConsensusState {
     highest_announced_height: u64,
     /// Single authoritative finalized ledger state machine (`MT-01`: mutated incrementally in `O(Δ)`).
     canonical_chain: Box<QuantumTrustChain>,
+    /// Lock-free persistent `rpds` account-credential & `dACME` snapshot updated in `O(Δ log A)`
+    /// on block finalization so RPC & micro-batch workers verify signatures outside the mutex (`RFC-004` §5.3).
+    auth_snapshot: Arc<RwLock<Arc<ChainAuthSnapshot>>>,
     /// Attributable Simplex equivocation evidence extracted from `Activity` reports.
     equivocations: Vec<(MlDsa65PublicKey, SigningFraudEvidence)>,
     /// Waiters triggered whenever `finalized_log.len()` reaches or exceeds target count.
@@ -621,6 +1488,30 @@ pub struct QtnConsensusState {
     /// anchors proposal pacing to local arrival time so a `+4.9s` forward-skewed Byzantine parent
     /// cannot stall the next honest leader past `leader_timeout`).
     parent_received_instant: BTreeMap<Sha256Digest, std::time::Instant>,
+    /// Optional pinned WOTS-C `validator_set_root` (`FinalityAggregateAir` upper 6-level root)
+    /// authenticating `L1LandmarkAuthProof::Stark` records during P2P catch-up (`RFC-004` §4.1).
+    wots_validator_set_root: Option<[u8; 32]>,
+    /// Subscribers notified asynchronously whenever a new [`L1LandmarkRecord`] is persisted.
+    landmark_notifiers: Vec<futures::channel::mpsc::UnboundedSender<L1LandmarkRecord>>,
+    /// Shared verified micro-batch store (`CH_MEMPOOL_BATCH = 9`, `RFC-004` §6.1–§6.2).
+    pub batch_store: Arc<Mutex<VerifiedBatchStore>>,
+    /// Newly admitted local transactions awaiting routing by [`spawn_micro_batch_actor`].
+    micro_batch_outbox: VecDeque<SignedPasskeyTx>,
+}
+
+/// Cached next-leader speculative proposal built during the Notarize vote-aggregation RTT window
+/// (`RFC-004` §6.3, `~0 ms` zero-latency proposal emission on view entry).
+pub(crate) struct PrebuiltNextProposal {
+    pub epoch: u64,
+    pub view: u64,
+    pub parent_view: u64,
+    pub parent_digest: Sha256Digest,
+    pub predicted_ts_ms: u64,
+    pub threshold_pool_len: usize,
+    pub prep_token: Option<u64>,
+    pub digest: Sha256Digest,
+    pub block: QtnSimplexBlock,
+    pub header_hash: [u8; 32],
 }
 
 fn transient_proposal_error(err: &str) -> bool {
@@ -630,6 +1521,11 @@ fn transient_proposal_error(err: &str) -> bool {
         "BLOCK_RATE_LIMITED",
         "SIGNING_DISPUTE_STILL_OPEN",
         "UNBOND_COOLDOWN_ACTIVE",
+        "threshold backlog full",
+        "vetKD order already pending for caller",
+        "TIMELOCK_LOCKED",
+        "RESHARE_PHASE_NOT_DUE",
+        "VETKD_DELIVERY_RESPONSE_WINDOW_STILL_OPEN",
     ]
     .iter()
     .any(|e| err.contains(e))
@@ -661,6 +1557,9 @@ impl QtnConsensusState {
             }
             None => os_seeded_rng().fill(&mut *randao_master_seed),
         }
+        let initial_auth_snapshot = Arc::new(RwLock::new(Arc::new(ChainAuthSnapshot::from_chain(
+            &canonical_chain,
+        ))));
         Self {
             template: Arc::new(template),
             scheme,
@@ -687,6 +1586,7 @@ impl QtnConsensusState {
             sync_peer_cursor: 0,
             highest_announced_height: 0,
             canonical_chain,
+            auth_snapshot: initial_auth_snapshot,
             equivocations: Vec::new(),
             finality_waiters: Vec::new(),
             last_storage_commit: None,
@@ -698,19 +1598,122 @@ impl QtnConsensusState {
                 m.insert(genesis_digest, std::time::Instant::now());
                 m
             },
+            wots_validator_set_root: None,
+            landmark_notifiers: Vec::new(),
+            batch_store: Arc::new(Mutex::new(VerifiedBatchStore::new())),
+            micro_batch_outbox: VecDeque::new(),
         }
     }
 
+    /// Pins the active epoch's WOTS-C `validator_set_root` (`FinalityAggregateAir` upper Merkle root).
+    pub fn set_wots_validator_set_root(&mut self, root: [u8; 32]) {
+        self.wots_validator_set_root = Some(root);
+    }
+
+    /// Returns the pinned WOTS-C `validator_set_root`, if configured.
+    pub fn wots_validator_set_root(&self) -> Option<[u8; 32]> {
+        self.wots_validator_set_root
+    }
+
+    /// Subscribes to newly persisted local [`L1LandmarkRecord`]s (used by [`spawn_landmark_wots_actor`]).
+    pub fn subscribe_landmarks(
+        &mut self,
+    ) -> futures::channel::mpsc::UnboundedReceiver<L1LandmarkRecord> {
+        let (tx, rx) = futures::channel::mpsc::unbounded();
+        self.landmark_notifiers.push(tx);
+        rx
+    }
+
+    pub(crate) fn notify_landmark_persisted(&mut self, record: &L1LandmarkRecord) {
+        self.landmark_notifiers
+            .retain(|tx| tx.unbounded_send(record.clone()).is_ok());
+    }
+
     /// Enqueues a signed transaction into this validator's local mempool (deduplicated and capped
-    /// at [`MAX_MEMPOOL_TXS`]).
+    /// at [`MAX_MEMPOOL_TXS`]) and stages it for `CH_MEMPOOL_BATCH` primary/backup dissemination.
     pub fn submit_tx(&mut self, tx: SignedPasskeyTx) -> bool {
         let digest = tx.signing_digest();
         if self.mempool_seen.contains(&digest) || self.mempool.len() >= MAX_MEMPOOL_TXS {
             return false;
         }
         self.mempool_seen.insert(digest);
+        if self.micro_batch_outbox.len() >= MAX_MEMPOOL_TXS {
+            self.micro_batch_outbox.pop_front();
+        }
+        self.micro_batch_outbox.push_back(tx.clone());
         self.mempool.push_back(tx);
         true
+    }
+
+    /// Ingests pre-verified transactions from a network [`MicroBatch`] into `mempool` without
+    /// re-queuing them into `micro_batch_outbox` (preventing re-broadcast loops).
+    pub(crate) fn ingest_verified_micro_batch_txs(&mut self, txs: Vec<SignedPasskeyTx>) -> usize {
+        let mut added = 0usize;
+        for tx in txs {
+            let digest = tx.signing_digest();
+            if self.mempool_seen.contains(&digest) || self.mempool.len() >= MAX_MEMPOOL_TXS {
+                continue;
+            }
+            if self
+                .canonical_chain
+                .accounts
+                .get(&tx.sender)
+                .is_some_and(|a| tx.nonce <= a.tx_nonce)
+            {
+                continue;
+            }
+            self.mempool_seen.insert(digest);
+            self.mempool.push_back(tx);
+            added += 1;
+        }
+        added
+    }
+
+    /// Number of signed transactions currently queued in this validator's local mempool.
+    pub fn mempool_len(&self) -> usize {
+        self.mempool.len()
+    }
+
+    /// Looks up a verified or raw received [`QtnSimplexBlock`] cached by consensus digest.
+    #[cfg(test)]
+    pub(crate) fn block_by_digest(&self, d: &Sha256Digest) -> Option<QtnSimplexBlock> {
+        self.verified_blocks
+            .get(d)
+            .map(|c| c.simplex_block.clone())
+            .or_else(|| self.received_raw.get(d).cloned())
+    }
+
+    pub(crate) fn drain_micro_batch_outbox(&mut self, max_items: usize) -> Vec<SignedPasskeyTx> {
+        let take = self.micro_batch_outbox.len().min(max_items);
+        self.micro_batch_outbox.drain(..take).collect()
+    }
+
+    /// Returns this validator's participant index (`0..N`) if it is an active signer in `scheme`.
+    pub fn local_validator_index(&self) -> Option<u16> {
+        let my_pk = self.scheme.signing_key()?.public_key();
+        self.scheme
+            .participants()
+            .iter()
+            .position(|p| p == &my_pk)
+            .and_then(|i| u16::try_from(i).ok())
+    }
+
+    /// Returns `Some(my_pk)` if this validator is Commonware `RoundRobin::<Sha256>`'s scheduled
+    /// leader for `(epoch, view)` (`RFC-004` §6.3).
+    pub fn is_local_round_robin_leader(&self, epoch: u64, view: u64) -> Option<MlDsa65PublicKey> {
+        let my_pk = self.scheme.signing_key()?.public_key();
+        let participants = self.scheme.participants();
+        if participants.is_empty() {
+            return None;
+        }
+        let elector =
+            <RoundRobin<Sha256> as ElectorConfig<MlDsa65SimplexScheme>>::build(
+                RoundRobin::<Sha256>::default(),
+                participants,
+            );
+        let leader_idx = elector.elect(Round::new(Epoch::new(epoch), View::new(view)), ());
+        let elected_pk = participants.get(usize::from(leader_idx))?;
+        (elected_pk == &my_pk).then_some(my_pk)
     }
 
     /// Exports a full `ChainLedgerSnapshot` on demand for explicit checkpointing/tests (`MT-01`).
@@ -842,6 +1845,17 @@ impl QtnConsensusState {
         })
     }
 
+    /// Returns a clone of the shared lock-free `ChainAuthSnapshot` handle so HTTP RPC & micro-batch
+    /// workers can verify `ML-DSA-65` / `ES256` / `dACME` signatures outside `Mutex<QtnConsensusState>`.
+    pub fn auth_snapshot_handle(&self) -> Arc<RwLock<Arc<ChainAuthSnapshot>>> {
+        Arc::clone(&self.auth_snapshot)
+    }
+
+    /// Reads the latest immutable `ChainAuthSnapshot` (`O(1)` `Arc` clone).
+    pub fn current_auth_snapshot(&self) -> Arc<ChainAuthSnapshot> {
+        self.auth_snapshot.read().unwrap().clone()
+    }
+
     /// `O(log A)` single-account lookup for `/rpc/account/{id}` without cloning `ChainLedgerSnapshot`.
     pub fn account_state(&self, id: AccountId) -> Option<PasskeyAccountState> {
         self.canonical_chain.accounts.get(&id).cloned()
@@ -850,16 +1864,9 @@ impl QtnConsensusState {
     /// Verifies Passkey signature/nonce/ratchet rules for `tx` against the sender account alone,
     /// avoiding a full `ChainLedgerSnapshot` clone on every `POST /rpc/tx`.
     pub fn verify_passkey_tx(&self, tx: &SignedPasskeyTx) -> Result<(), String> {
-        let mut sender_only = BTreeMap::new();
-        if let Some(acct) = self.canonical_chain.accounts.get(&tx.sender) {
-            sender_only.insert(tx.sender, acct.clone());
-        }
-        QuantumTrustChain::verify_passkey_auth_on(
-            &self.canonical_chain.chain_id,
-            &sender_only,
-            tx,
-        )
-        .map(|_| ())
+        self.current_auth_snapshot()
+            .verify_mempool_tx_admission(tx)
+            .map(|_| ())
     }
 
     /// Configures whether synchronous verification forbids fallback to standalone `None` commitments.
@@ -1029,6 +2036,8 @@ impl QtnConsensusState {
         self.tip_epoch = 0;
         self.tip_view = 0;
         self.finalized_total = usize::try_from(restored_height).unwrap_or(usize::MAX);
+        *self.auth_snapshot.write().unwrap() =
+            Arc::new(ChainAuthSnapshot::from_chain(&restored_chain));
         self.canonical_chain = restored_chain;
     }
 
@@ -1049,6 +2058,7 @@ impl QtnConsensusState {
                 .ok_or("MISSING_PARENT_SNAPSHOT")?;
             let p_next = Sha256Digest::from(*cached.simplex_block.parent_digest);
             path.push((
+                digest_bytes(&cursor),
                 cached.state_delta.clone(),
                 cached.ledger_block.header_hash(),
             ));
@@ -1056,16 +2066,30 @@ impl QtnConsensusState {
         }
         path.reverse();
         let mut undos = Vec::with_capacity(path.len());
-        for (delta, hh) in &path {
+        let mut apply_err: Option<String> = None;
+        for (sd, delta, hh) in &path {
             match self.canonical_chain.apply_state_delta_reversible(delta, *hh, None) {
-                Ok(u) => undos.push(u),
-                Err(e) => {
-                    for prev_u in undos.into_iter().rev() {
-                        let _ = prev_u.rollback(&mut self.canonical_chain);
+                Ok(u) => {
+                    undos.push(u);
+                    if let Err(e) = self
+                        .canonical_chain
+                        .advance_header_log_with_simplex_digest(sd)
+                    {
+                        apply_err = Some(e);
+                        break;
                     }
-                    return Err(e);
+                }
+                Err(e) => {
+                    apply_err = Some(e);
+                    break;
                 }
             }
+        }
+        if let Some(e) = apply_err {
+            for prev_u in undos.into_iter().rev() {
+                let _ = prev_u.rollback(&mut self.canonical_chain);
+            }
+            return Err(e);
         }
         let res = f(&mut self.canonical_chain);
         let mut rollback_err: Option<String> = None;
@@ -1551,7 +2575,7 @@ impl QtnConsensusState {
             if current.priority() >= cmd.priority() {
                 return Err("equal or higher priority action already queued".into());
             }
-        } else if self.threshold_pool.len() >= 64 {
+        } else if self.threshold_pool.len() >= MAX_THRESHOLD_POOL_CMDS {
             return Err("threshold queue full".into());
         }
         Ok(true)
@@ -1570,7 +2594,7 @@ impl QtnConsensusState {
                 return Err("conflicting queued order nonce".into());
             }
         }
-        if self.order_pool.len() >= 64 {
+        if self.order_pool.len() >= MAX_GATEWAY_ORDER_POOL {
             return Err("gateway queue full".into());
         }
         Ok(())
@@ -1683,11 +2707,26 @@ impl QtnConsensusState {
         &mut self,
         context: &SimplexContext<Sha256Digest, MlDsa65PublicKey>,
     ) -> Option<PendingProposal> {
+        self.prepare_proposal_with_timestamp(context, None, true)
+    }
+
+    pub(crate) fn prepare_proposal_with_timestamp(
+        &mut self,
+        context: &SimplexContext<Sha256Digest, MlDsa65PublicKey>,
+        explicit_ts_ms: Option<u64>,
+        mutate_pools: bool,
+    ) -> Option<PendingProposal> {
         let parent_digest = context.parent.1;
         let parent_meta = *self.snapshots.get(&parent_digest)?;
         let proposer_account = self.proposer_account_for(&context.leader);
         let next_height = parent_meta.height.saturating_add(1);
-        let next_ts = self.next_proposal_timestamp_ms(parent_meta.last_block_timestamp_ms);
+        let min_ts = parent_meta
+            .last_block_timestamp_ms
+            .saturating_add(MIN_BLOCK_TIMESTAMP_STEP_MS);
+        let next_ts = match explicit_ts_ms {
+            Some(ts) => ts.max(min_ts),
+            None => self.next_proposal_timestamp_ms(parent_meta.last_block_timestamp_ms),
+        };
         let view_round = context.round.view().get();
         let need_standalone_v8 = !self.require_external_commitments;
         let fallback_entropy = self.fallback_proposal_entropy(
@@ -1697,11 +2736,11 @@ impl QtnConsensusState {
         );
         let local_randao_seed = Zeroizing::new(*self.randao_master_seed);
 
-        let mut budget = MAX_BACKFILL_MSG_BYTES - 512 * 1024;
-        let candidate_batch: Vec<SignedPasskeyTx> = self
+        let mut budget = MAX_BACKFILL_MSG_BYTES - PROPOSAL_WIRE_RESERVE_BYTES;
+        let mut candidate_batch: Vec<SignedPasskeyTx> = self
             .mempool
             .iter()
-            .take(16)
+            .take(MAX_PROPOSAL_USER_TXS)
             .filter(|t| {
                 let Some(size) = cbor2::serialized_size(*t)
                     .ok()
@@ -1717,24 +2756,56 @@ impl QtnConsensusState {
             })
             .cloned()
             .collect();
+        // Sort same-sender pipelined transactions by ascending `nonce` while preserving relative
+        // arrival order across distinct senders so multi-tx sender bursts execute contiguously!
+        let mut first_pos: BTreeMap<AccountId, usize> = BTreeMap::new();
+        for (idx, tx) in candidate_batch.iter().enumerate() {
+            first_pos.entry(tx.sender).or_insert(idx);
+        }
+        candidate_batch.sort_by_key(|tx| (first_pos[&tx.sender], tx.nonce));
 
         let mut commands: Vec<_> = self.threshold_pool.values().cloned().collect();
         commands.sort_by_key(|cmd| std::cmp::Reverse(cmd.priority()));
-        let raw_ops: Vec<SystemOp> = commands
-            .into_iter()
-            .take(32)
-            .map(|command| SystemOp::Threshold { command })
-            .chain(
-                self.order_pool
-                    .values()
-                    .take(8)
-                    .cloned()
-                    .map(|order| SystemOp::EnqueueGatewayOrder { order }),
-            )
-            .collect();
+        let mut selected_cmds = Vec::new();
+        for cmd in commands.into_iter().take(MAX_PROPOSAL_THRESHOLD_CMDS) {
+            let Some(size) = cbor2::serialized_size(&cmd)
+                .ok()
+                .and_then(|n| usize::try_from(n).ok())
+            else {
+                continue;
+            };
+            if size + 8 <= budget {
+                budget -= size + 8;
+                selected_cmds.push(cmd);
+            }
+        }
+        let mut selected_orders = Vec::new();
+        for order in self
+            .order_pool
+            .values()
+            .take(MAX_PROPOSAL_GATEWAY_ORDERS)
+        {
+            let Some(size) = cbor2::serialized_size(order)
+                .ok()
+                .and_then(|n| usize::try_from(n).ok())
+            else {
+                continue;
+            };
+            if size + 8 <= budget {
+                budget -= size + 8;
+                selected_orders.push(order.clone());
+            }
+        }
         let on_finalized_tip = parent_digest == self.tip_digest;
 
-        let (prepared, accepted_txs, permanently_rejected, deferred_digests, stale) = self
+        let (
+            prepared,
+            accepted_txs,
+            permanently_rejected,
+            deferred_digests,
+            stale_threshold_keys,
+            stale_order_digests,
+        ) = self
             .with_parent_chain(parent_digest, |chain| {
                 let randao_pair = chain.accounts.get(&proposer_account).map(|acct| {
                     qtn_core::chain_kernel::derive_randao_step(
@@ -1744,186 +2815,100 @@ impl QtnConsensusState {
                         acct.randao_nonce,
                     )
                 });
-                let beacon_seed_op = Self::maybe_build_beacon_seed_sysop(
+                let beacon_seed_ops: Vec<SystemOp> = Self::maybe_build_beacon_seed_sysop(
                     &local_randao_seed,
                     chain,
                     proposer_account,
                     next_height,
                     next_ts,
-                );
+                )
+                .into_iter()
+                .filter(|op| {
+                    cbor2::serialized_size(op)
+                        .ok()
+                        .and_then(|n| usize::try_from(n).ok())
+                        .is_some_and(|sz| sz <= budget)
+                })
+                .collect();
+
+                let outcome = chain.prepare_simplex_block_filtered_with_randao(
+                    proposer_account,
+                    next_height,
+                    next_ts,
+                    view_round,
+                    fallback_entropy,
+                    randao_pair,
+                    beacon_seed_ops,
+                    selected_cmds,
+                    selected_orders,
+                    candidate_batch,
+                    need_standalone_v8,
+                )?;
 
                 let mut permanently_rejected = BTreeSet::new();
                 let mut deferred_digests = BTreeSet::new();
-                let (mut best_prep, accepted_txs) = if candidate_batch.is_empty() {
-                    let prep = chain.prepare_simplex_block_speculative_with_randao(
-                        proposer_account,
-                        next_height,
-                        next_ts,
-                        view_round,
-                        fallback_entropy,
-                        randao_pair,
-                        Vec::new(),
-                        Vec::new(),
-                        need_standalone_v8,
-                    )?;
-                    (prep, Vec::new())
-                } else {
-                    match chain.prepare_simplex_block_speculative_with_randao(
-                        proposer_account,
-                        next_height,
-                        next_ts,
-                        view_round,
-                        fallback_entropy,
-                        randao_pair,
-                        Vec::new(),
-                        candidate_batch.clone(),
-                        need_standalone_v8,
-                    ) {
-                        Ok(prep) => (prep, candidate_batch),
-                        Err(_) => {
-                            let mut accepted_txs = Vec::new();
-                            for tx in candidate_batch {
-                                let mut combined = accepted_txs.clone();
-                                combined.push(tx.clone());
-                                match chain.prepare_simplex_block_speculative_with_randao(
-                                    proposer_account,
-                                    next_height,
-                                    next_ts,
-                                    view_round,
-                                    fallback_entropy,
-                                    randao_pair,
-                                    Vec::new(),
-                                    combined,
-                                    false,
-                                ) {
-                                    Ok(_) => accepted_txs.push(tx),
-                                    Err(err) => {
-                                        let d = tx.signing_digest();
-                                        let expected_nonce = chain
-                                            .accounts
-                                            .get(&tx.sender)
-                                            .map_or(0, |a| a.tx_nonce)
-                                            .saturating_add(1);
-                                        let is_future_nonce = tx.nonce > expected_nonce;
-                                        let is_transient_limit = transient_proposal_error(&err);
-                                        if on_finalized_tip
-                                            && !is_future_nonce
-                                            && !is_transient_limit
-                                        {
-                                            permanently_rejected.insert(d);
-                                        } else {
-                                            deferred_digests.insert(d);
-                                        }
-                                    }
-                                }
-                            }
-                            let prep = chain.prepare_simplex_block_speculative_with_randao(
-                                proposer_account,
-                                next_height,
-                                next_ts,
-                                view_round,
-                                fallback_entropy,
-                                randao_pair,
-                                Vec::new(),
-                                accepted_txs.clone(),
-                                need_standalone_v8,
-                            )?;
-                            (prep, accepted_txs)
-                        }
+                for (d, _sender, tx_nonce, expected_nonce, err) in outcome.rejected_txs {
+                    let is_future_nonce = tx_nonce > expected_nonce;
+                    let is_transient_limit = transient_proposal_error(&err);
+                    if on_finalized_tip && !is_future_nonce && !is_transient_limit {
+                        permanently_rejected.insert(d);
+                    } else {
+                        deferred_digests.insert(d);
                     }
+                }
+                let stale_cmds = if on_finalized_tip {
+                    outcome.stale_threshold_keys
+                } else {
+                    Vec::new()
+                };
+                let stale_orders = if on_finalized_tip {
+                    outcome
+                        .rejected_order_digests
+                        .into_iter()
+                        .filter(|(_, err)| !transient_proposal_error(err))
+                        .map(|(d, _)| d)
+                        .collect()
+                } else {
+                    Vec::new()
                 };
 
-                let mut bytes = usize::try_from(
-                    cbor2::serialized_size(&accepted_txs).map_err(|e| e.to_string())?,
-                )
-                .map_err(|e| e.to_string())?;
-                let mut candidates = Vec::new();
-                for op in beacon_seed_op.into_iter().chain(raw_ops) {
-                    let size = usize::try_from(
-                        cbor2::serialized_size(&op).map_err(|e| e.to_string())?,
-                    )
-                    .map_err(|e| e.to_string())?;
-                    if bytes + size <= MAX_BACKFILL_MSG_BYTES - 512 * 1024 {
-                        bytes += size;
-                        candidates.push(op);
-                    }
-                }
-                let mut selected = Vec::new();
-                let mut stale = Vec::new();
-                let mut work = vec![candidates];
-                for _ in 0..work[0].len().saturating_mul(2).saturating_sub(1) {
-                    let Some(mut group) = work.pop() else { break };
-                    if group.is_empty() {
-                        break;
-                    }
-                    let proposed = selected.iter().chain(&group).cloned().collect();
-                    match chain.prepare_simplex_block_speculative_with_randao(
-                        proposer_account,
-                        next_height,
-                        next_ts,
-                        view_round,
-                        fallback_entropy,
-                        randao_pair,
-                        proposed,
-                        accepted_txs.clone(),
-                        need_standalone_v8,
-                    ) {
-                        Ok(p) => {
-                            selected.extend(group);
-                            best_prep = p;
-                        }
-                        Err(_) if group.len() > 1 => {
-                            let right = group.split_off(group.len() / 2);
-                            work.push(right);
-                            work.push(group);
-                        }
-                        Err(err)
-                            if on_finalized_tip && !transient_proposal_error(&err) =>
-                        {
-                            stale.extend(group);
-                        }
-                        Err(_) => {}
-                    }
-                }
                 Ok((
-                    best_prep,
-                    accepted_txs,
+                    outcome.prepared,
+                    outcome.accepted_txs,
                     permanently_rejected,
                     deferred_digests,
-                    stale,
+                    stale_cmds,
+                    stale_orders,
                 ))
             })
             .ok()?;
 
-        if !permanently_rejected.is_empty() {
-            self.mempool
-                .retain(|t| !permanently_rejected.contains(&t.signing_digest()));
-            for d in &permanently_rejected {
-                self.mempool_seen.remove(d);
-            }
-        }
-        if !deferred_digests.is_empty() {
-            let mut deferred_txs = Vec::new();
-            let mut kept = VecDeque::with_capacity(self.mempool.len());
-            while let Some(t) = self.mempool.pop_front() {
-                if deferred_digests.contains(&t.signing_digest()) {
-                    deferred_txs.push(t);
-                } else {
-                    kept.push_back(t);
+        if mutate_pools {
+            if !permanently_rejected.is_empty() {
+                self.mempool
+                    .retain(|t| !permanently_rejected.contains(&t.signing_digest()));
+                for d in &permanently_rejected {
+                    self.mempool_seen.remove(d);
                 }
             }
-            kept.extend(deferred_txs);
-            self.mempool = kept;
-        }
-        for op in stale {
-            match op {
-                SystemOp::Threshold { command } => {
-                    self.threshold_pool.remove(&command.pool_key());
+            if !deferred_digests.is_empty() {
+                let mut deferred_txs = Vec::new();
+                let mut kept = VecDeque::with_capacity(self.mempool.len());
+                while let Some(t) = self.mempool.pop_front() {
+                    if deferred_digests.contains(&t.signing_digest()) {
+                        deferred_txs.push(t);
+                    } else {
+                        kept.push_back(t);
+                    }
                 }
-                SystemOp::EnqueueGatewayOrder { order } => {
-                    self.order_pool.remove(&order.request.signing_digest());
-                }
-                _ => {}
+                kept.extend(deferred_txs);
+                self.mempool = kept;
+            }
+            for key in stale_threshold_keys {
+                self.threshold_pool.remove(&key);
+            }
+            for order_digest in stale_order_digests {
+                self.order_pool.remove(&order_digest);
             }
         }
         Some(PendingProposal {
@@ -1954,6 +2939,43 @@ impl QtnConsensusState {
             }
             _ => None,
         });
+        let proposer_validator_idx = self
+            .scheme
+            .participants()
+            .iter()
+            .position(|v| v == &context.leader)
+            .and_then(|i| u16::try_from(i).ok())?;
+        let (canonical_sys_ops, canonical_txs, witnesses) = ledger_block.split_canonical_body();
+        let header = SimplexHeader {
+            version: SIMPLEX_HEADER_VERSION,
+            chain_id: self.template.chain_id.clone(),
+            epoch: context.round.epoch().get(),
+            view: context.round.view().get(),
+            parent_view: context.parent.0.get(),
+            parent_digest: ByteArray::new(parent_arr),
+            proposer_validator_idx,
+            proposer_account: pending.proposer_account,
+            height: ledger_block.height,
+            timestamp_unix_ms: ledger_block.timestamp_unix_ms,
+            block_state_root: ByteArray::new(ledger_block.block_state_root),
+            header_hash: ByteArray::new(header_hash),
+            state_root: ByteArray::new(ledger_block.state_root),
+            parent_header_log_root: ByteArray::new(ledger_block.block_mmb_root),
+            ct_mmb_root: ByteArray::new(ledger_block.ct_mmb_root),
+            tx_subtree_root: ByteArray::new(ledger_block.tx_merkle_root),
+            system_ops_subtree_root: ByteArray::new(ledger_block.system_ops_root),
+            receipts_subtree_root: ByteArray::new(ledger_block.receipts_root),
+            witness_subtree_root: ByteArray::new(witnesses.subtree_root()),
+            tx_count: ledger_block.tx_count as u32,
+            system_op_count: ledger_block.system_ops.len() as u32,
+            block_entropy: ByteArray::new(ledger_block.block_entropy),
+            randao_reveal: ledger_block.pos_seal.randao_reveal,
+            next_randao_commit: ledger_block.pos_seal.next_randao_commit,
+            latest_strong_beacon: state_delta.global_economics.latest_strong_beacon,
+            latest_strong_beacon_round: state_delta.global_economics.latest_strong_beacon_round,
+            settled_strong_beacon: settled_strong_beacon.clone(),
+        };
+        let _ = pending.accepted_txs;
         let simplex_block = QtnSimplexBlock {
             epoch: context.round.epoch().get(),
             view: context.round.view().get(),
@@ -1964,8 +2986,8 @@ impl QtnConsensusState {
             height: ledger_block.height,
             timestamp_unix_ms: ledger_block.timestamp_unix_ms,
             block_entropy: ByteArray::new(ledger_block.block_entropy),
-            system_ops: ledger_block.system_ops.clone(),
-            txs: pending.accepted_txs,
+            system_ops: Vec::new(),
+            txs: Vec::new(),
             expected_block_state_root: ByteArray::new(ledger_block.block_state_root),
             expected_header_hash: ByteArray::new(header_hash),
             randao_reveal: ledger_block.pos_seal.randao_reveal,
@@ -1974,6 +2996,10 @@ impl QtnConsensusState {
             latest_strong_beacon_round: state_delta.global_economics.latest_strong_beacon_round,
             settled_strong_beacon,
             chain_id: self.template.chain_id.clone(),
+            header: Some(header),
+            canonical_sys_ops,
+            canonical_txs,
+            detached_witnesses: Some(witnesses),
         };
         let digest = simplex_block.digest();
         self.snapshots.insert(
@@ -2007,12 +3033,71 @@ impl QtnConsensusState {
         Some((digest, block))
     }
 
-    fn prepare_standalone_verification(
+    fn prepare_standalone_verification_with_mode(
         &mut self,
         block: &QtnSimplexBlock,
         need_standalone_v8: bool,
+        witness_free_replay: bool,
     ) -> Result<Option<PreparedSimplexBlock>, String> {
-        if block.system_ops.iter().any(|op| {
+        if let Some(ref hdr) = block.header {
+            if hdr.version != SIMPLEX_HEADER_VERSION
+                || hdr.chain_id != self.template.chain_id
+                || hdr.epoch != block.epoch
+                || hdr.view != block.view
+                || hdr.parent_view != block.parent_view
+                || hdr.parent_digest != block.parent_digest
+                || hdr.proposer_account != block.proposer_account
+                || hdr.height != block.height
+                || hdr.timestamp_unix_ms != block.timestamp_unix_ms
+                || hdr.block_state_root != block.expected_block_state_root
+                || hdr.header_hash != block.expected_header_hash
+                || hdr.block_entropy != block.block_entropy
+                || hdr.randao_reveal != block.randao_reveal
+                || hdr.next_randao_commit != block.next_randao_commit
+                || hdr.latest_strong_beacon != block.latest_strong_beacon
+                || hdr.latest_strong_beacon_round != block.latest_strong_beacon_round
+                || hdr.settled_strong_beacon != block.settled_strong_beacon
+                || hdr.tx_count as usize != block.canonical_txs.len()
+                || hdr.system_op_count as usize != block.canonical_sys_ops.len()
+                || !block.txs.is_empty()
+                || !block.system_ops.is_empty()
+            {
+                return Err("SIMPLEX_VERIFY: SimplexHeader envelope mismatch".into());
+            }
+            let participants = self.scheme.participants();
+            let idx = hdr.proposer_validator_idx as usize;
+            if idx >= participants.len()
+                || participants[idx].as_array() != &*block.proposer_pk
+            {
+                return Err("SIMPLEX_VERIFY: proposer_validator_idx mismatches proposer_pk".into());
+            }
+            if !witness_free_replay {
+                let Some(ref witnesses) = block.detached_witnesses else {
+                    return Err(
+                        "SIMPLEX_VERIFY: detached_witnesses required on SimplexHeader block".into(),
+                    );
+                };
+                if witnesses.subtree_root() != *hdr.witness_subtree_root {
+                    return Err("SIMPLEX_VERIFY: witness_subtree_root mismatch".into());
+                }
+            }
+            if compute_tx_subtree_root(&block.tx_ids()) != *hdr.tx_subtree_root {
+                return Err("SIMPLEX_VERIFY: tx_subtree_root mismatch".into());
+            }
+            if !verify_canonical_sysops_root(&block.canonical_sys_ops, &hdr.system_ops_subtree_root)
+            {
+                return Err("SIMPLEX_VERIFY: system_ops_subtree_root mismatch".into());
+            }
+        }
+        let (reconstructed_sys_ops, reconstructed_txs) = if witness_free_replay {
+            (
+                block.reconstruct_witness_free_system_ops()?,
+                block.reconstruct_witness_free_txs()?,
+            )
+        } else {
+            (block.reconstruct_system_ops()?, block.reconstruct_txs()?)
+        };
+        if reconstructed_sys_ops.iter().any(|op| {
             !matches!(
                 op,
                 SystemOp::Threshold { .. }
@@ -2051,16 +3136,17 @@ impl QtnConsensusState {
                 None
             };
         let prepared = self.with_parent_chain(parent_digest, |chain| {
-            chain.prepare_simplex_block_speculative_with_randao(
+            chain.prepare_simplex_block_speculative_with_randao_mode(
                 block.proposer_account,
                 block.height,
                 block.timestamp_unix_ms,
                 block.view,
                 *block.block_entropy,
                 randao_pair,
-                block.system_ops.clone(),
-                block.txs.clone(),
+                reconstructed_sys_ops,
+                reconstructed_txs,
                 need_standalone_v8,
+                witness_free_replay,
             )
         })?;
         Ok(Some(prepared))
@@ -2104,6 +3190,17 @@ impl QtnConsensusState {
         if recomputed.header_hash() != *block.expected_header_hash {
             return Err("SIMPLEX_VERIFY: recomputed header_hash mismatch".into());
         }
+        if let Some(ref hdr) = block.header {
+            if recomputed.state_root != *hdr.state_root
+                || recomputed.block_mmb_root != *hdr.parent_header_log_root
+                || recomputed.ct_mmb_root != *hdr.ct_mmb_root
+                || recomputed.tx_merkle_root != *hdr.tx_subtree_root
+                || recomputed.system_ops_root != *hdr.system_ops_subtree_root
+                || recomputed.receipts_root != *hdr.receipts_subtree_root
+            {
+                return Err("SIMPLEX_VERIFY: recomputed SimplexHeader subtree/state roots mismatch".into());
+            }
+        }
         self.snapshots.insert(
             digest,
             BlockAnchorMeta {
@@ -2126,6 +3223,14 @@ impl QtnConsensusState {
     }
 
     fn verify_standalone_block(&mut self, block: &QtnSimplexBlock) -> Result<Sha256Digest, String> {
+        self.verify_standalone_block_with_mode(block, false)
+    }
+
+    fn verify_standalone_block_with_mode(
+        &mut self,
+        block: &QtnSimplexBlock,
+        witness_free_replay: bool,
+    ) -> Result<Sha256Digest, String> {
         let digest = block.digest();
         if self.verified_blocks.contains_key(&digest) {
             return Ok(digest);
@@ -2136,10 +3241,41 @@ impl QtnConsensusState {
                     .into(),
             );
         }
-        let Some(prepared) = self.prepare_standalone_verification(block, true)? else {
+        let Some(prepared) =
+            self.prepare_standalone_verification_with_mode(block, true, witness_free_replay)?
+        else {
             return Ok(digest);
         };
         self.finish_standalone_verification(block, prepared, None)
+    }
+
+    pub(crate) fn verify_landmark_batch_auth(
+        &self,
+        landmark: &L1LandmarkRecord,
+        last_block: &QtnSimplexBlock,
+        inclusion_proof: &[u8],
+    ) -> Result<(), String> {
+        if landmark.header.chain_id != self.template.chain_id {
+            return Err("SIMPLEX_SYNC: Landmark chain_id mismatch".into());
+        }
+        if matches!(landmark.auth, L1LandmarkAuthProof::Stark { .. })
+            && self.wots_validator_set_root.is_none()
+        {
+            return Err(
+                "SIMPLEX_SYNC: Stark landmark rejected because no wots_validator_set_root is pinned"
+                    .into(),
+            );
+        }
+        let pks = self.validator_pks_sorted();
+        let trusted = qtn_core::light_client::verify_l1_landmark_record(
+            landmark,
+            Some(&pks),
+            self.wots_validator_set_root.as_ref(),
+        )
+        .map_err(|e| format!("SIMPLEX_SYNC: invalid Landmark record: {e}"))?;
+        trusted
+            .verify_target_header(&last_block.effective_simplex_header(), inclusion_proof)
+            .map_err(|e| format!("SIMPLEX_SYNC: Landmark header inclusion failed: {e}"))
     }
 
     fn verify_block_against_context(
@@ -2223,6 +3359,7 @@ impl QtnConsensusState {
             request_blocks: self.cascade(VecDeque::from([digest])),
             request_finalized_from: None,
             committed: self.retry_deferred_finalizations(),
+            landmarks_to_persist: Vec::new(),
         }
     }
 
@@ -2280,12 +3417,22 @@ impl QtnConsensusState {
     }
 
     /// Applies a `FinalizedBatch` from a peer. The blocks must extend this validator's finalized
-    /// tip through their parent digests and the certificate must finalize the last one (which
-    /// thereby finalizes them all); every block is re-executed before the batch is committed.
+    /// tip through their parent digests and either the hot `MlDsa65Certificate` or a permanent
+    /// `BatchFinalityAuth::LandmarkAnchored` anchor must finalize the last block (`RFC-004` §4.3).
+    #[allow(dead_code)]
     fn apply_finalized_batch(
         &mut self,
         blocks: Vec<QtnSimplexBlock>,
         certificate: &[u8],
+    ) -> Result<BackfillActions, String> {
+        self.apply_finalized_batch_with_auth(blocks, certificate, None)
+    }
+
+    fn apply_finalized_batch_with_auth(
+        &mut self,
+        blocks: Vec<QtnSimplexBlock>,
+        certificate: &[u8],
+        auth: Option<&BatchFinalityAuth>,
     ) -> Result<BackfillActions, String> {
         if blocks.len() > MAX_SYNC_BATCH_ACCEPT_BLOCKS {
             return Err("SIMPLEX_SYNC: batch exceeds maximum accepted block count".into());
@@ -2309,35 +3456,59 @@ impl QtnConsensusState {
             digests.push(parent);
         }
         let participants = self.scheme.participants().len();
-        let certificate = MlDsa65Certificate::decode_cfg(certificate.to_vec(), &participants)
-            .map_err(|e| format!("SIMPLEX_SYNC: invalid certificate encoding: {e}"))?;
-        if !verify_finalization(&self.scheme, last, parent, &certificate) {
-            return Err("SIMPLEX_SYNC: certificate does not finalize the last block".into());
-        }
+        let mut landmarks_to_persist = Vec::new();
+        let (witness_free, maybe_cert) = match auth {
+            Some(BatchFinalityAuth::LandmarkAnchored {
+                landmark,
+                end_header_inclusion_proof,
+            }) => {
+                self.verify_landmark_batch_auth(landmark, last, end_header_inclusion_proof)?;
+                if last.height == landmark.tree_size {
+                    landmarks_to_persist.push((**landmark).clone());
+                }
+                (true, None)
+            }
+            Some(BatchFinalityAuth::DirectQuorumCert { certificate: c }) => {
+                let decoded = MlDsa65Certificate::decode_cfg(c.to_vec(), &participants)
+                    .map_err(|e| format!("SIMPLEX_SYNC: invalid certificate encoding: {e}"))?;
+                if !verify_finalization(&self.scheme, last, parent, &decoded) {
+                    return Err("SIMPLEX_SYNC: certificate does not finalize the last block".into());
+                }
+                (false, Some(decoded))
+            }
+            None => {
+                let decoded = MlDsa65Certificate::decode_cfg(certificate.to_vec(), &participants)
+                    .map_err(|e| format!("SIMPLEX_SYNC: invalid certificate encoding: {e}"))?;
+                if !verify_finalization(&self.scheme, last, parent, &decoded) {
+                    return Err("SIMPLEX_SYNC: certificate does not finalize the last block".into());
+                }
+                (false, Some(decoded))
+            }
+        };
         let (epoch, view) = (last.epoch, last.view);
         for b in &blocks {
-            self.verify_standalone_block(b)?;
+            self.verify_standalone_block_with_mode(b, witness_free)?;
         }
-        // Answer verify requests for these blocks while their parent snapshots are still cached.
-        for (b, d) in blocks.iter().zip(&digests) {
-            if let Some(waiters) = self.pending_verifies.remove(d) {
-                for (ctx, tx) in waiters {
-                    let ok = self.verify_block_against_context(&ctx, *d, b).is_ok();
-                    tx.send_lossy(ok);
+        if !witness_free {
+            // Answer live verify requests for hot blocks while their parent snapshots are cached.
+            for (b, d) in blocks.iter().zip(&digests) {
+                if let Some(waiters) = self.pending_verifies.remove(d) {
+                    for (ctx, tx) in waiters {
+                        let ok = self.verify_block_against_context(&ctx, *d, b).is_ok();
+                        tx.send_lossy(ok);
+                    }
                 }
             }
         }
         let mut committed = self
-            .try_commit_finalization(epoch, view, parent, certificate)
+            .try_commit_finalization_inner(epoch, view, parent, maybe_cert)
             .ok_or("SIMPLEX_SYNC: verified batch could not be committed")?;
         let mut queue = VecDeque::new();
         self.enqueue_ready_children(parent, &mut queue);
         let request_blocks = self.cascade(queue);
         committed.extend(self.retry_deferred_finalizations());
-        // Only keep requesting batches when we are still likely behind (a full batch arrived,
-        // a higher block was announced, or deferred finalizations remain); otherwise avoid an
-        // unnecessary archive miss at the tip.
-        let still_behind = batch_len >= MAX_SYNC_BATCH_BLOCKS
+        let still_behind = witness_free
+            || batch_len >= MAX_SYNC_BATCH_BLOCKS
             || self.canonical_chain.height < self.highest_announced_height
             || !self.deferred_finalizations.is_empty();
         let request_finalized_from = if still_behind {
@@ -2350,6 +3521,7 @@ impl QtnConsensusState {
             request_blocks,
             request_finalized_from,
             committed,
+            landmarks_to_persist,
         })
     }
 
@@ -2361,6 +3533,16 @@ impl QtnConsensusState {
         view: u64,
         digest: Sha256Digest,
         certificate: MlDsa65Certificate,
+    ) -> Option<Vec<(FinalizedSimplexEntry, StateDelta)>> {
+        self.try_commit_finalization_inner(epoch, view, digest, Some(certificate))
+    }
+
+    fn try_commit_finalization_inner(
+        &mut self,
+        epoch: u64,
+        view: u64,
+        digest: Sha256Digest,
+        certificate_opt: Option<MlDsa65Certificate>,
     ) -> Option<Vec<(FinalizedSimplexEntry, StateDelta)>> {
         if digest == self.tip_digest || self.finalized_digests.contains(&digest) {
             return Some(Vec::new());
@@ -2386,16 +3568,21 @@ impl QtnConsensusState {
         }
         chain_digests.reverse();
 
-        let encoded_cert = certificate.encode().to_vec();
+        let (certificate, encoded_cert) = match certificate_opt {
+            Some(cert) => {
+                let enc = cert.encode().to_vec();
+                (cert, enc)
+            }
+            None => (
+                MlDsa65Certificate::empty_placeholder(self.scheme.participants().len()),
+                Vec::new(),
+            ),
+        };
         let mut committed = Vec::with_capacity(chain_digests.len());
         for d in chain_digests {
             let cached = self.verified_blocks.get(&d)?;
-            let tx_digests: BTreeSet<[u8; 32]> = cached
-                .simplex_block
-                .txs
-                .iter()
-                .map(SignedPasskeyTx::signing_digest)
-                .collect();
+            let tx_digests: BTreeSet<[u8; 32]> =
+                cached.simplex_block.tx_ids().into_iter().collect();
             self.mempool
                 .retain(|t| !tx_digests.contains(&t.signing_digest()));
             for td in &tx_digests {
@@ -2410,6 +3597,16 @@ impl QtnConsensusState {
             self.canonical_chain
                 .commit_finalized_state_delta(&cached.state_delta, header_hash, summary)
                 .ok()?;
+            self.canonical_chain
+                .advance_header_log_with_simplex_digest(&digest_bytes(&d))
+                .ok()?;
+            if !cached.state_delta.accounts.is_empty() {
+                let next_auth = {
+                    let cur = self.auth_snapshot.read().unwrap();
+                    Arc::new(cur.updated_with_delta(&cached.state_delta))
+                };
+                *self.auth_snapshot.write().unwrap() = next_auth;
+            }
             let entry = FinalizedSimplexEntry {
                 epoch: if d == digest {
                     epoch
@@ -2437,7 +3634,7 @@ impl QtnConsensusState {
 
         if let Some((last_entry, _)) = committed.last() {
             for (entry, _) in &committed {
-                for op in &entry.simplex_block.system_ops {
+                for op in &entry.ledger_block.system_ops {
                     if let SystemOp::Threshold { command } = op {
                         self.threshold_pool.remove(&command.pool_key());
                     }
@@ -2554,8 +3751,14 @@ pub enum ArchiveRequest {
             )>,
         >,
     ),
-    /// Atomically anchored verifiable `BlockMmb` inclusion proof (`BackwardFold`).
+    /// Atomically anchored verifiable RFC 9162 `L1HeaderTiledLog` inclusion proof.
     ProveBlockMmb(u64, oneshot::Sender<Option<AnchoredMmbProof>>),
+    /// Builds an `O(log N)` `< 1.1 KB` [`SimplexAncestryProof`] from `target_height` into `certified_digest`.
+    BuildAncestryProof {
+        target_height: u64,
+        certified_digest: [u8; 32],
+        reply: oneshot::Sender<Option<SimplexAncestryProof>>,
+    },
     /// Atomically anchored verifiable IETF PLANTS / RFC 9162 `MtcTiledLogStore` subtree inclusion proof.
     ProveMtcLog(
         qtn_core::mtc_plants::MtcCaTrack,
@@ -2580,6 +3783,35 @@ pub enum ArchiveRequest {
         reply: oneshot::Sender<
             Option<Result<Option<qtn_core::mtc_plants::tiled_log::MtcLandmarkRecord>, String>>,
         >,
+    },
+    /// Durably persists a verified [`L1LandmarkRecord`] obtained via cold `LandmarkAnchored` sync.
+    PersistLandmark(Box<L1LandmarkRecord>),
+    /// Upgrades a persisted [`L1LandmarkRecord`] from `QuorumCert` to a 58-query `FinalityAggregateAir` `Stark`.
+    UpgradeLandmarkStark {
+        landmark_id: u64,
+        statement: qtn_zk::FinalityCheckpointStatement,
+        stark_proof: Vec<u8>,
+        reply: oneshot::Sender<Option<Result<bool, String>>>,
+    },
+    /// Physically prunes hot `(MlDsa65Certificate, DetachedWitnessBundle)` entries below `cutoff`
+    /// (clamped to `max_landmark_covered_height + 1`).
+    PruneHotAuthUpTo(u64, oneshot::Sender<Option<Result<u64, String>>>),
+    /// Lists all permanently retained [`L1LandmarkRecord`]s.
+    GetLandmarks(oneshot::Sender<Option<Vec<L1LandmarkRecord>>>),
+    /// Resolves a Landmark proof bundle `(landmark, post_root_inclusion_proof, optional_qc_ancestry_proof)`
+    /// for `target_height` (`known_landmark_id` if specified, else earliest covering Landmark).
+    ResolveLandmarkAuth {
+        target_height: u64,
+        known_landmark_id: Option<u64>,
+        reply: oneshot::Sender<
+            Option<(L1LandmarkRecord, Vec<u8>, Option<SimplexAncestryProof>)>,
+        >,
+    },
+    /// Serves `/rpc/tlog/{checkpoint,landmarks,tile/*}` (`/chain/tlog/*`) from `L1HeaderTiledLog`.
+    ServeL1HeaderTlog {
+        subpath: String,
+        want_cbor: bool,
+        reply: oneshot::Sender<Option<Result<(&'static str, bool, Vec<u8>), String>>>,
     },
 }
 
@@ -2617,6 +3849,8 @@ pub struct QtnSimplexAutomaton<S: P2pSender<PublicKey = MlDsa65PublicKey>> {
     use_storage_commitments: bool,
     slot_timer: Option<Arc<dyn Fn(u64) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>>,
     pace_proposals: bool,
+    pub(crate) prebuilt_next: Arc<Mutex<Option<PrebuiltNextProposal>>>,
+    prebuilt_hits: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> QtnSimplexAutomaton<S> {
@@ -2638,7 +3872,15 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> QtnSimplexAutomaton<S> {
             use_storage_commitments,
             slot_timer: None,
             pace_proposals,
+            prebuilt_next: Arc::new(Mutex::new(None)),
+            prebuilt_hits: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
+    }
+
+    /// Number of zero-latency `PrebuiltNextProposal` cache hits achieved by `Automaton::propose`.
+    pub fn prebuilt_proposal_hits(&self) -> u64 {
+        self.prebuilt_hits
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Signed networks pace proposals with an async clock (`2,000 ms` idle, `250 ms` when
@@ -2673,10 +3915,135 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> QtnSimplexAutomaton<S> {
         }
     }
 
+    /// Broadcasts `CompactProposal` (`~1.35 KB` for 1,000 txs) whenever `CH_MEMPOOL_BATCH` is active
+    /// and referenced micro-batches cover the block; otherwise broadcasts `AnnounceBlock`.
+    fn announce_proposal_or_block(&self, block: QtnSimplexBlock) {
+        let compact_opt = {
+            let bs_arc = self.state.lock().unwrap().batch_store.clone();
+            let bs = bs_arc.lock().unwrap();
+            if bs.micro_batch_enabled {
+                CompactProposal::from_block_and_store(&block, &bs)
+                    .filter(|cp| !cp.batch_slices.is_empty())
+            } else {
+                None
+            }
+        };
+        if let Some(proposal) = compact_opt {
+            self.send_backfill(
+                Recipients::All,
+                &QtnBackfillMessage::AnnounceCompactProposal { proposal },
+            );
+        } else {
+            self.send_backfill(Recipients::All, &QtnBackfillMessage::AnnounceBlock { block });
+        }
+    }
+
+    /// Speculatively pre-builds this validator's `view + 1` proposal during the `100–250 ms`
+    /// Notarize vote-aggregation RTT window whenever `RoundRobin::<Sha256>` schedules us as the
+    /// next leader (`RFC-004` §6.3).
+    pub async fn prebuild_next_leader_proposal(
+        &self,
+        parent_epoch: u64,
+        parent_view: u64,
+        parent_digest: Sha256Digest,
+    ) -> bool {
+        let next_view = parent_view.saturating_add(1);
+        let setup = {
+            let mut st = self.state.lock().unwrap();
+            let Some(my_pk) = st.is_local_round_robin_leader(parent_epoch, next_view) else {
+                return false;
+            };
+            let Some(&parent_meta) = st.snapshots.get(&parent_digest) else {
+                return false;
+            };
+            let threshold_pool_len = st.threshold_pool.len();
+            let has_pending_work = !st.mempool.is_empty()
+                || !st.threshold_pool.is_empty()
+                || !st.order_pool.is_empty();
+            let expected_pace_ms = if self.pace_proposals {
+                if has_pending_work {
+                    MIN_BURST_PACE_MS
+                } else {
+                    TARGET_SIMPLEX_PACE_MS.min(1_500)
+                }
+            } else {
+                0
+            };
+            let predicted_ts_ms = match &st.wall_clock_ms {
+                Some(clock) => clock()
+                    .saturating_add(expected_pace_ms)
+                    .max(parent_meta.last_block_timestamp_ms.saturating_add(MIN_BLOCK_TIMESTAMP_STEP_MS)),
+                None => parent_meta.last_block_timestamp_ms.saturating_add(SLOT_MS),
+            };
+            let next_ctx = SimplexContext {
+                round: Round::new(Epoch::new(parent_epoch), View::new(next_view)),
+                leader: my_pk,
+                parent: (View::new(parent_view), parent_digest),
+            };
+            let Some(pending) =
+                st.prepare_proposal_with_timestamp(&next_ctx, Some(predicted_ts_ms), false)
+            else {
+                return false;
+            };
+            Some((next_ctx, predicted_ts_ms, threshold_pool_len, pending))
+        };
+        let Some((next_ctx, predicted_ts_ms, threshold_pool_len, pending)) = setup else {
+            return false;
+        };
+        let Ok(opt_spec) = self
+            .speculative_prepare_on_store(
+                digest_bytes(&pending.parent_digest),
+                pending.prepared.height(),
+                pending.prepared.state_delta().clone(),
+            )
+            .await
+        else {
+            return false;
+        };
+        let prep_token = opt_spec.map(|(tok, _)| tok);
+        let external_commitments = opt_spec.map(|(_, c)| c);
+        let finished = {
+            let mut st = self.state.lock().unwrap();
+            st.finish_proposal(&next_ctx, pending, external_commitments)
+        };
+        let Some((digest, block, header_hash)) = finished else {
+            if let Some(tok) = prep_token {
+                self.speculative_discard_on_store(tok);
+            }
+            return false;
+        };
+        let prev = self.prebuilt_next.lock().unwrap().replace(PrebuiltNextProposal {
+            epoch: parent_epoch,
+            view: next_view,
+            parent_view,
+            parent_digest,
+            predicted_ts_ms,
+            threshold_pool_len,
+            prep_token,
+            digest,
+            block,
+            header_hash,
+        });
+        if let Some(old) = prev {
+            if let Some(old_tok) = old.prep_token {
+                self.speculative_discard_on_store(old_tok);
+            }
+        }
+        true
+    }
+
     fn push_commits(&self, committed: Vec<(FinalizedSimplexEntry, StateDelta)>) {
         if let Some(ref tx) = self.archive {
             for (entry, delta) in committed {
                 let _ = tx.unbounded_send(ArchiveRequest::Commit(Box::new(entry), Box::new(delta)));
+            }
+        }
+    }
+
+    fn push_landmarks(&self, landmarks: Vec<L1LandmarkRecord>) {
+        if let Some(ref tx) = self.archive {
+            for lm in landmarks {
+                let _ = tx.unbounded_send(ArchiveRequest::PersistLandmark(Box::new(lm)));
             }
         }
     }
@@ -2739,12 +4106,24 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> QtnSimplexAutomaton<S> {
         &self,
         block: &QtnSimplexBlock,
     ) -> Result<Sha256Digest, String> {
+        self.preverify_block_with_storage_mode(block, false).await
+    }
+
+    async fn preverify_block_with_storage_mode(
+        &self,
+        block: &QtnSimplexBlock,
+        witness_free_replay: bool,
+    ) -> Result<Sha256Digest, String> {
         if !self.use_storage_commitments || self.archive.is_none() {
-            return self.state.lock().unwrap().verify_standalone_block(block);
+            return self
+                .state
+                .lock()
+                .unwrap()
+                .verify_standalone_block_with_mode(block, witness_free_replay);
         }
         let prep_opt = {
             let mut st = self.state.lock().unwrap();
-            st.prepare_standalone_verification(block, false)?
+            st.prepare_standalone_verification_with_mode(block, false, witness_free_replay)?
         };
         let Some(prepared) = prep_opt else {
             return Ok(block.digest());
@@ -2947,6 +4326,38 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> Automaton for QtnSimplexAutomat
                 timer(ms).await;
             }
         }
+        // Check `PrebuiltNextProposal` zero-latency reuse gate (`RFC-004` §6.3):
+        if let Some(pre) = self.prebuilt_next.lock().unwrap().take() {
+            let reuse_ok = {
+                let st = self.state.lock().unwrap();
+                let ts_ok = st
+                    .wall_clock_ms
+                    .as_ref()
+                    .is_none_or(|clock| pre.predicted_ts_ms <= clock().saturating_add(500));
+                pre.epoch == context.round.epoch().get()
+                    && pre.view == context.round.view().get()
+                    && pre.parent_view == context.parent.0.get()
+                    && pre.parent_digest == context.parent.1
+                    && ts_ok
+                    && st.threshold_pool.len() <= pre.threshold_pool_len
+            };
+            if reuse_ok {
+                if let Some(tok) = pre.prep_token {
+                    self.speculative_register_on_store(
+                        tok,
+                        digest_bytes(&pre.digest),
+                        pre.header_hash,
+                    );
+                }
+                self.prebuilt_hits
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.announce_proposal_or_block(pre.block);
+                tx.send_lossy(pre.digest);
+                return rx;
+            } else if let Some(tok) = pre.prep_token {
+                self.speculative_discard_on_store(tok);
+            }
+        }
         let pending = {
             let mut st = self.state.lock().unwrap();
             st.prepare_proposal(&context)
@@ -2973,7 +4384,7 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> Automaton for QtnSimplexAutomat
                             header_hash,
                         );
                     }
-                    self.send_backfill(Recipients::All, &QtnBackfillMessage::AnnounceBlock { block });
+                    self.announce_proposal_or_block(block);
                     tx.send_lossy(digest);
                 } else if let Some((prep_token, _)) = opt_spec {
                     self.speculative_discard_on_store(prep_token);
@@ -3023,6 +4434,15 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> Automaton for QtnSimplexAutomat
                 st.verify_block_against_context(&context, payload, &raw).is_ok()
             };
             tx.send_lossy(ok);
+            if ok {
+                let _ = self
+                    .prebuild_next_leader_proposal(
+                        context.round.epoch().get(),
+                        context.round.view().get(),
+                        payload,
+                    )
+                    .await;
+            }
             return rx;
         }
 
@@ -3073,7 +4493,7 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> Relay for QtnSimplexAutomaton<S
             st.get_known_block(&payload)
         };
         if let Some(block) = block {
-            self.send_backfill(Recipients::All, &QtnBackfillMessage::AnnounceBlock { block });
+            self.announce_proposal_or_block(block);
         }
         Feedback::Ok
     }
@@ -3139,13 +4559,15 @@ pub fn spawn_backfill_actor<E, S, R>(
     mut receiver: R,
 ) -> Handle<()>
 where
-    E: Spawner,
+    E: Spawner + Clock + Supervisor,
     S: P2pSender<PublicKey = MlDsa65PublicKey>,
     R: P2pReceiver<PublicKey = MlDsa65PublicKey>,
 {
     let in_flight_sync_peers: Arc<Mutex<BTreeSet<MlDsa65PublicKey>>> =
         Arc::new(Mutex::new(BTreeSet::new()));
-    context.spawn(move |_| async move {
+    let pending_assemblies: Arc<Mutex<BTreeSet<(u64, u64)>>> =
+        Arc::new(Mutex::new(BTreeSet::new()));
+    context.spawn(move |inner_ctx| async move {
         let mut in_flight: futures::stream::FuturesUnordered<
             Pin<Box<dyn Future<Output = ()> + Send>>,
         > = futures::stream::FuturesUnordered::new();
@@ -3237,6 +4659,7 @@ where
                             &QtnBackfillMessage::FinalizedBatch {
                                 blocks: range.blocks,
                                 certificate: ByteBuf::from(range.certificate),
+                                auth: range.auth,
                             },
                         );
                     } else if in_flight.len() < MAX_CONCURRENT_ARCHIVE_REPLIES {
@@ -3261,6 +4684,7 @@ where
                                     &QtnBackfillMessage::FinalizedBatch {
                                         blocks: range.blocks,
                                         certificate: ByteBuf::from(range.certificate),
+                                        auth: range.auth,
                                     },
                                 );
                             }
@@ -3270,12 +4694,13 @@ where
                 QtnBackfillMessage::FinalizedBatch {
                     blocks,
                     certificate,
+                    auth,
                 } => {
                     if automaton.use_storage_commitments
                         && automaton.archive.is_some()
                         && blocks.len() <= MAX_SYNC_BATCH_ACCEPT_BLOCKS
                     {
-                        let filtered: Option<Vec<QtnSimplexBlock>> = {
+                        let filtered: Option<(Vec<QtnSimplexBlock>, bool)> = {
                             let st = automaton.state.lock().unwrap();
                             let tip_h = st.canonical_chain.height;
                             let cand: Vec<QtnSimplexBlock> =
@@ -3291,20 +4716,45 @@ where
                                     parent = b.digest();
                                 }
                                 let n = st.scheme.participants().len();
-                                let cert_ok = linked
-                                    && MlDsa65Certificate::decode_cfg(certificate.to_vec(), &n)
-                                        .is_ok_and(|c| {
-                                            verify_finalization(&st.scheme, last, parent, &c)
-                                        });
-                                cert_ok.then_some(cand)
+                                match auth.as_ref() {
+                                    Some(BatchFinalityAuth::LandmarkAnchored {
+                                        landmark,
+                                        end_header_inclusion_proof,
+                                    }) => (linked
+                                        && st
+                                            .verify_landmark_batch_auth(
+                                                landmark,
+                                                last,
+                                                end_header_inclusion_proof,
+                                            )
+                                            .is_ok())
+                                    .then_some((cand, true)),
+                                    Some(BatchFinalityAuth::DirectQuorumCert {
+                                        certificate: c,
+                                    }) => (linked
+                                        && MlDsa65Certificate::decode_cfg(c.to_vec(), &n)
+                                            .is_ok_and(|cert| {
+                                                verify_finalization(&st.scheme, last, parent, &cert)
+                                            }))
+                                    .then_some((cand, false)),
+                                    None => (linked
+                                        && MlDsa65Certificate::decode_cfg(certificate.to_vec(), &n)
+                                            .is_ok_and(|cert| {
+                                                verify_finalization(&st.scheme, last, parent, &cert)
+                                            }))
+                                    .then_some((cand, false)),
+                                }
                             } else {
                                 None
                             }
                         };
-                        if let Some(valid_blocks) = filtered {
+                        if let Some((valid_blocks, witness_free)) = filtered {
                             let mut last_verified: Option<Sha256Digest> = None;
                             for b in &valid_blocks {
-                                match automaton.preverify_block_with_storage(b).await {
+                                match automaton
+                                    .preverify_block_with_storage_mode(b, witness_free)
+                                    .await
+                                {
                                     Ok(d) => last_verified = Some(d),
                                     Err(_) => {
                                         last_verified = None;
@@ -3319,9 +4769,14 @@ where
                     }
                     let (req_blocks, req_fin) = {
                         let mut st = automaton.state.lock().unwrap();
-                        match st.apply_finalized_batch(blocks, &certificate) {
+                        match st.apply_finalized_batch_with_auth(
+                            blocks,
+                            &certificate,
+                            auth.as_ref(),
+                        ) {
                             Ok(actions) => {
                                 automaton.push_commits(actions.committed);
+                                automaton.push_landmarks(actions.landmarks_to_persist);
                                 let req_fin = actions
                                     .request_finalized_from
                                     .map(|h| (h, st.pick_sync_peers(Some(&sender_pk))));
@@ -3342,33 +4797,502 @@ where
                     };
                     automaton.run_network_actions(&sender_pk, req_blocks, req_fin);
                 }
+                QtnBackfillMessage::AnnounceCompactProposal { proposal } => {
+                    // Non-blocking `CompactProposal` assembly (`RFC-004` §6.2):
+                    // NEVER `.await` missing micro-batches inside the `CH_BACKFILL` receive loop!
+                    let (check_res, participants, batch_store_arc) = {
+                        let st = automaton.state.lock().unwrap();
+                        let tip_h = st.canonical_chain.height;
+                        let parts: Vec<MlDsa65PublicKey> =
+                            st.scheme.participants().iter().cloned().collect();
+                        let prop_idx = proposal.header.proposer_validator_idx as usize;
+                        let valid_proposer = parts.get(prop_idx).is_some_and(|pk| {
+                            pk == &sender_pk
+                                && proposal.header.proposer_account == st.proposer_account_for(pk)
+                        });
+                        let ok_window = valid_proposer
+                            && st.received_raw.len() < MAX_RECEIVED_RAW_BLOCKS
+                            && proposal.header.height > tip_h
+                            && proposal.header.height
+                                <= tip_h.saturating_add(MAX_BACKWARD_WALK_BLOCKS);
+                        (ok_window, parts, Arc::clone(&st.batch_store))
+                    };
+                    if !check_res {
+                        continue;
+                    }
+                    let attempt = {
+                        let bs = batch_store_arc.lock().unwrap();
+                        proposal.try_assemble_block(&bs, &participants)
+                    };
+                    match attempt {
+                        Ok(Ok(block)) => {
+                            automaton.preverify_ready_chain(&block).await;
+                            let (req_blocks, req_fin) = {
+                                let mut st = automaton.state.lock().unwrap();
+                                let actions = st.ingest_received_block(block);
+                                automaton.push_commits(actions.committed);
+                                let req_fin = actions
+                                    .request_finalized_from
+                                    .map(|h| (h, st.pick_sync_peers(Some(&sender_pk))));
+                                (actions.request_blocks, req_fin)
+                            };
+                            automaton.run_network_actions(&sender_pk, req_blocks, req_fin);
+                        }
+                        Ok(Err(initial_missing)) => {
+                            let round_key = (proposal.header.epoch, proposal.header.view);
+                            let admitted = {
+                                let mut pa = pending_assemblies.lock().unwrap();
+                                if pa.len() >= MAX_PENDING_BATCH_ASSEMBLIES
+                                    || pa.contains(&round_key)
+                                {
+                                    false
+                                } else {
+                                    pa.insert(round_key);
+                                    true
+                                }
+                            };
+                            if !admitted {
+                                continue;
+                            }
+                            let auto = automaton.clone();
+                            let pa_arc = Arc::clone(&pending_assemblies);
+                            let timer_ctx = inner_ctx.child("batch_pull");
+                            let proposer_peer = sender_pk.clone();
+                            in_flight.push(Box::pin(async move {
+                                let mut missing = initial_missing;
+                                let mut assembled: Option<QtnSimplexBlock> = None;
+                                // 3 concurrent fetch waves (`0 ms`, `+150 ms`, `+300 ms`), polling every 25 ms:
+                                for wave in 0..3usize {
+                                    if wave > 0 {
+                                        let cur = {
+                                            let bs = batch_store_arc.lock().unwrap();
+                                            proposal.try_assemble_block(&bs, &participants)
+                                        };
+                                        match cur {
+                                            Ok(Ok(blk)) => {
+                                                assembled = Some(blk);
+                                                break;
+                                            }
+                                            Ok(Err(m)) => missing = m,
+                                            Err(_) => break,
+                                        }
+                                    }
+                                    {
+                                        let bs = batch_store_arc.lock().unwrap();
+                                        if let Some(ref req_tx) = bs.requester {
+                                            for &(orig_idx, bd) in &missing {
+                                                let mut targets = vec![proposer_peer.clone()];
+                                                if let Some(orig_pk) =
+                                                    participants.get(orig_idx as usize)
+                                                {
+                                                    if orig_pk != &proposer_peer {
+                                                        targets.push(orig_pk.clone());
+                                                    }
+                                                }
+                                                let _ = req_tx.unbounded_send((
+                                                    targets,
+                                                    MicroBatchWireMessage::RequestMicroBatch {
+                                                        origin_validator_idx: orig_idx,
+                                                        batch_digest: ByteArray::new(bd),
+                                                    },
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    let polls = (COMPACT_PROPOSAL_FETCH_RETRY_MS / 25).max(1);
+                                    for _ in 0..polls {
+                                        timer_ctx.sleep(Duration::from_millis(25)).await;
+                                        let cur = {
+                                            let bs = batch_store_arc.lock().unwrap();
+                                            proposal.try_assemble_block(&bs, &participants)
+                                        };
+                                        if let Ok(Ok(blk)) = cur {
+                                            assembled = Some(blk);
+                                            break;
+                                        }
+                                    }
+                                    if assembled.is_some() {
+                                        break;
+                                    }
+                                }
+                                pa_arc.lock().unwrap().remove(&round_key);
+                                if let Some(block) = assembled {
+                                    auto.preverify_ready_chain(&block).await;
+                                    let (req_blocks, req_fin) = {
+                                        let mut st = auto.state.lock().unwrap();
+                                        let actions = st.ingest_received_block(block);
+                                        auto.push_commits(actions.committed);
+                                        let req_fin = actions
+                                            .request_finalized_from
+                                            .map(|h| (h, st.pick_sync_peers(Some(&proposer_peer))));
+                                        (actions.request_blocks, req_fin)
+                                    };
+                                    auto.run_network_actions(&proposer_peer, req_blocks, req_fin);
+                                }
+                            }));
+                        }
+                        Err(_) => {}
+                    }
+                }
             }
         }
     })
 }
 
-/// Reads archived finalized blocks from `from_height` into a `FinalizedBatch`.
+/// Spawns the `CH_MEMPOOL_BATCH = 9` deterministic Primary (`50 ms` batch broadcast) + Backup
+/// (`250 ms` silent deduplication watch queue) micro-batch dissemination actor (`RFC-004` §6.1).
+///
+/// - Primary (`hash(tx.sender) % N == local_validator_idx`): flushes up to `64` txs (`<= 256 KiB`)
+///   every `50 ms` into a [`MicroBatch`] broadcast once to all peers.
+/// - Backup (`(primary + 1) % N == local_validator_idx` or direct RPC submission): watches for
+///   `250 ms`; if `primary` broadcasts a [`MicroBatch`] containing `tx_id` within `250 ms`, drops
+///   `tx` silently (**0 duplicate network broadcasts**); only broadcasts a failover [`MicroBatch`]
+///   if `primary` stays silent past `250 ms`!
+/// - Incoming [`MicroBatch`] signatures are verified **outside `Mutex<QtnConsensusState>`** using
+///   Rayon + `Arc<ChainAuthSnapshot>`.
+pub fn spawn_micro_batch_actor<E, S, R>(
+    context: E,
+    state: Arc<Mutex<QtnConsensusState>>,
+    mut sender: S,
+    mut receiver: R,
+) -> Handle<()>
+where
+    E: Spawner + Clock + Supervisor,
+    S: P2pSender<PublicKey = MlDsa65PublicKey>,
+    R: P2pReceiver<PublicKey = MlDsa65PublicKey>,
+{
+    let (fetch_tx, mut fetch_rx) = futures::channel::mpsc::unbounded::<BatchFetchRequest>();
+    let (batch_store, auth_handle, participants, my_idx_opt) = {
+        let st = state.lock().unwrap();
+        let bs = Arc::clone(&st.batch_store);
+        {
+            let mut g = bs.lock().unwrap();
+            g.micro_batch_enabled = true;
+            g.requester = Some(fetch_tx);
+        }
+        let parts: Vec<MlDsa65PublicKey> = st.scheme.participants().iter().cloned().collect();
+        (bs, st.auth_snapshot_handle(), parts, st.local_validator_index())
+    };
+    context.spawn(move |ctx| async move {
+        let n_vals = participants.len().max(1);
+        let mut next_batch_seq: u64 = 1;
+        let mut primary_queue: VecDeque<SignedPasskeyTx> = VecDeque::new();
+        let mut backup_watch_queue: VecDeque<(Duration, SignedPasskeyTx)> = VecDeque::new();
+        let start_now = ctx.current();
+
+        let flush_chunks =
+            |queue: &mut VecDeque<SignedPasskeyTx>,
+             is_failover: bool,
+             my_idx: u16,
+             epoch: u64,
+             seq: &mut u64,
+             bs_arc: &Arc<Mutex<VerifiedBatchStore>>,
+             sender: &mut S| {
+                while !queue.is_empty() {
+                    let mut chunk = Vec::with_capacity(MAX_MICRO_BATCH_TXS);
+                    let mut chunk_bytes = 0usize;
+                    while let Some(front) = queue.front() {
+                        if chunk.len() >= MAX_MICRO_BATCH_TXS {
+                            break;
+                        }
+                        let sz = cbor2::serialized_size(front)
+                            .ok()
+                            .and_then(|n| usize::try_from(n).ok())
+                            .unwrap_or(4096);
+                        if !chunk.is_empty() && chunk_bytes.saturating_add(sz) > MAX_MICRO_BATCH_BYTES
+                        {
+                            break;
+                        }
+                        chunk_bytes = chunk_bytes.saturating_add(sz);
+                        chunk.push(queue.pop_front().unwrap());
+                    }
+                    if let Ok(batch) =
+                        MicroBatch::from_txs_and_sysops(my_idx, epoch, *seq, &[], &chunk)
+                    {
+                        *seq = seq.saturating_add(1);
+                        {
+                            let mut bs = bs_arc.lock().unwrap();
+                            bs.insert_verified_batch(batch.clone());
+                            bs.broadcast_count = bs.broadcast_count.saturating_add(1);
+                            if is_failover {
+                                bs.backup_failover_broadcast_count =
+                                    bs.backup_failover_broadcast_count.saturating_add(1);
+                            }
+                        }
+                        if let Ok(wire) = cbor2::to_canonical_vec(
+                            &MicroBatchWireMessage::AnnounceMicroBatch { batch },
+                        ) {
+                            if wire.len() <= MAX_BACKFILL_MSG_BYTES {
+                                let _ = sender.send(Recipients::All, IoBuf::from(wire), true);
+                            }
+                        }
+                    }
+                }
+            };
+
+        loop {
+            enum MbEvent<B> {
+                Tick,
+                Fetch(BatchFetchRequest),
+                Net((MlDsa65PublicKey, B)),
+                Closed,
+            }
+            let ev = {
+                let mut tick_fut =
+                    std::pin::pin!(ctx.sleep(Duration::from_millis(MICRO_BATCH_PRIMARY_WINDOW_MS)));
+                let mut fetch_fut = std::pin::pin!(fetch_rx.next());
+                let mut net_fut = std::pin::pin!(receiver.recv());
+                match futures::future::select(
+                    futures::future::select(tick_fut.as_mut(), fetch_fut.as_mut()),
+                    net_fut.as_mut(),
+                )
+                .await
+                {
+                    futures::future::Either::Left((futures::future::Either::Left(_), _)) => {
+                        MbEvent::Tick
+                    }
+                    futures::future::Either::Left((
+                        futures::future::Either::Right((Some(req), _)),
+                        _,
+                    )) => MbEvent::Fetch(req),
+                    futures::future::Either::Left((
+                        futures::future::Either::Right((None, _)),
+                        _,
+                    )) => MbEvent::Closed,
+                    futures::future::Either::Right((Ok(pair), _)) => MbEvent::Net(pair),
+                    futures::future::Either::Right((Err(_), _)) => MbEvent::Closed,
+                }
+            };
+
+            match ev {
+                MbEvent::Closed => break,
+                MbEvent::Fetch((targets, msg)) => {
+                    if !targets.is_empty() {
+                        if let Ok(wire) = cbor2::to_canonical_vec(&msg) {
+                            let _ = sender.send(Recipients::Some(targets), IoBuf::from(wire), true);
+                        }
+                    }
+                }
+                MbEvent::Tick => {
+                    let Some(my_idx) = my_idx_opt else {
+                        continue;
+                    };
+                    let now_elapsed = ctx
+                        .current()
+                        .duration_since(start_now)
+                        .unwrap_or(Duration::ZERO);
+                    let (epoch, newly_submitted) = {
+                        let mut st = state.lock().unwrap();
+                        (st.tip_epoch, st.drain_micro_batch_outbox(MAX_PROPOSAL_USER_TXS))
+                    };
+                    for tx in newly_submitted {
+                        let (primary, _backup) =
+                            primary_backup_validators_for_sender(&tx.sender, n_vals);
+                        if primary == my_idx as usize {
+                            primary_queue.push_back(tx);
+                        } else if backup_watch_queue.len() < MAX_MEMPOOL_TXS {
+                            backup_watch_queue.push_back((now_elapsed, tx));
+                        }
+                    }
+                    if !primary_queue.is_empty() {
+                        flush_chunks(
+                            &mut primary_queue,
+                            false,
+                            my_idx,
+                            epoch,
+                            &mut next_batch_seq,
+                            &batch_store,
+                            &mut sender,
+                        );
+                    }
+                    if !backup_watch_queue.is_empty() {
+                        let mut expired_failover = VecDeque::new();
+                        let mut retained = VecDeque::new();
+                        let mut deduped = 0u64;
+                        {
+                            let bs = batch_store.lock().unwrap();
+                            while let Some((enq_at, tx)) = backup_watch_queue.pop_front() {
+                                let tx_id = tx.signing_digest();
+                                if bs.has_observed_tx(&tx_id) {
+                                    deduped += 1;
+                                    continue;
+                                }
+                                if now_elapsed.saturating_sub(enq_at)
+                                    >= Duration::from_millis(MICRO_BATCH_BACKUP_DEDUP_WINDOW_MS)
+                                {
+                                    expired_failover.push_back(tx);
+                                } else {
+                                    retained.push_back((enq_at, tx));
+                                }
+                            }
+                        }
+                        backup_watch_queue = retained;
+                        if deduped > 0 {
+                            batch_store.lock().unwrap().backup_silent_dedup_count += deduped;
+                        }
+                        if !expired_failover.is_empty() {
+                            // Confirm tx hasn't already been finalized on-chain before failover broadcast:
+                            let still_pending: VecDeque<SignedPasskeyTx> = {
+                                let st = state.lock().unwrap();
+                                expired_failover
+                                    .into_iter()
+                                    .filter(|tx| st.mempool_seen.contains(&tx.signing_digest()))
+                                    .collect()
+                            };
+                            let mut to_flush = still_pending;
+                            if !to_flush.is_empty() {
+                                flush_chunks(
+                                    &mut to_flush,
+                                    true,
+                                    my_idx,
+                                    epoch,
+                                    &mut next_batch_seq,
+                                    &batch_store,
+                                    &mut sender,
+                                );
+                            }
+                        }
+                    }
+                }
+                MbEvent::Net((peer_pk, raw)) => {
+                    if raw.len() > MAX_MICRO_BATCH_BYTES + 16 * 1024 {
+                        continue;
+                    }
+                    let Ok(msg) = cbor2::from_slice::<MicroBatchWireMessage>(raw.as_ref()) else {
+                        continue;
+                    };
+                    match msg {
+                        MicroBatchWireMessage::AnnounceMicroBatch { batch } => {
+                            let orig = batch.origin_validator_idx as usize;
+                            if orig >= participants.len() || participants[orig] != peer_pk {
+                                continue;
+                            }
+                            let digest = batch.batch_digest();
+                            if batch_store.lock().unwrap().contains_batch(&digest) {
+                                continue;
+                            }
+                            let Ok(txs) = batch.reconstruct_txs() else {
+                                continue;
+                            };
+                            if !batch.sys_ops.is_empty() && batch.reconstruct_sys_ops().is_err() {
+                                continue;
+                            }
+                            // Verify ALL Passkey + PoP + dACME signatures in parallel OUTSIDE `Mutex<QtnConsensusState>`!
+                            let auth_snap = auth_handle.read().unwrap().clone();
+                            let all_valid = {
+                                use rayon::prelude::*;
+                                txs.par_iter()
+                                    .all(|tx| auth_snap.verify_mempool_tx_admission(tx).is_ok())
+                            };
+                            if !all_valid {
+                                continue;
+                            }
+                            let batch_tx_ids: BTreeSet<[u8; 32]> =
+                                batch.tx_entries.iter().map(CanonicalTxEntry::tx_id).collect();
+                            let before_watch = backup_watch_queue.len();
+                            backup_watch_queue
+                                .retain(|(_, t)| !batch_tx_ids.contains(&t.signing_digest()));
+                            let removed_watch = (before_watch - backup_watch_queue.len()) as u64;
+                            {
+                                let mut bs = batch_store.lock().unwrap();
+                                bs.insert_verified_batch(batch);
+                                bs.backup_silent_dedup_count += removed_watch;
+                            }
+                            state.lock().unwrap().ingest_verified_micro_batch_txs(txs);
+                        }
+                        MicroBatchWireMessage::RequestMicroBatch { batch_digest, .. } => {
+                            let found = batch_store
+                                .lock()
+                                .unwrap()
+                                .get_batch(&batch_digest)
+                                .cloned();
+                            if let Some(batch) = found {
+                                if let Ok(wire) = cbor2::to_canonical_vec(
+                                    &MicroBatchWireMessage::AnnounceMicroBatch { batch },
+                                ) {
+                                    let _ = sender.send(
+                                        Recipients::One(peer_pk),
+                                        IoBuf::from(wire),
+                                        true,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    })
+}
+
+/// Reads archived finalized blocks from `from_height` into a `FinalizedBatch` (`RFC-004` §4.3):
+/// - Within the hot window (`>= hot_pruned_below_height`), uses per-block `MlDsa65Certificate` cuts.
+/// - Within the cold witness-pruned window (`< hot_pruned_below_height`), authenticates up to
+///   `MAX_SYNC_BATCH_BLOCKS` consecutive blocks directly against the covering permanent
+///   [`L1LandmarkRecord`] + RFC 9162 header inclusion proof (`BatchFinalityAuth::LandmarkAnchored`).
 async fn archived_range<E: StorageContext + Spawner + Supervisor, S: Strategy>(
     store: &QtnStorageEngine<E, S>,
     from_height: u64,
 ) -> Option<FinalizedRange> {
-    let mut batch = BatchBuilder::default();
+    if from_height >= store.hot_pruned_below_height() {
+        let mut batch = BatchBuilder::default();
+        let mut height = from_height;
+        while let Ok(Some(rec)) = store.get_block_record(height).await {
+            let Ok(block) = cbor2::from_slice::<QtnSimplexBlock>(&rec.simplex_block) else {
+                break;
+            };
+            let own_certificate = (rec.certified_digest == rec.simplex_digest
+                && !rec.simplex_finality_cert.is_empty())
+            .then_some(rec.simplex_finality_cert.as_ref());
+            if !batch.push(block, rec.simplex_block.len(), own_certificate) {
+                break;
+            }
+            height += 1;
+        }
+        if let Some(hot_range) = batch.finish() {
+            return Some(hot_range);
+        }
+    }
+
+    // Cold (>24h pruned) catch-up path anchored to the next permanent `L1LandmarkRecord`:
+    let landmark = store.covering_landmark_for_height(from_height)?.clone();
+    let mut blocks = Vec::new();
+    let mut bytes: usize = 0;
     let mut height = from_height;
-    while let Ok(Some(rec)) = store.get_block_record(height).await {
+    while height <= landmark.tree_size && blocks.len() < MAX_SYNC_BATCH_BLOCKS {
+        let Ok(Some(rec)) = store.get_cold_block_record(height).await else {
+            break;
+        };
+        let next_bytes = bytes.saturating_add(rec.simplex_block.len());
+        if !blocks.is_empty() && next_bytes > MAX_SYNC_BATCH_BYTES {
+            break;
+        }
+        if next_bytes > MAX_SYNC_BATCH_HARD_BYTES {
+            break;
+        }
         let Ok(block) = cbor2::from_slice::<QtnSimplexBlock>(&rec.simplex_block) else {
             break;
         };
-        let own_certificate = (rec.certified_digest == rec.simplex_digest)
-            .then_some(rec.simplex_finality_cert.as_ref());
-        if !batch.push(block, rec.simplex_block.len(), own_certificate) {
-            break;
-        }
+        bytes = next_bytes;
+        blocks.push(block);
         height += 1;
     }
-    batch.finish()
+    let last = blocks.last()?;
+    let end_proof = store
+        .prove_header_inclusion_at_size(landmark.tree_size, last.height - 1)
+        .ok()?;
+    Some(FinalizedRange {
+        blocks,
+        certificate: Vec::new(),
+        auth: Some(BatchFinalityAuth::LandmarkAnchored {
+            landmark: Box::new(landmark),
+            end_header_inclusion_proof: ByteBuf::from(end_proof),
+        }),
+    })
 }
 
-/// Reads one archived finalized block for `/rpc/block/{height}`.
+/// Reads one archived finalized block for `/rpc/block/{height}` (supports both hot certified and
+/// cold >24h pruned blocks).
 async fn archived_info<E: StorageContext + Spawner + Supervisor, S: Strategy>(
     store: &QtnStorageEngine<E, S>,
     height: u64,
@@ -3376,14 +5300,20 @@ async fn archived_info<E: StorageContext + Spawner + Supervisor, S: Strategy>(
 ) -> Option<FinalizedBlockInfo> {
     let rec = store.get_block_record(height).await.ok()??;
     let simplex_block = cbor2::from_slice::<QtnSimplexBlock>(&rec.simplex_block).ok()?;
-    let certificate =
-        MlDsa65Certificate::decode_cfg(rec.simplex_finality_cert.to_vec(), &participants).ok()?;
+    let certificate_signers = if rec.simplex_finality_cert.is_empty() {
+        0
+    } else {
+        MlDsa65Certificate::decode_cfg(rec.simplex_finality_cert.to_vec(), &participants)
+            .ok()?
+            .signers
+            .count()
+    };
     Some(FinalizedBlockInfo {
         digest: Sha256Digest::from(*rec.simplex_digest),
         certified_digest: Sha256Digest::from(*rec.certified_digest),
         simplex_block,
         tx_count: rec.summary.tx_count,
-        certificate_signers: certificate.signers.count(),
+        certificate_signers,
         encoded_certificate: rec.simplex_finality_cert.into_vec(),
     })
 }
@@ -3450,8 +5380,10 @@ where
             }
         }
 
+        let participants = state.lock().unwrap().scheme.participants().len();
         let mut priority_queue: VecDeque<ArchiveRequest> = VecDeque::new();
         let mut read_queue: VecDeque<ArchiveRequest> = VecDeque::new();
+        let mut pending_landmark_boundaries: Vec<(SimplexHeader, [u8; 32])> = Vec::new();
         let mut closed = false;
 
         let route = |req: ArchiveRequest,
@@ -3462,7 +5394,10 @@ where
                 | ArchiveRequest::SpeculativeRegister { .. }
                 | ArchiveRequest::SpeculativeDiscard(_)
                 | ArchiveRequest::Commit(_, _)
-                | ArchiveRequest::PublishMtcCheckpoint { .. } => priority.push_back(req),
+                | ArchiveRequest::PublishMtcCheckpoint { .. }
+                | ArchiveRequest::PersistLandmark(_)
+                | ArchiveRequest::UpgradeLandmarkStark { .. }
+                | ArchiveRequest::PruneHotAuthUpTo(_, _) => priority.push_back(req),
                 other => {
                     if reads.len() >= MAX_QUEUED_ARCHIVE_READS {
                         let _ = reads.pop_front();
@@ -3534,6 +5469,166 @@ where
                         match store.commit_block(archived, &delta).await {
                             Ok(summary) => {
                                 state.lock().unwrap().set_last_storage_commit(summary);
+                                // Automatic L1 Landmark persistence on 30-slot/block boundaries (`RFC-004` §4.1–§4.3):
+                                if !entry.encoded_certificate.is_empty() {
+                                    let entry_digest_arr = digest_bytes(&entry.digest);
+                                    let cert_digest_arr = digest_bytes(&entry.certified_digest);
+                                    if is_l1_landmark_boundary(&entry) {
+                                        let lm_hdr = entry.simplex_block.effective_simplex_header();
+                                        if entry.certified_digest == entry.digest {
+                                            if let (
+                                                Some(sigs),
+                                                Ok(prev_peaks),
+                                                Ok(post_root),
+                                            ) = (
+                                                extract_cert_signatures(&entry.certificate),
+                                                store
+                                                    .header_log()
+                                                    .active_peaks_at_size(entry.height - 1),
+                                                store.header_log().historical_root(entry.height),
+                                            ) {
+                                                let existing = store.landmarks_list();
+                                                if !existing.iter().any(|r| r.tree_size == entry.height) {
+                                                    let next_id = existing
+                                                        .last()
+                                                        .map_or(1, |r| r.landmark_id.saturating_add(1));
+                                                    let epoch_idx = existing
+                                                        .iter()
+                                                        .rev()
+                                                        .find(|r| r.epoch == entry.epoch)
+                                                        .map_or(0, |r| r.epoch_landmark_idx.saturating_add(1));
+                                                    let lm_rec = L1LandmarkRecord {
+                                                        landmark_id: next_id,
+                                                        epoch: entry.epoch,
+                                                        epoch_landmark_idx: epoch_idx,
+                                                        tree_size: entry.height,
+                                                        post_header_log_root: ByteArray::new(post_root),
+                                                        header: lm_hdr,
+                                                        prev_frontier_peaks: prev_peaks,
+                                                        auth: L1LandmarkAuthProof::QuorumCert {
+                                                            certified_epoch: entry.epoch,
+                                                            certified_view: entry.view,
+                                                            certified_parent_view: entry
+                                                                .simplex_block
+                                                                .parent_view,
+                                                            certified_digest: ByteArray::new(
+                                                                cert_digest_arr,
+                                                            ),
+                                                            ancestry_proof: None,
+                                                            signatures: sigs,
+                                                        },
+                                                    };
+                                                    if store
+                                                        .persist_l1_landmark(lm_rec.clone())
+                                                        .await
+                                                        .is_ok()
+                                                    {
+                                                        state
+                                                            .lock()
+                                                            .unwrap()
+                                                            .notify_landmark_persisted(&lm_rec);
+                                                    }
+                                                }
+                                            }
+                                        } else {
+                                            pending_landmark_boundaries
+                                                .push((lm_hdr, cert_digest_arr));
+                                        }
+                                    }
+                                    if !pending_landmark_boundaries.is_empty()
+                                        && entry.certified_digest == entry.digest
+                                    {
+                                        let cert_hdr =
+                                            entry.simplex_block.effective_simplex_header();
+                                        let sigs_opt = extract_cert_signatures(&entry.certificate);
+                                        let mut still_pending = Vec::new();
+                                        for (lm_hdr, needed_cert_digest) in
+                                            pending_landmark_boundaries.drain(..)
+                                        {
+                                            if needed_cert_digest != entry_digest_arr {
+                                                if lm_hdr.height + 512 > entry.height {
+                                                    still_pending
+                                                        .push((lm_hdr, needed_cert_digest));
+                                                }
+                                                continue;
+                                            }
+                                            if let (
+                                                Some(ref sigs),
+                                                Ok(prev_peaks),
+                                                Ok(post_root),
+                                                Ok(anc_proof_bytes),
+                                            ) = (
+                                                &sigs_opt,
+                                                store
+                                                    .header_log()
+                                                    .active_peaks_at_size(lm_hdr.height - 1),
+                                                store.header_log().historical_root(lm_hdr.height),
+                                                store.prove_header_inclusion_at_size(
+                                                    cert_hdr.height - 1,
+                                                    lm_hdr.height - 1,
+                                                ),
+                                            ) {
+                                                let existing = store.landmarks_list();
+                                                if !existing
+                                                    .iter()
+                                                    .any(|r| r.tree_size == lm_hdr.height)
+                                                {
+                                                    let next_id = existing.last().map_or(1, |r| {
+                                                        r.landmark_id.saturating_add(1)
+                                                    });
+                                                    let epoch_idx = existing
+                                                        .iter()
+                                                        .rev()
+                                                        .find(|r| r.epoch == lm_hdr.epoch)
+                                                        .map_or(0, |r| {
+                                                            r.epoch_landmark_idx.saturating_add(1)
+                                                        });
+                                                    let lm_rec = L1LandmarkRecord {
+                                                        landmark_id: next_id,
+                                                        epoch: lm_hdr.epoch,
+                                                        epoch_landmark_idx: epoch_idx,
+                                                        tree_size: lm_hdr.height,
+                                                        post_header_log_root: ByteArray::new(
+                                                            post_root,
+                                                        ),
+                                                        header: lm_hdr,
+                                                        prev_frontier_peaks: prev_peaks,
+                                                        auth: L1LandmarkAuthProof::QuorumCert {
+                                                            certified_epoch: cert_hdr.epoch,
+                                                            certified_view: cert_hdr.view,
+                                                            certified_parent_view: cert_hdr
+                                                                .parent_view,
+                                                            certified_digest: ByteArray::new(
+                                                                entry_digest_arr,
+                                                            ),
+                                                            ancestry_proof: Some(
+                                                                SimplexAncestryProof {
+                                                                    certified_header: cert_hdr
+                                                                        .clone(),
+                                                                    inclusion_proof: ByteBuf::from(
+                                                                        anc_proof_bytes,
+                                                                    ),
+                                                                },
+                                                            ),
+                                                            signatures: sigs.clone(),
+                                                        },
+                                                    };
+                                                    if store
+                                                        .persist_l1_landmark(lm_rec.clone())
+                                                        .await
+                                                        .is_ok()
+                                                    {
+                                                        state
+                                                            .lock()
+                                                            .unwrap()
+                                                            .notify_landmark_persisted(&lm_rec);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        pending_landmark_boundaries = still_pending;
+                                    }
+                                }
                                 if !delta.appended_mtc_entries.is_empty() {
                                     if let Some(ref mut publish_fn) = mtc_publisher {
                                         let now_unix = (entry.ledger_block.timestamp_unix_ms / 1_000).max(1);
@@ -3622,6 +5717,41 @@ where
                         .await;
                         reply.send_lossy(Some(res));
                     }
+                    ArchiveRequest::PersistLandmark(lm) => {
+                        if !store
+                            .landmarks_list()
+                            .iter()
+                            .any(|r| r.landmark_id == lm.landmark_id || r.tree_size == lm.tree_size)
+                        {
+                            let _ = store.persist_l1_landmark(*lm).await;
+                        }
+                    }
+                    ArchiveRequest::UpgradeLandmarkStark {
+                        landmark_id,
+                        statement,
+                        stark_proof,
+                        reply,
+                    } => {
+                        let pinned_root = state.lock().unwrap().wots_validator_set_root();
+                        let res = if let Some(pin) = pinned_root {
+                            if *statement.validator_set_root != pin {
+                                Err("L1_LANDMARK_UNTRUSTED_WOTS_VALIDATOR_SET_ROOT".into())
+                            } else {
+                                store
+                                    .upgrade_l1_landmark_stark(landmark_id, statement, stark_proof)
+                                    .await
+                            }
+                        } else {
+                            store
+                                .upgrade_l1_landmark_stark(landmark_id, statement, stark_proof)
+                                .await
+                        };
+                        reply.send_lossy(Some(res));
+                    }
+                    ArchiveRequest::PruneHotAuthUpTo(cutoff, reply) => {
+                        let res = store.prune_hot_auth_up_to(cutoff).await;
+                        reply.send_lossy(Some(res));
+                    }
                     _ => unreachable!(),
                 }
             } else if let Some(req) = read_queue.pop_front() {
@@ -3639,7 +5769,6 @@ where
                         reply.send_lossy(archived_range(&store, from_height).await);
                     }
                     ArchiveRequest::Info(height, reply) => {
-                        let participants = state.lock().unwrap().scheme.participants().len();
                         reply.send_lossy(archived_info(&store, height, participants).await);
                     }
                     ArchiveRequest::OrderStatus(id, reply) => {
@@ -3670,6 +5799,36 @@ where
                     ArchiveRequest::ProveBlockMmb(leaf_idx, reply) => {
                         reply.send_lossy(store.prove_block_inclusion_anchored(leaf_idx).await.ok());
                     }
+                    ArchiveRequest::BuildAncestryProof {
+                        target_height,
+                        certified_digest,
+                        reply,
+                    } => {
+                        let out = async {
+                            let cert_rec = store
+                                .get_block_record_by_simplex_digest(&certified_digest)
+                                .await
+                                .ok()??;
+                            let cert_blk: QtnSimplexBlock =
+                                cbor2::from_slice(&cert_rec.simplex_block).ok()?;
+                            let certified_header = cert_blk.effective_simplex_header();
+                            if target_height == 0 || target_height >= certified_header.height {
+                                return None;
+                            }
+                            let proof_bytes = store
+                                .prove_header_inclusion_at_size(
+                                    certified_header.height - 1,
+                                    target_height - 1,
+                                )
+                                .ok()?;
+                            Some(SimplexAncestryProof {
+                                certified_header,
+                                inclusion_proof: ByteBuf::from(proof_bytes),
+                            })
+                        }
+                        .await;
+                        reply.send_lossy(out);
+                    }
                     ArchiveRequest::ProveMtcLog(track, leaf_idx, reply) => {
                         reply.send_lossy(
                             store
@@ -3692,7 +5851,375 @@ where
                             now_unix,
                         )));
                     }
+                    ArchiveRequest::GetLandmarks(reply) => {
+                        reply.send_lossy(Some(store.landmarks_list()));
+                    }
+                    ArchiveRequest::ResolveLandmarkAuth {
+                        target_height,
+                        known_landmark_id,
+                        reply,
+                    } => {
+                        let out = (|| {
+                            if target_height == 0 {
+                                return None;
+                            }
+                            let lm = match known_landmark_id {
+                                Some(id) => store
+                                    .landmark_by_id(id)
+                                    .filter(|r| target_height <= r.tree_size)?
+                                    .clone(),
+                                None => store.covering_landmark_for_height(target_height)?.clone(),
+                            };
+                            let post_proof = store
+                                .prove_header_inclusion_at_size(lm.tree_size, target_height - 1)
+                                .ok()?;
+                            let qc_anc = match &lm.auth {
+                                L1LandmarkAuthProof::QuorumCert { ancestry_proof, .. } => {
+                                    let cert_hdr = match ancestry_proof {
+                                        Some(anc) => anc.certified_header.clone(),
+                                        None => lm.header.clone(),
+                                    };
+                                    if target_height < cert_hdr.height {
+                                        let p = store
+                                            .prove_header_inclusion_at_size(
+                                                cert_hdr.height - 1,
+                                                target_height - 1,
+                                            )
+                                            .ok()?;
+                                        Some(SimplexAncestryProof {
+                                            certified_header: cert_hdr,
+                                            inclusion_proof: ByteBuf::from(p),
+                                        })
+                                    } else {
+                                        None
+                                    }
+                                }
+                                L1LandmarkAuthProof::Stark { .. } => None,
+                            };
+                            Some((lm, post_proof, qc_anc))
+                        })();
+                        reply.send_lossy(out);
+                    }
+                    ArchiveRequest::ServeL1HeaderTlog {
+                        subpath,
+                        want_cbor,
+                        reply,
+                    } => {
+                        reply.send_lossy(Some(store.serve_l1_header_tlog(&subpath, want_cbor)));
+                    }
                     _ => unreachable!(),
+                }
+            }
+        }
+    })
+}
+
+/// Per-validator WOTS-C two-layer Landmark STARK aggregator configuration (`RFC-004` §4.1).
+#[derive(Clone)]
+pub struct LandmarkWotsNodeConfig {
+    pub local_validator_id: u32,
+    pub local_seed: Arc<Zeroizing<[u8; 32]>>,
+    pub local_tree: Arc<qtn_zk::ValidatorWotsEpochTree>,
+    pub validator_wots_epoch_roots: Arc<Vec<[u8; 32]>>,
+    pub wots_validator_set_root: [u8; 32],
+    pub val_tree_depth: u32,
+    pub quorum_threshold: u32,
+}
+
+impl LandmarkWotsNodeConfig {
+    /// Builds this validator's `2,048`-slot (`WOTS_SLOT_TREE_DEPTH = 11`) epoch tree (`< 15 ms`,
+    /// `< 128 KiB` RAM) and binds the committee's 32-byte `validator_wots_epoch_roots` table.
+    pub fn build_for_epoch(
+        local_validator_id: u32,
+        epoch: u64,
+        local_seed: [u8; 32],
+        validator_wots_epoch_roots: Vec<[u8; 32]>,
+        quorum_threshold: u32,
+    ) -> Result<Self, String> {
+        let local_tree = qtn_zk::ValidatorWotsEpochTree::build_from_seed(
+            &local_seed,
+            local_validator_id,
+            epoch,
+            qtn_zk::WOTS_SLOT_TREE_DEPTH,
+        )?;
+        if (local_validator_id as usize) >= validator_wots_epoch_roots.len()
+            || validator_wots_epoch_roots[local_validator_id as usize] != local_tree.wots_epoch_root
+        {
+            return Err("LANDMARK_WOTS_LOCAL_ROOT_MISMATCH_WITH_ROSTER".into());
+        }
+        let (wots_validator_set_root, val_tree_depth, _) =
+            qtn_zk::build_validator_merkle_tree(&validator_wots_epoch_roots)?;
+        Ok(Self {
+            local_validator_id,
+            local_seed: Arc::new(Zeroizing::new(local_seed)),
+            local_tree: Arc::new(local_tree),
+            validator_wots_epoch_roots: Arc::new(validator_wots_epoch_roots),
+            wots_validator_set_root,
+            val_tree_depth,
+            quorum_threshold,
+        })
+    }
+}
+
+/// Spawns the `CH_LANDMARK_WOTS = 10` piggybacked WOTS-C share broadcaster + asynchronous
+/// 58-query Proven Johnson-Bound `FinalityAggregateAir` STARK aggregator (`RFC-004` §4.1).
+pub fn spawn_landmark_wots_actor<E, S, R>(
+    context: E,
+    cfg: LandmarkWotsNodeConfig,
+    state: Arc<Mutex<QtnConsensusState>>,
+    archive: ArchiveSender,
+    mut sender: S,
+    mut receiver: R,
+) -> Handle<()>
+where
+    E: Spawner,
+    S: P2pSender<PublicKey = MlDsa65PublicKey>,
+    R: P2pReceiver<PublicKey = MlDsa65PublicKey>,
+{
+    let mut lm_rx = {
+        let mut st = state.lock().unwrap();
+        st.set_wots_validator_set_root(cfg.wots_validator_set_root);
+        st.subscribe_landmarks()
+    };
+    context.spawn(move |_| async move {
+        let mut local_landmarks: BTreeMap<u64, (L1LandmarkRecord, [u8; 32], u64)> = BTreeMap::new();
+        let mut collected_shares: BTreeMap<u64, BTreeMap<u32, qtn_zk::LandmarkWotsShare>> =
+            BTreeMap::new();
+        let mut buffered_unverified: BTreeMap<u64, BTreeMap<u32, qtn_zk::LandmarkWotsShare>> =
+            BTreeMap::new();
+        let mut proven_landmarks: BTreeSet<u64> = BTreeSet::new();
+
+        let try_prove_and_broadcast =
+            |lm_id: u64,
+             lm_rec: &L1LandmarkRecord,
+             ckpt_digest: [u8; 32],
+             salt: u64,
+             shares_map: &BTreeMap<u32, qtn_zk::LandmarkWotsShare>,
+             proven_set: &mut BTreeSet<u64>,
+             cfg: &LandmarkWotsNodeConfig,
+             archive: &ArchiveSender,
+             sender: &mut S| {
+                if proven_set.contains(&lm_id)
+                    || (shares_map.len() as u32) < cfg.quorum_threshold
+                {
+                    return;
+                }
+                let n_vals = cfg.validator_wots_epoch_roots.len().max(1);
+                let designated_prover = (lm_id as usize) % n_vals == cfg.local_validator_id as usize;
+                if !designated_prover {
+                    return;
+                }
+                let selected: Vec<qtn_zk::LandmarkWotsShare> = shares_map
+                    .values()
+                    .take(cfg.quorum_threshold as usize)
+                    .cloned()
+                    .collect();
+                let stmt = qtn_zk::FinalityCheckpointStatement {
+                    checkpoint_slot: qtn_zk::landmark_checkpoint_slot(
+                        lm_rec.epoch,
+                        lm_rec.epoch_landmark_idx,
+                    ),
+                    quorum_threshold: cfg.quorum_threshold,
+                    tree_depth: cfg.val_tree_depth,
+                    checkpoint_digest: ByteArray::new(ckpt_digest),
+                    validator_set_root: ByteArray::new(cfg.wots_validator_set_root),
+                    slot_tree_depth: qtn_zk::WOTS_SLOT_TREE_DEPTH,
+                    epoch_landmark_idx: lm_rec.epoch_landmark_idx,
+                };
+                if let Ok(proof_bytes) = qtn_zk::prove_landmark_finality_aggregate(
+                    &stmt,
+                    &cfg.validator_wots_epoch_roots,
+                    &selected,
+                    salt,
+                ) {
+                    proven_set.insert(lm_id);
+                    let (tx, _rx) = oneshot::channel();
+                    let _ = archive.unbounded_send(ArchiveRequest::UpgradeLandmarkStark {
+                        landmark_id: lm_id,
+                        statement: stmt.clone(),
+                        stark_proof: proof_bytes.clone(),
+                        reply: tx,
+                    });
+                    if let Ok(wire) = cbor2::to_canonical_vec(&LandmarkWotsWireMessage::StarkReady {
+                        landmark_id: lm_id,
+                        statement: stmt,
+                        stark_proof: ByteBuf::from(proof_bytes),
+                    }) {
+                        let _ = sender.send(Recipients::All, IoBuf::from(wire), true);
+                    }
+                }
+            };
+
+        loop {
+            let event = {
+                let mut next_lm = std::pin::pin!(lm_rx.next());
+                let mut recv_p2p = std::pin::pin!(receiver.recv());
+                match futures::future::select(next_lm.as_mut(), recv_p2p.as_mut()).await {
+                    futures::future::Either::Left((lm_opt, _)) => {
+                        let Some(lm) = lm_opt else {
+                            break;
+                        };
+                        Ok(lm)
+                    }
+                    futures::future::Either::Right((p2p_res, _)) => match p2p_res {
+                        Ok((_peer, raw)) => Err(raw),
+                        Err(_) => break,
+                    },
+                }
+            };
+
+            match event {
+                Ok(lm) => {
+                    if lm.epoch != cfg.local_tree.epoch
+                        || lm.epoch_landmark_idx >= qtn_zk::WOTS_SLOTS_PER_EPOCH as u32
+                    {
+                        continue;
+                    }
+                    let ckpt_digest = qtn_zk::compute_landmark_checkpoint_digest(
+                        &lm.header.chain_id,
+                        lm.epoch,
+                        lm.landmark_id,
+                        lm.epoch_landmark_idx,
+                        lm.tree_size,
+                        &lm.header.simplex_digest(),
+                        &lm.post_header_log_root,
+                        &lm.header.state_root,
+                        &lm.header.ct_mmb_root,
+                        &lm.header.latest_strong_beacon,
+                        &cfg.wots_validator_set_root,
+                    );
+                    let (salt, _) =
+                        qtn_zk::find_target_sum_salt(&ckpt_digest, &cfg.wots_validator_set_root);
+                    let lm_id = lm.landmark_id;
+                    if let Ok(my_share) = cfg.local_tree.sign_landmark_share(
+                        &cfg.local_seed,
+                        lm_id,
+                        lm.epoch_landmark_idx,
+                        lm.tree_size,
+                        &ckpt_digest,
+                        &cfg.wots_validator_set_root,
+                        salt,
+                    ) {
+                        if let Ok(wire) = cbor2::to_canonical_vec(&LandmarkWotsWireMessage::Share {
+                            share: my_share.clone(),
+                        }) {
+                            let _ = sender.send(Recipients::All, IoBuf::from(wire), true);
+                        }
+                        collected_shares
+                            .entry(lm_id)
+                            .or_default()
+                            .insert(cfg.local_validator_id, my_share);
+                    }
+                    if let Some(early) = buffered_unverified.remove(&lm_id) {
+                        for (vid, sh) in early {
+                            if (vid as usize) < cfg.validator_wots_epoch_roots.len()
+                                && sh.target_sum_salt == salt
+                                && sh.epoch_landmark_idx == lm.epoch_landmark_idx
+                                && qtn_zk::verify_landmark_wots_share(
+                                    &sh,
+                                    qtn_zk::WOTS_SLOT_TREE_DEPTH,
+                                    &ckpt_digest,
+                                    &cfg.wots_validator_set_root,
+                                    &cfg.validator_wots_epoch_roots[vid as usize],
+                                )
+                                .is_ok()
+                            {
+                                collected_shares.entry(lm_id).or_default().insert(vid, sh);
+                            }
+                        }
+                    }
+                    local_landmarks.insert(lm_id, (lm.clone(), ckpt_digest, salt));
+                    if local_landmarks.len() > 32 {
+                        if let Some(&oldest) = local_landmarks.keys().next() {
+                            local_landmarks.remove(&oldest);
+                            collected_shares.remove(&oldest);
+                        }
+                    }
+                    if let Some(map) = collected_shares.get(&lm_id) {
+                        try_prove_and_broadcast(
+                            lm_id,
+                            &lm,
+                            ckpt_digest,
+                            salt,
+                            map,
+                            &mut proven_landmarks,
+                            &cfg,
+                            &archive,
+                            &mut sender,
+                        );
+                    }
+                }
+                Err(raw) => {
+                    if raw.len() > MAX_BACKFILL_MSG_BYTES {
+                        continue;
+                    }
+                    let Ok(msg) = cbor2::from_slice::<LandmarkWotsWireMessage>(raw.as_ref()) else {
+                        continue;
+                    };
+                    match msg {
+                        LandmarkWotsWireMessage::Share { share } => {
+                            let vid = share.validator_id;
+                            if (vid as usize) >= cfg.validator_wots_epoch_roots.len() {
+                                continue;
+                            }
+                            let lm_id = share.landmark_id;
+                            if proven_landmarks.contains(&lm_id) {
+                                continue;
+                            }
+                            if let Some((lm, ckpt_digest, salt)) = local_landmarks.get(&lm_id) {
+                                if share.target_sum_salt == *salt
+                                    && share.epoch_landmark_idx == lm.epoch_landmark_idx
+                                    && !collected_shares
+                                        .get(&lm_id)
+                                        .is_some_and(|m| m.contains_key(&vid))
+                                    && qtn_zk::verify_landmark_wots_share(
+                                        &share,
+                                        qtn_zk::WOTS_SLOT_TREE_DEPTH,
+                                        ckpt_digest,
+                                        &cfg.wots_validator_set_root,
+                                        &cfg.validator_wots_epoch_roots[vid as usize],
+                                    )
+                                    .is_ok()
+                                {
+                                    let entry_map = collected_shares.entry(lm_id).or_default();
+                                    entry_map.insert(vid, share);
+                                    try_prove_and_broadcast(
+                                        lm_id,
+                                        lm,
+                                        *ckpt_digest,
+                                        *salt,
+                                        entry_map,
+                                        &mut proven_landmarks,
+                                        &cfg,
+                                        &archive,
+                                        &mut sender,
+                                    );
+                                }
+                            } else if buffered_unverified.len() < 32 {
+                                let m = buffered_unverified.entry(lm_id).or_default();
+                                if m.len() < cfg.validator_wots_epoch_roots.len() {
+                                    m.entry(vid).or_insert(share);
+                                }
+                            }
+                        }
+                        LandmarkWotsWireMessage::StarkReady {
+                            landmark_id,
+                            statement,
+                            stark_proof,
+                        } => {
+                            if *statement.validator_set_root != cfg.wots_validator_set_root {
+                                continue;
+                            }
+                            proven_landmarks.insert(landmark_id);
+                            let (tx, _rx) = oneshot::channel();
+                            let _ = archive.unbounded_send(ArchiveRequest::UpgradeLandmarkStark {
+                                landmark_id,
+                                statement,
+                                stark_proof: stark_proof.into_vec(),
+                                reply: tx,
+                            });
+                        }
+                    }
                 }
             }
         }
@@ -3842,15 +6369,21 @@ pub fn verify_finalized_simplex_entry(
     verify_finalized_ancestry(verifier, entry, &[])
 }
 
-/// The certificate may name a descendant. Header hashes alone do not commit
-/// the canonical Simplex payload. Require every intervening full block.
-pub fn verify_finalized_ancestry(
+/// Verifies indirect descendant-certified finality in `O(log N)` (`< 2 µs`, zero intermediate
+/// full blocks!) using an RFC 9162 `L1HeaderTiledLog` [`SimplexAncestryProof`] (`RFC-004` §3.1).
+pub fn verify_finalized_header_ancestry(
     verifier: &MlDsa65SimplexScheme,
     entry: &FinalizedSimplexEntry,
-    suffix: &[QtnSimplexBlock],
+    ancestry_proof: Option<&SimplexAncestryProof>,
 ) -> bool {
     let first = &entry.simplex_block;
     let l = &entry.ledger_block;
+    let Ok(rec_txs) = first.reconstruct_txs() else {
+        return false;
+    };
+    let Ok(rec_sysops) = first.reconstruct_system_ops() else {
+        return false;
+    };
     if entry.digest != first.digest()
         || (entry.epoch, entry.view, entry.height) != (first.epoch, first.view, first.height)
         || first.view <= first.parent_view
@@ -3860,8 +6393,57 @@ pub fn verify_finalized_ancestry(
         || l.pos_seal.proposer_account != first.proposer_account
         || l.pos_seal.randao_reveal != first.randao_reveal
         || l.pos_seal.next_randao_commit != first.next_randao_commit
-        || l.txs != first.txs
-        || l.system_ops != first.system_ops
+        || l.txs != rec_txs
+        || l.system_ops != rec_sysops
+        || l.block_state_root != *first.expected_block_state_root
+        || l.header_hash() != *first.expected_header_hash
+        || l.recompute_state_root() != l.block_state_root
+        || verify_block_body_and_invariants(l, None).is_err()
+    {
+        return false;
+    }
+    let target_hdr = first.effective_simplex_header();
+    match ancestry_proof {
+        None => {
+            entry.digest == entry.certified_digest
+                && verify_header_finalization(verifier, &target_hdr, &entry.certificate)
+        }
+        Some(proof) => {
+            let cert_digest = Sha256Digest::from(proof.certified_header.simplex_digest());
+            cert_digest == entry.certified_digest
+                && (proof.certified_header.proposer_validator_idx as usize)
+                    < verifier.participants().len()
+                && proof.verify_target(&target_hdr).is_ok()
+                && verify_header_finalization(verifier, &proof.certified_header, &entry.certificate)
+        }
+    }
+}
+
+/// The certificate may name a descendant.
+pub fn verify_finalized_ancestry(
+    verifier: &MlDsa65SimplexScheme,
+    entry: &FinalizedSimplexEntry,
+    suffix: &[QtnSimplexBlock],
+) -> bool {
+    let first = &entry.simplex_block;
+    let l = &entry.ledger_block;
+    let Ok(rec_txs) = first.reconstruct_txs() else {
+        return false;
+    };
+    let Ok(rec_sysops) = first.reconstruct_system_ops() else {
+        return false;
+    };
+    if entry.digest != first.digest()
+        || (entry.epoch, entry.view, entry.height) != (first.epoch, first.view, first.height)
+        || first.view <= first.parent_view
+        || l.height != first.height
+        || l.timestamp_unix_ms != first.timestamp_unix_ms
+        || l.block_entropy != *first.block_entropy
+        || l.pos_seal.proposer_account != first.proposer_account
+        || l.pos_seal.randao_reveal != first.randao_reveal
+        || l.pos_seal.next_randao_commit != first.next_randao_commit
+        || l.txs != rec_txs
+        || l.system_ops != rec_sysops
         || l.block_state_root != *first.expected_block_state_root
         || l.header_hash() != *first.expected_header_hash
         || l.recompute_state_root() != l.block_state_root
@@ -4150,19 +6732,30 @@ mod tests {
             parent: (View::new(0), genesis_digest),
         };
         let (_, block) = proposer.build_proposal(&ctx).expect("proposal");
-        assert_eq!(block.txs.len(), 1);
+        assert_eq!(block.canonical_txs.len(), 1);
+        assert_eq!(block.reconstruct_txs().unwrap().len(), 1);
         assert_eq!(proposer.mempool.len(), 1, "the conflicting tx must be evicted");
 
-        // An independent verifier accepts the honest block, rejects non-monotonic timestamps,
-        // and rejects tampered timestamps.
+        // An independent verifier accepts the honest block, rejects outer/header envelope skew,
+        // rejects non-monotonic timestamps, and rejects tampered timestamps.
         let mut verifier = QtnConsensusState::new(template, scheme);
+        let mut desynced = block.clone();
+        desynced.timestamp_unix_ms = 1_750_000_000_000;
+        assert!(verifier.verify_standalone_block(&desynced).is_err());
+
         let mut non_monotonic = block.clone();
         non_monotonic.timestamp_unix_ms = 1_750_000_000_000;
+        if let Some(ref mut h) = non_monotonic.header {
+            h.timestamp_unix_ms = 1_750_000_000_000;
+        }
         let err = verifier.verify_standalone_block(&non_monotonic).unwrap_err();
         assert!(err.contains("timestamp"), "{err}");
 
         let mut skewed = block.clone();
         skewed.timestamp_unix_ms += 3_600_000;
+        if let Some(ref mut h) = skewed.header {
+            h.timestamp_unix_ms += 3_600_000;
+        }
         assert!(verifier.verify_standalone_block(&skewed).is_err());
         verifier.verify_standalone_block(&block).unwrap();
     }
@@ -4596,11 +7189,12 @@ mod tests {
             )
         };
 
-        // 1. Out-of-order future nonce (2 before 1) must be rotated/preserved rather than evicted,
-        //    and both land across consecutive finalized blocks while `mempool_seen` drains cleanly.
+        // 1. Out-of-order gap future nonce (3 before 1 & 2) must be rotated/preserved rather than
+        //    evicted, and once nonce 2 arrives out-of-order (after 3), per-sender nonce sorting
+        //    executes 2 & 3 together in block 2 while `mempool_seen` drains cleanly.
         let mut st = QtnConsensusState::new(template.clone(), schemes[0].clone());
         st.set_finalized_log_cap(4);
-        assert!(st.submit_tx(burn(2, 10)));
+        assert!(st.submit_tx(burn(3, 10)));
         assert!(st.submit_tx(burn(1, 10)));
 
         let ctx1 = SimplexContext {
@@ -4609,9 +7203,9 @@ mod tests {
             parent: (View::new(0), st.genesis_digest),
         };
         let (d1, b1) = st.build_proposal(&ctx1).expect("block 1");
-        assert_eq!(b1.txs.len(), 1);
-        assert_eq!(b1.txs[0].nonce, 1);
-        assert_eq!(st.mempool.len(), 2, "future nonce 2 must NOT be evicted");
+        assert_eq!(b1.canonical_txs.len(), 1);
+        assert_eq!(b1.canonical_txs[0].nonce, 1);
+        assert_eq!(st.mempool.len(), 2, "future nonce 3 must NOT be evicted");
         // A different proposer already consumed the request or payer nonce.
         // No local proposal retry is needed to free either queue position.
         let order = |request, fee| qtn_core::threshold::GatewayOrder { request, fee };
@@ -4634,16 +7228,18 @@ mod tests {
             "finalized tx 1 must leave mempool_seen"
         );
 
+        assert!(st.submit_tx(burn(2, 10)));
         let ctx2 = SimplexContext {
             round: Round::new(Epoch::new(0), View::new(2)),
             leader: leader.clone(),
             parent: (View::new(1), d1),
         };
         let (d2, b2) = st.build_proposal(&ctx2).expect("block 2");
-        assert_eq!(b2.txs.len(), 1);
+        assert_eq!(b2.canonical_txs.len(), 2);
+        assert_eq!(b2.canonical_txs[0].nonce, 2);
         assert_eq!(
-            b2.txs[0].nonce, 2,
-            "preserved future nonce 2 now executes cleanly"
+            b2.canonical_txs[1].nonce, 3,
+            "preserved future nonce 3 now executes cleanly behind pipelined nonce 2"
         );
         let c2 = finalization_certificate(&schemes, &b2, d2);
         st.try_commit_finalization(0, 2, d2, c2).unwrap();
@@ -4857,6 +7453,7 @@ mod tests {
             let batch123 = cbor2::to_canonical_vec(&QtnBackfillMessage::FinalizedBatch {
                 blocks: blocks[0..3].to_vec(),
                 certificate: ByteBuf::from(certs[2].encode().to_vec()),
+                auth: None,
             })
             .unwrap();
             let _ = peer0_tx.send(Recipients::One(pks[3].clone()), IoBuf::from(batch123), true);
@@ -4872,6 +7469,807 @@ mod tests {
                 .unwrap()
                 .verified_blocks
                 .contains_key(&digests[3]));
+        });
+    }
+
+    #[test]
+    fn wave_l1_3_hot_auth_pruning_landmark_wots_stark_and_cold_catchup_from_genesis() {
+        use crate::pq_transport::CH_LANDMARK_WOTS;
+        let runner = deterministic::Runner::seeded(0x51AB_3133);
+        runner.start(|context| async move {
+            let (template, schemes) = four_validator_setup(0x77);
+            let pks: Vec<MlDsa65PublicKey> = schemes
+                .iter()
+                .map(|s| s.signing_key().unwrap().public_key())
+                .collect();
+            let (sim_net, oracle) = SimNetwork::new_with_peers(
+                context.child("sim_net"),
+                SimConfig {
+                    max_size: 4 * 1024 * 1024,
+                    max_peers_per_set: NZUsize!(8),
+                    disconnect_on_block: true,
+                    tracked_peer_sets: NZUsize!(2),
+                },
+                pks.clone(),
+            )
+            .await;
+            sim_net.start();
+            let link = Link {
+                latency: Duration::from_millis(2),
+                jitter: Duration::from_millis(0),
+                success_rate: probability!(1.0),
+            };
+            for a in &pks {
+                for b in &pks {
+                    if a != b {
+                        oracle.add_link(a.clone(), b.clone(), link.clone()).await.unwrap();
+                    }
+                }
+            }
+
+            let quota = Quota::per_second(NZU32!(500));
+            let (val0_bf_tx, val0_bf_rx) = oracle
+                .control(pks[0].clone())
+                .register(CH_BACKFILL, quota)
+                .await
+                .unwrap();
+            let (val3_bf_tx, val3_bf_rx) = oracle
+                .control(pks[3].clone())
+                .register(CH_BACKFILL, quota)
+                .await
+                .unwrap();
+
+            // Build 4-validator 2,048-slot WOTS epoch trees and spawn `CH_LANDMARK_WOTS` actors on validators 0..3!
+            let mut wots_seeds = Vec::new();
+            let mut wots_roots = Vec::new();
+            for vid in 0..4u32 {
+                let mut seed = [0u8; 32];
+                seed[0..4].copy_from_slice(&vid.to_le_bytes());
+                seed[31] = 0xC3;
+                let tree = qtn_zk::ValidatorWotsEpochTree::build_from_seed(
+                    &seed,
+                    vid,
+                    0,
+                    qtn_zk::WOTS_SLOT_TREE_DEPTH,
+                )
+                .unwrap();
+                wots_roots.push(tree.wots_epoch_root);
+                wots_seeds.push(seed);
+            }
+            let wots_cfgs: Vec<LandmarkWotsNodeConfig> = (0..4u32)
+                .map(|vid| {
+                    LandmarkWotsNodeConfig::build_for_epoch(
+                        vid,
+                        0,
+                        wots_seeds[vid as usize],
+                        wots_roots.clone(),
+                        3,
+                    )
+                    .unwrap()
+                })
+                .collect();
+            let pinned_wots_root = wots_cfgs[0].wots_validator_set_root;
+
+            // Boot Validator 0 with real `QtnStorageEngine` + `spawn_qmdb_committer` + `spawn_backfill_actor` + `spawn_landmark_wots_actor`.
+            let val0_state = Arc::new(Mutex::new(QtnConsensusState::new(
+                template.clone(),
+                schemes[0].clone(),
+            )));
+            val0_state.lock().unwrap().set_finalized_log_cap(2);
+            let val0_store =
+                QtnStorageEngine::open_simulation(context.child("val0_store"), "val0")
+                    .await
+                    .unwrap();
+            let (val0_arch_tx, val0_arch_rx) = futures::channel::mpsc::unbounded();
+            spawn_qmdb_committer(
+                context.child("val0_committer"),
+                val0_store,
+                Arc::clone(&val0_state),
+                val0_arch_rx,
+            );
+            let val0_auto = QtnSimplexAutomaton::new(
+                Arc::clone(&val0_state),
+                val0_bf_tx,
+                Some(val0_arch_tx.clone()),
+            );
+            spawn_backfill_actor(context.child("val0_bf"), val0_auto.clone(), val0_bf_rx);
+
+            let (w0_tx, w0_rx) = oracle
+                .control(pks[0].clone())
+                .register(CH_LANDMARK_WOTS, quota)
+                .await
+                .unwrap();
+            let (mut w1_tx, _w1_rx) = oracle
+                .control(pks[1].clone())
+                .register(CH_LANDMARK_WOTS, quota)
+                .await
+                .unwrap();
+            let (mut w2_tx, _w2_rx) = oracle
+                .control(pks[2].clone())
+                .register(CH_LANDMARK_WOTS, quota)
+                .await
+                .unwrap();
+            // Landmark #1 has `landmark_id = 1`, so `1 % 4 == 1` designates validator 1 (or we run actor on val 1 & forward).
+            // Here we run `spawn_landmark_wots_actor` on val0 and also test `UpgradeLandmarkStark` + `StarkReady` over `CH_LANDMARK_WOTS`!
+            spawn_landmark_wots_actor(
+                context.child("val0_wots"),
+                wots_cfgs[0].clone(),
+                Arc::clone(&val0_state),
+                val0_arch_tx.clone(),
+                w0_tx,
+                w0_rx,
+            );
+
+            // Prepare a funded user Passkey transaction (`BurnQtnForGas` + `AnchorTimestampDigest`) so cold blocks carry real 3.3 KB PQ witnesses!
+            let sender_sk = schemes[0].signing_key().unwrap().clone();
+            let (_, fips_sk) = <fips204::ml_dsa_65::KG as fips204::traits::KeyGen>::keygen_from_seed(
+                sender_sk.seed_bytes(),
+            );
+            let sender_acct = *template.validator_accounts.get(&pks[0]).unwrap();
+            let tsa_digest_5 = [0x55; 32];
+            let burn_tx = qtn_core::chain_kernel::sign_passkey_tx_for_chain(
+                &template.chain_id,
+                sender_acct,
+                "val-0",
+                1,
+                qtn_core::chain_kernel::SystemPrimitivePayload::BurnQtnForGas {
+                    recipient: sender_acct,
+                    gas_amount: 10,
+                    max_burn_uqtn: 50 * qtn_core::chain_kernel::MICRO_QTN,
+                },
+                Some(&fips_sk),
+                None,
+            );
+            let tsa_tx = qtn_core::chain_kernel::sign_passkey_tx_for_chain(
+                &template.chain_id,
+                sender_acct,
+                "val-0",
+                2,
+                qtn_core::chain_kernel::SystemPrimitivePayload::AnchorTimestampDigest {
+                    digest: ByteArray::new(tsa_digest_5),
+                },
+                Some(&fips_sk),
+                None,
+            );
+
+            // Finalize 35 blocks on Validator 0 (crossing Landmark #1 at height 30!).
+            let mut parent = (View::new(0), template.genesis_digest());
+            let mut blk35 = None;
+            for h in 1..=35u64 {
+                if h == 4 {
+                    val0_state.lock().unwrap().submit_tx(burn_tx.clone());
+                } else if h == 5 {
+                    val0_state.lock().unwrap().submit_tx(tsa_tx.clone());
+                }
+                let ctx = SimplexContext {
+                    round: Round::new(Epoch::new(0), View::new(h)),
+                    leader: pks[0].clone(),
+                    parent,
+                };
+                let pending = val0_state.lock().unwrap().prepare_proposal(&ctx).unwrap();
+                let (tok, commitments) = val0_auto
+                    .speculative_prepare_on_store(
+                        digest_bytes(&parent.1),
+                        h,
+                        pending.prepared.state_delta().clone(),
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let (d, blk, hdr) = val0_state
+                    .lock()
+                    .unwrap()
+                    .finish_proposal(&ctx, pending, Some(commitments))
+                    .unwrap();
+                val0_auto.speculative_register_on_store(tok, digest_bytes(&d), hdr);
+                let cert = finalization_certificate(&schemes, &blk, d);
+                let committed = val0_state
+                    .lock()
+                    .unwrap()
+                    .try_commit_finalization(0, h, d, cert)
+                    .unwrap();
+                val0_auto.push_commits(committed);
+                // Wait for committer to commit height `h` so next block's speculative prepare sees committed parent.
+                loop {
+                    if val0_state
+                        .lock()
+                        .unwrap()
+                        .last_storage_commit
+                        .as_ref()
+                        .is_some_and(|s| s.height >= h)
+                    {
+                        break;
+                    }
+                    context.sleep(Duration::from_millis(2)).await;
+                }
+                if h == 35 {
+                    blk35 = Some(blk);
+                }
+                parent = (View::new(h), d);
+            }
+
+            // Verify Landmark #1 (`tree_size = 30`) was automatically created and persisted!
+            let landmarks = query_archive(Some(&val0_arch_tx), ArchiveRequest::GetLandmarks)
+                .await
+                .unwrap();
+            assert_eq!(landmarks.len(), 1);
+            assert_eq!(landmarks[0].landmark_id, 1);
+            assert_eq!(landmarks[0].tree_size, 30);
+
+            // Physically prune per-block `MlDsa65Certificate`s and `DetachedWitnessBundle`s below height 31!
+            let pruned_cutoff = query_archive(Some(&val0_arch_tx), |tx| {
+                ArchiveRequest::PruneHotAuthUpTo(35, tx)
+            })
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                pruned_cutoff, 31,
+                "PruneHotAuthUpTo(35) must clamp safely to max_landmark_covered_height + 1 (31)"
+            );
+            let info5 = query_archive(Some(&val0_arch_tx), |tx| ArchiveRequest::Info(5, tx))
+                .await
+                .unwrap();
+            assert!(
+                info5.encoded_certificate.is_empty(),
+                "pruned block #5 must have 0-byte certificate"
+            );
+            assert!(
+                info5.simplex_block.detached_witnesses.is_none(),
+                "pruned block #5 must be witness-free"
+            );
+
+            // Also test upgrading Landmark #1 to a 58-query Proven Johnson-Bound `FinalityAggregateAir` STARK over `CH_LANDMARK_WOTS`!
+            let lm1 = &landmarks[0];
+            let ckpt_digest = qtn_zk::compute_landmark_checkpoint_digest(
+                &lm1.header.chain_id,
+                lm1.epoch,
+                lm1.landmark_id,
+                lm1.epoch_landmark_idx,
+                lm1.tree_size,
+                &lm1.header.simplex_digest(),
+                &lm1.post_header_log_root,
+                &lm1.header.state_root,
+                &lm1.header.ct_mmb_root,
+                &lm1.header.latest_strong_beacon,
+                &pinned_wots_root,
+            );
+            let (salt, _) = qtn_zk::find_target_sum_salt(&ckpt_digest, &pinned_wots_root);
+            let shares: Vec<qtn_zk::LandmarkWotsShare> = (0..3usize)
+                .map(|vid| {
+                    wots_cfgs[vid]
+                        .local_tree
+                        .sign_landmark_share(
+                            &wots_seeds[vid],
+                            1,
+                            lm1.epoch_landmark_idx,
+                            lm1.tree_size,
+                            &ckpt_digest,
+                            &pinned_wots_root,
+                            salt,
+                        )
+                        .unwrap()
+                })
+                .collect();
+            let stmt = qtn_zk::FinalityCheckpointStatement {
+                checkpoint_slot: qtn_zk::landmark_checkpoint_slot(0, 0),
+                quorum_threshold: 3,
+                tree_depth: 2,
+                checkpoint_digest: ByteArray::new(ckpt_digest),
+                validator_set_root: ByteArray::new(pinned_wots_root),
+                slot_tree_depth: qtn_zk::WOTS_SLOT_TREE_DEPTH,
+                epoch_landmark_idx: 0,
+            };
+            let stark_proof =
+                qtn_zk::prove_landmark_finality_aggregate(&stmt, &wots_roots, &shares, salt)
+                    .unwrap();
+            let stark_wire = cbor2::to_canonical_vec(&LandmarkWotsWireMessage::StarkReady {
+                landmark_id: 1,
+                statement: stmt,
+                stark_proof: ByteBuf::from(stark_proof),
+            })
+            .unwrap();
+            let _ = w1_tx.send(Recipients::One(pks[0].clone()), IoBuf::from(stark_wire), true);
+            let _ = &mut w2_tx;
+            for _ in 0..50 {
+                let lms = query_archive(Some(&val0_arch_tx), ArchiveRequest::GetLandmarks)
+                    .await
+                    .unwrap();
+                if matches!(lms[0].auth, L1LandmarkAuthProof::Stark { .. }) {
+                    break;
+                }
+                context.sleep(Duration::from_millis(5)).await;
+            }
+            let upgraded_lms = query_archive(Some(&val0_arch_tx), ArchiveRequest::GetLandmarks)
+                .await
+                .unwrap();
+            assert!(
+                matches!(upgraded_lms[0].auth, L1LandmarkAuthProof::Stark { .. }),
+                "Landmark #1 must upgrade cleanly to 58-query FinalityAggregateAir STARK"
+            );
+
+            // Now boot a fresh Validator 3 at height 0 (with `pinned_wots_root`) and trigger catch-up from Validator 0!
+            let val3_state = Arc::new(Mutex::new(QtnConsensusState::new(
+                template.clone(),
+                schemes[3].clone(),
+            )));
+            val3_state
+                .lock()
+                .unwrap()
+                .set_wots_validator_set_root(pinned_wots_root);
+            let val3_store =
+                QtnStorageEngine::open_simulation(context.child("val3_store"), "val3")
+                    .await
+                    .unwrap();
+            let (val3_arch_tx, val3_arch_rx) = futures::channel::mpsc::unbounded();
+            spawn_qmdb_committer(
+                context.child("val3_committer"),
+                val3_store,
+                Arc::clone(&val3_state),
+                val3_arch_rx,
+            );
+            let val3_auto = QtnSimplexAutomaton::new(
+                Arc::clone(&val3_state),
+                val3_bf_tx,
+                Some(val3_arch_tx.clone()),
+            );
+            spawn_backfill_actor(context.child("val3_bf"), val3_auto.clone(), val3_bf_rx);
+
+            // Announce block #35 (> MAX_BACKWARD_WALK_BLOCKS = 32 ahead of 0) so Validator 3 triggers `RequestFinalized`!
+            val0_auto.send_backfill(
+                Recipients::One(pks[3].clone()),
+                &QtnBackfillMessage::AnnounceBlock {
+                    block: blk35.unwrap(),
+                },
+            );
+
+            for _ in 0..120 {
+                if val3_state.lock().unwrap().canonical_snapshot().height == 35 {
+                    break;
+                }
+                context.sleep(Duration::from_millis(10)).await;
+            }
+            let snap0 = val0_state.lock().unwrap().canonical_snapshot();
+            let snap3 = val3_state.lock().unwrap().canonical_snapshot();
+            assert_eq!(snap3.height, 35, "Validator 3 must catch up across pruned cold blocks 1..=30 and hot blocks 31..=35 without deadlock");
+            assert_eq!(
+                snap3.last_block_header_hash, snap0.last_block_header_hash,
+                "witness-free LandmarkAnchored catch-up must reproduce identical state & header hashes"
+            );
+            for _ in 0..40 {
+                if val3_state
+                    .lock()
+                    .unwrap()
+                    .last_storage_commit
+                    .as_ref()
+                    .is_some_and(|s| s.height == 35)
+                {
+                    break;
+                }
+                context.sleep(Duration::from_millis(5)).await;
+            }
+            let val3_lms = query_archive(Some(&val3_arch_tx), ArchiveRequest::GetLandmarks)
+                .await
+                .unwrap();
+            assert_eq!(
+                val3_lms.len(),
+                1,
+                "catching-up Validator 3 must also persist verified L1LandmarkRecord #1"
+            );
+        });
+    }
+
+    #[test]
+    fn wave_l1_4_primary_backup_silent_dedup_failover_ghost_batch_and_prebuilt_proposal() {
+        let runner = deterministic::Runner::seeded(0x51AB_4144);
+        runner.start(|context| async move {
+            let (mut template, schemes) = four_validator_setup(0x88);
+            let alice_sk = MlDsa65PrivateKey::from_seed_bytes([0xE4; 32]);
+            let alice_pk = alice_sk.public_key();
+            let alice_acct = qtn_core::chain_kernel::derive_account_id(
+                qtn_core::chain_kernel::CosePasskeyAlg::MlDsa65PostQuantum,
+                alice_pk.as_array(),
+                0,
+            );
+            let mint_rate;
+            {
+                let mut chain = template
+                    .instantiate_chain(&template.genesis_snapshot)
+                    .unwrap();
+                chain
+                    .apply_system_op(SystemOp::RegisterAccount {
+                        account: alice_acct,
+                        add_bond_uqtn: 50 * qtn_core::chain_kernel::MICRO_QTN,
+                        add_liquid_uqtn: 50 * qtn_core::chain_kernel::MICRO_QTN,
+                        credential: qtn_core::chain_kernel::PasskeyCredential {
+                            cred_id: "alice-w4".into(),
+                            alg: qtn_core::chain_kernel::CosePasskeyAlg::MlDsa65PostQuantum,
+                            public_key_bytes: alice_pk.as_array().to_vec().into(),
+                        },
+                        derivation_nonce: 0,
+                        pq_lock: true,
+                    })
+                    .unwrap();
+                mint_rate = chain.next_block_gas_mint_rate_uqtn();
+                template.set_genesis_state_from_chain(&mut chain);
+            }
+
+            let participants: Vec<MlDsa65PublicKey> =
+                schemes[0].participants().iter().cloned().collect();
+            // Align schemes in sorted participant order `0..4` so `schemes_sorted[idx]` has `local_validator_index() == Some(idx as u16)`.
+            let schemes_sorted: Vec<MlDsa65SimplexScheme> = participants
+                .iter()
+                .map(|pk| {
+                    schemes
+                        .iter()
+                        .find(|s| &s.signing_key().unwrap().public_key() == pk)
+                        .unwrap()
+                        .clone()
+                })
+                .collect();
+
+            let (sim_net, oracle) = SimNetwork::new_with_peers(
+                context.child("sim_net_w4"),
+                SimConfig {
+                    max_size: 4 * 1024 * 1024,
+                    max_peers_per_set: NZUsize!(8),
+                    disconnect_on_block: true,
+                    tracked_peer_sets: NZUsize!(2),
+                },
+                participants.clone(),
+            )
+            .await;
+            sim_net.start();
+            let link = Link {
+                latency: Duration::from_millis(2),
+                jitter: Duration::from_millis(0),
+                success_rate: probability!(1.0),
+            };
+            for a in &participants {
+                for b in &participants {
+                    if a != b {
+                        oracle.add_link(a.clone(), b.clone(), link.clone()).await.unwrap();
+                    }
+                }
+            }
+
+            let quota = Quota::per_second(NZU32!(500));
+            let mut states = Vec::new();
+            let mut automatons = Vec::new();
+            let mut mb_handles = Vec::new();
+
+            const STORE_LABELS: [&str; 4] = ["w4_store_0", "w4_store_1", "w4_store_2", "w4_store_3"];
+            const COMMIT_LABELS: [&str; 4] = [
+                "w4_committer_0",
+                "w4_committer_1",
+                "w4_committer_2",
+                "w4_committer_3",
+            ];
+            const BF_LABELS: [&str; 4] = ["w4_bf_0", "w4_bf_1", "w4_bf_2", "w4_bf_3"];
+            const MB_LABELS: [&str; 4] = ["w4_mb_0", "w4_mb_1", "w4_mb_2", "w4_mb_3"];
+
+            for (idx, pk) in participants.iter().enumerate() {
+                let st = Arc::new(Mutex::new(QtnConsensusState::new(
+                    template.clone(),
+                    schemes_sorted[idx].clone(),
+                )));
+                let store = QtnStorageEngine::open_simulation(
+                    context.child(STORE_LABELS[idx]),
+                    STORE_LABELS[idx],
+                )
+                .await
+                .unwrap();
+                let (arch_tx, arch_rx) = futures::channel::mpsc::unbounded();
+                spawn_qmdb_committer(
+                    context.child(COMMIT_LABELS[idx]),
+                    store,
+                    Arc::clone(&st),
+                    arch_rx,
+                );
+                let (bf_tx, bf_rx) = oracle
+                    .control(pk.clone())
+                    .register(CH_BACKFILL, quota)
+                    .await
+                    .unwrap();
+                let (mb_tx, mb_rx) = oracle
+                    .control(pk.clone())
+                    .register(crate::pq_transport::CH_MEMPOOL_BATCH, quota)
+                    .await
+                    .unwrap();
+                let auto = QtnSimplexAutomaton::new(Arc::clone(&st), bf_tx, Some(arch_tx));
+                spawn_backfill_actor(context.child(BF_LABELS[idx]), auto.clone(), bf_rx);
+                let mb_h = spawn_micro_batch_actor(
+                    context.child(MB_LABELS[idx]),
+                    Arc::clone(&st),
+                    mb_tx,
+                    mb_rx,
+                );
+                states.push(st);
+                automatons.push(auto);
+                mb_handles.push(Some(mb_h));
+            }
+
+            let alice_fips_sk =
+                fips204::ml_dsa_65::PrivateKey::try_from_bytes(*alice_sk.raw_sk_bytes()).unwrap();
+            let tx1 = qtn_core::chain_kernel::sign_passkey_tx(
+                alice_acct,
+                "alice-w4",
+                1,
+                qtn_core::chain_kernel::SystemPrimitivePayload::BurnQtnForGas {
+                    recipient: alice_acct,
+                    gas_amount: 10,
+                    max_burn_uqtn: 15 * mint_rate,
+                },
+                Some(&alice_fips_sk),
+                None,
+            );
+            let tx1_id = tx1.signing_digest();
+            let (primary, backup) = primary_backup_validators_for_sender(&alice_acct, 4);
+            assert_ne!(primary, backup);
+
+            // 1. Healthy primary + backup dual-delivery: primary broadcasts in ~50 ms; backup
+            //    observes within 250 ms and performs ZERO duplicate broadcasts!
+            states[primary].lock().unwrap().submit_tx(tx1.clone());
+            states[backup].lock().unwrap().submit_tx(tx1.clone());
+            context.sleep(Duration::from_millis(320)).await;
+
+            for idx in 0..4 {
+                let has_tx1 = states[idx]
+                    .lock()
+                    .unwrap()
+                    .batch_store
+                    .lock()
+                    .unwrap()
+                    .has_observed_tx(&tx1_id);
+                assert!(has_tx1, "validator {idx} must observe tx1 via CH_MEMPOOL_BATCH");
+            }
+            {
+                let bs_primary = states[primary].lock().unwrap().batch_store.clone();
+                let bs_backup = states[backup].lock().unwrap().batch_store.clone();
+                assert_eq!(bs_primary.lock().unwrap().broadcast_count, 1);
+                assert!(
+                    bs_backup.lock().unwrap().backup_silent_dedup_count >= 1,
+                    "backup validator must silently deduplicate primary's micro-batch"
+                );
+                assert_eq!(
+                    bs_backup.lock().unwrap().backup_failover_broadcast_count,
+                    0,
+                    "backup validator must emit 0 duplicate broadcasts when primary is healthy"
+                );
+                assert_eq!(bs_backup.lock().unwrap().broadcast_count, 0);
+            }
+
+            // 2. Crash/partition primary's micro-batch actor: backup automatically takes over
+            //    after 250 ms (`backup_failover_broadcast_count == 1`)!
+            if let Some(h) = mb_handles[primary].take() {
+                h.abort();
+            }
+            let tx2 = qtn_core::chain_kernel::sign_passkey_tx(
+                alice_acct,
+                "alice-w4",
+                2,
+                qtn_core::chain_kernel::SystemPrimitivePayload::AnchorTimestampDigest {
+                    digest: ByteArray::new([0x44; 32]),
+                },
+                Some(&alice_fips_sk),
+                None,
+            );
+            let tx2_id = tx2.signing_digest();
+            states[backup].lock().unwrap().submit_tx(tx2.clone());
+            context.sleep(Duration::from_millis(340)).await;
+
+            {
+                let bs_backup = states[backup].lock().unwrap().batch_store.clone();
+                assert_eq!(
+                    bs_backup.lock().unwrap().backup_failover_broadcast_count,
+                    1,
+                    "backup validator must broadcast failover MicroBatch after 250 ms primary silence"
+                );
+            }
+            for idx in 0..4 {
+                if idx == primary {
+                    continue;
+                }
+                let has_tx2 = states[idx]
+                    .lock()
+                    .unwrap()
+                    .batch_store
+                    .lock()
+                    .unwrap()
+                    .has_observed_tx(&tx2_id);
+                assert!(has_tx2, "live validator {idx} must receive backup failover MicroBatch");
+            }
+
+            // 3. Propose Block #1 via `Automaton::propose` on the scheduled view-1 leader!
+            let leader1_idx = (0..4usize)
+                .find(|&i| {
+                    states[i]
+                        .lock()
+                        .unwrap()
+                        .is_local_round_robin_leader(0, 1)
+                        .is_some()
+                })
+                .expect("view 1 must have a unique RoundRobin leader");
+            // Ensure leader1 also has tx1 & tx2 if leader1 == primary (whose mb actor was aborted before tx2):
+            states[leader1_idx].lock().unwrap().submit_tx(tx2.clone());
+            let genesis_d = states[leader1_idx].lock().unwrap().genesis_digest;
+            let ctx1 = SimplexContext {
+                round: Round::new(Epoch::new(0), View::new(1)),
+                leader: participants[leader1_idx].clone(),
+                parent: (View::new(0), genesis_d),
+            };
+            let prop1_rx = automatons[leader1_idx].propose(ctx1.clone()).await;
+            let d1 = prop1_rx.await.unwrap();
+            let blk1 = states[leader1_idx]
+                .lock()
+                .unwrap()
+                .block_by_digest(&d1)
+                .expect("block #1 cached on proposer");
+            assert_eq!(blk1.canonical_txs.len(), 2);
+
+            // Verify `CompactProposal` compresses the 2-PQ-tx block from >7 KB to <1.2 KB and reconstructs byte-for-byte!
+            let full_cbor = cbor2::to_canonical_vec(&blk1).unwrap();
+            let compact1 = {
+                let bs_arc = states[backup].lock().unwrap().batch_store.clone();
+                let bs = bs_arc.lock().unwrap();
+                CompactProposal::from_block_and_store(&blk1, &bs)
+                    .expect("CompactProposal built from VerifiedBatchStore")
+            };
+            let compact_cbor = cbor2::to_canonical_vec(&compact1).unwrap();
+            assert!(
+                full_cbor.len() > 6_500 && compact_cbor.len() < 1_500,
+                "CompactProposal must compress full PQ block ({} B) below 1.5 KB (got {} B)",
+                full_cbor.len(),
+                compact_cbor.len()
+            );
+            {
+                let bs_arc = states[backup].lock().unwrap().batch_store.clone();
+                let bs = bs_arc.lock().unwrap();
+                let rebuilt = compact1
+                    .try_assemble_block(&bs, &participants)
+                    .unwrap()
+                    .expect("all batch slices present");
+                assert_eq!(
+                    cbor2::to_canonical_vec(&rebuilt).unwrap(),
+                    full_cbor,
+                    "CompactProposal::try_assemble_block must reconstruct QtnSimplexBlock byte-for-byte"
+                );
+            }
+
+            // 4. Byzantine Ghost-Batch HoL test + Next-Leader Vote-Window Prebuild (`§6.3`):
+            //    Find the RoundRobin leader for `view = 2`!
+            let leader2_idx = (0..4usize)
+                .find(|&i| {
+                    states[i]
+                        .lock()
+                        .unwrap()
+                        .is_local_round_robin_leader(0, 2)
+                        .is_some()
+                })
+                .expect("view 2 must have a unique RoundRobin leader");
+            // Ensure leader2 has observed both micro-batches (if leader2 == primary, copy tx2 batch into its store):
+            if leader2_idx == primary {
+                let backup_batches: Vec<MicroBatch> = {
+                    let bs_arc = states[backup].lock().unwrap().batch_store.clone();
+                    let bs = bs_arc.lock().unwrap();
+                    bs.batches.values().map(|e| e.batch.clone()).collect()
+                };
+                let bs_arc = states[leader2_idx].lock().unwrap().batch_store.clone();
+                let mut bs = bs_arc.lock().unwrap();
+                for b in backup_batches {
+                    bs.insert_verified_batch(b);
+                }
+            }
+
+            // Inject a Byzantine `AnnounceCompactProposal` referencing a non-existent ghost `batch_digest`
+            // directly to `leader2`, immediately followed by the legitimate `CompactProposal` for Block #1!
+            let mut ghost_proposal = compact1.clone();
+            ghost_proposal.header.view = 99;
+            ghost_proposal.batch_slices[0].batch_digest = ByteArray::new([0xEE; 32]);
+            let sender_idx = (leader2_idx + 1) % 4;
+            automatons[sender_idx].send_backfill(
+                Recipients::One(participants[leader2_idx].clone()),
+                &QtnBackfillMessage::AnnounceCompactProposal {
+                    proposal: ghost_proposal,
+                },
+            );
+            automatons[sender_idx].send_backfill(
+                Recipients::One(participants[leader2_idx].clone()),
+                &QtnBackfillMessage::AnnounceCompactProposal {
+                    proposal: compact1.clone(),
+                },
+            );
+            // Within just 25 ms (well below the 150-450 ms ghost fetch retries!), `leader2` must have
+            // assembled & ingested legitimate Block #1 without head-of-line blocking!
+            context.sleep(Duration::from_millis(25)).await;
+            assert!(
+                states[leader2_idx].lock().unwrap().block_by_digest(&d1).is_some(),
+                "legitimate CompactProposal must assemble immediately without HoL blocking behind ghost batch pull"
+            );
+
+            // Queue a tx3 in `leader2`'s mempool BEFORE `leader2` verifies Block #1 so `prebuild_next_leader_proposal`
+            // pre-executes tx3 during `verify(ctx1, d1)`!
+            let tx3 = qtn_core::chain_kernel::sign_passkey_tx(
+                alice_acct,
+                "alice-w4",
+                3,
+                qtn_core::chain_kernel::SystemPrimitivePayload::AnchorTimestampDigest {
+                    digest: ByteArray::new([0x55; 32]),
+                },
+                Some(&alice_fips_sk),
+                None,
+            );
+            states[leader2_idx].lock().unwrap().submit_tx(tx3);
+
+            let mut auto2 = automatons[leader2_idx].clone();
+            let ver1_rx = auto2.verify(ctx1.clone(), d1).await;
+            assert!(ver1_rx.await.unwrap(), "leader2 must verify Block #1");
+
+            // Now trigger `propose` for `view = 2` on `leader2` — must hit `PrebuiltNextProposal` in ~0 ms!
+            let ctx2 = SimplexContext {
+                round: Round::new(Epoch::new(0), View::new(2)),
+                leader: participants[leader2_idx].clone(),
+                parent: (View::new(1), d1),
+            };
+            let prop2_rx = auto2.propose(ctx2.clone()).await;
+            let d2 = prop2_rx.await.unwrap();
+            assert_eq!(
+                auto2.prebuilt_proposal_hits(),
+                1,
+                "next-leader Automaton::propose must hit prebuilt vote-window proposal"
+            );
+            let blk2 = states[leader2_idx]
+                .lock()
+                .unwrap()
+                .block_by_digest(&d2)
+                .expect("prebuilt Block #2 registered");
+            assert_eq!(blk2.height, 2);
+            assert_eq!(blk2.canonical_txs.len(), 1);
+
+            // Also verify clean SpeculativeDiscard on view skip (prebuild for view 3, then propose on view 7):
+            let leader3_idx = (0..4usize)
+                .find(|&i| {
+                    states[i]
+                        .lock()
+                        .unwrap()
+                        .is_local_round_robin_leader(0, 3)
+                        .is_some()
+                })
+                .unwrap();
+            if leader3_idx != leader2_idx {
+                automatons[leader2_idx].send_backfill(
+                    Recipients::One(participants[leader3_idx].clone()),
+                    &QtnBackfillMessage::AnnounceBlock { block: blk1.clone() },
+                );
+                automatons[leader2_idx].send_backfill(
+                    Recipients::One(participants[leader3_idx].clone()),
+                    &QtnBackfillMessage::AnnounceBlock { block: blk2.clone() },
+                );
+                context.sleep(Duration::from_millis(30)).await;
+            }
+            assert!(
+                automatons[leader3_idx]
+                    .prebuild_next_leader_proposal(0, 2, d2)
+                    .await,
+                "scheduled view-3 leader must prebuild proposal on parent view 2"
+            );
+            let mut auto3 = automatons[leader3_idx].clone();
+            let skipped_ctx = SimplexContext {
+                round: Round::new(Epoch::new(0), View::new(7)),
+                leader: participants[leader3_idx].clone(),
+                parent: (View::new(2), d2),
+            };
+            let d_skipped = auto3.propose(skipped_ctx).await.await.unwrap();
+            assert_eq!(
+                auto3.prebuilt_proposal_hits(),
+                0,
+                "skipped view must discard stale prebuilt proposal and build fresh proposal cleanly"
+            );
+            assert!(states[leader3_idx]
+                .lock()
+                .unwrap()
+                .block_by_digest(&d_skipped)
+                .is_some());
         });
     }
 }

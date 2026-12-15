@@ -322,12 +322,14 @@ pub type ValPublicMmcs = MerkleTreeMmcs<
 >;
 pub type ChallengePublicMmcs = ExtensionMmcs<Val, Challenge, ValPublicMmcs>;
 pub type PublicFriPcs = TwoAdicFriPcs<Val, Dft, ValPublicMmcs, ChallengePublicMmcs>;
-/// Compact deterministic STARK configuration for public light-client finality proofs (`>= 128.0` bits).
+/// Proven Johnson-Bound compact deterministic STARK configuration for public light-client
+/// finality & Landmark checkpoints (`B = 16, Q = 58, PoW = 16 -> >= 128.6` bits unconditional
+/// Proven Johnson-Bound composite soundness, `RFC-004` §4.1).
 pub type QtnPublicStarkConfig = StarkConfig<PublicFriPcs, Challenge, Challenger>;
 pub type QtnPublicStarkProof = p3_uni_stark::Proof<QtnPublicStarkConfig>;
 
-pub const PUBLIC_FRI_LOG_BLOWUP: usize = 5;
-pub const PUBLIC_FRI_NUM_QUERIES: usize = 24;
+pub const PUBLIC_FRI_LOG_BLOWUP: usize = 4;
+pub const PUBLIC_FRI_NUM_QUERIES: usize = 58;
 pub const PUBLIC_FRI_QUERY_POW_BITS: usize = 16;
 pub const PUBLIC_FRI_BATCH_POW_BITS: usize = 8;
 

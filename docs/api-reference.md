@@ -351,24 +351,26 @@ faucet-opening = { 1 => credential, 2 => bstr .size 16, 3 => bool, 4 => bstr }  
 ; SubmitBeaconSeed uses keys 83 (beacon_round) and 17 (ciphertext); ReplenishVetKdPerturbationPool uses 84..=87;
 ; ChallengeDeliveredVetKd (88), SubmitVetKdDisputeProof (88..=90), FinalizeVetKdChallenge (88, optional 92 refund_proof), AnchorTimestampDigest (91).
 ; Multi-host qtn-validator RPC exposes GET /health, GET /rpc/status, GET /rpc/finalized,
+; GET /rpc/validators (/chain/validators), GET /rpc/tlog/{checkpoint,landmarks,tile/*} (/chain/tlog/*),
 ; GET /rpc/account/{id}, GET /rpc/account/{id}/proof, GET /rpc/cert/{smt_key_hex}/proof,
 ; GET /rpc/state/proof/{state_key_hex}, GET /rpc/randomness/{latest,{height},round/{round}},
-; GET /rpc/timelock/utc/{unlock_unix_secs}, GET /rpc/tsa/{digest_hex}, GET /rpc/threshold/pending,
-; POST /rpc/mtc/{track}/publish-checkpoint, GET /rpc/mmb/block/{leaf_idx}/proof,
+; GET /rpc/timelock/utc/{unlock_unix_secs}, GET /rpc/tsa/{digest_hex}, GET /rpc/tx/{height}/{ordinal}/proof,
+; GET /rpc/threshold/pending, POST /rpc/mtc/{track}/publish-checkpoint, GET /rpc/mmb/block/{leaf_idx}/proof,
 ; GET /rpc/mmb/ct/{track}/{leaf_idx}/proof (AnchoredMtcInclusionProof), GET /rpc/mtc/{track}/{log_no}/*,
-; GET /rpc/block/{height}, and POST /rpc/tx
-; (state proof routes return proof_format="qmdb-current-v8", while randomness & TSA routes also embed
-; portable proofFormat="simplex-mldsa65-v1" with >= 2f+1 FIPS 204 ML-DSA-65 finality signatures verifiable
-; offline in qtn-core / qtn-cli with zero commonware-* dependencies);
-; stateless qtn-gateway proxies /chain/{status,finalized,account/*,cert/*,state/proof/*,randomness/*,timelock/*,tsa/*,mmb/*,block/*,tx},
-; /pki/tsa/timestamp/{digest_hex}, and /mtc/{track}/{log_no}/* (preserving query strings and upstream Cache-Control / Retry-After headers,
-; falling through across replicas on 404/425 for lagging-replica tolerance) across upstreams with automatic failover.
+; GET /rpc/block/{height}, POST /rpc/tx, and POST /rpc/tx/batch (<= 64 txs, lock-free Rayon parallel auth)
+; (state proof routes return proof_format="qmdb-current-v8"; randomness, TSA, and tx proof routes support both JSON
+; and binary `Accept: application/cbor` (`?known_landmark=<id>`, `?omit_pks=1`), producing 3-tier offline proofs:
+; 0-signature `< 1 KB` `SimplexProofAuthCbor::Landmark`, 58-query `SimplexProofAuthCbor::Stark`, or `SimplexProofAuthCbor::Mldsa65`,
+; all verifiable offline in qtn-core / qtn-cli with zero commonware-* dependencies);
+; stateless qtn-gateway proxies /chain/{status,finalized,validators,tlog/*,account/*,cert/*,state/proof/*,randomness/*,timelock/*,tsa/*,tx/*/proof,mmb/*,block/*,tx,tx/batch},
+; /pki/tsa/timestamp/{digest_hex}, and /mtc/{track}/{log_no}/* over a persistent HTTP/1.1 Keep-Alive connection pool
+; (`UpstreamKeepAlivePool`) with sender-hashed `(primary, backup)` dual-delivery on `POST /chain/tx` & `POST /chain/tx/batch`.
 ; GET /rpc/block/{height} serves any finalized height (the latest 512 from memory, older ones
-; from the validator's zstd-compressed BlockArchive); certificate_hex finalizes certified_digest_hex, which is
-; the block's own digest_hex or, for a block finalized as an ancestor, a descendant's digest.
-; Validator-to-validator CH_BACKFILL messages (CBOR): AnnounceBlock {1: block},
-; RequestBlock {2: digest}, RequestFinalized {3: from_height},
-; FinalizedBatch {4: [blocks], 5: certificate of the last block}.
+; from the validator's zstd-compressed ColdCanonicalArchive + PrunableAuthArchive); certificate_hex finalizes certified_digest_hex.
+; Validator-to-validator P2P channels: CH_BACKFILL (1) carries AnnounceBlock, RequestBlock, RequestFinalized, FinalizedBatch
+; (hot certified or cold LandmarkAnchored), and AnnounceCompactProposal (~1.35 KB slice-referenced proposal);
+; CH_MEMPOOL_BATCH (9) carries primary 50 ms / backup 250 ms silent-dedup MicroBatch dissemination;
+; CH_LANDMARK_WOTS (10) carries piggybacked LandmarkWotsShare & 58-query FinalityAggregateAir StarkReady broadcasts.
 ```
 
 ---

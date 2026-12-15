@@ -64,6 +64,10 @@ fn certify(
         latest_strong_beacon_round: 0,
         settled_strong_beacon: None,
         chain_id: CHAIN.to_string(),
+        header: None,
+        canonical_sys_ops: Vec::new(),
+        canonical_txs: Vec::new(),
+        detached_witnesses: None,
     };
     let digest = payload.digest();
     let proposal = Proposal::new(

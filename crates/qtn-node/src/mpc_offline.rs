@@ -291,11 +291,13 @@ impl LightClientFinalityCheckpoint {
             .map(|sk| wots_sign_checkpoint(sk, &ckpt_digest, &val_root, salt))
             .collect::<Result<_, _>>()?;
         let statement = FinalityCheckpointStatement {
-            validator_set_root: val_root,
-            checkpoint_digest: ckpt_digest,
+            validator_set_root: val_root.into(),
+            checkpoint_digest: ckpt_digest.into(),
             checkpoint_slot,
             quorum_threshold: sigs.len() as u32,
             tree_depth,
+            slot_tree_depth: 0,
+            epoch_landmark_idx: 0,
         };
         let proof = prove_finality_aggregate(&statement, validator_pks, &sigs, salt)?;
         Ok(Self {
@@ -312,7 +314,7 @@ impl LightClientFinalityCheckpoint {
     /// Independently verifies the checkpoint digest binding and Plonky3 `FinalityAggregateAir`
     /// proof against a light client's pinned `expected_validator_set_root`.
     pub fn verify(&self, expected_validator_set_root: &[u8; 32]) -> Result<(), String> {
-        if &self.statement.validator_set_root != expected_validator_set_root {
+        if &*self.statement.validator_set_root != expected_validator_set_root {
             return Err("FINALITY_CHECKPOINT_UNTRUSTED_VALIDATOR_SET_ROOT".into());
         }
         let expected_digest = compute_finality_checkpoint_digest(
@@ -323,7 +325,7 @@ impl LightClientFinalityCheckpoint {
             &self.block_state_root,
             expected_validator_set_root,
         );
-        if expected_digest != self.statement.checkpoint_digest {
+        if expected_digest != *self.statement.checkpoint_digest {
             return Err("FINALITY_CHECKPOINT_HEADER_DIGEST_MISMATCH".into());
         }
         verify_finality_aggregate(&self.statement, &self.stark_proof)
@@ -428,11 +430,13 @@ mod tests {
             .map(|vid| wots_sign_checkpoint(&sks[vid], &ckpt_digest, &val_root, salt).unwrap())
             .collect();
         let stmt = FinalityCheckpointStatement {
-            validator_set_root: val_root,
-            checkpoint_digest: ckpt_digest,
+            validator_set_root: val_root.into(),
+            checkpoint_digest: ckpt_digest.into(),
             checkpoint_slot: slot,
             quorum_threshold: quorum as u32,
             tree_depth,
+            slot_tree_depth: 0,
+            epoch_landmark_idx: 0,
         };
         let proof = prove_finality_aggregate(&stmt, &pks, &sigs, salt).unwrap();
         let ckpt = LightClientFinalityCheckpoint {

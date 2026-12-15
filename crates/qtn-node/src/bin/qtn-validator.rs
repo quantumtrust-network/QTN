@@ -34,15 +34,17 @@ use qtn_core::{
 };
 use qtn_node::{
     consensus_node::{
-        spawn_backfill_actor, spawn_qmdb_committer, start_simplex_engine_with_strategy,
-        QtnConsensusState, QtnGenesisTemplate, QtnSimplexAutomaton, SimplexTimingConfig,
+        spawn_backfill_actor, spawn_micro_batch_actor, spawn_qmdb_committer,
+        start_simplex_engine_with_strategy, QtnConsensusState, QtnGenesisTemplate,
+        QtnSimplexAutomaton, SimplexTimingConfig,
     },
     mldsa_scheme::{
         default_simplex_namespace, MlDsa65PrivateKey, MlDsa65PublicKey, MlDsa65SimplexScheme,
     },
     pq_transport::{
         pq_hybrid_upgrader, CH_BACKFILL, CH_CONSENSUS_CERTS, CH_CONSENSUS_RESOLVER,
-        CH_CONSENSUS_VOTES, CH_DACME, CH_MPC_OFFLINE, CH_RESHARE, CH_SIGNING, CH_VETKD,
+        CH_CONSENSUS_VOTES, CH_DACME, CH_LANDMARK_WOTS, CH_MEMPOOL_BATCH, CH_MPC_OFFLINE,
+        CH_RESHARE, CH_SIGNING, CH_VETKD,
     },
     storage_engine::{QtnStorageEngine, StorageProfile, DEFAULT_PRODUCTION_PAGE_CACHE_MB},
     validator_rpc::spawn_validator_rpc_server,
@@ -497,6 +499,8 @@ fn main() {
         let _signing = p2p_net.register(CH_SIGNING, quota);
         let _mpc = p2p_net.register(CH_MPC_OFFLINE, quota);
         let _vetkd = p2p_net.register(CH_VETKD, quota);
+        let (mb_tx, mb_rx) = p2p_net.register(CH_MEMPOOL_BATCH, quota);
+        let _landmark_wots = p2p_net.register(CH_LANDMARK_WOTS, quota);
 
         let mtc_tile_dir = std::path::PathBuf::from(&data_dir_display).join("mtc_tiles");
         let mut store = QtnStorageEngine::open_with_mtc_dir(
@@ -566,6 +570,12 @@ fn main() {
         let automaton = QtnSimplexAutomaton::new(Arc::clone(&state), bf_tx, Some(archive_tx))
             .with_slot_timer(context.child("slot_timer"));
         let _backfill = spawn_backfill_actor(context.child("backfill"), automaton.clone(), bf_rx);
+        let _micro_batch = spawn_micro_batch_actor(
+            context.child("micro_batch"),
+            Arc::clone(&state),
+            mb_tx,
+            mb_rx,
+        );
 
         let mut timing = SimplexTimingConfig::default();
         timing.epoch = epoch;

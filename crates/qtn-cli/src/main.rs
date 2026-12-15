@@ -31,8 +31,11 @@ use qtn_core::chain_kernel::{
 use qtn_core::csr::{parse_x509_cert_serial_and_pk, verify_and_extract_x509_cert_serial_and_pk};
 use qtn_core::light_client::{
     compute_simplex_validator_set_digest, sha3_256_digest, verify_account_proof_json,
-    verify_randomness_beacon_proof_json, verify_timestamp_token_json,
+    verify_l1_landmark_record, verify_randomness_beacon_proof_cbor,
+    verify_randomness_beacon_proof_json, verify_timestamp_token_cbor, verify_timestamp_token_json,
+    SimplexVerifierTrust, TrustedLandmarkAnchor,
 };
+use qtn_core::block::L1LandmarkRecord;
 use qtn_core::mtc_plants::tiled_log::MtcCheckpoint;
 use qtn_core::mtc_plants::{
     extract_mtc_x509_serial_and_spki, is_valid_subtree_in_tree,
@@ -827,12 +830,13 @@ COMMANDS:
       timelock-encrypt --mpk <mpk.cbor|json> --unlock-utc <unix_secs> [--chain-id <id>] [--identity <id>] (--in <plain> | --message <text>) --out <ct.cbor|json>
       timelock-decrypt --mpk <mpk.cbor|json> --key <tl_key.cbor|json> --in <ct.cbor|json> --out <plain>
 
-  beacon <get|verify|tsa|tsa-get|verify-tsa>
-      get        [--height <h> | --round <r>] [--out <proof.json>]
-      verify     --proof <proof.json> [--trusted-pk <pk.cbor|validators.json> | --consensus-pk-digest <64-hex> | --validator-set-digest <64-hex>] [--allow-unpinned] [--domain <str>] [--context-hex <hex>]
-      tsa        --key <key.json> (--file <doc> | --digest-hex <64-hex>) [--multi-host] [--out <token.json>]
-      tsa-get    (--file <doc> | --digest-hex <64-hex>) [--out <token.json>]
-      verify-tsa --token <token.json> [--file <doc> | --digest-hex <64-hex>] [--trusted-pk <pk.cbor|validators.json> | --consensus-pk-digest <64-hex> | --validator-set-digest <64-hex>] [--allow-unpinned]
+  beacon <landmarks|get|verify|tsa|tsa-get|verify-tsa>
+      landmarks  [--cbor] [--out <landmarks.cbor|json>] [--trusted-pk <validators.json>] [--wots-root <64-hex>] [--allow-unpinned]
+      get        [--height <h> | --round <r>] [--known-landmark <id>] [--cbor] [--out <proof.cbor|json>]
+      verify     --proof <proof.cbor|json> [--landmarks <landmarks.cbor|json>] [--trusted-pk <pk.cbor|validators.json> | --consensus-pk-digest <64-hex> | --validator-set-digest <64-hex>] [--wots-root <64-hex>] [--allow-unpinned] [--domain <str>] [--context-hex <hex>]
+      tsa        --key <key.json> (--file <doc> | --digest-hex <64-hex>) [--multi-host] [--known-landmark <id>] [--cbor] [--out <token.cbor|json>]
+      tsa-get    (--file <doc> | --digest-hex <64-hex>) [--known-landmark <id>] [--cbor] [--out <token.cbor|json>]
+      verify-tsa --token <token.cbor|json> [--landmarks <landmarks.cbor|json>] [--file <doc> | --digest-hex <64-hex>] [--trusted-pk <pk.cbor|validators.json> | --consensus-pk-digest <64-hex> | --validator-set-digest <64-hex>] [--wots-root <64-hex>] [--allow-unpinned]
 
   verify <cert|mtc|account-proof|timestamp-token>
       cert            --cert <leaf.pem|der> --issuer <ica.pem|der>
@@ -978,6 +982,7 @@ fn resolve_cli_pinned_consensus_digest(args: &[String]) -> Result<Option<[u8; 32
             if let Ok(v) = serde_json::from_str::<Value>(s) {
                 if let Some(hex_d) = v
                     .get("consensusPkDigestHex")
+                    .or_else(|| v.get("consensus_pk_digest_hex"))
                     .or_else(|| v.get("validatorSetDigestHex"))
                     .or_else(|| v.get("validator_set_digest_hex"))
                     .and_then(Value::as_str)
@@ -992,6 +997,8 @@ fn resolve_cli_pinned_consensus_digest(args: &[String]) -> Result<Option<[u8; 32
                 let maybe_pks = v
                     .as_array()
                     .or_else(|| v.get("validatorPksHex").and_then(Value::as_array))
+                    .or_else(|| v.get("validator_public_keys_hex").and_then(Value::as_array))
+                    .or_else(|| v.get("validatorPublicKeysHex").and_then(Value::as_array))
                     .or_else(|| v.get("validators").and_then(Value::as_array));
                 if let Some(arr) = maybe_pks {
                     let mut pks: Vec<[u8; 1952]> = Vec::with_capacity(arr.len());
@@ -1030,6 +1037,153 @@ fn resolve_cli_pinned_consensus_digest(args: &[String]) -> Result<Option<[u8; 32
         return Ok(Some(arr));
     }
     Ok(None)
+}
+
+#[derive(Default)]
+struct CliSimplexTrustOwned {
+    pinned_digest: Option<[u8; 32]>,
+    validator_pks: Option<Vec<[u8; 1952]>>,
+    wots_root: Option<[u8; 32]>,
+    trusted_landmarks: BTreeMap<u64, TrustedLandmarkAnchor>,
+}
+
+fn load_cli_simplex_trust_bundle(args: &[String]) -> Result<CliSimplexTrustOwned, String> {
+    let mut out = CliSimplexTrustOwned {
+        pinned_digest: resolve_cli_pinned_consensus_digest(args)?,
+        ..Default::default()
+    };
+    if let Some(w_hex) = get_opt_checked(args, "--wots-root")? {
+        let arr: [u8; 32] = hex::decode(w_hex.trim())
+            .ok()
+            .and_then(|b| b.try_into().ok())
+            .ok_or("--wots-root must be 64 hex characters")?;
+        out.wots_root = Some(arr);
+    }
+    if let Some(pk_path) = get_opt_checked(args, "--trusted-pk")? {
+        let raw = fs::read(&pk_path).map_err(|e| format!("read {}: {}", pk_path, e))?;
+        if let Ok(v) = serde_json::from_slice::<Value>(&raw) {
+            if out.wots_root.is_none() {
+                if let Some(wh) = v
+                    .get("wots_validator_set_root_hex")
+                    .or_else(|| v.get("wotsValidatorSetRootHex"))
+                    .and_then(Value::as_str)
+                {
+                    if let Ok(arr) = hex::decode(wh.trim())
+                        .ok()
+                        .and_then(|b| <[u8; 32]>::try_from(b).ok())
+                        .ok_or(())
+                    {
+                        out.wots_root = Some(arr);
+                    }
+                }
+            }
+            let maybe_pks = v
+                .as_array()
+                .or_else(|| v.get("validator_public_keys_hex").and_then(Value::as_array))
+                .or_else(|| v.get("validatorPublicKeysHex").and_then(Value::as_array))
+                .or_else(|| v.get("validatorPksHex").and_then(Value::as_array))
+                .or_else(|| v.get("validators").and_then(Value::as_array));
+            if let Some(arr) = maybe_pks {
+                let mut pks: Vec<[u8; 1952]> = Vec::with_capacity(arr.len());
+                for item in arr {
+                    if let Some(hex_s) = item
+                        .as_str()
+                        .or_else(|| item.get("publicKeyHex").and_then(Value::as_str))
+                        .or_else(|| item.get("pkHex").and_then(Value::as_str))
+                    {
+                        let raw_pk = hex::decode(hex_s.trim())
+                            .map_err(|e| format!("decode validator pk hex: {e}"))?;
+                        let pk_arr: [u8; 1952] = raw_pk.try_into().map_err(|_| {
+                            "validator ML-DSA-65 public key must be 1952 bytes".to_string()
+                        })?;
+                        pks.push(pk_arr);
+                    }
+                }
+                if !pks.is_empty() {
+                    pks.sort();
+                    pks.dedup();
+                    out.pinned_digest = Some(compute_simplex_validator_set_digest(&pks));
+                    out.validator_pks = Some(pks);
+                }
+            }
+        }
+    }
+    if let Some(lm_path) = get_opt_checked(args, "--landmarks")? {
+        let raw = fs::read(&lm_path).map_err(|e| format!("read {}: {}", lm_path, e))?;
+        if let Ok(anchors) = cbor2::from_slice::<Vec<TrustedLandmarkAnchor>>(&raw) {
+            for a in anchors {
+                out.trusted_landmarks.insert(a.landmark_id, a);
+            }
+        } else if let Ok(records) = cbor2::from_slice::<Vec<L1LandmarkRecord>>(&raw) {
+            let allow_unpinned = has_flag(args, "--allow-unpinned");
+            if out.validator_pks.is_none() && out.wots_root.is_none() && !allow_unpinned {
+                return Err(
+                    "L1_LANDMARK_UNPINNED: verifying raw L1LandmarkRecord file requires --trusted-pk <validators.json> or --wots-root <64-hex> (or --allow-unpinned)".into(),
+                );
+            }
+            for r in &records {
+                let anchor = if out.validator_pks.is_none()
+                    && out.wots_root.is_none()
+                    && allow_unpinned
+                    && matches!(r.auth, qtn_core::block::L1LandmarkAuthProof::QuorumCert { .. })
+                {
+                    r.verify_frontier_step()?;
+                    TrustedLandmarkAnchor {
+                        chain_id: r.header.chain_id.clone(),
+                        landmark_id: r.landmark_id,
+                        tree_size: r.tree_size,
+                        post_header_log_root: r.post_header_log_root,
+                    }
+                } else {
+                    verify_l1_landmark_record(
+                        r,
+                        out.validator_pks.as_deref(),
+                        out.wots_root.as_ref(),
+                    )?
+                };
+                out.trusted_landmarks.insert(anchor.landmark_id, anchor);
+            }
+        } else if let Ok(v) = serde_json::from_slice::<Value>(&raw) {
+            let items = v
+                .get("landmarks")
+                .and_then(Value::as_array)
+                .or_else(|| v.as_array())
+                .ok_or("invalid landmarks JSON format")?;
+            let allow_unpinned = has_flag(args, "--allow-unpinned");
+            for item in items {
+                if let Some(cbor_hex) = item.get("landmark_cbor_hex").and_then(Value::as_str) {
+                    let bytes = hex::decode(cbor_hex).map_err(|e| e.to_string())?;
+                    let r: L1LandmarkRecord =
+                        cbor2::from_slice(&bytes).map_err(|e| e.to_string())?;
+                    let anchor = if out.validator_pks.is_none()
+                        && out.wots_root.is_none()
+                        && allow_unpinned
+                        && matches!(
+                            r.auth,
+                            qtn_core::block::L1LandmarkAuthProof::QuorumCert { .. }
+                        ) {
+                        r.verify_frontier_step()?;
+                        TrustedLandmarkAnchor {
+                            chain_id: r.header.chain_id.clone(),
+                            landmark_id: r.landmark_id,
+                            tree_size: r.tree_size,
+                            post_header_log_root: r.post_header_log_root,
+                        }
+                    } else {
+                        verify_l1_landmark_record(
+                            &r,
+                            out.validator_pks.as_deref(),
+                            out.wots_root.as_ref(),
+                        )?
+                    };
+                    out.trusted_landmarks.insert(anchor.landmark_id, anchor);
+                }
+            }
+        } else {
+            return Err(format!("unrecognized --landmarks file format: {lm_path}"));
+        }
+    }
+    Ok(out)
 }
 
 fn run_mtc_verify_cli(args: &[String], base_url: &str) -> Result<(), String> {
@@ -2621,17 +2775,125 @@ fn run() -> Result<(), String> {
         "beacon" => {
             let sub = args
                 .get(1)
-                .ok_or("beacon requires get|verify|tsa|tsa-get|verify-tsa")?;
+                .ok_or("beacon requires landmarks|get|verify|tsa|tsa-get|verify-tsa")?;
             match sub.as_str() {
+                "landmarks" => {
+                    let use_cbor = has_flag(&args, "--cbor");
+                    let accept = if use_cbor {
+                        "application/cbor"
+                    } else {
+                        "application/json"
+                    };
+                    let url = format!("{}/chain/tlog/landmarks", base_url);
+                    let r = http_request("GET", &url, None, Some(accept), &[])?;
+                    if r.status != 200 {
+                        return Err(format!(
+                            "beacon landmarks failed HTTP {}: {}",
+                            r.status,
+                            String::from_utf8_lossy(&r.body)
+                        ));
+                    }
+                    let trust = load_cli_simplex_trust_bundle(&args)?;
+                    let allow_unpinned = has_flag(&args, "--allow-unpinned");
+                    let records: Vec<L1LandmarkRecord> = if use_cbor {
+                        cbor2::from_slice(&r.body).map_err(|e| format!("decode landmarks CBOR: {e}"))?
+                    } else {
+                        let v: Value =
+                            serde_json::from_slice(&r.body).map_err(|e| e.to_string())?;
+                        let mut list = Vec::new();
+                        if let Some(arr) = v.get("landmarks").and_then(Value::as_array) {
+                            for item in arr {
+                                if let Some(h) =
+                                    item.get("landmark_cbor_hex").and_then(Value::as_str)
+                                {
+                                    let bytes = hex::decode(h).map_err(|e| e.to_string())?;
+                                    list.push(
+                                        cbor2::from_slice(&bytes).map_err(|e| e.to_string())?,
+                                    );
+                                }
+                            }
+                        }
+                        list
+                    };
+                    let mut verified_anchors = Vec::with_capacity(records.len());
+                    for rec in &records {
+                        if trust.validator_pks.is_some() || trust.wots_root.is_some() {
+                            verified_anchors.push(verify_l1_landmark_record(
+                                rec,
+                                trust.validator_pks.as_deref(),
+                                trust.wots_root.as_ref(),
+                            )?);
+                        } else if allow_unpinned {
+                            rec.verify_frontier_step()?;
+                            verified_anchors.push(TrustedLandmarkAnchor {
+                                chain_id: rec.header.chain_id.clone(),
+                                landmark_id: rec.landmark_id,
+                                tree_size: rec.tree_size,
+                                post_header_log_root: rec.post_header_log_root,
+                            });
+                        } else {
+                            return Err(
+                                "BEACON_LANDMARKS_UNPINNED: pass --trusted-pk <validators.json> or --wots-root <64-hex> to cryptographically pin L1 landmarks (or --allow-unpinned)".into(),
+                            );
+                        }
+                    }
+                    if let Some(out) = get_opt(&args, "--out") {
+                        if use_cbor {
+                            let cbor_anchors =
+                                cbor2::to_canonical_vec(&verified_anchors).map_err(|e| e.to_string())?;
+                            fs::write(&out, &cbor_anchors)
+                                .map_err(|e| format!("write {}: {}", out, e))?;
+                        } else {
+                            fs::write(&out, &r.body)
+                                .map_err(|e| format!("write {}: {}", out, e))?;
+                        }
+                    }
+                    let summary: Vec<Value> = verified_anchors
+                        .iter()
+                        .map(|a| {
+                            json!({
+                                "landmarkId": a.landmark_id,
+                                "chainId": a.chain_id,
+                                "treeSize": a.tree_size,
+                                "postHeaderLogRootHex": hex::encode(*a.post_header_log_root),
+                            })
+                        })
+                        .collect();
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "status": if trust.validator_pks.is_some() || trust.wots_root.is_some() { "VALID" } else { "UNPINNED" },
+                            "count": summary.len(),
+                            "landmarks": summary,
+                        }))
+                        .unwrap()
+                    );
+                }
                 "get" => {
-                    let path = if let Some(r) = get_opt(&args, "--round") {
+                    let mut path = if let Some(r) = get_opt(&args, "--round") {
                         format!("{}/chain/randomness/round/{}", base_url, r)
                     } else if let Some(h) = get_opt(&args, "--height") {
                         format!("{}/chain/randomness/{}", base_url, h)
                     } else {
                         format!("{}/chain/randomness/latest", base_url)
                     };
-                    let r = http_request("GET", &path, None, Some("application/json"), &[])?;
+                    let mut qp = Vec::new();
+                    if let Some(klm) = get_opt(&args, "--known-landmark") {
+                        qp.push(format!("known_landmark={klm}"));
+                    }
+                    if has_flag(&args, "--omit-pks") {
+                        qp.push("omit_pks=1".to_string());
+                    }
+                    if !qp.is_empty() {
+                        path = format!("{path}?{}", qp.join("&"));
+                    }
+                    let use_cbor = has_flag(&args, "--cbor");
+                    let accept = if use_cbor {
+                        "application/cbor"
+                    } else {
+                        "application/json"
+                    };
+                    let r = http_request("GET", &path, None, Some(accept), &[])?;
                     if r.status != 200 {
                         return Err(format!(
                             "beacon get failed HTTP {}: {}",
@@ -2642,17 +2904,25 @@ fn run() -> Result<(), String> {
                     if let Some(out) = get_opt(&args, "--out") {
                         fs::write(&out, &r.body).map_err(|e| format!("write {}: {}", out, e))?;
                     }
-                    println!("{}", String::from_utf8_lossy(&r.body));
+                    if use_cbor {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({
+                                "format": "application/cbor",
+                                "bytes": r.body.len(),
+                                "out": get_opt(&args, "--out"),
+                            }))
+                            .unwrap()
+                        );
+                    } else {
+                        println!("{}", String::from_utf8_lossy(&r.body));
+                    }
                 }
                 "verify" => {
                     let proof_path = get_opt(&args, "--proof")
-                        .ok_or("beacon verify requires --proof <proof.json>")?;
-                    let bundle: Value = serde_json::from_slice(
-                        &fs::read(&proof_path)
-                            .map_err(|e| format!("read {}: {}", proof_path, e))?,
-                    )
-                    .map_err(|e| e.to_string())?;
-                    let pin = resolve_cli_pinned_consensus_digest(&args)?;
+                        .ok_or("beacon verify requires --proof <proof.cbor|json>")?;
+                    let raw_proof =
+                        fs::read(&proof_path).map_err(|e| format!("read {}: {}", proof_path, e))?;
                     let allow_unpinned = has_flag(&args, "--allow-unpinned");
                     let domain_opt = get_opt(&args, "--domain");
                     let ctx_bytes = if let Some(h) = get_opt(&args, "--context-hex") {
@@ -2665,11 +2935,24 @@ fn run() -> Result<(), String> {
                     let derive_arg = domain_opt
                         .as_deref()
                         .map(|d| (d, ctx_bytes.as_slice()));
-                    let v = verify_randomness_beacon_proof_json(
-                        &bundle,
-                        pin.as_ref(),
-                        derive_arg,
-                    )?;
+                    let v = if !has_flag(&args, "--cbor")
+                        && serde_json::from_slice::<Value>(&raw_proof).is_ok()
+                    {
+                        let bundle: Value =
+                            serde_json::from_slice(&raw_proof).map_err(|e| e.to_string())?;
+                        let pin = resolve_cli_pinned_consensus_digest(&args)?;
+                        verify_randomness_beacon_proof_json(&bundle, pin.as_ref(), derive_arg)?
+                    } else {
+                        let owned_trust = load_cli_simplex_trust_bundle(&args)?;
+                        let trust = SimplexVerifierTrust {
+                            pinned_validator_set_digest: owned_trust.pinned_digest.as_ref(),
+                            cached_validator_pks: owned_trust.validator_pks.as_deref(),
+                            pinned_wots_validator_root: owned_trust.wots_root.as_ref(),
+                            trusted_landmarks: (!owned_trust.trusted_landmarks.is_empty())
+                                .then_some(&owned_trust.trusted_landmarks),
+                        };
+                        verify_randomness_beacon_proof_cbor(&raw_proof, &trust, derive_arg)?
+                    };
                     let status = if v.consensus_pk_pinned { "VALID" } else { "UNPINNED" };
                     println!(
                         "{}",
@@ -2799,8 +3082,24 @@ fn run() -> Result<(), String> {
                             "beacon tsa-get requires --file <doc> or --digest-hex <64-hex>".into(),
                         );
                     };
-                    let url = format!("{}/pki/tsa/timestamp/{}", base_url, hex::encode(digest));
-                    let r = http_request("GET", &url, None, Some("application/json"), &[])?;
+                    let mut url = format!("{}/pki/tsa/timestamp/{}", base_url, hex::encode(digest));
+                    let mut qp = Vec::new();
+                    if let Some(klm) = get_opt(&args, "--known-landmark") {
+                        qp.push(format!("known_landmark={klm}"));
+                    }
+                    if has_flag(&args, "--omit-pks") {
+                        qp.push("omit_pks=1".to_string());
+                    }
+                    if !qp.is_empty() {
+                        url = format!("{url}?{}", qp.join("&"));
+                    }
+                    let use_cbor = has_flag(&args, "--cbor");
+                    let accept = if use_cbor {
+                        "application/cbor"
+                    } else {
+                        "application/json"
+                    };
+                    let r = http_request("GET", &url, None, Some(accept), &[])?;
                     if r.status != 200 {
                         return Err(format!(
                             "beacon tsa-get failed HTTP {}: {}",
@@ -2811,16 +3110,25 @@ fn run() -> Result<(), String> {
                     if let Some(out) = get_opt(&args, "--out") {
                         fs::write(&out, &r.body).map_err(|e| format!("write {}: {}", out, e))?;
                     }
-                    println!("{}", String::from_utf8_lossy(&r.body));
+                    if use_cbor {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({
+                                "format": "application/cbor",
+                                "bytes": r.body.len(),
+                                "out": get_opt(&args, "--out"),
+                            }))
+                            .unwrap()
+                        );
+                    } else {
+                        println!("{}", String::from_utf8_lossy(&r.body));
+                    }
                 }
                 "verify-tsa" => {
                     let token_path = get_opt(&args, "--token")
-                        .ok_or("beacon verify-tsa requires --token <token.json>")?;
-                    let bundle: Value = serde_json::from_slice(
-                        &fs::read(&token_path)
-                            .map_err(|e| format!("read {}: {}", token_path, e))?,
-                    )
-                    .map_err(|e| e.to_string())?;
+                        .ok_or("beacon verify-tsa requires --token <token.cbor|json>")?;
+                    let raw_token =
+                        fs::read(&token_path).map_err(|e| format!("read {}: {}", token_path, e))?;
                     let expected_digest: Option<[u8; 32]> =
                         if let Some(fp) = get_opt(&args, "--file") {
                             let data = fs::read(&fp).map_err(|e| format!("read {}: {}", fp, e))?;
@@ -2835,13 +3143,33 @@ fn run() -> Result<(), String> {
                         } else {
                             None
                         };
-                    let pin = resolve_cli_pinned_consensus_digest(&args)?;
                     let allow_unpinned = has_flag(&args, "--allow-unpinned");
-                    let v = verify_timestamp_token_json(
-                        &bundle,
-                        expected_digest.as_ref(),
-                        pin.as_ref(),
-                    )?;
+                    let v = if !has_flag(&args, "--cbor")
+                        && serde_json::from_slice::<Value>(&raw_token).is_ok()
+                    {
+                        let bundle: Value =
+                            serde_json::from_slice(&raw_token).map_err(|e| e.to_string())?;
+                        let pin = resolve_cli_pinned_consensus_digest(&args)?;
+                        verify_timestamp_token_json(
+                            &bundle,
+                            expected_digest.as_ref(),
+                            pin.as_ref(),
+                        )?
+                    } else {
+                        let owned_trust = load_cli_simplex_trust_bundle(&args)?;
+                        let trust = SimplexVerifierTrust {
+                            pinned_validator_set_digest: owned_trust.pinned_digest.as_ref(),
+                            cached_validator_pks: owned_trust.validator_pks.as_deref(),
+                            pinned_wots_validator_root: owned_trust.wots_root.as_ref(),
+                            trusted_landmarks: (!owned_trust.trusted_landmarks.is_empty())
+                                .then_some(&owned_trust.trusted_landmarks),
+                        };
+                        verify_timestamp_token_cbor(
+                            &raw_token,
+                            expected_digest.as_ref(),
+                            &trust,
+                        )?
+                    };
                     let status = if v.consensus_pk_pinned { "VALID" } else { "UNPINNED" };
                     println!(
                         "{}",
@@ -2969,12 +3297,9 @@ fn run() -> Result<(), String> {
                 }
                 "timestamp-token" => {
                     let token_path = get_opt(&args, "--token")
-                        .ok_or("verify timestamp-token requires --token <token.json>")?;
-                    let bundle: Value = serde_json::from_slice(
-                        &fs::read(&token_path)
-                            .map_err(|e| format!("read {}: {}", token_path, e))?,
-                    )
-                    .map_err(|e| e.to_string())?;
+                        .ok_or("verify timestamp-token requires --token <token.cbor|json>")?;
+                    let raw_token =
+                        fs::read(&token_path).map_err(|e| format!("read {}: {}", token_path, e))?;
                     let expected_digest: Option<[u8; 32]> =
                         if let Some(fp) = get_opt(&args, "--file") {
                             let data = fs::read(&fp).map_err(|e| format!("read {}: {}", fp, e))?;
@@ -2989,13 +3314,33 @@ fn run() -> Result<(), String> {
                         } else {
                             None
                         };
-                    let pin = resolve_cli_pinned_consensus_digest(&args)?;
                     let allow_unpinned = has_flag(&args, "--allow-unpinned");
-                    let v = verify_timestamp_token_json(
-                        &bundle,
-                        expected_digest.as_ref(),
-                        pin.as_ref(),
-                    )?;
+                    let v = if !has_flag(&args, "--cbor")
+                        && serde_json::from_slice::<Value>(&raw_token).is_ok()
+                    {
+                        let bundle: Value =
+                            serde_json::from_slice(&raw_token).map_err(|e| e.to_string())?;
+                        let pin = resolve_cli_pinned_consensus_digest(&args)?;
+                        verify_timestamp_token_json(
+                            &bundle,
+                            expected_digest.as_ref(),
+                            pin.as_ref(),
+                        )?
+                    } else {
+                        let owned_trust = load_cli_simplex_trust_bundle(&args)?;
+                        let trust = SimplexVerifierTrust {
+                            pinned_validator_set_digest: owned_trust.pinned_digest.as_ref(),
+                            cached_validator_pks: owned_trust.validator_pks.as_deref(),
+                            pinned_wots_validator_root: owned_trust.wots_root.as_ref(),
+                            trusted_landmarks: (!owned_trust.trusted_landmarks.is_empty())
+                                .then_some(&owned_trust.trusted_landmarks),
+                        };
+                        verify_timestamp_token_cbor(
+                            &raw_token,
+                            expected_digest.as_ref(),
+                            &trust,
+                        )?
+                    };
                     let status = if v.consensus_pk_pinned { "VALID" } else { "UNPINNED" };
                     println!(
                         "{}",

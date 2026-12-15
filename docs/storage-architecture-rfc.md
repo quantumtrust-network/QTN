@@ -2,7 +2,7 @@
 
 **[English](storage-architecture-rfc.md) | [简体中文](storage-architecture-rfc.zh-CN.md)** · [RFC-001 Multi-Node Architecture](multi-node-architecture-rfc.md) · [Whitepaper](whitepaper.md) · [Blueprint](blueprint.md) · [Threshold ML-DSA-65](threshold-mldsa65.md) · [PQ-vetKD](pq-vetkd.md) · [MTC Certificates](merkle-tree-certificates.md) · [API Reference](api-reference.md)
 
-- **Status**: Implemented (PR-1 through PR-4 landed and verified under deterministic `storage::faulty` torn-write chaos tests)
+- **Status**: Implemented (PR-1 through PR-4 + `RFC-004` L1 Merkle Tree Block `L1HeaderTiledLog` & split `ColdCanonicalArchive` / `PrunableAuthArchive` / `LandmarkAnchorStore` landed and verified under deterministic `storage::faulty` torn-write chaos tests)
 - **Baseline**: `qtn-core` / `qtn-node` (built on `commonware-*`; internal storage and vault version headers reset to `1` at public testnet launch)
 - **Modules**: `crates/qtn-core/src/state_delta.rs`, `crates/qtn-core/src/mtc_plants/`, `crates/qtn-node/src/mtc_tiled_store.rs`, `crates/qtn-node/src/storage_engine.rs`, `crates/qtn-node/src/consensus_node.rs`, `crates/qtn-node/src/validator_rpc.rs`, `crates/qtn-node/src/signer_vault.rs`
 
@@ -29,8 +29,8 @@ flowchart TB
 
     subgraph Pillars["Commonware Four-Pillar Persistence"]
         direction TB
-        P1["Pillar 1: BlockMmb (BackwardFold) & Dual-Track MtcTiledLogStore + Journal (ct_mmb_root)"]
-        P2["Pillar 2: BlockArchive (archive::prunable / immutable + zstd level 3)"]
+        P1["Pillar 1: Height-8 RFC 9162 L1HeaderTiledLog + FixedJournal & Dual-Track MtcTiledLogStore + Journal (ct_mmb_root)"]
+        P2["Pillar 2: ColdCanonicalArchive (StoredCanonicalBlock) + 24h PrunableAuthArchive + Permanent LandmarkAnchorStore"]
         P3["Pillar 3: QtnStateDb (qmdb::current::ordered::variable::partitioned::p64k over mmb::Family)"]
         P4["Pillar 4: HeadMeta (metadata::Metadata Dual-Blob Ping-Pong + CRC32)"]
     end
@@ -46,8 +46,8 @@ flowchart TB
 | Pillar | Concrete Commonware Type | Stored Data | Access & Proof Properties |
 | :--- | :--- | :--- | :--- |
 | **`QtnStateDb`** | `qmdb::current::ordered::variable::partitioned::p64k::Db<mmb::Family, E, FixedBytes<32>, Vec<u8>, Sha256, EightCap, 32, S>` | All active mutable ledger state across 17 `QTN-STATE-V8` namespaces | Append-only ops log + `32 B` (`256-bit`, grafting height `h = 8`) activity bitmap grafting; `65,536` partitions (`P = 2`, inline up to ~33M keys before spill); single `QtnStateDb::root()` (`state_root`) serves both `KeyValueProof` and `ExclusionProof`. |
-| **`BlockArchive`** | Validators: `archive::prunable::Archive<EightCap, E, FixedBytes<32>, StoredBlockRecord>` (28-day window = `1,209,600` blocks); Archivers: `archive::immutable::Archive<...>` (`--archive-mode`) | Immutable finalized blocks (`StoredBlockRecord` binary frame: CBOR `FinalizedBlockSummary` + raw `QtnSimplexBlock` + `MlDsa65Certificate`) | Zero-compaction storage with `zstd` level-3 compression; single-hop `Identifier::Index(height)` and `Identifier::Key(&simplex_digest)` queries gated behind `committed_height` Window-A visibility wall, plus `next_gap` / `missing_items`. |
-| **`BlockMmb`** | `mmb::full::Mmb<E, Sha256Digest, S>` (`StandardHasher::<Sha256>::new(Bagging::BackwardFold)`) | Monotonic 32-byte finalized `header_hash` stream (`leaf_idx = H - 1`) | Succinct `O(log N)` historical block header inclusion proofs with shorter paths for recent blocks via right-deep `BackwardFold`. |
+| **`ColdCanonicalArchive` + `PrunableAuthArchive`** | `archive::prunable::Archive` / `archive::immutable::Archive` (`zstd` level 3) + permanent `LandmarkAnchorStore` (`META_PREFIX_LANDMARK = 4` in `HeadMeta`) | `ColdCanonicalArchive` stores surgical PQ SegWit `StoredCanonicalBlock`s (`SimplexHeader` + `CanonicalTxEntry` + `CanonicalSysOpEntry`, ~92–96% smaller than raw PQ witnesses); `PrunableAuthArchive` retains `MlDsa65Certificate` + `DetachedWitnessBundle` for the hot 24h window (`AUTH_HOT_RETENTION_BLOCKS = 43,200`) while permanent `L1LandmarkRecord`s (`Stark` or `QuorumCert`) anchor cold catch-up and `< 1 KB` 0-signature Landmark proofs | Zero-compaction storage; dual-indexed by `height` and `simplex_digest` behind the `committed_height` Window-A visibility wall; cold nodes catch up across `> 24h` pruned ranges via `BatchFinalityAuth::LandmarkAnchored` + `replay_canonical_block`. |
+| **`L1HeaderTiledLog` (`parent_header_log_root`)** | Height-8 (`8,192 B` immutable tile) RFC 9162 `L1HeaderTiledLog` + `journal::contiguous::fixed::Journal<E, FixedBytes<32>>` (retiring `BlockMmb`) | Monotonic 32-byte finalized `mtc_leaf_hash(b"QTN-L1-HDR|" \|\| SimplexHeader.simplex_digest())` stream (`leaf_idx = H - 1`) | Unifies cross-generation ancestry (`< 1.1 KB` `SimplexAncestryProof`), `< 1 KB` 0-signature Landmark proofs, `/chain/tlog/tile/*` static tiles, and `qtn-cli` offline verification (`evaluate_subtree_inclusion_proof`, `< 2 µs`, zero `commonware-*` deps). |
 | **`MtcTiledLogStore` (`ct_mmb_root`)** | Height-8 (`8,192 B` immutable tile) `C2SP mtc-tlog` dual-track store + `journal::contiguous::variable::Journal<E, Vec<u8>>` (`leaf_ordinal`-indexed) | Block-ordered `AppendedMtcEntry` (`MTCLogEntry` TLS stream across `Track A log 1..=32768` & `Track B log 32769..=65535`) | Speculative `3,104 B` `Copy` `MtcDualTrackFrontier` unifies standalone and Simplex `ct_mmb_root` bit-for-bit; serves `AnchoredMtcInclusionProof`, static `C2SP tlog-tiles`, and background retired-generation cleanup. |
 | **`HeadMeta`** | `metadata::Metadata<E, U64, Vec<u8>>` | `U64(0, 0)` `GenesisStaticAnchor` (with `ica_transcript_pk_sha256`), `U64(1, 0)` `CommitAnchor` mirror, `U64(2, 0)` genesis Simplex digest, and `PersistedEngineMtcAux` (multi-generation MTC checkpoints, landmarks, rotations & pruned retired ranges) | Left/Right dual-blob ping-pong overwrite + `CRC32` integrity. |
 

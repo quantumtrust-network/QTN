@@ -92,7 +92,7 @@ impl FinalityPacket {
             || s.height != height
             || b.height != height
             || s.receipt_count != packet.receipts.len()
-            || s.tx_count != b.txs.len()
+            || s.tx_count != b.tx_count()
         {
             return Err("mismatched finality context".into());
         }
@@ -133,8 +133,8 @@ impl FinalityPacket {
                 .into_iter()
                 .map(ThresholdSyscallReceipt::from_repr)
                 .collect::<Result<_, _>>()?,
-            txs: b.txs.clone(),
-            system_ops: b.system_ops.clone(),
+            txs: b.reconstruct_txs()?,
+            system_ops: b.reconstruct_system_ops()?,
             system_ops_root: parse(&s.system_ops_root_hex)?,
             gateway_fee: None,
             block_entropy: *b.block_entropy,

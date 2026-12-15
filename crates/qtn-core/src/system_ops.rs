@@ -250,14 +250,52 @@ impl SystemOp {
         }
     }
 
-    /// `SHA3-256("QTN-SYSTEM-OP-V7|" || canonical CBOR)`.
+    /// Witness-invariant RFC 9162 leaf hash matching [`crate::block::CanonicalSysOpEntry::leaf_hash`].
     pub fn digest(&self) -> Hash256 {
-        let mut h = Sha3_256::new();
-        h.update(b"QTN-SYSTEM-OP-V7|");
-        let encoded = cbor2::to_canonical_vec(self)
-            .expect("SystemOp canonical CBOR serialization must be infallible");
-        h.update(encoded);
-        h.finalize().into()
+        self.split_witness().0.leaf_hash()
+    }
+
+    /// Splits this operation into a compact [`crate::block::CanonicalSysOpEntry`] and detached
+    /// [`crate::block::SysOpWitnessEntry`] (`RFC-004` §3.3).
+    pub fn split_witness(
+        &self,
+    ) -> (
+        crate::block::CanonicalSysOpEntry,
+        crate::block::SysOpWitnessEntry,
+    ) {
+        match self {
+            Self::Threshold { command } => {
+                let (c, w) = command.split_witness();
+                (
+                    crate::block::CanonicalSysOpEntry::Threshold { command: c },
+                    crate::block::SysOpWitnessEntry::Threshold { witness: w },
+                )
+            }
+            Self::EnqueueGatewayOrder { order } => {
+                let (req_c, req_w) = order.request.split_witness();
+                let (fee_c, fee_w) = match &order.fee {
+                    Some(f) => {
+                        let (fc, fw) = f.split_witness();
+                        (Some(fc), Some(fw))
+                    }
+                    None => (None, None),
+                };
+                (
+                    crate::block::CanonicalSysOpEntry::EnqueueGatewayOrder {
+                        request: req_c,
+                        fee: fee_c,
+                    },
+                    crate::block::SysOpWitnessEntry::EnqueueGatewayOrder {
+                        request_witness: req_w,
+                        fee_witness: fee_w,
+                    },
+                )
+            }
+            other => (
+                crate::block::CanonicalSysOpEntry::Standard { op: other.clone() },
+                crate::block::SysOpWitnessEntry::None,
+            ),
+        }
     }
 }
 
@@ -297,15 +335,19 @@ impl GatewayFeeRecord {
     }
 }
 
-/// `V7` system-operations root of a block (`QTN-SYSTEM-OPS-ROOT-V7|`, ordered digests).
+/// Intra-block RFC 9162 `system_ops_subtree_root` (`system_ops_root`) over ordered `SystemOp`s (`RFC-004` §3.2).
 pub fn compute_system_ops_root(ops: &[SystemOp]) -> Hash256 {
-    let mut h = Sha3_256::new();
-    h.update(b"QTN-SYSTEM-OPS-ROOT-V7|");
-    h.update((ops.len() as u64).to_be_bytes());
-    for op in ops {
-        h.update(op.digest());
-    }
-    h.finalize().into()
+    let leaves: Vec<Hash256> = ops.iter().map(SystemOp::digest).collect();
+    crate::mtc_plants::mth_from_leaf_hashes(&leaves)
+}
+
+/// Intra-block RFC 9162 `system_ops_subtree_root` computed directly from witness-pruned
+/// [`crate::block::CanonicalSysOpEntry`]s (bit-for-bit identical to [`compute_system_ops_root`]).
+pub fn compute_canonical_system_ops_root(
+    ops: &[crate::block::CanonicalSysOpEntry],
+) -> Hash256 {
+    let leaves: Vec<Hash256> = ops.iter().map(crate::block::CanonicalSysOpEntry::leaf_hash).collect();
+    crate::mtc_plants::mth_from_leaf_hashes(&leaves)
 }
 
 impl QuantumTrustChain {

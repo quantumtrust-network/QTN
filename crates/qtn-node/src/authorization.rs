@@ -491,7 +491,8 @@ impl VerifiedHead {
                     || spec.issuer_ski != self.trust.anchor.ica_ski
                     || spec.cdp != qtn_core::pki_chain::DEFAULT_PUBLIC_CRL_URL
                     || spec.aia != qtn_core::pki_chain::DEFAULT_PUBLIC_ICA_URL
-                    || *spec.authorization_digest != hash("DacmeEvidence", &attestations)?
+                    || *spec.authorization_digest
+                        != qtn_core::pki_chain::compute_dacme_evidence_digest(&attestations)?
                     || global.last_block_timestamp_ms / 1000 > spec.caa_valid_through_secs
                 {
                     return Err("invalid issuance evidence".into());

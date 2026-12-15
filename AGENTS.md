@@ -2,7 +2,7 @@
 
 > This codebase is yours: what it's for and how it's built are your call, and you'll keep building on it.
 >
-> **Status**: Active-development multi-host testnet-ready prototype (**Core Subsystems + RFC-001 M1–M4, RFC-002 PR-1–PR-4 & BFT Wall-Clock / PQ Randomness Beacon RFC landed**; internal wire-protocol, storage-schema, and signer-vault version headers will reset to `1` at public testnet launch). Keep security caveats honest in docs and code comments — never claim production FIPS 140-3 Level 3 HSM custody, CCADB/WebTrust audit completion, or external third-party cryptographic audit sign-off until mainnet audits are completed.
+> **Status**: Active-development multi-host testnet-ready prototype (**Core Subsystems + RFC-001 M1–M4, RFC-002 PR-1–PR-4, BFT Wall-Clock / PQ Randomness Beacon RFC & RFC-004 L1 Merkle Tree Block (`MTB`) landed**; internal wire-protocol, storage-schema, and signer-vault version headers will reset to `1` at public testnet launch). Keep security caveats honest in docs and code comments — never claim production FIPS 140-3 Level 3 HSM custody, CCADB/WebTrust audit completion, or external third-party cryptographic audit sign-off until mainnet audits are completed.
 
 ---
 
@@ -17,8 +17,8 @@ qtn/
 │   ├── qtn-core/              # Core protocol lib + unified node daemon binary (`qtn-core`)
 │   │   └── src/
 │   │       ├── account_id.rs  # 16B unified Base64URL AccountId, derivation, vanity miner
-│   │       ├── chain_kernel.rs# Zero-clone OverlayMap/CertRegistryOverlay E-RoT PoS-BFT state machine, VetKdIdentityScope, Passkey COSE_Sign1, Gas controller, gateway settlement & replay
-│   │       ├── block.rs       # FinalizedPublicBlock, (state_root, block_mmb_root, ct_mmb_root), RANDAO seal & block verification
+│   │       ├── chain_kernel.rs# Zero-clone OverlayMap/CertRegistryOverlay 3-state MapSavepoint E-RoT PoS-BFT state machine, lock-free ChainAuthSnapshot, VetKdIdentityScope, Passkey COSE_Sign1, Gas controller & witness-free replay
+│   │       ├── block.rs       # FinalizedPublicBlock, SimplexHeader, SimplexAncestryProof, L1LandmarkRecord, surgical PQ SegWit (CanonicalTxEntry + DetachedWitnessBundle) & RFC 9162 intra-block subtrees
 │   │       ├── state_delta.rs # 17-namespace QTN-STATE-V8 keyspace (incl. NS_BEACON_BUF & NS_BEACON), O(1) GlobalEconomicsState, PersistedCertState, StateDelta & V8StateProof
 │   │       ├── system_ops.rs  # Typed gateway SystemOp journal (incl. AppendMtcLogEntry, SubmitBeaconSeed, AnchorTimestampDigest, ArchivePublicTimelockKey) sealed into blocks
 │   │       ├── clock.rs       # Bounded monotonic BFT wall-clock milliseconds & 2 s wall-slot emission (ChainClock)
@@ -50,14 +50,14 @@ qtn/
 │   ├── qtn-node/              # Commonware multi-host BFT stack (`qtn-validator`, `qtn-signer`, `qtn-gateway`) & Byzantine + faulty-storage chaos sim
 │   │   └── src/
 │   │       ├── mldsa_scheme.rs# Attributable deterministic FIPS 204 ML-DSA-65 Simplex Scheme & equivocation bridge
-│   │       ├── pq_transport.rs# Multiplexed commonware-p2p over X25519 + FIPS 203 ML-KEM-768 + ML-DSA-65 PQ-hybrid Upgrader
+│   │       ├── pq_transport.rs# Multiplexed commonware-p2p over X25519 + FIPS 203 ML-KEM-768 + ML-DSA-65 PQ-hybrid Upgrader (channels 0..=10 incl. CH_MEMPOOL_BATCH=9 & CH_LANDMARK_WOTS=10)
 │   │       ├── mtc_tiled_store.rs # Height-8 (`8,192 B` immutable tile) `C2SP mtc-tlog` dual-track store (`Track A log 1..=0x8000`, `Track B log 0x8001..=0xFFFF`) & `MtcMirrorCosignerNode`
-│   │       ├── storage_engine.rs # Four-pillar QtnStorageEngine<E, S> (QtnStateDb p64k/mmb, BlockArchive zstd, BlockMmb BackwardFold, dual-track MtcTiledLogStore + journal, HeadMeta)
-│   │       ├── consensus_node.rs # Simplex Automaton/Relay/Reporter with speculative MerkleizedBatch + MtcDualTrackFrontier pipeline & BlockArchive catch-up
+│   │       ├── storage_engine.rs # Four-pillar QtnStorageEngine<E, S> (QtnStateDb p64k/mmb, ColdCanonicalArchive + 24h PrunableAuthArchive + permanent LandmarkAnchorStore, height-8 RFC 9162 L1HeaderTiledLog, dual-track MtcTiledLogStore + journal, HeadMeta)
+│   │       ├── consensus_node.rs # Simplex Automaton/Relay/Reporter (1,024-tx single-pass MapSavepoint filter, sender-hashed primary/backup MicroBatch, CompactProposal, RoundRobin PrebuiltNextProposal & LandmarkAnchored cold catch-up)
 │   │       ├── signer_vault.rs# Commonware ping-pong Metadata Argon2id (64 MiB) encrypted vault + 128B fixed::Journal<E, ConsumedNonceFrame> WAL + epoch erasure
 │   │       ├── local_tbs.rs   # Independent local X.509/CRL TBS reconstruction (no blind signing)
-│   │       ├── mpc_offline.rs # Signed `CH_MPC_OFFLINE` Profile P2 runtime & `FinalityAggregateAir` light-client checkpoints
-│   │       ├── validator_rpc.rs / gateway_edge.rs # Verifiable KeyValueProof/ExclusionProof/MMB/AnchoredMtcInclusionProof + `simplex-mldsa65-v1` beacon/TSA proofs + C2SP `/mtc/*` RPC & stateless gateway proxy
+│   │       ├── mpc_offline.rs # Signed `CH_MPC_OFFLINE` Profile P2 runtime & two-layer asymmetric 58-query `FinalityAggregateAir` landmark checkpoints
+│   │       ├── validator_rpc.rs / gateway_edge.rs # Verifiable KeyValueProof/ExclusionProof/L1HeaderTiledLog/AnchoredMtcInclusionProof + 3-tier CBOR/JSON (`simplex-landmark` 0-sig < 1 KB / `simplex-stark` / `simplex-mldsa65`) proofs + `/chain/tlog/*` & Keep-Alive batch gateway proxy
 │   │       ├── chaos_sim.rs   # Deterministic Byzantine + silent-exclusion + active-slashing + `storage::faulty` torn-write chaos simulation suites
 │   │       └── bin/{qtn-validator,qtn-signer,qtn-gateway}.rs # incl. `qtn-signer --driver` autonomous L2 threshold / StrongBeacon order driver
 │   └── qtn-cli/               # Standalone zero-runtime-dependency CLI binary (`qtn-cli`, strictly zero `commonware-*` deps)

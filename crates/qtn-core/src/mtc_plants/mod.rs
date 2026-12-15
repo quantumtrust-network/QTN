@@ -52,6 +52,7 @@ pub use subtree::{
     mtc_node_hash, mth_from_leaf_hashes, verify_subtree_consistency_proof,
     verify_subtree_inclusion_proof, EMPTY_TREE_SHA256,
 };
+pub use tiled_log::{l1_header_leaf_hash, L1HeaderTiledLog, MtcDualTrackFrontier, MtcSingleLogFrontier};
 pub use verify::{
     verify_mtc_certificate, MtcAuthMode, MtcCosignerPolicy, MtcVerifierContext, MtcVerifyError,
     RevokedSerialRange, TrustedCosignerKey, TrustedLandmarkSubtree, VerifiedMtcCertificate,

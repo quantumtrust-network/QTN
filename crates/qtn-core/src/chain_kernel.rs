@@ -90,17 +90,22 @@ pub use crate::state_delta::{
 };
 use crate::system_ops::{compute_system_ops_root, GatewayFeeRecord, SystemOp};
 pub use crate::block::{
-    verify_block_body_and_invariants, verify_finalized_block, BlockAccountingInputs,
-    FinalizedBlockSummary, FinalizedPublicBlock, ServiceStakedPosSeal, StateRootInputs,
+    build_tx_inclusion_proof, compute_receipts_subtree_root, compute_tx_subtree_root,
+    tx_id_leaf_hash, verify_block_body_and_invariants, verify_block_body_and_invariants_with_clock,
+    verify_canonical_sysops_root, verify_finalized_block, verify_tx_inclusion_proof,
+    BlockAccountingInputs, CanonicalSysOpEntry, CanonicalTxEntry, CanonicalTxPayload,
+    DetachedWitnessBundle, FinalizedBlockSummary, FinalizedPublicBlock, ServiceStakedPosSeal,
+    SimplexAncestryProof, SimplexHeader, StateRootInputs, StoredCanonicalBlock, SysOpWitnessEntry,
+    TxWitnessEntry, SIMPLEX_HEADER_VERSION,
 };
 use crate::block::{block_tx_digests, hash_digest_list, replay_mismatch};
 use crate::csr::verify_and_extract_x509_cert_serial_and_pk;
 use crate::mtc_plants::{
-    cert_smt_key, CertLifecycleStatus, CertRegistryLedger, CertRegistryOverlay,
-    CertRegistrySnapshot, CertRegistryWrite, CtCertRecord, Hash256, MapRead, MapWrite, MtcCaTrack,
-    MtcLogEntry, OverlayMap, OverlaySet, RewardLedgerOverlay, TbsCertLogEntryParams,
-    CHROME_CQRP_SHORTLIVED_BLOCKS, DEFAULT_LEAF_VALIDITY_BLOCKS, DER_ALG_ID_ML_DSA_65,
-    QTN_DEFAULT_PEN,
+    cert_smt_key, l1_header_leaf_hash, CertLifecycleStatus, CertRegistryLedger,
+    CertRegistryOverlay, CertRegistrySnapshot, CertRegistryWrite, CtCertRecord, Hash256, MapRead,
+    MapWrite, MtcCaTrack, MtcLogEntry, MtcSingleLogFrontier, OverlayMap, OverlaySet,
+    RewardLedgerOverlay, TbsCertLogEntryParams, CHROME_CQRP_SHORTLIVED_BLOCKS,
+    DEFAULT_LEAF_VALIDITY_BLOCKS, DER_ALG_ID_ML_DSA_65, QTN_DEFAULT_PEN,
 };
 use crate::p2p_node::{
     choose_live_signers, is_safe_acme_dns_identifier, slot_nonce_manifest_digest, slot_w1_digest,
@@ -139,6 +144,7 @@ use p256::ecdsa::{
 };
 use p256::Sec1Point;
 use rand_chacha::ChaCha20Rng;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_bytes::{ByteArray, ByteBuf};
 use sha2::Sha256;
@@ -1636,10 +1642,12 @@ pub struct SignedPasskeyTx {
 }
 
 impl SignedPasskeyTx {
-    /// Complete, length-prefixed canonical transaction digest covering EVERY payload field!
+    /// Complete, length-prefixed canonical transaction digest (`tx_id`) decoupled from transient
+    /// authentication signatures (`signature`, `RegisterAccount.initial_pop`, `DAcmeReplicaAttestation.signature`)
+    /// so `CanonicalTxEntry::tx_id() == SignedPasskeyTx::signing_digest()` (`RFC-004` §3.3).
     pub fn signing_digest(&self) -> [u8; 32] {
         let mut h = <Sha3_256 as sha3::Digest>::new();
-        sha3::Digest::update(&mut h, b"QTN-PASSKEY-TX-V5|");
+        sha3::Digest::update(&mut h, b"QTN-PASSKEY-TX|");
         hash_str(&mut h, &self.chain_id);
         sha3::Digest::update(&mut h, self.sender.as_bytes());
         hash_str(&mut h, &self.cred_id);
@@ -1688,7 +1696,7 @@ impl SignedPasskeyTx {
                 new_account_id,
                 initial_cred,
                 derivation_nonce,
-                initial_pop,
+                initial_pop: _,
                 pq_lock,
                 initial_bond_uqtn,
                 initial_liquid_uqtn,
@@ -1699,7 +1707,6 @@ impl SignedPasskeyTx {
                 sha3::Digest::update(&mut h, (initial_cred.alg as i32).to_be_bytes());
                 hash_bytes(&mut h, &initial_cred.public_key_bytes);
                 sha3::Digest::update(&mut h, derivation_nonce.to_be_bytes());
-                hash_bytes(&mut h, initial_pop);
                 sha3::Digest::update(&mut h, [u8::from(*pq_lock)]);
                 sha3::Digest::update(&mut h, initial_bond_uqtn.to_be_bytes());
                 sha3::Digest::update(&mut h, initial_liquid_uqtn.to_be_bytes());
@@ -1791,8 +1798,7 @@ impl SignedPasskeyTx {
                 hash_tpk(&mut h, tpk);
                 sha3::Digest::update(&mut h, (dacme_attestations.len() as u32).to_be_bytes());
                 for att in dacme_attestations {
-                    hash_bytes(&mut h, &att.canonical_message());
-                    hash_bytes(&mut h, &att.signature);
+                    sha3::Digest::update(&mut h, att.digest());
                 }
             }
             SystemPrimitivePayload::RegisterMtcCert {
@@ -1810,8 +1816,7 @@ impl SignedPasskeyTx {
                 sha3::Digest::update(&mut h, [u8::from(*shortlived)]);
                 sha3::Digest::update(&mut h, (dacme_attestations.len() as u32).to_be_bytes());
                 for att in dacme_attestations {
-                    hash_bytes(&mut h, &att.canonical_message());
-                    hash_bytes(&mut h, &att.signature);
+                    sha3::Digest::update(&mut h, att.digest());
                 }
                 if let Some(spki) = spki_der {
                     sha3::Digest::update(&mut h, [1u8]);
@@ -1852,8 +1857,7 @@ impl SignedPasskeyTx {
                 sha3::Digest::update(&mut h, &**subject_pk);
                 sha3::Digest::update(&mut h, (dacme_attestations.len() as u32).to_be_bytes());
                 for att in dacme_attestations {
-                    hash_bytes(&mut h, &att.canonical_message());
-                    hash_bytes(&mut h, &att.signature);
+                    sha3::Digest::update(&mut h, att.digest());
                 }
                 sha3::Digest::update(&mut h, [u8::from(*shortlived)]);
             }
@@ -2958,6 +2962,12 @@ pub struct ChainLedgerSnapshot {
     #[cbor(key = 44)]
     #[serde(default)]
     pub active_beacon_round_start_slot: u64,
+    #[cbor(key = 45)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub header_log_peaks: Vec<ByteArray<32>>,
+    #[cbor(key = 46)]
+    #[serde(default)]
+    pub header_log_tree_size: u64,
 }
 
 /// Rebinding a non-DNS identity supersedes the active record in the registry,
@@ -3324,6 +3334,8 @@ pub struct QuantumTrustChain {
     pub finalized_chain: Vec<FinalizedPublicBlock>,
     pub block_summaries: Vec<FinalizedBlockSummary>,
     pub last_block_header_hash: Hash256,
+    /// Unified RFC 9162 `L1HeaderTiledLog` peak frontier (`MTH(D[0:height])`, `RFC-004` §3.1).
+    pub header_log_frontier: MtcSingleLogFrontier,
     /// Total pre-signature bundles generated by this process (observability only).
     pub presig_bundles_generated: u64,
     pub threshold_accounting: crate::threshold::Accounting,
@@ -3469,6 +3481,7 @@ impl QuantumTrustChain {
             finalized_chain: Vec::new(),
             block_summaries: Vec::new(),
             last_block_header_hash: [0u8; 32],
+            header_log_frontier: MtcSingleLogFrontier::new(1),
             presig_bundles_generated: 0,
             threshold_accounting,
             threshold_history: crate::threshold_history::History::default(),
@@ -4597,7 +4610,7 @@ impl QuantumTrustChain {
             Some(c) => c,
             None => self.standalone_v8_commitments(i.prev_block_hash, i.new_height)?,
         };
-        let tx_merkle_root = hash_digest_list(b"QTN-TX-ROOT-V3|", &tx_digests);
+        let tx_merkle_root = compute_tx_subtree_root(&tx_digests);
         let pending_syscalls_root = hash_digest_list(
             b"QTN-PENDING-SYSCALLS-V3|",
             &self
@@ -4606,13 +4619,7 @@ impl QuantumTrustChain {
                 .map(QueuedThresholdSyscall::digest)
                 .collect::<Vec<_>>(),
         );
-        let receipts_root = hash_digest_list(
-            b"QTN-RECEIPTS-ROOT-V3|",
-            &i.delivered_receipts
-                .iter()
-                .map(ThresholdSyscallReceipt::digest)
-                .collect::<Vec<_>>(),
-        );
+        let receipts_root = compute_receipts_subtree_root(&i.delivered_receipts);
         let st = &i.settlement;
         let pos_seal = ServiceStakedPosSeal {
             proposer_account: i.proposer_account,
@@ -4750,6 +4757,16 @@ impl QuantumTrustChain {
             }
         }
         self.last_block_header_hash = blk.header_hash();
+        if external_commitments.is_none() {
+            let standalone_hdr = blk.to_standalone_simplex_header(
+                self.latest_strong_beacon,
+                self.latest_strong_beacon_round,
+                None,
+            );
+            let _ = self
+                .header_log_frontier
+                .append_leaf_hash(standalone_hdr.header_leaf_hash());
+        }
         self.retain_finalized_block(&blk, i.note);
         Ok(blk)
     }
@@ -4946,23 +4963,29 @@ impl QuantumTrustChain {
 
     pub fn standalone_v8_commitments(
         &self,
-        prev_block_hash: Hash256,
-        new_height: u64,
+        _prev_block_hash: Hash256,
+        _new_height: u64,
     ) -> Result<ExternalBlockCommitments, String> {
         let kv_map = self.build_standalone_v8_kv_map()?;
         let state_root = compute_standalone_v8_state_root(&kv_map);
-        let block_mmb_root = fold_standalone_append_root(
-            b"QTN-STANDALONE-BLOCK-MMB-V8|",
-            &prev_block_hash,
-            new_height.saturating_sub(1),
-            self.chain_id.as_bytes(),
-        );
+        let block_mmb_root = self.header_log_frontier.root_hash();
         let ct_mmb_root = self.cert_registry.root();
         Ok(ExternalBlockCommitments {
             state_root,
             block_mmb_root,
             ct_mmb_root,
         })
+    }
+
+    /// Advances `header_log_frontier` with an external multi-host `SimplexHeader::simplex_digest()`.
+    pub fn advance_header_log_with_simplex_digest(
+        &mut self,
+        simplex_digest: &Hash256,
+    ) -> Result<(), String> {
+        let _ = self
+            .header_log_frontier
+            .append_leaf_hash(l1_header_leaf_hash(simplex_digest))?;
+        Ok(())
     }
 
     /// Unified Clean-Slate `V8` active state root committing all 10 `QTN-STATE-V8|<NS>|` namespaces.
@@ -5139,6 +5162,66 @@ impl QuantumTrustChain {
         at_height: u64,
         attestations: &[DAcmeReplicaAttestation],
     ) -> (BTreeSet<NodeId>, Vec<(Hash256, u64)>) {
+            self.collect_valid_dacme_attestations_preverified(
+            used,
+            domain,
+            spki_sha256,
+            requester,
+            at_height,
+            attestations,
+            None,
+            false,
+        )
+    }
+
+    /// Rejects the entire transaction if ANY `dACME` attestation attributed to an active attestor
+    /// in `self.dacme_attestor_pks` carries an invalid `ML-DSA-65` signature (`RFC-004` §3.3),
+    /// eliminating silent skip divergence between live execution and witness-pruned replay.
+    fn enforce_active_dacme_signatures_valid(
+        &self,
+        attestations: &[DAcmeReplicaAttestation],
+        pv: Option<&PreverifiedStage1Input>,
+        witness_free_replay: bool,
+    ) -> Result<(), String> {
+        if witness_free_replay || attestations.is_empty() {
+            return Ok(());
+        }
+        if let Some(p) = pv {
+            if p.valid_dacme_digests.is_some() {
+                if p.has_invalid_active_dacme_sig {
+                    return Err(
+                        "DACME_INVALID_SIGNATURE: forged or corrupted signature from active dACME attestor"
+                            .into(),
+                    );
+                }
+                return Ok(());
+            }
+        }
+        for att in attestations {
+            if let Some(pk) = self.dacme_attestor_pks.get(&att.validator_id) {
+                if !att.verify(pk) {
+                    return Err(format!(
+                        "DACME_INVALID_SIGNATURE: invalid ML-DSA-65 signature from active dACME attestor {}",
+                        att.validator_id
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_valid_dacme_attestations_preverified<U: MapRead<Hash256, u64>>(
+        &self,
+        used: &U,
+        domain: &str,
+        spki_sha256: &Hash256,
+        requester: AccountId,
+        at_height: u64,
+        attestations: &[DAcmeReplicaAttestation],
+        preverified_digests: Option<&BTreeSet<Hash256>>,
+        witness_free_replay: bool,
+    ) -> (BTreeSet<NodeId>, Vec<(Hash256, u64)>) {
         let mut ids = BTreeSet::new();
         let mut consumed = Vec::new();
         for att in attestations {
@@ -5155,12 +5238,18 @@ impl QuantumTrustChain {
             if used.map_contains_key(&d) {
                 continue;
             }
-            if self
-                .dacme_attestor_pks
-                .get(&att.validator_id)
-                .is_some_and(|pk| att.verify(pk))
-                && ids.insert(att.validator_id)
-            {
+            let sig_ok = if witness_free_replay {
+                self.dacme_attestor_pks.contains_key(&att.validator_id)
+            } else {
+                match preverified_digests {
+                    Some(verified) => verified.contains(&d),
+                    None => self
+                        .dacme_attestor_pks
+                        .get(&att.validator_id)
+                        .is_some_and(|pk| att.verify(pk)),
+                }
+            };
+            if sig_ok && ids.insert(att.validator_id) {
                 consumed.push((d, att.expires_at_height));
             }
         }
@@ -5693,6 +5782,12 @@ impl QuantumTrustChain {
             beacon_window_slots: self.beacon_window_slots,
             active_beacon_round_start_height: self.active_beacon_round_start_height,
             active_beacon_round_start_slot: self.active_beacon_round_start_slot,
+            header_log_peaks: if self.header_log_frontier.tree_size == 0 {
+                Vec::new()
+            } else {
+                self.header_log_frontier.peaks.to_vec()
+            },
+            header_log_tree_size: self.header_log_frontier.tree_size,
         })
     }
 
@@ -6122,6 +6217,24 @@ impl QuantumTrustChain {
         }
         self.active_beacon_round_start_height = snap.active_beacon_round_start_height;
         self.active_beacon_round_start_slot = snap.active_beacon_round_start_slot;
+        self.header_log_frontier = if snap.header_log_peaks.len() == 48 {
+            let mut peaks = [ByteArray::new([0u8; 32]); 48];
+            for (i, p) in snap.header_log_peaks.into_iter().enumerate() {
+                peaks[i] = p;
+            }
+            let tree_size = if snap.header_log_tree_size > 0 {
+                snap.header_log_tree_size
+            } else {
+                self.height
+            };
+            MtcSingleLogFrontier {
+                log_number: 1,
+                tree_size,
+                peaks,
+            }
+        } else {
+            MtcSingleLogFrontier::new(1)
+        };
         Ok(())
     }
 
@@ -6215,6 +6328,205 @@ impl QuantumTrustChain {
             .iter()
             .filter(|((_, v), _)| v == validator_account)
             .fold(0u64, |acc, (_, &amt)| acc.saturating_add(amt))
+    }
+
+    /// Verifies tx `chain_id`, credential binding, **`pq_lock` quantum ratchet**, and
+    /// `COSE_Sign1` cryptographic signature against `acct` without checking sequential `tx.nonce`
+    /// (allowing parallel pre-verification of multi-tx sender pipelines).
+    pub fn verify_passkey_sig_against_account(
+        chain_id: &str,
+        acct: &PasskeyAccountState,
+        tx: &SignedPasskeyTx,
+        precomputed_digest: &[u8; 32],
+    ) -> Result<CosePasskeyAlg, String> {
+        if tx.chain_id != chain_id {
+            return Err(format!(
+                "wrong chain_id: expected '{}', got '{}'",
+                chain_id, tx.chain_id
+            ));
+        }
+        if tx.sender.is_system_reserved() {
+            return Err(
+                "ACCOUNT_ID_SYSTEM_RESERVED: system reserved accounts cannot sign transactions"
+                    .into(),
+            );
+        }
+        let cred = acct
+            .credentials
+            .get(&tx.cred_id)
+            .ok_or_else(|| format!("credential '{}' not bound to account", tx.cred_id))?;
+        if acct.pq_lock && cred.alg == CosePasskeyAlg::Es256Classical {
+            return Err(
+                "QUANTUM_RATCHET_REJECTED: pq_lock is active; classical COSE -7 key is permanently barred from all transactions"
+                    .into(),
+            );
+        }
+        let aad = tx_cose_aad(&tx.chain_id, &tx.sender, tx.nonce);
+        let verified_msg = match cred.alg {
+            CosePasskeyAlg::MlDsa65PostQuantum => {
+                let pk_arr: [u8; PK_BYTES] = cred
+                    .public_key_bytes
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| "bad ML-DSA-65 Passkey PK length (expected 1952 B)")?;
+                let pk = ml_dsa_65::PublicKey::try_from_bytes(pk_arr).map_err(|_| "bad PK")?;
+                let verifier = PasskeyMlDsaVerifier { pk: &pk };
+                Sign1Message::verify_and_decode(&verifier, &tx.signature, Some(&aad))
+                    .map_err(|e| format!("COSE_Sign1 (-49 ML-DSA-65) verification failed: {}", e))?
+            }
+            CosePasskeyAlg::Es256Classical => {
+                let vk = P256VerifyingKey::from_sec1_bytes(&cred.public_key_bytes)
+                    .map_err(|_| "bad NIST P-256 SEC1 Passkey public key")?;
+                let verifier = PasskeyEs256Verifier { vk: &vk };
+                Sign1Message::verify_and_decode(&verifier, &tx.signature, Some(&aad))
+                    .map_err(|e| format!("COSE_Sign1 (-7 ES256) verification failed: {}", e))?
+            }
+        };
+        if verified_msg.payload.as_deref() != Some(precomputed_digest.as_slice()) {
+            return Err("COSE_Sign1 payload digest does not match transaction body".into());
+        }
+        Ok(cred.alg)
+    }
+
+    fn verify_passkey_auth_stage1<A: MapRead<AccountId, PasskeyAccountState>>(
+        chain_id: &str,
+        accounts: &A,
+        mutated_cred_accounts: &BTreeSet<AccountId>,
+        tx: &SignedPasskeyTx,
+        preverified_sig: Option<(u64, CosePasskeyAlg)>,
+        witness_free_replay: bool,
+    ) -> Result<CosePasskeyAlg, String> {
+        if tx.chain_id != chain_id {
+            return Err(format!(
+                "wrong chain_id: expected '{}', got '{}'",
+                chain_id, tx.chain_id
+            ));
+        }
+        if tx.sender.is_system_reserved() {
+            return Err(
+                "ACCOUNT_ID_SYSTEM_RESERVED: system reserved accounts cannot sign transactions"
+                    .into(),
+            );
+        }
+        let acct = accounts
+            .map_get(&tx.sender)
+            .ok_or_else(|| "unknown sender PasskeyAccount".to_string())?;
+        let expected_nonce = acct
+            .tx_nonce
+            .checked_add(1)
+            .ok_or("account nonce overflow")?;
+        if tx.nonce != expected_nonce {
+            return Err(format!(
+                "invalid tx nonce: expected {}, got {}",
+                expected_nonce, tx.nonce
+            ));
+        }
+        if witness_free_replay {
+            let cred = acct
+                .credentials
+                .get(&tx.cred_id)
+                .ok_or_else(|| format!("credential '{}' not bound to account", tx.cred_id))?;
+            if acct.pq_lock && cred.alg == CosePasskeyAlg::Es256Classical {
+                return Err(
+                    "PQ_LOCK_ENFORCED: classical ES256 credential permanently barred once pq_lock is enabled"
+                        .into(),
+                );
+            }
+            return Ok(cred.alg);
+        }
+        if let Some((pv_epoch, alg)) = preverified_sig {
+            if !mutated_cred_accounts.contains(&tx.sender) && acct.key_epoch == pv_epoch {
+                return Ok(alg);
+            }
+        }
+        Self::verify_passkey_auth_on(chain_id, accounts, tx)
+    }
+
+    fn preverify_stage1_inputs_parallel(
+        &self,
+        inputs: &[(SignedPasskeyTx, Option<SignedPasskeyTx>)],
+    ) -> Vec<PreverifiedStage1Input> {
+        let chain_id = &self.chain_id;
+        let base_accounts = &self.accounts;
+        let dacme_pks = &self.dacme_attestor_pks;
+        inputs
+            .par_iter()
+            .map(|(tx, fee)| {
+                let tx_digest = tx.signing_digest();
+                let tx_sig_ok = base_accounts.get(&tx.sender).and_then(|acct| {
+                    Self::verify_passkey_sig_against_account(chain_id, acct, tx, &tx_digest)
+                        .ok()
+                        .map(|alg| (acct.key_epoch, alg))
+                });
+                let fee_preverified = fee.as_ref().map(|proof| {
+                    let fd = proof.signing_digest();
+                    let fsig = base_accounts.get(&proof.sender).and_then(|acct| {
+                        Self::verify_passkey_sig_against_account(chain_id, acct, proof, &fd)
+                            .ok()
+                            .map(|alg| (acct.key_epoch, alg))
+                    });
+                    (fd, fsig)
+                });
+                let reg_pop_ok = match &tx.payload {
+                    SystemPrimitivePayload::RegisterAccount {
+                        new_account_id,
+                        initial_cred,
+                        derivation_nonce,
+                        initial_pop,
+                        pq_lock,
+                        ..
+                    } => verify_account_registration_pop(
+                        chain_id,
+                        *new_account_id,
+                        *derivation_nonce,
+                        initial_cred,
+                        *pq_lock,
+                        initial_pop,
+                    )
+                    .is_ok(),
+                    _ => false,
+                };
+                let dacme_slice = match &tx.payload {
+                    SystemPrimitivePayload::DeriveVetKdIdentityKey {
+                        dacme_attestations, ..
+                    }
+                    | SystemPrimitivePayload::RequestThresholdX509Cert {
+                        dacme_attestations,
+                        ..
+                    }
+                    | SystemPrimitivePayload::RegisterMtcCert {
+                        dacme_attestations, ..
+                    } if !dacme_attestations.is_empty()
+                        && dacme_attestations.len() <= MAX_DACME_ATTESTATIONS_PER_TX =>
+                    {
+                        Some(dacme_attestations.as_slice())
+                    }
+                    _ => None,
+                };
+                let mut has_invalid_active_dacme_sig = false;
+                let valid_dacme_digests = dacme_slice.map(|atts| {
+                    let mut out = BTreeSet::new();
+                    for att in atts {
+                        if let Some(pk) = dacme_pks.get(&att.validator_id) {
+                            if att.verify(pk) {
+                                out.insert(att.digest());
+                            } else {
+                                has_invalid_active_dacme_sig = true;
+                            }
+                        }
+                    }
+                    out
+                });
+                PreverifiedStage1Input {
+                    tx_digest,
+                    tx_sig_ok,
+                    fee_preverified,
+                    reg_pop_ok,
+                    valid_dacme_digests,
+                    has_invalid_active_dacme_sig,
+                }
+            })
+            .collect()
     }
 
     /// Verifies tx `chain_id`, nonce, credential binding, **complete `pq_lock` quantum ratchet**,
@@ -6509,6 +6821,8 @@ impl QuantumTrustChain {
             beacon_window_slots: g.beacon_window_slots,
             active_beacon_round_start_height: g.active_beacon_round_start_height,
             active_beacon_round_start_slot: g.active_beacon_round_start_slot,
+            header_log_peaks: Vec::new(),
+            header_log_tree_size: 0,
         };
         if let Err(e) = self.restore_ledger_snapshot_inner(synthetic, Some(rebuilt_smt)) {
             (
@@ -6849,6 +7163,8 @@ impl QuantumTrustChain {
                 randao_pair,
                 Some(dirty),
                 None,
+                None,
+                false,
             )
         })?;
         let drained_ops = std::mem::take(&mut self.pending_system_ops);
@@ -6923,6 +7239,35 @@ impl QuantumTrustChain {
         candidate_txs: Vec<SignedPasskeyTx>,
         precompute_standalone_v8: bool,
     ) -> Result<PreparedSimplexBlock, String> {
+        self.prepare_simplex_block_speculative_with_randao_mode(
+            proposer_account,
+            height,
+            timestamp_unix_ms,
+            view_round,
+            block_entropy,
+            randao_pair,
+            system_ops,
+            candidate_txs,
+            precompute_standalone_v8,
+            false,
+        )
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_simplex_block_speculative_with_randao_mode(
+        &mut self,
+        proposer_account: AccountId,
+        height: u64,
+        timestamp_unix_ms: u64,
+        view_round: u64,
+        block_entropy: Hash256,
+        randao_pair: Option<(Hash256, Hash256)>,
+        system_ops: Vec<SystemOp>,
+        candidate_txs: Vec<SignedPasskeyTx>,
+        precompute_standalone_v8: bool,
+        witness_free_replay: bool,
+    ) -> Result<PreparedSimplexBlock, String> {
         self.check_simplex_parent_child_linkage(height, timestamp_unix_ms)?;
         self.clock
             .check_height(self.height, height, timestamp_unix_ms)
@@ -6950,6 +7295,8 @@ impl QuantumTrustChain {
                 randao_pair,
                 Some(dirty),
                 Some(&mut stage4_undo),
+                None,
+                witness_free_replay,
             )
         })?;
         let drained_ops = std::mem::take(&mut self.pending_system_ops);
@@ -7001,6 +7348,171 @@ impl QuantumTrustChain {
         })
     }
 
+    /// Single-pass `O(K)` speculative Simplex block proposal builder (`RFC-004` §5.2).
+    ///
+    /// Filters pre-Stage-1 `SystemOp`s (`SubmitBeaconSeed`), Stage-1 `candidate_txs` +
+    /// `candidate_gateway_orders` (via 3-state `MapSavepoint`s + multi-core `Rayon` signature
+    /// pre-verification), and Stage-2 `candidate_threshold_cmds` in one pass, then immediately
+    /// rolls `self` back to its pre-block state (`MT-01`).
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_simplex_block_filtered_with_randao(
+        &mut self,
+        proposer_account: AccountId,
+        height: u64,
+        timestamp_unix_ms: u64,
+        view_round: u64,
+        block_entropy: Hash256,
+        randao_pair: Option<(Hash256, Hash256)>,
+        pre_stage1_sys_ops: Vec<SystemOp>,
+        candidate_threshold_cmds: Vec<crate::threshold::Command>,
+        candidate_gateway_orders: Vec<crate::threshold::GatewayOrder>,
+        candidate_txs: Vec<SignedPasskeyTx>,
+        precompute_standalone_v8: bool,
+    ) -> Result<SimplexProposalFilterOutcome, String> {
+        self.check_simplex_parent_child_linkage(height, timestamp_unix_ms)?;
+        self.clock
+            .check_height(self.height, height, timestamp_unix_ms)
+            .map_err(|e| format!("SIMPLEX_CLOCK: {e}"))?;
+        let pre_existing_sysops = self.pending_system_ops.clone();
+        let pre_sysops_undo = (!pre_stage1_sys_ops.is_empty())
+            .then(|| LedgerUndo::capture(self, &pre_stage1_sys_ops));
+        let prev_height = self.height;
+        let prev_ts = self.last_block_timestamp_ms;
+        let effective_slot = if self.genesis_unix_ms > 0 {
+            wall_slot(self.genesis_unix_ms, timestamp_unix_ms)
+        } else {
+            height
+        };
+
+        let mut dirty = DirtyStateTracker::default();
+        let mut rejected_pre_sys_ops = Vec::new();
+        for op in pre_stage1_sys_ops {
+            if matches!(
+                op,
+                SystemOp::Threshold { .. } | SystemOp::EnqueueGatewayOrder { .. }
+            ) {
+                rejected_pre_sys_ops.push(op);
+                continue;
+            }
+            if self.threshold_accounting.signed_genesis
+                && !matches!(op, SystemOp::SubmitBeaconSeed { .. })
+            {
+                rejected_pre_sys_ops.push(op);
+                continue;
+            }
+            if let SystemOp::SubmitBeaconSeed { round, account, .. } = &op {
+                if *account != proposer_account
+                    || self.is_beacon_round_frozen_at(*round, height, effective_slot)
+                {
+                    rejected_pre_sys_ops.push(op);
+                    continue;
+                }
+            }
+            let single_undo = LedgerUndo::capture(self, std::slice::from_ref(&op));
+            let mut one_dirty = DirtyStateTracker::default();
+            match self.apply_system_op_tracked(op.clone(), Some(&mut one_dirty)) {
+                Ok(()) => dirty.extend(one_dirty),
+                Err(_) => {
+                    single_undo.restore(self);
+                    rejected_pre_sys_ops.push(op);
+                }
+            }
+        }
+
+        let mut filter_ctx = Stage12FilterContext {
+            candidate_gateway_orders,
+            candidate_threshold_cmds,
+            rejected_txs: Vec::new(),
+            rejected_order_digests: Vec::new(),
+            stale_threshold_keys: Vec::new(),
+            deferred_threshold_keys: Vec::new(),
+        };
+        let mut stage4_undo: Option<Stage4OverlayUndo> = None;
+        let exec_res = self.execute_tx_block_stage123_inner(
+            proposer_account,
+            candidate_txs,
+            None,
+            Some((height, timestamp_unix_ms, block_entropy, view_round)),
+            randao_pair,
+            Some(&mut dirty),
+            Some(&mut stage4_undo),
+            Some(&mut filter_ctx),
+            false,
+        );
+        let seal_inputs = match exec_res {
+            Ok(s) => s,
+            Err(e) => {
+                if let Some(u) = stage4_undo {
+                    let _ = u.rollback(self);
+                }
+                if let Some(u) = pre_sysops_undo {
+                    u.restore(self);
+                }
+                self.height = prev_height;
+                self.last_block_timestamp_ms = prev_ts;
+                self.pending_system_ops = pre_existing_sysops;
+                return Err(e);
+            }
+        };
+
+        let accepted_txs = seal_inputs.txs.clone();
+        let drained_ops = std::mem::take(&mut self.pending_system_ops);
+        for idx in 0..pre_existing_sysops.len() {
+            dirty.pending_sysop_indices.insert(idx as u64);
+        }
+        self.height = seal_inputs.new_height;
+        self.last_block_timestamp_ms = seal_inputs.timestamp_unix_ms;
+        let pending_syscalls_root = hash_digest_list(
+            b"QTN-PENDING-SYSCALLS-V3|",
+            &self
+                .pending_syscalls
+                .iter()
+                .map(QueuedThresholdSyscall::digest)
+                .collect::<Vec<_>>(),
+        );
+        let total_active_stake_uqtn = self.total_active_stake_uqtn();
+        let total_gas_supply = self.total_gas_supply;
+        let standalone_fallback_commitments = if precompute_standalone_v8 {
+            Some(self.standalone_v8_commitments(
+                seal_inputs.prev_block_hash,
+                seal_inputs.new_height,
+            )?)
+        } else {
+            None
+        };
+        let delta = self.build_state_delta_from_dirty(dirty);
+
+        if let Some(u) = stage4_undo {
+            u.rollback(self)?;
+        }
+        if let Some(u) = pre_sysops_undo {
+            u.restore(self);
+        }
+        self.height = prev_height;
+        self.last_block_timestamp_ms = prev_ts;
+        self.pending_system_ops = pre_existing_sysops;
+
+        Ok(SimplexProposalFilterOutcome {
+            prepared: PreparedSimplexBlock {
+                seal_inputs,
+                system_ops: drained_ops,
+                simplex_view_round: Some(view_round),
+                delta,
+                pending_syscalls_root,
+                total_active_stake_uqtn,
+                total_gas_supply,
+                standalone_fallback_commitments,
+            },
+            accepted_txs,
+            rejected_txs: filter_ctx.rejected_txs,
+            rejected_order_digests: filter_ctx.rejected_order_digests,
+            stale_threshold_keys: filter_ctx.stale_threshold_keys,
+            deferred_threshold_keys: filter_ctx.deferred_threshold_keys,
+            rejected_pre_sys_ops,
+        })
+    }
+
     /// Applies an incremental [`StateDelta`] onto `self` in `O(Δ log N)` and returns a reversible
     /// [`SimplexStateUndo`] handle (`MT-01`).
     pub fn apply_state_delta_reversible(
@@ -7027,6 +7539,7 @@ impl QuantumTrustChain {
             height: self.height,
             last_block_timestamp_ms: self.last_block_timestamp_ms,
             last_block_header_hash: self.last_block_header_hash,
+            header_log_frontier: self.header_log_frontier,
             total_liquid_and_locked_supply_uqtn: self.total_liquid_and_locked_supply_uqtn,
             cumulative_burned_uqtn: self.cumulative_burned_uqtn,
             cumulative_slashed_uqtn: self.cumulative_slashed_uqtn,
@@ -7454,6 +7967,99 @@ impl QuantumTrustChain {
         Ok(blk)
     }
 
+    /// Deterministically replays a witness-pruned [`StoredCanonicalBlock`] (`RFC-004` §3.3),
+    /// reproducing `state_root`, `pending_syscalls_root`, `ct_mmb_root`, `block_state_root`, and
+    /// `header_hash` bit-for-bit without `DetachedWitnessBundle`.
+    pub fn prepare_replay_canonical_block(
+        &mut self,
+        canonical: &StoredCanonicalBlock,
+    ) -> Result<(FinalizedPublicBlock, PreparedSimplexBlock), String> {
+        let recorded = canonical.to_witness_free_ledger_block()?;
+        verify_block_body_and_invariants_with_clock(&recorded, None, self.genesis_unix_ms)?;
+        if recorded.chain_id != self.chain_id {
+            return Err("REPLAY_LINKAGE: chain_id mismatch".into());
+        }
+        if recorded.prev_block_hash != self.last_block_header_hash {
+            return Err(format!(
+                "REPLAY_LINKAGE: canonical block #{} does not link to current head",
+                recorded.height
+            ));
+        }
+        self.check_simplex_parent_child_linkage(recorded.height, recorded.timestamp_unix_ms)?;
+        let done = self.pending_system_ops.len();
+        if recorded.system_ops.len() < done
+            || recorded.system_ops[..done] != self.pending_system_ops[..]
+        {
+            return Err(
+                "REPLAY_DIVERGED: pending system operations are not a prefix of canonical block's"
+                    .into(),
+            );
+        }
+        let mut dirty = DirtyStateTracker::default();
+        let seal_inputs = self.with_simplex_ops(
+            recorded.system_ops[done..].to_vec(),
+            &mut dirty,
+            |chain, dirty| {
+                chain.execute_tx_block_stage123_inner(
+                    recorded.pos_seal.proposer_account,
+                    recorded.txs.clone(),
+                    Some(&recorded),
+                    None,
+                    None,
+                    Some(dirty),
+                    None,
+                    None,
+                    true,
+                )
+            },
+        )?;
+        let drained_ops = std::mem::take(&mut self.pending_system_ops);
+        for idx in 0..done {
+            dirty.pending_sysop_indices.insert(idx as u64);
+        }
+        self.height = seal_inputs.new_height;
+        self.last_block_timestamp_ms = seal_inputs.timestamp_unix_ms;
+        let pending_syscalls_root = hash_digest_list(
+            b"QTN-PENDING-SYSCALLS-V3|",
+            &self
+                .pending_syscalls
+                .iter()
+                .map(QueuedThresholdSyscall::digest)
+                .collect::<Vec<_>>(),
+        );
+        let total_active_stake_uqtn = self.total_active_stake_uqtn();
+        let total_gas_supply = self.total_gas_supply;
+        let delta = self.build_state_delta_from_dirty(dirty);
+        let prepared = PreparedSimplexBlock {
+            seal_inputs,
+            system_ops: drained_ops,
+            simplex_view_round: Some(canonical.pos_seal.view_round),
+            delta,
+            pending_syscalls_root,
+            total_active_stake_uqtn,
+            total_gas_supply,
+            standalone_fallback_commitments: None,
+        };
+        Ok((recorded, prepared))
+    }
+
+    /// Two-phase wrapper executing witness-free [`Self::prepare_replay_canonical_block`] followed by
+    /// [`Self::finalize_replayed_simplex_block`].
+    pub fn replay_canonical_block(
+        &mut self,
+        canonical: &StoredCanonicalBlock,
+        external_commitments: Option<ExternalBlockCommitments>,
+    ) -> Result<(FinalizedPublicBlock, StateDelta), String> {
+        let has_ext = external_commitments.is_some();
+        let (recorded, prepared) = self.prepare_replay_canonical_block(canonical)?;
+        let delta =
+            self.finalize_replayed_simplex_block(prepared, &recorded, external_commitments)?;
+        if has_ext {
+            self.advance_header_log_with_simplex_digest(&canonical.header.simplex_digest())?;
+        }
+        Ok((recorded, delta))
+    }
+
     /// Deterministically verifies and applies a Simplex-finalized block in standalone single-host mode.
     pub fn replay_simplex_block(&mut self, blk: &FinalizedPublicBlock) -> Result<(), String> {
         if blk.gateway_fee.is_some() {
@@ -7522,6 +8128,8 @@ impl QuantumTrustChain {
             None,
             dirty_out,
             None,
+            None,
+            false,
         )
     }
 
@@ -7657,6 +8265,8 @@ impl QuantumTrustChain {
         simplex_randao: Option<(Hash256, Hash256)>,
         mut dirty_out: Option<&mut DirtyStateTracker>,
         mut stage4_undo_out: Option<&mut Option<Stage4OverlayUndo>>,
+        mut filter_ctx: Option<&mut Stage12FilterContext>,
+        witness_free_replay: bool,
     ) -> Result<BlockSealInputs, String> {
         if replay.is_none() && simplex_slot.is_none() {
             self.check_unjournaled_mutation_before_step();
@@ -7921,11 +8531,185 @@ impl QuantumTrustChain {
                 _ => {}
             }
         }
-        for (tx_index, (tx, fee)) in inputs.into_iter().enumerate() {
-            Self::verify_passkey_auth_on(&self.chain_id, &staged_accounts, &tx)?;
-            if tx_index < user_count {
-                applied_txs.push(tx.clone());
+        let candidate_orders_for_filter: Vec<crate::threshold::GatewayOrder> =
+            if let Some(ref mut fc) = filter_ctx {
+                let orders = std::mem::take(&mut fc.candidate_gateway_orders);
+                for order in &orders {
+                    inputs.push((order.request.clone(), order.fee.clone()));
+                }
+                orders
+            } else {
+                Vec::new()
+            };
+
+        let preverified_inputs = (!witness_free_replay && inputs.len() >= 4)
+            .then(|| self.preverify_stage1_inputs_parallel(&inputs));
+        let mut mutated_cred_accounts: BTreeSet<AccountId> = BTreeSet::new();
+        let mut accepted_ordinal: usize = 0;
+        let mut stage1_new_vetkd_count: u64 = 0;
+        let (mut filter_active_user_syscalls, mut filter_active_vetkd_callers) =
+            if filter_ctx.is_some() {
+                let mut cnt = 0usize;
+                let mut callers = BTreeSet::new();
+                for q in &self.pending_syscalls {
+                    let Some(e) = q.execution() else { continue };
+                    if new_height > e.context.expires_at_height {
+                        continue;
+                    }
+                    if e.crl.is_none() && e.self_test.is_none() && e.beacon_round.is_none() {
+                        cnt += 1;
+                        if matches!(q, QueuedThresholdSyscall::VetKdDerive { .. }) {
+                            callers.insert(q.caller_account());
+                        }
+                    }
+                }
+                (cnt, callers)
+            } else {
+                (0, BTreeSet::new())
+            };
+        let mut filter_pending_refunds_by_payer: BTreeMap<AccountId, u64> = BTreeMap::new();
+        let mut filter_pending_refund_total: u64 = 0;
+        if filter_ctx.is_some() {
+            for q in &self.pending_syscalls {
+                let Some(e) = q.execution() else { continue };
+                if new_height > e.context.expires_at_height || q.paid_gas() == 0 {
+                    continue;
+                }
+                if let Ok(r) = q.refundable_gas() {
+                    if r > 0 {
+                        let entry = filter_pending_refunds_by_payer
+                            .entry(e.debited_account)
+                            .or_insert(0);
+                        *entry = entry.saturating_add(r);
+                        filter_pending_refund_total = filter_pending_refund_total.saturating_add(r);
+                    }
+                }
             }
+        }
+
+        let mut block_dirty = tx_dirty;
+        for (input_idx, (tx, fee)) in inputs.into_iter().enumerate() {
+            let pv = preverified_inputs.as_ref().map(|v| &v[input_idx]);
+            let is_filtering = filter_ctx.is_some();
+            let is_user_tx = input_idx < user_count;
+            let expected_nonce_at_attempt = staged_accounts
+                .get(&tx.sender)
+                .map_or(0, |a| a.tx_nonce)
+                .saturating_add(1);
+            let tx_digest_cached = pv
+                .map(|p| p.tx_digest)
+                .unwrap_or_else(|| tx.signing_digest());
+
+            let may_mutate_accounting = matches!(
+                tx.payload,
+                SystemPrimitivePayload::ProposeCommitteeRotation { .. }
+                    | SystemPrimitivePayload::RespondReshareComplaint { .. }
+                    | SystemPrimitivePayload::ActivateResharedEpoch { .. }
+                    | SystemPrimitivePayload::ReplenishVetKdPerturbationPool { .. }
+            );
+            if is_filtering {
+                staged_accounts.begin_savepoint();
+                staged_delegations.begin_savepoint();
+                staged_smt.begin_savepoint();
+                staged_cert_owners.begin_savepoint();
+                staged_identities.begin_savepoint();
+                staged_beacon_buffer.begin_savepoint();
+                staged_beacon_entries.begin_savepoint();
+                staged_used_dacme.begin_savepoint();
+                staged_l2_signers.begin_savepoint();
+                staged_committee_epochs.begin_savepoint();
+                staged_processed_fraud_proofs.begin_savepoint();
+                staged_rewards.begin_savepoint();
+                staged_reserve_votes.begin_savepoint();
+            }
+            let prev_history = is_filtering.then(|| staged_history.clone());
+            let prev_next_call_id = staged_next_call_id;
+            let prev_accounting = (is_filtering && may_mutate_accounting).then(|| accounting.clone());
+            let prev_gas_rate = is_filtering.then(|| staged_gas_rate.clone());
+            let prev_total_gas_supply = staged_total_gas_supply;
+            let prev_block_gas = (
+                block_gas_minted,
+                block_gas_consumed,
+                block_gas_mint_burned_uqtn,
+                block_gas_refunded,
+                block_slashed_uqtn,
+                block_slash_burned_uqtn,
+            );
+            let prev_newly_queued_len = newly_queued_syscalls.len();
+            let prev_delivered_len = delivered_receipts.len();
+            let prev_beacon_round_present = match &tx.payload {
+                SystemPrimitivePayload::SubmitBeaconSeed { beacon_round, .. } => {
+                    Some((*beacon_round, block_submitted_beacon_rounds.contains(beacon_round)))
+                }
+                _ => None,
+            };
+
+            let tx_for_record = is_user_tx.then(|| tx.clone());
+            let cred_mutated_accounts: Option<[Option<AccountId>; 2]> = match &tx.payload {
+                SystemPrimitivePayload::RotateOrAddPasskey { .. }
+                | SystemPrimitivePayload::RevokePasskey { .. } => Some([Some(tx.sender), None]),
+                SystemPrimitivePayload::RegisterAccount { new_account_id, .. } => {
+                    Some([Some(tx.sender), Some(*new_account_id)])
+                }
+                _ => None,
+            };
+            let syscall_kind = match &tx.payload {
+                SystemPrimitivePayload::CallAppVaultDerive { .. }
+                | SystemPrimitivePayload::CallTimelockDerive { .. }
+                | SystemPrimitivePayload::DeriveVetKdIdentityKey { .. } => Some(true),
+                SystemPrimitivePayload::RequestThresholdX509Cert { .. } => Some(false),
+                _ => None,
+            };
+            let tx_sender = tx.sender;
+            let tx_nonce = tx.nonce;
+            let tx_index = accepted_ordinal;
+
+            let step_res: Result<(DirtyStateTracker, AccountId, u64), String> = (|| {
+                let mut tx_dirty = DirtyStateTracker::default();
+                if !is_user_tx
+                    && (!simplex
+                        || !matches!(
+                            tx.payload,
+                            SystemPrimitivePayload::CallAppVaultDerive { .. }
+                                | SystemPrimitivePayload::CallTimelockDerive { .. }
+                                | SystemPrimitivePayload::DeriveVetKdIdentityKey { .. }
+                                | SystemPrimitivePayload::RequestThresholdX509Cert { .. }
+                        ))
+                {
+                    return Err("invalid gateway order".into());
+                }
+                if is_filtering && simplex {
+                    if let Some(is_vetkd) = syscall_kind {
+                        new_height
+                            .checked_add(crate::threshold::TTL)
+                            .ok_or("threshold deadline overflow")?;
+                        if filter_active_user_syscalls + 1 > crate::threshold::MAX_PENDING {
+                            return Err("threshold backlog full".into());
+                        }
+                        if is_vetkd {
+                            if accounting.master.retired
+                                || accounting
+                                    .master
+                                    .used
+                                    .saturating_add(stage1_new_vetkd_count)
+                                    >= accounting.master.limit
+                            {
+                                return Err("MASTER_EXHAUSTED".into());
+                            }
+                            if filter_active_vetkd_callers.contains(&tx.sender) {
+                                return Err("vetKD order already pending for caller".into());
+                            }
+                        }
+                    }
+                }
+                Self::verify_passkey_auth_stage1(
+                    &self.chain_id,
+                    &staged_accounts,
+                    &mutated_cred_accounts,
+                    &tx,
+                    pv.and_then(|p| p.tx_sig_ok),
+                    witness_free_replay,
+                )?;
 
             let gas_cost = match &tx.payload {
                 SystemPrimitivePayload::ReportThresholdFraud { .. } => GAS_COST_LIGHT_STATE,
@@ -8031,7 +8815,14 @@ impl QuantumTrustChain {
                 }
             }
             let payer = if let Some(proof) = &fee {
-                Self::verify_passkey_auth_on(&self.chain_id, &staged_accounts, proof)?;
+                Self::verify_passkey_auth_stage1(
+                    &self.chain_id,
+                    &staged_accounts,
+                    &mutated_cred_accounts,
+                    proof,
+                    pv.and_then(|p| p.fee_preverified.and_then(|(_, s)| s)),
+                    witness_free_replay,
+                )?;
                 let SystemPrimitivePayload::AuthorizeThresholdFee {
                     order_digest,
                     max_gas,
@@ -8041,7 +8832,7 @@ impl QuantumTrustChain {
                     return Err("invalid threshold payer authorization".into());
                 };
                 if proof.sender == tx.sender
-                    || **order_digest != tx.signing_digest()
+                    || **order_digest != tx_digest_cached
                     || *max_gas < gas_cost
                     || *valid_until < new_height
                 {
@@ -8060,6 +8851,11 @@ impl QuantumTrustChain {
                         | SystemPrimitivePayload::RequestThresholdX509Cert { .. }
                 )
             {
+                let fee_digest_opt = match (&fee, pv.and_then(|p| p.fee_preverified)) {
+                    (_, Some((fd, _))) => Some(ByteArray::new(fd)),
+                    (Some(f), None) => Some(ByteArray::new(f.signing_digest())),
+                    (None, None) => None,
+                };
                 let receipt = qtn_zk::threshold::hash(
                     "FeeReceipt",
                     &(
@@ -8067,8 +8863,8 @@ impl QuantumTrustChain {
                         gas_cost,
                         new_height,
                         new_height / GAS_RATE_WINDOW_BLOCKS,
-                        ByteArray::new(tx.signing_digest()),
-                        fee.as_ref().map(|f| ByteArray::new(f.signing_digest())),
+                        ByteArray::new(tx_digest_cached),
+                        fee_digest_opt,
                     ),
                 )?;
                 payers.insert(staged_next_call_id, (payer, ByteArray::new(receipt)));
@@ -8158,6 +8954,11 @@ impl QuantumTrustChain {
                                     MAX_DACME_ATTESTATIONS_PER_TX
                                 ));
                             }
+                            self.enforce_active_dacme_signatures_valid(
+                                dacme_attestations,
+                                pv,
+                                witness_free_replay,
+                            )?;
                             let quorum = self.dacme_quorum();
                             let tpk_bytes = cbor2::to_canonical_vec(tpk)
                                 .map_err(|e| format!("ENCODE_TPK_FAILED: {e}"))?;
@@ -8181,14 +8982,17 @@ impl QuantumTrustChain {
                                 timestamp_unix_ms / 1_000,
                                 !dacme_attestations.is_empty(),
                                 |host| {
-                                    let (ids, used_pairs) = self.collect_valid_dacme_attestations(
-                                        &staged_used_dacme,
-                                        host,
-                                        &tpk_sha256,
-                                        tx.sender,
-                                        new_height,
-                                        &fresh,
-                                    );
+                                    let (ids, used_pairs) = self
+                                        .collect_valid_dacme_attestations_preverified(
+                                            &staged_used_dacme,
+                                            host,
+                                            &tpk_sha256,
+                                            tx.sender,
+                                            new_height,
+                                            &fresh,
+                                            pv.and_then(|p| p.valid_dacme_digests.as_ref()),
+                                            witness_free_replay,
+                                        );
                                     if ids.len() >= quorum {
                                         consumed_for_tx.extend(used_pairs);
                                         Ok(())
@@ -8370,14 +9174,16 @@ impl QuantumTrustChain {
                                 .into(),
                         );
                     }
-                    verify_account_registration_pop(
-                        &self.chain_id,
-                        *new_account_id,
-                        *derivation_nonce,
-                        initial_cred,
-                        *pq_lock,
-                        initial_pop,
-                    )?;
+                    if !witness_free_replay && !pv.is_some_and(|p| p.reg_pop_ok) {
+                        verify_account_registration_pop(
+                            &self.chain_id,
+                            *new_account_id,
+                            *derivation_nonce,
+                            initial_cred,
+                            *pq_lock,
+                            initial_pop,
+                        )?;
+                    }
                     initial_bond_uqtn
                         .checked_add(*initial_liquid_uqtn)
                         .ok_or("initial account funding overflow")?;
@@ -8582,6 +9388,11 @@ impl QuantumTrustChain {
                             MAX_DACME_ATTESTATIONS_PER_TX
                         ));
                     }
+                    self.enforce_active_dacme_signatures_valid(
+                        dacme_attestations,
+                        pv,
+                        witness_free_replay,
+                    )?;
                     ml_dsa_65::PublicKey::try_from_bytes(**subject_pk)
                         .map_err(|_| "malformed subject ML-DSA-65 PK")?;
                     let spki_sha256: Hash256 =
@@ -8605,14 +9416,17 @@ impl QuantumTrustChain {
                         if !is_safe_acme_dns_identifier(&dom) {
                             return Err(format!("invalid DNS SAN '{}'", raw_dom));
                         }
-                        let (valid_ids, used_pairs) = self.collect_valid_dacme_attestations(
-                            &staged_used_dacme,
-                            &dom,
-                            &spki_sha256,
-                            tx.sender,
-                            new_height,
-                            &caa_evidence,
-                        );
+                        let (valid_ids, used_pairs) = self
+                            .collect_valid_dacme_attestations_preverified(
+                                &staged_used_dacme,
+                                &dom,
+                                &spki_sha256,
+                                tx.sender,
+                                new_height,
+                                &caa_evidence,
+                                pv.and_then(|p| p.valid_dacme_digests.as_ref()),
+                                witness_free_replay,
+                            );
                         if valid_ids.len() < quorum {
                             return Err(format!(
                                 "DACME_QUORUM_REQUIRED: domain '{}' has only {}/{} fresh account-bound attestations from distinct dACME attestors",
@@ -8695,6 +9509,11 @@ impl QuantumTrustChain {
                             MAX_DACME_ATTESTATIONS_PER_TX
                         ));
                     }
+                    self.enforce_active_dacme_signatures_valid(
+                        dacme_attestations,
+                        pv,
+                        witness_free_replay,
+                    )?;
                     let quorum = self.dacme_quorum();
                     let mut consumed_for_tx: Vec<(Hash256, u64)> = Vec::new();
                     let fresh: Vec<_> = dacme_attestations
@@ -8710,14 +9529,17 @@ impl QuantumTrustChain {
                         identity_uri,
                         tx.sender,
                         |host| {
-                            let (ids, used_pairs) = self.collect_valid_dacme_attestations(
-                                &staged_used_dacme,
-                                host,
-                                spki_sha256,
-                                tx.sender,
-                                new_height,
-                                &fresh,
-                            );
+                            let (ids, used_pairs) = self
+                                .collect_valid_dacme_attestations_preverified(
+                                    &staged_used_dacme,
+                                    host,
+                                    spki_sha256,
+                                    tx.sender,
+                                    new_height,
+                                    &fresh,
+                                    pv.and_then(|p| p.valid_dacme_digests.as_ref()),
+                                    witness_free_replay,
+                                );
                             if ids.len() >= quorum {
                                 consumed_for_tx.extend(used_pairs);
                                 Ok(())
@@ -10463,10 +11285,9 @@ impl QuantumTrustChain {
                         tx_index: tx_index as u64,
                         cdp: DEFAULT_PUBLIC_CRL_URL.into(),
                         aia: DEFAULT_PUBLIC_ICA_URL.into(),
-                        authorization_digest: ByteArray::new(qtn_zk::threshold::hash(
-                            "DacmeEvidence",
-                            &dacme_attestations,
-                        )?),
+                        authorization_digest: ByteArray::new(
+                            crate::pki_chain::compute_dacme_evidence_digest(&dacme_attestations)?,
+                        ),
                         tbs_sha256: ByteArray::new([0; 32]),
                         caa_valid_through_secs,
                     };
@@ -11004,7 +11825,175 @@ impl QuantumTrustChain {
                     .ok_or("internal: touched account missing")?;
                 check_credential_invariants(acct)?;
             }
+            if is_filtering {
+                let mut added_refund = 0u64;
+                if let Some(last_call) = newly_queued_syscalls.get(prev_newly_queued_len..) {
+                    for c in last_call {
+                        if c.paid_gas() > 0 {
+                            let r = c.refundable_gas()?;
+                            added_refund = added_refund
+                                .checked_add(r)
+                                .ok_or("insufficient refund headroom")?;
+                        }
+                    }
+                }
+                let next_refund_total = filter_pending_refund_total
+                    .checked_add(added_refund)
+                    .ok_or("insufficient refund headroom")?;
+                staged_total_gas_supply
+                    .checked_add(next_refund_total)
+                    .ok_or("gas supply overflow")?;
+                if added_refund > 0 {
+                    let cur_payer_bal = staged_accounts
+                        .get(&payer)
+                        .map(|a| a.total_gas())
+                        .ok_or("missing refund payer")?;
+                    let cur_reserved = filter_pending_refunds_by_payer
+                        .get(&payer)
+                        .copied()
+                        .unwrap_or(0)
+                        .checked_add(added_refund)
+                        .ok_or("insufficient refund headroom")?;
+                    cur_payer_bal
+                        .checked_add(cur_reserved)
+                        .ok_or("insufficient refund headroom")?;
+                }
+                for (reserved_payer, &reserved_amt) in &filter_pending_refunds_by_payer {
+                    if reserved_amt > 0 {
+                        let bal = staged_accounts
+                            .get(reserved_payer)
+                            .map(|a| a.total_gas())
+                            .ok_or("missing refund payer")?;
+                        let extra = if *reserved_payer == payer {
+                            added_refund
+                        } else {
+                            0
+                        };
+                        bal.checked_add(reserved_amt)
+                            .and_then(|v| v.checked_add(extra))
+                            .ok_or("insufficient refund headroom")?;
+                    }
+                }
+            }
+            Ok((tx_dirty, payer, gas_cost))
+            })();
+
+            match step_res {
+                Ok((item_dirty, payer_id, paid_gas_cost)) => {
+                    if is_filtering {
+                        staged_accounts.commit_savepoint();
+                        staged_delegations.commit_savepoint();
+                        staged_smt.commit_savepoint();
+                        staged_cert_owners.commit_savepoint();
+                        staged_identities.commit_savepoint();
+                        staged_beacon_buffer.commit_savepoint();
+                        staged_beacon_entries.commit_savepoint();
+                        staged_used_dacme.commit_savepoint();
+                        staged_l2_signers.commit_savepoint();
+                        staged_committee_epochs.commit_savepoint();
+                        staged_processed_fraud_proofs.commit_savepoint();
+                        staged_rewards.commit_savepoint();
+                        staged_reserve_votes.commit_savepoint();
+                    }
+                    block_dirty.extend(item_dirty);
+                    if let Some(ids) = cred_mutated_accounts {
+                        for id in ids.into_iter().flatten() {
+                            mutated_cred_accounts.insert(id);
+                        }
+                    }
+                    if let Some(is_vetkd) = syscall_kind {
+                        if is_filtering && simplex {
+                            filter_active_user_syscalls += 1;
+                            if is_vetkd {
+                                stage1_new_vetkd_count += 1;
+                                filter_active_vetkd_callers.insert(tx_sender);
+                            }
+                            if paid_gas_cost > 0 {
+                                if let Some(last_call) = newly_queued_syscalls.last() {
+                                    if let Ok(r) = last_call.refundable_gas() {
+                                        if r > 0 {
+                                            *filter_pending_refunds_by_payer
+                                                .entry(payer_id)
+                                                .or_insert(0) += r;
+                                            filter_pending_refund_total += r;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    accepted_ordinal += 1;
+                    if let Some(accepted_user_tx) = tx_for_record {
+                        applied_txs.push(accepted_user_tx);
+                    } else if is_filtering {
+                        let order_idx = input_idx - user_count;
+                        self.pending_system_ops.push(SystemOp::EnqueueGatewayOrder {
+                            order: candidate_orders_for_filter[order_idx].clone(),
+                        });
+                    }
+                }
+                Err(err) => {
+                    if !is_filtering {
+                        return Err(err);
+                    }
+                    staged_accounts.rollback_savepoint();
+                    staged_delegations.rollback_savepoint();
+                    staged_smt.rollback_savepoint();
+                    staged_cert_owners.rollback_savepoint();
+                    staged_identities.rollback_savepoint();
+                    staged_beacon_buffer.rollback_savepoint();
+                    staged_beacon_entries.rollback_savepoint();
+                    staged_used_dacme.rollback_savepoint();
+                    staged_l2_signers.rollback_savepoint();
+                    staged_committee_epochs.rollback_savepoint();
+                    staged_processed_fraud_proofs.rollback_savepoint();
+                    staged_rewards.rollback_savepoint();
+                    staged_reserve_votes.rollback_savepoint();
+                    if let Some(h) = prev_history {
+                        staged_history = h;
+                    }
+                    staged_next_call_id = prev_next_call_id;
+                    if let Some(acc) = prev_accounting {
+                        accounting = acc;
+                    }
+                    if let Some(gr) = prev_gas_rate {
+                        staged_gas_rate = gr;
+                    }
+                    staged_total_gas_supply = prev_total_gas_supply;
+                    (
+                        block_gas_minted,
+                        block_gas_consumed,
+                        block_gas_mint_burned_uqtn,
+                        block_gas_refunded,
+                        block_slashed_uqtn,
+                        block_slash_burned_uqtn,
+                    ) = prev_block_gas;
+                    newly_queued_syscalls.truncate(prev_newly_queued_len);
+                    delivered_receipts.truncate(prev_delivered_len);
+                    let _ = payers.split_off(&prev_next_call_id);
+                    let _ = specs.split_off(&prev_next_call_id);
+                    if let Some((round, existed_before)) = prev_beacon_round_present {
+                        if !existed_before {
+                            block_submitted_beacon_rounds.remove(&round);
+                        }
+                    }
+                    if let Some(ref mut fc) = filter_ctx {
+                        if is_user_tx {
+                            fc.rejected_txs.push((
+                                tx_digest_cached,
+                                tx_sender,
+                                tx_nonce,
+                                expected_nonce_at_attempt,
+                                err,
+                            ));
+                        } else {
+                            fc.rejected_order_digests.push((tx_digest_cached, err));
+                        }
+                    }
+                }
+            }
         }
+        let mut tx_dirty = block_dirty;
 
         // =========================================================================
         // STAGE 2. Simplex executes only proposal-supplied commands. The isolated
@@ -11013,14 +12002,33 @@ impl QuantumTrustChain {
         let mut ready_syscalls = Vec::new();
         if simplex {
             use crate::threshold::*;
-            let mut commands = BTreeMap::new();
-            for op in &self.pending_system_ops {
-                if let SystemOp::Threshold { command } = op {
-                    if commands
-                        .insert(command.pool_key(), &command.action)
-                        .is_some()
+            let mut commands: BTreeMap<(u64, u8), crate::threshold::Command> = BTreeMap::new();
+            let mut accepted_threshold_cmds: Vec<crate::threshold::Command> = Vec::new();
+            if let Some(ref mut fc) = filter_ctx {
+                for cmd in std::mem::take(&mut fc.candidate_threshold_cmds) {
+                    let key = cmd.pool_key();
+                    if (cmd.call_id == 0)
+                        != matches!(cmd.action, Action::AuthorizeCommitteeSelfTest { .. })
                     {
-                        return Err("duplicate threshold command".into());
+                        fc.stale_threshold_keys.push(key);
+                        continue;
+                    }
+                    match commands.get(&key) {
+                        Some(existing) if existing.priority() >= cmd.priority() => {}
+                        _ => {
+                            commands.insert(key, cmd);
+                        }
+                    }
+                }
+            } else {
+                for op in &self.pending_system_ops {
+                    if let SystemOp::Threshold { command } = op {
+                        if commands
+                            .insert(command.pool_key(), command.clone())
+                            .is_some()
+                        {
+                            return Err("duplicate threshold command".into());
+                        }
                     }
                 }
             }
@@ -11036,7 +12044,7 @@ impl QuantumTrustChain {
                 let id = call.call_id();
                 call.validate_pending(&self.chain_id, &accounting, &self.ica_transcript.pk_bytes)?;
                 let mut e = call.execution().unwrap().clone();
-                let cmd = commands.remove(&(id, 0));
+                let mut cmd_obj = commands.remove(&(id, 0));
                 let until = e.context.expires_at_height;
                 let slot = e.context.key_slot;
                 let current = staged_committee_epochs.get(&slot);
@@ -11090,6 +12098,13 @@ impl QuantumTrustChain {
                             QueuedThresholdSyscall::VetKdDerive { .. } => accounting.master.retired,
                         }
                     };
+                if let Some(ref mut fc) = filter_ctx {
+                    if (new_height > until || invalid) && cmd_obj.is_some() {
+                        if let Some(dropped) = cmd_obj.take() {
+                            fc.stale_threshold_keys.push(dropped.pool_key());
+                        }
+                    }
+                }
                 let mut result = None;
                 if new_height > until {
                     result = Some(Err("ORDER_EXPIRED".to_string()));
@@ -11100,185 +12115,335 @@ impl QuantumTrustChain {
                         committee.is_none_or(|s| s.epoch != a.exec_epoch)
                             || new_height > e.attempt_deadline
                     }) {
-                        if cmd.is_some() {
-                            return Err("stale attempt must close before reassignment".into());
+                        if cmd_obj.is_some() {
+                            if let Some(ref mut fc) = filter_ctx {
+                                if let Some(dropped) = cmd_obj.take() {
+                                    fc.stale_threshold_keys.push(dropped.pool_key());
+                                }
+                            } else {
+                                return Err("stale attempt must close before reassignment".into());
+                            }
                         }
                         e.close()?;
                     }
-                    if let Some(action) = cmd {
-                        let state = committee.ok_or("committee not active")?;
-                        let eligible = stake_checked_members(
-                            state.members.values(),
-                            &staged_l2_signers,
-                            &staged_accounts,
-                        );
-                        let roster = Roster {
-                            state,
-                            registrations: &eligible,
-                        };
-                        if eligible.values().filter(|r| r.active).count() < state.threshold {
-                            return Err("insufficient eligible signers".into());
-                        }
-                        if let Some(rec) = e.advance(
-                            new_height,
-                            &call,
-                            &roster,
-                            &mut accounting,
-                            action,
-                            crl_tbs.as_deref(),
-                        )? {
-                            // Change the binding only after a verified receipt. Later
-                            // orders in this block see the newly committed version.
-                            if let Some(spec) = &e.spec {
-                                let key =
-                                    cert_smt_key(&self.ica_ski, &spec.registration.serial_bytes);
-                                for uri in &spec.uri_sans {
-                                    if let Some(old) = supersede_identity_record_key(
-                                        &mut staged_smt,
-                                        &staged_identities,
-                                        uri,
-                                        &block_time_utc,
-                                        new_height,
-                                    )? {
-                                        tx_dirty.certs.insert(old);
-                                        tx_dirty.ct_events.push(staged_smt.records[&old].clone());
+                    if let Some(full_cmd) = cmd_obj.as_ref() {
+                        let action = &full_cmd.action;
+                        let is_filtering_cmd = filter_ctx.is_some();
+                        let saved_cmd_state = is_filtering_cmd.then(|| {
+                            staged_smt.begin_savepoint();
+                            staged_identities.begin_savepoint();
+                            (e.clone(), accounting.clone(), staged_history.clone())
+                        });
+                        let mut cmd_dirty = DirtyStateTracker::default();
+                        let cmd_res: Result<Option<Result<ThresholdSyscallReceipt, String>>, String> = (|| {
+                            let state = committee.ok_or("committee not active")?;
+                            let eligible = stake_checked_members(
+                                state.members.values(),
+                                &staged_l2_signers,
+                                &staged_accounts,
+                            );
+                            let roster = Roster {
+                                state,
+                                registrations: &eligible,
+                            };
+                            if eligible.values().filter(|r| r.active).count() < state.threshold {
+                                return Err("insufficient eligible signers".into());
+                            }
+                            let mut cmd_result = None;
+                            if let Some(rec) = e.advance_with_mode(
+                                new_height,
+                                &call,
+                                &roster,
+                                &mut accounting,
+                                action,
+                                crl_tbs.as_deref(),
+                                witness_free_replay,
+                            )? {
+                                if is_filtering_cmd
+                                    && stage1_new_vetkd_count > 0
+                                    && (accounting.master.retired
+                                        || accounting
+                                            .master
+                                            .used
+                                            .saturating_add(stage1_new_vetkd_count)
+                                            > accounting.master.limit)
+                                {
+                                    return Err("DEFER:MASTER_HEADROOM_RESERVED".into());
+                                }
+                                if let Some(spec) = &e.spec {
+                                    let key =
+                                        cert_smt_key(&self.ica_ski, &spec.registration.serial_bytes);
+                                    for uri in &spec.uri_sans {
+                                        if let Some(old) = supersede_identity_record_key(
+                                            &mut staged_smt,
+                                            &staged_identities,
+                                            uri,
+                                            &block_time_utc,
+                                            new_height,
+                                        )? {
+                                            cmd_dirty.certs.insert(old);
+                                            cmd_dirty.ct_events.push(staged_smt.records[&old].clone());
+                                        }
+                                        bind_identity(
+                                            &mut staged_identities,
+                                            uri,
+                                            call.caller_account(),
+                                            key,
+                                            new_height,
+                                        );
+                                        cmd_dirty.identities.insert(uri.clone());
                                     }
-                                    bind_identity(
-                                        &mut staged_identities,
-                                        uri,
-                                        call.caller_account(),
-                                        key,
+                                }
+                                if let (
+                                    Action::DeliverVetKdReceipt { derivation: x },
+                                    Some(d),
+                                    None,
+                                ) = (action, e.derivation.as_ref(), &e.self_test)
+                                {
+                                    let members = Record::committee(
                                         new_height,
+                                        roster.state,
+                                        &staged_l2_signers,
+                                    )?;
+                                    let input =
+                                        crate::pq_vetkd::protocol::ShareInput::from_call(&call, d)?;
+                                    let input_digest = input.digest()?;
+                                    let deriv_rec = Record::new(
+                                        new_height,
+                                        EvidenceRecord::Derivation {
+                                            derivation: d.clone(),
+                                            input_digest,
+                                            roster: members.id,
+                                        },
+                                    )?;
+                                    let is_public_tpk = e.beacon_round.is_some()
+                                        || parse_chain_timelock_utc_scope(&self.chain_id, &input.scope)
+                                            .is_some_and(|_| {
+                                                (input.identity.is_empty()
+                                                    || input.identity
+                                                        == crate::pq_vetkd::DEFAULT_PUBLIC_TIMELOCK_IDENTITY)
+                                                    && input.tpk
+                                                        == crate::pq_vetkd::derive_public_transport_keypair(
+                                                            &self.chain_id,
+                                                            &input.scope,
+                                                            &input.identity,
+                                                        )
+                                                        .0
+                                            });
+                                    let aggregate_digest = crate::threshold::Id::new(
+                                        qtn_zk::threshold::hash("VetKdAggregate", &x.aggregate)?,
                                     );
-                                    tx_dirty.identities.insert(uri.clone());
+                                    let delivery_rec = Record::new(
+                                        new_height,
+                                        EvidenceRecord::VetKdDelivery {
+                                            derivation_anchor: deriv_rec.id,
+                                            call_id: id,
+                                            contributions_root: x.contributions_root,
+                                            requester: call.caller_account(),
+                                            paid_gas: call.paid_gas(),
+                                            delivered_height: new_height,
+                                            challenge_until_height: new_height.saturating_add(
+                                                crate::threshold_history::VETKD_DISPUTE_CHALLENGE_WINDOW_BLOCKS,
+                                            ),
+                                            response_deadline_height: 0,
+                                            proven_signers: Vec::new(),
+                                            resolved: false,
+                                            debited_account: Some(e.debited_account),
+                                            output_digests: x.output_digests.clone(),
+                                            aggregate_digest,
+                                            public_tpk_verified: is_public_tpk,
+                                            enqueued_height: call.enqueued_height(),
+                                        },
+                                    )?;
+                                    for entry in [members, deriv_rec, delivery_rec] {
+                                        cmd_dirty.threshold_history.insert(entry.id);
+                                        staged_history.put(entry);
+                                    }
                                 }
-                            }
-                            // `V05`: Record post-delivery optimistic `PQ-vetKD` evidence anchor so
-                            // recipients with private `tsk` can challenge invalid aggregates within
-                            // the challenge window without revealing `tsk`, slashing faulty signers
-                            // and refunding `paid_gas`.
-                            if let (
-                                Action::DeliverVetKdReceipt { derivation: x },
-                                Some(d),
-                                None,
-                            ) = (action, e.derivation.as_ref(), &e.self_test)
-                            {
-                                let members =
-                                    Record::committee(new_height, roster.state, &staged_l2_signers)?;
-                                let input =
-                                    crate::pq_vetkd::protocol::ShareInput::from_call(&call, d)?;
-                                let input_digest = input.digest()?;
-                                let deriv_rec = Record::new(
-                                    new_height,
-                                    EvidenceRecord::Derivation {
-                                        derivation: d.clone(),
-                                        input_digest,
-                                        roster: members.id,
-                                    },
-                                )?;
-                                let is_public_tpk = e.beacon_round.is_some()
-                                    || parse_chain_timelock_utc_scope(&self.chain_id, &input.scope)
-                                        .is_some_and(|_| {
-                                            (input.identity.is_empty()
-                                                || input.identity
-                                                    == crate::pq_vetkd::DEFAULT_PUBLIC_TIMELOCK_IDENTITY)
-                                                && input.tpk
-                                                    == crate::pq_vetkd::derive_public_transport_keypair(
-                                                        &self.chain_id,
-                                                        &input.scope,
-                                                        &input.identity,
-                                                    )
-                                                    .0
-                                        });
-                                let aggregate_digest = crate::threshold::Id::new(
-                                    qtn_zk::threshold::hash("VetKdAggregate", &x.aggregate)?,
-                                );
-                                let delivery_rec = Record::new(
-                                    new_height,
-                                    EvidenceRecord::VetKdDelivery {
-                                        derivation_anchor: deriv_rec.id,
-                                        call_id: id,
-                                        contributions_root: x.contributions_root,
-                                        requester: call.caller_account(),
-                                        paid_gas: call.paid_gas(),
-                                        delivered_height: new_height,
-                                        challenge_until_height: new_height.saturating_add(
-                                            crate::threshold_history::VETKD_DISPUTE_CHALLENGE_WINDOW_BLOCKS,
-                                        ),
-                                        response_deadline_height: 0,
-                                        proven_signers: Vec::new(),
-                                        resolved: false,
-                                        debited_account: Some(e.debited_account),
-                                        output_digests: x.output_digests.clone(),
-                                        aggregate_digest,
-                                        public_tpk_verified: is_public_tpk,
-                                        enqueued_height: call.enqueued_height(),
-                                    },
-                                )?;
-                                for entry in [members, deriv_rec, delivery_rec] {
-                                    tx_dirty.threshold_history.insert(entry.id);
-                                    staged_history.put(entry);
-                                }
-                            }
-                            let rec = if let Some(t) = &e.self_test {
-                                let master = if slot == ThresholdKeySlot::VetKd {
-                                    self.vetkd_mpk.for_epoch(state)?
+                                let rec = if let Some(t) = &e.self_test {
+                                    let master = if slot == ThresholdKeySlot::VetKd {
+                                        self.vetkd_mpk.for_epoch(state)?
+                                    } else {
+                                        std::borrow::Cow::Borrowed(&self.vetkd_mpk)
+                                    };
+                                    call.finish_test(t, &mut accounting, &master, new_height, action)?
                                 } else {
-                                    std::borrow::Cow::Borrowed(&self.vetkd_mpk)
+                                    rec
                                 };
-                                call.finish_test(t, &mut accounting, &master, new_height, action)?
-                            } else {
-                                rec
-                            };
-                            result = Some(Ok(rec));
-                        } else if e.current().is_some()
-                            && !matches!(action, Action::LockSigningBatch { .. })
-                        {
-                            // A lock authenticates the same batch as its allocation.
-                            // It must not create a second, later-expiring fraud anchor.
-                            let members =
-                                Record::committee(new_height, roster.state, &staged_l2_signers)?;
-                            let roster = members.id;
-                            let body = if let Some(s) = &e.signing {
-                                let QueuedThresholdSyscall::ThresholdX509Sign { tbs_der, .. } =
-                                    &call
-                                else {
-                                    return Err("wrong batch type".into());
-                                };
-                                let tbs = crl_tbs.as_deref().unwrap_or(tbs_der.as_slice());
-                                let pk: &[u8; PK_BYTES] = committee
-                                    .ok_or("missing committee")?
-                                    .public_key_bytes
-                                    .as_slice()
-                                    .try_into()
-                                    .map_err(|_| "bad signing key")?;
-                                let mu = ByteArray::new(compute_mu(
-                                    &compute_tr(pk),
-                                    tbs,
-                                    call.signing_context(),
-                                ));
-                                EvidenceRecord::Batch {
-                                    signing: s.clone(),
-                                    roster,
-                                    mu,
+                                if is_filtering_cmd {
+                                    if let (
+                                        QueuedThresholdSyscall::VetKdDerive {
+                                            enforced_scope,
+                                            identity,
+                                            tpk,
+                                            ..
+                                        },
+                                        ThresholdSyscallReceipt::VetKdDerived {
+                                            aggregated_share, ..
+                                        },
+                                    ) = (&call, &rec)
+                                    {
+                                        let master = self.vetkd_mpk.for_epoch(
+                                            staged_committee_epochs
+                                                .get(&ThresholdKeySlot::VetKd)
+                                                .ok_or("missing vetKD epoch")?,
+                                        )?;
+                                        let b_round = e.beacon_round.or_else(|| {
+                                            (identity
+                                                == crate::pq_vetkd::DEFAULT_STRONG_BEACON_IDENTITY)
+                                                .then(|| {
+                                                    parse_chain_beacon_round_scope(
+                                                        &self.chain_id,
+                                                        enforced_scope,
+                                                    )
+                                                })
+                                                .flatten()
+                                        });
+                                        if let Some(round) = b_round {
+                                            if block_submitted_beacon_rounds.contains(&round) {
+                                                return Err("DEFER:BEACON_SEED_IN_DELIVERY_BLOCK".into());
+                                            }
+                                            let (expected_tpk, pub_tsk) =
+                                                crate::pq_vetkd::derive_public_transport_keypair(
+                                                    &self.chain_id,
+                                                    enforced_scope,
+                                                    identity,
+                                                );
+                                            if *tpk != expected_tpk {
+                                                return Err("STRONG_BEACON_TPK_MISMATCH".into());
+                                            }
+                                            crate::pq_vetkd::client_recover_and_verify_identity_key(
+                                                &master,
+                                                &pub_tsk,
+                                                enforced_scope,
+                                                identity,
+                                                aggregated_share,
+                                            )?;
+                                        } else if parse_chain_timelock_utc_scope(
+                                            &self.chain_id,
+                                            enforced_scope,
+                                        )
+                                        .is_some()
+                                            && (identity.is_empty()
+                                                || identity
+                                                    == crate::pq_vetkd::DEFAULT_PUBLIC_TIMELOCK_IDENTITY)
+                                        {
+                                            let (pub_tpk, pub_tsk) =
+                                                crate::pq_vetkd::derive_public_transport_keypair(
+                                                    &self.chain_id,
+                                                    enforced_scope,
+                                                    identity,
+                                                );
+                                            if *tpk == pub_tpk {
+                                                let sk_tl = crate::pq_vetkd::client_recover_and_verify_identity_key(
+                                                    &master,
+                                                    &pub_tsk,
+                                                    enforced_scope,
+                                                    identity,
+                                                    aggregated_share,
+                                                )?;
+                                                sk_tl.to_compact_cbor_bytes()?;
+                                            }
+                                        }
+                                    }
                                 }
+                                cmd_result = Some(Ok(rec));
                             } else {
-                                let derivation = e.derivation.clone().ok_or("missing decision")?;
-                                let input_digest =
-                                    crate::pq_vetkd::protocol::ShareInput::from_call(
-                                        &call,
-                                        &derivation,
-                                    )?
-                                    .digest()?;
-                                EvidenceRecord::Derivation {
-                                    derivation,
-                                    input_digest,
-                                    roster,
+                                if is_filtering_cmd
+                                    && stage1_new_vetkd_count > 0
+                                    && (accounting.master.retired
+                                        || accounting
+                                            .master
+                                            .used
+                                            .saturating_add(stage1_new_vetkd_count)
+                                            > accounting.master.limit)
+                                {
+                                    return Err("DEFER:MASTER_HEADROOM_RESERVED".into());
                                 }
-                            };
-                            for entry in [members, Record::new(new_height, body)?] {
-                                tx_dirty.threshold_history.insert(entry.id);
-                                staged_history.put(entry);
+                                if e.current().is_some()
+                                    && !matches!(action, Action::LockSigningBatch { .. })
+                                {
+                                    let members = Record::committee(
+                                        new_height,
+                                        roster.state,
+                                        &staged_l2_signers,
+                                    )?;
+                                    let roster = members.id;
+                                    let body = if let Some(s) = &e.signing {
+                                        let QueuedThresholdSyscall::ThresholdX509Sign {
+                                            tbs_der, ..
+                                        } = &call
+                                        else {
+                                            return Err("wrong batch type".into());
+                                        };
+                                        let tbs = crl_tbs.as_deref().unwrap_or(tbs_der.as_slice());
+                                        let pk: &[u8; PK_BYTES] = committee
+                                            .ok_or("missing committee")?
+                                            .public_key_bytes
+                                            .as_slice()
+                                            .try_into()
+                                            .map_err(|_| "bad signing key")?;
+                                        let mu = ByteArray::new(compute_mu(
+                                            &compute_tr(pk),
+                                            tbs,
+                                            call.signing_context(),
+                                        ));
+                                        EvidenceRecord::Batch {
+                                            signing: s.clone(),
+                                            roster,
+                                            mu,
+                                        }
+                                    } else {
+                                        let derivation =
+                                            e.derivation.clone().ok_or("missing decision")?;
+                                        let input_digest =
+                                            crate::pq_vetkd::protocol::ShareInput::from_call(
+                                                &call,
+                                                &derivation,
+                                            )?
+                                            .digest()?;
+                                        EvidenceRecord::Derivation {
+                                            derivation,
+                                            input_digest,
+                                            roster,
+                                        }
+                                    };
+                                    for entry in [members, Record::new(new_height, body)?] {
+                                        cmd_dirty.threshold_history.insert(entry.id);
+                                        staged_history.put(entry);
+                                    }
+                                }
+                            }
+                            Ok(cmd_result)
+                        })();
+                        match cmd_res {
+                            Ok(r_opt) => {
+                                if is_filtering_cmd {
+                                    staged_smt.commit_savepoint();
+                                    staged_identities.commit_savepoint();
+                                    accepted_threshold_cmds.push(cmd_obj.take().unwrap());
+                                }
+                                tx_dirty.extend(cmd_dirty);
+                                result = r_opt;
+                            }
+                            Err(err) => {
+                                if let Some((prev_e, prev_acc, prev_hist)) = saved_cmd_state {
+                                    staged_smt.rollback_savepoint();
+                                    staged_identities.rollback_savepoint();
+                                    e = prev_e;
+                                    accounting = prev_acc;
+                                    staged_history = prev_hist;
+                                    let dropped = cmd_obj.take().unwrap();
+                                    if let Some(ref mut fc) = filter_ctx {
+                                        if err.starts_with("DEFER:") {
+                                            fc.deferred_threshold_keys.push(dropped.pool_key());
+                                        } else {
+                                            fc.stale_threshold_keys.push(dropped.pool_key());
+                                        }
+                                    }
+                                } else {
+                                    return Err(err);
+                                }
                             }
                         }
                     }
@@ -11296,7 +12461,7 @@ impl QuantumTrustChain {
                         result = Some(Err("MASTER_EXHAUSTED".to_string()));
                     }
                 }
-                if invalid && cmd.is_some() || new_height > until && cmd.is_some() {
+                if invalid && cmd_obj.is_some() || new_height > until && cmd_obj.is_some() {
                     return Err("command for stale or revoked order".into());
                 }
                 if let Some(rec) = result {
@@ -11313,55 +12478,102 @@ impl QuantumTrustChain {
                 }
             }
             for tag in 1..=3 {
-                let Some(action) = commands.remove(&(0, tag)) else {
+                let Some(full_cmd) = commands.remove(&(0, tag)) else {
                     continue;
                 };
-                let Action::AuthorizeCommitteeSelfTest { grant } = action else {
-                    return Err("invalid self-test command".into());
-                };
-                let slot = grant.target.slot;
-                if self.pending_syscalls.iter().any(|q| {
-                    q.execution()
-                        .filter(|e| new_height <= e.context.expires_at_height)
-                        .and_then(|e| e.self_test.as_ref())
-                        .is_some_and(|t| t.slot == slot)
-                }) {
-                    return Err("test already pending".into());
+                let is_filtering_cmd = filter_ctx.is_some();
+                let prev_grant_state = is_filtering_cmd.then(|| {
+                    (
+                        staged_next_call_id,
+                        accounting.clone(),
+                        newly_queued_syscalls.len(),
+                    )
+                });
+                let grant_res: Result<u64, String> = (|| {
+                    let Action::AuthorizeCommitteeSelfTest { grant } = &full_cmd.action else {
+                        return Err("invalid self-test command".into());
+                    };
+                    let slot = grant.target.slot;
+                    if self.pending_syscalls.iter().any(|q| {
+                        q.execution()
+                            .filter(|e| new_height <= e.context.expires_at_height)
+                            .and_then(|e| e.self_test.as_ref())
+                            .is_some_and(|t| t.slot == slot)
+                    }) {
+                        return Err("test already pending".into());
+                    }
+                    let state = staged_committee_epochs
+                        .get(&slot)
+                        .ok_or("missing self-test slot")?;
+                    if self.committee_epochs.get(&slot) != Some(state) {
+                        return Err("test target must be finalized".into());
+                    }
+                    let target =
+                        crate::threshold::candidate(state, grant.target.rotation, new_height)?;
+                    if target.members.values().any(|a| {
+                        staged_accounts
+                            .get(a)
+                            .is_none_or(|x| x.locked_bond_uqtn < MIN_L2_SIGNER_BOND_UQTN)
+                    }) {
+                        return Err("ineligible self-test committee".into());
+                    }
+                    let test_regs = member_registrations_raw(
+                        state.members.values().chain(target.members.values()),
+                        &staged_l2_signers,
+                    );
+                    grant.verify_with_mode(
+                        &self.chain_id,
+                        new_height,
+                        &accounting,
+                        state,
+                        &test_regs,
+                        &self.vetkd_mpk,
+                        witness_free_replay,
+                    )?;
+                    let id = allocate_call_id(&mut staged_next_call_id)?;
+                    newly_queued_syscalls.push(grant.enqueue(
+                        &self.chain_id,
+                        new_height,
+                        id,
+                        &mut accounting,
+                    )?);
+                    if is_filtering_cmd
+                        && stage1_new_vetkd_count > 0
+                        && (accounting.master.retired
+                            || accounting
+                                .master
+                                .used
+                                .saturating_add(stage1_new_vetkd_count)
+                                > accounting.master.limit)
+                    {
+                        return Err("DEFER:MASTER_HEADROOM_RESERVED".into());
+                    }
+                    Ok(id)
+                })();
+                match grant_res {
+                    Ok(id) => {
+                        tx_dirty.syscalls.insert(id);
+                        if is_filtering_cmd {
+                            accepted_threshold_cmds.push(full_cmd);
+                        }
+                    }
+                    Err(err) => {
+                        if let Some((prev_id, prev_acc, prev_len)) = prev_grant_state {
+                            staged_next_call_id = prev_id;
+                            accounting = prev_acc;
+                            newly_queued_syscalls.truncate(prev_len);
+                            if let Some(ref mut fc) = filter_ctx {
+                                if err.starts_with("DEFER:") {
+                                    fc.deferred_threshold_keys.push(full_cmd.pool_key());
+                                } else {
+                                    fc.stale_threshold_keys.push(full_cmd.pool_key());
+                                }
+                            }
+                        } else {
+                            return Err(err);
+                        }
+                    }
                 }
-                let state = staged_committee_epochs
-                    .get(&slot)
-                    .ok_or("missing self-test slot")?;
-                if self.committee_epochs.get(&slot) != Some(state) {
-                    return Err("test target must be finalized".into());
-                }
-                let target = crate::threshold::candidate(state, grant.target.rotation, new_height)?;
-                if target.members.values().any(|a| {
-                    staged_accounts
-                        .get(a)
-                        .is_none_or(|x| x.locked_bond_uqtn < MIN_L2_SIGNER_BOND_UQTN)
-                }) {
-                    return Err("ineligible self-test committee".into());
-                }
-                let test_regs = member_registrations_raw(
-                    state.members.values().chain(target.members.values()),
-                    &staged_l2_signers,
-                );
-                grant.verify(
-                    &self.chain_id,
-                    new_height,
-                    &accounting,
-                    state,
-                    &test_regs,
-                    &self.vetkd_mpk,
-                )?;
-                let id = allocate_call_id(&mut staged_next_call_id)?;
-                newly_queued_syscalls.push(grant.enqueue(
-                    &self.chain_id,
-                    new_height,
-                    id,
-                    &mut accounting,
-                )?);
-                tx_dirty.syscalls.insert(id);
             }
             accounting.spent_bundles.retain(|(tag, _, epoch), _| {
                 staged_committee_epochs
@@ -11369,7 +12581,18 @@ impl QuantumTrustChain {
                     .any(|s| s.key_slot.tag_byte() == *tag && *epoch >= s.epoch)
             });
             if !commands.is_empty() {
-                return Err("unknown, terminal or unfinalized order".into());
+                if let Some(ref mut fc) = filter_ctx {
+                    for (k, _) in commands {
+                        fc.stale_threshold_keys.push(k);
+                    }
+                } else {
+                    return Err("unknown, terminal or unfinalized order".into());
+                }
+            }
+            if filter_ctx.is_some() {
+                for command in accepted_threshold_cmds {
+                    self.pending_system_ops.push(SystemOp::Threshold { command });
+                }
             }
             if newly_queued_syscalls
                 .iter()
@@ -13076,6 +14299,191 @@ impl DirtyStateTracker {
     }
 }
 
+/// Maximum in-flight sequential transactions per sender accepted at lock-free mempool admission.
+pub const MAX_MEMPOOL_NONCE_AHEAD: u64 = 64;
+
+/// Lock-free immutable account-credential & `dACME` snapshot backed by persistent
+/// [`rpds::RedBlackTreeMapSync`] (`RFC-004` §5.3).
+///
+/// Updated incrementally in `O(|StateDelta.accounts| log A)` on block finalization so RPC worker
+/// threads and `MicroBatchActor` verify `ML-DSA-65`, `ES256`, `RegisterAccount` PoP, and `dACME`
+/// replica attestations completely outside `Mutex<QtnConsensusState>`.
+#[derive(Clone, Debug)]
+pub struct ChainAuthSnapshot {
+    pub chain_id: String,
+    pub height: u64,
+    accounts: rpds::RedBlackTreeMapSync<AccountId, Arc<PasskeyAccountState>>,
+    dacme_attestor_pks: Arc<BTreeMap<NodeId, [u8; PK_BYTES]>>,
+}
+
+impl ChainAuthSnapshot {
+    pub fn from_chain(chain: &QuantumTrustChain) -> Self {
+        let mut accounts = rpds::RedBlackTreeMapSync::new_sync();
+        for (id, acct) in &chain.accounts {
+            accounts.insert_mut(*id, Arc::new(acct.clone()));
+        }
+        Self {
+            chain_id: chain.chain_id.clone(),
+            height: chain.height,
+            accounts,
+            dacme_attestor_pks: Arc::new(chain.dacme_attestor_pks.clone()),
+        }
+    }
+
+    /// Incrementally produces a new immutable `ChainAuthSnapshot` in `O(|delta.accounts| log A)`
+    /// without touching or locking any concurrent reader.
+    pub fn updated_with_delta(&self, delta: &StateDelta) -> Self {
+        let mut next = self.accounts.clone();
+        for (id, opt) in &delta.accounts {
+            match opt {
+                Some(acct) => next.insert_mut(*id, Arc::new(acct.clone())),
+                None => {
+                    next.remove_mut(id);
+                }
+            }
+        }
+        Self {
+            chain_id: self.chain_id.clone(),
+            height: delta.global_economics.height,
+            accounts: next,
+            dacme_attestor_pks: Arc::clone(&self.dacme_attestor_pks),
+        }
+    }
+
+    #[inline]
+    pub fn get_account(&self, id: &AccountId) -> Option<&PasskeyAccountState> {
+        self.accounts.get(id).map(Arc::as_ref)
+    }
+
+    /// Verifies Passkey `COSE_Sign1` auth, `pq_lock`, bounded pipelined nonce
+    /// (`acct.tx_nonce + 1 ..= acct.tx_nonce + MAX_MEMPOOL_NONCE_AHEAD`), `RegisterAccount` PoP,
+    /// and any attached `dACME` replica attestation signatures outside the consensus lock.
+    pub fn verify_mempool_tx_admission(&self, tx: &SignedPasskeyTx) -> Result<CosePasskeyAlg, String> {
+        let acct = self
+            .get_account(&tx.sender)
+            .ok_or_else(|| "unknown sender PasskeyAccount".to_string())?;
+        let min_nonce = acct
+            .tx_nonce
+            .checked_add(1)
+            .ok_or("account nonce overflow")?;
+        let max_nonce = acct.tx_nonce.saturating_add(MAX_MEMPOOL_NONCE_AHEAD);
+        if tx.nonce < min_nonce || tx.nonce > max_nonce {
+            return Err(format!(
+                "invalid tx nonce: expected in {}..={}, got {}",
+                min_nonce, max_nonce, tx.nonce
+            ));
+        }
+        let digest = tx.signing_digest();
+        let alg = QuantumTrustChain::verify_passkey_sig_against_account(
+            &self.chain_id,
+            acct,
+            tx,
+            &digest,
+        )?;
+        match &tx.payload {
+            SystemPrimitivePayload::RegisterAccount {
+                new_account_id,
+                initial_cred,
+                derivation_nonce,
+                initial_pop,
+                pq_lock,
+                ..
+            } => {
+                validate_passkey_credential(initial_cred)?;
+                verify_user_account_derivation(
+                    *new_account_id,
+                    initial_cred.alg,
+                    &initial_cred.public_key_bytes,
+                    *derivation_nonce,
+                )
+                .map_err(|e| e.to_string())?;
+                verify_account_registration_pop(
+                    &self.chain_id,
+                    *new_account_id,
+                    *derivation_nonce,
+                    initial_cred,
+                    *pq_lock,
+                    initial_pop,
+                )?;
+            }
+            SystemPrimitivePayload::DeriveVetKdIdentityKey {
+                dacme_attestations, ..
+            }
+            | SystemPrimitivePayload::RequestThresholdX509Cert {
+                dacme_attestations, ..
+            }
+            | SystemPrimitivePayload::RegisterMtcCert {
+                dacme_attestations, ..
+            } if !dacme_attestations.is_empty() => {
+                if dacme_attestations.len() > MAX_DACME_ATTESTATIONS_PER_TX {
+                    return Err(format!(
+                        "DACME_REJECTED: at most {} attestations per transaction",
+                        MAX_DACME_ATTESTATIONS_PER_TX
+                    ));
+                }
+                for att in dacme_attestations {
+                    if let Some(pk) = self.dacme_attestor_pks.get(&att.validator_id) {
+                        if !att.verify(pk) {
+                            return Err(format!(
+                                "DACME_REJECTED: invalid ML-DSA-65 signature on attestation from validator {}",
+                                att.validator_id
+                            ));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(alg)
+    }
+
+    /// Multi-core `Rayon` parallel pre-verification for transaction batches (`RFC-004` §5.3).
+    pub fn preverify_tx_batch_parallel(
+        &self,
+        txs: &[SignedPasskeyTx],
+    ) -> Vec<Result<CosePasskeyAlg, String>> {
+        if txs.len() < 4 {
+            return txs
+                .iter()
+                .map(|tx| self.verify_mempool_tx_admission(tx))
+                .collect();
+        }
+        txs.par_iter()
+            .map(|tx| self.verify_mempool_tx_admission(tx))
+            .collect()
+    }
+}
+
+struct PreverifiedStage1Input {
+    tx_digest: Hash256,
+    tx_sig_ok: Option<(u64, CosePasskeyAlg)>,
+    fee_preverified: Option<(Hash256, Option<(u64, CosePasskeyAlg)>)>,
+    reg_pop_ok: bool,
+    valid_dacme_digests: Option<BTreeSet<Hash256>>,
+    has_invalid_active_dacme_sig: bool,
+}
+
+struct Stage12FilterContext {
+    candidate_gateway_orders: Vec<crate::threshold::GatewayOrder>,
+    candidate_threshold_cmds: Vec<crate::threshold::Command>,
+    rejected_txs: Vec<(Hash256, AccountId, u64, u64, String)>,
+    rejected_order_digests: Vec<(Hash256, String)>,
+    stale_threshold_keys: Vec<(u64, u8)>,
+    deferred_threshold_keys: Vec<(u64, u8)>,
+}
+
+/// Result of single-pass speculative Simplex proposal filtering (`RFC-004` §5.2).
+pub struct SimplexProposalFilterOutcome {
+    pub prepared: PreparedSimplexBlock,
+    pub accepted_txs: Vec<SignedPasskeyTx>,
+    /// `(tx_digest, sender, tx_nonce, expected_nonce_at_attempt, error)`.
+    pub rejected_txs: Vec<(Hash256, AccountId, u64, u64, String)>,
+    pub rejected_order_digests: Vec<(Hash256, String)>,
+    pub stale_threshold_keys: Vec<(u64, u8)>,
+    pub deferred_threshold_keys: Vec<(u64, u8)>,
+    pub rejected_pre_sys_ops: Vec<SystemOp>,
+}
+
 /// Output of Phase-1 Simplex block execution (`prepare_simplex_block` / `prepare_replay_simplex_block`)
 /// carrying the unsealed block inputs and exact [`StateDelta`] ready for speculative `QtnStateDb`
 /// and `CtMmb` merkleization (`RFC-002 §4.1`).
@@ -13093,6 +14501,10 @@ pub struct PreparedSimplexBlock {
 impl PreparedSimplexBlock {
     pub fn state_delta(&self) -> &StateDelta {
         &self.delta
+    }
+
+    pub fn system_ops(&self) -> &[SystemOp] {
+        &self.system_ops
     }
 
     pub fn height(&self) -> u64 {
@@ -13117,14 +14529,8 @@ impl PreparedSimplexBlock {
         };
         let system_ops_root = compute_system_ops_root(&system_ops);
         let tx_digests = block_tx_digests(i.new_height, &i.txs, i.gateway_fee.as_ref());
-        let tx_merkle_root = hash_digest_list(b"QTN-TX-ROOT-V3|", &tx_digests);
-        let receipts_root = hash_digest_list(
-            b"QTN-RECEIPTS-ROOT-V3|",
-            &i.delivered_receipts
-                .iter()
-                .map(ThresholdSyscallReceipt::digest)
-                .collect::<Vec<_>>(),
-        );
+        let tx_merkle_root = compute_tx_subtree_root(&tx_digests);
+        let receipts_root = compute_receipts_subtree_root(&i.delivered_receipts);
         let view_round = self.simplex_view_round.unwrap_or(0);
         let st = &i.settlement;
         let pos_seal = ServiceStakedPosSeal {
@@ -13318,6 +14724,7 @@ struct SimplexScalarUndo {
     height: u64,
     last_block_timestamp_ms: u64,
     last_block_header_hash: Hash256,
+    header_log_frontier: MtcSingleLogFrontier,
     total_liquid_and_locked_supply_uqtn: u64,
     cumulative_burned_uqtn: u64,
     cumulative_slashed_uqtn: u64,
@@ -13528,6 +14935,7 @@ impl SimplexStateUndo {
         c.height = s.height;
         c.last_block_timestamp_ms = s.last_block_timestamp_ms;
         c.last_block_header_hash = s.last_block_header_hash;
+        c.header_log_frontier = s.header_log_frontier;
         c.total_liquid_and_locked_supply_uqtn = s.total_liquid_and_locked_supply_uqtn;
         c.cumulative_burned_uqtn = s.cumulative_burned_uqtn;
         c.cumulative_slashed_uqtn = s.cumulative_slashed_uqtn;
