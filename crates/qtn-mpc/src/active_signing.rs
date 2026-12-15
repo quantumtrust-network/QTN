@@ -28,6 +28,30 @@ use std::collections::VecDeque;
 type Word = Auth<Fq6>;
 
 const KOS_ROWS: usize = 128;
+
+/// Structured telemetry for online active-secure threshold signing (`S05`):
+/// tracks online wire bytes sent/received, interactive rounds, total MPC elapsed time,
+/// evaluated micro-batches, and first accepted slot position.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OnlineSignTelemetry {
+    pub bytes_sent: u64,
+    pub bytes_received: u64,
+    pub rounds: u32,
+    pub mpc_elapsed_us: u64,
+    pub evaluated_slots: usize,
+    pub accepted_slot: Option<usize>,
+}
+
+static LAST_ONLINE_SIGN_TELEMETRY: std::sync::Mutex<Option<OnlineSignTelemetry>> =
+    std::sync::Mutex::new(None);
+
+/// Returns the most recent [`OnlineSignTelemetry`] captured by [`check_batch`] (`S05`).
+pub fn last_online_sign_telemetry() -> Option<OnlineSignTelemetry> {
+    LAST_ONLINE_SIGN_TELEMETRY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
 const KOS_CARRY_BITS: usize = 22;
 const FQ6_OPEN_CHUNK: usize = 4_096; // 4,096 * 48 B = 196.6 KiB < 256 KiB transport packet cap
 
@@ -786,6 +810,10 @@ pub fn check_batch<T: MpcTransport>(
             slot_w1_polys.push(w1_decode(bytes));
         }
 
+        let t_start = std::time::Instant::now();
+        let bytes_sent_cell = std::cell::Cell::new(0u64);
+        let bytes_recv_cell = std::cell::Cell::new(0u64);
+        let rounds_cell = std::cell::Cell::new(0u32);
         let my_id = p.id;
         let ids = p.ids.clone();
         let f = p.f;
@@ -803,24 +831,34 @@ pub fn check_batch<T: MpcTransport>(
             0,
             |phase, mut per_peer| {
                 let mut out_vec = Vec::with_capacity(ids.len());
+                let mut sent_this_round = 0u64;
                 for &id in &ids {
-                    out_vec.push(Zeroizing::new(per_peer.remove(&id).unwrap_or_default()));
+                    let pkt = per_peer.remove(&id).unwrap_or_default();
+                    sent_this_round = sent_this_round.saturating_add(pkt.len() as u64);
+                    out_vec.push(Zeroizing::new(pkt));
                 }
+                bytes_sent_cell.set(bytes_sent_cell.get().saturating_add(sent_this_round));
+                rounds_cell.set(rounds_cell.get().saturating_add(1));
                 let incoming = p_cell.borrow_mut().exchange(Binary::DOMAIN, phase, out_vec)?;
+                let mut recv_this_round = 0u64;
                 let mut map = BTreeMap::new();
                 for (&id, pkt) in ids.iter().zip(incoming) {
+                    recv_this_round = recv_this_round.saturating_add(pkt.len() as u64);
                     map.insert(id, pkt);
                 }
+                bytes_recv_cell.set(bytes_recv_cell.get().saturating_add(recv_this_round));
                 Ok(map)
             },
         )?;
 
         const MICRO_BATCH: usize = 2;
         let mut winning_idx: Option<usize> = None;
+        let mut evaluated_slots = 0usize;
         let mut batch_start = 0usize;
         while batch_start < total_slots {
             let batch_end = (batch_start + MICRO_BATCH).min(total_slots);
             let batch_slots = batch_end - batch_start;
+            evaluated_slots += batch_slots;
             let z_wires = batch_slots * L * 256;
             let v_wires = batch_slots * K * 256;
             let mut words_fq = Zeroizing::new(Vec::with_capacity(z_wires + v_wires));
@@ -991,6 +1029,16 @@ pub fn check_batch<T: MpcTransport>(
         }
         let checks_root = Id::new(p_cell.borrow().transcript());
         drop(p_cell);
+        if let Ok(mut guard) = LAST_ONLINE_SIGN_TELEMETRY.lock() {
+            *guard = Some(OnlineSignTelemetry {
+                bytes_sent: bytes_sent_cell.get(),
+                bytes_received: bytes_recv_cell.get(),
+                rounds: rounds_cell.get(),
+                mpc_elapsed_us: t_start.elapsed().as_micros().min(u64::MAX as u128) as u64,
+                evaluated_slots,
+                accepted_slot: winning_idx.map(|i| d.batch.slot_indices[i] as usize),
+            });
+        }
 
         if let Some(win_i) = winning_idx {
             let mut win_z = Vec::new();

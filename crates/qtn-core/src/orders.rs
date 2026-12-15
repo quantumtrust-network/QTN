@@ -461,6 +461,7 @@ fn newer_revocation_changes_next_crl_but_preserves_frozen_snapshot() {
             updated_at_height: 1,
             expires_at_height: 80,
             status: CertLifecycleStatus::Active,
+            expires_at_unix_secs: 0,
         },
         1,
     );

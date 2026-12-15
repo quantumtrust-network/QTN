@@ -2286,6 +2286,7 @@ mod tests {
                         updated_at_height: 2,
                         expires_at_height: 300_002,
                         status: CertLifecycleStatus::Active,
+                        expires_at_unix_secs: 0,
                     };
                     let prep2 = chain
                         .prepare_simplex_block(
@@ -2422,6 +2423,7 @@ mod tests {
                         updated_at_height: 2,
                         expires_at_height: 300_002,
                         status: CertLifecycleStatus::Active,
+                        expires_at_unix_secs: 0,
                     };
                     let prep2 = chain
                         .prepare_simplex_block(
@@ -3764,6 +3766,7 @@ mod tests {
                                         updated_at_height: 1,
                                         expires_at_height: 1 + (7 * 86_400) / 2,
                                         status: CertLifecycleStatus::Active,
+                                        expires_at_unix_secs: 0,
                                     },
                                     owner: proposer,
                                 },
@@ -3782,6 +3785,7 @@ mod tests {
                                         updated_at_height: 1,
                                         expires_at_height: 1 + (30 * 86_400) / 2,
                                         status: CertLifecycleStatus::Active,
+                                        expires_at_unix_secs: 0,
                                     },
                                     owner: proposer,
                                 },
@@ -3842,6 +3846,7 @@ mod tests {
                                     updated_at_height: 2,
                                     expires_at_height: 2 + (7 * 86_400) / 2,
                                     status: CertLifecycleStatus::Active,
+                                    expires_at_unix_secs: 0,
                                 },
                                 owner: proposer,
                             }],

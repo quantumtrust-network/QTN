@@ -1616,7 +1616,28 @@ pub fn verify_logup_stark_with_config(
 
 /// Classifies *authenticated* LogUp STARK proof bytes for slashing evidence without ever
 /// turning a verifier/configuration fault into a false slashing verdict.
+#[allow(dead_code)]
 pub(crate) fn classify_logup_stark_mismatch(
+    expected_air_id: u8,
+    instances: &[(&dyn LogUpAirInstance, usize, &[Val])],
+    envelope_public_values: &[Val],
+    proof_bytes: &[u8],
+    max_proof_bytes: usize,
+) -> Result<bool, String> {
+    classify_logup_stark_mismatch_with_config(
+        verifier_stark_config(),
+        expected_air_id,
+        instances,
+        envelope_public_values,
+        proof_bytes,
+        max_proof_bytes,
+    )
+}
+
+/// Classifies *authenticated* LogUp STARK proof bytes under an explicit [`QtnStarkConfig`]
+/// (e.g. [`crate::stark_config::verifier_johnson_stark_config`], `R2-ZK-01`).
+pub(crate) fn classify_logup_stark_mismatch_with_config(
+    config: &QtnStarkConfig,
     expected_air_id: u8,
     instances: &[(&dyn LogUpAirInstance, usize, &[Val])],
     envelope_public_values: &[Val],
@@ -1640,7 +1661,13 @@ pub(crate) fn classify_logup_stark_mismatch(
     if proof_bytes.is_empty() || proof_bytes.len() > max_proof_bytes {
         return Ok(true);
     }
-    match verify_logup_stark(expected_air_id, instances, envelope_public_values, proof_bytes) {
+    match verify_logup_stark_with_config(
+        config,
+        expected_air_id,
+        instances,
+        envelope_public_values,
+        proof_bytes,
+    ) {
         Ok(()) => Ok(false),
         Err(_) => Ok(true),
     }

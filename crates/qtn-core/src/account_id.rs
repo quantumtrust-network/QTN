@@ -113,6 +113,8 @@ impl AccountId {
 
     /// Zero / null / burn blackhole address (`AAAAAAAAAAAAAAAAAAAAAA`).
     pub const ZERO: Self = Self::from_system_u32(0);
+    /// Minimum lexicographic `AccountId` (all zero bytes, useful for `BTreeMap` range bounds).
+    pub const MIN: Self = Self([0x00; ACCOUNT_ID_BYTES]);
     /// 40% L2 threshold signer reward pool (`AAAAAAAAAAAAAAAAAAAAAQ`), distributed pro rata to
     /// L2 signers' bonds via `crate::rewards`.
     pub const SIGNER_POOL: Self = Self::from_system_u32(1);

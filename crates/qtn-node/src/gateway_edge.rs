@@ -28,6 +28,10 @@ pub struct GatewayEdgeConfig {
     pub public_base_url: String,
     /// Upstream `qtn-validator` RPC `host:port` endpoints (or `http://host:port`).
     pub upstream_validators: Vec<String>,
+    /// Optional upstream ACME / PKI service (`host:port` or `http://host:port`, e.g., `qtn-core --serve`).
+    /// When set, all `/acme/*` and `/pki/*` routes are proxied cleanly to this upstream; when `None`,
+    /// `/acme/directory` returns HTTP 501 instead of advertising dead 404 issuance URLs (`M09`).
+    pub acme_upstream: Option<String>,
     pub upstream_timeout: Duration,
 }
 
@@ -233,7 +237,7 @@ fn forward_with_failover(
         match forward_http_once_with_headers(&upstreams[idx], method, path, content_type, body, left)
         {
             Ok(response)
-                if response.0 == 404
+                if (response.0 == 404 || response.0 == 425)
                     && method == "GET"
                     && (path.strip_prefix("/rpc/threshold/").is_some_and(|s| {
                         s.split('?')
@@ -242,8 +246,11 @@ fn forward_with_failover(
                     }) || path.starts_with("/rpc/threshold/finality/")
                         || path.starts_with("/rpc/block/")
                         || path.starts_with("/rpc/randomness/")
-                        || path.starts_with("/rpc/timelock/")) =>
+                        || path.starts_with("/rpc/timelock/")
+                        || path.starts_with("/rpc/tsa/")) =>
             {
+                // Fall through across validators when an older/lagging replica reports 404 or
+                // 425 Too Early (`B23`), returning it only if no fresher validator answers 200.
                 missing = Some(response)
             }
             Ok((status, reason, ct, cc, ra, resp_body)) if status < 500 => {
@@ -279,6 +286,11 @@ pub fn spawn_gateway_edge_server(config: GatewayEdgeConfig) -> Result<GatewayEdg
         .iter()
         .map(|u| normalize_host_port(u))
         .collect();
+    let acme_upstream = config
+        .acme_upstream
+        .as_deref()
+        .map(normalize_host_port)
+        .filter(|s| !s.is_empty());
     let public_base_url = if config.public_base_url.trim().is_empty() {
         format!("http://{local_addr}")
     } else {
@@ -296,6 +308,7 @@ pub fn spawn_gateway_edge_server(config: GatewayEdgeConfig) -> Result<GatewayEdg
                 req,
                 &public_base_url,
                 &upstreams,
+                acme_upstream.as_deref(),
                 &rr_cursor,
                 timeout,
             )
@@ -309,11 +322,161 @@ pub fn spawn_gateway_edge_server(config: GatewayEdgeConfig) -> Result<GatewayEdg
     })
 }
 
+fn proxy_to_acme_upstream(
+    stream: &mut TcpStream,
+    acme_host: &str,
+    method: &str,
+    path_and_query: &str,
+    content_type: &str,
+    body: &[u8],
+    timeout: Duration,
+) {
+    let Ok(mut addrs) = acme_host.to_socket_addrs() else {
+        write_json(
+            stream,
+            502,
+            "Bad Gateway",
+            json!({ "error": format!("resolve ACME upstream '{acme_host}' failed") }),
+        );
+        return;
+    };
+    let Some(addr) = addrs.next() else {
+        write_json(
+            stream,
+            502,
+            "Bad Gateway",
+            json!({ "error": format!("no address for ACME upstream '{acme_host}'") }),
+        );
+        return;
+    };
+    let mut conn = match TcpStream::connect_timeout(&addr, timeout) {
+        Ok(c) => c,
+        Err(e) => {
+            write_json(
+                stream,
+                502,
+                "Bad Gateway",
+                json!({ "error": format!("connect ACME upstream {acme_host}: {e}") }),
+            );
+            return;
+        }
+    };
+    let _ = conn.set_read_timeout(Some(timeout));
+    let _ = conn.set_write_timeout(Some(timeout));
+    let mut req_buf = format!(
+        "{method} {path_and_query} HTTP/1.1\r\nHost: {acme_host}\r\nConnection: close\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    if !content_type.is_empty() {
+        req_buf.push_str(&format!("Content-Type: {content_type}\r\n"));
+    }
+    req_buf.push_str("\r\n");
+    if conn.write_all(req_buf.as_bytes()).is_err() || (!body.is_empty() && conn.write_all(body).is_err()) {
+        write_json(
+            stream,
+            502,
+            "Bad Gateway",
+            json!({ "error": "write to ACME upstream failed" }),
+        );
+        return;
+    }
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let limit = 16 * 1024 * 1024 + 16 * 1024;
+    loop {
+        match conn.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if raw.len().saturating_add(n) > limit {
+                    write_json(
+                        stream,
+                        502,
+                        "Bad Gateway",
+                        json!({ "error": "ACME upstream response exceeded size bound" }),
+                    );
+                    return;
+                }
+                raw.extend_from_slice(&chunk[..n]);
+            }
+            Err(_) => {
+                write_json(
+                    stream,
+                    502,
+                    "Bad Gateway",
+                    json!({ "error": "read from ACME upstream failed" }),
+                );
+                return;
+            }
+        }
+    }
+    let Some(header_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        write_json(
+            stream,
+            502,
+            "Bad Gateway",
+            json!({ "error": "malformed ACME upstream HTTP response" }),
+        );
+        return;
+    };
+    let Ok(head_str) = std::str::from_utf8(&raw[..header_end]) else {
+        write_json(
+            stream,
+            502,
+            "Bad Gateway",
+            json!({ "error": "non-UTF8 ACME upstream headers" }),
+        );
+        return;
+    };
+    let mut lines = head_str.split("\r\n");
+    let Some(status_line) = lines.next() else {
+        write_json(stream, 502, "Bad Gateway", json!({ "error": "missing status line" }));
+        return;
+    };
+    let mut parts = status_line.splitn(3, ' ');
+    let _ = parts.next();
+    let status_code = parts.next().and_then(|s| s.parse::<u16>().ok()).unwrap_or(502);
+    let reason = parts.next().unwrap_or("OK");
+    let mut resp_ct = "application/json".to_string();
+    let mut extra_headers: Vec<(String, String)> = Vec::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let kn = k.trim();
+            let vn = v.trim();
+            if kn.eq_ignore_ascii_case("content-type") {
+                resp_ct = vn.to_string();
+            } else if kn.eq_ignore_ascii_case("replay-nonce")
+                || kn.eq_ignore_ascii_case("location")
+                || kn.eq_ignore_ascii_case("link")
+                || kn.eq_ignore_ascii_case("retry-after")
+                || kn.eq_ignore_ascii_case("cache-control")
+                || kn.eq_ignore_ascii_case("vary")
+            {
+                extra_headers.push((kn.to_string(), vn.to_string()));
+            }
+        }
+    }
+    let body_slice = &raw[header_end + 4..];
+    let mut head = format!(
+        "HTTP/1.1 {status_code} {reason}\r\nContent-Type: {resp_ct}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        body_slice.len()
+    );
+    for (k, v) in &extra_headers {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head.push_str("\r\n");
+    let _ = stream.write_all(head.as_bytes());
+    if !body_slice.is_empty() {
+        let _ = stream.write_all(body_slice);
+    }
+    let _ = stream.flush();
+}
+
 fn handle_gateway_connection(
     stream: &mut TcpStream,
     req: SimpleHttpRequest,
     public_base_url: &str,
     upstreams: &[String],
+    acme_upstream: Option<&str>,
     rr_cursor: &AtomicUsize,
     timeout: Duration,
 ) {
@@ -330,6 +493,7 @@ fn handle_gateway_connection(
                     "stateless": true,
                     "holds_private_keys": false,
                     "upstream_validators": upstreams,
+                    "acme_upstream_configured": acme_upstream.is_some(),
                 }),
             );
         }
@@ -364,25 +528,52 @@ fn handle_gateway_connection(
                 }),
             );
         }
-        ("GET", "/acme/directory") => {
-            write_json(
+        ("GET", p) if p.starts_with("/pki/tsa/timestamp/") || p.starts_with("/chain/tsa/") => {
+            // `B11` / `R2-TB-06`: Multi-host PQ TSA proof lookup directly from L1 validators.
+            let digest_hex = p
+                .strip_prefix("/pki/tsa/timestamp/")
+                .or_else(|| p.strip_prefix("/chain/tsa/"))
+                .unwrap_or("");
+            let upstream_path = append_query(format!("/rpc/tsa/{digest_hex}"), &req.query);
+            proxy_to_validators(
                 stream,
-                200,
-                "OK",
-                json!({
-                    "newNonce": format!("{public_base_url}/acme/new-nonce"),
-                    "newAccount": format!("{public_base_url}/acme/new-account"),
-                    "newOrder": format!("{public_base_url}/acme/new-order"),
-                    "revokeCert": format!("{public_base_url}/acme/revoke-cert"),
-                    "keyChange": format!("{public_base_url}/acme/key-change"),
-                    "meta": {
-                        "version": env!("CARGO_PKG_VERSION"),
-                        "architecture": "stateless-edge-proxy",
-                        "holdsPrivateKeys": false,
-                        "externalAccountRequired": false
-                    }
-                }),
+                upstreams,
+                rr_cursor,
+                "GET",
+                &upstream_path,
+                "",
+                &[],
+                timeout,
             );
+        }
+        (_, p) if p.starts_with("/acme/") || p.starts_with("/pki/") => {
+            // Proxy ACME & PKI routes to the configured `--acme-upstream` service (`M09`).
+            // When no ACME backend is configured, fail honestly with 501 instead of advertising
+            // dead 404 directory URLs.
+            if let Some(acme_host) = acme_upstream {
+                let target = append_query(p.to_string(), &req.query);
+                proxy_to_acme_upstream(
+                    stream,
+                    acme_host,
+                    &req.method,
+                    &target,
+                    &req.content_type,
+                    &req.body,
+                    timeout,
+                );
+            } else {
+                write_json(
+                    stream,
+                    501,
+                    "Not Implemented",
+                    json!({
+                        "error": "ACME_UPSTREAM_NOT_CONFIGURED",
+                        "message": "This stateless qtn-gateway serves Chain RPC and C2SP /mtc/* tiles; pass --acme-upstream <HOST:PORT> to enable RFC 8555 ACME issuance and revocation.",
+                        "publicBaseUrl": public_base_url,
+                        "servedPrefixes": ["/health", "/gateway/status", "/chain/*", "/mtc/*"],
+                    }),
+                );
+            }
         }
         ("GET", "/chain/status") => proxy_to_validators(
             stream,
@@ -711,6 +902,7 @@ mod tests {
             bind_addr: "127.0.0.1:0".parse().unwrap(),
             public_base_url: "https://edge.qtn.test".into(),
             upstream_validators: vec![dead_port.to_string(), val_handle.local_addr.to_string()],
+            acme_upstream: None,
             upstream_timeout: Duration::from_secs(2),
         })
         .unwrap();

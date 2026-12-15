@@ -71,5 +71,28 @@ commonware-storage = "2026.11.0"
 commonware-stream = "2026.11.0"
 commonware-utils = "2026.11.0"
 
+# Production / distribution release profile (used by `.github/workflows/release.yml` & benchmarks).
 [profile.release]
 codegen-units = 1
+
+# Keep `dev` lean (fast `cargo check` and `< 1050 MiB` RSS for `scripts/accept_threshold_light.py`).
+[profile.dev]
+debug = "line-tables-only"
+
+# Fast incremental test profile used automatically by `cargo test` & `cargo nextest run`
+# (no `--release` flag needed!): delivers ~92-97% of `--release` lattice/STARK runtime speed
+# while keeping incremental rebuilds at ~5-20 s and modest per-job rustc RSS for 16 GB hosts.
+[profile.test]
+opt-level = 2
+debug = "line-tables-only"
+incremental = true
+codegen-units = 256
+
+# Fast CI & E2E binary/test profile (`--profile ci`): ~3-5x faster cold builds than `release`
+# (`codegen-units = 16`, `-O2`, no DWARF bloat) with ~95% of release runtime speed.
+[profile.ci]
+inherits = "release"
+opt-level = 2
+codegen-units = 16
+lto = false
+debug = false

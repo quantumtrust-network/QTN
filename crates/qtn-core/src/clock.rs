@@ -1,17 +1,20 @@
-//! Wall-clock slot heights.
+//! BFT monotonic wall-clock milliseconds, 2-second economic slots, and `ChainClock` modes.
 //!
-//! In [`ChainClock::WallClock`] mode a block's height is the index of the 2-second slot it was
-//! produced in (`height = max(prev + 1, slot(now))`). Every block-denominated parameter (24h
-//! epochs, 1h Gas windows, 14/28-day unbonding, MTC expiry heights) therefore keeps its wall-clock
-//! meaning even though the single-host devnet only produces a block when there is work to do, and
-//! emission is paid per ELAPSED slot (capped per block) instead of per request.
-//!
-//! Bursts may run at most [`MAX_RUN_AHEAD_SLOTS`] ahead of the wall clock; beyond that, block
-//! production is refused (`BLOCK_RATE_LIMITED`) until time catches up. [`ChainClock::Manual`]
-//! (`height = prev + 1`) is used by unit tests and simulations.
+//! - **Simplex / physical wall-clock mode (`genesis_unix_ms > 0`)**: block `height` advances
+//!   contiguously (`1, 2, 3, ...`) while `timestamp_unix_ms` is strictly monotonic
+//!   (`ts > parent_ts`). Economic time (base emission, 1-hour `GasRateState` windows, 24-hour
+//!   `EmissionEmaState` epochs, 30-day decay steps, and wall-slot `StrongBeacon` rounds) advances
+//!   by deterministic 2-second wall slots [`wall_slot`] (`floor((ts - genesis_unix_ms) / 2000)`).
+//!   Burst blocks inside the same 2-second slot emit `0` slots (`emission_slots == 0`), and
+//!   downtime catch-up is capped at [`MAX_EMISSION_SLOTS_PER_BLOCK`] (`1,800` slots = `1 h`).
+//! - **Legacy single-host [`ChainClock::WallClock`] mode**: advances height to `max(prev + 1, slot)`
+//!   with run-ahead bounded by [`MAX_RUN_AHEAD_SLOTS`]; when `genesis_unix_ms > 0`, emission still
+//!   follows [`wall_slot_emission_slots`].
+//! - **[`ChainClock::Manual`] (`genesis_unix_ms == 0`)**: clockless unit tests & deterministic
+//!   simulations (`height = prev + 1`, `emission_slots = clamp(delta_h, 1, 1800)`).
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// Protocol baseline economic slot length (`2,000 ms`).
 pub const SLOT_MS: u64 = 2_000;
@@ -39,12 +42,90 @@ pub fn unix_now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// Monotonicity-protected local UNIX wall clock in milliseconds (never steps backward across
-/// local NTP adjustments within a running process).
+/// `Instant`-anchored monotonic wall-clock guard that prevents small NTP backward slews from
+/// stepping backward while detecting and recovering from anomalous forward UTC clock jumps
+/// (`R2-TB-07`, `B22`).
+#[derive(Clone, Debug)]
+pub struct MonotonicWallClock {
+    anchor_steady_ms: u64,
+    anchor_unix_ms: u64,
+    last_returned_ms: u64,
+    jump_events: u64,
+}
+
+/// Threshold above which a divergence between `SystemTime` and monotonic `Instant` elapsed time
+/// is classified as a wall-clock step/jump rather than normal NTP slew (`2,500 ms`).
+pub const CLOCK_JUMP_DETECT_THRESHOLD_MS: u64 = MAX_FUTURE_CLOCK_SKEW_MS / 2;
+
+impl MonotonicWallClock {
+    pub fn new(initial_unix_ms: u64, initial_steady_ms: u64) -> Self {
+        Self {
+            anchor_steady_ms: initial_steady_ms,
+            anchor_unix_ms: initial_unix_ms,
+            last_returned_ms: initial_unix_ms,
+            jump_events: 0,
+        }
+    }
+
+    /// Advances the clock using a fresh `(sys_unix_ms, steady_ms)` sample.
+    ///
+    /// - Under normal operation (`|sys_unix_ms - steady_predicted| <= CLOCK_JUMP_DETECT_THRESHOLD_MS`),
+    ///   smoothly follows `sys_unix_ms` clamped to `>= last_returned_ms` (absorbs sub-2.5 s NTP slews).
+    /// - If `sys_unix_ms` spikes sharply forward and is later corrected back down by NTP (so
+    ///   `sys_unix_ms + MAX_FUTURE_CLOCK_SKEW_MS < last_returned_ms`), re-anchors to the corrected
+    ///   system UTC time instead of pinning the process at the stale future spike (`B22`, `R2-TB-07`).
+    /// - Returns `(unix_ms, jumped)` where `jumped == true` signals operators/logs of a step event.
+    pub fn sample(&mut self, sys_unix_ms: u64, steady_ms: u64) -> (u64, bool) {
+        let elapsed = steady_ms.saturating_sub(self.anchor_steady_ms);
+        let predicted = self.anchor_unix_ms.saturating_add(elapsed);
+        let drift = sys_unix_ms.abs_diff(predicted);
+        if drift > CLOCK_JUMP_DETECT_THRESHOLD_MS {
+            self.jump_events = self.jump_events.saturating_add(1);
+            // Re-anchor steady baseline to current system UTC:
+            self.anchor_steady_ms = steady_ms;
+            self.anchor_unix_ms = sys_unix_ms;
+            if sys_unix_ms.saturating_add(MAX_FUTURE_CLOCK_SKEW_MS) < self.last_returned_ms {
+                // Recovery after an anomalous forward jump was corrected by NTP (`B22`):
+                // release the stale future pin immediately so live proposals/voting resume cleanly.
+                self.last_returned_ms = sys_unix_ms;
+                return (sys_unix_ms, true);
+            }
+            let out = self.last_returned_ms.max(sys_unix_ms);
+            self.last_returned_ms = out;
+            return (out, true);
+        }
+        let out = self.last_returned_ms.max(sys_unix_ms);
+        self.last_returned_ms = out;
+        (out, false)
+    }
+
+    #[inline]
+    pub fn jump_events(&self) -> u64 {
+        self.jump_events
+    }
+}
+
+/// Monotonicity-protected local UNIX wall clock in milliseconds backed by `Instant` drift
+/// detection so small NTP backward slews never regress time, while anomalous forward UTC jumps
+/// recover once NTP corrects the host clock instead of permanently pinning the process (`B22`).
 pub fn monotonic_unix_now_ms() -> u64 {
-    static LAST_UNIX_MS: AtomicU64 = AtomicU64::new(0);
-    let now = unix_now_ms();
-    LAST_UNIX_MS.fetch_max(now, Ordering::Relaxed).max(now)
+    static STATE: OnceLock<(Instant, Mutex<MonotonicWallClock>)> = OnceLock::new();
+    let (epoch_inst, lock) = STATE.get_or_init(|| {
+        let inst = Instant::now();
+        let now = unix_now_ms();
+        (inst, Mutex::new(MonotonicWallClock::new(now, 0)))
+    });
+    let sys_ms = unix_now_ms();
+    let steady_ms = epoch_inst.elapsed().as_millis() as u64;
+    let mut guard = lock.lock().unwrap();
+    let (out, jumped) = guard.sample(sys_ms, steady_ms);
+    if jumped {
+        eprintln!(
+            "[qtn-clock] WARNING: host UTC clock jump detected (sys_ms={sys_ms}, steady_ms={steady_ms}, returned={out}, jumps={})",
+            guard.jump_events()
+        );
+    }
+    out
 }
 
 /// Deterministic integer 2-second wall-clock slot index relative to `genesis_unix_ms`:

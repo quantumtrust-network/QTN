@@ -222,8 +222,8 @@ fn weight<F: Scalar>(ids: &[u32], id: u32, x: u32) -> F {
     }
     num.mul(den.inv_public())
 }
-fn check_roster(ids: &[u32], f: usize) -> Result<(), String> {
-    if !(1..=8).contains(&f)
+pub fn check_roster(ids: &[u32], f: usize) -> Result<(), String> {
+    if !(1..=10).contains(&f)
         || ids.len() < 2 * f + 1
         || ids.len() > 3 * f + 1
         || ids[0] == 0

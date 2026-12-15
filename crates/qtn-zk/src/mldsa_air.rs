@@ -12,9 +12,9 @@
 use crate::field_ext::{Fq6, FQ6_NONRESIDUE};
 use crate::impl_logup_eval_methods;
 use crate::lookup_range::{
-    classify_logup_stark_mismatch, decompose_u26_bounded, extract_packed_challenge,
+    classify_logup_stark_mismatch_with_config, decompose_u26_bounded, extract_packed_challenge,
     finalize_perm_prefix_sums, pack_matrix_rows_wrap, poseidon2_16_denom, prove_logup_stark_v3,
-    prove_logup_stark_v3_with_config, verify_logup_stark, verify_logup_stark_v3,
+    prove_logup_stark_v3_with_config, verify_logup_stark_v3,
     verify_logup_stark_v3_with_config, verify_logup_stark_with_config, write_ext_to_base,
     LogUpAirInstance, LogUpConstraintFolder, PackedChallenge, PackedVal, Poseidon2KoalaSubAir,
     RANGE_MASK, RANGE_TABLE_ACTIVE_ROWS, RANGE_TABLE_LANES, RANGE_TABLE_SIZE,
@@ -1642,13 +1642,20 @@ pub fn prove_mldsa_linear_relation_with_id_johnson(
 }
 
 /// Proves an `ML-DSA-65` linear commitment statement and wraps it in canonical RFC 8949 CBOR
-/// [`ZkStarkProofV3`] bytes under `air_id`.
+/// [`ZkStarkProofV3`] bytes under `air_id` (using the 58-query Proven Johnson-Bound config for
+/// `AIR_ID_SIGN_AND_SHARE` / `AIR_ID_SIGN_DISPUTE` slashing paths, `R2-ZK-01`).
 pub fn prove_mldsa_linear_relation_with_id(
     air_id: u8,
     witnesses: &[MlDsaBlockWitness],
     statement: &MlDsaPublicStatement,
 ) -> Result<Vec<u8>, String> {
-    let env = prove_mldsa_linear_relation_v3(air_id, witnesses, statement)?;
+    let env = if air_id == AIR_ID_SIGN_AND_SHARE
+        || air_id == crate::stark_config::AIR_ID_SIGN_DISPUTE
+    {
+        prove_mldsa_linear_relation_v3_johnson(air_id, witnesses, statement)?
+    } else {
+        prove_mldsa_linear_relation_v3(air_id, witnesses, statement)?
+    };
     cbor2::to_canonical_vec(&env).map_err(|e| format!("ZK_PROOF_V3_CBOR_ENCODE: {e}"))
 }
 
@@ -1729,7 +1736,8 @@ pub fn verify_mldsa_linear_relation_with_id_johnson(
     )
 }
 
-/// Verifies a serialized [`ZkStarkProofV3`] proof for [`MlDsaKoalaAir`].
+/// Verifies a serialized [`ZkStarkProofV3`] proof for [`MlDsaKoalaAir`] (enforcing the 58-query
+/// Proven Johnson-Bound config for `AIR_ID_SIGN_AND_SHARE` / `AIR_ID_SIGN_DISPUTE`, `R2-ZK-01`).
 pub fn verify_mldsa_linear_relation_with_id(
     expected_air_id: u8,
     proof_bytes: &[u8],
@@ -1747,11 +1755,18 @@ pub fn verify_mldsa_linear_relation_with_id(
         (&air_main, h_main, &public_values),
         (&air_p2, h_p2, &[]),
     ];
-    verify_logup_stark(expected_air_id, &instances, &public_values, proof_bytes)
+    let cfg = if expected_air_id == AIR_ID_SIGN_AND_SHARE
+        || expected_air_id == crate::stark_config::AIR_ID_SIGN_DISPUTE
+    {
+        verifier_johnson_stark_config()
+    } else {
+        crate::stark_config::verifier_stark_config()
+    };
+    verify_logup_stark_with_config(cfg, expected_air_id, &instances, &public_values, proof_bytes)
 }
 
 /// Classifies authenticated proof bytes for [`MlDsaKoalaAir`] slashing evidence without false-slashing
-/// on verifier configuration faults.
+/// on verifier configuration faults (enforcing 58-query Proven Johnson Bound on slashing AIRs, `R2-ZK-01`).
 pub(crate) fn classify_mldsa_linear_relation_mismatch(
     expected_air_id: u8,
     proof_bytes: &[u8],
@@ -1770,7 +1785,15 @@ pub(crate) fn classify_mldsa_linear_relation_mismatch(
         (&air_main, h_main, &public_values),
         (&air_p2, h_p2, &[]),
     ];
-    classify_logup_stark_mismatch(
+    let cfg = if expected_air_id == AIR_ID_SIGN_AND_SHARE
+        || expected_air_id == crate::stark_config::AIR_ID_SIGN_DISPUTE
+    {
+        verifier_johnson_stark_config()
+    } else {
+        crate::stark_config::verifier_stark_config()
+    };
+    classify_logup_stark_mismatch_with_config(
+        cfg,
         expected_air_id,
         &instances,
         &public_values,

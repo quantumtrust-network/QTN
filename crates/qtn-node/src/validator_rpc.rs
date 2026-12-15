@@ -8,19 +8,21 @@
 use crate::consensus_node::{
     query_archive_blocking, ArchiveRequest, ArchiveSender, FinalizedBlockInfo, QtnConsensusState,
 };
-use crate::mldsa_scheme::MlDsa65PublicKey;
+use crate::mldsa_scheme::{MlDsa65Certificate, MlDsa65PublicKey};
 use crate::storage_engine::{
     AnchoredMmbProof, AnchoredMtcInclusionProof, AnchoredStateProof, CommitAnchor,
     QtnVerifiableStateProof, StoredBlockRecord,
 };
+use commonware_codec::Decode;
 use qtn_core::{
     account_id::AccountId,
     chain_kernel::SignedPasskeyTx,
+    light_client::compute_simplex_validator_set_digest,
     mtc_plants::{CertLifecycleStatus, MtcCaTrack},
     state_delta::{
         acct_state_key, beacon_round_state_key, cert_state_key, decode_acct_value,
         decode_cert_value, decode_state_db_entry, global_state_key, timelock_utc_state_key,
-        BeaconNamespaceEntry, DecodedStateEntry,
+        tsa_digest_state_key, BeaconNamespaceEntry, DecodedStateEntry,
     },
     time_util::unix_now_secs,
 };
@@ -501,6 +503,92 @@ fn attach_anchor_and_cert_fields(
     }
 }
 
+/// Attaches portable `simplex-mldsa65-v1` offline verification fields (sorted validator ML-DSA-65
+/// public keys, target `QtnSimplexBlock` CBOR, successor ancestry chain up to `certified_digest`,
+/// and decoded `(signerIndex, signatureHex)` pairs) so `qtn-core::light_client` / `qtn-cli` can
+/// verify multi-host randomness & TSA responses completely offline with zero `commonware-*` deps
+/// (`B10`, `B11`, `R2-TB-04`, `R2-TB-06`).
+fn attach_portable_simplex_proof_fields(
+    body: &mut serde_json::Value,
+    state: &Arc<Mutex<QtnConsensusState>>,
+    archive: Option<&ArchiveSender>,
+    target_height: u64,
+) {
+    let (chain_id, pks, info_opt, suffix_opt) = {
+        let st = state.lock().unwrap();
+        let cid = st.status_summary().chain_id;
+        let pks = st.validator_pks_sorted();
+        let info = st.finalized_info_at(target_height);
+        let suffix = info.as_ref().and_then(|i| {
+            st.finalized_ancestry_suffix(i.simplex_block.height, i.digest, i.certified_digest)
+        });
+        (cid, pks, info, suffix)
+    };
+    let Some(info) = info_opt
+        .or_else(|| query_archive_blocking(archive, |tx| ArchiveRequest::Info(target_height, tx)))
+    else {
+        return;
+    };
+    let mut suffix_blocks = match suffix_opt {
+        Some(s) => s,
+        None if info.digest == info.certified_digest => Vec::new(),
+        None => {
+            // Walk consecutive blocks from archive until `certified_digest` is reached (capped at 64).
+            let mut acc = Vec::new();
+            let mut h = info.simplex_block.height.saturating_add(1);
+            let mut reached = false;
+            for _ in 0..64 {
+                let Some(next) =
+                    query_archive_blocking(archive, |tx| ArchiveRequest::Info(h, tx))
+                else {
+                    break;
+                };
+                let d = next.digest;
+                acc.push(next.simplex_block);
+                if d == info.certified_digest {
+                    reached = true;
+                    break;
+                }
+                h = h.saturating_add(1);
+            }
+            if !reached {
+                return;
+            }
+            acc
+        }
+    };
+    let Ok(cert) = MlDsa65Certificate::decode_cfg(info.encoded_certificate.clone(), &pks.len())
+    else {
+        return;
+    };
+    let Ok(target_cbor) = cbor2::to_canonical_vec(&info.simplex_block) else {
+        return;
+    };
+    let ancestor_hex: Vec<String> = suffix_blocks
+        .drain(..)
+        .filter_map(|b| cbor2::to_canonical_vec(&b).ok().map(hex::encode))
+        .collect();
+    let mut sig_entries = Vec::with_capacity(cert.signatures.len());
+    for (signer, lazy_sig) in cert.signers.iter().zip(cert.signatures.iter()) {
+        let Some(sig) = lazy_sig.get() else {
+            return;
+        };
+        sig_entries.push(json!({
+            "signerIndex": usize::from(signer) as u64,
+            "signatureHex": hex::encode(sig.as_ref()),
+        }));
+    }
+    let pk_digest = compute_simplex_validator_set_digest(&pks);
+    let pk_hexes: Vec<String> = pks.iter().map(hex::encode).collect();
+    body["proofFormat"] = json!("simplex-mldsa65-v1");
+    body["chainId"] = json!(chain_id);
+    body["validatorPublicKeysHex"] = json!(pk_hexes);
+    body["consensusPkDigestHex"] = json!(hex::encode(pk_digest));
+    body["simplexBlockCborHex"] = json!(hex::encode(target_cbor));
+    body["ancestorChainCborHex"] = json!(ancestor_hex);
+    body["certificateSignatures"] = json!(sig_entries);
+}
+
 fn serialize_anchored_state_proof_json(anchored: &AnchoredStateProof) -> serde_json::Value {
     let proof_cbor_hex = cbor2::to_canonical_vec(&anchored.proof)
         .map(hex::encode)
@@ -615,6 +703,7 @@ fn handle_validator_rpc_connection(
                     "latest_strong_beacon_hex": hex::encode(summary.latest_strong_beacon),
                     "latest_strong_beacon_round": summary.latest_strong_beacon_round,
                     "beacon_window_blocks": summary.beacon_window_blocks,
+                    "beacon_window_slots": summary.beacon_window_slots,
                     "beacon_buffer_count": summary.beacon_buffer_count,
                     "total_supply_uqtn": summary.total_supply_uqtn,
                     "total_gas_supply": summary.total_gas_supply,
@@ -803,6 +892,10 @@ fn handle_validator_rpc_connection(
             }
             write_json(stream, 200, "OK", body);
         }
+        ("GET", "/rpc/threshold/pending") => {
+            let body = state.lock().unwrap().pending_threshold_orders_summary();
+            write_json(stream, 200, "OK", body);
+        }
         ("GET", p) if p.starts_with("/rpc/threshold/proofs/") => {
             let result = (|| -> Result<Vec<u8>, String> {
                 let (slot, id) = p["/rpc/threshold/proofs/".len()..]
@@ -930,43 +1023,44 @@ fn handle_validator_rpc_connection(
         }
         ("GET", "/rpc/randomness/latest") => {
             let state_key = global_state_key();
-            if let Some(anchored) =
+            // `B10`: Never fall back to a proof-less HTTP 200 when archive proof engine is unavailable.
+            let Some(anchored) =
                 query_archive_blocking(archive, |tx| ArchiveRequest::ProveState(state_key, tx))
-            {
-                let mut body = serialize_anchored_state_proof_json(&anchored);
-                body["beacon_kind"] = json!("latest");
-                if let QtnVerifiableStateProof::Inclusion { encoded_value, .. } = &anchored.proof {
-                    if let Ok(DecodedStateEntry::Global(g)) =
-                        decode_state_db_entry(&state_key, encoded_value.as_slice())
-                    {
-                        body["height"] = json!(g.height);
-                        body["timestamp_unix_ms"] = json!(g.last_block_timestamp_ms);
-                        body["fast_beacon_hex"] = json!(hex::encode(*g.fast_beacon));
-                        body["latest_strong_beacon_hex"] =
-                            json!(hex::encode(*g.latest_strong_beacon));
-                        body["strong_beacon_round"] = json!(g.latest_strong_beacon_round);
-                        body["beacon_window_blocks"] = json!(g.beacon_window_blocks);
-                    }
-                }
-                write_json(stream, 200, "OK", body);
-            } else {
-                let s = state.lock().unwrap().status_summary();
+            else {
                 write_json(
                     stream,
-                    200,
-                    "OK",
-                    json!({
-                        "beacon_kind": "latest",
-                        "chain_id": s.chain_id,
-                        "height": s.height,
-                        "timestamp_unix_ms": s.last_block_timestamp_ms,
-                        "fast_beacon_hex": hex::encode(s.fast_beacon),
-                        "latest_strong_beacon_hex": hex::encode(s.latest_strong_beacon),
-                        "strong_beacon_round": s.latest_strong_beacon_round,
-                        "beacon_window_blocks": s.beacon_window_blocks,
-                    }),
+                    503,
+                    "Service Unavailable",
+                    json!({ "error": "storage proof engine unavailable" }),
                 );
+                return;
+            };
+            let mut body = serialize_anchored_state_proof_json(&anchored);
+            body["beacon_kind"] = json!("latest");
+            body["beaconKind"] = json!("latest");
+            let mut proven_height = anchored.anchor.height;
+            if let QtnVerifiableStateProof::Inclusion { encoded_value, .. } = &anchored.proof {
+                if let Ok(DecodedStateEntry::Global(g)) =
+                    decode_state_db_entry(&state_key, encoded_value.as_slice())
+                {
+                    proven_height = g.height;
+                    body["height"] = json!(g.height);
+                    body["timestamp_unix_ms"] = json!(g.last_block_timestamp_ms);
+                    body["timestampUnixMs"] = json!(g.last_block_timestamp_ms);
+                    body["fast_beacon_hex"] = json!(hex::encode(*g.fast_beacon));
+                    body["fastBeaconHex"] = json!(hex::encode(*g.fast_beacon));
+                    body["latest_strong_beacon_hex"] =
+                        json!(hex::encode(*g.latest_strong_beacon));
+                    body["latestStrongBeaconHex"] =
+                        json!(hex::encode(*g.latest_strong_beacon));
+                    body["strong_beacon_round"] = json!(g.latest_strong_beacon_round);
+                    body["strongBeaconRound"] = json!(g.latest_strong_beacon_round);
+                    body["beacon_window_blocks"] = json!(g.beacon_window_blocks);
+                    body["beacon_window_slots"] = json!(g.beacon_window_slots);
+                }
             }
+            attach_portable_simplex_proof_fields(&mut body, state, archive, proven_height);
+            write_json(stream, 200, "OK", body);
         }
         ("GET", p) if p.starts_with("/rpc/randomness/round/") => {
             let raw_r = &p["/rpc/randomness/round/".len()..];
@@ -993,7 +1087,9 @@ fn handle_validator_rpc_connection(
             };
             let mut body = serialize_anchored_state_proof_json(&anchored);
             body["beacon_kind"] = json!("round");
+            body["beaconKind"] = json!("round");
             body["strong_beacon_round"] = json!(round);
+            body["strongBeaconRound"] = json!(round);
             if let QtnVerifiableStateProof::Inclusion { encoded_value, .. } = &anchored.proof {
                 if let Ok(DecodedStateEntry::BeaconEntry(BeaconNamespaceEntry::StrongBeacon {
                     strong_beacon,
@@ -1001,13 +1097,26 @@ fn handle_validator_rpc_connection(
                 {
                     body["target_height"] = json!(strong_beacon.target_height);
                     body["resolved_height"] = json!(strong_beacon.resolved_height);
+                    body["resolvedHeight"] = json!(strong_beacon.resolved_height);
                     body["resolved_timestamp_unix_ms"] =
                         json!(strong_beacon.resolved_timestamp_unix_ms);
+                    body["resolvedTimestampUnixMs"] =
+                        json!(strong_beacon.resolved_timestamp_unix_ms);
                     body["strong_beacon_hex"] = json!(hex::encode(*strong_beacon.beacon_output));
+                    body["strongBeaconHex"] = json!(hex::encode(*strong_beacon.beacon_output));
                     body["contributor_count"] = json!(strong_beacon.contributor_count);
+                    body["min_contributors"] = json!(strong_beacon.min_contributors);
+                    body["weak"] = json!(strong_beacon.weak);
+                    body["seed_set_root_hex"] = json!(hex::encode(*strong_beacon.seed_set_root));
                     body["slashed_count"] = json!(strong_beacon.slashed_contributors.len());
                     body["slashed_contributors"] = json!(strong_beacon.slashed_contributors);
                     body["sk_digest_hex"] = json!(hex::encode(*strong_beacon.sk_digest));
+                    attach_portable_simplex_proof_fields(
+                        &mut body,
+                        state,
+                        archive,
+                        strong_beacon.resolved_height,
+                    );
                     write_json(stream, 200, "OK", body);
                     return;
                 }
@@ -1041,11 +1150,68 @@ fn handle_validator_rpc_connection(
             };
             let mut body = finalized_block_json(&info);
             body["beacon_kind"] = json!("height");
+            body["beaconKind"] = json!("height");
+            body["timestampUnixMs"] = json!(info.simplex_block.timestamp_unix_ms);
             body["fast_beacon_hex"] = json!(hex::encode(*info.simplex_block.block_entropy));
+            body["fastBeaconHex"] = json!(hex::encode(*info.simplex_block.block_entropy));
+            body["latest_strong_beacon_hex"] =
+                json!(hex::encode(*info.simplex_block.latest_strong_beacon));
+            body["latestStrongBeaconHex"] =
+                json!(hex::encode(*info.simplex_block.latest_strong_beacon));
+            body["strong_beacon_round"] = json!(info.simplex_block.latest_strong_beacon_round);
+            body["strongBeaconRound"] = json!(info.simplex_block.latest_strong_beacon_round);
             body["randao_reveal_hex"] = json!(hex::encode(*info.simplex_block.randao_reveal));
             body["next_randao_commit_hex"] =
                 json!(hex::encode(*info.simplex_block.next_randao_commit));
+            attach_portable_simplex_proof_fields(&mut body, state, archive, height);
             write_json(stream, 200, "OK", body);
+        }
+        ("GET", p) if p.starts_with("/rpc/tsa/") => {
+            let raw_hex = &p["/rpc/tsa/".len()..];
+            let digest = match parse_hex_32(raw_hex, "digest") {
+                Ok(d) => d,
+                Err(e) => {
+                    write_json(stream, 400, "Bad Request", json!({ "error": e }));
+                    return;
+                }
+            };
+            let state_key = tsa_digest_state_key(&digest);
+            let Some(anchored) =
+                query_archive_blocking(archive, |tx| ArchiveRequest::ProveState(state_key, tx))
+            else {
+                write_json(
+                    stream,
+                    503,
+                    "Service Unavailable",
+                    json!({ "error": "storage proof engine unavailable" }),
+                );
+                return;
+            };
+            let mut body = serialize_anchored_state_proof_json(&anchored);
+            if let QtnVerifiableStateProof::Inclusion { encoded_value, .. } = &anchored.proof {
+                if let Ok(DecodedStateEntry::BeaconEntry(BeaconNamespaceEntry::TimestampAnchor {
+                    timestamp_anchor,
+                })) = decode_state_db_entry(&state_key, encoded_value.as_slice())
+                {
+                    body["status"] = json!("anchored");
+                    body["digestHex"] = json!(hex::encode(*timestamp_anchor.digest));
+                    body["submitter"] = json!(timestamp_anchor.submitter.to_string());
+                    body["anchoredHeight"] = json!(timestamp_anchor.anchored_height);
+                    body["anchoredTimestampUnixMs"] = json!(timestamp_anchor.timestamp_unix_ms);
+                    body["fastBeaconHex"] = json!(hex::encode(*timestamp_anchor.fast_beacon));
+                    body["latestStrongBeaconHex"] =
+                        json!(hex::encode(*timestamp_anchor.latest_strong_beacon));
+                    attach_portable_simplex_proof_fields(
+                        &mut body,
+                        state,
+                        archive,
+                        timestamp_anchor.anchored_height,
+                    );
+                    write_json(stream, 200, "OK", body);
+                    return;
+                }
+            }
+            write_json(stream, 404, "Not Found", body);
         }
         ("GET", p)
             if p.starts_with("/rpc/timelock/utc/") || p.starts_with("/rpc/timelock/") =>
@@ -1064,46 +1230,55 @@ fn handle_validator_rpc_connection(
                 return;
             };
             let state_key = timelock_utc_state_key(unlock_unix_secs);
-            if let Some(anchored) =
+            // `B23`: Distinguish archive outage (HTTP 503) from authenticated non-inclusion (425 / 404)!
+            let Some(anchored) =
                 query_archive_blocking(archive, |tx| ArchiveRequest::ProveState(state_key, tx))
-            {
-                if let QtnVerifiableStateProof::Inclusion { encoded_value, .. } = &anchored.proof {
-                    if let Ok(DecodedStateEntry::BeaconEntry(
-                        BeaconNamespaceEntry::PublicTimelockKey { timelock_key },
-                    )) = decode_state_db_entry(&state_key, encoded_value.as_slice())
-                    {
-                        if parse_query_str(&req.query, "format") == Some("cbor") {
-                            write_http_response_with_cache(
-                                stream,
-                                200,
-                                "OK",
-                                "application/cbor",
-                                Some("public, max-age=31536000, immutable"),
-                                &timelock_key.packed_sk_cbor,
-                            );
-                            return;
-                        }
-                        let mut body = serialize_anchored_state_proof_json(&anchored);
-                        body["status"] = json!("unlocked");
-                        body["unlock_unix_secs"] = json!(unlock_unix_secs);
-                        body["extracted_height"] = json!(timelock_key.resolved_height);
-                        body["extracted_timestamp_unix_ms"] =
-                            json!(timelock_key.resolved_timestamp_unix_ms);
-                        body["mpk_digest_hex"] = json!(hex::encode(*timelock_key.mpk_digest));
-                        body["packed_sk_bytes"] = json!(timelock_key.packed_sk_cbor.len());
-                        body["packed_sk_cbor_hex"] =
-                            json!(hex::encode(&timelock_key.packed_sk_cbor));
-                        let bytes = serde_json::to_vec(&body).unwrap_or_default();
+            else {
+                write_json(
+                    stream,
+                    503,
+                    "Service Unavailable",
+                    json!({ "error": "storage proof engine unavailable" }),
+                );
+                return;
+            };
+            if let QtnVerifiableStateProof::Inclusion { encoded_value, .. } = &anchored.proof {
+                if let Ok(DecodedStateEntry::BeaconEntry(
+                    BeaconNamespaceEntry::PublicTimelockKey { timelock_key },
+                )) = decode_state_db_entry(&state_key, encoded_value.as_slice())
+                {
+                    if parse_query_str(&req.query, "format") == Some("cbor") {
                         write_http_response_with_cache(
                             stream,
                             200,
                             "OK",
-                            "application/json",
+                            "application/cbor",
                             Some("public, max-age=31536000, immutable"),
-                            &bytes,
+                            &timelock_key.packed_sk_cbor,
                         );
                         return;
                     }
+                    let mut body = serialize_anchored_state_proof_json(&anchored);
+                    body["status"] = json!("unlocked");
+                    body["unlock_unix_secs"] = json!(unlock_unix_secs);
+                    body["extracted_height"] = json!(timelock_key.resolved_height);
+                    body["extracted_timestamp_unix_ms"] =
+                        json!(timelock_key.resolved_timestamp_unix_ms);
+                    body["mpk_digest_hex"] = json!(hex::encode(*timelock_key.mpk_digest));
+                    body["packed_sk_bytes"] = json!(timelock_key.packed_sk_cbor.len());
+                    body["packed_sk_cbor_hex"] =
+                        json!(hex::encode(&timelock_key.packed_sk_cbor));
+                    let bytes = serde_json::to_vec(&body).unwrap_or_default();
+                    // `B18`: Dynamic tip-anchored JSON proof uses short cache (immutable is only for raw CBOR key).
+                    write_http_response_with_cache(
+                        stream,
+                        200,
+                        "OK",
+                        "application/json",
+                        Some("public, max-age=60"),
+                        &bytes,
+                    );
+                    return;
                 }
             }
             let summary = state.lock().unwrap().status_summary();
@@ -1113,6 +1288,7 @@ fn handle_validator_rpc_connection(
                 let bytes = serde_json::to_vec(&json!({
                     "status": "locked",
                     "unlock_unix_secs": unlock_unix_secs,
+                    "finalized_height": summary.height,
                     "bft_timestamp_unix_ms": summary.last_block_timestamp_ms,
                     "retry_after_secs": unlock_unix_secs - bft_secs,
                 }))
@@ -1135,6 +1311,7 @@ fn handle_validator_rpc_connection(
                 json!({
                     "status": "awaiting_extraction",
                     "unlock_unix_secs": unlock_unix_secs,
+                    "finalized_height": summary.height,
                     "bft_timestamp_unix_ms": summary.last_block_timestamp_ms,
                 }),
             );
@@ -1276,6 +1453,75 @@ fn handle_validator_rpc_connection(
                         (404, "Not Found")
                     };
                     write_json(stream, code, reason, json!({ "error": e }));
+                }
+            }
+        }
+        ("POST", p) if p.starts_with("/rpc/mtc/") && p.ends_with("/publish-checkpoint") => {
+            // Multi-host MTC checkpoint + landmark durable publishing endpoint (`R2-MT-03`):
+            let track_slug = &p["/rpc/mtc/".len()..p.len() - "/publish-checkpoint".len()];
+            let track = match track_slug {
+                "track-a" => MtcCaTrack::TrackAPublicWebPki,
+                "track-b" => MtcCaTrack::TrackBSovereignAgent,
+                _ => {
+                    write_json(
+                        stream,
+                        400,
+                        "Bad Request",
+                        json!({ "error": format!("unknown MTC track '{track_slug}'") }),
+                    );
+                    return;
+                }
+            };
+            let cp: qtn_core::mtc_plants::tiled_log::MtcCheckpoint =
+                match cbor2::from_slice(&req.body) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        write_json(
+                            stream,
+                            400,
+                            "Bad Request",
+                            json!({ "error": format!("invalid CBOR MtcCheckpoint: {e}") }),
+                        );
+                        return;
+                    }
+                };
+            let allocate_landmark = req
+                .query
+                .split('&')
+                .any(|kv| kv.eq_ignore_ascii_case("landmark=1") || kv.eq_ignore_ascii_case("landmark=true"));
+            let now_unix = unix_now_secs().max(1);
+            let Some(res) = query_archive_blocking(archive, |tx| ArchiveRequest::PublishMtcCheckpoint {
+                track,
+                checkpoint: cp,
+                allocate_landmark,
+                now_unix,
+                reply: tx,
+            }) else {
+                write_json(
+                    stream,
+                    503,
+                    "Service Unavailable",
+                    json!({ "error": "MTC tiled log store unavailable" }),
+                );
+                return;
+            };
+            match res {
+                Ok(lm_opt) => {
+                    write_json(
+                        stream,
+                        200,
+                        "OK",
+                        json!({
+                            "published": true,
+                            "track": track.slug(),
+                            "landmarkAllocated": lm_opt.is_some(),
+                            "landmarkNumber": lm_opt.as_ref().map(|r| r.landmark_number),
+                            "landmarkTreeSize": lm_opt.as_ref().map(|r| r.tree_size),
+                        }),
+                    );
+                }
+                Err(e) => {
+                    write_json(stream, 422, "Unprocessable Entity", json!({ "error": e }));
                 }
             }
         }
@@ -1618,6 +1864,7 @@ mod tests {
             bind_addr: "127.0.0.1:0".parse().unwrap(),
             public_base_url: "https://edge.rpc-test.qtn".into(),
             upstream_validators: vec![rpc_addr.clone()],
+            acme_upstream: None,
             upstream_timeout: Duration::from_secs(2),
         })
         .unwrap();
@@ -1682,6 +1929,7 @@ mod tests {
                 updated_at_height: 1,
                 expires_at_height: 1 + (1_750_600_000 - 1_750_000_000 + 1) / 2,
                 status: CertLifecycleStatus::Active,
+                expires_at_unix_secs: 0,
             };
             let sys_ops = vec![SystemOp::AppendMtcLogEntry {
                 track: track_a,
@@ -1726,13 +1974,16 @@ mod tests {
                 proposer_account: val_acct,
                 height: 1,
                 timestamp_unix_ms: 1_750_000_002_000,
-                block_entropy: ByteArray::new([0x12; 32]),
+                block_entropy: ByteArray::new(blk1.block_entropy),
                 system_ops: sys_ops,
                 txs: vec![],
                 expected_block_state_root: ByteArray::new(blk1.block_state_root),
                 expected_header_hash: ByteArray::new(blk1.header_hash()),
                 randao_reveal: blk1.pos_seal.randao_reveal,
                 next_randao_commit: blk1.pos_seal.next_randao_commit,
+                latest_strong_beacon: ByteArray::new(chain.latest_strong_beacon),
+                latest_strong_beacon_round: chain.latest_strong_beacon_round,
+                settled_strong_beacon: None,
             };
             let sdigest1 = sblock1.digest();
             archive_tx
@@ -1792,13 +2043,16 @@ mod tests {
                 proposer_account: val_acct,
                 height: 2,
                 timestamp_unix_ms: 1_750_000_004_000,
-                block_entropy: ByteArray::new([0x34; 32]),
+                block_entropy: ByteArray::new(blk2.block_entropy),
                 system_ops: vec![],
                 txs: vec![],
                 expected_block_state_root: ByteArray::new(blk2.block_state_root),
                 expected_header_hash: ByteArray::new(blk2.header_hash()),
                 randao_reveal: blk2.pos_seal.randao_reveal,
                 next_randao_commit: blk2.pos_seal.next_randao_commit,
+                latest_strong_beacon: ByteArray::new(chain.latest_strong_beacon),
+                latest_strong_beacon_round: chain.latest_strong_beacon_round,
+                settled_strong_beacon: None,
             };
             let sdigest2 = sblock2.digest();
             archive_tx

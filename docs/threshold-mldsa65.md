@@ -90,7 +90,7 @@ Waiting for 4–5 network round-trips every time rejection sampling fails would 
 - Signers jointly pre-compute **bundles of 16 parallel nonce slots** (`SLOTS = 16`, zero-based indices `0..15`).
 - Each slot contains secret-shared, MAC-authenticated masks $y_m$ sampled uniformly across the exact 20-bit FIPS 204 interval $[-\gamma_1 + 1, \gamma_1]$, along with pre-computed high/low rounding helpers for $w = A \cdot y$.
 - Crucially, QuantumTrust applies **zero biased pre-filtering** on $w_0$ during preprocessing so the resulting signature distribution remains statistically faithful to FIPS 204.
-- Because each individual slot passes with ~19.6% probability, running 16 independent slots in parallel boosts the **single-bundle success rate to ~97%** ($1 - (1 - 0.196)^{16} \approx 96.9\%$). Almost every signature finishes on the very first bundle!
+- Because each individual slot passes with ~19.6% probability, running 16 independent slots in parallel boosts the **single-bundle rejection-sampling hit rate to ~97%** ($1 - (1 - 0.196)^{16} \approx 96.9\%$). Note that ~97% measures the mathematical acceptance rate of a 16-slot bundle — end-to-end WAN signing latency also includes the online active-MPC micro-batch conversion (`check_batch`) and finality settlement.
 
 ### Step 3: Crash-Safe WAL Tombstones (Defeating Trap 2)
 
@@ -110,7 +110,9 @@ Once the WAL tombstone is durable on disk:
   2. Low-bits rounding margin: $||r_{0,m}||_\infty < \gamma_2 - \beta$
   3. Hint norm bound: $||c \cdot t_0||_\infty < \gamma_2$
   4. Total hint weight: $\text{weight}(h_m) \le \omega = 55$
-- **Rejected slots never open.** Their partial values stay masked and are erased from RAM, leaking **zero bits** of boundary information.
+- **Honest-Majority Signing-Session Privacy Threshold & `t <= 15` Field Limit**: Inside each `t`-party online bit-sliced MPC session (`crates/qtn-core/src/bitsliced_mpc.rs`), the active-secure core comprises `2 f_s + 1` parties where $f_s = \lfloor (t - 1) / 2 \rfloor$. Consequently, **signing-session privacy holds against up to $f_s$ colluding core signers** (for example, up to `4` of `9` in the `9-of-13` ICA session or `5` of `11` in the `11-of-16` Root session — **not** `(t - 1)` dishonest-majority privacy). Because bit-sliced sharing operates over $\mathbb{F}_{2^4} \subset \mathbb{F}_{2^{128}}$, which has `15` non-zero evaluation points, active bit-sliced sessions support **`t <= 15`** (covering both `9-of-13` ICA and `11-of-16` Root; `t >= 16` requires an extension field).
+- **Independent CRL Signing Path**: Revocation list (`CRL`) issuance uses its own independent threshold path so a stalled or rejected leaf certificate order can never block emergency revocation signing.
+- **Rejected slots never open.** Before any opening, all parties execute post-commit `BBCG+19`/`BGIN19` `dZK` multiplication checks. Rejected slots stay masked and are erased from RAM, leaking **zero bits** of boundary information.
 - Only the **lowest-index passing slot** $m^* \in \{0..15\}$ is opened to assemble the winning $(c, z_{m^*}, h_{m^*})$ signature. If all 16 slots happen to reject (~3% probability), the ledger cleanly records a rejection receipt and moves to a fresh 16-slot bundle (up to a bounded renewal limit).
 - **Mandatory Release Gate**: Before returning the signature, the node runs an independent `fips204::ml_dsa_65::PublicKey::verify` check against the CA's public key. A malformed signature can never escape to a client or transparency log.
 
@@ -148,8 +150,8 @@ It doesn't need to — because QuantumTrust stratifies workloads across two comp
 | :--- | :--- | :--- |
 | **Signature Standard** | NIST FIPS 204 `ML-DSA-65` | `1,952 B` public key · `3,309 B` signature |
 | **Lattice Security (Core-SVP)** | `182.2 bits` classical / `165.4 bits` quantum | NIST Security Category 3 ($q = 8{,}380{,}417$, $K=6, L=5, \eta=4, \gamma_1=2^{19}$) |
-| **Committee Quorums** | Root `11-of-16` ($f=5$) · ICA `9-of-13` ($f=4$) | BFT honest-majority committees (`MIN_L2_SIGNER_BOND_UQTN = 100 QTN`, 28-day cooldown) |
-| **Bundle Parallelism** | `16` slots (`SLOTS = 16`, indices `0..15`) | ~19.6% unbiased per-slot hit rate $\rightarrow$ **~97% single-bundle hit rate** |
+| **Committee Quorums & MPC Privacy** | Root `11-of-16` ($f_s=5$) · ICA `9-of-13` ($f_s=4$) | BFT committees (`MIN_L2_SIGNER_BOND_UQTN = 100 QTN`, 28-day cooldown); bit-sliced MPC session privacy tolerates $f_s = \lfloor(t-1)/2\rfloor$ colluding core signers (`t <= 15` over $\mathbb{F}_{2^4}$) |
+| **Bundle Parallelism** | `16` slots (`SLOTS = 16`, indices `0..15`) | ~19.6% unbiased per-slot hit rate $\rightarrow$ **~97% single-bundle rejection-sampling hit rate** (distinct from WAN round-trip latency) |
 | **WAL Replay Protection** | `128-byte` fixed-frame `fsync` journal | Appended & synced before share release; retires incomplete slots on crash recovery |
 | **STARK Field & Hash** | `KoalaBear` ($2^{31}-2^{24}+1$, deg-5) + `Poseidon2` | `SignAndShareAir (B=2, n=13)` on M1 Pro (8 threads): `12.5 ms` trace · `1.49 s` full ZK prove · **`8.1 ms` verify** |
 
@@ -189,5 +191,5 @@ QuantumTrust documents its engineering maturity transparently (internal wire-pro
 1. **Two Execution Tiers Today**:
    - **Single-Host Devnet Simulator (`qtn-core --serve --dev-single-host-direct-sign --dev`)**: Requires explicit `--dev` acknowledgement and derives deterministic test keys from `genesis_seed` in one process for fast local ACME/CLI integration testing — *never for production custody*.
    - **Multi-Process Active-MPC Stack (`qtn-validator` + `qtn-signer`)**: Runs isolated RFC 9106 `Argon2id` (`64 MiB`) encrypted vaults (`--passphrase-file`), `128 B` WAL tombstones, and the unified honest-majority active-secure 128-way bit-sliced `GF(2^4) \subset GF(2^{128})` MPC engine (`bitsliced_mpc.rs` + `qtn-mpc`, with `BBCG+19`/`BGIN19` `dZK` multiplication checks before opening and zero-`z`-leakage `ZkSignDisputeProofV4` disputes).
-2. **Dual-Regime STARK Soundness (`ZK-01`)**: All slashing and resharing STARKs (`ZkSignDisputeProofV4`, `SignDisputeAir`, `ReshareDealAir`, `ReshareAccAir`) run at `58` FRI queries (`log_blowup = 4`, `16`-bit query PoW) achieving **`>= 128.6 bits` unconditional Proven Johnson-Bound** composite soundness (`>= 128.9 bits` under the conjectured proximity gap). Worker ceremony bindings (`Bind`, `SignAndShare`) run at `30` queries (`>= 128.8 bits` conjectured proximity gap, `76.0 bits` unconditional Johnson bound).
+2. **Per-Evidence Dual-Regime STARK Soundness (`ZK-01`)**: Slashing and resharing STARKs (`ZkSignDisputeProofV4`, `SignDisputeAir`, `ReshareDealAir`, `ReshareAccAir`, and dispute-only `VetKdExtractShareAir`) run at `58` FRI queries (`log_blowup = 4`, `16`-bit query PoW), achieving **`>= 128.6 bits` unconditional Proven Johnson-Bound** composite soundness (`>= 128.9 bits` conjectured). Worker ceremony bindings (`Bind`, `SignAndShare`) and epoch-bound `InvalidShareProof` checks run at `30` queries (`>= 128.8 bits` conjectured proximity gap, `76.0 bits` unconditional Johnson bound), while `FinalityAggregateAir` runs at `24` queries (`log_blowup = 5`, `133.46 bits` conjectured, `76.0 bits` unconditional Johnson bound).
 3. **Hardware & Audit Prerequisites**: Before mainnet root generation, the stack requires cross-region WAN distributed DKG ceremonies, physical power-cut soak testing, FIPS 140-3 Level 3 HSM / hardware monotonic counter integration for Track A trust anchors, and an independent third-party cryptographic audit.

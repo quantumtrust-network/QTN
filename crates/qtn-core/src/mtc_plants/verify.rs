@@ -13,16 +13,14 @@
 use super::{
     compare_cosigner_ids, decode_mtc_serial, encode_mtc_serial, evaluate_subtree_inclusion_proof,
     extract_spki_alg_and_key_bytes, is_valid_subtree, parse_der_positive_u64,
-    parse_der_validity_seq, parse_unsigned_mtc_ca_certificate_der, parse_x509_extension_seq,
-    read_uint48_be, validate_der_bit_string, verify_cosigned_subtree_signature, CosignedSubtree,
-    MtcCaTrack, MtcCosignerSigAlg, TrustAnchorId, DER_ALG_ID_MTC_PROOF, MTC_LOG_ENTRY_TYPE_TBS_CERT,
-    MTC_MAX_TREE_SIZE, MTC_MIN_SERIAL,
+    parse_der_validity_seq, parse_unsigned_mtc_ca_certificate_der, read_uint48_be,
+    validate_der_bit_string, validate_mtc_leaf_extensions_policy, verify_cosigned_subtree_signature,
+    verify_mtc_revocation_status_signature, CosignedSubtree, MtcCaTrack, MtcCosignerSigAlg,
+    TrustAnchorId, DER_ALG_ID_MTC_PROOF, MTC_LOG_ENTRY_TYPE_TBS_CERT, MTC_MAX_TREE_SIZE,
+    MTC_MIN_SERIAL,
 };
 use crate::csr::DerReader;
 use crate::ring::ct_eq_bytes;
-use crate::x509::{
-    OID_EXT_BASIC_CONSTRAINTS, OID_EXT_EKU, OID_EXT_KEY_USAGE, OID_EXT_SAN, OID_KP_SERVER_AUTH,
-};
 use cbor2::Cbor;
 use core::cmp::Ordering;
 use sha2::{Digest, Sha256};
@@ -142,6 +140,8 @@ pub enum MtcVerifyError {
     CertificateLifetimeExceedsPolicy { lifetime_secs: u64, max_secs: u64 },
     SerialOutOfCaBounds { serial: u64, min_serial: u64, max_serial: u64 },
     SerialRevoked(u64),
+    RevocationStatusExpired { issued_at_unix: u64, expires_at_unix: u64, now_unix: u64 },
+    RevocationStatusNotYetValid { issued_at_unix: u64, now_unix: u64 },
     InvalidSerialLogNumber,
     PolicyViolation(&'static str),
     SubtreeInclusionFailed(String),
@@ -199,7 +199,12 @@ pub struct MtcVerifierContext {
     pub max_serial: u64,
     pub max_cert_lifetime_secs: u64,
     pub policy: MtcCosignerPolicy,
+    /// Implicit CA serial-bound revocation ranges (`[0, min_serial)` and `(max_serial, u64::MAX]`).
+    base_serial_bound_ranges: Vec<RevokedSerialRange>,
     revoked_ranges: Vec<RevokedSerialRange>,
+    /// Freshness window of the currently loaded CA-signed revocation status (`M05`).
+    pub revocation_status_issued_at_unix: Option<u64>,
+    pub revocation_status_expires_at_unix: Option<u64>,
     /// Keyed by `(log_number, start, end)` for `O(log K)` zero-allocation Landmark lookup.
     trusted_subtrees: BTreeMap<(u16, u64, u64), TrustedLandmarkSubtree>,
     /// Keyed by binary `cosigner_id` bytes for zero-allocation lookup.
@@ -242,14 +247,15 @@ impl MtcVerifierContext {
             .max(1);
 
         // `draft-09` §7.1: implicit revoked ranges `[0, minSerial)` and `(maxSerial, 2^64 - 1]`:
+        let mut base_serial_bound_ranges = Vec::with_capacity(2);
         if let Some(low) = RevokedSerialRange::half_open(0, parsed.min_serial) {
+            base_serial_bound_ranges.push(low);
             revoked_ranges.push(low);
         }
         if parsed.max_serial < u64::MAX {
-            revoked_ranges.push(RevokedSerialRange::inclusive(
-                parsed.max_serial + 1,
-                u64::MAX,
-            ));
+            let high = RevokedSerialRange::inclusive(parsed.max_serial + 1, u64::MAX);
+            base_serial_bound_ranges.push(high);
+            revoked_ranges.push(high);
         }
 
         let ca_pen = super::decode_relative_oid_arcs(parsed.ca_id.as_bytes())?[0];
@@ -268,7 +274,7 @@ impl MtcVerifierContext {
                 public_key_bytes: parsed.cosigner_public_key,
             },
         );
-        for mc in mirror_cosigners {
+        for mut mc in mirror_cosigners {
             if mc.is_ca_cosigner || mc.cosigner_id == parsed.ca_id {
                 return Err("MIRROR_COSIGNER_MUST_NOT_COLLIDE_WITH_CA_COSIGNER".into());
             }
@@ -294,8 +300,11 @@ impl MtcVerifierContext {
                     return Err("MIRROR_COSIGNER_PEN_OPERATOR_ORG_CONFLICT".into());
                 }
             } else {
-                pen_to_org.insert(mc_pen, norm_org);
+                pen_to_org.insert(mc_pen, norm_org.clone());
             }
+            // Persist the canonical trimmed lowercase org ID so all downstream quorum counts
+            // (Standalone, signed-note checkpoints, gateway) deduplicate consistently (`M01`).
+            mc.operator_org_id = norm_org;
             trusted_cosigners.insert(mc.cosigner_id.as_bytes().to_vec(), mc);
         }
 
@@ -341,7 +350,10 @@ impl MtcVerifierContext {
             max_serial: parsed.max_serial,
             max_cert_lifetime_secs: enforced_max_lifetime,
             policy: enforced_policy,
+            base_serial_bound_ranges,
             revoked_ranges: normalized_revoked,
+            revocation_status_issued_at_unix: None,
+            revocation_status_expires_at_unix: None,
             trusted_subtrees,
             trusted_cosigners,
         })
@@ -357,6 +369,75 @@ impl MtcVerifierContext {
             .partition_point(|r| r.start_inclusive <= range.start_inclusive);
         self.revoked_ranges.insert(idx, range);
         normalize_revoked_ranges(&mut self.revoked_ranges);
+    }
+
+    /// Batch-inserts an arbitrary iterator of revoked serial ranges in `O(R log R)` total time with
+    /// a single sort + merge pass (`R2-MT-04`).
+    pub fn add_revoked_ranges_batch(&mut self, ranges: impl IntoIterator<Item = RevokedSerialRange>) {
+        let prev_len = self.revoked_ranges.len();
+        self.revoked_ranges
+            .extend(ranges.into_iter().filter(|r| r.start_inclusive <= r.end_inclusive));
+        if self.revoked_ranges.len() > prev_len {
+            normalize_revoked_ranges(&mut self.revoked_ranges);
+        }
+    }
+
+    /// Sets the freshness window `[issued_at_unix, expires_at_unix]` enforced on every
+    /// [`verify_mtc_certificate`] call against `now_unix` (`M05`).
+    pub fn set_revocation_status_validity(
+        &mut self,
+        issued_at_unix: u64,
+        expires_at_unix: u64,
+    ) -> Result<(), String> {
+        if expires_at_unix < issued_at_unix {
+            return Err("MTC_REVOCATION_STATUS_INVALID_VALIDITY_WINDOW".into());
+        }
+        self.revocation_status_issued_at_unix = Some(issued_at_unix);
+        self.revocation_status_expires_at_unix = Some(expires_at_unix);
+        Ok(())
+    }
+
+    /// Cryptographically verifies a CA-signed revocation status payload against this context's
+    /// pinned CA Cosigner key at `now_unix`, then atomically replaces the active revocation range
+    /// set (`O(R log R)`) and refreshes its expiry deadline (`M05`, `R2-MT-04`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_verified_revocation_status(
+        &mut self,
+        issued_at_unix: u64,
+        expires_at_unix: u64,
+        current_log_number: u16,
+        revoked_serials: &[u64],
+        retired_ranges: &[RevokedSerialRange],
+        signature_bytes: &[u8],
+        now_unix: u64,
+    ) -> Result<(), String> {
+        let ca_key = self
+            .trusted_cosigners
+            .get(self.ca_id.as_bytes())
+            .ok_or("MTC_VERIFIER_MISSING_CA_COSIGNER_KEY")?;
+        verify_mtc_revocation_status_signature(
+            &self.ca_id,
+            ca_key.sig_alg,
+            &ca_key.public_key_bytes,
+            issued_at_unix,
+            expires_at_unix,
+            current_log_number,
+            revoked_serials,
+            retired_ranges,
+            signature_bytes,
+            now_unix,
+        )?;
+        let mut next_ranges = Vec::with_capacity(
+            self.base_serial_bound_ranges.len() + retired_ranges.len() + revoked_serials.len(),
+        );
+        next_ranges.extend_from_slice(&self.base_serial_bound_ranges);
+        next_ranges.extend_from_slice(retired_ranges);
+        next_ranges.extend(revoked_serials.iter().copied().map(RevokedSerialRange::single));
+        normalize_revoked_ranges(&mut next_ranges);
+        self.revoked_ranges = next_ranges;
+        self.revocation_status_issued_at_unix = Some(issued_at_unix);
+        self.revocation_status_expires_at_unix = Some(expires_at_unix);
+        Ok(())
     }
 
     pub fn revoke_single_serial(&mut self, serial: u64) {
@@ -626,174 +707,25 @@ fn validate_relative_oid_fast(raw: &[u8]) -> Result<(), MtcVerifyError> {
     Ok(())
 }
 
-/// Validates leaf X.509v3 extensions against RFC 5280 and Track A / Track B isolation policies
-/// with zero heap allocations.
+/// Validates leaf X.509v3 extensions against the shared RFC 5280 and Track A / Track B isolation
+/// policy (`M11`, zero heap allocations).
 fn validate_leaf_extensions_policy(
     exts_seq: &[u8],
     subject_is_empty: bool,
     track: MtcCaTrack,
 ) -> Result<(), MtcVerifyError> {
-    if exts_seq.is_empty() {
-        return Err(MtcVerifyError::MalformedDer("empty X.509 extensions SEQUENCE"));
-    }
-    let mut r = DerReader::new(exts_seq);
-    let mut saw_san = false;
-    let mut saw_eku = false;
-    let mut saw_bc = false;
-    let mut saw_ku = false;
-
-    while !r.is_empty() {
-        let (ext_body, _) = r
-            .expect_tag(0x30)
-            .map_err(|_| MtcVerifyError::MalformedDer("invalid Extension SEQUENCE"))?;
-        let (oid, critical, val_octets) = parse_x509_extension_seq(ext_body)
-            .map_err(|_| MtcVerifyError::MalformedDer("invalid Extension TLV"))?;
-
-        if oid == OID_EXT_BASIC_CONSTRAINTS {
-            if saw_bc {
-                return Err(MtcVerifyError::PolicyViolation("duplicate BasicConstraints"));
-            }
-            saw_bc = true;
-            let mut bcr = DerReader::new(val_octets);
-            let (bc_seq, _) = bcr
-                .expect_tag(0x30)
-                .map_err(|_| MtcVerifyError::MalformedDer("invalid BasicConstraints"))?;
-            if !bcr.is_empty() {
-                return Err(MtcVerifyError::MalformedDer(
-                    "trailing bytes in BasicConstraints",
-                ));
-            }
-            // In DER, `DEFAULT FALSE` MUST be omitted, so an end-entity `BasicConstraints` MUST be `SEQUENCE {}`!
-            if !bc_seq.is_empty() {
-                return Err(MtcVerifyError::PolicyViolation(
-                    "leaf certificate BasicConstraints MUST have cA = FALSE (empty DER SEQUENCE)",
-                ));
-            }
-        } else if oid == OID_EXT_KEY_USAGE {
-            if saw_ku {
-                return Err(MtcVerifyError::PolicyViolation("duplicate KeyUsage"));
-            }
-            saw_ku = true;
-            let mut kur = DerReader::new(val_octets);
-            let (bs, _) = kur
-                .expect_tag(0x03)
-                .map_err(|_| MtcVerifyError::MalformedDer("invalid KeyUsage BIT STRING"))?;
-            if !kur.is_empty() || validate_der_bit_string(bs).is_err() {
-                return Err(MtcVerifyError::MalformedDer("non-canonical KeyUsage BIT STRING"));
-            }
-            // Leaf certificates MUST NOT assert `keyCertSign` (bit 5 -> `0x04`):
-            if bs.len() >= 2 && (bs[1] & 0x04) != 0 {
-                return Err(MtcVerifyError::PolicyViolation(
-                    "leaf certificate MUST NOT assert keyCertSign",
-                ));
-            }
-        } else if oid == OID_EXT_EKU {
-            if saw_eku {
-                return Err(MtcVerifyError::PolicyViolation("duplicate ExtendedKeyUsage"));
-            }
-            saw_eku = true;
-            let mut ekur = DerReader::new(val_octets);
-            let (eku_seq, _) = ekur
-                .expect_tag(0x30)
-                .map_err(|_| MtcVerifyError::MalformedDer("invalid EKU SEQUENCE"))?;
-            if !ekur.is_empty() || eku_seq.is_empty() {
-                return Err(MtcVerifyError::MalformedDer("empty or trailing EKU"));
-            }
-            let mut er = DerReader::new(eku_seq);
-            let mut eku_count = 0usize;
-            while !er.is_empty() {
-                let (kp_oid, _) = er
-                    .expect_tag(0x06)
-                    .map_err(|_| MtcVerifyError::MalformedDer("invalid EKU OID"))?;
-                eku_count += 1;
-                if track == MtcCaTrack::TrackAPublicWebPki && kp_oid != OID_KP_SERVER_AUTH {
-                    return Err(MtcVerifyError::PolicyViolation(
-                        "Track A leaf EKU MUST contain only id-kp-serverAuth",
-                    ));
-                }
-            }
-            if track == MtcCaTrack::TrackAPublicWebPki && eku_count != 1 {
-                return Err(MtcVerifyError::PolicyViolation(
-                    "Track A leaf EKU MUST contain exactly id-kp-serverAuth",
-                ));
-            }
-        } else if oid == OID_EXT_SAN {
-            if saw_san {
-                return Err(MtcVerifyError::PolicyViolation("duplicate SubjectAltName"));
-            }
-            if subject_is_empty && !critical {
-                return Err(MtcVerifyError::PolicyViolation(
-                    "RFC 5280 §4.2.1.6: SubjectAltName MUST be critical when Subject is empty",
-                ));
-            }
-            saw_san = true;
-            let mut sanr = DerReader::new(val_octets);
-            let (san_seq, _) = sanr
-                .expect_tag(0x30)
-                .map_err(|_| MtcVerifyError::MalformedDer("invalid SAN SEQUENCE"))?;
-            if !sanr.is_empty() || san_seq.is_empty() {
-                return Err(MtcVerifyError::PolicyViolation("empty or trailing SAN"));
-            }
-            let mut gr = DerReader::new(san_seq);
-            while !gr.is_empty() {
-                let (gn_tag, gn_val, _) = gr
-                    .next_tlv()
-                    .map_err(|_| MtcVerifyError::MalformedDer("invalid GeneralName TLV"))?;
-                match gn_tag {
-                    // dNSName `[2] IA5String`
-                    0x82 => {
-                        if gn_val.is_empty() || !gn_val.is_ascii() {
-                            return Err(MtcVerifyError::PolicyViolation(
-                                "empty or non-ASCII dNSName SAN",
-                            ));
-                        }
-                    }
-                    // iPAddress `[7] OCTET STRING` (4B IPv4 or 16B IPv6)
-                    0x87 => {
-                        if gn_val.len() != 4 && gn_val.len() != 16 {
-                            return Err(MtcVerifyError::PolicyViolation(
-                                "iPAddress SAN must be 4 or 16 octets",
-                            ));
-                        }
-                    }
-                    // uniformResourceIdentifier `[6]` / rfc822Name `[1]` allowed ONLY on Track B!
-                    0x86 | 0x81 if track == MtcCaTrack::TrackBSovereignAgent => {
-                        if gn_val.is_empty() || !gn_val.is_ascii() {
-                            return Err(MtcVerifyError::PolicyViolation(
-                                "empty or non-ASCII Track B URI/Email SAN",
-                            ));
-                        }
-                    }
-                    _ => {
-                        return Err(MtcVerifyError::PolicyViolation(
-                            "forbidden GeneralName type for CA track",
-                        ));
-                    }
-                }
-            }
-        } else if critical {
-            return Err(MtcVerifyError::PolicyViolation(
-                "unrecognized critical extension in leaf MTC",
-            ));
+    validate_mtc_leaf_extensions_policy(exts_seq, subject_is_empty, track).map_err(|msg| {
+        if msg.starts_with("empty X.509")
+            || msg.starts_with("invalid ")
+            || msg.starts_with("trailing ")
+            || msg.starts_with("non-canonical ")
+            || msg == "empty or trailing EKU"
+        {
+            MtcVerifyError::MalformedDer(msg)
+        } else {
+            MtcVerifyError::PolicyViolation(msg)
         }
-    }
-
-    if !saw_bc {
-        return Err(MtcVerifyError::PolicyViolation(
-            "leaf MTC MUST contain BasicConstraints (cA = FALSE)",
-        ));
-    }
-    if !saw_san {
-        return Err(MtcVerifyError::PolicyViolation(
-            "leaf MTC MUST contain SubjectAltName",
-        ));
-    }
-    if track == MtcCaTrack::TrackAPublicWebPki && !saw_eku {
-        return Err(MtcVerifyError::PolicyViolation(
-            "Track A leaf MTC MUST contain id-kp-serverAuth EKU",
-        ));
-    }
-    Ok(())
+    })
 }
 
 /// Mandatory clock-anchored 12-step IETF PLANTS MTC verifier (`draft-ietf-plants-merkle-tree-certs-09` §7.2).
@@ -968,7 +900,26 @@ pub fn verify_mtc_certificate(
         ));
     }
 
-    // Step 3 & 4: Check CA serial bounds & `RevokedSerialRange`s
+    // Step 3 & 4: Check CA serial bounds, revocation-status freshness (`M05`), & `RevokedSerialRange`s
+    if let (Some(issued_at_unix), Some(expires_at_unix)) = (
+        ctx.revocation_status_issued_at_unix,
+        ctx.revocation_status_expires_at_unix,
+    ) {
+        const MAX_CLOCK_SKEW_SECS: u64 = 300;
+        if now_unix.saturating_add(MAX_CLOCK_SKEW_SECS) < issued_at_unix {
+            return Err(MtcVerifyError::RevocationStatusNotYetValid {
+                issued_at_unix,
+                now_unix,
+            });
+        }
+        if now_unix > expires_at_unix {
+            return Err(MtcVerifyError::RevocationStatusExpired {
+                issued_at_unix,
+                expires_at_unix,
+                now_unix,
+            });
+        }
+    }
     if serial < MTC_MIN_SERIAL || serial < ctx.min_serial || serial > ctx.max_serial {
         return Err(MtcVerifyError::SerialOutOfCaBounds {
             serial,

@@ -255,8 +255,13 @@ def wait_for_server(base_url: str, timeout_s: float = 20.0):
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TARGET_DIR = os.environ.get("CARGO_TARGET_DIR", os.path.join(REPO_ROOT, "target"))
-QTN_CORE_BIN = os.path.join(TARGET_DIR, "release", "qtn-core")
-QTN_CLI_BIN = os.path.join(TARGET_DIR, "release", "qtn-cli")
+_DEFAULT_PROFILE = os.environ.get("QTN_PROFILE")
+if not _DEFAULT_PROFILE:
+    _ci_core = os.path.join(TARGET_DIR, "ci", "qtn-core")
+    _rel_core = os.path.join(TARGET_DIR, "release", "qtn-core")
+    _DEFAULT_PROFILE = "ci" if (os.path.exists(_ci_core) and not os.path.exists(_rel_core)) else "release"
+QTN_CORE_BIN = os.path.join(TARGET_DIR, _DEFAULT_PROFILE, "qtn-core")
+QTN_CLI_BIN = os.path.join(TARGET_DIR, _DEFAULT_PROFILE, "qtn-cli")
 CERTS_OUT_DIR = os.path.join(REPO_ROOT, "certs_out")
 
 
@@ -968,7 +973,13 @@ def main():
         )
         assert tl_ext["publicTransportKey"] is True and 29_568 <= tl_ext["skIdCborBytes"] < 30_000
         tl_pub_code, tl_pub_hdrs, tl_pub_body = http_req("GET", f"{BASE_URL}/chain/timelock/utc/{unlock_utc}")
-        assert tl_pub_code == 200 and "immutable" in get_header_ci(tl_pub_hdrs, "Cache-Control")
+        assert tl_pub_code == 200 and "max-age=60" in get_header_ci(tl_pub_hdrs, "Cache-Control")
+        assert "Accept" in get_header_ci(tl_pub_hdrs, "Vary")
+        tl_cbor_code, tl_cbor_hdrs, tl_cbor_body = http_req(
+            "GET", f"{BASE_URL}/chain/timelock/utc/{unlock_utc}?format=cbor"
+        )
+        assert tl_cbor_code == 200 and "immutable" in get_header_ci(tl_cbor_hdrs, "Cache-Control")
+        assert len(tl_cbor_body) >= 29_568
         open(tl_pub_json_path, "wb").write(tl_pub_body)
         tl_dec = json.loads(
             run_cli(
@@ -990,11 +1001,28 @@ def main():
             run_cli("beacon", "tsa", "--url", BASE_URL, "--key", alice_k, "--file", tsa_doc_path, "--out", tsa_tok_path)
         )
         assert tsa_tok["status"] == "anchored"
+        # Same-submitter retry is idempotent (HTTP 200, zero double Gas debit, B21).
+        retry_tsa = json.loads(
+            run_cli("beacon", "tsa", "--url", BASE_URL, "--key", alice_k, "--file", tsa_doc_path)
+        )
+        assert retry_tsa["status"] == "anchored" and retry_tsa.get("idempotentRetry") is True
+        # Read-only lookup via `beacon tsa-get` (`GET /pki/tsa/timestamp/{digestHex}`, B21).
+        fetched_tsa = json.loads(
+            run_cli("beacon", "tsa-get", "--url", BASE_URL, "--file", tsa_doc_path)
+        )
+        assert fetched_tsa["anchoredHeight"] == tsa_tok["anchoredHeight"]
+        # Different submitter attempting to overwrite the same digest MUST get 409 `TSA_DIGEST_ALREADY_ANCHORED`.
         dup_tsa = subprocess.run(
-            [QTN_CLI_BIN, "beacon", "tsa", "--url", BASE_URL, "--key", alice_k, "--file", tsa_doc_path],
+            [QTN_CLI_BIN, "beacon", "tsa", "--url", BASE_URL, "--key", bob_k, "--file", tsa_doc_path],
             capture_output=True, text=True,
         )
         assert dup_tsa.returncode != 0 and "TSA_DIGEST_ALREADY_ANCHORED" in (dup_tsa.stdout + dup_tsa.stderr)
+        # Unpinned CLI verification MUST return non-zero with `UNPINNED` unless `--allow-unpinned` is passed (B20).
+        unpinned_tsa = subprocess.run(
+            [QTN_CLI_BIN, "beacon", "verify-tsa", "--token", tsa_tok_path, "--file", tsa_doc_path],
+            capture_output=True, text=True,
+        )
+        assert unpinned_tsa.returncode != 0 and "UNPINNED" in (unpinned_tsa.stdout + unpinned_tsa.stderr)
         v_tsa = json.loads(
             run_cli(
                 "beacon", "verify-tsa",

@@ -86,9 +86,17 @@ impl Network {
         }
         if p.width != 0 {
             if let Some(stored) = &local.offline {
-                let required = qtn_core::committee::bft_quorum(stored.roster.len());
-                if p.participants.len() < required {
+                let full_n = stored.roster.len();
+                let required = qtn_core::committee::bft_quorum(full_n);
+                let f = (required - 1) / 2;
+                if p.participants.len() < required || p.participants.len() > full_n {
                     return Err("ceremony participants below committee threshold".into());
+                }
+                qtn_mpc::active::check_roster(&p.participants, f)?;
+                if p.slot != qtn_core::committee::ThresholdKeySlot::VetKd
+                    && required > qtn_core::bitsliced_mpc::MAX_SIGNING_THRESHOLD
+                {
+                    return Err("signing threshold exceeds GF(2^4) MPC core limit (15)".into());
                 }
             }
         }
@@ -966,5 +974,90 @@ mod tests {
         );
         *sealed.last_mut().unwrap() ^= 1;
         assert!(receiver.open(ctx, &sealed).is_err());
+    }
+
+    #[test]
+    fn test_s01_default_ica_and_root_presig_plan_validation() {
+        use qtn_core::threshold::Id;
+
+        for (slot, full_n, min_q) in [(Slot::Ica, 13usize, 9usize), (Slot::Root, 16usize, 11usize)] {
+            let mut all_vaults = BTreeMap::new();
+            let mut all_peers = BTreeMap::new();
+            let mut stored_roster = BTreeMap::new();
+            for i in 1..=(full_n as u32) {
+                let v = SignerVaultData::generate_fresh(i, slot, 1, vec![], vec![], BTreeMap::new());
+                let sk = MlDsa65PrivateKey::from_seed_bytes(*v.auth_sk_seed);
+                let peer = Peer {
+                    auth: ByteArray::new(*sk.raw_pk_bytes()),
+                    transport: v.kem_ek.clone(),
+                    addr: format!("127.0.0.1:{}", 19000 + i),
+                };
+                let tag = Id::new(hash("OfflinePeer", &(i, &peer.auth, &peer.transport)).unwrap());
+                stored_roster.insert(i, tag);
+                all_peers.insert(i, peer);
+                all_vaults.insert(i, v);
+            }
+            let key_id = Id::new([0x42; 32]);
+            let mut local = all_vaults.remove(&1).unwrap();
+            local.offline = Some(StoredKey {
+                chain: "qtn-testnet".into(),
+                key_id,
+                transcript_root: Id::new([0x22; 32]),
+                roster: stored_roster,
+                rho: Id::new([0x11; 32]),
+                full: vec![0; K * 256],
+                output: Id::new([0x33; 32]),
+            });
+
+            let build_net = |count: usize| {
+                let participants: Vec<u32> = (1..=(count as u32)).collect();
+                let peers: BTreeMap<u32, Peer> = participants
+                    .iter()
+                    .map(|&id| (id, all_peers[&id].clone()))
+                    .collect();
+                let plan = Plan {
+                    chain: "qtn-testnet".into(),
+                    slot,
+                    key: key_id,
+                    epoch: 1,
+                    number: 1,
+                    roster_root: Network::root(&peers).unwrap(),
+                    participants,
+                    width: 16,
+                    proving_parallelism: 1,
+                };
+                Network { plan, peers }
+            };
+
+            // 1. Minimum BFT quorum (9/13 ICA, 11/16 Root) MUST pass BOTH `Plan::session` & `Network::validate`:
+            let min_net = build_net(min_q);
+            assert!(
+                min_net.plan.session().is_ok(),
+                "S01: {slot:?} min quorum {min_q}/{full_n} Plan::session must pass"
+            );
+            assert!(
+                min_net.validate(&local).is_ok(),
+                "S01: {slot:?} min quorum {min_q}/{full_n} Network::validate must pass"
+            );
+
+            // 2. Full committee roster (13/13 ICA, 16/16 Root) MUST pass BOTH:
+            let full_net = build_net(full_n);
+            assert!(
+                full_net.plan.session().is_ok(),
+                "S01: {slot:?} full roster {full_n}/{full_n} Plan::session must pass"
+            );
+            assert!(
+                full_net.validate(&local).is_ok(),
+                "S01: {slot:?} full roster {full_n}/{full_n} Network::validate must pass"
+            );
+
+            // 3. Below quorum (8/13 ICA, 10/16 Root) MUST be rejected by `Network::validate`:
+            let low_net = build_net(min_q - 1);
+            assert!(
+                low_net.validate(&local).is_err(),
+                "S01: {slot:?} below-quorum {}/{full_n} MUST be rejected",
+                min_q - 1
+            );
+        }
     }
 }

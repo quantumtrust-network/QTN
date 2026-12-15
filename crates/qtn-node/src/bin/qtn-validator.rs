@@ -498,11 +498,13 @@ fn main() {
         let _mpc = p2p_net.register(CH_MPC_OFFLINE, quota);
         let _vetkd = p2p_net.register(CH_VETKD, quota);
 
-        let mut store = QtnStorageEngine::open(
+        let mtc_tile_dir = std::path::PathBuf::from(&data_dir_display).join("mtc_tiles");
+        let mut store = QtnStorageEngine::open_with_mtc_dir(
             context.child("store"),
             "qtn-validator",
             rayon.clone(),
             storage_profile,
+            Some(mtc_tile_dir),
         )
         .await
         .unwrap_or_else(|e| {
@@ -517,14 +519,16 @@ fn main() {
             .expect("instantiate base chain for cold-boot recovery");
         match store.restore_chain_state(&mut restored_chain).await {
             Ok(Some(anchor)) if anchor.height > 0 => {
-                let snap = restored_chain.export_ledger_snapshot();
                 println!(
                     "qtn-validator recovered QtnStorageEngine state at height #{} | state_root={}",
                     anchor.height,
                     hex::encode(*anchor.state_root),
                 );
                 let mut st = state.lock().unwrap();
-                st.restore_checkpoint(Sha256Digest::from(*anchor.simplex_digest), snap);
+                st.restore_checkpoint_chain(
+                    Sha256Digest::from(*anchor.simplex_digest),
+                    restored_chain,
+                );
                 st.set_last_storage_commit(qtn_node::storage_engine::StorageCommitSummary {
                     height: anchor.height,
                     state_root: Sha256Digest::from(*anchor.state_root),
@@ -558,7 +562,7 @@ fn main() {
             Arc::clone(&state),
             archive_rx,
         );
-        let signed=state.lock().unwrap().canonical_snapshot().threshold_accounting.signed_genesis;
+        let signed = state.lock().unwrap().is_signed_genesis();
         let automaton = QtnSimplexAutomaton::new(Arc::clone(&state), bf_tx, Some(archive_tx))
             .with_slot_timer(context.child("slot_timer"));
         let _backfill = spawn_backfill_actor(context.child("backfill"), automaton.clone(), bf_rx);

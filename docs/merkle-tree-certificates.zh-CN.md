@@ -76,12 +76,12 @@ flowchart TB
 
 ### 4.1 双轨物理隔离（`Track A` 公网 Web vs. `Track B` 企业与智能体）
 
-浏览器根证书计划有一条铁律：受公网浏览器无条件信任的网站 HTTPS 证书树（纯 `serverAuth`），绝不允许混入企业内部 mTLS 客户端证书或自定义 URI 身份。QuantumTrust 在 IANA 私营企业号（`PEN`）`64829` 下实施了**物理双树与独立信任锚 ID 隔离**：
+浏览器根证书计划有一条铁律：受公网浏览器无条件信任的网站 HTTPS 证书树（纯 `serverAuth`），绝不允许混入企业内部 mTLS 客户端证书或自定义 URI 身份。QuantumTrust 在 IANA 私营企业号（`PEN`）`56555` 下实施了**物理双树与独立信任锚 ID 隔离**（CA ID 为 `56555.<track>`，日志 ID 为 `56555.<track>.0.<log_number>`；另注：`1.3.6.1.4.1.64829.2.2` 是 C2SP `mtc-tlog` 规范定义的日志前缀 X.509 扩展 OID）：
 
 | 轨道 | 信任锚前缀（`TrustAnchorId`） | 日志代际号 `log_number` | 允许签发的业务与 ACME Profile | 独立镜像共签门禁 |
 | :--- | :--- | :--- | :--- | :--- |
-| **`Track A`** *（公网 Web HTTPS 专轨）* | `<64829>.1.<log_number>` | `1 ..= 32,768`（`0x0001..=0x8000`） | 纯 `id-kp-serverAuth` 公网域名/IP 证书（`mtcServer` 45 天、`mtcShortlived` 10 天；硬上限 47 天） | **严格失败关闭（Fail-Closed）**：必须凑齐 `CA + >= 2` 家独立外部镜像共签，缺一不可 |
-| **`Track B`** *（企业 mTLS 与智能体专轨）* | `<64829>.2.<log_number>` | `32,769 ..= 65,535`（`0x8001..=0xFFFF`） | `clientAuth` 双向认证、微服务网格、自主 AI 智能体 URI SAN 身份 | 遵循 Track B 治理策略，与公网浏览器根信任锚物理隔离 |
+| **`Track A`** *（公网 Web HTTPS 专轨）* | `56555.1`（日志 `56555.1.0.<log_number>`） | `1 ..= 32,768`（`0x0001..=0x8000`） | 纯 `id-kp-serverAuth` 公网域名/IP 证书（`mtcServer` 45 天、`mtcShortlived` 7 天；硬上限 47 天） | **严格失败关闭（Fail-Closed）**：必须凑齐 `CA + >= 2` 家独立外部镜像共签，缺一不可 |
+| **`Track B`** *（企业 mTLS 与智能体专轨）* | `56555.2`（日志 `56555.2.0.<log_number>`） | `32,769 ..= 65,535`（`0x8001..=0xFFFF`） | `clientAuth` 双向认证、微服务网格、自主 AI 智能体 URI SAN 身份 | 遵循 Track B 治理策略，与公网浏览器根信任锚物理隔离 |
 
 同时，每张 MTC 证书都拥有**确定性编码的 64 位序列号**：
 $$\text{serial} = (\text{log\_number} \ll 48) \;\mid\; \text{leaf\_index} \quad (\ge 2^{48})$$
@@ -97,11 +97,12 @@ $$\text{serial} = (\text{log\_number} \ll 48) \;\mid\; \text{leaf\_index} \quad 
   - `/mtc/{track}/{log_no}/tile/{level}/{index...}`（永久强缓存 `Cache-Control: public, max-age=31536000, immutable`）
   - `/mtc/{track}/{log_no}/tile/entries/{index...}`
 - 任何普通对象存储（S3 / R2）、Nginx 或静态 CDN 都能以接近零成本镜像全网证书透明树。
+- **多机磁盘瓦片持久化与 `O(Δ)` 零拷贝回滚**：在多机 `qtn-validator` 节点中，内存链以 `frontier_only` 模式运行（内存仅保留 `O(log N)` 前沿哈希），完整叶子条目与高度-8 瓦片全部直落 `QtnStorageEngine.mtc_tiles`（`MtcTiledLogStore`），配合投机批 `O(Δ)` 回滚与多机显式检查点发布接口（`POST /rpc/mtc/{track}/publish-checkpoint`）。
 - **$O(1)$ 零写放大过期代际裁剪**：由于证书都是短期证书（$\le 47$ 天），当某一代 `log_number` 内的所有证书全部自然过期后，节点只需在文件系统层面 **$O(1)$ 整目录删除**该退役代际的旧瓦片，并在元数据中记录带签名的 `RetiredSerialRange`，既永久释放磁盘空间，又彻底封死旧代际过期证书重放。
 
 ### 4.3 RFC 9925 无签名 MTC CA 信任锚
 
-因为在 MTC 体系中，密码学信任直接来自共签检查点与 TLS 握手协商的 `TrustAnchorId`（`draft-ietf-tls-trust-anchor-ids`），`GET /pki/mtc/{track}/ca.pem` 输出严格遵循 **RFC 9925** 的无签名 MTC CA 锚证书（携带 `id-pe-mtcCertificationAuthority-SHA256 = 1.3.6.1.5.5.7.1.38` 与日志前缀发现扩展 `1.3.6.1.4.1.64829.2.2`）。
+因为在 MTC 体系中，密码学信任直接来自共签检查点与 TLS 握手协商的 `TrustAnchorId`（`draft-ietf-tls-trust-anchor-ids`），`GET /pki/mtc/{track}/ca.pem` 输出严格遵循 **RFC 9925** 的无签名 MTC CA 锚证书（携带 `id-pe-mtcCertificationAuthority-SHA256 = 1.3.6.1.5.5.7.1.38` 与符合 `c2sp.org/mtc-tlog` 的 ASN.1 `SEQUENCE OF IA5String` 日志前缀发现扩展 `1.3.6.1.4.1.64829.2.2`）。
 
 ---
 
@@ -118,7 +119,9 @@ QuantumTrust 的离线验证器（`crates/qtn-core/src/mtc_plants/verify.rs` 中
 5. 直接从待验 X.509 `TBS` 证书正文中确定性重建 `MTCLogEntry` 叶子字节（确保证书上的每一个字段都无法篡改）；
 6. 沿默克尔兄弟哈希重算子树根，并校验：
    - **0 签名地标模式**：计算出的根与本地钉住的可信 Landmark `(0, end, root_hash)` 逐字节完全相等；或
-   - **Standalone 自包含模式**：通过 `CA Cosigner` **加** `>= 2` 家不同可信镜像共签机构的标准 `ML-DSA-44` 签名（单签名 `2,420 B`，对齐 `c2sp.org/mtc-tlog` 与 Chrome CQRP，并绑定公钥哈希 `key_id` 与镜像自身独立见证时间戳）在 `"subtree/v1\n\0"` 上的独立验签。
+   - **Standalone 自包含模式**：通过 `CA Cosigner` **加** `>= 2` 家不同可信镜像共签机构的标准 `ML-DSA-44` 签名（单签名 `2,420 B`，对齐 `c2sp.org/mtc-tlog` 与 Chrome CQRP，采用 C2SP `0x06` `signed-note` 4 字节公钥绑定 `key_id = SHA-256(name || "\n" || 0x06 || pk)[..4]` 并校验镜像见证时间戳与吊销有效窗）在 `"subtree/v1\n\0"` 上的独立验签。
+
+针对完全断网环境，`qtn-cli mtc-verify` 还支持直接传入本地 `--checkpoint-file`、`--landmarks-file` 与 `--revocation-status` 文件，在零 HTTP 请求下执行同等严格的信任钉扎与新鲜度检查。
 
 **紧急吊销永久 `0 Gas`**：私钥泄露后的紧急吊销属于全网公共安全基础设施，绝不应因运维人员账户里没钱买代币而被卡住。`POST /acme/revoke-cert` 在协议层永久免收 `Gas`，吊销一经确认即同步写入签名吊销源，并自动将 RFC 9773 ACME 续期信息（`GET /acme/renewal-info/{certID}`）标记为 `replaced: true`，驱动自动化运维客户端在数分钟内完成无感换证。
 

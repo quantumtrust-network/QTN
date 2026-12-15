@@ -169,7 +169,7 @@ QTN 在核心信任平面彻底淘汰对大整数分解、椭圆曲线离散对�
 QTN 基于 **Module-MP12 格陷门**（`k = 6, m_0 = 12, b = 64, ell = 5, m_1 = 30, sk = 42`，$R_Q = \mathbb{Z}_Q[X]/(X^{256}+1)$，$Q = 2^{30} - 2^{18} + 1 = 1{,}073{,}479{,}681$，`148.0-bit` 经典 / `134.4-bit` 量子 Core-SVP）构建真正离线的门限身份密钥提取与加解密：
 
 1. **发送方纯离线加密（`~30 µs`，`0` STARK、`0` Gas、`0` RPC）**：发送方直接面向静态主公钥 $\mathsf{MPK} = (\rho_A, B = G - A_0 R \bmod Q)$ 与目标授权域（`AccountPrivate`、`VerifiedDomain`、`TimeLock`）执行 Fujisaki-Okamoto IND-CCA2 确定性重加密变换，无需按密文生成任何零知识证明或上链交互。
-2. **乐观单轮盲化可复用密钥提取（争议按需触发 `112 × 4,096` `KoalaBear` `VetKdExtractShareAir`）**：获授权接收方仅需提取 **1 次**可复用身份私钥 $\mathbf{sk}_{\mathsf{id}}$。各参与副本通过私有分布式 `SampleG` 高斯扰动（$\sigma_G = 150, \sigma_{\text{pre}} = 50{,}000$，零公开 `SampleG` 种子）与稠密三元 `Z_Q[Y]/(Y^{2048}+1)` Ring-LWE 传输盲化，在物理 `fsync` `128 B` WAL 墓碑后释放盲化分片（乐观正常路径 `0` STARK，争议裁决按需触发 `133.30-bit` `VetKdExtractShareAir`）。
+2. **乐观单轮盲化可复用密钥提取（争议按需触发 58 查询 Proven Johnson-Bound `112 × 4,096` `KoalaBear` `VetKdExtractShareAir`）**：获授权接收方仅需提取 **1 次**可复用身份私钥 $\mathbf{sk}_{\mathsf{id}}$。各参与副本运行主动安全不经意 `SampleG`（`mp12_mpc.rs`，`sample_g_draws = 1`, $\sigma_G = 150, \sigma_{\text{pre}} = 150{,}000, \beta_{\text{sk}} = 1{,}125{,}000$，零公开 `SampleG` 种子）与稠密三元 `Z_Q[Y]/(Y^{2048}+1)` Ring-LWE 传输盲化，在物理 `fsync` `128 B` WAL 墓碑后释放盲化分片（乐观正常路径 `0` STARK，争议裁决按需触发 `58` 查询 `131.70-bit` Proven Johnson-Bound / `134.12-bit` 猜想口径 `VetKdExtractShareAir`）。
 3. **代数自检、无限次离线解密（`~34 µs`）与跨届 MPK 不变**：接收方解盲后在本地核验 $[A_0 \mid B]\,\mathbf{sk}_{\mathsf{id}} \equiv \mathbf{u}_{\mathsf{id}} \pmod Q$ 及 $\|\mathbf{sk}_{\mathsf{id}}\|_\infty \le \beta_{\text{sk}}$，即可完全离线解密任意历史与未来密文；在 `t-of-n -> t'-of-n'` 动态重分享后，$\mathsf{MPK} = (\rho_A, B)$ 逐比特保持不变。
 
 ---
@@ -178,7 +178,7 @@ QTN 基于 **Module-MP12 格陷门**（`k = 6, m_0 = 12, b = 64, ell = 5, m_1 = 
 
 ### 5.1 恒定 `< 1 KB` 的稠密 IETF PLANTS 缩放定律
 
-在 QTN 的 IETF PLANTS（`draft-ietf-plants-merkle-tree-certs`）默克尔树证书架构下，终端握手不再携带冗长的多级 `3,309 B` `ML-DSA-65` CA 签名链，而是将规范 `MTCLogEntry` 追加写入物理分区的双轨高度 8（`8,192 B` 不可变瓦片）`C2SP tlog-tiles` 树（`Track A <PEN>.1` `log_number 1..=32768`，`Track B <PEN>.2` `log_number 32769..=65535`）并承诺至每个终局区块的 `ct_mmb_root`，基于 QTN `ML-DSA-44` + PEN `64829`（`1.3.6.1.4.1.64829.2.2`）`c2sp.org/signed-note` Profile 同时支持 Standalone MTC（`ML-DSA-44` `CA + >= 2` 外部独立 Mirror Cosigners，绑定公钥 `key_id` 与镜像独立见证时间戳）与 `< 2 µs` 验签的 `< 1 KB` 0 签名 Landmark-Relative MTC：
+在 QTN 的 IETF PLANTS（`draft-ietf-plants-merkle-tree-certs`）默克尔树证书架构下，终端握手不再携带冗长的多级 `3,309 B` `ML-DSA-65` CA 签名链，而是将规范 `MTCLogEntry` 追加写入物理分区的双轨高度 8（`8,192 B` 不可变瓦片）`C2SP tlog-tiles` 树（`Track A 56555.1` `log_number 1..=32768`，`Track B 56555.2` `log_number 32769..=65535`）并承诺至每个终局区块的 `ct_mmb_root`，基于 QTN PEN `56555` + C2SP 日志前缀 OID `1.3.6.1.4.1.64829.2.2`（`SEQUENCE OF IA5String`）+ `0x06` `ML-DSA-44` `c2sp.org/signed-note` Profile 同时支持 Standalone MTC（`ML-DSA-44` `CA + >= 2` 外部独立 Mirror Cosigners，绑定公钥 `key_id` 与镜像独立见证时间戳）与 `< 2 µs` 验签的 `< 1 KB` 0 签名 Landmark-Relative MTC：
 
 | 单地标窗口内证书规模 ($W$) | 包含路径兄弟节点数 | 0 签名 Landmark-Relative `mtcProof` | 传统后量子 X.509 证书链体积 | 握手证明体积缩减比 |
 | :--- | :---: | :---: | :--- | :--- |

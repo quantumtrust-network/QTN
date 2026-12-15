@@ -58,7 +58,9 @@ use crate::fast_plane::{
     ConsensusBlockSignature, ConsensusPurpose, ConsensusSession, FastConsensusPlane,
     PqIccsaCredential,
 };
-use crate::identity::{authorize_identity_claim, authorize_vetkd_verified_domain_extraction};
+use crate::identity::{
+    authorize_identity_claim, authorize_vetkd_verified_domain_extraction_at_time,
+};
 use crate::block::FinalizedPublicBlock;
 use crate::mtc_plants::tiled_log::{
     format_c2sp_entry_bundle_path, MtcCheckpoint, MtcDualTrackTiledStore, MtcLandmarkBundle,
@@ -1344,8 +1346,21 @@ impl MtcHttpMirrorCosignerClient {
             if cur_frontier.tree_size != base_prev_size {
                 return Err("MIRROR_CONCURRENT_FRONTIER_ADVANCE_RETRY".into());
             }
-            self.verified_frontiers.insert((track, log_no), next_frontier);
-            self.persist_vault()?;
+            // Persist BEFORE publishing/signing: if `persist_vault()` fails, restore the exact
+            // previous in-memory frontier so a retry never hits the same-size signing shortcut
+            // on an unpersisted tree head (`M02`).
+            let prev_entry = self.verified_frontiers.insert((track, log_no), next_frontier);
+            if let Err(e) = self.persist_vault() {
+                match prev_entry {
+                    Some(old) => {
+                        self.verified_frontiers.insert((track, log_no), old);
+                    }
+                    None => {
+                        self.verified_frontiers.remove(&(track, log_no));
+                    }
+                }
+                return Err(e);
+            }
         }
 
         let ca_id = track.ca_id(self.pen);
@@ -1914,7 +1929,16 @@ impl MtcMirrorCosignerDaemon {
                             return;
                         }
                         if nonces.len() >= MIRROR_NONCE_REPLAY_CACHE_CAP {
-                            nonces.pop_front();
+                            // Never evict live-window nonces (`R2-MT-05`): shed excess traffic with 429.
+                            write_http_response(
+                                &mut stream,
+                                429,
+                                "Too Many Requests",
+                                "text/plain",
+                                &[],
+                                b"MIRROR_NONCE_CACHE_FULL",
+                            );
+                            return;
                         }
                         nonces.push_back((*rpc_req.request_nonce, mirror_now));
                     }
@@ -2001,16 +2025,17 @@ impl MtcMirrorCosignerDaemon {
             }
         });
 
+        let norm_org = org.trim().to_ascii_lowercase();
         Ok((
             ExternalMirrorCosignerEndpoint {
                 cosigner_id: cosigner_id.clone(),
-                operator_org: org.clone(),
+                operator_org: norm_org.clone(),
                 pk_bytes,
                 rpc_addr,
             },
             MtcMirrorCosignerDaemonHandle {
                 cosigner_id,
-                operator_org: org,
+                operator_org: norm_org,
                 rpc_addr,
                 stop_flag,
                 online_flag,
@@ -2268,6 +2293,7 @@ struct InflightVetKdGuard {
     state: Arc<Mutex<AcmeGatewayState>>,
     billed_account: AccountId,
     reserved_gas: u64,
+    public_timelock_secs: Option<u64>,
     released: bool,
 }
 
@@ -2280,9 +2306,27 @@ impl InflightVetKdGuard {
                     st.inflight_vetkd_gas.remove(&self.billed_account);
                 }
             }
+            if let Some(secs) = self.public_timelock_secs {
+                st.inflight_public_timelocks.remove(&secs);
+            }
             self.released = true;
         }
     }
+}
+
+/// Cached read-only `V8` proof snapshot for the latest finalized block (`B17`).
+/// Built at most once per `(height, header_hash)` and shared via `Arc` so proofs & JSON encode
+/// completely outside the global gateway mutex.
+#[derive(Debug)]
+struct CachedV8ProofIndex {
+    height: u64,
+    header_hash: Hash256,
+    state_root: Hash256,
+    kv_map: BTreeMap<Hash256, Vec<u8>>,
+    block_json: Value,
+    sig_cbor_hex: String,
+    pk_cbor_hex: String,
+    pk_digest_hex: String,
 }
 
 impl Drop for InflightVetKdGuard {
@@ -2294,6 +2338,20 @@ impl Drop for InflightVetKdGuard {
             };
         }
     }
+}
+
+/// Cached CA-signed `/pki/mtc/{track}/cosigners.json` payload (`M12`).
+#[derive(Clone, Debug)]
+struct CachedMtcCosignersStatus {
+    revision: u64,
+    log_number: u16,
+    tree_size: u64,
+    root_hash: [u8; 32],
+    retired_len: usize,
+    active_landmarks_hash: [u8; 32],
+    issued_unix: u64,
+    expires_unix: u64,
+    body_bytes: Vec<u8>,
 }
 
 pub struct AcmeGatewayState {
@@ -2332,6 +2390,16 @@ pub struct AcmeGatewayState {
     /// Test-only fault injection hook for post-settlement MTC finalize steps (`"checkpoint"` | `"assemble"`, `M13`).
     pub fail_next_mtc_post_settle_step: Option<&'static str>,
     pub mtc_window_id: u64,
+    /// Incremental per-track revoked MTC serial sets updated on revocation/restore (`M12`: avoids
+    /// `O(N_total_certs)` full registry scans on every `GET /pki/mtc/{track}/cosigners.json`).
+    pub mtc_revoked_serials: BTreeMap<MtcCaTrack, BTreeSet<u64>>,
+    /// Monotonic revision bumped on MTC revocations, retirements, or restores to invalidate cached
+    /// signed `cosigners.json` responses immediately (`M12`).
+    pub mtc_status_revision: u64,
+    mtc_cosigners_cache: Mutex<BTreeMap<MtcCaTrack, CachedMtcCosignersStatus>>,
+    /// Revoked certificate serials whose in-memory revocation succeeded but disk persistence failed,
+    /// allowing idempotent HTTP retry to flush durability without returning `alreadyRevoked` (`M13`).
+    pub unpersisted_revocations: BTreeSet<Vec<u8>>,
     pub latest_crl_der: Vec<u8>,
     /// Root-signed CRL of revoked CA certificates (CDP of the ICA certificate).
     pub latest_root_crl_der: Vec<u8>,
@@ -2345,6 +2413,10 @@ pub struct AcmeGatewayState {
     pub next_vetkd_session: u64,
     /// In-memory `Gas` reservations for concurrent `/pki/vetkd/derive` RPCs running without the lock.
     pub(crate) inflight_vetkd_gas: BTreeMap<AccountId, u64>,
+    /// In-flight public UTC timelock derivations deduplicated across concurrent `/pki/vetkd/derive` calls (`R2-TB-05`).
+    pub(crate) inflight_public_timelocks: BTreeSet<u64>,
+    /// Per-finalized-block cached `V8` proof index shared via `Arc` (`B17`).
+    cached_v8_proof_index: Mutex<Option<Arc<CachedV8ProofIndex>>>,
     /// Maps EAB sponsor `kid` -> standard registered on-chain `AccountId`.
     pub sponsor_accounts: BTreeMap<String, AccountId>,
     pub blocks: Vec<PkiBlockHeader>,
@@ -2411,22 +2483,86 @@ impl AcmeGatewayState {
         *self.mtc_http_view.write().unwrap() = self.chain.cert_registry.mtc_logs.clone();
     }
 
+    /// Rebuilds the incremental per-track revoked MTC serial index from `cert_registry` (used once
+    /// on startup / cold restore) and bumps `mtc_status_revision` (`M12`).
+    pub fn rebuild_mtc_revoked_index(&mut self) {
+        let mut by_track: BTreeMap<MtcCaTrack, BTreeSet<u64>> = BTreeMap::new();
+        by_track.insert(MtcCaTrack::TrackAPublicWebPki, BTreeSet::new());
+        by_track.insert(MtcCaTrack::TrackBSovereignAgent, BTreeSet::new());
+        for rec in self.chain.cert_registry.records.values() {
+            if matches!(rec.status, CertLifecycleStatus::Revoked { .. })
+                && rec.serial_bytes.len() == 8
+            {
+                let s = u64::from_be_bytes(rec.serial_bytes.as_slice().try_into().unwrap());
+                if s >= MTC_MIN_SERIAL {
+                    let log_no = (s >> 48) as u16;
+                    if MtcCaTrack::TrackAPublicWebPki.allows_log_number(log_no) {
+                        by_track
+                            .entry(MtcCaTrack::TrackAPublicWebPki)
+                            .or_default()
+                            .insert(s);
+                    } else if MtcCaTrack::TrackBSovereignAgent.allows_log_number(log_no) {
+                        by_track
+                            .entry(MtcCaTrack::TrackBSovereignAgent)
+                            .or_default()
+                            .insert(s);
+                    }
+                }
+            }
+        }
+        self.mtc_revoked_serials = by_track;
+        self.invalidate_mtc_status_cache();
+    }
+
+    /// Records a newly revoked MTC serial in `O(log R)` and invalidates cached status (`M12`).
+    pub fn note_revoked_cert_serial(&mut self, serial_be: &[u8]) {
+        if serial_be.len() == 8 {
+            let s = u64::from_be_bytes(serial_be.try_into().unwrap());
+            if s >= MTC_MIN_SERIAL {
+                let log_no = (s >> 48) as u16;
+                if MtcCaTrack::TrackAPublicWebPki.allows_log_number(log_no) {
+                    self.mtc_revoked_serials
+                        .entry(MtcCaTrack::TrackAPublicWebPki)
+                        .or_default()
+                        .insert(s);
+                    self.invalidate_mtc_status_cache();
+                } else if MtcCaTrack::TrackBSovereignAgent.allows_log_number(log_no) {
+                    self.mtc_revoked_serials
+                        .entry(MtcCaTrack::TrackBSovereignAgent)
+                        .or_default()
+                        .insert(s);
+                    self.invalidate_mtc_status_cache();
+                }
+            }
+        }
+    }
+
+    pub fn invalidate_mtc_status_cache(&mut self) {
+        self.mtc_status_revision = self.mtc_status_revision.saturating_add(1);
+        self.mtc_cosigners_cache.lock().unwrap().clear();
+    }
+
     /// Runs the CA Cosigner (`CA Cosigner ID == CA ID`) + independent external TCP/HTTP Mirror
     /// Cosigner services (`M02`, `M03`).
-    ///
-    /// First stages a CA-signed checkpoint into `mtc_http_view`, then requests each independent
-    /// external Mirror Cosigner daemon to pull `/mtc/{track}/{log_no}/{checkpoint,landmarks,consistency,tile/*}`
-    /// over HTTP, audit append-only consistency + incremental leaf hashes + Track policy, and return
-    /// verified checkpoint (`timestamp > 0`) and covering-subtree (`timestamp == 0`) signatures.
-    /// Fails closed if the Track's cosigner policy quorum (e.g. Track A requires CA + `>= 2` distinct
-    /// independent mirror operator orgs) is not satisfied (`M02`).
     pub fn mint_mtc_checkpoint_for_track(
         &mut self,
         track: MtcCaTrack,
         now_unix: u64,
     ) -> Result<crate::mtc_plants::tiled_log::MtcCheckpoint, String> {
-        let now_unix = now_unix.max(1);
         let log_no = self.chain.cert_registry.mtc_logs.current_log_number(track);
+        self.mint_mtc_checkpoint_for_log_inner(track, log_no, now_unix, None)
+    }
+
+    /// Mints a policy-cosigned checkpoint on `(track, log_no)` whose covering subtrees are
+    /// guaranteed to cover `prev_size_override` when set (`M10`).
+    fn mint_mtc_checkpoint_for_log_inner(
+        &mut self,
+        track: MtcCaTrack,
+        log_no: u16,
+        now_unix: u64,
+        prev_size_override: Option<u64>,
+    ) -> Result<crate::mtc_plants::tiled_log::MtcCheckpoint, String> {
+        let now_unix = now_unix.max(1);
         let ca_id = track.ca_id(QTN_DEFAULT_PEN);
         let (ca_pk_bytes, ca_sk_bytes) = match track {
             MtcCaTrack::TrackAPublicWebPki => (self.mtc_track_a_ca_pk, self.mtc_track_a_ca_sk),
@@ -2438,9 +2574,11 @@ impl AcmeGatewayState {
         // Stage a CA-only signed checkpoint in memory on a cloned store and publish it to
         // `mtc_http_view` (without writing `meta.cbor` to disk before mirror quorum succeeds; `MT-02`, `M03`):
         let mut staged_store = self.chain.cert_registry.mtc_logs.clone();
-        let mut staged_cp = staged_store
-            .current_log_mut(track)
-            .mint_checkpoint_in_memory_only(now_unix, |sub: &CosignedSubtree| {
+        let mut staged_cp = {
+            let staged_log = staged_store
+                .log_mut(track, log_no)
+                .ok_or_else(|| format!("MTC_LOG_GENERATION_NOT_FOUND: {}/{log_no}", track.slug()))?;
+            let sign_ca = |sub: &CosignedSubtree| {
                 let mut ca_sub = sub.clone();
                 ca_sub.cosigner_id = ca_id.clone();
                 let ca_sig = sign_cosigned_subtree_mldsa44(&ca_sk, &ca_sub)?;
@@ -2448,14 +2586,24 @@ impl AcmeGatewayState {
                     cosigner_id: ca_id.clone(),
                     signature: ByteBuf::from(ca_sig),
                 }])
-            })?;
+            };
+            match prev_size_override {
+                Some(prev_sz) => {
+                    staged_log.mint_checkpoint_in_memory_with_prev_size(now_unix, prev_sz, sign_ca)?
+                }
+                None => staged_log.mint_checkpoint_in_memory_only(now_unix, sign_ca)?,
+            }
+        };
         staged_cp.record_cosigner_note_meta(
             ca_id.clone(),
             MtcCosignerSigAlg::MlDsa44,
             &ca_pk_bytes,
             staged_cp.timestamp_unix,
         )?;
-        staged_store.current_log_mut(track).latest_checkpoint = Some(staged_cp.clone());
+        staged_store
+            .log_mut(track, log_no)
+            .unwrap()
+            .latest_checkpoint = Some(staged_cp.clone());
         *self.mtc_http_view.write().unwrap() = staged_store;
 
         let req_unix = unix_now_secs().max(1);
@@ -2577,9 +2725,10 @@ impl AcmeGatewayState {
             MtcCaTrack::TrackAPublicWebPki => MtcCosignerPolicy::track_a_cqrp(),
             MtcCaTrack::TrackBSovereignAgent => MtcCosignerPolicy::track_b_default(),
         };
-        let distinct_mirror_orgs: BTreeSet<&str> = mirror_bundles
+        let distinct_mirror_orgs: BTreeSet<String> = mirror_bundles
             .iter()
-            .map(|(ep, _)| ep.operator_org.as_str())
+            .map(|(ep, _)| ep.operator_org.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
             .collect();
         if distinct_mirror_orgs.len() < policy.min_independent_mirror_orgs {
             // Revert `mtc_http_view` back to the pre-stage committed store and fail closed (`M02`)!
@@ -2593,12 +2742,14 @@ impl AcmeGatewayState {
             ));
         }
 
-        let mut cp = self
-            .chain
-            .cert_registry
-            .mtc_logs
-            .current_log_mut(track)
-            .mint_checkpoint_in_memory_only(staged_cp.timestamp_unix, |sub: &CosignedSubtree| {
+        let mut cp = {
+            let log = self
+                .chain
+                .cert_registry
+                .mtc_logs
+                .log_mut(track, log_no)
+                .ok_or_else(|| format!("MTC_LOG_GENERATION_NOT_FOUND: {}/{log_no}", track.slug()))?;
+            let sign_all = |sub: &CosignedSubtree| {
                 let mut sigs = Vec::with_capacity(1 + mirror_bundles.len());
                 let mut ca_sub = sub.clone();
                 ca_sub.cosigner_id = ca_id.clone();
@@ -2625,7 +2776,16 @@ impl AcmeGatewayState {
                     }
                 }
                 Ok(sigs)
-            })?;
+            };
+            match prev_size_override {
+                Some(prev_sz) => log.mint_checkpoint_in_memory_with_prev_size(
+                    staged_cp.timestamp_unix,
+                    prev_sz,
+                    sign_all,
+                )?,
+                None => log.mint_checkpoint_in_memory_only(staged_cp.timestamp_unix, sign_all)?,
+            }
+        };
         cp.record_cosigner_note_meta(
             ca_id,
             MtcCosignerSigAlg::MlDsa44,
@@ -2641,11 +2801,17 @@ impl AcmeGatewayState {
             )?;
         }
         {
-            let log = self.chain.cert_registry.mtc_logs.current_log_mut(track);
-            log.latest_checkpoint = Some(cp.clone());
+            let log = self
+                .chain
+                .cert_registry
+                .mtc_logs
+                .log_mut(track, log_no)
+                .unwrap();
+            log.record_published_checkpoint(cp.clone());
             log.flush_checkpoint_note_meta(staged_cp.timestamp_unix)?;
         }
         self.mtc_window_id = self.mtc_window_id.saturating_add(1);
+        self.invalidate_mtc_status_cache();
         self.sync_mtc_http_view();
         Ok(cp)
     }
@@ -2677,6 +2843,7 @@ impl AcmeGatewayState {
             .allocate_landmark(now_unix, max_life)?;
         if rec.is_some() {
             self.mtc_last_landmark_unix.insert(track, now_unix);
+            self.invalidate_mtc_status_cache();
             self.sync_mtc_http_view();
         }
         Ok(rec)
@@ -2766,16 +2933,38 @@ impl AcmeGatewayState {
             return Err("INJECTED_POST_SETTLEMENT_CHECKPOINT_FAILURE".into());
         }
 
+        // First search `latest_checkpoint` AND bounded `recent_checkpoints` on `prog.log_number` (`M10`).
+        // If no cached checkpoint covers `prog.index`, mint a new checkpoint covering `[prog.index, tree_size)`
+        // (using normal progression if `latest_checkpoint` has not passed `prog.index`, or targeted
+        // `prev_size_override = prog.index` if later checkpoints already advanced past `prog.index`).
         let existing_cp = self
             .chain
             .cert_registry
             .mtc_logs
             .log(prog.track, prog.log_number)
-            .and_then(|l| l.latest_checkpoint.clone())
-            .filter(|cp| cp.tree_size > prog.index && cp.covering_for_index(prog.index).is_some());
+            .and_then(|l| l.find_covering_checkpoint_for_index(prog.index));
         let cp = match existing_cp {
             Some(c) => c,
-            None => self.mint_mtc_checkpoint_for_track(prog.track, now_unix)?,
+            None => {
+                let latest_sz = self
+                    .chain
+                    .cert_registry
+                    .mtc_logs
+                    .log(prog.track, prog.log_number)
+                    .and_then(|l| l.latest_checkpoint.as_ref().map(|c| c.tree_size))
+                    .unwrap_or(0);
+                let prev_override = if latest_sz > prog.index {
+                    Some(prog.index)
+                } else {
+                    None
+                };
+                self.mint_mtc_checkpoint_for_log_inner(
+                    prog.track,
+                    prog.log_number,
+                    now_unix,
+                    prev_override,
+                )?
+            }
         };
         let (cov_sub, cov_sigs) = cp
             .covering_for_index(prog.index)
@@ -3190,14 +3379,14 @@ impl AcmeGatewayState {
             return;
         };
         let mut tracker = self.wal_tracker.lock().unwrap();
-        self.persist_full_compacted_snapshot_locked(dir, &mut tracker);
+        let _ = self.persist_full_compacted_snapshot_locked(dir, &mut tracker);
     }
 
     fn persist_full_compacted_snapshot_locked(
         &self,
         dir: &Path,
         tracker: &mut GatewayWalTracker,
-    ) {
+    ) -> Result<(), String> {
         let snap = GatewayPersistentSnapshot {
             schema_version: STORAGE_SCHEMA_VERSION,
             root_cert_der: ByteBuf::from(self.chain.root_cert_der.clone()),
@@ -3246,43 +3435,42 @@ impl AcmeGatewayState {
                 .collect(),
         };
         let path = state_snapshot_path(dir);
-        if let Err(e) = save_compact_cbor_atomic(&path, &snap, false) {
-            eprintln!("[qtn-core] WARNING: failed to persist {}: {}", path.display(), e);
-            return;
-        }
+        save_compact_cbor_atomic(&path, &snap, false).map_err(|e| {
+            let msg = format!("failed to persist {}: {}", path.display(), e);
+            eprintln!("[qtn-core] WARNING: {msg}");
+            msg
+        })?;
         let wal_path = gateway_wal_path(dir);
-        match OpenOptions::new()
+        let f = OpenOptions::new()
             .create(true)
             .write(true)
             .truncate(true)
             .open(&wal_path)
-        {
-            Ok(f) => {
-                let _ = f.sync_data();
-                tracker.wal_file = Some(f);
-                tracker.last_persisted_chain_height = self.chain.height;
-                tracker.last_persisted_header_hash = self.chain.last_block_header_hash;
-                tracker.frames_since_compact = 0;
-                tracker.initialized = true;
-                self.chain
-                    .arm_wal_baseline_state_root(self.chain.v8_state_root());
-            }
-            Err(e) => {
-                eprintln!(
-                    "[qtn-core] WARNING: failed to reset {}: {}",
-                    wal_path.display(),
-                    e
-                );
-            }
-        }
+            .map_err(|e| {
+                let msg = format!("failed to reset {}: {}", wal_path.display(), e);
+                eprintln!("[qtn-core] WARNING: {msg}");
+                msg
+            })?;
+        f.sync_data().map_err(|e| {
+            let msg = format!("failed to fsync reset {}: {}", wal_path.display(), e);
+            eprintln!("[qtn-core] WARNING: {msg}");
+            msg
+        })?;
+        tracker.wal_file = Some(f);
+        tracker.last_persisted_chain_height = self.chain.height;
+        tracker.last_persisted_header_hash = self.chain.last_block_header_hash;
+        tracker.frames_since_compact = 0;
+        tracker.initialized = true;
+        self.chain
+            .arm_wal_baseline_state_root(self.chain.v8_state_root());
+        Ok(())
     }
 
-    /// Persists gateway + chain ledger mutations incrementally to `<data_dir>/gateway.wal` (skipping
-    /// full `export_ledger_snapshot()` on 63/64 operations) and compacts to `state.cbor` every
-    /// [`GATEWAY_WAL_COMPACT_INTERVAL`] frames (`MT-02`).
-    pub fn persist_snapshot(&self) {
+    /// Persists gateway + chain ledger mutations incrementally to `<data_dir>/gateway.wal` (or falls
+    /// back to atomic full snapshot compaction) and surfaces any persistence failure as `Err` (`M13`).
+    pub fn try_persist_snapshot(&self) -> Result<(), String> {
         let Some(ref dir) = self.config.data_dir else {
-            return;
+            return Ok(());
         };
         let mut tracker = self.wal_tracker.lock().unwrap();
         let cur_state_root = self.chain.v8_state_root();
@@ -3294,8 +3482,7 @@ impl AcmeGatewayState {
             || self.chain.wal_unjournaled_mutation.load(Ordering::SeqCst)
             || expected_baseline != Some(cur_state_root)
         {
-            self.persist_full_compacted_snapshot_locked(dir, &mut tracker);
-            return;
+            return self.persist_full_compacted_snapshot_locked(dir, &mut tracker);
         }
 
         let delta_blocks_res: Result<Vec<PersistedWalBlockCbor>, String> =
@@ -3348,8 +3535,7 @@ impl AcmeGatewayState {
                 }
             };
         let (Ok(new_blocks), Ok(meta)) = (delta_blocks_res, self.build_ephemeral_meta_cbor()) else {
-            self.persist_full_compacted_snapshot_locked(dir, &mut tracker);
-            return;
+            return self.persist_full_compacted_snapshot_locked(dir, &mut tracker);
         };
 
         let frame = GatewayWalFrameCbor {
@@ -3359,12 +3545,10 @@ impl AcmeGatewayState {
             meta,
         };
         let Ok(payload) = cbor2::to_canonical_vec(&frame) else {
-            self.persist_full_compacted_snapshot_locked(dir, &mut tracker);
-            return;
+            return self.persist_full_compacted_snapshot_locked(dir, &mut tracker);
         };
         let Ok(len_u32) = u32::try_from(payload.len()) else {
-            self.persist_full_compacted_snapshot_locked(dir, &mut tracker);
-            return;
+            return self.persist_full_compacted_snapshot_locked(dir, &mut tracker);
         };
         let digest: [u8; 32] = Sha256::digest(&payload).into();
         let mut record = Vec::with_capacity(40 + payload.len());
@@ -3388,10 +3572,16 @@ impl AcmeGatewayState {
             tracker.last_persisted_chain_height = self.chain.height;
             tracker.last_persisted_header_hash = self.chain.last_block_header_hash;
             tracker.frames_since_compact += 1;
+            Ok(())
         } else {
             tracker.wal_file = None;
-            self.persist_full_compacted_snapshot_locked(dir, &mut tracker);
+            self.persist_full_compacted_snapshot_locked(dir, &mut tracker)
         }
+    }
+
+    /// Best-effort wrapper around [`Self::try_persist_snapshot`] for background / non-critical updates.
+    pub fn persist_snapshot(&self) {
+        let _ = self.try_persist_snapshot();
     }
 
     /// DNS proof for gateway identity bindings: `Ok` if `account` holds a `valid` ACME
@@ -3961,6 +4151,7 @@ fn build_or_restore_genesis_registry(
         updated_at_height: 1,
         expires_at_height: 1 + 10 * 365 * 43_200,
         status: CertLifecycleStatus::Active,
+        expires_at_unix_secs: 0,
     };
     let ica_spki_hash: Hash256 =
         Sha256::digest(encode_spki_ml_dsa_65(&ica_transcript.pk_bytes)).into();
@@ -3972,6 +4163,7 @@ fn build_or_restore_genesis_registry(
         updated_at_height: 2,
         expires_at_height: 2 + 5 * 365 * 43_200,
         status: CertLifecycleStatus::Active,
+        expires_at_unix_secs: 0,
     };
 
     let mut cert_registry = CertRegistryLedger::new();
@@ -4473,6 +4665,9 @@ pub fn start_gateway_with_config(
         if chain.beacon_window_blocks == 0 {
             chain.beacon_window_blocks = crate::chain_kernel::DEFAULT_STRONG_BEACON_WINDOW_BLOCKS;
         }
+        if chain.beacon_window_slots == 0 && chain.genesis_unix_ms > 0 {
+            chain.beacon_window_slots = crate::chain_kernel::DEFAULT_STRONG_BEACON_WINDOW_SLOTS;
+        }
         chain.set_local_randao_seed_from_genesis(&genesis_seed);
         for (kid, aid) in &snap.sponsor_accounts {
             sponsor_accounts.entry(kid.clone()).or_insert(*aid);
@@ -4632,6 +4827,10 @@ pub fn start_gateway_with_config(
         pending_settled_mtc_orders: BTreeMap::new(),
         fail_next_mtc_post_settle_step: None,
         mtc_window_id: 1,
+        mtc_revoked_serials: BTreeMap::new(),
+        mtc_status_revision: 1,
+        mtc_cosigners_cache: Mutex::new(BTreeMap::new()),
+        unpersisted_revocations: BTreeSet::new(),
         latest_crl_der: Vec::new(),
         latest_root_crl_der: Vec::new(),
         crl_this_update_unix: 0,
@@ -4640,6 +4839,8 @@ pub fn start_gateway_with_config(
         block_consensus_sigs: BTreeMap::new(),
         next_vetkd_session: 1,
         inflight_vetkd_gas: BTreeMap::new(),
+        inflight_public_timelocks: BTreeSet::new(),
+        cached_v8_proof_index: Mutex::new(None),
         sponsor_accounts,
         blocks: genesis_blocks,
         active_nonces: BTreeSet::new(),
@@ -4720,6 +4921,7 @@ pub fn start_gateway_with_config(
                 .insert(prog.order_id.clone(), prog);
         }
         state.mtc_window_id = snap.mtc_window_id;
+        state.rebuild_mtc_revoked_index();
         state.sync_mtc_http_view();
         // Re-certify latest V8 state root so ICCSA fetches work immediately after restart
         let cur_h = state.chain.height;
@@ -5743,44 +5945,84 @@ pub(crate) fn account_proof_json(
     }))
 }
 
-/// JSON unified `V8` inclusion/exclusion proof bundle for `GET /chain/state/proof/{state_key_hex}`
-/// (verified by [`crate::light_client::verify_v8_state_proof_json`]).
-pub(crate) fn state_proof_json(
-    chain: &QuantumTrustChain,
+impl AcmeGatewayState {
+    /// Returns a cached read-only `V8` proof snapshot for the latest finalized block (`B17`),
+    /// building the sorted state map AT MOST ONCE per finalized `(height, header_hash)` and
+    /// verifying `v8_state_root == blk.state_root` in the same pass.
+    fn get_or_build_v8_proof_index(&self) -> Result<Arc<CachedV8ProofIndex>, (u16, String)> {
+        let blk = self
+            .chain
+            .finalized_chain
+            .last()
+            .ok_or((409, "no finalized block yet".to_string()))?;
+        if !self.chain.pending_system_ops.is_empty() {
+            return Err((
+                409,
+                "chain state has unsealed pending system ops; retry after the next block"
+                    .to_string(),
+            ));
+        }
+        let header_hash = blk.header_hash();
+        {
+            let guard = self.cached_v8_proof_index.lock().unwrap();
+            if let Some(ref idx) = *guard {
+                if idx.height == blk.height
+                    && idx.header_hash == header_hash
+                    && idx.state_root == blk.state_root
+                {
+                    return Ok(Arc::clone(idx));
+                }
+            }
+        }
+        let (root, kv_map) = self
+            .chain
+            .export_v8_state_index()
+            .map_err(|e| (500, e))?;
+        if root != blk.state_root {
+            return Err((
+                409,
+                "chain state changed after the latest block; retry after the next block"
+                    .to_string(),
+            ));
+        }
+        let sig_cbor = cbor2::to_canonical_vec(&blk.fast_plane_finality_sig)
+            .map_err(|e| (500, e.to_string()))?;
+        let pk_cbor = cbor2::to_canonical_vec(&self.chain.fast_consensus.pk)
+            .map_err(|e| (500, e.to_string()))?;
+        let idx = Arc::new(CachedV8ProofIndex {
+            height: blk.height,
+            header_hash,
+            state_root: root,
+            kv_map,
+            block_json: finalized_block_proof_header_json(blk),
+            sig_cbor_hex: hex::encode(sig_cbor),
+            pk_cbor_hex: hex::encode(pk_cbor),
+            pk_digest_hex: hex::encode(self.chain.fast_consensus.pk.digest()),
+        });
+        *self.cached_v8_proof_index.lock().unwrap() = Some(Arc::clone(&idx));
+        Ok(idx)
+    }
+}
+
+fn state_proof_json_from_index(
+    idx: &CachedV8ProofIndex,
     state_key: &Hash256,
 ) -> Result<Value, (u16, String)> {
-    let blk = chain
-        .finalized_chain
-        .last()
-        .ok_or((409, "no finalized block yet".to_string()))?;
-    if chain.v8_state_root() != blk.state_root {
-        return Err((
-            409,
-            "chain state changed after the latest block; retry after the next block".to_string(),
-        ));
-    }
-    let proof = chain
-        .v8_state_proof(state_key)
-        .map_err(|e| (500, e))?;
+    let proof = crate::state_delta::prove_standalone_v8_state_key(&idx.kv_map, state_key);
     let kind = match &proof {
         crate::state_delta::V8StateProof::Inclusion(_) => "inclusion",
         crate::state_delta::V8StateProof::Exclusion { .. } => "exclusion",
     };
     let proof_cbor = cbor2::to_canonical_vec(&proof).map_err(|e| (500, e.to_string()))?;
-    let sig_cbor =
-        cbor2::to_canonical_vec(&blk.fast_plane_finality_sig).map_err(|e| (500, e.to_string()))?;
-    let pk_cbor =
-        cbor2::to_canonical_vec(&chain.fast_consensus.pk).map_err(|e| (500, e.to_string()))?;
-    let block_json = finalized_block_proof_header_json(blk);
     Ok(json!({
         "proofFormat": "standalone-v8",
         "kind": kind,
         "stateKeyHex": hex::encode(state_key),
         "stateProofCborHex": hex::encode(proof_cbor),
-        "block": block_json,
-        "finalitySignatureCborHex": hex::encode(sig_cbor),
-        "consensusPublicKeyCborHex": hex::encode(pk_cbor),
-        "consensusPkDigestHex": hex::encode(chain.fast_consensus.pk.digest()),
+        "block": idx.block_json.clone(),
+        "finalitySignatureCborHex": idx.sig_cbor_hex.clone(),
+        "consensusPublicKeyCborHex": idx.pk_cbor_hex.clone(),
+        "consensusPkDigestHex": idx.pk_digest_hex.clone(),
     }))
 }
 
@@ -6311,43 +6553,129 @@ fn handle_http_connection(
                 return;
             }
             if req.method == "GET" && action == "cosigners.json" {
-                let st = shared_state.lock().unwrap();
+                // O(R_revoked) incremental index + TTL-cached signed payload; ML-DSA-44 signing runs
+                // OUTSIDE the global `shared_state` lock so status queries never stall issuance/revocation (`M12`).
                 let now_unix = unix_now_secs();
-                let log = st.chain.cert_registry.mtc_logs.current_log(track);
-                let (ca_pk, ca_sk_bytes) = match track {
-                    MtcCaTrack::TrackAPublicWebPki => (&st.mtc_track_a_ca_pk, st.mtc_track_a_ca_sk),
-                    MtcCaTrack::TrackBSovereignAgent => (&st.mtc_track_b_ca_pk, st.mtc_track_b_ca_sk),
-                };
-                let mut revoked_serials: Vec<u64> = Vec::new();
-                for rec in st.chain.cert_registry.records.values() {
-                    if matches!(rec.status, CertLifecycleStatus::Revoked { .. })
-                        && rec.serial_bytes.len() == 8
-                    {
-                        let s = u64::from_be_bytes(rec.serial_bytes.as_slice().try_into().unwrap());
-                        if s >= MTC_MIN_SERIAL && track.allows_log_number((s >> 48) as u16) {
-                            revoked_serials.push(s);
+                let (
+                    cached_hit,
+                    revision_snap,
+                    ca_id_snap,
+                    ca_pk_snap,
+                    ca_sk_bytes,
+                    log_number_snap,
+                    tree_size_snap,
+                    root_hash_snap,
+                    revoked_serials,
+                    retired_ranges,
+                    mirrors_snap,
+                    landmarks_snap,
+                    active_lm_hash,
+                ) = {
+                    let st = shared_state.lock().unwrap();
+                    let log = st.chain.cert_registry.mtc_logs.current_log(track);
+                    let log_number = log.log_number;
+                    let tree_size = log.tree_size();
+                    let root_hash = log.root_hash();
+                    let retired = match track {
+                        MtcCaTrack::TrackAPublicWebPki => {
+                            &st.chain.cert_registry.mtc_logs.track_a_retired_ranges
                         }
+                        MtcCaTrack::TrackBSovereignAgent => {
+                            &st.chain.cert_registry.mtc_logs.track_b_retired_ranges
+                        }
+                    };
+                    let active_lms = log.landmarks.active_trusted_subtrees(now_unix);
+                    let mut lm_hasher = Sha256::new();
+                    for lm in &active_lms {
+                        lm_hasher.update(lm.log_number.to_be_bytes());
+                        lm_hasher.update(lm.landmark_number.to_be_bytes());
+                        lm_hasher.update(lm.start.to_be_bytes());
+                        lm_hasher.update(lm.end.to_be_bytes());
+                        lm_hasher.update(lm.subtree_hash);
+                        lm_hasher.update(lm.expiry_unix.to_be_bytes());
                     }
-                }
-                revoked_serials.sort_unstable();
-                revoked_serials.dedup();
-                let retired_ranges = match track {
-                    MtcCaTrack::TrackAPublicWebPki => {
-                        &st.chain.cert_registry.mtc_logs.track_a_retired_ranges
-                    }
-                    MtcCaTrack::TrackBSovereignAgent => {
-                        &st.chain.cert_registry.mtc_logs.track_b_retired_ranges
+                    let lm_hash: [u8; 32] = lm_hasher.finalize().into();
+
+                    let hit = st
+                        .mtc_cosigners_cache
+                        .lock()
+                        .unwrap()
+                        .get(&track)
+                        .filter(|c| {
+                            c.revision == st.mtc_status_revision
+                                && c.log_number == log_number
+                                && c.tree_size == tree_size
+                                && c.root_hash == root_hash
+                                && c.retired_len == retired.len()
+                                && c.active_landmarks_hash == lm_hash
+                                && now_unix >= c.issued_unix
+                                && now_unix
+                                    < c.issued_unix
+                                        .saturating_add((MTC_REVOCATION_STATUS_TTL_SECS / 2).max(1))
+                                && now_unix < c.expires_unix
+                        })
+                        .map(|c| c.body_bytes.clone());
+                    if let Some(cached_body) = hit {
+                        (
+                            Some(cached_body),
+                            0,
+                            log.ca_id.clone(),
+                            [0u8; ML_DSA_44_PK_BYTES],
+                            [0u8; ML_DSA_44_SK_BYTES],
+                            0,
+                            0,
+                            [0u8; 32],
+                            Vec::new(),
+                            Vec::new(),
+                            Vec::new(),
+                            Vec::new(),
+                            [0u8; 32],
+                        )
+                    } else {
+                        let (ca_pk, ca_sk) = match track {
+                            MtcCaTrack::TrackAPublicWebPki => {
+                                (st.mtc_track_a_ca_pk, st.mtc_track_a_ca_sk)
+                            }
+                            MtcCaTrack::TrackBSovereignAgent => {
+                                (st.mtc_track_b_ca_pk, st.mtc_track_b_ca_sk)
+                            }
+                        };
+                        let rev_vec: Vec<u64> = st
+                            .mtc_revoked_serials
+                            .get(&track)
+                            .map(|set| set.iter().copied().collect())
+                            .unwrap_or_default();
+                        (
+                            None,
+                            st.mtc_status_revision,
+                            log.ca_id.clone(),
+                            ca_pk,
+                            ca_sk,
+                            log_number,
+                            tree_size,
+                            root_hash,
+                            rev_vec,
+                            retired.clone(),
+                            st.mtc_mirrors.clone(),
+                            active_lms,
+                            lm_hash,
+                        )
                     }
                 };
+                if let Some(body) = cached_hit {
+                    write_http_response(&mut stream, 200, "OK", "application/json", &[], &body);
+                    return;
+                }
+
                 let status_issued_unix = now_unix;
                 let status_expires_unix = now_unix.saturating_add(MTC_REVOCATION_STATUS_TTL_SECS);
                 let status_payload = match encode_mtc_revocation_status_signing_payload(
-                    &log.ca_id,
+                    &ca_id_snap,
                     status_issued_unix,
                     status_expires_unix,
-                    log.log_number,
+                    log_number_snap,
                     &revoked_serials,
-                    retired_ranges,
+                    &retired_ranges,
                 ) {
                     Ok(p) => p,
                     Err(e) => {
@@ -6355,7 +6683,10 @@ fn handle_http_connection(
                         return;
                     }
                 };
-                let Ok(ca_sk) = ml_dsa_44::PrivateKey::try_from_bytes(ca_sk_bytes) else {
+                let mut ca_sk_local = ca_sk_bytes;
+                let ca_sk_res = ml_dsa_44::PrivateKey::try_from_bytes(ca_sk_local);
+                ca_sk_local.zeroize();
+                let Ok(ca_sk) = ca_sk_res else {
                     write_http_response(&mut stream, 500, "Error", "text/plain", &[], b"CA SK error");
                     return;
                 };
@@ -6372,8 +6703,7 @@ fn handle_http_connection(
                         })
                     })
                     .collect();
-                let mirrors_json: Vec<Value> = st
-                    .mtc_mirrors
+                let mirrors_json: Vec<Value> = mirrors_snap
                     .iter()
                     .map(|m| {
                         json!({
@@ -6384,9 +6714,7 @@ fn handle_http_connection(
                         })
                     })
                     .collect();
-                let landmarks_json: Vec<Value> = log
-                    .landmarks
-                    .active_trusted_subtrees(now_unix)
+                let landmarks_json: Vec<Value> = landmarks_snap
                     .into_iter()
                     .map(|lm| {
                         json!({
@@ -6401,11 +6729,11 @@ fn handle_http_connection(
                     .collect();
                 let body = serde_json::to_vec_pretty(&json!({
                     "track": track.slug(),
-                    "caIdRelOidHex": hex::encode(log.ca_id.as_bytes()),
-                    "caCosignerPublicKeyHex": hex::encode(ca_pk),
-                    "currentLogNumber": log.log_number,
-                    "treeSize": log.tree_size(),
-                    "rootHashHex": hex::encode(log.root_hash()),
+                    "caIdRelOidHex": hex::encode(ca_id_snap.as_bytes()),
+                    "caCosignerPublicKeyHex": hex::encode(ca_pk_snap),
+                    "currentLogNumber": log_number_snap,
+                    "treeSize": tree_size_snap,
+                    "rootHashHex": hex::encode(root_hash_snap),
                     "mirrorCosigners": mirrors_json,
                     "activeLandmarkSubtrees": landmarks_json,
                     "revokedSerials": revoked_serials,
@@ -6415,6 +6743,25 @@ fn handle_http_connection(
                     "statusSignatureHex": hex::encode(status_sig),
                 }))
                 .unwrap();
+                {
+                    let st = shared_state.lock().unwrap();
+                    if st.mtc_status_revision == revision_snap {
+                        st.mtc_cosigners_cache.lock().unwrap().insert(
+                            track,
+                            CachedMtcCosignersStatus {
+                                revision: revision_snap,
+                                log_number: log_number_snap,
+                                tree_size: tree_size_snap,
+                                root_hash: root_hash_snap,
+                                retired_len: retired_ranges.len(),
+                                active_landmarks_hash: active_lm_hash,
+                                issued_unix: status_issued_unix,
+                                expires_unix: status_expires_unix,
+                                body_bytes: body.clone(),
+                            },
+                        );
+                    }
+                }
                 write_http_response(&mut stream, 200, "OK", "application/json", &[], &body);
                 return;
             }
@@ -6742,21 +7089,33 @@ fn handle_http_connection(
         let c = &st.chain;
         let vote_median = c.current_reserve_vote_median_uqtn();
         let next_reserve = c.gas_rate.next_epoch_reserve_rate(vote_median);
+        let active_slot = if c.genesis_unix_ms > 0 {
+            crate::clock::wall_slot(
+                c.genesis_unix_ms,
+                unix_now_ms().max(c.last_block_timestamp_ms),
+            )
+        } else {
+            c.height.saturating_add(1)
+        };
+        let next_window_slot = (c.gas_rate.window_index + 1).saturating_mul(GAS_RATE_WINDOW_BLOCKS);
         let gas_json = json!({
             "mintRateUqtn": c.gas_rate.mint_rate_uqtn,
             "nextBlockMintRateUqtn": c.next_block_gas_mint_rate_uqtn(),
+            "quotedAtSlot": active_slot,
             "projectedNextWindowRateUqtn": c.gas_rate.next_window_rate(c.total_gas_supply),
             "reserveRateUqtn": c.gas_rate.reserve_rate_uqtn,
             "currentVoteMedianUqtn": vote_median,
             "projectedNextReserveRateUqtn": next_reserve,
             "reserveEpoch": c.gas_rate.reserve_epoch,
+            "nextReserveEpochSlot": (c.gas_rate.reserve_epoch + 1).saturating_mul(EPOCH_BLOCKS),
             "nextReserveEpochHeight": (c.gas_rate.reserve_epoch + 1).saturating_mul(EPOCH_BLOCKS),
             "reserveVoteCount": c.reserve_rate_votes.len(),
             "minMintRateUqtn": MIN_GAS_MINT_RATE_UQTN,
             "maxMintRateUqtn": MAX_GAS_MINT_RATE_UQTN,
             "windowIndex": c.gas_rate.window_index,
             "windowBlocks": GAS_RATE_WINDOW_BLOCKS,
-            "nextWindowHeight": (c.gas_rate.window_index + 1).saturating_mul(GAS_RATE_WINDOW_BLOCKS),
+            "nextWindowSlot": next_window_slot,
+            "nextWindowHeight": next_window_slot,
             "targetGasPerWindow": c.gas_rate.target_gas_per_window,
             "maxMintPerWindow": c.gas_rate.max_mint_per_window(),
             "remainingMintCapacity": c.gas_rate.remaining_mint_capacity(),
@@ -6780,7 +7139,8 @@ fn handle_http_connection(
             },
         });
         let emission_json = json!({
-            "baseBlockRewardUqtn": block_base_emission_uqtn(c.height.saturating_add(1)),
+            "baseBlockRewardUqtn": block_base_emission_uqtn(active_slot),
+            "baseEmissionPerSlotUqtn": block_base_emission_uqtn(active_slot),
             "burnRecycledPerBlockUqtn": c.emission_ema.per_block_recycle_uqtn(),
             "initialBlockRewardUqtn": INITIAL_BLOCK_REWARD_UQTN,
             "tailBlockRewardUqtn": TAIL_BLOCK_REWARD_UQTN,
@@ -6821,6 +7181,8 @@ fn handle_http_connection(
             "latestStrongBeaconHex": hex::encode(c.latest_strong_beacon),
             "latestStrongBeaconRound": c.latest_strong_beacon_round,
             "beaconWindowBlocks": c.beacon_window_blocks,
+            "beaconWindowSlots": c.beacon_window_slots,
+            "thresholdEntropy": c.latest_strong_beacon_round > 0 && c.latest_strong_beacon != [0u8; 32],
             "pendingBeaconSeedsInBuffer": c.beacon_buffer.len(),
             "archivedBeaconNamespaceEntries": c.beacon_entries.len(),
         });
@@ -6913,8 +7275,8 @@ fn handle_http_connection(
                 json!({ "error": "state_key must be 32 bytes (64 hex chars)" }),
             ),
             Some(state_key) => {
-                let st = shared_state.lock().unwrap();
-                match state_proof_json(&st.chain, &state_key) {
+                let idx_res = shared_state.lock().unwrap().get_or_build_v8_proof_index();
+                match idx_res.and_then(|idx| state_proof_json_from_index(&idx, &state_key)) {
                     Ok(v) => (200, v),
                     Err((c, e)) => (c, json!({ "error": e })),
                 }
@@ -6931,21 +7293,52 @@ fn handle_http_connection(
         return;
     }
 
-    // Public PQ-drand randomness beacon endpoints (`QTN-BFT-CLOCK-BEACON-V1` §4.1).
+    // Public PQ-drand randomness beacon endpoints (`QTN-BFT-CLOCK-BEACON-V1` §4.1; `B02`, `B03`, `B17`, `R2-TB-03`).
     if req.method == "GET" && req.path == "/chain/randomness/latest" {
-        let st = shared_state.lock().unwrap();
-        let c = &st.chain;
-        let (code, reason, body) = match state_proof_json(c, &crate::state_delta::global_state_key())
+        let snap = {
+            let st = shared_state.lock().unwrap();
+            let c = &st.chain;
+            let meta = (
+                c.chain_id.clone(),
+                c.height,
+                c.last_block_timestamp_ms,
+                c.fast_beacon,
+                c.latest_strong_beacon,
+                c.latest_strong_beacon_round,
+                c.beacon_window_blocks,
+                c.beacon_window_slots,
+                c.latest_strong_beacon_round > 0 && c.latest_strong_beacon != [0u8; 32],
+            );
+            (st.get_or_build_v8_proof_index(), meta)
+        };
+        let (
+            idx_res,
+            (
+                chain_id,
+                height,
+                last_ts,
+                fast_beacon,
+                latest_strong,
+                strong_round,
+                win_blocks,
+                win_slots,
+                threshold_entropy,
+            ),
+        ) = snap;
+        let (code, reason, body) = match idx_res
+            .and_then(|idx| state_proof_json_from_index(&idx, &crate::state_delta::global_state_key()))
         {
             Ok(mut bundle) => {
                 bundle["beaconKind"] = json!("latest");
-                bundle["chainId"] = json!(c.chain_id);
-                bundle["height"] = json!(c.height);
-                bundle["timestampUnixMs"] = json!(c.last_block_timestamp_ms);
-                bundle["fastBeaconHex"] = json!(hex::encode(c.fast_beacon));
-                bundle["latestStrongBeaconHex"] = json!(hex::encode(c.latest_strong_beacon));
-                bundle["strongBeaconRound"] = json!(c.latest_strong_beacon_round);
-                bundle["beaconWindowBlocks"] = json!(c.beacon_window_blocks);
+                bundle["chainId"] = json!(chain_id);
+                bundle["height"] = json!(height);
+                bundle["timestampUnixMs"] = json!(last_ts);
+                bundle["fastBeaconHex"] = json!(hex::encode(fast_beacon));
+                bundle["latestStrongBeaconHex"] = json!(hex::encode(latest_strong));
+                bundle["strongBeaconRound"] = json!(strong_round);
+                bundle["beaconWindowBlocks"] = json!(win_blocks);
+                bundle["beaconWindowSlots"] = json!(win_slots);
+                bundle["thresholdEntropy"] = json!(threshold_entropy);
                 (200, "OK", bundle)
             }
             Err((409, e)) => (409, "Conflict", json!({ "error": e })),
@@ -6968,30 +7361,49 @@ fn handle_http_connection(
             write_http_response(&mut stream, 400, "Bad Request", "application/json", &[], &body);
             return;
         };
-        let st = shared_state.lock().unwrap();
-        let c = &st.chain;
         let round_key = crate::state_delta::beacon_round_state_key(round);
-        let Some(crate::state_delta::BeaconNamespaceEntry::StrongBeacon { strong_beacon }) =
-            c.beacon_entries.get(&round_key)
-        else {
-            let body = serde_json::to_vec_pretty(&json!({
-                "error": format!("StrongBeacon round {} not yet resolved", round),
-                "latestStrongBeaconRound": c.latest_strong_beacon_round,
-            }))
-            .unwrap();
-            write_http_response(&mut stream, 404, "Not Found", "application/json", &[], &body);
-            return;
+        let fetched = {
+            let st = shared_state.lock().unwrap();
+            let c = &st.chain;
+            match c.beacon_entries.get(&round_key) {
+                Some(crate::state_delta::BeaconNamespaceEntry::StrongBeacon { strong_beacon }) => {
+                    Ok((
+                        c.chain_id.clone(),
+                        strong_beacon.clone(),
+                        st.get_or_build_v8_proof_index(),
+                    ))
+                }
+                _ => Err(c.latest_strong_beacon_round),
+            }
         };
-        let (code, reason, body) = match state_proof_json(c, &round_key) {
+        let (chain_id, strong_beacon, idx_res) = match fetched {
+            Ok(v) => v,
+            Err(latest_round) => {
+                let body = serde_json::to_vec_pretty(&json!({
+                    "error": format!("StrongBeacon round {} not yet resolved", round),
+                    "latestStrongBeaconRound": latest_round,
+                }))
+                .unwrap();
+                write_http_response(&mut stream, 404, "Not Found", "application/json", &[], &body);
+                return;
+            }
+        };
+        let (code, reason, body) = match idx_res
+            .and_then(|idx| state_proof_json_from_index(&idx, &round_key))
+        {
             Ok(mut bundle) => {
                 bundle["beaconKind"] = json!("round");
-                bundle["chainId"] = json!(c.chain_id);
+                bundle["chainId"] = json!(chain_id);
                 bundle["strongBeaconRound"] = json!(strong_beacon.round);
                 bundle["targetHeight"] = json!(strong_beacon.target_height);
                 bundle["resolvedHeight"] = json!(strong_beacon.resolved_height);
                 bundle["resolvedTimestampUnixMs"] = json!(strong_beacon.resolved_timestamp_unix_ms);
                 bundle["strongBeaconHex"] = json!(hex::encode(*strong_beacon.beacon_output));
                 bundle["contributorCount"] = json!(strong_beacon.contributor_count);
+                bundle["minContributors"] = json!(strong_beacon.min_contributors);
+                bundle["weak"] = json!(strong_beacon.weak);
+                bundle["thresholdEntropy"] = json!(!strong_beacon.weak && strong_beacon.contributor_count > 0);
+                bundle["seedSetRootHex"] = json!(hex::encode(*strong_beacon.seed_set_root));
                 bundle["slashedCount"] = json!(strong_beacon.slashed_contributors.len());
                 bundle["slashedContributors"] = json!(strong_beacon.slashed_contributors);
                 bundle["skDigestHex"] = json!(hex::encode(*strong_beacon.sk_digest));
@@ -7014,40 +7426,73 @@ fn handle_http_connection(
             write_http_response(&mut stream, 400, "Bad Request", "application/json", &[], &body);
             return;
         };
-        let st = shared_state.lock().unwrap();
-        let c = &st.chain;
-        let Some(blk) = c.finalized_chain.iter().find(|b| b.height == target_h) else {
-            let body = serde_json::to_vec_pretty(&json!({
-                "error": format!("finalized block #{} not found", target_h),
-                "currentHeight": c.height,
-            }))
-            .unwrap();
-            write_http_response(&mut stream, 404, "Not Found", "application/json", &[], &body);
-            return;
+        let fetched = {
+            let st = shared_state.lock().unwrap();
+            let c = &st.chain;
+            match c.finalized_chain.iter().find(|b| b.height == target_h) {
+                Some(blk) => {
+                    let is_tip = blk.height == c.height;
+                    let tip_idx = if is_tip {
+                        st.get_or_build_v8_proof_index().ok()
+                    } else {
+                        None
+                    };
+                    Ok((
+                        c.chain_id.clone(),
+                        blk.clone(),
+                        c.fast_consensus.pk.clone(),
+                        is_tip,
+                        c.latest_strong_beacon,
+                        c.latest_strong_beacon_round,
+                        tip_idx,
+                    ))
+                }
+                None => Err(c.height),
+            }
+        };
+        let (chain_id, blk, consensus_pk, is_tip, tip_strong, tip_round, tip_idx) = match fetched {
+            Ok(v) => v,
+            Err(current_h) => {
+                let body = serde_json::to_vec_pretty(&json!({
+                    "error": format!("finalized block #{} not found", target_h),
+                    "currentHeight": current_h,
+                }))
+                .unwrap();
+                write_http_response(&mut stream, 404, "Not Found", "application/json", &[], &body);
+                return;
+            }
         };
         let sig_cbor = cbor2::to_canonical_vec(&blk.fast_plane_finality_sig).unwrap_or_default();
-        let pk_cbor = cbor2::to_canonical_vec(&c.fast_consensus.pk).unwrap_or_default();
-        let block_json = finalized_block_proof_header_json(blk);
+        let pk_cbor = cbor2::to_canonical_vec(&consensus_pk).unwrap_or_default();
+        let block_json = finalized_block_proof_header_json(&blk);
+        // `B02` / `R2-TB-04`: NEVER attach current tip's `latestStrongBeaconHex` to a historical
+        // block without a matching `GLOBAL` state proof!
         let mut bundle = json!({
             "proofFormat": "standalone-v8",
             "beaconKind": "height",
-            "chainId": c.chain_id,
+            "chainId": chain_id,
             "height": blk.height,
             "timestampUnixMs": blk.timestamp_unix_ms,
             "fastBeaconHex": hex::encode(blk.block_entropy),
             "randaoRevealHex": hex::encode(*blk.pos_seal.randao_reveal),
             "nextRandaoCommitHex": hex::encode(*blk.pos_seal.next_randao_commit),
-            "latestStrongBeaconHex": hex::encode(c.latest_strong_beacon),
-            "strongBeaconRound": c.latest_strong_beacon_round,
+            "strongBeaconIncluded": false,
             "block": block_json,
             "finalitySignatureCborHex": hex::encode(sig_cbor),
             "consensusPublicKeyCborHex": hex::encode(pk_cbor),
-            "consensusPkDigestHex": hex::encode(c.fast_consensus.pk.digest()),
+            "consensusPkDigestHex": hex::encode(consensus_pk.digest()),
         });
-        if blk.height == c.height {
-            if let Ok(tip_proof) = state_proof_json(c, &crate::state_delta::global_state_key()) {
-                bundle["stateKeyHex"] = tip_proof["stateKeyHex"].clone();
-                bundle["stateProofCborHex"] = tip_proof["stateProofCborHex"].clone();
+        if is_tip {
+            if let Some(idx) = tip_idx {
+                if let Ok(tip_proof) =
+                    state_proof_json_from_index(&idx, &crate::state_delta::global_state_key())
+                {
+                    bundle["strongBeaconIncluded"] = json!(true);
+                    bundle["latestStrongBeaconHex"] = json!(hex::encode(tip_strong));
+                    bundle["strongBeaconRound"] = json!(tip_round);
+                    bundle["stateKeyHex"] = tip_proof["stateKeyHex"].clone();
+                    bundle["stateProofCborHex"] = tip_proof["stateProofCborHex"].clone();
+                }
             }
         }
         let bytes = serde_json::to_vec_pretty(&bundle).unwrap();
@@ -7055,7 +7500,7 @@ fn handle_http_connection(
         return;
     }
 
-    // Public PQ UTC Timelock release endpoint (`QTN-BFT-CLOCK-BEACON-V1` §4.2).
+    // Public PQ UTC Timelock release endpoint (`QTN-BFT-CLOCK-BEACON-V1` §4.2; `B08`, `B17`, `B18`).
     if req.method == "GET"
         && (req.path.starts_with("/chain/timelock/utc/") || req.path.starts_with("/chain/timelock/"))
     {
@@ -7072,35 +7517,52 @@ fn handle_http_connection(
             write_http_response(&mut stream, 400, "Bad Request", "application/json", &[], &body);
             return;
         };
-        let st = shared_state.lock().unwrap();
-        let c = &st.chain;
         let tl_key = crate::state_delta::timelock_utc_state_key(unlock_unix_secs);
-        if let Some(crate::state_delta::BeaconNamespaceEntry::PublicTimelockKey { timelock_key }) =
-            c.beacon_entries.get(&tl_key)
-        {
+        let fetched = {
+            let st = shared_state.lock().unwrap();
+            let c = &st.chain;
+            if let Some(crate::state_delta::BeaconNamespaceEntry::PublicTimelockKey { timelock_key }) =
+                c.beacon_entries.get(&tl_key)
+            {
+                Ok((
+                    c.chain_id.clone(),
+                    timelock_key.clone(),
+                    st.get_or_build_v8_proof_index().ok(),
+                ))
+            } else {
+                Err(c.last_block_timestamp_ms)
+            }
+        };
+        if let Ok((chain_id, timelock_key, idx_opt)) = fetched {
             let wants_cbor = req.query.get("format").is_some_and(|f| f == "cbor")
                 || req
                     .headers
                     .get("accept")
                     .is_some_and(|a| a.contains("application/cbor"));
-            let cache_hdr = [(
-                "Cache-Control",
-                "public, max-age=31536000, immutable".to_string(),
-            )];
             if wants_cbor {
+                // `B18`: Only the write-once raw CBOR key bytes carry `immutable` + `Vary: Accept`.
+                let cbor_hdrs = [
+                    (
+                        "Cache-Control",
+                        "public, max-age=31536000, immutable".to_string(),
+                    ),
+                    ("Vary", "Accept".to_string()),
+                ];
                 write_http_response(
                     &mut stream,
                     200,
                     "OK",
                     "application/cbor",
-                    &cache_hdr,
+                    &cbor_hdrs,
                     &timelock_key.packed_sk_cbor,
                 );
                 return;
             }
             let enforced_scope = VetKdIdentityScope::TimeLockUnixSec { unlock_unix_secs }
-                .canonical_scope_for_chain(&c.chain_id);
-            let mut body = state_proof_json(c, &tl_key).unwrap_or_else(|_| json!({}));
+                .canonical_scope_for_chain(&chain_id);
+            let mut body = idx_opt
+                .and_then(|idx| state_proof_json_from_index(&idx, &tl_key).ok())
+                .unwrap_or_else(|| json!({}));
             body["status"] = json!("unlocked");
             body["unlockUnixSecs"] = json!(unlock_unix_secs);
             body["extractedHeight"] = json!(timelock_key.resolved_height);
@@ -7111,24 +7573,30 @@ fn handle_http_connection(
             body["packedSkBytes"] = json!(timelock_key.packed_sk_cbor.len());
             body["packedSkCborHex"] = json!(hex::encode(&timelock_key.packed_sk_cbor));
             let bytes = serde_json::to_vec_pretty(&body).unwrap();
+            // `B18`: Dynamic proof JSON varies with chain tip height, so use short cache + `Vary: Accept`.
+            let json_hdrs = [
+                ("Cache-Control", "public, max-age=60".to_string()),
+                ("Vary", "Accept".to_string()),
+            ];
             write_http_response(
                 &mut stream,
                 200,
                 "OK",
                 "application/json",
-                &cache_hdr,
+                &json_hdrs,
                 &bytes,
             );
             return;
         }
-        let now_ms = crate::clock::unix_now_ms().max(c.last_block_timestamp_ms);
-        let now_secs = now_ms / 1_000;
-        if now_secs < unlock_unix_secs {
-            let retry_after = unlock_unix_secs - now_secs;
+        // `B08`: Gate 425 strictly on finalized chain BFT timestamp (matching multi-host validator_rpc!).
+        let bft_ts_ms = fetched.unwrap_err();
+        let bft_secs = bft_ts_ms / 1_000;
+        if bft_secs < unlock_unix_secs {
+            let retry_after = unlock_unix_secs - bft_secs;
             let body = serde_json::to_vec_pretty(&json!({
                 "status": "locked",
                 "unlockUnixSecs": unlock_unix_secs,
-                "bftTimestampUnixMs": now_ms,
+                "bftTimestampUnixMs": bft_ts_ms,
                 "retryAfterSecs": retry_after,
             }))
             .unwrap();
@@ -7145,7 +7613,7 @@ fn handle_http_connection(
         let body = serde_json::to_vec_pretty(&json!({
             "status": "awaiting_extraction",
             "unlockUnixSecs": unlock_unix_secs,
-            "bftTimestampUnixMs": now_ms,
+            "bftTimestampUnixMs": bft_ts_ms,
             "detail": "timelock UTC reached; extract once via POST /pki/vetkd/derive with public tpk to archive permanently",
         }))
         .unwrap();
@@ -7479,6 +7947,7 @@ fn handle_http_connection(
                     st.roll_mtc_tree_head();
                 }
                 if let Some(serial_be) = revoked_serial_opt {
+                    st.note_revoked_cert_serial(&serial_be);
                     if let Some(ari_id) = st.cert_ari_by_serial.get(&serial_be).cloned() {
                         if let Some(meta) = st.cert_ari_by_id.get_mut(&ari_id) {
                             meta.revoked = true;
@@ -7494,7 +7963,21 @@ fn handle_http_connection(
                     }
                     st.metrics_certs_revoked += 1;
                 }
-                st.persist_snapshot();
+                if let Err(persist_err) = st.try_persist_snapshot() {
+                    let body = serde_json::to_vec_pretty(&json!({
+                        "error": format!("PERSISTENCE_FAILED: {persist_err}"),
+                    }))
+                    .unwrap();
+                    write_http_response(
+                        &mut stream,
+                        503,
+                        "Service Unavailable",
+                        "application/json",
+                        &[],
+                        &body,
+                    );
+                    return;
+                }
                 let summary = blk.to_summary(if is_cbor {
                     "rpc-tx-cbor"
                 } else {
@@ -7599,6 +8082,8 @@ fn handle_http_connection(
             }
         };
         let expires_at = target_height + DEFAULT_LEAF_VALIDITY_BLOCKS;
+        let now_bft_secs = (st.chain.last_block_timestamp_ms / 1_000).max(unix_now_secs());
+        let expires_at_unix_secs = now_bft_secs.saturating_add(DEFAULT_LEAF_VALIDITY_BLOCKS * 2 - 1);
         let rec = CtCertRecord {
             serial_bytes: ByteBuf::from(serial_be.clone()),
             subject_dn: reg_req.identity_uri.clone(),
@@ -7607,6 +8092,7 @@ fn handle_http_connection(
             updated_at_height: target_height,
             expires_at_height: expires_at,
             status: CertLifecycleStatus::Active,
+            expires_at_unix_secs,
         };
         let note = if is_rotate {
             format!("iccsa-rotate:{}", reg_req.identity_uri)
@@ -7764,12 +8250,25 @@ fn handle_http_connection(
             )
             .ok()
             .map(|(_, r)| r);
+        if let Some(rec) = st.chain.cert_registry.records.get(&smt_key) {
+            let s_be = rec.serial_bytes.to_vec();
+            st.note_revoked_cert_serial(&s_be);
+        }
         let cur_h = st.chain.height;
         let v8_root = st.chain.v8_state_root();
         st.sync_block_header_snapshot();
         st.certify_smt_root(cur_h, v8_root);
         st.roll_mtc_tree_head();
-        st.persist_snapshot();
+        if let Err(persist_err) = st.try_persist_snapshot() {
+            send_acme_problem(
+                &mut stream,
+                &mut st,
+                503,
+                "urn:ietf:params:acme:error:serverInternal",
+                &format!("REVOCATION_PERSISTENCE_FAILED: {persist_err}"),
+            );
+            return;
+        }
         let nonce = st.issue_nonce();
         let body = serde_json::to_vec_pretty(&json!({
             "status": "revoked",
@@ -7841,17 +8340,23 @@ fn handle_http_connection(
                             }
                         }
                         VetKdIdentityScope::VerifiedDomain { identity_uri } => {
-                            let now_rfc3339 = format_rfc3339_from_unix(unix_now_secs());
+                            let now_bft_secs = if st.chain.last_block_timestamp_ms > 0 {
+                                st.chain.last_block_timestamp_ms / 1_000
+                            } else {
+                                unix_now_secs()
+                            };
+                            let now_rfc3339 = format_rfc3339_from_unix(now_bft_secs);
                             let check_height = st
                                 .chain
                                 .next_block_height()
                                 .unwrap_or(st.chain.height.saturating_add(1));
-                            if let Err(e) = authorize_vetkd_verified_domain_extraction(
+                            if let Err(e) = authorize_vetkd_verified_domain_extraction_at_time(
                                 &st.chain.identity_registry,
                                 &st.chain.cert_registry.records,
                                 identity_uri,
                                 acct.account_id,
                                 check_height,
+                                now_bft_secs,
                                 false,
                                 |host| st.account_dns_authorization(acct.account_id, host, &now_rfc3339),
                             ) {
@@ -7882,21 +8387,22 @@ fn handle_http_connection(
                             }
                         }
                         VetKdIdentityScope::TimeLockUnixSec { unlock_unix_secs } => {
-                            let now_ms = crate::clock::unix_now_ms()
-                                .max(st.chain.last_block_timestamp_ms);
-                            let now_secs = now_ms / 1_000;
-                            if now_secs < *unlock_unix_secs {
-                                let retry_after = unlock_unix_secs - now_secs;
+                            // `B08`: Gate single-host UTC timelock extraction strictly on finalized
+                            // BFT chain timestamp (matching multi-host validator_rpc & chain kernel).
+                            let bft_ts_ms = st.chain.last_block_timestamp_ms;
+                            let bft_secs = bft_ts_ms / 1_000;
+                            if bft_secs < *unlock_unix_secs {
+                                let retry_after = unlock_unix_secs - bft_secs;
                                 let fresh_nonce = st.issue_nonce();
                                 let detail = format!(
                                     "TIMELOCK_LOCKED: current BFT UTC {} < required unlock_unix_secs {}",
-                                    now_secs, unlock_unix_secs
+                                    bft_secs, unlock_unix_secs
                                 );
                                 let body = serde_json::to_vec_pretty(&json!({
                                     "type": "urn:ietf:params:acme:error:unauthorized",
                                     "detail": detail,
                                     "status": 425,
-                                    "bft_timestamp_unix_ms": now_ms,
+                                    "bft_timestamp_unix_ms": bft_ts_ms,
                                     "unlock_unix_secs": unlock_unix_secs,
                                     "retry_after_secs": retry_after,
                                 }))
@@ -7926,14 +8432,11 @@ fn handle_http_connection(
                             return;
                         }
                     }
-                let bound_identity = match sc {
-                    VetKdIdentityScope::TimeLockUnixSec { .. }
-                        if vreq.identity_suffix.is_empty() =>
-                    {
-                        crate::pq_vetkd::DEFAULT_PUBLIC_TIMELOCK_IDENTITY.to_string()
-                    }
-                    _ => vreq.identity_suffix.clone(),
-                };
+                let bound_identity = crate::pq_vetkd::normalize_vetkd_sub_identity(
+                    sc,
+                    &vreq.identity_suffix,
+                )
+                .to_string();
                 (
                     sc.canonical_scope_for_chain(&st.chain.chain_id),
                     bound_identity,
@@ -7974,6 +8477,50 @@ fn handle_http_connection(
                 send_acme_problem(&mut stream, &mut st, 403, "urn:ietf:params:acme:error:unauthorized", &e);
                 return;
             }
+            // `R2-TB-05` & `B18`: Deduplicate public UTC timelock extractions BEFORE touching replicas
+            // or reserving Gas so archived public keys cannot be re-derived or overwritten.
+            let mut public_timelock_secs: Option<u64> = None;
+            if let Some(VetKdIdentityScope::TimeLockUnixSec { unlock_unix_secs }) = &vreq.scope {
+                if bound_id.is_empty()
+                    || bound_id == crate::pq_vetkd::DEFAULT_PUBLIC_TIMELOCK_IDENTITY
+                {
+                    let (pub_tpk, _) = crate::pq_vetkd::derive_public_transport_keypair(
+                        &st.chain.chain_id,
+                        &scope,
+                        &bound_id,
+                    );
+                    if vreq.transport_public_key == pub_tpk {
+                        let tl_key = crate::state_delta::timelock_utc_state_key(*unlock_unix_secs);
+                        if st.chain.beacon_entries.contains_key(&tl_key) {
+                            send_acme_problem(
+                                &mut stream,
+                                &mut st,
+                                409,
+                                "urn:ietf:params:acme:error:malformed",
+                                &format!(
+                                    "TIMELOCK_ALREADY_ARCHIVED: public UTC timelock {} is already permanently archived; fetch GET /chain/timelock/utc/{}",
+                                    unlock_unix_secs, unlock_unix_secs
+                                ),
+                            );
+                            return;
+                        }
+                        if st.inflight_public_timelocks.contains(unlock_unix_secs) {
+                            send_acme_problem(
+                                &mut stream,
+                                &mut st,
+                                429,
+                                "urn:ietf:params:acme:error:rateLimited",
+                                &format!(
+                                    "TIMELOCK_DERIVATION_IN_FLIGHT: public UTC timelock {} is already being derived; retry GET /chain/timelock/utc/{}",
+                                    unlock_unix_secs, unlock_unix_secs
+                                ),
+                            );
+                            return;
+                        }
+                        public_timelock_secs = Some(*unlock_unix_secs);
+                    }
+                }
+            }
             if st.next_vetkd_session == 0 || st.next_vetkd_session >= VETKD_BASE_SESSION_LIMIT {
                 send_acme_problem(
                     &mut stream,
@@ -7985,15 +8532,19 @@ fn handle_http_connection(
                 return;
             }
             *st.inflight_vetkd_gas.entry(billed_account).or_insert(0) += GAS_COST_PQ_VETKD;
+            if let Some(secs) = public_timelock_secs {
+                st.inflight_public_timelocks.insert(secs);
+            }
             let sid = GATEWAY_VETKD_SESSION_NAMESPACE | st.next_vetkd_session;
             st.next_vetkd_session += 1;
-            (acct, billed_account, sid, scope, bound_id, vreq)
+            (acct, billed_account, sid, scope, bound_id, vreq, public_timelock_secs)
         };
-        let (acct, billed_account, session_id, enforced_scope, enforced_identity, vreq) = parsed;
+        let (acct, billed_account, session_id, enforced_scope, enforced_identity, vreq, public_timelock_secs) = parsed;
         let mut vetkd_guard = InflightVetKdGuard {
             state: Arc::clone(&shared_state),
             billed_account,
             reserved_gas: GAS_COST_PQ_VETKD,
+            public_timelock_secs,
             released: false,
         };
 
@@ -8043,13 +8594,12 @@ fn handle_http_connection(
                                     )
                                 {
                                     if let Ok(packed_cbor) = sk_tl.to_compact_cbor_bytes() {
-                                        let now_ms = crate::clock::unix_now_ms()
-                                            .max(st.chain.last_block_timestamp_ms);
+                                        let bft_ts_ms = st.chain.last_block_timestamp_ms;
                                         pinned_height = Some(next_h);
                                         ops.push(SystemOp::ArchivePublicTimelockKey {
                                             unlock_unix_secs: *unlock_unix_secs,
                                             height: next_h,
-                                            timestamp_unix_ms: now_ms,
+                                            timestamp_unix_ms: bft_ts_ms,
                                             packed_sk_cbor: ByteBuf::from(packed_cbor),
                                         });
                                     }
@@ -8098,7 +8648,64 @@ fn handle_http_connection(
         return;
     }
 
-    // Post-Quantum Trusted Timestamp Authority (`QTN-BFT-CLOCK-BEACON-V1` §4.3).
+    // Post-Quantum Trusted Timestamp Authority lookup (`B21`: retrieve previously anchored token).
+    if req.method == "GET" && req.path.starts_with("/pki/tsa/timestamp/") {
+        let raw_hex = req.path.strip_prefix("/pki/tsa/timestamp/").unwrap_or("");
+        let Ok(digest) = hex::decode(raw_hex.trim())
+            .ok()
+            .and_then(|b| <[u8; 32]>::try_from(b).ok())
+            .ok_or(())
+        else {
+            let body = serde_json::to_vec_pretty(&json!({
+                "error": "digestHex must be 32 bytes (64 hex chars)"
+            }))
+            .unwrap();
+            write_http_response(&mut stream, 400, "Bad Request", "application/json", &[], &body);
+            return;
+        };
+        let tsa_key = crate::state_delta::tsa_digest_state_key(&digest);
+        let fetched = {
+            let st = shared_state.lock().unwrap();
+            match st.chain.beacon_entries.get(&tsa_key) {
+                Some(crate::state_delta::BeaconNamespaceEntry::TimestampAnchor {
+                    timestamp_anchor,
+                }) => Ok((timestamp_anchor.clone(), st.get_or_build_v8_proof_index())),
+                _ => Err(()),
+            }
+        };
+        let (anchor, idx_res) = match fetched {
+            Ok(v) => v,
+            Err(()) => {
+                let body = serde_json::to_vec_pretty(&json!({
+                    "error": "TSA_DIGEST_NOT_FOUND: digest has not been timestamped on-chain"
+                }))
+                .unwrap();
+                write_http_response(&mut stream, 404, "Not Found", "application/json", &[], &body);
+                return;
+            }
+        };
+        let (code, reason, body) = match idx_res
+            .and_then(|idx| state_proof_json_from_index(&idx, &tsa_key))
+        {
+            Ok(mut token) => {
+                token["status"] = json!("anchored");
+                token["digestHex"] = json!(hex::encode(*anchor.digest));
+                token["submitter"] = json!(anchor.submitter.to_string());
+                token["anchoredHeight"] = json!(anchor.anchored_height);
+                token["anchoredTimestampUnixMs"] = json!(anchor.timestamp_unix_ms);
+                token["fastBeaconHex"] = json!(hex::encode(*anchor.fast_beacon));
+                token["latestStrongBeaconHex"] = json!(hex::encode(*anchor.latest_strong_beacon));
+                (200, "OK", token)
+            }
+            Err((409, e)) => (409, "Conflict", json!({ "error": e })),
+            Err((c, e)) => (c, "Internal Server Error", json!({ "error": e })),
+        };
+        let bytes = serde_json::to_vec_pretty(&body).unwrap();
+        write_http_response(&mut stream, code, reason, "application/json", &[], &bytes);
+        return;
+    }
+
+    // Post-Quantum Trusted Timestamp Authority (`QTN-BFT-CLOCK-BEACON-V1` §4.3; `B09`, `B21`, `R2-TB-06`).
     if req.method == "POST" && req.path == "/pki/tsa/timestamp" {
         let mut st = shared_state.lock().unwrap();
         let (caller, payload) = match verify_acme_jws(&mut st, &req.path, &req.body, false) {
@@ -8141,13 +8748,78 @@ fn handle_http_connection(
             return;
         };
         let tsa_key = crate::state_delta::tsa_digest_state_key(&digest);
-        if st.chain.beacon_entries.contains_key(&tsa_key) {
-            send_acme_problem(
+        // `B21`: If already anchored by the SAME submitter, flush persistence and return the
+        // existing anchored token idempotently with zero double charge!
+        if let Some(crate::state_delta::BeaconNamespaceEntry::TimestampAnchor {
+            timestamp_anchor,
+        }) = st.chain.beacon_entries.get(&tsa_key).cloned()
+        {
+            if timestamp_anchor.submitter != acct.account_id {
+                send_acme_problem(
+                    &mut stream,
+                    &mut st,
+                    409,
+                    "urn:ietf:params:acme:error:malformed",
+                    "TSA_DIGEST_ALREADY_ANCHORED: digest was already timestamped by another account",
+                );
+                return;
+            }
+            if let Err(e) = st.try_persist_snapshot() {
+                send_acme_problem(
+                    &mut stream,
+                    &mut st,
+                    503,
+                    "urn:ietf:params:acme:error:serverInternal",
+                    &format!("TSA_PERSISTENCE_FAILED: {e}"),
+                );
+                return;
+            }
+            let idx = match st.get_or_build_v8_proof_index() {
+                Ok(v) => v,
+                Err((c, e)) => {
+                    send_acme_problem(
+                        &mut stream,
+                        &mut st,
+                        c,
+                        "urn:ietf:params:acme:error:serverInternal",
+                        &e,
+                    );
+                    return;
+                }
+            };
+            let nonce = st.issue_nonce();
+            drop(st);
+            let mut token = match state_proof_json_from_index(&idx, &tsa_key) {
+                Ok(v) => v,
+                Err((c, e)) => {
+                    let mut st = shared_state.lock().unwrap();
+                    send_acme_problem(
+                        &mut stream,
+                        &mut st,
+                        c,
+                        "urn:ietf:params:acme:error:serverInternal",
+                        &e,
+                    );
+                    return;
+                }
+            };
+            token["status"] = json!("anchored");
+            token["idempotentRetry"] = json!(true);
+            token["digestHex"] = json!(hex::encode(*timestamp_anchor.digest));
+            token["submitter"] = json!(timestamp_anchor.submitter.to_string());
+            token["anchoredHeight"] = json!(timestamp_anchor.anchored_height);
+            token["anchoredTimestampUnixMs"] = json!(timestamp_anchor.timestamp_unix_ms);
+            token["fastBeaconHex"] = json!(hex::encode(*timestamp_anchor.fast_beacon));
+            token["latestStrongBeaconHex"] =
+                json!(hex::encode(*timestamp_anchor.latest_strong_beacon));
+            let body = serde_json::to_vec_pretty(&token).unwrap();
+            write_http_response(
                 &mut stream,
-                &mut st,
-                409,
-                "urn:ietf:params:acme:error:malformed",
-                "TSA_DIGEST_ALREADY_ANCHORED: digest has already been timestamped on-chain",
+                200,
+                "OK",
+                "application/json",
+                &[("Replay-Nonce", nonce)],
+                &body,
             );
             return;
         }
@@ -8159,11 +8831,8 @@ fn handle_http_connection(
                 return;
             }
         };
-        let anchor_ts_ms =
-            crate::clock::unix_now_ms().max(st.chain.last_block_timestamp_ms.saturating_add(1));
-        let pre_fast_beacon = st.chain.fast_beacon;
-        let pre_strong_beacon = st.chain.latest_strong_beacon;
         let sponsor = st.resolve_sponsor(&acct);
+        // `B09` / `R2-TB-06`: `execute_fee_block` stamps the exact sealed block's `(height, timestamp_unix_ms, fast_beacon)`.
         if let Err(e) = st.chain.settle_gateway_operation(
             GATEWAY_PROPOSER_ACCOUNT,
             GatewayOperation {
@@ -8174,7 +8843,7 @@ fn handle_http_connection(
                 ops: vec![SystemOp::AnchorTimestampDigest {
                     digest: ByteArray::new(digest),
                     height: target_height,
-                    timestamp_unix_ms: anchor_ts_ms,
+                    timestamp_unix_ms: 0,
                     owner: acct.account_id,
                 }],
                 at_height: Some(target_height),
@@ -8188,8 +8857,29 @@ fn handle_http_connection(
         let cr = st.chain.v8_state_root();
         st.certify_smt_root(ch, cr);
         st.sync_block_header_snapshot();
-        st.persist_snapshot();
-        let mut token = match state_proof_json(&st.chain, &tsa_key) {
+        if let Err(e) = st.try_persist_snapshot() {
+            send_acme_problem(
+                &mut stream,
+                &mut st,
+                503,
+                "urn:ietf:params:acme:error:serverInternal",
+                &format!("TSA_PERSISTENCE_FAILED: {e}"),
+            );
+            return;
+        }
+        let Some(crate::state_delta::BeaconNamespaceEntry::TimestampAnchor { timestamp_anchor }) =
+            st.chain.beacon_entries.get(&tsa_key).cloned()
+        else {
+            send_acme_problem(
+                &mut stream,
+                &mut st,
+                500,
+                "urn:ietf:params:acme:error:serverInternal",
+                "TSA_ANCHOR_MISSING_AFTER_SETTLEMENT",
+            );
+            return;
+        };
+        let idx = match st.get_or_build_v8_proof_index() {
             Ok(v) => v,
             Err((c, e)) => {
                 send_acme_problem(
@@ -8202,14 +8892,29 @@ fn handle_http_connection(
                 return;
             }
         };
-        token["status"] = json!("anchored");
-        token["digestHex"] = json!(hex::encode(digest));
-        token["submitter"] = json!(acct.account_id.to_string());
-        token["anchoredHeight"] = json!(target_height);
-        token["anchoredTimestampUnixMs"] = json!(anchor_ts_ms);
-        token["fastBeaconHex"] = json!(hex::encode(pre_fast_beacon));
-        token["latestStrongBeaconHex"] = json!(hex::encode(pre_strong_beacon));
         let nonce = st.issue_nonce();
+        drop(st);
+        let mut token = match state_proof_json_from_index(&idx, &tsa_key) {
+            Ok(v) => v,
+            Err((c, e)) => {
+                let mut st = shared_state.lock().unwrap();
+                send_acme_problem(
+                    &mut stream,
+                    &mut st,
+                    c,
+                    "urn:ietf:params:acme:error:serverInternal",
+                    &e,
+                );
+                return;
+            }
+        };
+        token["status"] = json!("anchored");
+        token["digestHex"] = json!(hex::encode(*timestamp_anchor.digest));
+        token["submitter"] = json!(timestamp_anchor.submitter.to_string());
+        token["anchoredHeight"] = json!(timestamp_anchor.anchored_height);
+        token["anchoredTimestampUnixMs"] = json!(timestamp_anchor.timestamp_unix_ms);
+        token["fastBeaconHex"] = json!(hex::encode(*timestamp_anchor.fast_beacon));
+        token["latestStrongBeaconHex"] = json!(hex::encode(*timestamp_anchor.latest_strong_beacon));
         let body = serde_json::to_vec_pretty(&token).unwrap();
         write_http_response(
             &mut stream,
@@ -9754,6 +10459,7 @@ fn handle_http_connection(
                 updated_at_height: target_height,
                 expires_at_height: expires_at,
                 status: CertLifecycleStatus::Active,
+                expires_at_unix_secs: na_unix,
             };
 
             let mut ops: Vec<SystemOp> = final_uri_sans
@@ -9874,6 +10580,7 @@ fn handle_http_connection(
             updated_at_height: target_height,
             expires_at_height: expires_at,
             status: CertLifecycleStatus::Active,
+            expires_at_unix_secs: na_unix,
         };
         let cdp_url = format!("{}/pki/crl.pem", st.base_url);
         let aia_url = format!("{}/pki/ica.pem", st.base_url);
@@ -10346,69 +11053,79 @@ fn handle_http_connection(
         let smt_key = leaf_or_mtc_cert_smt_key(&st.chain.ica_ski, QTN_DEFAULT_PEN, &serial_be);
         let is_traditional_ica_cert = smt_key == cert_smt_key(&st.chain.ica_ski, &serial_be);
         let rev_utc = x509_now_utc();
-        // The revocation is applied and journaled first: it is NEVER blocked by billing or by the
-        // block rate (public WebPKI rule). The blocks below seal it; if none can be produced right
-        // now, the next block will.
-        let target_height = st.chain.next_block_height().unwrap_or(st.chain.height + 1);
-        if let Err(e) = st.chain.apply_system_op(SystemOp::RevokeCertRecord {
-            record_key: ByteArray::new(smt_key),
-            height: target_height,
-            reason_code,
-            revocation_utc: rev_utc.clone(),
-        }) {
-            if e.contains("already revoked") {
-                send_acme_problem(&mut stream, &mut st, 400, "urn:ietf:params:acme:error:alreadyRevoked", "certificate has already been revoked");
-            } else {
-                send_acme_problem(&mut stream, &mut st, 404, "urn:ietf:params:acme:error:malformed", &e);
+        // If a previous revocation attempt succeeded in memory but failed disk persistence (`M13`),
+        // allow an idempotent retry to flush persistence instead of rejecting with `alreadyRevoked`.
+        let retrying_unpersisted = st.unpersisted_revocations.contains(&serial_be);
+        let mut already_applied = false;
+        if retrying_unpersisted {
+            already_applied = true;
+        } else {
+            // The revocation is applied and journaled first: it is NEVER blocked by billing or by the
+            // block rate (public WebPKI rule). The blocks below seal it; if none can be produced right
+            // now, the next block will.
+            let target_height = st.chain.next_block_height().unwrap_or(st.chain.height + 1);
+            if let Err(e) = st.chain.apply_system_op(SystemOp::RevokeCertRecord {
+                record_key: ByteArray::new(smt_key),
+                height: target_height,
+                reason_code,
+                revocation_utc: rev_utc.clone(),
+            }) {
+                if e.contains("already revoked") {
+                    send_acme_problem(&mut stream, &mut st, 400, "urn:ietf:params:acme:error:alreadyRevoked", "certificate has already been revoked");
+                } else {
+                    send_acme_problem(&mut stream, &mut st, 404, "urn:ietf:params:acme:error:malformed", &e);
+                }
+                return;
             }
-            return;
         }
 
-        // Settle the revocation fee when balance / sponsor permit; otherwise fall back to a
-        // protocol-subsidized 0-Gas block (key-compromise revocation by the certificate key).
-        if let Some(owner_id) = billing_acct {
-            let sponsor = st
-                .accounts
-                .get(&owner_id)
-                .and_then(|m| st.resolve_sponsor(m));
-            let res = st.chain.settle_gateway_operation(
-                GATEWAY_PROPOSER_ACCOUNT,
-                GatewayOperation {
-                    payer_account: owner_id,
-                    sponsor,
-                    gas_cost: GAS_COST_REVOCATION,
-                    note: format!("acme-revoke:{}", hex::encode(&serial_be)),
-                    ..Default::default()
-                },
-            );
-            if res.is_err() {
-                let _ = st.chain.settle_gateway_operation(
+        if !already_applied {
+            // Settle the revocation fee when balance / sponsor permit; otherwise fall back to a
+            // protocol-subsidized 0-Gas block (key-compromise revocation by the certificate key).
+            if let Some(owner_id) = billing_acct {
+                let sponsor = st
+                    .accounts
+                    .get(&owner_id)
+                    .and_then(|m| st.resolve_sponsor(m));
+                let res = st.chain.settle_gateway_operation(
                     GATEWAY_PROPOSER_ACCOUNT,
                     GatewayOperation {
                         payer_account: owner_id,
-                        note: format!("acme-emergency-revoke:{}", hex::encode(&serial_be)),
+                        sponsor,
+                        gas_cost: GAS_COST_REVOCATION,
+                        note: format!("acme-revoke:{}", hex::encode(&serial_be)),
                         ..Default::default()
                     },
                 );
+                if res.is_err() {
+                    let _ = st.chain.settle_gateway_operation(
+                        GATEWAY_PROPOSER_ACCOUNT,
+                        GatewayOperation {
+                            payer_account: owner_id,
+                            note: format!("acme-emergency-revoke:{}", hex::encode(&serial_be)),
+                            ..Default::default()
+                        },
+                    );
+                }
+            } else {
+                let _ = st.chain.produce_and_finalize_block(GATEWAY_PROPOSER_ACCOUNT, vec![]);
             }
-        } else {
-            let _ = st.chain.produce_and_finalize_block(GATEWAY_PROPOSER_ACCOUNT, vec![]);
-        }
 
-        // Always update ARI, certified state root, MTC tree head, and persist the snapshot BEFORE
-        // handling any CRL re-signing error so a transient signing failure never loses the
-        // revocation on restart or leaves ARI reporting `revoked = false`.
-        if let Some(ari_id) = st.cert_ari_by_serial.get(&serial_be).cloned() {
-            if let Some(meta) = st.cert_ari_by_id.get_mut(&ari_id) {
-                meta.revoked = true;
+            // Always update ARI, incremental MTC revocation index, certified state root, and MTC tree head
+            // BEFORE persistence so even during a disk outage in-memory status immediately reflects revocation.
+            if let Some(ari_id) = st.cert_ari_by_serial.get(&serial_be).cloned() {
+                if let Some(meta) = st.cert_ari_by_id.get_mut(&ari_id) {
+                    meta.revoked = true;
+                }
             }
+            st.note_revoked_cert_serial(&serial_be);
+            let cur_h = st.chain.height;
+            let v8_root = st.chain.v8_state_root();
+            st.sync_block_header_snapshot();
+            st.certify_smt_root(cur_h, v8_root);
+            st.roll_mtc_tree_head();
+            st.metrics_certs_revoked += 1;
         }
-        let cur_h = st.chain.height;
-        let v8_root = st.chain.v8_state_root();
-        st.sync_block_header_snapshot();
-        st.certify_smt_root(cur_h, v8_root);
-        st.roll_mtc_tree_head();
-        st.metrics_certs_revoked += 1;
         let crl_res = if is_traditional_ica_cert {
             let r = st.rebuild_and_sign_crl(&rev_utc);
             if r.is_err() {
@@ -10418,7 +11135,20 @@ fn handle_http_connection(
         } else {
             Ok(())
         };
-        st.persist_snapshot();
+        if let Err(persist_err) = st.try_persist_snapshot() {
+            // Keep the revocation active in memory (`M13`), mark serial for idempotent retry, and
+            // surface HTTP 503 instead of falsely confirming durability with HTTP 200!
+            st.unpersisted_revocations.insert(serial_be);
+            send_acme_problem(
+                &mut stream,
+                &mut st,
+                503,
+                "urn:ietf:params:acme:error:serverInternal",
+                &format!("REVOCATION_PERSISTENCE_FAILED: {persist_err}"),
+            );
+            return;
+        }
+        st.unpersisted_revocations.clear();
         if let Err(e) = crl_res {
             send_acme_problem(&mut stream, &mut st, 500, "urn:ietf:params:acme:error:serverInternal", &e);
             return;

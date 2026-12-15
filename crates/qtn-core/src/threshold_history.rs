@@ -142,6 +142,13 @@ pub struct Record {
     pub body: EvidenceRecord,
 }
 
+/// Challenge window after optimistic `DeliverVetKdReceipt` during which the original requester may
+/// open a post-delivery dispute without exposing private `tsk` (`V05`: `1,800` blocks = ~1 h).
+pub const VETKD_DISPUTE_CHALLENGE_WINDOW_BLOCKS: u64 = 1_800;
+/// Bounded response window during which every selected signer must answer an open post-delivery
+/// challenge with its deterministic `VetKdExtractShareAir` STARK proof (`V05`: `300` blocks = ~10 m).
+pub const VETKD_DISPUTE_RESPONSE_WINDOW_BLOCKS: u64 = 300;
+
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub enum EvidenceRecord {
     Committee {
@@ -170,11 +177,55 @@ pub enum EvidenceRecord {
         #[cbor(key = 6)]
         event: Id,
     },
+    /// Post-delivery optimistic `PQ-vetKD` receipt evidence & challenge state (`V05`).
+    /// Keyed immutably by `vetkd_delivery_anchor_id(derivation_anchor, contributions_root)`.
+    VetKdDelivery {
+        #[cbor(key = 9)]
+        derivation_anchor: Id,
+        #[cbor(key = 10)]
+        call_id: u64,
+        #[cbor(key = 11)]
+        contributions_root: Id,
+        #[cbor(key = 12)]
+        requester: AccountId,
+        #[cbor(key = 13)]
+        paid_gas: u64,
+        #[cbor(key = 14)]
+        delivered_height: u64,
+        #[cbor(key = 15)]
+        challenge_until_height: u64,
+        #[cbor(key = 16)]
+        #[serde(default)]
+        response_deadline_height: u64,
+        #[cbor(key = 17)]
+        #[serde(default)]
+        proven_signers: Vec<u32>,
+        #[cbor(key = 18)]
+        #[serde(default)]
+        resolved: bool,
+    },
 }
+
+/// Deterministic anchor ID for a delivered optimistic `PQ-vetKD` receipt (`V05`).
+pub fn vetkd_delivery_anchor_id(
+    derivation_anchor: Id,
+    contributions_root: Id,
+) -> Result<Id, String> {
+    Ok(Id::new(hash(
+        "VetKdDeliveryAnchor",
+        &(derivation_anchor, contributions_root),
+    )?))
+}
+
 impl Record {
     pub fn new(height: u64, body: EvidenceRecord) -> Result<Self, String> {
         let id = match &body {
             EvidenceRecord::Slash { event } => *event,
+            EvidenceRecord::VetKdDelivery {
+                derivation_anchor,
+                contributions_root,
+                ..
+            } => vetkd_delivery_anchor_id(*derivation_anchor, *contributions_root)?,
             _ => Id::new(hash("History", &body)?),
         };
         Ok(Self {
@@ -188,6 +239,11 @@ impl Record {
     pub fn validate(&self) -> Result<(), String> {
         let expected = match &self.body {
             EvidenceRecord::Slash { event } => *event,
+            EvidenceRecord::VetKdDelivery {
+                derivation_anchor,
+                contributions_root,
+                ..
+            } => vetkd_delivery_anchor_id(*derivation_anchor, *contributions_root)?,
             _ => Id::new(hash("History", &self.body)?),
         };
         if self.id != expected {
@@ -530,6 +586,16 @@ impl FraudEvidence {
                     if left_msg == right_msg {
                         return Err("identical share statement".into());
                     }
+                    // `V01`: Honest dispute STARK retries produce the exact same semantic output
+                    // `(output_digest, delta_z_digest, anchor_root)` even if a proof retry occurs;
+                    // only divergent semantic share outputs constitute slashable equivocation!
+                    if left.is_dispute_proof
+                        && left.output_digest == right.output_digest
+                        && left.delta_z_digest == right.delta_z_digest
+                        && left.commitments[0] == right.commitments[0]
+                    {
+                        return Err("consistent dispute share".into());
+                    }
                 } else if left.output_digest == right.output_digest
                     && left.delta_z_digest == right.delta_z_digest
                     && left.commitments[0] == right.commitments[0]
@@ -649,6 +715,66 @@ fn verify_invalid_derivation(
         return Err("valid derivation proof".into());
     }
     share_verdict(chain, history, d, c.node, member.account)
+}
+
+/// Evaluates a signer's post-delivery dispute STARK submission (`V05`):
+/// returns `Ok(None)` if the STARK proof is valid (exonerating `c.node`), or `Ok(Some(Verdict))`
+/// if the signed proof fails `VetKdExtractShareAir` verification (immediately slashable!).
+pub fn evaluate_vetkd_challenge_proof(
+    chain: &str,
+    height: u64,
+    history: &History,
+    derivation_anchor_id: Id,
+    input: &ShareInput,
+    c: &Contribution,
+) -> Result<Option<Verdict>, String> {
+    let (d, state, registration, digest) =
+        derivation_anchor(chain, height, history, derivation_anchor_id)?;
+    if !d.signers.contains(&c.node) || input.digest()? != digest {
+        return Err("unbound derivation evidence".into());
+    }
+    let member = registration.get(&c.node).ok_or("unknown signer")?;
+    let decision = hash("VetKdDecision", d)?;
+    let claim = c.claim()?;
+    if !claim.is_dispute_proof {
+        return Err("post-delivery challenge requires full dispute STARK proof".into());
+    }
+    verify_threshold_vote(
+        c.node,
+        "VetKdShare",
+        &claim.message(decision, d.session_id, d.use_index)?,
+        &c.signature,
+        &member.auth_pk,
+    )?;
+    if input.mismatch(d, state, c)? {
+        Ok(Some(share_verdict(chain, history, d, c.node, member.account)?))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Builds slashing verdicts for every signer in `d.signers` that failed to answer an open
+/// post-delivery challenge with a valid STARK proof before `response_deadline_height` (`V05`).
+pub fn collect_unanswered_vetkd_challenge_verdicts(
+    chain: &str,
+    height: u64,
+    history: &History,
+    derivation_anchor_id: Id,
+    proven_signers: &[u32],
+) -> Result<Vec<Verdict>, String> {
+    let (d, _state, registration, _) =
+        derivation_anchor(chain, height, history, derivation_anchor_id)?;
+    let mut verdicts = Vec::new();
+    for &node in &d.signers {
+        if proven_signers.contains(&node) {
+            continue;
+        }
+        let member = registration.get(&node).ok_or("unknown signer")?;
+        if let Ok(v) = share_verdict(chain, history, d, node, member.account) {
+            verdicts.push(v);
+        }
+    }
+    Ok(verdicts)
 }
 
 fn verify_invalid_share(

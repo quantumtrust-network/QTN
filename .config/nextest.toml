@@ -1,0 +1,33 @@
+# Bounded-parallelism cargo-nextest configuration tuned for 16 GB dev hosts and GitHub Actions CI.
+# Lightweight unit/integration tests run in parallel across cores, while heavy STARK / full-mesh /
+# multi-node cluster tests are serialized in the `heavy-mem` group (`max-threads = 1`) so 16 GB
+# machines never OOM or swap-thrash.
+
+[test-groups]
+heavy-mem = { max-threads = 1 }
+
+[profile.default]
+# Safe default for 16 GB developer hosts: up to 3 lightweight tests concurrently; heavy tests
+# run strictly 1 at a time in isolated OS processes.
+test-threads = 3
+status-level = "pass"
+final-status-level = "flaky"
+slow-timeout = { period = "60s", terminate-after = 6 }
+
+[[profile.default.overrides]]
+filter = 'test(/(64_l1_13_l2|byzantine_chaos|stark|reshare|dispute_proof|bft_clock_and_beacon|networked_qtn_acme|block_replay_reproduces|full_committee|threshold_workers|mldsa_air|vetkd_share|finality_aggregate|active_signing)/) | binary(bft_clock_and_beacon) | binary(threshold_workers)'
+test-group = "heavy-mem"
+
+[profile.ci]
+# GitHub Actions hosted runners (4 vCPU / 16 GB Linux, 3-4 vCPU / 14 GB macOS):
+# Parallelize lightweight tests across all CPUs while keeping `heavy-mem` tests serialized.
+test-threads = "num-cpus"
+retries = 0
+fail-fast = false
+status-level = "pass"
+final-status-level = "slow"
+slow-timeout = { period = "90s", terminate-after = 8 }
+
+[[profile.ci.overrides]]
+filter = 'test(/(64_l1_13_l2|byzantine_chaos|stark|reshare|dispute_proof|bft_clock_and_beacon|networked_qtn_acme|block_replay_reproduces|full_committee|threshold_workers|mldsa_air|vetkd_share|finality_aggregate|active_signing)/) | binary(bft_clock_and_beacon) | binary(threshold_workers)'
+test-group = "heavy-mem"

@@ -69,6 +69,12 @@ pub struct CtCertRecord {
     pub expires_at_height: u64,
     #[cbor(key = 7)]
     pub status: CertLifecycleStatus,
+    /// Protocol-committed physical BFT wall-clock expiry timestamp in UTC seconds (`V06`).
+    /// When non-zero, `authorize_vetkd_verified_domain_extraction_at_time` checks physical UTC
+    /// time (`current_unix_secs <= expires_at_unix_secs`) instead of block height!
+    #[cbor(key = 8)]
+    #[serde(default)]
+    pub expires_at_unix_secs: u64,
 }
 
 impl CtCertRecord {
@@ -113,6 +119,9 @@ impl CtCertRecord {
                 out.push(0x02);
                 out.push(reason_code);
             }
+        }
+        if self.expires_at_unix_secs > 0 {
+            out.extend_from_slice(&self.expires_at_unix_secs.to_be_bytes());
         }
         out
     }
@@ -378,7 +387,9 @@ impl CertRegistryLedger {
     /// `mtc_store_state`, and emits an `O(1)` `< 1 KiB` disk-anchor reference when `mtc_logs` is
     /// disk-backed (`MT-01`, `MT-02`).
     pub fn try_to_snapshot(&self) -> Result<CertRegistrySnapshot, String> {
-        let store_bytes = if self.mtc_logs.is_disk_backed() {
+        let store_bytes = if self.mtc_logs.is_frontier_only() {
+            self.mtc_logs.to_frontier_only_bytes()?
+        } else if self.mtc_logs.is_disk_backed() {
             self.mtc_logs.to_disk_anchor_bytes()?
         } else {
             self.mtc_logs.to_portable_snapshot_bytes()?
@@ -436,7 +447,11 @@ impl CertRegistryLedger {
             ledger.revocation_dates.insert(key, dt);
         }
         if let Some(ref store_bytes) = snap.mtc_store_state {
-            if let Some(ref dir) = mtc_dir {
+            if let Some(fo_store) =
+                MtcDualTrackTiledStore::from_frontier_only_bytes(store_bytes)?
+            {
+                ledger.mtc_logs = fo_store;
+            } else if let Some(ref dir) = mtc_dir {
                 if let Some(disk_store) =
                     MtcDualTrackTiledStore::open_and_reconcile_disk_anchor(dir.clone(), store_bytes)?
                 {
@@ -1116,7 +1131,7 @@ pub struct CertRegistryDelta {
     pending_mtc_entries: Vec<(MtcCaTrack, MtcLogEntry)>,
 }
 
-/// Inverse `O(Δ)` rollback handle produced by [`CertRegistryDelta::apply_reversible`].
+/// Inverse `O(Δ)` rollback handle produced by [`CertRegistryDelta::apply_reversible`] (`R2-MT-01`).
 #[derive(Clone, Debug)]
 pub struct CertRegistryUndo {
     records: OverlayMapDelta<Hash256, CtCertRecord>,
@@ -1124,27 +1139,18 @@ pub struct CertRegistryUndo {
     prev_block_height: u64,
     prev_active_count: u64,
     prev_revoked_count: u64,
-    prev_track_a_size: u64,
-    prev_track_b_size: u64,
+    mtc_undo: super::tiled_log::MtcDualTrackUndo,
 }
 
 impl CertRegistryUndo {
-    pub fn rollback(self, target: &mut CertRegistryLedger) {
-        target
-            .mtc_logs
-            .current_log_mut(MtcCaTrack::TrackAPublicWebPki)
-            .truncate_to_size(self.prev_track_a_size)
-            .expect("in-memory Track A MTC log rollback must succeed");
-        target
-            .mtc_logs
-            .current_log_mut(MtcCaTrack::TrackBSovereignAgent)
-            .truncate_to_size(self.prev_track_b_size)
-            .expect("in-memory Track B MTC log rollback must succeed");
+    pub fn rollback(self, target: &mut CertRegistryLedger) -> Result<(), String> {
+        let mtc_res = target.mtc_logs.rollback_dual_track_undo(self.mtc_undo);
         self.records.apply(&mut target.records);
         self.revocation_dates.apply(&mut target.revocation_dates);
         target.block_height = self.prev_block_height;
         target.active_count = self.prev_active_count;
         target.revoked_count = self.prev_revoked_count;
+        mtc_res
     }
 }
 
@@ -1161,14 +1167,6 @@ impl CertRegistryDelta {
         self,
         target: &mut CertRegistryLedger,
     ) -> Result<(Vec<(MtcCaTrack, MtcLogEntry)>, CertRegistryUndo), String> {
-        let prev_a = target
-            .mtc_logs
-            .current_log(MtcCaTrack::TrackAPublicWebPki)
-            .tree_size();
-        let prev_b = target
-            .mtc_logs
-            .current_log(MtcCaTrack::TrackBSovereignAgent)
-            .tree_size();
         let prev_h = target.block_height;
         let prev_act = target.active_count;
         let prev_rev = target.revoked_count;
@@ -1180,9 +1178,9 @@ impl CertRegistryDelta {
                 MtcCaTrack::TrackBSovereignAgent => track_b_batch.push(entry.clone()),
             }
         }
-        target
+        let (_, _, mtc_undo) = target
             .mtc_logs
-            .append_dual_track_atomic(&track_a_batch, &track_b_batch)?;
+            .append_dual_track_atomic_reversible(&track_a_batch, &track_b_batch)?;
         let inv_rec = self.records.apply_reversible(&mut target.records);
         let inv_rev = self.revocation_dates.apply_reversible(&mut target.revocation_dates);
         target.block_height = self.block_height;
@@ -1195,10 +1193,9 @@ impl CertRegistryDelta {
                 prev_block_height: prev_h,
                 prev_active_count: prev_act,
                 prev_revoked_count: prev_rev,
-                prev_track_a_size: prev_a,
-                prev_track_b_size: prev_b,
+                mtc_undo,
             };
-            undo.rollback(target);
+            let _ = undo.rollback(target);
             return Err("CERT_REGISTRY_DELTA_ROOT_MISMATCH".into());
         }
         Ok((
@@ -1209,8 +1206,7 @@ impl CertRegistryDelta {
                 prev_block_height: prev_h,
                 prev_active_count: prev_act,
                 prev_revoked_count: prev_rev,
-                prev_track_a_size: prev_a,
-                prev_track_b_size: prev_b,
+                mtc_undo,
             },
         ))
     }

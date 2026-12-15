@@ -60,6 +60,9 @@ fn certify(
         expected_header_hash: Id::new(ledger.header_hash()),
         randao_reveal: ledger.pos_seal.randao_reveal,
         next_randao_commit: ledger.pos_seal.next_randao_commit,
+        latest_strong_beacon: Id::new([0u8; 32]),
+        latest_strong_beacon_round: 0,
+        settled_strong_beacon: None,
     };
     let digest = payload.digest();
     let proposal = Proposal::new(

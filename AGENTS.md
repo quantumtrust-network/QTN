@@ -33,8 +33,8 @@ qtn/
 │   │       ├── p2p_node.rs    # Pinned-identity CBOR + COSE_Sign1 TCP daemons, WAL tombstones, bounded quarantine, DNS-01
 │   │       ├── dkg.rs / stash.rs / signer.rs / ring.rs / shamir.rs
 │   │       ├── fast_plane.rs  # 43-of-64 52-bit NTT lattice BFT finality & PQ-ICCSA
-│   │       ├── pq_vetkd.rs / vetkd_protocol.rs # Module-MP12 true offline FO-IBE (`ValidatedMpk` `~30 µs` enc / `~34 µs` dec), private distributed SampleG, dense RLWE-2048 tpk, optimistic 0-STARK derive & dispute-only 112x4096 VetKdExtractShareAir
-│   │       ├── mtc_plants/    # IETF PLANTS (`draft-ietf-plants-merkle-tree-certs`) TrustAnchorId, RFC 9925 CA, ML-DSA-44 cosigners, 12-step clock-anchored O(log R) verifier, height-8 tiled log & zero-clone ledger overlays
+│   │       ├── pq_vetkd.rs / vetkd_protocol.rs / mp12_mpc.rs # Module-MP12 true offline FO-IBE (`ValidatedMpk` `~30 µs` enc / `~34 µs` dec), active-secure oblivious `SampleG` (`sample_g_draws = 1`), dense RLWE-2048 tpk, optimistic 0-STARK derive & dispute-only 58-query Johnson-bound 112x4096 VetKdExtractShareAir
+│   │       ├── mtc_plants/    # IETF PLANTS (`draft-ietf-plants-merkle-tree-certs-09`) TrustAnchorId (PEN 56555), C2SP `0x06` ML-DSA-44 signed-note cosigners, `SEQUENCE OF IA5String` prefix, 12-step clock-anchored O(log R) verifier, height-8 tiled log & O(Δ) zero-clone ledger overlays
 │   │       ├── x509.rs / csr.rs / pki_chain.rs / time_util.rs
 │   │       ├── lib.rs         # Public module exports & integration test suite
 │   │       └── main.rs        # Simulation exporter & `--serve` node entrypoint
@@ -57,9 +57,9 @@ qtn/
 │   │       ├── signer_vault.rs# Commonware ping-pong Metadata Argon2id (64 MiB) encrypted vault + 128B fixed::Journal<E, ConsumedNonceFrame> WAL + epoch erasure
 │   │       ├── local_tbs.rs   # Independent local X.509/CRL TBS reconstruction (no blind signing)
 │   │       ├── mpc_offline.rs # Signed `CH_MPC_OFFLINE` Profile P2 runtime & `FinalityAggregateAir` light-client checkpoints
-│   │       ├── validator_rpc.rs / gateway_edge.rs # Verifiable KeyValueProof/ExclusionProof/MMB/AnchoredMtcInclusionProof + C2SP `/mtc/*` RPC & stateless gateway proxy
+│   │       ├── validator_rpc.rs / gateway_edge.rs # Verifiable KeyValueProof/ExclusionProof/MMB/AnchoredMtcInclusionProof + `simplex-mldsa65-v1` beacon/TSA proofs + C2SP `/mtc/*` RPC & stateless gateway proxy
 │   │       ├── chaos_sim.rs   # Deterministic Byzantine + silent-exclusion + active-slashing + `storage::faulty` torn-write chaos simulation suites
-│   │       └── bin/{qtn-validator,qtn-signer,qtn-gateway}.rs
+│   │       └── bin/{qtn-validator,qtn-signer,qtn-gateway}.rs # incl. `qtn-signer --driver` autonomous L2 threshold / StrongBeacon order driver
 │   └── qtn-cli/               # Standalone zero-runtime-dependency CLI binary (`qtn-cli`, strictly zero `commonware-*` deps)
 │       └── src/main.rs        # Uses only `qtn_core::*` public APIs (incl. PLANTS `mtc-verify`, `beacon` / PQ TSA & offline Module-MP12 `vetkd`)
 ├── sdks/                      # Multi-language SDKs (rust, ts, python, go, swift, kotlin)
@@ -78,41 +78,46 @@ qtn/
 
 ## 2. Build, Test & Verification Commands
 
-> **CRITICAL — 16 GB RAM Host Guardrail (NEVER Run Heavy-Load Tests During Development):**
-> - Local development hosts may have **only 16 GB physical RAM**. **Do NOT** run unfiltered `cargo test --workspace` / `cargo test --release --workspace --all-targets`, multi-GB Plonky3 STARK batch benchmarks, large multi-party distributed DKG/MPC stress runs, or full `64 L1 + 13 L2` (`run_64_l1_13_l2_byzantine_chaos`) mesh simulations during development — they can exhaust RAM, thrash swap, and freeze the host. Reserve full-workspace / heavy-load stress suites strictly for dedicated high-memory CI or benchmark servers unless the user explicitly asks to run a specific heavy test.
-> - **Serialize all Cargo invocations**: NEVER run two `cargo` commands concurrently. Always pass `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_BUILD_JOBS=1` and run filtered tests single-threaded with `-- --test-threads=1` (keep per-test peak RAM `< 500 MB`; cap multi-process E2E helpers with `RAYON_NUM_THREADS=1 TOKIO_WORKER_THREADS=2`).
-> - **NEVER override `RUSTFLAGS` during local development**: `.cargo/config.toml` sets the workspace CPU ISA baseline to `+avx2,+pclmulqdq` (`x86_64` Haswell+) and `+neon,+aes` (`aarch64` ARMv8-A+Crypto / Apple Silicon). Overriding `RUSTFLAGS` invalidates the compiled target cache and forces a full Commonware + Plonky3 rebuild (portable generic binaries without elevated ISA flags should only be built in dedicated release packaging CI; `qtn-mpc` retains constant-time software fallbacks).
+> **CRITICAL — 16 GB RAM Host Guardrail (Bounded Parallelism, Fast Incremental Profiles):**
+> - Local development hosts may have **only 16 GB physical RAM**. **Do NOT** run unfiltered `cargo test --release --workspace --all-targets`, multi-GB Plonky3 STARK batch benchmarks, large multi-party distributed DKG/MPC stress runs, or full `64 L1 + 13 L2` (`run_64_l1_13_l2_byzantine_chaos`) mesh simulations during development — they can exhaust RAM, thrash swap, and freeze the host.
+> - **Use the fast incremental `[profile.test]` + `cargo-nextest` (`.config/nextest.toml`) instead of monolithic `--release` (`codegen-units = 1`)**:
+>   - `[profile.test]` compiles with `opt-level = 2`, `incremental = true`, `codegen-units = 256`, `debug = "line-tables-only"`, delivering ~92–97% of `--release` lattice/STARK runtime speed while keeping incremental rebuilds to seconds and rustc RSS modest.
+>   - `.config/nextest.toml` runs up to `3` lightweight tests concurrently in isolated processes (`test-threads = 3`) while automatically serializing heavy STARK / chaos / cluster tests inside the `heavy-mem` group (`max-threads = 1`) so 16 GB hosts never OOM.
+>   - For E2E binaries, use `--profile ci` (`opt-level = 2`, `codegen-units = 16`, `lto = false`, `target/ci/*`) with `QTN_PROFILE=ci` instead of slow `--release` (`codegen-units = 1`).
+> - **Serialize all Cargo invocations**: NEVER run two `cargo` commands concurrently. Use `CARGO_BUILD_JOBS=2` (or `3` on Apple Silicon with `[profile.test]`) and `RAYON_NUM_THREADS=2` (or `RAYON_NUM_THREADS=1 TOKIO_WORKER_THREADS=2` for multi-process E2E helpers).
+> - **NEVER override `RUSTFLAGS`**: `.cargo/config.toml` sets the workspace CPU ISA baseline to `+avx2,+pclmulqdq` (`x86_64` Haswell+) and `+neon,+aes` (`aarch64` ARMv8-A+Crypto / Apple Silicon). Overriding `RUSTFLAGS` wipes out SIMD acceleration (making STARK/MPC tests 3–6× slower) and invalidates the compiled target cache.
 
-Run lightweight, targeted commands from the repository root (`qtn/`):
+Run fast, 16 GB-safe commands from the repository root (`qtn/`):
 
 ```bash
 # 1. Fast workspace compile & lint gate (ALWAYS pass with 0 warnings before finishing Rust changes)
-CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_BUILD_JOBS=1 cargo check --workspace --all-targets
+CARGO_BUILD_JOBS=2 cargo check --workspace --all-targets
 
-# 2. Targeted single-threaded release tests ONLY for the module/test you touched (< 500 MB RAM)
-CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_BUILD_JOBS=1 \
-  cargo test --release -p <crate> --lib <specific_test_filter> -- --test-threads=1
+# 2. Fast targeted tests with bounded parallelism (`[profile.test]` + `.config/nextest.toml`)
+#    (Light tests run 3-way parallel; heavy STARK/chaos/cluster tests serialize automatically!)
+CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run -p <crate> <specific_test_filter>
 # Example lightweight chaos check (use instead of the heavy 64+13 simulation):
-CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_BUILD_JOBS=1 \
-  cargo test --release -p qtn-node --lib v3_lightweight_byzantine_chaos -- --test-threads=1
+CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run -p qtn-node v3_lightweight_byzantine_chaos
+# Fallback if cargo-nextest is not installed:
+CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo test -p <crate> --lib <specific_test_filter> -- --test-threads=2
 
-# 3. Build workspace binaries when needed for CLI / E2E verification
-CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_BUILD_JOBS=1 cargo build --release --workspace --bins
+# 3. Fast E2E / CLI binary build (`--profile ci`: 3-5x faster than `--release` `codegen-units=1`)
+CARGO_BUILD_JOBS=2 cargo build --profile ci --workspace --bins
 
 # 4. Lightweight E2E & cryptographic parameter checks
 python3 -B scripts/verify_lattice_security.py
-python3 -B scripts/e2e_acme_client.py
-RAYON_NUM_THREADS=1 TOKIO_WORKER_THREADS=2 python3 -B scripts/e2e_threshold_nodes.py
+QTN_PROFILE=ci python3 -B scripts/e2e_acme_client.py
+QTN_PROFILE=ci RAYON_NUM_THREADS=1 TOKIO_WORKER_THREADS=2 python3 -B scripts/e2e_threshold_nodes.py
 
-# 5. External X.509v3 + CRL check (only after exporting certs_out/* via `./target/release/qtn-core`)
+# 5. External X.509v3 + CRL check (only after exporting certs_out/* via `./target/ci/qtn-core`)
 python3 -B scripts/verify_openssl.py
 ```
 
 **Operational caveats:**
-- Prefer `--release` (with `<specific_test_filter>` and `-- --test-threads=1`) when running lattice / threshold `ML-DSA-65` unit tests (debug builds are much slower).
+- Everyday tests no longer need `--release`: `[profile.test]` already runs at `opt-level = 2` with incremental compilation and 256 codegen units. Reserve `--release` (`codegen-units = 1`) for final distribution builds (`release.yml`) and formal benchmarks.
 - Always run Python with **`python3 -B`** to avoid leaving `__pycache__/` in the working tree.
-- Do **not** run `./target/release/qtn-core` without `--serve` unless you specifically need to regenerate `certs_out/` artifacts.
-- `scripts/e2e_acme_client.py` auto-resolves binaries relative to repo root (`CARGO_TARGET_DIR` respected if set) and asserts that `/acme/directory` reports the active workspace version from root `Cargo.toml`. Keep workspace version updates synchronized across root `Cargo.toml`, `acme_server.rs`, and `e2e_acme_client.py` (and omit hardcoded version numbers from `docs/` during active pre-testnet development; internal protocol/schema/vault versions reset to `1` at public testnet launch).
+- Do **not** run `./target/{ci,release}/qtn-core` without `--serve` unless you specifically need to regenerate `certs_out/` artifacts.
+- `scripts/e2e_acme_client.py` auto-resolves binaries relative to repo root (`CARGO_TARGET_DIR` and `QTN_PROFILE` respected if set) and asserts that `/acme/directory` reports the active workspace version from root `Cargo.toml`. Keep workspace version updates synchronized across root `Cargo.toml`, `acme_server.rs`, and `e2e_acme_client.py` (and omit hardcoded version numbers from `docs/` during active pre-testnet development; internal protocol/schema/vault versions reset to `1` at public testnet launch).
 
 ---
 
@@ -129,7 +134,7 @@ python3 -B scripts/verify_openssl.py
    - Tiered unbonding: L1/delegation = `14 days`, L2 signer (`is_l2_signer = true`) = `28 days`; enforced against physical BFT wall-clock milliseconds (`unbond_unlock_unix_ms` when `genesis_unix_ms > 0`, falling back to `unbond_unlock_height` only on clockless test snapshots). Never allow a shorter cooldown tx to reduce an already-longer unlock timestamp/height.
    - Staking rewards (`rewards.rs`): the `35%` share accrues in `VALIDATOR_POOL` (pro rata to `locked_bond_uqtn + delegated_uqtn`) and the `40%` share in `SIGNER_POOL` (pro rata to L2 signers' bond); each pool balance must always equal its pending rewards + rounding carry (checked on restore and by `assert_reward_pools_solvent` in tests). Rewards leave the pools only through `ClaimStakingRewards`.
    - Bounded monotonic BFT wall clock & slot decoupling (`clock.rs`, `consensus_node.rs`): Simplex block `height` advances contiguously (`1, 2, 3, ...`), while `timestamp_unix_ms` is strictly monotonic (`ts > parent_ts`) and bounded by `MAX_FUTURE_CLOCK_SKEW_MS = 5_000` on live BFT voting (never against local `SystemTime::now()` during historical catch-up/replay). Emission (`wall_slot_emission_slots`), 1 h `GasRateState` windows, 24 h `EmissionEmaState` epochs, and 30 d decay steps advance by 2-second wall slots (`wall_slot(genesis_unix_ms, timestamp_unix_ms)`), so same-slot burst blocks emit `0` slots (`emission_slots == 0`) without inflating supply. Gateway code that embeds a height (SMT proofs, height-locked calls) must pin it with `next_block_height()` + `GatewayOperation.at_height`, never `height + 1`.
-   - Two-layer PQ randomness beacon (`FastBeacon` + `StrongBeacon`) & UTC timelock: every block commits a proposer stateless-seed `RANDAO` preimage (`ServiceStakedPosSeal.{randao_reveal, next_randao_commit}`, `QtnSimplexBlock.{randao_reveal, next_randao_commit}`) mixed with `latest_strong_beacon` into `fast_beacon` (`block.block_entropy == fast_beacon`). Every `W` blocks (`DEFAULT_BEACON_WINDOW_BLOCKS = 32`), `StrongBeacon` resolves via deterministic public transport keypair `tpk_pub` (`derive_public_transport_keypair` over `sys:vetkd::beacon:<round>`), decrypting `NS_BEACON_BUF` validator seed ciphertexts with subset-invariant FO-IBE outputs, slashing garbage ciphertexts (`SLASH_BPS_BEACON_GARBAGE = 100`), and deleting `NS_BEACON_BUF` in the same `StateDelta`. Public UTC timelocks (`VetKdIdentityScope::TimeLockUnixSec`, `pub:vetkd::timelock_utc:<secs>`) archive `29,568 B` 22-bit packed keys (`PackedVetKdIdentityKeyV3`) in `NS_BEACON` once `last_block_timestamp_ms >= unlock_unix_secs * 1_000`.
+   - Two-layer PQ randomness beacon (`FastBeacon` + `StrongBeacon`) & UTC timelock: every block commits a proposer stateless-seed `RANDAO` preimage (`ServiceStakedPosSeal.{randao_reveal, next_randao_commit}`, `QtnSimplexBlock.{randao_reveal, next_randao_commit}`) mixed with `latest_strong_beacon` into `fast_beacon` (`block.block_entropy == fast_beacon`). Every `W = 30` wall slots (`DEFAULT_STRONG_BEACON_WINDOW_SLOTS = 30`, falling back to `DEFAULT_BEACON_WINDOW_BLOCKS = 30` in clockless tests), `StrongBeacon` freezes collection, commits `seed_set_root` into the threshold derivation request, and resolves via deterministic public transport keypair `tpk_pub` (`derive_public_transport_keypair` via `SHA3-256 -> ChaCha20Rng` over `chain:<chain_id>|beacon-round:<round>` / `seed`), accepting at most `K = (f+1).min(n)` seeds from the certified L1 `beacon_l1_validators` roster (`>= 10 QTN` bond, `1 Gas` user tx), slashing garbage ciphertexts (`SLASH_BPS_BEACON_GARBAGE = 100`), marking rounds with `< min_contributors` as `weak = true` (without advancing `latest_strong_beacon`), and deleting `NS_BEACON_BUF` in the same `StateDelta`. Public UTC timelocks (`VetKdIdentityScope::TimeLockUnixSec`, `chain:<chain_id>|timelock-utc:<secs>` / `public`) are write-once archived as compact `29,568 B` 22-bit packed payloads (`PackedVetKdIdentityKeyV3`) in `NS_BEACON` once `last_block_timestamp_ms >= unlock_unix_secs * 1_000`. Document timestamps (`AnchorTimestampDigest` tx / `POST /pki/tsa/timestamp`, `1 Gas`, read via `GET /pki/tsa/timestamp/{digestHex}`) bind strictly to the finalizing block's `timestamp_unix_ms` and verify offline under either `"standalone-v8"` or `"simplex-mldsa65-v1"` (CLI defaults to `UNPINNED` error unless consensus key / validator set is pinned or `--allow-unpinned` is passed).
 3. **Single source of truth & `AccountId` safety**:
    - `AcmeGatewayState` reads authoritative `credentials` and `pq_lock` directly from `QuantumTrustChain.accounts` — never duplicate keys or ratchet state in off-chain maps.
    - System reserved IDs `0..=u32::MAX` (`AccountId::is_system_reserved()`) must remain rejected as tx senders, registration targets, transfer/mint recipients, guardians, and delegation targets.

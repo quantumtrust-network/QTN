@@ -29,10 +29,10 @@
 use crate::field_ext::FsChallengeStream;
 use crate::impl_logup_eval_methods;
 use crate::lookup_range::{
-    classify_logup_stark_mismatch, extract_packed_challenge, finalize_perm_prefix_sums,
-    pack_matrix_rows_wrap, poseidon2_16_denom, prove_logup_stark, verify_logup_stark,
-    write_ext_to_base, LogUpAirInstance, LogUpConstraintFolder, PackedChallenge, PackedVal,
-    Poseidon2KoalaSubAir,
+    classify_logup_stark_mismatch_with_config, extract_packed_challenge, finalize_perm_prefix_sums,
+    pack_matrix_rows_wrap, poseidon2_16_denom, prove_logup_stark_with_config,
+    verify_logup_stark_with_config, write_ext_to_base, LogUpAirInstance, LogUpConstraintFolder,
+    PackedChallenge, PackedVal, Poseidon2KoalaSubAir,
 };
 use crate::poseidon::{
     bytes_to_digest, compute_mp12_extract_aux0_commitment, compute_mp12_perturbation_commitment,
@@ -43,7 +43,10 @@ use crate::poseidon::{
     VETKD_MP12_Y0_LIMB_POLYS,
 };
 use crate::secret_trace::{wipe, SecretVec, ZeroizingFlatMatrix};
-use crate::stark_config::{Challenge, Val, AIR_ID_VETKD_EXTRACT_SHARE};
+use crate::stark_config::{
+    prover_johnson_stark_config, verifier_johnson_stark_config, Challenge, Val,
+    AIR_ID_VETKD_EXTRACT_SHARE,
+};
 use crate::threshold::MAX_PROOF;
 use p3_field::{
     batch_multiplicative_inverse, Algebra, Field, PackedValue, PrimeCharacteristicRing,
@@ -2887,7 +2890,10 @@ pub fn prove_vetkd_extract_share(
         (&air_main, main_mat, &prep_in.public_values),
         (&air_p2, p2_mat, &[]),
     ];
-    let proof_bytes = prove_logup_stark(
+    // `R2-ZK-01`: `VetKdExtractShareAir` is dispute-only slashing evidence; prove under the
+    // 58-query Proven Johnson-Bound configuration (`>= 132.0` bits unconditional soundness).
+    let proof_bytes = prove_logup_stark_with_config(
+        prover_johnson_stark_config(),
         AIR_ID_VETKD_EXTRACT_SHARE,
         instances,
         &prep_in.public_values,
@@ -2895,7 +2901,8 @@ pub fn prove_vetkd_extract_share(
     Ok((aux0_com, quot_com, proof_bytes))
 }
 
-/// Verifies a [`VetKdExtractShareAir`] STARK proof against [`VetKdExtractStatementV3`].
+/// Verifies a [`VetKdExtractShareAir`] STARK proof against [`VetKdExtractStatementV3`]
+/// under the 58-query Proven Johnson-Bound configuration (`R2-ZK-01`).
 pub fn verify_vetkd_extract_share(
     stmt: &VetKdExtractStatementV3<'_>,
     proof_bytes: &[u8],
@@ -2910,7 +2917,8 @@ pub fn verify_vetkd_extract_share(
         (&air_main, VETKD_EXTRACT_ROWS, &prep_in.public_values),
         (&air_p2, VETKD_EXTRACT_P2_ROWS, &[]),
     ];
-    verify_logup_stark(
+    verify_logup_stark_with_config(
+        verifier_johnson_stark_config(),
         AIR_ID_VETKD_EXTRACT_SHARE,
         &instances,
         &prep_in.public_values,
@@ -2918,7 +2926,8 @@ pub fn verify_vetkd_extract_share(
     )
 }
 
-/// Deterministic slashing classifier (`Ok(true)` iff `proof_bytes` fails to verify against `stmt`).
+/// Deterministic slashing classifier (`Ok(true)` iff `proof_bytes` fails to verify against `stmt`)
+/// under the 58-query Proven Johnson-Bound configuration (`R2-ZK-01`).
 pub fn classify_vetkd_extract_share_mismatch(
     stmt: &VetKdExtractStatementV3<'_>,
     proof_bytes: &[u8],
@@ -2930,7 +2939,8 @@ pub fn classify_vetkd_extract_share_mismatch(
         (&air_main, VETKD_EXTRACT_ROWS, &prep_in.public_values),
         (&air_p2, VETKD_EXTRACT_P2_ROWS, &[]),
     ];
-    classify_logup_stark_mismatch(
+    classify_logup_stark_mismatch_with_config(
+        verifier_johnson_stark_config(),
         AIR_ID_VETKD_EXTRACT_SHARE,
         &instances,
         &prep_in.public_values,

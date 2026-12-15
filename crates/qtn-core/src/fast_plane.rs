@@ -1028,6 +1028,7 @@ impl PqIccsaCredential {
             updated_at_height: self.updated_at_height,
             expires_at_height: self.expires_at_height,
             status: CertLifecycleStatus::Active,
+            expires_at_unix_secs: state.record.expires_at_unix_secs,
         };
         state.record == expected_rec
     }

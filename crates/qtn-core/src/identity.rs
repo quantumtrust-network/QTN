@@ -210,6 +210,8 @@ pub fn uri_authority_within(uri: &str, validated_dns_names: &[String]) -> bool {
 /// - `IdentityAuthority::Dns(host)` (`scheme://<dns>/...`, `did:web:<dns>`): allowed either when
 ///   `identities` holds an `Active`, non-expired (`current_height <= rec.expires_at_height`) binding
 ///   owned by `requester` (with `!has_extra_dns_evidence`), OR when `prove_fresh_dns(host)` succeeds.
+/// Height-only wrapper delegating to [`authorize_vetkd_verified_domain_extraction_at_time`]
+/// with `current_unix_secs = 0` (used by clockless unit tests).
 pub fn authorize_vetkd_verified_domain_extraction<RI, RC>(
     identities: &RI,
     cert_records: &RC,
@@ -223,12 +225,47 @@ where
     RI: MapRead<String, IdentityRegistration>,
     RC: MapRead<Hash256, CtCertRecord>,
 {
+    authorize_vetkd_verified_domain_extraction_at_time(
+        identities,
+        cert_records,
+        uri,
+        requester,
+        current_height,
+        0,
+        has_extra_dns_evidence,
+        prove_fresh_dns,
+    )
+}
+
+/// Physical BFT wall-clock aware `VerifiedDomain` / `Opaque` authorization (`V06`):
+/// when `rec.expires_at_unix_secs > 0 && current_unix_secs > 0`, validates expiry strictly against
+/// finalized BFT wall-clock time (`current_unix_secs <= rec.expires_at_unix_secs`) so slow-block
+/// stalls cannot extend expired bindings and burst blocks cannot expire active bindings early.
+#[allow(clippy::too_many_arguments)]
+pub fn authorize_vetkd_verified_domain_extraction_at_time<RI, RC>(
+    identities: &RI,
+    cert_records: &RC,
+    uri: &str,
+    requester: AccountId,
+    current_height: u64,
+    current_unix_secs: u64,
+    has_extra_dns_evidence: bool,
+    prove_fresh_dns: impl FnOnce(&str) -> Result<(), String>,
+) -> Result<IdentityAuthority, String>
+where
+    RI: MapRead<String, IdentityRegistration>,
+    RC: MapRead<Hash256, CtCertRecord>,
+{
     let authority = classify_identity_uri(uri)?;
     let active_unexpired_owned = match identities.map_get(uri) {
         Some(reg) if reg.owner == requester => cert_records.map_get(&*reg.record_key).is_some_and(
             |rec| {
-                rec.status == CertLifecycleStatus::Active
-                    && current_height <= rec.expires_at_height
+                let not_expired = if rec.expires_at_unix_secs > 0 && current_unix_secs > 0 {
+                    current_unix_secs <= rec.expires_at_unix_secs
+                } else {
+                    current_height <= rec.expires_at_height
+                };
+                rec.status == CertLifecycleStatus::Active && not_expired
             },
         ),
         _ => false,
@@ -432,6 +469,7 @@ mod tests {
                 updated_at_height: 10,
                 expires_at_height: 200,
                 status: CertLifecycleStatus::Active,
+                expires_at_unix_secs: 0,
             },
         );
         assert!(authorize_vetkd_verified_domain_extraction(
@@ -503,6 +541,7 @@ mod tests {
                 updated_at_height: 50,
                 expires_at_height: 300,
                 status: CertLifecycleStatus::Active,
+                expires_at_unix_secs: 0,
             },
         );
         assert!(authorize_vetkd_verified_domain_extraction(

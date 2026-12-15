@@ -50,13 +50,31 @@ impl Plan {
         if m < 3 || m > qtn_core::committee::MAX_COMMITTEE_MEMBERS {
             return Err("invalid ceremony plan".into());
         }
+        let max_f = if self.slot == Slot::VetKd {
+            (qtn_core::pq_vetkd::MAX_VETKD_THRESHOLD - 1) / 2
+        } else {
+            qtn_core::bitsliced_mpc::MAX_SIGNING_MPC_DEGREE
+        };
         let min_f = if self.width == 0 {
             if m < 4 {
                 return Err("DKG plan requires at least 4 BFT committee members".into());
             }
-            (qtn_core::committee::bft_quorum(m) - 1) / 2
+            let t = qtn_core::committee::bft_quorum(m);
+            let f = (t - 1) / 2;
+            if f > max_f {
+                return Err(format!(
+                    "committee threshold {t} exceeds slot {:?} active MPC capability",
+                    self.slot
+                ));
+            }
+            f
         } else {
-            1
+            // `S01`: Non-zero `width` is a pre-signature or online-check session spanning
+            // `2f + 1 <= m <= 3f + 1` members of the epoch committee (e.g. `9..=13` for ICA,
+            // `11..=16` for Root, `3..=4` for 4-node devnet). Derive a compatible session fault
+            // budget `f <= max_f` so `Plan::session()` accepts every valid quorum; `Network::validate`
+            // and `start_plan` additionally verify exact consistency with the stored epoch committee.
+            ((m - 1) / 2).min(max_f)
         };
         check_roster(&self.participants, min_f)?;
         if self.proving_parallelism == 0

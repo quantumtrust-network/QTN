@@ -257,7 +257,7 @@ flowchart LR
   - `POST /acme/acct/{22-b64url}` 与 `POST /acme/acct/{22-b64url}/orders`
   - ACME `kid`：`{base_url}/acme/acct/{22-b64url}`
 - **证书与 URI 归属**：`chain.cert_owners`（`serial_be -> AccountId`）、`chain.identity_registry`（`identity_uri -> IdentityRegistration`）、`cert_id_to_account`、`AcmeOrder.account_id` 与 `AcmeAuthz.account_id` 全部直接存储 `AccountId`。
-- **`PQ-vetKD` 身份绑定**：`DeriveVetKdIdentityKey` 与网关 `POST /pki/vetkd/derive` 通过强类型 `VetKdIdentityScope` 绑定身份域——`AccountPrivate { owner }`（`"self:{22-char-b64url}"` + `sub_identity`，仅限 `owner` 授权提取）、`VerifiedDomain { identity_uri }`（`"dacme:{identity_uri}"`，须具备经核验的 DNS / `IdentityRegistry` 控制权）、`TimeLock { unlock_height }`（`"timelock:{unlock_height}"`，达高度后免许可提取）、`TimeLockUnixSec { unlock_unix_secs }`（`"pub:vetkd::timelock_utc:{secs}"`，BFT 时钟到达 `unlock_unix_secs * 1000` 后免许可提取并支持归档至 `NS_BEACON`）与共识保留域 `BeaconRound { round }`（`"sys:vetkd::beacon:{round}"`），同时向后兼容 `CallAppVaultDerive`（`"{22-char-b64url}:{identity_suffix}"`）。
+- **`PQ-vetKD` 身份绑定**：`DeriveVetKdIdentityKey` 与网关 `POST /pki/vetkd/derive` 通过强类型 `VetKdIdentityScope` 绑定身份域——`AccountPrivate { owner }`（`"self:{22-char-b64url}"` + `sub_identity`，仅限 `owner` 授权提取）、`VerifiedDomain { identity_uri }`（`"dacme:{identity_uri}"`，须具备经核验的 DNS / `IdentityRegistry` 控制权）、`TimeLock { unlock_height }`（`"timelock:{unlock_height}"`，达高度后免许可提取）、`TimeLockUnixSec { unlock_unix_secs }`（`"chain:{chain_id}|timelock-utc:{secs}"`，默认子身份 `"public"`，BFT 时钟到达 `unlock_unix_secs * 1000` 后免许可提取并支持一次写死归档至 `NS_BEACON`）与共识保留域 `BeaconRound { round }`（`"chain:{chain_id}|beacon-round:{round}"`，默认子身份 `"seed"`），同时向后兼容 `CallAppVaultDerive`（`"{22-char-b64url}:{identity_suffix}"`）。
 - **Web2 EAB Sponsor**：Sponsor 为标准注册用户账户（`AccountId > u32::MAX`），通过 `kid -> AccountId` 映射（可显式配置，或在 Devnet 创世时由 `derive_account_id(ML-DSA-65, pk, 0)` 生成）。
 
 ### 5.4 开户校验与强制密钥持有证明（PoP）
@@ -325,7 +325,7 @@ sequenceDiagram
 | `QTN-COSE-POP-V5\|` | `RegisterAccount` `COSE_Sign1` PoP `external_aad` |
 | `QTN-ACCT-V6\|` | `AccountState::canonical_hash()` |
 | `QTN-STATE-V8\|<NS>\|` | 统一 17 命名空间 `QtnStateDb` 状态键域分离前缀（[RFC-002](storage-architecture-rfc.zh-CN.md)） |
-| `QTN-RANDAO-SEED-V1\|` / `QTN-RANDAO-REVEAL-V1\|` / `QTN-RANDAO-COMMIT-V1\|` | 验证者无状态种子 `RANDAO` 派生与哈希承诺校验 |
+| `QTN-RANDAO-SEED-V1\|` / `QTN-RANDAO-SECRET-V1\|` / `QTN-RANDAO-COMMIT-V1\|` | 验证者无状态种子 `RANDAO` 派生与哈希承诺校验 |
 | `QTN-FAST-BEACON-V1\|` / `QTN-STRONG-BEACON-V1\|` / `QTN-RANDOM-TAPE-V1\|` | 逐块 `FastBeacon`、零偏置 `PQ-vetKD` `StrongBeacon` 与 `derive_onchain_randomness` 派生 |
 | `QTN-VETKD-PUBLIC-TPK-SEED-V1\|` | 确定性公开 `RLWE-2048` 传输密钥对 `derive_public_transport_keypair` |
 | `QTN-STATE-ROOT-V8\|` | 单机状态根域标签（绑定 `(leaf_count, merkle_root)`） |

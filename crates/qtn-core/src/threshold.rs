@@ -110,6 +110,12 @@ pub struct Accounting {
     #[cbor(key = 8)]
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub vetkd_epoch_used: BTreeMap<u64, u64>,
+    /// Per-epoch authorized `PQ-vetKD` perturbation slot capacity (`R2-VK-03`, `V04`).
+    /// Defaults to `DEFAULT_PERTURBATION_POOL_SLOTS` (`64`) when absent; raised on-chain by
+    /// quorum-signed `ReplenishVetKdPerturbationPool` ceremonies.
+    #[cbor(key = 9)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub vetkd_epoch_capacity: BTreeMap<u64, u64>,
 }
 
 const MAX_SPENT_RANGES: usize = 4096;
@@ -170,6 +176,7 @@ impl Accounting {
         }
         self.retired_masters.insert(old.master_key_id, old.clone());
         self.vetkd_epoch_used.clear();
+        self.vetkd_epoch_capacity.clear();
         self.master = MasterUsage {
             master_key_id: new,
             used: 0,
@@ -194,7 +201,20 @@ impl Accounting {
             ceremonies: BTreeMap::new(),
             rotation_seq: BTreeMap::new(),
             vetkd_epoch_used: BTreeMap::new(),
+            vetkd_epoch_capacity: BTreeMap::new(),
         }
+    }
+    /// Returns the total authorized single-use perturbation slot capacity for `epoch` (`R2-VK-03`, `V04`).
+    pub fn vetkd_epoch_pool_capacity(&self, epoch: u64) -> u64 {
+        self.vetkd_epoch_capacity
+            .get(&epoch)
+            .copied()
+            .unwrap_or(crate::pq_vetkd::DEFAULT_PERTURBATION_POOL_SLOTS as u64)
+    }
+    /// Returns the remaining unallocated perturbation slots for `epoch` (`R2-VK-03`, `V04`).
+    pub fn vetkd_epoch_remaining_slots(&self, epoch: u64) -> u64 {
+        let used = self.vetkd_epoch_used.get(&epoch).copied().unwrap_or(0);
+        self.vetkd_epoch_pool_capacity(epoch).saturating_sub(used)
     }
     pub fn validate(&self, master: Hash) -> Result<(), String> {
         if *self.master.master_key_id != master
@@ -227,6 +247,11 @@ impl Accounting {
                 .vetkd_epoch_used
                 .iter()
                 .any(|(&ep, &cnt)| ep == 0 || cnt == 0 || cnt > MASTER_LIMIT)
+            || self.vetkd_epoch_capacity.iter().any(|(&ep, &cap)| {
+                ep == 0
+                    || cap < crate::pq_vetkd::DEFAULT_PERTURBATION_POOL_SLOTS as u64
+                    || cap > MASTER_LIMIT
+            })
             || self
                 .vetkd_epoch_used
                 .values()
@@ -406,6 +431,11 @@ pub struct PendingSyscallEntry {
     #[cbor(key = 14)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub beacon_round: Option<u64>,
+    /// Frozen SHA3-256 commitment over `NS_BEACON_BUF` entries for `beacon_round` at derivation
+    /// enqueue time, bound into `OrderContext.request_digest` (`R2-TB-01`, `V07`).
+    #[cbor(key = 15)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub beacon_seed_set_root: Option<Id>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
@@ -502,7 +532,8 @@ impl Roster<'_> {
         let t = s.threshold;
         let member_ids: Vec<u32> = s.members.keys().copied().collect();
         if s.epoch == 0
-            || crate::committee::validate_committee_membership(&s.members, t).is_err()
+            || crate::committee::validate_committee_membership_for_slot(s.key_slot, &s.members, t)
+                .is_err()
             || !s.share_commitments.keys().eq(s.members.keys())
         {
             return Err("invalid committee shape".into());
@@ -511,6 +542,11 @@ impl Roster<'_> {
             && (t > crate::pq_vetkd::MAX_VETKD_THRESHOLD
                 || member_ids.len() > 31
                 || crate::pq_vetkd::lagrange_mp12_at_zero(&member_ids).is_err())
+        {
+            return Err("invalid committee shape".into());
+        }
+        if s.key_slot != Slot::VetKd
+            && (t > crate::bitsliced_mpc::MAX_SIGNING_THRESHOLD || member_ids.len() > 22)
         {
             return Err("invalid committee shape".into());
         }
@@ -552,7 +588,7 @@ impl Roster<'_> {
         }
         Ok(())
     }
-    fn check(
+    pub(crate) fn check(
         &self,
         domain: &str,
         digest: Hash,
@@ -712,6 +748,7 @@ impl Call {
             crl: None,
             self_test: None,
             beacon_round: None,
+            beacon_seed_set_root: None,
         });
         Ok(())
     }
@@ -720,6 +757,7 @@ impl Call {
         call_id: u64,
         h: u64,
         round: u64,
+        seed_set_root: [u8; 32],
         usage: &Accounting,
     ) -> Result<Self, String> {
         if round == 0 {
@@ -735,6 +773,7 @@ impl Call {
         let (tpk, _tsk) =
             crate::pq_vetkd::derive_public_transport_keypair(chain, &enforced_scope, &identity);
         let key_id = usage.master.master_key_id;
+        let seed_root_id = Id::new(seed_set_root);
         let context = OrderContext {
             version: VERSION,
             chain_id: chain.into(),
@@ -745,7 +784,7 @@ impl Call {
             expires_at_height: h.checked_add(TTL).ok_or("deadline overflow")?,
             request_digest: Id::new(hash(
                 "StrongBeaconRequest",
-                &(chain, call_id, h, key_id, round),
+                &(chain, call_id, h, key_id, round, seed_root_id),
             )?),
         };
         let e = PendingSyscallEntry {
@@ -763,6 +802,7 @@ impl Call {
             crl: None,
             self_test: None,
             beacon_round: Some(round),
+            beacon_seed_set_root: Some(seed_root_id),
         };
         Ok(Self::VetKdDerive {
             call_id,
@@ -814,6 +854,7 @@ impl Call {
             crl: Some(order),
             self_test: None,
             beacon_round: None,
+            beacon_seed_set_root: None,
         };
         Ok(Self::ThresholdX509Sign {
             call_id,
@@ -979,7 +1020,15 @@ impl Call {
                 || *c.request_digest
                     != hash(
                         "StrongBeaconRequest",
-                        &(chain, c.call_id, c.enqueued_height, c.key_id, round),
+                        &(
+                            chain,
+                            c.call_id,
+                            c.enqueued_height,
+                            c.key_id,
+                            round,
+                            e.beacon_seed_set_root
+                                .unwrap_or_else(|| Id::new([0u8; 32])),
+                        ),
                     )?
             {
                 return Err("invalid StrongBeacon authorization".into());
@@ -1278,13 +1327,21 @@ impl PendingSyscallEntry {
                     None,
                     false,
                 )?;
+                let exec_epoch = a.exec_epoch;
+                let slot_id = *usage.vetkd_epoch_used.get(&exec_epoch).unwrap_or(&0);
+                // `V04` / `R2-VK-03`: Reject authorization BEFORE mutating `master.used` or
+                // `vetkd_epoch_used` if the epoch's offline perturbation slot capacity is exhausted!
+                let capacity = usage.vetkd_epoch_pool_capacity(exec_epoch);
+                if slot_id >= capacity {
+                    return Err(format!(
+                        "VETKD_PERTURBATION_POOL_EXHAUSTED: epoch={exec_epoch} slot_id={slot_id} >= capacity={capacity}; replenish pool or rotate epoch"
+                    ));
+                }
                 let next = usage
                     .master
                     .used
                     .checked_add(1)
                     .ok_or("master usage overflow")?;
-                let exec_epoch = a.exec_epoch;
-                let slot_id = *usage.vetkd_epoch_used.get(&exec_epoch).unwrap_or(&0);
                 let next_epoch_used = slot_id
                     .checked_add(1)
                     .ok_or("epoch perturbation slot usage overflow")?;
@@ -1552,7 +1609,8 @@ impl PendingSyscallEntry {
                 if d.use_index > usage.master.used || r.pair_root()? != d.pair_version_root {
                     return Err("invalid usage or pair root".into());
                 }
-                x.aggregate.validate()?;
+                // `R2-VK-04`: Enforce exact `share_count == r.state.threshold` on settlement!
+                x.aggregate.validate_for_threshold(r.state.threshold)?;
                 let result = hash(
                     "VetKdAggregatedReceipt",
                     &(d, x.contributions_root, &x.aggregate),

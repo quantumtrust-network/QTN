@@ -18,6 +18,7 @@ USAGE:
 
 OPTIONS:
   --validators <HOST:PORT,...>  Comma-separated upstream qtn-validator RPC endpoints (required)
+  --acme-upstream <HOST:PORT>   Optional upstream ACME/PKI server for /acme/* & /pki/* proxying
   --bind <IP:PORT>              HTTP edge listen address (default: 127.0.0.1:8443)
   --public-url <URL>            Public base URL advertised in /acme/directory
   --timeout-ms <U64>            Per-upstream RPC timeout in milliseconds (default: 3000)
@@ -29,6 +30,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut bind_addr: SocketAddr = "127.0.0.1:8443".parse().unwrap();
     let mut validators_raw = String::new();
+    let mut acme_upstream: Option<String> = None;
     let mut public_url = String::new();
     let mut timeout_ms: u64 = 3_000;
 
@@ -61,6 +63,14 @@ fn main() {
                     eprintln!("error: --validators requires comma-separated <HOST:PORT,...>");
                     std::process::exit(2);
                 });
+                idx += 1;
+            }
+            "--acme-upstream" => {
+                idx += 1;
+                acme_upstream = Some(args.get(idx).cloned().unwrap_or_else(|| {
+                    eprintln!("error: --acme-upstream requires <HOST:PORT>");
+                    std::process::exit(2);
+                }));
                 idx += 1;
             }
             "--public-url" => {
@@ -105,6 +115,7 @@ fn main() {
         bind_addr,
         public_base_url: public_url,
         upstream_validators: upstream_validators.clone(),
+        acme_upstream,
         upstream_timeout: Duration::from_millis(timeout_ms),
     })
     .unwrap_or_else(|e| {

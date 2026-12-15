@@ -48,7 +48,7 @@ flowchart LR
 ### 2.1 How Live Voting vs. Historical Replay Stay 100% Fork-Free
 
 - **Strict Monotonicity (`ts >= parent_ts + 1 ms`)**: Consensus time can **never** move backward — not even by 1 millisecond.
-- **Live Voting Upper-Bound Gate (`+5,000 ms`)**: During live Simplex `Notarize` voting (`crates/qtn-node/src/consensus_node.rs`), honest validators refuse to vote for any proposal whose `timestamp_unix_ms` exceeds their local monotonic clock by more than `MAX_FUTURE_CLOCK_SKEW_MS = 5,000 ms`. Because a block needs $2f+1$ (`43-of-64`) votes to finalize, at least $f+1$ (`22`) **honest** validators must confirm the timestamp is within window.
+- **Live Voting Upper-Bound Gate (`+5,000 ms`) & Async Suspend**: During live Simplex `Notarize` voting (`crates/qtn-node/src/consensus_node.rs`), honest validators refuse proposals whose `timestamp_unix_ms` exceeds their `Instant`-anchored `MonotonicWallClock` by more than `MAX_FUTURE_CLOCK_SKEW_MS = 5,000 ms` (if ahead by `< 2 * MAX_FUTURE_CLOCK_SKEW_MS`, `Automaton::verify` asynchronously suspends until the timestamp enters the `<= +5,000 ms` window before voting, while `MonotonicWallClock` detects and recovers cleanly from forward host NTP jumps instead of pinning the process). Because a block needs $2f+1$ (`43-of-64`) votes to finalize, at least $f+1$ (`22`) **honest** validators confirm the timestamp is not ahead of live wall time.
 - **Pure Deterministic Catch-Up & Replay**: Once a block carries a valid $2f+1$ finality certificate, historical sync and `replay_block` check **only** `ts >= parent_ts + 1 ms` — **never** local `SystemTime::now()`. A node syncing months later reproduces every state root deterministically with zero risk of clock-skew forks.
 
 ### 2.2 Sub-Second Burst Blocks Without Token Inflation (`emission_slots == 0`)
@@ -63,7 +63,7 @@ flowchart LR
 | :--- | :--- | :--- |
 | **Timestamp Resolution** | **`1 ms`** (`u64` Unix ms) | Every block header commits `timestamp_unix_ms` at millisecond granularity |
 | **Honest-Leader Accuracy** *(with ms-synced NTP/PTP hosts)* | **`~1–10 ms`** | Honest leaders (`> 2/3` of blocks) stamp their local monotonic UTC directly at proposal time |
-| **Byzantine-Leader Skew Bound** | **`-1 block interval` to `+5,000 ms`** | Default `+5 s` tolerates ordinary WAN NTP drift (tightenable to `50–100 ms` on PTP/NTS clusters) |
+| **Byzantine-Leader Skew Bound** | **Single leader: `-1 block interval` to `+5,000 ms`** | Default `+5 s` upper bound tolerates ordinary WAN NTP drift (tightenable on PTP/NTS clusters). Note: while a single Byzantine leader can only lag by one interval, **consecutive** Byzantine leaders can advance timestamps by `+1 ms`/block and lag chain time by multiple intervals until an honest leader catches up. |
 | **Event Anchoring & Timelock Cadence** | **`~250–500 ms` (burst) / `2 s` (idle)** | Discrete block sampling resolution for PQ TSA timestamps and UTC timelock unlocking |
 
 ---
@@ -74,27 +74,27 @@ Different applications need different trade-offs between **zero-wait speed** and
 
 | Layer | Cadence | Latency | Cryptographic Mechanism | Bias Resistance | Best For |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **`FastBeacon`** | **Every block** | `0` extra blocks | Proposer stateless-seed `SHA3-256` `RANDAO` preimage reveal mixed with `latest_strong_beacon` | Unpredictable before proposal (`1-bit` withholding option if a malicious leader skips its own slot & reward) | X.509 serial entropy, high-frequency dApp / game randomness, per-block `dACME` sampling |
-| **`StrongBeacon`** | **Every $W = 32$ blocks** *(~1 min steady)* | `1` threshold round | L1 validators commit `PQ-vetKD` FO-IBE encrypted 32 B seeds $\rightarrow$ L2 `9-of-13` threshold unblinds via public `tpk_pub` | **Strictly zero-bias** (`0` grinding bits, subset-invariant across all $\binom{13}{9}$ quorums; `1%` slash on garbage ciphertexts) | High-stakes lotteries, validator/committee sortition, epoch self-test challenges, external PQ-`drand` consumers |
+| **`FastBeacon`** | **Every block** | `0` extra blocks | Proposer stateless-seed `SHA3-256` `RANDAO` preimage reveal mixed with `latest_strong_beacon` | Unpredictable before proposal (`1-bit` withholding option if a malicious leader skips its slot; note that a broadcast proposal before a Simplex view-change reveals its `randao_reveal` early) | X.509 serial entropy, high-frequency dApp / game randomness, per-block `dACME` sampling |
+| **`StrongBeacon`** | **Every $W = 30$ wall slots** *(~60 s steady; `30` blocks when clockless)* | `1` threshold round | Certified L1 validators (`beacon_l1_validators`, `>= 10 QTN` bond) commit `PQ-vetKD` FO-IBE encrypted 32 B seeds before window freeze $\rightarrow$ `seed_set_root` bound into L2 `9-of-13` extraction via public `tpk_pub` | **No last-revealer grinding under honest L2 threshold**: frozen collection window before decryption trigger, `K = min(f_1 + 1, n)` certified L1 slots, `1%` slash on garbage ciphertexts, and `weak = true` flag (never advancing `latest_strong_beacon`) when `< min_contributors` commit | High-stakes lotteries, validator/committee sortition, epoch self-test challenges, external PQ-`drand` consumers |
 
 ```mermaid
 sequenceDiagram
-    participant V as "L1 Validators (Bonded)"
+    participant V as "Certified L1 Validators (beacon_l1_validators, >= 10 QTN)"
     participant C as "QTN L1 Consensus (NS_BEACON_BUF / NS_BEACON)"
     participant S as "L2 qtn-signer Committee (9-of-13)"
 
-    Note over V,C: "Blocks (r-1)W+1 .. rW: Commit Phase"
-    V->>C: "Encrypt 32 B random seed_i offline (~30 us) to sys:vetkd::beacon:<r>"
-    C->>C: "Buffer ciphertexts in NS_BEACON_BUF (up to f_1 + 1 = 22 contributors)"
+    Note over V,C: "Window (W = 30 wall slots): Open Seed Collection"
+    V->>C: "Encrypt 32 B random seed_i offline (~30 us) to chain:<id>|beacon-round:<r> / seed"
+    C->>C: "Buffer ciphertexts in NS_BEACON_BUF (up to K = min(f_1 + 1, n) certified L1 validators)"
 
-    Note over C,S: "Block H_r = r * W: Automatic 0-Gas Trigger"
-    C->>S: "Enqueue StrongBeacon(r) with deterministic public tpk_pub"
-    S->>C: "Deliver AggregatedEncryptedVetKdShare (optimistic 0-STARK)"
+    Note over C,S: "Slot Boundary Reached: Freeze Window & Auto-Enqueue (0 Gas)"
+    C->>S: "Freeze collection (reject late/delivery-block seeds), commit seed_set_root + public tpk_pub"
+    S->>C: "Deliver AggregatedEncryptedVetKdShare (optimistic 0-STARK; 58-Q STARK on dispute)"
 
-    Note over C: "Resolution Block: On-Chain Unblind & Prune"
+    Note over C: "Resolution Block: On-Chain Unblind, Verify seed_set_root & Prune"
     C->>C: "1. Unblind sk_beacon with public tsk_pub & verify [A_0|B] sk == u_id (mod Q)"
-    C->>C: "2. Batch FO-IBE decrypt all buffered seeds (slash garbage ciphertexts 1%!)"
-    C->>C: "3. Hash sorted valid seeds -> StrongBeacon_r & DELETE NS_BEACON_BUF"
+    C->>C: "2. Batch FO-IBE decrypt buffered seeds sorted by AccountId (slash garbage ciphertexts 1%!)"
+    C->>C: "3. If distinct committers >= K & valid >= 1 -> update StrongBeacon_r (else mark weak=true) & DELETE NS_BEACON_BUF"
 ```
 
 ### 3.1 Layer 1: Crash-Safe Stateless-Seed `RANDAO` (`FastBeacon`)
@@ -102,25 +102,26 @@ sequenceDiagram
 Traditional `RANDAO` implementations force validators to pre-compute a 1,000,000-step hash chain and store it on disk — if a disk crashes or fails over, the validator loses its place and bricks its node.
 
 QuantumTrust uses **stateless-seed forward commitments**:
-- At proposal `nonce = k`, the validator deterministically derives its current reveal $r_k = \text{SHA3-256}(\text{"QTN-RANDAO-REVEAL-V1|"} \parallel \text{seed} \parallel \text{chain\_id} \parallel \text{acct} \parallel k)$ and its *next* commitment $C_{k+1} = \text{SHA3-256}(\text{"QTN-RANDAO-COMMIT-V1|"} \parallel \dots \parallel r_{k+1})$ in microseconds with **zero mutable RANDAO disk files**.
-- Consensus verifies $\text{SHA3-256}(\dots \parallel k \parallel r_k) == \text{AccountState.randao\_commit}$ (`INVALID_RANDAO_REVEAL` on mismatch or omission), advances `randao_nonce = k + 1`, and mixes $r_k$ with `latest_strong_beacon` to produce `fast_beacon` (`block.block_entropy`).
+- At proposal `nonce = k`, the validator deterministically derives its current reveal $r_k = \text{SHA3-256}(\text{"QTN-RANDAO-SECRET-V1|"} \parallel \text{seed} \parallel \text{chain\_id} \parallel \text{acct} \parallel k)$ and its *next* commitment $C_{k+1} = \text{SHA3-256}(\text{"QTN-RANDAO-COMMIT-V1|"} \parallel \dots \parallel r_{k+1})$ in microseconds with **zero mutable RANDAO disk files**.
+- Consensus verifies $\text{SHA3-256}(\dots \parallel k \parallel r_k) == \text{AccountState.randao\_commit}$ (`INVALID_RANDAO_REVEAL` on mismatch or omission), advances `randao_nonce = k + 1`, and mixes $r_k$ with `latest_strong_beacon` from the parent state to produce `fast_beacon` (`block.block_entropy`). (If a new `StrongBeacon` settles in the same block, it enters `fast_beacon` starting on the next block.)
 
-### 3.2 Layer 2: How `StrongBeacon` Achieves Zero Bias Over Randomized Lattices
+### 3.2 Layer 2: How `StrongBeacon` Eliminates Subset Grinding Over Randomized Lattices
 
-Here is the core cryptographic insight that bridges randomized lattice trapdoors to a **100% deterministic, zero-bias beacon**:
+Here is the core cryptographic insight that bridges randomized lattice trapdoors to a **subset-invariant public beacon**:
 
-> **Don't hash the non-unique lattice key $\mathbf{sk}_{\text{beacon}}$ — use $\mathbf{sk}_{\text{beacon}}$ to decrypt committed ciphertexts!**
+> **Don't hash the non-unique lattice key $\mathbf{sk}_{\text{beacon}}$ — use $\mathbf{sk}_{\text{beacon}}$ to decrypt a frozen set of committed ciphertexts!**
 
-1. **Sealed Validator Seeds**: During blocks $(r-1)W + 1 \dots rW$, bonded L1 validators encrypt fresh 32-byte random seeds offline (`~30 µs`) under `MPK` to the reserved round identity `"sys:vetkd::beacon:<r>"` (`beacon-v1`), stored temporarily in `NS_BEACON_BUF`. Because `r` has not yet reached $H_r = r \cdot W$, **nobody — not even the L1 proposer — can read another validator's seed before committing their own**.
-2. **Public Transport Keypair (`tpk_pub`, `tsk_pub`)**: Normally in `PQ-vetKD`, a user generates a secret `RLWE-2048` transport keypair so only *they* can unblind their derived key. For `StrongBeacon`, `derive_public_transport_keypair` derives `(tpk_pub, tsk_pub)` deterministically from `SHAKE256("QTN-VETKD-PUBLIC-TPK-SEED-V1|" || chain_id || scope || identity)`.
-   - **Zero L2 Signer Changes**: `qtn-signer` nodes run their exact existing blinded share extraction (`0` vault or STARK circuit changes!).
-   - **Universal L1 Verification**: Every L1 validator knows `tsk_pub`, unblinds the delivered `AggregatedEncryptedVetKdShare`, and verifies $[A_0 \mid B]\,\mathbf{sk}_{\text{beacon}} \equiv \mathbf{u}_{\text{id}} \pmod Q$ plus $\|\mathbf{sk}\|_\infty$ and $\|\mathbf{sk}\|_2^2$ bounds right inside block execution.
-3. **Subset-Invariant Decryption + Slashing**: Even though signer subset $A$ (`{1..9}`) and subset $B$ (`{5..13}`) yield different short lattice vectors $\mathbf{sk}^{(A)} \ne \mathbf{sk}^{(B)}$, **Dual-Regev Fujisaki-Okamoto (`FO-IBE`) decryption is mathematically invariant across all valid trapdoor preimages**:
-   - Every honest ciphertext decrypts to the **exact same 32-byte seed** under *any* valid $\mathbf{sk}_{\text{beacon}}$;
-   - Any tampered garbage ciphertext deterministically fails the FO re-encryption check under *every* valid $\mathbf{sk}_{\text{beacon}}$, triggering an immediate **`1%` (`100 bps`) stake slash** against the spammer;
+1. **Sealed Certified-L1 Seeds & Frozen Collection Window**: During the active 30-slot window (before the trigger wall-slot/height), certified L1 validators (`beacon_l1_validators`, each holding `>= 10 QTN` locked bond; `1 Gas` via user tx or proposer system op, and unbonding withdrawals are locked while a seed is unsettled in `NS_BEACON_BUF`) encrypt fresh 32-byte random seeds offline (`~30 µs`) under `MPK` to the canonical scope `"chain:<chain_id>|beacon-round:<r>"` with sub-identity `"seed"`. Once the 30-slot boundary is reached, consensus **freezes** collection (`BEACON_ROUND_COLLECTION_FROZEN`), computes `seed_set_root` over the contributors sorted by `AccountId`, commits `seed_set_root` into the threshold derivation request, and rejects any delivery-block seed (`BEACON_SEED_IN_DELIVERY_BLOCK_FORBIDDEN`).
+2. **Public Transport Keypair (`tpk_pub`, `tsk_pub`)**: Normally in `PQ-vetKD`, a user generates a secret `RLWE-2048` transport keypair so only *they* can unblind their derived key. For `StrongBeacon`, `derive_public_transport_keypair` derives a 32-byte seed via `SHA3-256` over length-prefixed `("QTN-VETKD-PUBLIC-TPK-SEED-V1|", chain_id, scope, identity)` and expands `(tpk_pub, tsk_pub)` deterministically using `ChaCha20Rng`.
+   - **Zero L2 Signer Changes**: `qtn-signer` nodes run their exact existing oblivious `SampleG` blinded share extraction (with fresh per-slot masking polynomials so public shares leak zero extra secret bits).
+   - **Universal L1 Verification**: Every L1 validator knows `tsk_pub`, unblinds the delivered `AggregatedEncryptedVetKdShare`, verifies $[A_0 \mid B]\,\mathbf{sk}_{\text{beacon}} \equiv \mathbf{u}_{\text{id}} \pmod Q$ plus $\|\mathbf{sk}\|_\infty$ and $\|\mathbf{sk}\|_2^2$ bounds, and checks `seed_set_root` right inside block execution.
+3. **Subset-Invariant Decryption, `weak` Guard, & Slashing**: Even though signer subset $A$ (`{1..9}`) and subset $B$ (`{5..13}`) yield different short lattice vectors $\mathbf{sk}^{(A)} \ne \mathbf{sk}^{(B)}$, **Dual-Regev Fujisaki-Okamoto (`FO-IBE`)** re-encryption checks ensure honest ciphertexts decrypt identically across valid short trapdoor preimages (within the negligible DFR model verified by `scripts/verify_lattice_security.py`; formal all-preimages cryptanalysis remains a pre-mainnet audit gate):
+   - Valid seeds are hashed in deterministic contributor **`AccountId` ascending order** (`BTreeMap` / `OverlayMap` order);
+   - Any tampered garbage ciphertext fails the FO re-encryption check and triggers an immediate **`1%` (`100 bps`) stake slash** against the spammer;
+   - If fewer than `min_contributors = min(f_1 + 1, n)` distinct certified L1 validators committed (or `0` valid seeds decrypted), consensus records the round with **`weak = true`**, does **not** overwrite `latest_strong_beacon`, and light clients refuse `--domain` randomness derivation from weak rounds (`BEACON_ROUND_WEAK`);
    - All `NS_BEACON_BUF` entries for round `r` are **deleted in the exact same block**, keeping active state size flat forever (verifiable via light-client `ExclusionProof`).
 
-As long as **even 1** validator out of up to $f_1 + 1 = 22$ contributors submitted an honest 32-byte random seed — and fewer than $t = 9$ L2 signers colluded before $H_r$ — `StrongBeacon` has **full 256-bit post-quantum min-entropy and zero last-revealer bias**.
+When at least `K = min(f_1 + 1, n)` distinct certified L1 validators commit before window freeze (guaranteeing at least 1 honest L1 validator under $n = 3f_1 + 1$) and fewer than $t = 9$ L2 signers collude before the trigger slot, `StrongBeacon` delivers unbiasable 256-bit post-quantum randomness without last-revealer grinding.
 
 ---
 
@@ -128,23 +129,25 @@ As long as **even 1** validator out of up to $f_1 + 1 = 22$ contributors submitt
 
 ### 4.1 Verifiable Public Randomness (`PQ-drand` HTTP & Domain-Separated Tape)
 
-- Fetch the latest or historical beacon with light-client state proofs via `GET /chain/randomness/latest`, `GET /chain/randomness/{height}`, or `GET /chain/randomness/round/{round}`.
-- Derive collision-free per-application randomness using `derive_onchain_randomness` (`"QTN-RANDOM-TAPE-V1|"`), binding `(chain_id, height, fast_beacon, latest_strong_beacon, app_domain, app_context)`.
+- Fetch the latest or historical beacon with light-client proofs via `GET /chain/randomness/latest`, `GET /chain/randomness/{height}`, or `GET /chain/randomness/round/{round}` (supporting both `"standalone-v8"` and multi-host `"simplex-mldsa65-v1"` portable proof bundles).
+- Derive collision-free per-application randomness using:
+  - `derive_onchain_randomness` (`"QTN-RANDOM-TAPE-V1|"`) on tip/height proofs (binding `(chain_id, height, fast_beacon, latest_strong_beacon, app_domain, app_context)`), or
+  - `derive_strong_beacon_round_randomness` (`"QTN-STRONG-BEACON-DERIVE-V1|"`) on `round` queries (binding `(chain_id, round, resolved_height, strong_beacon, app_domain, app_context)` so the derived output never changes as later blocks finalize, and rejecting `weak == true` rounds).
 - Internally, QTN already feeds this entropy into **126-bit X.509 certificate serials**, **unbiased Fisher-Yates `dACME` attestor sampling**, and **committee epoch self-test challenges**.
 
 ### 4.2 Post-Quantum Public UTC Time-Lock Encryption (`TimeLockUnixSec` / PQ `tlock`)
 
 Need to publish an encrypted vulnerability advisory, sealed auction bid, governance ballot, or press release today that becomes readable by the public at **`2027-01-01 00:00:00 UTC`** — even if the author goes completely offline?
 
-1. **Offline Zero-Gas Encryption (`~30 µs`)**: Anyone with `MPK` encrypts offline to `VetKdIdentityScope::TimeLockUnixSec { unlock_unix_secs }` (`"pub:vetkd::timelock_utc:<secs>"`). No account, no `QTN`, and no network connection required!
-2. **BFT Clock Enforcement (`HTTP 425 Too Early`)**: Before finalized BFT time reaches `unlock_unix_secs * 1000`, `GET /chain/timelock/utc/{secs}` and `POST /pki/vetkd/derive` strictly refuse extraction with `425 Too Early` and a `Retry-After` countdown header.
-3. **Extract Once, Cache Forever on CDN (`29,568 Bytes`)**: Once unlocked, the first caller to extract with `--public-tpk` (`50 Gas`) triggers automatic on-chain archival of `PublicTimelockKeyRecord` (`29,568 B` 22-bit offset-binary `PackedVetKdIdentityKeyV3`) into `NS_BEACON`. Every subsequent reader worldwide fetches `GET /chain/timelock/utc/{secs}` (`200 OK`, `Cache-Control: public, max-age=31536000, immutable`) for **free (`0 Gas`)** and decrypts unlimited ciphertexts offline in **`~34 µs`**!
+1. **Offline Zero-Gas Encryption (`~30 µs`)**: Anyone with `MPK` encrypts offline to `VetKdIdentityScope::TimeLockUnixSec { unlock_unix_secs }` (canonical scope `"chain:<chain_id>|timelock-utc:<secs>"`, default sub-identity `"public"`). No account, no `QTN`, and no network connection required!
+2. **BFT Clock Enforcement (`HTTP 425 Too Early`)**: On both single-host and multi-host deployments, before finalized BFT time (`last_block_timestamp_ms`) reaches `unlock_unix_secs * 1000`, `GET /chain/timelock/utc/{secs}` and `POST /pki/vetkd/derive` strictly refuse extraction with `425 Too Early` and a `Retry-After` countdown header.
+3. **Extract Once, Cache Forever on CDN (`29,568 B` Lattice Payload)**: Once unlocked, the first caller to extract with `--public-tpk` (`50 Gas`; concurrent/duplicate derivations are deduplicated) triggers write-once on-chain archival of `PublicTimelockKeyRecord` (`29,568 B` 22-bit offset-binary `PackedVetKdIdentityKeyV3` lattice payload + compact CBOR metadata) into `NS_BEACON`. Every subsequent reader worldwide fetches `GET /chain/timelock/utc/{secs}` (`200 OK`, `Cache-Control: public, max-age=60` + `Vary: Accept` for JSON metadata/proofs, and `Cache-Control: public, max-age=31536000, immutable` on `?format=cbor` raw key bytes) for **free (`0 Gas`)** and decrypts unlimited ciphertexts offline in **`~34 µs`**!
 
-### 4.3 Post-Quantum Trusted Timestamp Authority (`POST /pki/tsa/timestamp`)
+### 4.3 Post-Quantum Trusted Timestamp Authority (`AnchorTimestampDigest` / `POST /pki/tsa/timestamp`)
 
-Traditional RFC 3161 Timestamp Authorities rely on a single company's RSA/ECDSA clock server. QuantumTrust's `POST /pki/tsa/timestamp` (`5 Gas`) anchors any 32-byte `SHA3-256` document, release binary, or git commit digest into `NS_BEACON` (`TimestampAnchorRecord`), proving **two directions of time simultaneously**:
-- **"Existed no later than $T$"**: Certified by the $2f+1$ (`43-of-64`) post-quantum BFT quorum signature over `timestamp_unix_ms`.
-- **"Could not have been backdated before height $H$"**: The anchor record binds `(fast_beacon, latest_strong_beacon)`, which did not exist anywhere in the universe prior to block $H$.
+Traditional RFC 3161 Timestamp Authorities rely on a single company's RSA/ECDSA clock server. QuantumTrust's PQ TSA (**`1 Gas`**, `GAS_COST_LIGHT_STATE`) anchors any 32-byte `SHA3-256` document, release binary, or git commit digest into `NS_BEACON` (`TimestampAnchorRecord`) — available via `POST /pki/tsa/timestamp` on single-host nodes and via the signed `AnchorTimestampDigest` passkey transaction (`qtn-cli beacon tsa --multi-host`) + `GET /pki/tsa/timestamp/{digestHex}` (`qtn-cli beacon tsa-get`) on multi-host clusters. Same-submitter retries are idempotent (`200 OK`, zero double charge), while distinct submitters cannot overwrite an already-anchored digest (for low-entropy documents, hash a salted commitment `SHA3-256(salt || document)` to prevent dictionary probing). Each token proves **two directions of time simultaneously**:
+- **"Existed no later than block time $T$ (RFC 3161 upper-bound semantics)"**: `anchored_timestamp_unix_ms` equals the exact finalizing block's `timestamp_unix_ms`, certified by the consensus quorum (`43-of-64` on standalone or `>= 2f+1` `ML-DSA-65` Simplex certificate on multi-host).
+- **"Could not have been backdated before height $H$"**: The anchor record binds `(fast_beacon, latest_strong_beacon)` from that exact finalizing block.
 
 ---
 
@@ -160,6 +163,10 @@ Start a local development node and test all three primitives end-to-end with `qt
 ./target/release/qtn-cli keygen --alg mldsa65 --out /tmp/alice.json
 ./target/release/qtn-cli faucet --key /tmp/alice.json --liquid 50 --bond 20 --pq-lock
 ./target/release/qtn-cli tx burn-gas --key /tmp/alice.json --gas 200 --cbor
+# Note: On remote/production clusters, obtain `PK_PIN` (or `--validator-set-digest` for multi-host
+# Simplex clusters) from an independent out-of-band genesis source! `qtn-cli beacon verify` and
+# `verify timestamp-token` fail with `status: "UNPINNED"` (non-zero exit) unless a pin is passed
+# (or `--allow-unpinned` is explicitly given for local TOFU testing).
 PK_PIN=$(curl -s http://127.0.0.1:18880/chain/status | python3 -c 'import json,sys; print(json.load(sys.stdin)["consensusPkDigestHex"])')
 curl -s http://127.0.0.1:18880/pki/vetkd/mpk -o /tmp/mpk.json
 
@@ -188,11 +195,12 @@ sleep 4
   --out /tmp/timelock.sk.cbor
 ./target/release/qtn-cli vetkd timelock-decrypt --mpk /tmp/mpk.json --ct /tmp/sealed.ct.json
 
-# 5. Post-quantum Trusted Timestamp Authority (anchor a file's SHA3-256 digest & verify offline)
+# 5. Post-quantum Trusted Timestamp Authority (1 Gas; use `--multi-host` on Simplex clusters, `tsa-get` to fetch existing tokens)
 ./target/release/qtn-cli beacon tsa \
   --key /tmp/alice.json \
   --file /tmp/sealed.ct.json \
   --out /tmp/tsa_token.json
+./target/release/qtn-cli beacon tsa-get --file /tmp/sealed.ct.json
 ./target/release/qtn-cli verify timestamp-token \
   --token /tmp/tsa_token.json \
   --file /tmp/sealed.ct.json \
@@ -215,6 +223,6 @@ sleep 4
 
 In keeping with QuantumTrust's engineering transparency (internal wire-protocol, storage-schema, and signer-vault version headers will reset to `1` at public testnet launch):
 
-1. **Single-Host Simulator vs. Multi-Host Quorum**: `qtn-core --serve --dev-single-host-direct-sign --dev` derives simulator keys deterministically from `genesis_seed` on one machine; real clock skew bounds and threshold unpredictability require multi-host `qtn-validator` + isolated `qtn-signer` deployments across independent operators and NTP/NTS time sources.
-2. **Liveness Under Full Committee Outage**: If the L2 `PQ-vetKD` committee is temporarily unreachable across multiple windows, `FastBeacon` (`RANDAO` mixed with the last resolved `StrongBeacon`) continues advancing every block with zero consensus stall, while `StrongBeacon` resumes automatically as soon as `9-of-13` signers respond.
-3. **External Audit Gate**: Independent third-party cryptographic review of the `RANDAO` + `Module-MP12` `StrongBeacon` composition, WAN clock-skew soak testing, and FIPS 140-3 Level 3 HSM / CCADB compliance remain mandatory prerequisites before mainnet launch.
+1. **Single-Host Simulator vs. Multi-Host Quorum & Autonomous L2 Driver**: `qtn-core --serve --dev-single-host-direct-sign --dev` derives simulator keys deterministically from `genesis_seed` on one machine; real clock skew bounds and threshold unpredictability require multi-host `qtn-validator` + isolated `qtn-signer` clusters across independent operators and NTP/NTS time sources, together with the restartable autonomous `qtn-signer --driver` daemon driving pending `StrongBeacon` and `PQ-vetKD` orders (`B12`).
+2. **Liveness & Downtime Recovery**: If the L2 `PQ-vetKD` committee is temporarily unreachable or perturbation pool slots are exhausted, `FastBeacon` continues advancing every block with zero consensus stall. Under-threshold rounds (`< min_contributors`) settle cleanly with `weak = true` without overwriting `latest_strong_beacon`, and wall-slot cadence (`W = 30` slots) advances window origins cleanly without replaying backlogged empty rounds once `9-of-13` signers resume.
+3. **External Audit Gate**: Independent third-party cryptographic review of the `RANDAO` + `Module-MP12` `StrongBeacon` composition (including universal all-preimages FO-IBE decryption equivalence and active-adversary multi-query bounds), WAN clock-skew soak testing, and FIPS 140-3 Level 3 HSM / CCADB compliance remain mandatory prerequisites before mainnet launch.

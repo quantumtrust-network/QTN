@@ -529,6 +529,122 @@ fn channel_random_shares<C: TrapdoorMpcChannel>(
     Ok(acc)
 }
 
+/// Dealerless joint Shamir sharing of `count` zero-at-0 random polynomials of degree `deg` (`P(0) == 0`)
+/// used to mask active-security verification openings with zero secret leakage (`V08`).
+fn channel_zero_shares<C: TrapdoorMpcChannel>(
+    ch: &mut C,
+    phase: u8,
+    deg: usize,
+    f_priv: usize,
+    count: usize,
+) -> Result<Zeroizing<Vec<u32>>, String> {
+    let ids = ch.member_ids().to_vec();
+    let xs: Vec<u32> = ids
+        .iter()
+        .map(|&id| eval_point_mp12(id))
+        .collect::<Result<_, _>>()?;
+    let my_pos = ids
+        .iter()
+        .position(|&id| id == ch.local_id())
+        .ok_or("LOCAL_ID_NOT_IN_ROSTER")?;
+    let num_dealers = (f_priv + 1).min(ids.len());
+    let mut acc = Zeroizing::new(vec![0u32; count]);
+    let mut higher = Zeroizing::new(vec![0u32; deg]);
+
+    for chunk_start in (0..count).step_by(MAX_U32_PER_PACKET) {
+        let chunk_len = (count - chunk_start).min(MAX_U32_PER_PACKET);
+        let mut out_vecs: Vec<Zeroizing<Vec<u32>>> =
+            (0..ids.len()).map(|_| Zeroizing::new(Vec::new())).collect();
+        if my_pos < num_dealers {
+            for v in &mut out_vecs {
+                v.reserve(chunk_len);
+            }
+            for _ in 0..chunk_len {
+                for c in higher.iter_mut() {
+                    *c = ch.rng_mut().random_range(0..Q_MP12);
+                }
+                for (r_idx, &x) in xs.iter().enumerate() {
+                    out_vecs[r_idx].push(eval_poly_mp12(0, &higher, x));
+                }
+            }
+        }
+        let wire_out: Vec<Zeroizing<Vec<u8>>> = out_vecs
+            .iter()
+            .map(|v| {
+                if v.is_empty() {
+                    Zeroizing::new(Vec::new())
+                } else {
+                    encode_u32_slice(v)
+                }
+            })
+            .collect();
+        let incoming = ch.exchange_private(phase, wire_out)?;
+        for row_raw in incoming.iter().take(num_dealers) {
+            let row = decode_u32_slice(row_raw, chunk_len)?;
+            for j in 0..chunk_len {
+                acc[chunk_start + j] = add_mp12_fast(acc[chunk_start + j], row[j]);
+            }
+        }
+    }
+    Ok(acc)
+}
+
+/// Active-secure 6-lane Beaver triple verification (`V08`, `< 2^{-179}` soundness error, 0 leakage):
+/// verifies `deg(a_low) <= f_low`, `deg(b_low) <= f_low`, `deg(c_deg) <= deg`, AND
+/// `a_low[i](0) * b_low[i](0) == c_deg[i](0)` for all `i in 0..m`.
+fn verify_beaver_triples_active<C: TrapdoorMpcChannel>(
+    ch: &mut C,
+    deg: usize,
+    f_low: usize,
+    a_low: &[u32],
+    b_low: &[u32],
+    c_deg: &[u32],
+) -> Result<(), String> {
+    const LANES: usize = 6;
+    let m = a_low.len();
+    let d_check = (2 * f_low).max(deg);
+    if d_check >= ch.member_ids().len() {
+        return Err("ROSTER_TOO_SMALL_FOR_ACTIVE_BEAVER_CHECK".into());
+    }
+    let m_ab = channel_random_shares(ch, 30, f_low, f_low, LANES)?;
+    let m_c = channel_random_shares(ch, 31, deg, f_low, LANES)?;
+    let z_zero = channel_zero_shares(ch, 32, d_check, f_low, LANES)?;
+
+    let coin = channel_coin_toss(ch, b"BEAVER-ACTIVE-CHECK-V5")?;
+    let mut ch_rng = ChaCha20Rng::from_seed(coin);
+
+    let mut deg_ab = vec![0u32; LANES];
+    let mut deg_c = vec![0u32; LANES];
+    let mut w_zero = vec![0u32; LANES];
+    for lane in 0..LANES {
+        let mut ab_acc = m_ab[lane];
+        let mut c_acc = m_c[lane];
+        let mut w_acc = z_zero[lane];
+        for i in 0..m {
+            let r1 = ch_rng.random_range(1..Q_MP12);
+            let r2 = ch_rng.random_range(1..Q_MP12);
+            let r3 = ch_rng.random_range(1..Q_MP12);
+            let rho = ch_rng.random_range(1..Q_MP12);
+            ab_acc = add_mp12_fast(ab_acc, mul_fast_mp12(r1, a_low[i]));
+            ab_acc = add_mp12_fast(ab_acc, mul_fast_mp12(r2, b_low[i]));
+            c_acc = add_mp12_fast(c_acc, mul_fast_mp12(r3, c_deg[i]));
+            let diff = sub_mp12_fast(mul_fast_mp12(a_low[i], b_low[i]), c_deg[i]);
+            w_acc = add_mp12_fast(w_acc, mul_fast_mp12(rho, diff));
+        }
+        deg_ab[lane] = ab_acc;
+        deg_c[lane] = c_acc;
+        w_zero[lane] = w_acc;
+    }
+
+    let _ = channel_open_degree_checked(ch, 33, f_low, &deg_ab)?;
+    let _ = channel_open_degree_checked(ch, 34, deg, &deg_c)?;
+    let w_opened = channel_open_degree_checked(ch, 35, d_check, &w_zero)?;
+    if w_opened.iter().any(|&v| v != 0) {
+        return Err("ACTIVE_BEAVER_TRIPLE_PRODUCT_CHECK_FAILED".into());
+    }
+    Ok(())
+}
+
 /// Dealerless degree-`deg` scalar multiplication `[z]_deg = [x]_deg * [y]_deg mod Q_MP12`
 /// via on-the-fly degree-`f_low` (`2 * f_low < n`) Damgård-Nielsen Beaver triples reshared to degree `deg`.
 fn channel_mul_scalars_deg<C: TrapdoorMpcChannel>(
@@ -602,6 +718,9 @@ fn channel_mul_scalars_deg<C: TrapdoorMpcChannel>(
             }
         }
     }
+
+    // `V08`: Active-secure 6-lane Beaver triple verification BEFORE opening `(x - a, y - b)`!
+    verify_beaver_triples_active(ch, deg, f_low, &a_low, &b_low, &c_deg)?;
 
     let mut de_shares = Zeroizing::new(Vec::with_capacity(2 * m));
     for i in 0..m {
@@ -970,8 +1089,8 @@ pub fn run_schur_factor_lr_mpc<C: TrapdoorMpcChannel>(
     r_ntt.zeroize();
     r_conj_ntt.zeroize();
 
-    let threshold = deg + 1;
-    let sg_sq = effective_sample_g_var_for_draws(threshold);
+    // `R2-VK-01`: Single oblivious `SampleG` draw (`sample_g_draws = 1`, `VETKD_SIGMA_G = 150`).
+    let sg_sq = effective_sample_g_var_for_draws(1);
     let spre_sq: u128 = (VETKD_SIGMA_PRE as u128) * (VETKD_SIGMA_PRE as u128);
     let den = spre_sq - sg_sq;
     let gamma_q27 = (((sg_sq << 27) + den / 2) / den) as u32;
@@ -1044,14 +1163,90 @@ const fn isqrt_u128(x: u128) -> u128 {
     }
 }
 
-/// Generates `pool_slots` offline perturbation syndrome slots `([p_0^{(i)}], [p_1^{(i)}], v_off)`
-/// using `([R]_deg, [L_{R, q2}]_deg)` without opening `(p_0, p_1)`!
+/// Generates `pool_slots` offline perturbation syndrome slots starting at `slot_id = 0`
+/// using `([R]_deg, [L_{R, q2}]_deg)` without opening `(p_0, p_1)` (`R2-VK-01`).
 #[allow(clippy::too_many_arguments)]
 pub fn run_offline_perturbation_pool_mpc<C: TrapdoorMpcChannel>(
     ch: &mut C,
     epoch: u64,
     deg: usize,
     f_priv: usize,
+    pool_slots: usize,
+    a0_ntt: &[[NttPolyMp12; VETKD_M0_MP12]; VETKD_K_MP12],
+    b_ntt: &[[NttPolyMp12; VETKD_M1_MP12]; VETKD_K_MP12],
+    r_share: &[[[u32; MP12_N]; VETKD_M1_MP12]; VETKD_M0_MP12],
+    lr_q2_share: &[[[u32; MP12_N]; VETKD_M0_MP12]; VETKD_M0_MP12],
+) -> Result<(BTreeMap<u64, Mp12ReplicaPerturbationSlot>, BTreeMap<u64, ByteBuf>), String> {
+    run_offline_perturbation_pool_mpc_from_slot(
+        ch,
+        epoch,
+        deg,
+        f_priv,
+        0,
+        pool_slots,
+        a0_ntt,
+        b_ntt,
+        r_share,
+        lr_q2_share,
+    )
+}
+
+/// Production (non-dev) online MPC replenishment for an active epoch's perturbation pool (`R2-VK-03`, `V04`):
+/// appends `add_slots` fresh slots starting at `start_slot_id` without reconstructing `R` or `(p_0, p_1)`.
+#[allow(clippy::too_many_arguments)]
+pub fn run_offline_perturbation_pool_replenish_mpc<C: TrapdoorMpcChannel>(
+    ch: &mut C,
+    epoch: u64,
+    threshold: usize,
+    start_slot_id: u64,
+    add_slots: usize,
+    mpk: &VetKdIbeMasterPublicKeyV3,
+    r_share: &[[[u32; MP12_N]; VETKD_M1_MP12]; VETKD_M0_MP12],
+) -> Result<(BTreeMap<u64, Mp12ReplicaPerturbationSlot>, BTreeMap<u64, ByteBuf>), String> {
+    let n = ch.member_ids().len();
+    if threshold < 2 || threshold > n {
+        return Err(format!("INVALID_VETKD_REPLENISH_THRESHOLD: {threshold} of {n}"));
+    }
+    let deg = threshold - 1;
+    let f_priv = (n - threshold).min((n - 1) / 2);
+    let pub_mats = expand_mp12_public_matrices(&mpk.rho_a);
+    let b_polys = unpack_poly_vec_mp12_30(&mpk.b_packed, VETKD_K_MP12 * VETKD_M1_MP12)?;
+    let mut b_ntt = vec![[NttPolyMp12::ZERO; VETKD_M1_MP12]; VETKD_K_MP12];
+    for r in 0..VETKD_K_MP12 {
+        for c in 0..VETKD_M1_MP12 {
+            b_ntt[r][c] = b_polys[r * VETKD_M1_MP12 + c].ntt();
+        }
+    }
+    let b_ntt_arr: Box<[[NttPolyMp12; VETKD_M1_MP12]; VETKD_K_MP12]> =
+        b_ntt.into_boxed_slice().try_into().unwrap();
+    let mut lr_q2 = run_schur_factor_lr_mpc(ch, deg, f_priv, r_share)?;
+    let res = run_offline_perturbation_pool_mpc_from_slot(
+        ch,
+        epoch,
+        deg,
+        f_priv,
+        start_slot_id,
+        add_slots,
+        &pub_mats.a0_ntt,
+        &b_ntt_arr,
+        r_share,
+        &lr_q2,
+    );
+    for row in lr_q2.iter_mut() {
+        for p in row.iter_mut() {
+            p.zeroize();
+        }
+    }
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_offline_perturbation_pool_mpc_from_slot<C: TrapdoorMpcChannel>(
+    ch: &mut C,
+    epoch: u64,
+    deg: usize,
+    f_priv: usize,
+    start_slot_id: u64,
     pool_slots: usize,
     a0_ntt: &[[NttPolyMp12; VETKD_M0_MP12]; VETKD_K_MP12],
     b_ntt: &[[NttPolyMp12; VETKD_M1_MP12]; VETKD_K_MP12],
@@ -1071,8 +1266,12 @@ pub fn run_offline_perturbation_pool_mpc<C: TrapdoorMpcChannel>(
     let num_dealers = (f_priv + 1).min(ids.len());
     let num_slots = pool_slots.max(1);
 
+    // `R2-VK-01`: Single oblivious `SampleG` draw (`sample_g_draws = 1`, `VETKD_SIGMA_G = 150`).
+    // `b_slot` and `v_off_share_packed` use degree `f_sample_g = (threshold - 1) / 2` so any `t`-signer
+    // quorum runs active-secure oblivious `SampleG` with full degree-`f_sample_g` RS verification!
     let threshold = deg + 1;
-    let sg_sq: u128 = effective_sample_g_var_for_draws(threshold);
+    let f_sample_g = (threshold - 1) / 2;
+    let sg_sq: u128 = effective_sample_g_var_for_draws(1);
     let spre_sq: u128 = (VETKD_SIGMA_PRE as u128) * (VETKD_SIGMA_PRE as u128);
     let var_p1: u128 = spre_sq - sg_sq;
     let alpha_q21 = (((sg_sq << 21) + var_p1 / 2) / var_p1) as u32;
@@ -1080,12 +1279,13 @@ pub fn run_offline_perturbation_pool_mpc<C: TrapdoorMpcChannel>(
     // `xi_0` in Q4 (`sigma = 16`, `var = 256`) so `lr_q2 * xi_0` is Q6 (`sigma = 9.6M << 2^28`)!
     let sigma_xi0_q20_dealer = isqrt_u128((256u128 << 40) / (num_dealers as u128)) as i128;
 
-    // Deal `(p_1, xi_0, b_slot)` per slot (`30 + 12 + 30 = 72` polys/slot) across `num_dealers >= f + 1`:
+    // Deal `(p_1, xi_0)` at degree `deg` and `b_slot` at degree `f_sample_g` across `num_dealers >= f + 1`:
     let gauss_polys_per_slot = VETKD_M1_MP12 + VETKD_M0_MP12;
     let per_slot_len = (gauss_polys_per_slot + VETKD_M1_MP12) * MP12_N;
     let total_scalars = num_slots * per_slot_len;
     let mut dealt_acc = Zeroizing::new(vec![0u32; total_scalars]);
     let mut higher = Zeroizing::new(vec![0u32; deg]);
+    let mut higher_b = Zeroizing::new(vec![0u32; f_sample_g]);
 
     for chunk_start in (0..total_scalars).step_by(MAX_U32_PER_PACKET) {
         let chunk_len = (total_scalars - chunk_start).min(MAX_U32_PER_PACKET);
@@ -1098,20 +1298,28 @@ pub fn run_offline_perturbation_pool_mpc<C: TrapdoorMpcChannel>(
             for off in 0..chunk_len {
                 let global_idx = chunk_start + off;
                 let in_slot = global_idx % per_slot_len;
-                let s0 = if in_slot < VETKD_M1_MP12 * MP12_N {
-                    let xi_q20 = sample_unit_gauss_cdt_q20_rng(ch.rng_mut()) as i128;
-                    signed_to_mp12(((xi_q20 * sigma_p1_q20_dealer + (1i128 << 39)) >> 40) as i64)
-                } else if in_slot < gauss_polys_per_slot * MP12_N {
-                    let xi_q20 = sample_unit_gauss_cdt_q20_rng(ch.rng_mut()) as i128;
-                    signed_to_mp12(((xi_q20 * sigma_xi0_q20_dealer + (1i128 << 39)) >> 40) as i64)
+                if in_slot < gauss_polys_per_slot * MP12_N {
+                    let s0 = if in_slot < VETKD_M1_MP12 * MP12_N {
+                        let xi_q20 = sample_unit_gauss_cdt_q20_rng(ch.rng_mut()) as i128;
+                        signed_to_mp12(((xi_q20 * sigma_p1_q20_dealer + (1i128 << 39)) >> 40) as i64)
+                    } else {
+                        let xi_q20 = sample_unit_gauss_cdt_q20_rng(ch.rng_mut()) as i128;
+                        signed_to_mp12(((xi_q20 * sigma_xi0_q20_dealer + (1i128 << 39)) >> 40) as i64)
+                    };
+                    for c in higher.iter_mut() {
+                        *c = ch.rng_mut().random_range(0..Q_MP12);
+                    }
+                    for (r_idx, &x) in eval_xs.iter().enumerate() {
+                        out_vecs[r_idx].push(eval_poly_mp12(s0, &higher, x));
+                    }
                 } else {
-                    ch.rng_mut().random_range(0..Q_MP12)
-                };
-                for c in higher.iter_mut() {
-                    *c = ch.rng_mut().random_range(0..Q_MP12);
-                }
-                for (r_idx, &x) in eval_xs.iter().enumerate() {
-                    out_vecs[r_idx].push(eval_poly_mp12(s0, &higher, x));
+                    let s0 = ch.rng_mut().random_range(0..Q_MP12);
+                    for c in higher_b.iter_mut() {
+                        *c = ch.rng_mut().random_range(0..Q_MP12);
+                    }
+                    for (r_idx, &x) in eval_xs.iter().enumerate() {
+                        out_vecs[r_idx].push(eval_poly_mp12(s0, &higher_b, x));
+                    }
                 }
             }
         }
@@ -1257,9 +1465,10 @@ pub fn run_offline_perturbation_pool_mpc<C: TrapdoorMpcChannel>(
 
     let mut v_tilde_shares_flat =
         Zeroizing::new(Vec::with_capacity(num_slots * VETKD_K_MP12 * MP12_N));
+    let mut v_off_deg_flat =
+        Zeroizing::new(Vec::with_capacity(num_slots * VETKD_K_MP12 * MP12_N));
     let mut local_p_tilde: Vec<Box<[[u32; MP12_N]; VETKD_MP12_PERTURB_POLYS]>> =
         Vec::with_capacity(num_slots);
-    let mut local_v_off_share_packed: Vec<Vec<u8>> = Vec::with_capacity(num_slots);
 
     for s_idx in 0..num_slots {
         let mut p_unmasked: Box<[[u32; MP12_N]; VETKD_MP12_PERTURB_POLYS]> =
@@ -1289,10 +1498,9 @@ pub fn run_offline_perturbation_pool_mpc<C: TrapdoorMpcChannel>(
             }
         }
 
-        // Private `v_off^{(i)} = [A_0 | B] * p_unmasked^{(i)} mod Q` (NEVER opened!):
+        // Private `v_off^{(i)} = [A_0 | B] * p_unmasked^{(i)} mod Q` (degree `deg`, NEVER opened!):
         let p_un_ntt: Vec<NttPolyMp12> =
             p_unmasked.iter().map(|arr| PolyMp12(*arr).ntt()).collect();
-        let mut v_off_i_polys = [PolyMp12::ZERO; VETKD_K_MP12];
         for row in 0..VETKD_K_MP12 {
             let mut acc = NttPolyMp12::ZERO;
             for l in 0..VETKD_M0_MP12 {
@@ -1301,9 +1509,8 @@ pub fn run_offline_perturbation_pool_mpc<C: TrapdoorMpcChannel>(
             for n in 0..VETKD_M1_MP12 {
                 acc.add_assign(&b_ntt[row][n].pointwise_mul(&p_un_ntt[VETKD_M0_MP12 + n]));
             }
-            v_off_i_polys[row] = acc.inv_ntt();
+            v_off_deg_flat.extend_from_slice(&acc.inv_ntt().0);
         }
-        local_v_off_share_packed.push(pack_poly_slice_mp12_30(&v_off_i_polys));
         p_unmasked.zeroize();
 
         // Public `\tilde{v}_{off}^{(i)} = [A_0 | B] * \tilde{p}^{(i)} mod Q` (opened safely; `v_off + G b_slot` is uniform!):
@@ -1325,6 +1532,92 @@ pub fn run_offline_perturbation_pool_mpc<C: TrapdoorMpcChannel>(
         slot_v.zeroize();
     }
 
+    // Re-share `[v_off]_deg` -> `[v_off]_{f_sample_g}` across `basis = ids[..=deg]` with 6-lane active
+    // zero-difference check (`[v_off]_deg(0) == [v_off]_{f_sample_g}(0)`, `R2-VK-01` + `V08`)!
+    let v_len = v_off_deg_flat.len();
+    let basis_deg = &ids[..=deg];
+    let w_zero_deg = lagrange_weights_at_mp12(basis_deg, 0)?;
+    let mut v_off_low_flat = Zeroizing::new(vec![0u32; v_len]);
+    let mut higher_v = Zeroizing::new(vec![0u32; f_sample_g]);
+    for chunk_start in (0..v_len).step_by(MAX_U32_PER_PACKET) {
+        let chunk_len = (v_len - chunk_start).min(MAX_U32_PER_PACKET);
+        let mut out_vecs: Vec<Zeroizing<Vec<u32>>> =
+            (0..ids.len()).map(|_| Zeroizing::new(Vec::new())).collect();
+        if my_pos <= deg {
+            for v in &mut out_vecs {
+                v.reserve(chunk_len);
+            }
+            for j in 0..chunk_len {
+                let s0 = v_off_deg_flat[chunk_start + j];
+                for c in higher_v.iter_mut() {
+                    *c = ch.rng_mut().random_range(0..Q_MP12);
+                }
+                for (r_idx, &x) in eval_xs.iter().enumerate() {
+                    out_vecs[r_idx].push(eval_poly_mp12(s0, &higher_v, x));
+                }
+            }
+        }
+        let wire_out: Vec<Zeroizing<Vec<u8>>> = out_vecs
+            .iter()
+            .map(|v| {
+                if v.is_empty() {
+                    Zeroizing::new(Vec::new())
+                } else {
+                    encode_u32_slice(v)
+                }
+            })
+            .collect();
+        let incoming = ch.exchange_private(36, wire_out)?;
+        for (b_idx, &w) in w_zero_deg.iter().enumerate() {
+            let row = decode_u32_slice(&incoming[b_idx], chunk_len)?;
+            for j in 0..chunk_len {
+                v_off_low_flat[chunk_start + j] =
+                    add_mp12_fast(v_off_low_flat[chunk_start + j], mul_fast_mp12(w, row[j]));
+            }
+        }
+    }
+    {
+        const LANES: usize = 6;
+        let m_low = channel_random_shares(ch, 37, f_sample_g, f_priv, LANES)?;
+        let z_diff = channel_zero_shares(ch, 38, deg, f_priv, LANES)?;
+        let coin = channel_coin_toss(ch, b"VOFF-RESHARE-ACTIVE-CHECK-V5")?;
+        let mut ch_rng = ChaCha20Rng::from_seed(coin);
+        let mut deg_low_chk = vec![0u32; LANES];
+        let mut diff_chk = vec![0u32; LANES];
+        for lane in 0..LANES {
+            let mut l_acc = m_low[lane];
+            let mut d_acc = z_diff[lane];
+            for i in 0..v_len {
+                let r1 = ch_rng.random_range(1..Q_MP12);
+                let r2 = ch_rng.random_range(1..Q_MP12);
+                l_acc = add_mp12_fast(l_acc, mul_fast_mp12(r1, v_off_low_flat[i]));
+                d_acc = add_mp12_fast(
+                    d_acc,
+                    mul_fast_mp12(r2, sub_mp12_fast(v_off_deg_flat[i], v_off_low_flat[i])),
+                );
+            }
+            deg_low_chk[lane] = l_acc;
+            diff_chk[lane] = d_acc;
+        }
+        let _ = channel_open_degree_checked(ch, 39, f_sample_g, &deg_low_chk)?;
+        let diff_opened = channel_open_degree_checked(ch, 40, deg, &diff_chk)?;
+        if diff_opened.iter().any(|&v| v != 0) {
+            return Err("ACTIVE_VOFF_DEGREE_REDUCTION_CHECK_FAILED".into());
+        }
+    }
+    let mut local_v_off_share_packed: Vec<Vec<u8>> = Vec::with_capacity(num_slots);
+    for s_idx in 0..num_slots {
+        let base = s_idx * VETKD_K_MP12 * MP12_N;
+        let v_off_i_polys: [PolyMp12; VETKD_K_MP12] = core::array::from_fn(|r| {
+            let arr: [u32; MP12_N] =
+                v_off_low_flat[base + r * MP12_N..base + (r + 1) * MP12_N]
+                    .try_into()
+                    .unwrap();
+            PolyMp12(arr)
+        });
+        local_v_off_share_packed.push(pack_poly_slice_mp12_30(&v_off_i_polys));
+    }
+
     let v_tilde_opened = channel_open_degree_checked(ch, 21, deg, &v_tilde_shares_flat)?;
 
     let mut my_pool = BTreeMap::new();
@@ -1335,7 +1628,7 @@ pub fn run_offline_perturbation_pool_mpc<C: TrapdoorMpcChannel>(
         .zip(b_mask_all)
         .zip(local_v_off_share_packed)
     {
-        let slot_id = s_idx as u64;
+        let slot_id = start_slot_id + (s_idx as u64);
         let base = s_idx * VETKD_K_MP12 * MP12_N;
         let v_polys: [PolyMp12; VETKD_K_MP12] = core::array::from_fn(|r| {
             let arr: [u32; MP12_N] =

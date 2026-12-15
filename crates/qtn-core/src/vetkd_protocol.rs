@@ -167,6 +167,7 @@ fn verify_contribution_stark(
 ) -> Result<bool, String> {
     let expected_comms = 3;
     if c.proof.is_empty()
+        || c.proof.len() > MAX_VETKD_STARK_PROOF_BYTES
         || c.delta_z_packed.len() != VETKD_DELTA_Z_PACKED_BYTES
         || c.commitments.len() != expected_comms
         || &*c.commitments[0] != expected_root
@@ -500,6 +501,7 @@ impl Session<'_> {
 
     fn share_input(&self) -> Result<ShareInput, String> {
         if !(2..=MAX_VETKD_THRESHOLD).contains(&self.signers.len())
+            || self.signers.len() != self.master.threshold
             || self.signers.windows(2).any(|w| w[0] >= w[1])
             || self.signers[0] == 0
             || self.sid >> 56 >= 5

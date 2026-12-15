@@ -220,6 +220,9 @@ impl QtnGenesisTemplate {
             chain.ica_cert_der = trust.anchor.ica_cert_der.to_vec();
         }
         chain.restore_ledger_snapshot(snapshot.clone())?;
+        if !self.validator_accounts.is_empty() && chain.beacon_l1_validators.is_empty() {
+            chain.set_beacon_l1_validators(self.validator_accounts.values().copied());
+        }
         Ok(chain)
     }
 
@@ -308,6 +311,18 @@ pub struct QtnSimplexBlock {
     #[cbor(key = 15)]
     #[serde(default)]
     pub next_randao_commit: ByteArray<32>,
+    /// Authoritative `latest_strong_beacon` active after executing this block (`B02`, `B10`, `R2-TB-04`).
+    #[cbor(key = 16)]
+    #[serde(default)]
+    pub latest_strong_beacon: ByteArray<32>,
+    /// Authoritative `latest_strong_beacon_round` active after executing this block (`B02`, `B10`).
+    #[cbor(key = 17)]
+    #[serde(default)]
+    pub latest_strong_beacon_round: u64,
+    /// Present only on blocks that resolve a `StrongBeacon` round (`B03`, `B10` offline proof).
+    #[cbor(key = 18)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settled_strong_beacon: Option<qtn_core::state_delta::StrongBeaconRecord>,
 }
 
 impl QtnSimplexBlock {
@@ -520,6 +535,7 @@ pub struct ConsensusStatusSummary {
     pub latest_strong_beacon: [u8; 32],
     pub latest_strong_beacon_round: u64,
     pub beacon_window_blocks: u64,
+    pub beacon_window_slots: u64,
     pub beacon_buffer_count: usize,
     pub total_supply_uqtn: u64,
     pub total_gas_supply: u64,
@@ -592,6 +608,10 @@ pub struct QtnConsensusState {
     /// (`max(parent_ts + 1, now_ms)`) and live `+5s` (`MAX_FUTURE_CLOCK_SKEW_MS`) consensus voting;
     /// historical replay / catch-up never reads `wall_clock_ms`.
     wall_clock_ms: Option<Arc<dyn Fn() -> u64 + Send + Sync>>,
+    /// Local monotonic receipt instant for each verified/finalized parent block (`R2-TB-07`:
+    /// anchors proposal pacing to local arrival time so a `+4.9s` forward-skewed Byzantine parent
+    /// cannot stall the next honest leader past `leader_timeout`).
+    parent_received_instant: BTreeMap<Sha256Digest, std::time::Instant>,
 }
 
 fn transient_proposal_error(err: &str) -> bool {
@@ -609,9 +629,13 @@ fn transient_proposal_error(err: &str) -> bool {
 impl QtnConsensusState {
     pub fn new(template: QtnGenesisTemplate, scheme: MlDsa65SimplexScheme) -> Self {
         let genesis_digest = template.genesis_digest();
-        let canonical_chain = template
+        let mut canonical_chain = template
             .instantiate_chain(&template.genesis_snapshot)
             .expect("valid QtnGenesisTemplate snapshot");
+        // Keep ONLY the `~4 KiB` frontier-only MTC commitment tracker in `canonical_chain` so
+        // `QtnStorageEngine` is the single disk-backed MTC tile owner (`R2-MT-02`).
+        canonical_chain.cert_registry.mtc_logs =
+            canonical_chain.cert_registry.mtc_logs.to_frontier_only_clone();
         let mut snapshots = BTreeMap::new();
         snapshots.insert(
             genesis_digest,
@@ -660,6 +684,11 @@ impl QtnConsensusState {
             require_external_commitments: false,
             randao_master_seed,
             wall_clock_ms: None,
+            parent_received_instant: {
+                let mut m = BTreeMap::new();
+                m.insert(genesis_digest, std::time::Instant::now());
+                m
+            },
         }
     }
 
@@ -700,12 +729,93 @@ impl QtnConsensusState {
             latest_strong_beacon: self.canonical_chain.latest_strong_beacon,
             latest_strong_beacon_round: self.canonical_chain.latest_strong_beacon_round,
             beacon_window_blocks: self.canonical_chain.beacon_window_blocks,
+            beacon_window_slots: self.canonical_chain.beacon_window_slots,
             beacon_buffer_count: self.canonical_chain.beacon_buffer.len(),
             total_supply_uqtn: self.canonical_chain.total_liquid_and_locked_supply_uqtn,
             total_gas_supply: self.canonical_chain.total_gas_supply,
             observed_equivocations: self.equivocations.len(),
             last_storage_commit: self.last_storage_commit.clone(),
         }
+    }
+
+    /// Returns a read-only summary of all currently pending threshold syscalls and active vetKD
+    /// perturbation-pool headroom for autonomous restartable order drivers (`B12`).
+    pub fn pending_threshold_orders_summary(&self) -> serde_json::Value {
+        let vetkd_epoch = self
+            .canonical_chain
+            .committee_epochs
+            .get(&qtn_core::committee::ThresholdKeySlot::VetKd)
+            .map(|s| s.epoch)
+            .unwrap_or(1);
+        let vetkd_threshold = self
+            .canonical_chain
+            .committee_epochs
+            .get(&qtn_core::committee::ThresholdKeySlot::VetKd)
+            .map(|s| s.threshold)
+            .unwrap_or(self.canonical_chain.vetkd_mpk.threshold);
+        let remaining_slots = self
+            .canonical_chain
+            .threshold_accounting
+            .vetkd_epoch_remaining_slots(vetkd_epoch);
+        let orders: Vec<serde_json::Value> = self
+            .canonical_chain
+            .pending_syscalls
+            .iter()
+            .map(|call| {
+                let exec = call.execution();
+                let (kind, scope, identity) = match call {
+                    qtn_core::chain_kernel::QueuedThresholdSyscall::VetKdDerive {
+                        enforced_scope,
+                        identity,
+                        ..
+                    } => ("vetkd_derive", Some(enforced_scope.as_str()), Some(identity.as_str())),
+                    qtn_core::chain_kernel::QueuedThresholdSyscall::ThresholdX509Sign { .. } => {
+                        ("x509_sign", None, None)
+                    }
+                };
+                let (
+                    expires_at_height,
+                    beacon_round,
+                    attempt,
+                    attempt_deadline,
+                    active_authorization_id_hex,
+                    active_signers,
+                ) = match exec {
+                    Some(e) => (
+                        e.context.expires_at_height,
+                        e.beacon_round,
+                        e.next_attempt,
+                        e.attempt_deadline,
+                        e.derivation
+                            .as_ref()
+                            .map(|d| hex::encode(*d.attempt.authorization_id)),
+                        e.derivation.as_ref().map(|d| d.signers.clone()),
+                    ),
+                    None => (0, None, 0, 0, None, None),
+                };
+                serde_json::json!({
+                    "call_id": call.call_id(),
+                    "kind": kind,
+                    "enqueued_height": call.enqueued_height(),
+                    "expires_at_height": expires_at_height,
+                    "beacon_round": beacon_round,
+                    "enforced_scope": scope,
+                    "identity": identity,
+                    "next_attempt": attempt,
+                    "attempt_deadline": attempt_deadline,
+                    "active_authorization_id_hex": active_authorization_id_hex,
+                    "active_signers": active_signers,
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "chain_id": self.canonical_chain.chain_id,
+            "height": self.canonical_chain.height,
+            "vetkd_epoch": vetkd_epoch,
+            "vetkd_threshold": vetkd_threshold,
+            "vetkd_epoch_remaining_slots": remaining_slots,
+            "pending_orders": orders,
+        })
     }
 
     /// `O(log A)` single-account lookup for `/rpc/account/{id}` without cloning `ChainLedgerSnapshot`.
@@ -856,11 +966,29 @@ impl QtnConsensusState {
     /// Restores canonical state from a persisted QMDB checkpoint after cold restart.
     /// `anchor_digest` is the Simplex digest of the finalized block the checkpoint was taken at;
     /// it becomes the finalized ancestor that later blocks are verified and committed on top of.
+    pub fn is_signed_genesis(&self) -> bool {
+        self.canonical_chain.threshold_accounting.signed_genesis
+    }
+
     pub fn restore_checkpoint(&mut self, anchor_digest: Sha256Digest, snap: ChainLedgerSnapshot) {
-        let restored_chain = self
+        let mut restored_chain = self
             .template
             .instantiate_chain(&snap)
             .expect("restore_checkpoint failed to instantiate chain");
+        restored_chain.cert_registry.mtc_logs =
+            restored_chain.cert_registry.mtc_logs.to_frontier_only_clone();
+        self.restore_checkpoint_chain(anchor_digest, restored_chain);
+    }
+
+    /// Directly installs an already-restored `Box<QuantumTrustChain>` on cold boot without an
+    /// extra `O(N)` `export_ledger_snapshot()` + `instantiate_chain()` round-trip (`R2-MT-02`).
+    pub fn restore_checkpoint_chain(
+        &mut self,
+        anchor_digest: Sha256Digest,
+        mut restored_chain: Box<QuantumTrustChain>,
+    ) {
+        restored_chain.cert_registry.mtc_logs =
+            restored_chain.cert_registry.mtc_logs.to_frontier_only_clone();
         let restored_height = restored_chain.height;
         let restored_ts = restored_chain.last_block_timestamp_ms;
         self.snapshots.retain(|d, _| *d == anchor_digest);
@@ -909,15 +1037,23 @@ impl QtnConsensusState {
                 Ok(u) => undos.push(u),
                 Err(e) => {
                     for prev_u in undos.into_iter().rev() {
-                        prev_u.rollback(&mut self.canonical_chain);
+                        let _ = prev_u.rollback(&mut self.canonical_chain);
                     }
                     return Err(e);
                 }
             }
         }
         let res = f(&mut self.canonical_chain);
+        let mut rollback_err: Option<String> = None;
         for u in undos.into_iter().rev() {
-            u.rollback(&mut self.canonical_chain);
+            if let Err(e) = u.rollback(&mut self.canonical_chain) {
+                if rollback_err.is_none() {
+                    rollback_err = Some(e);
+                }
+            }
+        }
+        if let Some(e) = rollback_err {
+            return Err(format!("SPECULATIVE_STATE_ROLLBACK_FAILED: {e}"));
         }
         res
     }
@@ -943,19 +1079,66 @@ impl QtnConsensusState {
         h.finalize().into()
     }
 
+    /// Returns the strictly sorted L1 Simplex validator public keys (`1,952 B` each) for building
+    /// portable `simplex-mldsa65-v1` light-client proofs (`B10`, `B11`, `R2-TB-04`).
+    pub fn validator_pks_sorted(&self) -> Vec<[u8; PK_BYTES]> {
+        self.scheme
+            .participants()
+            .iter()
+            .map(|pk| *pk.as_array())
+            .collect()
+    }
+
+    /// Collects the consecutive finalized successor blocks from `target_height + 1` up to the
+    /// block matching `certified_digest` so offline light clients can verify descendant-certified
+    /// finality (`B10`, `B11`).
+    pub fn finalized_ancestry_suffix(
+        &self,
+        target_height: u64,
+        target_digest: Sha256Digest,
+        certified_digest: Sha256Digest,
+    ) -> Option<Vec<QtnSimplexBlock>> {
+        if target_digest == certified_digest {
+            return Some(Vec::new());
+        }
+        let mut suffix = Vec::new();
+        let mut expected_h = target_height.saturating_add(1);
+        for entry in &self.finalized_log {
+            if entry.height < expected_h {
+                continue;
+            }
+            if entry.height != expected_h {
+                return None;
+            }
+            suffix.push(entry.simplex_block.clone());
+            if entry.digest == certified_digest {
+                return Some(suffix);
+            }
+            expected_h = expected_h.saturating_add(1);
+        }
+        None
+    }
+
     /// Deterministically builds an FO-IBE encrypted 32-byte `StrongBeacon` seed `SystemOp` for
     /// `proposer_account` on `chain` when an active `VetKd` committee is collecting seeds for
-    /// `latest_strong_beacon_round + 1`.
+    /// `latest_strong_beacon_round + 1` and the collection window is still open (`R2-TB-01`, `R2-TB-02`).
     fn maybe_build_beacon_seed_sysop(
         randao_master_seed: &[u8; 32],
         chain: &QuantumTrustChain,
         proposer_account: AccountId,
+        next_height: u64,
+        next_ts: u64,
     ) -> Option<SystemOp> {
-        if chain.beacon_window_blocks == 0 || proposer_account.is_system_reserved() {
+        if !chain.strong_beacon_enabled() || proposer_account.is_system_reserved() {
+            return None;
+        }
+        if !chain.beacon_l1_validators.is_empty()
+            && !chain.beacon_l1_validators.contains(&proposer_account)
+        {
             return None;
         }
         let acct = chain.accounts.get(&proposer_account)?;
-        if acct.locked_bond_uqtn == 0 {
+        if acct.locked_bond_uqtn < qtn_core::chain_kernel::MIN_BEACON_CONTRIBUTOR_BOND_UQTN {
             return None;
         }
         let vetkd_ready = chain
@@ -969,22 +1152,25 @@ impl QtnConsensusState {
                     && !chain.threshold_accounting.master.retired
                     && chain.threshold_accounting.master.used
                         < chain.threshold_accounting.master.limit
+                    && chain.threshold_accounting.vetkd_epoch_remaining_slots(st.epoch) > 0
             });
         if !vetkd_ready {
             return None;
         }
         let active_round = chain.latest_strong_beacon_round.saturating_add(1);
-        let already_pending = chain
-            .pending_syscalls
-            .iter()
-            .any(|q| q.execution().is_some_and(|e| e.beacon_round == Some(active_round)));
-        if already_pending || chain.beacon_buffer.contains_key(&(active_round, proposer_account)) {
+        let next_slot = if chain.genesis_unix_ms > 0 {
+            qtn_core::clock::wall_slot(chain.genesis_unix_ms, next_ts)
+        } else {
+            next_height
+        };
+        if chain.is_beacon_round_frozen_at(active_round, next_height, next_slot)
+            || chain.beacon_buffer.contains_key(&(active_round, proposer_account))
+        {
             return None;
         }
         let current_count = chain
             .beacon_buffer
-            .keys()
-            .filter(|(r, _)| *r == active_round)
+            .range((active_round, AccountId::MIN)..=(active_round, AccountId::MAX))
             .count();
         if current_count >= chain.max_beacon_seed_contributors() {
             return None;
@@ -1032,6 +1218,8 @@ impl QtnConsensusState {
     fn prune_after_finalization(&mut self, tip_digest: Sha256Digest, tip_height: u64) {
         self.snapshots
             .retain(|d, s| *d == tip_digest || s.height > tip_height);
+        self.parent_received_instant
+            .retain(|d, _| self.snapshots.contains_key(d));
         self.verified_blocks
             .retain(|d, c| *d == tip_digest || c.ledger_block.height > tip_height);
         self.received_raw.retain(|_, b| b.height > tip_height);
@@ -1532,8 +1720,13 @@ impl QtnConsensusState {
                         acct.randao_nonce,
                     )
                 });
-                let beacon_seed_op =
-                    Self::maybe_build_beacon_seed_sysop(&local_randao_seed, chain, proposer_account);
+                let beacon_seed_op = Self::maybe_build_beacon_seed_sysop(
+                    &local_randao_seed,
+                    chain,
+                    proposer_account,
+                    next_height,
+                    next_ts,
+                );
 
                 let mut permanently_rejected = BTreeSet::new();
                 let mut deferred_digests = BTreeSet::new();
@@ -1731,6 +1924,12 @@ impl QtnConsensusState {
 
         let header_hash = ledger_block.header_hash();
         let parent_arr: [u8; 32] = pending.parent_digest.as_ref().try_into().ok()?;
+        let settled_strong_beacon = state_delta.beacon_entries.values().find_map(|opt| match opt {
+            Some(qtn_core::state_delta::BeaconNamespaceEntry::StrongBeacon { strong_beacon }) => {
+                Some(strong_beacon.clone())
+            }
+            _ => None,
+        });
         let simplex_block = QtnSimplexBlock {
             epoch: context.round.epoch().get(),
             view: context.round.view().get(),
@@ -1747,6 +1946,9 @@ impl QtnConsensusState {
             expected_header_hash: ByteArray::new(header_hash),
             randao_reveal: ledger_block.pos_seal.randao_reveal,
             next_randao_commit: ledger_block.pos_seal.next_randao_commit,
+            latest_strong_beacon: state_delta.global_economics.latest_strong_beacon,
+            latest_strong_beacon_round: state_delta.global_economics.latest_strong_beacon_round,
+            settled_strong_beacon,
         };
         let digest = simplex_block.digest();
         self.snapshots.insert(
@@ -1756,6 +1958,9 @@ impl QtnConsensusState {
                 last_block_timestamp_ms: ledger_block.timestamp_unix_ms,
             },
         );
+        self.parent_received_instant
+            .entry(digest)
+            .or_insert_with(std::time::Instant::now);
         self.verified_blocks.insert(
             digest,
             CachedBlock {
@@ -1849,12 +2054,22 @@ impl QtnConsensusState {
         let (recomputed, state_delta) =
             prepared.seal_standalone(&self.template.chain_id, external_commitments)?;
         verify_block_body_and_invariants(&recomputed, None)?;
+        let expected_settled_sb = state_delta.beacon_entries.values().find_map(|opt| match opt {
+            Some(qtn_core::state_delta::BeaconNamespaceEntry::StrongBeacon { strong_beacon }) => {
+                Some(strong_beacon.clone())
+            }
+            _ => None,
+        });
         if recomputed.block_entropy != *block.block_entropy
             || recomputed.pos_seal.randao_reveal != block.randao_reveal
             || recomputed.pos_seal.next_randao_commit != block.next_randao_commit
+            || block.latest_strong_beacon != state_delta.global_economics.latest_strong_beacon
+            || block.latest_strong_beacon_round
+                != state_delta.global_economics.latest_strong_beacon_round
+            || block.settled_strong_beacon != expected_settled_sb
         {
             return Err(
-                "SIMPLEX_VERIFY: recomputed RANDAO / fast_beacon header fields mismatch".into(),
+                "SIMPLEX_VERIFY: recomputed RANDAO / StrongBeacon header fields mismatch".into(),
             );
         }
         if recomputed.block_state_root != *block.expected_block_state_root {
@@ -1870,6 +2085,9 @@ impl QtnConsensusState {
                 last_block_timestamp_ms: recomputed.timestamp_unix_ms,
             },
         );
+        self.parent_received_instant
+            .entry(digest)
+            .or_insert_with(std::time::Instant::now);
         self.verified_blocks.insert(
             digest,
             CachedBlock {
@@ -1923,12 +2141,24 @@ impl QtnConsensusState {
             return Err("SIMPLEX_VERIFY: proposer account mismatch".into());
         }
         if let Some(clock) = &self.wall_clock_ms {
-            let max_allowed = clock().saturating_add(MAX_FUTURE_CLOCK_SKEW_MS);
+            let local_now = clock();
+            let max_allowed = local_now.saturating_add(MAX_FUTURE_CLOCK_SKEW_MS);
             if block.timestamp_unix_ms > max_allowed {
                 return Err(format!(
                     "SIMPLEX_VERIFY: proposal timestamp {} exceeds MAX_FUTURE_CLOCK_SKEW_MS (+5s) above local clock (max {})",
                     block.timestamp_unix_ms, max_allowed
                 ));
+            }
+            // `R2-TB-07` & `B07`: Emit an operational lag warning when a live block timestamp trails
+            // local wall clock by more than 60s (never rejects historical recovery blocks).
+            if local_now.saturating_sub(block.timestamp_unix_ms) > 60_000 {
+                eprintln!(
+                    "[qtn-node] WARNING: live Simplex proposal #{} timestamp {} trails local clock {} by {} ms",
+                    block.height,
+                    block.timestamp_unix_ms,
+                    local_now,
+                    local_now.saturating_sub(block.timestamp_unix_ms)
+                );
             }
         }
         self.verify_standalone_block(block)?;
@@ -2314,6 +2544,17 @@ pub enum ArchiveRequest {
         now_unix: u64,
         reply: oneshot::Sender<Option<Result<(&'static str, bool, Vec<u8>), String>>>,
     },
+    /// Publishes an externally cosigned `MtcCheckpoint` onto `QtnStorageEngine` and optionally
+    /// allocates a Landmark strictly up to that cosigned checkpoint boundary (`R2-MT-03`).
+    PublishMtcCheckpoint {
+        track: qtn_core::mtc_plants::MtcCaTrack,
+        checkpoint: qtn_core::mtc_plants::tiled_log::MtcCheckpoint,
+        allocate_landmark: bool,
+        now_unix: u64,
+        reply: oneshot::Sender<
+            Option<Result<Option<qtn_core::mtc_plants::tiled_log::MtcLandmarkRecord>, String>>,
+        >,
+    },
 }
 
 /// Channel to the four-pillar storage engine task.
@@ -2629,12 +2870,22 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> Automaton for QtnSimplexAutomat
     async fn propose(&mut self, context: Self::Context) -> oneshot::Receiver<Self::Digest> {
         let (tx, rx) = oneshot::channel();
         if let Some(timer) = &self.slot_timer {
+            // `R2-TB-07`: Anchor proposal pacing to LOCAL monotonic receipt time of the parent
+            // block (capped strictly below `leader_timeout / 2`, <= 1,500 ms idle / <= 250 ms
+            // burst) so a Byzantine leader pushing `parent_ts` forward by up to +5 s cannot stall
+            // the next honest leader into view-change timeouts!
             let next = {
                 let st = self.state.lock().unwrap();
-                let parent_ts = st
-                    .snapshots
+                let now = st
+                    .wall_clock_ms
+                    .as_ref()
+                    .map(|c| c())
+                    .unwrap_or_else(qtn_core::clock::monotonic_unix_now_ms);
+                let elapsed_since_parent_ms = st
+                    .parent_received_instant
                     .get(&context.parent.1)
-                    .map(|s| s.last_block_timestamp_ms);
+                    .map(|t| t.elapsed().as_millis() as u64)
+                    .unwrap_or(TARGET_SIMPLEX_PACE_MS);
                 if self.pace_proposals {
                     let has_pending_work = !st.mempool.is_empty()
                         || !st.threshold_pool.is_empty()
@@ -2642,21 +2893,28 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> Automaton for QtnSimplexAutomat
                     let pace = if has_pending_work {
                         MIN_BURST_PACE_MS
                     } else {
-                        TARGET_SIMPLEX_PACE_MS
+                        TARGET_SIMPLEX_PACE_MS.min(1_500)
                     };
-                    parent_ts.and_then(|ts| ts.checked_add(pace))
-                } else if let (Some(ts), Some(clock)) = (parent_ts, &st.wall_clock_ms) {
-                    let now = clock();
-                    let half_skew = MAX_FUTURE_CLOCK_SKEW_MS / 2;
-                    if ts.saturating_add(MIN_BLOCK_TIMESTAMP_STEP_MS)
-                        > now.saturating_add(half_skew)
-                    {
-                        Some(ts.saturating_sub(half_skew))
+                    let remaining = pace.saturating_sub(elapsed_since_parent_ms);
+                    (remaining > 0).then(|| now.saturating_add(remaining))
+                } else {
+                    let parent_ts = st
+                        .snapshots
+                        .get(&context.parent.1)
+                        .map(|s| s.last_block_timestamp_ms);
+                    if let Some(ts) = parent_ts {
+                        let half_skew = MAX_FUTURE_CLOCK_SKEW_MS / 2;
+                        if ts.saturating_add(MIN_BLOCK_TIMESTAMP_STEP_MS)
+                            > now.saturating_add(half_skew)
+                        {
+                            // Bound unpaced dev wait to <= 250 ms so 600 ms leader_timeout is never tripped.
+                            Some(now.saturating_add(MIN_BURST_PACE_MS))
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     }
-                } else {
-                    None
                 }
             };
             if let Some(ms) = next {
@@ -2712,6 +2970,27 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> Automaton for QtnSimplexAutomat
                 .filter(|_| st.snapshots.contains_key(&context.parent.1))
         };
         if let Some(raw) = known_with_parent {
+            // `R2-TB-07` & RFC §2.1: If a live proposal timestamp is moderately ahead
+            // (`+SKEW < ts - now <= 2*SKEW`), asynchronously suspend until it enters `+SKEW`
+            // instead of immediately rejecting an honest leader with small NTP drift.
+            if let Some(timer) = &self.slot_timer {
+                let suspend_until = {
+                    let st = self.state.lock().unwrap();
+                    st.wall_clock_ms.as_ref().and_then(|clock| {
+                        let now = clock();
+                        let max_now = now.saturating_add(MAX_FUTURE_CLOCK_SKEW_MS);
+                        let max_suspend = now.saturating_add(MAX_FUTURE_CLOCK_SKEW_MS * 2);
+                        if raw.timestamp_unix_ms > max_now && raw.timestamp_unix_ms <= max_suspend {
+                            Some(raw.timestamp_unix_ms.saturating_sub(MAX_FUTURE_CLOCK_SKEW_MS))
+                        } else {
+                            None
+                        }
+                    })
+                };
+                if let Some(target_ms) = suspend_until {
+                    timer(target_ms).await;
+                }
+            }
             let pre_ok = self.preverify_block_with_storage(&raw).await.is_ok();
             let ok = pre_ok && {
                 let mut st = self.state.lock().unwrap();
@@ -3089,11 +3368,38 @@ async fn archived_info<E: StorageContext + Spawner + Supervisor, S: Strategy>(
 ///
 /// Consensus pipeline operations (`SpeculativePrepare`, `SpeculativeRegister`, `Commit`) always
 /// execute ahead of queued archive/RPC reads so read floods cannot stall BFT finality.
+/// Optional multi-host MTC checkpoint + landmark auto-publisher hook attached to
+/// [`spawn_qmdb_committer_with_mtc_publisher`] (`R2-MT-03`).
+pub type MtcCommitCheckpointFn = Box<
+    dyn FnMut(
+            qtn_core::mtc_plants::MtcCaTrack,
+            &qtn_core::mtc_plants::tiled_log::MtcTiledIssuanceLog,
+            u64,
+        ) -> Result<Option<qtn_core::mtc_plants::tiled_log::MtcCheckpoint>, String>
+        + Send,
+>;
+
 pub fn spawn_qmdb_committer<E, S>(
+    context: E,
+    store: QtnStorageEngine<E, S>,
+    state: Arc<Mutex<QtnConsensusState>>,
+    rx: futures::channel::mpsc::UnboundedReceiver<ArchiveRequest>,
+) -> Handle<()>
+where
+    E: StorageContext + Spawner + Supervisor,
+    S: Strategy,
+{
+    spawn_qmdb_committer_with_mtc_publisher(context, store, state, rx, None)
+}
+
+/// Spawns the durable four-pillar [`QtnStorageEngine`] task with an optional automatic MTC
+/// checkpoint + landmark publisher (`R2-MT-03`).
+pub fn spawn_qmdb_committer_with_mtc_publisher<E, S>(
     context: E,
     mut store: QtnStorageEngine<E, S>,
     state: Arc<Mutex<QtnConsensusState>>,
     mut rx: futures::channel::mpsc::UnboundedReceiver<ArchiveRequest>,
+    mut mtc_publisher: Option<MtcCommitCheckpointFn>,
 ) -> Handle<()>
 where
     E: StorageContext + Spawner + Supervisor,
@@ -3129,7 +3435,8 @@ where
                 ArchiveRequest::SpeculativePrepare { .. }
                 | ArchiveRequest::SpeculativeRegister { .. }
                 | ArchiveRequest::SpeculativeDiscard(_)
-                | ArchiveRequest::Commit(_, _) => priority.push_back(req),
+                | ArchiveRequest::Commit(_, _)
+                | ArchiveRequest::PublishMtcCheckpoint { .. } => priority.push_back(req),
                 other => {
                     if reads.len() >= MAX_QUEUED_ARCHIVE_READS {
                         let _ = reads.pop_front();
@@ -3201,6 +3508,51 @@ where
                         match store.commit_block(archived, &delta).await {
                             Ok(summary) => {
                                 state.lock().unwrap().set_last_storage_commit(summary);
+                                if !delta.appended_mtc_entries.is_empty() {
+                                    if let Some(ref mut publish_fn) = mtc_publisher {
+                                        let now_unix = (entry.ledger_block.timestamp_unix_ms / 1_000).max(1);
+                                        for track in [
+                                            qtn_core::mtc_plants::MtcCaTrack::TrackAPublicWebPki,
+                                            qtn_core::mtc_plants::MtcCaTrack::TrackBSovereignAgent,
+                                        ] {
+                                            if !delta
+                                                .appended_mtc_entries
+                                                .iter()
+                                                .any(|(t, _)| *t == track)
+                                            {
+                                                continue;
+                                            }
+                                            let cp_opt = {
+                                                let log_ref = store.mtc_tiled_store().current_log(track);
+                                                publish_fn(track, log_ref, now_unix)
+                                            };
+                                            match cp_opt {
+                                                Ok(Some(cp)) => {
+                                                    if store
+                                                        .publish_mtc_checkpoint_durable(track, cp)
+                                                        .await
+                                                        .is_ok()
+                                                    {
+                                                        let _ = store
+                                                            .allocate_mtc_landmark_durable(
+                                                                track,
+                                                                now_unix,
+                                                                track.default_max_lifetime_secs(),
+                                                            )
+                                                            .await;
+                                                    }
+                                                }
+                                                Ok(None) => {}
+                                                Err(e) => {
+                                                    eprintln!(
+                                                        "[qtn-validator] MTC auto-checkpoint publish skipped for {}: {e}",
+                                                        track.slug()
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                             Err(e) => {
                                 eprintln!(
@@ -3215,6 +3567,33 @@ where
                                 }
                             }
                         }
+                    }
+                    ArchiveRequest::PublishMtcCheckpoint {
+                        track,
+                        checkpoint,
+                        allocate_landmark,
+                        now_unix,
+                        reply,
+                    } => {
+                        let res = async {
+                            if !checkpoint.has_complete_note_meta() {
+                                return Err("MISSING_CHECKPOINT_NOTE_KEY_ID_META".to_string());
+                            }
+                            store.publish_mtc_checkpoint_durable(track, checkpoint).await?;
+                            if allocate_landmark {
+                                store
+                                    .allocate_mtc_landmark_durable(
+                                        track,
+                                        now_unix.max(1),
+                                        track.default_max_lifetime_secs(),
+                                    )
+                                    .await
+                            } else {
+                                Ok(None)
+                            }
+                        }
+                        .await;
+                        reply.send_lossy(Some(res));
                     }
                     _ => unreachable!(),
                 }

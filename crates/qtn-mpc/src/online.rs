@@ -26,7 +26,7 @@ use crate::aead_channel::{
 use crate::shamir_mpc::{FqBatch, MpcMetrics, MpcSession};
 use cbor2::Cbor;
 use qtn_core::bitsliced_mpc::{
-    identify_culprits_from_dispute_packets, WireReplicaSlotDisputePacket,
+    identify_dispute_attribution, WireReplicaSlotDisputePacket,
 };
 use qtn_core::dkg::{PqKeyTranscript, ReplicaState};
 use qtn_core::ring::{
@@ -1802,7 +1802,7 @@ pub fn run_aead_online_sign_attempt_with_identities(
         // Verifies ONLY hiding commitments `(V_i, B_i)`, blinded `F_{q^6}` evaluations, pairwise
         // mask anti-symmetry (+ committed pairwise seeds), and `ZkSignDisputeProofV4` proofs —
         // NEVER opens or reconstructs `masked_z`, `v_pub`, or `z`!
-        let culprits = identify_culprits_from_dispute_packets(
+        let attr = identify_dispute_attribution(
             transcript,
             pub_bundle,
             signer_set,
@@ -1812,9 +1812,18 @@ pub fn run_aead_online_sign_attempt_with_identities(
             &roster_pks,
             &dispute_packets,
         );
-        let culprit = *culprits
-            .first()
-            .ok_or("DISPUTE_INVALID_SHARE_MISSING_CULPRIT")?;
+        let culprit = if let Some(&c) = attr.confirmed_culprits.first() {
+            c
+        } else if attr.unverified_participants.len() == 1
+            && dispute_packets.contains_key(&attr.unverified_participants[0])
+        {
+            // All `t - 1` other participants mathematically exonerated themselves via 58-query
+            // `ZkSignDisputeProofV4`, leaving one signed-attestation signer unable to exonerate
+            // (passed upstream for on-chain `ProvenInvalidSlotShare` / `OpenSigningDispute`).
+            attr.unverified_participants[0]
+        } else {
+            return Err("DISPUTE_INVALID_SHARE_MISSING_CULPRIT".into());
+        };
         let expected_s1_com = *transcript
             .s1_poseidon_commitments
             .get(&culprit)

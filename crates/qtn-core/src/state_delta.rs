@@ -298,6 +298,16 @@ pub struct GlobalEconomicsState {
     pub latest_strong_beacon: ByteArray<32>,
     pub latest_strong_beacon_round: u64,
     pub beacon_window_blocks: u64,
+    /// Certified active L1 consensus validator account roster for `O(1)` StrongBeacon eligibility
+    /// & quorum capacity calculation (`R2-TB-02`, `B05`, `R2-TB-09`).
+    pub beacon_l1_validators: Vec<AccountId>,
+    /// Wall-slot cadence for StrongBeacon rounds when `genesis_unix_ms > 0` (`R2-TB-08`; default `30`
+    /// 2-second slots = `60 s`, capping daily rounds regardless of burst block rate).
+    pub beacon_window_slots: u64,
+    /// Height and wall-slot anchor where the current active StrongBeacon round opened its fresh
+    /// collection window (`R2-TB-03`, `B04` — prevents empty catch-up rounds after L2 downtime).
+    pub active_beacon_round_start_height: u64,
+    pub active_beacon_round_start_slot: u64,
 }
 
 /// Temporary encrypted seed pre-commitment stored in `NS_BEACON_BUF` during round `r` collection
@@ -334,6 +344,21 @@ pub struct StrongBeaconRecord {
     #[cbor(key = 8)]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub slashed_contributors: Vec<AccountId>,
+    /// `true` when `contributor_count < min_contributors` (e.g. single-host 0-contributor mode or
+    /// below `f_1 + 1` on multi-validator BFT): weak rounds are archived for auditability but MUST
+    /// NOT advance `latest_strong_beacon` (`R2-TB-03`, `B04`).
+    #[cbor(key = 9)]
+    #[serde(default)]
+    pub weak: bool,
+    /// Minimum required distinct valid L1 contributors for this round (`f_1 + 1` on multi-validator BFT).
+    #[cbor(key = 10)]
+    #[serde(default)]
+    pub min_contributors: u32,
+    /// SHA3-256 commitment over the frozen `NS_BEACON_BUF` contributors & ciphertexts bound at
+    /// derivation enqueue time (`R2-TB-01`, `V07`).
+    #[cbor(key = 11)]
+    #[serde(default)]
+    pub seed_set_root: ByteArray<32>,
 }
 
 /// Publicly extracted `TimeLockUnixSec` identity private key archived in `NS_BEACON` (`"TL|" || secs_be64`).
@@ -450,6 +475,18 @@ struct GlobalEconomicsStateWire {
     #[cbor(key = 32)]
     #[serde(default)]
     beacon_window_blocks: u64,
+    #[cbor(key = 33)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    beacon_l1_validators: Vec<AccountId>,
+    #[cbor(key = 34)]
+    #[serde(default)]
+    beacon_window_slots: u64,
+    #[cbor(key = 35)]
+    #[serde(default)]
+    active_beacon_round_start_height: u64,
+    #[cbor(key = 36)]
+    #[serde(default)]
+    active_beacon_round_start_slot: u64,
 }
 
 impl GlobalEconomicsState {
@@ -483,6 +520,10 @@ impl GlobalEconomicsState {
             latest_strong_beacon: self.latest_strong_beacon,
             latest_strong_beacon_round: self.latest_strong_beacon_round,
             beacon_window_blocks: self.beacon_window_blocks,
+            beacon_l1_validators: self.beacon_l1_validators.clone(),
+            beacon_window_slots: self.beacon_window_slots,
+            active_beacon_round_start_height: self.active_beacon_round_start_height,
+            active_beacon_round_start_slot: self.active_beacon_round_start_slot,
         };
         cbor2::to_canonical_vec_into(&wire, out)
             .map_err(|e| format!("encode GlobalEconomicsState: {e}"))
@@ -514,6 +555,10 @@ impl GlobalEconomicsState {
             latest_strong_beacon: wire.latest_strong_beacon,
             latest_strong_beacon_round: wire.latest_strong_beacon_round,
             beacon_window_blocks: wire.beacon_window_blocks,
+            beacon_l1_validators: wire.beacon_l1_validators,
+            beacon_window_slots: wire.beacon_window_slots,
+            active_beacon_round_start_height: wire.active_beacon_round_start_height,
+            active_beacon_round_start_slot: wire.active_beacon_round_start_slot,
         })
     }
 }

@@ -543,6 +543,12 @@ impl QuantumTrustChain {
                         record.expires_at_height, expected_expires
                     ));
                 }
+                if record.expires_at_unix_secs > 0 && record.expires_at_unix_secs != na {
+                    return Err(format!(
+                        "APPEND_MTC_LOG_ENTRY_EXPIRY_UNIX_MISMATCH: record expires_at_unix_secs={} != tbs notAfter={}",
+                        record.expires_at_unix_secs, na
+                    ));
+                }
                 let (log_no, idx, serial_u64) =
                     self.cert_registry.append_mtc_entry(*track, &entry, *height)?;
                 debug_assert_eq!(
@@ -738,6 +744,9 @@ impl QuantumTrustChain {
                     );
                 }
                 let tl_key = crate::state_delta::timelock_utc_state_key(*unlock_unix_secs);
+                if self.beacon_entries.contains_key(&tl_key) {
+                    return Err("TIMELOCK_ALREADY_ARCHIVED: public UTC timelock key is write-once and cannot be overwritten".into());
+                }
                 let entry = crate::state_delta::BeaconNamespaceEntry::PublicTimelockKey {
                     timelock_key: crate::state_delta::PublicTimelockKeyRecord {
                         unlock_unix_secs: *unlock_unix_secs,

@@ -826,6 +826,40 @@ pub fn validate_committee_membership(
     Ok(())
 }
 
+/// Slot-aware committee membership validation enforcing the active MPC engine's capability bounds
+/// at registration/rotation time (`R2-TS-02` / `S02`):
+/// - `Root` / `Ica` (`ML-DSA-65`): `threshold <= MAX_SIGNING_THRESHOLD (15)` (`2f + 1 <= 15` over `GF(2^4)`).
+/// - `VetKd` (`Module-MP12`): `threshold <= MAX_VETKD_THRESHOLD (21)`.
+pub fn validate_committee_membership_for_slot(
+    key_slot: ThresholdKeySlot,
+    members: &BTreeMap<NodeId, AccountId>,
+    threshold: usize,
+) -> Result<(), String> {
+    validate_committee_membership(members, threshold)?;
+    match key_slot {
+        ThresholdKeySlot::Root | ThresholdKeySlot::Ica => {
+            if threshold > crate::bitsliced_mpc::MAX_SIGNING_THRESHOLD {
+                return Err(format!(
+                    "INVALID_COMMITTEE_PARAMS: signing slot {:?} threshold {} exceeds GF(2^4) MPC core limit {}",
+                    key_slot,
+                    threshold,
+                    crate::bitsliced_mpc::MAX_SIGNING_THRESHOLD
+                ));
+            }
+        }
+        ThresholdKeySlot::VetKd => {
+            if threshold > crate::pq_vetkd::MAX_VETKD_THRESHOLD {
+                return Err(format!(
+                    "INVALID_COMMITTEE_PARAMS: vetKD threshold {} exceeds MAX_VETKD_THRESHOLD {}",
+                    threshold,
+                    crate::pq_vetkd::MAX_VETKD_THRESHOLD
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Derives the deterministic Phase 4 self-test challenge signed by the new committee before
 /// activating `target_epoch`, binding both per-block `fast_beacon` (`block_entropy`) and the
 /// zero-bias threshold `latest_strong_beacon`.

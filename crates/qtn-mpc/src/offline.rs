@@ -730,7 +730,7 @@ pub fn run_aead_presig_bundle_ceremony_with_identities(
                 // Pre-reserve exact 128-way bit-sliced Replicated-PRSS Beaver capacity (`~22.0M`
                 // gates for 9-of-13 via `8191*H` Mersenne fold + Parallel 3-way Sklansky) so
                 // the 16-slot HighBits circuit executes with 0 mid-circuit refills!
-                let k_dealers = (f + 1).min(7);
+                let k_dealers = f + 1;
                 let mut csa_triples = 0usize;
                 let mut rem_ops = k_dealers;
                 while rem_ops > 2 {
@@ -742,10 +742,13 @@ pub fn run_aead_presig_bundle_ceremony_with_identities(
                 let w_total_est = PRESIG_BUNDLE_SLOTS_V3 * K * 256;
                 let est_gates = (csa_triples * 25 + 109) * (y_total_est + w_total_est)
                     + 489 * w_total_est
+                    + if k_dealers >= 8 { w_total_est } else { 0 }
                     + 4_096;
+                let rotated_roster =
+                    qtn_core::bitsliced_mpc::rotate_mpc_roster_for_session(roster, &session_id);
                 let mut engine = AeadActorMpcEngine::bootstrap_with_max_words(
                     my_id,
-                    roster,
+                    &rotated_roster,
                     f,
                     est_gates,
                     65_536,
@@ -885,7 +888,7 @@ pub fn run_aead_presig_bundle_ceremony_with_identities(
                     (0..PRESIG_BUNDLE_SLOTS_V3)
                         .map(|_| BTreeMap::new())
                         .collect();
-                let mut per_node_commit_roots = Vec::with_capacity(m);
+                let mut per_node_commit_roots_map: BTreeMap<NodeId, ByteArray<32>> = BTreeMap::new();
                 let num_dealers = engine.num_dealers;
                 let is_core = engine.is_core();
                 let expected_row_len = 3 * w_total + PRESIG_BUNDLE_SLOTS_V3 * 32;
@@ -900,7 +903,7 @@ pub fn run_aead_presig_bundle_ceremony_with_identities(
                             if row.len() != expected_row_len {
                                 return Err("INVALID_DELTA_AND_COMM_ROW_LEN".into());
                             }
-                            let peer = roster[p_idx];
+                            let peer = rotated_roster[p_idx];
                             let mut d_vec = Vec::with_capacity(w_total);
                             for chunk in row[..3 * w_total].chunks_exact(3) {
                                 let v = (chunk[0] as i32)
@@ -921,15 +924,16 @@ pub fn run_aead_presig_bundle_ceremony_with_identities(
                                 nonce_poseidon_commitments[s].insert(peer, c);
                                 peer_comms.push(c);
                             }
-                            per_node_commit_roots.push(ByteArray::new(
-                                compute_node_bundle_commit_root(
+                            per_node_commit_roots_map.insert(
+                                peer,
+                                ByteArray::new(compute_node_bundle_commit_root(
                                     transcript.key_slot_tag,
                                     exec_epoch,
                                     bundle_id,
                                     peer,
                                     &peer_comms,
-                                ),
-                            ));
+                                )),
+                            );
                         }
                         let delta_w_i32 = fq_ctx.open_degree_d(&delta_shares_d)?;
                         Ok(delta_w_i32
@@ -938,6 +942,14 @@ pub fn run_aead_presig_bundle_ceremony_with_identities(
                             .collect())
                     },
                 )?;
+                let per_node_commit_roots: Vec<ByteArray<32>> = roster
+                    .iter()
+                    .map(|id| {
+                        per_node_commit_roots_map
+                            .remove(id)
+                            .expect("rotated roster covers every canonical roster member")
+                    })
+                    .collect();
                 w_minus_rw_bytes.zeroize();
                 drop(s_w_bits_26);
 
@@ -994,9 +1006,10 @@ pub fn run_aead_presig_bundle_ceremony_with_identities(
                         },
                     )?;
 
+                let mut sigs_by_peer: BTreeMap<NodeId, ByteBuf> = BTreeMap::new();
                 for (p_idx, sig_bytes) in in_sigs.iter().enumerate() {
-                    let peer = roster[p_idx];
-                    if p_idx != my_idx {
+                    let peer = rotated_roster[p_idx];
+                    if peer != my_id {
                         let raw_sig: [u8; qtn_core::ring::SIG_BYTES] = sig_bytes
                             .as_slice()
                             .try_into()
@@ -1010,9 +1023,14 @@ pub fn run_aead_presig_bundle_ceremony_with_identities(
                             return Err(format!("MANIFEST_ATTESTATION_VERIFY_FAILED:{peer}"));
                         }
                     }
-                    manifest
-                        .quorum_attestation_sigs
-                        .push(ByteBuf::from(sig_bytes.clone()));
+                    sigs_by_peer.insert(peer, ByteBuf::from(sig_bytes.clone()));
+                }
+                for id in roster {
+                    manifest.quorum_attestation_sigs.push(
+                        sigs_by_peer
+                            .remove(id)
+                            .expect("rotated roster covers every canonical roster member"),
+                    );
                 }
                 manifest.validate_shape(t)?;
                 debug_assert_eq!(w1_decode(&slots_w1_encoded[0]), slots_w1_polys[0]);

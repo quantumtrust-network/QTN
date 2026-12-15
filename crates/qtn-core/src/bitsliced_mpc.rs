@@ -25,6 +25,48 @@
 //!   Release permits sign the full 32-byte transcript `echo_digest` (`version = 4`), and replica
 //!   AEAD handshakes verify `peer_endpoints` against locally pinned `ML-DSA-65` keys.
 
+/// Maximum threshold `t` supported by the `GF(2^4)` bit-sliced active MPC core (`m_core = 2f + 1 <= 15`,
+/// `f = (t - 1) / 2 <= 7`, `R2-TS-02` / `S02`). Committees with `t > 15` must be rejected at
+/// registration / DKG rather than failing mid-signing.
+pub const MAX_SIGNING_THRESHOLD: usize = 15;
+/// Maximum honest-majority MPC fault budget `f` supported by the `GF(2^4)` core (`2f + 1 <= 15`).
+pub const MAX_SIGNING_MPC_DEGREE: usize = 7;
+
+/// Deterministically permutes `roster` using `session_id` (Fisher-Yates over SHA3-256) so the
+/// active `2f + 1` core subset and `f + 1` dealers rotate across sessions instead of concentrating
+/// privacy risk permanently on the lowest `NodeId`s (`R2-TS-05`).
+pub fn rotate_mpc_roster_for_session(roster: &[NodeId], session_id: &[u8; 32]) -> Vec<NodeId> {
+    let mut out = roster.to_vec();
+    if out.len() <= 1 {
+        return out;
+    }
+    let mut h = Sha3_256::new();
+    h.update(b"QTN-MPC-CORE-ROTATION-V1|");
+    h.update(session_id);
+    h.update((out.len() as u32).to_be_bytes());
+    for &id in &out {
+        h.update(id.to_be_bytes());
+    }
+    let mut rng = ChaCha20Rng::from_seed(h.finalize().into());
+    for i in (1..out.len()).rev() {
+        let j = rng.random_range(0..=i);
+        out.swap(i, j);
+    }
+    out
+}
+
+/// Cryptographic attribution result from a signing dispute (`S04`, `R2-TS-03`):
+/// - `confirmed_culprits`: signers with cryptographically attributable misbehavior (invalid signed
+///   attestation / verified `ZkSignDisputeProofV4` failure / committed pairwise-seed contradiction)
+///   eligible for permanent quarantine and slashing.
+/// - `unverified_participants`: signers whose dispute packet was absent or incomplete (e.g. due to
+///   timeout, mixed replies, or transient local error), eligible ONLY for temporary exclusion.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DisputeAttribution {
+    pub confirmed_culprits: Vec<NodeId>,
+    pub unverified_participants: Vec<NodeId>,
+}
+
 use crate::dkg::{PqKeyTranscript, ReplicaState};
 use crate::p2p_node::slot_nonce_manifest_digest;
 use crate::ring::{
@@ -2583,9 +2625,12 @@ where
             return Err("MPC_CORE_EXCEEDS_GF16_EVALUATION_POINTS_15".into());
         }
         let my_idx = roster
-            .binary_search(&my_id)
-            .map_err(|_| "PARTICIPANT_NOT_IN_MPC_ROSTER".to_string())?;
-        let num_dealers = (f + 1).min(7);
+            .iter()
+            .position(|&id| id == my_id)
+            .ok_or_else(|| "PARTICIPANT_NOT_IN_MPC_ROSTER".to_string())?;
+        // Always include at least `f + 1` independent dealers (`R2-TS-02` / `S02`): never truncate
+        // below `f + 1` (which at `f = 7, t = 15` would allow `f` corrupt parties to control `y`).
+        let num_dealers = f + 1;
         let fq_ctx = FqShamirContext::new(roster, f)?;
 
         let core_xs_gf16: Vec<u8> = (0..m_core).map(|p| (p + 1) as u8).collect();
@@ -3451,7 +3496,30 @@ where
         Ok(core_rows)
     }
 
-    /// 2-round commit-and-reveal public coin across all `roster` members (`0` rushing bias).
+    /// 1-round consistent echo verification (`R2-TS-04`): every participant hashes the exact
+    /// ordered rows it received from the preceding broadcast and broadcasts that 32-byte digest.
+    /// If any malicious sender equivocated different payloads to different honest participants,
+    /// their echo digests disagree and all honest parties abort consistently.
+    fn verify_broadcast_echo(&mut self, domain_tag: &[u8], rows: &[Vec<u8>]) -> Result<(), String> {
+        let mut h = Sha3_256::new();
+        h.update(b"QTN-MPC-BCAST-ECHO-V4|");
+        h.update(domain_tag);
+        h.update((rows.len() as u32).to_be_bytes());
+        for (idx, row) in rows.iter().enumerate() {
+            h.update((idx as u32).to_be_bytes());
+            h.update((row.len() as u64).to_be_bytes());
+            h.update(row);
+        }
+        let my_digest: [u8; 32] = h.finalize().into();
+        let echoes = self.broadcast_vec(&my_digest)?;
+        if echoes.iter().any(|e| e.as_slice() != my_digest.as_slice()) {
+            return Err("MPC_ECHO_EQUIVOCATION_DETECTED".into());
+        }
+        Ok(())
+    }
+
+    /// 2-round commit-and-reveal public coin with echo-consistency check across all `roster`
+    /// members (`0` rushing bias, `R2-TS-04`).
     fn sample_commit_and_open_coin(&mut self, domain_tag: &[u8], context: &[u8]) -> Result<ChaCha20Rng, String> {
         let mut my_seed = [0u8; 32];
         self.rng.fill(&mut my_seed);
@@ -3466,7 +3534,9 @@ where
         };
         let my_com = commit_of(self.my_id, &my_seed);
         let commits = self.broadcast_vec(&my_com)?;
+        self.verify_broadcast_echo(domain_tag, &commits)?;
         let reveals = self.broadcast_vec(&my_seed)?;
+        self.verify_broadcast_echo(domain_tag, &reveals)?;
 
         let mut joint = Sha3_256::new();
         joint.update(b"QTN-DZK-COIN-OUT-V4|");
@@ -3491,6 +3561,7 @@ where
         }
         let rows = self.broadcast_core_to_all(16 * count, &my_bytes)?;
         my_bytes.zeroize();
+        self.verify_broadcast_echo(b"OPEN-DEG-F-GF128", &rows)?;
 
         let mut parsed = vec![vec![0u128; count]; self.m_core];
         for (p, r) in rows.iter().enumerate() {
@@ -4680,7 +4751,7 @@ where
         delta_mod_q: &[u32],
     ) -> Result<Vec<PackedShareBits>, String> {
         let k = dealer_23bit_shares.len();
-        assert!((2..=7).contains(&k));
+        assert!((2..=8).contains(&k));
         let n = delta_mod_q.len();
         let is_core = self.is_core();
         let wlen = n.div_ceil(128);
@@ -4691,8 +4762,11 @@ where
         let h0 = &s_26[23];
         let h1 = &s_26[24];
         let h2 = &s_26[25];
-        // Since `k <= 7` and each summand `< Q < 2^23`, `H = h0 + 2*h1 + 4*h2 in {0..6}` (`h0 & h1 & h2 == 0`
-        // identically), so all 16 bits of `8191 * H` have exact degree-2 ANF over `GF(2)` (`1` RTT, `3*n` gates):
+        // For `k <= 8` (`H = h0 + 2*h1 + 4*h2 in {0..=7}`, supporting `f = 1..=7` / `t <= 15`,
+        // `R2-TS-02` / `S02`), `8191 * H = (H << 13) - H`:
+        // - When `k <= 7`, `H <= 6` so `h012 = h0 & h1 & h2 == 0` identically (0 extra gates).
+        // - When `k == 8` (`f = 7, t = 15`), compute the single degree-3 term `h012 = h01 & h2`
+        //   so `nonzero = h0 | h1 | h2` and `m15 = h2 & (h0 | h1)` remain exact for `H = 7`.
         let h_pairs = self.and_batch_packed(
             &PackedShareBits::concat(&[h0, h0, h1], is_core),
             &PackedShareBits::concat(&[h1, h2, h2], is_core),
@@ -4700,14 +4774,29 @@ where
         let h01 = h_pairs.slice(0, n);
         let h02 = h_pairs.slice(n, n);
         let h12 = h_pairs.slice(2 * n, n);
+        let h012 = if k >= 8 {
+            Some(self.and_batch_packed(&h01, h2)?)
+        } else {
+            None
+        };
         let h0_x_h1 = Self::xor_packed(h0, h1);
         let xor_all = Self::xor_packed(&h0_x_h1, h2);
         let pairs_all = Self::xor_packed(&Self::xor_packed(&h01, &h02), &h12);
-        let nonzero = Self::xor_packed(&xor_all, &pairs_all);
+        let nonzero_deg2 = Self::xor_packed(&xor_all, &pairs_all);
+        let nonzero = if let Some(ref t3) = h012 {
+            Self::xor_packed(&nonzero_deg2, t3)
+        } else {
+            nonzero_deg2
+        };
         let m2 = Self::xor_packed(&xor_all, &h01);
         let m13 = Self::xor_packed(&nonzero, h0);
         let m14 = Self::xor_packed(&m13, h1);
-        let m15 = Self::xor_packed(&h02, &h12);
+        let m15_deg2 = Self::xor_packed(&h02, &h12);
+        let m15 = if let Some(ref t3) = h012 {
+            Self::xor_packed(&m15_deg2, t3)
+        } else {
+            m15_deg2
+        };
 
         let m_bits_16: [PackedShareBits; 16] = [
             h0.clone(),
@@ -5647,7 +5736,7 @@ where
         FDecode: FnOnce(&FqShamirContext, Vec<Vec<u8>>) -> Result<Vec<u32>, String>,
     {
         assert_eq!(s_w_bits_26.len(), 26);
-        assert!((2..=7).contains(&max_wrap_k));
+        assert!((2..=8).contains(&max_wrap_k));
         let is_core = self.is_core();
         let wlen = n.div_ceil(128);
         let q_u64 = Q as u64;
@@ -5674,14 +5763,29 @@ where
         let h01 = h_pairs.slice(0, n);
         let h02 = h_pairs.slice(n, n);
         let h12 = h_pairs.slice(2 * n, n);
+        let h012 = if max_wrap_k >= 8 {
+            Some(self.and_batch_packed(&h01, h2)?)
+        } else {
+            None
+        };
         let h0_x_h1 = Self::xor_packed(h0, h1);
         let xor_all = Self::xor_packed(&h0_x_h1, h2);
         let pairs_all = Self::xor_packed(&Self::xor_packed(&h01, &h02), &h12);
-        let nonzero = Self::xor_packed(&xor_all, &pairs_all);
+        let nonzero_deg2 = Self::xor_packed(&xor_all, &pairs_all);
+        let nonzero = if let Some(ref t3) = h012 {
+            Self::xor_packed(&nonzero_deg2, t3)
+        } else {
+            nonzero_deg2
+        };
         let m2 = Self::xor_packed(&xor_all, &h01);
         let m13 = Self::xor_packed(&nonzero, h0);
         let m14 = Self::xor_packed(&m13, h1);
-        let m15 = Self::xor_packed(&h02, &h12);
+        let m15_deg2 = Self::xor_packed(&h02, &h12);
+        let m15 = if let Some(ref t3) = h012 {
+            Self::xor_packed(&m15_deg2, t3)
+        } else {
+            m15_deg2
+        };
 
         let m_bits_16: [PackedShareBits; 16] = [
             h0.clone(),
@@ -6021,37 +6125,16 @@ where
         }
         let carry = &g[9];
 
-        let coin0_bcast = if piggyback_final_dzk_coin0 {
-            self.dzk_coin0_seed.take()
-        } else {
-            None
-        };
-        let (c_prod, coin0_rows) = self.and_batch_packed_with_bcast(
+        // `R2-TS-01`: NEVER reveal `dzk_coin0_seed` during `c_prod`! A rushing malicious party
+        // (or multi-king Round 2) could otherwise learn the BGIN19 challenge before fixing its
+        // final `c_prod` shares and solve for a null-space additive error corrupting `w1`.
+        // `dzk_coin0_seed` is revealed strictly AFTER `c_prod` finishes inside
+        // `authenticate_and_open_bits_with_spdz_mac_and_piggyback`.
+        let _ = piggyback_final_dzk_coin0;
+        let c_prod = self.and_batch_packed(
             &PackedShareBits::concat(&[&u_hi[10], &h01, &h012], is_core),
             &PackedShareBits::concat(&[carry, carry, carry], is_core),
-            coin0_bcast.as_ref().map_or(&[], |s| s.as_slice()),
         )?;
-        if let Some(mut s) = coin0_bcast {
-            s.zeroize();
-            let mut revs = Vec::with_capacity(self.roster.len());
-            for (p_idx, r) in coin0_rows.iter().enumerate() {
-                if r.len() != 32 {
-                    return Err("INVALID_PIGGYBACKED_DZK_COIN0_LEN".into());
-                }
-                let mut ch = Sha3_256::new();
-                ch.update(b"QTN-DZK-PRECOM0-V4|");
-                ch.update(self.roster[p_idx].to_be_bytes());
-                ch.update(r);
-                let actual_com: [u8; 32] = ch.finalize().into();
-                if actual_com != self.dzk_coin0_coms[p_idx] {
-                    return Err("DZK_COIN_COMMITMENT_MISMATCH".into());
-                }
-                let mut arr = [0u8; 32];
-                arr.copy_from_slice(r);
-                revs.push(arr);
-            }
-            self.dzk_coin0_revealed = Some(revs);
-        }
 
         Ok([
             Self::xor_packed(&u_hi[10], carry),
@@ -6384,29 +6467,35 @@ where
         ctx_buf[32..40].copy_from_slice(&context_tag.to_be_bytes());
         ctx_buf[40..72].copy_from_slice(&self.prss_commit_echo);
 
-        let tape = core::mem::take(&mut self.mul_tape);
+        // `R2-TS-07`: Drop consumed `DN07` pregen buffers before allocating BGIN19 folding state.
+        if self.dn07_gf16_cursor >= self.dn07_gf16_avail {
+            self.dn07_gf16_r_f.clear();
+            self.dn07_gf16_r_f.shrink_to_fit();
+            self.dn07_gf16_r_2f.clear();
+            self.dn07_gf16_r_2f.shrink_to_fit();
+            self.dn07_gf16_cursor = 0;
+            self.dn07_gf16_avail = 0;
+        }
+
+        let mut tape = core::mem::take(&mut self.mul_tape);
         let has_tape = !tape.is_empty();
         const R1_GROUPS: usize = 128 / BGIN19_FAN_IN_R1; // 8
 
-        // 0-RTT (if piggybacked on final `c_prod`) or 1-RTT pre-committed reveal for `PHASE12-DZK-COIN`:
-        let mut coin_p12 = if let Some(mut pre_revs) = self.dzk_coin0_revealed.take() {
-            let mut joint = Sha3_256::new();
-            joint.update(b"QTN-DZK-COIN-OUT-V4|");
-            joint.update(b"PHASE12-DZK-COIN");
-            joint.update(&ctx_buf);
-            for rev in &mut pre_revs {
-                joint.update(&*rev);
-                rev.zeroize();
-            }
-            ChaCha20Rng::from_seed(joint.finalize().into())
-        } else if let Some(mut my_seed0) = self.dzk_coin0_seed.take() {
+        // Post-multiplication pre-committed reveal for `PHASE12-DZK-COIN` with consistent echo
+        // check (`R2-TS-01`, `R2-TS-04`): every multiplied wire is fixed before any seed reveals!
+        self.dzk_coin0_revealed = None;
+        let mut coin_p12 = if let Some(mut my_seed0) = self.dzk_coin0_seed.take() {
             let reveals = self.broadcast_vec(&my_seed0)?;
             my_seed0.zeroize();
+            self.verify_broadcast_echo(b"PHASE12-DZK-COIN0", &reveals)?;
             let mut joint = Sha3_256::new();
             joint.update(b"QTN-DZK-COIN-OUT-V4|");
             joint.update(b"PHASE12-DZK-COIN");
             joint.update(&ctx_buf);
             for (p_idx, rev) in reveals.iter().enumerate() {
+                if rev.len() != 32 {
+                    return Err("INVALID_DZK_COIN0_REVEAL_LEN".into());
+                }
                 let mut ch = Sha3_256::new();
                 ch.update(b"QTN-DZK-PRECOM0-V4|");
                 ch.update(self.roster[p_idx].to_be_bytes());
@@ -6626,6 +6715,11 @@ where
                 blk_x.zeroize();
                 blk_y.zeroize();
                 blk_z.zeroize();
+            }
+            // `R2-TS-07`: Round 1 only reads `lhs`/`rhs`; free `batch.out` planes immediately after Round 0.
+            for batch in &mut tape {
+                batch.out.planes.clear();
+                batch.out.planes.shrink_to_fit();
             }
 
             let (h_f_r0_and_mc, _checks_r0, mut crng_r0) = self.bgin19_degree_reduce_and_sample_rng(
@@ -7104,10 +7198,11 @@ where
             &blind_salt,
         )?;
 
-        // Deal degree-`f` `F_Q` Shamir shares `[b_i]_f` alongside `(v_com, blind_com)`:
+        // Deal degree-`f` `F_Q` Shamir shares `[b_i]_f` alongside `(v_com, blind_com)` ordered by
+        // `self.roster` (which may be rotated per session relative to `signer_set`, `R2-TS-05`!):
         let blind_sh = self.fq_ctx.share_vec(&blind_i32, self.f, &mut self.rng);
         let mut out_d1: BTreeMap<NodeId, Vec<u8>> = BTreeMap::new();
-        for (p_idx, &tid) in signer_set.iter().enumerate() {
+        for (p_idx, &tid) in self.roster.iter().enumerate() {
             let mut buf = Vec::with_capacity(64 + 3 * L * 256);
             buf.extend_from_slice(&v_com);
             buf.extend_from_slice(&blind_com);
@@ -7185,9 +7280,10 @@ where
             }
         }
         let pair_rows = self.broadcast_vec(&pair_eval_bytes)?;
+        self.verify_broadcast_echo(b"DISPUTE-PAIR-EVALS", &pair_rows)?;
         let mut all_pair_evals: BTreeMap<NodeId, BTreeMap<NodeId, Fq6>> = BTreeMap::new();
         for (p_idx, row) in pair_rows.iter().enumerate() {
-            let sid = signer_set[p_idx];
+            let sid = self.roster[p_idx];
             let mut m = BTreeMap::new();
             for rec in row.chunks_exact(52) {
                 let peer = u32::from_be_bytes(rec[0..4].try_into().unwrap());
@@ -7203,18 +7299,18 @@ where
             all_pair_evals.insert(sid, m);
         }
 
-        // Check if any peer `peer` broke anti-symmetry `e_{m, my_id, peer} + e_{m, peer, my_id} != 0` (`TS-06`):
+        // Check if any peer `peer` broke anti-symmetry `e_{m, my_id, peer} + e_{m, peer, my_id} != 0`
+        // (`TS-06`, `R2-TS-08`): NEVER reveal the pairwise seed when `peer` omitted its evaluation;
+        // omission is attributed directly without exposing long-term pairwise PRF seeds.
         let mut revealed_broken_pair_seeds: BTreeMap<NodeId, ByteArray<32>> = BTreeMap::new();
         for &peer in signer_set {
             if peer == my_id {
                 continue;
             }
             let my_ev = Fq6(my_pair_evals[&peer]);
-            let peer_ev = all_pair_evals
-                .get(&peer)
-                .and_then(|m| m.get(&my_id))
-                .copied()
-                .unwrap_or(Fq6::ONE);
+            let Some(&peer_ev) = all_pair_evals.get(&peer).and_then(|m| m.get(&my_id)) else {
+                continue;
+            };
             if my_ev.add(peer_ev) != Fq6::ZERO {
                 if let Some(seed) = my_rep.prf_book.peer_seed(peer) {
                     revealed_broken_pair_seeds.insert(peer, ByteArray::new(*seed));
@@ -7227,13 +7323,16 @@ where
         //    `[\tilde{e}_j]_f(x_me) = \lambda_j^{-1} * (E([masked_z_j]_f(x_me)) - \sum_{u != j} e_{m, j, u}) + \rho_d * E([b_j]_f(x_me))`.
         let lambdas = lagrange_coefficients(signer_set);
         let mut my_blinded_eval_shares = Vec::with_capacity(signer_set.len() * 6);
-        for (j_idx, &target_id) in signer_set.iter().enumerate() {
+        for &target_id in signer_set {
             let blind_z_j = &slot_blind_z_by_signer[&target_id];
+            let dealer_pos = self.roster.iter().position(|&id| id == target_id);
             let mut mz_share_u64 = Zeroizing::new(Vec::with_capacity(L * 256));
             for idx in 0..(L * 256) {
                 let mut v = blind_z_j[idx] as i64;
-                if j_idx < self.num_dealers {
-                    v += slot_dealer_mz_fq_share[j_idx * (L * 256) + idx] as i64;
+                if let Some(d_idx) = dealer_pos {
+                    if d_idx < self.num_dealers {
+                        v += slot_dealer_mz_fq_share[d_idx * (L * 256) + idx] as i64;
+                    }
                 }
                 mz_share_u64.push(mod_q(v) as u64);
             }
@@ -7256,6 +7355,7 @@ where
             eval_share_bytes.extend_from_slice(&(v as u32).to_le_bytes()[..3]);
         }
         let eval_rows_raw = self.broadcast_vec(&eval_share_bytes)?;
+        self.verify_broadcast_echo(b"DISPUTE-BLINDED-EVALS", &eval_rows_raw)?;
         let mut eval_rows_i32 = Vec::with_capacity(signer_set.len());
         for r in &eval_rows_raw {
             let mut row = Vec::with_capacity(my_blinded_eval_shares.len());
@@ -7352,9 +7452,16 @@ where
                 blind_salt: &blind_salt,
                 quot_salt: &quot_salt,
             };
-            prove_zk_sign_dispute_v4(&stmt, &wit).unwrap_or_default()
+            match prove_zk_sign_dispute_v4(&stmt, &wit) {
+                Ok(bytes) => bytes,
+                // If this signer's own broadcast share contradicted its commitment (`MLDSA_LINEAR_RELATION_UNSATISFIED`),
+                // still exchange the signed attestation with an empty proof so honest peers do not hang in
+                // `exchange_fn`, while preserving real prover/commitment errors as `Err` (`S04`).
+                Err(e) if e == "MLDSA_LINEAR_RELATION_UNSATISFIED" => Vec::new(),
+                Err(e) => return Err(format!("LOCAL_DISPUTE_PROOF_GEN_FAILED: {e}")),
+            }
         } else {
-            Vec::new()
+            return Err("MISSING_LOCAL_DISPUTE_COMMITMENTS".into());
         };
 
         let my_pkt = WireReplicaSlotDisputePacket {
@@ -7490,7 +7597,7 @@ pub fn run_replica_peer_presig_ceremony(
     )?;
 
     let mut seq_round_no = 0u64;
-    let k_dealers = (f + 1).min(7);
+    let k_dealers = f + 1;
     let mut csa_triples = 0usize;
     let mut rem_ops = k_dealers;
     while rem_ops > 2 {
@@ -7502,10 +7609,12 @@ pub fn run_replica_peer_presig_ceremony(
     let w_total_est = PRESIG_BUNDLE_SLOTS_V3 * K * 256;
     let est_gates = (csa_triples * 25 + 109) * (y_total_est + w_total_est)
         + 489 * w_total_est
+        + if k_dealers >= 8 { w_total_est } else { 0 }
         + 4_096;
+    let rotated_participants = rotate_mpc_roster_for_session(participants, &session_id);
     let mut engine = MaliciousBitslicedMpcEngine::bootstrap(
         my_id,
-        participants,
+        &rotated_participants,
         f,
         est_gates,
         |phase, per_peer| {
@@ -7584,7 +7693,7 @@ pub fn run_replica_peer_presig_ceremony(
                 if row.len() != expected_row_len {
                     return Err("INVALID_DELTA_AND_COMM_ROW_LEN".into());
                 }
-                let peer = participants[p_idx];
+                let peer = rotated_participants[p_idx];
                 let mut d_vec = Vec::with_capacity(w_total);
                 for chunk in row[..3 * w_total].chunks_exact(3) {
                     let v = (chunk[0] as i32)
@@ -8122,8 +8231,11 @@ where
 /// - Resolves pairwise mask mismatches `e_{m, a, b} + e_{m, b, a} != 0` against committed pairwise
 ///   PRF seed commitments (`transcript.pairwise_seed_commitments`) so **only the lying party** is
 ///   added to `culprits` (`0` collateral blame on innocent peer `b`, `TS-06`).
+/// Evaluates dispute packets and separates cryptographically confirmed culprits (eligible for
+/// permanent quarantine/slashing) from unverified/missing participants (eligible ONLY for
+/// temporary exclusion, `S04`, `R2-TS-03`).
 #[allow(clippy::too_many_arguments)]
-pub fn identify_culprits_from_dispute_packets(
+pub fn identify_dispute_attribution(
     transcript: &PqKeyTranscript,
     pub_bundle: &PreSignatureBundlePublic,
     signer_set: &[NodeId],
@@ -8132,8 +8244,8 @@ pub fn identify_culprits_from_dispute_packets(
     ctx: &[u8],
     replica_pks: &BTreeMap<NodeId, [u8; PK_BYTES]>,
     packets: &BTreeMap<NodeId, WireReplicaSlotDisputePacket>,
-) -> Vec<NodeId> {
-    identify_culprits_from_dispute_packets_with_pair_coms(
+) -> DisputeAttribution {
+    identify_dispute_attribution_with_pair_coms(
         transcript.key_slot_tag,
         transcript.generation.max(1),
         &transcript.tr,
@@ -8147,6 +8259,30 @@ pub fn identify_culprits_from_dispute_packets(
         replica_pks,
         packets,
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn identify_culprits_from_dispute_packets(
+    transcript: &PqKeyTranscript,
+    pub_bundle: &PreSignatureBundlePublic,
+    signer_set: &[NodeId],
+    disputed_slot: usize,
+    tbs_der: &[u8],
+    ctx: &[u8],
+    replica_pks: &BTreeMap<NodeId, [u8; PK_BYTES]>,
+    packets: &BTreeMap<NodeId, WireReplicaSlotDisputePacket>,
+) -> Vec<NodeId> {
+    identify_dispute_attribution(
+        transcript,
+        pub_bundle,
+        signer_set,
+        disputed_slot,
+        tbs_der,
+        ctx,
+        replica_pks,
+        packets,
+    )
+    .confirmed_culprits
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -8164,12 +8300,44 @@ pub fn identify_culprits_from_dispute_packets_with_pair_coms(
     replica_pks: &BTreeMap<NodeId, [u8; PK_BYTES]>,
     packets: &BTreeMap<NodeId, WireReplicaSlotDisputePacket>,
 ) -> Vec<NodeId> {
+    identify_dispute_attribution_with_pair_coms(
+        key_slot_tag,
+        epoch,
+        tr_hash,
+        share_commitments,
+        pairwise_seed_commitments,
+        pub_bundle,
+        signer_set,
+        disputed_slot,
+        tbs_der,
+        ctx,
+        replica_pks,
+        packets,
+    )
+    .confirmed_culprits
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn identify_dispute_attribution_with_pair_coms(
+    key_slot_tag: u8,
+    epoch: u64,
+    tr_hash: &[u8; 64],
+    share_commitments: &BTreeMap<NodeId, [u8; 32]>,
+    pairwise_seed_commitments: &BTreeMap<(NodeId, NodeId), [u8; 32]>,
+    pub_bundle: &PreSignatureBundlePublic,
+    signer_set: &[NodeId],
+    disputed_slot: usize,
+    tbs_der: &[u8],
+    ctx: &[u8],
+    replica_pks: &BTreeMap<NodeId, [u8; PK_BYTES]>,
+    packets: &BTreeMap<NodeId, WireReplicaSlotDisputePacket>,
+) -> DisputeAttribution {
     if disputed_slot >= pub_bundle.bundle_width
         || disputed_slot >= pub_bundle.slots_w1_encoded.len()
         || ctx.len() > 255
         || validate_signer_set(signer_set, signer_set.len()).is_err()
     {
-        return Vec::new();
+        return DisputeAttribution::default();
     }
     let f = (signer_set.len().saturating_sub(1)) / 2;
     let quorum_majority = f + 1;
@@ -8185,14 +8353,14 @@ pub fn identify_culprits_from_dispute_packets_with_pair_coms(
     let expected_w1_digest: [u8; 32] =
         Sha3_256::digest(&pub_bundle.slots_w1_encoded[disputed_slot]).into();
     let Some(nonce_cmap) = pub_bundle.nonce_poseidon_commitments.get(disputed_slot) else {
-        return Vec::new();
+        return DisputeAttribution::default();
     };
     let nonce_bmap: BTreeMap<NodeId, ByteArray<32>> = signer_set
         .iter()
         .filter_map(|&id| nonce_cmap.get(&id).map(|&c| (id, ByteArray::new(c))))
         .collect();
     if nonce_bmap.len() != signer_set.len() {
-        return Vec::new();
+        return DisputeAttribution::default();
     }
     let expected_manifest = slot_nonce_manifest_digest(
         pub_bundle.bundle_id,
@@ -8203,13 +8371,22 @@ pub fn identify_culprits_from_dispute_packets_with_pair_coms(
 
     let mut valid_pkts: BTreeMap<NodeId, &WireReplicaSlotDisputePacket> = BTreeMap::new();
     let mut culprits = BTreeSet::new();
+    let mut unverified = BTreeSet::new();
 
     for &id in signer_set {
         let (Some(pk_bytes), Some(pkt)) = (replica_pks.get(&id), packets.get(&id)) else {
-            culprits.insert(id);
+            // `S04`: Missing packet / missing pk is NOT cryptographically attributable misbehavior;
+            // classify as temporary exclusion (`unverified`), never permanent quarantine.
+            unverified.insert(id);
             continue;
         };
         let att = &pkt.attestation;
+        if !att.verify_signature(pk_bytes) {
+            // Unauthenticated / unsigned packet could have been corrupted or forged in transit;
+            // cannot attribute to signer without a valid signature under `pk_bytes`.
+            unverified.insert(id);
+            continue;
+        }
         if pkt.node_id != id
             || att.signer_id != id
             || pkt.bundle_id != pub_bundle.bundle_id
@@ -8223,8 +8400,8 @@ pub fn identify_culprits_from_dispute_packets_with_pair_coms(
             || *att.ctx_sha3 != expected_ctx_sha3
             || *att.w1_digest != expected_w1_digest
             || *att.nonce_manifest_digest != expected_manifest
-            || !att.verify_signature(pk_bytes)
         {
+            // Valid signature over malformed/mismatched dispute metadata -> attributable!
             culprits.insert(id);
             continue;
         }
@@ -8246,10 +8423,16 @@ pub fn identify_culprits_from_dispute_packets_with_pair_coms(
     let Some(((alpha_arr, gamma_arr, rho_arr, agreed_blinded_evals), &best_votes)) =
         vote_counts.iter().max_by_key(|(_, &cnt)| cnt)
     else {
-        return culprits.into_iter().collect();
+        return DisputeAttribution {
+            confirmed_culprits: culprits.into_iter().collect(),
+            unverified_participants: unverified.into_iter().collect(),
+        };
     };
     if best_votes < quorum_majority {
-        return culprits.into_iter().collect();
+        return DisputeAttribution {
+            confirmed_culprits: culprits.into_iter().collect(),
+            unverified_participants: unverified.into_iter().collect(),
+        };
     }
     let alpha_d = Fq6(*alpha_arr);
     let gamma_d = Fq6(*gamma_arr);
@@ -8332,20 +8515,30 @@ pub fn identify_culprits_from_dispute_packets_with_pair_coms(
     }
     let _ = undetermined_pairs;
 
-    // 2. Zero-`z`-leakage Plonky3 `ZkSignDisputeProofV4` exoneration check (`TS-02`):
+    // 2. Zero-`z`-leakage Plonky3 `ZkSignDisputeProofV4` exoneration check (`TS-02`, `S04`):
     for &id in signer_set {
-        if culprits.contains(&id) {
+        if culprits.contains(&id) || unverified.contains(&id) {
             continue;
         }
-        let pkt = valid_pkts[&id];
+        let Some(pkt) = valid_pkts.get(&id) else {
+            unverified.insert(id);
+            continue;
+        };
         let (Some(share_com), Some(nonce_com), Some(&eval_arr)) = (
             share_commitments.get(&id),
             nonce_cmap.get(&id),
             agreed_blinded_evals.get(&id),
         ) else {
-            culprits.insert(id);
+            unverified.insert(id);
             continue;
         };
+        if pkt.zk_sign_dispute_proof.is_empty() {
+            // `S04`: Empty proof without a cryptographically falsified STARK could reflect a
+            // local prover failure rather than Byzantine poisoning — exclude temporarily instead
+            // of permanently quarantining.
+            unverified.insert(id);
+            continue;
+        }
         let stmt = ZkSignDisputeStatementV4 {
             key_slot_tag,
             epoch,
@@ -8362,15 +8555,16 @@ pub fn identify_culprits_from_dispute_packets_with_pair_coms(
             rho_d,
             blinded_eval: Fq6(eval_arr),
         };
-        if pkt.zk_sign_dispute_proof.is_empty()
-            || verify_zk_sign_dispute_v4(&stmt, &pkt.zk_sign_dispute_proof).is_err()
-        {
+        if verify_zk_sign_dispute_v4(&stmt, &pkt.zk_sign_dispute_proof).is_err() {
             culprits.insert(id);
         }
     }
 
     let _ = (lagrange_weights_at, W1_BYTES);
-    culprits.into_iter().collect()
+    DisputeAttribution {
+        confirmed_culprits: culprits.into_iter().collect(),
+        unverified_participants: unverified.into_iter().collect(),
+    }
 }
 
 #[cfg(test)]
@@ -8788,6 +8982,257 @@ mod tests {
             culprits_ts06,
             vec![2],
             "innocent peer #3 MUST NOT be collateral-blamed when #2 forges pairwise mask"
+        );
+    }
+
+    #[test]
+    fn test_r2_ts_02_dealer_count_and_t15_8_dealer_modq_and_reject_t16() {
+        use crate::account_id::AccountId;
+        use crate::committee::{validate_committee_membership_for_slot, ThresholdKeySlot};
+        use crate::dkg::run_distributed_keygen_for_ids;
+        use rand::SeedableRng;
+
+        // 1. For EVERY `3 <= t <= 15`, `f = (t - 1) / 2` satisfies `2f + 1 <= 15` and `num_dealers == f + 1`:
+        for t in 3..=MAX_SIGNING_THRESHOLD {
+            let f = ((t - 1) / 2).max(1);
+            let m_core = 2 * f + 1;
+            assert!(m_core <= 15, "t={t} m_core={m_core} must fit GF(2^4)");
+            let num_dealers = f + 1;
+            assert!(
+                num_dealers > f,
+                "t={t} f={f} MUST have num_dealers={num_dealers} >= f+1"
+            );
+        }
+
+        // 2. `t >= 16` MUST be rejected at committee registration AND DKG (`R2-TS-02` / `S02`):
+        let mut members16 = BTreeMap::new();
+        for i in 1..=16u32 {
+            members16.insert(i, AccountId::from_u128((u32::MAX as u128) + 10_000 + i as u128));
+        }
+        assert!(validate_committee_membership_for_slot(
+            ThresholdKeySlot::Ica,
+            &members16,
+            16
+        )
+        .is_err());
+        assert!(validate_committee_membership_for_slot(
+            ThresholdKeySlot::Root,
+            &members16,
+            16
+        )
+        .is_err());
+        assert!(validate_committee_membership_for_slot(
+            ThresholdKeySlot::VetKd,
+            &members16,
+            16
+        )
+        .is_ok());
+
+        let ids16: Vec<u32> = (1..=16).collect();
+        let mut rng = ChaCha20Rng::seed_from_u64(0x5431_3600);
+        assert!(run_distributed_keygen_for_ids("rej-t16", 2, 16, &ids16, &mut rng).is_err());
+
+        // 3. Exact 8-dealer (`k = 8`, `H in 0..=7`) `reconstruct_masked_mod_q_bits` verification:
+        //    Specifically exercise `H = 7` (`sum of 8 shares = 7 * 2^23 + r`) where `h0 & h1 & h2 == 1`!
+        let n = 16usize;
+        let dealer_vals: Vec<Vec<u32>> = (0..8)
+            .map(|d| {
+                (0..n)
+                    .map(|i| {
+                        if i == 0 {
+                            (Q - 1) as u32 // 8 * (Q - 1) -> H = 7!
+                        } else if i == 1 {
+                            (Q - 100 - d as i32) as u32 // H = 7!
+                        } else {
+                            ((d as u32 * 1_048_573 + i as u32 * 777_777) % (Q as u32)) as u32
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        let delta: Vec<u32> = (0..n).map(|i| ((i as u32) * 123_457) % (Q as u32)).collect();
+        let expected: Vec<u32> = (0..n)
+            .map(|i| {
+                let mut s: u64 = delta[i] as u64;
+                for d in 0..8 {
+                    s += dealer_vals[d][i] as u64;
+                }
+                (s % (Q as u64)) as u32
+            })
+            .collect();
+
+        let opened_all = run_in_memory_3_party_circuit(false, |eng| {
+            let mut dealer_bit_vecs = Vec::with_capacity(8);
+            for d in 0..8 {
+                let mut planes = Vec::with_capacity(23);
+                for b in 0..23 {
+                    let mut w = 0u128;
+                    for i in 0..n {
+                        if ((dealer_vals[d][i] >> b) & 1) != 0 {
+                            w |= 1u128 << i;
+                        }
+                    }
+                    let zero = PackedShareBits::zeros(n, eng.is_core());
+                    planes.push(eng.xor_public_packed(&zero, &[w]));
+                }
+                dealer_bit_vecs.push(planes);
+            }
+            let z_bits = eng.reconstruct_masked_mod_q_bits(dealer_bit_vecs, &delta)?;
+            let refs: Vec<&PackedShareBits> = z_bits.iter().collect();
+            let packed = PackedShareBits::concat(&refs, eng.is_core());
+            eng.authenticate_and_open_bits_with_spdz_mac([0xA8; 32], 8, &packed, false)
+        })
+        .expect("8-dealer H=7 mod Q reconstruction must succeed");
+
+        let opened = &opened_all[0];
+        for i in 0..n {
+            let mut got = 0u32;
+            for b in 0..24 {
+                got |= (opened[b * n + i] as u32) << b;
+            }
+            assert_eq!(got, expected[i], "mismatch at wire {i} (8-dealer H=7 check)");
+        }
+    }
+
+    #[test]
+    fn test_r2_ts_01_04_coin_not_piggybacked_and_echo_equivocation_aborts() {
+        // 1. `R2-TS-01`: Verify `dzk_coin0_seed` is NOT revealed during `c_prod` inside
+        //    `reconstruct_sum_high_bits_mod_q_with_delta_bcast` (remains `Some` until post-mul dZK).
+        let still_unrevealed = run_in_memory_3_party_circuit(false, |eng| {
+            let n = 4usize;
+            let s_w_26 = vec![PackedShareBits::zeros(n, eng.is_core()); 26];
+            let _w1 = eng.reconstruct_sum_high_bits_mod_q_with_delta_bcast(
+                &s_w_26,
+                2,
+                n,
+                &[0u8; 4],
+                |_, _| Ok(vec![0u32; n]),
+            )?;
+            // `dzk_coin0_seed` MUST still be unrevealed and `dzk_coin0_revealed` MUST be None!
+            assert!(
+                eng.dzk_coin0_seed.is_some(),
+                "R2-TS-01: dzk_coin0_seed MUST NOT be revealed during c_prod"
+            );
+            assert!(
+                eng.dzk_coin0_revealed.is_none(),
+                "R2-TS-01: dzk_coin0_revealed MUST be None before authenticate_and_open"
+            );
+            Ok(vec![1u8])
+        })
+        .unwrap();
+        assert_eq!(still_unrevealed, vec![vec![1u8]; 3]);
+
+        // 2. `R2-TS-04`: Equivocating sender sends different bytes to party 1 vs party 2 -> echo aborts!
+        let roster = [1u32, 2, 3];
+        let mut txs = BTreeMap::new();
+        let mut rxs = BTreeMap::new();
+        for &id in &roster {
+            let (tx, rx) = mpsc::channel::<(NodeId, u8, Vec<u8>)>();
+            txs.insert(id, tx);
+            rxs.insert(id, rx);
+        }
+        let results: Vec<Result<Vec<Vec<u8>>, String>> = std::thread::scope(|s| {
+            let mut hs = Vec::new();
+            for &my_id in &roster {
+                let rx = rxs.remove(&my_id).unwrap();
+                let txs_c = txs.clone();
+                hs.push(s.spawn(move || {
+                    let mut eng = MaliciousBitslicedMpcEngine::bootstrap(
+                        my_id,
+                        &roster,
+                        1,
+                        0,
+                        |phase, out| {
+                            for (tid, mut data) in out {
+                                // Malicious party 3 equivocates during the first broadcast after bootstrap!
+                                if my_id == 3 && phase == 0x41 && tid == 2 && !data.is_empty() {
+                                    data[0] ^= 0xFF;
+                                }
+                                txs_c[&tid].send((my_id, phase, data)).unwrap();
+                            }
+                            let mut inc = BTreeMap::new();
+                            for _ in 0..roster.len() {
+                                let (from, p, d) = rx.recv().unwrap();
+                                assert_eq!(p, phase);
+                                inc.insert(from, Zeroizing::new(d));
+                            }
+                            Ok(inc)
+                        },
+                    )?;
+                    let rows = eng.broadcast_vec(&[my_id as u8; 8])?;
+                    eng.verify_broadcast_echo(b"EQUIV-TEST", &rows)?;
+                    Ok(rows)
+                }));
+            }
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert!(
+            results[0].is_err() && results[1].is_err(),
+            "R2-TS-04: honest parties MUST detect equivocation and abort: {results:?}"
+        );
+        assert!(
+            results[0]
+                .as_ref()
+                .unwrap_err()
+                .contains("MPC_ECHO_EQUIVOCATION_DETECTED")
+        );
+    }
+
+    #[test]
+    fn test_r2_ts_03_s04_no_global_abort_and_mixed_dispute_not_permanent() {
+        use crate::p2p_node::NetworkedP2pCluster;
+        use rand::SeedableRng;
+
+        let mut rng = ChaCha20Rng::seed_from_u64(0x5232_5403);
+        let (tr, reps) = run_distributed_keygen("dispute-s04", 3, 3, &mut rng);
+        let roster = vec![1u32, 2, 3];
+        let mut auth_pks = BTreeMap::new();
+        for &id in &roster {
+            let (pk, _sk) = ml_dsa_65::KG::try_keygen().unwrap();
+            auth_pks.insert(id, pk.into_bytes());
+        }
+        let pub_b = PreSignatureBundlePublic {
+            bundle_id: 1,
+            bundle_width: 1,
+            slots_w1_encoded: vec![[0u8; W1_BYTES]],
+            slots_w1_polys: vec![[Poly::ZERO; K]],
+            nonce_poseidon_commitments: vec![roster.iter().map(|&id| (id, [id as u8; 32])).collect()],
+        };
+        let _ = reps;
+
+        // `S04`: Empty / missing dispute packets must go to `unverified_participants`, NEVER `confirmed_culprits`!
+        let empty_packets = BTreeMap::new();
+        let attr = identify_dispute_attribution(
+            &tr,
+            &pub_b,
+            &roster,
+            0,
+            b"tbs",
+            b"",
+            &auth_pks,
+            &empty_packets,
+        );
+        assert!(
+            attr.confirmed_culprits.is_empty(),
+            "S04: missing packets MUST NOT be permanently blamed"
+        );
+        assert_eq!(attr.unverified_participants, roster);
+
+        // `R2-TS-03`: More than 4 unattributed disputes MUST NOT trigger a permanent global kill-switch!
+        let (_coord_pk, coord_sk) = ml_dsa_65::KG::try_keygen().unwrap();
+        let cluster = NetworkedP2pCluster::new(BTreeMap::new(), auth_pks, coord_sk.into_bytes());
+        for i in 0..12 {
+            assert!(
+                cluster.note_unattributed_signing_dispute().is_ok(),
+                "R2-TS-03: unattributed dispute #{i} MUST NOT globally abort CA/CRL signing"
+            );
+            cluster.note_unattributed_signing_dispute_for(&[1, 2]);
+        }
+        assert!(cluster.unattributed_suspicion_score(1) > 0);
+        assert_eq!(cluster.unattributed_suspicion_score(3), 0);
+        assert!(
+            cluster.quarantined_replicas().is_empty(),
+            "unattributed disputes must not permanently quarantine replicas"
         );
     }
 }

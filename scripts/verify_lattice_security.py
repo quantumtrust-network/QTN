@@ -300,16 +300,13 @@ def verify_vetkd_mp12_noise_and_trapdoor_leakage() -> bool:
             else:
                 chol[i][j] = (cov_p[i][j] - s) / chol[j][j]
 
-    # 2. Schur-complement spectral contraction bound `||E||_2 < 0.50` for distributed `t`-signer SampleG (`t = 9` & `t = 11`):
-    gamma_schur_t9 = (9.0 * (VETKD_SIGMA_G ** 2)) / ((VETKD_SIGMA_PRE ** 2) - 9.0 * (VETKD_SIGMA_G ** 2))
-    gamma_schur_t11 = (11.0 * (VETKD_SIGMA_G ** 2)) / ((VETKD_SIGMA_PRE ** 2) - 11.0 * (VETKD_SIGMA_G ** 2))
-    gamma_schur_t21 = (21.0 * (VETKD_SIGMA_G ** 2)) / ((VETKD_SIGMA_PRE ** 2) - 21.0 * (VETKD_SIGMA_G ** 2))
+    # 2. Schur-complement spectral contraction bound `||E||_2 < 0.05` for single oblivious
+    #    active-secure `SampleG` (`sample_g_draws = 1`, `mp12_mpc.rs`, `R2-VK-01`) — independent of `t`!
+    gamma_schur_oblivious = (VETKD_SIGMA_G ** 2) / ((VETKD_SIGMA_PRE ** 2) - (VETKD_SIGMA_G ** 2))
     mp_s1_r = math.sqrt(MP12_N * (uniform_sigma(VETKD_SHORT_ETA) ** 2)) * (
         math.sqrt(VETKD_M1_MP12) + math.sqrt(VETKD_M0_MP12)
     )
-    spectral_e = gamma_schur_t9 * (mp_s1_r ** 2)
-    spectral_e_t11 = gamma_schur_t11 * (mp_s1_r ** 2)
-    spectral_e_t21 = gamma_schur_t21 * (mp_s1_r ** 2)
+    spectral_e = gamma_schur_oblivious * (mp_s1_r ** 2)
     # 8-term MPC / 16-term local binomial remainder bound `<= c_9 * ||E||_2^9` (`c_9 = 715 / 65536 = 0.01091`)
     binom_rel_err = (715.0 / 65536.0) * (spectral_e ** 9)
 
@@ -360,7 +357,7 @@ def verify_vetkd_mp12_noise_and_trapdoor_leakage() -> bool:
     print(f"  Ring & Modulus:             R_Q (N=256), Q_MP12 = 2^30 - 2^18 + 1 = {Q_MP12:,}")
     print(f"  Module-MP12 Dimensions:     k={VETKD_K_MP12}, m_0={VETKD_M0_MP12}, m_1={VETKD_M1_MP12}, sk={VETKD_SK_POLYS_MP12} polys")
     print(f"  SampleG Short Basis B_q:    g^T B_q = {g_times_bq}, min Cholesky diag^2 = {min_chol_diag_sq:.2f} (> 0)")
-    print(f"  Schur L_R Contraction:      t=9 ||E||_2={spectral_e:.4f}, t=11 ||E||_2={spectral_e_t11:.4f} (< 0.50), t=21 ||E||_2={spectral_e_t21:.4f} (< 1.0), err~{binom_rel_err:.2e}")
+    print(f"  Schur L_R Contraction:      oblivious sample_g_draws=1 (any t<=21) ||E||_2={spectral_e:.5f} (< 0.10), err~{binom_rel_err:.2e}")
     print(f"  sk_id Norm Gates (VK-09):   beta_sk = {VETKD_BETA_SK:,} ({beta_sk_sigma_ratio:.1f} sigma), max ||sk||_2^2 = {VETKD_MAX_SK_L2_SQ:,}")
     print(f"  FO-IBE Noise vs Q/4:        avg {ibe_sigma_margin:.2f} sigma (DFR < 2^-103), worst-l2 {ibe_worst_l2_sigma_margin:.2f} sigma (DFR < 2^-93)")
     print(f"  Transport RLWE DFR Margin:  t=9 -> {tpk_margin_t9:.2f} sigma, t={max_vetkd_t} -> {tpk_margin_t21:.2f} sigma (> 11.5 sigma)")
@@ -372,10 +369,8 @@ def verify_vetkd_mp12_noise_and_trapdoor_leakage() -> bool:
         gadget_ok
         and sample_g_pd
         and min_chol_diag_sq > 25.0
-        and spectral_e < 0.50
-        and spectral_e_t11 < 0.50
-        and spectral_e_t21 < 0.90
-        and binom_rel_err < 1e-5
+        and spectral_e < 0.10
+        and binom_rel_err < 1e-12
         and beta_sk_sigma_ratio >= 7.5
         and ibe_sigma_margin > 12.0
         and ibe_worst_l2_sigma_margin > 11.4
@@ -486,12 +481,12 @@ def verify_stark_and_protocol_soundness() -> bool:
         ("Perm24 MMCS 9-limb digest collision resistance", mmcs_collision_bits, 128.0),
         ("Perm16 8-limb target 2nd-preimage / eTCR (WOTS+)", p2_16_etcr_preimage_bits, 240.0),
         ("Perm16 8-limb free-collision birthday bound (Note)", p2_16_free_collision_bits, 123.9),
-        ("Slashing/Reshare FRI [Proven Johnson] (B=16, Q=58, PoW=16)", slashing_johnson_bits, 128.0),
-        ("Slashing/Reshare FRI [Conjectured]    (B=16, Q=58, PoW=16)", slashing_conj_bits, 128.0),
-        ("Worker/Dispute-vetKD FRI [Conjectured](B=16, Q=30, PoW=16)", zk_fri_bits, 128.0),
-        ("Worker/Dispute-vetKD FRI [Johnson Note](B=16, Q=30, PoW=16)", zk_johnson_bits, 76.0),
-        ("Public Checkpoint FRI [Conjectured]   (B=32, Q=24, PoW=16)", pub_fri_bits, 128.0),
-        ("Public Checkpoint FRI [Johnson Note]  (B=32, Q=24, PoW=16)", pub_johnson_bits, 76.0),
+        ("Slashing/Reshare/Dispute-vetKD FRI [Johnson] (B=16,Q=58,PoW=16)", slashing_johnson_bits, 128.0),
+        ("Slashing/Reshare/Dispute-vetKD FRI [Conj]    (B=16,Q=58,PoW=16)", slashing_conj_bits, 128.0),
+        ("Worker Internal FRI [Conjectured]            (B=16,Q=30,PoW=16)", zk_fri_bits, 128.0),
+        ("Worker Internal FRI [Johnson Note]           (B=16,Q=30,PoW=16)", zk_johnson_bits, 76.0),
+        ("Public Checkpoint FRI [Conjectured]          (B=32,Q=24,PoW=16)", pub_fri_bits, 128.0),
+        ("Public Checkpoint FRI [Johnson Note]         (B=32,Q=24,PoW=16)", pub_johnson_bits, 76.0),
         ("ReshareDealAir/AccAir ML-DSA-65 SZ (F_{q^6})", sz_mldsa_reshare, 128.0),
         ("SignDisputeAir ML-DSA-65 SZ (F_{q^6})", sz_mldsa_dispute, 128.0),
         ("ReshareDealAir/AccAir 52-bit SZ (3x Z_{Q_C})", sz_vetkd_reshare, 128.0),
@@ -682,11 +677,11 @@ def verify_protocol_21() -> bool:
 
     air_specs = (
         # (label, rows, total_base_cols_opened, max_deg, q_chunks_per_inst, profile, stark_mult, bus_events_per_row, max_tuple_w, alg_err, min_johnson_bits)
-        # profile: "johnson" (slashing/resharing: >= 128b Proven Johnson Bound), "zk" (worker/dispute-vetKD), "pub" (finality)
+        # profile: "johnson" (slashing/resharing/vetKD dispute: >= 128b Proven Johnson Bound), "zk" (internal worker), "pub" (finality checkpoint, conjectured)
         ("ZkSignDisputeProofV4 (2xSTARK)", 2048, 118 + 245 + 17 + 165 + 10, 4, (8, 4), "johnson", 2, (mldsa_frac_cols * 3 + 1), 33, 514.0 / (Q_MLDSA**6 - 1), 128.0),
         ("SignDisputeAir (1xSTARK)", 2048, 118 + 245 + 17 + 165 + 10, 4, (8, 4), "johnson", 1, (mldsa_frac_cols * 3 + 1), 33, 514.0 / (Q_MLDSA**6 - 1), 128.0),
         ("ReshareDeal/AccAir (Q=58)", 16384, 182 + 225 + 15 + 165 + 10, 4, (8, 4), "johnson", 1, (mldsa_frac_cols * 3 + 1), 33, 341.0 / (Q_MLDSA**6 - 1), 128.0),
-        ("VetKdExtractShareAir (112c)", 4096, 112 + 225 + (1 + vetkd_frac_cols) * 5 + 165 + 10, 4, (8, 4), "zk", 1, (vetkd_frac_cols * 3 + 1), 33, 350.0 / (Q_MP12**5 - 1), 75.5),
+        ("VetKdExtractShareAir (Q=58)", 4096, 112 + 225 + (1 + vetkd_frac_cols) * 5 + 165 + 10, 4, (8, 4), "johnson", 1, (vetkd_frac_cols * 3 + 1), 33, 350.0 / (Q_MP12**5 - 1), 128.0),
         ("SignAndShareAir (B=2)", 8192, 118 + 245 + 17 + 165 + 10, 4, (8, 4), "zk", 1, (mldsa_frac_cols * 3 + 1), 33, 516.0 / (Q_MLDSA**6 - 1), 75.5),
         ("SignAndShareAir (B=6 max)", 16384, 118 + 245 + 17 + 165 + 10, 4, (8, 4), "zk", 1, (mldsa_frac_cols * 3 + 1), 33, 516.0 / (Q_MLDSA**6 - 1), 75.5),
         ("NonceBindAir", 4096, 118 + 245 + 17 + 165 + 10, 4, (8, 4), "zk", 1, (mldsa_frac_cols * 3 + 1), 33, 280.0 / (Q_MLDSA**6 - 1), 75.5),

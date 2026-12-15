@@ -10,6 +10,7 @@ pub mod fast_plane;
 pub mod identity;
 pub mod light_client;
 pub mod bitsliced_mpc;
+pub mod mp12_mpc;
 pub mod mtc_plants;
 pub mod orders;
 pub mod p2p_node;
@@ -1508,6 +1509,7 @@ mod tests {
                 updated_at_height: height,
                 expires_at_height: expires,
                 status: CertLifecycleStatus::Active,
+                expires_at_unix_secs: 0,
             };
             let v8_key = crate::state_delta::cert_state_key(&smt_key);
             let persisted = crate::state_delta::PersistedCertState {
@@ -5493,6 +5495,7 @@ mod tests {
                                 updated_at_height: h4,
                                 expires_at_height: h4 + DEFAULT_LEAF_VALIDITY_BLOCKS,
                                 status: CertLifecycleStatus::Active,
+                                expires_at_unix_secs: 0,
                             },
                         },
                         SystemOp::BindIdentity { record_key: ByteArray::new(key4), height: h4, owner: alice, identity_uri: uri.clone() },
@@ -5896,6 +5899,7 @@ mod tests {
             updated_at_height: 1,
             expires_at_height: 100,
             status: CertLifecycleStatus::Active,
+            expires_at_unix_secs: 0,
         };
         smt.try_upsert_record(k, rec.clone(), 1).unwrap();
         assert!(smt.revoke_certificate_at(&k, 2, "270101000000Z", 2).is_err());
@@ -6217,6 +6221,7 @@ mod tests {
                 updated_at_height: 1,
                 expires_at_height: 99_999,
                 status: crate::mtc_plants::CertLifecycleStatus::Active,
+                expires_at_unix_secs: 0,
             },
             1,
         );
@@ -9431,6 +9436,7 @@ mod tests {
                 updated_at_height: 1,
                 expires_at_height: 10_000,
                 status: CertLifecycleStatus::Active,
+                expires_at_unix_secs: 0,
             };
             tree.upsert_record(key, rec, 1);
             keys.push(key);

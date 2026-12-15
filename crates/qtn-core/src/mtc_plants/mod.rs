@@ -580,11 +580,14 @@ impl MtcCosignerSigAlg {
     }
 
     /// Algorithm-specific key-type discriminator byte hashed into `c2sp.org/signed-note` 4-byte
-    /// key IDs (`SHA-256(name || "\n" || [type_byte] || raw_pk)[0..4]`, distinct from `0x04` Ed25519; `MT-08`).
+    /// key IDs (`SHA-256(name || "\n" || [type_byte] || raw_pk)[0..4]`).
+    ///
+    /// - `ML-DSA-44`: `0x06` per `c2sp.org/tlog-checkpoint@v1.1.0` timestamped ML-DSA-44 checkpoints (`M03`).
+    /// - `ML-DSA-65`: `0x65` (QTN experimental extension; Track A checkpoints always use `ML-DSA-44`).
     #[inline]
     pub const fn c2sp_note_type_byte(self) -> u8 {
         match self {
-            Self::MlDsa44 => 0x44,
+            Self::MlDsa44 => 0x06,
             Self::MlDsa65 => 0x65,
         }
     }
@@ -639,6 +642,8 @@ pub struct ParsedMtcCaCertificate {
     pub min_serial: u64,
     pub max_serial: u64,
     pub log_prefix_url: Option<String>,
+    /// All candidate C2SP log URL prefixes decoded from `SEQUENCE SIZE (1..MAX) OF IA5String` (`M04`).
+    pub log_prefix_urls: Vec<String>,
 }
 
 fn encode_x509_ext(oid: &[u8], critical: bool, extn_value_der: &[u8]) -> Vec<u8> {
@@ -672,11 +677,25 @@ pub fn build_unsigned_mtc_ca_certificate_der(
     build_unsigned_mtc_ca_certificate_der_with_log_prefix(params, Some(&default_prefix))
 }
 
-/// Builds an RFC 9925 unsigned X.509v3 MTC CA Trust Anchor Certificate with an explicit non-critical
-/// `1.3.6.1.4.1.64829.2.2` log URL prefix extension (`M07`).
+/// Builds an RFC 9925 unsigned X.509v3 MTC CA Trust Anchor Certificate with an optional single
+/// non-critical `1.3.6.1.4.1.64829.2.2` log URL prefix encoded as `SEQUENCE SIZE (1..MAX) OF IA5String`
+/// per `c2sp.org/mtc-tlog@v0.2.0` (`M04`, `M07`).
 pub fn build_unsigned_mtc_ca_certificate_der_with_log_prefix(
     params: &MtcCaCertificateParams,
     log_prefix_url: Option<&str>,
+) -> Result<Vec<u8>, String> {
+    match log_prefix_url {
+        Some(url) => build_unsigned_mtc_ca_certificate_der_with_log_prefixes(params, &[url]),
+        None => build_unsigned_mtc_ca_certificate_der_with_log_prefixes(params, &[]),
+    }
+}
+
+/// Builds an RFC 9925 unsigned X.509v3 MTC CA Trust Anchor Certificate with one or more non-critical
+/// `1.3.6.1.4.1.64829.2.2` log URL prefixes encoded as `SEQUENCE SIZE (1..MAX) OF IA5String`
+/// per `c2sp.org/mtc-tlog@v0.2.0` (`M04`).
+pub fn build_unsigned_mtc_ca_certificate_der_with_log_prefixes(
+    params: &MtcCaCertificateParams,
+    log_prefix_urls: &[&str],
 ) -> Result<Vec<u8>, String> {
     if params.serial_number == 0 {
         return Err("CA_CERT_SERIAL_MUST_BE_POSITIVE".into());
@@ -731,14 +750,18 @@ pub fn build_unsigned_mtc_ca_certificate_der_with_log_prefix(
     let mtc_ca_ext = encode_x509_ext(OID_EXT_MTC_CA_SHA256, true, &mtc_ca_ext_val);
     let mut ca_exts = vec![bc_ext, ku_ext, ski_ext, mtc_ca_ext];
 
-    // 5. Non-critical `1.3.6.1.4.1.64829.2.2` log prefix URL (`IA5String`, `M07`):
-    if let Some(prefix) = log_prefix_url {
-        let trimmed = prefix.trim_end_matches('/');
-        if trimmed.is_empty() || !trimmed.is_ascii() {
-            return Err("INVALID_MTC_CA_LOG_PREFIX_URL".into());
+    // 5. Non-critical `1.3.6.1.4.1.64829.2.2` log prefix URLs (`SEQUENCE SIZE (1..MAX) OF IA5String`, `c2sp.org/mtc-tlog@v0.2.0`, `M04`):
+    if !log_prefix_urls.is_empty() {
+        let mut ia5_items = Vec::with_capacity(log_prefix_urls.len());
+        for prefix in log_prefix_urls {
+            let trimmed = prefix.trim_end_matches('/');
+            if trimmed.is_empty() || !trimmed.is_ascii() {
+                return Err("INVALID_MTC_CA_LOG_PREFIX_URL".into());
+            }
+            ia5_items.push(der_tlv(0x16, trimmed.as_bytes()));
         }
-        let prefix_ia5 = der_tlv(0x16, trimmed.as_bytes());
-        ca_exts.push(encode_x509_ext(OID_EXT_C2SP_MTC_LOG_PREFIX, false, &prefix_ia5));
+        let prefix_seq = der_seq(&ia5_items);
+        ca_exts.push(encode_x509_ext(OID_EXT_C2SP_MTC_LOG_PREFIX, false, &prefix_seq));
     }
 
     let exts_wrapper = der_tlv(0xA3, &der_seq(&ca_exts));
@@ -812,7 +835,8 @@ pub fn parse_unsigned_mtc_ca_certificate_der(
     let mut saw_bc = false;
     let mut saw_ku = false;
     let mut mtc_ca_params: Option<(MtcCosignerSigAlg, u64, u64)> = None;
-    let mut log_prefix_url: Option<String> = None;
+    let mut log_prefix_urls: Vec<String> = Vec::new();
+    let mut saw_log_prefix_ext = false;
 
     let mut er = DerReader::new(exts_seq);
     while !er.is_empty() {
@@ -891,20 +915,30 @@ pub fn parse_unsigned_mtc_ca_certificate_der(
             if critical {
                 return Err("MTC_CA_LOG_PREFIX_EXTENSION_MUST_NOT_BE_CRITICAL".into());
             }
-            if log_prefix_url.is_some() {
+            if saw_log_prefix_ext {
                 return Err("DUPLICATE_MTC_CA_LOG_PREFIX_EXTENSION".into());
             }
+            saw_log_prefix_ext = true;
             let mut pr = DerReader::new(val_octets);
-            let (ptag, pbytes, _) = pr.next_tlv()?;
-            if !pr.is_empty() || (ptag != 0x16 && ptag != 0x0C) {
+            let (seq_body, _) = pr
+                .expect_tag(0x30)
+                .map_err(|_| "INVALID_MTC_CA_LOG_PREFIX_EXTENSION_VALUE: expected SEQUENCE OF IA5String".to_string())?;
+            if !pr.is_empty() || seq_body.is_empty() {
                 return Err("INVALID_MTC_CA_LOG_PREFIX_EXTENSION_VALUE".into());
             }
-            let s = std::str::from_utf8(pbytes)
-                .map_err(|_| "NON_UTF8_MTC_CA_LOG_PREFIX_URL".to_string())?;
-            if s.is_empty() || (ptag == 0x16 && !s.is_ascii()) {
-                return Err("INVALID_MTC_CA_LOG_PREFIX_URL_STRING".into());
+            let mut sr = DerReader::new(seq_body);
+            while !sr.is_empty() {
+                let (pbytes, _) = sr
+                    .expect_tag(0x16)
+                    .map_err(|_| "INVALID_MTC_CA_LOG_PREFIX_EXTENSION_ELEMENT: expected IA5String".to_string())?;
+                let s = std::str::from_utf8(pbytes)
+                    .map_err(|_| "NON_UTF8_MTC_CA_LOG_PREFIX_URL".to_string())?;
+                let trimmed = s.trim_end_matches('/');
+                if trimmed.is_empty() || !trimmed.is_ascii() {
+                    return Err("INVALID_MTC_CA_LOG_PREFIX_URL_STRING".into());
+                }
+                log_prefix_urls.push(trimmed.to_string());
             }
-            log_prefix_url = Some(s.trim_end_matches('/').to_string());
         } else if critical {
             return Err("UNRECOGNIZED_CRITICAL_EXTENSION_IN_MTC_CA".into());
         }
@@ -919,6 +953,7 @@ pub fn parse_unsigned_mtc_ca_certificate_der(
         return Err("MTC_CA_EXT_SIG_ALG_MISMATCH_WITH_SPKI".into());
     }
 
+    let log_prefix_url = log_prefix_urls.first().cloned();
     Ok(ParsedMtcCaCertificate {
         ca_id,
         cosigner_alg: spki_alg,
@@ -928,6 +963,7 @@ pub fn parse_unsigned_mtc_ca_certificate_der(
         min_serial,
         max_serial,
         log_prefix_url,
+        log_prefix_urls,
     })
 }
 
@@ -1224,67 +1260,188 @@ impl TbsCertificateLogEntry {
         }
         let subject_is_empty = self.subject_tlv.as_slice() == [0x30, 0x00];
         let exts_seq = exts_body_opt.ok_or("MTC_ENTRY_MISSING_EXTENSIONS")?;
-        let mut er = DerReader::new(exts_seq);
-        let mut saw_san = false;
-        let mut saw_eku = false;
-        let mut saw_bc = false;
-        while !er.is_empty() {
-            let (ext_body, _) = er.expect_tag(0x30)?;
-            let (oid, crit, val) = parse_x509_extension_seq(ext_body)?;
-            if oid == OID_EXT_BASIC_CONSTRAINTS {
-                saw_bc = true;
-                let mut bcr = DerReader::new(val);
-                let (bc_seq, _) = bcr.expect_tag(0x30)?;
-                if !bc_seq.is_empty() {
-                    let mut s = DerReader::new(bc_seq);
-                    let (ca_bool, _) = s.expect_tag(0x01)?;
-                    if ca_bool != [0x00] {
-                        return Err("MTC_LEAF_BASIC_CONSTRAINTS_CA_MUST_BE_FALSE".into());
-                    }
-                }
-            } else if oid == OID_EXT_SAN {
-                if subject_is_empty && !crit {
-                    return Err("RFC5280_EMPTY_SUBJECT_REQUIRES_CRITICAL_SAN".into());
-                }
-                saw_san = true;
-                let mut sr = DerReader::new(val);
-                let (gn_seq, _) = sr.expect_tag(0x30)?;
-                if gn_seq.is_empty() {
-                    return Err("MTC_ENTRY_EMPTY_SAN".into());
-                }
-                if track == MtcCaTrack::TrackAPublicWebPki {
-                    let mut gr = DerReader::new(gn_seq);
-                    while !gr.is_empty() {
-                        let (gn_tag, _, _) = gr.next_tlv()?;
-                        if gn_tag != 0x82 && gn_tag != 0x87 {
-                            return Err("MTC_TRACK_A_FORBIDS_NON_DNS_IP_SAN".into());
-                        }
-                    }
-                }
-            } else if oid == OID_EXT_EKU {
-                saw_eku = true;
-                if track == MtcCaTrack::TrackAPublicWebPki {
-                    let mut kr = DerReader::new(val);
-                    let (eku_seq, _) = kr.expect_tag(0x30)?;
-                    let mut or = DerReader::new(eku_seq);
-                    let (only_oid, _) = or.expect_tag(0x06)?;
-                    if !or.is_empty() || only_oid != OID_KP_SERVER_AUTH {
-                        return Err("MTC_TRACK_A_REQUIRES_PURE_SERVER_AUTH_EKU".into());
-                    }
+        validate_mtc_leaf_extensions_policy(exts_seq, subject_is_empty, track)
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// Shared zero-allocation X.509v3 leaf extension policy enforced identically across log admission
+/// (`TbsCertificateLogEntry::validate_for_track`), external Mirror Cosigner auditing, and relying-party
+/// verification (`verify_mtc_certificate`) (`M11`).
+///
+/// Rejects:
+/// - empty extension sequences or malformed DER TLVs,
+/// - duplicate extension OIDs (for ANY OID, per RFC 5280 §4.2),
+/// - `BasicConstraints` missing or non-empty (in DER, `cA = FALSE` MUST be `SEQUENCE {}`),
+/// - `KeyUsage` asserting `keyCertSign` (bit 5) or non-canonical BIT STRING encoding,
+/// - missing/empty `SubjectAltName`, non-critical SAN with empty Subject (`RFC 5280 §4.2.1.6`),
+///   or forbidden GeneralName types for the CA track,
+/// - Track A missing or non-pure `id-kp-serverAuth` `ExtendedKeyUsage`,
+/// - any unrecognized critical extension.
+pub fn validate_mtc_leaf_extensions_policy(
+    exts_seq: &[u8],
+    subject_is_empty: bool,
+    track: MtcCaTrack,
+) -> Result<(), &'static str> {
+    if exts_seq.is_empty() {
+        return Err("empty X.509 extensions SEQUENCE");
+    }
+    let mut r = DerReader::new(exts_seq);
+    let mut saw_san = false;
+    let mut saw_eku = false;
+    let mut saw_bc = false;
+    let mut saw_ku = false;
+    let mut seen_oids: [&[u8]; 32] = [&[]; 32];
+    let mut seen_count = 0usize;
+    let mut cur_offset = 0usize;
+
+    while !r.is_empty() {
+        let (ext_body, ext_tlv) = r
+            .expect_tag(0x30)
+            .map_err(|_| "invalid Extension SEQUENCE")?;
+        let (oid, critical, val_octets) = parse_x509_extension_seq(ext_body)
+            .map_err(|_| "invalid Extension TLV")?;
+
+        if seen_count <= seen_oids.len() {
+            if seen_oids[..seen_count].contains(&oid) {
+                return Err("duplicate X.509 extension OID");
+            }
+            if seen_count < seen_oids.len() {
+                seen_oids[seen_count] = oid;
+            }
+            seen_count += 1;
+        } else {
+            // Zero-allocation fallback scan over prior extensions when >32 extensions exist.
+            let mut prev = DerReader::new(&exts_seq[..cur_offset]);
+            while !prev.is_empty() {
+                let (pbody, _) = prev
+                    .expect_tag(0x30)
+                    .map_err(|_| "invalid Extension SEQUENCE")?;
+                let (poid, _, _) = parse_x509_extension_seq(pbody)
+                    .map_err(|_| "invalid Extension TLV")?;
+                if poid == oid {
+                    return Err("duplicate X.509 extension OID");
                 }
             }
         }
-        if !saw_bc {
-            return Err("MTC_ENTRY_MISSING_BASIC_CONSTRAINTS".into());
+        cur_offset += ext_tlv.len();
+
+        if oid == OID_EXT_BASIC_CONSTRAINTS {
+            if saw_bc {
+                return Err("duplicate BasicConstraints");
+            }
+            saw_bc = true;
+            let mut bcr = DerReader::new(val_octets);
+            let (bc_seq, _) = bcr
+                .expect_tag(0x30)
+                .map_err(|_| "invalid BasicConstraints")?;
+            if !bcr.is_empty() {
+                return Err("trailing bytes in BasicConstraints");
+            }
+            // In DER, `DEFAULT FALSE` MUST be omitted, so end-entity `BasicConstraints` MUST be `SEQUENCE {}`.
+            if !bc_seq.is_empty() {
+                return Err(
+                    "leaf certificate BasicConstraints MUST have cA = FALSE (empty DER SEQUENCE)",
+                );
+            }
+        } else if oid == OID_EXT_KEY_USAGE {
+            if saw_ku {
+                return Err("duplicate KeyUsage");
+            }
+            saw_ku = true;
+            let mut kur = DerReader::new(val_octets);
+            let (bs, _) = kur
+                .expect_tag(0x03)
+                .map_err(|_| "invalid KeyUsage BIT STRING")?;
+            if !kur.is_empty() || validate_der_bit_string(bs).is_err() {
+                return Err("non-canonical KeyUsage BIT STRING");
+            }
+            if bs.len() >= 2 && (bs[1] & 0x04) != 0 {
+                return Err("leaf certificate MUST NOT assert keyCertSign");
+            }
+        } else if oid == OID_EXT_EKU {
+            if saw_eku {
+                return Err("duplicate ExtendedKeyUsage");
+            }
+            saw_eku = true;
+            let mut ekur = DerReader::new(val_octets);
+            let (eku_seq, _) = ekur
+                .expect_tag(0x30)
+                .map_err(|_| "invalid EKU SEQUENCE")?;
+            if !ekur.is_empty() || eku_seq.is_empty() {
+                return Err("empty or trailing EKU");
+            }
+            let mut er = DerReader::new(eku_seq);
+            let mut eku_count = 0usize;
+            while !er.is_empty() {
+                let (kp_oid, _) = er.expect_tag(0x06).map_err(|_| "invalid EKU OID")?;
+                eku_count += 1;
+                if track == MtcCaTrack::TrackAPublicWebPki && kp_oid != OID_KP_SERVER_AUTH {
+                    return Err("Track A leaf EKU MUST contain only id-kp-serverAuth");
+                }
+            }
+            if track == MtcCaTrack::TrackAPublicWebPki && eku_count != 1 {
+                return Err("Track A leaf EKU MUST contain exactly id-kp-serverAuth");
+            }
+        } else if oid == OID_EXT_SAN {
+            if saw_san {
+                return Err("duplicate SubjectAltName");
+            }
+            if subject_is_empty && !critical {
+                return Err("RFC 5280 §4.2.1.6: SubjectAltName MUST be critical when Subject is empty");
+            }
+            saw_san = true;
+            let mut sanr = DerReader::new(val_octets);
+            let (san_seq, _) = sanr
+                .expect_tag(0x30)
+                .map_err(|_| "invalid SAN SEQUENCE")?;
+            if !sanr.is_empty() || san_seq.is_empty() {
+                return Err("empty or trailing SAN");
+            }
+            let mut gr = DerReader::new(san_seq);
+            while !gr.is_empty() {
+                let (gn_tag, gn_val, _) = gr
+                    .next_tlv()
+                    .map_err(|_| "invalid GeneralName TLV")?;
+                match gn_tag {
+                    // dNSName `[2] IA5String`
+                    0x82 => {
+                        if gn_val.is_empty() || !gn_val.is_ascii() {
+                            return Err("empty or non-ASCII dNSName SAN");
+                        }
+                    }
+                    // iPAddress `[7] OCTET STRING` (4B IPv4 or 16B IPv6)
+                    0x87 => {
+                        if gn_val.len() != 4 && gn_val.len() != 16 {
+                            return Err("iPAddress SAN must be 4 or 16 octets");
+                        }
+                    }
+                    // uniformResourceIdentifier `[6]` / rfc822Name `[1]` allowed ONLY on Track B!
+                    0x86 | 0x81 if track == MtcCaTrack::TrackBSovereignAgent => {
+                        if gn_val.is_empty() || !gn_val.is_ascii() {
+                            return Err("empty or non-ASCII Track B URI/Email SAN");
+                        }
+                    }
+                    _ => {
+                        return Err("forbidden GeneralName type for CA track");
+                    }
+                }
+            }
+        } else if critical {
+            return Err("unrecognized critical extension in leaf MTC");
         }
-        if !saw_san {
-            return Err("MTC_ENTRY_MISSING_SAN".into());
-        }
-        if track == MtcCaTrack::TrackAPublicWebPki && !saw_eku {
-            return Err("MTC_TRACK_A_MISSING_EKU".into());
-        }
-        Ok(())
     }
+
+    if !saw_bc {
+        return Err("leaf MTC MUST contain BasicConstraints (cA = FALSE)");
+    }
+    if !saw_san {
+        return Err("leaf MTC MUST contain SubjectAltName");
+    }
+    if track == MtcCaTrack::TrackAPublicWebPki && !saw_eku {
+        return Err("Track A leaf MTC MUST contain id-kp-serverAuth EKU");
+    }
+    Ok(())
 }
 
 /// TLS-presentation `MTCLogEntry` (`draft-09` §5.2.1, max `65,535` bytes).
@@ -2233,11 +2390,9 @@ pub fn validate_and_extract_leaf_spki_der(
     Ok((alg_tlv.to_vec(), spki_sha256, subject_ski))
 }
 
-/// Extracts `(serial_number_u64, ml_dsa_65_subject_pk)` from an `id-alg-mtcProof` X.509v3
-/// certificate DER (used alongside 12-step [`verify_mtc_certificate`] in `/acme/revoke-cert`).
-pub fn extract_mtc_x509_serial_and_mldsa65_pk(
-    cert_der: &[u8],
-) -> Result<(u64, [u8; PK_BYTES]), String> {
+/// Extracts `(serial_u64, spki_der)` from any `id-alg-mtcProof` X.509v3 leaf certificate
+/// without restricting the leaf's subject public-key algorithm (`M14`).
+pub fn extract_mtc_x509_serial_and_spki(cert_der: &[u8]) -> Result<(u64, Vec<u8>), String> {
     let mut top = DerReader::new(cert_der);
     let (cert_seq, _) = top.expect_tag(0x30)?;
     if !top.is_empty() {
@@ -2261,7 +2416,16 @@ pub fn extract_mtc_x509_serial_and_mldsa65_pk(
     let _ = tr.expect_tag(0x30)?; // validity
     let _ = tr.expect_tag(0x30)?; // subject
     let (_, spki_tlv) = tr.expect_tag(0x30)?;
-    let (alg_tlv, key_bytes) = extract_spki_alg_and_key_bytes(spki_tlv)?;
+    Ok((serial, spki_tlv.to_vec()))
+}
+
+/// Extracts `(serial_u64, ml_dsa_65_pk)` from an `id-alg-mtcProof` leaf certificate for
+/// certificate-key-signed revocation flows that require an `ML-DSA-65` subject key.
+pub fn extract_mtc_x509_serial_and_mldsa65_pk(
+    cert_der: &[u8],
+) -> Result<(u64, [u8; PK_BYTES]), String> {
+    let (serial, spki_tlv) = extract_mtc_x509_serial_and_spki(cert_der)?;
+    let (alg_tlv, key_bytes) = extract_spki_alg_and_key_bytes(&spki_tlv)?;
     if alg_tlv != DER_ALG_ID_ML_DSA_65 {
         return Err("MTC_CERT_SPKI_NOT_ML_DSA_65".into());
     }

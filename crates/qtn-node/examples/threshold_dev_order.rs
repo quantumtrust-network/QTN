@@ -286,10 +286,13 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
     let caller = reg_acct(&mut chain, &wallet);
     let mut val_map = BTreeMap::new();
     let mut val0_acct = caller;
+    let mut val1_acct = caller;
     for (idx, k) in validators.iter().enumerate() {
         let acct = reg_acct(&mut chain, k);
         if idx == 0 {
             val0_acct = acct;
+        } else if idx == 1 {
+            val1_acct = acct;
         }
         chain.accounts.get_mut(&acct).unwrap().randao_commit = ByteArray::new(
             qtn_node::genesis::initial_validator_randao_commit(LIVE_CHAIN, acct, k),
@@ -828,15 +831,15 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
         assert_eq!(comb.aggregate, receipt.aggregate);
         comb.witnesses.extend(receipt.witnesses);
     }
-    // Pre-fund Gas (`tx_nonce = 1`) and buffer 1 garbage `SubmitBeaconSeed` (`tx_nonce = 2`, 0 Gas)
-    // BEFORE delivering `call_id = 1` self-test so `garbage_ct` is deterministically buffered in
-    // `NS_BEACON_BUF` before `VetKd` activation allows `StrongBeacon` Round 1 to auto-enqueue!
+    // Pre-fund Gas for `caller`, `val0_acct` (honest L1 seed), and `val1_acct` (garbage L1 seed)
+    // BEFORE delivering `call_id = 1` self-test (`R2-TB-02`: only certified L1 validators with
+    // >= 10 QTN bond may submit `SubmitBeaconSeed`, at 1 Gas on user-tx path).
     let sk = ml_dsa_65::PrivateKey::try_from_bytes(*wallet.raw_sk_bytes()).unwrap();
     let sign_tx = |n, payload| {
         sign_passkey_tx_for_chain(LIVE_CHAIN, caller, "holder", n, payload, Some(&sk), None)
     };
-    let caller_bond_before: u64 = serde_json::from_slice::<serde_json::Value>(
-        &http_call(&rpc[0], &format!("/rpc/account/{caller}"), &[]).unwrap(),
+    let val1_bond_before: u64 = serde_json::from_slice::<serde_json::Value>(
+        &http_call(&rpc[0], &format!("/rpc/account/{val1_acct}"), &[]).unwrap(),
     )
     .unwrap()["locked_bond_uqtn"]
         .as_u64()
@@ -850,6 +853,22 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
         &mut rng,
     );
     let val0_sk = ml_dsa_65::PrivateKey::try_from_bytes(*validators[0].raw_sk_bytes()).unwrap();
+    let val1_sk = ml_dsa_65::PrivateKey::try_from_bytes(*validators[1].raw_sk_bytes()).unwrap();
+    // Mint Gas for `caller`, `val0_acct`, and `val1_acct`:
+    assert!(http_call(
+        edge,
+        "/chain/tx",
+        &cbor2::to_canonical_vec(&sign_tx(
+            1,
+            Tx::BurnQtnForGas {
+                recipient: caller,
+                gas_amount: 100,
+                max_burn_uqtn: 5_000_000,
+            }
+        ))
+        .unwrap()
+    )
+    .is_some());
     assert!(http_call(
         edge,
         "/chain/tx",
@@ -858,6 +877,60 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
             val0_acct,
             "holder",
             1,
+            Tx::BurnQtnForGas {
+                recipient: val0_acct,
+                gas_amount: 10,
+                max_burn_uqtn: 5_000_000,
+            },
+            Some(&val0_sk),
+            None,
+        ))
+        .unwrap()
+    )
+    .is_some());
+    assert!(http_call(
+        edge,
+        "/chain/tx",
+        &cbor2::to_canonical_vec(&sign_passkey_tx_for_chain(
+            LIVE_CHAIN,
+            val1_acct,
+            "holder",
+            1,
+            Tx::BurnQtnForGas {
+                recipient: val1_acct,
+                gas_amount: 10,
+                max_burn_uqtn: 5_000_000,
+            },
+            Some(&val1_sk),
+            None,
+        ))
+        .unwrap()
+    )
+    .is_some());
+    wait_for(Box::new(|| {
+        rpc.iter()
+            .all(|a| {
+                let c_ok = http_call(a, &format!("/rpc/account/{caller}"), &[]).is_some_and(|b| {
+                    serde_json::from_slice::<serde_json::Value>(&b).unwrap()["tx_nonce"] == 1
+                });
+                let v0_ok = http_call(a, &format!("/rpc/account/{val0_acct}"), &[]).is_some_and(|b| {
+                    serde_json::from_slice::<serde_json::Value>(&b).unwrap()["tx_nonce"] == 1
+                });
+                let v1_ok = http_call(a, &format!("/rpc/account/{val1_acct}"), &[]).is_some_and(|b| {
+                    serde_json::from_slice::<serde_json::Value>(&b).unwrap()["tx_nonce"] == 1
+                });
+                c_ok && v0_ok && v1_ok
+            })
+            .then_some(())
+    }));
+    assert!(http_call(
+        edge,
+        "/chain/tx",
+        &cbor2::to_canonical_vec(&sign_passkey_tx_for_chain(
+            LIVE_CHAIN,
+            val0_acct,
+            "holder",
+            2,
             Tx::SubmitBeaconSeed {
                 beacon_round: 1,
                 ciphertext: honest_val0_ct,
@@ -879,35 +952,17 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
     assert!(http_call(
         edge,
         "/chain/tx",
-        &cbor2::to_canonical_vec(&sign_tx(
-            1,
-            Tx::BurnQtnForGas {
-                recipient: caller,
-                gas_amount: 100,
-                max_burn_uqtn: 5_000_000,
-            }
-        ))
-        .unwrap()
-    )
-    .is_some());
-    wait_for(Box::new(|| {
-        rpc.iter()
-            .all(|a| {
-                http_call(a, &format!("/rpc/account/{caller}"), &[]).is_some_and(|b| {
-                    serde_json::from_slice::<serde_json::Value>(&b).unwrap()["tx_nonce"] == 1
-                })
-            })
-            .then_some(())
-    }));
-    assert!(http_call(
-        edge,
-        "/chain/tx",
-        &cbor2::to_canonical_vec(&sign_tx(
+        &cbor2::to_canonical_vec(&sign_passkey_tx_for_chain(
+            LIVE_CHAIN,
+            val1_acct,
+            "holder",
             2,
             Tx::SubmitBeaconSeed {
                 beacon_round: 1,
                 ciphertext: garbage_ct,
-            }
+            },
+            Some(&val1_sk),
+            None,
         ))
         .unwrap()
     )
@@ -915,14 +970,15 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
     wait_for(Box::new(|| {
         rpc.iter()
             .all(|a| {
-                let c_ok = http_call(a, &format!("/rpc/account/{caller}"), &[]).is_some_and(|b| {
-                    serde_json::from_slice::<serde_json::Value>(&b).unwrap()["tx_nonce"] == 2
-                });
-                let v_ok =
+                let v0_ok =
                     http_call(a, &format!("/rpc/account/{val0_acct}"), &[]).is_some_and(|b| {
-                        serde_json::from_slice::<serde_json::Value>(&b).unwrap()["tx_nonce"] == 1
+                        serde_json::from_slice::<serde_json::Value>(&b).unwrap()["tx_nonce"] == 2
                     });
-                c_ok && v_ok
+                let v1_ok =
+                    http_call(a, &format!("/rpc/account/{val1_acct}"), &[]).is_some_and(|b| {
+                        serde_json::from_slice::<serde_json::Value>(&b).unwrap()["tx_nonce"] == 2
+                    });
+                v0_ok && v1_ok
             })
             .then_some(())
     }));
@@ -970,7 +1026,7 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
     let (tpk, tsk) = generate_transport_keypair(&mut rng);
     let user_order = GatewayOrder {
         request: sign_tx(
-            3,
+            2,
             Tx::CallAppVaultDerive {
                 identity_suffix: "live-e2e".into(),
                 ciphertext: user_ct.clone(),
@@ -1302,18 +1358,18 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
         panic!("expected proven StrongBeaconRecord round 1");
     };
     assert_eq!(hex::encode(*strong_beacon.beacon_output), sb_hex);
-    assert_eq!(strong_beacon.slashed_contributors, vec![caller]);
+    assert_eq!(strong_beacon.slashed_contributors, vec![val1_acct]);
 
-    let caller_bond_after: u64 = serde_json::from_slice::<serde_json::Value>(
-        &http_call(&rpc[0], &format!("/rpc/account/{caller}"), &[]).unwrap(),
+    let val1_bond_after: u64 = serde_json::from_slice::<serde_json::Value>(
+        &http_call(&rpc[0], &format!("/rpc/account/{val1_acct}"), &[]).unwrap(),
     )
     .unwrap()["locked_bond_uqtn"]
         .as_u64()
         .unwrap();
     assert_eq!(
-        caller_bond_after,
-        caller_bond_before - caller_bond_before / 100,
-        "garbage ciphertext contributor must be slashed 1% (100 bps) on-chain"
+        val1_bond_after,
+        val1_bond_before - val1_bond_before / 100,
+        "garbage ciphertext validator must be slashed 1% (100 bps) on-chain"
     );
 
     let Reply::Status {

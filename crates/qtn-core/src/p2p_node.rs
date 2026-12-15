@@ -36,21 +36,22 @@
 
 use crate::dkg::{PqKeyTranscript, ReplicaState};
 use crate::bitsliced_mpc::{
-    compute_peer_online_session_id, identify_culprits_from_dispute_packets,
-    run_replica_peer_online_sign, run_replica_peer_presig_ceremony, PeerMpcEndpoint,
-    PeerStreamMailbox, ReplicaOnlineSignOutcome, WireReplicaSlotDisputePacket,
+    compute_peer_online_session_id, run_replica_peer_online_sign, run_replica_peer_presig_ceremony,
+    PeerMpcEndpoint, PeerStreamMailbox, ReplicaOnlineSignOutcome, WireReplicaSlotDisputePacket,
     WireSlotAcceptPermit,
 };
+use std::fs;
+use std::path::Path;
+use crate::mp12_mpc::{
+    InteractiveObliviousSampleG, ObliviousSampleGStepOut, VetKdSampleGRoundMsg,
+};
 use crate::pq_vetkd::{
-    aggregate_encrypted_vetkd_shares, combine_vetkd_delta_z_shares,
-    compute_sample_g_transcript_digest, hash_identity_to_syndrome_mp12,
-    replica_derive_encrypted_vetkd_share_with_delta,
-    replica_prove_standalone_vetkd_share_with_delta, replica_sample_g_begin,
-    replica_sample_g_check, replica_sample_g_open_delta, unpack_poly_vec_mp12_30,
+    aggregate_encrypted_vetkd_shares, client_recover_and_verify_identity_key,
+    hash_identity_to_syndrome_mp12, replica_derive_encrypted_vetkd_share_with_delta,
+    replica_prove_standalone_vetkd_share_with_delta, unpack_poly_vec_mp12_30,
     verify_replica_vetkd_share_proof_with_delta, AggregatedEncryptedVetKdShare,
-    PqTransportPublicKey, PqVetKdCiphertext, ReplicaEncryptedVetKdShare,
-    ReplicaSampleGSessionState, ReplicaVetKdShare, VetKdIbeMasterPublicKeyV3,
-    VetKdSampleGCheckEval, VetKdSampleGDealPacket, MP12_N, VETKD_DELTA_Z_PACKED_BYTES,
+    PqTransportPublicKey, PqTransportSecretKey, PqVetKdCiphertext, ReplicaEncryptedVetKdShare,
+    ReplicaVetKdShare, VetKdIbeMasterPublicKeyV3, MP12_N, VETKD_DELTA_Z_PACKED_BYTES,
     VETKD_GADGET_DIGITS, VETKD_K_MP12, VETKD_M1_MP12,
 };
 use crate::ring::{os_seeded_rng, w1_decode, Poly, L, PK_BYTES, Q, SIG_BYTES, W1_BYTES};
@@ -1044,19 +1045,12 @@ pub enum P2pRpcRequest {
         #[cbor(key = 10)]
         signer_set: Vec<NodeId>,
     },
-    VetKdSampleGCheck {
+    /// Advances an active Oblivious Active-Secure `SampleG` session by one round (`R2-VK-01`, `V03`).
+    VetKdSampleGStep {
         #[cbor(key = 14)]
         session_id: u64,
-        #[cbor(key = 27)]
-        transcript_digest: ByteArray<32>,
-        #[cbor(key = 28)]
-        incoming_packets: Vec<VetKdSampleGDealPacket>,
-    },
-    VetKdSampleGOpenDelta {
-        #[cbor(key = 14)]
-        session_id: u64,
-        #[cbor(key = 29)]
-        all_checks: Vec<VetKdSampleGCheckEval>,
+        #[cbor(key = 31)]
+        incoming: Vec<VetKdSampleGRoundMsg>,
     },
     DeriveEncryptedVetKdShare {
         #[cbor(key = 14)]
@@ -1130,13 +1124,16 @@ pub enum P2pRpcResponse {
     ThresholdSigShare(WireSigShareBundle),
     DisputedSlotMask(WireSlotMaskOpening),
     PairwiseSlotMasks(WirePairwiseMaskOpening),
-    VetKdSampleGDeals {
+    VetKdSampleGRound {
         mpk_digest: ByteArray<32>,
         epoch: u64,
-        packets: Vec<VetKdSampleGDealPacket>,
+        msg: VetKdSampleGRoundMsg,
     },
-    VetKdSampleGChecked(VetKdSampleGCheckEval),
-    VetKdSampleGDeltaShare(ByteBuf),
+    VetKdSampleGDone {
+        delta_z_packed: ByteBuf,
+        delta_z_digest: ByteArray<32>,
+        final_transcript_digest: ByteArray<32>,
+    },
     VetKdEncryptedShare(ReplicaEncryptedVetKdShare),
     PeerMpcEndpointInfo(PeerMpcEndpoint),
     PresigBundlePublicReady(WirePublicBundle),
@@ -2204,6 +2201,79 @@ impl ReplicaTransportIdentity {
             kem_dk_bytes,
         })
     }
+
+    /// Loads or stably creates a `0o600` persisted [`ReplicaTransportIdentity`] adjacent to a
+    /// replica's WAL path so restarting a replica preserves its transport keys (`R2-TS-06`).
+    pub fn load_or_create_for_wal(wal_path: &Path) -> Result<Self, String> {
+        let id_path = wal_path.with_extension("transport_id.cbor");
+        if id_path.exists() {
+            let raw = fs::read(&id_path)
+                .map_err(|e| format!("read replica transport identity {}: {e}", id_path.display()))?;
+            let repr: PersistedTransportIdentity = cbor2::from_slice(&raw)
+                .map_err(|e| format!("decode replica transport identity {}: {e}", id_path.display()))?;
+            return Ok(Self {
+                auth_pk_bytes: repr.auth_pk.into_array(),
+                auth_sk_bytes: repr.auth_sk.into_array(),
+                kem_ek_bytes: repr.kem_ek.into_array(),
+                kem_dk_bytes: repr.kem_dk.into_array(),
+            });
+        }
+        let fresh = Self::generate()?;
+        let repr = PersistedTransportIdentity {
+            auth_pk: ByteArray::new(fresh.auth_pk_bytes),
+            auth_sk: ByteArray::new(fresh.auth_sk_bytes),
+            kem_ek: ByteArray::new(fresh.kem_ek_bytes),
+            kem_dk: ByteArray::new(fresh.kem_dk_bytes),
+        };
+        let bytes = cbor2::to_canonical_vec(&repr).map_err(|e| e.to_string())?;
+        if let Some(parent) = id_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("create transport id dir: {e}"))?;
+        }
+        let tmp_path = id_path.with_extension("transport_id.cbor.tmp");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut f = fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&tmp_path)
+                .map_err(|e| format!("create tmp transport id {}: {e}", tmp_path.display()))?;
+            f.write_all(&bytes)
+                .map_err(|e| format!("write tmp transport id: {e}"))?;
+            f.sync_all()
+                .map_err(|e| format!("sync tmp transport id: {e}"))?;
+        }
+        #[cfg(not(unix))]
+        {
+            let mut f = fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&tmp_path)
+                .map_err(|e| format!("create tmp transport id {}: {e}", tmp_path.display()))?;
+            f.write_all(&bytes)
+                .map_err(|e| format!("write tmp transport id: {e}"))?;
+            f.sync_all()
+                .map_err(|e| format!("sync tmp transport id: {e}"))?;
+        }
+        fs::rename(&tmp_path, &id_path)
+            .map_err(|e| format!("rename transport id {}: {e}", id_path.display()))?;
+        Ok(fresh)
+    }
+}
+
+#[derive(Cbor)]
+struct PersistedTransportIdentity {
+    #[cbor(key = 1)]
+    auth_pk: ByteArray<PK_BYTES>,
+    #[cbor(key = 2)]
+    auth_sk: ByteArray<{ ml_dsa_65::SK_LEN }>,
+    #[cbor(key = 3)]
+    kem_ek: ByteArray<ML_KEM_768_EK_BYTES>,
+    #[cbor(key = 4)]
+    kem_dk: ByteArray<ML_KEM_768_DK_BYTES>,
 }
 
 struct ReplicaVault {
@@ -2221,7 +2291,7 @@ struct ReplicaVault {
     test_poison_slot0_delta: Option<i32>,
     nonce_vault: BTreeMap<u64, ReplicaNonceBundleShare>,
     active_slot_session: Option<ActiveSlotSession>,
-    active_sample_g_sessions: BTreeMap<u64, ReplicaSampleGSessionState>,
+    active_sample_g_sessions: BTreeMap<u64, InteractiveObliviousSampleG>,
     consumed_bundle_ids: BTreeSet<u64>,
     consumed_vetkd_sessions: BTreeSet<u64>,
     consumed_vetkd_slots: BTreeSet<(u64, u64)>,
@@ -2302,7 +2372,12 @@ pub fn try_spawn_replica_tcp_daemon_on(
     coordinator_pk_bytes: [u8; PK_BYTES],
     tombstone_wal_path: Option<PathBuf>,
 ) -> Result<(SocketAddr, [u8; PK_BYTES]), String> {
-    let identity = ReplicaTransportIdentity::generate()?;
+    // `R2-TS-06`: When backed by a WAL path, load or stably persist the replica's transport
+    // identity (`0o600`) so restarts preserve its pinned transport key and cleanly rejoin.
+    let identity = match tombstone_wal_path.as_deref() {
+        Some(wal) => ReplicaTransportIdentity::load_or_create_for_wal(wal)?,
+        None => ReplicaTransportIdentity::generate()?,
+    };
     try_spawn_replica_tcp_daemon_with_identity_on(
         bind_addr,
         transcript,
@@ -3195,6 +3270,9 @@ fn try_spawn_replica_tcp_daemon_inner(
                                 "SECURITY_ABORT: duplicate vetKD session_id {} rejected",
                                 session_id
                             ))
+                        } else if v.active_sample_g_sessions.len() >= 8 {
+                            // `V10`: Reject busy BEFORE writing WAL tombstones or evicting live sessions!
+                            P2pRpcResponse::Error("WORKER_VETKD_BUSY: active SampleG cap reached".into())
                         } else if v.consumed_vetkd_sessions.len() >= MAX_VETKD_DERIVATIONS_PER_KEY {
                             P2pRpcResponse::Error(format!(
                                 "VETKD_QUERY_CAP_REACHED: {} derivations served under this vetKD key share; rotate the master key",
@@ -3206,9 +3284,7 @@ fn try_spawn_replica_tcp_daemon_inner(
                                     "SECURITY_ABORT: duplicate vetKD physical perturbation slot ({}, {}) rejected",
                                     vet_sh.epoch, slot_id
                                 ))
-                            } else if vet_sh.available_perturbation_slots() == 0
-                                && !vet_sh.perturbation_pool.contains_key(&slot_id)
-                            {
+                            } else if !vet_sh.has_available_slot(slot_id) {
                                 P2pRpcResponse::Error(format!(
                                     "VETKD_PERTURBATION_POOL_EXHAUSTED: slot_id={} unavailable",
                                     slot_id
@@ -3228,28 +3304,30 @@ fn try_spawn_replica_tcp_daemon_inner(
                                 }
                                 v.consumed_vetkd_slots.insert((vet_sh.epoch, slot_id));
                                 v.consumed_vetkd_sessions.insert(session_id);
-                                match replica_sample_g_begin(
+                                let peer_pks = if signer_set
+                                    .iter()
+                                    .all(|id| v.pinned_peer_auth_pks.contains_key(id))
+                                {
+                                    Some(v.pinned_peer_auth_pks.clone())
+                                } else {
+                                    None
+                                };
+                                match InteractiveObliviousSampleG::start(
                                     &vet_sh,
                                     &signer_set,
                                     session_id,
                                     slot_id,
                                     &enforced_scope,
                                     &enforced_identity,
-                                    &mut v.rng,
+                                    Some(v.node_auth_sk_bytes),
+                                    peer_pks,
                                 ) {
-                                    Ok((st, pkts_map)) => {
-                                        if v.active_sample_g_sessions.len() >= 64 {
-                                            if let Some(oldest) =
-                                                v.active_sample_g_sessions.keys().next().copied()
-                                            {
-                                                v.active_sample_g_sessions.remove(&oldest);
-                                            }
-                                        }
+                                    Ok((st, round0_msg)) => {
                                         v.active_sample_g_sessions.insert(session_id, st);
-                                        P2pRpcResponse::VetKdSampleGDeals {
+                                        P2pRpcResponse::VetKdSampleGRound {
                                             mpk_digest: vet_sh.mpk.mpk_digest,
                                             epoch: vet_sh.epoch,
-                                            packets: pkts_map.into_values().collect(),
+                                            msg: round0_msg,
                                         }
                                     }
                                     Err(e) => P2pRpcResponse::Error(e),
@@ -3259,10 +3337,9 @@ fn try_spawn_replica_tcp_daemon_inner(
                             P2pRpcResponse::Error("PQ-vetKD share not provisioned on replica".into())
                         }
                     }
-                    P2pRpcRequest::VetKdSampleGCheck {
+                    P2pRpcRequest::VetKdSampleGStep {
                         session_id,
-                        transcript_digest,
-                        incoming_packets,
+                        incoming,
                     } => {
                         let mut v = vault_ref.lock().unwrap();
                         let Some(vet_sh) = v.vetkd_share.clone() else {
@@ -3281,44 +3358,30 @@ fn try_spawn_replica_tcp_daemon_inner(
                             );
                             return;
                         };
-                        let map: BTreeMap<NodeId, VetKdSampleGDealPacket> = incoming_packets
-                            .into_iter()
-                            .map(|p| (p.dealer_id, p))
-                            .collect();
-                        match replica_sample_g_check(&vet_sh, st, &transcript_digest, &map) {
-                            Ok(ev) => P2pRpcResponse::VetKdSampleGChecked(ev),
+                        match st.step(incoming) {
+                            Ok(ObliviousSampleGStepOut::NextRound(msg)) => {
+                                P2pRpcResponse::VetKdSampleGRound {
+                                    mpk_digest: vet_sh.mpk.mpk_digest,
+                                    epoch: vet_sh.epoch,
+                                    msg,
+                                }
+                            }
+                            Ok(ObliviousSampleGStepOut::Done {
+                                delta_z_packed,
+                                delta_z_digest,
+                                final_transcript_digest,
+                            }) => {
+                                v.active_sample_g_sessions.remove(&session_id);
+                                P2pRpcResponse::VetKdSampleGDone {
+                                    delta_z_packed: ByteBuf::from(delta_z_packed),
+                                    delta_z_digest: ByteArray::new(delta_z_digest),
+                                    final_transcript_digest: ByteArray::new(final_transcript_digest),
+                                }
+                            }
                             Err(e) => {
                                 v.active_sample_g_sessions.remove(&session_id);
                                 P2pRpcResponse::Error(e)
                             }
-                        }
-                    }
-                    P2pRpcRequest::VetKdSampleGOpenDelta {
-                        session_id,
-                        all_checks,
-                    } => {
-                        let mut v = vault_ref.lock().unwrap();
-                        let Some(vet_sh) = v.vetkd_share.clone() else {
-                            let _ = send_frame(
-                                &mut stream,
-                                &P2pRpcResponse::Error(
-                                    "PQ-vetKD share not provisioned on replica".into(),
-                                ),
-                            );
-                            return;
-                        };
-                        let Some(st) = v.active_sample_g_sessions.remove(&session_id) else {
-                            let _ = send_frame(
-                                &mut stream,
-                                &P2pRpcResponse::Error("UNKNOWN_SAMPLEG_SESSION".into()),
-                            );
-                            return;
-                        };
-                        match replica_sample_g_open_delta(&vet_sh, st, &all_checks) {
-                            Ok(delta_i) => {
-                                P2pRpcResponse::VetKdSampleGDeltaShare(ByteBuf::from(delta_i))
-                            }
-                            Err(e) => P2pRpcResponse::Error(e),
                         }
                     }
                     P2pRpcRequest::DeriveEncryptedVetKdShare {
@@ -3880,7 +3943,10 @@ pub fn choose_live_signers(
     Some(chosen)
 }
 
-/// Maximum unattributed threshold signing dispute anomalies tolerated before aborting (`TS-07`).
+/// Half-life for decaying per-signer unattributed dispute suspicion scores (`R2-TS-03`).
+pub const UNATTRIBUTED_SUSPICION_HALF_LIFE: Duration = Duration::from_secs(60);
+/// Legacy constant retained for API compatibility; unattributed disputes NEVER permanently brick
+/// CA/CRL signing (`R2-TS-03`), instead feeding decaying per-signer suspicion + rotation.
 pub const MAX_UNATTRIBUTED_SIGNING_DISPUTES: u64 = 4;
 
 pub struct NetworkedP2pCluster {
@@ -3900,6 +3966,8 @@ pub struct NetworkedP2pCluster {
     /// Recorded `(culprit_id, bundle_id, disputed_slot)` evidence tuples for slashing / audit (`TS-07`).
     faulty_signing_shares: Mutex<Vec<(NodeId, u64, u32)>>,
     unattributed_dispute_count: AtomicU64,
+    /// Decaying per-signer suspicion scores from unattributed disputes (`R2-TS-03`, never globally aborts).
+    unattributed_suspicion: Mutex<BTreeMap<NodeId, (u32, Instant)>>,
     /// Replicas whose last RPC failed at the transport level, with the time of that failure.
     /// Off-consensus liveness hints for signer selection and provisioning only.
     suspected_down: Mutex<BTreeMap<NodeId, Instant>>,
@@ -3935,6 +4003,7 @@ impl NetworkedP2pCluster {
             quarantined_byzantine_replicas: Mutex::new(BTreeSet::new()),
             faulty_signing_shares: Mutex::new(Vec::new()),
             unattributed_dispute_count: AtomicU64::new(0),
+            unattributed_suspicion: Mutex::new(BTreeMap::new()),
             suspected_down: Mutex::new(BTreeMap::new()),
             owned_local_daemons,
         }
@@ -4034,18 +4103,67 @@ impl NetworkedP2pCluster {
         )
     }
 
-    /// Increments and rate-limits unattributed threshold signing dispute anomalies (`TS-07`).
+    /// Records an unattributed threshold signing dispute with decaying per-signer suspicion scores
+    /// (`R2-TS-03`): NEVER triggers a permanent global `SECURITY_ABORT` kill-switch that could
+    /// halt CA/CRL issuance; instead increments decaying suspicion for participants so future
+    /// signer-set selection rotates away from suspect replicas.
     pub fn note_unattributed_signing_dispute(&self) -> Result<u64, String> {
         let count = self
             .unattributed_dispute_count
             .fetch_add(1, Ordering::AcqRel)
             + 1;
-        if count > MAX_UNATTRIBUTED_SIGNING_DISPUTES {
-            return Err(format!(
-                "SECURITY_ABORT: unattributed threshold signing dispute cap ({MAX_UNATTRIBUTED_SIGNING_DISPUTES}) exceeded ({count})"
-            ));
-        }
         Ok(count)
+    }
+
+    /// Increments decaying suspicion scores for `participants` involved in an unattributed dispute
+    /// or missing/incomplete evidence round (`R2-TS-03`, `S04`).
+    pub fn note_unattributed_signing_dispute_for(&self, participants: &[NodeId]) -> u64 {
+        let count = self
+            .unattributed_dispute_count
+            .fetch_add(1, Ordering::AcqRel)
+            + 1;
+        let now = Instant::now();
+        let mut scores = self
+            .unattributed_suspicion
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for &id in participants {
+            let entry = scores.entry(id).or_insert((0, now));
+            let elapsed_halves =
+                (now.duration_since(entry.1).as_secs() / UNATTRIBUTED_SUSPICION_HALF_LIFE.as_secs())
+                    .min(31) as u32;
+            let decayed = entry.0 >> elapsed_halves;
+            *entry = (decayed.saturating_add(2), now);
+        }
+        count
+    }
+
+    /// Returns current decaying suspicion score for `node_id` (`R2-TS-03`).
+    pub fn unattributed_suspicion_score(&self, node_id: NodeId) -> u32 {
+        let now = Instant::now();
+        let scores = self
+            .unattributed_suspicion
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(&(score, since)) = scores.get(&node_id) else {
+            return 0;
+        };
+        let elapsed_halves =
+            (now.duration_since(since).as_secs() / UNATTRIBUTED_SUSPICION_HALF_LIFE.as_secs())
+                .min(31) as u32;
+        score >> elapsed_halves
+    }
+
+    /// Marks `node_ids` temporarily suspected (TTL-bounded, NOT permanently quarantined, `S04`).
+    pub fn mark_temporarily_suspected(&self, node_ids: &[NodeId]) {
+        let now = Instant::now();
+        let mut down = self
+            .suspected_down
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for &id in node_ids {
+            down.insert(id, now);
+        }
     }
 
     fn alloc_vetkd_perturb_slot(&self) -> u64 {
@@ -4606,16 +4724,37 @@ impl NetworkedP2pCluster {
         ciphertext: Option<&PqVetKdCiphertext>,
         tpk: &PqTransportPublicKey,
     ) -> Result<AggregatedEncryptedVetKdShare, ReplicaRoundError> {
+        self.request_vetkd_aggregated_share_at_slot_optional_ct_verified(
+            session_id,
+            slot_id,
+            enforced_scope,
+            enforced_identity,
+            signer_set,
+            ciphertext,
+            tpk,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn request_vetkd_aggregated_share_at_slot_optional_ct_verified(
+        &self,
+        session_id: u64,
+        slot_id: u64,
+        enforced_scope: &str,
+        enforced_identity: &str,
+        signer_set: &[NodeId],
+        ciphertext: Option<&PqVetKdCiphertext>,
+        tpk: &PqTransportPublicKey,
+        verify_tsk: Option<&PqTransportSecretKey>,
+    ) -> Result<AggregatedEncryptedVetKdShare, ReplicaRoundError> {
         let mut sorted_set = signer_set.to_vec();
         sorted_set.sort_unstable();
         let targets = self.round_targets(&sorted_set)?;
         let verifier_cfg = self.vetkd_verifier_anchor.lock().unwrap().clone();
-        // 1. Run 3-step Distributed Secret `SampleG` across `targets` (`VK-01`):
-        let mut all_packets = Vec::with_capacity(sorted_set.len() * sorted_set.len());
-        let mut inbox: BTreeMap<NodeId, Vec<VetKdSampleGDealPacket>> =
-            sorted_set.iter().map(|&id| (id, Vec::new())).collect();
-        let mut sample_g_mpk_epoch: Option<([u8; 32], u64)> = None;
 
+        // 1. Run Oblivious Active-Secure `SampleG` across `targets` (`R2-VK-01`, `V03`):
+        let mut sample_g_mpk_epoch: Option<([u8; 32], u64)> = None;
         let begin_outcomes: Vec<_> = targets
             .iter()
             .map(|&(expected_id, addr)| {
@@ -4635,18 +4774,12 @@ impl NetworkedP2pCluster {
                     Err(RpcCallError::Local(e)) => RpcOutcome::LocalFailure(e),
                     Err(RpcCallError::Transport(_)) => RpcOutcome::Unreachable,
                     Err(RpcCallError::Protocol(_)) => RpcOutcome::InvalidResponse,
-                    Ok(P2pRpcResponse::VetKdSampleGDeals {
+                    Ok(P2pRpcResponse::VetKdSampleGRound {
                         mpk_digest,
                         epoch,
-                        packets,
-                    }) => {
-                        if packets.len() != sorted_set.len()
-                            || packets.iter().any(|p| p.dealer_id != expected_id)
-                        {
-                            RpcOutcome::InvalidResponse
-                        } else {
-                            RpcOutcome::Answered((*mpk_digest, epoch, packets))
-                        }
+                        msg,
+                    }) if msg.sender_id == expected_id => {
+                        RpcOutcome::Answered((*mpk_digest, epoch, msg))
                     }
                     Ok(P2pRpcResponse::Error(e)) => RpcOutcome::Refused(e),
                     Ok(_) => RpcOutcome::InvalidResponse,
@@ -4654,8 +4787,9 @@ impl NetworkedP2pCluster {
                 (expected_id, outcome)
             })
             .collect();
-        let deal_batches = self.settle_round(begin_outcomes)?;
-        for (mpk_d, ep, pkts) in deal_batches {
+        let begin_msgs = self.settle_round(begin_outcomes)?;
+        let mut current_msgs: Vec<VetKdSampleGRoundMsg> = Vec::with_capacity(targets.len());
+        for (mpk_d, ep, msg) in begin_msgs {
             if let Some((prev_d, prev_ep)) = sample_g_mpk_epoch {
                 if prev_d != mpk_d || prev_ep != ep {
                     return Err(ReplicaRoundError::fatal(
@@ -4665,96 +4799,85 @@ impl NetworkedP2pCluster {
             } else {
                 sample_g_mpk_epoch = Some((mpk_d, ep));
             }
-            for pkt in pkts {
-                let Some(dst) = inbox.get_mut(&pkt.receiver_id) else {
-                    return Err(ReplicaRoundError::fatal(
-                        "VETKD_SAMPLEG_UNKNOWN_RECEIVER".into(),
-                    ));
-                };
-                all_packets.push(pkt.clone());
-                dst.push(pkt);
-            }
+            current_msgs.push(msg);
         }
-        let (mpk_d, ep) = sample_g_mpk_epoch.ok_or_else(|| {
-            ReplicaRoundError::fatal("EMPTY_VETKD_SAMPLEG_DEAL_BATCH".into())
-        })?;
-        let fs_digest = compute_sample_g_transcript_digest(
-            &mpk_d,
-            ep,
-            session_id,
-            slot_id,
-            &sorted_set,
-            enforced_scope,
-            enforced_identity,
-            &all_packets,
-        )
-        .map_err(ReplicaRoundError::fatal)?;
 
-        let check_outcomes: Vec<_> = targets
-            .iter()
-            .map(|&(expected_id, addr)| {
-                let req = P2pRpcRequest::VetKdSampleGCheck {
-                    session_id,
-                    transcript_digest: ByteArray::new(fs_digest),
-                    incoming_packets: inbox.remove(&expected_id).unwrap_or_default(),
-                };
-                let outcome = match call_p2p_rpc_classified(
-                    addr,
-                    &self.coordinator_sk_bytes,
-                    self.alloc_nonce(),
-                    &req,
-                ) {
-                    Err(RpcCallError::Local(e)) => RpcOutcome::LocalFailure(e),
-                    Err(RpcCallError::Transport(_)) => RpcOutcome::Unreachable,
-                    Err(RpcCallError::Protocol(_)) => RpcOutcome::InvalidResponse,
-                    Ok(P2pRpcResponse::VetKdSampleGChecked(ev)) if ev.node_id == expected_id => {
-                        RpcOutcome::Answered(ev)
+        let delta_z_packed = loop {
+            enum StepReply {
+                Next(VetKdSampleGRoundMsg),
+                Done(Vec<u8>, [u8; 32]),
+            }
+            let step_outcomes: Vec<_> = targets
+                .iter()
+                .map(|&(expected_id, addr)| {
+                    let req = P2pRpcRequest::VetKdSampleGStep {
+                        session_id,
+                        incoming: current_msgs.clone(),
+                    };
+                    let outcome = match call_p2p_rpc_classified(
+                        addr,
+                        &self.coordinator_sk_bytes,
+                        self.alloc_nonce(),
+                        &req,
+                    ) {
+                        Err(RpcCallError::Local(e)) => RpcOutcome::LocalFailure(e),
+                        Err(RpcCallError::Transport(_)) => RpcOutcome::Unreachable,
+                        Err(RpcCallError::Protocol(_)) => RpcOutcome::InvalidResponse,
+                        Ok(P2pRpcResponse::VetKdSampleGRound { msg, .. })
+                            if msg.sender_id == expected_id =>
+                        {
+                            RpcOutcome::Answered(StepReply::Next(msg))
+                        }
+                        Ok(P2pRpcResponse::VetKdSampleGDone {
+                            delta_z_packed,
+                            delta_z_digest,
+                            ..
+                        }) if delta_z_packed.len() == VETKD_DELTA_Z_PACKED_BYTES => {
+                            RpcOutcome::Answered(StepReply::Done(
+                                delta_z_packed.into_vec(),
+                                *delta_z_digest,
+                            ))
+                        }
+                        Ok(P2pRpcResponse::Error(e)) => RpcOutcome::Refused(e),
+                        Ok(_) => RpcOutcome::InvalidResponse,
+                    };
+                    (expected_id, outcome)
+                })
+                .collect();
+            let replies = self.settle_round(step_outcomes)?;
+            let mut next_msgs = Vec::new();
+            let mut agreed_done: Option<(Vec<u8>, [u8; 32])> = None;
+            for rep in replies {
+                match rep {
+                    StepReply::Next(m) => next_msgs.push(m),
+                    StepReply::Done(dz, dig) => {
+                        if let Some((ref prev_dz, prev_dig)) = agreed_done {
+                            if prev_dig != dig || prev_dz != &dz {
+                                return Err(ReplicaRoundError::fatal(
+                                    "VETKD_OBLIVIOUS_SAMPLEG_DELTA_DISAGREEMENT".into(),
+                                ));
+                            }
+                        } else {
+                            agreed_done = Some((dz, dig));
+                        }
                     }
-                    Ok(P2pRpcResponse::Error(e)) => RpcOutcome::Refused(e),
-                    Ok(_) => RpcOutcome::InvalidResponse,
-                };
-                (expected_id, outcome)
-            })
-            .collect();
-        let all_checks = self.settle_round(check_outcomes)?;
-
-        let open_outcomes: Vec<_> = targets
-            .iter()
-            .map(|&(expected_id, addr)| {
-                let req = P2pRpcRequest::VetKdSampleGOpenDelta {
-                    session_id,
-                    all_checks: all_checks.clone(),
-                };
-                let outcome = match call_p2p_rpc_classified(
-                    addr,
-                    &self.coordinator_sk_bytes,
-                    self.alloc_nonce(),
-                    &req,
-                ) {
-                    Err(RpcCallError::Local(e)) => RpcOutcome::LocalFailure(e),
-                    Err(RpcCallError::Transport(_)) => RpcOutcome::Unreachable,
-                    Err(RpcCallError::Protocol(_)) => RpcOutcome::InvalidResponse,
-                    Ok(P2pRpcResponse::VetKdSampleGDeltaShare(d))
-                        if d.len() == VETKD_DELTA_Z_PACKED_BYTES =>
-                    {
-                        RpcOutcome::Answered((expected_id, d.into_vec()))
-                    }
-                    Ok(P2pRpcResponse::Error(e)) => RpcOutcome::Refused(e),
-                    Ok(_) => RpcOutcome::InvalidResponse,
-                };
-                (expected_id, outcome)
-            })
-            .collect();
-        let delta_pairs: BTreeMap<NodeId, Vec<u8>> =
-            self.settle_round(open_outcomes)?.into_iter().collect();
-        let (delta_z_packed, _) =
-            combine_vetkd_delta_z_shares(&delta_pairs, &sorted_set)
-                .map_err(ReplicaRoundError::fatal)?;
+                }
+            }
+            if let Some((dz, _)) = agreed_done {
+                if !next_msgs.is_empty() {
+                    return Err(ReplicaRoundError::fatal(
+                        "VETKD_OBLIVIOUS_SAMPLEG_ROUND_DESYNC".into(),
+                    ));
+                }
+                break dz;
+            }
+            current_msgs = next_msgs;
+        };
 
         // 2. Optimistic (`0`-STARK, `< 1.5 ms`/signer) encrypted share derivation (`VK-06`):
         let outcomes = targets
-            .into_iter()
-            .map(|(expected_id, addr)| {
+            .iter()
+            .map(|&(expected_id, addr)| {
                 let req = P2pRpcRequest::DeriveEncryptedVetKdShare {
                     session_id,
                     enforced_scope: enforced_scope.to_string(),
@@ -4804,8 +4927,89 @@ impl NetworkedP2pCluster {
             })
             .collect();
         let shares = self.settle_round(outcomes)?;
-        aggregate_encrypted_vetkd_shares(&shares, sorted_set.len())
-            .map_err(ReplicaRoundError::fatal)
+        let agg = aggregate_encrypted_vetkd_shares(&shares, sorted_set.len())
+            .map_err(ReplicaRoundError::fatal)?;
+
+        // 3. `R2-VK-02`: Whenever caller supplies `verify_tsk` (including all public `tpk_pub`
+        //    `StrongBeacon` and `TimeLockUnixSec` derivations), run the algebraic self-check
+        //    `[A_0 | B] sk_id == H_id` immediately; on mismatch, fall back to dispute-only
+        //    `VetKdExtractShareAir` STARK verification to pinpoint and permanently quarantine the
+        //    poisoning replica(s), letting the caller retry cleanly on an honest quorum!
+        if let (Some(tsk), Some((mpk, ..))) = (verify_tsk, verifier_cfg.as_ref()) {
+            if client_recover_and_verify_identity_key(
+                mpk,
+                tsk,
+                enforced_scope,
+                enforced_identity,
+                &agg,
+            )
+            .is_err()
+            {
+                let dispute_outcomes = targets
+                    .iter()
+                    .map(|&(expected_id, addr)| {
+                        let req = P2pRpcRequest::DeriveEncryptedVetKdShare {
+                            session_id,
+                            enforced_scope: enforced_scope.to_string(),
+                            enforced_identity: enforced_identity.to_string(),
+                            signer_set: sorted_set.clone(),
+                            ciphertext: ciphertext.cloned(),
+                            tpk: tpk.clone(),
+                            slot_id,
+                            delta_z_packed: ByteBuf::from(delta_z_packed.clone()),
+                            prove_dispute_stark: true,
+                        };
+                        let outcome = match call_p2p_rpc_classified(
+                            addr,
+                            &self.coordinator_sk_bytes,
+                            self.alloc_nonce(),
+                            &req,
+                        ) {
+                            Err(RpcCallError::Local(e)) => RpcOutcome::LocalFailure(e),
+                            Err(RpcCallError::Transport(_)) => RpcOutcome::Unreachable,
+                            Err(RpcCallError::Protocol(_)) => RpcOutcome::InvalidResponse,
+                            Ok(P2pRpcResponse::VetKdEncryptedShare(s)) => match self
+                                .check_vetkd_share(
+                                    &s,
+                                    expected_id,
+                                    session_id,
+                                    slot_id,
+                                    &sorted_set,
+                                    enforced_scope,
+                                    enforced_identity,
+                                    tpk,
+                                    &delta_z_packed,
+                                    true,
+                                    verifier_cfg.as_ref(),
+                                ) {
+                                Ok(()) => RpcOutcome::Answered(s),
+                                Err(reason) => {
+                                    self.faulty_vetkd_shares
+                                        .lock()
+                                        .unwrap()
+                                        .push((expected_id, reason));
+                                    RpcOutcome::BadAuthentication
+                                }
+                            },
+                            Ok(P2pRpcResponse::Error(e)) => {
+                                self.faulty_vetkd_shares
+                                    .lock()
+                                    .unwrap()
+                                    .push((expected_id, e.clone()));
+                                RpcOutcome::BadAuthentication
+                            }
+                            Ok(_) => RpcOutcome::BadAuthentication,
+                        };
+                        (expected_id, outcome)
+                    })
+                    .collect();
+                let _ = self.settle_round(dispute_outcomes)?;
+                return Err(ReplicaRoundError::fatal(
+                    "VETKD_OPTIMISTIC_RECOVERY_FAILED_AFTER_DISPUTE_CHECK".into(),
+                ));
+            }
+        }
+        Ok(agg)
     }
 
     /// Checks that a vetKD share answers `(session_id, slot_id)`, carries a valid `ML-DSA-65`
@@ -4942,6 +5146,28 @@ impl NetworkedP2pCluster {
         ciphertext: Option<&PqVetKdCiphertext>,
         tpk: &PqTransportPublicKey,
     ) -> Result<AggregatedEncryptedVetKdShare, String> {
+        self.derive_vetkd_with_live_quorum_optional_ct_verified(
+            session_id,
+            enforced_scope,
+            enforced_identity,
+            threshold,
+            ciphertext,
+            tpk,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn derive_vetkd_with_live_quorum_optional_ct_verified(
+        &self,
+        session_id: u64,
+        enforced_scope: &str,
+        enforced_identity: &str,
+        threshold: usize,
+        ciphertext: Option<&PqVetKdCiphertext>,
+        tpk: &PqTransportPublicKey,
+        verify_tsk: Option<&PqTransportSecretKey>,
+    ) -> Result<AggregatedEncryptedVetKdShare, String> {
         if session_id & VETKD_RETRY_MASK != 0 {
             return Err(format!("vetKD session id {:#x} overlaps the retry bits", session_id));
         }
@@ -4968,13 +5194,16 @@ impl NetworkedP2pCluster {
                 break;
             };
             tried = attempt + 1;
-            match self.request_vetkd_aggregated_share_optional_ct(
+            let slot_id = self.alloc_vetkd_perturb_slot();
+            match self.request_vetkd_aggregated_share_at_slot_optional_ct_verified(
                 session_id | (attempt << VETKD_RETRY_SHIFT),
+                slot_id,
                 enforced_scope,
                 enforced_identity,
                 &signers,
                 ciphertext,
                 tpk,
+                verify_tsk,
             ) {
                 Ok(agg) => return Ok(agg),
                 Err(failure) => {
@@ -5404,7 +5633,8 @@ impl NetworkedP2pCluster {
         {
             let mut disputed_slot = 0usize;
             let mut packets = BTreeMap::new();
-            for r in replies {
+            let mut non_dispute_senders = Vec::new();
+            for (&expected_id, r) in signer_set.iter().zip(replies.into_iter()) {
                 if let RawNodeSignReply::Dispute {
                     disputed_slot: ds,
                     packet,
@@ -5412,9 +5642,11 @@ impl NetworkedP2pCluster {
                 {
                     disputed_slot = ds;
                     packets.insert(packet.node_id, packet);
+                } else {
+                    non_dispute_senders.push(expected_id);
                 }
             }
-            let culprits = identify_culprits_from_dispute_packets(
+            let attribution = crate::bitsliced_mpc::identify_dispute_attribution(
                 transcript,
                 pub_bundle,
                 signer_set,
@@ -5424,9 +5656,20 @@ impl NetworkedP2pCluster {
                 &self.node_auth_pks,
                 &packets,
             );
+            let mut temporary_suspects = attribution.unverified_participants;
+            for id in non_dispute_senders {
+                if !temporary_suspects.contains(&id)
+                    && !attribution.confirmed_culprits.contains(&id)
+                {
+                    temporary_suspects.push(id);
+                }
+            }
+            if !temporary_suspects.is_empty() {
+                self.mark_temporarily_suspected(&temporary_suspects);
+            }
             return Ok(PrivateOnlineSignClusterOutcome::MaliciousShareDetected {
                 disputed_slot,
-                culprits,
+                culprits: attribution.confirmed_culprits,
             });
         }
 
@@ -5959,8 +6202,8 @@ mod tests {
         let byz_listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let byz_addr = byz_listener.local_addr().unwrap();
         thread::spawn(move || {
-            let mut st_opt = None;
-            for _ in 0..4 {
+            let mut st_opt: Option<InteractiveObliviousSampleG> = None;
+            loop {
                 let Some(Ok(mut stream)) = byz_listener.incoming().next() else {
                     break;
                 };
@@ -5974,51 +6217,58 @@ mod tests {
                         enforced_identity,
                         signer_set,
                     } => {
-                        let (st, pkts) = replica_sample_g_begin(
+                        let (st, msg) = InteractiveObliviousSampleG::start(
                             &vs1,
                             &signer_set,
                             session_id,
                             slot_id,
                             &enforced_scope,
                             &enforced_identity,
-                            &mut os_seeded_rng(),
+                            Some(byz_sk_bytes),
+                            None,
                         )
                         .unwrap();
                         st_opt = Some(st);
                         let _ = send_frame(
                             &mut stream,
-                            &P2pRpcResponse::VetKdSampleGDeals {
+                            &P2pRpcResponse::VetKdSampleGRound {
                                 mpk_digest: vs1.mpk.mpk_digest,
                                 epoch: vs1.epoch,
-                                packets: pkts.into_values().collect(),
+                                msg,
                             },
                         );
                     }
-                    P2pRpcRequest::VetKdSampleGCheck {
-                        transcript_digest,
-                        incoming_packets,
-                        ..
-                    } => {
-                        let map: BTreeMap<NodeId, VetKdSampleGDealPacket> = incoming_packets
-                            .into_iter()
-                            .map(|p| (p.dealer_id, p))
-                            .collect();
-                        let ev = replica_sample_g_check(
-                            &vs1,
-                            st_opt.as_mut().unwrap(),
-                            &transcript_digest,
-                            &map,
-                        )
-                        .unwrap();
-                        let _ = send_frame(&mut stream, &P2pRpcResponse::VetKdSampleGChecked(ev));
-                    }
-                    P2pRpcRequest::VetKdSampleGOpenDelta { all_checks, .. } => {
-                        let d = replica_sample_g_open_delta(&vs1, st_opt.take().unwrap(), &all_checks)
-                            .unwrap();
-                        let _ = send_frame(
-                            &mut stream,
-                            &P2pRpcResponse::VetKdSampleGDeltaShare(ByteBuf::from(d)),
-                        );
+                    P2pRpcRequest::VetKdSampleGStep { incoming, .. } => {
+                        let out = st_opt.as_mut().unwrap().step(incoming).unwrap();
+                        match out {
+                            ObliviousSampleGStepOut::NextRound(msg) => {
+                                let _ = send_frame(
+                                    &mut stream,
+                                    &P2pRpcResponse::VetKdSampleGRound {
+                                        mpk_digest: vs1.mpk.mpk_digest,
+                                        epoch: vs1.epoch,
+                                        msg,
+                                    },
+                                );
+                            }
+                            ObliviousSampleGStepOut::Done {
+                                delta_z_packed,
+                                delta_z_digest,
+                                final_transcript_digest,
+                            } => {
+                                st_opt = None;
+                                let _ = send_frame(
+                                    &mut stream,
+                                    &P2pRpcResponse::VetKdSampleGDone {
+                                        delta_z_packed: ByteBuf::from(delta_z_packed),
+                                        delta_z_digest: ByteArray::new(delta_z_digest),
+                                        final_transcript_digest: ByteArray::new(
+                                            final_transcript_digest,
+                                        ),
+                                    },
+                                );
+                            }
+                        }
                     }
                     P2pRpcRequest::DeriveEncryptedVetKdShare {
                         session_id,
@@ -6054,6 +6304,7 @@ mod tests {
                         forged.replica_sig = ByteBuf::from(sig.to_vec());
                         let _ =
                             send_frame(&mut stream, &P2pRpcResponse::VetKdEncryptedShare(forged));
+                        break;
                     }
                     _ => {}
                 }

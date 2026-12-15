@@ -257,7 +257,7 @@ Because ACME JWS verification reads `credentials[active_cred_id]` and `pq_lock` 
   - `POST /acme/acct/{22-b64url}` and `POST /acme/acct/{22-b64url}/orders`
   - ACME `kid`: `{base_url}/acme/acct/{22-b64url}`
 - **Certificate & URI ownership**: `chain.cert_owners` (`serial_be -> AccountId`), `chain.identity_registry` (`identity_uri -> IdentityRegistration`), `cert_id_to_account`, `AcmeOrder.account_id`, and `AcmeAuthz.account_id` all store `AccountId` directly.
-- **`PQ-vetKD` identity binding**: `DeriveVetKdIdentityKey` and `POST /pki/vetkd/derive` bind scoped identities via `VetKdIdentityScope` — `AccountPrivate { owner }` (`"self:{22-char-b64url}"` + `sub_identity`, authorized exclusively by `owner`), `VerifiedDomain { identity_uri }` (`"dacme:{identity_uri}"`, authorized by corroborated DNS / `IdentityRegistry` ownership), `TimeLock { unlock_height }` (`"timelock:{unlock_height}"`, permissionless once `height >= unlock_height`), `TimeLockUnixSec { unlock_unix_secs }` (`"pub:vetkd::timelock_utc:{secs}"`, permissionless once BFT clock reaches `unlock_unix_secs * 1000` and archivable into `NS_BEACON`), and consensus-only `BeaconRound { round }` (`"sys:vetkd::beacon:{round}"`), while retaining legacy `CallAppVaultDerive` (`"{22-char-b64url}:{identity_suffix}"`) compatibility.
+- **`PQ-vetKD` identity binding**: `DeriveVetKdIdentityKey` and `POST /pki/vetkd/derive` bind scoped identities via `VetKdIdentityScope` — `AccountPrivate { owner }` (`"self:{22-char-b64url}"` + `sub_identity`, authorized exclusively by `owner`), `VerifiedDomain { identity_uri }` (`"dacme:{identity_uri}"`, authorized by corroborated DNS / `IdentityRegistry` ownership), `TimeLock { unlock_height }` (`"timelock:{unlock_height}"`, permissionless once `height >= unlock_height`), `TimeLockUnixSec { unlock_unix_secs }` (`"chain:{chain_id}|timelock-utc:{secs}"`, default sub-identity `"public"`, permissionless once BFT clock reaches `unlock_unix_secs * 1000` and archivable write-once into `NS_BEACON`), and consensus-only `BeaconRound { round }` (`"chain:{chain_id}|beacon-round:{round}"`, default sub-identity `"seed"`), while retaining legacy `CallAppVaultDerive` (`"{22-char-b64url}:{identity_suffix}"`) compatibility.
 - **Web2 EAB Sponsors**: Sponsors are standard registered user accounts (`AccountId > u32::MAX`) mapped from EAB `kid -> AccountId` (configured explicitly or derived via `derive_account_id(ML-DSA-65, pk, 0)` on devnet genesis).
 
 ### 5.4 Registration & Mandatory Proof of Possession (PoP)
@@ -325,7 +325,7 @@ sequenceDiagram
 | `QTN-COSE-POP-V5\|` | `RegisterAccount` `COSE_Sign1` PoP `external_aad` |
 | `QTN-ACCT-V6\|` | `AccountState::canonical_hash()` |
 | `QTN-STATE-V8\|<NS>\|` | Unified 17-namespace `QtnStateDb` hashed state keys ([RFC-002](storage-architecture-rfc.md)) |
-| `QTN-RANDAO-SEED-V1\|` / `QTN-RANDAO-REVEAL-V1\|` / `QTN-RANDAO-COMMIT-V1\|` | Validator stateless-seed `RANDAO` derivation & commitment verification |
+| `QTN-RANDAO-SEED-V1\|` / `QTN-RANDAO-SECRET-V1\|` / `QTN-RANDAO-COMMIT-V1\|` | Validator stateless-seed `RANDAO` derivation & commitment verification |
 | `QTN-FAST-BEACON-V1\|` / `QTN-STRONG-BEACON-V1\|` / `QTN-RANDOM-TAPE-V1\|` | Per-block `FastBeacon`, zero-bias `PQ-vetKD` `StrongBeacon`, and `derive_onchain_randomness` |
 | `QTN-VETKD-PUBLIC-TPK-SEED-V1\|` | Deterministic public `RLWE-2048` transport keypair `derive_public_transport_keypair` |
 | `QTN-STATE-ROOT-V8\|` | Standalone state root binding `(leaf_count, merkle_root)` |

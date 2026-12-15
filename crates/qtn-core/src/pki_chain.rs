@@ -539,6 +539,7 @@ impl QuantumTrustPkiBlockchain {
             updated_at_height: 1,
             expires_at_height: 1 + 10 * 365 * 43_200,
             status: CertLifecycleStatus::Active,
+            expires_at_unix_secs: 0,
         };
         let ica_spki_hash: Hash256 =
             Sha256::digest(encode_spki_ml_dsa_65(&ica_apac.transcript.pk_bytes)).into();
@@ -550,6 +551,7 @@ impl QuantumTrustPkiBlockchain {
             updated_at_height: 2,
             expires_at_height: 2 + 5 * 365 * 43_200,
             status: CertLifecycleStatus::Active,
+            expires_at_unix_secs: 0,
         };
         (
             root_rec,
@@ -768,6 +770,7 @@ impl QuantumTrustPkiBlockchain {
             updated_at_height: logged_at,
             expires_at_height: expires_at,
             status: CertLifecycleStatus::Active,
+            expires_at_unix_secs: 0,
         };
         let state_root = self.cert_registry.upsert_record(smt_key, rec, logged_at);
         let active = self.cert_registry.active_count() as usize;

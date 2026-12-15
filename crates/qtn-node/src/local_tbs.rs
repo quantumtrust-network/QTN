@@ -381,13 +381,16 @@ mod tests {
             proposer_account: AccountId::GATEWAY_PROPOSER,
             height: 1,
             timestamp_unix_ms: ts_ms,
-            block_entropy: ByteArray::new(entropy),
+            block_entropy: ByteArray::new(ledger_block.block_entropy),
             system_ops: Vec::new(),
             txs: Vec::new(),
             expected_block_state_root: ByteArray::new(ledger_block.block_state_root),
             expected_header_hash: ByteArray::new(ledger_block.header_hash()),
             randao_reveal: ledger_block.pos_seal.randao_reveal,
             next_randao_commit: ledger_block.pos_seal.next_randao_commit,
+            latest_strong_beacon: ByteArray::new(chain.latest_strong_beacon),
+            latest_strong_beacon_round: chain.latest_strong_beacon_round,
+            settled_strong_beacon: None,
         };
         let digest = sblk.digest();
         let prop = Proposal::new(

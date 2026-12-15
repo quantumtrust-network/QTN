@@ -11,17 +11,28 @@
 //!    under the consensus public key.
 
 use crate::chain_kernel::{
-    derive_onchain_randomness, AccountId, AccountState, FinalizedPublicBlock, StateRootInputs,
+    bft_quorum, derive_onchain_randomness, derive_strong_beacon_round_randomness, AccountId,
+    AccountState, FinalizedPublicBlock, SignedPasskeyTx, StateRootInputs, SystemPrimitivePayload,
+};
+use crate::committee::{
+    qtn_mldsa65_namespaced_payload, QTN_COMMONWARE_MLDSA65_CTX, QTN_SIMPLEX_BASE_NAMESPACE,
 };
 use crate::fast_plane::{ConsensusBlockSignature, ConsensusPublicKey, ConsensusPurpose};
 use crate::mtc_plants::Hash256;
-use crate::ring::ct_eq_bytes;
+use crate::ring::{ct_eq_bytes, PK_BYTES, SIG_BYTES};
 use crate::state_delta::{
     acct_state_key, beacon_round_state_key, decode_state_db_entry, encode_acct_value,
     global_state_key, tsa_digest_state_key, verify_standalone_v8_state_proof,
-    BeaconNamespaceEntry, DecodedStateEntry, V8StateProof,
+    BeaconNamespaceEntry, DecodedStateEntry, StrongBeaconRecord, V8StateProof,
 };
+use crate::system_ops::SystemOp;
+use cbor2::Cbor;
+use fips204::ml_dsa_65;
+use fips204::traits::{SerDes, Verifier as FipsVerifier};
+use serde_bytes::ByteArray;
 use serde_json::Value;
+use sha2::Sha256;
+use std::collections::BTreeSet;
 
 /// A successfully verified account proof.
 #[derive(Clone, Debug)]
@@ -276,16 +287,291 @@ pub fn verify_v8_state_proof_json(
     })
 }
 
-/// Offline verification result for `GET /chain/randomness/{latest,{height},round/{round}}`.
+/// Wire-compatible pure-Rust mirror of `qtn_node::consensus_node::QtnSimplexBlock` allowing
+/// offline verification of multi-host `simplex-mldsa65-v1` finality proofs in `qtn-core` and
+/// `qtn-cli` with **zero** `commonware-*` dependencies (`R2-TB-04`, `B10`, `B11`).
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct PortableSimplexBlock {
+    #[cbor(key = 1)]
+    pub epoch: u64,
+    #[cbor(key = 2)]
+    pub view: u64,
+    #[cbor(key = 3)]
+    pub parent_view: u64,
+    #[cbor(key = 4)]
+    pub parent_digest: ByteArray<32>,
+    #[cbor(key = 5)]
+    pub proposer_pk: ByteArray<PK_BYTES>,
+    #[cbor(key = 6)]
+    pub proposer_account: AccountId,
+    #[cbor(key = 7)]
+    pub height: u64,
+    #[cbor(key = 8)]
+    pub timestamp_unix_ms: u64,
+    #[cbor(key = 9)]
+    pub block_entropy: ByteArray<32>,
+    #[cbor(key = 10)]
+    pub system_ops: Vec<SystemOp>,
+    #[cbor(key = 11)]
+    pub txs: Vec<SignedPasskeyTx>,
+    #[cbor(key = 12)]
+    pub expected_block_state_root: ByteArray<32>,
+    #[cbor(key = 13)]
+    pub expected_header_hash: ByteArray<32>,
+    #[cbor(key = 14)]
+    #[serde(default)]
+    pub randao_reveal: ByteArray<32>,
+    #[cbor(key = 15)]
+    #[serde(default)]
+    pub next_randao_commit: ByteArray<32>,
+    #[cbor(key = 16)]
+    #[serde(default)]
+    pub latest_strong_beacon: ByteArray<32>,
+    #[cbor(key = 17)]
+    #[serde(default)]
+    pub latest_strong_beacon_round: u64,
+    #[cbor(key = 18)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settled_strong_beacon: Option<StrongBeaconRecord>,
+}
+
+impl PortableSimplexBlock {
+    /// Exact SHA-256 commitment matching `QtnSimplexBlock::digest()` (`"QTN-SIMPLEX-BLOCK-V1|" || cbor`).
+    pub fn digest_of_raw_cbor(raw_cbor: &[u8]) -> Hash256 {
+        use sha2::Digest;
+        let mut h = Sha256::new();
+        h.update(b"QTN-SIMPLEX-BLOCK-V1|");
+        h.update(raw_cbor);
+        h.finalize().into()
+    }
+}
+
+/// Computes the canonical `SHA3-256` trust-pin digest over a sorted multi-host L1 Simplex
+/// validator set (`"QTN-SIMPLEX-VALIDATOR-SET-V1|" || n_be32 || pk_0 || ... || pk_{n-1}`).
+pub fn compute_simplex_validator_set_digest(sorted_pks: &[[u8; PK_BYTES]]) -> Hash256 {
+    use sha3::{Digest, Sha3_256};
+    let mut h = Sha3_256::new();
+    h.update(b"QTN-SIMPLEX-VALIDATOR-SET-V1|");
+    h.update((sorted_pks.len() as u32).to_be_bytes());
+    for pk in sorted_pks {
+        h.update(pk);
+    }
+    h.finalize().into()
+}
+
+fn encode_commonware_varint_u64(mut val: u64, out: &mut Vec<u8>) {
+    while val >= 0x80 {
+        out.push(((val as u8) & 0x7F) | 0x80);
+        val >>= 7;
+    }
+    out.push(val as u8);
+}
+
+fn verify_simplex_mldsa65_finality(
+    bundle: &Value,
+    pinned_consensus_pk_digest: Option<&Hash256>,
+) -> Result<(String, PortableSimplexBlock, u64, Hash256, bool), String> {
+    let chain_id = bundle
+        .get("chainId")
+        .or_else(|| bundle.get("chain_id"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or("SIMPLEX_PROOF_MALFORMED: missing chainId")?
+        .to_string();
+
+    let pks_arr = bundle
+        .get("validatorPublicKeysHex")
+        .or_else(|| bundle.get("validator_public_keys_hex"))
+        .and_then(Value::as_array)
+        .ok_or("SIMPLEX_PROOF_MALFORMED: missing validatorPublicKeysHex")?;
+    if pks_arr.is_empty() || pks_arr.len() > 1024 {
+        return Err("SIMPLEX_PROOF_MALFORMED: invalid validatorPublicKeysHex length".into());
+    }
+    let mut raw_pks: Vec<[u8; PK_BYTES]> = Vec::with_capacity(pks_arr.len());
+    let mut parsed_pks: Vec<ml_dsa_65::PublicKey> = Vec::with_capacity(pks_arr.len());
+    for (idx, v) in pks_arr.iter().enumerate() {
+        let s = v
+            .as_str()
+            .ok_or("SIMPLEX_PROOF_MALFORMED: validator public key must be hex string")?;
+        let bytes = hex::decode(s)
+            .map_err(|e| format!("SIMPLEX_PROOF_MALFORMED: validator pk[{idx}] hex: {e}"))?;
+        let arr: [u8; PK_BYTES] = bytes
+            .try_into()
+            .map_err(|_| format!("SIMPLEX_PROOF_MALFORMED: validator pk[{idx}] must be {PK_BYTES} B"))?;
+        if idx > 0 && arr <= raw_pks[idx - 1] {
+            return Err(
+                "SIMPLEX_PROOF_MALFORMED: validatorPublicKeysHex must be strictly sorted and unique"
+                    .into(),
+            );
+        }
+        let pk = ml_dsa_65::PublicKey::try_from_bytes(arr)
+            .map_err(|_| format!("SIMPLEX_PROOF_INVALID: malformed ML-DSA-65 validator pk[{idx}]"))?;
+        raw_pks.push(arr);
+        parsed_pks.push(pk);
+    }
+    let validator_set_digest = compute_simplex_validator_set_digest(&raw_pks);
+    if let Some(pin) = pinned_consensus_pk_digest {
+        if !ct_eq_bytes(pin, &validator_set_digest) {
+            return Err(format!(
+                "SIMPLEX_PROOF_UNTRUSTED_KEY: validator set digest {} does not match pinned {}",
+                hex::encode(validator_set_digest),
+                hex::encode(pin)
+            ));
+        }
+    }
+
+    let raw_target = hex::decode(
+        bundle
+            .get("simplexBlockCborHex")
+            .or_else(|| bundle.get("simplex_block_cbor_hex"))
+            .and_then(Value::as_str)
+            .ok_or("SIMPLEX_PROOF_MALFORMED: missing simplexBlockCborHex")?,
+    )
+    .map_err(|e| format!("SIMPLEX_PROOF_MALFORMED: simplexBlockCborHex hex: {e}"))?;
+    let target_block: PortableSimplexBlock = cbor2::from_slice(&raw_target)
+        .map_err(|e| format!("SIMPLEX_PROOF_MALFORMED: simplexBlockCborHex CBOR: {e}"))?;
+    let mut prev_digest = PortableSimplexBlock::digest_of_raw_cbor(&raw_target);
+    if !raw_pks.iter().any(|pk| ct_eq_bytes(pk, &*target_block.proposer_pk)) {
+        return Err("SIMPLEX_PROOF_INVALID: target block proposer_pk not in validator set".into());
+    }
+    if target_block.view <= target_block.parent_view {
+        return Err("SIMPLEX_PROOF_INVALID: target block view <= parent_view".into());
+    }
+
+    let mut certified_block = target_block.clone();
+    let mut certified_digest = prev_digest;
+    if let Some(chain_arr) = bundle
+        .get("ancestorChainCborHex")
+        .or_else(|| bundle.get("ancestor_chain_cbor_hex"))
+        .and_then(Value::as_array)
+    {
+        if chain_arr.len() > 64 {
+            return Err("SIMPLEX_PROOF_MALFORMED: ancestorChainCborHex exceeds limit 64".into());
+        }
+        for (i, item) in chain_arr.iter().enumerate() {
+            let raw_next = hex::decode(
+                item.as_str()
+                    .ok_or("SIMPLEX_PROOF_MALFORMED: ancestor block must be hex string")?,
+            )
+            .map_err(|e| format!("SIMPLEX_PROOF_MALFORMED: ancestor[{i}] hex: {e}"))?;
+            let next: PortableSimplexBlock = cbor2::from_slice(&raw_next)
+                .map_err(|e| format!("SIMPLEX_PROOF_MALFORMED: ancestor[{i}] CBOR: {e}"))?;
+            if next.epoch != certified_block.epoch
+                || next.view <= certified_block.view
+                || next.parent_view != certified_block.view
+                || certified_block.height.checked_add(1) != Some(next.height)
+                || next.timestamp_unix_ms <= certified_block.timestamp_unix_ms
+                || !ct_eq_bytes(&*next.parent_digest, &prev_digest)
+                || !raw_pks.iter().any(|pk| ct_eq_bytes(pk, &*next.proposer_pk))
+            {
+                return Err(format!(
+                    "SIMPLEX_PROOF_INVALID: broken ancestry link at suffix index {i}"
+                ));
+            }
+            prev_digest = PortableSimplexBlock::digest_of_raw_cbor(&raw_next);
+            certified_block = next;
+            certified_digest = prev_digest;
+        }
+    }
+
+    let base_ns = match bundle
+        .get("simplexNamespaceHex")
+        .or_else(|| bundle.get("simplex_namespace_hex"))
+        .and_then(Value::as_str)
+    {
+        Some(h) => hex::decode(h)
+            .map_err(|e| format!("SIMPLEX_PROOF_MALFORMED: simplexNamespaceHex: {e}"))?,
+        None => QTN_SIMPLEX_BASE_NAMESPACE.to_vec(),
+    };
+    let mut finalize_ns = base_ns;
+    finalize_ns.extend_from_slice(b"_FINALIZE");
+    let mut msg = Vec::with_capacity(64);
+    encode_commonware_varint_u64(certified_block.epoch, &mut msg);
+    encode_commonware_varint_u64(certified_block.view, &mut msg);
+    encode_commonware_varint_u64(certified_block.parent_view, &mut msg);
+    msg.extend_from_slice(&certified_digest);
+    let payload = qtn_mldsa65_namespaced_payload(&finalize_ns, &msg);
+
+    let sigs_arr = bundle
+        .get("certificateSignatures")
+        .or_else(|| bundle.get("certificate_signatures"))
+        .and_then(Value::as_array)
+        .ok_or("SIMPLEX_PROOF_MALFORMED: missing certificateSignatures")?;
+    let required_quorum = bft_quorum(parsed_pks.len());
+    let mut seen_signers = BTreeSet::new();
+    for (i, entry) in sigs_arr.iter().enumerate() {
+        let signer_idx = entry
+            .get("signerIndex")
+            .or_else(|| entry.get("signer_index"))
+            .and_then(Value::as_u64)
+            .ok_or_else(|| format!("SIMPLEX_PROOF_MALFORMED: certificateSignatures[{i}].signerIndex"))?
+            as usize;
+        if signer_idx >= parsed_pks.len() {
+            return Err(format!(
+                "SIMPLEX_PROOF_INVALID: signerIndex {signer_idx} out of bounds"
+            ));
+        }
+        if !seen_signers.insert(signer_idx) {
+            return Err(format!(
+                "SIMPLEX_PROOF_INVALID: duplicate signerIndex {signer_idx}"
+            ));
+        }
+        let sig_hex = entry
+            .get("signatureHex")
+            .or_else(|| entry.get("signature_hex"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                format!("SIMPLEX_PROOF_MALFORMED: certificateSignatures[{i}].signatureHex")
+            })?;
+        let sig_bytes = hex::decode(sig_hex)
+            .map_err(|e| format!("SIMPLEX_PROOF_MALFORMED: signature[{i}] hex: {e}"))?;
+        let sig_arr: [u8; SIG_BYTES] = sig_bytes
+            .try_into()
+            .map_err(|_| format!("SIMPLEX_PROOF_MALFORMED: signature[{i}] must be {SIG_BYTES} B"))?;
+        if !parsed_pks[signer_idx].verify(&payload, &sig_arr, QTN_COMMONWARE_MLDSA65_CTX) {
+            return Err(format!(
+                "SIMPLEX_PROOF_INVALID: FIPS 204 ML-DSA-65 finality signature failed for validator {signer_idx}"
+            ));
+        }
+    }
+    if seen_signers.len() < required_quorum {
+        return Err(format!(
+            "SIMPLEX_PROOF_INVALID: insufficient Simplex finality signatures {}/{} (need >= 2f+1)",
+            seen_signers.len(),
+            required_quorum
+        ));
+    }
+
+    Ok((
+        chain_id,
+        target_block,
+        certified_block.height,
+        validator_set_digest,
+        pinned_consensus_pk_digest.is_some(),
+    ))
+}
+
+/// Offline verification result for `GET /chain/randomness/{latest,{height},round/{round}}`
+/// (supports both `"standalone-v8"` and multi-host `"simplex-mldsa65-v1"` proof formats).
 #[derive(Clone, Debug)]
 pub struct VerifiedRandomnessBeaconProof {
     pub kind: String,
     pub chain_id: String,
     pub height: u64,
+    /// Height of the finalizing / proof-carrying block (may be `>= height` for `"round"` queries).
+    pub proof_height: u64,
     pub timestamp_unix_ms: u64,
     pub fast_beacon: Hash256,
     pub latest_strong_beacon: Hash256,
     pub strong_beacon_round: u64,
+    /// `true` when `latest_strong_beacon` & `strong_beacon_round` are cryptographically proven
+    /// at `height` (always `true` for `"latest"` / `"round"` / `"simplex-mldsa65-v1"`; may be
+    /// `false` for historical standalone `"height"` proofs without archived GLOBAL state proof).
+    pub strong_beacon_verified: bool,
+    /// `true` if a `"round"` record failed the `min_contributors` threshold (`R2-TB-03`).
+    pub weak: bool,
+    pub contributor_count: Option<u32>,
+    pub min_contributors: Option<u32>,
     pub derived_randomness: Option<Hash256>,
     pub state_root: Hash256,
     pub block_state_root: Hash256,
@@ -293,7 +579,7 @@ pub struct VerifiedRandomnessBeaconProof {
     pub consensus_pk_pinned: bool,
 }
 
-/// Offline verification result for `POST /pki/tsa/timestamp` tokens.
+/// Offline verification result for `POST /pki/tsa/timestamp` and `GET /pki/tsa/timestamp/{digest}` tokens.
 #[derive(Clone, Debug)]
 pub struct VerifiedTimestampToken {
     pub digest: Hash256,
@@ -310,9 +596,10 @@ pub struct VerifiedTimestampToken {
     pub consensus_pk_pinned: bool,
 }
 
-/// Verifies a randomness beacon proof bundle (`GET /chain/randomness/{latest,{height},round/{round}}`)
-/// offline against the `V8` unified `state_root`, `block_state_root`, and 43-of-64 `BlockFinality`
-/// signature (`QTN-BFT-CLOCK-BEACON-V1` §4.1 & §4.4).
+/// Verifies a randomness beacon proof bundle (`GET /chain/randomness/{latest,{height},round/{round}}`
+/// or multi-host `/rpc/randomness/*`) offline against either the `V8` standalone 43-of-64
+/// `BlockFinality` signature or a multi-host `simplex-mldsa65-v1` quorum certificate (`B02`, `B03`,
+/// `B10`, `R2-TB-03`, `R2-TB-04`).
 pub fn verify_randomness_beacon_proof_json(
     bundle: &Value,
     pinned_consensus_pk_digest: Option<&Hash256>,
@@ -320,9 +607,223 @@ pub fn verify_randomness_beacon_proof_json(
 ) -> Result<VerifiedRandomnessBeaconProof, String> {
     let beacon_kind = bundle
         .get("beaconKind")
+        .or_else(|| bundle.get("beacon_kind"))
         .and_then(Value::as_str)
         .unwrap_or("latest")
         .to_string();
+    let proof_format = bundle
+        .get("proofFormat")
+        .or_else(|| bundle.get("proof_format"))
+        .and_then(Value::as_str)
+        .unwrap_or("standalone-v8");
+
+    if proof_format == "simplex-mldsa65-v1"
+        || bundle.get("validatorPublicKeysHex").is_some()
+        || bundle.get("validator_public_keys_hex").is_some()
+    {
+        let (chain_id, target_block, certified_height, consensus_pk_digest, consensus_pk_pinned) =
+            verify_simplex_mldsa65_finality(bundle, pinned_consensus_pk_digest)?;
+        let block_state_root = *target_block.expected_block_state_root;
+        let state_root = bundle
+            .get("state_root_hex")
+            .or_else(|| bundle.get("stateRootHex"))
+            .and_then(Value::as_str)
+            .and_then(|s| hex::decode(s).ok())
+            .and_then(|b| <[u8; 32]>::try_from(b).ok())
+            .unwrap_or([0u8; 32]);
+        let (
+            target_height,
+            target_ts_ms,
+            fast_beacon,
+            latest_strong_beacon,
+            strong_beacon_round,
+            weak,
+            contributor_count,
+            min_contributors,
+        ) = match beacon_kind.as_str() {
+            "latest" | "height" => {
+                let fast = *target_block.block_entropy;
+                let strong = *target_block.latest_strong_beacon;
+                let round = target_block.latest_strong_beacon_round;
+                if let Some(h) = bundle.get("height").and_then(Value::as_u64) {
+                    if h != target_block.height {
+                        return Err(
+                            "BEACON_PROOF_INVALID: height mismatches finalized Simplex block".into(),
+                        );
+                    }
+                }
+                if let Some(ts) = bundle
+                    .get("timestampUnixMs")
+                    .or_else(|| bundle.get("timestamp_unix_ms"))
+                    .and_then(Value::as_u64)
+                {
+                    if ts != target_block.timestamp_unix_ms {
+                        return Err(
+                            "BEACON_PROOF_INVALID: timestamp mismatches finalized Simplex block"
+                                .into(),
+                        );
+                    }
+                }
+                if let Some(fh) = bundle
+                    .get("fastBeaconHex")
+                    .or_else(|| bundle.get("fast_beacon_hex"))
+                    .and_then(Value::as_str)
+                {
+                    let parsed: Hash256 = hex::decode(fh)
+                        .map_err(|_| "BEACON_PROOF_MALFORMED: fastBeaconHex")?
+                        .try_into()
+                        .map_err(|_| "BEACON_PROOF_MALFORMED: fastBeaconHex length")?;
+                    if !ct_eq_bytes(&parsed, &fast) {
+                        return Err(
+                            "BEACON_PROOF_INVALID: fastBeaconHex mismatches Simplex block_entropy"
+                                .into(),
+                        );
+                    }
+                }
+                if let Some(sh) = bundle
+                    .get("latestStrongBeaconHex")
+                    .or_else(|| bundle.get("latest_strong_beacon_hex"))
+                    .and_then(Value::as_str)
+                {
+                    let parsed: Hash256 = hex::decode(sh)
+                        .map_err(|_| "BEACON_PROOF_MALFORMED: latestStrongBeaconHex")?
+                        .try_into()
+                        .map_err(|_| "BEACON_PROOF_MALFORMED: latestStrongBeaconHex length")?;
+                    if !ct_eq_bytes(&parsed, &strong) {
+                        return Err(
+                            "BEACON_PROOF_INVALID: latestStrongBeaconHex mismatches Simplex block"
+                                .into(),
+                        );
+                    }
+                }
+                if let Some(r) = bundle
+                    .get("strongBeaconRound")
+                    .or_else(|| bundle.get("strong_beacon_round"))
+                    .and_then(Value::as_u64)
+                {
+                    if r != round {
+                        return Err(
+                            "BEACON_PROOF_INVALID: strongBeaconRound mismatches Simplex block"
+                                .into(),
+                        );
+                    }
+                }
+                (
+                    target_block.height,
+                    target_block.timestamp_unix_ms,
+                    fast,
+                    strong,
+                    round,
+                    false,
+                    None,
+                    None,
+                )
+            }
+            "round" => {
+                let sb = target_block.settled_strong_beacon.as_ref().ok_or(
+                    "BEACON_PROOF_INVALID: finalized Simplex block does not carry settled_strong_beacon",
+                )?;
+                let round = bundle
+                    .get("strongBeaconRound")
+                    .or_else(|| bundle.get("strong_beacon_round"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(sb.round);
+                if sb.round != round
+                    || sb.resolved_height != target_block.height
+                    || sb.resolved_timestamp_unix_ms != target_block.timestamp_unix_ms
+                {
+                    return Err(
+                        "BEACON_PROOF_INVALID: settled StrongBeaconRecord mismatches finalized Simplex block"
+                            .into(),
+                    );
+                }
+                if let Some(sh) = bundle
+                    .get("strongBeaconHex")
+                    .or_else(|| bundle.get("strong_beacon_hex"))
+                    .and_then(Value::as_str)
+                {
+                    let parsed: Hash256 = hex::decode(sh)
+                        .map_err(|_| "BEACON_PROOF_MALFORMED: strongBeaconHex")?
+                        .try_into()
+                        .map_err(|_| "BEACON_PROOF_MALFORMED: strongBeaconHex length")?;
+                    if !ct_eq_bytes(&parsed, &*sb.beacon_output) {
+                        return Err(
+                            "BEACON_PROOF_INVALID: strongBeaconHex mismatches settled StrongBeaconRecord"
+                                .into(),
+                        );
+                    }
+                }
+                (
+                    sb.resolved_height,
+                    sb.resolved_timestamp_unix_ms,
+                    *target_block.block_entropy,
+                    *sb.beacon_output,
+                    sb.round,
+                    sb.weak,
+                    Some(sb.contributor_count),
+                    Some(sb.min_contributors),
+                )
+            }
+            other => {
+                return Err(format!(
+                    "BEACON_PROOF_MALFORMED: unknown beaconKind '{}'",
+                    other
+                ));
+            }
+        };
+
+        let derived_randomness = match derive_domain_and_context {
+            Some((domain, ctx)) => {
+                if beacon_kind == "round" {
+                    if weak {
+                        return Err(
+                            "BEACON_ROUND_WEAK: refusing application randomness derivation from under-threshold StrongBeacon round"
+                                .into(),
+                        );
+                    }
+                    Some(derive_strong_beacon_round_randomness(
+                        &chain_id,
+                        strong_beacon_round,
+                        target_height,
+                        &latest_strong_beacon,
+                        domain,
+                        ctx,
+                    ))
+                } else {
+                    Some(derive_onchain_randomness(
+                        &chain_id,
+                        target_height,
+                        &fast_beacon,
+                        &latest_strong_beacon,
+                        domain,
+                        ctx,
+                    ))
+                }
+            }
+            None => None,
+        };
+
+        return Ok(VerifiedRandomnessBeaconProof {
+            kind: beacon_kind,
+            chain_id,
+            height: target_height,
+            proof_height: certified_height,
+            timestamp_unix_ms: target_ts_ms,
+            fast_beacon,
+            latest_strong_beacon,
+            strong_beacon_round,
+            strong_beacon_verified: true,
+            weak,
+            contributor_count,
+            min_contributors,
+            derived_randomness,
+            state_root,
+            block_state_root,
+            consensus_pk_digest,
+            consensus_pk_pinned,
+        });
+    }
+
     let (
         chain_id,
         block_height,
@@ -336,149 +837,217 @@ pub fn verify_randomness_beacon_proof_json(
     let blk = field(bundle, "block")?;
     let block_entropy = hash_field(blk, "blockEntropyHex")?;
 
-    let (target_height, target_ts_ms, fast_beacon, latest_strong_beacon, strong_beacon_round) =
-        match beacon_kind.as_str() {
-            "latest" => {
-                let fast = hash_field(bundle, "fastBeaconHex")?;
+    let (
+        target_height,
+        target_ts_ms,
+        fast_beacon,
+        latest_strong_beacon,
+        strong_beacon_round,
+        strong_beacon_verified,
+        weak,
+        contributor_count,
+        min_contributors,
+    ) = match beacon_kind.as_str() {
+        "latest" => {
+            let fast = hash_field(bundle, "fastBeaconHex")?;
+            let strong = hash_field(bundle, "latestStrongBeaconHex")?;
+            let round = u64_field(bundle, "strongBeaconRound")?;
+            let h = u64_field(bundle, "height")?;
+            if h != block_height || !ct_eq_bytes(&fast, &block_entropy) {
+                return Err(
+                    "BEACON_PROOF_INVALID: fastBeaconHex or height mismatches finalized block header"
+                        .into(),
+                );
+            }
+            let expected_key = global_state_key();
+            let key = hash_field(bundle, "stateKeyHex")?;
+            if !ct_eq_bytes(&key, &expected_key) {
+                return Err(
+                    "BEACON_PROOF_INVALID: stateKeyHex does not match GLOBAL V8 key".into(),
+                );
+            }
+            let proof: V8StateProof = cbor_field(bundle, "stateProofCborHex")?;
+            let raw = verify_standalone_v8_state_proof(&proof, &expected_key, &state_root)?
+                .ok_or("BEACON_PROOF_INVALID: exclusion proof supplied for GLOBAL state")?;
+            let DecodedStateEntry::Global(g) = decode_state_db_entry(&expected_key, raw)? else {
+                return Err("BEACON_PROOF_INVALID: state entry is not Global".into());
+            };
+            if g.height != block_height
+                || !ct_eq_bytes(&*g.fast_beacon, &fast)
+                || !ct_eq_bytes(&*g.latest_strong_beacon, &strong)
+                || g.latest_strong_beacon_round != round
+            {
+                return Err(
+                    "BEACON_PROOF_INVALID: GlobalEconomicsState fields mismatch reported beacon"
+                        .into(),
+                );
+            }
+            (
+                block_height,
+                block_ts_ms,
+                fast,
+                strong,
+                round,
+                true,
+                false,
+                None,
+                None,
+            )
+        }
+        "height" => {
+            let fast = hash_field(bundle, "fastBeaconHex")?;
+            let h = u64_field(bundle, "height")?;
+            let ts = u64_field(bundle, "timestampUnixMs")?;
+            if h != block_height || ts != block_ts_ms || !ct_eq_bytes(&fast, &block_entropy) {
+                return Err(
+                    "BEACON_PROOF_INVALID: historical block header mismatches height/timestamp/fastBeaconHex"
+                        .into(),
+                );
+            }
+            // `B02` / `R2-TB-04`: NEVER accept unauthenticated `latestStrongBeaconHex` or default
+            // to `[0; 32]` for derivation! Strong beacon fields on a historical height are ONLY
+            // trusted when cryptographically proven by a `GLOBAL` `V8StateProof` at that exact `h`.
+            if bundle.get("stateProofCborHex").is_some() {
                 let strong = hash_field(bundle, "latestStrongBeaconHex")?;
                 let round = u64_field(bundle, "strongBeaconRound")?;
-                let h = u64_field(bundle, "height")?;
-                if h != block_height || !ct_eq_bytes(&fast, &block_entropy) {
-                    return Err(
-                        "BEACON_PROOF_INVALID: fastBeaconHex or height mismatches finalized block header"
-                            .into(),
-                    );
-                }
                 let expected_key = global_state_key();
-                let key = hash_field(bundle, "stateKeyHex")?;
-                if !ct_eq_bytes(&key, &expected_key) {
-                    return Err(
-                        "BEACON_PROOF_INVALID: stateKeyHex does not match GLOBAL V8 key".into(),
-                    );
-                }
                 let proof: V8StateProof = cbor_field(bundle, "stateProofCborHex")?;
                 let raw = verify_standalone_v8_state_proof(&proof, &expected_key, &state_root)?
                     .ok_or("BEACON_PROOF_INVALID: exclusion proof supplied for GLOBAL state")?;
-                let DecodedStateEntry::Global(g) = decode_state_db_entry(&expected_key, raw)? else {
+                let DecodedStateEntry::Global(g) = decode_state_db_entry(&expected_key, raw)?
+                else {
                     return Err("BEACON_PROOF_INVALID: state entry is not Global".into());
                 };
-                if g.height != block_height
+                if g.height != h
                     || !ct_eq_bytes(&*g.fast_beacon, &fast)
                     || !ct_eq_bytes(&*g.latest_strong_beacon, &strong)
                     || g.latest_strong_beacon_round != round
                 {
                     return Err(
-                        "BEACON_PROOF_INVALID: GlobalEconomicsState fields mismatch reported beacon"
+                        "BEACON_PROOF_INVALID: GlobalEconomicsState mismatches tip height proof"
                             .into(),
                     );
                 }
-                (block_height, block_ts_ms, fast, strong, round)
-            }
-            "height" => {
-                let fast = hash_field(bundle, "fastBeaconHex")?;
-                let h = u64_field(bundle, "height")?;
-                let ts = u64_field(bundle, "timestampUnixMs")?;
-                if h != block_height
-                    || ts != block_ts_ms
-                    || !ct_eq_bytes(&fast, &block_entropy)
-                {
+                (h, ts, fast, strong, round, true, false, None, None)
+            } else {
+                if bundle.get("latestStrongBeaconHex").is_some() {
                     return Err(
-                        "BEACON_PROOF_INVALID: historical block header mismatches height/timestamp/fastBeaconHex"
+                        "BEACON_PROOF_MISSING_STRONG_BEACON_PROOF: latestStrongBeaconHex supplied without GLOBAL stateProofCborHex"
                             .into(),
                     );
                 }
-                let strong = bundle
-                    .get("latestStrongBeaconHex")
-                    .and_then(Value::as_str)
-                    .map(|_| hash_field(bundle, "latestStrongBeaconHex"))
-                    .transpose()?
-                    .unwrap_or([0u8; 32]);
-                let round = bundle
-                    .get("strongBeaconRound")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                if bundle.get("stateProofCborHex").is_some() {
-                    let expected_key = global_state_key();
-                    let proof: V8StateProof = cbor_field(bundle, "stateProofCborHex")?;
-                    let raw = verify_standalone_v8_state_proof(&proof, &expected_key, &state_root)?
-                        .ok_or("BEACON_PROOF_INVALID: exclusion proof supplied for GLOBAL state")?;
-                    let DecodedStateEntry::Global(g) = decode_state_db_entry(&expected_key, raw)?
-                    else {
-                        return Err("BEACON_PROOF_INVALID: state entry is not Global".into());
-                    };
-                    if g.height != h
-                        || !ct_eq_bytes(&*g.fast_beacon, &fast)
-                        || !ct_eq_bytes(&*g.latest_strong_beacon, &strong)
-                        || g.latest_strong_beacon_round != round
-                    {
-                        return Err(
-                            "BEACON_PROOF_INVALID: GlobalEconomicsState mismatches tip height proof"
-                                .into(),
-                        );
-                    }
-                }
-                (h, ts, fast, strong, round)
+                (h, ts, fast, [0u8; 32], 0, false, false, None, None)
             }
-            "round" => {
-                let round = u64_field(bundle, "strongBeaconRound")?;
-                let strong = hash_field(bundle, "strongBeaconHex")?;
-                let resolved_h = u64_field(bundle, "resolvedHeight")?;
-                let resolved_ts = u64_field(bundle, "resolvedTimestampUnixMs")?;
-                let expected_key = beacon_round_state_key(round);
-                let key = hash_field(bundle, "stateKeyHex")?;
-                if !ct_eq_bytes(&key, &expected_key) {
+        }
+        "round" => {
+            let round = u64_field(bundle, "strongBeaconRound")?;
+            let strong = hash_field(bundle, "strongBeaconHex")?;
+            let resolved_h = u64_field(bundle, "resolvedHeight")?;
+            let resolved_ts = u64_field(bundle, "resolvedTimestampUnixMs")?;
+            let expected_key = beacon_round_state_key(round);
+            let key = hash_field(bundle, "stateKeyHex")?;
+            if !ct_eq_bytes(&key, &expected_key) {
+                return Err(
+                    "BEACON_PROOF_INVALID: stateKeyHex does not match BEACON round key".into(),
+                );
+            }
+            let proof: V8StateProof = cbor_field(bundle, "stateProofCborHex")?;
+            let raw = verify_standalone_v8_state_proof(&proof, &expected_key, &state_root)?
+                .ok_or("BEACON_PROOF_INVALID: exclusion proof supplied for StrongBeacon round")?;
+            let DecodedStateEntry::BeaconEntry(BeaconNamespaceEntry::StrongBeacon {
+                strong_beacon,
+            }) = decode_state_db_entry(&expected_key, raw)?
+            else {
+                return Err("BEACON_PROOF_INVALID: state entry is not StrongBeacon".into());
+            };
+            if strong_beacon.round != round
+                || strong_beacon.resolved_height != resolved_h
+                || strong_beacon.resolved_timestamp_unix_ms != resolved_ts
+                || !ct_eq_bytes(&*strong_beacon.beacon_output, &strong)
+            {
+                return Err(
+                    "BEACON_PROOF_INVALID: proven StrongBeaconRecord mismatches bundle fields"
+                        .into(),
+                );
+            }
+            if resolved_h > block_height {
+                return Err(
+                    "BEACON_PROOF_INVALID: StrongBeacon resolvedHeight exceeds proving block height"
+                        .into(),
+                );
+            }
+            (
+                resolved_h,
+                resolved_ts,
+                [0u8; 32],
+                strong,
+                round,
+                true,
+                strong_beacon.weak,
+                Some(strong_beacon.contributor_count),
+                Some(strong_beacon.min_contributors),
+            )
+        }
+        other => {
+            return Err(format!(
+                "BEACON_PROOF_MALFORMED: unknown beaconKind '{}'",
+                other
+            ))
+        }
+    };
+
+    // `B02`, `B03`, `R2-TB-03`, `R2-TB-04`: Derive application randomness STRICTLY from
+    // immutable, authenticated inputs!
+    let derived_randomness = match derive_domain_and_context {
+        Some((domain, ctx)) => {
+            if beacon_kind == "round" {
+                if weak {
                     return Err(
-                        "BEACON_PROOF_INVALID: stateKeyHex does not match BEACON round key".into(),
-                    );
-                }
-                let proof: V8StateProof = cbor_field(bundle, "stateProofCborHex")?;
-                let raw = verify_standalone_v8_state_proof(&proof, &expected_key, &state_root)?
-                    .ok_or("BEACON_PROOF_INVALID: exclusion proof supplied for StrongBeacon round")?;
-                let DecodedStateEntry::BeaconEntry(BeaconNamespaceEntry::StrongBeacon {
-                    strong_beacon,
-                }) = decode_state_db_entry(&expected_key, raw)?
-                else {
-                    return Err("BEACON_PROOF_INVALID: state entry is not StrongBeacon".into());
-                };
-                if strong_beacon.round != round
-                    || strong_beacon.resolved_height != resolved_h
-                    || strong_beacon.resolved_timestamp_unix_ms != resolved_ts
-                    || !ct_eq_bytes(&*strong_beacon.beacon_output, &strong)
-                {
-                    return Err(
-                        "BEACON_PROOF_INVALID: proven StrongBeaconRecord mismatches bundle fields"
+                        "BEACON_ROUND_WEAK: refusing application randomness derivation from under-threshold StrongBeacon round"
                             .into(),
                     );
                 }
-                (resolved_h, resolved_ts, block_entropy, strong, round)
-            }
-            other => {
-                return Err(format!(
-                    "BEACON_PROOF_MALFORMED: unknown beaconKind '{}'",
-                    other
+                Some(derive_strong_beacon_round_randomness(
+                    &chain_id,
+                    strong_beacon_round,
+                    target_height,
+                    &latest_strong_beacon,
+                    domain,
+                    ctx,
+                ))
+            } else {
+                if !strong_beacon_verified {
+                    return Err(
+                        "BEACON_PROOF_MISSING_STRONG_BEACON_PROOF: cannot derive combined randomness without an authenticated GLOBAL state proof at target height"
+                            .into(),
+                    );
+                }
+                Some(derive_onchain_randomness(
+                    &chain_id,
+                    target_height,
+                    &fast_beacon,
+                    &latest_strong_beacon,
+                    domain,
+                    ctx,
                 ))
             }
-        };
-
-    let derived_randomness = derive_domain_and_context.map(|(domain, ctx)| {
-        derive_onchain_randomness(
-            &chain_id,
-            target_height,
-            &fast_beacon,
-            &latest_strong_beacon,
-            domain,
-            ctx,
-        )
-    });
+        }
+        None => None,
+    };
 
     Ok(VerifiedRandomnessBeaconProof {
         kind: beacon_kind,
         chain_id,
         height: target_height,
+        proof_height: block_height,
         timestamp_unix_ms: target_ts_ms,
         fast_beacon,
         latest_strong_beacon,
         strong_beacon_round,
+        strong_beacon_verified,
+        weak,
+        contributor_count,
+        min_contributors,
         derived_randomness,
         state_root,
         block_state_root,
@@ -493,14 +1062,22 @@ pub fn sha3_256_digest(data: &[u8]) -> Hash256 {
     Sha3_256::digest(data).into()
 }
 
-/// Verifies a PQ Timestamp Authority token (`POST /pki/tsa/timestamp`) offline against the `V8`
-/// unified `state_root`, `block_state_root`, and 43-of-64 `BlockFinality` signature.
+/// Verifies a PQ Timestamp Authority token (`POST /pki/tsa/timestamp`, `GET /pki/tsa/timestamp/{digest}`,
+/// or multi-host `GET /rpc/tsa/{digest}`) offline against either the `V8` standalone `BlockFinality`
+/// signature or a multi-host `simplex-mldsa65-v1` quorum certificate (`R2-TB-06`, `B09`, `B11`).
 pub fn verify_timestamp_token_json(
     bundle: &Value,
     expected_digest: Option<&Hash256>,
     pinned_consensus_pk_digest: Option<&Hash256>,
 ) -> Result<VerifiedTimestampToken, String> {
-    let digest = hash_field(bundle, "digestHex")?;
+    let digest = hash_field(
+        bundle,
+        if bundle.get("digestHex").is_some() {
+            "digestHex"
+        } else {
+            "digest_hex"
+        },
+    )?;
     if let Some(exp) = expected_digest {
         if !ct_eq_bytes(exp, &digest) {
             return Err(format!(
@@ -513,20 +1090,138 @@ pub fn verify_timestamp_token_json(
     let submitter: AccountId = str_field(bundle, "submitter")?
         .parse()
         .map_err(|e| format!("TSA_TOKEN_MALFORMED: submitter: {e}"))?;
-    let anchored_height = u64_field(bundle, "anchoredHeight")?;
-    let anchored_timestamp_unix_ms = u64_field(bundle, "anchoredTimestampUnixMs")?;
-    let fast_beacon = hash_field(bundle, "fastBeaconHex")?;
-    let latest_strong_beacon = hash_field(bundle, "latestStrongBeaconHex")?;
+    let anchored_height = bundle
+        .get("anchoredHeight")
+        .or_else(|| bundle.get("anchored_height"))
+        .and_then(Value::as_u64)
+        .ok_or("TSA_TOKEN_MALFORMED: missing anchoredHeight")?;
+    let anchored_timestamp_unix_ms = bundle
+        .get("anchoredTimestampUnixMs")
+        .or_else(|| bundle.get("anchored_timestamp_unix_ms"))
+        .and_then(Value::as_u64)
+        .ok_or("TSA_TOKEN_MALFORMED: missing anchoredTimestampUnixMs")?;
+    let fast_beacon = hash_field(
+        bundle,
+        if bundle.get("fastBeaconHex").is_some() {
+            "fastBeaconHex"
+        } else {
+            "fast_beacon_hex"
+        },
+    )?;
+    let latest_strong_beacon = hash_field(
+        bundle,
+        if bundle.get("latestStrongBeaconHex").is_some() {
+            "latestStrongBeaconHex"
+        } else {
+            "latest_strong_beacon_hex"
+        },
+    )?;
+
+    let proof_format = bundle
+        .get("proofFormat")
+        .or_else(|| bundle.get("proof_format"))
+        .and_then(Value::as_str)
+        .unwrap_or("standalone-v8");
+
+    if proof_format == "simplex-mldsa65-v1"
+        || bundle.get("validatorPublicKeysHex").is_some()
+        || bundle.get("validator_public_keys_hex").is_some()
+    {
+        let (chain_id, target_block, certified_height, consensus_pk_digest, consensus_pk_pinned) =
+            verify_simplex_mldsa65_finality(bundle, pinned_consensus_pk_digest)?;
+        if target_block.height != anchored_height
+            || target_block.timestamp_unix_ms != anchored_timestamp_unix_ms
+            || !ct_eq_bytes(&*target_block.block_entropy, &fast_beacon)
+            || !ct_eq_bytes(&*target_block.latest_strong_beacon, &latest_strong_beacon)
+        {
+            return Err(
+                "TSA_TOKEN_INVALID: token height/timestamp/beacons mismatch finalized Simplex anchoring block"
+                    .into(),
+            );
+        }
+        let anchored_in_txs = target_block.txs.iter().any(|tx| {
+            tx.sender == submitter
+                && matches!(
+                    &tx.payload,
+                    SystemPrimitivePayload::AnchorTimestampDigest { digest: d }
+                        if ct_eq_bytes(&**d, &digest)
+                )
+        });
+        let anchored_in_sysops = target_block.system_ops.iter().any(|op| {
+            matches!(
+                op,
+                SystemOp::AnchorTimestampDigest {
+                    digest: d,
+                    height,
+                    timestamp_unix_ms,
+                    owner,
+                } if ct_eq_bytes(&**d, &digest)
+                    && *owner == submitter
+                    && *height == target_block.height
+                    && *timestamp_unix_ms == target_block.timestamp_unix_ms
+            )
+        });
+        if !anchored_in_txs && !anchored_in_sysops {
+            return Err(
+                "TSA_TOKEN_INVALID: finalized Simplex block does not contain matching AnchorTimestampDigest"
+                    .into(),
+            );
+        }
+        let state_root = bundle
+            .get("state_root_hex")
+            .or_else(|| bundle.get("stateRootHex"))
+            .and_then(Value::as_str)
+            .and_then(|s| hex::decode(s).ok())
+            .and_then(|b| <[u8; 32]>::try_from(b).ok())
+            .unwrap_or([0u8; 32]);
+        return Ok(VerifiedTimestampToken {
+            digest,
+            submitter,
+            anchored_height,
+            anchored_timestamp_unix_ms,
+            fast_beacon,
+            latest_strong_beacon,
+            chain_id,
+            proven_at_height: certified_height,
+            state_root,
+            block_state_root: *target_block.expected_block_state_root,
+            consensus_pk_digest,
+            consensus_pk_pinned,
+        });
+    }
 
     let (
         chain_id,
         proven_at_height,
-        _block_ts_ms,
+        block_ts_ms,
         state_root,
         block_state_root,
         consensus_pk_digest,
         consensus_pk_pinned,
     ) = verify_v8_block_and_finality(bundle, pinned_consensus_pk_digest)?;
+
+    // `R2-TB-06` & `B09`: Bind `anchored_height` and `anchored_timestamp_unix_ms` against the
+    // authenticated finalized block header (`==` when proven at the anchoring block, strictly
+    // `<=` / `<= block_ts_ms` when proven at a later finalized block!).
+    if anchored_height > proven_at_height {
+        return Err(format!(
+            "TSA_TOKEN_INVALID: anchoredHeight {} exceeds proving block height {}",
+            anchored_height, proven_at_height
+        ));
+    }
+    if anchored_height == proven_at_height {
+        if anchored_timestamp_unix_ms != block_ts_ms {
+            return Err(format!(
+                "TSA_TOKEN_INVALID: anchoredTimestampUnixMs {} != finalized anchoring block timestamp {}",
+                anchored_timestamp_unix_ms, block_ts_ms
+            ));
+        }
+    } else if anchored_timestamp_unix_ms > block_ts_ms {
+        return Err(format!(
+            "TSA_TOKEN_INVALID: anchoredTimestampUnixMs {} > later proving block timestamp {}",
+            anchored_timestamp_unix_ms, block_ts_ms
+        ));
+    }
 
     let expected_key = tsa_digest_state_key(&digest);
     let key = hash_field(bundle, "stateKeyHex")?;

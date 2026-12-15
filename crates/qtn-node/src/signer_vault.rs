@@ -44,6 +44,7 @@ use rand::RngExt;
 use serde_bytes::{ByteArray, ByteBuf};
 use sha3::{Digest, Sha3_256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use zeroize::{Zeroize, Zeroizing};
 
 #[path = "signer_material.rs"]
@@ -59,8 +60,30 @@ pub const VAULT_ARGON2_M_COST_KIB: u32 = 65_536;
 pub const VAULT_ARGON2_T_COST: u32 = 3;
 /// Production RFC 9106 Argon2id parallelism (`1` lane, deterministic memory footprint).
 pub const VAULT_ARGON2_P_COST: u32 = 1;
-const MAX_ENCRYPTED_VAULT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_ENCRYPTED_VAULT_BYTES: usize = 32 * 1024 * 1024;
 const VAULT_BLOB_META_KEY_PREFIX: u8 = 0;
+/// Metadata key prefix for persisted [`VetKdDerivedBinding`] records (`V02`, disjoint from `0..=80`).
+const VETKD_DERIVED_BINDING_PREFIX: u8 = 120;
+
+/// Persistent binding written atomically to `vault_meta` when an optimistic `PQ-vetKD` share is
+/// derived (`V02`), preventing post-restart dispute replay under a forged `delta_z_packed`.
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct VetKdDerivedBinding {
+    #[cbor(key = 1)]
+    pub decision: ByteArray<32>,
+    #[cbor(key = 2)]
+    pub epoch: u64,
+    #[cbor(key = 3)]
+    pub session_id: u64,
+    #[cbor(key = 4)]
+    pub slot_id: u64,
+    #[cbor(key = 5)]
+    pub delta_z_digest: ByteArray<32>,
+    #[cbor(key = 6)]
+    pub transcript_digest: ByteArray<32>,
+    #[cbor(key = 7)]
+    pub output_digest: ByteArray<32>,
+}
 
 /// Sentinel `sub_slot` written by [`IsolatedSignerVault::consume_bundle`] to tombstone an entire
 /// `bundle_id` (blocking every `sub_slot` of that bundle across restarts and epochs).
@@ -234,8 +257,10 @@ impl ConsumedNonceFrame {
             }
             Material => self.bitmap == 0,
             Ready => {
-                self.bitmap.is_power_of_two()
-                    && self.bitmap <= 1 << 15
+                // `S03`: `bitmap` stores the exact sender `NodeId` (`1..=MAX_HEADER_NODE_ID = 65_535`)
+                // directly so rotated/sparse committees with `NodeId > 16` persist and recover cleanly.
+                self.bitmap >= 1
+                    && self.bitmap <= qtn_zk::poseidon::MAX_HEADER_NODE_ID
                     && (self.sub_slot as usize) < qtn_zk::threshold::SLOTS
                     && self.key_slot != ThresholdKeySlot::VetKd
             }
@@ -302,7 +327,7 @@ impl Read for ConsumedNonceFrame {
 }
 
 type ReservationKey = (ThresholdKeySlot, [u8; 32], u64, u64);
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct JournalIndex {
     reservations: BTreeMap<ReservationKey, ConsumedNonceFrame>,
     approvals: BTreeMap<(NonceTombstoneKind, ReservationKey, u32), ConsumedNonceFrame>,
@@ -352,7 +377,7 @@ impl JournalIndex {
             OfflineFreeze => self.frozen.insert(k),
             Ready => {
                 let entries = self.ready.entry((k, f.sub_slot)).or_default();
-                let sender = f.bitmap.trailing_zeros() + 1;
+                let sender = f.bitmap;
                 if let std::collections::btree_map::Entry::Vacant(v) = entries.entry(sender) {
                     v.insert(f.binding_digest);
                     true
@@ -823,6 +848,15 @@ pub struct IsolatedSignerVault<E: StorageContext> {
     consumed_whole_bundles: BTreeSet<u64>,
     consumed_any_slot_bundles: BTreeSet<u64>,
     consumed_vetkd_sessions: BTreeSet<u64>,
+    /// In-memory verified cache of the decoded Module-MP12 [`ReplicaVetKdShare`] keyed by
+    /// `(node_id, epoch, payload_sha3, mpk_digest)` (`V09`: eliminates 4x vault decode/verify per derivation).
+    cached_vetkd_share: Option<(
+        NodeId,
+        u64,
+        [u8; 32],
+        [u8; 32],
+        Arc<qtn_core::pq_vetkd::ReplicaVetKdShare>,
+    )>,
 }
 
 impl<E: StorageContext> IsolatedSignerVault<E> {
@@ -852,6 +886,93 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         self.vault_meta
             .take()
             .ok_or_else(|| "SIGNER_VAULT_POISONED: signer vault Metadata handle missing".into())
+    }
+
+    /// Loads and caches the verified Module-MP12 [`ReplicaVetKdShare`] in RAM keyed by
+    /// `(node_id, epoch, payload_sha3, mpk_digest)` (`V09`).
+    pub fn load_cached_vetkd_share(
+        &mut self,
+        epoch: u64,
+        mpk: &qtn_core::pq_vetkd::PqVetKdMasterPublicKey,
+    ) -> Result<Arc<qtn_core::pq_vetkd::ReplicaVetKdShare>, String> {
+        let raw_payload = self
+            .data
+            .vetkd_mp12_payload
+            .as_ref()
+            .ok_or("unprovisioned VetKd MP12 vault payload")?;
+        let payload_sha3: [u8; 32] = Sha3_256::digest(raw_payload.as_slice()).into();
+        let node = self.data.node_id;
+        let mpk_digest = *mpk.mpk_digest;
+        if let Some((cn, ce, cp, cm, ref arc)) = self.cached_vetkd_share {
+            if cn == node && ce == epoch && cp == payload_sha3 && cm == mpk_digest {
+                return Ok(Arc::clone(arc));
+            }
+        }
+        let rep = qtn_core::committee::vetkd_share_from_vault_bytes(
+            node,
+            epoch,
+            mpk,
+            raw_payload,
+            self.data.pairwise_prf_book(),
+        )?;
+        let arc = Arc::new(rep);
+        self.cached_vetkd_share = Some((node, epoch, payload_sha3, mpk_digest, Arc::clone(&arc)));
+        Ok(arc)
+    }
+
+    fn vetkd_binding_meta_key(decision: &[u8; 32]) -> U64 {
+        let h: [u8; 32] = Sha3_256::digest(decision).into();
+        U64::new(
+            VETKD_DERIVED_BINDING_PREFIX,
+            u64::from_be_bytes(h[..8].try_into().unwrap()),
+        )
+    }
+
+    /// Persists the exact `(decision, epoch, session_id, slot_id, delta_z_digest, transcript_digest, output_digest)`
+    /// binding durably in `vault_meta` BEFORE returning an optimistic share (`V02`).
+    pub async fn record_vetkd_derived_binding(
+        &mut self,
+        binding: &VetKdDerivedBinding,
+    ) -> Result<(), String> {
+        let key = Self::vetkd_binding_meta_key(&binding.decision);
+        if let Some(existing) = self.load_vetkd_derived_binding(&binding.decision)? {
+            if existing != *binding {
+                return Err("VETKD_DERIVED_BINDING_CONFLICT".into());
+            }
+            return Ok(());
+        }
+        let raw = cbor2::to_canonical_vec(binding)
+            .map_err(|e| format!("encode VetKdDerivedBinding failed: {e}"))?;
+        let mut meta = self.take_vault_meta()?;
+        meta.put(key, raw);
+        let synced = meta.sync().await.map_err(|e| {
+            self.poisoned = true;
+            format!("sync VetKdDerivedBinding failed: {e}")
+        })?;
+        self.vault_meta = Some(synced);
+        Ok(())
+    }
+
+    /// Loads the persisted [`VetKdDerivedBinding`] for `decision`, if any (`V02`).
+    pub fn load_vetkd_derived_binding(
+        &self,
+        decision: &[u8; 32],
+    ) -> Result<Option<VetKdDerivedBinding>, String> {
+        self.check_not_poisoned()?;
+        let meta = self
+            .vault_meta
+            .as_ref()
+            .ok_or("SIGNER_VAULT_POISONED: signer vault Metadata handle missing")?;
+        let key = Self::vetkd_binding_meta_key(decision);
+        let Some(raw) = meta.get(&key) else {
+            return Ok(None);
+        };
+        let b: VetKdDerivedBinding = cbor2::from_slice(raw)
+            .map_err(|e| format!("decode VetKdDerivedBinding failed: {e}"))?;
+        if *b.decision != *decision {
+            return Err("VETKD_DERIVED_BINDING_DECISION_COLLISION".into());
+        }
+        Ok(Some(b))
     }
 
     /// Creates and durably persists a new encrypted vault and empty fixed-frame WAL in `context`.
@@ -933,6 +1054,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             consumed_whole_bundles: BTreeSet::new(),
             consumed_any_slot_bundles: BTreeSet::new(),
             consumed_vetkd_sessions: BTreeSet::new(),
+            cached_vetkd_share: None,
         };
         vault.replay_existing_wal().await?;
         vault.discard_interrupted().await?;
@@ -1023,6 +1145,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             consumed_whole_bundles: BTreeSet::new(),
             consumed_any_slot_bundles: BTreeSet::new(),
             consumed_vetkd_sessions: BTreeSet::new(),
+            cached_vetkd_share: None,
         };
         vault.replay_existing_wal().await?;
         vault.discard_interrupted().await?;
@@ -1203,7 +1326,9 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
     ) -> Result<(), String> {
         let key = ((f.key_slot, f.key_id, f.epoch, f.primary_id), f.sub_slot);
         if f.kind != NonceTombstoneKind::Ready
-            || headers.keys().any(|i| !(1..=16).contains(i))
+            || headers
+                .keys()
+                .any(|&i| i == 0 || i > qtn_zk::poseidon::MAX_HEADER_NODE_ID)
             || self.journal_index.ready.get(&key).is_some_and(|prior| {
                 prior
                     .iter()
@@ -1212,6 +1337,9 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         {
             return Err("conflicting or shrinking delivery coverage".into());
         }
+        // `S03` + `S06`: Validate all new sender headers first, then append all frames and perform
+        // ONE WAL sync + ONE Metadata watermark sync for the entire batch before returning ready.
+        let mut new_frames = Vec::new();
         for (&i, h) in headers {
             if !self
                 .journal_index
@@ -1219,15 +1347,98 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
                 .get(&key)
                 .is_some_and(|old| old.contains_key(&i))
             {
-                self.record_authorized(ConsumedNonceFrame {
-                    bitmap: 1 << (i - 1),
+                new_frames.push(ConsumedNonceFrame {
+                    bitmap: i,
                     binding_digest: **h,
                     ..f
-                })
-                .await?;
+                });
             }
         }
+        if !new_frames.is_empty() {
+            self.record_authorized_batch(&new_frames).await?;
+        }
         Ok(())
+    }
+
+    /// Atomically validates, appends, and syncs a batch of frames with ONE WAL `sync()` and ONE
+    /// Metadata watermark `sync()` (`S06`: preserves persist-before-release ordering).
+    pub async fn record_authorized_batch(
+        &mut self,
+        frames: &[ConsumedNonceFrame],
+    ) -> Result<u64, String> {
+        self.check_not_poisoned()?;
+        if frames.is_empty() {
+            return Err("empty WAL batch".into());
+        }
+        for frame in frames {
+            if frame.key_slot != self.data.key_slot || frame.epoch != self.data.epoch {
+                return Err("wrong WAL epoch or slot".into());
+            }
+            if !frame.canonical() {
+                return Err("invalid WAL frame".into());
+            }
+        }
+        // Pre-validate the entire batch on a cloned check against `journal_index` before mutating disk.
+        let mut staged_index = self.journal_index.clone();
+        for &frame in frames {
+            staged_index.accept(frame)?;
+        }
+        let wal = self.take_wal()?;
+        self.poisoned = true;
+        let mut cur_wal = wal;
+        let mut last_pos = 0u64;
+        for frame in frames {
+            match cur_wal.append(frame).await {
+                Ok((w, pos)) => {
+                    cur_wal = w;
+                    last_pos = pos;
+                }
+                Err(e) => {
+                    self.poisoned = true;
+                    return Err(format!("append signer WAL frame batch failed: {e}"));
+                }
+            }
+        }
+        let wal = match cur_wal.sync().await {
+            Ok(w) => w,
+            Err(e) => {
+                self.poisoned = true;
+                return Err(format!("sync signer WAL frame batch failed: {e}"));
+            }
+        };
+        let needs_meta_sync = frames.iter().any(|f| f.key_id != [0; 32]);
+        if needs_meta_sync {
+            let mut meta = self.vault_meta.take().ok_or("vault metadata missing")?;
+            for frame in frames {
+                if frame.key_id != [0; 32]
+                    && matches!(
+                        frame.kind,
+                        NonceTombstoneKind::Close | NonceTombstoneKind::OpenWinner
+                    )
+                {
+                    meta.remove(&U64::new(
+                        material::bank(frame.epoch) + material::ALLOCATION,
+                        frame.primary_id,
+                    ));
+                    for i in 1..=(qtn_zk::threshold::SLOTS as u8) {
+                        meta.remove(&U64::new(material::bank(frame.epoch) + i, frame.primary_id));
+                    }
+                }
+            }
+            meta.put(U64::new(0, 1), wal.size().to_be_bytes().to_vec());
+            self.vault_meta = Some(
+                meta.sync()
+                    .await
+                    .map_err(|e| format!("sync WAL watermark batch: {e}"))?,
+            );
+        }
+        self.wal = Some(wal);
+        self.poisoned = false;
+        self.journal_index = staged_index;
+        for frame in frames {
+            self.record_frame_in_memory(frame);
+        }
+        Ok(last_pos)
     }
 
     pub(crate) async fn pin_approval(&mut self, f: ConsumedNonceFrame) -> Result<(), String> {
@@ -2357,5 +2568,100 @@ mod tests {
             prf[&1].peer_seeds.clone(),
         );
         assert!(encrypt_vault_bytes(&bad_vetkd, b"v23-pass", 50).is_err());
+    }
+
+    #[test]
+    fn test_s03_s06_large_node_id_and_batched_confirm_headers() {
+        use commonware_runtime::deterministic;
+        use qtn_core::threshold::{Headers, Id};
+
+        let key_id = [0x77u8; 32];
+        let req_digest = [0x88u8; 32];
+        let sparse_ids: Vec<u32> = vec![101, 205, 512, 1024, 4096, 16384, 32768, 60000, 65535];
+        let mut headers: Headers = BTreeMap::new();
+        for &id in &sparse_ids {
+            headers.insert(id, Id::new([(id & 0xFF) as u8 ^ 0xA5; 32]));
+        }
+
+        let headers_first = headers.clone();
+        let (_, ckpt) = deterministic::Runner::default().start_and_recover(|context| async move {
+            let mut vault = IsolatedSignerVault::create_with_rounds(
+                context.child("s03_s06"),
+                "signer-s03-s06",
+                SignerVaultData::generate_fresh(
+                    101,
+                    ThresholdKeySlot::Ica,
+                    1,
+                    vec![],
+                    vec![],
+                    BTreeMap::new(),
+                ),
+                b"pass",
+                50,
+            )
+            .await
+            .unwrap();
+
+            let base_frame = ConsumedNonceFrame {
+                kind: NonceTombstoneKind::Ready,
+                key_slot: ThresholdKeySlot::Ica,
+                epoch: 1,
+                primary_id: 7,
+                sub_slot: 0,
+                bitmap: 0,
+                key_id,
+                request_digest: req_digest,
+                binding_digest: [0u8; 32],
+            };
+
+            // `S03` + `S06`: Confirming 9 sparse large NodeIds (`101..=65535`) succeeds in ONE batched sync!
+            vault.confirm_headers(base_frame, &headers_first).await.unwrap();
+            // Idempotent re-confirmation of same headers succeeds with 0 new writes:
+            vault.confirm_headers(base_frame, &headers_first).await.unwrap();
+
+            // Conflicting digest for any large NodeId MUST be rejected:
+            let mut conflicting = headers_first.clone();
+            conflicting.insert(65535, Id::new([0xFF; 32]));
+            assert!(vault.confirm_headers(base_frame, &conflicting).await.is_err());
+
+            // Shrinking coverage MUST be rejected:
+            let mut shrunk = headers_first.clone();
+            shrunk.remove(&101);
+            assert!(vault.confirm_headers(base_frame, &shrunk).await.is_err());
+        });
+
+        // Cold restart recovery MUST preserve all 9 exact sparse large NodeIds (`101..=65535`)!
+        deterministic::Runner::from(ckpt).start(|context| async move {
+            let mut recovered = IsolatedSignerVault::open_with_rounds(
+                context.child("s03_s06_reopen"),
+                "signer-s03-s06",
+                b"pass",
+                50,
+            )
+            .await
+            .unwrap();
+            let base_frame = ConsumedNonceFrame {
+                kind: NonceTombstoneKind::Ready,
+                key_slot: ThresholdKeySlot::Ica,
+                epoch: 1,
+                primary_id: 7,
+                sub_slot: 0,
+                bitmap: 0,
+                key_id,
+                request_digest: req_digest,
+                binding_digest: [0u8; 32],
+            };
+            // Re-confirming original headers after restart passes, while adding a 10th sparse NodeId works:
+            let mut extended = headers.clone();
+            extended.insert(65000, Id::new([0x33; 32]));
+            recovered
+                .confirm_headers(base_frame, &extended)
+                .await
+                .unwrap();
+            // Rejecting conflict on a recovered large NodeId proves exact NodeId persisted across WAL reload:
+            let mut conflict = extended.clone();
+            conflict.insert(60000, Id::new([0x01; 32]));
+            assert!(recovered.confirm_headers(base_frame, &conflict).await.is_err());
+        });
     }
 }

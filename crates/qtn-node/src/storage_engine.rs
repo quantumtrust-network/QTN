@@ -807,12 +807,24 @@ impl<E: StorageContext + Spawner + Supervisor> QtnStorageEngine<E, Sequential> {
 
 impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, S> {
     /// Opens all four storage pillars and executes `RFC-002 §5.2–§5.3` Window A / B / C crash
-    /// alignment against `QtnStateDb`'s authoritative WAL commit metadata.
+    /// alignment against `QtnStateDb`'s authoritative WAL commit metadata (in-memory MTC tiles).
     pub async fn open(
         context: E,
         partition_prefix: &str,
         strategy: S,
         profile: StorageProfile,
+    ) -> Result<Self, String> {
+        Self::open_with_mtc_dir(context, partition_prefix, strategy, profile, None).await
+    }
+
+    /// Opens all four storage pillars with an optional filesystem directory for the disk-backed
+    /// bounded-LRU height-8 `C2SP mtc-tlog` tile store (`R2-MT-02`, `M08`).
+    pub async fn open_with_mtc_dir(
+        context: E,
+        partition_prefix: &str,
+        strategy: S,
+        profile: StorageProfile,
+        mtc_tile_dir: Option<std::path::PathBuf>,
     ) -> Result<Self, String> {
         let (
             page_cache,
@@ -985,11 +997,26 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
                     .is_some_and(|wm| aux.committed_height <= wm.height && aux.journal_ordinals <= target_journal_ordinals)
             });
 
-        let (mut mtc_store, replay_from_ord, expected_recovered_ct_leaves, expected_recovered_ct_root) =
+        let (
+            mut mtc_store,
+            replay_from_ord,
+            expected_recovered_ct_leaves,
+            expected_recovered_ct_root,
+            deferred_inmem_anchor,
+        ) = if let Some(ref tile_dir) = mtc_tile_dir {
+            // Production disk-backed bounded-LRU height-8 tile store (`R2-MT-02`, `M08`):
             if let Some(ref aux) = persisted_mtc_aux {
-                let inner = qtn_core::mtc_plants::tiled_log::MtcDualTrackTiledStore::from_portable_snapshot_bytes(
-                    &aux.portable_store_bytes,
-                )?;
+                let inner = if let Some(disk_inner) =
+                    qtn_core::mtc_plants::tiled_log::MtcDualTrackTiledStore::open_and_reconcile_disk_anchor(
+                        tile_dir.clone(),
+                        &aux.portable_store_bytes,
+                    )? {
+                    disk_inner
+                } else {
+                    qtn_core::mtc_plants::tiled_log::MtcDualTrackTiledStore::from_portable_snapshot_bytes(
+                        &aux.portable_store_bytes,
+                    )?
+                };
                 if inner.ct_commitment_root() != *aux.post_ct_mmb_root
                     || inner.total_active_entries() != aux.post_ct_mmb_leaves
                 {
@@ -1011,47 +1038,220 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
                     aux.journal_ordinals,
                     exp_leaves,
                     Some(exp_root),
+                    None,
                 )
             } else {
+                let mut disk_store = MtcTiledLogStore::open_or_init(tile_dir, QTN_DEFAULT_PEN)?;
+                let disk_entries = disk_store.inner().total_active_entries();
+                let disk_root = disk_store.ct_mmb_root();
+                let aligned_already = disk_entries == target_ct_leaves
+                    && wal_meta
+                        .as_ref()
+                        .is_none_or(|wm| disk_root == *wm.ct_mmb_root);
+                let start_ord = if aligned_already {
+                    target_journal_ordinals
+                } else if disk_entries <= target_ct_leaves
+                    && disk_store.inner().track_a_retired_ranges.is_empty()
+                    && disk_store.inner().track_b_retired_ranges.is_empty()
+                {
+                    disk_entries
+                } else {
+                    // Torn crash wrote MTC tiles ahead of QtnStateDb WAL: reset tile dir and
+                    // stream-replay the exact committed prefix from `mtc_journal`.
+                    let _ = std::fs::remove_dir_all(tile_dir);
+                    disk_store = MtcTiledLogStore::open_or_init(tile_dir, QTN_DEFAULT_PEN)?;
+                    0
+                };
+                (
+                    disk_store,
+                    start_ord,
+                    target_ct_leaves,
+                    wal_meta.as_ref().map(|wm| *wm.ct_mmb_root),
+                    None,
+                )
+            }
+        } else if let Some(ref aux) = persisted_mtc_aux {
+            let wm = wal_meta.as_ref().unwrap();
+            let (exp_leaves, exp_root) = if aux.committed_height == wm.height
+                && aux.journal_ordinals == target_journal_ordinals
+            {
+                (aux.post_ct_mmb_leaves, *aux.post_ct_mmb_root)
+            } else {
+                (wm.ct_mmb_leaves, *wm.ct_mmb_root)
+            };
+            if aux.portable_store_bytes.starts_with(b"MTDA") {
+                // Compact `b"MTDA"` anchor without tile dir (Simulation): stream `mtc_journal`
+                // without buffering in RAM, skipping retired generations, and apply metadata at
+                // `aux.journal_ordinals` (`M08`).
                 (
                     MtcTiledLogStore::new_in_memory(QTN_DEFAULT_PEN),
                     0,
-                    target_ct_leaves,
-                    wal_meta.as_ref().map(|wm| *wm.ct_mmb_root),
+                    exp_leaves,
+                    Some(exp_root),
+                    Some((aux.journal_ordinals, aux.portable_store_bytes.to_vec())),
                 )
+            } else {
+                let inner = qtn_core::mtc_plants::tiled_log::MtcDualTrackTiledStore::from_portable_snapshot_bytes(
+                    &aux.portable_store_bytes,
+                )?;
+                if inner.ct_commitment_root() != *aux.post_ct_mmb_root
+                    || inner.total_active_entries() != aux.post_ct_mmb_leaves
+                {
+                    return Err(
+                        "4-pillar invariant violation: PersistedEngineMtcAux snapshot root/leaves mismatch"
+                            .into(),
+                    );
+                }
+                (
+                    MtcTiledLogStore::from_inner(inner),
+                    aux.journal_ordinals,
+                    exp_leaves,
+                    Some(exp_root),
+                    None,
+                )
+            }
+        } else {
+            (
+                MtcTiledLogStore::new_in_memory(QTN_DEFAULT_PEN),
+                0,
+                target_ct_leaves,
+                wal_meta.as_ref().map(|wm| *wm.ct_mmb_root),
+                None,
+            )
+        };
+
+        // Parse layout from `deferred_inmem_anchor` (if present) so streaming replay skips retired
+        // generations and aligns rotations cleanly without O(N) buffering (`M08`).
+        let inmem_anchor_layout = match deferred_inmem_anchor {
+            Some((anchor_ord, ref anchor_bytes)) => {
+                let layout = qtn_core::mtc_plants::tiled_log::MtcDualTrackTiledStore::inspect_disk_anchor_layout(
+                    anchor_bytes,
+                )?
+                .ok_or("CORRUPT_MTDA_ANCHOR_LAYOUT")?;
+                Some((anchor_ord, anchor_bytes.as_slice(), layout))
+            }
+            None => None,
+        };
+        let is_retired_log = |track: MtcCaTrack, log_no: u16| -> bool {
+            let Some((_, _, (_, _, ref ret_a, ref ret_b))) = inmem_anchor_layout else {
+                return false;
             };
+            let ranges = match track {
+                MtcCaTrack::TrackAPublicWebPki => ret_a,
+                MtcCaTrack::TrackBSovereignAgent => ret_b,
+            };
+            let start_s = (log_no as u64) << 48;
+            ranges
+                .iter()
+                .any(|r| start_s >= r.start_inclusive && start_s <= r.end_inclusive)
+        };
+
+        let apply_anchor_boundary = |store: &mut MtcTiledLogStore| -> Result<(), String> {
+            let Some((_, anchor_bytes, (cur_a, cur_b, ref ret_a, ref ret_b))) = inmem_anchor_layout
+            else {
+                return Ok(());
+            };
+            while store.current_log_number(MtcCaTrack::TrackAPublicWebPki) < cur_a {
+                store.rotate_to_next_log(MtcCaTrack::TrackAPublicWebPki)?;
+            }
+            while store.current_log_number(MtcCaTrack::TrackBSovereignAgent) < cur_b {
+                store.rotate_to_next_log(MtcCaTrack::TrackBSovereignAgent)?;
+            }
+            for r in ret_a {
+                let no = (r.start_inclusive >> 48) as u16;
+                store
+                    .inner_mut()
+                    .drop_retired_generation_in_memory(MtcCaTrack::TrackAPublicWebPki, no, *r);
+            }
+            for r in ret_b {
+                let no = (r.start_inclusive >> 48) as u16;
+                store
+                    .inner_mut()
+                    .drop_retired_generation_in_memory(MtcCaTrack::TrackBSovereignAgent, no, *r);
+            }
+            store.inner_mut().apply_disk_anchor_meta(anchor_bytes)?;
+            Ok(())
+        };
+
+        let mut anchor_applied = false;
+        if let Some((0, _, _)) = inmem_anchor_layout {
+            apply_anchor_boundary(&mut mtc_store)?;
+            anchor_applied = true;
+        }
 
         if replay_from_ord < target_journal_ordinals && j_bounds.start < j_bounds.end {
-            let mut by_ordinal: BTreeMap<u64, (MtcCaTrack, u16, MtcLogEntry)> = BTreeMap::new();
+            // Stream sequentially in ascending ordinal order (`O(1)` memory, zero `by_ordinal`
+            // full-log buffering; `M08`).
+            let mut expected_ord = replay_from_ord;
+            let mut batch_key: Option<(MtcCaTrack, u16)> = None;
+            let mut batch_entries: Vec<MtcLogEntry> = Vec::with_capacity(256);
+            let flush_batch = |store: &mut MtcTiledLogStore,
+                               key_opt: &mut Option<(MtcCaTrack, u16)>,
+                               entries: &mut Vec<MtcLogEntry>|
+             -> Result<(), String> {
+                if let Some((track, log_no)) = key_opt.take() {
+                    if !entries.is_empty() {
+                        while store.current_log_number(track) < log_no {
+                            store.rotate_to_next_log(track)?;
+                        }
+                        let log = store.log_mut(track, log_no).ok_or_else(|| {
+                            format!("MtcTiledLogStore journal references missing generation {log_no}")
+                        })?;
+                        log.append_entries(entries)?;
+                        entries.clear();
+                    }
+                }
+                Ok(())
+            };
+
             let stream = mtc_journal
                 .replay(j_bounds, NZUsize!(64 * 1024), ReadOptions::default())
                 .await
                 .map_err(|e| format!("MtcTiledLogStore journal replay failed: {e}"))?;
             pin_mut!(stream);
-            while let Some(batch_res) = stream.next().await {
+            'replay_loop: while let Some(batch_res) = stream.next().await {
                 let batch = batch_res
                     .map_err(|e| format!("corrupt frame in MtcTiledLogStore journal: {e}"))?;
                 for raw in batch.items {
+                    if expected_ord >= target_journal_ordinals {
+                        break 'replay_loop;
+                    }
                     let (ord, track, log_no, entry) = decode_mtc_journal_frame(&raw)?;
-                    if ord >= replay_from_ord && ord < target_journal_ordinals {
-                        by_ordinal.insert(ord, (track, log_no, entry));
+                    if ord < replay_from_ord {
+                        continue;
+                    }
+                    if ord != expected_ord {
+                        return Err(format!(
+                            "4-pillar invariant violation: MtcTiledLogStore journal expected ordinal {expected_ord}, got {ord}"
+                        ));
+                    }
+                    if !is_retired_log(track, log_no) {
+                        let key = (track, log_no);
+                        if batch_key != Some(key) || batch_entries.len() >= 256 {
+                            flush_batch(&mut mtc_store, &mut batch_key, &mut batch_entries)?;
+                            batch_key = Some(key);
+                        }
+                        batch_entries.push(entry);
+                    }
+                    expected_ord += 1;
+                    if !anchor_applied
+                        && inmem_anchor_layout.as_ref().is_some_and(|(ao, _, _)| expected_ord == *ao)
+                    {
+                        flush_batch(&mut mtc_store, &mut batch_key, &mut batch_entries)?;
+                        apply_anchor_boundary(&mut mtc_store)?;
+                        anchor_applied = true;
                     }
                 }
             }
-            for ord in replay_from_ord..target_journal_ordinals {
-                let (track, log_no, entry) = by_ordinal.remove(&ord).ok_or_else(|| {
-                    format!(
-                        "4-pillar invariant violation: MtcTiledLogStore journal missing committed leaf_ordinal {ord}"
-                    )
-                })?;
-                while mtc_store.current_log_number(track) < log_no {
-                    mtc_store.rotate_to_next_log(track)?;
-                }
-                let log = mtc_store.log_mut(track, log_no).ok_or_else(|| {
-                    format!("MtcTiledLogStore journal references missing generation {log_no}")
-                })?;
-                log.append_entries(std::slice::from_ref(&entry))?;
+            flush_batch(&mut mtc_store, &mut batch_key, &mut batch_entries)?;
+            if expected_ord < target_journal_ordinals {
+                return Err(format!(
+                    "4-pillar invariant violation: MtcTiledLogStore journal missing committed leaf_ordinal {expected_ord}"
+                ));
             }
+        }
+        if !anchor_applied && inmem_anchor_layout.is_some() {
+            apply_anchor_boundary(&mut mtc_store)?;
         }
 
         if *block_mmb.leaves() != target_block_leaves {
@@ -1332,12 +1532,12 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
         Ok(())
     }
 
-    /// Persists the full multi-generation MTC store metadata (checkpoints, landmarks, rotations,
-    /// retired serial ranges) into `HeadMeta` so cold restarts recover all active & historical
-    /// generations losslessly (`S05`, `M08`).
+    /// Persists compact multi-generation MTC metadata (`b"MTDA"`, `< 2 KiB` — frontiers,
+    /// checkpoints, landmarks, rotations, retired serial ranges, ZERO full entry wires) into
+    /// `HeadMeta` so checkpoints/rotations stay `O(1)` in disk I/O and RAM (`R2-MT-02`, `M08`).
     async fn persist_mtc_aux_metadata(&mut self) -> Result<(), String> {
         self.check_not_poisoned()?;
-        let portable = self.mtc_store.inner().to_portable_snapshot_bytes()?;
+        let compact_anchor = self.mtc_store.inner().to_disk_anchor_bytes()?;
         let ct_root = self.mtc_store.ct_mmb_root();
         let ct_leaves = self.mtc_store.inner().total_active_entries();
         let cur_h = self.committed_height();
@@ -1346,7 +1546,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
             journal_ordinals: self.mtc_journal_ordinals,
             post_ct_mmb_leaves: ct_leaves,
             post_ct_mmb_root: ByteArray::new(ct_root),
-            portable_store_bytes: ByteBuf::from(portable),
+            portable_store_bytes: ByteBuf::from(compact_anchor),
         };
         let aux_bytes =
             cbor2::to_canonical_vec(&aux).map_err(|e| format!("encode PersistedEngineMtcAux: {e}"))?;
@@ -1407,8 +1607,15 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
         if cp.ca_id != log.ca_id || cp.tree_size > log.tree_size() {
             return Err("PUBLISHED_CHECKPOINT_EXCEEDS_LOG_TREE_SIZE".into());
         }
-        log.latest_checkpoint = Some(cp);
+        log.record_published_checkpoint(cp);
         log.validate_landmarks_and_checkpoint_integrity()?;
+        if log
+            .latest_checkpoint
+            .as_ref()
+            .is_some_and(|c| c.has_complete_note_meta())
+        {
+            let _ = log.flush_checkpoint_note_meta(0);
+        }
         self.persist_mtc_aux_metadata().await
     }
 
@@ -1735,7 +1942,9 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
             }
         }
         chain.restore_from_state_entries(&static_anchor, *anchor.header_hash, entries)?;
-        chain.cert_registry.mtc_logs = self.mtc_store.inner().clone();
+        // Share ONLY the lightweight `O(1)` (`~4 KiB`) frontier-only view with `canonical_chain`
+        // so `QtnStorageEngine` remains the single disk-backed tile owner (`R2-MT-02`).
+        chain.cert_registry.mtc_logs = self.mtc_store.inner().to_frontier_only_clone();
         Ok(Some(anchor))
     }
 
@@ -3022,6 +3231,7 @@ mod tests {
                 updated_at_height: 1,
                 expires_at_height: 1 + (1_750_600_000 - 1_750_000_000 + 1) / 2,
                 status: CertLifecycleStatus::Active,
+                expires_at_unix_secs: 0,
             };
             let sys_ops = vec![SystemOp::AppendMtcLogEntry {
                 track: track_a,
@@ -3234,6 +3444,7 @@ mod tests {
                 updated_at_height: 1,
                 expires_at_height: exp_h,
                 status: CertLifecycleStatus::Active,
+                expires_at_unix_secs: 0,
             };
             let serial_b =
                 encode_mtc_serial(qtn_core::mtc_plants::TRACK_B_INITIAL_LOG_NUMBER, 0)
@@ -3248,6 +3459,7 @@ mod tests {
                 updated_at_height: 1,
                 expires_at_height: exp_h,
                 status: CertLifecycleStatus::Active,
+                expires_at_unix_secs: 0,
             };
             let smt_key_b = leaf_or_mtc_cert_smt_key(&chain.ica_ski, QTN_DEFAULT_PEN, &serial_b);
             let revoked = CtCertRecord {
@@ -3581,6 +3793,7 @@ mod tests {
                 updated_at_height: 1,
                 expires_at_height: 1 + (1_750_100_000 - 1_750_000_000 + 1) / 2,
                 status: CertLifecycleStatus::Active,
+                expires_at_unix_secs: 0,
             };
             let prep1 = chain
                 .prepare_simplex_block(

@@ -76,12 +76,12 @@ A practical question immediately pops up: *"If Landmarks are published periodica
 
 ### 4.1 Strict Dual-Track Physical Isolation (`Track A` vs. `Track B`)
 
-Public browser root programs enforce strict rules: a tree trusted for public websites (`serverAuth`) must never mix in enterprise client certificates, VPN identities, or custom URI SANs. QuantumTrust enforces **physical tree and Trust Anchor ID separation** under Private Enterprise Number (`PEN`) `64829`:
+Public browser root programs enforce strict rules: a tree trusted for public websites (`serverAuth`) must never mix in enterprise client certificates, VPN identities, or custom URI SANs. QuantumTrust enforces **physical tree and Trust Anchor ID separation** under Private Enterprise Number (`PEN`) `56555` (`CA ID = <56555>.<track>`, `Log ID = <56555>.<track>.0.<log_number>`; note that `1.3.6.1.4.1.64829.2.2` is the separate C2SP `mtc-tlog` log-prefix X.509 extension OID):
 
 | Track | Trust Anchor Prefix (`TrustAnchorId`) | `log_number` Range | Allowed Workloads & ACME Profiles | Mirror Cosigner Policy |
 | :--- | :--- | :--- | :--- | :--- |
-| **`Track A`** *(Public Web TLS)* | `<64829>.1.<log_number>` | `1 ..= 32,768` (`0x0001..=0x8000`) | Pure `id-kp-serverAuth` DNS/IP web certificates (`mtcServer` 45d, `mtcShortlived` 10d; hard 47-day ceiling) | **Strict Fail-Closed**: requires `CA + >= 2` distinct external Mirror Cosigners |
-| **`Track B`** *(Enterprise, mTLS & Agents)* | `<64829>.2.<log_number>` | `32,769 ..= 65,535` (`0x8001..=0xFFFF`) | `clientAuth` / `mTLS`, microservice meshes, autonomous AI agent URI SANs | Governed Track B cosigner policy; completely isolated from public browser trust anchors |
+| **`Track A`** *(Public Web TLS)* | `56555.1` (log `56555.1.0.<log_number>`) | `1 ..= 32,768` (`0x0001..=0x8000`) | Pure `id-kp-serverAuth` DNS/IP web certificates (`mtcServer` 45d, `mtcShortlived` 7d; hard 47-day ceiling) | **Strict Fail-Closed**: requires `CA + >= 2` distinct external Mirror Cosigners |
+| **`Track B`** *(Enterprise, mTLS & Agents)* | `56555.2` (log `56555.2.0.<log_number>`) | `32,769 ..= 65,535` (`0x8001..=0xFFFF`) | `clientAuth` / `mTLS`, microservice meshes, autonomous AI agent URI SANs | Governed Track B cosigner policy; completely isolated from public browser trust anchors |
 
 Every certificate receives a **deterministic 64-bit serial number**:
 $$\text{serial} = (\text{log\_number} \ll 48) \;\mid\; \text{leaf\_index} \quad (\ge 2^{48})$$
@@ -97,13 +97,14 @@ Instead of forcing billions of clients or mirrors to query a live SQL/RPC databa
   - `/mtc/{track}/{log_no}/tile/{level}/{index...}` (`Cache-Control: public, max-age=31536000, immutable`)
   - `/mtc/{track}/{log_no}/tile/entries/{index...}`
 - Any off-the-shelf CDN, S3/R2 bucket, or nginx cache can mirror the entire global PKI effortlessly.
+- **Disk-Backed Multi-Host Validator Storage & `O(Δ)` Zero-Clone Rollback**: On multi-host `qtn-validator` nodes, the in-memory chain runs in `frontier_only` mode (keeping only `O(log N)` frontier hashes in RAM) while full entries and height-8 tiles persist directly in `QtnStorageEngine.mtc_tiles` (`MtcTiledLogStore`), with speculative `O(Δ)` batch rollback and explicit multi-host checkpoint publishing (`POST /rpc/mtc/{track}/publish-checkpoint`).
 - **Zero-Compaction Generation Pruning**: Because certificates have short lifetimes ($\le 47$ days), once an entire `log_number` generation expires, nodes retire its whole tile directory in **$O(1)$ filesystem operations** while recording a signed `RetiredSerialRange` so old certificates from retired generations can never be replayed.
 
 ### 4.3 RFC 9925 Unsigned MTC CA Anchor
 
 Because cryptographic trust in MTC comes from cosigned checkpoints and TLS `trust_anchors` (`draft-ietf-tls-trust-anchor-ids`) rather than a traditional CA signature chain, `GET /pki/mtc/{track}/ca.pem` emits a standards-compliant **RFC 9925 unsigned MTC CA certificate** carrying:
 - `id-pe-mtcCertificationAuthority-SHA256` (`1.3.6.1.5.5.7.1.38`), and
-- Log-prefix discovery (`1.3.6.1.4.1.64829.2.2`).
+- Log-prefix discovery extension (`1.3.6.1.4.1.64829.2.2`, ASN.1 `SEQUENCE OF IA5String` per `c2sp.org/mtc-tlog`).
 
 ---
 
@@ -120,7 +121,9 @@ QuantumTrust's offline verifier (`verify_mtc_certificate` in `crates/qtn-core/sr
 5. Reconstructs the exact `MTCLogEntry` leaf directly from the X.509 `TBS` fields (so a certificate cannot lie about any field);
 6. Recomputes the RFC 9162 / PLANTS SHA-256 Merkle subtree root from the proof hashes and verifies either:
    - **Landmark-Relative (0-sig)**: exact match against a locally trusted Landmark `(start=0, end, root_hash)`, or
-   - **Standalone**: valid `CA Cosigner` signature **plus** `>= 2` distinct trusted Mirror Cosigner `ML-DSA-44` signatures (`2,420 B` each, matching `c2sp.org/mtc-tlog` & Chrome CQRP, with PK-bound `signed-note` 4-byte `key_id` and independent mirror witness timestamps) over `"subtree/v1\n\0"`.
+   - **Standalone**: valid `CA Cosigner` signature **plus** `>= 2` distinct trusted Mirror Cosigner `ML-DSA-44` signatures (`2,420 B` each, matching `c2sp.org/mtc-tlog` & Chrome CQRP, with C2SP `0x06` `signed-note` 4-byte key ID `SHA-256(name || "\n" || 0x06 || pk)[..4]` and independent mirror witness timestamps validated against revocation windows) over `"subtree/v1\n\0"`.
+
+For air-gapped verification without any HTTP calls, `qtn-cli mtc-verify` also accepts local `--checkpoint-file`, `--landmarks-file`, and `--revocation-status` inputs while enforcing the identical trust-pinning and freshness rules.
 
 **Emergency Revocation Is Permanently `0 Gas`**: Reporting a compromised TLS key is a public security good. `POST /acme/revoke-cert` costs **`0 Gas`**, immediately publishing the serial into the CA-signed MTC revocation feed and setting `replaced: true` on RFC 9773 ACME Renewal Info (`GET /acme/renewal-info/{certID}`) so automated clients rotate within minutes.
 

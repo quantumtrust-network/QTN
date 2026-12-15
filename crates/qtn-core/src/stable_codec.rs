@@ -363,6 +363,9 @@ pub struct CtCertRecordRepr {
     #[cbor(key = 8)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_call: Option<u64>,
+    #[cbor(key = 9)]
+    #[serde(default)]
+    pub expires_at_unix_secs: u64,
 }
 
 impl StableCodec for CtCertRecord {
@@ -387,6 +390,7 @@ impl StableCodec for CtCertRecord {
                 | CertLifecycleStatus::CanceledIssuance { call_id, .. } => Some(call_id),
                 _ => None,
             },
+            expires_at_unix_secs: self.expires_at_unix_secs,
         })
     }
 
@@ -417,6 +421,7 @@ impl StableCodec for CtCertRecord {
             updated_at_height: repr.updated_at_height,
             expires_at_height: repr.expires_at_height,
             status,
+            expires_at_unix_secs: repr.expires_at_unix_secs,
         })
     }
 }
@@ -1321,6 +1326,18 @@ pub struct ChainLedgerSnapshotRepr {
     #[cbor(key = 40)]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub beacon_entries: Vec<BeaconNamespaceEntry>,
+    #[cbor(key = 41)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub beacon_l1_validators: Vec<AccountId>,
+    #[cbor(key = 42)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub beacon_window_slots: u64,
+    #[cbor(key = 43)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub active_beacon_round_start_height: u64,
+    #[cbor(key = 44)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub active_beacon_round_start_slot: u64,
 }
 
 impl StableCodec for ChainLedgerSnapshot {
@@ -1384,6 +1401,10 @@ impl StableCodec for ChainLedgerSnapshot {
             beacon_window_blocks: self.beacon_window_blocks,
             beacon_buffer: self.beacon_buffer.clone(),
             beacon_entries: self.beacon_entries.clone(),
+            beacon_l1_validators: self.beacon_l1_validators.clone(),
+            beacon_window_slots: self.beacon_window_slots,
+            active_beacon_round_start_height: self.active_beacon_round_start_height,
+            active_beacon_round_start_slot: self.active_beacon_round_start_slot,
         })
     }
 
@@ -1445,6 +1466,10 @@ impl StableCodec for ChainLedgerSnapshot {
             beacon_window_blocks: repr.beacon_window_blocks,
             beacon_buffer: repr.beacon_buffer,
             beacon_entries: repr.beacon_entries,
+            beacon_l1_validators: repr.beacon_l1_validators,
+            beacon_window_slots: repr.beacon_window_slots,
+            active_beacon_round_start_height: repr.active_beacon_round_start_height,
+            active_beacon_round_start_slot: repr.active_beacon_round_start_slot,
         })
     }
 }

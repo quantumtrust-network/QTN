@@ -19,7 +19,15 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parent.parent
-BIN = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")) / "release"
+_TARGET_DIR = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target"))
+_PROFILE = os.environ.get("QTN_PROFILE")
+if not _PROFILE:
+    _PROFILE = (
+        "ci"
+        if ((_TARGET_DIR / "ci" / "qtn-validator").exists() and not (_TARGET_DIR / "release" / "qtn-validator").exists())
+        else "release"
+    )
+BIN = _TARGET_DIR / _PROFILE
 
 
 def addresses(n):

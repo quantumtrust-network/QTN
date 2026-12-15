@@ -175,6 +175,13 @@ pub fn run_distributed_keygen_for_ids<R: Rng>(
             threshold, num_parties
         ));
     }
+    if threshold > crate::bitsliced_mpc::MAX_SIGNING_THRESHOLD {
+        return Err(format!(
+            "INVALID_SIGNING_THRESHOLD: threshold {} exceeds GF(2^4) MPC core limit {}",
+            threshold,
+            crate::bitsliced_mpc::MAX_SIGNING_THRESHOLD
+        ));
+    }
     if node_ids[0] == 0 || node_ids.windows(2).any(|w| w[0] >= w[1]) {
         return Err("node_ids must be strictly increasing and > 0".into());
     }

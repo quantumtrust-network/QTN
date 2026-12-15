@@ -368,11 +368,26 @@ impl FinalizedPublicBlock {
 
 /// Verifies every deterministic header, Merkle root, receipt refund, BME Gas, and five-pool
 /// conservation invariant of `block` without checking the legacy in-process `fast_plane`
-/// signature (used by Commonware `simplex` multi-host nodes whose finality is authenticated by an
-/// attributable `ML-DSA-65` quorum certificate).
+/// signature (clockless / `genesis_unix_ms == 0` convenience wrapper).
 pub fn verify_block_body_and_invariants(
     block: &FinalizedPublicBlock,
     prev_block: Option<&FinalizedPublicBlock>,
+) -> Result<(), String> {
+    verify_block_body_and_invariants_with_clock(block, prev_block, 0)
+}
+
+/// Verifies every deterministic header, Merkle root, receipt refund, BME Gas, and five-pool
+/// conservation invariant of `block` with an explicit authenticated `genesis_unix_ms` clock anchor
+/// (`R2-TB-10`, `B14`).
+///
+/// - When `genesis_unix_ms > 0`, validates `block.emission_slots == wall_slot_emission_slots(...)`
+///   for **both** Simplex and standalone blocks (allowing `0`-slot same-slot bursts).
+/// - When `genesis_unix_ms == 0`, preserves legacy height-gap `emission_slots(prev.height, height)`
+///   validation on standalone manual-clock test blocks.
+pub fn verify_block_body_and_invariants_with_clock(
+    block: &FinalizedPublicBlock,
+    prev_block: Option<&FinalizedPublicBlock>,
+    genesis_unix_ms: u64,
 ) -> Result<(), String> {
     if let Some(prev) = prev_block {
         if block.height <= prev.height {
@@ -391,11 +406,37 @@ pub fn verify_block_body_and_invariants(
             if block.timestamp_unix_ms <= prev.timestamp_unix_ms {
                 return Err("Simplex block timestamp must strictly exceed parent timestamp".into());
             }
+            if genesis_unix_ms > 0 {
+                let expected_slots = crate::clock::wall_slot_emission_slots(
+                    genesis_unix_ms,
+                    prev.timestamp_unix_ms,
+                    block.timestamp_unix_ms,
+                );
+                if block.emission_slots != expected_slots {
+                    return Err(format!(
+                        "Simplex emission_slots mismatch: expected {}, got {}",
+                        expected_slots, block.emission_slots
+                    ));
+                }
+            }
         } else {
             if block.timestamp_unix_ms < prev.timestamp_unix_ms {
                 return Err("block timestamp went backwards".into());
             }
-            if block.emission_slots != crate::clock::emission_slots(prev.height, block.height) {
+            if genesis_unix_ms > 0 {
+                let expected_slots = crate::clock::wall_slot_emission_slots(
+                    genesis_unix_ms,
+                    prev.timestamp_unix_ms,
+                    block.timestamp_unix_ms,
+                );
+                if block.emission_slots != expected_slots {
+                    return Err(format!(
+                        "wall-clock emission_slots mismatch: expected {}, got {}",
+                        expected_slots, block.emission_slots
+                    ));
+                }
+            } else if block.emission_slots != crate::clock::emission_slots(prev.height, block.height)
+            {
                 return Err("emission_slots does not match the height gap".into());
             }
         }
@@ -495,13 +536,27 @@ pub fn verify_block_body_and_invariants(
     Ok(())
 }
 
-/// Independent light-client / full-node block finality and header commitment verifier.
+/// Independent light-client / full-node block finality and header commitment verifier (legacy
+/// `genesis_unix_ms == 0` convenience wrapper; prefer [`verify_finalized_block_with_clock`] for
+/// physical wall-clock chains).
 pub fn verify_finalized_block(
     block: &FinalizedPublicBlock,
     prev_block: Option<&FinalizedPublicBlock>,
     consensus_pk: &ConsensusPublicKey,
 ) -> Result<(), String> {
-    verify_block_body_and_invariants(block, prev_block)?;
+    verify_finalized_block_with_clock(block, prev_block, consensus_pk, 0)
+}
+
+/// Independent light-client / full-node block finality and header commitment verifier enforcing
+/// wall-slot emission invariants against the authenticated `genesis_unix_ms` clock anchor
+/// (`R2-TB-10`, `B14`).
+pub fn verify_finalized_block_with_clock(
+    block: &FinalizedPublicBlock,
+    prev_block: Option<&FinalizedPublicBlock>,
+    consensus_pk: &ConsensusPublicKey,
+    genesis_unix_ms: u64,
+) -> Result<(), String> {
+    verify_block_body_and_invariants_with_clock(block, prev_block, genesis_unix_ms)?;
     if !block
         .fast_plane_finality_sig
         .verify_for(consensus_pk, ConsensusPurpose::BlockFinality)
@@ -539,13 +594,14 @@ pub(crate) fn replay_mismatch(
     a: &FinalizedPublicBlock,
     b: &FinalizedPublicBlock,
 ) -> Option<&'static str> {
-    let checks: [(&'static str, bool); 22] = [
+    let checks: [(&'static str, bool); 23] = [
         ("state_root", a.state_root == b.state_root),
         ("block_mmb_root", a.block_mmb_root == b.block_mmb_root),
         ("ct_mmb_root", a.ct_mmb_root == b.ct_mmb_root),
         ("block_state_root", a.block_state_root == b.block_state_root),
         ("header_hash", a.header_hash() == b.header_hash()),
         ("block_entropy", a.block_entropy == b.block_entropy),
+        ("pos_seal.epoch", a.pos_seal.epoch == b.pos_seal.epoch),
         (
             "pos_seal.randao_reveal",
             a.pos_seal.randao_reveal == b.pos_seal.randao_reveal,

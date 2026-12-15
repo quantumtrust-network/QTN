@@ -30,12 +30,12 @@ use qtn_core::chain_kernel::{
 };
 use qtn_core::csr::{parse_x509_cert_serial_and_pk, verify_and_extract_x509_cert_serial_and_pk};
 use qtn_core::light_client::{
-    sha3_256_digest, verify_account_proof_json, verify_randomness_beacon_proof_json,
-    verify_timestamp_token_json,
+    compute_simplex_validator_set_digest, sha3_256_digest, verify_account_proof_json,
+    verify_randomness_beacon_proof_json, verify_timestamp_token_json,
 };
 use qtn_core::mtc_plants::tiled_log::MtcCheckpoint;
 use qtn_core::mtc_plants::{
-    extract_mtc_x509_serial_and_mldsa65_pk, is_valid_subtree_in_tree,
+    extract_mtc_x509_serial_and_spki, is_valid_subtree_in_tree,
     parse_unsigned_mtc_ca_certificate_der, verify_mtc_certificate,
     verify_mtc_revocation_status_signature, verify_subtree_consistency_proof, MtcAuthMode,
     MtcCaTrack, MtcCosignerPolicy, MtcCosignerSigAlg, MtcVerifierContext, RevokedSerialRange,
@@ -819,17 +819,18 @@ COMMANDS:
       timelock-encrypt --mpk <mpk.cbor|json> --unlock-utc <unix_secs> [--chain-id <id>] [--identity <id>] (--in <plain> | --message <text>) --out <ct.cbor|json>
       timelock-decrypt --mpk <mpk.cbor|json> --key <tl_key.cbor|json> --in <ct.cbor|json> --out <plain>
 
-  beacon <get|verify|tsa|verify-tsa>
+  beacon <get|verify|tsa|tsa-get|verify-tsa>
       get        [--height <h> | --round <r>] [--out <proof.json>]
-      verify     --proof <proof.json> [--trusted-pk <pk.cbor> | --consensus-pk-digest <64-hex>] [--domain <str>] [--context-hex <hex>]
-      tsa        --key <key.json> (--file <doc> | --digest-hex <64-hex>) [--out <token.json>]
-      verify-tsa --token <token.json> [--file <doc> | --digest-hex <64-hex>] [--trusted-pk <pk.cbor> | --consensus-pk-digest <64-hex>]
+      verify     --proof <proof.json> [--trusted-pk <pk.cbor|validators.json> | --consensus-pk-digest <64-hex> | --validator-set-digest <64-hex>] [--allow-unpinned] [--domain <str>] [--context-hex <hex>]
+      tsa        --key <key.json> (--file <doc> | --digest-hex <64-hex>) [--multi-host] [--out <token.json>]
+      tsa-get    (--file <doc> | --digest-hex <64-hex>) [--out <token.json>]
+      verify-tsa --token <token.json> [--file <doc> | --digest-hex <64-hex>] [--trusted-pk <pk.cbor|validators.json> | --consensus-pk-digest <64-hex> | --validator-set-digest <64-hex>] [--allow-unpinned]
 
   verify <cert|mtc|account-proof|timestamp-token>
       cert            --cert <leaf.pem|der> --issuer <ica.pem|der>
       mtc             --cert <mtc.pem|der> [--ca <ca.pem|der>] [--cosigners <cosigners.json>] [--track track-a|track-b] [--now <unix>]
-      account-proof   (--id <22-b64url> | --proof <proof.json>) [--consensus-pk-digest <64-hex>]
-      timestamp-token --token <token.json> [--file <doc> | --digest-hex <64-hex>] [--consensus-pk-digest <64-hex>]"#
+      account-proof   (--id <22-b64url> | --proof <proof.json>) [--trusted-pk <pk.cbor> | --consensus-pk-digest <64-hex>] [--allow-unpinned]
+      timestamp-token --token <token.json> [--file <doc> | --digest-hex <64-hex>] [--trusted-pk <pk.cbor|validators.json> | --consensus-pk-digest <64-hex> | --validator-set-digest <64-hex>] [--allow-unpinned]"#
     );
 }
 
@@ -925,13 +926,43 @@ fn resolve_cli_pinned_consensus_digest(args: &[String]) -> Result<Option<[u8; 32
                 }
             }
             if let Ok(v) = serde_json::from_str::<Value>(s) {
-                if let Some(hex_d) = v.get("consensusPkDigestHex").and_then(Value::as_str) {
+                if let Some(hex_d) = v
+                    .get("consensusPkDigestHex")
+                    .or_else(|| v.get("validatorSetDigestHex"))
+                    .or_else(|| v.get("validator_set_digest_hex"))
+                    .and_then(Value::as_str)
+                {
                     let bytes = hex::decode(hex_d.trim())
-                        .map_err(|e| format!("decode consensusPkDigestHex: {e}"))?;
+                        .map_err(|e| format!("decode pinned digest hex: {e}"))?;
                     let arr: [u8; 32] = bytes
                         .try_into()
-                        .map_err(|_| "consensusPkDigestHex must be 32 bytes")?;
+                        .map_err(|_| "pinned digest hex must be 32 bytes")?;
                     return Ok(Some(arr));
+                }
+                let maybe_pks = v
+                    .as_array()
+                    .or_else(|| v.get("validatorPksHex").and_then(Value::as_array))
+                    .or_else(|| v.get("validators").and_then(Value::as_array));
+                if let Some(arr) = maybe_pks {
+                    let mut pks: Vec<[u8; 1952]> = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        let hex_s = item
+                            .as_str()
+                            .or_else(|| item.get("publicKeyHex").and_then(Value::as_str))
+                            .or_else(|| item.get("pkHex").and_then(Value::as_str))
+                            .ok_or("validator list entry missing hex public key")?;
+                        let raw_pk = hex::decode(hex_s.trim())
+                            .map_err(|e| format!("decode validator pk hex: {e}"))?;
+                        let pk_arr: [u8; 1952] = raw_pk.try_into().map_err(|_| {
+                            "validator ML-DSA-65 public key must be 1952 bytes".to_string()
+                        })?;
+                        pks.push(pk_arr);
+                    }
+                    if !pks.is_empty() {
+                        pks.sort();
+                        pks.dedup();
+                        return Ok(Some(compute_simplex_validator_set_digest(&pks)));
+                    }
                 }
             }
         }
@@ -939,11 +970,13 @@ fn resolve_cli_pinned_consensus_digest(args: &[String]) -> Result<Option<[u8; 32
             .map_err(|e| format!("decode ConsensusPublicKey CBOR {}: {}", pk_path, e))?;
         return Ok(Some(pk.digest()));
     }
-    if let Some(h) = get_opt_checked(args, "--consensus-pk-digest")? {
+    if let Some(h) = get_opt_checked(args, "--consensus-pk-digest")?
+        .or(get_opt_checked(args, "--validator-set-digest")?)
+    {
         let arr: [u8; 32] = hex::decode(h.trim())
             .ok()
             .and_then(|b| b.try_into().ok())
-            .ok_or("--consensus-pk-digest must be 64 hex characters")?;
+            .ok_or("--consensus-pk-digest / --validator-set-digest must be 64 hex characters")?;
         return Ok(Some(arr));
     }
     Ok(None)
@@ -973,7 +1006,7 @@ fn run_mtc_verify_cli(args: &[String], base_url: &str) -> Result<(), String> {
         );
     }
 
-    let (cert_serial_u64, _) = extract_mtc_x509_serial_and_mldsa65_pk(&cert_der)?;
+    let (cert_serial_u64, _) = extract_mtc_x509_serial_and_spki(&cert_der)?;
     let cert_log_no = (cert_serial_u64 >> 48) as u16;
     let inferred_track = if MtcCaTrack::TrackAPublicWebPki.allows_log_number(cert_log_no) {
         MtcCaTrack::TrackAPublicWebPki
@@ -1050,12 +1083,21 @@ fn run_mtc_verify_cli(args: &[String], base_url: &str) -> Result<(), String> {
         }
     }
 
-    // Discover C2SP log prefix URL from `--log-prefix`, explicit `--url`, or CA extension `1.3.6.1.4.1.64829.2.2` (`M07`):
+    // Discover C2SP log prefix URL from `--log-prefix`, explicit `--url`, or CA extension
+    // `1.3.6.1.4.1.64829.2.2` (`SEQUENCE OF IA5String`, `M04`, `M07`, `M15`):
     let explicit_url = get_opt_checked(args, "--url")?;
+    let checkpoint_file_opt = get_opt_checked(args, "--checkpoint-file")?;
+    let landmarks_file_opt = get_opt_checked(args, "--landmarks-file")?;
     let log_prefix_url = if let Some(lp) = get_opt_checked(args, "--log-prefix")? {
         lp.trim_end_matches('/').to_string()
     } else if let Some(ref u) = explicit_url {
         format!("{}/mtc/{}", u.trim_end_matches('/'), track.slug())
+    } else if let Some(http_prefix) = parsed_ca
+        .log_prefix_urls
+        .iter()
+        .find(|u| u.starts_with("http://"))
+    {
+        http_prefix.trim_end_matches('/').to_string()
     } else if let Some(ref ext_prefix) = parsed_ca.log_prefix_url {
         if ext_prefix.starts_with("http://") || ext_prefix.starts_with("https://") {
             ext_prefix.trim_end_matches('/').to_string()
@@ -1115,6 +1157,7 @@ fn run_mtc_verify_cli(args: &[String], base_url: &str) -> Result<(), String> {
     };
 
     let mut revocation_verified = false;
+    let mut verified_rev_window: Option<(u64, u64)> = None;
     if let Some(ref sdoc) = rev_status_doc {
         let sig_hex = sdoc["statusSignatureHex"].as_str().ok_or(
             "MTC_REVOCATION_STATUS_UNSIGNED: missing statusSignatureHex in revocation status response",
@@ -1169,6 +1212,7 @@ fn run_mtc_verify_cli(args: &[String], base_url: &str) -> Result<(), String> {
             revoked_ranges.push(RevokedSerialRange::single(s));
         }
         revoked_ranges.extend(ret_ranges);
+        verified_rev_window = Some((issued_at, expires_at));
         revocation_verified = true;
     }
 
@@ -1188,45 +1232,102 @@ fn run_mtc_verify_cli(args: &[String], base_url: &str) -> Result<(), String> {
         Vec::new(),
         revoked_ranges,
     )?;
+    if let Some((issued_at, expires_at)) = verified_rev_window {
+        ctx.set_revocation_status_validity(issued_at, expires_at)?;
+    }
 
-    // Attempt `draft-09` §7.4 Landmark discovery & consistency verification against `{log_prefix_url}/{cert_log_no}`:
-    let cp_url = format!("{}/{}/checkpoint", log_prefix_url, cert_log_no);
-    if let Ok(cp_resp) = http_request("GET", &cp_url, None, Some("text/plain"), &[]) {
-        if cp_resp.status == 200 {
-            let cp_text =
-                String::from_utf8(cp_resp.body).map_err(|_| "checkpoint not valid UTF-8")?;
-            let (cp_tree_size, cp_root_hash, _cp_timestamp) =
-                MtcCheckpoint::parse_and_verify_c2sp_signed_note(&cp_text, &ctx, cert_log_no)?;
-            // Fetch candidate landmark subtrees (preferring live status doc, falling back to cosigners_json):
-            let lm_source = rev_status_doc.as_ref().unwrap_or(&cosigners_json);
-            if let Some(arr) = lm_source["activeLandmarkSubtrees"].as_array() {
-                for item in arr {
-                    let raw_log_no = item["logNumber"].as_u64().ok_or("missing logNumber")?;
-                    let lm_log_no = u16::try_from(raw_log_no)
-                        .map_err(|_| format!("landmark logNumber {} exceeds u16::MAX", raw_log_no))?;
-                    if lm_log_no != cert_log_no {
-                        continue;
+    // Load offline `--landmarks-file <path>` if provided (`M15`):
+    let offline_landmarks_doc: Option<Value> = match &landmarks_file_opt {
+        Some(lp) => {
+            let raw = fs::read(lp).map_err(|e| format!("read --landmarks-file {lp}: {e}"))?;
+            Some(
+                serde_json::from_slice(&raw)
+                    .map_err(|e| format!("parse --landmarks-file {lp}: {e}"))?,
+            )
+        }
+        None => None,
+    };
+
+    // Load signed-note checkpoint from offline `--checkpoint-file <path>` (`M15`) or discover via HTTP:
+    let mut landmark_discovery_error: Option<String> = None;
+    let cp_text_opt: Option<String> = if let Some(ref cp_path) = checkpoint_file_opt {
+        let raw = fs::read_to_string(cp_path)
+            .map_err(|e| format!("read --checkpoint-file {cp_path}: {e}"))?;
+        Some(raw)
+    } else if log_prefix_url.starts_with("https://") {
+        landmark_discovery_error = Some(format!(
+            "BUILTIN_CLI_HTTP_NO_TLS: discovered HTTPS log prefix '{log_prefix_url}'; pass --checkpoint-file <file> --landmarks-file <file> for offline verification or an http:// --log-prefix"
+        ));
+        None
+    } else {
+        let cp_url = format!("{}/{}/checkpoint", log_prefix_url, cert_log_no);
+        match http_request("GET", &cp_url, None, Some("text/plain"), &[]) {
+            Ok(cp_resp) if cp_resp.status == 200 => Some(
+                String::from_utf8(cp_resp.body)
+                    .map_err(|_| "checkpoint not valid UTF-8".to_string())?,
+            ),
+            Ok(cp_resp) => {
+                landmark_discovery_error = Some(format!(
+                    "checkpoint discovery GET {cp_url} returned HTTP {}",
+                    cp_resp.status
+                ));
+                None
+            }
+            Err(e) => {
+                landmark_discovery_error = Some(format!("checkpoint discovery GET {cp_url} failed: {e}"));
+                None
+            }
+        }
+    };
+
+    if let Some(cp_text) = cp_text_opt {
+        let (cp_tree_size, cp_root_hash, _cp_timestamp) =
+            MtcCheckpoint::parse_and_verify_c2sp_signed_note(&cp_text, &ctx, cert_log_no)?;
+        let lm_source = offline_landmarks_doc
+            .as_ref()
+            .or(rev_status_doc.as_ref())
+            .unwrap_or(&cosigners_json);
+        let lm_array = lm_source
+            .as_array()
+            .or_else(|| lm_source["activeLandmarkSubtrees"].as_array());
+        if let Some(arr) = lm_array {
+            for item in arr {
+                let raw_log_no = item["logNumber"].as_u64().ok_or("missing logNumber")?;
+                let lm_log_no = u16::try_from(raw_log_no)
+                    .map_err(|_| format!("landmark logNumber {} exceeds u16::MAX", raw_log_no))?;
+                if lm_log_no != cert_log_no {
+                    continue;
+                }
+                let lm_no = item["landmarkNumber"]
+                    .as_u64()
+                    .ok_or("missing landmarkNumber")?;
+                let start = item["start"].as_u64().ok_or("missing start")?;
+                let end = item["end"].as_u64().ok_or("missing end")?;
+                let expiry_unix = item["expiryUnix"].as_u64().ok_or("missing expiryUnix")?;
+                let h_hex = item["subtreeHashHex"]
+                    .as_str()
+                    .ok_or("activeLandmarkSubtrees entry missing subtreeHashHex")?;
+                let subtree_hash: [u8; 32] = hex::decode(h_hex)
+                    .map_err(|e| e.to_string())?
+                    .try_into()
+                    .map_err(|_| "landmark subtreeHashHex must be 32 bytes")?;
+                if end > cp_tree_size || !is_valid_subtree_in_tree(start, end, cp_tree_size) {
+                    return Err("MTC_LANDMARK_OUTSIDE_VERIFIED_CHECKPOINT_TREE".into());
+                }
+                if start == 0 && end == cp_tree_size {
+                    if subtree_hash != cp_root_hash {
+                        return Err("MTC_LANDMARK_ROOT_MISMATCH_WITH_SIGNED_CHECKPOINT".into());
                     }
-                    let lm_no = item["landmarkNumber"]
-                        .as_u64()
-                        .ok_or("missing landmarkNumber")?;
-                    let start = item["start"].as_u64().ok_or("missing start")?;
-                    let end = item["end"].as_u64().ok_or("missing end")?;
-                    let expiry_unix = item["expiryUnix"].as_u64().ok_or("missing expiryUnix")?;
-                    let h_hex = item["subtreeHashHex"]
-                        .as_str()
-                        .ok_or("activeLandmarkSubtrees entry missing subtreeHashHex")?;
-                    let subtree_hash: [u8; 32] = hex::decode(h_hex)
-                        .map_err(|e| e.to_string())?
-                        .try_into()
-                        .map_err(|_| "landmark subtreeHashHex must be 32 bytes")?;
-                    if end > cp_tree_size || !is_valid_subtree_in_tree(start, end, cp_tree_size) {
-                        return Err("MTC_LANDMARK_OUTSIDE_VERIFIED_CHECKPOINT_TREE".into());
-                    }
-                    if start == 0 && end == cp_tree_size {
-                        if subtree_hash != cp_root_hash {
-                            return Err("MTC_LANDMARK_ROOT_MISMATCH_WITH_SIGNED_CHECKPOINT".into());
-                        }
+                } else {
+                    // Offline consistency proof via `consistencyProofHex` when provided (`M15`),
+                    // else online fetch from `{log_prefix_url}/{cert_log_no}/consistency`.
+                    let proof_bytes = if let Some(pf_hex) = item["consistencyProofHex"].as_str() {
+                        hex::decode(pf_hex)
+                            .map_err(|e| format!("invalid landmark consistencyProofHex: {e}"))?
+                    } else if checkpoint_file_opt.is_some() {
+                        return Err(format!(
+                            "MTC_OFFLINE_LANDMARK_MISSING_CONSISTENCY_PROOF: landmark #{lm_no} [{start},{end}) requires consistencyProofHex when checkpoint tree_size={cp_tree_size}"
+                        ));
                     } else {
                         let cons_url = format!(
                             "{}/{}/consistency?start={}&end={}&new={}",
@@ -1239,31 +1340,37 @@ fn run_mtc_verify_cli(args: &[String], base_url: &str) -> Result<(), String> {
                                 cons_resp.status
                             ));
                         }
-                        verify_subtree_consistency_proof(
-                            cp_tree_size,
-                            start,
-                            end,
-                            &subtree_hash,
-                            &cp_root_hash,
-                            &cons_resp.body,
-                        )
-                        .map_err(|e| format!("MTC_LANDMARK_CONSISTENCY_PROOF_INVALID: {e}"))?;
-                    }
-                    ctx.upsert_trusted_landmark_subtree(TrustedLandmarkSubtree {
-                        log_number: lm_log_no,
-                        landmark_number: lm_no,
+                        cons_resp.body
+                    };
+                    verify_subtree_consistency_proof(
+                        cp_tree_size,
                         start,
                         end,
-                        subtree_hash,
-                        expiry_unix,
-                    })?;
+                        &subtree_hash,
+                        &cp_root_hash,
+                        &proof_bytes,
+                    )
+                    .map_err(|e| format!("MTC_LANDMARK_CONSISTENCY_PROOF_INVALID: {e}"))?;
                 }
+                ctx.upsert_trusted_landmark_subtree(TrustedLandmarkSubtree {
+                    log_number: lm_log_no,
+                    landmark_number: lm_no,
+                    start,
+                    end,
+                    subtree_hash,
+                    expiry_unix,
+                })?;
             }
         }
     }
 
-    let verified = verify_mtc_certificate(&cert_der, &ctx, now_unix)
-        .map_err(|e| format!("MTC_VERIFY_FAILED: {}", e))?;
+    let verified = verify_mtc_certificate(&cert_der, &ctx, now_unix).map_err(|e| {
+        if let Some(ref disc_err) = landmark_discovery_error {
+            format!("MTC_VERIFY_FAILED: {} (landmark discovery note: {})", e, disc_err)
+        } else {
+            format!("MTC_VERIFY_FAILED: {}", e)
+        }
+    })?;
 
     let auth_json = match verified.auth_mode {
         MtcAuthMode::LandmarkRelative { landmark_number } => json!({
@@ -2397,7 +2504,7 @@ fn run() -> Result<(), String> {
         "beacon" => {
             let sub = args
                 .get(1)
-                .ok_or("beacon requires get|verify|tsa|verify-tsa")?;
+                .ok_or("beacon requires get|verify|tsa|tsa-get|verify-tsa")?;
             match sub.as_str() {
                 "get" => {
                     let path = if let Some(r) = get_opt(&args, "--round") {
@@ -2429,6 +2536,7 @@ fn run() -> Result<(), String> {
                     )
                     .map_err(|e| e.to_string())?;
                     let pin = resolve_cli_pinned_consensus_digest(&args)?;
+                    let allow_unpinned = has_flag(&args, "--allow-unpinned");
                     let domain_opt = get_opt(&args, "--domain");
                     let ctx_bytes = if let Some(h) = get_opt(&args, "--context-hex") {
                         hex::decode(h.trim()).map_err(|e| format!("context-hex: {e}"))?
@@ -2445,17 +2553,23 @@ fn run() -> Result<(), String> {
                         pin.as_ref(),
                         derive_arg,
                     )?;
+                    let status = if v.consensus_pk_pinned { "VALID" } else { "UNPINNED" };
                     println!(
                         "{}",
                         serde_json::to_string_pretty(&json!({
-                            "status": "VALID",
+                            "status": status,
                             "beaconKind": v.kind,
                             "chainId": v.chain_id,
                             "height": v.height,
+                            "proofHeight": v.proof_height,
                             "timestampUnixMs": v.timestamp_unix_ms,
                             "fastBeaconHex": hex::encode(v.fast_beacon),
-                            "latestStrongBeaconHex": hex::encode(v.latest_strong_beacon),
+                            "latestStrongBeaconHex": v.strong_beacon_verified.then(|| hex::encode(v.latest_strong_beacon)),
                             "strongBeaconRound": v.strong_beacon_round,
+                            "strongBeaconVerified": v.strong_beacon_verified,
+                            "weak": v.weak,
+                            "contributorCount": v.contributor_count,
+                            "minContributors": v.min_contributors,
                             "derivedRandomnessHex": v.derived_randomness.map(hex::encode),
                             "stateRootHex": hex::encode(v.state_root),
                             "blockStateRootHex": hex::encode(v.block_state_root),
@@ -2464,12 +2578,18 @@ fn run() -> Result<(), String> {
                         }))
                         .unwrap()
                     );
+                    if !v.consensus_pk_pinned && !allow_unpinned {
+                        return Err(format!(
+                            "BEACON_PROOF_UNPINNED: consensus key / validator set {} is not pinned. Re-run with --consensus-pk-digest {} (or --trusted-pk <file>) after confirming out of band, or pass --allow-unpinned for explicit TOFU.",
+                            hex::encode(v.consensus_pk_digest),
+                            hex::encode(v.consensus_pk_digest),
+                        ));
+                    }
                 }
                 "tsa" => {
                     let kp = get_opt(&args, "--key")
                         .ok_or("beacon tsa requires --key <key.json>")?;
                     let kf = KeyFile::load(&kp)?;
-                    ensure_acme_account(&kf, &base_url)?;
                     let digest: [u8; 32] = if let Some(fp) = get_opt(&args, "--file") {
                         let data = fs::read(&fp).map_err(|e| format!("read {}: {}", fp, e))?;
                         sha3_256_digest(&data)
@@ -2483,17 +2603,90 @@ fn run() -> Result<(), String> {
                             "beacon tsa requires --file <doc> or --digest-hex <64-hex>".into(),
                         );
                     };
-                    let url = format!("{}/pki/tsa/timestamp", base_url);
-                    let nonce = fetch_acme_nonce(&base_url)?;
-                    let pay = serde_json::to_vec(&json!({
-                        "digestHex": hex::encode(digest),
-                    }))
-                    .unwrap();
-                    let jws = make_jws_with_base(&kf, &base_url, &url, &nonce, false, &pay)?;
-                    let r = http_request("POST", &url, Some("application/jose+json"), None, &jws)?;
+                    let digest_hex = hex::encode(digest);
+                    if has_flag(&args, "--multi-host") {
+                        let (chain_id, nonce) = fetch_next_nonce(&base_url, &kf.account_id)?;
+                        let use_cbor = has_flag(&args, "--cbor");
+                        let payload = SystemPrimitivePayload::AnchorTimestampDigest {
+                            digest: digest.into(),
+                        };
+                        submit_signed_tx(&base_url, &chain_id, nonce, &kf, payload, use_cbor)?;
+                        // Poll GET /pki/tsa/timestamp/{digestHex} until the finalized block anchors it (`B11`).
+                        let poll_url = format!("{}/pki/tsa/timestamp/{}", base_url, digest_hex);
+                        let mut token_body: Option<Vec<u8>> = None;
+                        for _ in 0..30 {
+                            let r = http_request(
+                                "GET",
+                                &poll_url,
+                                None,
+                                Some("application/json"),
+                                &[],
+                            )?;
+                            if r.status == 200 {
+                                token_body = Some(r.body);
+                                break;
+                            }
+                            if r.status != 404 {
+                                return Err(format!(
+                                    "beacon tsa poll failed HTTP {}: {}",
+                                    r.status,
+                                    String::from_utf8_lossy(&r.body)
+                                ));
+                            }
+                            std::thread::sleep(Duration::from_millis(500));
+                        }
+                        let body = token_body.ok_or_else(|| {
+                            format!(
+                                "timed out waiting for finalized timestamp token at {}",
+                                poll_url
+                            )
+                        })?;
+                        if let Some(out) = get_opt(&args, "--out") {
+                            fs::write(&out, &body).map_err(|e| format!("write {}: {}", out, e))?;
+                        }
+                        println!("{}", String::from_utf8_lossy(&body));
+                    } else {
+                        ensure_acme_account(&kf, &base_url)?;
+                        let url = format!("{}/pki/tsa/timestamp", base_url);
+                        let nonce = fetch_acme_nonce(&base_url)?;
+                        let pay = serde_json::to_vec(&json!({
+                            "digestHex": digest_hex,
+                        }))
+                        .unwrap();
+                        let jws = make_jws_with_base(&kf, &base_url, &url, &nonce, false, &pay)?;
+                        let r = http_request("POST", &url, Some("application/jose+json"), None, &jws)?;
+                        if r.status != 200 {
+                            return Err(format!(
+                                "beacon tsa failed HTTP {}: {}",
+                                r.status,
+                                String::from_utf8_lossy(&r.body)
+                            ));
+                        }
+                        if let Some(out) = get_opt(&args, "--out") {
+                            fs::write(&out, &r.body).map_err(|e| format!("write {}: {}", out, e))?;
+                        }
+                        println!("{}", String::from_utf8_lossy(&r.body));
+                    }
+                }
+                "tsa-get" => {
+                    let digest: [u8; 32] = if let Some(fp) = get_opt(&args, "--file") {
+                        let data = fs::read(&fp).map_err(|e| format!("read {}: {}", fp, e))?;
+                        sha3_256_digest(&data)
+                    } else if let Some(dh) = get_opt(&args, "--digest-hex") {
+                        hex::decode(dh.trim())
+                            .ok()
+                            .and_then(|b| b.try_into().ok())
+                            .ok_or("--digest-hex must be 64 hex characters")?
+                    } else {
+                        return Err(
+                            "beacon tsa-get requires --file <doc> or --digest-hex <64-hex>".into(),
+                        );
+                    };
+                    let url = format!("{}/pki/tsa/timestamp/{}", base_url, hex::encode(digest));
+                    let r = http_request("GET", &url, None, Some("application/json"), &[])?;
                     if r.status != 200 {
                         return Err(format!(
-                            "beacon tsa failed HTTP {}: {}",
+                            "beacon tsa-get failed HTTP {}: {}",
                             r.status,
                             String::from_utf8_lossy(&r.body)
                         ));
@@ -2526,15 +2719,17 @@ fn run() -> Result<(), String> {
                             None
                         };
                     let pin = resolve_cli_pinned_consensus_digest(&args)?;
+                    let allow_unpinned = has_flag(&args, "--allow-unpinned");
                     let v = verify_timestamp_token_json(
                         &bundle,
                         expected_digest.as_ref(),
                         pin.as_ref(),
                     )?;
+                    let status = if v.consensus_pk_pinned { "VALID" } else { "UNPINNED" };
                     println!(
                         "{}",
                         serde_json::to_string_pretty(&json!({
-                            "status": "VALID",
+                            "status": status,
                             "digestHex": hex::encode(v.digest),
                             "submitter": v.submitter.to_string(),
                             "anchoredHeight": v.anchored_height,
@@ -2548,6 +2743,13 @@ fn run() -> Result<(), String> {
                         }))
                         .unwrap()
                     );
+                    if !v.consensus_pk_pinned && !allow_unpinned {
+                        return Err(format!(
+                            "TSA_TOKEN_UNPINNED: consensus key / validator set {} is not pinned. Re-run with --consensus-pk-digest {} (or --trusted-pk <file>) after confirming out of band, or pass --allow-unpinned for explicit TOFU.",
+                            hex::encode(v.consensus_pk_digest),
+                            hex::encode(v.consensus_pk_digest),
+                        ));
+                    }
                 }
                 other => return Err(format!("unknown beacon subcommand '{}'", other)),
             }
@@ -2608,20 +2810,15 @@ fn run() -> Result<(), String> {
                     let expected = get_opt_checked(&args, "--id")?
                         .map(|i| parse_account_id(&i))
                         .transpose()?;
-                    let pin: Option<[u8; 32]> = get_opt_checked(&args, "--consensus-pk-digest")?
-                        .map(|h| {
-                            hex::decode(h.trim())
-                                .ok()
-                                .and_then(|b| b.try_into().ok())
-                                .ok_or("--consensus-pk-digest must be 64 hex characters")
-                        })
-                        .transpose()?;
+                    let pin = resolve_cli_pinned_consensus_digest(&args)?;
+                    let allow_unpinned = has_flag(&args, "--allow-unpinned");
                     let v = verify_account_proof_json(&bundle, expected.as_ref(), pin.as_ref())?;
                     let a = &v.account;
+                    let status = if v.consensus_pk_pinned { "VALID" } else { "UNPINNED" };
                     println!(
                         "{}",
                         serde_json::to_string_pretty(&json!({
-                            "status": "VALID",
+                            "status": status,
                             "accountId": a.account_id.to_string(),
                             "chainId": v.chain_id,
                             "provenAtHeight": v.height,
@@ -2645,11 +2842,12 @@ fn run() -> Result<(), String> {
                         }))
                         .unwrap()
                     );
-                    if !v.consensus_pk_pinned {
-                        eprintln!(
-                            "WARNING: consensus key NOT pinned (trust on first use). Re-run with --consensus-pk-digest {} after confirming it out of band.",
-                            hex::encode(v.consensus_pk_digest)
-                        );
+                    if !v.consensus_pk_pinned && !allow_unpinned {
+                        return Err(format!(
+                            "ACCOUNT_PROOF_UNPINNED: consensus key {} is not pinned. Re-run with --consensus-pk-digest {} (or --trusted-pk <file>) after confirming out of band, or pass --allow-unpinned for explicit TOFU.",
+                            hex::encode(v.consensus_pk_digest),
+                            hex::encode(v.consensus_pk_digest),
+                        ));
                     }
                 }
                 "timestamp-token" => {
@@ -2675,15 +2873,17 @@ fn run() -> Result<(), String> {
                             None
                         };
                     let pin = resolve_cli_pinned_consensus_digest(&args)?;
+                    let allow_unpinned = has_flag(&args, "--allow-unpinned");
                     let v = verify_timestamp_token_json(
                         &bundle,
                         expected_digest.as_ref(),
                         pin.as_ref(),
                     )?;
+                    let status = if v.consensus_pk_pinned { "VALID" } else { "UNPINNED" };
                     println!(
                         "{}",
                         serde_json::to_string_pretty(&json!({
-                            "status": "VALID",
+                            "status": status,
                             "digestHex": hex::encode(v.digest),
                             "submitter": v.submitter.to_string(),
                             "anchoredHeight": v.anchored_height,
@@ -2697,6 +2897,13 @@ fn run() -> Result<(), String> {
                         }))
                         .unwrap()
                     );
+                    if !v.consensus_pk_pinned && !allow_unpinned {
+                        return Err(format!(
+                            "TSA_TOKEN_UNPINNED: consensus key / validator set {} is not pinned. Re-run with --consensus-pk-digest {} (or --trusted-pk <file>) after confirming out of band, or pass --allow-unpinned for explicit TOFU.",
+                            hex::encode(v.consensus_pk_digest),
+                            hex::encode(v.consensus_pk_digest),
+                        ));
+                    }
                 }
                 other => return Err(format!("unknown verify subcommand '{}'", other)),
             }
