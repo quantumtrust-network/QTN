@@ -5019,6 +5019,16 @@ where
     })
 }
 
+/// Admission rule for each transaction of a received [`MicroBatch`] (`RFC-004` §6.1).
+///
+/// A transaction whose nonce is already finalized is a primary/backup duplicate: no block can
+/// include it again and proposers mask it out, so it must not discard the rest of the batch.
+fn micro_batch_tx_admissible(auth: &ChainAuthSnapshot, tx: &SignedPasskeyTx) -> bool {
+    auth.get_account(&tx.sender)
+        .is_some_and(|acct| tx.nonce <= acct.tx_nonce)
+        || auth.verify_mempool_tx_admission(tx).is_ok()
+}
+
 /// Spawns the `CH_MEMPOOL_BATCH = 9` deterministic Primary (`50 ms` batch broadcast) + Backup
 /// (`250 ms` silent deduplication watch queue) micro-batch dissemination actor (`RFC-004` §6.1).
 ///
@@ -5284,7 +5294,7 @@ where
                             let all_valid = {
                                 use rayon::prelude::*;
                                 txs.par_iter()
-                                    .all(|tx| auth_snap.verify_mempool_tx_admission(tx).is_ok())
+                                    .all(|tx| micro_batch_tx_admissible(&auth_snap, tx))
                             };
                             if !all_valid {
                                 continue;
@@ -6550,6 +6560,65 @@ mod tests {
         },
         system_ops::SystemOp,
     };
+
+    #[test]
+    fn micro_batch_admission_keeps_batches_with_finalized_duplicates() {
+        let val_pk = MlDsa65PrivateKey::from_seed_bytes([0x41; 32]).public_key();
+        let val_accts = BTreeMap::from([(
+            val_pk.clone(),
+            derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, val_pk.as_array(), 0),
+        )]);
+        let template = QtnGenesisTemplate::deterministic(
+            qtn_core::chain_kernel::DEFAULT_CHAIN_ID,
+            0x4242,
+            1_750_000_000_000,
+            val_accts,
+        );
+        let mut chain = template
+            .instantiate_chain(&template.genesis_snapshot)
+            .unwrap();
+        let user_sk = MlDsa65PrivateKey::from_seed_bytes([0xA7; 32]);
+        let user_pk = user_sk.public_key();
+        let user = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, user_pk.as_array(), 0);
+        chain
+            .apply_system_op(SystemOp::RegisterAccount {
+                account: user,
+                add_bond_uqtn: MICRO_QTN,
+                add_liquid_uqtn: 10 * MICRO_QTN,
+                credential: PasskeyCredential {
+                    cred_id: "user-0".into(),
+                    alg: CosePasskeyAlg::MlDsa65PostQuantum,
+                    public_key_bytes: user_pk.as_array().to_vec().into(),
+                },
+                derivation_nonce: 0,
+                pq_lock: true,
+            })
+            .unwrap();
+        let fips =
+            fips204::ml_dsa_65::PrivateKey::try_from_bytes(*user_sk.raw_sk_bytes()).unwrap();
+        let tx = sign_passkey_tx(
+            user,
+            "user-0",
+            1,
+            SystemPrimitivePayload::BurnQtnForGas {
+                recipient: user,
+                gas_amount: 1,
+                max_burn_uqtn: MICRO_QTN,
+            },
+            Some(&fips),
+            None,
+        );
+        let mut forged = tx.clone();
+        forged.nonce = 2;
+        let auth = ChainAuthSnapshot::from_chain(&chain);
+        assert!(micro_batch_tx_admissible(&auth, &tx));
+        assert!(!micro_batch_tx_admissible(&auth, &forged));
+        // Once the other copy of `tx` finalizes, this duplicate must not sink its batch.
+        chain.accounts.get_mut(&user).unwrap().tx_nonce = 1;
+        let auth = ChainAuthSnapshot::from_chain(&chain);
+        assert!(micro_batch_tx_admissible(&auth, &tx));
+        assert!(!micro_batch_tx_admissible(&auth, &forged));
+    }
 
     #[test]
     fn landmark_boundaries_follow_elapsed_slots_including_bursts_and_gaps() {

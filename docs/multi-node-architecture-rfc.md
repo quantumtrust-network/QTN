@@ -233,7 +233,7 @@ The monolithic `qtn-core` daemon splits into three independent binaries with str
    - Stores separate encrypted `QTNVLT21` active and candidate payloads (vault format version resets to `1` at public testnet launch) in Commonware metadata and a 128-byte fixed-frame journal. Initialization creates identity and transport keys. An initialized vault alone has no active share.
    - The daemon serves status. The worker library verifies current authorization, dACME, CAA and the exact TBS before releasing a share. Network scheduling and full distributed preprocessing remain open.
 3. **`qtn-gateway` (stateless proxy)**
-   - Forwards the implemented chain, `C2SP /mtc/*` & `/chain/tlog/*` tile, binary CBOR/JSON proof, and `POST /chain/tx` & `POST /chain/tx/batch` routes over a persistent `UpstreamKeepAlivePool` with sender-hashed `(primary, backup)` dual-delivery. The complete local ACME and PKI surface runs in `qtn-core` (proxied via `--acme-upstream`).
+   - Forwards the implemented chain, `C2SP /mtc/*` & `/chain/tlog/*` tile, binary CBOR/JSON proof, and `POST /chain/tx` & `POST /chain/tx/batch` routes over a persistent `UpstreamKeepAlivePool` with sender-hashed `(primary, backup)` dual-delivery (participant indices are mapped to `--validators` entries via `/rpc/validators` and each upstream's `/rpc/status` `validator_pk_hex`, falling back to hashing over the configured upstreams). The complete local ACME and PKI surface runs in `qtn-core` (proxied via `--acme-upstream`).
    - Holds zero private key shares, generates zero plaintext nonces, and cannot execute privileged `SystemOp` mutations; any number of stateless gateways can be deployed horizontally.
 
 ### 4.3 On-Chain Committee Epoch & Slashing State Machine

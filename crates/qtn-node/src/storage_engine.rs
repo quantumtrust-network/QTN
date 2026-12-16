@@ -17,7 +17,10 @@
 //!    grafting height `h = 8`) providing the single authoritative `QtnStateDb::root()`
 //!    (`state_root`) with both `KeyValueProof` and `ExclusionProof` support.
 //! 4. **Pillar 4 (`HeadMeta`)**: `metadata::Metadata<E, U64, Vec<u8>>` dual-blob ping-pong + CRC32
-//!    storing the one-time `GenesisStaticAnchor` and the `CommitAnchor` mirror.
+//!    storing the one-time `GenesisStaticAnchor` and the `CommitAnchor` mirror. It is synced on
+//!    every block, so the permanent `LandmarkAnchorStore` lives in its own append-only
+//!    `journal::contiguous::variable::Journal<E, Vec<u8>>` and `HeadMeta` keeps only the
+//!    `PrunableAuthArchive` pruning watermark (`RFC-004` §4.3).
 
 use crate::mtc_tiled_store::{MtcPendingLogBatch, MtcTiledLogStore};
 use bytes::{BufMut, Bytes};
@@ -133,6 +136,8 @@ fn meta_landmark_record_key(landmark_id: u64) -> U64 {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Cbor)]
 struct PersistedLandmarkStoreMeta {
+    /// Highest record id still stored under `META_PREFIX_LANDMARK` by an earlier layout (`0`
+    /// once those records have moved to the append-only landmark journal).
     #[cbor(key = 1)]
     latest_landmark_id: u64,
     #[cbor(key = 2)]
@@ -953,6 +958,7 @@ pub struct QtnStorageEngine<E: StorageContext + Spawner + Supervisor, S: Strateg
     archive: Option<BlockArchiveBackend<E>>,
     auth_archive: Option<PrunableArchive<EightCap, E, FixedBytes<32>, StoredHotAuthRecord>>,
     landmarks: BTreeMap<u64, L1LandmarkRecord>,
+    landmark_journal: Option<VariableJournal<E, Vec<u8>>>,
     hot_pruned_below_height: u64,
     head_meta: Option<Metadata<E, U64, Vec<u8>>>,
     profile: StorageProfile,
@@ -1539,7 +1545,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
                 translator: EightCap,
                 metadata_partition: format!("{partition_prefix}-hot-auth-meta"),
                 key_partition: format!("{partition_prefix}-hot-auth-key"),
-                key_page_cache: page_cache,
+                key_page_cache: page_cache.clone(),
                 value_partition: format!("{partition_prefix}-hot-auth-val"),
                 compression: Some(3),
                 codec_config: (),
@@ -1637,22 +1643,88 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
             None
         };
 
-        // Load permanent `LandmarkAnchorStore` (`META_PREFIX_LANDMARK`) gated by `committed_height`.
+        // Load the permanent `LandmarkAnchorStore` gated by `committed_height`. Records live in an
+        // append-only journal (a later entry for the same `landmark_id`, e.g. a STARK upgrade,
+        // supersedes earlier ones) so `HeadMeta`, synced on every block, stays small.
         let committed_h = commit_anchor.as_ref().map_or(0, |a| a.height);
-        let lm_meta: PersistedLandmarkStoreMeta = head_meta
+        let mut lm_meta: PersistedLandmarkStoreMeta = head_meta
             .get(&meta_landmark_index_key())
             .and_then(|raw| cbor2::from_slice(raw).ok())
             .unwrap_or_default();
-        let mut landmarks = BTreeMap::new();
-        for lm_id in 1..=lm_meta.latest_landmark_id {
-            if let Some(raw) = head_meta.get(&meta_landmark_record_key(lm_id)) {
-                if let Ok(rec) = cbor2::from_slice::<L1LandmarkRecord>(raw) {
-                    if rec.landmark_id == lm_id && rec.tree_size <= committed_h {
-                        landmarks.insert(lm_id, rec);
-                    }
+        let mut landmark_journal = VariableJournal::<E, Vec<u8>>::init(
+            context.child("landmark_journal"),
+            VariableJournalConfig {
+                partition: format!("{partition_prefix}-landmark-journal"),
+                items_per_section: archive_items_per_section,
+                write_buffer: write_buf,
+                replay_buffer: replay_buf,
+                compression: None,
+                codec_config: ((0..=MAX_MTC_AUX_BYTES).into(), ()),
+                page_cache,
+            },
+        )
+        .await
+        .map_err(|e| format!("LandmarkAnchorStore journal init failed: {e}"))?;
+        let mut journaled: BTreeMap<u64, L1LandmarkRecord> = BTreeMap::new();
+        let lm_bounds = landmark_journal.bounds();
+        if lm_bounds.start < lm_bounds.end {
+            let stream = landmark_journal
+                .replay(lm_bounds, NZUsize!(64 * 1024), ReadOptions::default())
+                .await
+                .map_err(|e| format!("LandmarkAnchorStore journal replay failed: {e}"))?;
+            pin_mut!(stream);
+            while let Some(batch_res) = stream.next().await {
+                let batch = batch_res
+                    .map_err(|e| format!("corrupt frame in LandmarkAnchorStore journal: {e}"))?;
+                for raw in batch.items {
+                    let rec = cbor2::from_slice::<L1LandmarkRecord>(&raw)
+                        .map_err(|e| format!("decode journaled L1LandmarkRecord: {e}"))?;
+                    journaled.insert(rec.landmark_id, rec);
                 }
             }
         }
+        // Earlier layouts kept every record in `HeadMeta`: move them into the journal once.
+        if lm_meta.latest_landmark_id > 0 {
+            let legacy: Vec<(u64, Vec<u8>)> = (1..=lm_meta.latest_landmark_id)
+                .filter_map(|id| Some((id, head_meta.get(&meta_landmark_record_key(id))?.clone())))
+                .collect();
+            for (lm_id, raw) in &legacy {
+                let Some(rec) = cbor2::from_slice::<L1LandmarkRecord>(raw)
+                    .ok()
+                    .filter(|rec| rec.landmark_id == *lm_id)
+                else {
+                    continue;
+                };
+                if journaled.contains_key(lm_id) {
+                    continue;
+                }
+                landmark_journal = landmark_journal
+                    .append(raw)
+                    .await
+                    .map_err(|e| format!("LandmarkAnchorStore migration append failed: {e}"))?
+                    .0;
+                journaled.insert(*lm_id, rec);
+            }
+            landmark_journal = landmark_journal
+                .sync()
+                .await
+                .map_err(|e| format!("LandmarkAnchorStore migration sync failed: {e}"))?;
+            for (lm_id, _) in &legacy {
+                head_meta.remove(&meta_landmark_record_key(*lm_id));
+            }
+            lm_meta.latest_landmark_id = 0;
+            let encoded = cbor2::to_canonical_vec(&lm_meta)
+                .map_err(|e| format!("encode PersistedLandmarkStoreMeta: {e}"))?;
+            head_meta.put(meta_landmark_index_key(), encoded);
+            head_meta = head_meta
+                .sync()
+                .await
+                .map_err(|e| format!("HeadMeta landmark migration sync failed: {e}"))?;
+        }
+        let landmarks: BTreeMap<u64, L1LandmarkRecord> = journaled
+            .into_iter()
+            .filter(|(_, rec)| rec.tree_size <= committed_h)
+            .collect();
         let max_covered = landmarks.values().map(|r| r.tree_size).max().unwrap_or(0);
         let hot_pruned_below_height = lm_meta.hot_pruned_below_height.min(max_covered + 1);
 
@@ -1666,6 +1738,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
             archive: Some(archive),
             auth_archive: Some(auth_archive),
             landmarks,
+            landmark_journal: Some(landmark_journal),
             hot_pruned_below_height,
             head_meta: Some(head_meta),
             profile,
@@ -2907,9 +2980,8 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
     }
 
     fn write_landmark_meta_to_head(&mut self) -> Result<(), String> {
-        let latest_id = self.landmarks.keys().next_back().copied().unwrap_or(0);
         let meta_obj = PersistedLandmarkStoreMeta {
-            latest_landmark_id: latest_id,
+            latest_landmark_id: 0,
             hot_pruned_below_height: self.hot_pruned_below_height,
         };
         let bytes = cbor2::to_canonical_vec(&meta_obj)
@@ -2920,7 +2992,14 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
         Ok(())
     }
 
-    /// Durably persists a new [`L1LandmarkRecord`] into the permanent `LandmarkAnchorStore` (`HeadMeta`).
+    fn take_landmark_journal(&mut self) -> Result<VariableJournal<E, Vec<u8>>, String> {
+        self.check_not_poisoned()?;
+        self.landmark_journal
+            .take()
+            .ok_or_else(|| "STORAGE_ENGINE_POISONED: LandmarkAnchorStore journal handle missing".into())
+    }
+
+    /// Durably appends an [`L1LandmarkRecord`] to the permanent `LandmarkAnchorStore` journal.
     pub async fn persist_l1_landmark(&mut self, record: L1LandmarkRecord) -> Result<(), String> {
         self.check_not_poisoned()?;
         let committed = self.committed_height();
@@ -2934,27 +3013,23 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
         }
         let rec_bytes = cbor2::to_canonical_vec(&record)
             .map_err(|e| format!("encode L1LandmarkRecord: {e}"))?;
-        let next_latest = self
-            .landmarks
-            .keys()
-            .next_back()
-            .copied()
-            .unwrap_or(0)
-            .max(record.landmark_id);
-        let meta_bytes = cbor2::to_canonical_vec(&PersistedLandmarkStoreMeta {
-            latest_landmark_id: next_latest,
-            hot_pruned_below_height: self.hot_pruned_below_height,
-        })
-        .map_err(|e| format!("encode PersistedLandmarkStoreMeta: {e}"))?;
+        if rec_bytes.len() > MAX_MTC_AUX_BYTES {
+            return Err("L1_LANDMARK_RECORD_TOO_LARGE".into());
+        }
 
-        let mut hm = self.take_head_meta()?;
-        hm.put(meta_landmark_record_key(record.landmark_id), rec_bytes);
-        hm.put(meta_landmark_index_key(), meta_bytes);
-        match hm.sync().await {
-            Ok(synced) => self.head_meta = Some(synced),
+        let journal = self.take_landmark_journal()?;
+        let journal = match journal.append(&rec_bytes).await {
+            Ok((journal, _)) => journal,
             Err(e) => {
                 self.poisoned = true;
-                return Err(format!("HeadMeta sync L1LandmarkRecord failed: {e}"));
+                return Err(format!("LandmarkAnchorStore journal append failed: {e}"));
+            }
+        };
+        match journal.sync().await {
+            Ok(synced) => self.landmark_journal = Some(synced),
+            Err(e) => {
+                self.poisoned = true;
+                return Err(format!("LandmarkAnchorStore journal sync failed: {e}"));
             }
         }
         self.landmarks.insert(record.landmark_id, record);
@@ -3874,7 +3949,10 @@ mod tests {
             let (blk1, delta1) = chain
                 .finalize_prepared_simplex_block(prepared1, Some(commitments1))
                 .unwrap();
-            let digest1 = [0xB1; 32];
+            // A real Simplex header digest lets block #1 anchor an `L1LandmarkRecord` below.
+            let mut header1 = blk1.to_standalone_simplex_header([0u8; 32], 0, None);
+            header1.parent_header_log_root = ByteArray::new(store.header_log().root_hash());
+            let digest1 = header1.simplex_digest();
             store
                 .register_speculative_block(tok1, digest1, blk1.header_hash())
                 .unwrap();
@@ -3952,6 +4030,48 @@ mod tests {
                 .unwrap();
             assert_eq!(by_h, by_d);
 
+            // Permanent landmarks live in their own journal; records an earlier layout kept in
+            // `HeadMeta` move there on the next open.
+            let post_root = store.header_log().historical_root(1).unwrap();
+            let landmark = |landmark_id: u64| L1LandmarkRecord {
+                landmark_id,
+                epoch: header1.epoch,
+                epoch_landmark_idx: (landmark_id - 1) as u32,
+                tree_size: 1,
+                post_header_log_root: ByteArray::new(post_root),
+                header: header1.clone(),
+                prev_frontier_peaks: Vec::new(),
+                auth: L1LandmarkAuthProof::QuorumCert {
+                    certified_epoch: header1.epoch,
+                    certified_view: header1.view,
+                    certified_parent_view: header1.parent_view,
+                    certified_digest: ByteArray::new(digest1),
+                    ancestry_proof: None,
+                    signatures: Vec::new(),
+                },
+            };
+            store.persist_l1_landmark(landmark(1)).await.unwrap();
+            assert!(store
+                .head_meta
+                .as_ref()
+                .unwrap()
+                .get(&meta_landmark_record_key(1))
+                .is_none());
+            let legacy_index = PersistedLandmarkStoreMeta {
+                latest_landmark_id: 2,
+                hot_pruned_below_height: 0,
+            };
+            let mut meta = store.head_meta.take().unwrap();
+            meta.put(
+                meta_landmark_record_key(2),
+                cbor2::to_canonical_vec(&landmark(2)).unwrap(),
+            );
+            meta.put(
+                meta_landmark_index_key(),
+                cbor2::to_canonical_vec(&legacy_index).unwrap(),
+            );
+            store.head_meta = Some(meta.sync().await.unwrap());
+
             // Cold restart & stream_range state reconstruction (zero ChainLedgerSnapshot on disk!).
             drop(store);
             let reopened =
@@ -3973,6 +4093,18 @@ mod tests {
             assert_eq!(restored_chain.accounts[&alice], chain.accounts[&alice]);
             assert_eq!(restored_chain.v8_state_root(), chain.v8_state_root());
             assert_eq!(restored_chain.cert_registry.root(), chain.cert_registry.root());
+
+            assert_eq!(reopened.landmarks_list(), vec![landmark(1), landmark(2)]);
+            let meta = reopened.head_meta.as_ref().unwrap();
+            assert!(meta.get(&meta_landmark_record_key(2)).is_none());
+            let index: PersistedLandmarkStoreMeta =
+                cbor2::from_slice(meta.get(&meta_landmark_index_key()).unwrap()).unwrap();
+            assert_eq!(index.latest_landmark_id, 0);
+            drop(reopened);
+            let third = QtnStorageEngine::open_simulation(context.child("store_run3"), "val-0")
+                .await
+                .unwrap();
+            assert_eq!(third.landmarks_list(), vec![landmark(1), landmark(2)]);
         });
     }
 

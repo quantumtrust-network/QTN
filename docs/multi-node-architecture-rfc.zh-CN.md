@@ -233,7 +233,7 @@ flowchart TB
    - Commonware 元数据分别保存现役与候选届的 `QTNVLT21` 加密载荷（公开测试网启动时金库格式版本号将重置为 `1`），日志使用 128 字节帧。初始化只生成身份和传输密钥，此时没有现役份额。
    - 守护进程提供状态服务。工作模块在释放份额前核验当前授权、dACME、CAA 和完整 TBS。网络调度及完整分布式预处理仍待接入。
 3. **`qtn-gateway`（无状态代理）**
-   - 基于持久 `UpstreamKeepAlivePool` HTTP/1.1 长连接池转发链查询、`C2SP /mtc/*` 与 `/chain/tlog/*` 瓦片、二进制 CBOR/JSON 证明，以及按 `sender` 哈希确定的 `(primary, backup)` 双投递交易路由（`POST /chain/tx` 与 `POST /chain/tx/batch`）。完整本地 ACME 与 PKI 接口可通过 `--acme-upstream` 反代隔离进程。
+   - 基于持久 `UpstreamKeepAlivePool` HTTP/1.1 长连接池转发链查询、`C2SP /mtc/*` 与 `/chain/tlog/*` 瓦片、二进制 CBOR/JSON 证明，以及按 `sender` 哈希确定的 `(primary, backup)` 双投递交易路由（`POST /chain/tx` 与 `POST /chain/tx/batch`；通过 `/rpc/validators` 与各上游 `/rpc/status` 的 `validator_pk_hex` 把共识参与者下标映射到 `--validators` 条目，无法解析时回退为按已配置上游取模）。完整本地 ACME 与 PKI 接口可通过 `--acme-upstream` 反代隔离进程。
    - 不持有任何私钥份额、不生成任何明文 nonce、不具备特权 `SystemOp` 改账权限，支持任意水平扩展。
 
 ### 4.3 链上委员会 Epoch 与自动罚没状态机

@@ -754,11 +754,155 @@ fn deliver_to_primary_and_backup(
     Err(format!("all upstream validators failed: {last_err}"))
 }
 
+/// How long a mapping that covers every configured upstream is reused before it is re-read.
+const PARTICIPANT_ROUTE_REFRESH: Duration = Duration::from_secs(300);
+/// Retry interval while some upstreams are still unresolved (down, or not validators).
+const PARTICIPANT_ROUTE_RETRY: Duration = Duration::from_secs(30);
+/// Per-request timeout for the `/rpc/validators` and `/rpc/status` probes.
+const PARTICIPANT_ROUTE_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Maps Simplex participant indices to configured upstreams (`RFC-004` §6.1).
+///
+/// A validator treats a transaction as its own primary work only when its index in the sorted
+/// participant set equals `primary_backup_validators_for_sender`, so the gateway must route by
+/// that index rather than by the order of `--validators`.
+#[derive(Default)]
+struct ParticipantRoutes {
+    state: Mutex<ParticipantRouteState>,
+}
+
+#[derive(Default)]
+struct ParticipantRouteState {
+    /// Lowercase hex validator public keys in participant order.
+    participants: Vec<String>,
+    /// `slots[participant_idx]` is the upstream serving that validator, if configured.
+    slots: Vec<Option<usize>>,
+    next_refresh: Option<Instant>,
+    refreshing: bool,
+}
+
+impl ParticipantRoutes {
+    /// Returns the `(primary, backup)` upstream indices for `sender`.
+    fn route(
+        &self,
+        sender: &qtn_core::account_id::AccountId,
+        upstreams: &[String],
+        pool: &UpstreamKeepAlivePool,
+        timeout: Duration,
+    ) -> (usize, usize) {
+        self.refresh_if_due(upstreams, pool, timeout);
+        let slots = self.state.lock().unwrap().slots.clone();
+        route_by_participant_slots(&slots, sender, upstreams.len())
+    }
+
+    fn refresh_if_due(&self, upstreams: &[String], pool: &UpstreamKeepAlivePool, timeout: Duration) {
+        {
+            let mut st = self.state.lock().unwrap();
+            if st.refreshing || st.next_refresh.is_some_and(|at| Instant::now() < at) {
+                return;
+            }
+            st.refreshing = true;
+        }
+        let resolved = resolve_participant_routes(
+            upstreams,
+            pool,
+            timeout.min(PARTICIPANT_ROUTE_PROBE_TIMEOUT),
+        );
+        let mut st = self.state.lock().unwrap();
+        st.refreshing = false;
+        let mut complete = false;
+        if let Some((participants, mut slots)) = resolved {
+            if participants == st.participants {
+                // Keep upstreams that did not answer this time.
+                for (slot, old) in slots.iter_mut().zip(&st.slots) {
+                    if slot.is_none() {
+                        *slot = *old;
+                    }
+                }
+            }
+            complete = (0..upstreams.len()).all(|up| slots.contains(&Some(up)));
+            st.participants = participants;
+            st.slots = slots;
+        }
+        let wait = if complete {
+            PARTICIPANT_ROUTE_REFRESH
+        } else {
+            PARTICIPANT_ROUTE_RETRY
+        };
+        st.next_refresh = Some(Instant::now() + wait);
+    }
+}
+
+/// Reads the participant order from any upstream and each upstream's own validator key.
+fn resolve_participant_routes(
+    upstreams: &[String],
+    pool: &UpstreamKeepAlivePool,
+    timeout: Duration,
+) -> Option<(Vec<String>, Vec<Option<usize>>)> {
+    let get_json = |upstream: &str, path: &str| -> Option<serde_json::Value> {
+        let reply = pool
+            .forward_http(upstream, "GET", path, "", "application/json", &[], timeout)
+            .ok()?;
+        if reply.0 != 200 {
+            return None;
+        }
+        serde_json::from_slice(&reply.5).ok()
+    };
+    let participants = upstreams.iter().find_map(|upstream| {
+        get_json(upstream, "/rpc/validators")?
+            .get("validator_public_keys_hex")?
+            .as_array()?
+            .iter()
+            .map(|pk| pk.as_str().map(str::to_ascii_lowercase))
+            .collect::<Option<Vec<String>>>()
+            .filter(|pks| !pks.is_empty())
+    })?;
+    let mut slots = vec![None; participants.len()];
+    for (up_idx, upstream) in upstreams.iter().enumerate() {
+        let Some(pk) = get_json(upstream, "/rpc/status").and_then(|status| {
+            status
+                .get("validator_pk_hex")?
+                .as_str()
+                .map(str::to_ascii_lowercase)
+        }) else {
+            continue;
+        };
+        if let Some(pos) = participants.iter().position(|p| *p == pk) {
+            slots[pos].get_or_insert(up_idx);
+        }
+    }
+    Some((participants, slots))
+}
+
+/// Picks the upstreams serving `sender`'s primary and backup validators. Without a resolved
+/// mapping (or when those validators are not configured), falls back to hashing over upstreams.
+fn route_by_participant_slots(
+    slots: &[Option<usize>],
+    sender: &qtn_core::account_id::AccountId,
+    upstream_count: usize,
+) -> (usize, usize) {
+    let fallback =
+        crate::consensus_node::primary_backup_validators_for_sender(sender, upstream_count);
+    if slots.is_empty() {
+        return fallback;
+    }
+    let (primary, backup) =
+        crate::consensus_node::primary_backup_validators_for_sender(sender, slots.len());
+    let first = slots[primary].or(slots[backup]).unwrap_or(fallback.0);
+    let second = [slots[backup], Some(fallback.0), Some(fallback.1)]
+        .into_iter()
+        .flatten()
+        .find(|&up| up != first)
+        .unwrap_or(first);
+    (first, second)
+}
+
 fn proxy_tx_primary_backup(
     stream: &mut TcpStream,
     upstreams: &[String],
     rr_cursor: &AtomicUsize,
     pool: &UpstreamKeepAlivePool,
+    routes: &ParticipantRoutes,
     req: &SimpleHttpRequest,
     timeout: Duration,
 ) {
@@ -777,6 +921,7 @@ fn proxy_tx_primary_backup(
         );
         return;
     };
+    let (primary, backup) = routes.route(&tx.sender, upstreams, pool, timeout);
     let Some(deadline) = Instant::now().checked_add(timeout) else {
         write_json(
             stream,
@@ -786,8 +931,6 @@ fn proxy_tx_primary_backup(
         );
         return;
     };
-    let (primary, backup) =
-        crate::consensus_node::primary_backup_validators_for_sender(&tx.sender, upstreams.len());
     match deliver_to_primary_and_backup(
         upstreams, pool, primary, backup, "/rpc/tx", &raw_cbor, deadline,
     ) {
@@ -812,6 +955,7 @@ fn handle_gateway_tx_batch(
     stream: &mut TcpStream,
     upstreams: &[String],
     pool: &UpstreamKeepAlivePool,
+    routes: &ParticipantRoutes,
     req: &SimpleHttpRequest,
     timeout: Duration,
 ) {
@@ -943,6 +1087,13 @@ fn handle_gateway_tx_batch(
         return;
     }
 
+    let total_txs = txs.len();
+    let mut grouped: BTreeMap<(usize, usize), Vec<(usize, SignedPasskeyTx)>> = BTreeMap::new();
+    for (orig_idx, tx) in txs.into_iter().enumerate() {
+        let pair = routes.route(&tx.sender, upstreams, pool, timeout);
+        grouped.entry(pair).or_default().push((orig_idx, tx));
+    }
+
     let Some(deadline) = Instant::now().checked_add(timeout) else {
         write_json(
             stream,
@@ -952,16 +1103,6 @@ fn handle_gateway_tx_batch(
         );
         return;
     };
-
-    let total_txs = txs.len();
-    let mut grouped: BTreeMap<(usize, usize), Vec<(usize, SignedPasskeyTx)>> = BTreeMap::new();
-    for (orig_idx, tx) in txs.into_iter().enumerate() {
-        let pair = crate::consensus_node::primary_backup_validators_for_sender(
-            &tx.sender,
-            upstreams.len(),
-        );
-        grouped.entry(pair).or_default().push((orig_idx, tx));
-    }
 
     let mut ordered_results: Vec<Option<serde_json::Value>> = vec![None; total_txs];
     let mut accepted_count = 0usize;
@@ -1100,6 +1241,7 @@ pub fn spawn_gateway_edge_server(config: GatewayEdgeConfig) -> Result<GatewayEdg
     let stop_bg = Arc::clone(&stop);
     let rr_cursor = Arc::new(AtomicUsize::new(0));
     let keepalive_pool = Arc::new(UpstreamKeepAlivePool::new());
+    let routes = ParticipantRoutes::default();
 
     let join = thread::spawn(move || {
         crate::validator_rpc::serve_http(listener, &stop_bg, MAX_RPC_BODY_BYTES, |stream, req| {
@@ -1111,6 +1253,7 @@ pub fn spawn_gateway_edge_server(config: GatewayEdgeConfig) -> Result<GatewayEdg
                 acme_upstream.as_deref(),
                 &rr_cursor,
                 &keepalive_pool,
+                &routes,
                 timeout,
             )
         });
@@ -1281,6 +1424,7 @@ fn handle_gateway_connection(
     acme_upstream: Option<&str>,
     rr_cursor: &AtomicUsize,
     pool: &UpstreamKeepAlivePool,
+    routes: &ParticipantRoutes,
     timeout: Duration,
 ) {
     match (req.method.as_str(), req.path.as_str()) {
@@ -1622,10 +1766,10 @@ fn handle_gateway_connection(
             timeout,
         ),
         ("POST", "/chain/tx/batch") => {
-            handle_gateway_tx_batch(stream, upstreams, pool, &req, timeout);
+            handle_gateway_tx_batch(stream, upstreams, pool, routes, &req, timeout);
         }
         ("POST", "/chain/tx") => {
-            proxy_tx_primary_backup(stream, upstreams, rr_cursor, pool, &req, timeout);
+            proxy_tx_primary_backup(stream, upstreams, rr_cursor, pool, routes, &req, timeout);
         }
         _ => {
             write_json(
@@ -1910,12 +2054,38 @@ mod tests {
     }
 
     #[test]
+    fn participant_routes_follow_validator_indices_not_flag_order() {
+        let mut raw = [0u8; 16];
+        raw[0] = 4; // primary = 4 % 3 = 1, backup = 2
+        let sender = qtn_core::account_id::AccountId::from_bytes(raw);
+        // `--validators` lists participants 2, 0, 1.
+        let slots = [Some(1), Some(2), Some(0)];
+        assert_eq!(route_by_participant_slots(&slots, &sender, 3), (2, 0));
+        // Without a resolved mapping the gateway hashes over its upstreams.
+        assert_eq!(route_by_participant_slots(&[], &sender, 3), (1, 2));
+        // An unconfigured primary leaves the backup plus one other upstream.
+        assert_eq!(
+            route_by_participant_slots(&[Some(1), None, Some(0)], &sender, 2),
+            (0, 1)
+        );
+    }
+
+    #[test]
     fn wave_l1_4_gateway_keepalive_pool_and_sender_hashed_batch_dual_delivery() {
-        let sks: Vec<MlDsa65PrivateKey> = (0..3)
+        let mut sks: Vec<MlDsa65PrivateKey> = (0..3)
             .map(|i| MlDsa65PrivateKey::from_seed_bytes([0x71 + i as u8; 32]))
             .collect();
+        // Configure upstreams in reverse participant order: the gateway must still deliver to
+        // each sender's primary and backup validators (`RFC-004` §6.1).
+        sks.sort_by_key(|sk| std::cmp::Reverse(sk.public_key()));
         let pks: Vec<_> = sks.iter().map(|s| s.public_key()).collect();
         let participants: Set<_> = pks.iter().cloned().try_collect().unwrap();
+        let ordered: Vec<_> = participants.iter().cloned().collect();
+        let upstream_of = |participant: usize| {
+            pks.iter()
+                .position(|pk| *pk == ordered[participant])
+                .unwrap()
+        };
 
         let user_seeds = [[0xA1; 32], [0xB2; 32], [0xC3; 32]];
         let user_sks: Vec<MlDsa65PrivateKey> = user_seeds
@@ -2027,8 +2197,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(st, 202);
-        let (p0, b0) =
+        let (primary0, backup0) =
             crate::consensus_node::primary_backup_validators_for_sender(&user_accts[0], 3);
+        let (p0, b0) = (upstream_of(primary0), upstream_of(backup0));
+        assert_eq!(
+            states[p0].lock().unwrap().local_validator_index(),
+            Some(primary0 as u16)
+        );
         let third0 = (0..3).find(|&i| i != p0 && i != b0).unwrap();
         assert_eq!(states[p0].lock().unwrap().mempool_len(), 1);
         assert_eq!(states[b0].lock().unwrap().mempool_len(), 1);
