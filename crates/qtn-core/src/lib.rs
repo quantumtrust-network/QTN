@@ -301,6 +301,7 @@ mod tests {
 
     /// Re-points the `dead` replicas of `chain`'s cluster at closed local ports (connection
     /// refused), keeping keys and the RPC nonce counter so live replicas still accept requests.
+    /// Suspicion never expires within the test, however slow the host is.
     fn with_unreachable_replicas(chain: &mut QuantumTrustChain, dead: &[NodeId]) {
         let old = std::sync::Arc::clone(&chain.p2p_cluster);
         let mut addrs = old.node_addrs.clone();
@@ -315,6 +316,7 @@ mod tests {
             old.coordinator_sk_bytes,
         );
         cluster.retain_local_daemons_from(&old);
+        cluster.set_replica_suspect_ttl(std::time::Duration::from_secs(24 * 3600));
         let next_nonce = old.next_rpc_nonce.load(std::sync::atomic::Ordering::SeqCst);
         cluster.next_rpc_nonce.store(next_nonce, std::sync::atomic::Ordering::SeqCst);
         cluster.clone_vetkd_verifier_from(&old);

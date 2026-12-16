@@ -251,7 +251,7 @@ def run(directory):
     l2_dir = directory / "live_l2"
     l2_dir.mkdir()
     l2_out = json.loads(
-        subprocess.check_output([example, "live-l2", str(l2_dir)], env=env, text=True, timeout=300)
+        subprocess.check_output([example, "live-l2", str(l2_dir)], env=env, text=True, timeout=480)
     )
     assert l2_out["status"] == "ok" and {l2_out["call_id"], l2_out["strong_beacon_call_id"]} == {2, 3}
     assert l2_out["reselected_signers"] == [1, 2, 3, 4, 5, 6, 7, 8, 10]

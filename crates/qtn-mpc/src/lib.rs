@@ -78,6 +78,12 @@ mod tests {
         std::env::var_os("QTN_STRICT_PERF_BUDGETS").is_some_and(|v| v != "0")
     }
 
+    /// Per-message receive timeout for the in-process online-signing actors. Honest rounds never
+    /// wait for it, but a 25 ms budget flagged honest-but-descheduled actors as silent on a 2-vCPU
+    /// CI runner (online sign takes ~5 s there), turning `ExcludeSilent` into
+    /// `INSUFFICIENT_LIVE_SIGNERS_FOR_QUORUM`. Silent-node cases pay it once per silent peer.
+    const ONLINE_RECV_TIMEOUT: Duration = Duration::from_secs(2);
+
     #[test]
     fn profile_p2_traits_hit_rate_and_byzantine_tamper_detection_3_of_5_and_2_of_3() {
         let mut rng = ChaCha20Rng::seed_from_u64(0x3005_2603);
@@ -484,7 +490,7 @@ mod tests {
                 msg,
                 ctx,
                 &OnlineFaultInjection::default(),
-                Duration::from_millis(150),
+                ONLINE_RECV_TIMEOUT,
                 Duration::ZERO,
             )
             .expect("honest 9-node AEAD online sign");
@@ -554,7 +560,7 @@ mod tests {
             msg,
             ctx,
             &silent_faults,
-            Duration::from_millis(25),
+            ONLINE_RECV_TIMEOUT,
             Duration::ZERO,
         )
         .expect("silent-node isolation and retry");
@@ -582,7 +588,7 @@ mod tests {
             b"first-use-msg",
             ctx,
             &OnlineFaultInjection::default(),
-            Duration::from_millis(100),
+            ONLINE_RECV_TIMEOUT,
             Duration::ZERO,
             &mut persistent_wal,
         )
@@ -597,7 +603,7 @@ mod tests {
             b"second-replay-msg",
             ctx,
             &OnlineFaultInjection::default(),
-            Duration::from_millis(100),
+            ONLINE_RECV_TIMEOUT,
             Duration::ZERO,
             &mut persistent_wal,
         )
@@ -626,7 +632,7 @@ mod tests {
             msg,
             ctx,
             &mac_fault,
-            Duration::from_millis(100),
+            ONLINE_RECV_TIMEOUT,
             Duration::ZERO,
         )
         .expect_err("corrupted GF(2^128) SPDZ MAC tag MUST abort before OpenWinner (T06)");
@@ -663,7 +669,7 @@ mod tests {
                 msg,
                 ctx,
                 &eq_fault,
-                Duration::from_millis(100),
+                ONLINE_RECV_TIMEOUT,
                 Duration::ZERO,
             )
             .unwrap();
@@ -716,7 +722,7 @@ mod tests {
             msg,
             b"",
             &poison_fault,
-            Duration::from_millis(400),
+            ONLINE_RECV_TIMEOUT,
             Duration::ZERO,
         )
         .unwrap();
@@ -768,7 +774,7 @@ mod tests {
             msg,
             b"",
             &gate_fault,
-            Duration::from_millis(400),
+            ONLINE_RECV_TIMEOUT,
             Duration::ZERO,
         )
         .expect_err("TS-01 consistent gate wire tampering MUST abort in Pre-Open dZK");
@@ -985,7 +991,7 @@ mod tests {
                     equivocating_nodes: BTreeSet::from([2]),
                     ..Default::default()
                 },
-                Duration::from_millis(200),
+                ONLINE_RECV_TIMEOUT,
                 Duration::ZERO,
             )
             .unwrap();
@@ -1071,7 +1077,7 @@ mod tests {
                 share_poisoning_nodes: BTreeSet::from([5]),
                 ..Default::default()
             },
-            Duration::from_millis(400),
+            ONLINE_RECV_TIMEOUT,
             Duration::ZERO,
         )
         .unwrap();

@@ -1268,14 +1268,32 @@ fn recv_frame<T: for<'de> Deserialize<'de>>(stream: &mut TcpStream) -> Result<T,
     recv_frame_classified(stream).map_err(RpcCallError::into_string)
 }
 
+/// Read timeout for a single coordinator -> replica RPC reply.
+const P2P_RPC_READ_TIMEOUT: Duration = Duration::from_secs(60);
+/// Read timeout for RPCs whose reply waits on a whole multi-round replica-to-replica MPC
+/// ceremony (dealerless pre-signature dealing, private online signing incl. its dispute path).
+/// Each peer link already fails a stalled peer after 45 s per message, so this only has to outlast
+/// an honest but slow ceremony: with all 9 replicas of a single-host simulation sharing 2-3 vCPUs
+/// the TS-07 dispute round exceeded 60 s, and every replica was then wrongly reported unreachable.
+const P2P_CEREMONY_RPC_READ_TIMEOUT: Duration = Duration::from_secs(240);
+
+fn rpc_read_timeout(req: &P2pRpcRequest) -> Duration {
+    match req {
+        P2pRpcRequest::ParticipateDealerlessPresig { .. }
+        | P2pRpcRequest::ParticipatePrivateOnlineSign { .. } => P2P_CEREMONY_RPC_READ_TIMEOUT,
+        _ => P2P_RPC_READ_TIMEOUT,
+    }
+}
+
 fn call_p2p_rpc_raw_classified(
     addr: SocketAddr,
     env: &AuthenticatedP2pRpcEnvelope,
+    read_timeout: Duration,
 ) -> Result<P2pRpcResponse, RpcCallError> {
     let payload = encode_frame(env).map_err(RpcCallError::Local)?;
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
         .map_err(|e| RpcCallError::Transport(e.to_string()))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
+    let _ = stream.set_read_timeout(Some(read_timeout));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
     write_encoded_frame(&mut stream, &payload).map_err(RpcCallError::Transport)?;
     recv_frame_classified(&mut stream)
@@ -1289,7 +1307,7 @@ fn call_p2p_rpc_classified(
 ) -> Result<P2pRpcResponse, RpcCallError> {
     let env = AuthenticatedP2pRpcEnvelope::sign(coordinator_sk_bytes, rpc_nonce, req)
         .map_err(RpcCallError::Local)?;
-    call_p2p_rpc_raw_classified(addr, &env)
+    call_p2p_rpc_raw_classified(addr, &env, rpc_read_timeout(req))
 }
 
 /// Sends a raw envelope over TCP (used internally and for negative unauthenticated tests).
@@ -1297,7 +1315,7 @@ pub fn call_p2p_rpc_raw(
     addr: SocketAddr,
     env: &AuthenticatedP2pRpcEnvelope,
 ) -> Result<P2pRpcResponse, String> {
-    call_p2p_rpc_raw_classified(addr, env).map_err(RpcCallError::into_string)
+    call_p2p_rpc_raw_classified(addr, env, P2P_RPC_READ_TIMEOUT).map_err(RpcCallError::into_string)
 }
 
 /// Sends an `ML-DSA-65` authenticated RPC request to a replica daemon.
@@ -3856,9 +3874,9 @@ impl Drop for ConnGuard {
 
 /// A replica whose last RPC failed at the transport level (connect, I/O or timeout) is skipped by
 /// signer selection and pre-signature provisioning for this long, then tried again.
-/// Sized to `4 ×` the 30 s worst-case single-RPC timeout (5 s connect + 10 s write + 15 s read) so
-/// sequential timeouts across `f = 4` stalled replicas do not expire earlier suspects prematurely;
-/// retry loops additionally keep a per-call exclusion set.
+/// Sized to `2 ×` the 60 s plain-RPC read timeout (`P2P_RPC_READ_TIMEOUT`); MPC ceremony RPCs
+/// may wait longer (`P2P_CEREMONY_RPC_READ_TIMEOUT`), so retry loops additionally keep a
+/// per-call exclusion set and never re-pick a replica that already failed within the same call.
 pub const REPLICA_SUSPECT_TTL: Duration = Duration::from_secs(120);
 
 /// A retried `PQ-vetKD` derivation carries its attempt number in bits `56..=62` of the session id,
@@ -4001,6 +4019,9 @@ pub struct NetworkedP2pCluster {
     /// Replicas whose last RPC failed at the transport level, with the time of that failure.
     /// Off-consensus liveness hints for signer selection and provisioning only.
     suspected_down: Mutex<BTreeMap<NodeId, Instant>>,
+    /// How long a transport failure keeps a replica in `suspected_down`
+    /// (default [`REPLICA_SUSPECT_TTL`]).
+    suspect_ttl: Duration,
     /// Locally spawned in-process replica daemons owned by this cluster (shut down cleanly on drop).
     owned_local_daemons: Vec<Arc<ReplicaDaemonHandle>>,
 }
@@ -4035,8 +4056,16 @@ impl NetworkedP2pCluster {
             unattributed_dispute_count: AtomicU64::new(0),
             unattributed_suspicion: Mutex::new(BTreeMap::new()),
             suspected_down: Mutex::new(BTreeMap::new()),
+            suspect_ttl: REPLICA_SUSPECT_TTL,
             owned_local_daemons,
         }
+    }
+
+    /// Overrides [`REPLICA_SUSPECT_TTL`] for this coordinator view. Outage simulations use a long
+    /// TTL so a single slow quorum round on a starved host (one vetKD retry took over two minutes
+    /// on a 2-vCPU CI runner) cannot silently expire the suspicion they assert on.
+    pub fn set_replica_suspect_ttl(&mut self, ttl: Duration) {
+        self.suspect_ttl = ttl;
     }
 
     /// Retains shared ownership of any in-process replica daemons owned by `other` (used when a
@@ -4209,7 +4238,8 @@ impl NetworkedP2pCluster {
     pub fn suspected_replicas(&self) -> BTreeSet<NodeId> {
         let now = Instant::now();
         let mut down = self.suspected_down.lock().unwrap_or_else(PoisonError::into_inner);
-        down.retain(|_, since| now.duration_since(*since) < REPLICA_SUSPECT_TTL);
+        let ttl = self.suspect_ttl;
+        down.retain(|_, since| now.duration_since(*since) < ttl);
         let mut out: BTreeSet<NodeId> = down.keys().copied().collect();
         out.extend(self.quarantined_replicas());
         out

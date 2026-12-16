@@ -565,38 +565,83 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
             .expect("worker EOF");
         decode(&b, MAX_JOB).unwrap()
     };
-    let http_call = |addr: &str, path: &str, body: &[u8]| -> Option<Vec<u8>> {
+    // `Err` = transport failure (connect, I/O, timeout, malformed response); `Ok` = any status.
+    let http_request = |addr: &str, path: &str, body: &[u8]| -> Result<(u16, Vec<u8>), String> {
         const MAX_RESP: usize = 16 * 1024 * 1024;
-        let sock = addr.to_socket_addrs().ok()?.next()?;
-        let mut stream = TcpStream::connect_timeout(&sock, Duration::from_secs(5)).ok()?;
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+        let sock = addr
+            .to_socket_addrs()
+            .map_err(|e| e.to_string())?
+            .next()
+            .ok_or("no socket address")?;
+        let mut stream =
+            TcpStream::connect_timeout(&sock, Duration::from_secs(5)).map_err(|e| e.to_string())?;
+        // POSTs run the validator's threshold preflight (witness verification), which takes
+        // seconds on a loaded 2-vCPU runner.
+        let read_timeout = Duration::from_secs(if body.is_empty() { 10 } else { 60 });
+        let _ = stream.set_read_timeout(Some(read_timeout));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
         let method = if body.is_empty() { "GET" } else { "POST" };
         let head = format!(
             "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/cbor\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             body.len()
         );
-        stream.write_all(head.as_bytes()).ok()?;
+        stream.write_all(head.as_bytes()).map_err(|e| e.to_string())?;
         if !body.is_empty() {
-            stream.write_all(body).ok()?;
+            stream.write_all(body).map_err(|e| e.to_string())?;
         }
-        stream.flush().ok()?;
+        stream.flush().map_err(|e| e.to_string())?;
         let mut raw = Vec::new();
         let mut chunk = [0u8; 8192];
         loop {
-            let n = stream.read(&mut chunk).ok()?;
+            let n = stream.read(&mut chunk).map_err(|e| e.to_string())?;
             if n == 0 {
                 break;
             }
             if raw.len() + n > MAX_RESP {
-                return None;
+                return Err("response too large".into());
             }
             raw.extend_from_slice(&chunk[..n]);
         }
-        let sep = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
-        let status_line = std::str::from_utf8(&raw[..sep]).ok()?.lines().next()?;
-        let code: u16 = status_line.split_whitespace().nth(1)?.parse().ok()?;
-        (200..300).contains(&code).then(|| raw[sep + 4..].to_vec())
+        let sep = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .ok_or("malformed HTTP response")?;
+        let code = std::str::from_utf8(&raw[..sep])
+            .ok()
+            .and_then(|h| h.lines().next())
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse::<u16>().ok())
+            .ok_or("malformed HTTP status line")?;
+        Ok((code, raw[sep + 4..].to_vec()))
+    };
+    let http_call = |addr: &str, path: &str, body: &[u8]| -> Option<Vec<u8>> {
+        http_request(addr, path, body)
+            .ok()
+            .and_then(|(code, b)| (200..300).contains(&code).then_some(b))
+    };
+    // Submits a gateway command until a validator accepts it. Validators reject a command whose
+    // preflight outlived the head ("head advanced, retry against new order"), which happens
+    // routinely when blocks finalize faster than a slow host verifies the witnesses; that, 5xx and
+    // transport errors are retried (resubmission is deduplicated), anything else fails at once.
+    let post_until_accepted = |path: &str, body: &[u8]| {
+        let t0 = Instant::now();
+        loop {
+            let last = match http_request(edge, path, body) {
+                Ok((code, _)) if (200..300).contains(&code) => return,
+                Ok((code, b)) => {
+                    let text = String::from_utf8_lossy(&b).into_owned();
+                    if code < 500 && !text.contains("head advanced") {
+                        panic!("{path} rejected with HTTP {code}: {text}");
+                    }
+                    format!("HTTP {code}: {text}")
+                }
+                Err(e) => e,
+            };
+            if t0.elapsed() > Duration::from_secs(120) {
+                panic!("{path} not accepted within 120 s (last: {last})");
+            }
+            thread::sleep(Duration::from_millis(250));
+        }
     };
     let fetch_edge_finalized = |path: &str| -> Vec<u8> {
         let t0 = Instant::now();
@@ -608,16 +653,6 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
         }
         panic!("timeout fetching finalized edge resource {path}");
     };
-    let wait_for = |mut pred: Box<dyn FnMut() -> Option<()>>| {
-        let t0 = Instant::now();
-        while t0.elapsed() < Duration::from_secs(90) {
-            if pred().is_some() {
-                return;
-            }
-            thread::sleep(Duration::from_millis(150));
-        }
-        panic!("timeout waiting for live L2 convergence");
-    };
     let read_current = |addr: &str, call_id: u64| -> Option<DecodedStateEntry> {
         let b = http_call(addr, &format!("/rpc/threshold/{call_id}"), &[])?;
         let v: serde_json::Value = serde_json::from_slice(&b).ok()?;
@@ -627,6 +662,37 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
             receipt_state_key(call_id)
         };
         decode_state_db_entry(&key, &hex::decode(v["encoded_value_hex"].as_str()?).ok()?).ok()
+    };
+    let t_start = Instant::now();
+    let wait_no = std::cell::Cell::new(0u32);
+    let status_of = |addr: &str| -> String {
+        http_call(addr, "/rpc/status", &[])
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_else(|| "<unreachable>".into())
+    };
+    let wait_for = |mut pred: Box<dyn FnMut() -> Option<()>>| {
+        wait_no.set(wait_no.get() + 1);
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(90) {
+            if pred().is_some() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(150));
+        }
+        for call_id in 1..=3u64 {
+            let kind = http_call(&rpc[0], &format!("/rpc/threshold/{call_id}"), &[])
+                .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+                .map(|v| v["type"].to_string());
+            let entry = read_current(&rpc[0], call_id)
+                .map(|e| format!("{e:?}").chars().take(1200).collect::<String>());
+            eprintln!("live-l2: call {call_id} ({kind:?}): {entry:?}");
+        }
+        panic!(
+            "timeout waiting for live L2 convergence #{} (t+{:.1} s); status: {}",
+            wait_no.get(),
+            t_start.elapsed().as_secs_f64(),
+            status_of(&rpc[0])
+        );
     };
 
     wait_for(Box::new(|| {
@@ -672,6 +738,183 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
         out
     };
 
+    let collect_witnesses = |workers: &mut BTreeMap<u32, GuardedChild>,
+                             quorum: &[u32],
+                             call_id: u64,
+                             decision: Id,
+                             shares: &[qtn_core::pq_vetkd::protocol::Contribution]|
+     -> qtn_core::threshold::VetKdAggregatedReceipt {
+        let mut combined: Option<qtn_core::threshold::VetKdAggregatedReceipt> = None;
+        let replies: Vec<(u32, Reply)> = thread::scope(|s| {
+            let mut handles = Vec::with_capacity(quorum.len());
+            for (&id, w) in workers.iter_mut() {
+                if !quorum.contains(&id) {
+                    continue;
+                }
+                let out = w.0.stdout.as_mut().unwrap();
+                let inp = w.0.stdin.as_mut().unwrap();
+                handles.push(s.spawn(move || {
+                    let rep = stream_witness_to_worker(out, inp, call_id, decision, shares)
+                        .expect("streamed V12 witness RPC");
+                    (id, rep)
+                }));
+            }
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for (id, rep) in replies {
+            let Reply::Witness { receipt } = rep else {
+                panic!("worker #{id} Witness({call_id}) failed");
+            };
+            let comb = combined.get_or_insert_with(|| receipt.clone());
+            assert_eq!(comb.contributions_root, receipt.contributions_root);
+            assert_eq!(comb.aggregate, receipt.aggregate);
+            comb.witnesses.extend(receipt.witnesses);
+        }
+        combined.expect("non-empty witness quorum")
+    };
+
+    // 0. Pre-fund Gas for `caller`, `val0_acct` (honest L1 seed), and `val1_acct` (garbage L1 seed)
+    // and submit StrongBeacon Round 1 seed commitments BEFORE starting `call_id = 1`'s 30-block
+    // `ATTEMPT_TTL` clock (`R2-TB-02`: only certified L1 validators with >= 10 QTN bond may submit
+    // `SubmitBeaconSeed`, at 1 Gas on user-tx path).
+    let sk = ml_dsa_65::PrivateKey::try_from_bytes(*wallet.raw_sk_bytes()).unwrap();
+    let sign_tx = |n, payload| {
+        sign_passkey_tx_for_chain(LIVE_CHAIN, caller, "holder", n, payload, Some(&sk), None)
+    };
+    let val1_bond_before: u64 = serde_json::from_slice::<serde_json::Value>(
+        &http_call(&rpc[0], &format!("/rpc/account/{val1_acct}"), &[]).unwrap(),
+    )
+    .unwrap()["locked_bond_uqtn"]
+        .as_u64()
+        .unwrap();
+    let r1_scope = VetKdIdentityScope::BeaconRound { round: 1 }.canonical_scope_for_chain(LIVE_CHAIN);
+    let honest_val0_ct = pq_vetkd_encrypt(
+        &master,
+        &r1_scope,
+        DEFAULT_STRONG_BEACON_IDENTITY,
+        &[0xA1; 32],
+        &mut rng,
+    );
+    let val0_sk = ml_dsa_65::PrivateKey::try_from_bytes(*validators[0].raw_sk_bytes()).unwrap();
+    let val1_sk = ml_dsa_65::PrivateKey::try_from_bytes(*validators[1].raw_sk_bytes()).unwrap();
+    post_until_accepted(
+        "/chain/tx",
+        &cbor2::to_canonical_vec(&sign_tx(
+            1,
+            Tx::BurnQtnForGas {
+                recipient: caller,
+                gas_amount: 100,
+                max_burn_uqtn: 5_000_000,
+            },
+        ))
+        .unwrap(),
+    );
+    post_until_accepted(
+        "/chain/tx",
+        &cbor2::to_canonical_vec(&sign_passkey_tx_for_chain(
+            LIVE_CHAIN,
+            val0_acct,
+            "holder",
+            1,
+            Tx::BurnQtnForGas {
+                recipient: val0_acct,
+                gas_amount: 10,
+                max_burn_uqtn: 5_000_000,
+            },
+            Some(&val0_sk),
+            None,
+        ))
+        .unwrap(),
+    );
+    post_until_accepted(
+        "/chain/tx",
+        &cbor2::to_canonical_vec(&sign_passkey_tx_for_chain(
+            LIVE_CHAIN,
+            val1_acct,
+            "holder",
+            1,
+            Tx::BurnQtnForGas {
+                recipient: val1_acct,
+                gas_amount: 10,
+                max_burn_uqtn: 5_000_000,
+            },
+            Some(&val1_sk),
+            None,
+        ))
+        .unwrap(),
+    );
+    wait_for(Box::new(|| {
+        rpc.iter()
+            .all(|a| {
+                let c_ok = http_call(a, &format!("/rpc/account/{caller}"), &[]).is_some_and(|b| {
+                    serde_json::from_slice::<serde_json::Value>(&b).unwrap()["tx_nonce"] == 1
+                });
+                let v0_ok = http_call(a, &format!("/rpc/account/{val0_acct}"), &[]).is_some_and(|b| {
+                    serde_json::from_slice::<serde_json::Value>(&b).unwrap()["tx_nonce"] == 1
+                });
+                let v1_ok = http_call(a, &format!("/rpc/account/{val1_acct}"), &[]).is_some_and(|b| {
+                    serde_json::from_slice::<serde_json::Value>(&b).unwrap()["tx_nonce"] == 1
+                });
+                c_ok && v0_ok && v1_ok
+            })
+            .then_some(())
+    }));
+    post_until_accepted(
+        "/chain/tx",
+        &cbor2::to_canonical_vec(&sign_passkey_tx_for_chain(
+            LIVE_CHAIN,
+            val0_acct,
+            "holder",
+            2,
+            Tx::SubmitBeaconSeed {
+                beacon_round: 1,
+                ciphertext: honest_val0_ct,
+            },
+            Some(&val0_sk),
+            None,
+        ))
+        .unwrap(),
+    );
+    let mut garbage_ct = pq_vetkd_encrypt(
+        &master,
+        &r1_scope,
+        DEFAULT_STRONG_BEACON_IDENTITY,
+        &[0xEE; 32],
+        &mut rng,
+    );
+    garbage_ct.encrypted_payload[0] ^= 0xFF;
+    post_until_accepted(
+        "/chain/tx",
+        &cbor2::to_canonical_vec(&sign_passkey_tx_for_chain(
+            LIVE_CHAIN,
+            val1_acct,
+            "holder",
+            2,
+            Tx::SubmitBeaconSeed {
+                beacon_round: 1,
+                ciphertext: garbage_ct,
+            },
+            Some(&val1_sk),
+            None,
+        ))
+        .unwrap(),
+    );
+    wait_for(Box::new(|| {
+        rpc.iter()
+            .all(|a| {
+                let v0_ok =
+                    http_call(a, &format!("/rpc/account/{val0_acct}"), &[]).is_some_and(|b| {
+                        serde_json::from_slice::<serde_json::Value>(&b).unwrap()["tx_nonce"] == 2
+                    });
+                let v1_ok =
+                    http_call(a, &format!("/rpc/account/{val1_acct}"), &[]).is_some_and(|b| {
+                        serde_json::from_slice::<serde_json::Value>(&b).unwrap()["tx_nonce"] == 2
+                    });
+                v0_ok && v1_ok
+            })
+            .then_some(())
+    }));
+
     // 1. Committee Self-Test (`call_id == 1`) with initial quorum `1..=9`.
     let initial_quorum: Vec<u32> = (1..=9).collect();
     let mut grant = TestGrant {
@@ -686,16 +929,14 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
             grant: grant.clone(),
         },
     );
-    assert!(http_call(
-        edge,
+    post_until_accepted(
         "/chain/threshold",
         &cbor2::to_canonical_vec(&ThreshCmd {
             call_id: 0,
             action: Action::AuthorizeCommitteeSelfTest { grant },
         })
-        .unwrap()
-    )
-    .is_some());
+        .unwrap(),
+    );
     wait_for(Box::new(|| {
         rpc.iter()
             .all(|a| matches!(read_current(a, 1), Some(DecodedStateEntry::PendingSyscall(_))))
@@ -710,8 +951,7 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
             signers: initial_quorum.clone(),
         },
     );
-    assert!(http_call(
-        edge,
+    post_until_accepted(
         "/chain/threshold",
         &cbor2::to_canonical_vec(&ThreshCmd {
             call_id: 1,
@@ -720,9 +960,8 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
                 votes: permits_1,
             },
         })
-        .unwrap()
-    )
-    .is_some());
+        .unwrap(),
+    );
 
     let wait_decision = |call_id: u64| -> (Id, String, String) {
         let t0 = Instant::now();
@@ -778,7 +1017,10 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
         .expect("distributed SampleG + optimistic Derive(1)")
     };
 
-    // Single-use WAL durability check across process kill & restart (`A05`):
+    let receipt1 = collect_witnesses(&mut workers, &initial_quorum, 1, dec1, &shares1);
+
+    // Single-use WAL durability check across process kill & restart (`A05`) while `call_id = 1`
+    // is still pending on-chain so the worker verifies the live order and hits its WAL guard:
     drop(workers.remove(&1).unwrap());
     workers.insert(1, spawn_worker(1));
     assert!(matches!(
@@ -813,189 +1055,16 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
         "expected WAL single-use rejection, got: {reason}"
     );
 
-    let mut receipt1 = None;
-    for &id in &initial_quorum {
-        let w = workers.get_mut(&id).unwrap();
-        let rep = stream_witness_to_worker(
-            w.0.stdout.as_mut().unwrap(),
-            w.0.stdin.as_mut().unwrap(),
-            1,
-            dec1,
-            &shares1,
-        )
-        .expect("streamed V12 witness RPC");
-        let Reply::Witness { receipt } = rep else {
-            panic!("worker #{id} Witness(1) failed");
-        };
-        let comb = receipt1.get_or_insert_with(|| receipt.clone());
-        assert_eq!(comb.contributions_root, receipt.contributions_root);
-        assert_eq!(comb.aggregate, receipt.aggregate);
-        comb.witnesses.extend(receipt.witnesses);
-    }
-    // Pre-fund Gas for `caller`, `val0_acct` (honest L1 seed), and `val1_acct` (garbage L1 seed)
-    // BEFORE delivering `call_id = 1` self-test (`R2-TB-02`: only certified L1 validators with
-    // >= 10 QTN bond may submit `SubmitBeaconSeed`, at 1 Gas on user-tx path).
-    let sk = ml_dsa_65::PrivateKey::try_from_bytes(*wallet.raw_sk_bytes()).unwrap();
-    let sign_tx = |n, payload| {
-        sign_passkey_tx_for_chain(LIVE_CHAIN, caller, "holder", n, payload, Some(&sk), None)
-    };
-    let val1_bond_before: u64 = serde_json::from_slice::<serde_json::Value>(
-        &http_call(&rpc[0], &format!("/rpc/account/{val1_acct}"), &[]).unwrap(),
-    )
-    .unwrap()["locked_bond_uqtn"]
-        .as_u64()
-        .unwrap();
-    let r1_scope = VetKdIdentityScope::BeaconRound { round: 1 }.canonical_scope_for_chain(LIVE_CHAIN);
-    let honest_val0_ct = pq_vetkd_encrypt(
-        &master,
-        &r1_scope,
-        DEFAULT_STRONG_BEACON_IDENTITY,
-        &[0xA1; 32],
-        &mut rng,
-    );
-    let val0_sk = ml_dsa_65::PrivateKey::try_from_bytes(*validators[0].raw_sk_bytes()).unwrap();
-    let val1_sk = ml_dsa_65::PrivateKey::try_from_bytes(*validators[1].raw_sk_bytes()).unwrap();
-    // Mint Gas for `caller`, `val0_acct`, and `val1_acct`:
-    assert!(http_call(
-        edge,
-        "/chain/tx",
-        &cbor2::to_canonical_vec(&sign_tx(
-            1,
-            Tx::BurnQtnForGas {
-                recipient: caller,
-                gas_amount: 100,
-                max_burn_uqtn: 5_000_000,
-            }
-        ))
-        .unwrap()
-    )
-    .is_some());
-    assert!(http_call(
-        edge,
-        "/chain/tx",
-        &cbor2::to_canonical_vec(&sign_passkey_tx_for_chain(
-            LIVE_CHAIN,
-            val0_acct,
-            "holder",
-            1,
-            Tx::BurnQtnForGas {
-                recipient: val0_acct,
-                gas_amount: 10,
-                max_burn_uqtn: 5_000_000,
-            },
-            Some(&val0_sk),
-            None,
-        ))
-        .unwrap()
-    )
-    .is_some());
-    assert!(http_call(
-        edge,
-        "/chain/tx",
-        &cbor2::to_canonical_vec(&sign_passkey_tx_for_chain(
-            LIVE_CHAIN,
-            val1_acct,
-            "holder",
-            1,
-            Tx::BurnQtnForGas {
-                recipient: val1_acct,
-                gas_amount: 10,
-                max_burn_uqtn: 5_000_000,
-            },
-            Some(&val1_sk),
-            None,
-        ))
-        .unwrap()
-    )
-    .is_some());
-    wait_for(Box::new(|| {
-        rpc.iter()
-            .all(|a| {
-                let c_ok = http_call(a, &format!("/rpc/account/{caller}"), &[]).is_some_and(|b| {
-                    serde_json::from_slice::<serde_json::Value>(&b).unwrap()["tx_nonce"] == 1
-                });
-                let v0_ok = http_call(a, &format!("/rpc/account/{val0_acct}"), &[]).is_some_and(|b| {
-                    serde_json::from_slice::<serde_json::Value>(&b).unwrap()["tx_nonce"] == 1
-                });
-                let v1_ok = http_call(a, &format!("/rpc/account/{val1_acct}"), &[]).is_some_and(|b| {
-                    serde_json::from_slice::<serde_json::Value>(&b).unwrap()["tx_nonce"] == 1
-                });
-                c_ok && v0_ok && v1_ok
-            })
-            .then_some(())
-    }));
-    assert!(http_call(
-        edge,
-        "/chain/tx",
-        &cbor2::to_canonical_vec(&sign_passkey_tx_for_chain(
-            LIVE_CHAIN,
-            val0_acct,
-            "holder",
-            2,
-            Tx::SubmitBeaconSeed {
-                beacon_round: 1,
-                ciphertext: honest_val0_ct,
-            },
-            Some(&val0_sk),
-            None,
-        ))
-        .unwrap()
-    )
-    .is_some());
-    let mut garbage_ct = pq_vetkd_encrypt(
-        &master,
-        &r1_scope,
-        DEFAULT_STRONG_BEACON_IDENTITY,
-        &[0xEE; 32],
-        &mut rng,
-    );
-    garbage_ct.encrypted_payload[0] ^= 0xFF;
-    assert!(http_call(
-        edge,
-        "/chain/tx",
-        &cbor2::to_canonical_vec(&sign_passkey_tx_for_chain(
-            LIVE_CHAIN,
-            val1_acct,
-            "holder",
-            2,
-            Tx::SubmitBeaconSeed {
-                beacon_round: 1,
-                ciphertext: garbage_ct,
-            },
-            Some(&val1_sk),
-            None,
-        ))
-        .unwrap()
-    )
-    .is_some());
-    wait_for(Box::new(|| {
-        rpc.iter()
-            .all(|a| {
-                let v0_ok =
-                    http_call(a, &format!("/rpc/account/{val0_acct}"), &[]).is_some_and(|b| {
-                        serde_json::from_slice::<serde_json::Value>(&b).unwrap()["tx_nonce"] == 2
-                    });
-                let v1_ok =
-                    http_call(a, &format!("/rpc/account/{val1_acct}"), &[]).is_some_and(|b| {
-                        serde_json::from_slice::<serde_json::Value>(&b).unwrap()["tx_nonce"] == 2
-                    });
-                v0_ok && v1_ok
-            })
-            .then_some(())
-    }));
-
-    assert!(http_call(
-        edge,
+    post_until_accepted(
         "/chain/threshold",
         &cbor2::to_canonical_vec(&ThreshCmd {
             call_id: 1,
             action: Action::DeliverVetKdReceipt {
-                derivation: receipt1.unwrap(),
+                derivation: receipt1,
             },
         })
-        .unwrap()
-    )
-    .is_some());
+        .unwrap(),
+    );
     wait_for(Box::new(|| {
         rpc.iter()
             .all(|a| {
@@ -1036,12 +1105,10 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
         ),
         fee: None,
     };
-    assert!(http_call(
-        edge,
+    post_until_accepted(
         "/chain/threshold/order",
-        &cbor2::to_canonical_vec(&user_order).unwrap()
-    )
-    .is_some());
+        &cbor2::to_canonical_vec(&user_order).unwrap(),
+    );
 
     // Discover `user_cid` (`caller_account == caller`) regardless of whether `StrongBeacon` Round 1
     // auto-enqueued as `call_id == 2` or `call_id == 3`!
@@ -1074,8 +1141,7 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
             signers: reselected.clone(),
         },
     );
-    assert!(http_call(
-        edge,
+    post_until_accepted(
         "/chain/threshold",
         &cbor2::to_canonical_vec(&ThreshCmd {
             call_id: user_cid,
@@ -1084,9 +1150,8 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
                 votes: permits_2,
             },
         })
-        .unwrap()
-    )
-    .is_some());
+        .unwrap(),
+    );
 
     let (dec2, scope2, ident2) = wait_decision(user_cid);
     let (shares2, _delta2) = {
@@ -1106,37 +1171,17 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
         )
         .expect("distributed SampleG + optimistic Derive(user)")
     };
-    let mut receipt2 = None;
-    for &id in &reselected {
-        let w = workers.get_mut(&id).unwrap();
-        let rep = stream_witness_to_worker(
-            w.0.stdout.as_mut().unwrap(),
-            w.0.stdin.as_mut().unwrap(),
-            user_cid,
-            dec2,
-            &shares2,
-        )
-        .expect("streamed V12 witness RPC");
-        let Reply::Witness { receipt } = rep else {
-            panic!("worker #{id} Witness({user_cid}) failed");
-        };
-        let comb = receipt2.get_or_insert_with(|| receipt.clone());
-        assert_eq!(comb.contributions_root, receipt.contributions_root);
-        assert_eq!(comb.aggregate, receipt.aggregate);
-        comb.witnesses.extend(receipt.witnesses);
-    }
-    assert!(http_call(
-        edge,
+    let receipt2 = collect_witnesses(&mut workers, &reselected, user_cid, dec2, &shares2);
+    post_until_accepted(
         "/chain/threshold",
         &cbor2::to_canonical_vec(&ThreshCmd {
             call_id: user_cid,
             action: Action::DeliverVetKdReceipt {
-                derivation: receipt2.unwrap(),
+                derivation: receipt2,
             },
         })
-        .unwrap()
-    )
-    .is_some());
+        .unwrap(),
+    );
 
     wait_for(Box::new(|| {
         rpc.iter()
@@ -1240,8 +1285,7 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
             signers: reselected.clone(),
         },
     );
-    assert!(http_call(
-        edge,
+    post_until_accepted(
         "/chain/threshold",
         &cbor2::to_canonical_vec(&ThreshCmd {
             call_id: sb_cid,
@@ -1250,9 +1294,8 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
                 votes: permits_3,
             },
         })
-        .unwrap()
-    )
-    .is_some());
+        .unwrap(),
+    );
 
     let (dec3, scope3, ident3) = wait_decision(sb_cid);
     assert_eq!(scope3, r1_scope);
@@ -1274,37 +1317,17 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
         )
         .expect("distributed SampleG + optimistic Derive(sb) for StrongBeacon_1")
     };
-    let mut receipt3 = None;
-    for &id in &reselected {
-        let w = workers.get_mut(&id).unwrap();
-        let rep = stream_witness_to_worker(
-            w.0.stdout.as_mut().unwrap(),
-            w.0.stdin.as_mut().unwrap(),
-            sb_cid,
-            dec3,
-            &shares3,
-        )
-        .expect("streamed V12 witness RPC for StrongBeacon_1");
-        let Reply::Witness { receipt } = rep else {
-            panic!("worker #{id} Witness({sb_cid}) failed");
-        };
-        let comb = receipt3.get_or_insert_with(|| receipt.clone());
-        assert_eq!(comb.contributions_root, receipt.contributions_root);
-        assert_eq!(comb.aggregate, receipt.aggregate);
-        comb.witnesses.extend(receipt.witnesses);
-    }
-    assert!(http_call(
-        edge,
+    let receipt3 = collect_witnesses(&mut workers, &reselected, sb_cid, dec3, &shares3);
+    post_until_accepted(
         "/chain/threshold",
         &cbor2::to_canonical_vec(&ThreshCmd {
             call_id: sb_cid,
             action: Action::DeliverVetKdReceipt {
-                derivation: receipt3.unwrap(),
+                derivation: receipt3,
             },
         })
-        .unwrap()
-    )
-    .is_some());
+        .unwrap(),
+    );
 
     wait_for(Box::new(|| {
         rpc.iter()

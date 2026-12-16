@@ -708,6 +708,11 @@ fn decode_single_tx_for_routing(req: &SimpleHttpRequest) -> Option<(SignedPasske
 /// leg already returned an unambiguous `2xx` acceptance, so healthy local/LAN dual delivery stays
 /// synchronized while a stalled partner detaches in `<= 100 ms` instead of blocking for `timeout`.
 const DUAL_DELIVERY_PEER_GRACE: Duration = Duration::from_millis(100);
+/// Maximum number of upstream validators fanned out to concurrently for threshold commands
+/// (`/chain/threshold`, `/chain/threshold/order`). Because `threshold_pool` and `order_pool` are
+/// validator-local (not P2P-gossiped), delivering only to one round-robin validator stalls
+/// inclusion until that single node wins a leader slot — risking `ATTEMPT_TTL` expiry under load.
+const MAX_THRESHOLD_FANOUT: usize = 4;
 /// Hard cap on concurrent detached dual-delivery worker threads across the gateway process.
 const MAX_BG_DELIVERY_WORKERS: usize = 256;
 static ACTIVE_BG_DELIVERY_WORKERS: AtomicUsize = AtomicUsize::new(0);
@@ -715,22 +720,30 @@ static ACTIVE_BG_DELIVERY_WORKERS: AtomicUsize = AtomicUsize::new(0);
 struct BgDeliveryWorkerGuard;
 
 impl BgDeliveryWorkerGuard {
-    fn try_acquire_pair() -> Option<(Self, Self)> {
+    fn try_acquire_n(count: usize) -> Option<Vec<Self>> {
+        if count == 0 {
+            return Some(Vec::new());
+        }
         let mut cur = ACTIVE_BG_DELIVERY_WORKERS.load(Ordering::Relaxed);
         loop {
-            if cur + 2 > MAX_BG_DELIVERY_WORKERS {
+            if cur + count > MAX_BG_DELIVERY_WORKERS {
                 return None;
             }
             match ACTIVE_BG_DELIVERY_WORKERS.compare_exchange_weak(
                 cur,
-                cur + 2,
+                cur + count,
                 Ordering::AcqRel,
                 Ordering::Relaxed,
             ) {
-                Ok(_) => return Some((Self, Self)),
+                Ok(_) => return Some((0..count).map(|_| Self).collect()),
                 Err(actual) => cur = actual,
             }
         }
+    }
+
+    fn try_acquire_pair() -> Option<(Self, Self)> {
+        let mut v = Self::try_acquire_n(2)?;
+        Some((v.pop().unwrap(), v.pop().unwrap()))
     }
 }
 
@@ -1980,23 +1993,21 @@ fn handle_gateway_connection(
                 stream, upstreams, rr_cursor, pool, "GET", &path, "", &[], timeout,
             )
         }
-        ("POST", "/chain/threshold/order") => proxy_to_validators(
+        ("POST", "/chain/threshold/order") => proxy_threshold_fanout(
             stream,
             upstreams,
             rr_cursor,
             pool,
-            "POST",
             "/rpc/threshold/order",
             &req.content_type,
             &req.body,
             timeout,
         ),
-        ("POST", "/chain/threshold") => proxy_to_validators(
+        ("POST", "/chain/threshold") => proxy_threshold_fanout(
             stream,
             upstreams,
             rr_cursor,
             pool,
-            "POST",
             "/rpc/threshold",
             &req.content_type,
             &req.body,
@@ -2024,6 +2035,174 @@ fn append_query(path: String, query: &str) -> String {
         path
     } else {
         format!("{path}?{query}")
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn proxy_threshold_fanout(
+    stream: &mut TcpStream,
+    upstreams: &[String],
+    rr_cursor: &AtomicUsize,
+    pool: &UpstreamKeepAlivePool,
+    upstream_path: &str,
+    content_type: &str,
+    body: &[u8],
+    timeout: Duration,
+) {
+    let ct = if content_type.is_empty() {
+        "application/cbor"
+    } else {
+        content_type
+    };
+    let res = if upstreams.len() <= 1 {
+        forward_with_failover_accept(
+            upstreams,
+            rr_cursor,
+            pool,
+            "POST",
+            upstream_path,
+            ct,
+            "",
+            body,
+            timeout,
+        )
+    } else {
+        let fanout = upstreams.len().min(MAX_THRESHOLD_FANOUT);
+        let Some(guards) = BgDeliveryWorkerGuard::try_acquire_n(fanout) else {
+            return proxy_to_validators(
+                stream,
+                upstreams,
+                rr_cursor,
+                pool,
+                "POST",
+                upstream_path,
+                ct,
+                body,
+                timeout,
+            );
+        };
+        let Some(deadline) = Instant::now().checked_add(timeout) else {
+            write_json(stream, 502, "Bad Gateway", json!({ "error": "invalid timeout" }));
+            return;
+        };
+        let start = rr_cursor.fetch_add(1, Ordering::Relaxed) % upstreams.len();
+        let (tx, rx) = std::sync::mpsc::channel::<Result<UpstreamHttpReply, String>>();
+        let body_arc = Arc::<[u8]>::from(body);
+        let path_owned = upstream_path.to_string();
+        let ct_owned = ct.to_string();
+
+        for (offset, guard) in guards.into_iter().enumerate() {
+            let idx = (start + offset) % upstreams.len();
+            let tx_c = tx.clone();
+            let up = upstreams[idx].clone();
+            let pool_c = pool.clone();
+            let path_c = path_owned.clone();
+            let ct_c = ct_owned.clone();
+            let body_c = Arc::clone(&body_arc);
+            thread::spawn(move || {
+                let _guard = guard;
+                let left = deadline.saturating_duration_since(Instant::now());
+                let res = if left.is_zero() {
+                    Err("upstream delivery timed out".to_string())
+                } else {
+                    match pool_c.forward_http(&up, "POST", &path_c, &ct_c, "", &body_c, left) {
+                        Ok(reply) if reply.0 >= 500 => Err(format!(
+                            "upstream {up} returned {} {}",
+                            reply.0, reply.1
+                        )),
+                        other => other,
+                    }
+                };
+                let _ = tx_c.send(res);
+            });
+        }
+        drop(tx);
+
+        let mut accepted: Option<UpstreamHttpReply> = None;
+        let mut first_4xx: Option<UpstreamHttpReply> = None;
+        let mut last_err = String::new();
+        for _ in 0..fanout {
+            let wait = deadline.saturating_duration_since(Instant::now());
+            if wait.is_zero() {
+                if last_err.is_empty() {
+                    last_err = "upstream delivery timed out".to_string();
+                }
+                break;
+            }
+            match rx.recv_timeout(wait) {
+                Ok(Ok(reply)) if reply.0 < 400 => {
+                    accepted = Some(reply);
+                    let grace_until = Instant::now() + DUAL_DELIVERY_PEER_GRACE;
+                    while let Some(rem) = grace_until.checked_duration_since(Instant::now()) {
+                        if rem.is_zero() || rx.recv_timeout(rem).is_err() {
+                            break;
+                        }
+                    }
+                    break;
+                }
+                Ok(Ok(reply)) => {
+                    if first_4xx.is_none() {
+                        first_4xx = Some(reply);
+                    }
+                }
+                Ok(Err(e)) => last_err = e,
+                Err(_) => {
+                    if last_err.is_empty() {
+                        last_err = "upstream delivery timed out".to_string();
+                    }
+                    break;
+                }
+            }
+        }
+        if let Some(reply) = accepted {
+            Ok(reply)
+        } else if let Some(reply) = first_4xx {
+            Ok(reply)
+        } else {
+            let mut fallback = Err(format!("all upstream validators failed: {last_err}"));
+            for offset in fanout..upstreams.len() {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                let idx = (start + offset) % upstreams.len();
+                match pool.forward_http(&upstreams[idx], "POST", upstream_path, ct, "", body, left)
+                {
+                    Ok(reply) if reply.0 < 500 => {
+                        fallback = Ok(reply);
+                        break;
+                    }
+                    Ok(reply) => {
+                        last_err = format!(
+                            "upstream {} returned {} {}",
+                            upstreams[idx], reply.0, reply.1
+                        );
+                        fallback = Err(format!("all upstream validators failed: {last_err}"));
+                    }
+                    Err(e) => {
+                        last_err = e;
+                        fallback = Err(format!("all upstream validators failed: {last_err}"));
+                    }
+                }
+            }
+            fallback
+        }
+    };
+    match res {
+        Ok((status, reason, ct, cc, ra, resp_body)) => {
+            write_http_response_with_headers(
+                stream,
+                status,
+                &reason,
+                &ct,
+                cc.as_deref(),
+                ra.as_deref(),
+                &resp_body,
+            );
+        }
+        Err(e) => {
+            write_json(stream, 502, "Bad Gateway", json!({ "error": e }));
+        }
     }
 }
 
@@ -2631,6 +2810,83 @@ mod tests {
         gw_handle.shutdown();
         for h in val_handles {
             h.shutdown();
+        }
+    }
+
+    #[test]
+    fn threshold_post_fans_out_across_validators_and_tolerates_lagging_peer() {
+        let lagging = TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer_a = TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer_b = TcpListener::bind("127.0.0.1:0").unwrap();
+        let upstreams = vec![
+            lagging.local_addr().unwrap().to_string(),
+            peer_a.local_addr().unwrap().to_string(),
+            peer_b.local_addr().unwrap().to_string(),
+        ];
+        let stop = Arc::new(AtomicBool::new(false));
+        let hits = Arc::new(AtomicUsize::new(0));
+
+        let mut servers = Vec::new();
+        {
+            let shutdown = stop.clone();
+            servers.push(thread::spawn(move || {
+                crate::validator_rpc::serve_http(lagging, &shutdown, MAX_RPC_BODY_BYTES, |s, _| {
+                    write_json(
+                        s,
+                        400,
+                        "Bad Request",
+                        json!({"error": "head advanced, retry against new order"}),
+                    );
+                });
+            }));
+        }
+        for listener in [peer_a, peer_b] {
+            let shutdown = stop.clone();
+            let hits_c = hits.clone();
+            servers.push(thread::spawn(move || {
+                crate::validator_rpc::serve_http(listener, &shutdown, MAX_RPC_BODY_BYTES, |s, req| {
+                    assert_eq!(req.path, "/rpc/threshold");
+                    assert_eq!(req.body, b"cmd");
+                    hits_c.fetch_add(1, Ordering::SeqCst);
+                    write_json(s, 202, "Accepted", json!({"accepted": true}));
+                });
+            }));
+        }
+
+        let gw = spawn_gateway_edge_server(GatewayEdgeConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            upstream_validators: upstreams,
+            acme_upstream: None,
+            public_base_url: "http://127.0.0.1".into(),
+            upstream_timeout: Duration::from_secs(2),
+        })
+        .unwrap();
+        let gw_addr = gw.local_addr.to_string();
+
+        let (status, _, _, _) = forward_http_once(
+            &gw_addr,
+            "POST",
+            "/chain/threshold",
+            "application/cbor",
+            b"cmd",
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert_eq!(status, 202);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while hits.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            2,
+            "both healthy peers should receive the threshold command fan-out"
+        );
+
+        gw.shutdown();
+        stop.store(true, Ordering::SeqCst);
+        for s in servers {
+            let _ = s.join();
         }
     }
 }

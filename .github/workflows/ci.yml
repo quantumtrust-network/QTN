@@ -49,7 +49,13 @@ jobs:
           key: ci-${{ matrix.suite.name }}
           cache-on-failure: true
       - name: Run tests for ${{ matrix.suite.name }} (nextest + ci profile)
-        run: cargo nextest run --cargo-profile ci --profile ci --all-targets ${{ matrix.suite.packages }}
+        env:
+          # The 64 L1 + 13 L2 chaos mesh (~50 s on the 3-vCPU macOS runner) exhausts the 2-vCPU /
+          # 7 GB private-repo Linux runner even when run exclusively: the runner agent is killed
+          # ("received a shutdown signal" / "lost communication with the server"). It stays covered
+          # by the macOS node job.
+          NEXTEST_FILTER: ${{ (matrix.platform.os == 'ubuntu-latest' && matrix.suite.name == 'node') && 'not test(/64_l1_13_l2/)' || 'all()' }}
+        run: cargo nextest run --cargo-profile ci --profile ci --all-targets ${{ matrix.suite.packages }} -E "$NEXTEST_FILTER"
       - name: Run workspace doc tests
         if: matrix.suite.name == 'core-cli' && matrix.platform.os == 'ubuntu-latest'
         run: cargo test --profile ci --workspace --doc
