@@ -180,6 +180,13 @@ pub struct FinalityCheckpointStatement {
     #[cbor(key = 7)]
     #[serde(default)]
     pub epoch_landmark_idx: u32,
+    /// Exact active validator count (`1..=256`, `<= 1 << tree_depth`), bound into the 32-byte
+    /// [`compute_wots_validator_set_anchor`] light-client trust pin and Fiat-Shamir RLC seed so
+    /// non-power-of-two rosters verify without carrying full `ML-DSA-65` public keys while
+    /// preventing `< bft_quorum(n)` quorum-downgrade forgeries.
+    #[cbor(key = 8)]
+    #[serde(default)]
+    pub validator_count: u32,
 }
 
 /// Piggybacked per-validator Landmark WOTS-C signature share + 11-level local slot Merkle siblings
@@ -634,6 +641,19 @@ pub fn build_validator_merkle_tree(
     Ok((root, depth, layers))
 }
 
+/// Computes the 32-byte light-client WOTS validator-set trust anchor binding both the raw
+/// Poseidon2 `validator_merkle_root` and the exact active `validator_count` (`1..=256`).
+pub fn compute_wots_validator_set_anchor(
+    validator_merkle_root: &[u8; 32],
+    validator_count: u32,
+) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(b"QTN-WOTS-VSET-ANCHOR-V1|");
+    h.update(validator_merkle_root);
+    h.update(validator_count.to_be_bytes());
+    h.finalize().into()
+}
+
 fn merkle_siblings_for_leaf(
     layers: &[Vec<[Val; 8]>],
     mut idx: usize,
@@ -683,7 +703,16 @@ fn prepare_finality_params(
     if stmt.quorum_threshold == 0 || stmt.tree_depth == 0 || stmt.tree_depth > 8 {
         return Err("INVALID_FINALITY_STATEMENT_PARAMS".into());
     }
-    if (stmt.quorum_threshold as usize) > (1usize << stmt.tree_depth) {
+    let max_cap = 1usize << stmt.tree_depth;
+    let eff_count = if stmt.validator_count == 0 {
+        max_cap
+    } else {
+        stmt.validator_count as usize
+    };
+    if eff_count == 0
+        || eff_count.next_power_of_two().max(2) != max_cap
+        || (stmt.quorum_threshold as usize) > eff_count
+    {
         return Err("QUORUM_EXCEEDS_VALIDATOR_SET_CAPACITY".into());
     }
     if stmt.slot_tree_depth == 0 {
@@ -729,6 +758,7 @@ fn prepare_finality_params(
     h.update(stmt.tree_depth.to_be_bytes());
     h.update(stmt.slot_tree_depth.to_be_bytes());
     h.update(stmt.epoch_landmark_idx.to_be_bytes());
+    h.update(stmt.validator_count.to_be_bytes());
     h.update(target_sum_salt.to_be_bytes());
     let seed: [u8; 32] = h.finalize().into();
 
@@ -1360,7 +1390,15 @@ fn generate_finality_trace_with_slot_siblings(
         ));
     }
     let (computed_root, depth, layers) = build_validator_merkle_tree(validator_roots)?;
-    if computed_root != *stmt.validator_set_root || depth != stmt.tree_depth {
+    let expected_count = if stmt.validator_count == 0 {
+        validator_roots.len()
+    } else {
+        stmt.validator_count as usize
+    };
+    if expected_count != validator_roots.len()
+        || computed_root != *stmt.validator_set_root
+        || depth != stmt.tree_depth
+    {
         return Err("VALIDATOR_SET_ROOT_OR_DEPTH_MISMATCH".into());
     }
 
@@ -1807,6 +1845,7 @@ mod tests {
             tree_depth: val_tree_depth,
             slot_tree_depth: slot_depth,
             epoch_landmark_idx,
+            validator_count: 4,
         };
 
         let proof =

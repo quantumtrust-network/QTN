@@ -3036,8 +3036,19 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(crate) fn landmark_journal_len(&self) -> u64 {
+        self.landmark_journal
+            .as_ref()
+            .map_or(0, |j| j.bounds().end.saturating_sub(j.bounds().start))
+    }
+
     /// Upgrades an existing `L1LandmarkRecord`'s authentication proof from `QuorumCert` to a
     /// 58-query Proven Johnson-Bound `FinalityAggregateAir` `Stark` proof (`RFC-004` §4.1).
+    ///
+    /// Strictly idempotent (write-once per `landmark_id`): once a record already carries a valid
+    /// `Stark` proof, duplicate upgrades return `Ok(false)` in `O(1)` without re-verifying the
+    /// STARK or appending duplicate frames to `landmark_journal`.
     pub async fn upgrade_l1_landmark_stark(
         &mut self,
         landmark_id: u64,
@@ -3050,6 +3061,9 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
         let Some(mut existing) = self.landmarks.get(&landmark_id).cloned() else {
             return Ok(false);
         };
+        if matches!(existing.auth, L1LandmarkAuthProof::Stark { .. }) {
+            return Ok(false);
+        }
         existing.auth = L1LandmarkAuthProof::Stark {
             statement,
             stark_proof: ByteBuf::from(stark_proof),
@@ -4105,6 +4119,7 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(third.landmarks_list(), vec![landmark(1), landmark(2)]);
+            assert_eq!(third.landmark_journal_len(), 2);
         });
     }
 

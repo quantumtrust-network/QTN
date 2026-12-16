@@ -54,7 +54,12 @@ impl KeepAliveAttemptErr {
 
 /// Bounded per-upstream HTTP/1.1 Keep-Alive connection pool eliminating per-request TCP handshakes
 /// between `qtn-gateway` and `qtn-validator` (`RFC-004` §6.2).
+#[derive(Clone)]
 pub struct UpstreamKeepAlivePool {
+    inner: Arc<UpstreamKeepAlivePoolInner>,
+}
+
+struct UpstreamKeepAlivePoolInner {
     idle: Mutex<BTreeMap<String, Vec<TcpStream>>>,
     reused_connections: AtomicU64,
     total_requests: AtomicU64,
@@ -69,22 +74,25 @@ impl Default for UpstreamKeepAlivePool {
 impl UpstreamKeepAlivePool {
     pub fn new() -> Self {
         Self {
-            idle: Mutex::new(BTreeMap::new()),
-            reused_connections: AtomicU64::new(0),
-            total_requests: AtomicU64::new(0),
+            inner: Arc::new(UpstreamKeepAlivePoolInner {
+                idle: Mutex::new(BTreeMap::new()),
+                reused_connections: AtomicU64::new(0),
+                total_requests: AtomicU64::new(0),
+            }),
         }
     }
 
     pub fn reused_connections(&self) -> u64 {
-        self.reused_connections.load(Ordering::Relaxed)
+        self.inner.reused_connections.load(Ordering::Relaxed)
     }
 
     pub fn total_requests(&self) -> u64 {
-        self.total_requests.load(Ordering::Relaxed)
+        self.inner.total_requests.load(Ordering::Relaxed)
     }
 
     pub fn idle_connection_count(&self) -> usize {
-        self.idle
+        self.inner
+            .idle
             .lock()
             .unwrap()
             .values()
@@ -93,14 +101,14 @@ impl UpstreamKeepAlivePool {
     }
 
     fn checkout(&self, host_port: &str) -> Option<TcpStream> {
-        let mut guard = self.idle.lock().unwrap();
+        let mut guard = self.inner.idle.lock().unwrap();
         let sock = guard.get_mut(host_port).and_then(std::vec::Vec::pop)?;
         let _ = sock.set_nonblocking(false);
         Some(sock)
     }
 
     fn checkin(&self, host_port: &str, stream: TcpStream) {
-        let mut guard = self.idle.lock().unwrap();
+        let mut guard = self.inner.idle.lock().unwrap();
         let bucket = guard.entry(host_port.to_string()).or_default();
         if bucket.len() < MAX_KEEPALIVE_CONNS_PER_UPSTREAM {
             bucket.push(stream);
@@ -118,7 +126,7 @@ impl UpstreamKeepAlivePool {
         body: &[u8],
         timeout: Duration,
     ) -> Result<UpstreamHttpReply, String> {
-        self.total_requests.fetch_add(1, Ordering::Relaxed);
+        self.inner.total_requests.fetch_add(1, Ordering::Relaxed);
         let deadline = Instant::now()
             .checked_add(timeout)
             .ok_or("invalid timeout")?;
@@ -135,7 +143,9 @@ impl UpstreamKeepAlivePool {
                 deadline,
             ) {
                 Ok((reply, can_recycle)) => {
-                    self.reused_connections.fetch_add(1, Ordering::Relaxed);
+                    self.inner
+                        .reused_connections
+                        .fetch_add(1, Ordering::Relaxed);
                     if can_recycle {
                         self.checkin(host_port, pooled);
                     }
@@ -694,6 +704,137 @@ fn decode_single_tx_for_routing(req: &SimpleHttpRequest) -> Option<(SignedPasske
     }
 }
 
+/// Maximum short grace period waited for the sibling (`backup` or `primary`) leg after the first
+/// leg already returned an unambiguous `2xx` acceptance, so healthy local/LAN dual delivery stays
+/// synchronized while a stalled partner detaches in `<= 100 ms` instead of blocking for `timeout`.
+const DUAL_DELIVERY_PEER_GRACE: Duration = Duration::from_millis(100);
+/// Hard cap on concurrent detached dual-delivery worker threads across the gateway process.
+const MAX_BG_DELIVERY_WORKERS: usize = 256;
+static ACTIVE_BG_DELIVERY_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+struct BgDeliveryWorkerGuard;
+
+impl BgDeliveryWorkerGuard {
+    fn try_acquire_pair() -> Option<(Self, Self)> {
+        let mut cur = ACTIVE_BG_DELIVERY_WORKERS.load(Ordering::Relaxed);
+        loop {
+            if cur + 2 > MAX_BG_DELIVERY_WORKERS {
+                return None;
+            }
+            match ACTIVE_BG_DELIVERY_WORKERS.compare_exchange_weak(
+                cur,
+                cur + 2,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some((Self, Self)),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+impl Drop for BgDeliveryWorkerGuard {
+    fn drop(&mut self) {
+        ACTIVE_BG_DELIVERY_WORKERS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn is_full_success_tx_reply(path: &str, reply: &UpstreamHttpReply) -> bool {
+    if reply.0 >= 400 {
+        return false;
+    }
+    if path == "/rpc/tx/batch" {
+        return serde_json::from_slice::<serde_json::Value>(&reply.5)
+            .ok()
+            .and_then(|v| v.get("rejected_count")?.as_u64())
+            == Some(0);
+    }
+    true
+}
+
+fn merge_tx_replies(
+    path: &str,
+    first: UpstreamHttpReply,
+    second: UpstreamHttpReply,
+) -> UpstreamHttpReply {
+    if path == "/rpc/tx/batch" && first.0 < 400 && second.0 < 400 {
+        if let (Ok(v1), Ok(v2)) = (
+            serde_json::from_slice::<serde_json::Value>(&first.5),
+            serde_json::from_slice::<serde_json::Value>(&second.5),
+        ) {
+            if let (Some(r1), Some(r2)) = (
+                v1.get("results").and_then(serde_json::Value::as_array),
+                v2.get("results").and_then(serde_json::Value::as_array),
+            ) {
+                if r1.len() == r2.len() {
+                    let mut merged = Vec::with_capacity(r1.len());
+                    let mut accepted_count = 0usize;
+                    let mut deduplicated_count = 0usize;
+                    let mut rejected_count = 0usize;
+                    for (a, b) in r1.iter().zip(r2.iter()) {
+                        let a_ok = a.get("accepted").and_then(serde_json::Value::as_bool) == Some(true);
+                        let b_ok = b.get("accepted").and_then(serde_json::Value::as_bool) == Some(true);
+                        let pick = if a_ok || !b_ok { a.clone() } else { b.clone() };
+                        if a_ok || b_ok {
+                            accepted_count += 1;
+                            if pick.get("deduplicated").and_then(serde_json::Value::as_bool)
+                                == Some(true)
+                            {
+                                deduplicated_count += 1;
+                            }
+                        } else {
+                            rejected_count += 1;
+                        }
+                        merged.push(pick);
+                    }
+                    if let Ok(body) = serde_json::to_vec(&json!({
+                        "accepted_count": accepted_count,
+                        "deduplicated_count": deduplicated_count,
+                        "rejected_count": rejected_count,
+                        "results": merged,
+                    })) {
+                        let (code, reason) = if accepted_count > 0 {
+                            (202, "Accepted".to_string())
+                        } else {
+                            (first.0, first.1)
+                        };
+                        return (code, reason, first.2, first.3, first.4, body);
+                    }
+                }
+            }
+        }
+    }
+    if first.0 < 400 {
+        first
+    } else if second.0 < 400 {
+        second
+    } else {
+        first
+    }
+}
+
+fn deliver_single_upstream(
+    upstream: &str,
+    pool: &UpstreamKeepAlivePool,
+    path: &str,
+    cbor_body: &[u8],
+    attempt_deadline: Instant,
+) -> Result<UpstreamHttpReply, String> {
+    let left = attempt_deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Err("upstream delivery timed out".to_string());
+    }
+    let reply = pool.forward_http(upstream, "POST", path, "application/cbor", "", cbor_body, left)?;
+    if reply.0 >= 500 {
+        return Err(format!(
+            "upstream {upstream} returned {} {}",
+            reply.0, reply.1
+        ));
+    }
+    Ok(reply)
+}
+
 fn deliver_to_primary_and_backup(
     upstreams: &[String],
     pool: &UpstreamKeepAlivePool,
@@ -703,49 +844,96 @@ fn deliver_to_primary_and_backup(
     cbor_body: &[u8],
     deadline: Instant,
 ) -> Result<UpstreamHttpReply, String> {
-    let deliver = |idx: usize| {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Err("upstream delivery timed out".to_string());
-        }
-        let reply = pool.forward_http(
-            &upstreams[idx],
-            "POST",
-            path,
-            "application/cbor",
-            "",
-            cbor_body,
-            left,
-        )?;
-        if reply.0 >= 500 {
-            return Err(format!(
-                "upstream {} returned {} {}",
-                upstreams[idx], reply.0, reply.1
-            ));
-        }
-        Ok(reply)
-    };
-    // Both deliveries share one deadline. The backup's watch window must start
-    // even if the primary accepts the connection and never replies.
-    let pair = if primary == backup {
-        deliver(primary)
+    let total_left = deadline.saturating_duration_since(Instant::now());
+    if total_left.is_zero() {
+        return Err("upstream delivery timed out".to_string());
+    }
+    // Reserve 1/3 of the deadline for failover to a 3rd+ upstream when both primary & backup fail.
+    let pair_budget = if upstreams.len() > 2 {
+        ((total_left * 2) / 3)
+            .max(Duration::from_millis(200))
+            .min(total_left)
     } else {
-        thread::scope(|scope| {
-            let other = scope.spawn(|| deliver(backup));
-            let first = deliver(primary);
-            let second = other
-                .join()
-                .map_err(|_| "backup delivery failed".to_string())?;
-            first.or(second)
-        })
+        total_left
     };
+    let pair_deadline = Instant::now()
+        .checked_add(pair_budget)
+        .unwrap_or(deadline)
+        .min(deadline);
+
+    let pair = if primary == backup {
+        deliver_single_upstream(&upstreams[primary], pool, path, cbor_body, pair_deadline)
+    } else if let Some((g1, g2)) = BgDeliveryWorkerGuard::try_acquire_pair() {
+        let (tx, rx) = std::sync::mpsc::channel::<Result<UpstreamHttpReply, String>>();
+        let body_arc = Arc::<[u8]>::from(cbor_body);
+        let path_owned = path.to_string();
+
+        for (target_idx, guard) in [(primary, g1), (backup, g2)] {
+            let tx_c = tx.clone();
+            let up = upstreams[target_idx].clone();
+            let pool_c = pool.clone();
+            let path_c = path_owned.clone();
+            let body_c = Arc::clone(&body_arc);
+            thread::spawn(move || {
+                let _guard = guard;
+                let res =
+                    deliver_single_upstream(&up, &pool_c, &path_c, &body_c, pair_deadline);
+                let _ = tx_c.send(res);
+            });
+        }
+        drop(tx);
+
+        let wait_first = pair_deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(wait_first) {
+            Ok(Ok(first)) => {
+                if is_full_success_tx_reply(path, &first) {
+                    let grace = DUAL_DELIVERY_PEER_GRACE
+                        .min(pair_deadline.saturating_duration_since(Instant::now()));
+                    if let Ok(Ok(second)) = rx.recv_timeout(grace) {
+                        Ok(merge_tx_replies(path, first, second))
+                    } else {
+                        Ok(first)
+                    }
+                } else {
+                    // First leg returned 4xx or partial rejection (e.g. 1-block lag); wait for sibling!
+                    let rem = pair_deadline.saturating_duration_since(Instant::now());
+                    match rx.recv_timeout(rem) {
+                        Ok(Ok(second)) => Ok(merge_tx_replies(path, first, second)),
+                        _ => Ok(first),
+                    }
+                }
+            }
+            Ok(Err(e1)) => {
+                let rem = pair_deadline.saturating_duration_since(Instant::now());
+                match rx.recv_timeout(rem) {
+                    Ok(Ok(second)) => Ok(second),
+                    Ok(Err(e2)) => Err(format!("{e1}; {e2}")),
+                    Err(_) => Err(e1),
+                }
+            }
+            Err(_) => Err("upstream delivery timed out".to_string()),
+        }
+    } else {
+        // Worker pool saturated: degrade gracefully to bounded sequential dual delivery.
+        let half = (pair_budget / 2).max(Duration::from_millis(50));
+        let d1 = Instant::now().checked_add(half).unwrap_or(pair_deadline).min(pair_deadline);
+        let r1 = deliver_single_upstream(&upstreams[primary], pool, path, cbor_body, d1);
+        let r2 = deliver_single_upstream(&upstreams[backup], pool, path, cbor_body, pair_deadline);
+        match (r1, r2) {
+            (Ok(a), Ok(b)) => Ok(merge_tx_replies(path, a, b)),
+            (Ok(a), Err(_)) => Ok(a),
+            (Err(_), Ok(b)) => Ok(b),
+            (Err(e1), Err(_)) => Err(e1),
+        }
+    };
+
     let mut last_err = match pair {
         Ok(reply) => return Ok(reply),
         Err(e) => e,
     };
     for idx in 0..upstreams.len() {
         if idx != primary && idx != backup && Instant::now() < deadline {
-            match deliver(idx) {
+            match deliver_single_upstream(&upstreams[idx], pool, path, cbor_body, deadline) {
                 Ok(reply) => return Ok(reply),
                 Err(e) => last_err = e,
             }
@@ -766,9 +954,9 @@ const PARTICIPANT_ROUTE_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 /// A validator treats a transaction as its own primary work only when its index in the sorted
 /// participant set equals `primary_backup_validators_for_sender`, so the gateway must route by
 /// that index rather than by the order of `--validators`.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct ParticipantRoutes {
-    state: Mutex<ParticipantRouteState>,
+    state: Arc<Mutex<ParticipantRouteState>>,
 }
 
 #[derive(Default)]
@@ -779,6 +967,16 @@ struct ParticipantRouteState {
     slots: Vec<Option<usize>>,
     next_refresh: Option<Instant>,
     refreshing: bool,
+}
+
+struct RefreshingResetGuard<'a>(&'a Mutex<ParticipantRouteState>);
+
+impl Drop for RefreshingResetGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut st) = self.0.lock() {
+            st.refreshing = false;
+        }
+    }
 }
 
 impl ParticipantRoutes {
@@ -796,20 +994,36 @@ impl ParticipantRoutes {
     }
 
     fn refresh_if_due(&self, upstreams: &[String], pool: &UpstreamKeepAlivePool, timeout: Duration) {
-        {
+        let is_initial = {
             let mut st = self.state.lock().unwrap();
             if st.refreshing || st.next_refresh.is_some_and(|at| Instant::now() < at) {
                 return;
             }
             st.refreshing = true;
+            st.next_refresh.is_none()
+        };
+        let probe_timeout = timeout.min(PARTICIPANT_ROUTE_PROBE_TIMEOUT);
+        if is_initial {
+            self.execute_refresh(upstreams, pool, probe_timeout);
+        } else {
+            let this = self.clone();
+            let ups = upstreams.to_vec();
+            let pool_c = pool.clone();
+            thread::spawn(move || {
+                this.execute_refresh(&ups, &pool_c, probe_timeout);
+            });
         }
-        let resolved = resolve_participant_routes(
-            upstreams,
-            pool,
-            timeout.min(PARTICIPANT_ROUTE_PROBE_TIMEOUT),
-        );
+    }
+
+    fn execute_refresh(
+        &self,
+        upstreams: &[String],
+        pool: &UpstreamKeepAlivePool,
+        probe_timeout: Duration,
+    ) {
+        let _reset = RefreshingResetGuard(&self.state);
+        let resolved = resolve_participant_routes(upstreams, pool, probe_timeout);
         let mut st = self.state.lock().unwrap();
-        st.refreshing = false;
         let mut complete = false;
         if let Some((participants, mut slots)) = resolved {
             if participants == st.participants {
@@ -833,23 +1047,31 @@ impl ParticipantRoutes {
     }
 }
 
-/// Reads the participant order from any upstream and each upstream's own validator key.
+/// Reads the participant order from any upstream and each upstream's own validator key concurrently.
 fn resolve_participant_routes(
     upstreams: &[String],
     pool: &UpstreamKeepAlivePool,
     timeout: Duration,
 ) -> Option<(Vec<String>, Vec<Option<usize>>)> {
-    let get_json = |upstream: &str, path: &str| -> Option<serde_json::Value> {
+    let get_json = |upstream: &str, path: &str, budget: Duration| -> Option<serde_json::Value> {
+        if budget.is_zero() {
+            return None;
+        }
         let reply = pool
-            .forward_http(upstream, "GET", path, "", "application/json", &[], timeout)
+            .forward_http(upstream, "GET", path, "", "application/json", &[], budget)
             .ok()?;
         if reply.0 != 200 {
             return None;
         }
         serde_json::from_slice(&reply.5).ok()
     };
+    let overall_deadline = Instant::now() + timeout.saturating_mul(2);
     let participants = upstreams.iter().find_map(|upstream| {
-        get_json(upstream, "/rpc/validators")?
+        let rem = overall_deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return None;
+        }
+        get_json(upstream, "/rpc/validators", timeout.min(rem))?
             .get("validator_public_keys_hex")?
             .as_array()?
             .iter()
@@ -858,13 +1080,28 @@ fn resolve_participant_routes(
             .filter(|pks| !pks.is_empty())
     })?;
     let mut slots = vec![None; participants.len()];
-    for (up_idx, upstream) in upstreams.iter().enumerate() {
-        let Some(pk) = get_json(upstream, "/rpc/status").and_then(|status| {
-            status
-                .get("validator_pk_hex")?
-                .as_str()
-                .map(str::to_ascii_lowercase)
-        }) else {
+    let pks: Vec<Option<String>> = thread::scope(|scope| {
+        let handles: Vec<_> = upstreams
+            .iter()
+            .map(|upstream| {
+                scope.spawn(move || {
+                    let rem = overall_deadline.saturating_duration_since(Instant::now());
+                    get_json(upstream, "/rpc/status", timeout.min(rem)).and_then(|status| {
+                        status
+                            .get("validator_pk_hex")?
+                            .as_str()
+                            .map(str::to_ascii_lowercase)
+                    })
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().ok().flatten())
+            .collect()
+    });
+    for (up_idx, maybe_pk) in pks.into_iter().enumerate() {
+        let Some(pk) = maybe_pk else {
             continue;
         };
         if let Some(pos) = participants.iter().position(|p| *p == pk) {
@@ -1909,6 +2146,99 @@ mod tests {
         stop.store(true, Ordering::Release);
         server.join().unwrap();
         assert_eq!(reply.unwrap().0, 202);
+    }
+
+    #[test]
+    fn stalled_backup_does_not_block_healthy_primary_and_2xx_overrides_lagging_4xx() {
+        let primary_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let stalled_backup = TcpListener::bind("127.0.0.1:0").unwrap();
+        let lagging_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let upstreams = [
+            primary_listener.local_addr().unwrap().to_string(),
+            stalled_backup.local_addr().unwrap().to_string(),
+            lagging_listener.local_addr().unwrap().to_string(),
+        ];
+        // Hold accepted sockets on `stalled_backup` open without replying so it truly stalls.
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_stalled = Arc::clone(&stop);
+        let stall_thread = thread::spawn(move || {
+            let _ = stalled_backup.set_nonblocking(true);
+            let mut held = Vec::new();
+            while !stop_stalled.load(Ordering::Acquire) {
+                if let Ok((s, _)) = stalled_backup.accept() {
+                    held.push(s);
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        });
+        let stop_p = Arc::clone(&stop);
+        let primary_srv = thread::spawn(move || {
+            crate::validator_rpc::serve_http(
+                primary_listener,
+                &stop_p,
+                MAX_RPC_BODY_BYTES,
+                |stream, _req| {
+                    write_json(stream, 202, "Accepted", json!({"accepted": true}));
+                },
+            );
+        });
+        let stop_l = Arc::clone(&stop);
+        let lagging_srv = thread::spawn(move || {
+            crate::validator_rpc::serve_http(
+                lagging_listener,
+                &stop_l,
+                MAX_RPC_BODY_BYTES,
+                |stream, _req| {
+                    write_json(
+                        stream,
+                        400,
+                        "Bad Request",
+                        json!({"error": "unknown sender PasskeyAccount"}),
+                    );
+                },
+            );
+        });
+
+        let pool = UpstreamKeepAlivePool::new();
+        // 1. Healthy primary (0) + stalled backup (1) on a 3,000 ms deadline must return 202 in well under 800 ms!
+        let t0 = Instant::now();
+        let reply = deliver_to_primary_and_backup(
+            &upstreams,
+            &pool,
+            0,
+            1,
+            "/rpc/tx",
+            b"tx",
+            Instant::now() + Duration::from_millis(3_000),
+        )
+        .unwrap();
+        assert_eq!(reply.0, 202);
+        assert!(
+            t0.elapsed() < Duration::from_millis(800),
+            "stalled backup must not block healthy primary for full 3s deadline (took {:?})",
+            t0.elapsed()
+        );
+
+        // 2. Lagging primary (2 -> 400 Bad Request) + up-to-date backup (0 -> 202 Accepted) must return 202!
+        let reply_lag = deliver_to_primary_and_backup(
+            &upstreams,
+            &pool,
+            2,
+            0,
+            "/rpc/tx",
+            b"tx",
+            Instant::now() + Duration::from_millis(1_500),
+        )
+        .unwrap();
+        assert_eq!(
+            reply_lag.0, 202,
+            "backup 202 Accepted must override lagging primary 400 Bad Request"
+        );
+
+        stop.store(true, Ordering::Release);
+        primary_srv.join().unwrap();
+        lagging_srv.join().unwrap();
+        stall_thread.join().unwrap();
     }
 
     #[test]

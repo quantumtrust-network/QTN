@@ -32,10 +32,10 @@ pub mod vetkd_air;
 
 pub use finality_air::{
     build_validator_merkle_tree, compute_finality_checkpoint_digest,
-    compute_landmark_checkpoint_digest, derive_wots_digits, find_target_sum_salt,
-    landmark_checkpoint_slot, prove_finality_aggregate, prove_landmark_finality_aggregate,
-    verify_finality_aggregate, verify_landmark_wots_share, wots_keygen_from_seed,
-    wots_sign_checkpoint, FinalityAggregateAir, FinalityAggregateProofV3,
+    compute_landmark_checkpoint_digest, compute_wots_validator_set_anchor, derive_wots_digits,
+    find_target_sum_salt, landmark_checkpoint_slot, prove_finality_aggregate,
+    prove_landmark_finality_aggregate, verify_finality_aggregate, verify_landmark_wots_share,
+    wots_keygen_from_seed, wots_sign_checkpoint, FinalityAggregateAir, FinalityAggregateProofV3,
     FinalityCheckpointStatement, LandmarkWotsShare, ValidatorWotsEpochTree,
     WotsCheckpointPublicKey, WotsCheckpointSecretKey, WotsCheckpointSignature, WOTS_CHAINS,
     WOTS_SLOTS_PER_EPOCH, WOTS_SLOT_TREE_DEPTH, WOTS_TARGET_SUM,
@@ -450,6 +450,7 @@ mod tests {
             tree_depth,
             slot_tree_depth: 0,
             epoch_landmark_idx: 0,
+            validator_count: num_validators as u32,
         };
 
         let t0 = Instant::now();

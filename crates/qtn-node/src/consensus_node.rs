@@ -2789,6 +2789,7 @@ impl QtnConsensusState {
                 false,
             )?;
         st.order_pool.insert(id, order);
+        st.threshold_revision = st.threshold_revision.wrapping_add(1);
         Ok(true)
     }
 
@@ -3874,6 +3875,12 @@ pub enum ArchiveRequest {
         subpath: String,
         want_cbor: bool,
         reply: oneshot::Sender<Option<Result<(&'static str, bool, Vec<u8>), String>>>,
+    },
+    /// Finds the latest already-committed self-certified hot block above `min_after_height` in `epoch`.
+    LatestSelfCertifiedCut {
+        min_after_height: u64,
+        epoch: u64,
+        reply: oneshot::Sender<Option<FinalizedBlockInfo>>,
     },
 }
 
@@ -5922,6 +5929,35 @@ where
                     } => {
                         reply.send_lossy(Some(store.serve_l1_header_tlog(&subpath, want_cbor)));
                     }
+                    ArchiveRequest::LatestSelfCertifiedCut {
+                        min_after_height,
+                        epoch,
+                        reply,
+                    } => {
+                        let out = async {
+                            let top = store.committed_height();
+                            let floor = store
+                                .hot_pruned_below_height()
+                                .max(min_after_height.saturating_add(1))
+                                .max(top.saturating_sub(64));
+                            if top < floor {
+                                return None;
+                            }
+                            for h in (floor..=top).rev() {
+                                if let Some(info) = archived_info(&store, h, participants).await {
+                                    if info.simplex_block.epoch == epoch
+                                        && info.digest == info.certified_digest
+                                        && !info.encoded_certificate.is_empty()
+                                    {
+                                        return Some(info);
+                                    }
+                                }
+                            }
+                            None
+                        }
+                        .await;
+                        reply.send_lossy(out);
+                    }
                     _ => unreachable!(),
                 }
             }
@@ -5936,6 +5972,9 @@ pub struct LandmarkWotsNodeConfig {
     pub local_seed: Arc<Zeroizing<[u8; 32]>>,
     pub local_tree: Arc<qtn_zk::ValidatorWotsEpochTree>,
     pub validator_wots_epoch_roots: Arc<Vec<[u8; 32]>>,
+    /// Raw Poseidon2 Merkle root committed in-circuit by `FinalityAggregateAir`.
+    pub wots_validator_merkle_root: [u8; 32],
+    /// Light-client 32-byte WOTS trust anchor binding `(wots_validator_merkle_root, validator_count)`.
     pub wots_validator_set_root: [u8; 32],
     pub val_tree_depth: u32,
     pub quorum_threshold: u32,
@@ -5968,13 +6007,18 @@ impl LandmarkWotsNodeConfig {
         {
             return Err("LANDMARK_WOTS_LOCAL_ROOT_MISMATCH_WITH_ROSTER".into());
         }
-        let (wots_validator_set_root, val_tree_depth, _) =
+        let (wots_validator_merkle_root, val_tree_depth, _) =
             qtn_zk::build_validator_merkle_tree(&validator_wots_epoch_roots)?;
+        let wots_validator_set_root = qtn_zk::compute_wots_validator_set_anchor(
+            &wots_validator_merkle_root,
+            validator_wots_epoch_roots.len() as u32,
+        );
         Ok(Self {
             local_validator_id,
             local_seed: Arc::new(local_seed),
             local_tree: Arc::new(local_tree),
             validator_wots_epoch_roots: Arc::new(validator_wots_epoch_roots),
+            wots_validator_merkle_root,
             wots_validator_set_root,
             val_tree_depth,
             quorum_threshold,
@@ -6042,9 +6086,10 @@ where
                     quorum_threshold: cfg.quorum_threshold,
                     tree_depth: cfg.val_tree_depth,
                     checkpoint_digest: ByteArray::new(ckpt_digest),
-                    validator_set_root: ByteArray::new(cfg.wots_validator_set_root),
+                    validator_set_root: ByteArray::new(cfg.wots_validator_merkle_root),
                     slot_tree_depth: qtn_zk::WOTS_SLOT_TREE_DEPTH,
                     epoch_landmark_idx: lm_rec.epoch_landmark_idx,
+                    validator_count: cfg.validator_wots_epoch_roots.len() as u32,
                 };
                 if let Ok(proof_bytes) = qtn_zk::prove_landmark_finality_aggregate(
                     &stmt,
@@ -6120,6 +6165,10 @@ where
 
             match event {
                 Ok(lm) => {
+                    if matches!(lm.auth, L1LandmarkAuthProof::Stark { .. }) {
+                        proven_landmarks.insert(lm.landmark_id);
+                        continue;
+                    }
                     if lm.epoch != cfg.local_tree.epoch
                         || lm.epoch_landmark_idx >= qtn_zk::WOTS_SLOTS_PER_EPOCH as u32
                     {
@@ -6136,10 +6185,12 @@ where
                         &lm.header.state_root,
                         &lm.header.ct_mmb_root,
                         &lm.header.latest_strong_beacon,
-                        &cfg.wots_validator_set_root,
+                        &cfg.wots_validator_merkle_root,
                     );
-                    let (salt, _) =
-                        qtn_zk::find_target_sum_salt(&ckpt_digest, &cfg.wots_validator_set_root);
+                    let (salt, _) = qtn_zk::find_target_sum_salt(
+                        &ckpt_digest,
+                        &cfg.wots_validator_merkle_root,
+                    );
                     let lm_id = lm.landmark_id;
                     let count = cfg.validator_wots_epoch_roots.len() as u64;
                     let primary = lm_id % count;
@@ -6158,7 +6209,7 @@ where
                         lm.epoch_landmark_idx,
                         lm.tree_size,
                         &ckpt_digest,
-                        &cfg.wots_validator_set_root,
+                        &cfg.wots_validator_merkle_root,
                         salt,
                     ) {
                         if let Ok(wire) = cbor2::to_canonical_vec(&LandmarkWotsWireMessage::Share {
@@ -6180,7 +6231,7 @@ where
                                     &sh,
                                     qtn_zk::WOTS_SLOT_TREE_DEPTH,
                                     &ckpt_digest,
-                                    &cfg.wots_validator_set_root,
+                                    &cfg.wots_validator_merkle_root,
                                     &cfg.validator_wots_epoch_roots[vid as usize],
                                 )
                                 .is_ok()
@@ -6238,7 +6289,7 @@ where
                                         &share,
                                         qtn_zk::WOTS_SLOT_TREE_DEPTH,
                                         ckpt_digest,
-                                        &cfg.wots_validator_set_root,
+                                        &cfg.wots_validator_merkle_root,
                                         &cfg.validator_wots_epoch_roots[vid as usize],
                                     )
                                     .is_ok()
@@ -6270,7 +6321,46 @@ where
                             statement,
                             stark_proof,
                         } => {
-                            if *statement.validator_set_root != cfg.wots_validator_set_root {
+                            if proven_landmarks.contains(&landmark_id)
+                                || *statement.validator_set_root != cfg.wots_validator_merkle_root
+                                || statement.validator_count as usize
+                                    != cfg.validator_wots_epoch_roots.len()
+                            {
+                                continue;
+                            }
+                            // Pre-verify the 58-query STARK proof OFF `spawn_qmdb_committer`'s
+                            // critical `priority_queue` so invalid/replayed `StarkReady` broadcasts
+                            // never stall speculative block merkleization or commits.
+                            let candidate_lm = match local_landmarks.get(&landmark_id) {
+                                Some((lm, _, _)) => Some(lm.clone()),
+                                None => query_archive(Some(&archive), |reply| {
+                                    ArchiveRequest::ResolveLandmarkAuth {
+                                        target_height: 1,
+                                        known_landmark_id: Some(landmark_id),
+                                        reply,
+                                    }
+                                })
+                                .await
+                                .map(|(lm, _, _)| lm),
+                            };
+                            let Some(mut candidate) = candidate_lm else {
+                                continue;
+                            };
+                            if matches!(candidate.auth, L1LandmarkAuthProof::Stark { .. }) {
+                                proven_landmarks.insert(landmark_id);
+                                continue;
+                            }
+                            candidate.auth = L1LandmarkAuthProof::Stark {
+                                statement: statement.clone(),
+                                stark_proof: stark_proof.clone(),
+                            };
+                            if qtn_core::light_client::verify_l1_landmark_record(
+                                &candidate,
+                                None,
+                                Some(&cfg.wots_validator_set_root),
+                            )
+                            .is_err()
+                            {
                                 continue;
                             }
                             let upgraded = query_archive(Some(&archive), |reply| {
@@ -6282,7 +6372,7 @@ where
                                 }
                             })
                             .await;
-                            if matches!(upgraded, Some(Ok(true))) {
+                            if matches!(upgraded, Some(Ok(_))) {
                                 proven_landmarks.insert(landmark_id);
                             }
                         }
@@ -7874,6 +7964,7 @@ mod tests {
             );
 
             // Also test upgrading Landmark #1 to a 58-query Proven Johnson-Bound `FinalityAggregateAir` STARK over `CH_LANDMARK_WOTS`!
+            let pinned_wots_merkle_root = wots_cfgs[0].wots_validator_merkle_root;
             let lm1 = &landmarks[0];
             let ckpt_digest = qtn_zk::compute_landmark_checkpoint_digest(
                 &lm1.header.chain_id,
@@ -7886,9 +7977,9 @@ mod tests {
                 &lm1.header.state_root,
                 &lm1.header.ct_mmb_root,
                 &lm1.header.latest_strong_beacon,
-                &pinned_wots_root,
+                &pinned_wots_merkle_root,
             );
-            let (salt, _) = qtn_zk::find_target_sum_salt(&ckpt_digest, &pinned_wots_root);
+            let (salt, _) = qtn_zk::find_target_sum_salt(&ckpt_digest, &pinned_wots_merkle_root);
             let shares: Vec<qtn_zk::LandmarkWotsShare> = (0..2usize)
                 .map(|vid| {
                     wots_cfgs[vid]
@@ -7899,7 +7990,7 @@ mod tests {
                             lm1.epoch_landmark_idx,
                             lm1.tree_size,
                             &ckpt_digest,
-                            &pinned_wots_root,
+                            &pinned_wots_merkle_root,
                             salt,
                         )
                         .unwrap()
@@ -7910,9 +8001,10 @@ mod tests {
                 quorum_threshold: 3,
                 tree_depth: 2,
                 checkpoint_digest: ByteArray::new(ckpt_digest),
-                validator_set_root: ByteArray::new(pinned_wots_root),
+                validator_set_root: ByteArray::new(pinned_wots_merkle_root),
                 slot_tree_depth: qtn_zk::WOTS_SLOT_TREE_DEPTH,
                 epoch_landmark_idx: 0,
+                validator_count: 4,
             };
             // An unsuccessful upgrade must leave the fallback timer active.
             let early = cbor2::to_canonical_vec(&LandmarkWotsWireMessage::StarkReady {
@@ -7947,6 +8039,45 @@ mod tests {
             assert!(qtn_core::light_client::verify_l1_landmark_record(
                 lm, Some(&roster), None,
             ).is_err());
+            // Light client with ONLY the 32-byte `pinned_wots_root` (`validator_pks == None`) verifies!
+            qtn_core::light_client::verify_l1_landmark_record(lm, None, Some(&pinned_wots_root))
+                .unwrap();
+            // Duplicate `UpgradeLandmarkStark` is write-once (`Ok(false)`) and must not re-append.
+            if let L1LandmarkAuthProof::Stark {
+                ref statement,
+                ref stark_proof,
+            } = lm.auth
+            {
+                let dup = query_archive(Some(&val0_arch_tx), |reply| {
+                    ArchiveRequest::UpgradeLandmarkStark {
+                        landmark_id: 1,
+                        statement: statement.clone(),
+                        stark_proof: stark_proof.clone().into_vec(),
+                        reply,
+                    }
+                })
+                .await
+                .unwrap();
+                assert_eq!(
+                    dup,
+                    Ok(false),
+                    "duplicate STARK upgrade must short-circuit without re-appending to landmark_journal"
+                );
+            }
+            // Lying about `validator_count` (`3` instead of `4`) to downgrade quorum fails the 32B anchor pin!
+            let mut downgraded_count = lm.clone();
+            if let L1LandmarkAuthProof::Stark { statement, .. } = &mut downgraded_count.auth {
+                statement.validator_count = 3;
+            }
+            assert_eq!(
+                qtn_core::light_client::verify_l1_landmark_record(
+                    &downgraded_count,
+                    None,
+                    Some(&pinned_wots_root),
+                )
+                .unwrap_err(),
+                "L1_LANDMARK_UNTRUSTED_WOTS_VALIDATOR_SET_ROOT"
+            );
             let mut wrong_quorum = lm.clone();
             if let L1LandmarkAuthProof::Stark { statement, .. } = &mut wrong_quorum.auth {
                 statement.quorum_threshold = 1;
@@ -7957,6 +8088,87 @@ mod tests {
                 ).unwrap_err(),
                 "L1_LANDMARK_INVALID_QUORUM"
             );
+
+            // Non-power-of-two validator set (`n = 5`, `quorum = 4`, `tree_depth = 3`, `capacity = 8`)
+            // MUST verify cleanly when a light client pins ONLY the 32-byte `wots_validator_set_root` (`validator_pks = None`)!
+            {
+                let mut roots5 = Vec::with_capacity(5);
+                let mut seeds5 = Vec::with_capacity(5);
+                let mut trees5 = Vec::with_capacity(5);
+                for vid in 0..5u32 {
+                    let seed = [0x90 + vid as u8; 32];
+                    let tree = qtn_zk::ValidatorWotsEpochTree::build_from_seed(
+                        &seed,
+                        vid,
+                        0,
+                        qtn_zk::WOTS_SLOT_TREE_DEPTH,
+                    )
+                    .unwrap();
+                    roots5.push(tree.wots_epoch_root);
+                    seeds5.push(seed);
+                    trees5.push(tree);
+                }
+                let cfg5 =
+                    LandmarkWotsNodeConfig::build_for_epoch(0, 0, seeds5[0], roots5.clone(), 4)
+                        .unwrap();
+                assert_eq!(cfg5.val_tree_depth, 3);
+                let ckpt5 = qtn_zk::compute_landmark_checkpoint_digest(
+                    &lm.header.chain_id,
+                    lm.epoch,
+                    lm.landmark_id,
+                    lm.epoch_landmark_idx,
+                    lm.tree_size,
+                    &lm.header.simplex_digest(),
+                    &lm.post_header_log_root,
+                    &lm.header.state_root,
+                    &lm.header.ct_mmb_root,
+                    &lm.header.latest_strong_beacon,
+                    &cfg5.wots_validator_merkle_root,
+                );
+                let (salt5, _) =
+                    qtn_zk::find_target_sum_salt(&ckpt5, &cfg5.wots_validator_merkle_root);
+                let shares5: Vec<_> = [0usize, 1, 3, 4]
+                    .into_iter()
+                    .map(|vid| {
+                        trees5[vid]
+                            .sign_landmark_share(
+                                &seeds5[vid],
+                                lm.landmark_id,
+                                lm.epoch_landmark_idx,
+                                lm.tree_size,
+                                &ckpt5,
+                                &cfg5.wots_validator_merkle_root,
+                                salt5,
+                            )
+                            .unwrap()
+                    })
+                    .collect();
+                let stmt5 = qtn_zk::FinalityCheckpointStatement {
+                    checkpoint_slot: qtn_zk::landmark_checkpoint_slot(0, 0),
+                    quorum_threshold: 4,
+                    tree_depth: 3,
+                    checkpoint_digest: ByteArray::new(ckpt5),
+                    validator_set_root: ByteArray::new(cfg5.wots_validator_merkle_root),
+                    slot_tree_depth: qtn_zk::WOTS_SLOT_TREE_DEPTH,
+                    epoch_landmark_idx: 0,
+                    validator_count: 5,
+                };
+                let proof5 =
+                    qtn_zk::prove_landmark_finality_aggregate(&stmt5, &roots5, &shares5, salt5)
+                        .unwrap();
+                let mut lm5 = lm.clone();
+                lm5.auth = L1LandmarkAuthProof::Stark {
+                    statement: stmt5,
+                    stark_proof: ByteBuf::from(proof5),
+                };
+                let anchor5 = qtn_core::light_client::verify_l1_landmark_record(
+                    &lm5,
+                    None,
+                    Some(&cfg5.wots_validator_set_root),
+                )
+                .expect("5-validator STARK landmark must verify with only 32B pinned WOTS anchor");
+                assert_eq!(anchor5.tree_size, lm.tree_size);
+            }
             let (_, path, _) = query_archive(Some(&val0_arch_tx), |reply| {
                 ArchiveRequest::ResolveLandmarkAuth {
                     target_height: lm.tree_size, known_landmark_id: None, reply,

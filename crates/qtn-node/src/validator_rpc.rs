@@ -745,17 +745,18 @@ fn build_simplex_header_and_auth(
     };
 
     // JSON clients use the ML-DSA roster. After a STARK upgrade and hot pruning,
-    // a more recent certified header can still prove the same historical leaf.
+    // any already-committed self-certified hot header in the same epoch proves the historical leaf
+    // without racing uncommitted mid-batch descendants.
     if info.encoded_certificate.is_empty()
         && covering_lm.as_ref().is_some_and(|(lm, _, _)| {
             matches!(lm.auth, qtn_core::block::L1LandmarkAuthProof::Stark { .. })
         })
     {
-        let tip = state.lock().unwrap().last_storage_commit()?.height;
-        let cut = query_archive_blocking(archive, |tx| ArchiveRequest::Info(tip, tx))?;
-        if cut.simplex_block.epoch != target_header.epoch || tip <= target_height {
-            return None;
-        }
+        let cut = query_archive_blocking(archive, |tx| ArchiveRequest::LatestSelfCertifiedCut {
+            min_after_height: target_height,
+            epoch: target_header.epoch,
+            reply: tx,
+        })?;
         info.encoded_certificate = cut.encoded_certificate;
         info.certified_digest = cut.certified_digest;
     }

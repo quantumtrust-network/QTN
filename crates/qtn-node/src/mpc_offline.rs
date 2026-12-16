@@ -298,6 +298,7 @@ impl LightClientFinalityCheckpoint {
             tree_depth,
             slot_tree_depth: 0,
             epoch_landmark_idx: 0,
+            validator_count: validator_pks.len() as u32,
         };
         let proof = prove_finality_aggregate(&statement, validator_pks, &sigs, salt)?;
         Ok(Self {
@@ -437,6 +438,7 @@ mod tests {
             tree_depth,
             slot_tree_depth: 0,
             epoch_landmark_idx: 0,
+            validator_count: pks.len() as u32,
         };
         let proof = prove_finality_aggregate(&stmt, &pks, &sigs, salt).unwrap();
         let ckpt = LightClientFinalityCheckpoint {

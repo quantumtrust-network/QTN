@@ -1063,28 +1063,53 @@ impl CliSimplexTrustOwned {
         record: &L1LandmarkRecord,
         allow_unpinned: bool,
     ) -> Result<TrustedLandmarkAnchor, String> {
-        let has_pin = match record.auth {
-            L1LandmarkAuthProof::QuorumCert { .. } => self.validator_pks.is_some(),
-            L1LandmarkAuthProof::Stark { .. } => self.wots_root.is_some(),
-        };
-        if has_pin {
-            return verify_l1_landmark_record(
-                record,
-                self.validator_pks.as_deref(),
-                self.wots_root.as_ref(),
-            );
+        match &record.auth {
+            L1LandmarkAuthProof::QuorumCert { .. } => {
+                if self.validator_pks.is_some() {
+                    return verify_l1_landmark_record(
+                        record,
+                        self.validator_pks.as_deref(),
+                        self.wots_root.as_ref(),
+                    );
+                }
+                if !allow_unpinned {
+                    return Err("L1_LANDMARK_UNPINNED: quorum certificates require --trusted-pk <validators.json>, STARK proofs require --wots-root <64-hex>".into());
+                }
+                record.verify_frontier_step()?;
+                self.unpinned_landmarks = true;
+                Ok(TrustedLandmarkAnchor {
+                    chain_id: record.header.chain_id.clone(),
+                    landmark_id: record.landmark_id,
+                    tree_size: record.tree_size,
+                    post_header_log_root: record.post_header_log_root,
+                })
+            }
+            L1LandmarkAuthProof::Stark { statement, .. } => {
+                if let Some(ref pin) = self.wots_root {
+                    return verify_l1_landmark_record(
+                        record,
+                        self.validator_pks.as_deref(),
+                        Some(pin),
+                    );
+                }
+                if !allow_unpinned {
+                    return Err("L1_LANDMARK_UNPINNED: quorum certificates require --trusted-pk <validators.json>, STARK proofs require --wots-root <64-hex>".into());
+                }
+                // TOFU (`--allow-unpinned`) still verifies the 58-query STARK proof, checkpoint
+                // digest, slot binding, and BFT quorum bound against the self-declared anchor.
+                let unpinned_anchor = qtn_core::light_client::compute_simplex_wots_anchor(
+                    &statement.validator_set_root,
+                    statement.validator_count,
+                );
+                let anchor = verify_l1_landmark_record(
+                    record,
+                    self.validator_pks.as_deref(),
+                    Some(&unpinned_anchor),
+                )?;
+                self.unpinned_landmarks = true;
+                Ok(anchor)
+            }
         }
-        if !allow_unpinned {
-            return Err("L1_LANDMARK_UNPINNED: quorum certificates require --trusted-pk <validators.json>, STARK proofs require a pinned WOTS root".into());
-        }
-        record.verify_frontier_step()?;
-        self.unpinned_landmarks = true;
-        Ok(TrustedLandmarkAnchor {
-            chain_id: record.header.chain_id.clone(),
-            landmark_id: record.landmark_id,
-            tree_size: record.tree_size,
-            post_header_log_root: record.post_header_log_root,
-        })
     }
 }
 
@@ -3363,6 +3388,72 @@ mod tests {
             assert_eq!(load_cli_simplex_trust_bundle(&args).is_ok(), pin == digest);
         }
         fs::remove_file(file).unwrap();
+    }
+
+    #[test]
+    fn allow_unpinned_tofu_still_rejects_forged_or_empty_stark_landmarks() {
+        use qtn_core::block::{SimplexHeader, SIMPLEX_HEADER_VERSION};
+        use qtn_core::light_client::FinalityCheckpointStatement;
+        use qtn_core::mtc_plants::MtcSingleLogFrontier;
+
+        let empty_frontier = MtcSingleLogFrontier::new(1);
+        let header = SimplexHeader {
+            version: SIMPLEX_HEADER_VERSION,
+            chain_id: DEFAULT_CHAIN_ID.to_string(),
+            epoch: 0,
+            view: 2,
+            parent_view: 1,
+            parent_digest: [0x11; 32].into(),
+            proposer_validator_idx: 0,
+            proposer_account: AccountId::GATEWAY_PROPOSER,
+            height: 1,
+            timestamp_unix_ms: 1_750_000_002_000,
+            block_state_root: [0x22; 32].into(),
+            header_hash: [0x33; 32].into(),
+            state_root: [0x44; 32].into(),
+            parent_header_log_root: empty_frontier.root_hash().into(),
+            ct_mmb_root: [0x55; 32].into(),
+            tx_subtree_root: [0x66; 32].into(),
+            system_ops_subtree_root: [0x77; 32].into(),
+            receipts_subtree_root: [0x88; 32].into(),
+            witness_subtree_root: [0x99; 32].into(),
+            tx_count: 0,
+            system_op_count: 0,
+            block_entropy: [0xAA; 32].into(),
+            randao_reveal: [0xBB; 32].into(),
+            next_randao_commit: [0xCC; 32].into(),
+            latest_strong_beacon: [0xDD; 32].into(),
+            latest_strong_beacon_round: 0,
+            settled_strong_beacon: None,
+        };
+        let post_root = header.post_header_log_root(&empty_frontier).unwrap();
+        let forged_record = L1LandmarkRecord {
+            landmark_id: 1,
+            epoch: 0,
+            epoch_landmark_idx: 0,
+            tree_size: 1,
+            post_header_log_root: post_root.into(),
+            header,
+            prev_frontier_peaks: Vec::new(),
+            auth: L1LandmarkAuthProof::Stark {
+                statement: FinalityCheckpointStatement {
+                    validator_set_root: [0x01; 32].into(),
+                    checkpoint_digest: [0x02; 32].into(),
+                    checkpoint_slot: 0,
+                    quorum_threshold: 3,
+                    tree_depth: 2,
+                    slot_tree_depth: 11,
+                    epoch_landmark_idx: 0,
+                    validator_count: 4,
+                },
+                stark_proof: Vec::<u8>::new().into(),
+            },
+        };
+        let mut trust = CliSimplexTrustOwned::default();
+        assert!(
+            trust.read_landmark(&forged_record, true).is_err(),
+            "--allow-unpinned must still verify the STARK proof instead of accepting empty bytes"
+        );
     }
 }
 

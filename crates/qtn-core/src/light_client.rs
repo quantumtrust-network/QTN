@@ -1492,6 +1492,18 @@ impl TrustedLandmarkAnchor {
 }
 
 /// Cryptographically verifies a published [`L1LandmarkRecord`] against either a pinned
+pub use qtn_zk::FinalityCheckpointStatement;
+
+/// Computes the 32-byte light-client WOTS validator-set trust anchor binding both the raw
+/// Poseidon2 `validator_merkle_root` and the exact active `validator_count` (`1..=256`).
+pub fn compute_simplex_wots_anchor(
+    validator_merkle_root: &Hash256,
+    validator_count: u32,
+) -> Hash256 {
+    qtn_zk::compute_wots_validator_set_anchor(validator_merkle_root, validator_count)
+}
+
+/// Verifies a standalone [`L1LandmarkRecord`] offline against either a pinned 32-byte
 /// `wots_validator_set_root` (`L1LandmarkAuthProof::Stark`) or a pinned sorted `validator_pks`
 /// roster (`L1LandmarkAuthProof::QuorumCert`), returning a reusable [`TrustedLandmarkAnchor`].
 pub fn verify_l1_landmark_record(
@@ -1515,19 +1527,32 @@ pub fn verify_l1_landmark_record(
         } => {
             let pin =
                 pinned_wots_validator_root.ok_or("L1_LANDMARK_MISSING_WOTS_VALIDATOR_SET_ROOT")?;
-            if !ct_eq_bytes(pin, &*statement.validator_set_root) {
-                return Err("L1_LANDMARK_UNTRUSTED_WOTS_VALIDATOR_SET_ROOT".into());
-            }
-            // With only a root pin the tree may be padded. Use its full capacity
-            // unless a local roster supplies the actual number of validators.
             if !(1..=8).contains(&statement.tree_depth) {
                 return Err("L1_LANDMARK_INVALID_TREE_DEPTH".into());
             }
             let capacity = 1usize << statement.tree_depth;
-            let n = validator_pks.map_or(capacity, <[_]>::len);
-            if n.next_power_of_two().max(2) != capacity
-                || (statement.quorum_threshold as usize) < bft_quorum(n)
-                || statement.quorum_threshold as usize > n
+            let stmt_count = statement.validator_count as usize;
+            if stmt_count == 0 || stmt_count > 256 {
+                return Err("L1_LANDMARK_INVALID_VALIDATOR_COUNT".into());
+            }
+            if let Some(pks) = validator_pks {
+                if pks.len() != stmt_count {
+                    return Err("L1_LANDMARK_VALIDATOR_COUNT_MISMATCH".into());
+                }
+            }
+            let expected_anchor = qtn_zk::compute_wots_validator_set_anchor(
+                &statement.validator_set_root,
+                statement.validator_count,
+            );
+            if !ct_eq_bytes(pin, &expected_anchor) {
+                return Err("L1_LANDMARK_UNTRUSTED_WOTS_VALIDATOR_SET_ROOT".into());
+            }
+            if (record.header.proposer_validator_idx as usize) >= stmt_count {
+                return Err("L1_LANDMARK_PROPOSER_OUT_OF_RANGE".into());
+            }
+            if stmt_count.next_power_of_two().max(2) != capacity
+                || (statement.quorum_threshold as usize) < bft_quorum(stmt_count)
+                || (statement.quorum_threshold as usize) > stmt_count
             {
                 return Err("L1_LANDMARK_INVALID_QUORUM".into());
             }
@@ -1740,20 +1765,25 @@ impl SimplexProofAuthCbor {
                 let L1LandmarkAuthProof::Stark { statement, .. } = &landmark.auth else {
                     return Err("SIMPLEX_STARK_PROOF_MISSING_STARK_AUTH".into());
                 };
-                // Inline proofs report whether the caller actually supplied a pin.
+                // Inline proofs report whether the caller actually supplied a pin, while always
+                // verifying the STARK proof and exact quorum bound cryptographically.
+                let unpinned_anchor = qtn_zk::compute_wots_validator_set_anchor(
+                    &statement.validator_set_root,
+                    statement.validator_count,
+                );
                 let anchor = verify_l1_landmark_record(
                     landmark,
                     trust.cached_validator_pks,
                     Some(
                         trust
                             .pinned_wots_validator_root
-                            .unwrap_or(&statement.validator_set_root),
+                            .unwrap_or(&unpinned_anchor),
                     ),
                 )?;
                 landmark.verify_header_inclusion(target_header, inclusion_proof)?;
                 Ok((
                     anchor.tree_size,
-                    *statement.validator_set_root,
+                    unpinned_anchor,
                     trust.pinned_wots_validator_root.is_some(),
                 ))
             }
