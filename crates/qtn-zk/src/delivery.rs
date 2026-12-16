@@ -43,6 +43,24 @@ impl Tree {
         for (i, value) in values.iter().enumerate() {
             row.push(leaf(name, i, count, value)?);
         }
+        Self::from_leaf_hashes(name, row)
+    }
+
+    /// Cache a leaf for the exact ordered set. The count and position are
+    /// committed, so a changed window must rehash the retained public leaves.
+    pub fn leaf_hash(name: &str, i: usize, n: usize, value: &[u8]) -> Result<Digest, String> {
+        if i >= n || name.is_empty() || n > 4096 {
+            return Err("invalid leaf".into());
+        }
+        leaf(name, i, n, value)
+    }
+
+    /// Build a tree from locally authenticated leaf digests.
+    pub fn from_leaf_hashes(name: &str, mut row: Vec<Digest>) -> Result<Self, String> {
+        let count = row.len();
+        if !(1..=4096).contains(&count) || name.is_empty() {
+            return Err("invalid tree size or purpose".into());
+        }
         for i in count..count.next_power_of_two() {
             row.push(ByteArray::new(hash("TreeEmpty", &(name, i, count))?));
         }

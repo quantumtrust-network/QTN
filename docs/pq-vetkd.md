@@ -115,9 +115,11 @@ In QuantumTrust:
 
 ---
 
-One round describes the user request and receipt. Internally, nine holders perform about 155 synchronized exchanges when the first random-bit batch suffices. Larger quorums split work within a 16 MiB scalar budget per round, with a distinct signed round for each chunk. Include head and proof requests, transport and finality in end-to-end timing. Ordinary API encryption/decryption pair timings and pre-expanded single-operation timings measure different work. JSON and CBOR add framing overhead.
+The client submits one extraction request. With `mpc_peers` configured, the selected holders form an authenticated Mesh. The supervisor starts the job, collects encrypted contributions and streams them to witnesses. Each holder receives the same envelope commitments and only its own private ciphertext. Signatures, AEAD and PRG inputs use a checked, two-byte big-endian round number. Holders authorize approval, sampling and derivation. A witness may reuse a fresh derivation authorization once for the same decision and vault checkpoint. Nine successful holders need 27 authorization checks in this case. Each check can contact multiple validators.
 
-The public `rho_a`, `b_packed` and `mpk_digest` stay fixed. Extraction uses the proven epoch’s `threshold` and `num_parties`. Retain the corresponding epoch parameters for historical receipts. With offline `--mpk`, pass `--chain-id` for a custom chain. An empty UTC suffix becomes `public`. Other suffixes are 1–128 bytes from `[A-Za-z0-9._:/@+-]`. The chain-aware helpers are `try_vetkd_ibe_encrypt_scoped` and `client_recover_scoped_identity_key_for_chain`. [Pool replenishment](threshold-protocol-21.md#pool-replenish) must fit a recoverable epoch snapshot.
+While idle, holders can jointly prepare secret random bits, six-bit indicator vectors and multiplication masks for one future operation. This uses fresh link secrets, checks the multiplication tape and keeps the result only in RAM. All participants must agree on the preparation digest. The online circuit indexes the shared indicators with public masked digits, computes borrows in parallel and checks the multiplication tape and masked syndrome before releasing the difference. The seven independent lanes fold 32 inputs at a time and retain commit then reveal challenges. With preparation, nine holders perform 25 online exchanges plus a final Mesh digest confirmation. On cold start, a roster change or a cache miss they can generate randomness online. Include preparation, validator requests, disk, transport and finality when measuring sustained throughput.
+
+The public `rho_a`, `b_packed` and `mpk_digest` stay fixed. Extraction uses the proven epoch’s `threshold` and `num_parties`. Retain the corresponding epoch parameters for historical receipts. With offline `--mpk`, pass `--chain-id` for a custom chain. An empty UTC suffix becomes `public`. Other suffixes are 1–128 bytes from `[A-Za-z0-9._:/@+-]`. The chain-aware helpers are `try_vetkd_ibe_encrypt_scoped` and `client_recover_scoped_identity_key_for_chain`. [Pool replenishment](threshold-protocol-21.md#pool-replenish) stores individual encrypted slots and waits for finality on the new commitments.
 
 ## 5. Key Parameters & Performance Summary
 
@@ -129,6 +131,22 @@ The public `rho_a`, `b_packed` and `mpk_digest` stay fixed. Extraction uses the 
 | **Offline Sender Encryption** | **~30 µs** (`ValidatedMpk`) / ~131 µs (cold) | `40,592 B + plaintext length` (`80 B`/msg via `VetKdSymmetricRatchet`) · `0 Gas` · `0 RPC` · `0` client STARK (sender-side only; online extraction adds MPC + L1 finality latency) |
 | **Dispute Proof (`VetKdExtractShareAir`)** | `112 cols × 4,096 rows` (`KoalaBear` deg-5, `58` FRI queries) | `0` STARKs on optimistic happy path; **`131.70-bit` Proven Johnson-Bound** (`134.12-bit` conjectured) on dispute |
 | **Extraction Cost & Query Cap** | `50 Gas` (`10 Gas` per finalized failed attempt) | `2^20` extractions per master key; unlimited offline decrypts thereafter (**~34 µs**) |
+
+### 9-of-13 extraction benchmark
+
+These are medians of three interleaved Release runs on one Apple Silicon host. One delay was injected per synchronized exchange. Timing covers sampling, nine signed contributions, one witness aggregation and client decryption. The baseline relayed signed full rounds. The new path routed only the intended ciphertext. In-process channels exclude finality, validator requests, disk, TCP setup, bandwidth limits and the final Mesh confirmation.
+
+| Simulated RTT | Baseline, 155 rounds | Prepared, 25 rounds | Online speedup | Including preparation |
+| --- | ---: | ---: | ---: | ---: |
+| 2 ms | 6.761 s | 207 ms | 32.7× | 4.768 s |
+| 10 ms | 8.538 s | 468 ms | 18.2× | 4.926 s |
+
+Each preparation is consumed once. Sustained throughput depends on how quickly holders can replace it. In a separate 3-of-5 single-slot test using the optimized test profile, replenishment took 56.66 s with factor recomputation and 1.90 s with reuse. Run the current extraction and refill measurements separately.
+
+```sh
+CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo test -p qtn-core --release --lib sample_g_order_latency -- --ignored --test-threads=1 --nocapture
+CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo test -p qtn-mpc --lib cached_epoch_factor_refills -- --test-threads=1 --nocapture
+```
 
 ---
 

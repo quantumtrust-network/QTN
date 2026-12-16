@@ -66,7 +66,7 @@ impl SignerVaultData {
         let secret = Zeroizing::new(<[u8; 32]>::from(h.finalize()));
         ChaCha20Poly1305::new((&*secret).into())
     }
-    fn seal_material(
+    pub(super) fn seal_material(
         &self,
         key: &impl AsRef<[u8]>,
         aad: &[u8],
@@ -81,7 +81,7 @@ impl SignerVaultData {
         );
         Ok(out)
     }
-    fn open_material(
+    pub(super) fn open_material(
         &self,
         key: &impl AsRef<[u8]>,
         aad: &[u8],

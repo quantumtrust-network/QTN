@@ -92,7 +92,37 @@ pub struct MaskClaim {
     pub is_dispute_proof: bool,
 }
 
+/// Keep just the Merkle path from the original delivery. Epoch material
+/// and slot data already contain the remainder of the opening.
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct DeliveryPath {
+    #[cbor(key = 1)]
+    siblings: Vec<ByteArray<32>>,
+    #[cbor(key = 2)]
+    index: u32,
+    #[cbor(key = 3)]
+    count: u32,
+    #[cbor(key = 4)]
+    root: ByteArray<32>,
+    #[cbor(key = 5)]
+    commitment: ByteArray<32>,
+}
+
 impl Contribution {
+    pub fn delivery_path(&self) -> Result<DeliveryPath, String> {
+        let opening = &self.anchor_opening;
+        Ok(DeliveryPath {
+            siblings: opening.slot_merkle_siblings.clone(),
+            index: opening.slot_index,
+            count: opening.total_slots,
+            root: opening.slots_root,
+            commitment: *self
+                .commitments
+                .first()
+                .ok_or("missing anchor commitment")?,
+        })
+    }
+
     pub fn claim(&self) -> Result<MaskClaim, String> {
         Ok(MaskClaim {
             node: self.node,
@@ -561,7 +591,7 @@ impl Session<'_> {
             return Err("unselected or mismatched-epoch replica".into());
         }
         let root_com = rep.public_anchor.anchor_commitment(self.epoch, id)?;
-        let anchor_opening = rep.public_anchor.open_slot(self.slot_id)?;
+        let anchor_opening = rep.open_anchor_slot(self.slot_id)?;
         let enc_sh = replica_derive_encrypted_vetkd_share_with_delta(
             rep,
             self.signers,
@@ -605,6 +635,18 @@ impl Session<'_> {
         sk: &[u8; 4032],
         rng: &mut R,
     ) -> Result<Contribution, String> {
+        self.prove_bound_dispute(rep, delta_z_packed, sk, rng, None)
+    }
+
+    /// Reproduce the original output even after new slots changed the root.
+    pub fn prove_bound_dispute<R: Rng>(
+        &self,
+        rep: &ReplicaVetKdShare,
+        delta_z_packed: &[u8],
+        sk: &[u8; 4032],
+        rng: &mut R,
+        delivery: Option<(&DeliveryPath, &[u8; 32])>,
+    ) -> Result<Contribution, String> {
         let input = self.share_input()?;
         let id = rep.node_id;
         if !self.signers.contains(&id)
@@ -613,11 +655,11 @@ impl Session<'_> {
         {
             return Err("unselected or mismatched-epoch replica".into());
         }
-        let root_com = rep.public_anchor.anchor_commitment(self.epoch, id)?;
+
         let delta_digest = compute_vetkd_delta_z_digest(delta_z_packed);
         let stmt_ctx = hash("VetKdStmtCtx", &(*input.context, delta_digest))?;
 
-        let (enc_sh, anchor_opening, aux0_com, quot_com, proof) =
+        let (enc_sh, mut anchor_opening, aux0_com, quot_com, proof) =
             replica_prove_dispute_vetkd_share_with_delta(
                 rep,
                 stmt_ctx,
@@ -632,6 +674,21 @@ impl Session<'_> {
                 rng,
             )?;
 
+        let root_com = if let Some((path, _)) = delivery {
+            anchor_opening.slot_merkle_siblings = path.siblings.clone();
+            anchor_opening.slot_index = path.index;
+            anchor_opening.total_slots = path.count;
+            anchor_opening.slots_root = path.root;
+            anchor_opening.verify_against_commitment(
+                self.epoch,
+                id,
+                &path.commitment,
+                self.slot_id,
+            )?;
+            *path.commitment
+        } else {
+            rep.public_anchor.anchor_commitment(self.epoch, id)?
+        };
         let commitments = vec![
             ByteArray::new(root_com),
             ByteArray::new(aux0_com),
@@ -651,6 +708,11 @@ impl Session<'_> {
             anchor_opening,
             delta_z_packed: ByteBuf::from(delta_z_packed.to_vec()),
         };
+        if let Some((_, expected)) = delivery {
+            if *c.claim()?.output_digest != *expected {
+                return Err("VETKD_DISPUTE_OUTPUT_DIGEST_DRIFT".into());
+            }
+        }
         c.signature = sign_threshold_vote(id, "VetKdShare", &self.message(&c)?, sk)?;
         Ok(c)
     }
@@ -847,9 +909,29 @@ fn proved_contributions_recover_client_payload_for_dynamic_committee() {
     // Dispute-proved contribution for `NodeId = 25 > 20` reproduces exact `(U_25, V_25)` and verifies STARK!
     let (_, sk25) = ml_dsa_65::KG::keygen_from_seed(&[25u8; 32]);
     let sk25 = Zeroizing::new(sk25.into_bytes());
+    // A pool rotation can change all paths while a delivery is challengeable.
+    let mut changed = reps[&25].clone();
+    changed.public_anchor.perturb_commitments.remove(&0);
+    changed.public_anchor.pool_v_off_packed.remove(&0);
+    assert_ne!(
+        changed.public_anchor.anchor_commitment(3, 25).unwrap(),
+        *roots[&25]
+    );
+    let path = contributions[2].delivery_path().unwrap();
+    let original = contributions[2].claim().unwrap();
     let proved25 = sess
-        .prove_dispute_contribution(&reps[&25], &delta_z_packed, &sk25, &mut rng)
+        .prove_bound_dispute(
+            &changed,
+            &delta_z_packed,
+            &sk25,
+            &mut rng,
+            Some((&path, &original.output_digest)),
+        )
         .unwrap();
+    assert_eq!(
+        proved25.claim().unwrap().output_digest,
+        original.output_digest
+    );
     assert_eq!(proved25.output, contributions[2].output);
     contributions[2] = proved25;
     let agg_mixed = sess.aggregate(&contributions, &auth, &roots).unwrap();

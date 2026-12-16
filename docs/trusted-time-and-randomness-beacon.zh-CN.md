@@ -228,6 +228,6 @@ sleep 4
 
 遵循 QuantumTrust 如实披露安全边界的原则（公开测试网正式启动时，线上协议、存储 Schema 与签名金库等内部版本号将统一重置为 `1`）：
 
-1. **单机开发模拟器与多机独立授时 + L2 自主驱动边界**：`qtn-core --serve --dev-single-host-direct-sign --dev` 在单台机器上从本地 `genesis_seed` 确定性派生测试密钥；真实抗时钟操纵与门限随机不可预测性依赖部署在独立运维方与多源 NTP/NTS 时钟上的多机 `qtn-validator` + `Argon2id` 隔离金库 `qtn-signer` 集群，并需运行可重启的自主订单驱动守护进程 `qtn-signer --driver` 推进待处理 `StrongBeacon` 与 `PQ-vetKD` 提取（`B12`）。 信标与普通提取共享同一份余量，见[补池步骤](threshold-protocol-21.zh-CN.md#pool-replenish)。
+1. **单机开发模拟器与多机独立授时 + L2 自主驱动边界**：`qtn-core --serve --dev-single-host-direct-sign --dev` 在单台机器上从本地 `genesis_seed` 确定性派生测试密钥；真实抗时钟操纵与门限随机不可预测性依赖部署在独立运维方与多源 NTP/NTS 时钟上的多机 `qtn-validator` + `Argon2id` 隔离金库 `qtn-signer` 集群，并需运行可重启的自主订单驱动守护进程 `qtn-signer --driver` 推进待处理 `StrongBeacon` 与 `PQ-vetKD` 提取（`B12`）。 信标与普通提取共享同一份余量。配置直连后，分布式委员会在余量降至 32 槽时后台准备补池提案，仍需操作员签名提交，见[补池步骤](threshold-protocol-21.zh-CN.md#pool-replenish)。
 2. **委员会离线与长宕机恢复**：若 L2 `PQ-vetKD` 委员会暂时不可达或扰动池槽位耗尽，`FastBeacon` 仍逐块推进、绝不卡停 L1 出块；贡献者不足下限的轮次会清晰记为 `weak = true` 且不覆盖 `latest_strong_beacon`，基于 30 墙钟槽的窗口起点推进机制在恢复后直接衔接当前窗口，不会积压空轮次重放。
 3. **外部独立密码学审计门禁**：无状态种子 `RANDAO` 与 `Module-MP12` `StrongBeacon` 组合安全性证明（含全合法原像集合的 FO-IBE 解密等价性与主动敌手多查询界）、跨洲广域网时钟漂移混沌压测及认证 FIPS 140-3 Level 3 HSM / CCADB 合规仍是主网上线前必须完成的准入门槛。

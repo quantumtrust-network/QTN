@@ -1202,10 +1202,28 @@ pub fn run_offline_perturbation_pool_replenish_mpc<C: TrapdoorMpcChannel>(
     add_slots: usize,
     mpk: &VetKdIbeMasterPublicKeyV3,
     r_share: &[[[u32; MP12_N]; VETKD_M1_MP12]; VETKD_M0_MP12],
-) -> Result<(BTreeMap<u64, Mp12ReplicaPerturbationSlot>, BTreeMap<u64, ByteBuf>), String> {
+    lr_q2_share: &qtn_core::pq_vetkd::SchurShare,
+) -> Result<
+    (
+        BTreeMap<u64, Mp12ReplicaPerturbationSlot>,
+        BTreeMap<u64, ByteBuf>,
+    ),
+    String,
+> {
     let n = ch.member_ids().len();
     if threshold < 2 || threshold > n {
-        return Err(format!("INVALID_VETKD_REPLENISH_THRESHOLD: {threshold} of {n}"));
+        return Err(format!(
+            "INVALID_VETKD_REPLENISH_THRESHOLD: {threshold} of {n}"
+        ));
+    }
+    if add_slots == 0
+        || start_slot_id
+            .checked_add(add_slots as u64)
+            .is_none_or(|end| end > qtn_core::threshold::MASTER_LIMIT)
+        || mpk.threshold != threshold
+        || mpk.num_parties != n
+    {
+        return Err("invalid replenishment range or committee".into());
     }
     let deg = threshold - 1;
     let f_priv = (n - threshold).min((n - 1) / 2);
@@ -1219,8 +1237,7 @@ pub fn run_offline_perturbation_pool_replenish_mpc<C: TrapdoorMpcChannel>(
     }
     let b_ntt_arr: Box<[[NttPolyMp12; VETKD_M1_MP12]; VETKD_K_MP12]> =
         b_ntt.into_boxed_slice().try_into().unwrap();
-    let mut lr_q2 = run_schur_factor_lr_mpc(ch, deg, f_priv, r_share)?;
-    let res = run_offline_perturbation_pool_mpc_from_slot(
+    run_offline_perturbation_pool_mpc_from_slot(
         ch,
         epoch,
         deg,
@@ -1230,14 +1247,8 @@ pub fn run_offline_perturbation_pool_replenish_mpc<C: TrapdoorMpcChannel>(
         &pub_mats.a0_ntt,
         &b_ntt_arr,
         r_share,
-        &lr_q2,
-    );
-    for row in lr_q2.iter_mut() {
-        for p in row.iter_mut() {
-            p.zeroize();
-        }
-    }
-    res
+        lr_q2_share,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1692,7 +1703,8 @@ pub fn finalize_mp12_epoch_from_r_share<C: TrapdoorMpcChannel>(
     let pub_mats = expand_mp12_public_matrices(&mpk.rho_a);
 
     // 1. Distributed `12 x 12` Schur-complement factor `[L_{R, q2}]` MPC + 1-round perturbation pool:
-    let mut lr_q2 = run_schur_factor_lr_mpc(ch, deg, f_priv, &r_share)?;
+    let lr_q2 =
+        qtn_core::pq_vetkd::SecretMatrix(run_schur_factor_lr_mpc(ch, deg, f_priv, &r_share)?);
     let (perturbation_pool, pool_v_off_packed) = run_offline_perturbation_pool_mpc(
         ch,
         epoch,
@@ -1704,12 +1716,6 @@ pub fn finalize_mp12_epoch_from_r_share<C: TrapdoorMpcChannel>(
         &r_share,
         &lr_q2,
     )?;
-    for row in lr_q2.iter_mut() {
-        for p in row.iter_mut() {
-            p.zeroize();
-        }
-    }
-
     // 2. Sample private zero-kernel ternary pad `(s_pad, e_pad, salt_pad)` and compute `(Y_R^{(i)}, Z_R^{(i)})`
     //    matching `VetKdExtractShareAir` (`Y_R = A_0 R^{(i)}`, `Z_R = A_bind R^{(i)} + s_pad A_pad + e_pad`):
     let mut r_i_ntt: Vec<[NttPolyMp12; VETKD_M1_MP12]> =
@@ -1885,6 +1891,8 @@ pub fn finalize_mp12_epoch_from_r_share<C: TrapdoorMpcChannel>(
         epoch,
         mpk: mpk.clone(),
         r_trap_share: r_share,
+        lr_q2_share: Some(lr_q2),
+        r_trap_ntt: Default::default(),
         s_pad,
         e_pad,
         salt_pad,
@@ -2648,6 +2656,91 @@ mod tests {
         assert_eq!(
             client_decrypt_with_vetkd_share(&mpk3, &tsk, &ct_epoch1, &agg3).unwrap(),
             b"dealerless-mp12-reshare-payload"
+        );
+    }
+
+    #[test]
+    fn cached_epoch_factor_refills_after_vault_reload() {
+        use qtn_core::pq_vetkd::{
+            replica_vetkd_share_from_vault_bytes, replica_vetkd_share_to_vault_bytes, SecretMatrix,
+        };
+        let mut rng = ChaCha20Rng::seed_from_u64(876);
+        let ids = [3, 9, 14, 23, 31];
+        let keys = make_peer_identities(&ids, &mut rng);
+        let (master, reps) = run_distributed_mp12_trapdoor_dkg_aead(
+            "refill",
+            1,
+            3,
+            1,
+            [91; 32],
+            &keys,
+            &BTreeMap::new(),
+            &mut rng,
+        )
+        .unwrap();
+        let mut reloaded = BTreeMap::new();
+        for (&id, rep) in &reps {
+            let raw = replica_vetkd_share_to_vault_bytes(rep);
+            let decoded =
+                replica_vetkd_share_from_vault_bytes(id, 1, &master, &raw, rep.prf_book.clone())
+                    .unwrap();
+            assert!(rep.lr_q2_share.as_deref() == decoded.lr_q2_share.as_deref());
+            reloaded.insert(id, decoded);
+        }
+        let mut timings = Vec::new();
+        for cached in [false, true] {
+            let eps = build_scoped_aead_endpoints(
+                "refill",
+                1,
+                [92 + u8::from(cached); 32],
+                &keys,
+                &mut rng,
+            )
+            .unwrap();
+            let start = std::time::Instant::now();
+            let outputs = std::thread::scope(|scope| {
+                let mut handles = vec![];
+                for (id, mut ep) in eps {
+                    let r = &reloaded[&id];
+                    let mpk = &master;
+                    handles.push(scope.spawn(move || {
+                        let fresh;
+                        let lr = if cached {
+                            r.lr_q2_share.as_deref().unwrap()
+                        } else {
+                            fresh = SecretMatrix(
+                                run_schur_factor_lr_mpc(&mut ep, 2, 2, &r.r_trap_share).unwrap(),
+                            );
+                            &*fresh
+                        };
+                        let (slots, public) = run_offline_perturbation_pool_replenish_mpc(
+                            &mut ep,
+                            1,
+                            3,
+                            1,
+                            1,
+                            mpk,
+                            &r.r_trap_share,
+                            lr,
+                        )
+                        .unwrap();
+                        assert_eq!(slots[&1].v_off_packed, public[&1].as_slice());
+                        public
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap())
+                    .collect::<Vec<_>>()
+            });
+            timings.push(start.elapsed());
+            assert!(outputs.windows(2).all(|w| w[0] == w[1]));
+        }
+        eprintln!(
+            "3-of-5 one slot cold={:?} cached={:?} speedup={:.2}x",
+            timings[0],
+            timings[1],
+            timings[0].as_secs_f64() / timings[1].as_secs_f64()
         );
     }
 

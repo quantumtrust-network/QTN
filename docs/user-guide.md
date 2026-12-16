@@ -53,7 +53,7 @@ python3 -B scripts/e2e_acme_client.py
 The build produces five standalone executables:
 - `./target/release/qtn-core` — single-host PoS-BFT simulator, ACME v2 / C2SP MTC gateway, Chain RPC, and isolated local replica cluster
 - `./target/release/qtn-validator` — multi-host Commonware `simplex` L1 BFT validator with four-pillar `QtnStorageEngine`
-- `./target/release/qtn-signer` — isolated L2 threshold `ML-DSA-65` & `PQ-vetKD` signer (`--init-vault`, `--ceremony`, `--endorse-genesis`, `--worker`)
+- `./target/release/qtn-signer` — isolated L2 threshold `ML-DSA-65` & `PQ-vetKD` signer (`--init-vault`, `--ceremony`, `--endorse-genesis`, `--worker`). Reprovision prior development vaults and state snapshots on upgrade. Never transplant an old WAL into a new vault.
 - `./target/release/qtn-gateway` — stateless horizontal HTTP / RPC / C2SP tile edge proxy
 - `./target/release/qtn-cli` — zero-runtime-dependency user & developer CLI (strictly zero `commonware-*` dependencies)
 

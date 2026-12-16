@@ -63,7 +63,7 @@ fn select_holders(
     Ok(live)
 }
 
-fn close_quorum(
+pub(super) fn close_quorum(
     replies: Vec<(u32, Reply)>,
     threshold: usize,
     valid: impl Fn(u32, &Id, &[u8]) -> bool,

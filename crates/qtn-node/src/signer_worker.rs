@@ -10,7 +10,7 @@ use crate::{
 use commonware_storage::Context;
 use qtn_core::{
     chain_kernel::QueuedThresholdSyscall as Call,
-    mp12_mpc::{InteractiveObliviousSampleG, ObliviousSampleGStepOut, VetKdSampleGRoundMsg},
+    mp12_mpc::{InteractiveObliviousSampleG, VetKdSampleGRoundMsg},
     pq_vetkd::{
         compute_vetkd_delta_z_digest,
         protocol::{Contribution, Session},
@@ -106,14 +106,16 @@ impl<E: Context> IsolatedSignerVault<E> {
     }
     /// Step 1 of Oblivious Active-Secure `SampleG` (`R2-VK-01`, `V03`, `V09`): verifies L1
     /// `VetKdDecision`, atomically records `derivation_frame(d)` in the `128 B` `fixed::Journal`
-    /// WAL BEFORE touching the secret perturbation slot, and returns the ML-DSA-65 signed Round 0
+    /// WAL before opening the slot. Return the initial Mesh or signed relay
     /// message alongside the live [`InteractiveObliviousSampleG`] state machine.
-    pub async fn vetkd_sample_g_begin(
+    pub(crate) async fn vetkd_sample_g_begin(
         &mut self,
-        auth: VerifiedOrder,
+        auth: &VerifiedOrder,
         mpk: &PqVetKdMasterPublicKey,
+        direct: bool,
+        prepared: Option<qtn_core::mp12_mpc::PreparedSampleG>,
     ) -> Result<(InteractiveObliviousSampleG, u64, u64, VetKdSampleGRoundMsg), String> {
-        let key = self.pin(&auth, "VetKdSampleGBegin").await?;
+        let key = self.pin(auth, "VetKdSampleGBegin").await?;
         let call = auth.call()?;
         let Call::VetKdDerive {
             enforced_scope,
@@ -163,42 +165,33 @@ impl<E: Context> IsolatedSignerVault<E> {
                 .map_err(|_| "invalid L1 member auth_pk len".to_string())?;
             peer_auth_pks.insert(sid, pk_arr);
         }
-        self.record_authorized(derivation_frame(d)?).await?;
+        let frame = derivation_frame(d)?;
+        self.record_authorized(frame).await?;
+        self.open_reserved_slot(&rep, &frame)?;
         auth.call()?;
-        let (state, round0_msg) = InteractiveObliviousSampleG::start(
+        let (state, round0_msg) = InteractiveObliviousSampleG::start_prepared(
             &rep,
             &d.signers,
             d.session_id,
             d.slot_id,
             enforced_scope,
             identity,
-            Some(*key.raw_sk_bytes()),
-            Some(peer_auth_pks),
+            (!direct).then(|| *key.raw_sk_bytes()),
+            (!direct).then_some(peer_auth_pks),
+            prepared,
         )?;
         Ok((state, d.session_id, d.slot_id, round0_msg))
     }
 
-    /// Advances an active Oblivious Active-Secure `SampleG` session by one round (`R2-VK-01`, `V03`).
-    pub async fn vetkd_sample_g_step(
-        &mut self,
-        auth: VerifiedOrder,
-        state: &mut InteractiveObliviousSampleG,
-        incoming: Vec<VetKdSampleGRoundMsg>,
-    ) -> Result<ObliviousSampleGStepOut, String> {
-        let _key = self.pin(&auth, "VetKdSampleGStep").await?;
-        auth.call()?;
-        state.step(incoming)
-    }
-
     /// Optimistic (`0`-STARK, `< 1.5 ms`) encrypted share derivation after Oblivious `SampleG` (`VK-06`, `V02`).
-    pub async fn derive_once(
+    pub(crate) async fn derive_once(
         &mut self,
-        auth: VerifiedOrder,
+        auth: &VerifiedOrder,
         mpk: &PqVetKdMasterPublicKey,
         delta_z_packed: &[u8],
         ready_binding: Option<([u8; 32], [u8; 32])>,
     ) -> Result<Contribution, String> {
-        let key = self.pin(&auth, "Derive").await?;
+        let key = self.pin(auth, "DeriveAndWitness").await?;
         let call = auth.call()?;
         let Call::VetKdDerive {
             enforced_scope,
@@ -256,6 +249,7 @@ impl<E: Context> IsolatedSignerVault<E> {
         };
         session.check_local_roots(&rep, &auth.state.pairwise_seed_commitments)?;
         auth.call()?;
+        self.open_reserved_slot(&rep, &frame)?;
         let contrib = session.contribute(&rep, delta_z_packed, key.raw_sk_bytes())?;
         let claim = contrib.claim()?;
         // `V02`: Persist `(decision, epoch, session_id, slot_id, delta_z_digest, transcript_digest, output_digest)`
@@ -268,8 +262,14 @@ impl<E: Context> IsolatedSignerVault<E> {
             delta_z_digest: serde_bytes::ByteArray::new(delta_z_digest),
             transcript_digest: serde_bytes::ByteArray::new(transcript_digest),
             output_digest: claim.output_digest,
+            path: Some(contrib.delivery_path()?),
+            retain_through: e
+                .attempt_deadline
+                .saturating_add(qtn_core::threshold_history::VETKD_DISPUTE_CHALLENGE_WINDOW_BLOCKS)
+                .saturating_add(qtn_core::threshold_history::VETKD_DISPUTE_RESPONSE_WINDOW_BLOCKS),
         })
         .await?;
+        auth.call()?;
         Ok(contrib)
     }
 
@@ -339,11 +339,16 @@ impl<E: Context> IsolatedSignerVault<E> {
         };
         session.check_local_roots(&rep, &auth.state.pairwise_seed_commitments)?;
         auth.call()?;
-        let contrib = session.prove_dispute_contribution(
+        self.open_reserved_slot(&rep, &frame)?;
+        let contrib = session.prove_bound_dispute(
             &rep,
             delta_z_packed,
             key.raw_sk_bytes(),
             &mut os_seeded_rng(),
+            Some((
+                binding.path.as_ref().ok_or("missing delivery path")?,
+                &binding.output_digest,
+            )),
         )?;
         let claim = contrib.claim()?;
         if claim.output_digest != binding.output_digest {
@@ -405,11 +410,16 @@ impl<E: Context> IsolatedSignerVault<E> {
             tpk: &input.tpk,
             versions: pair_versions,
         };
-        let contrib = session.prove_dispute_contribution(
+        self.open_reserved_slot(&rep, &frame)?;
+        let contrib = session.prove_bound_dispute(
             &rep,
             delta_z_packed,
             key.raw_sk_bytes(),
             &mut os_seeded_rng(),
+            Some((
+                binding.path.as_ref().ok_or("missing delivery path")?,
+                &binding.output_digest,
+            )),
         )?;
         let claim = contrib.claim()?;
         if claim.output_digest != binding.output_digest {
@@ -641,7 +651,7 @@ fn derivation_frame(d: &VetKdDecision) -> Result<ConsumedNonceFrame, String> {
         epoch: d.attempt.exec_epoch,
         primary_id: d.session_id,
         sub_slot: d.use_index.try_into().map_err(|_| "invalid use index")?,
-        bitmap: 0,
+        bitmap: u32::try_from(d.slot_id).map_err(|_| "vetKD slot_id overflow")?,
         key_id: *c.key_id,
         request_digest: *c.request_digest,
         binding_digest: hash("VetKdDecision", d)?,
@@ -1165,7 +1175,7 @@ impl<E: Context> IsolatedSignerVault<E> {
         mpk: &PqVetKdMasterPublicKey,
         shares: &[Contribution],
     ) -> Result<VetKdAggregatedReceipt, String> {
-        let key = self.pin(&auth, "WitnessDerivation").await?;
+        let key = self.pin(&auth, "DeriveAndWitness").await?;
         let call = auth.call()?;
         let Call::VetKdDerive {
             enforced_scope,

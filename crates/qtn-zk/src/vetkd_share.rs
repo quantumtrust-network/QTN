@@ -8,7 +8,7 @@
 //!   active permutations), completely eliminating the legacy `131` main-trace one-hot boolean
 //!   columns and `52`-bit `Q_C` multi-limb trace.
 //! - **`134.4`-bit quantum / `148.0`-bit classical Core-SVP Module-MP12 rank** (`k = 6, m_0 = 12,
-//!   b = 64, ell = 5`, `m_1 = 30, sk = 42` polynomials) + `153.7`-bit quantum Core-SVP (`k_tpk = 7`)
+//!   b = 64, ell = 5`, `m_1 = 30, sk = 42` polynomials) + `179.1`-bit quantum Core-SVP (`k_tpk = 8`)
 //!   transport Ring-LWE homomorphic blinding (`Delta_tpk = 1536`) and zero-kernel `12 x 12`
 //!   invertible `[A_0; A_bind]` trapdoor commitment.
 //! - **Zero `9-of-13` or `NodeId <= 13` hardcoding**: parameterized over arbitrary dynamic
@@ -159,7 +159,7 @@ const PI_TARGET: usize = 64; // 10
 const PI_STEP_SPLITS: usize = 74; // 7 * 30 = 210 (`[a48, b_g1, b_g3, a16, a8, b_fused, b_quot]`)
 const PI_FOLD_SPLITS: usize = PI_STEP_SPLITS + 7 * 30; // 85 * 30 = 2550 (`284..2834`)
 const PI_A_LO_POWERS: usize = PI_FOLD_SPLITS + NUM_FOLD_GROUPS * 30; // 48 * 15 = 720 (`a^0 .. a^47`)
-const PI_A_FULL_POWERS: usize = PI_A_LO_POWERS + 48 * 15; // 8 * 30 = 240 (`a^0 .. a^7`)
+const PI_A_FULL_POWERS: usize = PI_A_LO_POWERS + 48 * 15; // 8 * 30 = 240 (`a^0 .. a^8`)
 const PI_FUSED_P_POWERS: usize = PI_A_FULL_POWERS + 8 * 30; // 8 * 30 = 240 (`(-mu) * a^{0..7}`)
 const PI_FUSED_YLO_POWERS: usize = PI_FUSED_P_POWERS + 8 * 30; // 8 * 15 = 120 (`w_ylo * a^{0..7}`)
 const PI_FUSED_YHI_POWERS: usize = PI_FUSED_YLO_POWERS + 8 * 15; // 8 * 15 = 120 (`w_yhi * a^{0..7}`)
@@ -602,7 +602,7 @@ pub struct VetKdExtractStatementV3<'a> {
     pub a0_polys: &'a [[[u32; 256]; VETKD_M0_MP12]; VETKD_K_MP12],
     /// Public zero-kernel binding rows `A_bind ∈ R_Q^{6 x 12}` (`[A_0; A_bind]` invertible in `R_Q^{12 x 12}`).
     pub a_bind_polys: &'a [[[u32; 256]; VETKD_M0_MP12]; VETKD_BIND_ROWS_MP12],
-    /// Public zero-kernel MLWE pad matrix `A_pad ∈ R_Q^{7 x 30}`.
+    /// Public zero-kernel MLWE pad matrix `A_pad ∈ R_Q^{8 x 30}`.
     pub a_pad_polys: &'a [[[u32; 256]; VETKD_M1_MP12]; VETKD_K_TPK],
     /// Replica `i`'s public epoch trapdoor image `Y_R^{(i)} = A_0 R^{(i)} mod Q ∈ R_Q^{6 x 30}`.
     pub yr_polys: &'a [[[u32; 256]; VETKD_M1_MP12]; VETKD_K_MP12],
@@ -610,11 +610,11 @@ pub struct VetKdExtractStatementV3<'a> {
     pub zr_polys: &'a [[[u32; 256]; VETKD_M1_MP12]; VETKD_BIND_ROWS_MP12],
     /// Public deterministic `SampleG` preimage `z ∈ R_Q^{30}` (`z_signed mod Q_MP12`).
     pub z_polys: &'a [[u32; 256]; VETKD_M1_MP12],
-    /// Ephemeral transport public key `A_tpk ∈ R_Q^{7 x 7}`.
+    /// Ephemeral transport public key `A_tpk ∈ R_Q^{8 x 8}`.
     pub a_tpk_polys: &'a [[[u32; 256]; VETKD_K_TPK]; VETKD_K_TPK],
-    /// Ephemeral transport public key `B_tpk ∈ R_Q^{7 x 84}`.
+    /// Ephemeral transport public key `B_tpk ∈ R_Q^{8 x 84}`.
     pub b_tpk_polys: &'a [[[u32; 256]; VETKD_TPK_COLS]; VETKD_K_TPK],
-    /// Replica `i`'s emitted encrypted share `U_i ∈ R_Q^7`.
+    /// Replica `i`'s emitted encrypted share `U_i ∈ R_Q^8`.
     pub u_ct_polys: &'a [[u32; 256]; VETKD_K_TPK],
     /// Replica `i`'s emitted encrypted share `V_i ∈ R_Q^{84}`.
     pub v_ct_polys: &'a [[u32; 256]; VETKD_TPK_COLS],
@@ -630,12 +630,12 @@ pub struct VetKdExtractStatementV3<'a> {
 
 /// Private witness for [`VetKdExtractShareAir`] (zeroized on drop via caller or [`Zeroize`]).
 pub struct VetKdExtractWitnessV3<'a> {
-    /// `222` ternary polynomials `(S_pad[:, 0..7], E_pad[:, 0..30])` packed via [`pack_pad_trit_polys_canonical`].
+    /// `228` ternary polynomials `(S_pad[:, 0..8], E_pad[:, 0..30])` packed via [`pack_pad_trit_polys_canonical`].
     pub pad_trit_polys: &'a [[i8; 256]; VETKD_MP12_PAD_POLYS],
     pub salt_pad: &'a [u8; 32],
-    /// `7` ternary polynomials `r_i ∈ R_{{-1,0,1}}^7`.
+    /// `8` ternary polynomials `r_i ∈ R_{{-1,0,1}}^8`.
     pub r_tpk_polys: &'a [[i8; 256]; VETKD_K_TPK],
-    /// `7` ternary polynomials `e_U ∈ R_{{-1,0,1}}^7`.
+    /// `8` ternary polynomials `e_U ∈ R_{{-1,0,1}}^8`.
     pub e_u_polys: &'a [[i8; 256]; VETKD_K_TPK],
     /// `84` ternary polynomials `e_V ∈ R_{{-1,0,1}}^{84}` (natural column order `0..84`).
     pub e_v_polys: &'a [[i8; 256]; VETKD_TPK_COLS],
@@ -648,7 +648,7 @@ pub struct VetKdExtractWitnessV3<'a> {
     pub salt_quot: &'a [u8; 32],
 }
 
-/// Packs `(S_pad ∈ R^{6 x 7}, E_pad ∈ R^{6 x 30})` into the canonical `222`-polynomial column-major
+/// Packs `(S_pad ∈ R^{6 x 8}, E_pad ∈ R^{6 x 30})` into the canonical `228`-polynomial column-major
 /// trace absorption order so each `6`-row column bridges cleanly by `gamma`.
 pub fn pack_pad_trit_polys_canonical(
     s_pad: &[[[i8; 256]; VETKD_K_TPK]; VETKD_BIND_ROWS_MP12],
@@ -753,7 +753,7 @@ pub fn derive_extract_alpha(stmt: &VetKdExtractStatementV3<'_>, gamma: Fq5Mp12) 
     sample_fq5_nonzero(&mut fs)
 }
 
-/// Pre-reduces `H_pad[p](X) = sum_{n=0..29} A_pad[p][n](X) * z[n](X) mod (X^256 + 1, Q_MP12)` (`7` polys),
+/// Pre-reduces `H_pad[p](X) = sum_{n=0..29} A_pad[p][n](X) * z[n](X) mod (X^256 + 1, Q_MP12)` (`8` polys),
 /// `(Y_R * z)[row](X)` (`6` polys), and `(Z_R * z)[row](X)` (`6` polys) using 512-point cyclic NTTs.
 struct PreReducedPublicPolys {
     h_pad: [[u32; 256]; VETKD_K_TPK],
@@ -843,7 +843,7 @@ pub fn compute_mp12_fq5_combined_quotient_ntt512(
             }
         };
 
-    // 1. `r_tpk[0..7]` against `A_tpk` (`gp[90..97]`) and `B_tpk` (`gp[97..121]` & `gp[3n+1], gp[3n+2]`).
+    // 1. `r_tpk[0..8]` against `A_tpk` (`gp[90..98]`) and `B_tpk` (`gp[98..122]` & `gp[3n+1], gp[3n+2]`).
     for l in 0..VETKD_K_TPK {
         let r_ntt = trit_to_modq(&wit.r_tpk_polys[l]);
         let mut folded_b = Box::new([[0u128; 256]; 5]);
@@ -1403,7 +1403,7 @@ fn build_row_schedule() -> [RowKind; VETKD_EXTRACT_ROWS] {
         *r += 1;
     };
 
-    // Block 0 (`C_pad`: `37` `g1`-bridged groups of `6` ternary polynomials = `222` polys)
+    // Block 0 (`C_pad`: `38` `g1`-bridged groups of `6` ternary polynomials = `228` polys)
     sched[r] = RowKind::Hdr(0);
     r += 1;
     for _ in 0..(VETKD_K_TPK + VETKD_M1_MP12) {

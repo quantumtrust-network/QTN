@@ -53,7 +53,7 @@ python3 -B scripts/e2e_acme_client.py
 编译完成后将产出 5 个独立可执行文件：
 - `./target/release/qtn-core` — 单机 PoS-BFT 模拟器、ACME v2 / C2SP MTC 网关、Chain RPC 与本地隔离副本集群
 - `./target/release/qtn-validator` — 多主机 Commonware `simplex` L1 BFT 验证者节点（搭载四支柱 `QtnStorageEngine`）
-- `./target/release/qtn-signer` — 独立隔离 L2 门限 `ML-DSA-65` 与 `PQ-vetKD` 签名节点（`--init-vault`、`--ceremony`、`--endorse-genesis`、`--worker`）
+- `./target/release/qtn-signer` — 独立隔离 L2 门限 `ML-DSA-65` 与 `PQ-vetKD` 签名节点（`--init-vault`、`--ceremony`、`--endorse-genesis`、`--worker`）。升级时需重新配置旧开发版金库和状态快照，切勿将旧 WAL 搬到新金库。
 - `./target/release/qtn-gateway` — 无状态水平扩展 HTTP / RPC / C2SP 静态瓦片边缘代理
 - `./target/release/qtn-cli` — 零外部运行时依赖的用户与开发者命令行工具（严格零 `commonware-*` 依赖）
 

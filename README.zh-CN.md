@@ -17,7 +17,7 @@ QuantumTrust Network 是开源的后量子证书颁发与机密密钥派生区�
 
 ---
 
-> 多机部署为 ICA 和根分别启动 `qtn-signer --driver --issuer-jobs`，单独运行 vetKD 与 StrongBeacon 驱动器。[签发任务和补池说明](docs/threshold-protocol-21.zh-CN.md#issuer-driver)列出输入与恢复步骤。MTC 可通过 [`--save-evidence` 和 `--evidence`](docs/merkle-tree-certificates.zh-CN.md) 导出并离线验证。
+> 多机部署为 ICA 和根分别启动 `qtn-signer --driver --issuer-jobs`，单独运行 vetKD 与 StrongBeacon 驱动器。为每个持份者配置 `mpc_peers` 以启用直连采样。升级时需重新配置旧开发版金库。[签发任务和补池说明](docs/threshold-protocol-21.zh-CN.md#issuer-driver)列出输入与恢复步骤。MTC 可通过 [`--save-evidence` 和 `--evidence`](docs/merkle-tree-certificates.zh-CN.md) 导出并离线验证。
 
 ## 为什么需要 QuantumTrust？
 

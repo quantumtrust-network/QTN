@@ -986,6 +986,14 @@ fn exchange(workers: &mut Workers, ids: &[u32], job: &Job) -> Result<Vec<(u32, R
     let mesh = matches!(
         job,
         Job::Prepare { .. }
+            | Job::CloseVetKd { .. }
+            | Job::PrepareSampleG { .. }
+            | Job::Refill { .. }
+            | Job::RunVetKdSampleG { .. }
+            | Job::ApproveDerivation { .. }
+            | Job::WitnessBegin { .. }
+            | Job::WitnessPart { .. }
+            | Job::WitnessFinish { .. }
             | Job::Signing {
                 step: worker_rpc::SigningStep::Evaluate | worker_rpc::SigningStep::Release { .. },
                 ..
@@ -1010,6 +1018,7 @@ fn exchange(workers: &mut Workers, ids: &[u32], job: &Job) -> Result<Vec<(u32, R
         let until = Instant::now()
             + Duration::from_secs(match job {
                 Job::Status | Job::Discard => 3,
+                Job::RunVetKdSampleG { .. } => 75,
                 Job::Signing {
                     step: worker_rpc::SigningStep::Close,
                     ..
@@ -1060,6 +1069,7 @@ fn exchange(workers: &mut Workers, ids: &[u32], job: &Job) -> Result<Vec<(u32, R
             && !matches!(
                 job,
                 Job::ApproveDerivation { .. }
+                    | Job::RunVetKdSampleG { .. }
                     | Job::CloseVetKd { .. }
                     | Job::Signing {
                         step: worker_rpc::SigningStep::Evaluate,
@@ -1073,17 +1083,151 @@ fn exchange(workers: &mut Workers, ids: &[u32], job: &Job) -> Result<Vec<(u32, R
     Ok(replies)
 }
 
+#[derive(Default)]
+struct VetKdHealth {
+    excluded: BTreeMap<u32, Instant>,
+    preparing: Vec<(u32, u32)>,
+    prepared: Option<Id>,
+    next_prepare: Option<Instant>,
+}
+
+impl VetKdHealth {
+    fn precompute(&mut self, workers: &mut Workers, threshold: usize) {
+        if threshold < 5
+            || threshold % 2 == 0
+            || workers.len() < threshold
+            || self.next_prepare.is_some_and(|t| Instant::now() < t)
+        {
+            return;
+        }
+        let mut ids = self.candidates(workers.keys().copied(), threshold, 0);
+        ids.truncate(threshold);
+        ids.sort_unstable();
+        let group: Vec<_> = ids
+            .iter()
+            .map(|&id| (id, workers[&id].child.id()))
+            .collect();
+        if group != self.preparing {
+            if !self.preparing.is_empty() {
+                let old: Vec<_> = self
+                    .preparing
+                    .iter()
+                    .map(|x| x.0)
+                    .filter(|id| workers.contains_key(id))
+                    .collect();
+                let _ = exchange(workers, &old, &Job::PrepareSampleG { signers: vec![] });
+            }
+            self.preparing = group;
+            self.prepared = None;
+        }
+        if self.prepared.is_some() {
+            return;
+        }
+        self.next_prepare = Some(Instant::now() + Duration::from_secs(1));
+        let result = exchange(
+            workers,
+            &ids,
+            &Job::PrepareSampleG {
+                signers: ids.clone(),
+            },
+        )
+        .and_then(|replies| {
+            let mut agreed = None;
+            let mut complete = true;
+            for (_, reply) in replies {
+                match reply {
+                    Reply::SampleGPreparation { prepared: Some(d) } => {
+                        if *agreed.get_or_insert(d) != d {
+                            return Err("preparation transcript mismatch".into());
+                        }
+                    }
+                    Reply::SampleGPreparation { prepared: None } => complete = false,
+                    Reply::Refused { reason } => return Err(reason),
+                    _ => return Err("unexpected SampleG preparation status".into()),
+                }
+            }
+            Ok(agreed.filter(|_| complete))
+        });
+        match result {
+            Ok(ready) => self.prepared = ready,
+            Err(e) => {
+                eprintln!("[driver] online SampleG fallback, preparation failed: {e}");
+                let _ = exchange(workers, &ids, &Job::PrepareSampleG { signers: vec![] });
+                self.preparing.clear();
+                self.next_prepare = Some(Instant::now() + Duration::from_secs(30));
+            }
+        }
+    }
+
+    fn exclude(&mut self, id: u32) {
+        self.excluded
+            .insert(id, Instant::now() + Duration::from_secs(20));
+    }
+
+    fn candidates(
+        &mut self,
+        ids: impl Iterator<Item = u32>,
+        threshold: usize,
+        attempt: usize,
+    ) -> Vec<u32> {
+        self.excluded.retain(|_, until| *until > Instant::now());
+        let (mut live, mut cooling): (Vec<_>, Vec<_>) =
+            ids.partition(|id| !self.excluded.contains_key(id));
+        cooling.sort_by_key(|id| self.excluded[id]);
+        live.extend(cooling.drain(..threshold.saturating_sub(live.len()).min(cooling.len())));
+        if !live.is_empty() {
+            let n = live.len();
+            let start = (attempt % n) * n.saturating_sub(threshold).max(1) % n;
+            live.rotate_left(start);
+        }
+        live.extend(cooling);
+        live
+    }
+
+    fn observe(&mut self, ids: &[u32], replies: &[(u32, Reply)]) {
+        // A disconnected peer often causes every other participant to abort.
+        // Keep peer reports local. A single reporter cannot eject a healthy peer.
+        let mut reports = BTreeMap::new();
+        let mut refused = Vec::new();
+        for &id in ids {
+            match replies.iter().find(|r| r.0 == id).map(|r| &r.1) {
+                None => self.exclude(id),
+                Some(Reply::Refused { reason }) => {
+                    refused.push(id);
+                    if let Some(peer) = reason
+                        .strip_prefix("mpc peer ")
+                        .and_then(|s| s.split_once(':'))
+                        .and_then(|(s, _)| s.trim_matches(['[', ']']).parse::<u32>().ok())
+                    {
+                        if id != peer && ids.contains(&peer) {
+                            *reports.entry(peer).or_insert(0usize) += 1;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (id, count) in reports {
+            if count > (ids.len() - 1) / 2 {
+                self.exclude(id)
+            }
+        }
+        if refused.len() <= (ids.len() - 1) / 2 {
+            for id in refused {
+                self.exclude(id);
+            }
+        }
+    }
+}
+
 fn approve_derivation(
     workers: &mut Workers,
+    health: &mut VetKdHealth,
     call_id: u64,
     threshold: usize,
     offset: usize,
 ) -> Result<Action, String> {
-    let mut candidates: Vec<_> = workers.keys().copied().collect();
-    if !candidates.is_empty() {
-        let start = offset % candidates.len();
-        candidates.rotate_left(start);
-    }
+    let mut candidates = health.candidates(workers.keys().copied(), threshold, offset);
     while candidates.len() >= threshold {
         let mut signers = candidates[..threshold].to_vec();
         signers.sort_unstable();
@@ -1091,8 +1235,7 @@ fn approve_derivation(
             call_id,
             signers: signers.clone(),
         };
-        let mut votes = BTreeMap::new();
-        let mut agreed = None;
+        let mut by_digest = BTreeMap::<Id, BTreeMap<_, _>>::new();
         for (id, reply) in exchange(workers, &signers, &job)? {
             if let Reply::Vote {
                 node,
@@ -1100,9 +1243,29 @@ fn approve_derivation(
                 signature,
             } = reply
             {
-                if node == id && *agreed.get_or_insert(digest) == digest {
-                    votes.insert(id, signature);
+                if node == id
+                    && workers[&id].auth.as_ref().is_none_or(|pk| {
+                        qtn_core::p2p_node::verify_threshold_vote(
+                            id,
+                            "AuthorizeVetKdAttempt",
+                            &digest,
+                            &signature,
+                            pk,
+                        )
+                        .is_ok()
+                    })
+                {
+                    by_digest.entry(digest).or_default().insert(id, signature);
                 }
+            }
+        }
+        let votes = by_digest
+            .into_values()
+            .max_by_key(|g| g.len())
+            .unwrap_or_default();
+        for &id in &signers {
+            if !votes.contains_key(&id) {
+                health.exclude(id);
             }
         }
         if votes.len() == threshold {
@@ -1117,26 +1280,60 @@ fn approve_derivation(
 
 fn derive_receipt(
     workers: &mut Workers,
+    health: &mut VetKdHealth,
     signers: &[u32],
     call_id: u64,
     decision: Id,
 ) -> Result<Action, String> {
     let start = Instant::now();
-    let mut rounds = 0usize;
-    let (shares, _) = worker_rpc::drive_vetkd_rounds(call_id, decision, |job| {
-        rounds += usize::from(matches!(job, Job::VetKdSampleGStep { .. }));
-        exchange(workers, signers, job)
-    })?;
+    let direct = signers.iter().all(|id| workers[id].auth.is_some()) && signers.len() >= 3;
+    let shares = if direct {
+        let prepared = if health
+            .preparing
+            .iter()
+            .copied()
+            .eq(signers.iter().map(|&id| (id, workers[&id].child.id())))
+        {
+            health.prepared.take()
+        } else {
+            None
+        };
+        let replies = exchange(
+            workers,
+            signers,
+            &Job::RunVetKdSampleG {
+                call_id,
+                decision,
+                prepared,
+            },
+        )?;
+        health.observe(signers, &replies);
+        if !replies.iter().map(|r| r.0).eq(signers.iter().copied()) {
+            return Err("missing SampleG worker".into());
+        }
+        replies
+            .into_iter()
+            .map(|(id, r)| match r {
+                Reply::Share { contribution } if contribution.node == id => Ok(contribution),
+                Reply::Refused { reason } => Err(format!("worker {id}: {reason}")),
+                _ => Err("invalid mesh contribution".into()),
+            })
+            .collect::<Result<Vec<_>, String>>()?
+    } else {
+        // Standalone pipe fixtures do not have a pinned mesh roster.
+        worker_rpc::drive_vetkd_rounds(call_id, decision, |job| {
+            let replies = exchange(workers, signers, job)?;
+            health.observe(signers, &replies);
+            Ok(replies)
+        })?
+        .0
+    };
     let mut combined: Option<VetKdAggregatedReceipt> = None;
-    for (id, reply) in exchange(
-        workers,
-        signers,
-        &Job::Witness {
-            call_id,
-            decision,
-            shares,
-        },
-    )? {
+    for (id, reply) in worker_rpc::stream_witness(call_id, decision, &shares, |job| {
+        let replies = exchange(workers, signers, job)?;
+        health.observe(signers, &replies);
+        Ok(replies)
+    })? {
         let Reply::Witness { receipt } = reply else {
             return Err(format!("witness {id} refused"));
         };
@@ -1156,7 +1353,7 @@ fn derive_receipt(
         }
     }
     eprintln!(
-        "[driver] call={call_id} rounds={rounds} workers={} derive_and_witness_ms={}",
+        "[driver] call={call_id} direct_mesh={direct} workers={} derive_and_witness_ms={}",
         signers.len(),
         start.elapsed().as_millis()
     );
@@ -1172,20 +1369,21 @@ fn close_attempt(
     threshold: usize,
 ) -> Result<Action, String> {
     let ids: Vec<_> = workers.keys().copied().collect();
-    let mut votes = BTreeMap::new();
-    for (id, r) in exchange(workers, &ids, &Job::CloseVetKd { call_id, decision })? {
-        if let Reply::Vote {
-            node, signature, ..
-        } = r
-        {
-            if node == id {
-                votes.insert(id, signature);
-            }
-        }
-    }
-    if votes.len() < threshold {
-        return Err("no close quorum".into());
-    }
+    let replies = exchange(workers, &ids, &Job::CloseVetKd { call_id, decision })?;
+    let votes = issuer::close_quorum(replies, threshold, |node, digest, sig| {
+        workers.get(&node).is_some_and(|w| {
+            w.auth.as_ref().is_none_or(|key| {
+                qtn_core::p2p_node::verify_threshold_vote(
+                    node,
+                    "CloseThresholdAttempt",
+                    digest,
+                    sig,
+                    key,
+                )
+                .is_ok()
+            })
+        })
+    })?;
     Ok(Action::CloseThresholdAttempt { votes })
 }
 
@@ -1201,6 +1399,7 @@ fn save_driver_command(path: &std::path::Path, bytes: &[u8]) -> Result<(), Strin
 
 fn pending_command(
     workers: &mut Workers,
+    health: &mut VetKdHealth,
     path: &std::path::Path,
     call_id: u64,
     threshold: usize,
@@ -1228,17 +1427,26 @@ fn pending_command(
         } else {
             let signers: Vec<u32> = serde_json::from_value(order["active_signers"].clone())
                 .map_err(|e| e.to_string())?;
-            if signers.len() != threshold
-                || signers.windows(2).any(|x| x[0] >= x[1])
-                || signers.iter().any(|i| !workers.contains_key(i))
-            {
+            if signers.len() != threshold || signers.windows(2).any(|x| x[0] >= x[1]) {
                 return Err("missing assigned workers".into());
             }
             save_driver_command(path, &[])?;
-            derive_receipt(workers, &signers, call_id, decision)?
+            let missing: Vec<_> = signers
+                .iter()
+                .copied()
+                .filter(|i| !workers.contains_key(i))
+                .collect();
+            if !missing.is_empty() {
+                for id in missing {
+                    health.exclude(id);
+                }
+                close_attempt(workers, call_id, decision, threshold)?
+            } else {
+                derive_receipt(workers, health, &signers, call_id, decision)?
+            }
         }
     } else {
-        approve_derivation(workers, call_id, threshold, attempt as usize)?
+        approve_derivation(workers, health, call_id, threshold, attempt as usize)?
     };
     let bytes = cbor2::to_canonical_vec(&ThresholdCommand { call_id, action })
         .map_err(|e| e.to_string())?;
@@ -1248,6 +1456,117 @@ fn pending_command(
 
 #[path = "signer/issuer.rs"]
 mod issuer;
+
+/// Produce a quorum-signed payload for the operator. No account key or
+/// transaction nonce is entrusted to the background worker.
+#[derive(Default)]
+struct PoolScheduler {
+    after: Option<Instant>,
+    failures: u32,
+}
+
+impl PoolScheduler {
+    fn poll(
+        &mut self,
+        workers: &mut Workers,
+        count: usize,
+        dir: &std::path::Path,
+        epoch: u64,
+        capacity: u64,
+        remaining: u64,
+    ) {
+        let now = Instant::now();
+        if remaining > worker_rpc::VETKD_LOW_WATER
+            || self.after.is_some_and(|t| now < t)
+            || capacity >= qtn_core::threshold::MASTER_LIMIT
+        {
+            return;
+        }
+        let target = capacity
+            .saturating_add(worker_rpc::VETKD_LOW_WATER)
+            .min(qtn_core::threshold::MASTER_LIMIT);
+        let path = dir.join(format!("pool-{epoch}-{target}.cbor"));
+        if path.is_file() {
+            return;
+        }
+        let ids: Vec<_> = workers.keys().copied().collect();
+        let mut run = || -> Result<(), String> {
+            if ids.len() != count {
+                return Err("missing holder".into());
+            }
+            let replies = exchange(
+                workers,
+                &ids,
+                &Job::Refill {
+                    capacity: target,
+                    finish: false,
+                },
+            )?;
+            let mut ready = true;
+            for (_, r) in replies {
+                match r {
+                    Reply::Refilling { pool_ready: done } => ready &= done,
+                    Reply::Refused { reason } => return Err(reason),
+                    _ => return Err("unexpected refill reply".into()),
+                }
+            }
+            if !ready {
+                return Ok(());
+            }
+            let mut proposal = None;
+            for (_, r) in exchange(
+                workers,
+                &ids,
+                &Job::Refill {
+                    capacity: target,
+                    finish: true,
+                },
+            )? {
+                match r {
+                    Reply::Refilled { payload } => {
+                        if proposal.as_ref().is_some_and(|old| old != &payload) {
+                            return Err("pool payload disagreement".into());
+                        }
+                        proposal = Some(payload);
+                    }
+                    Reply::Refused { reason } => return Err(reason),
+                    _ => return Err("unexpected pool completion".into()),
+                }
+            }
+            let raw = proposal.ok_or("no pool votes")?;
+            let payload: qtn_core::chain_kernel::SystemPrimitivePayload =
+                qtn_zk::threshold::decode(&raw, worker_rpc::MAX_JOB)?;
+            if !matches!(payload,qtn_core::chain_kernel::SystemPrimitivePayload::ReplenishVetKdPerturbationPool {
+                epoch:e,new_capacity:c,ref votes,..} if epoch==e && target==c && votes.keys().eq(ids.iter()))
+            {
+                return Err("wrong epoch, capacity or incomplete pool votes".into());
+            }
+            save_driver_command(&path, &raw)?;
+            eprintln!(
+                "[driver] vetKD pool ready for operator signing: {}",
+                path.display()
+            );
+            Ok(())
+        };
+
+        if let Err(e) = run() {
+            let _ = exchange(
+                workers,
+                &ids,
+                &Job::Refill {
+                    capacity: 0,
+                    finish: false,
+                },
+            );
+            self.failures = (self.failures + 1).min(5);
+            let delay = 5 << self.failures;
+            self.after = Some(Instant::now() + Duration::from_secs(delay));
+            eprintln!("[driver] vetKD pool refill failed ({remaining} slots remaining), retry in {delay}s: {e}");
+        } else {
+            self.after = Some(Instant::now() + Duration::from_secs(1));
+        }
+    }
+}
 
 fn run_autonomous_order_driver(
     validator_rpc: &str,
@@ -1291,6 +1610,8 @@ fn run_autonomous_order_driver(
         eprintln!("[driver] vetKD and StrongBeacon enabled. Use a separate --issuer-jobs driver for each issuer.");
     }
     let mut issuer = issuer::Scheduler::default();
+    let mut health = VetKdHealth::default();
+    let mut refill = PoolScheduler::default();
     loop {
         workers.retain(|_, w| matches!(w.child.try_wait(), Ok(None)));
         for sp in &specs {
@@ -1356,6 +1677,8 @@ fn run_autonomous_order_driver(
                             },
                         ) {
                             last_capacity = Some(current);
+                            refill = PoolScheduler::default();
+                            health.prepared = None;
                         }
                     }
                     let mut active = std::collections::BTreeSet::new();
@@ -1404,6 +1727,7 @@ fn run_autonomous_order_driver(
                         retry.insert(path.clone(), Instant::now() + Duration::from_secs(5));
                         match pending_command(
                             &mut workers,
+                            &mut health,
                             &path,
                             call_id,
                             threshold,
@@ -1425,6 +1749,23 @@ fn run_autonomous_order_driver(
                                 }
                             }
                             Err(e) => eprintln!("[driver] call={call_id} {e}"),
+                        }
+                    }
+                    if last_capacity == Some(current)
+                        && specs.iter().all(|sp| sp.mpc_peers.is_some())
+                    {
+                        if let (Some(epoch), Some(capacity)) = current {
+                            refill.poll(
+                                &mut workers,
+                                specs.len(),
+                                &dir,
+                                epoch,
+                                capacity,
+                                remaining,
+                            );
+                            if remaining > 0 && active.is_empty() {
+                                health.precompute(&mut workers, threshold);
+                            }
                         }
                     }
                     // Only a change in finalized state retires an admitted command.
@@ -1454,6 +1795,46 @@ fn run_autonomous_order_driver(
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn mesh_timeouts_rotate_only_the_missing_holder() {
+        let mut health = VetKdHealth::default();
+        let ids: Vec<_> = (1..=9).collect();
+        let errors = ids
+            .iter()
+            .filter(|&&id| id != 5)
+            .map(|&id| {
+                (
+                    id,
+                    Reply::Refused {
+                        reason: if id < 5 {
+                            "mpc peer [5]: inbound connection timeout"
+                        } else {
+                            "mpc peer 5: connection timeout"
+                        }
+                        .into(),
+                    },
+                )
+            })
+            .collect::<Vec<_>>();
+        health.observe(&ids, &errors);
+        assert_eq!(health.excluded.keys().copied().collect::<Vec<_>>(), vec![5]);
+        assert!(!health.candidates(1..=13, 9, 1)[..9].contains(&5));
+    }
+
+    #[test]
+    fn vetkd_cooldown_avoids_failed_middle_holder() {
+        let mut h = VetKdHealth::default();
+        assert_eq!(
+            &h.candidates(1..=13, 9, 1)[..9],
+            &[5, 6, 7, 8, 9, 10, 11, 12, 13]
+        );
+        h.exclude(5);
+        for attempt in 1..5 {
+            assert!(!h.candidates(1..=13, 9, attempt)[..9].contains(&5));
+        }
+        assert!(h.candidates(1..=9, 9, 1)[..9].contains(&5));
+    }
 
     #[test]
     fn driver_reselects_before_authorization_on_exit_and_empty_inventory() {
@@ -1510,7 +1891,7 @@ mod tests {
             );
         }
         let Action::AuthorizeVetKdAttempt { signers, votes } =
-            approve_derivation(&mut workers, 8, 3, 0).unwrap()
+            approve_derivation(&mut workers, &mut VetKdHealth::default(), 8, 3, 0).unwrap()
         else {
             panic!("missing proposal")
         };
@@ -1539,13 +1920,24 @@ mod tests {
         let mut workers = Workers::new();
         for _ in 0..2 {
             assert_eq!(
-                pending_command(&mut workers, &path, 42, 3, 1, None, &json!({})).unwrap(),
+                pending_command(
+                    &mut workers,
+                    &mut VetKdHealth::default(),
+                    &path,
+                    42,
+                    3,
+                    1,
+                    None,
+                    &json!({})
+                )
+                .unwrap(),
                 bytes
             );
         }
         save_driver_command(&path, &[]).unwrap();
         assert!(pending_command(
             &mut workers,
+            &mut VetKdHealth::default(),
             &path,
             42,
             3,

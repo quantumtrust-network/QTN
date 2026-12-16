@@ -335,7 +335,7 @@ impl Link {
                 while let Ok(()) = starts.recv() {
                     let result = read_frame(
                         &mut crate::deadline_io::Timed::for_duration(&mut reader, io),
-                        256 * 1024 + 4114,
+                        crate::worker_rpc::sample_g::MAX_PACKET + 4114,
                     );
                     if result.is_err() {
                         let _ = reader.shutdown(std::net::Shutdown::Both);
@@ -365,6 +365,38 @@ pub struct Mesh {
     links: BTreeMap<u32, Link>,
 }
 impl Mesh {
+    /// Directional link secrets are fresh on every handshake. Deriving
+    /// separate sampling seeds here permits abandoning an unfinished preparation
+    /// without consuming (or ever reusing) epoch PRG positions.
+    pub(crate) fn preparation_seeds(&self) -> Result<BTreeMap<u32, Hash>, String> {
+        if self.round != 0 {
+            return Err("preparation needs fresh links".into());
+        }
+        self.links
+            .iter()
+            .map(|(&id, link)| {
+                let (a, b) = if self.id < id {
+                    (&link.tx, &link.rx)
+                } else {
+                    (&link.rx, &link.tx)
+                };
+                Ok((
+                    id,
+                    hash(
+                        "VetKdPrepareSeed",
+                        &(
+                            Id::new(self.session),
+                            self.id.min(id),
+                            self.id.max(id),
+                            Bytes::new(&**a),
+                            Bytes::new(&**b),
+                        ),
+                    )?,
+                ))
+            })
+            .collect()
+    }
+
     /// Consume the prepared session. Keys are directional, tied to both
     /// transcript IDs and never used again with a restarted round counter.
     pub(crate) fn into_evaluation(
@@ -638,6 +670,13 @@ impl Mesh {
         })
     }
 }
+fn packet_limit(domain: u8) -> usize {
+    if domain == crate::worker_rpc::sample_g::DOMAIN {
+        crate::worker_rpc::sample_g::MAX_PACKET
+    } else {
+        256 * 1024
+    }
+}
 impl MpcTransport for Mesh {
     fn exchange(&mut self, out: Vec<Packet>) -> Result<Vec<Packet>, String> {
         if out.len() != 1 + self.links.len() {
@@ -655,7 +694,7 @@ impl MpcTransport for Mesh {
                 || peer <= last
                 || p.round != self.round
                 || p.session != self.session
-                || p.payload.len() > 256 * 1024
+                || p.payload.len() > packet_limit(p.domain)
                 || p.signature.len() > 4096
             {
                 return Err("invalid outbound MPC packet".into());
@@ -749,6 +788,9 @@ impl MpcTransport for Mesh {
                 .filter(|v| v.len() <= 4096)
                 .ok_or_else(|| failed("bad packet signature size".into()))?
                 .to_vec();
+            if input.len() - 2 - n > packet_limit(domain) {
+                return Err(failed("oversized MPC payload".into()));
+            }
             replies.push(Packet {
                 sender: peer,
                 receiver: self.id,

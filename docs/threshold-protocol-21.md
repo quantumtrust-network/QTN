@@ -113,7 +113,7 @@ DKG still uses random-square sampling for short secrets. Nonce generation jointl
 
 ### Operating the issuer and derivation drivers
 
-Run one supervisor per role. Each specs file lists local workers with `node_id`, `vault_dir`, `passphrase_file`, `genesis`, `chain_id`, `validators` and, for signing, `mpc_peers`. Each worker needs exclusive use of its vault. Use distinct writable paths for the specs and their adjacent `.driver` outboxes. Keep the outboxes through restarts.
+Run one supervisor per role. Each specs file lists local workers with `node_id`, `vault_dir`, `passphrase_file`, `genesis`, `chain_id`, `validators` and `mpc_peers` for signing and direct vetKD transport. Each worker needs exclusive use of its vault. Use distinct writable paths for the specs and their adjacent `.driver` outboxes. Keep the outboxes through restarts.
 
 ```sh
 qtn-signer --driver --validator-rpc "$RPC" --worker-specs vetkd.json
@@ -131,9 +131,15 @@ The driver sends `Discard` on a best-effort basis and checks matching close vote
 
 The ledger uses block heights for the 150-block order bound and 30-block attempt bound. The driver checks finalized orders and resubmits the identical saved command after five seconds while its stage is unchanged. HTTP 202 only records admission. A durable empty marker before vetKD Begin prevents rerunning a partially consumed session. Worker failures trigger targeted cancellation. Closed decisions require fresh material. QSSU metadata encodes the low version nibble and a 16-bit recipient. This preserves existing release commitments.
 
+With pinned endpoints, the vetKD driver collects approvals from responsive holders with the next slot. It rotates by `max(1, candidates − threshold)` per attempt and locally cools down failed holders for 20 seconds. If necessary it retries the earliest expiry first. A changed roster needs new approval votes. Silence only affects scheduling. Closing a failed attempt requires a new session and slot for the retry.
+
 <a id="pool-replenish"></a>
 
 ### Replenishing a vetKD epoch
+
+With all endpoints pinned through `mpc_peers` and a distributed DKG, the driver starts background replenishment at 32 remaining slots. Each holder uses its encrypted epoch Schur factor share to sample batches. All holders still participate. Failures log remaining stock and retry backoff. The driver writes the agreed payload to `<specs>.driver/pool-<epoch>-<new-capacity>.cbor`. The operator signs and submits that file as in step 3. The driver holds no spending key. The old pool serves requests until finality.
+
+For manual replenishment, follow these steps.
 
 1. Read `vetkd_epoch`, `vetkd_capacity` and `vetkd_epoch_remaining_slots` from `GET /rpc/threshold/pending`. Schedule a maintenance window without active extractions or rotation. Stop the driver using these vaults. The new capacity is an absolute total.
 2. On each holder, run the same operation with its own local parameters. Every member of the active roster must participate. The example raises a 64-slot pool to 68.
@@ -145,7 +151,7 @@ qtn-signer --worker --vault-dir "$VAULT" --passphrase-file "$PASS" \
 ```
 
 3. Each holder checks its first added slot after decoding the snapshot, stages the encrypted candidate and exchanges readiness before signing the commitment map. If interrupted, rerun the same operation on all holders. A complete staged set can resume. Never submit competing proposals. After successful completion submit one output using `qtn-cli tx replenish-vetkd --key operator.json --cbor-file pool.cbor --url "$GATEWAY"`.
-4. Wait for the new capacity in finalized state, restart the driver and check the first subsequent receipt. Workers promote a staged pool only after matching the local and committee commitments against authenticated state. The old vault remains active until then. Old openings remain available for disputes until retirement. Both the packed snapshot and encrypted envelope must fit 32 MiB. Rotate before exceeding that bound. The master use limit remains independent.
+4. Wait for the new capacity in finalized state, restart the driver and check the first subsequent receipt. Workers promote a staged pool only after matching the local and committee commitments against authenticated state. The old vault remains active until then. Each slot is independently encrypted. The main vault holds static material and leaf digests. The active anchor window has 4,096 leaves, including slots retained for disputes. Checkpoints remove expired records and the next refill compacts the window. The master use limit remains independent.
 
 ## Proof error estimates
 

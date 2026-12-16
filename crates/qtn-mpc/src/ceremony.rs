@@ -39,7 +39,8 @@ pub struct Plan {
     pub roster_root: Id,
     #[cbor(key = 7)]
     pub participants: Vec<u32>,
-    /// Zero denotes DKG. Otherwise this is the signing batch width.
+    /// Zero denotes DKG. A vetKD width of one selects an online SampleG quorum.
+    /// For issuer keys this is the signing batch width.
     #[cbor(key = 8)]
     pub width: u8,
     /// Maximum simultaneous STARK provers. Use one on a shared host.
@@ -89,7 +90,11 @@ impl Plan {
         {
             return Err("invalid ceremony plan".into());
         }
-        if self.width != 0 {
+        if self.slot == Slot::VetKd && self.width != 0 {
+            if self.width != 1 || m > qtn_core::pq_vetkd::MAX_VETKD_THRESHOLD {
+                return Err("invalid SampleG quorum plan".into());
+            }
+        } else if self.width != 0 {
             qtn_zk::threshold::batch_slots(self.slot.tag_byte(), self.width, 0)?;
         }
         for &id in &self.participants {

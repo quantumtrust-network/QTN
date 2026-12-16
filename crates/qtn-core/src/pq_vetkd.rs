@@ -1058,18 +1058,6 @@ pub struct Mp12PublicMatrices {
     pub a_pad: Box<[[[u32; 256]; VETKD_M1_MP12]; VETKD_K_TPK]>,
 }
 
-#[inline]
-fn sample_uniform_scalar_xof(xof: &mut impl XofReader) -> u32 {
-    let mut buf = [0u8; 4];
-    loop {
-        xof.read(&mut buf);
-        let cand = u32::from_le_bytes(buf) & 0x3FFF_FFFF;
-        if cand < Q_MP12 {
-            return cand;
-        }
-    }
-}
-
 fn sample_uniform_poly_xof(xof: &mut impl XofReader) -> PolyMp12 {
     let mut coeffs = [0u32; MP12_N];
     let mut idx = 0usize;
@@ -1695,7 +1683,7 @@ pub const fn isqrt_u128(n: u128) -> u128 {
 }
 
 /// Effective `SampleG` variance `sigma_{G,eff}^2 = sample_g_draws * sigma_G^2` (`1` draw for single-party
-/// mathematical self-test, `2 * threshold` draws for `t`-party distributed secret `SampleG`; `VK-01`).
+/// mathematical self-test, one draw for distributed oblivious `SampleG`; `VK-01`).
 #[inline]
 pub const fn effective_sample_g_var_for_draws(sample_g_draws: usize) -> u128 {
     let d = if sample_g_draws == 0 { 1 } else { sample_g_draws as u128 };
@@ -1703,7 +1691,7 @@ pub const fn effective_sample_g_var_for_draws(sample_g_draws: usize) -> u128 {
 }
 
 /// Computes the `12 x 12` Q20 fixed-point Hermitian square-root factor `L_R` for `sample_g_draws`
-/// independent `SampleG_{150}` draws (`1` for standalone, `2 * threshold` for `t`-party distributed `SampleG`)
+/// independent `SampleG_{150}` draws (`1` for standalone and distributed oblivious `SampleG`)
 /// via the 8-term power-of-2 binomial series for `(I - E)^{1/2}` (`VK-01`, `VK-11`).
 pub fn compute_schur_factor_lr_q20_for_draws(
     r_signed: &[[[i32; MP12_N]; VETKD_M1_MP12]; VETKD_M0_MP12],
@@ -2508,6 +2496,49 @@ pub struct VetKdMemberPublicAnchorV3 {
 }
 
 impl VetKdMemberPublicAnchorV3 {
+    fn leaf(&self, pos: usize, id: u64, v_off: &[u8]) -> Result<ByteArray<32>, String> {
+        if v_off.len() != VETKD_K_MP12 * POLY_MP12_PACKED_BYTES {
+            return Err("invalid public slot opening".into());
+        }
+        Tree::leaf_hash(
+            "VetKdAnchorSlots",
+            pos,
+            self.perturb_commitments.len(),
+            &encode_anchor_slot_leaf(id, &self.perturb_commitments[&id], v_off),
+        )
+    }
+
+    fn compress_slots(&mut self) -> Result<(), String> {
+        for (pos, &id) in self.perturb_commitments.keys().enumerate() {
+            let value = self
+                .pool_v_off_packed
+                .get(&id)
+                .ok_or("missing public slot")?;
+            let digest = self.leaf(pos, id, value)?;
+            self.pool_v_off_packed
+                .insert(id, ByteBuf::from(digest.to_vec()));
+        }
+        Ok(())
+    }
+
+    /// Restore public (not secret) openings only while preparing a new root.
+    /// The unchanged root must match before the old window can be compacted.
+    pub fn restore_public_slots(
+        &mut self,
+        mut load: impl FnMut(u64, &[u8; 32]) -> Option<Vec<u8>>,
+    ) -> Result<(), String> {
+        for (pos, (&id, com)) in self.perturb_commitments.iter().enumerate() {
+            if let Some(raw) = load(id, com) {
+                let digest = self.leaf(pos, id, &raw)?;
+                if self.pool_v_off_packed[&id].as_slice() != digest.as_slice() {
+                    return Err("vetKD public slot mismatch".into());
+                }
+                self.pool_v_off_packed.insert(id, ByteBuf::from(raw));
+            }
+        }
+        Ok(())
+    }
+
     fn build_slots_tree(&self) -> Result<(Vec<u64>, Tree), String> {
         if self.perturb_commitments.is_empty()
             || !self
@@ -2519,12 +2550,16 @@ impl VetKdMemberPublicAnchorV3 {
         }
         let mut ids = Vec::with_capacity(self.perturb_commitments.len());
         let mut leaves = Vec::with_capacity(self.perturb_commitments.len());
-        for (&slot_id, com) in &self.perturb_commitments {
+        for (pos, &slot_id) in self.perturb_commitments.keys().enumerate() {
             let v_off = &self.pool_v_off_packed[&slot_id];
             ids.push(slot_id);
-            leaves.push(encode_anchor_slot_leaf(slot_id, com, v_off));
+            leaves.push(if v_off.len() == 32 {
+                ByteArray::new(v_off.as_slice().try_into().unwrap())
+            } else {
+                self.leaf(pos, slot_id, v_off)?
+            });
         }
-        let tree = Tree::new("VetKdAnchorSlots", &leaves)?;
+        let tree = Tree::from_leaf_hashes("VetKdAnchorSlots", leaves)?;
         Ok((ids, tree))
     }
 
@@ -2541,17 +2576,35 @@ impl VetKdMemberPublicAnchorV3 {
     }
 
     pub fn open_slot(&self, slot_id: u64) -> Result<VetKdAnchorSlotOpeningV3, String> {
+        self.open_with_value(slot_id, None)
+    }
+
+    fn open_with_value(
+        &self,
+        slot_id: u64,
+        raw: Option<Vec<u8>>,
+    ) -> Result<VetKdAnchorSlotOpeningV3, String> {
         let (ids, tree) = self.build_slots_tree()?;
         let pos = ids
             .binary_search(&slot_id)
             .map_err(|_| format!("VETKD_UNKNOWN_PERTURB_SLOT: {slot_id}"))?;
+        let stored = &self.pool_v_off_packed[&slot_id];
+        let v_off_packed = if stored.len() == 32 {
+            let value = raw.ok_or("missing detached public slot")?;
+            if self.leaf(pos, slot_id, &value)?.as_slice() != stored.as_slice() {
+                return Err("detached public slot mismatch".into());
+            }
+            ByteBuf::from(value)
+        } else {
+            stored.clone()
+        };
         Ok(VetKdAnchorSlotOpeningV3 {
             yr_packed: self.yr_packed.clone(),
             zr_packed: self.zr_packed.clone(),
             epoch_pad_commitment: self.epoch_pad_commitment,
             slot_id,
             perturb_commitment: self.perturb_commitments[&slot_id],
-            v_off_packed: self.pool_v_off_packed[&slot_id].clone(),
+            v_off_packed,
             slot_merkle_siblings: tree.path(pos)?,
             slot_index: pos as u32,
             total_slots: ids.len() as u32,
@@ -2578,14 +2631,40 @@ pub struct ReplicaSlotRuntime {
     pub spill_dir: Option<std::path::PathBuf>,
     pub spilled_slots: BTreeMap<u64, std::path::PathBuf>,
     pub loaded_spill_cache: BTreeMap<u64, Mp12ReplicaPerturbationSlot>,
+    /// Durable reservations without a released output. A restarted sampler cannot reuse these.
+    pub detached_slots: BTreeSet<u64>,
+    pub reserved_slots: BTreeMap<u64, u64>,
     pub consumed_slots: BTreeMap<u64, (u64, [u8; 32])>,
 }
+
+/// Wipe the allocation in place, including early returns during vault validation.
+#[derive(Clone)]
+pub struct SecretMatrix<T: Zeroize>(pub Box<T>);
+
+impl<T: Zeroize> std::ops::Deref for SecretMatrix<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T: Zeroize> Drop for SecretMatrix<T> {
+    fn drop(&mut self) {
+        self.0.as_mut().zeroize();
+    }
+}
+
+/// Epoch-local Schur factor. No reconstruction of the matrix is needed to refill a pool.
+pub type SchurShare = [[[u32; MP12_N]; VETKD_M0_MP12]; VETKD_M0_MP12];
+pub type TrapNtt = [[NttPolyMp12; VETKD_M1_MP12]; VETKD_M0_MP12];
 
 /// Secret trapdoor share, zero-kernel pad, and offline perturbation pool held inside each replica.
 pub struct ReplicaVetKdShare {
     pub node_id: NodeId,
     pub epoch: u64,
     pub mpk: VetKdIbeMasterPublicKeyV3,
+    pub lr_q2_share: Option<SecretMatrix<SchurShare>>,
+    pub r_trap_ntt: std::sync::OnceLock<SecretMatrix<TrapNtt>>,
     pub r_trap_share: Box<[[[u32; MP12_N]; VETKD_M1_MP12]; VETKD_M0_MP12]>,
     pub s_pad: Box<[[[i8; MP12_N]; VETKD_K_TPK]; VETKD_BIND_ROWS_MP12]>,
     pub e_pad: Box<[[[i8; MP12_N]; VETKD_M1_MP12]; VETKD_BIND_ROWS_MP12]>,
@@ -2604,6 +2683,8 @@ impl Clone for ReplicaVetKdShare {
             epoch: self.epoch,
             mpk: self.mpk.clone(),
             r_trap_share: self.r_trap_share.clone(),
+            lr_q2_share: self.lr_q2_share.clone(),
+            r_trap_ntt: Default::default(),
             s_pad: self.s_pad.clone(),
             e_pad: self.e_pad.clone(),
             salt_pad: self.salt_pad,
@@ -3955,6 +4036,8 @@ fn build_epoch_anchors_and_pool<R: Rng>(
                 epoch,
                 mpk: mpk.clone(),
                 r_trap_share: r_i,
+                lr_q2_share: None,
+                r_trap_ntt: Default::default(),
                 s_pad,
                 e_pad,
                 salt_pad,
@@ -5146,11 +5229,16 @@ struct PersistedReplicaVetKdVaultV3 {
     pool_slots: Vec<PersistedPerturbSlotV3>,
     #[cbor(key = 7)]
     rho_a: ByteArray<32>,
+    #[cbor(key = 8)]
+    lr_q2_packed: ByteBuf,
+    #[cbor(key = 9)]
+    detached: bool,
 }
 
 impl Drop for PersistedReplicaVetKdVaultV3 {
     fn drop(&mut self) {
         self.r_trap_packed.as_mut().zeroize();
+        self.lr_q2_packed.as_mut().zeroize();
         self.s_pad_bytes.as_mut().zeroize();
         self.e_pad_bytes.as_mut().zeroize();
         (*self.salt_pad).zeroize();
@@ -5254,9 +5342,19 @@ fn decode_and_verify_persisted_slot_v3(
         b_mask_polys.zeroize();
         return Err("VETKD_VAULT_VOFF_MISSING_FROM_ANCHOR".into());
     };
+    let voff_matches = if anchor_voff.len() == 32 {
+        let pos = anchor
+            .perturb_commitments
+            .keys()
+            .position(|&id| id == sl.slot_id)
+            .ok_or("unknown slot")?;
+        anchor.leaf(pos, sl.slot_id, &sl.v_off_packed)?.as_slice() == anchor_voff.as_slice()
+    } else {
+        sl.v_off_packed.as_slice() == anchor_voff.as_slice()
+    };
     if !ct_eq_bytes(&com, &*sl.perturbation_commitment)
         || !ct_eq_bytes(&com, &**anchor_com)
-        || sl.v_off_packed.as_slice() != anchor_voff.as_slice()
+        || !voff_matches
     {
         perturb_polys.zeroize();
         b_mask_polys.zeroize();
@@ -5282,7 +5380,12 @@ impl ReplicaVetKdShare {
             .keys()
             .copied()
             .chain(rt.spilled_slots.keys().copied())
-            .filter(|&sid| sid != VETKD_RESHARE_SELFTEST_SLOT_ID && !rt.consumed_slots.contains_key(&sid))
+            .chain(rt.detached_slots.iter().copied())
+            .filter(|&sid| {
+                sid != VETKD_RESHARE_SELFTEST_SLOT_ID
+                    && !rt.consumed_slots.contains_key(&sid)
+                    && !rt.reserved_slots.contains_key(&sid)
+            })
             .collect();
         let count = ids.len();
         ids.clear();
@@ -5364,10 +5467,12 @@ impl ReplicaVetKdShare {
             return false;
         }
         let rt = self.runtime_slots.lock().unwrap();
-        if rt.consumed_slots.contains_key(&slot_id) {
+        if rt.reserved_slots.contains_key(&slot_id) || rt.consumed_slots.contains_key(&slot_id) {
             return false;
         }
-        self.perturbation_pool.contains_key(&slot_id) || rt.spilled_slots.contains_key(&slot_id)
+        self.perturbation_pool.contains_key(&slot_id)
+            || rt.spilled_slots.contains_key(&slot_id)
+            || rt.detached_slots.contains(&slot_id)
     }
 
     pub(crate) fn load_slot_clone_pub(
@@ -5387,6 +5492,13 @@ impl ReplicaVetKdShare {
         session_id: u64,
     ) -> Result<(), String> {
         let rt = self.runtime_slots.lock().unwrap();
+        if rt
+            .reserved_slots
+            .get(&slot_id)
+            .is_some_and(|&s| s != session_id)
+        {
+            return Err("VETKD_SLOT_RESERVED".into());
+        }
         match rt.consumed_slots.get(&slot_id) {
             Some(&(bound_sid, _)) if bound_sid != session_id => Err(format!(
                 "VETKD_PERTURB_SLOT_ALREADY_CONSUMED: slot_id={slot_id}"
@@ -5403,6 +5515,8 @@ impl ReplicaVetKdShare {
             epoch: self.epoch,
             mpk: self.mpk.clone(),
             r_trap_share: box_array([[0u32; MP12_N]; VETKD_M1_MP12]),
+            lr_q2_share: None,
+            r_trap_ntt: Default::default(),
             s_pad: box_array([[0i8; MP12_N]; VETKD_K_TPK]),
             e_pad: box_array([[0i8; MP12_N]; VETKD_M1_MP12]),
             salt_pad: [0u8; 32],
@@ -5553,6 +5667,19 @@ pub fn replica_vetkd_share_to_vault_bytes(rep: &ReplicaVetKdShare) -> Zeroizing<
 pub fn try_replica_vetkd_share_to_vault_bytes(
     rep: &ReplicaVetKdShare,
 ) -> Result<Zeroizing<Vec<u8>>, String> {
+    encode_replica_vault(rep, false)
+}
+
+/// Encode only the epoch material and the public anchor. Private openings are
+/// written to their own authenticated records before publishing this header.
+pub fn vetkd_epoch_header(rep: &ReplicaVetKdShare) -> Result<Zeroizing<Vec<u8>>, String> {
+    encode_replica_vault(rep, true)
+}
+
+fn encode_replica_vault(
+    rep: &ReplicaVetKdShare,
+    detached: bool,
+) -> Result<Zeroizing<Vec<u8>>, String> {
     let mut r_polys = Vec::with_capacity(VETKD_M0_MP12 * VETKD_M1_MP12);
     for l in 0..VETKD_M0_MP12 {
         for n in 0..VETKD_M1_MP12 {
@@ -5588,18 +5715,35 @@ pub fn try_replica_vetkd_share_to_vault_bytes(
         let rt = rep.runtime_slots.lock().unwrap();
         all_sids.extend(rt.spilled_slots.keys().copied());
     }
+    if detached {
+        all_sids.clear();
+    }
     let mut pool_slots = Vec::with_capacity(all_sids.len());
     for sid in all_sids {
         let slot = rep.load_slot_clone(sid)?;
         pool_slots.push(encode_persisted_slot_v3(&slot));
     }
 
+    let mut lr_q2_packed = ByteBuf::new();
+    if let Some(lr) = &rep.lr_q2_share {
+        let mut polys: Vec<_> = lr.iter().flatten().copied().map(PolyMp12).collect();
+        lr_q2_packed = ByteBuf::from(pack_poly_slice_mp12_30(&polys));
+        for poly in &mut polys {
+            poly.0.zeroize();
+        }
+    }
+    let mut public_anchor = rep.public_anchor.clone();
+    if detached {
+        public_anchor.compress_slots()?;
+    }
     let persisted = PersistedReplicaVetKdVaultV3 {
+        lr_q2_packed,
+        detached,
         r_trap_packed: ByteBuf::from(core::mem::take(&mut *r_trap_packed)),
         s_pad_bytes: ByteBuf::from(core::mem::take(&mut *s_pad_raw)),
         e_pad_bytes: ByteBuf::from(core::mem::take(&mut *e_pad_raw)),
         salt_pad: ByteArray::new(rep.salt_pad),
-        public_anchor: rep.public_anchor.clone(),
+        public_anchor,
         pool_slots,
         rho_a: rep.mpk.rho_a,
     };
@@ -5625,6 +5769,8 @@ fn decode_and_verify_vetkd_vault_openings(
         VetKdMemberPublicAnchorV3,
         BTreeMap<u64, Mp12ReplicaPerturbationSlot>,
         [u8; 32],
+        Option<SecretMatrix<SchurShare>>,
+        SecretMatrix<TrapNtt>,
     ),
     String,
 > {
@@ -5640,6 +5786,17 @@ fn decode_and_verify_vetkd_vault_openings(
         }
     }
 
+    let lr_q2_share = if persisted.lr_q2_packed.is_empty() {
+        None
+    } else {
+        let mut rows =
+            unpack_poly_vec_mp12_30(&persisted.lr_q2_packed, VETKD_M0_MP12 * VETKD_M0_MP12)?;
+        let factor = box_array_from_fn(|i| core::array::from_fn(|j| rows[i * VETKD_M0_MP12 + j].0));
+        for row in &mut rows {
+            row.0.zeroize();
+        }
+        Some(SecretMatrix(factor))
+    };
     let mut r_vec =
         unpack_poly_vec_mp12_30(&persisted.r_trap_packed, VETKD_M0_MP12 * VETKD_M1_MP12)?;
     let mut r_trap_share: Box<[[[u32; MP12_N]; VETKD_M1_MP12]; VETKD_M0_MP12]> =
@@ -5761,7 +5918,7 @@ fn decode_and_verify_vetkd_vault_openings(
             zr_vec.push(acc.inv_ntt().add(&e_poly));
         }
     }
-    r_i_ntt.zeroize();
+    let trap_ntt = SecretMatrix(r_i_ntt);
     s_pad_ntt.zeroize();
     let zr_recomputed = pack_poly_slice_mp12_30(&zr_vec);
     if zr_recomputed.as_slice() != persisted.public_anchor.zr_packed.as_slice() {
@@ -5772,9 +5929,18 @@ fn decode_and_verify_vetkd_vault_openings(
     }
 
     // 3. Verify every perturbation slot opening, rejecting duplicates or missing/extra anchor slots (`V14`).
-    if persisted.pool_slots.is_empty()
-        || persisted.pool_slots.len() != persisted.public_anchor.perturb_commitments.len()
-        || persisted.pool_slots.len() != persisted.public_anchor.pool_v_off_packed.len()
+    if persisted.public_anchor.pool_v_off_packed.values().any(|v| {
+        v.len()
+            != if persisted.detached {
+                32
+            } else {
+                VETKD_K_MP12 * POLY_MP12_PACKED_BYTES
+            }
+    }) || (persisted.detached && !persisted.pool_slots.is_empty())
+        || (!persisted.detached
+            && (persisted.pool_slots.is_empty()
+                || persisted.pool_slots.len() != persisted.public_anchor.perturb_commitments.len()
+                || persisted.pool_slots.len() != persisted.public_anchor.pool_v_off_packed.len()))
     {
         r_trap_share.zeroize();
         s_pad.zeroize();
@@ -5823,7 +5989,90 @@ fn decode_and_verify_vetkd_vault_openings(
         persisted.public_anchor.clone(),
         perturbation_pool,
         anchor_com,
+        lr_q2_share,
+        trap_ntt,
     ))
+}
+
+/// Split a fully checked provisioning package. Never accept an already detached
+/// package as evidence that the recipient owns the corresponding slot material.
+pub fn split_vetkd_provisioning(
+    epoch: u64,
+    node: NodeId,
+    raw: &[u8],
+    mut save: impl FnMut(u64, &[u8; 32], &[u8], &[u8]) -> Result<(), String>,
+) -> Result<Zeroizing<Vec<u8>>, String> {
+    verify_vetkd_vault_bytes_and_anchor_commitment(epoch, node, raw)?;
+    let mut header: PersistedReplicaVetKdVaultV3 =
+        cbor2::from_slice(raw).map_err(|e| e.to_string())?;
+    if header.detached {
+        return Err("expected complete vetKD provisioning package".into());
+    }
+    for slot in header.pool_slots.drain(..) {
+        let bytes = Zeroizing::new(cbor2::to_canonical_vec(&slot).map_err(|e| e.to_string())?);
+        save(
+            slot.slot_id,
+            &slot.perturbation_commitment,
+            &slot.v_off_packed,
+            &bytes,
+        )?;
+    }
+    header.public_anchor.compress_slots()?;
+    header.detached = true;
+    cbor2::to_canonical_vec(&header)
+        .map(Zeroizing::new)
+        .map_err(|e| e.to_string())
+}
+
+impl ReplicaVetKdShare {
+    pub fn open_anchor_slot(&self, id: u64) -> Result<VetKdAnchorSlotOpeningV3, String> {
+        let raw = if self
+            .public_anchor
+            .pool_v_off_packed
+            .get(&id)
+            .is_some_and(|v| v.len() == 32)
+        {
+            Some(self.load_slot_clone(id)?.v_off_packed.clone())
+        } else {
+            None
+        };
+        self.public_anchor.open_with_value(id, raw)
+    }
+
+    pub fn encode_vault_slot(&self, id: u64) -> Result<Zeroizing<Vec<u8>>, String> {
+        let slot = encode_persisted_slot_v3(&self.load_slot_clone(id)?);
+        decode_and_verify_persisted_slot_v3(self.epoch, self.node_id, &self.public_anchor, &slot)?;
+        cbor2::to_canonical_vec(&slot)
+            .map(Zeroizing::new)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Called by the isolated vault only after a durable reservation. The cache
+    /// contains just the material needed by active operations and disputes.
+    pub fn load_vault_slot(&self, id: u64, bytes: &[u8]) -> Result<(), String> {
+        let slot: PersistedPerturbSlotV3 = cbor2::from_slice(bytes).map_err(|e| e.to_string())?;
+        if id != slot.slot_id {
+            return Err("wrong encrypted slot id".into());
+        }
+        let opened = decode_and_verify_persisted_slot_v3(
+            self.epoch,
+            self.node_id,
+            &self.public_anchor,
+            &slot,
+        )?;
+        let mut rt = self
+            .runtime_slots
+            .lock()
+            .map_err(|_| "slot cache poisoned")?;
+        if !rt.reserved_slots.contains_key(&id) {
+            return Err("unreserved slot".into());
+        }
+        if rt.loaded_spill_cache.len() >= MAX_IN_RAM_PERTURB_SLOTS {
+            rt.loaded_spill_cache.pop_first();
+        }
+        rt.loaded_spill_cache.insert(id, opened);
+        Ok(())
+    }
 }
 
 /// Verifies every private secret opening in `raw_cbor` against the embedded `public_anchor` (`V14`)
@@ -5833,7 +6082,7 @@ pub fn verify_vetkd_vault_bytes_and_anchor_commitment(
     node_id: NodeId,
     raw_cbor: &[u8],
 ) -> Result<[u8; 32], String> {
-    let (mut r_trap, mut s_pad, mut e_pad, mut salt_pad, _, _pool, anchor_com) =
+    let (mut r_trap, mut s_pad, mut e_pad, mut salt_pad, _, _pool, anchor_com, _, _) =
         decode_and_verify_vetkd_vault_openings(node_id, epoch, raw_cbor, None)?;
     r_trap.zeroize();
     s_pad.zeroize();
@@ -5843,7 +6092,7 @@ pub fn verify_vetkd_vault_bytes_and_anchor_commitment(
 }
 
 /// Reconstructs and algebraically verifies a Module-MP12 [`ReplicaVetKdShare`] from compact vault
-/// CBOR bytes (`SignerVaultData::vetkd_mp12_payload`, format v23).
+/// CBOR bytes. Detached slots are verified on first use after the WAL barrier.
 pub fn replica_vetkd_share_from_vault_bytes(
     node_id: NodeId,
     epoch: u64,
@@ -5851,12 +6100,23 @@ pub fn replica_vetkd_share_from_vault_bytes(
     raw_cbor: &[u8],
     prf_book: PairwisePrfBook,
 ) -> Result<ReplicaVetKdShare, String> {
-    let (r_trap_share, s_pad, e_pad, salt_pad, public_anchor, perturbation_pool, _) =
-        decode_and_verify_vetkd_vault_openings(node_id, epoch, raw_cbor, Some(mpk))?;
+    let (
+        r_trap_share,
+        s_pad,
+        e_pad,
+        salt_pad,
+        public_anchor,
+        perturbation_pool,
+        _,
+        lr_q2_share,
+        trap_ntt,
+    ) = decode_and_verify_vetkd_vault_openings(node_id, epoch, raw_cbor, Some(mpk))?;
     Ok(ReplicaVetKdShare {
         node_id,
         epoch,
         mpk: mpk.clone(),
+        lr_q2_share,
+        r_trap_ntt: std::sync::OnceLock::from(trap_ntt),
         r_trap_share,
         s_pad,
         e_pad,
@@ -5925,12 +6185,6 @@ pub fn replica_vetkd_share_from_vault_u64(
 // Zero-Leakage Distributed Secret `SampleG` (`VK-01`) & Optimistic/Dispute Extraction (`VK-06`)
 // ============================================================================
 
-const SAMPLEG_CHECK_LANES: usize = 10;
-const SAMPLEG_BITS_PER_COEFF: usize = 12;
-const SAMPLEG_TOTAL_COEFFS: usize = VETKD_M1_MP12 * MP12_N;
-const SAMPLEG_TOTAL_BITS: usize = SAMPLEG_TOTAL_COEFFS * SAMPLEG_BITS_PER_COEFF;
-const SAMPLEG_DEAL_U32S: usize = SAMPLEG_TOTAL_BITS + 2 * SAMPLEG_CHECK_LANES;
-
 /// Canonical SHA3-256 digest of a `28,800`-byte one-time-pad-masked `\Delta = z - b_{slot} mod Q_MP12` (`VK-01`).
 pub fn compute_vetkd_delta_z_digest(delta_z_packed: &[u8]) -> [u8; 32] {
     let mut h = Sha3_256::new();
@@ -5938,46 +6192,6 @@ pub fn compute_vetkd_delta_z_digest(delta_z_packed: &[u8]) -> [u8; 32] {
     h.update((delta_z_packed.len() as u64).to_be_bytes());
     h.update(delta_z_packed);
     h.finalize()
-}
-
-/// Pairwise ChaCha20-Poly1305 encrypted degree-`f` Shamir bit-deal packet for Step 1 of Distributed `SampleG`.
-#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
-pub struct VetKdSampleGDealPacket {
-    #[cbor(key = 1)]
-    pub dealer_id: NodeId,
-    #[cbor(key = 2)]
-    pub receiver_id: NodeId,
-    #[cbor(key = 3)]
-    pub ciphertext: ByteBuf,
-    #[cbor(key = 4)]
-    pub aead_tag: ByteArray<16>,
-}
-
-/// Step-2 broadcast check evaluations `(D_i, V_i) \in F_{Q_{MP12}}^{10} x F_{Q_{MP12}}^{10}` (`80 B`).
-#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
-pub struct VetKdSampleGCheckEval {
-    #[cbor(key = 1)]
-    pub node_id: NodeId,
-    #[cbor(key = 2)]
-    pub deg_evals: Vec<u32>,
-    #[cbor(key = 3)]
-    pub zero_evals: Vec<u32>,
-}
-
-/// Ephemeral in-RAM state held by a signer across the 3 micro-steps of Distributed Secret `SampleG`.
-#[derive(Zeroize, ZeroizeOnDrop)]
-pub struct ReplicaSampleGSessionState {
-    node_id: NodeId,
-    epoch: u64,
-    session_id: u64,
-    slot_id: u64,
-    #[zeroize(skip)]
-    signer_set: Vec<NodeId>,
-    enforced_scope: String,
-    enforced_identity: String,
-    self_aead_key: [u8; 32],
-    z_eval_at_self: Box<[[u32; MP12_N]; VETKD_M1_MP12]>,
-    check_completed: bool,
 }
 
 pub(crate) fn canonicalize_sample_g_signers(signer_set: &[NodeId]) -> Result<Vec<NodeId>, String> {
@@ -5995,573 +6209,10 @@ pub(crate) fn canonicalize_sample_g_signers(signer_set: &[NodeId]) -> Result<Vec
     Ok(sorted)
 }
 
-fn derive_sample_g_pair_key_nonce(
-    pair_seed: &[u8; 32],
-    epoch: u64,
-    session_id: u64,
-    slot_id: u64,
-    dealer_id: NodeId,
-    receiver_id: NodeId,
-) -> ([u8; 32], [u8; 12], Vec<u8>) {
-    let lo = dealer_id.min(receiver_id);
-    let hi = dealer_id.max(receiver_id);
-    let mut h = Shake256::default();
-    h.update(b"QTN-VETKD-SAMPLEG-AEAD-V4|");
-    h.update(pair_seed);
-    h.update(&epoch.to_be_bytes());
-    h.update(&session_id.to_be_bytes());
-    h.update(&slot_id.to_be_bytes());
-    h.update(&lo.to_be_bytes());
-    h.update(&hi.to_be_bytes());
-    h.update(&dealer_id.to_be_bytes());
-    h.update(&receiver_id.to_be_bytes());
-    let mut xof = h.finalize_xof();
-    let mut key = [0u8; 32];
-    let mut nonce = [0u8; 12];
-    xof.read(&mut key);
-    xof.read(&mut nonce);
-
-    let mut aad = Vec::with_capacity(48);
-    aad.extend_from_slice(b"QTN-SAMPLEG-AAD4");
-    aad.extend_from_slice(&epoch.to_be_bytes());
-    aad.extend_from_slice(&session_id.to_be_bytes());
-    aad.extend_from_slice(&slot_id.to_be_bytes());
-    aad.extend_from_slice(&dealer_id.to_be_bytes());
-    aad.extend_from_slice(&receiver_id.to_be_bytes());
-    (key, nonce, aad)
-}
-
-/// Computes the deterministic Fiat-Shamir transcript digest over all `t x t` encrypted Step-1 deal packets.
-pub fn compute_sample_g_transcript_digest(
-    mpk_digest: &[u8; 32],
-    epoch: u64,
-    session_id: u64,
-    slot_id: u64,
-    signer_set: &[NodeId],
-    enforced_scope: &str,
-    enforced_identity: &str,
-    all_packets: &[VetKdSampleGDealPacket],
-) -> Result<[u8; 32], String> {
-    let sorted_s = canonicalize_sample_g_signers(signer_set)?;
-    if all_packets.len() != sorted_s.len() * sorted_s.len() {
-        return Err("SAMPLEG_DEAL_PACKET_COUNT_MISMATCH".into());
-    }
-    let mut ordered: Vec<&VetKdSampleGDealPacket> = all_packets.iter().collect();
-    ordered.sort_by_key(|p| (p.dealer_id, p.receiver_id));
-    let mut h = Sha3_256::new();
-    h.update(b"QTN-VETKD-SAMPLEG-FS-V4|");
-    h.update(mpk_digest);
-    h.update(epoch.to_be_bytes());
-    h.update(session_id.to_be_bytes());
-    h.update(slot_id.to_be_bytes());
-    h.update((sorted_s.len() as u32).to_be_bytes());
-    for &id in &sorted_s {
-        h.update(id.to_be_bytes());
-    }
-    h.update((enforced_scope.len() as u32).to_be_bytes());
-    h.update(enforced_scope.as_bytes());
-    h.update((enforced_identity.len() as u32).to_be_bytes());
-    h.update(enforced_identity.as_bytes());
-    for pkt in ordered {
-        h.update(pkt.dealer_id.to_be_bytes());
-        h.update(pkt.receiver_id.to_be_bytes());
-        h.update(&*pkt.aead_tag);
-        let mut ch = Sha3_256::new();
-        ch.update(&pkt.ciphertext);
-        h.update(&ch.finalize());
-    }
-    Ok(h.finalize())
-}
-
-/// Step 1 of Distributed Secret `SampleG` (`VK-01`): samples private 2-draw coset Gaussian `z^{(j)}`
-/// and deals degree-`f` Shamir bit shares + blinding polynomials over pairwise AEAD channels.
-pub fn replica_sample_g_begin<R: Rng>(
-    rep: &ReplicaVetKdShare,
-    signer_set: &[NodeId],
-    session_id: u64,
-    slot_id: u64,
-    enforced_scope: &str,
-    enforced_identity: &str,
-    rng: &mut R,
-) -> Result<(ReplicaSampleGSessionState, BTreeMap<NodeId, VetKdSampleGDealPacket>), String> {
-    if enforced_scope.is_empty() || enforced_identity.is_empty() {
-        return Err("EMPTY_VETKD_SCOPE_OR_IDENTITY".into());
-    }
-    if slot_id == VETKD_RESHARE_SELFTEST_SLOT_ID {
-        return Err("VETKD_RESERVED_SELFTEST_SLOT_FORBIDDEN".into());
-    }
-    {
-        let rt = rep.runtime_slots.lock().unwrap();
-        if rt.consumed_slots.contains_key(&slot_id) {
-            return Err(format!("VETKD_PERTURB_SLOT_ALREADY_CONSUMED: slot_id={slot_id}"));
-        }
-    }
-    let sorted_s = canonicalize_sample_g_signers(signer_set)?;
-    let lams = lagrange_mp12_at_zero(&sorted_s)?;
-    let Some(&lam_self) = lams.get(&rep.node_id) else {
-        return Err(format!("REPLICA_NOT_IN_SIGNER_SET: node_id={}", rep.node_id));
-    };
-    let slot = rep.load_slot_clone(slot_id)?;
-
-    // Additive syndrome share `w_{id, j} = [j == S[0]] u_{id} - \lambda_j^S v_off^{(j)} mod Q`:
-    let u_id =
-        hash_identity_to_syndrome_mp12(&rep.mpk.mpk_digest, enforced_scope, enforced_identity);
-    let v_off_share_vec = unpack_poly_vec_mp12_30(&slot.v_off_share_packed, VETKD_K_MP12)?;
-    let is_lead = rep.node_id == sorted_s[0];
-    let w_id_j: [PolyMp12; VETKD_K_MP12] = core::array::from_fn(|r| {
-        let mut p = [0u32; MP12_N];
-        for m in 0..MP12_N {
-            let base = if is_lead { u_id[r].0[m] } else { 0 };
-            let sub = mul_fast_mp12(lam_self, v_off_share_vec[r].0[m]);
-            p[m] = sub_mp12(base, sub);
-        }
-        PolyMp12(p)
-    });
-    // 1 independent `SampleG_{150}` draw per signer (`150 > \eta_{2^{-48}}(\Lambda^\perp(G))`, `|z_j| <= 2,047`,
-    // giving `t`-draw isotropic `Cov(z) = t * sigma_G^2 I_{30}` and `(t - 1)`-of-`t` dishonest-majority privacy; `VK-01`):
-    let mut z_j_signed: Box<[[i32; MP12_N]; VETKD_M1_MP12]> = box_array([0i32; MP12_N]);
-    loop {
-        let mut s1 = [0u8; 32];
-        rng.fill(&mut s1);
-        let (mut z1, _) = sample_g_syndrome(&w_id_j, &s1);
-        s1.zeroize();
-        let mut in_bounds = true;
-        for col in 0..VETKD_M1_MP12 {
-            for m in 0..MP12_N {
-                let v = z1[col][m];
-                if !(-2047..=2047).contains(&v) {
-                    in_bounds = false;
-                }
-                z_j_signed[col][m] = v;
-            }
-            z1[col].zeroize();
-        }
-        if in_bounds {
-            break;
-        }
-    }
-
-    let t = sorted_s.len();
-    let f = (t - 1) / 2;
-    let xs: Vec<(NodeId, u32)> = sorted_s
-        .iter()
-        .map(|&id| (id, ((id as u64) % (Q_MP12 as u64)) as u32))
-        .collect();
-
-    let mut per_peer_bufs: BTreeMap<NodeId, Zeroizing<Vec<u8>>> = sorted_s
-        .iter()
-        .map(|&id| (id, Zeroizing::new(Vec::with_capacity(SAMPLEG_DEAL_U32S * 4))))
-        .collect();
-    let mut higher_f = vec![0u32; f];
-
-    // Deal 92,160 degree-`f` bit shares:
-    for col in 0..VETKD_M1_MP12 {
-        for m in 0..MP12_N {
-            let shifted = (z_j_signed[col][m] + 2048) as u32;
-            for bit in 0..SAMPLEG_BITS_PER_COEFF {
-                let b0 = (shifted >> bit) & 1;
-                for c in higher_f.iter_mut() {
-                    *c = rng.random_range(0..Q_MP12);
-                }
-                for &(pid, x) in &xs {
-                    let val = eval_shamir_poly_mp12(b0, &higher_f, x);
-                    per_peer_bufs
-                        .get_mut(&pid)
-                        .unwrap()
-                        .extend_from_slice(&val.to_le_bytes());
-                }
-            }
-        }
-        z_j_signed[col].zeroize();
-    }
-
-    // Deal 10 degree-`f` random masks `M_{deg, j, c}(X)`:
-    for _ in 0..SAMPLEG_CHECK_LANES {
-        let m0 = rng.random_range(0..Q_MP12);
-        for c in higher_f.iter_mut() {
-            *c = rng.random_range(0..Q_MP12);
-        }
-        for &(pid, x) in &xs {
-            let val = eval_shamir_poly_mp12(m0, &higher_f, x);
-            per_peer_bufs
-                .get_mut(&pid)
-                .unwrap()
-                .extend_from_slice(&val.to_le_bytes());
-        }
-    }
-    higher_f.zeroize();
-
-    // Deal 10 degree-`(t - 1)` zero-at-0 masks `M_{zero, j, c}(X)` (`M(0) == 0`):
-    let mut higher_t = vec![0u32; t - 1];
-    for _ in 0..SAMPLEG_CHECK_LANES {
-        for c in higher_t.iter_mut() {
-            *c = rng.random_range(0..Q_MP12);
-        }
-        for &(pid, x) in &xs {
-            let val = eval_shamir_poly_mp12(0, &higher_t, x);
-            per_peer_bufs
-                .get_mut(&pid)
-                .unwrap()
-                .extend_from_slice(&val.to_le_bytes());
-        }
-    }
-    higher_t.zeroize();
-
-    let mut self_aead_key = [0u8; 32];
-    rng.fill(&mut self_aead_key);
-
-    let mut packets = BTreeMap::new();
-    for &pid in &sorted_s {
-        let mut pt = per_peer_bufs.remove(&pid).unwrap();
-        let pair_seed = if pid == rep.node_id {
-            self_aead_key
-        } else {
-            *rep.prf_book.peer_seeds.get(&pid).ok_or_else(|| {
-                format!(
-                    "MISSING_VETKD_SAMPLEG_PRF_SEED: self={}, peer={pid}",
-                    rep.node_id
-                )
-            })?
-        };
-        let (mut key, nonce, aad) = derive_sample_g_pair_key_nonce(
-            &pair_seed,
-            rep.epoch,
-            session_id,
-            slot_id,
-            rep.node_id,
-            pid,
-        );
-        let cipher = ChaCha20Poly1305::new((&key).into());
-        let tag = cipher
-            .encrypt_inout_detached((&nonce).into(), &aad, pt.as_mut_slice().into())
-            .map_err(|_| "VETKD_SAMPLEG_AEAD_ENCRYPT_FAILED".to_string())?;
-        key.zeroize();
-        packets.insert(
-            pid,
-            VetKdSampleGDealPacket {
-                dealer_id: rep.node_id,
-                receiver_id: pid,
-                ciphertext: ByteBuf::from(core::mem::take(&mut *pt)),
-                aead_tag: ByteArray::new(tag.into()),
-            },
-        );
-    }
-
-    let state = ReplicaSampleGSessionState {
-        node_id: rep.node_id,
-        epoch: rep.epoch,
-        session_id,
-        slot_id,
-        signer_set: sorted_s,
-        enforced_scope: enforced_scope.to_string(),
-        enforced_identity: enforced_identity.to_string(),
-        self_aead_key,
-        z_eval_at_self: box_array([0u32; MP12_N]),
-        check_completed: false,
-    };
-    Ok((state, packets))
-}
-
-/// Step 2 of Distributed Secret `SampleG` (`VK-01`): decrypts all `t` incoming bit-deal packets,
-/// accumulates `Z(x_i)`, and returns the `80`-byte masked `(D_i, V_i)` check vector (`0` bit leakage).
-pub fn replica_sample_g_check(
-    rep: &ReplicaVetKdShare,
-    state: &mut ReplicaSampleGSessionState,
-    transcript_digest: &[u8; 32],
-    incoming_packets: &BTreeMap<NodeId, VetKdSampleGDealPacket>,
-) -> Result<VetKdSampleGCheckEval, String> {
-    if state.node_id != rep.node_id || state.epoch != rep.epoch {
-        return Err("VETKD_SAMPLEG_SESSION_STATE_MISMATCH".into());
-    }
-    if incoming_packets.len() != state.signer_set.len() {
-        return Err("VETKD_SAMPLEG_INCOMING_PACKET_COUNT_MISMATCH".into());
-    }
-    let slot = rep.load_slot_clone(state.slot_id)?;
-
-    // Derive `10` 6-tuples of Fiat-Shamir challenge bases `(r_bit, r_party, s_bit, s_party, s_syn)` in `[1, Q_MP12)`:
-    let mut h_chal = Shake256::default();
-    h_chal.update(b"QTN-VETKD-SAMPLEG-CHAL-V4|");
-    h_chal.update(transcript_digest);
-    let mut xof = h_chal.finalize_xof();
-    let mut draw_nz = || -> u32 {
-        loop {
-            let v = sample_uniform_scalar_xof(&mut xof);
-            if v != 0 {
-                return v;
-            }
-        }
-    };
-    let mut r_bit = [0u32; SAMPLEG_CHECK_LANES];
-    let mut r_party = [0u32; SAMPLEG_CHECK_LANES];
-    let mut s_bit = [0u32; SAMPLEG_CHECK_LANES];
-    let mut s_party = [0u32; SAMPLEG_CHECK_LANES];
-    let mut s_syn = [0u32; SAMPLEG_CHECK_LANES];
-    for c in 0..SAMPLEG_CHECK_LANES {
-        r_bit[c] = draw_nz();
-        r_party[c] = draw_nz();
-        s_bit[c] = draw_nz();
-        s_party[c] = draw_nz();
-        s_syn[c] = draw_nz();
-    }
-
-    let mut deg_evals = vec![0u32; SAMPLEG_CHECK_LANES];
-    let mut zero_evals = vec![0u32; SAMPLEG_CHECK_LANES];
-    let mut r_party_pow = [1u32; SAMPLEG_CHECK_LANES];
-    let mut s_party_pow = [1u32; SAMPLEG_CHECK_LANES];
-    let mut z_sum: Box<[[u32; MP12_N]; VETKD_M1_MP12]> = box_array([0u32; MP12_N]);
-
-    for &dealer_id in &state.signer_set {
-        let pkt = incoming_packets
-            .get(&dealer_id)
-            .ok_or_else(|| format!("MISSING_VETKD_SAMPLEG_PACKET_FROM: {dealer_id}"))?;
-        if pkt.dealer_id != dealer_id
-            || pkt.receiver_id != rep.node_id
-            || pkt.ciphertext.len() != SAMPLEG_DEAL_U32S * 4
-        {
-            return Err("INVALID_VETKD_SAMPLEG_PACKET_ENVELOPE".into());
-        }
-        let pair_seed = if dealer_id == rep.node_id {
-            state.self_aead_key
-        } else {
-            *rep.prf_book
-                .peer_seeds
-                .get(&dealer_id)
-                .ok_or_else(|| format!("MISSING_VETKD_SAMPLEG_PRF_SEED: peer={dealer_id}"))?
-        };
-        let (mut key, nonce, aad) = derive_sample_g_pair_key_nonce(
-            &pair_seed,
-            state.epoch,
-            state.session_id,
-            state.slot_id,
-            dealer_id,
-            rep.node_id,
-        );
-        let mut pt = Zeroizing::new(pkt.ciphertext.to_vec());
-        let cipher = ChaCha20Poly1305::new((&key).into());
-        let dec_res = cipher.decrypt_inout_detached(
-            (&nonce).into(),
-            &aad,
-            pt.as_mut_slice().into(),
-            (&*pkt.aead_tag).into(),
-        );
-        key.zeroize();
-        dec_res.map_err(|_| format!("VETKD_SAMPLEG_AEAD_AUTH_FAILED: dealer={dealer_id}"))?;
-
-        let read_u32_canon = |idx: usize| -> Result<u32, String> {
-            let off = idx * 4;
-            let v = u32::from_le_bytes([pt[off], pt[off + 1], pt[off + 2], pt[off + 3]]);
-            if v >= Q_MP12 {
-                return Err("VETKD_SAMPLEG_NON_CANONICAL_SCALAR".into());
-            }
-            Ok(v)
-        };
-
-        let mut r_bit_pow = [1u32; SAMPLEG_CHECK_LANES];
-        let mut s_bit_pow = [1u32; SAMPLEG_CHECK_LANES];
-        let mut d_party = [0u32; SAMPLEG_CHECK_LANES];
-        let mut b_party = [0u32; SAMPLEG_CHECK_LANES];
-
-        let mut bit_cursor = 0usize;
-        for col in 0..VETKD_M1_MP12 {
-            for m in 0..MP12_N {
-                let mut acc_z = 0u32;
-                for bit in 0..SAMPLEG_BITS_PER_COEFF {
-                    let p_val = read_u32_canon(bit_cursor)?;
-                    bit_cursor += 1;
-                    acc_z = add_mp12(acc_z, mul_fast_mp12(1u32 << bit, p_val));
-                    let quad = mul_fast_mp12(p_val, sub_mp12(p_val, 1));
-                    for c in 0..SAMPLEG_CHECK_LANES {
-                        d_party[c] = add_mp12(d_party[c], mul_fast_mp12(r_bit_pow[c], p_val));
-                        r_bit_pow[c] = mul_fast_mp12(r_bit_pow[c], r_bit[c]);
-                        b_party[c] = add_mp12(b_party[c], mul_fast_mp12(s_bit_pow[c], quad));
-                        s_bit_pow[c] = mul_fast_mp12(s_bit_pow[c], s_bit[c]);
-                    }
-                }
-                let z_jm = sub_mp12(acc_z, 2048);
-                z_sum[col][m] = add_mp12(z_sum[col][m], z_jm);
-            }
-        }
-
-        for c in 0..SAMPLEG_CHECK_LANES {
-            let m_deg_val = read_u32_canon(SAMPLEG_TOTAL_BITS + c)?;
-            let m_zero_val = read_u32_canon(SAMPLEG_TOTAL_BITS + SAMPLEG_CHECK_LANES + c)?;
-            let d_term = mul_fast_mp12(r_party_pow[c], d_party[c]);
-            deg_evals[c] = add_mp12(deg_evals[c], add_mp12(m_deg_val, d_term));
-            r_party_pow[c] = mul_fast_mp12(r_party_pow[c], r_party[c]);
-
-            let b_term = mul_fast_mp12(s_party_pow[c], b_party[c]);
-            zero_evals[c] = add_mp12(zero_evals[c], add_mp12(m_zero_val, b_term));
-            s_party_pow[c] = mul_fast_mp12(s_party_pow[c], s_party[c]);
-        }
-    }
-
-    // Fold syndrome residual `E_{syn}(x_i) = G * Z(x_i) + V_{off}(x_i) - u_{id} mod Q`:
-    let gz_self = gadget_mul_modq(&z_sum);
-    let v_off_share_vec = unpack_poly_vec_mp12_30(&slot.v_off_share_packed, VETKD_K_MP12)?;
-    let u_id = hash_identity_to_syndrome_mp12(
-        &rep.mpk.mpk_digest,
-        &state.enforced_scope,
-        &state.enforced_identity,
-    );
-    let mut s_syn_pow = [1u32; SAMPLEG_CHECK_LANES];
-    for row in 0..VETKD_K_MP12 {
-        for m in 0..MP12_N {
-            let e_rm = sub_mp12(
-                add_mp12(gz_self[row].0[m], v_off_share_vec[row].0[m]),
-                u_id[row].0[m],
-            );
-            for c in 0..SAMPLEG_CHECK_LANES {
-                zero_evals[c] = add_mp12(zero_evals[c], mul_fast_mp12(s_syn_pow[c], e_rm));
-                s_syn_pow[c] = mul_fast_mp12(s_syn_pow[c], s_syn[c]);
-            }
-        }
-    }
-
-    state.z_eval_at_self = z_sum;
-    state.check_completed = true;
-    Ok(VetKdSampleGCheckEval {
-        node_id: rep.node_id,
-        deg_evals,
-        zero_evals,
-    })
-}
-
-pub(crate) fn verify_degree_at_most_f(xs: &[u32], ys: &[u32], f: usize) -> bool {
-    let k = f + 1;
-    if xs.len() != ys.len() || xs.len() <= k {
-        return false;
-    }
-    for m in k..xs.len() {
-        let xm = xs[m];
-        let mut interp = 0u32;
-        for u in 0..k {
-            let mut num = 1u32;
-            let mut den = 1u32;
-            for v in 0..k {
-                if u == v {
-                    continue;
-                }
-                num = mul_fast_mp12(num, sub_mp12(xm, xs[v]));
-                den = mul_fast_mp12(den, sub_mp12(xs[u], xs[v]));
-            }
-            let lu = mul_fast_mp12(num, inv_mp12(den));
-            interp = add_mp12(interp, mul_fast_mp12(ys[u], lu));
-        }
-        if interp != ys[m] {
-            return false;
-        }
-    }
-    true
-}
-
-/// Step 3 of Distributed Secret `SampleG` (`VK-01`): verifies `\deg(D) <= f` and `\sum \lambda_u V_u == 0`
-/// across all `t` signers BEFORE releasing one-time-pad-masked `\delta_i = \lambda_i^S (Z(x_i) - b_{slot}^{(i)}) mod Q`
-/// (`28,800 B`, zero bits of `z` leaked!).
-pub fn replica_sample_g_open_delta(
-    rep: &ReplicaVetKdShare,
-    mut state: ReplicaSampleGSessionState,
-    all_checks: &[VetKdSampleGCheckEval],
-) -> Result<Vec<u8>, String> {
-    if !state.check_completed || state.node_id != rep.node_id || state.epoch != rep.epoch {
-        return Err("VETKD_SAMPLEG_CHECK_NOT_COMPLETED".into());
-    }
-    let t = state.signer_set.len();
-    if all_checks.len() != t {
-        return Err("VETKD_SAMPLEG_CHECK_EVAL_COUNT_MISMATCH".into());
-    }
-    let check_map: BTreeMap<NodeId, &VetKdSampleGCheckEval> =
-        all_checks.iter().map(|c| (c.node_id, c)).collect();
-    if check_map.len() != t {
-        return Err("DUPLICATE_VETKD_SAMPLEG_CHECK_NODE".into());
-    }
-    let lams = lagrange_mp12_at_zero(&state.signer_set)?;
-    let xs: Vec<u32> = state
-        .signer_set
-        .iter()
-        .map(|&id| ((id as u64) % (Q_MP12 as u64)) as u32)
-        .collect();
-    let f = (t - 1) / 2;
-
-    for id in &state.signer_set {
-        let Some(ev) = check_map.get(id) else {
-            return Err("MISSING_VETKD_SAMPLEG_CHECK_NODE".into());
-        };
-        if ev.deg_evals.len() != SAMPLEG_CHECK_LANES
-            || ev.zero_evals.len() != SAMPLEG_CHECK_LANES
-            || ev.deg_evals.iter().any(|&v| v >= Q_MP12)
-            || ev.zero_evals.iter().any(|&v| v >= Q_MP12)
-        {
-            return Err("MALFORMED_VETKD_SAMPLEG_CHECK_VECTOR".into());
-        }
-    }
-
-    for c in 0..SAMPLEG_CHECK_LANES {
-        let ys_deg: Vec<u32> = state
-            .signer_set
-            .iter()
-            .map(|id| check_map[id].deg_evals[c])
-            .collect();
-        if !verify_degree_at_most_f(&xs, &ys_deg, f) {
-            return Err("VETKD_SAMPLEG_DEGREE_CHECK_FAILED".into());
-        }
-        let mut zero_at_0 = 0u32;
-        for &id in &state.signer_set {
-            zero_at_0 = add_mp12(
-                zero_at_0,
-                mul_fast_mp12(lams[&id], check_map[&id].zero_evals[c]),
-            );
-        }
-        if zero_at_0 != 0 {
-            return Err("VETKD_SAMPLEG_NORM_OR_SYNDROME_CHECK_FAILED".into());
-        }
-    }
-
-    let slot = rep.load_slot_clone(state.slot_id)?;
-    let lam_self = lams[&rep.node_id];
-    let mut delta_i_vec = Vec::with_capacity(VETKD_M1_MP12);
-    for col in 0..VETKD_M1_MP12 {
-        let mut p = [0u32; MP12_N];
-        for m in 0..MP12_N {
-            let diff = sub_mp12(state.z_eval_at_self[col][m], slot.b_mask_polys[col][m]);
-            p[m] = mul_fast_mp12(lam_self, diff);
-        }
-        delta_i_vec.push(PolyMp12(p));
-        state.z_eval_at_self[col].zeroize();
-    }
-    Ok(pack_poly_slice_mp12_30(&delta_i_vec))
-}
-
-/// Sums `t` signers' `28,800`-byte `\delta_i` shares into `\Delta = z - b_{slot} mod Q_MP12` (`VK-01`).
-pub fn combine_vetkd_delta_z_shares(
-    delta_shares: &BTreeMap<NodeId, Vec<u8>>,
-    signer_set: &[NodeId],
-) -> Result<(Vec<u8>, [u8; 32]), String> {
-    let sorted_s = canonicalize_sample_g_signers(signer_set)?;
-    if delta_shares.len() != sorted_s.len() {
-        return Err("VETKD_DELTA_Z_SHARE_COUNT_MISMATCH".into());
-    }
-    let mut acc = vec![PolyMp12::ZERO; VETKD_M1_MP12];
-    for &id in &sorted_s {
-        let raw = delta_shares
-            .get(&id)
-            .ok_or_else(|| format!("MISSING_VETKD_DELTA_Z_SHARE: node={id}"))?;
-        if raw.len() != VETKD_DELTA_Z_PACKED_BYTES {
-            return Err("INVALID_VETKD_DELTA_Z_SHARE_LEN".into());
-        }
-        let vec_i = unpack_poly_vec_mp12_30(raw, VETKD_M1_MP12)?;
-        for col in 0..VETKD_M1_MP12 {
-            acc[col] = acc[col].add(&vec_i[col]);
-        }
-    }
-    let packed = pack_poly_slice_mp12_30(&acc);
-    let digest = compute_vetkd_delta_z_digest(&packed);
-    Ok((packed, digest))
-}
-
 /// Executes the active-secure Oblivious `SampleG` MPC protocol across `signer_set` (`R2-VK-01`, `R2-VK-04`).
 ///
 /// Guarantees honest-majority (`<= f = (t - 1) / 2` active malicious signers) privacy with
-/// zero coalition knowledge of `z`, exact `|S| == mpk.threshold` enforcement, and 6-lane active
+/// zero coalition knowledge of `z`, exact `|S| == mpk.threshold` enforcement, and seven-lane active
 /// polynomial inner-product verification before opening `\Delta = (z - b_{slot}) mod Q_MP12`.
 pub fn run_quorum_distributed_sample_g<R: Rng>(
     reps: &BTreeMap<NodeId, ReplicaVetKdShare>,
@@ -6652,6 +6303,13 @@ fn compute_replica_encrypted_share_with_delta(
     let delta_z_digest = compute_vetkd_delta_z_digest(delta_z_packed);
     if slot_id != VETKD_RESHARE_SELFTEST_SLOT_ID {
         let mut rt = rep.runtime_slots.lock().unwrap();
+        if rt
+            .reserved_slots
+            .get(&slot_id)
+            .is_some_and(|&s| s != session_id)
+        {
+            return Err("VETKD_SLOT_RESERVED".into());
+        }
         if let Some(&(bound_sid, bound_digest)) = rt.consumed_slots.get(&slot_id) {
             if bound_sid != session_id || !ct_eq_bytes(&bound_digest, &delta_z_digest) {
                 return Err(format!("VETKD_PERTURB_SLOT_ALREADY_CONSUMED: slot_id={slot_id}"));
@@ -6687,12 +6345,16 @@ fn compute_replica_encrypted_share_with_delta(
     // `y_1^{(i)} = lam * \tilde{p}_1^{(i)} + lam * \Delta`:
     let delta_ntt: [NttPolyMp12; VETKD_M1_MP12] =
         core::array::from_fn(|n| PolyMp12(delta_z_modq[n]).ntt());
+    let trap_ntt = rep.r_trap_ntt.get_or_init(|| {
+        SecretMatrix(box_array_from_fn(|l| {
+            core::array::from_fn(|n| PolyMp12(rep.r_trap_share[l][n]).ntt())
+        }))
+    });
     let mut y_share_polys: Box<[[u32; MP12_N]; VETKD_SK_POLYS_MP12]> = box_array([0u32; MP12_N]);
     for l in 0..VETKD_M0_MP12 {
         let mut rz_ntt = NttPolyMp12::ZERO;
         for n in 0..VETKD_M1_MP12 {
-            let r_ntt = PolyMp12(rep.r_trap_share[l][n]).ntt();
-            rz_ntt.add_assign(&r_ntt.pointwise_mul(&delta_ntt[n]));
+            rz_ntt.add_assign(&trap_ntt[l][n].pointwise_mul(&delta_ntt[n]));
         }
         let rz = rz_ntt.inv_ntt();
         for m in 0..MP12_N {
@@ -6838,7 +6500,7 @@ pub fn replica_derive_encrypted_vetkd_share_with_delta(
     Ok(computed.enc_share.clone())
 }
 
-/// Runs 3-step Distributed Secret `SampleG` + optimistic encrypted share derivation across `signer_set` (`VK-01`, `VK-06`).
+/// Runs oblivious `SampleG` + optimistic encrypted share derivation across `signer_set` (`VK-01`, `VK-06`).
 #[allow(clippy::too_many_arguments)]
 pub fn derive_quorum_encrypted_vetkd_shares<R: Rng>(
     reps: &BTreeMap<NodeId, ReplicaVetKdShare>,
@@ -7192,7 +6854,7 @@ pub fn replica_prove_dispute_vetkd_share_with_delta<R: Rng>(
     salt_aux0.zeroize();
     salt_quot.zeroize();
     let (aux0_com, quot_com, proof) = res?;
-    let opening = rep.public_anchor.open_slot(computed.slot_id)?;
+    let opening = rep.open_anchor_slot(computed.slot_id)?;
     let mut enc = computed.enc_share.clone();
     enc.slot_id = computed.slot_id;
     enc.anchor_opening = Some(opening.clone());
@@ -7763,9 +7425,12 @@ mod tests {
         // 1. Sender encrypts BEFORE key extraction ever occurs (true offline IBE!).
         let pre_ct = vetkd_ibe_encrypt(&mpk, scope, identity, b"sent-before-extraction", &mut rng);
         assert_eq!(pre_ct.kem_packed.len(), VETKD_CT_KEM_PACKED_BYTES);
-        assert_eq!(pre_ct.encrypted_payload.len(), b"sent-before-extraction".len());
+        assert_eq!(
+            pre_ct.encrypted_payload.len(),
+            b"sent-before-extraction".len()
+        );
 
-        // 2. Receiver extracts `sk_id` ONCE from `{1, 3, 5}` via 3-step Distributed Secret `SampleG`:
+        // 2. Receiver extracts `sk_id` ONCE from `{1, 3, 5}` via oblivious `SampleG`:
         let (tpk, tsk) = generate_transport_keypair(&mut rng);
         assert_eq!(tpk.b_tpk_packed.len(), VETKD_TPK_B_PACKED_BYTES);
         let quorum = [1u32, 3, 5];
@@ -7984,7 +7649,7 @@ mod tests {
         assert_eq!((mpk2.threshold, mpk2.num_parties, mpk2.dealer_count), (11, 16, 9));
 
         // Quorum of `11` Epoch-2 replicas (including `NodeId = 21..=29 > 20`!) extracts `sk_id`
-        // via 3-step Distributed Secret `SampleG`, AND Replica `27 > 20` generates & verifies a
+        // via oblivious `SampleG`, AND Replica `27 > 20` generates & verifies a
         // dispute-only `112 x 4,096` `VetKdExtractShareAir` STARK proof (`VK-01`, `VK-06`)!
         let (tpk, tsk) = generate_transport_keypair(&mut rng);
         let quorum2: Vec<NodeId> = vec![2, 7, 13, 18, 21, 22, 24, 25, 27, 28, 29];
@@ -8084,104 +7749,6 @@ mod tests {
         bad_mpk.b_packed.as_mut()[0] ^= 0x01; // corrupt B while keeping cached mpk_digest & rho_a!
         assert!(bad_mpk.validate().is_err());
         assert!(try_vetkd_ibe_encrypt(&bad_mpk, scope, identity, b"x", &mut rng).is_err());
-    }
-
-    #[test]
-    fn vk01_distributed_sample_g_hides_z_and_rejects_malformed_shares() {
-        let mut rng = ChaCha20Rng::seed_from_u64(0x2026_04B1);
-        let prf = setup_pairwise_prf_network(5, &mut rng);
-        let (mpk, reps) = run_pq_vetkd_dkg_with_ids(1, 3, &[1, 2, 3, 4, 5], 4, &prf, &mut rng).unwrap();
-        let quorum = [1u32, 3, 5];
-        let scope = "self:vk01";
-        let identity = "audit-record";
-
-        // 1. Run Step 1 + Step 2 and verify tampering `deg_evals` or `zero_evals` aborts Step 3 BEFORE any `\delta_i` opens:
-        let mut states = BTreeMap::new();
-        let mut all_pkts = Vec::new();
-        let mut inbox: BTreeMap<NodeId, BTreeMap<NodeId, VetKdSampleGDealPacket>> =
-            quorum.iter().map(|&id| (id, BTreeMap::new())).collect();
-        for &id in &quorum {
-            let (st, pkts) =
-                replica_sample_g_begin(&reps[&id], &quorum, 77, 0, scope, identity, &mut rng).unwrap();
-            states.insert(id, st);
-            for (rid, p) in pkts {
-                all_pkts.push(p.clone());
-                inbox.get_mut(&rid).unwrap().insert(id, p);
-            }
-        }
-        let fs = compute_sample_g_transcript_digest(
-            &mpk.mpk_digest,
-            1,
-            77,
-            0,
-            &quorum,
-            scope,
-            identity,
-            &all_pkts,
-        )
-        .unwrap();
-        let mut checks = Vec::new();
-        for &id in &quorum {
-            checks.push(
-                replica_sample_g_check(&reps[&id], states.get_mut(&id).unwrap(), &fs, &inbox[&id])
-                    .unwrap(),
-            );
-        }
-
-        // Corrupt degree evaluation from party 5 -> honest party 1 MUST abort without releasing `\delta_1`:
-        let mut bad_deg = checks.clone();
-        bad_deg[2].deg_evals[0] = (bad_deg[2].deg_evals[0] + 1) % Q_MP12;
-        let st1_for_deg = ReplicaSampleGSessionState {
-            node_id: 1,
-            epoch: 1,
-            session_id: 77,
-            slot_id: 0,
-            signer_set: quorum.to_vec(),
-            enforced_scope: scope.to_string(),
-            enforced_identity: identity.to_string(),
-            self_aead_key: states[&1].self_aead_key,
-            z_eval_at_self: states[&1].z_eval_at_self.clone(),
-            check_completed: true,
-        };
-        assert!(replica_sample_g_open_delta(&reps[&1], st1_for_deg, &bad_deg).is_err());
-
-        // Corrupt binary/syndrome evaluation from party 5 -> honest party 1 MUST abort:
-        let mut bad_zero = checks.clone();
-        bad_zero[2].zero_evals[0] = (bad_zero[2].zero_evals[0] + 1) % Q_MP12;
-        let st1_for_zero = ReplicaSampleGSessionState {
-            node_id: 1,
-            epoch: 1,
-            session_id: 77,
-            slot_id: 0,
-            signer_set: quorum.to_vec(),
-            enforced_scope: scope.to_string(),
-            enforced_identity: identity.to_string(),
-            self_aead_key: states[&1].self_aead_key,
-            z_eval_at_self: states[&1].z_eval_at_self.clone(),
-            check_completed: true,
-        };
-        assert!(replica_sample_g_open_delta(&reps[&1], st1_for_zero, &bad_zero).is_err());
-
-        // Honest checks succeed and produce uniform one-time-pad-masked `\Delta = z - b_{slot}` (`||Delta||_∞ ~ Q/2 >> ||z||_∞`):
-        let mut deltas = BTreeMap::new();
-        for &id in &quorum {
-            deltas.insert(
-                id,
-                replica_sample_g_open_delta(&reps[&id], states.remove(&id).unwrap(), &checks).unwrap(),
-            );
-        }
-        let (delta_packed, _) = combine_vetkd_delta_z_shares(&deltas, &quorum).unwrap();
-        let delta_polys = unpack_poly_vec_mp12_30(&delta_packed, VETKD_M1_MP12).unwrap();
-        let max_centered = delta_polys
-            .iter()
-            .flat_map(|p| p.0.iter())
-            .map(|&c| center_mp12(c).unsigned_abs())
-            .max()
-            .unwrap();
-        assert!(
-            max_centered > Q_MP12 / 3,
-            "opened Delta must be masked across full Z_Q (got max_centered={max_centered}), never exposing short z"
-        );
     }
 
     #[test]

@@ -49,9 +49,11 @@ use zeroize::{Zeroize, Zeroizing};
 
 #[path = "signer_material.rs"]
 mod material;
+#[path = "signer_vetkd_slots.rs"]
+mod slots;
 
 const VAULT_MAGIC: &[u8; 8] = b"QTNVLT21";
-const VAULT_FORMAT_VERSION: u16 = 25;
+const VAULT_FORMAT_VERSION: u16 = 26;
 const VAULT_HEADER_LEN: usize = 8 + 2 + 16 + 12; // magic + version + salt + nonce = 38 B
 pub const VAULT_KDF_ROUNDS: u32 = 100_000;
 /// Production RFC 9106 Argon2id memory parameter (`65,536 KiB` = `64 MiB`, `X-03`).
@@ -83,6 +85,10 @@ pub struct VetKdDerivedBinding {
     pub transcript_digest: ByteArray<32>,
     #[cbor(key = 7)]
     pub output_digest: ByteArray<32>,
+    #[cbor(key = 8)]
+    pub retain_through: u64,
+    #[cbor(key = 9)]
+    pub path: Option<qtn_core::pq_vetkd::protocol::DeliveryPath>,
 }
 
 /// Sentinel `sub_slot` written by [`IsolatedSignerVault::consume_bundle`] to tombstone an entire
@@ -213,7 +219,7 @@ impl ConsumedNonceFrame {
     }
     fn canonical(&self) -> bool {
         use NonceTombstoneKind::*;
-        if self.bitmap & !ALL_SLOTS != 0 {
+        if self.kind != VetKdSession && self.bitmap & !ALL_SLOTS != 0 {
             return false;
         }
         match self.kind {
@@ -228,15 +234,16 @@ impl ConsumedNonceFrame {
                     })
             }
             VetKdSession => {
-                self.bitmap == 0
-                    && (if self.key_id == [0; 32] {
-                        self.sub_slot == 0 && self.request_digest == [0; 32]
-                    } else {
-                        self.key_slot == ThresholdKeySlot::VetKd
-                            && (1..=1 << 20).contains(&self.sub_slot)
-                            && self.primary_id >> 56 < 5
-                            && self.primary_id & ((1 << 56) - 1) != 0
-                    })
+                if self.key_id == [0; 32] {
+                    self.bitmap == 0 && self.sub_slot == 0 && self.request_digest == [0; 32]
+                } else {
+                    self.key_slot == ThresholdKeySlot::VetKd
+                        && (1..=qtn_core::threshold::MASTER_LIMIT)
+                            .contains(&u64::from(self.sub_slot))
+                        && u64::from(self.bitmap) < qtn_core::threshold::MASTER_LIMIT
+                        && self.primary_id >> 56 < 5
+                        && self.primary_id & ((1 << 56) - 1) != 0
+                }
             }
             GenesisApproval => {
                 self.epoch == 1 && self.primary_id == 1 && self.bitmap == 0 && self.sub_slot == 0
@@ -389,9 +396,8 @@ impl JournalIndex {
                 .materials
                 .insert((f.key_slot, f.key_id, f.epoch, f.binding_digest)),
             VetKdSession => {
-                let Some(slot_id) = f.sub_slot.checked_sub(1) else {
-                    return Err("invalid zero vetKD use_index".into());
-                };
+                // The per-master use index never resets. The slot number resets at rotation.
+                let slot_id = f.bitmap;
                 if self.derived.contains_key(&(f.key_id, f.primary_id))
                     || self.uses.contains(&(f.key_id, f.sub_slot))
                     || self.epoch_slots.contains(&(f.key_id, f.epoch, slot_id))
@@ -478,10 +484,10 @@ pub struct SignerVaultData {
     #[cbor(key = 6)]
     pub kem_dk: ByteBuf,
     /// Current epoch canonical `ML-DSA-65` share coefficients (`1,280` mod `q` for `Root`/`Ica`;
-    /// strictly empty for `VetKd` format v23).
+    /// strictly empty for `VetKd`).
     #[cbor(key = 7)]
     pub share_coeffs: Vec<u64>,
-    /// Optional legacy blinding vector coefficients (strictly empty for `VetKd` format v23).
+    /// Optional legacy blinding vector coefficients (strictly empty for `VetKd`).
     #[cbor(key = 8)]
     pub blind_coeffs: Vec<u64>,
     /// Private 32-byte blinding salt `rho_i^(e)` opening on-chain Poseidon2 commitment `C_i^(e)`.
@@ -492,7 +498,7 @@ pub struct SignerVaultData {
     pub pairwise_seeds: BTreeMap<NodeId, ByteArray<32>>,
     #[cbor(key = 11)]
     pub offline: Option<crate::ceremony_net::StoredKey>,
-    /// Compact Module-MP12 `PQ-vetKD` V3 vault payload (`ByteBuf`, `VAULT_FORMAT_VERSION = 25`).
+    /// Compact Module-MP12 `PQ-vetKD` V3 vault payload (`ByteBuf`, encrypted slot records live separately).
     #[cbor(key = 12)]
     pub vetkd_mp12_payload: Option<ByteBuf>,
 }
@@ -572,7 +578,7 @@ impl SignerVaultData {
         }
     }
 
-    /// Generates a fresh `ThresholdKeySlot::VetKd` format-v23 vault holding a compact binary
+    /// Generates a fresh `ThresholdKeySlot::VetKd` vault holding a compact binary
     /// Module-MP12 `vetkd_mp12_payload`.
     pub fn generate_fresh_vetkd(
         node_id: NodeId,
@@ -605,13 +611,13 @@ impl SignerVaultData {
         }
     }
 
-    /// Enforces format-v23 share semantics and algebraically verifies `VetKd` vault openings (`Z07`, `V14`).
+    /// Enforces current share semantics and algebraically verifies `VetKd` vault openings (`Z07`, `V14`).
     pub fn validate_share_semantics(&self) -> Result<(), String> {
         match self.key_slot {
             ThresholdKeySlot::VetKd => {
                 if !self.share_coeffs.is_empty() || !self.blind_coeffs.is_empty() {
                     return Err(
-                        "VAULT_CORRUPT: VetKd format v23 vault must not contain legacy u64 share_coeffs/blind_coeffs"
+                        "VAULT_CORRUPT: VetKd vault must not contain legacy u64 share_coeffs/blind_coeffs"
                             .into(),
                     );
                 }
@@ -850,6 +856,7 @@ pub struct IsolatedSignerVault<E: StorageContext> {
     pub(crate) using_staged: bool,
     vault_meta: Option<Metadata<E, U64, Vec<u8>>>,
     nonce_meta: Option<Metadata<E, U64, Vec<u8>>>,
+    vetkd_slots: Option<Metadata<E, slots::SlotKey, Vec<u8>>>,
     dispute_meta: Option<Metadata<E, material::DeliveryKey, Vec<u8>>>,
     wal: Option<FixedJournal<E, ConsumedNonceFrame>>,
     poisoned: bool,
@@ -943,6 +950,36 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             raw_payload,
             self.data.pairwise_prf_book(),
         )?;
+        let key_id = mpk.master_key_id()?;
+        {
+            let mut rt = rep
+                .runtime_slots
+                .lock()
+                .map_err(|_| "slot cache poisoned")?;
+            rt.detached_slots.extend(
+                rep.public_anchor
+                    .perturb_commitments
+                    .keys()
+                    .copied()
+                    .filter(|&id| self.has_slot_record(&rep, id)),
+            );
+            for f in self
+                .journal_index
+                .derived
+                .values()
+                .filter(|f| f.key_id == key_id && f.epoch == epoch)
+            {
+                let slot = u64::from(f.bitmap);
+                rt.reserved_slots.insert(slot, f.primary_id);
+                if let Some(b) = self.load_vetkd_derived_binding(f.primary_id, &f.binding_digest)? {
+                    if b.slot_id != slot || b.epoch != epoch {
+                        return Err("vetKD WAL and persisted binding disagree".into());
+                    }
+                    rt.consumed_slots
+                        .insert(slot, (b.session_id, *b.delta_z_digest));
+                }
+            }
+        }
         let arc = Arc::new(rep);
         self.cached_vetkd_share = Some(VerifiedPool {
             commitment: arc.public_anchor.anchor_commitment(epoch, node)?,
@@ -1045,6 +1082,10 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
                 "VAULT_ALREADY_EXISTS: encrypted signer vault already initialized under '{partition_prefix}'; refusing overwrite"
             ));
         }
+        let mut vetkd_slots =
+            Some(material::partition(&context, partition_prefix, "vetkd_slots").await?);
+        let mut data = data;
+        slots::provision(&mut vetkd_slots, &mut data).await?;
         let enc = encrypt_vault_bytes(&data, passphrase, kdf_rounds)?;
         vault_meta.put(vault_blob_meta_key(), enc);
         vault_meta = vault_meta
@@ -1078,6 +1119,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             using_staged: false,
             data,
             vault_meta: Some(vault_meta),
+            vetkd_slots,
             nonce_meta: Some(material::partition(&context, partition_prefix, "nonce_stock").await?),
             dispute_meta: Some(
                 material::partition(&context, partition_prefix, "dispute_seeds").await?,
@@ -1141,14 +1183,14 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         )
         .await
         .map_err(|e| format!("open signer vault Metadata failed: {e}"))?;
-        let raw = vault_meta
-            .get(&vault_blob_meta_key())
-            .ok_or_else(|| {
-                format!(
-                    "VAULT_NOT_FOUND: no encrypted signer vault initialized under '{partition_prefix}'"
-                )
-            })?;
+        let raw = vault_meta.get(&vault_blob_meta_key()).ok_or_else(|| {
+            format!(
+                "VAULT_NOT_FOUND: no encrypted signer vault initialized under '{partition_prefix}'"
+            )
+        })?;
         let data = decrypt_vault_bytes(raw, passphrase, kdf_rounds)?;
+        let vetkd_slots =
+            Some(material::partition(&context, partition_prefix, "vetkd_slots").await?);
 
         let wal = FixedJournal::<E, ConsumedNonceFrame>::init(
             context.child("nonce_wal"),
@@ -1173,6 +1215,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             using_staged: false,
             data,
             vault_meta: Some(vault_meta),
+            vetkd_slots,
             nonce_meta: Some(material::partition(&context, partition_prefix, "nonce_stock").await?),
             dispute_meta: Some(
                 material::partition(&context, partition_prefix, "dispute_seeds").await?,
@@ -1281,6 +1324,17 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             }
             NonceTombstoneKind::VetKdSession => {
                 self.consumed_vetkd_sessions.insert(frame.primary_id);
+                if frame.key_id != [0; 32] {
+                    if let Some(cached) = self.matching_pool() {
+                        cached
+                            .share
+                            .runtime_slots
+                            .lock()
+                            .unwrap()
+                            .reserved_slots
+                            .insert(u64::from(frame.bitmap), frame.primary_id);
+                    }
+                }
             }
             _ => {}
         }
@@ -1319,6 +1373,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         }
         self.retire_allocations(Some(h)).await?;
         self.expire_disputes(h).await?;
+        self.expire_vetkd_slots(h).await?;
         let mut meta = self.take_vault_meta()?;
         self.poisoned = true;
 
@@ -1706,6 +1761,8 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         {
             return Err("cannot replace an active DKG".into());
         }
+        let mut next = next;
+        slots::provision(&mut self.vetkd_slots, &mut next).await?;
         let enc = encrypt_vault_bytes(&next, passphrase, self.kdf_rounds)?;
         let mut meta = self.take_vault_meta()?;
         self.poisoned = true;
@@ -1819,6 +1876,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         self.cached_vetkd_share = None;
         self.data = blank;
         self.poisoned = false;
+        self.erase_vetkd_epoch(self.data.epoch).await?;
         Ok(())
     }
 
@@ -1885,6 +1943,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         }
         self.staged = None;
         self.poisoned = false;
+        self.erase_vetkd_epoch(epoch).await?;
         Ok(())
     }
 
@@ -1982,6 +2041,8 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             return Err("resolve existing rotation first".into());
         }
         let pending = rotation.as_ref().and_then(|r| r.pending);
+        let mut next = next;
+        slots::provision(&mut self.vetkd_slots, &mut next).await?;
         let enc = encrypt_vault_bytes(&next, passphrase, self.kdf_rounds)?;
         if pending.is_none() {
             self.retire_allocations(None).await?;
@@ -2012,6 +2073,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         } else {
             self.cached_vetkd_share = None;
             self.data = next;
+            self.erase_vetkd_epoch(new_epoch - 1).await?;
         }
         self.poisoned = false;
         Ok(())
@@ -2121,6 +2183,36 @@ mod tests {
             ..reserve
         };
         index.accept(sid).unwrap();
+        let rotated = ConsumedNonceFrame {
+            epoch: 8,
+            sub_slot: 20,
+            primary_id: 71,
+            bitmap: 0,
+            ..sid
+        };
+        index.accept(rotated).unwrap();
+        assert!(index
+            .accept(ConsumedNonceFrame {
+                primary_id: 72,
+                sub_slot: 21,
+                ..rotated
+            })
+            .is_err());
+        assert!(index
+            .accept(ConsumedNonceFrame {
+                primary_id: 72,
+                bitmap: 1,
+                ..rotated
+            })
+            .is_err());
+        index
+            .accept(ConsumedNonceFrame {
+                primary_id: 72,
+                sub_slot: 21,
+                bitmap: 1,
+                ..rotated
+            })
+            .unwrap();
         assert!(index
             .accept(ConsumedNonceFrame {
                 epoch: 8,
@@ -2214,6 +2306,8 @@ mod tests {
             .await
             .unwrap();
             let mut binding = VetKdDerivedBinding {
+                retain_through: u64::MAX,
+                path: None,
                 decision: ByteArray::new([1; 32]),
                 epoch: 1,
                 session_id: 9,
@@ -2723,6 +2817,145 @@ mod tests {
     }
 
     #[test]
+    fn detached_vetkd_slots_survive_restart_and_expire_only_after_disputes() {
+        use qtn_core::pq_vetkd::{
+            replica_vetkd_share_to_vault_bytes, run_pq_vetkd_dkg_with_ids, vetkd_epoch_header,
+        };
+        use rand::SeedableRng;
+        let mut rng = rand_chacha::ChaCha20Rng::seed_from_u64(351);
+        let books = qtn_core::shamir::setup_pairwise_prf_network(4, &mut rng);
+        let (master, mut reps) =
+            run_pq_vetkd_dkg_with_ids(2, 3, &[1, 2, 3, 4], 1, &books, &mut rng).unwrap();
+        let mut rep = reps.remove(&1).unwrap();
+        let data = SignerVaultData::generate_fresh_vetkd(
+            1,
+            2,
+            replica_vetkd_share_to_vault_bytes(&rep),
+            books[&1].peer_seeds.clone(),
+        );
+        // Exercise real-sized independent envelopes without a distributed
+        // ceremony. These duplicate polynomials are only a storage fixture.
+        let template = rep.perturbation_pool[&0].clone();
+        let flat = Zeroizing::new(
+            template
+                .perturb_polys
+                .iter()
+                .flatten()
+                .copied()
+                .collect::<Vec<_>>(),
+        );
+        for id in 1..=440 {
+            let mut slot = template.clone();
+            slot.slot_id = id;
+            rng.fill(&mut slot.salt_perturb);
+            slot.perturbation_commitment =
+                qtn_zk::compute_mp12_perturbation_commitment(2, id, 1, &flat, &slot.salt_perturb)
+                    .unwrap();
+            rep.public_anchor
+                .perturb_commitments
+                .insert(id, ByteArray::new(slot.perturbation_commitment));
+            rep.public_anchor
+                .pool_v_off_packed
+                .insert(id, ByteBuf::from(slot.v_off_packed.clone()));
+            rep.perturbation_pool.insert(id, slot);
+        }
+        let frame = ConsumedNonceFrame {
+            kind: NonceTombstoneKind::VetKdSession,
+            key_slot: ThresholdKeySlot::VetKd,
+            epoch: 2,
+            primary_id: 42,
+            sub_slot: 810,
+            bitmap: 440,
+            key_id: master.master_key_id().unwrap(),
+            request_digest: [1; 32],
+            binding_digest: [2; 32],
+        };
+        assert_eq!(
+            ConsumedNonceFrame::decode(
+                ConsumedNonceFrame {
+                    bitmap: 1_000_000,
+                    ..frame
+                }
+                .encode()
+            )
+            .unwrap()
+            .bitmap,
+            1_000_000
+        );
+        let binding = VetKdDerivedBinding {
+            decision: ByteArray::new(frame.binding_digest),
+            epoch: 2,
+            session_id: 42,
+            slot_id: 440,
+            delta_z_digest: ByteArray::new([3; 32]),
+            transcript_digest: ByteArray::new([4; 32]),
+            output_digest: ByteArray::new([5; 32]),
+            retain_through: 101,
+            path: None,
+        };
+        deterministic::Runner::seeded(351).start(|ctx| async move {
+            let mut v = IsolatedSignerVault::create_with_rounds(
+                ctx.child("first"),
+                "stock",
+                data,
+                b"pass",
+                50,
+            )
+            .await
+            .unwrap();
+            v.save_pool_slots(&rep, 1, 441).await.unwrap();
+            let mut next = v.data.clone();
+            let mut header = vetkd_epoch_header(&rep).unwrap();
+            assert!(header.len() < MAX_ENCRYPTED_VAULT_BYTES / 8);
+            next.vetkd_mp12_payload = Some(ByteBuf::from(std::mem::take(&mut *header)));
+            let root = next.active_share_commitment().unwrap();
+            v.stage_pool(&next, b"pass").await.unwrap();
+            v.accept_pool(next, root).await.unwrap();
+            drop(rep);
+            let loaded = v.load_cached_vetkd_share(2, &master).unwrap();
+            assert!(loaded.has_available_slot(440));
+            assert!(loaded.perturbation_pool.is_empty());
+            assert!(v.open_reserved_slot(&loaded, &frame).is_err());
+            v.record_authorized(frame).await.unwrap();
+            assert!(!loaded.has_available_slot(440));
+            v.open_reserved_slot(&loaded, &frame).unwrap();
+            v.record_vetkd_derived_binding(&binding).await.unwrap();
+            drop(loaded);
+            drop(v);
+            let mut v =
+                IsolatedSignerVault::open_with_rounds(ctx.child("recovered"), "stock", b"pass", 50)
+                    .await
+                    .unwrap();
+            let loaded = v.load_cached_vetkd_share(2, &master).unwrap();
+            assert!(!loaded.has_available_slot(440));
+            assert_eq!(
+                loaded.runtime_slots.lock().unwrap().consumed_slots[&440],
+                (42, [3; 32])
+            );
+            assert!(v
+                .record_authorized(ConsumedNonceFrame {
+                    primary_id: 43,
+                    sub_slot: 811,
+                    ..frame
+                })
+                .await
+                .is_err());
+            v.observe_slot_usage(2, 60, 439).unwrap();
+            v.checkpoint(101, [1; 32], 810, [11; 32]).await.unwrap();
+            v.open_reserved_slot(&loaded, &frame).unwrap();
+            v.checkpoint(102, [2; 32], 810, [11; 32]).await.unwrap();
+            assert!(v.open_reserved_slot(&loaded, &frame).is_err());
+            assert!(v.has_slot_record(&loaded, 439));
+            assert!(!v.has_slot_record(&loaded, 438));
+            assert!(v
+                .load_vetkd_derived_binding(42, &frame.binding_digest)
+                .unwrap()
+                .is_none());
+            assert!(v.record_authorized(frame).await.is_err());
+        });
+    }
+
+    #[test]
     fn staged_pool_survives_restart_and_needs_finalized_commitment() {
         use qtn_core::pq_vetkd::{
             replenish_vetkd_perturbation_pool_dev, run_pq_vetkd_dkg,
@@ -2769,6 +3002,9 @@ mod tests {
             )
             .await
             .unwrap();
+            slots::provision(&mut vault.vetkd_slots, &mut next)
+                .await
+                .unwrap();
             vault.stage_pool(&next, b"pass").await.unwrap();
             drop(vault);
             let mut vault = IsolatedSignerVault::open_with_rounds(
