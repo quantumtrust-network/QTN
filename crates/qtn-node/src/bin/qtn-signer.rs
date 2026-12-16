@@ -1556,13 +1556,20 @@ impl PoolScheduler {
             self.cancel(workers);
             return;
         }
-        health.cancel_preparation(workers);
         let ids: Vec<_> = workers.keys().copied().collect();
+        if ids.len() != count {
+            self.cancel(workers);
+            self.failures = (self.failures + 1).min(5);
+            let delay = 5 << self.failures;
+            self.after = Some(Instant::now() + Duration::from_secs(delay));
+            eprintln!(
+                "[driver] vetKD pool refill failed ({remaining} slots remaining), retry in {delay}s: missing holder"
+            );
+            return;
+        }
+        health.cancel_preparation(workers);
         self.in_flight = true;
         let mut run = || -> Result<bool, String> {
-            if ids.len() != count {
-                return Err("missing holder".into());
-            }
             let replies = exchange(
                 workers,
                 &ids,
@@ -1621,6 +1628,9 @@ impl PoolScheduler {
         match run() {
             Ok(finished) => {
                 self.in_flight = !finished;
+                if finished {
+                    self.failures = 0;
+                }
                 self.after = Some(Instant::now() + Duration::from_secs(1));
             }
             Err(e) => {
@@ -2060,6 +2070,10 @@ mod tests {
 
         let mut pool = PoolScheduler::default();
         let dir = std::env::temp_dir().join(format!("qtn-refill-test-{}", std::process::id()));
+        // A missing holder must not cancel a warm preparation before any refill can start.
+        pool.poll(&mut workers, &mut health, 5, &dir, 1, 64, 32);
+        assert!(!pool.in_flight && health.prepared == Some(digest));
+        pool.after = None;
         pool.poll(&mut workers, &mut health, 4, &dir, 1, 64, 32);
         assert!(pool.in_flight && health.preparing.is_empty() && health.prepared.is_none());
         pool.poll(&mut workers, &mut health, 4, &dir, 1, 64, 32);

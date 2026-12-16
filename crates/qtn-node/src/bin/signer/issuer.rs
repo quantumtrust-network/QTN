@@ -181,22 +181,45 @@ impl Scheduler {
             return Ok(Some(bytes));
         }
         if batch.is_null() {
-            self.excluded.retain(|_, until| *until > Instant::now());
-            let candidates: Vec<_> = workers
-                .keys()
-                .filter(|i| !self.excluded.contains_key(i))
+            let now = Instant::now();
+            self.excluded.retain(|_, until| *until > now);
+            let (preferred, mut cooling): (Vec<_>, Vec<_>) = plan
+                .manifest
+                .holders
+                .iter()
                 .copied()
-                .collect();
-            let replies = exchange(workers, &candidates, &Job::Status)?;
-            let live: Vec<_> = replies
-                .into_iter()
-                .filter_map(|(id, r)| {
-                    matches!(r, Reply::Status { node, .. } if node == id).then_some(id)
-                })
-                .collect();
-            for id in candidates.iter().filter(|id| !live.contains(id)) {
-                self.excluded
-                    .insert(*id, Instant::now() + Duration::from_secs(20));
+                .filter(|id| workers.contains_key(id))
+                .partition(|id| !self.excluded.contains_key(id));
+            cooling.sort_by_key(|id| self.excluded[id]);
+            let probe = |workers: &mut Workers,
+                         excluded: &mut BTreeMap<u32, Instant>,
+                         ids: &[u32]|
+             -> Result<Vec<u32>, String> {
+                if ids.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let replies = exchange(workers, ids, &Job::Status)?;
+                let responsive: Vec<_> = replies
+                    .into_iter()
+                    .filter_map(|(id, r)| {
+                        matches!(r, Reply::Status { node, .. } if node == id).then_some(id)
+                    })
+                    .collect();
+                for id in ids.iter().filter(|id| !responsive.contains(id)) {
+                    excluded.insert(*id, Instant::now() + Duration::from_secs(20));
+                }
+                Ok(responsive)
+            };
+            let mut live = probe(workers, &mut self.excluded, &preferred)?;
+            if live.len() < threshold && !cooling.is_empty() {
+                let recovered = probe(workers, &mut self.excluded, &cooling)?;
+                let need = threshold - live.len();
+                live.extend(
+                    cooling
+                        .into_iter()
+                        .filter(|id| recovered.contains(id))
+                        .take(need),
+                );
             }
             self.selected = select_holders(
                 &plan.manifest.holders,
@@ -1292,6 +1315,45 @@ fn fault_plan(nonces: qtn_core::threshold::Headers) -> IssuerJob {
         evidence: vec![],
         revocations: vec![],
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn issuer_falls_back_to_earliest_cooling_holder_when_spares_are_unavailable() {
+    let dir = std::env::temp_dir().join(format!(
+        "qtn-cooldown-fallback-{}-{}",
+        std::process::id(),
+        qtn_core::clock::unix_now_ms()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let mut workers: Workers = (1..=9).map(|i| (i, scripted_worker(i, None))).collect();
+    let mut plan = fault_plan(BTreeMap::new());
+    plan.manifest.holders = (1..=9).collect();
+    std::fs::write(
+        dir.join("143-0.cbor"),
+        cbor2::to_canonical_vec(&plan).unwrap(),
+    )
+    .unwrap();
+    let order = json!({
+        "kind": "x509_sign",
+        "key_slot": 2,
+        "issuer_threshold": 9,
+        "call_id": 143,
+        "next_attempt": 0,
+        "expires_at_height": 100,
+        "attempt_deadline": 50
+    });
+    let mut scheduler = Scheduler::default();
+    scheduler
+        .excluded
+        .insert(5, Instant::now() + Duration::from_secs(20));
+    let bytes = scheduler
+        .poll(&mut workers, &[order], ThresholdKeySlot::Ica, 3, &dir, &dir)
+        .unwrap()
+        .unwrap();
+    let cmd: ThresholdCommand = qtn_zk::threshold::decode(&bytes, worker_rpc::MAX_JOB).unwrap();
+    assert!(matches!(cmd.action, Action::BeginSigningAttempt { votes, .. } if votes.len() == 9));
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[cfg(unix)]

@@ -1085,7 +1085,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         let mut vetkd_slots =
             Some(material::partition(&context, partition_prefix, "vetkd_slots").await?);
         let mut data = data;
-        slots::provision(&mut vetkd_slots, &mut data).await?;
+        slots::provision(&mut vetkd_slots, &mut data, None).await?;
         let enc = encrypt_vault_bytes(&data, passphrase, kdf_rounds)?;
         vault_meta.put(vault_blob_meta_key(), enc);
         vault_meta = vault_meta
@@ -1762,7 +1762,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             return Err("cannot replace an active DKG".into());
         }
         let mut next = next;
-        slots::provision(&mut self.vetkd_slots, &mut next).await?;
+        slots::provision(&mut self.vetkd_slots, &mut next, Some(&mut self.poisoned)).await?;
         let enc = encrypt_vault_bytes(&next, passphrase, self.kdf_rounds)?;
         let mut meta = self.take_vault_meta()?;
         self.poisoned = true;
@@ -2042,7 +2042,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         }
         let pending = rotation.as_ref().and_then(|r| r.pending);
         let mut next = next;
-        slots::provision(&mut self.vetkd_slots, &mut next).await?;
+        slots::provision(&mut self.vetkd_slots, &mut next, Some(&mut self.poisoned)).await?;
         let enc = encrypt_vault_bytes(&next, passphrase, self.kdf_rounds)?;
         if pending.is_none() {
             self.retire_allocations(None).await?;
@@ -3002,7 +3002,7 @@ mod tests {
             )
             .await
             .unwrap();
-            slots::provision(&mut vault.vetkd_slots, &mut next)
+            slots::provision(&mut vault.vetkd_slots, &mut next, Some(&mut vault.poisoned))
                 .await
                 .unwrap();
             vault.stage_pool(&next, b"pass").await.unwrap();

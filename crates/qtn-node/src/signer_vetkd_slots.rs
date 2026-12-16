@@ -51,6 +51,7 @@ fn save<E: StorageContext>(
 pub(super) async fn provision<E: StorageContext>(
     store: &mut Option<SlotStore<E>>,
     data: &mut SignerVaultData,
+    poisoned: Option<&mut bool>,
 ) -> Result<(), String> {
     let Some(raw) = data.vetkd_mp12_payload.as_ref() else {
         return Ok(());
@@ -60,7 +61,13 @@ pub(super) async fn provision<E: StorageContext>(
         split_vetkd_provisioning(data.epoch, data.node_id, raw, |id, com, public, bytes| {
             save(entries, data, id, com, public, bytes)
         })?;
-    sync(store).await?;
+    if let Some(p) = poisoned {
+        *p = true;
+        sync(store).await?;
+        *p = false;
+    } else {
+        sync(store).await?;
+    }
     if let Some(mut old) = data
         .vetkd_mp12_payload
         .replace(ByteBuf::from(std::mem::take(&mut *header)))

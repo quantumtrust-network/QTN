@@ -214,6 +214,27 @@ impl Preparation {
         Ok(self.data.as_ref().map(|p| Id::new(p.digest())))
     }
 
+    fn poll_slot(
+        slot: &mut Option<Self>,
+        ids: &[u32],
+        epoch: u64,
+    ) -> Result<Option<Option<Id>>, String> {
+        let Some(p) = slot.as_mut() else {
+            return Ok(None);
+        };
+        if p.ids != ids || p.epoch != epoch {
+            *slot = None;
+            return Ok(None);
+        }
+        match p.poll() {
+            Ok(prepared) => Ok(Some(prepared)),
+            Err(e) => {
+                *slot = None;
+                Err(e)
+            }
+        }
+    }
+
     pub(super) fn take(mut self, digest: Id, epoch: u64) -> Result<PreparedSampleG, String> {
         if self.epoch != epoch || self.poll()? != Some(digest) {
             return Err("stale SampleG preparation".into());
@@ -252,23 +273,10 @@ impl WorkerNetwork {
         {
             return Err("invalid preparation group".into());
         }
-        if let Some(p) = live.preparation.as_mut() {
-            if p.ids == ids && p.epoch == epoch {
-                return Ok(Reply::SampleGPreparation {
-                    prepared: p.poll()?,
-                });
-            }
-            live.preparation = None;
+        if let Some(prepared) = Preparation::poll_slot(&mut live.preparation, &ids, epoch)? {
+            return Ok(Reply::SampleGPreparation { prepared });
         }
-        let mut peers = BTreeMap::new();
-        for &id in &ids {
-            let peer = self.peers.get(&id).ok_or("missing preparation peer")?;
-            let pin = Id::new(hash("OfflinePeer", &(id, &peer.auth, &peer.transport))?);
-            if key.roster.get(&id) != Some(&pin) {
-                return Err("unverified preparation peer".into());
-            }
-            peers.insert(id, peer.clone());
-        }
+        let peers = select_preparation_peers(&self.peers, &self.successor_peers, &ids, &key.roster)?;
         let net = Network {
             plan: Plan {
                 chain: key.chain.clone(),
@@ -289,6 +297,32 @@ impl WorkerNetwork {
         live.preparation = Some(Preparation::start(mesh, session, node, epoch, ids)?);
         Ok(Reply::SampleGPreparation { prepared: None })
     }
+}
+
+fn select_preparation_peers(
+    primary: &BTreeMap<u32, Peer>,
+    successor: &BTreeMap<u32, Peer>,
+    ids: &[u32],
+    roster: &BTreeMap<u32, Id>,
+) -> Result<BTreeMap<u32, Peer>, String> {
+    let mut peers = BTreeMap::new();
+    for &id in ids {
+        let expected = roster.get(&id).ok_or("unverified preparation peer")?;
+        let mut found = None;
+        for table in [primary, successor] {
+            let Some(peer) = table.get(&id) else {
+                continue;
+            };
+            let pin = Id::new(hash("OfflinePeer", &(id, &peer.auth, &peer.transport))?);
+            if pin == *expected {
+                found = Some(peer.clone());
+                break;
+            }
+        }
+        let peer = found.ok_or("unverified preparation peer")?;
+        peers.insert(id, peer);
+    }
+    Ok(peers)
 }
 
 fn prepare_group(
@@ -331,6 +365,44 @@ fn prepare_group(
                 .collect()
         },
     )
+}
+
+#[cfg(test)]
+#[test]
+fn preparation_peers_follow_rotated_pins_and_clear_failed_polls() {
+    let peer = |id: u32, transport: u8| Peer {
+        addr: format!("127.0.0.1:{}", 19000 + id),
+        auth: ByteArray::new([id as u8; qtn_core::ring::PK_BYTES]),
+        transport: ByteBuf::from(vec![transport; 32]),
+    };
+    let pin = |id: u32, p: &Peer| {
+        Id::new(hash("OfflinePeer", &(id, &p.auth, &p.transport)).unwrap())
+    };
+    let primary = BTreeMap::from([(1, peer(1, 1)), (2, peer(2, 1)), (3, peer(3, 1))]);
+    let successor = BTreeMap::from([(1, peer(1, 2)), (2, peer(2, 2)), (4, peer(4, 2))]);
+    let rotated_roster = successor
+        .iter()
+        .map(|(&id, p)| (id, pin(id, p)))
+        .collect::<BTreeMap<_, _>>();
+    let selected =
+        select_preparation_peers(&primary, &successor, &[1, 2, 4], &rotated_roster).unwrap();
+    assert_eq!(selected, successor);
+    assert!(select_preparation_peers(&primary, &BTreeMap::new(), &[1, 2, 4], &rotated_roster).is_err());
+
+    let mut failed = Some(Preparation {
+        ids: vec![1, 2, 3],
+        epoch: 1,
+        abort: MeshAbort::default(),
+        task: Some(std::thread::spawn(|| Err("mpc peer 2: connection timeout".into()))),
+        data: None,
+    });
+    while !failed.as_ref().unwrap().task.as_ref().unwrap().is_finished() {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let err = Preparation::poll_slot(&mut failed, &[1, 2, 3], 1).unwrap_err();
+    assert_eq!(err, "mpc peer 2: connection timeout");
+    assert!(failed.is_none());
+    assert_eq!(Preparation::poll_slot(&mut failed, &[1, 2, 3], 1).unwrap(), None);
 }
 
 #[cfg(test)]
