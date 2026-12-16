@@ -596,6 +596,67 @@ fn attach_anchor_and_cert_fields(
     }
 }
 
+/// Serve state and account proofs from the same committed height as the QMDB root.
+fn write_state_proof(
+    stream: &mut TcpStream,
+    req: &SimpleHttpRequest,
+    state: &Arc<Mutex<QtnConsensusState>>,
+    archive: Option<&ArchiveSender>,
+    anchored: &AnchoredStateProof,
+    decorate: impl FnOnce(&mut serde_json::Value),
+) {
+    let known = match parse_query_u64(&req.query, "known_landmark") {
+        Ok(v) => v,
+        Err(e) => return write_json(stream, 400, "Bad Request", json!({"error":e})),
+    };
+    let omit = wants_omit_pks(req);
+    let Some((header, auth)) =
+        build_simplex_header_and_auth(state, archive, anchored.anchor.height, known, omit, true)
+            .filter(|(h, _)| {
+                h.height == anchored.anchor.height
+                    && h.state_root == anchored.anchor.state_root
+                    && h.simplex_digest() == *anchored.anchor.simplex_digest
+            })
+    else {
+        return write_json(
+            stream,
+            503,
+            "Service Unavailable",
+            json!({"error":"state finality unavailable"}),
+        );
+    };
+    if wants_cbor(req) {
+        let result = cbor2::to_canonical_vec(&anchored.proof).and_then(|bytes| {
+            cbor2::to_canonical_vec(&qtn_core::light_client::SimplexStateProofCbor {
+                state_key: serde_bytes::ByteArray::new(anchored.state_key),
+                verifiable_proof_cbor: bytes.into(),
+                target_header: header,
+                auth,
+            })
+        });
+        return match result {
+            Ok(bytes) => write_http_response(stream, 200, "OK", "application/cbor", &bytes),
+            Err(e) => write_json(
+                stream,
+                500,
+                "Internal Server Error",
+                json!({"error":e.to_string()}),
+            ),
+        };
+    }
+    let mut body = serialize_anchored_state_proof_json(anchored);
+    decorate(&mut body);
+    if !attach_simplex_auth(&mut body, header, auth, !omit && known.is_none(), true) {
+        return write_json(
+            stream,
+            500,
+            "Internal Server Error",
+            json!({"error":"encode state finality"}),
+        );
+    }
+    write_json(stream, 200, "OK", body);
+}
+
 /// Attaches portable `simplex-mldsa65` (`RFC-004` §3.1 & §4.2) offline verification fields:
 /// sorted validator `ML-DSA-65` public keys, `~460 B` `SimplexHeader` CBOR, optional `< 1.1 KB`
 /// RFC 9162 `L1HeaderTiledLog` [`qtn_core::block::SimplexAncestryProof`] (replacing multi-block
@@ -606,36 +667,62 @@ fn attach_portable_simplex_proof_fields(
     archive: Option<&ArchiveSender>,
     target_height: u64,
 ) -> bool {
-    let Some((
-        header,
-        qtn_core::light_client::SimplexProofAuthCbor::Mldsa65 {
-            validator_set_digest,
-            validator_pks,
-            ancestry_proof,
-            signatures,
-        },
-    )) = build_simplex_header_and_auth(state, archive, target_height, None, false, false)
+    let Some((header, auth)) =
+        build_simplex_header_and_auth(state, archive, target_height, None, false, false)
     else {
         return false;
     };
+    attach_simplex_auth(body, header, auth, false, false)
+}
+
+fn attach_simplex_auth(
+    body: &mut serde_json::Value,
+    header: qtn_core::block::SimplexHeader,
+    auth: qtn_core::light_client::SimplexProofAuthCbor,
+    legacy_block: bool,
+    state_proof: bool,
+) -> bool {
+    use qtn_core::light_client::SimplexProofAuthCbor;
     let Ok(target_hdr_cbor) = cbor2::to_canonical_vec(&header) else {
         return false;
+    };
+    body["chainId"] = json!(header.chain_id);
+    body["simplexHeaderCborHex"] = json!(hex::encode(target_hdr_cbor));
+    let is_qc = matches!(auth, SimplexProofAuthCbor::Mldsa65 { .. });
+    if !legacy_block || !is_qc {
+        if let Some(fields) = body.as_object_mut() {
+            fields.remove("simplex_block_cbor_hex");
+            fields.remove("certificate_hex");
+        }
+    }
+    if state_proof || !is_qc {
+        let Ok(bytes) = cbor2::to_canonical_vec(&auth) else {
+            return false;
+        };
+        body["simplexAuthCborHex"] = json!(hex::encode(bytes));
+    }
+    let SimplexProofAuthCbor::Mldsa65 {
+        validator_set_digest,
+        validator_pks,
+        ancestry_proof,
+        signatures,
+    } = auth
+    else {
+        body["proofFormat"] = json!(if matches!(auth, SimplexProofAuthCbor::Landmark { .. }) {
+            "simplex-landmark"
+        } else {
+            "simplex-stark"
+        });
+        return true;
     };
     let pk_hexes: Vec<String> = validator_pks.iter().map(hex::encode).collect();
     let sig_entries: Vec<_> = signatures
         .into_iter()
         .map(|(idx, sig)| json!({ "signerIndex": idx, "signatureHex": hex::encode(sig) }))
         .collect();
-    // The portable proof already carries the certificate and signed header.
-    if let Some(fields) = body.as_object_mut() {
-        fields.remove("simplex_block_cbor_hex");
-        fields.remove("certificate_hex");
-    }
     body["proofFormat"] = json!("simplex-mldsa65");
-    body["chainId"] = json!(header.chain_id);
     body["validatorPublicKeysHex"] = json!(pk_hexes);
     body["consensusPkDigestHex"] = json!(hex::encode(*validator_set_digest));
-    body["simplexHeaderCborHex"] = json!(hex::encode(target_hdr_cbor));
     if let Some(anc) = ancestry_proof {
         let Ok(anc_cbor) = cbor2::to_canonical_vec(&anc) else {
             return false;
@@ -661,7 +748,7 @@ fn build_simplex_header_and_auth(
     qtn_core::block::SimplexHeader,
     qtn_core::light_client::SimplexProofAuthCbor,
 )> {
-    let (pks, info_opt, inmem_ancestry_opt) = {
+    let (pks, active_epoch, info_opt, inmem_ancestry_opt) = {
         let st = state.lock().unwrap();
         let pks = st.validator_pks_sorted();
         let info = st.finalized_info_at(target_height);
@@ -692,7 +779,7 @@ fn build_simplex_header_and_auth(
                 inclusion_proof: serde_bytes::ByteBuf::from(proof_bytes),
             })
         });
-        (pks, info, inmem_anc)
+        (pks, st.active_simplex_epoch(), info, inmem_anc)
     };
     let mut info = info_opt.or_else(|| {
         query_archive_blocking(archive, |tx| ArchiveRequest::Info(target_height, tx))
@@ -745,16 +832,17 @@ fn build_simplex_header_and_auth(
     };
 
     // JSON clients use the ML-DSA roster. After a STARK upgrade and hot pruning,
-    // any already-committed self-certified hot header in the same epoch proves the historical leaf
+    // any already-committed self-certified hot header in the active epoch proves the historical leaf
     // without racing uncommitted mid-batch descendants.
-    if info.encoded_certificate.is_empty()
-        && covering_lm.as_ref().is_some_and(|(lm, _, _)| {
-            matches!(lm.auth, qtn_core::block::L1LandmarkAuthProof::Stark { .. })
-        })
+    if (archive.is_some() && target_header.epoch < active_epoch)
+        || (info.encoded_certificate.is_empty()
+            && covering_lm.as_ref().is_some_and(|(lm, _, _)| {
+                matches!(lm.auth, qtn_core::block::L1LandmarkAuthProof::Stark { .. })
+            }))
     {
         let cut = query_archive_blocking(archive, |tx| ArchiveRequest::LatestSelfCertifiedCut {
             min_after_height: target_height,
-            epoch: target_header.epoch,
+            epoch: active_epoch,
             reply: tx,
         })?;
         info.encoded_certificate = cut.encoded_certificate;
@@ -1059,32 +1147,32 @@ fn handle_validator_rpc_connection(
                 );
                 return;
             };
-            let mut body = serialize_anchored_state_proof_json(&anchored);
-            body["account_id"] = json!(acct_id.to_string());
-            let decoded_acct = match &anchored.proof {
-                QtnVerifiableStateProof::Inclusion { encoded_value, .. } => {
-                    decode_acct_value(&acct_id, encoded_value.as_slice()).ok()
+            write_state_proof(stream, &req, state, archive, &anchored, |body| {
+                body["account_id"] = json!(acct_id.to_string());
+                let decoded_acct = match &anchored.proof {
+                    QtnVerifiableStateProof::Inclusion { encoded_value, .. } => {
+                        decode_acct_value(&acct_id, encoded_value.as_slice()).ok()
+                    }
+                    QtnVerifiableStateProof::Exclusion { .. } => None,
+                };
+                if let Some(a) = decoded_acct {
+                    body["exists"] = json!(true);
+                    body["account"] = json!({
+                        "account_id": a.account_id.to_string(),
+                        "liquid_uqtn": a.liquid_uqtn,
+                        "locked_bond_uqtn": a.locked_bond_uqtn,
+                        "minted_gas": a.minted_gas,
+                        "received_gas": a.received_gas,
+                        "total_gas": a.total_gas(),
+                        "tx_nonce": a.tx_nonce,
+                        "pq_lock": a.pq_lock,
+                        "is_l2_signer": a.is_l2_signer,
+                        "credential_count": a.credentials.len(),
+                    });
+                } else {
+                    body["exists"] = json!(false);
                 }
-                QtnVerifiableStateProof::Exclusion { .. } => None,
-            };
-            if let Some(a) = decoded_acct {
-                body["exists"] = json!(true);
-                body["account"] = json!({
-                    "account_id": a.account_id.to_string(),
-                    "liquid_uqtn": a.liquid_uqtn,
-                    "locked_bond_uqtn": a.locked_bond_uqtn,
-                    "minted_gas": a.minted_gas,
-                    "received_gas": a.received_gas,
-                    "total_gas": a.total_gas(),
-                    "tx_nonce": a.tx_nonce,
-                    "pq_lock": a.pq_lock,
-                    "is_l2_signer": a.is_l2_signer,
-                    "credential_count": a.credentials.len(),
-                });
-            } else {
-                body["exists"] = json!(false);
-            }
-            write_json(stream, 200, "OK", body);
+            });
         }
         ("GET", p) if p.starts_with("/rpc/account/") => {
             let id_str = &p["/rpc/account/".len()..];
@@ -1149,36 +1237,38 @@ fn handle_validator_rpc_connection(
                 );
                 return;
             };
-            let mut body = serialize_anchored_state_proof_json(&anchored);
-            body["smt_key_hex"] = json!(hex::encode(smt_key));
-            let decoded_cert = match &anchored.proof {
-                QtnVerifiableStateProof::Inclusion { encoded_value, .. } => {
-                    decode_cert_value(&smt_key, encoded_value.as_slice()).ok()
-                }
-                QtnVerifiableStateProof::Exclusion { .. } => None,
-            };
-            if let Some(cs) = decoded_cert {
-                let (status, reason_code) = match cs.record.status {
-                    CertLifecycleStatus::PendingIssuance { .. } => ("pending", None),
-                    CertLifecycleStatus::CanceledIssuance { reason_code, .. } => {
-                        ("canceled", Some(reason_code))
+            write_state_proof(stream, &req, state, archive, &anchored, |body| {
+                body["smt_key_hex"] = json!(hex::encode(smt_key));
+                let decoded_cert = match &anchored.proof {
+                    QtnVerifiableStateProof::Inclusion { encoded_value, .. } => {
+                        decode_cert_value(&smt_key, encoded_value.as_slice()).ok()
                     }
-                    CertLifecycleStatus::Active => ("active", None),
-                    CertLifecycleStatus::Revoked { reason_code } => ("revoked", Some(reason_code)),
+                    QtnVerifiableStateProof::Exclusion { .. } => None,
                 };
-                body["status"] = json!(status);
-                body["revocation_reason_code"] = json!(reason_code);
-                body["owner_account_id"] = json!(cs.owner.map(|o| o.to_string()));
-                body["serial_hex"] = json!(hex::encode(&cs.record.serial_bytes));
-                body["subject_dn"] = json!(cs.record.subject_dn);
-                body["logged_at_height"] = json!(cs.record.logged_at_height);
-                body["updated_at_height"] = json!(cs.record.updated_at_height);
-                body["expires_at_height"] = json!(cs.record.expires_at_height);
-                body["revocation_date"] = json!(cs.revocation_date);
-            } else {
-                body["status"] = json!("never_issued");
-            }
-            write_json(stream, 200, "OK", body);
+                if let Some(cs) = decoded_cert {
+                    let (status, reason_code) = match cs.record.status {
+                        CertLifecycleStatus::PendingIssuance { .. } => ("pending", None),
+                        CertLifecycleStatus::CanceledIssuance { reason_code, .. } => {
+                            ("canceled", Some(reason_code))
+                        }
+                        CertLifecycleStatus::Active => ("active", None),
+                        CertLifecycleStatus::Revoked { reason_code } => {
+                            ("revoked", Some(reason_code))
+                        }
+                    };
+                    body["status"] = json!(status);
+                    body["revocation_reason_code"] = json!(reason_code);
+                    body["owner_account_id"] = json!(cs.owner.map(|o| o.to_string()));
+                    body["serial_hex"] = json!(hex::encode(&cs.record.serial_bytes));
+                    body["subject_dn"] = json!(cs.record.subject_dn);
+                    body["logged_at_height"] = json!(cs.record.logged_at_height);
+                    body["updated_at_height"] = json!(cs.record.updated_at_height);
+                    body["expires_at_height"] = json!(cs.record.expires_at_height);
+                    body["revocation_date"] = json!(cs.revocation_date);
+                } else {
+                    body["status"] = json!("never_issued");
+                }
+            });
         }
         ("GET", "/rpc/threshold/pending") => {
             let body = state.lock().unwrap().pending_threshold_orders_summary();
@@ -1958,8 +2048,7 @@ fn handle_validator_rpc_connection(
                 );
                 return;
             };
-            let body = serialize_anchored_state_proof_json(&anchored);
-            write_json(stream, 200, "OK", body);
+            write_state_proof(stream, &req, state, archive, &anchored, |_| {});
         }
         ("GET", p) if p.starts_with("/rpc/mmb/block/") && p.ends_with("/proof") => {
             let idx_str = &p["/rpc/mmb/block/".len()..p.len() - "/proof".len()];
@@ -2035,7 +2124,9 @@ fn handle_validator_rpc_connection(
                 );
                 return;
             };
-            let subpath_owned = if req.query.is_empty() {
+            let subpath_owned = if subpath == "checkpoint" && wants_cbor(&req) {
+                "checkpoint?format=cbor".to_owned()
+            } else if req.query.is_empty() {
                 subpath.to_string()
             } else {
                 format!("{subpath}?{}", req.query)
@@ -2904,6 +2995,14 @@ mod tests {
             let (blk1, delta1) = chain
                 .finalize_prepared_simplex_block(prep1, Some(c1))
                 .unwrap();
+            let (canonical_sys_ops, canonical_txs, witnesses) = blk1.split_canonical_body();
+            let mut header = blk1.to_standalone_simplex_header(
+                chain.latest_strong_beacon,
+                chain.latest_strong_beacon_round,
+                None,
+            );
+            header.epoch = 0;
+            header.parent_digest = ByteArray::new(genesis_digest.as_ref().try_into().unwrap());
             let sblock1 = QtnSimplexBlock {
                 epoch: 0,
                 view: 1,
@@ -2914,7 +3013,7 @@ mod tests {
                 height: 1,
                 timestamp_unix_ms: 1_750_000_002_000,
                 block_entropy: ByteArray::new(blk1.block_entropy),
-                system_ops: sys_ops,
+                system_ops: vec![],
                 txs: vec![],
                 expected_block_state_root: ByteArray::new(blk1.block_state_root),
                 expected_header_hash: ByteArray::new(blk1.header_hash()),
@@ -2924,10 +3023,10 @@ mod tests {
                 latest_strong_beacon_round: chain.latest_strong_beacon_round,
                 settled_strong_beacon: None,
                 chain_id: chain.chain_id.clone(),
-                header: None,
-                canonical_sys_ops: vec![],
-                canonical_txs: vec![],
-                detached_witnesses: None,
+                header: Some(header),
+                canonical_sys_ops,
+                canonical_txs,
+                detached_witnesses: Some(witnesses),
             };
             let sdigest1 = sblock1.digest();
             archive_tx
@@ -2978,6 +3077,14 @@ mod tests {
             let (blk2, delta2) = chain
                 .finalize_prepared_simplex_block(prep2, Some(c2))
                 .unwrap();
+            let (canonical_sys_ops, canonical_txs, witnesses) = blk2.split_canonical_body();
+            let mut header = blk2.to_standalone_simplex_header(
+                chain.latest_strong_beacon,
+                chain.latest_strong_beacon_round,
+                None,
+            );
+            header.epoch = 0;
+            header.parent_digest = ByteArray::new(sdigest1.as_ref().try_into().unwrap());
             let sblock2 = QtnSimplexBlock {
                 epoch: 0,
                 view: 2,
@@ -2998,10 +3105,10 @@ mod tests {
                 latest_strong_beacon_round: chain.latest_strong_beacon_round,
                 settled_strong_beacon: None,
                 chain_id: chain.chain_id.clone(),
-                header: None,
-                canonical_sys_ops: vec![],
-                canonical_txs: vec![],
-                detached_witnesses: None,
+                header: Some(header),
+                canonical_sys_ops,
+                canonical_txs,
+                detached_witnesses: Some(witnesses),
             };
             let sdigest2 = sblock2.digest();
             archive_tx
@@ -3083,6 +3190,16 @@ mod tests {
                 assert_eq!(code, 200);
                 let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
                 assert_certified_bundle(&v);
+                let env = qtn_core::light_client::SimplexStateProofCbor::from_json(&v).unwrap();
+                let pin = qtn_core::light_client::compute_simplex_validator_set_digest(&[*pk.as_array()]);
+                let trust = qtn_core::light_client::SimplexVerifierTrust {
+                    pinned_validator_set_digest: Some(&pin),
+                    ..Default::default()
+                };
+                let account_bytes = QtnVerifiableStateProof::verify_portable(
+                    &env, &acct_state_key(&val_acct), &trust,
+                ).unwrap().unwrap();
+                assert_eq!(decode_acct_value(&val_acct, &account_bytes).unwrap().account_id, val_acct);
                 assert_eq!(v["kind"], "inclusion");
                 assert_eq!(v["exists"], true);
                 assert_eq!(
@@ -3570,162 +3687,257 @@ mod tests {
             let (done_tx, done_rx) = commonware_utils::channel::oneshot::channel();
             let th = std::thread::spawn(move || {
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                // 1. Fetch `/chain/validators` and `/chain/tlog/landmarks` in CBOR through `qtn-gateway`:
-                let (v_code, v_ct, _v_body) =
-                    http_get_with_accept(&gw_clone, "/chain/validators", "application/cbor");
-                assert_eq!(v_code, 200);
-                assert_eq!(v_ct, "application/cbor");
+                    // 1. Fetch `/chain/validators` and `/chain/tlog/landmarks` in CBOR through `qtn-gateway`:
+                    let (v_code, v_ct, _v_body) =
+                        http_get_with_accept(&gw_clone, "/chain/validators", "application/cbor");
+                    assert_eq!(v_code, 200);
+                    assert_eq!(v_ct, "application/cbor");
 
-                let (lm_code, lm_ct, lm_body) =
-                    http_get_with_accept(&gw_clone, "/chain/tlog/landmarks", "application/cbor");
-                assert_eq!(lm_code, 200);
-                assert_eq!(lm_ct, "application/cbor");
-                let lms: Vec<qtn_core::block::L1LandmarkRecord> =
-                    cbor2::from_slice(&lm_body).unwrap();
-                assert_eq!(lms.len(), 1);
-                let (page_code, _, page) = http_get_with_accept(
-                    &gw_clone,
-                    "/chain/tlog/landmarks?after=1",
-                    "application/cbor",
-                );
-                assert_eq!(page_code, 200);
-                assert!(cbor2::from_slice::<Vec<qtn_core::block::L1LandmarkRecord>>(&page)
-                    .unwrap().is_empty());
-                let anchor = qtn_core::light_client::verify_l1_landmark_record(
-                    &lms[0],
-                    Some(std::slice::from_ref(&raw_pk)),
-                    None,
-                )
-                .unwrap();
-                let mut trusted_map = BTreeMap::new();
-                trusted_map.insert(anchor.landmark_id, anchor);
-                let pk_digest = compute_simplex_validator_set_digest(std::slice::from_ref(&raw_pk));
-                let trust = qtn_core::light_client::SimplexVerifierTrust {
-                    pinned_validator_set_digest: Some(&pk_digest),
-                    cached_validator_pks: Some(std::slice::from_ref(&raw_pk)),
-                    pinned_wots_validator_root: None,
-                    trusted_landmarks: Some(&trusted_map),
-                };
+                    let (lm_code, lm_ct, lm_body) = http_get_with_accept(
+                        &gw_clone,
+                        "/chain/tlog/landmarks",
+                        "application/cbor",
+                    );
+                    assert_eq!(lm_code, 200);
+                    assert_eq!(lm_ct, "application/cbor");
+                    let lms: Vec<qtn_core::block::L1LandmarkRecord> =
+                        cbor2::from_slice(&lm_body).unwrap();
+                    assert_eq!(lms.len(), 1);
+                    let (page_code, _, page) = http_get_with_accept(
+                        &gw_clone,
+                        "/chain/tlog/landmarks?after=1",
+                        "application/cbor",
+                    );
+                    assert_eq!(page_code, 200);
+                    assert!(
+                        cbor2::from_slice::<Vec<qtn_core::block::L1LandmarkRecord>>(&page)
+                            .unwrap()
+                            .is_empty()
+                    );
+                    let anchor = qtn_core::light_client::verify_l1_landmark_record(
+                        &lms[0],
+                        Some(std::slice::from_ref(&raw_pk)),
+                        None,
+                    )
+                    .unwrap();
+                    let mut trusted_map = BTreeMap::new();
+                    trusted_map.insert(anchor.landmark_id, anchor);
+                    let pk_digest =
+                        compute_simplex_validator_set_digest(std::slice::from_ref(&raw_pk));
+                    let trust = qtn_core::light_client::SimplexVerifierTrust {
+                        pinned_validator_set_digest: Some(&pk_digest),
+                        cached_validator_pks: Some(std::slice::from_ref(&raw_pk)),
+                        pinned_wots_validator_root: None,
+                        trusted_landmarks: Some(&trusted_map),
+                        allow_unpinned: false,
+                    };
 
-                // 2. Fetch C2SP partial header tile `/chain/tlog/tile/0/000.p/32` (`32 * 32 = 1,024 B`):
-                let (t_code, t_ct, t_body) = http_get_with_accept(
-                    &gw_clone,
-                    "/chain/tlog/tile/0/000.p/32",
-                    "application/octet-stream",
-                );
-                assert_eq!(t_code, 200);
-                assert_eq!(t_ct, "application/octet-stream");
-                assert_eq!(t_body.len(), 32 * 32);
+                    // The same envelope binds account and arbitrary QMDB proofs.
+                    let key = cert_state_key(&[0xee; 32]);
+                    for accept in ["application/cbor", "application/json"] {
+                        let (code, _, bytes) = http_get_with_accept(
+                            &gw_clone,
+                            &format!(
+                                "/chain/state/proof/{}?omit_pks=1&known_landmark=1",
+                                hex::encode(key)
+                            ),
+                            accept,
+                        );
+                        assert_eq!(code, 200, "{}", String::from_utf8_lossy(&bytes));
+                        let env: qtn_core::light_client::SimplexStateProofCbor =
+                            if accept == "application/cbor" {
+                                cbor2::from_slice(&bytes).unwrap()
+                            } else {
+                                qtn_core::light_client::SimplexStateProofCbor::from_json(
+                                    &serde_json::from_slice(&bytes).unwrap(),
+                                )
+                                .unwrap()
+                            };
+                        assert!(QtnVerifiableStateProof::verify_portable(&env, &key, &trust)
+                            .unwrap()
+                            .is_none());
+                        assert!(
+                            QtnVerifiableStateProof::verify_portable(&env, &[0; 32], &trust)
+                                .is_err()
+                        );
+                    }
 
-                // 3. 0-signature `"simplex-landmark"` CBOR Beacon proof on pruned cold block #12 (`<= 1,024 B`, `< 50 µs` verify!):
-                let (b_code, b_ct, b_body) = http_get_with_accept(
-                    &gw_clone,
-                    "/chain/randomness/12?known_landmark=1",
-                    "application/cbor",
-                );
-                assert_eq!(
-                    b_code,
-                    200,
-                    "beacon 12 body: {}",
-                    String::from_utf8_lossy(&b_body)
-                );
-                assert_eq!(b_ct, "application/cbor");
-                eprintln!(
-                    "[Wave L1-3] 0-sig Landmark CBOR Beacon proof size = {} B",
-                    b_body.len()
-                );
-                assert!(
-                    b_body.len() <= 1_024,
-                    "0-sig Landmark CBOR Beacon proof must be <= 1,024 B, got {} B",
-                    b_body.len()
-                );
-                let t0 = std::time::Instant::now();
-                let verified_beacon = qtn_core::light_client::verify_randomness_beacon_proof_cbor(
-                    &b_body,
-                    &trust,
-                    Some(("lottery-v1", b"round-12")),
-                )
-                .unwrap();
-                let elapsed_us = t0.elapsed().as_micros();
-                eprintln!(
-                    "[Wave L1-3] 0-sig Landmark CBOR Beacon verify = {} µs",
-                    elapsed_us
-                );
-                assert_eq!(verified_beacon.height, 12);
-                assert!(verified_beacon.consensus_pk_pinned);
+                    // 2. Fetch C2SP partial header tile `/chain/tlog/tile/0/000.p/32` (`32 * 32 = 1,024 B`):
+                    let (t_code, t_ct, t_body) = http_get_with_accept(
+                        &gw_clone,
+                        "/chain/tlog/tile/0/000.p/32",
+                        "application/octet-stream",
+                    );
+                    assert_eq!(t_code, 200);
+                    assert_eq!(t_ct, "application/octet-stream");
+                    assert_eq!(t_body.len(), 32 * 32);
 
-                // 4. 0-signature `"simplex-landmark"` CBOR TSA token on pruned cold block #12 (`<= 1,536 B`!):
-                let (tsa_code, tsa_ct, tsa_body) = http_get_with_accept(
-                    &gw_clone,
-                    &format!("/pki/tsa/timestamp/{}?known_landmark=1", hex::encode(tsa_digest)),
-                    "application/cbor",
-                );
-                assert_eq!(tsa_code, 200);
-                assert_eq!(tsa_ct, "application/cbor");
-                eprintln!(
-                    "[Wave L1-3] 0-sig Landmark CBOR TSA token size = {} B",
-                    tsa_body.len()
-                );
-                assert!(
-                    tsa_body.len() <= 1_536,
-                    "0-sig Landmark CBOR TSA token must be <= 1,536 B, got {} B",
-                    tsa_body.len()
-                );
-                let verified_tsa = qtn_core::light_client::verify_timestamp_token_cbor(
-                    &tsa_body,
-                    Some(&tsa_digest),
-                    &trust,
-                )
-                .unwrap();
-                assert_eq!(verified_tsa.anchored_height, 12);
-                assert!(verified_tsa.consensus_pk_pinned);
-
-                // 5. 0-signature `"simplex-landmark"` CBOR Tx inclusion proof (`/chain/tx/12/0/proof?known_landmark=1`):
-                let (tx_code, tx_ct, tx_body) = http_get_with_accept(
-                    &gw_clone,
-                    "/chain/tx/12/0/proof?known_landmark=1",
-                    "application/cbor",
-                );
-                assert_eq!(tx_code, 200);
-                assert_eq!(tx_ct, "application/cbor");
-                let (hdr12, ord12, entry12, proof_h12) =
-                    qtn_core::light_client::verify_tx_proof_cbor(&tx_body, &trust).unwrap();
-                assert_eq!(hdr12.height, 12);
-                assert_eq!(ord12, 0);
-                assert_eq!(entry12.tx_id(), expected_tsa_tx_id);
-                assert_eq!(proof_h12, 30);
-
-                // 6. Cold pruned block #12 WITHOUT `known_landmark` (and `?omit_pks=1`) falls back cleanly to Landmark's QuorumCert:
-                let (fb_code, _, fb_body) = http_get_with_accept(
-                    &gw_clone,
-                    "/chain/randomness/12?omit_pks=1",
-                    "application/cbor",
-                );
-                assert_eq!(fb_code, 200);
-                let fb_verified =
-                    qtn_core::light_client::verify_randomness_beacon_proof_cbor(&fb_body, &trust, None)
+                    // 3. 0-signature `"simplex-landmark"` CBOR Beacon proof on pruned cold block #12 (`<= 1,024 B`, `< 50 µs` verify!):
+                    let (b_code, b_ct, b_body) = http_get_with_accept(
+                        &gw_clone,
+                        "/chain/randomness/12?known_landmark=1",
+                        "application/cbor",
+                    );
+                    assert_eq!(
+                        b_code,
+                        200,
+                        "beacon 12 body: {}",
+                        String::from_utf8_lossy(&b_body)
+                    );
+                    assert_eq!(b_ct, "application/cbor");
+                    eprintln!(
+                        "[Wave L1-3] 0-sig Landmark CBOR Beacon proof size = {} B",
+                        b_body.len()
+                    );
+                    assert!(
+                        b_body.len() <= 1_024,
+                        "0-sig Landmark CBOR Beacon proof must be <= 1,024 B, got {} B",
+                        b_body.len()
+                    );
+                    let t0 = std::time::Instant::now();
+                    let verified_beacon =
+                        qtn_core::light_client::verify_randomness_beacon_proof_cbor(
+                            &b_body,
+                            &trust,
+                            Some(("lottery-v1", b"round-12")),
+                        )
                         .unwrap();
-                assert_eq!(fb_verified.height, 12);
-                let (code, _, raw) = http_get_with_accept(
-                    &gw_clone, "/chain/randomness/12", "application/json",
-                );
-                assert_eq!(code, 200);
-                let proof: serde_json::Value = serde_json::from_slice(&raw).unwrap();
-                assert!(proof.get("simplex_block_cbor_hex").is_none());
-                let beacon = qtn_core::light_client::verify_randomness_beacon_proof_json(
-                    &proof, Some(&pk_digest), None,
-                ).unwrap();
-                assert_eq!(beacon.fast_beacon, verified_beacon.fast_beacon);
-                let (code, _, raw) = http_get_with_accept(
-                    &gw_clone, &format!("/pki/tsa/timestamp/{}", hex::encode(tsa_digest)),
-                    "application/json",
-                );
-                assert_eq!(code, 200);
-                let token: serde_json::Value = serde_json::from_slice(&raw).unwrap();
-                let tsa = qtn_core::light_client::verify_timestamp_token_json(
-                    &token, Some(&tsa_digest), Some(&pk_digest),
-                ).unwrap();
-                assert_eq!(tsa.anchored_height, verified_tsa.anchored_height);
+                    let elapsed_us = t0.elapsed().as_micros();
+                    eprintln!(
+                        "[Wave L1-3] 0-sig Landmark CBOR Beacon verify = {} µs",
+                        elapsed_us
+                    );
+                    assert_eq!(verified_beacon.height, 12);
+                    assert!(verified_beacon.consensus_pk_pinned);
+
+                    // 4. 0-signature `"simplex-landmark"` CBOR TSA token on pruned cold block #12 (`<= 1,536 B`!):
+                    let (tsa_code, tsa_ct, tsa_body) = http_get_with_accept(
+                        &gw_clone,
+                        &format!(
+                            "/pki/tsa/timestamp/{}?known_landmark=1",
+                            hex::encode(tsa_digest)
+                        ),
+                        "application/cbor",
+                    );
+                    assert_eq!(tsa_code, 200);
+                    assert_eq!(tsa_ct, "application/cbor");
+                    eprintln!(
+                        "[Wave L1-3] 0-sig Landmark CBOR TSA token size = {} B",
+                        tsa_body.len()
+                    );
+                    assert!(
+                        tsa_body.len() <= 1_536,
+                        "0-sig Landmark CBOR TSA token must be <= 1,536 B, got {} B",
+                        tsa_body.len()
+                    );
+                    let verified_tsa = qtn_core::light_client::verify_timestamp_token_cbor(
+                        &tsa_body,
+                        Some(&tsa_digest),
+                        &trust,
+                    )
+                    .unwrap();
+                    assert_eq!(verified_tsa.anchored_height, 12);
+                    assert!(verified_tsa.consensus_pk_pinned);
+
+                    // 5. 0-signature `"simplex-landmark"` CBOR Tx inclusion proof (`/chain/tx/12/0/proof?known_landmark=1`):
+                    let (tx_code, tx_ct, tx_body) = http_get_with_accept(
+                        &gw_clone,
+                        "/chain/tx/12/0/proof?known_landmark=1",
+                        "application/cbor",
+                    );
+                    assert_eq!(tx_code, 200);
+                    assert_eq!(tx_ct, "application/cbor");
+                    let (hdr12, ord12, entry12, proof_h12) =
+                        qtn_core::light_client::verify_tx_proof_cbor(&tx_body, &trust).unwrap();
+                    assert_eq!(hdr12.height, 12);
+                    assert_eq!(ord12, 0);
+                    assert_eq!(entry12.tx_id(), expected_tsa_tx_id);
+                    assert_eq!(proof_h12, 30);
+
+                    // 6. Cold pruned block #12 WITHOUT `known_landmark` (and `?omit_pks=1`) falls back cleanly to Landmark's QuorumCert:
+                    let (fb_code, _, fb_body) = http_get_with_accept(
+                        &gw_clone,
+                        "/chain/randomness/12?omit_pks=1",
+                        "application/cbor",
+                    );
+                    assert_eq!(fb_code, 200);
+                    let mut diagnostic = qtn_core::light_client::SimplexVerifierTrust {
+                        cached_validator_pks: trust.cached_validator_pks,
+                        ..Default::default()
+                    };
+                    assert_eq!(
+                        qtn_core::light_client::verify_randomness_beacon_proof_cbor(
+                            &fb_body,
+                            &diagnostic,
+                            None
+                        )
+                        .unwrap_err(),
+                        "SIMPLEX_PROOF_UNPINNED"
+                    );
+                    let (_, _, direct_tsa) = http_get_with_accept(
+                        &gw_clone,
+                        &format!("/pki/tsa/timestamp/{}", hex::encode(tsa_digest)),
+                        "application/cbor",
+                    );
+                    assert_eq!(
+                        qtn_core::light_client::verify_timestamp_token_cbor(
+                            &direct_tsa,
+                            Some(&tsa_digest),
+                            &diagnostic
+                        )
+                        .unwrap_err(),
+                        "SIMPLEX_PROOF_UNPINNED"
+                    );
+                    diagnostic.allow_unpinned = true;
+                    assert!(
+                        !qtn_core::light_client::verify_randomness_beacon_proof_cbor(
+                            &fb_body,
+                            &diagnostic,
+                            None
+                        )
+                        .unwrap()
+                        .consensus_pk_pinned
+                    );
+                    assert!(
+                        !qtn_core::light_client::verify_timestamp_token_cbor(
+                            &direct_tsa,
+                            Some(&tsa_digest),
+                            &diagnostic
+                        )
+                        .unwrap()
+                        .consensus_pk_pinned
+                    );
+                    let fb_verified = qtn_core::light_client::verify_randomness_beacon_proof_cbor(
+                        &fb_body, &trust, None,
+                    )
+                    .unwrap();
+                    assert_eq!(fb_verified.height, 12);
+                    let (code, _, raw) =
+                        http_get_with_accept(&gw_clone, "/chain/randomness/12", "application/json");
+                    assert_eq!(code, 200);
+                    let proof: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+                    assert!(proof.get("simplex_block_cbor_hex").is_none());
+                    let beacon = qtn_core::light_client::verify_randomness_beacon_proof_json(
+                        &proof,
+                        Some(&pk_digest),
+                        None,
+                    )
+                    .unwrap();
+                    assert_eq!(beacon.fast_beacon, verified_beacon.fast_beacon);
+                    let (code, _, raw) = http_get_with_accept(
+                        &gw_clone,
+                        &format!("/pki/tsa/timestamp/{}", hex::encode(tsa_digest)),
+                        "application/json",
+                    );
+                    assert_eq!(code, 200);
+                    let token: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+                    let tsa = qtn_core::light_client::verify_timestamp_token_json(
+                        &token,
+                        Some(&tsa_digest),
+                        Some(&pk_digest),
+                    )
+                    .unwrap();
+                    assert_eq!(tsa.anchored_height, verified_tsa.anchored_height);
                 }));
                 let _ = done_tx.send(outcome);
             });

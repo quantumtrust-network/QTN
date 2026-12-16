@@ -24,7 +24,9 @@ pub const MAX_PROOF: usize = 2 * 1024 * 1024;
 pub type Hash = [u8; 32];
 type Header = [Val; 8];
 
-pub fn hash(domain: &str, value: &impl Serialize) -> Result<Hash, String> {
+/// Initialize the same domain-separated digest used by `hash`. Streaming
+/// callers must supply the identical deterministic CBOR encoding.
+pub fn hash_prefix(domain: &str) -> Result<Sha3_256, String> {
     if !domain.is_ascii() || domain.is_empty() || domain.len() > u16::MAX as usize {
         return Err("invalid threshold domain".into());
     }
@@ -32,6 +34,11 @@ pub fn hash(domain: &str, value: &impl Serialize) -> Result<Hash, String> {
     h.update(b"QTN-THRESHOLD-21|");
     h.update((domain.len() as u16).to_be_bytes());
     h.update(domain.as_bytes());
+    Ok(h)
+}
+
+pub fn hash(domain: &str, value: &impl Serialize) -> Result<Hash, String> {
+    let mut h = hash_prefix(domain)?;
     let encoded =
         zeroize::Zeroizing::new(cbor2::to_canonical_vec(value).map_err(|e| e.to_string())?);
     h.update(encoded.as_slice());

@@ -189,6 +189,8 @@ Under QTN's IETF PLANTS (`draft-ietf-plants-merkle-tree-certs`) Merkle Tree Cert
 
 Even across multi-million-certificate landmark windows, a 0-signature Landmark-Relative `id-alg-mtcProof` (`1.3.6.1.5.5.7.6.67`) fits strictly under `1 KB`—less than a quarter of a single bare `ML-DSA-65` signature and well within one Ethernet MTU and TCP initial congestion window—while the mandatory clock-anchored 12-step verifier (`verify_mtc_certificate`) enforces trust-anchor binding, serial-range isolation, landmark validity, and CA-signed `RevokedSerialRange` $O(\log R)$ binary-search exclusion completely offline.
 
+A landmark-relative certificate relies on a checkpoint the client has authenticated. The publisher pins the CA and mirror keys per track and verifies signatures binding the log identity, prefix length, root and observation time. Track A requires the CA and two independent mirror organizations. Track B requires the CA and one independent witness organization. Rotated keys from one operator count once.
+
 ### 5.2 L1 Merkle Tree Blocks (`MTB`), Surgical Witness Separation & Deterministic Replay
 
 QTN brings the same tiled Merkle tree and landmark design down into the L1 blockchain substrate itself (see the [L1 Merkle Tree Blocks Guide](merkle-tree-blocks.md) and [RFC-002](storage-architecture-rfc.md)), enforcing a strict **zero off-block state mutation** invariant across every finalized `SimplexHeader`:

@@ -96,6 +96,8 @@ qtn/
 | **`qtn-node`** | `qtn-validator`, `qtn-signer`, `qtn-gateway` | Multi-host Commonware `simplex` BFT (`ML-DSA-65`, `Rayon`, `1,024`-tx single-pass `MapSavepoint` + `CH_MEMPOOL_BATCH` micro-batches + `CompactProposal`), PQ-hybrid `X25519 + ML-KEM-768 + ML-DSA-65` P2P, four-pillar `QtnStorageEngine` (`QMDB Current` + unified height-8 RFC 9162 `L1HeaderTiledLog` + height-8 `C2SP mtc-tlog` `MtcTiledLogStore` + `ColdCanonicalArchive` / 24h `PrunableAuthArchive` / `LandmarkAnchorStore`), 128 B `fixed::Journal` signer WAL, independent `MtcMirrorCosignerNode` & Byzantine + `storage::faulty` chaos simulators | [README](crates/qtn-node/README.md) [WOTS configuration](docs/multi-node-architecture-rfc.md) is optional. |
 | **`qtn-cli`** | `qtn-cli` | Standalone zero-runtime-dependency CLI (strictly zero `commonware-*` dependencies) for `keygen`, parallel vanity `AccountId` mining, `COSE_Sign1` transactions, `PQ-ICCSA`, clock-anchored 12-step PLANTS `mtc-verify`, PQ randomness `beacon` & TSA verification, offline Module-MP12 `PQ-vetKD` (`keygen-tpk`/`encrypt`/`extract-key`/`recover-key`/`decrypt`/`derive`/`timelock-encrypt`/`timelock-decrypt`), and light-client verification | [README](crates/qtn-cli/README.md) |
 
+Validators pin per-track checkpoint keys with [`--mtc-trust`](docs/merkle-tree-certificates.md). The gateway serves account and state proofs with [three tiers of finality authentication](docs/merkle-tree-blocks.md).
+
 ---
 
 ## Documentation

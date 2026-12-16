@@ -14,7 +14,7 @@ use super::{
     compare_cosigner_ids, decode_mtc_serial, encode_mtc_serial, evaluate_subtree_inclusion_proof,
     extract_spki_alg_and_key_bytes, is_valid_subtree, parse_der_positive_u64,
     parse_der_validity_seq, parse_unsigned_mtc_ca_certificate_der, read_uint48_be,
-    validate_der_bit_string, validate_mtc_leaf_extensions_policy, verify_cosigned_subtree_signature,
+    validate_der_bit_string, validate_mtc_leaf_extensions_policy,
     verify_mtc_revocation_status_signature, CosignedSubtree, MtcCaTrack, MtcCosignerSigAlg,
     TrustAnchorId, DER_ALG_ID_MTC_PROOF, MTC_LOG_ENTRY_TYPE_TBS_CERT, MTC_MAX_TREE_SIZE,
     MTC_MIN_SERIAL,
@@ -23,8 +23,13 @@ use crate::csr::DerReader;
 use crate::ring::ct_eq_bytes;
 use cbor2::Cbor;
 use core::cmp::Ordering;
+use fips204::{
+    ml_dsa_44, ml_dsa_65,
+    traits::{SerDes, Verifier},
+};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 /// Half-open revoked serial range `[start_inclusive, end_exclusive)` (`draft-09` §7.1 & §7.5).
 ///
@@ -101,6 +106,111 @@ pub struct TrustedCosignerKey {
     pub is_ca_cosigner: bool,
     pub sig_alg: MtcCosignerSigAlg,
     pub public_key_bytes: Vec<u8>,
+}
+
+impl TrustedCosignerKey {
+    /// Load the mirror roster from an operator-selected cosigners.json document.
+    pub fn mirrors_from_json(cosigners_json: &serde_json::Value) -> Result<Vec<Self>, String> {
+        let mut mirror_cosigners = Vec::new();
+        if let Some(arr) = cosigners_json["mirrorCosigners"].as_array() {
+            for item in arr {
+                let id_hex = item["cosignerIdRelOidHex"]
+                    .as_str()
+                    .ok_or("mirrorCosigners entry missing cosignerIdRelOidHex")?;
+                let id_bytes = hex::decode(id_hex).map_err(|e| e.to_string())?;
+                let cosigner_id = TrustAnchorId::from_der_relative_oid(&id_bytes)?;
+                let operator_org_id = item["operatorOrg"]
+                    .as_str()
+                    .ok_or("mirrorCosigners entry missing operatorOrg")?
+                    .to_string();
+                let pk_hex = item["publicKeyHex"]
+                    .as_str()
+                    .ok_or("mirrorCosigners entry missing publicKeyHex")?;
+                let public_key_bytes = hex::decode(pk_hex).map_err(|e| e.to_string())?;
+                let sig_alg = match item["alg"].as_str().unwrap_or("ML-DSA-65") {
+                    "ML-DSA-65" => MtcCosignerSigAlg::MlDsa65,
+                    "ML-DSA-44" => MtcCosignerSigAlg::MlDsa44,
+                    other => return Err(format!("unsupported cosigner alg '{}'", other)),
+                };
+                mirror_cosigners.push(TrustedCosignerKey {
+                    cosigner_id,
+                    operator_org_id,
+                    is_ca_cosigner: false,
+                    sig_alg,
+                    public_key_bytes,
+                });
+            }
+        }
+
+        Ok(mirror_cosigners)
+    }
+}
+
+// Keep the parsed key inseparable from the immutable identity and key ID.
+// Caller-owned TrustedCosignerKey fields may change between configurations.
+#[derive(Clone)]
+enum ParsedPublicKey {
+    Small(Arc<ml_dsa_44::PublicKey>),
+    Large(Arc<ml_dsa_65::PublicKey>),
+}
+
+#[derive(Clone)]
+pub(super) struct PreparedCosigner {
+    pub key: TrustedCosignerKey,
+    pub name: String,
+    pub kid: [u8; 4],
+    parsed: ParsedPublicKey,
+}
+
+impl std::fmt::Debug for PreparedCosigner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedCosigner")
+            .field("name", &self.name)
+            .field("kid", &self.kid)
+            .finish()
+    }
+}
+
+impl PreparedCosigner {
+    fn new(key: TrustedCosignerKey) -> Result<Self, String> {
+        let name = key.cosigner_id.to_mtc_origin_string()?;
+        let kid = super::tiled_log::compute_c2sp_cosigner_key_id(
+            &name,
+            key.sig_alg,
+            &key.public_key_bytes,
+        );
+        let pk = key.public_key_bytes.as_slice();
+        let parsed = match key.sig_alg {
+            MtcCosignerSigAlg::MlDsa44 => ParsedPublicKey::Small(Arc::new(
+                ml_dsa_44::PublicKey::try_from_bytes(
+                    pk.try_into().map_err(|_| "INVALID_ML_DSA_44_PK_LEN")?,
+                )
+                .map_err(|_| "MALFORMED_ML_DSA_44_PK")?,
+            )),
+            MtcCosignerSigAlg::MlDsa65 => ParsedPublicKey::Large(Arc::new(
+                ml_dsa_65::PublicKey::try_from_bytes(
+                    pk.try_into().map_err(|_| "INVALID_ML_DSA_65_PK_LEN")?,
+                )
+                .map_err(|_| "MALFORMED_ML_DSA_65_PK")?,
+            )),
+        };
+        Ok(Self {
+            key,
+            name,
+            kid,
+            parsed,
+        })
+    }
+
+    pub(super) fn verify(&self, target: &CosignedSubtree, origin: &str, sig: &[u8]) -> bool {
+        let Ok(msg) = target.signing_bytes_with_origins(&self.name, origin) else {
+            return false;
+        };
+        match &self.parsed {
+            ParsedPublicKey::Small(pk) => sig.try_into().is_ok_and(|s| pk.verify(&msg, s, b"")),
+            ParsedPublicKey::Large(pk) => sig.try_into().is_ok_and(|s| pk.verify(&msg, s, b"")),
+        }
+    }
 }
 
 /// Relying-party cosigner quorum policy (`draft-09` §7.3 & Chrome CQRP `QTN-REFACTOR-MTC-V3` §2.1).
@@ -208,7 +318,7 @@ pub struct MtcVerifierContext {
     /// Keyed by `(log_number, start, end)` for `O(log K)` zero-allocation Landmark lookup.
     trusted_subtrees: BTreeMap<(u16, u64, u64), TrustedLandmarkSubtree>,
     /// Keyed by binary `cosigner_id` bytes for zero-allocation lookup.
-    trusted_cosigners: BTreeMap<Vec<u8>, TrustedCosignerKey>,
+    trusted_cosigners: BTreeMap<Vec<u8>, PreparedCosigner>,
 }
 
 impl MtcVerifierContext {
@@ -355,7 +465,10 @@ impl MtcVerifierContext {
             revocation_status_issued_at_unix: None,
             revocation_status_expires_at_unix: None,
             trusted_subtrees,
-            trusted_cosigners,
+            trusted_cosigners: trusted_cosigners
+                .into_iter()
+                .map(|(id, key)| Ok((id, PreparedCosigner::new(key)?)))
+                .collect::<Result<_, String>>()?,
         })
     }
 
@@ -418,8 +531,7 @@ impl MtcVerifierContext {
             return Err("STALE_MTC_REVOCATION_STATUS_ROLLBACK".into());
         }
         let ca_key = self
-            .trusted_cosigners
-            .get(self.ca_id.as_bytes())
+            .trusted_cosigner(self.ca_id.as_bytes())
             .ok_or("MTC_VERIFIER_MISSING_CA_COSIGNER_KEY")?;
         verify_mtc_revocation_status_signature(
             &self.ca_id,
@@ -484,9 +596,26 @@ impl MtcVerifierContext {
         idx > 0 && serial <= self.revoked_ranges[idx - 1].end_inclusive
     }
 
-    #[inline]
+    #[cfg(any(test, feature = "standalone-gateway"))]
+    pub(crate) fn verify_mirror_signature(
+        &self,
+        id: &TrustAnchorId,
+        target: &CosignedSubtree,
+        sig: &[u8],
+    ) -> Result<bool, String> {
+        let Some(key) = self.prepared_cosigner(id.as_bytes()) else {
+            return Ok(false);
+        };
+        Ok(!key.key.is_ca_cosigner
+            && key.verify(target, &target.log_id.to_mtc_origin_string()?, sig))
+    }
+
     pub fn trusted_cosigner(&self, cosigner_id_bytes: &[u8]) -> Option<&TrustedCosignerKey> {
-        self.trusted_cosigners.get(cosigner_id_bytes)
+        self.prepared_cosigner(cosigner_id_bytes).map(|v| &v.key)
+    }
+
+    pub(super) fn prepared_cosigner(&self, id: &[u8]) -> Option<&PreparedCosigner> {
+        self.trusted_cosigners.get(id)
     }
 }
 
@@ -1024,15 +1153,19 @@ pub fn verify_mtc_certificate(
         .issuance_log_id(log_number)
         .map_err(|_| MtcVerifyError::InvalidSerialLogNumber)?;
 
+    let origin = log_id
+        .to_mtc_origin_string()
+        .map_err(|_| MtcVerifyError::InvalidSerialLogNumber)?;
     let mut ca_cosigner_ok = false;
     let mut verified_cosigner_ids = Vec::new();
     let mut verified_mirror_orgs_set: BTreeSet<&str> = BTreeSet::new();
 
     for cs in proof.iter_signatures() {
         // `draft-09` §7.2 Step 12: Unrecognized cosigners (including GREASE) MUST be ignored.
-        let Some(trusted_key) = ctx.trusted_cosigners.get(cs.cosigner_id_bytes) else {
+        let Some(prepared) = ctx.prepared_cosigner(cs.cosigner_id_bytes) else {
             continue;
         };
+        let trusted_key = &prepared.key;
         let target = CosignedSubtree {
             cosigner_id: trusted_key.cosigner_id.clone(),
             timestamp: 0,
@@ -1041,14 +1174,7 @@ pub fn verify_mtc_certificate(
             end: proof.end,
             subtree_hash,
         };
-        if verify_cosigned_subtree_signature(
-            trusted_key.sig_alg,
-            &trusted_key.public_key_bytes,
-            &target,
-            cs.sig_bytes,
-        )
-        .is_ok()
-        {
+        if prepared.verify(&target, &origin, cs.sig_bytes) {
             verified_cosigner_ids.push(trusted_key.cosigner_id.clone());
             if trusted_key.is_ca_cosigner {
                 ca_cosigner_ok = true;
@@ -1221,6 +1347,103 @@ mod tests {
             leaves,
             leaf_hashes,
         }
+    }
+
+    #[test]
+    fn mtc_landmark_requires_authenticated_independent_organizations_on_both_tracks() {
+        use crate::mtc_plants::{
+            tiled_log::MtcTiledIssuanceLog, MTC_MAX_SERIAL, TRACK_B_MIN_SERIAL,
+        };
+        let fx = build_track_a_fixture();
+        let now = 1_780_100_000;
+        let (mut aliases, sk) = (fx.mirror1_same_org_key2.2, fx.mirror1_same_org_key2.1);
+        aliases.operator_org_id = "  MIRROR-Org-Alpha ".into();
+        let track = MtcCaTrack::TrackAPublicWebPki;
+        let trust = MtcVerifierContext::from_ca_certificate_der(
+            &fx.ca_cert_der,
+            track,
+            MtcCosignerPolicy::track_a_cqrp(),
+            track.default_max_lifetime_secs(),
+            vec![fx.mirror1_key, fx.mirror2_key, aliases.clone()],
+            vec![],
+            vec![],
+        )
+        .unwrap();
+        let mut log = MtcTiledIssuanceLog::new(fx.ca_id.clone(), track, 1, None).unwrap();
+        log.append_entries(&[MtcLogEntry::null_entry()]).unwrap();
+        let mut cp = log
+            .mint_checkpoint(now, |sub| {
+                [
+                    (&fx.ca_id, &fx.ca_sk),
+                    (&fx.mirror1_id, &fx.mirror1_sk),
+                    (&aliases.cosigner_id, &sk),
+                ]
+                .into_iter()
+                .map(|(id, sk)| {
+                    Ok(MtcCosignature {
+                        cosigner_id: id.clone(),
+                        signature: sign_cosigned_subtree_mldsa44(
+                            sk,
+                            &CosignedSubtree {
+                                cosigner_id: id.clone(),
+                                ..sub.clone()
+                            },
+                        )?
+                        .into(),
+                    })
+                })
+                .collect()
+            })
+            .unwrap();
+        assert!(log.install_checkpoint(cp.clone(), now, &trust).is_err());
+        assert!(log.allocate_landmark(now, 42, &trust).is_err());
+        for id in [
+            TrustAnchorId::from_arcs(&[88_888, 1]).unwrap(),
+            fx.mirror2_id,
+        ] {
+            cp.checkpoint_signatures.push(MtcCosignature {
+                cosigner_id: id,
+                signature: vec![0; 2420].into(),
+            });
+            log.latest_checkpoint = Some(cp.clone());
+            assert!(log.allocate_landmark(now, 42, &trust).is_err());
+        }
+        assert_eq!(log.landmarks.latest_landmark_number(), 0);
+
+        let track = MtcCaTrack::TrackBSovereignAgent;
+        let id = track.ca_id(QTN_DEFAULT_PEN);
+        let (pk, sk) = ml_dsa_44::KG::keygen_from_seed(&[0x66; 32]);
+        let der = build_unsigned_mtc_ca_certificate_der(&MtcCaCertificateParams {
+            ca_id: id.clone(),
+            cosigner_alg: MtcCosignerSigAlg::MlDsa44,
+            cosigner_public_key: pk.into_bytes().to_vec(),
+            serial_number: 1,
+            not_before_unix: now - 1,
+            not_after_unix: now + 86_400,
+            min_serial: TRACK_B_MIN_SERIAL,
+            max_serial: MTC_MAX_SERIAL,
+        })
+        .unwrap();
+        let trust = MtcVerifierContext::from_ca_certificate_der(
+            &der,
+            track,
+            MtcCosignerPolicy::track_b_default(),
+            track.default_max_lifetime_secs(),
+            vec![],
+            vec![],
+            vec![],
+        )
+        .unwrap();
+        let mut log = MtcTiledIssuanceLog::new(id.clone(), track, 0x8001, None).unwrap();
+        log.append_entries(&[MtcLogEntry::null_entry()]).unwrap();
+        log.mint_checkpoint(now, |sub| {
+            Ok(vec![MtcCosignature {
+                cosigner_id: id.clone(),
+                signature: sign_cosigned_subtree_mldsa44(&sk, sub)?.into(),
+            }])
+        })
+        .unwrap();
+        assert!(log.allocate_landmark(now, 42, &trust).is_err());
     }
 
     #[test]

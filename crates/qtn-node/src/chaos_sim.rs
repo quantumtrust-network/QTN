@@ -3572,19 +3572,6 @@ mod tests {
                 Ok(vec![ca_sig, m1_sig])
             })
             .unwrap();
-        // Publishing / promoting a Track A Landmark MUST also fail closed when missing the 2nd
-        // independent Mirror Cosigner (`M06`, `A06`)!
-        let lm_err = mtc_store
-            .current_log_mut(MtcCaTrack::TrackAPublicWebPki)
-            .allocate_landmark(base_t + 10, TRACK_A_MAX_CERT_LIFETIME_SECS)
-            .unwrap_err();
-        assert!(
-            lm_err.contains("LANDMARK_CHECKPOINT_MISSING_REQUIRED_COSIGNER_QUORUM"),
-            "got: {lm_err}"
-        );
-        let under_cosigned_der = mtc_store
-            .build_standalone_cert_der(MtcCaTrack::TrackAPublicWebPki, 1, 0, &spki_der)
-            .unwrap();
         let mtc_ctx = MtcVerifierContext::from_ca_certificate_der(
             &ca_der,
             MtcCaTrack::TrackAPublicWebPki,
@@ -3595,6 +3582,19 @@ mod tests {
             Vec::new(),
         )
         .unwrap();
+        // Publishing / promoting a Track A Landmark MUST also fail closed when missing the 2nd
+        // independent Mirror Cosigner (`M06`, `A06`)!
+        let lm_err = mtc_store
+            .current_log_mut(MtcCaTrack::TrackAPublicWebPki)
+            .allocate_landmark(base_t + 10, TRACK_A_MAX_CERT_LIFETIME_SECS, &mtc_ctx)
+            .unwrap_err();
+        assert!(
+            lm_err.contains("LANDMARK_CHECKPOINT_MISSING_REQUIRED_COSIGNER_QUORUM"),
+            "got: {lm_err}"
+        );
+        let under_cosigned_der = mtc_store
+            .build_standalone_cert_der(MtcCaTrack::TrackAPublicWebPki, 1, 0, &spki_der)
+            .unwrap();
         assert!(matches!(
             verify_mtc_certificate(&under_cosigned_der, &mtc_ctx, base_t + 10),
             Err(MtcVerifyError::InsufficientCosignerQuorum {

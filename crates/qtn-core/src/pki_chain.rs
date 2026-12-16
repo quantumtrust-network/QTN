@@ -88,27 +88,35 @@ pub struct DAcmeReplicaAttestation {
     pub caa_checked_unix_secs: u64,
 }
 
+// Both attestation representations have exactly the same signed fields.
+macro_rules! feed_attestation {
+    ($a:expr, $sink:expr) => {{
+        let mut feed = $sink;
+        feed(b"QTN-DACME-CHAIN-V21|");
+        feed(&$a.validator_id.to_be_bytes());
+        feed(&($a.domain.len() as u32).to_be_bytes());
+        feed($a.domain.as_bytes());
+        feed(&[u8::from($a.caa_authorized)]);
+        feed(&[u8::from($a.challenge_verified)]);
+        feed(&*$a.spki_sha256);
+        feed(&$a.issued_at_height.to_be_bytes());
+        feed(&$a.expires_at_height.to_be_bytes());
+        match $a.requester_account {
+            Some(acct) => {
+                feed(&[1]);
+                feed(acct.as_bytes());
+            }
+            None => feed(&[0]),
+        }
+        feed(&$a.nonce.to_be_bytes());
+        feed(&$a.caa_checked_unix_secs.to_be_bytes());
+    }};
+}
+
 impl DAcmeReplicaAttestation {
     pub fn canonical_message(&self) -> Vec<u8> {
         let mut buf = Vec::with_capacity(144);
-        buf.extend_from_slice(b"QTN-DACME-CHAIN-V21|");
-        buf.extend_from_slice(&self.validator_id.to_be_bytes());
-        buf.extend_from_slice(&(self.domain.len() as u32).to_be_bytes());
-        buf.extend_from_slice(self.domain.as_bytes());
-        buf.push(u8::from(self.caa_authorized));
-        buf.push(u8::from(self.challenge_verified));
-        buf.extend_from_slice(&*self.spki_sha256);
-        buf.extend_from_slice(&self.issued_at_height.to_be_bytes());
-        buf.extend_from_slice(&self.expires_at_height.to_be_bytes());
-        match self.requester_account {
-            Some(acct) => {
-                buf.push(1);
-                buf.extend_from_slice(acct.as_bytes());
-            }
-            None => buf.push(0),
-        }
-        buf.extend_from_slice(&self.nonce.to_be_bytes());
-        buf.extend_from_slice(&self.caa_checked_unix_secs.to_be_bytes());
+        feed_attestation!(self, |bytes: &[u8]| buf.extend_from_slice(bytes));
         buf
     }
 
@@ -116,7 +124,7 @@ impl DAcmeReplicaAttestation {
     pub fn digest(&self) -> Hash256 {
         let mut h = <sha3::Sha3_256 as sha3::Digest>::new();
         sha3::Digest::update(&mut h, b"QTN-DACME-DIGEST-V21|");
-        sha3::Digest::update(&mut h, self.canonical_message());
+        feed_attestation!(self, |bytes: &[u8]| sha3::Digest::update(&mut h, bytes));
         sha3::Digest::finalize(h).into()
     }
 
@@ -315,7 +323,10 @@ impl StrippedDAcmeAttestation {
     }
 
     pub fn digest(&self) -> Hash256 {
-        self.clone().into_witness_free_attestation().digest()
+        let mut h = <sha3::Sha3_256 as sha3::Digest>::new();
+        sha3::Digest::update(&mut h, b"QTN-DACME-DIGEST-V21|");
+        feed_attestation!(self, |bytes: &[u8]| sha3::Digest::update(&mut h, bytes));
+        sha3::Digest::finalize(h).into()
     }
 }
 

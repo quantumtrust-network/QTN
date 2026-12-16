@@ -67,6 +67,7 @@ OPTIONS:
   --rpc-bind <IP:PORT>             Validator HTTP RPC listen address (default: 127.0.0.1:26657)
   --peers <PK_HEX@IP:PORT,...>     Comma-separated validator committee peers (including self)
   --data-dir <DIR>                 QtnStorageEngine + Simplex journal directory (default: ./qtn-validator-data)
+  --mtc-trust <FILE>               Pin a local JSON CA and mirror roster (repeat for each track)
   --genesis <FILE>                  Quorum-signed public protocol 21 genesis (canonical CBOR)
   --dev                             Loopback only. With --genesis allow 4..63 signed test validators
   --chain-id <ID>                  Ledger chain_id (default: qtn-sovereign-devnet-5)
@@ -80,6 +81,37 @@ OPTIONS:
   -V, --version                    Print version
   -h, --help                       Show this help message
 ";
+
+fn load_mtc_trust(path: &str) -> Result<qtn_core::mtc_plants::MtcVerifierContext, String> {
+    use qtn_core::mtc_plants::{
+        MtcCaTrack, MtcCosignerPolicy, MtcVerifierContext, TrustedCosignerKey,
+    };
+    let raw = std::fs::read(path).map_err(|e| e.to_string())?;
+    let doc: serde_json::Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+    let (track, policy) = match doc["track"].as_str() {
+        Some("track-a") => (
+            MtcCaTrack::TrackAPublicWebPki,
+            MtcCosignerPolicy::track_a_cqrp(),
+        ),
+        Some("track-b") => (
+            MtcCaTrack::TrackBSovereignAgent,
+            MtcCosignerPolicy::track_b_default(),
+        ),
+        _ => return Err("expected track-a or track-b".into()),
+    };
+    let der = hex::decode(doc["caDerHex"].as_str().ok_or("missing caDerHex")?)
+        .map_err(|e| e.to_string())?;
+    let mirrors = TrustedCosignerKey::mirrors_from_json(&doc)?;
+    MtcVerifierContext::from_ca_certificate_der(
+        &der,
+        track,
+        policy,
+        track.default_max_lifetime_secs(),
+        mirrors,
+        vec![],
+        vec![],
+    )
+}
 
 fn parse_seed_hex(hex_str: &str) -> Result<Zeroizing<[u8; 32]>, String> {
     let mut seed = Zeroizing::new([0u8; 32]);
@@ -152,6 +184,7 @@ fn main() {
         .unwrap_or(4);
     let mut print_pubkey = false;
     let mut genesis_file = None;
+    let mut mtc_trust = BTreeMap::new();
     let mut dev = false;
 
     let mut idx = 0;
@@ -164,6 +197,21 @@ fn main() {
             "-V" | "--version" => {
                 println!("qtn-validator {}", env!("CARGO_PKG_VERSION"));
                 return;
+            }
+            "--mtc-trust" => {
+                let ctx = args
+                    .get(idx + 1)
+                    .ok_or_else(|| "missing file".to_string())
+                    .and_then(|p| load_mtc_trust(p))
+                    .unwrap_or_else(|e| {
+                        eprintln!("invalid --mtc-trust file: {e}");
+                        std::process::exit(2)
+                    });
+                if mtc_trust.insert(ctx.track, ctx).is_some() {
+                    eprintln!("duplicate --mtc-trust track");
+                    std::process::exit(2)
+                }
+                idx += 2;
             }
             "--genesis" => {
                 genesis_file = Some(PathBuf::from(args.get(idx + 1).unwrap_or_else(|| {
@@ -483,6 +531,7 @@ fn main() {
         template.clone(),
         scheme.clone(),
     )));
+    state.lock().unwrap().set_validator_epoch(epoch);
     state
         .lock()
         .unwrap()
@@ -557,6 +606,9 @@ fn main() {
             std::process::exit(1);
         });
 
+        for ctx in mtc_trust.into_values() {
+            store.pin_mtc_cosigners(ctx);
+        }
         store.check_genesis(&genesis_digest_bytes,&genesis_chain.export_genesis_static_anchor())
             .unwrap_or_else(|e|{eprintln!("refusing validator directory: {e}");std::process::exit(1)});
         let mut restored_chain = template

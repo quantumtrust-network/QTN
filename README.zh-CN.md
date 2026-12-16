@@ -96,6 +96,8 @@ qtn/
 | **`qtn-node`** | `qtn-validator`、`qtn-signer`、`qtn-gateway` | 多主机 Commonware `simplex` 共识（`ML-DSA-65`、`Rayon` 并行、`1,024` 笔/块单遍 `MapSavepoint` + `CH_MEMPOOL_BATCH` 主备去重微批 + `CompactProposal`）、混合后量子 `X25519 + ML-KEM-768 + ML-DSA-65` P2P、四支柱 `QtnStorageEngine`（`QMDB Current` + 统一高度-8 RFC 9162 `L1HeaderTiledLog` + 高度 8 `C2SP mtc-tlog` `MtcTiledLogStore` + `ColdCanonicalArchive` / 24h `PrunableAuthArchive` / `LandmarkAnchorStore`）、128 B `fixed::Journal` 签名 WAL、独立 `MtcMirrorCosignerNode` 与拜占庭 + `storage::faulty` 混沌仿真器 | [README](crates/qtn-node/README.md) 可选的 [WOTS 配置](docs/multi-node-architecture-rfc.zh-CN.md) 由创世投票确认。 |
 | **`qtn-cli`** | `qtn-cli` | 零外部运行时依赖命令行工具（严格零 `commonware-*` 依赖），支持密钥生成、并行靓号 `AccountId` 挖矿、`COSE_Sign1` 交易、`PQ-ICCSA`、带时钟 12 步 PLANTS `mtc-verify`、后量子随机信标 `beacon` 与 TSA 时间戳验真、离线 Module-MP12 `PQ-vetKD`（`keygen-tpk`/`encrypt`/`extract-key`/`recover-key`/`decrypt`/`derive`/`timelock-encrypt`/`timelock-decrypt`）与轻客户端证明校验 | [README](crates/qtn-cli/README.md) |
 
+验证者使用 [`--mtc-trust`](docs/merkle-tree-certificates.zh-CN.md) 固定每条轨道的检查点密钥。网关支持带有 [三层终局认证](docs/merkle-tree-blocks.zh-CN.md) 的账户和状态证明。
+
 ---
 
 ## 文档导航

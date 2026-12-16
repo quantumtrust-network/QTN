@@ -98,18 +98,20 @@ flowchart TB
 
 ### 5.1 五步有序刷盘与权威提交点
 
-1. **提交前 Release 根校验与 `BlockMmb` 刷盘**：在修改任何支柱前，在 `--release` 模式下无条件核验 `blk.ct_mmb_root` 与投机/重算 `MtcDualTrackFrontier` 一致；随后追加本块 `header_hash`（`leaf_idx = H - 1`）至 `BlockMmb` 并 `sync().await`。
-2. **双轨 `MtcTiledLogStore` + 日志刷盘**：在写入日志前先对 `delta.appended_mtc_entries` 执行跨双轨完整预校验，再按序将帧（`leaf_ordinal`、`track_tag`、`log_number`、`entry_wire`）追加并 `sync().await` 至 `mtc_journal`，最后原子提交至 `MtcTiledLogStore`。
-3. **`BlockArchive` 刷盘**：以 `(height, FixedBytes<32>(simplex_digest))` 双索引写入 `StoredBlockRecord` 并 `sync().await`。
-4. **`QtnStateDb` 提交（★ 唯一权威 WAL 提交点）**：应用携带 `WalCommitMeta { height, block_mmb_leaves, ct_mmb_leaves, ct_mmb_root, ct_journal_ordinals }` 的 `MerkleizedBatch` 并执行 `commit().await`。一旦此步完成，高度 $H$ 永久生效。
-5. **`HeadMeta` 镜像、安全边界剪枝与周期 `db.sync()`**：每隔 `prune_interval_blocks`（生产默认 `1,024` 块）调用 `db.prune(db.sync_boundary()).await`（严格遵守 `mmb::Family` 延迟合并结算上界）、**`db.sync().await`**（推进 `variable::Journal` 恢复水位并落盘嫁接位图元数据，防止冷重启回放无限增长）及 `prunable_archive.prune(H - retention_blocks).await`，再乒乓更新 `HeadMeta` 中的 `CommitAnchor` 并 `sync().await`。任何消耗所有权的支柱 I/O 失败均优雅标记 `is_poisoned() == true`（后续调用返回 `STORAGE_ENGINE_POISONED`，绝不 panic）。
+1. 在修改日志前核对 CT 根和同高度残留的冷热归档记录。提交任务直接从已验证区块移出见证，只编码一次冷区块。
+2. 将 Simplex 摘要追加到全局区块头日志，将 MTC 条目顺序写入 `mtc_journal`。节点托管模式依靠该日志恢复尾部，在封口、轮换和发布检查点时保存双轨快照。独立网关继续同步自己的 `append.wal`。
+3. 写入冷区块与热鉴权记录。并发同步区块头日志、发生变化的 MTC 日志和归档。所有同步成功后才能继续。
+4. 提交包含 `WalCommitMeta` 的 `QtnStateDb` 批次。这是区块的权威持久化点。
+5. 每 16 块、提交队列空闲或正常关闭时同步 `HeadMeta`。按 `prune_interval_blocks` 裁剪并执行 `db.sync()`。封口、检查点和维护仍可产生额外的同步写入。
+
+每封口 256 个区块头，节点原子替换 `l1_headers/frontier.cbor` 和高层未满瓦片的 `frontier.tails`。启动时先用高层尾部重算峰值，再核对 `HeadMeta` 对应高度的根，最后按 QMDB 的提交叶数补齐日志。提示文件丢失、超前或损坏时从头重放。若完整重放也无法匹配已提交根，节点会拒绝启动。
 
 ### 5.2 冷启动崩溃对齐矩阵
 
 | 崩溃窗口 | 磁盘特征 | `QtnStorageEngine::open` 与 `commit_block` 确定性恢复动作 |
 | :--- | :--- | :--- |
-| **Window A**（Step 1–3 间崩溃，未达 Step 4） | `QtnStateDb` 仍停在 $H-1$，`BlockMmb` / `mtc_journal` / `BlockArchive` 已多出未提交记录 | 以 `QtnStateDb::get_metadata()` 为权威，通过 `Mmb::init_at_most(..., MmbLocation::new(wal_meta.block_mmb_leaves))` 截断区块头叶子，并在 `PersistedEngineMtcAux` 基线上严格仅回放 `< wal_meta.ct_journal_ordinals` 的已提交 MTC 帧（忽略未提交尾部）；`BlockArchive` 读接口执行 `height <= committed_height` 可见性隔离屏障，`commit_block` 写前预校验残留归档冲突（`WINDOW_A_ARCHIVE_MISMATCH`）。 |
-| **Window B**（Step 4 已落盘，Step 5 `HeadMeta::sync` 前崩溃） | `QtnStateDb`、`BlockArchive`、`BlockMmb`、`mtc_journal` 均已在 $H$，仅 `HeadMeta` 滞后在 $H-1$ | 在 `PersistedEngineMtcAux` 之上增量回放 `(aux.journal_ordinals .. wal_meta.ct_journal_ordinals)` 重建 $H$ 高度的 `MtcTiledLogStore`，结合 `WalCommitMeta(H)` 与 `BlockArchive::get(Index(H))` 重建完整 `CommitAnchor(H)` 并前滚 `HeadMeta::sync`，**零数据回退**。 |
+| **Window A** | QMDB 提交前中断，任一归档可能领先 | 日志截断到已提交叶数。重试时对比冷区块、终局摘要、见证和证书。冲突返回 `WINDOW_A_ARCHIVE_MISMATCH` 或 `WINDOW_A_HOT_AUTH_MISMATCH`，不推进高度。 |
+| **Window B** | QMDB 已提交而 `HeadMeta` 落后 | 按已提交序号重放 MTC 日志后缀，从 `WalCommitMeta` 和该高度的归档恢复提交锚点并同步。 |
 | **Window C**（Step 5 `prune` 中途崩溃） | 日志剪枝水位已推进，旧段文件删除中断 | Commonware `authenticated::Journal::init` 自动续扫清理中断删除的残留 Blob。 |
 
 ## 6. L2 `qtn-signer` 定长帧 Nonce WAL 与双 Blob 加密金库

@@ -188,11 +188,37 @@ fn export_quantumtrust_webpki_and_mtc_artifacts() {
         cov_sigs.to_vec(),
     )
     .expect("assemble Standalone MTC");
+    let mirrors = vec![
+        TrustedCosignerKey {
+            cosigner_id: m1_id,
+            operator_org_id: "mirror-eu-1.example".into(),
+            is_ca_cosigner: false,
+            sig_alg: MtcCosignerSigAlg::MlDsa44,
+            public_key_bytes: m1_pk.into_bytes().to_vec(),
+        },
+        TrustedCosignerKey {
+            cosigner_id: m2_id,
+            operator_org_id: "mirror-us-1.example".into(),
+            is_ca_cosigner: false,
+            sig_alg: MtcCosignerSigAlg::MlDsa44,
+            public_key_bytes: m2_pk.into_bytes().to_vec(),
+        },
+    ];
+    let ctx_standalone = MtcVerifierContext::from_ca_certificate_der(
+        &ca_der,
+        track_a,
+        MtcCosignerPolicy::track_a_cqrp(),
+        track_a.default_max_lifetime_secs(),
+        mirrors.clone(),
+        Vec::new(),
+        Vec::new(),
+    )
+    .unwrap();
     let _lm_rec = pki
         .cert_registry
         .mtc_logs
         .current_log_mut(track_a)
-        .allocate_landmark(now_unix, 47 * 86_400)
+        .allocate_landmark(now_unix, 47 * 86_400, &ctx_standalone)
         .unwrap()
         .unwrap();
     let (_, lm_sub) = pki
@@ -220,32 +246,6 @@ fn export_quantumtrust_webpki_and_mtc_artifacts() {
     )
     .expect("assemble 0-signature Landmark-Relative MTC");
 
-    let mirrors = vec![
-        TrustedCosignerKey {
-            cosigner_id: m1_id,
-            operator_org_id: "mirror-eu-1.example".into(),
-            is_ca_cosigner: false,
-            sig_alg: MtcCosignerSigAlg::MlDsa44,
-            public_key_bytes: m1_pk.into_bytes().to_vec(),
-        },
-        TrustedCosignerKey {
-            cosigner_id: m2_id,
-            operator_org_id: "mirror-us-1.example".into(),
-            is_ca_cosigner: false,
-            sig_alg: MtcCosignerSigAlg::MlDsa44,
-            public_key_bytes: m2_pk.into_bytes().to_vec(),
-        },
-    ];
-    let ctx_standalone = MtcVerifierContext::from_ca_certificate_der(
-        &ca_der,
-        track_a,
-        MtcCosignerPolicy::track_a_cqrp(),
-        track_a.default_max_lifetime_secs(),
-        mirrors.clone(),
-        Vec::new(),
-        Vec::new(),
-    )
-    .unwrap();
     let v_sa = verify_mtc_certificate(&standalone_mtc_der, &ctx_standalone, now_unix).unwrap();
     assert!(matches!(v_sa.auth_mode, MtcAuthMode::StandaloneCosigned { .. }));
 

@@ -117,6 +117,8 @@ When optional WOTS aggregation is enabled in signed genesis, validators broadcas
 | **Tier 2: `"simplex-stark"`** | Uncached client querying a block covered by a STARK Landmark | Single 58-query `FinalityAggregateAir` STARK Landmark + `< 640 B` path (`0` `ML-DSA-65` PKs) | **`~37–45 KB`** | **`~3–6 ms`** |
 | **Tier 3: `"simplex-mldsa65"`** | Fresh tip block not yet covered by the next 30-slot Landmark | `43/64` `ML-DSA-65` finality sigs + optional `< 1.1 KB` ancestry proof (`?omit_pks=1` omits `125 KB` PKs) | **`~143 KB`** *(73%+ smaller than legacy JSON)* | **`~2–4 ms`** |
 
+QMDB proofs for accounts, certificates and arbitrary state keys also support these three tiers with `Accept: application/cbor`, `known_landmark` and `omit_pks=1`. Authenticate the header, then verify the requested key’s inclusion or exclusion against its state root. Total size includes the QMDB path and value. Cross-epoch ancestry uses the validator set of the directly certified descendant. A new epoch can reset the view counter. Heights and timestamps must increase strictly.
+
 ---
 
 ### 3.4 Cold/Hot Split Storage & Zero-Deadlock Cold Catch-Up

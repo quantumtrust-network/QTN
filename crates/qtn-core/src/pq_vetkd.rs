@@ -2025,17 +2025,26 @@ pub enum VetKdIdentityScope {
     },
 }
 
+pub(crate) struct ScopeTag<'a>(pub &'a VetKdIdentityScope);
+impl core::fmt::Display for ScopeTag<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self.0 {
+            VetKdIdentityScope::AccountPrivate { owner } => write!(f, "self:{owner}"),
+            VetKdIdentityScope::VerifiedDomain { identity_uri } => {
+                write!(f, "dacme:{identity_uri}")
+            }
+            VetKdIdentityScope::TimeLock { unlock_height } => write!(f, "timelock:{unlock_height}"),
+            VetKdIdentityScope::TimeLockUnixSec { unlock_unix_secs } => {
+                write!(f, "timelock-utc:{unlock_unix_secs}")
+            }
+            VetKdIdentityScope::BeaconRound { round } => write!(f, "beacon-round:{round}"),
+        }
+    }
+}
+
 impl VetKdIdentityScope {
     fn unscoped_tag_string(&self) -> String {
-        match self {
-            Self::AccountPrivate { owner } => format!("self:{owner}"),
-            Self::VerifiedDomain { identity_uri } => format!("dacme:{identity_uri}"),
-            Self::TimeLock { unlock_height } => format!("timelock:{unlock_height}"),
-            Self::TimeLockUnixSec { unlock_unix_secs } => {
-                format!("timelock-utc:{unlock_unix_secs}")
-            }
-            Self::BeaconRound { round } => format!("beacon-round:{round}"),
-        }
+        ScopeTag(self).to_string()
     }
 
     /// Returns the chain-bound canonical derivation scope string `"chain:<chain_id>|<scope>"`,

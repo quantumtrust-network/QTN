@@ -167,6 +167,8 @@ Start a local development node and test all three primitives end-to-end with `qt
 # Simplex clusters) from an independent out-of-band genesis source! `qtn-cli beacon verify` and
 # `verify timestamp-token` fail with `status: "UNPINNED"` (non-zero exit) unless a pin is passed
 # (or `--allow-unpinned` is explicitly given for local TOFU testing).
+# CBOR beacon and timestamp verification reports SIMPLEX_PROOF_UNPINNED without a trust anchor.
+# For cross-epoch ancestry, pin the validator set of the directly certified descendant.
 PK_PIN=$(curl -s http://127.0.0.1:18880/chain/status | python3 -c 'import json,sys; print(json.load(sys.stdin)["consensusPkDigestHex"])')
 curl -s http://127.0.0.1:18880/pki/vetkd/mpk -o /tmp/mpk.json
 

@@ -896,6 +896,10 @@ pub struct OverlayMapDelta<K, V> {
 }
 
 impl<K: Ord, V> OverlayMapDelta<K, V> {
+    pub(crate) fn changes(&self) -> impl Iterator<Item = (&K, Option<&V>)> {
+        self.writes.iter().map(|(k, v)| (k, v.as_ref()))
+    }
+
     pub fn apply(self, target: &mut BTreeMap<K, V>) {
         for (k, opt) in self.writes {
             match opt {
@@ -1602,20 +1606,22 @@ impl<'a> RewardLedgerOverlay<'a> {
 
     pub fn distribute_block_tracking(
         &mut self,
-        weight_accounts: &BTreeMap<AccountId, crate::chain_kernel::AccountState>,
+        weight_accounts: &crate::chain_kernel::IndexedAccounts,
         validator_amount: u64,
         signer_amount: u64,
     ) -> Result<Vec<AccountId>, String> {
-        let v_weights: Vec<(AccountId, u64)> = weight_accounts
-            .values()
-            .map(|a| (a.account_id, crate::rewards::validator_weight(a)))
-            .filter(|(_, w)| *w > 0)
-            .collect();
-        let s_weights: Vec<(AccountId, u64)> = weight_accounts
-            .values()
-            .map(|a| (a.account_id, crate::rewards::signer_weight(a)))
-            .filter(|(_, w)| *w > 0)
-            .collect();
+        let mut v_weights = Vec::with_capacity(weight_accounts.active_len());
+        let mut s_weights = Vec::new();
+        for a in weight_accounts.stakers() {
+            let v = crate::rewards::validator_weight(a);
+            let s = crate::rewards::signer_weight(a);
+            if v > 0 {
+                v_weights.push((a.account_id, v));
+            }
+            if s > 0 {
+                s_weights.push((a.account_id, s));
+            }
+        }
         let v_release_cap = validator_amount.max(v_weights.len() as u64);
         let s_release_cap = signer_amount.max(s_weights.len() as u64);
         let v_carry_in = if v_weights.is_empty() {

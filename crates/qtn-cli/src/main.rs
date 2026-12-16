@@ -41,8 +41,8 @@ use qtn_core::mtc_plants::{
     extract_mtc_x509_serial_and_spki, is_valid_subtree_in_tree,
     parse_unsigned_mtc_ca_certificate_der, verify_mtc_certificate,
     verify_mtc_revocation_status_signature, verify_subtree_consistency_proof, MtcAuthMode,
-    MtcCaTrack, MtcCosignerPolicy, MtcCosignerSigAlg, MtcVerifierContext, RevokedSerialRange,
-    TrustAnchorId, TrustedCosignerKey, TrustedLandmarkSubtree,
+    MtcCaTrack, MtcCosignerPolicy, MtcVerifierContext, RevokedSerialRange, TrustedCosignerKey,
+    TrustedLandmarkSubtree,
 };
 use qtn_core::pq_vetkd::{
     client_decrypt_with_vetkd_share, client_recover_and_verify_identity_key,
@@ -1041,6 +1041,7 @@ fn resolve_cli_pinned_consensus_digest(args: &[String]) -> Result<Option<[u8; 32
 
 #[derive(Default)]
 struct CliSimplexTrustOwned {
+    allow_unpinned: bool,
     pinned_digest: Option<[u8; 32]>,
     validator_pks: Option<Vec<[u8; 1952]>>,
     wots_root: Option<[u8; 32]>,
@@ -1051,6 +1052,7 @@ struct CliSimplexTrustOwned {
 impl CliSimplexTrustOwned {
     fn verifier(&self) -> SimplexVerifierTrust<'_> {
         SimplexVerifierTrust {
+            allow_unpinned: self.allow_unpinned,
             pinned_validator_set_digest: self.pinned_digest.as_ref(),
             cached_validator_pks: self.validator_pks.as_deref(),
             pinned_wots_validator_root: self.wots_root.as_ref(),
@@ -1169,6 +1171,7 @@ fn output_proof(body: &[u8], args: &[String]) -> Result<(), String> {
 
 fn load_cli_simplex_trust_bundle(args: &[String]) -> Result<CliSimplexTrustOwned, String> {
     let mut out = CliSimplexTrustOwned {
+        allow_unpinned: has_flag(args, "--allow-unpinned"),
         pinned_digest: resolve_cli_pinned_consensus_digest(args)?,
         ..Default::default()
     };
@@ -1248,6 +1251,13 @@ fn load_cli_simplex_trust_bundle(args: &[String]) -> Result<CliSimplexTrustOwned
         }
     }
     Ok(out)
+}
+
+fn preferred_mtc_log_prefix(urls: &[String]) -> Option<&str> {
+    urls.iter()
+        .find(|u| u.starts_with("https://"))
+        .or_else(|| urls.iter().find(|u| u.starts_with("http://")))
+        .map(String::as_str)
 }
 
 fn run_mtc_verify_cli(args: &[String], base_url: &str) -> Result<(), String> {
@@ -1337,36 +1347,7 @@ fn run_mtc_verify_cli(args: &[String], base_url: &str) -> Result<(), String> {
     };
     let parsed_ca = parse_unsigned_mtc_ca_certificate_der(&ca_der)?;
 
-    let mut mirror_cosigners = Vec::new();
-    if let Some(arr) = cosigners_json["mirrorCosigners"].as_array() {
-        for item in arr {
-            let id_hex = item["cosignerIdRelOidHex"]
-                .as_str()
-                .ok_or("mirrorCosigners entry missing cosignerIdRelOidHex")?;
-            let id_bytes = hex::decode(id_hex).map_err(|e| e.to_string())?;
-            let cosigner_id = TrustAnchorId::from_der_relative_oid(&id_bytes)?;
-            let operator_org_id = item["operatorOrg"]
-                .as_str()
-                .ok_or("mirrorCosigners entry missing operatorOrg")?
-                .to_string();
-            let pk_hex = item["publicKeyHex"]
-                .as_str()
-                .ok_or("mirrorCosigners entry missing publicKeyHex")?;
-            let public_key_bytes = hex::decode(pk_hex).map_err(|e| e.to_string())?;
-            let sig_alg = match item["alg"].as_str().unwrap_or("ML-DSA-65") {
-                "ML-DSA-65" => MtcCosignerSigAlg::MlDsa65,
-                "ML-DSA-44" => MtcCosignerSigAlg::MlDsa44,
-                other => return Err(format!("unsupported cosigner alg '{}'", other)),
-            };
-            mirror_cosigners.push(TrustedCosignerKey {
-                cosigner_id,
-                operator_org_id,
-                is_ca_cosigner: false,
-                sig_alg,
-                public_key_bytes,
-            });
-        }
-    }
+    let mirror_cosigners = TrustedCosignerKey::mirrors_from_json(&cosigners_json)?;
 
     // Discover C2SP log prefix URL from `--log-prefix`, explicit `--url`, or CA extension
     // `1.3.6.1.4.1.64829.2.2` (`SEQUENCE OF IA5String`, `M04`, `M07`, `M15`):
@@ -1377,11 +1358,7 @@ fn run_mtc_verify_cli(args: &[String], base_url: &str) -> Result<(), String> {
         lp.trim_end_matches('/').to_string()
     } else if let Some(ref u) = explicit_url {
         format!("{}/mtc/{}", u.trim_end_matches('/'), track.slug())
-    } else if let Some(http_prefix) = parsed_ca
-        .log_prefix_urls
-        .iter()
-        .find(|u| u.starts_with("http://"))
-    {
+    } else if let Some(http_prefix) = preferred_mtc_log_prefix(&parsed_ca.log_prefix_urls) {
         http_prefix.trim_end_matches('/').to_string()
     } else if let Some(ref ext_prefix) = parsed_ca.log_prefix_url {
         if ext_prefix.starts_with("http://") || ext_prefix.starts_with("https://") {
@@ -3371,6 +3348,25 @@ mod tests {
             assert_eq!(url, format!("{path}?known_landmark=7&omit_pks=1"));
             assert_eq!(accept, "application/cbor");
         }
+    }
+
+    #[test]
+    fn mtc_prefers_tls_and_unpinned_inspection_requires_explicit_flag() {
+        let urls = ["http://dev".into(), "https://public".into()];
+        assert_eq!(preferred_mtc_log_prefix(&urls), Some("https://public"));
+        assert_eq!(preferred_mtc_log_prefix(&urls[..1]), Some("http://dev"));
+        assert!(
+            !load_cli_simplex_trust_bundle(&[])
+                .unwrap()
+                .verifier()
+                .allow_unpinned
+        );
+        assert!(
+            load_cli_simplex_trust_bundle(&["--allow-unpinned".into()])
+                .unwrap()
+                .verifier()
+                .allow_unpinned
+        );
     }
 
     #[test]

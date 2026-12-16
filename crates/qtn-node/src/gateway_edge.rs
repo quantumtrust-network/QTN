@@ -59,7 +59,66 @@ pub struct UpstreamKeepAlivePool {
     inner: Arc<UpstreamKeepAlivePoolInner>,
 }
 
+#[derive(Clone)]
+struct ImmutableReply {
+    content_type: String,
+    cache_control: String,
+    expires: Instant,
+    body: Arc<[u8]>,
+}
+
+#[derive(Default)]
+struct ImmutableTiles {
+    bytes: usize,
+    entries: BTreeMap<String, ImmutableReply>,
+    order: std::collections::VecDeque<String>,
+}
+
+impl ImmutableTiles {
+    fn insert(&mut self, path: &str, content_type: &str, cc: &str, body: Arc<[u8]>) {
+        const LIMIT: usize = 32 * 1024 * 1024;
+        if body.is_empty() || body.len() > LIMIT || path.len() > 256 {
+            return;
+        }
+        // Cache only the explicit public immutable policy emitted for sealed tiles.
+        let mut public = false;
+        let mut immutable = false;
+        let mut age = 0;
+        for directive in cc.split(',').map(str::trim) {
+            match directive {
+                "public" => public = true,
+                "immutable" => immutable = true,
+                d if d.starts_with("max-age=") => age = d[8..].parse::<u64>().unwrap_or(0),
+                _ => return,
+            }
+        }
+        if !public || !immutable || age == 0 {
+            return;
+        }
+        if let Some(prev) = self.entries.remove(path) {
+            self.bytes -= prev.body.len();
+            self.order.retain(|p| p != path);
+        }
+        while self.bytes + body.len() > LIMIT || self.entries.len() >= 4096 {
+            let key = self.order.pop_front().unwrap();
+            self.bytes -= self.entries.remove(&key).unwrap().body.len();
+        }
+        self.bytes += body.len();
+        self.order.push_back(path.to_string());
+        self.entries.insert(
+            path.to_string(),
+            ImmutableReply {
+                content_type: content_type.to_string(),
+                cache_control: cc.to_string(),
+                expires: Instant::now() + Duration::from_secs(age.min(31_536_000)),
+                body,
+            },
+        );
+    }
+}
+
 struct UpstreamKeepAlivePoolInner {
+    tiles: Mutex<ImmutableTiles>,
     idle: Mutex<BTreeMap<String, Vec<TcpStream>>>,
     reused_connections: AtomicU64,
     total_requests: AtomicU64,
@@ -75,6 +134,7 @@ impl UpstreamKeepAlivePool {
     pub fn new() -> Self {
         Self {
             inner: Arc::new(UpstreamKeepAlivePoolInner {
+                tiles: Mutex::default(),
                 idle: Mutex::new(BTreeMap::new()),
                 reused_connections: AtomicU64::new(0),
                 total_requests: AtomicU64::new(0),
@@ -1804,7 +1864,7 @@ fn handle_gateway_connection(
                 format!("/rpc/account/{}", &p["/chain/account/".len()..]),
                 &req.query,
             );
-            proxy_to_validators(
+            proxy_to_validators_accept(
                 stream,
                 upstreams,
                 rr_cursor,
@@ -1812,6 +1872,7 @@ fn handle_gateway_connection(
                 "GET",
                 &upstream_path,
                 "",
+                &req.accept,
                 &[],
                 timeout,
             );
@@ -1821,7 +1882,7 @@ fn handle_gateway_connection(
                 format!("/rpc/cert/{}", &p["/chain/cert/".len()..]),
                 &req.query,
             );
-            proxy_to_validators(
+            proxy_to_validators_accept(
                 stream,
                 upstreams,
                 rr_cursor,
@@ -1829,6 +1890,7 @@ fn handle_gateway_connection(
                 "GET",
                 &upstream_path,
                 "",
+                &req.accept,
                 &[],
                 timeout,
             );
@@ -1838,7 +1900,7 @@ fn handle_gateway_connection(
                 format!("/rpc/state/proof/{}", &p["/chain/state/proof/".len()..]),
                 &req.query,
             );
-            proxy_to_validators(
+            proxy_to_validators_accept(
                 stream,
                 upstreams,
                 rr_cursor,
@@ -1846,6 +1908,7 @@ fn handle_gateway_connection(
                 "GET",
                 &upstream_path,
                 "",
+                &req.accept,
                 &[],
                 timeout,
             );
@@ -1855,7 +1918,7 @@ fn handle_gateway_connection(
                 format!("/rpc/mmb/{}", &p["/chain/mmb/".len()..]),
                 &req.query,
             );
-            proxy_to_validators(
+            proxy_to_validators_accept(
                 stream,
                 upstreams,
                 rr_cursor,
@@ -1863,16 +1926,15 @@ fn handle_gateway_connection(
                 "GET",
                 &upstream_path,
                 "",
+                &req.accept,
                 &[],
                 timeout,
             );
         }
         ("GET", p) if p.starts_with("/mtc/") => {
-            let upstream_path = append_query(
-                format!("/rpc/mtc/{}", &p["/mtc/".len()..]),
-                &req.query,
-            );
-            proxy_to_validators(
+            let upstream_path =
+                append_query(format!("/rpc/mtc/{}", &p["/mtc/".len()..]), &req.query);
+            proxy_to_validators_accept(
                 stream,
                 upstreams,
                 rr_cursor,
@@ -1880,6 +1942,7 @@ fn handle_gateway_connection(
                 "GET",
                 &upstream_path,
                 "",
+                &req.accept,
                 &[],
                 timeout,
             );
@@ -1958,7 +2021,7 @@ fn handle_gateway_connection(
                 format!("/rpc/timelock/{}", &p["/chain/timelock/".len()..]),
                 &req.query,
             );
-            proxy_to_validators(
+            proxy_to_validators_accept(
                 stream,
                 upstreams,
                 rr_cursor,
@@ -1966,6 +2029,7 @@ fn handle_gateway_connection(
                 "GET",
                 &upstream_path,
                 "",
+                &req.accept,
                 &[],
                 timeout,
             );
@@ -1975,7 +2039,7 @@ fn handle_gateway_connection(
                 format!("/rpc/block/{}", &p["/chain/block/".len()..]),
                 &req.query,
             );
-            proxy_to_validators(
+            proxy_to_validators_accept(
                 stream,
                 upstreams,
                 rr_cursor,
@@ -1983,6 +2047,7 @@ fn handle_gateway_connection(
                 "GET",
                 &upstream_path,
                 "",
+                &req.accept,
                 &[],
                 timeout,
             );
@@ -2245,6 +2310,32 @@ fn proxy_to_validators_accept(
     body: &[u8],
     timeout: Duration,
 ) {
+    let tile = method == "GET"
+        && !upstream_path.contains(['?', '#'])
+        && !upstream_path.contains(".p/")
+        && (upstream_path.starts_with("/rpc/tlog/tile/")
+            || (upstream_path.starts_with("/rpc/mtc/") && upstream_path.contains("/tile/")));
+    if tile {
+        let hit = pool
+            .inner
+            .tiles
+            .lock()
+            .unwrap()
+            .entries
+            .get(upstream_path)
+            .cloned();
+        if let Some(hit) = hit.filter(|hit| hit.expires > Instant::now()) {
+            return write_http_response_with_headers(
+                stream,
+                200,
+                "OK",
+                &hit.content_type,
+                Some(&hit.cache_control),
+                None,
+                &hit.body,
+            );
+        }
+    }
     match forward_with_failover_accept(
         upstreams,
         rr_cursor,
@@ -2257,6 +2348,16 @@ fn proxy_to_validators_accept(
         timeout,
     ) {
         Ok((status, reason, ct, cc, ra, resp_body)) => {
+            if tile && status == 200 && ct == "application/octet-stream" && ra.is_none() {
+                if let Some(policy) = &cc {
+                    pool.inner.tiles.lock().unwrap().insert(
+                        upstream_path,
+                        &ct,
+                        policy,
+                        resp_body.as_slice().into(),
+                    );
+                }
+            }
             write_http_response_with_headers(
                 stream,
                 status,
@@ -2291,6 +2392,117 @@ mod tests {
     };
     use std::collections::BTreeMap;
     use std::sync::Mutex;
+
+    #[test]
+    fn immutable_tile_cache_respects_policy_and_memory_limit() {
+        let mut cache = ImmutableTiles::default();
+        let body: Arc<[u8]> = vec![42; 8192].into();
+        for cc in [
+            "no-store",
+            "public, immutable",
+            "private, max-age=10, immutable",
+            "public, max-age=10",
+        ] {
+            cache.insert("/a", "application/octet-stream", cc, body.clone());
+            assert!(cache.entries.is_empty());
+        }
+        for n in 0..4097 {
+            cache.insert(
+                &n.to_string(),
+                "application/octet-stream",
+                "public, max-age=31536000, immutable",
+                body.clone(),
+            );
+        }
+        assert_eq!(cache.bytes, 32 * 1024 * 1024);
+        assert!(!cache.entries.contains_key("0"));
+        assert!(Arc::ptr_eq(&cache.entries["4096"].body, &body));
+    }
+
+    #[test]
+    fn mtc_edge_forwards_accept_and_only_reuses_immutable_tiles() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let upstream = listener.local_addr().unwrap().to_string();
+        let stop = Arc::new(AtomicBool::new(false));
+        let shutdown = stop.clone();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let upstream_hits = hits.clone();
+        let server = thread::spawn(move || {
+            crate::validator_rpc::serve_http(
+                listener,
+                &shutdown,
+                MAX_RPC_BODY_BYTES,
+                |stream, req| {
+                    if req.path == "/rpc/mtc/track-a/1/checkpoint" {
+                        assert_eq!(req.accept, "application/cbor");
+                        write_http_response_with_headers(
+                            stream,
+                            200,
+                            "OK",
+                            "application/cbor",
+                            Some("no-store"),
+                            None,
+                            &[0xa0],
+                        );
+                    } else if req.path.starts_with("/rpc/mtc/track-a/1/tile/") {
+                        upstream_hits.fetch_add(1, Ordering::Relaxed);
+                        write_http_response_with_headers(
+                            stream,
+                            200,
+                            "OK",
+                            "application/octet-stream",
+                            Some("public, max-age=31536000, immutable"),
+                            None,
+                            &[9; 8192],
+                        );
+                    } else {
+                        write_json(stream, 404, "Not Found", json!({}));
+                    }
+                },
+            );
+        });
+        let edge = spawn_gateway_edge_server(GatewayEdgeConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            public_base_url: "https://edge.example".into(),
+            upstream_validators: vec![upstream],
+            acme_upstream: None,
+            upstream_timeout: Duration::from_secs(2),
+        })
+        .unwrap();
+        let addr = edge.local_addr.to_string();
+        for _ in 0..2 {
+            let (code, _, ct, cc, _, bytes) = forward_http_once_with_headers_and_accept(
+                &addr,
+                "GET",
+                "/mtc/track-a/1/checkpoint",
+                "",
+                "application/cbor",
+                &[],
+                Duration::from_secs(3),
+            )
+            .unwrap();
+            assert_eq!(code, 200);
+            assert_eq!(ct, "application/cbor");
+            assert_eq!(cc.as_deref(), Some("no-store"));
+            assert_eq!(bytes, [0xa0]);
+            let (code, _, _, cc, bytes) = forward_http_once_with_cache(
+                &addr,
+                "GET",
+                "/mtc/track-a/1/tile/0/000",
+                "",
+                &[],
+                Duration::from_secs(3),
+            )
+            .unwrap();
+            assert_eq!(code, 200);
+            assert_eq!(cc.as_deref(), Some("public, max-age=31536000, immutable"));
+            assert_eq!(bytes, [9; 8192]);
+        }
+        edge.shutdown();
+        stop.store(true, Ordering::Release);
+        server.join().unwrap();
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+    }
 
     #[test]
     fn backup_receives_transaction_while_primary_is_stalled() {

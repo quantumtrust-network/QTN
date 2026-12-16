@@ -98,18 +98,20 @@ Because `partitioned::p64k` routes keys by their leading 2 bytes `key[0..2]` (`6
 
 ### 5.1 Ordered Flush Sequence & Authoritative WAL Commit Point
 
-1. **Pre-Commit Release Guard & `BlockMmb` Flush**: Unconditionally verify in release builds that `blk.ct_mmb_root` matches the speculative/recomputed `MtcDualTrackFrontier` before mutating any pillar; then append finalized `header_hash` (`leaf_idx = H - 1`) to `BlockMmb` and `sync().await`.
-2. **Dual-Track `MtcTiledLogStore` + Journal Flush**: Pre-validate `delta.appended_mtc_entries` across Track A and Track B before writing journal frames (`leaf_ordinal`, `track_tag`, `log_number`, `entry_wire`), `sync().await` `mtc_journal`, and commit the atomic dual-track batch into `MtcTiledLogStore`.
-3. **`BlockArchive` Flush**: Dual-index `StoredBlockRecord` under `(height, FixedBytes<32>(simplex_digest))` and `sync().await`.
-4. **`QtnStateDb` Commit (★ Authoritative Commit Point)**: Apply the `MerkleizedBatch` carrying `WalCommitMeta { height, block_mmb_leaves, ct_mmb_leaves, ct_mmb_root, ct_journal_ordinals }` and await `commit().await`. Once this returns, height $H$ is irrevocably durable.
-5. **`HeadMeta` Mirror, `sync_boundary` Pruning & Periodic `db.sync()`**: Every `prune_interval_blocks` (default `1,024`) execute `db.prune(db.sync_boundary()).await` (respecting `mmb::Family`'s delayed-merge settlement bound), **`db.sync().await`** (advancing `variable::Journal`'s recovery watermark and persisting grafted bitmap metadata so cold restarts never replay an unbounded commit tail), and `prunable_archive.prune(H - retention_blocks).await`; then persist `CommitAnchor` in `HeadMeta` (`sync().await`). Any I/O error on an ownership-consuming pillar handle poisons the engine cleanly (`is_poisoned() == true`, returning `STORAGE_ENGINE_POISONED` without panicking).
+1. Check the CT root and both archive records at the incoming height before writing. The committer detaches witnesses from the verified block and encodes the cold block once.
+2. Append the Simplex digest to the global header journal and the ordered MTC entries to `mtc_journal`. Managed logs recover tails from that journal and checkpoint both tracks on seals, rotations and publication. The standalone gateway continues syncing its own `append.wal`.
+3. Write the cold block and hot authentication record. Sync the header journal, changed MTC journal and changed archives concurrently. Wait for all of them before proceeding.
+4. Commit the `QtnStateDb` batch containing `WalCommitMeta`. This is the authoritative durability point.
+5. Sync `HeadMeta` every 16 blocks and when the committer queue drains or closes. Prune and run `db.sync()` at `prune_interval_blocks`. Seals, checkpoints and maintenance can require additional syncs.
+
+Every 256 headers the node atomically replaces each of `l1_headers/frontier.cbor` and `frontier.tails`. The latter preserves unfinished upper tiles for historical inclusion proofs. Recovery recomputes the peaks from these tails, checks the root at the exact height in `HeadMeta`, then replays any remaining suffix up to the QMDB leaf count. Missing, ahead or corrupt hints trigger full replay. A committed root mismatch after full replay stops startup.
 
 ### 5.2 Cold-Start Crash Alignment Matrix
 
 | Crash Window | On-Disk State at Restart | Deterministic Recovery Action in `QtnStorageEngine::open` & `commit_block` |
 | :--- | :--- | :--- |
-| **Window A** (crash during Steps 1–3 before Step 4) | `QtnStateDb` remains at $H-1$ while `BlockMmb` / `mtc_journal` / `BlockArchive` have uncommitted records for $H$ | Treat `QtnStateDb::get_metadata()` as authoritative: open `BlockMmb` via `Mmb::init_at_most(..., MmbLocation::new(wal_meta.block_mmb_leaves))` and replay `mtc_journal` strictly up to `wal_meta.ct_journal_ordinals` on top of `PersistedEngineMtcAux` (ignoring uncommitted Window-A ordinals). `BlockArchive` readers enforce a `height <= committed_height` visibility wall hiding uncommitted height $H$, and `commit_block` pre-verifies any leftover `BlockArchive` record before mutating any pillar (`WINDOW_A_ARCHIVE_MISMATCH`). |
-| **Window B** (crash after Step 4 before Step 5 `HeadMeta::sync`) | `QtnStateDb`, `BlockArchive`, `BlockMmb`, and `mtc_journal` are durable at $H$; `HeadMeta` lags at $H-1$ | Reconstruct `MtcTiledLogStore` to $H$ by replaying `mtc_journal` ordinals `(aux.journal_ordinals .. wal_meta.ct_journal_ordinals)`, rebuild `CommitAnchor(H)` from `WalCommitMeta(H)` + `BlockArchive::get(Index(H))`, and roll `HeadMeta::sync` forward with **zero data rollback**. |
+| **Window A** | A crash before QMDB commit can leave either archive ahead | Truncate journals at the committed counts. Compare the cold block, certified digest, witnesses and certificate before retrying. Conflicts return `WINDOW_A_ARCHIVE_MISMATCH` or `WINDOW_A_HOT_AUTH_MISMATCH` without advancing height. |
+| **Window B** | QMDB has committed and `HeadMeta` lags | Replay the MTC journal suffix to the committed ordinal and rebuild the anchor from `WalCommitMeta` and the archive record at that height. Sync the repaired mirror. |
 | **Window C** (crash mid-`prune` in Step 5) | Journal frontier updated while old blob deletion was interrupted | Commonware `authenticated::Journal::init` automatically resumes and completes interrupted blob deletions on startup. |
 
 ## 6. L2 `qtn-signer` Fixed-Frame Nonce WAL & Ping-Pong Encrypted Vault

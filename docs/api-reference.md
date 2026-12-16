@@ -166,6 +166,27 @@ Inside `POST /acme/new-account` payload:
 authorization for `planner.dmsg.net`. Opaque names such as `urn:dmsg:alice` need no DNS proof
 but stay owned by their first registrant (revocation keeps ownership).
 
+### Multi-host account, certificate and state proofs
+
+On `qtn-validator`, `GET /rpc/account/{id}/proof`, `/rpc/cert/{smt_key_hex}/proof` and `/rpc/state/proof/{state_key_hex}` authenticate the current QMDB value or its absence. Use the same paths under `/chain` on `qtn-gateway`. The standalone gateway retains its V8 JSON contract.
+
+Request `Accept: application/cbor` or `?format=cbor` for `SimplexStateProofCbor`. A covering `?known_landmark=<id>` selects a locally verified landmark. Otherwise the node prefers a covering STARK and falls back to a quorum certificate. With `omit_pks=1`, supply the sorted validator roster locally. The size of a complete response also depends on the QMDB path and value. If the finalized header cannot be matched to the committed state, the server returns HTTP 503.
+
+| CBOR key | Value | JSON equivalent |
+| --- | --- | --- |
+| 1 | Requested 32-byte state key | `state_key_hex` |
+| 2 | CBOR-encoded `QtnVerifiableStateProof` in a byte string | `verifiable_proof_cbor_hex` |
+| 3 | `SimplexHeader` | `simplexHeaderCborHex` |
+| 4 | `SimplexProofAuthCbor` | `simplexAuthCborHex` |
+
+JSON retains `proof_format = qmdb-current-v8`. Its `proofFormat` selects `simplex-landmark`, `simplex-stark` or `simplex-mldsa65`. Decode it with `SimplexStateProofCbor::from_json`. For both encodings, pass the independently derived state key and locally pinned trust to `QtnVerifiableStateProof::verify_portable` in `qtn-node`. The core verifier accepts a QMDB verification callback. Read only the returned authenticated bytes. An authenticated exclusion returns `None`.
+
+For beacon and TSA CBOR verification, missing pins produce `SIMPLEX_PROOF_UNPINNED`. Diagnostics may explicitly set `allow_unpinned`. This never overrides a mismatched pin. Transaction and state verification require pinned trust.
+
+### MTC checkpoint publication and discovery
+
+`POST /rpc/mtc/{track}/publish-checkpoint?landmark=1` accepts a CBOR `MtcCheckpoint` with signed-note metadata. The operator pins each track independently using `qtn-validator --mtc-trust FILE`. The JSON file contains `track` (`track-a` or `track-b`), `caDerHex` and `mirrorCosigners`. Each mirror specifies `cosignerIdRelOidHex`, `operatorOrg`, `publicKeyHex` and `alg` (`ML-DSA-44` or `ML-DSA-65`). An unconfigured track returns `MTC_COSIGNERS_NOT_PINNED`. Promotion requires the CA and two distinct authenticated mirror organizations on Track A or one on Track B. The signed subject includes each witness timestamp and the full log prefix. Checkpoint reads negotiate signed-note text or CBOR through the edge. Only immutable sealed tiles receive long-lived caching.
+
 ### `GET /chain/account/{id}/proof` (excerpt)
 ```json
 {
@@ -361,10 +382,10 @@ faucet-opening = { 1 => credential, 2 => bstr .size 16, 3 => bool, 4 => bstr }  
 ; GET /rpc/threshold/pending, POST /rpc/mtc/{track}/publish-checkpoint, GET /rpc/mmb/block/{leaf_idx}/proof,
 ; GET /rpc/mmb/ct/{track}/{leaf_idx}/proof (AnchoredMtcInclusionProof), GET /rpc/mtc/{track}/{log_no}/*,
 ; GET /rpc/block/{height}, POST /rpc/tx, and POST /rpc/tx/batch (<= 64 txs, lock-free Rayon parallel auth)
-; (state proof routes return proof_format="qmdb-current-v8"; randomness, TSA, and tx proof routes support both JSON
+; (account, certificate, state, randomness, TSA and transaction proofs support JSON
 ; and binary `Accept: application/cbor` (`?known_landmark=<id>`, `?omit_pks=1`), producing 3-tier offline proofs:
 ; 0-signature `< 1 KB` `SimplexProofAuthCbor::Landmark`, 58-query `SimplexProofAuthCbor::Stark`, or `SimplexProofAuthCbor::Mldsa65`,
-; all verifiable offline in qtn-core / qtn-cli with zero commonware-* dependencies);
+; QMDB inclusion and exclusion verification uses qtn-node or an equivalent callback);
 ; stateless qtn-gateway proxies /chain/{status,finalized,validators,tlog/*,account/*,cert/*,state/proof/*,randomness/*,timelock/*,tsa/*,tx/*/proof,mmb/*,block/*,tx,tx/batch},
 ; /pki/tsa/timestamp/{digest_hex}, and /mtc/{track}/{log_no}/* over a persistent HTTP/1.1 Keep-Alive connection pool
 ; (`UpstreamKeepAlivePool`) with sender-hashed `(primary, backup)` dual-delivery on `POST /chain/tx` & `POST /chain/tx/batch`

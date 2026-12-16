@@ -478,117 +478,124 @@ fn verify_simplex_mldsa65_finality(
         }
     }
 
-    let (target, certified_epoch, certified_view, certified_parent_view, certified_height, certified_digest) =
-        if let Some(hdr_hex_str) = bundle
-            .get("simplexHeaderCborHex")
-            .or_else(|| bundle.get("simplex_header_cbor_hex"))
+    let (
+        target,
+        certified_epoch,
+        certified_view,
+        certified_parent_view,
+        certified_height,
+        certified_digest,
+    ) = if let Some(hdr_hex_str) = bundle
+        .get("simplexHeaderCborHex")
+        .or_else(|| bundle.get("simplex_header_cbor_hex"))
+        .and_then(Value::as_str)
+    {
+        let raw_hdr = hex::decode(hdr_hex_str)
+            .map_err(|e| format!("SIMPLEX_PROOF_MALFORMED: simplexHeaderCborHex hex: {e}"))?;
+        let target_hdr: SimplexHeader = cbor2::from_slice(&raw_hdr)
+            .map_err(|e| format!("SIMPLEX_PROOF_MALFORMED: simplexHeaderCborHex CBOR: {e}"))?;
+        if target_hdr.version != SIMPLEX_HEADER_VERSION || target_hdr.chain_id != chain_id {
+            return Err("SIMPLEX_PROOF_INVALID: SimplexHeader version or chain_id mismatch".into());
+        }
+        if target_hdr.view <= target_hdr.parent_view {
+            return Err("SIMPLEX_PROOF_INVALID: target header view <= parent_view".into());
+        }
+        let target_digest = SimplexHeader::digest_of_raw_cbor(&raw_hdr);
+        if let Some(anc_hex_str) = bundle
+            .get("ancestryProofCborHex")
+            .or_else(|| bundle.get("ancestry_proof_cbor_hex"))
             .and_then(Value::as_str)
         {
-            let raw_hdr = hex::decode(hdr_hex_str)
-                .map_err(|e| format!("SIMPLEX_PROOF_MALFORMED: simplexHeaderCborHex hex: {e}"))?;
-            let target_hdr: SimplexHeader = cbor2::from_slice(&raw_hdr)
-                .map_err(|e| format!("SIMPLEX_PROOF_MALFORMED: simplexHeaderCborHex CBOR: {e}"))?;
-            if target_hdr.version != SIMPLEX_HEADER_VERSION || target_hdr.chain_id != chain_id {
-                return Err(
-                    "SIMPLEX_PROOF_INVALID: SimplexHeader version or chain_id mismatch".into(),
-                );
+            let raw_anc = hex::decode(anc_hex_str)
+                .map_err(|e| format!("SIMPLEX_PROOF_MALFORMED: ancestryProofCborHex hex: {e}"))?;
+            let anc: SimplexAncestryProof = cbor2::from_slice(&raw_anc)
+                .map_err(|e| format!("SIMPLEX_PROOF_MALFORMED: ancestryProofCborHex CBOR: {e}"))?;
+            if (anc.certified_header.epoch == target_hdr.epoch
+                && target_hdr.proposer_validator_idx as usize >= raw_pks.len())
+                || (anc.certified_header.proposer_validator_idx as usize) >= raw_pks.len()
+                || anc.certified_header.view <= anc.certified_header.parent_view
+            {
+                return Err("SIMPLEX_PROOF_INVALID: certified header proposer/view invalid".into());
             }
-            if (target_hdr.proposer_validator_idx as usize) >= raw_pks.len() {
+            anc.verify_target(&target_hdr)
+                .map_err(|e| format!("SIMPLEX_PROOF_INVALID: {e}"))?;
+            let cert_d = anc.certified_header.simplex_digest();
+            let ch = &anc.certified_header;
+            (
+                VerifiedSimplexTarget::Header(target_hdr),
+                ch.epoch,
+                ch.view,
+                ch.parent_view,
+                ch.height,
+                cert_d,
+            )
+        } else {
+            if target_hdr.proposer_validator_idx as usize >= raw_pks.len() {
                 return Err(
                     "SIMPLEX_PROOF_INVALID: target proposer_validator_idx out of bounds".into(),
                 );
             }
-            if target_hdr.view <= target_hdr.parent_view {
-                return Err("SIMPLEX_PROOF_INVALID: target header view <= parent_view".into());
-            }
-            let target_digest = SimplexHeader::digest_of_raw_cbor(&raw_hdr);
-            if let Some(anc_hex_str) = bundle
-                .get("ancestryProofCborHex")
-                .or_else(|| bundle.get("ancestry_proof_cbor_hex"))
-                .and_then(Value::as_str)
-            {
-                let raw_anc = hex::decode(anc_hex_str).map_err(|e| {
-                    format!("SIMPLEX_PROOF_MALFORMED: ancestryProofCborHex hex: {e}")
-                })?;
-                let anc: SimplexAncestryProof = cbor2::from_slice(&raw_anc).map_err(|e| {
-                    format!("SIMPLEX_PROOF_MALFORMED: ancestryProofCborHex CBOR: {e}")
-                })?;
-                if (anc.certified_header.proposer_validator_idx as usize) >= raw_pks.len()
-                    || anc.certified_header.view <= anc.certified_header.parent_view
-                {
-                    return Err(
-                        "SIMPLEX_PROOF_INVALID: certified header proposer/view invalid".into(),
-                    );
-                }
-                anc.verify_target(&target_hdr)
-                    .map_err(|e| format!("SIMPLEX_PROOF_INVALID: {e}"))?;
-                let cert_d = anc.certified_header.simplex_digest();
-                let ch = &anc.certified_header;
-                (
-                    VerifiedSimplexTarget::Header(target_hdr),
-                    ch.epoch,
-                    ch.view,
-                    ch.parent_view,
-                    ch.height,
-                    cert_d,
-                )
-            } else {
-                let (ep, vw, pvw, ht) = (
-                    target_hdr.epoch,
-                    target_hdr.view,
-                    target_hdr.parent_view,
-                    target_hdr.height,
-                );
-                (
-                    VerifiedSimplexTarget::Header(target_hdr),
-                    ep,
-                    vw,
-                    pvw,
-                    ht,
-                    target_digest,
-                )
-            }
-        } else {
-            let raw_target = hex::decode(
-                bundle
-                    .get("simplexBlockCborHex")
-                    .or_else(|| bundle.get("simplex_block_cbor_hex"))
-                    .and_then(Value::as_str)
-                    .ok_or("SIMPLEX_PROOF_MALFORMED: missing simplexHeaderCborHex / simplexBlockCborHex")?,
-            )
-            .map_err(|e| format!("SIMPLEX_PROOF_MALFORMED: simplexBlockCborHex hex: {e}"))?;
-            let target_block: PortableSimplexBlock = cbor2::from_slice(&raw_target)
-                .map_err(|e| format!("SIMPLEX_PROOF_MALFORMED: simplexBlockCborHex CBOR: {e}"))?;
-            if target_block.chain_id != chain_id {
-                return Err(
-                    "SIMPLEX_PROOF_INVALID: target block committed chain_id mismatches bundle chainId"
-                        .into(),
-                );
-            }
-            let prev_digest = PortableSimplexBlock::digest_of_raw_cbor(&raw_target);
-            if !raw_pks.iter().any(|pk| ct_eq_bytes(pk, &*target_block.proposer_pk)) {
-                return Err(
-                    "SIMPLEX_PROOF_INVALID: target block proposer_pk not in validator set".into(),
-                );
-            }
-            if target_block.view <= target_block.parent_view {
-                return Err("SIMPLEX_PROOF_INVALID: target block view <= parent_view".into());
-            }
             let (ep, vw, pvw, ht) = (
-                target_block.epoch,
-                target_block.view,
-                target_block.parent_view,
-                target_block.height,
+                target_hdr.epoch,
+                target_hdr.view,
+                target_hdr.parent_view,
+                target_hdr.height,
             );
             (
-                VerifiedSimplexTarget::LegacyBlock(target_block),
+                VerifiedSimplexTarget::Header(target_hdr),
                 ep,
                 vw,
                 pvw,
                 ht,
-                prev_digest,
+                target_digest,
             )
-        };
+        }
+    } else {
+        let raw_target = hex::decode(
+            bundle
+                .get("simplexBlockCborHex")
+                .or_else(|| bundle.get("simplex_block_cbor_hex"))
+                .and_then(Value::as_str)
+                .ok_or(
+                    "SIMPLEX_PROOF_MALFORMED: missing simplexHeaderCborHex / simplexBlockCborHex",
+                )?,
+        )
+        .map_err(|e| format!("SIMPLEX_PROOF_MALFORMED: simplexBlockCborHex hex: {e}"))?;
+        let target_block: PortableSimplexBlock = cbor2::from_slice(&raw_target)
+            .map_err(|e| format!("SIMPLEX_PROOF_MALFORMED: simplexBlockCborHex CBOR: {e}"))?;
+        if target_block.chain_id != chain_id {
+            return Err(
+                "SIMPLEX_PROOF_INVALID: target block committed chain_id mismatches bundle chainId"
+                    .into(),
+            );
+        }
+        let prev_digest = PortableSimplexBlock::digest_of_raw_cbor(&raw_target);
+        if !raw_pks
+            .iter()
+            .any(|pk| ct_eq_bytes(pk, &*target_block.proposer_pk))
+        {
+            return Err(
+                "SIMPLEX_PROOF_INVALID: target block proposer_pk not in validator set".into(),
+            );
+        }
+        if target_block.view <= target_block.parent_view {
+            return Err("SIMPLEX_PROOF_INVALID: target block view <= parent_view".into());
+        }
+        let (ep, vw, pvw, ht) = (
+            target_block.epoch,
+            target_block.view,
+            target_block.parent_view,
+            target_block.height,
+        );
+        (
+            VerifiedSimplexTarget::LegacyBlock(target_block),
+            ep,
+            vw,
+            pvw,
+            ht,
+            prev_digest,
+        )
+    };
 
     let base_ns = match bundle
         .get("simplexNamespaceHex")
@@ -1516,7 +1523,9 @@ pub fn verify_l1_landmark_record(
         if pks.is_empty() || pks.len() > 256 || pks.windows(2).any(|w| w[0] >= w[1]) {
             return Err("L1_LANDMARK_INVALID_VALIDATOR_SET".into());
         }
-        if record.header.proposer_validator_idx as usize >= pks.len() {
+        if !matches!(&record.auth, L1LandmarkAuthProof::QuorumCert { certified_epoch, .. } if *certified_epoch != record.epoch)
+            && record.header.proposer_validator_idx as usize >= pks.len()
+        {
             return Err("L1_LANDMARK_PROPOSER_OUT_OF_RANGE".into());
         }
     }
@@ -1721,6 +1730,8 @@ pub enum SimplexProofAuthCbor {
 /// Trust context supplied by an offline verifier (`qtn-cli` / light client) when checking binary CBOR proofs.
 #[derive(Default)]
 pub struct SimplexVerifierTrust<'a> {
+    /// Explicit diagnostic opt-in. A mismatched pin is always rejected.
+    pub allow_unpinned: bool,
     pub pinned_validator_set_digest: Option<&'a Hash256>,
     pub cached_validator_pks: Option<&'a [[u8; PK_BYTES]]>,
     pub pinned_wots_validator_root: Option<&'a Hash256>,
@@ -1739,6 +1750,15 @@ impl SimplexProofAuthCbor {
         }
         if target_header.view <= target_header.parent_view || target_header.height == 0 {
             return Err("SIMPLEX_CBOR_PROOF_INVALID_TARGET_HEADER_VIEW_OR_HEIGHT".into());
+        }
+        if !trust.allow_unpinned
+            && match self {
+                Self::Landmark { .. } => false,
+                Self::Stark { .. } => trust.pinned_wots_validator_root.is_none(),
+                Self::Mldsa65 { .. } => trust.pinned_validator_set_digest.is_none(),
+            }
+        {
+            return Err("SIMPLEX_PROOF_UNPINNED".into());
         }
         match self {
             Self::Landmark {
@@ -1824,7 +1844,11 @@ impl SimplexProofAuthCbor {
                         return Err("SIMPLEX_CBOR_PROOF_UNTRUSTED_VALIDATOR_SET".into());
                     }
                 }
-                if (target_header.proposer_validator_idx as usize) >= pks_slice.len() {
+                if ancestry_proof
+                    .as_ref()
+                    .is_none_or(|anc| anc.certified_header.epoch == target_header.epoch)
+                    && (target_header.proposer_validator_idx as usize) >= pks_slice.len()
+                {
                     return Err("SIMPLEX_CBOR_PROOF_PROPOSER_IDX_OUT_OF_RANGE".into());
                 }
                 let (ep, vw, pvw, cert_h, cert_d) = if let Some(anc) = ancestry_proof {
@@ -1859,6 +1883,66 @@ impl SimplexProofAuthCbor {
                 ))
             }
         }
+    }
+}
+
+/// QMDB state inclusion/exclusion plus portable finality. The QMDB codec
+/// lives in qtn-node, keeping Commonware out of the core and CLI dependency tree.
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct SimplexStateProofCbor {
+    #[cbor(key = 1)]
+    pub state_key: ByteArray<32>,
+    #[cbor(key = 2)]
+    pub verifiable_proof_cbor: ByteBuf,
+    #[cbor(key = 3)]
+    pub target_header: SimplexHeader,
+    #[cbor(key = 4)]
+    pub auth: SimplexProofAuthCbor,
+}
+
+impl SimplexStateProofCbor {
+    pub fn from_json(body: &Value) -> Result<Self, String> {
+        let target_header: SimplexHeader =
+            cbor2::from_slice(&hex_field(body, "simplexHeaderCborHex")?)
+                .map_err(|e| e.to_string())?;
+        if hex_field(body, "state_root_hex")? != *target_header.state_root
+            || body["anchor_height"].as_u64() != Some(target_header.height)
+        {
+            return Err("SIMPLEX_STATE_ANCHOR_MISMATCH".into());
+        }
+        Ok(Self {
+            state_key: ByteArray::new(
+                hex_field(body, "state_key_hex")?
+                    .try_into()
+                    .map_err(|_| "INVALID_STATE_KEY")?,
+            ),
+            verifiable_proof_cbor: hex_field(body, "verifiable_proof_cbor_hex")?.into(),
+            target_header,
+            auth: cbor2::from_slice(&hex_field(body, "simplexAuthCborHex")?)
+                .map_err(|e| e.to_string())?,
+        })
+    }
+
+    /// Verify both layers. Only return the value authenticated by the QMDB proof,
+    /// never display fields from the accompanying JSON.
+    pub fn verify<T>(
+        &self,
+        expected_key: &Hash256,
+        trust: &SimplexVerifierTrust<'_>,
+        verify_qmdb: impl FnOnce(&Hash256, &Hash256, &[u8]) -> Result<T, String>,
+    ) -> Result<T, String> {
+        if *self.state_key != *expected_key {
+            return Err("SIMPLEX_STATE_KEY_MISMATCH".into());
+        }
+        let (_, _, pinned) = self.auth.verify_header(&self.target_header, trust)?;
+        if !pinned {
+            return Err("SIMPLEX_PROOF_UNPINNED".into());
+        }
+        verify_qmdb(
+            expected_key,
+            &self.target_header.state_root,
+            &self.verifiable_proof_cbor,
+        )
     }
 }
 
@@ -2094,4 +2178,25 @@ pub fn verify_tx_proof_cbor(
         env.tx_entry,
         proven_at_height,
     ))
+}
+
+#[test]
+fn light_client_unpinned_cbor_is_not_a_trust_anchor() {
+    let header = crate::block::epoch_test_header();
+    let auth = SimplexProofAuthCbor::Mldsa65 {
+        validator_set_digest: [0; 32].into(),
+        validator_pks: vec![],
+        signatures: vec![],
+        ancestry_proof: None,
+    };
+    let mut trust = SimplexVerifierTrust::default();
+    assert_eq!(
+        auth.verify_header(&header, &trust).unwrap_err(),
+        "SIMPLEX_PROOF_UNPINNED"
+    );
+    trust.allow_unpinned = true;
+    assert_eq!(
+        auth.verify_header(&header, &trust).unwrap_err(),
+        "SIMPLEX_CBOR_PROOF_MISSING_VALIDATOR_PKS"
+    );
 }

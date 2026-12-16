@@ -604,8 +604,20 @@ pub fn tx_id_leaf_hash(tx_id: &Hash256) -> Hash256 {
 
 /// Computes the intra-block RFC 9162 `tx_subtree_root` (`tx_merkle_root`) over ordered `tx_id`s (`RFC-004` §3.2).
 pub fn compute_tx_subtree_root(tx_digests: &[Hash256]) -> Hash256 {
-    let leaves: Vec<Hash256> = tx_digests.iter().map(tx_id_leaf_hash).collect();
-    mth_from_leaf_hashes(&leaves)
+    // Split at the RFC 9162 boundary, never by an arbitrary worker count.
+    if tx_digests.len() >= 128 {
+        let k = crate::mtc_plants::subtree::largest_pow2_lt(tx_digests.len());
+        let (l, r) = rayon::join(
+            || compute_tx_subtree_root(&tx_digests[..k]),
+            || compute_tx_subtree_root(&tx_digests[k..]),
+        );
+        return crate::mtc_plants::mtc_node_hash(&l, &r);
+    }
+    let mut leaves = [[0u8; 32]; 128];
+    for (leaf, id) in leaves.iter_mut().zip(tx_digests) {
+        *leaf = tx_id_leaf_hash(id);
+    }
+    mth_from_leaf_hashes(&leaves[..tx_digests.len()])
 }
 
 /// Builds an `O(log N)` RFC 9162 transaction inclusion proof (`<= 384 B` for `1,024` txs) for
@@ -799,10 +811,11 @@ impl SimplexAncestryProof {
                 "SIMPLEX_ANCESTRY_HEIGHT_ORDER: target #{h_target} must satisfy 1 <= target < certified #{h_cert}"
             ));
         }
-        if self.certified_header.epoch != target_header.epoch {
-            return Err("SIMPLEX_ANCESTRY_CROSS_EPOCH".into());
+        if self.certified_header.epoch < target_header.epoch {
+            return Err("SIMPLEX_ANCESTRY_EPOCH_REGRESSION".into());
         }
-        if self.certified_header.view <= target_header.view
+        if (self.certified_header.epoch == target_header.epoch
+            && self.certified_header.view <= target_header.view)
             || self.certified_header.timestamp_unix_ms <= target_header.timestamp_unix_ms
         {
             return Err("SIMPLEX_ANCESTRY_NON_MONOTONIC_VIEW_OR_TIME".into());
@@ -1435,9 +1448,7 @@ impl CanonicalTxEntry {
 
     /// Canonical transaction identifier (`tx_id == SignedPasskeyTx::signing_digest()`).
     pub fn tx_id(&self) -> Hash256 {
-        self.into_witness_free_tx()
-            .expect("valid CanonicalTxEntry")
-            .signing_digest()
+        crate::chain_kernel::canonical_tx_digest(self)
     }
 
     /// RFC 9162 leaf hash inside `tx_subtree_root`.
@@ -1887,4 +1898,80 @@ pub(crate) fn replay_mismatch(
         ),
     ];
     checks.iter().find(|(_, ok)| !ok).map(|(name, _)| *name)
+}
+
+#[test]
+fn block_ancestry_crosses_epoch_and_rejects_regression() {
+    let target = epoch_test_header();
+    let mut log = crate::mtc_plants::L1HeaderTiledLog::new_in_memory();
+    log.append_header_digests(&[[9; 32]; 998]).unwrap();
+    log.append_header_digest(&target.simplex_digest()).unwrap();
+    let mut proof = SimplexAncestryProof {
+        certified_header: SimplexHeader {
+            epoch: 2,
+            height: 1000,
+            view: 1,
+            parent_view: 0,
+            timestamp_unix_ms: 1000,
+            parent_header_log_root: ByteArray::new(log.root_hash()),
+            ..target.clone()
+        },
+        inclusion_proof: log.build_inclusion_proof_at_size(999, 998).unwrap().into(),
+    };
+    proof.verify_target(&target).unwrap();
+    proof.certified_header.epoch = 0;
+    assert_eq!(
+        proof.verify_target(&target).unwrap_err(),
+        "SIMPLEX_ANCESTRY_EPOCH_REGRESSION"
+    );
+    proof.certified_header.epoch = 2;
+    proof.inclusion_proof[0] ^= 1;
+    assert!(proof.verify_target(&target).is_err());
+}
+
+#[test]
+fn block_parallel_tx_tree_matches_rfc9162() {
+    let ids: Vec<_> = (0u64..1025)
+        .map(|i| mtc_leaf_hash(&i.to_be_bytes()))
+        .collect();
+    for n in [0, 1, 127, 128, 129, 255, 257, 1024, 1025] {
+        let leaves: Vec<_> = ids[..n].iter().map(tx_id_leaf_hash).collect();
+        assert_eq!(
+            compute_tx_subtree_root(&ids[..n]),
+            mth_from_leaf_hashes(&leaves)
+        );
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn epoch_test_header() -> SimplexHeader {
+    SimplexHeader {
+        version: SIMPLEX_HEADER_VERSION,
+        chain_id: "epoch-test".into(),
+        epoch: 1,
+        view: 999,
+        parent_view: 998,
+        parent_digest: ByteArray::new([0; 32]),
+        proposer_validator_idx: 0,
+        proposer_account: AccountId::from_u128(1 << 40),
+        height: 999,
+        timestamp_unix_ms: 999,
+        block_state_root: ByteArray::new([0; 32]),
+        header_hash: ByteArray::new([0; 32]),
+        state_root: ByteArray::new([0; 32]),
+        parent_header_log_root: ByteArray::new([0; 32]),
+        ct_mmb_root: ByteArray::new([0; 32]),
+        tx_subtree_root: ByteArray::new([0; 32]),
+        system_ops_subtree_root: ByteArray::new([0; 32]),
+        receipts_subtree_root: ByteArray::new([0; 32]),
+        witness_subtree_root: ByteArray::new([0; 32]),
+        tx_count: 0,
+        system_op_count: 0,
+        block_entropy: ByteArray::new([0; 32]),
+        randao_reveal: ByteArray::new([0; 32]),
+        next_randao_commit: ByteArray::new([0; 32]),
+        latest_strong_beacon: ByteArray::new([0; 32]),
+        latest_strong_beacon_round: 0,
+        settled_strong_beacon: None,
+    }
 }

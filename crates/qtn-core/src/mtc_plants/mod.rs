@@ -1553,6 +1553,17 @@ pub struct CosignedSubtree {
 
 impl CosignedSubtree {
     pub fn to_signing_bytes(&self) -> Result<Vec<u8>, String> {
+        self.signing_bytes_with_origins(
+            &self.cosigner_id.to_mtc_origin_string()?,
+            &self.log_id.to_mtc_origin_string()?,
+        )
+    }
+
+    fn signing_bytes_with_origins(
+        &self,
+        cosigner_name: &str,
+        log_origin: &str,
+    ) -> Result<Vec<u8>, String> {
         if !is_valid_subtree(self.start, self.end) {
             return Err(format!(
                 "COSIGNED_SUBTREE_NOT_ALIGNED: [{}, {})",
@@ -1562,8 +1573,6 @@ impl CosignedSubtree {
         if self.timestamp != 0 && self.start != 0 {
             return Err("NON_ZERO_TIMESTAMP_ONLY_ALLOWED_ON_FULL_CHECKPOINT".into());
         }
-        let cosigner_name = self.cosigner_id.to_mtc_origin_string()?;
-        let log_origin = self.log_id.to_mtc_origin_string()?;
         if cosigner_name.is_empty()
             || cosigner_name.len() > 255
             || log_origin.is_empty()

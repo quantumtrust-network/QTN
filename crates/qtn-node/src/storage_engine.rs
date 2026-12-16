@@ -496,7 +496,8 @@ impl Write for StoredBlockRecord {
 
 impl EncodeSize for StoredBlockRecord {
     fn encode_size(&self) -> usize {
-        let summary_len = self.encode_summary_cbor().len();
+        let summary_len =
+            cbor2::serialized_size(&self.summary).expect("FinalizedBlockSummary size") as usize;
         1 + 4
             + summary_len
             + 4
@@ -596,7 +597,7 @@ impl Write for StoredHotAuthRecord {
 
 impl EncodeSize for StoredHotAuthRecord {
     fn encode_size(&self) -> usize {
-        1 + 4 + self.to_cbor().len()
+        1 + 4 + cbor2::serialized_size(self).expect("StoredHotAuthRecord size") as usize
     }
 }
 
@@ -815,6 +816,21 @@ pub enum QtnVerifiableStateProof {
 }
 
 impl QtnVerifiableStateProof {
+    /// Verify a CBOR envelope or the equivalent JSON response decoded by
+    /// SimplexStateProofCbor::from_json. Exclusion returns None.
+    pub fn verify_portable(
+        env: &qtn_core::light_client::SimplexStateProofCbor,
+        expected_key: &[u8; 32],
+        trust: &qtn_core::light_client::SimplexVerifierTrust<'_>,
+    ) -> Result<Option<Vec<u8>>, String> {
+        env.verify(expected_key, trust, |key, root, bytes| {
+            let proof: Self = cbor2::from_slice(bytes).map_err(|e| e.to_string())?;
+            Ok(proof
+                .verify(key, &Sha256Digest::from(*root))?
+                .map(<[u8]>::to_vec))
+        })
+    }
+
     /// Cryptographically verifies this proof against `state_root` for 32-byte hashed `state_key`.
     /// Returns `Ok(Some(encoded_value))` for valid inclusion, `Ok(None)` for valid exclusion, or `Err`.
     pub fn verify<'a>(
@@ -951,8 +967,11 @@ struct RegisteredSpeculativeBatch<S: Strategy> {
 pub struct QtnStorageEngine<E: StorageContext + Spawner + Supervisor, S: Strategy = Sequential> {
     db: Option<QtnStateDb<E, S>>,
     header_log: L1HeaderTiledLog,
+    checkpoint_bodies: [std::sync::OnceLock<Arc<[u8]>>; 2],
+    landmark_bodies: [std::sync::OnceLock<Arc<[u8]>>; 2],
     header_journal: Option<FixedJournal<E, FixedBytes<32>>>,
     mtc_store: MtcTiledLogStore,
+    mtc_trust: BTreeMap<MtcCaTrack, qtn_core::mtc_plants::MtcVerifierContext>,
     mtc_journal: Option<VariableJournal<E, Vec<u8>>>,
     mtc_journal_ordinals: u64,
     archive: Option<BlockArchiveBackend<E>>,
@@ -961,6 +980,7 @@ pub struct QtnStorageEngine<E: StorageContext + Spawner + Supervisor, S: Strateg
     landmark_journal: Option<VariableJournal<E, Vec<u8>>>,
     hot_pruned_below_height: u64,
     head_meta: Option<Metadata<E, U64, Vec<u8>>>,
+    head_dirty: bool,
     profile: StorageProfile,
     commit_anchor: Option<CommitAnchor>,
     poisoned: bool,
@@ -1136,14 +1156,45 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
         }
 
         let header_tile_dir = mtc_tile_dir.as_ref().map(|d| d.join("l1_headers"));
-        let mut header_log = L1HeaderTiledLog::with_tile_dir(header_tile_dir)?;
-        if target_block_leaves > 0 && hj_bounds.start < hj_bounds.end {
+        // WalCommitMeta carries the leaf count, not the post-header root
+        // (the header itself commits QMDB). Authenticate the hint against
+        // HeadMeta at its exact height, then replay any Window-B suffix.
+        let anchor = head_meta
+            .get(&meta_commit_anchor_key())
+            .and_then(|raw| cbor2::from_slice::<CommitAnchor>(raw).ok())
+            .filter(|a| a.height == a.block_mmb_leaves && a.height <= target_block_leaves);
+        let mut use_hint = true;
+        let header_log = 'restore: loop {
+            let mut header_log = L1HeaderTiledLog::with_tile_dir(header_tile_dir.clone())?;
+            let start = if use_hint {
+                anchor
+                    .as_ref()
+                    .and_then(|a| header_log.load_sealed_frontier(a.height))
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            if start != 0
+                && anchor.as_ref().is_some_and(|a| {
+                    a.height == start && *a.block_mmb_root != header_log.root_hash()
+                })
+            {
+                use_hint = false;
+                continue;
+            }
+            if start == target_block_leaves {
+                break header_log;
+            }
             let stream = header_journal
-                .replay(0..target_block_leaves, NZUsize!(64 * 1024), ReadOptions::default())
+                .replay(
+                    start..target_block_leaves,
+                    NZUsize!(64 * 1024),
+                    ReadOptions::default(),
+                )
                 .await
                 .map_err(|e| format!("L1HeaderTiledLog journal replay failed: {e}"))?;
             pin_mut!(stream);
-            let mut replayed = 0u64;
+            let mut replayed = start;
             'hdr_replay: while let Some(batch_res) = stream.next().await {
                 let batch = batch_res
                     .map_err(|e| format!("corrupt frame in L1HeaderTiledLog journal: {e}"))?;
@@ -1157,6 +1208,18 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
                         .map_err(|_| "L1HeaderTiledLog journal entry not 32B".to_string())?;
                     header_log.append_header_digest(&d_arr)?;
                     replayed += 1;
+                    if let Some(a) = &anchor {
+                        if replayed == a.height && header_log.root_hash() != *a.block_mmb_root {
+                            if start != 0 {
+                                use_hint = false;
+                                continue 'restore;
+                            }
+                            return Err("L1_HEADER_JOURNAL_ANCHOR_MISMATCH".into());
+                        }
+                    }
+                    if replayed.is_multiple_of(256) && target_block_leaves - replayed < 256 {
+                        let _ = header_log.save_sealed_frontier();
+                    }
                 }
             }
             if replayed != target_block_leaves {
@@ -1164,7 +1227,8 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
                     "4-pillar invariant violation: L1HeaderTiledLog replayed {replayed} != {target_block_leaves}"
                 ));
             }
-        }
+            break header_log;
+        };
 
         let target_journal_ordinals = wal_meta
             .as_ref()
@@ -1404,10 +1468,17 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
                         while store.current_log_number(track) < log_no {
                             store.rotate_to_next_log(track)?;
                         }
-                        let log = store.log_mut(track, log_no).ok_or_else(|| {
-                            format!("MtcTiledLogStore journal references missing generation {log_no}")
-                        })?;
-                        log.append_entries(entries)?;
+                        if store.current_log_number(track) == log_no {
+                            let (a, b): (&[MtcLogEntry], &[MtcLogEntry]) = match track {
+                                MtcCaTrack::TrackAPublicWebPki => (entries, &[]),
+                                MtcCaTrack::TrackBSovereignAgent => (&[], entries),
+                            };
+                            store.inner_mut().append_journaled(a, b)?;
+                        } else {
+                            store.log_mut(track, log_no).ok_or_else(|| {
+                                format!("MtcTiledLogStore journal references missing generation {log_no}")
+                            })?.append_entries(entries)?;
+                        }
                         entries.clear();
                     }
                 }
@@ -1558,6 +1629,9 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
         .await
         .map_err(|e| format!("PrunableAuthArchive init failed: {e}"))?;
 
+        let replayed_disk_tails =
+            mtc_store.inner().is_disk_backed() && replay_from_ord < target_journal_ordinals;
+
         // 5. Reconcile `CommitAnchor` & roll `HeadMeta` forward if a Window-B crash interrupted
         //    execution between Step 4 (`QtnStateDb::commit`) and Step 5 (`HeadMeta::sync`).
         let commit_anchor = if let Some(wm) = wal_meta {
@@ -1572,8 +1646,11 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
                 );
             }
 
-            // Both tracks have been replayed and checked against the committed root.
-            mtc_store.inner().persist_dual_commit_marker()?;
+            // For replayed tails the dual marker must follow the two generation
+            // snapshots. Publish those together with the repaired ordinal below.
+            if !replayed_disk_tails {
+                mtc_store.inner().persist_dual_commit_marker()?;
+            }
             let existing_head: Option<CommitAnchor> = head_meta
                 .get(&meta_commit_anchor_key())
                 .and_then(|raw| cbor2::from_slice(raw).ok());
@@ -1645,7 +1722,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
 
         // Load the permanent `LandmarkAnchorStore` gated by `committed_height`. Records live in an
         // append-only journal (a later entry for the same `landmark_id`, e.g. a STARK upgrade,
-        // supersedes earlier ones) so `HeadMeta`, synced on every block, stays small.
+        // supersedes earlier ones) so the periodic HeadMeta mirror stays small.
         let committed_h = commit_anchor.as_ref().map_or(0, |a| a.height);
         let mut lm_meta: PersistedLandmarkStoreMeta = head_meta
             .get(&meta_landmark_index_key())
@@ -1728,11 +1805,14 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
         let max_covered = landmarks.values().map(|r| r.tree_size).max().unwrap_or(0);
         let hot_pruned_below_height = lm_meta.hot_pruned_below_height.min(max_covered + 1);
 
-        Ok(Self {
+        let mut engine = Self {
             db: Some(db),
             header_log,
+            checkpoint_bodies: Default::default(),
+            landmark_bodies: Default::default(),
             header_journal: Some(header_journal),
             mtc_store,
+            mtc_trust: BTreeMap::new(),
             mtc_journal: Some(mtc_journal),
             mtc_journal_ordinals: target_journal_ordinals,
             archive: Some(archive),
@@ -1741,13 +1821,18 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
             landmark_journal: Some(landmark_journal),
             hot_pruned_below_height,
             head_meta: Some(head_meta),
+            head_dirty: false,
             profile,
             commit_anchor,
             poisoned: false,
             next_prep_token: 1,
             prepared_batches: BTreeMap::new(),
             speculative_batches: BTreeMap::new(),
-        })
+        };
+        if replayed_disk_tails {
+            engine.persist_mtc_aux_metadata().await?;
+        }
+        Ok(engine)
     }
 
     /// Returns `true` if a prior ownership-consuming storage I/O error left one or more pillar
@@ -1777,6 +1862,19 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
             .ok_or_else(|| "STORAGE_ENGINE_POISONED: QtnStateDb handle missing".into())
     }
 
+    /// Flush the recoverable mirror when the queue drains or closes.
+    pub async fn flush_head(&mut self) -> Result<(), String> {
+        if self.head_dirty {
+            let meta = self.take_head_meta()?;
+            self.head_meta = Some(meta.sync().await.map_err(|e| {
+                self.poisoned = true;
+                format!("HeadMeta sync failed: {e}")
+            })?);
+            self.head_dirty = false;
+        }
+        Ok(())
+    }
+
     fn take_header_journal(&mut self) -> Result<FixedJournal<E, FixedBytes<32>>, String> {
         self.check_not_poisoned()?;
         self.header_journal
@@ -1784,7 +1882,11 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
             .ok_or_else(|| "STORAGE_ENGINE_POISONED: L1HeaderTiledLog journal handle missing".into())
     }
 
-    async fn append_header_digest_durable(&mut self, simplex_digest: &[u8; 32]) -> Result<u64, String> {
+    async fn append_header_digest(
+        &mut self,
+        simplex_digest: &[u8; 32],
+        sync: bool,
+    ) -> Result<u64, String> {
         let expected_pos = self.header_log.tree_size();
         let journal = self.take_header_journal()?;
         let (journal, pos) = match journal.append(&FixedBytes::new(*simplex_digest)).await {
@@ -1800,12 +1902,16 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
                 "L1HeaderTiledLog physical journal position {pos} != expected {expected_pos}"
             ));
         }
-        let journal = match journal.sync().await {
-            Ok(j) => j,
-            Err(e) => {
-                self.poisoned = true;
-                return Err(format!("L1HeaderTiledLog journal sync failed: {e}"));
+        let journal = if sync {
+            match journal.sync().await {
+                Ok(j) => j,
+                Err(e) => {
+                    self.poisoned = true;
+                    return Err(format!("L1HeaderTiledLog journal sync failed: {e}"));
+                }
             }
+        } else {
+            journal
         };
         self.header_journal = Some(journal);
         if let Err(e) = self.header_log.append_header_digest(simplex_digest) {
@@ -1825,6 +1931,14 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
     async fn append_mtc_entries_durable(
         &mut self,
         entries: &[(MtcCaTrack, MtcLogEntry)],
+    ) -> Result<(), String> {
+        self.append_mtc_entries(entries, true).await
+    }
+
+    async fn append_mtc_entries(
+        &mut self,
+        entries: &[(MtcCaTrack, MtcLogEntry)],
+        sync: bool,
     ) -> Result<(), String> {
         if entries.is_empty() {
             return Ok(());
@@ -1871,15 +1985,23 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
                 }
             }
         }
-        let journal = match journal.sync().await {
-            Ok(j) => j,
-            Err(e) => {
-                self.poisoned = true;
-                return Err(format!("MtcTiledLogStore journal sync failed: {e}"));
+        let journal = if sync {
+            match journal.sync().await {
+                Ok(j) => j,
+                Err(e) => {
+                    self.poisoned = true;
+                    return Err(format!("MtcTiledLogStore journal sync failed: {e}"));
+                }
             }
+        } else {
+            journal
         };
         self.mtc_journal = Some(journal);
-        if let Err(e) = self.mtc_store.commit_pending_batch(&batch) {
+        if let Err(e) = self
+            .mtc_store
+            .inner_mut()
+            .append_journaled(&batch.track_a_entries, &batch.track_b_entries)
+        {
             self.poisoned = true;
             return Err(e);
         }
@@ -1890,6 +2012,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
     /// Persist the frontiers and publication history in the same Metadata sync as the anchor.
     async fn persist_mtc_aux_metadata(&mut self) -> Result<(), String> {
         self.check_not_poisoned()?;
+        self.mtc_store.inner().checkpoint_journaled_tails()?;
         let compact_anchor = self.mtc_store.inner().to_disk_anchor_bytes()?;
         let ct_root = self.mtc_store.ct_mmb_root();
         let ct_leaves = self.mtc_store.inner().total_active_entries();
@@ -1918,6 +2041,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
         match meta.sync().await {
             Ok(m) => {
                 self.head_meta = Some(m);
+                self.head_dirty = false;
                 Ok(())
             }
             Err(e) => {
@@ -1948,6 +2072,11 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
         Ok(cp)
     }
 
+    /// Local operator trust only. Never accept public keys from a checkpoint RPC.
+    pub fn pin_mtc_cosigners(&mut self, ctx: qtn_core::mtc_plants::MtcVerifierContext) {
+        self.mtc_trust.insert(ctx.track, ctx);
+    }
+
     /// Installs an externally assembled & verified `MtcCheckpoint` on `(track, cp.log_number)` and
     /// durably persists it in `HeadMeta` (`M08`).
     pub async fn publish_mtc_checkpoint_durable(
@@ -1964,7 +2093,11 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
             return Err("PUBLISHED_CHECKPOINT_EXCEEDS_LOG_TREE_SIZE".into());
         }
         let now = cp.timestamp_unix;
-        log.install_checkpoint(cp, now)?;
+        let trust = self
+            .mtc_trust
+            .get(&track)
+            .ok_or("MTC_COSIGNERS_NOT_PINNED")?;
+        log.install_checkpoint(cp, now, trust)?;
         self.persist_mtc_aux_metadata().await
     }
 
@@ -1977,10 +2110,13 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
         max_cert_lifetime_secs: u64,
     ) -> Result<Option<qtn_core::mtc_plants::tiled_log::MtcLandmarkRecord>, String> {
         self.check_not_poisoned()?;
-        let rec = self
-            .mtc_store
-            .current_log_mut(track)
-            .allocate_landmark(now_unix, max_cert_lifetime_secs)?;
+        let rec = self.mtc_store.current_log_mut(track).allocate_landmark(
+            now_unix,
+            max_cert_lifetime_secs,
+            self.mtc_trust
+                .get(&track)
+                .ok_or("MTC_COSIGNERS_NOT_PINNED")?,
+        )?;
         // An identical retry may be repairing an interrupted HeadMeta sync.
         self.persist_mtc_aux_metadata().await?;
         Ok(rec)
@@ -1989,6 +2125,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
     /// Rotates `track` to `current_log_number + 1` and durably persists the generation boundary (`S05`).
     pub async fn rotate_mtc_log_durable(&mut self, track: MtcCaTrack) -> Result<u16, String> {
         self.check_not_poisoned()?;
+        self.mtc_store.inner().checkpoint_journaled_tails()?;
         let next = self.mtc_store.rotate_to_next_log(track)?;
         self.persist_mtc_aux_metadata().await?;
         Ok(next)
@@ -2076,7 +2213,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
     }
 
     /// Serves a static `C2SP tlog-tiles@v1.0.0` L1 header hash tile (`tile/<L>/...`).
-    pub fn serve_l1_header_tile(&self, subpath: &str) -> Result<(bool, Vec<u8>), String> {
+    pub fn serve_l1_header_tile(&self, subpath: &str) -> Result<(bool, Arc<[u8]>), String> {
         self.check_not_poisoned()?;
         self.header_log.serve_c2sp_hash_tile_path(subpath)
     }
@@ -2110,7 +2247,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
         log_number: u16,
         subpath: &str,
         now_unix: u64,
-    ) -> Result<(&'static str, bool, Vec<u8>), String> {
+    ) -> crate::mtc_tiled_store::TlogReply {
         self.check_not_poisoned()?;
         self.mtc_store
             .serve_http_resource(track, log_number, subpath, now_unix)
@@ -2143,13 +2280,13 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
         }
     }
 
-    /// Flushes `QtnStateDb`'s recovery watermark and grafted bitmap pruning metadata to disk.
+    /// Flushes QMDB recovery metadata and the recoverable head mirror.
     pub async fn sync(&mut self) -> Result<(), String> {
         let db = self.take_db()?;
         match db.sync().await {
             Ok(db) => {
                 self.db = Some(db);
-                Ok(())
+                self.flush_head().await
             }
             Err(e) => {
                 self.poisoned = true;
@@ -2479,8 +2616,78 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
         finalized: FinalizedBlockArchive<'_>,
         delta: &StateDelta,
     ) -> Result<StorageCommitSummary, String> {
+        // Split transient `(MlDsa65Certificate, DetachedWitnessBundle)` into `PrunableAuthArchive`
+        // while keeping `BlockArchive` witness-free and cert-free (`RFC-004` §4.3).
+        let (cold_block_bytes, hot_auth_rec) = match cbor2::from_slice::<
+            crate::consensus_node::QtnSimplexBlock,
+        >(finalized.simplex_block)
+        {
+            Ok(mut parsed_blk) => {
+                let detached_witnesses = parsed_blk.detached_witnesses.take();
+                let cold_bytes = cbor2::to_canonical_vec(&parsed_blk)
+                    .map_err(|e| format!("encode witness-stripped QtnSimplexBlock: {e}"))?;
+                (
+                    cold_bytes,
+                    StoredHotAuthRecord {
+                        simplex_finality_cert: ByteBuf::from(finalized.certificate.to_vec()),
+                        detached_witnesses,
+                    },
+                )
+            }
+            Err(_) => (
+                finalized.simplex_block.to_vec(),
+                StoredHotAuthRecord {
+                    simplex_finality_cert: ByteBuf::from(finalized.certificate.to_vec()),
+                    detached_witnesses: None,
+                },
+            ),
+        };
+        self.commit_pre_split(
+            finalized.ledger_block,
+            finalized.simplex_digest,
+            finalized.certified_digest,
+            delta,
+            cold_block_bytes,
+            hot_auth_rec,
+        )
+        .await
+    }
+
+    /// The live committer owns the block and can detach its witnesses before
+    /// the only serialization. The original block header remains available.
+    pub(crate) async fn commit_entry(
+        &mut self,
+        entry: &mut crate::consensus_node::FinalizedSimplexEntry,
+        delta: &StateDelta,
+    ) -> Result<StorageCommitSummary, String> {
+        let witnesses = entry.simplex_block.detached_witnesses.take();
+        let cold = cbor2::to_canonical_vec(&entry.simplex_block)
+            .map_err(|e| format!("encode cold Simplex block: {e}"))?;
+        let hot = StoredHotAuthRecord {
+            simplex_finality_cert: std::mem::take(&mut entry.encoded_certificate).into(),
+            detached_witnesses: witnesses,
+        };
+        self.commit_pre_split(
+            &entry.ledger_block,
+            crate::consensus_node::digest_bytes(&entry.digest),
+            crate::consensus_node::digest_bytes(&entry.certified_digest),
+            delta,
+            cold,
+            hot,
+        )
+        .await
+    }
+
+    async fn commit_pre_split(
+        &mut self,
+        blk: &FinalizedPublicBlock,
+        simplex_digest: [u8; 32],
+        certified_digest: [u8; 32],
+        delta: &StateDelta,
+        cold_block_bytes: Vec<u8>,
+        hot_auth_rec: StoredHotAuthRecord,
+    ) -> Result<StorageCommitSummary, String> {
         self.check_not_poisoned()?;
-        let blk = finalized.ledger_block;
         let height = blk.height;
         let hdr = blk.header_hash();
 
@@ -2513,39 +2720,13 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
         // silent no-op when `height` already exists, a conflicting Window-A entry MUST fail
         // loudly here instead of silently persisting the wrong block.
         let expected_block_leaf_idx = self.try_block_mmb_leaves()?;
-        // Split transient `(MlDsa65Certificate, DetachedWitnessBundle)` into `PrunableAuthArchive`
-        // while keeping `BlockArchive` witness-free and cert-free (`RFC-004` §4.3).
-        let (cold_block_bytes, hot_auth_rec) = match cbor2::from_slice::<
-            crate::consensus_node::QtnSimplexBlock,
-        >(finalized.simplex_block)
-        {
-            Ok(mut parsed_blk) => {
-                let detached_witnesses = parsed_blk.detached_witnesses.take();
-                let cold_bytes = cbor2::to_canonical_vec(&parsed_blk)
-                    .map_err(|e| format!("encode witness-stripped QtnSimplexBlock: {e}"))?;
-                (
-                    cold_bytes,
-                    StoredHotAuthRecord {
-                        simplex_finality_cert: ByteBuf::from(finalized.certificate.to_vec()),
-                        detached_witnesses,
-                    },
-                )
-            }
-            Err(_) => (
-                finalized.simplex_block.to_vec(),
-                StoredHotAuthRecord {
-                    simplex_finality_cert: ByteBuf::from(finalized.certificate.to_vec()),
-                    detached_witnesses: None,
-                },
-            ),
-        };
         let rec = StoredBlockRecord {
             summary: blk.to_summary(format!("simplex-h{height}")),
             simplex_finality_cert: ByteBuf::new(),
             block_mmb_leaf_index: expected_block_leaf_idx,
-            simplex_digest: ByteArray::new(finalized.simplex_digest),
+            simplex_digest: ByteArray::new(simplex_digest),
             simplex_block: ByteBuf::from(cold_block_bytes),
-            certified_digest: ByteArray::new(finalized.certified_digest),
+            certified_digest: ByteArray::new(certified_digest),
         };
         rec.validate_encoded_size()?;
 
@@ -2557,15 +2738,16 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
         {
             Some(existing) => {
                 let hdr_hex = hex::encode(hdr);
-                if *existing.simplex_digest != finalized.simplex_digest
+                if *existing.simplex_digest != simplex_digest
                     || existing.summary.header_hash_hex != hdr_hex
                     || existing.simplex_block != rec.simplex_block
+                    || existing.certified_digest != rec.certified_digest
                     || existing.block_mmb_leaf_index != expected_block_leaf_idx
                 {
                     return Err(format!(
                         "WINDOW_A_ARCHIVE_MISMATCH: BlockArchive already holds a different uncommitted record at height #{height} (existing digest={}, incoming digest={})",
                         hex::encode(*existing.simplex_digest),
-                        hex::encode(finalized.simplex_digest),
+                        hex::encode(simplex_digest),
                     ));
                 }
                 true
@@ -2573,9 +2755,27 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
             None => false,
         };
 
+        // Window A can leave either archive ahead independently. Check before
+        // touching any journal, including an incoming block with no hot data.
+        let hot_already_present = if let Some(old) = self
+            .try_auth_archive_ref()?
+            .get(ArchiveIdentifier::Index(height))
+            .await
+            .map_err(|e| format!("PrunableAuthArchive Window-A pre-check #{height} failed: {e}"))?
+        {
+            if old.detached_witnesses != hot_auth_rec.detached_witnesses
+                || old.simplex_finality_cert != hot_auth_rec.simplex_finality_cert
+            {
+                return Err(format!("WINDOW_A_HOT_AUTH_MISMATCH at height #{height}"));
+            }
+            true
+        } else {
+            false
+        };
+
         let cached = self
             .speculative_batches
-            .remove(&finalized.simplex_digest)
+            .remove(&simplex_digest)
             .filter(|c| {
                 c.height == height
                     && c.header_hash == hdr
@@ -2606,10 +2806,9 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
         }
 
         // =====================================================================
-        // Step 1: Append finalized `simplex_digest` (`leaf_idx = H - 1`) to `L1HeaderTiledLog` & sync.
+        // Step 1: Stage the finalized Simplex digest at leaf H - 1.
         // =====================================================================
-        self.append_header_digest_durable(&finalized.simplex_digest)
-            .await?;
+        self.append_header_digest(&simplex_digest, false).await?;
         if let Some(ref c) = cached {
             if self.header_log.root_hash() != c.post_header_log_frontier.root_hash() {
                 self.poisoned = true;
@@ -2618,9 +2817,17 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
         }
 
         // =====================================================================
-        // Step 2: Append ordered `delta.appended_mtc_entries` to `MtcTiledLogStore` + journal & sync.
+        // Step 2: Stage the ordered MTC journal frames and update both tiled logs.
         // =====================================================================
-        self.append_mtc_entries_durable(&delta.appended_mtc_entries)
+        let sealed_counts = |store: &MtcTiledLogStore| {
+            [
+                MtcCaTrack::TrackAPublicWebPki,
+                MtcCaTrack::TrackBSovereignAgent,
+            ]
+            .map(|track| store.current_log(track).tree_size() / 256)
+        };
+        let old_seals = sealed_counts(&self.mtc_store);
+        self.append_mtc_entries(&delta.appended_mtc_entries, false)
             .await?;
         let actual_post_ct_root = self.mtc_store.ct_mmb_root();
         if actual_post_ct_root != blk.ct_mmb_root {
@@ -2652,7 +2859,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
         if !archive_already_present {
             let arch = self.take_archive()?;
             let arch = match arch
-                .put(height, FixedBytes::new(finalized.simplex_digest), &rec)
+                .put(height, FixedBytes::new(simplex_digest), &rec)
                 .await
             {
                 Ok(a) => a,
@@ -2661,51 +2868,60 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
                     return Err(format!("BlockArchive put #{height} failed: {e}"));
                 }
             };
-            match arch.sync().await {
-                Ok(a) => self.archive = Some(a),
-                Err(e) => {
-                    self.poisoned = true;
-                    return Err(format!("BlockArchive sync #{height} failed: {e}"));
-                }
-            }
+            self.archive = Some(arch);
         }
-        if !hot_auth_rec.simplex_finality_cert.is_empty()
-            || hot_auth_rec.detached_witnesses.is_some()
-        {
-            let hot_already_present = match self
-                .try_auth_archive_ref()?
-                .get(ArchiveIdentifier::Index(height))
-                .await
-                .map_err(|e| format!("PrunableAuthArchive Window-A pre-check #{height} failed: {e}"))?
-            {
-                Some(_) => true,
-                None => false,
-            };
-            if !hot_already_present {
-                let auth_arch = self.take_auth_archive()?;
-                let auth_arch = match auth_arch
-                    .put(
-                        height,
-                        FixedBytes::new(finalized.simplex_digest),
-                        &hot_auth_rec,
-                    )
+        let write_hot = !hot_already_present
+            && (!hot_auth_rec.simplex_finality_cert.is_empty()
+                || hot_auth_rec.detached_witnesses.is_some());
+        if write_hot {
+            let arch = self.take_auth_archive()?;
+            self.auth_archive = Some(
+                arch.put(height, FixedBytes::new(simplex_digest), &hot_auth_rec)
                     .await
-                {
-                    Ok(a) => a,
-                    Err(e) => {
+                    .map_err(|e| {
                         self.poisoned = true;
-                        return Err(format!("PrunableAuthArchive put #{height} failed: {e}"));
-                    }
-                };
-                match auth_arch.sync().await {
-                    Ok(a) => self.auth_archive = Some(a),
-                    Err(e) => {
-                        self.poisoned = true;
-                        return Err(format!("PrunableAuthArchive sync #{height} failed: {e}"));
-                    }
-                }
-            }
+                        format!("PrunableAuthArchive put #{height} failed: {e}")
+                    })?,
+            );
         }
+        // All four pre-WAL writes must be durable before QMDB can advance.
+        // A failed or cancelled barrier leaves the engine unusable until reopen.
+        let header = self.take_header_journal()?;
+        let mtc = self.take_mtc_journal()?;
+        let cold = self.take_archive()?;
+        let hot = self.take_auth_archive()?;
+        self.poisoned = true;
+        let (header, mtc, cold, hot) = futures::try_join!(
+            async { header.sync().await.map_err(|e| format!("header sync: {e}")) },
+            async {
+                if delta.appended_mtc_entries.is_empty() {
+                    Ok(mtc)
+                } else {
+                    mtc.sync().await.map_err(|e| format!("MTC sync: {e}"))
+                }
+            },
+            async {
+                if archive_already_present {
+                    Ok(cold)
+                } else {
+                    cold.sync()
+                        .await
+                        .map_err(|e| format!("BlockArchive sync: {e}"))
+                }
+            },
+            async {
+                if write_hot {
+                    hot.sync().await.map_err(|e| format!("hot auth sync: {e}"))
+                } else {
+                    Ok(hot)
+                }
+            },
+        )?;
+        self.header_journal = Some(header);
+        self.mtc_journal = Some(mtc);
+        self.archive = Some(cold);
+        self.auth_archive = Some(hot);
+        self.poisoned = false;
 
         // =====================================================================
         // Step 4 (Authoritative WAL Commit Point): Apply `QtnStateDb` batch + `commit().await`.
@@ -2809,7 +3025,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
         let anchor = CommitAnchor {
             height,
             header_hash: ByteArray::new(hdr),
-            simplex_digest: ByteArray::new(finalized.simplex_digest),
+            simplex_digest: ByteArray::new(simplex_digest),
             state_root: ByteArray::new(state_root_arr),
             block_mmb_leaves,
             block_mmb_root: ByteArray::new(block_mmb_root_arr),
@@ -2821,15 +3037,20 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
         {
             let mut meta = self.take_head_meta()?;
             meta.put(meta_commit_anchor_key(), anchor_bytes);
-            match meta.sync().await {
-                Ok(meta) => self.head_meta = Some(meta),
-                Err(e) => {
-                    self.poisoned = true;
-                    return Err(format!("HeadMeta sync #{height} failed: {e}"));
-                }
+            self.head_meta = Some(meta);
+            self.head_dirty = true;
+            if height.is_multiple_of(16) {
+                self.flush_head().await?;
             }
         }
         self.commit_anchor = Some(anchor);
+        self.checkpoint_bodies = Default::default();
+        if self.mtc_store.inner().is_disk_backed() && old_seals != sealed_counts(&self.mtc_store) {
+            self.persist_mtc_aux_metadata().await?;
+        }
+        if height.is_multiple_of(256) {
+            let _ = self.header_log.save_sealed_frontier();
+        }
 
         Ok(StorageCommitSummary {
             height,
@@ -3033,6 +3254,8 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
             }
         }
         self.landmarks.insert(record.landmark_id, record);
+        self.checkpoint_bodies = Default::default();
+        self.landmark_bodies = Default::default();
         Ok(())
     }
 
@@ -3097,6 +3320,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
             }
         }
         self.hot_pruned_below_height = safe_cutoff;
+        self.checkpoint_bodies = Default::default();
         self.write_landmark_meta_to_head()?;
         Ok(safe_cutoff)
     }
@@ -3127,10 +3351,29 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
         &self,
         subpath: &str,
         want_cbor: bool,
-    ) -> Result<(&'static str, bool, Vec<u8>), String> {
+    ) -> crate::mtc_tiled_store::TlogReply {
         self.check_not_poisoned()?;
         let clean = subpath.split('?').next().unwrap_or(subpath);
-        match clean {
+        // Keep one current page per encoding. Cursor pages are never retained.
+        let cell = match clean {
+            "checkpoint" => Some(&self.checkpoint_bodies[want_cbor as usize]),
+            "landmarks" if !subpath.contains("after=") => {
+                Some(&self.landmark_bodies[want_cbor as usize])
+            }
+            _ => None,
+        };
+        if let Some(bytes) = cell.and_then(|c| c.get()) {
+            return Ok((
+                if want_cbor {
+                    "application/cbor"
+                } else {
+                    "application/json"
+                },
+                false,
+                bytes.clone(),
+            ));
+        }
+        let (ct, immutable, bytes): (&'static str, bool, Arc<[u8]>) = match clean {
             "checkpoint" => {
                 let sz = self.header_log.tree_size();
                 let root = self.header_log.root_hash();
@@ -3138,7 +3381,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
                 if want_cbor {
                     let bytes = cbor2::to_canonical_vec(&(sz, ByteArray::new(root), latest_lm))
                         .map_err(|e| e.to_string())?;
-                    Ok(("application/cbor", false, bytes))
+                    Ok(("application/cbor", false, bytes.into()))
                 } else {
                     let body = serde_json::to_vec(&serde_json::json!({
                         "tree_size": sz,
@@ -3147,7 +3390,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
                         "hot_pruned_below_height": self.hot_pruned_below_height,
                     }))
                     .unwrap_or_default();
-                    Ok(("application/json", false, body))
+                    Ok(("application/json", false, body.into()))
                 }
             }
             "landmarks" => {
@@ -3171,7 +3414,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
                 }
                 if want_cbor {
                     let bytes = cbor2::to_canonical_vec(&list).map_err(|e| e.to_string())?;
-                    Ok(("application/cbor", false, bytes))
+                    Ok(("application/cbor", false, bytes.into()))
                 } else {
                     let items: Vec<serde_json::Value> = list
                         .iter()
@@ -3196,7 +3439,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
                         "landmarks": items,
                     }))
                     .unwrap_or_default();
-                    Ok(("application/json", false, body))
+                    Ok(("application/json", false, body.into()))
                 }
             }
             p if p.starts_with("tile/") => {
@@ -3204,7 +3447,11 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
                 Ok(("application/octet-stream", is_immutable, bytes))
             }
             other => Err(format!("UNKNOWN_C2SP_RESOURCE: {other}")),
+        }?;
+        if let Some(cell) = cell {
+            let _ = cell.set(bytes.clone());
         }
+        Ok((ct, immutable, bytes))
     }
 
     /// Returns `(current_end, next_start)` gap around `from_height` clamped to `committed_height`
@@ -3633,7 +3880,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
         let blk = finalized.ledger_block;
         let height = blk.height;
         let block_leaf_idx = self
-            .append_header_digest_durable(&finalized.simplex_digest)
+            .append_header_digest(&finalized.simplex_digest, true)
             .await?;
 
         self.append_mtc_entries_durable(&delta.appended_mtc_entries)
@@ -3681,7 +3928,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
         let blk = finalized.ledger_block;
         let height = blk.height;
         let block_leaf_idx = self
-            .append_header_digest_durable(&finalized.simplex_digest)
+            .append_header_digest(&finalized.simplex_digest, true)
             .await?;
 
         self.append_mtc_entries_durable(&delta.appended_mtc_entries)
@@ -4453,6 +4700,24 @@ mod tests {
                 .await
                 .unwrap();
 
+            // A power loss can leave both archives ahead of QMDB.
+            let auth = store.take_auth_archive().unwrap();
+            store.auth_archive = Some(
+                auth.put(
+                    2,
+                    FixedBytes::new(d2),
+                    &StoredHotAuthRecord {
+                        simplex_finality_cert: b"cert-2".to_vec().into(),
+                        detached_witnesses: None,
+                    },
+                )
+                .await
+                .unwrap()
+                .sync()
+                .await
+                .unwrap(),
+            );
+
             // Visibility wall MUST hide uncommitted height #2!
             assert_eq!(store.committed_height(), 1);
             assert!(store.get_block_record(2).await.unwrap().is_none());
@@ -4495,6 +4760,28 @@ mod tests {
                 "pre-check mismatch must not poison the storage engine"
             );
 
+            let different_witnesses = StoredHotAuthRecord {
+                simplex_finality_cert: b"cert-2".to_vec().into(),
+                detached_witnesses: Some(DetachedWitnessBundle {
+                    sysop_witnesses: vec![],
+                    tx_witnesses: vec![],
+                }),
+            };
+            let err = reopened
+                .commit_pre_split(
+                    &blk2,
+                    d2,
+                    d2,
+                    &delta2,
+                    b"block-2".to_vec(),
+                    different_witnesses,
+                )
+                .await
+                .unwrap_err();
+            assert!(err.contains("WINDOW_A_HOT_AUTH_MISMATCH"), "{err}");
+            assert!(!reopened.is_poisoned());
+            assert_eq!(reopened.header_log.tree_size(), 1);
+
             // Committing the MATCHING block #2 succeeds cleanly and exposes height #2!
             reopened
                 .commit_block(
@@ -4522,6 +4809,19 @@ mod tests {
             let mut huge = got2.clone();
             huge.simplex_block = ByteBuf::from(vec![0u8; MAX_STORED_BLOCK_RECORD_BYTES + 1]);
             assert!(huge.validate_encoded_size().is_err());
+            drop(huge);
+
+            // Window B may now span multiple ordinary commits. No explicit
+            // sync between the last durable QMDB update and dropping the store.
+            let expected_root = reopened.block_mmb_root().unwrap();
+            assert!(reopened.head_dirty);
+            drop(reopened);
+            let recovered = QtnStorageEngine::open_simulation(context.child("wb_run"), "val-wa")
+                .await
+                .unwrap();
+            assert_eq!(recovered.committed_height(), 2);
+            assert_eq!(recovered.block_mmb_root().unwrap(), expected_root);
+            assert_eq!(*recovered.commit_anchor().unwrap().simplex_digest, d2);
         });
     }
 
@@ -4670,6 +4970,47 @@ mod tests {
             let tai = track_a.ca_id(QTN_DEFAULT_PEN);
             let m1_id = TrustAnchorId::from_arc_list(&[56_558, 1]).unwrap();
             let m2_id = TrustAnchorId::from_arc_list(&[56_559, 1]).unwrap();
+            {
+                use fips204::traits::SerDes;
+                use qtn_core::mtc_plants::{
+                    build_unsigned_mtc_ca_certificate_der, MtcCaCertificateParams,
+                    MtcCosignerPolicy, MtcCosignerSigAlg, MtcVerifierContext, TrustedCosignerKey,
+                    MTC_MIN_SERIAL, TRACK_A_MAX_SERIAL,
+                };
+                let der = build_unsigned_mtc_ca_certificate_der(&MtcCaCertificateParams {
+                    ca_id: tai.clone(),
+                    cosigner_alg: MtcCosignerSigAlg::MlDsa65,
+                    cosigner_public_key: _ca_pk.into_bytes().to_vec(),
+                    serial_number: 1,
+                    not_before_unix: 1_750_000_000,
+                    not_after_unix: 1_900_000_000,
+                    min_serial: MTC_MIN_SERIAL,
+                    max_serial: TRACK_A_MAX_SERIAL,
+                })
+                .unwrap();
+                let mirrors = [(&m1_id, _m1_pk, "one"), (&m2_id, _m2_pk, "two")]
+                    .into_iter()
+                    .map(|(id, pk, org)| TrustedCosignerKey {
+                        cosigner_id: id.clone(),
+                        operator_org_id: org.into(),
+                        is_ca_cosigner: false,
+                        sig_alg: MtcCosignerSigAlg::MlDsa65,
+                        public_key_bytes: pk.into_bytes().to_vec(),
+                    })
+                    .collect();
+                store.pin_mtc_cosigners(
+                    MtcVerifierContext::from_ca_certificate_der(
+                        &der,
+                        track_a,
+                        MtcCosignerPolicy::track_a_cqrp(),
+                        track_a.default_max_lifetime_secs(),
+                        mirrors,
+                        vec![],
+                        vec![],
+                    )
+                    .unwrap(),
+                );
+            }
             store
                 .mint_mtc_checkpoint_durable(track_a, 1_750_000_050, |sub| {
                     let msg = sub.to_signing_bytes()?;

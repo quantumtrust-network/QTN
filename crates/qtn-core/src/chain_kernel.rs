@@ -1646,490 +1646,682 @@ impl SignedPasskeyTx {
     /// authentication signatures (`signature`, `RegisterAccount.initial_pop`, `DAcmeReplicaAttestation.signature`)
     /// so `CanonicalTxEntry::tx_id() == SignedPasskeyTx::signing_digest()` (`RFC-004` §3.3).
     pub fn signing_digest(&self) -> [u8; 32] {
-        let mut h = <Sha3_256 as sha3::Digest>::new();
-        sha3::Digest::update(&mut h, b"QTN-PASSKEY-TX|");
-        hash_str(&mut h, &self.chain_id);
-        sha3::Digest::update(&mut h, self.sender.as_bytes());
-        hash_str(&mut h, &self.cred_id);
-        sha3::Digest::update(&mut h, self.nonce.to_be_bytes());
+        let h = tx_digest_prefix(&self.chain_id, self.sender, &self.cred_id, self.nonce);
+        signed_payload_digest(h, &self.payload)
+    }
+}
 
-        match &self.payload {
-            SystemPrimitivePayload::ReportThresholdFraud { header_evidence } => {
-                sha3::Digest::update(&mut h, [0x22]);
-                hash_bytes(&mut h, header_evidence);
+struct DigestWriter<'a>(&'a mut Sha3_256);
+impl std::io::Write for DigestWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        sha3::Digest::update(self.0, buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+// Only for definite structs with ascending integer keys, arrays and
+// BTreeMaps of unsigned IDs (or fixed pairs of IDs). Their regular encoding
+// is already canonical. Never stream a general unordered map this way.
+fn hash_ordered_cbor(h: &mut Sha3_256, value: &impl Serialize) {
+    let len = cbor2::serialized_size(value).expect("serializable transaction field");
+    sha3::Digest::update(h, len.to_be_bytes());
+    cbor2::to_writer(value, DigestWriter(h)).expect("infallible hash sink");
+}
+
+fn hash_ordered_threshold_value(domain: &str, value: &impl Serialize) -> Hash256 {
+    let mut h = qtn_zk::threshold::hash_prefix(domain).expect("static threshold domain");
+    cbor2::to_writer(value, DigestWriter(&mut h)).expect("serializable threshold field");
+    sha3::Digest::finalize(h).into()
+}
+
+fn tx_digest_prefix(chain_id: &str, sender: AccountId, cred_id: &str, nonce: u64) -> Sha3_256 {
+    let mut h = <Sha3_256 as sha3::Digest>::new();
+    sha3::Digest::update(&mut h, b"QTN-PASSKEY-TX|");
+    hash_str(&mut h, chain_id);
+    sha3::Digest::update(&mut h, sender.as_bytes());
+    hash_str(&mut h, cred_id);
+    sha3::Digest::update(&mut h, nonce.to_be_bytes());
+
+    h
+}
+
+pub(crate) fn canonical_tx_digest(tx: &CanonicalTxEntry) -> Hash256 {
+    let mut h = tx_digest_prefix(&tx.chain_id, tx.sender, &tx.cred_id, tx.nonce);
+    match &tx.payload {
+        CanonicalTxPayload::Standard { payload } => return signed_payload_digest(h, payload),
+        CanonicalTxPayload::RegisterAccount {
+            new_account_id,
+            initial_cred,
+            derivation_nonce,
+            pq_lock,
+            initial_bond_uqtn,
+            initial_liquid_uqtn,
+        } => hash_registration(
+            &mut h,
+            new_account_id,
+            initial_cred,
+            derivation_nonce,
+            pq_lock,
+            initial_bond_uqtn,
+            initial_liquid_uqtn,
+        ),
+        CanonicalTxPayload::DeriveVetKdIdentityKey {
+            scope,
+            sub_identity,
+            tpk,
+            dacme_attestations,
+        } => hash_derivation(
+            &mut h,
+            scope,
+            sub_identity,
+            tpk,
+            dacme_attestations.iter().map(|att| att.digest()),
+        ),
+        CanonicalTxPayload::RegisterMtcCert {
+            root_track,
+            identity_uri,
+            spki_sha256,
+            dacme_attestations,
+            shortlived,
+            spki_der,
+        } => hash_mtc_registration(
+            &mut h,
+            root_track,
+            identity_uri,
+            spki_sha256,
+            dacme_attestations.iter().map(|att| att.digest()),
+            shortlived,
+            spki_der,
+        ),
+        CanonicalTxPayload::RequestThresholdX509Cert {
+            profile,
+            uri_sans,
+            email_sans,
+            common_name,
+            dns_sans,
+            subject_pk,
+            dacme_attestations,
+            shortlived,
+        } => hash_x509_request(
+            &mut h,
+            profile,
+            uri_sans,
+            email_sans,
+            common_name,
+            dns_sans,
+            subject_pk,
+            dacme_attestations.iter().map(|att| att.digest()),
+            shortlived,
+        ),
+    }
+    sha3::Digest::finalize(h).into()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hash_registration(
+    h: &mut Sha3_256,
+    new_account_id: &AccountId,
+    initial_cred: &PasskeyCredential,
+    derivation_nonce: &u128,
+    pq_lock: &bool,
+    initial_bond_uqtn: &u64,
+    initial_liquid_uqtn: &u64,
+) {
+    sha3::Digest::update(h, [0x0C]);
+    sha3::Digest::update(h, new_account_id.as_bytes());
+    hash_str(h, &initial_cred.cred_id);
+    sha3::Digest::update(h, (initial_cred.alg as i32).to_be_bytes());
+    hash_bytes(h, &initial_cred.public_key_bytes);
+    sha3::Digest::update(h, derivation_nonce.to_be_bytes());
+    sha3::Digest::update(h, [u8::from(*pq_lock)]);
+    sha3::Digest::update(h, initial_bond_uqtn.to_be_bytes());
+    sha3::Digest::update(h, initial_liquid_uqtn.to_be_bytes());
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hash_derivation(
+    h: &mut Sha3_256,
+    scope: &VetKdIdentityScope,
+    sub_identity: &str,
+    tpk: &PqTransportPublicKey,
+    dacme_attestations: impl ExactSizeIterator<Item = Hash256>,
+) {
+    sha3::Digest::update(h, [0x23]);
+    // Length-prefix the same display form without allocating a String.
+    struct ScopeWriter<'a>(u32, Option<&'a mut Sha3_256>);
+    impl std::fmt::Write for ScopeWriter<'_> {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            self.0 = self.0.wrapping_add(s.len() as u32);
+            if let Some(out) = &mut self.1 {
+                sha3::Digest::update(*out, s.as_bytes());
             }
-            SystemPrimitivePayload::AuthorizeThresholdFee {
-                order_digest,
-                max_gas,
-                valid_until,
-            } => {
-                sha3::Digest::update(&mut h, [0x21]);
-                sha3::Digest::update(&mut h, **order_digest);
-                sha3::Digest::update(&mut h, max_gas.to_be_bytes());
-                sha3::Digest::update(&mut h, valid_until.to_be_bytes());
-            }
-            SystemPrimitivePayload::RotateOrAddPasskey {
-                new_cred,
-                enable_pq_lock,
-            } => {
-                sha3::Digest::update(&mut h, [0x01]);
-                hash_str(&mut h, &new_cred.cred_id);
-                sha3::Digest::update(&mut h, (new_cred.alg as i32).to_be_bytes());
-                hash_bytes(&mut h, &new_cred.public_key_bytes);
-                sha3::Digest::update(&mut h, [u8::from(*enable_pq_lock)]);
-            }
-            SystemPrimitivePayload::RevokePasskey { cred_id } => {
-                sha3::Digest::update(&mut h, [0x0A]);
-                hash_str(&mut h, cred_id);
-            }
-            SystemPrimitivePayload::SetGuardianRecovery { guardian_account } => {
-                sha3::Digest::update(&mut h, [0x0B]);
-                match guardian_account {
-                    Some(g) => {
-                        sha3::Digest::update(&mut h, [1u8]);
-                        sha3::Digest::update(&mut h, g);
-                    }
-                    None => sha3::Digest::update(&mut h, [0u8]),
-                }
-            }
-            SystemPrimitivePayload::RegisterAccount {
-                new_account_id,
-                initial_cred,
-                derivation_nonce,
-                initial_pop: _,
-                pq_lock,
-                initial_bond_uqtn,
-                initial_liquid_uqtn,
-            } => {
-                sha3::Digest::update(&mut h, [0x0C]);
-                sha3::Digest::update(&mut h, new_account_id.as_bytes());
-                hash_str(&mut h, &initial_cred.cred_id);
-                sha3::Digest::update(&mut h, (initial_cred.alg as i32).to_be_bytes());
-                hash_bytes(&mut h, &initial_cred.public_key_bytes);
-                sha3::Digest::update(&mut h, derivation_nonce.to_be_bytes());
-                sha3::Digest::update(&mut h, [u8::from(*pq_lock)]);
-                sha3::Digest::update(&mut h, initial_bond_uqtn.to_be_bytes());
-                sha3::Digest::update(&mut h, initial_liquid_uqtn.to_be_bytes());
-            }
-            SystemPrimitivePayload::TransferQtn { to, amount_uqtn } => {
-                sha3::Digest::update(&mut h, [0x02]);
-                sha3::Digest::update(&mut h, to);
-                sha3::Digest::update(&mut h, amount_uqtn.to_be_bytes());
-            }
-            SystemPrimitivePayload::BondStake { amount_uqtn } => {
-                sha3::Digest::update(&mut h, [0x0D]);
-                sha3::Digest::update(&mut h, amount_uqtn.to_be_bytes());
-            }
-            SystemPrimitivePayload::BurnQtnForGas {
-                recipient,
-                gas_amount,
-                max_burn_uqtn,
-            } => {
-                sha3::Digest::update(&mut h, [0x11]);
-                sha3::Digest::update(&mut h, recipient);
-                sha3::Digest::update(&mut h, gas_amount.to_be_bytes());
-                sha3::Digest::update(&mut h, max_burn_uqtn.to_be_bytes());
-            }
-            SystemPrimitivePayload::TransferGas { to, amount } => {
-                sha3::Digest::update(&mut h, [0x12]);
-                sha3::Digest::update(&mut h, to);
-                sha3::Digest::update(&mut h, amount.to_be_bytes());
-            }
-            SystemPrimitivePayload::SetReserveGasRateVote { reserve_rate_uqtn } => {
-                sha3::Digest::update(&mut h, [0x13]);
-                sha3::Digest::update(&mut h, reserve_rate_uqtn.to_be_bytes());
-            }
-            SystemPrimitivePayload::DelegateStake {
-                validator_account,
-                amount_uqtn,
-            } => {
-                sha3::Digest::update(&mut h, [0x0E]);
-                sha3::Digest::update(&mut h, validator_account);
-                sha3::Digest::update(&mut h, amount_uqtn.to_be_bytes());
-            }
-            SystemPrimitivePayload::UndelegateStake {
-                validator_account,
-                amount_uqtn,
-            } => {
-                sha3::Digest::update(&mut h, [0x0F]);
-                sha3::Digest::update(&mut h, validator_account);
-                sha3::Digest::update(&mut h, amount_uqtn.to_be_bytes());
-            }
-            SystemPrimitivePayload::InitiateUnbond { amount_uqtn } => {
-                sha3::Digest::update(&mut h, [0x03]);
-                sha3::Digest::update(&mut h, amount_uqtn.to_be_bytes());
-            }
-            SystemPrimitivePayload::ClaimUnbonded => {
-                sha3::Digest::update(&mut h, [0x04]);
-            }
-            SystemPrimitivePayload::ClaimStakingRewards => {
-                sha3::Digest::update(&mut h, [0x14]);
-            }
-            SystemPrimitivePayload::CallAppVaultDerive {
-                identity_suffix,
-                ciphertext,
-                tpk,
-            } => {
-                sha3::Digest::update(&mut h, [0x05]);
-                hash_str(&mut h, identity_suffix);
-                hash_vetkd_ct_and_tpk(&mut h, ciphertext, tpk);
-            }
-            SystemPrimitivePayload::CallTimelockDerive {
-                unlock_height,
-                ciphertext,
-                tpk,
-            } => {
-                sha3::Digest::update(&mut h, [0x06]);
-                sha3::Digest::update(&mut h, unlock_height.to_be_bytes());
-                hash_vetkd_ct_and_tpk(&mut h, ciphertext, tpk);
-            }
-            SystemPrimitivePayload::DeriveVetKdIdentityKey {
-                scope,
-                sub_identity,
-                tpk,
-                dacme_attestations,
-            } => {
-                sha3::Digest::update(&mut h, [0x23]);
-                hash_str(&mut h, &scope.canonical_scope_string());
-                hash_str(
-                    &mut h,
-                    crate::pq_vetkd::normalize_vetkd_sub_identity(scope, sub_identity),
-                );
-                hash_tpk(&mut h, tpk);
-                sha3::Digest::update(&mut h, (dacme_attestations.len() as u32).to_be_bytes());
-                for att in dacme_attestations {
-                    sha3::Digest::update(&mut h, att.digest());
-                }
-            }
-            SystemPrimitivePayload::RegisterMtcCert {
-                root_track,
-                identity_uri,
-                spki_sha256,
-                dacme_attestations,
-                shortlived,
-                spki_der,
-            } => {
-                sha3::Digest::update(&mut h, [0x07]);
-                sha3::Digest::update(&mut h, [*root_track as u8]);
-                hash_str(&mut h, identity_uri);
-                sha3::Digest::update(&mut h, &**spki_sha256);
-                sha3::Digest::update(&mut h, [u8::from(*shortlived)]);
-                sha3::Digest::update(&mut h, (dacme_attestations.len() as u32).to_be_bytes());
-                for att in dacme_attestations {
-                    sha3::Digest::update(&mut h, att.digest());
-                }
-                if let Some(spki) = spki_der {
+            Ok(())
+        }
+    }
+    let mut writer = ScopeWriter(0, None);
+    let tag = crate::pq_vetkd::ScopeTag(scope);
+    let args = format_args!("chain:{DEFAULT_CHAIN_ID}|{tag}");
+    std::fmt::write(&mut writer, args).unwrap();
+    sha3::Digest::update(h, writer.0.to_be_bytes());
+    writer.1 = Some(h);
+    std::fmt::write(&mut writer, args).unwrap();
+    hash_str(
+        h,
+        crate::pq_vetkd::normalize_vetkd_sub_identity(scope, sub_identity),
+    );
+    hash_tpk(h, tpk);
+    sha3::Digest::update(h, (dacme_attestations.len() as u32).to_be_bytes());
+    for att in dacme_attestations {
+        sha3::Digest::update(h, att);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hash_mtc_registration(
+    h: &mut Sha3_256,
+    root_track: &RootTrack,
+    identity_uri: &str,
+    spki_sha256: &ByteArray<32>,
+    dacme_attestations: impl ExactSizeIterator<Item = Hash256>,
+    shortlived: &bool,
+    spki_der: &Option<ByteBuf>,
+) {
+    sha3::Digest::update(h, [0x07]);
+    sha3::Digest::update(h, [*root_track as u8]);
+    hash_str(h, identity_uri);
+    sha3::Digest::update(h, spki_sha256.as_slice());
+    sha3::Digest::update(h, [u8::from(*shortlived)]);
+    sha3::Digest::update(h, (dacme_attestations.len() as u32).to_be_bytes());
+    for att in dacme_attestations {
+        sha3::Digest::update(h, att);
+    }
+    if let Some(spki) = spki_der {
+        sha3::Digest::update(h, [1u8]);
+        hash_bytes(h, spki);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hash_x509_request(
+    h: &mut Sha3_256,
+    profile: &crate::x509::CertProfile,
+    uri_sans: &[String],
+    email_sans: &[String],
+    common_name: &str,
+    dns_sans: &[String],
+    subject_pk: &ByteArray<PK_BYTES>,
+    dacme_attestations: impl ExactSizeIterator<Item = Hash256>,
+    shortlived: &bool,
+) {
+    sha3::Digest::update(h, [0x09]);
+    // Definite arrays of strings and a profile (at most a single
+    // integer-keyed field) are already in canonical CBOR order.
+    let identifiers = (profile, uri_sans, email_sans);
+    hash_ordered_cbor(h, &identifiers);
+    hash_str(h, common_name);
+    sha3::Digest::update(h, (dns_sans.len() as u32).to_be_bytes());
+    for d in dns_sans {
+        hash_str(h, d);
+    }
+    sha3::Digest::update(h, subject_pk.as_slice());
+    sha3::Digest::update(h, (dacme_attestations.len() as u32).to_be_bytes());
+    for att in dacme_attestations {
+        sha3::Digest::update(h, att);
+    }
+    sha3::Digest::update(h, [u8::from(*shortlived)]);
+}
+
+fn signed_payload_digest(mut h: Sha3_256, payload: &SystemPrimitivePayload) -> Hash256 {
+    match payload {
+        SystemPrimitivePayload::ReportThresholdFraud { header_evidence } => {
+            sha3::Digest::update(&mut h, [0x22]);
+            hash_bytes(&mut h, header_evidence);
+        }
+        SystemPrimitivePayload::AuthorizeThresholdFee {
+            order_digest,
+            max_gas,
+            valid_until,
+        } => {
+            sha3::Digest::update(&mut h, [0x21]);
+            sha3::Digest::update(&mut h, **order_digest);
+            sha3::Digest::update(&mut h, max_gas.to_be_bytes());
+            sha3::Digest::update(&mut h, valid_until.to_be_bytes());
+        }
+        SystemPrimitivePayload::RotateOrAddPasskey {
+            new_cred,
+            enable_pq_lock,
+        } => {
+            sha3::Digest::update(&mut h, [0x01]);
+            hash_str(&mut h, &new_cred.cred_id);
+            sha3::Digest::update(&mut h, (new_cred.alg as i32).to_be_bytes());
+            hash_bytes(&mut h, &new_cred.public_key_bytes);
+            sha3::Digest::update(&mut h, [u8::from(*enable_pq_lock)]);
+        }
+        SystemPrimitivePayload::RevokePasskey { cred_id } => {
+            sha3::Digest::update(&mut h, [0x0A]);
+            hash_str(&mut h, cred_id);
+        }
+        SystemPrimitivePayload::SetGuardianRecovery { guardian_account } => {
+            sha3::Digest::update(&mut h, [0x0B]);
+            match guardian_account {
+                Some(g) => {
                     sha3::Digest::update(&mut h, [1u8]);
-                    hash_bytes(&mut h, spki);
+                    sha3::Digest::update(&mut h, g);
                 }
-            }
-            SystemPrimitivePayload::RevokeCert {
-                serial_be,
-                reason_code,
-                revocation_utc,
-            } => {
-                sha3::Digest::update(&mut h, [0x08]);
-                hash_bytes(&mut h, serial_be);
-                sha3::Digest::update(&mut h, [*reason_code]);
-                hash_str(&mut h, revocation_utc);
-            }
-            SystemPrimitivePayload::RequestThresholdX509Cert {
-                profile,
-                uri_sans,
-                email_sans,
-                common_name,
-                dns_sans,
-                subject_pk,
-                dacme_attestations,
-                shortlived,
-            } => {
-                sha3::Digest::update(&mut h, [0x09]);
-                hash_bytes(
-                    &mut h,
-                    &cbor2::to_canonical_vec(&(profile, uri_sans, email_sans))
-                        .expect("leaf identifiers"),
-                );
-                hash_str(&mut h, common_name);
-                sha3::Digest::update(&mut h, (dns_sans.len() as u32).to_be_bytes());
-                for d in dns_sans {
-                    hash_str(&mut h, d);
-                }
-                sha3::Digest::update(&mut h, &**subject_pk);
-                sha3::Digest::update(&mut h, (dacme_attestations.len() as u32).to_be_bytes());
-                for att in dacme_attestations {
-                    sha3::Digest::update(&mut h, att.digest());
-                }
-                sha3::Digest::update(&mut h, [u8::from(*shortlived)]);
-            }
-            SystemPrimitivePayload::RegisterL2Signer {
-                auth_pk,
-                kem_ek,
-                endpoint_hint,
-            } => {
-                sha3::Digest::update(&mut h, [0x15]);
-                sha3::Digest::update(&mut h, &**auth_pk);
-                hash_bytes(&mut h, kem_ek);
-                hash_str(&mut h, endpoint_hint);
-            }
-            SystemPrimitivePayload::ProposeCommitteeRotation {
-                consent,
-                key_slot,
-                target_members,
-                new_threshold,
-            } => {
-                sha3::Digest::update(&mut h, [0x16]);
-                if let Some(v) = consent {
-                    sha3::Digest::update(
-                        &mut h,
-                        qtn_zk::threshold::hash("RotationConsent", v)
-                            .expect("serializable consent"),
-                    );
-                }
-                sha3::Digest::update(&mut h, [key_slot.tag_byte()]);
-                sha3::Digest::update(&mut h, (*new_threshold as u64).to_be_bytes());
-                sha3::Digest::update(&mut h, (target_members.len() as u32).to_be_bytes());
-                for (id, acct) in target_members {
-                    sha3::Digest::update(&mut h, id.to_be_bytes());
-                    sha3::Digest::update(&mut h, acct.as_bytes());
-                }
-            }
-            SystemPrimitivePayload::SubmitReshareDealing {
-                rotation_id,
-                key_slot,
-                target_epoch,
-                dealer_id,
-                subshare_commitments,
-                ciphertext_digests,
-                deal_proof,
-            } => {
-                sha3::Digest::update(&mut h, [0x17]);
-                sha3::Digest::update(&mut h, rotation_id.as_slice());
-                sha3::Digest::update(&mut h, [key_slot.tag_byte()]);
-                sha3::Digest::update(&mut h, target_epoch.to_be_bytes());
-                sha3::Digest::update(&mut h, dealer_id.to_be_bytes());
-                sha3::Digest::update(&mut h, (subshare_commitments.len() as u32).to_be_bytes());
-                for (id, d) in subshare_commitments {
-                    sha3::Digest::update(&mut h, id.to_be_bytes());
-                    sha3::Digest::update(&mut h, &**d);
-                }
-                sha3::Digest::update(&mut h, (ciphertext_digests.len() as u32).to_be_bytes());
-                for (id, d) in ciphertext_digests {
-                    sha3::Digest::update(&mut h, id.to_be_bytes());
-                    sha3::Digest::update(&mut h, &**d);
-                }
-                hash_bytes(&mut h, deal_proof);
-            }
-            SystemPrimitivePayload::FileReshareComplaint {
-                rotation_id,
-                key_slot,
-                target_epoch,
-                dealer_id,
-                receiver_id,
-            } => {
-                sha3::Digest::update(&mut h, [0x18]);
-                sha3::Digest::update(&mut h, rotation_id.as_slice());
-                sha3::Digest::update(&mut h, [key_slot.tag_byte()]);
-                sha3::Digest::update(&mut h, target_epoch.to_be_bytes());
-                sha3::Digest::update(&mut h, dealer_id.to_be_bytes());
-                sha3::Digest::update(&mut h, receiver_id.to_be_bytes());
-            }
-            SystemPrimitivePayload::RespondReshareComplaint {
-                rotation_id,
-                key_slot,
-                target_epoch,
-                receiver_id,
-                kem_seed_m,
-                ciphertext_bytes,
-            } => {
-                sha3::Digest::update(&mut h, [0x19]);
-                sha3::Digest::update(&mut h, rotation_id.as_slice());
-                sha3::Digest::update(&mut h, [key_slot.tag_byte()]);
-                sha3::Digest::update(&mut h, target_epoch.to_be_bytes());
-                sha3::Digest::update(&mut h, receiver_id.to_be_bytes());
-                sha3::Digest::update(&mut h, &**kem_seed_m);
-                hash_bytes(&mut h, ciphertext_bytes);
-            }
-            SystemPrimitivePayload::AdvanceResharePhase {
-                rotation_id,
-                key_slot,
-            } => {
-                sha3::Digest::update(&mut h, [0x1A]);
-                sha3::Digest::update(&mut h, rotation_id.as_slice());
-                sha3::Digest::update(&mut h, [key_slot.tag_byte()]);
-            }
-            SystemPrimitivePayload::CommitResharedEpoch {
-                rotation_id,
-                key_slot,
-                target_epoch,
-                receiver_id,
-                new_share_commitment,
-                acc_proof,
-            } => {
-                sha3::Digest::update(&mut h, [0x1B]);
-                sha3::Digest::update(&mut h, rotation_id.as_slice());
-                sha3::Digest::update(&mut h, [key_slot.tag_byte()]);
-                sha3::Digest::update(&mut h, target_epoch.to_be_bytes());
-                sha3::Digest::update(&mut h, receiver_id.to_be_bytes());
-                sha3::Digest::update(&mut h, &**new_share_commitment);
-                hash_bytes(&mut h, acc_proof);
-            }
-            SystemPrimitivePayload::ActivateResharedEpoch {
-                rotation_id,
-                key_slot,
-                target_epoch,
-                test_msg_sig,
-            } => {
-                sha3::Digest::update(&mut h, [0x1C]);
-                sha3::Digest::update(&mut h, rotation_id.as_slice());
-                sha3::Digest::update(&mut h, [key_slot.tag_byte()]);
-                sha3::Digest::update(&mut h, target_epoch.to_be_bytes());
-                hash_bytes(&mut h, test_msg_sig);
-            }
-            SystemPrimitivePayload::SubmitSigningFraudProof {
-                key_slot,
-                bundle_id,
-                slot_idx,
-                culprit_account,
-                evidence,
-            } => {
-                sha3::Digest::update(&mut h, [0x1D]);
-                sha3::Digest::update(&mut h, [key_slot.tag_byte()]);
-                sha3::Digest::update(&mut h, bundle_id.to_be_bytes());
-                sha3::Digest::update(&mut h, slot_idx.to_be_bytes());
-                sha3::Digest::update(&mut h, culprit_account.as_bytes());
-                hash_bytes(&mut h, evidence);
-            }
-            SystemPrimitivePayload::OpenSigningDispute {
-                key_slot,
-                bundle_id,
-                slot_idx,
-                signer_set,
-                tbs_der,
-                w1_encoded,
-                nonce_commitments,
-                signed_bundles,
-            } => {
-                sha3::Digest::update(&mut h, [0x1E]);
-                sha3::Digest::update(&mut h, [key_slot.tag_byte()]);
-                sha3::Digest::update(&mut h, bundle_id.to_be_bytes());
-                sha3::Digest::update(&mut h, slot_idx.to_be_bytes());
-                sha3::Digest::update(&mut h, (signer_set.len() as u64).to_be_bytes());
-                for id in signer_set {
-                    sha3::Digest::update(&mut h, id.to_be_bytes());
-                }
-                hash_bytes(&mut h, tbs_der);
-                hash_bytes(&mut h, w1_encoded);
-                sha3::Digest::update(&mut h, (nonce_commitments.len() as u64).to_be_bytes());
-                for (id, com) in nonce_commitments {
-                    sha3::Digest::update(&mut h, id.to_be_bytes());
-                    sha3::Digest::update(&mut h, &**com);
-                }
-                sha3::Digest::update(&mut h, (signed_bundles.len() as u64).to_be_bytes());
-                for b in signed_bundles {
-                    sha3::Digest::update(&mut h, b.canonical_digest());
-                    hash_bytes(&mut h, &b.replica_cose_sign1);
-                }
-            }
-            SystemPrimitivePayload::RespondSigningDispute {
-                key_slot,
-                bundle_id,
-                slot_idx,
-                node_id,
-                pairwise_opening,
-                sign_dispute_proof,
-            } => {
-                sha3::Digest::update(&mut h, [0x1F]);
-                sha3::Digest::update(&mut h, [key_slot.tag_byte()]);
-                sha3::Digest::update(&mut h, bundle_id.to_be_bytes());
-                sha3::Digest::update(&mut h, slot_idx.to_be_bytes());
-                sha3::Digest::update(&mut h, node_id.to_be_bytes());
-                sha3::Digest::update(&mut h, pairwise_opening.canonical_digest());
-                hash_bytes(&mut h, &pairwise_opening.replica_cose_sign1);
-                hash_bytes(&mut h, sign_dispute_proof);
-            }
-            SystemPrimitivePayload::FinalizeSigningDispute {
-                key_slot,
-                bundle_id,
-                slot_idx,
-            } => {
-                sha3::Digest::update(&mut h, [0x20]);
-                sha3::Digest::update(&mut h, [key_slot.tag_byte()]);
-                sha3::Digest::update(&mut h, bundle_id.to_be_bytes());
-                sha3::Digest::update(&mut h, slot_idx.to_be_bytes());
-            }
-            SystemPrimitivePayload::SubmitBeaconSeed {
-                beacon_round,
-                ciphertext,
-            } => {
-                sha3::Digest::update(&mut h, [0x24]);
-                sha3::Digest::update(&mut h, beacon_round.to_be_bytes());
-                sha3::Digest::update(&mut h, [ciphertext.version]);
-                hash_str(&mut h, &ciphertext.canister_scope);
-                hash_str(&mut h, &ciphertext.identity);
-                hash_bytes(&mut h, &ciphertext.kem_packed);
-                hash_bytes(&mut h, &ciphertext.encrypted_payload);
-                sha3::Digest::update(&mut h, *ciphertext.aead_tag);
-            }
-            SystemPrimitivePayload::ReplenishVetKdPerturbationPool {
-                epoch,
-                new_capacity,
-                new_share_commitments,
-                votes,
-            } => {
-                sha3::Digest::update(&mut h, [0x25]);
-                sha3::Digest::update(&mut h, epoch.to_be_bytes());
-                sha3::Digest::update(&mut h, new_capacity.to_be_bytes());
-                sha3::Digest::update(&mut h, (new_share_commitments.len() as u32).to_be_bytes());
-                for (&nid, com) in new_share_commitments {
-                    sha3::Digest::update(&mut h, nid.to_be_bytes());
-                    sha3::Digest::update(&mut h, &**com);
-                }
-                sha3::Digest::update(&mut h, (votes.len() as u32).to_be_bytes());
-                for (&nid, sig) in votes {
-                    sha3::Digest::update(&mut h, nid.to_be_bytes());
-                    hash_bytes(&mut h, sig);
-                }
-            }
-            SystemPrimitivePayload::ChallengeDeliveredVetKd { delivery_anchor } => {
-                sha3::Digest::update(&mut h, [0x26]);
-                sha3::Digest::update(&mut h, &**delivery_anchor);
-            }
-            SystemPrimitivePayload::SubmitVetKdDisputeProof {
-                delivery_anchor,
-                share_input,
-                contribution,
-            } => {
-                sha3::Digest::update(&mut h, [0x27]);
-                sha3::Digest::update(&mut h, &**delivery_anchor);
-                if let Ok(d) = share_input.digest() {
-                    sha3::Digest::update(&mut h, &*d);
-                }
-                if let Ok(raw) = cbor2::to_canonical_vec(contribution) {
-                    hash_bytes(&mut h, &raw);
-                }
-            }
-            SystemPrimitivePayload::FinalizeVetKdChallenge {
-                delivery_anchor,
-                refund_proof,
-            } => {
-                sha3::Digest::update(&mut h, [0x28]);
-                sha3::Digest::update(&mut h, &**delivery_anchor);
-                if let Some(rp) = refund_proof {
-                    sha3::Digest::update(&mut h, [1u8]);
-                    if let Ok(raw) = cbor2::to_canonical_vec(rp) {
-                        hash_bytes(&mut h, &raw);
-                    }
-                } else {
-                    sha3::Digest::update(&mut h, [0u8]);
-                }
-            }
-            SystemPrimitivePayload::AnchorTimestampDigest { digest } => {
-                sha3::Digest::update(&mut h, [0x29]);
-                sha3::Digest::update(&mut h, &**digest);
+                None => sha3::Digest::update(&mut h, [0u8]),
             }
         }
-        sha3::Digest::finalize(h).into()
+        SystemPrimitivePayload::RegisterAccount {
+            new_account_id,
+            initial_cred,
+            derivation_nonce,
+            initial_pop: _,
+            pq_lock,
+            initial_bond_uqtn,
+            initial_liquid_uqtn,
+        } => hash_registration(
+            &mut h,
+            new_account_id,
+            initial_cred,
+            derivation_nonce,
+            pq_lock,
+            initial_bond_uqtn,
+            initial_liquid_uqtn,
+        ),
+        SystemPrimitivePayload::TransferQtn { to, amount_uqtn } => {
+            sha3::Digest::update(&mut h, [0x02]);
+            sha3::Digest::update(&mut h, to);
+            sha3::Digest::update(&mut h, amount_uqtn.to_be_bytes());
+        }
+        SystemPrimitivePayload::BondStake { amount_uqtn } => {
+            sha3::Digest::update(&mut h, [0x0D]);
+            sha3::Digest::update(&mut h, amount_uqtn.to_be_bytes());
+        }
+        SystemPrimitivePayload::BurnQtnForGas {
+            recipient,
+            gas_amount,
+            max_burn_uqtn,
+        } => {
+            sha3::Digest::update(&mut h, [0x11]);
+            sha3::Digest::update(&mut h, recipient);
+            sha3::Digest::update(&mut h, gas_amount.to_be_bytes());
+            sha3::Digest::update(&mut h, max_burn_uqtn.to_be_bytes());
+        }
+        SystemPrimitivePayload::TransferGas { to, amount } => {
+            sha3::Digest::update(&mut h, [0x12]);
+            sha3::Digest::update(&mut h, to);
+            sha3::Digest::update(&mut h, amount.to_be_bytes());
+        }
+        SystemPrimitivePayload::SetReserveGasRateVote { reserve_rate_uqtn } => {
+            sha3::Digest::update(&mut h, [0x13]);
+            sha3::Digest::update(&mut h, reserve_rate_uqtn.to_be_bytes());
+        }
+        SystemPrimitivePayload::DelegateStake {
+            validator_account,
+            amount_uqtn,
+        } => {
+            sha3::Digest::update(&mut h, [0x0E]);
+            sha3::Digest::update(&mut h, validator_account);
+            sha3::Digest::update(&mut h, amount_uqtn.to_be_bytes());
+        }
+        SystemPrimitivePayload::UndelegateStake {
+            validator_account,
+            amount_uqtn,
+        } => {
+            sha3::Digest::update(&mut h, [0x0F]);
+            sha3::Digest::update(&mut h, validator_account);
+            sha3::Digest::update(&mut h, amount_uqtn.to_be_bytes());
+        }
+        SystemPrimitivePayload::InitiateUnbond { amount_uqtn } => {
+            sha3::Digest::update(&mut h, [0x03]);
+            sha3::Digest::update(&mut h, amount_uqtn.to_be_bytes());
+        }
+        SystemPrimitivePayload::ClaimUnbonded => {
+            sha3::Digest::update(&mut h, [0x04]);
+        }
+        SystemPrimitivePayload::ClaimStakingRewards => {
+            sha3::Digest::update(&mut h, [0x14]);
+        }
+        SystemPrimitivePayload::CallAppVaultDerive {
+            identity_suffix,
+            ciphertext,
+            tpk,
+        } => {
+            sha3::Digest::update(&mut h, [0x05]);
+            hash_str(&mut h, identity_suffix);
+            hash_vetkd_ct_and_tpk(&mut h, ciphertext, tpk);
+        }
+        SystemPrimitivePayload::CallTimelockDerive {
+            unlock_height,
+            ciphertext,
+            tpk,
+        } => {
+            sha3::Digest::update(&mut h, [0x06]);
+            sha3::Digest::update(&mut h, unlock_height.to_be_bytes());
+            hash_vetkd_ct_and_tpk(&mut h, ciphertext, tpk);
+        }
+        SystemPrimitivePayload::DeriveVetKdIdentityKey {
+            scope,
+            sub_identity,
+            tpk,
+            dacme_attestations,
+        } => hash_derivation(
+            &mut h,
+            scope,
+            sub_identity,
+            tpk,
+            dacme_attestations.iter().map(|att| att.digest()),
+        ),
+        SystemPrimitivePayload::RegisterMtcCert {
+            root_track,
+            identity_uri,
+            spki_sha256,
+            dacme_attestations,
+            shortlived,
+            spki_der,
+        } => hash_mtc_registration(
+            &mut h,
+            root_track,
+            identity_uri,
+            spki_sha256,
+            dacme_attestations.iter().map(|att| att.digest()),
+            shortlived,
+            spki_der,
+        ),
+        SystemPrimitivePayload::RevokeCert {
+            serial_be,
+            reason_code,
+            revocation_utc,
+        } => {
+            sha3::Digest::update(&mut h, [0x08]);
+            hash_bytes(&mut h, serial_be);
+            sha3::Digest::update(&mut h, [*reason_code]);
+            hash_str(&mut h, revocation_utc);
+        }
+        SystemPrimitivePayload::RequestThresholdX509Cert {
+            profile,
+            uri_sans,
+            email_sans,
+            common_name,
+            dns_sans,
+            subject_pk,
+            dacme_attestations,
+            shortlived,
+        } => hash_x509_request(
+            &mut h,
+            profile,
+            uri_sans,
+            email_sans,
+            common_name,
+            dns_sans,
+            subject_pk,
+            dacme_attestations.iter().map(|att| att.digest()),
+            shortlived,
+        ),
+        SystemPrimitivePayload::RegisterL2Signer {
+            auth_pk,
+            kem_ek,
+            endpoint_hint,
+        } => {
+            sha3::Digest::update(&mut h, [0x15]);
+            sha3::Digest::update(&mut h, &**auth_pk);
+            hash_bytes(&mut h, kem_ek);
+            hash_str(&mut h, endpoint_hint);
+        }
+        SystemPrimitivePayload::ProposeCommitteeRotation {
+            consent,
+            key_slot,
+            target_members,
+            new_threshold,
+        } => {
+            sha3::Digest::update(&mut h, [0x16]);
+            if let Some(v) = consent {
+                sha3::Digest::update(&mut h, hash_ordered_threshold_value("RotationConsent", v));
+            }
+            sha3::Digest::update(&mut h, [key_slot.tag_byte()]);
+            sha3::Digest::update(&mut h, (*new_threshold as u64).to_be_bytes());
+            sha3::Digest::update(&mut h, (target_members.len() as u32).to_be_bytes());
+            for (id, acct) in target_members {
+                sha3::Digest::update(&mut h, id.to_be_bytes());
+                sha3::Digest::update(&mut h, acct.as_bytes());
+            }
+        }
+        SystemPrimitivePayload::SubmitReshareDealing {
+            rotation_id,
+            key_slot,
+            target_epoch,
+            dealer_id,
+            subshare_commitments,
+            ciphertext_digests,
+            deal_proof,
+        } => {
+            sha3::Digest::update(&mut h, [0x17]);
+            sha3::Digest::update(&mut h, rotation_id.as_slice());
+            sha3::Digest::update(&mut h, [key_slot.tag_byte()]);
+            sha3::Digest::update(&mut h, target_epoch.to_be_bytes());
+            sha3::Digest::update(&mut h, dealer_id.to_be_bytes());
+            sha3::Digest::update(&mut h, (subshare_commitments.len() as u32).to_be_bytes());
+            for (id, d) in subshare_commitments {
+                sha3::Digest::update(&mut h, id.to_be_bytes());
+                sha3::Digest::update(&mut h, &**d);
+            }
+            sha3::Digest::update(&mut h, (ciphertext_digests.len() as u32).to_be_bytes());
+            for (id, d) in ciphertext_digests {
+                sha3::Digest::update(&mut h, id.to_be_bytes());
+                sha3::Digest::update(&mut h, &**d);
+            }
+            hash_bytes(&mut h, deal_proof);
+        }
+        SystemPrimitivePayload::FileReshareComplaint {
+            rotation_id,
+            key_slot,
+            target_epoch,
+            dealer_id,
+            receiver_id,
+        } => {
+            sha3::Digest::update(&mut h, [0x18]);
+            sha3::Digest::update(&mut h, rotation_id.as_slice());
+            sha3::Digest::update(&mut h, [key_slot.tag_byte()]);
+            sha3::Digest::update(&mut h, target_epoch.to_be_bytes());
+            sha3::Digest::update(&mut h, dealer_id.to_be_bytes());
+            sha3::Digest::update(&mut h, receiver_id.to_be_bytes());
+        }
+        SystemPrimitivePayload::RespondReshareComplaint {
+            rotation_id,
+            key_slot,
+            target_epoch,
+            receiver_id,
+            kem_seed_m,
+            ciphertext_bytes,
+        } => {
+            sha3::Digest::update(&mut h, [0x19]);
+            sha3::Digest::update(&mut h, rotation_id.as_slice());
+            sha3::Digest::update(&mut h, [key_slot.tag_byte()]);
+            sha3::Digest::update(&mut h, target_epoch.to_be_bytes());
+            sha3::Digest::update(&mut h, receiver_id.to_be_bytes());
+            sha3::Digest::update(&mut h, &**kem_seed_m);
+            hash_bytes(&mut h, ciphertext_bytes);
+        }
+        SystemPrimitivePayload::AdvanceResharePhase {
+            rotation_id,
+            key_slot,
+        } => {
+            sha3::Digest::update(&mut h, [0x1A]);
+            sha3::Digest::update(&mut h, rotation_id.as_slice());
+            sha3::Digest::update(&mut h, [key_slot.tag_byte()]);
+        }
+        SystemPrimitivePayload::CommitResharedEpoch {
+            rotation_id,
+            key_slot,
+            target_epoch,
+            receiver_id,
+            new_share_commitment,
+            acc_proof,
+        } => {
+            sha3::Digest::update(&mut h, [0x1B]);
+            sha3::Digest::update(&mut h, rotation_id.as_slice());
+            sha3::Digest::update(&mut h, [key_slot.tag_byte()]);
+            sha3::Digest::update(&mut h, target_epoch.to_be_bytes());
+            sha3::Digest::update(&mut h, receiver_id.to_be_bytes());
+            sha3::Digest::update(&mut h, &**new_share_commitment);
+            hash_bytes(&mut h, acc_proof);
+        }
+        SystemPrimitivePayload::ActivateResharedEpoch {
+            rotation_id,
+            key_slot,
+            target_epoch,
+            test_msg_sig,
+        } => {
+            sha3::Digest::update(&mut h, [0x1C]);
+            sha3::Digest::update(&mut h, rotation_id.as_slice());
+            sha3::Digest::update(&mut h, [key_slot.tag_byte()]);
+            sha3::Digest::update(&mut h, target_epoch.to_be_bytes());
+            hash_bytes(&mut h, test_msg_sig);
+        }
+        SystemPrimitivePayload::SubmitSigningFraudProof {
+            key_slot,
+            bundle_id,
+            slot_idx,
+            culprit_account,
+            evidence,
+        } => {
+            sha3::Digest::update(&mut h, [0x1D]);
+            sha3::Digest::update(&mut h, [key_slot.tag_byte()]);
+            sha3::Digest::update(&mut h, bundle_id.to_be_bytes());
+            sha3::Digest::update(&mut h, slot_idx.to_be_bytes());
+            sha3::Digest::update(&mut h, culprit_account.as_bytes());
+            hash_bytes(&mut h, evidence);
+        }
+        SystemPrimitivePayload::OpenSigningDispute {
+            key_slot,
+            bundle_id,
+            slot_idx,
+            signer_set,
+            tbs_der,
+            w1_encoded,
+            nonce_commitments,
+            signed_bundles,
+        } => {
+            sha3::Digest::update(&mut h, [0x1E]);
+            sha3::Digest::update(&mut h, [key_slot.tag_byte()]);
+            sha3::Digest::update(&mut h, bundle_id.to_be_bytes());
+            sha3::Digest::update(&mut h, slot_idx.to_be_bytes());
+            sha3::Digest::update(&mut h, (signer_set.len() as u64).to_be_bytes());
+            for id in signer_set {
+                sha3::Digest::update(&mut h, id.to_be_bytes());
+            }
+            hash_bytes(&mut h, tbs_der);
+            hash_bytes(&mut h, w1_encoded);
+            sha3::Digest::update(&mut h, (nonce_commitments.len() as u64).to_be_bytes());
+            for (id, com) in nonce_commitments {
+                sha3::Digest::update(&mut h, id.to_be_bytes());
+                sha3::Digest::update(&mut h, &**com);
+            }
+            sha3::Digest::update(&mut h, (signed_bundles.len() as u64).to_be_bytes());
+            for b in signed_bundles {
+                sha3::Digest::update(&mut h, b.canonical_digest());
+                hash_bytes(&mut h, &b.replica_cose_sign1);
+            }
+        }
+        SystemPrimitivePayload::RespondSigningDispute {
+            key_slot,
+            bundle_id,
+            slot_idx,
+            node_id,
+            pairwise_opening,
+            sign_dispute_proof,
+        } => {
+            sha3::Digest::update(&mut h, [0x1F]);
+            sha3::Digest::update(&mut h, [key_slot.tag_byte()]);
+            sha3::Digest::update(&mut h, bundle_id.to_be_bytes());
+            sha3::Digest::update(&mut h, slot_idx.to_be_bytes());
+            sha3::Digest::update(&mut h, node_id.to_be_bytes());
+            sha3::Digest::update(&mut h, pairwise_opening.canonical_digest());
+            hash_bytes(&mut h, &pairwise_opening.replica_cose_sign1);
+            hash_bytes(&mut h, sign_dispute_proof);
+        }
+        SystemPrimitivePayload::FinalizeSigningDispute {
+            key_slot,
+            bundle_id,
+            slot_idx,
+        } => {
+            sha3::Digest::update(&mut h, [0x20]);
+            sha3::Digest::update(&mut h, [key_slot.tag_byte()]);
+            sha3::Digest::update(&mut h, bundle_id.to_be_bytes());
+            sha3::Digest::update(&mut h, slot_idx.to_be_bytes());
+        }
+        SystemPrimitivePayload::SubmitBeaconSeed {
+            beacon_round,
+            ciphertext,
+        } => {
+            sha3::Digest::update(&mut h, [0x24]);
+            sha3::Digest::update(&mut h, beacon_round.to_be_bytes());
+            sha3::Digest::update(&mut h, [ciphertext.version]);
+            hash_str(&mut h, &ciphertext.canister_scope);
+            hash_str(&mut h, &ciphertext.identity);
+            hash_bytes(&mut h, &ciphertext.kem_packed);
+            hash_bytes(&mut h, &ciphertext.encrypted_payload);
+            sha3::Digest::update(&mut h, *ciphertext.aead_tag);
+        }
+        SystemPrimitivePayload::ReplenishVetKdPerturbationPool {
+            epoch,
+            new_capacity,
+            new_share_commitments,
+            votes,
+        } => {
+            sha3::Digest::update(&mut h, [0x25]);
+            sha3::Digest::update(&mut h, epoch.to_be_bytes());
+            sha3::Digest::update(&mut h, new_capacity.to_be_bytes());
+            sha3::Digest::update(&mut h, (new_share_commitments.len() as u32).to_be_bytes());
+            for (&nid, com) in new_share_commitments {
+                sha3::Digest::update(&mut h, nid.to_be_bytes());
+                sha3::Digest::update(&mut h, &**com);
+            }
+            sha3::Digest::update(&mut h, (votes.len() as u32).to_be_bytes());
+            for (&nid, sig) in votes {
+                sha3::Digest::update(&mut h, nid.to_be_bytes());
+                hash_bytes(&mut h, sig);
+            }
+        }
+        SystemPrimitivePayload::ChallengeDeliveredVetKd { delivery_anchor } => {
+            sha3::Digest::update(&mut h, [0x26]);
+            sha3::Digest::update(&mut h, &**delivery_anchor);
+        }
+        SystemPrimitivePayload::SubmitVetKdDisputeProof {
+            delivery_anchor,
+            share_input,
+            contribution,
+        } => {
+            sha3::Digest::update(&mut h, [0x27]);
+            sha3::Digest::update(&mut h, &**delivery_anchor);
+            sha3::Digest::update(
+                &mut h,
+                hash_ordered_threshold_value("VetKdShareInput", share_input),
+            );
+            hash_ordered_cbor(&mut h, contribution);
+        }
+        SystemPrimitivePayload::FinalizeVetKdChallenge {
+            delivery_anchor,
+            refund_proof,
+        } => {
+            sha3::Digest::update(&mut h, [0x28]);
+            sha3::Digest::update(&mut h, &**delivery_anchor);
+            if let Some(rp) = refund_proof {
+                sha3::Digest::update(&mut h, [1u8]);
+                hash_ordered_cbor(&mut h, rp);
+            } else {
+                sha3::Digest::update(&mut h, [0u8]);
+            }
+        }
+        SystemPrimitivePayload::AnchorTimestampDigest { digest } => {
+            sha3::Digest::update(&mut h, [0x29]);
+            sha3::Digest::update(&mut h, &**digest);
+        }
     }
+    sha3::Digest::finalize(h).into()
 }
 
 const PASSKEY_COSE49_CTX: &[u8] = b"webauthn-cose-49-mldsa65-rfc9964";
@@ -3253,6 +3445,116 @@ pub const MAX_P2P_SIGN_ATTEMPTS: usize = 12;
 /// partial-holder bundles.
 const MAX_CACHED_PRESIG_BUNDLES: usize = 12;
 
+/// Derived reward index. Only the account map is serialized. Restrict mutable
+/// access so direct genesis edits, speculative commits and undo all update it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IndexedAccounts {
+    entries: BTreeMap<AccountId, AccountState>,
+    active_stakers: BTreeSet<AccountId>,
+}
+
+type AccountDelta = crate::mtc_plants::OverlayMapDelta<AccountId, AccountState>;
+
+impl IndexedAccounts {
+    fn reindex(active: &mut BTreeSet<AccountId>, id: AccountId, account: Option<&AccountState>) {
+        if account.is_some_and(|a| {
+            crate::rewards::validator_weight(a) > 0 || crate::rewards::signer_weight(a) > 0
+        }) {
+            active.insert(id);
+        } else {
+            active.remove(&id);
+        }
+    }
+
+    fn insert(&mut self, id: AccountId, value: AccountState) -> Option<AccountState> {
+        Self::reindex(&mut self.active_stakers, id, Some(&value));
+        self.entries.insert(id, value)
+    }
+
+    fn remove(&mut self, id: &AccountId) -> Option<AccountState> {
+        self.active_stakers.remove(id);
+        self.entries.remove(id)
+    }
+
+    pub fn get_mut(&mut self, id: &AccountId) -> Option<AccountEdit<'_>> {
+        Some(AccountEdit {
+            id: *id,
+            account: self.entries.get_mut(id)?,
+            active: &mut self.active_stakers,
+        })
+    }
+
+    fn apply(&mut self, delta: AccountDelta) {
+        for (&id, value) in delta.changes() {
+            Self::reindex(&mut self.active_stakers, id, value);
+        }
+        delta.apply(&mut self.entries);
+    }
+
+    fn apply_reversible(&mut self, delta: AccountDelta) -> AccountDelta {
+        for (&id, value) in delta.changes() {
+            Self::reindex(&mut self.active_stakers, id, value);
+        }
+        delta.apply_reversible(&mut self.entries)
+    }
+
+    pub(crate) fn active_len(&self) -> usize {
+        self.active_stakers.len()
+    }
+    pub(crate) fn stakers(&self) -> impl Iterator<Item = &AccountState> {
+        self.active_stakers.iter().map(|id| &self.entries[id])
+    }
+}
+
+impl FromIterator<(AccountId, AccountState)> for IndexedAccounts {
+    fn from_iter<I: IntoIterator<Item = (AccountId, AccountState)>>(accounts: I) -> Self {
+        let mut result = Self::default();
+        for (id, value) in accounts {
+            result.insert(id, value);
+        }
+        result
+    }
+}
+
+impl std::ops::Deref for IndexedAccounts {
+    type Target = BTreeMap<AccountId, AccountState>;
+    fn deref(&self) -> &Self::Target {
+        &self.entries
+    }
+}
+
+impl MapRead<AccountId, AccountState> for IndexedAccounts {
+    fn map_get<Q: Ord + ?Sized>(&self, key: &Q) -> Option<&AccountState>
+    where
+        AccountId: std::borrow::Borrow<Q>,
+    {
+        self.entries.get(key)
+    }
+}
+
+pub struct AccountEdit<'a> {
+    id: AccountId,
+    account: &'a mut AccountState,
+    active: &'a mut BTreeSet<AccountId>,
+}
+
+impl std::ops::Deref for AccountEdit<'_> {
+    type Target = AccountState;
+    fn deref(&self) -> &Self::Target {
+        self.account
+    }
+}
+impl std::ops::DerefMut for AccountEdit<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.account
+    }
+}
+impl Drop for AccountEdit<'_> {
+    fn drop(&mut self) {
+        IndexedAccounts::reindex(self.active, self.id, Some(self.account));
+    }
+}
+
 pub struct QuantumTrustChain {
     pub chain_id: String,
     pub height: u64,
@@ -3273,7 +3575,7 @@ pub struct QuantumTrustChain {
     pub emission_ema: EmissionEmaState,
     /// On-chain Passkey-signed validator `r_reserve` votes (`validator_account -> uQTN/Gas`).
     pub reserve_rate_votes: BTreeMap<AccountId, u64>,
-    pub accounts: BTreeMap<AccountId, PasskeyAccountState>,
+    pub accounts: IndexedAccounts,
     pub signer_pool_account: AccountId,
     pub archive_pool_account: AccountId,
     /// On-chain Compliance Audit Treasury funded by 7% of block emission (hard cap `<= 10%`).
@@ -3393,7 +3695,7 @@ impl QuantumTrustChain {
         let archive_pool_account = AccountId::ARCHIVE_POOL;
         let treasury_pool_account = AccountId::TREASURY_POOL;
         let insurance_pool_account = AccountId::INSURANCE_POOL;
-        let mut accounts = BTreeMap::new();
+        let mut accounts = IndexedAccounts::default();
         for sys_acct in [
             validator_pool_account,
             signer_pool_account,
@@ -4021,7 +4323,7 @@ impl QuantumTrustChain {
         account_id: AccountId,
         is_l2_signer: bool,
     ) -> Result<(), String> {
-        let acct = self
+        let mut acct = self
             .accounts
             .get_mut(&account_id)
             .ok_or("unknown account")?;
@@ -4484,7 +4786,8 @@ impl QuantumTrustChain {
             .cumulative_gas_minted
             .checked_add(add_gas)
             .ok_or("faucet cumulative gas overflow")?;
-        if let Some(acct) = self.accounts.get_mut(&account_id) {
+        if self.accounts.contains_key(&account_id) {
+            let mut acct = self.accounts.get_mut(&account_id).unwrap();
             let new_bond = acct
                 .locked_bond_uqtn
                 .checked_add(add_bond_uqtn)
@@ -5672,7 +5975,7 @@ impl QuantumTrustChain {
         let accounts_delta = staged_accounts.detach();
         let rewards_delta = staged_rewards.detach();
         let beacon_entries_delta = staged_beacon_entries.detach();
-        accounts_delta.apply(&mut self.accounts);
+        self.accounts.apply(accounts_delta);
         beacon_entries_delta.apply(&mut self.beacon_entries);
         self.gas_rate = staged_gas_rate;
         self.emission_ema = staged_ema;
@@ -6325,11 +6628,11 @@ impl QuantumTrustChain {
             .cumulative_slashed_uqtn
             .checked_add(slash_uqtn)
             .ok_or("cumulative slash overflow")?;
-        if let Some(a) = self.accounts.get_mut(&validator_account) {
+        if let Some(mut a) = self.accounts.get_mut(&validator_account) {
             a.locked_bond_uqtn = new_bond;
             a.unbonding_uqtn = new_unbonding;
         }
-        if let Some(a) = self.accounts.get_mut(&self.insurance_pool_account) {
+        if let Some(mut a) = self.accounts.get_mut(&self.insurance_pool_account) {
             a.liquid_uqtn = new_insurance;
         }
         self.total_liquid_and_locked_supply_uqtn = new_supply;
@@ -6340,7 +6643,7 @@ impl QuantumTrustChain {
 
     /// Total actively staked `QTN` (self-bonded + delegated) securing the PoS-BFT network.
     pub fn total_active_stake_uqtn(&self) -> u64 {
-        self.accounts.values().fold(0u64, |acc, a| {
+        self.accounts.stakers().fold(0u64, |acc, a| {
             acc.saturating_add(a.locked_bond_uqtn)
                 .saturating_add(a.delegated_uqtn)
         })
@@ -13486,7 +13789,7 @@ impl QuantumTrustChain {
         if let Some(undo_slot) = stage4_undo_out.as_deref_mut() {
             let (pending_mtc, smt_undo) = smt_delta.apply_reversible(&mut self.cert_registry)?;
             tx_dirty.mtc_entries.extend(pending_mtc);
-            let accounts_undo = accounts_delta.apply_reversible(&mut self.accounts);
+            let accounts_undo = self.accounts.apply_reversible(accounts_delta);
             let delegations_undo = delegations_delta.apply_reversible(&mut self.delegations);
             let cert_owners_undo = cert_owners_delta.apply_reversible(&mut self.cert_owners);
             let identities_undo = identities_delta.apply_reversible(&mut self.identity_registry);
@@ -13595,7 +13898,7 @@ impl QuantumTrustChain {
         } else {
             let pending_mtc = smt_delta.apply(&mut self.cert_registry)?;
             tx_dirty.mtc_entries.extend(pending_mtc);
-            accounts_delta.apply(&mut self.accounts);
+            self.accounts.apply(accounts_delta);
             delegations_delta.apply(&mut self.delegations);
             cert_owners_delta.apply(&mut self.cert_owners);
             identities_delta.apply(&mut self.identity_registry);
@@ -14353,7 +14656,7 @@ pub struct ChainAuthSnapshot {
 impl ChainAuthSnapshot {
     pub fn from_chain(chain: &QuantumTrustChain) -> Self {
         let mut accounts = rpds::RedBlackTreeMapSync::new_sync();
-        for (id, acct) in &chain.accounts {
+        for (id, acct) in chain.accounts.iter() {
             accounts.insert_mut(*id, Arc::new(acct.clone()));
         }
         Self {
@@ -14711,7 +15014,7 @@ struct Stage4OverlayUndo {
 impl Stage4OverlayUndo {
     fn rollback(self, c: &mut QuantumTrustChain) -> Result<(), String> {
         let smt_res = self.smt_undo.rollback(&mut c.cert_registry);
-        self.accounts_undo.apply(&mut c.accounts);
+        c.accounts.apply(self.accounts_undo);
         self.delegations_undo.apply(&mut c.delegations);
         self.cert_owners_undo.apply(&mut c.cert_owners);
         self.identities_undo.apply(&mut c.identity_registry);
@@ -15273,5 +15576,422 @@ impl PresigCoordinator<'_> {
             "THRESHOLD_SIGN_EXHAUSTED: no accepted slot after {} pre-signature bundles{}",
             tried, detail
         ))
+    }
+}
+
+#[test]
+fn block_rewards_index_tracks_edits_and_undo_with_100k_accounts() {
+    use std::{hint::black_box, time::Instant};
+    let template = PasskeyAccountState {
+        account_id: AccountId::from_u128(1 << 40),
+        credentials: BTreeMap::new(),
+        pq_lock: true,
+        key_epoch: 1,
+        tx_nonce: 0,
+        locked_bond_uqtn: 0,
+        delegated_uqtn: 0,
+        unbonding_uqtn: 0,
+        unbond_unlock_height: 0,
+        liquid_uqtn: 0,
+        minted_gas: 0,
+        received_gas: 0,
+        guardian_account: None,
+        is_l2_signer: false,
+        randao_nonce: 0,
+        randao_commit: ByteArray::new([0u8; 32]),
+        unbond_unlock_unix_ms: 0,
+    };
+    let mut accounts: IndexedAccounts = (0..100_000u128)
+        .map(|i| {
+            let id = AccountId::from_u128((1 << 40) + i);
+            (
+                id,
+                AccountState {
+                    account_id: id,
+                    ..template.clone()
+                },
+            )
+        })
+        .collect();
+    let id = template.account_id;
+    accounts.get_mut(&id).unwrap().locked_bond_uqtn = 42;
+    accounts.get_mut(&id).unwrap().is_l2_signer = true;
+    assert_eq!(accounts.active_len(), 1);
+    let mut overlay = OverlayMap::new(&accounts);
+    overlay.get_mut(&id).unwrap().locked_bond_uqtn = 0;
+    let undo = accounts.apply_reversible(overlay.detach());
+    assert_eq!(accounts.active_len(), 0);
+    accounts.apply(undo);
+    assert_eq!(accounts.active_len(), 1);
+    let t = Instant::now();
+    for _ in 0..10 {
+        assert_eq!(
+            black_box(
+                accounts
+                    .values()
+                    .map(crate::rewards::validator_weight)
+                    .sum::<u64>()
+            ),
+            42
+        );
+        assert_eq!(
+            black_box(
+                accounts
+                    .values()
+                    .map(crate::rewards::signer_weight)
+                    .sum::<u64>()
+            ),
+            42
+        );
+    }
+    let scan = t.elapsed() / 10;
+    let base = crate::rewards::StakingRewardLedger::default();
+    let t = Instant::now();
+    for _ in 0..1000 {
+        let mut rewards = crate::mtc_plants::RewardLedgerOverlay::new(&base);
+        let touched = rewards
+            .distribute_block_tracking(&accounts, 35, 40)
+            .unwrap();
+        assert!(touched.contains(&id));
+    }
+    eprintln!(
+        "100k accounts / 1 staker: two scans {scan:?}, indexed distribution {:?}",
+        t.elapsed() / 1000
+    );
+}
+
+#[test]
+fn block_canonical_transaction_ids_cover_all_payloads() {
+    use SystemPrimitivePayload as P;
+    let id = AccountId::from_u128(1 << 40);
+    let hash = ByteArray::new([3; 32]);
+    let cred = PasskeyCredential {
+        cred_id: "fixture".into(),
+        alg: CosePasskeyAlg::MlDsa65PostQuantum,
+        public_key_bytes: vec![5; PK_BYTES].into(),
+    };
+    let tpk = PqTransportPublicKey {
+        rho_tpk: hash,
+        b_tpk_packed: vec![7; 128].into(),
+    };
+    let ct = PqVetKdCiphertext {
+        version: 1,
+        canister_scope: "scope".into(),
+        identity: "id".into(),
+        kem_packed: vec![1].into(),
+        encrypted_payload: vec![2].into(),
+        aead_tag: ByteArray::new([3; 16]),
+    };
+    let att = DAcmeReplicaAttestation {
+        validator_id: 1,
+        domain: "example.test".into(),
+        caa_authorized: true,
+        challenge_verified: true,
+        spki_sha256: hash,
+        signature: vec![5; 3309].into(),
+        issued_at_height: 2,
+        expires_at_height: 8,
+        requester_account: Some(id),
+        nonce: 4,
+        caa_checked_unix_secs: 1000,
+    };
+    let fixtures = vec![
+        P::RotateOrAddPasskey {
+            new_cred: cred.clone(),
+            enable_pq_lock: true,
+        },
+        P::RevokePasskey {
+            cred_id: "example.test".into(),
+        },
+        P::SetGuardianRecovery {
+            guardian_account: Some(id),
+        },
+        P::RegisterAccount {
+            new_account_id: id,
+            initial_cred: cred.clone(),
+            derivation_nonce: 42,
+            initial_pop: vec![1, 2, 3].into(),
+            pq_lock: true,
+            initial_bond_uqtn: 42,
+            initial_liquid_uqtn: 42,
+        },
+        P::TransferQtn {
+            to: id,
+            amount_uqtn: 42,
+        },
+        P::BondStake { amount_uqtn: 42 },
+        P::BurnQtnForGas {
+            recipient: id,
+            gas_amount: 42,
+            max_burn_uqtn: 42,
+        },
+        P::TransferGas { to: id, amount: 42 },
+        P::DelegateStake {
+            validator_account: id,
+            amount_uqtn: 42,
+        },
+        P::UndelegateStake {
+            validator_account: id,
+            amount_uqtn: 42,
+        },
+        P::SetReserveGasRateVote {
+            reserve_rate_uqtn: 42,
+        },
+        P::InitiateUnbond { amount_uqtn: 42 },
+        P::ClaimUnbonded,
+        P::ClaimStakingRewards,
+        P::CallAppVaultDerive {
+            identity_suffix: "example.test".into(),
+            ciphertext: ct.clone(),
+            tpk: tpk.clone(),
+        },
+        P::CallTimelockDerive {
+            unlock_height: 42,
+            ciphertext: ct.clone(),
+            tpk: tpk.clone(),
+        },
+        P::DeriveVetKdIdentityKey {
+            scope: VetKdIdentityScope::AccountPrivate { owner: id },
+            sub_identity: "example.test".into(),
+            tpk: tpk.clone(),
+            dacme_attestations: vec![att.clone()],
+        },
+        P::RegisterMtcCert {
+            root_track: RootTrack::PublicCqrpCompliant,
+            identity_uri: "example.test".into(),
+            spki_sha256: hash,
+            dacme_attestations: vec![att.clone()],
+            shortlived: true,
+            spki_der: Some(vec![1, 2, 3].into()),
+        },
+        P::RevokeCert {
+            serial_be: vec![1, 2, 3].into(),
+            reason_code: 42,
+            revocation_utc: "example.test".into(),
+        },
+        P::RequestThresholdX509Cert {
+            profile: crate::x509::CertProfile::EndEntityTlsServer,
+            uri_sans: vec!["test".into()],
+            email_sans: vec!["test".into()],
+            common_name: "example.test".into(),
+            dns_sans: vec!["test".into()],
+            subject_pk: ByteArray::new([2; PK_BYTES]),
+            dacme_attestations: vec![att.clone()],
+            shortlived: true,
+        },
+        P::RegisterL2Signer {
+            auth_pk: ByteArray::new([2; PK_BYTES]),
+            kem_ek: vec![1, 2, 3].into(),
+            endpoint_hint: "example.test".into(),
+        },
+        P::ProposeCommitteeRotation {
+            consent: Default::default(),
+            key_slot: ThresholdKeySlot::Ica,
+            target_members: Default::default(),
+            new_threshold: 42,
+        },
+        P::SubmitReshareDealing {
+            rotation_id: hash,
+            key_slot: ThresholdKeySlot::Ica,
+            target_epoch: 42,
+            dealer_id: 42,
+            subshare_commitments: Default::default(),
+            ciphertext_digests: Default::default(),
+            deal_proof: vec![1, 2, 3].into(),
+        },
+        P::FileReshareComplaint {
+            rotation_id: hash,
+            key_slot: ThresholdKeySlot::Ica,
+            target_epoch: 42,
+            dealer_id: 42,
+            receiver_id: 42,
+        },
+        P::RespondReshareComplaint {
+            rotation_id: hash,
+            key_slot: ThresholdKeySlot::Ica,
+            target_epoch: 42,
+            receiver_id: 42,
+            kem_seed_m: hash,
+            ciphertext_bytes: vec![1, 2, 3].into(),
+        },
+        P::AdvanceResharePhase {
+            rotation_id: hash,
+            key_slot: ThresholdKeySlot::Ica,
+        },
+        P::CommitResharedEpoch {
+            rotation_id: hash,
+            key_slot: ThresholdKeySlot::Ica,
+            target_epoch: 42,
+            receiver_id: 42,
+            new_share_commitment: hash,
+            acc_proof: vec![1, 2, 3].into(),
+        },
+        P::ActivateResharedEpoch {
+            rotation_id: hash,
+            key_slot: ThresholdKeySlot::Ica,
+            target_epoch: 42,
+            test_msg_sig: vec![1, 2, 3].into(),
+        },
+        P::SubmitSigningFraudProof {
+            key_slot: ThresholdKeySlot::Ica,
+            bundle_id: 42,
+            slot_idx: 42,
+            culprit_account: id,
+            evidence: vec![1, 2, 3].into(),
+        },
+        P::OpenSigningDispute {
+            key_slot: ThresholdKeySlot::Ica,
+            bundle_id: 42,
+            slot_idx: 42,
+            signer_set: Default::default(),
+            tbs_der: vec![1, 2, 3].into(),
+            w1_encoded: vec![1, 2, 3].into(),
+            nonce_commitments: Default::default(),
+            signed_bundles: Default::default(),
+        },
+        P::RespondSigningDispute {
+            key_slot: ThresholdKeySlot::Ica,
+            bundle_id: 42,
+            slot_idx: 42,
+            node_id: 42,
+            pairwise_opening: WirePairwiseMaskOpening {
+                node_id: 1,
+                bundle_id: 2,
+                slot_idx: 3,
+                pairwise_z: Default::default(),
+                replica_cose_sign1: vec![4].into(),
+            },
+            sign_dispute_proof: vec![1, 2, 3].into(),
+        },
+        P::ReportThresholdFraud {
+            header_evidence: vec![1, 2, 3].into(),
+        },
+        P::AuthorizeThresholdFee {
+            order_digest: hash,
+            max_gas: 42,
+            valid_until: 42,
+        },
+        P::FinalizeSigningDispute {
+            key_slot: ThresholdKeySlot::Ica,
+            bundle_id: 42,
+            slot_idx: 42,
+        },
+        P::SubmitBeaconSeed {
+            beacon_round: 42,
+            ciphertext: ct.clone(),
+        },
+        P::ReplenishVetKdPerturbationPool {
+            epoch: 42,
+            new_capacity: 42,
+            new_share_commitments: Default::default(),
+            votes: Default::default(),
+        },
+        P::ChallengeDeliveredVetKd {
+            delivery_anchor: hash,
+        },
+        P::SubmitVetKdDisputeProof {
+            delivery_anchor: hash,
+            share_input: crate::pq_vetkd::protocol::ShareInput {
+                context: hash,
+                scope: "scope".into(),
+                identity: "id".into(),
+                tpk: tpk.clone(),
+            },
+            contribution: crate::pq_vetkd::protocol::Contribution {
+                node: 1,
+                output: crate::pq_vetkd::AggregatedEncryptedVetKdShare {
+                    u_sum_packed: ByteBuf::new(),
+                    v_sum_packed: ByteBuf::new(),
+                    share_count: 1,
+                },
+                commitments: vec![hash],
+                proof: vec![2].into(),
+                signature: vec![3].into(),
+                anchor_opening: crate::pq_vetkd::VetKdAnchorSlotOpeningV3 {
+                    yr_packed: ByteBuf::new(),
+                    zr_packed: ByteBuf::new(),
+                    epoch_pad_commitment: hash,
+                    slot_id: 1,
+                    perturb_commitment: hash,
+                    v_off_packed: ByteBuf::new(),
+                    slot_merkle_siblings: vec![],
+                    slot_index: 1,
+                    total_slots: 2,
+                    slots_root: hash,
+                },
+                delta_z_packed: ByteBuf::new(),
+            },
+        },
+        P::FinalizeVetKdChallenge {
+            delivery_anchor: hash,
+            refund_proof: Default::default(),
+        },
+        P::AnchorTimestampDigest { digest: hash },
+    ];
+    for payload in fixtures {
+        if let P::SubmitVetKdDisputeProof {
+            share_input,
+            contribution,
+            ..
+        } = &payload
+        {
+            assert_eq!(
+                hash_ordered_threshold_value("VetKdShareInput", share_input),
+                *share_input.digest().unwrap()
+            );
+            assert_eq!(
+                cbor2::to_vec(contribution).unwrap(),
+                cbor2::to_canonical_vec(contribution).unwrap()
+            );
+            let refund = VetKdInvalidDeliveryProof {
+                share_input: share_input.clone(),
+                delivered_aggregate: contribution.output.clone(),
+                tsk_cbor: vec![9].into(),
+            };
+            assert_eq!(
+                cbor2::to_vec(&refund).unwrap(),
+                cbor2::to_canonical_vec(&refund).unwrap()
+            );
+        }
+        let tx = SignedPasskeyTx {
+            chain_id: "test".into(),
+            sender: id,
+            cred_id: "cred".into(),
+            nonce: 9,
+            payload,
+            signature: vec![6; 3309].into(),
+        };
+        let (entry, _) = tx.split_witness();
+        assert_eq!(entry.tx_id(), tx.signing_digest());
+        assert_eq!(
+            entry.tx_id(),
+            entry.into_witness_free_tx().unwrap().signing_digest()
+        );
+    }
+    let consent = crate::threshold::RotationConsent {
+        transport: BTreeMap::from([(256, vec![7].into()), (24, vec![8].into())]),
+        pairs: BTreeMap::from([((1, 256), hash), ((24, 1), hash)]),
+        reserve_digest: hash,
+        old_votes: Default::default(),
+        joining_votes: Default::default(),
+        pair_versions: BTreeMap::from([((1, 256), 10), ((24, 1), 12)]),
+    };
+    assert_eq!(
+        hash_ordered_threshold_value("RotationConsent", &consent),
+        qtn_zk::threshold::hash("RotationConsent", &consent).unwrap()
+    );
+    for profile in [
+        crate::x509::CertProfile::RootCa { path_len: 2 },
+        crate::x509::CertProfile::IntermediateCa { path_len: 3 },
+        crate::x509::CertProfile::EndEntityTlsServer,
+        crate::x509::CertProfile::EndEntityTlsClient,
+        crate::x509::CertProfile::EndEntityMtlsDual,
+        crate::x509::CertProfile::EndEntitySmime,
+    ] {
+        let tuple = (profile, vec!["urn:test"], vec!["test@example.org"]);
+        assert_eq!(
+            cbor2::to_vec(&tuple).unwrap(),
+            cbor2::to_canonical_vec(&tuple).unwrap()
+        );
     }
 }

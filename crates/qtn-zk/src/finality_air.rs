@@ -29,7 +29,7 @@ use crate::stark_config::{
 use crate::threshold::strict_postcard;
 use cbor2::Cbor;
 use p3_air::{Air, AirBuilder, BaseAir, WindowAccess};
-use p3_field::{PrimeCharacteristicRing, PrimeField32};
+use p3_field::{Field, PackedValue, PrimeCharacteristicRing, PrimeField32};
 use p3_koala_bear::{default_koalabear_poseidon2_16, KoalaBear};
 use p3_matrix::dense::RowMajorMatrix;
 use p3_symmetric::Permutation;
@@ -132,7 +132,7 @@ fn split_slot_u64(slot: u64) -> [Val; 3] {
 pub struct WotsCheckpointSecretKey {
     pub validator_id: u32,
     pub checkpoint_slot: u64,
-    chains: Vec<[Val; 8]>,
+    chains: [[Val; 8]; WOTS_CHAINS],
 }
 
 impl Drop for WotsCheckpointSecretKey {
@@ -144,7 +144,6 @@ impl Drop for WotsCheckpointSecretKey {
                 *limb = Val::ZERO;
             }
         }
-        self.chains.clear();
     }
 }
 
@@ -256,10 +255,11 @@ impl ValidatorWotsEpochTree {
         let mut layers = vec![leaves];
         for _ in 0..slot_tree_depth {
             let prev = layers.last().unwrap();
-            let mut next = Vec::with_capacity(prev.len() / 2);
-            for pair in prev.chunks_exact(2) {
-                next.push(merkle_compress(pair[0], pair[1]));
-            }
+            let next = prev
+                .par_chunks_exact(2)
+                .with_min_len(32)
+                .map(|pair| merkle_compress(pair[0], pair[1]))
+                .collect();
             layers.push(next);
         }
         let wots_epoch_root = digest_to_bytes(&layers.last().unwrap()[0]);
@@ -339,6 +339,7 @@ fn shared_perm16() -> &'static p3_koala_bear::Poseidon2KoalaBear<16> {
 }
 
 /// Evaluates one tweaked WOTS-C hash step over `Poseidon2KoalaBear<16>`.
+#[cfg(test)]
 #[inline]
 fn wots_chain_step(
     val: [Val; 8],
@@ -359,6 +360,51 @@ fn wots_chain_step(
     state[13] = Val::new(((chain_idx as u32) << 8) | (step_idx as u32));
     perm.permute_mut(&mut state);
     state[0..8].try_into().unwrap()
+}
+
+/// Run independent chains in the native KoalaBear packing. A lane advances
+/// only inside its requested half-open step range (signing or verification).
+fn advance_chains(
+    chains: &mut [[Val; 8]; WOTS_CHAINS],
+    validator_id: u32,
+    slot: u64,
+    starts: &[u8; WOTS_CHAINS],
+    ends: &[u8; WOTS_CHAINS],
+) {
+    type Packed = <Val as Field>::Packing;
+    const { assert!(WOTS_CHAINS.is_multiple_of(Packed::WIDTH)) }
+    let perm = shared_perm16();
+    let limbs = split_slot_u64(slot);
+    for (group, chunk) in chains
+        .as_chunks_mut::<{ Packed::WIDTH }>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
+        let base = group * Packed::WIDTH;
+        let mut current: [Packed; 8] = Packed::pack_columns(chunk);
+        for step in 0..WOTS_MAX_STEP {
+            let mut state = [Packed::ZERO; P2_WIDTH];
+            state[..8].copy_from_slice(&current);
+            state[8] = Val::new(DOMAIN_WOTS_STEP).into();
+            state[9] = Val::new(validator_id).into();
+            for i in 0..3 {
+                state[10 + i] = limbs[i].into();
+            }
+            state[13] =
+                Packed::from_fn(|lane| Val::new((((base + lane) as u32) << 8) | step as u32));
+            perm.permute_mut(&mut state);
+            let mask = Packed::from_fn(|lane| {
+                Val::from_bool(starts[base + lane] <= step && step < ends[base + lane])
+            });
+            for i in 0..8 {
+                current[i] += mask * (state[i] - current[i]);
+            }
+        }
+        for (lane, digest) in chunk.iter_mut().enumerate() {
+            *digest = core::array::from_fn(|i| current[i].as_slice()[lane]);
+        }
+    }
 }
 
 fn wots_pk_from_endpoints(
@@ -392,28 +438,30 @@ pub fn wots_keygen_from_seed(
     validator_id: u32,
     checkpoint_slot: u64,
 ) -> (WotsCheckpointSecretKey, WotsCheckpointPublicKey) {
-    let mut chains = Vec::with_capacity(WOTS_CHAINS);
-    let mut endpoints = Vec::with_capacity(WOTS_CHAINS);
-    for k in 0..WOTS_CHAINS {
-        let mut h = Sha3_256::new();
-        h.update(b"QTN-WOTS-SEED-V3-KB|");
-        h.update(seed);
-        h.update(validator_id.to_be_bytes());
-        h.update(checkpoint_slot.to_be_bytes());
+    let mut prefix = Sha3_256::new();
+    prefix.update(b"QTN-WOTS-SEED-V3-KB|");
+    prefix.update(seed);
+    prefix.update(validator_id.to_be_bytes());
+    prefix.update(checkpoint_slot.to_be_bytes());
+    let chains = core::array::from_fn(|k| {
+        let mut h = prefix.clone();
         h.update((k as u32).to_be_bytes());
-        let raw: [u8; 32] = h.finalize().into();
-        let sk_k: [Val; 8] = core::array::from_fn(|m| {
-            let v = u32::from_le_bytes(raw[m * 4..(m + 1) * 4].try_into().unwrap())
-                % KoalaBear::ORDER_U32;
-            Val::new(v)
+        let mut raw: [u8; 32] = h.finalize().into();
+        let limbs = core::array::from_fn(|m| {
+            let v = u32::from_le_bytes(raw[m * 4..(m + 1) * 4].try_into().unwrap());
+            Val::new(v % KoalaBear::ORDER_U32)
         });
-        let mut cur = sk_k;
-        for step in 0..WOTS_MAX_STEP {
-            cur = wots_chain_step(cur, validator_id, checkpoint_slot, k, step);
-        }
-        chains.push(sk_k);
-        endpoints.push(cur);
-    }
+        raw.zeroize();
+        limbs
+    });
+    let mut endpoints = chains;
+    advance_chains(
+        &mut endpoints,
+        validator_id,
+        checkpoint_slot,
+        &[0; WOTS_CHAINS],
+        &[WOTS_MAX_STEP; WOTS_CHAINS],
+    );
     let pk_limbs = wots_pk_from_endpoints(validator_id, checkpoint_slot, &endpoints);
     (
         WotsCheckpointSecretKey {
@@ -488,14 +536,17 @@ pub fn verify_landmark_wots_share(
         return Err("LANDMARK_SHARE_INVALID_TARGET_SUM_SALT".into());
     }
     let slot = (share.epoch << slot_tree_depth) | (share.epoch_landmark_idx as u64);
-    let mut endpoints = Vec::with_capacity(WOTS_CHAINS);
-    for (k, &d) in digits.iter().enumerate() {
-        let mut cur = bytes_to_digest(&share.chain_elements[k])?;
-        for step in d..WOTS_MAX_STEP {
-            cur = wots_chain_step(cur, share.validator_id, slot, k, step);
-        }
-        endpoints.push(cur);
+    let mut endpoints = [[Val::ZERO; 8]; WOTS_CHAINS];
+    for (dst, raw) in endpoints.iter_mut().zip(&share.chain_elements) {
+        *dst = bytes_to_digest(raw)?;
     }
+    advance_chains(
+        &mut endpoints,
+        share.validator_id,
+        slot,
+        &digits,
+        &[WOTS_MAX_STEP; WOTS_CHAINS],
+    );
     let mut cur_hash = wots_pk_from_endpoints(share.validator_id, slot, &endpoints);
     let mut idx = share.epoch_landmark_idx;
     for sib_bytes in &share.slot_siblings {
@@ -591,14 +642,15 @@ pub fn wots_sign_checkpoint(
             sum, WOTS_TARGET_SUM
         ));
     }
-    let mut elements = Vec::with_capacity(WOTS_CHAINS);
-    for (k, &d) in digits.iter().enumerate() {
-        let mut cur = sk.chains[k];
-        for step in 0..d {
-            cur = wots_chain_step(cur, sk.validator_id, sk.checkpoint_slot, k, step);
-        }
-        elements.push(digest_to_bytes(&cur));
-    }
+    let mut chains = sk.chains;
+    advance_chains(
+        &mut chains,
+        sk.validator_id,
+        sk.checkpoint_slot,
+        &[0; WOTS_CHAINS],
+        &digits,
+    );
+    let elements = chains.iter().map(digest_to_bytes).collect();
     Ok(WotsCheckpointSignature {
         validator_id: sk.validator_id,
         chain_elements: elements,
@@ -1407,7 +1459,10 @@ fn generate_finality_trace_with_slot_siblings(
     sorted_sigs.sort_by_key(|(s, _)| s.validator_id);
     for w in sorted_sigs.windows(2) {
         if w[0].0.validator_id == w[1].0.validator_id {
-            return Err(format!("DUPLICATE_FINALITY_SIGNER: {}", w[0].0.validator_id));
+            return Err(format!(
+                "DUPLICATE_FINALITY_SIGNER: {}",
+                w[0].0.validator_id
+            ));
         }
     }
     let max_leaves = 1usize << stmt.tree_depth;
@@ -1447,182 +1502,191 @@ fn generate_finality_trace_with_slot_siblings(
     let mut p2_inputs = vec![[Val::ZERO; P2_WIDTH]; total_rows];
     let perm = default_koalabear_poseidon2_16();
 
-    let mut row_idx = 0usize;
-    let mut min_val_id = 0u32;
-    let mut signer_count = 0u32;
-
-    for (sig, slot_sibs) in sorted_sigs {
-        let vid = sig.validator_id;
-        let gap = vid
-            .checked_sub(min_val_id)
-            .ok_or("NON_MONOTONIC_VALIDATOR_ID")?;
-        if gap >= 256 {
-            return Err("VALIDATOR_GAP_EXCEEDS_255".into());
-        }
-
-        let mut sig_elems = Vec::with_capacity(WOTS_CHAINS);
-        for raw in &sig.chain_elements {
-            sig_elems.push(bytes_to_digest(raw)?);
-        }
-
-        // 1. S_VAL_HDR
-        let mut pk_sponge = [Val::ZERO; P2_WIDTH];
-        pk_sponge[0] = Val::new(DOMAIN_WOTS_PK);
-        pk_sponge[1] = Val::new(vid);
-        pk_sponge[2..5].copy_from_slice(&params.ckpt_slot_limbs);
-        {
-            let row =
-                &mut values[row_idx * FINALITY_TRACE_WIDTH..(row_idx + 1) * FINALITY_TRACE_WIDTH];
-            row[S_VAL_HDR] = Val::ONE;
-            row[COL_VAL_ID] = Val::new(vid);
-            row[COL_MIN_VAL_ID] = Val::new(min_val_id);
-            row[COL_SIGNER_COUNT] = Val::new(signer_count);
-            row[COL_GAP_D0] = Val::new(gap & 3);
-            row[COL_GAP_D1] = Val::new((gap >> 2) & 3);
-            row[COL_GAP_D2] = Val::new((gap >> 4) & 3);
-            row[COL_GAP_D3] = Val::new((gap >> 6) & 3);
-            p2_inputs[row_idx] = pk_sponge;
-            perm.permute_mut(&mut pk_sponge);
-            row_idx += 1;
-        }
-
-        // 2. 128 WOTS-C chains.
-        let mut step_acc = [Val::ZERO; NUM_RLC_CHALLENGES];
-        for k in 0..WOTS_CHAINS {
-            let rem_init = params.rem_steps[k];
-            let mut cur_val = sig_elems[k];
-            for rem in (1..=rem_init).rev() {
-                let step_idx = WOTS_MAX_STEP - rem;
-                let mut inp = [Val::ZERO; P2_WIDTH];
-                inp[0..8].copy_from_slice(&cur_val);
-                inp[8] = Val::new(DOMAIN_WOTS_STEP);
-                inp[9] = Val::new(vid);
-                inp[10..13].copy_from_slice(&params.ckpt_slot_limbs);
-                inp[13] = Val::new(((k as u32) << 8) | (step_idx as u32));
-
-                let row = &mut values
-                    [row_idx * FINALITY_TRACE_WIDTH..(row_idx + 1) * FINALITY_TRACE_WIDTH];
-                row[S_CHAIN_STEP] = Val::ONE;
-                row[COL_VAL_ID] = Val::new(vid);
-                row[COL_SIGNER_COUNT] = Val::new(signer_count);
-                row[COL_CHAIN_IDX] = Val::from_usize(k);
-                row[COL_STEPS_INIT] = Val::from_u8(rem_init);
-                row[COL_STEPS_REM] = Val::from_u8(rem);
-                row[PK_SPONGE_START..PK_SPONGE_START + P2_WIDTH].copy_from_slice(&pk_sponge);
-                row[STEP_ACC_START..STEP_ACC_START + NUM_RLC_CHALLENGES]
-                    .copy_from_slice(&step_acc);
-                p2_inputs[row_idx] = inp;
-                perm.permute_mut(&mut inp);
-                cur_val.copy_from_slice(&inp[0..8]);
-                row_idx += 1;
+    values[..active_rows * FINALITY_TRACE_WIDTH]
+        .par_chunks_exact_mut(rows_per_signer * FINALITY_TRACE_WIDTH)
+        .zip(p2_inputs[..active_rows].par_chunks_exact_mut(rows_per_signer))
+        .enumerate()
+        .try_for_each(|(index, (values, p2_inputs))| -> Result<(), String> {
+            let (sig, slot_sibs) = sorted_sigs[index];
+            let mut row_idx = 0usize;
+            let signer_count = index as u32;
+            let min_val_id = if index == 0 {
+                0
+            } else {
+                sorted_sigs[index - 1].0.validator_id + 1
+            };
+            let vid = sig.validator_id;
+            let gap = vid
+                .checked_sub(min_val_id)
+                .ok_or("NON_MONOTONIC_VALIDATOR_ID")?;
+            if gap >= 256 {
+                return Err("VALIDATOR_GAP_EXCEEDS_255".into());
             }
 
-            // S_PK_ABSORB
-            for m in 0..P2_RATE {
-                pk_sponge[m] += cur_val[m];
+            let mut sig_elems = [[Val::ZERO; 8]; WOTS_CHAINS];
+            for (elem, raw) in sig_elems.iter_mut().zip(&sig.chain_elements) {
+                *elem = bytes_to_digest(raw)?;
             }
+
+            // 1. S_VAL_HDR
+            let mut pk_sponge = [Val::ZERO; P2_WIDTH];
+            pk_sponge[0] = Val::new(DOMAIN_WOTS_PK);
+            pk_sponge[1] = Val::new(vid);
+            pk_sponge[2..5].copy_from_slice(&params.ckpt_slot_limbs);
             {
                 let row = &mut values
                     [row_idx * FINALITY_TRACE_WIDTH..(row_idx + 1) * FINALITY_TRACE_WIDTH];
-                row[S_PK_ABSORB] = Val::ONE;
+                row[S_VAL_HDR] = Val::ONE;
                 row[COL_VAL_ID] = Val::new(vid);
+                row[COL_MIN_VAL_ID] = Val::new(min_val_id);
                 row[COL_SIGNER_COUNT] = Val::new(signer_count);
-                row[COL_CHAIN_IDX] = Val::from_usize(k);
-                row[COL_STEPS_INIT] = Val::from_u8(rem_init);
-                row[STEP_ACC_START..STEP_ACC_START + NUM_RLC_CHALLENGES]
-                    .copy_from_slice(&step_acc);
+                row[COL_GAP_D0] = Val::new(gap & 3);
+                row[COL_GAP_D1] = Val::new((gap >> 2) & 3);
+                row[COL_GAP_D2] = Val::new((gap >> 4) & 3);
+                row[COL_GAP_D3] = Val::new((gap >> 6) & 3);
                 p2_inputs[row_idx] = pk_sponge;
                 perm.permute_mut(&mut pk_sponge);
                 row_idx += 1;
             }
-            for ch in 0..NUM_RLC_CHALLENGES {
-                step_acc[ch] = step_acc[ch] * params.rlc_r[ch] + Val::from_u8(rem_init);
-            }
-        }
-        if step_acc != params.rlc_target {
-            return Err("FINALITY_RLC_STEP_ACC_MISMATCH".into());
-        }
 
-        // 3a. Lower asymmetric per-validator slot Merkle tree (`slot_tree_depth` levels, e.g. 11).
-        let mut cur_hash: [Val; 8] = pk_sponge[0..8].try_into().unwrap();
-        let mut slot_rem = stmt.epoch_landmark_idx;
-        for lvl in 0..(stmt.slot_tree_depth as usize) {
-            let dir = slot_rem & 1;
-            let sib = bytes_to_digest(&slot_sibs[lvl])?;
-            let mut inp = [Val::ZERO; P2_WIDTH];
-            if dir == 0 {
-                inp[0..8].copy_from_slice(&cur_hash);
-                inp[8..16].copy_from_slice(&sib);
-            } else {
-                inp[0..8].copy_from_slice(&sib);
-                inp[8..16].copy_from_slice(&cur_hash);
-            }
-            {
-                let row = &mut values
-                    [row_idx * FINALITY_TRACE_WIDTH..(row_idx + 1) * FINALITY_TRACE_WIDTH];
-                row[S_SLOT_MERKLE] = Val::ONE;
-                row[COL_VAL_ID] = Val::new(vid);
-                row[COL_SIGNER_COUNT] = Val::new(signer_count);
-                row[COL_MERKLE_LEVEL] = Val::from_usize(lvl);
-                row[COL_DIR_BIT] = Val::new(dir);
-                row[COL_SLOT_REM] = Val::new(slot_rem);
-                row[MERKLE_CUR_START..MERKLE_CUR_START + 8].copy_from_slice(&cur_hash);
-                row[MERKLE_SIB_START..MERKLE_SIB_START + 8].copy_from_slice(&sib);
-                p2_inputs[row_idx] = inp;
-                perm.permute_mut(&mut inp);
-                cur_hash.copy_from_slice(&inp[0..8]);
-                row_idx += 1;
-            }
-            slot_rem >>= 1;
-        }
-        debug_assert_eq!(slot_rem, 0);
+            // 2. 128 WOTS-C chains.
+            let mut step_acc = [Val::ZERO; NUM_RLC_CHALLENGES];
+            for (k, mut cur_val) in sig_elems.into_iter().enumerate() {
+                let rem_init = params.rem_steps[k];
+                for rem in (1..=rem_init).rev() {
+                    let step_idx = WOTS_MAX_STEP - rem;
+                    let mut inp = [Val::ZERO; P2_WIDTH];
+                    inp[0..8].copy_from_slice(&cur_val);
+                    inp[8] = Val::new(DOMAIN_WOTS_STEP);
+                    inp[9] = Val::new(vid);
+                    inp[10..13].copy_from_slice(&params.ckpt_slot_limbs);
+                    inp[13] = Val::new(((k as u32) << 8) | (step_idx as u32));
 
-        // 3b. Upper validator-set Merkle tree (`tree_depth` levels, `COL_VAL_ID < 2^tree_depth`).
-        let sibs = merkle_siblings_for_leaf(&layers, vid as usize, stmt.tree_depth);
-        let mut pow2 = 1u32;
-        let mut vid_acc = 0u32;
-        for lvl in 0..(stmt.tree_depth as usize) {
-            let dir = (vid >> lvl) & 1;
-            let sib = sibs[lvl];
-            let mut inp = [Val::ZERO; P2_WIDTH];
-            if dir == 0 {
-                inp[0..8].copy_from_slice(&cur_hash);
-                inp[8..16].copy_from_slice(&sib);
-            } else {
-                inp[0..8].copy_from_slice(&sib);
-                inp[8..16].copy_from_slice(&cur_hash);
-            }
-            {
-                let row = &mut values
-                    [row_idx * FINALITY_TRACE_WIDTH..(row_idx + 1) * FINALITY_TRACE_WIDTH];
-                row[S_VAL_MERKLE] = Val::ONE;
-                row[COL_VAL_ID] = Val::new(vid);
-                row[COL_SIGNER_COUNT] = Val::new(signer_count);
-                row[COL_MERKLE_LEVEL] = Val::from_usize(lvl);
-                row[COL_MERKLE_POW2] = Val::new(pow2);
-                row[COL_MERKLE_VID_ACC] = Val::new(vid_acc);
-                row[COL_DIR_BIT] = Val::new(dir);
-                row[MERKLE_CUR_START..MERKLE_CUR_START + 8].copy_from_slice(&cur_hash);
-                row[MERKLE_SIB_START..MERKLE_SIB_START + 8].copy_from_slice(&sib);
-                p2_inputs[row_idx] = inp;
-                perm.permute_mut(&mut inp);
-                cur_hash.copy_from_slice(&inp[0..8]);
-                row_idx += 1;
-            }
-            vid_acc += dir * pow2;
-            pow2 <<= 1;
-        }
-        if cur_hash != params.val_root {
-            return Err(format!(
-                "INVALID_WOTS_SIGNATURE_OR_MERKLE_PATH: validator {}",
-                vid
-            ));
-        }
-        min_val_id = vid + 1;
-        signer_count += 1;
-    }
+                    let row = &mut values
+                        [row_idx * FINALITY_TRACE_WIDTH..(row_idx + 1) * FINALITY_TRACE_WIDTH];
+                    row[S_CHAIN_STEP] = Val::ONE;
+                    row[COL_VAL_ID] = Val::new(vid);
+                    row[COL_SIGNER_COUNT] = Val::new(signer_count);
+                    row[COL_CHAIN_IDX] = Val::from_usize(k);
+                    row[COL_STEPS_INIT] = Val::from_u8(rem_init);
+                    row[COL_STEPS_REM] = Val::from_u8(rem);
+                    row[PK_SPONGE_START..PK_SPONGE_START + P2_WIDTH].copy_from_slice(&pk_sponge);
+                    row[STEP_ACC_START..STEP_ACC_START + NUM_RLC_CHALLENGES]
+                        .copy_from_slice(&step_acc);
+                    p2_inputs[row_idx] = inp;
+                    perm.permute_mut(&mut inp);
+                    cur_val.copy_from_slice(&inp[0..8]);
+                    row_idx += 1;
+                }
 
-    debug_assert_eq!(row_idx, active_rows);
+                // S_PK_ABSORB
+                for m in 0..P2_RATE {
+                    pk_sponge[m] += cur_val[m];
+                }
+                {
+                    let row = &mut values
+                        [row_idx * FINALITY_TRACE_WIDTH..(row_idx + 1) * FINALITY_TRACE_WIDTH];
+                    row[S_PK_ABSORB] = Val::ONE;
+                    row[COL_VAL_ID] = Val::new(vid);
+                    row[COL_SIGNER_COUNT] = Val::new(signer_count);
+                    row[COL_CHAIN_IDX] = Val::from_usize(k);
+                    row[COL_STEPS_INIT] = Val::from_u8(rem_init);
+                    row[STEP_ACC_START..STEP_ACC_START + NUM_RLC_CHALLENGES]
+                        .copy_from_slice(&step_acc);
+                    p2_inputs[row_idx] = pk_sponge;
+                    perm.permute_mut(&mut pk_sponge);
+                    row_idx += 1;
+                }
+                for (acc, &r) in step_acc.iter_mut().zip(&params.rlc_r) {
+                    *acc = *acc * r + Val::from_u8(rem_init);
+                }
+            }
+            if step_acc != params.rlc_target {
+                return Err("FINALITY_RLC_STEP_ACC_MISMATCH".into());
+            }
+
+            // 3a. Lower asymmetric per-validator slot Merkle tree (`slot_tree_depth` levels, e.g. 11).
+            let mut cur_hash: [Val; 8] = pk_sponge[0..8].try_into().unwrap();
+            let mut slot_rem = stmt.epoch_landmark_idx;
+            for (lvl, raw) in slot_sibs.iter().enumerate() {
+                let dir = slot_rem & 1;
+                let sib = bytes_to_digest(raw)?;
+                let mut inp = [Val::ZERO; P2_WIDTH];
+                if dir == 0 {
+                    inp[0..8].copy_from_slice(&cur_hash);
+                    inp[8..16].copy_from_slice(&sib);
+                } else {
+                    inp[0..8].copy_from_slice(&sib);
+                    inp[8..16].copy_from_slice(&cur_hash);
+                }
+                {
+                    let row = &mut values
+                        [row_idx * FINALITY_TRACE_WIDTH..(row_idx + 1) * FINALITY_TRACE_WIDTH];
+                    row[S_SLOT_MERKLE] = Val::ONE;
+                    row[COL_VAL_ID] = Val::new(vid);
+                    row[COL_SIGNER_COUNT] = Val::new(signer_count);
+                    row[COL_MERKLE_LEVEL] = Val::from_usize(lvl);
+                    row[COL_DIR_BIT] = Val::new(dir);
+                    row[COL_SLOT_REM] = Val::new(slot_rem);
+                    row[MERKLE_CUR_START..MERKLE_CUR_START + 8].copy_from_slice(&cur_hash);
+                    row[MERKLE_SIB_START..MERKLE_SIB_START + 8].copy_from_slice(&sib);
+                    p2_inputs[row_idx] = inp;
+                    perm.permute_mut(&mut inp);
+                    cur_hash.copy_from_slice(&inp[0..8]);
+                    row_idx += 1;
+                }
+                slot_rem >>= 1;
+            }
+            debug_assert_eq!(slot_rem, 0);
+
+            // 3b. Upper validator-set Merkle tree (`tree_depth` levels, `COL_VAL_ID < 2^tree_depth`).
+            let sibs = merkle_siblings_for_leaf(&layers, vid as usize, stmt.tree_depth);
+            let mut pow2 = 1u32;
+            let mut vid_acc = 0u32;
+            for (lvl, &sib) in sibs.iter().enumerate() {
+                let dir = (vid >> lvl) & 1;
+                let mut inp = [Val::ZERO; P2_WIDTH];
+                if dir == 0 {
+                    inp[0..8].copy_from_slice(&cur_hash);
+                    inp[8..16].copy_from_slice(&sib);
+                } else {
+                    inp[0..8].copy_from_slice(&sib);
+                    inp[8..16].copy_from_slice(&cur_hash);
+                }
+                {
+                    let row = &mut values
+                        [row_idx * FINALITY_TRACE_WIDTH..(row_idx + 1) * FINALITY_TRACE_WIDTH];
+                    row[S_VAL_MERKLE] = Val::ONE;
+                    row[COL_VAL_ID] = Val::new(vid);
+                    row[COL_SIGNER_COUNT] = Val::new(signer_count);
+                    row[COL_MERKLE_LEVEL] = Val::from_usize(lvl);
+                    row[COL_MERKLE_POW2] = Val::new(pow2);
+                    row[COL_MERKLE_VID_ACC] = Val::new(vid_acc);
+                    row[COL_DIR_BIT] = Val::new(dir);
+                    row[MERKLE_CUR_START..MERKLE_CUR_START + 8].copy_from_slice(&cur_hash);
+                    row[MERKLE_SIB_START..MERKLE_SIB_START + 8].copy_from_slice(&sib);
+                    p2_inputs[row_idx] = inp;
+                    perm.permute_mut(&mut inp);
+                    cur_hash.copy_from_slice(&inp[0..8]);
+                    row_idx += 1;
+                }
+                vid_acc += dir * pow2;
+                pow2 <<= 1;
+            }
+            if cur_hash != params.val_root {
+                return Err(format!(
+                    "INVALID_WOTS_SIGNATURE_OR_MERKLE_PATH: validator {}",
+                    vid
+                ));
+            }
+            debug_assert_eq!(row_idx, rows_per_signer);
+            Ok(())
+        })?;
+    let mut row_idx = active_rows;
+    let min_val_id = sorted_sigs
+        .last()
+        .map_or(0, |(sig, _)| sig.validator_id + 1);
+    let signer_count = sorted_sigs.len() as u32;
     while row_idx < total_rows {
         let row = &mut values[row_idx * FINALITY_TRACE_WIDTH..(row_idx + 1) * FINALITY_TRACE_WIDTH];
         row[S_PAD] = Val::ONE;
@@ -1936,4 +2000,53 @@ mod tests {
         }
         let _ = val_layers;
     }
+}
+
+#[test]
+fn finality_packed_epoch_root_and_openings_match_scalar() {
+    let seed = [0x56; 32];
+    let tree = ValidatorWotsEpochTree::build_from_seed(&seed, 3, 7, 3).unwrap();
+    let mut leaves = vec![];
+    for slot in 56..64 {
+        let (sk, pk) = wots_keygen_from_seed(&seed, 3, slot);
+        let mut opened = sk.chains;
+        let digits = core::array::from_fn(|k| (k % 4) as u8);
+        advance_chains(&mut opened, 3, slot, &[0; WOTS_CHAINS], &digits);
+        let endpoints: [[Val; 8]; WOTS_CHAINS] = core::array::from_fn(|k| {
+            let mut h = Sha3_256::new();
+            h.update(b"QTN-WOTS-SEED-V3-KB|");
+            h.update(seed);
+            h.update(3u32.to_be_bytes());
+            h.update(slot.to_be_bytes());
+            h.update((k as u32).to_be_bytes());
+            let raw = h.finalize();
+            let mut cur = core::array::from_fn(|m| {
+                Val::new(
+                    u32::from_le_bytes(raw[m * 4..(m + 1) * 4].try_into().unwrap())
+                        % KoalaBear::ORDER_U32,
+                )
+            });
+            for step in 0..=WOTS_MAX_STEP {
+                if step == digits[k] {
+                    assert_eq!(opened[k], cur);
+                }
+                if step < WOTS_MAX_STEP {
+                    cur = wots_chain_step(cur, 3, slot, k, step);
+                }
+            }
+            cur
+        });
+        let leaf = wots_pk_from_endpoints(3, slot, &endpoints);
+        assert_eq!(digest_to_bytes(&leaf), pk);
+        leaves.push(leaf);
+    }
+    while leaves.len() > 1 {
+        leaves = leaves
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|p| merkle_compress(p[0], p[1]))
+            .collect();
+    }
+    assert_eq!(digest_to_bytes(&leaves[0]), tree.wots_epoch_root);
 }

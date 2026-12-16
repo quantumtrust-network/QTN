@@ -165,6 +165,8 @@ QuantumTrust 改用**无状态种子前向单步承诺（Stateless-Seed Forward 
 # 注意：远程或生产环境必须从独立带外创世材料获取 `PK_PIN`（多机 Simplex 集群用 `--validator-set-digest`）！
 # `qtn-cli beacon verify` 与 `verify timestamp-token` 缺省未钉扎公钥时返回 `"status": "UNPINNED"` 及非零退出码
 # （本地 TOFU 测试需显式传入 `--allow-unpinned`）。
+# CBOR 信标和时间戳证明缺少受信任的锚点时返回 SIMPLEX_PROOF_UNPINNED。
+# 间接终局跨越 Epoch 时，固定直签后继区块所属 Epoch 的验证者集合。
 PK_PIN=$(curl -s http://127.0.0.1:18880/chain/status | python3 -c 'import json,sys; print(json.load(sys.stdin)["consensusPkDigestHex"])')
 curl -s http://127.0.0.1:18880/pki/vetkd/mpk -o /tmp/mpk.json
 

@@ -21,14 +21,15 @@ pub use qtn_core::mtc_plants::tiled_log::{
 use qtn_core::mtc_plants::{
     assemble_landmark_relative_mtc_x509_der, assemble_standalone_mtc_x509_der,
     sign_cosigned_subtree_mldsa44, verify_subtree_consistency_proof, CosignedSubtree, MtcCaTrack,
-    MtcCosignature, MtcCosignerSigAlg, MtcLogEntry, MtcLogEntryPayload, RevokedSerialRange,
-    TrustAnchorId, TrustedCosignerKey, EMPTY_TREE_SHA256, ML_DSA_44_SK_BYTES, QTN_DEFAULT_PEN,
+    MtcCosignature, MtcCosignerSigAlg, MtcLogEntry, MtcLogEntryPayload, MtcSingleLogFrontier,
+    RevokedSerialRange, TrustAnchorId, TrustedCosignerKey, QTN_DEFAULT_PEN,
 };
 use qtn_core::ring::ct_eq_bytes;
 use serde_bytes::ByteBuf;
 use std::collections::BTreeMap;
 use std::path::Path;
-use zeroize::Zeroize;
+
+pub type TlogReply = Result<(&'static str, bool, std::sync::Arc<[u8]>), String>;
 
 /// Staged per-block MTC log append buffer (zero full-tree `.clone()` during speculative execution!).
 #[derive(Clone, Debug, Default)]
@@ -179,38 +180,27 @@ impl MtcTiledLogStore {
         log_number: u16,
         subpath: &str,
         now_unix: u64,
-    ) -> Result<(&'static str, bool, Vec<u8>), String> {
+    ) -> TlogReply {
         let log = self
             .log(track, log_number)
             .ok_or_else(|| format!("UNKNOWN_OR_PRUNED_MTC_LOG: {}/{log_number}", track.slug()))?;
         let (subpath_only, query_str) = subpath.split_once('?').unwrap_or((subpath, ""));
         match subpath_only {
             "checkpoint" => {
-                let cp = log
-                    .latest_checkpoint
-                    .as_ref()
-                    .ok_or_else(|| "CHECKPOINT_NOT_YET_MINTED".to_string())?;
-                let wants_cbor = query_str
+                let cbor = query_str
                     .split('&')
                     .any(|kv| kv.eq_ignore_ascii_case("format=cbor"));
-                if wants_cbor {
-                    let cbor = cbor2::to_canonical_vec(cp)
-                        .map_err(|e| format!("ENCODE_CHECKPOINT_CBOR: {e}"))?;
-                    Ok(("application/cbor", false, cbor))
+                let ct = if cbor {
+                    "application/cbor"
                 } else {
-                    Ok((
-                        "text/plain; charset=utf-8",
-                        false,
-                        cp.to_c2sp_checkpoint_text()?.into_bytes(),
-                    ))
-                }
+                    "text/plain; charset=utf-8"
+                };
+                Ok((ct, false, log.checkpoint_body(cbor)?))
             }
             "landmarks" => Ok((
                 "text/plain; charset=utf-8",
                 false,
-                log.landmarks
-                    .encode_c2sp_landmarks_text(now_unix)
-                    .into_bytes(),
+                log.landmarks_body(now_unix),
             )),
             "consistency" => {
                 let mut old_opt: Option<u64> = None;
@@ -249,7 +239,7 @@ impl MtcTiledLogStore {
                 let proof = log
                     .build_consistency_proof(new_sz, start_sz, end_sz)
                     .map_err(|e| format!("INVALID_C2SP_CONSISTENCY_RANGE: {e}"))?;
-                Ok(("application/octet-stream", false, proof))
+                Ok(("application/octet-stream", false, proof.into()))
             }
             other if other.starts_with("tile/") => {
                 let req = parse_c2sp_tile_rel_path(other)?;
@@ -363,16 +353,10 @@ impl MtcTiledLogStore {
 pub struct MtcMirrorCosignerNode {
     pub cosigner_id: TrustAnchorId,
     pub operator_org_id: String,
-    sk_bytes: [u8; ML_DSA_44_SK_BYTES],
+    signing_key: ml_dsa_44::PrivateKey,
     pub pk_bytes: Vec<u8>,
     /// Verified consistent `(tree_size, root_hash)` per `(track, log_number)`.
-    verified_views: BTreeMap<(MtcCaTrack, u16), (u64, [u8; 32])>,
-}
-
-impl Drop for MtcMirrorCosignerNode {
-    fn drop(&mut self) {
-        self.sk_bytes.zeroize();
-    }
+    verified_views: BTreeMap<(MtcCaTrack, u16), MtcSingleLogFrontier>,
 }
 
 impl MtcMirrorCosignerNode {
@@ -385,7 +369,7 @@ impl MtcMirrorCosignerNode {
         Self {
             cosigner_id,
             operator_org_id: operator_org_id.into(),
-            sk_bytes: sk.into_bytes(),
+            signing_key: sk,
             pk_bytes: pk.into_bytes().to_vec(),
             verified_views: BTreeMap::new(),
         }
@@ -417,11 +401,12 @@ impl MtcMirrorCosignerNode {
         let new_size = log.tree_size();
         let new_root = log.root_hash();
         let key = (log.track, log.log_number);
-        let (old_size, old_root) = self
+        let previous = self
             .verified_views
             .get(&key)
             .copied()
-            .unwrap_or((0, EMPTY_TREE_SHA256));
+            .unwrap_or_else(|| MtcSingleLogFrontier::new(log.log_number));
+        let (old_size, old_root) = (previous.tree_size, previous.root_hash());
 
         if new_size < old_size {
             return Err("MIRROR_DETECTED_TREE_ROLLBACK_SPLIT_VIEW".into());
@@ -443,11 +428,11 @@ impl MtcMirrorCosignerNode {
             )?;
 
             // 2. Pull & audit all newly added entries `old_size .. new_size`:
-            for idx in old_size..new_size {
-                let entry = log.get_entry(idx)?;
-                audit_log_entry_for_track(&log.ca_id, log.track, &entry)?;
+            let next = log.audit_entries_through(previous, new_size)?;
+            if next.root_hash() != new_root {
+                return Err("MIRROR_INCREMENTAL_LEAF_ROOT_HASH_MISMATCH".into());
             }
-            self.verified_views.insert(key, (new_size, new_root));
+            self.verified_views.insert(key, next);
         }
 
         // 3. Verify that the requested `target` subtree `[start, end)` is consistent with `(new_size, new_root)`:
@@ -462,8 +447,7 @@ impl MtcMirrorCosignerNode {
         )?;
 
         // 4. Sign `CosignedSubtree` under this Mirror Cosigner's `cosigner_id` (`ML-DSA-44`, `MT-08`):
-        let sk = ml_dsa_44::PrivateKey::try_from_bytes(self.sk_bytes)
-            .map_err(|_| "MIRROR_SK_DECODE_FAILED".to_string())?;
+
         let my_target = CosignedSubtree {
             cosigner_id: self.cosigner_id.clone(),
             timestamp: target.timestamp,
@@ -472,30 +456,11 @@ impl MtcMirrorCosignerNode {
             end: target.end,
             subtree_hash: target.subtree_hash,
         };
-        let sig = sign_cosigned_subtree_mldsa44(&sk, &my_target)?;
+        let sig = sign_cosigned_subtree_mldsa44(&self.signing_key, &my_target)?;
         Ok(MtcCosignature {
             cosigner_id: self.cosigner_id.clone(),
             signature: ByteBuf::from(sig),
         })
-    }
-}
-
-fn audit_log_entry_for_track(
-    expected_ca_id: &TrustAnchorId,
-    track: MtcCaTrack,
-    entry: &MtcLogEntry,
-) -> Result<(), String> {
-    if !entry.extensions.is_empty() {
-        return Err("MIRROR_REJECTS_UNRECOGNIZED_LOG_ENTRY_EXTENSIONS".into());
-    }
-    match &entry.payload {
-        MtcLogEntryPayload::NullEntry => Ok(()),
-        MtcLogEntryPayload::TbsCertEntry(tbs) => {
-            if &tbs.issuer_ca_id()? != expected_ca_id {
-                return Err("MIRROR_REJECTS_ENTRY_ISSUER_MISMATCH".into());
-            }
-            tbs.validate_for_track(track)
-        }
     }
 }
 
@@ -774,7 +739,7 @@ mod tests {
             // Allocate Landmark #1 and verify `landmarks` C2SP text & 0-signature Landmark-Relative MTC!
             let lm1 = disk_store
                 .current_log_mut(MtcCaTrack::TrackAPublicWebPki)
-                .allocate_landmark(base_t + 60, TRACK_A_SHORTLIVED_LIFETIME_SECS)
+                .allocate_landmark(base_t + 60, TRACK_A_SHORTLIVED_LIFETIME_SECS, &verifier_ctx)
                 .unwrap()
                 .unwrap();
             assert_eq!(lm1.landmark_number, 1);

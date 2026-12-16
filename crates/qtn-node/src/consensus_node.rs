@@ -26,8 +26,8 @@ use crate::mldsa_scheme::{
     activity_to_l1_equivocation, MlDsa65Certificate, MlDsa65PublicKey, MlDsa65SimplexScheme,
 };
 use crate::storage_engine::{
-    AnchoredMmbProof, AnchoredMtcInclusionProof, AnchoredStateProof, FinalizedBlockArchive,
-    QtnStorageEngine, StorageCommitSummary,
+    AnchoredMmbProof, AnchoredMtcInclusionProof, AnchoredStateProof, QtnStorageEngine,
+    StorageCommitSummary,
 };
 use cbor2::Cbor;
 use commonware_actor::Feedback;
@@ -940,6 +940,21 @@ impl VerifiedBatchStore {
     /// Inserts an already-verified [`MicroBatch`] while enforcing `<= 16` batches/validator and `<= 32 MiB` total.
     pub fn insert_verified_batch(&mut self, batch: MicroBatch) -> [u8; 32] {
         let digest = batch.batch_digest();
+        let ids: Vec<_> = batch
+            .tx_entries
+            .iter()
+            .map(CanonicalTxEntry::tx_id)
+            .collect();
+        self.insert_indexed(batch, digest, &ids)
+    }
+
+    fn insert_indexed(
+        &mut self,
+        batch: MicroBatch,
+        digest: [u8; 32],
+        ids: &[[u8; 32]],
+    ) -> [u8; 32] {
+        debug_assert_eq!(batch.tx_entries.len(), ids.len());
         if self.batches.contains_key(&digest) {
             return digest;
         }
@@ -967,8 +982,7 @@ impl VerifiedBatchStore {
             self.evict_digest(&oldest);
         }
         let mut tx_pos = BTreeMap::new();
-        for (idx, entry) in batch.tx_entries.iter().enumerate() {
-            let tx_id = entry.tx_id();
+        for (idx, &tx_id) in ids.iter().enumerate() {
             tx_pos.insert(tx_id, idx);
             self.tx_to_batch.insert(tx_id, (digest, idx));
             if self.observed_tx_ids.insert(tx_id) {
@@ -1555,6 +1569,7 @@ pub struct QtnConsensusState {
     /// `(epoch, view)` of the latest finalized block committed in this session (used to ignore
     /// stale historical finalizations already evicted from `finalized_digests`).
     tip_epoch: u64,
+    validator_epoch: Option<u64>,
     tip_view: u64,
     /// Finalizations whose blocks were still backfilling when the finality certificate arrived
     /// (at most [`MAX_DEFERRED_FINALIZATIONS`], oldest dropped first).
@@ -1683,6 +1698,7 @@ impl QtnConsensusState {
             finalized_digests: BTreeSet::new(),
             tip_digest: genesis_digest,
             tip_epoch: 0,
+            validator_epoch: None,
             tip_view: 0,
             deferred_finalizations: VecDeque::new(),
             sync_requested: None,
@@ -1758,10 +1774,14 @@ impl QtnConsensusState {
 
     /// Ingests pre-verified transactions from a network [`MicroBatch`] into `mempool` without
     /// re-queuing them into `micro_batch_outbox` (preventing re-broadcast loops).
-    pub(crate) fn ingest_verified_micro_batch_txs(&mut self, txs: Vec<SignedPasskeyTx>) -> usize {
+    pub(crate) fn ingest_verified_micro_batch_txs(
+        &mut self,
+        txs: Vec<SignedPasskeyTx>,
+        ids: Vec<[u8; 32]>,
+    ) -> usize {
+        debug_assert_eq!(txs.len(), ids.len());
         let mut added = 0usize;
-        for tx in txs {
-            let digest = tx.signing_digest();
+        for (tx, digest) in txs.into_iter().zip(ids) {
             if self.mempool_seen.contains(&digest) || self.mempool.len() >= MAX_MEMPOOL_TXS {
                 continue;
             }
@@ -2236,6 +2256,17 @@ impl QtnConsensusState {
         h.update(view.to_be_bytes());
         h.update(parent.as_ref());
         h.finalize().into()
+    }
+
+    /// Epoch of the latest locally finalized Simplex block.
+    pub fn active_simplex_epoch(&self) -> u64 {
+        self.validator_epoch.unwrap_or(self.tip_epoch)
+    }
+
+    /// Bind RPC lookup to the same roster epoch as the running engine,
+    /// including immediately after a cold restart with an empty live tip.
+    pub fn set_validator_epoch(&mut self, epoch: u64) {
+        self.validator_epoch = Some(epoch);
     }
 
     /// Returns the strictly sorted L1 Simplex validator public keys (`1,952 B` each) for building
@@ -3834,7 +3865,7 @@ pub enum ArchiveRequest {
         log_number: u16,
         subpath: String,
         now_unix: u64,
-        reply: oneshot::Sender<Option<Result<(&'static str, bool, Vec<u8>), String>>>,
+        reply: oneshot::Sender<Option<crate::mtc_tiled_store::TlogReply>>,
     },
     /// Publishes an externally cosigned `MtcCheckpoint` onto `QtnStorageEngine` and optionally
     /// allocates a Landmark strictly up to that cosigned checkpoint boundary (`R2-MT-03`).
@@ -3874,7 +3905,7 @@ pub enum ArchiveRequest {
     ServeL1HeaderTlog {
         subpath: String,
         want_cbor: bool,
-        reply: oneshot::Sender<Option<Result<(&'static str, bool, Vec<u8>), String>>>,
+        reply: oneshot::Sender<Option<crate::mtc_tiled_store::TlogReply>>,
     },
     /// Finds the latest already-committed self-certified hot block above `min_after_height` in `epoch`.
     LatestSelfCertifiedCut {
@@ -5074,7 +5105,8 @@ where
         let n_vals = participants.len().max(1);
         let mut next_batch_seq: u64 = 1;
         let mut primary_queue: VecDeque<SignedPasskeyTx> = VecDeque::new();
-        let mut backup_watch_queue: VecDeque<(Duration, SignedPasskeyTx)> = VecDeque::new();
+        let mut backup_watch_queue: VecDeque<(Duration, [u8; 32], SignedPasskeyTx)> =
+            VecDeque::new();
         let start_now = ctx.current();
         let flush_interval = Duration::from_millis(MICRO_BATCH_PRIMARY_WINDOW_MS);
         let mut next_flush = start_now + flush_interval;
@@ -5203,7 +5235,7 @@ where
                         if primary == my_idx as usize {
                             primary_queue.push_back(tx);
                         } else if backup_watch_queue.len() < MAX_MEMPOOL_TXS {
-                            backup_watch_queue.push_back((now_elapsed, tx));
+                            backup_watch_queue.push_back((now_elapsed, tx.signing_digest(), tx));
                         }
                     }
                     if !primary_queue.is_empty() {
@@ -5223,8 +5255,7 @@ where
                         let mut deduped = 0u64;
                         {
                             let bs = batch_store.lock().unwrap();
-                            while let Some((enq_at, tx)) = backup_watch_queue.pop_front() {
-                                let tx_id = tx.signing_digest();
+                            while let Some((enq_at, tx_id, tx)) = backup_watch_queue.pop_front() {
                                 if bs.has_observed_tx(&tx_id) {
                                     deduped += 1;
                                     continue;
@@ -5232,9 +5263,9 @@ where
                                 if now_elapsed.saturating_sub(enq_at)
                                     >= Duration::from_millis(MICRO_BATCH_BACKUP_DEDUP_WINDOW_MS)
                                 {
-                                    expired_failover.push_back(tx);
+                                    expired_failover.push_back((tx_id, tx));
                                 } else {
-                                    retained.push_back((enq_at, tx));
+                                    retained.push_back((enq_at, tx_id, tx));
                                 }
                             }
                         }
@@ -5248,7 +5279,9 @@ where
                                 let st = state.lock().unwrap();
                                 expired_failover
                                     .into_iter()
-                                    .filter(|tx| st.mempool_seen.contains(&tx.signing_digest()))
+                                    .filter_map(|(id, tx)| {
+                                        st.mempool_seen.contains(&id).then_some(tx)
+                                    })
                                     .collect()
                             };
                             let mut to_flush = still_pending;
@@ -5306,18 +5339,24 @@ where
                             if !all_valid {
                                 continue;
                             }
-                            let batch_tx_ids: BTreeSet<[u8; 32]> =
-                                batch.tx_entries.iter().map(CanonicalTxEntry::tx_id).collect();
+                            let ids: Vec<_> = batch
+                                .tx_entries
+                                .iter()
+                                .map(CanonicalTxEntry::tx_id)
+                                .collect();
+                            let batch_tx_ids: BTreeSet<_> = ids.iter().copied().collect();
                             let before_watch = backup_watch_queue.len();
-                            backup_watch_queue
-                                .retain(|(_, t)| !batch_tx_ids.contains(&t.signing_digest()));
+                            backup_watch_queue.retain(|(_, id, _)| !batch_tx_ids.contains(id));
                             let removed_watch = (before_watch - backup_watch_queue.len()) as u64;
                             {
                                 let mut bs = batch_store.lock().unwrap();
-                                bs.insert_verified_batch(batch);
+                                bs.insert_indexed(batch, digest, &ids);
                                 bs.backup_silent_dedup_count += removed_watch;
                             }
-                            state.lock().unwrap().ingest_verified_micro_batch_txs(txs);
+                            state
+                                .lock()
+                                .unwrap()
+                                .ingest_verified_micro_batch_txs(txs, ids);
                         }
                         MicroBatchWireMessage::RequestMicroBatch { batch_digest, .. } => {
                             let found = batch_store
@@ -5578,6 +5617,10 @@ where
                 }
             }
             if priority_queue.is_empty() && read_queue.is_empty() {
+                if let Err(e) = store.flush_head().await {
+                    eprintln!("FATAL: failed to flush storage head: {e}");
+                    break;
+                }
                 if closed {
                     break;
                 }
@@ -5614,21 +5657,12 @@ where
                     ArchiveRequest::SpeculativeDiscard(prep_token) => {
                         let _ = store.discard_prepared_batch(prep_token);
                     }
-                    ArchiveRequest::Commit(entry, delta) => {
-                        let Ok(simplex_block) = cbor2::to_canonical_vec(&entry.simplex_block) else {
-                            continue;
-                        };
-                        let archived = FinalizedBlockArchive {
-                            ledger_block: &entry.ledger_block,
-                            simplex_digest: digest_bytes(&entry.digest),
-                            simplex_block: &simplex_block,
-                            certificate: &entry.encoded_certificate,
-                            certified_digest: digest_bytes(&entry.certified_digest),
-                        };
-                        match store.commit_block(archived, &delta).await {
+                    ArchiveRequest::Commit(mut entry, delta) => {
+                        let certified = !entry.encoded_certificate.is_empty();
+                        match store.commit_entry(&mut entry, &delta).await {
                             Ok(summary) => {
                                 state.lock().unwrap().set_last_storage_commit(summary);
-                                if !entry.encoded_certificate.is_empty() {
+                                if certified {
                                     if is_l1_landmark_boundary(
                                         delta.global_economics.genesis_unix_ms,
                                         entry.height,
@@ -6026,6 +6060,17 @@ impl LandmarkWotsNodeConfig {
     }
 }
 
+const EARLY_LANDMARKS: usize = 32;
+
+/// Before the first local landmark there is no trusted height to filter on.
+/// A burst of early IDs must never permanently close the buffer to new IDs.
+fn early_share_bucket<T: Default>(buffer: &mut BTreeMap<u64, T>, id: u64) -> &mut T {
+    if buffer.len() >= EARLY_LANDMARKS && !buffer.contains_key(&id) {
+        buffer.pop_first();
+    }
+    buffer.entry(id).or_default()
+}
+
 /// Spawns the `CH_LANDMARK_WOTS = 10` piggybacked WOTS-C share broadcaster + asynchronous
 /// 58-query Proven Johnson-Bound `FinalityAggregateAir` STARK aggregator (`RFC-004` §4.1).
 pub fn spawn_landmark_wots_actor<E, S, R>(
@@ -6055,6 +6100,7 @@ where
         let mut buffered_unverified: BTreeMap<u64, BTreeMap<u32, qtn_zk::LandmarkWotsShare>> =
             BTreeMap::new();
         let mut proven_landmarks: BTreeSet<u64> = BTreeSet::new();
+        let mut latest_local_id = 0u64;
 
         let try_prove_and_broadcast =
             |lm_id: u64,
@@ -6165,6 +6211,18 @@ where
 
             match event {
                 Ok(lm) => {
+                    // Only local finalized landmarks advance the window.
+                    latest_local_id = latest_local_id.max(lm.landmark_id);
+                    let floor = latest_local_id.saturating_sub(511);
+                    proven_landmarks.retain(|id| *id >= floor);
+                    eligible.retain(|id| *id >= floor);
+                    buffered_unverified.retain(|id, _| {
+                        *id >= latest_local_id.saturating_sub(EARLY_LANDMARKS as u64)
+                            && *id <= latest_local_id.saturating_add(EARLY_LANDMARKS as u64)
+                    });
+                    if lm.landmark_id < floor {
+                        continue;
+                    }
                     if matches!(lm.auth, L1LandmarkAuthProof::Stark { .. }) {
                         proven_landmarks.insert(lm.landmark_id);
                         continue;
@@ -6276,7 +6334,9 @@ where
                                 continue;
                             }
                             let lm_id = share.landmark_id;
-                            if proven_landmarks.contains(&lm_id) {
+                            if lm_id < latest_local_id.saturating_sub(511)
+                                || proven_landmarks.contains(&lm_id)
+                            {
                                 continue;
                             }
                             if let Some((lm, ckpt_digest, salt)) = local_landmarks.get(&lm_id) {
@@ -6309,8 +6369,13 @@ where
                                         &mut sender,
                                     );
                                 }
-                            } else if buffered_unverified.len() < 32 {
-                                let m = buffered_unverified.entry(lm_id).or_default();
+                            } else if lm_id
+                                >= latest_local_id.saturating_sub(EARLY_LANDMARKS as u64)
+                                && (latest_local_id == 0
+                                    || lm_id
+                                        <= latest_local_id.saturating_add(EARLY_LANDMARKS as u64))
+                            {
+                                let m = early_share_bucket(&mut buffered_unverified, lm_id);
                                 if m.len() < cfg.validator_wots_epoch_roots.len() {
                                     m.entry(vid).or_insert(share);
                                 }
@@ -6321,7 +6386,8 @@ where
                             statement,
                             stark_proof,
                         } => {
-                            if proven_landmarks.contains(&landmark_id)
+                            if landmark_id < latest_local_id.saturating_sub(511)
+                                || proven_landmarks.contains(&landmark_id)
                                 || *statement.validator_set_root != cfg.wots_validator_merkle_root
                                 || statement.validator_count as usize
                                     != cfg.validator_wots_epoch_roots.len()
@@ -6650,6 +6716,21 @@ mod tests {
         },
         system_ops::SystemOp,
     };
+
+    #[test]
+    fn early_wots_shares_can_progress_after_buffer_saturation() {
+        let mut early = BTreeMap::<u64, usize>::new();
+        for id in 1..=32 {
+            *early_share_bucket(&mut early, id) = 1;
+        }
+        *early_share_bucket(&mut early, 2) += 1;
+        assert_eq!(early.len(), 32);
+        assert_eq!(early[&2], 2);
+        *early_share_bucket(&mut early, 33) = 1;
+        assert!(!early.contains_key(&1));
+        assert_eq!(early[&33], 1);
+        assert_eq!(early.len(), 32);
+    }
 
     #[test]
     fn micro_batch_admission_keeps_batches_with_finalized_duplicates() {
@@ -7642,7 +7723,7 @@ mod tests {
                 let sb = cbor2::to_canonical_vec(&entry.simplex_block).unwrap();
                 prod_store
                     .commit_block(
-                        FinalizedBlockArchive {
+                        crate::storage_engine::FinalizedBlockArchive {
                             ledger_block: &entry.ledger_block,
                             simplex_digest: digest_bytes(&entry.digest),
                             simplex_block: &sb,
