@@ -159,7 +159,7 @@ const PI_TARGET: usize = 64; // 10
 const PI_STEP_SPLITS: usize = 74; // 7 * 30 = 210 (`[a48, b_g1, b_g3, a16, a8, b_fused, b_quot]`)
 const PI_FOLD_SPLITS: usize = PI_STEP_SPLITS + 7 * 30; // 85 * 30 = 2550 (`284..2834`)
 const PI_A_LO_POWERS: usize = PI_FOLD_SPLITS + NUM_FOLD_GROUPS * 30; // 48 * 15 = 720 (`a^0 .. a^47`)
-const PI_A_FULL_POWERS: usize = PI_A_LO_POWERS + 48 * 15; // 8 * 30 = 240 (`a^0 .. a^8`)
+const PI_A_FULL_POWERS: usize = PI_A_LO_POWERS + 48 * 15; // 8 * 30 = 240 (`a^0 .. a^7`)
 const PI_FUSED_P_POWERS: usize = PI_A_FULL_POWERS + 8 * 30; // 8 * 30 = 240 (`(-mu) * a^{0..7}`)
 const PI_FUSED_YLO_POWERS: usize = PI_FUSED_P_POWERS + 8 * 30; // 8 * 15 = 120 (`w_ylo * a^{0..7}`)
 const PI_FUSED_YHI_POWERS: usize = PI_FUSED_YLO_POWERS + 8 * 15; // 8 * 15 = 120 (`w_yhi * a^{0..7}`)

@@ -1755,7 +1755,7 @@ impl WorkerNetwork {
                 incoming,
             } => {
                 let key = (call_id, decision);
-                let Some((_, deadline, st)) = live.vetkd_sample_g.get_mut(&key) else {
+                let Some((last, deadline, st)) = live.vetkd_sample_g.get_mut(&key) else {
                     return Err("no active VetKdSampleGBegin session for order".into());
                 };
                 if v.data.epoch != st.epoch
@@ -1766,6 +1766,8 @@ impl WorkerNetwork {
                     live.cancel_vetkd(key);
                     return Err("expired SampleG session".into());
                 }
+                // `reap` drops idle sessions only; an advancing relay stays live.
+                *last = std::time::Instant::now();
                 let session_id = st.session_id;
                 let slot_id = st.slot_id;
                 return match st.step(incoming) {
