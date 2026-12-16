@@ -3,7 +3,7 @@
 //! The supervisor receives votes and encrypted outputs, never vault contents.
 use crate::{
     authorization::VerifiedOrder,
-    ceremony_net::{Mesh, Network, Peer, SealedDelivery},
+    ceremony_net::{Mesh, Network, Peer, SealedDelivery, StoredKey},
     mldsa_scheme::MlDsa65PrivateKey,
     signer_worker::{CheckedBatch, CheckedWinner, DeliveryResult, Inbox},
 };
@@ -948,6 +948,7 @@ pub struct WorkerNetwork {
     http: UpstreamKeepAlivePool,
     reports: std::sync::mpsc::SyncSender<HeadRequest>,
     genesis: QtnGenesisTemplate,
+    dev_vetkd: Option<StoredKey>,
     scheme: MlDsa65SimplexScheme,
     validators: Vec<(MlDsa65PublicKey, SocketAddr)>,
     peers: BTreeMap<u32, Peer>,
@@ -1083,16 +1084,24 @@ impl WorkerNetwork {
             .try_collect()
             .map_err(|_| "invalid validator set")?;
         let scheme = MlDsa65SimplexScheme::verifier(default_simplex_namespace(), roster);
-        let genesis = if dev {
-            PublicGenesis::load_local_testnet(genesis, chain, keys)?
+        let (genesis, dev_vetkd) = if dev {
+            let verified = PublicGenesis::load_local_testnet(genesis, chain, keys)?;
+            let document: PublicGenesis = decode(genesis, 8 * 1024 * 1024)?;
+            let transcript = document
+                .dkg_transcripts
+                .get(&Slot::VetKd)
+                .ok_or("missing genesis vetKD transcript")?;
+            let key = StoredKey::dev_vetkd(&verified, *transcript)?;
+            (verified, Some(key))
         } else {
-            PublicGenesis::load(genesis, chain, keys)?
+            (PublicGenesis::load(genesis, chain, keys)?, None)
         };
         let http = UpstreamKeepAlivePool::new();
         Ok(Self {
             reports: head_readers(&http, validators.len())?,
             http,
             genesis,
+            dev_vetkd,
             scheme,
             validators,
             peers: BTreeMap::new(),
@@ -1100,6 +1109,24 @@ impl WorkerNetwork {
             dev,
         })
     }
+    fn vetkd_key<'a, E: Context>(
+        &'a self,
+        v: &'a IsolatedSignerVault<E>,
+    ) -> Result<&'a StoredKey, String> {
+        if let Some(key) = v.data.offline.as_ref() {
+            return Ok(key);
+        }
+        let key = self.dev_vetkd.as_ref().ok_or("missing stored committee")?;
+        if !self.dev
+            || v.data.epoch != 1
+            || v.data.key_slot != Slot::VetKd
+            || key.commitments.get(&v.data.node_id).map(|c| **c) != Some(v.verified_commitment()?)
+        {
+            return Err("wrong dev genesis vetKD opening".into());
+        }
+        Ok(key)
+    }
+
     pub fn with_peers(mut self, bytes: &[u8]) -> Result<Self, String> {
         self.peers = decode(bytes, 128 * 1024)?;
         if self.peers.len() > qtn_core::committee::MAX_COMMITTEE_MEMBERS
@@ -1935,14 +1962,14 @@ impl WorkerNetwork {
                 if live.vetkd_sample_g.len() >= MAX_CONCURRENT_SAMPLE_G_SESSIONS {
                     return Err("WORKER_VETKD_BUSY".into());
                 }
-                let prepared = prepared
-                    .map(|digest| {
-                        live.preparation
-                            .take()
-                            .ok_or("missing SampleG preparation")?
-                            .take(digest, v.data.epoch)
-                    })
-                    .transpose()?;
+                // Release every background link before reusing the fixed
+                // endpoint. Even a finished pool task may contain a live actor.
+                live.pool = None;
+                let prepared = match (prepared, live.preparation.take()) {
+                    (Some(digest), Some(work)) => Some(work.take(digest, v.data.epoch)?),
+                    (Some(_), None) => return Err("missing SampleG preparation".into()),
+                    (None, _) => None,
+                };
                 let (mut mesh, session) = self.sample_g_mesh(v, &auth, decision)?;
                 let (state, _, _, msg) = v
                     .vetkd_sample_g_begin(&auth, &master, true, prepared)
@@ -2052,6 +2079,7 @@ impl WorkerNetwork {
                     });
                 }
                 if live.pool.is_none() {
+                    live.preparation = None;
                     live.pool = Some(self.start_pool(v, pass, capacity, true).await?);
                 }
                 return Ok(Reply::Refilling {
@@ -2220,6 +2248,11 @@ impl WorkerNetwork {
                     return Err("wrong staged rotation".into());
                 }
                 let job = decode::<Job>(&request, MAX_JOB)?;
+                // Candidate and active epochs share the worker's endpoint.
+                if matches!(job, Job::RunVetKdSampleG { .. }) {
+                    live.pool = None;
+                    live.preparation = None;
+                }
                 v.swap_staged()?;
                 let result = Box::pin(self.run(v, staged, job)).await;
                 staged.reap(v);

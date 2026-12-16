@@ -22,7 +22,7 @@ use qtn_node::{
 };
 
 use serde_json::json;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
@@ -1069,6 +1069,7 @@ fn exchange(workers: &mut Workers, ids: &[u32], job: &Job) -> Result<Vec<(u32, R
             && !matches!(
                 job,
                 Job::ApproveDerivation { .. }
+                    | Job::PrepareSampleG { .. }
                     | Job::RunVetKdSampleG { .. }
                     | Job::CloseVetKd { .. }
                     | Job::Signing {
@@ -1092,9 +1093,65 @@ struct VetKdHealth {
 }
 
 impl VetKdHealth {
+    fn cancel_preparation(&mut self, workers: &mut Workers) {
+        self.prepared = None;
+        let old: Vec<_> = self
+            .preparing
+            .drain(..)
+            .filter_map(|(id, pid)| workers.get(&id).filter(|w| w.child.id() == pid).map(|_| id))
+            .collect();
+        if !old.is_empty() {
+            let _ = exchange(workers, &old, &Job::PrepareSampleG { signers: vec![] });
+        }
+    }
+
+    fn poll_preparation(
+        &mut self,
+        workers: &mut Workers,
+        ids: &[u32],
+    ) -> Result<Option<Id>, String> {
+        let replies = exchange(
+            workers,
+            ids,
+            &Job::PrepareSampleG {
+                signers: ids.to_vec(),
+            },
+        )?;
+        self.observe(ids, &replies);
+        if !replies.iter().map(|r| r.0).eq(ids.iter().copied()) {
+            return Err("missing preparation worker".into());
+        }
+        let mut agreed = None;
+        let mut complete = true;
+        for (_, reply) in replies {
+            match reply {
+                Reply::SampleGPreparation { prepared: Some(d) } => {
+                    if *agreed.get_or_insert(d) != d {
+                        return Err("preparation transcript mismatch".into());
+                    }
+                }
+                Reply::SampleGPreparation { prepared: None } => complete = false,
+                Reply::Refused { reason } => return Err(reason),
+                _ => return Err("unexpected SampleG preparation status".into()),
+            }
+        }
+        Ok(agreed.filter(|_| complete))
+    }
+
+    fn preparation_failed(&mut self, workers: &mut Workers, threshold: usize, error: String) {
+        self.cancel_preparation(workers);
+        let now = Instant::now();
+        let healthy = workers
+            .keys()
+            .filter(|id| self.excluded.get(*id).is_none_or(|until| *until <= now))
+            .count();
+        let delay = if healthy >= threshold { 2 } else { 30 };
+        self.next_prepare = Some(now + Duration::from_secs(delay));
+        eprintln!("[driver] SampleG preparation failed, retry in {delay}s: {error}");
+    }
+
     fn precompute(&mut self, workers: &mut Workers, threshold: usize) {
-        if threshold < 5
-            || threshold % 2 == 0
+        if threshold < 3
             || workers.len() < threshold
             || self.next_prepare.is_some_and(|t| Instant::now() < t)
         {
@@ -1108,55 +1165,51 @@ impl VetKdHealth {
             .map(|&id| (id, workers[&id].child.id()))
             .collect();
         if group != self.preparing {
-            if !self.preparing.is_empty() {
-                let old: Vec<_> = self
-                    .preparing
-                    .iter()
-                    .map(|x| x.0)
-                    .filter(|id| workers.contains_key(id))
-                    .collect();
-                let _ = exchange(workers, &old, &Job::PrepareSampleG { signers: vec![] });
-            }
+            self.cancel_preparation(workers);
             self.preparing = group;
-            self.prepared = None;
         }
         if self.prepared.is_some() {
             return;
         }
         self.next_prepare = Some(Instant::now() + Duration::from_secs(1));
-        let result = exchange(
-            workers,
-            &ids,
-            &Job::PrepareSampleG {
-                signers: ids.clone(),
-            },
-        )
-        .and_then(|replies| {
-            let mut agreed = None;
-            let mut complete = true;
-            for (_, reply) in replies {
-                match reply {
-                    Reply::SampleGPreparation { prepared: Some(d) } => {
-                        if *agreed.get_or_insert(d) != d {
-                            return Err("preparation transcript mismatch".into());
-                        }
-                    }
-                    Reply::SampleGPreparation { prepared: None } => complete = false,
-                    Reply::Refused { reason } => return Err(reason),
-                    _ => return Err("unexpected SampleG preparation status".into()),
-                }
-            }
-            Ok(agreed.filter(|_| complete))
-        });
-        match result {
+        match self.poll_preparation(workers, &ids) {
             Ok(ready) => self.prepared = ready,
-            Err(e) => {
-                eprintln!("[driver] online SampleG fallback, preparation failed: {e}");
-                let _ = exchange(workers, &ids, &Job::PrepareSampleG { signers: vec![] });
-                self.preparing.clear();
-                self.next_prepare = Some(Instant::now() + Duration::from_secs(30));
-            }
+            Err(e) => self.preparation_failed(workers, threshold, e),
         }
+    }
+
+    /// An order can arrive between the worker completing preparation and the
+    /// next idle poll. Query the original processes once, without waiting for
+    /// unfinished sampling. Never transfer material across a process restart.
+    fn take_preparation(&mut self, workers: &mut Workers, signers: &[u32]) -> Option<Id> {
+        if self.preparing.len() != signers.len()
+            || self
+                .preparing
+                .iter()
+                .zip(signers)
+                .any(|(&(id, pid), &selected)| {
+                    id != selected || workers.get(&id).is_none_or(|w| w.child.id() != pid)
+                })
+        {
+            self.cancel_preparation(workers);
+            return None;
+        }
+        let ready = match self.prepared.take() {
+            Some(d) => Some(d),
+            None => match self.poll_preparation(workers, signers) {
+                Ok(d) => d,
+                Err(e) => {
+                    self.preparation_failed(workers, signers.len(), e);
+                    return None;
+                }
+            },
+        };
+        if ready.is_some() {
+            self.preparing.clear();
+        } else {
+            self.cancel_preparation(workers);
+        }
+        ready
     }
 
     fn exclude(&mut self, id: u32) {
@@ -1187,34 +1240,39 @@ impl VetKdHealth {
     fn observe(&mut self, ids: &[u32], replies: &[(u32, Reply)]) {
         // A disconnected peer often causes every other participant to abort.
         // Keep peer reports local. A single reporter cannot eject a healthy peer.
-        let mut reports = BTreeMap::new();
-        let mut refused = Vec::new();
+        let mut reports = BTreeMap::<u32, BTreeSet<u32>>::new();
         for &id in ids {
-            match replies.iter().find(|r| r.0 == id).map(|r| &r.1) {
-                None => self.exclude(id),
-                Some(Reply::Refused { reason }) => {
-                    refused.push(id);
-                    if let Some(peer) = reason
-                        .strip_prefix("mpc peer ")
-                        .and_then(|s| s.split_once(':'))
-                        .and_then(|(s, _)| s.trim_matches(['[', ']']).parse::<u32>().ok())
-                    {
-                        if id != peer && ids.contains(&peer) {
-                            *reports.entry(peer).or_insert(0usize) += 1;
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        for (id, count) in reports {
-            if count > (ids.len() - 1) / 2 {
-                self.exclude(id)
-            }
-        }
-        if refused.len() <= (ids.len() - 1) / 2 {
-            for id in refused {
+            let Some((_, reply)) = replies.iter().find(|r| r.0 == id) else {
                 self.exclude(id);
+                continue;
+            };
+            let Reply::Refused { reason } = reply else {
+                continue;
+            };
+            let Some(report) = reason.strip_prefix("mpc peer ") else {
+                self.exclude(id);
+                continue;
+            };
+            let Some((peers, _)) = report.split_once(':') else {
+                continue;
+            };
+            let peers = peers
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .unwrap_or(peers);
+            for peer in peers
+                .split(',')
+                .filter_map(|s| s.trim().parse::<u32>().ok())
+            {
+                if peer != id && ids.contains(&peer) {
+                    reports.entry(peer).or_default().insert(id);
+                }
+            }
+        }
+        let f = ids.len().saturating_sub(1) / 2;
+        for (peer, reporters) in reports {
+            if reporters.len() > f {
+                self.exclude(peer);
             }
         }
     }
@@ -1288,16 +1346,7 @@ fn derive_receipt(
     let start = Instant::now();
     let direct = signers.iter().all(|id| workers[id].auth.is_some()) && signers.len() >= 3;
     let shares = if direct {
-        let prepared = if health
-            .preparing
-            .iter()
-            .copied()
-            .eq(signers.iter().map(|&id| (id, workers[&id].child.id())))
-        {
-            health.prepared.take()
-        } else {
-            None
-        };
+        let prepared = health.take_preparation(workers, signers);
         let replies = exchange(
             workers,
             signers,
@@ -1320,6 +1369,7 @@ fn derive_receipt(
             })
             .collect::<Result<Vec<_>, String>>()?
     } else {
+        health.cancel_preparation(workers);
         // Standalone pipe fixtures do not have a pinned mesh roster.
         worker_rpc::drive_vetkd_rounds(call_id, decision, |job| {
             let replies = exchange(workers, signers, job)?;
@@ -1461,14 +1511,30 @@ mod issuer;
 /// transaction nonce is entrusted to the background worker.
 #[derive(Default)]
 struct PoolScheduler {
+    in_flight: bool,
     after: Option<Instant>,
     failures: u32,
 }
 
 impl PoolScheduler {
+    fn cancel(&mut self, workers: &mut Workers) {
+        if std::mem::take(&mut self.in_flight) {
+            let all: Vec<_> = workers.keys().copied().collect();
+            let _ = exchange(
+                workers,
+                &all,
+                &Job::Refill {
+                    capacity: 0,
+                    finish: false,
+                },
+            );
+        }
+    }
+
     fn poll(
         &mut self,
         workers: &mut Workers,
+        health: &mut VetKdHealth,
         count: usize,
         dir: &std::path::Path,
         epoch: u64,
@@ -1487,10 +1553,13 @@ impl PoolScheduler {
             .min(qtn_core::threshold::MASTER_LIMIT);
         let path = dir.join(format!("pool-{epoch}-{target}.cbor"));
         if path.is_file() {
+            self.cancel(workers);
             return;
         }
+        health.cancel_preparation(workers);
         let ids: Vec<_> = workers.keys().copied().collect();
-        let mut run = || -> Result<(), String> {
+        self.in_flight = true;
+        let mut run = || -> Result<bool, String> {
             if ids.len() != count {
                 return Err("missing holder".into());
             }
@@ -1511,7 +1580,7 @@ impl PoolScheduler {
                 }
             }
             if !ready {
-                return Ok(());
+                return Ok(false);
             }
             let mut proposal = None;
             for (_, r) in exchange(
@@ -1546,24 +1615,21 @@ impl PoolScheduler {
                 "[driver] vetKD pool ready for operator signing: {}",
                 path.display()
             );
-            Ok(())
+            Ok(true)
         };
 
-        if let Err(e) = run() {
-            let _ = exchange(
-                workers,
-                &ids,
-                &Job::Refill {
-                    capacity: 0,
-                    finish: false,
-                },
-            );
-            self.failures = (self.failures + 1).min(5);
-            let delay = 5 << self.failures;
-            self.after = Some(Instant::now() + Duration::from_secs(delay));
-            eprintln!("[driver] vetKD pool refill failed ({remaining} slots remaining), retry in {delay}s: {e}");
-        } else {
-            self.after = Some(Instant::now() + Duration::from_secs(1));
+        match run() {
+            Ok(finished) => {
+                self.in_flight = !finished;
+                self.after = Some(Instant::now() + Duration::from_secs(1));
+            }
+            Err(e) => {
+                self.cancel(workers);
+                self.failures = (self.failures + 1).min(5);
+                let delay = 5 << self.failures;
+                self.after = Some(Instant::now() + Duration::from_secs(delay));
+                eprintln!("[driver] vetKD pool refill failed ({remaining} slots remaining), retry in {delay}s: {e}");
+            }
         }
     }
 }
@@ -1668,6 +1734,8 @@ fn run_autonomous_order_driver(
                     }
                     let current = (v["vetkd_epoch"].as_u64(), v["vetkd_capacity"].as_u64());
                     if last_capacity != Some(current) {
+                        refill.cancel(&mut workers);
+                        health.cancel_preparation(&mut workers);
                         let all: Vec<_> = workers.keys().copied().collect();
                         if exchange(&mut workers, &all, &Job::ReconcileRotation).is_ok_and(
                             |replies| {
@@ -1678,7 +1746,6 @@ fn run_autonomous_order_driver(
                         ) {
                             last_capacity = Some(current);
                             refill = PoolScheduler::default();
-                            health.prepared = None;
                         }
                     }
                     let mut active = std::collections::BTreeSet::new();
@@ -1725,6 +1792,11 @@ fn run_autonomous_order_driver(
                             continue;
                         }
                         retry.insert(path.clone(), Instant::now() + Duration::from_secs(5));
+                        // A refill is an all-holder exchange. Cancel it on the
+                        // whole roster before a subset rebinds for an order.
+                        if decision.is_some() && !path.exists() {
+                            refill.cancel(&mut workers);
+                        }
                         match pending_command(
                             &mut workers,
                             &mut health,
@@ -1755,15 +1827,20 @@ fn run_autonomous_order_driver(
                         && specs.iter().all(|sp| sp.mpc_peers.is_some())
                     {
                         if let (Some(epoch), Some(capacity)) = current {
-                            refill.poll(
-                                &mut workers,
-                                specs.len(),
-                                &dir,
-                                epoch,
-                                capacity,
-                                remaining,
-                            );
-                            if remaining > 0 && active.is_empty() {
+                            // Preserve a warm group between approval and delivery.
+                            // Otherwise keep replenishing even under sustained load.
+                            if health.preparing.is_empty() || active.is_empty() || remaining == 0 {
+                                refill.poll(
+                                    &mut workers,
+                                    &mut health,
+                                    specs.len(),
+                                    &dir,
+                                    epoch,
+                                    capacity,
+                                    remaining,
+                                );
+                            }
+                            if !refill.in_flight && remaining > 0 && active.is_empty() {
                                 health.precompute(&mut workers, threshold);
                             }
                         }
@@ -1820,6 +1897,175 @@ mod tests {
         health.observe(&ids, &errors);
         assert_eq!(health.excluded.keys().copied().collect::<Vec<_>>(), vec![5]);
         assert!(!health.candidates(1..=13, 9, 1)[..9].contains(&5));
+    }
+
+    #[test]
+    fn multi_peer_reports_count_each_selected_reporter_once() {
+        let ids: Vec<_> = (1..=9).collect();
+        let refused = |node, reason: &str| {
+            (
+                node,
+                Reply::Refused {
+                    reason: reason.into(),
+                },
+            )
+        };
+        let mut health = VetKdHealth::default();
+        let mut replies: Vec<_> = (1..=4)
+            .map(|id| refused(id, "mpc peer [5, 8, 8, 42]: inbound connection timeout"))
+            .collect();
+        replies.extend([6, 7, 9].map(|id| refused(id, "mpc peer 5: connection timeout")));
+        // A peer error from 5 or 8 does not by itself identify the failed node.
+        replies.push(refused(5, "mpc peer 5: connection timeout"));
+        replies.push(refused(8, "mpc peer 8: connection timeout"));
+        health.observe(&ids, &replies);
+        assert_eq!(health.excluded.keys().copied().collect::<Vec<_>>(), vec![5]);
+        let next = [1, 2, 3, 4, 6, 7, 8, 9, 10];
+        let replies = next.map(|id| refused(id, "mpc peer [8]: inbound connection timeout"));
+        health.observe(&next, &replies);
+        assert_eq!(
+            health.excluded.keys().copied().collect::<Vec<_>>(),
+            vec![5, 8]
+        );
+
+        let mut health = VetKdHealth::default();
+        let replies: Vec<_> = (1..=7)
+            .map(|id| refused(id, "mpc peer [8, 9]: inbound connection timeout"))
+            // Neither target has a local failure. Only the independent lists
+            // above can cause both cooldowns in this round.
+            .chain([8, 9].map(|id| refused(id, "mpc peer []: connection timeout")))
+            .collect();
+        health.observe(&ids, &replies);
+        assert_eq!(
+            health.excluded.keys().copied().collect::<Vec<_>>(),
+            vec![8, 9]
+        );
+        let retry = health.candidates(1..=13, 9, 1);
+        assert!(retry[..9].iter().all(|id| !matches!(id, 8 | 9)));
+        assert!(retry[..9].iter().filter(|&&id| id >= 10).count() >= 2);
+
+        // Missing replies and local failures are actionable even when many
+        // peers were affected, without cooling down the reporting holders.
+        let mut health = VetKdHealth::default();
+        let replies: Vec<_> = (1..=4)
+            .map(|id| refused(id, "mpc peer [5, 8]: inbound connection timeout"))
+            .chain([6, 7, 9].map(|id| refused(id, "mpc peer 5: connection timeout")))
+            .chain([refused(8, "no available slot")])
+            .collect();
+        health.observe(&ids, &replies);
+        assert_eq!(
+            health.excluded.keys().copied().collect::<Vec<_>>(),
+            vec![5, 8]
+        );
+    }
+
+    #[test]
+    fn orders_harvest_preparation_once_and_cancel_unfinished_or_changed_groups() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let cancelled = Arc::new(AtomicUsize::new(0));
+        let mode = Arc::new(AtomicUsize::new(0));
+        let mut workers = Workers::new();
+        let digest = Id::new([42; 32]);
+        for node in 1..=4 {
+            let child = Command::new(std::env::current_exe().unwrap())
+                .arg("--list")
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap();
+            let (requests, rx) = mpsc::sync_channel::<Arc<Vec<u8>>>(1);
+            let (tx, replies) = mpsc::sync_channel(1);
+            let (calls, cancelled, mode) = (calls.clone(), cancelled.clone(), mode.clone());
+            std::thread::spawn(move || {
+                while let Ok(frame) = rx.recv() {
+                    let raw = worker_rpc::read_frame(&mut frame.as_slice())
+                        .unwrap()
+                        .unwrap();
+                    let job = qtn_zk::threshold::decode(&raw, worker_rpc::MAX_JOB).unwrap();
+                    let reply = match job {
+                        Job::PrepareSampleG { signers } if signers.is_empty() => {
+                            cancelled.fetch_add(1, Ordering::SeqCst);
+                            Reply::Discarded
+                        }
+                        Job::PrepareSampleG { signers } => {
+                            assert!(signers.contains(&node));
+                            calls.fetch_add(1, Ordering::SeqCst);
+                            match mode.load(Ordering::SeqCst) {
+                                0 => Reply::SampleGPreparation { prepared: None },
+                                2 if node == 2 => Reply::Refused {
+                                    reason: "unavailable".into(),
+                                },
+                                _ => Reply::SampleGPreparation {
+                                    prepared: Some(digest),
+                                },
+                            }
+                        }
+                        Job::Refill { capacity: 0, .. } => Reply::Discarded,
+                        Job::Refill { finish: false, .. } => Reply::Refilling { pool_ready: false },
+                        _ => panic!("unexpected job during preparation"),
+                    };
+                    if tx.send(Ok(reply)).is_err() {
+                        break;
+                    }
+                }
+            });
+            workers.insert(
+                node,
+                DriverWorker {
+                    child,
+                    auth: None,
+                    requests,
+                    replies,
+                },
+            );
+        }
+        let mut health = VetKdHealth::default();
+        health.precompute(&mut workers, 3);
+        assert!(health.prepared.is_none());
+        mode.store(1, Ordering::SeqCst);
+        assert_eq!(
+            health.take_preparation(&mut workers, &[1, 2, 3]),
+            Some(digest)
+        );
+        assert_eq!(health.take_preparation(&mut workers, &[1, 2, 3]), None);
+        assert_eq!(calls.load(Ordering::SeqCst), 6);
+        assert_eq!(cancelled.load(Ordering::SeqCst), 0);
+
+        health.next_prepare = None;
+        health.precompute(&mut workers, 4);
+        assert_eq!(
+            health.take_preparation(&mut workers, &[1, 2, 3, 4]),
+            Some(digest)
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 10);
+        mode.store(0, Ordering::SeqCst);
+        for ids in [[1, 2, 3], [1, 2, 4]] {
+            health.next_prepare = None;
+            health.precompute(&mut workers, 3);
+            assert_eq!(health.take_preparation(&mut workers, &ids), None);
+            assert!(health.preparing.is_empty());
+        }
+        assert_eq!(cancelled.load(Ordering::SeqCst), 6);
+        assert_eq!(calls.load(Ordering::SeqCst), 19);
+
+        // A failed preflight rotates to a healthy spare after a short delay.
+        mode.store(2, Ordering::SeqCst);
+        health.next_prepare = None;
+        health.precompute(&mut workers, 3);
+        assert_eq!(health.excluded.keys().copied().collect::<Vec<_>>(), vec![2]);
+        assert!(health.next_prepare.unwrap() <= Instant::now() + Duration::from_secs(2));
+        health.next_prepare = None;
+        health.precompute(&mut workers, 3);
+        assert_eq!(health.prepared, Some(digest));
+
+        let mut pool = PoolScheduler::default();
+        let dir = std::env::temp_dir().join(format!("qtn-refill-test-{}", std::process::id()));
+        pool.poll(&mut workers, &mut health, 4, &dir, 1, 64, 32);
+        assert!(pool.in_flight && health.preparing.is_empty() && health.prepared.is_none());
+        pool.poll(&mut workers, &mut health, 4, &dir, 1, 64, 32);
+        assert!(pool.in_flight);
+        pool.cancel(&mut workers);
+        assert!(!pool.in_flight);
     }
 
     #[test]

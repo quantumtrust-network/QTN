@@ -942,20 +942,33 @@ where
         // Below one digit plane, broadcast the same masked DN07 residuals
         // that the kings interpolate. This saves a return trip. Larger
         // batches retain the striped king schedule to bound network use.
-        if self.direct && n <= NUM_Y && self.basis_len == t {
-            let d = Zeroizing::new(
-                (0..n)
-                    .map(|i| sub_mp12(mul_fast_mp12(xs[i], ys[i]), r_2f[i]))
-                    .collect::<Vec<_>>(),
-            );
+        if self.direct && n <= NUM_Y {
+            // An even quorum has one extra recipient beyond the 2f+1
+            // interpolation basis. It participates but sends no evaluation.
+            let payload = if in_basis {
+                let d = Zeroizing::new(
+                    (0..n)
+                        .map(|i| sub_mp12(mul_fast_mp12(xs[i], ys[i]), r_2f[i]))
+                        .collect::<Vec<_>>(),
+                );
+                pack_u32_vec(&d)
+            } else {
+                Vec::new()
+            };
             let round = self.next_round()?;
-            let (rows, _, tr) = (self.exchange)(round, pack_u32_vec(&d), BTreeMap::new())?;
+            let (rows, _, tr) = (self.exchange)(round, payload, BTreeMap::new())?;
             self.last_transcript = tr;
             if !rows.iter().map(|p| p.0).eq(self.signers.iter().copied()) {
                 return Err("invalid DN07 basis".into());
             }
             let mut out = r_f;
-            for ((_, raw), &w) in rows.iter().zip(&self.lam_2f_at_0) {
+            for (i, (_, raw)) in rows.iter().enumerate() {
+                let Some(&w) = self.lam_2f_at_0.get(i) else {
+                    if !raw.is_empty() {
+                        return Err("unexpected DN07 non-basis evaluation".into());
+                    }
+                    continue;
+                };
                 for (v, d) in out.iter_mut().zip(unpack_u32_vec(raw, n)?) {
                     *v = add_mp12(*v, mul_fast_mp12(w, d));
                 }
@@ -2681,6 +2694,33 @@ mod tests {
     }
 
     #[test]
+    fn direct_mul_rejects_an_extra_non_basis_evaluation() {
+        let mut ctx = Mp12ActiveMpcContext::new(
+            31,
+            1,
+            1,
+            0,
+            vec![1, 2, 3, 31],
+            1,
+            BTreeMap::new(),
+            ChaCha20Rng::seed_from_u64(30),
+            |_, payload, private| {
+                assert!(payload.is_empty() && private.is_empty());
+                let rows = [1, 2, 3, 31].map(|id| (id, pack_u32_vec(&[1])));
+                Ok((rows.into(), BTreeMap::new(), [0; 32]))
+            },
+        )
+        .unwrap();
+        ctx.direct = true;
+        ctx.preallocated_double_random = (Zeroizing::new(vec![0]), Zeroizing::new(vec![0]));
+        assert_eq!(
+            ctx.mul_batch(&[1], &[1], true).unwrap_err(),
+            "unexpected DN07 non-basis evaluation"
+        );
+        assert!(ctx.mul_tape_z.is_empty());
+    }
+
+    #[test]
     fn round_counter_is_injective_and_fails_closed() {
         let mut ctx = Mp12ActiveMpcContext::new(
             1,
@@ -2925,16 +2965,28 @@ mod tests {
 #[test]
 #[ignore = "opt-in single-order 9-of-13 latency measurement"]
 fn sample_g_order_latency() {
+    check_prepared_orders(&(1..=13).collect::<Vec<_>>(), 9, &[2, 10]);
+}
+
+#[cfg(test)]
+#[test]
+fn prepared_three_of_five_and_four_of_six_recover_identity_keys() {
+    check_prepared_orders(&[2, 9, 23, 31, 40], 3, &[0]);
+    check_prepared_orders(&[2, 9, 23, 31, 40, 47], 4, &[0]);
+}
+
+#[cfg(test)]
+fn check_prepared_orders(members: &[NodeId], threshold: usize, delays: &[u64]) {
     use crate::pq_vetkd::*;
-    use crate::shamir::setup_pairwise_prf_network;
+    use crate::shamir::setup_pairwise_prf_network_for_ids;
     use fips204::traits::KeyGen;
     use std::time::{Duration, Instant};
 
     let mut rng = ChaCha20Rng::seed_from_u64(7710);
-    let books = setup_pairwise_prf_network(13, &mut rng);
-    let ids: Vec<_> = (1..=13).collect();
-    let (master, reps) = run_pq_vetkd_dkg_with_ids(1, 9, &ids, 2, &books, &mut rng).unwrap();
-    let ids = &ids[..9];
+    let books = setup_pairwise_prf_network_for_ids(members, &mut rng);
+    let (master, reps) =
+        run_pq_vetkd_dkg_with_ids(1, threshold, members, delays.len(), &books, &mut rng).unwrap();
+    let ids = &members[..threshold];
     let mut auth = BTreeMap::new();
     let mut keys = BTreeMap::new();
     let mut roots = BTreeMap::new();
@@ -2949,7 +3001,7 @@ fn sample_g_order_latency() {
     }
     let (tpk, tsk) = generate_transport_keypair(&mut rng);
     let ct = pq_vetkd_encrypt(&master, "test", "acct", b"sealed", &mut rng);
-    for (slot, rtt) in [2, 10].into_iter().enumerate() {
+    for (slot, &rtt) in delays.iter().enumerate() {
         let sid = slot as u64 + 1;
         let session = protocol::Session {
             chain: "bench",
@@ -2968,7 +3020,7 @@ fn sample_g_order_latency() {
             versions: &BTreeMap::new(),
         };
         let offline = Instant::now();
-        let fresh = setup_pairwise_prf_network(9, &mut rng);
+        let fresh = setup_pairwise_prf_network_for_ids(ids, &mut rng);
         let mut channels = BTreeMap::new();
         let mut inputs = BTreeMap::new();
         for &id in ids {
@@ -3012,6 +3064,8 @@ fn sample_g_order_latency() {
                 .map(|h| h.join().unwrap())
                 .collect::<BTreeMap<_, _>>()
         });
+        let digest = prepared[&ids[0]].digest();
+        assert!(prepared.values().all(|p| p.digest() == digest));
         eprintln!("offline preparation={:?}", offline.elapsed());
         let start = Instant::now();
         let (mut states, mut msgs): (Vec<_>, Vec<_>) = ids
@@ -3026,7 +3080,7 @@ fn sample_g_order_latency() {
                     "acct",
                     None,
                     None,
-                    prepared.remove(id),
+                    Some(prepared.remove(id).unwrap()),
                 )
                 .unwrap()
             })
@@ -3072,7 +3126,8 @@ fn sample_g_order_latency() {
             b"sealed"
         );
         eprintln!(
-            "9-of-13 RTT={rtt}ms rounds={rounds} SampleG={sample:?} through client={:?}",
+            "{threshold}-of-{} RTT={rtt}ms rounds={rounds} SampleG={sample:?} through client={:?}",
+            members.len(),
             start.elapsed()
         );
     }

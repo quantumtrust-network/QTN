@@ -358,6 +358,19 @@ impl Link {
     }
 }
 
+/// Independent handles let a supervisor interrupt both halves of a blocked
+/// exchange while the worker still owns the Mesh and its session keys.
+#[derive(Clone, Default)]
+pub(crate) struct MeshAbort(std::sync::Arc<Vec<TcpStream>>);
+
+impl MeshAbort {
+    pub(crate) fn shutdown(&self) {
+        for stream in self.0.iter() {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
+
 pub struct Mesh {
     id: u32,
     session: Hash,
@@ -365,6 +378,16 @@ pub struct Mesh {
     links: BTreeMap<u32, Link>,
 }
 impl Mesh {
+    pub(crate) fn abort_handle(&self) -> Result<MeshAbort, String> {
+        let streams = self
+            .links
+            .values()
+            .map(|link| link.stream.try_clone())
+            .collect::<std::io::Result<Vec<_>>>()
+            .map_err(|e| format!("clone MPC stream for cancellation: {e}"))?;
+        Ok(MeshAbort(std::sync::Arc::new(streams)))
+    }
+
     /// Directional link secrets are fresh on every handshake. Deriving
     /// separate sampling seeds here permits abandoning an unfinished preparation
     /// without consuming (or ever reusing) epoch PRG positions.
@@ -853,6 +876,49 @@ impl Drop for StoredKey {
     }
 }
 impl StoredKey {
+    /// Local testnet fixtures install the epoch-one openings directly. Use
+    /// the already verified genesis roster and its actual transcript pin.
+    pub(crate) fn dev_vetkd(
+        genesis: &crate::consensus_node::QtnGenesisTemplate,
+        transcript_root: Id,
+    ) -> Result<Self, String> {
+        let snapshot = &genesis.genesis_snapshot;
+        let (_, state) = snapshot
+            .committee_epochs
+            .iter()
+            .find(|(slot, _)| *slot == Slot::VetKd)
+            .ok_or("missing genesis vetKD roster")?;
+        let regs: BTreeMap<_, _> = snapshot.l2_signers.iter().map(|(id, r)| (*id, r)).collect();
+        let mut roster = BTreeMap::new();
+        for (&id, account) in &state.members {
+            let reg = regs.get(account).ok_or("unregistered genesis vetKD peer")?;
+            let transport = state.transport_keys.get(&id).unwrap_or(&reg.kem_ek);
+            roster.insert(
+                id,
+                Id::new(hash("OfflinePeer", &(id, &reg.auth_pk, transport))?),
+            );
+        }
+        Ok(Self {
+            chain: genesis.chain_id.clone(),
+            key_id: Id::new(genesis.vetkd_mpk.master_key_id()?),
+            transcript_root,
+            roster,
+            rho: genesis.vetkd_mpk.rho_a,
+            full: Vec::new(),
+            output: Id::new(hash(
+                "CommitteeKeys",
+                &(
+                    &state.public_key_bytes,
+                    &state.share_commitments,
+                    &state.pairwise_seed_commitments,
+                ),
+            )?),
+            epoch_threshold: Some(state.threshold),
+            commitments: state.share_commitments.clone(),
+            pairs: state.pairwise_seed_commitments.clone(),
+        })
+    }
+
     #[cfg(test)]
     pub(crate) fn test_issuer(chain: &str) -> Self {
         let rho = Id::new([6; 32]);
@@ -1264,6 +1330,70 @@ impl<E: Context> IsolatedSignerVault<E> {
         })
         .await?;
         sign_threshold_vote(node, "GenesisMember", &message, key.raw_sk_bytes())
+    }
+}
+
+/// Stall a real Mesh exchange on both inbound sockets. Read one outbound
+/// frame per peer before cancelling so the test needs no scheduling sleeps.
+#[cfg(test)]
+pub(crate) fn assert_mesh_released_on_drop<T>(launch: impl FnOnce(Mesh, Hash) -> T) {
+    fn connected(listener: TcpListener) -> (Mesh, Vec<TcpStream>) {
+        let addr = listener.local_addr().unwrap();
+        let mut peers = Vec::new();
+        let mut links = BTreeMap::new();
+        for id in [2, 3] {
+            let peer = TcpStream::connect(addr).unwrap();
+            peer.set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let (stream, _) = listener.accept().unwrap();
+            links.insert(
+                id,
+                Link::new(
+                    stream,
+                    Zeroizing::new([id as u8; 32]),
+                    Zeroizing::new([9; 32]),
+                    MeshTimeouts::ONLINE.io,
+                )
+                .unwrap(),
+            );
+            peers.push(peer);
+        }
+        (
+            Mesh {
+                id: 1,
+                session: [42; 32],
+                round: 0,
+                links,
+            },
+            peers,
+        )
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (mesh, mut peers) = connected(listener);
+    let session = mesh.session;
+    let job = launch(mesh, session);
+    for peer in &mut peers {
+        read_frame(peer, crate::worker_rpc::sample_g::MAX_PACKET + 4114).unwrap();
+    }
+    let start = Instant::now();
+    drop(job);
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "cancellation waited for the I/O timeout"
+    );
+    let _next = connected(TcpListener::bind(addr).expect("old worker held the Mesh endpoint"));
+    for mut peer in peers {
+        peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        match peer.read(&mut [0; 1]) {
+            Ok(0) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+                ) => {}
+            other => panic!("old MPC connection still active: {other:?}"),
+        }
     }
 }
 

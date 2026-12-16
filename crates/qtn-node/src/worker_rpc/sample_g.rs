@@ -1,6 +1,7 @@
 //! The supervisor names a finalized decision. All SampleG traffic stays
 //! between its authenticated participants, including the final transcript echo.
 use super::*;
+use crate::ceremony_net::MeshAbort;
 use qtn_mpc::active::{MpcTransport, Packet};
 
 pub(crate) const DOMAIN: u8 = 47;
@@ -166,15 +167,60 @@ use qtn_core::mp12_mpc::{prepare_on_links, PreparedSampleG};
 pub(super) struct Preparation {
     ids: Vec<u32>,
     epoch: u64,
+    abort: MeshAbort,
     task: Option<std::thread::JoinHandle<Result<PreparedSampleG, String>>>,
     data: Option<PreparedSampleG>,
 }
 
+impl Drop for Preparation {
+    fn drop(&mut self) {
+        self.abort.shutdown();
+        if let Some(task) = self.task.take() {
+            let _ = task.join();
+        }
+    }
+}
+
 impl Preparation {
-    pub(super) fn take(self, digest: Id, epoch: u64) -> Result<PreparedSampleG, String> {
+    fn start(
+        mut mesh: Mesh,
+        session: Hash,
+        node: u32,
+        epoch: u64,
+        ids: Vec<u32>,
+    ) -> Result<Self, String> {
+        let abort = mesh.abort_handle()?;
+        let seeds = mesh.preparation_seeds()?;
+        let members = ids.clone();
+        let task = std::thread::Builder::new()
+            .name("vetkd-prepare".into())
+            .spawn(move || prepare_group(&mut mesh, session, node, epoch, &members, seeds))
+            .map_err(|e| e.to_string())?;
+        Ok(Self {
+            ids,
+            epoch,
+            abort,
+            task: Some(task),
+            data: None,
+        })
+    }
+
+    fn poll(&mut self) -> Result<Option<Id>, String> {
+        if self.task.as_ref().is_some_and(|t| t.is_finished()) {
+            let task = self.task.take().ok_or("missing preparation task")?;
+            self.data = Some(task.join().map_err(|_| "preparation stopped")??);
+            self.abort = MeshAbort::default();
+        }
+        Ok(self.data.as_ref().map(|p| Id::new(p.digest())))
+    }
+
+    pub(super) fn take(mut self, digest: Id, epoch: u64) -> Result<PreparedSampleG, String> {
+        if self.epoch != epoch || self.poll()? != Some(digest) {
+            return Err("stale SampleG preparation".into());
+        }
         self.data
-            .filter(|p| self.epoch == epoch && p.digest() == *digest)
-            .ok_or_else(|| "stale SampleG preparation".into())
+            .take()
+            .ok_or_else(|| "missing SampleG preparation".into())
     }
 }
 
@@ -189,39 +235,30 @@ impl WorkerNetwork {
             live.preparation = None;
             return Ok(Reply::Discarded);
         }
+        // A completed refill still owns the Mesh used by the final vote.
+        if live.pool.is_some() {
+            return Ok(Reply::SampleGPreparation { prepared: None });
+        }
         let node = v.data.node_id;
         let epoch = v.data.epoch;
-        let key = v
-            .data
-            .offline
-            .as_ref()
-            .ok_or("preparation needs a DKG roster")?;
+        let key = self.vetkd_key(v)?;
         if v.data.key_slot != Slot::VetKd
             || key.chain != self.genesis.chain_id
             || v.pending_rotation()?.is_some()
             || key.threshold() != ids.len()
-            || ids.len() % 2 != 1
+            || ids.len() < 3
             || !ids.contains(&node)
             || ids.windows(2).any(|w| w[0] >= w[1])
         {
             return Err("invalid preparation group".into());
         }
         if let Some(p) = live.preparation.as_mut() {
-            if p.ids != ids || p.epoch != epoch {
-                return Err("different preparation pending".into());
+            if p.ids == ids && p.epoch == epoch {
+                return Ok(Reply::SampleGPreparation {
+                    prepared: p.poll()?,
+                });
             }
-            if p.task.as_ref().is_some_and(|t| t.is_finished()) {
-                p.data = Some(
-                    p.task
-                        .take()
-                        .unwrap()
-                        .join()
-                        .map_err(|_| "preparation stopped")??,
-                );
-            }
-            return Ok(Reply::SampleGPreparation {
-                prepared: p.data.as_ref().map(|p| Id::new(p.digest())),
-            });
+            live.preparation = None;
         }
         let mut peers = BTreeMap::new();
         for &id in &ids {
@@ -248,19 +285,8 @@ impl WorkerNetwork {
         };
         let session = hash("VetKdPreparation", &net.plan)?;
         let io = SealedDelivery::for_network(&net, &v.data)?;
-        let mut mesh = Mesh::connect_online(&net, &v.data, &io, session)?;
-        let seeds = mesh.preparation_seeds()?;
-        let members = ids.clone();
-        let task = std::thread::Builder::new()
-            .name("vetkd-prepare".into())
-            .spawn(move || prepare_group(&mut mesh, session, node, epoch, &members, seeds))
-            .map_err(|e| e.to_string())?;
-        live.preparation = Some(Preparation {
-            ids,
-            epoch,
-            task: Some(task),
-            data: None,
-        });
+        let mesh = Mesh::connect_online(&net, &v.data, &io, session)?;
+        live.preparation = Some(Preparation::start(mesh, session, node, epoch, ids)?);
         Ok(Reply::SampleGPreparation { prepared: None })
     }
 }
@@ -305,6 +331,14 @@ fn prepare_group(
                 .collect()
         },
     )
+}
+
+#[cfg(test)]
+#[test]
+fn cancelling_preparation_releases_the_listener_port() {
+    crate::ceremony_net::assert_mesh_released_on_drop(|mesh, session| {
+        Preparation::start(mesh, session, 1, 1, vec![1, 2, 3]).unwrap()
+    });
 }
 
 #[cfg(test)]
@@ -355,18 +389,37 @@ fn mesh_routes_private_sample_g_and_recovers_the_identity() {
     let session = hash("vetkd-sample-g", &(Id::new([9; 32]), net.plan.roster_root)).unwrap();
     let (tpk, tsk) = generate_transport_keypair(&mut rng);
     drop(sockets);
-    let shares = std::thread::scope(|scope| {
-        let mut handles = Vec::new();
+    let preparation = hash("VetKdPreparation", &net.plan).unwrap();
+    let mut jobs = std::thread::scope(|scope| {
+        let mut handles = vec![];
         for v in &vaults {
-            let (net, ids, rep, tpk) = (&net, &ids, &reps[&v.node_id], &tpk);
+            let (net, ids) = (&net, ids.clone());
             handles.push(scope.spawn(move || {
                 let io = SealedDelivery::for_network(net, v).unwrap();
-                let preparation = hash("VetKdPreparation", &net.plan).unwrap();
-                let mut mesh = Mesh::connect_online(net, v, &io, preparation).unwrap();
-                let seeds = mesh.preparation_seeds().unwrap();
-                let prepared =
-                    prepare_group(&mut mesh, preparation, v.node_id, 1, ids, seeds).unwrap();
-                drop(mesh);
+                let mesh = Mesh::connect_online(net, v, &io, preparation).unwrap();
+                Preparation::start(mesh, preparation, v.node_id, 1, ids).unwrap()
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|t| t.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    // Only the first worker has seen an idle status poll. The rest must
+    // harvest their completed job directly when the order arrives.
+    let until = std::time::Instant::now() + Duration::from_secs(90);
+    while jobs.iter().any(|p| !p.task.as_ref().unwrap().is_finished()) {
+        assert!(std::time::Instant::now() < until, "preparation timed out");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let digest = jobs[0].poll().unwrap().unwrap();
+    let shares = std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for (v, job) in vaults.iter().zip(jobs) {
+            let (net, ids, rep, tpk) = (&net, &ids, &reps[&v.node_id], &tpk);
+            handles.push(scope.spawn(move || {
+                let prepared = job.take(digest, 1).unwrap();
+                let io = SealedDelivery::for_network(net, v).unwrap();
                 let mut mesh = Mesh::connect_online(net, v, &io, session).unwrap();
                 let (state, msg) = InteractiveObliviousSampleG::start_prepared(
                     rep,

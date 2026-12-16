@@ -55,7 +55,7 @@ where
     pub fn prepare_sample_g(mut self) -> Result<PreparedSampleG, String> {
         if self.session_id != 0
             || self.round != 0
-            || self.signers.len() != self.basis_len
+            || self.signers.len() < self.basis_len
             || self.f == 0
         {
             return Err("invalid SampleG preparation context".into());
@@ -215,7 +215,7 @@ pub fn prepare_on_links(
         Vec<(NodeId, Zeroizing<Vec<u8>>)>,
     ) -> Result<Vec<(NodeId, Zeroizing<Vec<u8>>)>, String>,
 ) -> Result<PreparedSampleG, String> {
-    if canonicalize_sample_g_signers(ids)? != ids || ids.len() % 2 != 1 {
+    if ids.len() < 3 || canonicalize_sample_g_signers(ids)? != ids {
         return Err("invalid preparation roster".into());
     }
     let initial = previous;
@@ -225,7 +225,7 @@ pub fn prepare_on_links(
         0,
         0,
         ids.to_vec(),
-        ids.len() / 2,
+        (ids.len() - 1) / 2,
         pair_seeds,
         os_seeded_rng(),
         |round, public, mut private| {

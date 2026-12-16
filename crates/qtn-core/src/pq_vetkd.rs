@@ -3917,7 +3917,7 @@ fn build_epoch_anchors_and_pool<R: Rng>(
 ) -> Result<BTreeMap<NodeId, ReplicaVetKdShare>, String> {
     let cached = get_cached_mpk_ntt(mpk)?;
     let complete_prf = ensure_complete_prf_books(member_ids, prf_books, rng);
-    let lr_q20 = compute_schur_factor_lr_q20_for_draws(r_signed, 1);
+    let lr_q20 = SecretMatrix(compute_schur_factor_lr_q20_for_draws(r_signed, 1));
     let mut r_ntt: Box<[[NttPolyMp12; VETKD_M1_MP12]; VETKD_M0_MP12]> = box_array_from_fn(|l| {
         core::array::from_fn(|n| {
             PolyMp12(core::array::from_fn(|m| signed_to_mp12(r_signed[l][n][m] as i64))).ntt()
@@ -3960,6 +3960,21 @@ fn build_epoch_anchors_and_pool<R: Rng>(
         }
     }
     r_ntt.zeroize();
+
+    // Refill uses Q2 coefficients. Round the Q20 factor before Shamir
+    // sharing: rounding individual shares would not preserve the secret.
+    const LR_POLYS: usize = VETKD_M0_MP12 * VETKD_M0_MP12;
+    let mut lr_shares = {
+        let flat = SecretMatrix(box_array_from_fn(|i| {
+            let poly = &lr_q20[i / VETKD_M0_MP12][i % VETKD_M0_MP12];
+            core::array::from_fn(|j| signed_to_mp12((poly[j] + (1i64 << 17)) >> 18))
+        }));
+        share_poly_array_mp12::<_, LR_POLYS>(&flat, threshold, member_ids, rng)
+            .into_iter()
+            .map(|(id, share)| (id, SecretMatrix(share)))
+            .collect::<BTreeMap<_, _>>()
+    };
+    drop(lr_q20);
 
     // Build per-member `(Y_R^{(i)}, Z_R^{(i)}, C_pad_i^{(e)})` and `ReplicaVetKdShare`:
     let mut out = BTreeMap::new();
@@ -4029,6 +4044,10 @@ fn build_epoch_anchors_and_pool<R: Rng>(
             pool_v_off_packed: shared_v_off_map.clone(),
         };
 
+        let lr = lr_shares.remove(&id).ok_or("missing Schur share")?;
+        let lr_q2_share = SecretMatrix(box_array_from_fn(|row| {
+            core::array::from_fn(|col| lr[row * VETKD_M0_MP12 + col])
+        }));
         out.insert(
             id,
             ReplicaVetKdShare {
@@ -4036,7 +4055,7 @@ fn build_epoch_anchors_and_pool<R: Rng>(
                 epoch,
                 mpk: mpk.clone(),
                 r_trap_share: r_i,
-                lr_q2_share: None,
+                lr_q2_share: Some(lr_q2_share),
                 r_trap_ntt: Default::default(),
                 s_pad,
                 e_pad,

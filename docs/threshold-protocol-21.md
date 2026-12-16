@@ -131,13 +131,15 @@ The driver sends `Discard` on a best-effort basis and checks matching close vote
 
 The ledger uses block heights for the 150-block order bound and 30-block attempt bound. The driver checks finalized orders and resubmits the identical saved command after five seconds while its stage is unchanged. HTTP 202 only records admission. A durable empty marker before vetKD Begin prevents rerunning a partially consumed session. Worker failures trigger targeted cancellation. Closed decisions require fresh material. QSSU metadata encodes the low version nibble and a 16-bit recipient. This preserves existing release commitments.
 
-With pinned endpoints, the vetKD driver collects approvals from responsive holders with the next slot. It rotates by `max(1, candidates − threshold)` per attempt and locally cools down failed holders for 20 seconds. If necessary it retries the earliest expiry first. A changed roster needs new approval votes. Silence only affects scheduling. Closing a failed attempt requires a new session and slot for the retry.
+With pinned endpoints, the vetKD driver collects approvals from responsive holders with the next slot. It rotates by `max(1, candidates − threshold)` per attempt and locally cools down failed holders for 20 seconds. A missing reply or local refusal triggers this cooldown directly. For connection failures, the driver counts each selected reporter once per affected peer, including when several peers time out together. A peer enters cooldown after more than `floor((threshold − 1) / 2)` reports from other holders. If necessary it retries the earliest expiry first. A changed roster needs new approval votes. Silence only affects scheduling. Closing a failed attempt requires a new session and slot for the retry.
 
 <a id="pool-replenish"></a>
 
 ### Replenishing a vetKD epoch
 
-With all endpoints pinned through `mpc_peers` and a distributed DKG, the driver starts background replenishment at 32 remaining slots. Each holder uses its encrypted epoch Schur factor share to sample batches. All holders still participate. Failures log remaining stock and retry backoff. The driver writes the agreed payload to `<specs>.driver/pool-<epoch>-<new-capacity>.cbor`. The operator signs and submits that file as in step 3. The driver holds no spending key. The old pool serves requests until finality.
+With all endpoints pinned through `mpc_peers`, the driver schedules background replenishment at 32 remaining slots. A refill uses the same Mesh port as preparation and yields to online extraction. Each holder uses its encrypted epoch Schur factor share to sample batches. If any holder lacks its cached share, all holders recompute the factor together once and save their shares in the new vault headers. In explicit `--dev` mode, an epoch-one vault provisioned without a DKG record can use the signed genesis roster after its local share commitment is checked.
+
+All holders still participate. Failures log remaining stock and retry backoff. The driver writes the agreed payload to `<specs>.driver/pool-<epoch>-<new-capacity>.cbor`. The operator signs and submits that file as in step 3. The driver holds no spending key. The old pool serves requests until finality.
 
 For manual replenishment, follow these steps.
 
