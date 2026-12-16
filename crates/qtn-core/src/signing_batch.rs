@@ -1,4 +1,4 @@
-//! Directed, proof-carrying online signing batch. The verifier derives c from
+//! Directed, optimistic signing batch with an on-demand proof. The verifier derives c from
 //! the pinned TBS, public key and Merkle-authenticated w1. No v_i is published.
 use crate::{
     p2p_node::{sign_threshold_vote, verify_threshold_vote},
@@ -51,6 +51,71 @@ pub struct DirectedCiphertext {
     pub ciphertext: ByteBuf,
     #[cbor(key = 3)]
     pub path: Vec<Id>,
+}
+
+/// A defense is a separate signed statement about the original header.
+/// Signing a second header with a populated proof would itself be equivocation.
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct ShareDefense {
+    #[cbor(key = 1)]
+    pub proof: ByteBuf,
+    #[cbor(key = 2)]
+    pub signature: ByteBuf,
+}
+
+impl ShareDefense {
+    pub fn digest(&self, original: Id) -> Result<Hash, String> {
+        hash("SignAndShareDefense", &(original, &self.proof))
+    }
+}
+
+/// Volatile only. All private openings wipe themselves when this batch
+/// completes or aborts. No serialization, clone, or retry of this witness.
+pub struct DeferredProof {
+    pub header: SignedHeader,
+    original: Id,
+    pos: Position,
+    width: u8,
+    batch: u32,
+    members: Vec<u32>,
+    threshold: usize,
+    context: Hash,
+    challenges: Vec<[u64; 256]>,
+    witness: Vec<Opening>,
+}
+
+impl DeferredProof {
+    pub fn original(&self) -> Id {
+        self.original
+    }
+
+    pub fn prove(self, sk: &[u8; 4032]) -> Result<ShareDefense, String> {
+        let commitments: Vec<_> = self.header.commitments.iter().map(|c| **c).collect();
+        let statement = SignAndShare {
+            pos: self.pos,
+            width: self.width,
+            batch: self.batch,
+            members: &self.members,
+            threshold: self.threshold,
+            context: self.context,
+            ciphertext_root: *self.header.ciphertext_root,
+            challenges: &self.challenges,
+            commitments: &commitments,
+        };
+        let proof = statement.prove(&self.witness)?;
+        statement.verify(&proof)?;
+        let mut defense = ShareDefense {
+            proof: proof.into(),
+            signature: ByteBuf::new(),
+        };
+        defense.signature = sign_threshold_vote(
+            self.pos.sender,
+            "SignAndShareDefense",
+            &defense.digest(self.original)?,
+            sk,
+        )?;
+        Ok(defense)
+    }
 }
 
 pub struct Outbox {
@@ -154,7 +219,13 @@ impl SigningBatch<'_> {
     fn core(&self, sender: u32, commitments: &[Id]) -> Result<Hash, String> {
         hash(
             "HeaderCore",
-            &(self.context, sender, commitments, self.slots_root),
+            &(
+                self.context,
+                sender,
+                commitments,
+                self.slots_root,
+                ByteArray::new(compute_mu(&compute_tr(self.issuer), self.tbs, self.ctx)),
+            ),
         )
     }
     pub fn digest(&self, h: &SignedHeader) -> Result<Id, String> {
@@ -191,6 +262,16 @@ impl SigningBatch<'_> {
         nonces: Vec<Opening>,
         sk: &[u8; 4032],
     ) -> Result<Outbox, String> {
+        self.send_deferred(sender, secret, nonces, sk)
+            .map(|(out, _)| out)
+    }
+    pub fn send_deferred(
+        &self,
+        sender: u32,
+        secret: Opening,
+        nonces: Vec<Opening>,
+        sk: &[u8; 4032],
+    ) -> Result<(Outbox, DeferredProof), String> {
         let challenges = self.challenges(sender)?;
         let pos = self.pos(sender);
         let members = self.members();
@@ -270,25 +351,11 @@ impl SigningBatch<'_> {
             );
         }
         let tree = Tree::new("SigningCiphertexts", &ciphertexts)?;
-        let raw: Vec<_> = com.iter().map(|x| **x).collect();
-        let stmt = SignAndShare {
-            pos,
-            width: self.width,
-            batch: self.context.batch_idx,
-            members: &members,
-            threshold: self.threshold,
-            context: core,
-            ciphertext_root: *tree.root(),
-            challenges: &challenges,
-            commitments: &raw,
-        };
-        let proof = stmt.prove(&witness)?;
-        drop(witness);
         let mut header = SignedHeader {
             sender,
             commitments: com,
             ciphertext_root: tree.root(),
-            proof: ByteBuf::from(proof),
+            proof: ByteBuf::new(),
             signature: ByteBuf::new(),
         };
         header.signature =
@@ -301,11 +368,26 @@ impl SigningBatch<'_> {
                 path: tree.path(i)?,
             });
         }
-        Ok(Outbox {
-            header,
-            deliveries,
-            seeds,
-        })
+        let pending = DeferredProof {
+            original: self.digest(&header)?,
+            header: header.clone(),
+            pos,
+            width: self.width,
+            batch: self.context.batch_idx,
+            members,
+            threshold: self.threshold,
+            context: core,
+            challenges,
+            witness,
+        };
+        Ok((
+            Outbox {
+                header,
+                deliveries,
+                seeds,
+            },
+            pending,
+        ))
     }
     pub fn receive(
         &self,
@@ -314,6 +396,19 @@ impl SigningBatch<'_> {
         auth: &[u8; PK_BYTES],
         dk: &[u8],
     ) -> Result<Received, String> {
+        self.receive_or_complain(h, delivery, auth, dk)?
+            .ok_or_else(|| "delivery does not open".into())
+    }
+
+    /// Only a Merkle-authenticated ciphertext from a signed header can
+    /// generate a complaint. Local key errors and unsigned input abort.
+    pub fn receive_or_complain(
+        &self,
+        h: &SignedHeader,
+        delivery: &DirectedCiphertext,
+        auth: &[u8; PK_BYTES],
+        dk: &[u8],
+    ) -> Result<Option<Received>, String> {
         let challenges = self.challenges(h.sender)?;
         let members = self.members();
         let n = members.len();
@@ -323,7 +418,6 @@ impl SigningBatch<'_> {
         if h.proof.len() > MAX_PROOF
             || h.commitments.len() != 1 + challenges.len() * (n + 2)
             || h.commitments[0] != self.shares[&h.sender]
-            || delivery.ciphertext.len() != 1104 + 3712 * challenges.len()
         {
             return Err("invalid signed header".into());
         }
@@ -345,28 +439,37 @@ impl SigningBatch<'_> {
             &delivery.path,
         )?;
         let core = self.core(h.sender, &h.commitments)?;
-        let raw: Vec<_> = h.commitments.iter().map(|x| **x).collect();
-        let stmt = SignAndShare {
-            pos: self.pos(h.sender),
-            width: self.width,
-            batch: self.context.batch_idx,
-            members: &members,
-            threshold: self.threshold,
-            context: core,
-            ciphertext_root: *h.ciphertext_root,
-            challenges: &challenges,
-            commitments: &raw,
+        for commitment in &h.commitments {
+            let _ = qtn_zk::poseidon::bytes_to_digest(commitment)?;
+        }
+        if !h.proof.is_empty() {
+            let raw: Vec<_> = h.commitments.iter().map(|x| **x).collect();
+            let stmt = SignAndShare {
+                pos: self.pos(h.sender),
+                width: self.width,
+                batch: self.context.batch_idx,
+                members: &members,
+                threshold: self.threshold,
+                context: core,
+                ciphertext_root: *h.ciphertext_root,
+                challenges: &challenges,
+                commitments: &raw,
+            };
+            stmt.verify(&h.proof)?;
+        }
+        if delivery.ciphertext.len() != 1104 + 3712 * challenges.len() {
+            return Ok(None);
+        }
+        let direction = self.delivery(core, h.sender, delivery.receiver, &cs)?;
+        let Some(values) = direction.decrypt_authenticated(dk, &delivery.ciphertext)? else {
+            return Ok(None);
         };
-        stmt.verify(&h.proof)?;
-        let values = self
-            .delivery(core, h.sender, delivery.receiver, &cs)?
-            .decrypt(dk, &delivery.ciphertext)?;
-        Ok(Received {
+        Ok(Some(Received {
             sender: h.sender,
             receiver: delivery.receiver,
             digest,
             values,
-        })
+        }))
     }
 }
 
@@ -501,9 +604,10 @@ fn sender_proves_and_recipient_opens_only_its_directed_share() {
             nonces: shares.clone(),
         })
         .collect();
-    leaves[0]
-        .nonces
-        .insert(dynamic_ids[0], Id::new(pos.commit(Block::Nonce(0), &nonce).unwrap()));
+    leaves[0].nonces.insert(
+        dynamic_ids[0],
+        Id::new(pos.commit(Block::Nonce(0), &nonce).unwrap()),
+    );
     let t = SlotLeaf::tree(&leaves).unwrap();
     let mut b = SigningBatch {
         context: &context,
@@ -524,15 +628,22 @@ fn sender_proves_and_recipient_opens_only_its_directed_share() {
     b.ctx = crate::committee::RESHARE_SELFTEST_SIG_CTX;
     assert!(b.preflight(dynamic_ids[0]).is_err());
     b.ctx = crate::threshold::SELF_TEST_CTX;
-    let out = b
-        .send(
-            dynamic_ids[0],
-            secret,
-            vec![nonce],
-            &Zeroizing::new(sk.into_bytes()),
-        )
+    let key = Zeroizing::new(sk.into_bytes());
+    let (out, deferred) = b
+        .send_deferred(dynamic_ids[0], secret, vec![nonce], &key)
         .unwrap();
     let (_, dk) = ml_kem_768_keygen_from_seed([3; 32], [4; 32]);
+    assert!(out.header.proof.is_empty());
+    let defense = deferred.prove(&key).unwrap();
+    let digest = defense.digest(b.digest(&out.header).unwrap()).unwrap();
+    verify_threshold_vote(
+        dynamic_ids[0],
+        "SignAndShareDefense",
+        &digest,
+        &defense.signature,
+        &issuer,
+    )
+    .unwrap();
     let msg = &out.deliveries[2];
     assert_eq!(msg.receiver, dynamic_ids[2]);
     let got = b.receive(&out.header, msg, &issuer, &dk).unwrap();
@@ -540,6 +651,34 @@ fn sender_proves_and_recipient_opens_only_its_directed_share() {
     assert!(b
         .receive(&out.header, &out.deliveries[1], &issuer, &dk)
         .is_err());
+    // An unsigned change to a ciphertext cannot trigger a complaint. A
+    // sender-authenticated bad opening for the exact same recipient can.
+    let mut altered = msg.clone();
+    altered.ciphertext[1104] ^= 1;
+    assert!(b
+        .receive_or_complain(&out.header, &altered, &issuer, &dk)
+        .is_err());
+    let mut ciphertexts: Vec<_> = out
+        .deliveries
+        .iter()
+        .map(|r| r.ciphertext.to_vec())
+        .collect();
+    ciphertexts[2] = altered.ciphertext.to_vec();
+    let tree = Tree::new("SigningCiphertexts", &ciphertexts).unwrap();
+    altered.path = tree.path(2).unwrap();
+    let mut signed = out.header.clone();
+    signed.ciphertext_root = tree.root();
+    signed.signature = sign_threshold_vote(
+        signed.sender,
+        "SignAndShareHeader",
+        &b.digest(&signed).unwrap(),
+        &key,
+    )
+    .unwrap();
+    assert!(b
+        .receive_or_complain(&signed, &altered, &issuer, &dk)
+        .unwrap()
+        .is_none());
     b.tbs = b"substituted";
     assert!(b.receive(&out.header, msg, &issuer, &dk).is_err());
 }

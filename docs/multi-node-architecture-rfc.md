@@ -112,13 +112,13 @@ sequenceDiagram
 
 ### 2.3 Unified Plonky3 Subsystem (`crates/qtn-zk`)
 
-Standardizing on **Plonky3** over the 31-bit **`KoalaBear`** prime field ($p = 2^{31} - 2^{24} + 1$) with its quintic extension (`QuinticTrinomialExtensionField<KoalaBear>`, $p^5 \approx 2^{154.94}$), `Poseidon2KoalaBear<16>` / `Poseidon2KoalaBear<24>`, and SIMD vectorized LogUp range tables (`Range13` / `Range15`) explicitly distinguishes two audited FRI soundness profiles (`ZK-01`):
-- **128-bit Proven Johnson-Bound Profile** (`log_blowup = 4`, `58` FRI queries, `16`-bit query PoW -> **`>= 128.6`-bit unconditional Proven Johnson-Bound** composite soundness): mandatory for all on-chain slashing and epoch-resharing STARKs (`ZkSignDisputeProofV4`, `SignDisputeAir`, `ReshareDealAir`, `ReshareAccAir`).
-- **Conjectured Proximity-Gap Profile** (`log_blowup = 4`, `30` FRI queries, `16`-bit query PoW -> **`128.83–134.45`-bit conjectured proximity-gap** composite soundness, `76.0`-bit unconditional Johnson bound): used for worker ceremony bindings (`Bind`, `SignAndShare`), dispute-only `VetKdExtractShareAir`, and `FinalityAggregateAir`:
+Standardizing on **Plonky3** over the 31-bit **`KoalaBear`** prime field ($p = 2^{31} - 2^{24} + 1$) with its quintic extension (`QuinticTrinomialExtensionField<KoalaBear>`, $p^5 \approx 2^{154.94}$), `Poseidon2KoalaBear<16>` / `Poseidon2KoalaBear<24>`, and SIMD vectorized LogUp range tables (`Range13` / `Range15`) explicitly distinguishes two FRI soundness profiles (`ZK-01`):
+- `SignAndShareAir`, signing dispute proofs, resharing proofs and `VetKdExtractShareAir` use 58 FRI queries with a Johnson-bound estimate. The [parameter check](../scripts/verify_lattice_security.py) gives per-circuit assumptions.
+- Offline `DkgBind` and `NonceBind` proofs use 30 queries and rely on the FRI proximity-gap conjecture for the higher estimate.
 
 | Circuit in `crates/qtn-zk` | Frequency | Purpose | Measured / Target Cost Envelope |
 | :--- | :--- | :--- | :--- |
-| **`MlDsaKoalaAir` (`DkgBind` / `NonceBind` / `SignAndShare`)** | Per DKG / bundle / online share | Rate-8 (`118 cols × 168 rows/block`) verifiable `ML-DSA-65` DKG, nonce binding, and signing-share proof (`128.89`-bit composite soundness at `B=2`, flat flat STARK proof envelope) | **Measured (`--release`, M1 Pro 8T)**: `SignAndShare (B=2, 8192 rows)` `12.50 ms` `trace_gen` · `1.49 s` full `HidingFriPcs` prove · `8.10 ms` verify |
+| **`MlDsaKoalaAir`** | DKG, nonce binding and dispute response | 130 main columns, 41 quintic permutation columns and 168 rows per block | [Worker measurements](threshold-protocol-21.md#measurements-and-limits) |
 | **`ReshareDealAir` & `ReshareAccAir`** *(Shipped in M2, upgraded to `KoalaBear`)* | Infrequent (committee rotation) | Verifiable `ML-DSA-65` ($q$, $\mathbb{F}_{p^5}$) and `PQ-vetKD` committee resharing with full ZK hiding (`HidingFriPcs`, `129.35`-bit composite soundness) | `MAX_RESHARE_PAYLOAD_BYTES = 512 KiB` |
 | **`SignDisputeAir` (On-Demand)** *(Circuit M2; online P2P & on-chain pipeline completed in M3)* | Fault-only | Fault-only proof (`128.93`-bit composite soundness) closing compensated-tampering attribution with **0 ms happy-path overhead** | **Measured (`--release`)**: `0 ms` normal path |
 | **`VetKdExtractShareAir`** *(Module-MP12, dispute-only after `VK-06`)* | On-demand dispute resolution for `PQ-vetKD` identity-key extraction (`0` STARKs on optimistic happy path) | `112 cols × 4,096 rows` (`133.30`-bit conjectured composite soundness) proving 1-round dense-ternary `Z_Q[Y]/(Y^{2048}+1)` Ring-LWE transport-blinded Module-MP12 key-share extraction over $Q = 2^{30} - 2^{18} + 1$ | Supports arbitrary dynamic `t-of-n` & `NodeId > 20`; `<= 384 KiB` streamed witness envelope |
@@ -273,7 +273,7 @@ flowchart LR
 | M1 | Signed responses, dispute state machine, nonce and rejection interfaces | Rejection and timeout never establish culpability. |
 | M2 | `ReshareDealAir`, `ReshareAccAir`, `SignDisputeAir` and ML-KEM delivery replay | Tests cover both moduli, altered witnesses and delayed messages. |
 | M3 | Commonware Simplex, hybrid transport, verifiable storage, isolated processes | Deterministic fault simulations and local process tests cover different scenarios. |
-| M4 | Profile P2 reference DKG, preprocessing and private rejection, ciphertext proofs and checkpoints | `qtn-signer --mpc-self-test` runs a 3-of-5 example within one process. See the separate Simplex threshold protocol release gates. |
+| M4 | Profile P2 reference DKG, preprocessing and private rejection, ciphertext proofs and checkpoints | `qtn-signer --mpc-self-test` (`--features simulation`) runs a 3-of-5 example within one process. See the separate Simplex threshold protocol release gates. |
 
 ---
 

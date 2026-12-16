@@ -8,7 +8,7 @@ license.workspace = true
 description = "Zero-dependency user, developer, and operator CLI for QuantumTrust Network (keygen, vanity AccountId miner, COSE_Sign1 transactions, PQ-ICCSA, MTC, PQ-vetKD, and offline verification)"
 
 [dependencies]
-qtn-core.workspace = true
+qtn-core = { workspace = true, features = ["standalone-gateway"] }
 base64.workspace = true
 cbor2.workspace = true
 fips204.workspace = true

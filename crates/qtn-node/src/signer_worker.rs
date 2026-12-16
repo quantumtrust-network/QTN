@@ -17,7 +17,7 @@ use qtn_core::{
         PqVetKdMasterPublicKey,
     },
     ring::{os_seeded_rng, PK_BYTES},
-    signing_batch::{SigningBatch, SlotLeaf},
+    signing_batch::{DeferredProof, SigningBatch, SlotLeaf},
     threshold::{Id, VetKdDecision},
 };
 use qtn_core::{
@@ -310,7 +310,7 @@ impl<E: Context> IsolatedSignerVault<E> {
         let decision_hash = hash("VetKdDecision", d)?;
         let delta_z_digest = compute_vetkd_delta_z_digest(delta_z_packed);
         // `V02`: Strictly bind dispute proof generation to the persisted `delta_z_digest` from `derive_once`!
-        let Some(binding) = self.load_vetkd_derived_binding(&decision_hash)? else {
+        let Some(binding) = self.load_vetkd_derived_binding(d.session_id, &decision_hash)? else {
             return Err("VETKD_DISPUTE_MISSING_PERSISTED_BINDING".into());
         };
         if *binding.delta_z_digest != delta_z_digest
@@ -377,7 +377,7 @@ impl<E: Context> IsolatedSignerVault<E> {
         }
         let decision_hash = hash("VetKdDecision", d)?;
         let delta_z_digest = compute_vetkd_delta_z_digest(delta_z_packed);
-        let Some(binding) = self.load_vetkd_derived_binding(&decision_hash)? else {
+        let Some(binding) = self.load_vetkd_derived_binding(d.session_id, &decision_hash)? else {
             return Err("VETKD_DISPUTE_MISSING_PERSISTED_BINDING".into());
         };
         if *binding.delta_z_digest != delta_z_digest
@@ -425,7 +425,7 @@ impl<E: Context> IsolatedSignerVault<E> {
         leaves: &[SlotLeaf],
         paths: &[Vec<Id>],
         revocations: &[qtn_core::x509::RevokedEntry],
-    ) -> Result<(SignedHeader, Vec<DirectedCiphertext>), String> {
+    ) -> Result<(SignedHeader, Vec<DirectedCiphertext>, DeferredProof), String> {
         let key = self.pin(&auth, "SendBatch").await?;
         let call = auth.call()?;
         let Call::ThresholdX509Sign { tbs_der, .. } = call else {
@@ -518,7 +518,7 @@ impl<E: Context> IsolatedSignerVault<E> {
             .take_nonces(frame, &s.manifest, &s.batch.slot_indices)
             .await?;
         auth.call()?;
-        let out = batch.send(
+        let (out, pending) = batch.send_deferred(
             id,
             Opening {
                 coeffs: self.data.share_coeffs.clone(),
@@ -529,7 +529,7 @@ impl<E: Context> IsolatedSignerVault<E> {
         )?;
         self.retain_delivery(s, batch.digest(&out.header)?, &out)
             .await?;
-        Ok((out.header, out.deliveries))
+        Ok((out.header, out.deliveries, pending))
     }
 
     /// Never reveal to a coordinator based on an unsigned request. Authenticate
@@ -658,8 +658,55 @@ pub struct Inbox {
     w1: Vec<[u8; qtn_core::ring::W1_BYTES]>,
 }
 
+pub(crate) enum DeliveryResult {
+    Ready(Inbox, DeliveryReady),
+    Complaint {
+        anchor: Id,
+        sender: u32,
+        header: Id,
+        complaint: ByteBuf,
+    },
+}
+impl Inbox {
+    pub(crate) fn anchor(&self, auth: &VerifiedOrder) -> Result<Id, String> {
+        Self::batch_anchor(auth, &self.tbs, self.ctx)
+    }
+    fn batch_anchor(auth: &VerifiedOrder, tbs: &[u8], ctx: &[u8]) -> Result<Id, String> {
+        use qtn_core::{
+            ring::{compute_mu, compute_tr},
+            threshold_history::{EvidenceRecord, Record},
+        };
+        let signing = auth
+            .call()?
+            .execution()
+            .and_then(|e| e.signing.as_ref())
+            .ok_or("missing batch")?;
+        let regs: BTreeMap<_, _> = auth
+            .members
+            .values()
+            .map(|r| (r.account, r.clone()))
+            .collect();
+        let roster = Record::committee(auth.height, &auth.state, &regs)?.id;
+        let pk = auth
+            .state
+            .public_key_bytes
+            .as_slice()
+            .try_into()
+            .map_err(|_| "bad issuer")?;
+        let mu = serde_bytes::ByteArray::new(compute_mu(&compute_tr(pk), tbs, ctx));
+        Ok(Record::new(
+            auth.height,
+            EvidenceRecord::Batch {
+                signing: signing.clone(),
+                roster,
+                mu,
+            },
+        )?
+        .id)
+    }
+}
 pub struct LocalBatch<T> {
-    participant: LocalMpcParticipant<T>,
+    pub(crate) participant: LocalMpcParticipant<T>,
     decision: SigningDecision,
     tbs: Vec<u8>,
     ctx: &'static [u8],
@@ -690,14 +737,14 @@ pub enum CheckedBatch<T> {
 }
 
 impl<E: Context> IsolatedSignerVault<E> {
-    pub async fn receive_batch(
+    pub(crate) async fn receive_batch(
         &mut self,
         auth: VerifiedOrder,
         leaves: &[SlotLeaf],
         paths: &[Vec<Id>],
         messages: &[(SignedHeader, DirectedCiphertext)],
         revocations: &[qtn_core::x509::RevokedEntry],
-    ) -> Result<(Inbox, DeliveryReady), String> {
+    ) -> Result<DeliveryResult, String> {
         let key = self.pin(&auth, "ReceiveBatch").await?;
         let call = auth.call()?;
         let Call::ThresholdX509Sign { tbs_der, .. } = call else {
@@ -754,7 +801,24 @@ impl<E: Context> IsolatedSignerVault<E> {
             {
                 return Err("invalid delivery position".into());
             }
-            let opened = batch.receive(h, c, &member.auth_pk, &self.data.kem_dk)?;
+            let Some(opened) =
+                batch.receive_or_complain(h, c, &member.auth_pk, &self.data.kem_dk)?
+            else {
+                if id == h.sender {
+                    return Err("invalid self delivery".into());
+                }
+                let header = batch.digest(h)?;
+                let anchor = Inbox::batch_anchor(&auth, &tbs, call.signing_context())?;
+                let digest = hash("CiphertextDoesNotOpen", &(header, id, &c.ciphertext))?;
+                let complaint =
+                    sign_threshold_vote(id, "CiphertextDoesNotOpen", &digest, key.raw_sk_bytes())?;
+                return Ok(DeliveryResult::Complaint {
+                    anchor,
+                    sender: h.sender,
+                    header,
+                    complaint,
+                });
+            };
             headers.insert(h.sender, opened.digest);
             inputs.insert(h.sender, opened);
         }
@@ -777,7 +841,7 @@ impl<E: Context> IsolatedSignerVault<E> {
         .await?;
         auth.call()?;
         let signature = sign_threshold_vote(id, "DeliveryReady", &digest, key.raw_sk_bytes())?;
-        Ok((
+        Ok(DeliveryResult::Ready(
             Inbox {
                 ctx: call.signing_context(),
                 batch: auth.expected,

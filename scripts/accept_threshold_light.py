@@ -33,9 +33,12 @@ CASE_TIMEOUT = 240
 CASE_TIMEOUTS = {"vetkd": 900}
 POLL = 0.15
 CASES = ("parameters", "sign", "pair", "network", "recovery", "vetkd")
+# Use the workspace's incremental test profile on macOS developer hosts.
+# Linux CI keeps the original targeted optimization settings for cold builds.
+DEFAULT_PROFILE = "test" if sys.platform == "darwin" else "dev"
 EXCLUDED = [
     "full distributed ICA / root / vetKD DKG and binding proofs",
-    "18-slot distributed inventory, signing proofs and live threshold issuance",
+    "16-slot distributed inventory, signing proofs and live threshold issuance",
     "live Simplex engines, QMDB proofs and worker-driven order delivery",
     "all-target release test suite",
     "physical multi-host, load and fault-injection acceptance",
@@ -89,6 +92,10 @@ def restricted_env():
         CARGO_BUILD_JOBS="1", RAYON_NUM_THREADS="1", TOKIO_WORKER_THREADS="1",
         RUST_TEST_THREADS="1", CARGO_PROFILE_DEV_DEBUG="0", CARGO_TERM_COLOR="never",
     )
+    if sys.platform == "darwin":
+        # Return freed SampleG buffers before allocating the dispute proof's
+        # LDE. These settings affect only this launcher's disposable children.
+        env.update(MallocSpaceEfficient="1", MallocNanoZone="0")
     return env
 
 
@@ -144,12 +151,15 @@ def run_phase(row, cmd, timeout, limit):
         return log.read().decode(errors="replace")
 
 
-def build_example(row):
-    # Optimize only the arithmetic hot paths. Keep the large node and kernel
-    # crates in the dev profile and use Cargo's actual artifact path.
+def build_example(row, profile=DEFAULT_PROFILE):
+    # The test profile shares artifacts with the bounded Rust regressions.
+    # The cold CI build optimizes only the arithmetic hot paths.
+    row["profile"] = profile
     command = [
         "cargo", "build", "--locked", "-j", "1", "-p", "qtn-node",
         "--example", "threshold_light", "--message-format=json-render-diagnostics",
+    ]
+    command += ["--profile", "test"] if profile == "test" else [
         "--config", "profile.dev.incremental=false",
         "--config", "profile.dev.package.qtn-core.codegen-units=256",
         "--config", "profile.dev.package.qtn-node.codegen-units=256",
@@ -208,7 +218,7 @@ def timestamp():
     return datetime.datetime.now(datetime.timezone.utc).isoformat()
 
 
-def accept():
+def accept(profile=DEFAULT_PROFILE):
     OUTPUT.mkdir(parents=True, exist_ok=True)
     with (OUTPUT / "run.lock").open("a") as lock:
         try:
@@ -229,7 +239,7 @@ def accept():
                 report["phases"].append(row)
                 write_report(report)
                 if phase == "build":
-                    binary = build_example(row)
+                    binary = build_example(row, profile)
                 else:
                     row["result"] = run_case(row, binary)
                 row["status"] = "passed"
@@ -251,14 +261,17 @@ def accept():
 
 
 if __name__ == "__main__":
-    argparse.ArgumentParser(description=__doc__).parse_args()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--profile", choices=("dev", "test"), default=DEFAULT_PROFILE,
+                        help="select the Cargo profile, keeping all watchdog limits")
+    args = parser.parse_args()
 
     def interrupt(*_):
         raise KeyboardInterrupt
 
     signal.signal(signal.SIGTERM, interrupt)
     try:
-        accept()
+        accept(args.profile)
     except (Exception, KeyboardInterrupt) as exc:
         print(f"LIGHT ACCEPTANCE STOPPED. {str(exc) or 'interrupted'}", file=sys.stderr)
         sys.exit(1)

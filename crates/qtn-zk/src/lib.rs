@@ -12,7 +12,7 @@
 //!   (`C_i^(e)`, `D_{i,j}`, `Y_i^(b,s)`) and statement transcript digests.
 //! - [`field_ext`]: `F_{q^6} = Z_q[u]/(u^6 - 7)` (`ML-DSA-65`, `~138`-bit Schwartz-Zippel) and
 //!   `Z_{Q_C}` (`PQ-vetKD` bridge) algebra.
-//! - [`mldsa_air`] (`MlDsaKoalaAir`, `118` cols x `168` rows/block, degree 4) & [`vetkd_air`]
+//! - [`mldsa_air`] (`MlDsaKoalaAir`, `130` cols x `168` rows/block, degree 4) & [`vetkd_air`]
 //!   (including Module-MP12 [`VetKdExtractShareAir`], `112` cols x `4,096` rows).
 //! - [`kem_delivery`] & [`delivery`]: FIPS 203 `ML-KEM-768` encrypted sub-share delivery & complaint replay.
 //! - [`reshare`], [`threshold`], & [`finality_air`].

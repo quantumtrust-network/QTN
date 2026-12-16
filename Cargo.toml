@@ -17,7 +17,7 @@ license = "Apache-2.0"
 
 [workspace.dependencies]
 qtn-zk = { path = "crates/qtn-zk", version = "0.5.0" }
-qtn-core = { path = "crates/qtn-core", version = "0.5.0" }
+qtn-core = { path = "crates/qtn-core", version = "0.5.0", default-features = false }
 qtn-mpc = { path = "crates/qtn-mpc", version = "0.5.0" }
 fips203 = "0.5"
 fips204 = "0.5"
@@ -74,6 +74,7 @@ commonware-utils = "2026.11.0"
 # Production / distribution release profile (used by `.github/workflows/release.yml` & benchmarks).
 [profile.release]
 codegen-units = 1
+lto = "thin"
 
 # Keep `dev` lean (fast `cargo check` and `< 1050 MiB` RSS for `scripts/accept_threshold_light.py`).
 [profile.dev]

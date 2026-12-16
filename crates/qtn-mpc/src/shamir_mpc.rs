@@ -24,16 +24,7 @@ use rand::{Rng, RngExt, SeedableRng};
 use rand_chacha::ChaCha20Rng;
 use zeroize::Zeroize;
 
-/// Cumulative communication & round telemetry recorded during an MPC session.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct MpcMetrics {
-    pub logical_rounds: u64,
-    pub gf256_and_gates: u64,
-    pub fq_multiplications: u64,
-    pub dabits_consumed: u64,
-    pub edabits_consumed: u64,
-    pub wire_bytes_exchanged: u64,
-}
+pub use crate::MpcMetrics;
 
 /// Precomputed Shamir / Reed-Solomon linear-algebra context over `F_q` (`q = 8,380,417`).
 #[derive(Clone, Debug)]

@@ -226,19 +226,27 @@ impl Delivery<'_> {
         Ok(())
     }
     pub fn decrypt(&self, dk: &[u8], ct: &[u8]) -> Result<Vec<Opening>, String> {
+        self.decrypt_authenticated(dk, ct)?
+            .ok_or_else(|| "delivery authentication failed".into())
+    }
+    /// None identifies a failure opening a well-framed ciphertext. Callers
+    /// must authenticate both the sender and Merkle path before reporting it.
+    pub fn decrypt_authenticated(
+        &self,
+        dk: &[u8],
+        ct: &[u8],
+    ) -> Result<Option<Vec<Opening>>, String> {
         let aad = self.aad()?;
         self.size(ct)?;
         let encoded = Zeroizing::new(<[u8; kem::DK_LEN]>::try_from(dk).map_err(|_| "bad DK size")?);
         let dk = kem::DecapsKey::try_from_bytes(*encoded).map_err(|_| "bad DK")?;
         let c = kem::CipherText::try_from_bytes(ct[..1088].try_into().unwrap())
             .map_err(|_| "bad ciphertext")?;
-        self.open(
-            &aad,
-            dk.try_decaps(&c)
-                .map_err(|_| "decapsulation failed")?
-                .into_bytes(),
-            ct,
-        )
+        let ss = dk
+            .try_decaps(&c)
+            .map_err(|_| "decapsulation failed")?
+            .into_bytes();
+        Ok(self.open(&aad, ss, ct).ok())
     }
     /// A false response is meaningful only when the sender signed this exact
     /// seed, ciphertext and position. Silence is not a response.

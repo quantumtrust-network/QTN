@@ -3,6 +3,7 @@
 //! set. No decoding or attribution is attempted on inconsistent points.
 use qtn_core::p2p_node::{sign_threshold_vote, verify_threshold_vote};
 use qtn_core::ring::{os_seeded_rng, PK_BYTES};
+use qtn_core::{threshold::Id, threshold_history::BroadcastFrame};
 use qtn_zk::{
     field_ext::{add_qc, mul_qc, pow_mod, sub_qc, Fq6},
     threshold::{hash, Hash},
@@ -316,7 +317,17 @@ impl<T: MpcTransport> crate::vetkd_trapdoor_dkg::TrapdoorMpcChannel for LocalMpc
     }
 }
 
+/// Only the signed digests survive a failed online check. No directed
+/// evaluations or private wires are copied into the dispute log.
+#[derive(Clone, Default)]
+pub struct BroadcastLog(std::sync::Arc<std::sync::Mutex<Vec<BroadcastFrame>>>);
+impl BroadcastLog {
+    pub fn take(&self) -> Vec<BroadcastFrame> {
+        std::mem::take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
 pub struct LocalMpcParticipant<T> {
+    broadcast_log: Option<BroadcastLog>,
     id: u32,
     ids: Vec<u32>,
     f: usize,
@@ -345,6 +356,7 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
         }
         let root = hash("MpcStart", &(Bytes::new(&session), f, &ids))?;
         Ok(Self {
+            broadcast_log: None,
             id,
             ids,
             f,
@@ -358,6 +370,11 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
             transport,
         })
     }
+    pub fn record_broadcasts(&mut self) -> BroadcastLog {
+        let log = BroadcastLog::default();
+        self.broadcast_log = Some(log.clone());
+        log
+    }
     pub fn transcript(&self) -> Hash {
         self.root
     }
@@ -370,11 +387,41 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
         phase: u8,
         out: Vec<Zeroizing<Vec<u8>>>,
     ) -> Result<Vec<Zeroizing<Vec<u8>>>, String> {
+        self.exchange_round(domain, phase, out, false)
+    }
+
+    fn exchange_round(
+        &mut self,
+        domain: u8,
+        phase: u8,
+        out: Vec<Zeroizing<Vec<u8>>>,
+        broadcast: bool,
+    ) -> Result<Vec<Zeroizing<Vec<u8>>>, String> {
         if self.failed || out.len() != self.ids.len() {
             return Err("aborted MPC session".into());
         }
         self.failed = true;
         self.round = self.round.checked_add(1).ok_or("round overflow")?;
+        let signed = broadcast && self.broadcast_log.is_some();
+        let frame = |sender, payload: &[u8], signature| -> Result<BroadcastFrame, String> {
+            Ok(BroadcastFrame {
+                decision: Id::new(self.session),
+                sender,
+                round: self.round,
+                payload_digest: Id::new(hash(
+                    "SigningBroadcastPayload",
+                    &(domain, phase, Bytes::new(payload)),
+                )?),
+                signature,
+            })
+        };
+        let signature = if signed {
+            let public = frame(self.id, &out[0], Default::default())?;
+            sign_threshold_vote(self.id, "SigningBroadcast", &public.digest()?, &self.sk)?
+                .into_vec()
+        } else {
+            Vec::new()
+        };
         let mut send = Vec::with_capacity(self.ids.len());
         for (&receiver, payload) in self.ids.iter().zip(out) {
             if payload.len() > 256 * 1024 {
@@ -389,7 +436,7 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
                 domain,
                 phase,
                 payload,
-                signature: Vec::new(),
+                signature: signature.clone(),
             });
         }
         let mut incoming = self.transport.exchange(send)?;
@@ -412,6 +459,15 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
             {
                 return Err("wrong MPC round".into());
             }
+            if let Some(log) = self.broadcast_log.as_ref().filter(|_| signed) {
+                let received = frame(id, &p.payload, p.signature.clone().into())?;
+                received.verify(&self.keys[&id])?;
+                let mut rows = log.0.lock().map_err(|_| "MPC broadcast log poisoned")?;
+                if rows.len() >= 4096 {
+                    return Err("MPC broadcast log full".into());
+                }
+                rows.push(received);
+            }
         }
         self.failed = false;
         Ok(incoming.into_iter().map(|p| p.payload).collect())
@@ -422,10 +478,11 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
         phase: u8,
         payload: &[u8],
     ) -> Result<Vec<Zeroizing<Vec<u8>>>, String> {
-        self.exchange(
+        self.exchange_round(
             domain,
             phase,
             vec![Zeroizing::new(payload.to_vec()); self.ids.len()],
+            true,
         )
     }
     /// 1-RTT pipelined AEAD broadcast with incremental Echo-Broadcast Transcript Hashing (`QTN-REFACTOR-TSS-V3` §4.3).
@@ -484,7 +541,7 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
         }
     }
     /// 2-RTT commit-and-reveal coin toss over AEAD links so rushing adversaries cannot bias random
-    /// Schwartz-Zippel / KOS19 challenges (`0` per-round `ML-DSA-65` signatures).
+    /// Schwartz-Zippel / KOS19 challenges.
     fn coin(&mut self, domain: u8) -> Result<ChaCha20Rng, String> {
         let seed: Hash = self.rng.random();
         let old_root = self.root;
@@ -523,6 +580,9 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
         }
         let points = self.broadcast(F::DOMAIN, &bytes)?;
         self.failed = true;
+        if points.iter().any(|p| p.len() != bytes.len()) {
+            return Err("wrong opening length".into());
+        }
         // The evaluation points are fixed for the whole vector. Do not
         // recompute extension-field inverses for every coefficient.
         let basis = &self.ids[..=self.f];
@@ -913,6 +973,7 @@ impl<F: Scalar> DaBit<F> {
     }
 }
 impl<T: MpcTransport> LocalMpcParticipant<T> {
+    #[cfg(test)]
     pub(crate) fn degree_f(&self) -> usize {
         self.f
     }
@@ -922,12 +983,15 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
             .position(|&x| x == self.id)
             .ok_or_else(|| "participant missing from roster".into())
     }
+    #[cfg(test)]
     pub(crate) fn sample_u32_bit(&mut self) -> u32 {
         self.rng.random_range(0u32..=1)
     }
+    #[cfg(test)]
     pub(crate) fn mark_failed(&mut self) {
         self.failed = true;
     }
+    #[cfg(test)]
     pub(crate) fn vss_checked<F: Scalar>(
         &mut self,
         input: &[F],
@@ -942,9 +1006,11 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
         }
         Ok(combined)
     }
+    #[cfg(test)]
     pub(crate) fn coin_checked(&mut self, domain: u8) -> Result<ChaCha20Rng, String> {
         self.coin(domain)
     }
+    #[cfg(test)]
     pub(crate) fn open_checked<F: Scalar>(&mut self, shares: &[F]) -> Result<Vec<F>, String> {
         let max_elems = ((256 * 1024) / F::SIZE).max(1);
         let mut out = Vec::with_capacity(shares.len());
@@ -953,12 +1019,14 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
         }
         Ok(out)
     }
+    #[cfg(test)]
     pub(crate) fn xor_checked<F: Scalar>(
         &mut self,
         pairs: &[(F, F)],
     ) -> Result<Zeroizing<Vec<F>>, String> {
         self.xor(pairs)
     }
+    #[cfg(test)]
     pub(crate) fn raw_products_checked<F: Scalar>(
         &mut self,
         pairs: &[(F, F)],
@@ -977,7 +1045,10 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
                 *c = Fq6::sample(&mut self.rng);
             }
             for &peer_id in &self.ids {
-                let val = crate::dabit_esc::eval_poly_fq6(&coeffs, peer_id);
+                let val = coeffs
+                    .iter()
+                    .rev()
+                    .fold(Fq6::ZERO, |acc, &c| acc.mul(Fq6::at(peer_id)).add(c));
                 let mut buf = Zeroizing::new(Vec::with_capacity(Fq6::SIZE));
                 val.write(&mut buf);
                 out.push(buf);

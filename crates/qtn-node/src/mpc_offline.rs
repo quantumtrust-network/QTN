@@ -5,7 +5,7 @@
 //! stack:
 //! - [`SignedMpcOfflineEnvelope`]: `ML-DSA-65`-authenticated [`MpcOfflineWireMessage`] packets
 //!   transmitted over [`crate::pq_transport::CH_MPC_OFFLINE`], bound to `(chain_id, channel = 7)`.
-//! - [`ProfileP2CommitteeRuntime`]: In-process single-RNG simulation harness (`--mpc-self-test`,
+//! - `ProfileP2CommitteeRuntime`: In-process single-RNG simulation harness (`--mpc-self-test`,
 //!   `TS-11`) exercising Profile P2 DKG, width-16 nonce preprocessing, private rejection signing,
 //!   and `CH_MPC_OFFLINE` envelope framing. Distributed multi-host ceremonies execute via
 //!   `qtn-signer --ceremony` (`ceremony_net`) and `qtn-signer --worker` (`signer_worker`).
@@ -19,11 +19,15 @@ use crate::pq_transport::CH_MPC_OFFLINE;
 use commonware_cryptography::{Signer as _, Verifier as _};
 use qtn_core::ring::SIG_BYTES;
 use qtn_core::shamir::NodeId;
+#[cfg(any(test, feature = "simulation"))]
 use qtn_core::signer::{CombinedThresholdSignature, ThresholdSignError};
+#[cfg(any(test, feature = "simulation"))]
 use qtn_core::stash::NonceSamplingMode;
+use qtn_mpc::MpcOfflineWireMessage;
+#[cfg(any(test, feature = "simulation"))]
 use qtn_mpc::{
-    mpc_sign_bundle_private, run_profile_p2_dkg, MpcOfflineWireMessage, MpcPrivateRejectionReport,
-    ProfileP2BundleOutput, ProfileP2DkgOutput, ProfileP2NoncePreprocessor,
+    mpc_sign_bundle_private, run_profile_p2_dkg, MpcPrivateRejectionReport, ProfileP2BundleOutput,
+    ProfileP2DkgOutput, ProfileP2NoncePreprocessor,
 };
 use qtn_zk::{
     build_validator_merkle_tree, compute_finality_checkpoint_digest, find_target_sum_salt,
@@ -31,9 +35,11 @@ use qtn_zk::{
     FinalityCheckpointStatement, WotsCheckpointPublicKey, WotsCheckpointSecretKey,
     WotsCheckpointSignature,
 };
+#[cfg(any(test, feature = "simulation"))]
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use serde_bytes::ByteBuf;
+#[cfg(any(test, feature = "simulation"))]
 use std::collections::BTreeMap;
 
 /// Domain-separation namespace authenticating every `CH_MPC_OFFLINE` wire envelope.
@@ -119,6 +125,7 @@ impl SignedMpcOfflineEnvelope {
 
 /// In-process single-RNG simulation harness for `--mpc-self-test` and `CH_MPC_OFFLINE` wire
 /// envelope verification (`TS-11`; not used for multi-host production signing).
+#[cfg(any(test, feature = "simulation"))]
 pub struct ProfileP2CommitteeRuntime {
     pub chain_id: String,
     pub key_slot_tag: u8,
@@ -128,6 +135,7 @@ pub struct ProfileP2CommitteeRuntime {
     pub next_session_id: u64,
 }
 
+#[cfg(any(test, feature = "simulation"))]
 impl ProfileP2CommitteeRuntime {
     /// Bootstraps a fresh committee via dealerless Profile P2 DKG (`run_profile_p2_dkg`).
     pub fn bootstrap_dealerless<R: Rng>(

@@ -3,7 +3,7 @@
 //! quintic extension (`Challenge`, `p^5 ≈ 2^154.94`) + LogUp (`Range13` + `Poseidon2Perm16` Bus).
 //!
 //! Block & trace geometry (`QTN-REFACTOR-TSS-V3` §3.2):
-//! - **Main trace width**: **`118` columns** (`MLDSA_TRACE_WIDTH = 118`).
+//! - **Main trace width**: **`130` columns** (`MLDSA_TRACE_WIDTH = 130`).
 //! - **Rows per block**: **`168` rows** (`MLDSA_ROWS_PER_BLOCK = 168`, Rate-8 absorption:
 //!   `DkgBind` `7` blocks -> `2,048` rows; `NonceBind` `22..=24` blocks -> `4,096` rows;
 //!   `SignAndShare (B=2)` `31..=37` blocks -> `8,192` rows).
@@ -61,7 +61,7 @@ const PRE_TABLE_VAL_START: usize = 13; // 4 columns: `4*r + 0..4` covering `0..8
 pub const MLDSA_PREP_WIDTH: usize = PRE_TABLE_VAL_START + RANGE_TABLE_LANES; // 17
 
 // ============================================================================
-// Main Trace Layout (`118` columns exact, `168` rows per block)
+// Main Trace Layout (`130` columns exact, `168` rows per block)
 // ============================================================================
 
 const COL_P2_IN_START: usize = 0; // 16 cols (0..16)
@@ -84,9 +84,20 @@ const COL_FQ6_RED_START: usize = 84; // 30 cols (84..114)
 // 4 Range13 multiplicity columns (`m_table[0..4]`) = 4 cols (114..118).
 const COL_TABLE_MULTS_START: usize = 114; // 4 cols (114..118)
 
-/// Exact main-trace width of [`MlDsaKoalaAir`] (`118` columns).
-pub const MLDSA_TRACE_WIDTH: usize = COL_TABLE_MULTS_START + RANGE_TABLE_LANES;
-const _: () = assert!(MLDSA_TRACE_WIDTH == 118);
+/// Exact main-trace width of [`MlDsaKoalaAir`] (`130` columns).
+pub const MLDSA_TRACE_WIDTH: usize = COL_CARRY_LO + 12;
+// Twelve base columns replace eight quintic fractions. Every low limb
+// is constrained against its radix equation before being queried.
+const COL_CARRY_LO: usize = COL_TABLE_MULTS_START + RANGE_TABLE_LANES;
+const _: () = assert!(MLDSA_TRACE_WIDTH == 130);
+const BUS_RANGES: [(usize, usize); 3] = [
+    (0, COL_STMT_ACC_START),
+    (COL_IS_ACTIVE, COL_GRAND_SUM_START),
+    (COL_MUL_HI_START, MLDSA_TRACE_WIDTH),
+];
+const BUS_WIDTH: usize = COL_STMT_ACC_START
+    + (COL_GRAND_SUM_START - COL_IS_ACTIVE)
+    + (MLDSA_TRACE_WIDTH - COL_MUL_HI_START);
 
 /// Rate-8 coefficient rows per 256-coeff polynomial (`256 / 8 = 32`).
 const SUB_STEPS_PER_POLY: usize = 256 / P2_RATE;
@@ -102,16 +113,9 @@ const CARRY1_HI_SHIFT: u32 = 8191 - 46; // `c1_hi ∈ [0, 46]` -> `c1_hi + 8145 
 const K2_HI_SHIFT: u32 = 8191 - 5; // `k2 ∈ [0, 5]` -> `k2 + 8186 ∈ [0, 8191]`
 const U1_MOD_Q_SHIFT: u32 = 8191 - 1023; // `7168`: `u1 ∈ [0, 1023]` -> `u1 + 7168 ∈ [0, 8191]`
 
-// LogUp permutation extension columns (`1` acc + `48` fraction cols = `49`).
-// Breakdown of fraction cols (`1..=48`), strictly capping numerator degree at `<= 8H - 4 < 8H`:
-// - `0..11`  (`11` cols): 32 degree-1 lane Range13 queries (`10` triples + `1` pair)
-// - `11..17` (`6` cols):  18 degree-1 mul_operand Range13 queries (`6` triples: `mul_lo, mul_hi, mul_hi + 7168`)
-// - `17..33` (`16` cols): 48 degree-1 F_{q^6} reduction limb Range13 queries (`16` triples)
-// - `33..45` (`12` cols): 12 degree-2 F_{q^6} carry-lo Range13 queries (`12` singles: `c0_lo, c1_lo` x 6)
-// - `45..47` (`2` cols):   4 Range13 table emission pairs (`2` pairs)
-// - `47`     (`1` col):    1 Poseidon2-16 Bus query (`1` single)
-const NUM_QUERY_FRAC_COLS: usize = 45;
-const NUM_FRAC_COLS: usize = 48;
+// 11 lane, 6 operand, 20 reduction fractions, 2 table pairs and 1 Poseidon bus.
+const NUM_QUERY_FRAC_COLS: usize = 37;
+const NUM_FRAC_COLS: usize = 40;
 const MLDSA_PERM_EXT_WIDTH: usize = 1 + NUM_FRAC_COLS;
 
 // Public value layout (`129` `KoalaBear` elements):
@@ -205,7 +209,7 @@ impl MlDsaPublicStatement {
     }
 }
 
-/// `118`-column x `168`-row/block KoalaBear + LogUp STARK AIR for FIPS 204 `ML-DSA-65`.
+/// `130`-column x `168`-row/block KoalaBear + LogUp STARK AIR for FIPS 204 `ML-DSA-65`.
 #[derive(Clone, Default)]
 pub struct MlDsaKoalaAir;
 
@@ -265,19 +269,10 @@ fn fq6_mul_i64(a: &[i64; 6], b: &[i64; 6]) -> [i64; 6] {
     out
 }
 
-/// Evaluates the 92 scalar `Range13` query values on one row in deterministic order:
-/// - `0..32`: 8 lanes `(u0, u1, d0, d1)` (active under `s_lane`)
-/// - `32..50`: 6 `mul` coords `(mul_lo, mul_hi, mul_hi + 7168)` (active under `s_mul_chk`)
-/// - `50..110`: 6 `F_{q^6}` reduction lanes x 10 `(k0, k1, k2, k2+8186, c0_lo, c0_hi, c0_hi+8146, c1_lo, c1_hi, c1_hi+8145)` (active under `s_fq6`)
-/// Plus returns the corresponding row activation flags `(s_lane, s_mul_chk, s_fq6)`.
+/// All 110 queries are now linear in the main trace. The three selectors
+/// overlap on coefficient rows, so fractions cannot share a selector there.
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn build_row_range_queries<VarF>(
-    local: &[VarF],
-    next: &[VarF],
-    prep: &[VarF],
-    pis: &[Val],
-) -> ([VarF; 110], VarF, VarF, VarF)
+fn build_row_range_queries<VarF>(local: &[VarF], prep: &[VarF]) -> ([VarF; 110], VarF, VarF, VarF)
 where
     VarF: Copy + Algebra<Val>,
 {
@@ -296,16 +291,12 @@ where
     let s_fq6 = is_active * (s_coeff + s_stmt_w);
 
     let c8192 = Val::new(8192);
-    let c4096 = Val::new(4096);
-    let inv_4096 = Val::new(4096).inverse();
     let q_minus_1 = Val::new((Q_MLDSA - 1) as u32);
     let u16_max = Val::new(65535);
 
     let mut queries = [VarF::ZERO; 110];
 
     // 1. 8 lanes (`0..32`).
-    let mut lane_c = [VarF::ZERO; 8];
-    let mut lane_tilde1 = [VarF::ZERO; 8];
     for m in 0..8 {
         let base = COL_LANES_START + m * LANE_STRIDE;
         let u0 = local[base];
@@ -322,15 +313,10 @@ where
         queries[4 * m + 1] = u1;
         queries[4 * m + 2] = d0;
         queries[4 * m + 3] = d1;
-
-        lane_c[m] = u0 - c4096;
-        lane_tilde1[m] = u1 + u1 + Val::ONE;
     }
 
     // 2. 6 `mul` operand coordinates (`32..50`), degree-1 in `main` (`poly_acc == grand_sum` is
     // constrained on `PRE_BLK_NOP`, and `y_c == y_1 == 0` on `PRE_COEFF_ZERO`).
-    let mut x_c = [VarF::ZERO; 6];
-    let mut x_tilde1 = [VarF::ZERO; 6];
     for k in 0..6 {
         let operand = local[COL_POLY_ACC_START + k];
         let m_hi = local[COL_MUL_HI_START + k];
@@ -338,59 +324,9 @@ where
         queries[32 + 3 * k] = m_lo;
         queries[32 + 3 * k + 1] = m_hi;
         queries[32 + 3 * k + 2] = m_hi + Val::new(U1_MOD_Q_SHIFT);
-
-        x_c[k] = m_lo - c4096;
-        x_tilde1[k] = m_hi + m_hi + Val::ONE;
     }
 
-    // 3. 6 `F_{q^6}` exact radix-4096 modular reductions (`50..98` degree-1 limbs, `98..110` degree-2 carry_lo).
-    // Select `Y` (`a^8` on `s_coeff_cont`, `beta_bridge` on `s_coeff_bridge`, `W` on `s_stmt_w`, `0` on `s_coeff_zero`).
-    let mut y_c = [VarF::ZERO; 6];
-    let mut y_1 = [VarF::ZERO; 6];
     for k in 0..6 {
-        let a8_yc = pis[PI_POWERS_SPLIT + 7 * 12 + 2 * k];
-        let a8_y1 = pis[PI_POWERS_SPLIT + 7 * 12 + 2 * k + 1];
-        let br_yc = pis[PI_POWERS_SPLIT + 8 * 12 + 2 * k];
-        let br_y1 = pis[PI_POWERS_SPLIT + 8 * 12 + 2 * k + 1];
-        y_c[k] = s_coeff_cont * a8_yc + s_coeff_bridge * br_yc + s_stmt_w * lane_c[k];
-        y_1[k] = s_coeff_cont * a8_y1 + s_coeff_bridge * br_y1 + s_stmt_w * lane_tilde1[k];
-    }
-
-    let p0 = fq6_mul_ring(&x_c, &y_c);
-    let p1_a = fq6_mul_ring(&x_c, &y_1);
-    let p1_b = fq6_mul_ring(&x_tilde1, &y_c);
-    let p2 = fq6_mul_ring(&x_tilde1, &y_1);
-
-    let c2046 = Val::new(2046);
-    let bias0 = Val::new(CARRY0_BIAS as u32);
-    let bias1 = Val::new(CARRY1_BIAS as u32);
-
-    for k in 0..6 {
-        let mut lin0 = p0[k];
-        let mut lin1 = p1_a[k] + p1_b[k];
-        let _ = p2[k];
-
-        for m in 0..7 {
-            let pow_idx = 6 - m;
-            let ayc = pis[PI_POWERS_SPLIT + pow_idx * 12 + 2 * k];
-            let ay1 = pis[PI_POWERS_SPLIT + pow_idx * 12 + 2 * k + 1];
-            lin0 += s_coeff * lane_c[m] * ayc;
-            lin1 += s_coeff * (lane_c[m] * ay1 + lane_tilde1[m] * ayc);
-        }
-        if k == 0 {
-            lin0 += s_coeff * lane_c[7];
-            lin1 += s_coeff * lane_tilde1[7];
-        }
-        lin0 += s_stmt_w * local[COL_GRAND_SUM_START + k];
-
-        // Reduced output `out[k]` is `next.poly_acc[k]` on both `s_coeff` (`next = step 3..=162`)
-        // and `s_stmt_w` (`next = step 166`, where `poly_acc == grand_sum` is pinned).
-        let out_val = next[COL_POLY_ACC_START + k];
-        let out_hi = next[COL_MUL_HI_START + k];
-        let out_lo = out_val - out_hi * c8192;
-        let out_c = out_lo - c4096;
-        let out_tilde1 = out_hi + out_hi + Val::ONE;
-
         let rbase = COL_FQ6_RED_START + k * FQ6_RED_STRIDE;
         let k0 = local[rbase];
         let k1 = local[rbase + 1];
@@ -398,19 +334,6 @@ where
         let c0_hi = local[rbase + 3];
         let c1_hi = local[rbase + 4];
 
-        let q_r0 = k0;
-        let q_r1 = k1 + k1;
-
-        let r0 = q_r0 + out_c;
-        let r1 = q_r0 * c2046 + q_r1 + out_tilde1;
-
-        let c0_expr = (lin0 - r0) * inv_4096;
-        let c1_expr = (lin1 + c0_expr - r1) * inv_4096;
-
-        let c0_lo = (c0_expr + bias0) - c0_hi * c8192;
-        let c1_lo = (c1_expr + bias1) - c1_hi * c8192;
-
-        // `50..98`: 48 degree-1 queries (`8` per coordinate `k`).
         let qbase = 50 + 8 * k;
         queries[qbase] = k0;
         queries[qbase + 1] = k1;
@@ -420,12 +343,8 @@ where
         queries[qbase + 5] = c0_hi + Val::new(CARRY0_HI_SHIFT);
         queries[qbase + 6] = c1_hi;
         queries[qbase + 7] = c1_hi + Val::new(CARRY1_HI_SHIFT);
-
-        // `98..110`: 12 degree-2 carry-low queries (`2` per coordinate `k`, each given its own
-        // single-fraction column so `denom * f_col` has numerator degree `<= 7H - 4 < 8H`).
-        queries[98 + 2 * k] = c0_lo;
-        queries[98 + 2 * k + 1] = c1_lo;
     }
+    queries[98..].copy_from_slice(&local[COL_CARRY_LO..COL_CARRY_LO + 12]);
 
     (queries, s_lane, s_mul_chk, s_fq6)
 }
@@ -532,6 +451,14 @@ fn enforce_fq6_top_limb_balance<VarF, ExprEF>(
 
         let c0_expr = (lin0 - r0) * inv_4096;
         let c1_expr = (lin1 + c0_expr - r1) * inv_4096;
+        // Multiplication by the fixed selector gates the stored limbs, not
+        // the cubic carry expressions. Keep the same degree as the top limb.
+        let stored0 =
+            local[COL_CARRY_LO + 2 * k] + local[rbase + 3] * c8192 - Val::new(CARRY0_BIAS as u32);
+        let stored1 = local[COL_CARRY_LO + 2 * k + 1] + local[rbase + 4] * c8192
+            - Val::new(CARRY1_BIAS as u32);
+        folder.assert_zero_base(is_active * (c0_expr - s_red_prep * stored0));
+        folder.assert_zero_base(is_active * (c1_expr - s_red_prep * stored1));
         folder.assert_zero_base(is_active * (lin2 + c1_expr - r2));
     }
 
@@ -554,7 +481,7 @@ fn enforce_fq6_top_limb_balance<VarF, ExprEF>(
     }
 }
 
-/// Group map of `(start_idx, len, flag_kind)` for the 45 query fraction columns `0..45`:
+/// Group map of `(start_idx, len, flag_kind)` for the 37 query fraction columns `0..37`:
 /// `flag_kind`: `0 = s_lane`, `1 = s_mul_chk`, `2 = s_fq6`.
 const fn query_frac_groups() -> [(usize, usize, u8); NUM_QUERY_FRAC_COLS] {
     let mut out = [(0usize, 0usize, 0u8); NUM_QUERY_FRAC_COLS];
@@ -571,17 +498,11 @@ const fn query_frac_groups() -> [(usize, usize, u8); NUM_QUERY_FRAC_COLS] {
         out[11 + k] = (32 + 3 * k, 3, 1);
         k += 1;
     }
-    // 17..33: 16 degree-1 triples of `50..98` (`s_fq6`)
+    // 17..37: 20 degree-1 triples of `50..110` (`s_fq6`)
     let mut j = 0;
-    while j < 16 {
+    while j < 20 {
         out[17 + j] = (50 + 3 * j, 3, 2);
         j += 1;
-    }
-    // 33..45: 12 degree-2 singles of `98..110` (`s_fq6`)
-    let mut s = 0;
-    while s < 12 {
-        out[33 + s] = (98 + s, 1, 2);
-        s += 1;
     }
     out
 }
@@ -657,11 +578,24 @@ impl LogUpAirInstance for MlDsaKoalaAir {
         2 // max constraint degree = 4 (`(4 + 1) - 1 = 4` -> `log2_ceil(4) = 2` -> 8 ZK chunks)
     }
 
+    #[cfg(not(debug_assertions))]
+    fn permutation_input(&self, trace: &ZeroizingFlatMatrix<Val>) -> RowMajorMatrix<Val> {
+        // The running statement, block index and grand sum do not participate
+        // in the bus. Carry limbs no longer require the next main row.
+        let mut values = Vec::with_capacity(trace.height() * BUS_WIDTH);
+        for row in trace.as_slice().chunks_exact(MLDSA_TRACE_WIDTH) {
+            for (start, end) in BUS_RANGES {
+                values.extend_from_slice(&row[start..end]);
+            }
+        }
+        RowMajorMatrix::new(values, BUS_WIDTH)
+    }
+
     fn generate_perm_trace_simd(
         &self,
         main: &RowMajorMatrix<Val>,
         prep: Option<&RowMajorMatrix<Val>>,
-        public_values: &[Val],
+        _public_values: &[Val],
         bus_alpha: Challenge,
         bus_beta: Challenge,
         beta_powers: &[Challenge; 34],
@@ -697,25 +631,36 @@ impl LogUpAirInstance for MlDsaKoalaAir {
                 // `flags_row[r]`: `[s_lane, s_mul_chk, s_fq6, m0, m1, m2, m3, p2_act]`
 
                 let mut local_p = [PackedVal::ZERO; MLDSA_TRACE_WIDTH];
-                let mut next_p = [PackedVal::ZERO; MLDSA_TRACE_WIDTH];
                 let mut prep_p = [PackedVal::ZERO; MLDSA_PREP_WIDTH];
 
                 for blk in 0..(chunk_rows / pack_w) {
                     let lr = blk * pack_w;
                     let gr = r_base_chunk + lr;
 
-                    pack_matrix_rows_wrap(&main.values, MLDSA_TRACE_WIDTH, gr, height, &mut local_p);
-                    pack_matrix_rows_wrap(
-                        &main.values,
-                        MLDSA_TRACE_WIDTH,
-                        gr + 1,
-                        height,
-                        &mut next_p,
-                    );
+                    if main.width() == MLDSA_TRACE_WIDTH {
+                        pack_matrix_rows_wrap(
+                            &main.values,
+                            MLDSA_TRACE_WIDTH,
+                            gr,
+                            height,
+                            &mut local_p,
+                        );
+                    } else {
+                        assert_eq!(main.width(), BUS_WIDTH);
+                        let mut column = 0;
+                        for (start, end) in BUS_RANGES {
+                            for dest in &mut local_p[start..end] {
+                                *dest = PackedVal::from_fn(|lane| {
+                                    main.values[(gr + lane) * BUS_WIDTH + column]
+                                });
+                                column += 1;
+                            }
+                        }
+                    }
                     pack_matrix_rows_wrap(&prep.values, MLDSA_PREP_WIDTH, gr, height, &mut prep_p);
 
                     let (queries_p, s_lane_p, s_mul_p, s_fq6_p) =
-                        build_row_range_queries(&local_p, &next_p, &prep_p, public_values);
+                        build_row_range_queries(&local_p, &prep_p);
 
                     let p2_sel_p = prep_p[PRE_STMT_HDR]
                         + prep_p[PRE_SHARE_HDR]
@@ -814,7 +759,7 @@ impl LogUpAirInstance for MlDsaKoalaAir {
                         row_delta += val;
                     }
 
-                    // Fraction cols 45..47: 2 Range13 table emission pairs (`-m_{2p}/D_{2p} - m_{2p+1}/D_{2p+1}`).
+                    // Fraction cols 37..39: 2 Range13 table emission pairs (`-m_{2p}/D_{2p} - m_{2p+1}/D_{2p+1}`).
                     for p in 0..2 {
                         let m0 = fl[3 + 2 * p];
                         let m1 = fl[3 + 2 * p + 1];
@@ -824,7 +769,7 @@ impl LogUpAirInstance for MlDsaKoalaAir {
                         row_delta += val;
                     }
 
-                    // Fraction col 47: Poseidon2-16 Bus `+p2_act / D_p2`.
+                    // Fraction col 39: Poseidon2-16 Bus `+p2_act / D_p2`.
                     let p2_val = if fl[7].is_zero() {
                         Challenge::ZERO
                     } else {
@@ -994,19 +939,15 @@ impl MlDsaKoalaAir {
             );
         }
 
-        // 5. LogUp fraction pin constraints (`cols 1..=48` of `perm_local`, max degree 4).
-        let (queries, s_lane, s_mul_chk, s_fq6) = build_row_range_queries(local, next, prep, pis);
+        // 5. LogUp fraction pin constraints (`cols 1..=40` of `perm_local`, max degree 4).
+        let (queries, s_lane, s_mul_chk, s_fq6) = build_row_range_queries(local, prep);
         // `0..10`: 10 triples (`0..30`), `10`: 1 pair (`30..32`) under `s_lane`
         folder.enforce_range13_triples(&queries[0..30], 0, s_lane);
         folder.enforce_range13_pairs(&queries[30..32], 10, s_lane);
         // `11..17`: 6 triples (`32..50`) under `s_mul_chk`
         folder.enforce_range13_triples(&queries[32..50], 11, s_mul_chk);
-        // `17..33`: 16 degree-1 triples (`50..98`) under `s_fq6`
-        folder.enforce_range13_triples(&queries[50..98], 17, s_fq6);
-        // `33..45`: 12 degree-2 singles (`98..110`) under `s_fq6`
-        folder.enforce_range13_singles(&queries[98..110], 33, s_fq6);
-
-        // `45..47`: 2 Range13 table emission pairs.
+        // 20 triples of reduction limbs, including the 12 pinned carry lows.
+        folder.enforce_range13_triples(&queries[50..110], 17, s_fq6);
         folder.enforce_range13_table_emissions(
             prep[PRE_TABLE_ACTIVE],
             &local[COL_TABLE_MULTS_START..COL_TABLE_MULTS_START + 4],
@@ -1014,14 +955,8 @@ impl MlDsaKoalaAir {
             NUM_QUERY_FRAC_COLS,
         );
 
-        // Poseidon2-16 Bus query (`fc = 47`): `denom * f_p2 - p2_act == 0`.
-        let p2_sel = s_stmt_hdr
-            + s_share_hdr
-            + s_coeff
-            + s_salt0
-            + s_salt1
-            + s_stmt_com
-            + s_stmt_w;
+        // Poseidon2-16 Bus query (`fc = 39`): `denom * f_p2 - p2_act == 0`.
+        let p2_sel = s_stmt_hdr + s_share_hdr + s_coeff + s_salt0 + s_salt1 + s_stmt_com + s_stmt_w;
         let p2_act = is_active * p2_sel;
         let p2_inp: [VarF; 16] = core::array::from_fn(|i| local[COL_P2_IN_START + i]);
         let p2_out: [VarF; 16] = core::array::from_fn(|i| local[COL_P2_OUT_START + i]);
@@ -1207,6 +1142,8 @@ fn fill_fq6_reduction(
         row[rbase + 2] = Val::new(k2);
         row[rbase + 3] = Val::new(c0_hi);
         row[rbase + 4] = Val::new(c1_hi);
+        row[COL_CARRY_LO + 2 * k] = Val::new(c0_lo);
+        row[COL_CARRY_LO + 2 * k + 1] = Val::new(c1_lo);
 
         record_range13(hist, k0);
         record_range13(hist, k1);
@@ -1223,7 +1160,7 @@ fn fill_fq6_reduction(
     Fq6(out_fq)
 }
 
-/// Generates the `118`-column main trace (`ZeroizingFlatMatrix<Val>`), the active `Poseidon2-16`
+/// Generates the `130`-column main trace (`ZeroizingFlatMatrix<Val>`), the active `Poseidon2-16`
 /// Bus inputs (`SecretVec<[Val; 16]>`), the final `grand_sum`, and `stmt_digest`.
 pub fn generate_mldsa_koala_traces(
     witnesses: &[MlDsaBlockWitness],

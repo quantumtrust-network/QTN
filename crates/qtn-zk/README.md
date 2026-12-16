@@ -3,8 +3,8 @@
 Plonky3 (`0.8.0`) 31-bit **`KoalaBear`** quintic-extension (`QuinticTrinomialExtensionField<KoalaBear>`, `p^5 ≈ 2^154.94`) + `Poseidon2KoalaBear<16>` / `Poseidon2KoalaBear<24>` + SIMD LogUp Zero-Knowledge STARK circuits and deterministic FIPS 203 `ML-KEM-768` verifiable sub-share delivery for **QuantumTrust Network** (`github.com/quantumtrust-network/qtn`).
 
 > **Audit & Soundness Regime Notice (`ZK-01`)**: `qtn-zk` explicitly reports both FRI soundness regimes in [`scripts/verify_lattice_security.py`](../../scripts/verify_lattice_security.py):
-> 1. **128-bit Proven Johnson-Bound Profile** (`log_blowup = 4`, `58` FRI queries, `16`-bit query PoW -> `>= 131.8`-bit unconditional composite soundness): used by all on-chain slashing, epoch-resharing, and public L1 Landmark finality STARKs (`ZkSignDisputeProofV4`, `SignDisputeProofV3`, `ReshareDealAir`, `ReshareAccAir`, and two-layer asymmetric `FinalityAggregateAir`).
-> 2. **Conjectured Proximity-Gap Profile** (`log_blowup = 4`, `30` FRI queries, `16`-bit query PoW -> `>= 133.2`-bit conjectured proximity-gap soundness): used by local private worker ceremony bindings (`Bind`, `SignAndShare`); dispute-only `VetKdExtractShareAir` also runs under the 58-query Proven Johnson-Bound profile when adjudicating on-chain slashing.
+> 1. Signing disputes (including `SignAndShareAir`), vetKD share disputes and resharing use 58 FRI queries. See the parameter script for Johnson-bound estimates and the separate public finality profile.
+> 2. Offline `DkgBind` and `NonceBind` use 30 FRI queries. The higher soundness estimate relies on a proximity-gap conjecture.
 >
 > **Independent third-party cryptographic audit sign-off remains a mainnet prerequisite** ([RFC-001](../../docs/multi-node-architecture-rfc.md)).
 
@@ -15,7 +15,7 @@ Plonky3 (`0.8.0`) 31-bit **`KoalaBear`** quintic-extension (`QuinticTrinomialExt
 - **SIMD Vectorized LogUp Range & Permutation Bus (`lookup_range`)**:
   - `8,192`-row `Range13` & `32,768`-row `Range15` preprocessed range tables + `Poseidon2KoalaSubAir` LogUp bus, parallelized via `<Val as Field>::Packing` / `ExtensionPacking` + `rayon`.
 - **Rate-8 `MlDsaKoalaAir` (`mldsa_air`, `reshare`, `threshold`)**:
-  - `118` columns × `168` rows per block powering zero-`z`-leakage `ZkSignDisputeProofV4` / `SignDisputeAir`, `ReshareDealAir`, `ReshareAccAir`, and isolated worker bindings (`Bind`, `SignAndShare`).
+  - `130` main columns, `41` quintic permutation columns and `168` rows per block for the ML-DSA binding and dispute circuits. Normal directed share delivery carries zero STARK bytes.
 - **Dispute-Only Module-MP12 `VetKdExtractShareAir` (`vetkd_share`, `vetkd_air`)**:
   - Exact `112` columns × `4,096` rows proving 1-round Ring-LWE (`Z_Q[Y]/(Y^2048 + 1)`) dense-ternary transport-blinded key-share extraction over `Q = 2^30 - 2^18 + 1` via a 512-point cyclic NTT quotient and `F_{Q^5}` Horner folding across arbitrary dynamic `t-of-n` committees (`0` STARKs on the normal optimistic `PQ-vetKD` extraction path; invoked strictly on dispute).
 - **ZK-VSR Delivery & Two-Layer Asymmetric Landmark Finality (`finality_air`, `kem_delivery`)**:

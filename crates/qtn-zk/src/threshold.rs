@@ -207,7 +207,7 @@ fn digests(v: &[Hash]) -> Vec<ByteArray<32>> {
     v.iter().copied().map(ByteArray::new).collect()
 }
 
-/// One participant's 18+6 NonceBind or 1+6 DkgBind. The six public vectors must
+/// One participant's 16+6 NonceBind or 1+6 DkgBind. The six public vectors must
 /// come independently from the authenticated low openings and all frozen deals.
 pub struct Bind<'a> {
     pub pos: Position,

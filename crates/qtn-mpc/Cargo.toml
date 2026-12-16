@@ -7,6 +7,9 @@ repository.workspace = true
 license.workspace = true
 description = "QuantumTrust Network (qtn-mpc): Pure-Rust arXiv:2601.20917 Profile P2 zero-hardware-trust dealerless DKG, Shamir + edaBits offline Nonce MPC (mod 2*gamma1 & oblivious HighBits), and private MPC rejection evaluation for FIPS 204 ML-DSA-65"
 
+[features]
+simulation = []
+
 [dependencies]
 qtn-core.workspace = true
 qtn-zk.workspace = true
@@ -14,6 +17,7 @@ cbor2.workspace = true
 chacha20poly1305.workspace = true
 fips203.workspace = true
 fips204.workspace = true
+hex.workspace = true
 postcard.workspace = true
 rand.workspace = true
 rand_chacha.workspace = true

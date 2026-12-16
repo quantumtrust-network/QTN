@@ -5028,6 +5028,7 @@ impl QuantumTrustChain {
         Ok(prove_standalone_v8_state_key(&kv_map, state_key))
     }
 
+    #[cfg(any(test, feature = "standalone-gateway"))]
     pub(crate) fn arm_wal_baseline_state_root(&self, root: Hash256) {
         *self.wal_baseline_state_root.lock().unwrap() = Some(root);
         self.wal_unjournaled_mutation
@@ -12392,9 +12393,9 @@ impl QuantumTrustChain {
                                 {
                                     return Err("DEFER:MASTER_HEADROOM_RESERVED".into());
                                 }
-                                if e.current().is_some()
-                                    && !matches!(action, Action::LockSigningBatch { .. })
-                                {
+                                // Retain the finalized participant lock as the only valid
+                                // anchor for signed MPC broadcast conflicts.
+                                if e.current().is_some() {
                                     let members = Record::committee(
                                         new_height,
                                         roster.state,

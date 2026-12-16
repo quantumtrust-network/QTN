@@ -5,13 +5,13 @@ use crate::{
     authorization::VerifiedOrder,
     ceremony_net::{Mesh, Network, Peer, SealedDelivery},
     mldsa_scheme::MlDsa65PrivateKey,
-    signer_worker::{CheckedBatch, CheckedWinner, Inbox},
+    signer_worker::{CheckedBatch, CheckedWinner, DeliveryResult, Inbox},
 };
 use crate::{
     authorization::{FreshnessChallenge, HeadReport, VerifiedHead},
     consensus_node::{digest_bytes, QtnGenesisTemplate, QtnSimplexBlock},
     finality_wire::FinalityPacket,
-    gateway_edge::forward_http_once,
+    gateway_edge::UpstreamKeepAlivePool,
     genesis::PublicGenesis,
     mldsa_scheme::{default_simplex_namespace, MlDsa65PublicKey, MlDsa65SimplexScheme},
     signer_vault::{ConsumedNonceFrame, IsolatedSignerVault, NonceTombstoneKind as Kind},
@@ -24,19 +24,17 @@ use commonware_utils::{ordered::Set, TryCollect};
 use qtn_core::{
     chain_kernel::{derive_account_id, CosePasskeyAlg, MIN_L2_SIGNER_BOND_UQTN},
     committee::{CommitteeEpochState, L2SignerRegistration, ThresholdKeySlot as Slot},
-    p2p_node::sign_threshold_vote,
     mp12_mpc::{InteractiveObliviousSampleG, ObliviousSampleGStepOut, VetKdSampleGRoundMsg},
-    pq_vetkd::{
-        protocol::Contribution, VETKD_DELTA_Z_PACKED_BYTES,
-    },
+    p2p_node::sign_threshold_vote,
+    pq_vetkd::{protocol::Contribution, VETKD_DELTA_Z_PACKED_BYTES},
     state_delta::*,
     threshold::{candidate, Id, Roster, TestGrant, TestTarget, VetKdAggregatedReceipt},
 };
 use qtn_core::{
     pki_chain::DAcmeReplicaAttestation as Attestation,
-    signing_batch::{DirectedCiphertext, SignedHeader, SlotLeaf},
+    signing_batch::{DeferredProof, DirectedCiphertext, ShareDefense, SignedHeader, SlotLeaf},
     threshold::{DeliveryReady, Headers, Manifest, Votes},
-    threshold_history::Replay,
+    threshold_history::{BroadcastFrame, Replay},
     x509::RevokedEntry,
 };
 use qtn_mpc::active::{ceremony::Plan, signing::Prepared, LocalMpcParticipant};
@@ -282,8 +280,9 @@ const MAX_CONCURRENT_SAMPLE_G_SESSIONS: usize = 4;
 #[derive(Default)]
 struct Session {
     rejected: Option<(u64, u64, Id, Id, Vec<Attestation>)>,
-    prep: BTreeMap<(u64, u32), (Hash, Prepared, usize)>,
+    prep: BTreeMap<(u64, u32), (Hash, Prepared, usize, Mesh)>,
     inbox: Option<(u64, Inbox)>,
+    deferred: Option<(u64, DeferredProof)>,
     winner: Option<(u64, CheckedWinner<Mesh>)>,
     staged_witness: Option<(u64, Id, u32, Id, Vec<Contribution>)>,
     /// Concurrent Oblivious `SampleG` sessions keyed by `(call_id, decision)` (`V10`, cap `4`).
@@ -307,6 +306,9 @@ impl Session {
         self.vetkd_sample_g
             .retain(|_, (last, _)| last.elapsed() < Duration::from_secs(90));
         self.prep.retain(|(b, _), _| !v.closed(*b));
+        if self.deferred.as_ref().is_some_and(|x| v.closed(x.0)) {
+            self.deferred = None;
+        }
         if self.inbox.as_ref().is_some_and(|x| v.closed(x.0)) {
             self.inbox = None;
         }
@@ -319,6 +321,9 @@ impl Session {
     }
     fn retire(&mut self, bundle: u64) {
         self.prep.retain(|(id, _), _| *id != bundle);
+        if self.deferred.as_ref().is_some_and(|x| x.0 == bundle) {
+            self.deferred = None;
+        }
         if self.inbox.as_ref().is_some_and(|x| x.0 == bundle) {
             self.inbox = None;
         }
@@ -379,6 +384,8 @@ pub enum Reply {
     Answer {
         #[cbor(key = 12)]
         replay: Replay,
+        #[cbor(key = 27)]
+        defense: Option<ShareDefense>,
     },
     Evaluated {
         #[cbor(key = 1)]
@@ -427,6 +434,24 @@ pub enum Reply {
         final_transcript_digest: Id,
     },
     Discarded,
+    MpcFault {
+        #[cbor(key = 28)]
+        anchor: Id,
+        #[cbor(key = 29)]
+        frames: Vec<BroadcastFrame>,
+        #[cbor(key = 30)]
+        response: Option<(SignedHeader, ShareDefense)>,
+    },
+    Complaint {
+        #[cbor(key = 28)]
+        anchor: Id,
+        #[cbor(key = 31)]
+        sender: u32,
+        #[cbor(key = 32)]
+        original: Id,
+        #[cbor(key = 33)]
+        complaint: ByteBuf,
+    },
 }
 
 /// Computes the deterministic stream digest binding `(call_id, decision, total_shares, ordered shares)`
@@ -722,7 +747,10 @@ pub fn drive_vetkd_dispute_on_pipes(
                 faults.insert(*expected_id, reason);
             }
             Ok(_) => {
-                faults.insert(*expected_id, "unexpected ProveDisputedDerivation reply".into());
+                faults.insert(
+                    *expected_id,
+                    "unexpected ProveDisputedDerivation reply".into(),
+                );
             }
             Err(e) => {
                 faults.insert(*expected_id, e);
@@ -766,7 +794,55 @@ pub fn write_frame(
         .map_err(|e| e.to_string())
 }
 
+struct HeadRequest {
+    index: usize,
+    address: SocketAddr,
+    body: std::sync::Weak<Vec<u8>>,
+    until: std::time::Instant,
+    reply: std::sync::mpsc::Sender<(usize, HeadReport)>,
+}
+
+// A worker processes one authenticated challenge at a time. Keep enough
+// readers to make progress even if f endpoints stall. Allow the tail of
+// the preceding flight to drain, skipping any expired challenges.
+fn head_readers(
+    http: &UpstreamKeepAlivePool,
+    n: usize,
+) -> Result<std::sync::mpsc::SyncSender<HeadRequest>, String> {
+    use std::sync::{mpsc, Arc, Mutex};
+    let (tx, rx) = mpsc::sync_channel::<HeadRequest>(2 * n);
+    let rx = Arc::new(Mutex::new(rx));
+    let f = n.saturating_sub(qtn_core::chain_kernel::bft_quorum(n));
+    for _ in 0..(f + 4).min(n) {
+        let (queue, client) = (rx.clone(), http.clone());
+        std::thread::Builder::new()
+            .name("threshold-head".into())
+            .spawn(move || loop {
+                let request = match queue.lock() {
+                    Ok(reader) => reader.recv(),
+                    Err(_) => return,
+                };
+                let Ok(req) = request else { return };
+                let Some(body) = req.body.upgrade() else {
+                    continue;
+                };
+                let Some(left) = req.until.checked_duration_since(std::time::Instant::now()) else {
+                    continue;
+                };
+                if let Ok(r) = fetch(&client, req.address, "/rpc/threshold/head", &body, left)
+                    .and_then(|b| decode::<HeadReport>(&b, 8192))
+                {
+                    let _ = req.reply.send((req.index, r));
+                }
+            })
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(tx)
+}
+
 pub struct WorkerNetwork {
+    http: UpstreamKeepAlivePool,
+    reports: std::sync::mpsc::SyncSender<HeadRequest>,
     genesis: QtnGenesisTemplate,
     scheme: MlDsa65SimplexScheme,
     validators: Vec<(MlDsa65PublicKey, SocketAddr)>,
@@ -775,11 +851,18 @@ pub struct WorkerNetwork {
     dev: bool,
 }
 
-fn fetch(addr: SocketAddr, path: &str, body: &[u8], timeout: Duration) -> Result<Vec<u8>, String> {
-    let (code, _, ty, bytes) = forward_http_once(
+fn fetch(
+    http: &UpstreamKeepAlivePool,
+    addr: SocketAddr,
+    path: &str,
+    body: &[u8],
+    timeout: Duration,
+) -> Result<Vec<u8>, String> {
+    let (code, _, ty, _, _, bytes) = http.forward_http(
         &addr.to_string(),
         if body.is_empty() { "GET" } else { "POST" },
         path,
+        "application/cbor",
         "application/cbor",
         body,
         timeout,
@@ -901,7 +984,10 @@ impl WorkerNetwork {
         } else {
             PublicGenesis::load(genesis, chain, keys)?
         };
+        let http = UpstreamKeepAlivePool::new();
         Ok(Self {
+            reports: head_readers(&http, validators.len())?,
+            http,
             genesis,
             scheme,
             validators,
@@ -965,143 +1051,132 @@ impl WorkerNetwork {
             let now = std::time::Instant::now();
             let deadline = now + Duration::from_secs(8);
             let collect_until = now + Duration::from_secs(3);
-            let body = challenge.body();
+            let body = std::sync::Arc::new(challenge.body());
             let mut reports = Vec::new();
             let mut sources = Vec::new();
-            // Only one scoped report request per pinned validator. No worker
-            // escapes this turn. Keep collecting after the first quorum.
-            let found =
-                std::thread::scope(|scope| -> Result<Option<(VerifiedHead, Proofs)>, String> {
-                    let (tx, rx) = std::sync::mpsc::channel();
-                    for (idx, (_, addr)) in self.validators.iter().enumerate() {
-                        let (send, data) = (tx.clone(), &body);
-                        let _ = std::thread::Builder::new().spawn_scoped(scope, move || {
-                            let Some(left) =
-                                collect_until.checked_duration_since(std::time::Instant::now())
-                            else {
-                                return;
-                            };
-                            if let Ok(r) = fetch(*addr, "/rpc/threshold/head", data, left)
-                                .and_then(|b| decode::<HeadReport>(&b, 8192))
-                            {
-                                let _ = send.send((idx, r));
-                            }
-                        });
+            let found = (|| -> Result<Option<(VerifiedHead, Proofs)>, String> {
+                let (tx, rx) = std::sync::mpsc::channel();
+                for (idx, (_, addr)) in self.validators.iter().enumerate() {
+                    self.reports
+                        .try_send(HeadRequest {
+                            index: idx,
+                            address: *addr,
+                            body: std::sync::Arc::downgrade(&body),
+                            until: collect_until,
+                            reply: tx.clone(),
+                        })
+                        .map_err(|_| "validator poll queue unavailable")?;
+                }
+                drop(tx);
+                let mut tried = BTreeSet::new();
+                let accept = |idx: usize,
+                              r: HeadReport,
+                              sources: &mut Vec<_>,
+                              reports: &mut Vec<HeadReport>| {
+                    if r.height >= checkpoint.0
+                        && (r.height != checkpoint.0 || *r.digest == checkpoint.1)
+                        && challenge.authenticates(chain, &self.validators[idx].0, &r)
+                    {
+                        sources.push((r.height, *r.digest, idx));
+                        reports.push(r);
                     }
-                    drop(tx);
-                    let mut tried = BTreeSet::new();
-                    let accept = |idx: usize,
-                                  r: HeadReport,
-                                  sources: &mut Vec<_>,
-                                  reports: &mut Vec<HeadReport>| {
-                        if r.height >= checkpoint.0
-                            && (r.height != checkpoint.0 || *r.digest == checkpoint.1)
-                            && challenge.authenticates(chain, &self.validators[idx].0, &r)
-                        {
-                            sources.push((r.height, *r.digest, idx));
-                            reports.push(r);
-                        }
-                    };
-                    loop {
-                        for (i, r) in rx.try_iter() {
-                            accept(i, r, &mut sources, &mut reports);
-                        }
-                        let wave =
-                            proof_sources(&sources, &failures, turn + v.data.node_id as usize)
-                                .into_iter()
-                                .filter(|idx| tried.insert(*idx))
-                                .take(4)
-                                .collect::<Vec<_>>();
-                        if reports.len() < quorum || wave.is_empty() {
-                            let Some(left) =
-                                collect_until.checked_duration_since(std::time::Instant::now())
-                            else {
-                                break;
-                            };
-                            let Ok((i, r)) = rx.recv_timeout(left) else {
-                                break;
-                            };
-                            accept(i, r, &mut sources, &mut reports);
-                            continue;
-                        }
-                        let Some(left) = deadline.checked_duration_since(std::time::Instant::now())
+                };
+                loop {
+                    for (i, r) in rx.try_iter() {
+                        accept(i, r, &mut sources, &mut reports);
+                    }
+                    let wave = proof_sources(&sources, &failures, turn + v.data.node_id as usize)
+                        .into_iter()
+                        .filter(|idx| tried.insert(*idx))
+                        .take(4)
+                        .collect::<Vec<_>>();
+                    if reports.len() < quorum || wave.is_empty() {
+                        let Some(left) =
+                            collect_until.checked_duration_since(std::time::Instant::now())
                         else {
                             break;
                         };
-                        if left < Duration::from_millis(150) {
+                        let Ok((i, r)) = rx.recv_timeout(left) else {
                             break;
+                        };
+                        accept(i, r, &mut sources, &mut reports);
+                        continue;
+                    }
+                    let Some(left) = deadline.checked_duration_since(std::time::Instant::now())
+                    else {
+                        break;
+                    };
+                    if left < Duration::from_millis(150) {
+                        break;
+                    }
+                    // Each wave is joined before another starts. Rotate away
+                    // from every failed source on subsequent challenges.
+                    let until =
+                        deadline.min(std::time::Instant::now() + Duration::from_millis(1500));
+                    let replies = std::thread::scope(|scope| {
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        for idx in wave {
+                            let (addr, path, send) = (self.validators[idx].1, &path, tx.clone());
+                            failures[idx] += 1;
+                            let _ = std::thread::Builder::new().spawn_scoped(scope, move || {
+                                if let Some(left) =
+                                    until.checked_duration_since(std::time::Instant::now())
+                                {
+                                    let _ = send.send(fetch(&self.http, addr, path, &[], left));
+                                }
+                            });
                         }
-                        // Each wave is joined before another starts. Rotate away
-                        // from every failed source on subsequent challenges.
-                        let until =
-                            deadline.min(std::time::Instant::now() + Duration::from_millis(1500));
-                        let replies = std::thread::scope(|scope| {
-                            let (tx, rx) = std::sync::mpsc::channel();
-                            for idx in wave {
-                                let (addr, path, send) =
-                                    (self.validators[idx].1, &path, tx.clone());
-                                failures[idx] += 1;
-                                let _ =
-                                    std::thread::Builder::new().spawn_scoped(scope, move || {
-                                        if let Some(left) =
-                                            until.checked_duration_since(std::time::Instant::now())
-                                        {
-                                            let _ = send.send(fetch(addr, path, &[], left));
-                                        }
-                                    });
+                        drop(tx);
+                        rx.into_iter().collect::<Vec<_>>()
+                    });
+                    for reply in replies {
+                        for (i, r) in rx.try_iter() {
+                            accept(i, r, &mut sources, &mut reports);
+                        }
+                        let mut conflict = false;
+                        let attempt = (|| {
+                            let bundle: ProofBundle = decode(&reply?, MAX_BUNDLE)?;
+                            if bundle.suffix.len() > 32 || bundle.height < observed.0 {
+                                return Err("invalid finality range".into());
                             }
-                            drop(tx);
-                            rx.into_iter().collect::<Vec<_>>()
-                        });
-                        for reply in replies {
-                            for (i, r) in rx.try_iter() {
-                                accept(i, r, &mut sources, &mut reports);
+                            let entry = FinalityPacket::verify(
+                                &bundle.packet,
+                                &self.scheme,
+                                chain,
+                                bundle.height,
+                                &bundle.suffix,
+                            )?;
+                            let digest = digest_bytes(&entry.digest);
+                            if entry.height == observed.0 && digest != observed.1 {
+                                conflict = true;
+                                return Err("conflicting certified tip".into());
                             }
-                            let mut conflict = false;
-                            let attempt = (|| {
-                                let bundle: ProofBundle = decode(&reply?, MAX_BUNDLE)?;
-                                if bundle.suffix.len() > 32 || bundle.height < observed.0 {
-                                    return Err("invalid finality range".into());
-                                }
-                                let entry = FinalityPacket::verify(
-                                    &bundle.packet,
-                                    &self.scheme,
-                                    chain,
-                                    bundle.height,
-                                    &bundle.suffix,
-                                )?;
-                                let digest = digest_bytes(&entry.digest);
-                                if entry.height == observed.0 && digest != observed.1 {
-                                    conflict = true;
-                                    return Err("conflicting certified tip".into());
-                                }
-                                observed = (entry.height, digest);
-                                let head = challenge.verify_candidate(
-                                    &self.scheme,
-                                    chain,
-                                    checkpoint,
-                                    &reports,
-                                    &entry,
-                                    &bundle.suffix,
-                                    &self.genesis,
-                                )?;
-                                let proofs =
-                                    bundle.proofs.into_iter().map(|(k, p)| (*k, p)).collect();
-                                head.check_bundle(v.data.key_slot, id, &proofs)?;
-                                if let Some(key) = history {
-                                    head.historical_batch(&proofs, key)?;
-                                }
-                                Ok((head, proofs))
-                            })();
-                            match attempt {
-                                Ok(pair) => return Ok(Some(pair)),
-                                Err(err) if conflict => return Err(err),
-                                Err(err) => last = err,
+                            observed = (entry.height, digest);
+                            let head = challenge.verify_candidate(
+                                &self.scheme,
+                                chain,
+                                checkpoint,
+                                &reports,
+                                &entry,
+                                &bundle.suffix,
+                                &self.genesis,
+                            )?;
+                            let proofs = bundle.proofs.into_iter().map(|(k, p)| (*k, p)).collect();
+                            head.check_bundle(v.data.key_slot, id, &proofs)?;
+                            if let Some(key) = history {
+                                head.historical_batch(&proofs, key)?;
                             }
+                            Ok((head, proofs))
+                        })();
+                        match attempt {
+                            Ok(pair) => return Ok(Some(pair)),
+                            Err(err) if conflict => return Err(err),
+                            Err(err) => last = err,
                         }
                     }
-                    Ok(None)
-                })?;
+                }
+                Ok(None)
+            })()?;
             if let Some(pair) = found {
                 pair.0.still_fresh()?;
                 return Ok(pair);
@@ -1566,7 +1641,12 @@ impl WorkerNetwork {
         let (call_id, decision, stage) = match &job {
             Job::Status | Job::Sweep => {
                 if matches!(job, Job::Sweep) {
-                    if let Some((_, _, _, scope)) = v.verified_checkpoint()? {
+                    let previous = v.verified_checkpoint()?.map(|c| c.3);
+                    // A spare holder may never have signed an order. Its
+                    // pinned issuer identifies the initial sweep challenge.
+                    if let Some(binding) =
+                        previous.or_else(|| v.data.offline.as_ref().map(|k| *k.key_id))
+                    {
                         // Fixture holders may have no offline transcript. Bind
                         // them to this chain via the verified local identity below.
                         if v.data
@@ -1577,7 +1657,7 @@ impl WorkerNetwork {
                             return Err("wrong chain".into());
                         }
                         let (head, proofs) =
-                            self.fresh(v, 0, action_digest("Sweep", node, &scope)?)?;
+                            self.fresh(v, 0, action_digest("Sweep", node, &binding)?)?;
                         let (height, digest) = head.checkpoint();
                         let DecodedStateEntry::Global(g) =
                             head.lookup(&proofs, global_state_key())?
@@ -1589,7 +1669,7 @@ impl WorkerNetwork {
                         if !g.threshold_accounting.signed_genesis || g.height != height {
                             return Err("invalid sweep checkpoint".into());
                         }
-                        if v.data.offline.is_none() {
+                        let scope = if previous.is_none() || v.data.offline.is_none() {
                             let slot = v.data.key_slot;
                             let DecodedStateEntry::CommitteeEpoch(state) =
                                 head.lookup(&proofs, comm_state_key(slot))?
@@ -1610,14 +1690,25 @@ impl WorkerNetwork {
                             } else {
                                 Id::new(hash("IssuerKey", &state.public_key_bytes)?)
                             };
-                            if v.local_identity(&self.genesis.chain_id, key, &state, &m)?.0 != scope
-                            {
+                            let checked =
+                                v.local_identity(&self.genesis.chain_id, key, &state, &m)?.0;
+                            if previous.is_some_and(|s| s != checked) {
                                 return Err("wrong sweep scope".into());
                             }
-                        }
+                            checked
+                        } else {
+                            binding
+                        };
                         head.still_fresh()?;
                         v.checkpoint(height, digest, g.threshold_accounting.master.used, scope)
                             .await?;
+                        if let Some(local) = &v.data.offline {
+                            let issuer = (v.data.key_slot.tag_byte(), local.key_id, v.data.epoch);
+                            if let Some(ranges) = g.threshold_accounting.spent_bundles.get(&issuer)
+                            {
+                                v.sweep_spent_stock(ranges).await?;
+                            }
+                        }
                     }
                 }
                 return Ok(Reply::Status {
@@ -1673,7 +1764,9 @@ impl WorkerNetwork {
                     return Err("VETKD_SAMPLEG_SESSION_ALREADY_ACTIVE".into());
                 }
                 if live.vetkd_sample_g.len() >= MAX_CONCURRENT_SAMPLE_G_SESSIONS {
-                    return Err("WORKER_VETKD_BUSY: concurrent SampleG session limit reached".into());
+                    return Err(
+                        "WORKER_VETKD_BUSY: concurrent SampleG session limit reached".into(),
+                    );
                 }
                 let (state, session_id, slot_id, msg) =
                     v.vetkd_sample_g_begin(auth, &master).await?;
@@ -1794,8 +1887,7 @@ impl WorkerNetwork {
             } => {
                 if v.data.key_slot != Slot::VetKd
                     || call_id == 0
-                    || !(2..=qtn_core::pq_vetkd::MAX_VETKD_THRESHOLD as u32)
-                        .contains(&total_shares)
+                    || !(2..=qtn_core::pq_vetkd::MAX_VETKD_THRESHOLD as u32).contains(&total_shares)
                 {
                     return Err("invalid WitnessBegin parameters".into());
                 }
@@ -2112,12 +2204,18 @@ impl WorkerNetwork {
         let (network, digest) = self.group(v, m, batch, ids, resumed.as_ref())?;
         let plan = &network.plan;
         let slots = qtn_zk::threshold::batch_slots(plan.slot.tag_byte(), m.width, batch)?;
-        // Allow either the default two-slot batch or two single-slot batches.
+        // Allow one four-slot wave or several narrower test batches.
         // The same total bound applies to all precomputed local test inventory.
         if self.dev
-            && live.prep.values().map(|(_, _, width)| width).sum::<usize>() + slots.len() > 2
+            && live
+                .prep
+                .values()
+                .map(|(_, _, width, _)| width)
+                .sum::<usize>()
+                + slots.len()
+                > 4
         {
-            return Err("local test workers permit at most two prepared slots".into());
+            return Err("local test workers permit at most four prepared slots".into());
         }
         if live.prep.len() >= qtn_zk::threshold::SLOTS
             || live.prep.keys().any(|k| k.0 != m.bundle_id)
@@ -2161,10 +2259,10 @@ impl WorkerNetwork {
             Zeroizing::new(*sk.raw_sk_bytes()),
             mesh,
         )?;
-        let prep = Prepared::make(actor, slots.len())?;
+        let (prep, mesh) = Prepared::make_with_transport(actor, slots.len())?;
         let root = Id::new(prep.root());
         live.prep
-            .insert((m.bundle_id, batch), (digest, prep, slots.len()));
+            .insert((m.bundle_id, batch), (digest, prep, slots.len(), mesh));
         Ok(Reply::Prepared { digest: root })
     }
 
@@ -2222,7 +2320,20 @@ impl WorkerNetwork {
                 .await?;
             let replay = v.answer_delivery(&signing, &regs, header, delivery, complaint)?;
             head.still_fresh()?;
-            return Ok(Reply::Answer { replay });
+            let defense = if live
+                .deferred
+                .as_ref()
+                .is_some_and(|(_, p)| p.original() == header)
+            {
+                let (_, pending) = live.deferred.take().ok_or("missing dispute witness")?;
+                let key = MlDsa65PrivateKey::from_seed_bytes(*v.data.auth_sk_seed);
+                Some(pending.prove(key.raw_sk_bytes())?)
+            } else {
+                // After restart only the encrypted, recipient-specific Replay
+                // seed survives. Never reconstruct a spent nonce to prove it.
+                None
+            };
+            return Ok(Reply::Answer { replay, defense });
         }
         let proposal = if let SigningStep::Allocate { manifest } = &step {
             Some(manifest)
@@ -2230,14 +2341,28 @@ impl WorkerNetwork {
             None
         };
         let locked = matches!(&step, SigningStep::Evaluate | SigningStep::Release { .. });
-        let authorize = |vault: &IsolatedSignerVault<E>, proposal: Option<&Manifest>| {
-            let (head, proofs) = self.fresh(vault, id, action)?;
+        // One RPC, one call, one validator-signed action. A pinned head may
+        // be reused only within its original freshness window, never across
+        // decisions, epochs, or a durable checkpoint advance.
+        let mut cache: Option<(std::time::Instant, VerifiedHead, Proofs)> = None;
+        let mut authorize = |vault: &IsolatedSignerVault<E>, proposal: Option<&Manifest>| {
+            let checkpoint = vault.verified_checkpoint()?.map(|(h, d, _, _)| (h, d));
+            if cache.as_ref().is_none_or(|(start, head, _)| {
+                start.elapsed() >= Duration::from_millis(600)
+                    || checkpoint != Some(head.checkpoint())
+                    || head.still_fresh().is_err()
+            }) {
+                let now = std::time::Instant::now();
+                let (head, proofs) = self.fresh(vault, id, action)?;
+                cache = Some((now, head, proofs));
+            }
+            let (_, head, proofs) = cache.as_ref().ok_or("missing certified signing head")?;
             head.verify_order(
                 action,
                 id,
                 &self.genesis.ica_transcript.pk_bytes,
                 evidence,
-                &proofs,
+                proofs,
                 *decision,
                 locked,
                 proposal,
@@ -2278,12 +2403,12 @@ impl WorkerNetwork {
                     if live
                         .prep
                         .get(&(s.batch.bundle_id, s.batch.batch_idx))
-                        .is_none_or(|(d, _, _)| *d != expected)
+                        .is_none_or(|(d, _, _, _)| *d != expected)
                     {
                         return Err("prepare the finalized successor before sending".into());
                     }
                 }
-                let (header, deliveries) = v
+                let (header, deliveries, deferred) = v
                     .build_batch(&auth, &input.leaves, &input.paths, &input.entries())
                     .await?;
                 let renewed = authorize(v, None)?;
@@ -2296,6 +2421,7 @@ impl WorkerNetwork {
                 {
                     return Err("signing batch already locked".into());
                 }
+                live.deferred = Some((s.batch.bundle_id, deferred));
                 Ok(Reply::Outbox { header, deliveries })
             }
             SigningStep::Receive { input, messages } => {
@@ -2311,7 +2437,7 @@ impl WorkerNetwork {
                     .ok_or("missing signing attempt")?
                     .batch
                     .bundle_id;
-                let (inbox, ready) = v
+                let result = v
                     .receive_batch(
                         auth,
                         &input.leaves,
@@ -2320,8 +2446,23 @@ impl WorkerNetwork {
                         &input.entries(),
                     )
                     .await?;
-                live.inbox = Some((inbox_bundle, inbox));
-                Ok(Reply::Ready { node, ready })
+                match result {
+                    DeliveryResult::Ready(inbox, ready) => {
+                        live.inbox = Some((inbox_bundle, inbox));
+                        Ok(Reply::Ready { node, ready })
+                    }
+                    DeliveryResult::Complaint {
+                        anchor,
+                        sender,
+                        header,
+                        complaint,
+                    } => Ok(Reply::Complaint {
+                        anchor,
+                        sender,
+                        original: header,
+                        complaint,
+                    }),
+                }
             }
             SigningStep::ApproveLock { headers, ready } => {
                 let s = e.signing.as_ref().ok_or("no signing attempt")?;
@@ -2332,7 +2473,7 @@ impl WorkerNetwork {
                 if live
                     .prep
                     .get(&(s.batch.bundle_id, s.batch.batch_idx))
-                    .is_none_or(|(d, _, _)| d != &material)
+                    .is_none_or(|(d, _, _, _)| d != &material)
                 {
                     return Err("no preprocessing for selected participants".into());
                 }
@@ -2350,7 +2491,7 @@ impl WorkerNetwork {
             SigningStep::Evaluate => {
                 let s = e.signing.as_ref().ok_or("no signing attempt")?;
                 let position = (s.batch.bundle_id, s.batch.batch_idx);
-                let (net, material) = self.group(
+                let (_, material) = self.group(
                     v,
                     &s.manifest,
                     s.batch.batch_idx,
@@ -2360,7 +2501,7 @@ impl WorkerNetwork {
                 if live
                     .prep
                     .get(&position)
-                    .is_none_or(|(d, _, _)| *d != material)
+                    .is_none_or(|(d, _, _, _)| *d != material)
                     || live.inbox.as_ref().is_none_or(|(b, _)| *b != position.0)
                 {
                     return Err("no matching inventory or inbox".into());
@@ -2370,14 +2511,43 @@ impl WorkerNetwork {
                     .offline
                     .as_ref()
                     .ok_or("missing local key")?
-                    .signing_transcript(v.data.key_slot, v.data.epoch)?;
-                let io = SealedDelivery::for_network(&net, &v.data)?;
-                let mesh = Mesh::connect_for(&net, &v.data, &io, *decision)?;
+                    .verified_transcript(&auth.state)?;
+                let (_, prep, _, mesh) =
+                    live.prep.remove(&position).ok_or("missing preprocessing")?;
+                let mesh = mesh.into_evaluation(material, *decision)?;
                 let current = authorize(v, None)?;
-                let (_, prep, _) = live.prep.remove(&position).ok_or("missing preprocessing")?;
                 let (_, inbox) = live.inbox.take().ok_or("empty inbox")?;
-                let batch = v.enter_mpc(current, inbox, mesh).await?;
-                let checked = v.evaluate_prepared(batch, &tr, prep, material)?;
+                let anchor = inbox.anchor(&current)?;
+                let pending = live.deferred.take().filter(|(bundle, p)| {
+                    *bundle == position.0
+                        && s.lock.as_ref().and_then(|l| l.headers.get(&node)) == Some(&p.original())
+                });
+                let mut batch = v.enter_mpc(current, inbox, mesh).await?;
+                let log = batch.participant.record_broadcasts();
+                let checked = match v.evaluate_prepared(batch, &tr, prep, material) {
+                    Ok(result) => result,
+                    Err(reason) => {
+                        let response = if reason == "CARRY_ENVELOPE_VIOLATION_POISONED_SHARE" {
+                            let key = MlDsa65PrivateKey::from_seed_bytes(*v.data.auth_sk_seed);
+                            pending
+                                .map(|(_, p)| {
+                                    let h = p.header.clone();
+                                    p.prove(key.raw_sk_bytes()).map(|proof| (h, proof))
+                                })
+                                .transpose()?
+                        } else {
+                            None
+                        };
+                        eprintln!("[worker] evaluation aborted: {reason}");
+                        return Ok(Reply::MpcFault {
+                            anchor,
+                            frames: log.take(),
+                            response,
+                        });
+                    }
+                };
+                drop(pending);
+                drop(log.take());
                 let renewed = authorize(v, None)?;
                 v.pin(&renewed, stage).await?;
                 renewed.call()?;
@@ -2416,7 +2586,7 @@ impl WorkerNetwork {
                     .offline
                     .as_ref()
                     .ok_or("missing local key")?
-                    .signing_transcript(v.data.key_slot, v.data.epoch)?;
+                    .verified_transcript(&auth.state)?;
                 let bundle = e
                     .signing
                     .as_ref()
@@ -2545,13 +2715,8 @@ mod tests {
                         total_shares,
                         session_digest,
                     } => {
-                        staged = Some((
-                            call_id,
-                            decision,
-                            total_shares,
-                            session_digest,
-                            Vec::new(),
-                        ));
+                        staged =
+                            Some((call_id, decision, total_shares, session_digest, Vec::new()));
                         write_frame(&mut worker_sock, &Reply::WitnessAck { accepted: 0 }).unwrap();
                     }
                     Job::WitnessPart { index, share, .. } => {
@@ -2572,8 +2737,14 @@ mod tests {
                         session_digest,
                     } => {
                         let (cid, dec, tot, exp, vec) = staged.take().unwrap();
-                        assert_eq!((cid, dec, tot as usize, exp), (call_id, decision, vec.len(), session_digest));
-                        assert_eq!(witness_session_digest(call_id, decision, &vec).unwrap(), session_digest);
+                        assert_eq!(
+                            (cid, dec, tot as usize, exp),
+                            (call_id, decision, vec.len(), session_digest)
+                        );
+                        assert_eq!(
+                            witness_session_digest(call_id, decision, &vec).unwrap(),
+                            session_digest
+                        );
                         assert_eq!(vec, server_shares);
                         write_frame(
                             &mut worker_sock,
@@ -2593,7 +2764,14 @@ mod tests {
         let mut reader = client_sock.try_clone().unwrap();
         let reply =
             stream_witness_to_worker(&mut reader, &mut client_sock, 7, decision, &shares).unwrap();
-        assert!(matches!(reply, Reply::Status { node: 5, height: 42, .. }));
+        assert!(matches!(
+            reply,
+            Reply::Status {
+                node: 5,
+                height: 42,
+                ..
+            }
+        ));
         handle.join().unwrap();
     }
 }

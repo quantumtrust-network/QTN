@@ -7,8 +7,21 @@ repository.workspace = true
 license.workspace = true
 description = "QuantumTrust Network (qtn-core) Devnet Prototype: Self-Sustaining PoS-BFT Post-Quantum PKI Public Blockchain, Dual-Root CQRP MTC, Threshold ML-DSA-65 CA, ZK-Bound PQ-vetKD, ACME v2 (ML-DSA-65 + ES256), and CBOR/COSE Persistence"
 
+[[bin]]
+name = "qtn-core"
+path = "src/main.rs"
+required-features = ["standalone-gateway"]
+
+# This integration fixture launches the standalone ACME cluster.
+[[test]]
+name = "bft_clock_and_beacon"
+required-features = ["standalone-gateway"]
+
 [features]
-default = []
+default = ["standalone-gateway"]
+# The standalone HTTP simulator and its snapshot types are unused by
+# multi-host validators, MPC workers and the lightweight acceptance binary.
+standalone-gateway = []
 # Exposes single-process simulation reshare helpers strictly for tests and dev examples (`VK-05`).
 dev-single-host = []
 # Exposes centralized `PqPreSignatureStash` bundle dealing strictly for tests and dev fixtures (`TS-10`).

@@ -1,15 +1,17 @@
 //! Per-holder DKG and nonce preparation for protocol 21.
-//! Arithmetic-only sampling uses the random-square method (Damgård et al.,
+//! DKG short-secret sampling uses the random-square method (Damgård et al.,
 //! Multiparty Computation, an Introduction, Algorithm 5). Only squares and
 //! acceptance flags open. The secret signs and short candidates stay shared.
 use super::*;
 use crate::binding::{Checks, Freeze};
 use qtn_core::{
+    bitsliced_mpc::{MaliciousBitslicedMpcEngine, PackedShareBits},
     committee::ThresholdKeySlot as Slot,
     dkg::PqKeyTranscript,
     pq_vetkd::PqVetKdMasterPublicKey,
     ring::{
-        compute_tr, expand_a, mat_vec_mul, pk_encode, power2round_vec, Poly, K, L, W1_BYTES,
+        compute_tr, expand_a, mat_vec_mul, mod_q, pk_encode, power2round_vec, w1_encode, Poly, K,
+        L, W1_BYTES,
     },
     signing_batch::SlotLeaf,
     threshold::{Id, Manifest, Votes},
@@ -116,7 +118,7 @@ pub struct LocalKey {
     pub commitment_root: Id,
     pub commitments: BTreeMap<u32, Id>,
     pub share: Opening,
-    /// Compact Module-MP12 `PQ-vetKD` vault bytes (`VAULT_FORMAT_VERSION = 24`, empty for `ML-DSA-65`).
+    /// Compact Module-MP12 `PQ-vetKD` vault bytes (empty for `ML-DSA-65`).
     pub vetkd_vault_bytes: Zeroizing<Vec<u8>>,
     pub pair_roots: BTreeMap<(u32, u32), Id>,
     pub book: qtn_core::shamir::PairwisePrfBook,
@@ -171,9 +173,11 @@ fn sqrt(x: u64, p: u64) -> Result<u64, String> {
     }
     let mut s = (p - 1).trailing_zeros();
     let q = (p - 1) >> s;
-    let z = (2..p)
-        .find(|&z| pow_mod(z, (p - 1) / 2, p) == p - 1)
-        .ok_or("missing nonresidue")?;
+    let z = match p {
+        Q_MLDSA => 5,
+        Q_VETKD => 19,
+        _ => return Err("unsupported square-root field".into()),
+    };
     let mut c = pow_mod(z, q, p);
     let mut r = pow_mod(x, (q + 1) / 2, p);
     let mut t = pow_mod(x, q, p);
@@ -341,7 +345,7 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
             &(Bytes::new(&rho), &raw, Bytes::new(&pk_bytes)),
         )?;
         let tr = Box::new(PqKeyTranscript {
-            key_id: plan.chain.clone(),
+            key_id: hex::encode(hash("IssuerKey", &Bytes::new(&pk_bytes))?),
             key_slot_tag: plan.slot.tag_byte(),
             threshold: 2 * self.f + 1,
             num_parties: self.ids.len(),
@@ -811,15 +815,33 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
             return Err("oversized offline proof".into());
         }
         let lengths = self.gather(&(proof.len() as u32).to_be_bytes())?;
-        let mut padded = proof;
-        padded.resize(limit, 0);
-        let mut proofs = self.gather(&padded)?;
-        for (id, b) in &mut proofs {
-            let len = u32::from_be_bytes(lengths[id].as_slice().try_into().unwrap()) as usize;
-            if len > limit || b[len..].iter().any(|&x| x != 0) {
-                return Err("wrong offline proof framing".into());
+        let lengths = lengths
+            .into_iter()
+            .map(|(id, raw)| {
+                let len =
+                    u32::from_be_bytes(raw.try_into().map_err(|_| "bad proof length")?) as usize;
+                if !(1..=limit).contains(&len) {
+                    return Err("invalid offline proof length");
+                }
+                Ok((id, len))
+            })
+            .collect::<Result<BTreeMap<_, _>, _>>()?;
+        let max = *lengths.values().max().ok_or("no provers")?;
+        let mut proofs = BTreeMap::new();
+        const CHUNK: usize = 240 * 1024;
+        // Same number of transcript rounds for everyone, no padding on the wire.
+        for start in (0..max).step_by(CHUNK) {
+            let end = (start + CHUNK).min(proof.len());
+            let rows = self.broadcast(21, &proof[start.min(end)..end])?;
+            for (&id, row) in self.ids.iter().zip(rows) {
+                if row.len() != lengths[&id].saturating_sub(start).min(CHUNK) {
+                    return Err("wrong offline proof framing".into());
+                }
+                proofs
+                    .entry(id)
+                    .or_insert_with(Vec::new)
+                    .extend_from_slice(&row);
             }
-            b.truncate(len);
         }
         let transcript = Id::new(checked.verify_all(&proofs)?);
         self.approvals("BindComplete", &transcript)?;
@@ -971,7 +993,7 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
 
         let rho = self.coin(21)?.random();
         let alpha = self.random_shares::<Fq6>(1)?[0];
-        let (public, low, digest) = self.signing_key(plan, rho)?;
+        let (mut public, low, digest) = self.signing_key(plan, rho)?;
         let mut bound = self
             .bind(plan, io, alpha, low, Id::new(digest), journal)
             .await?;
@@ -984,6 +1006,10 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
             .into_iter()
             .map(|(i, c)| (i, c[0]))
             .collect();
+        if let KeyOutput::Signing(tr) = &mut public {
+            tr.s1_poseidon_commitments = commitments.iter().map(|(&i, c)| (i, **c)).collect();
+            tr.pairwise_seed_commitments = pair_roots.iter().map(|(&ij, c)| (ij, **c)).collect();
+        }
         let completed = hash(
             "CommitteeOutput",
             &(plan, key_id, bound.transcript, &commitments, &pair_roots),
@@ -1003,8 +1029,157 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
 }
 
 impl<T: MpcTransport> LocalMpcParticipant<T> {
-    /// Sample 20 independent bits for each coefficient, with no modulus
-    /// shortcut. Each slot consumes separate A2B inventory.
+    /// The packed sampler can piggyback several dealer rows on a single round.
+    /// Fragment only the over-limit rows, keeping every physical packet <= 256 KiB.
+    fn packed_exchange(
+        &mut self,
+        phase: u8,
+        mut peers: BTreeMap<u32, Vec<u8>>,
+    ) -> Result<BTreeMap<u32, Zeroizing<Vec<u8>>>, String> {
+        const CHUNK: usize = 256 * 1024 - 8;
+        const LIMIT: usize = 8 * 1024 * 1024;
+        let rows: Vec<_> = self
+            .ids
+            .iter()
+            .map(|i| Zeroizing::new(peers.remove(i).unwrap_or_default()))
+            .collect();
+        let max = rows.iter().map(|r| r.len()).max().unwrap_or(0);
+        if max > LIMIT || !peers.is_empty() {
+            return Err("bad packed MPC row".into());
+        }
+        let packets = rows
+            .iter()
+            .map(|row| {
+                let mut pkt = Zeroizing::new(Vec::with_capacity(8 + CHUNK.min(row.len())));
+                pkt.extend((max as u32).to_be_bytes());
+                pkt.extend((row.len() as u32).to_be_bytes());
+                pkt.extend_from_slice(&row[..CHUNK.min(row.len())]);
+                pkt
+            })
+            .collect();
+        let first = self.exchange(Binary::DOMAIN, phase, packets)?;
+        let mut longest = max;
+        let mut lengths = Vec::with_capacity(rows.len());
+        let mut incoming = Vec::with_capacity(rows.len());
+        for row in first {
+            let prefix = row.get(..8).ok_or("missing packed MPC length")?;
+            let advertised = u32::from_be_bytes(prefix[..4].try_into().unwrap()) as usize;
+            let len = u32::from_be_bytes(prefix[4..].try_into().unwrap()) as usize;
+            if advertised > LIMIT || len > advertised || row.len() != 8 + len.min(CHUNK) {
+                return Err("incorrect packed MPC length".into());
+            }
+            longest = longest.max(advertised);
+            lengths.push(len);
+            incoming.push(Zeroizing::new(row[8..].to_vec()));
+        }
+        for start in (CHUNK..longest).step_by(CHUNK) {
+            let packets = rows
+                .iter()
+                .map(|row| {
+                    let end = (start + CHUNK).min(row.len());
+                    Zeroizing::new(row[start.min(end)..end].to_vec())
+                })
+                .collect();
+            for ((buf, len), part) in incoming.iter_mut().zip(&lengths).zip(self.exchange(
+                Binary::DOMAIN,
+                phase,
+                packets,
+            )?) {
+                if part.len() != len.saturating_sub(start).min(CHUNK) {
+                    return Err("wrong packed MPC fragment".into());
+                }
+                buf.extend_from_slice(&part);
+            }
+        }
+        Ok(self.ids.iter().copied().zip(incoming).collect())
+    }
+
+    /// Generate all degree-f nonce shares and open only authenticated HighBits.
+    /// The binding ceremony performs the independent lift to degree 2f.
+    fn sample_nonces(
+        &mut self,
+        tr: &PqKeyTranscript,
+        bundle: u64,
+        slots: usize,
+    ) -> Result<(Zeroizing<Vec<u64>>, Vec<ByteArray<W1_BYTES>>), String> {
+        let ids = self.ids.clone();
+        let (session, f) = (self.session, self.f);
+        let mut engine =
+            MaliciousBitslicedMpcEngine::bootstrap(self.id, &ids, f, 0, |phase, rows| {
+                self.packed_exchange(phase, rows)
+            })?;
+        let ny = slots * L * 256;
+        let nw = slots * K * 256;
+        let (y, duplicate, mask, sum) = engine.sample_offline_20bit_y_and_w_masks(ny, nw, f)?;
+        drop(duplicate);
+        let mut delta = Zeroizing::new(Vec::with_capacity(3 * nw));
+        for (slot, row) in y.chunks_exact(L * 256).enumerate() {
+            let input = Zeroizing::new(std::array::from_fn(|j| {
+                Poly(std::array::from_fn(|k| row[256 * j + k]))
+            }));
+            let w = Zeroizing::new(mat_vec_mul(&tr.a_hat, &input));
+            for (j, x) in w.iter().flat_map(|p| p.0.iter()).enumerate() {
+                let v = mod_q(*x as i64 - mask[slot * K * 256 + j] as i64);
+                delta.extend_from_slice(&v.to_le_bytes()[..3]);
+            }
+        }
+        let dealers = engine.num_dealers;
+        let planes = engine.reconstruct_sum_high_bits_mod_q_with_delta_bcast(
+            &sum,
+            dealers,
+            nw,
+            &delta,
+            |ctx, rows| {
+                let shares = rows
+                    .iter()
+                    .map(|row| {
+                        if row.len() != 3 * nw {
+                            return Err("wrong masked HighBits length");
+                        }
+                        row.chunks_exact(3)
+                            .map(|x| {
+                                let v = i32::from_le_bytes([x[0], x[1], x[2], 0]);
+                                if v as u64 >= Q_MLDSA {
+                                    return Err("noncanonical masked HighBits");
+                                }
+                                Ok(v)
+                            })
+                            .collect::<Result<Vec<_>, _>>()
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(ctx
+                    .open_degree_d(&shares)?
+                    .into_iter()
+                    .map(|v| mod_q(v as i64) as u32)
+                    .collect())
+            },
+        )?;
+        let packed = PackedShareBits::concat(
+            &[&planes[0], &planes[1], &planes[2], &planes[3]],
+            engine.is_core(),
+        );
+        let bits =
+            engine.authenticate_and_open_bits_with_spdz_mac(session, bundle, &packed, false)?;
+        if bits.len() != 4 * nw {
+            return Err("wrong HighBits count".into());
+        }
+        let outputs = (0..slots)
+            .map(|slot| {
+                let high = std::array::from_fn(|k| {
+                    Poly(std::array::from_fn(|j| {
+                        let offset = (slot * K + k) * 256 + j;
+                        (0..4).fold(0i32, |v, b| v | (i32::from(bits[b * nw + offset]) << b))
+                    }))
+                });
+                ByteArray::new(w1_encode(&high))
+            })
+            .collect();
+        Ok((
+            Zeroizing::new(y.iter().map(|&v| v as u64).collect()),
+            outputs,
+        ))
+    }
+
     pub async fn distributed_nonces<Fut: std::future::Future<Output = Result<(), String>>>(
         mut self,
         plan: &Plan,
@@ -1029,30 +1204,9 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
         }
         self.start_plan(plan)?;
         let alpha = self.random_shares::<Fq6>(1)?[0];
-        let mut low = Zeroizing::new(Vec::with_capacity(SLOTS * L * 256));
-        let mut outputs = Vec::with_capacity(SLOTS);
-        // Exact NIST FIPS 204 Algorithm 34 `ExpandMask` / `BitUnpack(gamma1 - 1, gamma1)`
-        // distribution (`T03`): sample 20 independent unbiased random-square bits `b_0..b_19` per
-        // coefficient (`u = sum_{k=0}^{19} b_k * 2^k in [0, 2^20)`), and set
-        // `y = GAMMA1 - u in [-(GAMMA1 - 1), GAMMA1]`, with ZERO `w_0` pre-filtering so conditional
-        // online acceptance preserves exact FIPS 204 HVZK and 0.0 bits of active-dealer bias.
-        for _ in 0..SLOTS {
-            let bits = self.random_bits::<Fq6>(20 * L * 256)?;
-            let nonce = Zeroizing::new(
-                bits.chunks_exact(20)
-                    .map(|b| {
-                        let u = b.iter().enumerate().fold(Fq6::ZERO, |acc, (k, &bit)| {
-                            acc.add(bit.mul(Fq6::at(1u32 << k)))
-                        });
-                        Fq6::at(qtn_core::ring::GAMMA1 as u32).sub(u)
-                    })
-                    .collect::<Vec<_>>(),
-            );
-            low.extend(nonce.iter().map(|x| x.limb()));
-            let auth = self.authenticate_row(alpha, &nonce)?;
-            let w1 = signing::offline_high_bits(&mut self, tr, &auth, alpha)?;
-            outputs.push(ByteArray::<W1_BYTES>::new(w1));
-        }
+        // Joint 20-bit sum modulo 2^20, shifted to [1-gamma1, gamma1].
+        // No rejection or filtering on the low bits of A*y.
+        let (low, outputs) = self.sample_nonces(tr, plan.number, SLOTS)?;
         let public = Id::new(hash("NoncePublic", &(plan, &outputs))?);
         let bound = self.bind(plan, io, alpha, low, public, journal).await?;
         let leaves: Vec<_> = outputs
@@ -1091,6 +1245,58 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn packed_nonce_matches_direct_high_bits_and_fragmented_rows() {
+        use qtn_core::ring::{high_bits_vec, GAMMA1, Q};
+        let session = [11; 32];
+        let ids = [1u32, 2, 3];
+        let mut rng = ChaCha20Rng::seed_from_u64(73);
+        let (tr, _) = qtn_core::dkg::run_distributed_keygen("packed", 3, 4, &mut rng);
+        let (links, keys, secrets) =
+            crate::aead_channel::build_in_memory_aead_transports("packed", 1, session, &ids);
+        let rows = std::thread::scope(|scope| {
+            let handles = ids
+                .into_iter()
+                .zip(links)
+                .zip(secrets)
+                .map(|((id, link), sk)| {
+                    let (keys, tr) = (keys.clone(), &tr);
+                    scope.spawn(move || {
+                        let mut mpc =
+                            LocalMpcParticipant::new(id, 1, session, keys, sk, link).unwrap();
+                        let out = ids
+                            .into_iter()
+                            .map(|peer| (peer, vec![id as u8; if peer == 2 { 300_000 } else { 0 }]))
+                            .collect();
+                        let received = mpc.packed_exchange(64, out).unwrap();
+                        for (from, row) in received {
+                            assert_eq!(row.len(), if id == 2 { 300_000 } else { 0 });
+                            assert!(row.iter().all(|b| *b == from as u8));
+                        }
+                        mpc.sample_nonces(tr, 7, 1).unwrap()
+                    })
+                })
+                .collect::<Vec<_>>();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        let y = Zeroizing::new(std::array::from_fn(|l| {
+            Poly(std::array::from_fn(|j| {
+                let k = 256 * l + j;
+                let v = mod_q(2 * rows[0].0[k] as i64 - rows[1].0[k] as i64);
+                let centered = if v > Q / 2 { v - Q } else { v };
+                assert!((1 - GAMMA1..=GAMMA1).contains(&centered));
+                v
+            }))
+        }));
+        let high = w1_encode(&high_bits_vec(&mat_vec_mul(&tr.a_hat, &y)));
+        for (_, outputs) in rows {
+            assert_eq!(*outputs[0], high);
+        }
+    }
+
     #[test]
     fn signed_plan_bounds_prover_concurrency() {
         let mut plan = Plan {

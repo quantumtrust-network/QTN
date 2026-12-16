@@ -70,16 +70,6 @@ impl EscDaBitMetrics {
     }
 }
 
-/// Evaluates a degree-$2d$ polynomial at `x` (`coeff[0]` is constant term).
-#[inline]
-pub(crate) fn eval_poly_fq6(coeffs: &[Fq6], x: u32) -> Fq6 {
-    let x_f = Fq6::at(x);
-    coeffs
-        .iter()
-        .rev()
-        .fold(Fq6::ZERO, |acc, &c| acc.mul(x_f).add(c))
-}
-
 impl<T: MpcTransport> LocalMpcParticipant<T> {
     /// Generates `len` maliciously-secure authenticated `DaBit<Fq6>` pairs (`([b_k]_q, [b_k]_2)`)
     /// using the ESC / KOS19 batch integer-sum protocol (`~4.0..4.2` core `Fq6` folding triples per

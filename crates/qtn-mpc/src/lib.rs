@@ -6,9 +6,9 @@
 //! - [`aead_channel`]: 1-RTT mutual `ML-KEM-768` + `ML-DSA-65` handshake establishing direction-isolated
 //!   `ChaCha20-Poly1305` streams, incremental [`aead_channel::EchoTranscriptHasher`] permits before
 //!   `OpenWinner`, and [`aead_channel::SignedDisputeBroadcastFrame`] equivocation attribution.
-//! - [`dabit_esc`]: ESC / KOS19 batch Schwartz-Zippel + carry-mask `daBit` compiler (~`4.0` core `Fq6`
+//! - `dabit_esc` (tests): ESC / KOS19 batch Schwartz-Zippel + carry-mask `daBit` compiler (~`4.0` core `Fq6`
 //!   triples per `daBit` at `f = 4`).
-//! - [`dkg`]: Dealerless `mod 9` `U[-4, 4]` `ML-DSA-65` DKG (`run_profile_p2_dkg`,
+//! - `dkg` (simulation): Dealerless `mod 9` `U[-4, 4]` `ML-DSA-65` DKG (`run_profile_p2_dkg`,
 //!   `run_profile_p2_dkg_for_ids` supporting dynamic `NodeId > 20`) + `Poseidon2KoalaBear` commitments.
 //! - [`offline`]: 6-round AEAD 16-slot pre-signature pipeline (`run_aead_presig_bundle_ceremony` &
 //!   `ProfileP2NoncePreprocessor`) without offline `w_0` filtering and with canonical CBOR [`qtn_core::stash::PreSigBundleManifestV3`].
@@ -18,20 +18,35 @@
 //!   non-slashable `ExcludeSilent` liveness recovery, and deterministic `Equivocation` / `InvalidShare`
 //!   dispute evidence.
 
+/// Cumulative communication & round telemetry recorded during an MPC session.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MpcMetrics {
+    pub logical_rounds: u64,
+    pub gf256_and_gates: u64,
+    pub fq_multiplications: u64,
+    pub dabits_consumed: u64,
+    pub edabits_consumed: u64,
+    pub wire_bytes_exchanged: u64,
+}
+
 pub mod active;
 pub mod aead_bitsliced_circuit;
 pub mod aead_channel;
 pub mod binding;
+#[cfg(test)]
 pub mod dabit_esc;
+#[cfg(any(test, feature = "simulation"))]
 pub mod dkg;
 pub mod gf256;
 pub mod gf2_128_hw;
 pub mod offline;
 pub mod online;
+#[cfg(any(test, feature = "simulation"))]
 pub mod shamir_mpc;
 pub mod vetkd_trapdoor_dkg;
 pub mod wire;
 
+#[cfg(any(test, feature = "simulation"))]
 pub use dkg::{run_profile_p2_dkg, run_profile_p2_dkg_for_ids, ProfileP2DkgOutput};
 pub use vetkd_trapdoor_dkg::{
     run_distributed_mp12_trapdoor_dkg_aead, run_distributed_mp12_trapdoor_reshare_aead,
@@ -41,16 +56,19 @@ pub use vetkd_trapdoor_dkg::{
 pub use offline::{
     compute_node_bundle_commit_root, presig_manifest_v3_signing_digest,
     run_aead_presig_bundle_ceremony, run_aead_presig_bundle_ceremony_with_identities,
-    AeadParticipantBundleOut, ProfileP2BundleOutput, ProfileP2NoncePreprocessor,
+    AeadParticipantBundleOut,
 };
 pub use online::{
-    mpc_sign_bundle_private, run_aead_online_sign_attempt,
+    run_aead_online_sign_attempt,
     run_aead_online_sign_attempt_with_identities, run_aead_online_sign_with_fault_isolation,
     run_aead_online_sign_with_fault_isolation_and_wal, MpcPrivateRejectionReport,
-    OnlineFaultInjection, OnlineWalEvent, ProfileP2RejectionEvaluator, SignAttemptOutcome,
+    OnlineFaultInjection, OnlineWalEvent, SignAttemptOutcome,
     ThresholdDisputeEvidence,
 };
-pub use shamir_mpc::MpcMetrics;
+#[cfg(any(test, feature = "simulation"))]
+pub use offline::{ProfileP2BundleOutput, ProfileP2NoncePreprocessor};
+#[cfg(any(test, feature = "simulation"))]
+pub use online::{mpc_sign_bundle_private, ProfileP2RejectionEvaluator};
 pub use wire::{MpcOfflineWireMessage, MAX_MPC_WIRE_FRAME_BYTES};
 
 #[cfg(test)]

@@ -61,7 +61,7 @@ cargo build --release --workspace --bins
 可选：运行 Profile P2 MPC 自检、可复现格密码/STARK 安全估算、独立 OpenSSL 4.1+ 证书链核验与 16 阶段 ACME v2 端到端实机测试（后两项需 `pip install "cryptography>=50.0"`）：
 
 ```bash
-./target/release/qtn-signer --mpc-self-test    # 3-of-5 Profile P2 无发牌方 DKG + 离线 Nonce MPC + 私有拒绝判定自检
+CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo run --profile ci -p qtn-node --features simulation --bin qtn-signer -- --mpc-self-test    # 3-of-5 Profile P2 无发牌方 DKG + 离线 Nonce MPC + 私有拒绝判定自检
 python3 -B scripts/verify_lattice_security.py  # 可复现 Core-SVP MLWE、PQ-vetKD 淹没余量与 Plonky3 STARK 审计脚本
 ./target/release/qtn-core                      # 导出示例后量子证书链与 MTC 产物至 certs_out/
 python3 -B scripts/verify_openssl.py           # 使用外部 OpenSSL 4.1+ 独立核验 X.509v3 与 CRL

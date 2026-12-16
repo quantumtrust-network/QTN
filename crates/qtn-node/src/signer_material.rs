@@ -30,27 +30,30 @@ pub(super) fn bank(epoch: u64) -> u8 {
 fn nonce_key(epoch: u64, bundle: u64, slot: u8) -> U64 {
     U64::new(bank(epoch) + FIRST_NONCE + slot, bundle)
 }
-fn delivery_key(s: &SigningAttempt, header: Id) -> Result<U64, String> {
-    if (s.batch.batch_idx as usize) >= qtn_zk::threshold::SLOTS {
+// A dispute can outlive two epoch rotations. Include the entire epoch,
+// bundle and batch instead of reusing one of the two nonce banks.
+pub(super) type DeliveryKey = commonware_utils::sequence::fixed_bytes::FixedBytes<17>;
+fn delivery_key(s: &SigningAttempt) -> Result<DeliveryKey, String> {
+    if s.batch.batch_idx as usize >= qtn_zk::threshold::SLOTS {
         return Err("invalid delivery batch".into());
     }
-    let id = hash("DisputeIndex", &(&s.batch, header))?;
-    Ok(U64::new(
-        FIRST_DELIVERY + s.batch.batch_idx as u8,
-        u64::from_be_bytes(id[..8].try_into().unwrap()),
-    ))
+    let mut key = [0; 17];
+    key[0] = FIRST_DELIVERY + s.batch.batch_idx as u8;
+    key[1..9].copy_from_slice(&s.batch.attempt.exec_epoch.to_be_bytes());
+    key[9..].copy_from_slice(&s.batch.bundle_id.to_be_bytes());
+    Ok(DeliveryKey::new(key))
 }
 fn bundle_context(id: Hash, m: &Manifest) -> Result<Hash, String> {
     hash("VaultNonce", &(Id::new(id), m))
 }
 
 impl SignerVaultData {
-    fn material_cipher(&self, key: &U64) -> ChaCha20Poly1305 {
+    fn material_cipher(&self, key: &impl AsRef<[u8]>) -> ChaCha20Poly1305 {
         let mut h = Sha3_256::new();
         h.update(b"QTN-THRESHOLD-21-VAULT-MATERIAL|");
         h.update([slot_to_u8(self.key_slot)]);
         h.update(key.as_ref());
-        if key.prefix() >= FIRST_DELIVERY {
+        if key.as_ref()[0] >= FIRST_DELIVERY {
             // The holder identity persists across transport rotation and
             // renumbering. Only individual dispute seeds use this key.
             h.update(b"Dispute");
@@ -63,7 +66,12 @@ impl SignerVaultData {
         let secret = Zeroizing::new(<[u8; 32]>::from(h.finalize()));
         ChaCha20Poly1305::new((&*secret).into())
     }
-    fn seal_material(&self, key: &U64, aad: &[u8], value: &[u8]) -> Result<Vec<u8>, String> {
+    fn seal_material(
+        &self,
+        key: &impl AsRef<[u8]>,
+        aad: &[u8],
+        value: &[u8],
+    ) -> Result<Vec<u8>, String> {
         let nonce: [u8; 12] = os_seeded_rng().random();
         let mut out = nonce.to_vec();
         out.extend(
@@ -75,7 +83,7 @@ impl SignerVaultData {
     }
     fn open_material(
         &self,
-        key: &U64,
+        key: &impl AsRef<[u8]>,
         aad: &[u8],
         data: &[u8],
     ) -> Result<Zeroizing<Vec<u8>>, String> {
@@ -98,38 +106,83 @@ impl SignerVaultData {
 }
 
 type Meta<E> = Metadata<E, U64, Vec<u8>>;
-pub(super) fn discard_retired<E: StorageContext>(
-    meta: &mut Meta<E>,
-    height: u64,
-    retire_epoch: Option<u64>,
-) {
-    let keys: Vec<_> = meta
-        .keys()
-        .cloned()
-        .filter(|k| {
-            if k.prefix() == 0 {
-                return false;
-            }
-            if let Some(epoch) = retire_epoch {
-                if (bank(epoch) + FIRST_NONCE..=bank(epoch) + ALLOCATION).contains(&k.prefix()) {
-                    return true;
-                }
-            }
-            if k.prefix() < FIRST_DELIVERY {
-                return false;
-            }
-            let deadline = meta
-                .get(k)
-                .and_then(|v| v.get(..8))
-                .map(|b| u64::from_be_bytes(b.try_into().unwrap()));
-            deadline.is_none_or(|d| height >= d)
-        })
-        .collect();
-    for k in keys {
-        meta.remove(&k);
-    }
+pub(super) async fn partition<E: StorageContext, K: commonware_utils::Span>(
+    context: &E,
+    prefix: &str,
+    name: &'static str,
+) -> Result<Metadata<E, K, Vec<u8>>, String> {
+    Metadata::init(
+        context.child(name),
+        MetadataConfig {
+            partition: format!("{prefix}-{name}"),
+            codec_config: ((0..=MAX_ENCRYPTED_VAULT_BYTES).into(), ()),
+        },
+    )
+    .await
+    .map_err(|e| format!("open {name}: {e}"))
 }
 impl<E: StorageContext> IsolatedSignerVault<E> {
+    async fn sync_stock(&mut self) -> Result<(), String> {
+        self.poisoned = true;
+        let stock = self.nonce_meta.take().ok_or("missing nonce stock")?;
+        self.nonce_meta = Some(
+            stock
+                .sync()
+                .await
+                .map_err(|e| format!("sync nonce stock: {e}"))?,
+        );
+        self.poisoned = false;
+        Ok(())
+    }
+    async fn sync_disputes(&mut self) -> Result<(), String> {
+        self.poisoned = true;
+        let seeds = self
+            .dispute_meta
+            .take()
+            .ok_or("missing dispute partition")?;
+        self.dispute_meta = Some(
+            seeds
+                .sync()
+                .await
+                .map_err(|e| format!("sync dispute seeds: {e}"))?,
+        );
+        self.poisoned = false;
+        Ok(())
+    }
+    pub(super) async fn expire_disputes(&mut self, height: u64) -> Result<(), String> {
+        let meta = self
+            .dispute_meta
+            .as_mut()
+            .ok_or("missing dispute partition")?;
+        let expired: Vec<_> = meta
+            .keys()
+            .filter(|k| {
+                meta.get(k)
+                    .and_then(|v| v.get(..8))
+                    .is_none_or(|raw| height >= u64::from_be_bytes(raw.try_into().unwrap()))
+            })
+            .cloned()
+            .collect();
+        if expired.is_empty() {
+            return Ok(());
+        }
+        for key in expired {
+            meta.remove(&key);
+        }
+        self.sync_disputes().await
+    }
+    pub(super) async fn erase_nonce_bank(&mut self, epoch: u64) -> Result<(), String> {
+        let stock = self.nonce_meta.as_mut().ok_or("missing nonce stock")?;
+        let keys: Vec<_> = stock
+            .keys()
+            .filter(|k| (bank(epoch) + FIRST_NONCE..bank(epoch) + ALLOCATION).contains(&k.prefix()))
+            .cloned()
+            .collect();
+        for k in keys {
+            stock.remove(&k);
+        }
+        self.sync_stock().await
+    }
     async fn sync_material(&mut self, meta: Meta<E>) -> Result<(), String> {
         self.poisoned = true;
         self.vault_meta = Some(
@@ -142,7 +195,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
     }
     pub(super) async fn discard_interrupted(&mut self) -> Result<(), String> {
         self.retire_allocations(None).await?;
-        let meta = self.vault_meta.as_ref().ok_or("missing vault")?;
+        let meta = self.nonce_meta.as_ref().ok_or("missing vault")?;
         let keys: Vec<_> = meta
             .keys()
             .cloned()
@@ -155,11 +208,46 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         if keys.is_empty() {
             return Ok(());
         }
-        let mut meta = self.take_vault_meta()?;
+        let meta = self.nonce_meta.as_mut().ok_or("missing nonce stock")?;
         for k in keys {
             meta.remove(&k);
         }
-        self.sync_material(meta).await
+        self.sync_stock().await
+    }
+
+    /// Spare holders never vote to allocate and therefore have no local
+    /// expiry. Reclaim their unused ciphertexts only from finalized spent
+    /// ranges for this exact issuer and epoch. A range can have gaps.
+    pub(crate) async fn sweep_spent_stock(
+        &mut self,
+        ranges: &BTreeMap<u64, u64>,
+    ) -> Result<(), String> {
+        self.check_not_poisoned()?;
+        let base = bank(self.data.epoch);
+        let main = self.vault_meta.as_ref().ok_or("missing vault")?;
+        let stock = self.nonce_meta.as_ref().ok_or("missing nonce stock")?;
+        let stale: Vec<_> = stock
+            .keys()
+            .filter(|k| {
+                let bundle = k.value();
+                (base + FIRST_NONCE..base + ALLOCATION).contains(&k.prefix())
+                    && ranges
+                        .range(..=bundle)
+                        .next_back()
+                        .is_some_and(|(_, &end)| bundle <= end)
+                    && main.get(&U64::new(base + ALLOCATION, bundle)).is_none()
+                    && !self.is_bundle_consumed(bundle)
+            })
+            .cloned()
+            .collect();
+        if stale.is_empty() {
+            return Ok(());
+        }
+        let stock = self.nonce_meta.as_mut().ok_or("missing nonce stock")?;
+        for k in stale {
+            stock.remove(&k);
+        }
+        self.sync_stock().await
     }
 
     /// Import only a locally verified offline manifest. Match every opening
@@ -174,7 +262,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         self.check_not_poisoned()?;
         let bundle = m.bundle_id;
         let node = self.data.node_id;
-        let meta = self.vault_meta.as_ref().ok_or("missing vault")?;
+        let meta = self.nonce_meta.as_ref().ok_or("missing vault")?;
         let slots_len = qtn_zk::threshold::SLOTS;
         if bundle == 0
             || self.data.key_slot == ThresholdKeySlot::VetKd
@@ -183,6 +271,12 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             || leaves.len() != slots_len
             || nonces.len() != slots_len
             || self.is_bundle_consumed(bundle)
+            || self
+                .vault_meta
+                .as_ref()
+                .ok_or("missing vault")?
+                .get(&U64::new(bank(self.data.epoch) + ALLOCATION, bundle))
+                .is_some()
             || meta.keys().any(|k| {
                 (bank(self.data.epoch) + FIRST_NONCE..=bank(self.data.epoch) + ALLOCATION)
                     .contains(&k.prefix())
@@ -232,11 +326,11 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             let k = nonce_key(self.data.epoch, bundle, leaf.slot);
             sealed.push((k.clone(), self.data.seal_material(&k, &aad, &plain)?));
         }
-        let mut meta = self.take_vault_meta()?;
+        let meta = self.nonce_meta.as_mut().ok_or("missing nonce stock")?;
         for (k, v) in sealed {
             meta.put(k, v);
         }
-        self.sync_material(meta).await
+        self.sync_stock().await
     }
 
     /// Journal the lifetime before releasing an allocation vote, including
@@ -331,6 +425,9 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
                 return Err("wrong bundle assignment".into());
             }
             if last.kind == NonceTombstoneKind::Close {
+                // A crash can leave an older allocation snapshot behind a
+                // synced close. Do not carry its ciphertext into a reused bank.
+                self.vault_meta.as_mut().ok_or("missing vault")?.remove(&k);
                 return Ok(());
             }
             frame.sub_slot = last.sub_slot;
@@ -387,7 +484,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         slots: impl IntoIterator<Item = u8>,
     ) -> Result<(), String> {
         self.check_not_poisoned()?;
-        let meta = self.vault_meta.as_ref().ok_or("missing vault")?;
+        let meta = self.nonce_meta.as_ref().ok_or("missing vault")?;
         let aad = bundle_context(key_id, m)?;
         for i in slots {
             let k = nonce_key(self.data.epoch, m.bundle_id, i);
@@ -420,7 +517,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         {
             return Err("missing nonce WAL barrier".into());
         }
-        let meta = self.vault_meta.as_ref().ok_or("missing vault")?;
+        let meta = self.nonce_meta.as_ref().ok_or("missing vault")?;
         let aad = bundle_context(frame.key_id, m)?;
         let mut out = Vec::with_capacity(slots.len());
         for &i in slots {
@@ -438,11 +535,11 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
                     .collect(),
             });
         }
-        let mut meta = self.take_vault_meta()?;
+        let meta = self.nonce_meta.as_mut().ok_or("missing nonce stock")?;
         for &i in slots {
             meta.remove(&nonce_key(self.data.epoch, m.bundle_id, i));
         }
-        self.sync_material(meta).await?;
+        // WAL replay invalidates the full interrupted allocation on recovery.
         Ok(out)
     }
 
@@ -454,13 +551,14 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         header: Id,
         out: &Outbox,
     ) -> Result<(), String> {
-        let k = delivery_key(s, header)?;
+        self.check_not_poisoned()?;
+        let k = delivery_key(s)?;
         let until = s.batch.attempt.order.expires_at_height;
-        let meta = self.vault_meta.as_ref().ok_or("missing vault")?;
+        let meta = self.dispute_meta.as_ref().ok_or("missing vault")?;
         let n = out.deliveries.len();
         let max_node = qtn_zk::poseidon::MAX_HEADER_NODE_ID;
         if meta.get(&k).is_some()
-            || meta.keys().filter(|k| k.prefix() >= FIRST_DELIVERY).count() >= MAX_DISPUTE_BATCHES
+            || meta.keys().count() >= MAX_DISPUTE_BATCHES
             || out.seeds.len() != n
             || !(2..=qtn_core::committee::MAX_COMMITTEE_MEMBERS).contains(&n)
             || out
@@ -475,6 +573,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             return Err("invalid or full delivery retention".into());
         }
         let mut sealed = until.to_be_bytes().to_vec();
+        sealed.extend_from_slice(&*header);
         for (i, (delivery, seed)) in out.deliveries.iter().zip(out.seeds.iter()).enumerate() {
             Tree::verify(
                 "SigningCiphertexts",
@@ -488,9 +587,12 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             sealed.extend(delivery.receiver.to_be_bytes());
             sealed.extend(self.data.seal_material(&k, &aad, seed)?);
         }
-        let mut meta = self.take_vault_meta()?;
+        let meta = self
+            .dispute_meta
+            .as_mut()
+            .ok_or("missing dispute partition")?;
         meta.put(k, sealed);
-        self.sync_material(meta).await
+        self.sync_disputes().await
     }
 
     pub(crate) fn open_complaint(
@@ -500,22 +602,24 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         delivery: &qtn_core::signing_batch::DirectedCiphertext,
     ) -> Result<Zeroizing<Hash>, String> {
         let height = self.verified_checkpoint()?.ok_or("missing checkpoint")?.0;
-        let k = delivery_key(s, header)?;
+        self.check_not_poisoned()?;
+        let k = delivery_key(s)?;
         let data = self
-            .vault_meta
+            .dispute_meta
             .as_ref()
             .and_then(|m| m.get(&k))
             .ok_or("delivery seed unavailable")?;
         let until = s.batch.attempt.order.expires_at_height;
         let entry_len = 4 + SEALED_SEED;
         if data.get(..8) != Some(until.to_be_bytes().as_slice())
+            || data.get(8..40) != Some(header.as_slice())
             || height >= until
             || !(1..=qtn_zk::poseidon::MAX_HEADER_NODE_ID).contains(&delivery.receiver)
-            || (data.len() - 8) % entry_len != 0
+            || (data.len() - 40) % entry_len != 0
         {
             return Err("expired or invalid complaint".into());
         }
-        let raw = data[8..]
+        let raw = data[40..]
             .chunks_exact(entry_len)
             .find(|chunk| u32::from_be_bytes(chunk[..4].try_into().unwrap()) == delivery.receiver)
             .map(|chunk| &chunk[4..])
@@ -669,6 +773,22 @@ fn sealed_slots_and_individual_complaints_survive_only_their_windows() {
         .await
         .unwrap();
         v.check_preparation(*id, &manifest, 1).unwrap();
+        // An idle alternate has no allocation of its own for bundle 20.
+        // Keep the live reservation, another local allocation, a gap and
+        // the staged epoch even when their bundle numbers overlap.
+        let stock = v.nonce_meta.as_mut().unwrap();
+        for (epoch, bundle) in [(1, 19), (1, 20), (1, 21), (2, 20)] {
+            stock.put(nonce_key(epoch, bundle, 0), vec![1]);
+        }
+        v.sweep_spent_stock(&BTreeMap::from([(17, 20), (22, 23)]))
+            .await
+            .unwrap();
+        let stock = v.nonce_meta.as_ref().unwrap();
+        assert!(stock.get(&nonce_key(1, 20, 0)).is_none());
+        for (epoch, bundle) in [(1, 19), (1, 21), (2, 20)] {
+            assert!(stock.get(&nonce_key(epoch, bundle, 0)).is_some());
+        }
+        v.check_preparation(*id, &manifest, 1).unwrap();
         assert!(v.check_preparation(*id, &manifest, 0).is_err());
         assert!(v.check_preparation(*id, &manifest, 2).is_err());
         assert!(v.check_preparation(*id, &changed, 1).is_err());
@@ -725,13 +845,35 @@ fn sealed_slots_and_individual_complaints_survive_only_their_windows() {
         };
         v.checkpoint(3, [6; 32], 0, [1; 32]).await.unwrap();
         v.retain_delivery(&s, id, &out).await.unwrap();
+        let mut successor = s.clone();
+        successor.batch.batch_idx = 1;
+        v.retain_delivery(&successor, id, &out).await.unwrap();
+        let mut rotated = s.clone();
+        rotated.batch.attempt.exec_epoch += 2;
+        assert_ne!(delivery_key(&rotated).unwrap(), delivery_key(&s).unwrap());
+        assert!(v
+            .retain_delivery(&s, Id::new([77; 32]), &out)
+            .await
+            .is_err());
         drop(v);
         let mut v =
             IsolatedSignerVault::open_with_rounds(ctx.child("again"), "store", b"secret", 50)
                 .await
                 .unwrap();
         assert!(v
-            .vault_meta
+            .nonce_meta
+            .as_ref()
+            .unwrap()
+            .get(&nonce_key(1, 20, 0))
+            .is_none());
+        assert!(v
+            .nonce_meta
+            .as_ref()
+            .unwrap()
+            .get(&nonce_key(1, 21, 0))
+            .is_some());
+        assert!(v
+            .nonce_meta
             .as_ref()
             .unwrap()
             .get(&nonce_key(1, 17, 2))
@@ -756,6 +898,11 @@ fn sealed_slots_and_individual_complaints_survive_only_their_windows() {
         v.data.node_id = 5;
         assert!(!v.is_bundle_consumed(17));
         let delivery = &out.deliveries[1];
+        assert_eq!(
+            *v.open_complaint(&successor, id, delivery).unwrap(),
+            [2; 32]
+        );
+        assert!(v.open_complaint(&s, Id::new([77; 32]), delivery).is_err());
         assert!(*v.open_complaint(&s, id, delivery).unwrap() == [2; 32]);
         let mut changed = delivery.clone();
         changed.receiver = 3;
@@ -777,10 +924,10 @@ fn sealed_slots_and_individual_complaints_survive_only_their_windows() {
             .is_none());
         assert!(v.open_complaint(&s, id, delivery).is_err());
         assert!(v
-            .vault_meta
+            .dispute_meta
             .as_ref()
             .unwrap()
-            .get(&delivery_key(&s, id).unwrap())
+            .get(&delivery_key(&s).unwrap())
             .is_none());
     });
 }

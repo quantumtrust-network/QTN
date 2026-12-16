@@ -113,12 +113,12 @@ sequenceDiagram
 ### 2.3 统一 Plonky3 零知识子系统（`crates/qtn-zk`）
 
 统一采用基于 31-bit **`KoalaBear`** 素域（$p = 2^{31} - 2^{24} + 1$）及其 5 次扩域（`QuinticTrinomialExtensionField<KoalaBear>`，$p^5 \approx 2^{154.94}$）、`Poseidon2KoalaBear<16>` / `Poseidon2KoalaBear<24>` 与 SIMD 向量化 LogUp 范围查表（`Range13` / `Range15`）的 **Plonky3**，并按职责显式区分两档经脚本审计的 FRI 可靠性配置（`ZK-01`）：
-- **128-bit 无条件 Proven Johnson-Bound 配置**（`log_blowup = 4`、`58` 次查询、`16-bit` PoW $\rightarrow$ 无条件 Proven Johnson 界复合可靠性 **`>= 128.6 bits`**）：强制用于所有涉及链上罚没与换届重分享的 STARK（`ZkSignDisputeProofV4`、`SignDisputeAir`、`ReshareDealAir`、`ReshareAccAir`）。
-- **接近容量猜想配置**（`log_blowup = 4`、`30` 次查询、`16-bit` PoW $\rightarrow$ 接近容量猜想口径复合可靠性 **`128.83–134.45 bits`**，无条件 Johnson 界口径 `76.0 bits`）：用于工作进程绑定证明（`Bind`、`SignAndShare`）、争议按需触发的 `VetKdExtractShareAir` 以及 `FinalityAggregateAir`：
+- `SignAndShareAir`、签名争议、重分享证明和 `VetKdExtractShareAir` 使用 58 次 FRI 查询，按 Johnson 界估算。各电路假设见[参数检查](../scripts/verify_lattice_security.py)。
+- 离线 `DkgBind` 和 `NonceBind` 证明使用 30 次查询，较高的可靠性估计依赖 FRI 接近容量猜想。
 
 | `crates/qtn-zk` 电路 | 触发频率 | 协议职责 | 实测 / 目标性能预算 |
 | :--- | :--- | :--- | :--- |
-| **`MlDsaKoalaAir`（`DkgBind` / `NonceBind` / `SignAndShare`）** | DKG / 预签名包 / 在线份额 | Rate-8（`118 列 × 168 行/块`）可验证 `ML-DSA-65` DKG、Nonce 绑定与签名份额证明（`B=2` 复合可靠性 `128.89 bits`，扁平 STARK 证明信封） | **实测（`--release`，M1 Pro 8 线程）**：`SignAndShare (B=2, 8192 行)` `trace_gen = 12.50 ms` · 完整 `HidingFriPcs` `full_prove = 1.49 s` · `verify = 8.10 ms` |
+| **`MlDsaKoalaAir`** | DKG、预签名包绑定与争议响应 | 130 个主列、41 个五次扩域置换列，每块 168 行 | [工作进程测量结果](threshold-protocol-21.zh-CN.md#测量结果与局限) |
 | **`ReshareDealAir` & `ReshareAccAir`** *（M2 交付，已升级至 `KoalaBear`）* | 低频（委员会轮换） | `ML-DSA-65`（$q$, $\mathbb{F}_{p^5}$）与 `PQ-vetKD` 零范数膨胀可追责轮换（全零知识 `HidingFriPcs`，复合可靠性 `129.35 bits`） | `MAX_RESHARE_PAYLOAD_BYTES = 512 KiB` |
 | **`SignDisputeAir`（按需触发）** *（M2/M3 交付）* | 仅故障路径 | 故障路径按需证明（复合可靠性 `128.93 bits`），实现在线签名 **0 日常开销 + 100% 精准罚没** | **实测（`--release`）**：正常路径 `0 ms` |
 | **`VetKdExtractShareAir`** *（Module-MP12，`VK-06` 升级为争议按需触发）* | `PQ-vetKD` 身份密钥提取争议裁决（乐观正常路径 `0` STARK） | `112 列 × 4,096 行`（猜想口径复合可靠性 `133.30 bits`），证明 $Q = 2^{30} - 2^{18} + 1$ 上稠密三元 `Z_Q[Y]/(Y^{2048}+1)` Ring-LWE 传输盲化 Module-MP12 提取份额良构性 | 支持任意动态 `t-of-n` 与 `NodeId > 20`；流式见证信封 `<= 384 KiB` |
@@ -273,7 +273,7 @@ flowchart LR
 | M1 | 响应签名、争议状态机、预签名与拒绝采样接口 | 拒绝采样和超时不能用于归责。 |
 | M2 | `ReshareDealAir`、`ReshareAccAir`、`SignDisputeAir` 与 ML-KEM 投递重演 | 测试覆盖两种模数、见证篡改和迟到消息。 |
 | M3 | Commonware Simplex、混合传输、可验证存储、进程隔离 | 确定性故障模拟与本地多进程测试覆盖不同场景。 |
-| M4 | Profile P2 参考 DKG、预处理与私有拒绝、密文证明和检查点 | `qtn-signer --mpc-self-test` 在单个进程内运行 3-of-5 案例。Simplex 门限协议有独立的发布条件。 |
+| M4 | Profile P2 参考 DKG、预处理与私有拒绝、密文证明和检查点 | `qtn-signer --mpc-self-test` (`--features simulation`) 在单个进程内运行 3-of-5 案例。Simplex 门限协议有独立的发布条件。 |
 
 ---
 

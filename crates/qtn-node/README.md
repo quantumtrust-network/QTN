@@ -11,7 +11,7 @@ Built on [Commonware](https://commonware.xyz) (`2026.11.0`, `simplex` BFT, `auth
 | Binary | Role & Key Custody Boundary |
 | :--- | :--- |
 | **`qtn-validator`** | L1 Commonware `simplex` BFT validator (`commonware_parallel::Rayon` multicore execution). Holds **only** its own FIPS 204 `ML-DSA-65` consensus key (zero L2 CA signing shares, zero nonce pools, zero `devnet_keys.cbor`). Persists canonical ledger state (`QtnStateDb` `p64k` + `EightCap`), split `ColdCanonicalArchive` + 24h `PrunableAuthArchive` + permanent `LandmarkAnchorStore` (`zstd` compressed), height-8 RFC 9162 `L1HeaderTiledLog`, and height-8 (`8,192 B` immutable tile) `C2SP mtc-tlog` dual-track [`MtcTiledLogStore`] via [`QtnStorageEngine`], serving self-verifying `KeyValueProof` / `ExclusionProof` / `L1HeaderTiledLog` / `AnchoredMtcInclusionProof`, 3-tier binary CBOR (`simplex-landmark` 0-sig `< 1 KB`, `simplex-stark`, `simplex-mldsa65`) Beacon/TSA/Tx proofs, `/rpc/tlog/*`, `/rpc/mtc/{track}/{log_no}/*`, and `POST /rpc/tx` & `POST /rpc/tx/batch`. |
-| **`qtn-signer`** | Isolated L2 threshold CA & `PQ-vetKD` signer. Holds **only** its encrypted Commonware ping-pong [`Metadata`] vault (`ChaCha20-Poly1305` + memory-hard RFC 9106 `Argon2id` `64 MiB` KDF + `CRC32`, unlocked via `0600` `--passphrase-file` or `--passphrase-stdin`) and 128-byte fixed-frame `CRC32`-verified append-only Nonce WAL (`journal::contiguous::fixed::Journal<E, ConsumedNonceFrame>`). Refuses `devnet_keys.cbor`, never blind-signs gateway TBS bytes, and supports `--mpc-self-test`. |
+| **`qtn-signer`** | Isolated L2 threshold CA & `PQ-vetKD` signer. Holds **only** its encrypted Commonware ping-pong [`Metadata`] vault (`ChaCha20-Poly1305` + memory-hard RFC 9106 `Argon2id` `64 MiB` KDF + `CRC32`, unlocked via `0600` `--passphrase-file` or `--passphrase-stdin`) and 128-byte fixed-frame `CRC32`-verified append-only Nonce WAL (`journal::contiguous::fixed::Journal<E, ConsumedNonceFrame>`). Refuses `devnet_keys.cbor`, never blind-signs gateway TBS bytes, and supports `--mpc-self-test` with `--features simulation`. |
 | **`qtn-gateway`** | Stateless untrusted HTTP / ACME / Chain-RPC edge proxy with persistent `UpstreamKeepAlivePool` and sender-hashed `(primary, backup)` dual-delivery (`POST /chain/tx`, `POST /chain/tx/batch`). Holds **zero** private keys, **zero** signing shares, **zero** nonces, and **zero** mutable ledger state; horizontally scalable with automatic failover across `--validators`. |
 
 ## Modules
@@ -45,7 +45,7 @@ CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_BUILD_JOBS=1 \
   cargo build --release -p qtn-node --bins
 
 # 1. Run the standalone 3-of-5 Profile P2 MPC self-test
-./target/release/qtn-signer --mpc-self-test
+CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo run --profile ci -p qtn-node --features simulation --bin qtn-signer -- --mpc-self-test
 
 # 2. Print a validator's ML-DSA-65 public key & AccountId
 ./target/release/qtn-validator --dev --key-seed 0101010101010101010101010101010101010101010101010101010101010101 --print-pubkey

@@ -96,7 +96,7 @@ FRI_PUB_POW_BITS = 16
 FRI_PUB_BATCH_POW_BITS = 8
 
 MLDSA_ROWS_PER_BLOCK = 168
-MLDSA_MAIN_WIDTH = 118
+MLDSA_MAIN_WIDTH = 130
 RANGE_TABLE_MIN_ROWS = 2048
 
 CORE_SVP_CLASSICAL = 0.292
@@ -448,7 +448,7 @@ def verify_stark_and_protocol_soundness() -> bool:
     assert parse_rust_usize_const("crates/qtn-zk/src/finality_air.rs", "FINALITY_TRACE_WIDTH") == 223
     assert parse_rust_usize_const("crates/qtn-zk/src/finality_air.rs", "WOTS_SLOT_TREE_DEPTH") == 11
     assert_rust_const_absent("crates/qtn-zk/src/stark_config.rs", "AIR_ID_VETKD_CIPHERTEXT_LEGACY")
-    assert parse_rust_usize_const("crates/qtn-zk/src/mldsa_air.rs", "NUM_FRAC_COLS") == 48
+    assert parse_rust_usize_const("crates/qtn-zk/src/mldsa_air.rs", "NUM_FRAC_COLS") == 40
 
     zk_q_err = fri_query_error(FRI_ZK_LOG_BLOWUP, FRI_ZK_QUERIES, FRI_ZK_POW_BITS)
     zk_johnson_q_err = fri_johnson_error(FRI_ZK_LOG_BLOWUP, FRI_ZK_QUERIES, FRI_ZK_POW_BITS)
@@ -629,9 +629,12 @@ def verify_protocol_21() -> bool:
         (16, 1, 4096),
         (13, 2, 8192),
         (16, 2, 8192),
-        (16, 3, 16384),
-        (16, 5, 16384),
-        (13, 6, 16384),
+        (13, 4, 16384),
+        (16, 4, 16384),
+        (13, 8, 32768),
+        (16, 8, 32768),
+        (13, 16, 65536),
+        (16, 16, 65536),
     ):
         blocks = 1 + width * (2 + n)
         padded = max(RANGE_TABLE_MIN_ROWS, 1 << (MLDSA_ROWS_PER_BLOCK * blocks).bit_length())
@@ -640,7 +643,7 @@ def verify_protocol_21() -> bool:
         print(f"  SignAndShare n={n}, batch={width}, blocks={blocks}, padded rows={rows}")
     for label, blocks, stride, min_r, expected in (
         ("DkgBind ML-DSA", 7, MLDSA_ROWS_PER_BLOCK, RANGE_TABLE_MIN_ROWS, 2048),
-        ("NonceBind", 24, MLDSA_ROWS_PER_BLOCK, RANGE_TABLE_MIN_ROWS, 4096),
+        ("NonceBind", 22, MLDSA_ROWS_PER_BLOCK, RANGE_TABLE_MIN_ROWS, 4096),
         ("PairSeedDeriveAir", 16, 8, 128, 128),
     ):
         active_rows = blocks * stride + int(label != "PairSeedDeriveAir")
@@ -681,17 +684,22 @@ def verify_protocol_21() -> bool:
     mldsa_frac_cols = parse_rust_usize_const("crates/qtn-zk/src/mldsa_air.rs", "NUM_FRAC_COLS")
     vetkd_frac_cols = parse_rust_usize_const("crates/qtn-zk/src/vetkd_share.rs", "NUM_FRAC_COLS")
 
+    # Main trace, quintic fractions and accumulator, preprocessed columns,
+    # Poseidon subtrace and its two quintic permutation columns.
+    mldsa_columns = MLDSA_MAIN_WIDTH + 5 * (mldsa_frac_cols + 1) + 17 + 165 + 10
     air_specs = (
         # (label, rows, total_base_cols_opened, max_deg, q_chunks_per_inst, profile, stark_mult, bus_events_per_row, max_tuple_w, alg_err, min_johnson_bits)
         # profile: "johnson" (slashing/resharing/vetKD dispute: >= 128b Proven Johnson Bound), "zk" (internal worker), "pub" (finality checkpoint, conjectured)
-        ("ZkSignDisputeProofV4 (2xSTARK)", 2048, 118 + 245 + 17 + 165 + 10, 4, (8, 4), "johnson", 2, (mldsa_frac_cols * 3 + 1), 33, 514.0 / (Q_MLDSA**6 - 1), 128.0),
-        ("SignDisputeAir (1xSTARK)", 2048, 118 + 245 + 17 + 165 + 10, 4, (8, 4), "johnson", 1, (mldsa_frac_cols * 3 + 1), 33, 514.0 / (Q_MLDSA**6 - 1), 128.0),
-        ("ReshareDeal/AccAir (Q=58)", 16384, 182 + 225 + 15 + 165 + 10, 4, (8, 4), "johnson", 1, (mldsa_frac_cols * 3 + 1), 33, 341.0 / (Q_MLDSA**6 - 1), 128.0),
+        ("ZkSignDisputeProofV4 (2xSTARK)", 2048, mldsa_columns, 4, (8, 4), "johnson", 2, (mldsa_frac_cols * 3 + 1), 33, 514.0 / (Q_MLDSA**6 - 1), 128.0),
+        ("SignDisputeAir (1xSTARK)", 2048, mldsa_columns, 4, (8, 4), "johnson", 1, (mldsa_frac_cols * 3 + 1), 33, 514.0 / (Q_MLDSA**6 - 1), 128.0),
+        ("ReshareDeal/AccAir (Q=58)", 16384, 182 + 225 + 15 + 165 + 10, 4, (8, 4), "johnson", 1, (48 * 3 + 1), 33, 341.0 / (Q_MLDSA**6 - 1), 128.0),
         ("VetKdExtractShareAir (Q=58)", 4096, 112 + 225 + (1 + vetkd_frac_cols) * 5 + 165 + 10, 4, (8, 4), "johnson", 1, (vetkd_frac_cols * 3 + 1), 33, 350.0 / (Q_MP12**5 - 1), 128.0),
-        ("SignAndShareAir (B=2, Q=58)", 8192, 118 + 245 + 17 + 165 + 10, 4, (8, 4), "johnson", 1, (mldsa_frac_cols * 3 + 1), 33, 516.0 / (Q_MLDSA**6 - 1), 128.0),
-        ("SignAndShareAir (B=6 max, Q=58)", 16384, 118 + 245 + 17 + 165 + 10, 4, (8, 4), "johnson", 1, (mldsa_frac_cols * 3 + 1), 33, 516.0 / (Q_MLDSA**6 - 1), 128.0),
-        ("NonceBindAir", 4096, 118 + 245 + 17 + 165 + 10, 4, (8, 4), "zk", 1, (mldsa_frac_cols * 3 + 1), 33, 280.0 / (Q_MLDSA**6 - 1), 75.5),
-        ("DkgBindAir (ML-DSA-65)", 2048, 118 + 245 + 17 + 165 + 10, 4, (8, 4), "zk", 1, (mldsa_frac_cols * 3 + 1), 33, 263.0 / (Q_MLDSA**6 - 1), 75.5),
+        ("SignAndShareAir (B=2, Q=58)", 8192, mldsa_columns, 4, (8, 4), "johnson", 1, (mldsa_frac_cols * 3 + 1), 33, 516.0 / (Q_MLDSA**6 - 1), 128.0),
+        ("SignAndShareAir (B=4, Q=58)", 16384, mldsa_columns, 4, (8, 4), "johnson", 1, (mldsa_frac_cols * 3 + 1), 33, 516.0 / (Q_MLDSA**6 - 1), 128.0),
+        ("SignAndShareAir (B=8, Q=58)", 32768, mldsa_columns, 4, (8, 4), "johnson", 1, (mldsa_frac_cols * 3 + 1), 33, 516.0 / (Q_MLDSA**6 - 1), 128.0),
+        ("SignAndShareAir (B=16, Q=58)", 65536, mldsa_columns, 4, (8, 4), "johnson", 1, (mldsa_frac_cols * 3 + 1), 33, 516.0 / (Q_MLDSA**6 - 1), 128.0),
+        ("NonceBindAir", 4096, mldsa_columns, 4, (8, 4), "zk", 1, (mldsa_frac_cols * 3 + 1), 33, 280.0 / (Q_MLDSA**6 - 1), 75.5),
+        ("DkgBindAir (ML-DSA-65)", 2048, mldsa_columns, 4, (8, 4), "zk", 1, (mldsa_frac_cols * 3 + 1), 33, 263.0 / (Q_MLDSA**6 - 1), 75.5),
         ("PairSeedDeriveAir", 128, 220, 3, (4,), "zk", 1, 0, 0, 0.0, 75.5),
         ("FinalityAggregateAir (43/64)", 16384, 223, 4, (4,), "pub", 1, 0, 0, (127.0 / KOALABEAR_P) ** 6, 128.0),
     )

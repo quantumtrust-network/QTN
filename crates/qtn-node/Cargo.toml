@@ -19,6 +19,9 @@ path = "src/bin/qtn-signer.rs"
 name = "qtn-gateway"
 path = "src/bin/qtn-gateway.rs"
 
+[features]
+simulation = ["qtn-mpc/simulation"]
+
 [dependencies]
 qtn-core.workspace = true
 qtn-mpc.workspace = true
@@ -57,4 +60,5 @@ tracing.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+qtn-mpc = { workspace = true, features = ["simulation"] }
 qtn-core = { workspace = true, features = ["dev-single-host"] }

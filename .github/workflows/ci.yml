@@ -62,7 +62,7 @@ jobs:
       - name: Build & verify Profile P2 MPC self-test
         if: matrix.suite.name == 'node'
         run: |
-          cargo build --profile ci -p qtn-node --bin qtn-signer
+          cargo build --profile ci -p qtn-node --features simulation --bin qtn-signer
           ./target/ci/qtn-signer --mpc-self-test
 
   msrv:

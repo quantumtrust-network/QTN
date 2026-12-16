@@ -2370,7 +2370,7 @@ mod tests {
             header.signature = sign_threshold_vote(
                 13,
                 "SignAndShareHeader",
-                &header.digest(s, 13).unwrap().1,
+                &header.digest(s, 13, &ByteArray::new([42; 64])).unwrap().1,
                 &keys[&13],
             )
             .unwrap();
@@ -2389,7 +2389,7 @@ mod tests {
             signature: sign_threshold_vote(
                 13,
                 "SignAndShareHeader",
-                &h.digest(s, 13).unwrap().1,
+                &h.digest(s, 13, &ByteArray::new([42; 64])).unwrap().1,
                 &keys[&13],
             )
             .unwrap(),
@@ -2428,6 +2428,49 @@ mod tests {
             padded.signature = signed(&claim).signature;
             assert_eq!(verify(padded, false).unwrap().culprit, state.members[&13]);
         }
+        // A missing proof is normal. A signed false defense for this precise
+        // header is evidence, while a reporter changing the bytes is not.
+        let mut optimistic = header.clone();
+        optimistic.proof_digest = Id::new(hash("ShareProof", &ByteBuf::new()).unwrap());
+        let mut empty = signed(&optimistic);
+        empty.proof.clear();
+        assert!(verify(empty.clone(), false).is_err());
+        let mut defense = crate::signing_batch::ShareDefense {
+            proof: malformed.clone(),
+            signature: ByteBuf::new(),
+        };
+        let original = optimistic
+            .digest(s, 13, &ByteArray::new([42; 64]))
+            .unwrap()
+            .1;
+        defense.signature = sign_threshold_vote(
+            13,
+            "SignAndShareDefense",
+            &defense.digest(original).unwrap(),
+            &keys[&13],
+        )
+        .unwrap();
+        let check_defense = |response| {
+            let evidence = FraudEvidence::InvalidSigningDefense {
+                anchor,
+                signed: empty.clone(),
+                defense: response,
+                leaves: leaves[..2].to_vec(),
+                paths: vec![tree.path(0).unwrap(), tree.path(1).unwrap()],
+            };
+            FraudEvidence::verify(
+                "test",
+                8,
+                &history,
+                &cbor2::to_canonical_vec(&evidence).unwrap(),
+            )
+        };
+        assert_eq!(
+            check_defense(defense.clone()).unwrap().culprit,
+            state.members[&13]
+        );
+        defense.proof[0] ^= 1;
+        assert!(check_defense(defense).is_err());
         let mut altered = signed(&header);
         altered.proof.pop();
         assert!(verify(altered, false).is_err());
@@ -2508,6 +2551,67 @@ mod tests {
         e.advance(3, &call, &r, &mut usage, &lock(1), None).unwrap();
         assert!(e.advance(4, &call, &r, &mut usage, &lock(2), None).is_err());
         assert!(e.advance(4, &call, &r, &mut usage, &lock(1), None).is_err());
+        {
+            use crate::threshold_history::BroadcastFrame;
+            let signing = e.signing.clone().unwrap();
+            let decision =
+                Id::new(hash("SigningDecision", signing.lock.as_ref().unwrap()).unwrap());
+            let roster = Record::committee(2, &state, &registrations).unwrap().id;
+            let locked = Record::new(
+                3,
+                EvidenceRecord::Batch {
+                    signing,
+                    roster,
+                    mu: ByteArray::new([42; 64]),
+                },
+            )
+            .unwrap();
+            let locked_id = locked.id;
+            history.put(locked);
+            let frame = |sender, value| {
+                let mut f = BroadcastFrame {
+                    decision,
+                    sender,
+                    round: 9,
+                    payload_digest: Id::new([value; 32]),
+                    signature: ByteBuf::new(),
+                };
+                f.signature = sign_threshold_vote(
+                    sender,
+                    "SigningBroadcast",
+                    &f.digest().unwrap(),
+                    &keys[&sender],
+                )
+                .unwrap();
+                f
+            };
+            let verify_pair = |anchor, first_frame, second_frame| {
+                let report = FraudEvidence::MpcEquivocation {
+                    anchor,
+                    first_frame,
+                    second_frame,
+                };
+                FraudEvidence::verify(
+                    "test",
+                    8,
+                    &history,
+                    &cbor2::to_canonical_vec(&report).unwrap(),
+                )
+            };
+            let v = verify_pair(locked_id, frame(1, 1), frame(1, 2)).unwrap();
+            assert_eq!(v.culprit, state.members[&1]);
+            assert_eq!(
+                v.id,
+                verify_pair(locked_id, frame(1, 2), frame(1, 1)).unwrap().id
+            );
+            assert!(verify_pair(anchor, frame(1, 1), frame(1, 2)).is_err());
+            assert!(verify_pair(locked_id, frame(1, 1), frame(1, 1)).is_err());
+            assert!(verify_pair(locked_id, frame(1, 1), frame(2, 2)).is_err());
+            assert!(verify_pair(locked_id, frame(13, 1), frame(13, 2)).is_err());
+            let mut forged = frame(1, 2);
+            forged.signature[0] ^= 1;
+            assert!(verify_pair(locked_id, frame(1, 1), forged).is_err());
+        }
         let d = e.signing.as_ref().unwrap().lock.as_ref().unwrap();
         let checks_root = ByteArray::new([25; 32]);
         let result = hash("BatchRejected", &(d, checks_root)).unwrap();

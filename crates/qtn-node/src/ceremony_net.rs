@@ -1,5 +1,5 @@
 //! Authenticated point-to-point MPC transport. The operator pins the whole
-//! peer list locally. Connections carry one session and have no resume mode.
+//! peer list locally. Prepared meshes ratchet once into the locked signing session.
 use crate::{mldsa_scheme::MlDsa65PrivateKey, signer_vault::SignerVaultData};
 use cbor2::Cbor;
 use chacha20poly1305::{
@@ -47,6 +47,42 @@ pub struct Network {
     pub peers: BTreeMap<u32, Peer>,
 }
 impl Network {
+    /// Provision the entire active roster by default. A caller with a shared
+    /// non-loopback host can still pin a smaller prover wave in the signed plan.
+    pub fn presign(
+        chain: String,
+        slot: Slot,
+        key: Id,
+        epoch: u64,
+        number: u64,
+        peers: BTreeMap<u32, Peer>,
+    ) -> Result<Self, String> {
+        let participants = peers.keys().copied().collect::<Vec<_>>();
+        let hosts = peers
+            .values()
+            .map(|p| p.addr.parse::<SocketAddr>().map(|a| a.ip()))
+            .collect::<Result<BTreeSet<_>, _>>()
+            .map_err(|_| "invalid ceremony address")?;
+        let parallel = hosts.len() == peers.len() && hosts.iter().all(|ip| !ip.is_loopback());
+        let plan = Plan {
+            chain,
+            slot,
+            key,
+            epoch,
+            number,
+            roster_root: Self::root(&peers)?,
+            width: 4,
+            proving_parallelism: if parallel {
+                participants.len() as u8
+            } else {
+                1
+            },
+            participants,
+        };
+        plan.session()?;
+        Ok(Self { plan, peers })
+    }
+
     pub fn root(peers: &BTreeMap<u32, Peer>) -> Result<Id, String> {
         Ok(Id::new(hash("OfflineRoster", &peers)?))
     }
@@ -235,11 +271,73 @@ fn read_frame(s: &mut impl Read, limit: usize) -> Result<Vec<u8>, String> {
     s.read_exact(&mut buf).map_err(|e| e.to_string())?;
     Ok(buf)
 }
+// One bounded, persistent reader/writer pair per authenticated peer. Only
+// ciphertext crosses the channels. Shutdown interrupts both halves on abort.
 struct Link {
     stream: TcpStream,
     tx: Zeroizing<Hash>,
     rx: Zeroizing<Hash>,
+    write: std::sync::mpsc::SyncSender<Vec<u8>>,
+    written: std::sync::mpsc::Receiver<Result<(), String>>,
+    read: std::sync::mpsc::SyncSender<()>,
+    received: std::sync::mpsc::Receiver<Result<Vec<u8>, String>>,
 }
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        let _ = self.stream.shutdown(std::net::Shutdown::Both);
+    }
+}
+
+impl Link {
+    fn new(stream: TcpStream, tx: Zeroizing<Hash>, rx: Zeroizing<Hash>) -> Result<Self, String> {
+        use std::sync::mpsc::sync_channel;
+        let mut writer = stream.try_clone().map_err(|e| e.to_string())?;
+        let mut reader = stream.try_clone().map_err(|e| e.to_string())?;
+        let (write, requests) = sync_channel::<Vec<u8>>(1);
+        let (done, written) = sync_channel(1);
+        let (read, starts) = sync_channel(1);
+        let (reply, received) = sync_channel(1);
+        std::thread::Builder::new()
+            .name("mpc-tx".into())
+            .spawn(move || {
+                while let Ok(data) = requests.recv() {
+                    let result = send(&mut writer, &data);
+                    if result.is_err() {
+                        let _ = writer.shutdown(std::net::Shutdown::Both);
+                    }
+                    if done.send(result).is_err() {
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        std::thread::Builder::new()
+            .name("mpc-rx".into())
+            .spawn(move || {
+                while let Ok(()) = starts.recv() {
+                    let result = receive(&mut reader, 256 * 1024 + 4114);
+                    if result.is_err() {
+                        let _ = reader.shutdown(std::net::Shutdown::Both);
+                    }
+                    if reply.send(result).is_err() {
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(Self {
+            stream,
+            tx,
+            rx,
+            write,
+            written,
+            read,
+            received,
+        })
+    }
+}
+
 pub struct Mesh {
     id: u32,
     session: Hash,
@@ -247,6 +345,42 @@ pub struct Mesh {
     links: BTreeMap<u32, Link>,
 }
 impl Mesh {
+    /// Consume the prepared session. Keys are directional, tied to both
+    /// transcript IDs and never used again with a restarted round counter.
+    pub(crate) fn into_evaluation(
+        mut self,
+        material: Hash,
+        decision: Hash,
+    ) -> Result<Self, String> {
+        if self.session != material
+            || decision == material
+            || decision == [0; 32]
+            || self.round == 0
+        {
+            return Err("invalid mesh transition".into());
+        }
+        let derive = |key: &Hash, from: u32, to: u32| {
+            hash(
+                "MpcEvaluationKey",
+                &(
+                    Id::new(material),
+                    Id::new(decision),
+                    from,
+                    to,
+                    Bytes::new(key),
+                ),
+            )
+            .map(Zeroizing::new)
+        };
+        for (&peer, link) in &mut self.links {
+            link.tx = derive(&link.tx, self.id, peer)?;
+            link.rx = derive(&link.rx, peer, self.id)?;
+        }
+        self.session = decision;
+        self.round = 0;
+        Ok(self)
+    }
+
     pub fn connect(
         net: &Network,
         v: &SignerVaultData,
@@ -340,7 +474,7 @@ impl Mesh {
             };
             let tx = derive(id, i, &*random, &remote)?;
             let rx = derive(i, id, &remote, &*random)?;
-            Ok((i, Link { stream, tx, rx }))
+            Ok((i, Link::new(stream, tx, rx)?))
         };
         // Ascending dial order forms an acyclic dependency. Do not admit
         // any socket until the complete peer handshake has succeeded.
@@ -459,6 +593,7 @@ impl MpcTransport for Mesh {
         let mut nonce = [0u8; 12];
         nonce[4..].copy_from_slice(&self.round.to_be_bytes());
         let mut replies = Vec::new();
+        let mut pending = Vec::with_capacity(self.links.len());
         let mut last = 0;
         for p in out {
             let peer = p.receiver;
@@ -505,23 +640,33 @@ impl MpcTransport for Mesh {
                     },
                 )
                 .map_err(|_| "MPC frame encryption")?;
-            let stream = &mut link.stream;
-            let read = |s: &mut TcpStream| receive(s, 256 * 1024 + 4114);
-            let ct = if self.id < peer {
-                send(stream, &data)?;
-                read(stream)?
-            } else {
-                let b = read(stream)?;
-                send(stream, &data)?;
-                b
-            };
+            pending.push((
+                peer,
+                data,
+                context(peer, self.id)?,
+                p.previous,
+                p.domain,
+                p.phase,
+            ));
+        }
+        let mut waiting = Vec::with_capacity(pending.len());
+        for (peer, data, aad, previous, domain, phase) in pending {
+            let link = &self.links[&peer];
+            link.read.send(()).map_err(|_| "MPC reader closed")?;
+            link.write.send(data).map_err(|_| "MPC writer closed")?;
+            waiting.push((peer, aad, previous, domain, phase));
+        }
+        for (peer, aad, previous, domain, phase) in waiting {
+            let link = &self.links[&peer];
+            link.written.recv().map_err(|_| "MPC write failed")??;
+            let ct = link.received.recv().map_err(|_| "MPC read failed")??;
             let input = Zeroizing::new(
                 aead(&link.rx)
                     .decrypt(
                         (&nonce).into(),
                         Payload {
                             msg: &ct,
-                            aad: &context(peer, self.id)?,
+                            aad: &aad,
                         },
                     )
                     .map_err(|_| "bad MPC frame")?,
@@ -536,15 +681,16 @@ impl MpcTransport for Mesh {
             replies.push(Packet {
                 sender: peer,
                 receiver: self.id,
-                session: p.session,
-                previous: p.previous,
-                round: p.round,
-                domain: p.domain,
-                phase: p.phase,
+                session: self.session,
+                previous,
+                round: self.round,
+                domain,
+                phase,
                 signature,
                 payload: Zeroizing::new(input[2 + n..].to_vec()),
             });
         }
+        replies.sort_by_key(|p| p.sender);
         Ok(replies)
     }
 }
@@ -581,6 +727,12 @@ pub struct StoredKey {
     #[cbor(key = 8)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) epoch_threshold: Option<usize>,
+    #[cbor(key = 9)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) commitments: BTreeMap<u32, Id>,
+    #[cbor(key = 10)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) pairs: BTreeMap<(u32, u32), Id>,
 }
 impl Drop for StoredKey {
     fn drop(&mut self) {
@@ -599,6 +751,8 @@ impl StoredKey {
             roster: BTreeMap::from([(1, Id::new([4; 32]))]),
             output: Id::new([2; 32]),
             epoch_threshold: None,
+            commitments: BTreeMap::new(),
+            pairs: BTreeMap::new(),
             rho,
             full: vec![0; K * 256],
         }
@@ -608,6 +762,38 @@ impl StoredKey {
             .unwrap_or_else(|| qtn_core::committee::bft_quorum(self.roster.len()))
     }
 
+    pub(crate) fn verified_transcript(
+        &self,
+        state: &qtn_core::committee::CommitteeEpochState,
+    ) -> Result<Box<PqKeyTranscript>, String> {
+        let mut tr = self.signing_transcript(state.key_slot, state.epoch)?;
+        if tr.threshold != state.threshold
+            || !self.roster.keys().eq(state.share_commitments.keys())
+            || state.public_key_bytes.as_slice() != tr.pk_bytes
+            || hash(
+                "CommitteeKeys",
+                &(
+                    &state.public_key_bytes,
+                    &state.share_commitments,
+                    &state.pairwise_seed_commitments,
+                ),
+            )? != *self.output
+        {
+            return Err("issuer commitment mismatch".into());
+        }
+        // Authenticated epoch state is authoritative after a rotation.
+        tr.s1_poseidon_commitments = state
+            .share_commitments
+            .iter()
+            .map(|(&i, d)| (i, **d))
+            .collect();
+        tr.pairwise_seed_commitments = state
+            .pairwise_seed_commitments
+            .iter()
+            .map(|(&ij, d)| (ij, **d))
+            .collect();
+        Ok(tr)
+    }
     pub fn signing_transcript(
         &self,
         slot: Slot,
@@ -648,8 +834,8 @@ impl StoredKey {
             pk_bytes,
             tr: compute_tr(&pk_bytes),
             key_slot_tag: slot.tag_byte(),
-            s1_poseidon_commitments: BTreeMap::new(),
-            pairwise_seed_commitments: BTreeMap::new(),
+            s1_poseidon_commitments: self.commitments.iter().map(|(&i, d)| (i, **d)).collect(),
+            pairwise_seed_commitments: self.pairs.iter().map(|(&ij, d)| (ij, **d)).collect(),
         }))
     }
 }
@@ -839,6 +1025,8 @@ impl Network {
                 key_id,
                 transcript_root: result.commitment_root,
                 epoch_threshold: Some(2 * f + 1),
+                commitments: result.commitments.clone(),
+                pairs: result.pair_roots.clone(),
                 roster,
                 rho,
                 full,
@@ -970,6 +1158,60 @@ impl<E: Context> IsolatedSignerVault<E> {
 mod tests {
     use super::*;
     #[test]
+    fn duplex_mesh_ratchets_before_reusing_round_one() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let left = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (right, _) = listener.accept().unwrap();
+        let material = [3; 32];
+        let decision = [4; 32];
+        let run = |id: u32, stream| {
+            let peer = 3 - id;
+            let key = |i: u32| Zeroizing::new([i as u8; 32]);
+            let link = Link::new(stream, key(id), key(peer)).unwrap();
+            let mut mesh = Mesh {
+                id,
+                session: material,
+                round: 0,
+                links: BTreeMap::from([(peer, link)]),
+            };
+            for session in [material, decision] {
+                if session == decision {
+                    mesh = mesh.into_evaluation(material, decision).unwrap();
+                    assert_ne!(*mesh.links[&peer].tx, *key(id));
+                }
+                let out = (1..=2)
+                    .map(|receiver| Packet {
+                        sender: id,
+                        receiver,
+                        session,
+                        previous: [7; 32],
+                        round: 1,
+                        domain: 3,
+                        phase: 0,
+                        payload: Zeroizing::new(vec![id as u8; 256 * 1024]),
+                        signature: vec![id as u8; 3309],
+                    })
+                    .collect();
+                let inbound = mesh.exchange(out).unwrap();
+                assert_eq!(inbound.len(), 2);
+                for (i, packet) in inbound.iter().enumerate() {
+                    assert_eq!(packet.sender, i as u32 + 1);
+                    assert!(packet
+                        .payload
+                        .iter()
+                        .chain(&packet.signature)
+                        .all(|&b| b == packet.sender as u8));
+                }
+            }
+            assert!(mesh.into_evaluation(material, decision).is_err());
+        };
+        std::thread::scope(|scope| {
+            scope.spawn(|| run(1, left));
+            run(2, right);
+        });
+    }
+
+    #[test]
     fn delivery_is_scoped_to_the_exact_recipient_and_session() {
         let a = SignerVaultData::generate_fresh(1, Slot::Ica, 1, vec![], vec![], BTreeMap::new());
         let b = SignerVaultData::generate_fresh(2, Slot::Ica, 1, vec![], vec![], BTreeMap::new());
@@ -1014,6 +1256,17 @@ mod tests {
                 all_vaults.insert(i, v);
             }
             let key_id = Id::new([0x42; 32]);
+            let local_plan =
+                Network::presign("local".into(), slot, key_id, 1, 2, all_peers.clone()).unwrap();
+            assert_eq!(local_plan.plan.width, 4);
+            assert_eq!(local_plan.plan.participants.len(), full_n);
+            assert_eq!(local_plan.plan.proving_parallelism, 1);
+            let mut remote = all_peers.clone();
+            for (&id, p) in &mut remote {
+                p.addr = format!("192.0.2.{id}:19000");
+            }
+            let distributed = Network::presign("local".into(), slot, key_id, 1, 2, remote).unwrap();
+            assert_eq!(distributed.plan.proving_parallelism as usize, full_n);
             let mut local = all_vaults.remove(&1).unwrap();
             local.offline = Some(StoredKey {
                 chain: "qtn-testnet".into(),
@@ -1021,6 +1274,8 @@ mod tests {
                 transcript_root: Id::new([0x22; 32]),
                 roster: stored_roster,
                 epoch_threshold: Some(min_q),
+                commitments: BTreeMap::new(),
+                pairs: BTreeMap::new(),
                 rho: Id::new([0x11; 32]),
                 full: vec![0; K * 256],
                 output: Id::new([0x33; 32]),

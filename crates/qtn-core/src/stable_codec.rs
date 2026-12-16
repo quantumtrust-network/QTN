@@ -15,6 +15,7 @@
 //!   `18,304 B` per share) with an automatic raw fallback if a polynomial is non-canonical.
 
 use crate::account_id::AccountId;
+#[cfg(any(test, feature = "standalone-gateway"))]
 use crate::acme_server::{
     AcmeAccountMeta, AcmeAccountStatus, AcmeAuthz, AcmeOrder, CertAriMeta,
     GatewayPersistentSnapshot, IssuedMtcCertMeta, SettledMtcOrderProgress,
@@ -26,6 +27,7 @@ use crate::chain_kernel::{
 use crate::committee::{CommitteeEpochState, L2SignerRegistration, ThresholdKeySlot};
 use crate::identity::IdentityRegistration;
 use crate::mtc_plants::{CertLifecycleStatus, CertRegistrySnapshot, CtCertRecord};
+#[cfg(any(test, feature = "standalone-gateway"))]
 use crate::p2p_node::SignedNodeAcmeAttestation;
 use crate::pki_chain::PkiBlockHeader;
 use crate::pq_vetkd::{
@@ -36,6 +38,7 @@ use crate::shamir::NodeId;
 use crate::state_delta::{BeaconNamespaceEntry, BeaconSeedCommitmentRecord};
 use crate::storage::DevnetKeystoreFile;
 use crate::system_ops::SystemOp;
+#[cfg(any(test, feature = "standalone-gateway"))]
 use crate::x509::{from_pem, to_pem};
 use cbor2::Cbor;
 use serde::{de::DeserializeOwned, Serialize};
@@ -1488,6 +1491,7 @@ impl StableCodec for ChainLedgerSnapshot {
 // 4. ACME Metadata & Gateway Snapshot (`<data_dir>/state.cbor`)
 // =============================================================================
 
+#[cfg(any(test, feature = "standalone-gateway"))]
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct AcmeAccountMetaRepr {
     #[cbor(key = 1)]
@@ -1506,6 +1510,7 @@ pub struct AcmeAccountMetaRepr {
     pub sponsor_id: Option<String>,
 }
 
+#[cfg(any(test, feature = "standalone-gateway"))]
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct AcmeOrderRepr {
     #[cbor(key = 1)]
@@ -1535,6 +1540,7 @@ pub struct AcmeOrderRepr {
     pub ari_cert_id: Option<String>,
 }
 
+#[cfg(any(test, feature = "standalone-gateway"))]
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct SignedNodeAcmeAttestationRepr {
     #[cbor(key = 1)]
@@ -1549,6 +1555,7 @@ pub struct SignedNodeAcmeAttestationRepr {
     pub node_sig: ByteBuf,
 }
 
+#[cfg(any(test, feature = "standalone-gateway"))]
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct AcmeAuthzRepr {
     #[cbor(key = 1)]
@@ -1581,6 +1588,7 @@ pub struct AcmeAuthzRepr {
     pub caa_checked_unix: u64,
 }
 
+#[cfg(any(test, feature = "standalone-gateway"))]
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct CertAriMetaRepr {
     #[cbor(key = 1)]
@@ -1600,6 +1608,7 @@ pub struct CertAriMetaRepr {
     pub revoked: bool,
 }
 
+#[cfg(any(test, feature = "standalone-gateway"))]
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct GatewaySnapshotRepr {
     #[cbor(key = 1)]
@@ -1671,6 +1680,7 @@ pub struct GatewaySnapshotRepr {
     pub pending_settled_mtc_orders: Vec<SettledMtcOrderProgress>,
 }
 
+#[cfg(any(test, feature = "standalone-gateway"))]
 fn encode_chall_kind(kind: &str) -> Result<u8, String> {
     match kind {
         "http-01" => Ok(1),
@@ -1679,6 +1689,7 @@ fn encode_chall_kind(kind: &str) -> Result<u8, String> {
     }
 }
 
+#[cfg(any(test, feature = "standalone-gateway"))]
 fn decode_chall_kind(code: u8) -> Result<String, String> {
     match code {
         1 => Ok("http-01".to_string()),
@@ -1687,6 +1698,7 @@ fn decode_chall_kind(code: u8) -> Result<String, String> {
     }
 }
 
+#[cfg(any(test, feature = "standalone-gateway"))]
 impl StableCodec for GatewayPersistentSnapshot {
     type Repr = GatewaySnapshotRepr;
 

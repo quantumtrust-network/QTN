@@ -6,7 +6,7 @@ use crate::{
     committee::{CommitteeEpochState as State, L2SignerRegistration as Reg},
     mtc_plants::MapRead,
     p2p_node::verify_threshold_vote,
-    signing_batch::DirectedCiphertext,
+    signing_batch::{DirectedCiphertext, ShareDefense},
     threshold::{Id, SigningAttempt, VetKdDecision},
 };
 use cbor2::Cbor;
@@ -333,10 +333,15 @@ pub struct HeaderEvidence {
 }
 
 impl HeaderClaim {
-    pub(crate) fn digest(&self, s: &SigningAttempt, id: u32) -> Result<(Id, Id), String> {
+    pub(crate) fn digest(
+        &self,
+        s: &SigningAttempt,
+        id: u32,
+        mu: &ByteArray<64>,
+    ) -> Result<(Id, Id), String> {
         let core = Id::new(hash(
             "HeaderCore",
-            &(&s.batch, id, &self.commitments, s.manifest.slots_root),
+            &(&s.batch, id, &self.commitments, s.manifest.slots_root, mu),
         )?);
         Ok((
             core,
@@ -347,8 +352,8 @@ impl HeaderClaim {
         ))
     }
 }
-/// A signed proof can itself fill 512 KiB. Leave room for the authenticated
-/// Module-MP12 anchor opening, output, paths and votes, below the 1 MiB transaction cap.
+/// The evidence decoder allows room for the signed proof and authenticated
+/// inputs. Admission also enforces the enclosing transaction size limit.
 pub const MAX_FRAUD_EVIDENCE_BYTES: usize = qtn_zk::threshold::MAX_PROOF + 384 * 1024;
 
 pub struct Verdict {
@@ -376,7 +381,9 @@ impl HeaderEvidence {
                 .ok_or("unknown or expired evidence anchor")
         };
         let EvidenceRecord::Batch {
-            signing: s, roster, ..
+            signing: s,
+            roster,
+            mu,
         } = get(&report.batch_anchor)?
         else {
             return Err("bad batch anchor".into());
@@ -404,7 +411,7 @@ impl HeaderEvidence {
             if h.commitments.len() != 1 + s.batch.slot_indices.len() * (state.members.len() + 2) {
                 return Err("invalid evidence shape".into());
             }
-            let (core, d) = h.digest(s, sender)?;
+            let (core, d) = h.digest(s, sender, mu)?;
             verify_threshold_vote(
                 sender,
                 "SignAndShareHeader",
@@ -427,13 +434,18 @@ impl HeaderEvidence {
                 let j = ct.receiver;
                 let recipient = registration.get(&j).ok_or("unknown receiver")?;
                 let n = state.members.len();
-                if sender == j || j == 0 || j as usize > n {
+                let idx = state
+                    .members
+                    .keys()
+                    .position(|i| *i == j)
+                    .ok_or("unknown complaint recipient")?;
+                if sender == j || j == 0 {
                     return Err("invalid complaint position".into());
                 }
                 Tree::verify(
                     "SigningCiphertexts",
                     report.first.ciphertext_root,
-                    j as usize - 1,
+                    idx,
                     n,
                     &ct.ciphertext,
                     &ct.path,
@@ -457,7 +469,7 @@ impl HeaderEvidence {
                     &signer.auth_pk,
                 )?;
                 let commitments: Vec<_> = (0..s.batch.slot_indices.len())
-                    .map(|i| *report.first.commitments[2 + j as usize + (n + 2) * i])
+                    .map(|i| *report.first.commitments[3 + idx + (n + 2) * i])
                     .collect();
                 let d = Delivery {
                     header: *core,
@@ -507,6 +519,102 @@ impl HeaderEvidence {
 
 use crate::pq_vetkd::protocol::{Contribution, MaskClaim, ShareInput};
 
+/// Public, receiver-independent commitment to an actual online broadcast.
+/// Directed packets are never eligible and no MPC payload is disclosed.
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct BroadcastFrame {
+    #[cbor(key = 1)]
+    pub decision: Id,
+    #[cbor(key = 2)]
+    pub round: u64,
+    #[cbor(key = 3)]
+    pub sender: u32,
+    #[cbor(key = 4)]
+    pub payload_digest: Id,
+    #[cbor(key = 5)]
+    pub signature: ByteBuf,
+}
+impl BroadcastFrame {
+    pub fn digest(&self) -> Result<[u8; 32], String> {
+        hash(
+            "SigningBroadcast",
+            &(self.decision, self.round, self.sender, self.payload_digest),
+        )
+    }
+    pub fn verify(&self, pk: &[u8; crate::ring::PK_BYTES]) -> Result<(), String> {
+        if self.round == 0 {
+            return Err("empty broadcast round".into());
+        }
+        verify_threshold_vote(
+            self.sender,
+            "SigningBroadcast",
+            &self.digest()?,
+            &self.signature,
+            pk,
+        )
+    }
+}
+
+fn verify_broadcast_pair(
+    chain: &str,
+    height: u64,
+    history: &History,
+    anchor: Id,
+    a: &BroadcastFrame,
+    b: &BroadcastFrame,
+) -> Result<Verdict, String> {
+    let get = |id: &Id| {
+        history
+            .get(id)
+            .filter(|r| height <= r.until)
+            .map(|r| &r.body)
+            .ok_or("expired broadcast history")
+    };
+    let EvidenceRecord::Batch {
+        signing, roster, ..
+    } = get(&anchor)?
+    else {
+        return Err("missing locked batch".into());
+    };
+    let EvidenceRecord::Committee {
+        state,
+        registration,
+    } = get(roster)?
+    else {
+        return Err("missing signing roster".into());
+    };
+    let lock = signing.lock.as_ref().ok_or("broadcast before lock")?;
+    let attempt = &signing.batch.attempt;
+    if attempt.order.chain_id != chain
+        || attempt.order.version != VERSION
+        || attempt.order.key_slot != state.key_slot
+        || attempt.exec_epoch != state.epoch
+        || lock.batch != signing.batch
+        || !lock.participants.contains(&a.sender)
+        || *a.decision != hash("SigningDecision", lock)?
+        || a.decision != b.decision
+        || a.round != b.round
+        || a.sender != b.sender
+        || a.payload_digest == b.payload_digest
+    {
+        return Err("not an equivocation at the locked position".into());
+    }
+    let signer = registration.get(&a.sender).ok_or("missing participant")?;
+    a.verify(&signer.auth_pk)?;
+    b.verify(&signer.auth_pk)?;
+    let culprit = signer.account;
+    let bps = crate::committee::SLASH_BPS_SIGNING_FRAUD;
+    // One event per participant per decision, independent of evidence order.
+    let id = Id::new(hash(
+        "SigningBroadcastSlash",
+        &(chain, a.decision, a.sender, culprit),
+    )?);
+    if history.contains_key(&id) {
+        return Err("duplicate threshold fraud proof".into());
+    }
+    Ok(Verdict { id, culprit, bps })
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub enum FraudEvidence {
     Signing {
@@ -539,6 +647,26 @@ pub enum FraudEvidence {
         #[cbor(key = 4)]
         right: MaskClaim,
     },
+    MpcEquivocation {
+        #[cbor(key = 2)]
+        anchor: Id,
+        #[cbor(key = 13)]
+        first_frame: BroadcastFrame,
+        #[cbor(key = 14)]
+        second_frame: BroadcastFrame,
+    },
+    InvalidSigningDefense {
+        #[cbor(key = 2)]
+        anchor: Id,
+        #[cbor(key = 8)]
+        signed: crate::signing_batch::SignedHeader,
+        #[cbor(key = 9)]
+        leaves: Vec<crate::signing_batch::SlotLeaf>,
+        #[cbor(key = 10)]
+        paths: Vec<Vec<Id>>,
+        #[cbor(key = 15)]
+        defense: ShareDefense,
+    },
 }
 impl FraudEvidence {
     pub fn verify(
@@ -555,7 +683,28 @@ impl FraudEvidence {
                 signed,
                 leaves,
                 paths,
-            } => verify_invalid_share(chain, height, history, anchor, signed, leaves, paths),
+            } => verify_invalid_share(chain, height, history, anchor, signed, leaves, paths, None),
+            Self::MpcEquivocation {
+                anchor,
+                first_frame,
+                second_frame,
+            } => verify_broadcast_pair(chain, height, history, anchor, &first_frame, &second_frame),
+            Self::InvalidSigningDefense {
+                anchor,
+                signed,
+                leaves,
+                paths,
+                defense,
+            } => verify_invalid_share(
+                chain,
+                height,
+                history,
+                anchor,
+                signed,
+                leaves,
+                paths,
+                Some(defense),
+            ),
             Self::InvalidVetKdShareProof {
                 anchor,
                 input,
@@ -821,6 +970,7 @@ fn verify_invalid_share(
     signed: crate::signing_batch::SignedHeader,
     leaves: Vec<crate::signing_batch::SlotLeaf>,
     paths: Vec<Vec<Id>>,
+    defense: Option<ShareDefense>,
 ) -> Result<Verdict, String> {
     use crate::ring::{compute_c_tilde, sample_in_ball};
     use qtn_zk::threshold::{batch_slots, SignAndShare};
@@ -868,7 +1018,7 @@ fn verify_invalid_share(
         proof_digest: Id::new(hash("ShareProof", &signed.proof)?),
         signature: signed.signature,
     };
-    let (core, digest) = claim.digest(s, sender)?;
+    let (core, digest) = claim.digest(s, sender, mu)?;
     verify_threshold_vote(
         sender,
         "SignAndShareHeader",
@@ -924,7 +1074,27 @@ fn verify_invalid_share(
         challenges: &challenges,
         commitments: &commitments,
     };
-    if !mismatch && !stmt.proves_mismatch(&signed.proof)? {
+    let proof = if let Some(response) = &defense {
+        if !signed.proof.is_empty() {
+            return Err("defense requires optimistic header".into());
+        }
+        verify_threshold_vote(
+            sender,
+            "SignAndShareDefense",
+            &response.digest(digest)?,
+            &response.signature,
+            &member.auth_pk,
+        )?;
+        &response.proof
+    } else {
+        // Silence is not a cryptographic contradiction. A signed malformed
+        // commitment remains independently attributable.
+        if signed.proof.is_empty() && !mismatch {
+            return Err("optimistic header alone is not fraud".into());
+        }
+        &signed.proof
+    };
+    if !mismatch && !stmt.proves_mismatch(proof)? {
         return Err("valid share proof".into());
     }
     // The same unique header position is also used for equivocation evidence.

@@ -370,7 +370,7 @@ impl VerifiedHead {
     }
 
     pub(crate) fn verify_order(
-        self,
+        &self,
         action: Hash,
         call_id: u64,
         issuer: &[u8; PK_BYTES],

@@ -55,6 +55,24 @@ class LightAcceptanceTests(unittest.TestCase):
                 self.assertEqual(run.call_args.args[2:], (light.case_timeout(name), 768))
                 self.assertLessEqual(light.case_timeout(name), 900)
 
+    def test_workspace_test_profile_keeps_the_build_watchdog(self):
+        artifact = json.dumps({
+            "reason": "compiler-artifact",
+            "target": {"name": "threshold_light"},
+            "executable": sys.executable,
+        })
+        with patch.dict(os.environ, {}, clear=True), patch.object(
+            light, "run_phase", return_value=artifact
+        ) as run:
+            row = {"name": "build"}
+            light.build_example(row, "test")
+            command = run.call_args.args[1]
+            self.assertEqual(row["profile"], "test")
+            self.assertEqual(command[-2:], ["--profile", "test"])
+            self.assertEqual(command[command.index("-j") + 1], "1")
+            self.assertNotIn("--config", command)
+            self.assertEqual(run.call_args.args[2:], (1200, 1050))
+
     def test_replay_hosted_build_rss_sample(self):
         # Replay the first over-budget sample from job 150644188990 without a real build.
         cmd = [sys.executable, "-B", "-c", "import time; time.sleep(0.2)"]

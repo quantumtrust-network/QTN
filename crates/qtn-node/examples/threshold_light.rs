@@ -110,7 +110,7 @@ fn sign() -> Check {
 }
 
 // A single real protocol 21 receiver. Exercise both slots of the second
-// batch without producing an 18-slot inventory or an expensive share proof.
+// batch without producing a 16-slot inventory or an expensive share proof.
 fn directed_delivery() -> Check {
     use qtn_zk::{
         delivery::Delivery,
@@ -168,7 +168,9 @@ fn directed_delivery() -> Check {
 fn derive_key() -> Check {
     let mut rng = ChaCha20Rng::seed_from_u64(0x7E7D_4E54);
     let books = setup_pairwise_prf_network(3, &mut rng);
-    let (old, holders) = run_pq_vetkd_dkg(2, 3, &books, &mut rng);
+    // This fixture consumes slots 0 and 1. Do not retain two full operator
+    // inventories alongside the three-party active SampleG multiplication tape.
+    let (old, mut holders) = run_pq_vetkd_dkg_with_ids(1, 2, &[1, 2, 3], 2, &books, &mut rng)?;
     let wallet = MlDsa65PrivateKey::from_seed_bytes(os_seeded_rng().random());
     let scope = &qtn_core::chain_kernel::compute_kernel_vetkd_scope("dmsg-vault");
     let identity = &format!("{}:light", ledger::account(&wallet));
@@ -177,7 +179,18 @@ fn derive_key() -> Check {
     ct.validate_structure(scope, identity)?;
     assert!(ct.validate_structure(scope, "unrelated").is_err());
     assert!(reshare_pq_vetkd_committee(&old, &holders, &[1], 3, 4, &mut rng).is_err());
-    let (new, rotated) = reshare_pq_vetkd_committee(&old, &holders, &[1, 3], 3, 4, &mut rng)?;
+    holders.remove(&2);
+    let next_books = setup_pairwise_prf_network(4, &mut rng);
+    let (new, rotated) = reshare_pq_vetkd_committee_with_ids(
+        &holders,
+        2,
+        3,
+        &[1, 2, 3, 4],
+        2,
+        &next_books,
+        &mut rng,
+    )?;
+    drop(holders);
     assert_eq!(old.master_key_id()?, new.master_key_id()?);
     let (tpk, tsk) = generate_transport_keypair(&mut rng);
     // Verify the protocol 21 dispute derivation under the actual session
@@ -185,13 +198,7 @@ fn derive_key() -> Check {
     let set = [1, 2, 4];
     let anchor1 = rotated[&1].public_anchor.anchor_commitment(2, 1)?;
     let (delta_0, _) = qtn_core::pq_vetkd::run_quorum_distributed_sample_g(
-        &rotated,
-        &set,
-        42,
-        0,
-        scope,
-        identity,
-        &mut rng,
+        &rotated, &set, 42, 0, scope, identity, &mut rng,
     )?;
     let sh1 = qtn_core::pq_vetkd::replica_prove_standalone_vetkd_share_with_delta(
         &rotated[&1],
@@ -208,15 +215,17 @@ fn derive_key() -> Check {
     qtn_core::pq_vetkd::verify_replica_vetkd_share_proof_with_delta(
         &new, 2, &anchor1, &set, 42, 0, scope, identity, &tpk, &delta_0, &sh1,
     )?;
-    assert!(qtn_core::pq_vetkd::verify_replica_vetkd_share_proof_with_delta(
-        &new, 2, &anchor1, &set, 42, 1, scope, identity, &tpk, &delta_0, &sh1,
-    )
-    .is_err());
+    assert!(
+        qtn_core::pq_vetkd::verify_replica_vetkd_share_proof_with_delta(
+            &new, 2, &anchor1, &set, 42, 1, scope, identity, &tpk, &delta_0, &sh1,
+        )
+        .is_err()
+    );
     println!("Protocol 21 vetKD dispute STARK share proof and wrong slot refusal passed");
     let (contributions, _) = qtn_core::pq_vetkd::derive_quorum_encrypted_vetkd_shares(
         &rotated,
         &set,
-        42,
+        43,
         1,
         scope,
         identity,
@@ -224,6 +233,7 @@ fn derive_key() -> Check {
         &tpk,
         &mut rng,
     )?;
+    drop(rotated);
     assert!(aggregate_encrypted_vetkd_shares(&contributions[..2], 3).is_err());
     let aggregate = aggregate_encrypted_vetkd_shares(&contributions, 3)?;
     assert_eq!(

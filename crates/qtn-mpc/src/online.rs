@@ -23,7 +23,9 @@ use crate::aead_channel::{
     AeadRoundFrame, EchoDisputeTrigger, EchoPermitVote, EchoTranscriptHasher,
     MpcAeadHandshakeMsg, MpcPeerPrivateIdentity, SignedDisputeBroadcastFrame,
 };
-use crate::shamir_mpc::{FqBatch, MpcMetrics, MpcSession};
+#[cfg(any(test, feature = "simulation"))]
+use crate::shamir_mpc::{FqBatch, MpcSession};
+use crate::MpcMetrics;
 use cbor2::Cbor;
 use qtn_core::bitsliced_mpc::{
     identify_dispute_attribution, WireReplicaSlotDisputePacket,
@@ -34,12 +36,16 @@ use qtn_core::ring::{
     sample_in_ball, sig_encode, vec_inf_norm, Poly, BETA, GAMMA1, GAMMA2, K, L, OMEGA, PK_BYTES, Q,
 };
 use qtn_core::shamir::{validate_signer_set, NodeId};
+#[cfg(any(test, feature = "simulation"))]
 use qtn_core::signer::{
-    identify_single_slot_culprits, release_gate_accepts, replica_create_single_slot_share,
-    CombinedThresholdSignature, RejectionEvaluator, SingleSlotSigShare, SlotMaskOpening,
-    ThresholdSignError,
+    identify_single_slot_culprits, RejectionEvaluator, SlotMaskOpening, ThresholdSignError,
+};
+use qtn_core::signer::{
+    release_gate_accepts, replica_create_single_slot_share, CombinedThresholdSignature,
+    SingleSlotSigShare,
 };
 use qtn_core::stash::{PreSignatureBundlePublic, ReplicaNonceBundleShare};
+#[cfg(any(test, feature = "simulation"))]
 use rand::Rng;
 use serde_bytes::ByteBuf;
 use sha3::{Digest, Sha3_256};
@@ -122,9 +128,11 @@ pub enum OnlineWalEvent {
 
 /// Pure-Rust dealerless private MPC [`RejectionEvaluator`] (zero ring-Pedersen blinders).
 #[derive(Clone, Copy, Debug, Default)]
+#[cfg(any(test, feature = "simulation"))]
 pub struct ProfileP2RejectionEvaluator;
 
 /// Computes `[v]_p = [w - c * s_2]_p = A * [z]_p - c * t_full (mod q)` locally (`0` rounds).
+#[cfg(any(test, feature = "simulation"))]
 fn local_w_minus_cs2(
     transcript: &PqKeyTranscript,
     z_sh: &FqBatch,
@@ -200,6 +208,7 @@ fn build_envelope_shifts_and_limits(expected_w1: &[Poly; K]) -> (Vec<i32>, Vec<u
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(any(test, feature = "simulation"))]
 fn evaluate_single_slot_private_mpc<R: Rng>(
     transcript: &PqKeyTranscript,
     pub_bundle: &PreSignatureBundlePublic,
@@ -388,6 +397,7 @@ fn evaluate_single_slot_private_mpc<R: Rng>(
     }))
 }
 
+#[cfg(any(test, feature = "simulation"))]
 fn accumulate_metrics(dst: &mut MpcMetrics, src: MpcMetrics) {
     dst.logical_rounds += src.logical_rounds;
     dst.gf256_and_gates += src.gf256_and_gates;
@@ -397,6 +407,7 @@ fn accumulate_metrics(dst: &mut MpcMetrics, src: MpcMetrics) {
     dst.wire_bytes_exchanged += src.wire_bytes_exchanged;
 }
 
+#[cfg(any(test, feature = "simulation"))]
 impl RejectionEvaluator for ProfileP2RejectionEvaluator {
     fn evaluate_single_slot(
         &self,
@@ -481,6 +492,7 @@ impl RejectionEvaluator for ProfileP2RejectionEvaluator {
 ///
 /// No gateway or aggregator EVER receives a multi-slot share bundle or observes any rejected `z_sum`.
 #[allow(clippy::too_many_arguments)]
+#[cfg(any(test, feature = "simulation"))]
 pub fn mpc_sign_bundle_private<R: Rng>(
     transcript: &PqKeyTranscript,
     replicas: &BTreeMap<NodeId, ReplicaState>,

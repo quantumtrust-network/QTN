@@ -6,7 +6,7 @@
 //!   decapsulation key, current epoch threshold share + Pedersen blind + Poseidon2 blinding salt
 //!   `rho_i^(e)`, and this replica's own pairwise PRF seeds.
 //! - Encrypts the canonical CBOR vault payload with `ChaCha20-Poly1305` keyed via a hardened
-//!   iterative SHA3-256 KDF (`100,000` rounds, unique 16-byte random salt, 12-byte random nonce,
+//!   Argon2id KDF (unique 16-byte random salt, 12-byte random nonce,
 //!   header bound as AEAD AAD) and persists it inside Commonware [`Metadata`] (dual-blob ping-pong
 //!   + `CRC32`), ensuring power-loss atomic epoch rotations (`rotate_epoch`) with strict `Drop`
 //!   zeroization of retired shares.
@@ -51,7 +51,7 @@ use zeroize::{Zeroize, Zeroizing};
 mod material;
 
 const VAULT_MAGIC: &[u8; 8] = b"QTNVLT21";
-const VAULT_FORMAT_VERSION: u16 = 24;
+const VAULT_FORMAT_VERSION: u16 = 25;
 const VAULT_HEADER_LEN: usize = 8 + 2 + 16 + 12; // magic + version + salt + nonce = 38 B
 pub const VAULT_KDF_ROUNDS: u32 = 100_000;
 /// Production RFC 9106 Argon2id memory parameter (`65,536 KiB` = `64 MiB`, `X-03`).
@@ -492,7 +492,7 @@ pub struct SignerVaultData {
     pub pairwise_seeds: BTreeMap<NodeId, ByteArray<32>>,
     #[cbor(key = 11)]
     pub offline: Option<crate::ceremony_net::StoredKey>,
-    /// Compact Module-MP12 `PQ-vetKD` V3 vault payload (`ByteBuf`, `VAULT_FORMAT_VERSION = 24`).
+    /// Compact Module-MP12 `PQ-vetKD` V3 vault payload (`ByteBuf`, `VAULT_FORMAT_VERSION = 25`).
     #[cbor(key = 12)]
     pub vetkd_mp12_payload: Option<ByteBuf>,
 }
@@ -849,6 +849,8 @@ pub struct IsolatedSignerVault<E: StorageContext> {
     pub(crate) staged: Option<SignerVaultData>,
     pub(crate) using_staged: bool,
     vault_meta: Option<Metadata<E, U64, Vec<u8>>>,
+    nonce_meta: Option<Metadata<E, U64, Vec<u8>>>,
+    dispute_meta: Option<Metadata<E, material::DeliveryKey, Vec<u8>>>,
     wal: Option<FixedJournal<E, ConsumedNonceFrame>>,
     poisoned: bool,
     journal_index: JournalIndex,
@@ -891,9 +893,12 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
 
     fn take_vault_meta(&mut self) -> Result<Metadata<E, U64, Vec<u8>>, String> {
         self.check_not_poisoned()?;
-        self.vault_meta
-            .take()
-            .ok_or_else(|| "SIGNER_VAULT_POISONED: signer vault Metadata handle missing".into())
+        // Persist the high-water mark with the next metadata write, never
+        // pay a second sync for an individual journal frame.
+        let size = self.wal.as_ref().ok_or("missing signer WAL")?.size();
+        let mut meta = self.vault_meta.take().ok_or("missing signer metadata")?;
+        meta.put(U64::new(0, 1), size.to_be_bytes().to_vec());
+        Ok(meta)
     }
 
     fn matching_pool(&self) -> Option<&VerifiedPool> {
@@ -947,12 +952,8 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         Ok(arc)
     }
 
-    fn vetkd_binding_meta_key(decision: &[u8; 32]) -> U64 {
-        let h: [u8; 32] = Sha3_256::digest(decision).into();
-        U64::new(
-            VETKD_DERIVED_BINDING_PREFIX,
-            u64::from_be_bytes(h[..8].try_into().unwrap()),
-        )
+    fn vetkd_binding_meta_key(session: u64) -> U64 {
+        U64::new(VETKD_DERIVED_BINDING_PREFIX, session)
     }
 
     /// Persists the exact `(decision, epoch, session_id, slot_id, delta_z_digest, transcript_digest, output_digest)`
@@ -961,8 +962,10 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         &mut self,
         binding: &VetKdDerivedBinding,
     ) -> Result<(), String> {
-        let key = Self::vetkd_binding_meta_key(&binding.decision);
-        if let Some(existing) = self.load_vetkd_derived_binding(&binding.decision)? {
+        let key = Self::vetkd_binding_meta_key(binding.session_id);
+        if let Some(existing) =
+            self.load_vetkd_derived_binding(binding.session_id, &binding.decision)?
+        {
             if existing != *binding {
                 return Err("VETKD_DERIVED_BINDING_CONFLICT".into());
             }
@@ -983,6 +986,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
     /// Loads the persisted [`VetKdDerivedBinding`] for `decision`, if any (`V02`).
     pub fn load_vetkd_derived_binding(
         &self,
+        session: u64,
         decision: &[u8; 32],
     ) -> Result<Option<VetKdDerivedBinding>, String> {
         self.check_not_poisoned()?;
@@ -990,14 +994,14 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             .vault_meta
             .as_ref()
             .ok_or("SIGNER_VAULT_POISONED: signer vault Metadata handle missing")?;
-        let key = Self::vetkd_binding_meta_key(decision);
+        let key = Self::vetkd_binding_meta_key(session);
         let Some(raw) = meta.get(&key) else {
             return Ok(None);
         };
         let b: VetKdDerivedBinding = cbor2::from_slice(raw)
             .map_err(|e| format!("decode VetKdDerivedBinding failed: {e}"))?;
-        if *b.decision != *decision {
-            return Err("VETKD_DERIVED_BINDING_DECISION_COLLISION".into());
+        if b.session_id != session || *b.decision != *decision {
+            return Err("VETKD_DERIVED_BINDING_CONFLICT".into());
         }
         Ok(Some(b))
     }
@@ -1074,6 +1078,10 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             using_staged: false,
             data,
             vault_meta: Some(vault_meta),
+            nonce_meta: Some(material::partition(&context, partition_prefix, "nonce_stock").await?),
+            dispute_meta: Some(
+                material::partition(&context, partition_prefix, "dispute_seeds").await?,
+            ),
             wal: Some(wal),
             poisoned: false,
             journal_index: JournalIndex::default(),
@@ -1165,6 +1173,10 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             using_staged: false,
             data,
             vault_meta: Some(vault_meta),
+            nonce_meta: Some(material::partition(&context, partition_prefix, "nonce_stock").await?),
+            dispute_meta: Some(
+                material::partition(&context, partition_prefix, "dispute_seeds").await?,
+            ),
             wal: Some(wal),
             poisoned: false,
             journal_index: JournalIndex::default(),
@@ -1306,9 +1318,10 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             return Ok(());
         }
         self.retire_allocations(Some(h)).await?;
+        self.expire_disputes(h).await?;
         let mut meta = self.take_vault_meta()?;
         self.poisoned = true;
-        material::discard_retired(&mut meta, h, None);
+
         meta.put(
             U64::new(0, 2),
             [
@@ -1368,7 +1381,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             return Err("conflicting or shrinking delivery coverage".into());
         }
         // `S03` + `S06`: Validate all new sender headers first, then append all frames and perform
-        // ONE WAL sync + ONE Metadata watermark sync for the entire batch before returning ready.
+        // one WAL sync for the entire batch before returning ready.
         let mut new_frames = Vec::new();
         for (&i, h) in headers {
             if !self
@@ -1390,8 +1403,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         Ok(())
     }
 
-    /// Atomically validates, appends, and syncs a batch of frames with ONE WAL `sync()` and ONE
-    /// Metadata watermark `sync()` (`S06`: preserves persist-before-release ordering).
+    /// Validate the entire batch before any append and sync once before release.
     async fn record_authorized_batch(
         &mut self,
         frames: &[ConsumedNonceFrame],
@@ -1449,13 +1461,6 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
                 return Err(format!("sync signer WAL frame batch failed: {e}"));
             }
         };
-        let mut meta = self.vault_meta.take().ok_or("vault metadata missing")?;
-        meta.put(U64::new(0, 1), wal.size().to_be_bytes().to_vec());
-        self.vault_meta = Some(
-            meta.sync()
-                .await
-                .map_err(|e| format!("sync WAL watermark batch: {e}"))?,
-        );
         self.wal = Some(wal);
         for (key, row) in staged.ready {
             self.journal_index.ready.entry(key).or_default().extend(row);
@@ -1517,26 +1522,23 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
                 return Err(format!("sync signer WAL frame failed: {e}"));
             }
         };
-        if frame.key_id != [0; 32] {
-            let mut meta = self.vault_meta.take().ok_or("vault metadata missing")?;
-            if matches!(
-                frame.kind,
-                NonceTombstoneKind::Close | NonceTombstoneKind::OpenWinner
-            ) {
-                meta.remove(&U64::new(
+        if matches!(
+            frame.kind,
+            NonceTombstoneKind::Close | NonceTombstoneKind::OpenWinner
+        ) {
+            // The synced reservation is authoritative on restart. Coalesce
+            // ciphertext cleanup into the next stock and checkpoint writes.
+            self.vault_meta
+                .as_mut()
+                .ok_or("missing vault")?
+                .remove(&U64::new(
                     material::bank(frame.epoch) + material::ALLOCATION,
                     frame.primary_id,
                 ));
-                for i in 1..=(qtn_zk::threshold::SLOTS as u8) {
-                    meta.remove(&U64::new(material::bank(frame.epoch) + i, frame.primary_id));
-                }
+            let stock = self.nonce_meta.as_mut().ok_or("missing nonce stock")?;
+            for i in 1..=qtn_zk::threshold::SLOTS as u8 {
+                stock.remove(&U64::new(material::bank(frame.epoch) + i, frame.primary_id));
             }
-            meta.put(U64::new(0, 1), wal.size().to_be_bytes().to_vec());
-            self.vault_meta = Some(
-                meta.sync()
-                    .await
-                    .map_err(|e| format!("sync WAL watermark: {e}"))?,
-            );
         }
         self.wal = Some(wal);
         self.poisoned = false;
@@ -1808,9 +1810,9 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         };
         let sealed = encrypt_vault_bytes(&blank, pass, self.kdf_rounds)?;
         self.retire_allocations(None).await?;
+        self.erase_nonce_bank(self.data.epoch).await?;
         let mut meta = self.take_vault_meta()?;
         self.poisoned = true;
-        material::discard_retired(&mut meta, 0, Some(self.data.epoch));
         meta.remove(&U64::new(0, 6));
         meta.put(vault_blob_meta_key(), sealed);
         self.vault_meta = Some(meta.sync().await.map_err(|e| format!("retire sync: {e}"))?);
@@ -1863,9 +1865,9 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             self.swap_staged()?;
         }
         retired?;
+        self.erase_nonce_bank(epoch).await?;
         let mut meta = self.take_vault_meta()?;
         self.poisoned = true;
-        material::discard_retired(&mut meta, 0, Some(epoch));
         if active {
             meta.remove(&U64::new(0, 6));
             meta.put(vault_blob_meta_key(), raw);
@@ -1983,6 +1985,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         let enc = encrypt_vault_bytes(&next, passphrase, self.kdf_rounds)?;
         if pending.is_none() {
             self.retire_allocations(None).await?;
+            self.erase_nonce_bank(self.data.epoch).await?;
         }
         let mut meta = self.take_vault_meta()?;
         self.poisoned = true;
@@ -1990,7 +1993,6 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             meta.put(U64::new(0, 3), enc);
             meta.put(U64::new(0, 4), id.to_vec());
         } else {
-            material::discard_retired(&mut meta, 0, Some(self.data.epoch));
             meta.put(vault_blob_meta_key(), enc);
         }
         if pending.is_none() {
@@ -2188,6 +2190,61 @@ mod tests {
             bad[offset] = 0xff;
             assert!(ConsumedNonceFrame::decode(bytes::Bytes::from(bad)).is_err());
         }
+    }
+
+    #[test]
+    fn derived_bindings_use_full_session_and_decision_across_restart() {
+        use commonware_runtime::{deterministic, Runner as _, Supervisor as _};
+        deterministic::Runner::seeded(193).start(|ctx| async move {
+            let data = SignerVaultData::generate_fresh(
+                1,
+                ThresholdKeySlot::Ica,
+                1,
+                vec![1; 1280],
+                vec![],
+                BTreeMap::new(),
+            );
+            let mut vault = IsolatedSignerVault::create_with_rounds(
+                ctx.child("writer"),
+                "binding",
+                data,
+                b"pass",
+                50,
+            )
+            .await
+            .unwrap();
+            let mut binding = VetKdDerivedBinding {
+                decision: ByteArray::new([1; 32]),
+                epoch: 1,
+                session_id: 9,
+                slot_id: 1,
+                delta_z_digest: ByteArray::new([2; 32]),
+                transcript_digest: ByteArray::new([3; 32]),
+                output_digest: ByteArray::new([4; 32]),
+            };
+            vault.record_vetkd_derived_binding(&binding).await.unwrap();
+            let old = binding.clone();
+            binding.decision[31] ^= 1;
+            assert!(vault.record_vetkd_derived_binding(&binding).await.is_err());
+            binding.session_id |= 1 << 56;
+            vault.record_vetkd_derived_binding(&binding).await.unwrap();
+            drop(vault);
+            let vault =
+                IsolatedSignerVault::open_with_rounds(ctx.child("reader"), "binding", b"pass", 50)
+                    .await
+                    .unwrap();
+            assert!(vault
+                .load_vetkd_derived_binding(old.session_id, &binding.decision)
+                .is_err());
+            for b in [old, binding] {
+                assert_eq!(
+                    vault
+                        .load_vetkd_derived_binding(b.session_id, &b.decision)
+                        .unwrap(),
+                    Some(b)
+                );
+            }
+        });
     }
 
     #[test]
@@ -2632,7 +2689,7 @@ mod tests {
             reps[&1].public_anchor.anchor_commitment(1, 1).unwrap()
         );
 
-        // Downgrading header version from 24 -> 23 (or 22) MUST be rejected immediately at open (`Z07`, `X-03`),
+        // Downgrading the vault header to an older format MUST be rejected immediately at open (`Z07`, `X-03`),
         // and `kdf_rounds == 0` must fail closed:
         assert!(encrypt_vault_bytes(&good_vetkd, b"v24-pass", 0).is_err());
         raw_enc[8..10].copy_from_slice(&23u16.to_be_bytes());

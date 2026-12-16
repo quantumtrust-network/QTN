@@ -152,7 +152,7 @@ pub fn precompute_beta_powers(beta: Challenge) -> [Challenge; 34] {
     out
 }
 
-/// Hornet constraint accumulator shared identically by SIMD Prover, OOD Verifier, and Debug Check.
+/// Horner constraint accumulator shared identically by SIMD Prover, OOD Verifier, and Debug Check.
 pub struct LogUpConstraintFolder<'a, VarF, ExprEF> {
     pub main_local: &'a [VarF],
     pub main_next: &'a [VarF],
@@ -168,7 +168,7 @@ pub struct LogUpConstraintFolder<'a, VarF, ExprEF> {
     pub bus_beta: Challenge,
     pub beta_powers: &'a [Challenge; 34],
     pub terminal: Challenge,
-    pub fold_alpha: Challenge,
+    pub fold_powers: &'a [Challenge; 34],
     pub acc: ExprEF,
 }
 
@@ -177,29 +177,37 @@ where
     VarF: Copy + Algebra<Val>,
     ExprEF: Copy + Algebra<VarF> + Algebra<Challenge>,
 {
+    // Keep selector arithmetic and the final add at the call site. Expanding
+    // the entire quintic product into every loop-carried recurrence makes
+    // LLVM's loop-idiom pass pathological on AArch64 under ThinLTO.
     #[inline(never)]
+    fn scaled_accumulator(&self) -> ExprEF {
+        self.acc * self.fold_powers[1]
+    }
+
+    #[inline(always)]
     pub fn assert_zero(&mut self, expr: ExprEF) {
-        self.acc = self.acc * self.fold_alpha + expr;
+        self.acc = self.scaled_accumulator() + expr;
     }
 
-    #[inline(never)]
+    #[inline(always)]
     pub fn assert_zero_base(&mut self, expr: VarF) {
-        self.acc = self.acc * self.fold_alpha + expr;
+        self.acc = self.scaled_accumulator() + expr;
     }
 
-    #[inline(never)]
+    #[inline(always)]
     pub fn assert_zero_first_base(&mut self, expr: VarF) {
-        self.acc = self.acc * self.fold_alpha + self.is_first_row * expr;
+        self.acc = self.scaled_accumulator() + self.is_first_row * expr;
     }
 
-    #[inline(never)]
+    #[inline(always)]
     pub fn assert_zero_last_base(&mut self, expr: VarF) {
-        self.acc = self.acc * self.fold_alpha + self.is_last_row * expr;
+        self.acc = self.scaled_accumulator() + self.is_last_row * expr;
     }
 
-    #[inline(never)]
+    #[inline(always)]
     pub fn assert_zero_tr_base(&mut self, expr: VarF) {
-        self.acc = self.acc * self.fold_alpha + self.is_transition * expr;
+        self.acc = self.scaled_accumulator() + self.is_transition * expr;
     }
 
     #[inline]
@@ -343,6 +351,12 @@ pub trait LogUpAirInstance: Sync {
         2
     }
 
+    /// The hiding PCS consumes the owned main matrix. Retain only the
+    /// columns used by the bus when the AIR supports that projection.
+    fn permutation_input(&self, trace: &ZeroizingFlatMatrix<Val>) -> RowMajorMatrix<Val> {
+        RowMajorMatrix::new(trace.as_slice().to_vec(), trace.width())
+    }
+
     /// Generates the Phase-2 LogUp permutation matrix (`height` rows x `5 * perm_ext_width` base
     /// `KoalaBear` columns) inside a `ZeroizingFlatMatrix<Val>` using `ExtensionPacking` SIMD
     /// and Montgomery batch inversion, returning `(perm_flat_matrix, instance_terminal)`.
@@ -463,6 +477,17 @@ impl LogUpAirInstance for Poseidon2KoalaSubAir {
         2 // max constraint degree = 3 (`x^3` S-box and `denom * f + mult`)
     }
 
+    #[cfg(not(debug_assertions))]
+    fn permutation_input(&self, trace: &ZeroizingFlatMatrix<Val>) -> RowMajorMatrix<Val> {
+        const WIDTH: usize = P2_WIDTH * 2 + 1;
+        let mut values = Vec::with_capacity(trace.height() * WIDTH);
+        for row in trace.as_slice().chunks_exact(P2_SUB_TRACE_WIDTH) {
+            values.extend_from_slice(&row[..P2_WIDTH]);
+            values.extend_from_slice(&row[P2_SUB_POST_OFFSET..]);
+        }
+        RowMajorMatrix::new(values, WIDTH)
+    }
+
     fn generate_perm_trace_simd(
         &self,
         main: &RowMajorMatrix<Val>,
@@ -473,6 +498,9 @@ impl LogUpAirInstance for Poseidon2KoalaSubAir {
         beta_powers: &[Challenge; 34],
     ) -> (ZeroizingFlatMatrix<Val>, Challenge) {
         let height = main.height();
+        let stride = main.width();
+        let mult_col = stride - 1;
+        let post = mult_col - P2_WIDTH;
         let pack_w = PackedVal::WIDTH;
         let chunk_rows = (256 * pack_w).min(height);
         assert_eq!(height % chunk_rows, 0);
@@ -488,7 +516,7 @@ impl LogUpAirInstance for Poseidon2KoalaSubAir {
         perm_mat
             .as_mut_slice()
             .par_chunks_exact_mut(chunk_rows * perm_base_w)
-            .zip(main.values.par_chunks_exact(chunk_rows * P2_SUB_TRACE_WIDTH))
+            .zip(main.values.par_chunks_exact(chunk_rows * stride))
             .zip(chunk_sums.par_iter_mut())
             .for_each(|((perm_chunk, main_chunk), chunk_sum)| {
                 let mut denoms = vec![Challenge::ONE; chunk_rows];
@@ -498,21 +526,19 @@ impl LogUpAirInstance for Poseidon2KoalaSubAir {
                     let base_r = blk * pack_w;
                     let mut comb = two_b33;
                     for i in 0..16 {
-                        let inp_p = PackedVal::from_fn(|lane| {
-                            main_chunk[(base_r + lane) * P2_SUB_TRACE_WIDTH + i]
-                        });
+                        let inp_p =
+                            PackedVal::from_fn(|lane| main_chunk[(base_r + lane) * stride + i]);
                         comb += bp_p[32 - i] * inp_p;
                     }
                     for i in 0..16 {
                         let out_p = PackedVal::from_fn(|lane| {
-                            main_chunk
-                                [(base_r + lane) * P2_SUB_TRACE_WIDTH + P2_SUB_POST_OFFSET + i]
+                            main_chunk[(base_r + lane) * stride + post + i]
                         });
                         comb += bp_p[16 - i] * out_p;
                     }
                     let d_p = alpha_p - comb;
                     for lane in 0..pack_w {
-                        let m = main_chunk[(base_r + lane) * P2_SUB_TRACE_WIDTH + P2_SUB_MULT_COL];
+                        let m = main_chunk[(base_r + lane) * stride + mult_col];
                         mults[base_r + lane] = m;
                         if !m.is_zero() {
                             denoms[base_r + lane] = extract_packed_challenge(&d_p, lane);
@@ -562,11 +588,17 @@ fn eval_p2_full_round_logup<VarF, ExprEF>(
         *s = x * x * x;
     }
     GenericPoseidon2LinearLayersKoalaBear::external_linear_layer(state);
+    // The 16 equations are in the same Horner order as the individual
+    // assertions. One quintic product and 16 base scalings replace 16
+    // dependent quintic products in each full round of the SIMD prover.
+    let powers = folder.fold_powers;
+    let mut acc = folder.acc * powers[P2_WIDTH];
     for i in 0..P2_WIDTH {
         let committed = committed_post[i];
-        folder.assert_zero_base(committed - state[i]);
+        acc += ExprEF::from(powers[P2_WIDTH - 1 - i]) * (committed - state[i]);
         state[i] = committed;
     }
+    folder.acc = acc;
 }
 
 #[inline(never)]
@@ -985,7 +1017,7 @@ pub fn prove_logup_stark_v3_with_config(
     let phase2_mains = WipeMatricesOnDrop(
         instances
             .iter()
-            .map(|(_, zmat, _)| RowMajorMatrix::new(zmat.as_slice().to_vec(), zmat.width()))
+            .map(|(air, zmat, _)| air.permutation_input(zmat))
             .collect(),
     );
     let commit_inputs: Vec<(PcsDomain, RowMajorMatrix<Val>)> = instances
@@ -1467,6 +1499,7 @@ pub fn verify_logup_stark_v3_with_config(
         challenger.observe_algebra_element(op.terminal);
     }
     let fold_alpha: Challenge = challenger.sample_algebra_element();
+    let fold_powers = precompute_beta_powers(fold_alpha);
 
     challenger.observe(payload.quotient_commit.clone());
     challenger.observe(payload.random_commit.clone());
@@ -1567,7 +1600,7 @@ pub fn verify_logup_stark_v3_with_config(
             bus_beta,
             beta_powers: &beta_powers,
             terminal: op.terminal,
-            fold_alpha,
+            fold_powers: &fold_powers,
             acc: Challenge::ZERO,
         };
         airs[i].eval_ood(&mut folder);
@@ -1710,6 +1743,7 @@ fn evaluate_quotient_simd<M>(
 where
     M: Matrix<Val> + Sync,
 {
+    let fold_powers = precompute_beta_powers(fold_alpha);
     let q_size = quotient_domain.size();
     let trace_size = trace_domain.size();
     assert!(q_size >= trace_size && q_size % trace_size == 0);
@@ -1816,7 +1850,7 @@ where
                     bus_beta,
                     beta_powers,
                     terminal,
-                    fold_alpha,
+                    fold_powers: &fold_powers,
                     acc: PackedChallenge::ZERO,
                 };
                 air.eval_packed(&mut folder);
@@ -1846,7 +1880,7 @@ fn debug_check_instance_rows(
     let main_w = air.main_width();
     let prep_w = air.prep_width();
     let perm_base_w = 5 * air.perm_ext_width();
-    let fold_alpha = Challenge::TWO + bus_alpha;
+    let fold_powers = precompute_beta_powers(Challenge::TWO + bus_alpha);
 
     for r in 0..h {
         let rn = (r + 1) % h;
@@ -1903,7 +1937,7 @@ fn debug_check_instance_rows(
             bus_beta,
             beta_powers,
             terminal,
-            fold_alpha,
+            fold_powers: &fold_powers,
             acc: Challenge::ZERO,
         };
         air.eval_debug(&mut folder);
@@ -1925,7 +1959,7 @@ mod column_tamper_tests {
     use crate::stark_config::AIR_ID_SIGN_DISPUTE;
 
     /// Exhaustive column-by-column STARK verifier mutation rejection test (`A08`):
-    /// Generates a valid `SignDisputeAir` (`MlDsaKoalaAir` 118 main cols + 49 ext perm cols, plus
+    /// Generates a valid `SignDisputeAir` (`MlDsaKoalaAir` 130 main cols + 41 ext perm cols, plus
     /// `Poseidon2KoalaSubAir` 165 main cols + 2 ext perm cols) proof, mutates EVERY single opened
     /// OOD main-trace column, permutation-trace column (incl. lookup multiplicities & fraction
     /// accumulators), terminal LogUp sum, quotient chunk, and public value, and asserts that the
@@ -1974,7 +2008,7 @@ mod column_tamper_tests {
             postcard::take_from_bytes(&base_env.fri_proof_bytes).unwrap();
         assert!(rest.is_empty());
         assert_eq!(base_payload.instances.len(), 2);
-        assert_eq!(base_payload.instances[0].main_local.len(), 118);
+        assert_eq!(base_payload.instances[0].main_local.len(), 130);
         assert_eq!(base_payload.instances[1].main_local.len(), 165);
 
         let reseal = |payload: &LogUpBatchFriPayload| -> Vec<u8> {
@@ -2013,8 +2047,8 @@ mod column_tamper_tests {
                 rejected_perm_cols += 1;
             }
         }
-        assert_eq!(rejected_main_cols, 118 + 165);
-        assert_eq!(rejected_perm_cols, 49 * 5 + 2 * 5);
+        assert_eq!(rejected_main_cols, 130 + 165);
+        assert_eq!(rejected_perm_cols, 41 * 5 + 2 * 5);
 
         // Mutating balanced terminals (+1 on inst 0, -1 on inst 1) must still fail boundary/PCS verification!
         let mut bad_term = base_payload.clone();

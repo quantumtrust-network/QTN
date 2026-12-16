@@ -3,7 +3,7 @@
 //!
 //! Security & process isolation boundary:
 //! - Holds ONLY THIS replica's encrypted vault inside Commonware ping-pong [`Metadata`](commonware_storage::metadata::Metadata)
-//!   (`ChaCha20-Poly1305` + 100k-round SHA3-256 KDF + `CRC32`) and its fixed-frame `CRC32`-verified
+//!   (`ChaCha20-Poly1305` + Argon2id + `CRC32`) and its fixed-frame `CRC32`-verified
 //!   append-only Nonce WAL (`journal::contiguous::fixed::Journal<E, ConsumedNonceFrame>`, `128 B`).
 //! - Refuses `devnet_keys.cbor`. The status daemon has no signing RPC.
 //! - The reported upstream height is diagnostic only. The worker library
@@ -18,11 +18,9 @@ use qtn_core::{
 use qtn_node::{
     gateway_edge::forward_http_once,
     mldsa_scheme::MlDsa65PrivateKey,
-    mpc_offline::ProfileP2CommitteeRuntime,
     signer_vault::{IsolatedSignerVault, SignerVaultData},
 };
-use rand::SeedableRng;
-use rand_chacha::ChaCha20Rng;
+
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -53,7 +51,7 @@ OPTIONS:
   --passphrase-env <ENV>       [Deprecated] Environment variable containing vault passphrase (default fallback: QTN_SIGNER_PASSPHRASE)
   --init-vault                 Generate fresh isolated ML-DSA-65 + ML-KEM-768 keys in encrypted Commonware Metadata vault
   --inspect-vault              Decrypt vault and print public identity metadata (zero secrets), then exit
-  --mpc-self-test              Run an in-process 3-of-5 Profile P2 simulation self-test (DKG + Nonce MPC + private rejection check)
+  --mpc-self-test              Run the 3-of-5 self-test (requires --features simulation)
   --node-id <U32>              1-based replica NodeId for --init-vault (default: 1)
   --slot <root|ica|vetkd>      Threshold key slot for --init-vault (default: ica)
   --epoch <U64>                Initial committee epoch for --init-vault (default: 1)
@@ -491,7 +489,16 @@ fn main() {
         }
         return;
     }
+    #[cfg(not(feature = "simulation"))]
     if mpc_self_test {
+        eprintln!("--mpc-self-test requires a build with --features simulation");
+        std::process::exit(2);
+    }
+    #[cfg(feature = "simulation")]
+    if mpc_self_test {
+        use qtn_node::mpc_offline::ProfileP2CommitteeRuntime;
+        use rand::SeedableRng;
+        use rand_chacha::ChaCha20Rng;
         let mut rng = ChaCha20Rng::seed_from_u64(0x5174_6E50);
         let mut keys = BTreeMap::new();
         for id in 1..=5u32 {
@@ -894,6 +901,7 @@ use std::{
 // even while the pipe thread is blocked in read_exact or write_all.
 struct DriverWorker {
     child: Child,
+    auth: Option<serde_bytes::ByteArray<{ qtn_core::ring::PK_BYTES }>>,
     requests: mpsc::SyncSender<Arc<Vec<u8>>>,
     replies: mpsc::Receiver<Result<Reply, String>>,
 }
@@ -905,6 +913,15 @@ impl Drop for DriverWorker {
 }
 impl DriverWorker {
     fn start(sp: &DriverWorkerSpec) -> Result<Self, String> {
+        let auth = if let Some(path) = &sp.mpc_peers {
+            let peers: BTreeMap<u32, qtn_node::ceremony_net::Peer> = qtn_zk::threshold::decode(
+                &std::fs::read(path).map_err(|e| e.to_string())?,
+                128 * 1024,
+            )?;
+            Some(peers.get(&sp.node_id).ok_or("missing worker pin")?.auth)
+        } else {
+            None
+        };
         let mut cmd = Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
         cmd.arg("--worker")
             .arg("--vault-dir")
@@ -951,6 +968,7 @@ impl DriverWorker {
         });
         Ok(Self {
             child,
+            auth,
             requests,
             replies,
         })
@@ -973,17 +991,32 @@ fn exchange(workers: &mut Workers, ids: &[u32], job: &Job) -> Result<Vec<(u32, R
                 ..
             }
     );
-    let fanout = if mesh { ids.len().max(1) } else { 4 };
+    let recovery = matches!(
+        job,
+        Job::Discard
+            | Job::Status
+            | Job::Signing {
+                step: worker_rpc::SigningStep::Close,
+                ..
+            }
+    );
+    let fanout = if mesh || recovery {
+        ids.len().max(1)
+    } else {
+        4
+    };
     for group in ids.chunks(fanout) {
         let mut pending = Vec::new();
         let until = Instant::now()
-            + Duration::from_secs(
-                if matches!(job, Job::Signing { .. } | Job::Prepare { .. }) {
-                    180
-                } else {
-                    30
-                },
-            );
+            + Duration::from_secs(match job {
+                Job::Status | Job::Discard => 3,
+                Job::Signing {
+                    step: worker_rpc::SigningStep::Close,
+                    ..
+                } => 12,
+                Job::Signing { .. } | Job::Prepare { .. } => 35,
+                _ => 30,
+            });
         for &id in group {
             if workers
                 .get(&id)
@@ -997,23 +1030,43 @@ fn exchange(workers: &mut Workers, ids: &[u32], job: &Job) -> Result<Vec<(u32, R
         }
         // Drain every peer even if another refused, so cancellation cannot
         // consume a stale reply from the last round.
-        for id in pending {
-            match workers[&id]
-                .replies
-                .recv_timeout(until.saturating_duration_since(Instant::now()))
-            {
-                Ok(Ok(reply)) => replies.push((id, reply)),
+        // Poll the whole flight against one deadline. A hung pipe must not hide
+        // completed replies, and a timed-out pipe must never be reused.
+        while !pending.is_empty() {
+            pending.retain(|&id| match workers[&id].replies.try_recv() {
+                Ok(Ok(reply)) => {
+                    replies.push((id, reply));
+                    false
+                }
+                Err(mpsc::TryRecvError::Empty) if Instant::now() < until => true,
                 _ => {
                     workers.remove(&id);
                     failure = Some(format!("worker {id} exited or timed out"));
+                    false
                 }
+            });
+            if !pending.is_empty() {
+                std::thread::sleep(Duration::from_millis(1));
             }
         }
+    }
+    if !matches!(job, Job::Status) {
+        replies.sort_by_key(|(id, _)| *id);
     }
     // A failed transport may be replaced before authorization. A close
     // only needs a quorum. Every MPC barrier still requires all replies.
     if let Some(e) = failure {
-        if !matches!(job, Job::ApproveDerivation { .. } | Job::CloseVetKd { .. }) {
+        if !recovery
+            && !matches!(
+                job,
+                Job::ApproveDerivation { .. }
+                    | Job::CloseVetKd { .. }
+                    | Job::Signing {
+                        step: worker_rpc::SigningStep::Evaluate,
+                        ..
+                    }
+            )
+        {
             return Err(e);
         }
     }
@@ -1449,6 +1502,7 @@ mod tests {
             workers.insert(
                 node,
                 DriverWorker {
+                    auth: None,
                     child,
                     requests,
                     replies,

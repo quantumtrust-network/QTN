@@ -4,7 +4,7 @@ Hardware-accelerated accountable Multiparty Computation (MPC) for single-stack t
 
 `qtn-mpc` eliminates all trusted-dealer, plaintext-aggregator, `IdealFunctionality`, and ring-Pedersen assumptions from `ML-DSA-65` key generation, offline 16-slot nonce preprocessing, online private rejection sampling, and Module-MP12 trapdoor DKG/resharing—with **zero TEE / SGX / Nitro / vendor hardware dependencies**.
 
-> **Audit Status Notice**: `qtn-mpc` implements dynamic `t-of-n` (`NodeId > 20`) accountable MPC in pure Rust (`vmull_p64` on `aarch64`, `_mm_clmulepi64_si128` on `x86_64`) and is wired into `qtn-node`'s ceremony & worker runtime (`qtn-signer --mpc-self-test`). **Independent third-party cryptographic audit sign-off remains a mainnet prerequisite** ([RFC-001 §3.3 & §5](../../docs/multi-node-architecture-rfc.md)).
+> **Audit Status Notice**: `qtn-mpc` implements dynamic `t-of-n` (`NodeId > 20`) accountable MPC in pure Rust (`vmull_p64` on `aarch64`, `_mm_clmulepi64_si128` on `x86_64`) and is wired into `qtn-node`'s ceremony & worker runtime (`qtn-signer --ceremony` and `--worker`). **Independent third-party cryptographic audit sign-off remains a mainnet prerequisite** ([RFC-001 §3.3 & §5](../../docs/multi-node-architecture-rfc.md)).
 
 ## What's Included
 
@@ -29,8 +29,7 @@ RAYON_NUM_THREADS=1 CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_BUILD_JOBS=1 \
   cargo test --release -p qtn-mpc --lib aead_9_node_offline_presig_and_online_sign_fault_isolation_gates -- --test-threads=1
 
 # Run the standalone qtn-signer 3-of-5 Profile P2 MPC self-test
-cargo build --release -p qtn-node --bin qtn-signer
-./target/release/qtn-signer --mpc-self-test
+CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo run --profile ci -p qtn-node --features simulation --bin qtn-signer -- --mpc-self-test
 ```
 
 ## Related Crates & Documentation

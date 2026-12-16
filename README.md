@@ -61,7 +61,7 @@ cargo build --release --workspace --bins
 Optional Profile P2 MPC self-test, reproducible lattice/STARK security audit, and end-to-end ACME v2 & OpenSSL 4.1+ verification (`pip install "cryptography>=50.0"`):
 
 ```bash
-./target/release/qtn-signer --mpc-self-test    # Dealerless 3-of-5 Profile P2 DKG + Nonce MPC + private rejection check
+CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo run --profile ci -p qtn-node --features simulation --bin qtn-signer -- --mpc-self-test    # Dealerless 3-of-5 Profile P2 DKG + Nonce MPC + private rejection check
 python3 -B scripts/verify_lattice_security.py  # Reproducible Core-SVP MLWE, PQ-vetKD flooding & Plonky3 STARK audit
 ./target/release/qtn-core                      # Export sample WebPKI & MTC artifacts to certs_out/
 python3 -B scripts/verify_openssl.py           # Independent OpenSSL 4.1+ X.509v3 & CRL verification

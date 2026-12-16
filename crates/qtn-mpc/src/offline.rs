@@ -21,20 +21,26 @@ use crate::aead_channel::{
     finalize_handshake_half, initiate_handshake_half, AeadRoundFrame, MpcAeadHandshakeMsg,
     MpcPeerPrivateIdentity, MpcPeerPublicIdentity,
 };
+#[cfg(any(test, feature = "simulation"))]
 use crate::shamir_mpc::{BitBatch, FqBatch, MpcMetrics, MpcSession};
 use qtn_core::dkg::PqKeyTranscript;
-use qtn_core::ring::{
-    mat_vec_mul, mod_q, os_seeded_rng, w1_decode, w1_encode, Poly, BETA, GAMMA1, GAMMA2, K, L, Q,
-    W1_BYTES,
-};
+use qtn_core::ring::{mat_vec_mul, mod_q, os_seeded_rng, w1_decode, w1_encode, Poly, K, L, Q};
 use qtn_core::shamir::NodeId;
 use qtn_core::stash::{
-    compute_slot_nonce_poseidon_commitment, NoncePreprocessor, NonceSamplingMode,
-    PreSigBundleManifestV3, PreSignatureBundlePublic, ReplicaNonceBundleShare,
-    PRESIG_BUNDLE_SLOTS_V3,
+    compute_slot_nonce_poseidon_commitment, PreSigBundleManifestV3, PreSignatureBundlePublic,
+    ReplicaNonceBundleShare, PRESIG_BUNDLE_SLOTS_V3,
 };
-use rand::{Rng, RngExt, SeedableRng};
+#[cfg(any(test, feature = "simulation"))]
+use qtn_core::{
+    ring::{BETA, GAMMA1, GAMMA2, W1_BYTES},
+    stash::{NoncePreprocessor, NonceSamplingMode},
+};
+use rand::RngExt;
+#[cfg(any(test, feature = "simulation"))]
+use rand::{Rng, SeedableRng};
+#[cfg(any(test, feature = "simulation"))]
 use rand_chacha::ChaCha20Rng;
+#[cfg(any(test, feature = "simulation"))]
 use rayon::prelude::*;
 use serde_bytes::{ByteArray, ByteBuf};
 use sha3::{Digest, Sha3_256};
@@ -47,6 +53,7 @@ const MANIFEST_ATTEST_CTX: &[u8] = b"qtn-presig-manifest-v3";
 
 /// Complete output of dealerless V3 offline bundle preprocessing, including canonical CBOR
 /// [`PreSigBundleManifestV3`], per-slot `Poseidon2KoalaBear` commitments `Y_i^{(b,s)}`, and salts.
+#[cfg(any(test, feature = "simulation"))]
 pub struct ProfileP2BundleOutput {
     pub public_bundle: PreSignatureBundlePublic,
     pub manifest_v3: PreSigBundleManifestV3,
@@ -101,20 +108,23 @@ pub fn presig_manifest_v3_signing_digest(m: &PreSigBundleManifestV3) -> [u8; 32]
     h.finalize().into()
 }
 
-/// Pure-Rust dealerless V3 [`NoncePreprocessor`] with bad-boundary `w_0` pre-filtering and
+/// Pure-Rust dealerless V3 [`NoncePreprocessor`] for test fixtures with
 /// `Poseidon2KoalaBear` nonce commitments (zero ring-Pedersen blinders).
 #[derive(Clone, Copy, Debug)]
+#[cfg(any(test, feature = "simulation"))]
 pub struct ProfileP2NoncePreprocessor {
     /// Key slot tag for `Poseidon2KoalaBear` `Y_i^{(b,s)}` domain separation (`1` = Root, `2` = ICA).
     pub key_slot_tag: u8,
 }
 
+#[cfg(any(test, feature = "simulation"))]
 impl Default for ProfileP2NoncePreprocessor {
     fn default() -> Self {
         Self { key_slot_tag: 2 }
     }
 }
 
+#[cfg(any(test, feature = "simulation"))]
 impl ProfileP2NoncePreprocessor {
     pub const fn new(key_slot_tag: u8) -> Self {
         Self { key_slot_tag }
@@ -286,6 +296,7 @@ impl ProfileP2NoncePreprocessor {
     }
 }
 
+#[cfg(any(test, feature = "simulation"))]
 impl NoncePreprocessor for ProfileP2NoncePreprocessor {
     fn generate_bundle<R: Rng>(
         &self,
@@ -305,6 +316,7 @@ impl NoncePreprocessor for ProfileP2NoncePreprocessor {
     }
 }
 
+#[cfg(any(test, feature = "simulation"))]
 struct SlotOutput {
     w1_bytes: [u8; W1_BYTES],
     w1_polys: [Poly; K],
@@ -315,6 +327,7 @@ struct SlotOutput {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(any(test, feature = "simulation"))]
 fn run_single_slot_offline_mpc<R: Rng>(
     bundle_id: u64,
     slot_idx: u32,
@@ -524,6 +537,7 @@ fn run_single_slot_offline_mpc<R: Rng>(
     Err("MPC_OFFLINE_PREFILTER_BUDGET_EXHAUSTED".into())
 }
 
+#[cfg(any(test, feature = "simulation"))]
 fn accumulate_metrics(dst: &mut MpcMetrics, src: MpcMetrics) {
     dst.logical_rounds = dst.logical_rounds.max(src.logical_rounds);
     dst.gf256_and_gates += src.gf256_and_gates;

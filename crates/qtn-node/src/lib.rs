@@ -4,8 +4,9 @@
 //! (`RFC-001` M3 & M4).
 
 pub mod authorization;
-pub mod chaos_sim;
 pub mod ceremony_net;
+#[cfg(any(test, feature = "simulation"))]
+pub mod chaos_sim;
 pub mod consensus_node;
 pub mod finality_wire;
 mod deadline_io;
