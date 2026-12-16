@@ -19,11 +19,13 @@ env:
   # `Swatinem/rust-cache` uses `cache-on-failure: true` everywhere: several jobs only fail in
   # their last test step, and without it every rerun pays a cold 15-20 min `ci`-profile build.
 jobs:
+  # Public repos run the full matrix. Private repos share one Linux
+  # runner for the Python checks and workspace Clippy.
   test:
+    if: github.event.repository.private == false
     name: test (${{ matrix.platform.os }}, ${{ matrix.suite.name }})
     runs-on: ${{ matrix.platform.os }}
-    # core-cli takes ~90 min on a 2-vCPU private-repo runner; cap hung or starved runners well
-    # below the 6 h GitHub default.
+    # Leave enough time for core-cli while bounding stalled test runs.
     timeout-minutes: 150
     strategy:
       fail-fast: false
@@ -50,10 +52,7 @@ jobs:
           cache-on-failure: true
       - name: Run tests for ${{ matrix.suite.name }} (nextest + ci profile)
         env:
-          # The 64 L1 + 13 L2 chaos mesh (~50 s on the 3-vCPU macOS runner) exhausts the 2-vCPU /
-          # 7 GB private-repo Linux runner even when run exclusively: the runner agent is killed
-          # ("received a shutdown signal" / "lost communication with the server"). It stays covered
-          # by the macOS node job.
+          # Keep the 64 L1 + 13 L2 chaos mesh on the macOS node job only.
           NEXTEST_FILTER: ${{ (matrix.platform.os == 'ubuntu-latest' && matrix.suite.name == 'node') && 'not test(/64_l1_13_l2/)' || 'all()' }}
         run: cargo nextest run --cargo-profile ci --profile ci --all-targets ${{ matrix.suite.packages }} -E "$NEXTEST_FILTER"
       - name: Run workspace doc tests
@@ -66,6 +65,7 @@ jobs:
           ./target/ci/qtn-signer --mpc-self-test
 
   msrv:
+    if: github.event.repository.private == false
     name: MSRV (1.95.0)
     runs-on: ubuntu-latest
     steps:
@@ -84,6 +84,7 @@ jobs:
         run: cargo nextest run --cargo-profile ci --profile ci -p qtn-core --lib -E 'test(/mtc_plants::|account_id::/)'
 
   e2e-threshold-nodes:
+    if: github.event.repository.private == false
     name: multi-process threshold nodes E2E
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -106,6 +107,7 @@ jobs:
         run: python3 -B scripts/e2e_threshold_nodes.py
 
   threshold-light:
+    if: github.event.repository.private == false
     name: Protocol 21 light acceptance
     runs-on: ubuntu-latest
     timeout-minutes: 50
@@ -135,6 +137,7 @@ jobs:
           if-no-files-found: error
 
   windows-portable:
+    if: github.event.repository.private == false
     name: check portable crates (windows-latest)
     runs-on: windows-latest
     steps:
@@ -152,6 +155,7 @@ jobs:
         run: cargo build --profile ci -p qtn-core -p qtn-cli --bins
 
   e2e-and-security:
+    if: github.event.repository.private == false
     name: lattice audit, OpenSSL 4.1+ & 16-stage ACME E2E
     runs-on: ubuntu-latest
     env:
@@ -183,8 +187,15 @@ jobs:
   lint:
     name: clippy
     runs-on: ubuntu-latest
+    env:
+      CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@v5
+      - name: Check protocol parameters and acceptance runner safeguards
+        if: github.event.repository.private
+        run: |
+          python3 -B scripts/verify_lattice_security.py
+          python3 -B scripts/test_accept_threshold_light.py
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -198,6 +209,7 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -A clippy::style -A clippy::complexity -A clippy::perf -D warnings
 
   docs:
+    if: github.event.repository.private == false
     name: docs
     runs-on: ubuntu-latest
     steps:

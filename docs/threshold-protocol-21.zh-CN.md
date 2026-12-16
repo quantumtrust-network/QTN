@@ -182,7 +182,9 @@ macOS 默认使用 `--profile test` 复用 Rust 增量回归测试产物，并�
 
 脚本按阶段原子更新 `target/threshold-light/report.json`，记录源码摘要、耗时、内存采样峰值和未覆盖项目。仅当命令退出码为 0 且报告为 `status = passed` 时认可本轮轻量结果。未完成、无法监控、输入中途变化或验证失败都不能记为通过。可单独运行 `python3 -B scripts/test_accept_threshold_light.py` 测试启动脚本的保护措施。
 
-提交 PR 或推送到 `main` 时，[CI 工作流](../.github/workflows/ci.yml) 会在独立的 Ubuntu 任务中先运行脚本保护测试，再执行轻量验收。可从该次运行页面的 `threshold-light` 产物中下载 `report.json`。验收命令失败时也会上传报告。
+提交 PR 或推送到 `main` 时，[CI 工作流](../.github/workflows/ci.yml) 会按仓库可见性选择检查项。私有仓库在同一个 Ubuntu 任务中运行参数检查、启动脚本保护测试和工作区 Clippy。六项轻量验收可在本地执行 `python3 -B scripts/accept_threshold_light.py`。
+
+公开仓库运行完整 CI，其中一个独立的 Ubuntu 任务先运行启动脚本保护测试，再执行轻量验收。可从该次运行页面的 `threshold-light` 产物中下载 `report.json`。验收命令失败时也会上传报告。
 
 各项使用一次性测试材料，彼此独立。九方网络只处理小向量，不生成生产份额。账本模拟时钟推进，没有启动 Simplex 引擎、QMDB 或工作进程交付。报告始终保留 `full_acceptance = false`。生产签名开关、委员会门槛和验证逻辑保持不变。
 

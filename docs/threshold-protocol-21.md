@@ -182,7 +182,9 @@ The launcher samples total process-group RSS about every 150 ms. The build stops
 
 The launcher atomically updates `target/threshold-light/report.json` with the source digest, timings, sampled peaks and exclusions. Require exit code zero and `status = passed` for this run. Incomplete runs, missing process accounting, changed inputs or failed checks cannot pass. Run `python3 -B scripts/test_accept_threshold_light.py` separately to exercise the launcher safeguards.
 
-On pull requests and pushes to `main`, the [CI workflow](../.github/workflows/ci.yml) runs the safeguard tests followed by light acceptance in a separate Ubuntu job. Download `report.json` from the `threshold-light` artifact on the workflow run page. The job also uploads the report when the acceptance command fails.
+On pull requests and pushes to `main`, the [CI workflow](../.github/workflows/ci.yml) selects checks by repository visibility. Private repositories run the parameter checks, launcher safeguards and workspace Clippy in one Ubuntu job. Run `python3 -B scripts/accept_threshold_light.py` locally for the six acceptance cases.
+
+Public repositories run the full CI matrix. A dedicated Ubuntu job runs the launcher safeguards and light acceptance. Download `report.json` from the `threshold-light` artifact on the workflow run page, including when the acceptance command fails.
 
 The cases use independent disposable fixtures. The nine holders process small vectors without generating production shares. Ledger time advances synthetically. Live Simplex engines, QMDB and worker-driven delivery are outside this test. The report always records `full_acceptance = false`. Production signing settings, committee thresholds and verification rules remain unchanged.
 

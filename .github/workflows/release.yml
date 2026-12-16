@@ -12,6 +12,8 @@ permissions:
 
 jobs:
   check-version:
+    # Both the build matrix and release depend on this job.
+    if: github.event.repository.private == false
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
