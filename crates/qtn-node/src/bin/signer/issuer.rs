@@ -2,13 +2,13 @@
 //! signed results leave the worker. The local issuer owns offline provisioning.
 use super::*;
 use qtn_core::{
-    signing_batch::SlotLeaf,
+    signing_batch::{ShareDefense, SignedHeader, SlotLeaf},
     threshold::{SigningReceipt, Votes},
-    threshold_history::{BroadcastFrame, FraudEvidence, HeaderClaim, HeaderEvidence},
+    threshold_history::{BroadcastFrame, FraudEvidence, HeaderClaim, HeaderEvidence, ShareCheck},
 };
 use serde_json::Value;
-use std::path::Path;
-use worker_rpc::{DeliveryInput, IssuerJob, SigningStep as Step};
+use std::{collections::BTreeSet, path::Path};
+use worker_rpc::{DefenseContext, DeliveryInput, IssuerJob, SigningStep as Step};
 
 #[derive(Default)]
 pub(super) struct Scheduler {
@@ -36,6 +36,8 @@ fn select_holders(
     holders: &[u32],
     threshold: usize,
     responsive: impl Iterator<Item = u32>,
+    call_id: u64,
+    attempt: u64,
 ) -> Result<Vec<u32>, String> {
     if !(2..=qtn_core::bitsliced_mpc::MAX_SIGNING_THRESHOLD).contains(&threshold)
         || holders.len() < threshold
@@ -45,16 +47,20 @@ fn select_holders(
     {
         return Err("invalid issuer holder set".into());
     }
-    let mut selected = std::collections::BTreeSet::new();
-    for id in responsive {
-        if holders.binary_search(&id).is_ok() {
-            selected.insert(id);
-            if selected.len() == threshold {
-                return Ok(selected.into_iter().collect());
-            }
-        }
+    // Rotate only the live holders. A different response order or a worker
+    // outside this manifest must not change the starting point.
+    let live: BTreeSet<_> = responsive
+        .filter(|i| holders.binary_search(i).is_ok())
+        .collect();
+    if live.len() < threshold {
+        return Err("not enough live issuer holders".into());
     }
-    Err("not enough live issuer holders".into())
+    let mut live: Vec<_> = live.into_iter().collect();
+    let n = live.len() as u64;
+    live.rotate_left(((call_id % n + attempt % n) % n) as usize);
+    live.truncate(threshold);
+    live.sort_unstable();
+    Ok(live)
 }
 
 fn close_quorum(
@@ -192,12 +198,18 @@ impl Scheduler {
                 self.excluded
                     .insert(*id, Instant::now() + Duration::from_secs(20));
             }
-            self.selected = select_holders(&plan.manifest.holders, threshold, live.into_iter())?;
+            self.selected = select_holders(
+                &plan.manifest.holders,
+                threshold,
+                live.into_iter(),
+                *id,
+                *attempt,
+            )?;
             self.closing = false;
         }
         // Never change the MPC group of a live bundle, even after a driver restart.
         // A fresh attempt receives a fresh manifest from the offline scheduler.
-        let mut refused = Vec::new();
+        let mut refused = BTreeSet::new();
         let action = if self.closing || self.selected.len() != threshold {
             Err("lost volatile issuer state".into())
         } else {
@@ -299,33 +311,204 @@ fn collect_votes(replies: Vec<(u32, Reply)>) -> Result<Votes, String> {
         .collect()
 }
 
+fn record_refusals(ids: &[u32], job: &Job, replies: &[(u32, Reply)], refused: &mut BTreeSet<u32>) {
+    let mesh = matches!(
+        job,
+        Job::Prepare { .. }
+            | Job::Signing {
+                step: Step::Evaluate | Step::Release { .. },
+                ..
+            }
+    );
+    let mut reports = BTreeMap::<u32, BTreeSet<u32>>::new();
+    for (node, reply) in replies {
+        let reason = match reply {
+            Reply::Refused { reason } => reason,
+            Reply::MpcFault {
+                peer_error: Some(reason),
+                ..
+            } => reason,
+            _ => continue,
+        };
+        if !mesh || !reason.starts_with("mpc peer ") {
+            refused.insert(*node);
+            continue;
+        }
+        // Peer failures implicate neither the reporter nor an arbitrary
+        // peer named by a single worker. Count each selected pipe once.
+        let Some((peers, _)) = reason["mpc peer ".len()..].split_once(':') else {
+            continue;
+        };
+        if !ids.contains(node) {
+            continue;
+        }
+        let peers = peers
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(peers);
+        for peer in peers
+            .split(',')
+            .filter_map(|s| s.trim().parse::<u32>().ok())
+        {
+            if peer != *node && ids.contains(&peer) {
+                reports.entry(peer).or_default().insert(*node);
+            }
+        }
+    }
+    let f = ids.len().saturating_sub(1) / 2;
+    refused.extend(
+        reports
+            .into_iter()
+            .filter_map(|(peer, from)| (from.len() > f).then_some(peer)),
+    );
+}
+
+/// A single pinned signature can establish a contradiction, but only
+/// against the independently established public inputs for this batch.
+struct DefenseReview<'a> {
+    workers: &'a Workers,
+    ids: &'a [u32],
+    plan: &'a IssuerJob,
+    slot: ThresholdKeySlot,
+    call_id: u64,
+    decision: Id,
+    outbox: &'a Path,
+}
+
+impl DefenseReview<'_> {
+    fn matches(&self, ctx: &DefenseContext, locked: bool) -> bool {
+        let s = &ctx.signing;
+        let a = &s.batch.attempt;
+        if a.order.call_id != self.call_id
+            || a.order.key_slot != self.slot
+            || a.authorization_id != self.plan.authorization_id
+            || s.manifest != self.plan.manifest
+            || s.batch.bundle_id != s.manifest.bundle_id
+            || ctx.shares.len() > qtn_core::committee::MAX_COMMITTEE_MEMBERS
+            || !s
+                .manifest
+                .holders
+                .iter()
+                .all(|i| ctx.shares.contains_key(i))
+        {
+            return false;
+        }
+        let digest = match (&s.lock, locked) {
+            (Some(lock), true)
+                if lock.batch == s.batch
+                    && lock.participants == self.ids
+                    && lock.senders == self.ids
+                    && s.participants == self.ids
+                    && s.senders == self.ids =>
+            {
+                qtn_zk::threshold::hash("SigningDecision", lock)
+            }
+            (None, false) => qtn_zk::threshold::hash("BatchContext", &s.batch),
+            _ => return false,
+        };
+        digest == Ok(*self.decision)
+    }
+
+    fn classify(
+        &self,
+        ctx: &DefenseContext,
+        node: u32,
+        expected: Id,
+        signed: &SignedHeader,
+        defense: &ShareDefense,
+        leaves: &[SlotLeaf],
+        paths: &[Vec<Id>],
+    ) -> Result<bool, String> {
+        if signed.sender != node || !self.ids.contains(&node) {
+            return Err("wrong defense sender".into());
+        }
+        let pin = self
+            .workers
+            .get(&node)
+            .and_then(|w| w.auth.as_ref())
+            .ok_or("missing worker pin")?;
+        let members = ctx.shares.keys().copied().collect::<Vec<_>>();
+        ShareCheck {
+            signing: &ctx.signing,
+            mu: &ctx.mu,
+            members: &members,
+            threshold: self.ids.len(),
+            commitment: ctx.shares.get(&node).ok_or("no signer commitment")?,
+            auth_pk: pin,
+        }
+        .mismatch(signed, leaves, paths, Some(defense), Some(expected))
+    }
+
+    fn save_invalid(
+        &self,
+        anchor: Id,
+        signed: &SignedHeader,
+        defense: &ShareDefense,
+        leaves: &[SlotLeaf],
+        paths: &[Vec<Id>],
+    ) -> Result<(), String> {
+        let report = FraudEvidence::InvalidSigningDefense {
+            anchor,
+            signed: signed.clone(),
+            defense: defense.clone(),
+            leaves: leaves.to_vec(),
+            paths: paths.to_vec(),
+        };
+        let bytes = cbor2::to_canonical_vec(&report).map_err(|e| e.to_string())?;
+        if bytes.len() > qtn_core::threshold_history::MAX_FRAUD_EVIDENCE_BYTES {
+            return Err("oversized defense evidence".into());
+        }
+        let path = self.outbox.join(format!(
+            "defense-{}-{}.cbor",
+            hex::encode(*anchor),
+            signed.sender
+        ));
+        save_driver_command(&path, &bytes)
+    }
+}
+
 /// Save public candidate evidence separately from retryable ledger commands.
 /// Submission requires the reporter account's signature. Never infer guilt
 /// from a missing response or from a carry alarm alone.
 fn capture_faults(
-    workers: &Workers,
+    review: &DefenseReview<'_>,
     replies: &[(u32, Reply)],
-    decision: Id,
-    plan: &IssuerJob,
-    slot: ThresholdKeySlot,
-    batch: &Value,
-    outbox: &Path,
+    refused: &mut BTreeSet<u32>,
 ) -> Result<(), String> {
     let mut seen = BTreeMap::<(Id, u32, u64), &BroadcastFrame>::new();
+    let mut contexts = Vec::<(Id, &DefenseContext, BTreeSet<u32>)>::new();
     for (node, reply) in replies {
         let Reply::MpcFault {
             anchor,
             frames,
-            response,
+            context,
+            ..
         } = reply
         else {
             continue;
         };
+        if review.ids.contains(node)
+            && review.workers.get(node).is_some_and(|w| w.auth.is_some())
+            && review.matches(context, true)
+        {
+            if let Some((_, _, supporters)) = contexts
+                .iter_mut()
+                .find(|(a, ctx, _)| a == anchor && *ctx == context.as_ref())
+            {
+                supporters.insert(*node);
+            } else {
+                contexts.push((*anchor, context, BTreeSet::from([*node])));
+            }
+        }
         for frame in frames {
-            let Some(pin) = workers.get(&frame.sender).and_then(|w| w.auth.as_ref()) else {
+            let Some(pin) = review
+                .workers
+                .get(&frame.sender)
+                .and_then(|w| w.auth.as_ref())
+            else {
                 continue;
             };
-            if frame.decision != decision || frame.verify(pin).is_err() {
+            if frame.decision != review.decision || frame.verify(pin).is_err() {
                 continue;
             }
             let key = (*anchor, frame.sender, frame.round);
@@ -336,7 +519,7 @@ fn capture_faults(
                         first_frame: first.clone(),
                         second_frame: frame.clone(),
                     };
-                    let path = outbox.join(format!(
+                    let path = review.outbox.join(format!(
                         "equivocation-{}-{}-{}.cbor",
                         hex::encode(**anchor),
                         frame.sender,
@@ -349,35 +532,62 @@ fn capture_faults(
                 }
             }
         }
-        if let Some((signed, defense)) = response {
-            if signed.sender != *node {
-                continue;
+    }
+
+    // f+1 distinct participants agree on the anchor, message, commitments
+    // and locked decision. A lone response cannot choose its own statement.
+    let f = review.ids.len().saturating_sub(1) / 2;
+    let Some((anchor, ctx, _)) = contexts.into_iter().find(|(_, _, nodes)| nodes.len() > f) else {
+        return Ok(());
+    };
+    let lock = ctx.signing.lock.as_ref().ok_or("missing locked decision")?;
+    let slots = qtn_zk::threshold::batch_slots(
+        review.slot.tag_byte(),
+        review.plan.manifest.width,
+        lock.batch.batch_idx,
+    )?;
+    let tree = SlotLeaf::tree(&review.plan.leaves)?;
+    let leaves: Vec<_> = slots
+        .iter()
+        .map(|&i| review.plan.leaves[i as usize].clone())
+        .collect();
+    let paths = slots
+        .iter()
+        .map(|&i| tree.path(i as usize))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut exonerated = BTreeSet::new();
+    for (node, reply) in replies {
+        let Reply::MpcFault {
+            response: Some((signed, defense)),
+            ..
+        } = reply
+        else {
+            continue;
+        };
+        let Some(&expected) = lock.headers.get(node) else {
+            continue;
+        };
+        match review.classify(ctx, *node, expected, signed, defense, &leaves, &paths) {
+            Ok(false) => {
+                exonerated.insert(*node);
             }
-            let index = u32::try_from(batch["batch"].as_u64().ok_or("missing signing batch")?)
-                .map_err(|_| "invalid signing batch")?;
-            let slots =
-                qtn_zk::threshold::batch_slots(slot.tag_byte(), plan.manifest.width, index)?;
-            let tree = SlotLeaf::tree(&plan.leaves)?;
-            let candidate = FraudEvidence::InvalidSigningDefense {
-                anchor: *anchor,
-                signed: signed.clone(),
-                defense: defense.clone(),
-                leaves: slots
-                    .iter()
-                    .map(|&i| plan.leaves[i as usize].clone())
-                    .collect(),
-                paths: slots
-                    .iter()
-                    .map(|&i| tree.path(i as usize))
-                    .collect::<Result<_, _>>()?,
-            };
-            // A valid defense exonerates its signer and is rejected as fraud.
-            let path = outbox.join(format!("defense-{}-{node}.cbor", hex::encode(**anchor)));
-            save_driver_command(
-                &path,
-                &cbor2::to_canonical_vec(&candidate).map_err(|e| e.to_string())?,
-            )?;
+            Ok(true) => {
+                refused.insert(*node);
+                review.save_invalid(anchor, signed, defense, &leaves, &paths)?;
+            }
+            Err(_) => {}
         }
+    }
+    // Only an actual valid proof establishes the carry-alarm path.
+    // Missing responses are a local liveness signal and never fraud evidence.
+    if !exonerated.is_empty() {
+        refused.extend(
+            review
+                .ids
+                .iter()
+                .copied()
+                .filter(|i| !exonerated.contains(i)),
+        );
     }
     Ok(())
 }
@@ -390,17 +600,13 @@ fn advance(
     batch: &Value,
     decision: Id,
     ids: &[u32],
-    refused: &mut Vec<u32>,
+    refused: &mut BTreeSet<u32>,
     outbox: &Path,
 ) -> Result<Action, String> {
     let m = &plan.manifest;
     let mut exchange = |workers: &mut Workers, ids: &[u32], request: &Job| {
         let replies = super::exchange(workers, ids, request)?;
-        for (id, reply) in &replies {
-            if matches!(reply, Reply::Refused { .. }) {
-                refused.push(*id);
-            }
-        }
+        record_refusals(ids, request, &replies, refused);
         Ok::<_, String>(replies)
     };
     let job = |step| sign(call_id, plan, decision, step);
@@ -408,7 +614,22 @@ fn advance(
         let mut agreed = None;
         let mut votes = Votes::new();
         let replies = exchange(workers, ids, &job(Step::Evaluate))?;
-        capture_faults(workers, &replies, decision, plan, slot, batch, outbox)?;
+        if replies
+            .iter()
+            .any(|(_, r)| matches!(r, Reply::MpcFault { .. }))
+        {
+            let review = DefenseReview {
+                workers,
+                ids,
+                plan,
+                slot,
+                call_id,
+                decision,
+                outbox,
+            };
+            capture_faults(&review, &replies, refused)?;
+            return Err("MPC evaluation aborted".into());
+        }
         if replies.len() != ids.len() {
             return Err("missing evaluation".into());
         }
@@ -555,6 +776,7 @@ fn advance(
                     sender,
                     original,
                     complaint,
+                    context,
                 },
             )) => {
                 let (h, list) = out
@@ -576,8 +798,14 @@ fn advance(
                         complaint,
                     },
                 );
-                if let Some((_, Reply::Answer { replay, defense })) =
-                    exchange(workers, &[sender], &request)?.pop()
+                if let Some((
+                    _,
+                    Reply::Answer {
+                        replay,
+                        defense,
+                        historical_shares,
+                    },
+                )) = exchange(workers, &[sender], &request)?.pop()
                 {
                     let first = HeaderClaim {
                         commitments: h.commitments.clone(),
@@ -604,19 +832,41 @@ fn advance(
                         &cbor2::to_canonical_vec(&report).map_err(|e| e.to_string())?,
                     )?;
                     if let Some(defense) = defense {
-                        let response = FraudEvidence::InvalidSigningDefense {
-                            anchor,
-                            signed: h.clone(),
-                            defense,
-                            leaves: input.leaves,
-                            paths: input.paths,
+                        let review = DefenseReview {
+                            workers,
+                            ids,
+                            plan,
+                            slot,
+                            call_id,
+                            decision,
+                            outbox,
                         };
-                        let path =
-                            outbox.join(format!("defense-{}-{sender}.cbor", hex::encode(*anchor)));
-                        save_driver_command(
-                            &path,
-                            &cbor2::to_canonical_vec(&response).map_err(|e| e.to_string())?,
-                        )?;
+                        // The recipient and the sender independently read the
+                        // committee from the live and historical records.
+                        if context.shares == historical_shares
+                            && review.matches(&context, false)
+                            && matches!(
+                                review.classify(
+                                    &context,
+                                    sender,
+                                    original,
+                                    h,
+                                    &defense,
+                                    &input.leaves,
+                                    &input.paths
+                                ),
+                                Ok(true)
+                            )
+                        {
+                            refused.insert(sender);
+                            review.save_invalid(
+                                anchor,
+                                h,
+                                &defense,
+                                &input.leaves,
+                                &input.paths,
+                            )?;
+                        }
                     }
                 }
                 return Err("signed delivery complaint".into());
@@ -678,7 +928,7 @@ fn issuer_attempt_and_vote_agreement() {
 fn disconnected_holders_do_not_block_close_or_replacement() {
     let holders = (1..=13).collect::<Vec<_>>();
     for lost in 1..=3 {
-        let initial = select_holders(&holders, 9, holders.iter().copied()).unwrap();
+        let initial = select_holders(&holders, 9, holders.iter().copied(), 13, 0).unwrap();
         let live = (lost + 1..=13).rev();
         let replies = live
             .clone()
@@ -696,19 +946,117 @@ fn disconnected_holders_do_not_block_close_or_replacement() {
         let votes =
             close_quorum(replies, 9, |node, _, sig| node != 13 && sig == [node as u8]).unwrap();
         assert_eq!(votes.len(), 9);
-        let next = select_holders(&holders, 9, live).unwrap();
+        let next = select_holders(&holders, 9, live, 13, 1).unwrap();
         assert_ne!(initial, next);
         assert!(next.iter().all(|id| *id > lost));
         assert!(next.windows(2).all(|w| w[0] < w[1]));
     }
-    assert!(select_holders(&holders, 9, 6..=13).is_err());
+    assert!(select_holders(&holders, 9, 6..=13, 13, 1).is_err());
+}
+
+#[cfg(all(test, unix))]
+fn scripted_worker(node: u32, mut fault: Option<Reply>) -> DriverWorker {
+    use qtn_core::p2p_node::sign_threshold_vote;
+    use serde_bytes::{ByteArray, ByteBuf};
+    let child = Command::new(std::env::current_exe().unwrap())
+        .arg("--list")
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let (requests, rx) = mpsc::sync_channel::<Arc<Vec<u8>>>(1);
+    let (tx, replies) = mpsc::sync_channel(1);
+    let key = MlDsa65PrivateKey::from_seed_bytes([node as u8; 32]);
+    let auth = Some(ByteArray::new(*key.raw_pk_bytes()));
+    std::thread::spawn(move || {
+        while let Ok(frame) = rx.recv() {
+            let raw = worker_rpc::read_frame(&mut frame.as_slice())
+                .unwrap()
+                .unwrap();
+            let job: Job = qtn_zk::threshold::decode(&raw, worker_rpc::MAX_JOB).unwrap();
+            let reply = match job {
+                Job::Discard => Reply::Discarded,
+                Job::Prepare { .. } => fault.take().expect("missing prepare failure"),
+                Job::Signing {
+                    step: Step::Evaluate,
+                    ..
+                } if fault.is_some() => fault.take().unwrap(),
+                Job::Status => Reply::Status {
+                    node,
+                    height: 2,
+                    consumed: 0,
+                },
+                Job::Signing {
+                    decision,
+                    step: Step::Allocate { .. },
+                    ..
+                } => Reply::Vote {
+                    node,
+                    digest: decision,
+                    signature: sign_threshold_vote(
+                        node,
+                        "BeginSigningAttempt",
+                        &decision,
+                        key.raw_sk_bytes(),
+                    )
+                    .unwrap(),
+                },
+                Job::Signing {
+                    step: Step::Close, ..
+                } => {
+                    let digest = Id::new([9; 32]);
+                    Reply::Vote {
+                        node,
+                        digest,
+                        signature: sign_threshold_vote(
+                            node,
+                            "CloseThresholdAttempt",
+                            &digest,
+                            key.raw_sk_bytes(),
+                        )
+                        .unwrap(),
+                    }
+                }
+                Job::Signing {
+                    step: Step::Evaluate,
+                    ..
+                } => Reply::Evaluated {
+                    node,
+                    slot: Some(0),
+                    checks_root: Id::new([3; 32]),
+                    signature: ByteBuf::from(vec![1]),
+                },
+                Job::Signing {
+                    step: Step::Release { votes },
+                    ..
+                } => {
+                    assert_eq!(votes.len(), 9);
+                    Reply::Released {
+                        node,
+                        signature: ByteBuf::from(vec![5]),
+                        ack: ByteBuf::from(vec![6]),
+                    }
+                }
+                _ => panic!("unexpected worker job"),
+            };
+            if tx.send(Ok(reply)).is_err() {
+                break;
+            }
+        }
+    });
+
+    DriverWorker {
+        child,
+        auth,
+        requests,
+        replies,
+    }
 }
 
 #[cfg(unix)]
 #[test]
 fn framed_issuer_recovers_after_one_to_three_selected_pipes_exit() {
-    use qtn_core::{p2p_node::sign_threshold_vote, threshold::Manifest};
-    use serde_bytes::{ByteArray, ByteBuf};
+    use qtn_core::threshold::Manifest;
+    use serde_bytes::ByteArray;
     // Drive the real mailbox transport, scheduler, pinned close votes and
     // durable outbox. Simulate finality and the expensive MPC result only.
     let dir = std::env::temp_dir().join(format!(
@@ -724,95 +1072,7 @@ fn framed_issuer_recovers_after_one_to_three_selected_pipes_exit() {
             if workers.contains_key(&node) {
                 continue;
             }
-            let child = Command::new(std::env::current_exe().unwrap())
-                .arg("--list")
-                .stdout(Stdio::null())
-                .spawn()
-                .unwrap();
-            let (requests, rx) = mpsc::sync_channel::<Arc<Vec<u8>>>(1);
-            let (tx, replies) = mpsc::sync_channel(1);
-            let key = MlDsa65PrivateKey::from_seed_bytes([node as u8; 32]);
-            let auth = Some(ByteArray::new(*key.raw_pk_bytes()));
-            std::thread::spawn(move || {
-                while let Ok(frame) = rx.recv() {
-                    let raw = worker_rpc::read_frame(&mut frame.as_slice())
-                        .unwrap()
-                        .unwrap();
-                    let job: Job = qtn_zk::threshold::decode(&raw, worker_rpc::MAX_JOB).unwrap();
-                    let reply = match job {
-                        Job::Discard => Reply::Discarded,
-                        Job::Status => Reply::Status {
-                            node,
-                            height: 2,
-                            consumed: 0,
-                        },
-                        Job::Signing {
-                            decision,
-                            step: Step::Allocate { .. },
-                            ..
-                        } => Reply::Vote {
-                            node,
-                            digest: decision,
-                            signature: sign_threshold_vote(
-                                node,
-                                "BeginSigningAttempt",
-                                &decision,
-                                key.raw_sk_bytes(),
-                            )
-                            .unwrap(),
-                        },
-                        Job::Signing {
-                            step: Step::Close, ..
-                        } => {
-                            let digest = Id::new([9; 32]);
-                            Reply::Vote {
-                                node,
-                                digest,
-                                signature: sign_threshold_vote(
-                                    node,
-                                    "CloseThresholdAttempt",
-                                    &digest,
-                                    key.raw_sk_bytes(),
-                                )
-                                .unwrap(),
-                            }
-                        }
-                        Job::Signing {
-                            step: Step::Evaluate,
-                            ..
-                        } => Reply::Evaluated {
-                            node,
-                            slot: Some(0),
-                            checks_root: Id::new([3; 32]),
-                            signature: ByteBuf::from(vec![1]),
-                        },
-                        Job::Signing {
-                            step: Step::Release { votes },
-                            ..
-                        } => {
-                            assert_eq!(votes.len(), 9);
-                            Reply::Released {
-                                node,
-                                signature: ByteBuf::from(vec![5]),
-                                ack: ByteBuf::from(vec![6]),
-                            }
-                        }
-                        _ => panic!("unexpected worker job"),
-                    };
-                    if tx.send(Ok(reply)).is_err() {
-                        break;
-                    }
-                }
-            });
-            workers.insert(
-                node,
-                DriverWorker {
-                    child,
-                    auth,
-                    requests,
-                    replies,
-                },
-            );
+            workers.insert(node, scripted_worker(node, None));
         }
         let call = 50 + lost as u64;
         let mut scheduler = Scheduler::default();
@@ -892,4 +1152,433 @@ fn framed_issuer_recovers_after_one_to_three_selected_pipes_exit() {
         ));
     }
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn rotating_live_holders_and_peer_report_quorum() {
+    let holders: Vec<_> = (1..=13).collect();
+    let ids = select_holders(&holders, 9, (1..=13).rev(), 143, 0).unwrap();
+    assert_eq!(ids, (1..=9).collect::<Vec<_>>());
+    assert_eq!(
+        select_holders(&holders, 9, 1..=13, 143, 1).unwrap(),
+        (2..=10).collect::<Vec<_>>()
+    );
+    let job = |step| Job::Signing {
+        step,
+        call_id: 143,
+        decision: Id::new([1; 32]),
+        evidence: vec![],
+    };
+    let complaints: Vec<_> = (1..=5)
+        .map(|node| {
+            (
+                node,
+                Reply::Refused {
+                    reason: "mpc peer [9, 9, 10]: inbound connection timeout".into(),
+                },
+            )
+        })
+        .collect();
+    let mut blocked = BTreeSet::new();
+    record_refusals(&ids, &job(Step::Evaluate), &complaints[..4], &mut blocked);
+    assert!(blocked.is_empty());
+    record_refusals(
+        &ids,
+        &job(Step::Release {
+            votes: Votes::new(),
+        }),
+        &complaints,
+        &mut blocked,
+    );
+    assert_eq!(blocked, BTreeSet::from([9]));
+    blocked.clear();
+    record_refusals(
+        &ids,
+        &job(Step::ApproveLock {
+            headers: BTreeMap::new(),
+            ready: BTreeMap::new(),
+        }),
+        &complaints[..1],
+        &mut blocked,
+    );
+    assert_eq!(blocked, BTreeSet::from([1]));
+}
+
+// The driver gets real CBOR replies on private mailboxes. Only the L1
+// finalization and the successful retry's MPC result are simulated.
+#[cfg(all(test, unix))]
+fn exercise_fault_retry(
+    dir: &Path,
+    plan: &IssuerJob,
+    lock: Option<Id>,
+    mut faults: BTreeMap<u32, Reply>,
+    absent: u32,
+) {
+    let mut workers: Workers = (1..=13)
+        .map(|i| (i, scripted_worker(i, faults.remove(&i))))
+        .collect();
+    let mut scheduler = Scheduler::default();
+    let mut poll = |attempt: u64, phase: Option<Id>| {
+        let mut current: IssuerJob =
+            qtn_zk::threshold::decode(&cbor2::to_canonical_vec(plan).unwrap(), worker_rpc::MAX_JOB)
+                .unwrap();
+        current.manifest.bundle_id += attempt;
+        let mut order = json!({"kind":"x509_sign", "key_slot":2,"issuer_threshold":9,"call_id":143,
+            "next_attempt":attempt+u64::from(phase.is_some()),"expires_at_height":100,"attempt_deadline":50});
+        if let Some(key) = phase {
+            order["signing_batch"] = json!({"bundle_id":current.manifest.bundle_id, "batch":0, "context_hex":hex::encode([83;32])});
+            if key != Id::new([0; 32]) {
+                order["signing_batch"]["lock_hex"] = json!(hex::encode(*key));
+            }
+        }
+        std::fs::write(
+            dir.join(format!("143-{attempt}.cbor")),
+            cbor2::to_canonical_vec(&current).unwrap(),
+        )
+        .unwrap();
+        let bytes = scheduler
+            .poll(&mut workers, &[order], ThresholdKeySlot::Ica, 3, dir, dir)
+            .unwrap()
+            .unwrap();
+        let command: ThresholdCommand =
+            qtn_zk::threshold::decode(&bytes, worker_rpc::MAX_JOB).unwrap();
+        assert_eq!(workers.len(), 13);
+        if phase.is_some() && attempt == 0 {
+            assert_eq!(
+                scheduler.excluded.keys().copied().collect::<Vec<_>>(),
+                [absent]
+            );
+        }
+        command.action
+    };
+    assert!(matches!(poll(0, None), Action::BeginSigningAttempt { .. }));
+    assert!(matches!(
+        poll(0, Some(lock.unwrap_or(Id::new([0; 32])))),
+        Action::CloseThresholdAttempt { .. }
+    ));
+    let Action::BeginSigningAttempt { votes, manifest } = poll(1, None) else {
+        panic!("no replacement")
+    };
+    assert_eq!(manifest.bundle_id, plan.manifest.bundle_id + 1);
+    assert_eq!(votes.len(), 9);
+    assert!(!votes.contains_key(&absent) && votes.contains_key(&10));
+    assert!(matches!(
+        poll(1, Some(Id::new([76; 32]))),
+        Action::DeliverSigningReceipt { .. }
+    ));
+}
+
+#[cfg(all(test, unix))]
+fn fault_plan(nonces: qtn_core::threshold::Headers) -> IssuerJob {
+    let id = Id::new([2; 32]);
+    let leaves = (0..16)
+        .map(|slot| SlotLeaf {
+            slot,
+            w1: serde_bytes::ByteArray::new([1; 768]),
+            nonces: nonces.clone(),
+        })
+        .collect::<Vec<_>>();
+    IssuerJob {
+        authorization_id: id,
+        manifest: qtn_core::threshold::Manifest {
+            bundle_id: 11,
+            holders: (1..=13).collect(),
+            width: 1,
+            slots_root: SlotLeaf::tree(&leaves).unwrap().root(),
+            bind_transcript_root: id,
+            prep_id: id,
+        },
+        leaves,
+        evidence: vec![],
+        revocations: vec![],
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn prepare_refusal_only_excludes_missing_listener() {
+    let dir = std::env::temp_dir().join(format!(
+        "qtn-missing-{}-{}",
+        std::process::id(),
+        qtn_core::clock::unix_now_ms()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let faults = (1..=9)
+        .map(|node| {
+            let reason = match node {
+                5 => "missing local inventory",
+                1..=4 => "mpc peer [5]: inbound connection timeout",
+                _ => "mpc peer 5: connection timeout",
+            };
+            (
+                node,
+                Reply::Refused {
+                    reason: reason.into(),
+                },
+            )
+        })
+        .collect();
+    exercise_fault_retry(&dir, &fault_plan(BTreeMap::new()), None, faults, 5);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn carry_alarm_exonerates_eight_and_only_reports_a_signed_contradiction() {
+    use qtn_core::{
+        account_id::AccountId,
+        committee::{CommitteeEpochState, L2SignerRegistration},
+        p2p_node::sign_threshold_vote,
+        ring::{compute_mu, compute_tr},
+        signing_batch::SigningBatch,
+        threshold::{AttemptContext, BatchContext, OrderContext, SigningAttempt, SigningDecision},
+        threshold_history::{EvidenceRecord, History, Record},
+    };
+    use qtn_zk::threshold::{hash, Block, Opening, Position, VERSION};
+    use serde_bytes::{ByteArray, ByteBuf, Bytes};
+    let slot = ThresholdKeySlot::Ica;
+    let key = |i: u32| MlDsa65PrivateKey::from_seed_bytes([i as u8; 32]);
+    let issuer = *key(40).raw_pk_bytes();
+    let mut members = BTreeMap::new();
+    let mut registrations = BTreeMap::new();
+    let mut transport = BTreeMap::new();
+    let mut shares = BTreeMap::new();
+    let mut nonces = BTreeMap::new();
+    let opening = |salt: u8| Opening {
+        coeffs: vec![salt as u64; 1280],
+        salt: [salt; 32],
+    };
+    for i in 1..=13 {
+        let account = AccountId::from_bytes([i as u8; 16]);
+        members.insert(i, account);
+        let (ek, _) = qtn_zk::ml_kem_768_keygen_from_seed([i as u8; 32], [42; 32]);
+        let kem_ek = ByteBuf::from(ek.to_vec());
+        transport.insert(i, kem_ek.clone());
+        registrations.insert(
+            account,
+            L2SignerRegistration {
+                account,
+                auth_pk: ByteArray::new(*key(i).raw_pk_bytes()),
+                kem_ek,
+                endpoint_hint: String::new(),
+                registered_height: 1,
+                active: true,
+                key_lock_until_height: 0,
+            },
+        );
+        let pos = Position {
+            slot: slot.tag_byte(),
+            epoch: 1,
+            bundle: 11,
+            sender: i,
+        };
+        shares.insert(
+            i,
+            Id::new(pos.commit(Block::Secret, &opening(i as u8)).unwrap()),
+        );
+        nonces.insert(
+            i,
+            Id::new(pos.commit(Block::Nonce(0), &opening(i as u8 + 13)).unwrap()),
+        );
+    }
+    let plan = fault_plan(nonces);
+    let state = CommitteeEpochState {
+        key_slot: slot,
+        epoch: 1,
+        threshold: 9,
+        public_key_bytes: issuer.to_vec().into(),
+        members,
+        share_commitments: shares.clone(),
+        pending_reshare: None,
+        pair_versions: BTreeMap::new(),
+        pairwise_seed_commitments: BTreeMap::new(),
+        transport_keys: BTreeMap::new(),
+        active_signing_disputes: BTreeMap::new(),
+    };
+    let committee = Record::committee(2, &state, &registrations).unwrap();
+    let batch = BatchContext {
+        attempt: AttemptContext {
+            order: OrderContext {
+                version: VERSION,
+                chain_id: "test".into(),
+                key_slot: slot,
+                key_id: Id::new(hash("IssuerKey", &Bytes::new(&issuer)).unwrap()),
+                call_id: 143,
+                enqueued_height: 1,
+                expires_at_height: 100,
+                request_digest: plan.authorization_id,
+            },
+            exec_epoch: 1,
+            roster_root: committee.id,
+            attempt: 0,
+            authorization_id: plan.authorization_id,
+            policy_version: VERSION,
+        },
+        bundle_id: 11,
+        manifest_root: plan.manifest.slots_root,
+        batch_idx: 0,
+        slot_indices: vec![0],
+        mpc_material_root: plan.manifest.prep_id,
+    };
+    let paths = [SlotLeaf::tree(&plan.leaves).unwrap().path(0).unwrap()];
+    let sender = SigningBatch {
+        context: &batch,
+        width: 1,
+        threshold: 9,
+        slots_root: plan.manifest.slots_root,
+        leaves: &plan.leaves[..1],
+        paths: &paths,
+        issuer: &issuer,
+        tbs: b"local dispute",
+        ctx: b"",
+        shares: &shares,
+        transport: &transport,
+    };
+    let ids: Vec<_> = (1..=9).collect();
+    let mut headers = BTreeMap::new();
+    let mut responses = BTreeMap::new();
+    // Only one one-slot prover runs at a time. No opening is written to disk.
+    for &node in &ids {
+        let sk = key(node);
+        let (out, pending) = sender
+            .send_deferred(
+                node,
+                opening(node as u8),
+                vec![opening(node as u8 + 13)],
+                sk.raw_sk_bytes(),
+            )
+            .unwrap();
+        let original = sender.digest(&out.header).unwrap();
+        headers.insert(node, original);
+        let defense = if node == 9 {
+            let mut bad = ShareDefense {
+                proof: vec![1, 2, 3].into(),
+                signature: ByteBuf::new(),
+            };
+            bad.signature = sign_threshold_vote(
+                node,
+                "SignAndShareDefense",
+                &bad.digest(original).unwrap(),
+                sk.raw_sk_bytes(),
+            )
+            .unwrap();
+            bad
+        } else {
+            pending.prove(sk.raw_sk_bytes()).unwrap()
+        };
+        responses.insert(node, (out.header, defense));
+    }
+    let lock = SigningDecision {
+        batch: batch.clone(),
+        senders: ids.clone(),
+        participants: ids.clone(),
+        headers,
+        ready_root: committee.id,
+        previous_result_digest: committee.id,
+    };
+    let decision = Id::new(hash("SigningDecision", &lock).unwrap());
+    let signing = SigningAttempt {
+        batch,
+        manifest: plan.manifest.clone(),
+        senders: ids.clone(),
+        participants: ids.clone(),
+        lock: Some(lock),
+    };
+    let mu = ByteArray::new(compute_mu(&compute_tr(&issuer), b"local dispute", b""));
+    let record = Record::new(
+        3,
+        EvidenceRecord::Batch {
+            signing: signing.clone(),
+            roster: committee.id,
+            mu,
+        },
+    )
+    .unwrap();
+    let anchor = record.id;
+    let encoded = cbor2::to_canonical_vec(&BTreeMap::from([
+        (committee.id, committee),
+        (anchor, record),
+    ]))
+    .unwrap();
+    let history: History = qtn_zk::threshold::decode(&encoded, worker_rpc::MAX_JOB).unwrap();
+    let ctx = DefenseContext {
+        signing,
+        mu,
+        shares,
+    };
+    for variant in 0..3 {
+        let dir = std::env::temp_dir().join(format!(
+            "qtn-defenses-{}-{variant}-{}",
+            std::process::id(),
+            qtn_core::clock::unix_now_ms()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let faults = ids
+            .iter()
+            .map(|&node| {
+                let mut response = Some(responses[&node].clone());
+                let mut context = Box::new(ctx.clone());
+                if node == 9 {
+                    // The odd worker cannot overwrite the eight matching contexts.
+                    context.mu = ByteArray::new([0; 64]);
+                    match variant {
+                        0 => response = None,
+                        1 => response.as_mut().unwrap().1.signature[0] ^= 1,
+                        _ => {}
+                    }
+                }
+                // Missing proof and independently signed broadcast conflicts
+                // may occur in the same round. Keep both observations.
+                let mut frames = Vec::new();
+                if variant == 0 && (node == 1 || node == 9) {
+                    let mut frame = BroadcastFrame {
+                        decision,
+                        sender: 9,
+                        round: 5,
+                        payload_digest: Id::new([node as u8; 32]),
+                        signature: ByteBuf::new(),
+                    };
+                    frame.signature = sign_threshold_vote(
+                        9,
+                        "SigningBroadcast",
+                        &frame.digest().unwrap(),
+                        key(9).raw_sk_bytes(),
+                    )
+                    .unwrap();
+                    frames.push(frame);
+                }
+                let reply = Reply::MpcFault {
+                    anchor,
+                    frames,
+                    response,
+                    context,
+                    peer_error: None,
+                };
+                let raw = cbor2::to_canonical_vec(&reply).unwrap();
+                (
+                    node,
+                    qtn_zk::threshold::decode(&raw, worker_rpc::MAX_JOB).unwrap(),
+                )
+            })
+            .collect();
+        exercise_fault_retry(&dir, &plan, Some(decision), faults, 9);
+        if variant == 0 {
+            let path = dir.join(format!("equivocation-{}-9-5.cbor", hex::encode(*anchor)));
+            let verdict =
+                FraudEvidence::verify("test", 4, &history, &std::fs::read(path).unwrap()).unwrap();
+            assert_eq!(verdict.culprit, state.members[&9]);
+        }
+        let reports: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("defense-"))
+            .collect();
+        assert_eq!(reports.len(), usize::from(variant == 2));
+        if variant == 2 {
+            let bytes = std::fs::read(reports[0].path()).unwrap();
+            let verdict = FraudEvidence::verify("test", 4, &history, &bytes).unwrap();
+            assert_eq!(verdict.culprit, state.members[&9]);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

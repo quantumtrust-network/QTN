@@ -118,7 +118,7 @@ Once the WAL tombstone is durable on disk:
 
 ---
 
-A bundle may have more holders than the threshold. The driver selects a responding quorum and keeps its sorted roster until the attempt ends. A failed attempt needs a quorum to close early and a new bundle to retry. Batch widths are 1, 2, 4, 8 and 16. The default is four. Workers prepare masked responses and evaluate the base-field matrix product in waves of up to four, stopping at the first successful wave. See the [issuer driver](threshold-protocol-21.md#issuer-driver).
+A bundle may have more holders than the threshold. The driver rotates through live holders by order and attempt number, then fixes the sorted quorum until the attempt ends. A carry alarm can temporarily exclude members who did not provide a valid defense. Silence alone never incurs a penalty. A failed attempt needs a quorum to close early and a new bundle to retry. Batch widths are 1, 2, 4, 8 and 16. The default is four. Workers prepare masked responses and evaluate the base-field matrix product in waves of up to four, stopping at the first successful wave. See the [issuer driver](threshold-protocol-21.md#issuer-driver).
 
 ## 4. Accountable Committee Rotation & Slashing
 

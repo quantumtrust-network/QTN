@@ -192,8 +192,8 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
         shamir::setup_pairwise_prf_network,
         stable_codec::to_canonical_compact_vec,
         state_delta::{
-            beacon_round_state_key, decode_state_db_entry, receipt_state_key, syscall_state_key,
-            BeaconNamespaceEntry, DecodedStateEntry,
+            beacon_buf_state_key, beacon_round_state_key, decode_state_db_entry, receipt_state_key,
+            syscall_state_key, BeaconNamespaceEntry, DecodedStateEntry,
         },
         storage::STORAGE_SCHEMA_VERSION,
         system_ops::SystemOp,
@@ -1334,7 +1334,11 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
             .all(|a| {
                 http_call(a, "/rpc/status", &[]).is_some_and(|b| {
                     let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
-                    v["latest_strong_beacon_round"] == 1 && v["beacon_buffer_count"] == 0
+                    // Proposers immediately auto-submit Round 2 seeds via `maybe_build_beacon_seed_sysop`
+                    // on the very next block after Round 1 settles, so global `beacon_buffer_count`
+                    // can already reflect Round 2; Round 1 zero-residue is proven below via QMDB
+                    // exclusion proofs on `beacon_buf_state_key(1, ...)`.
+                    v["latest_strong_beacon_round"].as_u64().unwrap_or(0) >= 1
                 })
             })
             .then_some(())
@@ -1384,6 +1388,41 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
     assert_eq!(hex::encode(*strong_beacon.beacon_output), sb_hex);
     assert_eq!(strong_beacon.slashed_contributors, vec![val1_acct]);
 
+    // Cryptographically prove Round 1 `NS_BEACON_BUF` zero-residue via QMDB exclusion proofs on
+    // every validator (independent of any Round 2 seeds auto-submitted in subsequent blocks).
+    let mut round1_buf_remaining = 0usize;
+    for acct in [val0_acct, val1_acct] {
+        let buf_key = beacon_buf_state_key(1, &acct);
+        let proof_path = format!("/rpc/state/proof/{}", hex::encode(buf_key));
+        for a in rpc {
+            let raw = http_call(a, &proof_path, &[])
+                .unwrap_or_else(|| panic!("failed fetching {proof_path} from {a}"));
+            let pj: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+            if pj["kind"] != "exclusion" {
+                round1_buf_remaining += 1;
+                continue;
+            }
+            let root_bytes: [u8; 32] = hex::decode(pj["state_root_hex"].as_str().unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap();
+            let excl_proof: QtnVerifiableStateProof = decode(
+                &hex::decode(pj["verifiable_proof_cbor_hex"].as_str().unwrap()).unwrap(),
+                2 * 1024 * 1024,
+            )
+            .unwrap();
+            assert_eq!(
+                excl_proof.verify(&buf_key, &Digest::from(root_bytes)).unwrap(),
+                None,
+                "Round 1 NS_BEACON_BUF key for {acct} must be absent on {a}"
+            );
+        }
+    }
+    assert_eq!(
+        round1_buf_remaining, 0,
+        "all Round 1 NS_BEACON_BUF entries must be pruned after settlement"
+    );
+
     let val1_bond_after: u64 = serde_json::from_slice::<serde_json::Value>(
         &http_call(&rpc[0], &format!("/rpc/account/{val1_acct}"), &[]).unwrap(),
     )
@@ -1415,7 +1454,7 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
             "strong_beacon_hex": sb_hex,
             "strong_beacon_contributors": strong_beacon.contributor_count,
             "strong_beacon_slashed": 1,
-            "beacon_buffer_remaining": 0,
+            "beacon_buffer_remaining": round1_buf_remaining,
             "anchor_height": anchor_h,
             "reselected_signers": reselected,
             "wal_consumed_worker_1": w1_consumed,

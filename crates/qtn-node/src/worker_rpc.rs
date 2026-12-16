@@ -33,13 +33,13 @@ use qtn_core::{
 use qtn_core::{
     pki_chain::DAcmeReplicaAttestation as Attestation,
     signing_batch::{DeferredProof, DirectedCiphertext, ShareDefense, SignedHeader, SlotLeaf},
-    threshold::{DeliveryReady, Headers, Manifest, Votes},
+    threshold::{DeliveryReady, Headers, Manifest, SigningAttempt, Votes},
     threshold_history::{BroadcastFrame, Replay},
     x509::RevokedEntry,
 };
 use qtn_mpc::active::{ceremony::Plan, signing::Prepared, LocalMpcParticipant};
 use qtn_zk::threshold::{decode, hash, Hash};
-use serde_bytes::ByteBuf;
+use serde_bytes::{ByteArray, ByteBuf};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::{Read, Write},
@@ -281,7 +281,7 @@ const MAX_CONCURRENT_SAMPLE_G_SESSIONS: usize = 4;
 struct Session {
     rejected: Option<(u64, u64, Id, Id, Vec<Attestation>)>,
     prep: BTreeMap<(u64, u32), (Hash, Prepared, usize, Mesh)>,
-    inbox: Option<(u64, Inbox)>,
+    inbox: Option<(u64, Inbox, ByteArray<64>)>,
     deferred: Option<(u64, DeferredProof)>,
     winner: Option<(u64, CheckedWinner<Mesh>)>,
     staged_witness: Option<(u64, Id, u32, Id, Vec<Contribution>)>,
@@ -335,6 +335,18 @@ impl Session {
         }
     }
 }
+/// Only public inputs from the verified order. Authentication keys are
+/// deliberately absent: the issuer must use its own worker pins.
+#[derive(Clone, PartialEq, Eq, Cbor)]
+pub struct DefenseContext {
+    #[cbor(key = 1)]
+    pub signing: SigningAttempt,
+    #[cbor(key = 2)]
+    pub mu: ByteArray<64>,
+    #[cbor(key = 3)]
+    pub shares: Headers,
+}
+
 #[derive(Cbor)]
 pub enum Reply {
     Vote {
@@ -386,6 +398,8 @@ pub enum Reply {
         replay: Replay,
         #[cbor(key = 27)]
         defense: Option<ShareDefense>,
+        #[cbor(key = 36)]
+        historical_shares: Headers,
     },
     Evaluated {
         #[cbor(key = 1)]
@@ -441,6 +455,10 @@ pub enum Reply {
         frames: Vec<BroadcastFrame>,
         #[cbor(key = 30)]
         response: Option<(SignedHeader, ShareDefense)>,
+        #[cbor(key = 34)]
+        context: Box<DefenseContext>,
+        #[cbor(key = 35)]
+        peer_error: Option<String>,
     },
     Complaint {
         #[cbor(key = 28)]
@@ -451,6 +469,8 @@ pub enum Reply {
         original: Id,
         #[cbor(key = 33)]
         complaint: ByteBuf,
+        #[cbor(key = 34)]
+        context: Box<DefenseContext>,
     },
 }
 
@@ -838,6 +858,41 @@ fn head_readers(
             .map_err(|e| e.to_string())?;
     }
     Ok(tx)
+}
+
+fn reuse_signing_head(
+    elapsed: Duration,
+    at_fetch: Option<(u64, Hash)>,
+    current: Option<(u64, Hash)>,
+    certified: (u64, Hash),
+    fresh: bool,
+) -> bool {
+    elapsed < Duration::from_millis(600)
+        && fresh
+        && (current == at_fetch || current == Some(certified))
+}
+
+#[test]
+fn signing_head_survives_pin_only_within_the_same_fresh_window() {
+    let before = (10, [1; 32]);
+    let head = (11, [2; 32]);
+    let hit = |ms, current, fresh| {
+        reuse_signing_head(
+            Duration::from_millis(ms),
+            Some(before),
+            current,
+            head,
+            fresh,
+        )
+    };
+    assert!(hit(1, Some(before), true));
+    assert!(hit(599, Some(head), true));
+    assert!(!hit(600, Some(head), true));
+    assert!(!hit(20, Some(head), false));
+    assert!(!hit(20, Some((11, [3; 32])), true));
+    assert!(!hit(20, Some((12, head.1)), true));
+    assert!(!hit(20, None, true));
+    assert!(reuse_signing_head(Duration::ZERO, None, None, head, true));
 }
 
 pub struct WorkerNetwork {
@@ -2226,7 +2281,7 @@ impl WorkerNetwork {
         }
         v.check_preparation(*plan.key, m, batch)?;
         let io = SealedDelivery::for_network(&network, &v.data)?;
-        let mesh = Mesh::connect_for(&network, &v.data, &io, digest)?;
+        let mesh = Mesh::connect_online(&network, &v.data, &io, digest)?;
         if let Some(auth) = &resumed {
             auth.call()?;
         }
@@ -2327,13 +2382,18 @@ impl WorkerNetwork {
             {
                 let (_, pending) = live.deferred.take().ok_or("missing dispute witness")?;
                 let key = MlDsa65PrivateKey::from_seed_bytes(*v.data.auth_sk_seed);
-                Some(pending.prove(key.raw_sk_bytes())?)
+                // A failed optional proof must not suppress a signed replay.
+                pending.prove(key.raw_sk_bytes()).ok()
             } else {
                 // After restart only the encrypted, recipient-specific Replay
                 // seed survives. Never reconstruct a spent nonce to prove it.
                 None
             };
-            return Ok(Reply::Answer { replay, defense });
+            return Ok(Reply::Answer {
+                replay,
+                defense,
+                historical_shares: state.share_commitments,
+            });
         }
         let proposal = if let SigningStep::Allocate { manifest } = &step {
             Some(manifest)
@@ -2343,20 +2403,29 @@ impl WorkerNetwork {
         let locked = matches!(&step, SigningStep::Evaluate | SigningStep::Release { .. });
         // One RPC, one call, one validator-signed action. A pinned head may
         // be reused only within its original freshness window, never across
-        // decisions, epochs, or a durable checkpoint advance.
-        let mut cache: Option<(std::time::Instant, VerifiedHead, Proofs)> = None;
+        // decisions or epochs. Pinning this same head is an expected advance.
+        let mut cache: Option<(
+            std::time::Instant,
+            Option<(u64, Hash)>,
+            VerifiedHead,
+            Proofs,
+        )> = None;
         let mut authorize = |vault: &IsolatedSignerVault<E>, proposal: Option<&Manifest>| {
             let checkpoint = vault.verified_checkpoint()?.map(|(h, d, _, _)| (h, d));
-            if cache.as_ref().is_none_or(|(start, head, _)| {
-                start.elapsed() >= Duration::from_millis(600)
-                    || checkpoint != Some(head.checkpoint())
-                    || head.still_fresh().is_err()
+            if cache.as_ref().is_none_or(|(start, at_fetch, head, _)| {
+                !reuse_signing_head(
+                    start.elapsed(),
+                    *at_fetch,
+                    checkpoint,
+                    head.checkpoint(),
+                    head.still_fresh().is_ok(),
+                )
             }) {
                 let now = std::time::Instant::now();
                 let (head, proofs) = self.fresh(vault, id, action)?;
-                cache = Some((now, head, proofs));
+                cache = Some((now, checkpoint, head, proofs));
             }
-            let (_, head, proofs) = cache.as_ref().ok_or("missing certified signing head")?;
+            let (_, _, head, proofs) = cache.as_ref().ok_or("missing certified signing head")?;
             head.verify_order(
                 action,
                 id,
@@ -2425,30 +2494,51 @@ impl WorkerNetwork {
                 Ok(Reply::Outbox { header, deliveries })
             }
             SigningStep::Receive { input, messages } => {
-                if live.inbox.as_ref().is_some_and(|(b, _)| {
+                if live.inbox.as_ref().is_some_and(|(b, _, _)| {
                     e.signing.as_ref().is_none_or(|s| s.batch.bundle_id != *b)
                 }) || live.winner.is_some()
                 {
                     return Err("worker busy".into());
                 }
-                let inbox_bundle = e
-                    .signing
+                let signing = e.signing.as_ref().ok_or("missing signing attempt")?;
+                let entries = input.entries();
+                // Retain the public FIPS message representative with the inbox.
+                // The later evaluation job has no CRL entries to reconstruct it.
+                let call = auth.call()?;
+                let qtn_core::chain_kernel::QueuedThresholdSyscall::ThresholdX509Sign {
+                    tbs_der,
+                    ..
+                } = call
+                else {
+                    return Err("wrong signing purpose".into());
+                };
+                let crl = e
+                    .crl
                     .as_ref()
-                    .ok_or("missing signing attempt")?
-                    .batch
-                    .bundle_id;
+                    .map(|c| c.reconstruct(&entries))
+                    .transpose()?;
+                let pk = auth
+                    .state
+                    .public_key_bytes
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| "invalid issuer")?;
+                let mu = ByteArray::new(qtn_core::ring::compute_mu(
+                    &qtn_core::ring::compute_tr(pk),
+                    crl.as_deref().unwrap_or(tbs_der.as_slice()),
+                    call.signing_context(),
+                ));
+                let context = Box::new(DefenseContext {
+                    signing: signing.clone(),
+                    mu,
+                    shares: auth.state.share_commitments.clone(),
+                });
                 let result = v
-                    .receive_batch(
-                        auth,
-                        &input.leaves,
-                        &input.paths,
-                        &messages,
-                        &input.entries(),
-                    )
+                    .receive_batch(auth, &input.leaves, &input.paths, &messages, &entries)
                     .await?;
                 match result {
                     DeliveryResult::Ready(inbox, ready) => {
-                        live.inbox = Some((inbox_bundle, inbox));
+                        live.inbox = Some((context.signing.batch.bundle_id, inbox, mu));
                         Ok(Reply::Ready { node, ready })
                     }
                     DeliveryResult::Complaint {
@@ -2461,6 +2551,7 @@ impl WorkerNetwork {
                         sender,
                         original: header,
                         complaint,
+                        context,
                     }),
                 }
             }
@@ -2502,7 +2593,7 @@ impl WorkerNetwork {
                     .prep
                     .get(&position)
                     .is_none_or(|(d, _, _, _)| *d != material)
-                    || live.inbox.as_ref().is_none_or(|(b, _)| *b != position.0)
+                    || live.inbox.as_ref().is_none_or(|(b, _, _)| *b != position.0)
                 {
                     return Err("no matching inventory or inbox".into());
                 }
@@ -2516,7 +2607,7 @@ impl WorkerNetwork {
                     live.prep.remove(&position).ok_or("missing preprocessing")?;
                 let mesh = mesh.into_evaluation(material, *decision)?;
                 let current = authorize(v, None)?;
-                let (_, inbox) = live.inbox.take().ok_or("empty inbox")?;
+                let (_, inbox, mu) = live.inbox.take().ok_or("empty inbox")?;
                 let anchor = inbox.anchor(&current)?;
                 let pending = live.deferred.take().filter(|(bundle, p)| {
                     *bundle == position.0
@@ -2529,12 +2620,12 @@ impl WorkerNetwork {
                     Err(reason) => {
                         let response = if reason == "CARRY_ENVELOPE_VIOLATION_POISONED_SHARE" {
                             let key = MlDsa65PrivateKey::from_seed_bytes(*v.data.auth_sk_seed);
-                            pending
-                                .map(|(_, p)| {
-                                    let h = p.header.clone();
-                                    p.prove(key.raw_sk_bytes()).map(|proof| (h, proof))
-                                })
-                                .transpose()?
+                            // Keep the independently recorded frames even if
+                            // the one-shot witness cannot satisfy the relation.
+                            pending.and_then(|(_, p)| {
+                                let h = p.header.clone();
+                                p.prove(key.raw_sk_bytes()).ok().map(|proof| (h, proof))
+                            })
                         } else {
                             None
                         };
@@ -2543,6 +2634,12 @@ impl WorkerNetwork {
                             anchor,
                             frames: log.take(),
                             response,
+                            context: Box::new(DefenseContext {
+                                signing: s.clone(),
+                                mu,
+                                shares: auth.state.share_commitments.clone(),
+                            }),
+                            peer_error: reason.starts_with("mpc peer ").then_some(reason),
                         });
                     }
                 };

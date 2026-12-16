@@ -243,22 +243,31 @@ impl SealedDelivery {
     }
 }
 
-fn send(s: &mut TcpStream, bytes: &[u8]) -> Result<(), String> {
-    write_frame(
-        &mut crate::deadline_io::Timed::for_duration(s, Duration::from_secs(180)),
-        bytes,
-    )
+#[derive(Clone, Copy)]
+struct MeshTimeouts {
+    connect: Duration,
+    handshake: Duration,
+    io: Duration,
 }
+
+impl MeshTimeouts {
+    const OFFLINE: Self = Self {
+        connect: Duration::from_secs(90),
+        handshake: Duration::from_secs(3),
+        io: Duration::from_secs(180),
+    };
+    // Reserve time for the worker to unwind and reply within the 35s pipe budget.
+    const ONLINE: Self = Self {
+        connect: Duration::from_secs(10),
+        handshake: Duration::from_secs(2),
+        io: Duration::from_secs(15),
+    };
+}
+
 fn write_frame(s: &mut impl Write, bytes: &[u8]) -> Result<(), String> {
     s.write_all(&(bytes.len() as u32).to_be_bytes())
         .and_then(|_| s.write_all(bytes))
         .map_err(|e| e.to_string())
-}
-fn receive(s: &mut TcpStream, limit: usize) -> Result<Vec<u8>, String> {
-    read_frame(
-        &mut crate::deadline_io::Timed::for_duration(s, Duration::from_secs(180)),
-        limit,
-    )
 }
 fn read_frame(s: &mut impl Read, limit: usize) -> Result<Vec<u8>, String> {
     let mut header = [0u8; 4];
@@ -290,7 +299,12 @@ impl Drop for Link {
 }
 
 impl Link {
-    fn new(stream: TcpStream, tx: Zeroizing<Hash>, rx: Zeroizing<Hash>) -> Result<Self, String> {
+    fn new(
+        stream: TcpStream,
+        tx: Zeroizing<Hash>,
+        rx: Zeroizing<Hash>,
+        io: Duration,
+    ) -> Result<Self, String> {
         use std::sync::mpsc::sync_channel;
         let mut writer = stream.try_clone().map_err(|e| e.to_string())?;
         let mut reader = stream.try_clone().map_err(|e| e.to_string())?;
@@ -302,7 +316,10 @@ impl Link {
             .name("mpc-tx".into())
             .spawn(move || {
                 while let Ok(data) = requests.recv() {
-                    let result = send(&mut writer, &data);
+                    let result = write_frame(
+                        &mut crate::deadline_io::Timed::for_duration(&mut writer, io),
+                        &data,
+                    );
                     if result.is_err() {
                         let _ = writer.shutdown(std::net::Shutdown::Both);
                     }
@@ -316,7 +333,10 @@ impl Link {
             .name("mpc-rx".into())
             .spawn(move || {
                 while let Ok(()) = starts.recv() {
-                    let result = receive(&mut reader, 256 * 1024 + 4114);
+                    let result = read_frame(
+                        &mut crate::deadline_io::Timed::for_duration(&mut reader, io),
+                        256 * 1024 + 4114,
+                    );
                     if result.is_err() {
                         let _ = reader.shutdown(std::net::Shutdown::Both);
                     }
@@ -396,11 +416,30 @@ impl Mesh {
         io: &SealedDelivery,
         session: Hash,
     ) -> Result<Self, String> {
+        Self::connect_with(net, v, io, session, MeshTimeouts::OFFLINE)
+    }
+
+    pub(crate) fn connect_online(
+        net: &Network,
+        v: &SignerVaultData,
+        io: &SealedDelivery,
+        session: Hash,
+    ) -> Result<Self, String> {
+        Self::connect_with(net, v, io, session, MeshTimeouts::ONLINE)
+    }
+
+    fn connect_with(
+        net: &Network,
+        v: &SignerVaultData,
+        io: &SealedDelivery,
+        session: Hash,
+        timeouts: MeshTimeouts,
+    ) -> Result<Self, String> {
         net.validate(v)?;
         let id = v.node_id;
         let listener = TcpListener::bind(&net.peers[&id].addr).map_err(|e| e.to_string())?;
         listener.set_nonblocking(true).map_err(|e| e.to_string())?;
-        let deadline = Instant::now() + Duration::from_secs(90);
+        let deadline = Instant::now() + timeouts.connect;
         let key = MlDsa65PrivateKey::from_seed_bytes(*v.auth_sk_seed);
         let mut links = BTreeMap::new();
         // Bind both signed contributions to fresh nonces. An old authenticated
@@ -413,7 +452,7 @@ impl Mesh {
             stream.set_nodelay(true).map_err(|e| e.to_string())?;
             let mut timed = crate::deadline_io::Timed::until(
                 &mut stream,
-                deadline.min(Instant::now() + Duration::from_secs(3)),
+                deadline.min(Instant::now() + timeouts.handshake),
             );
             let i = if let Some(peer) = outbound {
                 timed
@@ -474,7 +513,7 @@ impl Mesh {
             };
             let tx = derive(id, i, &*random, &remote)?;
             let rx = derive(i, id, &remote, &*random)?;
-            Ok((i, Link::new(stream, tx, rx)?))
+            Ok((i, Link::new(stream, tx, rx, timeouts.io)?))
         };
         // Ascending dial order forms an acyclic dependency. Do not admit
         // any socket until the complete peer handshake has succeeded.
@@ -483,16 +522,21 @@ impl Mesh {
             loop {
                 let left = deadline
                     .checked_duration_since(Instant::now())
-                    .ok_or("peer connection timeout")?;
-                if let Ok(stream) =
-                    TcpStream::connect_timeout(&addr, left.min(Duration::from_secs(2)))
-                {
+                    .filter(|d| !d.is_zero())
+                    .ok_or_else(|| format!("mpc peer {i}: connection timeout"))?;
+                if let Ok(stream) = TcpStream::connect_timeout(
+                    &addr,
+                    left.min(Duration::from_secs(2)).min(timeouts.handshake),
+                ) {
                     if let Ok((peer, link)) = handshake(stream, Some(i), &BTreeSet::new()) {
                         links.insert(peer, link);
                         break;
                     }
                 }
-                std::thread::sleep(Duration::from_millis(40));
+                std::thread::sleep(
+                    Duration::from_millis(40)
+                        .min(deadline.saturating_duration_since(Instant::now())),
+                );
             }
         }
         // Keep unauthenticated sockets out of the cryptographic workers
@@ -503,14 +547,23 @@ impl Mesh {
             let (tx, rx) = std::sync::mpsc::channel();
             let mut busy = 0;
             while links.len() + 1 < net.peers.len() {
-                if Instant::now() >= deadline {
-                    return Err("peer connection timeout".into());
-                }
                 while let Ok(result) = rx.try_recv() {
                     busy -= 1;
                     if let Ok((peer, link)) = result {
                         links.entry(peer).or_insert(link);
                     }
+                }
+                if links.len() + 1 == net.peers.len() {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    let missing: Vec<_> = net
+                        .peers
+                        .keys()
+                        .copied()
+                        .filter(|peer| *peer > id && !links.contains_key(peer))
+                        .collect();
+                    return Err(format!("mpc peer {missing:?}: inbound connection timeout"));
                 }
                 for _ in 0..16 {
                     match listener.accept() {
@@ -519,7 +572,8 @@ impl Mesh {
                                 waiting.pop_front();
                             }
                             s.set_nonblocking(true).map_err(|e| e.to_string())?;
-                            waiting.push_back((s, Instant::now() + Duration::from_secs(3)));
+                            waiting
+                                .push_back((s, deadline.min(Instant::now() + timeouts.handshake)));
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                         Err(e)
@@ -652,14 +706,26 @@ impl MpcTransport for Mesh {
         let mut waiting = Vec::with_capacity(pending.len());
         for (peer, data, aad, previous, domain, phase) in pending {
             let link = &self.links[&peer];
-            link.read.send(()).map_err(|_| "MPC reader closed")?;
-            link.write.send(data).map_err(|_| "MPC writer closed")?;
+            link.read
+                .send(())
+                .map_err(|_| format!("mpc peer {peer}: reader closed"))?;
+            link.write
+                .send(data)
+                .map_err(|_| format!("mpc peer {peer}: writer closed"))?;
             waiting.push((peer, aad, previous, domain, phase));
         }
         for (peer, aad, previous, domain, phase) in waiting {
             let link = &self.links[&peer];
-            link.written.recv().map_err(|_| "MPC write failed")??;
-            let ct = link.received.recv().map_err(|_| "MPC read failed")??;
+            let failed = |e: String| format!("mpc peer {peer}: {e}");
+            link.written
+                .recv()
+                .map_err(|_| failed("writer stopped".into()))?
+                .map_err(failed)?;
+            let ct = link
+                .received
+                .recv()
+                .map_err(|_| failed("reader stopped".into()))?
+                .map_err(failed)?;
             let input = Zeroizing::new(
                 aead(&link.rx)
                     .decrypt(
@@ -669,14 +735,19 @@ impl MpcTransport for Mesh {
                             aad: &aad,
                         },
                     )
-                    .map_err(|_| "bad MPC frame")?,
+                    .map_err(|_| failed("bad MPC frame".into()))?,
             );
-            let n = u16::from_be_bytes(input.get(..2).ok_or("empty frame")?.try_into().unwrap())
-                as usize;
+            let n = u16::from_be_bytes(
+                input
+                    .get(..2)
+                    .ok_or_else(|| failed("empty frame".into()))?
+                    .try_into()
+                    .unwrap(),
+            ) as usize;
             let signature = input
                 .get(2..2 + n)
                 .filter(|v| v.len() <= 4096)
-                .ok_or("bad packet signature size")?
+                .ok_or_else(|| failed("bad packet signature size".into()))?
                 .to_vec();
             replies.push(Packet {
                 sender: peer,
@@ -1158,6 +1229,58 @@ impl<E: Context> IsolatedSignerVault<E> {
 mod tests {
     use super::*;
     #[test]
+    fn missing_online_holder_returns_before_the_driver_deadline() {
+        let mut sockets = Vec::new();
+        let mut peers = BTreeMap::new();
+        let mut vaults = Vec::new();
+        for node in 1..=9 {
+            let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+            let v = SignerVaultData::generate_fresh(
+                node,
+                Slot::Ica,
+                1,
+                vec![],
+                vec![],
+                BTreeMap::new(),
+            );
+            let key = MlDsa65PrivateKey::from_seed_bytes(*v.auth_sk_seed);
+            peers.insert(
+                node,
+                Peer {
+                    addr: socket.local_addr().unwrap().to_string(),
+                    auth: ByteArray::new(*key.raw_pk_bytes()),
+                    transport: v.kem_ek.clone(),
+                },
+            );
+            sockets.push(socket);
+            if node != 5 {
+                vaults.push(v);
+            }
+        }
+        let net =
+            Network::presign("online".into(), Slot::Ica, Id::new([1; 32]), 1, 1, peers).unwrap();
+        let start = Instant::now();
+        drop(sockets);
+        std::thread::scope(|scope| {
+            for vault in &vaults {
+                let net = &net;
+                scope.spawn(move || {
+                    let delivery = SealedDelivery::for_network(net, vault).unwrap();
+                    let reason = Mesh::connect_online(net, vault, &delivery, [2; 32])
+                        .err()
+                        .expect("holder 5 never listens");
+                    assert!(start.elapsed() <= Duration::from_secs(12));
+                    if vault.node_id < 5 {
+                        assert_eq!(reason, "mpc peer [5]: inbound connection timeout");
+                    } else {
+                        assert_eq!(reason, "mpc peer 5: connection timeout");
+                    }
+                });
+            }
+        });
+    }
+
+    #[test]
     fn duplex_mesh_ratchets_before_reusing_round_one() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let left = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
@@ -1167,7 +1290,7 @@ mod tests {
         let run = |id: u32, stream| {
             let peer = 3 - id;
             let key = |i: u32| Zeroizing::new([i as u8; 32]);
-            let link = Link::new(stream, key(id), key(peer)).unwrap();
+            let link = Link::new(stream, key(id), key(peer), MeshTimeouts::ONLINE.io).unwrap();
             let mut mesh = Mesh {
                 id,
                 session: material,

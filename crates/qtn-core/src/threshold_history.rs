@@ -6,7 +6,7 @@ use crate::{
     committee::{CommitteeEpochState as State, L2SignerRegistration as Reg},
     mtc_plants::MapRead,
     p2p_node::verify_threshold_vote,
-    signing_batch::{DirectedCiphertext, ShareDefense},
+    signing_batch::{DirectedCiphertext, ShareDefense, SignedHeader, SlotLeaf},
     threshold::{Id, SigningAttempt, VetKdDecision},
 };
 use cbor2::Cbor;
@@ -339,19 +339,38 @@ impl HeaderClaim {
         id: u32,
         mu: &ByteArray<64>,
     ) -> Result<(Id, Id), String> {
-        let core = Id::new(hash(
-            "HeaderCore",
-            &(&s.batch, id, &self.commitments, s.manifest.slots_root, mu),
-        )?);
-        Ok((
-            core,
-            Id::new(hash(
-                "SignAndShareHeader",
-                &(core, self.ciphertext_root, self.proof_digest),
-            )?),
-        ))
+        header_digest(
+            s,
+            id,
+            mu,
+            &self.commitments,
+            self.ciphertext_root,
+            self.proof_digest,
+        )
     }
 }
+
+fn header_digest(
+    s: &SigningAttempt,
+    id: u32,
+    mu: &ByteArray<64>,
+    commitments: &[Id],
+    ciphertext_root: Id,
+    proof_digest: Id,
+) -> Result<(Id, Id), String> {
+    let core = Id::new(hash(
+        "HeaderCore",
+        &(&s.batch, id, commitments, s.manifest.slots_root, mu),
+    )?);
+    Ok((
+        core,
+        Id::new(hash(
+            "SignAndShareHeader",
+            &(core, ciphertext_root, proof_digest),
+        )?),
+    ))
+}
+
 /// The evidence decoder allows room for the signed proof and authenticated
 /// inputs. Admission also enforces the enclosing transaction size limit.
 pub const MAX_FRAUD_EVIDENCE_BYTES: usize = qtn_zk::threshold::MAX_PROOF + 384 * 1024;
@@ -709,14 +728,7 @@ impl FraudEvidence {
                 anchor,
                 input,
                 contribution,
-            } => verify_invalid_derivation(
-                chain,
-                height,
-                history,
-                anchor,
-                &input,
-                &contribution,
-            ),
+            } => verify_invalid_derivation(chain, height, history, anchor, &input, &contribution),
             Self::VetKdShareEquivocation {
                 anchor,
                 left,
@@ -912,10 +924,15 @@ pub fn evaluate_vetkd_challenge_proof(
         &c.signature,
         &member.auth_pk,
     )?;
-    let output_mismatch =
-        expected_output_digest.is_some_and(|exp| *claim.output_digest != **exp);
+    let output_mismatch = expected_output_digest.is_some_and(|exp| *claim.output_digest != **exp);
     if output_mismatch || input.mismatch(d, state, c)? {
-        Ok(Some(share_verdict(chain, history, d, c.node, member.account)?))
+        Ok(Some(share_verdict(
+            chain,
+            history,
+            d,
+            c.node,
+            member.account,
+        )?))
     } else {
         Ok(None)
     }
@@ -962,6 +979,129 @@ pub fn verify_vetkd_invalid_delivery_refund_proof(
     Ok(())
 }
 
+/// Public inputs for the same signed share check on the issuer and on L1.
+/// The caller supplies the pinned signer key and the authoritative committee
+/// commitments separately from the signed response.
+pub struct ShareCheck<'a> {
+    pub signing: &'a SigningAttempt,
+    pub mu: &'a ByteArray<64>,
+    pub members: &'a [u32],
+    pub threshold: usize,
+    pub commitment: &'a Id,
+    pub auth_pk: &'a [u8; crate::ring::PK_BYTES],
+}
+
+impl ShareCheck<'_> {
+    /// Only a signed contradiction is `Ok(true)`. A valid proof is
+    /// `Ok(false)`. An unauthenticated or inconclusive response is an error.
+    pub fn mismatch(
+        &self,
+        signed: &SignedHeader,
+        leaves: &[SlotLeaf],
+        paths: &[Vec<Id>],
+        defense: Option<&ShareDefense>,
+        expected_header: Option<Id>,
+    ) -> Result<bool, String> {
+        use crate::ring::{compute_c_tilde, sample_in_ball};
+        use qtn_zk::threshold::{batch_slots, SignAndShare};
+        let s = self.signing;
+        let c = &s.batch.attempt.order;
+        let sender = signed.sender;
+        let n = self.members.len();
+        let slots = batch_slots(c.key_slot.tag_byte(), s.manifest.width, s.batch.batch_idx)?;
+        if c.version != VERSION
+            || !s.manifest.holders.contains(&sender)
+            || slots != s.batch.slot_indices
+            || leaves.len() != slots.len()
+            || paths.len() != slots.len()
+        {
+            return Err("bad allocation or evidence shape".into());
+        }
+        let (core, digest) = header_digest(
+            s,
+            sender,
+            self.mu,
+            &signed.commitments,
+            signed.ciphertext_root,
+            Id::new(hash("ShareProof", &signed.proof)?),
+        )?;
+        verify_threshold_vote(
+            sender,
+            "SignAndShareHeader",
+            &digest,
+            &signed.signature,
+            self.auth_pk,
+        )?;
+        if expected_header.is_some_and(|id| id != digest) {
+            return Err("wrong signed header for this dispute".into());
+        }
+        let mut mismatch = signed.commitments.len() != 1 + (n + 2) * slots.len()
+            || signed.commitments.first() != Some(self.commitment)
+            || signed
+                .commitments
+                .iter()
+                .any(|x| qtn_zk::poseidon::bytes_to_digest(x).is_err());
+        let mut challenges = Vec::new();
+        for (i, ((&slot, leaf), path)) in slots.iter().zip(leaves).zip(paths).enumerate() {
+            if slot != leaf.slot || !leaf.nonces.contains_key(&sender) {
+                return Err("invalid nonce evidence".into());
+            }
+            Tree::verify(
+                "SigningSlots",
+                s.manifest.slots_root,
+                slot as usize,
+                qtn_zk::threshold::SLOTS,
+                &cbor2::to_canonical_vec(leaf).map_err(|e| e.to_string())?,
+                path,
+            )?;
+            mismatch |= leaf.nonces.get(&sender) != signed.commitments.get(1 + i * (n + 2));
+            challenges.push(
+                sample_in_ball(&compute_c_tilde(self.mu, &leaf.w1))
+                    .0
+                    .map(|x| x as u64),
+            );
+        }
+        let commitments: Vec<_> = signed.commitments.iter().map(|x| **x).collect();
+        let stmt = SignAndShare {
+            pos: Position {
+                slot: c.key_slot.tag_byte(),
+                epoch: s.batch.attempt.exec_epoch,
+                bundle: s.batch.bundle_id,
+                sender,
+            },
+            width: s.manifest.width,
+            batch: s.batch.batch_idx,
+            members: self.members,
+            threshold: self.threshold,
+            context: *core,
+            ciphertext_root: *signed.ciphertext_root,
+            challenges: &challenges,
+            commitments: &commitments,
+        };
+        let proof = if let Some(response) = defense {
+            if !signed.proof.is_empty() {
+                return Err("defense requires optimistic header".into());
+            }
+            verify_threshold_vote(
+                sender,
+                "SignAndShareDefense",
+                &response.digest(digest)?,
+                &response.signature,
+                self.auth_pk,
+            )?;
+            &response.proof
+        } else {
+            // Silence is not a cryptographic contradiction. A signed malformed
+            // commitment remains independently attributable.
+            if signed.proof.is_empty() && !mismatch {
+                return Err("optimistic header alone is not fraud".into());
+            }
+            &signed.proof
+        };
+        Ok(mismatch || stmt.proves_mismatch(proof)?)
+    }
+}
+
 fn verify_invalid_share(
     chain: &str,
     height: u64,
@@ -972,8 +1112,6 @@ fn verify_invalid_share(
     paths: Vec<Vec<Id>>,
     defense: Option<ShareDefense>,
 ) -> Result<Verdict, String> {
-    use crate::ring::{compute_c_tilde, sample_in_ball};
-    use qtn_zk::threshold::{batch_slots, SignAndShare};
     let get = |id: &Id| {
         history
             .get(id)
@@ -998,103 +1136,26 @@ fn verify_invalid_share(
     };
     let c = &s.batch.attempt.order;
     let sender = signed.sender;
-    let n = state.members.len();
-    let slots = batch_slots(c.key_slot.tag_byte(), s.manifest.width, s.batch.batch_idx)?;
     if c.chain_id != chain
-        || c.version != VERSION
         || c.key_slot != state.key_slot
         || s.batch.attempt.exec_epoch != state.epoch
-        || !s.manifest.holders.contains(&sender)
-        || slots != s.batch.slot_indices
-        || leaves.len() != slots.len()
-        || paths.len() != slots.len()
     {
         return Err("bad allocation or evidence shape".into());
     }
     let member = registration.get(&sender).ok_or("unknown signer")?;
-    let claim = HeaderClaim {
-        commitments: signed.commitments,
-        ciphertext_root: signed.ciphertext_root,
-        proof_digest: Id::new(hash("ShareProof", &signed.proof)?),
-        signature: signed.signature,
-    };
-    let (core, digest) = claim.digest(s, sender, mu)?;
-    verify_threshold_vote(
-        sender,
-        "SignAndShareHeader",
-        &digest,
-        &claim.signature,
-        &member.auth_pk,
-    )?;
-    let expected = state
-        .share_commitments
-        .get(&sender)
-        .ok_or("missing member commitment")?;
-    let mut mismatch = claim.commitments.len() != 1 + (n + 2) * slots.len()
-        || claim.commitments.first() != Some(expected)
-        || claim
-            .commitments
-            .iter()
-            .any(|x| qtn_zk::poseidon::bytes_to_digest(x).is_err());
-    let mut challenges = Vec::new();
-    for (i, ((&slot, leaf), path)) in slots.iter().zip(&leaves).zip(&paths).enumerate() {
-        if slot != leaf.slot || !leaf.nonces.contains_key(&sender) {
-            return Err("invalid nonce evidence".into());
-        }
-        Tree::verify(
-            "SigningSlots",
-            s.manifest.slots_root,
-            slot as usize,
-            qtn_zk::threshold::SLOTS,
-            &cbor2::to_canonical_vec(leaf).map_err(|e| e.to_string())?,
-            path,
-        )?;
-        mismatch |= leaf.nonces.get(&sender) != claim.commitments.get(1 + i * (n + 2));
-        challenges.push(
-            sample_in_ball(&compute_c_tilde(mu, &leaf.w1))
-                .0
-                .map(|x| x as u64),
-        );
-    }
-    let commitments: Vec<_> = claim.commitments.iter().map(|x| **x).collect();
-    let members: Vec<u32> = state.members.keys().copied().collect();
-    let stmt = SignAndShare {
-        pos: Position {
-            slot: c.key_slot.tag_byte(),
-            epoch: state.epoch,
-            bundle: s.batch.bundle_id,
-            sender,
-        },
-        width: s.manifest.width,
-        batch: s.batch.batch_idx,
+    let members: Vec<_> = state.members.keys().copied().collect();
+    let check = ShareCheck {
+        signing: s,
+        mu,
         members: &members,
         threshold: state.threshold,
-        context: *core,
-        ciphertext_root: *claim.ciphertext_root,
-        challenges: &challenges,
-        commitments: &commitments,
+        commitment: state
+            .share_commitments
+            .get(&sender)
+            .ok_or("missing member commitment")?,
+        auth_pk: &member.auth_pk,
     };
-    let proof = if let Some(response) = &defense {
-        if !signed.proof.is_empty() {
-            return Err("defense requires optimistic header".into());
-        }
-        verify_threshold_vote(
-            sender,
-            "SignAndShareDefense",
-            &response.digest(digest)?,
-            &response.signature,
-            &member.auth_pk,
-        )?;
-        &response.proof
-    } else {
-        // Silence is not a cryptographic contradiction. A signed malformed
-        // commitment remains independently attributable.
-        if signed.proof.is_empty() && !mismatch {
-            return Err("optimistic header alone is not fraud".into());
-        }
-        &signed.proof
-    };
-    if !mismatch && !stmt.proves_mismatch(proof)? {
+    if !check.mismatch(&signed, &leaves, &paths, defense.as_ref(), None)? {
         return Err("valid share proof".into());
     }
     // The same unique header position is also used for equivocation evidence.
