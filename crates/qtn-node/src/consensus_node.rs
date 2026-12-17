@@ -5709,18 +5709,26 @@ where
                                             };
                                             match cp_opt {
                                                 Ok(Some(cp)) => {
-                                                    if store
+                                                    let result = match store
                                                         .publish_mtc_checkpoint_durable(track, cp)
                                                         .await
-                                                        .is_ok()
                                                     {
-                                                        let _ = store
+                                                        Ok(()) => store
                                                             .allocate_mtc_landmark_durable(
                                                                 track,
                                                                 now_unix,
                                                                 track.default_max_lifetime_secs(),
                                                             )
-                                                            .await;
+                                                            .await
+                                                            .map(|_| ())
+                                                            .map_err(|e| format!("CHECKPOINT_COMMITTED_LANDMARK_PENDING: {e}")),
+                                                        Err(e) => Err(e),
+                                                    };
+                                                    if let Err(e) = result {
+                                                        eprintln!(
+                                                            "[qtn-validator] MTC auto-checkpoint publish failed for {}: {e}",
+                                                            track.slug()
+                                                        );
                                                     }
                                                 }
                                                 Ok(None) => {}

@@ -3301,9 +3301,9 @@ fn run() -> Result<(), String> {
                     println!("{}", serde_json::to_string_pretty(&report).unwrap());
                     if report["consensusKeyPinned"] != true && !has_flag(&args, "--allow-unpinned")
                     {
+                        let digest = report["consensusPkDigestHex"].as_str().unwrap_or_default();
                         return Err(format!(
-                            "ACCOUNT_PROOF_UNPINNED: consensus key {} is not pinned. Re-run with --trusted-pk <file> after confirming out of band, or pass --allow-unpinned for explicit TOFU.",
-                            report["consensusPkDigestHex"],
+                            "ACCOUNT_PROOF_UNPINNED: consensus key / validator set {digest} is not pinned. Re-run with --consensus-pk-digest {digest} (or --trusted-pk <file>) after confirming out of band, or pass --allow-unpinned for explicit TOFU.",
                         ));
                     }
                 }
