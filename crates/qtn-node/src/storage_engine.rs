@@ -2126,7 +2126,6 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
     /// Rotates `track` to `current_log_number + 1` and durably persists the generation boundary (`S05`).
     pub async fn rotate_mtc_log_durable(&mut self, track: MtcCaTrack) -> Result<u16, String> {
         self.check_not_poisoned()?;
-        self.mtc_store.inner().checkpoint_journaled_tails()?;
         let next = self.mtc_store.rotate_to_next_log(track)?;
         self.persist_mtc_aux_metadata().await?;
         Ok(next)

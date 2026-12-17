@@ -3446,6 +3446,10 @@ impl MtcDualTrackTiledStore {
         let next = cur + 1;
         let ca_id = track.ca_id(self.pen);
         let was_frontier_only = self.current_log(track).is_frontier_only();
+        if self.base_dir.is_some() && !was_frontier_only {
+            self.current_log(track)
+                .persist_checkpoint_and_compact_wal(0, false)?;
+        }
         let dir = if was_frontier_only {
             None
         } else {
@@ -5118,6 +5122,45 @@ mod frontier_tests {
         assert_eq!(reopened.root_hash(), root_expected);
         assert_eq!(reopened.get_entry(5).unwrap(), batch300[5]);
         assert_eq!(reopened.get_entry(305).unwrap(), batch300[5]);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn mtc_journaled_rotation_checkpoints_retiring_generation_for_anchor_reopen() {
+        let track = MtcCaTrack::TrackAPublicWebPki;
+        let tmp = std::env::temp_dir().join(format!(
+            "qtn-mtc-journaled-rotate-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut store = MtcDualTrackTiledStore::open_or_init(&tmp, QTN_DEFAULT_PEN).unwrap();
+        store
+            .append_journaled(&vec![MtcLogEntry::null_entry(); 5], &[])
+            .unwrap();
+        let log1_root = store.log(track, 1).unwrap().root_hash();
+        let next = store.rotate_to_next_log(track).unwrap();
+        assert_eq!(next, 2);
+        store
+            .append_journaled(&vec![MtcLogEntry::null_entry(); 3], &[])
+            .unwrap();
+        store.checkpoint_journaled_tails().unwrap();
+        let log2_root = store.log(track, 2).unwrap().root_hash();
+        let expected_ct_root = store.ct_commitment_root();
+        let anchor = store.to_disk_anchor_bytes().unwrap();
+        drop(store);
+
+        let reopened = MtcDualTrackTiledStore::open_and_reconcile_disk_anchor(tmp.clone(), &anchor)
+            .unwrap()
+            .expect("MTDA disk anchor should reopen disk store");
+        assert_eq!(reopened.current_log_number(track), 2);
+        assert_eq!(reopened.log(track, 1).unwrap().tree_size(), 5);
+        assert_eq!(reopened.log(track, 1).unwrap().root_hash(), log1_root);
+        assert_eq!(reopened.log(track, 2).unwrap().tree_size(), 3);
+        assert_eq!(reopened.log(track, 2).unwrap().root_hash(), log2_root);
+        assert_eq!(reopened.ct_commitment_root(), expected_ct_root);
         let _ = fs::remove_dir_all(&tmp);
     }
 }

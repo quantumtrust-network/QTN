@@ -672,6 +672,9 @@ fn attach_portable_simplex_proof_fields(
     else {
         return false;
     };
+    if !matches!(auth, qtn_core::light_client::SimplexProofAuthCbor::Mldsa65 { .. }) {
+        return false;
+    }
     attach_simplex_auth(body, header, auth, false, false)
 }
 
@@ -2910,7 +2913,7 @@ mod tests {
         let state = Arc::new(Mutex::new(st));
         let (tx, mut rx) = futures::channel::mpsc::unbounded();
         let worker = std::thread::spawn(move || {
-            for lm in [stark, old_qc] {
+            for lm in [stark.clone(), stark, old_qc] {
                 let mut next = || futures::executor::block_on(rx.next()).unwrap();
                 let ArchiveRequest::Info(1, reply) = next() else {
                     panic!("expected target lookup")
@@ -2945,6 +2948,12 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(auth.verify_header(&header, &trust).unwrap(), (1, pin, true));
+        let mut legacy_json = json!({});
+        assert!(
+            !attach_portable_simplex_proof_fields(&mut legacy_json, &state, Some(&tx), 1),
+            "legacy JSON beacon/TSA endpoints must fail closed rather than emit simplex-stark"
+        );
+        assert!(legacy_json.get("proofFormat").is_none());
         assert!(
             build().is_none(),
             "old QC must not be paired with the new roster"
