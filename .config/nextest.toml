@@ -42,6 +42,11 @@ filter = 'test(/(64_l1_13_l2|byzantine_chaos|stark|reshare|dispute_proof|bft_clo
 test-group = "heavy-mem"
 threads-required = "num-test-threads"
 
+# Keep other tests off the runner during the 2 ms wall-clock append measurement.
+[[profile.ci.overrides]]
+filter = 'test(/tiled_store_1000_append/)'
+threads-required = "num-test-threads"
+
 # VK-03 took 539 s of the 720 s cap on a 2-vCPU runner; keep a safety margin.
 [[profile.ci.overrides]]
 filter = 'test(/pool_replenish/)'

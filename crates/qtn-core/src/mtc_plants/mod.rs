@@ -1109,14 +1109,22 @@ impl TbsCertificateLogEntry {
     /// Encodes the DER **contents octets** of `TBSCertificateLogEntry` (omitting the outer `SEQUENCE`
     /// tag and length octets, as required by `MTCLogEntry.tbs_cert_entry_data` in `draft-09` §5.2.1).
     pub fn to_inner_contents_der(&self) -> Vec<u8> {
-        let total = self.version_tlv.len()
+        let mut out = Vec::with_capacity(self.inner_contents_der_len());
+        self.append_inner_contents_der(&mut out);
+        out
+    }
+
+    fn inner_contents_der_len(&self) -> usize {
+        self.version_tlv.len()
             + self.issuer_tlv.len()
             + self.validity_tlv.len()
             + self.subject_tlv.len()
             + self.spki_alg_tlv.len()
             + 34
-            + self.tail_tlvs.len();
-        let mut out = Vec::with_capacity(total);
+            + self.tail_tlvs.len()
+    }
+
+    fn append_inner_contents_der(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.version_tlv);
         out.extend_from_slice(&self.issuer_tlv);
         out.extend_from_slice(&self.validity_tlv);
@@ -1126,7 +1134,6 @@ impl TbsCertificateLogEntry {
         out.push(0x20);
         out.extend_from_slice(&*self.spki_sha256);
         out.extend_from_slice(&self.tail_tlvs);
-        out
     }
 
     /// Encodes the full ASN.1 `TBSCertificateLogEntry` `SEQUENCE` DER (for standalone inspection / PEM).
@@ -1237,6 +1244,10 @@ impl TbsCertificateLogEntry {
     /// Validates this `TBSCertificateLogEntry` against `track` lifetime, `cA=FALSE`, SAN, and EKU
     /// policy (enforced by independent Mirror Cosigners before cosigning any new log slice).
     pub fn validate_for_track(&self, track: MtcCaTrack) -> Result<(), String> {
+        self.validate_and_get_expiry(track).map(|_| ())
+    }
+
+    fn validate_and_get_expiry(&self, track: MtcCaTrack) -> Result<u64, String> {
         let (nb, na) = self.validity_unix()?;
         if na < nb {
             return Err("MTC_ENTRY_INVALID_VALIDITY_ORDER".into());
@@ -1261,8 +1272,8 @@ impl TbsCertificateLogEntry {
         }
         let subject_is_empty = self.subject_tlv.as_slice() == [0x30, 0x00];
         let exts_seq = exts_body_opt.ok_or("MTC_ENTRY_MISSING_EXTENSIONS")?;
-        validate_mtc_leaf_extensions_policy(exts_seq, subject_is_empty, track)
-            .map_err(|e| e.to_string())
+        validate_mtc_leaf_extensions_policy(exts_seq, subject_is_empty, track)?;
+        Ok(na)
     }
 }
 
@@ -1482,16 +1493,18 @@ impl MtcLogEntry {
 
     /// Encodes `MTCLogEntry` in exact `draft-09` §5.2.1 TLS presentation wire format.
     pub fn encode(&self) -> Result<Vec<u8>, String> {
-        let mut out = Vec::with_capacity(256);
+        let (entry_type, tbs) = match &self.payload {
+            MtcLogEntryPayload::NullEntry => (MTC_LOG_ENTRY_TYPE_NULL, None),
+            MtcLogEntryPayload::TbsCertEntry(tbs) => (MTC_LOG_ENTRY_TYPE_TBS_CERT, Some(tbs)),
+        };
+        // The extension length and entry type take two bytes each. Write the DER
+        // directly into the wire buffer instead of allocating a second copy.
+        let tbs_len = tbs.map_or(0, TbsCertificateLogEntry::inner_contents_der_len);
+        let mut out = Vec::with_capacity(4 + tbs_len);
         encode_mtc_extensions(&self.extensions, &mut out)?;
-        match &self.payload {
-            MtcLogEntryPayload::NullEntry => {
-                out.extend_from_slice(&MTC_LOG_ENTRY_TYPE_NULL.to_be_bytes());
-            }
-            MtcLogEntryPayload::TbsCertEntry(tbs) => {
-                out.extend_from_slice(&MTC_LOG_ENTRY_TYPE_TBS_CERT.to_be_bytes());
-                out.extend_from_slice(&tbs.to_inner_contents_der());
-            }
+        out.extend_from_slice(&entry_type.to_be_bytes());
+        if let Some(tbs) = tbs {
+            tbs.append_inner_contents_der(&mut out);
         }
         if out.len() > MTC_MAX_LOG_ENTRY_BYTES {
             return Err(format!(

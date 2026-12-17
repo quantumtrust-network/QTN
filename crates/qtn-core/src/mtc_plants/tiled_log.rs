@@ -1473,16 +1473,18 @@ impl MtcTiledIssuanceLog {
         let mut batch_leaves = Vec::with_capacity(entries.len());
         let mut batch_max_na = self.max_not_after_unix;
         let mut serials = Vec::with_capacity(entries.len());
+        let mut validated_issuer = None;
         for (off, entry) in entries.iter().enumerate() {
             if let MtcLogEntryPayload::TbsCertEntry(ref tbs) = entry.payload {
-                if tbs.issuer_ca_id()? != self.ca_id {
-                    return Err("LOG_ENTRY_ISSUER_DOES_NOT_MATCH_CA_ID".into());
+                // Reuse the issuer check only for byte-identical DER in this batch.
+                let issuer = tbs.issuer_tlv.as_slice();
+                if validated_issuer != Some(issuer) {
+                    if tbs.issuer_ca_id()? != self.ca_id {
+                        return Err("LOG_ENTRY_ISSUER_DOES_NOT_MATCH_CA_ID".into());
+                    }
+                    validated_issuer = Some(issuer);
                 }
-                tbs.validate_for_track(self.track)?;
-                let (_, na) = tbs.validity_unix()?;
-                if na > batch_max_na {
-                    batch_max_na = na;
-                }
+                batch_max_na = batch_max_na.max(tbs.validate_and_get_expiry(self.track)?);
             }
             let wire = entry.encode()?;
             batch_leaves.push(mtc_leaf_hash(&wire));
@@ -5090,7 +5092,7 @@ mod frontier_tests {
                 issuer_ca_id: MtcCaTrack::TrackAPublicWebPki.ca_id(QTN_DEFAULT_PEN),
                 track: MtcCaTrack::TrackAPublicWebPki,
                 not_before_unix: now,
-                not_after_unix: now + 7 * 86_400 - 1,
+                not_after_unix: now + 7 * 86_400 - 1 - i.abs_diff(150),
                 common_name: format!("d{i}.mtc.example"),
                 dns_sans: vec![format!("d{i}.mtc.example")],
                 ip_sans: vec![],
@@ -5106,7 +5108,27 @@ mod frontier_tests {
             .unwrap();
             batch300.push(MtcLogEntry::new_tbs_cert(tbs));
         }
+        // A valid first entry must not mask a later issuer mismatch or policy error.
+        let MtcLogEntryPayload::TbsCertEntry(second) = &batch300[1].payload else {
+            unreachable!()
+        };
+        let mut wrong_issuer = second.clone();
+        wrong_issuer.issuer_tlv = MtcCaTrack::TrackBSovereignAgent
+            .ca_id(QTN_DEFAULT_PEN)
+            .to_pkix_dn_der()
+            .into();
+        let mut missing_extensions = second.clone();
+        missing_extensions.tail_tlvs.clear();
+        for (invalid, expected) in [
+            (wrong_issuer, "LOG_ENTRY_ISSUER_DOES_NOT_MATCH_CA_ID"),
+            (missing_extensions, "MTC_ENTRY_MISSING_EXTENSIONS"),
+        ] {
+            let pair = [batch300[0].clone(), MtcLogEntry::tbs_cert(invalid)];
+            assert_eq!(dlog.append_entries(&pair).unwrap_err(), expected);
+        }
+        assert_eq!(dlog.tree_size(), 0);
         dlog.append_entries(&batch300).unwrap();
+        assert_eq!(dlog.max_not_after_unix, now + 7 * 86_400 - 1);
         assert_eq!(dlog.uncached_resident_entry_count(), 300 - 256);
         let fsync_before = dlog.fsync_count();
         dlog.append_entries(&batch300[..10]).unwrap();

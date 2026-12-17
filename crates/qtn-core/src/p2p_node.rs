@@ -6293,6 +6293,11 @@ mod tests {
         let byz_sk_bytes = byz_sk.into_bytes();
         let byz_listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let byz_addr = byz_listener.local_addr().unwrap();
+        addrs_b.insert(1, byz_addr);
+        pks_b.insert(1, byz_pk_bytes);
+        // Authenticate SampleG with the same roster as the honest replicas. Only the
+        // subsequent encrypted share's proof should fail verification.
+        let peer_pks = pks_b.clone();
         thread::spawn(move || {
             let mut st_opt: Option<InteractiveObliviousSampleG> = None;
             loop {
@@ -6317,7 +6322,7 @@ mod tests {
                             &enforced_scope,
                             &enforced_identity,
                             Some(byz_sk_bytes),
-                            None,
+                            Some(peer_pks.clone()),
                         )
                         .unwrap();
                         st_opt = Some(st);
@@ -6402,9 +6407,6 @@ mod tests {
                 }
             }
         });
-        addrs_b.insert(1, byz_addr);
-        pks_b.insert(1, byz_pk_bytes);
-
         let cluster_b = NetworkedP2pCluster::new(addrs_b, pks_b, coord_sk_bytes);
         cluster_b.configure_vetkd_verifier(mpk_b.clone(), 1, anchors_b, 0);
         let (tpk_b, tsk_b) = generate_transport_keypair(&mut rng);
@@ -6421,6 +6423,10 @@ mod tests {
         let faulty = cluster_b.take_faulty_vetkd_shares();
         assert_eq!(faulty.len(), 1);
         assert_eq!(faulty[0].0, 1, "attributable culprit must be replica #1");
+        assert!(
+            faulty[0].1.contains("failed VetKdExtractShareAir proof"),
+            "{faulty:?}"
+        );
         // Attempt 0 consumed slot 0 (aborted on #1), retry attempt 1 consumed fresh slot 1 (`next == 2`):
         assert_eq!(
             cluster_b.next_vetkd_perturb_slot.load(Ordering::Acquire),

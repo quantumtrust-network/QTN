@@ -309,26 +309,36 @@ fn recovery() -> Check {
     runner().start(|ctx| async move {
         let mut vault = IsolatedSignerVault::open(ctx.child("holder"), "light", &*pass).await?;
         assert_eq!(vault.consumed_vetkd_count(), 1);
-        assert!(vault.record_authorized(frame).await.is_err());
-        assert!(vault
-            .record_authorized(ConsumedNonceFrame {
-                primary_id: 26,
-                ..frame
-            })
-            .await
-            .is_err());
-        vault
-            .record_authorized(ConsumedNonceFrame {
-                primary_id: 26,
-                sub_slot: 2,
-                ..frame
-            })
-            .await?;
+        let fresh = ConsumedNonceFrame {
+            primary_id: 26, // session
+            sub_slot: 2,    // per-master use index
+            bitmap: 1,      // physical perturbation slot in this epoch
+            ..frame
+        };
+        // Exercise each replay guard independently after reopening the vault.
+        for replay in [
+            frame,
+            ConsumedNonceFrame {
+                primary_id: frame.primary_id,
+                ..fresh
+            },
+            ConsumedNonceFrame {
+                sub_slot: frame.sub_slot,
+                ..fresh
+            },
+            ConsumedNonceFrame {
+                bitmap: frame.bitmap,
+                ..fresh
+            },
+        ] {
+            assert!(vault.record_authorized(replay).await.is_err());
+        }
+        vault.record_authorized(fresh).await?;
         assert_eq!(vault.consumed_vetkd_count(), 2);
         Ok::<_, String>(())
     })?;
     println!(
-        "Encrypted vault reopened, duplicate session and use-index refused, fresh use accepted"
+        "Encrypted vault reopened, duplicate session, use index and epoch slot refused, fresh use accepted"
     );
     Ok(())
 }
