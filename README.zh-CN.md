@@ -58,6 +58,8 @@ cargo build --release --workspace --bins
 ./target/release/qtn-cli verify account-proof --id <ACCOUNT_ID>  # 替换为上方输出的 accountId
 ```
 
+本机开发节点的示例在未指定信任锚时会返回 `UNPINNED` 并以非零状态退出。多节点账户证明支持 JSON 和 CBOR，可信验证者列表、WOTS 根与缓存地标的用法见[用户指南第 5.4 节](docs/user-guide.zh-CN.md#54-轻客户端账户证明)。
+
 可选：运行 Profile P2 MPC 自检、可复现格密码/STARK 安全估算、独立 OpenSSL 4.1+ 证书链核验与 16 阶段 ACME v2 端到端实机测试（后两项需 `pip install "cryptography>=50.0"`）：
 
 ```bash

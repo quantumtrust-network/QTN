@@ -343,7 +343,7 @@ ACME orders with `profile: "mtc"` (Track A `<PEN>.1`, `log_number 1..=32768`) or
 
 Add `--save-evidence proof.json` to export verification inputs for this certificate. Offline, keep the same certificate and pinned CA and mirror keys and pass `--evidence proof.json`. Refresh expired revocation status. Track B defaults to log 32769. Specify `--chain-id` with an offline local MPK on custom chains. See the [operator instructions](threshold-protocol-21.md#issuer-driver) for `--issuer-jobs` and `tx replenish-vetkd`.
 
-> **C2SP & Checkpoint Profile Note**: QTN serves standard `c2sp.org/signed-note` checkpoints (`<origin>\n<size>\n<base64_root>\n\n— <signer_name> <base64(key_id_4B || timestamp_u64_be || sig)>`) and height-8 (`8,192 B`) `C2SP tlog-tiles` under `/mtc/{track}/{log_no}/*` using **`0x06` `ML-DSA-44` (`2,420 B` signature)** for CA & external Mirror Cosigners (with C2SP `0x06` PK-bound 4-byte `key_id` and independent per-mirror witness timestamps, matching `c2sp.org/mtc-tlog` & Chrome CQRP, `MT-08`) under QTN PEN `56555` (`CA ID 56555.<track>`, log `56555.<track>.0.<log_no>`, and C2SP log-prefix discovery extension OID `1.3.6.1.4.1.64829.2.2` encoded as ASN.1 `SEQUENCE OF IA5String`), while classic X.509 CA keys and Passkey accounts remain on NIST Level 3 `ML-DSA-65`. `qtn-cli verify mtc` and `qtn-cli mtc-verify` require locally pinned `--ca` and `--cosigners` files by default (and also accept local `--checkpoint-file`, `--landmarks-file`, and `--revocation-status` for fully offline verification; `--allow-unpinned` must be passed explicitly for structural-only inspection). Similarly, `qtn-cli beacon verify`, `beacon verify-tsa`, and `verify account-proof`/`timestamp-token` return `status: "UNPINNED"` (non-zero exit) unless `--consensus-pk-digest` / `--validator-set-digest` / `--trusted-pk` (or explicit `--allow-unpinned`) is passed.
+> **C2SP & Checkpoint Profile Note**: QTN serves standard `c2sp.org/signed-note` checkpoints (`<origin>\n<size>\n<base64_root>\n\n— <signer_name> <base64(key_id_4B || timestamp_u64_be || sig)>`) and height-8 (`8,192 B`) `C2SP tlog-tiles` under `/mtc/{track}/{log_no}/*` using **`0x06` `ML-DSA-44` (`2,420 B` signature)** for CA & external Mirror Cosigners (with C2SP `0x06` PK-bound 4-byte `key_id` and independent per-mirror witness timestamps, matching `c2sp.org/mtc-tlog` & Chrome CQRP, `MT-08`) under QTN PEN `56555` (`CA ID 56555.<track>`, log `56555.<track>.0.<log_no>`, and C2SP log-prefix discovery extension OID `1.3.6.1.4.1.64829.2.2` encoded as ASN.1 `SEQUENCE OF IA5String`), while classic X.509 CA keys and Passkey accounts remain on NIST Level 3 `ML-DSA-65`. `qtn-cli verify mtc` and `qtn-cli mtc-verify` require locally pinned `--ca` and `--cosigners` files by default (and also accept local `--checkpoint-file`, `--landmarks-file`, and `--revocation-status` for fully offline verification; `--allow-unpinned` must be passed explicitly for structural-only inspection). Beacon, timestamp and account proofs require the appropriate trust anchor by default. See section 5.4.
 
 Multi-host validators can pin [checkpoint trust files](merkle-tree-certificates.md) per track with `--mtc-trust`. `mtc-verify` prefers discovered HTTPS prefixes. The built-in client lacks TLS, so use offline evidence or explicitly select an HTTP endpoint in a controlled environment. CBOR beacon and TSA verification rejects missing pins by default with `SIMPLEX_PROOF_UNPINNED`. Reserve `--allow-unpinned` for diagnostics.
 
@@ -398,15 +398,26 @@ sleep 3
 
 ### 5.4 Light-Client Account Proofs
 
-`GET /chain/account/{id}/proof` returns the account's canonical CBOR, its `V8StateProof` inclusion proof under `QTN-STATE-V8|ACCT|`, the latest block header fields (`stateRootHex`, `blockMmbRootHex`, `ctMmbRootHex`), the `BlockFinality` signature and the consensus public key. `qtn-cli` checks, in order: account leaf encoding → `V8` Merkle path to `state_root` → recomputed `QTN-BLOCK-STATE-ROOT-V8` → `43-of-64` signature.
+`qtn-cli verify account-proof` detects standalone JSON, multi-host JSON and binary CBOR. Use `--id` to fetch from a gateway or `--proof` to read a local file. Supply `--id` with a file to check the intended account. An exclusion requires `--id` and returns `exists: false` and `account: null`.
+
+The standalone gateway returns a `V8StateProof`. The CLI checks the account record and Merkle path, recomputes the block state root and verifies finality. Obtain the consensus key digest independently, for example from a trusted genesis file. If the account changed after the last block, the gateway returns HTTP 409. Retry after the next block.
 
 ```bash
-# First use: obtain the consensus public-key digest from a trusted channel (genesis file / operator announcement) and pin it
-PK_DIGEST=$(curl -s http://127.0.0.1:18880/chain/status | python3 -c 'import json,sys; print(json.load(sys.stdin)["consensusPkDigestHex"])')
 ./target/release/qtn-cli verify account-proof --id "$ALICE_ID" --consensus-pk-digest "$PK_DIGEST"
 ```
 
-Without `--consensus-pk-digest` the public key comes from the same node (trust on first use) and the CLI prints a warning. If the account changed after the latest block, the endpoint returns `409`; retry shortly.
+Multi-host gateways return QMDB proofs. The CLI authenticates the Simplex header and checks the account key against its state root. It reads balances and credential counts from the verified record and ignores JSON display fields.
+
+```bash
+# Fetch CBOR and verify ML-DSA finality with an independently verified local roster
+./target/release/qtn-cli verify account-proof --id "$ALICE_ID" --cbor --omit-pks --trusted-pk validators.json
+# Request a proof covered by a cached landmark
+./target/release/qtn-cli verify account-proof --id "$ALICE_ID" --known-landmark 7 --landmarks anchors.cbor --trusted-pk validators.json --wots-root "$WOTS_ROOT"
+# Verify a proof with an inline STARK offline
+./target/release/qtn-cli verify account-proof --proof account.cbor --id "$ALICE_ID" --wots-root "$WOTS_ROOT"
+```
+
+The gateway selects the finality proof according to landmark availability. `--landmarks` accepts independently trusted anchors or landmark records to verify. `--wots-root` supplies the 32-byte anchor bound to the validator count. Missing trust anchors cause a nonzero exit by default. Use `--allow-unpinned` only for diagnostics. Unpinned results are marked `UNPINNED` and an explicit pin mismatch still fails.
 
 ---
 

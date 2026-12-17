@@ -32,8 +32,9 @@ use qtn_core::chain_kernel::{
 use qtn_core::csr::{parse_x509_cert_serial_and_pk, verify_and_extract_x509_cert_serial_and_pk};
 use qtn_core::light_client::{
     compute_simplex_validator_set_digest, sha3_256_digest, verify_account_proof_json,
-    verify_l1_landmark_record, verify_randomness_beacon_proof_cbor,
-    verify_randomness_beacon_proof_json, verify_timestamp_token_cbor, verify_timestamp_token_json,
+    verify_l1_landmark_record, verify_qmdb_verifiable_state_proof_cbor,
+    verify_randomness_beacon_proof_cbor, verify_randomness_beacon_proof_json,
+    verify_timestamp_token_cbor, verify_timestamp_token_json, SimplexStateProofCbor,
     SimplexVerifierTrust, TrustedLandmarkAnchor,
 };
 use qtn_core::mtc_plants::tiled_log::MtcCheckpoint;
@@ -292,10 +293,12 @@ struct HttpResp {
     body: Vec<u8>,
 }
 
+const HTTP_ROUTING_HINT: &str = "For HTTPS, pass --url http://<host:port> (or --log-prefix http://...) to route via a local gateway or TLS terminator";
+
 fn parse_http_url(url: &str) -> Result<(String, String), String> {
     let rest = url
         .strip_prefix("http://")
-        .ok_or("qtn-cli built-in client supports http:// URLs (for HTTPS, terminate TLS locally or use curl)")?;
+        .ok_or_else(|| format!("qtn-cli supports http:// URLs. {HTTP_ROUTING_HINT}"))?;
     match rest.split_once('/') {
         Some((host, path)) => Ok((host.to_string(), format!("/{}", path))),
         None => Ok((rest.to_string(), "/".to_string())),
@@ -841,7 +844,9 @@ COMMANDS:
   verify <cert|mtc|account-proof|timestamp-token>
       cert            --cert <leaf.pem|der> --issuer <ica.pem|der>
       mtc             --cert <mtc.pem|der> [--ca <ca.pem|der>] [--cosigners <cosigners.json>] [--track track-a|track-b] [--now <unix>]
-      account-proof   (--id <22-b64url> | --proof <proof.json>) [--trusted-pk <pk.cbor> | --consensus-pk-digest <64-hex>] [--allow-unpinned]
+      account-proof   [--id <22-b64url>] [--proof <proof.cbor|json>] [--cbor] [--known-landmark <id>] [--omit-pks]
+                      [--trusted-pk <pk.cbor|validators.json> | --consensus-pk-digest <64-hex> | --validator-set-digest <64-hex>]
+                      [--wots-root <64-hex>] [--landmarks <landmarks.cbor|json>] [--allow-unpinned]
       timestamp-token --token <token.json> [--file <doc> | --digest-hex <64-hex>] [--trusted-pk <pk.cbor|validators.json> | --consensus-pk-digest <64-hex> | --validator-set-digest <64-hex>] [--allow-unpinned]"#
     );
 }
@@ -1253,6 +1258,106 @@ fn load_cli_simplex_trust_bundle(args: &[String]) -> Result<CliSimplexTrustOwned
     Ok(out)
 }
 
+fn account_summary(a: &qtn_core::chain_kernel::AccountState) -> Value {
+    json!({
+        "liquidUqtn": a.liquid_uqtn,
+        "lockedBondUqtn": a.locked_bond_uqtn,
+        "delegatedUqtn": a.delegated_uqtn,
+        "unbondingUqtn": a.unbonding_uqtn,
+        "mintedGas": a.minted_gas,
+        "receivedGas": a.received_gas,
+        "txNonce": a.tx_nonce,
+        "keyEpoch": a.key_epoch,
+        "pqLock": a.pq_lock,
+        "isL2Signer": a.is_l2_signer,
+        "credentials": a.credentials.len(),
+    })
+}
+
+fn verify_cli_account_proof(args: &[String], base_url: &str) -> Result<Value, String> {
+    use qtn_core::state_delta::{
+        acct_state_key, decode_acct_value, decode_state_db_entry, DecodedStateEntry,
+    };
+    let expected = get_opt_checked(args, "--id")?
+        .map(|i| parse_account_id(&i))
+        .transpose()?;
+    let raw = if let Some(path) = get_opt_checked(args, "--proof")? {
+        fs::read(&path).map_err(|e| format!("read {path}: {e}"))?
+    } else {
+        let id =
+            expected.ok_or("verify account-proof requires --proof <file> or --id <22-b64url>")?;
+        let (url, accept) = proof_request(format!("{base_url}/chain/account/{id}/proof"), args)?;
+        let response = http_request("GET", &url, None, Some(accept), &[])?;
+        if response.status != 200 {
+            return Err(format!(
+                "proof fetch failed (HTTP {}): {}",
+                response.status,
+                String::from_utf8_lossy(&response.body)
+            ));
+        }
+        response.body
+    };
+    let env: SimplexStateProofCbor = if raw.trim_ascii_start().starts_with(b"{") {
+        let body: Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+        if body["proof_format"] != "qmdb-current-v8" && body.get("simplexHeaderCborHex").is_none() {
+            let pin = resolve_cli_pinned_consensus_digest(args)?;
+            let verified = verify_account_proof_json(&body, expected.as_ref(), pin.as_ref())?;
+            return Ok(json!({
+                "status": if verified.consensus_pk_pinned { "VALID" } else { "UNPINNED" },
+                "accountId": verified.account.account_id.to_string(),
+                "chainId": verified.chain_id,
+                "provenAtHeight": verified.height,
+                "blockTimestampUnixMs": verified.timestamp_unix_ms,
+                "blockStateRootHex": hex::encode(verified.block_state_root),
+                "consensusPkDigestHex": hex::encode(verified.consensus_pk_digest),
+                "consensusKeyPinned": verified.consensus_pk_pinned,
+                "account": account_summary(&verified.account),
+            }));
+        }
+        SimplexStateProofCbor::from_json(&body)?
+    } else {
+        cbor2::from_slice(&raw).map_err(|e| format!("decode SimplexStateProofCbor: {e}"))?
+    };
+    let owned = load_cli_simplex_trust_bundle(args)?;
+    let key = expected
+        .as_ref()
+        .map(acct_state_key)
+        .unwrap_or(*env.state_key);
+    let (value, digest, pinned) = env.verify(
+        &key,
+        &owned.verifier(),
+        verify_qmdb_verifiable_state_proof_cbor,
+    )?;
+    let pinned = pinned && !owned.unpinned_landmarks;
+    // With no requested ID, recover the preimage only from an authenticated ACCT
+    // record and check it against the proven state key. Absence has no preimage.
+    let (id, account) = match (expected, value) {
+        (Some(id), Some(bytes)) => (id, Some(decode_acct_value(&id, &bytes)?)),
+        (None, Some(bytes)) => {
+            let DecodedStateEntry::Account(a) = decode_state_db_entry(&key, &bytes)? else {
+                return Err("ACCOUNT_PROOF_INVALID: expected an ACCT record".into());
+            };
+            (a.account_id, Some(a))
+        }
+        (Some(id), None) => (id, None),
+        (None, None) => return Err("account exclusion proof requires --id".into()),
+    };
+    let header = &env.target_header;
+    Ok(json!({
+        "status": if pinned { "VALID" } else { "UNPINNED" },
+        "accountId": id.to_string(),
+        "chainId": header.chain_id,
+        "provenAtHeight": header.height,
+        "blockTimestampUnixMs": header.timestamp_unix_ms,
+        "blockStateRootHex": hex::encode(*header.block_state_root),
+        "stateRootHex": hex::encode(*header.state_root),
+        "consensusPkDigestHex": hex::encode(digest),
+        "consensusKeyPinned": pinned,
+        "exists": account.is_some(),
+        "account": account.as_ref().map(account_summary),
+    }))
+}
+
 fn preferred_mtc_log_prefix(urls: &[String]) -> Option<&str> {
     urls.iter()
         .find(|u| u.starts_with("https://"))
@@ -1529,7 +1634,7 @@ fn run_mtc_verify_cli(args: &[String], base_url: &str) -> Result<(), String> {
         Some(raw)
     } else if log_prefix_url.starts_with("https://") {
         landmark_discovery_error = Some(format!(
-            "BUILTIN_CLI_HTTP_NO_TLS: discovered HTTPS log prefix '{log_prefix_url}'; pass --checkpoint-file <file> --landmarks-file <file> for offline verification or an http:// --log-prefix"
+            "BUILTIN_CLI_HTTP_NO_TLS: discovered HTTPS log prefix '{log_prefix_url}'. {HTTP_ROUTING_HINT}. Offline verification accepts --checkpoint-file <file> --landmarks-file <file>"
         ));
         None
     } else {
@@ -3192,72 +3297,13 @@ fn run() -> Result<(), String> {
                     run_mtc_verify_cli(&args, &base_url)?;
                 }
                 "account-proof" => {
-                    let bundle: Value = match get_opt(&args, "--proof") {
-                        Some(path) => serde_json::from_slice(
-                            &fs::read(&path).map_err(|e| format!("read {}: {}", path, e))?,
-                        )
-                        .map_err(|e| e.to_string())?,
-                        None => {
-                            let id = get_opt(&args, "--id")
-                                .ok_or("verify account-proof requires --proof <file.json> or --id <22-b64url>")?;
-                            let id = parse_account_id(&id)?;
-                            let r = http_request(
-                                "GET",
-                                &format!("{}/chain/account/{}/proof", base_url, id),
-                                None,
-                                Some("application/json"),
-                                &[],
-                            )?;
-                            if r.status != 200 {
-                                return Err(format!(
-                                    "proof fetch failed (HTTP {}): {}",
-                                    r.status,
-                                    String::from_utf8_lossy(&r.body)
-                                ));
-                            }
-                            serde_json::from_slice(&r.body).map_err(|e| e.to_string())?
-                        }
-                    };
-                    let expected = get_opt_checked(&args, "--id")?
-                        .map(|i| parse_account_id(&i))
-                        .transpose()?;
-                    let pin = resolve_cli_pinned_consensus_digest(&args)?;
-                    let allow_unpinned = has_flag(&args, "--allow-unpinned");
-                    let v = verify_account_proof_json(&bundle, expected.as_ref(), pin.as_ref())?;
-                    let a = &v.account;
-                    let status = if v.consensus_pk_pinned { "VALID" } else { "UNPINNED" };
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&json!({
-                            "status": status,
-                            "accountId": a.account_id.to_string(),
-                            "chainId": v.chain_id,
-                            "provenAtHeight": v.height,
-                            "blockTimestampUnixMs": v.timestamp_unix_ms,
-                            "blockStateRootHex": hex::encode(v.block_state_root),
-                            "consensusPkDigestHex": hex::encode(v.consensus_pk_digest),
-                            "consensusKeyPinned": v.consensus_pk_pinned,
-                            "account": {
-                                "liquidUqtn": a.liquid_uqtn,
-                                "lockedBondUqtn": a.locked_bond_uqtn,
-                                "delegatedUqtn": a.delegated_uqtn,
-                                "unbondingUqtn": a.unbonding_uqtn,
-                                "mintedGas": a.minted_gas,
-                                "receivedGas": a.received_gas,
-                                "txNonce": a.tx_nonce,
-                                "keyEpoch": a.key_epoch,
-                                "pqLock": a.pq_lock,
-                                "isL2Signer": a.is_l2_signer,
-                                "credentials": a.credentials.len(),
-                            },
-                        }))
-                        .unwrap()
-                    );
-                    if !v.consensus_pk_pinned && !allow_unpinned {
+                    let report = verify_cli_account_proof(&args, &base_url)?;
+                    println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                    if report["consensusKeyPinned"] != true && !has_flag(&args, "--allow-unpinned")
+                    {
                         return Err(format!(
-                            "ACCOUNT_PROOF_UNPINNED: consensus key {} is not pinned. Re-run with --consensus-pk-digest {} (or --trusted-pk <file>) after confirming out of band, or pass --allow-unpinned for explicit TOFU.",
-                            hex::encode(v.consensus_pk_digest),
-                            hex::encode(v.consensus_pk_digest),
+                            "ACCOUNT_PROOF_UNPINNED: consensus key {} is not pinned. Re-run with --trusted-pk <file> after confirming out of band, or pass --allow-unpinned for explicit TOFU.",
+                            report["consensusPkDigestHex"],
                         ));
                     }
                 }
@@ -3341,9 +3387,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tsa_and_beacon_fetch_use_the_same_proof_options() {
+    fn account_tsa_and_beacon_fetch_use_the_same_proof_options() {
         let args = ["--cbor", "--known-landmark", "7", "--omit-pks"].map(String::from);
-        for path in ["/pki/tsa/timestamp/00", "/chain/randomness/12"] {
+        for path in [
+            "/chain/account/id/proof",
+            "/pki/tsa/timestamp/00",
+            "/chain/randomness/12",
+        ] {
             let (url, accept) = proof_request(path.into(), &args).unwrap();
             assert_eq!(url, format!("{path}?known_landmark=7&omit_pks=1"));
             assert_eq!(accept, "application/cbor");
@@ -3355,6 +3405,8 @@ mod tests {
         let urls = ["http://dev".into(), "https://public".into()];
         assert_eq!(preferred_mtc_log_prefix(&urls), Some("https://public"));
         assert_eq!(preferred_mtc_log_prefix(&urls[..1]), Some("http://dev"));
+        let guidance = parse_http_url("https://public").unwrap_err();
+        assert!(guidance.contains("--log-prefix http://") && guidance.contains("--url http://"));
         assert!(
             !load_cli_simplex_trust_bundle(&[])
                 .unwrap()
@@ -3386,14 +3438,12 @@ mod tests {
         fs::remove_file(file).unwrap();
     }
 
-    #[test]
-    fn allow_unpinned_tofu_still_rejects_forged_or_empty_stark_landmarks() {
+    fn first_header() -> qtn_core::block::SimplexHeader {
         use qtn_core::block::{SimplexHeader, SIMPLEX_HEADER_VERSION};
-        use qtn_core::light_client::FinalityCheckpointStatement;
         use qtn_core::mtc_plants::MtcSingleLogFrontier;
 
         let empty_frontier = MtcSingleLogFrontier::new(1);
-        let header = SimplexHeader {
+        SimplexHeader {
             version: SIMPLEX_HEADER_VERSION,
             chain_id: DEFAULT_CHAIN_ID.to_string(),
             epoch: 0,
@@ -3421,8 +3471,178 @@ mod tests {
             latest_strong_beacon: [0xDD; 32].into(),
             latest_strong_beacon_round: 0,
             settled_strong_beacon: None,
+        }
+    }
+
+    #[test]
+    fn verify_account_proof_offline_authenticates_all_simplex_tiers() {
+        use qtn_core::committee::{
+            encode_commonware_varint_u64, qtn_mldsa65_namespaced_payload,
+            QTN_COMMONWARE_MLDSA65_CTX, QTN_SIMPLEX_BASE_NAMESPACE,
         };
-        let post_root = header.post_header_log_root(&empty_frontier).unwrap();
+        use qtn_core::light_client::{test_stark_landmark, SimplexProofAuthCbor};
+        use qtn_core::state_delta::acct_state_key;
+
+        // Real one-account vector from storage_engine::tests::portable_qmdb_matches_native_across_graft_boundaries.
+        let id = AccountId::from_u128(1 << 80);
+        let mut header = first_header();
+        let root: [u8; 32] =
+            hex::decode("9f1a27c39099cfda522cb5fd16e293922edc42ae9304c6a09d0be32fb121e0c2")
+                .unwrap()
+                .try_into()
+                .unwrap();
+        header.state_root = root.into();
+        let proof = hex::decode(concat!(
+            "a169496e636c7573696f6ea201581d02a5015000000000000100000000000000",
+            "000000040105070a182a0b050258c6020c000000000000000000000000000000",
+            "000000000000000000000000000000000400028475d2c425784e24901ff9087b",
+            "a0cba593cfab173db627c3fdc2b0fc5254aa44f85121f2cb81025823a232d446",
+            "d446b8a6dd33b386e4daf13a509564fa75a11b00012c50785a40875293a2bbac",
+            "e907621c10bbc81775e43e53c485cd4100543c28159a4a5c463546fb19bf5e86",
+            "f6a3d5895f3a8d6ec7a0708eef94ecea0fb4604e8e52f2fa635111828e77bc88",
+            "fd38933ec749323a7c356734f2dee17035af5aefd1"
+        ))
+        .unwrap();
+        let mut env = SimplexStateProofCbor {
+            state_key: acct_state_key(&id).into(),
+            verifiable_proof_cbor: proof.into(),
+            target_header: header.clone(),
+            auth: SimplexProofAuthCbor::Landmark {
+                landmark_id: 1,
+                landmark_tree_size: 1,
+                inclusion_proof: vec![].into(),
+            },
+        };
+        let dir = std::env::temp_dir().join(format!("qtn-account-proof-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("proof");
+        let landmarks = dir.join("landmarks.cbor");
+        let roster = dir.join("validators.json");
+        let verify = |extra: &[&str]| {
+            let mut args = vec!["--proof".to_owned(), file.display().to_string()];
+            args.extend(extra.iter().map(|s| s.to_string()));
+            verify_cli_account_proof(&args, "")
+        };
+        let check = |report: Value| {
+            assert_eq!(report["status"], "VALID");
+            assert_eq!(report["accountId"], id.to_string());
+            assert_eq!(report["account"]["liquidUqtn"], 42);
+            assert_eq!(report["account"]["txNonce"], 7);
+            assert_eq!(report["exists"], true);
+        };
+        let (lm, pin) = test_stark_landmark(&header);
+        let anchor = verify_l1_landmark_record(&lm, None, Some(&pin)).unwrap();
+        let pin = hex::encode(pin);
+        fs::write(&landmarks, cbor2::to_canonical_vec(&vec![anchor]).unwrap()).unwrap();
+        let compact = cbor2::to_canonical_vec(&env).unwrap();
+        assert!(compact.len() < 1024);
+        fs::write(&file, compact).unwrap();
+        assert!(verify(&[]).is_err());
+        check(verify(&["--landmarks", landmarks.to_str().unwrap()]).unwrap());
+
+        // Exercise the gateway request and binary response through the same CLI entry point.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let response = fs::read(&file).unwrap();
+        let server = std::thread::spawn(move || {
+            use std::io::{BufRead, BufReader};
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = BufReader::new(&socket).lines().map(Result::unwrap);
+            assert_eq!(
+                request.next().unwrap(),
+                format!("GET /chain/account/{id}/proof?known_landmark=1&omit_pks=1 HTTP/1.1")
+            );
+            let headers: Vec<_> = request.take_while(|s| !s.is_empty()).collect();
+            assert!(headers.iter().any(|s| s == "Accept: application/cbor"));
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/cbor\r\nContent-Length: {}\r\n\r\n",
+                response.len()
+            )
+            .unwrap();
+            socket.write_all(&response).unwrap();
+        });
+        let args = [
+            "--id",
+            &id.to_string(),
+            "--known-landmark",
+            "1",
+            "--omit-pks",
+            "--cbor",
+            "--landmarks",
+            landmarks.to_str().unwrap(),
+        ]
+        .map(String::from);
+        check(verify_cli_account_proof(&args, &url).unwrap());
+        server.join().unwrap();
+
+        env.auth = SimplexProofAuthCbor::Stark {
+            landmark: Box::new(lm),
+            inclusion_proof: vec![].into(),
+        };
+        fs::write(&file, cbor2::to_canonical_vec(&env).unwrap()).unwrap();
+        check(verify(&["--id", &id.to_string(), "--wots-root", &pin]).unwrap());
+        assert!(verify(&["--allow-unpinned", "--wots-root", &"00".repeat(32)]).is_err());
+
+        let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&[0x76; 32]);
+        let pk = pk.into_bytes();
+        let digest = compute_simplex_validator_set_digest(&[pk]);
+        let mut subject = vec![];
+        for n in [header.epoch, header.view, header.parent_view] {
+            encode_commonware_varint_u64(n, &mut subject);
+        }
+        subject.extend_from_slice(&header.simplex_digest());
+        let ns = [QTN_SIMPLEX_BASE_NAMESPACE, b"_FINALIZE"].concat();
+        let payload = qtn_mldsa65_namespaced_payload(&ns, &subject);
+        let signature = sk.try_sign(&payload, QTN_COMMONWARE_MLDSA65_CTX).unwrap();
+        env.auth = SimplexProofAuthCbor::Mldsa65 {
+            validator_set_digest: digest.into(),
+            validator_pks: vec![pk.to_vec().into()],
+            ancestry_proof: None,
+            signatures: vec![(0, signature.to_vec().into())],
+        };
+        let body = json!({
+            "proof_format": "qmdb-current-v8",
+            "simplexHeaderCborHex": hex::encode(cbor2::to_canonical_vec(&header).unwrap()),
+            "simplexAuthCborHex": hex::encode(cbor2::to_canonical_vec(&env.auth).unwrap()),
+            "state_root_hex": hex::encode(root),
+            "state_key_hex": hex::encode(*env.state_key),
+            "anchor_height": 1,
+            "verifiable_proof_cbor_hex": hex::encode(&env.verifiable_proof_cbor),
+            "accountId": "forged", "exists": false, "account": {"liquidUqtn": 123456},
+        });
+        fs::write(&file, body.to_string()).unwrap();
+        assert_eq!(verify(&[]).unwrap_err(), "SIMPLEX_PROOF_UNPINNED");
+        assert_eq!(verify(&["--allow-unpinned"]).unwrap()["status"], "UNPINNED");
+        check(verify(&["--validator-set-digest", &hex::encode(digest)]).unwrap());
+        assert!(verify(&[
+            "--allow-unpinned",
+            "--id",
+            &AccountId::from_u128(1 << 81).to_string()
+        ])
+        .is_err());
+        if let SimplexProofAuthCbor::Mldsa65 { validator_pks, .. } = &mut env.auth {
+            validator_pks.clear();
+        }
+        let args = ["--trusted-pk", roster.to_str().unwrap()];
+        fs::write(
+            &roster,
+            json!({"validator_public_keys_hex":[hex::encode(pk)]}).to_string(),
+        )
+        .unwrap();
+        fs::write(&file, cbor2::to_canonical_vec(&env).unwrap()).unwrap();
+        check(verify(&args).unwrap());
+        env.verifiable_proof_cbor[30] ^= 1;
+        fs::write(&file, cbor2::to_canonical_vec(&env).unwrap()).unwrap();
+        assert_eq!(verify(&args).unwrap_err(), "QMDB_ROOT_MISMATCH");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn allow_unpinned_tofu_still_rejects_forged_or_empty_stark_landmarks() {
+        use qtn_core::light_client::FinalityCheckpointStatement;
+        let header = first_header();
+        let post_root = header.header_leaf_hash();
         let forged_record = L1LandmarkRecord {
             landmark_id: 1,
             epoch: 0,

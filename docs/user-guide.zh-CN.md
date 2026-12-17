@@ -343,7 +343,7 @@ curl -s http://127.0.0.1:18880/pki/root-crl.pem -o root-crl.pem
 
 `mtc-verify` 加 `--save-evidence proof.json` 可导出本张证书的验证材料。离线时使用相同证书、CA 和镜像公钥，改传 `--evidence proof.json`，撤销状态过期须更新。Track B 默认日志号为 32769。自定义链用本地 MPK 离线加密时须指定 `--chain-id`。签名节点的 `--issuer-jobs` 和 `tx replenish-vetkd` 步骤见[操作说明](threshold-protocol-21.zh-CN.md#issuer-driver)。
 
-> **C2SP 检查点与扩展 Profile 说明**：QTN 在 `/mtc/{track}/{log_no}/*` 下对外提供标准 `c2sp.org/signed-note` 检查点（`<origin>\n<size>\n<base64_root>\n\n— <signer_name> <base64(key_id_4B || timestamp_u64_be || sig)>`）与高度 8（`8,192 B`）`C2SP tlog-tiles` 静态瓦片，MTC CA 共签与独立镜像共签统一采用 C2SP **`0x06` `ML-DSA-44`（`2,420 B` 签名）**（绑定 `0x06` 公钥哈希 4 字节 `key_id` 与镜像独立见证时间戳，对齐 `c2sp.org/mtc-tlog` 与 Chrome CQRP，`MT-08`），使用 QTN PEN `56555`（CA ID `56555.<track>`，日志 `56555.<track>.0.<log_no>`，以及 C2SP 日志前缀扩展 OID `1.3.6.1.4.1.64829.2.2` 的 ASN.1 `SEQUENCE OF IA5String` 编码），而传统 X.509 CA 密钥与账户凭证保持 NIST Level 3 `ML-DSA-65`。`qtn-cli verify mtc` 与 `qtn-cli mtc-verify` 默认强制要求本地钉住 `--ca` 与 `--cosigners`（同时支持 `--checkpoint-file` / `--landmarks-file` / `--revocation-status` 纯离线验签；仅做无锚结构检查需显式传入 `--allow-unpinned`）。同理，`qtn-cli beacon verify`、`beacon verify-tsa` 与 `verify account-proof` / `timestamp-token` 在未传入 `--consensus-pk-digest` / `--validator-set-digest` / `--trusted-pk`（或显式 `--allow-unpinned`）时默认输出 `"status": "UNPINNED"` 并返回非零退出码。
+> **C2SP 检查点与扩展 Profile 说明**：QTN 在 `/mtc/{track}/{log_no}/*` 下对外提供标准 `c2sp.org/signed-note` 检查点（`<origin>\n<size>\n<base64_root>\n\n— <signer_name> <base64(key_id_4B || timestamp_u64_be || sig)>`）与高度 8（`8,192 B`）`C2SP tlog-tiles` 静态瓦片，MTC CA 共签与独立镜像共签统一采用 C2SP **`0x06` `ML-DSA-44`（`2,420 B` 签名）**（绑定 `0x06` 公钥哈希 4 字节 `key_id` 与镜像独立见证时间戳，对齐 `c2sp.org/mtc-tlog` 与 Chrome CQRP，`MT-08`），使用 QTN PEN `56555`（CA ID `56555.<track>`，日志 `56555.<track>.0.<log_no>`，以及 C2SP 日志前缀扩展 OID `1.3.6.1.4.1.64829.2.2` 的 ASN.1 `SEQUENCE OF IA5String` 编码），而传统 X.509 CA 密钥与账户凭证保持 NIST Level 3 `ML-DSA-65`。`qtn-cli verify mtc` 与 `qtn-cli mtc-verify` 默认强制要求本地钉住 `--ca` 与 `--cosigners`（同时支持 `--checkpoint-file` / `--landmarks-file` / `--revocation-status` 纯离线验签；仅做无锚结构检查需显式传入 `--allow-unpinned`）。信标、时间戳和账户证明默认要求提供相应的信任锚，见第 5.4 节。
 
 多机验证者可按轨道配置 [检查点信任文件](merkle-tree-certificates.zh-CN.md)（`--mtc-trust`）。`mtc-verify` 优先发现 HTTPS 地址。内置客户端不提供 TLS，可使用离线证据，或显式指定受控环境中的 HTTP 地址。信标和 TSA 的 CBOR 验证默认拒绝未固定的信任锚（`SIMPLEX_PROOF_UNPINNED`）。`--allow-unpinned` 仅用于诊断。
 
@@ -398,15 +398,26 @@ sleep 3
 
 ### 5.4 轻客户端账户证明
 
-`GET /chain/account/{id}/proof` 返回账户的规范 CBOR、其在 `QTN-STATE-V8|ACCT|` 下的 `V8StateProof` 包含证明、最新区块头字段（`stateRootHex`、`blockMmbRootHex`、`ctMmbRootHex`）、`BlockFinality` 终局签名与共识公钥。`qtn-cli` 会依次校验：账户叶子编码 → `V8` 状态树路径至 `state_root` → 重算 `QTN-BLOCK-STATE-ROOT-V8` → `43-of-64` 签名。
+`qtn-cli verify account-proof` 自动识别单机 JSON、多节点 JSON 和二进制 CBOR。用 `--id` 从网关获取证明，或用 `--proof` 读取本地文件。离线时也可以指定 `--id`，以核对证明所属的账户。验证账户不存在时必须提供 `--id`，成功后返回 `exists: false` 和 `account: null`。
+
+单机网关返回 `V8StateProof`。CLI 核对账户记录和状态树路径，重算区块状态根，再验证终局签名。请从创世文件等可信渠道独立取得共识公钥摘要。账户在最近区块之后发生变化时，网关返回 HTTP 409，可稍后重试。
 
 ```bash
-# 首次使用：从可信渠道（创世文件 / 运营方公告）取得共识公钥摘要并钉住
-PK_DIGEST=$(curl -s http://127.0.0.1:18880/chain/status | python3 -c 'import json,sys; print(json.load(sys.stdin)["consensusPkDigestHex"])')
 ./target/release/qtn-cli verify account-proof --id "$ALICE_ID" --consensus-pk-digest "$PK_DIGEST"
 ```
 
-未传 `--consensus-pk-digest` 时，公钥来自同一节点（首次使用信任），CLI 会给出警告。若账户在最新区块之后又发生变化，接口返回 `409`，稍后重试即可。
+多节点网关返回 QMDB 证明。CLI 先验证 Simplex 区块头，再对照其中的状态根验证账户键。余额和凭证数量来自已验证的账户记录，忽略 JSON 外层展示字段。
+
+```bash
+# 从网关获取 CBOR，使用本地已核验的验证者列表验证 ML-DSA 终局签名
+./target/release/qtn-cli verify account-proof --id "$ALICE_ID" --cbor --omit-pks --trusted-pk validators.json
+# 请求已缓存地标覆盖的证明
+./target/release/qtn-cli verify account-proof --id "$ALICE_ID" --known-landmark 7 --landmarks anchors.cbor --trusted-pk validators.json --wots-root "$WOTS_ROOT"
+# 离线验证内嵌 STARK 的证明
+./target/release/qtn-cli verify account-proof --proof account.cbor --id "$ALICE_ID" --wots-root "$WOTS_ROOT"
+```
+
+网关会根据可用地标选择终局证明。`--landmarks` 可读取已独立核验的锚点或待验证的地标记录。`--wots-root` 指定绑定验证者数量的 32 字节信任锚。缺少所需信任锚时默认以非零状态退出。仅在诊断时使用 `--allow-unpinned`，未钉定的结果显示为 `UNPINNED`。显式指定的信任锚不匹配仍会失败。
 
 ---
 

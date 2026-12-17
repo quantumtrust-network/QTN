@@ -64,7 +64,7 @@ use crate::identity::{
 use crate::block::FinalizedPublicBlock;
 use crate::mtc_plants::tiled_log::{
     format_c2sp_entry_bundle_path, MtcCheckpoint, MtcDualTrackTiledStore, MtcLandmarkBundle,
-    MtcSingleLogFrontier, MTC_TILE_WIDTH,
+    MtcSingleLogFrontier, MIRROR_MAX_CLOCK_SKEW_SECS, MTC_TILE_WIDTH,
 };
 use crate::mtc_plants::{
     assemble_landmark_relative_mtc_x509_der, assemble_standalone_mtc_x509_der,
@@ -153,7 +153,6 @@ const MAX_MIRROR_RPC_BODY_BYTES: usize = 16 * 1024;
 const MAX_MIRROR_UPSTREAM_BODY_BYTES: usize = 1024 * 1024;
 const MIRROR_HTTP_DEADLINE: Duration = Duration::from_secs(10);
 const MAX_MIRROR_CONCURRENT_CONNS: usize = 16;
-const MIRROR_MAX_CLOCK_SKEW_SECS: u64 = 300;
 const MIRROR_NONCE_REPLAY_CACHE_CAP: usize = 256;
 const GATEWAY_WAL_COMPACT_INTERVAL: u32 = 64;
 const GATEWAY_WAL_FRAME_MAGIC: [u8; 4] = *b"GWL1";
@@ -1144,6 +1143,40 @@ pub struct MtcHttpMirrorCosignerClient {
     vault_path: Option<PathBuf>,
 }
 
+#[test]
+fn mtc_isolated_mirror_vault_round_trip() {
+    let dir = std::env::temp_dir().join(format!("qtn-mtc-vault-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let open = || {
+        MtcHttpMirrorCosignerClient::load_or_generate_isolated(
+            Some(dir.join("vault.cbor")),
+            TrustAnchorId::from_arcs(&[32_473, 1]).unwrap(),
+            "mirror-org",
+            QTN_DEFAULT_PEN,
+        )
+        .unwrap()
+    };
+    let mut client = open();
+    let pk = ml_dsa_44::PublicKey::try_from_bytes(client.pk_bytes).unwrap();
+    client.verified_frontiers.insert(
+        (MtcCaTrack::TrackAPublicWebPki, 1),
+        MtcSingleLogFrontier::new(1),
+    );
+    client.persist_vault().unwrap();
+    let restored = open();
+    assert_eq!(
+        restored.trusted_cosigner_key(),
+        client.trusted_cosigner_key()
+    );
+    assert_eq!(restored.verified_frontiers, client.verified_frontiers);
+    let signature = restored
+        .signing_key
+        .try_sign(b"vault round trip", b"")
+        .unwrap();
+    assert!(pk.verify(b"vault round trip", &signature, b""));
+    fs::remove_dir_all(dir).unwrap();
+}
+
 impl MtcHttpMirrorCosignerClient {
     pub fn from_seed(
         seed: &[u8; 32],
@@ -1277,15 +1310,18 @@ impl MtcHttpMirrorCosignerClient {
                 peaks: f.peaks.to_vec(),
             })
             .collect();
-        let vault = PersistedMirrorVaultCbor {
+        let raw_sk = zeroize::Zeroizing::new(self.signing_key.as_ref().clone().into_bytes());
+        let mut vault = PersistedMirrorVaultCbor {
             schema_version: STORAGE_SCHEMA_VERSION,
             cosigner_id: self.cosigner_id.clone(),
             operator_org: self.operator_org.clone(),
             pk_bytes: ByteArray::new(self.pk_bytes),
-            sk_bytes: ByteBuf::from((*self.signing_key).clone().into_bytes().to_vec()),
+            sk_bytes: ByteBuf::from(raw_sk.to_vec()),
             frontiers,
         };
-        save_cbor_atomic(vp, &vault, true)
+        let result = save_cbor_atomic(vp, &vault, true);
+        vault.sk_bytes.as_mut().zeroize();
+        result
     }
 
     pub fn trusted_cosigner_key(&self) -> TrustedCosignerKey {
@@ -1507,6 +1543,7 @@ fn audit_upstream_mtc_log_without_lock(
     if cp.ca_id != ca_id || cp.log_number != log_no || cp.timestamp_unix == 0 {
         return Err("MIRROR_CHECKPOINT_ORIGIN_OR_TIMESTAMP_MISMATCH".into());
     }
+    cp.validate_covering_ranges()?;
     if witness_now_unix.abs_diff(cp.timestamp_unix) > MIRROR_MAX_CLOCK_SKEW_SECS {
         return Err(format!(
             "MIRROR_CHECKPOINT_CLOCK_SKEW_EXCEEDED: witness={witness_now_unix}, ca={}",

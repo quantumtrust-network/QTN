@@ -47,6 +47,8 @@ pub const MTC_TILE_WIDTH: usize = 1 << MTC_TILE_HEIGHT;
 /// Exact byte size of one full immutable hash tile (`256 * 32 = 8,192 B`).
 pub const MTC_FULL_TILE_BYTES: usize = MTC_TILE_WIDTH * 32;
 
+pub(crate) const MIRROR_MAX_CLOCK_SKEW_SECS: u64 = 300;
+
 const MAX_LRU_HASH_TILES: usize = 128; // 128 * 8 KiB = 1 MiB
 const MAX_LRU_ENTRY_TILES: usize = 16; // ~1 MiB
 const WAL_FRAME_MAGIC: [u8; 4] = *b"MTC2";
@@ -262,9 +264,20 @@ pub struct MtcCheckpoint {
 }
 
 impl MtcCheckpoint {
-    /// Verify the full-tree subject using locally configured keys only. Witnesses
-    /// sign their own observation time. Locally minted bundles without note
-    /// metadata use the common checkpoint timestamp for every signer.
+    pub(crate) fn validate_covering_ranges(&self) -> Result<(), String> {
+        let expected = find_covering_subtrees(self.prev_tree_size, self.tree_size)?;
+        let actual = (
+            (self.left_covering.start, self.left_covering.end),
+            (self.right_covering.start, self.right_covering.end),
+        );
+        if actual != expected {
+            return Err("CORRUPT_CHECKPOINT_COVERING_SUBTREE_BOUNDS".into());
+        }
+        Ok(())
+    }
+
+    /// Each nonempty covering subtree needs its own quorum over timestamp zero,
+    /// even when its range coincides with the timestamped full-tree checkpoint.
     pub fn verify_quorum(&self, ctx: &MtcVerifierContext) -> Result<(), String> {
         if self.ca_id != ctx.ca_id
             || !ctx.track.allows_log_number(self.log_number)
@@ -273,56 +286,90 @@ impl MtcCheckpoint {
         {
             return Err("LANDMARK_CHECKPOINT_TRUST_MISMATCH".into());
         }
+        self.validate_covering_ranges()?;
         let log_id = self.ca_id.issuance_log_id(self.log_number)?;
         let origin = log_id.to_mtc_origin_string()?;
-        let mut ca = false;
-        let mut orgs = std::collections::BTreeSet::new();
-        for sig in &self.checkpoint_signatures {
-            let Some(key) = ctx.prepared_cosigner(sig.cosigner_id.as_bytes()) else {
-                continue;
-            };
-            let ts = if self.checkpoint_note_meta.is_empty() {
-                self.timestamp_unix
-            } else {
-                let Some(meta) = self
-                    .checkpoint_note_meta
-                    .iter()
-                    .find(|m| m.cosigner_id == sig.cosigner_id)
-                else {
-                    continue;
-                };
-                if *meta.key_id != key.kid
-                    || meta.timestamp_unix == 0
-                    || (key.key.is_ca_cosigner && meta.timestamp_unix != self.timestamp_unix)
-                {
-                    continue;
-                }
-                meta.timestamp_unix
-            };
-            let target = CosignedSubtree {
-                cosigner_id: sig.cosigner_id.clone(),
-                timestamp: ts,
-                log_id: log_id.clone(),
-                start: 0,
-                end: self.tree_size,
-                subtree_hash: *self.root_hash,
-            };
-            if key.verify(&target, &origin, &sig.signature) {
-                if key.key.is_ca_cosigner {
-                    ca = true;
-                } else {
-                    orgs.insert(key.key.operator_org_id.as_str());
-                }
-            }
-        }
         let minimum = match ctx.track {
             MtcCaTrack::TrackAPublicWebPki => 2,
             MtcCaTrack::TrackBSovereignAgent => 1,
-        };
-        if !ca || orgs.len() < minimum.max(ctx.policy.min_independent_mirror_orgs) {
-            return Err("LANDMARK_CHECKPOINT_MISSING_REQUIRED_COSIGNER_QUORUM".into());
         }
-        Ok(())
+        .max(ctx.policy.min_independent_mirror_orgs);
+
+        let verify_subtree_quorum = |sigs: &[MtcCosignature],
+                                     sub: AlignedSubtreeDigest,
+                                     use_note_ts: bool|
+         -> Result<(), String> {
+            if sub.start == sub.end {
+                return if sigs.is_empty() && *sub.subtree_hash == EMPTY_TREE_SHA256 {
+                    Ok(())
+                } else {
+                    Err("CORRUPT_EMPTY_CHECKPOINT_COVERING_SUBTREE".into())
+                };
+            }
+            if !sigs.is_sorted_by(|a, b| {
+                super::compare_cosigner_ids(a.cosigner_id.as_bytes(), b.cosigner_id.as_bytes())
+                    .is_lt()
+            }) {
+                return Err("CHECKPOINT_COSIGNER_IDS_NOT_STRICTLY_INCREASING".into());
+            }
+            let mut ca = false;
+            let mut orgs = std::collections::BTreeSet::new();
+            for sig in sigs {
+                let Some(key) = ctx.prepared_cosigner(sig.cosigner_id.as_bytes()) else {
+                    continue;
+                };
+                let timestamp = if !use_note_ts {
+                    0
+                } else if self.checkpoint_note_meta.is_empty() {
+                    self.timestamp_unix
+                } else {
+                    let meta = self
+                        .checkpoint_note_meta
+                        .iter()
+                        .find(|m| m.cosigner_id == sig.cosigner_id)
+                        .ok_or("MISSING_CHECKPOINT_NOTE_KEY_ID_META")?;
+                    if *meta.key_id != key.kid
+                        || meta.timestamp_unix == 0
+                        || (key.key.is_ca_cosigner && meta.timestamp_unix != self.timestamp_unix)
+                        || meta.timestamp_unix.abs_diff(self.timestamp_unix)
+                            > MIRROR_MAX_CLOCK_SKEW_SECS
+                    {
+                        return Err("INVALID_CHECKPOINT_NOTE_META".into());
+                    }
+                    meta.timestamp_unix
+                };
+                let target = CosignedSubtree {
+                    cosigner_id: sig.cosigner_id.clone(),
+                    timestamp,
+                    log_id: log_id.clone(),
+                    start: sub.start,
+                    end: sub.end,
+                    subtree_hash: *sub.subtree_hash,
+                };
+                if key.verify(&target, &origin, &sig.signature) {
+                    if key.key.is_ca_cosigner {
+                        ca = true;
+                    } else {
+                        orgs.insert(key.key.operator_org_id.as_str());
+                    }
+                }
+            }
+            if !ca || orgs.len() < minimum {
+                return Err("LANDMARK_CHECKPOINT_MISSING_REQUIRED_COSIGNER_QUORUM".into());
+            }
+            Ok(())
+        };
+        verify_subtree_quorum(
+            &self.checkpoint_signatures,
+            AlignedSubtreeDigest {
+                start: 0,
+                end: self.tree_size,
+                subtree_hash: self.root_hash,
+            },
+            true,
+        )?;
+        verify_subtree_quorum(&self.left_subtree_signatures, self.left_covering, false)?;
+        verify_subtree_quorum(&self.right_subtree_signatures, self.right_covering, false)
     }
 
     /// Records the PK-bound 4-byte `c2sp.org/signed-note` key ID and witness timestamp for a cosigner (`MT-08`).
@@ -1280,10 +1327,8 @@ impl MtcTiledIssuanceLog {
             if !ct_eq_bytes(&*cp.root_hash, &expected_root) {
                 return Err("CORRUPT_CHECKPOINT_ROOT_HASH_MISMATCH".into());
             }
+            cp.validate_covering_ranges()?;
             for sub in [cp.left_covering, cp.right_covering] {
-                if sub.start > sub.end || sub.end > cp.tree_size {
-                    return Err("CORRUPT_CHECKPOINT_COVERING_SUBTREE_BOUNDS".into());
-                }
                 if sub.start < sub.end {
                     let expected = self.subtree_hash(sub.start, sub.end)?;
                     if !ct_eq_bytes(&expected, &*sub.subtree_hash) {
@@ -4723,6 +4768,164 @@ impl L1HeaderTiledLog {
 mod frontier_tests {
     use super::*;
     use crate::mtc_plants::TbsCertLogEntryParams;
+
+    #[test]
+    fn mtc_checkpoint_binds_both_coverings_and_witness_times() {
+        use crate::mtc_plants::{
+            build_unsigned_mtc_ca_certificate_der, sign_cosigned_subtree_mldsa44,
+            MtcCaCertificateParams, MtcCosignerPolicy, TrustedCosignerKey, MTC_MIN_SERIAL,
+        };
+        use fips204::{
+            ml_dsa_44,
+            traits::{KeyGen, SerDes},
+        };
+
+        let now = 1_780_000_000;
+        let track = MtcCaTrack::TrackAPublicWebPki;
+        let ca = track.ca_id(QTN_DEFAULT_PEN);
+        let ids = [
+            ca.clone(),
+            TrustAnchorId::from_arcs(&[32_473, 1]).unwrap(),
+            TrustAnchorId::from_arcs(&[44_123, 2]).unwrap(),
+        ];
+        let keys = [1, 2, 3].map(|seed| ml_dsa_44::KG::keygen_from_seed(&[seed; 32]));
+        let alg = MtcCosignerSigAlg::MlDsa44;
+        let der = build_unsigned_mtc_ca_certificate_der(&MtcCaCertificateParams {
+            ca_id: ca.clone(),
+            cosigner_alg: alg,
+            cosigner_public_key: keys[0].0.clone().into_bytes().to_vec(),
+            serial_number: 1,
+            not_before_unix: now - 500,
+            not_after_unix: now + 86_400,
+            min_serial: MTC_MIN_SERIAL,
+            max_serial: (2 << 48) - 1,
+        })
+        .unwrap();
+        let mirrors = (1..=2)
+            .map(|i| TrustedCosignerKey {
+                cosigner_id: ids[i].clone(),
+                operator_org_id: format!("org-{i}"),
+                is_ca_cosigner: false,
+                sig_alg: alg,
+                public_key_bytes: keys[i].0.clone().into_bytes().to_vec(),
+            })
+            .collect();
+        let trust = MtcVerifierContext::from_ca_certificate_der(
+            &der,
+            track,
+            MtcCosignerPolicy::track_a_cqrp(),
+            track.default_max_lifetime_secs(),
+            mirrors,
+            vec![],
+            vec![],
+        )
+        .unwrap();
+        let mut log = MtcTiledIssuanceLog::new(ca, track, 1, None).unwrap();
+        log.append_entries(&[(); 3].map(|_| MtcLogEntry::null_entry()))
+            .unwrap();
+        let sign = |sub: &CosignedSubtree| {
+            ids.iter()
+                .zip(&keys)
+                .map(|(id, (_, sk))| {
+                    let subject = CosignedSubtree {
+                        cosigner_id: id.clone(),
+                        ..sub.clone()
+                    };
+                    Ok(MtcCosignature {
+                        cosigner_id: id.clone(),
+                        signature: sign_cosigned_subtree_mldsa44(sk, &subject)?.into(),
+                    })
+                })
+                .collect::<Result<Vec<_>, String>>()
+        };
+        let cp = log.mint_checkpoint(now, sign).unwrap();
+        assert!(cp.right_covering.start < cp.right_covering.end);
+        log.install_checkpoint(cp.clone(), now, &trust).unwrap();
+        let reject = |log: &mut MtcTiledIssuanceLog, bad: MtcCheckpoint| {
+            assert!(bad.verify_quorum(&trust).is_err());
+            let prev = log.latest_checkpoint.clone();
+            assert!(log.install_checkpoint(bad, now, &trust).is_err());
+            assert_eq!(log.latest_checkpoint, prev);
+        };
+        let mut bad = cp.clone();
+        bad.left_subtree_signatures
+            .retain(|s| s.cosigner_id != ids[2]);
+        reject(&mut log, bad);
+        let mut bad = cp.clone();
+        bad.left_subtree_signatures[0].signature[0] ^= 1;
+        reject(&mut log, bad);
+        let mut bad = cp.clone();
+        bad.right_subtree_signatures.clear();
+        reject(&mut log, bad);
+        let mut bad = cp.clone();
+        bad.left_covering = AlignedSubtreeDigest {
+            start: 0,
+            end: 0,
+            subtree_hash: EMPTY_TREE_SHA256.into(),
+        };
+        bad.right_covering = bad.left_covering;
+        bad.left_subtree_signatures.clear();
+        bad.right_subtree_signatures.clear();
+        assert!(log.persist_local_checkpoint(bad.clone(), now).is_err());
+        reject(&mut log, bad);
+        let mut bad = cp.clone();
+        bad.prev_tree_size = bad.tree_size + 1;
+        reject(&mut log, bad);
+        for group in 0..3 {
+            let mut bad = cp.clone();
+            let sigs = match group {
+                0 => &mut bad.checkpoint_signatures,
+                1 => &mut bad.left_subtree_signatures,
+                _ => &mut bad.right_subtree_signatures,
+            };
+            sigs.swap(0, 1);
+            reject(&mut log, bad);
+        }
+        let mut bad = cp.clone();
+        bad.checkpoint_signatures
+            .push(bad.checkpoint_signatures.last().unwrap().clone());
+        reject(&mut log, bad);
+
+        for ts in [now - 300, now + 300, now - 301, now + 301, 1] {
+            let mut witnessed = cp.clone();
+            for (i, id) in ids.iter().enumerate() {
+                let key = trust.trusted_cosigner(id.as_bytes()).unwrap();
+                witnessed
+                    .record_cosigner_note_meta(
+                        id.clone(),
+                        alg,
+                        &key.public_key_bytes,
+                        if i == 2 { ts } else { now },
+                    )
+                    .unwrap();
+            }
+            let subject = CosignedSubtree {
+                cosigner_id: ids[2].clone(),
+                timestamp: ts,
+                log_id: cp.ca_id.issuance_log_id(1).unwrap(),
+                start: 0,
+                end: cp.tree_size,
+                subtree_hash: *cp.root_hash,
+            };
+            witnessed
+                .checkpoint_signatures
+                .iter_mut()
+                .find(|s| s.cosigner_id == ids[2])
+                .unwrap()
+                .signature = sign_cosigned_subtree_mldsa44(&keys[2].1, &subject)
+                .unwrap()
+                .into();
+            if now.abs_diff(ts) == 300 {
+                log.install_checkpoint(witnessed, now, &trust).unwrap();
+            } else {
+                reject(&mut log, witnessed);
+            }
+        }
+        let mut unchanged = log.mint_checkpoint(now, sign).unwrap();
+        unchanged.verify_quorum(&trust).unwrap();
+        unchanged.right_subtree_signatures = cp.right_subtree_signatures;
+        reject(&mut log, unchanged);
+    }
 
     #[test]
     fn mtc_sealed_header_hint_restores_upper_tiles_and_rejects_torn_data() {

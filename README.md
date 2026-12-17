@@ -58,6 +58,8 @@ cargo build --release --workspace --bins
 ./target/release/qtn-cli verify account-proof --id <ACCOUNT_ID>  # use accountId printed above
 ```
 
+The local example exits with `UNPINNED` until you supply a trust anchor. Multi-host account proofs support JSON and CBOR. See [the user guide](docs/user-guide.md#54-light-client-account-proofs) for validator rosters, WOTS roots and cached landmarks.
+
 Optional Profile P2 MPC self-test, reproducible lattice/STARK security audit, and end-to-end ACME v2 & OpenSSL 4.1+ verification (`pip install "cryptography>=50.0"`):
 
 ```bash

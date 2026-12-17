@@ -133,6 +133,8 @@ QuantumTrust 的外科手术式方案精准划定了边界：
 
 账户、证书和任意状态键的 QMDB 证明也支持这三层终局认证。客户端可使用 `Accept: application/cbor`、`known_landmark` 和 `omit_pks=1`。先认证区块头，再针对其中的状态根验证目标键的存在或缺失。证明总长还包括 QMDB 路径和值。跨 Epoch 的祖先证明使用直签后继区块所属 Epoch 的验证者集合，允许视图号重置，要求高度和时间戳严格递增。
 
+`qtn-cli verify account-proof` 可离线验证三类证明，核心库的 `verify_qmdb_verifiable_state_proof_cbor` 支持包含与排除证明。切换 Epoch 后，若尚无当前验证者集合直接认证的后继区块，节点可回退到覆盖目标高度的 STARK 地标或由当前集合签发的地标证书。
+
 ---
 
 ### 3.4 冷热分层存储与“永不死锁”的历史追块

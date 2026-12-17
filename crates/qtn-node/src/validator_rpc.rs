@@ -834,19 +834,25 @@ fn build_simplex_header_and_auth(
     // JSON clients use the ML-DSA roster. After a STARK upgrade and hot pruning,
     // any already-committed self-certified hot header in the active epoch proves the historical leaf
     // without racing uncommitted mid-batch descendants.
-    if (archive.is_some() && target_header.epoch < active_epoch)
+    if target_header.epoch < active_epoch
         || (info.encoded_certificate.is_empty()
             && covering_lm.as_ref().is_some_and(|(lm, _, _)| {
                 matches!(lm.auth, qtn_core::block::L1LandmarkAuthProof::Stark { .. })
             }))
     {
-        let cut = query_archive_blocking(archive, |tx| ArchiveRequest::LatestSelfCertifiedCut {
-            min_after_height: target_height,
-            epoch: active_epoch,
-            reply: tx,
-        })?;
-        info.encoded_certificate = cut.encoded_certificate;
-        info.certified_digest = cut.certified_digest;
+        if let Some(cut) =
+            query_archive_blocking(archive, |tx| ArchiveRequest::LatestSelfCertifiedCut {
+                min_after_height: target_height,
+                epoch: active_epoch,
+                reply: tx,
+            })
+        {
+            info.encoded_certificate = cut.encoded_certificate;
+            info.certified_digest = cut.certified_digest;
+        } else if target_header.epoch < active_epoch {
+            // A previous roster's certificate cannot be paired with the active keys.
+            info.encoded_certificate.clear();
+        }
     }
 
     if !info.encoded_certificate.is_empty() {
@@ -878,19 +884,29 @@ fn build_simplex_header_and_auth(
         ));
     }
 
-    let (lm, _post_proof, qc_anc) = covering_lm?;
-    let qtn_core::block::L1LandmarkAuthProof::QuorumCert { signatures, .. } = lm.auth else {
-        return None;
-    };
-    Some((
-        target_header,
-        qtn_core::light_client::SimplexProofAuthCbor::Mldsa65 {
-            validator_set_digest: serde_bytes::ByteArray::new(pk_digest),
-            validator_pks: pk_bufs,
-            ancestry_proof: qc_anc,
+    let (lm, post_proof, qc_anc) = covering_lm?;
+    let auth = match lm.auth {
+        qtn_core::block::L1LandmarkAuthProof::Stark { .. } => {
+            qtn_core::light_client::SimplexProofAuthCbor::Stark {
+                landmark: Box::new(lm),
+                inclusion_proof: post_proof.into(),
+            }
+        }
+        qtn_core::block::L1LandmarkAuthProof::QuorumCert {
+            certified_epoch,
             signatures,
-        },
-    ))
+            ..
+        } if certified_epoch == active_epoch => {
+            qtn_core::light_client::SimplexProofAuthCbor::Mldsa65 {
+                validator_set_digest: serde_bytes::ByteArray::new(pk_digest),
+                validator_pks: pk_bufs,
+                ancestry_proof: qc_anc,
+                signatures,
+            }
+        }
+        _ => return None,
+    };
+    Some((target_header, auth))
 }
 
 fn extract_tsa_tx_subtree_proof_tuple(
@@ -2835,6 +2851,105 @@ mod tests {
         scheme
             .assemble(NonEmpty::new(vote, std::iter::empty()), &Sequential)
             .unwrap()
+    }
+
+    #[test]
+    fn validator_rpc_falls_back_to_verified_stark_across_epochs_without_cut() {
+        use crate::consensus_node::FinalizedBlockInfo;
+        use commonware_consensus::simplex::types::Context;
+        use commonware_utils::channel::fallible::OneshotExt as _;
+        use futures::StreamExt;
+        use qtn_core::block::L1LandmarkAuthProof;
+        use qtn_core::light_client::{
+            test_stark_landmark, SimplexProofAuthCbor, SimplexVerifierTrust,
+        };
+
+        let sk = MlDsa65PrivateKey::from_seed_bytes([0x67; 32]);
+        let pk = sk.public_key();
+        let participants = [pk.clone()].into_iter().try_collect().unwrap();
+        let scheme =
+            MlDsa65SimplexScheme::signer(default_simplex_namespace(), participants, sk).unwrap();
+        let account = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, pk.as_array(), 0);
+        let template = QtnGenesisTemplate::deterministic(
+            "epoch-rpc",
+            0x3134,
+            1_750_000_000_000,
+            BTreeMap::from([(pk.clone(), account)]),
+        );
+        let context = Context {
+            round: Round::new(Epoch::new(1), View::new(1)),
+            parent: (View::new(0), template.genesis_digest()),
+            leader: pk,
+        };
+        let mut st = QtnConsensusState::new(template, scheme.clone());
+        let pending = st
+            .prepare_proposal_with_timestamp(&context, Some(1_750_000_002_000), false)
+            .unwrap();
+        let (digest, block, _) = st.finish_proposal(&context, pending, None).unwrap();
+        let cert = sign_single_cert(&scheme, &block, digest);
+        let target = block.effective_simplex_header();
+        let (stark, pin) = test_stark_landmark(&target);
+        let mut old_qc = stark.clone();
+        old_qc.auth = L1LandmarkAuthProof::QuorumCert {
+            certified_epoch: 1,
+            certified_view: 1,
+            certified_parent_view: 0,
+            certified_digest: target.simplex_digest().into(),
+            ancestry_proof: None,
+            signatures: crate::consensus_node::extract_cert_signatures(&cert).unwrap(),
+        };
+        let info = FinalizedBlockInfo {
+            digest,
+            certified_digest: digest,
+            simplex_block: block,
+            tx_count: 0,
+            certificate_signers: 1,
+            encoded_certificate: cert.encode().to_vec(),
+        };
+        st.set_validator_epoch(2);
+        let state = Arc::new(Mutex::new(st));
+        let (tx, mut rx) = futures::channel::mpsc::unbounded();
+        let worker = std::thread::spawn(move || {
+            for lm in [stark, old_qc] {
+                let mut next = || futures::executor::block_on(rx.next()).unwrap();
+                let ArchiveRequest::Info(1, reply) = next() else {
+                    panic!("expected target lookup")
+                };
+                reply.send_lossy(Some(info.clone()));
+                let ArchiveRequest::ResolveLandmarkAuth {
+                    target_height: 1,
+                    reply,
+                    ..
+                } = next()
+                else {
+                    panic!("expected landmark lookup")
+                };
+                reply.send_lossy(Some((lm, vec![], None)));
+                let ArchiveRequest::LatestSelfCertifiedCut {
+                    min_after_height: 1,
+                    epoch: 2,
+                    reply,
+                } = next()
+                else {
+                    panic!("expected active epoch cut")
+                };
+                reply.send_lossy(None);
+            }
+        });
+        let build = || build_simplex_header_and_auth(&state, Some(&tx), 1, None, false, false);
+        let (header, auth) = build().unwrap();
+        assert_eq!(header, target);
+        assert!(matches!(auth, SimplexProofAuthCbor::Stark { .. }));
+        let trust = SimplexVerifierTrust {
+            pinned_wots_validator_root: Some(&pin),
+            ..Default::default()
+        };
+        assert_eq!(auth.verify_header(&header, &trust).unwrap(), (1, pin, true));
+        assert!(
+            build().is_none(),
+            "old QC must not be paired with the new roster"
+        );
+        worker.join().unwrap();
     }
 
     #[test]

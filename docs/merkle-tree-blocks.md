@@ -119,6 +119,8 @@ When optional WOTS aggregation is enabled in signed genesis, validators broadcas
 
 QMDB proofs for accounts, certificates and arbitrary state keys also support these three tiers with `Accept: application/cbor`, `known_landmark` and `omit_pks=1`. Authenticate the header, then verify the requested key’s inclusion or exclusion against its state root. Total size includes the QMDB path and value. Cross-epoch ancestry uses the validator set of the directly certified descendant. A new epoch can reset the view counter. Heights and timestamps must increase strictly.
 
+`qtn-cli verify account-proof` checks all three tiers offline. The core function `verify_qmdb_verifiable_state_proof_cbor` handles both inclusion and exclusion. After an epoch transition, a node with no directly certified successor in the active epoch can serve a covering STARK landmark or a landmark certified by the active roster.
+
 ---
 
 ### 3.4 Cold/Hot Split Storage & Zero-Deadlock Cold Catch-Up

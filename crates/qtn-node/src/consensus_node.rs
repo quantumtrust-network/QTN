@@ -2258,9 +2258,10 @@ impl QtnConsensusState {
         h.finalize().into()
     }
 
-    /// Epoch of the latest locally finalized Simplex block.
+    /// The startup roster epoch is a floor until the finalized tip catches up.
     pub fn active_simplex_epoch(&self) -> u64 {
-        self.validator_epoch.unwrap_or(self.tip_epoch)
+        self.validator_epoch
+            .map_or(self.tip_epoch, |epoch| epoch.max(self.tip_epoch))
     }
 
     /// Bind RPC lookup to the same roster epoch as the running engine,
@@ -6789,6 +6790,25 @@ mod tests {
         let auth = ChainAuthSnapshot::from_chain(&chain);
         assert!(micro_batch_tx_admissible(&auth, &tx));
         assert!(!micro_batch_tx_admissible(&auth, &forged));
+    }
+
+    #[test]
+    fn active_simplex_epoch_follows_finalization_after_startup() {
+        let (template, schemes) = four_validator_setup(0x65);
+        let mut st = QtnConsensusState::new(template, schemes[0].clone());
+        st.set_validator_epoch(0);
+        assert_eq!(st.active_simplex_epoch(), 0);
+        let ctx = SimplexContext {
+            round: Round::new(Epoch::new(1), View::new(1)),
+            leader: schemes[0].signing_key().unwrap().public_key(),
+            parent: (View::new(0), st.genesis_digest),
+        };
+        let (digest, block) = st.build_proposal(&ctx).unwrap();
+        let cert = finalization_certificate(&schemes, &block, digest);
+        st.try_commit_finalization(1, 1, digest, cert).unwrap();
+        assert_eq!(st.active_simplex_epoch(), 1);
+        st.set_validator_epoch(2);
+        assert_eq!(st.active_simplex_epoch(), 2);
     }
 
     #[test]

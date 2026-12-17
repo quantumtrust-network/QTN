@@ -120,9 +120,13 @@ pub fn save_cbor_atomic<T: Serialize>(
     value: &T,
     restrictive_mode: bool,
 ) -> Result<(), String> {
-    let bytes = cbor2::to_canonical_vec(value)
+    let mut bytes = cbor2::to_canonical_vec(value)
         .map_err(|e| format!("CBOR encode {}: {}", path.display(), e))?;
-    atomic_write_bytes(path, &bytes, restrictive_mode)
+    let result = atomic_write_bytes(path, &bytes, restrictive_mode);
+    if restrictive_mode {
+        bytes.zeroize();
+    }
+    result
 }
 
 /// Reads and decodes a CBOR file if it exists; returns `Ok(None)` if not found.

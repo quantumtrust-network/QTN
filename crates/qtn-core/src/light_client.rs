@@ -1886,8 +1886,72 @@ impl SimplexProofAuthCbor {
     }
 }
 
-/// QMDB state inclusion/exclusion plus portable finality. The QMDB codec
-/// lives in qtn-node, keeping Commonware out of the core and CLI dependency tree.
+/// Single-validator simulation fixture shared by the RPC and offline CLI tests.
+/// Signs the first header of a test chain with a deterministic test-only key.
+#[cfg(feature = "dev-single-host")]
+#[doc(hidden)]
+pub fn test_stark_landmark(header: &SimplexHeader) -> (L1LandmarkRecord, Hash256) {
+    use qtn_zk::{ValidatorWotsEpochTree, WOTS_SLOT_TREE_DEPTH};
+    assert_eq!(header.height, 1);
+    let epoch = header.epoch;
+    let seed = [0x53; 32];
+    let tree =
+        ValidatorWotsEpochTree::build_from_seed(&seed, 0, epoch, WOTS_SLOT_TREE_DEPTH).unwrap();
+    let roots = [tree.wots_epoch_root];
+    let (root, depth, _) = qtn_zk::build_validator_merkle_tree(&roots).unwrap();
+    let post_root = header.header_leaf_hash();
+    let digest = qtn_zk::compute_landmark_checkpoint_digest(
+        &header.chain_id,
+        epoch,
+        1,
+        0,
+        1,
+        &header.simplex_digest(),
+        &post_root,
+        &header.state_root,
+        &header.ct_mmb_root,
+        &header.latest_strong_beacon,
+        &root,
+    );
+    let (salt, _) = qtn_zk::find_target_sum_salt(&digest, &root);
+    let share = tree
+        .sign_landmark_share(&seed, 1, 0, 1, &digest, &root, salt)
+        .unwrap();
+    let statement = FinalityCheckpointStatement {
+        checkpoint_slot: qtn_zk::landmark_checkpoint_slot(epoch, 0),
+        quorum_threshold: 1,
+        tree_depth: depth,
+        checkpoint_digest: digest.into(),
+        validator_set_root: root.into(),
+        slot_tree_depth: WOTS_SLOT_TREE_DEPTH,
+        epoch_landmark_idx: 0,
+        validator_count: 1,
+    };
+    let proof =
+        qtn_zk::prove_landmark_finality_aggregate(&statement, &roots, &[share], salt).unwrap();
+    let landmark = L1LandmarkRecord {
+        landmark_id: 1,
+        epoch,
+        epoch_landmark_idx: 0,
+        tree_size: 1,
+        post_header_log_root: post_root.into(),
+        header: header.clone(),
+        prev_frontier_peaks: vec![],
+        auth: L1LandmarkAuthProof::Stark {
+            statement,
+            stark_proof: proof.into(),
+        },
+    };
+    (
+        landmark,
+        qtn_zk::compute_wots_validator_set_anchor(&root, 1),
+    )
+}
+
+mod qmdb;
+pub use qmdb::verify_qmdb_verifiable_state_proof_cbor;
+
+/// QMDB state inclusion/exclusion plus portable Simplex finality.
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct SimplexStateProofCbor {
     #[cbor(key = 1)]
@@ -1923,26 +1987,27 @@ impl SimplexStateProofCbor {
         })
     }
 
-    /// Verify both layers. Only return the value authenticated by the QMDB proof,
-    /// never display fields from the accompanying JSON.
+    /// Return the authenticated QMDB result, finality trust anchor digest and pin status.
+    /// Display fields from the accompanying JSON are unauthenticated.
     pub fn verify<T>(
         &self,
         expected_key: &Hash256,
         trust: &SimplexVerifierTrust<'_>,
         verify_qmdb: impl FnOnce(&Hash256, &Hash256, &[u8]) -> Result<T, String>,
-    ) -> Result<T, String> {
+    ) -> Result<(T, Hash256, bool), String> {
         if *self.state_key != *expected_key {
             return Err("SIMPLEX_STATE_KEY_MISMATCH".into());
         }
-        let (_, _, pinned) = self.auth.verify_header(&self.target_header, trust)?;
-        if !pinned {
+        let (_, digest, pinned) = self.auth.verify_header(&self.target_header, trust)?;
+        if !pinned && !trust.allow_unpinned {
             return Err("SIMPLEX_PROOF_UNPINNED".into());
         }
-        verify_qmdb(
+        let value = verify_qmdb(
             expected_key,
             &self.target_header.state_root,
             &self.verifiable_proof_cbor,
-        )
+        )?;
+        Ok((value, digest, pinned))
     }
 }
 

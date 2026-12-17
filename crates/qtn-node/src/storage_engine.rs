@@ -829,6 +829,7 @@ impl QtnVerifiableStateProof {
                 .verify(key, &Sha256Digest::from(*root))?
                 .map(<[u8]>::to_vec))
         })
+        .map(|(value, _, _)| value)
     }
 
     /// Cryptographically verifies this proof against `state_root` for 32-byte hashed `state_key`.
@@ -4108,6 +4109,83 @@ mod tests {
     }
 
     #[test]
+    fn portable_qmdb_matches_native_across_graft_boundaries() {
+        use qtn_core::light_client::verify_qmdb_verifiable_state_proof_cbor as verify;
+        deterministic::Runner::seeded(0x90DB_0003).start(|context| async move {
+            let mut store = QtnStorageEngine::open_simulation(context.child("proofs"), "portable")
+                .await
+                .unwrap();
+            let account = qtn_core::chain_kernel::AccountState {
+                account_id: AccountId::from_u128(1 << 80),
+                credentials: BTreeMap::new(),
+                pq_lock: false,
+                key_epoch: 1,
+                tx_nonce: 7,
+                locked_bond_uqtn: 0,
+                delegated_uqtn: 0,
+                unbonding_uqtn: 0,
+                unbond_unlock_height: 0,
+                liquid_uqtn: 42,
+                minted_gas: 5,
+                received_gas: 0,
+                guardian_account: None,
+                is_l2_signer: false,
+                randao_nonce: 0,
+                randao_commit: [0; 32].into(),
+                unbond_unlock_unix_ms: 0,
+            };
+            let key = acct_state_key(&account.account_id);
+            let value = qtn_core::state_delta::encode_acct_value(&account).unwrap();
+            let mut keys = Vec::new();
+            for count in [0u64, 1, 290, 640, 930] {
+                if count > 0 {
+                    let db = store.take_db().unwrap();
+                    let mut batch = db.new_batch();
+                    for i in keys.len() as u64..count {
+                        let k = if i == 0 {
+                            key
+                        } else {
+                            acct_state_key(&AccountId::from_u128((1 << 80) + i as u128))
+                        };
+                        keys.push(k);
+                        let bytes = if i == 0 {
+                            value.clone()
+                        } else {
+                            vec![i as u8; 160]
+                        };
+                        batch = batch.write(FixedBytes::new(k), Some(bytes));
+                    }
+                    let batch = batch.merkleize(&db).await.unwrap();
+                    store.db = Some(db.apply_batch(batch).await.unwrap());
+                }
+                for k in keys
+                    .iter()
+                    .step_by(13)
+                    .copied()
+                    .chain([[0; 32], [0x70; 32], [255; 32]])
+                {
+                    let (root, proof) = store.prove_state_key(&k).await.unwrap();
+                    let bytes = cbor2::to_canonical_vec(&proof).unwrap();
+                    let expected = proof.verify(&k, &root).unwrap();
+                    let root = <[u8; 32]>::from(root);
+                    assert_eq!(verify(&k, &root, &bytes).unwrap().as_deref(), expected);
+                    assert!(verify(&k, &[1; 32], &bytes).is_err());
+                    if count != 0 && expected.is_none() {
+                        assert!(verify(&key, &root, &bytes).is_err());
+                    }
+                    let mut bad = proof;
+                    let raw = match &mut bad {
+                        QtnVerifiableStateProof::Inclusion { proof_bytes, .. }
+                        | QtnVerifiableStateProof::Exclusion { proof_bytes } => proof_bytes,
+                    };
+                    raw.push(0);
+                    assert!(verify(&k, &root, &cbor2::to_canonical_vec(&bad).unwrap()).is_err());
+                }
+            }
+        });
+    }
+
+    #[test]
     fn four_pillar_storage_engine_speculative_pipeline_proofs_and_cold_restart() {
         let runner = deterministic::Runner::seeded(0x90DB_0002);
         runner.start(|context| async move {
@@ -4294,6 +4372,61 @@ mod tests {
             // Permanent landmarks live in their own journal; records an earlier layout kept in
             // `HeadMeta` move there on the next open.
             let post_root = store.header_log().historical_root(1).unwrap();
+            {
+                use qtn_core::light_client::{
+                    verify_qmdb_verifiable_state_proof_cbor, SimplexProofAuthCbor,
+                    SimplexStateProofCbor, SimplexVerifierTrust, TrustedLandmarkAnchor,
+                };
+                let anchors = BTreeMap::from([(
+                    1,
+                    TrustedLandmarkAnchor {
+                        chain_id: header1.chain_id.clone(),
+                        landmark_id: 1,
+                        tree_size: 1,
+                        post_header_log_root: post_root.into(),
+                    },
+                )]);
+                let trust = SimplexVerifierTrust {
+                    trusted_landmarks: Some(&anchors),
+                    ..Default::default()
+                };
+                let absent = acct_state_key(&AccountId::from_u128(1 << 99));
+                let (_, missing) = store.prove_state_key(&absent).await.unwrap();
+                let mut tampered = alice_proof.clone();
+                let QtnVerifiableStateProof::Inclusion { encoded_value, .. } = &mut tampered else {
+                    panic!("expected Alice inclusion");
+                };
+                encoded_value[0] ^= 1;
+                let alice_key = acct_state_key(&alice);
+                for (key, proof, valid) in [
+                    (alice_key, &alice_proof, true),
+                    (absent, &missing, true),
+                    (alice_key, &tampered, false),
+                ] {
+                    let env = SimplexStateProofCbor {
+                        state_key: key.into(),
+                        verifiable_proof_cbor: cbor2::to_canonical_vec(proof).unwrap().into(),
+                        target_header: header1.clone(),
+                        auth: SimplexProofAuthCbor::Landmark {
+                            landmark_id: 1,
+                            landmark_tree_size: 1,
+                            inclusion_proof: b_proof.proof_bytes.clone(),
+                        },
+                    };
+                    let native = QtnVerifiableStateProof::verify_portable(&env, &key, &trust);
+                    let portable =
+                        env.verify(&key, &trust, verify_qmdb_verifiable_state_proof_cbor);
+                    assert_eq!(native.is_ok(), valid);
+                    assert_eq!(portable.is_ok(), valid);
+                    if valid {
+                        let (value, digest, pinned) = portable.unwrap();
+                        assert!(pinned);
+                        assert_eq!(digest, post_root);
+                        assert_eq!(value, native.unwrap());
+                        assert_eq!(value.is_some(), key == alice_key);
+                    }
+                }
+            }
             let landmark = |landmark_id: u64| L1LandmarkRecord {
                 landmark_id,
                 epoch: header1.epoch,
