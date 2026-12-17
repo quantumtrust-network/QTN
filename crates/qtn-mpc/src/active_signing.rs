@@ -55,7 +55,6 @@ pub fn last_online_sign_telemetry() -> Option<OnlineSignTelemetry> {
         .clone()
 }
 const KOS_CARRY_BITS: usize = 22;
-const FQ6_OPEN_CHUNK: usize = (256 * 1024) / Fq6::SIZE;
 
 /// Preprocessing resource plan for a multi-slot signing batch (`TS-03`).
 ///
@@ -94,6 +93,8 @@ pub struct Inventory {
     session: Hash,
     started: bool,
     alpha: Zeroizing<Fq6>,
+    blind: Zeroizing<Fq6>,
+    z0_2d: Zeroizing<Fq6>,
     masks: VecDeque<Word>,
 }
 
@@ -131,18 +132,6 @@ fn guarded<T: MpcTransport, R>(
     result
 }
 
-fn open_fq6_chunked<T: MpcTransport>(
-    p: &mut LocalMpcParticipant<T>,
-    shares: &[Fq6],
-) -> Result<Zeroizing<Vec<Fq6>>, String> {
-    let mut out = Zeroizing::new(Vec::with_capacity(shares.len()));
-    for chunk in shares.chunks(FQ6_OPEN_CHUNK) {
-        let part = p.open(chunk)?;
-        out.extend_from_slice(&part);
-    }
-    Ok(out)
-}
-
 fn sample_nonzero_fq6(rng: &mut ChaCha20Rng) -> Fq6 {
     loop {
         let v = Fq6::sample(rng);
@@ -154,19 +143,38 @@ fn sample_nonzero_fq6(rng: &mut ChaCha20Rng) -> Fq6 {
 
 impl Inventory {
     pub fn initialize<T: MpcTransport>(p: &mut LocalMpcParticipant<T>) -> Result<Self, String> {
-        let alpha = p.random_shares::<Fq6>(1)?[0];
-        Self::with_alpha(p, alpha)
+        guarded(p, |p| {
+            let (alpha, blind, z0_2d, _) = p.prepare_base_fq_masks(None, 0)?;
+            Ok(Self {
+                session: p.session,
+                started: false,
+                alpha: Zeroizing::new(alpha),
+                blind: Zeroizing::new(blind),
+                z0_2d: Zeroizing::new(z0_2d),
+                masks: VecDeque::new(),
+            })
+        })
     }
 
-    fn with_alpha<T: MpcTransport>(
+    /// Generates `(alpha, blind, z0_2d)` and `masks` base-field authenticated input masks
+    /// in a single honest-majority PRSS + multi-king DN07 + fixed-`alpha` batch check (7 exchanges).
+    pub fn prepare<T: MpcTransport>(
         p: &mut LocalMpcParticipant<T>,
-        alpha: Fq6,
+        masks: usize,
     ) -> Result<Self, String> {
-        Ok(Self {
-            session: p.session,
-            started: false,
-            alpha: Zeroizing::new(alpha),
-            masks: VecDeque::new(),
+        guarded(p, |p| {
+            let (alpha, blind, z0_2d, prepared) = p.prepare_base_fq_masks(None, masks)?;
+            let mut queue = VecDeque::new();
+            queue.try_reserve_exact(masks).map_err(|_| "mask capacity")?;
+            queue.extend(prepared);
+            Ok(Self {
+                session: p.session,
+                started: false,
+                alpha: Zeroizing::new(alpha),
+                blind: Zeroizing::new(blind),
+                z0_2d: Zeroizing::new(z0_2d),
+                masks: queue,
+            })
         })
     }
 
@@ -181,25 +189,14 @@ impl Inventory {
             if p.session != self.session || self.started || p.failed {
                 return Err("incompatible preprocessing".into());
             }
+            if masks == 0 {
+                return Ok(());
+            }
             self.masks
                 .try_reserve_exact(masks)
                 .map_err(|_| "mask capacity")?;
-            // Each pair of sacrificed triples consumes two VSS columns.
-            // Align replenishment with two full product batches. A final
-            // partial batch is never padded or reused.
-            let chunk_cap = (p.vss_width::<Fq6>() / 2) * 2;
-            if chunk_cap == 0 {
-                return Err("insufficient VSS frame capacity".into());
-            }
-            for start in (0..masks).step_by(chunk_cap) {
-                let values = p.random_shares::<Fq6>((masks - start).min(chunk_cap))?;
-                let products = p.raw_products(&Zeroizing::new(
-                    values.iter().map(|&v| (*self.alpha, v)).collect::<Vec<_>>(),
-                ))?;
-                for (&x, &mac) in values.iter().zip(products.iter()) {
-                    self.masks.push_back(Auth { x, mac });
-                }
-            }
+            let (_, _, _, prepared) = p.prepare_base_fq_masks(Some(*self.alpha), masks)?;
+            self.masks.extend(prepared);
             Ok(())
         })
     }
@@ -227,13 +224,7 @@ impl Prepared {
         slots: usize,
     ) -> Result<(Self, T), String> {
         let budget = ResourcePlan::for_batch(slots, 32 * slots)?;
-        let mut inventory = Inventory::initialize(&mut p)?;
-        inventory.replenish(
-            &mut p,
-            budget.binary_triples,
-            budget.dabits,
-            budget.input_masks,
-        )?;
+        let inventory = Inventory::prepare(&mut p, budget.input_masks)?;
         let root = p.transcript();
         Ok((
             Self {
@@ -327,38 +318,54 @@ where
     let mut my_data_u32 = Zeroizing::new(vec![0u32; if is_dealer { n } else { 0 }]);
     let mut my_carry_u32 = Zeroizing::new(vec![0u32; if is_dealer { KOS_ROWS } else { 0 }]);
 
-    let (my_data_planes, my_carry_planes) = if is_dealer {
+    let my_combined_planes = if is_dealer {
         for v in my_data_u32.iter_mut() {
             *v = engine.rng.random_range(0..(Q as u32));
         }
         for v in my_carry_u32.iter_mut() {
             *v = engine.rng.random_range(0..(1u32 << KOS_CARRY_BITS));
         }
-        let dp: Vec<PackedShareBits> = (0..23)
+        let zero_carry = PackedShareBits::zeros(KOS_ROWS, true);
+        let combined: Vec<PackedShareBits> = (0..23)
             .map(|b| {
-                PackedShareBits::from_local_bits(n, true, |j| ((my_data_u32[j] >> b) & 1) != 0)
+                let dp = PackedShareBits::from_local_bits(n, true, |j| ((my_data_u32[j] >> b) & 1) != 0);
+                if b < KOS_CARRY_BITS {
+                    let cp = PackedShareBits::from_local_bits(KOS_ROWS, true, |r| {
+                        ((my_carry_u32[r] >> b) & 1) != 0
+                    });
+                    PackedShareBits::concat(&[&dp, &cp], true)
+                } else {
+                    PackedShareBits::concat(&[&dp, &zero_carry], true)
+                }
             })
             .collect();
-        let cp: Vec<PackedShareBits> = (0..KOS_CARRY_BITS)
-            .map(|t| {
-                PackedShareBits::from_local_bits(KOS_ROWS, true, |r| {
-                    ((my_carry_u32[r] >> t) & 1) != 0
-                })
-            })
-            .collect();
-        (Some(dp), Some(cp))
+        Some(combined)
     } else {
-        (None, None)
+        None
     };
 
-    // 1. Deal Boolean bit-planes into `engine` (`deal_core_bit_planes` records `(U, U, U)` on
-    //    `mul_tape` so Pre-Open `BGIN19` `dZK` proves every Boolean bit lies in `{0, 1}`).
-    let dealer_data_planes = engine.deal_core_bit_planes(my_data_planes.as_deref(), 23, n)?;
-    let dealer_carry_planes =
-        engine.deal_core_bit_planes(my_carry_planes.as_deref(), KOS_CARRY_BITS, KOS_ROWS)?;
+    // 1. Deal Boolean data + carry bit-planes in ONE `deal_core_bit_planes` call (`mul_tape`
+    //    records `(U, U, U)` so Pre-Open `BGIN19` `dZK` proves every Boolean bit lies in `{0, 1}`).
+    let combined_planes =
+        engine.deal_core_bit_planes(my_combined_planes.as_deref(), 23, n + KOS_ROWS)?;
+    let dealer_data_planes: Vec<Vec<PackedShareBits>> = combined_planes
+        .iter()
+        .map(|planes| planes.iter().map(|p| p.slice(0, n)).collect())
+        .collect();
+    let dealer_carry_planes: Vec<Vec<PackedShareBits>> = combined_planes
+        .iter()
+        .map(|planes| {
+            planes[..KOS_CARRY_BITS]
+                .iter()
+                .map(|p| p.slice(n, KOS_ROWS))
+                .collect()
+        })
+        .collect();
+    drop(combined_planes);
 
-    // 2. Deal individual `F_q` bit shares (`3` bytes each, chunked at `<= 180 KiB < 256 KiB`).
-    let my_arith_sh = if is_dealer {
+    // 2. Deal individual `F_q` bit shares via PRSS (`32 B` seed to `f` basis peers, `3 B/bit` to
+    //    `t - 1 - f` rest peers, chunked to `<= 256 KiB` per exchange).
+    let my_bits_i32 = if is_dealer {
         let mut bits_i32 = Zeroizing::new(Vec::with_capacity(m_total));
         for j in 0..n {
             let w = my_data_u32[j];
@@ -372,11 +379,7 @@ where
                 bits_i32.push(((c >> t) & 1) as i32);
             }
         }
-        Some(
-            engine
-                .fq_ctx
-                .share_vec(&bits_i32, engine.f, &mut engine.rng),
-        )
+        Some(bits_i32)
     } else {
         None
     };
@@ -386,48 +389,68 @@ where
     let mut arith_bits: Vec<Zeroizing<Vec<u32>>> = (0..num_dealers)
         .map(|_| Zeroizing::new(vec![0u32; m_total]))
         .collect();
-    const BIT_DEAL_CHUNK: usize = 60_000; // 180 KiB < 256 KiB
+    const BIT_DEAL_CHUNK: usize = 87_300; // 87,300 * 3 + 32 = 261,932 B <= 256 KiB
+    let m_roster = engine.roster.len();
     let mut off = 0usize;
     let mut phase_cursor: u8 = 0xB0;
     while off < m_total {
         let clen = (m_total - off).min(BIT_DEAL_CHUNK);
-        let mut out_map: BTreeMap<u32, Vec<u8>> =
-            engine.roster.iter().map(|&id| (id, Vec::new())).collect();
-        if let Some(ref sh) = my_arith_sh {
-            for (p_idx, &tid) in engine.roster.iter().enumerate() {
-                let buf = out_map.get_mut(&tid).unwrap();
-                buf.reserve(3 * clen);
-                for &v in &sh[p_idx][off..off + clen] {
-                    buf.extend_from_slice(&(v as u32).to_le_bytes()[..3]);
-                }
-            }
+        let mut out_pkts: Vec<Vec<u8>> = (0..m_roster).map(|_| Vec::new()).collect();
+        let my_self = if let Some(ref bits) = my_bits_i32 {
+            Some(engine.fq_ctx.deal_prss_encode(
+                engine.my_idx,
+                &bits[off..off + clen],
+                engine.f,
+                &mut engine.rng,
+                &mut out_pkts,
+            )?)
+        } else {
+            None
+        };
+        let mut out_map: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
+        for (&id, pkt) in engine.roster.iter().zip(out_pkts) {
+            out_map.insert(id, pkt);
         }
         let ph = phase_cursor;
         phase_cursor = phase_cursor.wrapping_add(1);
         let in_map = (engine.exchange_fn)(ph, out_map)?;
-        for d in 0..num_dealers {
+        let mut my_self_opt = my_self;
+        for d in 0..m_roster {
             let pkt = &in_map[&engine.roster[d]];
-            if pkt.len() != 3 * clen {
-                return Err("INVALID_KOS19_ARITH_BIT_DEAL_LEN".into());
-            }
-            for (i, chunk) in pkt.chunks_exact(3).enumerate() {
-                let v = (chunk[0] as u32) | ((chunk[1] as u32) << 8) | ((chunk[2] as u32) << 16);
-                if v >= Q as u32 {
-                    return Err("NON_CANONICAL_KOS19_ARITH_BIT_SHARE".into());
+            if d < num_dealers {
+                let mut cursor = 0usize;
+                let decoded = Zeroizing::new(engine.fq_ctx.deal_prss_decode(
+                    d,
+                    engine.my_idx,
+                    clen,
+                    engine.f,
+                    if d == engine.my_idx {
+                        my_self_opt.take()
+                    } else {
+                        None
+                    },
+                    pkt,
+                    &mut cursor,
+                )?);
+                if cursor != pkt.len() {
+                    return Err("INVALID_KOS19_ARITH_BIT_DEAL_LEN".into());
                 }
-                arith_bits[d][off + i] = v;
+                for (i, &v) in decoded.iter().enumerate() {
+                    arith_bits[d][off + i] = v as u32;
+                }
+            } else if !pkt.is_empty() {
+                return Err("INVALID_KOS19_ARITH_BIT_DEAL_LEN".into());
             }
         }
         off += clen;
     }
-    drop(my_arith_sh);
+    drop(my_bits_i32);
 
     // 3. Verify `deg <= f` (`RS[2f+1, f+1]`), Booleanity `u * (u - 1) == 0` in `F_{q^6}`, and
     //    128-row `KOS19` cross-domain integer parity sums!
     let (r_deg, z0_2d, mut coin) = {
         let mut p = p_cell.borrow_mut();
-        let rd = p.random_shares::<Fq6>(1)?[0];
-        let z0 = p.deal_degree_2d_zero_share_fq6()?;
+        let (rd, z0) = p.deal_kos_blinds_fq6()?;
         let c = p.coin(Fq6::DOMAIN)?;
         (rd, z0, c)
     };
@@ -498,33 +521,25 @@ where
         }
     }
 
-    // Open `deg_acc` + all `num_dealers * 128` KOS19 arithmetic sums in ONE `p.open` round,
-    // plus `bool_acc` in ONE `open_degree_2d_fq6` round!
-    let mut deg_and_kos = Zeroizing::new(Vec::with_capacity(1 + arith_sums_u64.len()));
-    deg_and_kos.push(deg_acc);
-    for &s in &arith_sums_u64 {
-        deg_and_kos.push(Fq6::from_base(s % q_u64));
-    }
-    let (opened_deg_kos, phi_zero) = {
+    // Open `deg_acc` (18 B) + all `num_dealers * 128` base-field KOS19 sums (3 B each) + rushing-proof
+    // `bool_acc` commitment (32 B) in ONE broadcast, then reveal `bool_acc` alongside base-field `deltas`!
+    let kos_sums_mod_q: Vec<u64> = arith_sums_u64.iter().map(|&s| s % q_u64).collect();
+    let (opened_kos, bool_root, bool_commits) = {
         let mut p = p_cell.borrow_mut();
-        let odk = open_fq6_chunked(&mut p, &deg_and_kos)?;
-        let pz = p.open_degree_2d_fq6(bool_acc)?;
-        (odk, pz)
+        p.open_kos_deg_and_commit_bool(deg_acc, &kos_sums_mod_q, bool_acc)?
     };
-    if phi_zero != Fq6::ZERO {
-        return Err("KOS19_ARITH_BOOLEANITY_SACRIFICE_FAILED".into());
-    }
 
     let max_legal_sum = (m_data as u64) + ((1u64 << KOS_CARRY_BITS) - 1);
     let mut expected_kos_bits = Vec::with_capacity(num_dealers * KOS_ROWS);
-    for zq in &opened_deg_kos[1..] {
-        if zq.0[1..] != [0; 5] || zq.0[0] > max_legal_sum {
+    for zq in opened_kos {
+        if zq > max_legal_sum {
             return Err("KOS19_CARRY_SUM_OUT_OF_RANGE".into());
         }
-        expected_kos_bits.push((zq.0[0] & 1) as u8);
+        expected_kos_bits.push((zq & 1) as u8);
     }
 
-    // 4. Collapse `num_dealers` verified 23-bit masks in `F_q` (`0` rounds) and open `\Delta = (W - M) mod Q`!
+    // 4. Collapse `num_dealers` verified 23-bit masks in `F_q` (`0` rounds) and open base-field
+    //    `\Delta = (W - M) mod Q` (3 B/elem) together with the `bool_acc` reveal!
     let mut delta_shares = Zeroizing::new(Vec::with_capacity(n));
     for j in 0..n {
         let mut mask_sum = 0u64;
@@ -537,21 +552,14 @@ where
         }
         let m_mod_q = mask_sum % q_u64;
         let diff = ((words_fq[j] as u64) + q_u64 - m_mod_q) % q_u64;
-        delta_shares.push(Fq6::from_base(diff));
+        delta_shares.push(diff);
     }
     drop(arith_bits);
 
-    let opened_delta = {
+    let delta_u32 = {
         let mut p = p_cell.borrow_mut();
-        open_fq6_chunked(&mut p, &delta_shares)?
+        p.open_deltas_and_verify_bool(&delta_shares, bool_acc, &bool_root, &bool_commits)?
     };
-    let mut delta_u32 = Vec::with_capacity(n);
-    for d_val in opened_delta.iter() {
-        if d_val.0[1..] != [0; 5] || d_val.0[0] >= q_u64 {
-            return Err("NON_BASE_FIELD_A2B_OFFSET".into());
-        }
-        delta_u32.push(d_val.0[0] as u32);
-    }
 
     let parity_refs: Vec<&PackedShareBits> = bool_parities.iter().collect();
     let kos_bool_packed = PackedShareBits::concat(&parity_refs, is_core);
@@ -846,13 +854,16 @@ pub fn check_batch<T: MpcTransport>(
             let mut deltas = Zeroizing::new(Vec::with_capacity(z_wires));
             for &v in inputs[batch_start..batch_end].iter().flatten() {
                 let mask = consume(&mut inv.masks, Auth::extract).ok_or("exhausted input masks")?;
-                deltas.push(Fq6::from_base(v).sub(mask.x));
+                if mask.x.0[1..] != [0; 5] || mask.x.0[0] >= Q_MLDSA {
+                    return Err("non-base-field input mask".into());
+                }
+                deltas.push((v + Q_MLDSA - mask.x.0[0]) % Q_MLDSA);
                 masks.push(mask);
             }
             inputs[batch_start..batch_end]
                 .iter_mut()
                 .for_each(Zeroize::zeroize);
-            let opened = open_fq6_chunked(&mut p_cell.borrow_mut(), &deltas)?;
+            let opened = p_cell.borrow_mut().open_base_fq(&deltas)?;
             for (rel, bytes) in w1[batch_start..batch_end].iter().enumerate() {
                 let challenge = compute_c_tilde(&mu, bytes);
                 let c = sample_in_ball(&challenge);
@@ -862,7 +873,10 @@ pub fn check_batch<T: MpcTransport>(
                 slot_w1_polys.push(w1_decode(bytes));
                 let mut z = Vec::with_capacity(L * 256);
                 for i in rel * L * 256..(rel + 1) * L * 256 {
-                    let w = masks[i].add(&Word::public(*inv.alpha, opened[i]));
+                    let w = masks[i].add(&Auth {
+                        x: Fq6::from_base(opened[i]),
+                        mac: super::fast_fq::fq6_scale_u64(*inv.alpha, opened[i]),
+                    });
                     words_fq.push(w.x.0[0] as u32);
                     z.push(w);
                 }
@@ -881,12 +895,22 @@ pub fn check_batch<T: MpcTransport>(
                 engine.reconstruct_masked_mod_q_bits(dealer_data_planes, &delta_u32)?;
             let is_core = engine.is_core();
 
-            let total_checks = batch_slots * (K * 256 + L * 256 + K * 256 + K * 256);
-            let mut chk_parts: Vec<Vec<PackedShareBits>> = (0..24)
-                .map(|_| Vec::with_capacity(4 * batch_slots))
+            let z_planes: Vec<PackedShareBits> = (0..23)
+                .map(|b| zv_bits_24[b].slice(0, z_wires))
                 .collect();
-            let mut chk_shifts = Vec::with_capacity(total_checks);
-            let mut chk_bounds = Vec::with_capacity(total_checks);
+            let v_planes: Vec<PackedShareBits> = (0..23)
+                .map(|b| zv_bits_24[b].slice(z_wires, v_wires))
+                .collect();
+            drop(zv_bits_24);
+
+            let mut z_shifts = Vec::with_capacity(z_wires);
+            let mut z_bounds = Vec::with_capacity(z_wires);
+            let mut env_shifts_all = Vec::with_capacity(v_wires);
+            let mut env_bounds_all = Vec::with_capacity(v_wires);
+            let mut r0_shifts_all = Vec::with_capacity(v_wires);
+            let mut r0_bounds_all = Vec::with_capacity(v_wires);
+            let mut hint_shifts_all = Vec::with_capacity(v_wires);
+            let mut hint_bounds_all = Vec::with_capacity(v_wires);
 
             let z_shift_u32 = (GAMMA1 - BETA - 1) as u32;
             let z_lim_u32 = (2 * (GAMMA1 - BETA) - 1) as u32;
@@ -900,69 +924,61 @@ pub fn check_batch<T: MpcTransport>(
                 let (bucket_shifts, bucket_limits) = build_bucket_shifts_and_limits(expected_w1);
                 let ct0 = &slot_ct0s[s];
 
-                let z_off = rel * (L * 256);
-                let v_off = z_wires + rel * (K * 256);
-                for b in 0..24 {
-                    let v_sl = zv_bits_24[b].slice(v_off, K * 256);
-                    let z_sl = zv_bits_24[b].slice(z_off, L * 256);
-                    chk_parts[b].push(v_sl.clone());
-                    chk_parts[b].push(z_sl);
-                    chk_parts[b].push(v_sl.clone());
-                    chk_parts[b].push(v_sl);
-                }
-                for &sh in &env_shifts {
-                    chk_shifts.push(mod_q(sh as i64) as u32);
-                }
-                chk_bounds.extend_from_slice(&env_limits);
+                z_shifts.resize(z_shifts.len() + L * 256, z_shift_u32);
+                z_bounds.resize(z_bounds.len() + L * 256, z_lim_u32);
 
-                chk_shifts.resize(chk_shifts.len() + L * 256, z_shift_u32);
-                chk_bounds.resize(chk_bounds.len() + L * 256, z_lim_u32);
+                for &sh in &env_shifts {
+                    env_shifts_all.push(mod_q(sh as i64) as u32);
+                }
+                env_bounds_all.extend_from_slice(&env_limits);
 
                 for k_idx in 0..K {
                     for &w1_c in &expected_w1[k_idx].0 {
-                        chk_shifts.push(mod_q(
+                        r0_shifts_all.push(mod_q(
                             -(w1_c as i64) * (two_g2 as i64) + (GAMMA2 - BETA - 1) as i64,
                         ) as u32);
                     }
                 }
-                chk_bounds.resize(chk_bounds.len() + K * 256, r0_lim_u32);
+                r0_bounds_all.resize(r0_bounds_all.len() + K * 256, r0_lim_u32);
 
                 for k_idx in 0..K {
                     for n_idx in 0..256 {
                         let idx = k_idx * 256 + n_idx;
-                        chk_shifts.push(mod_q(
+                        hint_shifts_all.push(mod_q(
                             ct0[k_idx].0[n_idx] as i64 + bucket_shifts[idx] as i64,
                         ) as u32);
                     }
                 }
-                chk_bounds.extend_from_slice(&bucket_limits);
+                hint_bounds_all.extend_from_slice(&bucket_limits);
             }
 
-            let chk_planes: Vec<PackedShareBits> = chk_parts
-                .iter()
-                .map(|parts| {
-                    let refs: Vec<&PackedShareBits> = parts.iter().collect();
-                    PackedShareBits::concat(&refs, is_core)
-                })
-                .collect();
-            drop(chk_parts);
-
-            let all_lt =
-                engine.signing_interval_lt(&chk_planes, &chk_shifts, &chk_bounds)?;
-            let per_slot_stride = K * 256 + L * 256 + K * 256 + K * 256;
+            let (z_lt, env_lt, r0_lt, hint_lt) = engine.signing_intervals_for_batch(
+                &z_planes,
+                &z_shifts,
+                &z_bounds,
+                &v_planes,
+                &env_shifts_all,
+                &env_bounds_all,
+                &r0_shifts_all,
+                &r0_bounds_all,
+                &hint_shifts_all,
+                &hint_bounds_all,
+            )?;
+            drop(z_planes);
+            drop(v_planes);
 
             let mut tree_vecs: Vec<PackedShareBits> = Vec::with_capacity(2 * batch_slots);
             let mut diff_vecs: Vec<PackedShareBits> = Vec::with_capacity(batch_slots);
             let mut ct0_oks: Vec<bool> = Vec::with_capacity(batch_slots);
             for rel in 0..batch_slots {
                 let s = batch_start + rel;
-                let base = rel * per_slot_stride;
-                let env_slice = all_lt.slice(base, K * 256);
-                let zr0_slice = all_lt.slice(base + K * 256, L * 256 + K * 256);
-                let h_same_slice = all_lt.slice(base + K * 256 + L * 256 + K * 256, K * 256);
+                let z_slice = z_lt.slice(rel * L * 256, L * 256);
+                let env_slice = env_lt.slice(rel * K * 256, K * 256);
+                let r0_slice = r0_lt.slice(rel * K * 256, K * 256);
+                let h_same_slice = hint_lt.slice(rel * K * 256, K * 256);
 
                 tree_vecs.push(env_slice);
-                tree_vecs.push(zr0_slice);
+                tree_vecs.push(PackedShareBits::concat(&[&z_slice, &r0_slice], is_core));
                 diff_vecs.push(engine.not_packed(&h_same_slice));
                 ct0_oks.push(vec_inf_norm(&slot_ct0s[s]) < GAMMA2);
             }
@@ -1098,13 +1114,11 @@ pub fn release_winner<T: MpcTransport>(
             verify_threshold_vote(id, "OpenWinner", &digest, vote, &p.keys[&id])?;
         }
         barrier(digest)?;
-        let revealed = Zeroizing::new(p.checked_open(*inv.alpha, &w.z)?);
+        let revealed =
+            p.checked_open_base_fq_with_blind(*inv.alpha, *inv.blind, *inv.z0_2d, &w.z)?;
         p.failed = true; // Single release, including failed independent verification.
-        if revealed.iter().any(|x| x.0[1..] != [0; 5]) {
-            return Err("non-prime-field response".into());
-        }
         let z = Zeroizing::new(std::array::from_fn(|j| {
-            Poly(std::array::from_fn(|i| revealed[256 * j + i].0[0] as i32))
+            Poly(std::array::from_fn(|i| revealed[256 * j + i] as i32))
         }));
         let lhs = mat_vec_mul(&tr.a_hat, &z);
         let neg = std::array::from_fn(|i| Poly::ZERO.sub(&w.ct0[i]));
@@ -1262,8 +1276,10 @@ fn signing_vector(expected_abort: Option<&'static str>) {
             let mut shared_rng = ChaCha20Rng::seed_from_u64(71);
             let alpha = *inv.alpha;
             for _ in 0..plan.input_masks {
-                inv.masks
-                    .push_back(Auth::public(alpha, Fq6::sample(&mut shared_rng)));
+                inv.masks.push_back(Auth::public(
+                    alpha,
+                    Fq6::from_base(shared_rng.random_range(0..Q_MLDSA)),
+                ));
             }
             let boundary = [
                 0,
@@ -1380,6 +1396,8 @@ fn release_mismatch_poisons_before_permit_or_io() {
         session,
         started: true,
         alpha: Zeroizing::new(Fq6::ZERO),
+        blind: Zeroizing::new(Fq6::ZERO),
+        z0_2d: Zeroizing::new(Fq6::ZERO),
         masks: VecDeque::new(),
     };
     let high = [0; W1_BYTES];

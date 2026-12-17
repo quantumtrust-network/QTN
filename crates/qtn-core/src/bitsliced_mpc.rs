@@ -1458,7 +1458,7 @@ impl FqShamirContext {
     /// PRSS-compressed `F_Q` Shamir dealing: sends a 32-byte seed to `deg` basis peers (`0` data
     /// bytes when `deg == m - 1`), single-Barrett Lagrange-evaluates `dealer_idx` + non-basis
     /// peers, and appends outbound slices directly to `out_pkts`.
-    fn deal_prss_encode<R: Rng>(
+    pub fn deal_prss_encode<R: Rng>(
         &self,
         dealer_idx: usize,
         secrets: &[i32],
@@ -1527,7 +1527,7 @@ impl FqShamirContext {
         Ok(my_share)
     }
 
-    fn deal_prss_decode(
+    pub fn deal_prss_decode(
         &self,
         dealer_idx: usize,
         my_idx: usize,
@@ -5082,6 +5082,157 @@ where
             cols[0].push(PackedShareBits::concat(&wire_refs, is_core));
         }
 
+        // Phase 1: Depth-2 (7, 3) compressors while any column has >= 7 bits and `bit + 2 < WIDTH`.
+        // Each 7-bit group uses the exact same 4 AND gates as four (3, 2) FAs, but halves depth
+        // by evaluating FA1, FA2, FA3 in Round 1 and FA4 on `(a1, b1, c1)` in Round 2.
+        while cols.iter().take(WIDTH - 2).any(|c| c.len() >= 7) {
+            let mut lhs1 = Vec::new();
+            let mut rhs1 = Vec::new();
+            let mut fa3_inputs: Vec<(usize, PackedShareBits, PackedShareBits, PackedShareBits)> =
+                Vec::new();
+            for (bit, col) in cols.iter().enumerate() {
+                if bit + 2 < WIDTH && col.len() >= 7 {
+                    let sevens = col.len() / 7;
+                    for g in 0..sevens {
+                        let base = 7 * g;
+                        let (x0, x1, x2) = (&col[base], &col[base + 1], &col[base + 2]);
+                        let (x3, x4, x5) = (&col[base + 3], &col[base + 4], &col[base + 5]);
+                        let x6 = &col[base + 6];
+                        lhs1.push(Self::xor_packed(x0, x2));
+                        rhs1.push(Self::xor_packed(x1, x2));
+                        lhs1.push(Self::xor_packed(x3, x5));
+                        rhs1.push(Self::xor_packed(x4, x5));
+                        let a0 = Self::xor_packed(&Self::xor_packed(x0, x1), x2);
+                        let b0 = Self::xor_packed(&Self::xor_packed(x3, x4), x5);
+                        lhs1.push(Self::xor_packed(&a0, x6));
+                        rhs1.push(Self::xor_packed(&b0, x6));
+                        fa3_inputs.push((bit, a0, b0, x6.clone()));
+                    }
+                    let rem_start = 7 * sevens;
+                    let rem = col.len() - rem_start;
+                    let triples = rem / 3;
+                    for t in 0..triples {
+                        let base = rem_start + 3 * t;
+                        lhs1.push(Self::xor_packed(&col[base], &col[base + 2]));
+                        rhs1.push(Self::xor_packed(&col[base + 1], &col[base + 2]));
+                    }
+                    if rem % 3 == 2 {
+                        let base = rem_start + 3 * triples;
+                        lhs1.push(col[base].clone());
+                        rhs1.push(col[base + 1].clone());
+                    }
+                } else if bit + 1 < WIDTH {
+                    let triples = col.len() / 3;
+                    for t in 0..triples {
+                        lhs1.push(Self::xor_packed(&col[3 * t], &col[3 * t + 2]));
+                        rhs1.push(Self::xor_packed(&col[3 * t + 1], &col[3 * t + 2]));
+                    }
+                    if col.len() % 3 == 2 {
+                        lhs1.push(col[3 * triples].clone());
+                        rhs1.push(col[3 * triples + 1].clone());
+                    }
+                }
+            }
+            Self::tree_inputs(trees, &mut lhs1, &mut rhs1);
+            let lhs1_refs: Vec<&PackedShareBits> = lhs1.iter().collect();
+            let rhs1_refs: Vec<&PackedShareBits> = rhs1.iter().collect();
+            let prods1 = self.and_batch_packed(
+                &PackedShareBits::concat(&lhs1_refs, is_core),
+                &PackedShareBits::concat(&rhs1_refs, is_core),
+            )?;
+
+            let mut next_cols: Vec<Vec<PackedShareBits>> = vec![Vec::new(); WIDTH];
+            let mut fa4_groups: Vec<(usize, PackedShareBits, PackedShareBits, PackedShareBits)> =
+                Vec::with_capacity(fa3_inputs.len());
+            let mut off1 = 0usize;
+            let mut fa3_cursor = 0usize;
+            for (bit, col) in cols.iter().enumerate() {
+                if bit + 2 < WIDTH && col.len() >= 7 {
+                    let sevens = col.len() / 7;
+                    for g in 0..sevens {
+                        let base = 7 * g;
+                        let p1 = prods1.slice(off1, num_slots);
+                        let p2 = prods1.slice(off1 + num_slots, num_slots);
+                        let p3 = prods1.slice(off1 + 2 * num_slots, num_slots);
+                        off1 += 3 * num_slots;
+                        let (_, ref a0, ref b0, ref x6) = fa3_inputs[fa3_cursor];
+                        fa3_cursor += 1;
+                        next_cols[bit].push(Self::xor_packed(&Self::xor_packed(a0, b0), x6));
+                        let a1 = Self::xor_packed(&col[base + 2], &p1);
+                        let b1 = Self::xor_packed(&col[base + 5], &p2);
+                        let c1 = Self::xor_packed(x6, &p3);
+                        fa4_groups.push((bit, a1, b1, c1));
+                    }
+                    let rem_start = 7 * sevens;
+                    let rem = col.len() - rem_start;
+                    let triples = rem / 3;
+                    for t in 0..triples {
+                        let base = rem_start + 3 * t;
+                        let ab = Self::xor_packed(&col[base], &col[base + 1]);
+                        next_cols[bit].push(Self::xor_packed(&ab, &col[base + 2]));
+                        let prod = prods1.slice(off1, num_slots);
+                        off1 += num_slots;
+                        next_cols[bit + 1].push(Self::xor_packed(&col[base + 2], &prod));
+                    }
+                    if rem % 3 == 2 {
+                        let base = rem_start + 3 * triples;
+                        next_cols[bit].push(Self::xor_packed(&col[base], &col[base + 1]));
+                        next_cols[bit + 1].push(prods1.slice(off1, num_slots));
+                        off1 += num_slots;
+                    } else if rem % 3 == 1 {
+                        next_cols[bit].push(col[rem_start + 3 * triples].clone());
+                    }
+                } else {
+                    let triples = col.len() / 3;
+                    for t in 0..triples {
+                        let ab = Self::xor_packed(&col[3 * t], &col[3 * t + 1]);
+                        next_cols[bit].push(Self::xor_packed(&ab, &col[3 * t + 2]));
+                        if bit + 1 < WIDTH {
+                            let prod = prods1.slice(off1, num_slots);
+                            off1 += num_slots;
+                            next_cols[bit + 1].push(Self::xor_packed(&col[3 * t + 2], &prod));
+                        }
+                    }
+                    let rem = col.len() % 3;
+                    if rem == 2 {
+                        next_cols[bit].push(Self::xor_packed(&col[3 * triples], &col[3 * triples + 1]));
+                        if bit + 1 < WIDTH {
+                            next_cols[bit + 1].push(prods1.slice(off1, num_slots));
+                            off1 += num_slots;
+                        }
+                    } else if rem == 1 {
+                        next_cols[bit].push(col[3 * triples].clone());
+                    }
+                }
+            }
+            Self::tree_outputs(trees, &prods1, off1, is_core);
+
+            // Round 2: finish FA4 `(a1, b1, c1) -> (s1 in bit+1, s2 in bit+2)` + tree layer.
+            let mut lhs2 = Vec::with_capacity(fa4_groups.len() + trees.len());
+            let mut rhs2 = Vec::with_capacity(fa4_groups.len() + trees.len());
+            for (bit, a1, b1, c1) in &fa4_groups {
+                next_cols[bit + 1].push(Self::xor_packed(&Self::xor_packed(a1, b1), c1));
+                lhs2.push(Self::xor_packed(a1, c1));
+                rhs2.push(Self::xor_packed(b1, c1));
+            }
+            Self::tree_inputs(trees, &mut lhs2, &mut rhs2);
+            let lhs2_refs: Vec<&PackedShareBits> = lhs2.iter().collect();
+            let rhs2_refs: Vec<&PackedShareBits> = rhs2.iter().collect();
+            let prods2 = self.and_batch_packed(
+                &PackedShareBits::concat(&lhs2_refs, is_core),
+                &PackedShareBits::concat(&rhs2_refs, is_core),
+            )?;
+            let mut off2 = 0usize;
+            for (bit, _, _, c1) in &fa4_groups {
+                let p4 = prods2.slice(off2, num_slots);
+                off2 += num_slots;
+                next_cols[bit + 2].push(Self::xor_packed(c1, &p4));
+            }
+            Self::tree_outputs(trees, &prods2, off2, is_core);
+            cols = next_cols;
+        }
+
+        // Phase 2: Standard 1-round (3, 2) CSA layers until every column has <= 2 bits.
         while cols.iter().any(|c| c.len() > 2) {
             let mut lhs_vec = Vec::new();
             let mut rhs_vec = Vec::new();
@@ -5140,16 +5291,107 @@ where
             cols = next_cols;
         }
 
+        // Phase 3: Test `op_a + op_b < max_weight + 1` in 6 rounds instead of 9:
+        // 1-round public-constant CSA `op_a + op_b + (2^WIDTH - bound)` followed by a carry-only
+        // binary tree on bits `1..WIDTH` (`op_a + op_b + c_pub < 2 * 2^WIDTH`, so `c_top` and
+        // `carry_out(sum + carry)` are mutually exclusive).
+        let bound = max_weight.saturating_add(1);
         let zero_s = PackedShareBits::zeros(num_slots, is_core);
+        if bound == 0 {
+            return Ok(zero_s);
+        }
+        if bound >= (1u32 << WIDTH) {
+            return Ok(self.not_packed(&zero_s));
+        }
         let mut op_a = Vec::with_capacity(WIDTH);
         let mut op_b = Vec::with_capacity(WIDTH);
         for col in &cols {
             op_a.push(col.first().cloned().unwrap_or_else(|| zero_s.clone()));
             op_b.push(col.get(1).cloned().unwrap_or_else(|| zero_s.clone()));
         }
-        let mut weight_bits = self.kogge_stone_add(&op_a, &op_b)?;
-        weight_bits.truncate(WIDTH);
-        self.kogge_stone_lt_public(&weight_bits, &vec![max_weight + 1; num_slots])
+        let c_pub = (1u32 << WIDTH) - bound;
+        let mut csa_lhs: Vec<PackedShareBits> = op_a.clone();
+        let mut csa_rhs: Vec<PackedShareBits> = op_b.clone();
+        Self::tree_inputs(trees, &mut csa_lhs, &mut csa_rhs);
+        let csa_lhs_refs: Vec<&PackedShareBits> = csa_lhs.iter().collect();
+        let csa_rhs_refs: Vec<&PackedShareBits> = csa_rhs.iter().collect();
+        let ab_and_all = self.and_batch_packed(
+            &PackedShareBits::concat(&csa_lhs_refs, is_core),
+            &PackedShareBits::concat(&csa_rhs_refs, is_core),
+        )?;
+        Self::tree_outputs(trees, &ab_and_all, WIDTH * num_slots, is_core);
+
+        let mut sum_bits = Vec::with_capacity(WIDTH);
+        let mut carry_bits = Vec::with_capacity(WIDTH + 1);
+        carry_bits.push(zero_s.clone());
+        for k in 0..WIDTH {
+            let ab_xor = Self::xor_packed(&op_a[k], &op_b[k]);
+            let ab_and = ab_and_all.slice(k * num_slots, num_slots);
+            if ((c_pub >> k) & 1) != 0 {
+                sum_bits.push(self.not_packed(&ab_xor));
+                carry_bits.push(Self::xor_packed(&ab_xor, &ab_and));
+            } else {
+                sum_bits.push(ab_xor);
+                carry_bits.push(ab_and);
+            }
+        }
+        // Bit 0 has `carry_bits[0] == 0`, so carry into bit 1 is 0; compute carry-out of bits `1..WIDTH`.
+        let mut g_lhs: Vec<PackedShareBits> = sum_bits[1..].to_vec();
+        let mut g_rhs: Vec<PackedShareBits> = carry_bits[1..WIDTH].to_vec();
+        Self::tree_inputs(trees, &mut g_lhs, &mut g_rhs);
+        let g_lhs_refs: Vec<&PackedShareBits> = g_lhs.iter().collect();
+        let g_rhs_refs: Vec<&PackedShareBits> = g_rhs.iter().collect();
+        let g_prods = self.and_batch_packed(
+            &PackedShareBits::concat(&g_lhs_refs, is_core),
+            &PackedShareBits::concat(&g_rhs_refs, is_core),
+        )?;
+        Self::tree_outputs(trees, &g_prods, (WIDTH - 1) * num_slots, is_core);
+
+        let mut segs: Vec<(PackedShareBits, PackedShareBits)> = (1..WIDTH)
+            .map(|k| {
+                let g = g_prods.slice((k - 1) * num_slots, num_slots);
+                let p = Self::xor_packed(&sum_bits[k], &carry_bits[k]);
+                (g, p)
+            })
+            .collect();
+        while segs.len() > 1 {
+            let pairs = segs.len() / 2;
+            let mut m_lhs: Vec<PackedShareBits> = Vec::with_capacity(2 * pairs + trees.len());
+            let mut m_rhs: Vec<PackedShareBits> = Vec::with_capacity(2 * pairs + trees.len());
+            for k in 0..pairs {
+                m_lhs.push(segs[2 * k + 1].1.clone());
+                m_rhs.push(segs[2 * k].0.clone());
+            }
+            for k in 1..pairs {
+                m_lhs.push(segs[2 * k + 1].1.clone());
+                m_rhs.push(segs[2 * k].1.clone());
+            }
+            Self::tree_inputs(trees, &mut m_lhs, &mut m_rhs);
+            let m_lhs_refs: Vec<&PackedShareBits> = m_lhs.iter().collect();
+            let m_rhs_refs: Vec<&PackedShareBits> = m_rhs.iter().collect();
+            let m_prods = self.and_batch_packed(
+                &PackedShareBits::concat(&m_lhs_refs, is_core),
+                &PackedShareBits::concat(&m_rhs_refs, is_core),
+            )?;
+            let mut next_segs = Vec::with_capacity(pairs + (segs.len() % 2));
+            for k in 0..pairs {
+                let pg = m_prods.slice(k * num_slots, num_slots);
+                let new_g = Self::xor_packed(&segs[2 * k + 1].0, &pg);
+                let new_p = if k == 0 {
+                    PackedShareBits::default()
+                } else {
+                    m_prods.slice((pairs + k - 1) * num_slots, num_slots)
+                };
+                next_segs.push((new_g, new_p));
+            }
+            if segs.len() % 2 == 1 {
+                next_segs.push(segs.pop().unwrap());
+            }
+            Self::tree_outputs(trees, &m_prods, (2 * pairs - 1) * num_slots, is_core);
+            segs = next_segs;
+        }
+        let ge_bound = Self::xor_packed(&carry_bits[WIDTH], &segs[0].0);
+        Ok(self.not_packed(&ge_bound))
     }
 
     pub fn sample_offline_20bit_y_and_w_masks(
@@ -8813,6 +9055,99 @@ mod tests {
         .unwrap();
         for bits in outputs {
             assert_eq!(bits, [1, 1, 0, 1, 1, 0, 1, 1, 1, 1, 0, 0]);
+        }
+    }
+
+    #[test]
+    fn signing_intervals_for_batch_matches_reference_on_shared_v_and_z() {
+        let q = Q as u32;
+        let mut z_cases = Vec::new();
+        let mut v_cases = Vec::new();
+        // Cover all 64 pairs of 3-bit digits across every 3-bit position plus wrap/edge cases.
+        for a in 0..8u32 {
+            for b in 0..8u32 {
+                let shift = ((a * 3) % 7) * 3;
+                let x = (a << shift) % q;
+                let bound = ((b << shift) + 1).min(q);
+                v_cases.push((x, (0, bound), (q - 1, bound), (bound.min(q - 1), q - bound)));
+                z_cases.push((x, (a * 131) % q, bound));
+            }
+        }
+        for h in 0..16i32 {
+            let center = h * 2 * GAMMA2;
+            let env_w = (3 * 2 * GAMMA2) as u32;
+            let r0_rad = GAMMA2 - BETA;
+            let r0_sh = mod_q(i64::from(r0_rad - 1 - center)) as u32;
+            let r0_lim = (2 * r0_rad - 1) as u32;
+            let env_sh = mod_q(i64::from(3 * GAMMA2 - 1 - center)) as u32;
+            let hint_sh = mod_q(i64::from(GAMMA2 - 1 - center)) as u32;
+            let hint_lim = (2 * GAMMA2) as u32;
+            for side in [-r0_rad, -r0_rad + 1, 0, r0_rad - 1, r0_rad, GAMMA2, -GAMMA2] {
+                let x = mod_q(i64::from(center + side)) as u32;
+                v_cases.push((x, (env_sh, env_w), (r0_sh, r0_lim), (hint_sh, hint_lim)));
+                z_cases.push((x, (GAMMA1 - BETA - 1) as u32, (2 * (GAMMA1 - BETA) - 1) as u32));
+            }
+        }
+        v_cases.extend([
+            (0, (0, 0), (0, q), (q - 1, 1)),
+            (q - 1, (1, 1), (q - 1, q), (1, 0)),
+        ]);
+        z_cases.extend([(0, 0, 0), (0, 0, q), (q - 1, 1, 1), (1, 1, 0)]);
+
+        let nz = z_cases.len();
+        let nv = v_cases.len();
+        let exp_z: Vec<u8> = z_cases.iter().map(|&(x, d, b)| u8::from((x + d) % q < b)).collect();
+        let exp_env: Vec<u8> = v_cases.iter().map(|&(x, (d, b), _, _)| u8::from((x + d) % q < b)).collect();
+        let exp_r0: Vec<u8> = v_cases.iter().map(|&(x, _, (d, b), _)| u8::from((x + d) % q < b)).collect();
+        let exp_hint: Vec<u8> = v_cases.iter().map(|&(x, _, _, (d, b))| u8::from((x + d) % q < b)).collect();
+
+        let outputs = run_in_memory_3_party_circuit(false, |eng| {
+            let z_in: Vec<_> = (0..23)
+                .map(|j| PackedShareBits::from_local_bits(nz, true, |i| (z_cases[i].0 >> j) & 1 != 0))
+                .collect();
+            let v_in: Vec<_> = (0..23)
+                .map(|j| PackedShareBits::from_local_bits(nv, true, |i| (v_cases[i].0 >> j) & 1 != 0))
+                .collect();
+            let z_dealt = eng.deal_core_bit_planes((eng.my_idx < eng.num_dealers).then_some(z_in.as_slice()), 23, nz)?;
+            let v_dealt = eng.deal_core_bit_planes((eng.my_idx < eng.num_dealers).then_some(v_in.as_slice()), 23, nv)?;
+            let zd: Vec<_> = z_cases.iter().map(|c| c.1).collect();
+            let zb: Vec<_> = z_cases.iter().map(|c| c.2).collect();
+            let ed: Vec<_> = v_cases.iter().map(|c| c.1 .0).collect();
+            let eb: Vec<_> = v_cases.iter().map(|c| c.1 .1).collect();
+            let rd: Vec<_> = v_cases.iter().map(|c| c.2 .0).collect();
+            let rb: Vec<_> = v_cases.iter().map(|c| c.2 .1).collect();
+            let hd: Vec<_> = v_cases.iter().map(|c| c.3 .0).collect();
+            let hb: Vec<_> = v_cases.iter().map(|c| c.3 .1).collect();
+            let (z_lt, env_lt, r0_lt, hint_lt) = eng.signing_intervals_for_batch(
+                &z_dealt[0], &zd, &zb, &v_dealt[0], &ed, &eb, &rd, &rb, &hd, &hb,
+            )?;
+            let all = PackedShareBits::concat(&[&z_lt, &env_lt, &r0_lt, &hint_lt], eng.is_core());
+            eng.authenticate_and_open_bits_with_spdz_mac([78; 32], 3, &all, false)
+        })
+        .unwrap();
+        for bits in outputs {
+            assert_eq!(bits[..nz], exp_z);
+            assert_eq!(bits[nz..nz + nv], exp_env);
+            assert_eq!(bits[nz + nv..nz + 2 * nv], exp_r0);
+            assert_eq!(bits[nz + 2 * nv..], exp_hint);
+        }
+    }
+
+    #[test]
+    fn signing_reductions_depth2_popcount_matches_exact_boundaries() {
+        let weights = [0usize, 1, 6, 7, 8, 54, 55, 56, 57, 512, 1535, 1536];
+        let expected: Vec<u8> = weights.iter().map(|&w| u8::from(w <= OMEGA)).collect();
+        let outputs = run_in_memory_3_party_circuit(false, |eng| {
+            let slots: Vec<_> = weights
+                .iter()
+                .map(|&w| PackedShareBits::from_local_bits(K * 256, true, |i| i < w))
+                .collect();
+            let res = eng.popcount_le_public_multi(&slots, OMEGA as u32)?;
+            eng.authenticate_and_open_bits_with_spdz_mac([79; 32], 4, &res, false)
+        })
+        .unwrap();
+        for bits in outputs {
+            assert_eq!(bits, expected);
         }
     }
 

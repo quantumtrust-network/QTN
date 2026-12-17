@@ -245,21 +245,25 @@ fn prepare_inventory(t: usize, slots: usize) {
         .collect();
     let results: Vec<_> = jobs.into_iter().map(|j| j.join().unwrap()).collect();
     let elapsed = start.elapsed();
-    assert!(results.windows(2).all(|r| r[0] == r[1]));
-    let (_, rounds, bytes) = results[0];
+    assert!(results.windows(2).all(|r| r[0].0 == r[1].0 && r[0].1 == r[1].1));
+    let rounds = results[0].1;
+    let bytes = results.iter().map(|r| r.2).max().unwrap();
     eprintln!(
         "prepare parties={t} slots={slots} rounds={rounds} bytes_per_party={bytes} elapsed_us={}",
         elapsed.as_micros()
     );
-    // Keep the same meter usable against the paper's baseline checkout.
+    // Keep the same meter usable across protocol revisions.
     use qtn_mpc::active::Scalar;
-    let expected = match (qtn_zk::field_ext::Fq6::SIZE, t, slots) {
-        (48, 9, 1) => (82, 50_639_360),
-        (48, 9, 4) => (313, 202_540_032),
-        (48, 11, 4) => (330, 304_788_000),
-        (18, 9, 1) => (34, 18_990_048),
-        (18, 9, 4) => (110, 75_951_840),
-        (18, 11, 4) => (127, 114_295_860),
+    let expected = match (qtn_zk::field_ext::Fq6::DOMAIN, qtn_zk::field_ext::Fq6::SIZE, t, slots) {
+        (1, 48, 9, 1) => (82, 50_639_360),
+        (1, 48, 9, 4) => (313, 202_540_032),
+        (1, 48, 11, 4) => (330, 304_788_000),
+        (4, 18, 9, 1) => (34, 18_990_048),
+        (4, 18, 9, 4) => (110, 75_951_840),
+        (4, 18, 11, 4) => (127, 114_295_860),
+        (5, 18, 9, 1) => (7, 64_252),
+        (5, 18, 9, 4) => (7, 251_560),
+        (5, 18, 11, 4) => (7, 259_430),
         _ => panic!("unmodelled preparation fixture"),
     };
     assert_eq!((rounds, bytes), expected);

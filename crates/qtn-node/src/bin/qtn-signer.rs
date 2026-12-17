@@ -1008,7 +1008,17 @@ fn exchange(workers: &mut Workers, ids: &[u32], job: &Job) -> Result<Vec<(u32, R
                 ..
             }
     );
-    let fanout = if mesh || recovery {
+    let non_proving_signing = matches!(
+        job,
+        Job::Signing {
+            step: worker_rpc::SigningStep::Allocate { .. }
+                | worker_rpc::SigningStep::Send { .. }
+                | worker_rpc::SigningStep::Receive { .. }
+                | worker_rpc::SigningStep::ApproveLock { .. },
+            ..
+        }
+    );
+    let fanout = if mesh || recovery || non_proving_signing {
         ids.len().max(1)
     } else {
         4
@@ -1080,6 +1090,58 @@ fn exchange(workers: &mut Workers, ids: &[u32], job: &Job) -> Result<Vec<(u32, R
         {
             return Err(e);
         }
+    }
+    Ok(replies)
+}
+
+/// Parallel directed-job fanout: encodes a distinct `Job` per worker, drains every peer
+/// against one shared deadline, removes dead/timed-out pipes, and returns replies sorted by ID.
+fn exchange_each(
+    workers: &mut Workers,
+    requests: &[(u32, Job)],
+    timeout: Duration,
+) -> Result<Vec<(u32, Reply)>, String> {
+    let mut encoded = Vec::with_capacity(requests.len());
+    for (id, job) in requests {
+        let mut frame = Vec::new();
+        worker_rpc::write_frame(&mut frame, job)?;
+        encoded.push((*id, Arc::new(frame)));
+    }
+    let mut replies = Vec::with_capacity(encoded.len());
+    let mut pending = Vec::with_capacity(encoded.len());
+    let mut failure = None;
+    let until = Instant::now() + timeout;
+    for (id, frame) in encoded {
+        if workers
+            .get(&id)
+            .is_some_and(|w| w.requests.try_send(frame).is_ok())
+        {
+            pending.push(id);
+        } else {
+            workers.remove(&id);
+            failure = Some(format!("worker {id} unavailable"));
+        }
+    }
+    while !pending.is_empty() {
+        pending.retain(|&id| match workers[&id].replies.try_recv() {
+            Ok(Ok(reply)) => {
+                replies.push((id, reply));
+                false
+            }
+            Err(mpsc::TryRecvError::Empty) if Instant::now() < until => true,
+            _ => {
+                workers.remove(&id);
+                failure = Some(format!("worker {id} exited or timed out"));
+                false
+            }
+        });
+        if !pending.is_empty() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    replies.sort_by_key(|(id, _)| *id);
+    if let Some(e) = failure {
+        return Err(e);
     }
     Ok(replies)
 }

@@ -986,8 +986,7 @@ impl<E: Context> IsolatedSignerVault<E> {
         if bits < needed.dabits || triples < needed.binary_triples || masks < needed.input_masks {
             return Err("insufficient signing inventory".into());
         }
-        let mut inventory = Inventory::initialize(p)?;
-        inventory.replenish(p, triples, bits, masks)?;
+        let inventory = Inventory::prepare(p, masks)?;
         self.evaluate(batch, tr, inventory)
     }
 

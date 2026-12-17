@@ -17,6 +17,8 @@ use zeroize::{Zeroize, Zeroizing};
 
 #[path = "ceremony.rs"]
 pub mod ceremony;
+#[path = "active_fast_fq.rs"]
+mod fast_fq;
 #[path = "active_signing.rs"]
 pub mod signing;
 
@@ -31,6 +33,10 @@ pub trait Scalar: Copy + Default + Eq + Zeroize + Send + 'static {
     /// extension-by-extension product without inspecting secret coefficients.
     fn mul_point(self, id: u32) -> Self {
         self.mul(Self::at(id))
+    }
+    /// Multiply by a public base-field element (e.g. a Lagrange interpolation weight).
+    fn mul_base(self, b: Self) -> Self {
+        self.mul(b)
     }
     fn sample(rng: &mut ChaCha20Rng) -> Self;
     fn write(self, out: &mut Vec<u8>);
@@ -81,9 +87,10 @@ fn extension_inverse<F: Scalar>(x: F, p: u64, n: usize) -> F {
     pow(acc, p).mul(low)
 }
 
-/// The authenticated packet domain is the codec discriminator. Domain 1
-/// (six big-endian u64s) is retired. Never infer the codec from a row length.
-pub const FQ6_WIRE_DOMAIN: u8 = 4;
+/// The authenticated packet domain is the codec/protocol discriminator.
+/// Domains 1 (48-byte Fq6) and 4 (legacy VSS-only Prepare) are retired.
+/// Never infer the codec from a row length.
+pub const FQ6_WIRE_DOMAIN: u8 = 5;
 const _: () = assert!(Q_MLDSA < (1 << 23));
 
 impl Scalar for Fq6 {
@@ -105,6 +112,11 @@ impl Scalar for Fq6 {
     fn mul_point(self, id: u32) -> Self {
         // Canonical limb times u32 fits in 55 bits, including sparse IDs.
         Self(self.0.map(|x| (x * u64::from(id)) % Q_MLDSA))
+    }
+    #[inline]
+    fn mul_base(self, b: Self) -> Self {
+        debug_assert!(b.0[1..] == [0; 5]);
+        Self(self.0.map(|x| (x * b.0[0]) % Q_MLDSA))
     }
     fn sample(r: &mut ChaCha20Rng) -> Self {
         Self(std::array::from_fn(|_| r.random_range(0..Q_MLDSA)))
@@ -171,6 +183,15 @@ impl Scalar for Qc3 {
             }
         }
         Self(out)
+    }
+    #[inline]
+    fn mul_point(self, id: u32) -> Self {
+        Self(self.0.map(|x| mul_qc(x, u64::from(id))))
+    }
+    #[inline]
+    fn mul_base(self, b: Self) -> Self {
+        debug_assert!(b.0[1..] == [0; 2]);
+        Self(self.0.map(|x| mul_qc(x, b.0[0])))
     }
     fn sample(r: &mut ChaCha20Rng) -> Self {
         Self(std::array::from_fn(|_| r.random_range(0..Q_VETKD)))
@@ -634,7 +655,7 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
             let eval = |row: &Vec<F>| {
                 row.iter()
                     .zip(line.iter())
-                    .fold(F::default(), |a, (&w, &x)| a.add(w.mul(x)))
+                    .fold(F::default(), |a, (&w, &x)| a.add(x.mul_base(w)))
             };
             for (row, &expected) in rows.iter().zip(&line[self.f + 1..]) {
                 valid &= eval(row) == expected;
@@ -783,7 +804,7 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
         for (&id, row) in self.ids.iter().zip(rows.iter()) {
             let w = weight::<F>(&self.ids, id, 0);
             for (x, &y) in products.iter_mut().zip(row) {
-                *x = x.add(w.mul(y));
+                *x = x.add(y.mul_base(w));
             }
         }
         let mut coin = self.coin(F::DOMAIN)?;
@@ -1073,6 +1094,7 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
     }
     /// Deals a degree-$2f$ random polynomial with `Z(0) = 0` over `Fq6` across `f + 1` contributors
     /// (`1` AEAD RTT, `0` triples).
+    #[cfg(test)]
     pub(crate) fn deal_degree_2d_zero_share_fq6(&mut self) -> Result<Fq6, String> {
         let num_dealers = self.f + 1;
         let my_idx = self.participant_index()?;
@@ -1083,10 +1105,7 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
                 *c = Fq6::sample(&mut self.rng);
             }
             for &peer_id in &self.ids {
-                let val = coeffs
-                    .iter()
-                    .rev()
-                    .fold(Fq6::ZERO, |acc, &c| acc.mul(Fq6::at(peer_id)).add(c));
+                let val = evaluate(&coeffs, peer_id);
                 let mut buf = Zeroizing::new(Vec::with_capacity(Fq6::SIZE));
                 val.write(&mut buf);
                 out.push(buf);
@@ -1112,6 +1131,7 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
         Ok(sum)
     }
     /// Opens a single degree-$2f$ `Fq6` polynomial at `x = 0` using all `>= 2f + 1` roster points.
+    #[cfg(test)]
     pub(crate) fn open_degree_2d_fq6(&mut self, share: Fq6) -> Result<Fq6, String> {
         let mut bytes = Zeroizing::new(Vec::with_capacity(Fq6::SIZE));
         share.write(&mut bytes);
@@ -1127,7 +1147,7 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
                 .iter()
                 .zip(&vals[..basis_len])
                 .fold(Fq6::ZERO, |acc, (&id, &v)| {
-                    acc.add(v.mul(weight::<Fq6>(basis, id, x)))
+                    acc.add(v.mul_base(weight::<Fq6>(basis, id, x)))
                 })
         };
         for (&extra_id, &extra_v) in self.ids[basis_len..].iter().zip(&vals[basis_len..]) {
@@ -1479,5 +1499,164 @@ mod tests {
         }
         let roots: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
         assert!(roots.windows(2).all(|r| r[0] == r[1]));
+    }
+
+    #[test]
+    fn fast_fq_prepare_and_five_round_release_detect_active_attacks() {
+        // 1. Canonical 3-byte F_q edge cases.
+        for edge in [0u64, 1, 255, 256, 65_536, Q_MLDSA - 1] {
+            let mut raw = Vec::new();
+            fast_fq::write_fq(edge, &mut raw);
+            assert_eq!(raw.len(), 3);
+            assert_eq!(fast_fq::read_fq(&raw).unwrap(), edge);
+        }
+        for bad in [Q_MLDSA, 1 << 23, 1 << 24, u64::MAX] {
+            let mut raw = Vec::new();
+            fast_fq::write_fq(bad, &mut raw);
+            assert!(fast_fq::read_fq(&raw).is_err());
+        }
+
+        // 2. Honest 9-party 7-round prepare + 5-round checked base-field release, plus active
+        // Byzantine fault injection (non-degree-f PRSS, bad king product, king equivocation,
+        // bad MAC in 5-round release, and bad degree-2d commitment reveal).
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Attack {
+            None,
+            BadPrssDegree,
+            BadKingProduct,
+            KingEquivocate,
+            BadReleaseMac,
+            BadOpen2dReveal,
+        }
+        struct FaultLink {
+            inner: Link,
+            node: u32,
+            attack: Attack,
+        }
+        impl MpcTransport for FaultLink {
+            fn exchange(&mut self, mut out: Vec<Packet>) -> Result<Vec<Packet>, String> {
+                if self.node == 1 {
+                    for p in &mut out {
+                        match (self.attack, p.phase) {
+                            (Attack::BadPrssDegree, 17) if p.receiver == 9 && p.payload.len() >= 3 => {
+                                // Corrupt one non-basis base-field share so x[0] has degree > f.
+                                let v = fast_fq::read_fq(&p.payload[..3]).unwrap();
+                                let mut fixed = Vec::with_capacity(3);
+                                fast_fq::write_fq((v + 1) % Q_MLDSA, &mut fixed);
+                                p.payload[..3].copy_from_slice(&fixed);
+                            }
+                            (Attack::BadKingProduct, 19) if p.receiver != 1 && p.payload.len() >= 18 => {
+                                let mut v = Fq6::read(&p.payload[..18]).unwrap();
+                                v = v.add(Fq6::ONE);
+                                let mut enc = Vec::with_capacity(18);
+                                v.write(&mut enc);
+                                p.payload[..18].copy_from_slice(&enc);
+                            }
+                            (Attack::KingEquivocate, 19) if p.receiver == 2 && p.payload.len() >= 18 => {
+                                let mut v = Fq6::read(&p.payload[..18]).unwrap();
+                                v = v.add(Fq6::ONE);
+                                let mut enc = Vec::with_capacity(18);
+                                v.write(&mut enc);
+                                p.payload[..18].copy_from_slice(&enc);
+                            }
+                            (Attack::BadOpen2dReveal, 16) if p.receiver != 1 && p.payload.len() == 18 => {
+                                let mut v = Fq6::read(&p.payload).unwrap();
+                                v = v.add(Fq6::ONE);
+                                let mut enc = Vec::with_capacity(18);
+                                v.write(&mut enc);
+                                p.payload.copy_from_slice(&enc);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                self.inner.exchange(out)
+            }
+        }
+
+        for attack in [
+            Attack::None,
+            Attack::BadPrssDegree,
+            Attack::BadKingProduct,
+            Attack::KingEquivocate,
+            Attack::BadReleaseMac,
+            Attack::BadOpen2dReveal,
+        ] {
+            let (channels, receivers): (Vec<_>, Vec<_>) = (1..=9).map(|_| channel()).unzip();
+            let mut pks = BTreeMap::new();
+            let mut sks = Vec::new();
+            for i in 1..=9 {
+                let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&[i as u8 + 30; 32]);
+                pks.insert(i, pk.into_bytes());
+                sks.push(Zeroizing::new(sk.into_bytes()));
+            }
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(9));
+            let mut threads = Vec::new();
+            for (idx, (rx, sk)) in receivers.into_iter().zip(sks).enumerate() {
+                let node = idx as u32 + 1;
+                let mut p = LocalMpcParticipant::new(
+                    node,
+                    4,
+                    [44; 32],
+                    pks.clone(),
+                    sk,
+                    FaultLink {
+                        inner: Link {
+                            channels: channels.clone(),
+                            rx,
+                            barrier: barrier.clone(),
+                        },
+                        node,
+                        attack,
+                    },
+                )
+                .unwrap();
+                threads.push(std::thread::spawn(move || {
+                    let prep = p.prepare_base_fq_masks(None, 32);
+                    match attack {
+                        Attack::BadPrssDegree | Attack::BadKingProduct | Attack::KingEquivocate => {
+                            assert!(prep.is_err(), "expected prepare abort for attack");
+                            return;
+                        }
+                        _ => {}
+                    }
+                    let (alpha, blind, z0_2d, mut masks) = prep.unwrap();
+                    assert_eq!(p.round, 7);
+                    assert_eq!(masks.len(), 32);
+                    if attack == Attack::BadReleaseMac && node == 1 {
+                        masks[0].mac = masks[0].mac.add(Fq6::ONE);
+                    }
+                    let before = p.round;
+                    let opened = p.checked_open_base_fq_with_blind(alpha, blind, z0_2d, &masks);
+                    match attack {
+                        Attack::None => {
+                            let vals = opened.unwrap();
+                            assert_eq!(p.round - before, 5);
+                            assert_eq!(vals.len(), 32);
+                            assert!(vals.iter().all(|&v| v < Q_MLDSA));
+                        }
+                        Attack::BadReleaseMac => {
+                            assert!(opened.is_err(), "node {node} must reject BadReleaseMac");
+                            assert!(p.failed);
+                        }
+                        Attack::BadOpen2dReveal => {
+                            // Node 1 only tampers outbound reveal packets on the final round while
+                            // keeping its local self-delivery honest; every honest party must abort.
+                            if node != 1 {
+                                assert!(
+                                    opened.is_err(),
+                                    "honest node {node} must reject BadOpen2dReveal"
+                                );
+                                assert!(p.failed);
+                            }
+                        }
+                        _ => unreachable!(),
+                    }
+                }));
+            }
+            for t in threads {
+                t.join().unwrap();
+            }
+        }
     }
 }

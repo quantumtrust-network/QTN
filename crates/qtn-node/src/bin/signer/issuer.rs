@@ -897,7 +897,7 @@ fn advance(
         }
         out.push((header, deliveries));
     }
-    let mut ready = BTreeMap::new();
+    let mut receive_jobs = Vec::with_capacity(ids.len());
     for &id in ids {
         let messages = out
             .iter()
@@ -913,18 +913,28 @@ fn advance(
             input: input.clone(),
             messages,
         };
-        let (node, row) = match exchange(workers, &[id], &job(step))?.pop() {
-            Some((_, Reply::Ready { node, ready })) => (node, ready),
-            Some((
-                _,
-                Reply::Complaint {
-                    anchor,
-                    sender,
-                    original,
-                    complaint,
-                    context,
-                },
-            )) => {
+        receive_jobs.push((id, job(step)));
+    }
+    let receive_replies = super::exchange_each(workers, &receive_jobs, Duration::from_secs(35))?;
+    if let Some((_, first_req)) = receive_jobs.first() {
+        record_refusals(ids, first_req, &receive_replies, refused);
+    }
+    if !receive_replies.iter().map(|r| r.0).eq(ids.iter().copied()) {
+        return Err("missing receiver response".into());
+    }
+    let mut ready = BTreeMap::new();
+    // Process replies in deterministic ascending recipient order to preserve
+    // complaint priority, evidence filing and cancellation semantics.
+    for (id, reply) in receive_replies {
+        let (node, row) = match reply {
+            Reply::Ready { node, ready } => (node, ready),
+            Reply::Complaint {
+                anchor,
+                sender,
+                original,
+                complaint,
+                context,
+            } => {
                 let (h, list) = out
                     .iter()
                     .find(|(h, _)| h.sender == sender)
@@ -944,6 +954,8 @@ fn advance(
                         complaint,
                     },
                 );
+                let answer_replies = super::exchange(workers, &[sender], &request)?;
+                record_refusals(&[sender], &request, &answer_replies, refused);
                 if let Some((
                     _,
                     Reply::Answer {
@@ -951,7 +963,7 @@ fn advance(
                         defense,
                         historical_shares,
                     },
-                )) = exchange(workers, &[sender], &request)?.pop()
+                )) = answer_replies.into_iter().next()
                 {
                     let first = HeaderClaim {
                         commitments: h.commitments.clone(),
@@ -1028,14 +1040,13 @@ fn advance(
     if ready.values().any(|r| r.headers != headers) {
         return Err("delivery coverage mismatch".into());
     }
-    let votes = collect_votes(exchange(
-        workers,
-        ids,
-        &job(Step::ApproveLock {
-            headers: headers.clone(),
-            ready: ready.clone(),
-        }),
-    )?)?;
+    let lock_job = job(Step::ApproveLock {
+        headers: headers.clone(),
+        ready: ready.clone(),
+    });
+    let lock_replies = super::exchange(workers, ids, &lock_job)?;
+    record_refusals(ids, &lock_job, &lock_replies, refused);
+    let votes = collect_votes(lock_replies)?;
     Ok(Action::LockSigningBatch {
         headers,
         ready,
@@ -1328,6 +1339,160 @@ fn admitted_inventory_is_one_shot_and_requires_the_same_workers_and_manifest() {
         }
         assert!(scheduler.first_batch.is_none());
     }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn parallel_receive_fans_out_concurrently_across_selected_workers() {
+    use serde_bytes::{ByteArray, ByteBuf};
+    let dir = std::env::temp_dir().join(format!(
+        "qtn-par-rx-{}-{}",
+        std::process::id(),
+        qtn_core::clock::unix_now_ms()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let barrier = Arc::new(std::sync::Barrier::new(9));
+    let mut workers = Workers::new();
+    for node in 1..=9u32 {
+        let child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let (requests, rx) = mpsc::sync_channel::<Arc<Vec<u8>>>(1);
+        let (tx, replies) = mpsc::sync_channel(1);
+        let key = MlDsa65PrivateKey::from_seed_bytes([node as u8; 32]);
+        let auth = Some(ByteArray::new(*key.raw_pk_bytes()));
+        let b = Arc::clone(&barrier);
+        std::thread::spawn(move || {
+            while let Ok(frame) = rx.recv() {
+                let raw = worker_rpc::read_frame(&mut frame.as_slice())
+                    .unwrap()
+                    .unwrap();
+                let job: Job = qtn_zk::threshold::decode(&raw, worker_rpc::MAX_JOB).unwrap();
+                let reply = match job {
+                    Job::Status => Reply::Status {
+                        node,
+                        height: 1,
+                        consumed: 0,
+                    },
+                    Job::Discard => Reply::Discarded,
+                    Job::Prepare { .. } => Reply::Prepared {
+                        digest: Id::new([5; 32]),
+                    },
+                    Job::Signing {
+                        decision,
+                        step: Step::Allocate { .. },
+                        ..
+                    } => Reply::Vote {
+                        node,
+                        digest: decision,
+                        signature: qtn_core::p2p_node::sign_threshold_vote(
+                            node,
+                            "BeginSigningAttempt",
+                            &decision,
+                            key.raw_sk_bytes(),
+                        )
+                        .unwrap(),
+                    },
+                    Job::Signing {
+                        step: Step::Send { .. },
+                        ..
+                    } => Reply::Outbox {
+                        header: SignedHeader {
+                            sender: node,
+                            commitments: vec![],
+                            ciphertext_root: Id::new([node as u8; 32]),
+                            proof: ByteBuf::new(),
+                            signature: ByteBuf::new(),
+                        },
+                        deliveries: (1..=9)
+                            .map(|receiver| qtn_core::signing_batch::DirectedCiphertext {
+                                receiver,
+                                ciphertext: ByteBuf::new(),
+                                path: vec![],
+                            })
+                            .collect(),
+                    },
+                    Job::Signing {
+                        step: Step::Receive { messages, .. },
+                        ..
+                    } => {
+                        // A serial Receive loop would deadlock at this 9-way barrier.
+                        b.wait();
+                        assert_eq!(messages.len(), 9);
+                        assert!(messages.iter().all(|(_, d)| d.receiver == node));
+                        Reply::Ready {
+                            node,
+                            ready: qtn_core::threshold::DeliveryReady {
+                                headers: messages
+                                    .iter()
+                                    .map(|(h, _)| (h.sender, h.ciphertext_root))
+                                    .collect(),
+                                signature: ByteBuf::new(),
+                            },
+                        }
+                    }
+                    Job::Signing {
+                        decision,
+                        step: Step::ApproveLock { ready, .. },
+                        ..
+                    } => {
+                        assert_eq!(ready.len(), 9);
+                        Reply::Vote {
+                            node,
+                            digest: decision,
+                            signature: ByteBuf::from(vec![node as u8]),
+                        }
+                    }
+                    _ => panic!("unexpected job"),
+                };
+                if tx.send(Ok(reply)).is_err() {
+                    break;
+                }
+            }
+        });
+        workers.insert(
+            node,
+            DriverWorker {
+                child,
+                requests,
+                replies,
+                auth,
+            },
+        );
+    }
+    let mut scheduler = Scheduler::default();
+    let plan = fault_plan(BTreeMap::new());
+    std::fs::write(dir.join("1-0.cbor"), cbor2::to_canonical_vec(&plan).unwrap()).unwrap();
+    let mut order = json!({
+        "kind":"x509_sign", "key_slot":2, "issuer_threshold":9, "call_id":1,
+        "next_attempt":0, "expires_at_height":100, "attempt_deadline":50,
+    });
+    let poll = |s: &mut Scheduler, w: &mut Workers, o: &Value| {
+        let bytes = s
+            .poll(w, std::slice::from_ref(o), ThresholdKeySlot::Ica, 3, &dir, &dir)
+            .unwrap()
+            .unwrap();
+        qtn_zk::threshold::decode::<ThresholdCommand>(&bytes, worker_rpc::MAX_JOB)
+            .unwrap()
+            .action
+    };
+    assert!(matches!(
+        poll(&mut scheduler, &mut workers, &order),
+        Action::BeginSigningAttempt { .. }
+    ));
+    scheduler.after_admission(&mut workers);
+    order["next_attempt"] = json!(1);
+    order["signing_batch"] = json!({
+        "bundle_id": plan.manifest.bundle_id, "batch": 0, "context_hex": hex::encode([83; 32])
+    });
+    assert!(matches!(
+        poll(&mut scheduler, &mut workers, &order),
+        Action::LockSigningBatch { .. }
+    ));
     std::fs::remove_dir_all(dir).unwrap();
 }
 
