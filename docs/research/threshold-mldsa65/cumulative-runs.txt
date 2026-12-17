@@ -1,0 +1,1260 @@
+# block=1 code=A commit=6e3e36c81e9b31c042ec6c5751e2d27032a2f99c
+sample=1
+traffic parties=9 phase=prepare rounds=82 payload=455754240 signatures=0 max_sender=50639360
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=113 payload=102705008 signatures=1940544 max_sender=12431216
+traffic parties=9 phase=release rounds=18 payload=4799232 signatures=2910816 max_sender=856672
+timing parties=9 prep_us=789256 online_us=332188
+traffic parties=11 phase=prepare rounds=93 payload=838247520 signatures=0 max_sender=76204320
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=114 payload=160149820 signatures=2964880 max_sender=15934240
+traffic parties=11 phase=release rounds=18 payload=7443040 signatures=4447320 max_sender=1081040
+timing parties=11 prep_us=1581154 online_us=485186
+prepare parties=9 slots=4 rounds=313 bytes_per_party=202540032 elapsed_us=3058894
+prepare parties=11 slots=4 rounds=330 bytes_per_party=304788000 elapsed_us=6453050
+sample=2
+traffic parties=9 phase=prepare rounds=82 payload=455754240 signatures=0 max_sender=50639360
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=113 payload=102705008 signatures=1940544 max_sender=12431216
+traffic parties=9 phase=release rounds=18 payload=4799232 signatures=2910816 max_sender=856672
+timing parties=9 prep_us=768349 online_us=348058
+traffic parties=11 phase=prepare rounds=93 payload=838247520 signatures=0 max_sender=76204320
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=114 payload=160149820 signatures=2964880 max_sender=15934240
+traffic parties=11 phase=release rounds=18 payload=7443040 signatures=4447320 max_sender=1081040
+timing parties=11 prep_us=1679138 online_us=546828
+prepare parties=9 slots=4 rounds=313 bytes_per_party=202540032 elapsed_us=3096915
+prepare parties=11 slots=4 rounds=330 bytes_per_party=304788000 elapsed_us=6970077
+sample=3
+traffic parties=9 phase=prepare rounds=82 payload=455754240 signatures=0 max_sender=50639360
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=113 payload=102705008 signatures=1940544 max_sender=12431216
+traffic parties=9 phase=release rounds=18 payload=4799232 signatures=2910816 max_sender=856672
+timing parties=9 prep_us=783198 online_us=330047
+traffic parties=11 phase=prepare rounds=93 payload=838247520 signatures=0 max_sender=76204320
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=114 payload=160149820 signatures=2964880 max_sender=15934240
+traffic parties=11 phase=release rounds=18 payload=7443040 signatures=4447320 max_sender=1081040
+timing parties=11 prep_us=1700258 online_us=493718
+prepare parties=9 slots=4 rounds=313 bytes_per_party=202540032 elapsed_us=3440845
+prepare parties=11 slots=4 rounds=330 bytes_per_party=304788000 elapsed_us=6687577
+sample=4
+traffic parties=9 phase=prepare rounds=82 payload=455754240 signatures=0 max_sender=50639360
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=113 payload=102705008 signatures=1940544 max_sender=12431216
+traffic parties=9 phase=release rounds=18 payload=4799232 signatures=2910816 max_sender=856672
+timing parties=9 prep_us=888932 online_us=340077
+traffic parties=11 phase=prepare rounds=93 payload=838247520 signatures=0 max_sender=76204320
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=114 payload=160149820 signatures=2964880 max_sender=15934240
+traffic parties=11 phase=release rounds=18 payload=7443040 signatures=4447320 max_sender=1081040
+timing parties=11 prep_us=1682060 online_us=482169
+sample=5
+traffic parties=9 phase=prepare rounds=82 payload=455754240 signatures=0 max_sender=50639360
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=113 payload=102705008 signatures=1940544 max_sender=12431216
+traffic parties=9 phase=release rounds=18 payload=4799232 signatures=2910816 max_sender=856672
+timing parties=9 prep_us=862143 online_us=361841
+traffic parties=11 phase=prepare rounds=93 payload=838247520 signatures=0 max_sender=76204320
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=114 payload=160149820 signatures=2964880 max_sender=15934240
+traffic parties=11 phase=release rounds=18 payload=7443040 signatures=4447320 max_sender=1081040
+timing parties=11 prep_us=1727234 online_us=457567
+test traffic::timing_samples ... ok
+# block=1 code=B commit=28841c8c9265b7efd0dd5612210440a63c90996c
+sample=1
+traffic parties=9 phase=prepare rounds=34 payload=170910432 signatures=0 max_sender=18990048
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=100 payload=85107200 signatures=1940544 max_sender=10475904
+traffic parties=9 phase=release rounds=18 payload=1809792 signatures=2910816 max_sender=524512
+timing parties=9 prep_us=201603 online_us=336066
+traffic parties=11 phase=prepare rounds=34 payload=314341500 signatures=0 max_sender=28576500
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=100 payload=132685900 signatures=2964880 max_sender=13437520
+traffic parties=11 phase=release rounds=18 payload=2806540 signatures=4447320 max_sender=659540
+timing parties=11 prep_us=388334 online_us=467555
+prepare parties=9 slots=4 rounds=110 bytes_per_party=75951840 elapsed_us=887677
+prepare parties=11 slots=4 rounds=127 bytes_per_party=114295860 elapsed_us=1515020
+sample=2
+traffic parties=9 phase=prepare rounds=34 payload=170910432 signatures=0 max_sender=18990048
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=100 payload=85107200 signatures=1940544 max_sender=10475904
+traffic parties=9 phase=release rounds=18 payload=1809792 signatures=2910816 max_sender=524512
+timing parties=9 prep_us=208236 online_us=330364
+traffic parties=11 phase=prepare rounds=34 payload=314341500 signatures=0 max_sender=28576500
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=100 payload=132685900 signatures=2964880 max_sender=13437520
+traffic parties=11 phase=release rounds=18 payload=2806540 signatures=4447320 max_sender=659540
+timing parties=11 prep_us=383216 online_us=443540
+prepare parties=9 slots=4 rounds=110 bytes_per_party=75951840 elapsed_us=830715
+prepare parties=11 slots=4 rounds=127 bytes_per_party=114295860 elapsed_us=1493790
+sample=3
+traffic parties=9 phase=prepare rounds=34 payload=170910432 signatures=0 max_sender=18990048
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=100 payload=85107200 signatures=1940544 max_sender=10475904
+traffic parties=9 phase=release rounds=18 payload=1809792 signatures=2910816 max_sender=524512
+timing parties=9 prep_us=200534 online_us=322113
+traffic parties=11 phase=prepare rounds=34 payload=314341500 signatures=0 max_sender=28576500
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=100 payload=132685900 signatures=2964880 max_sender=13437520
+traffic parties=11 phase=release rounds=18 payload=2806540 signatures=4447320 max_sender=659540
+timing parties=11 prep_us=369823 online_us=496820
+prepare parties=9 slots=4 rounds=110 bytes_per_party=75951840 elapsed_us=754161
+prepare parties=11 slots=4 rounds=127 bytes_per_party=114295860 elapsed_us=1532074
+sample=4
+traffic parties=9 phase=prepare rounds=34 payload=170910432 signatures=0 max_sender=18990048
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=100 payload=85107200 signatures=1940544 max_sender=10475904
+traffic parties=9 phase=release rounds=18 payload=1809792 signatures=2910816 max_sender=524512
+timing parties=9 prep_us=202156 online_us=320746
+traffic parties=11 phase=prepare rounds=34 payload=314341500 signatures=0 max_sender=28576500
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=100 payload=132685900 signatures=2964880 max_sender=13437520
+traffic parties=11 phase=release rounds=18 payload=2806540 signatures=4447320 max_sender=659540
+timing parties=11 prep_us=382092 online_us=429859
+sample=5
+traffic parties=9 phase=prepare rounds=34 payload=170910432 signatures=0 max_sender=18990048
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=100 payload=85107200 signatures=1940544 max_sender=10475904
+traffic parties=9 phase=release rounds=18 payload=1809792 signatures=2910816 max_sender=524512
+timing parties=9 prep_us=185967 online_us=305174
+traffic parties=11 phase=prepare rounds=34 payload=314341500 signatures=0 max_sender=28576500
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=100 payload=132685900 signatures=2964880 max_sender=13437520
+traffic parties=11 phase=release rounds=18 payload=2806540 signatures=4447320 max_sender=659540
+timing parties=11 prep_us=371064 online_us=448410
+test traffic::timing_samples ... ok
+# block=1 code=C commit=22d2f98ef8be03f88ac0abeb03dfdc4c0dcc8e7a
+sample=1
+traffic parties=9 phase=prepare rounds=7 payload=577512 signatures=0 max_sender=64252
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=89 payload=72006064 signatures=1455408 max_sender=8605984
+traffic parties=9 phase=release rounds=5 payload=284688 signatures=1212840 max_sender=166392
+timing parties=9 prep_us=5716 online_us=251222
+traffic parties=11 phase=prepare rounds=7 payload=731320 signatures=0 max_sender=66572
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=89 payload=112685420 signatures=2223660 max_sender=11091260
+traffic parties=11 phase=release rounds=5 payload=434940 signatures=1853050 max_sender=208040
+timing parties=11 prep_us=4159 online_us=344194
+prepare parties=9 slots=4 rounds=7 bytes_per_party=251560 elapsed_us=10795
+prepare parties=11 slots=4 rounds=7 bytes_per_party=259430 elapsed_us=13127
+sample=2
+traffic parties=9 phase=prepare rounds=7 payload=577512 signatures=0 max_sender=64252
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=89 payload=72006064 signatures=1455408 max_sender=8605984
+traffic parties=9 phase=release rounds=5 payload=284688 signatures=1212840 max_sender=166392
+timing parties=9 prep_us=3373 online_us=250876
+traffic parties=11 phase=prepare rounds=7 payload=731320 signatures=0 max_sender=66572
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=89 payload=112685420 signatures=2223660 max_sender=11091260
+traffic parties=11 phase=release rounds=5 payload=434940 signatures=1853050 max_sender=208040
+timing parties=11 prep_us=4287 online_us=343271
+prepare parties=9 slots=4 rounds=7 bytes_per_party=251560 elapsed_us=11185
+prepare parties=11 slots=4 rounds=7 bytes_per_party=259430 elapsed_us=13105
+sample=3
+traffic parties=9 phase=prepare rounds=7 payload=577512 signatures=0 max_sender=64252
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=89 payload=72006064 signatures=1455408 max_sender=8605984
+traffic parties=9 phase=release rounds=5 payload=284688 signatures=1212840 max_sender=166392
+timing parties=9 prep_us=3272 online_us=247649
+traffic parties=11 phase=prepare rounds=7 payload=731320 signatures=0 max_sender=66572
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=89 payload=112685420 signatures=2223660 max_sender=11091260
+traffic parties=11 phase=release rounds=5 payload=434940 signatures=1853050 max_sender=208040
+timing parties=11 prep_us=4117 online_us=413530
+prepare parties=9 slots=4 rounds=7 bytes_per_party=251560 elapsed_us=14213
+prepare parties=11 slots=4 rounds=7 bytes_per_party=259430 elapsed_us=15495
+sample=4
+traffic parties=9 phase=prepare rounds=7 payload=577512 signatures=0 max_sender=64252
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=89 payload=72006064 signatures=1455408 max_sender=8605984
+traffic parties=9 phase=release rounds=5 payload=284688 signatures=1212840 max_sender=166392
+timing parties=9 prep_us=4015 online_us=246136
+traffic parties=11 phase=prepare rounds=7 payload=731320 signatures=0 max_sender=66572
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=89 payload=112685420 signatures=2223660 max_sender=11091260
+traffic parties=11 phase=release rounds=5 payload=434940 signatures=1853050 max_sender=208040
+timing parties=11 prep_us=4077 online_us=355276
+sample=5
+traffic parties=9 phase=prepare rounds=7 payload=577512 signatures=0 max_sender=64252
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=89 payload=72006064 signatures=1455408 max_sender=8605984
+traffic parties=9 phase=release rounds=5 payload=284688 signatures=1212840 max_sender=166392
+timing parties=9 prep_us=3409 online_us=295128
+traffic parties=11 phase=prepare rounds=7 payload=731320 signatures=0 max_sender=66572
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=89 payload=112685420 signatures=2223660 max_sender=11091260
+traffic parties=11 phase=release rounds=5 payload=434940 signatures=1853050 max_sender=208040
+timing parties=11 prep_us=6147 online_us=433104
+test traffic::timing_samples ... ok
+# block=1 code=D commit=2e63635ac6b11ea9b78eb29895706c6afacf8cf6
+sample=1
+traffic parties=9 phase=prepare rounds=6 payload=577512 signatures=0 max_sender=64252
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=87 payload=72004912 signatures=1212840 max_sender=8579032
+traffic parties=9 phase=release rounds=4 payload=284688 signatures=970272 max_sender=139440
+timing parties=9 prep_us=5309 online_us=179488
+traffic parties=11 phase=prepare rounds=6 payload=731320 signatures=0 max_sender=66572
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=87 payload=112683620 signatures=1853050 max_sender=11057570
+traffic parties=11 phase=release rounds=4 payload=434940 signatures=1482440 max_sender=174340
+timing parties=11 prep_us=4049 online_us=242263
+prepare parties=9 slots=4 rounds=6 bytes_per_party=251560 elapsed_us=11032
+prepare parties=11 slots=4 rounds=6 bytes_per_party=259430 elapsed_us=12881
+sample=2
+traffic parties=9 phase=prepare rounds=6 payload=577512 signatures=0 max_sender=64252
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=87 payload=72004912 signatures=1212840 max_sender=8579032
+traffic parties=9 phase=release rounds=4 payload=284688 signatures=970272 max_sender=139440
+timing parties=9 prep_us=3456 online_us=172294
+traffic parties=11 phase=prepare rounds=6 payload=731320 signatures=0 max_sender=66572
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=87 payload=112683620 signatures=1853050 max_sender=11057570
+traffic parties=11 phase=release rounds=4 payload=434940 signatures=1482440 max_sender=174340
+timing parties=11 prep_us=4020 online_us=234203
+prepare parties=9 slots=4 rounds=6 bytes_per_party=251560 elapsed_us=11413
+prepare parties=11 slots=4 rounds=6 bytes_per_party=259430 elapsed_us=13777
+sample=3
+traffic parties=9 phase=prepare rounds=6 payload=577512 signatures=0 max_sender=64252
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=87 payload=72004912 signatures=1212840 max_sender=8579032
+traffic parties=9 phase=release rounds=4 payload=284688 signatures=970272 max_sender=139440
+timing parties=9 prep_us=3243 online_us=166400
+traffic parties=11 phase=prepare rounds=6 payload=731320 signatures=0 max_sender=66572
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=87 payload=112683620 signatures=1853050 max_sender=11057570
+traffic parties=11 phase=release rounds=4 payload=434940 signatures=1482440 max_sender=174340
+timing parties=11 prep_us=4124 online_us=242306
+prepare parties=9 slots=4 rounds=6 bytes_per_party=251560 elapsed_us=11667
+prepare parties=11 slots=4 rounds=6 bytes_per_party=259430 elapsed_us=13756
+sample=4
+traffic parties=9 phase=prepare rounds=6 payload=577512 signatures=0 max_sender=64252
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=87 payload=72004912 signatures=1212840 max_sender=8579032
+traffic parties=9 phase=release rounds=4 payload=284688 signatures=970272 max_sender=139440
+timing parties=9 prep_us=3589 online_us=168901
+traffic parties=11 phase=prepare rounds=6 payload=731320 signatures=0 max_sender=66572
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=87 payload=112683620 signatures=1853050 max_sender=11057570
+traffic parties=11 phase=release rounds=4 payload=434940 signatures=1482440 max_sender=174340
+timing parties=11 prep_us=3956 online_us=244393
+sample=5
+traffic parties=9 phase=prepare rounds=6 payload=577512 signatures=0 max_sender=64252
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=87 payload=72004912 signatures=1212840 max_sender=8579032
+traffic parties=9 phase=release rounds=4 payload=284688 signatures=970272 max_sender=139440
+timing parties=9 prep_us=3305 online_us=186741
+traffic parties=11 phase=prepare rounds=6 payload=731320 signatures=0 max_sender=66572
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=87 payload=112683620 signatures=1853050 max_sender=11057570
+traffic parties=11 phase=release rounds=4 payload=434940 signatures=1482440 max_sender=174340
+timing parties=11 prep_us=4132 online_us=239728
+test traffic::timing_samples ... ok
+# block=1 code=E commit=c78840a0292ac6c1d71428925ba4911655d1a623
+sample=1
+traffic parties=9 phase=prepare rounds=6 payload=577512 signatures=0 max_sender=64252
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=87 payload=72004912 signatures=1212840 max_sender=8579032
+traffic parties=9 phase=release rounds=4 payload=284688 signatures=970272 max_sender=139440
+timing parties=9 prep_us=5144 online_us=186812
+traffic parties=11 phase=prepare rounds=6 payload=731320 signatures=0 max_sender=66572
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=87 payload=112683620 signatures=1853050 max_sender=11057570
+traffic parties=11 phase=release rounds=4 payload=434940 signatures=1482440 max_sender=174340
+timing parties=11 prep_us=4365 online_us=248178
+prepare parties=9 slots=4 rounds=6 bytes_per_party=251560 elapsed_us=12113
+prepare parties=11 slots=4 rounds=6 bytes_per_party=259430 elapsed_us=13260
+sample=2
+traffic parties=9 phase=prepare rounds=6 payload=577512 signatures=0 max_sender=64252
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=87 payload=72004912 signatures=1212840 max_sender=8579032
+traffic parties=9 phase=release rounds=4 payload=284688 signatures=970272 max_sender=139440
+timing parties=9 prep_us=3366 online_us=163023
+traffic parties=11 phase=prepare rounds=6 payload=731320 signatures=0 max_sender=66572
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=87 payload=112683620 signatures=1853050 max_sender=11057570
+traffic parties=11 phase=release rounds=4 payload=434940 signatures=1482440 max_sender=174340
+timing parties=11 prep_us=4015 online_us=231790
+prepare parties=9 slots=4 rounds=6 bytes_per_party=251560 elapsed_us=10355
+prepare parties=11 slots=4 rounds=6 bytes_per_party=259430 elapsed_us=13427
+sample=3
+traffic parties=9 phase=prepare rounds=6 payload=577512 signatures=0 max_sender=64252
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=87 payload=72004912 signatures=1212840 max_sender=8579032
+traffic parties=9 phase=release rounds=4 payload=284688 signatures=970272 max_sender=139440
+timing parties=9 prep_us=3331 online_us=172163
+traffic parties=11 phase=prepare rounds=6 payload=731320 signatures=0 max_sender=66572
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=87 payload=112683620 signatures=1853050 max_sender=11057570
+traffic parties=11 phase=release rounds=4 payload=434940 signatures=1482440 max_sender=174340
+timing parties=11 prep_us=4089 online_us=235131
+prepare parties=9 slots=4 rounds=6 bytes_per_party=251560 elapsed_us=11034
+prepare parties=11 slots=4 rounds=6 bytes_per_party=259430 elapsed_us=12905
+sample=4
+traffic parties=9 phase=prepare rounds=6 payload=577512 signatures=0 max_sender=64252
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=87 payload=72004912 signatures=1212840 max_sender=8579032
+traffic parties=9 phase=release rounds=4 payload=284688 signatures=970272 max_sender=139440
+timing parties=9 prep_us=3338 online_us=165953
+traffic parties=11 phase=prepare rounds=6 payload=731320 signatures=0 max_sender=66572
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=87 payload=112683620 signatures=1853050 max_sender=11057570
+traffic parties=11 phase=release rounds=4 payload=434940 signatures=1482440 max_sender=174340
+timing parties=11 prep_us=3952 online_us=255452
+sample=5
+traffic parties=9 phase=prepare rounds=6 payload=577512 signatures=0 max_sender=64252
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=87 payload=72004912 signatures=1212840 max_sender=8579032
+traffic parties=9 phase=release rounds=4 payload=284688 signatures=970272 max_sender=139440
+timing parties=9 prep_us=3316 online_us=173418
+traffic parties=11 phase=prepare rounds=6 payload=731320 signatures=0 max_sender=66572
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=87 payload=112683620 signatures=1853050 max_sender=11057570
+traffic parties=11 phase=release rounds=4 payload=434940 signatures=1482440 max_sender=174340
+timing parties=11 prep_us=3918 online_us=258950
+test traffic::timing_samples ... ok
+# block=2 code=E commit=c78840a0292ac6c1d71428925ba4911655d1a623
+sample=1
+traffic parties=9 phase=prepare rounds=6 payload=577512 signatures=0 max_sender=64252
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=87 payload=72004912 signatures=1212840 max_sender=8579032
+traffic parties=9 phase=release rounds=4 payload=284688 signatures=970272 max_sender=139440
+timing parties=9 prep_us=3472 online_us=180737
+traffic parties=11 phase=prepare rounds=6 payload=731320 signatures=0 max_sender=66572
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=87 payload=112683620 signatures=1853050 max_sender=11057570
+traffic parties=11 phase=release rounds=4 payload=434940 signatures=1482440 max_sender=174340
+timing parties=11 prep_us=4235 online_us=243877
+prepare parties=9 slots=4 rounds=6 bytes_per_party=251560 elapsed_us=10559
+prepare parties=11 slots=4 rounds=6 bytes_per_party=259430 elapsed_us=12979
+sample=2
+traffic parties=9 phase=prepare rounds=6 payload=577512 signatures=0 max_sender=64252
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=87 payload=72004912 signatures=1212840 max_sender=8579032
+traffic parties=9 phase=release rounds=4 payload=284688 signatures=970272 max_sender=139440
+timing parties=9 prep_us=3484 online_us=175204
+traffic parties=11 phase=prepare rounds=6 payload=731320 signatures=0 max_sender=66572
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=87 payload=112683620 signatures=1853050 max_sender=11057570
+traffic parties=11 phase=release rounds=4 payload=434940 signatures=1482440 max_sender=174340
+timing parties=11 prep_us=4011 online_us=242823
+prepare parties=9 slots=4 rounds=6 bytes_per_party=251560 elapsed_us=10714
+prepare parties=11 slots=4 rounds=6 bytes_per_party=259430 elapsed_us=12812
+sample=3
+traffic parties=9 phase=prepare rounds=6 payload=577512 signatures=0 max_sender=64252
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=87 payload=72004912 signatures=1212840 max_sender=8579032
+traffic parties=9 phase=release rounds=4 payload=284688 signatures=970272 max_sender=139440
+timing parties=9 prep_us=3377 online_us=170286
+traffic parties=11 phase=prepare rounds=6 payload=731320 signatures=0 max_sender=66572
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=87 payload=112683620 signatures=1853050 max_sender=11057570
+traffic parties=11 phase=release rounds=4 payload=434940 signatures=1482440 max_sender=174340
+timing parties=11 prep_us=3985 online_us=265407
+prepare parties=9 slots=4 rounds=6 bytes_per_party=251560 elapsed_us=12528
+prepare parties=11 slots=4 rounds=6 bytes_per_party=259430 elapsed_us=13385
+sample=4
+traffic parties=9 phase=prepare rounds=6 payload=577512 signatures=0 max_sender=64252
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=87 payload=72004912 signatures=1212840 max_sender=8579032
+traffic parties=9 phase=release rounds=4 payload=284688 signatures=970272 max_sender=139440
+timing parties=9 prep_us=3628 online_us=180660
+traffic parties=11 phase=prepare rounds=6 payload=731320 signatures=0 max_sender=66572
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=87 payload=112683620 signatures=1853050 max_sender=11057570
+traffic parties=11 phase=release rounds=4 payload=434940 signatures=1482440 max_sender=174340
+timing parties=11 prep_us=3998 online_us=235045
+sample=5
+traffic parties=9 phase=prepare rounds=6 payload=577512 signatures=0 max_sender=64252
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=87 payload=72004912 signatures=1212840 max_sender=8579032
+traffic parties=9 phase=release rounds=4 payload=284688 signatures=970272 max_sender=139440
+timing parties=9 prep_us=3242 online_us=173095
+traffic parties=11 phase=prepare rounds=6 payload=731320 signatures=0 max_sender=66572
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=87 payload=112683620 signatures=1853050 max_sender=11057570
+traffic parties=11 phase=release rounds=4 payload=434940 signatures=1482440 max_sender=174340
+timing parties=11 prep_us=3992 online_us=237751
+test traffic::timing_samples ... ok
+# block=2 code=D commit=2e63635ac6b11ea9b78eb29895706c6afacf8cf6
+sample=1
+traffic parties=9 phase=prepare rounds=6 payload=577512 signatures=0 max_sender=64252
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=87 payload=72004912 signatures=1212840 max_sender=8579032
+traffic parties=9 phase=release rounds=4 payload=284688 signatures=970272 max_sender=139440
+timing parties=9 prep_us=3680 online_us=182520
+traffic parties=11 phase=prepare rounds=6 payload=731320 signatures=0 max_sender=66572
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=87 payload=112683620 signatures=1853050 max_sender=11057570
+traffic parties=11 phase=release rounds=4 payload=434940 signatures=1482440 max_sender=174340
+timing parties=11 prep_us=4146 online_us=236356
+prepare parties=9 slots=4 rounds=6 bytes_per_party=251560 elapsed_us=10464
+prepare parties=11 slots=4 rounds=6 bytes_per_party=259430 elapsed_us=13395
+sample=2
+traffic parties=9 phase=prepare rounds=6 payload=577512 signatures=0 max_sender=64252
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=87 payload=72004912 signatures=1212840 max_sender=8579032
+traffic parties=9 phase=release rounds=4 payload=284688 signatures=970272 max_sender=139440
+timing parties=9 prep_us=3326 online_us=181374
+traffic parties=11 phase=prepare rounds=6 payload=731320 signatures=0 max_sender=66572
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=87 payload=112683620 signatures=1853050 max_sender=11057570
+traffic parties=11 phase=release rounds=4 payload=434940 signatures=1482440 max_sender=174340
+timing parties=11 prep_us=3975 online_us=245275
+prepare parties=9 slots=4 rounds=6 bytes_per_party=251560 elapsed_us=10722
+prepare parties=11 slots=4 rounds=6 bytes_per_party=259430 elapsed_us=12908
+sample=3
+traffic parties=9 phase=prepare rounds=6 payload=577512 signatures=0 max_sender=64252
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=87 payload=72004912 signatures=1212840 max_sender=8579032
+traffic parties=9 phase=release rounds=4 payload=284688 signatures=970272 max_sender=139440
+timing parties=9 prep_us=3674 online_us=180175
+traffic parties=11 phase=prepare rounds=6 payload=731320 signatures=0 max_sender=66572
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=87 payload=112683620 signatures=1853050 max_sender=11057570
+traffic parties=11 phase=release rounds=4 payload=434940 signatures=1482440 max_sender=174340
+timing parties=11 prep_us=3952 online_us=251468
+prepare parties=9 slots=4 rounds=6 bytes_per_party=251560 elapsed_us=10670
+prepare parties=11 slots=4 rounds=6 bytes_per_party=259430 elapsed_us=12786
+sample=4
+traffic parties=9 phase=prepare rounds=6 payload=577512 signatures=0 max_sender=64252
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=87 payload=72004912 signatures=1212840 max_sender=8579032
+traffic parties=9 phase=release rounds=4 payload=284688 signatures=970272 max_sender=139440
+timing parties=9 prep_us=3304 online_us=187671
+traffic parties=11 phase=prepare rounds=6 payload=731320 signatures=0 max_sender=66572
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=87 payload=112683620 signatures=1853050 max_sender=11057570
+traffic parties=11 phase=release rounds=4 payload=434940 signatures=1482440 max_sender=174340
+timing parties=11 prep_us=4056 online_us=236576
+sample=5
+traffic parties=9 phase=prepare rounds=6 payload=577512 signatures=0 max_sender=64252
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=87 payload=72004912 signatures=1212840 max_sender=8579032
+traffic parties=9 phase=release rounds=4 payload=284688 signatures=970272 max_sender=139440
+timing parties=9 prep_us=3267 online_us=178178
+traffic parties=11 phase=prepare rounds=6 payload=731320 signatures=0 max_sender=66572
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=87 payload=112683620 signatures=1853050 max_sender=11057570
+traffic parties=11 phase=release rounds=4 payload=434940 signatures=1482440 max_sender=174340
+timing parties=11 prep_us=3960 online_us=242551
+test traffic::timing_samples ... ok
+# block=2 code=C commit=22d2f98ef8be03f88ac0abeb03dfdc4c0dcc8e7a
+sample=1
+traffic parties=9 phase=prepare rounds=7 payload=577512 signatures=0 max_sender=64252
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=89 payload=72006064 signatures=1455408 max_sender=8605984
+traffic parties=9 phase=release rounds=5 payload=284688 signatures=1212840 max_sender=166392
+timing parties=9 prep_us=3717 online_us=249577
+traffic parties=11 phase=prepare rounds=7 payload=731320 signatures=0 max_sender=66572
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=89 payload=112685420 signatures=2223660 max_sender=11091260
+traffic parties=11 phase=release rounds=5 payload=434940 signatures=1853050 max_sender=208040
+timing parties=11 prep_us=4051 online_us=351083
+prepare parties=9 slots=4 rounds=7 bytes_per_party=251560 elapsed_us=10663
+prepare parties=11 slots=4 rounds=7 bytes_per_party=259430 elapsed_us=13349
+sample=2
+traffic parties=9 phase=prepare rounds=7 payload=577512 signatures=0 max_sender=64252
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=89 payload=72006064 signatures=1455408 max_sender=8605984
+traffic parties=9 phase=release rounds=5 payload=284688 signatures=1212840 max_sender=166392
+timing parties=9 prep_us=3361 online_us=243104
+traffic parties=11 phase=prepare rounds=7 payload=731320 signatures=0 max_sender=66572
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=89 payload=112685420 signatures=2223660 max_sender=11091260
+traffic parties=11 phase=release rounds=5 payload=434940 signatures=1853050 max_sender=208040
+timing parties=11 prep_us=4091 online_us=354799
+prepare parties=9 slots=4 rounds=7 bytes_per_party=251560 elapsed_us=10424
+prepare parties=11 slots=4 rounds=7 bytes_per_party=259430 elapsed_us=12965
+sample=3
+traffic parties=9 phase=prepare rounds=7 payload=577512 signatures=0 max_sender=64252
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=89 payload=72006064 signatures=1455408 max_sender=8605984
+traffic parties=9 phase=release rounds=5 payload=284688 signatures=1212840 max_sender=166392
+timing parties=9 prep_us=3421 online_us=254011
+traffic parties=11 phase=prepare rounds=7 payload=731320 signatures=0 max_sender=66572
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=89 payload=112685420 signatures=2223660 max_sender=11091260
+traffic parties=11 phase=release rounds=5 payload=434940 signatures=1853050 max_sender=208040
+timing parties=11 prep_us=4057 online_us=338649
+prepare parties=9 slots=4 rounds=7 bytes_per_party=251560 elapsed_us=10745
+prepare parties=11 slots=4 rounds=7 bytes_per_party=259430 elapsed_us=12969
+sample=4
+traffic parties=9 phase=prepare rounds=7 payload=577512 signatures=0 max_sender=64252
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=89 payload=72006064 signatures=1455408 max_sender=8605984
+traffic parties=9 phase=release rounds=5 payload=284688 signatures=1212840 max_sender=166392
+timing parties=9 prep_us=3316 online_us=235904
+traffic parties=11 phase=prepare rounds=7 payload=731320 signatures=0 max_sender=66572
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=89 payload=112685420 signatures=2223660 max_sender=11091260
+traffic parties=11 phase=release rounds=5 payload=434940 signatures=1853050 max_sender=208040
+timing parties=11 prep_us=4088 online_us=357208
+sample=5
+traffic parties=9 phase=prepare rounds=7 payload=577512 signatures=0 max_sender=64252
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=89 payload=72006064 signatures=1455408 max_sender=8605984
+traffic parties=9 phase=release rounds=5 payload=284688 signatures=1212840 max_sender=166392
+timing parties=9 prep_us=3420 online_us=251186
+traffic parties=11 phase=prepare rounds=7 payload=731320 signatures=0 max_sender=66572
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=89 payload=112685420 signatures=2223660 max_sender=11091260
+traffic parties=11 phase=release rounds=5 payload=434940 signatures=1853050 max_sender=208040
+timing parties=11 prep_us=3991 online_us=340057
+test traffic::timing_samples ... ok
+# block=2 code=B commit=28841c8c9265b7efd0dd5612210440a63c90996c
+sample=1
+traffic parties=9 phase=prepare rounds=34 payload=170910432 signatures=0 max_sender=18990048
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=100 payload=85107200 signatures=1940544 max_sender=10475904
+traffic parties=9 phase=release rounds=18 payload=1809792 signatures=2910816 max_sender=524512
+timing parties=9 prep_us=211862 online_us=309086
+traffic parties=11 phase=prepare rounds=34 payload=314341500 signatures=0 max_sender=28576500
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=100 payload=132685900 signatures=2964880 max_sender=13437520
+traffic parties=11 phase=release rounds=18 payload=2806540 signatures=4447320 max_sender=659540
+timing parties=11 prep_us=389754 online_us=448538
+prepare parties=9 slots=4 rounds=110 bytes_per_party=75951840 elapsed_us=849531
+prepare parties=11 slots=4 rounds=127 bytes_per_party=114295860 elapsed_us=1581811
+sample=2
+traffic parties=9 phase=prepare rounds=34 payload=170910432 signatures=0 max_sender=18990048
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=100 payload=85107200 signatures=1940544 max_sender=10475904
+traffic parties=9 phase=release rounds=18 payload=1809792 signatures=2910816 max_sender=524512
+timing parties=9 prep_us=219321 online_us=343122
+traffic parties=11 phase=prepare rounds=34 payload=314341500 signatures=0 max_sender=28576500
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=100 payload=132685900 signatures=2964880 max_sender=13437520
+traffic parties=11 phase=release rounds=18 payload=2806540 signatures=4447320 max_sender=659540
+timing parties=11 prep_us=389511 online_us=560964
+prepare parties=9 slots=4 rounds=110 bytes_per_party=75951840 elapsed_us=838307
+prepare parties=11 slots=4 rounds=127 bytes_per_party=114295860 elapsed_us=1493288
+sample=3
+traffic parties=9 phase=prepare rounds=34 payload=170910432 signatures=0 max_sender=18990048
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=100 payload=85107200 signatures=1940544 max_sender=10475904
+traffic parties=9 phase=release rounds=18 payload=1809792 signatures=2910816 max_sender=524512
+timing parties=9 prep_us=191319 online_us=325339
+traffic parties=11 phase=prepare rounds=34 payload=314341500 signatures=0 max_sender=28576500
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=100 payload=132685900 signatures=2964880 max_sender=13437520
+traffic parties=11 phase=release rounds=18 payload=2806540 signatures=4447320 max_sender=659540
+timing parties=11 prep_us=383929 online_us=448919
+prepare parties=9 slots=4 rounds=110 bytes_per_party=75951840 elapsed_us=844237
+prepare parties=11 slots=4 rounds=127 bytes_per_party=114295860 elapsed_us=1541790
+sample=4
+traffic parties=9 phase=prepare rounds=34 payload=170910432 signatures=0 max_sender=18990048
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=100 payload=85107200 signatures=1940544 max_sender=10475904
+traffic parties=9 phase=release rounds=18 payload=1809792 signatures=2910816 max_sender=524512
+timing parties=9 prep_us=209637 online_us=325573
+traffic parties=11 phase=prepare rounds=34 payload=314341500 signatures=0 max_sender=28576500
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=100 payload=132685900 signatures=2964880 max_sender=13437520
+traffic parties=11 phase=release rounds=18 payload=2806540 signatures=4447320 max_sender=659540
+timing parties=11 prep_us=382638 online_us=457545
+sample=5
+traffic parties=9 phase=prepare rounds=34 payload=170910432 signatures=0 max_sender=18990048
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=100 payload=85107200 signatures=1940544 max_sender=10475904
+traffic parties=9 phase=release rounds=18 payload=1809792 signatures=2910816 max_sender=524512
+timing parties=9 prep_us=201525 online_us=347384
+traffic parties=11 phase=prepare rounds=34 payload=314341500 signatures=0 max_sender=28576500
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=100 payload=132685900 signatures=2964880 max_sender=13437520
+traffic parties=11 phase=release rounds=18 payload=2806540 signatures=4447320 max_sender=659540
+timing parties=11 prep_us=387499 online_us=454398
+test traffic::timing_samples ... ok
+# block=2 code=A commit=6e3e36c81e9b31c042ec6c5751e2d27032a2f99c
+sample=1
+traffic parties=9 phase=prepare rounds=82 payload=455754240 signatures=0 max_sender=50639360
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=113 payload=102705008 signatures=1940544 max_sender=12431216
+traffic parties=9 phase=release rounds=18 payload=4799232 signatures=2910816 max_sender=856672
+timing parties=9 prep_us=879662 online_us=350533
+traffic parties=11 phase=prepare rounds=93 payload=838247520 signatures=0 max_sender=76204320
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=114 payload=160149820 signatures=2964880 max_sender=15934240
+traffic parties=11 phase=release rounds=18 payload=7443040 signatures=4447320 max_sender=1081040
+timing parties=11 prep_us=1702240 online_us=476684
+prepare parties=9 slots=4 rounds=313 bytes_per_party=202540032 elapsed_us=3616299
+prepare parties=11 slots=4 rounds=330 bytes_per_party=304788000 elapsed_us=6742062
+sample=2
+traffic parties=9 phase=prepare rounds=82 payload=455754240 signatures=0 max_sender=50639360
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=113 payload=102705008 signatures=1940544 max_sender=12431216
+traffic parties=9 phase=release rounds=18 payload=4799232 signatures=2910816 max_sender=856672
+timing parties=9 prep_us=897287 online_us=336945
+traffic parties=11 phase=prepare rounds=93 payload=838247520 signatures=0 max_sender=76204320
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=114 payload=160149820 signatures=2964880 max_sender=15934240
+traffic parties=11 phase=release rounds=18 payload=7443040 signatures=4447320 max_sender=1081040
+timing parties=11 prep_us=1677392 online_us=471186
+prepare parties=9 slots=4 rounds=313 bytes_per_party=202540032 elapsed_us=3599544
+prepare parties=11 slots=4 rounds=330 bytes_per_party=304788000 elapsed_us=6607586
+sample=3
+traffic parties=9 phase=prepare rounds=82 payload=455754240 signatures=0 max_sender=50639360
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=113 payload=102705008 signatures=1940544 max_sender=12431216
+traffic parties=9 phase=release rounds=18 payload=4799232 signatures=2910816 max_sender=856672
+timing parties=9 prep_us=797255 online_us=326162
+traffic parties=11 phase=prepare rounds=93 payload=838247520 signatures=0 max_sender=76204320
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=114 payload=160149820 signatures=2964880 max_sender=15934240
+traffic parties=11 phase=release rounds=18 payload=7443040 signatures=4447320 max_sender=1081040
+timing parties=11 prep_us=1652867 online_us=457876
+prepare parties=9 slots=4 rounds=313 bytes_per_party=202540032 elapsed_us=3165361
+prepare parties=11 slots=4 rounds=330 bytes_per_party=304788000 elapsed_us=6747780
+sample=4
+traffic parties=9 phase=prepare rounds=82 payload=455754240 signatures=0 max_sender=50639360
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=113 payload=102705008 signatures=1940544 max_sender=12431216
+traffic parties=9 phase=release rounds=18 payload=4799232 signatures=2910816 max_sender=856672
+timing parties=9 prep_us=832548 online_us=344629
+traffic parties=11 phase=prepare rounds=93 payload=838247520 signatures=0 max_sender=76204320
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=114 payload=160149820 signatures=2964880 max_sender=15934240
+traffic parties=11 phase=release rounds=18 payload=7443040 signatures=4447320 max_sender=1081040
+timing parties=11 prep_us=1617221 online_us=469874
+sample=5
+traffic parties=9 phase=prepare rounds=82 payload=455754240 signatures=0 max_sender=50639360
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=113 payload=102705008 signatures=1940544 max_sender=12431216
+traffic parties=9 phase=release rounds=18 payload=4799232 signatures=2910816 max_sender=856672
+timing parties=9 prep_us=789337 online_us=332320
+traffic parties=11 phase=prepare rounds=93 payload=838247520 signatures=0 max_sender=76204320
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=114 payload=160149820 signatures=2964880 max_sender=15934240
+traffic parties=11 phase=release rounds=18 payload=7443040 signatures=4447320 max_sender=1081040
+timing parties=11 prep_us=1673818 online_us=468632
+test traffic::timing_samples ... ok
+# block=3 code=C commit=22d2f98ef8be03f88ac0abeb03dfdc4c0dcc8e7a
+sample=1
+traffic parties=9 phase=prepare rounds=7 payload=577512 signatures=0 max_sender=64252
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=89 payload=72006064 signatures=1455408 max_sender=8605984
+traffic parties=9 phase=release rounds=5 payload=284688 signatures=1212840 max_sender=166392
+timing parties=9 prep_us=3751 online_us=252559
+traffic parties=11 phase=prepare rounds=7 payload=731320 signatures=0 max_sender=66572
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=89 payload=112685420 signatures=2223660 max_sender=11091260
+traffic parties=11 phase=release rounds=5 payload=434940 signatures=1853050 max_sender=208040
+timing parties=11 prep_us=4259 online_us=345155
+prepare parties=9 slots=4 rounds=7 bytes_per_party=251560 elapsed_us=10683
+prepare parties=11 slots=4 rounds=7 bytes_per_party=259430 elapsed_us=13390
+sample=2
+traffic parties=9 phase=prepare rounds=7 payload=577512 signatures=0 max_sender=64252
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=89 payload=72006064 signatures=1455408 max_sender=8605984
+traffic parties=9 phase=release rounds=5 payload=284688 signatures=1212840 max_sender=166392
+timing parties=9 prep_us=3368 online_us=250515
+traffic parties=11 phase=prepare rounds=7 payload=731320 signatures=0 max_sender=66572
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=89 payload=112685420 signatures=2223660 max_sender=11091260
+traffic parties=11 phase=release rounds=5 payload=434940 signatures=1853050 max_sender=208040
+timing parties=11 prep_us=4054 online_us=336392
+prepare parties=9 slots=4 rounds=7 bytes_per_party=251560 elapsed_us=9340
+prepare parties=11 slots=4 rounds=7 bytes_per_party=259430 elapsed_us=16944
+sample=3
+traffic parties=9 phase=prepare rounds=7 payload=577512 signatures=0 max_sender=64252
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=89 payload=72006064 signatures=1455408 max_sender=8605984
+traffic parties=9 phase=release rounds=5 payload=284688 signatures=1212840 max_sender=166392
+timing parties=9 prep_us=3587 online_us=257839
+traffic parties=11 phase=prepare rounds=7 payload=731320 signatures=0 max_sender=66572
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=89 payload=112685420 signatures=2223660 max_sender=11091260
+traffic parties=11 phase=release rounds=5 payload=434940 signatures=1853050 max_sender=208040
+timing parties=11 prep_us=4150 online_us=338732
+prepare parties=9 slots=4 rounds=7 bytes_per_party=251560 elapsed_us=11367
+prepare parties=11 slots=4 rounds=7 bytes_per_party=259430 elapsed_us=13875
+sample=4
+traffic parties=9 phase=prepare rounds=7 payload=577512 signatures=0 max_sender=64252
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=89 payload=72006064 signatures=1455408 max_sender=8605984
+traffic parties=9 phase=release rounds=5 payload=284688 signatures=1212840 max_sender=166392
+timing parties=9 prep_us=3296 online_us=232298
+traffic parties=11 phase=prepare rounds=7 payload=731320 signatures=0 max_sender=66572
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=89 payload=112685420 signatures=2223660 max_sender=11091260
+traffic parties=11 phase=release rounds=5 payload=434940 signatures=1853050 max_sender=208040
+timing parties=11 prep_us=4137 online_us=338356
+sample=5
+traffic parties=9 phase=prepare rounds=7 payload=577512 signatures=0 max_sender=64252
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=89 payload=72006064 signatures=1455408 max_sender=8605984
+traffic parties=9 phase=release rounds=5 payload=284688 signatures=1212840 max_sender=166392
+timing parties=9 prep_us=3389 online_us=250717
+traffic parties=11 phase=prepare rounds=7 payload=731320 signatures=0 max_sender=66572
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=89 payload=112685420 signatures=2223660 max_sender=11091260
+traffic parties=11 phase=release rounds=5 payload=434940 signatures=1853050 max_sender=208040
+timing parties=11 prep_us=4041 online_us=330606
+test traffic::timing_samples ... ok
+# block=3 code=E commit=c78840a0292ac6c1d71428925ba4911655d1a623
+sample=1
+traffic parties=9 phase=prepare rounds=6 payload=577512 signatures=0 max_sender=64252
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=87 payload=72004912 signatures=1212840 max_sender=8579032
+traffic parties=9 phase=release rounds=4 payload=284688 signatures=970272 max_sender=139440
+timing parties=9 prep_us=3640 online_us=171606
+traffic parties=11 phase=prepare rounds=6 payload=731320 signatures=0 max_sender=66572
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=87 payload=112683620 signatures=1853050 max_sender=11057570
+traffic parties=11 phase=release rounds=4 payload=434940 signatures=1482440 max_sender=174340
+timing parties=11 prep_us=4106 online_us=240565
+prepare parties=9 slots=4 rounds=6 bytes_per_party=251560 elapsed_us=10426
+prepare parties=11 slots=4 rounds=6 bytes_per_party=259430 elapsed_us=13275
+sample=2
+traffic parties=9 phase=prepare rounds=6 payload=577512 signatures=0 max_sender=64252
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=87 payload=72004912 signatures=1212840 max_sender=8579032
+traffic parties=9 phase=release rounds=4 payload=284688 signatures=970272 max_sender=139440
+timing parties=9 prep_us=3232 online_us=168059
+traffic parties=11 phase=prepare rounds=6 payload=731320 signatures=0 max_sender=66572
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=87 payload=112683620 signatures=1853050 max_sender=11057570
+traffic parties=11 phase=release rounds=4 payload=434940 signatures=1482440 max_sender=174340
+timing parties=11 prep_us=4057 online_us=241910
+prepare parties=9 slots=4 rounds=6 bytes_per_party=251560 elapsed_us=9824
+prepare parties=11 slots=4 rounds=6 bytes_per_party=259430 elapsed_us=13769
+sample=3
+traffic parties=9 phase=prepare rounds=6 payload=577512 signatures=0 max_sender=64252
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=87 payload=72004912 signatures=1212840 max_sender=8579032
+traffic parties=9 phase=release rounds=4 payload=284688 signatures=970272 max_sender=139440
+timing parties=9 prep_us=3416 online_us=166979
+traffic parties=11 phase=prepare rounds=6 payload=731320 signatures=0 max_sender=66572
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=87 payload=112683620 signatures=1853050 max_sender=11057570
+traffic parties=11 phase=release rounds=4 payload=434940 signatures=1482440 max_sender=174340
+timing parties=11 prep_us=4162 online_us=233712
+prepare parties=9 slots=4 rounds=6 bytes_per_party=251560 elapsed_us=11017
+prepare parties=11 slots=4 rounds=6 bytes_per_party=259430 elapsed_us=13328
+sample=4
+traffic parties=9 phase=prepare rounds=6 payload=577512 signatures=0 max_sender=64252
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=87 payload=72004912 signatures=1212840 max_sender=8579032
+traffic parties=9 phase=release rounds=4 payload=284688 signatures=970272 max_sender=139440
+timing parties=9 prep_us=3350 online_us=168917
+traffic parties=11 phase=prepare rounds=6 payload=731320 signatures=0 max_sender=66572
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=87 payload=112683620 signatures=1853050 max_sender=11057570
+traffic parties=11 phase=release rounds=4 payload=434940 signatures=1482440 max_sender=174340
+timing parties=11 prep_us=4022 online_us=247188
+sample=5
+traffic parties=9 phase=prepare rounds=6 payload=577512 signatures=0 max_sender=64252
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=87 payload=72004912 signatures=1212840 max_sender=8579032
+traffic parties=9 phase=release rounds=4 payload=284688 signatures=970272 max_sender=139440
+timing parties=9 prep_us=3323 online_us=171434
+traffic parties=11 phase=prepare rounds=6 payload=731320 signatures=0 max_sender=66572
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=87 payload=112683620 signatures=1853050 max_sender=11057570
+traffic parties=11 phase=release rounds=4 payload=434940 signatures=1482440 max_sender=174340
+timing parties=11 prep_us=4158 online_us=227783
+test traffic::timing_samples ... ok
+# block=3 code=A commit=6e3e36c81e9b31c042ec6c5751e2d27032a2f99c
+sample=1
+traffic parties=9 phase=prepare rounds=82 payload=455754240 signatures=0 max_sender=50639360
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=113 payload=102705008 signatures=1940544 max_sender=12431216
+traffic parties=9 phase=release rounds=18 payload=4799232 signatures=2910816 max_sender=856672
+timing parties=9 prep_us=792562 online_us=327348
+traffic parties=11 phase=prepare rounds=93 payload=838247520 signatures=0 max_sender=76204320
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=114 payload=160149820 signatures=2964880 max_sender=15934240
+traffic parties=11 phase=release rounds=18 payload=7443040 signatures=4447320 max_sender=1081040
+timing parties=11 prep_us=1612163 online_us=487543
+prepare parties=9 slots=4 rounds=313 bytes_per_party=202540032 elapsed_us=3201220
+prepare parties=11 slots=4 rounds=330 bytes_per_party=304788000 elapsed_us=6423280
+sample=2
+traffic parties=9 phase=prepare rounds=82 payload=455754240 signatures=0 max_sender=50639360
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=113 payload=102705008 signatures=1940544 max_sender=12431216
+traffic parties=9 phase=release rounds=18 payload=4799232 signatures=2910816 max_sender=856672
+timing parties=9 prep_us=779251 online_us=339074
+traffic parties=11 phase=prepare rounds=93 payload=838247520 signatures=0 max_sender=76204320
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=114 payload=160149820 signatures=2964880 max_sender=15934240
+traffic parties=11 phase=release rounds=18 payload=7443040 signatures=4447320 max_sender=1081040
+timing parties=11 prep_us=1847790 online_us=518837
+prepare parties=9 slots=4 rounds=313 bytes_per_party=202540032 elapsed_us=3267790
+prepare parties=11 slots=4 rounds=330 bytes_per_party=304788000 elapsed_us=6597669
+sample=3
+traffic parties=9 phase=prepare rounds=82 payload=455754240 signatures=0 max_sender=50639360
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=113 payload=102705008 signatures=1940544 max_sender=12431216
+traffic parties=9 phase=release rounds=18 payload=4799232 signatures=2910816 max_sender=856672
+timing parties=9 prep_us=773250 online_us=356180
+traffic parties=11 phase=prepare rounds=93 payload=838247520 signatures=0 max_sender=76204320
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=114 payload=160149820 signatures=2964880 max_sender=15934240
+traffic parties=11 phase=release rounds=18 payload=7443040 signatures=4447320 max_sender=1081040
+timing parties=11 prep_us=1625051 online_us=500014
+prepare parties=9 slots=4 rounds=313 bytes_per_party=202540032 elapsed_us=3152922
+prepare parties=11 slots=4 rounds=330 bytes_per_party=304788000 elapsed_us=6678692
+sample=4
+traffic parties=9 phase=prepare rounds=82 payload=455754240 signatures=0 max_sender=50639360
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=113 payload=102705008 signatures=1940544 max_sender=12431216
+traffic parties=9 phase=release rounds=18 payload=4799232 signatures=2910816 max_sender=856672
+timing parties=9 prep_us=776058 online_us=380560
+traffic parties=11 phase=prepare rounds=93 payload=838247520 signatures=0 max_sender=76204320
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=114 payload=160149820 signatures=2964880 max_sender=15934240
+traffic parties=11 phase=release rounds=18 payload=7443040 signatures=4447320 max_sender=1081040
+timing parties=11 prep_us=1583264 online_us=465233
+sample=5
+traffic parties=9 phase=prepare rounds=82 payload=455754240 signatures=0 max_sender=50639360
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=113 payload=102705008 signatures=1940544 max_sender=12431216
+traffic parties=9 phase=release rounds=18 payload=4799232 signatures=2910816 max_sender=856672
+timing parties=9 prep_us=814517 online_us=341059
+traffic parties=11 phase=prepare rounds=93 payload=838247520 signatures=0 max_sender=76204320
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=114 payload=160149820 signatures=2964880 max_sender=15934240
+traffic parties=11 phase=release rounds=18 payload=7443040 signatures=4447320 max_sender=1081040
+timing parties=11 prep_us=1566476 online_us=471145
+test traffic::timing_samples ... ok
+# block=3 code=D commit=2e63635ac6b11ea9b78eb29895706c6afacf8cf6
+sample=1
+traffic parties=9 phase=prepare rounds=6 payload=577512 signatures=0 max_sender=64252
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=87 payload=72004912 signatures=1212840 max_sender=8579032
+traffic parties=9 phase=release rounds=4 payload=284688 signatures=970272 max_sender=139440
+timing parties=9 prep_us=3645 online_us=181416
+traffic parties=11 phase=prepare rounds=6 payload=731320 signatures=0 max_sender=66572
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=87 payload=112683620 signatures=1853050 max_sender=11057570
+traffic parties=11 phase=release rounds=4 payload=434940 signatures=1482440 max_sender=174340
+timing parties=11 prep_us=4152 online_us=241052
+prepare parties=9 slots=4 rounds=6 bytes_per_party=251560 elapsed_us=10948
+prepare parties=11 slots=4 rounds=6 bytes_per_party=259430 elapsed_us=12944
+sample=2
+traffic parties=9 phase=prepare rounds=6 payload=577512 signatures=0 max_sender=64252
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=87 payload=72004912 signatures=1212840 max_sender=8579032
+traffic parties=9 phase=release rounds=4 payload=284688 signatures=970272 max_sender=139440
+timing parties=9 prep_us=3362 online_us=182482
+traffic parties=11 phase=prepare rounds=6 payload=731320 signatures=0 max_sender=66572
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=87 payload=112683620 signatures=1853050 max_sender=11057570
+traffic parties=11 phase=release rounds=4 payload=434940 signatures=1482440 max_sender=174340
+timing parties=11 prep_us=4108 online_us=239744
+prepare parties=9 slots=4 rounds=6 bytes_per_party=251560 elapsed_us=10073
+prepare parties=11 slots=4 rounds=6 bytes_per_party=259430 elapsed_us=14289
+sample=3
+traffic parties=9 phase=prepare rounds=6 payload=577512 signatures=0 max_sender=64252
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=87 payload=72004912 signatures=1212840 max_sender=8579032
+traffic parties=9 phase=release rounds=4 payload=284688 signatures=970272 max_sender=139440
+timing parties=9 prep_us=3257 online_us=178372
+traffic parties=11 phase=prepare rounds=6 payload=731320 signatures=0 max_sender=66572
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=87 payload=112683620 signatures=1853050 max_sender=11057570
+traffic parties=11 phase=release rounds=4 payload=434940 signatures=1482440 max_sender=174340
+timing parties=11 prep_us=4383 online_us=231802
+prepare parties=9 slots=4 rounds=6 bytes_per_party=251560 elapsed_us=10910
+prepare parties=11 slots=4 rounds=6 bytes_per_party=259430 elapsed_us=13023
+sample=4
+traffic parties=9 phase=prepare rounds=6 payload=577512 signatures=0 max_sender=64252
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=87 payload=72004912 signatures=1212840 max_sender=8579032
+traffic parties=9 phase=release rounds=4 payload=284688 signatures=970272 max_sender=139440
+timing parties=9 prep_us=3305 online_us=172933
+traffic parties=11 phase=prepare rounds=6 payload=731320 signatures=0 max_sender=66572
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=87 payload=112683620 signatures=1853050 max_sender=11057570
+traffic parties=11 phase=release rounds=4 payload=434940 signatures=1482440 max_sender=174340
+timing parties=11 prep_us=4213 online_us=248050
+sample=5
+traffic parties=9 phase=prepare rounds=6 payload=577512 signatures=0 max_sender=64252
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=87 payload=72004912 signatures=1212840 max_sender=8579032
+traffic parties=9 phase=release rounds=4 payload=284688 signatures=970272 max_sender=139440
+timing parties=9 prep_us=3427 online_us=180821
+traffic parties=11 phase=prepare rounds=6 payload=731320 signatures=0 max_sender=66572
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=87 payload=112683620 signatures=1853050 max_sender=11057570
+traffic parties=11 phase=release rounds=4 payload=434940 signatures=1482440 max_sender=174340
+timing parties=11 prep_us=4239 online_us=241498
+test traffic::timing_samples ... ok
+# block=3 code=B commit=28841c8c9265b7efd0dd5612210440a63c90996c
+sample=1
+traffic parties=9 phase=prepare rounds=34 payload=170910432 signatures=0 max_sender=18990048
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=100 payload=85107200 signatures=1940544 max_sender=10475904
+traffic parties=9 phase=release rounds=18 payload=1809792 signatures=2910816 max_sender=524512
+timing parties=9 prep_us=196773 online_us=329825
+traffic parties=11 phase=prepare rounds=34 payload=314341500 signatures=0 max_sender=28576500
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=100 payload=132685900 signatures=2964880 max_sender=13437520
+traffic parties=11 phase=release rounds=18 payload=2806540 signatures=4447320 max_sender=659540
+timing parties=11 prep_us=380742 online_us=502736
+prepare parties=9 slots=4 rounds=110 bytes_per_party=75951840 elapsed_us=745053
+prepare parties=11 slots=4 rounds=127 bytes_per_party=114295860 elapsed_us=1498934
+sample=2
+traffic parties=9 phase=prepare rounds=34 payload=170910432 signatures=0 max_sender=18990048
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=100 payload=85107200 signatures=1940544 max_sender=10475904
+traffic parties=9 phase=release rounds=18 payload=1809792 signatures=2910816 max_sender=524512
+timing parties=9 prep_us=193169 online_us=328953
+traffic parties=11 phase=prepare rounds=34 payload=314341500 signatures=0 max_sender=28576500
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=100 payload=132685900 signatures=2964880 max_sender=13437520
+traffic parties=11 phase=release rounds=18 payload=2806540 signatures=4447320 max_sender=659540
+timing parties=11 prep_us=378530 online_us=447545
+prepare parties=9 slots=4 rounds=110 bytes_per_party=75951840 elapsed_us=730992
+prepare parties=11 slots=4 rounds=127 bytes_per_party=114295860 elapsed_us=1510616
+sample=3
+traffic parties=9 phase=prepare rounds=34 payload=170910432 signatures=0 max_sender=18990048
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=100 payload=85107200 signatures=1940544 max_sender=10475904
+traffic parties=9 phase=release rounds=18 payload=1809792 signatures=2910816 max_sender=524512
+timing parties=9 prep_us=192309 online_us=310796
+traffic parties=11 phase=prepare rounds=34 payload=314341500 signatures=0 max_sender=28576500
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=100 payload=132685900 signatures=2964880 max_sender=13437520
+traffic parties=11 phase=release rounds=18 payload=2806540 signatures=4447320 max_sender=659540
+timing parties=11 prep_us=378246 online_us=434718
+prepare parties=9 slots=4 rounds=110 bytes_per_party=75951840 elapsed_us=731575
+prepare parties=11 slots=4 rounds=127 bytes_per_party=114295860 elapsed_us=1503961
+sample=4
+traffic parties=9 phase=prepare rounds=34 payload=170910432 signatures=0 max_sender=18990048
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=100 payload=85107200 signatures=1940544 max_sender=10475904
+traffic parties=9 phase=release rounds=18 payload=1809792 signatures=2910816 max_sender=524512
+timing parties=9 prep_us=182523 online_us=338456
+traffic parties=11 phase=prepare rounds=34 payload=314341500 signatures=0 max_sender=28576500
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=100 payload=132685900 signatures=2964880 max_sender=13437520
+traffic parties=11 phase=release rounds=18 payload=2806540 signatures=4447320 max_sender=659540
+timing parties=11 prep_us=378289 online_us=510803
+sample=5
+traffic parties=9 phase=prepare rounds=34 payload=170910432 signatures=0 max_sender=18990048
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=100 payload=85107200 signatures=1940544 max_sender=10475904
+traffic parties=9 phase=release rounds=18 payload=1809792 signatures=2910816 max_sender=524512
+timing parties=9 prep_us=182220 online_us=317536
+traffic parties=11 phase=prepare rounds=34 payload=314341500 signatures=0 max_sender=28576500
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=100 payload=132685900 signatures=2964880 max_sender=13437520
+traffic parties=11 phase=release rounds=18 payload=2806540 signatures=4447320 max_sender=659540
+timing parties=11 prep_us=411988 online_us=476827
+test traffic::timing_samples ... ok
+# block=4 code=B commit=28841c8c9265b7efd0dd5612210440a63c90996c
+sample=1
+traffic parties=9 phase=prepare rounds=34 payload=170910432 signatures=0 max_sender=18990048
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=100 payload=85107200 signatures=1940544 max_sender=10475904
+traffic parties=9 phase=release rounds=18 payload=1809792 signatures=2910816 max_sender=524512
+timing parties=9 prep_us=191067 online_us=349598
+traffic parties=11 phase=prepare rounds=34 payload=314341500 signatures=0 max_sender=28576500
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=100 payload=132685900 signatures=2964880 max_sender=13437520
+traffic parties=11 phase=release rounds=18 payload=2806540 signatures=4447320 max_sender=659540
+timing parties=11 prep_us=431941 online_us=486126
+prepare parties=9 slots=4 rounds=110 bytes_per_party=75951840 elapsed_us=730056
+prepare parties=11 slots=4 rounds=127 bytes_per_party=114295860 elapsed_us=1498472
+sample=2
+traffic parties=9 phase=prepare rounds=34 payload=170910432 signatures=0 max_sender=18990048
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=100 payload=85107200 signatures=1940544 max_sender=10475904
+traffic parties=9 phase=release rounds=18 payload=1809792 signatures=2910816 max_sender=524512
+timing parties=9 prep_us=182422 online_us=329993
+traffic parties=11 phase=prepare rounds=34 payload=314341500 signatures=0 max_sender=28576500
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=100 payload=132685900 signatures=2964880 max_sender=13437520
+traffic parties=11 phase=release rounds=18 payload=2806540 signatures=4447320 max_sender=659540
+timing parties=11 prep_us=374631 online_us=440347
+prepare parties=9 slots=4 rounds=110 bytes_per_party=75951840 elapsed_us=723885
+prepare parties=11 slots=4 rounds=127 bytes_per_party=114295860 elapsed_us=1545019
+sample=3
+traffic parties=9 phase=prepare rounds=34 payload=170910432 signatures=0 max_sender=18990048
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=100 payload=85107200 signatures=1940544 max_sender=10475904
+traffic parties=9 phase=release rounds=18 payload=1809792 signatures=2910816 max_sender=524512
+timing parties=9 prep_us=185764 online_us=304478
+traffic parties=11 phase=prepare rounds=34 payload=314341500 signatures=0 max_sender=28576500
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=100 payload=132685900 signatures=2964880 max_sender=13437520
+traffic parties=11 phase=release rounds=18 payload=2806540 signatures=4447320 max_sender=659540
+timing parties=11 prep_us=380007 online_us=500733
+prepare parties=9 slots=4 rounds=110 bytes_per_party=75951840 elapsed_us=722868
+prepare parties=11 slots=4 rounds=127 bytes_per_party=114295860 elapsed_us=1510367
+sample=4
+traffic parties=9 phase=prepare rounds=34 payload=170910432 signatures=0 max_sender=18990048
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=100 payload=85107200 signatures=1940544 max_sender=10475904
+traffic parties=9 phase=release rounds=18 payload=1809792 signatures=2910816 max_sender=524512
+timing parties=9 prep_us=187054 online_us=324468
+traffic parties=11 phase=prepare rounds=34 payload=314341500 signatures=0 max_sender=28576500
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=100 payload=132685900 signatures=2964880 max_sender=13437520
+traffic parties=11 phase=release rounds=18 payload=2806540 signatures=4447320 max_sender=659540
+timing parties=11 prep_us=377977 online_us=440365
+sample=5
+traffic parties=9 phase=prepare rounds=34 payload=170910432 signatures=0 max_sender=18990048
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=100 payload=85107200 signatures=1940544 max_sender=10475904
+traffic parties=9 phase=release rounds=18 payload=1809792 signatures=2910816 max_sender=524512
+timing parties=9 prep_us=181585 online_us=312141
+traffic parties=11 phase=prepare rounds=34 payload=314341500 signatures=0 max_sender=28576500
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=100 payload=132685900 signatures=2964880 max_sender=13437520
+traffic parties=11 phase=release rounds=18 payload=2806540 signatures=4447320 max_sender=659540
+timing parties=11 prep_us=378768 online_us=494974
+test traffic::timing_samples ... ok
+# block=4 code=D commit=2e63635ac6b11ea9b78eb29895706c6afacf8cf6
+sample=1
+traffic parties=9 phase=prepare rounds=6 payload=577512 signatures=0 max_sender=64252
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=87 payload=72004912 signatures=1212840 max_sender=8579032
+traffic parties=9 phase=release rounds=4 payload=284688 signatures=970272 max_sender=139440
+timing parties=9 prep_us=3604 online_us=183357
+traffic parties=11 phase=prepare rounds=6 payload=731320 signatures=0 max_sender=66572
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=87 payload=112683620 signatures=1853050 max_sender=11057570
+traffic parties=11 phase=release rounds=4 payload=434940 signatures=1482440 max_sender=174340
+timing parties=11 prep_us=4259 online_us=226635
+prepare parties=9 slots=4 rounds=6 bytes_per_party=251560 elapsed_us=10523
+prepare parties=11 slots=4 rounds=6 bytes_per_party=259430 elapsed_us=13482
+sample=2
+traffic parties=9 phase=prepare rounds=6 payload=577512 signatures=0 max_sender=64252
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=87 payload=72004912 signatures=1212840 max_sender=8579032
+traffic parties=9 phase=release rounds=4 payload=284688 signatures=970272 max_sender=139440
+timing parties=9 prep_us=3261 online_us=167042
+traffic parties=11 phase=prepare rounds=6 payload=731320 signatures=0 max_sender=66572
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=87 payload=112683620 signatures=1853050 max_sender=11057570
+traffic parties=11 phase=release rounds=4 payload=434940 signatures=1482440 max_sender=174340
+timing parties=11 prep_us=4321 online_us=240402
+prepare parties=9 slots=4 rounds=6 bytes_per_party=251560 elapsed_us=10679
+prepare parties=11 slots=4 rounds=6 bytes_per_party=259430 elapsed_us=13325
+sample=3
+traffic parties=9 phase=prepare rounds=6 payload=577512 signatures=0 max_sender=64252
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=87 payload=72004912 signatures=1212840 max_sender=8579032
+traffic parties=9 phase=release rounds=4 payload=284688 signatures=970272 max_sender=139440
+timing parties=9 prep_us=3429 online_us=165206
+traffic parties=11 phase=prepare rounds=6 payload=731320 signatures=0 max_sender=66572
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=87 payload=112683620 signatures=1853050 max_sender=11057570
+traffic parties=11 phase=release rounds=4 payload=434940 signatures=1482440 max_sender=174340
+timing parties=11 prep_us=4121 online_us=237089
+prepare parties=9 slots=4 rounds=6 bytes_per_party=251560 elapsed_us=10276
+prepare parties=11 slots=4 rounds=6 bytes_per_party=259430 elapsed_us=13043
+sample=4
+traffic parties=9 phase=prepare rounds=6 payload=577512 signatures=0 max_sender=64252
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=87 payload=72004912 signatures=1212840 max_sender=8579032
+traffic parties=9 phase=release rounds=4 payload=284688 signatures=970272 max_sender=139440
+timing parties=9 prep_us=3288 online_us=173743
+traffic parties=11 phase=prepare rounds=6 payload=731320 signatures=0 max_sender=66572
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=87 payload=112683620 signatures=1853050 max_sender=11057570
+traffic parties=11 phase=release rounds=4 payload=434940 signatures=1482440 max_sender=174340
+timing parties=11 prep_us=4239 online_us=243068
+sample=5
+traffic parties=9 phase=prepare rounds=6 payload=577512 signatures=0 max_sender=64252
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=87 payload=72004912 signatures=1212840 max_sender=8579032
+traffic parties=9 phase=release rounds=4 payload=284688 signatures=970272 max_sender=139440
+timing parties=9 prep_us=3433 online_us=163893
+traffic parties=11 phase=prepare rounds=6 payload=731320 signatures=0 max_sender=66572
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=87 payload=112683620 signatures=1853050 max_sender=11057570
+traffic parties=11 phase=release rounds=4 payload=434940 signatures=1482440 max_sender=174340
+timing parties=11 prep_us=4206 online_us=243782
+test traffic::timing_samples ... ok
+# block=4 code=A commit=6e3e36c81e9b31c042ec6c5751e2d27032a2f99c
+sample=1
+traffic parties=9 phase=prepare rounds=82 payload=455754240 signatures=0 max_sender=50639360
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=113 payload=102705008 signatures=1940544 max_sender=12431216
+traffic parties=9 phase=release rounds=18 payload=4799232 signatures=2910816 max_sender=856672
+timing parties=9 prep_us=780364 online_us=347076
+traffic parties=11 phase=prepare rounds=93 payload=838247520 signatures=0 max_sender=76204320
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=114 payload=160149820 signatures=2964880 max_sender=15934240
+traffic parties=11 phase=release rounds=18 payload=7443040 signatures=4447320 max_sender=1081040
+timing parties=11 prep_us=1580988 online_us=478386
+prepare parties=9 slots=4 rounds=313 bytes_per_party=202540032 elapsed_us=3067701
+prepare parties=11 slots=4 rounds=330 bytes_per_party=304788000 elapsed_us=6459145
+sample=2
+traffic parties=9 phase=prepare rounds=82 payload=455754240 signatures=0 max_sender=50639360
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=113 payload=102705008 signatures=1940544 max_sender=12431216
+traffic parties=9 phase=release rounds=18 payload=4799232 signatures=2910816 max_sender=856672
+timing parties=9 prep_us=759247 online_us=324619
+traffic parties=11 phase=prepare rounds=93 payload=838247520 signatures=0 max_sender=76204320
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=114 payload=160149820 signatures=2964880 max_sender=15934240
+traffic parties=11 phase=release rounds=18 payload=7443040 signatures=4447320 max_sender=1081040
+timing parties=11 prep_us=1608798 online_us=463331
+prepare parties=9 slots=4 rounds=313 bytes_per_party=202540032 elapsed_us=3375918
+prepare parties=11 slots=4 rounds=330 bytes_per_party=304788000 elapsed_us=6560648
+sample=3
+traffic parties=9 phase=prepare rounds=82 payload=455754240 signatures=0 max_sender=50639360
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=113 payload=102705008 signatures=1940544 max_sender=12431216
+traffic parties=9 phase=release rounds=18 payload=4799232 signatures=2910816 max_sender=856672
+timing parties=9 prep_us=752307 online_us=321258
+traffic parties=11 phase=prepare rounds=93 payload=838247520 signatures=0 max_sender=76204320
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=114 payload=160149820 signatures=2964880 max_sender=15934240
+traffic parties=11 phase=release rounds=18 payload=7443040 signatures=4447320 max_sender=1081040
+timing parties=11 prep_us=1587824 online_us=457038
+prepare parties=9 slots=4 rounds=313 bytes_per_party=202540032 elapsed_us=3056723
+prepare parties=11 slots=4 rounds=330 bytes_per_party=304788000 elapsed_us=6600529
+sample=4
+traffic parties=9 phase=prepare rounds=82 payload=455754240 signatures=0 max_sender=50639360
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=113 payload=102705008 signatures=1940544 max_sender=12431216
+traffic parties=9 phase=release rounds=18 payload=4799232 signatures=2910816 max_sender=856672
+timing parties=9 prep_us=876067 online_us=352137
+traffic parties=11 phase=prepare rounds=93 payload=838247520 signatures=0 max_sender=76204320
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=114 payload=160149820 signatures=2964880 max_sender=15934240
+traffic parties=11 phase=release rounds=18 payload=7443040 signatures=4447320 max_sender=1081040
+timing parties=11 prep_us=1779822 online_us=490790
+sample=5
+traffic parties=9 phase=prepare rounds=82 payload=455754240 signatures=0 max_sender=50639360
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=113 payload=102705008 signatures=1940544 max_sender=12431216
+traffic parties=9 phase=release rounds=18 payload=4799232 signatures=2910816 max_sender=856672
+timing parties=9 prep_us=838229 online_us=366765
+traffic parties=11 phase=prepare rounds=93 payload=838247520 signatures=0 max_sender=76204320
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=114 payload=160149820 signatures=2964880 max_sender=15934240
+traffic parties=11 phase=release rounds=18 payload=7443040 signatures=4447320 max_sender=1081040
+timing parties=11 prep_us=1685874 online_us=585947
+test traffic::timing_samples ... ok
+# block=4 code=E commit=c78840a0292ac6c1d71428925ba4911655d1a623
+sample=1
+traffic parties=9 phase=prepare rounds=6 payload=577512 signatures=0 max_sender=64252
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=87 payload=72004912 signatures=1212840 max_sender=8579032
+traffic parties=9 phase=release rounds=4 payload=284688 signatures=970272 max_sender=139440
+timing parties=9 prep_us=4028 online_us=189323
+traffic parties=11 phase=prepare rounds=6 payload=731320 signatures=0 max_sender=66572
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=87 payload=112683620 signatures=1853050 max_sender=11057570
+traffic parties=11 phase=release rounds=4 payload=434940 signatures=1482440 max_sender=174340
+timing parties=11 prep_us=4396 online_us=260383
+prepare parties=9 slots=4 rounds=6 bytes_per_party=251560 elapsed_us=10916
+prepare parties=11 slots=4 rounds=6 bytes_per_party=259430 elapsed_us=13396
+sample=2
+traffic parties=9 phase=prepare rounds=6 payload=577512 signatures=0 max_sender=64252
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=87 payload=72004912 signatures=1212840 max_sender=8579032
+traffic parties=9 phase=release rounds=4 payload=284688 signatures=970272 max_sender=139440
+timing parties=9 prep_us=3604 online_us=183184
+traffic parties=11 phase=prepare rounds=6 payload=731320 signatures=0 max_sender=66572
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=87 payload=112683620 signatures=1853050 max_sender=11057570
+traffic parties=11 phase=release rounds=4 payload=434940 signatures=1482440 max_sender=174340
+timing parties=11 prep_us=4341 online_us=222710
+prepare parties=9 slots=4 rounds=6 bytes_per_party=251560 elapsed_us=12957
+prepare parties=11 slots=4 rounds=6 bytes_per_party=259430 elapsed_us=14084
+sample=3
+traffic parties=9 phase=prepare rounds=6 payload=577512 signatures=0 max_sender=64252
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=87 payload=72004912 signatures=1212840 max_sender=8579032
+traffic parties=9 phase=release rounds=4 payload=284688 signatures=970272 max_sender=139440
+timing parties=9 prep_us=3724 online_us=185075
+traffic parties=11 phase=prepare rounds=6 payload=731320 signatures=0 max_sender=66572
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=87 payload=112683620 signatures=1853050 max_sender=11057570
+traffic parties=11 phase=release rounds=4 payload=434940 signatures=1482440 max_sender=174340
+timing parties=11 prep_us=4470 online_us=261579
+prepare parties=9 slots=4 rounds=6 bytes_per_party=251560 elapsed_us=13850
+prepare parties=11 slots=4 rounds=6 bytes_per_party=259430 elapsed_us=15796
+sample=4
+traffic parties=9 phase=prepare rounds=6 payload=577512 signatures=0 max_sender=64252
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=87 payload=72004912 signatures=1212840 max_sender=8579032
+traffic parties=9 phase=release rounds=4 payload=284688 signatures=970272 max_sender=139440
+timing parties=9 prep_us=3325 online_us=162622
+traffic parties=11 phase=prepare rounds=6 payload=731320 signatures=0 max_sender=66572
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=87 payload=112683620 signatures=1853050 max_sender=11057570
+traffic parties=11 phase=release rounds=4 payload=434940 signatures=1482440 max_sender=174340
+timing parties=11 prep_us=4279 online_us=237585
+sample=5
+traffic parties=9 phase=prepare rounds=6 payload=577512 signatures=0 max_sender=64252
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=87 payload=72004912 signatures=1212840 max_sender=8579032
+traffic parties=9 phase=release rounds=4 payload=284688 signatures=970272 max_sender=139440
+timing parties=9 prep_us=3421 online_us=185899
+traffic parties=11 phase=prepare rounds=6 payload=731320 signatures=0 max_sender=66572
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=87 payload=112683620 signatures=1853050 max_sender=11057570
+traffic parties=11 phase=release rounds=4 payload=434940 signatures=1482440 max_sender=174340
+timing parties=11 prep_us=4369 online_us=261743
+test traffic::timing_samples ... ok
+# block=4 code=C commit=22d2f98ef8be03f88ac0abeb03dfdc4c0dcc8e7a
+sample=1
+traffic parties=9 phase=prepare rounds=7 payload=577512 signatures=0 max_sender=64252
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=89 payload=72006064 signatures=1455408 max_sender=8605984
+traffic parties=9 phase=release rounds=5 payload=284688 signatures=1212840 max_sender=166392
+timing parties=9 prep_us=4538 online_us=292330
+traffic parties=11 phase=prepare rounds=7 payload=731320 signatures=0 max_sender=66572
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=89 payload=112685420 signatures=2223660 max_sender=11091260
+traffic parties=11 phase=release rounds=5 payload=434940 signatures=1853050 max_sender=208040
+timing parties=11 prep_us=4224 online_us=354453
+prepare parties=9 slots=4 rounds=7 bytes_per_party=251560 elapsed_us=11031
+prepare parties=11 slots=4 rounds=7 bytes_per_party=259430 elapsed_us=15110
+sample=2
+traffic parties=9 phase=prepare rounds=7 payload=577512 signatures=0 max_sender=64252
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=89 payload=72006064 signatures=1455408 max_sender=8605984
+traffic parties=9 phase=release rounds=5 payload=284688 signatures=1212840 max_sender=166392
+timing parties=9 prep_us=5013 online_us=350221
+traffic parties=11 phase=prepare rounds=7 payload=731320 signatures=0 max_sender=66572
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=89 payload=112685420 signatures=2223660 max_sender=11091260
+traffic parties=11 phase=release rounds=5 payload=434940 signatures=1853050 max_sender=208040
+timing parties=11 prep_us=4415 online_us=378768
+prepare parties=9 slots=4 rounds=7 bytes_per_party=251560 elapsed_us=11699
+prepare parties=11 slots=4 rounds=7 bytes_per_party=259430 elapsed_us=13855
+sample=3
+traffic parties=9 phase=prepare rounds=7 payload=577512 signatures=0 max_sender=64252
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=89 payload=72006064 signatures=1455408 max_sender=8605984
+traffic parties=9 phase=release rounds=5 payload=284688 signatures=1212840 max_sender=166392
+timing parties=9 prep_us=3775 online_us=252426
+traffic parties=11 phase=prepare rounds=7 payload=731320 signatures=0 max_sender=66572
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=89 payload=112685420 signatures=2223660 max_sender=11091260
+traffic parties=11 phase=release rounds=5 payload=434940 signatures=1853050 max_sender=208040
+timing parties=11 prep_us=4400 online_us=326996
+prepare parties=9 slots=4 rounds=7 bytes_per_party=251560 elapsed_us=10898
+prepare parties=11 slots=4 rounds=7 bytes_per_party=259430 elapsed_us=12907
+sample=4
+traffic parties=9 phase=prepare rounds=7 payload=577512 signatures=0 max_sender=64252
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=89 payload=72006064 signatures=1455408 max_sender=8605984
+traffic parties=9 phase=release rounds=5 payload=284688 signatures=1212840 max_sender=166392
+timing parties=9 prep_us=3441 online_us=240185
+traffic parties=11 phase=prepare rounds=7 payload=731320 signatures=0 max_sender=66572
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=89 payload=112685420 signatures=2223660 max_sender=11091260
+traffic parties=11 phase=release rounds=5 payload=434940 signatures=1853050 max_sender=208040
+timing parties=11 prep_us=4092 online_us=339464
+sample=5
+traffic parties=9 phase=prepare rounds=7 payload=577512 signatures=0 max_sender=64252
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=89 payload=72006064 signatures=1455408 max_sender=8605984
+traffic parties=9 phase=release rounds=5 payload=284688 signatures=1212840 max_sender=166392
+timing parties=9 prep_us=3176 online_us=268791
+traffic parties=11 phase=prepare rounds=7 payload=731320 signatures=0 max_sender=66572
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=89 payload=112685420 signatures=2223660 max_sender=11091260
+traffic parties=11 phase=release rounds=5 payload=434940 signatures=1853050 max_sender=208040
+timing parties=11 prep_us=4215 online_us=346167
+test traffic::timing_samples ... ok
