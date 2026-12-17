@@ -3163,9 +3163,6 @@ pub struct ChainLedgerSnapshot {
     #[cbor(key = 46)]
     #[serde(default)]
     pub header_log_tree_size: u64,
-    #[cbor(key = 47)]
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub dacme_anchors: Vec<crate::state_delta::DacmeAnchor>,
 }
 
 /// Rebinding a non-DNS identity supersedes the active record in the registry,
@@ -3654,7 +3651,6 @@ pub struct QuantumTrustChain {
     pub genesis_unix_ms: u64,
     /// Per-block rolling stateless-seed `RANDAO` `FastBeacon` (`block_entropy` on RANDAO blocks).
     pub fast_beacon: Hash256,
-    dacme_anchors: Vec<crate::state_delta::DacmeAnchor>,
     /// Latest finalized zero-bias threshold `PQ-vetKD` `StrongBeacon` output.
     pub latest_strong_beacon: Hash256,
     /// Round index `r` of `latest_strong_beacon` (`0` before Round 1 resolves).
@@ -3672,7 +3668,7 @@ pub struct QuantumTrustChain {
     pub active_beacon_round_start_slot: u64,
     /// Active `NS_BEACON_BUF` encrypted validator seed pre-commitments (`(round, validator) -> record`).
     pub beacon_buffer: BTreeMap<(u64, AccountId), BeaconSeedCommitmentRecord>,
-    /// Permanent `NS_BEACON` records (`StrongBeaconRecord`, `PublicTimelockKeyRecord`, `TimestampAnchorRecord`).
+    /// Permanent beacon records and dACME checkpoints retained for the attestation TTL.
     pub beacon_entries: BTreeMap<Hash256, BeaconNamespaceEntry>,
     /// Optional local single-host proposer RANDAO master seed (zeroized on drop; runtime-only).
     local_randao_seed: zeroize::Zeroizing<[u8; 32]>,
@@ -3798,7 +3794,6 @@ impl QuantumTrustChain {
             threshold_history: crate::threshold_history::History::default(),
             genesis_unix_ms: 0,
             fast_beacon: [0u8; 32],
-            dacme_anchors: Vec::new(),
             latest_strong_beacon: [0u8; 32],
             latest_strong_beacon_round: 0,
             beacon_window_blocks: 0,
@@ -5150,7 +5145,6 @@ impl QuantumTrustChain {
             clock_genesis_unix_ms: self.clock.genesis_unix_ms(),
             genesis_unix_ms: self.genesis_unix_ms,
             fast_beacon: ByteArray::new(self.fast_beacon),
-            dacme_anchors: self.dacme_anchors.clone(),
             latest_strong_beacon: ByteArray::new(self.latest_strong_beacon),
             latest_strong_beacon_round: self.latest_strong_beacon_round,
             beacon_window_blocks: self.beacon_window_blocks,
@@ -5533,57 +5527,106 @@ impl QuantumTrustChain {
         Ok(())
     }
 
-    fn dacme_subset_cap(&self) -> usize {
-        13usize.max(self.dacme_quorum().saturating_add(4))
+    fn dacme_subset_cap(n: usize) -> usize {
+        13usize.max(bft_quorum(n).saturating_add(4))
     }
 
-    fn remember_dacme_anchor(&mut self) {
-        if self.dacme_attestor_pks.len() > self.dacme_subset_cap() {
-            self.dacme_anchors
-                .truncate(crate::state_delta::MAX_DACME_ANCHORS - 1);
-            self.dacme_anchors.insert(
-                0,
-                (
-                    self.height,
-                    ByteArray::new(self.fast_beacon),
-                    ByteArray::new(self.latest_strong_beacon),
-                ),
-            );
-        } else {
-            self.dacme_anchors.clear();
-        }
-    }
-
-    /// Gateways and validators use identical candidate ordering, cap and domain normalization.
-    pub fn dacme_subset_at(&self, height: u64, domain: &str) -> Result<Vec<NodeId>, String> {
-        let ids: Vec<_> = self.dacme_attestor_pks.keys().copied().collect();
-        let cap = self.dacme_subset_cap();
-        if ids.len() <= cap {
-            return Ok(ids);
-        }
-        let (fast, strong) = if height == self.height {
-            (&self.fast_beacon, &self.latest_strong_beacon)
-        } else {
-            let (_, fast, strong) = self
-                .dacme_anchors
-                .iter()
-                .find(|(h, _, _)| *h == height)
-                .ok_or("DACME_SAMPLING_ANCHOR_UNAVAILABLE")?;
-            (&**fast, &**strong)
+    /// Keep the checkpoint containing the oldest still-valid issuance height.
+    /// Deletions are bounded by the previous window even after a large height jump.
+    fn stage_dacme_checkpoints(
+        &self,
+        entries: &mut OverlayMap<'_, Hash256, BeaconNamespaceEntry>,
+        new_height: u64,
+        fast: Hash256,
+        strong: Hash256,
+    ) {
+        use crate::pki_chain::DACME_ATTESTATION_MAX_TTL_BLOCKS as TTL;
+        use crate::state_delta::{
+            dacme_anchor_state_key, DacmeAnchor, DACME_CHECKPOINT_BLOCKS as STEP,
         };
-        Ok(select_dacme_attestor_subset(
-            &ids,
-            cap,
-            &self.chain_id,
-            height,
-            fast,
-            strong,
-            domain.to_ascii_lowercase().as_bytes(),
-        ))
+
+        let oldest = new_height.saturating_sub(TTL) / STEP;
+        let previous = self.height.saturating_sub(TTL) / STEP;
+        for bucket in previous..oldest.min(self.height / STEP + 1) {
+            entries.remove(&dacme_anchor_state_key(bucket * STEP));
+        }
+        if self.dacme_attestor_pks.is_empty() {
+            return;
+        }
+        // Genesis and a newly configured pool can start without a checkpoint.
+        // Persist the same parent inputs used by dacme_subset_at on that tip.
+        let save_parent = self.height / STEP >= oldest
+            && !entries.contains_key(&dacme_anchor_state_key(self.height));
+        let mut write = |height, fast, strong| {
+            let key = dacme_anchor_state_key(height);
+            let anchor = DacmeAnchor {
+                height,
+                fast_beacon: ByteArray::new(fast),
+                strong_beacon: ByteArray::new(strong),
+                attestors: self.dacme_attestor_pks.keys().copied().collect(),
+            };
+            entries.insert(key, BeaconNamespaceEntry::DacmeCheckpoint { anchor });
+        };
+        if save_parent {
+            write(self.height, self.fast_beacon, self.latest_strong_beacon);
+        }
+        if new_height / STEP != self.height / STEP {
+            write(new_height, fast, strong);
+        }
+    }
+
+    /// A challenge and its redemption use the same checkpoint and candidate IDs
+    /// across roster expansion. Retired keys never count towards today's quorum.
+    pub fn dacme_subset_at(&self, height: u64, domain: &str) -> Result<Vec<NodeId>, String> {
+        use crate::pki_chain::DACME_ATTESTATION_MAX_TTL_BLOCKS;
+        use crate::state_delta::dacme_anchor_state_key;
+        if height > self.height || self.height - height > DACME_ATTESTATION_MAX_TTL_BLOCKS {
+            return Err("DACME_SAMPLING_ANCHOR_UNAVAILABLE".into());
+        }
+        let n = self.dacme_attestor_pks.len();
+        if n <= Self::dacme_subset_cap(n) {
+            return Ok(self.dacme_attestor_pks.keys().copied().collect());
+        }
+        let current;
+        let (at, fast, strong, ids) = match self.beacon_entries.get(&dacme_anchor_state_key(height))
+        {
+            Some(BeaconNamespaceEntry::DacmeCheckpoint { anchor }) if anchor.height <= height => (
+                anchor.height,
+                &*anchor.fast_beacon,
+                &*anchor.strong_beacon,
+                anchor.attestors.as_slice(),
+            ),
+            None if height == self.height => {
+                current = self.dacme_attestor_pks.keys().copied().collect::<Vec<_>>();
+                (
+                    height,
+                    &self.fast_beacon,
+                    &self.latest_strong_beacon,
+                    current.as_slice(),
+                )
+            }
+            _ => return Err("DACME_SAMPLING_ANCHOR_UNAVAILABLE".into()),
+        };
+        let cap = Self::dacme_subset_cap(ids.len());
+        let mut selected = if ids.len() <= cap {
+            ids.to_vec()
+        } else {
+            select_dacme_attestor_subset(
+                ids,
+                cap,
+                &self.chain_id,
+                at,
+                fast,
+                strong,
+                domain.to_ascii_lowercase().as_bytes(),
+            )
+        };
+        selected.retain(|id| self.dacme_attestor_pks.contains_key(id));
+        Ok(selected)
     }
 
     fn enforce_dacme_subset(&self, attestations: &[DAcmeReplicaAttestation]) -> Result<(), String> {
-        if self.dacme_attestor_pks.len() <= self.dacme_subset_cap() {
+        if self.dacme_attestor_pks.len() <= Self::dacme_subset_cap(self.dacme_attestor_pks.len()) {
             return Ok(());
         }
         // issued_at_height is signed. Mixing samples for one name would let a caller
@@ -5878,6 +5921,22 @@ impl QuantumTrustChain {
         at_height: Option<u64>,
         replay: Option<&FinalizedPublicBlock>,
     ) -> Result<(FinalizedPublicBlock, GatewayFeeReceipt), String> {
+        let (inputs, receipt) =
+            self.stage_fee_block(proposer_account, fee, at_height, replay, None)?;
+        let blk = self.seal_block(inputs, replay)?;
+        Ok((blk, receipt))
+    }
+
+    /// Shared by live standalone fee settlement and canonical replay. Replay
+    /// needs the write set before sealing, including pool credits and expiry.
+    fn stage_fee_block(
+        &mut self,
+        proposer_account: AccountId,
+        fee: GatewayFeeRecord,
+        at_height: Option<u64>,
+        replay: Option<&FinalizedPublicBlock>,
+        mut dirty: Option<&mut DirtyStateTracker>,
+    ) -> Result<(BlockSealInputs, GatewayFeeReceipt), String> {
         if replay.is_none() {
             self.check_unjournaled_mutation_before_step();
         }
@@ -6025,7 +6084,7 @@ impl QuantumTrustChain {
             &mut staged_accounts,
             &mut staged_ema,
             &mut staged_rewards,
-            None,
+            dirty.as_deref_mut().map(|d| &mut d.staking_rewards),
             effective_slot,
             emission_slots,
             gas_mint_burned_uqtn,
@@ -6073,9 +6132,21 @@ impl QuantumTrustChain {
             replay.is_some(),
         )?;
 
+        self.stage_dacme_checkpoints(
+            &mut staged_beacon_entries,
+            new_height,
+            next_fast_beacon,
+            self.latest_strong_beacon,
+        );
         let accounts_delta = staged_accounts.detach();
         let rewards_delta = staged_rewards.detach();
         let beacon_entries_delta = staged_beacon_entries.detach();
+        if let Some(d) = dirty.as_deref_mut() {
+            d.accounts
+                .extend(accounts_delta.changes().map(|(id, _)| *id));
+            d.beacon_entries
+                .extend(beacon_entries_delta.changes().map(|(k, _)| *k));
+        }
         self.accounts.apply(accounts_delta);
         beacon_entries_delta.apply(&mut self.beacon_entries);
         self.gas_rate = staged_gas_rate;
@@ -6085,15 +6156,21 @@ impl QuantumTrustChain {
         self.cumulative_gas_consumed = new_cum_gas_consumed;
         self.total_liquid_and_locked_supply_uqtn = settlement.new_total_supply;
         self.cumulative_burned_uqtn = settlement.new_cum_burned;
-        self.remember_dacme_anchor();
         self.fast_beacon = next_fast_beacon;
         rewards_delta.apply(&mut self.staking_rewards);
-        self.used_dacme_attestations.retain(|_, exp| *exp >= new_height);
+        self.used_dacme_attestations.retain(|key, exp| {
+            if *exp >= new_height {
+                return true;
+            }
+            if let Some(d) = dirty.as_deref_mut() {
+                d.dacme_attestations.insert(*key);
+            }
+            false
+        });
 
         let economic_epoch = effective_slot / EPOCH_BLOCKS;
         let note = fee.note.clone();
-        let blk = self.seal_block(
-            BlockSealInputs {
+        let inputs = BlockSealInputs {
             canonical_header_digest: None,
             proposer_account,
             new_height,
@@ -6115,9 +6192,7 @@ impl QuantumTrustChain {
             randao_reveal,
             next_randao_commit,
             note,
-        },
-            replay,
-        )?;
+        };
         let receipt = GatewayFeeReceipt {
             payer_account: billed_acct,
             sponsored,
@@ -6128,7 +6203,7 @@ impl QuantumTrustChain {
             total_burned_uqtn: gas_mint_burned_uqtn,
             block_height: new_height,
         };
-        Ok((blk, receipt))
+        Ok((inputs, receipt))
     }
 
     /// Fallible canonical ledger snapshot export propagating `MtcDualTrackTiledStore` errors (`MT-01`).
@@ -6202,7 +6277,6 @@ impl QuantumTrustChain {
             processed_fraud_proofs: self.processed_fraud_proofs.iter().copied().collect(),
             genesis_unix_ms: self.genesis_unix_ms,
             fast_beacon: ByteArray::new(self.fast_beacon),
-            dacme_anchors: self.dacme_anchors.clone(),
             latest_strong_beacon: ByteArray::new(self.latest_strong_beacon),
             latest_strong_beacon_round: self.latest_strong_beacon_round,
             beacon_window_blocks: self.beacon_window_blocks,
@@ -6627,7 +6701,6 @@ impl QuantumTrustChain {
             self.genesis_unix_ms = snap.genesis_unix_ms;
         }
         self.fast_beacon = snap.fast_beacon.into_array();
-        self.dacme_anchors = snap.dacme_anchors;
         self.latest_strong_beacon = snap.latest_strong_beacon.into_array();
         self.latest_strong_beacon_round = snap.latest_strong_beacon_round;
         if snap.beacon_window_blocks != 0 {
@@ -7251,7 +7324,6 @@ impl QuantumTrustChain {
             processed_fraud_proofs,
             genesis_unix_ms: g.genesis_unix_ms,
             fast_beacon: g.fast_beacon,
-            dacme_anchors: g.dacme_anchors,
             latest_strong_beacon: g.latest_strong_beacon,
             latest_strong_beacon_round: g.latest_strong_beacon_round,
             beacon_window_blocks: g.beacon_window_blocks,
@@ -8010,7 +8082,6 @@ impl QuantumTrustChain {
             cert_revoked_count: self.cert_registry.revoked_count(),
             genesis_unix_ms: self.genesis_unix_ms,
             fast_beacon: self.fast_beacon,
-            dacme_anchors: self.dacme_anchors.clone(),
             latest_strong_beacon: self.latest_strong_beacon,
             latest_strong_beacon_round: self.latest_strong_beacon_round,
             beacon_window_blocks: self.beacon_window_blocks,
@@ -8198,7 +8269,6 @@ impl QuantumTrustChain {
             self.genesis_unix_ms = g.genesis_unix_ms;
         }
         self.fast_beacon = *g.fast_beacon;
-        self.dacme_anchors.clone_from(&g.dacme_anchors);
         self.latest_strong_beacon = *g.latest_strong_beacon;
         self.latest_strong_beacon_round = g.latest_strong_beacon_round;
         if g.beacon_window_blocks != 0 {
@@ -8442,7 +8512,15 @@ impl QuantumTrustChain {
                 recorded.height
             ));
         }
-        self.check_simplex_parent_child_linkage(recorded.height, recorded.timestamp_unix_ms)?;
+        if recorded.gateway_fee.is_some() {
+            if self.threshold_accounting.signed_genesis {
+                return Err("signed genesis forbids standalone fee blocks".into());
+            }
+            // Standalone gateway heights may skip idle slots. stage_fee_block
+            // verifies the recorded height and time via next_block_slot.
+        } else {
+            self.check_simplex_parent_child_linkage(recorded.height, recorded.timestamp_unix_ms)?;
+        }
         let done = self.pending_system_ops.len();
         if recorded.system_ops.len() < done
             || recorded.system_ops[..done] != self.pending_system_ops[..]
@@ -8458,6 +8536,17 @@ impl QuantumTrustChain {
             &mut dirty,
             true,
             |chain, dirty| {
+                if let Some(fee) = &recorded.gateway_fee {
+                    return chain
+                        .stage_fee_block(
+                            recorded.pos_seal.proposer_account,
+                            fee.clone(),
+                            None,
+                            Some(&recorded),
+                            Some(dirty),
+                        )
+                        .map(|(inputs, _)| inputs);
+                }
                 chain.execute_tx_block_stage123_inner(
                     recorded.pos_seal.proposer_account,
                     recorded.txs.clone(),
@@ -13990,6 +14079,13 @@ impl QuantumTrustChain {
             return Err("cumulative gas accounting overflow".into());
         };
 
+        self.stage_dacme_checkpoints(
+            &mut staged_beacon_entries,
+            new_height,
+            next_fast_beacon,
+            staged_latest_strong_beacon,
+        );
+
         // Detach all staged overlays BEFORE taking `&mut self.*` to satisfy disjoint field borrows
         let smt_delta = staged_smt.detach();
         let accounts_delta = staged_accounts.detach();
@@ -14004,6 +14100,9 @@ impl QuantumTrustChain {
         let rewards_delta = staged_rewards.detach();
         let beacon_buffer_delta = staged_beacon_buffer.detach();
         let beacon_entries_delta = staged_beacon_entries.detach();
+        tx_dirty
+            .beacon_entries
+            .extend(beacon_entries_delta.changes().map(|(k, _)| *k));
 
         // Commit staged overlays atomically in O(|BlockMutations| log N)
         if let Some(undo_slot) = stage4_undo_out.as_deref_mut() {
@@ -14044,8 +14143,6 @@ impl QuantumTrustChain {
             let beacon_buffer_undo = beacon_buffer_delta.apply_reversible(&mut self.beacon_buffer);
             let beacon_entries_undo =
                 beacon_entries_delta.apply_reversible(&mut self.beacon_entries);
-            let prev_dacme_anchors = self.dacme_anchors.clone();
-            self.remember_dacme_anchor();
             let prev_fast_beacon = std::mem::replace(&mut self.fast_beacon, next_fast_beacon);
             let prev_latest_strong_beacon = std::mem::replace(
                 &mut self.latest_strong_beacon,
@@ -14111,7 +14208,6 @@ impl QuantumTrustChain {
                 beacon_buffer_undo,
                 beacon_entries_undo,
                 prev_fast_beacon,
-                prev_dacme_anchors,
                 prev_latest_strong_beacon,
                 prev_latest_strong_beacon_round,
                 prev_active_round_start_height,
@@ -14146,7 +14242,6 @@ impl QuantumTrustChain {
             rewards_delta.apply(&mut self.staking_rewards);
             beacon_buffer_delta.apply(&mut self.beacon_buffer);
             beacon_entries_delta.apply(&mut self.beacon_entries);
-            self.remember_dacme_anchor();
             self.fast_beacon = next_fast_beacon;
             self.latest_strong_beacon = staged_latest_strong_beacon;
             self.latest_strong_beacon_round = staged_latest_strong_beacon_round;
@@ -15228,7 +15323,6 @@ struct Stage4OverlayUndo {
         crate::mtc_plants::OverlayMapDelta<(u64, AccountId), BeaconSeedCommitmentRecord>,
     beacon_entries_undo: crate::mtc_plants::OverlayMapDelta<Hash256, BeaconNamespaceEntry>,
     prev_fast_beacon: Hash256,
-    prev_dacme_anchors: Vec<crate::state_delta::DacmeAnchor>,
     prev_latest_strong_beacon: Hash256,
     prev_latest_strong_beacon_round: u64,
     prev_active_round_start_height: u64,
@@ -15266,7 +15360,6 @@ impl Stage4OverlayUndo {
         self.beacon_buffer_undo.apply(&mut c.beacon_buffer);
         self.beacon_entries_undo.apply(&mut c.beacon_entries);
         c.fast_beacon = self.prev_fast_beacon;
-        c.dacme_anchors = self.prev_dacme_anchors;
         c.latest_strong_beacon = self.prev_latest_strong_beacon;
         c.latest_strong_beacon_round = self.prev_latest_strong_beacon_round;
         c.active_beacon_round_start_height = self.prev_active_round_start_height;
@@ -15309,7 +15402,6 @@ struct SimplexScalarUndo {
     cert_revoked_count: u64,
     genesis_unix_ms: u64,
     fast_beacon: Hash256,
-    dacme_anchors: Vec<crate::state_delta::DacmeAnchor>,
     latest_strong_beacon: Hash256,
     latest_strong_beacon_round: u64,
     beacon_window_blocks: u64,
@@ -15521,7 +15613,6 @@ impl SimplexStateUndo {
             .sync_counts_to(s.cert_active_count, s.cert_revoked_count);
         c.genesis_unix_ms = s.genesis_unix_ms;
         c.fast_beacon = s.fast_beacon;
-        c.dacme_anchors = s.dacme_anchors;
         c.latest_strong_beacon = s.latest_strong_beacon;
         c.latest_strong_beacon_round = s.latest_strong_beacon_round;
         c.beacon_window_blocks = s.beacon_window_blocks;

@@ -49,11 +49,22 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 fn build_headless_test_chain(seed: u64) -> (Box<QuantumTrustChain>, ChaCha20Rng) {
+    let (chain, rng, _) = headless_chain_with_shares(seed);
+    (chain, rng)
+}
+
+fn headless_chain_with_shares(
+    seed: u64,
+) -> (
+    Box<QuantumTrustChain>,
+    ChaCha20Rng,
+    BTreeMap<u32, qtn_core::pq_vetkd::ReplicaVetKdShare>,
+) {
     let mut rng = ChaCha20Rng::seed_from_u64(seed);
     let fast = FastConsensusPlane::bootstrap(2, 3, &mut rng);
     let (ica_tr, _) = run_distributed_keygen("qtn-test-ica", 2, 3, &mut rng);
     let prf = setup_pairwise_prf_network(3, &mut rng);
-    let (vetkd_mpk, _) = run_pq_vetkd_dkg(2, 3, &prf, &mut rng);
+    let (vetkd_mpk, shares) = run_pq_vetkd_dkg(2, 3, &prf, &mut rng);
     let empty_cluster = Arc::new(NetworkedP2pCluster::new(
         BTreeMap::new(),
         BTreeMap::new(),
@@ -76,7 +87,7 @@ fn build_headless_test_chain(seed: u64) -> (Box<QuantumTrustChain>, ChaCha20Rng)
         VecDeque::new(),
     ));
     chain.clock = ChainClock::Manual;
-    (chain, rng)
+    (chain, rng, shares)
 }
 
 fn register_pq_account(
@@ -1841,4 +1852,233 @@ fn dacme_large_roster_uses_one_signed_sampling_height_per_name() {
     quorum[0] = sign(quorum[0].validator_id, 1);
     assert_eq!(count(&quorum), 0);
     assert!(chain.dacme_subset_at(2, domain).is_err());
+}
+
+#[test]
+fn permanent_timelock_replays_from_canonical_gateway_block() {
+    use qtn_core::block::{CanonicalSysOpEntry, StoredCanonicalBlock, SysOpWitnessEntry};
+    use qtn_core::chain_kernel::GatewayOperation;
+    let (mut chain, mut rng, shares) = headless_chain_with_shares(501);
+    let (payer, _, _) =
+        register_pq_account(&mut chain, &mut rng, "payer", 20 * MICRO_QTN, 5 * MICRO_QTN);
+    chain.pending_system_ops.clear();
+    let scope = VetKdIdentityScope::TimeLockUnixSec {
+        unlock_unix_secs: 1,
+    }
+    .canonical_scope_for_chain(&chain.chain_id);
+    let id = DEFAULT_PUBLIC_TIMELOCK_IDENTITY;
+    let (pk, sk) = derive_public_transport_keypair(&chain.chain_id, &scope, id);
+    let (parts, _) = derive_quorum_encrypted_vetkd_shares(
+        &shares,
+        &[1, 2],
+        101,
+        1,
+        &scope,
+        id,
+        None,
+        &pk,
+        &mut rng,
+    )
+    .unwrap();
+    let agg = aggregate_encrypted_vetkd_shares(&parts, 2).unwrap();
+    let packed = client_recover_and_verify_identity_key(&chain.vetkd_mpk, &sk, &scope, id, &agg)
+        .unwrap()
+        .to_compact_cbor_bytes()
+        .unwrap();
+    let parent = chain.export_ledger_snapshot();
+    let (block, _) = chain
+        .settle_gateway_operation(
+            AccountId::GATEWAY_PROPOSER,
+            GatewayOperation {
+                payer_account: payer,
+                sponsor: Some((payer, "test".into())),
+                gas_cost: 50,
+                note: "archive".into(),
+                ops: vec![SystemOp::ArchivePublicTimelockKey {
+                    unlock_unix_secs: 1,
+                    height: 1,
+                    timestamp_unix_ms: 1_000,
+                    packed_sk_cbor: packed.clone().into(),
+                }],
+                at_height: Some(1),
+            },
+        )
+        .unwrap();
+    let (entry, witness) = block.system_ops[0].split_witness();
+    assert!(matches!(entry, CanonicalSysOpEntry::Standard { .. }));
+    assert_eq!(witness, SysOpWitnessEntry::None);
+    assert_eq!(
+        entry.into_witness_free_sysop().unwrap(),
+        block.system_ops[0]
+    );
+    let header = block.to_standalone_simplex_header(chain.latest_strong_beacon, 0, None);
+    let stored = StoredCanonicalBlock::from_finalized(header, &block, "archive");
+    let bytes = cbor2::to_canonical_vec(&stored).unwrap();
+    assert!(
+        bytes.len() < packed.len() + 4096,
+        "key must be stored only once"
+    );
+    let stored: StoredCanonicalBlock = cbor2::from_slice(&bytes).unwrap();
+    let expected_log = chain.header_log_frontier.root_hash();
+    let expected_balance = chain.accounts[&payer].liquid_uqtn;
+    chain.restore_ledger_snapshot(parent).unwrap();
+    let mut tampered = stored.clone();
+    tampered.gateway_fee.as_mut().unwrap().gas_cost = 0;
+    assert!(chain.replay_canonical_block(&tampered, None).is_err());
+    let (replayed, delta) = chain.replay_canonical_block(&stored, None).unwrap();
+    assert_eq!(replayed.gateway_fee, block.gateway_fee);
+    assert_eq!(chain.v8_state_root(), block.state_root);
+    assert_eq!(chain.header_log_frontier.root_hash(), expected_log);
+    assert_eq!(chain.accounts[&payer].liquid_uqtn, expected_balance);
+    assert_eq!(
+        delta.accounts[&payer].as_ref().unwrap().liquid_uqtn,
+        expected_balance
+    );
+    let key = timelock_utc_state_key(1);
+    let Some(BeaconNamespaceEntry::PublicTimelockKey { timelock_key }) =
+        &delta.beacon_entries[&key]
+    else {
+        panic!("missing public key delta")
+    };
+    assert_eq!(timelock_key.packed_sk_cbor.as_slice(), packed);
+}
+
+#[test]
+fn dacme_checkpoints_cover_ttl_expansion_restore_and_expiry() {
+    use qtn_core::chain_kernel::GatewayOperation;
+    use qtn_core::pki_chain::{DAcmeReplicaAttestation, DACME_ATTESTATION_MAX_TTL_BLOCKS as TTL};
+    use qtn_core::state_delta::{dacme_anchor_state_key, DACME_CHECKPOINT_BLOCKS as STEP};
+    let (mut chain, mut rng) = build_headless_test_chain(0xDAC1);
+    let (who, _, _) = register_pq_account(&mut chain, &mut rng, "dacme", MICRO_QTN, 0);
+    chain.pending_system_ops.clear();
+    let genesis = qtn_core::clock::unix_now_ms() - (TTL + 512) * 2_000;
+    chain.clock = ChainClock::WallClock {
+        genesis_unix_ms: genesis,
+    };
+    chain.genesis_unix_ms = genesis;
+    chain.last_block_timestamp_ms = genesis;
+    let advance = |chain: &mut QuantumTrustChain, h| {
+        chain
+            .settle_gateway_operation(
+                AccountId::GATEWAY_PROPOSER,
+                GatewayOperation {
+                    payer_account: who,
+                    at_height: Some(h),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    };
+    let mut keys = BTreeMap::new();
+    let mut add = |c: &mut QuantumTrustChain, id| {
+        let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&[id as u8; 32]);
+        c.dacme_attestor_pks.insert(id, pk.into_bytes());
+        keys.insert(id, sk);
+    };
+    for id in 1..=13 {
+        add(&mut chain, id);
+    }
+    let name = "ttl.example";
+    advance(&mut chain, 1);
+    let first = chain.dacme_subset_at(1, name).unwrap();
+    assert_eq!(first.len(), 13);
+    add(&mut chain, 14);
+    assert_eq!(chain.dacme_quorum(), 10);
+    assert_eq!(chain.dacme_subset_at(1, name).unwrap().len(), 14);
+    advance(&mut chain, STEP - 1);
+    add(&mut chain, 15);
+    add(&mut chain, 16);
+    assert_eq!(chain.dacme_subset_at(1, name).unwrap(), first);
+    let ts = chain.last_block_timestamp_ms + 1;
+    let staged = chain
+        .prepare_simplex_block_speculative(
+            AccountId::GATEWAY_PROPOSER,
+            STEP,
+            ts,
+            1,
+            [0; 32],
+            vec![],
+            vec![],
+            false,
+        )
+        .unwrap();
+    let k = dacme_anchor_state_key(STEP);
+    assert!(staged.state_delta().beacon_entries[&k].is_some());
+    assert!(!chain.beacon_entries.contains_key(&k));
+    chain
+        .execute_simplex_block(
+            AccountId::GATEWAY_PROPOSER,
+            STEP,
+            ts,
+            1,
+            [0; 32],
+            vec![],
+            vec![],
+        )
+        .unwrap();
+    let drawn = chain.dacme_subset_at(STEP, name).unwrap();
+    assert_eq!(drawn.len(), 15);
+    let sign = |ids: &[u32], h| {
+        ids.iter()
+            .map(|&id| {
+                DAcmeReplicaAttestation::sign_bound(
+                    id,
+                    name.into(),
+                    true,
+                    true,
+                    [3; 32],
+                    who,
+                    h,
+                    h + TTL,
+                    3,
+                    &keys[&id],
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let prior = sign(&first, 1);
+    let atts = sign(&drawn, STEP);
+    advance(&mut chain, 10 * STEP);
+    assert_eq!(
+        chain
+            .dacme_attestors_for(name, &[3; 32], who, chain.height + 1, &prior)
+            .len(),
+        13
+    );
+    assert_eq!(chain.dacme_subset_at(STEP, name).unwrap(), drawn);
+    let snapshot = chain.export_ledger_snapshot();
+    chain.restore_ledger_snapshot(snapshot).unwrap();
+    assert_eq!(chain.dacme_subset_at(STEP, name).unwrap(), drawn);
+    let entries = chain
+        .export_full_state_delta()
+        .to_kv_writes()
+        .unwrap()
+        .into_iter()
+        .filter_map(|(k, val)| Some((k, val?)));
+    let static_anchor = chain.export_genesis_static_anchor();
+    chain
+        .restore_from_state_entries(&static_anchor, chain.last_block_header_hash, entries)
+        .unwrap();
+    assert_eq!(chain.dacme_subset_at(STEP, name).unwrap(), drawn);
+    assert!(
+        chain
+            .export_global_economics_state()
+            .to_canonical_bytes()
+            .unwrap()
+            .len()
+            < 512
+    );
+    advance(&mut chain, STEP + TTL - 1);
+    assert_eq!(
+        chain
+            .dacme_attestors_for(name, &[3; 32], who, STEP + TTL, &atts)
+            .len(),
+        15
+    );
+    assert!(chain
+        .dacme_attestors_for(name, &[3; 32], who, STEP + TTL + 1, &atts)
+        .is_empty());
+    advance(&mut chain, 2 * STEP + TTL);
+    assert!(!chain.beacon_entries.contains_key(&k));
+    assert!(chain.dacme_subset_at(STEP, name).is_err());
 }

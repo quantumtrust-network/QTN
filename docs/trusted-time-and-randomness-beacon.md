@@ -135,7 +135,7 @@ When at least `K = min(f_1 + 1, n)` distinct certified L1 validators commit befo
   - `derive_strong_beacon_round_randomness` (`"QTN-STRONG-BEACON-DERIVE-V1|"`) on `round` queries (binding `(chain_id, round, resolved_height, strong_beacon, app_domain, app_context)` so the derived output never changes as later blocks finalize, and rejecting `weak == true` rounds).
 - Internally, QTN already feeds this entropy into **126-bit X.509 certificate serials**, **unbiased Fisher-Yates `dACME` attestor sampling**, and **committee epoch self-test challenges**.
 
-For a roster of `n` dACME attestors the sample size is `min(n, max(13, bft_quorum(n) + 4))`. If the sample is smaller than the roster, every attestation for a name must use the same signed `issued_at_height`. Validators reproduce the draw from the parent or one of its 32 retained predecessors. The full roster still determines the quorum.
+For a roster of `n` dACME attestors the sample size is `min(n, max(13, bft_quorum(n) + 4))`. If the sample is smaller than the roster, every attestation for a name must use the same signed `issued_at_height`. Validators reproduce the draw using the beacons and candidate IDs from the 32-height checkpoint interval containing the issuance height. Checkpoints cover the full 14,400-block lifetime. Current keys and the full current roster still determine the quorum. Both 13- and 14-member pools use the full roster, with quorums of 9 and 10 respectively.
 
 If vetKD cannot enqueue a round with buffered seeds for `max(4 × window, TTL)` slots (heights on a clockless chain), the chain records a weak round, clears the buffer and releases the seed hold without slashing. Normal unbonding deadlines still apply. An enqueued order follows its own expiry.
 

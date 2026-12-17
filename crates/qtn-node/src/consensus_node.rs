@@ -786,6 +786,53 @@ impl MicroBatch {
             .collect()
     }
 
+    /// Only the authenticated proposer may announce its own seed. Transaction
+    /// batches can still be relayed in response to a digest-specific request.
+    fn admissible_origin(
+        &self,
+        peer: &MlDsa65PublicKey,
+        origin: &MlDsa65PublicKey,
+        template: &QtnGenesisTemplate,
+        requested: bool,
+    ) -> bool {
+        if self.sys_ops.is_empty() {
+            return !self.tx_entries.is_empty()
+                && self.witnesses.sysop_witnesses.is_empty()
+                && (peer == origin || requested);
+        }
+        let [op @ CanonicalSysOpEntry::SubmitBeaconSeed { round, account, .. }] =
+            self.sys_ops.as_slice()
+        else {
+            return false;
+        };
+        let [witness @ qtn_core::block::SysOpWitnessEntry::BeaconSeed { ciphertext }] =
+            self.witnesses.sysop_witnesses.as_slice()
+        else {
+            return false;
+        };
+        if peer != origin
+            || *round == 0
+            || account.is_system_reserved()
+            || template.validator_accounts.get(origin) != Some(account)
+            || ciphertext.encrypted_payload.len() != 32
+        {
+            return false;
+        }
+        let scope = qtn_core::pq_vetkd::VetKdIdentityScope::BeaconRound { round: *round }
+            .canonical_scope_for_chain(&template.chain_id);
+        ciphertext
+            .validate_structure(&scope, qtn_core::pq_vetkd::DEFAULT_STRONG_BEACON_IDENTITY)
+            .is_ok()
+            && op.reattach_witness(witness).is_ok()
+    }
+
+    fn seed_round(&self) -> Option<u64> {
+        match self.sys_ops.as_slice() {
+            [CanonicalSysOpEntry::SubmitBeaconSeed { round, .. }] => Some(*round),
+            _ => None,
+        }
+    }
+
     pub fn reconstruct_sys_ops(&self) -> Result<Vec<SystemOp>, String> {
         if self.sys_ops.len() > MAX_MICRO_BATCH_SYSOPS
             || self.sys_ops.len() != self.witnesses.sysop_witnesses.len()
@@ -872,6 +919,7 @@ pub struct VerifiedBatchStore {
     observed_tx_fifo: VecDeque<[u8; 32]>,
     total_bytes: usize,
     micro_batch_enabled: bool,
+    settled_beacon_round: u64,
     requester: Option<futures::channel::mpsc::UnboundedSender<BatchFetchRequest>>,
     broadcast_count: u64,
     backup_failover_broadcast_count: u64,
@@ -915,6 +963,16 @@ impl VerifiedBatchStore {
 
     pub fn has_observed_tx(&self, tx_id: &[u8; 32]) -> bool {
         self.observed_tx_ids.contains(tx_id)
+    }
+
+    // Keep at most one seed per origin for the active round within both
+    // budgets. If only protected seeds remain, the hard byte cap still wins.
+    fn eviction_candidate(&self, fifo: &VecDeque<[u8; 32]>) -> Option<[u8; 32]> {
+        let active = self.settled_beacon_round.saturating_add(1);
+        fifo.iter()
+            .find(|d| self.get_batch(d).and_then(MicroBatch::seed_round) != Some(active))
+            .or_else(|| fifo.front())
+            .copied()
     }
 
     fn evict_digest(&mut self, digest: &[u8; 32]) {
@@ -967,20 +1025,32 @@ impl VerifiedBatchStore {
         if encoded_bytes > MAX_VERIFIED_BATCH_STORE_BYTES {
             return digest;
         }
-        while self.validator_batch_count(batch.origin_validator_idx) >= MAX_BATCHES_PER_VALIDATOR {
-            let Some(oldest) = self
+        if let Some(round) = batch.seed_round() {
+            // A restarted origin may use a different sequence number. Never
+            // let multiple announcements for one draw occupy multiple slots.
+            if let Some(old) = self
                 .per_validator_fifo
-                .get_mut(&batch.origin_validator_idx)
-                .and_then(VecDeque::pop_front)
-            else {
-                break;
-            };
+                .get(&batch.origin_validator_idx)
+                .and_then(|fifo| {
+                    fifo.iter()
+                        .find(|d| self.get_batch(d).and_then(MicroBatch::seed_round) == Some(round))
+                })
+                .copied()
+            {
+                self.evict_digest(&old);
+            }
+        }
+        while self.validator_batch_count(batch.origin_validator_idx) >= MAX_BATCHES_PER_VALIDATOR {
+            let fifo = &self.per_validator_fifo[&batch.origin_validator_idx];
+            let oldest = self
+                .eviction_candidate(fifo)
+                .expect("nonempty validator FIFO");
             self.evict_digest(&oldest);
         }
         while self.total_bytes.saturating_add(encoded_bytes) > MAX_VERIFIED_BATCH_STORE_BYTES {
-            let Some(oldest) = self.global_fifo.pop_front() else {
-                break;
-            };
+            let oldest = self
+                .eviction_candidate(&self.global_fifo)
+                .expect("nonempty batch FIFO");
             self.evict_digest(&oldest);
         }
         let mut tx_pos = BTreeMap::new();
@@ -1015,6 +1085,19 @@ impl VerifiedBatchStore {
 }
 
 impl CompactProposal {
+    fn for_announcement(block: &QtnSimplexBlock, store: &VerifiedBatchStore) -> Option<Self> {
+        if !store.micro_batch_enabled {
+            return None;
+        }
+        Self::from_block_and_store(block, store).filter(|cp| {
+            !cp.batch_slices.is_empty()
+                || cp
+                    .inline_sys_ops
+                    .iter()
+                    .any(|op| matches!(op, CanonicalSysOpEntry::SubmitBeaconSeed { .. }))
+        })
+    }
+
     /// Compresses a sealed [`QtnSimplexBlock`] into a `~1.35 KB` [`CompactProposal`] referencing
     /// known [`MicroBatch`]es in `store` (`RFC-004` §6.2). Returns `None` if more than `16`
     /// transactions (`> 64 KiB`) are unbatched so the caller can fall back to `AnnounceBlock`.
@@ -1938,6 +2021,8 @@ impl QtnConsensusState {
     }
 
     fn publish_beacon_tip(&self) {
+        self.batch_store.lock().unwrap().settled_beacon_round =
+            self.canonical_chain.latest_strong_beacon_round;
         self.beacon_tip
             .store(Arc::new(crate::validator_rpc::TipBeaconBundleCache::new(
                 &self.canonical_chain,
@@ -4165,45 +4250,8 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> QtnSimplexAutomaton<S> {
     fn announce_proposal_or_block(&self, block: QtnSimplexBlock) {
         let compact_opt = {
             let bs_arc = self.state.lock().unwrap().batch_store.clone();
-            let mut bs = bs_arc.lock().unwrap();
-            if bs.micro_batch_enabled {
-                if let (
-                    Some(header),
-                    Some(w),
-                    Some(op @ CanonicalSysOpEntry::SubmitBeaconSeed { round, .. }),
-                ) = (
-                    &block.header,
-                    &block.detached_witnesses,
-                    block.canonical_sys_ops.first(),
-                ) {
-                    let origin = header.proposer_validator_idx;
-                    let found = bs.per_validator_fifo.get(&origin).is_some_and(|fifo| {
-                        fifo.iter().any(|d| {
-                            bs.get_batch(d)
-                                .is_some_and(|b| b.sys_ops.first() == Some(op))
-                        })
-                    });
-                    if !found {
-                        if let Some(witness) = w.sysop_witnesses.first() {
-                            bs.insert_verified_batch(MicroBatch {
-                                origin_validator_idx: origin,
-                                epoch: header.epoch,
-                                batch_seq: u64::MAX - round,
-                                tx_entries: Vec::new(),
-                                sys_ops: vec![op.clone()],
-                                witnesses: DetachedWitnessBundle {
-                                    sysop_witnesses: vec![witness.clone()],
-                                    tx_witnesses: Vec::new(),
-                                },
-                            });
-                        }
-                    }
-                }
-                CompactProposal::from_block_and_store(&block, &bs)
-                    .filter(|cp| !cp.batch_slices.is_empty())
-            } else {
-                None
-            }
+            let bs = bs_arc.lock().unwrap();
+            CompactProposal::for_announcement(&block, &bs)
         };
         if let Some(proposal) = compact_opt {
             self.send_backfill(
@@ -5295,16 +5343,23 @@ where
     R: P2pReceiver<PublicKey = MlDsa65PublicKey>,
 {
     let (fetch_tx, mut fetch_rx) = futures::channel::mpsc::unbounded::<BatchFetchRequest>();
-    let (batch_store, auth_handle, participants, my_idx_opt) = {
+    let (batch_store, auth_handle, template, participants, my_idx_opt) = {
         let st = state.lock().unwrap();
         let bs = Arc::clone(&st.batch_store);
         {
             let mut g = bs.lock().unwrap();
             g.micro_batch_enabled = true;
+            g.settled_beacon_round = st.canonical_chain.latest_strong_beacon_round;
             g.requester = Some(fetch_tx);
         }
         let parts: Vec<MlDsa65PublicKey> = st.scheme.participants().iter().cloned().collect();
-        (bs, st.auth_snapshot_handle(), parts, st.local_validator_index())
+        (
+            bs,
+            st.auth_snapshot_handle(),
+            Arc::clone(&st.template),
+            parts,
+            st.local_validator_index(),
+        )
     };
     context.spawn(move |ctx| async move {
         let n_vals = participants.len().max(1);
@@ -5475,9 +5530,15 @@ where
                                 batch: batch.clone(),
                             };
                             if let Ok(wire) = cbor2::to_canonical_vec(&msg) {
-                                batch_store.lock().unwrap().insert_verified_batch(batch);
-                                announced_round = Some(round);
-                                let _ = sender.send(Recipients::All, IoBuf::from(wire), true);
+                                // Until the transport accepts a broadcast, the proposal must
+                                // carry the seed inline. Retry on the next tick under backpressure.
+                                if !sender
+                                    .send(Recipients::All, IoBuf::from(wire), true)
+                                    .is_empty()
+                                {
+                                    batch_store.lock().unwrap().insert_verified_batch(batch);
+                                    announced_round = Some(round);
+                                }
                             }
                         }
                     }
@@ -5565,10 +5626,12 @@ where
                                 continue;
                             }
                             let digest = batch.batch_digest();
-                            // A compact proposal requests the same content from both its
-                            // proposer and the origin. Only accept relays for requested hashes.
-                            if participants[orig] != peer_pk && !requested_batches.contains(&digest)
-                            {
+                            if !batch.admissible_origin(
+                                &peer_pk,
+                                &participants[orig],
+                                &template,
+                                requested_batches.contains(&digest),
+                            ) {
                                 continue;
                             }
                             requested_batches.retain(|d| *d != digest);
@@ -5578,9 +5641,6 @@ where
                             let Ok(txs) = batch.reconstruct_txs() else {
                                 continue;
                             };
-                            if !batch.sys_ops.is_empty() && batch.reconstruct_sys_ops().is_err() {
-                                continue;
-                            }
                             // Verify ALL Passkey + PoP + dACME signatures in parallel OUTSIDE `Mutex<QtnConsensusState>`!
                             let auth_snap = auth_handle.read().unwrap().clone();
                             let all_valid = {
@@ -7488,6 +7548,62 @@ mod tests {
     }
 
     #[test]
+    fn micro_batch_rejects_unbound_or_malformed_seed_announcements() {
+        let (template, schemes) = four_validator_setup(0x2D);
+        let parts = schemes[0].participants();
+        let origin = parts.get(0).unwrap();
+        let other = parts.get(1).unwrap();
+        let account = template.validator_accounts[origin];
+        let scope = qtn_core::pq_vetkd::VetKdIdentityScope::BeaconRound { round: 7 }
+            .canonical_scope_for_chain(&template.chain_id);
+        let ciphertext = qtn_core::pq_vetkd::pq_vetkd_encrypt(
+            &template.vetkd_mpk,
+            &scope,
+            "seed",
+            &[1; 32],
+            &mut ChaCha20Rng::seed_from_u64(19),
+        );
+        let seed = |account, round, ciphertext| SystemOp::SubmitBeaconSeed {
+            account,
+            round,
+            ciphertext,
+        };
+        let batch = |ops: &[SystemOp]| MicroBatch::from_txs_and_sysops(0, 0, 1, ops, &[]).unwrap();
+        let valid = seed(account, 7, ciphertext.clone());
+        let mut good = batch(std::slice::from_ref(&valid));
+        let accepts = |b: &MicroBatch| b.admissible_origin(origin, origin, &template, false);
+        assert!(accepts(&good));
+        assert!(!good.admissible_origin(other, origin, &template, true));
+        assert!(!accepts(&batch(&[valid.clone(), valid])));
+        assert!(!accepts(&batch(&[SystemOp::SlashValidator {
+            account,
+            slash_uqtn: 1
+        }])));
+        assert!(!accepts(&batch(&[seed(
+            template.validator_accounts[other],
+            7,
+            ciphertext.clone()
+        )])));
+        assert!(!accepts(&batch(&[seed(account, 8, ciphertext.clone())])));
+        let mut short = ciphertext.clone();
+        short.encrypted_payload.pop();
+        assert!(!accepts(&batch(&[seed(account, 7, short)])));
+        let mut bad_kem = ciphertext;
+        bad_kem.kem_packed.pop();
+        assert!(!accepts(&batch(&[seed(account, 7, bad_kem)])));
+        let CanonicalSysOpEntry::SubmitBeaconSeed {
+            ciphertext_digest, ..
+        } = &mut good.sys_ops[0]
+        else {
+            unreachable!()
+        };
+        ciphertext_digest[0] ^= 1;
+        assert!(!accepts(&good));
+        good.sys_ops.clear();
+        assert!(!accepts(&good));
+    }
+
+    #[test]
     fn compact_beacon_seed_batch_is_small_and_reconstructs_exact_witness() {
         deterministic::Runner::seeded(0x4B01).start(|context| async move {
             let (mut template, schemes) = four_validator_setup(0x4B);
@@ -7577,9 +7693,61 @@ mod tests {
                 &[],
             )
             .unwrap();
+            let participants = st.scheme.participants().iter().cloned().collect::<Vec<_>>();
             let mut store = VerifiedBatchStore::new();
-            store.insert_verified_batch(batch);
-            let cp = CompactProposal::from_block_and_store(&block, &store).unwrap();
+            store.micro_batch_enabled = true;
+            // The leader can propose before the first dissemination tick. No
+            // synthetic digest or missing-batch request is needed in this case.
+            let inline = CompactProposal::for_announcement(&block, &store).unwrap();
+            assert_eq!(store.batch_count(), 0);
+            assert!(inline.batch_slices.is_empty());
+            assert_eq!(inline.inline_sys_ops, block.canonical_sys_ops);
+            assert!(
+                cbor2::serialized_size(&inline).unwrap() < MAX_COMPACT_PROPOSAL_INLINE_BYTES as u64
+            );
+            assert_eq!(
+                inline
+                    .try_assemble_block(&store, &participants)
+                    .unwrap()
+                    .unwrap(),
+                block
+            );
+
+            let origin = hdr.proposer_validator_idx;
+            let seed_digest = store.insert_verified_batch(batch);
+            let signer = ml_dsa_65::PrivateKey::try_from_bytes(
+                *schemes[0].signing_key().unwrap().raw_sk_bytes(),
+            )
+            .unwrap();
+            let tx = sign_passkey_tx(
+                account,
+                "proposer",
+                1,
+                SystemPrimitivePayload::ClaimStakingRewards,
+                Some(&signer),
+                None,
+            );
+            let ordinary = |seq| {
+                MicroBatch::from_txs_and_sysops(
+                    origin,
+                    hdr.epoch,
+                    seq,
+                    &[],
+                    std::slice::from_ref(&tx),
+                )
+                .unwrap()
+            };
+            for seq in 2..=2 * MAX_BATCHES_PER_VALIDATOR as u64 {
+                store.insert_verified_batch(ordinary(seq));
+            }
+            assert_eq!(
+                store.validator_batch_count(origin),
+                MAX_BATCHES_PER_VALIDATOR
+            );
+            assert!(store.contains_batch(&seed_digest));
+            assert!(store.total_bytes() <= MAX_VERIFIED_BATCH_STORE_BYTES);
+            let cp = CompactProposal::for_announcement(&block, &store).unwrap();
+            assert_eq!(*cp.batch_slices[0].batch_digest, seed_digest);
             let bytes = cbor2::to_canonical_vec(&cp).unwrap();
             eprintln!(
                 "seed block {} B, compact proposal {} B",
@@ -7589,7 +7757,6 @@ mod tests {
             assert!(bytes.len() <= 2048);
             assert_eq!(cp.batch_slices[0].sysop_accept_mask, 1);
             assert!(cp.inline_sys_ops.is_empty());
-            let participants = st.scheme.participants().iter().cloned().collect::<Vec<_>>();
             assert!(cp
                 .try_assemble_block(&VerifiedBatchStore::new(), &participants)
                 .unwrap()
@@ -7598,6 +7765,13 @@ mod tests {
                 .try_assemble_block(&store, &participants)
                 .unwrap()
                 .unwrap();
+            store.settled_beacon_round = 1;
+            store.insert_verified_batch(ordinary(100));
+            assert!(!store.contains_batch(&seed_digest));
+            assert_eq!(
+                CompactProposal::for_announcement(&block, &store).unwrap(),
+                inline
+            );
             assert_eq!(
                 cbor2::to_canonical_vec(&block).unwrap(),
                 cbor2::to_canonical_vec(&reconstructed).unwrap()

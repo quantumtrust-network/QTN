@@ -191,9 +191,9 @@ Multi-host `/rpc/status` and its `/chain/status` proxy expose `clock_jump_events
 
 `SimplexTsaProofCbor` uses keys 1 (version), 2 (digest), 3 (original submitter), 4 (finalized header), 5 (ordinal), 7 (inclusion path) and 8 (finality authentication). Exactly one of key 6 (`CanonicalTxEntry`) or 9 (`CanonicalSysOpEntry`) selects the transaction or system-operation subtree. JSON uses `tsaTxOrdinal`, `tsaTxEntryCborHex` and `tsaTxInclusionProofHex` or the corresponding `tsaSysOp` fields. `TimestampAnchorRecord` key 7 optionally records the source (`Tx` or `SysOp`, ordinal at key 1). The signed `AnchorTimestampDigest` transaction still rejects a second anchor.
 
-A signed `SubmitBeaconSeed` costs 50 Gas. The signing digest feeds discriminator `0x24`, big-endian round and SHA3-256 of canonical ciphertext CBOR after the normal transaction prefix. The compact payload uses keys 83 and 84 for round and digest. The detached transaction witness carries the ciphertext at key 5. Proposer submissions are free. Their canonical system entry uses keys 5–7 for round, account and digest, and the `BeaconSeed` witness uses key 4. The canonical `ArchivePublicTimelockKey` entry uses keys 8–11 for unlock second, height, timestamp and SHA3-256 of packed CBOR. Its `PublicTimelockKey` witness uses key 5. Standalone canonical archives retain permanent public key bytes at key 8.
+A signed `SubmitBeaconSeed` costs 50 Gas. The signing digest feeds discriminator `0x24`, big-endian round and SHA3-256 of canonical ciphertext CBOR after the normal transaction prefix. The compact payload uses keys 83 and 84 for round and digest. The detached transaction witness carries the ciphertext at key 5. Proposer submissions are free. Their canonical system entry uses keys 5–7 for round, account and digest, and the `BeaconSeed` witness uses key 4. `ArchivePublicTimelockKey` stays in `CanonicalSysOpEntry::Standard`, including its packed key bytes. Its witness is `None`. `StoredCanonicalBlock` uses optional key 9 for `GatewayFeeRecord`. Its digest supplies the single transaction leaf for a standalone fee block with no user transactions.
 
-`BBUF` records use keys 1–3 for round, contributor and committed height, key 5 for the ciphertext digest and optional key 4 for the live ciphertext in standalone snapshots. QMDB stores the commitment. `GLOBAL` key 37 retains up to 32 previous dACME sampling anchors for large rosters. For each name the signed `issued_at_height` must be the same across the sampled witnesses. The pool cap is `max(13, bft_quorum(n) + 4)`, with quorum always computed over all `n` attestors.
+`BBUF` records use keys 1–3 for round, contributor and committed height, key 5 for the ciphertext digest and optional key 4 for the live ciphertext in standalone snapshots. QMDB stores the commitment. `NS_BEACON` stores one `DacmeCheckpoint` per 32-height interval under `DACME|` followed by the big-endian 64-bit interval index `height / 32`. Variant field 4 holds the checkpoint with keys 1 (first finalized height), 2 (fast beacon), 3 (strong beacon) and 4 (sorted candidate IDs). Nodes retain the entire interval containing the oldest still-valid height, up to 451 intervals for a 14,400-block lifetime. A sampled name must use one signed `issued_at_height`. Sample at most `max(13, bft_quorum(n) + 4)` IDs from its checkpoint roster of size `n`. Current keys and the full current roster determine valid signatures and the required quorum.
 
 ### MTC checkpoint publication and discovery
 
@@ -366,7 +366,7 @@ faucet-opening = { 1 => credential, 2 => bstr .size 16, 3 => bool, 4 => bstr }  
 ; VetKdIdentityScope variants: AccountPrivate { 1 => account }, VerifiedDomain { 2 => tstr }, TimeLock { 3 => uint }, TimeLockUnixSec { 4 => uint }, BeaconRound { 5 => uint } (reserved for consensus StrongBeacon),
 ; FinalizedBlockSummaryRepr keys 1..=35 (key 5 = state_root, key 6 = block_mmb_root,
 ; key 7 = block_state_root, 28 = timestamp_unix_ms, 29 = gas_refunded, 30 = emission_slots,
-; 31 = ct_mmb_root, 32 = system_ops_root, 33 = system_op_kinds, 34 = randao_reveal, 35 = next_randao_commit), and ChainLedgerSnapshotRepr keys 1..=47
+; 31 = ct_mmb_root, 32 = system_ops_root, 33 = system_op_kinds, 34 = randao_reveal, 35 = next_randao_commit), and ChainLedgerSnapshotRepr keys 1..=46
 ; (pending_syscalls = 15, total_gas_supply = 16, cumulative_gas_minted = 17,
 ; cumulative_gas_consumed = 18, gas_rate = 19, emission_ema = 20, reserve_rate_votes = 21,
 ; cumulative_gas_refunded = 22, identity_registry = 23, clock_genesis_unix_ms = 24,
@@ -378,7 +378,7 @@ faucet-opening = { 1 => credential, 2 => bstr .size 16, 3 => bool, 4 => bstr }  
 ; processed_fraud_proofs = 31, threshold_accounting = 32, threshold_history = 33,
 ; genesis_unix_ms = 34, fast_beacon = 35, latest_strong_beacon = 36, latest_strong_beacon_round = 37,
 ; beacon_window_blocks = 38, beacon_buffer = 39, beacon_entries = 40,
-; beacon_l1_validators = 41, beacon_window_slots = 42, active_beacon_round_start_height = 43, active_beacon_round_start_slot = 44, header_log_peaks = 45, header_log_tree_size = 46, dacme_anchors = 47).
+; beacon_l1_validators = 41, beacon_window_slots = 42, active_beacon_round_start_height = 43, active_beacon_round_start_slot = 44, header_log_peaks = 45, header_log_tree_size = 46).
 ; SystemPrimitivePayload keys 57..=64 cover online signing dispute transactions:
 ; OpenSigningDispute (57..=61), RespondSigningDispute (62..=64), FinalizeSigningDispute;
 ; SubmitBeaconSeed uses keys 83 (beacon_round) and 17 (ciphertext); ReplenishVetKdPerturbationPool uses 84..=87;

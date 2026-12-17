@@ -278,22 +278,6 @@ impl SystemOp {
                     ciphertext: ciphertext.clone(),
                 },
             ),
-            Self::ArchivePublicTimelockKey {
-                unlock_unix_secs,
-                height,
-                timestamp_unix_ms,
-                packed_sk_cbor,
-            } => (
-                crate::block::CanonicalSysOpEntry::ArchivePublicTimelockKey {
-                    unlock_unix_secs: *unlock_unix_secs,
-                    height: *height,
-                    timestamp_unix_ms: *timestamp_unix_ms,
-                    packed_sk_digest: ByteArray::new(Sha3_256::digest(packed_sk_cbor).into()),
-                },
-                crate::block::SysOpWitnessEntry::PublicTimelockKey {
-                    packed_sk_cbor: packed_sk_cbor.clone(),
-                },
-            ),
             Self::Threshold { command } => {
                 let (c, w) = command.split_witness();
                 (
@@ -321,6 +305,8 @@ impl SystemOp {
                     },
                 )
             }
+            // The public timelock key is permanent ledger data. Keep it in
+            // Standard so every canonical entry can replay on its own.
             other => (
                 crate::block::CanonicalSysOpEntry::Standard { op: other.clone() },
                 crate::block::SysOpWitnessEntry::None,

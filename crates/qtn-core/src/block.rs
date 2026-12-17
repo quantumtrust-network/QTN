@@ -1540,16 +1540,6 @@ pub enum CanonicalSysOpEntry {
         #[cbor(key = 7)]
         ciphertext_digest: ByteArray<32>,
     },
-    ArchivePublicTimelockKey {
-        #[cbor(key = 8)]
-        unlock_unix_secs: u64,
-        #[cbor(key = 9)]
-        height: u64,
-        #[cbor(key = 10)]
-        timestamp_unix_ms: u64,
-        #[cbor(key = 11)]
-        packed_sk_digest: ByteArray<32>,
-    },
 }
 
 /// Detached witness entry for a single [`CanonicalSysOpEntry`] (`RFC-004` §3.3).
@@ -1570,10 +1560,6 @@ pub enum SysOpWitnessEntry {
     BeaconSeed {
         #[cbor(key = 4)]
         ciphertext: crate::pq_vetkd::PqVetKdCiphertext,
-    },
-    PublicTimelockKey {
-        #[cbor(key = 5)]
-        packed_sk_cbor: ByteBuf,
     },
 }
 
@@ -1596,7 +1582,6 @@ impl CanonicalSysOpEntry {
                     SystemOp::Threshold { .. }
                         | SystemOp::EnqueueGatewayOrder { .. }
                         | SystemOp::SubmitBeaconSeed { .. }
-                        | SystemOp::ArchivePublicTimelockKey { .. }
                 ) {
                     return Err(
                         "NON_CANONICAL_SYSOP: witness-bearing SystemOp wrapped in Standard".into(),
@@ -1604,9 +1589,7 @@ impl CanonicalSysOpEntry {
                 }
                 Ok(())
             }
-            Self::Threshold { .. }
-            | Self::SubmitBeaconSeed { .. }
-            | Self::ArchivePublicTimelockKey { .. } => Ok(()),
+            Self::Threshold { .. } | Self::SubmitBeaconSeed { .. } => Ok(()),
             Self::EnqueueGatewayOrder { request, fee } => {
                 request.payload.validate_canonical()?;
                 if let Some(f) = fee {
@@ -1635,26 +1618,6 @@ impl CanonicalSysOpEntry {
                     round: *round,
                     account: *account,
                     ciphertext: ciphertext.clone(),
-                })
-            }
-            (
-                Self::ArchivePublicTimelockKey {
-                    unlock_unix_secs,
-                    height,
-                    timestamp_unix_ms,
-                    packed_sk_digest,
-                },
-                SysOpWitnessEntry::PublicTimelockKey { packed_sk_cbor },
-            ) => {
-                use sha3::Digest;
-                if sha3::Sha3_256::digest(packed_sk_cbor).as_slice() != &**packed_sk_digest {
-                    return Err("SYSOP_WITNESS_MISMATCH: public timelock key".into());
-                }
-                Ok(SystemOp::ArchivePublicTimelockKey {
-                    unlock_unix_secs: *unlock_unix_secs,
-                    height: *height,
-                    timestamp_unix_ms: *timestamp_unix_ms,
-                    packed_sk_cbor: packed_sk_cbor.clone(),
                 })
             }
             (Self::Standard { op }, SysOpWitnessEntry::None) => Ok(op.clone()),
@@ -1704,7 +1667,6 @@ impl CanonicalSysOpEntry {
                 account: *account,
                 ciphertext: crate::pq_vetkd::PqVetKdCiphertext::pruned_seed(*ciphertext_digest),
             }),
-            Self::ArchivePublicTimelockKey { .. } => Err("MISSING_PERMANENT_TIMELOCK_KEY".into()),
             Self::Standard { op } => Ok(op.clone()),
             Self::Threshold { command } => Ok(SystemOp::Threshold {
                 command: command.into_witness_free_command(),
@@ -1779,11 +1741,11 @@ pub struct StoredCanonicalBlock {
     pub delivered_receipts: Vec<ThresholdSyscallReceipt>,
     #[cbor(key = 7)]
     pub pending_syscalls_root: ByteArray<32>,
-    /// Standalone archive operations publish permanent state. A digest alone
-    /// cannot recreate the key. Simplex derives it from the threshold receipt.
-    #[cbor(key = 8)]
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub public_timelock_keys: Vec<ByteBuf>,
+    /// A standalone gateway fee contributes one leaf to the transaction
+    /// subtree even though the user transaction list is empty.
+    #[cbor(key = 9)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway_fee: Option<GatewayFeeRecord>,
 }
 
 impl StoredCanonicalBlock {
@@ -1797,16 +1759,7 @@ impl StoredCanonicalBlock {
             pos_seal: blk.pos_seal.clone(),
             delivered_receipts: blk.delivered_receipts.clone(),
             pending_syscalls_root: ByteArray::new(blk.pending_syscalls_root),
-            public_timelock_keys: blk
-                .system_ops
-                .iter()
-                .filter_map(|op| match op {
-                    SystemOp::ArchivePublicTimelockKey { packed_sk_cbor, .. } => {
-                        Some(packed_sk_cbor.clone())
-                    }
-                    _ => None,
-                })
-                .collect(),
+            gateway_fee: blk.gateway_fee.clone(),
         }
     }
 
@@ -1817,34 +1770,22 @@ impl StoredCanonicalBlock {
             return Err("CANONICAL_BLOCK_UNSUPPORTED_VERSION".into());
         }
         let s = &self.summary;
+        let tx_count = self.canonical_txs.len() + usize::from(self.gateway_fee.is_some());
         if s.chain_id != self.header.chain_id
             || s.height != self.header.height
-            || s.tx_count != self.canonical_txs.len()
-            || self.header.tx_count as usize != self.canonical_txs.len()
+            || (self.gateway_fee.is_some() && !self.canonical_txs.is_empty())
+            || s.tx_count != tx_count
+            || self.header.tx_count as usize != tx_count
             || self.header.system_op_count as usize != self.canonical_sys_ops.len()
             || s.receipt_count != self.delivered_receipts.len()
         {
             return Err("CANONICAL_BLOCK_HEADER_SUMMARY_MISMATCH".into());
         }
-        let mut system_ops = Vec::with_capacity(self.canonical_sys_ops.len());
-        let mut keys = self.public_timelock_keys.iter();
-        for c in &self.canonical_sys_ops {
-            system_ops.push(
-                if matches!(c, CanonicalSysOpEntry::ArchivePublicTimelockKey { .. }) {
-                    c.reattach_witness(&SysOpWitnessEntry::PublicTimelockKey {
-                        packed_sk_cbor: keys
-                            .next()
-                            .ok_or("MISSING_PERMANENT_TIMELOCK_KEY")?
-                            .clone(),
-                    })?
-                } else {
-                    c.into_witness_free_sysop()?
-                },
-            );
-        }
-        if keys.next().is_some() {
-            return Err("EXTRA_PERMANENT_TIMELOCK_KEY".into());
-        }
+        let system_ops = self
+            .canonical_sys_ops
+            .iter()
+            .map(CanonicalSysOpEntry::into_witness_free_sysop)
+            .collect::<Result<Vec<_>, _>>()?;
         let mut txs = Vec::with_capacity(self.canonical_txs.len());
         for c in &self.canonical_txs {
             txs.push(c.into_witness_free_tx()?);
@@ -1905,7 +1846,7 @@ impl StoredCanonicalBlock {
             txs,
             system_ops,
             system_ops_root: *self.header.system_ops_subtree_root,
-            gateway_fee: None,
+            gateway_fee: self.gateway_fee.clone(),
             block_entropy: *self.header.block_entropy,
         };
         if blk.header_hash() != *self.header.header_hash {

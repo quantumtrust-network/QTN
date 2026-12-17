@@ -197,6 +197,17 @@ pub fn tsa_digest_state_key(digest: &Hash256) -> Hash256 {
     state_db_key(NS_BEACON, &id)
 }
 
+/// One sampling checkpoint per 32-height interval. A height gap uses
+/// the first finalized block in the interval, never a wall-clock estimate.
+pub const DACME_CHECKPOINT_BLOCKS: u64 = 32;
+
+pub fn dacme_anchor_state_key(height: u64) -> Hash256 {
+    let mut id = [0u8; 14];
+    id[..6].copy_from_slice(b"DACME|");
+    id[6..].copy_from_slice(&(height / DACME_CHECKPOINT_BLOCKS).to_be_bytes());
+    state_db_key(NS_BEACON, &id)
+}
+
 fn slot_from_tag_byte(b: u8) -> Result<ThresholdKeySlot, String> {
     match b {
         1 => Ok(ThresholdKeySlot::Root),
@@ -294,7 +305,6 @@ pub struct GlobalEconomicsState {
     pub next_bundle_id: u64,
     pub clock_genesis_unix_ms: u64,
     pub genesis_unix_ms: u64,
-    pub dacme_anchors: Vec<DacmeAnchor>,
     pub fast_beacon: ByteArray<32>,
     pub latest_strong_beacon: ByteArray<32>,
     pub latest_strong_beacon_round: u64,
@@ -311,9 +321,19 @@ pub struct GlobalEconomicsState {
     pub active_beacon_round_start_slot: u64,
 }
 
-/// Recently finalized sampling inputs for large dACME pools, newest first.
-pub type DacmeAnchor = (u64, ByteArray<32>, ByteArray<32>);
-pub const MAX_DACME_ANCHORS: usize = 32;
+/// Historical draw inputs. Only current keys may authenticate the sampled
+/// IDs, and the current full roster continues to determine the quorum.
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct DacmeAnchor {
+    #[cbor(key = 1)]
+    pub height: u64,
+    #[cbor(key = 2)]
+    pub fast_beacon: ByteArray<32>,
+    #[cbor(key = 3)]
+    pub strong_beacon: ByteArray<32>,
+    #[cbor(key = 4)]
+    pub attestors: Vec<crate::shamir::NodeId>,
+}
 
 /// Temporary encrypted seed pre-commitment stored in `NS_BEACON_BUF` during round `r` collection
 /// and unconditionally deleted in the same `StateDelta` that resolves `StrongBeaconRecord(r)`.
@@ -460,11 +480,16 @@ pub enum BeaconNamespaceEntry {
         #[cbor(key = 3)]
         timestamp_anchor: TimestampAnchorRecord,
     },
+    DacmeCheckpoint {
+        #[cbor(key = 4)]
+        anchor: DacmeAnchor,
+    },
 }
 
 impl BeaconNamespaceEntry {
     pub fn state_key(&self) -> Hash256 {
         match self {
+            Self::DacmeCheckpoint { anchor } => dacme_anchor_state_key(anchor.height),
             Self::StrongBeacon { strong_beacon } => beacon_round_state_key(strong_beacon.round),
             Self::PublicTimelockKey { timelock_key } => {
                 timelock_utc_state_key(timelock_key.unlock_unix_secs)
@@ -539,9 +564,6 @@ struct GlobalEconomicsStateWire {
     #[cbor(key = 36)]
     #[serde(default)]
     active_beacon_round_start_slot: u64,
-    #[cbor(key = 37)]
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    dacme_anchors: Vec<DacmeAnchor>,
 }
 
 impl GlobalEconomicsState {
@@ -572,7 +594,6 @@ impl GlobalEconomicsState {
             signer_reward_carry_uqtn: self.signer_reward_carry_uqtn,
             genesis_unix_ms: self.genesis_unix_ms,
             fast_beacon: self.fast_beacon,
-            dacme_anchors: self.dacme_anchors.clone(),
             latest_strong_beacon: self.latest_strong_beacon,
             latest_strong_beacon_round: self.latest_strong_beacon_round,
             beacon_window_blocks: self.beacon_window_blocks,
@@ -608,7 +629,6 @@ impl GlobalEconomicsState {
             clock_genesis_unix_ms: wire.clock_genesis_unix_ms,
             genesis_unix_ms: wire.genesis_unix_ms,
             fast_beacon: wire.fast_beacon,
-            dacme_anchors: wire.dacme_anchors,
             latest_strong_beacon: wire.latest_strong_beacon,
             latest_strong_beacon_round: wire.latest_strong_beacon_round,
             beacon_window_blocks: wire.beacon_window_blocks,
@@ -1106,7 +1126,7 @@ pub struct StateDelta {
     pub pending_system_ops: BTreeMap<u64, Option<SystemOp>>,
     /// Temporary `NS_BEACON_BUF` encrypted seed commitments (`None` = deleted upon round resolution).
     pub beacon_buffer: BTreeMap<(u64, AccountId), Option<BeaconSeedCommitmentRecord>>,
-    /// Permanent `NS_BEACON` records (`StrongBeaconRecord`, `PublicTimelockKeyRecord`, `TimestampAnchorRecord`), keyed by `entry.state_key()`.
+    /// Permanent beacon records and expiring dACME checkpoints keyed by `entry.state_key()`.
     pub beacon_entries: BTreeMap<Hash256, Option<BeaconNamespaceEntry>>,
     pub appended_ct_records: Vec<CtCertRecord>,
     /// Ordered dual-track IETF PLANTS `MtcLogEntry` leaves appended in this block (`W4.2`).

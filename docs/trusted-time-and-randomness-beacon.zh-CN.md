@@ -134,7 +134,7 @@ QuantumTrust 改用**无状态种子前向单步承诺（Stateless-Seed Forward 
   - 针对按轮次查询调用 `derive_strong_beacon_round_randomness`（域标签 `"QTN-STRONG-BEACON-DERIVE-V1|"`，绑定 `(chain_id, round, resolved_height, strong_beacon, app_domain, app_context)`，保证同一业务输入不随查询时刻变化，且拒绝从 `weak == true` 轮次派生）。
 - 在 QTN 内部，**X.509 证书 126-bit 序列号**、**`dACME` 多视角域名核验节点无偏 Fisher-Yates 抽样**与**委员会换届自检挑战值**已全部接入该信标。
 
-dACME 的见证池共有 `n` 个节点，抽样数量为 `min(n, max(13, bft_quorum(n) + 4))`。若只抽取部分节点，同一域名的所有见证必须签署相同的 `issued_at_height`。验证者使用父块或之前保留的 32 个块之一的信标重算抽样，法定人数始终由完整见证池决定。
+dACME 的见证池共有 `n` 个节点，抽样数量为 `min(n, max(13, bft_quorum(n) + 4))`。若只抽取部分节点，同一域名的所有见证必须签署相同的 `issued_at_height`。每 32 个高度保存一个检查点。验证者按签发高度所在区间的信标和候选节点编号重算抽样，覆盖完整的 14,400 块有效期。扩容后仍使用当前公钥和当前完整见证池的法定人数。13 人和 14 人池均使用全集，法定人数分别为 9 和 10。
 
 已有种子但 vetKD 无法入队时，若本轮已持续 `max(4 × 窗口长度, TTL)` 个槽位（无挂钟时按高度计），链上会归档弱轮次、清空缓冲并解除种子占用，不罚没质押。正常解绑冷却期仍然有效。已入队订单使用自身的超时规则。
 
