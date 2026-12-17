@@ -31,8 +31,10 @@ use zeroize::Zeroize;
 /// Clean-Slate V3.5 / RFC-004 (`L1HeaderTiledLog` RFC 9162 block header transparency log,
 /// `SimplexHeader`, surgical PQ detached witnesses & `CanonicalTxEntry::tx_id() == signing_digest()`,
 /// intra-block RFC 9162 subtrees, two-layer asymmetric `FinalityAggregateAir` landmarks, and
-/// `Accept: application/cbor` 0-signature `"simplex-landmark"` proofs).
-pub const STORAGE_SCHEMA_VERSION: u32 = 22;
+/// `Accept: application/cbor` 0-signature `"simplex-landmark"` proofs). Version 23 commits
+/// `StrongBeacon` seeds by ciphertext digest (`BBUF` key 5, compact seed entries and signing
+/// digests) and adds expiring dACME sampling checkpoints under `NS_BEACON`.
+pub const STORAGE_SCHEMA_VERSION: u32 = 23;
 
 /// `<data_dir>/devnet_keys.cbor` (encoded via `stable_codec::DevnetKeystoreRepr`).
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -1709,7 +1709,7 @@ pub struct QtnConsensusState {
     highest_announced_height: u64,
     /// Single authoritative finalized ledger state machine (`MT-01`: mutated incrementally in `O(Δ)`).
     canonical_chain: Box<QuantumTrustChain>,
-    pub(crate) beacon_tip: Arc<arc_swap::ArcSwap<crate::validator_rpc::TipBeaconBundleCache>>,
+    pub(crate) beacon_tip: Arc<RwLock<Arc<crate::validator_rpc::TipBeaconBundleCache>>>,
     /// Lock-free persistent `rpds` account-credential & `dACME` snapshot updated in `O(Δ log A)`
     /// on block finalization so RPC & micro-batch workers verify signatures outside the mutex (`RFC-004` §5.3).
     auth_snapshot: Arc<RwLock<Arc<ChainAuthSnapshot>>>,
@@ -1845,9 +1845,9 @@ impl QtnConsensusState {
             sync_suppressed: 0,
             sync_peer_cursor: 0,
             highest_announced_height: 0,
-            beacon_tip: Arc::new(arc_swap::ArcSwap::from_pointee(
+            beacon_tip: Arc::new(RwLock::new(Arc::new(
                 crate::validator_rpc::TipBeaconBundleCache::new(&canonical_chain),
-            )),
+            ))),
             canonical_chain,
             auth_snapshot: initial_auth_snapshot,
             equivocations: Vec::new(),
@@ -2023,10 +2023,10 @@ impl QtnConsensusState {
     fn publish_beacon_tip(&self) {
         self.batch_store.lock().unwrap().settled_beacon_round =
             self.canonical_chain.latest_strong_beacon_round;
-        self.beacon_tip
-            .store(Arc::new(crate::validator_rpc::TipBeaconBundleCache::new(
-                &self.canonical_chain,
-            )));
+        let tip = Arc::new(crate::validator_rpc::TipBeaconBundleCache::new(
+            &self.canonical_chain,
+        ));
+        *self.beacon_tip.write().unwrap() = tip;
     }
 
     pub(crate) fn beacon_entry(

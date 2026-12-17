@@ -37,7 +37,7 @@ impl TipBeaconBundleCache {
     fn get_or_build(
         &self,
         cbor: bool,
-        build: impl FnOnce() -> RpcResult<Bytes>,
+        build: impl FnOnce() -> RpcResult<(Bytes, u64)>,
     ) -> RpcResult<Bytes> {
         let i = usize::from(cbor);
         let cell = &self.replies[i];
@@ -48,7 +48,12 @@ impl TipBeaconBundleCache {
         if let Some(bytes) = cell.get() {
             return Ok(bytes.clone());
         }
-        let bytes = build()?;
+        let (bytes, height) = build()?;
+        // Storage commits trail the published tip. Serve that proof, but pin
+        // only a reply that describes this exact tip.
+        if height != self.height {
+            return Ok(bytes);
+        }
         Ok(cell.get_or_init(|| bytes).clone())
     }
 }
@@ -147,7 +152,7 @@ impl History {
 }
 
 pub(super) struct ProofCache {
-    tip: Arc<arc_swap::ArcSwap<TipBeaconBundleCache>>,
+    tip: Arc<RwLock<Arc<TipBeaconBundleCache>>>,
     history: Mutex<History>,
     tsa_tree: Mutex<Option<ProofTree>>,
 }
@@ -160,7 +165,7 @@ enum Error {
 }
 
 impl ProofCache {
-    pub(super) fn new(tip: Arc<arc_swap::ArcSwap<TipBeaconBundleCache>>) -> Self {
+    pub(super) fn new(tip: Arc<RwLock<Arc<TipBeaconBundleCache>>>) -> Self {
         Self {
             tip,
             history: Default::default(),
@@ -176,13 +181,16 @@ impl ProofCache {
         archive: Option<&ArchiveSender>,
     ) {
         let result = Key::parse(req).and_then(|key| {
-            let tip = self.tip.load_full();
-            let build = || self.build(state, archive, key, &tip).map(Bytes::from);
+            let tip = self.tip.read().unwrap().clone();
+            let build = || {
+                self.build(state, archive, key, &tip)
+                    .map(|(bytes, height)| (Bytes::from(bytes), height))
+            };
             let (bytes, policy) = if key.target == Target::Latest {
                 let bytes = if key.landmark.is_none() && !key.omit_pks && tip.height > 0 {
                     tip.get_or_build(key.cbor, build)?
                 } else {
-                    build()?
+                    build()?.0
                 };
                 (bytes, "no-store")
             } else {
@@ -190,7 +198,7 @@ impl ProofCache {
                 let bytes = match hit {
                     Some(bytes) => bytes,
                     None => {
-                        let bytes = build()?;
+                        let (bytes, _) = build()?;
                         self.history.lock().unwrap().insert(key, bytes.clone());
                         bytes
                     }
@@ -235,7 +243,7 @@ impl ProofCache {
         archive: Option<&ArchiveSender>,
         key: Key,
         tip: &TipBeaconBundleCache,
-    ) -> RpcResult<Vec<u8>> {
+    ) -> RpcResult<(Vec<u8>, u64)> {
         let prove = |k| {
             query_archive_blocking(archive, |tx| ArchiveRequest::ProveState(k, tx))
                 .ok_or(Error::Unavailable)
@@ -256,7 +264,9 @@ impl ProofCache {
                     else {
                         return Err(Error::Unavailable);
                     };
-                    if g.height != proof.anchor.height || (height != 0 && height != g.height) {
+                    // QMDB may trail or overtake the tip loaded above. Its own
+                    // anchored height is authoritative for this JSON proof.
+                    if g.height != proof.anchor.height {
                         return Err(Error::Unavailable);
                     }
                     height = g.height;
@@ -356,8 +366,9 @@ impl ProofCache {
                         Target::Timelock(t),
                         Some(BeaconNamespaceEntry::PublicTimelockKey { timelock_key: tl }),
                     ) if tl.unlock_unix_secs == t => {
+                        let resolved = tl.resolved_height;
                         if key.cbor {
-                            return Ok(tl.packed_sk_cbor.into_vec());
+                            return Ok((tl.packed_sk_cbor.into_vec(), resolved));
                         }
                         body["status"] = json!("unlocked");
                         body["unlock_unix_secs"] = json!(t);
@@ -366,7 +377,9 @@ impl ProofCache {
                         body["mpk_digest_hex"] = json!(hex::encode(*tl.mpk_digest));
                         body["packed_sk_bytes"] = json!(tl.packed_sk_cbor.len());
                         body["packed_sk_cbor_hex"] = json!(hex::encode(&tl.packed_sk_cbor));
-                        return serde_json::to_vec(&body).map_err(|_| Error::Unavailable);
+                        return serde_json::to_vec(&body)
+                            .map(|bytes| (bytes, resolved))
+                            .map_err(|_| Error::Unavailable);
                     }
                     (Target::Timelock(t), None) => {
                         let s = state.lock().unwrap().status_summary();
@@ -401,6 +414,7 @@ impl ProofCache {
         if hdr.height != height
             || (key.target == Target::Latest
                 && tip.height > 0
+                && hdr.height == tip.height
                 && *hdr.header_hash != tip.header_hash)
         {
             return Err(Error::Unavailable);
@@ -434,6 +448,7 @@ impl ProofCache {
                     tx_inclusion_proof: path.into(),
                     auth,
                 })
+                .map(|bytes| (bytes, height))
                 .map_err(|_| Error::Unavailable);
             }
             body["status"] = json!("anchored");
@@ -458,6 +473,7 @@ impl ProofCache {
                 target_header: hdr,
                 auth,
             })
+            .map(|bytes| (bytes, height))
             .map_err(|_| Error::Unavailable);
         } else {
             body["beacon_kind"] = json!(kind);
@@ -490,7 +506,9 @@ impl ProofCache {
         if !attach_portable_simplex_proof_fields(&mut body, hdr, auth) {
             return Err(Error::Unavailable);
         }
-        serde_json::to_vec(&body).map_err(|_| Error::Unavailable)
+        serde_json::to_vec(&body)
+            .map(|bytes| (bytes, height))
+            .map_err(|_| Error::Unavailable)
     }
 
     fn path(
@@ -642,11 +660,18 @@ mod tests {
             replies: Default::default(),
             building: Default::default(),
         };
-        let heads = arc_swap::ArcSwap::from_pointee(tip(1));
-        let previous = heads.load_full();
+        let heads = RwLock::new(Arc::new(tip(1)));
+        let previous = heads.read().unwrap().clone();
         assert!(previous
             .get_or_build(true, || Err(Error::Unavailable))
             .is_err());
+        // A storage proof for another height is served but never pinned to this tip.
+        let lagging = previous
+            .get_or_build(false, || Ok((Arc::from([0]), 0)))
+            .ok()
+            .unwrap();
+        assert_eq!(&*lagging, &[0]);
+        assert!(previous.replies[0].get().is_none());
         let builds = std::sync::atomic::AtomicU64::new(0);
         std::thread::scope(|scope| {
             for _ in 0..4 {
@@ -654,7 +679,7 @@ mod tests {
                     let bytes = previous
                         .get_or_build(true, || {
                             builds.fetch_add(1, Ordering::Relaxed);
-                            Ok(Arc::from([1]))
+                            Ok((Arc::from([1]), 1))
                         })
                         .ok()
                         .unwrap();
@@ -666,15 +691,17 @@ mod tests {
         let start = std::time::Instant::now();
         for _ in 0..10_000 {
             let hit = heads
-                .load_full()
+                .read()
+                .unwrap()
+                .clone()
                 .get_or_build(true, || panic!("rebuilt cached proof"))
                 .ok()
                 .unwrap();
             std::hint::black_box(hit);
         }
         eprintln!("tip cache average lookup {:?}", start.elapsed() / 10_000);
-        heads.store(Arc::new(tip(2)));
-        assert!(heads.load().replies[1].get().is_none());
+        *heads.write().unwrap() = Arc::new(tip(2));
+        assert!(heads.read().unwrap().replies[1].get().is_none());
         assert!(previous.replies[0].get().is_none());
     }
 

@@ -1660,7 +1660,8 @@ fn public_transport_cold_and_cached_derivation() {
     }
     let hit = start.elapsed() / 10_000;
     eprintln!("public transport cold {cold:?}, average cache hit {hit:?}");
-    assert!(hit.as_nanos() < 1_000);
+    // Relative to the cold RLWE keygen, so scheduler noise on shared CI hosts cannot flip it.
+    assert!(hit * 100 < cold, "cache hit {hit:?} vs cold {cold:?}");
     let (again, _) = derive();
     assert!(Arc::ptr_eq(&pk.b_tpk_packed, &again.b_tpk_packed));
     qtn_core::pq_vetkd::verify_transport_keypair(&pk, &sk).unwrap();

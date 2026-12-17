@@ -1285,6 +1285,7 @@ pub fn verify_timestamp_token_json(
                     return Err("TSA_TOKEN_MALFORMED: ambiguous subtree".into());
                 }
                 let [ord, entry, path] = if is_op { op_fields } else { tx_fields };
+                let malformed = |e: &dyn std::fmt::Display| format!("TSA_TOKEN_MALFORMED: {e}");
                 let ordinal = ord
                     .and_then(Value::as_u64)
                     .ok_or("TSA_TOKEN_MALFORMED: ordinal")?;
@@ -1293,20 +1294,20 @@ pub fn verify_timestamp_token_json(
                         .and_then(Value::as_str)
                         .ok_or("TSA_TOKEN_MALFORMED: entry")?,
                 )
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| malformed(&e))?;
                 let proof = hex::decode(
                     path.and_then(Value::as_str)
                         .ok_or("TSA_TOKEN_MALFORMED: proof")?,
                 )
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| malformed(&e))?;
                 let (tx, op) = if is_op {
                     (
                         None,
-                        Some(cbor2::from_slice(&raw).map_err(|e| e.to_string())?),
+                        Some(cbor2::from_slice(&raw).map_err(|e| malformed(&e))?),
                     )
                 } else {
                     (
-                        Some(cbor2::from_slice(&raw).map_err(|e| e.to_string())?),
+                        Some(cbor2::from_slice(&raw).map_err(|e| malformed(&e))?),
                         None,
                     )
                 };
@@ -2037,9 +2038,10 @@ fn verify_tsa_leaf(
     op: Option<&CanonicalSysOpEntry>,
     proof: &[u8],
 ) -> Result<(), String> {
+    let invalid = |e: String| format!("TSA_TOKEN_INVALID: {e}");
     match (tx, op) {
         (Some(entry), None) => {
-            entry.payload.validate_canonical()?;
+            entry.payload.validate_canonical().map_err(invalid)?;
             if entry.sender != submitter
                 || entry.chain_id != hdr.chain_id
                 || !matches!(
@@ -2060,7 +2062,7 @@ fn verify_tsa_leaf(
             )
         }
         (None, Some(entry)) => {
-            entry.validate_canonical()?;
+            entry.validate_canonical().map_err(invalid)?;
             if ordinal >= hdr.system_op_count as u64
                 || !matches!(
                     entry,
@@ -2078,7 +2080,8 @@ fn verify_tsa_leaf(
                 ordinal,
                 &entry.leaf_hash(),
                 proof,
-            )?;
+            )
+            .map_err(invalid)?;
             if root != *hdr.system_ops_subtree_root {
                 return Err("TSA_TOKEN_INVALID: system operation root mismatch".into());
             }
