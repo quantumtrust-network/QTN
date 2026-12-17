@@ -6,6 +6,7 @@
 //! - Generates Boolean material on demand without pre-allocated binary triples or daBits.
 //! - Batches authenticated field openings within the 256 KiB payload limit.
 
+use super::fast_fq::KOS_BLIND_BYTES;
 use super::*;
 use qtn_core::{
     bitsliced_mpc::{
@@ -141,6 +142,57 @@ fn sample_nonzero_fq6(rng: &mut ChaCha20Rng) -> Fq6 {
     }
 }
 
+/// `256 * (Q - 1)^2 < 2^64`: one block of products fits in `u64` lanes.
+const KOS_POWER_BLOCK: usize = 256;
+
+/// Returns `(sum psi^(k+1) * u_k, sum chi^(k+1) * u_k * (1 - u_k))` over canonical `F_q`
+/// shares `u_k`, identical modulo `Q` to stepping `psi^k` and `chi^k` element by element.
+/// A power table turns each element into twelve `u64` multiply-adds; each block is then
+/// lifted by a single `Fq6` product instead of two products per element.
+fn kos_power_sums<'a>(values: impl Iterator<Item = &'a u32>, psi: Fq6, chi: Fq6) -> (Fq6, Fq6) {
+    let q = Q as u64;
+    let powers = |step: Fq6| {
+        let mut table = Vec::with_capacity(KOS_POWER_BLOCK);
+        let mut p = step;
+        for _ in 0..KOS_POWER_BLOCK {
+            table.push(p);
+            p = p.mul(step);
+        }
+        table
+    };
+    let (psi_table, chi_table) = (powers(psi), powers(chi));
+    let psi_block = psi_table[KOS_POWER_BLOCK - 1];
+    let chi_block = chi_table[KOS_POWER_BLOCK - 1];
+    let (mut psi_scale, mut chi_scale) = (Fq6::ONE, Fq6::ONE);
+    let (mut deg, mut booleanity) = (Fq6::ZERO, Fq6::ZERO);
+    let (mut deg_lanes, mut bool_lanes) = ([0u64; 6], [0u64; 6]);
+    let mut pos = 0;
+    for &u in values {
+        let u = u64::from(u);
+        debug_assert!(u < q);
+        let defect = (u * (q + 1 - u)) % q;
+        for c in 0..6 {
+            deg_lanes[c] += psi_table[pos].0[c] * u;
+            bool_lanes[c] += chi_table[pos].0[c] * defect;
+        }
+        pos += 1;
+        if pos == KOS_POWER_BLOCK {
+            deg = deg.add(Fq6(deg_lanes.map(|x| x % q)).mul(psi_scale));
+            booleanity = booleanity.add(Fq6(bool_lanes.map(|x| x % q)).mul(chi_scale));
+            psi_scale = psi_scale.mul(psi_block);
+            chi_scale = chi_scale.mul(chi_block);
+            deg_lanes = [0; 6];
+            bool_lanes = [0; 6];
+            pos = 0;
+        }
+    }
+    if pos > 0 {
+        deg = deg.add(Fq6(deg_lanes.map(|x| x % q)).mul(psi_scale));
+        booleanity = booleanity.add(Fq6(bool_lanes.map(|x| x % q)).mul(chi_scale));
+    }
+    (deg, booleanity)
+}
+
 impl Inventory {
     pub fn initialize<T: MpcTransport>(p: &mut LocalMpcParticipant<T>) -> Result<Self, String> {
         guarded(p, |p| {
@@ -157,7 +209,7 @@ impl Inventory {
     }
 
     /// Generates `(alpha, blind, z0_2d)` and `masks` base-field authenticated input masks
-    /// in a single honest-majority PRSS + multi-king DN07 + fixed-`alpha` batch check (7 exchanges).
+    /// in a single honest-majority PRSS + multi-king DN07 + fixed-`alpha` batch check (6 exchanges).
     pub fn prepare<T: MpcTransport>(
         p: &mut LocalMpcParticipant<T>,
         masks: usize,
@@ -389,11 +441,25 @@ where
     let mut arith_bits: Vec<Zeroizing<Vec<u32>>> = (0..num_dealers)
         .map(|_| Zeroizing::new(vec![0u32; m_total]))
         .collect();
-    const BIT_DEAL_CHUNK: usize = 87_300; // 87,300 * 3 + 32 = 261,932 B <= 256 KiB
+    // The first chunk also carries the dealers' `(r_deg, z0_2d)` blind rows and every party's
+    // 32-byte coin commitment: 87,300 * 3 + 36 + 32 = 261,968 B <= 256 KiB.
+    const BIT_DEAL_CHUNK: usize = 87_300;
     let m_roster = engine.roster.len();
+    let (pending_coin, my_coin_commit, my_blind_rows, blind_dealers) = {
+        let mut p = p_cell.borrow_mut();
+        let (pending, commit) = p.coin_commit()?;
+        (pending, commit, p.kos_blind_rows()?, p.f + 1)
+    };
+    if blind_dealers != num_dealers || my_blind_rows.is_some() != is_dealer {
+        return Err("KOS19 dealer set mismatch".into());
+    }
+    let mut coin_commits: Vec<Vec<u8>> = Vec::with_capacity(m_roster);
+    let mut r_deg = Fq6::ZERO;
+    let mut z0_2d = Fq6::ZERO;
     let mut off = 0usize;
     let mut phase_cursor: u8 = 0xB0;
     while off < m_total {
+        let first_chunk = off == 0;
         let clen = (m_total - off).min(BIT_DEAL_CHUNK);
         let mut out_pkts: Vec<Vec<u8>> = (0..m_roster).map(|_| Vec::new()).collect();
         let my_self = if let Some(ref bits) = my_bits_i32 {
@@ -407,6 +473,14 @@ where
         } else {
             None
         };
+        if first_chunk {
+            for (p, pkt) in out_pkts.iter_mut().enumerate() {
+                if let Some(rows) = &my_blind_rows {
+                    pkt.extend_from_slice(&rows[p]);
+                }
+                pkt.extend_from_slice(&my_coin_commit);
+            }
+        }
         let mut out_map: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
         for (&id, pkt) in engine.roster.iter().zip(out_pkts) {
             out_map.insert(id, pkt);
@@ -416,7 +490,25 @@ where
         let in_map = (engine.exchange_fn)(ph, out_map)?;
         let mut my_self_opt = my_self;
         for d in 0..m_roster {
-            let pkt = &in_map[&engine.roster[d]];
+            let full = &in_map[&engine.roster[d]];
+            let trailer_len = match (first_chunk, d < num_dealers) {
+                (false, _) => 0,
+                (true, true) => KOS_BLIND_BYTES + 32,
+                (true, false) => 32,
+            };
+            let body = full
+                .len()
+                .checked_sub(trailer_len)
+                .ok_or("INVALID_KOS19_ARITH_BIT_DEAL_LEN")?;
+            let (pkt, trailer) = full.split_at(body);
+            if first_chunk {
+                let (blinds, commit) = trailer.split_at(trailer.len() - 32);
+                if !blinds.is_empty() {
+                    r_deg = r_deg.add(Fq6::read(&blinds[..Fq6::SIZE])?);
+                    z0_2d = z0_2d.add(Fq6::read(&blinds[Fq6::SIZE..])?);
+                }
+                coin_commits.push(commit.to_vec());
+            }
             if d < num_dealers {
                 let mut cursor = 0usize;
                 let decoded = Zeroizing::new(engine.fq_ctx.deal_prss_decode(
@@ -447,32 +539,20 @@ where
     drop(my_bits_i32);
 
     // 3. Verify `deg <= f` (`RS[2f+1, f+1]`), Booleanity `u * (u - 1) == 0` in `F_{q^6}`, and
-    //    128-row `KOS19` cross-domain integer parity sums!
-    let (r_deg, z0_2d, mut coin) = {
-        let mut p = p_cell.borrow_mut();
-        let (rd, z0) = p.deal_kos_blinds_fq6()?;
-        let c = p.coin(Fq6::DOMAIN)?;
-        (rd, z0, c)
-    };
+    //    128-row `KOS19` cross-domain integer parity sums! Every Boolean plane, arithmetic bit
+    //    and blind is fixed, so reveal the coin committed with the first arithmetic chunk.
+    let mut coin = p_cell
+        .borrow_mut()
+        .coin_reveal(Fq6::DOMAIN, pending_coin, &coin_commits)?;
     let psi_step = sample_nonzero_fq6(&mut coin);
     let chi_step = sample_nonzero_fq6(&mut coin);
     let kos_seed: [u8; 32] = coin.random();
 
     let q_u64 = Q as u64;
-    let mut psi_pow = psi_step;
-    let mut chi_pow = chi_step;
-    let mut deg_acc = r_deg;
-    let mut bool_acc = z0_2d;
-    for d in 0..num_dealers {
-        for &u_val in arith_bits[d].iter() {
-            let u64_v = u_val as u64;
-            let defect = (u64_v * (q_u64 + 1 - u64_v)) % q_u64;
-            deg_acc = deg_acc.add(psi_pow.scale(u64_v));
-            bool_acc = bool_acc.add(chi_pow.scale(defect));
-            psi_pow = psi_pow.mul(psi_step);
-            chi_pow = chi_pow.mul(chi_step);
-        }
-    }
+    let (deg_sum, bool_sum) =
+        kos_power_sums(arith_bits.iter().flat_map(|row| row.iter()), psi_step, chi_step);
+    let deg_acc = r_deg.add(deg_sum);
+    let bool_acc = z0_2d.add(bool_sum);
 
     let mut kos_rng = ChaCha12Rng::from_seed(kos_seed);
     let mut arith_sums_u64 = vec![0u64; num_dealers * KOS_ROWS];
@@ -1151,6 +1231,42 @@ fn accounting_covers_all_three_comparisons_and_rejected_candidates() {
     assert_eq!(full.dabits, 0);
     assert!(ResourcePlan::for_batch(1, usize::MAX).is_err());
     assert!(ResourcePlan::for_batch(17, 0).is_err());
+}
+
+#[test]
+fn kos_power_sums_match_stepwise_powers() {
+    let mut rng = ChaCha20Rng::seed_from_u64(0x4b05);
+    let (psi, chi) = (sample_nonzero_fq6(&mut rng), sample_nonzero_fq6(&mut rng));
+    let q = Q as u64;
+    for len in [
+        0,
+        1,
+        KOS_POWER_BLOCK - 1,
+        KOS_POWER_BLOCK,
+        KOS_POWER_BLOCK + 1,
+        3 * KOS_POWER_BLOCK + 17,
+    ] {
+        // Mostly bits, plus arbitrary canonical values as a cheating dealer could deal.
+        let values: Vec<u32> = (0..len)
+            .map(|i| {
+                if i % 7 == 3 {
+                    rng.random_range(0..Q as u32)
+                } else {
+                    rng.random_range(0..2)
+                }
+            })
+            .collect();
+        let (mut psi_pow, mut chi_pow) = (psi, chi);
+        let (mut deg, mut booleanity) = (Fq6::ZERO, Fq6::ZERO);
+        for &u in &values {
+            let u = u64::from(u);
+            deg = deg.add(psi_pow.scale(u));
+            booleanity = booleanity.add(chi_pow.scale((u * (q + 1 - u)) % q));
+            psi_pow = psi_pow.mul(psi);
+            chi_pow = chi_pow.mul(chi);
+        }
+        assert_eq!(kos_power_sums(values.iter(), psi, chi), (deg, booleanity));
+    }
 }
 
 /// End-to-end online circuit test over 9 signed links (`TS-03` unified engine).

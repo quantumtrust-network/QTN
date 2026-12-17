@@ -9,8 +9,8 @@ use super::*;
 use qtn_zk::field_ext::lagrange_weights_at;
 use sha3::{Digest, Sha3_256};
 
-/// Maximum canonical 3-byte `F_q` elements per 256 KiB broadcast packet (`87,381 * 3 = 262,143 B`).
-pub(crate) const FQ_BASE_OPEN_CHUNK: usize = (256 * 1024) / 3;
+/// One dealer's `(r_deg, z0_2d)` evaluations for a single peer in a `KOS19` check.
+pub(crate) const KOS_BLIND_BYTES: usize = 2 * Fq6::SIZE;
 
 const PHASE_OPEN_BASE_FQ: u8 = 14;
 const PHASE_OPEN2D_COMMIT: u8 = 15;
@@ -18,7 +18,6 @@ const PHASE_OPEN2D_REVEAL: u8 = 16;
 const PHASE_PRSS_DEAL: u8 = 17;
 const PHASE_DN07_TO_KINGS: u8 = 18;
 const PHASE_DN07_FROM_KINGS: u8 = 19;
-const PHASE_KOS_BLINDS: u8 = 21;
 const PHASE_KOS_DEG_AND_COMMIT: u8 = 22;
 const PHASE_KOS_DELTA_AND_REVEAL: u8 = 23;
 
@@ -186,23 +185,45 @@ fn eval_degree_2d_fq6(ids: &[u32], f: usize, vals: &[Fq6]) -> Result<Fq6, String
 impl<T: MpcTransport> LocalMpcParticipant<T> {
     /// Opens canonical base-field `F_q` shares using 3 bytes/element with RS degree-`<= f` checks.
     pub(crate) fn open_base_fq(&mut self, shares: &[u64]) -> Result<Zeroizing<Vec<u64>>, String> {
-        if shares.is_empty() || shares.iter().any(|&x| x >= Q_MLDSA) {
+        Ok(self.open_base_fq_with_trailer(shares, &[])?.0)
+    }
+
+    /// [`Self::open_base_fq`] that appends `trailer` (at most 1 KiB) to this party's last chunk
+    /// and returns every party's trailer in roster order (none when `trailer` is empty).
+    fn open_base_fq_with_trailer(
+        &mut self,
+        shares: &[u64],
+        trailer: &[u8],
+    ) -> Result<(Zeroizing<Vec<u64>>, Vec<Vec<u8>>), String> {
+        if shares.is_empty() || shares.iter().any(|&x| x >= Q_MLDSA) || trailer.len() > 1024 {
             return Err("invalid base-field opening input".into());
         }
+        let chunk_len = (256 * 1024 - trailer.len()) / 3;
+        let last = (shares.len() - 1) / chunk_len;
         let mut out = Zeroizing::new(Vec::with_capacity(shares.len()));
-        for chunk in shares.chunks(FQ_BASE_OPEN_CHUNK) {
-            let mut bytes = Zeroizing::new(Vec::with_capacity(3 * chunk.len()));
+        let mut trailers = Vec::new();
+        for (i, chunk) in shares.chunks(chunk_len).enumerate() {
+            let extra = if i == last { trailer } else { &[] };
+            let data_len = 3 * chunk.len();
+            let mut bytes = Zeroizing::new(Vec::with_capacity(data_len + extra.len()));
             for &v in chunk {
                 write_fq(v, &mut bytes);
             }
+            bytes.extend_from_slice(extra);
             let points = self.broadcast_phased(Fq6::DOMAIN, PHASE_OPEN_BASE_FQ, &bytes)?;
             self.failed = true;
-            let slices: Vec<&[u8]> = points.iter().map(|p| p.as_slice()).collect();
+            if points.iter().any(|p| p.len() != bytes.len()) {
+                return Err("wrong base-field opening length".into());
+            }
+            let slices: Vec<&[u8]> = points.iter().map(|p| &p[..data_len]).collect();
             let opened = rs_check_and_eval_fq_slices(&self.ids, self.f, &slices, chunk.len())?;
             out.extend_from_slice(&opened);
+            if !extra.is_empty() {
+                trailers = points.iter().map(|p| p[data_len..].to_vec()).collect();
+            }
             self.failed = false;
         }
-        Ok(out)
+        Ok((out, trailers))
     }
 
     /// Rushing-proof 2-round commit-and-reveal opening of a degree-`<= 2f` `Fq6` sharing.
@@ -236,9 +257,11 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
         Ok(val)
     }
 
-    /// Opens base-field `Auth<Fq6>` shares (3 B/elem) and checks their `Fq6` SPDZ MACs in 5 rounds
-    /// total (1 base open + 2 coin + 2 rushing-proof commit-and-reveal degree-`2f` check) using a
-    /// pre-staged degree-`<= f` `blind` and degree-`<= 2f` zero share `z0_2d`.
+    /// Opens base-field `Auth<Fq6>` shares (3 B/elem) and checks their `Fq6` SPDZ MACs in 4 rounds
+    /// total (1 base open carrying the coin commitment + 1 coin reveal + 2 rushing-proof
+    /// commit-and-reveal degree-`2f` check) using a pre-staged degree-`<= f` `blind` and
+    /// degree-`<= 2f` zero share `z0_2d`. The MAC shares and the RS-checked opening are fixed
+    /// before the coin is revealed, so committing alongside the opening keeps the challenge fresh.
     pub(crate) fn checked_open_base_fq_with_blind(
         &mut self,
         alpha: Fq6,
@@ -257,9 +280,10 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
             }
             points.push(v.x.0[0]);
         }
-        let public = self.open_base_fq(&points)?;
+        let (pending_coin, my_coin_commit) = self.coin_commit()?;
+        let (public, coin_commits) = self.open_base_fq_with_trailer(&points, &my_coin_commit)?;
         let result: Result<(), String> = (|| {
-            let mut coin = self.coin(Fq6::DOMAIN)?;
+            let mut coin = self.coin_reveal(Fq6::DOMAIN, pending_coin, &coin_commits)?;
             let mut sum = Zeroizing::new(Fq6::ZERO);
             for (v, &x) in values.iter().zip(public.iter()) {
                 let res = v.mac.sub(fq6_scale_u64(alpha, x));
@@ -278,54 +302,33 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
         Ok(public)
     }
 
-    /// Deals `(r_deg_f, z0_2d)` across `f + 1` active dealers in 1 exchange (`36 B/peer`),
-    /// replacing a 3-round bivariate VSS + 1-round zero-share exchange in `kos19_verified_dealer_masks`.
-    pub(crate) fn deal_kos_blinds_fq6(&mut self) -> Result<(Fq6, Fq6), String> {
-        let num_dealers = self.f + 1;
-        let my_idx = self.participant_index()?;
-        let mut out = Vec::with_capacity(self.ids.len());
-        if my_idx < num_dealers {
-            let mut deg_coeffs = Zeroizing::new(vec![Fq6::ZERO; self.f + 1]);
-            for c in deg_coeffs.iter_mut() {
-                *c = Fq6::sample(&mut self.rng);
-            }
-            let mut z0_coeffs = Zeroizing::new(vec![Fq6::ZERO; 2 * self.f + 1]);
-            for c in &mut z0_coeffs[1..] {
-                *c = Fq6::sample(&mut self.rng);
-            }
-            for &peer_id in &self.ids {
-                let mut buf = Zeroizing::new(Vec::with_capacity(2 * Fq6::SIZE));
+    /// The first `f + 1` parties deal one `KOS19` check's `deg <= f` random mask `r_deg` and
+    /// degree-`2f` zero sharing `z0_2d`. A dealer gets the `KOS_BLIND_BYTES` evaluations for
+    /// every roster position, everyone else `None`. The rows ride on an existing dealing
+    /// exchange, and each receiver sums the dealers' rows addressed to it.
+    pub(crate) fn kos_blind_rows(&mut self) -> Result<Option<Vec<Zeroizing<Vec<u8>>>>, String> {
+        if self.participant_index()? > self.f {
+            return Ok(None);
+        }
+        let mut deg_coeffs = Zeroizing::new(vec![Fq6::ZERO; self.f + 1]);
+        for c in deg_coeffs.iter_mut() {
+            *c = Fq6::sample(&mut self.rng);
+        }
+        let mut z0_coeffs = Zeroizing::new(vec![Fq6::ZERO; 2 * self.f + 1]);
+        for c in &mut z0_coeffs[1..] {
+            *c = Fq6::sample(&mut self.rng);
+        }
+        let rows = self
+            .ids
+            .iter()
+            .map(|&peer_id| {
+                let mut buf = Zeroizing::new(Vec::with_capacity(KOS_BLIND_BYTES));
                 evaluate(&deg_coeffs, peer_id).write(&mut buf);
                 evaluate(&z0_coeffs, peer_id).write(&mut buf);
-                out.push(buf);
-            }
-        } else {
-            for _ in &self.ids {
-                let mut buf = Zeroizing::new(Vec::with_capacity(2 * Fq6::SIZE));
-                Fq6::ZERO.write(&mut buf);
-                Fq6::ZERO.write(&mut buf);
-                out.push(buf);
-            }
-        }
-        let incoming = self.exchange(Fq6::DOMAIN, PHASE_KOS_BLINDS, out)?;
-        self.failed = true;
-        let mut r_deg = Fq6::ZERO;
-        let mut z0_2d = Fq6::ZERO;
-        for (idx, payload) in incoming.iter().enumerate() {
-            if payload.len() != 2 * Fq6::SIZE {
-                return Err("invalid KOS blind length".into());
-            }
-            let rd = Fq6::read(&payload[..Fq6::SIZE])?;
-            let z0 = Fq6::read(&payload[Fq6::SIZE..])?;
-            if idx < num_dealers {
-                r_deg = r_deg.add(rd);
-                z0_2d = z0_2d.add(z0);
-            } else if rd != Fq6::ZERO || z0 != Fq6::ZERO {
-                return Err("non-zero blind from inactive dealer".into());
-            }
-        }
-        self.failed = false;
-        Ok((r_deg, z0_2d))
+                buf
+            })
+            .collect();
+        Ok(Some(rows))
     }
 
     /// Opens `deg_acc` (18 B `Fq6`) + `kos_sums` (3 B `F_q` each) while piggybacking the 32 B
@@ -437,9 +440,10 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
     ///
     /// When `existing_alpha` is `None`, jointly generates `(alpha, blind, z0_2d)` plus `count`
     /// authenticated base-field `F_q` masks (`Auth<Fq6>` with `x ∈ F_q`, `mac = alpha * x ∈ Fq6`)
-    /// in 7 exchanges (4 exchanges when `count == 0`).
+    /// in 6 exchanges (3 exchanges when `count == 0`).
     /// When `existing_alpha` is `Some(alpha)`, generates `count` authenticated base-field masks
-    /// under `alpha` in 7 exchanges.
+    /// under `alpha` in 6 exchanges. The challenge coin is committed in the first dealing
+    /// exchange and revealed only after every share and king output is fixed.
     pub(crate) fn prepare_base_fq_masks(
         &mut self,
         existing_alpha: Option<Fq6>,
@@ -485,6 +489,7 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
             .map(|&tp| Ok::<_, String>((tp, lagrange_weights_at(&xs_2f, self.ids[tp], Q_MLDSA)?)))
             .collect::<Result<_, _>>()?;
 
+        // The 256-byte margin covers three PRSS seeds, the `z0_2d` share and the coin commitment.
         let bytes_per_k = 3 + 18 + if my_rest_2f.is_empty() { 0 } else { 18 };
         let max_k_chunk = ((256 * 1024 - 256) / bytes_per_k).max(1);
         let total_k = k_base.max(k_ext);
@@ -493,12 +498,15 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
         let mut ext_f = Zeroizing::new(Vec::with_capacity(n_ext_solo + n_dr));
         let mut ext_2f = Zeroizing::new(Vec::with_capacity(n_ext_solo + n_dr));
         let mut z0_2d = Fq6::ZERO;
+        let (pending_coin, my_coin_commit) = self.coin_commit()?;
+        let mut coin_commits: Vec<Vec<u8>> = Vec::with_capacity(t);
 
         let mut c_start = 0usize;
         while c_start < total_k {
             let cb = k_base.saturating_sub(c_start).min(max_k_chunk);
             let ce = k_ext.saturating_sub(c_start).min(max_k_chunk);
-            let include_z0 = init_mode && c_start == 0;
+            let first_chunk = c_start == 0;
+            let include_z0 = init_mode && first_chunk;
             let mut out: Vec<Zeroizing<Vec<u8>>> = (0..t)
                 .map(|_| Zeroizing::new(Vec::new()))
                 .collect();
@@ -664,6 +672,13 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
                 }
             }
 
+            // 1d. Every party, including itself, gets the same coin commitment as a trailer.
+            if first_chunk {
+                for pkt in out.iter_mut() {
+                    pkt.extend_from_slice(&my_coin_commit);
+                }
+            }
+
             // Round 1 exchange!
             let incoming = self.exchange(Fq6::DOMAIN, PHASE_PRSS_DEAL, out)?;
             self.failed = true;
@@ -672,7 +687,17 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
             let mut dealt_ext_2f: Vec<Zeroizing<Vec<Fq6>>> = Vec::with_capacity(t);
             let mut dealt_ext_f: Vec<Zeroizing<Vec<Fq6>>> = Vec::with_capacity(t);
 
-            for (d, pkt) in incoming.iter().enumerate() {
+            for (d, full) in incoming.iter().enumerate() {
+                let pkt = if first_chunk {
+                    let body = full
+                        .len()
+                        .checked_sub(32)
+                        .ok_or("missing PRSS coin commitment")?;
+                    coin_commits.push(full[body..].to_vec());
+                    &full[..body]
+                } else {
+                    &full[..]
+                };
                 if d == my_idx {
                     if !pkt.is_empty() {
                         return Err("unexpected self PRSS payload".into());
@@ -834,7 +859,8 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
         };
 
         if count == 0 {
-            let mut coin = self.coin(Fq6::DOMAIN)?;
+            // Round 2: reveal the coin committed in Round 1.
+            let mut coin = self.coin_reveal(Fq6::DOMAIN, pending_coin, &coin_commits)?;
             let mut deg_acc = r_deg;
             if init_mode {
                 let pa = Fq6::sample(&mut coin);
@@ -962,8 +988,8 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
             self.failed = false;
         }
 
-        // Bind all reconstructed king values into `self.root` before `coin` so any king
-        // equivocation diverges `self.root` and aborts immediately in `coin`.
+        // Bind all reconstructed king values into `self.root` before the coin reveal so any king
+        // equivocation diverges `self.root` and aborts immediately in the reveal exchange.
         let m_digest: [u8; 32] = echo_hasher.finalize().into();
         self.root = hash(
             "MpcDn07Echo",
@@ -980,8 +1006,9 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
         drop(ext_f);
         drop(ext_2f);
 
-        // Rounds 4 & 5: fresh rushing-proof challenges after all shares & king outputs are fixed.
-        let mut coin = self.coin(Fq6::DOMAIN)?;
+        // Round 4: reveal the coin committed in Round 1. Every share and king output is now fixed,
+        // and the hidden seeds keep the challenges unpredictable until this exchange.
+        let mut coin = self.coin_reveal(Fq6::DOMAIN, pending_coin, &coin_commits)?;
         let mut deg_acc = r_deg;
         if init_mode {
             let pa = Fq6::sample(&mut coin);
@@ -1005,12 +1032,12 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
             m_masked = m_masked.add(chi.mul(macs[i]));
         }
 
-        // Round 6: RS degree-<= f check of ALL shares + masked linear combination `v_masked`.
+        // Round 5: RS degree-<= f check of ALL shares + masked linear combination `v_masked`.
         let opened = self.open(&[deg_acc, v_masked])?;
         let v_pub = opened[1];
 
-        // Round 7: degree-<= f check that `mac_r - alpha*r_mac + sum chi_i*(mac_i - alpha*x_i) == 0`.
-        // Executes strictly after Round 6 verified degree-<= f for all shares, so any error is
+        // Round 6: degree-<= f check that `mac_r - alpha*r_mac + sum chi_i*(mac_i - alpha*x_i) == 0`.
+        // Executes strictly after Round 5 verified degree-<= f for all shares, so any error is
         // purely additive and independent of `alpha`.
         let mac_check = m_masked.sub(alpha.mul(v_pub));
         if self.open(&[mac_check])?[0] != Fq6::ZERO {

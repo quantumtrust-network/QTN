@@ -264,6 +264,9 @@ fn prepare_inventory(t: usize, slots: usize) {
         (5, 18, 9, 1) => (7, 64_252),
         (5, 18, 9, 4) => (7, 251_560),
         (5, 18, 11, 4) => (7, 259_430),
+        (6, 18, 9, 1) => (6, 64_252),
+        (6, 18, 9, 4) => (6, 251_560),
+        (6, 18, 11, 4) => (6, 259_430),
         _ => panic!("unmodelled preparation fixture"),
     };
     assert_eq!((rounds, bytes), expected);

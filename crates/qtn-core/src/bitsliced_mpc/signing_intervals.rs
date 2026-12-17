@@ -65,11 +65,12 @@ fn repeat_packed(wire: &PackedShareBits, copies: usize, core: bool) -> PackedSha
 
 fn collect_merge_pairs(digits_len: usize, low_len: Option<usize>) -> Vec<(usize, Option<usize>)> {
     let mut pairs = Vec::new();
-    let ranges = match low_len {
-        Some(low) if digits_len > 2 => vec![0..low, low..digits_len],
-        _ => vec![0..digits_len],
+    // Merge the low and high digit runs separately. Without a split, the high run is empty.
+    let split = match low_len {
+        Some(low) if digits_len > 2 => low,
+        _ => digits_len,
     };
-    for range in ranges {
+    for range in [0..split, split..digits_len] {
         for lo in range.clone().step_by(2) {
             pairs.push((lo, (lo + 1 < range.end).then_some(lo + 1)));
         }

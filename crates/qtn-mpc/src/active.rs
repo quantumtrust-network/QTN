@@ -88,9 +88,9 @@ fn extension_inverse<F: Scalar>(x: F, p: u64, n: usize) -> F {
 }
 
 /// The authenticated packet domain is the codec/protocol discriminator.
-/// Domains 1 (48-byte Fq6) and 4 (legacy VSS-only Prepare) are retired.
-/// Never infer the codec from a row length.
-pub const FQ6_WIRE_DOMAIN: u8 = 5;
+/// Domains 1 (48-byte Fq6), 4 (legacy VSS-only Prepare) and 5 (stand-alone coin
+/// commitments and KOS19 blind round) are retired. Never infer the codec from a row length.
+pub const FQ6_WIRE_DOMAIN: u8 = 6;
 const _: () = assert!(Q_MLDSA < (1 << 23));
 
 impl Scalar for Fq6 {
@@ -374,6 +374,12 @@ impl BroadcastLog {
         std::mem::take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()))
     }
 }
+/// A committed coin seed awaiting `coin_reveal`, bound to the transcript root at commit time.
+struct PendingCoin {
+    seed: Hash,
+    anchor: Hash,
+}
+
 pub struct LocalMpcParticipant<T> {
     broadcast_log: Option<BroadcastLog>,
     id: u32,
@@ -591,24 +597,48 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
     /// 2-RTT commit-and-reveal coin toss over AEAD links so rushing adversaries cannot bias random
     /// Schwartz-Zippel / KOS19 challenges.
     fn coin(&mut self, domain: u8) -> Result<ChaCha20Rng, String> {
-        let seed: Hash = self.rng.random();
-        let old_root = self.root;
-        let my_commit = hash(
-            "MpcCoinCommit",
-            &(Bytes::new(&old_root), self.id, Bytes::new(&seed)),
-        )?;
+        let (pending, my_commit) = self.coin_commit()?;
         let commits = self.all(domain, 1, &my_commit)?;
-        let reveals = self.all(domain, 2, &seed)?;
-        for ((&peer_id, com), rev) in self.ids.iter().zip(&commits).zip(&reveals) {
+        self.coin_reveal(domain, pending, &commits)
+    }
+
+    /// First half of [`Self::coin`]. The 32-byte commitment may ride on any earlier message
+    /// that reaches every peer, provided [`Self::coin_reveal`] runs only after every value the
+    /// challenge must not depend on has been sent.
+    fn coin_commit(&mut self) -> Result<(PendingCoin, Hash), String> {
+        let seed: Hash = self.rng.random();
+        let anchor = self.root;
+        let commit = hash(
+            "MpcCoinCommit",
+            &(Bytes::new(&anchor), self.id, Bytes::new(&seed)),
+        )?;
+        Ok((PendingCoin { seed, anchor }, commit))
+    }
+
+    /// Reveals the committed seeds in one exchange. `commits[i]` is what `self.ids[i]` sent.
+    /// A commitment that does not match its reveal aborts the session.
+    fn coin_reveal<C: AsRef<[u8]>>(
+        &mut self,
+        domain: u8,
+        pending: PendingCoin,
+        commits: &[C],
+    ) -> Result<ChaCha20Rng, String> {
+        if commits.len() != self.ids.len() {
+            self.failed = true;
+            return Err("missing coin commitment".into());
+        }
+        let reveals = self.all(domain, 2, &pending.seed)?;
+        for ((&peer_id, com), rev) in self.ids.iter().zip(commits).zip(&reveals) {
+            let com = com.as_ref();
             if com.len() != 32 || rev.len() != 32 {
                 self.failed = true;
                 return Err("invalid coin commitment or reveal length".into());
             }
             let expected = hash(
                 "MpcCoinCommit",
-                &(Bytes::new(&old_root), peer_id, Bytes::new(rev)),
+                &(Bytes::new(&pending.anchor), peer_id, Bytes::new(rev)),
             )?;
-            if com.as_slice() != expected {
+            if com != expected.as_slice() {
                 self.failed = true;
                 return Err(format!("bad coin opening from peer {}", peer_id));
             }
@@ -616,7 +646,7 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
         let inputs: Vec<_> = reveals.iter().map(|v| Bytes::new(v)).collect();
         let coin_root = hash(
             "MpcCoin",
-            &(Bytes::new(&old_root), self.round, domain, inputs),
+            &(Bytes::new(&self.root), self.round, domain, inputs),
         )?;
         self.root = coin_root;
         Ok(ChaCha20Rng::from_seed(coin_root))
@@ -1502,7 +1532,7 @@ mod tests {
     }
 
     #[test]
-    fn fast_fq_prepare_and_five_round_release_detect_active_attacks() {
+    fn fast_fq_prepare_and_four_round_release_detect_active_attacks() {
         // 1. Canonical 3-byte F_q edge cases.
         for edge in [0u64, 1, 255, 256, 65_536, Q_MLDSA - 1] {
             let mut raw = Vec::new();
@@ -1516,15 +1546,18 @@ mod tests {
             assert!(fast_fq::read_fq(&raw).is_err());
         }
 
-        // 2. Honest 9-party 7-round prepare + 5-round checked base-field release, plus active
-        // Byzantine fault injection (non-degree-f PRSS, bad king product, king equivocation,
-        // bad MAC in 5-round release, and bad degree-2d commitment reveal).
+        // 2. Honest 9-party 6-round prepare + 4-round checked base-field release, plus active
+        // Byzantine fault injection (non-degree-f PRSS, bad king product, king equivocation, a
+        // coin commitment that does not match its reveal in prepare and in release, bad MAC in
+        // the 4-round release, and bad degree-2d commitment reveal).
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum Attack {
             None,
             BadPrssDegree,
             BadKingProduct,
             KingEquivocate,
+            BadCoinCommit,
+            BadReleaseCoinCommit,
             BadReleaseMac,
             BadOpen2dReveal,
         }
@@ -1566,6 +1599,14 @@ mod tests {
                                 v.write(&mut enc);
                                 p.payload.copy_from_slice(&enc);
                             }
+                            // The coin commitment is the 32-byte trailer of the first PRSS
+                            // dealing (phase 17) and of the release opening (phase 14). Flip it
+                            // for every receiver, including node 1, so all parties abort together.
+                            (Attack::BadCoinCommit, 17) | (Attack::BadReleaseCoinCommit, 14) => {
+                                if let Some(last) = p.payload.last_mut() {
+                                    *last ^= 1;
+                                }
+                            }
                             _ => {}
                         }
                     }
@@ -1579,6 +1620,8 @@ mod tests {
             Attack::BadPrssDegree,
             Attack::BadKingProduct,
             Attack::KingEquivocate,
+            Attack::BadCoinCommit,
+            Attack::BadReleaseCoinCommit,
             Attack::BadReleaseMac,
             Attack::BadOpen2dReveal,
         ] {
@@ -1614,14 +1657,18 @@ mod tests {
                 threads.push(std::thread::spawn(move || {
                     let prep = p.prepare_base_fq_masks(None, 32);
                     match attack {
-                        Attack::BadPrssDegree | Attack::BadKingProduct | Attack::KingEquivocate => {
+                        Attack::BadPrssDegree
+                        | Attack::BadKingProduct
+                        | Attack::KingEquivocate
+                        | Attack::BadCoinCommit => {
                             assert!(prep.is_err(), "expected prepare abort for attack");
+                            assert!(p.failed);
                             return;
                         }
                         _ => {}
                     }
                     let (alpha, blind, z0_2d, mut masks) = prep.unwrap();
-                    assert_eq!(p.round, 7);
+                    assert_eq!(p.round, 6);
                     assert_eq!(masks.len(), 32);
                     if attack == Attack::BadReleaseMac && node == 1 {
                         masks[0].mac = masks[0].mac.add(Fq6::ONE);
@@ -1631,12 +1678,12 @@ mod tests {
                     match attack {
                         Attack::None => {
                             let vals = opened.unwrap();
-                            assert_eq!(p.round - before, 5);
+                            assert_eq!(p.round - before, 4);
                             assert_eq!(vals.len(), 32);
                             assert!(vals.iter().all(|&v| v < Q_MLDSA));
                         }
-                        Attack::BadReleaseMac => {
-                            assert!(opened.is_err(), "node {node} must reject BadReleaseMac");
+                        Attack::BadReleaseMac | Attack::BadReleaseCoinCommit => {
+                            assert!(opened.is_err(), "node {node} must reject the release");
                             assert!(p.failed);
                         }
                         Attack::BadOpen2dReveal => {
@@ -1657,6 +1704,53 @@ mod tests {
             for t in threads {
                 t.join().unwrap();
             }
+        }
+    }
+
+    /// Even signing thresholds give `t = 2f + 2`. Only then does `Prepare` send explicit
+    /// degree-`2f` PRSS shares and does every DN07 king and degree-`2f` opening check a
+    /// redundant point, so cover those paths together with `replenish` and release.
+    #[test]
+    fn fast_fq_prepare_and_release_cover_rosters_above_two_f_plus_one() {
+        for (t, f, masks, extra) in [(4u32, 1usize, 5usize, 3usize), (10, 4, 33, 7)] {
+            let (channels, receivers): (Vec<_>, Vec<_>) = (1..=t).map(|_| channel()).unzip();
+            let mut pks = BTreeMap::new();
+            let mut sks = Vec::new();
+            for i in 1..=t {
+                let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&[i as u8 + 60; 32]);
+                pks.insert(i, pk.into_bytes());
+                sks.push(Zeroizing::new(sk.into_bytes()));
+            }
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(t as usize));
+            let threads: Vec<_> = receivers
+                .into_iter()
+                .zip(sks)
+                .enumerate()
+                .map(|(idx, (rx, sk))| {
+                    let link = Link {
+                        channels: channels.clone(),
+                        rx,
+                        barrier: barrier.clone(),
+                    };
+                    let mut p =
+                        LocalMpcParticipant::new(idx as u32 + 1, f, [46; 32], pks.clone(), sk, link)
+                            .unwrap();
+                    std::thread::spawn(move || {
+                        let (alpha, blind, z0_2d, mut prepared) =
+                            p.prepare_base_fq_masks(None, masks).unwrap();
+                        let (_, _, _, more) = p.prepare_base_fq_masks(Some(alpha), extra).unwrap();
+                        prepared.extend(more);
+                        let opened = p
+                            .checked_open_base_fq_with_blind(alpha, blind, z0_2d, &prepared)
+                            .unwrap();
+                        (opened.to_vec(), p.transcript())
+                    })
+                })
+                .collect();
+            let results: Vec<_> = threads.into_iter().map(|h| h.join().unwrap()).collect();
+            assert!(results.windows(2).all(|r| r[0] == r[1]));
+            assert_eq!(results[0].0.len(), masks + extra);
+            assert!(results[0].0.iter().all(|&v| v < Q_MLDSA));
         }
     }
 }
