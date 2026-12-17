@@ -2,7 +2,7 @@
 
 **研究补篇　｜　紧凑编码、秘密比较与剩余电路实验**
 
-2026 年 12 月 17 日　·　基线 `6e3e36c81e9b`　·　对照文献 ePrint 2026/3084
+2026 年 12 月 17 日　·　基线版本 `6e3e36c81e9b`　·　优化版本 `28841c8c9265`
 
 ### 主要结论
 
@@ -10,7 +10,7 @@
 
 ## 1　按同一个成功候选比较
 
-两边均取 ML-DSA-65 的单个成功候选，按活跃签名人数折算每方平均发送量，使用十进制 MB。表中 QTN 只计绑定、私密判断和释放。Triptych 数值按论文附录 8.1 计算 [1]。两边的工作范围仍有差异，详见第 2 至 4 节。
+两边均取 ML-DSA-65 的单个成功候选，按活跃签名人数折算每方平均发送量，使用十进制 MB。表中 QTN 修订版对应优化版本，只计绑定、私密判断和释放。Triptych 数值按 ePrint 2026/3084 附录 8.1 计算 [1]。两边的工作范围仍有差异，详见第 2 至 4 节。
 
 | 活跃签名方 | QTN 修订版 | Triptych 推算 | 字节量之比 | 交换调用 / 论文轮数 |
 | --- | --- | --- | --- | --- |
@@ -199,6 +199,6 @@ $$ K⊕E⊕π(D)⊕[M<D]=[v<t]⊕j. \tag{1} $$
 
 [1] F. Li, H. Liu, X. Wang, K. Yang, Y. Yu and W. Zhang. [Triptych: Scalable Threshold ML-DSA with Low Online Communication](https://eprint.iacr.org/2026/3084). IACR ePrint 2026/3084. 依据本地 `misc/2026-3084.pdf`。
 
-[2] QTN [研究稿](paper.zh-CN.md) 第 3 至 12 节及附录 A。[实验说明](README.md)列出范围、运行命令与基线。
+[2] QTN [研究稿](paper.zh-CN.md) 第 3 至 12 节及附录 A。本补篇第 3 节依据基线版本 `6e3e36c81e9b31c042ec6c5751e2d27032a2f99c`，第 5.2 节与第 6 节的修订版依据优化版本 `28841c8c9265b7efd0dd5612210440a63c90996c`。[实验说明](README.md)列出中间版的构造方法与复测命令。
 
 [3] [阶段计数](../../../crates/qtn-mpc/tests/signing_study/traffic.rs)、[剩余电路](../../../crates/qtn-mpc/tests/signing_study/residual.rs)、[对照复算](triptych.py)、[修订版复算](performance.py)与[合成记录](residual.txt)。未运行 Triptych 原实现。

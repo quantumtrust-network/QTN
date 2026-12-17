@@ -2,7 +2,16 @@
 
 [论文中文稿](paper.zh-CN.md) · [论文 PDF](../../../output/pdf/threshold-mldsa65-study.zh-CN.pdf) · [Triptych 补篇](triptych.zh-CN.md) · [补篇 PDF](../../../output/pdf/threshold-mldsa65-triptych.zh-CN.pdf) · [验证记录](validation.txt)
 
-论文第 3 至 9 节以 `6e3e36c81e9b31c042ec6c5751e2d27032a2f99c` 为基线。第 10 至 13 节和补篇第 5 至 7 节给出实现修订、同机对照及独立研究实验。两份排版 PDF 位于工作区 `output/pdf/`，该目录按项目设置忽略。Markdown、原始计数与复算脚本均在本目录。
+## 实验版本
+
+| 版本 | Git 提交（完整 SHA） | 论文与实验记录 |
+| --- | --- | --- |
+| 基线版本 | `6e3e36c81e9b31c042ec6c5751e2d27032a2f99c` | 正文第 3 至 9 节、附录 A 的源码行号、补篇第 3 节及 [before.txt](before.txt) |
+| 优化版本 | `28841c8c9265b7efd0dd5612210440a63c90996c` | 正文第 10 至 13 节及补篇第 5.2、6 节中的修订版、[after.txt](after.txt) 与 [poll.txt](poll.txt) |
+
+优化版本的直接父提交是基线版本。两者的 `Cargo.lock` 与 `.cargo/config.toml` 相同。表格中的“修订版”均指优化版本。[packed.txt](packed.txt) 对应只改编码与 VSS 的中间版，构造方法见下文。补篇第 7 节是隔离实验。
+
+复核时按表中的提交定位实现，后续文档提交不会改变实验版本。[验证记录](validation.txt) 中的 `source_sha256` 由 `scripts/accept_threshold_light.py` 对验收输入计算，可用于核对优化版本。两份排版 PDF 位于工作区 `output/pdf/`，该目录按项目设置忽略。Markdown、原始计数与复算脚本均在本目录。
 
 ## 主要结果
 
@@ -57,7 +66,22 @@ cargo nextest run --locked -p qtn-mpc --test signing_study --run-ignored all \
 cargo check --workspace --all-targets --locked
 ```
 
-为复测全部三个阶段，在三个独立源码快照中使用相同的 [入口](../../../crates/qtn-mpc/tests/signing_study.rs) 与 [测试目录](../../../crates/qtn-mpc/tests/signing_study/)，分别执行上面的 `timing_samples` 命令并使用不同日志路径。基线为上述提交。中间版从修订版取 `qtn-mpc/src/active.rs` 与 `active_signing.rs`，在 `check_batch` 中保留基线的 `secret_shared_modular_interval_lt`、`and_reduce_tree_multi` 和 `popcount_le_public_multi` 三处调用，其他生产代码使用基线。将三个路径按顺序传给 `performance.py`。如果 nextest 的标准输出和错误输出交错，请分别捕获，再把通过行附在计数日志末尾。脚本读取外部时间日志时仍核对存档中的 `residual.txt`。
+### 复测三个阶段
+
+上面的命令用于优化版本。复测全部三个阶段时，在三个独立源码快照中分别运行 `timing_samples`，按下列顺序保存日志。基线提交尚未包含随文实验，三个快照统一使用优化版本的 [测试入口](../../../crates/qtn-mpc/tests/signing_study.rs) 和 [测试目录](../../../crates/qtn-mpc/tests/signing_study/)。
+
+1. **基线版本**使用 `6e3e36c81e9b` 的生产代码，补入上述测试文件，输出 `before.txt`。
+2. **中间版**从基线快照出发，取 `28841c8c9265` 的 `crates/qtn-mpc/src/active.rs` 和 `crates/qtn-mpc/src/active_signing.rs`，在 `check_batch` 中保留基线的 `secret_shared_modular_interval_lt`、`and_reduce_tree_multi` 和 `popcount_le_public_multi` 三处调用，输出 `packed.txt`。
+3. **优化版本**直接使用 `28841c8c9265` 的生产代码及测试文件，输出 `after.txt`。
+
+在优化版本的仓库根目录，用同一临时目录内的三份日志复算对照表。
+
+```sh
+python3 -B docs/research/threshold-mldsa65/performance.py \
+  "$run_dir/before.txt" "$run_dir/packed.txt" "$run_dir/after.txt"
+```
+
+如果 nextest 的标准输出和错误输出交错，请分别捕获，再把通过行附在计数日志末尾。脚本读取外部时间日志时仍核对存档中的 `residual.txt` 与 `poll.txt`。
 
 ### 轮询与准备的受控对照
 
