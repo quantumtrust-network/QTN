@@ -27,6 +27,11 @@ pub trait Scalar: Copy + Default + Eq + Zeroize + Send + 'static {
     fn add(self, b: Self) -> Self;
     fn sub(self, b: Self) -> Self;
     fn mul(self, b: Self) -> Self;
+    /// Horner step at a public node ID. Extension fields can avoid an
+    /// extension-by-extension product without inspecting secret coefficients.
+    fn mul_point(self, id: u32) -> Self {
+        self.mul(Self::at(id))
+    }
     fn sample(rng: &mut ChaCha20Rng) -> Self;
     fn write(self, out: &mut Vec<u8>);
     fn read(bytes: &[u8]) -> Result<Self, String>;
@@ -76,9 +81,14 @@ fn extension_inverse<F: Scalar>(x: F, p: u64, n: usize) -> F {
     pow(acc, p).mul(low)
 }
 
+/// The authenticated packet domain is the codec discriminator. Domain 1
+/// (six big-endian u64s) is retired. Never infer the codec from a row length.
+pub const FQ6_WIRE_DOMAIN: u8 = 4;
+const _: () = assert!(Q_MLDSA < (1 << 23));
+
 impl Scalar for Fq6 {
-    const DOMAIN: u8 = 1;
-    const SIZE: usize = 48;
+    const DOMAIN: u8 = FQ6_WIRE_DOMAIN;
+    const SIZE: usize = 6 * 3;
     fn at(x: u32) -> Self {
         Self::from_base(x as u64)
     }
@@ -91,16 +101,33 @@ impl Scalar for Fq6 {
     fn mul(self, b: Self) -> Self {
         self.mul(b)
     }
+    #[inline]
+    fn mul_point(self, id: u32) -> Self {
+        // Canonical limb times u32 fits in 55 bits, including sparse IDs.
+        Self(self.0.map(|x| (x * u64::from(id)) % Q_MLDSA))
+    }
     fn sample(r: &mut ChaCha20Rng) -> Self {
         Self(std::array::from_fn(|_| r.random_range(0..Q_MLDSA)))
     }
     fn write(self, out: &mut Vec<u8>) {
         for x in self.0 {
-            out.extend(x.to_be_bytes())
+            // Even a noncanonical in-memory value must not truncate to a
+            // valid field element. The reserved encoding q fails decoding.
+            out.extend_from_slice(&x.min(Q_MLDSA).to_be_bytes()[5..]);
         }
     }
     fn read(b: &[u8]) -> Result<Self, String> {
-        Ok(Self(read_limbs(b, Q_MLDSA)?))
+        if b.len() != Self::SIZE {
+            return Err("bad Fq6 length".into());
+        }
+        let limbs = std::array::from_fn(|i| {
+            let j = 3 * i;
+            u64::from(u32::from_be_bytes([0, b[j], b[j + 1], b[j + 2]]))
+        });
+        if limbs.iter().any(|&x| x >= Q_MLDSA) {
+            return Err("noncanonical Fq6 scalar".into());
+        }
+        Ok(Self(limbs))
     }
     fn inv_public(self) -> Self {
         if self.0[1..] == [0; 5] {
@@ -207,10 +234,10 @@ impl Scalar for Binary {
 }
 
 fn evaluate<F: Scalar>(coeff: &[F], id: u32) -> F {
-    coeff
-        .iter()
-        .rev()
-        .fold(F::default(), |v, &c| v.mul(F::at(id)).add(c))
+    let Some((&top, rest)) = coeff.split_last() else {
+        return F::default();
+    };
+    rest.iter().rev().fold(top, |v, &c| v.mul_point(id).add(c))
 }
 fn weight<F: Scalar>(ids: &[u32], id: u32, x: u32) -> F {
     let mut num = F::at(1);
@@ -627,9 +654,17 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
     fn vss<F: Scalar>(&mut self, input: &[F]) -> Result<Zeroizing<Vec<Vec<F>>>, String> {
         let n = self.ids.len();
         let d = self.f + 1;
-        let mut out = vec![Zeroizing::new(Vec::new()); n];
+        if input.is_empty() || input.len() > self.vss_width::<F>() {
+            return Err("invalid VSS input length".into());
+        }
+        let buffers = |columns: usize| {
+            (0..n)
+                .map(|_| Zeroizing::new(Vec::with_capacity(columns * input.len() * F::SIZE)))
+                .collect::<Vec<_>>()
+        };
+        let mut out = buffers(d);
+        let mut mat = Zeroizing::new(vec![F::default(); d * d]);
         for &secret in input {
-            let mut mat = Zeroizing::new(vec![F::default(); d * d]);
             for i in 0..d {
                 for j in i..d {
                     let x = if i + j == 0 {
@@ -647,19 +682,23 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
                 }
             }
         }
+        drop(mat);
         let rows = self.exchange(F::DOMAIN, 5, out)?;
-        let mut checks = vec![Zeroizing::new(Vec::new()); n];
-        let mut shares = Zeroizing::new(vec![Vec::new(); n]);
-        let mut expected = vec![Zeroizing::new(Vec::new()); n];
+        let mut checks = buffers(n);
+        let mut shares = Zeroizing::new(
+            (0..n)
+                .map(|_| Vec::with_capacity(input.len()))
+                .collect::<Vec<_>>(),
+        );
+        let mut coeff = Zeroizing::new(vec![F::default(); d]);
         self.failed = true;
         for (dealer, row) in rows.iter().enumerate() {
             if row.len() != d * input.len() * F::SIZE {
                 return Err("invalid VSS row".into());
             }
             for chunk in row.chunks_exact(d * F::SIZE) {
-                let mut coeff = Zeroizing::new(Vec::new());
-                for c in chunk.chunks_exact(F::SIZE) {
-                    coeff.push(F::read(c)?);
+                for (dst, c) in coeff.iter_mut().zip(chunk.chunks_exact(F::SIZE)) {
+                    *dst = F::read(c)?;
                 }
                 shares[dealer].push(coeff[0]);
                 for (idx, &id) in self.ids.iter().enumerate() {
@@ -667,9 +706,8 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
                 }
             }
         }
-        for (dst, src) in expected.iter_mut().zip(&checks) {
-            dst.extend_from_slice(src);
-        }
+        drop(coeff);
+        let expected = checks.clone();
         self.failed = false;
         let incoming = self.exchange(F::DOMAIN, 6, checks)?;
         if incoming != expected {
@@ -1259,6 +1297,42 @@ mod tests {
         traits::{KeyGen, SerDes},
     };
     use std::sync::mpsc::{channel, Receiver, Sender};
+
+    #[test]
+    fn fq6_wire_is_canonical_and_sparse_points_use_base_field() {
+        let edge = Fq6([0, 1, 255, 256, 65_536, Q_MLDSA - 1]);
+        let mut raw = Vec::new();
+        edge.write(&mut raw);
+        assert_eq!(raw.len(), 18);
+        assert_eq!(&raw[3..12], &[0, 0, 1, 0, 0, 255, 0, 1, 0]);
+        assert_eq!(Fq6::read(&raw).unwrap(), edge);
+        for n in [0, 1, 17, 19, 48] {
+            assert!(Fq6::read(&vec![0; n]).is_err());
+        }
+        for i in 0..6 {
+            for encoded in [Q_MLDSA, 1 << 23, 0xff_ffff] {
+                let mut invalid = raw.clone();
+                invalid[3 * i..3 * i + 3].copy_from_slice(&encoded.to_be_bytes()[5..]);
+                assert!(Fq6::read(&invalid).is_err());
+            }
+            for x in [Q_MLDSA, 1 << 23, 1 << 24, u64::MAX] {
+                let mut bad = edge;
+                bad.0[i] = x;
+                let mut invalid = Vec::new();
+                bad.write(&mut invalid);
+                assert!(Fq6::read(&invalid).is_err());
+            }
+        }
+        let mut rng = ChaCha20Rng::seed_from_u64(12);
+        for id in [0, 1, 101, 65_535, u32::MAX] {
+            let coefficients: [Fq6; 8] = std::array::from_fn(|_| Fq6::sample(&mut rng));
+            let reference = coefficients
+                .iter()
+                .rev()
+                .fold(Fq6::ZERO, |v, &c| v.mul(Fq6::at(id)).add(c));
+            assert_eq!(evaluate(&coefficients, id), reference);
+        }
+    }
 
     #[test]
     fn inverse_handles_extension_elements_and_zero_constant_term() {

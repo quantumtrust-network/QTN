@@ -11,6 +11,8 @@
   - **Public Testnet Launch Gate**: Complete M1–M4 end-to-end (no TEE Profile P1 detour) and pass deterministic Byzantine simulation + live multi-host fault testing before launching the first public multi-host testnet; external cryptographic audit and Track A HSM/CCADB certification gate mainnet launch.
 
 > This RFC describes the original M1–M4 prototype. The [Simplex threshold protocol implementation notes](threshold-protocol-21.md) describe the current execution and release boundaries. The production signing service remains disabled. `qtn-signer --ceremony` runs a one-session authenticated TCP mesh with pinned addresses. `--worker` uses private local pipes and obtains finality from pinned validators. Neither interface is a public HTTP signer. Authenticate the full peer mesh before reserving the ceremony number. Sync the reservation before the first MPC vote.
+>
+> Active MPC uses authenticated domain `4` with canonical 18-byte `Fq6` encoding. Coordinate upgrades across peers, preserve vaults and journals, and close in-flight attempts before preparing new inventory. First-batch masks may be prepared while waiting for finality. Delivery still requires independent finality verification.
 
 ---
 

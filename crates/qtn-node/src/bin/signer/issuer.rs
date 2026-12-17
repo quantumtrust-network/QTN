@@ -3,7 +3,7 @@
 use super::*;
 use qtn_core::{
     signing_batch::{ShareDefense, SignedHeader, SlotLeaf},
-    threshold::{SigningReceipt, Votes},
+    threshold::{Manifest, SigningReceipt, Votes},
     threshold_history::{BroadcastFrame, FraudEvidence, HeaderClaim, HeaderEvidence, ShareCheck},
 };
 use serde_json::Value;
@@ -17,6 +17,50 @@ pub(super) struct Scheduler {
     excluded: BTreeMap<u32, Instant>,
     closing: bool,
     retry: Option<(PathBuf, Instant)>,
+    first_batch: Option<FirstBatch>,
+}
+
+/// Volatile scheduling state, never secret material or authority to sign.
+/// A replacement worker cannot inherit even a locally completed preparation.
+struct FirstBatch {
+    order: (u64, u64),
+    authorization: Id,
+    manifest: Manifest,
+    holders: Vec<(u32, u32)>,
+    ready: bool,
+}
+
+impl FirstBatch {
+    fn same_workers(&self, workers: &Workers, ids: &[u32]) -> bool {
+        self.holders.iter().map(|x| x.0).eq(ids.iter().copied())
+            && self
+                .holders
+                .iter()
+                .all(|&(id, pid)| workers.get(&id).is_some_and(|w| w.child.id() == pid))
+    }
+
+    fn matches(&self, workers: &Workers, order: (u64, u64), plan: &IssuerJob, ids: &[u32]) -> bool {
+        self.order == order
+            && self.authorization == plan.authorization_id
+            && self.manifest == plan.manifest
+            && self.same_workers(workers, ids)
+    }
+}
+
+fn prepared_root(ids: &[u32], replies: Vec<(u32, Reply)>) -> Result<Id, String> {
+    if !replies.iter().map(|r| r.0).eq(ids.iter().copied()) {
+        return Err("missing preparation response".into());
+    }
+    let mut root = None;
+    for (_, reply) in replies {
+        let Reply::Prepared { digest } = reply else {
+            return Err("preparation refused".into());
+        };
+        if *root.get_or_insert(digest) != digest {
+            return Err("preparation mismatch".into());
+        }
+    }
+    root.ok_or_else(|| "empty preparation".into())
 }
 
 fn digest(value: &Value) -> Result<Id, String> {
@@ -89,6 +133,49 @@ pub(super) fn close_quorum(
 }
 
 impl Scheduler {
+    /// Overlap only the first mask generation with L1 finality. No nonce
+    /// consumption, delivery, locking or opening is triggered by HTTP admission.
+    pub(super) fn after_admission(&mut self, workers: &mut Workers) {
+        let Some(first) = self.first_batch.as_mut() else {
+            return;
+        };
+        if first.ready
+            || self.closing
+            || self.current != Some(first.order)
+            || !first.same_workers(workers, &self.selected)
+        {
+            return;
+        }
+        let ids = &self.selected;
+        let job = Job::Prepare {
+            manifest: first.manifest.clone(),
+            batch: 0,
+            participants: ids.clone(),
+        };
+        let mut refused = BTreeSet::new();
+        let result = exchange(workers, ids, &job).and_then(|replies| {
+            record_refusals(ids, &job, &replies, &mut refused);
+            prepared_root(ids, replies)
+        });
+        match result {
+            Ok(_) => first.ready = true,
+            Err(e) => {
+                // Some peers may already have synced Prepare. Never repeat it.
+                // Wait for finalized state before requesting a quorum close.
+                eprintln!("[driver] first batch preparation stopped: {e}");
+                for &id in ids {
+                    if !workers.contains_key(&id) || refused.contains(&id) {
+                        self.excluded
+                            .insert(id, Instant::now() + Duration::from_secs(20));
+                    }
+                }
+                self.first_batch = None;
+                self.closing = true;
+                let _ = exchange(workers, ids, &Job::Discard);
+            }
+        }
+    }
+
     pub(super) fn poll(
         &mut self,
         workers: &mut Workers,
@@ -125,6 +212,7 @@ impl Scheduler {
             let all: Vec<_> = workers.keys().copied().collect();
             let _ = exchange(workers, &all, &Job::Discard);
             self.selected.clear();
+            self.first_batch = None;
             self.closing = false;
             self.current = None;
         }
@@ -233,8 +321,15 @@ impl Scheduler {
         // Never change the MPC group of a live bundle, even after a driver restart.
         // A fresh attempt receives a fresh manifest from the offline scheduler.
         let mut refused = BTreeSet::new();
+        let first = self.first_batch.take().filter(|p| p.ready);
         let action = if self.closing || self.selected.len() != threshold {
             Err("lost volatile issuer state".into())
+        } else if first.as_ref().is_some_and(|p| {
+            !p.matches(workers, (*id, *attempt), &plan, &self.selected)
+                || batch["batch"].as_u64() != Some(0)
+                || batch["lock_hex"].is_string()
+        }) {
+            Err("first batch or live worker set changed".into())
         } else {
             advance(
                 workers,
@@ -244,6 +339,7 @@ impl Scheduler {
                 batch,
                 stage,
                 &self.selected,
+                first.is_some(),
                 &mut refused,
                 outbox,
             )
@@ -289,6 +385,39 @@ impl Scheduler {
                 Action::CloseThresholdAttempt { votes }
             }
         };
+        if let Action::BeginSigningAttempt { manifest, votes } = &action {
+            // Precompute only after every selected worker has independently
+            // authorized this exact assignment. Unpinned fixtures stay cold.
+            if votes.keys().eq(self.selected.iter())
+                && votes.iter().all(|(&node, sig)| {
+                    workers
+                        .get(&node)
+                        .and_then(|w| w.auth.as_ref())
+                        .is_some_and(|pk| {
+                            qtn_core::p2p_node::verify_threshold_vote(
+                                node,
+                                "BeginSigningAttempt",
+                                &plan.authorization_id,
+                                sig,
+                                pk,
+                            )
+                            .is_ok()
+                        })
+                })
+            {
+                self.first_batch = Some(FirstBatch {
+                    order: (*id, *attempt),
+                    authorization: plan.authorization_id,
+                    manifest: manifest.clone(),
+                    holders: self
+                        .selected
+                        .iter()
+                        .map(|&i| (i, workers[&i].child.id()))
+                        .collect(),
+                    ready: false,
+                });
+            }
+        }
         self.current = chosen;
         let bytes = cbor2::to_canonical_vec(&ThresholdCommand {
             call_id: *id,
@@ -623,6 +752,7 @@ fn advance(
     batch: &Value,
     decision: Id,
     ids: &[u32],
+    prepared: bool,
     refused: &mut BTreeSet<u32>,
     outbox: &Path,
 ) -> Result<Action, String> {
@@ -713,11 +843,10 @@ fn advance(
     }
     let index = u32::try_from(batch["batch"].as_u64().unwrap_or(0)).map_err(|e| e.to_string())?;
     let slots = qtn_zk::threshold::batch_slots(slot.tag_byte(), m.width, index)?;
-    // Prepare only once allocation is finalized. Failed preparation can then
-    // be closed on chain without trying the same WAL position again.
-    if !batch.is_null() {
-        let mut root = None;
-        for (_, r) in exchange(
+    // Cold start and every continuation require finalized state. A confirmed
+    // first batch can use exactly one matching live preparation.
+    if !batch.is_null() && !prepared {
+        let replies = exchange(
             workers,
             ids,
             &Job::Prepare {
@@ -725,14 +854,8 @@ fn advance(
                 batch: index,
                 participants: ids.to_vec(),
             },
-        )? {
-            let Reply::Prepared { digest } = r else {
-                return Err("preparation refused".into());
-            };
-            if *root.get_or_insert(digest) != digest {
-                return Err("preparation mismatch".into());
-            }
-        }
+        )?;
+        prepared_root(ids, replies)?;
     }
     if batch.is_null() {
         let votes = collect_votes(exchange(
@@ -999,6 +1122,59 @@ fn scripted_worker(node: u32, mut fault: Option<Reply>) -> DriverWorker {
             let reply = match job {
                 Job::Discard => Reply::Discarded,
                 Job::Prepare { .. } => fault.take().expect("missing prepare failure"),
+                // Synthetic pipe fixtures. Send may run only after a single
+                // Prepare. The scheduler tests never open or release a slot.
+                Job::Signing {
+                    step: Step::Send { .. },
+                    ..
+                } => {
+                    assert!(fault.is_none());
+                    Reply::Outbox {
+                        header: SignedHeader {
+                            sender: node,
+                            commitments: vec![],
+                            ciphertext_root: Id::new([node as u8; 32]),
+                            proof: ByteBuf::new(),
+                            signature: ByteBuf::new(),
+                        },
+                        deliveries: (1..=13)
+                            .map(|receiver| qtn_core::signing_batch::DirectedCiphertext {
+                                receiver,
+                                ciphertext: ByteBuf::new(),
+                                path: vec![],
+                            })
+                            .collect(),
+                    }
+                }
+                Job::Signing {
+                    step: Step::Receive { messages, .. },
+                    ..
+                } => {
+                    assert_eq!(messages.len(), 9);
+                    assert!(messages.iter().all(|(_, d)| d.receiver == node));
+                    Reply::Ready {
+                        node,
+                        ready: qtn_core::threshold::DeliveryReady {
+                            headers: messages
+                                .iter()
+                                .map(|(h, _)| (h.sender, h.ciphertext_root))
+                                .collect(),
+                            signature: ByteBuf::new(),
+                        },
+                    }
+                }
+                Job::Signing {
+                    decision,
+                    step: Step::ApproveLock { ready, .. },
+                    ..
+                } => {
+                    assert_eq!(ready.len(), 9);
+                    Reply::Vote {
+                        node,
+                        digest: decision,
+                        signature: ByteBuf::from(vec![node as u8]),
+                    }
+                }
                 Job::Signing {
                     step: Step::Evaluate,
                     ..
@@ -1073,6 +1249,86 @@ fn scripted_worker(node: u32, mut fault: Option<Reply>) -> DriverWorker {
         requests,
         replies,
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn admitted_inventory_is_one_shot_and_requires_the_same_workers_and_manifest() {
+    let dir = std::env::temp_dir().join(format!(
+        "qtn-warm-{}-{}",
+        std::process::id(),
+        qtn_core::clock::unix_now_ms()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    for call in 1..=4 {
+        let conflict = call == 2;
+        let mut workers: Workers = (1..=13)
+            .map(|id| {
+                let digest = Id::new([if conflict && id == 4 { 6 } else { 5 }; 32]);
+                (id, scripted_worker(id, Some(Reply::Prepared { digest })))
+            })
+            .collect();
+        let mut scheduler = Scheduler::default();
+        let mut plan = fault_plan(BTreeMap::new());
+        let path = dir.join(format!("{call}-0.cbor"));
+        std::fs::write(&path, cbor2::to_canonical_vec(&plan).unwrap()).unwrap();
+        let mut order = json!({
+            "kind":"x509_sign", "key_slot":2, "issuer_threshold":9, "call_id":call,
+            "next_attempt":0, "expires_at_height":100, "attempt_deadline":50,
+        });
+        let poll = |s: &mut Scheduler, w: &mut Workers, o: &Value| {
+            let bytes = s
+                .poll(
+                    w,
+                    std::slice::from_ref(o),
+                    ThresholdKeySlot::Ica,
+                    3,
+                    &dir,
+                    &dir,
+                )
+                .unwrap()
+                .unwrap();
+            qtn_zk::threshold::decode::<ThresholdCommand>(&bytes, worker_rpc::MAX_JOB)
+                .unwrap()
+                .action
+        };
+        assert!(matches!(
+            poll(&mut scheduler, &mut workers, &order),
+            Action::BeginSigningAttempt { .. }
+        ));
+        assert!(!scheduler.first_batch.as_ref().unwrap().ready);
+        if call != 4 {
+            scheduler.after_admission(&mut workers);
+            // A repeated 202 must never request a second Prepare from the pipe.
+            scheduler.after_admission(&mut workers);
+        }
+        assert_eq!(scheduler.closing, conflict);
+        if call == 1 {
+            let first = scheduler.first_batch.as_ref().unwrap();
+            assert!(first.ready);
+            assert!(first.matches(&workers, (call, 0), &plan, &scheduler.selected));
+            assert!(!first.matches(&workers, (call, 1), &plan, &scheduler.selected));
+            plan.manifest.prep_id = Id::new([44; 32]);
+            assert!(!first.matches(&workers, (call, 0), &plan, &scheduler.selected));
+            std::fs::write(&path, cbor2::to_canonical_vec(&plan).unwrap()).unwrap();
+            let lost = scheduler.selected[0];
+            workers.remove(&lost);
+            assert!(!first.same_workers(&workers, &scheduler.selected));
+        }
+        order["next_attempt"] = json!(1);
+        order["signing_batch"] = json!({
+            "bundle_id":plan.manifest.bundle_id, "batch":0, "context_hex":hex::encode([83;32])
+        });
+        let next = poll(&mut scheduler, &mut workers, &order);
+        if call <= 2 {
+            assert!(matches!(next, Action::CloseThresholdAttempt { .. }));
+        } else {
+            // Both an admitted assignment and the cold fallback reach lock.
+            assert!(matches!(next, Action::LockSigningBatch { .. }));
+        }
+        assert!(scheduler.first_batch.is_none());
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[cfg(unix)]

@@ -1,0 +1,22 @@
+# Base 6e3e36c81e9b31c042ec6c5751e2d27032a2f99c, arm64 macOS, Rust 1.99.1.
+# CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p qtn-mpc --test signing_study --run-ignored ignored-only --no-capture -E 'test(/traffic::/)'
+# Counts in bytes, all remote senders combined. No local loopback or transport framing.
+traffic parties=9 phase=prepare rounds=82 payload=455754240 signatures=0 max_sender=50639360
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=113 payload=102705008 signatures=1940544 max_sender=12431216
+traffic parties=9 phase=release rounds=18 payload=4799232 signatures=2910816 max_sender=856672
+traffic parties=11 phase=prepare rounds=93 payload=838247520 signatures=0 max_sender=76204320
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=114 payload=160149820 signatures=2964880 max_sender=15934240
+traffic parties=11 phase=release rounds=18 payload=7443040 signatures=4447320 max_sender=1081040
+test traffic::accepted_slot_traffic ... ok
+traffic parties=9 phase=packed rounds=82 payload=170949600 signatures=0 max_sender=18994400
+traffic parties=9 phase=bind rounds=1 payload=2304 signatures=242568 max_sender=27208
+traffic parties=9 phase=check rounds=113 payload=102705008 signatures=1940544 max_sender=12431216
+traffic parties=9 phase=release rounds=18 payload=4799232 signatures=2910816 max_sender=856672
+traffic parties=11 phase=packed rounds=93 payload=314415420 signatures=0 max_sender=28583220
+traffic parties=11 phase=bind rounds=1 payload=3520 signatures=370610 max_sender=34020
+traffic parties=11 phase=check rounds=114 payload=160149820 signatures=2964880 max_sender=15934240
+traffic parties=11 phase=release rounds=18 payload=7443040 signatures=4447320 max_sender=1081040
+test traffic::compact_preparation_traffic ... ok
+Summary [   7.052s] 2 tests run: 2 passed, 3 skipped

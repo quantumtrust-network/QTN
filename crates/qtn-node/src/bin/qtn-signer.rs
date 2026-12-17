@@ -1721,6 +1721,7 @@ fn run_autonomous_order_driver(
                         return Err("unexpected chain or invalid threshold".into());
                     }
                     if let Some((slot, input)) = &issuer_jobs {
+                        let mut idle = Duration::from_millis(poll_ms.max(100));
                         match issuer.poll(&mut workers, orders, *slot, height, input, &dir) {
                             Ok(Some(bytes)) => {
                                 if !forward_http_once(
@@ -1734,12 +1735,16 @@ fn run_autonomous_order_driver(
                                 .is_ok_and(|(code, _, _, _)| (200..300).contains(&code))
                                 {
                                     eprintln!("[driver] issuer submission unconfirmed");
+                                } else {
+                                    let start = Instant::now();
+                                    issuer.after_admission(&mut workers);
+                                    idle = idle.saturating_sub(start.elapsed());
                                 }
                             }
                             Ok(None) => {}
                             Err(e) => eprintln!("[driver] issuer: {e}"),
                         }
-                        std::thread::sleep(Duration::from_millis(poll_ms.max(100)));
+                        std::thread::sleep(idle);
                         continue;
                     }
                     let current = (v["vetkd_epoch"].as_u64(), v["vetkd_capacity"].as_u64());

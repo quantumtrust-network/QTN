@@ -32,6 +32,8 @@ pub const MAX_SIGNING_THRESHOLD: usize = 15;
 /// Maximum honest-majority MPC fault budget `f` supported by the `GF(2^4)` core (`2f + 1 <= 15`).
 pub const MAX_SIGNING_MPC_DEGREE: usize = 7;
 
+mod signing_intervals;
+
 /// Deterministically permutes `roster` using `session_id` (Fisher-Yates over SHA3-256) so the
 /// active `2f + 1` core subset and `f + 1` dealers rotate across sessions instead of concentrating
 /// privacy risk permanently on the lowest `NodeId`s (`R2-TS-05`).
@@ -4970,6 +4972,43 @@ where
         Ok(Self::xor_packed(&r0, &r12))
     }
 
+    fn tree_inputs(
+        trees: &[PackedShareBits],
+        lhs: &mut Vec<PackedShareBits>,
+        rhs: &mut Vec<PackedShareBits>,
+    ) {
+        for tree in trees {
+            let half = tree.bit_len / 2;
+            if half > 0 {
+                lhs.push(tree.slice(0, half));
+                rhs.push(tree.slice(half, half));
+            }
+        }
+    }
+
+    fn tree_outputs(
+        trees: &mut [PackedShareBits],
+        products: &PackedShareBits,
+        mut offset: usize,
+        is_core: bool,
+    ) {
+        for tree in trees {
+            let half = tree.bit_len / 2;
+            if half == 0 {
+                continue;
+            }
+            let reduced = products.slice(offset, half);
+            offset += half;
+            *tree = if tree.bit_len % 2 == 1 {
+                let rem = tree.slice(2 * half, 1);
+                PackedShareBits::concat(&[&reduced, &rem], is_core)
+            } else {
+                reduced
+            };
+        }
+        debug_assert_eq!(offset, products.bit_len);
+    }
+
     pub fn and_reduce_tree_multi(
         &mut self,
         trees: &[PackedShareBits],
@@ -4979,34 +5018,14 @@ where
         while cur.iter().any(|t| t.bit_len > 1) {
             let mut lhs_parts = Vec::new();
             let mut rhs_parts = Vec::new();
-            for t in &cur {
-                let half = t.bit_len / 2;
-                if half > 0 {
-                    lhs_parts.push(t.slice(0, half));
-                    rhs_parts.push(t.slice(half, half));
-                }
-            }
+            Self::tree_inputs(&cur, &mut lhs_parts, &mut rhs_parts);
             let lhs_refs: Vec<&PackedShareBits> = lhs_parts.iter().collect();
             let rhs_refs: Vec<&PackedShareBits> = rhs_parts.iter().collect();
             let prods = self.and_batch_packed(
                 &PackedShareBits::concat(&lhs_refs, is_core),
                 &PackedShareBits::concat(&rhs_refs, is_core),
             )?;
-            let mut off = 0usize;
-            for t in &mut cur {
-                let half = t.bit_len / 2;
-                if half == 0 {
-                    continue;
-                }
-                let reduced = prods.slice(off, half);
-                off += half;
-                if t.bit_len % 2 == 1 {
-                    let rem = t.slice(2 * half, 1);
-                    *t = PackedShareBits::concat(&[&reduced, &rem], is_core);
-                } else {
-                    *t = reduced;
-                }
-            }
+            Self::tree_outputs(&mut cur, &prods, 0, is_core);
         }
         let refs: Vec<&PackedShareBits> = cur.iter().collect();
         Ok(PackedShareBits::concat(&refs, is_core))
@@ -5016,6 +5035,37 @@ where
         &mut self,
         slots: &[PackedShareBits],
         max_weight: u32,
+    ) -> Result<PackedShareBits, String> {
+        self.popcount_with_trees(slots, max_weight, &mut [])
+    }
+
+    /// The envelope and norm reductions are independent of the hint counter.
+    /// Append their gates to each carry-save layer. All products are still
+    /// recorded on the same multiplication tape before any result is opened.
+    pub fn signing_reductions(
+        &mut self,
+        mut trees: Vec<PackedShareBits>,
+        slots: &[PackedShareBits],
+        max_weight: u32,
+    ) -> Result<(PackedShareBits, PackedShareBits), String> {
+        if slots.is_empty()
+            || trees.len() != 2 * slots.len()
+            || slots.iter().any(|s| s.bit_len != K * 256)
+            || trees
+                .chunks_exact(2)
+                .any(|pair| pair[0].bit_len != K * 256 || pair[1].bit_len != (L + K) * 256)
+        {
+            return Err("invalid signing reduction shape".into());
+        }
+        let hints = self.popcount_with_trees(slots, max_weight, &mut trees)?;
+        Ok((self.and_reduce_tree_multi(&trees)?, hints))
+    }
+
+    fn popcount_with_trees(
+        &mut self,
+        slots: &[PackedShareBits],
+        max_weight: u32,
+        trees: &mut [PackedShareBits],
     ) -> Result<PackedShareBits, String> {
         let num_slots = slots.len();
         if num_slots == 0 {
@@ -5027,8 +5077,7 @@ where
 
         let mut cols: Vec<Vec<PackedShareBits>> = vec![Vec::new(); WIDTH];
         for wire in 0..m_bits {
-            let wire_parts: Vec<PackedShareBits> =
-                slots.iter().map(|s| s.slice(wire, 1)).collect();
+            let wire_parts: Vec<PackedShareBits> = slots.iter().map(|s| s.slice(wire, 1)).collect();
             let wire_refs: Vec<&PackedShareBits> = wire_parts.iter().collect();
             cols[0].push(PackedShareBits::concat(&wire_refs, is_core));
         }
@@ -5050,6 +5099,7 @@ where
                     rhs_vec.push(col[3 * triples + 1].clone());
                 }
             }
+            Self::tree_inputs(trees, &mut lhs_vec, &mut rhs_vec);
             let lhs_refs: Vec<&PackedShareBits> = lhs_vec.iter().collect();
             let rhs_refs: Vec<&PackedShareBits> = rhs_vec.iter().collect();
             let prods = self.and_batch_packed(
@@ -5086,6 +5136,7 @@ where
                     next_cols[bit].push(col[3 * triples].clone());
                 }
             }
+            Self::tree_outputs(trees, &prods, off, is_core);
             cols = next_cols;
         }
 
@@ -8676,6 +8727,93 @@ mod tests {
                 .map(|h| h.join().unwrap())
                 .collect::<Result<Vec<_>, _>>()
         })
+    }
+
+    #[test]
+    fn signing_intervals_match_reference_and_strict_edges() {
+        let mut cases = Vec::new();
+        let q = Q as u32;
+        for bit in 0..23 {
+            let edge = 1 << bit;
+            for x in [edge - 1, edge, edge + 1] {
+                cases.push((x, 0, edge));
+            }
+        }
+        for h in 0..16 {
+            let center = h * 2 * GAMMA2;
+            for radius in [GAMMA2 - BETA, GAMMA1 - BETA] {
+                let shift = mod_q(i64::from(radius - 1 - center)) as u32;
+                for side in [-radius, -radius + 1, radius - 1, radius] {
+                    cases.push((
+                        mod_q(i64::from(center + side)) as u32,
+                        shift,
+                        (2 * radius - 1) as u32,
+                    ));
+                }
+            }
+        }
+        for i in 0..512u32 {
+            cases.push(((i * 16351) % q, i * 7, 512 - i));
+        }
+        cases.extend([
+            (0, 0, 0),
+            (0, 0, q),
+            (q - 1, 1, 1),
+            (q - 1, q - 1, q),
+            (1, 1, 0),
+        ]);
+        let n = cases.len();
+        let expected: Vec<u8> = cases
+            .iter()
+            .map(|&(x, d, b)| u8::from((x + d) % q < b))
+            .collect();
+        let outputs = run_in_memory_3_party_circuit(false, |eng| {
+            let input: Vec<_> = (0..24)
+                .map(|j| PackedShareBits::from_local_bits(n, true, |i| cases[i].0 >> j & 1 != 0))
+                .collect();
+            let dealt = eng.deal_core_bit_planes(
+                (eng.my_idx < eng.num_dealers).then_some(input.as_slice()),
+                24,
+                n,
+            )?;
+            let d: Vec<_> = cases.iter().map(|c| c.1).collect();
+            let b: Vec<_> = cases.iter().map(|c| c.2).collect();
+            let old = eng.secret_shared_modular_interval_lt(&dealt[0], &d, &b)?;
+            let new = eng.signing_interval_lt(&dealt[0], &d, &b)?;
+            let both = PackedShareBits::concat(&[&old, &new], eng.is_core());
+            eng.authenticate_and_open_bits_with_spdz_mac([76; 32], 1, &both, false)
+        })
+        .unwrap();
+        for bits in outputs {
+            assert_eq!(bits[..n], expected);
+            assert_eq!(bits[n..], expected);
+        }
+    }
+
+    #[test]
+    fn signing_reductions_preserve_envelope_norm_and_hint_limit() {
+        let outputs = run_in_memory_3_party_circuit(false, |eng| {
+            let mut trees = Vec::new();
+            let mut slots = Vec::new();
+            for (s, weight) in [0, 55, 56, K * 256].into_iter().enumerate() {
+                trees.push(PackedShareBits::from_local_bits(K * 256, true, |i| {
+                    s != 1 || i != 1535
+                }));
+                trees.push(PackedShareBits::from_local_bits((K + L) * 256, true, |i| {
+                    s != 2 || i != 2815
+                }));
+                slots.push(PackedShareBits::from_local_bits(K * 256, true, |i| {
+                    i < weight
+                }));
+            }
+            let (t, h) = eng.signing_reductions(trees, &slots, OMEGA as u32)?;
+            let results = PackedShareBits::concat(&[&t, &h], eng.is_core());
+            eng.authenticate_and_open_bits_with_spdz_mac([77; 32], 2, &results, false)
+        })
+        .unwrap();
+        for bits in outputs {
+            assert_eq!(bits, [1, 1, 0, 1, 1, 0, 1, 1, 1, 1, 0, 0]);
+        }
     }
 
     #[test]

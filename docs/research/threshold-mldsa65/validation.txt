@@ -1,0 +1,118 @@
+# CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p qtn-core -p qtn-node -p qtn-mpc -p qtn-zk --lib --bin qtn-signer --no-capture -E 'test(/signing_intervals_match|signing_reductions_preserve|ts01_malicious_core|active::tests::|esc_dabits_achieves|issuer::|sealed_slots_and_individual_complaints|duplex_mesh_ratchets|missing_online_holder|test_s01_default_ica|fresh_reports_require|active::signing::|active::ceremony::tests::(packed_nonce|signed_plan)|ring::tests::(decompose_matches|power2round_matches|make_hint_lets|sample_in_ball_has|encodings_follow|mu_and_challenge|mu_rejects|ntt_roundtrips)|both_issuer_tests_preflight|only_one_batch_can_lock|release_needs_unanimous|signed_genesis_and_rotation_require|rotation_requires_active_quorum|sparse_spending_and_retirement|consumed_nonce_frame_is_exact|scoped_wal_requires|durable_reservation_cannot|signer_vault_survives_faulty|signer_vault_refuses_overwrite|large_node_id_and_batched_confirm|local_tbs_reconstruction|signing_head_survives|disconnected_holders_do_not|framed_issuer_recovers|rotating_live_holders|prepare_refusal_only|issuer_falls_back|headers_tail_and_slot_domains/)'
+PASS [   0.019s] qtn-core bitsliced_mpc::tests::signing_intervals_match_reference_and_strict_edges
+PASS [   0.016s] qtn-core bitsliced_mpc::tests::signing_reductions_preserve_envelope_norm_and_hint_limit
+PASS [   0.011s] qtn-core bitsliced_mpc::tests::ts01_malicious_core_party_consistent_wire_modification_aborts_before_open
+PASS [   0.027s] qtn-core ring::tests::decompose_matches_fips204_definition_for_every_residue
+PASS [   0.011s] qtn-core ring::tests::encodings_follow_fips204_byte_layouts
+PASS [   0.013s] qtn-core ring::tests::make_hint_lets_use_hint_recover_the_shifted_high_bits
+PASS [   0.011s] qtn-core ring::tests::mu_and_challenge_are_bound_to_key_context_and_commitment
+PASS [   0.010s] qtn-core ring::tests::mu_rejects_oversized_context
+PASS [   0.010s] qtn-core ring::tests::ntt_roundtrips_and_matches_schoolbook_negacyclic_product
+PASS [   0.027s] qtn-core ring::tests::power2round_matches_fips204_definition_for_every_residue
+PASS [   0.011s] qtn-core ring::tests::sample_in_ball_has_exact_weight_unit_coefficients_and_small_products
+PASS [   0.011s] qtn-core signing_batch::both_issuer_tests_preflight_before_nonce_consumption
+PASS [   0.395s] qtn-core threshold::tests::only_one_batch_can_lock_and_every_ready_row_must_cover_the_same_headers
+PASS [   0.090s] qtn-core threshold::tests::release_needs_unanimous_open_and_threshold_ack_at_deadline
+PASS [   0.067s] qtn-core threshold::tests::rotation_requires_active_quorum_complete_target_and_fresh_sequence
+PASS [   0.311s] qtn-core threshold::tests::signed_genesis_and_rotation_require_dedicated_test_and_frozen_roster
+PASS [   0.016s] qtn-core threshold::tests::sparse_spending_and_retirement_survive_canonical_cbor
+PASS [   0.066s] qtn-mpc active::ceremony::tests::packed_nonce_matches_direct_high_bits_and_fragmented_rows
+PASS [   0.015s] qtn-mpc active::ceremony::tests::signed_plan_bounds_prover_concurrency
+PASS [   0.014s] qtn-mpc active::signing::accounting_covers_all_three_comparisons_and_rejected_candidates
+PASS [   0.015s] qtn-mpc active::signing::extraction_clears_live_inventory_storage
+PASS [   0.641s] qtn-mpc active::signing::full_slot_over_nine_signed_links_checks_and_releases_one_winner
+PASS [   0.028s] qtn-mpc active::signing::high_bits_correction_matches_every_fips_residue
+PASS [   0.610s] qtn-mpc active::signing::poisoned_signing_inputs_abort_without_open_winner
+PASS [   0.014s] qtn-mpc active::signing::release_mismatch_poisons_before_permit_or_io
+PASS [   0.012s] qtn-mpc active::tests::fq6_wire_is_canonical_and_sparse_points_use_base_field
+PASS [   0.018s] qtn-mpc active::tests::inverse_handles_extension_elements_and_zero_constant_term
+PASS [   0.035s] qtn-mpc active::tests::isolated_actors_vss_sacrifice_and_mac_abort
+PASS [   0.033s] qtn-mpc active::tests::no_nearest_codeword_or_authenticated_bad_product
+PASS [   0.011s] qtn-mpc active::tests::zero_has_no_inverse
+PASS [   0.123s] qtn-mpc dabit_esc::tests::esc_dabits_achieves_4x_triple_budget_and_cross_domain_agreement_over_aead_links
+PASS [   0.034s] qtn-node authorization::fresh_reports_require_independent_valid_signatures_and_certified_tip
+PASS [   0.016s] qtn-node ceremony_net::tests::duplex_mesh_ratchets_before_reusing_round_one
+PASS [  10.025s] qtn-node ceremony_net::tests::missing_online_holder_returns_before_the_driver_deadline
+PASS [   0.039s] qtn-node ceremony_net::tests::test_s01_default_ica_and_root_presig_plan_validation
+PASS [   2.544s] qtn-node local_tbs::tests::local_tbs_reconstruction_enforces_simplex_finality_dacme_caa_and_blocks_blind_signing
+PASS [   0.024s] qtn-node signer_vault::material::sealed_slots_and_individual_complaints_survive_only_their_windows
+PASS [   0.013s] qtn-node signer_vault::tests::consumed_nonce_frame_is_exact_128_bytes_and_roundtrips
+PASS [   0.014s] qtn-node signer_vault::tests::durable_reservation_cannot_resume_after_open
+PASS [   0.013s] qtn-node signer_vault::tests::scoped_wal_requires_monotone_batches_and_burns_in_flight_on_recovery
+PASS [   0.014s] qtn-node signer_vault::tests::signer_vault_refuses_overwrite_supports_independent_sub_slots_and_handles_write_faults_without_panic
+PASS [   0.015s] qtn-node signer_vault::tests::signer_vault_survives_faulty_torn_writes_and_crash_recovery_with_zero_nonce_reuse
+PASS [   0.019s] qtn-node signer_vault::tests::test_s03_s06_large_node_id_and_batched_confirm_headers
+PASS [   0.013s] qtn-node worker_rpc::signing_head_survives_pin_only_within_the_same_fresh_window
+PASS [   0.300s] qtn-node::bin/qtn-signer issuer::admitted_inventory_is_one_shot_and_requires_the_same_workers_and_manifest
+PASS [  19.348s] qtn-node::bin/qtn-signer issuer::carry_alarm_exonerates_eight_and_only_reports_a_signed_contradiction
+PASS [   0.012s] qtn-node::bin/qtn-signer issuer::disconnected_holders_do_not_block_close_or_replacement
+PASS [   0.263s] qtn-node::bin/qtn-signer issuer::framed_issuer_recovers_after_one_to_three_selected_pipes_exit
+PASS [   0.012s] qtn-node::bin/qtn-signer issuer::issuer_attempt_and_vote_agreement
+PASS [   0.041s] qtn-node::bin/qtn-signer issuer::issuer_falls_back_to_earliest_cooling_holder_when_spares_are_unavailable
+PASS [   0.098s] qtn-node::bin/qtn-signer issuer::prepare_refusal_only_excludes_missing_listener
+PASS [   0.010s] qtn-node::bin/qtn-signer issuer::rotating_live_holders_and_peer_report_quorum
+PASS [   0.023s] qtn-zk threshold::tests::headers_tail_and_slot_domains
+Summary [  35.584s] 53 tests run: 53 passed, 264 skipped
+
+# CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p qtn-mpc --test signing_study --run-ignored ignored-only --no-capture -E 'test(/first_winner_across_waves|accepted_slot_traffic|one_slot_preparation|default_batch_preparation/)'
+PASS [   2.347s] qtn-mpc::signing_study default_batch_preparation
+PASS [   0.208s] qtn-mpc::signing_study one_slot_preparation
+PASS [   1.483s] qtn-mpc::signing_study traffic::accepted_slot_traffic
+differential width=1 first=None
+differential width=2 first=Some(1)
+differential width=4 first=None
+differential width=4 first=Some(2)
+differential width=8 first=Some(5)
+differential width=16 first=Some(2)
+PASS [   2.199s] qtn-mpc::signing_study traffic::first_winner_across_waves_and_all_rejected
+Summary [   6.237s] 4 tests run: 4 passed, 5 skipped
+
+# CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p qtn-mpc --test signing_study --run-ignored all --no-capture -E 'test(/timing_samples|residual::|public_intervals|scalar_calibration/)'
+PASS [   0.444s] qtn-mpc::signing_study public_intervals
+PASS [   0.389s] qtn-mpc::signing_study residual::authenticated_residual
+PASS [   0.127s] qtn-mpc::signing_study residual::masked_nine_bit_comparison_matches_strict_norms
+PASS [   2.496s] qtn-mpc::signing_study scalar_calibration
+PASS [  14.243s] qtn-mpc::signing_study traffic::timing_samples
+Summary [  17.699s] 5 tests run: 5 passed, 3 skipped
+
+# CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p qtn-mpc -p qtn-node --lib --no-capture -E 'test(/fq6_wire_is_canonical|duplex_mesh_ratchets|full_slot_over_nine|poisoned_signing_inputs|release_mismatch_poisons|esc_dabits_achieves|extraction_clears_live/)'
+PASS [   0.015s] qtn-mpc active::signing::extraction_clears_live_inventory_storage
+PASS [   0.784s] qtn-mpc active::signing::full_slot_over_nine_signed_links_checks_and_releases_one_winner
+PASS [   0.880s] qtn-mpc active::signing::poisoned_signing_inputs_abort_without_open_winner
+PASS [   0.016s] qtn-mpc active::signing::release_mismatch_poisons_before_permit_or_io
+PASS [   0.017s] qtn-mpc active::tests::fq6_wire_is_canonical_and_sparse_points_use_base_field
+PASS [   0.133s] qtn-mpc dabit_esc::tests::esc_dabits_achieves_4x_triple_budget_and_cross_domain_agreement_over_aead_links
+PASS [   0.018s] qtn-node ceremony_net::tests::duplex_mesh_ratchets_before_reusing_round_one
+Summary [   1.865s] 7 tests run: 7 passed, 107 skipped
+
+# CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p qtn-mpc --test signing_study --run-ignored ignored-only --no-capture -E 'test(controlled_poll_interval)'
+PASS [  21.911s] qtn-mpc::signing_study controlled_poll_interval
+Summary [  21.912s] 1 test run: 1 passed, 9 skipped
+
+# CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo check --workspace --all-targets --locked
+Finished `dev` profile [unoptimized + debuginfo] target(s) in 40.93s
+
+# python3 -B scripts/test_accept_threshold_light.py
+.............
+----------------------------------------------------------------------
+Ran 13 tests in 1.444s
+
+OK
+
+# CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=1 TOKIO_WORKER_THREADS=2 python3 -B scripts/accept_threshold_light.py
+# First run at the prior development limit: build stopped at 1059 MiB > 1050 MiB.
+# New development build budget 2000 MiB. Runtime case limit unchanged.
+source_sha256 3068f8f60d4ad4c23fbcc581c712723fcae4c49e8c9a07c2f6cb262dae6d45c9
+build passed elapsed_seconds 157.73 peak_sampled_mib 1011 limit_mib 2000
+parameters passed elapsed_seconds 0.18 peak_sampled_mib 1 limit_mib 768
+sign passed elapsed_seconds 5.9 peak_sampled_mib 20 limit_mib 768
+pair passed elapsed_seconds 0.18 peak_sampled_mib 1 limit_mib 768
+network passed elapsed_seconds 0.37 peak_sampled_mib 39 limit_mib 768
+recovery passed elapsed_seconds 0.54 peak_sampled_mib 72 limit_mib 768
+vetkd passed elapsed_seconds 16.22 peak_sampled_mib 686 limit_mib 768
+Full acceptance excluded:
+- full distributed ICA / root / vetKD DKG and binding proofs
+- 16-slot distributed inventory, signing proofs and live threshold issuance
+- live Simplex engines, QMDB proofs and worker-driven order delivery
+- all-target release test suite
+- physical multi-host, load and fault-injection acceptance

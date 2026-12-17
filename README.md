@@ -59,7 +59,7 @@ This demo trusts the simulator you started. For a remote network, obtain the con
 ## How the multi-host network works
 
 1. **Validators authorize an order.** A gateway forwards a signed request. In the reference configuration, 43 of 64 validators must agree to finalize a block under Simplex consensus.
-2. **Key holders sign or derive.** Each holder checks the finalized authorization. The root CA requires 11 of 16 holders. The issuing CA and key derivation service each require 9 of 13. [Threshold signing](docs/threshold-mldsa65.md) produces a standard ML-DSA-65 signature.
+2. **Key holders sign or derive.** Each holder checks the finalized authorization. The root CA requires 11 of 16 holders. The issuing CA and key derivation service each require 9 of 13. [Threshold signing](docs/threshold-mldsa65.md) produces a standard ML-DSA-65 signature. The [implementation study](docs/research/threshold-mldsa65/README.md) covers costs and protocol assumptions.
 3. **Clients verify the result.** The ledger records the outcome. A client can check a receipt and its proof against a trusted network key. For certificates, the client also checks current revocation status.
 
 Operators stake QTN to secure the network. Users burn QTN to mint Gas, which pays for services. Gas can be transferred once and cannot be redeemed for QTN.

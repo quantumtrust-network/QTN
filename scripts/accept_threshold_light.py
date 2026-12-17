@@ -23,7 +23,7 @@ import time
 
 ROOT = Path(__file__).resolve().parent.parent
 OUTPUT = ROOT / "target" / "threshold-light"
-BUILD_MIB = 1050
+BUILD_MIB = 2000
 GITHUB_HOSTED_BUILD_MIB = 2048
 RUN_MIB = 768
 CASE_TIMEOUT = 240

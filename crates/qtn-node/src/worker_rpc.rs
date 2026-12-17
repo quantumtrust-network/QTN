@@ -2364,9 +2364,16 @@ impl WorkerNetwork {
             proving_parallelism: 1,
         };
         let network = Network { plan, peers };
+        // Bind the codec before opening the mesh, including speculative
+        // first-batch preparation. No fallback to a different wire format.
         let digest = hash(
             "Inventory",
-            &(Id::new(network.validate(&v.data)?), m, batch),
+            &(
+                qtn_mpc::active::FQ6_WIRE_DOMAIN,
+                Id::new(network.validate(&v.data)?),
+                m,
+                batch,
+            ),
         )?;
         Ok((network, digest))
     }

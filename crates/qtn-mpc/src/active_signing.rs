@@ -3,10 +3,8 @@
 //! Bridges [`LocalMpcParticipant`] (`Auth<Fq6>` over `Commonware` signed/AEAD links) directly onto
 //! [`qtn_core::bitsliced_mpc::MaliciousBitslicedMpcEngine`] (128-way bit-sliced `DN07` PRSS +
 //! Pre-Open `BGIN19` `dZK` + `KOS19` cross-domain parity check + `GF(2^128)` SPDZ MAC):
-//! - Eliminates pre-allocated `AuthenticatedTriple<Binary>` (`~505k`/slot) and `DaBit<Fq6>`
-//!   (`~100k`/slot) queues (`< 2 MB` RAM per worker vs `125–247 MB`),
-//! - Compresses online `check_batch` and offline `offline_high_bits` from `555+` sequential
-//!   bit-ripple rounds to `~30` batched rounds while enforcing `<= 256 KiB` packet bounds.
+//! - Generates Boolean material on demand without pre-allocated binary triples or daBits.
+//! - Batches authenticated field openings within the 256 KiB payload limit.
 
 use super::*;
 use qtn_core::{
@@ -30,8 +28,9 @@ type Word = Auth<Fq6>;
 const KOS_ROWS: usize = 128;
 
 /// Structured telemetry for online active-secure threshold signing (`S05`):
-/// tracks online wire bytes sent/received, interactive rounds, batch preparation and check times,
-/// evaluated micro-batches, and first accepted slot position.
+/// Byte and round counters cover the bit-sliced callbacks, including local rows.
+/// They exclude separate field exchanges, inventory generation, binding and release.
+/// Preparation time here measures local work inside `check_batch`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OnlineSignTelemetry {
     pub bytes_sent: u64,
@@ -56,7 +55,7 @@ pub fn last_online_sign_telemetry() -> Option<OnlineSignTelemetry> {
         .clone()
 }
 const KOS_CARRY_BITS: usize = 22;
-const FQ6_OPEN_CHUNK: usize = 4_096; // 4,096 * 48 B = 196.6 KiB < 256 KiB transport packet cap
+const FQ6_OPEN_CHUNK: usize = (256 * 1024) / Fq6::SIZE;
 
 /// Preprocessing resource plan for a multi-slot signing batch (`TS-03`).
 ///
@@ -185,7 +184,13 @@ impl Inventory {
             self.masks
                 .try_reserve_exact(masks)
                 .map_err(|_| "mask capacity")?;
-            let chunk_cap = p.vss_width::<Fq6>().clamp(1, 512);
+            // Each pair of sacrificed triples consumes two VSS columns.
+            // Align replenishment with two full product batches. A final
+            // partial batch is never padded or reused.
+            let chunk_cap = (p.vss_width::<Fq6>() / 2) * 2;
+            if chunk_cap == 0 {
+                return Err("insufficient VSS frame capacity".into());
+            }
             for start in (0..masks).step_by(chunk_cap) {
                 let values = p.random_shares::<Fq6>((masks - start).min(chunk_cap))?;
                 let products = p.raw_products(&Zeroizing::new(
@@ -284,7 +289,7 @@ impl Prepared {
     }
 }
 
-/// Bridges `words_fq` (`N <= 5,632` degree-`<= f` `F_q` shares at `x_p = p.ids[idx]`) into
+/// Bridges `words_fq` (`N <= 11,264` degree-`<= f` `F_q` shares at `x_p = p.ids[idx]`) into
 /// maliciously verified 23-bit dealer Boolean bit-planes + public mod-`Q` offsets `\Delta_j`
 /// using `RS[2f + 1, f + 1]` degree-`f` / Schwartz-Zippel Booleanity checks and a 128-row `KOS19`
 /// wraparound-free integer carry-mask parity check (`0` `Fq6` multiplications, `2^-128` cross-domain
@@ -943,7 +948,7 @@ pub fn check_batch<T: MpcTransport>(
             drop(chk_parts);
 
             let all_lt =
-                engine.secret_shared_modular_interval_lt(&chk_planes, &chk_shifts, &chk_bounds)?;
+                engine.signing_interval_lt(&chk_planes, &chk_shifts, &chk_bounds)?;
             let per_slot_stride = K * 256 + L * 256 + K * 256 + K * 256;
 
             let mut tree_vecs: Vec<PackedShareBits> = Vec::with_capacity(2 * batch_slots);
@@ -961,8 +966,8 @@ pub fn check_batch<T: MpcTransport>(
                 diff_vecs.push(engine.not_packed(&h_same_slice));
                 ct0_oks.push(vec_inf_norm(&slot_ct0s[s]) < GAMMA2);
             }
-            let tree_outs = engine.and_reduce_tree_multi(&tree_vecs)?;
-            let hint_outs = engine.popcount_le_public_multi(&diff_vecs, OMEGA as u32)?;
+            let (tree_outs, hint_outs) =
+                engine.signing_reductions(tree_vecs, &diff_vecs, OMEGA as u32)?;
 
             let zr0_parts: Vec<PackedShareBits> = (0..batch_slots)
                 .map(|rel| tree_outs.slice(2 * rel + 1, 1))

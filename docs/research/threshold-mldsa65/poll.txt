@@ -1,0 +1,27 @@
+# CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p qtn-mpc --test signing_study --run-ignored ignored-only --no-capture -E 'test(controlled_poll_interval)'
+# Controlled one-second polling interval and fresh four-slot in-memory preparation.
+prepare parties=9 slots=4 rounds=110 bytes_per_party=75951840 elapsed_us=804918
+poll trial=1 parties=9 early=false interval_ms=1000 prep_us=810235 elapsed_us=1815260
+prepare parties=9 slots=4 rounds=110 bytes_per_party=75951840 elapsed_us=785949
+poll trial=1 parties=9 early=true interval_ms=1000 prep_us=789500 elapsed_us=1006086
+prepare parties=11 slots=4 rounds=127 bytes_per_party=114295860 elapsed_us=1532761
+poll trial=1 parties=11 early=false interval_ms=1000 prep_us=1538955 elapsed_us=2543285
+prepare parties=11 slots=4 rounds=127 bytes_per_party=114295860 elapsed_us=1549105
+poll trial=1 parties=11 early=true interval_ms=1000 prep_us=1553455 elapsed_us=1553455
+prepare parties=9 slots=4 rounds=110 bytes_per_party=75951840 elapsed_us=772116
+poll trial=2 parties=9 early=true interval_ms=1000 prep_us=775648 elapsed_us=1005035
+prepare parties=9 slots=4 rounds=110 bytes_per_party=75951840 elapsed_us=788219
+poll trial=2 parties=9 early=false interval_ms=1000 prep_us=795617 elapsed_us=1799989
+prepare parties=11 slots=4 rounds=127 bytes_per_party=114295860 elapsed_us=1529417
+poll trial=2 parties=11 early=true interval_ms=1000 prep_us=1533758 elapsed_us=1533758
+prepare parties=11 slots=4 rounds=127 bytes_per_party=114295860 elapsed_us=2627893
+poll trial=2 parties=11 early=false interval_ms=1000 prep_us=2633986 elapsed_us=3645686
+prepare parties=9 slots=4 rounds=110 bytes_per_party=75951840 elapsed_us=848645
+poll trial=3 parties=9 early=false interval_ms=1000 prep_us=856352 elapsed_us=1863580
+prepare parties=9 slots=4 rounds=110 bytes_per_party=75951840 elapsed_us=818172
+poll trial=3 parties=9 early=true interval_ms=1000 prep_us=821731 elapsed_us=1000413
+prepare parties=11 slots=4 rounds=127 bytes_per_party=114295860 elapsed_us=1563078
+poll trial=3 parties=11 early=false interval_ms=1000 prep_us=1575498 elapsed_us=2580594
+prepare parties=11 slots=4 rounds=127 bytes_per_party=114295860 elapsed_us=1544433
+poll trial=3 parties=11 early=true interval_ms=1000 prep_us=1548786 elapsed_us=1548786
+test controlled_poll_interval ... ok

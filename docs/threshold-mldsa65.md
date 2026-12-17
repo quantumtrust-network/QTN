@@ -77,19 +77,16 @@ flowchart LR
 
 ### Step 1: Dealerless Key Generation (`DKG`)
 
-No "trusted dealer" ever creates the CA key and hands out pieces. During committee initialization:
+The committee jointly samples short secrets inside MPC. `ceremony::short` accepts four-bit draws from 0 through 8 and subtracts 4. With independent uniform bits and correct execution, each combined secret coefficient is uniform in $[-4,4]$. Individual field shares can be much larger.
 
-- Each member samples its own short lattice polynomial contribution and commits to it using `Poseidon2` over the 31-bit `KoalaBear` field (`DkgBind` STARK circuit in `crates/qtn-zk`).
-- Members exchange encrypted sub-shares over mutually authenticated post-quantum channels (`1-RTT` `FIPS 203 ML-KEM-768` + `FIPS 204 ML-DSA-65` + `ChaCha20-Poly1305`) and verify that every contributor's secret coefficients obey the exact FIPS 204 norm bound ($\eta = 4$).
-- The committee publishes the combined `1,952-byte` `ML-DSA-65` public key `pk = (rho, t_1)` while the secret vectors $(s_1, s_2)$ remain permanently fragmented inside each signer's encrypted vault.
+The committee opens the public vector $T=As_1+s_2$ and encodes the 1,952-byte public key $(\rho,t_1)$. `DkgBind` binds share commitments to masked folded values. Each worker holds its own local material.
 
 ### Step 2: Offline 16-Slot Bundle Pre-Computation ("Pre-Baking the Masks")
 
-Waiting for 4–5 network round-trips every time rejection sampling fails would make WAN signing sluggish. Instead, signers do the heavy lifting **offline in the background** before any user asks for a signature:
+Signers can jointly prepare bundles of 16 candidate nonces before an order arrives (`SLOTS = 16`, indices `0..15`).
 
-- Signers jointly pre-compute **bundles of 16 nonce slots** (`SLOTS = 16`, zero-based indices `0..15`).
-- Each slot contains secret-shared, MAC-authenticated masks $y_m$ sampled uniformly across the exact 20-bit FIPS 204 interval $[-\gamma_1 + 1, \gamma_1]$, along with pre-computed high/low rounding helpers for $w = A \cdot y$.
-- Crucially, QuantumTrust applies **zero biased pre-filtering** on $w_0$ during preprocessing so the resulting signature distribution remains statistically faithful to FIPS 204.
+- Workers combine nonce contributions modulo $2^{20}$, shift into $[1-\gamma_1,\gamma_1]$ and record the high bits of $w=Ay$ while keeping $y$ secret-shared.
+- Under honest execution, one independent uniform summand suffices for uniformity. Preprocessing does not filter on $w_0$. The signature distribution under selective abort still needs separate analysis.
 - Because each individual slot passes with ~19.6% probability, having 16 independent candidates boosts the **single-bundle rejection-sampling hit rate to ~97%** ($1 - (1 - 0.196)^{16} \approx 96.9\%$). Note that ~97% measures the mathematical acceptance rate of a 16-slot bundle — end-to-end WAN signing latency also includes the online active-MPC micro-batch conversion (`check_batch`) and finality settlement.
 
 ### Step 3: Crash-Safe WAL Tombstones (Defeating Trap 2)
@@ -157,6 +154,10 @@ It doesn't need to — because QuantumTrust stratifies workloads across two comp
 | **WAL Replay Protection** | `128-byte` fixed-frame `fsync` journal | Appended & synced before share release; retires incomplete slots on crash recovery |
 | **STARK field and hash** | Quintic `KoalaBear` and `Poseidon2` | [Measurements](threshold-protocol-21.md#measurements-and-limits) separate dispute proving from ordinary delivery |
 
+**Local measurements.** Input masks are separate from the 16 candidate nonces. Once allocation votes are verified and submission is admitted, the driver can prepare first-batch masks while awaiting finality. Workers still verify finality before delivery. The internal `Fq6` encoding changed from 48 to 18 bytes. Upgrade all peers in a ceremony together as described in the [protocol guide](threshold-protocol-21.md).
+
+On in-process channels, median four-slot input preparation (three trials each) fell from 3.517 s to 0.785 s with nine participants and from 6.670 s to 1.579 s with eleven. Binding, checking and releasing one successful candidate took 119 exchanges. These measurements exclude the WAN, real vaults and ledger. The [study and reproduction package](research/threshold-mldsa65/README.md) also compare Triptych and discuss security assumptions.
+
 ---
 
 ## 7. Try It Locally & Explore the Code
@@ -165,13 +166,13 @@ You can run an isolated in-process active-MPC `ML-DSA-65` self-test (dealerless 
 
 ```bash
 # 1. Run the standalone 3-of-5 active-MPC ML-DSA-65 ceremony self-test
-cargo run --release -p qtn-node --bin qtn-signer -- --mpc-self-test
+CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo run --locked --profile ci -p qtn-node --features simulation --bin qtn-signer -- --mpc-self-test
 
-# 2. Run the lightweight multi-process threshold & ledger acceptance suite (16 GB RAM safe)
+# 2. Run the bounded local threshold and ledger checks
 python3 -B scripts/accept_threshold_light.py
 
 # 3. Query a threshold order or receipt proof on a running multi-node gateway
-cargo run --release -p qtn-cli -- threshold status --call-id 1 --url http://127.0.0.1:18880
+CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo run --locked --profile ci -p qtn-cli -- threshold status --call-id 1 --url http://127.0.0.1:18880
 ```
 
 ### Codebase Map

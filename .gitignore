@@ -17,6 +17,8 @@ node_modules/
 dist/
 build/
 misc/
+output/
+tmp/
 .next/
 .vite/
 .turbo/

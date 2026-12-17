@@ -1,0 +1,85 @@
+# QTN signing study | base 6e3e36c81e9b31c042ec6c5751e2d27032a2f99c
+# macOS 27.3 arm64 | rustc 1.99.1 | test profile | 2 build jobs | 2 Rayon threads
+# Filtered nextest output. Aggregate statistics only.
+# Initial regression run
+PASS [   0.057s] qtn-core ring::tests::decompose_matches_fips204_definition_for_every_residue
+PASS [   0.014s] qtn-core ring::tests::encodings_follow_fips204_byte_layouts
+PASS [   0.012s] qtn-core ring::tests::make_hint_lets_use_hint_recover_the_shifted_high_bits
+PASS [   0.011s] qtn-core ring::tests::mu_and_challenge_are_bound_to_key_context_and_commitment
+PASS [   0.011s] qtn-core ring::tests::mu_rejects_oversized_context
+PASS [   0.012s] qtn-core ring::tests::ntt_roundtrips_and_matches_schoolbook_negacyclic_product
+PASS [   0.030s] qtn-core ring::tests::power2round_matches_fips204_definition_for_every_residue
+PASS [   0.009s] qtn-core ring::tests::sample_in_ball_has_exact_weight_unit_coefficients_and_small_products
+PASS [   0.010s] qtn-core signing_batch::both_issuer_tests_preflight_before_nonce_consumption
+PASS [   0.493s] qtn-core threshold::tests::only_one_batch_can_lock_and_every_ready_row_must_cover_the_same_headers
+PASS [   0.151s] qtn-core threshold::tests::release_needs_unanimous_open_and_threshold_ack_at_deadline
+PASS [   0.130s] qtn-core threshold::tests::rotation_requires_active_quorum_complete_target_and_fresh_sequence
+PASS [   0.461s] qtn-core threshold::tests::signed_genesis_and_rotation_require_dedicated_test_and_frozen_roster
+PASS [   0.022s] qtn-core threshold::tests::sparse_spending_and_retirement_survive_canonical_cbor
+PASS [   0.173s] qtn-mpc active::ceremony::tests::packed_nonce_matches_direct_high_bits_and_fragmented_rows
+PASS [   0.037s] qtn-mpc active::ceremony::tests::signed_plan_bounds_prover_concurrency
+PASS [   0.038s] qtn-mpc active::signing::accounting_covers_all_three_comparisons_and_rejected_candidates
+PASS [   0.025s] qtn-mpc active::signing::extraction_clears_live_inventory_storage
+nine-party unified online vector: 132 exchanges, 1.106623708s
+PASS [   1.278s] qtn-mpc active::signing::full_slot_over_nine_signed_links_checks_and_releases_one_winner
+PASS [   0.046s] qtn-mpc active::signing::high_bits_correction_matches_every_fips_residue
+PASS [   1.064s] qtn-mpc active::signing::poisoned_signing_inputs_abort_without_open_winner
+PASS [   0.020s] qtn-mpc active::signing::release_mismatch_poisons_before_permit_or_io
+PASS [   2.613s] qtn-node local_tbs::tests::local_tbs_reconstruction_enforces_simplex_finality_dacme_caa_and_blocks_blind_signing
+PASS [   0.013s] qtn-node signer_vault::tests::consumed_nonce_frame_is_exact_128_bytes_and_roundtrips
+PASS [   0.016s] qtn-node signer_vault::tests::durable_reservation_cannot_resume_after_open
+PASS [   0.012s] qtn-node signer_vault::tests::scoped_wal_requires_monotone_batches_and_burns_in_flight_on_recovery
+PASS [   0.014s] qtn-node signer_vault::tests::signer_vault_refuses_overwrite_supports_independent_sub_slots_and_handles_write_faults_without_panic
+PASS [   0.014s] qtn-node signer_vault::tests::signer_vault_survives_faulty_torn_writes_and_crash_recovery_with_zero_nonce_reuse
+PASS [   0.015s] qtn-node signer_vault::tests::test_s03_s06_large_node_id_and_batched_confirm_headers
+PASS [   0.011s] qtn-node worker_rpc::signing_head_survives_pin_only_within_the_same_fresh_window
+PASS [   0.013s] qtn-node::bin/qtn-signer issuer::disconnected_holders_do_not_block_close_or_replacement
+PASS [   0.247s] qtn-node::bin/qtn-signer issuer::framed_issuer_recovers_after_one_to_three_selected_pipes_exit
+PASS [   0.035s] qtn-node::bin/qtn-signer issuer::issuer_falls_back_to_earliest_cooling_holder_when_spares_are_unavailable
+PASS [   0.095s] qtn-node::bin/qtn-signer issuer::prepare_refusal_only_excludes_missing_listener
+PASS [   0.011s] qtn-node::bin/qtn-signer issuer::rotating_live_holders_and_peer_report_quorum
+PASS [   0.008s] qtn-zk threshold::tests::headers_tail_and_slot_domains
+Summary [   7.227s] 36 tests run: 36 passed, 277 skipped
+
+# Initial study run
+prepare parties=9 slots=1 rounds=82 bytes_per_party=50639360 elapsed_us=889438
+intervals residues=8380417 bucket_pairs=134086672
+scalar key=0 accepted=190 first_or_miss=[11, 13, 6, 5, 6, 0, 5, 4, 4, 2, 4, 1, 0, 2, 0, 0, 1]
+scalar key=1 accepted=199 first_or_miss=[13, 6, 6, 6, 7, 6, 2, 4, 6, 2, 1, 1, 2, 0, 0, 1, 1]
+scalar key=2 accepted=213 first_or_miss=[16, 9, 13, 8, 1, 2, 5, 3, 2, 1, 0, 2, 0, 0, 0, 0, 2]
+scalar key=3 accepted=186 first_or_miss=[11, 16, 5, 5, 9, 1, 2, 4, 2, 1, 0, 1, 0, 1, 0, 4, 2]
+scalar key=4 accepted=194 first_or_miss=[8, 11, 9, 5, 8, 7, 2, 2, 3, 2, 0, 1, 0, 1, 0, 1, 4]
+scalar key=5 accepted=181 first_or_miss=[10, 12, 12, 7, 3, 3, 5, 2, 2, 1, 5, 1, 0, 0, 0, 0, 1]
+scalar key=6 accepted=193 first_or_miss=[10, 13, 6, 8, 2, 4, 5, 1, 2, 4, 3, 3, 2, 0, 0, 1, 0]
+scalar key=7 accepted=210 first_or_miss=[15, 7, 4, 5, 4, 9, 2, 2, 6, 2, 2, 0, 0, 2, 2, 0, 2]
+scalar key=8 accepted=214 first_or_miss=[12, 14, 6, 11, 2, 5, 3, 2, 3, 1, 1, 0, 1, 0, 3, 0, 0]
+scalar key=9 accepted=177 first_or_miss=[8, 9, 10, 5, 3, 7, 1, 4, 3, 3, 1, 1, 2, 0, 2, 4, 1]
+scalar key=10 accepted=219 first_or_miss=[16, 11, 9, 5, 4, 5, 0, 4, 2, 2, 0, 1, 1, 1, 1, 1, 1]
+scalar key=11 accepted=199 first_or_miss=[13, 10, 7, 5, 3, 2, 7, 4, 3, 4, 3, 0, 0, 1, 1, 0, 1]
+scalar key=12 accepted=182 first_or_miss=[13, 10, 8, 6, 5, 1, 3, 1, 3, 3, 1, 1, 4, 2, 0, 1, 2]
+scalar key=13 accepted=188 first_or_miss=[12, 7, 9, 7, 5, 3, 5, 1, 2, 1, 2, 1, 1, 3, 2, 1, 2]
+scalar key=14 accepted=196 first_or_miss=[9, 13, 11, 7, 4, 4, 4, 0, 4, 2, 1, 1, 1, 2, 1, 0, 0]
+scalar key=15 accepted=215 first_or_miss=[11, 11, 8, 8, 1, 6, 2, 4, 2, 4, 0, 2, 2, 2, 0, 0, 1]
+Summary [   3.870s] 3 tests run: 3 passed, 0 skipped
+
+# Timing pairs
+# Pair 1
+nine-party unified online vector: 132 exchanges, 389.395625ms
+prepare parties=9 slots=1 rounds=82 bytes_per_party=50639360 elapsed_us=901970
+Summary [   1.374s] 2 tests run: 2 passed, 34 skipped
+# Pair 2
+nine-party unified online vector: 132 exchanges, 415.413875ms
+prepare parties=9 slots=1 rounds=82 bytes_per_party=50639360 elapsed_us=904268
+Summary [   1.406s] 2 tests run: 2 passed, 34 skipped
+# Pair 3
+nine-party unified online vector: 132 exchanges, 401.336166ms
+prepare parties=9 slots=1 rounds=82 bytes_per_party=50639360 elapsed_us=869901
+Summary [   1.329s] 2 tests run: 2 passed, 34 skipped
+# Pair 4
+nine-party unified online vector: 132 exchanges, 445.496ms
+prepare parties=9 slots=1 rounds=82 bytes_per_party=50639360 elapsed_us=895575
+Summary [   1.455s] 2 tests run: 2 passed, 34 skipped
+# Pair 5
+nine-party unified online vector: 132 exchanges, 376.501833ms
+prepare parties=9 slots=1 rounds=82 bytes_per_party=50639360 elapsed_us=916897
+Summary [   1.347s] 2 tests run: 2 passed, 34 skipped

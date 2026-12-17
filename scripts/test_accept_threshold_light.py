@@ -36,7 +36,7 @@ class LightAcceptanceTests(unittest.TestCase):
             {"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "self-hosted"},
         ]:
             with self.subTest(env=env), patch.dict(os.environ, env, clear=True):
-                self.assertEqual(light.build_limit_mib(), 1050)
+                self.assertEqual(light.build_limit_mib(), 2000)
 
     def test_hosted_build_budget_does_not_apply_to_cases(self):
         artifact = json.dumps({
@@ -71,7 +71,19 @@ class LightAcceptanceTests(unittest.TestCase):
             self.assertEqual(command[-2:], ["--profile", "test"])
             self.assertEqual(command[command.index("-j") + 1], "1")
             self.assertNotIn("--config", command)
-            self.assertEqual(run.call_args.args[2:], (1200, 1050))
+            self.assertEqual(run.call_args.args[2:], (1200, 2000))
+
+    def test_local_build_includes_limit_and_stops_one_kib_above(self):
+        cmd = [sys.executable, "-B", "-c", "import time; time.sleep(0.2)"]
+        with patch.dict(os.environ, {}, clear=True), patch.object(light, "group_kib") as rss:
+            for mib in (1059, 2000):
+                rss.return_value = mib * 1024
+                row = {"name": "build"}
+                light.run_phase(row, cmd, 5, light.build_limit_mib())
+                self.assertEqual(row["peak_sampled_mib"], mib)
+            rss.return_value += 1
+            with self.assertRaisesRegex(RuntimeError, "RSS exceeded 2000 MiB .*2001 MiB"):
+                light.run_phase({"name": "build"}, cmd, 5, light.build_limit_mib())
 
     def test_replay_hosted_build_rss_sample(self):
         # Replay the first over-budget sample from job 150644188990 without a real build.
@@ -81,8 +93,10 @@ class LightAcceptanceTests(unittest.TestCase):
             row = {"name": "build"}
             light.run_phase(row, cmd, 5, light.build_limit_mib())
             self.assertEqual(row["peak_sampled_mib"], 1052)
+            rss.return_value = 2001 * 1024
+            light.run_phase({"name": "build"}, cmd, 5, light.build_limit_mib())
             with patch.dict(os.environ, RUNNER_ENVIRONMENT="self-hosted"):
-                with self.assertRaisesRegex(RuntimeError, "RSS exceeded 1050 MiB .*1052 MiB"):
+                with self.assertRaisesRegex(RuntimeError, "RSS exceeded 2000 MiB .*2001 MiB"):
                     light.run_phase({"name": "build"}, cmd, 5, light.build_limit_mib())
             with self.assertRaisesRegex(RuntimeError, "RSS exceeded 768 MiB"):
                 light.run_phase({"name": "vetkd"}, cmd, 5, light.RUN_MIB)
@@ -112,10 +126,10 @@ class LightAcceptanceTests(unittest.TestCase):
         for remaining, expected in [(0, RuntimeError), (32, PermissionError)]:
             row = {"name": "build"}
             with self.subTest(remaining=remaining), patch("os.killpg", side_effect=terminate_then_deny), \
-                    patch.object(light, "group_kib", side_effect=[1055 * 1024, remaining]):
+                    patch.object(light, "group_kib", side_effect=[(light.BUILD_MIB + 5) * 1024, remaining]):
                 with self.assertRaisesRegex(expected, "RSS exceeded" if not remaining else "group exited"):
-                    light.run_phase(row, cmd, 5, 1050)
-                self.assertEqual(row["peak_sampled_mib"], 1055)
+                    light.run_phase(row, cmd, 5, light.BUILD_MIB)
+                self.assertEqual(row["peak_sampled_mib"], light.BUILD_MIB + 5)
 
     def test_no_operator_environment(self):
         with patch.dict(os.environ, QTN_SIGNER_PASSPHRASE="ignored", RAYON_NUM_THREADS="32"):

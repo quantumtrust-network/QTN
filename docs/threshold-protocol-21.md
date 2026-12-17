@@ -68,6 +68,10 @@ Each slot uses 1,280 authenticated input masks. `ResourcePlan` queues zero daBit
 
 Each peer has bounded, independent read and write queues. `Prepare` and `Evaluate` share one authenticated connection per peer. A directional key change binds the preparation and signing decisions before resetting the round counter. Validator requests use pooled connections and bounded readers. Within one signing RPC, a cached head must remain fresh and be less than 600 ms old. The durable checkpoint must match its value at fetch or the certified head just pinned by this RPC. A new action, including release, requires its own challenge.
 
+**Internal transport upgrade.** Active MPC uses authenticated domain `4` for `Fq6`. Each element has six three-byte big-endian coordinates, each strictly below 8,380,417. Receivers reject other lengths, out-of-range values and the old domain. The `Inventory` digest includes the codec domain. Finish or close in-flight attempts, upgrade all peers in the same ceremony together and discard old volatile inventory. Preserve vaults and WALs. There is no mixed-version fallback. Public signature, ledger and persistent record encodings are unchanged.
+
+**Batching and checks.** VSS takes up to `floor(262144/(18t))` columns per block. Mask blocks round this down to an even width to stay within the 256 KiB peer payload cap. The 24-bit private interval check reduces the low nine and high fifteen bits separately and shares adjacent-bit products across both public endpoints. Norm and carry-envelope conjunctions share multiplication layers with hint counting. Authentication checks still precede decision opening and rejected responses stay secret.
+
 ### Measurements and limits
 
 The signing test uses throwaway keys and in-process links. The STARK samples below measure a separate, two-slot dispute proof with a warmed preprocessing table. They exclude distributed nonce generation, WAN latency, disk sync and chain finality. The Apple Silicon runs used two Rayon threads and serial tests. The dispute timings use the optimized `ci` profile. The worker and AEAD samples use the test profile. An earlier eight-thread release benchmark used a different configuration.
@@ -75,12 +79,15 @@ The signing test uses throwaway keys and in-process links. The STARK samples bel
 | Check | Result | Scope |
 | --- | --- | --- |
 | Ordinary signed header | 0 proof bytes | Directed delivery, with the original message digest bound to the signature |
-| Worker circuit | 354.87 ms, 132 exchanges | Nine in-process participants, one candidate, public test masks |
+| Single-slot binding, check and release | ICA 334.764 ms, Root 467.114 ms, both 119 exchanges | In-memory links, preselected success, medians of five |
+| Four-slot authenticated input preparation | ICA 784.841 ms, Root 1,578.688 ms | Medians of three, sending 75,951,840 and 114,295,860 bytes per party |
 | ICA dispute | 4.175 s / 18.04 ms / 436,173 B | 9 of 13, 8,192 rows, prove / verify / size |
 | Root dispute | 4.049 s / 16.50 ms / 444,849 B | 11 of 16, 8,192 rows, prove / verify / size |
 | AEAD actor simulation | 581 ms local (best of two), 2,388 ms at simulated 30 ms RTT | Nine nodes, 16 slots, 54 round trips, excludes worker binding proofs |
 | AEAD online simulation | 284 ms local | Nine nodes, separate from the worker test |
 | ML-DSA AIR | 130 main and 41 quintic permutation columns | 12 carry limbs use four triple lookups, saving 28 base-field columns overall |
+
+[Data and reproduction](research/threshold-mldsa65/README.md) include the same-host baseline. The post-preparation measurement includes local vote generation and excludes driver forwarding. The four-slot case measures preparation alone. Savings from overlapping finality were not measured.
 
 The hiding PCS consumes owned matrices. Optimized builds retain only the bus columns for the ML-DSA and Poseidon permutation traces. Debug builds keep full rows for constraint diagnostics. The 58-query dispute profile and quotient chunk count are unchanged.
 
@@ -105,7 +112,7 @@ Cross-host latency remains unmeasured. Duplex I/O overlaps peers within each exc
 3. Independently verify the genesis digest, then run `--endorse-genesis FILE --expect-digest HEX --vault-dir DIR`. Holders check the local DKG, peer keys, commitments and pair roots, journal one choice and return a `GenesisMember` vote. Validators and workers still verify the full `PublicGenesis` and signatures for every role.
 4. Start `--worker --vault-dir DIR --chain-id ID --genesis FILE --validators PK@IP:PORT,...`. Signing MPC also needs a locally pinned `--mpc-peers PEERS.cbor`. Explicit `--dev` permits 4–63 loopback validators. A local supervisor sends jobs over [private pipes](api-reference.md#63-local-holder-interface). Each holder independently obtains signed reports and verifies finality and same-root proofs. A second check follows long proving operations. The supervisor receives signed results and directed ciphertexts.
 5. Genesis and incoming committees request `AuthorizeCommitteeSelfTest` with `call_id = 0`. The ledger allocates a regular positive ID. The challenge binds the chain, slot, target epoch, roster, rotation and sequence. ML-DSA uses a separate signing context. The vetKD test uses disposable public test transport material and verifies decryption. Tests cost no user Gas. Each authorized vetKD attempt still spends a master use. Genesis success activates that slot. For rotation, the activation transaction rechecks the frozen target and consumes the finalized test receipt.
-6. The driver waits for a finalized allocation before `Prepare`. `Allocate` checks all 16 local encrypted slots. `Send` and `Receive` precede `ApproveLock`. Wait for finality before `Evaluate`, then require all opening votes for `Release`. `Discard` clears volatile state and leaves the WAL intact.
+6. `Allocate` validates all 16 sealed slots and persists the assignment. Once the driver verifies every selected allocation vote, an HTTP 2xx on submission may trigger one first-batch `Prepare` during the polling interval. It journals preparation and generates volatile masks only. After allocation finality, match the order, attempt, authorization, manifest and original worker processes. Use the cold path if preparation never started. Discard and seek close on mismatch, restart or preparation failure. Never repeat a spent preparation. Workers independently verify finality before `Send`, `Receive` and `ApproveLock`. Wait for lock finality before `Evaluate` and unanimity before `Release`. `Discard` preserves the WAL.
 
 DKG still uses random-square sampling for short secrets. Nonce generation jointly samples 20,480 coefficients in the FIPS 204 interval and computes HighBits for 24,576 coefficients across the bundle. It never filters on the low bits. Proof broadcasts follow the actual signed-plan prover waves and authenticated lengths. `Network::presign` defaults to the full supplied roster, width four, a single prover on loopback or shared IPs, and parallel provers on distinct remote hosts.
 
@@ -177,7 +184,7 @@ The [launcher](../scripts/accept_threshold_light.py) builds only the [lightweigh
 
 On macOS the launcher defaults to `--profile test` to reuse the incremental Rust regression builds and requests space-efficient allocation for the child processes. The Linux default `--profile dev` optimizes only selected dependencies. The vetKD fixture provisions the two perturbation slots used for the dispute and the subsequent derivation, with distinct sessions. Both profiles resolve the executable through Cargo, run the same six cases and enforce identical resource limits. The report records the profile. A warm build does not establish the peak RSS of a clean build.
 
-The launcher samples total process-group RSS about every 150 ms. The build stops above 1,050 MiB on development machines and self-hosted runners. Only [GitHub-hosted runners](https://docs.github.com/en/actions/reference/workflows-and-actions/variables#default-environment-variables) get 2,048 MiB for compilation (`GITHUB_ACTIONS=true` and `RUNNER_ENVIRONMENT=github-hosted`). Every test case keeps the same 768 MiB limit everywhere. Sampling can miss transient peaks and cannot cap system memory.
+The launcher samples total process-group RSS about every 150 ms. The build stops above 2,000 MiB on development machines and self-hosted runners. Only [GitHub-hosted runners](https://docs.github.com/en/actions/reference/workflows-and-actions/variables#default-environment-variables) get 2,048 MiB for compilation (`GITHUB_ACTIONS=true` and `RUNNER_ENVIRONMENT=github-hosted`). Every test case keeps the same 768 MiB limit everywhere. Sampling can miss transient peaks and cannot cap system memory.
 
 | Case | Passing criteria |
 | --- | --- |
@@ -214,7 +221,7 @@ cargo test --release -j 1 --workspace --lib -- --test-threads=1 --nocapture thre
 
 ### Dedicated-host process acceptance
 
-**Keep the following tests off a daily-use workstation.** A 16 GiB development host suffered a watchdog restart while the original 13 parallel vetKD provers overlapped a release build. The revised path hashes folded rows separately and enforces `proving_parallelism = 1` on loopback. Each proving wave waits for every peer. This limits concurrent provers, with no guarantee on total memory. Each `--dev` worker may hold at most two prepared slots across all batches for a bundle. Use a dedicated host with a process-group memory limit and run each scenario separately, without concurrent builds. Both worker tests are opt-in. Peak resource use after these changes still needs measurement.
+**Keep the following tests off a daily-use workstation.** A 16 GiB development host suffered a watchdog restart while the original 13 parallel vetKD provers overlapped a release build. The revised path hashes folded rows separately and enforces `proving_parallelism = 1` on loopback. Each proving wave waits for every peer. This limits concurrent provers, with no guarantee on total memory. Each `--dev` worker may hold at most four prepared slots across all batches for a bundle. Use a dedicated host with a process-group memory limit and run each scenario separately, without concurrent builds. Both worker tests are opt-in. Peak resource use after these changes still needs measurement.
 
 ```sh
 cargo test --release -j 1 -p qtn-node --test threshold_workers -- --ignored --test-threads=1 signed_genesis_self_test_then_real_derivation_and_restart

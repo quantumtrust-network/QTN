@@ -76,7 +76,7 @@ commonware-utils = "2026.11.0"
 codegen-units = 1
 lto = "thin"
 
-# Keep `dev` lean (fast `cargo check` and `< 1050 MiB` RSS for `scripts/accept_threshold_light.py`).
+# Keep `dev` lean for fast checks and the build RSS budget in scripts/accept_threshold_light.py.
 [profile.dev]
 debug = "line-tables-only"
 
