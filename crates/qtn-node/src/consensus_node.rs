@@ -800,6 +800,9 @@ impl MicroBatch {
                 && self.witnesses.sysop_witnesses.is_empty()
                 && (peer == origin || requested);
         }
+        if !self.tx_entries.is_empty() || !self.witnesses.tx_witnesses.is_empty() {
+            return false;
+        }
         let [op @ CanonicalSysOpEntry::SubmitBeaconSeed { round, account, .. }] =
             self.sys_ops.as_slice()
         else {
@@ -827,6 +830,9 @@ impl MicroBatch {
     }
 
     fn seed_round(&self) -> Option<u64> {
+        if !self.tx_entries.is_empty() {
+            return None;
+        }
         match self.sys_ops.as_slice() {
             [CanonicalSysOpEntry::SubmitBeaconSeed { round, .. }] => Some(*round),
             _ => None,
@@ -7574,6 +7580,22 @@ mod tests {
         let accepts = |b: &MicroBatch| b.admissible_origin(origin, origin, &template, false);
         assert!(accepts(&good));
         assert!(!good.admissible_origin(other, origin, &template, true));
+        let signer = ml_dsa_65::PrivateKey::try_from_bytes(
+            *schemes[0].signing_key().unwrap().raw_sk_bytes(),
+        )
+        .unwrap();
+        let tx = sign_passkey_tx(
+            account,
+            "origin",
+            1,
+            SystemPrimitivePayload::ClaimStakingRewards,
+            Some(&signer),
+            None,
+        );
+        let mixed =
+            MicroBatch::from_txs_and_sysops(0, 0, 1, std::slice::from_ref(&valid), &[tx]).unwrap();
+        assert!(!accepts(&mixed));
+        assert_eq!(mixed.seed_round(), None);
         assert!(!accepts(&batch(&[valid.clone(), valid])));
         assert!(!accepts(&batch(&[SystemOp::SlashValidator {
             account,

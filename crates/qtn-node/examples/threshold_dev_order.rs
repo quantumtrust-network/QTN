@@ -776,7 +776,7 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
     // 0. Pre-fund Gas for `caller`, `val0_acct` (honest L1 seed), and `val1_acct` (garbage L1 seed)
     // and submit StrongBeacon Round 1 seed commitments BEFORE starting `call_id = 1`'s 30-block
     // `ATTEMPT_TTL` clock (`R2-TB-02`: only certified L1 validators with >= 10 QTN bond may submit
-    // `SubmitBeaconSeed`, at 1 Gas on user-tx path).
+    // `SubmitBeaconSeed`, at 50 Gas (`GAS_COST_BEACON_SEED`) on the user-tx path).
     let sk = ml_dsa_65::PrivateKey::try_from_bytes(*wallet.raw_sk_bytes()).unwrap();
     let sign_tx = |n, payload| {
         sign_passkey_tx_for_chain(LIVE_CHAIN, caller, "holder", n, payload, Some(&sk), None)
@@ -818,7 +818,7 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
             1,
             Tx::BurnQtnForGas {
                 recipient: val0_acct,
-                gas_amount: 10,
+                gas_amount: 60,
                 max_burn_uqtn: 5_000_000,
             },
             Some(&val0_sk),
@@ -835,7 +835,7 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
             1,
             Tx::BurnQtnForGas {
                 recipient: val1_acct,
-                gas_amount: 10,
+                gas_amount: 60,
                 max_burn_uqtn: 5_000_000,
             },
             Some(&val1_sk),
