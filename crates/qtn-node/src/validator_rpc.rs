@@ -36,6 +36,9 @@ use std::sync::{
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+mod beacon;
+pub(crate) use beacon::TipBeaconBundleCache;
+
 /// Maximum HTTP request body accepted by `qtn-validator` RPC (`512 KiB`).
 pub const MAX_RPC_BODY_BYTES: usize = 512 * 1024;
 pub const MAX_TX_HTTP_BYTES: usize = 2 * 1024 * 1024;
@@ -267,6 +270,7 @@ pub fn write_http_response_with_headers(
     let header = format!(
         "HTTP/1.1 {status} {reason}\r\n\
          Content-Type: {content_type}\r\n\
+         Vary: Accept\r\n\
          {cache_line}\
          {retry_line}\
          Content-Length: {}\r\n\
@@ -466,6 +470,7 @@ pub fn spawn_validator_rpc_server(
     let stop_bg = Arc::clone(&stop);
     let pk_hex = hex::encode(validator_pk.as_array());
     let auth_handle = state.lock().unwrap().auth_snapshot_handle();
+    let proofs = beacon::ProofCache::new(state.lock().unwrap().beacon_tip.clone());
 
     let join = thread::spawn(move || {
         serve_http(listener, &stop_bg, MAX_RPC_BODY_BYTES, |stream, req| {
@@ -476,6 +481,7 @@ pub fn spawn_validator_rpc_server(
                 &auth_handle,
                 archive.as_ref(),
                 &pk_hex,
+                &proofs,
             )
         });
     });
@@ -663,15 +669,9 @@ fn write_state_proof(
 /// `ancestorChainCborHex`), and decoded `(signerIndex, signatureHex)` quorum signatures.
 fn attach_portable_simplex_proof_fields(
     body: &mut serde_json::Value,
-    state: &Arc<Mutex<QtnConsensusState>>,
-    archive: Option<&ArchiveSender>,
-    target_height: u64,
+    header: qtn_core::block::SimplexHeader,
+    auth: qtn_core::light_client::SimplexProofAuthCbor,
 ) -> bool {
-    let Some((header, auth)) =
-        build_simplex_header_and_auth(state, archive, target_height, None, false, false)
-    else {
-        return false;
-    };
     if !matches!(auth, qtn_core::light_client::SimplexProofAuthCbor::Mldsa65 { .. }) {
         return false;
     }
@@ -751,6 +751,31 @@ fn build_simplex_header_and_auth(
     qtn_core::block::SimplexHeader,
     qtn_core::light_client::SimplexProofAuthCbor,
 )> {
+    simplex_proof_parts(
+        state,
+        archive,
+        target_height,
+        known_landmark_id,
+        omit_pks,
+        prefer_stark,
+        false,
+    )
+    .map(|(header, auth, _)| (header, auth))
+}
+
+fn simplex_proof_parts(
+    state: &Arc<Mutex<QtnConsensusState>>,
+    archive: Option<&ArchiveSender>,
+    target_height: u64,
+    known_landmark_id: Option<u64>,
+    omit_pks: bool,
+    prefer_stark: bool,
+    direct_tip: bool,
+) -> Option<(
+    qtn_core::block::SimplexHeader,
+    qtn_core::light_client::SimplexProofAuthCbor,
+    FinalizedBlockInfo,
+)> {
     let (pks, active_epoch, info_opt, inmem_ancestry_opt) = {
         let st = state.lock().unwrap();
         let pks = st.validator_pks_sorted();
@@ -804,15 +829,24 @@ fn build_simplex_header_and_auth(
                     landmark_tree_size: lm.tree_size,
                     inclusion_proof: serde_bytes::ByteBuf::from(post_proof),
                 },
+                info,
             ));
         }
     }
 
-    let covering_lm = query_archive_blocking(archive, |tx| ArchiveRequest::ResolveLandmarkAuth {
-        target_height,
-        known_landmark_id: None,
-        reply: tx,
-    });
+    let covering_lm = if info.digest == info.certified_digest
+        && !info.encoded_certificate.is_empty()
+        && target_header.epoch == active_epoch
+        && direct_tip
+    {
+        None
+    } else {
+        query_archive_blocking(archive, |tx| ArchiveRequest::ResolveLandmarkAuth {
+            target_height,
+            known_landmark_id: None,
+            reply: tx,
+        })
+    };
     if let Some((ref lm, ref post_proof, _)) = covering_lm {
         if prefer_stark && matches!(lm.auth, qtn_core::block::L1LandmarkAuthProof::Stark { .. }) {
             return Some((
@@ -821,6 +855,7 @@ fn build_simplex_header_and_auth(
                     landmark: Box::new(lm.clone()),
                     inclusion_proof: serde_bytes::ByteBuf::from(post_proof.clone()),
                 },
+                info,
             ));
         }
     }
@@ -884,6 +919,7 @@ fn build_simplex_header_and_auth(
                 ancestry_proof,
                 signatures,
             },
+            info,
         ));
     }
 
@@ -909,72 +945,7 @@ fn build_simplex_header_and_auth(
         }
         _ => return None,
     };
-    Some((target_header, auth))
-}
-
-fn extract_tsa_tx_subtree_proof_tuple(
-    state: &Arc<Mutex<QtnConsensusState>>,
-    archive: Option<&ArchiveSender>,
-    anchored_height: u64,
-    submitter: qtn_core::account_id::AccountId,
-    digest: &[u8; 32],
-) -> Option<(u32, qtn_core::block::CanonicalTxEntry, Vec<u8>)> {
-    let info_opt = {
-        let st = state.lock().unwrap();
-        st.finalized_info_at(anchored_height)
-    }
-    .or_else(|| query_archive_blocking(archive, |tx| ArchiveRequest::Info(anchored_height, tx)));
-    let info = info_opt?;
-    let canon_txs: Vec<qtn_core::block::CanonicalTxEntry> =
-        if !info.simplex_block.canonical_txs.is_empty() {
-            info.simplex_block.canonical_txs.clone()
-        } else {
-            info.simplex_block
-                .txs
-                .iter()
-                .map(|t| t.split_witness().0)
-                .collect()
-        };
-    let tx_ids: Vec<[u8; 32]> = canon_txs.iter().map(|c| c.tx_id()).collect();
-    for (ord, entry) in canon_txs.iter().enumerate() {
-        if entry.sender == submitter
-            && matches!(
-                &entry.payload,
-                qtn_core::block::CanonicalTxPayload::Standard {
-                    payload: qtn_core::chain_kernel::SystemPrimitivePayload::AnchorTimestampDigest { digest: d }
-                } if &**d == digest
-            )
-        {
-            let inc_proof = qtn_core::block::build_tx_inclusion_proof(&tx_ids, ord).ok()?;
-            return Some((ord as u32, entry.clone(), inc_proof));
-        }
-    }
-    None
-}
-
-/// Attaches `O(log N)` (`< 480 B`) intra-block `tx_subtree_root` inclusion proof fields for
-/// `AnchorTimestampDigest` so light clients verify TSA tokens against `SimplexHeader` without
-/// downloading the block body (`RFC-004` §3.2 & §4.2).
-fn attach_tsa_tx_subtree_proof_fields(
-    body: &mut serde_json::Value,
-    state: &Arc<Mutex<QtnConsensusState>>,
-    archive: Option<&ArchiveSender>,
-    anchored_height: u64,
-    submitter: qtn_core::account_id::AccountId,
-    digest: &[u8; 32],
-) -> bool {
-    let Some((ord, entry, inc_proof)) =
-        extract_tsa_tx_subtree_proof_tuple(state, archive, anchored_height, submitter, digest)
-    else {
-        return false;
-    };
-    let Ok(entry_cbor) = cbor2::to_canonical_vec(&entry) else {
-        return false;
-    };
-    body["tsaTxOrdinal"] = json!(ord as u64);
-    body["tsaTxEntryCborHex"] = json!(hex::encode(entry_cbor));
-    body["tsaTxInclusionProofHex"] = json!(hex::encode(inc_proof));
-    true
+    Some((target_header, auth, info))
 }
 
 fn serialize_anchored_state_proof_json(anchored: &AnchoredStateProof) -> serde_json::Value {
@@ -1052,6 +1023,7 @@ fn handle_validator_rpc_connection(
     auth_handle: &RwLock<Arc<ChainAuthSnapshot>>,
     archive: Option<&ArchiveSender>,
     validator_pk_hex: &str,
+    proofs: &beacon::ProofCache,
 ) {
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/health") => {
@@ -1068,6 +1040,7 @@ fn handle_validator_rpc_connection(
         }
         ("GET", "/rpc/status") => {
             let summary = state.lock().unwrap().status_summary();
+            let (jumps, drift) = qtn_core::clock::clock_health();
             let commit_json = summary.last_storage_commit.map(|c| {
                 json!({
                     "height": c.height,
@@ -1100,6 +1073,9 @@ fn handle_validator_rpc_connection(
                     "beacon_window_blocks": summary.beacon_window_blocks,
                     "beacon_window_slots": summary.beacon_window_slots,
                     "beacon_buffer_count": summary.beacon_buffer_count,
+                    "clock_jump_events_total": jumps,
+                    "last_clock_drift_ms": drift,
+                    "proposal_lag_warnings_total": summary.proposal_lag_warnings_total,
                     "total_supply_uqtn": summary.total_supply_uqtn,
                     "total_gas_supply": summary.total_gas_supply,
                     "observed_equivocations": summary.observed_equivocations,
@@ -1526,526 +1502,12 @@ fn handle_validator_rpc_connection(
                 }
             }
         }
-        ("GET", "/rpc/randomness/latest") => {
-            let known_lm = match parse_query_u64(&req.query, "known_landmark") {
-                Ok(v) => v,
-                Err(e) => {
-                    write_json(stream, 400, "Bad Request", json!({ "error": e }));
-                    return;
-                }
-            };
-            let state_key = global_state_key();
-            // `B10`: Never fall back to a proof-less HTTP 200 when archive proof engine is unavailable.
-            let Some(anchored) =
-                query_archive_blocking(archive, |tx| ArchiveRequest::ProveState(state_key, tx))
-            else {
-                write_json(
-                    stream,
-                    503,
-                    "Service Unavailable",
-                    json!({ "error": "storage proof engine unavailable" }),
-                );
-                return;
-            };
-            let mut proven_height = anchored.anchor.height;
-            let mut decoded_global = None;
-            if let QtnVerifiableStateProof::Inclusion { encoded_value, .. } = &anchored.proof {
-                if let Ok(DecodedStateEntry::Global(g)) =
-                    decode_state_db_entry(&state_key, encoded_value.as_slice())
-                {
-                    proven_height = g.height;
-                    decoded_global = Some(g);
-                }
-            }
-            if wants_cbor(&req) {
-                let Some((target_header, auth)) = build_simplex_header_and_auth(
-                    state,
-                    archive,
-                    proven_height,
-                    known_lm,
-                    wants_omit_pks(&req),
-                    true,
-                ) else {
-                    write_json(
-                        stream,
-                        503,
-                        "Service Unavailable",
-                        json!({ "error": "portable CBOR Simplex finality proof unavailable" }),
-                    );
-                    return;
-                };
-                let env = qtn_core::light_client::SimplexBeaconProofCbor {
-                    version: 1,
-                    beacon_kind: "latest".into(),
-                    target_header,
-                    auth,
-                };
-                match cbor2::to_canonical_vec(&env) {
-                    Ok(bytes) => write_http_response(stream, 200, "OK", "application/cbor", &bytes),
-                    Err(e) => write_json(
-                        stream,
-                        500,
-                        "Internal Server Error",
-                        json!({"error": e.to_string()}),
-                    ),
-                }
-                return;
-            }
-            let mut body = serialize_anchored_state_proof_json(&anchored);
-            body["beacon_kind"] = json!("latest");
-            body["beaconKind"] = json!("latest");
-            if let Some(g) = decoded_global {
-                body["height"] = json!(g.height);
-                body["timestamp_unix_ms"] = json!(g.last_block_timestamp_ms);
-                body["timestampUnixMs"] = json!(g.last_block_timestamp_ms);
-                body["fast_beacon_hex"] = json!(hex::encode(*g.fast_beacon));
-                body["fastBeaconHex"] = json!(hex::encode(*g.fast_beacon));
-                body["latest_strong_beacon_hex"] = json!(hex::encode(*g.latest_strong_beacon));
-                body["latestStrongBeaconHex"] = json!(hex::encode(*g.latest_strong_beacon));
-                body["strong_beacon_round"] = json!(g.latest_strong_beacon_round);
-                body["strongBeaconRound"] = json!(g.latest_strong_beacon_round);
-                body["beacon_window_blocks"] = json!(g.beacon_window_blocks);
-                body["beacon_window_slots"] = json!(g.beacon_window_slots);
-            }
-            if !attach_portable_simplex_proof_fields(&mut body, state, archive, proven_height) {
-                write_json(
-                    stream,
-                    503,
-                    "Service Unavailable",
-                    json!({ "error": "portable Simplex finality proof unavailable" }),
-                );
-                return;
-            }
-            write_json(stream, 200, "OK", body);
-        }
-        ("GET", p) if p.starts_with("/rpc/randomness/round/") => {
-            let raw_r = &p["/rpc/randomness/round/".len()..];
-            let Ok(round) = raw_r.parse::<u64>().ok().filter(|r| *r > 0).ok_or(()) else {
-                write_json(
-                    stream,
-                    400,
-                    "Bad Request",
-                    json!({ "error": "round must be a positive integer" }),
-                );
-                return;
-            };
-            let known_lm = match parse_query_u64(&req.query, "known_landmark") {
-                Ok(v) => v,
-                Err(e) => {
-                    write_json(stream, 400, "Bad Request", json!({ "error": e }));
-                    return;
-                }
-            };
-            let state_key = beacon_round_state_key(round);
-            let Some(anchored) =
-                query_archive_blocking(archive, |tx| ArchiveRequest::ProveState(state_key, tx))
-            else {
-                write_json(
-                    stream,
-                    503,
-                    "Service Unavailable",
-                    json!({ "error": "storage proof engine unavailable" }),
-                );
-                return;
-            };
-            let mut body = serialize_anchored_state_proof_json(&anchored);
-            body["beacon_kind"] = json!("round");
-            body["beaconKind"] = json!("round");
-            body["strong_beacon_round"] = json!(round);
-            body["strongBeaconRound"] = json!(round);
-            if let QtnVerifiableStateProof::Inclusion { encoded_value, .. } = &anchored.proof {
-                if let Ok(DecodedStateEntry::BeaconEntry(BeaconNamespaceEntry::StrongBeacon {
-                    strong_beacon,
-                })) = decode_state_db_entry(&state_key, encoded_value.as_slice())
-                {
-                    if wants_cbor(&req) {
-                        let Some((target_header, auth)) = build_simplex_header_and_auth(
-                            state,
-                            archive,
-                            strong_beacon.resolved_height,
-                            known_lm,
-                            wants_omit_pks(&req),
-                            true,
-                        ) else {
-                            write_json(
-                                stream,
-                                503,
-                                "Service Unavailable",
-                                json!({ "error": "portable CBOR Simplex finality proof unavailable" }),
-                            );
-                            return;
-                        };
-                        let env = qtn_core::light_client::SimplexBeaconProofCbor {
-                            version: 1,
-                            beacon_kind: "round".into(),
-                            target_header,
-                            auth,
-                        };
-                        match cbor2::to_canonical_vec(&env) {
-                            Ok(bytes) => {
-                                write_http_response(stream, 200, "OK", "application/cbor", &bytes)
-                            }
-                            Err(e) => write_json(
-                                stream,
-                                500,
-                                "Internal Server Error",
-                                json!({"error": e.to_string()}),
-                            ),
-                        }
-                        return;
-                    }
-                    body["target_height"] = json!(strong_beacon.target_height);
-                    body["resolved_height"] = json!(strong_beacon.resolved_height);
-                    body["resolvedHeight"] = json!(strong_beacon.resolved_height);
-                    body["resolved_timestamp_unix_ms"] =
-                        json!(strong_beacon.resolved_timestamp_unix_ms);
-                    body["resolvedTimestampUnixMs"] =
-                        json!(strong_beacon.resolved_timestamp_unix_ms);
-                    body["strong_beacon_hex"] = json!(hex::encode(*strong_beacon.beacon_output));
-                    body["strongBeaconHex"] = json!(hex::encode(*strong_beacon.beacon_output));
-                    body["contributor_count"] = json!(strong_beacon.contributor_count);
-                    body["min_contributors"] = json!(strong_beacon.min_contributors);
-                    body["weak"] = json!(strong_beacon.weak);
-                    body["seed_set_root_hex"] = json!(hex::encode(*strong_beacon.seed_set_root));
-                    body["slashed_count"] = json!(strong_beacon.slashed_contributors.len());
-                    body["slashed_contributors"] = json!(strong_beacon.slashed_contributors);
-                    body["sk_digest_hex"] = json!(hex::encode(*strong_beacon.sk_digest));
-                    if !attach_portable_simplex_proof_fields(
-                        &mut body,
-                        state,
-                        archive,
-                        strong_beacon.resolved_height,
-                    ) {
-                        write_json(
-                            stream,
-                            503,
-                            "Service Unavailable",
-                            json!({ "error": "portable Simplex finality proof unavailable (historical block pruned)" }),
-                        );
-                        return;
-                    }
-                    write_json(stream, 200, "OK", body);
-                    return;
-                }
-            }
-            write_json(stream, 404, "Not Found", body);
-        }
-        ("GET", p) if p.starts_with("/rpc/randomness/") => {
-            let raw_h = &p["/rpc/randomness/".len()..];
-            let Ok(height) = raw_h.parse::<u64>().ok().filter(|h| *h > 0).ok_or(()) else {
-                write_json(
-                    stream,
-                    400,
-                    "Bad Request",
-                    json!({ "error": "height must be a positive integer" }),
-                );
-                return;
-            };
-            let known_lm = match parse_query_u64(&req.query, "known_landmark") {
-                Ok(v) => v,
-                Err(e) => {
-                    write_json(stream, 400, "Bad Request", json!({ "error": e }));
-                    return;
-                }
-            };
-            let in_memory = state.lock().unwrap().finalized_info_at(height);
-            let info = in_memory
-                .or_else(|| query_archive_blocking(archive, |tx| ArchiveRequest::Info(height, tx)));
-            let Some(info) = info else {
-                write_json(
-                    stream,
-                    404,
-                    "Not Found",
-                    json!({ "error": format!("finalized block #{height} not found") }),
-                );
-                return;
-            };
-            if wants_cbor(&req) {
-                let Some((target_header, auth)) = build_simplex_header_and_auth(
-                    state,
-                    archive,
-                    height,
-                    known_lm,
-                    wants_omit_pks(&req),
-                    true,
-                ) else {
-                    write_json(
-                        stream,
-                        503,
-                        "Service Unavailable",
-                        json!({ "error": "portable CBOR Simplex finality proof unavailable" }),
-                    );
-                    return;
-                };
-                let env = qtn_core::light_client::SimplexBeaconProofCbor {
-                    version: 1,
-                    beacon_kind: "height".into(),
-                    target_header,
-                    auth,
-                };
-                match cbor2::to_canonical_vec(&env) {
-                    Ok(bytes) => write_http_response(stream, 200, "OK", "application/cbor", &bytes),
-                    Err(e) => write_json(
-                        stream,
-                        500,
-                        "Internal Server Error",
-                        json!({"error": e.to_string()}),
-                    ),
-                }
-                return;
-            }
-            let mut body = finalized_block_json(&info);
-            body["beacon_kind"] = json!("height");
-            body["beaconKind"] = json!("height");
-            body["timestampUnixMs"] = json!(info.simplex_block.timestamp_unix_ms);
-            body["fast_beacon_hex"] = json!(hex::encode(*info.simplex_block.block_entropy));
-            body["fastBeaconHex"] = json!(hex::encode(*info.simplex_block.block_entropy));
-            body["latest_strong_beacon_hex"] =
-                json!(hex::encode(*info.simplex_block.latest_strong_beacon));
-            body["latestStrongBeaconHex"] =
-                json!(hex::encode(*info.simplex_block.latest_strong_beacon));
-            body["strong_beacon_round"] = json!(info.simplex_block.latest_strong_beacon_round);
-            body["strongBeaconRound"] = json!(info.simplex_block.latest_strong_beacon_round);
-            body["randao_reveal_hex"] = json!(hex::encode(*info.simplex_block.randao_reveal));
-            body["next_randao_commit_hex"] =
-                json!(hex::encode(*info.simplex_block.next_randao_commit));
-            if !attach_portable_simplex_proof_fields(&mut body, state, archive, height) {
-                write_json(
-                    stream,
-                    503,
-                    "Service Unavailable",
-                    json!({ "error": "portable Simplex finality proof unavailable (historical block pruned)" }),
-                );
-                return;
-            }
-            write_json(stream, 200, "OK", body);
-        }
-        ("GET", p) if p.starts_with("/rpc/tsa/") => {
-            let raw_hex = &p["/rpc/tsa/".len()..];
-            let digest = match parse_hex_32(raw_hex, "digest") {
-                Ok(d) => d,
-                Err(e) => {
-                    write_json(stream, 400, "Bad Request", json!({ "error": e }));
-                    return;
-                }
-            };
-            let known_lm = match parse_query_u64(&req.query, "known_landmark") {
-                Ok(v) => v,
-                Err(e) => {
-                    write_json(stream, 400, "Bad Request", json!({ "error": e }));
-                    return;
-                }
-            };
-            let state_key = tsa_digest_state_key(&digest);
-            let Some(anchored) =
-                query_archive_blocking(archive, |tx| ArchiveRequest::ProveState(state_key, tx))
-            else {
-                write_json(
-                    stream,
-                    503,
-                    "Service Unavailable",
-                    json!({ "error": "storage proof engine unavailable" }),
-                );
-                return;
-            };
-            let mut body = serialize_anchored_state_proof_json(&anchored);
-            if let QtnVerifiableStateProof::Inclusion { encoded_value, .. } = &anchored.proof {
-                if let Ok(DecodedStateEntry::BeaconEntry(BeaconNamespaceEntry::TimestampAnchor {
-                    timestamp_anchor,
-                })) = decode_state_db_entry(&state_key, encoded_value.as_slice())
-                {
-                    if wants_cbor(&req) {
-                        let Some((ord, entry, inc_proof)) = extract_tsa_tx_subtree_proof_tuple(
-                            state,
-                            archive,
-                            timestamp_anchor.anchored_height,
-                            timestamp_anchor.submitter,
-                            &timestamp_anchor.digest,
-                        ) else {
-                            write_json(
-                                stream,
-                                503,
-                                "Service Unavailable",
-                                json!({ "error": "TSA transaction subtree proof unavailable" }),
-                            );
-                            return;
-                        };
-                        let Some((target_header, auth)) = build_simplex_header_and_auth(
-                            state,
-                            archive,
-                            timestamp_anchor.anchored_height,
-                            known_lm,
-                            wants_omit_pks(&req),
-                            true,
-                        ) else {
-                            write_json(
-                                stream,
-                                503,
-                                "Service Unavailable",
-                                json!({ "error": "portable CBOR Simplex finality proof unavailable" }),
-                            );
-                            return;
-                        };
-                        let env = qtn_core::light_client::SimplexTsaProofCbor {
-                            version: 1,
-                            digest: timestamp_anchor.digest,
-                            submitter: timestamp_anchor.submitter,
-                            target_header,
-                            tx_ordinal: ord,
-                            tx_entry: entry,
-                            tx_inclusion_proof: serde_bytes::ByteBuf::from(inc_proof),
-                            auth,
-                        };
-                        match cbor2::to_canonical_vec(&env) {
-                            Ok(bytes) => {
-                                write_http_response(stream, 200, "OK", "application/cbor", &bytes)
-                            }
-                            Err(e) => write_json(
-                                stream,
-                                500,
-                                "Internal Server Error",
-                                json!({"error": e.to_string()}),
-                            ),
-                        }
-                        return;
-                    }
-                    body["status"] = json!("anchored");
-                    body["digestHex"] = json!(hex::encode(*timestamp_anchor.digest));
-                    body["submitter"] = json!(timestamp_anchor.submitter.to_string());
-                    body["anchoredHeight"] = json!(timestamp_anchor.anchored_height);
-                    body["anchoredTimestampUnixMs"] = json!(timestamp_anchor.timestamp_unix_ms);
-                    body["fastBeaconHex"] = json!(hex::encode(*timestamp_anchor.fast_beacon));
-                    body["latestStrongBeaconHex"] =
-                        json!(hex::encode(*timestamp_anchor.latest_strong_beacon));
-                    if !attach_portable_simplex_proof_fields(
-                        &mut body,
-                        state,
-                        archive,
-                        timestamp_anchor.anchored_height,
-                    ) || !attach_tsa_tx_subtree_proof_fields(
-                        &mut body,
-                        state,
-                        archive,
-                        timestamp_anchor.anchored_height,
-                        timestamp_anchor.submitter,
-                        &timestamp_anchor.digest,
-                    ) {
-                        write_json(
-                            stream,
-                            503,
-                            "Service Unavailable",
-                            json!({ "error": "portable Simplex finality proof unavailable (historical block pruned)" }),
-                        );
-                        return;
-                    }
-                    write_json(stream, 200, "OK", body);
-                    return;
-                }
-            }
-            write_json(stream, 404, "Not Found", body);
-        }
         ("GET", p)
-            if p.starts_with("/rpc/timelock/utc/") || p.starts_with("/rpc/timelock/") =>
+            if p.starts_with("/rpc/randomness/")
+                || p.starts_with("/rpc/tsa/")
+                || p.starts_with("/rpc/timelock/") =>
         {
-            let raw_secs = p
-                .strip_prefix("/rpc/timelock/utc/")
-                .or_else(|| p.strip_prefix("/rpc/timelock/"))
-                .unwrap_or("");
-            let Ok(unlock_unix_secs) = raw_secs.parse::<u64>() else {
-                write_json(
-                    stream,
-                    400,
-                    "Bad Request",
-                    json!({ "error": "unlock_unix_secs must be an unsigned integer" }),
-                );
-                return;
-            };
-            let state_key = timelock_utc_state_key(unlock_unix_secs);
-            // `B23`: Distinguish archive outage (HTTP 503) from authenticated non-inclusion (425 / 404)!
-            let Some(anchored) =
-                query_archive_blocking(archive, |tx| ArchiveRequest::ProveState(state_key, tx))
-            else {
-                write_json(
-                    stream,
-                    503,
-                    "Service Unavailable",
-                    json!({ "error": "storage proof engine unavailable" }),
-                );
-                return;
-            };
-            if let QtnVerifiableStateProof::Inclusion { encoded_value, .. } = &anchored.proof {
-                if let Ok(DecodedStateEntry::BeaconEntry(
-                    BeaconNamespaceEntry::PublicTimelockKey { timelock_key },
-                )) = decode_state_db_entry(&state_key, encoded_value.as_slice())
-                {
-                    if parse_query_str(&req.query, "format") == Some("cbor") {
-                        write_http_response_with_cache(
-                            stream,
-                            200,
-                            "OK",
-                            "application/cbor",
-                            Some("public, max-age=31536000, immutable"),
-                            &timelock_key.packed_sk_cbor,
-                        );
-                        return;
-                    }
-                    let mut body = serialize_anchored_state_proof_json(&anchored);
-                    body["status"] = json!("unlocked");
-                    body["unlock_unix_secs"] = json!(unlock_unix_secs);
-                    body["extracted_height"] = json!(timelock_key.resolved_height);
-                    body["extracted_timestamp_unix_ms"] =
-                        json!(timelock_key.resolved_timestamp_unix_ms);
-                    body["mpk_digest_hex"] = json!(hex::encode(*timelock_key.mpk_digest));
-                    body["packed_sk_bytes"] = json!(timelock_key.packed_sk_cbor.len());
-                    body["packed_sk_cbor_hex"] =
-                        json!(hex::encode(&timelock_key.packed_sk_cbor));
-                    let bytes = serde_json::to_vec(&body).unwrap_or_default();
-                    // `B18`: Dynamic tip-anchored JSON proof uses short cache (immutable is only for raw CBOR key).
-                    write_http_response_with_cache(
-                        stream,
-                        200,
-                        "OK",
-                        "application/json",
-                        Some("public, max-age=60"),
-                        &bytes,
-                    );
-                    return;
-                }
-            }
-            let summary = state.lock().unwrap().status_summary();
-            let bft_secs = summary.last_block_timestamp_ms / 1_000;
-            if bft_secs < unlock_unix_secs {
-                let retry = (unlock_unix_secs - bft_secs).to_string();
-                let bytes = serde_json::to_vec(&json!({
-                    "status": "locked",
-                    "unlock_unix_secs": unlock_unix_secs,
-                    "finalized_height": summary.height,
-                    "bft_timestamp_unix_ms": summary.last_block_timestamp_ms,
-                    "retry_after_secs": unlock_unix_secs - bft_secs,
-                }))
-                .unwrap_or_default();
-                write_http_response_with_headers(
-                    stream,
-                    425,
-                    "Too Early",
-                    "application/json",
-                    None,
-                    Some(&retry),
-                    &bytes,
-                );
-                return;
-            }
-            write_json(
-                stream,
-                404,
-                "Not Found",
-                json!({
-                    "status": "awaiting_extraction",
-                    "unlock_unix_secs": unlock_unix_secs,
-                    "finalized_height": summary.height,
-                    "bft_timestamp_unix_ms": summary.last_block_timestamp_ms,
-                }),
-            );
+            proofs.serve(stream, &req, state, archive);
         }
         ("GET", p) if p.starts_with("/rpc/state/proof/") => {
             let key_hex = &p["/rpc/state/proof/".len()..];
@@ -2948,9 +2410,10 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(auth.verify_header(&header, &trust).unwrap(), (1, pin, true));
+        let (header, auth) = build().unwrap();
         let mut legacy_json = json!({});
         assert!(
-            !attach_portable_simplex_proof_fields(&mut legacy_json, &state, Some(&tx), 1),
+            !attach_portable_simplex_proof_fields(&mut legacy_json, header, auth),
             "legacy JSON beacon/TSA endpoints must fail closed rather than emit simplex-stark"
         );
         assert!(legacy_json.get("proofFormat").is_none());
@@ -3543,6 +3006,16 @@ mod tests {
             .unwrap()
             .parse()
             .unwrap();
+        if code == 200 && (path.starts_with("/chain/randomness/") || path.starts_with("/pki/tsa/"))
+        {
+            let policy = if path.ends_with("/latest") {
+                "no-store"
+            } else {
+                "public, max-age=31536000, immutable"
+            };
+            assert!(head.contains(&format!("Cache-Control: {policy}")), "{head}");
+            assert!(head.contains("Vary: Accept"));
+        }
         let mut ct = String::new();
         for l in lines {
             if let Some((k, v)) = l.split_once(':') {
@@ -3639,6 +3112,7 @@ mod tests {
                     sk.seed_bytes(),
                 );
             let tsa_digest = [0xC3; 32];
+            let op_digest = [0xC4; 32];
             let burn_tx = qtn_core::chain_kernel::sign_passkey_tx_for_chain(
                 &template.chain_id,
                 val_acct,
@@ -3684,7 +3158,16 @@ mod tests {
                         1_750_000_000_000 + h * 2_000,
                         h,
                         [h as u8; 32],
-                        vec![],
+                        if h == 13 {
+                            vec![qtn_core::system_ops::SystemOp::AnchorTimestampDigest {
+                                digest: ByteArray::new(op_digest),
+                                height: h,
+                                timestamp_unix_ms: 1_750_000_000_000 + h * 2_000,
+                                owner: val_acct,
+                            }]
+                        } else {
+                            vec![]
+                        },
                         txs.clone(),
                     )
                     .unwrap();
@@ -3804,6 +3287,10 @@ mod tests {
                 .unwrap();
             let cutoff = p_rx.await.unwrap().unwrap().unwrap();
             assert_eq!(cutoff, 31);
+            state
+                .lock()
+                .unwrap()
+                .restore_checkpoint_chain(parent_digest.into(), chain);
 
             let gw_clone = gw_addr.clone();
             let raw_pk = *pk.as_array();
@@ -4062,6 +3549,64 @@ mod tests {
                     )
                     .unwrap();
                     assert_eq!(tsa.anchored_height, verified_tsa.anchored_height);
+                    for accept in ["application/cbor", "application/json"] {
+                        let path = format!("/pki/tsa/timestamp/{}", hex::encode(op_digest));
+                        let (code, ct, bytes) = http_get_with_accept(&gw_clone, &path, accept);
+                        assert_eq!((code, ct.as_str()), (200, accept));
+                        assert_eq!(http_get_with_accept(&gw_clone, &path, accept).2, bytes);
+                        let token = if accept == "application/cbor" {
+                            let mut env: qtn_core::light_client::SimplexTsaProofCbor =
+                                cbor2::from_slice(&bytes).unwrap();
+                            assert!(env.tx_entry.is_none() && env.sysop_entry.is_some());
+                            env.tx_ordinal += 1;
+                            assert!(qtn_core::light_client::verify_timestamp_token_cbor(
+                                &cbor2::to_canonical_vec(&env).unwrap(),
+                                Some(&op_digest),
+                                &trust,
+                            )
+                            .is_err());
+                            qtn_core::light_client::verify_timestamp_token_cbor(
+                                &bytes,
+                                Some(&op_digest),
+                                &trust,
+                            )
+                        } else {
+                            let mut body: serde_json::Value =
+                                serde_json::from_slice(&bytes).unwrap();
+                            let ok = qtn_core::light_client::verify_timestamp_token_json(
+                                &body,
+                                Some(&op_digest),
+                                Some(&pk_digest),
+                            );
+                            body["tsaTxOrdinal"] = json!(0);
+                            assert!(qtn_core::light_client::verify_timestamp_token_json(
+                                &body,
+                                Some(&op_digest),
+                                Some(&pk_digest)
+                            )
+                            .is_err());
+                            ok
+                        }
+                        .unwrap();
+                        assert_eq!(token.anchored_height, 13);
+                        let path = "/chain/randomness/latest";
+                        let (code, _, bytes) = http_get_with_accept(&gw_clone, path, accept);
+                        assert_eq!(code, 200);
+                        assert_eq!(http_get_with_accept(&gw_clone, path, accept).2, bytes);
+                        let latest = if accept == "application/cbor" {
+                            qtn_core::light_client::verify_randomness_beacon_proof_cbor(
+                                &bytes, &trust, None,
+                            )
+                        } else {
+                            qtn_core::light_client::verify_randomness_beacon_proof_json(
+                                &serde_json::from_slice(&bytes).unwrap(),
+                                Some(&pk_digest),
+                                None,
+                            )
+                        }
+                        .unwrap();
+                        assert_eq!(latest.height, 32);
+                    }
                 }));
                 let _ = done_tx.send(outcome);
             });

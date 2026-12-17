@@ -1094,12 +1094,14 @@ def main():
             run_cli("beacon", "tsa-get", "--url", BASE_URL, "--file", tsa_doc_path)
         )
         assert fetched_tsa["anchoredHeight"] == tsa_tok["anchoredHeight"]
-        # Different submitter attempting to overwrite the same digest MUST get 409 `TSA_DIGEST_ALREADY_ANCHORED`.
-        dup_tsa = subprocess.run(
-            [QTN_CLI_BIN, "beacon", "tsa", "--url", BASE_URL, "--key", bob_k, "--file", tsa_doc_path],
-            capture_output=True, text=True,
-        )
-        assert dup_tsa.returncode != 0 and "TSA_DIGEST_ALREADY_ANCHORED" in (dup_tsa.stdout + dup_tsa.stderr)
+        # Every authenticated reader gets the first public timestamp, without paying again.
+        bob_before = json.loads(run_cli("account", "--url", BASE_URL, "--key", bob_k))
+        dup_tsa = json.loads(run_cli("beacon", "tsa", "--url", BASE_URL, "--key", bob_k, "--file", tsa_doc_path))
+        assert dup_tsa["alreadyAnchored"] is True
+        for field in ("submitter", "anchoredHeight", "anchoredTimestampUnixMs", "digestHex"):
+            assert dup_tsa[field] == tsa_tok[field]
+        bob_after = json.loads(run_cli("account", "--url", BASE_URL, "--key", bob_k))
+        assert bob_after["totalGas"] == bob_before["totalGas"]
         # Unpinned CLI verification MUST return non-zero with `UNPINNED` unless `--allow-unpinned` is passed (B20).
         unpinned_tsa = subprocess.run(
             [QTN_CLI_BIN, "beacon", "verify-tsa", "--token", tsa_tok_path, "--file", tsa_doc_path],
@@ -1122,6 +1124,8 @@ def main():
         cs_before = json.loads(cs_before_b)
         assert cs_before["cumulativeBurnedUqtn"] > 0 and "cumulativeFiatSponsorBurnedUqtn" not in cs_before
         assert cs_before["gas"]["reserveRateUqtn"] == 10_000 and cs_before["gas"]["costs"]["revocation"] == 0
+        assert cs_before["gas"]["costs"]["submitBeaconSeed"] == 50
+        assert cs_before["clock"]["clockJumpEventsTotal"] >= 0 and cs_before["clock"]["lastClockDriftMs"] >= 0
         assert cs_before["gas"]["costs"]["thresholdX509Shortlived"] == 80 and cs_before["gas"]["costs"]["thresholdX509"] == 120
         assert cs_before["emission"]["burnRecycleBps"] == 2_500 and cs_before["pools"]["treasuryPoolUqtn"] > 0
         assert cs_before["clock"]["mode"] == "wall-clock" and cs_before["clock"]["slotMs"] == 2_000

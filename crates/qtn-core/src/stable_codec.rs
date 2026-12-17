@@ -1347,6 +1347,9 @@ pub struct ChainLedgerSnapshotRepr {
     #[cbor(key = 46)]
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub header_log_tree_size: u64,
+    #[cbor(key = 47)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dacme_anchors: Vec<crate::state_delta::DacmeAnchor>,
 }
 
 impl StableCodec for ChainLedgerSnapshot {
@@ -1405,6 +1408,7 @@ impl StableCodec for ChainLedgerSnapshot {
             processed_fraud_proofs: self.processed_fraud_proofs.clone(),
             genesis_unix_ms: self.genesis_unix_ms,
             fast_beacon: self.fast_beacon,
+            dacme_anchors: self.dacme_anchors.clone(),
             latest_strong_beacon: self.latest_strong_beacon,
             latest_strong_beacon_round: self.latest_strong_beacon_round,
             beacon_window_blocks: self.beacon_window_blocks,
@@ -1472,6 +1476,7 @@ impl StableCodec for ChainLedgerSnapshot {
             processed_fraud_proofs: repr.processed_fraud_proofs,
             genesis_unix_ms: repr.genesis_unix_ms,
             fast_beacon: repr.fast_beacon,
+            dacme_anchors: repr.dacme_anchors,
             latest_strong_beacon: repr.latest_strong_beacon,
             latest_strong_beacon_round: repr.latest_strong_beacon_round,
             beacon_window_blocks: repr.beacon_window_blocks,

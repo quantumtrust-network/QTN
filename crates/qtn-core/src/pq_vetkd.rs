@@ -2133,6 +2133,7 @@ pub struct VetKdDerivedIdentityKeyV3 {
     pub(crate) sk_ntt_mont_centered: Box<[[i32; MP12_N]; VETKD_SK_POLYS_MP12]>,
     pub(crate) u_id_mont_centered: [[i32; MP12_N]; VETKD_K_MP12],
     pub fo_reject_seed: [u8; 32],
+    sk_digest: [u8; 32],
     #[zeroize(skip)]
     pub(crate) cached_mpk: Arc<CachedMpkNtt>,
 }
@@ -2157,6 +2158,37 @@ pub struct VetKdIbeCiphertextV3 {
 pub type PqVetKdCiphertext = VetKdIbeCiphertextV3;
 
 impl VetKdIbeCiphertextV3 {
+    /// Internal representation used only while executing a pruned canonical block.
+    /// The empty scope and absent payload can never pass live structure checks.
+    pub(crate) fn pruned_seed(digest: ByteArray<32>) -> Self {
+        Self {
+            version: 0,
+            canister_scope: String::new(),
+            identity: String::new(),
+            kem_packed: ByteBuf::from(digest.to_vec()),
+            encrypted_payload: ByteBuf::new(),
+            aead_tag: ByteArray::new([0; 16]),
+        }
+    }
+
+    pub(crate) fn is_pruned_seed(&self) -> bool {
+        self.version == 0
+            && self.kem_packed.len() == 32
+            && self.canister_scope.is_empty()
+            && self.identity.is_empty()
+            && self.encrypted_payload.is_empty()
+            && *self.aead_tag == [0; 16]
+    }
+
+    pub(crate) fn beacon_digest(&self) -> ByteArray<32> {
+        if self.is_pruned_seed() {
+            return ByteArray::new(self.kem_packed[..].try_into().unwrap());
+        }
+        let bytes = cbor2::to_canonical_vec(self).expect("canonical beacon ciphertext");
+        use sha3::Digest;
+        ByteArray::new(sha3::Sha3_256::digest(bytes).into())
+    }
+
     pub fn compact_wire_bytes(&self) -> usize {
         self.kem_packed.len() + self.encrypted_payload.len() + 16
     }
@@ -2191,7 +2223,7 @@ pub struct PqTransportPublicKey {
     #[cbor(key = 1)]
     pub rho_tpk: ByteArray<32>,
     #[cbor(key = 2)]
-    pub b_tpk_packed: ByteBuf,
+    pub b_tpk_packed: Arc<ByteBuf>,
 }
 
 impl PqTransportPublicKey {
@@ -2200,12 +2232,25 @@ impl PqTransportPublicKey {
     }
 }
 
-#[derive(Clone, Zeroize, ZeroizeOnDrop)]
-pub struct PqTransportSecretKey {
-    pub s_blocks: Box<[[[i8; MP12_N]; VETKD_K_TPK]; VETKD_TPK_BLOCKS]>,
+type TransportTritBlock = [[i8; MP12_N]; VETKD_K_TPK];
+type TransportNttBlock = [NttPolyMp12; VETKD_K_TPK];
+
+#[derive(Zeroize, ZeroizeOnDrop)]
+struct TransportSecret {
+    s_blocks: Box<[TransportTritBlock; VETKD_TPK_BLOCKS]>,
+    ntt: Box<[TransportNttBlock; VETKD_TPK_BLOCKS]>,
 }
 
+/// Immutable shared storage is wiped on the last drop, including the NTT expansion.
+#[derive(Clone)]
+pub struct PqTransportSecretKey(Arc<TransportSecret>);
+
 impl PqTransportSecretKey {
+    fn new(s_blocks: Box<[TransportTritBlock; VETKD_TPK_BLOCKS]>) -> Self {
+        let ntt = box_array_from_fn(|i| transport_trits_ntt(&s_blocks[i]));
+        Self(Arc::new(TransportSecret { s_blocks, ntt }))
+    }
+
     /// Serializes this transport secret key into canonical RFC 8949 CBOR (`0600` local CLI keyfile).
     pub fn to_cbor_bytes(&self) -> Result<Vec<u8>, String> {
         #[derive(Cbor)]
@@ -2224,7 +2269,7 @@ impl PqTransportSecretKey {
         for blk in 0..VETKD_TPK_BLOCKS {
             for k in 0..VETKD_K_TPK {
                 for m in 0..MP12_N {
-                    let t = self.s_blocks[blk][k][m];
+                    let t = self.0.s_blocks[blk][k][m];
                     if !(-1..=1).contains(&t) {
                         return Err("TSK_TRIT_OUT_OF_RANGE".into());
                     }
@@ -2273,7 +2318,7 @@ impl PqTransportSecretKey {
                 }
             }
         }
-        Ok(Self { s_blocks })
+        Ok(Self::new(s_blocks))
     }
 }
 
@@ -2841,25 +2886,55 @@ pub fn sample_dense_ternary_poly_rng<R: Rng>(rng: &mut R) -> [i8; MP12_N] {
     out
 }
 
-/// Multiplies `a(Y) * s(Y) mod (Y^2048 + 1, Q_MP12)` via its `8 x 8` `R_Q` NTT representation.
-fn rlwe2048_mul(
-    a_block: &[PolyMp12; VETKD_K_TPK],
-    s_trits: &[[i8; MP12_N]; VETKD_K_TPK],
-) -> [PolyMp12; VETKD_K_TPK] {
-    // Note: in `expand_rlwe2048_block_8x8(a_block)`, column `m` of `(a * s)` is `sum_l mat[l][m] * s[l]`.
-    let mat = expand_rlwe2048_block_8x8(a_block);
-    let s_ntt: [NttPolyMp12; VETKD_K_TPK] = core::array::from_fn(|l| {
-        let p = PolyMp12(core::array::from_fn(|m| signed_to_mp12(s_trits[l][m] as i64)));
-        p.ntt()
-    });
-    core::array::from_fn(|m| {
-        let mut acc = NttPolyMp12::ZERO;
-        for l in 0..VETKD_K_TPK {
-            let m_ntt = PolyMp12(mat[l][m]).ntt();
-            acc.add_assign(&m_ntt.pointwise_mul(&s_ntt[l]));
-        }
-        acc.inv_ntt()
+fn transport_trits_ntt(s: &TransportTritBlock) -> TransportNttBlock {
+    core::array::from_fn(|l| {
+        let mut p = PolyMp12(core::array::from_fn(|m| signed_to_mp12(s[l][m] as i64)));
+        let out = p.ntt();
+        p.zeroize();
+        out
     })
+}
+
+// Only eight distinct polynomials occur in the circulant matrix. The wrapped
+// diagonals are X times those polynomials in the same negacyclic ring.
+struct TransportMultiplier {
+    base: TransportNttBlock,
+    wrapped: TransportNttBlock,
+}
+
+impl TransportMultiplier {
+    fn new(a: &[PolyMp12; VETKD_K_TPK]) -> Self {
+        static X: OnceLock<NttPolyMp12> = OnceLock::new();
+        let x = X.get_or_init(|| {
+            let mut p = PolyMp12([0; MP12_N]);
+            p.0[1] = 1;
+            p.ntt()
+        });
+        let base: TransportNttBlock = core::array::from_fn(|i| a[i].ntt());
+        let wrapped = core::array::from_fn(|i| base[i].pointwise_mul(x));
+        Self { base, wrapped }
+    }
+
+    fn mul(&self, s: &TransportNttBlock) -> [PolyMp12; VETKD_K_TPK] {
+        core::array::from_fn(|m| {
+            let mut acc = NttPolyMp12::ZERO;
+            for (l, poly) in s.iter().enumerate() {
+                let a = if l <= m {
+                    &self.base[m - l]
+                } else {
+                    &self.wrapped[VETKD_K_TPK + m - l]
+                };
+                acc.add_assign(&a.pointwise_mul(poly));
+            }
+            let product = acc.inv_ntt();
+            acc.zeroize();
+            product
+        })
+    }
+}
+
+fn rlwe2048_mul(a: &[PolyMp12; VETKD_K_TPK], s: &TransportTritBlock) -> [PolyMp12; VETKD_K_TPK] {
+    TransportMultiplier::new(a).mul(&Zeroizing::new(transport_trits_ntt(s)))
 }
 
 /// Generates an ephemeral `Z_Q[Y]/(Y^2048 + 1)` Ring-LWE transport keypair (`82.5 KiB` `tpk`).
@@ -2884,39 +2959,28 @@ pub fn generate_transport_keypair<R: Rng>(
     // with independent dense ternary `(s_blk, e_blk)` yields 11 independent Ring-LWE instances
     // satisfying `V_blk(Y) - U(Y) * s_blk(Y) = Delta * y_blk(Y) + e_V(Y) + r(Y) * e_blk(Y) - e_U(Y) * s_blk(Y)`.
     let mut b_polys = Vec::with_capacity(VETKD_TPK_BLOCKS * VETKD_K_TPK);
-    let s0 = sample_dense_ternary_2048(&secret_seed, b"QTN-VETKD-TPK-S-V4|", 0);
+    let multiplier = TransportMultiplier::new(&a_base);
+    let tsk = PqTransportSecretKey::new(box_array_from_fn(|blk| {
+        sample_dense_ternary_2048(&secret_seed, b"QTN-VETKD-TPK-S-V4|", blk as u8)
+    }));
     for blk in 0..VETKD_TPK_BLOCKS {
-        let mut s_blk = if blk == 0 {
-            s0
-        } else {
-            sample_dense_ternary_2048(&secret_seed, b"QTN-VETKD-TPK-S-V4|", blk as u8)
-        };
         let mut e_blk = sample_dense_ternary_2048(&secret_seed, b"QTN-VETKD-TPK-E-V4|", blk as u8);
-        let mut prod = rlwe2048_mul(&a_base, &s_blk);
+        let mut prod = multiplier.mul(&tsk.0.ntt[blk]);
         for u in 0..VETKD_K_TPK {
             let e_poly = PolyMp12(core::array::from_fn(|m| signed_to_mp12(e_blk[u][m] as i64)));
             prod[u] = prod[u].add(&e_poly);
             b_polys.push(prod[u]);
         }
-        s_blk.zeroize();
         e_blk.zeroize();
     }
-
-    let s_blocks = box_array_from_fn(|blk| {
-        if blk == 0 {
-            s0
-        } else {
-            sample_dense_ternary_2048(&secret_seed, b"QTN-VETKD-TPK-S-V4|", blk as u8)
-        }
-    });
     secret_seed.zeroize();
 
     (
         PqTransportPublicKey {
             rho_tpk: ByteArray::new(rho_tpk),
-            b_tpk_packed: ByteBuf::from(pack_poly_slice_mp12_30(&b_polys)),
+            b_tpk_packed: Arc::new(ByteBuf::from(pack_poly_slice_mp12_30(&b_polys))),
         },
-        PqTransportSecretKey { s_blocks },
+        tsk,
     )
 }
 
@@ -2934,15 +2998,16 @@ pub fn verify_transport_keypair(
     let a_base: [PolyMp12; VETKD_K_TPK] =
         core::array::from_fn(|_| sample_uniform_poly_xof(&mut xofa));
 
+    let multiplier = TransportMultiplier::new(&a_base);
     for blk in 0..VETKD_TPK_BLOCKS {
         for k in 0..VETKD_K_TPK {
             for m in 0..MP12_N {
-                if !(-1..=1).contains(&tsk.s_blocks[blk][k][m]) {
+                if !(-1..=1).contains(&tsk.0.s_blocks[blk][k][m]) {
                     return Err("TSK_TRIT_OUT_OF_RANGE".into());
                 }
             }
         }
-        let prod = rlwe2048_mul(&a_base, &tsk.s_blocks[blk]);
+        let prod = multiplier.mul(&tsk.0.ntt[blk]);
         for u in 0..VETKD_K_TPK {
             let diff = b_polys[blk * VETKD_K_TPK + u].sub(&prod[u]);
             for m in 0..MP12_N {
@@ -2986,9 +3051,45 @@ pub fn derive_public_transport_keypair(
     identity: &str,
 ) -> (PqTransportPublicKey, PqTransportSecretKey) {
     use rand::SeedableRng;
-    let seed = derive_public_transport_rho(chain_id, enforced_scope, identity);
-    let mut det_rng = rand_chacha::ChaCha20Rng::from_seed(seed);
-    generate_transport_keypair(&mut det_rng)
+    // Only public ceremonies use this function. Never admit a random client keypair.
+    // One OnceLock per draw coalesces concurrent misses without locking during NTT.
+    type Pair = (PqTransportPublicKey, PqTransportSecretKey);
+    type Entry = ((String, String, String), Arc<OnceLock<Pair>>);
+    static CACHE: OnceLock<std::sync::Mutex<std::collections::VecDeque<Entry>>> = OnceLock::new();
+    let derive = || {
+        let seed = derive_public_transport_rho(chain_id, enforced_scope, identity);
+        generate_transport_keypair(&mut rand_chacha::ChaCha20Rng::from_seed(seed))
+    };
+    if chain_id
+        .len()
+        .saturating_add(enforced_scope.len())
+        .saturating_add(identity.len())
+        > 4096
+    {
+        return derive();
+    }
+    let cell = {
+        let mut cache = CACHE.get_or_init(Default::default).lock().unwrap();
+        let idx = cache
+            .iter()
+            .position(|((c, s, i), _)| c == chain_id && s == enforced_scope && i == identity);
+        if let Some(idx) = idx {
+            if idx != 0 {
+                let entry = cache.remove(idx).unwrap();
+                cache.push_front(entry);
+            }
+        } else {
+            if cache.len() == 64 {
+                cache.pop_back();
+            }
+            cache.push_front((
+                (chain_id.into(), enforced_scope.into(), identity.into()),
+                Arc::default(),
+            ));
+        }
+        cache[0].1.clone()
+    };
+    cell.get_or_init(derive).clone()
 }
 
 // ============================================================================
@@ -3465,6 +3566,16 @@ pub fn build_derived_identity_key(
     scope_h.update(canister_scope.as_bytes());
     let scope_digest: [u8; 32] = scope_h.finalize();
 
+    let packed = Zeroizing::new(pack_sk_signed_22bit(&sk_signed)?);
+    let mut digest = Sha3_256::new();
+    digest.update(b"QTN-VETKD-SK-DIGEST-V1|");
+    digest.update(&*mpk.mpk_digest);
+    digest.update(scope_digest);
+    digest.update((identity.len() as u32).to_be_bytes());
+    digest.update(identity.as_bytes());
+    digest.update(&*packed);
+    let sk_digest = digest.finalize();
+
     let mut rej_h = Sha3_256::new();
     rej_h.update(b"QTN-VETKD-FO-REJ-SEED-V3|");
     rej_h.update(&*mpk.mpk_digest);
@@ -3487,6 +3598,7 @@ pub fn build_derived_identity_key(
         sk_ntt_mont_centered,
         u_id_mont_centered,
         fo_reject_seed,
+        sk_digest,
         cached_mpk,
     })
 }
@@ -6413,7 +6525,7 @@ fn compute_replica_encrypted_share_with_delta(
     h_coin.update(&delta_z_digest);
     h_coin.update(&*tpk.rho_tpk);
     h_coin.update((tpk.b_tpk_packed.len() as u64).to_be_bytes());
-    h_coin.update(&tpk.b_tpk_packed);
+    h_coin.update(&*tpk.b_tpk_packed);
     let mut coin_seed: [u8; 32] = h_coin.finalize();
     use rand::SeedableRng;
     let mut coin_rng = rand_chacha::ChaCha20Rng::from_seed(coin_seed);
@@ -6602,7 +6714,7 @@ pub fn derive_standalone_vetkd_context_digest(
     h.update(enforced_identity.as_bytes());
     h.update(&*tpk.rho_tpk);
     h.update((tpk.b_tpk_packed.len() as u64).to_be_bytes());
-    h.update(&tpk.b_tpk_packed);
+    h.update(&*tpk.b_tpk_packed);
     h.update(delta_z_digest);
     h.finalize()
 }
@@ -6946,8 +7058,9 @@ pub fn client_recover_and_verify_identity_key(
     let delta_i64 = VETKD_TPK_DELTA as i64;
     let uncenter_offset = (agg.share_count as i64) * 16384;
 
+    let multiplier = TransportMultiplier::new(&u_arr);
     for blk in 0..VETKD_TPK_BLOCKS {
-        let us = rlwe2048_mul(&u_arr, &tsk.s_blocks[blk]);
+        let us = Zeroizing::new(multiplier.mul(&tsk.0.ntt[blk]));
         let col_start = blk * VETKD_K_TPK;
         let col_count = (VETKD_TPK_COLS - col_start).min(VETKD_K_TPK);
         for c in 0..col_count {
@@ -7113,21 +7226,7 @@ impl VetKdDerivedIdentityKeyV3 {
 
     /// Canonical SHA3-256 digest of this verified identity private key (`sk_id ∈ R^{42}`).
     pub fn canonical_sk_digest(&self) -> Result<[u8; 32], String> {
-        let mut sk_signed = self.reconstruct_sk_signed();
-        let packed_res = pack_sk_signed_22bit(&sk_signed);
-        for p in sk_signed.iter_mut() {
-            p.zeroize();
-        }
-        let mut packed = Zeroizing::new(packed_res?);
-        let mut h = Sha3_256::new();
-        h.update(b"QTN-VETKD-SK-DIGEST-V1|");
-        h.update(&self.mpk_digest);
-        h.update(&self.scope_digest);
-        h.update((self.sub_identity.len() as u32).to_be_bytes());
-        h.update(&self.sub_identity);
-        h.update(&*packed);
-        packed.zeroize();
-        Ok(h.finalize())
+        Ok(self.sk_digest)
     }
 
     /// Serializes this verified identity key into the compact 22-bit CBOR format (`version = 4`,

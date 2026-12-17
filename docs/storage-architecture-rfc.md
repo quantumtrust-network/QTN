@@ -67,7 +67,7 @@ Because `partitioned::p64k` routes keys by their leading 2 bytes `key[0..2]` (`6
 
 | Namespace (`<NS>`) | Canonical Key Preimage (`canonical_id`) | Value Type | Light-Client Proof Semantics |
 | :--- | :--- | :--- | :--- |
-| `GLOBAL` | Empty `b""` | Constant-size (~200 B) `GlobalEconomicsState` (height, timestamp, supply, burn/slash totals, dual-layer `GasRateState`, `EmissionEmaState`, reward rounding carries) | Proves live network economics and `QTN -> Gas` rates with $O(1)$ per-block write cost |
+| `GLOBAL` | Empty `b""` | Bounded `GlobalEconomicsState` (height, timestamp, supply, burn/slash totals, dual-layer `GasRateState`, `EmissionEmaState`, reward rounding carries) | Proves live network economics and `QTN -> Gas` rates with $O(1)$ per-block write cost |
 | `ACCT` | `AccountId` (`16 B`) | `PasskeyAccountState` | `KeyValueProof` proves balances, bond, Gas & credentials; `ExclusionProof` proves unregistered account |
 | `DELEG` | `delegator (16B) \|\| validator (16B)` | `u64` (`delete` when `0`) | Proves active delegation stake or absence of delegation |
 | `RVOTE` | `validator_account (16B)` | `u64` (`delete` when cleared) | Proves a validator's active `r_reserve` floor vote |
@@ -82,8 +82,10 @@ Because `partitioned::p64k` routes keys by their leading 2 bytes `key[0..2]` (`6
 | `RECEIPT` | `call_id` (`8 B` BE) | `SyscallReceipt` | Proves an emitted async threshold signing / `PQ-vetKD` receipt |
 | `SYSOP` | `seq` (`8 B` BE) | `SystemOp` (`delete` once sealed into a block) | Tracks queued gateway system operations across restarts |
 | `THIST` | Record ID (`32 B`) | `0x0f` + `Record` | Retained committee, decision and slashing evidence |
-| `BBUF` | `round (8B BE) \|\| validator (16B)` | `0x10` + `VetKdIbeCiphertextV3` (`delete`d immediately upon `StrongBeacon` round resolution) | Buffers encrypted L1 validator 32 B entropy seeds for upcoming `StrongBeacon` round (`ExclusionProof` proves zero state bloat post-resolution) |
+| `BBUF` | `round (8B BE) \|\| validator (16B)` | `0x10` + `BeaconSeedCommitmentRecord` (`delete`d immediately upon `StrongBeacon` round resolution) | Commits to the round, contributor, height and SHA3-256 digest of the canonical ciphertext (`ExclusionProof` proves zero state bloat post-resolution) |
 | `BEACON` | `subtag` + `round (8B)` / `unlock_secs (8B)` / `digest (32B)` | `0x11` + `BeaconNamespaceEntry` (`StrongBeaconRecord` / `PublicTimelockKeyRecord` `29,568 B` 22-bit packed key / `TimestampAnchorRecord`) | Proves zero-bias `StrongBeacon` round outputs, archived public UTC timelock decryption keys, and PQ TSA timestamp anchors |
+
+A live validator checks detached seed witnesses and keeps the ciphertexts until settlement. On restart it restores outstanding payloads from the hot archive against their QMDB commitments. Pruning keeps a round together. During authenticated cold replay, the finalized settlement header supplies the output and ordered slash list. Replicas verify the frozen seed root, key digest, counts and resulting ledger roots. The permanent UTC key remains available in `BEACON`. Large dACME pools add up to 32 previous sampling anchors to `GLOBAL`.
 
 ## 4. Incremental `StateDelta` & Speculative `MerkleizedBatch` Pipeline
 

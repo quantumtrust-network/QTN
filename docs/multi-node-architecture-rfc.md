@@ -220,6 +220,8 @@ flowchart TB
 | **`commonware-storage` (`QMDB` / `MMR`)** | Monolithic `state.cbor` snapshot in [storage.rs](../crates/qtn-core/src/storage.rs) & in-memory 128-block buffer | Persist accounts, certificate ownership, identity registry, committee epochs, and slashing ledgers in **QMDB**; store full historical block bodies and append-only certificate transparency history in **MMR**, directly preparing Track A for IETF PLANTS append-only dense MTC migration. |
 | **`commonware-runtime`** | Ad-hoc local threads & fixed-seed unit tests | Run Tokio in production and switch zero-code-change to Commonware's **deterministic simulation runtime** in CI to fuzz 64 L1 validators + 13 L2 signers under packet loss, partitions, clock skew, malicious dealings, false complaints, compensated share tampering, and crash-restarts — with 100% single-seed reproducibility. |
 
+The validator announces its encrypted seed once per round on `CH_MEMPOOL_BATCH`. A compact proposal references that batch by digest and `sysop_accept_mask`. Receivers fetch missing batches and check the canonical and witness roots before voting. User transactions, threshold commands and gateway orders wake idle proposal pacing and invalidate stale prebuilds.
+
 ### 4.2 Process & Trust Boundary Separation
 
 The monolithic `qtn-core` daemon splits into three independent binaries with strict least-privilege isolation:

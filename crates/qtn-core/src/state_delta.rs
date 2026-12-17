@@ -294,6 +294,7 @@ pub struct GlobalEconomicsState {
     pub next_bundle_id: u64,
     pub clock_genesis_unix_ms: u64,
     pub genesis_unix_ms: u64,
+    pub dacme_anchors: Vec<DacmeAnchor>,
     pub fast_beacon: ByteArray<32>,
     pub latest_strong_beacon: ByteArray<32>,
     pub latest_strong_beacon_round: u64,
@@ -310,6 +311,10 @@ pub struct GlobalEconomicsState {
     pub active_beacon_round_start_slot: u64,
 }
 
+/// Recently finalized sampling inputs for large dACME pools, newest first.
+pub type DacmeAnchor = (u64, ByteArray<32>, ByteArray<32>);
+pub const MAX_DACME_ANCHORS: usize = 32;
+
 /// Temporary encrypted seed pre-commitment stored in `NS_BEACON_BUF` during round `r` collection
 /// and unconditionally deleted in the same `StateDelta` that resolves `StrongBeaconRecord(r)`.
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
@@ -320,8 +325,39 @@ pub struct BeaconSeedCommitmentRecord {
     pub contributor: AccountId,
     #[cbor(key = 3)]
     pub committed_height: u64,
+    /// The live payload survives standalone snapshots. QMDB commits only its
+    /// digest and recovers outstanding payloads from the hot witness archive.
     #[cbor(key = 4)]
-    pub ciphertext: PqVetKdCiphertext,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ciphertext: Option<std::sync::Arc<PqVetKdCiphertext>>,
+    #[cbor(key = 5)]
+    pub ciphertext_digest: ByteArray<32>,
+}
+
+impl BeaconSeedCommitmentRecord {
+    pub(crate) fn new(
+        round: u64,
+        contributor: AccountId,
+        committed_height: u64,
+        ct: PqVetKdCiphertext,
+    ) -> Self {
+        let ciphertext_digest = ct.beacon_digest();
+        Self {
+            round,
+            contributor,
+            committed_height,
+            ciphertext_digest,
+            ciphertext: (!ct.is_pruned_seed()).then(|| std::sync::Arc::new(ct)),
+        }
+    }
+
+    pub fn restore_witness(&mut self, ct: &PqVetKdCiphertext) -> Result<(), String> {
+        if ct.is_pruned_seed() || ct.beacon_digest() != self.ciphertext_digest {
+            return Err("BEACON_SEED_WITNESS_MISMATCH".into());
+        }
+        self.ciphertext = Some(std::sync::Arc::new(ct.clone()));
+        Ok(())
+    }
 }
 
 /// Permanent verifiable summary of a resolved zero-bias `StrongBeacon` round (`~96 B` in `NS_BEACON`).
@@ -376,6 +412,19 @@ pub struct PublicTimelockKeyRecord {
     pub packed_sk_cbor: ByteBuf,
 }
 
+/// Position in the sealed block, after proposer filtering and reordering.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Cbor)]
+pub enum TimestampSource {
+    Tx {
+        #[cbor(key = 1)]
+        ordinal: u32,
+    },
+    SysOp {
+        #[cbor(key = 1)]
+        ordinal: u32,
+    },
+}
+
 /// Verifiable post-quantum timestamping anchor record stored in `NS_BEACON` (`"TSA|" || digest_32B`).
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct TimestampAnchorRecord {
@@ -391,6 +440,9 @@ pub struct TimestampAnchorRecord {
     pub fast_beacon: ByteArray<32>,
     #[cbor(key = 6)]
     pub latest_strong_beacon: ByteArray<32>,
+    #[cbor(key = 7)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<TimestampSource>,
 }
 
 /// Discriminated record stored under `NS_BEACON`.
@@ -487,6 +539,9 @@ struct GlobalEconomicsStateWire {
     #[cbor(key = 36)]
     #[serde(default)]
     active_beacon_round_start_slot: u64,
+    #[cbor(key = 37)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    dacme_anchors: Vec<DacmeAnchor>,
 }
 
 impl GlobalEconomicsState {
@@ -517,6 +572,7 @@ impl GlobalEconomicsState {
             signer_reward_carry_uqtn: self.signer_reward_carry_uqtn,
             genesis_unix_ms: self.genesis_unix_ms,
             fast_beacon: self.fast_beacon,
+            dacme_anchors: self.dacme_anchors.clone(),
             latest_strong_beacon: self.latest_strong_beacon,
             latest_strong_beacon_round: self.latest_strong_beacon_round,
             beacon_window_blocks: self.beacon_window_blocks,
@@ -552,6 +608,7 @@ impl GlobalEconomicsState {
             clock_genesis_unix_ms: wire.clock_genesis_unix_ms,
             genesis_unix_ms: wire.genesis_unix_ms,
             fast_beacon: wire.fast_beacon,
+            dacme_anchors: wire.dacme_anchors,
             latest_strong_beacon: wire.latest_strong_beacon,
             latest_strong_beacon_round: wire.latest_strong_beacon_round,
             beacon_window_blocks: wire.beacon_window_blocks,
@@ -737,7 +794,11 @@ pub fn encode_sysop_value(seq_idx: u64, op: &SystemOp) -> Result<Vec<u8>, String
 
 pub fn encode_beacon_buf_value(rec: &BeaconSeedCommitmentRecord) -> Result<Vec<u8>, String> {
     let mut out = vec![TAG_BEACON_BUF];
-    cbor2::to_canonical_vec_into(rec, &mut out)
+    let commitment = BeaconSeedCommitmentRecord {
+        ciphertext: None,
+        ..rec.clone()
+    };
+    cbor2::to_canonical_vec_into(&commitment, &mut out)
         .map_err(|e| format!("encode BBUF record: {e}"))?;
     Ok(out)
 }

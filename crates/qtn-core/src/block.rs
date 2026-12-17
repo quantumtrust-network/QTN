@@ -974,6 +974,12 @@ impl L1LandmarkRecord {
 /// state-branch ambiguity.
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub enum CanonicalTxPayload {
+    SubmitBeaconSeed {
+        #[cbor(key = 83)]
+        beacon_round: u64,
+        #[cbor(key = 84)]
+        ciphertext_digest: ByteArray<32>,
+    },
     /// Any of the 28 `SystemPrimitivePayload` variants without internal transient witness bytes.
     Standard {
         #[cbor(key = 1)]
@@ -1050,6 +1056,7 @@ impl CanonicalTxPayload {
             if matches!(
                 payload,
                 SystemPrimitivePayload::RegisterAccount { .. }
+                    | SystemPrimitivePayload::SubmitBeaconSeed { .. }
                     | SystemPrimitivePayload::DeriveVetKdIdentityKey { .. }
                     | SystemPrimitivePayload::RegisterMtcCert { .. }
                     | SystemPrimitivePayload::RequestThresholdX509Cert { .. }
@@ -1095,6 +1102,9 @@ pub struct TxWitnessEntry {
     #[cbor(key = 4)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub qvsp_auth_bundle: Option<ByteBuf>,
+    #[cbor(key = 5)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub beacon_seed: Option<crate::pq_vetkd::PqVetKdCiphertext>,
 }
 
 impl TxWitnessEntry {
@@ -1111,6 +1121,17 @@ impl SignedPasskeyTx {
     /// Splits this signed transaction into a compact [`CanonicalTxEntry`] and its detached [`TxWitnessEntry`].
     pub fn split_witness(&self) -> (CanonicalTxEntry, TxWitnessEntry) {
         let (payload, initial_pop, dacme_signatures) = match &self.payload {
+            SystemPrimitivePayload::SubmitBeaconSeed {
+                beacon_round,
+                ciphertext,
+            } => (
+                CanonicalTxPayload::SubmitBeaconSeed {
+                    beacon_round: *beacon_round,
+                    ciphertext_digest: ciphertext.beacon_digest(),
+                },
+                None,
+                Vec::new(),
+            ),
             SystemPrimitivePayload::RegisterAccount {
                 new_account_id,
                 initial_cred,
@@ -1227,6 +1248,12 @@ impl SignedPasskeyTx {
                 initial_pop,
                 dacme_signatures,
                 qvsp_auth_bundle: None,
+                beacon_seed: match &self.payload {
+                    SystemPrimitivePayload::SubmitBeaconSeed { ciphertext, .. } => {
+                        Some(ciphertext.clone())
+                    }
+                    _ => None,
+                },
             },
         )
     }
@@ -1251,10 +1278,32 @@ impl CanonicalTxEntry {
     /// Reconstructs a full [`SignedPasskeyTx`] by reattaching `w` (used during live block verification).
     pub fn reattach_witness(&self, w: &TxWitnessEntry) -> Result<SignedPasskeyTx, String> {
         self.payload.validate_canonical()?;
+        if w.beacon_seed.is_some()
+            != matches!(self.payload, CanonicalTxPayload::SubmitBeaconSeed { .. })
+        {
+            return Err("TX_WITNESS_MISMATCH: beacon seed presence".into());
+        }
         if w.qvsp_auth_bundle.is_some() {
             return Err("TX_WITNESS_UNSUPPORTED: qvsp_auth_bundle not active in this epoch".into());
         }
         let payload = match &self.payload {
+            CanonicalTxPayload::SubmitBeaconSeed {
+                beacon_round,
+                ciphertext_digest,
+            } => {
+                let ct = w.beacon_seed.as_ref().ok_or("TX_WITNESS_MISSING_SEED")?;
+                if w.initial_pop.is_some()
+                    || !w.dacme_signatures.is_empty()
+                    || ct.is_pruned_seed()
+                    || ct.beacon_digest() != *ciphertext_digest
+                {
+                    return Err("TX_WITNESS_MISMATCH: beacon seed".into());
+                }
+                SystemPrimitivePayload::SubmitBeaconSeed {
+                    beacon_round: *beacon_round,
+                    ciphertext: ct.clone(),
+                }
+            }
             CanonicalTxPayload::Standard { payload } => {
                 if w.initial_pop.is_some() || !w.dacme_signatures.is_empty() {
                     return Err("TX_WITNESS_MISMATCH: unexpected auxiliary witness fields".into());
@@ -1361,6 +1410,13 @@ impl CanonicalTxEntry {
     pub fn into_witness_free_tx(&self) -> Result<SignedPasskeyTx, String> {
         self.payload.validate_canonical()?;
         let payload = match &self.payload {
+            CanonicalTxPayload::SubmitBeaconSeed {
+                beacon_round,
+                ciphertext_digest,
+            } => SystemPrimitivePayload::SubmitBeaconSeed {
+                beacon_round: *beacon_round,
+                ciphertext: crate::pq_vetkd::PqVetKdCiphertext::pruned_seed(*ciphertext_digest),
+            },
             CanonicalTxPayload::Standard { payload } => payload.clone(),
             CanonicalTxPayload::RegisterAccount {
                 new_account_id,
@@ -1476,6 +1532,24 @@ pub enum CanonicalSysOpEntry {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fee: Option<CanonicalTxEntry>,
     },
+    SubmitBeaconSeed {
+        #[cbor(key = 5)]
+        round: u64,
+        #[cbor(key = 6)]
+        account: AccountId,
+        #[cbor(key = 7)]
+        ciphertext_digest: ByteArray<32>,
+    },
+    ArchivePublicTimelockKey {
+        #[cbor(key = 8)]
+        unlock_unix_secs: u64,
+        #[cbor(key = 9)]
+        height: u64,
+        #[cbor(key = 10)]
+        timestamp_unix_ms: u64,
+        #[cbor(key = 11)]
+        packed_sk_digest: ByteArray<32>,
+    },
 }
 
 /// Detached witness entry for a single [`CanonicalSysOpEntry`] (`RFC-004` §3.3).
@@ -1492,6 +1566,14 @@ pub enum SysOpWitnessEntry {
         #[cbor(key = 3)]
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fee_witness: Option<TxWitnessEntry>,
+    },
+    BeaconSeed {
+        #[cbor(key = 4)]
+        ciphertext: crate::pq_vetkd::PqVetKdCiphertext,
+    },
+    PublicTimelockKey {
+        #[cbor(key = 5)]
+        packed_sk_cbor: ByteBuf,
     },
 }
 
@@ -1511,7 +1593,10 @@ impl CanonicalSysOpEntry {
             Self::Standard { op } => {
                 if matches!(
                     op,
-                    SystemOp::Threshold { .. } | SystemOp::EnqueueGatewayOrder { .. }
+                    SystemOp::Threshold { .. }
+                        | SystemOp::EnqueueGatewayOrder { .. }
+                        | SystemOp::SubmitBeaconSeed { .. }
+                        | SystemOp::ArchivePublicTimelockKey { .. }
                 ) {
                     return Err(
                         "NON_CANONICAL_SYSOP: witness-bearing SystemOp wrapped in Standard".into(),
@@ -1519,7 +1604,9 @@ impl CanonicalSysOpEntry {
                 }
                 Ok(())
             }
-            Self::Threshold { .. } => Ok(()),
+            Self::Threshold { .. }
+            | Self::SubmitBeaconSeed { .. }
+            | Self::ArchivePublicTimelockKey { .. } => Ok(()),
             Self::EnqueueGatewayOrder { request, fee } => {
                 request.payload.validate_canonical()?;
                 if let Some(f) = fee {
@@ -1533,6 +1620,43 @@ impl CanonicalSysOpEntry {
     pub fn reattach_witness(&self, w: &SysOpWitnessEntry) -> Result<SystemOp, String> {
         self.validate_canonical()?;
         match (self, w) {
+            (
+                Self::SubmitBeaconSeed {
+                    round,
+                    account,
+                    ciphertext_digest,
+                },
+                SysOpWitnessEntry::BeaconSeed { ciphertext },
+            ) => {
+                if ciphertext.is_pruned_seed() || ciphertext.beacon_digest() != *ciphertext_digest {
+                    return Err("SYSOP_WITNESS_MISMATCH: beacon seed".into());
+                }
+                Ok(SystemOp::SubmitBeaconSeed {
+                    round: *round,
+                    account: *account,
+                    ciphertext: ciphertext.clone(),
+                })
+            }
+            (
+                Self::ArchivePublicTimelockKey {
+                    unlock_unix_secs,
+                    height,
+                    timestamp_unix_ms,
+                    packed_sk_digest,
+                },
+                SysOpWitnessEntry::PublicTimelockKey { packed_sk_cbor },
+            ) => {
+                use sha3::Digest;
+                if sha3::Sha3_256::digest(packed_sk_cbor).as_slice() != &**packed_sk_digest {
+                    return Err("SYSOP_WITNESS_MISMATCH: public timelock key".into());
+                }
+                Ok(SystemOp::ArchivePublicTimelockKey {
+                    unlock_unix_secs: *unlock_unix_secs,
+                    height: *height,
+                    timestamp_unix_ms: *timestamp_unix_ms,
+                    packed_sk_cbor: packed_sk_cbor.clone(),
+                })
+            }
             (Self::Standard { op }, SysOpWitnessEntry::None) => Ok(op.clone()),
             (Self::Threshold { command }, SysOpWitnessEntry::Threshold { witness }) => {
                 Ok(SystemOp::Threshold {
@@ -1571,6 +1695,16 @@ impl CanonicalSysOpEntry {
     pub fn into_witness_free_sysop(&self) -> Result<SystemOp, String> {
         self.validate_canonical()?;
         match self {
+            Self::SubmitBeaconSeed {
+                round,
+                account,
+                ciphertext_digest,
+            } => Ok(SystemOp::SubmitBeaconSeed {
+                round: *round,
+                account: *account,
+                ciphertext: crate::pq_vetkd::PqVetKdCiphertext::pruned_seed(*ciphertext_digest),
+            }),
+            Self::ArchivePublicTimelockKey { .. } => Err("MISSING_PERMANENT_TIMELOCK_KEY".into()),
             Self::Standard { op } => Ok(op.clone()),
             Self::Threshold { command } => Ok(SystemOp::Threshold {
                 command: command.into_witness_free_command(),
@@ -1645,6 +1779,11 @@ pub struct StoredCanonicalBlock {
     pub delivered_receipts: Vec<ThresholdSyscallReceipt>,
     #[cbor(key = 7)]
     pub pending_syscalls_root: ByteArray<32>,
+    /// Standalone archive operations publish permanent state. A digest alone
+    /// cannot recreate the key. Simplex derives it from the threshold receipt.
+    #[cbor(key = 8)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub public_timelock_keys: Vec<ByteBuf>,
 }
 
 impl StoredCanonicalBlock {
@@ -1658,6 +1797,16 @@ impl StoredCanonicalBlock {
             pos_seal: blk.pos_seal.clone(),
             delivered_receipts: blk.delivered_receipts.clone(),
             pending_syscalls_root: ByteArray::new(blk.pending_syscalls_root),
+            public_timelock_keys: blk
+                .system_ops
+                .iter()
+                .filter_map(|op| match op {
+                    SystemOp::ArchivePublicTimelockKey { packed_sk_cbor, .. } => {
+                        Some(packed_sk_cbor.clone())
+                    }
+                    _ => None,
+                })
+                .collect(),
         }
     }
 
@@ -1678,8 +1827,23 @@ impl StoredCanonicalBlock {
             return Err("CANONICAL_BLOCK_HEADER_SUMMARY_MISMATCH".into());
         }
         let mut system_ops = Vec::with_capacity(self.canonical_sys_ops.len());
+        let mut keys = self.public_timelock_keys.iter();
         for c in &self.canonical_sys_ops {
-            system_ops.push(c.into_witness_free_sysop()?);
+            system_ops.push(
+                if matches!(c, CanonicalSysOpEntry::ArchivePublicTimelockKey { .. }) {
+                    c.reattach_witness(&SysOpWitnessEntry::PublicTimelockKey {
+                        packed_sk_cbor: keys
+                            .next()
+                            .ok_or("MISSING_PERMANENT_TIMELOCK_KEY")?
+                            .clone(),
+                    })?
+                } else {
+                    c.into_witness_free_sysop()?
+                },
+            );
+        }
+        if keys.next().is_some() {
+            return Err("EXTRA_PERMANENT_TIMELOCK_KEY".into());
         }
         let mut txs = Vec::with_capacity(self.canonical_txs.len());
         for c in &self.canonical_txs {

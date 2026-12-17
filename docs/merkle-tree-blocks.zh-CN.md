@@ -108,6 +108,9 @@ QuantumTrust 的外科手术式方案精准划定了边界：
 - **解耦 `tx_id`**：`SignedPasskeyTx::signing_digest()` 只哈希业务载荷与 `dACME` 规范签名原文（`canonical_message`），不哈希外层签名体与开户 `initial_pop`。由此保证剥离后的 `CanonicalTxEntry::tx_id()` 与原始 `signing_digest()` **逐比特恒等**；
 - **剥离高频一次性鉴权大签名（占日常流量 >99.9%）**：用户 Passkey 的 `3,309 B` `ML-DSA-65` 签名、开户持有证明 `initial_pop`、`dACME` 见证的 `3,309 B` 签名体，以及 `SystemOp::Threshold` 外层中继投票签名，全部移入 `DetachedWitnessBundle`（实时投票时全网严格验签，24 小时后可安全裁剪）；
 - **在规范块体保留确定性状态线索**：`dACME` 按 `(domain, validator_id)` 严格单调递增保留每条仅 `~103 B` 的无签名元数据 `StrippedDAcmeAttestation`（实时入块拒绝任何未知见证者或坏签名，重放时零歧义还原防重放表）；极低频的双分支争议证据完整保留在 `CanonicalTxEntry` 中，日常磁盘成本几乎为零，却换来 **`replay_canonical_block` 在无任何见证包的情况下 100% 逐比特复现每一个历史 `state_root` 与 `block_state_root`**！
+- **信标和时间锁见证**。种子交易与系统操作只在规范条目中保留轮次、贡献者及密文的 SHA3-256 承诺。在线节点必须取得并校验完整见证。冷回放依赖已认证的结算块头恢复输出和罚没名单，并核对冻结承诺、贡献者及状态根。公开 UTC 密钥永久保存在状态中，单机归档还保留重放所需的公开密钥字节。
+
+本次公测网前变更涉及种子签名摘要和规范编码。开发网络需要协调验证者与客户端升级。旧种子签名以及使用内联编码的历史区块与新的承诺格式不兼容。
 
 ---
 

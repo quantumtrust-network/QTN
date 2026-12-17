@@ -198,6 +198,7 @@ $$\text{外部真实付费流入（法币 / USDC} \rightarrow \text{QTN 买入�
 - **统一状态树与 `QtnStateDb`（[RFC-002](storage-architecture-rfc.zh-CN.md)）**：退役旧版 `merkle.rs` `accounts_root`，收敛为 17 个域分离命名空间（`GLOBAL`、`ACCT`、`DELEG`、`RVOTE`、`CERT`、`IDENT`、`DACME`、`SIGNER`、`COMM`、`SLASH`、`REWARD`、`SYSCALL`、`RECEIPT`、`SYSOP`、`THIST`、`BBUF`、`BEACON`，键格式 `Sha256("QTN-STATE-V8|<NS>|" || canonical_id)`，运行于 `partitioned::p64k`），单根同时支持当前值包含证明（`KeyValueProof` / `Inclusion`）与不存在性证明（`ExclusionProof`）。
 - **轻客户端**：`GET /chain/account/{id}/proof`（及多机验证节点 `GET /rpc/account/{id}/proof`、`GET /rpc/cert/{smt_key_hex}/proof`、`GET /rpc/randomness/*`）返回账户/证书/随机信标状态、包含或不存在证明、最新区块头字段及其终局签名；`qtn-cli verify account-proof --consensus-pk-digest <hex>`（以及 `qtn-cli beacon verify` / `verify timestamp-token`）依次校验叶子 → `state_root` → `QTN-BLOCK-STATE-ROOT-V8|` → 签名。
 - **不再有块外状态变更**：非直接用户签名的网关与 Simplex 门限动作——全部 **17 类强类型 `SystemOp`**（`FaucetCredit`、`RegisterAccount`、`SeedSponsorAccount`、`MintGasByBurn`、`UpsertCertRecord`、`AppendMtcLogEntry`、`RevokeCertRecord`、`SetCertOwner`、`BindIdentity`、`SupersedeIdentity`、`RotateCredential`、`SlashValidator`、`SubmitBeaconSeed`、`AnchorTimestampDigest`、`ArchivePublicTimelockKey`、`Threshold` 与 `EnqueueGatewayOrder`）——先记入日志再封装入区块（`system_ops_root`）；网关手续费与其操作在同一区块中原子结算。
+- 已认证 L1 验证者通过 `SubmitBeaconSeed` 签名交易补交种子需支付 `50 Gas`，提议者系统操作免费。任意账户对同一摘要重复提交经认证的 TSA 请求均可免费获取原始锚点。
 - **重放**：区块携带完整交易、系统操作、网关手续费与出块熵；`QuantumTrustChain::replay_block` 以记录的高度、时间戳、熵与系统调用回执从父状态重新执行区块，并要求结果与记录完全一致。限制：重放方需要相同的创世配置（CA 身份、证明者公钥）；完整区块体只保留最近 128 个（摘要保留 65,536 个），尚无区块体导出/归档格式；系统操作由运营方授权，而非用户签名。
 
 ---

@@ -13,6 +13,7 @@
 //! - **[`ChainClock::Manual`] (`genesis_unix_ms == 0`)**: clockless unit tests & deterministic
 //!   simulations (`height = prev + 1`, `emission_slots = clamp(delta_h, 1, 1800)`).
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -51,6 +52,8 @@ pub struct MonotonicWallClock {
     anchor_unix_ms: u64,
     last_returned_ms: u64,
     jump_events: u64,
+    last_drift_ms: u64,
+    next_warning_ms: u64,
 }
 
 /// Threshold above which a divergence between `SystemTime` and monotonic `Instant` elapsed time
@@ -64,6 +67,8 @@ impl MonotonicWallClock {
             anchor_unix_ms: initial_unix_ms,
             last_returned_ms: initial_unix_ms,
             jump_events: 0,
+            last_drift_ms: 0,
+            next_warning_ms: 0,
         }
     }
 
@@ -81,6 +86,7 @@ impl MonotonicWallClock {
         let drift = sys_unix_ms.abs_diff(predicted);
         if drift > CLOCK_JUMP_DETECT_THRESHOLD_MS {
             self.jump_events = self.jump_events.saturating_add(1);
+            self.last_drift_ms = drift;
             // Re-anchor steady baseline to current system UTC:
             self.anchor_steady_ms = steady_ms;
             self.anchor_unix_ms = sys_unix_ms;
@@ -105,6 +111,18 @@ impl MonotonicWallClock {
     }
 }
 
+pub const CLOCK_WARNING_INTERVAL_MS: u64 = 30_000;
+static CLOCK_JUMPS: AtomicU64 = AtomicU64::new(0);
+static LAST_DRIFT_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Host-wide jump count and absolute drift of the last jump, in milliseconds.
+pub fn clock_health() -> (u64, u64) {
+    (
+        CLOCK_JUMPS.load(Ordering::Relaxed),
+        LAST_DRIFT_MS.load(Ordering::Relaxed),
+    )
+}
+
 /// Monotonicity-protected local UNIX wall clock in milliseconds backed by `Instant` drift
 /// detection so small NTP backward slews never regress time, while anomalous forward UTC jumps
 /// recover once NTP corrects the host clock instead of permanently pinning the process (`B22`).
@@ -115,15 +133,21 @@ pub fn monotonic_unix_now_ms() -> u64 {
         let now = unix_now_ms();
         (inst, Mutex::new(MonotonicWallClock::new(now, 0)))
     });
+    let mut guard = lock.lock().unwrap();
     let sys_ms = unix_now_ms();
     let steady_ms = epoch_inst.elapsed().as_millis() as u64;
-    let mut guard = lock.lock().unwrap();
     let (out, jumped) = guard.sample(sys_ms, steady_ms);
     if jumped {
-        eprintln!(
-            "[qtn-clock] WARNING: host UTC clock jump detected (sys_ms={sys_ms}, steady_ms={steady_ms}, returned={out}, jumps={})",
-            guard.jump_events()
-        );
+        let jumps = guard.jump_events();
+        CLOCK_JUMPS.store(jumps, Ordering::Relaxed);
+        LAST_DRIFT_MS.store(guard.last_drift_ms, Ordering::Relaxed);
+        if steady_ms >= guard.next_warning_ms {
+            guard.next_warning_ms = steady_ms.saturating_add(CLOCK_WARNING_INTERVAL_MS);
+            drop(guard);
+            eprintln!(
+                "[qtn-clock] WARNING: host UTC clock jump detected (sys_ms={sys_ms}, steady_ms={steady_ms}, returned={out}, jumps={jumps})"
+            );
+        }
     }
     out
 }

@@ -219,6 +219,7 @@ fn authorized_derivation_is_delivered_once_and_replays_without_l2() {
     assert_eq!(replay.v8_state_root(), expiring.v8_state_root());
     let entry = leader.pending_syscalls[0].execution().unwrap();
     let d = entry.derivation.as_ref().unwrap();
+    let previous_use = (d.session_id, d.slot_id);
     let session = Session {
         chain: chain_id,
         epoch: 1,
@@ -364,6 +365,163 @@ fn authorized_derivation_is_delivered_once_and_replays_without_l2() {
     assert!(leader
         .execute_simplex_block(caller, 4, ts + 8000, 4, [11; 32], ops, vec![])
         .is_err());
+
+    // Continue from the delivered order on a separate fork. A fresh call and
+    // perturbation slot let us exercise real beacon settlement on a cold replica.
+    {
+        use qtn_core::{
+            block::StoredCanonicalBlock,
+            pq_vetkd::{
+                derive_public_transport_keypair, VetKdIdentityScope, DEFAULT_STRONG_BEACON_IDENTITY,
+            },
+            state_delta::{beacon_round_state_key, BeaconNamespaceEntry},
+        };
+        let mut live = genesis
+            .instantiate_chain(&leader.export_ledger_snapshot())
+            .unwrap();
+        live.beacon_window_slots = 6;
+        let validators: Vec<_> = live.committee_epochs[&Slot::VetKd]
+            .members
+            .values()
+            .copied()
+            .take(4)
+            .collect();
+        live.set_beacon_l1_validators(validators.iter().copied());
+        let mut cold = genesis
+            .instantiate_chain(&live.export_ledger_snapshot())
+            .unwrap();
+        let scope =
+            VetKdIdentityScope::BeaconRound { round: 1 }.canonical_scope_for_chain(chain_id);
+        let identity = DEFAULT_STRONG_BEACON_IDENTITY;
+        let (tpk, _) = derive_public_transport_keypair(chain_id, &scope, identity);
+        for h in 4..=8u64 {
+            let proposer = if h == 5 { validators[1] } else { caller };
+            let ops = match h {
+                4 | 5 => {
+                    let mut ct =
+                        pq_vetkd_encrypt(&master, &scope, identity, &[h as u8; 32], &mut rng);
+                    if h == 5 {
+                        ct.encrypted_payload[0] ^= 1;
+                    }
+                    vec![SystemOp::SubmitBeaconSeed {
+                        account: proposer,
+                        round: 1,
+                        ciphertext: ct,
+                    }]
+                }
+                6 => vec![],
+                _ => {
+                    let entry = live.pending_syscalls[0].execution().unwrap();
+                    assert_eq!(entry.beacon_round, Some(1));
+                    let action = if h == 7 {
+                        let roster = Roster {
+                            state: &live.committee_epochs[&Slot::VetKd],
+                            registrations: &live.l2_signers,
+                        };
+                        let request = entry
+                            .authorization(&roster, &(&ids, roster.pair_root().unwrap()))
+                            .unwrap();
+                        Action::AuthorizeVetKdAttempt {
+                            signers: ids.clone(),
+                            votes: votes("AuthorizeVetKdAttempt", &request.authorization_id),
+                        }
+                    } else {
+                        let attempt = entry.derivation.as_ref().unwrap();
+                        assert_ne!(attempt.session_id, previous_use.0);
+                        assert_ne!(attempt.slot_id, previous_use.1);
+                        let session = Session {
+                            chain: chain_id,
+                            epoch: 1,
+                            sid: attempt.session_id,
+                            use_index: attempt.use_index,
+                            slot_id: attempt.slot_id,
+                            decision: hash("VetKdDecision", attempt).unwrap(),
+                            request: *entry.context.request_digest,
+                            signers: &attempt.signers,
+                            master: &master,
+                            scope: &scope,
+                            identity,
+                            ct: None,
+                            tpk: &tpk,
+                            versions: &versions,
+                        };
+                        let (masks, _) = qtn_core::pq_vetkd::run_quorum_distributed_sample_g(
+                            &replicas,
+                            &ids,
+                            attempt.session_id,
+                            attempt.slot_id,
+                            &scope,
+                            identity,
+                            &mut rng,
+                        )
+                        .unwrap();
+                        let shares: Vec<_> = ids
+                            .iter()
+                            .map(|id| {
+                                session
+                                    .contribute(&replicas[id], &masks, &secrets[id])
+                                    .unwrap()
+                            })
+                            .collect();
+                        let aggregate = session.aggregate(&shares, &auth, &roots).unwrap();
+                        let output_digests: BTreeMap<u32, Id> = shares
+                            .iter()
+                            .map(|c| (c.node, Id::new(*c.claim().unwrap().output_digest)))
+                            .collect();
+                        let contributions_root =
+                            Id::new(hash("VetKdContributions", &shares).unwrap());
+                        let ack = hash(
+                            "VetKdAggregatedReceipt",
+                            &(attempt, contributions_root, &output_digests, &aggregate),
+                        )
+                        .unwrap();
+                        Action::DeliverVetKdReceipt {
+                            derivation: VetKdAggregatedReceipt {
+                                contributions_root,
+                                aggregate,
+                                output_digests,
+                                witnesses: votes("VetKdAggregatedReceipt", &ack),
+                            },
+                        }
+                    };
+                    vec![SystemOp::Threshold {
+                        command: Command {
+                            call_id: entry.context.call_id,
+                            action,
+                        },
+                    }]
+                }
+            };
+            let block = live
+                .execute_simplex_block(proposer, h, ts + 2000 * h, h, [0; 32], ops, vec![])
+                .unwrap();
+            let settlement = match live.beacon_entries.get(&beacon_round_state_key(1)) {
+                Some(BeaconNamespaceEntry::StrongBeacon { strong_beacon }) => {
+                    assert_eq!(h, 8);
+                    assert!(!strong_beacon.weak);
+                    assert_eq!(strong_beacon.slashed_contributors, vec![validators[1]]);
+                    Some(strong_beacon.clone())
+                }
+                _ => None,
+            };
+            let header = block.to_standalone_simplex_header(
+                live.latest_strong_beacon,
+                live.latest_strong_beacon_round,
+                settlement,
+            );
+            let canonical = StoredCanonicalBlock::from_finalized(header, &block, "beacon");
+            cold.replay_canonical_block(&canonical, None).unwrap();
+            assert_eq!(cold.v8_state_root(), live.v8_state_root());
+            assert_eq!(
+                cold.header_log_frontier.root_hash(),
+                live.header_log_frontier.root_hash()
+            );
+            assert!(cold.beacon_buffer.values().all(|r| r.ciphertext.is_none()));
+        }
+        assert_eq!(cold.latest_strong_beacon_round, 1);
+        assert_eq!(cold.latest_strong_beacon, live.latest_strong_beacon);
+        assert!(cold.beacon_buffer.is_empty());
+    }
 
     // Post-delivery challenge (`V05`) regressions:
     // 1. Open challenge without revealing `tsk`, exonerate honest `ids[0]`, reject false refund

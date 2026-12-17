@@ -2315,14 +2315,29 @@ fn proxy_to_validators_accept(
         && !upstream_path.contains(".p/")
         && (upstream_path.starts_with("/rpc/tlog/tile/")
             || (upstream_path.starts_with("/rpc/mtc/") && upstream_path.contains("/tile/")));
-    if tile {
+    // Public immutable proofs share the bounded cache with sealed tiles. The
+    // query and representation both affect the validator's finality evidence.
+    let proof = method == "GET"
+        && (upstream_path.starts_with("/rpc/tsa/")
+            || upstream_path.starts_with("/rpc/timelock/")
+            || (upstream_path.starts_with("/rpc/randomness/")
+                && !upstream_path.starts_with("/rpc/randomness/latest")));
+    let cache_key = if proof {
+        format!(
+            "{}|{upstream_path}",
+            accept.to_ascii_lowercase().contains("application/cbor")
+        )
+    } else {
+        upstream_path.to_owned()
+    };
+    if tile || proof {
         let hit = pool
             .inner
             .tiles
             .lock()
             .unwrap()
             .entries
-            .get(upstream_path)
+            .get(&cache_key)
             .cloned();
         if let Some(hit) = hit.filter(|hit| hit.expires > Instant::now()) {
             return write_http_response_with_headers(
@@ -2348,10 +2363,14 @@ fn proxy_to_validators_accept(
         timeout,
     ) {
         Ok((status, reason, ct, cc, ra, resp_body)) => {
-            if tile && status == 200 && ct == "application/octet-stream" && ra.is_none() {
+            if status == 200
+                && ra.is_none()
+                && ((tile && ct == "application/octet-stream")
+                    || (proof && matches!(ct.as_str(), "application/json" | "application/cbor")))
+            {
                 if let Some(policy) = &cc {
                     pool.inner.tiles.lock().unwrap().insert(
-                        upstream_path,
+                        &cache_key,
                         &ct,
                         policy,
                         resp_body.as_slice().into(),

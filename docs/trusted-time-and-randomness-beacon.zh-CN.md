@@ -109,7 +109,7 @@ QuantumTrust 改用**无状态种子前向单步承诺（Stateless-Seed Forward 
 
 这是整个方案最精妙的密码学巧思——**既然不同签名节点子集派生的格私钥 $\mathbf{sk}_{\text{beacon}}$ 本身不唯一，那就不要拿私钥当随机数，而是拿私钥去“开已冻结的密封盲盒”！**
 
-1. **已认证 L1 种子提交与冻结窗口**：在 30 槽窗口期（触发墙钟槽/高度之前），已认证 L1 验证者（`beacon_l1_validators`，锁定质押 `>= 10 QTN`；用户交易收 `1 Gas` 或由区块提议者打包系统操作，且有未结算种子在 `NS_BEACON_BUF` 时禁止提取解押质押金）离线将 32 字节随机种子加密（`~30 µs`）至规范作用域 `"chain:<chain_id>|beacon-round:<r>"` 与默认子身份 `"seed"`。到达窗口触发点后，共识**立即冻结**该轮收集（`BEACON_ROUND_COLLECTION_FROZEN`），按贡献者 `AccountId` 升序计算 `seed_set_root` 并绑定入 L2 门限提取订单，严禁在交付块夹带本轮种子（`BEACON_SEED_IN_DELIVERY_BLOCK_FORBIDDEN`）。
+1. **已认证 L1 种子提交与冻结窗口**：在 30 槽窗口期（触发墙钟槽/高度之前），已认证 L1 验证者（`beacon_l1_validators`，锁定质押 `>= 10 QTN`；签名交易补交 `SubmitBeaconSeed` 收 `50 Gas`，提议者系统操作免费，且有未结算种子在 `NS_BEACON_BUF` 时禁止提取解押质押金）离线将 32 字节随机种子加密（`~30 µs`）至规范作用域 `"chain:<chain_id>|beacon-round:<r>"` 与默认子身份 `"seed"`。到达窗口触发点后，共识**立即冻结**该轮收集（`BEACON_ROUND_COLLECTION_FROZEN`），按贡献者 `AccountId` 升序计算 `seed_set_root` 并绑定入 L2 门限提取订单，严禁在交付块夹带本轮种子（`BEACON_SEED_IN_DELIVERY_BLOCK_FORBIDDEN`）。
 2. **确定性公开传输密钥对（`tpk_pub`, `tsk_pub`）—— L2 节点与零知识电路“零改动”**：
    - 针对公共信标，`derive_public_transport_keypair` 先对带长度前缀的 `("QTN-VETKD-PUBLIC-TPK-SEED-V1|", chain_id, scope, identity)` 做 `SHA3-256` 导出 32 字节种子，再交给 `ChaCha20Rng` 确定性生成 `(tpk_pub, tsk_pub)`。
    - L2 `qtn-signer` 运行与平时一致的不经意 `SampleG` 盲化提取流程（每槽高次掩码多项式独立重随机，确保公开传输密钥下各节点单份密文亦不额外泄密）；所有 L1 节点用公开 `tsk_pub` 一致解盲并校验 $[A_0 \mid B]\,\mathbf{sk}_{\text{beacon}} \equiv \mathbf{u}_{\text{id}} \pmod Q$、范数界及 `seed_set_root`。
@@ -134,21 +134,33 @@ QuantumTrust 改用**无状态种子前向单步承诺（Stateless-Seed Forward 
   - 针对按轮次查询调用 `derive_strong_beacon_round_randomness`（域标签 `"QTN-STRONG-BEACON-DERIVE-V1|"`，绑定 `(chain_id, round, resolved_height, strong_beacon, app_domain, app_context)`，保证同一业务输入不随查询时刻变化，且拒绝从 `weak == true` 轮次派生）。
 - 在 QTN 内部，**X.509 证书 126-bit 序列号**、**`dACME` 多视角域名核验节点无偏 Fisher-Yates 抽样**与**委员会换届自检挑战值**已全部接入该信标。
 
+dACME 的见证池共有 `n` 个节点，抽样数量为 `min(n, max(13, bft_quorum(n) + 4))`。若只抽取部分节点，同一域名的所有见证必须签署相同的 `issued_at_height`。验证者使用父块或之前保留的 32 个块之一的信标重算抽样，法定人数始终由完整见证池决定。
+
+已有种子但 vetKD 无法入队时，若本轮已持续 `max(4 × 窗口长度, TTL)` 个槽位（无挂钟时按高度计），链上会归档弱轮次、清空缓冲并解除种子占用，不罚没质押。正常解绑冷却期仍然有效。已入队订单使用自身的超时规则。
+
 ### 4.2 后量子公共 UTC 时间锁加密（`TimeLockUnixSec` / 抗量子 `tlock`）
 
 如果你想在今天发布一份加密的安全漏洞详情、密封招标报价、治理选票或定时新闻稿，规定在 **`2027-01-01 00:00:00 UTC`** 准时向全社会自动解密公开（哪怕发布者届时早已断网失联）：
 
 1. **发送方 100% 离线零成本加密（`~30 µs`，`0 Gas`）**：只需本地持有 `MPK`，指定未来 Unix UTC 秒级时间戳（规范作用域 `"chain:<chain_id>|timelock-utc:<secs>"`，默认子身份 `"public"`）即可离线生成抗量子密文，无需注册链上账户或联网。
 2. **BFT 时钟严格看门（`HTTP 425 Too Early`）**：单机与多机路径统一以链上已终局 BFT 时钟（`last_block_timestamp_ms`）为准；在达到 `unlock_unix_secs * 1000` 之前，`GET /chain/timelock/utc/{secs}` 与 `POST /pki/vetkd/derive` 均严格拦截并返回 `425 Too Early` 及 `Retry-After` 倒计时响应头。
-3. **一次写死归档，全网 CDN 免费离线解密（纯格载荷 `29,568 B`）**：到点解锁后，首个使用 `--public-tpk` 触发提取的调用者（`50 Gas`，并发/重复提取自动去重）触发一次写死（write-once）链上归档 `PublicTimelockKeyRecord`（22-bit 偏移二进制 `PackedVetKdIdentityKeyV3` 纯格载荷 `29,568 B` 加紧凑 CBOR 元数据）至 `NS_BEACON`。此后全球读者访问 `GET /chain/timelock/utc/{secs}`（JSON 响应带 `Cache-Control: public, max-age=60` + `Vary: Accept`，原始 CBOR `?format=cbor` 带 `Cache-Control: public, max-age=31536000, immutable`）即可 **`0 Gas` 免费**拿回解锁密钥并在本地以 **`~34 µs`/条**的速度离线解密！
+3. **一次写死归档，全网 CDN 免费离线解密（纯格载荷 `29,568 B`）**：到点解锁后，首个使用 `--public-tpk` 触发提取的调用者（`50 Gas`，并发/重复提取自动去重）触发一次写死（write-once）链上归档 `PublicTimelockKeyRecord`（22-bit 偏移二进制 `PackedVetKdIdentityKeyV3` 纯格载荷 `29,568 B` 加紧凑 CBOR 元数据）至 `NS_BEACON`。此后全球读者访问 `GET /chain/timelock/utc/{secs}`（单机 JSON 响应带 `Cache-Control: public, max-age=60` + `Vary: Accept`，原始 CBOR `?format=cbor` 带 `Cache-Control: public, max-age=31536000, immutable`）即可 **`0 Gas` 免费**拿回解锁密钥并在本地以 **`~34 µs`/条**的速度离线解密！
 
 ### 4.3 后量子可信时间戳服务（`AnchorTimestampDigest` / `POST /pki/tsa/timestamp`）
 
-传统 RFC 3161 时间戳中心依赖单一商业机构保管一把 RSA/ECDSA 私钥。QuantumTrust 的原生后量子时间戳服务（**`1 Gas`**，`GAS_COST_LIGHT_STATE`）将任意合同、代码发布包或科研数据的 32 字节 `SHA3-256` 摘要写入 `NS_BEACON`（`TimestampAnchorRecord`）——单机通过 `POST /pki/tsa/timestamp`、多机通过签名 Passkey 交易 `AnchorTimestampDigest`（`qtn-cli beacon tsa --multi-host`）及只读查询 `GET /pki/tsa/timestamp/{digestHex}`（`qtn-cli beacon tsa-get`）提供。同一提交者重试具备幂等性（`200 OK`、不二次扣费），不同提交者不可覆盖已锚定摘要（针对低熵文档建议使用加盐承诺 `SHA3-256(salt || document)` 防止暴力字典探测）。每张时间戳令牌**同时双向锁死时间窗口**：
+传统 RFC 3161 时间戳中心依赖单一商业机构保管一把 RSA/ECDSA 私钥。QuantumTrust 的原生后量子时间戳服务（**`1 Gas`**，`GAS_COST_LIGHT_STATE`）将任意合同、代码发布包或科研数据的 32 字节 `SHA3-256` 摘要写入 `NS_BEACON`（`TimestampAnchorRecord`）——单机通过 `POST /pki/tsa/timestamp`、多机通过签名 Passkey 交易 `AnchorTimestampDigest`（`qtn-cli beacon tsa --multi-host`）及只读查询 `GET /pki/tsa/timestamp/{digestHex}`（`qtn-cli beacon tsa-get`）提供。任何已认证账户重复 POST 同一摘要都会收到 `200 OK`、`alreadyAnchored: true` 和原提交人 `submitter` 的首份锚定证明，不再扣费。链上签名交易仍拒绝重复锚定（针对低熵文档建议使用加盐承诺 `SHA3-256(salt || document)` 防止暴力字典探测）。每张时间戳令牌**同时双向锁死时间窗口**：
 - **“不晚于区块时刻 $T$ 已存在（RFC 3161 上界语义）”**：`anchored_timestamp_unix_ms` 严格等于终局区块的 `timestamp_unix_ms`，由后量子共识法定人数（单机 `43/64` 或多机 `>= 2f+1` `ML-DSA-65` Simplex 证书）背书；
 - **“绝不可能在区块 $H$ 之前预先伪造”**：存证记录同时绑定该终局区块的 `(fast_beacon, latest_strong_beacon)`。
 
 ---
+
+### 4.4 证明与时钟监控
+
+多机 TSA 证明按序号定位交易或系统操作，核验其在最终化区块头对应子树中的包含路径。系统操作还必须与区块头的高度和时间一致。使用证明前请固定验证者集合或已认证的地标。
+
+多机网关对历史高度、已结算轮次、已锚定摘要和已解锁 UTC 密钥的 JSON 与 CBOR 响应均发送 `Cache-Control: public, max-age=31536000, immutable`。证明反映签发时的状态。获取最新区块请使用 `/chain/randomness/latest`，该端点及未解锁的 `425` 响应均发送 `no-store`。
+
+通过 `/chain/status` 或 `/rpc/status` 读取 `clock_jump_events_total`、`last_clock_drift_ms`（上次跳变的绝对偏差）和 `proposal_lag_warnings_total`。超过 2.5 秒的时钟跳变以及落后超过 60 秒的实时提案均逐次计数，日志按类别限为每 30 秒最多一次。
 
 ## 5. 一分钟命令行动手实操
 

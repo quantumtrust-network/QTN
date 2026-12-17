@@ -67,7 +67,7 @@ flowchart TB
 
 | 逻辑域标签 (`<NS>`) | 键原像 (`canonical_id`) | 值结构 | 轻客户端证明语义 |
 | :--- | :--- | :--- | :--- |
-| `GLOBAL` | 空串 `b""` | 常数大小（~200 B）`GlobalEconomicsState`（高度、时间戳、供应量、销毁/罚没累计、双层 `GasRateState`、`EmissionEmaState`、奖励舍入余数） | 以每块 $O(1)$ 写开销证明全网实时经济学状态与动态汇率 |
+| `GLOBAL` | 空串 `b""` | 大小有界的 `GlobalEconomicsState`（高度、时间戳、供应量、销毁/罚没累计、双层 `GasRateState`、`EmissionEmaState`、奖励舍入余数） | 以每块 $O(1)$ 写开销证明全网实时经济学状态与动态汇率 |
 | `ACCT` | `AccountId`（`16 B`） | `PasskeyAccountState` | `KeyValueProof` 证明账户余额/质押/Gas/凭证；`ExclusionProof` 证明账户未注册 |
 | `DELEG` | `delegator (16B) \|\| validator (16B)` | `u64`（归零时执行 `delete`） | 证明特定委托份额或无委托 |
 | `RVOTE` | `validator_account (16B)` | `u64`（归零或移除时 `delete`） | 证明验证者当前 `r_reserve` 底价选票 |
@@ -82,8 +82,10 @@ flowchart TB
 | `RECEIPT` | `call_id`（`8 B` 大端） | `SyscallReceipt` | 证明已落盘的异步门限签名 / `PQ-vetKD` 回执 |
 | `SYSOP` | `seq`（`8 B` 大端） | `SystemOp`（打包入块后 `delete`） | 持久化排队待封块的网关系统操作 |
 | `THIST` | 记录 ID（`32 B`） | `0x0f` + `Record` | 保留委员会、决定和罚没证据 |
-| `BBUF` | `round (8B 大端) \|\| validator (16B)` | `0x10` + `VetKdIbeCiphertextV3`（`StrongBeacon` 轮次揭盲结算同块立即 `delete`） | 暂存当轮 L1 验证者提交的 32 B 加密随机熵种子（结算后支持 `ExclusionProof` 验证零状态膨胀） |
+| `BBUF` | `round (8B 大端) \|\| validator (16B)` | `0x10` + `BeaconSeedCommitmentRecord`（`StrongBeacon` 轮次揭盲结算同块立即 `delete`） | 提交轮次、贡献者、高度和规范密文的 SHA3-256 摘要（结算后支持 `ExclusionProof` 验证零状态膨胀） |
 | `BEACON` | 子前缀 + `round (8B)` / `unlock_secs (8B)` / `digest (32B)` | `0x11` + `BeaconNamespaceEntry`（`StrongBeaconRecord` / `PublicTimelockKeyRecord` `29,568 B` 22-bit 紧凑私钥 / `TimestampAnchorRecord`） | 证明零偏置 `StrongBeacon` 历史轮次输出、已归档公共 UTC 时间锁解密密钥与后量子 TSA 时间戳锚点 |
+
+在线验证者校验分离的种子见证，并保留密文至结算。重启时从热归档恢复未结算密文，逐项核对 QMDB 承诺。裁剪边界避开进行中的轮次。经认证的冷回放从最终化结算块头读取输出及有序罚没名单，并复核冻结种子根、密钥摘要、贡献者数量和账本根。公共 UTC 密钥永久保存在 `BEACON`。大型 dACME 见证池在 `GLOBAL` 中额外保留至多 32 个历史抽样锚点。
 
 ## 4. 增量 `StateDelta` 与投机 `MerkleizedBatch` 共识流水线
 

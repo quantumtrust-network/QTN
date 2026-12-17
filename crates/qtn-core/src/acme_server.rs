@@ -7352,6 +7352,7 @@ fn handle_http_connection(
             "maxBlockGas": MAX_BLOCK_GAS,
             "costs": {
                 "lightState": GAS_COST_LIGHT_STATE,
+                "submitBeaconSeed": crate::chain_kernel::GAS_COST_BEACON_SEED,
                 "mtcShortlived": GAS_COST_MTC_SHORTLIVED,
                 "mtcEntry": GAS_COST_MTC_ENTRY,
                 "revocation": GAS_COST_REVOCATION,
@@ -7408,7 +7409,10 @@ fn handle_http_connection(
             "pendingBeaconSeedsInBuffer": c.beacon_buffer.len(),
             "archivedBeaconNamespaceEntries": c.beacon_entries.len(),
         });
+        let (jumps, drift) = crate::clock::clock_health();
         let clock_json = json!({
+            "clockJumpEventsTotal": jumps,
+            "lastClockDriftMs": drift,
             "mode": if c.clock == ChainClock::Manual { "manual" } else { "wall-clock" },
             "genesisUnixMs": if c.genesis_unix_ms > 0 { c.genesis_unix_ms } else { c.clock.genesis_unix_ms() },
             "slotMs": SLOT_MS,
@@ -9017,22 +9021,11 @@ fn handle_http_connection(
             return;
         };
         let tsa_key = crate::state_delta::tsa_digest_state_key(&digest);
-        // `B21`: If already anchored by the SAME submitter, flush persistence and return the
-        // existing anchored token idempotently with zero double charge!
+        // A public digest has one authoritative first anchor, regardless of the retrying account.
         if let Some(crate::state_delta::BeaconNamespaceEntry::TimestampAnchor {
             timestamp_anchor,
         }) = st.chain.beacon_entries.get(&tsa_key).cloned()
         {
-            if timestamp_anchor.submitter != acct.account_id {
-                send_acme_problem(
-                    &mut stream,
-                    &mut st,
-                    409,
-                    "urn:ietf:params:acme:error:malformed",
-                    "TSA_DIGEST_ALREADY_ANCHORED: digest was already timestamped by another account",
-                );
-                return;
-            }
             if let Err(e) = st.try_persist_snapshot() {
                 send_acme_problem(
                     &mut stream,
@@ -9074,6 +9067,7 @@ fn handle_http_connection(
             };
             token["status"] = json!("anchored");
             token["idempotentRetry"] = json!(true);
+            token["alreadyAnchored"] = json!(true);
             token["digestHex"] = json!(hex::encode(*timestamp_anchor.digest));
             token["submitter"] = json!(timestamp_anchor.submitter.to_string());
             token["anchoredHeight"] = json!(timestamp_anchor.anchored_height);
@@ -10078,19 +10072,10 @@ fn handle_http_connection(
             let expected_account = acct.account_id;
             let expected_thumbprint = acct.thumbprint.clone();
             let ka = format!("{}.{}", authz.token, acct.thumbprint);
-            let candidate_ids: Vec<NodeId> = st.chain.dacme_attestor_pks.keys().copied().collect();
-            let subset_cap = candidate_ids
-                .len()
-                .min(13usize.max(st.chain.dacme_quorum().saturating_add(4)));
-            let selected_ids = crate::chain_kernel::select_dacme_attestor_subset(
-                &candidate_ids,
-                subset_cap,
-                &st.chain.chain_id,
-                st.chain.height,
-                &st.chain.fast_beacon,
-                &st.chain.latest_strong_beacon,
-                authz.domain.as_bytes(),
-            );
+            let selected_ids = st
+                .chain
+                .dacme_subset_at(st.chain.height, &authz.domain)
+                .expect("current finalized dACME sampling anchor");
             let attestor_pks: BTreeMap<NodeId, [u8; PK_BYTES]> = selected_ids
                 .into_iter()
                 .filter_map(|id| st.chain.dacme_attestor_pks.get(&id).map(|pk| (id, *pk)))

@@ -2431,6 +2431,64 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
             }
         }
         chain.restore_from_state_entries(&static_anchor, *anchor.header_hash, entries)?;
+        // QMDB stores commitments. Restore only this round's outstanding ciphertexts
+        // from hot auth, checking each against the committed digest before use.
+        let heights: std::collections::BTreeSet<_> = chain
+            .beacon_buffer
+            .values()
+            .map(|r| r.committed_height)
+            .collect();
+        for h in heights {
+            let rec = self
+                .get_block_record(h)
+                .await?
+                .ok_or("missing beacon commitment block")?;
+            let block: crate::consensus_node::QtnSimplexBlock =
+                cbor2::from_slice(&rec.simplex_block).map_err(|e| e.to_string())?;
+            let Some(w) = &block.detached_witnesses else {
+                // A restart in the middle of cold catch-up continues from the
+                // authenticated settlement. Live settlement rejects a missing seed.
+                continue;
+            };
+            for (op, witness) in block.canonical_sys_ops.iter().zip(&w.sysop_witnesses) {
+                if let qtn_core::block::CanonicalSysOpEntry::SubmitBeaconSeed {
+                    round,
+                    account,
+                    ..
+                } = op
+                {
+                    if let Some(seed) = chain.beacon_buffer.get_mut(&(*round, *account)) {
+                        let qtn_core::block::SysOpWitnessEntry::BeaconSeed { ciphertext } = witness
+                        else {
+                            return Err("missing system seed witness".into());
+                        };
+                        seed.restore_witness(ciphertext)?;
+                    }
+                }
+            }
+            for (tx, witness) in block.canonical_txs.iter().zip(&w.tx_witnesses) {
+                if let qtn_core::block::CanonicalTxPayload::SubmitBeaconSeed {
+                    beacon_round, ..
+                } = tx.payload
+                {
+                    if let Some(seed) = chain.beacon_buffer.get_mut(&(beacon_round, tx.sender)) {
+                        seed.restore_witness(
+                            witness
+                                .beacon_seed
+                                .as_ref()
+                                .ok_or("missing tx seed witness")?,
+                        )?;
+                    }
+                }
+            }
+            if chain
+                .beacon_buffer
+                .values()
+                .any(|r| r.committed_height == h && r.ciphertext.is_none())
+            {
+                return Err("incomplete hot beacon witness bundle".into());
+            }
+        }
         // Share ONLY the lightweight `O(1)` (`~4 KiB`) frontier-only view with `canonical_chain`
         // so `QtnStorageEngine` remains the single disk-backed tile owner (`R2-MT-02`, `RFC-004` §3.1).
         chain.cert_registry.mtc_logs = self.mtc_store.inner().to_frontier_only_clone();
@@ -3308,6 +3366,66 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
         // Never prune per-block `MlDsa65Certificate`s above `max_covered`: every pruned block MUST
         // be covered by at least one permanent `L1LandmarkRecord` so catch-up never deadlocks!
         let safe_cutoff = requested_min_height.min(max_covered + 1);
+        if safe_cutoff <= self.hot_pruned_below_height {
+            return Ok(self.hot_pruned_below_height);
+        }
+        // Keep a round on one side of the hot/cold boundary. A hot settlement
+        // must be able to check all seed ciphertexts, including after restart.
+        let mut safe_cutoff = safe_cutoff;
+        let global = self.get_global_economics().await?;
+        let mut h = safe_cutoff.saturating_sub(1);
+        while h >= self.hot_pruned_below_height.max(1) {
+            let Some(rec) = self.get_cold_block_record(h).await? else {
+                break;
+            };
+            let Ok(block) =
+                cbor2::from_slice::<crate::consensus_node::QtnSimplexBlock>(&rec.simplex_block)
+            else {
+                break;
+            };
+            if block.settled_strong_beacon.is_some() {
+                break;
+            }
+            let round = block.latest_strong_beacon_round;
+            if global.as_ref().is_some_and(|g| {
+                g.latest_strong_beacon_round == round
+                    && (g.active_beacon_round_start_height >= h
+                        || (g.beacon_window_blocks == 0 && g.beacon_window_slots == 0))
+            }) {
+                // Empty windows slide forward while L2 is offline. Avoid pinning
+                // unrelated witnesses back to the last settlement in that case.
+                break;
+            }
+            if round != 0 {
+                let key = qtn_core::state_delta::beacon_round_state_key(round);
+                if let Some(raw) = self.get_raw_state(&key).await? {
+                    if let DecodedStateEntry::BeaconEntry(
+                        qtn_core::state_delta::BeaconNamespaceEntry::StrongBeacon { strong_beacon },
+                    ) = decode_state_db_entry(&key, &raw)?
+                    {
+                        safe_cutoff = strong_beacon
+                            .resolved_height
+                            .saturating_add(1)
+                            .min(safe_cutoff);
+                        break;
+                    }
+                }
+            }
+            if block.canonical_sys_ops.iter().any(|op| {
+                matches!(
+                    op,
+                    qtn_core::block::CanonicalSysOpEntry::SubmitBeaconSeed { .. }
+                )
+            }) || block.canonical_txs.iter().any(|tx| {
+                matches!(
+                    tx.payload,
+                    qtn_core::block::CanonicalTxPayload::SubmitBeaconSeed { .. }
+                )
+            }) {
+                safe_cutoff = h;
+            }
+            h -= 1;
+        }
         if safe_cutoff <= self.hot_pruned_below_height {
             return Ok(self.hot_pruned_below_height);
         }

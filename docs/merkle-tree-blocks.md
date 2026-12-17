@@ -98,6 +98,9 @@ Simply stripping every large byte array out of transactions would break determin
 - **Clean-Slate `tx_id` Decoupling**: `SignedPasskeyTx::signing_digest()` hashes the canonical payload and `dACME` `canonical_message()`s without hashing outer Passkey signatures or registration `initial_pop`s, guaranteeing `CanonicalTxEntry::tx_id() == SignedPasskeyTx::signing_digest()` bit-for-bit even after witness pruning;
 - **Detached High-Frequency PQ Signatures**: `3,309 B` Passkey signatures, `RegisterAccount` `initial_pop`s, `3,309 B` `dACME` attestation signatures, and outer `SystemOp::Threshold` relay vote signatures move into `DetachedWitnessBundle`;
 - **Intact Deterministic State Inputs**: `CanonicalTxEntry` keeps strictly `(domain, validator_id)`-sorted `~103 B` `StrippedDAcmeAttestation` metadata (live execution rejects any unknown attestor or invalid active-attestor signature so live and replay writes to the anti-replay table never diverge) and retains rare two-branch dispute payloads intact. As a result, **`replay_canonical_block` reproduces every `state_root` and `block_state_root` bit-for-bit without `DetachedWitnessBundle`**.
+- **Beacon and timelock witnesses**. The canonical seed entry binds the round, contributor and SHA3-256 ciphertext commitment. Live nodes must fetch and verify the full witness. After pruning, replay checks the frozen commitments, contributor counts and state roots using the output and slashing list from the authenticated settlement header. Public UTC keys remain in permanent state. Standalone archives keep the public key bytes needed for replay.
+
+These pre-testnet changes affect seed signing digests and canonical encoding. Coordinate validator and client upgrades on a development network. Old seed signatures and archived blocks that used the inline encoding are incompatible with the new commitment format.
 
 ---
 

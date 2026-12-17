@@ -307,10 +307,11 @@ QTN 在链上彻底解耦法币/稳定币逻辑且**不设任何特权链上 Spo
 
 | 操作类别 | 固定成本（`Gas`） | 创世基准折算（`@ 0.01 QTN/Gas`） | 协议定价与安全设计说明 |
 | :--- | :---: | :---: | :--- |
-| **轻量状态交易**（转账、`BurnQtnForGas`、`TransferGas`、汇率投票、质押/委托/领奖、Passkey 轮换与链上 `pq_lock`、开户、设守护人、随机信标种子、可信时间戳锚定） | **`1`** | `0.01 QTN` | 单次 `COSE_Sign1` 验签与状态叶更新（注：ACME 网关 `keyChange` 作为日志化 `SystemOp` 不扣减交易 `Gas`） |
+| **轻量状态交易**（转账、`BurnQtnForGas`、`TransferGas`、汇率投票、质押/委托/领奖、Passkey 轮换与链上 `pq_lock`、开户、设守护人、可信时间戳锚定） | **`1`** | `0.01 QTN` | 单次 `COSE_Sign1` 验签与状态叶更新（注：ACME 网关 `keyChange` 作为日志化 `SystemOp` 不扣减交易 `Gas`） |
 | **7 天短期 MTC 证书注册**（`shortlived: true`） | **`2`** | `0.02 QTN` | 鼓励 Chrome `CQRP` 7 天短期自动化高频续期 |
 | **标准 90 天 MTC 证书 / `PQ-ICCSA` 注册与轮换** | **`5`** | `0.05 QTN` | 高度-8 瓦片透明日志与活跃注册表写入（最长 100 天状态驻留） |
 | **证书 / ACME / `PQ-ICCSA` 紧急吊销（`RevokeCert`）** | **`0`（免费）** | **`0.00 QTN`（网关豁免限流）** | **签发时已完成预付；网关 `/acme/revoke-cert` 与 `/pki/iccsa/revoke` 永不因余额为 `0` 或限流受阻** |
+| **`SubmitBeaconSeed` 签名补交** | **`50`** | `0.50 QTN` | 包含格密文与验证成本，提议者系统操作免费 |
 | **`PQ-vetKD` 门限机密密钥派生** | **`50`** | `0.50 QTN` | `9-of-13` 稠密三元 Ring-LWE 盲化 Module-MP12 身份密钥提取 + 争议按需触发 `VetKdExtractShareAir` 追责 |
 | **`9-of-13` 门限 `ML-DSA-65` X.509 短期证书（7 天）** | **`80`** | `0.80 QTN` | 交互式拒绝采样门限签名 + 双层 CRL 维护（较 90 天享 `33%` 折扣） |
 | **`9-of-13` 门限 `ML-DSA-65` X.509 标准证书（90 天）** | **`120`** | `1.20 QTN` | 多节点 dACME 见证 + `9-of-13` `ML-DSA-65` 签名 + 90 天 CRL 状态追踪（经济引导向 MTC 迁移） |

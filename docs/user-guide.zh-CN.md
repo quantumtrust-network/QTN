@@ -162,7 +162,8 @@ QuantumTrust 已移除 PoW 挖矿能耗损耗，采用 **E-RoT（均衡信任根
 
 ### 2.4 区块、系统操作与可重放性
 
-- 每个区块携带完整用户交易，以及全部 **17 类强类型系统操作（`SystemOp`）**（水龙头、ACME 开户与欢迎销毁、EAB 赞助账户初始化、`AppendMtcLogEntry` 高度-8 瓦片 MTC 日志追加、证书注册表记录、证书归属、身份绑定与取代、吊销、`keyChange`、验证者罚没、`SubmitBeaconSeed` 验证者加密随机熵种子、`AnchorTimestampDigest` 后量子 TSA 时间戳锚定、`ArchivePublicTimelockKey` 公共 UTC 时间锁密钥归档，以及 Simplex `Threshold` 命令与 `EnqueueGatewayOrder` 订单），统一由区块状态根（`QTN-BLOCK-STATE-ROOT-V8|`）承诺。网关绝不会绕过区块直接修改账本。
+- 在线区块携带可还原的用户交易，以及全部 **17 类强类型系统操作（`SystemOp`）**（水龙头、ACME 开户与欢迎销毁、EAB 赞助账户初始化、`AppendMtcLogEntry` 高度-8 瓦片 MTC 日志追加、证书注册表记录、证书归属、身份绑定与取代、吊销、`keyChange`、验证者罚没、`SubmitBeaconSeed` 验证者加密随机熵种子、`AnchorTimestampDigest` 后量子 TSA 时间戳锚定、`ArchivePublicTimelockKey` 公共 UTC 时间锁密钥归档，以及 Simplex `Threshold` 命令与 `EnqueueGatewayOrder` 订单），统一由区块状态根（`QTN-BLOCK-STATE-ROOT-V8|`）承诺。网关绝不会绕过区块直接修改账本。
+- 已认证 L1 验证者通过 `SubmitBeaconSeed` 签名交易补交种子需支付 `50 Gas`，提议者系统操作免费。任意账户对同一摘要重复提交经认证的 TSA 请求均可免费获取原始锚点。
 - `GET /chain/blocks` 的 `system_op_kinds` 字段列出每块包含的系统操作类型；`GET /chain/block/{h}` 在区块仍保留于内存时（最近 128 块）返回完整区块体。
 - `QuantumTrustChain::replay_block` 可从父状态逐块重新执行并要求结果完全一致；系统操作仍由运营方授权（非用户签名），且重放方需要相同的创世配置。
 

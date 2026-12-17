@@ -111,7 +111,7 @@ qtn/
 | **`PQ-vetKD` 密钥派生指南** | 面向普通读者：`~30 µs` 纯离线身份加密、盲化提取、时间锁与代数自检 | [简体中文](docs/pq-vetkd.zh-CN.md) · [English](docs/pq-vetkd.md) |
 | **`MTC` 默克尔树证书指南** | 面向普通读者：不足 `1 KB` 的 IETF PLANTS 证明、双形态签发与 `C2SP` 静态瓦片 | [简体中文](docs/merkle-tree-certificates.zh-CN.md) · [English](docs/merkle-tree-certificates.md) |
 | **L1 默克尔树区块（`MTB`）指南** | 面向普通读者：后量子分离见证、`1,024` 笔/块紧凑提案、`< 1 KB` 零签名地标证明与高度-8 `C2SP` 历史瓦片 | [简体中文](docs/merkle-tree-blocks.zh-CN.md) · [English](docs/merkle-tree-blocks.md) |
-| **可信时间与后量子随机信标指南** | 面向普通读者：BFT 有界单调物理时钟、`FastBeacon` + 零偏置 `StrongBeacon`、公共 UTC 时间锁与后量子 TSA | [简体中文](docs/trusted-time-and-randomness-beacon.zh-CN.md) · [English](docs/trusted-time-and-randomness-beacon.md) |
+| **可信时间与后量子随机信标指南** | 面向普通读者：BFT 有界单调物理时钟、`FastBeacon` + 零偏置 `StrongBeacon`、公共 UTC 时间锁、时间戳幂等重试与时钟监控 | [简体中文](docs/trusted-time-and-randomness-beacon.zh-CN.md) · [English](docs/trusted-time-and-randomness-beacon.md) |
 | **用户与开发者指南** | 节点部署、HTTPS 反向代理、ACME v2 自动续期、`qtn-cli` 与 Track B 实战 | [简体中文](docs/user-guide.zh-CN.md) · [English](docs/user-guide.md) |
 | **协议、密码学与经济蓝图** | 格密码参数安全估算、三根状态承诺、纯 BME 整数公式与信任边界说明 | [简体中文](docs/blueprint.zh-CN.md) · [English](docs/blueprint.md) |
 | **多节点架构与轮换 RFC（RFC-001）** | Commonware 多机 BFT、Plonky3 可追责 ZK-VSR 轮换与 Profile P2 离线 MPC 规范 | [简体中文](docs/multi-node-architecture-rfc.zh-CN.md) · [English](docs/multi-node-architecture-rfc.md) |

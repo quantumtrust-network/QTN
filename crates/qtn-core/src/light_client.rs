@@ -11,8 +11,9 @@
 //!    under the consensus public key.
 
 use crate::block::{
-    verify_tx_inclusion_proof, CanonicalTxEntry, CanonicalTxPayload, L1LandmarkAuthProof,
-    L1LandmarkRecord, SimplexAncestryProof, SimplexHeader, SIMPLEX_HEADER_VERSION,
+    verify_tx_inclusion_proof, CanonicalSysOpEntry, CanonicalTxEntry, CanonicalTxPayload,
+    L1LandmarkAuthProof, L1LandmarkRecord, SimplexAncestryProof, SimplexHeader,
+    SIMPLEX_HEADER_VERSION,
 };
 use crate::chain_kernel::{
     bft_quorum, derive_onchain_randomness, derive_strong_beacon_round_randomness, AccountId,
@@ -1267,53 +1268,56 @@ pub fn verify_timestamp_token_json(
         }
         let state_root = match &target {
             VerifiedSimplexTarget::Header(hdr) => {
-                let ord = bundle
-                    .get("tsaTxOrdinal")
-                    .or_else(|| bundle.get("tsa_tx_ordinal"))
-                    .and_then(Value::as_u64)
-                    .ok_or("TSA_TOKEN_MALFORMED: missing tsaTxOrdinal")?;
-                let raw_entry = hex::decode(
-                    bundle
-                        .get("tsaTxEntryCborHex")
-                        .or_else(|| bundle.get("tsa_tx_entry_cbor_hex"))
-                        .and_then(Value::as_str)
-                        .ok_or("TSA_TOKEN_MALFORMED: missing tsaTxEntryCborHex")?,
-                )
-                .map_err(|e| format!("TSA_TOKEN_MALFORMED: tsaTxEntryCborHex hex: {e}"))?;
-                let entry: CanonicalTxEntry = cbor2::from_slice(&raw_entry)
-                    .map_err(|e| format!("TSA_TOKEN_MALFORMED: tsaTxEntryCborHex CBOR: {e}"))?;
-                entry
-                    .payload
-                    .validate_canonical()
-                    .map_err(|e| format!("TSA_TOKEN_INVALID: {e}"))?;
-                let ok_payload = entry.sender == submitter
-                    && entry.chain_id == chain_id
-                    && matches!(
-                        &entry.payload,
-                        CanonicalTxPayload::Standard {
-                            payload: SystemPrimitivePayload::AnchorTimestampDigest { digest: d }
-                        } if ct_eq_bytes(&**d, &digest)
-                    );
-                if !ok_payload {
-                    return Err(
-                        "TSA_TOKEN_INVALID: tsaTxEntryCborHex does not match submitter/digest"
-                            .into(),
-                    );
+                let field =
+                    |camel: &str, snake: &str| bundle.get(camel).or_else(|| bundle.get(snake));
+                let tx_fields = [
+                    field("tsaTxOrdinal", "tsa_tx_ordinal"),
+                    field("tsaTxEntryCborHex", "tsa_tx_entry_cbor_hex"),
+                    field("tsaTxInclusionProofHex", "tsa_tx_inclusion_proof_hex"),
+                ];
+                let op_fields = [
+                    field("tsaSysOpOrdinal", "tsa_sysop_ordinal"),
+                    field("tsaSysOpEntryCborHex", "tsa_sysop_entry_cbor_hex"),
+                    field("tsaSysOpInclusionProofHex", "tsa_sysop_inclusion_proof_hex"),
+                ];
+                let is_op = op_fields.iter().any(Option::is_some);
+                if is_op && tx_fields.iter().any(Option::is_some) {
+                    return Err("TSA_TOKEN_MALFORMED: ambiguous subtree".into());
                 }
-                let inc_proof = hex::decode(
-                    bundle
-                        .get("tsaTxInclusionProofHex")
-                        .or_else(|| bundle.get("tsa_tx_inclusion_proof_hex"))
+                let [ord, entry, path] = if is_op { op_fields } else { tx_fields };
+                let ordinal = ord
+                    .and_then(Value::as_u64)
+                    .ok_or("TSA_TOKEN_MALFORMED: ordinal")?;
+                let raw = hex::decode(
+                    entry
                         .and_then(Value::as_str)
-                        .ok_or("TSA_TOKEN_MALFORMED: missing tsaTxInclusionProofHex")?,
+                        .ok_or("TSA_TOKEN_MALFORMED: entry")?,
                 )
-                .map_err(|e| format!("TSA_TOKEN_MALFORMED: tsaTxInclusionProofHex hex: {e}"))?;
-                verify_tx_inclusion_proof(
-                    &*hdr.tx_subtree_root,
-                    hdr.tx_count as u64,
-                    ord,
-                    &entry.tx_id(),
-                    &inc_proof,
+                .map_err(|e| e.to_string())?;
+                let proof = hex::decode(
+                    path.and_then(Value::as_str)
+                        .ok_or("TSA_TOKEN_MALFORMED: proof")?,
+                )
+                .map_err(|e| e.to_string())?;
+                let (tx, op) = if is_op {
+                    (
+                        None,
+                        Some(cbor2::from_slice(&raw).map_err(|e| e.to_string())?),
+                    )
+                } else {
+                    (
+                        Some(cbor2::from_slice(&raw).map_err(|e| e.to_string())?),
+                        None,
+                    )
+                };
+                verify_tsa_leaf(
+                    hdr,
+                    &digest,
+                    submitter,
+                    ordinal,
+                    tx.as_ref(),
+                    op.as_ref(),
+                    &proof,
                 )?;
                 *hdr.state_root
             }
@@ -2024,6 +2028,66 @@ pub struct SimplexBeaconProofCbor {
     pub auth: SimplexProofAuthCbor,
 }
 
+fn verify_tsa_leaf(
+    hdr: &SimplexHeader,
+    digest: &Hash256,
+    submitter: AccountId,
+    ordinal: u64,
+    tx: Option<&CanonicalTxEntry>,
+    op: Option<&CanonicalSysOpEntry>,
+    proof: &[u8],
+) -> Result<(), String> {
+    match (tx, op) {
+        (Some(entry), None) => {
+            entry.payload.validate_canonical()?;
+            if entry.sender != submitter
+                || entry.chain_id != hdr.chain_id
+                || !matches!(
+                    &entry.payload,
+                    CanonicalTxPayload::Standard {
+                        payload: SystemPrimitivePayload::AnchorTimestampDigest { digest: d }
+                    } if ct_eq_bytes(&**d, digest)
+                )
+            {
+                return Err("TSA_TOKEN_INVALID: transaction mismatch".into());
+            }
+            verify_tx_inclusion_proof(
+                &hdr.tx_subtree_root,
+                hdr.tx_count as u64,
+                ordinal,
+                &entry.tx_id(),
+                proof,
+            )
+        }
+        (None, Some(entry)) => {
+            entry.validate_canonical()?;
+            if ordinal >= hdr.system_op_count as u64
+                || !matches!(
+                    entry,
+                    CanonicalSysOpEntry::Standard {
+                        op: SystemOp::AnchorTimestampDigest { digest: d, height, timestamp_unix_ms, owner }
+                    } if ct_eq_bytes(&**d, digest) && *owner == submitter
+                        && *height == hdr.height && *timestamp_unix_ms == hdr.timestamp_unix_ms
+                )
+            {
+                return Err("TSA_TOKEN_INVALID: system operation mismatch".into());
+            }
+            let root = evaluate_subtree_inclusion_proof(
+                0,
+                hdr.system_op_count as u64,
+                ordinal,
+                &entry.leaf_hash(),
+                proof,
+            )?;
+            if root != *hdr.system_ops_subtree_root {
+                return Err("TSA_TOKEN_INVALID: system operation root mismatch".into());
+            }
+            Ok(())
+        }
+        _ => Err("TSA_TOKEN_MALFORMED: exactly one anchoring entry required".into()),
+    }
+}
+
 /// Compact binary CBOR PQ Timestamp Authority token (`Accept: application/cbor`, `~1.1 KB` under `"simplex-landmark"`).
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct SimplexTsaProofCbor {
@@ -2038,11 +2102,16 @@ pub struct SimplexTsaProofCbor {
     #[cbor(key = 5)]
     pub tx_ordinal: u32,
     #[cbor(key = 6)]
-    pub tx_entry: CanonicalTxEntry,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tx_entry: Option<CanonicalTxEntry>,
     #[cbor(key = 7)]
     pub tx_inclusion_proof: ByteBuf,
     #[cbor(key = 8)]
     pub auth: SimplexProofAuthCbor,
+    /// Mutually exclusive with key 6. Keys 5 and 7 are relative to the selected subtree.
+    #[cbor(key = 9)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sysop_entry: Option<CanonicalSysOpEntry>,
 }
 
 /// Compact binary CBOR transaction inclusion proof (`GET /rpc/tx/{height}/{ordinal}/proof`).
@@ -2177,23 +2246,13 @@ pub fn verify_timestamp_token_cbor(
     }
     let (proven_at_height, consensus_pk_digest, consensus_pk_pinned) =
         env.auth.verify_header(&env.target_header, trust)?;
-    env.tx_entry.payload.validate_canonical()?;
-    let ok_payload = env.tx_entry.sender == env.submitter
-        && env.tx_entry.chain_id == env.target_header.chain_id
-        && matches!(
-            &env.tx_entry.payload,
-            CanonicalTxPayload::Standard {
-                payload: SystemPrimitivePayload::AnchorTimestampDigest { digest: d }
-            } if ct_eq_bytes(&**d, &*env.digest)
-        );
-    if !ok_payload {
-        return Err("TSA_CBOR_TX_ENTRY_MISMATCH".into());
-    }
-    verify_tx_inclusion_proof(
-        &*env.target_header.tx_subtree_root,
-        env.target_header.tx_count as u64,
+    verify_tsa_leaf(
+        &env.target_header,
+        &env.digest,
+        env.submitter,
         env.tx_ordinal as u64,
-        &env.tx_entry.tx_id(),
+        env.tx_entry.as_ref(),
+        env.sysop_entry.as_ref(),
         &env.tx_inclusion_proof,
     )?;
     Ok(VerifiedTimestampToken {

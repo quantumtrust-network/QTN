@@ -112,6 +112,8 @@ pub const MAX_MEMPOOL_TXS: usize = 16_384;
 
 /// Maximum user transactions considered in a single Simplex block proposal (`RFC-004` §5.2).
 pub const MAX_PROPOSAL_USER_TXS: usize = 1_024;
+/// One serialized 40,576-byte KEM, encrypted seed, scope and CBOR framing.
+const BEACON_SEED_WIRE_RESERVE_BYTES: usize = 42 * 1024;
 
 /// Maximum `SystemOp::Threshold` commands considered in a single Simplex block proposal.
 pub const MAX_PROPOSAL_THRESHOLD_CMDS: usize = 128;
@@ -1028,6 +1030,41 @@ impl CompactProposal {
             return None;
         }
         let mut batch_slices: Vec<MicroBatchSliceRef> = Vec::new();
+        // The proposer seed is a prefix, before threshold commands and gateway orders.
+        // Match the exact witness as well as the canonical commitment.
+        let mut op_cursor = 0;
+        if let Some(fifo) = store.per_validator_fifo.get(&header.proposer_validator_idx) {
+            while matches!(
+                block.canonical_sys_ops.get(op_cursor),
+                Some(CanonicalSysOpEntry::SubmitBeaconSeed { .. })
+            ) && batch_slices.len() < MAX_COMPACT_PROPOSAL_BATCH_SLICES
+            {
+                let Some(slice) = fifo.iter().rev().find_map(|digest| {
+                    let batch = store.get_batch(digest)?;
+                    let i = batch
+                        .sys_ops
+                        .iter()
+                        .position(|op| op == &block.canonical_sys_ops[op_cursor])?;
+                    if i >= MAX_MICRO_BATCH_SYSOPS
+                        || batch.witnesses.sysop_witnesses.get(i)
+                            != Some(&witnesses.sysop_witnesses[op_cursor])
+                    {
+                        return None;
+                    }
+                    Some(MicroBatchSliceRef {
+                        origin_validator_idx: batch.origin_validator_idx,
+                        batch_seq: batch.batch_seq,
+                        batch_digest: ByteArray::new(*digest),
+                        tx_accept_mask: 0,
+                        sysop_accept_mask: 1 << i,
+                    })
+                }) else {
+                    break;
+                };
+                batch_slices.push(slice);
+                op_cursor += 1;
+            }
+        }
         let mut cursor = 0usize;
         while cursor < block.canonical_txs.len()
             && batch_slices.len() < MAX_COMPACT_PROPOSAL_BATCH_SLICES
@@ -1080,10 +1117,10 @@ impl CompactProposal {
         if rem_txs > MAX_COMPACT_PROPOSAL_INLINE_TXS {
             return None;
         }
-        let inline_sys_ops = block.canonical_sys_ops.clone();
+        let inline_sys_ops = block.canonical_sys_ops[op_cursor..].to_vec();
         let inline_txs = block.canonical_txs[cursor..].to_vec();
         let inline_witnesses = DetachedWitnessBundle {
-            sysop_witnesses: witnesses.sysop_witnesses.clone(),
+            sysop_witnesses: witnesses.sysop_witnesses[op_cursor..].to_vec(),
             tx_witnesses: witnesses.tx_witnesses[cursor..].to_vec(),
         };
         let inline_bytes = cbor2::serialized_size(&(&inline_sys_ops, &inline_txs, &inline_witnesses))
@@ -1526,6 +1563,7 @@ pub struct ConsensusStatusSummary {
     pub beacon_window_blocks: u64,
     pub beacon_window_slots: u64,
     pub beacon_buffer_count: usize,
+    pub proposal_lag_warnings_total: u64,
     pub total_supply_uqtn: u64,
     pub total_gas_supply: u64,
     pub observed_equivocations: usize,
@@ -1552,6 +1590,11 @@ pub struct QtnConsensusState {
     mempool: VecDeque<SignedPasskeyTx>,
     threshold_pool: BTreeMap<(u64, u8), qtn_core::threshold::Command>,
     threshold_revision: u64,
+    mempool_revision: u64,
+    order_revision: u64,
+    idle_wakeup: Option<futures::channel::oneshot::Sender<()>>,
+    beacon_mpk: Option<Arc<qtn_core::pq_vetkd::ValidatedVetKdMpk>>,
+    cached_local_beacon_seed: Option<Arc<SystemOp>>,
     order_pool: BTreeMap<[u8; 32], qtn_core::threshold::GatewayOrder>,
     mempool_seen: BTreeSet<[u8; 32]>,
     /// Most recent canonical finalized chain entries (consecutive heights), capped at
@@ -1583,6 +1626,7 @@ pub struct QtnConsensusState {
     highest_announced_height: u64,
     /// Single authoritative finalized ledger state machine (`MT-01`: mutated incrementally in `O(Δ)`).
     canonical_chain: Box<QuantumTrustChain>,
+    pub(crate) beacon_tip: Arc<arc_swap::ArcSwap<crate::validator_rpc::TipBeaconBundleCache>>,
     /// Lock-free persistent `rpds` account-credential & `dACME` snapshot updated in `O(Δ log A)`
     /// on block finalization so RPC & micro-batch workers verify signatures outside the mutex (`RFC-004` §5.3).
     auth_snapshot: Arc<RwLock<Arc<ChainAuthSnapshot>>>,
@@ -1602,6 +1646,8 @@ pub struct QtnConsensusState {
     /// (`max(parent_ts + 1, now_ms)`) and live `+5s` (`MAX_FUTURE_CLOCK_SKEW_MS`) consensus voting;
     /// historical replay / catch-up never reads `wall_clock_ms`.
     wall_clock_ms: Option<Arc<dyn Fn() -> u64 + Send + Sync>>,
+    proposal_lag_warnings_total: std::sync::atomic::AtomicU64,
+    last_lag_warning: Option<std::time::Instant>,
     /// Local monotonic receipt instant for each verified/finalized parent block (`R2-TB-07`:
     /// anchors proposal pacing to local arrival time so a `+4.9s` forward-skewed Byzantine parent
     /// cannot stall the next honest leader past `leader_timeout`).
@@ -1626,6 +1672,8 @@ pub(crate) struct PrebuiltNextProposal {
     pub parent_digest: Sha256Digest,
     pub predicted_ts_ms: u64,
     pub threshold_revision: u64,
+    pub mempool_revision: u64,
+    pub order_revision: u64,
     pub prep_token: Option<u64>,
     pub digest: Sha256Digest,
     pub block: QtnSimplexBlock,
@@ -1690,6 +1738,15 @@ impl QtnConsensusState {
             mempool: VecDeque::new(),
             threshold_pool: BTreeMap::new(),
             threshold_revision: 0,
+            mempool_revision: 0,
+            order_revision: 0,
+            idle_wakeup: None,
+            beacon_mpk: qtn_core::pq_vetkd::ValidatedVetKdMpk::try_new(
+                canonical_chain.vetkd_mpk.clone(),
+            )
+            .ok()
+            .map(Arc::new),
+            cached_local_beacon_seed: None,
             order_pool: BTreeMap::new(),
             mempool_seen: BTreeSet::new(),
             finalized_log: Vec::new(),
@@ -1705,6 +1762,9 @@ impl QtnConsensusState {
             sync_suppressed: 0,
             sync_peer_cursor: 0,
             highest_announced_height: 0,
+            beacon_tip: Arc::new(arc_swap::ArcSwap::from_pointee(
+                crate::validator_rpc::TipBeaconBundleCache::new(&canonical_chain),
+            )),
             canonical_chain,
             auth_snapshot: initial_auth_snapshot,
             equivocations: Vec::new(),
@@ -1713,6 +1773,8 @@ impl QtnConsensusState {
             require_external_commitments: false,
             randao_master_seed,
             wall_clock_ms: None,
+            proposal_lag_warnings_total: Default::default(),
+            last_lag_warning: None,
             parent_received_instant: {
                 let mut m = BTreeMap::new();
                 m.insert(genesis_digest, std::time::Instant::now());
@@ -1755,6 +1817,16 @@ impl QtnConsensusState {
         self.try_submit_tx(tx).unwrap_or(false)
     }
 
+    fn wake_proposer(&mut self) {
+        if let Some(wake) = self.idle_wakeup.take() {
+            let _ = wake.send(());
+        }
+    }
+
+    fn has_pending_work(&self) -> bool {
+        !self.mempool.is_empty() || !self.threshold_pool.is_empty() || !self.order_pool.is_empty()
+    }
+
     pub(crate) fn try_submit_tx(&mut self, tx: SignedPasskeyTx) -> Result<bool, &'static str> {
         let digest = tx.signing_digest();
         if self.mempool_seen.contains(&digest) {
@@ -1769,6 +1841,8 @@ impl QtnConsensusState {
         }
         self.micro_batch_outbox.push_back(tx.clone());
         self.mempool.push_back(tx);
+        self.mempool_revision = self.mempool_revision.wrapping_add(1);
+        self.wake_proposer();
         Ok(true)
     }
 
@@ -1796,6 +1870,10 @@ impl QtnConsensusState {
             self.mempool_seen.insert(digest);
             self.mempool.push_back(tx);
             added += 1;
+        }
+        if added != 0 {
+            self.mempool_revision = self.mempool_revision.wrapping_add(1);
+            self.wake_proposer();
         }
         added
     }
@@ -1859,6 +1937,20 @@ impl QtnConsensusState {
         self.canonical_chain.try_export_ledger_snapshot()
     }
 
+    fn publish_beacon_tip(&self) {
+        self.beacon_tip
+            .store(Arc::new(crate::validator_rpc::TipBeaconBundleCache::new(
+                &self.canonical_chain,
+            )));
+    }
+
+    pub(crate) fn beacon_entry(
+        &self,
+        key: &[u8; 32],
+    ) -> Option<qtn_core::state_delta::BeaconNamespaceEntry> {
+        self.canonical_chain.beacon_entries.get(key).cloned()
+    }
+
     /// Lightweight status snapshot for `/rpc/status` without cloning `ChainLedgerSnapshot`.
     pub fn status_summary(&self) -> ConsensusStatusSummary {
         ConsensusStatusSummary {
@@ -1874,6 +1966,9 @@ impl QtnConsensusState {
             beacon_window_blocks: self.canonical_chain.beacon_window_blocks,
             beacon_window_slots: self.canonical_chain.beacon_window_slots,
             beacon_buffer_count: self.canonical_chain.beacon_buffer.len(),
+            proposal_lag_warnings_total: self
+                .proposal_lag_warnings_total
+                .load(std::sync::atomic::Ordering::Relaxed),
             total_supply_uqtn: self.canonical_chain.total_liquid_and_locked_supply_uqtn,
             total_gas_supply: self.canonical_chain.total_gas_supply,
             observed_equivocations: self.equivocations.len(),
@@ -2170,6 +2265,7 @@ impl QtnConsensusState {
         *self.auth_snapshot.write().unwrap() =
             Arc::new(ChainAuthSnapshot::from_chain(&restored_chain));
         self.canonical_chain = restored_chain;
+        self.publish_beacon_tip();
     }
 
     /// Temporarily steps `self.canonical_chain` forward from `self.tip_digest` along `0..k`
@@ -2315,11 +2411,13 @@ impl QtnConsensusState {
     /// `latest_strong_beacon_round + 1` and the collection window is still open (`R2-TB-01`, `R2-TB-02`).
     fn maybe_build_beacon_seed_sysop(
         randao_master_seed: &[u8; 32],
+        validated: Option<&qtn_core::pq_vetkd::ValidatedVetKdMpk>,
+        cached: &mut Option<Arc<SystemOp>>,
         chain: &QuantumTrustChain,
         proposer_account: AccountId,
         next_height: u64,
         next_ts: u64,
-    ) -> Option<SystemOp> {
+    ) -> Option<Arc<SystemOp>> {
         if !chain.strong_beacon_enabled() || proposer_account.is_system_reserved() {
             return None;
         }
@@ -2367,6 +2465,12 @@ impl QtnConsensusState {
             return None;
         }
 
+        let validated = validated.filter(|mpk| mpk.mpk_digest() == &*chain.vetkd_mpk.mpk_digest)?;
+        if matches!(cached.as_deref(), Some(SystemOp::SubmitBeaconSeed { round, account, .. })
+            if *round == active_round && *account == proposer_account)
+        {
+            return cached.clone();
+        }
         let mut seed_h = Sha3_256::new();
         seed_h.update(b"QTN-STRONG-BEACON-VALIDATOR-SEED-V1|");
         seed_h.update(randao_master_seed);
@@ -2389,18 +2493,21 @@ impl QtnConsensusState {
             round: active_round,
         }
         .canonical_scope_for_chain(&chain.chain_id);
-        let ciphertext = qtn_core::pq_vetkd::pq_vetkd_encrypt(
-            &chain.vetkd_mpk,
-            &enforced_scope,
-            qtn_core::pq_vetkd::DEFAULT_STRONG_BEACON_IDENTITY,
-            secret_seed.as_slice(),
-            &mut enc_rng,
-        );
-        Some(SystemOp::SubmitBeaconSeed {
+        let ciphertext = validated
+            .encrypt(
+                &enforced_scope,
+                qtn_core::pq_vetkd::DEFAULT_STRONG_BEACON_IDENTITY,
+                secret_seed.as_slice(),
+                &mut enc_rng,
+            )
+            .ok()?;
+        let op = Arc::new(SystemOp::SubmitBeaconSeed {
             round: active_round,
             account: proposer_account,
             ciphertext,
-        })
+        });
+        *cached = Some(op.clone());
+        Some(op)
     }
 
     /// Drops cached snapshots / blocks at or below the finalized tip (keeping the tip itself as
@@ -2708,6 +2815,7 @@ impl QtnConsensusState {
         }
         st.threshold_pool.insert(cmd.pool_key(), cmd);
         st.threshold_revision = st.threshold_revision.wrapping_add(1);
+        st.wake_proposer();
         Ok(true)
     }
 
@@ -2821,7 +2929,8 @@ impl QtnConsensusState {
                 false,
             )?;
         st.order_pool.insert(id, order);
-        st.threshold_revision = st.threshold_revision.wrapping_add(1);
+        st.order_revision = st.order_revision.wrapping_add(1);
+        st.wake_proposer();
         Ok(true)
     }
 
@@ -2881,7 +2990,10 @@ impl QtnConsensusState {
         );
         let local_randao_seed = Zeroizing::new(*self.randao_master_seed);
 
-        let mut budget = MAX_BACKFILL_MSG_BYTES - PROPOSAL_WIRE_RESERVE_BYTES;
+        let beacon_mpk = self.beacon_mpk.clone();
+        let mut seed_cache = self.cached_local_beacon_seed.clone();
+        let mut budget =
+            MAX_BACKFILL_MSG_BYTES - PROPOSAL_WIRE_RESERVE_BYTES - BEACON_SEED_WIRE_RESERVE_BYTES;
         let mut candidate_batch: Vec<SignedPasskeyTx> = self
             .mempool
             .iter()
@@ -2962,18 +3074,15 @@ impl QtnConsensusState {
                 });
                 let beacon_seed_ops: Vec<SystemOp> = Self::maybe_build_beacon_seed_sysop(
                     &local_randao_seed,
+                    beacon_mpk.as_deref(),
+                    &mut seed_cache,
                     chain,
                     proposer_account,
                     next_height,
                     next_ts,
                 )
                 .into_iter()
-                .filter(|op| {
-                    cbor2::serialized_size(op)
-                        .ok()
-                        .and_then(|n| usize::try_from(n).ok())
-                        .is_some_and(|sz| sz <= budget)
-                })
+                .map(|op| (*op).clone())
                 .collect();
 
                 let outcome = chain.prepare_simplex_block_filtered_with_randao(
@@ -3027,6 +3136,7 @@ impl QtnConsensusState {
                 ))
             })
             .ok()?;
+        self.cached_local_beacon_seed = seed_cache;
 
         if mutate_pools {
             if !permanently_rejected.is_empty() {
@@ -3243,6 +3353,10 @@ impl QtnConsensusState {
                 reconstructed_txs,
                 need_standalone_v8,
                 witness_free_replay,
+                block
+                    .header
+                    .as_ref()
+                    .and_then(|h| h.settled_strong_beacon.as_ref()),
             )
         })?;
         Ok(Some(prepared))
@@ -3412,13 +3526,19 @@ impl QtnConsensusState {
             // `R2-TB-07` & `B07`: Emit an operational lag warning when a live block timestamp trails
             // local wall clock by more than 60s (never rejects historical recovery blocks).
             if local_now.saturating_sub(block.timestamp_unix_ms) > 60_000 {
-                eprintln!(
-                    "[qtn-node] WARNING: live Simplex proposal #{} timestamp {} trails local clock {} by {} ms",
-                    block.height,
-                    block.timestamp_unix_ms,
-                    local_now,
-                    local_now.saturating_sub(block.timestamp_unix_ms)
-                );
+                self.proposal_lag_warnings_total
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if self.last_lag_warning.is_none_or(|last| {
+                    last.elapsed()
+                        >= Duration::from_millis(qtn_core::clock::CLOCK_WARNING_INTERVAL_MS)
+                }) {
+                    self.last_lag_warning = Some(std::time::Instant::now());
+                    eprintln!(
+                        "[qtn-node] WARNING: live Simplex proposal #{} trails local clock by {} ms",
+                        block.height,
+                        local_now.saturating_sub(block.timestamp_unix_ms)
+                    );
+                }
             }
         }
         self.verify_standalone_block(block)?;
@@ -3797,6 +3917,7 @@ impl QtnConsensusState {
             self.tip_epoch = last_entry.epoch;
             self.tip_view = last_entry.view;
             self.prune_after_finalization(tip_digest, tip_height);
+            self.publish_beacon_tip();
         }
         Some(committed)
     }
@@ -3830,6 +3951,11 @@ pub enum ArchiveRequest {
     Info(u64, oneshot::Sender<Option<FinalizedBlockInfo>>),
     /// Atomically anchored verifiable `QtnStateDb` proof (`KeyValueProof` or `ExclusionProof`).
     ProveState([u8; 32], oneshot::Sender<Option<AnchoredStateProof>>),
+    /// Point lookup for archive-only proof servers. No QMDB inclusion path is needed.
+    ReadBeacon(
+        [u8; 32],
+        oneshot::Sender<Option<Option<qtn_core::state_delta::BeaconNamespaceEntry>>>,
+    ),
     /// Both lookups run in one read-queue turn, with no intervening commit.
     OrderStatus(
         u64,
@@ -4039,8 +4165,40 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> QtnSimplexAutomaton<S> {
     fn announce_proposal_or_block(&self, block: QtnSimplexBlock) {
         let compact_opt = {
             let bs_arc = self.state.lock().unwrap().batch_store.clone();
-            let bs = bs_arc.lock().unwrap();
+            let mut bs = bs_arc.lock().unwrap();
             if bs.micro_batch_enabled {
+                if let (
+                    Some(header),
+                    Some(w),
+                    Some(op @ CanonicalSysOpEntry::SubmitBeaconSeed { round, .. }),
+                ) = (
+                    &block.header,
+                    &block.detached_witnesses,
+                    block.canonical_sys_ops.first(),
+                ) {
+                    let origin = header.proposer_validator_idx;
+                    let found = bs.per_validator_fifo.get(&origin).is_some_and(|fifo| {
+                        fifo.iter().any(|d| {
+                            bs.get_batch(d)
+                                .is_some_and(|b| b.sys_ops.first() == Some(op))
+                        })
+                    });
+                    if !found {
+                        if let Some(witness) = w.sysop_witnesses.first() {
+                            bs.insert_verified_batch(MicroBatch {
+                                origin_validator_idx: origin,
+                                epoch: header.epoch,
+                                batch_seq: u64::MAX - round,
+                                tx_entries: Vec::new(),
+                                sys_ops: vec![op.clone()],
+                                witnesses: DetachedWitnessBundle {
+                                    sysop_witnesses: vec![witness.clone()],
+                                    tx_witnesses: Vec::new(),
+                                },
+                            });
+                        }
+                    }
+                }
                 CompactProposal::from_block_and_store(&block, &bs)
                     .filter(|cp| !cp.batch_slices.is_empty())
             } else {
@@ -4075,10 +4233,12 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> QtnSimplexAutomaton<S> {
             let Some(&parent_meta) = st.snapshots.get(&parent_digest) else {
                 return false;
             };
-            let threshold_revision = st.threshold_revision;
-            let has_pending_work = !st.mempool.is_empty()
-                || !st.threshold_pool.is_empty()
-                || !st.order_pool.is_empty();
+            let revisions = (
+                st.threshold_revision,
+                st.mempool_revision,
+                st.order_revision,
+            );
+            let has_pending_work = st.has_pending_work();
             let expected_pace_ms = if self.pace_proposals {
                 if has_pending_work {
                     MIN_BURST_PACE_MS
@@ -4088,9 +4248,13 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> QtnSimplexAutomaton<S> {
             } else {
                 0
             };
+            let elapsed = st
+                .parent_received_instant
+                .get(&parent_digest)
+                .map_or(0, |t| t.elapsed().as_millis() as u64);
             let predicted_ts_ms = match &st.wall_clock_ms {
                 Some(clock) => clock()
-                    .saturating_add(expected_pace_ms)
+                    .saturating_add(expected_pace_ms.saturating_sub(elapsed))
                     .max(parent_meta.last_block_timestamp_ms.saturating_add(MIN_BLOCK_TIMESTAMP_STEP_MS)),
                 None => parent_meta.last_block_timestamp_ms.saturating_add(SLOT_MS),
             };
@@ -4104,9 +4268,15 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> QtnSimplexAutomaton<S> {
             else {
                 return false;
             };
-            Some((next_ctx, predicted_ts_ms, threshold_revision, pending))
+            Some((next_ctx, predicted_ts_ms, revisions, pending))
         };
-        let Some((next_ctx, predicted_ts_ms, threshold_revision, pending)) = setup else {
+        let Some((
+            next_ctx,
+            predicted_ts_ms,
+            (threshold_revision, mempool_revision, order_revision),
+            pending,
+        )) = setup
+        else {
             return false;
         };
         let Ok(opt_spec) = self
@@ -4131,18 +4301,24 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> QtnSimplexAutomaton<S> {
             }
             return false;
         };
-        let prev = self.prebuilt_next.lock().unwrap().replace(PrebuiltNextProposal {
-            epoch: parent_epoch,
-            view: next_view,
-            parent_view,
-            parent_digest,
-            predicted_ts_ms,
-            threshold_revision,
-            prep_token,
-            digest,
-            block,
-            header_hash,
-        });
+        let prev = self
+            .prebuilt_next
+            .lock()
+            .unwrap()
+            .replace(PrebuiltNextProposal {
+                epoch: parent_epoch,
+                view: next_view,
+                parent_view,
+                parent_digest,
+                predicted_ts_ms,
+                threshold_revision,
+                mempool_revision,
+                order_revision,
+                prep_token,
+                digest,
+                block,
+                header_hash,
+            });
         if let Some(old) = prev {
             if let Some(old_tok) = old.prep_token {
                 self.speculative_discard_on_store(old_tok);
@@ -4398,8 +4574,9 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> Automaton for QtnSimplexAutomat
             // block (capped strictly below `leader_timeout / 2`, <= 1,500 ms idle / <= 250 ms
             // burst) so a Byzantine leader pushing `parent_ts` forward by up to +5 s cannot stall
             // the next honest leader into view-change timeouts!
+            let mut wake_on_work = None;
             let next = {
-                let st = self.state.lock().unwrap();
+                let mut st = self.state.lock().unwrap();
                 let now = st
                     .wall_clock_ms
                     .as_ref()
@@ -4411,9 +4588,19 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> Automaton for QtnSimplexAutomat
                     .map(|t| t.elapsed().as_millis() as u64)
                     .unwrap_or(TARGET_SIMPLEX_PACE_MS);
                 if self.pace_proposals {
-                    let has_pending_work = !st.mempool.is_empty()
-                        || !st.threshold_pool.is_empty()
-                        || !st.order_pool.is_empty();
+                    let has_pending_work = st.has_pending_work();
+                    if !has_pending_work
+                        && elapsed_since_parent_ms < TARGET_SIMPLEX_PACE_MS.min(1_500)
+                    {
+                        let (wake, rx) = futures::channel::oneshot::channel();
+                        st.idle_wakeup = Some(wake);
+                        wake_on_work = Some((
+                            rx,
+                            now.saturating_add(
+                                MIN_BURST_PACE_MS.saturating_sub(elapsed_since_parent_ms),
+                            ),
+                        ));
+                    }
                     let pace = if has_pending_work {
                         MIN_BURST_PACE_MS
                     } else {
@@ -4442,7 +4629,22 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> Automaton for QtnSimplexAutomat
                 }
             };
             if let Some(ms) = next {
-                timer(ms).await;
+                if let Some((wake, burst_at)) = wake_on_work {
+                    if let futures::future::Either::Right((Ok(()), _)) =
+                        futures::future::select(timer(ms), wake).await
+                    {
+                        if let Some(worker) = &mut self.prebuild_tx {
+                            let _ = worker.try_send((
+                                context.round.epoch().get(),
+                                context.parent.0.get(),
+                                context.parent.1,
+                            ));
+                        }
+                        timer(burst_at).await;
+                    }
+                } else {
+                    timer(ms).await;
+                }
             }
         }
         // Check `PrebuiltNextProposal` zero-latency reuse gate (`RFC-004` §6.3):
@@ -4459,6 +4661,8 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> Automaton for QtnSimplexAutomat
                     && pre.parent_digest == context.parent.1
                     && ts_ok
                     && st.threshold_revision == pre.threshold_revision
+                    && st.mempool_revision == pre.mempool_revision
+                    && st.order_revision == pre.order_revision
             };
             if reuse_ok {
                 if let Some(tok) = pre.prep_token {
@@ -5104,6 +5308,7 @@ where
     };
     context.spawn(move |ctx| async move {
         let n_vals = participants.len().max(1);
+        let mut announced_round = None;
         let mut next_batch_seq: u64 = 1;
         let mut primary_queue: VecDeque<SignedPasskeyTx> = VecDeque::new();
         let mut backup_watch_queue: VecDeque<(Duration, [u8; 32], SignedPasskeyTx)> =
@@ -5226,10 +5431,56 @@ where
                         .current()
                         .duration_since(start_now)
                         .unwrap_or(Duration::ZERO);
-                    let (epoch, newly_submitted) = {
+                    let (epoch, newly_submitted, seed) = {
                         let mut st = state.lock().unwrap();
-                        (st.tip_epoch, st.drain_micro_batch_outbox(MAX_PROPOSAL_USER_TXS))
+                        let round = st
+                            .canonical_chain
+                            .latest_strong_beacon_round
+                            .saturating_add(1);
+                        let seed = if announced_round != Some(round) {
+                            let account = st.proposer_account_for(&participants[my_idx as usize]);
+                            let ts = st.next_proposal_timestamp_ms(
+                                st.canonical_chain.last_block_timestamp_ms,
+                            );
+                            let st = &mut *st;
+                            QtnConsensusState::maybe_build_beacon_seed_sysop(
+                                &st.randao_master_seed,
+                                st.beacon_mpk.as_deref(),
+                                &mut st.cached_local_beacon_seed,
+                                &st.canonical_chain,
+                                account,
+                                st.canonical_chain.height.saturating_add(1),
+                                ts,
+                            )
+                            .map(|op| (round, op))
+                        } else {
+                            None
+                        };
+                        (
+                            st.tip_epoch,
+                            st.drain_micro_batch_outbox(MAX_PROPOSAL_USER_TXS),
+                            seed,
+                        )
                     };
+                    if let Some((round, op)) = seed {
+                        if let Ok(batch) = MicroBatch::from_txs_and_sysops(
+                            my_idx,
+                            epoch,
+                            next_batch_seq,
+                            std::slice::from_ref(op.as_ref()),
+                            &[],
+                        ) {
+                            next_batch_seq = next_batch_seq.saturating_add(1);
+                            let msg = MicroBatchWireMessage::AnnounceMicroBatch {
+                                batch: batch.clone(),
+                            };
+                            if let Ok(wire) = cbor2::to_canonical_vec(&msg) {
+                                batch_store.lock().unwrap().insert_verified_batch(batch);
+                                announced_round = Some(round);
+                                let _ = sender.send(Recipients::All, IoBuf::from(wire), true);
+                            }
+                        }
+                    }
                     for tx in newly_submitted {
                         let (primary, _backup) =
                             primary_backup_validators_for_sender(&tx.sender, n_vals);
@@ -5418,6 +5669,11 @@ async fn archived_range<E: StorageContext + Spawner + Supervisor, S: Strategy>(
     let mut bytes: usize = 0;
     let mut height = from_height;
     while height <= landmark.tree_size && blocks.len() < MAX_SYNC_BATCH_BLOCKS {
+        if from_height < store.hot_pruned_below_height()
+            && height >= store.hot_pruned_below_height()
+        {
+            break;
+        }
         let Ok(Some(rec)) = store.get_cold_block_record(height).await else {
             break;
         };
@@ -5857,6 +6113,18 @@ where
                     }
                     ArchiveRequest::ThresholdProofs(slot, id, history, reply) => {
                         reply.send_lossy(store.threshold_proofs(slot, id, history).await.ok());
+                    }
+                    ArchiveRequest::ReadBeacon(key, reply) => {
+                        use qtn_core::state_delta::{decode_state_db_entry, DecodedStateEntry};
+                        let value = match store.get_raw_state(&key).await {
+                            Ok(Some(raw)) => match decode_state_db_entry(&key, &raw) {
+                                Ok(DecodedStateEntry::BeaconEntry(entry)) => Some(Some(entry)),
+                                _ => None,
+                            },
+                            Ok(None) => Some(None),
+                            Err(_) => None,
+                        };
+                        reply.send_lossy(value);
                     }
                     ArchiveRequest::ProveState(state_key, reply) => {
                         reply.send_lossy(store.prove_state_key_anchored(&state_key).await.ok());
@@ -7107,6 +7375,267 @@ mod tests {
     }
 
     #[test]
+    fn idle_leader_wakes_and_rejects_stale_empty_prebuild() {
+        deterministic::Runner::seeded(0xB017).start(|context| async move {
+            let (mut template, schemes) = four_validator_setup(0x51);
+            let mut chain = template
+                .instantiate_chain(&template.genesis_snapshot)
+                .unwrap();
+            let key = MlDsa65PrivateKey::from_seed_bytes([0x79; 32]);
+            let alg = CosePasskeyAlg::MlDsa65PostQuantum;
+            let sender = derive_account_id(alg, key.public_key().as_array(), 0);
+            chain
+                .apply_system_op(SystemOp::RegisterAccount {
+                    account: sender,
+                    add_bond_uqtn: 10 * MICRO_QTN,
+                    add_liquid_uqtn: MICRO_QTN,
+                    credential: PasskeyCredential {
+                        cred_id: "idle".into(),
+                        alg,
+                        public_key_bytes: key.public_key().as_array().to_vec().into(),
+                    },
+                    derivation_nonce: 0,
+                    pq_lock: true,
+                })
+                .unwrap();
+            template.set_genesis_state_from_chain(&mut chain);
+            let mut st = QtnConsensusState::new(template, schemes[0].clone());
+            let view = (1..=4)
+                .find(|v| st.is_local_round_robin_leader(0, *v).is_some())
+                .unwrap();
+            let leader = st.is_local_round_robin_leader(0, view).unwrap();
+            let genesis = st.genesis_digest;
+            let now = chain.last_block_timestamp_ms + 1;
+            st.set_wall_clock(move || now);
+            let participants = st.scheme.participants().iter().cloned().collect::<Vec<_>>();
+            let (net, oracle) = SimNetwork::new_with_peers(
+                context.child("idle"),
+                SimConfig {
+                    max_size: MAX_BACKFILL_MSG_BYTES as u32,
+                    max_peers_per_set: NZUsize!(8),
+                    disconnect_on_block: true,
+                    tracked_peer_sets: NZUsize!(2),
+                },
+                participants,
+            )
+            .await;
+            net.start();
+            let (sender_bf, _rx) = oracle
+                .control(leader.clone())
+                .register(CH_BACKFILL, Quota::per_second(NZU32!(10)))
+                .await
+                .unwrap();
+            let state = Arc::new(Mutex::new(st));
+            let mut auto = QtnSimplexAutomaton::new(state.clone(), sender_bf, None);
+            auto.pace_proposals = true;
+            auto.slot_timer = Some(Arc::new(move |until| {
+                Box::pin(async move {
+                    if until > now + MIN_BURST_PACE_MS {
+                        futures::future::pending::<()>().await;
+                    }
+                })
+            }));
+            let (refresh, mut requested) = futures::channel::mpsc::channel(1);
+            auto.prebuild_tx = Some(refresh);
+            assert!(
+                auto.prebuild_next_leader_proposal(0, view - 1, genesis)
+                    .await
+            );
+            assert_eq!(
+                auto.prebuilt_next
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .block
+                    .tx_count(),
+                0
+            );
+            let ctx = SimplexContext {
+                round: Round::new(Epoch::new(0), View::new(view)),
+                leader,
+                parent: (View::new(view - 1), genesis),
+            };
+            let mut propose = Box::pin(auto.propose(ctx));
+            assert!(futures::poll!(propose.as_mut()).is_pending());
+            let sk = ml_dsa_65::PrivateKey::try_from_bytes(*key.raw_sk_bytes()).unwrap();
+            let tx = sign_passkey_tx(
+                sender,
+                "idle",
+                1,
+                SystemPrimitivePayload::BurnQtnForGas {
+                    recipient: sender,
+                    gas_amount: 5,
+                    max_burn_uqtn: MICRO_QTN,
+                },
+                Some(&sk),
+                None,
+            );
+            assert!(state.lock().unwrap().submit_tx(tx));
+            let digest = propose.await.await.unwrap();
+            assert_eq!(requested.next().await, Some((0, view - 1, genesis)));
+            assert_eq!(auto.prebuilt_proposal_hits(), 0);
+            assert_eq!(
+                state
+                    .lock()
+                    .unwrap()
+                    .block_by_digest(&digest)
+                    .unwrap()
+                    .tx_count(),
+                1
+            );
+        });
+    }
+
+    #[test]
+    fn compact_beacon_seed_batch_is_small_and_reconstructs_exact_witness() {
+        deterministic::Runner::seeded(0x4B01).start(|context| async move {
+            let (mut template, schemes) = four_validator_setup(0x4B);
+            let pk = schemes[0].signing_key().unwrap().public_key();
+            let account = template.validator_accounts[&pk];
+            let mut genesis = template
+                .instantiate_chain(&template.genesis_snapshot)
+                .unwrap();
+            genesis
+                .apply_system_op(SystemOp::RegisterAccount {
+                    account,
+                    add_bond_uqtn: 100 * MICRO_QTN,
+                    add_liquid_uqtn: MICRO_QTN,
+                    credential: PasskeyCredential {
+                        cred_id: "proposer".into(),
+                        alg: CosePasskeyAlg::MlDsa65PostQuantum,
+                        public_key_bytes: pk.as_array().to_vec().into(),
+                    },
+                    derivation_nonce: 0,
+                    pq_lock: true,
+                })
+                .unwrap();
+            template.set_genesis_state_from_chain(&mut genesis);
+            let ctx = SimplexContext {
+                round: Round::new(Epoch::new(0), View::new(1)),
+                leader: pk.clone(),
+                parent: (View::new(0), template.genesis_digest()),
+            };
+            let mut st = QtnConsensusState::new(template, schemes[0].clone());
+            let scope = qtn_core::pq_vetkd::VetKdIdentityScope::BeaconRound { round: 1 }
+                .canonical_scope_for_chain(&st.template.chain_id);
+            let op = SystemOp::SubmitBeaconSeed {
+                round: 1,
+                account,
+                ciphertext: st
+                    .beacon_mpk
+                    .as_ref()
+                    .unwrap()
+                    .encrypt(
+                        &scope,
+                        qtn_core::pq_vetkd::DEFAULT_STRONG_BEACON_IDENTITY,
+                        &[7; 32],
+                        &mut ChaCha20Rng::seed_from_u64(9),
+                    )
+                    .unwrap(),
+            };
+            assert!(cbor2::serialized_size(&op).unwrap() <= BEACON_SEED_WIRE_RESERVE_BYTES as u64);
+            let mut db = QtnStorageEngine::open_simulation(context.child("seed"), "seed")
+                .await
+                .unwrap();
+            let parent = digest_bytes(&ctx.parent.1);
+            db.seed_genesis_if_empty(&st.canonical_chain, parent)
+                .await
+                .unwrap();
+            let prepared = st
+                .canonical_chain
+                .prepare_simplex_block_speculative(
+                    account,
+                    1,
+                    st.template.genesis_unix_ms + 2_000,
+                    1,
+                    [0; 32],
+                    vec![op.clone()],
+                    vec![],
+                    false,
+                )
+                .unwrap();
+            let (token, commitments) = db
+                .prepare_speculative_block(parent, 1, prepared.state_delta())
+                .await
+                .unwrap();
+            let pending = PendingProposal {
+                parent_digest: ctx.parent.1,
+                proposer_account: account,
+                accepted_txs: vec![],
+                prepared,
+            };
+            let (digest, block, hash) = st
+                .finish_proposal(&ctx, pending, Some(commitments))
+                .unwrap();
+            let hdr = block.header.as_ref().unwrap();
+            let batch = MicroBatch::from_txs_and_sysops(
+                hdr.proposer_validator_idx,
+                hdr.epoch,
+                1,
+                &[op],
+                &[],
+            )
+            .unwrap();
+            let mut store = VerifiedBatchStore::new();
+            store.insert_verified_batch(batch);
+            let cp = CompactProposal::from_block_and_store(&block, &store).unwrap();
+            let bytes = cbor2::to_canonical_vec(&cp).unwrap();
+            eprintln!(
+                "seed block {} B, compact proposal {} B",
+                cbor2::serialized_size(&block).unwrap(),
+                bytes.len()
+            );
+            assert!(bytes.len() <= 2048);
+            assert_eq!(cp.batch_slices[0].sysop_accept_mask, 1);
+            assert!(cp.inline_sys_ops.is_empty());
+            let participants = st.scheme.participants().iter().cloned().collect::<Vec<_>>();
+            assert!(cp
+                .try_assemble_block(&VerifiedBatchStore::new(), &participants)
+                .unwrap()
+                .is_err());
+            let reconstructed = cp
+                .try_assemble_block(&store, &participants)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                cbor2::to_canonical_vec(&block).unwrap(),
+                cbor2::to_canonical_vec(&reconstructed).unwrap()
+            );
+            let id = digest_bytes(&digest);
+            db.register_speculative_block(token, id, hash).unwrap();
+            let cached = &st.verified_blocks[&digest];
+            db.commit_block(
+                crate::storage_engine::FinalizedBlockArchive {
+                    ledger_block: &cached.ledger_block,
+                    simplex_digest: id,
+                    simplex_block: &cbor2::to_canonical_vec(&reconstructed).unwrap(),
+                    certificate: b"test-cert",
+                    certified_digest: id,
+                },
+                &cached.state_delta,
+            )
+            .await
+            .unwrap();
+            let cold = db.get_cold_block_record(1).await.unwrap().unwrap();
+            assert!(cold.simplex_block.len() < 4096);
+            let k = qtn_core::state_delta::beacon_buf_state_key(1, &account);
+            assert!(db.get_raw_state(&k).await.unwrap().unwrap().len() < 128);
+            drop(db);
+            let reopened = QtnStorageEngine::open_simulation(context.child("reopen"), "seed")
+                .await
+                .unwrap();
+            reopened.restore_chain_state(&mut genesis).await.unwrap();
+            let restored = &genesis.beacon_buffer[&(1, account)];
+            assert!(restored.ciphertext.is_some());
+            assert_eq!(
+                Some(restored),
+                cached.state_delta.beacon_buffer[&(1, account)].as_ref()
+            );
+        });
+    }
+
+    #[test]
     fn malicious_future_timestamp_rejected_by_voters_while_lagging_catchup_succeeds() {
         use commonware_consensus::types::Round;
 
@@ -7146,6 +7675,14 @@ mod tests {
         let (good_digest, good_block) = honest_leader.build_proposal(&ctx).expect("good proposal");
         let cert = finalization_certificate(&schemes, &good_block, good_digest);
 
+        let mut ahead = QtnConsensusState::new(template.clone(), schemes[2].clone());
+        ahead.set_wall_clock(move || base_ms + 70_000);
+        for _ in 0..2 {
+            ahead
+                .verify_block_against_context(&ctx, good_digest, &good_block)
+                .unwrap();
+        }
+        assert_eq!(ahead.status_summary().proposal_lag_warnings_total, 2);
         let mut lagging_validator = QtnConsensusState::new(template, schemes[3].clone());
         lagging_validator.set_wall_clock(move || base_ms - 28_000);
         let actions = lagging_validator

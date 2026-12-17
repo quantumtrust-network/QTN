@@ -3904,7 +3904,7 @@ mod tests {
 
         // (a) STAGE 1 rejects a malformed transport key BEFORE charging Gas or queueing work.
         let mut bad_tpk = tpk.clone();
-        bad_tpk.b_tpk_packed = serde_bytes::ByteBuf::from(vec![0u8; 64]);
+        bad_tpk.b_tpk_packed = serde_bytes::ByteBuf::from(vec![0u8; 64]).into();
         assert!(chain
             .produce_and_finalize_block(val_acct, vec![vault_tx("inbox/1", bad_tpk)])
             .unwrap_err()
@@ -3934,7 +3934,7 @@ mod tests {
         //     replica rejects it. The block must still finalize, emit exactly one
         //     `SyscallFailed` receipt and refund the prepaid Gas into consume-only `received_gas`.
         if let QueuedThresholdSyscall::VetKdDerive { tpk, .. } = &mut chain.pending_syscalls[0] {
-            tpk.b_tpk_packed = serde_bytes::ByteBuf::from(vec![0u8; 64]);
+            tpk.b_tpk_packed = serde_bytes::ByteBuf::from(vec![0u8; 64]).into();
         }
         let recv_before = chain.accounts[&caller].received_gas;
         let minted_before = chain.accounts[&caller].minted_gas;

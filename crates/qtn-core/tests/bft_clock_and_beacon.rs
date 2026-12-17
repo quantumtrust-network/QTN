@@ -425,7 +425,9 @@ fn pq_vetkd_public_tpk_subset_invariant_strong_beacon_slashing_timelock_and_tsa(
     let (bad_val, _, _) =
         register_pq_account(&mut chain, &mut rng, "garbage-v3", 400 * MICRO_QTN, 5 * MICRO_QTN);
     let mut l1_roster = std::collections::BTreeSet::from([val1, val2, bad_val]);
-    for extra in 4..=7u32 {
+    // Lightweight local roster only. K = floor((67 - 1) / 3) + 1 = 23.
+    let mut extra_accounts = Vec::new();
+    for extra in 4..=23u32 {
         let (v, _, _) = register_pq_account(
             &mut chain,
             &mut rng,
@@ -434,8 +436,13 @@ fn pq_vetkd_public_tpk_subset_invariant_strong_beacon_slashing_timelock_and_tsa(
             5 * MICRO_QTN,
         );
         l1_roster.insert(v);
+        extra_accounts.push(v);
+    }
+    for id in 24..=67 {
+        l1_roster.insert(AccountId::from_u128((1u128 << 64) + id));
     }
     chain.beacon_l1_validators = l1_roster;
+    assert_eq!(chain.max_beacon_seed_contributors(), 23);
     chain.pending_system_ops.clear();
 
     let r1_scope =
@@ -515,7 +522,23 @@ fn pq_vetkd_public_tpk_subset_invariant_strong_beacon_slashing_timelock_and_tsa(
         );
     }
 
-    // 2. Submit 2 honest validator encrypted seeds + 1 garbage ciphertext for StrongBeacon Round 1:
+    // 2. Submit 22 honest validator encrypted seeds and one malformed ciphertext.
+    for (i, account) in extra_accounts.into_iter().enumerate() {
+        let ciphertext = pq_vetkd_encrypt(
+            &chain.vetkd_mpk,
+            &r1_scope,
+            DEFAULT_STRONG_BEACON_IDENTITY,
+            &[i as u8 + 64; 32],
+            &mut rng,
+        );
+        chain
+            .apply_system_op(SystemOp::SubmitBeaconSeed {
+                round: 1,
+                account,
+                ciphertext,
+            })
+            .unwrap();
+    }
     let ct1 = pq_vetkd_encrypt(
         &chain.vetkd_mpk,
         &r1_scope,
@@ -555,13 +578,29 @@ fn pq_vetkd_public_tpk_subset_invariant_strong_beacon_slashing_timelock_and_tsa(
             .unwrap();
     }
     assert_eq!(chain.height, trigger_height);
-    assert_eq!(chain.beacon_buffer.len(), 3);
+    assert_eq!(chain.beacon_buffer.len(), 23);
     assert_eq!(chain.pending_syscalls.len(), 1);
 
     let bad_bond_before = chain.accounts[&bad_val].locked_bond_uqtn;
+    let frozen = chain.export_ledger_snapshot();
+    let started = std::time::Instant::now();
     let blk4 = chain
         .produce_and_finalize_block(AccountId::GATEWAY_PROPOSER, vec![])
         .unwrap();
+    eprintln!(
+        "23-seed settlement including local L2 extraction: {:?}",
+        started.elapsed()
+    );
+    let after = chain.export_ledger_snapshot();
+    let pk = chain.fast_consensus.pk.clone();
+    chain.restore_ledger_snapshot(frozen).unwrap();
+    let started = std::time::Instant::now();
+    chain.replay_block(&blk4, &pk).unwrap();
+    let elapsed = started.elapsed();
+    eprintln!("23-seed settlement replay with recorded receipt: {elapsed:?}");
+    assert!(!elapsed.is_zero());
+    assert_eq!(chain.v8_state_root(), blk4.state_root);
+    assert_eq!(chain.latest_strong_beacon, *after.latest_strong_beacon);
     assert_eq!(chain.latest_strong_beacon_round, 1);
     assert_ne!(chain.latest_strong_beacon, [0u8; 32]);
     assert!(chain.beacon_buffer.is_empty());
@@ -697,6 +736,8 @@ fn pq_vetkd_public_tpk_subset_invariant_strong_beacon_slashing_timelock_and_tsa(
         unreachable!()
     };
     let sb1 = sb1.clone();
+    assert_eq!(sb1.contributor_count, 22);
+    assert_eq!(sb1.slashed_contributors, vec![bad_val]);
     let mut round_bundle = build_standalone_proof_bundle(&chain, &round_key);
     round_bundle["beaconKind"] = json!("round");
     round_bundle["strongBeaconRound"] = json!(1);
@@ -793,8 +834,8 @@ fn pq_vetkd_public_tpk_subset_invariant_strong_beacon_slashing_timelock_and_tsa(
     )
     .unwrap();
     assert!(!v_round_derived.weak);
-    assert_eq!(v_round_derived.min_contributors, Some(3));
-    assert_eq!(v_round_derived.contributor_count, Some(2));
+    assert_eq!(v_round_derived.min_contributors, Some(23));
+    assert_eq!(v_round_derived.contributor_count, Some(22));
     assert_eq!(
         v_round_derived.derived_randomness.unwrap(),
         derive_strong_beacon_round_randomness(
@@ -1478,7 +1519,7 @@ fn test_frontier_only_mtc_ledger_undo_and_expired_strong_beacon_retirement() {
         1,
         SystemPrimitivePayload::BurnQtnForGas {
             recipient: val,
-            gas_amount: 20,
+            gas_amount: 60,
             max_burn_uqtn: 5 * MICRO_QTN,
         },
         Some(&vsk),
@@ -1560,4 +1601,244 @@ fn test_frontier_only_mtc_ledger_undo_and_expired_strong_beacon_retirement() {
     };
     assert!(strong_beacon.weak);
     assert_eq!(strong_beacon.contributor_count, 0);
+}
+
+#[test]
+fn gateway_burn_tracks_wall_slots_across_bursts_and_idle_days() {
+    use qtn_core::chain_kernel::{EPOCH_BLOCKS, GAS_RATE_WINDOW_BLOCKS};
+    let (mut chain, mut rng) = build_headless_test_chain(0xDEC7);
+    let (payer, _, _) =
+        register_pq_account(&mut chain, &mut rng, "burn", 50 * MICRO_QTN, 10 * MICRO_QTN);
+    chain.genesis_unix_ms = 1_750_000_000_000;
+    let burn = SystemOp::MintGasByBurn {
+        payer,
+        recipient: payer,
+        gas_amount: 2,
+        max_burn_uqtn: MICRO_QTN,
+    };
+    chain.height = EPOCH_BLOCKS;
+    chain.last_block_timestamp_ms = chain.genesis_unix_ms + 250;
+    chain.apply_system_op(burn.clone()).unwrap();
+    assert_eq!(
+        (chain.gas_rate.window_index, chain.emission_ema.ema_epoch),
+        (0, 0)
+    );
+    chain.height += 1;
+    chain.last_block_timestamp_ms = chain.genesis_unix_ms + 2 * EPOCH_BLOCKS * 2_000;
+    chain.apply_system_op(burn).unwrap();
+    assert_eq!(
+        chain.gas_rate.window_index,
+        2 * EPOCH_BLOCKS / GAS_RATE_WINDOW_BLOCKS
+    );
+    assert_eq!(chain.gas_rate.window_open_height, chain.height);
+    assert_eq!(chain.gas_rate.window_gas_minted, 2);
+    assert_eq!(chain.emission_ema.ema_epoch, 2);
+}
+
+#[test]
+fn public_transport_cold_and_cached_derivation() {
+    use std::time::Instant;
+    let scope = "chain:bench|beacon-round:7";
+    let derive = || derive_public_transport_keypair("bench", scope, "seed");
+    let start = Instant::now();
+    let (pk, sk) = derive();
+    let cold = start.elapsed();
+    let start = Instant::now();
+    for _ in 0..10_000 {
+        std::hint::black_box(derive());
+    }
+    let hit = start.elapsed() / 10_000;
+    eprintln!("public transport cold {cold:?}, average cache hit {hit:?}");
+    assert!(hit.as_nanos() < 1_000);
+    let (again, _) = derive();
+    assert!(Arc::ptr_eq(&pk.b_tpk_packed, &again.b_tpk_packed));
+    qtn_core::pq_vetkd::verify_transport_keypair(&pk, &sk).unwrap();
+}
+
+#[test]
+fn pruned_beacon_seeds_replay_and_stalled_window_releases_bonds() {
+    use qtn_core::block::{StoredCanonicalBlock, SysOpWitnessEntry};
+    let (mut chain, mut rng) = build_headless_test_chain(0xBEC0);
+    let genesis = 1_750_000_000_000;
+    chain.genesis_unix_ms = genesis;
+    chain.last_block_timestamp_ms = genesis;
+    chain.beacon_window_slots = 2;
+    let (val, _, sk) =
+        register_pq_account(&mut chain, &mut rng, "val", 50 * MICRO_QTN, 10 * MICRO_QTN);
+    let (leader, _, _) = register_pq_account(&mut chain, &mut rng, "leader", 50 * MICRO_QTN, 0);
+    chain.set_beacon_l1_validators([
+        val,
+        leader,
+        AccountId::from_u128(1 << 64),
+        AccountId::from_u128(2 << 64),
+    ]);
+    chain.pending_system_ops.clear();
+    let snapshot = chain.export_ledger_snapshot();
+    let scope =
+        VetKdIdentityScope::BeaconRound { round: 1 }.canonical_scope_for_chain(&chain.chain_id);
+    let mut seed = |byte| {
+        pq_vetkd_encrypt(
+            &chain.vetkd_mpk,
+            &scope,
+            DEFAULT_STRONG_BEACON_IDENTITY,
+            &[byte; 32],
+            &mut rng,
+        )
+    };
+    let op = SystemOp::SubmitBeaconSeed {
+        round: 1,
+        account: leader,
+        ciphertext: seed(9),
+    };
+    let sign = |nonce, payload| sign_passkey_tx(val, "val", nonce, payload, Some(&sk), None);
+    let fallback = sign(
+        2,
+        SystemPrimitivePayload::SubmitBeaconSeed {
+            beacon_round: 1,
+            ciphertext: seed(8),
+        },
+    );
+    let (canon, mut w) = fallback.split_witness();
+    assert_eq!(canon.tx_id(), fallback.signing_digest());
+    assert_eq!(canon.reattach_witness(&w).unwrap(), fallback);
+    w.beacon_seed.as_mut().unwrap().encrypted_payload[0] ^= 1;
+    assert!(canon.reattach_witness(&w).is_err());
+    let (sys, mut sw) = op.split_witness();
+    assert_eq!(sys.reattach_witness(&sw).unwrap(), op);
+    let SysOpWitnessEntry::BeaconSeed { ciphertext } = &mut sw else {
+        panic!()
+    };
+    ciphertext.kem_packed[0] ^= 1;
+    assert!(sys.reattach_witness(&sw).is_err());
+    assert!(chain
+        .apply_system_op(sys.into_witness_free_sysop().unwrap())
+        .is_err());
+    let txs = vec![
+        sign(
+            1,
+            SystemPrimitivePayload::BurnQtnForGas {
+                recipient: val,
+                gas_amount: 60,
+                max_burn_uqtn: 5 * MICRO_QTN,
+            },
+        ),
+        fallback,
+        sign(
+            3,
+            SystemPrimitivePayload::InitiateUnbond {
+                amount_uqtn: MICRO_QTN,
+            },
+        ),
+    ];
+    let first = chain
+        .execute_simplex_block(leader, 1, genesis + 2_000, 1, [1; 32], vec![op], txs)
+        .unwrap();
+    assert_eq!(first.gas_consumed, 52);
+    assert_eq!(chain.beacon_buffer.len(), 2);
+    let first_header = first.to_standalone_simplex_header(chain.latest_strong_beacon, 0, None);
+    let cold = StoredCanonicalBlock::from_finalized(first_header, &first, "cold");
+    assert!(cbor2::serialized_size(&cold).unwrap() < 4096);
+    let mut replay = build_headless_test_chain(0xBEC0).0;
+    replay.restore_ledger_snapshot(snapshot).unwrap();
+    replay.replay_canonical_block(&cold, None).unwrap();
+    assert_eq!(replay.v8_state_root(), chain.v8_state_root());
+    assert!(replay
+        .beacon_buffer
+        .values()
+        .all(|r| r.ciphertext.is_none()));
+    let bond = chain.accounts[&val].locked_bond_uqtn;
+    let ts = genesis + UNBOND_COOLDOWN_MS + 4_000;
+    let claim = sign(4, SystemPrimitivePayload::ClaimUnbonded);
+    assert!(chain
+        .execute_simplex_block(leader, 2, ts, 2, [2; 32], vec![], vec![claim.clone()])
+        .unwrap_err()
+        .contains("BEACON_SEED_UNSETTLED_BOND_LOCKED"));
+    let retired = chain
+        .execute_simplex_block(leader, 2, ts, 2, [2; 32], vec![], vec![])
+        .unwrap();
+    assert!(chain.beacon_buffer.is_empty());
+    assert_eq!(chain.accounts[&val].locked_bond_uqtn, bond);
+    let BeaconNamespaceEntry::StrongBeacon {
+        strong_beacon: result,
+    } = &chain.beacon_entries[&beacon_round_state_key(1)]
+    else {
+        panic!()
+    };
+    assert!(result.weak && result.slashed_contributors.is_empty());
+    assert_eq!(chain.latest_strong_beacon, [0; 32]);
+    let header =
+        retired.to_standalone_simplex_header(chain.latest_strong_beacon, 1, Some(result.clone()));
+    replay
+        .replay_canonical_block(
+            &StoredCanonicalBlock::from_finalized(header, &retired, "cold"),
+            None,
+        )
+        .unwrap();
+    assert_eq!(chain.v8_state_root(), replay.v8_state_root());
+    assert_eq!(chain.header_log_frontier.root_hash(), replay.header_log_frontier.root_hash());
+    chain
+        .execute_simplex_block(leader, 3, ts + 1, 3, [3; 32], vec![], vec![claim])
+        .unwrap();
+    assert_eq!(chain.accounts[&val].unbonding_uqtn, 0);
+}
+
+#[test]
+fn dacme_large_roster_uses_one_signed_sampling_height_per_name() {
+    use qtn_core::pki_chain::DAcmeReplicaAttestation;
+    let (mut chain, mut rng) = build_headless_test_chain(0xDAC0);
+    let (who, _, _) = register_pq_account(&mut chain, &mut rng, "dacme", MICRO_QTN, 0);
+    chain.pending_system_ops.clear();
+    let mut keys = BTreeMap::new();
+    for id in 1..=22 {
+        let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&[id as u8; 32]);
+        chain.dacme_attestor_pks.insert(id, pk.into_bytes());
+        keys.insert(id, sk);
+    }
+    let domain = "sample.example";
+    let drawn = chain.dacme_subset_at(0, domain).unwrap();
+    let outsider = *keys.keys().find(|id| !drawn.contains(id)).unwrap();
+    let sign = |id, h| {
+        DAcmeReplicaAttestation::sign_bound(
+            id,
+            domain.into(),
+            true,
+            true,
+            [3; 32],
+            who,
+            h,
+            20,
+            4,
+            &keys[&id],
+        )
+    };
+    let mut quorum: Vec<_> = drawn
+        .iter()
+        .take(chain.dacme_quorum())
+        .map(|&id| sign(id, 0))
+        .collect();
+    quorum.sort_by_key(|a| a.validator_id);
+    chain
+        .execute_simplex_block(
+            AccountId::GATEWAY_PROPOSER,
+            1,
+            2_000,
+            1,
+            [0; 32],
+            vec![],
+            vec![],
+        )
+        .unwrap();
+    assert_eq!(drawn, chain.dacme_subset_at(0, domain).unwrap());
+    let count = |atts: &[DAcmeReplicaAttestation]| {
+        chain
+            .dacme_attestors_for(domain, &[3; 32], who, 2, atts)
+            .len()
+    };
+    assert_eq!(count(&quorum), chain.dacme_quorum());
+    quorum.push(sign(outsider, 0));
+    assert_eq!(count(&quorum), 0);
+    quorum.pop();
+    quorum[0] = sign(quorum[0].validator_id, 1);
+    assert_eq!(count(&quorum), 0);
+    assert!(chain.dacme_subset_at(2, domain).is_err());
 }

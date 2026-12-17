@@ -209,9 +209,7 @@ pub fn compute_beacon_seed_set_root(
     for (acct, rec) in sorted {
         h.update(acct.as_bytes());
         h.update(rec.committed_height.to_be_bytes());
-        let ct_bytes = cbor2::to_canonical_vec(&rec.ciphertext).unwrap_or_default();
-        let ct_hash: [u8; 32] = Sha3_256::digest(&ct_bytes).into();
-        h.update(ct_hash);
+        h.update(*rec.ciphertext_digest);
     }
     h.finalize().into()
 }
@@ -479,6 +477,8 @@ pub const GAS_COST_MTC_ENTRY: u64 = 5;
 pub const GAS_COST_REVOCATION: u64 = 0;
 /// `9-of-13` ZK-bound `PQ-vetKD` threshold derivation (high-margin confidential compute primitive).
 pub const GAS_COST_PQ_VETKD: u64 = 50;
+/// Signed fallback submission carries a full FO-IBE ciphertext. Proposer system ops remain free.
+pub const GAS_COST_BEACON_SEED: u64 = GAS_COST_PQ_VETKD;
 /// 7-day short-lived `9-of-13` threshold `ML-DSA-65` X.509 issuance (includes prepaid revocation).
 pub const GAS_COST_THRESHOLD_X509_SHORTLIVED: u64 = 80;
 /// 90-day standard `9-of-13` threshold `ML-DSA-65` X.509 issuance (includes 90d CRL + prepaid revocation).
@@ -1546,7 +1546,7 @@ pub enum SystemPrimitivePayload {
         slot_idx: u32,
     },
     /// Submits a certified L1 validator's 32-byte encrypted `StrongBeacon` seed pre-commitment for
-    /// `beacon_round` (`1 Gas` tx fee; at most one commitment per validator per round).
+    /// `beacon_round` (`50 Gas` tx fee; at most one commitment per validator per round).
     SubmitBeaconSeed {
         #[cbor(key = 83)]
         beacon_round: u64,
@@ -1692,6 +1692,14 @@ pub(crate) fn canonical_tx_digest(tx: &CanonicalTxEntry) -> Hash256 {
     let mut h = tx_digest_prefix(&tx.chain_id, tx.sender, &tx.cred_id, tx.nonce);
     match &tx.payload {
         CanonicalTxPayload::Standard { payload } => return signed_payload_digest(h, payload),
+        CanonicalTxPayload::SubmitBeaconSeed {
+            beacon_round,
+            ciphertext_digest,
+        } => {
+            sha3::Digest::update(&mut h, [0x24]);
+            sha3::Digest::update(&mut h, beacon_round.to_be_bytes());
+            sha3::Digest::update(&mut h, **ciphertext_digest);
+        }
         CanonicalTxPayload::RegisterAccount {
             new_account_id,
             initial_cred,
@@ -2259,12 +2267,7 @@ fn signed_payload_digest(mut h: Sha3_256, payload: &SystemPrimitivePayload) -> H
         } => {
             sha3::Digest::update(&mut h, [0x24]);
             sha3::Digest::update(&mut h, beacon_round.to_be_bytes());
-            sha3::Digest::update(&mut h, [ciphertext.version]);
-            hash_str(&mut h, &ciphertext.canister_scope);
-            hash_str(&mut h, &ciphertext.identity);
-            hash_bytes(&mut h, &ciphertext.kem_packed);
-            hash_bytes(&mut h, &ciphertext.encrypted_payload);
-            sha3::Digest::update(&mut h, *ciphertext.aead_tag);
+            sha3::Digest::update(&mut h, *ciphertext.beacon_digest());
         }
         SystemPrimitivePayload::ReplenishVetKdPerturbationPool {
             epoch,
@@ -3160,6 +3163,9 @@ pub struct ChainLedgerSnapshot {
     #[cbor(key = 46)]
     #[serde(default)]
     pub header_log_tree_size: u64,
+    #[cbor(key = 47)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dacme_anchors: Vec<crate::state_delta::DacmeAnchor>,
 }
 
 /// Rebinding a non-DNS identity supersedes the active record in the registry,
@@ -3648,6 +3654,7 @@ pub struct QuantumTrustChain {
     pub genesis_unix_ms: u64,
     /// Per-block rolling stateless-seed `RANDAO` `FastBeacon` (`block_entropy` on RANDAO blocks).
     pub fast_beacon: Hash256,
+    dacme_anchors: Vec<crate::state_delta::DacmeAnchor>,
     /// Latest finalized zero-bias threshold `PQ-vetKD` `StrongBeacon` output.
     pub latest_strong_beacon: Hash256,
     /// Round index `r` of `latest_strong_beacon` (`0` before Round 1 resolves).
@@ -3791,6 +3798,7 @@ impl QuantumTrustChain {
             threshold_history: crate::threshold_history::History::default(),
             genesis_unix_ms: 0,
             fast_beacon: [0u8; 32],
+            dacme_anchors: Vec::new(),
             latest_strong_beacon: [0u8; 32],
             latest_strong_beacon_round: 0,
             beacon_window_blocks: 0,
@@ -4064,6 +4072,17 @@ impl QuantumTrustChain {
             .collect();
     }
 
+    fn beacon_settlement_at(&self, height: u64) -> Option<&StrongBeaconRecord> {
+        if self.latest_strong_beacon_round == 0 {
+            return None;
+        }
+        match self.beacon_entries.get(&beacon_round_state_key(self.latest_strong_beacon_round)) {
+            Some(BeaconNamespaceEntry::StrongBeacon { strong_beacon })
+                if strong_beacon.resolved_height == height => Some(strong_beacon),
+            _ => None,
+        }
+    }
+
     /// Returns whether periodic `StrongBeacon` collection/extraction is enabled.
     pub fn strong_beacon_enabled(&self) -> bool {
         (self.genesis_unix_ms > 0 && self.beacon_window_slots > 0) || self.beacon_window_blocks > 0
@@ -4182,6 +4201,7 @@ impl QuantumTrustChain {
         next_slot: u64,
         contributor: AccountId,
         ciphertext: &PqVetKdCiphertext,
+        witness_free_replay: bool,
     ) -> Result<(), String> {
         if !self.strong_beacon_enabled() {
             return Err("STRONG_BEACON_DISABLED: beacon window is 0".into());
@@ -4234,6 +4254,9 @@ impl QuantumTrustChain {
                 round, round_count, cap
             ));
         }
+        if witness_free_replay && ciphertext.is_pruned_seed() {
+            return Ok(());
+        }
         if ciphertext.encrypted_payload.len() != 32 {
             return Err(format!(
                 "INVALID_BEACON_SEED_LEN: expected 32-byte encrypted seed, got {} B",
@@ -4255,6 +4278,7 @@ impl QuantumTrustChain {
         contributor: AccountId,
         committed_height: u64,
         ciphertext: PqVetKdCiphertext,
+        witness_free_replay: bool,
     ) -> Result<(), String> {
         let round_count = self
             .beacon_buffer
@@ -4275,15 +4299,11 @@ impl QuantumTrustChain {
             approx_slot,
             contributor,
             &ciphertext,
+            witness_free_replay,
         )?;
         self.beacon_buffer.insert(
             (round, contributor),
-            BeaconSeedCommitmentRecord {
-                round,
-                contributor,
-                committed_height,
-                ciphertext,
-            },
+            BeaconSeedCommitmentRecord::new(round, contributor, committed_height, ciphertext),
         );
         Ok(())
     }
@@ -4664,7 +4684,13 @@ impl QuantumTrustChain {
             return Err("recipient account must be registered first".into());
         }
         let mut next_rate = self.gas_rate.clone();
-        next_rate.advance_to_height_with_reserve(
+        let effective_slot = if self.genesis_unix_ms > 0 {
+            wall_slot(self.genesis_unix_ms, self.last_block_timestamp_ms)
+        } else {
+            self.height
+        };
+        next_rate.advance_to_slot_at_height_with_reserve(
+            effective_slot,
             self.height,
             self.total_gas_supply,
             self.current_reserve_vote_median_uqtn(),
@@ -4729,7 +4755,7 @@ impl QuantumTrustChain {
             .ok_or("cumulative burn overflow")?;
 
         let mut next_ema = self.emission_ema.clone();
-        next_ema.advance_to_height(self.height);
+        next_ema.advance_to_height(effective_slot);
         next_ema.epoch_burned_uqtn = next_ema
             .epoch_burned_uqtn
             .checked_add(burn_uqtn)
@@ -5068,7 +5094,7 @@ impl QuantumTrustChain {
             let standalone_hdr = blk.to_standalone_simplex_header(
                 self.latest_strong_beacon,
                 self.latest_strong_beacon_round,
-                None,
+                self.beacon_settlement_at(blk.height).cloned(),
             );
             self.advance_header_log_with_simplex_digest(&standalone_hdr.simplex_digest())?;
         }
@@ -5124,6 +5150,7 @@ impl QuantumTrustChain {
             clock_genesis_unix_ms: self.clock.genesis_unix_ms(),
             genesis_unix_ms: self.genesis_unix_ms,
             fast_beacon: ByteArray::new(self.fast_beacon),
+            dacme_anchors: self.dacme_anchors.clone(),
             latest_strong_beacon: ByteArray::new(self.latest_strong_beacon),
             latest_strong_beacon_round: self.latest_strong_beacon_round,
             beacon_window_blocks: self.beacon_window_blocks,
@@ -5468,7 +5495,10 @@ impl QuantumTrustChain {
         at_height: u64,
         attestations: &[DAcmeReplicaAttestation],
     ) -> (BTreeSet<NodeId>, Vec<(Hash256, u64)>) {
-            self.collect_valid_dacme_attestations_preverified(
+        if self.enforce_dacme_subset(attestations).is_err() {
+            return (BTreeSet::new(), Vec::new());
+        }
+        self.collect_valid_dacme_attestations_preverified(
             used,
             domain,
             spki_sha256,
@@ -5503,12 +5533,83 @@ impl QuantumTrustChain {
         Ok(())
     }
 
+    fn dacme_subset_cap(&self) -> usize {
+        13usize.max(self.dacme_quorum().saturating_add(4))
+    }
+
+    fn remember_dacme_anchor(&mut self) {
+        if self.dacme_attestor_pks.len() > self.dacme_subset_cap() {
+            self.dacme_anchors
+                .truncate(crate::state_delta::MAX_DACME_ANCHORS - 1);
+            self.dacme_anchors.insert(
+                0,
+                (
+                    self.height,
+                    ByteArray::new(self.fast_beacon),
+                    ByteArray::new(self.latest_strong_beacon),
+                ),
+            );
+        } else {
+            self.dacme_anchors.clear();
+        }
+    }
+
+    /// Gateways and validators use identical candidate ordering, cap and domain normalization.
+    pub fn dacme_subset_at(&self, height: u64, domain: &str) -> Result<Vec<NodeId>, String> {
+        let ids: Vec<_> = self.dacme_attestor_pks.keys().copied().collect();
+        let cap = self.dacme_subset_cap();
+        if ids.len() <= cap {
+            return Ok(ids);
+        }
+        let (fast, strong) = if height == self.height {
+            (&self.fast_beacon, &self.latest_strong_beacon)
+        } else {
+            let (_, fast, strong) = self
+                .dacme_anchors
+                .iter()
+                .find(|(h, _, _)| *h == height)
+                .ok_or("DACME_SAMPLING_ANCHOR_UNAVAILABLE")?;
+            (&**fast, &**strong)
+        };
+        Ok(select_dacme_attestor_subset(
+            &ids,
+            cap,
+            &self.chain_id,
+            height,
+            fast,
+            strong,
+            domain.to_ascii_lowercase().as_bytes(),
+        ))
+    }
+
+    fn enforce_dacme_subset(&self, attestations: &[DAcmeReplicaAttestation]) -> Result<(), String> {
+        if self.dacme_attestor_pks.len() <= self.dacme_subset_cap() {
+            return Ok(());
+        }
+        // issued_at_height is signed. Mixing samples for one name would let a caller
+        // assemble a quorum from the union of many different draws.
+        let mut draws = BTreeMap::new();
+        for att in attestations {
+            let name = att.domain.to_ascii_lowercase();
+            if !draws.contains_key(&name) {
+                let ids = self.dacme_subset_at(att.issued_at_height, &name)?;
+                draws.insert(name.clone(), (att.issued_at_height, ids));
+            }
+            let (height, ids) = &draws[&name];
+            if *height != att.issued_at_height || !ids.contains(&att.validator_id) {
+                return Err("DACME_ATTESTOR_OUTSIDE_SUBSET".into());
+            }
+        }
+        Ok(())
+    }
+
     fn enforce_active_dacme_signatures_valid(
         &self,
         attestations: &[DAcmeReplicaAttestation],
         pv: Option<&PreverifiedStage1Input>,
         witness_free_replay: bool,
     ) -> Result<(), String> {
+        self.enforce_dacme_subset(attestations)?;
         if witness_free_replay || attestations.is_empty() {
             return Ok(());
         }
@@ -5984,6 +6085,7 @@ impl QuantumTrustChain {
         self.cumulative_gas_consumed = new_cum_gas_consumed;
         self.total_liquid_and_locked_supply_uqtn = settlement.new_total_supply;
         self.cumulative_burned_uqtn = settlement.new_cum_burned;
+        self.remember_dacme_anchor();
         self.fast_beacon = next_fast_beacon;
         rewards_delta.apply(&mut self.staking_rewards);
         self.used_dacme_attestations.retain(|_, exp| *exp >= new_height);
@@ -6100,6 +6202,7 @@ impl QuantumTrustChain {
             processed_fraud_proofs: self.processed_fraud_proofs.iter().copied().collect(),
             genesis_unix_ms: self.genesis_unix_ms,
             fast_beacon: ByteArray::new(self.fast_beacon),
+            dacme_anchors: self.dacme_anchors.clone(),
             latest_strong_beacon: ByteArray::new(self.latest_strong_beacon),
             latest_strong_beacon_round: self.latest_strong_beacon_round,
             beacon_window_blocks: self.beacon_window_blocks,
@@ -6130,6 +6233,7 @@ impl QuantumTrustChain {
         &mut self,
         ops: Vec<SystemOp>,
         dirty: &mut DirtyStateTracker,
+        witness_free_replay: bool,
         execute: impl FnOnce(&mut Self, &mut DirtyStateTracker) -> Result<T, String>,
     ) -> Result<T, String> {
         if self.threshold_accounting.signed_genesis
@@ -6156,7 +6260,7 @@ impl QuantumTrustChain {
             .then(|| LedgerUndo::capture(self, &ops));
         let result = ops
             .into_iter()
-            .try_for_each(|op| self.apply_system_op_tracked(op, Some(dirty)))
+            .try_for_each(|op| self.apply_system_op_tracked(op, Some(dirty), witness_free_replay))
             .and_then(|_| execute(self, dirty));
         if result.is_err() {
             if let Some(undo) = undo {
@@ -6523,10 +6627,18 @@ impl QuantumTrustChain {
             self.genesis_unix_ms = snap.genesis_unix_ms;
         }
         self.fast_beacon = snap.fast_beacon.into_array();
+        self.dacme_anchors = snap.dacme_anchors;
         self.latest_strong_beacon = snap.latest_strong_beacon.into_array();
         self.latest_strong_beacon_round = snap.latest_strong_beacon_round;
         if snap.beacon_window_blocks != 0 {
             self.beacon_window_blocks = snap.beacon_window_blocks;
+        }
+        for seed in &snap.beacon_buffer {
+            if seed.ciphertext.as_ref().is_some_and(|ct| {
+                ct.is_pruned_seed() || ct.beacon_digest() != seed.ciphertext_digest
+            }) {
+                return Err("BEACON_SEED_WITNESS_MISMATCH".into());
+            }
         }
         self.beacon_buffer = snap
             .beacon_buffer
@@ -7139,6 +7251,7 @@ impl QuantumTrustChain {
             processed_fraud_proofs,
             genesis_unix_ms: g.genesis_unix_ms,
             fast_beacon: g.fast_beacon,
+            dacme_anchors: g.dacme_anchors,
             latest_strong_beacon: g.latest_strong_beacon,
             latest_strong_beacon_round: g.latest_strong_beacon_round,
             beacon_window_blocks: g.beacon_window_blocks,
@@ -7481,19 +7594,21 @@ impl QuantumTrustChain {
             .map_err(|e| format!("SIMPLEX_CLOCK: {e}"))?;
         let pre_existing_sysops = self.pending_system_ops.len();
         let mut dirty = DirtyStateTracker::default();
-        let seal_inputs = self.with_simplex_ops(system_ops, &mut dirty, |chain, dirty| {
-            chain.execute_tx_block_stage123_inner(
-                proposer_account,
-                candidate_txs,
-                None,
-                Some((height, timestamp_unix_ms, block_entropy, view_round)),
-                randao_pair,
-                Some(dirty),
-                None,
-                None,
-                false,
-            )
-        })?;
+        let seal_inputs =
+            self.with_simplex_ops(system_ops, &mut dirty, false, |chain, dirty| {
+                chain.execute_tx_block_stage123_inner(
+                    proposer_account,
+                    candidate_txs,
+                    None,
+                    Some((height, timestamp_unix_ms, block_entropy, view_round)),
+                    randao_pair,
+                    Some(dirty),
+                    None,
+                    None,
+                    false,
+                    None,
+                )
+            })?;
         let drained_ops = std::mem::take(&mut self.pending_system_ops);
         for idx in 0..pre_existing_sysops {
             dirty.pending_sysop_indices.insert(idx as u64);
@@ -7577,6 +7692,7 @@ impl QuantumTrustChain {
             candidate_txs,
             precompute_standalone_v8,
             false,
+            None,
         )
     }
 
@@ -7594,6 +7710,7 @@ impl QuantumTrustChain {
         candidate_txs: Vec<SignedPasskeyTx>,
         precompute_standalone_v8: bool,
         witness_free_replay: bool,
+        replay_settlement: Option<&StrongBeaconRecord>,
     ) -> Result<PreparedSimplexBlock, String> {
         self.check_simplex_parent_child_linkage(height, timestamp_unix_ms)?;
         self.clock
@@ -7613,19 +7730,25 @@ impl QuantumTrustChain {
         let prev_ts = self.last_block_timestamp_ms;
         let mut dirty = DirtyStateTracker::default();
         let mut stage4_undo: Option<Stage4OverlayUndo> = None;
-        let seal_inputs = self.with_simplex_ops(system_ops, &mut dirty, |chain, dirty| {
-            chain.execute_tx_block_stage123_inner(
-                proposer_account,
-                candidate_txs,
-                None,
-                Some((height, timestamp_unix_ms, block_entropy, view_round)),
-                randao_pair,
-                Some(dirty),
-                Some(&mut stage4_undo),
-                None,
-                witness_free_replay,
-            )
-        })?;
+        let seal_inputs = self.with_simplex_ops(
+            system_ops,
+            &mut dirty,
+            witness_free_replay,
+            |chain, dirty| {
+                chain.execute_tx_block_stage123_inner(
+                    proposer_account,
+                    candidate_txs,
+                    None,
+                    Some((height, timestamp_unix_ms, block_entropy, view_round)),
+                    randao_pair,
+                    Some(dirty),
+                    Some(&mut stage4_undo),
+                    None,
+                    witness_free_replay,
+                    replay_settlement,
+                )
+            },
+        )?;
         let drained_ops = std::mem::take(&mut self.pending_system_ops);
         for idx in 0..pre_existing_sysops.len() {
             dirty.pending_sysop_indices.insert(idx as u64);
@@ -7738,7 +7861,7 @@ impl QuantumTrustChain {
             }
             let single_undo = LedgerUndo::capture(self, std::slice::from_ref(&op));
             let mut one_dirty = DirtyStateTracker::default();
-            match self.apply_system_op_tracked(op.clone(), Some(&mut one_dirty)) {
+            match self.apply_system_op_tracked(op.clone(), Some(&mut one_dirty), false) {
                 Ok(()) => dirty.extend(one_dirty),
                 Err(_) => {
                     single_undo.restore(self);
@@ -7766,6 +7889,7 @@ impl QuantumTrustChain {
             Some(&mut stage4_undo),
             Some(&mut filter_ctx),
             false,
+            None,
         );
         let seal_inputs = match exec_res {
             Ok(s) => s,
@@ -7886,6 +8010,7 @@ impl QuantumTrustChain {
             cert_revoked_count: self.cert_registry.revoked_count(),
             genesis_unix_ms: self.genesis_unix_ms,
             fast_beacon: self.fast_beacon,
+            dacme_anchors: self.dacme_anchors.clone(),
             latest_strong_beacon: self.latest_strong_beacon,
             latest_strong_beacon_round: self.latest_strong_beacon_round,
             beacon_window_blocks: self.beacon_window_blocks,
@@ -8073,6 +8198,7 @@ impl QuantumTrustChain {
             self.genesis_unix_ms = g.genesis_unix_ms;
         }
         self.fast_beacon = *g.fast_beacon;
+        self.dacme_anchors.clone_from(&g.dacme_anchors);
         self.latest_strong_beacon = *g.latest_strong_beacon;
         self.latest_strong_beacon_round = g.latest_strong_beacon_round;
         if g.beacon_window_blocks != 0 {
@@ -8188,6 +8314,7 @@ impl QuantumTrustChain {
         let seal_inputs = self.with_simplex_ops(
             blk.system_ops[done..].to_vec(),
             &mut dirty,
+            false,
             |chain, dirty| {
                 chain.execute_tx_block_stage123(
                     blk.pos_seal.proposer_account,
@@ -8329,6 +8456,7 @@ impl QuantumTrustChain {
         let mut seal_inputs = self.with_simplex_ops(
             recorded.system_ops[done..].to_vec(),
             &mut dirty,
+            true,
             |chain, dirty| {
                 chain.execute_tx_block_stage123_inner(
                     recorded.pos_seal.proposer_account,
@@ -8340,9 +8468,16 @@ impl QuantumTrustChain {
                     None,
                     None,
                     true,
+                    canonical.header.settled_strong_beacon.as_ref(),
                 )
             },
         )?;
+        if *canonical.header.latest_strong_beacon != self.latest_strong_beacon
+            || canonical.header.latest_strong_beacon_round != self.latest_strong_beacon_round
+            || canonical.header.settled_strong_beacon.as_ref() != self.beacon_settlement_at(recorded.height)
+        {
+            return Err("REPLAY_DIVERGED: canonical beacon header mismatch".into());
+        }
         seal_inputs.canonical_header_digest = Some(canonical.header.simplex_digest());
         let drained_ops = std::mem::take(&mut self.pending_system_ops);
         for idx in 0..done {
@@ -8457,6 +8592,7 @@ impl QuantumTrustChain {
             None,
             None,
             false,
+            None,
         )
     }
 
@@ -8594,6 +8730,7 @@ impl QuantumTrustChain {
         mut stage4_undo_out: Option<&mut Option<Stage4OverlayUndo>>,
         mut filter_ctx: Option<&mut Stage12FilterContext>,
         witness_free_replay: bool,
+        replay_settlement: Option<&StrongBeaconRecord>,
     ) -> Result<BlockSealInputs, String> {
         if replay.is_none() && simplex_slot.is_none() {
             self.check_unjournaled_mutation_before_step();
@@ -9073,8 +9210,8 @@ impl QuantumTrustChain {
                 | SystemPrimitivePayload::ChallengeDeliveredVetKd { .. }
                 | SystemPrimitivePayload::SubmitVetKdDisputeProof { .. }
                 | SystemPrimitivePayload::FinalizeVetKdChallenge { .. }
-                | SystemPrimitivePayload::SubmitBeaconSeed { .. }
                 | SystemPrimitivePayload::AnchorTimestampDigest { .. } => GAS_COST_LIGHT_STATE,
+                SystemPrimitivePayload::SubmitBeaconSeed { .. } => GAS_COST_BEACON_SEED,
                 SystemPrimitivePayload::RegisterMtcCert { shortlived, .. } => {
                     if *shortlived {
                         GAS_COST_MTC_SHORTLIVED
@@ -9638,9 +9775,12 @@ impl QuantumTrustChain {
                     // `B05`: Keep unbonding stake locked while the account has an unsettled
                     // `StrongBeacon` seed commitment in `NS_BEACON_BUF` so garbage commitments
                     // cannot evade 1% slashing by withdrawing stake before settlement.
-                    if staged_beacon_buffer
-                        .iter()
-                        .any(|((_, contributor), _)| *contributor == tx.sender)
+                    if [
+                        staged_latest_strong_beacon_round,
+                        staged_latest_strong_beacon_round.saturating_add(1),
+                    ]
+                    .into_iter()
+                    .any(|r| staged_beacon_buffer.contains_key(&(r, tx.sender)))
                     {
                         return Err(
                             "BEACON_SEED_UNSETTLED_BOND_LOCKED: cannot claim unbonded stake while a StrongBeacon seed commitment is pending settlement"
@@ -10785,6 +10925,7 @@ impl QuantumTrustChain {
                         effective_slot,
                         tx.sender,
                         ciphertext,
+                        witness_free_replay,
                     )?;
                     block_submitted_beacon_rounds.insert(*beacon_round);
                 }
@@ -11959,12 +12100,7 @@ impl QuantumTrustChain {
                     let key = (beacon_round, tx.sender);
                     staged_beacon_buffer.insert(
                         key,
-                        BeaconSeedCommitmentRecord {
-                            round: beacon_round,
-                            contributor: tx.sender,
-                            committed_height: new_height,
-                            ciphertext,
-                        },
+                        BeaconSeedCommitmentRecord::new(beacon_round, tx.sender, new_height, ciphertext),
                     );
                     tx_dirty.beacon_buffer.insert(key);
                 }
@@ -11977,6 +12113,9 @@ impl QuantumTrustChain {
                                 digest,
                                 anchored_height: new_height,
                                 timestamp_unix_ms,
+                                source: Some(crate::state_delta::TimestampSource::Tx {
+                                    ordinal: u32::try_from(applied_txs.len()).map_err(|_| "TSA_TX_ORDINAL_OVERFLOW")?,
+                                }),
                                 submitter: tx.sender,
                                 fast_beacon: ByteArray::new(next_fast_beacon),
                                 latest_strong_beacon: ByteArray::new(staged_latest_strong_beacon),
@@ -13317,69 +13456,108 @@ impl QuantumTrustChain {
                                 }
                             }
                             let total_distinct_committers = round_commits.len() as u32;
-                            let mut valid_seeds: Vec<(AccountId, [u8; 32])> =
-                                Vec::with_capacity(round_commits.len());
+                            // Only a landmark-authenticated historical header can substitute for
+                            // pruned ciphertexts. Live validators always run the full FO check.
+                            let pruned = round_commits.iter().any(|r| r.ciphertext.is_none());
+                            let archived = if pruned {
+                                let a = replay_settlement
+                                    .filter(|_| witness_free_replay)
+                                    .ok_or("BEACON_SEED_WITNESS_MISSING")?;
+                                if a.round != round
+                                    || a.target_height != enqueued_h
+                                    || a.resolved_height != new_height
+                                    || a.resolved_timestamp_unix_ms != timestamp_unix_ms
+                                    || *a.sk_digest != sk_digest
+                                    || *a.seed_set_root != actual_seed_set_root
+                                    || !a.slashed_contributors.windows(2).all(|w| w[0] < w[1])
+                                    || a.slashed_contributors
+                                        .iter()
+                                        .any(|id| !staged_beacon_buffer.contains_key(&(round, *id)))
+                                {
+                                    return Err("BEACON_REPLAY_SETTLEMENT_MISMATCH".into());
+                                }
+                                Some(a)
+                            } else {
+                                None
+                            };
+                            let decrypt = |rec: &BeaconSeedCommitmentRecord| {
+                                let pt = zeroize::Zeroizing::new(
+                                    crate::pq_vetkd::vetkd_ibe_decrypt(
+                                        &master,
+                                        &sk_beacon,
+                                        rec.ciphertext.as_deref()?,
+                                    )
+                                    .ok()?,
+                                );
+                                <[u8; 32]>::try_from(pt.as_slice())
+                                    .ok()
+                                    .map(zeroize::Zeroizing::new)
+                            };
+                            // Indexed parallel iteration preserves the overlay's AccountId order.
+                            let decoded: Vec<_> = if pruned {
+                                Vec::new()
+                            } else if round_commits.len() >= 4 {
+                                round_commits.par_iter().map(decrypt).collect()
+                            } else {
+                                round_commits.iter().map(decrypt).collect()
+                            };
                             let mut slashed_contributors = Vec::new();
-                            for commit_rec in round_commits {
-                                let buf_key = (round, commit_rec.contributor);
-                                staged_beacon_buffer.remove(&buf_key);
-                                tx_dirty.beacon_buffer.insert(buf_key);
-                                match crate::pq_vetkd::vetkd_ibe_decrypt(
-                                    &self.vetkd_mpk,
-                                    &sk_beacon,
-                                    &commit_rec.ciphertext,
-                                ) {
-                                    Ok(mut pt) if pt.len() == 32 => {
-                                        let mut seed32 = [0u8; 32];
-                                        seed32.copy_from_slice(&pt);
-                                        zeroize::Zeroize::zeroize(&mut pt);
-                                        valid_seeds.push((commit_rec.contributor, seed32));
-                                    }
-                                    other => {
-                                        if let Ok(mut pt) = other {
-                                            zeroize::Zeroize::zeroize(&mut pt);
-                                        }
-                                        Self::slash_validator_stake_on_staged(
-                                            &mut staged_accounts,
-                                            self.insurance_pool_account,
-                                            commit_rec.contributor,
-                                            SLASH_BPS_BEACON_GARBAGE,
-                                            &mut block_slashed_uqtn,
-                                            &mut block_slash_burned_uqtn,
-                                        )?;
-                                        tx_dirty.accounts.insert(commit_rec.contributor);
-                                        tx_dirty.accounts.insert(self.insurance_pool_account);
-                                        slashed_contributors.push(commit_rec.contributor);
-                                    }
+                            for (i, rec) in round_commits.iter().enumerate() {
+                                let key = (round, rec.contributor);
+                                staged_beacon_buffer.remove(&key);
+                                tx_dirty.beacon_buffer.insert(key);
+                                let invalid = match archived {
+                                    Some(a) => a
+                                        .slashed_contributors
+                                        .binary_search(&rec.contributor)
+                                        .is_ok(),
+                                    None => decoded[i].is_none(),
+                                };
+                                if invalid {
+                                    Self::slash_validator_stake_on_staged(
+                                        &mut staged_accounts,
+                                        self.insurance_pool_account,
+                                        rec.contributor,
+                                        SLASH_BPS_BEACON_GARBAGE,
+                                        &mut block_slashed_uqtn,
+                                        &mut block_slash_burned_uqtn,
+                                    )?;
+                                    tx_dirty.accounts.insert(rec.contributor);
+                                    tx_dirty.accounts.insert(self.insurance_pool_account);
+                                    slashed_contributors.push(rec.contributor);
                                 }
                             }
-                            let contributor_count = valid_seeds.len() as u32;
+                            let contributor_count =
+                                total_distinct_committers - slashed_contributors.len() as u32;
                             let min_contributors =
                                 self.max_beacon_seed_contributors_on(&staged_accounts) as u32;
-                            // `R2-TB-03` & `B04`: Under `< 1/3` BFT faults, `>= f_1 + 1` distinct
-                            // certified L1 committers with `>= 1` valid decrypted seed guarantees
-                            // at least one honest unbiasable seed (even if up to `f_1` Byzantine
-                            // committers submitted garbage and got slashed). Rounds failing this
-                            // threshold are explicitly tagged `weak = true` and do NOT overwrite
-                            // `latest_strong_beacon`!
                             let weak = contributor_count == 0
                                 || total_distinct_committers < min_contributors;
-                            let mut bh = <Sha3_256 as sha3::Digest>::new();
-                            sha3::Digest::update(&mut bh, b"QTN-STRONG-BEACON-V1|");
-                            sha3::Digest::update(
-                                &mut bh,
-                                (self.chain_id.len() as u32).to_be_bytes(),
-                            );
-                            sha3::Digest::update(&mut bh, self.chain_id.as_bytes());
-                            sha3::Digest::update(&mut bh, round.to_be_bytes());
-                            sha3::Digest::update(&mut bh, staged_latest_strong_beacon);
-                            sha3::Digest::update(&mut bh, contributor_count.to_be_bytes());
-                            for (contrib, mut seed32) in valid_seeds {
-                                sha3::Digest::update(&mut bh, contrib.as_bytes());
-                                sha3::Digest::update(&mut bh, seed32);
-                                zeroize::Zeroize::zeroize(&mut seed32);
-                            }
-                            let beacon_output: Hash256 = sha3::Digest::finalize(bh).into();
+                            let beacon_output: Hash256 = if let Some(a) = archived {
+                                if a.weak != weak
+                                    || a.min_contributors != min_contributors
+                                    || a.contributor_count != contributor_count
+                                {
+                                    return Err("BEACON_REPLAY_CONTRIBUTOR_MISMATCH".into());
+                                }
+                                *a.beacon_output
+                            } else {
+                                use sha3::Digest;
+                                let mut bh = Sha3_256::new();
+                                bh.update(b"QTN-STRONG-BEACON-V1|");
+                                bh.update((self.chain_id.len() as u32).to_be_bytes());
+                                bh.update(self.chain_id.as_bytes());
+                                bh.update(round.to_be_bytes());
+                                bh.update(staged_latest_strong_beacon);
+                                bh.update(contributor_count.to_be_bytes());
+                                for (rec, seed) in round_commits.iter().zip(decoded) {
+                                    if let Some(seed) = seed {
+                                        bh.update(rec.contributor.as_bytes());
+                                        bh.update(seed.as_slice());
+                                    }
+                                }
+                                bh.finalize().into()
+                            };
                             let target_height = enqueued_h;
                             let bkey = beacon_round_state_key(round);
                             staged_beacon_entries.insert(
@@ -13460,7 +13638,7 @@ impl QuantumTrustChain {
                                                     unlock_unix_secs,
                                                     resolved_height: new_height,
                                                     resolved_timestamp_unix_ms: timestamp_unix_ms,
-                                                    mpk_digest: self.vetkd_mpk.mpk_digest,
+                                                    mpk_digest: ByteArray::new(sk_tl.mpk_digest),
                                                     packed_sk_cbor: ByteBuf::from(packed_cbor),
                                                 },
                                             },
@@ -13634,6 +13812,15 @@ impl QuantumTrustChain {
             }
         }
         if self.strong_beacon_enabled() {
+            if staged_latest_strong_beacon != self.latest_strong_beacon {
+                for k in &tx_dirty.beacon_entries {
+                    if let Some(BeaconNamespaceEntry::TimestampAnchor { timestamp_anchor }) =
+                        staged_beacon_entries.get_mut(k)
+                    {
+                        timestamp_anchor.latest_strong_beacon = ByteArray::new(staged_latest_strong_beacon);
+                    }
+                }
+            }
             let next_round = staged_latest_strong_beacon_round.saturating_add(1);
             let vetkd_ready = staged_committee_epochs
                 .get(&ThresholdKeySlot::VetKd)
@@ -13680,7 +13867,40 @@ impl QuantumTrustChain {
             } else {
                 new_height >= target
             };
-            if vetkd_ready
+            let (elapsed, window) = if use_slots {
+                (
+                    effective_slot.saturating_sub(staged_active_round_start_slot),
+                    self.beacon_window_slots,
+                )
+            } else {
+                (
+                    new_height.saturating_sub(staged_active_round_start_height),
+                    self.beacon_window_blocks,
+                )
+            };
+            // A round which never entered the queue has no syscall TTL to release its bonds.
+            if !vetkd_ready
+                && !already_pending
+                && !buffered_for_next.is_empty()
+                && elapsed >= window.saturating_mul(4).max(crate::threshold::TTL)
+            {
+                self.retire_failed_strong_beacon_round(
+                    next_round,
+                    new_height,
+                    None,
+                    new_height,
+                    timestamp_unix_ms,
+                    effective_slot,
+                    &staged_accounts,
+                    &mut staged_beacon_buffer,
+                    &mut staged_beacon_entries,
+                    &mut tx_dirty,
+                    staged_latest_strong_beacon,
+                    &mut staged_latest_strong_beacon_round,
+                    &mut staged_active_round_start_height,
+                    &mut staged_active_round_start_slot,
+                );
+            } else if vetkd_ready
                 && !already_pending
                 && window_reached
                 && staged_next_call_id < VETKD_BASE_SESSION_LIMIT
@@ -13824,6 +14044,8 @@ impl QuantumTrustChain {
             let beacon_buffer_undo = beacon_buffer_delta.apply_reversible(&mut self.beacon_buffer);
             let beacon_entries_undo =
                 beacon_entries_delta.apply_reversible(&mut self.beacon_entries);
+            let prev_dacme_anchors = self.dacme_anchors.clone();
+            self.remember_dacme_anchor();
             let prev_fast_beacon = std::mem::replace(&mut self.fast_beacon, next_fast_beacon);
             let prev_latest_strong_beacon = std::mem::replace(
                 &mut self.latest_strong_beacon,
@@ -13889,6 +14111,7 @@ impl QuantumTrustChain {
                 beacon_buffer_undo,
                 beacon_entries_undo,
                 prev_fast_beacon,
+                prev_dacme_anchors,
                 prev_latest_strong_beacon,
                 prev_latest_strong_beacon_round,
                 prev_active_round_start_height,
@@ -13923,6 +14146,7 @@ impl QuantumTrustChain {
             rewards_delta.apply(&mut self.staking_rewards);
             beacon_buffer_delta.apply(&mut self.beacon_buffer);
             beacon_entries_delta.apply(&mut self.beacon_entries);
+            self.remember_dacme_anchor();
             self.fast_beacon = next_fast_beacon;
             self.latest_strong_beacon = staged_latest_strong_beacon;
             self.latest_strong_beacon_round = staged_latest_strong_beacon_round;
@@ -15004,6 +15228,7 @@ struct Stage4OverlayUndo {
         crate::mtc_plants::OverlayMapDelta<(u64, AccountId), BeaconSeedCommitmentRecord>,
     beacon_entries_undo: crate::mtc_plants::OverlayMapDelta<Hash256, BeaconNamespaceEntry>,
     prev_fast_beacon: Hash256,
+    prev_dacme_anchors: Vec<crate::state_delta::DacmeAnchor>,
     prev_latest_strong_beacon: Hash256,
     prev_latest_strong_beacon_round: u64,
     prev_active_round_start_height: u64,
@@ -15041,6 +15266,7 @@ impl Stage4OverlayUndo {
         self.beacon_buffer_undo.apply(&mut c.beacon_buffer);
         self.beacon_entries_undo.apply(&mut c.beacon_entries);
         c.fast_beacon = self.prev_fast_beacon;
+        c.dacme_anchors = self.prev_dacme_anchors;
         c.latest_strong_beacon = self.prev_latest_strong_beacon;
         c.latest_strong_beacon_round = self.prev_latest_strong_beacon_round;
         c.active_beacon_round_start_height = self.prev_active_round_start_height;
@@ -15083,6 +15309,7 @@ struct SimplexScalarUndo {
     cert_revoked_count: u64,
     genesis_unix_ms: u64,
     fast_beacon: Hash256,
+    dacme_anchors: Vec<crate::state_delta::DacmeAnchor>,
     latest_strong_beacon: Hash256,
     latest_strong_beacon_round: u64,
     beacon_window_blocks: u64,
@@ -15294,6 +15521,7 @@ impl SimplexStateUndo {
             .sync_counts_to(s.cert_active_count, s.cert_revoked_count);
         c.genesis_unix_ms = s.genesis_unix_ms;
         c.fast_beacon = s.fast_beacon;
+        c.dacme_anchors = s.dacme_anchors;
         c.latest_strong_beacon = s.latest_strong_beacon;
         c.latest_strong_beacon_round = s.latest_strong_beacon_round;
         c.beacon_window_blocks = s.beacon_window_blocks;
@@ -15672,7 +15900,7 @@ fn block_canonical_transaction_ids_cover_all_payloads() {
     };
     let tpk = PqTransportPublicKey {
         rho_tpk: hash,
-        b_tpk_packed: vec![7; 128].into(),
+        b_tpk_packed: ByteBuf::from(vec![7; 128]).into(),
     };
     let ct = PqVetKdCiphertext {
         version: 1,

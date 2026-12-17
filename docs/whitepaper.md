@@ -307,10 +307,11 @@ Under a per-block ceiling of `MAX_BLOCK_GAS = 10,000 Gas`, fixed operation costs
 
 | Operation Class | Fixed Cost (`Gas`) | Reference Genesis Cost (`@ 0.01 QTN/Gas`) | Pricing & Security Rationale |
 | :--- | :---: | :---: | :--- |
-| **Light State Tx** (`TransferQtn`, `BurnQtnForGas`, `TransferGas`, `SetReserveGasRateVote`, bond/delegate/claim, Passkey rotate/revoke & on-chain `pq_lock`, `RegisterAccount`, `SetGuardianRecovery`, `SubmitBeaconSeed`, `AnchorTimestampDigest`) | **`1`** | `0.01 QTN` | Single `COSE_Sign1` check & state leaf update (note: ACME `keyChange` journals `SystemOp::RotateCredential` at `0` tx Gas) |
+| **Light State Tx** (`TransferQtn`, `BurnQtnForGas`, `TransferGas`, `SetReserveGasRateVote`, bond/delegate/claim, Passkey rotate/revoke & on-chain `pq_lock`, `RegisterAccount`, `SetGuardianRecovery`, `AnchorTimestampDigest`) | **`1`** | `0.01 QTN` | Single `COSE_Sign1` check & state leaf update (note: ACME `keyChange` journals `SystemOp::RotateCredential` at `0` tx Gas) |
 | **7-Day Short-Lived MTC Registration** (`shortlived: true`) | **`2`** | `0.02 QTN` | Incentivizes Chrome `CQRP` 7-day automated short-lived rotation |
 | **90-Day MTC / `PQ-ICCSA` Registration & Rotation** | **`5`** | `0.05 QTN` | Height-8 tiled transparency log & active registry write with up to 100-day residency |
 | **Certificate / ACME / `PQ-ICCSA` Revocation (`RevokeCert`)** | **`0` (Free)** | **`0.00 QTN` (Gateway Rate-Limit Exempt)** | **Prepaid at issuance; gateway `/acme/revoke-cert` & `/pki/iccsa/revoke` never block on `0` balance or rate limits** |
+| **Signed `SubmitBeaconSeed` fallback** | **`50`** | `0.50 QTN` | Covers ciphertext transport and validation. Proposer system operations are free. |
 | **Confidential `PQ-vetKD` Key Derivation** | **`50`** | `0.50 QTN` | `9-of-13` dense-ternary Ring-LWE blinded Module-MP12 identity-key extraction + dispute-only `VetKdExtractShareAir` accountability |
 | **`9-of-13` Threshold `ML-DSA-65` X.509 Short-Lived (7d)** | **`80`** | `0.80 QTN` | Interactive threshold lattice signing + dual CRL maintenance (`33%` discount vs. 90d) |
 | **`9-of-13` Threshold `ML-DSA-65` X.509 Standard (90d)** | **`120`** | `1.20 QTN` | Quorum dACME attestations + `9-of-13` `ML-DSA-65` signature + 90-day CRL state (nudges MTC adoption) |
