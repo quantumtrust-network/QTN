@@ -1094,13 +1094,22 @@ fn exchange(workers: &mut Workers, ids: &[u32], job: &Job) -> Result<Vec<(u32, R
     Ok(replies)
 }
 
-/// Parallel directed-job fanout: encodes a distinct `Job` per worker, drains every peer
-/// against one shared deadline, removes dead/timed-out pipes, and returns replies sorted by ID.
+/// A missing pipe prevents a lock but does not erase another worker's complaint.
+struct DirectedReplies {
+    replies: Vec<(u32, Reply)>,
+    failed: BTreeSet<u32>,
+}
+
+/// Encode the whole flight before sending. Once dispatched, drain and preserve
+/// every completed reply, retiring failed pipes so no late reply can be reused.
 fn exchange_each(
     workers: &mut Workers,
     requests: &[(u32, Job)],
-    timeout: Duration,
-) -> Result<Vec<(u32, Reply)>, String> {
+    until: Instant,
+) -> Result<DirectedReplies, String> {
+    if requests.is_empty() || requests.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
+        return Err("invalid directed worker order".into());
+    }
     let mut encoded = Vec::with_capacity(requests.len());
     for (id, job) in requests {
         let mut frame = Vec::new();
@@ -1109,8 +1118,10 @@ fn exchange_each(
     }
     let mut replies = Vec::with_capacity(encoded.len());
     let mut pending = Vec::with_capacity(encoded.len());
-    let mut failure = None;
-    let until = Instant::now() + timeout;
+    let mut failed = BTreeSet::new();
+    if Instant::now() >= until {
+        return Err("directed worker deadline expired before dispatch".into());
+    }
     for (id, frame) in encoded {
         if workers
             .get(&id)
@@ -1119,7 +1130,7 @@ fn exchange_each(
             pending.push(id);
         } else {
             workers.remove(&id);
-            failure = Some(format!("worker {id} unavailable"));
+            failed.insert(id);
         }
     }
     while !pending.is_empty() {
@@ -1131,7 +1142,7 @@ fn exchange_each(
             Err(mpsc::TryRecvError::Empty) if Instant::now() < until => true,
             _ => {
                 workers.remove(&id);
-                failure = Some(format!("worker {id} exited or timed out"));
+                failed.insert(id);
                 false
             }
         });
@@ -1140,10 +1151,7 @@ fn exchange_each(
         }
     }
     replies.sort_by_key(|(id, _)| *id);
-    if let Some(e) = failure {
-        return Err(e);
-    }
-    Ok(replies)
+    Ok(DirectedReplies { replies, failed })
 }
 
 #[derive(Default)]

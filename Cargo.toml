@@ -21,6 +21,7 @@ qtn-core = { path = "crates/qtn-core", version = "0.5.0", default-features = fal
 qtn-mpc = { path = "crates/qtn-mpc", version = "0.5.0" }
 fips203 = "0.5"
 fips204 = "0.5"
+aes = { version = "0.9.4", features = ["zeroize"] }
 chacha20poly1305 = { version = "0.11", features = ["zeroize"] }
 argon2 = "0.5"
 p256 = { version = "0.14", features = ["ecdsa"] }

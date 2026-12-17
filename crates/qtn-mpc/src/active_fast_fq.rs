@@ -1,9 +1,9 @@
-//! Fast honest-majority (`t >= 2f + 1`) active-secure `F_q` / `Fq6` primitives
+//! Honest-majority (`t >= 2f + 1`) `F_q` / `Fq6` primitives with abort
 //! for threshold ML-DSA-65 input mask preparation, KOS19 openings and winner release:
 //! - PRSS + Vandermonde extraction for `F_q` masks and double-random `(r_f, r_{2f})` `Fq6` pairs,
 //! - Multi-king DN07 multiplication with transcript-bound echo against king equivocation,
-//! - Single batched RS degree-`<= f` check + fixed-`alpha` Schwartz-Zippel MAC check (`2^-138`),
-//! - Canonical 3-byte `F_q` base-field openings and rushing-proof commit-and-reveal degree-`2f` openings.
+//! - RS degree and MAC checks. A fixed nonzero linear error passes with probability at most `1/q^6`
+//!   under independent uniform challenges and faithful openings (study sections 16–19).
 
 use super::*;
 use qtn_zk::field_ext::lagrange_weights_at;
@@ -226,7 +226,7 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
         Ok((out, trailers))
     }
 
-    /// Rushing-proof 2-round commit-and-reveal opening of a degree-`<= 2f` `Fq6` sharing.
+    /// Two-round opening. Commitments bind the shares but do not prove their correctness.
     pub(crate) fn commit_and_open_degree_2d_fq6(&mut self, share: Fq6) -> Result<Fq6, String> {
         let old_root = self.root;
         let mut my_bytes = Zeroizing::new(Vec::with_capacity(Fq6::SIZE));
@@ -258,7 +258,7 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
     }
 
     /// Opens base-field `Auth<Fq6>` shares (3 B/elem) and checks their `Fq6` SPDZ MACs in 4 rounds
-    /// total (1 base open carrying the coin commitment + 1 coin reveal + 2 rushing-proof
+    /// total (1 base open carrying the coin commitment + 1 coin reveal + 2 rounds of
     /// commit-and-reveal degree-`2f` check) using a pre-staged degree-`<= f` `blind` and
     /// degree-`<= 2f` zero share `z0_2d`. The MAC shares and the RS-checked opening are fixed
     /// before the coin is revealed, so committing alongside the opening keeps the challenge fresh.
@@ -332,7 +332,7 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
     }
 
     /// Opens `deg_acc` (18 B `Fq6`) + `kos_sums` (3 B `F_q` each) while piggybacking the 32 B
-    /// rushing-proof commitment to `bool_acc` in one broadcast round.
+    /// commitment to `bool_acc` in one broadcast round.
     pub(crate) fn open_kos_deg_and_commit_bool(
         &mut self,
         deg_acc: Fq6,
@@ -1037,8 +1037,8 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
         let v_pub = opened[1];
 
         // Round 6: degree-<= f check that `mac_r - alpha*r_mac + sum chi_i*(mac_i - alpha*x_i) == 0`.
-        // Executes strictly after Round 5 verified degree-<= f for all shares, so any error is
-        // purely additive and independent of `alpha`.
+        // This tests residuals fixed before the challenge, conditional on Round 5 and
+        // consistent use of the same shares in both rounds.
         let mac_check = m_masked.sub(alpha.mul(v_pub));
         if self.open(&[mac_check])?[0] != Fq6::ZERO {
             self.failed = true;

@@ -32,7 +32,9 @@ pub const MAX_SIGNING_THRESHOLD: usize = 15;
 /// Maximum honest-majority MPC fault budget `f` supported by the `GF(2^4)` core (`2f + 1 <= 15`).
 pub const MAX_SIGNING_MPC_DEGREE: usize = 7;
 
+mod prss;
 mod signing_intervals;
+use prss::PrssStream;
 
 /// Deterministically permutes `roster` using `session_id` (Fisher-Yates over SHA3-256) so the
 /// active `2f + 1` core subset and `f + 1` dealers rotate across sessions instead of concentrating
@@ -98,7 +100,7 @@ use qtn_zk::{
     ML_KEM_768_EK_BYTES, Q_MLDSA,
 };
 use rand::{Rng, RngExt, SeedableRng};
-use rand_chacha::{ChaCha12Rng, ChaCha20Rng};
+use rand_chacha::ChaCha20Rng;
 use serde_bytes::{ByteArray, ByteBuf};
 use sha3::{Digest, Sha3_256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1413,7 +1415,7 @@ impl FqShamirContext {
             return out;
         }
         let mut coeffs = vec![vec![0i32; len]; deg];
-        let mut fast_rng = FastPrssStreamRng::from_seed(rng.random());
+        let mut fast_rng = PrssStream::from_seed(rng.random());
         for c in &mut coeffs {
             fast_rng.fill_mod_q(c);
         }
@@ -1494,7 +1496,7 @@ impl FqShamirContext {
             let seed: [u8; 32] = rng.random();
             out_pkts[bp].extend_from_slice(&seed);
             let mut ev = vec![0i32; len];
-            FastPrssStreamRng::from_seed(seed).fill_mod_q(&mut ev);
+            PrssStream::from_seed(seed).fill_mod_q(&mut ev);
             basis_evals.push(ev);
         }
 
@@ -1553,7 +1555,7 @@ impl FqShamirContext {
                 let seed: [u8; 32] = pkt[*off..end].try_into().unwrap();
                 *off = end;
                 let mut out = vec![0i32; len];
-                FastPrssStreamRng::from_seed(seed).fill_mod_q(&mut out);
+                PrssStream::from_seed(seed).fill_mod_q(&mut out);
                 return Ok(out);
             }
         }
@@ -2379,182 +2381,12 @@ fn enumerate_k_subsets(n: usize, k: usize) -> Vec<u32> {
     out
 }
 
-struct FastPrssStreamRng {
-    #[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "aes"))]
-    round_keys: [[u8; 16]; 11],
-    #[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "aes"))]
-    counter: u128,
-    #[cfg(not(all(target_arch = "aarch64", target_endian = "little", target_feature = "aes")))]
-    chacha: ChaCha12Rng,
-}
-
-impl Drop for FastPrssStreamRng {
-    fn drop(&mut self) {
-        #[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "aes"))]
-        {
-            self.round_keys.zeroize();
-            self.counter.zeroize();
-        }
-    }
-}
-
-impl FastPrssStreamRng {
-    #[inline]
-    fn from_seed(seed: [u8; 32]) -> Self {
-        #[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "aes"))]
-        {
-            let mut kdf = ChaCha12Rng::from_seed(seed);
-            let mut round_keys = [[0u8; 16]; 11];
-            for rk in &mut round_keys {
-                kdf.fill_bytes(rk);
-            }
-            let mut ctr_bytes = [0u8; 16];
-            kdf.fill_bytes(&mut ctr_bytes);
-            Self {
-                round_keys,
-                counter: u128::from_le_bytes(ctr_bytes),
-            }
-        }
-        #[cfg(not(all(target_arch = "aarch64", target_endian = "little", target_feature = "aes")))]
-        {
-            Self {
-                chacha: ChaCha12Rng::from_seed(seed),
-            }
-        }
-    }
-
-    #[inline]
-    fn fill_u128(&mut self, dst: &mut [u128]) {
-        #[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "aes"))]
-        unsafe {
-            self.fill_u128_aes_neon(dst);
-        }
-        #[cfg(not(all(target_arch = "aarch64", target_endian = "little", target_feature = "aes")))]
-        {
-            let byte_slice = unsafe {
-                core::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut u8, dst.len() * 16)
-            };
-            self.chacha.fill_bytes(byte_slice);
-            #[cfg(target_endian = "big")]
-            for v in dst.iter_mut() {
-                *v = u128::from_le(*v);
-            }
-        }
-    }
-
-    #[inline]
-    fn next_u128(&mut self) -> u128 {
-        let mut buf = [0u128; 1];
-        self.fill_u128(&mut buf);
-        buf[0]
-    }
-
-    #[inline]
-    fn fill_gf16_planes(&mut self, dst: &mut [[u128; SHAMIR_SUBFIELD_PLANES]]) {
-        let flat = unsafe {
-            core::slice::from_raw_parts_mut(
-                dst.as_mut_ptr() as *mut u128,
-                dst.len() * SHAMIR_SUBFIELD_PLANES,
-            )
-        };
-        self.fill_u128(flat);
-    }
-
-    /// Unbiased hardware-AES rejection sampling over `[0, Q)` (`23`-bit mask, `99.902%` hit rate).
-    fn fill_mod_q(&mut self, dst: &mut [i32]) {
-        const MASK23: u128 = 0x7F_FFFF;
-        let q_u128 = Q as u128;
-        let mut buf = [0u128; 32];
-        let mut idx = 0usize;
-        while idx < dst.len() {
-            self.fill_u128(&mut buf);
-            for &w in &buf {
-                let mut cur = w;
-                for _ in 0..5 {
-                    let cand = cur & MASK23;
-                    cur >>= 23;
-                    if cand < q_u128 {
-                        dst[idx] = cand as i32;
-                        idx += 1;
-                        if idx == dst.len() {
-                            buf.zeroize();
-                            return;
-                        }
-                    }
-                }
-            }
-        }
-        buf.zeroize();
-    }
-
-    #[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "aes"))]
-    #[target_feature(enable = "neon,aes")]
-    #[inline]
-    unsafe fn fill_u128_aes_neon(&mut self, dst: &mut [u128]) {
-        use core::arch::aarch64::{vaeseq_u8, vaesmcq_u8, veorq_u8, vld1q_u8, vst1q_u8};
-        let rk = [
-            vld1q_u8(self.round_keys[0].as_ptr()),
-            vld1q_u8(self.round_keys[1].as_ptr()),
-            vld1q_u8(self.round_keys[2].as_ptr()),
-            vld1q_u8(self.round_keys[3].as_ptr()),
-            vld1q_u8(self.round_keys[4].as_ptr()),
-            vld1q_u8(self.round_keys[5].as_ptr()),
-            vld1q_u8(self.round_keys[6].as_ptr()),
-            vld1q_u8(self.round_keys[7].as_ptr()),
-            vld1q_u8(self.round_keys[8].as_ptr()),
-            vld1q_u8(self.round_keys[9].as_ptr()),
-            vld1q_u8(self.round_keys[10].as_ptr()),
-        ];
-        let mut ctr = self.counter;
-        let chunks = dst.len() / 4;
-        let ptr = dst.as_mut_ptr() as *mut u8;
-        for idx in 0..chunks {
-            let b0 = ctr.to_le_bytes();
-            let b1 = ctr.wrapping_add(1).to_le_bytes();
-            let b2 = ctr.wrapping_add(2).to_le_bytes();
-            let b3 = ctr.wrapping_add(3).to_le_bytes();
-            ctr = ctr.wrapping_add(4);
-            let mut s0 = vld1q_u8(b0.as_ptr());
-            let mut s1 = vld1q_u8(b1.as_ptr());
-            let mut s2 = vld1q_u8(b2.as_ptr());
-            let mut s3 = vld1q_u8(b3.as_ptr());
-            for r in 0..9 {
-                let k = rk[r];
-                s0 = vaesmcq_u8(vaeseq_u8(s0, k));
-                s1 = vaesmcq_u8(vaeseq_u8(s1, k));
-                s2 = vaesmcq_u8(vaeseq_u8(s2, k));
-                s3 = vaesmcq_u8(vaeseq_u8(s3, k));
-            }
-            s0 = veorq_u8(vaeseq_u8(s0, rk[9]), rk[10]);
-            s1 = veorq_u8(vaeseq_u8(s1, rk[9]), rk[10]);
-            s2 = veorq_u8(vaeseq_u8(s2, rk[9]), rk[10]);
-            s3 = veorq_u8(vaeseq_u8(s3, rk[9]), rk[10]);
-            let off = idx * 64;
-            vst1q_u8(ptr.add(off), s0);
-            vst1q_u8(ptr.add(off + 16), s1);
-            vst1q_u8(ptr.add(off + 32), s2);
-            vst1q_u8(ptr.add(off + 48), s3);
-        }
-        for rem_idx in (chunks * 4)..dst.len() {
-            let b0 = ctr.to_le_bytes();
-            ctr = ctr.wrapping_add(1);
-            let mut s0 = vld1q_u8(b0.as_ptr());
-            for r in 0..9 {
-                s0 = vaesmcq_u8(vaeseq_u8(s0, rk[r]));
-            }
-            s0 = veorq_u8(vaeseq_u8(s0, rk[9]), rk[10]);
-            vst1q_u8(ptr.add(rem_idx * 16), s0);
-        }
-        self.counter = ctr;
-    }
-}
-
-/// Information-theoretically uniform `DN07` PRSS subset over `GF(2^128)` (used exclusively for
+/// Seed-expanded pseudorandom `DN07` subset over `GF(2^128)` (used exclusively for
 /// sublinear `BGIN19` `dZK` degree reductions and Beaver sacrifice).
 struct LocalDn07Gf128Subset {
     psi_f_gf128: u128,
     psi_2f_extra_gf128: Vec<u128>,
-    rng_gf128: FastPrssStreamRng,
+    rng_gf128: PrssStream,
 }
 
 #[derive(Clone)]
@@ -2805,7 +2637,10 @@ where
 
         let mut com_hdr = Vec::with_capacity(32 + 4 + my_commits.len() * 34);
         com_hdr.extend_from_slice(&my_coin0_com);
-        com_hdr.extend_from_slice(&(my_commits.len() as u32).to_le_bytes());
+        // Even at f=7 there are only C(15,8)=6435 subsets. Keep the
+        // four-byte header and use its high octet to identify the stream.
+        com_hdr.extend_from_slice(&(my_commits.len() as u32).to_le_bytes()[..3]);
+        com_hdr.push(prss::SUITE);
         for &(s_idx, com) in &my_commits {
             com_hdr.extend_from_slice(&s_idx.to_le_bytes());
             com_hdr.extend_from_slice(&com);
@@ -2839,7 +2674,13 @@ where
             let coin0_com: [u8; 32] = full_pkt[0..32].try_into().unwrap();
             self.dzk_coin0_coms.push(coin0_com);
             let pkt = &full_pkt[32..];
-            let num_coms = u32::from_le_bytes(pkt[0..4].try_into().unwrap()) as usize;
+            if pkt[3] != prss::SUITE {
+                return Err("INCOMPATIBLE_PRSS_SUITE".into());
+            }
+            let num_coms = u32::from_le_bytes([pkt[0], pkt[1], pkt[2], 0]) as usize;
+            if num_coms > all_subsets.len() {
+                return Err("INVALID_DN07_PRSS_BOOTSTRAP_LEN".into());
+            }
             let com_end = 4 + num_coms * 34;
             if pkt.len() < com_end || (pkt.len() - com_end) % 34 != 0 {
                 return Err("INVALID_DN07_PRSS_BOOTSTRAP_LEN".into());
@@ -2878,6 +2719,7 @@ where
 
         let mut all_com_hasher = Sha3_256::new();
         all_com_hasher.update(b"QTN-DN07-PRSS-COM-ECHO-V4|");
+        all_com_hasher.update([prss::SUITE]);
         for (s_idx, opt) in com_by_subset.iter().enumerate() {
             let com = opt.ok_or_else(|| format!("MISSING_PRSS_SUBSET_COMMITMENT_{s_idx}"))?;
             all_com_hasher.update(com);
@@ -2926,7 +2768,7 @@ where
                 sh.update(b"QTN-DN07-SUBSTREAM-GF128-V4|");
                 sh.update((s_idx as u16).to_be_bytes());
                 sh.update(&*root_seed);
-                let rng_gf128 = FastPrssStreamRng::from_seed(sh.finalize().into());
+                let rng_gf128 = PrssStream::from_seed(sh.finalize().into());
 
                 self.prss_subsets_gf128.push(LocalDn07Gf128Subset {
                     psi_f_gf128: psi_128,
@@ -2994,7 +2836,7 @@ where
             let d = self.my_idx;
             let (basis_f, rest_f) = split_peers(d);
 
-            let mut sec_rng = FastPrssStreamRng::from_seed(self.rng.random());
+            let mut sec_rng = PrssStream::from_seed(self.rng.random());
             let mut secrets = vec![[0u128; SHAMIR_SUBFIELD_PLANES]; deal_chunk];
             sec_rng.fill_gf16_planes(&mut secrets);
 
@@ -3006,7 +2848,7 @@ where
                 xs_f.push(self.core_xs_gf16[bp]);
                 let sf: [u8; 32] = self.rng.random();
                 seeds_f_for_peer.insert(bp, sf);
-                let mut prng = FastPrssStreamRng::from_seed(sf);
+                let mut prng = PrssStream::from_seed(sf);
                 let mut ev = vec![[0u128; SHAMIR_SUBFIELD_PLANES]; deal_chunk];
                 prng.fill_gf16_planes(&mut ev);
                 basis_f_evals.push(ev);
@@ -3079,7 +2921,7 @@ where
                     continue;
                 }
                 let s2f: [u8; 32] = self.rng.random();
-                let mut prng = FastPrssStreamRng::from_seed(s2f);
+                let mut prng = PrssStream::from_seed(s2f);
                 prng.fill_gf16_planes(&mut tmp_2f);
                 let wp = w_2f[1 + peer_slot];
                 peer_slot += 1;
@@ -3206,11 +3048,11 @@ where
                     let sf: [u8; 32] = pkt[0..32].try_into().unwrap();
                     let s2f: [u8; 32] = pkt[32..64].try_into().unwrap();
                     let mut ev_f = vec![[0u128; SHAMIR_SUBFIELD_PLANES]; deal_chunk];
-                    FastPrssStreamRng::from_seed(sf).fill_gf16_planes(&mut ev_f);
+                    PrssStream::from_seed(sf).fill_gf16_planes(&mut ev_f);
                     df_by_dealer[d] = ev_f;
 
                     let mut ev_2f = vec![[0u128; SHAMIR_SUBFIELD_PLANES]; deal_chunk];
-                    FastPrssStreamRng::from_seed(s2f).fill_gf16_planes(&mut ev_2f);
+                    PrssStream::from_seed(s2f).fill_gf16_planes(&mut ev_2f);
                     d2f_by_dealer[d] = ev_2f;
                 } else {
                     let expected_len = if fuse_single_rtt {
@@ -3223,7 +3065,7 @@ where
                     }
                     let s2f: [u8; 32] = pkt[0..32].try_into().unwrap();
                     let mut ev_2f = vec![[0u128; SHAMIR_SUBFIELD_PLANES]; deal_chunk];
-                    FastPrssStreamRng::from_seed(s2f).fill_gf16_planes(&mut ev_2f);
+                    PrssStream::from_seed(s2f).fill_gf16_planes(&mut ev_2f);
                     d2f_by_dealer[d] = ev_2f;
 
                     if fuse_single_rtt {
@@ -4043,7 +3885,7 @@ where
         }
     }
 
-    /// PRSS-compressed degree-`f` `GF(2^8)` Shamir dealing of Boolean bit-planes across all
+    /// PRSS-compressed degree-`f` `GF(2^4)` Shamir dealing of Boolean bit-planes across all
     /// `m_core = 2f + 1` parties, automatically recording every dealt wire for Pre-Open `dZK`
     /// degree-`<= f` AND Booleanity (`U^2 == U`) verification (`TS-01`).
     pub fn deal_core_bit_planes(
@@ -4142,7 +3984,7 @@ where
                     .get_mut(&self.roster[bp])
                     .unwrap()
                     .extend_from_slice(&seed);
-                let mut prng = FastPrssStreamRng::from_seed(seed);
+                let mut prng = PrssStream::from_seed(seed);
                 let mut eval_vec = vec![[0u128; SHAMIR_SUBFIELD_PLANES]; total_deal_words];
                 prng.fill_gf16_planes(&mut eval_vec);
                 basis_evals.push(eval_vec);
@@ -4268,7 +4110,7 @@ where
                         return Err("INVALID_GF16_BIT_DEAL_SEED_LEN".into());
                     }
                     let seed: [u8; 32] = pkt.as_slice().try_into().unwrap();
-                    let mut prng = FastPrssStreamRng::from_seed(seed);
+                    let mut prng = PrssStream::from_seed(seed);
                     let mut eval_vec = vec![[0u128; SHAMIR_SUBFIELD_PLANES]; total_deal_words];
                     prng.fill_gf16_planes(&mut eval_vec);
                     dealer_flat_shares[d] = eval_vec;
@@ -5422,7 +5264,7 @@ where
         let total_wires = y_count + w_count;
 
         let mut out_pkts: Vec<Vec<u8>> = (0..m).map(|_| Vec::new()).collect();
-        let mut fast_deal_rng = FastPrssStreamRng::from_seed(self.rng.random());
+        let mut fast_deal_rng = PrssStream::from_seed(self.rng.random());
 
         let mut dn_raw = Zeroizing::new(vec![0i32; fq_deal_chunk]);
         fast_deal_rng.fill_mod_q(&mut dn_raw);

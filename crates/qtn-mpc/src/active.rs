@@ -89,8 +89,9 @@ fn extension_inverse<F: Scalar>(x: F, p: u64, n: usize) -> F {
 
 /// The authenticated packet domain is the codec/protocol discriminator.
 /// Domains 1 (48-byte Fq6), 4 (legacy VSS-only Prepare) and 5 (stand-alone coin
-/// commitments and KOS19 blind round) are retired. Never infer the codec from a row length.
-pub const FQ6_WIRE_DOMAIN: u8 = 6;
+/// commitments and KOS19 blind round), and 6 (CPU-specific shared streams) are retired.
+/// Never infer the codec from a row length.
+pub const FQ6_WIRE_DOMAIN: u8 = 7;
 const _: () = assert!(Q_MLDSA < (1 << 23));
 
 impl Scalar for Fq6 {

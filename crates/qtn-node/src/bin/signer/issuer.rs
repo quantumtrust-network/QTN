@@ -915,17 +915,23 @@ fn advance(
         };
         receive_jobs.push((id, job(step)));
     }
-    let receive_replies = super::exchange_each(workers, &receive_jobs, Duration::from_secs(35))?;
+    let DirectedReplies {
+        replies: receive_replies,
+        failed,
+    } = super::exchange_each(
+        workers,
+        &receive_jobs,
+        Instant::now() + Duration::from_secs(35),
+    )?;
+    refused.extend(failed.iter().copied());
     if let Some((_, first_req)) = receive_jobs.first() {
         record_refusals(ids, first_req, &receive_replies, refused);
     }
-    if !receive_replies.iter().map(|r| r.0).eq(ids.iter().copied()) {
-        return Err("missing receiver response".into());
-    }
-    let mut ready = BTreeMap::new();
-    // Process replies in deterministic ascending recipient order to preserve
-    // complaint priority, evidence filing and cancellation semantics.
-    for (id, reply) in receive_replies {
+    drop(receive_jobs);
+    // Only the worker can answer an authenticated complaint. Keep these
+    // potentially proving jobs serial and share one budget across all of them.
+    let answer_deadline = Instant::now() + Duration::from_secs(35);
+    let mut process = |id: u32, reply: Reply| -> Result<_, String> {
         let (node, row) = match reply {
             Reply::Ready { node, ready } => (node, ready),
             Reply::Complaint {
@@ -954,8 +960,10 @@ fn advance(
                         complaint,
                     },
                 );
-                let answer_replies = super::exchange(workers, &[sender], &request)?;
-                record_refusals(&[sender], &request, &answer_replies, refused);
+                let requests = [(sender, request)];
+                let answer = super::exchange_each(workers, &requests, answer_deadline)?;
+                refused.extend(answer.failed);
+                record_refusals(&[sender], &requests[0].1, &answer.replies, refused);
                 if let Some((
                     _,
                     Reply::Answer {
@@ -963,7 +971,7 @@ fn advance(
                         defense,
                         historical_shares,
                     },
-                )) = answer_replies.into_iter().next()
+                )) = answer.replies.into_iter().next()
                 {
                     let first = HeaderClaim {
                         commitments: h.commitments.clone(),
@@ -1034,7 +1042,27 @@ fn advance(
         if node != id {
             return Err("wrong receiver".into());
         }
-        ready.insert(id, row);
+        Ok(row)
+    };
+    // Inspect all completed responses, even after a refusal, a failed Answer,
+    // or an outbox I/O error. Preserve the first error in recipient order.
+    let mut ready = BTreeMap::new();
+    let mut first_error = None;
+    for (id, reply) in receive_replies {
+        match process(id, reply) {
+            Ok(row) => {
+                ready.insert(id, row);
+            }
+            Err(e) => {
+                first_error.get_or_insert(e);
+            }
+        }
+    }
+    if let Some(e) = first_error {
+        return Err(e);
+    }
+    if !failed.is_empty() || !ready.keys().copied().eq(ids.iter().copied()) {
+        return Err("missing receiver response".into());
     }
     let headers = ready[&ids[0]].headers.clone();
     if ready.values().any(|r| r.headers != headers) {
@@ -1344,15 +1372,68 @@ fn admitted_inventory_is_one_shot_and_requires_the_same_workers_and_manifest() {
 
 #[cfg(unix)]
 #[test]
+fn parallel_receive_drains_completed_pipes_and_retires_timeouts() {
+    let mut workers = Workers::new();
+    workers.insert(1, scripted_worker(1, None));
+    let mut silent = scripted_worker(2, None);
+    let (send, requests) = mpsc::sync_channel(1);
+    let (late, replies) = mpsc::sync_channel(1);
+    silent.requests = send;
+    silent.replies = replies;
+    workers.insert(2, silent);
+    let batch = [(1, Job::Status), (2, Job::Status), (3, Job::Status)];
+    let result = super::exchange_each(
+        &mut workers,
+        &batch,
+        Instant::now() + Duration::from_millis(200),
+    )
+    .unwrap();
+    assert!(matches!(
+        result.replies.as_slice(),
+        [(1, Reply::Status { node: 1, .. })]
+    ));
+    assert_eq!(result.failed, BTreeSet::from([2, 3]));
+    assert!(requests.try_recv().is_ok());
+    assert!(late.try_send(Ok(Reply::Discarded)).is_err());
+    assert_eq!(workers.keys().copied().collect::<Vec<_>>(), [1]);
+    // A second request cannot consume an earlier response.
+    let next = super::exchange(&mut workers, &[1], &Job::Discard).unwrap();
+    assert!(matches!(next.as_slice(), [(1, Reply::Discarded)]));
+}
+
+#[cfg(unix)]
+#[test]
 fn parallel_receive_fans_out_concurrently_across_selected_workers() {
+    exercise_parallel_receive(false, false);
+}
+
+#[cfg(unix)]
+#[test]
+fn parallel_receive_retains_complaints_when_another_pipe_exits() {
+    exercise_parallel_receive(true, true);
+}
+
+#[cfg(unix)]
+#[test]
+fn parallel_receive_missing_reply_alone_prevents_lock() {
+    exercise_parallel_receive(true, false);
+}
+
+#[cfg(all(test, unix))]
+fn exercise_parallel_receive(disconnect: bool, complaints: bool) {
+    use qtn_core::threshold::{AttemptContext, BatchContext, OrderContext, SigningAttempt};
+    use qtn_core::threshold_history::Replay;
     use serde_bytes::{ByteArray, ByteBuf};
+    use std::sync::atomic::{AtomicBool, Ordering};
     let dir = std::env::temp_dir().join(format!(
-        "qtn-par-rx-{}-{}",
+        "qtn-par-rx-{disconnect}-{complaints}-{}-{}",
         std::process::id(),
         qtn_core::clock::unix_now_ms()
     ));
     std::fs::create_dir(&dir).unwrap();
     let barrier = Arc::new(std::sync::Barrier::new(9));
+    let lock_requested = Arc::new(AtomicBool::new(false));
+    let answers = Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut workers = Workers::new();
     for node in 1..=9u32 {
         let child = std::process::Command::new("/bin/sleep")
@@ -1366,6 +1447,8 @@ fn parallel_receive_fans_out_concurrently_across_selected_workers() {
         let key = MlDsa65PrivateKey::from_seed_bytes([node as u8; 32]);
         let auth = Some(ByteArray::new(*key.raw_pk_bytes()));
         let b = Arc::clone(&barrier);
+        let lock = Arc::clone(&lock_requested);
+        let seen = Arc::clone(&answers);
         std::thread::spawn(move || {
             while let Ok(frame) = rx.recv() {
                 let raw = worker_rpc::read_frame(&mut frame.as_slice())
@@ -1424,15 +1507,114 @@ fn parallel_receive_fans_out_concurrently_across_selected_workers() {
                         b.wait();
                         assert_eq!(messages.len(), 9);
                         assert!(messages.iter().all(|(_, d)| d.receiver == node));
-                        Reply::Ready {
-                            node,
-                            ready: qtn_core::threshold::DeliveryReady {
-                                headers: messages
-                                    .iter()
-                                    .map(|(h, _)| (h.sender, h.ciphertext_root))
-                                    .collect(),
-                                signature: ByteBuf::new(),
+                        if disconnect && node == 9 {
+                            break;
+                        }
+                        if complaints && node == 2 {
+                            Reply::Refused {
+                                reason: "receiver offline".into(),
+                            }
+                        } else if complaints && matches!(node, 1 | 5 | 6) {
+                            // The middle Answer fails. Both other reports must
+                            // still be persisted before Discard and quorum close.
+                            let sender = if node == 5 { 3 } else { 4 };
+                            let marker = Id::new([83; 32]);
+                            let plan = fault_plan(BTreeMap::new());
+                            let signing = SigningAttempt {
+                                batch: BatchContext {
+                                    attempt: AttemptContext {
+                                        order: OrderContext {
+                                            version: qtn_zk::threshold::VERSION,
+                                            chain_id: "test".into(),
+                                            key_slot: ThresholdKeySlot::Ica,
+                                            key_id: marker,
+                                            call_id: 1,
+                                            enqueued_height: 1,
+                                            expires_at_height: 100,
+                                            request_digest: marker,
+                                        },
+                                        exec_epoch: 1,
+                                        roster_root: marker,
+                                        attempt: 0,
+                                        authorization_id: plan.authorization_id,
+                                        policy_version: qtn_zk::threshold::VERSION,
+                                    },
+                                    bundle_id: plan.manifest.bundle_id,
+                                    manifest_root: plan.manifest.slots_root,
+                                    batch_idx: 0,
+                                    slot_indices: vec![0],
+                                    mpc_material_root: plan.manifest.prep_id,
+                                },
+                                manifest: plan.manifest,
+                                senders: (1..=9).collect(),
+                                participants: (1..=9).collect(),
+                                lock: None,
+                            };
+                            Reply::Complaint {
+                                anchor: marker,
+                                sender,
+                                original: marker,
+                                complaint: ByteBuf::from(vec![node as u8]),
+                                context: Box::new(DefenseContext {
+                                    signing,
+                                    mu: ByteArray::new([0; 64]),
+                                    shares: BTreeMap::new(),
+                                }),
+                            }
+                        } else {
+                            Reply::Ready {
+                                node,
+                                ready: qtn_core::threshold::DeliveryReady {
+                                    headers: messages
+                                        .iter()
+                                        .map(|(h, _)| (h.sender, h.ciphertext_root))
+                                        .collect(),
+                                    signature: ByteBuf::new(),
+                                },
+                            }
+                        }
+                    }
+                    Job::Signing {
+                        step:
+                            Step::Answer {
+                                delivery,
+                                complaint,
+                                ..
                             },
+                        ..
+                    } => {
+                        seen.lock().unwrap().push(delivery.receiver);
+                        if node == 3 {
+                            Reply::Refused {
+                                reason: "no replay".into(),
+                            }
+                        } else {
+                            Reply::Answer {
+                                replay: Replay {
+                                    delivery,
+                                    complaint,
+                                    seed: Id::new([0; 32]),
+                                    response: ByteBuf::new(),
+                                },
+                                defense: None,
+                                historical_shares: BTreeMap::new(),
+                            }
+                        }
+                    }
+                    Job::Signing {
+                        step: Step::Close, ..
+                    } => {
+                        let digest = Id::new([9; 32]);
+                        Reply::Vote {
+                            node,
+                            digest,
+                            signature: qtn_core::p2p_node::sign_threshold_vote(
+                                node,
+                                "CloseThresholdAttempt",
+                                &digest,
+                                key.raw_sk_bytes(),
+                            )
+                            .unwrap(),
                         }
                     }
                     Job::Signing {
@@ -1440,6 +1622,7 @@ fn parallel_receive_fans_out_concurrently_across_selected_workers() {
                         step: Step::ApproveLock { ready, .. },
                         ..
                     } => {
+                        lock.store(true, Ordering::SeqCst);
                         assert_eq!(ready.len(), 9);
                         Reply::Vote {
                             node,
@@ -1466,14 +1649,25 @@ fn parallel_receive_fans_out_concurrently_across_selected_workers() {
     }
     let mut scheduler = Scheduler::default();
     let plan = fault_plan(BTreeMap::new());
-    std::fs::write(dir.join("1-0.cbor"), cbor2::to_canonical_vec(&plan).unwrap()).unwrap();
+    std::fs::write(
+        dir.join("1-0.cbor"),
+        cbor2::to_canonical_vec(&plan).unwrap(),
+    )
+    .unwrap();
     let mut order = json!({
         "kind":"x509_sign", "key_slot":2, "issuer_threshold":9, "call_id":1,
         "next_attempt":0, "expires_at_height":100, "attempt_deadline":50,
     });
     let poll = |s: &mut Scheduler, w: &mut Workers, o: &Value| {
         let bytes = s
-            .poll(w, std::slice::from_ref(o), ThresholdKeySlot::Ica, 3, &dir, &dir)
+            .poll(
+                w,
+                std::slice::from_ref(o),
+                ThresholdKeySlot::Ica,
+                3,
+                &dir,
+                &dir,
+            )
             .unwrap()
             .unwrap();
         qtn_zk::threshold::decode::<ThresholdCommand>(&bytes, worker_rpc::MAX_JOB)
@@ -1485,14 +1679,45 @@ fn parallel_receive_fans_out_concurrently_across_selected_workers() {
         Action::BeginSigningAttempt { .. }
     ));
     scheduler.after_admission(&mut workers);
+    if disconnect {
+        // A spare may vote to close but may not take over a live batch.
+        workers.insert(10, scripted_worker(10, None));
+    }
     order["next_attempt"] = json!(1);
     order["signing_batch"] = json!({
         "bundle_id": plan.manifest.bundle_id, "batch": 0, "context_hex": hex::encode([83; 32])
     });
-    assert!(matches!(
-        poll(&mut scheduler, &mut workers, &order),
-        Action::LockSigningBatch { .. }
-    ));
+    let next = poll(&mut scheduler, &mut workers, &order);
+    assert_eq!(lock_requested.load(Ordering::SeqCst), !disconnect);
+    if disconnect {
+        assert!(matches!(next, Action::CloseThresholdAttempt { .. }));
+        assert!(!workers.contains_key(&9));
+        assert!(scheduler.excluded.contains_key(&9));
+    } else {
+        assert!(matches!(next, Action::LockSigningBatch { .. }));
+    }
+    if complaints {
+        assert_eq!(*answers.lock().unwrap(), vec![1, 5, 6]);
+        assert!(scheduler.excluded.contains_key(&2));
+        assert!(scheduler.excluded.contains_key(&3));
+        assert!(!scheduler.excluded.contains_key(&4));
+        for recipient in [1, 6] {
+            let bytes = std::fs::read(dir.join(format!(
+                "complaint-{}-4-{recipient}.cbor",
+                hex::encode([83; 32])
+            )))
+            .unwrap();
+            let evidence: FraudEvidence =
+                qtn_zk::threshold::decode(&bytes, worker_rpc::MAX_JOB).unwrap();
+            let FraudEvidence::Signing { header } = evidence else {
+                panic!("expected replay");
+            };
+            assert_eq!(header.replay.unwrap().delivery.receiver, recipient);
+        }
+        assert!(!dir
+            .join(format!("complaint-{}-3-5.cbor", hex::encode([83; 32])))
+            .exists());
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }
 

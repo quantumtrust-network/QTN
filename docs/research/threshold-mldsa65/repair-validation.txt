@@ -1,0 +1,190 @@
+# Threshold ML-DSA-65 precision checks and regression evidence, 2026-12-18 (Asia/Shanghai)
+# macOS 27.3 arm64, rustc 1.99.1 (58cf8f9c3 2026-10-13), no RUSTFLAGS override.
+# Current paper sections 14–20 & Appendix B. Pre-repair commit 2e63635ac6b11ea9b78eb29895706c6afacf8cf6.
+# See README.md for build commands, isolated executables, test windows and exclusions.
+
+# SHA-256 of the sources, raw timing archives and measured signing_study executables.
+reference 36e9bf8bda6a2c44aa9cd1e94eaec5fa293f5e069b4b3a056080f7e6521d719c
+fixed 7ebb344def9567070a2fabda7472c6a802eb7b7659ea2aa8c49163dd66be0a06
+repair-runs.txt independent stdout/stderr comparison OK 2cfc670f1ca0216e471ebb8073df7445c8a16f63f411ed3f716f1f2cf15e3480
+9 {'pre': -1.738, 'post': -2.666, 'total': -2.682, 'four': 2.668}
+11 {'pre': -2.032, 'post': -2.412, 'total': -2.384, 'four': -0.328}
+chacha-trial.txt independent stdout/stderr comparison OK 9fd3b91299473a4025e142e2dc87eabcb965b7677c5d9946c0c207592e5064c7
+9 {'pre': -2.0, 'post': 6.249, 'total': 6.169, 'four': 3.419}
+11 {'pre': -2.355, 'post': 15.146, 'total': 14.828, 'four': -1.006}
+fixed matched binary d87fc3ec678c5513d730ac34a5592307e58daffb4cdfd5fce9232451dfc57313
+ref matched binary 2285ec51dfccb4d53882cd5533d5ddfa1e3ecca9b5a5e21eb1ca135087a532c1
+OpenSSL known answers, counters 0 and 256, 10 Fq coefficients OK
+
+# The measured source's lightweight acceptance succeeded, 2026-12-17T16:52:58Z.
+# Aggregate peak RSS was 1,831 MiB (build) and 689 MiB (cases).
+# Only Rust comment lines changed between the measured source and the final validation.
+final acfe05ab8e51486347d9b5b1c3efce00e042f26f5366031fae394985873fbc1b
+
+# python3 -B docs/research/threshold-mldsa65/check_backends.py "$run_dir/fixed.jsonl"
+mixed GF16/GF128 stream: 513/513 lanes match
+participants=3 matching=92133/92133 native_to_software_reconstruction=ok
+participants=9 matching=368532/368532 native_to_software_reconstruction=ok
+participants=11 matching=460665/460665 native_to_software_reconstruction=ok
+
+# python3 -B docs/research/threshold-mldsa65/repair.py --driver
+A 20 samples, ms median 49.5078955 range 46.898167 60.585084
+B 20 samples, ms median 50.0663335 range 46.938791 54.685459
+change_pct 1.128
+
+# CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p qtn-core -p qtn-mpc -p qtn-node --lib --bin qtn-signer --no-capture -E 'test(/prss::tests::|ts01_malicious_core|ts05_slot|active::ceremony::tests::|test_r2_ts_02_dealer|sealed_slots_and_individual|signer_vault_survives_faulty|only_one_batch_can_lock|consumed_nonce_frame_is_exact|signing_head_survives|outbox_replays_exact_bytes|signing_intervals|signing_reductions|active::signing::|active::tests::|issuer::parallel_receive|issuer::admitted_inventory|issuer::framed_issuer_recovers|release_needs_unanimous|scoped_wal_requires|durable_reservation_cannot|duplex_mesh_ratchets|issuer::prepare_refusal_only/)'
+Finished `test` profile [optimized + debuginfo] target(s) in 46.59s
+PASS [   0.011s] qtn-core bitsliced_mpc::prss::tests::prss_bootstrap_rejects_unversioned_and_unknown_streams
+PASS [   0.011s] qtn-core bitsliced_mpc::prss::tests::prss_canonical_stream_and_split_lanes
+PASS [   0.012s] qtn-core bitsliced_mpc::prss::tests::prss_portable_receiver_reconstructs_arithmetic_shares
+PASS [   0.011s] qtn-core bitsliced_mpc::tests::signing_intervals_for_batch_matches_reference_on_shared_v_and_z
+PASS [   0.011s] qtn-core bitsliced_mpc::tests::signing_intervals_match_reference_and_strict_edges
+PASS [   0.011s] qtn-core bitsliced_mpc::tests::signing_reductions_depth2_popcount_matches_exact_boundaries
+PASS [   0.010s] qtn-core bitsliced_mpc::tests::signing_reductions_preserve_envelope_norm_and_hint_limit
+PASS [   0.009s] qtn-core bitsliced_mpc::tests::test_r2_ts_02_dealer_count_and_t15_8_dealer_modq_and_reject_t16
+PASS [   0.008s] qtn-core bitsliced_mpc::tests::ts01_malicious_core_party_consistent_wire_modification_aborts_before_open
+PASS [   0.009s] qtn-core bitsliced_mpc::tests::ts05_slot_accept_permit_binds_full_256bit_echo_digest_and_version
+PASS [   0.377s] qtn-core threshold::tests::only_one_batch_can_lock_and_every_ready_row_must_cover_the_same_headers
+PASS [   0.090s] qtn-core threshold::tests::release_needs_unanimous_open_and_threshold_ack_at_deadline
+PASS [   0.041s] qtn-mpc active::ceremony::tests::packed_nonce_matches_direct_high_bits_and_fragmented_rows
+PASS [   0.008s] qtn-mpc active::ceremony::tests::random_square_and_lift_folds_cover_both_fields
+PASS [   0.007s] qtn-mpc active::ceremony::tests::signed_plan_bounds_prover_concurrency
+PASS [   0.007s] qtn-mpc active::signing::accounting_covers_all_three_comparisons_and_rejected_candidates
+PASS [   0.007s] qtn-mpc active::signing::extraction_clears_live_inventory_storage
+PASS [   0.207s] qtn-mpc active::signing::full_slot_over_nine_signed_links_checks_and_releases_one_winner
+PASS [   0.018s] qtn-mpc active::signing::high_bits_correction_matches_every_fips_residue
+PASS [   0.008s] qtn-mpc active::signing::kos_power_sums_match_stepwise_powers
+PASS [   0.194s] qtn-mpc active::signing::poisoned_signing_inputs_abort_without_open_winner
+PASS [   0.011s] qtn-mpc active::signing::release_mismatch_poisons_before_permit_or_io
+PASS [   0.043s] qtn-mpc active::tests::fast_fq_prepare_and_four_round_release_detect_active_attacks
+PASS [   0.017s] qtn-mpc active::tests::fast_fq_prepare_and_release_cover_rosters_above_two_f_plus_one
+PASS [   0.007s] qtn-mpc active::tests::fq6_wire_is_canonical_and_sparse_points_use_base_field
+PASS [   0.007s] qtn-mpc active::tests::inverse_handles_extension_elements_and_zero_constant_term
+PASS [   0.022s] qtn-mpc active::tests::isolated_actors_vss_sacrifice_and_mac_abort
+PASS [   0.022s] qtn-mpc active::tests::no_nearest_codeword_or_authenticated_bad_product
+PASS [   0.007s] qtn-mpc active::tests::zero_has_no_inverse
+PASS [   0.014s] qtn-node ceremony_net::tests::duplex_mesh_ratchets_before_reusing_round_one
+PASS [   0.021s] qtn-node signer_vault::material::sealed_slots_and_individual_complaints_survive_only_their_windows
+PASS [   0.009s] qtn-node signer_vault::tests::consumed_nonce_frame_is_exact_128_bytes_and_roundtrips
+PASS [   0.010s] qtn-node signer_vault::tests::durable_reservation_cannot_resume_after_open
+PASS [   0.009s] qtn-node signer_vault::tests::scoped_wal_requires_monotone_batches_and_burns_in_flight_on_recovery
+PASS [   0.011s] qtn-node signer_vault::tests::signer_vault_survives_faulty_torn_writes_and_crash_recovery_with_zero_nonce_reuse
+PASS [   0.009s] qtn-node worker_rpc::signing_head_survives_pin_only_within_the_same_fresh_window
+PASS [   0.197s] qtn-node::bin/qtn-signer issuer::admitted_inventory_is_one_shot_and_requires_the_same_workers_and_manifest
+PASS [   0.239s] qtn-node::bin/qtn-signer issuer::framed_issuer_recovers_after_one_to_three_selected_pipes_exit
+PASS [   0.214s] qtn-node::bin/qtn-signer issuer::parallel_receive_drains_completed_pipes_and_retires_timeouts
+PASS [   0.060s] qtn-node::bin/qtn-signer issuer::parallel_receive_fans_out_concurrently_across_selected_workers
+PASS [   0.060s] qtn-node::bin/qtn-signer issuer::parallel_receive_missing_reply_alone_prevents_lock
+PASS [   0.083s] qtn-node::bin/qtn-signer issuer::parallel_receive_retains_complaints_when_another_pipe_exits
+PASS [   0.090s] qtn-node::bin/qtn-signer issuer::prepare_refusal_only_excludes_missing_listener
+PASS [   0.031s] qtn-node::bin/qtn-signer tests::outbox_replays_exact_bytes_without_new_worker_calls
+Summary [   2.261s] 44 tests run: 44 passed, 266 skipped
+
+# CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p qtn-mpc --test signing_study --run-ignored all --no-capture -E 'not test(/timing_samples|controlled_poll_interval/)'
+Finished `test` profile [optimized + debuginfo] target(s) in 23.47s
+PASS [   0.055s] qtn-mpc::signing_study default_batch_preparation
+PASS [   0.016s] qtn-mpc::signing_study one_slot_preparation
+PASS [   0.408s] qtn-mpc::signing_study public_intervals
+PASS [   0.372s] qtn-mpc::signing_study residual::authenticated_residual
+PASS [   0.123s] qtn-mpc::signing_study residual::masked_nine_bit_comparison_matches_strict_norms
+PASS [   2.450s] qtn-mpc::signing_study scalar_calibration
+PASS [   0.446s] qtn-mpc::signing_study traffic::accepted_slot_traffic
+differential width=1 first=None
+differential width=2 first=Some(1)
+differential width=4 first=None
+differential width=4 first=Some(2)
+differential width=8 first=Some(5)
+differential width=16 first=Some(2)
+PASS [   1.002s] qtn-mpc::signing_study traffic::first_winner_across_waves_and_all_rejected
+Summary [   4.871s] 8 tests run: 8 passed, 2 skipped
+
+# CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo check --workspace --all-targets --locked
+Finished `dev` profile [unoptimized + debuginfo] target(s) in 23.13s
+
+# CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo clippy --locked --workspace --all-targets -- -A clippy::style -A clippy::complexity -A clippy::perf -D warnings
+Finished `dev` profile [unoptimized + debuginfo] target(s) in 10.90s
+
+# python3 -B scripts/test_accept_threshold_light.py
+13 tests passed.
+
+# CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=1 TOKIO_WORKER_THREADS=2 python3 -B scripts/accept_threshold_light.py
+{
+  "scope": "protocol-21-light",
+  "full_acceptance": false,
+  "started_utc": "2026-12-17T16:56:52.678404+00:00",
+  "status": "passed",
+  "phases": [
+    {
+      "name": "build",
+      "status": "passed",
+      "profile": "test",
+      "limit_mib": 2000,
+      "timeout_seconds": 1200,
+      "elapsed_seconds": 29.18,
+      "peak_sampled_mib": 1315
+    },
+    {
+      "name": "parameters",
+      "status": "passed",
+      "limit_mib": 768,
+      "timeout_seconds": 240,
+      "elapsed_seconds": 0.19,
+      "peak_sampled_mib": 1,
+      "result": "QTN PARAMETER CHECKS: ALL CHECKS PASSED"
+    },
+    {
+      "name": "sign",
+      "status": "passed",
+      "limit_mib": 768,
+      "timeout_seconds": 240,
+      "elapsed_seconds": 5.11,
+      "peak_sampled_mib": 20,
+      "result": "Protocol 21 two-slot directed delivery, replay and substituted header refusal passed\nProfile P2 3/4 DKG, four commitments, 10 single-use nonce bundle(s), private rejection and FIPS 204 release passed"
+    },
+    {
+      "name": "pair",
+      "status": "passed",
+      "limit_mib": 768,
+      "timeout_seconds": 240,
+      "elapsed_seconds": 0.2,
+      "peak_sampled_mib": 1,
+      "result": "PairSeedDeriveAir STARK (94421 bytes) and wrong-session refusal passed"
+    },
+    {
+      "name": "network",
+      "status": "passed",
+      "limit_mib": 768,
+      "timeout_seconds": 240,
+      "elapsed_seconds": 0.19,
+      "peak_sampled_mib": 1,
+      "result": "3 loopback hosts, 9 holders, 36 authenticated links, VSS, triple sacrifice and checked MAC openings in both fields, 9 matching transcript signatures and tamper rejection passed"
+    },
+    {
+      "name": "recovery",
+      "status": "passed",
+      "limit_mib": 768,
+      "timeout_seconds": 240,
+      "elapsed_seconds": 0.37,
+      "peak_sampled_mib": 8,
+      "result": "Encrypted vault reopened, duplicate session, use index and epoch slot refused, fresh use accepted"
+    },
+    {
+      "name": "vetkd",
+      "status": "passed",
+      "limit_mib": 768,
+      "timeout_seconds": 900,
+      "elapsed_seconds": 15.98,
+      "peak_sampled_mib": 692,
+      "result": "Protocol 21 vetKD dispute STARK share proof and wrong slot refusal passed\nvetKD reference 2/3 to 3/4, optimistic 0-STARK derive, stable master, quorum checks and client decryption passed\nSimplex 3/4 certificates, independent replay of 153 contiguous blocks, standalone V8 proofs, duplicate refusal, single 50 Gas refund and tamper rejection passed"
+    }
+  ],
+  "excluded": [
+    "full distributed ICA / root / vetKD DKG and binding proofs",
+    "16-slot distributed inventory, signing proofs and live threshold issuance",
+    "live Simplex engines, QMDB proofs and worker-driven order delivery",
+    "all-target release test suite",
+    "physical multi-host, load and fault-injection acceptance"
+  ],
+  "source_sha256": "acfe05ab8e51486347d9b5b1c3efce00e042f26f5366031fae394985873fbc1b",
+  "finished_utc": "2026-12-17T16:57:43.961418+00:00"
+}

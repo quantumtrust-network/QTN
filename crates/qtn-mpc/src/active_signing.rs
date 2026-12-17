@@ -335,8 +335,8 @@ impl Prepared {
 /// Bridges `words_fq` (`N <= 11,264` degree-`<= f` `F_q` shares at `x_p = p.ids[idx]`) into
 /// maliciously verified 23-bit dealer Boolean bit-planes + public mod-`Q` offsets `\Delta_j`
 /// using `RS[2f + 1, f + 1]` degree-`f` / Schwartz-Zippel Booleanity checks and a 128-row `KOS19`
-/// wraparound-free integer carry-mask parity check (`0` `Fq6` multiplications, `2^-128` cross-domain
-/// soundness).
+/// wraparound-free integer carry-mask parity check. For fixed discrepancies and ideal rows,
+/// parity misses a data-bit mismatch with probability `2^-128`. Power sums incur a degree factor.
 #[allow(clippy::type_complexity)]
 fn kos19_verified_dealer_masks<T, FEx>(
     p_cell: &RefCell<&mut LocalMpcParticipant<T>>,
@@ -601,7 +601,7 @@ where
         }
     }
 
-    // Open `deg_acc` (18 B) + all `num_dealers * 128` base-field KOS19 sums (3 B each) + rushing-proof
+    // Open `deg_acc` (18 B) + all `num_dealers * 128` base-field KOS19 sums (3 B each) + the
     // `bool_acc` commitment (32 B) in ONE broadcast, then reveal `bool_acc` alongside base-field `deltas`!
     let kos_sums_mod_q: Vec<u64> = arith_sums_u64.iter().map(|&s| s % q_u64).collect();
     let (opened_kos, bool_root, bool_commits) = {
