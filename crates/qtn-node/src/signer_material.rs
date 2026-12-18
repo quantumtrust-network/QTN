@@ -55,7 +55,7 @@ impl SignerVaultData {
         h.update(key.as_ref());
         if key.as_ref()[0] >= FIRST_DELIVERY {
             // The holder identity persists across transport rotation and
-            // renumbering. Only individual dispute seeds use this key.
+            // renumbering. Used for dispute seeds and scoped retention records.
             h.update(b"Dispute");
             h.update(self.auth_sk_seed.as_slice());
         } else {

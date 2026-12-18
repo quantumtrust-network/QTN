@@ -20,6 +20,7 @@ type RpcResult<T> = Result<T, Error>;
 pub(crate) struct TipBeaconBundleCache {
     height: u64,
     header_hash: [u8; 32],
+    legacy_key: [u8; 32],
     replies: [OnceLock<Bytes>; 2],
     building: [Mutex<()>; 2],
 }
@@ -29,6 +30,7 @@ impl TipBeaconBundleCache {
         Self {
             height: chain.height,
             header_hash: chain.last_block_header_hash,
+            legacy_key: *chain.threshold_accounting.master.master_key_id,
             replies: Default::default(),
             building: Default::default(),
         }
@@ -182,6 +184,14 @@ impl ProofCache {
     ) {
         let result = Key::parse(req).and_then(|key| {
             let tip = self.tip.read().unwrap().clone();
+            // Enforce the explicit key even on immutable-cache hits.
+            if matches!(key.target, Target::Timelock(_)) {
+                if let Some(id) = parse_query_str(&req.query, "key_id") {
+                    if id != hex::encode(tip.legacy_key) {
+                        return Err(Error::Missing(json!({"error":"UNKNOWN_MASTER"})));
+                    }
+                }
+            }
             let build = || {
                 self.build(state, archive, key, &tip)
                     .map(|(bytes, height)| (Bytes::from(bytes), height))
@@ -390,10 +400,12 @@ impl ProofCache {
                         });
                         if wait > 0 {
                             err["status"] = json!("locked");
+                            err["error"] = json!("TIMELOCK_LOCKED");
                             err["retry_after_secs"] = json!(wait);
                             return Err(Error::Locked(wait, err));
                         }
                         err["status"] = json!("awaiting_extraction");
+                        err["error"] = json!("TIMELOCK_NOT_ARCHIVED_YET");
                         return Err(Error::Missing(err));
                     }
                     (_, None) => return Err(Error::Missing(body)),
@@ -657,6 +669,7 @@ mod tests {
         let tip = |h| TipBeaconBundleCache {
             height: h,
             header_hash: [h as u8; 32],
+            legacy_key: [0; 32],
             replies: Default::default(),
             building: Default::default(),
         };

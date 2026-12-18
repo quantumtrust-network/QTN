@@ -141,6 +141,8 @@ If vetKD cannot enqueue a round with buffered seeds for `max(4 × window, TTL)` 
 
 ### 4.2 Post-Quantum Public UTC Time-Lock Encryption (`TimeLockUnixSec` / PQ `tlock`)
 
+With reservations enabled, a frozen empty round records a weak result and preserves the previous output without allocating an extraction. Even one commitment retains the normal delivery and settlement path. UTC encryption preserves exact seconds unless `--public-pulse` explicitly rounds up to 600 seconds. An elapsed but unarchived pulse returns 404 until the first successful public extraction. Explicit `?key_id=` reads currently accept K₀ only.
+
 Need to publish an encrypted vulnerability advisory, sealed auction bid, governance ballot, or press release today that becomes readable by the public at **`2027-01-01 00:00:00 UTC`** — even if the author goes completely offline?
 
 1. **Offline Zero-Gas Encryption (`~30 µs`)**: Anyone with `MPK` encrypts offline to `VetKdIdentityScope::TimeLockUnixSec { unlock_unix_secs }` (canonical scope `"chain:<chain_id>|timelock-utc:<secs>"`, default sub-identity `"public"`). No account, no `QTN`, and no network connection required!
@@ -166,6 +168,8 @@ Monitor `clock_jump_events_total`, `last_clock_drift_ms` (absolute drift at the 
 ## 5. Hands-On CLI Quickstart (1 Minute)
 
 Start a local development node and test all three primitives end-to-end with `qtn-cli` (which has **zero `commonware-*` or OpenSSL runtime dependencies**):
+
+For UTC files, `vetkd timelock-encrypt --envelope` writes canonical CBOR. The alternative `--master-key-id <64hex>` selects the same format and checks the ID against the local MPK. Pass an independently authenticated `--mpk` and the expected `--chain-id`. `timelock-decrypt` detects the envelope, checks the chain, master and UTC scope, then queries `/chain/timelock/utc/{secs}?key_id={K}` for the public identity. Supply `--key` for offline opening or a custom suffix. An explicit envelope flag or ID rejects legacy input. Without either flag, encryption still uses the legacy format and decryption also accepts legacy JSON and CBOR.
 
 ```bash
 # 1. Start a local development node in Terminal 1

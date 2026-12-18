@@ -50,6 +50,15 @@ pub const NS_THRESHOLD_HISTORY: &str = "THIST";
 pub const NS_SYSOP: &str = "SYSOP";
 pub const NS_BEACON_BUF: &str = "BBUF";
 pub const NS_BEACON: &str = "BEACON";
+pub const NS_VETKD_KEY: &str = "VK";
+
+/// Budget projection, independent of static MPK material.
+pub fn vetkd_budget_state_key(key_id: &Hash256) -> Hash256 {
+    let mut id = [0; 33];
+    id[0] = 1;
+    id[1..].copy_from_slice(key_id);
+    state_db_key(NS_VETKD_KEY, &id)
+}
 
 // Value-prefix discriminants so `QtnStateDb::stream_range(..)` can losslessly reconstruct
 // preimage-keyed records from hashed 32-byte keys and verify key preimage integrity on cold boot.
@@ -70,6 +79,7 @@ const TAG_THRESHOLD_HISTORY: u8 = 0x0F;
 const TAG_SYSOP: u8 = 0x0E;
 const TAG_BEACON_BUF: u8 = 0x10;
 const TAG_BEACON: u8 = 0x11;
+const TAG_VETKD_BUDGET: u8 = 0x12;
 
 /// Computes the canonical 32-byte `QtnStateDb` key `Sha256("QTN-STATE-V8|<ns>|" || canonical_id)`.
 pub fn state_db_key(ns: &str, canonical_id: &[u8]) -> Hash256 {
@@ -415,6 +425,9 @@ pub struct StrongBeaconRecord {
     #[cbor(key = 11)]
     #[serde(default)]
     pub seed_set_root: ByteArray<32>,
+    #[cbor(key = 12)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub master_key_id: Option<ByteArray<32>>,
 }
 
 /// Publicly extracted `TimeLockUnixSec` identity private key archived in `NS_BEACON` (`"TL|" || secs_be64`).
@@ -834,6 +847,7 @@ pub fn encode_beacon_entry_value(entry: &BeaconNamespaceEntry) -> Result<Vec<u8>
 #[derive(Clone, Debug)]
 pub enum DecodedStateEntry {
     Global(GlobalEconomicsState),
+    VetKdBudget(crate::pq_vetkd::lifecycle::MasterBudget),
     Account(PasskeyAccountState),
     Delegation {
         delegator: AccountId,
@@ -888,6 +902,17 @@ pub fn decode_state_db_entry(
         return Err("corrupt QtnStateDb entry: empty value".into());
     };
     match tag {
+        TAG_VETKD_BUDGET => {
+            let b: crate::pq_vetkd::lifecycle::MasterBudget =
+                cbor2::from_slice(body).map_err(|e| format!("decode VK budget: {e}"))?;
+            b.free()?;
+            if &vetkd_budget_state_key(&b.key_id) != expected_key
+                || cbor2::to_canonical_vec(&b).map_err(|e| e.to_string())? != body
+            {
+                return Err("corrupt QtnStateDb VK budget".into());
+            }
+            Ok(DecodedStateEntry::VetKdBudget(b))
+        }
         TAG_GLOBAL => {
             if &global_state_key() != expected_key {
                 return Err("corrupt QtnStateDb GLOBAL key mismatch".into());
@@ -1142,6 +1167,11 @@ impl StateDelta {
             global_state_key(),
             Some(encode_global_value(&self.global_economics)?),
         );
+        if let Some(b) = self.global_economics.threshold_accounting.vetkd_budget()? {
+            let mut value = vec![TAG_VETKD_BUDGET];
+            cbor2::to_canonical_vec_into(&b, &mut value).map_err(|e| e.to_string())?;
+            writes.insert(vetkd_budget_state_key(&b.key_id), Some(value));
+        }
         for (id, opt) in &self.accounts {
             let val = match opt {
                 Some(acct) => Some(encode_acct_value(acct)?),

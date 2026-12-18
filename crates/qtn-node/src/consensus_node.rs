@@ -2086,6 +2086,15 @@ impl QtnConsensusState {
             .canonical_chain
             .threshold_accounting
             .vetkd_epoch_remaining_slots(vetkd_epoch);
+        let usage = &self.canonical_chain.threshold_accounting;
+        let budget = usage.vetkd_budget().ok().flatten().map(|b| {
+            serde_json::json!({
+                "master_key_id": hex::encode(*b.key_id), "used": b.used, "scheduled": b.scheduled,
+                "targeted": b.targeted, "pending": b.pending, "maintenance": b.maintenance,
+                "recovery": b.recovery, "free": b.free().ok(), "used_new": b.used_new,
+                "state_key": hex::encode(qtn_core::state_delta::vetkd_budget_state_key(&b.key_id)),
+            })
+        });
         let orders: Vec<serde_json::Value> = self
             .canonical_chain
             .pending_syscalls
@@ -2129,6 +2138,7 @@ impl QtnConsensusState {
                         if e.crl.is_some() { "crl" } else if e.self_test.is_some() { "self_test" } else { "leaf" }
                     )),
                     "key_slot": exec.map(|e| e.context.key_slot.tag_byte()),
+                    "key_id": exec.map(|e| hex::encode(*e.context.key_id)),
                     "issuer_threshold": exec.filter(|_| kind == "x509_sign")
                         .and_then(|e| self.canonical_chain.committee_epochs.get(&e.context.key_slot)).map(|s| s.threshold),
                     "signing_batch": exec.and_then(|e| e.signing.as_ref()).map(|s| serde_json::json!({
@@ -2155,6 +2165,7 @@ impl QtnConsensusState {
             "chain_id": self.canonical_chain.chain_id,
             "height": self.canonical_chain.height,
             "vetkd_epoch": vetkd_epoch,
+            "vetkd_budget": budget,
             "vetkd_capacity": self.canonical_chain.threshold_accounting.vetkd_epoch_pool_capacity(vetkd_epoch),
             "vetkd_threshold": vetkd_threshold,
             "vetkd_epoch_remaining_slots": remaining_slots,
@@ -2534,7 +2545,13 @@ impl QtnConsensusState {
                         < chain.threshold_accounting.master.limit
                     && chain.threshold_accounting.vetkd_epoch_remaining_slots(st.epoch) > 0
             });
-        if !vetkd_ready {
+        if !vetkd_ready
+            || chain
+                .threshold_accounting
+                .vetkd_budget()
+                .ok()?
+                .is_some_and(|b| b.free().unwrap_or(0) < qtn_core::pq_vetkd::lifecycle::ATTEMPTS)
+        {
             return None;
         }
         let active_round = chain.latest_strong_beacon_round.saturating_add(1);

@@ -147,6 +147,7 @@ In earlier PoW-hybrid designs, a PoW seal siphoned **40%** of block rewards to m
 | MTC 90-day / `PQ-ICCSA` register or rotate (`RegisterMtcCert { shortlived: false }`) | **`5`** | Compact Merkle transparency log write |
 | **Certificate / ACME / `PQ-ICCSA` revocation (`RevokeCert`)** | **`0`** | **Prepaid at issuance — never blocks emergency revocation even at `0 Gas`!** |
 | `sys::pq_vetkd_derive` (`DeriveVetKdIdentityKey` / `CallAppVaultDerive` / `CallTimelockDerive`) | **`50`** | `9-of-13` `KoalaBear` STARK-bound Module-MP12 reusable identity-key extraction |
+| `DeriveVetKdByKey` | **50** | Requires K₀ reservations. Failed orders cost 10 Gas per authorization with a 5 Gas minimum. |
 | `9-of-13` Threshold X.509 7-day short-lived (`shortlived: true`) | **`80`** | `shortlived` ACME profile / on-chain issuance (`33%` discount vs 90d) |
 | `9-of-13` Threshold X.509 90-day (`shortlived: false`) | **`120`** | Multi-vantage dACME quorum + `9-of-13` `ML-DSA-65` signature + prepaid revoke |
 

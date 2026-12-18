@@ -323,13 +323,22 @@ def verify_vetkd_mp12_noise_and_trapdoor_leakage() -> bool:
     assert parse_rust_int_const("crates/qtn-zk/src/vetkd_share.rs", "VETKD_TPK_DELTA") == VETKD_TPK_DELTA
 
     step_cv8 = Q_MP12 / 256.0
-    var_x = uniform_sigma(VETKD_SHORT_ETA) ** 2
+    var_x = cbd_sigma(4) ** 2  # FO e and e_v, distinct from the trapdoor sampler
     var_inner = (VETKD_SK_POLYS_MP12 * MP12_N) * var_x * (VETKD_SIGMA_PRE ** 2)
     var_cv = var_x + ((step_cv8 ** 2) / 12.0)
     sigma_ibe_noise = math.sqrt(var_inner + var_cv)
     ibe_sigma_margin = (Q_MP12 / 4.0) / sigma_ibe_noise
     sigma_ibe_worst_l2 = math.sqrt(var_x * VETKD_MAX_SK_L2_SQ + var_cv)
     ibe_worst_l2_sigma_margin = (Q_MP12 / 4.0) / sigma_ibe_worst_l2
+    # The sigma figures above are heuristics. For exact c, independent
+    # CBD_4 coefficients have MGF <= exp(t^2). Bound the actual reciprocal
+    # rounding in compress_8 deterministically, then union over all seed bits.
+    assert ((1 << 40) + Q_MP12 // 2) // Q_MP12 == 1024
+    cv_error = math.ceil(Q_MP12 / 512 + (1 << 30) - Q_MP12 + 0.5)
+    threshold = Q_MP12 // 4 - cv_error
+    log2_seed_bound = math.log2(2 * MP12_N) - threshold**2 / (
+        4 * (VETKD_MAX_SK_L2_SQ + 1) * math.log(2)
+    )
     beta_sk_sigma_ratio = VETKD_BETA_SK / float(VETKD_SIGMA_PRE)
 
     # 4. Transport Ring-LWE (`Delta = 1536`, dense i.i.d. ternary `P(+-1) = 7/64, Var = 7/32`, `VK-02`, `X-04`):
@@ -359,7 +368,8 @@ def verify_vetkd_mp12_noise_and_trapdoor_leakage() -> bool:
     print(f"  SampleG Short Basis B_q:    g^T B_q = {g_times_bq}, min Cholesky diag^2 = {min_chol_diag_sq:.2f} (> 0)")
     print(f"  Schur L_R Contraction:      oblivious sample_g_draws=1 (any t<=21) ||E||_2={spectral_e:.5f} (< 0.10), err~{binom_rel_err:.2e}")
     print(f"  sk_id Norm Gates (VK-09):   beta_sk = {VETKD_BETA_SK:,} ({beta_sk_sigma_ratio:.1f} sigma), max ||sk||_2^2 = {VETKD_MAX_SK_L2_SQ:,}")
-    print(f"  FO-IBE Noise vs Q/4:        avg {ibe_sigma_margin:.2f} sigma (DFR < 2^-103), worst-l2 {ibe_worst_l2_sigma_margin:.2f} sigma (DFR < 2^-93)")
+    print(f"  FO-IBE Noise vs Q/4:        avg {ibe_sigma_margin:.2f} sigma, worst-l2 {ibe_worst_l2_sigma_margin:.2f} sigma (heuristic)")
+    print(f"  FO-IBE seed union bound:    log2 upper bound {log2_seed_bound:.4f} (exact c, independent CBD_4, validated key)")
     print(f"  Transport RLWE DFR Margin:  t=9 -> {tpk_margin_t9:.2f} sigma, t={max_vetkd_t} -> {tpk_margin_t21:.2f} sigma (> 11.5 sigma)")
     print(f"  Transport Wraparound Guard: max |sig+18sigma| = {max_tpk_signal_plus_18sigma_t21:,} < Q/2 = {Q_MP12 // 2:,}")
     print(f"  Transport Dense ISD Cost:   E[wt]={expected_tpk_hw}/4096 -> {tpk_isd_classical_bits:.1f}b classical / {tpk_isd_quantum_bits:.1f}b quantum ISD")
@@ -374,6 +384,7 @@ def verify_vetkd_mp12_noise_and_trapdoor_leakage() -> bool:
         and beta_sk_sigma_ratio >= 7.5
         and ibe_sigma_margin > 12.0
         and ibe_worst_l2_sigma_margin > 11.4
+        and threshold > 0 and log2_seed_bound < -86
         and tpk_margin_t9 >= 18.0
         and tpk_margin_t21 >= 11.5
         and tpk_no_wraparound

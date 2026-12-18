@@ -21,6 +21,9 @@ use std::collections::{BTreeMap, BTreeSet};
 #[path = "threshold_ceremony.rs"]
 mod ceremony;
 pub use ceremony::*;
+#[path = "threshold_budget.rs"]
+mod budget;
+pub use budget::VetKdPolicy;
 pub type Id = ByteArray<32>;
 pub const TTL: u64 = 150;
 pub const ATTEMPT_TTL: u64 = 30;
@@ -116,6 +119,10 @@ pub struct Accounting {
     #[cbor(key = 9)]
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub vetkd_epoch_capacity: BTreeMap<u64, u64>,
+    /// Opt-in consensus policy, fixed in the signed genesis snapshot.
+    #[cbor(key = 10)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vetkd_policy: Option<VetKdPolicy>,
 }
 
 const MAX_SPENT_RANGES: usize = 4096;
@@ -167,7 +174,8 @@ impl Accounting {
     }
     pub fn replace_retired_master(&mut self, new: Id) -> Result<(), String> {
         let old = &self.master;
-        if !old.retired
+        if self.vetkd_policy.is_some()
+            || !old.retired
             || new == old.master_key_id
             || *new == [0; 32]
             || self.retired_masters.contains_key(&new)
@@ -202,6 +210,7 @@ impl Accounting {
             rotation_seq: BTreeMap::new(),
             vetkd_epoch_used: BTreeMap::new(),
             vetkd_epoch_capacity: BTreeMap::new(),
+            vetkd_policy: None,
         }
     }
     /// Returns the total authorized single-use perturbation slot capacity for `epoch` (`R2-VK-03`, `V04`).
@@ -217,6 +226,7 @@ impl Accounting {
         self.vetkd_epoch_pool_capacity(epoch).saturating_sub(used)
     }
     pub fn validate(&self, master: Hash) -> Result<(), String> {
+        self.vetkd_budget()?;
         if *self.master.master_key_id != master
             || self.master.limit != MASTER_LIMIT
             || self.master.used > MASTER_LIMIT
@@ -246,7 +256,7 @@ impl Accounting {
             || self
                 .vetkd_epoch_used
                 .iter()
-                .any(|(&ep, &cnt)| ep == 0 || cnt == 0 || cnt > MASTER_LIMIT)
+                .any(|(&ep, &cnt)| ep == 0 || cnt == 0 || cnt > self.vetkd_epoch_pool_capacity(ep))
             || self.vetkd_epoch_capacity.iter().any(|(&ep, &cap)| {
                 ep == 0
                     || cap < crate::pq_vetkd::DEFAULT_PERTURBATION_POOL_SLOTS as u64
@@ -442,6 +452,9 @@ pub struct PendingSyscallEntry {
     #[cbor(key = 15)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub beacon_seed_set_root: Option<Id>,
+    #[cbor(key = 16)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vetkd_base_fee: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
@@ -1165,15 +1178,16 @@ pub(crate) fn pair_version_root(s: &CommitteeEpochState) -> Result<Id, String> {
 }
 
 impl Call {
-    /// The 50 Gas prepayment includes five 10 Gas authorizations. Master
-    /// uses are irreversible, even if the attempt closes without a receipt.
+    /// Paid vetKD calls retain the larger of the enqueue floor and the
+    /// per-attempt charge. Successful delivery never uses this refund path.
     pub fn refundable_gas(&self) -> Result<u64, String> {
         let spent = match self {
             Self::VetKdDerive {
                 execution: Some(e), ..
             } if e.self_test.is_none() && e.beacon_round.is_none() => u64::from(e.next_attempt)
                 .checked_mul(crate::chain_kernel::GAS_COST_PQ_VETKD / 5)
-                .ok_or("vetKD charge overflow")?,
+                .ok_or("vetKD charge overflow")?
+                .max(e.vetkd_base_fee.unwrap_or(0)),
             _ => 0,
         };
         self.paid_gas()
@@ -1273,6 +1287,11 @@ impl Call {
             self_test: None,
             beacon_round: None,
             beacon_seed_set_root: None,
+            vetkd_base_fee: if key_slot == Slot::VetKd {
+                usage.vetkd_base_fee(self.enqueued_height())
+            } else {
+                None
+            },
         });
         Ok(())
     }
@@ -1327,6 +1346,7 @@ impl Call {
             self_test: None,
             beacon_round: Some(round),
             beacon_seed_set_root: Some(seed_root_id),
+            vetkd_base_fee: None,
         };
         Ok(Self::VetKdDerive {
             call_id,
@@ -1379,6 +1399,7 @@ impl Call {
             self_test: None,
             beacon_round: None,
             beacon_seed_set_root: None,
+            vetkd_base_fee: None,
         };
         Ok(Self::ThresholdX509Sign {
             call_id,
@@ -1399,7 +1420,16 @@ impl Call {
     ) -> Result<(), String> {
         let e = self.execution().ok_or("missing protocol state")?;
         let c = &e.context;
-        if c.call_id == 0
+        let base_fee = if matches!(self, Self::VetKdDerive { .. })
+            && e.self_test.is_none()
+            && e.beacon_round.is_none()
+        {
+            usage.vetkd_base_fee(c.enqueued_height)
+        } else {
+            None
+        };
+        if e.vetkd_base_fee != base_fee
+            || c.call_id == 0
             || c.call_id >= VETKD_BASE_SESSION_LIMIT
             || e.current().is_some() != (e.attempt_deadline != 0)
             || e.attempt_deadline > c.expires_at_height.min(e.valid_through)
@@ -1895,6 +1925,7 @@ impl PendingSyscallEntry {
                     .ok_or("attempt deadline overflow")?
                     .min(c.expires_at_height)
                     .min(self.valid_through);
+                usage.authorize_hold(self)?;
                 self.derivation = Some(VetKdDecision {
                     session_id: c.call_id | ((self.next_attempt as u64) << 56),
                     attempt: a,

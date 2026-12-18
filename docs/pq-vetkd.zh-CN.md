@@ -6,6 +6,20 @@
 
 ---
 
+## 多主钥研究与可用范围
+
+[中文研究稿](research/pq-vetkd/paper.zh-CN.md) 和 [复算材料](research/pq-vetkd/README.md) 记录了正确性边界。17 位时域压缩在 1,024 组配对输入上全部恢复失败。显式主钥信封只接受精确 30 位套件。Rust 的 `PinnedDirectory` 供已经独立验证发行材料的调用方使用，支持半开区间、历史主钥及身份写入指针。同一用途可稀疏固定按代际递增、互不重叠的区间。缺口返回 `MASTER_NOT_READY`。`verify_contiguous()` 可检查各用途首尾之间是否有缺口。线上目录目前只提供 K₀ 的证明。独立主钥 DKG、自动切流和跨届批量重分享仍需端到端验证。
+
+CLI 的 `vetkd encrypt` 和 `vetkd decrypt` 可同时选用 `--envelope --mpk <文件> --chain-id <链>`。新信封使用规范 CBOR，加密时必须给出结构化作用域。旧格式不变。`timelock-encrypt --public-pulse` 显式向上对齐至 600 秒，未传参数时保留精确秒。公共 UTC 的 `extract-key` 默认通过 K₀ 和确定性引用提交，无需上传传输公钥。私密身份必须使用自有传输密钥。
+
+对 UTC 文件，`vetkd timelock-encrypt --envelope` 输出规范 CBOR。也可指定 `--master-key-id <64个十六进制字符>` 选择同一格式，并校验主钥标识与本地公钥一致。请提供独立认证过的 `--mpk` 和预期的 `--chain-id`。`timelock-decrypt` 自动识别信封，核对链、主钥及 UTC 作用域后，为公共身份查询 `/chain/timelock/utc/{secs}?key_id={K}`。离线解密或使用自定义后缀时须提供 `--key`。显式要求信封或主钥标识时拒绝旧密文。省略这两个选项时，加密沿用旧格式，解密也接受旧 JSON 和 CBOR。
+
+单机节点的目录可通过下面的命令校验。链标识、预期 K₀、最低可信高度及共识公钥摘要应由独立渠道获得。输出文件用于显式信封。
+
+```sh
+qtn-cli vetkd verify-key --chain-id "$CHAIN" --key-id "$K0" --min-height "$HEIGHT" --consensus-pk-digest "$PIN" --out mpk.cbor
+```
+
 ## 1. 现实痛点：开发者在“中心化托管”与“助记词裸奔”之间的两难
 
 假设你正在开发一款端到端加密云笔记、AI 智能体机密保险箱、跨设备密码同步工具，或者一套密封竞价拍卖系统，今天通常会陷入两难：
@@ -89,7 +103,7 @@ sequenceDiagram
 
 QuantumTrust 用**“稠密三元传输公钥盲化 + 乐观代数自检 + 争议零知识证明”**兼顾了零窃密与低时延：
 
-1. **一次性稠密三元 `RLWE-2048` 传输盲盒（`tpk`, `tsk`）**：接收方在本地生成一对基于 2048 次多项式环 $\mathbb{Z}_Q[Y]/(Y^{2048}+1)$ 的稠密三元分布（$P(\pm 1)=7/64$，经典 `188.3 bits` / 量子 `170.9 bits` Core-SVP，量子 ISD `> 539 bits`）临时抗量子传输密钥对，只把公钥 `tpk` 写进链上请求（预付 `50 Gas`；若因网络异常未成交，每次已终局尝试仅扣 `10 Gas` 并自动退还差额）。
+1. **一次性稠密三元 `RLWE-2048` 传输盲盒（`tpk`, `tsk`）**：接收方在本地生成一对基于 2048 次多项式环 $\mathbb{Z}_Q[Y]/(Y^{2048}+1)$ 的稠密三元分布（$P(\pm 1)=7/64$，经典 `188.3 bits` / 量子 `170.9 bits` Core-SVP，量子 ISD `> 539 bits`）临时抗量子传输密钥对，只把公钥 `tpk` 写进链上请求（预付 `50 Gas`；未成交按每次已终局授权 10 Gas 扣费，新策略下最低扣 5 Gas）。
 2. **主动安全不经意 `SampleG` + 乐观密态输出（正常路径 `0` STARK）**：每个 `qtn-signer` 核验链上授权与扰动池容量界（`slot_id < capacity`，可通过 `ReplenishVetKdPerturbationPool` 链上续池）后，运行主动安全**不经意 `SampleG`** 协议（`crates/qtn-core/src/mp12_mpc.rs`，`sample_g_draws = 1`, $\sigma_G = 150$，逐通道独立采样打开后折叠挑战，绝不暴露单槽 `SampleG` 抽样值或陷门相关性），并为每个槽位重新随机采样高次掩码多项式（确保即使公开传输密钥 `tpk_pub` 场景下各节点单份密文亦不额外泄露任何秘密比特），随后用 `tpk` 加密分片返回。正常乐观路径**不生成任何 STARK 证明**；仅当私有 `tpk` 交付结果在链上遭遇挑战（`ChallengeDeliveredVetKd`）时，才按需触发 **`112 列 × 4,096 行` 的 `VetKdExtractShareAir` STARK**（`crates/qtn-zk/src/vetkd_share.rs`，**`58` 次 FRI 查询**，无条件 Proven Johnson-Bound **`131.70 bits`** / 猜想口径 `134.12 bits`，流式证明信封 `<= 384 KiB`），对照见证联署认证的逐签名者 `output_digests` 精准追责罚没无效或偷换份额并将 `paid_gas` 原路退回 `received_gas`（超时关闭 `FinalizeVetKdChallenge` 遵循静默免罚原则，仅在附带代数错误证明 `VetKdInvalidDeliveryProof` 时退回费用）。
 3. **同态聚合**：利用 Ring-LWE 密文在模 $Q$ 下的加法同态性质，法定人数节点的加密碎片直接相加聚合成一份紧凑的 `AggregatedEncryptedVetKdShare`（仅含 `8` 个打包 `u` 多项式 + `84` 个打包 `v` 多项式）。
 
@@ -102,7 +116,7 @@ QuantumTrust 用**“稠密三元传输公钥盲化 + 乐观代数自检 + 争�
 1. **代数精确吻合**：$[A_0 \mid B] \cdot \mathbf{sk}_{\mathsf{id}} \equiv \mathbf{u}_{\mathsf{id}} \pmod Q$
 2. **校准短范数安全界**：$\|\mathbf{sk}_{\mathsf{id}}\|_\infty \le 1{,}125{,}000$（$7.5\sigma$）及欧氏范数上限 $\|\mathbf{sk}_{\mathsf{id}}\|_2^2 \le 268{,}335{,}000{,}000{,}000$（`VETKD_MAX_SK_L2_SQ`）
 
-通过检查的密钥可离线复用于同一 MPK、链和身份。每条密文仍须单独完成 FO 重加密检查和标签验证，解密失败率与参数假设见第 7 节。针对需要全网公开广播的场景（`BeaconRound` 共识强随机信标与 `TimeLockUnixSec` 公共 UTC 时间锁归档），`derive_public_transport_keypair(chain_id, scope, identity)` 从公开参数确定性导出 `(tpk_pub, tsk_pub)`，使所有 L1 节点可在不改动任何 L2 `qtn-signer` 金库或 `VetKdExtractShareAir` 电路的前提下链上一致解盲并校验同一份 `AggregatedEncryptedVetKdShare`，并通过 22-bit 偏移二进制 `PackedVetKdIdentityKeyV3` 将 42 个多项式无损压缩至 `29,568 B`。
+通过检查的密钥可离线复用于同一 MPK、链和身份。每条密文仍须单独完成 FO 重加密检查和标签验证，解密失败率与参数假设见第 7 节。针对需要全网公开广播的场景（`BeaconRound` 共识强随机信标与 `TimeLockUnixSec` 公共 UTC 时间锁归档），`derive_public_transport_keypair(chain_id, scope, identity)` 从公开参数确定性导出 `(tpk_pub, tsk_pub)`，使所有 L1 节点可在不改动任何 L2 `qtn-signer` 密钥库或 `VetKdExtractShareAir` 电路的前提下链上一致解盲并校验同一份 `AggregatedEncryptedVetKdShare`，并通过 22-bit 偏移二进制 `PackedVetKdIdentityKeyV3` 将 42 个多项式无损压缩至 `29,568 B`。
 
 ---
 
@@ -113,11 +127,11 @@ QuantumTrust 用**“稠密三元传输公钥盲化 + 乐观代数自检 + 争�
 QuantumTrust 从底层解决了这一寿命难题：
 
 - 当委员会发生动态 `(t, n) \to (t', n')` 换届时（支持 `NodeId > 20`），成员通过 `ReshareDealAir` / `ReshareAccAir` 在模 $Q = 1{,}073{,}479{,}681$ 上对秘密陷门 $R$ 进行零膨胀重分享，**主公钥 `MPK = (rho_A, B)` 连 1 个比特都不会改变**。
-- 每个主密钥周期内置保守的 **`2^20`（`1,048,576` 次）提取次数硬上限**（`VETKD_MAX_QUERIES_PER_MASTER_KEY`），严格确保多次原像采样下的统计安全性。
+- Protocol 21 按主钥终身累计至多 **1,048,576 次授权**（`threshold::MASTER_LIMIT`）。重分享与补池均不重置累计值。该策略本身不能证明多次采样的统计安全性。
 
 ---
 
-用户发出一次提取请求，委员会内部要做多轮交互。配置 `mpc_peers` 后，签名者按已终局的名单建立认证 Mesh。驱动器只发启动命令、收取加密贡献并逐份发送给见证者。每个节点能看到同一份信封承诺表，只收到自己的私有密文。轮次按双字节大端数绑定到签名摘要、AEAD 和 PRG，耗尽时中止。验证者授权在审批、开始采样和派生时检查。同一决定的见证可复用仍新鲜且与金库检查点一致的派生授权，否则重新获取。9 人顺利完成这三个阶段需要 27 次授权检查，每次可能向多台验证者发出请求。
+用户发出一次提取请求，委员会内部要做多轮交互。配置 `mpc_peers` 后，签名者按已终局的名单建立认证 Mesh。驱动器只发启动命令、收取加密贡献并逐份发送给见证者。每个节点能看到同一份信封承诺表，只收到自己的私有密文。轮次按双字节大端数绑定到签名摘要、AEAD 和 PRG，耗尽时中止。验证者授权在审批、开始采样和派生时检查。同一决定的见证可复用仍新鲜且与密钥库检查点一致的派生授权，否则重新获取。9 人顺利完成这三个阶段需要 27 次授权检查，每次可能向多台验证者发出请求。
 
 门限至少为 3 时，无论奇偶，签名者都可在空闲时为下一次提取共同生成与身份无关的秘密随机位、六位数值指示向量和乘法掩码。预计算用独立的临时链路密钥，先校验乘法记录，结果只在内存中保留一次。只有所有人确认相同摘要才会使用。如果订单在下次轮询前到达，驱动器会向原组查询一次，直接取用已经完成的结果。成员变更或工作进程重启会使这份预计算失效。工作进程在复用 Mesh 端口前会关闭未完成的会话。
 
@@ -134,7 +148,7 @@ QuantumTrust 从底层解决了这一寿命难题：
 | **格密码安全强度（Core-SVP）** | MPK 与 FO-IBE `148.0b / 134.4b` · 稠密 `tpk` `188.3b / 170.9b` | 主公钥 `MPK`、离线 FO-IBE 密文与稠密三元 `RLWE-2048` 传输盲化强度 |
 | **发送方本地离线加密** | **约 `30 µs`**（`ValidatedMpk`）/ 约 `131 µs`（冷启动） | 紧凑长度 `40,592 B + 明文长度`（棘轮会话后续每条仅 `80 B`）· `0 Gas` · `0 RPC` · `0` 客户端 STARK（仅指离线发送端；在线提取另含 MPC 与 L1 终局时延） |
 | **争议提取证明（`VetKdExtractShareAir`）** | `112 列 × 4,096 行`（`KoalaBear` 5 次扩域，`58` 次 FRI 查询） | 乐观正常路径 `0` STARK；争议裁决按需触发（**Proven Johnson 界 `131.70 bits`** / 猜想口径 `134.12 bits`） |
-| **链上提取费用与配额** | 预付 `50 Gas`（失败尝试每次仅扣 `10 Gas` 并退余款） | 单主密钥上限 `2^20` 次提取；提取后本地无限次离线解密（**约 `34 µs`/条**） |
+| **提取费用与上限** | 预付 50 Gas，启用新策略后失败至少消耗 5 Gas | 每把主钥终身最多 1,048,576 次授权，本地解密不计入 |
 
 ### 9-of-13 单笔提取基准
 
@@ -202,7 +216,7 @@ cargo run --release -p qtn-cli -- vetkd timelock-encrypt \
   --chain-id qtn-sovereign-devnet-5 \
   --unlock-utc "$UNLOCK_UTC" \
   --message "定时解禁的后量子安全公告！" \
-  --out /tmp/timelock_ct.json
+  --envelope --out /tmp/timelock_ct.cbor
 sleep 3
 cargo run --release -p qtn-cli -- vetkd extract-key \
   --key /tmp/alice.json \
@@ -212,7 +226,7 @@ cargo run --release -p qtn-cli -- vetkd extract-key \
   --out /tmp/timelock_sk.cbor
 cargo run --release -p qtn-cli -- vetkd timelock-decrypt \
   --mpk /tmp/mpk.json \
-  --ct /tmp/timelock_ct.json
+  --chain-id qtn-sovereign-devnet-5 --ct /tmp/timelock_ct.cbor
 ```
 
 ### 核心代码模块地图
@@ -229,8 +243,8 @@ cargo run --release -p qtn-cli -- vetkd timelock-decrypt \
 
 ## 7. 当前原型边界与主网上线安全门禁
 
-QuantumTrust 如实披露主网上线前置条件（项目当前处于测试网前活跃开发阶段，线上协议、存储 Schema 与签名金库等内部版本号将在公开测试网启动时统一重置为 `1`）：
+QuantumTrust 如实披露主网上线前置条件（项目当前处于测试网前活跃开发阶段，线上协议、存储 Schema 与签名密钥库等内部版本号将在公开测试网启动时统一重置为 `1`）：
 
-1. **单机联调模拟器与多机金库隔离边界**：`qtn-core --serve --dev-single-host-direct-sign --dev` 会从本地 `genesis_seed` 确定性派生测试密钥，仅供本地快速开发仿真；非仿真环境必须使用具备 `Argon2id` 加密金库（`--passphrase-file`）的独立多机 `qtn-signer` 节点及无发牌方分布式陷门 DKG（`qtn_mpc::vetkd_trapdoor_dkg`）。
+1. **单机联调模拟器与多机密钥库隔离边界**：`qtn-core --serve --dev-single-host-direct-sign --dev` 会从本地 `genesis_seed` 确定性派生测试密钥，仅供本地快速开发仿真；非仿真环境必须使用具备 `Argon2id` 加密密钥库（`--passphrase-file`）的独立多机 `qtn-signer` 节点及无发牌方分布式陷门 DKG（`qtn_mpc::vetkd_trapdoor_dkg`）。
 2. **STARK 双口径可靠性说明**：换届重分享证明（`ReshareDealAir` / `ReshareAccAir`，`>= 129.1 bits`）与争议按需触发的 `VetKdExtractShareAir`（**`131.70 bits` 无条件 Proven Johnson-Bound** / `134.12 bits` 猜想口径）均统一升级为 `58` 次 FRI 查询（`log_blowup = 4`, `16-bit` PoW）。
 3. **外部独立密码学审计与内存压测**：主动敌手模型下不经意 `SampleG` 多查询分布分析、全合法原像集合的解密失败率（`DFR`）形式化论证、`VetKdExtractShareAir` 约束完备性审计以及大批量离线 DKG/扰动池内存峰值实测，均须在主网上线前独立完成。

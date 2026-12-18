@@ -1,0 +1,139 @@
+PQ-vetKD  |  2026-12-18  |  Apple M1 Pro, 16 GiB, aarch64-apple-darwin
+Reference revision c78840a0292ac6c1d71428925ba4911655d1a623
+Rust 1.99.1, test profile, two build jobs, two Rayon threads, serial tests
+Commands, scope and caveats in README.md. Timings are local wall times.
+
+Core and integration tests
+PASS [   0.018s] qtn-core mp12_mpc::fold_basis_matches_generic_interpolation
+PASS [   7.961s] qtn-core mp12_mpc::prepared_three_of_five_and_four_of_six_recover_identity_keys
+PASS [   0.008s] qtn-core mp12_mpc::tests::active_checks_reject_wrong_degree_and_fold_before_delta
+PASS [  17.194s] qtn-core pq_vetkd::envelope::tests::multi_master_envelope_roundtrip_and_domain_binding
+PASS [   0.008s] qtn-core pq_vetkd::lifecycle::tests::calendar_boundaries_and_purpose_isolation
+PASS [   0.007s] qtn-core pq_vetkd::lifecycle::tests::last_five_and_reservation
+PASS [   0.007s] qtn-core pq_vetkd::lifecycle::tests::planning_counts_only_finalized_business
+PASS [   6.979s] qtn-core pq_vetkd::tests::offline_ibe_10k_reuse_latency_and_cca2_tamper_rejection
+PASS [   2.407s] qtn-core tests::multi_master_simplex_activation_filter_restart_expiry_and_pruned_replay
+PASS [  21.960s] qtn-core tests::simplex_threshold_authorization_is_persistent_and_expires_once_without_l2
+PASS [  90.199s] qtn-core tests::test_block_replay_reproduces_every_state_root_and_rejects_tampering
+PASS [ 141.473s] qtn-core tests::test_wave4_vetkd_identity_scopes_and_block_replay
+PASS [   0.013s] qtn-core threshold::budget::tests::base_fee_retries_expiry_and_last_five_compete
+PASS [   0.007s] qtn-core threshold::budget::tests::legacy_migration_preserves_usage_and_actual_remaining_attempts
+PASS [   0.214s] qtn-core threshold::tests::master_budget_is_global_and_spent_before_delivery
+PASS [   5.297s] qtn-core::bft_clock_and_beacon permanent_timelock_replays_from_canonical_gateway_block
+PASS [   4.770s] qtn-core::bft_clock_and_beacon pruned_beacon_seeds_replay_and_stalled_window_releases_bonds
+PASS [   2.400s] qtn-core::bft_clock_and_beacon vetkd_directory_requires_a_pinned_finalized_key_and_fresh_height
+Summary [ 300.923s] 18 tests run: 18 passed (2 slow), 178 skipped
+
+Plan-bound dealerless DKG
+test vetkd_trapdoor_dkg::tests::pinned_plan_three_of_five_agrees_and_recovers ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 37 filtered out; finished in 58.24s
+
+Signer storage and beacon cache
+test signer_vault::masters::tests::multi_master_one_vault_shared_wal_and_retirement ... ok
+test signer_vault::masters::tests::multi_master_unsynced_tail_cannot_release_a_slot_or_erase_another_binding ... ok
+test signer_vault::material::sealed_slots_and_individual_complaints_survive_only_their_windows ... ok
+test signer_vault::tests::consumed_nonce_frame_is_exact_128_bytes_and_roundtrips ... ok
+test signer_vault::tests::derived_bindings_use_full_session_and_decision_across_restart ... ok
+test signer_vault::tests::detached_vetkd_slots_survive_restart_and_expire_only_after_disputes ... ok
+test signer_vault::tests::durable_reservation_cannot_resume_after_open ... ok
+test signer_vault::tests::encrypted_signer_vault_persists_enforces_fixed_journal_wal_and_rotates_epoch ... ok
+test signer_vault::tests::scoped_wal_requires_monotone_batches_and_burns_in_flight_on_recovery ... ok
+test signer_vault::tests::signer_vault_refuses_overwrite_supports_independent_sub_slots_and_handles_write_faults_without_panic ... ok
+test signer_vault::tests::signer_vault_survives_faulty_torn_writes_and_crash_recovery_with_zero_nonce_reuse ... ok
+test signer_vault::tests::staged_pool_survives_restart_and_needs_finalized_commitment ... ok
+test signer_vault::tests::test_s03_s06_large_node_id_and_batched_confirm_headers ... ok
+test signer_vault::tests::vault_v23_rejects_v22_headers_and_mismatched_vetkd_openings ... ok
+test validator_rpc::beacon::tests::tip_cache_single_flight_retries_errors_and_isolates_new_heads ... ok
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 67 filtered out; finished in 12.97s
+
+Workspace gate
+cargo check --workspace --all-targets completed without warnings.
+
+Loopback gateway, CLI and cold restart
+Python 3.15.2, PyCA cryptography 50.0.2, OpenSSL 4.1.0
+[1. ACME Directory + Profiles]
+[1b. PLANTS MTC Dual-Track OK]
+[2. P2P Cluster + WAL Health]
+[2b. Unauth Endpoint Defense]
+[3. PQ ACME Accounts Created]
+[4. Anti-Replay Nonce Defense]
+[5. Cross-Account Order Guard]
+[6a. SSRF Port Guard]
+[6b. 13-Node HTTP-01 OK]
+[6b. 13-Node HTTP-01 OK]
+[6c. RFC 8659 CAA Guard]
+[7. Rogue CSR DNS SAN   Guard]
+[7. Rogue CSR Email SAN Guard]
+[7. Rogue CSR URI SAN   Guard]
+[8. PQ HTTP-01 Finalize OK]
+[9. OpenSSL 4.1+ Live Chain OK]
+[9b. Dynamic RFC 9773 ARI OK]
+[10. Revoke + ARI Immediate OK]
+[11. ES256 + EAB + DNS-01 *. OK]
+[12. ACME keyChange + pqLock OK]
+[13. Track B mTLS + SPIFFE OK]
+[13b. PLANTS ACME MTC + Tiles OK]
+[14. qtn-cli Full Workflow OK]
+[15. Chain + Metrics OK]
+[16. Cold Restart Persist OK]
+
+Parameter checks
+FO-IBE seed union bound:    log2 upper bound -86.1123 (exact c, independent CBD_4, validated key)
+QTN PARAMETER CHECKS: ALL CHECKS PASSED
+
+Selected observations
+3-of-5 RTT=0ms rounds=25 SampleG=40.591208ms through client=60.67425ms
+4-of-6 RTT=0ms rounds=25 SampleG=41.247542ms through client=70.559333ms
+public_tpk,canonical=165,signed=3514
+
+SHA-256
+7e4be3762fc20678f1a3fd4b29d004584b64368a3d2c0193c8920f5274e092c4  measurements.rs
+5b6bd33b5825c559149ab9828d08c1234e8fa9b45e475e994f6ed7441c618410  after.csv
+69c015c7b61192262eeecbf596ba3390de5a78ca7d9fceb17489ea3b773016f5  before.csv
+bc69dd27e8621e04dd3d7ed2799d6904964afb8fc949dce27dc2874e04a73133  rounding.csv
+
+Review regression run, 2026-12-18 (separate from timing samples)
+qtn-core, 18 distinct passing tests across two filtered runs (15 + 15, 12 shared)
+qtn-core pq_vetkd::envelope::tests::envelope_parse_enforces_extraction_inputs
+qtn-core pq_vetkd::envelope::tests::multi_master_envelope_roundtrip_and_domain_binding
+qtn-core pq_vetkd::envelope::tests::transport_ref_wire_vectors
+qtn-core pq_vetkd::lifecycle::tests::calendar_boundaries_and_purpose_isolation
+qtn-core pq_vetkd::lifecycle::tests::last_five_and_reservation
+qtn-core pq_vetkd::lifecycle::tests::planning_counts_only_finalized_business
+qtn-core pq_vetkd::scoped_extraction_inputs_match_gateway
+qtn-core pq_vetkd::tests::offline_ibe_10k_reuse_latency_and_cca2_tamper_rejection
+qtn-core tests::multi_master_overdue_legacy_order_releases_capacity_in_activation_block
+qtn-core tests::multi_master_simplex_activation_filter_restart_expiry_and_pruned_replay
+qtn-core tests::simplex_threshold_authorization_is_persistent_and_expires_once_without_l2
+qtn-core threshold::budget::tests::base_fee_retries_expiry_and_last_five_compete
+qtn-core threshold::budget::tests::legacy_migration_preserves_usage_and_actual_remaining_attempts
+qtn-core threshold::budget::tests::migration_skips_only_past_deadline_calls_and_marks_the_activation_block
+qtn-core threshold::tests::master_budget_is_global_and_spent_before_delivery
+qtn-core::bft_clock_and_beacon permanent_timelock_replays_from_canonical_gateway_block
+qtn-core::bft_clock_and_beacon pruned_beacon_seeds_replay_and_stalled_window_releases_bonds
+qtn-core::bft_clock_and_beacon vetkd_directory_requires_a_pinned_finalized_key_and_fresh_height
+
+qtn-node, 16 passing tests including per-K counts, interrupted writes and expiry
+test signer_vault::masters::tests::multi_master_one_vault_shared_wal_and_retirement ... ok
+test signer_vault::masters::tests::multi_master_retention_is_inclusive_and_isolated_across_restart_and_epochs ... ok
+test signer_vault::masters::tests::multi_master_unsynced_tail_cannot_release_a_slot_or_erase_another_binding ... ok
+test signer_vault::material::sealed_slots_and_individual_complaints_survive_only_their_windows ... ok
+test signer_vault::tests::consumed_nonce_frame_is_exact_128_bytes_and_roundtrips ... ok
+test signer_vault::tests::derived_bindings_use_full_session_and_decision_across_restart ... ok
+test signer_vault::tests::detached_vetkd_slots_survive_restart_and_expire_only_after_disputes ... ok
+test signer_vault::tests::durable_reservation_cannot_resume_after_open ... ok
+test signer_vault::tests::encrypted_signer_vault_persists_enforces_fixed_journal_wal_and_rotates_epoch ... ok
+test signer_vault::tests::scoped_wal_requires_monotone_batches_and_burns_in_flight_on_recovery ... ok
+test signer_vault::tests::signer_vault_refuses_overwrite_supports_independent_sub_slots_and_handles_write_faults_without_panic ... ok
+test signer_vault::tests::signer_vault_survives_faulty_torn_writes_and_crash_recovery_with_zero_nonce_reuse ... ok
+test signer_vault::tests::staged_pool_survives_restart_and_needs_finalized_commitment ... ok
+test signer_vault::tests::test_s03_s06_large_node_id_and_batched_confirm_headers ... ok
+test signer_vault::tests::vault_v23_rejects_v22_headers_and_mismatched_vetkd_openings ... ok
+test validator_rpc::beacon::tests::tip_cache_single_flight_retries_errors_and_isolates_new_heads ... ok
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 67 filtered out; finished in 14.75s
+
+Loopback CLI and gateway, all 16 stages passed including cold restart.
+UTC cases cover old JSON and CBOR, canonical envelopes, a local identity key,
+a recorded key_id query against a local archive fixture, and refusals before
+archive access for a bad pin, wrong chain, wrong second, absent MPK, disabled
+suite and explicit envelope requirement on a legacy file.

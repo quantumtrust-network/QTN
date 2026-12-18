@@ -215,6 +215,7 @@ pub struct VerifiedOrder {
     pub(crate) state: qtn_core::committee::CommitteeEpochState,
     pub(crate) members: BTreeMap<u32, qtn_core::committee::L2SignerRegistration>,
     pub(crate) usage: u64,
+    pub(crate) epoch_slots_used: u64,
     pub(crate) action: Hash,
     pub(crate) expected: Hash,
 }
@@ -605,6 +606,11 @@ impl VerifiedHead {
             started: self.started,
             limit: self.limit,
             height: self.height,
+            epoch_slots_used: usage
+                .vetkd_epoch_used
+                .get(&state.epoch)
+                .copied()
+                .unwrap_or_default(),
             state,
             members,
             usage: usage.master.used,

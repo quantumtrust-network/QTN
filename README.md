@@ -21,6 +21,7 @@ For example, a deployment tool can encrypt a bootstrap secret for a domain befor
 | [Automate certificate issuance](docs/user-guide.md#4-acme-v2-certificate-automation) | Request X.509 certificates over ACME v2. Track A is restricted to TLS servers. Track B supports mutual TLS and agent identities. The issuance fee covers revocation, so revoking a certificate costs **0 Gas**. |
 | [Verify a Merkle Tree Certificate (MTC)](docs/merkle-tree-certificates.md) | Check an inclusion proof against a cosigned checkpoint or a previously trusted landmark. Export the evidence for offline verification. |
 | [Encrypt for an identity](docs/pq-vetkd.md) | Use the master public key to encrypt offline. PQ-vetKD controls who can obtain a decryption key for an account or verified identity. |
+| [PQ-vetKD research](docs/research/pq-vetkd/README.md) | Reproduce the conditional correctness bound, the 17-bit rounding experiment, master isolation tests and cache measurements. |
 | [Use consensus time and randomness](docs/trusted-time-and-randomness-beacon.md) | Timestamp a file digest, schedule public decryption at a UTC time or verify a randomness beacon. |
 | [Verify ledger state](docs/merkle-tree-blocks.md) | A light client checks a record against a finalized block. Merkle Tree Blocks (MTB) let it verify historical headers against a cached landmark. |
 

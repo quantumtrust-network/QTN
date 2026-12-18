@@ -155,6 +155,54 @@ pub fn lagrange_weights_at_mp12_slice(eval_xs: &[u32], target: u32) -> Result<Ve
     Ok(out)
 }
 
+// Public consecutive interpolation domains only. Denominators depend on
+// the domain, never on the post-opening challenge. Prefix/suffix products
+// avoid division at evaluation points, including the domain itself.
+struct FoldBasis<const N: usize>([u32; N]);
+
+impl<const N: usize> FoldBasis<N> {
+    fn new() -> Self {
+        Self(core::array::from_fn(|i| {
+            let den = (0..N)
+                .filter(|&j| i != j)
+                .fold(1, |v, j| mul_fast_mp12(v, sub_mp12(i as u32, j as u32)));
+            inv_mp12(den)
+        }))
+    }
+
+    fn at(&self, x: u32) -> [u32; N] {
+        let mut prefix = 1;
+        let mut weights = self.0;
+        for (j, w) in weights.iter_mut().enumerate() {
+            *w = mul_fast_mp12(*w, prefix);
+            prefix = mul_fast_mp12(prefix, sub_mp12(x, j as u32));
+        }
+        let mut suffix = 1;
+        for (j, w) in weights.iter_mut().enumerate().rev() {
+            *w = mul_fast_mp12(*w, suffix);
+            suffix = mul_fast_mp12(suffix, sub_mp12(x, j as u32));
+        }
+        weights
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn fold_basis_matches_generic_interpolation() {
+    fn compare<const N: usize>() {
+        let basis = FoldBasis::<N>::new();
+        let domain: Vec<_> = (0..N as u32).collect();
+        for x in (0..=FOLD_EVALS as u32).chain([113, 953_133, Q_MP12 - 1]) {
+            assert_eq!(
+                basis.at(x).as_slice(),
+                lagrange_weights_at_mp12_slice(&domain, x).unwrap()
+            );
+        }
+    }
+    compare::<FOLD_FAN_IN>();
+    compare::<FOLD_EVALS>();
+}
+
 /// Computes `x^exp mod Q_MP12`.
 #[inline]
 fn pow_mod_mp12(mut base: u32, mut exp: u64) -> u32 {
@@ -1312,12 +1360,18 @@ where
         let mut shared_y = tape_y;
         drop(tape_z);
 
-        // Precompute Lagrange interpolation weights from domain `0..32` to points `32..63`:
-        let domain: Vec<u32> = (0..FOLD_FAN_IN as u32).collect();
-        let mut ext_weights: Vec<Vec<u32>> = Vec::with_capacity(FOLD_EVALS - FOLD_FAN_IN);
-        for pt in FOLD_FAN_IN..FOLD_EVALS {
-            ext_weights.push(lagrange_weights_at_mp12_slice(&domain, pt as u32)?);
-        }
+        // All these tables contain only public constants.
+        static BASIS: std::sync::OnceLock<FoldBasis<FOLD_FAN_IN>> = std::sync::OnceLock::new();
+        static EXTENDED: std::sync::OnceLock<FoldBasis<FOLD_EVALS>> = std::sync::OnceLock::new();
+        static EXT_WEIGHTS: std::sync::OnceLock<Vec<[u32; FOLD_FAN_IN]>> =
+            std::sync::OnceLock::new();
+        let basis = BASIS.get_or_init(FoldBasis::new);
+        let extended = EXTENDED.get_or_init(FoldBasis::new);
+        let ext_weights = EXT_WEIGHTS.get_or_init(|| {
+            (FOLD_FAN_IN..FOLD_EVALS)
+                .map(|x| basis.at(x as u32))
+                .collect()
+        });
 
         // Open the initial target inner-product shares `t_lanes` (masked by `sum bz[0..32]`, 0 leakage!):
         deg_checks.extend_from_slice(&t_lanes);
@@ -1332,18 +1386,23 @@ where
             let blocks = cur_len.div_ceil(FOLD_FAN_IN);
             // Compute local degree-`2f` shares of `H_lane(u)` for `u = 0..63` across all seven lanes:
             let mut h_2f_local = vec![0u32; MP12_ACTIVE_CHECK_LANES * FOLD_EVALS];
-            for lane in 0..MP12_ACTIVE_CHECK_LANES {
-                let a = &a_lanes[lane];
-                let b = &b_lanes[lane];
-                let h_slice = &mut h_2f_local[lane * FOLD_EVALS..(lane + 1) * FOLD_EVALS];
-                for blk in 0..blocks {
-                    let base = blk * FOLD_FAN_IN;
+            for blk in 0..blocks {
+                let base = blk * FOLD_FAN_IN;
+                // In the first fold, the right input of every non-blinding
+                // block is identical across lanes. Interpolate it once per
+                // block, retaining neither a full expanded tape nor secrets.
+                let shared = fold_step == 0 && blk != 0;
+                let mut evaluations = Zeroizing::new([0u32; FOLD_EVALS - FOLD_FAN_IN]);
+                for lane in 0..MP12_ACTIVE_CHECK_LANES {
+                    let a = &a_lanes[lane];
+                    let b = &b_lanes[lane];
+                    let h_slice = &mut h_2f_local[lane * FOLD_EVALS..(lane + 1) * FOLD_EVALS];
                     let mut fa = [0u32; FOLD_FAN_IN];
                     let mut gb = [0u32; FOLD_FAN_IN];
                     for u in 0..FOLD_FAN_IN {
                         if base + u < cur_len {
                             fa[u] = a[base + u];
-                            gb[u] = if fold_step == 0 && base != 0 {
+                            gb[u] = if shared {
                                 shared_y[base + u - FOLD_FAN_IN]
                             } else {
                                 b[base + u]
@@ -1367,7 +1426,10 @@ where
                             acc
                         };
                         let f_eval = dot(&fa);
-                        let g_eval = dot(&gb);
+                        if !shared || lane == 0 {
+                            evaluations[e_idx] = dot(&gb);
+                        }
+                        let g_eval = evaluations[e_idx];
                         let pt = FOLD_FAN_IN + e_idx;
                         h_slice[pt] = add_mp12(h_slice[pt], mul_fast_mp12(f_eval, g_eval));
                     }
@@ -1376,7 +1438,7 @@ where
 
             let (h_opened, f_coin) = self.open_blinded_products(&h_2f_local, fold_step)?;
 
-            // Verify `sum_{u=0..16} H_lane(u) == pub_targets[lane]` for every lane!
+            // Verify `sum_{u=0..32} H_lane(u) == pub_targets[lane]` for every lane!
             for lane in 0..MP12_ACTIVE_CHECK_LANES {
                 let h_slice = &h_opened[lane * FOLD_EVALS..(lane + 1) * FOLD_EVALS];
                 let mut sum_u = 0u32;
@@ -1395,12 +1457,11 @@ where
             // simultaneously.
 
             let mut f_rng = ChaCha20Rng::from_seed(f_coin);
-            let extended_domain: Vec<u32> = (0..FOLD_EVALS as u32).collect();
 
             for lane in 0..MP12_ACTIVE_CHECK_LANES {
                 let r_fold = f_rng.random_range((FOLD_EVALS as u32)..Q_MP12);
-                let weights = lagrange_weights_at_mp12_slice(&domain, r_fold)?;
-                let extended_weights = lagrange_weights_at_mp12_slice(&extended_domain, r_fold)?;
+                let weights = basis.at(r_fold);
+                let extended_weights = extended.at(r_fold);
                 let h_slice = &h_opened[lane * FOLD_EVALS..(lane + 1) * FOLD_EVALS];
                 let mut new_t = 0u32;
                 for u in 0..FOLD_EVALS {

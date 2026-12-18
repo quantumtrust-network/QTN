@@ -251,4 +251,4 @@ curl -s http://127.0.0.1:18880/chain/validators > /tmp/validators.json
 | `crates/qtn-node/src/consensus_node.rs` / `gateway_edge.rs` | `CH_MEMPOOL_BATCH` 主备静默去重微批、`CompactProposal` 异步补拉组装、后台 `PrebuiltNextProposal` 预构建、`CH_LANDMARK_WOTS` STARK 聚合与网关 `UpstreamKeepAlivePool` 双路投递 |
 
 > [!NOTE]
-> **主网前诚实安全声明**：当前仓库处于活跃公开测试网前原型阶段（公开测试网启动时内部线协议、存储与金库格式版本号将统一重置为 `1`）。双层非对称 `FinalityAggregateAir` 的 58 查询 Proven Johnson-Bound 参数可通过 `python3 -B scripts/verify_lattice_security.py` 独立复现核验，但整套协议电路、存储引擎与验证者密钥托管尚未完成外部独立第三方密码学审计，亦未声明生产级 FIPS 140-3 Level 3 HSM 托管或 WebTrust / CCADB 根计划审计签字。
+> **主网前诚实安全声明**：当前仓库处于活跃公开测试网前原型阶段（公开测试网启动时内部线协议、存储与密钥库格式版本号将统一重置为 `1`）。双层非对称 `FinalityAggregateAir` 的 58 查询 Proven Johnson-Bound 参数可通过 `python3 -B scripts/verify_lattice_security.py` 独立复现核验，但整套协议电路、存储引擎与验证者密钥托管尚未完成外部独立第三方密码学审计，亦未声明生产级 FIPS 140-3 Level 3 HSM 托管或 WebTrust / CCADB 根计划审计签字。

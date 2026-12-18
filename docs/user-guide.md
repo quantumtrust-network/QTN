@@ -8,6 +8,8 @@
 
 ---
 
+**PQ-vetKD options**  Use a pinned MPK file and chain ID. Pass `--envelope` on both `vetkd encrypt` and `vetkd decrypt` for explicit-key CBOR. Encryption requires a typed scope. Only `--public-pulse` opts in to rounding a UTC lock up to 600 seconds. For UTC files, use `timelock-encrypt` with `--envelope` or `--master-key-id <64hex>`. `timelock-decrypt` detects the format. Envelopes require a pinned local `--mpk`. See [availability](pq-vetkd.md).
+
 ## Contents
 
 1. [5-Minute Quickstart](#1-5-minute-quickstart)

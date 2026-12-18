@@ -294,6 +294,83 @@ def run_cli(*args):
     return proc.stdout.strip()
 
 
+def check_timelock_envelope(tmp, mpk, chain, key_id, unlock, plain, expected, sk, public_json, legacy):
+    ct = os.path.join(tmp, "timelock.envelope")
+    out = os.path.join(tmp, "timelock.output")
+    common = ["--mpk", mpk, "--chain-id", chain]
+    enc = json.loads(run_cli("vetkd", "timelock-encrypt", *common, "--master-key-id", key_id,
+                             "--unlock-utc", str(unlock), "--in", plain, "--out", ct))
+    assert enc["masterKeyId"] == key_id and enc["suite"] == 1
+    with open(ct, "rb") as stream:
+        raw = stream.read()
+    assert raw.startswith(bytes.fromhex("a90118510201"))
+    dec = json.loads(run_cli("vetkd", "timelock-decrypt", *common, "--in", ct, "--key", sk,
+                             "--out", out, "--url", "http://127.0.0.1:1"))
+    assert dec["masterKeyId"] == key_id
+    with open(out, "rb") as stream:
+        assert stream.read() == expected
+
+    legacy_json = os.path.join(tmp, "timelock-legacy.json")
+    run_cli("vetkd", "timelock-encrypt", *common, "--unlock-utc", str(unlock),
+            "--in", plain, "--out", legacy_json)
+    run_cli("vetkd", "timelock-decrypt", *common, "--in", legacy_json,
+            "--key", sk, "--out", out)
+    with open(out, "rb") as stream:
+        assert stream.read() == expected
+
+    rejected = os.path.join(tmp, "rejected.bin")
+    for pin in ("00" * 32, "abc"):
+        r = subprocess.run([QTN_CLI_BIN, "vetkd", "timelock-encrypt", *common,
+                            "--unlock-utc", str(unlock), "--master-key-id", pin,
+                            "--in", plain, "--out", rejected], capture_output=True, timeout=30)
+        assert r.returncode != 0 and not os.path.exists(rejected)
+
+    # The live gateway also permits an unqualified K0 read. Serve its actual
+    # archived bytes on a strict path to catch a missing or wrong query.
+    paths = []
+
+    class Archive(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            paths.append(self.path)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(public_json)))
+            self.end_headers()
+            self.wfile.write(public_json)
+
+        def log_message(self, fmt, *args):
+            pass
+
+    with http.server.HTTPServer(("127.0.0.1", 0), Archive) as archive:
+        worker = threading.Thread(target=archive.serve_forever, daemon=True)
+        worker.start()
+        try:
+            url = f"http://127.0.0.1:{archive.server_port}"
+            run_cli("vetkd", "timelock-decrypt", *common, "--in", ct, "--out", out, "--url", url)
+            assert paths == [f"/chain/timelock/utc/{unlock}?key_id={key_id}"], paths
+            with open(out, "rb") as stream:
+                assert stream.read() == expected
+            malformed = os.path.join(tmp, "bad-suite.ct")
+            with open(malformed, "wb") as stream:
+                stream.write(raw[:5] + b"\x02" + raw[6:])
+            for name, opts in [
+                (ct, [*common, "--master-key-id", "00" * 32]),
+                (ct, ["--mpk", mpk, "--chain-id", "foreign"]),
+                (ct, [*common, "--unlock-utc", str(unlock + 1)]),
+                (ct, []),
+                (malformed, common),
+                (legacy, [*common, "--envelope"]),
+            ]:
+                r = subprocess.run([QTN_CLI_BIN, "vetkd", "timelock-decrypt", *opts,
+                                    "--url", url, "--in", name, "--out", rejected],
+                                   capture_output=True, timeout=30)
+                assert r.returncode != 0 and not os.path.exists(rejected), (name, opts)
+            assert len(paths) == 1, paths
+        finally:
+            archive.shutdown()
+            worker.join()
+
+
 SERVER_LOG_PATH = None
 
 
@@ -1055,6 +1132,34 @@ def main():
             )
         )
         assert tl_ext["publicTransportKey"] is True and 29_568 <= tl_ext["skIdCborBytes"] < 30_000
+        # K0 is explicitly selected even when an immutable archive hit already exists.
+        vetkd_directory = json.loads(http_req("GET", f"{BASE_URL}/pki/vetkd/keys")[2])
+        key_id = vetkd_directory["legacyMasterKeyId"]
+        detail = json.loads(http_req("GET", f"{BASE_URL}/pki/vetkd/keys/{key_id}")[2])
+        assert detail["kind"] == "inclusion" and detail["mpkCborHex"]
+        assert http_req("GET", f"{BASE_URL}/pki/vetkd/keys/{'00' * 32}")[0] == 404
+        assert http_req("GET", f"{BASE_URL}/chain/timelock/utc/{unlock_utc}?key_id={'00' * 32}")[0] == 404
+        assert http_req("GET", f"{BASE_URL}/chain/timelock/utc/{unlock_utc}?key_id={key_id}")[0] == 200
+        verified_path = os.path.join(cli_tmp, "verified.cbor")
+        verified = json.loads(run_cli("vetkd", "verify-key", "--url", BASE_URL,
+                                      "--chain-id", vetkd_directory["block"]["chainId"],
+                                      "--min-height", str(vetkd_directory["block"]["height"]),
+                                      "--key-id", key_id, "--consensus-pk-digest", pk_digest,
+                                      "--out", verified_path))
+        assert verified["masterKeyId"] == key_id
+        typed_path = os.path.join(cli_tmp, "typed.cbor")
+        enc = json.loads(run_cli("vetkd", "encrypt", "--mpk", verified_path, "--envelope",
+                                 "--scope-timelock-utc", str(unlock_utc), "--suffix", "public",
+                                 "--message", "bound", "--out", typed_path))
+        assert enc["masterKeyId"] == key_id and enc["suite"] == 1
+        dec = json.loads(run_cli("vetkd", "decrypt", "--mpk", verified_path, "--envelope",
+                                 "--sk-id", tl_sk_path, "--ct", typed_path))
+        assert dec["plaintextUtf8"] == "bound"
+        pulse = json.loads(run_cli("vetkd", "timelock-encrypt", "--mpk", mpk_pin_path, "--envelope",
+                                   "--unlock-utc", "1893455701", "--public-pulse",
+                                   "--message", "future", "--out", os.path.join(cli_tmp, "pulse.cbor")))
+        assert (pulse["unlockUnixSecs"], pulse["alignmentDelaySecs"]) == (1893456000, 299)
+        assert pulse["masterKeyId"] == key_id
         tl_pub_code, tl_pub_hdrs, tl_pub_body = http_req("GET", f"{BASE_URL}/chain/timelock/utc/{unlock_utc}")
         assert tl_pub_code == 200 and "max-age=60" in get_header_ci(tl_pub_hdrs, "Cache-Control")
         assert "Accept" in get_header_ci(tl_pub_hdrs, "Vary")
@@ -1076,6 +1181,9 @@ def main():
         )
         assert tl_dec["status"] == "timelock_decrypted_offline"
         assert open(tl_dec_path, "rb").read() == tl_plain_bytes
+        check_timelock_envelope(cli_tmp, verified_path, vetkd_directory["block"]["chainId"],
+                                key_id, unlock_utc, tl_plain_path, tl_plain_bytes, tl_sk_path,
+                                tl_pub_body, tl_ct_path)
 
         tsa_doc_path = os.path.join(cli_tmp, "tsa_contract.bin")
         tsa_tok_path = os.path.join(cli_tmp, "tsa_token.json")

@@ -175,7 +175,7 @@ qtn-cli mtc-verify --cert issued.pem --ca /tmp/track_a_ca.pem \
 
 ## 7. 当前原型边界与主网入根前置条件
 
-QuantumTrust 清晰区分“仓库内已交付的协议代码能力”与“进入公网主流浏览器根库所需的外部生态合规门禁”（当前项目处于活跃开发阶段，线上协议、存储 Schema 与签名金库等内部版本号将在公开测试网启动时统一重置为 `1`）：
+QuantumTrust 清晰区分“仓库内已交付的协议代码能力”与“进入公网主流浏览器根库所需的外部生态合规门禁”（当前项目处于活跃开发阶段，线上协议、存储 Schema 与签名密钥库等内部版本号将在公开测试网启动时统一重置为 `1`）：
 
 1. **跨机构独立第三方镜像共签运营**：在本地开发网与单机模拟器中，镜像共签密钥由本地进程模拟以便跑通端到端测试；在公开测试网与主网上，Track A 的 Mirror Cosigners 必须由**法律实体、机房网络与运维权限完全独立的外部第三方机构**运营，先独立拉取瓦片验证追加一致性证明后再签署 `"subtree/v1\n\0"`。
 2. **主流浏览器 TLS `trust_anchors` 握手互通联调**：随着 Chromium、BoringSSL 与 Rustls 对 `draft-ietf-plants-merkle-tree-certs` 及 `draft-ietf-tls-trust-anchor-ids` 标准草案的持续跟进，与上游浏览器真实 TLS 握手的跨实现互通测试将持续推进。

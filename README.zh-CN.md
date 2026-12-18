@@ -21,6 +21,7 @@
 | [自动签发证书](docs/user-guide.zh-CN.md#4-acme-v2-证书自动化指南) | 通过 ACME v2 申请 X.509 证书。Track A 仅用于 TLS 服务端，Track B 支持双向 TLS 和智能体身份。签发费已包含吊销费用，吊销时收取 **0 Gas**。 |
 | [验证默克尔树证书（MTC）](docs/merkle-tree-certificates.zh-CN.md) | 根据多方共签的检查点或已信任的地标（Landmark），验证证书是否收录在日志中。验证材料可导出，供离线核验。 |
 | [按身份加密](docs/pq-vetkd.zh-CN.md) | 发送方使用主公钥离线加密。PQ-vetKD 根据账户或已验证身份，确定谁有权提取解密密钥。 |
+| [PQ-vetKD 密码工程研究](docs/research/pq-vetkd/paper.zh-CN.md) | 复算解密正确性界、17 位舍入反例、跨主钥隔离和热缓存开销。 |
 | [使用可信时间与随机数](docs/trusted-time-and-randomness-beacon.zh-CN.md) | 为文件摘要加盖时间戳，指定允许公开解密的 UTC 时间，或核验随机信标。 |
 | [核验账本状态](docs/merkle-tree-blocks.zh-CN.md) | 轻客户端可以对照已终局的区块核验记录。借助默克尔树区块（MTB），客户端还能根据缓存的地标验证历史区块头。 |
 
@@ -64,7 +65,7 @@ curl -fsS http://127.0.0.1:18880/chain/status -o "$demo/devnet.json"
 
 运营方质押 QTN 以维护网络安全。用户销毁 QTN 铸造 Gas，用于支付服务费用。Gas 只能转让一次，无法兑换回 QTN。
 
-准备部署时，先阅读[多节点架构](docs/multi-node-architecture-rfc.zh-CN.md)和[签名进程配置](docs/threshold-protocol-21.zh-CN.md#issuer-driver)。遇到不兼容的开发版本时，请使用全新的存储分区。每个金库必须与自己的日志配套使用。委员会须通过自测，待链上最终确认结果后才能处理请求。完整的跨主机验收尚未完成。
+准备部署时，先阅读[多节点架构](docs/multi-node-architecture-rfc.zh-CN.md)和[签名进程配置](docs/threshold-protocol-21.zh-CN.md#issuer-driver)。遇到不兼容的开发版本时，请使用全新的存储分区。每个密钥库必须与自己的日志配套使用。委员会须通过自测，待链上最终确认结果后才能处理请求。完整的跨主机验收尚未完成。
 
 ## 仓库导航
 

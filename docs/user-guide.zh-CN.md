@@ -4,9 +4,11 @@
 
 > **开发原型与安全边界提示**
 > 本仓库同时提供**单机持久化 ACME 联调模拟器**（`qtn-core --serve --dev-single-host-direct-sign --dev`）与**多进程 Commonware BFT 及门限节点栈**（`qtn-validator`、`qtn-signer`、`qtn-gateway`），配套零外部运行时依赖的 `qtn-cli` 工具，完整覆盖统一 16 字节 `AccountId`、ACME v2（`ML-DSA-65` + `ES256`）、双轨 IETF PLANTS 默克尔树证书（`MTC`）、Track B `PQ-ICCSA` / `mTLS`、Module-MP12 真正离线 `PQ-vetKD` 以及轻客户端状态证明。
-> **当前处于未经外部审计的开发原型阶段，严禁用于生产 TLS 信任锚或托管真实资金。** 在单机模拟器模式下，所有开发密钥由 `genesis_seed` 确定性派生；内部协议/存储/金库格式号在开发阶段会持续迭代，并将在公开测试网启动时统一重置为 `1`。详见 [§7.3 三级成熟度分层与主网路线图](#73-三级成熟度分层与主网路线图)。
+> **当前处于未经外部审计的开发原型阶段，严禁用于生产 TLS 信任锚或托管真实资金。** 在单机模拟器模式下，所有开发密钥由 `genesis_seed` 确定性派生；内部协议/存储/密钥库格式号在开发阶段会持续迭代，并将在公开测试网启动时统一重置为 `1`。详见 [§7.3 三级成熟度分层与主网路线图](#73-三级成熟度分层与主网路线图)。
 
 ---
+
+**PQ-vetKD 选项**　使用已固定的主公钥文件和链 ID。为 `vetkd encrypt` 和 `vetkd decrypt` 同时指定 `--envelope` 可启用带主钥标识的 CBOR 格式。加密须指定结构化作用域。时间锁只有显式选择 `--public-pulse` 才会向上对齐到 600 秒。对 UTC 文件，`timelock-encrypt` 支持 `--envelope` 或 `--master-key-id <64个十六进制字符>`。`timelock-decrypt` 自动识别格式。新信封必须使用已固定的本地 `--mpk`。参见[使用范围](pq-vetkd.zh-CN.md)。
 
 ## 目录
 
@@ -53,7 +55,7 @@ python3 -B scripts/e2e_acme_client.py
 编译完成后将产出 5 个独立可执行文件：
 - `./target/release/qtn-core` — 单机 PoS-BFT 模拟器、ACME v2 / C2SP MTC 网关、Chain RPC 与本地隔离副本集群
 - `./target/release/qtn-validator` — 多主机 Commonware `simplex` L1 BFT 验证者节点（搭载四支柱 `QtnStorageEngine`）
-- `./target/release/qtn-signer` — 独立隔离 L2 门限 `ML-DSA-65` 与 `PQ-vetKD` 签名节点（`--init-vault`、`--ceremony`、`--endorse-genesis`、`--worker`）。升级时需重新配置旧开发版金库和状态快照，切勿将旧 WAL 搬到新金库。
+- `./target/release/qtn-signer` — 独立隔离 L2 门限 `ML-DSA-65` 与 `PQ-vetKD` 签名节点（`--init-vault`、`--ceremony`、`--endorse-genesis`、`--worker`）。升级时需重新配置旧开发版密钥库和状态快照，切勿将旧 WAL 搬到新密钥库。
 - `./target/release/qtn-gateway` — 无状态水平扩展 HTTP / RPC / C2SP 静态瓦片边缘代理
 - `./target/release/qtn-cli` — 零外部运行时依赖的用户与开发者命令行工具（严格零 `commonware-*` 依赖）
 
@@ -173,7 +175,7 @@ QuantumTrust 已移除 PoW 挖矿能耗损耗，采用 **E-RoT（均衡信任根
 
 ### 3.1 `qtn-core --serve` 参数一览
 
-单机模拟器强制要求**同时**传入 `--dev-single-host-direct-sign` 与 `--dev`（`X-02`，确认单机 Root/ICA 与 `PQ-vetKD` 测试密钥均由本地 `genesis_seed` 派生）。首次运行请使用空目录。[多进程说明](threshold-protocol-21.zh-CN.md) 包含 `--genesis`、签名者状态（`Argon2id` 金库通过 `0600` 权限 `--passphrase-file` 解锁）和异步订单的提交与查询方式。 仅环回联署测试网可用 `--dev --genesis <file>` 配置 4–63 个验证者。公开网络仍需 64 人。vetKD 订单失败时从可退的 50 Gas 中减去每次终局授权消耗的 10 Gas。先核对本地方案再运行 `--ceremony`，核实创世摘要后才执行 `--endorse-genesis`。`--worker` 仅供可信本地调度器使用。确认目标密钥槽通过自测后再提交业务。空闲持份进程通过本地 `Sweep` 作业回收已过期的分配。
+单机模拟器强制要求**同时**传入 `--dev-single-host-direct-sign` 与 `--dev`（`X-02`，确认单机 Root/ICA 与 `PQ-vetKD` 测试密钥均由本地 `genesis_seed` 派生）。首次运行请使用空目录。[多进程说明](threshold-protocol-21.zh-CN.md) 包含 `--genesis`、签名者状态（`Argon2id` 密钥库通过 `0600` 权限 `--passphrase-file` 解锁）和异步订单的提交与查询方式。 仅环回联署测试网可用 `--dev --genesis <file>` 配置 4–63 个验证者。公开网络仍需 64 人。vetKD 订单失败时从可退的 50 Gas 中减去每次终局授权消耗的 10 Gas。先核对本地方案再运行 `--ceremony`，核实创世摘要后才执行 `--endorse-genesis`。`--worker` 仅供可信本地调度器使用。确认目标密钥槽通过自测后再提交业务。空闲持份进程通过本地 `Sweep` 作业回收已过期的分配。
 
 默认即为**安全配置**：公网 DNS HTTP-01（含 SSRF 屏蔽）、CAA 校验、无水龙头、无欢迎赠送、无 EAB 密钥。
 
@@ -471,16 +473,16 @@ sleep 3
 ├── devnet_keys.cbor      # 权限 0600、原子写入；32B 创世种子 + 公开 CA/证明者元数据（严禁用于生产！）
 ├── state.cbor            # 原子写入（.tmp + fsync + rename）的 RFC 8949 规范 CBOR 全量快照（带格式头门禁校验）
 ├── vaults/
-│   ├── root/replica-*.cbor   # 独立隔离的 11-of-16 Root CA 副本金库（网关内存零私钥分片驻留）
-│   ├── ica/replica-*.cbor    # 独立隔离的 9-of-13 Issuing CA 副本金库与预签名槽分片
-│   └── mirrors/mirror-*.cbor # 独立隔离的外部 MtcMirrorCosignerDaemon 金库与已校验默克尔前沿
+│   ├── root/replica-*.cbor   # 独立隔离的 11-of-16 Root CA 副本密钥库（网关内存零私钥分片驻留）
+│   ├── ica/replica-*.cbor    # 独立隔离的 9-of-13 Issuing CA 副本密钥库与预签名槽分片
+│   └── mirrors/mirror-*.cbor # 独立隔离的外部 MtcMirrorCosignerDaemon 密钥库与已校验默克尔前沿
 └── wal/
     ├── replica-1.wal     # 每副本独立 fsync 追加墓碑日志（B:<bundle_id> / V:<vetkd_session>）
     ├── ...
     └── replica-13.wal
 ```
 
-- 重启时，节点先读取 `state.cbor`（启动时自动拒绝不兼容的存储格式头）并恢复双轨 IETF PLANTS 高度-8 瓦片日志与已签发检查点，校验 `ct_mmb_root`、凭证不变量与奖励池守恒；各 Root/ICA 副本及外部 Mirror Cosigner 各自加载独立隔离金库与 `wal/replica-*.wal`（`qtn-signer` 使用 128 字节 `fixed::Journal`），**严格拒绝任何已消耗的 `bundle_id` 或 `vetkd_session_id` 重放或覆盖**，随后从 `next_bundle_id` 起用 OS CSPRNG 自动补充新鲜预签名包。
+- 重启时，节点先读取 `state.cbor`（启动时自动拒绝不兼容的存储格式头）并恢复双轨 IETF PLANTS 高度-8 瓦片日志与已签发检查点，校验 `ct_mmb_root`、凭证不变量与奖励池守恒；各 Root/ICA 副本及外部 Mirror Cosigner 各自加载独立隔离密钥库与 `wal/replica-*.wal`（`qtn-signer` 使用 128 字节 `fixed::Journal`），**严格拒绝任何已消耗的 `bundle_id` 或 `vetkd_session_id` 重放或覆盖**，随后从 `next_bundle_id` 起用 OS CSPRNG 自动补充新鲜预签名包。
 - 内存与磁盘均有上限：单机模拟器保留最近 128 个完整区块、65,536 个区块摘要、65,536 个系统调用回执与 256 个共识签名，RPC nonce 防重放窗口为 `2^16`。
 - `qtn-cli` 当前内置轻量 HTTP 客户端仅支持明文 `http://`；生产反代 `https://` 下可使用 `curl` 或本地 TLS 隧道。
 
@@ -505,8 +507,8 @@ sleep 3
 ### 7.3 三级成熟度分层与主网路线图
 
 当前代码库明确区分以下**三级部署与安全成熟度边界**：
-1. **单机 ACME 模拟器（`qtn-core --serve --dev-single-host-direct-sign --dev`）**：强制要求 `--dev`，在单台开发机上通过按副本独立隔离的金库（`vaults/{root,ica,mirrors}/`，网关结构体零私钥驻留；全部测试密钥由 `genesis_seed` 确定性派生）及外部独立 HTTP `MtcMirrorCosignerDaemon` 运行 Root（`11-of-16`）、ICA（`9-of-13`）与 `PQ-vetKD`（`9-of-13`），用于本机快速 ACME / CLI 联调。
-2. **多进程分布式 BFT 与门限节点栈（`crates/qtn-node` + `crates/qtn-mpc` + `crates/qtn-zk`）**：通过 `X25519 + ML-KEM-768 + ML-DSA-65` 后量子混合加密传输独立运行 `qtn-validator`（Commonware `simplex` + 可归因 `ML-DSA-65` 投票 + 四支柱 `QtnStorageEngine`）、`qtn-signer`（`--ceremony` 无发牌方 MPC DKG / `--worker` RFC 9106 `Argon2id` `64 MiB` 加密金库配合 `0600` `--passphrase-file` + `128 B` `fixed::Journal` WAL + 乐观 `PQ-vetKD` 与争议按需触发 `VetKdExtractShareAir`）与无状态边缘代理 `qtn-gateway`。
+1. **单机 ACME 模拟器（`qtn-core --serve --dev-single-host-direct-sign --dev`）**：强制要求 `--dev`，在单台开发机上通过按副本独立隔离的密钥库（`vaults/{root,ica,mirrors}/`，网关结构体零私钥驻留；全部测试密钥由 `genesis_seed` 确定性派生）及外部独立 HTTP `MtcMirrorCosignerDaemon` 运行 Root（`11-of-16`）、ICA（`9-of-13`）与 `PQ-vetKD`（`9-of-13`），用于本机快速 ACME / CLI 联调。
+2. **多进程分布式 BFT 与门限节点栈（`crates/qtn-node` + `crates/qtn-mpc` + `crates/qtn-zk`）**：通过 `X25519 + ML-KEM-768 + ML-DSA-65` 后量子混合加密传输独立运行 `qtn-validator`（Commonware `simplex` + 可归因 `ML-DSA-65` 投票 + 四支柱 `QtnStorageEngine`）、`qtn-signer`（`--ceremony` 无发牌方 MPC DKG / `--worker` RFC 9106 `Argon2id` `64 MiB` 加密密钥库配合 `0600` `--passphrase-file` + `128 B` `fixed::Journal` WAL + 乐观 `PQ-vetKD` 与争议按需触发 `VetKdExtractShareAir`）与无状态边缘代理 `qtn-gateway`。
 3. **尚未完成的主网上线前置门槛（严禁宣称已完成生产认证）**：
    - **外部独立第三方密码学审计**：对可追责 `qtn-mpc` Profile P2 电路、Schur 补 Module-MP12 陷门 DKG/重分享及 `KoalaBear` 5 次扩域 Plonky3 AIR 进行正式第三方审计签字。
    - **认证 HSM、跨 ASN MPIC 与公共根库（Track A）**：集成 PKCS#11 / KMIP **FIPS 140-3 Level 3 HSM**、多视点（跨 ASN）DNS / HTTP / **CAA** 交叉核验（当前为单一解析器）、**`TLS-ALPN-01`** 与 WebTrust / ETSI / CCADB 年度审计。

@@ -6,6 +6,20 @@ This guide introduces **`PQ-vetKD`** (*Post-Quantum Verifiably Encrypted Thresho
 
 ---
 
+## Multi-master study and availability
+
+The [paper in Chinese](research/pq-vetkd/paper.zh-CN.md) and [reproduction package](research/pq-vetkd/README.md) document 1,024 failed seed decodings out of 1,024 paired trials with 17-bit rounding. The explicit-key envelope accepts only the exact 30-bit suite. Rust callers with independently authenticated publications can use `PinnedDirectory` for half-open intervals, historical keys and identity write-pointer changes. Within each purpose, generations increase and ranges may have gaps but cannot overlap. Uncovered coordinates return `MASTER_NOT_READY`. Use `verify_contiguous()` to check for internal gaps. The online directory presently certifies K₀ only. Issuance, automatic switching and cross-epoch batch resharing still need end-to-end validation.
+
+Pass `--envelope --mpk <file> --chain-id <chain>` to both `vetkd encrypt` and `vetkd decrypt` for typed, canonical CBOR. Specify a typed scope for encryption. Legacy ciphertexts retain their format. Explicit `timelock-encrypt --public-pulse` rounds up to 600 seconds. By default exact seconds are preserved. Public UTC `extract-key` uses the explicit K₀ deterministic reference. Private identities require client-controlled transport keys.
+
+For UTC files, `vetkd timelock-encrypt --envelope` writes canonical CBOR. The alternative `--master-key-id <64hex>` selects the same format and checks the ID against the local MPK. Pass an independently authenticated `--mpk` and the expected `--chain-id`. `timelock-decrypt` detects the envelope, checks the chain, master and UTC scope, then queries `/chain/timelock/utc/{secs}?key_id={K}` for the public identity. Supply `--key` for offline opening or a custom suffix. An explicit envelope flag or ID rejects legacy input. Without either flag, encryption still uses the legacy format and decryption also accepts legacy JSON and CBOR.
+
+Verify a standalone K₀ entry using an independently obtained chain ID, expected K₀, minimum trusted height and consensus key digest. The output is suitable for explicit envelopes.
+
+```sh
+qtn-cli vetkd verify-key --chain-id "$CHAIN" --key-id "$K0" --min-height "$HEIGHT" --consensus-pk-digest "$PIN" --out mpk.cbor
+```
+
 ## 1. The Developer's Key-Management Dilemma
 
 Suppose you are building an encrypted cloud vault, an autonomous AI agent secret store, a cross-device password manager, or a sealed-bid auction. Today you face an uncomfortable trade-off:
@@ -90,7 +104,7 @@ If signers simply returned their partial shares of $\mathbf{sk}_{\mathsf{id}}$ i
 QuantumTrust prevents this using **dense-ternary Ring-LWE transport blinding + optimistic algebraic verification**:
 
 1. **Ephemeral Dense-Ternary Ring-LWE Transport Key (`tpk`, `tsk`)**: Before requesting extraction, the client generates a fresh post-quantum transport keypair over the degree-2048 polynomial ring $\mathbb{Z}_Q[Y]/(Y^{2048}+1)$ with dense ternary secrets ($P(\pm 1) = 7/64$, `188.3-bit` classical / `170.9-bit` quantum Core-SVP, `> 539-bit` quantum ISD). Eight degree-256 polynomials pack cleanly into a single degree-2048 polynomial.
-2. **Active-Secure Oblivious `SampleG` & Optimistic Blinded Share (`0` Happy-Path STARKs)**: Each signer verifies that L1 finalized the authorization (`50 Gas` prepaid; failed attempts consume only `10 Gas` per finalized attempt and refund the remainder) and that `slot_id < capacity` in the on-chain perturbation pool (replenishable via `ReplenishVetKdPerturbationPool`). Signers then execute an active-secure **oblivious `SampleG`** protocol (`crates/qtn-core/src/mp12_mpc.rs`, `sample_g_draws = 1`, $\sigma_G = 150$, per-lane post-opening folding challenges, never revealing per-slot `SampleG` draws or trapdoor correlations), draw fresh per-slot random masking polynomials (so even public-`tpk` shares leak zero extra secret bits), and encrypt their partial lattice share directly under `tpk`. On the normal optimistic path, **zero STARK proofs are generated**; if a private-`tpk` delivery is challenged on-chain (`ChallengeDeliveredVetKd`), **`VetKdExtractShareAir`** (`crates/qtn-zk/src/vetkd_share.rs`, `112 columns × 4,096 rows` over 31-bit `KoalaBear`, **`58` FRI queries**, `131.70-bit` unconditional Proven Johnson-Bound / `134.12-bit` conjectured soundness, `<= 384 KiB` streamed envelope) verifies each signer's STARK against the witness-certified per-signer `output_digests` (slashing invalid or equivocated shares and refunding `paid_gas` to `received_gas`, while `FinalizeVetKdChallenge` upholds Protocol 21's non-slashing silence rule and requires an algebraic `VetKdInvalidDeliveryProof` before refunding unanswered challenges).
+2. **Active-Secure Oblivious `SampleG` & Optimistic Blinded Share (`0` Happy-Path STARKs)**: Each signer verifies that L1 finalized the authorization (`50 Gas` prepaid; failure costs 10 Gas per finalized attempt with a 5 Gas minimum under the new reservation policy) and that `slot_id < capacity` in the on-chain perturbation pool (replenishable via `ReplenishVetKdPerturbationPool`). Signers then execute an active-secure **oblivious `SampleG`** protocol (`crates/qtn-core/src/mp12_mpc.rs`, `sample_g_draws = 1`, $\sigma_G = 150$, per-lane post-opening folding challenges, never revealing per-slot `SampleG` draws or trapdoor correlations), draw fresh per-slot random masking polynomials (so even public-`tpk` shares leak zero extra secret bits), and encrypt their partial lattice share directly under `tpk`. On the normal optimistic path, **zero STARK proofs are generated**; if a private-`tpk` delivery is challenged on-chain (`ChallengeDeliveredVetKd`), **`VetKdExtractShareAir`** (`crates/qtn-zk/src/vetkd_share.rs`, `112 columns × 4,096 rows` over 31-bit `KoalaBear`, **`58` FRI queries**, `131.70-bit` unconditional Proven Johnson-Bound / `134.12-bit` conjectured soundness, `<= 384 KiB` streamed envelope) verifies each signer's STARK against the witness-certified per-signer `output_digests` (slashing invalid or equivocated shares and refunding `paid_gas` to `received_gas`, while `FinalizeVetKdChallenge` upholds Protocol 21's non-slashing silence rule and requires an algebraic `VetKdInvalidDeliveryProof` before refunding unanswered challenges).
 3. **Homomorphic Aggregation**: Because Ring-LWE ciphertexts are additively homomorphic modulo $Q$, the encrypted shares combine cleanly into one compact `AggregatedEncryptedVetKdShare` (`8` packed `u` polynomials + `84` packed `v` polynomials).
 
 For public beacons and UTC timelocks, the chain ID, canonical scope and identity determine the transport keypair. Nodes cache up to 64 public pairs and reuse their transformed polynomials. Randomly generated client transport keys stay outside this cache. Every recovered identity key still undergoes the full algebraic check.
@@ -113,7 +127,7 @@ Imagine encrypting a time-locked will or escrow archive today for a block height
 In QuantumTrust:
 
 - Committee resharing (`ReshareDealAir` and `ReshareAccAir`, supporting arbitrary dynamic `t-of-n` $\rightarrow$ `t'-of-n'` rosters and `NodeId > 20`) re-splits the secret trapdoor shares $R$ over $Q = 1{,}073{,}479{,}681$ while keeping **`MPK = (rho_A, B)` bit-for-bit identical**.
-- Each master key epoch enforces a conservative **`2^20` (`1,048,576`) extraction query cap** (`VETKD_MAX_QUERIES_PER_MASTER_KEY`) so lattice preimage samples remain safely within statistical security bounds.
+- Protocol 21 enforces **1,048,576 authorizations per master over its lifetime** (`threshold::MASTER_LIMIT`). Neither replenishment nor resharing resets usage. A policy cap alone does not establish the statistical security of repeated sampling.
 
 ---
 
@@ -134,7 +148,7 @@ The public `rho_a`, `b_packed` and `mpk_digest` stay fixed. Extraction uses the 
 | **Lattice Security (Core-SVP)** | `148.0b` / `134.4b` MPK & FO-IBE · `188.3b` / `170.9b` dense `tpk` | Master public key, FO-IBE ciphertext & dense ternary `RLWE-2048` transport blinding |
 | **Offline Sender Encryption** | **~30 µs** (`ValidatedMpk`) / ~131 µs (cold) | `40,592 B + plaintext length` (`80 B`/msg via `VetKdSymmetricRatchet`) · `0 Gas` · `0 RPC` · `0` client STARK (sender-side only; online extraction adds MPC + L1 finality latency) |
 | **Dispute Proof (`VetKdExtractShareAir`)** | `112 cols × 4,096 rows` (`KoalaBear` deg-5, `58` FRI queries) | `0` STARKs on optimistic happy path; **`131.70-bit` Proven Johnson-Bound** (`134.12-bit` conjectured) on dispute |
-| **Extraction Cost & Query Cap** | `50 Gas` (`10 Gas` per finalized failed attempt) | `2^20` extractions per master key; unlimited offline decrypts thereafter (**~34 µs**) |
+| **Extraction and usage** | 50 Gas prepaid. Failed orders under the new policy cost at least 5 Gas. | Each master permits up to 2²⁰ authorizations. Local decryption consumes none. |
 
 ### 9-of-13 extraction benchmark
 
@@ -202,7 +216,7 @@ cargo run --release -p qtn-cli -- vetkd timelock-encrypt \
   --chain-id qtn-sovereign-devnet-5 \
   --unlock-utc "$UNLOCK_UTC" \
   --message "Embargoed post-quantum advisory!" \
-  --out /tmp/timelock_ct.json
+  --envelope --out /tmp/timelock_ct.cbor
 sleep 3
 cargo run --release -p qtn-cli -- vetkd extract-key \
   --key /tmp/alice.json \
@@ -212,7 +226,7 @@ cargo run --release -p qtn-cli -- vetkd extract-key \
   --out /tmp/timelock_sk.cbor
 cargo run --release -p qtn-cli -- vetkd timelock-decrypt \
   --mpk /tmp/mpk.json \
-  --ct /tmp/timelock_ct.json
+  --chain-id qtn-sovereign-devnet-5 --ct /tmp/timelock_ct.cbor
 ```
 
 ### Codebase Map

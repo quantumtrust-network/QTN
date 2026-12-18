@@ -181,7 +181,7 @@ CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo run --locked --profile ci -p qtn-cl
 | :--- | :--- |
 | [`crates/qtn-mpc/`](../crates/qtn-mpc/) | Pure-Rust threshold `ML-DSA-65` MPC engine: hardware `GF(2^128)` SPDZ MACs, `1-RTT` PQ AEAD transport, dealerless DKG, 16-slot offline preprocessing, and private FIPS 204 bound checking |
 | [`crates/qtn-zk/`](../crates/qtn-zk/) | Plonky3 `KoalaBear` STARK circuits: `MlDsaKoalaAir` (`DkgBind`, `NonceBind`, `SignAndShare`), `ReshareDealAir`, `ReshareAccAir`, `SignDisputeAir`, and `PairSeedDeriveAir` |
-| [`crates/qtn-node/src/signer_vault.rs`](../crates/qtn-node/src/signer_vault.rs) | Encrypted ping-pong `QTNVLT21` vault and `128-byte` `fixed::Journal` `fsync` WAL tombstones |
+| [`crates/qtn-node/src/signer_vault.rs`](../crates/qtn-node/src/signer_vault.rs) | Encrypted ping-pong vault and `128-byte` `fixed::Journal` `fsync` WAL tombstones |
 | [`crates/qtn-node/src/signer_worker.rs`](../crates/qtn-node/src/signer_worker.rs) | Isolated `qtn-signer` worker enforcing consensus finality, `dACME`, `CAA`, and full `TBS` verification before releasing shares |
 | [`crates/qtn-core/src/threshold.rs`](../crates/qtn-core/src/threshold.rs) | On-chain `CommitteeEpochState`, rotation state machine, `ExcludeSilent` roster rules, and attributable slashing verifiers |
 

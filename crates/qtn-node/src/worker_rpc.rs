@@ -1618,17 +1618,8 @@ impl WorkerNetwork {
             member.kem_ek = k.clone();
         }
         let (scope, key) = v.local_identity(chain, key_id, &target, &member)?;
-        v.checkpoint(height, digest, usage.master.used, scope)
+        v.checkpoint_accounting(height, digest, usage, scope)
             .await?;
-        v.observe_slot_usage(
-            target.epoch,
-            height,
-            usage
-                .vetkd_epoch_used
-                .get(&target.epoch)
-                .copied()
-                .unwrap_or_default(),
-        )?;
         // These are competing public proposals. Only a finalized
         // authorization can consume a session or release a share.
         head.still_fresh()?;
@@ -1719,7 +1710,7 @@ impl WorkerNetwork {
         let (scope, key) =
             v.local_identity(&self.genesis.chain_id, e.context.key_id, &target, &m)?;
         head.still_fresh()?;
-        v.checkpoint(h, d, usage.master.used, scope).await?;
+        v.checkpoint_accounting(h, d, usage, scope).await?;
         if let Some(s) = &e.signing {
             if s.manifest.holders.contains(&node) {
                 v.close_bundle(
@@ -1897,7 +1888,7 @@ impl WorkerNetwork {
                             binding
                         };
                         head.still_fresh()?;
-                        v.checkpoint(height, digest, g.threshold_accounting.master.used, scope)
+                        v.checkpoint_accounting(height, digest, &g.threshold_accounting, scope)
                             .await?;
                         if let Some(local) = &v.data.offline {
                             let issuer = (v.data.key_slot.tag_byte(), local.key_id, v.data.epoch);

@@ -436,8 +436,8 @@ fn channel_open_degree_checked<C: TrapdoorMpcChannel>(
 fn channel_coin_toss<C: TrapdoorMpcChannel>(ch: &mut C, label: &[u8]) -> Result<[u8; 32], String> {
     let ids = ch.member_ids().to_vec();
     let my_id = ch.local_id();
-    let mut my_seed = [0u8; 32];
-    ch.rng_mut().fill(&mut my_seed);
+    let mut my_seed = Zeroizing::new([0u8; 32]);
+    ch.rng_mut().fill(&mut *my_seed);
 
     let commit_of = |peer: NodeId, s: &[u8]| -> [u8; 32] {
         let mut h = Sha3_256::new();
@@ -447,10 +447,13 @@ fn channel_coin_toss<C: TrapdoorMpcChannel>(ch: &mut C, label: &[u8]) -> Result<
         h.update(s);
         h.finalize().into()
     };
-    let my_com = commit_of(my_id, &my_seed);
+    let my_com = commit_of(my_id, &*my_seed);
     let coms = ch.broadcast_public(1, &my_com)?;
-    let revs = ch.broadcast_public(2, &my_seed)?;
+    let revs = ch.broadcast_public(2, &*my_seed)?;
     my_seed.zeroize();
+    if coms.len() != ids.len() || revs.len() != ids.len() {
+        return Err("INCOMPLETE_VETKD_COIN_ROSTER".into());
+    }
 
     let mut h_out = Sha3_256::new();
     h_out.update(b"QTN-VETKD-MP12-COIN-OUT-V3|");
@@ -1917,6 +1920,42 @@ pub fn run_participant_mp12_trapdoor_dkg<C: TrapdoorMpcChannel>(
     pool_slots: usize,
     prf_book: PairwisePrfBook,
 ) -> Result<DistributedMp12EpochMemberOut, String> {
+    participant_dkg(ch, epoch, threshold, pool_slots, prf_book, None)
+}
+
+/// Independent dealerless DKG under a genesis-pinned matrix. The caller must
+/// authenticate the plan, use fresh private randomness and a fresh channel
+/// instance. The broadcast fixes the complete plan before any private draw.
+pub fn run_participant_mp12_trapdoor_dkg_for_plan<C: TrapdoorMpcChannel>(
+    ch: &mut C,
+    epoch: u64,
+    threshold: usize,
+    pool_slots: usize,
+    prf_book: PairwisePrfBook,
+    plan_id: [u8; 32],
+    genesis: &qtn_core::pq_vetkd::ValidatedVetKdMpk,
+) -> Result<DistributedMp12EpochMemberOut, String> {
+    if plan_id == [0; 32] || epoch == 0 {
+        return Err("INVALID_VETKD_PLAN".into());
+    }
+    participant_dkg(
+        ch,
+        epoch,
+        threshold,
+        pool_slots,
+        prf_book,
+        Some((plan_id, *genesis.raw_mpk().rho_a)),
+    )
+}
+
+fn participant_dkg<C: TrapdoorMpcChannel>(
+    ch: &mut C,
+    epoch: u64,
+    threshold: usize,
+    pool_slots: usize,
+    prf_book: PairwisePrfBook,
+    plan: Option<([u8; 32], [u8; 32])>,
+) -> Result<DistributedMp12EpochMemberOut, String> {
     let ids = ch.member_ids().to_vec();
     let n = ids.len();
     if threshold < 2 || threshold > n {
@@ -1925,7 +1964,36 @@ pub fn run_participant_mp12_trapdoor_dkg<C: TrapdoorMpcChannel>(
     let deg = threshold - 1;
     let f_priv = (n - threshold).min((n - 1) / 2);
 
-    let rho_a = channel_coin_toss(ch, b"rho_a")?;
+    let rho_a = if let Some((plan_id, rho)) = plan {
+        if n > 31
+            || threshold > MAX_VETKD_THRESHOLD
+            || !ids.contains(&ch.local_id())
+            || ids.windows(2).any(|w| w[0] >= w[1])
+            || pool_slots == 0
+            || pool_slots > qtn_core::threshold::MASTER_LIMIT as usize
+        {
+            return Err("INVALID_VETKD_PLAN".into());
+        }
+        lagrange_mp12_at_zero(&ids)?;
+        let digest = qtn_zk::threshold::hash(
+            "VetKdDkgPlan",
+            &(
+                ByteArray::new(plan_id),
+                ByteArray::new(rho),
+                epoch,
+                threshold as u64,
+                pool_slots as u64,
+                &ids,
+            ),
+        )?;
+        let peers = ch.broadcast_public(37, &digest)?;
+        if peers.len() != n || peers.iter().any(|v| v.as_slice() != digest) {
+            return Err("VETKD_DKG_PLAN_MISMATCH".into());
+        }
+        rho
+    } else {
+        channel_coin_toss(ch, b"rho_a")?
+    };
     let pub_mats = expand_mp12_public_matrices(&rho_a);
 
     let r_total = VETKD_M0_MP12 * VETKD_M1_MP12 * MP12_N;
@@ -2454,6 +2522,87 @@ mod tests {
             );
         }
         out
+    }
+
+    #[test]
+    fn pinned_plan_three_of_five_agrees_and_recovers() {
+        use qtn_core::pq_vetkd::{run_pq_vetkd_dkg_with_ids, ValidatedVetKdMpk};
+        let mut rng = ChaCha20Rng::seed_from_u64(0x51544e);
+        let ids = [1, 2, 3, 4, 5];
+        let (original, _) =
+            run_pq_vetkd_dkg_with_ids(1, 3, &ids, 1, &BTreeMap::new(), &mut rng).unwrap();
+        let genesis = ValidatedVetKdMpk::try_new(original).unwrap();
+        let nodes = make_peer_identities(&ids, &mut rng);
+        for disagree in [true, false] {
+            let endpoints =
+                build_scoped_aead_endpoints("plan", 1, [20 + u8::from(disagree); 32], &nodes, &mut rng)
+                    .unwrap();
+            let results = std::thread::scope(|scope| {
+                let handles: Vec<_> = endpoints
+                    .into_iter()
+                    .map(|(id, mut channel)| {
+                        let plan = [11 + u8::from(disagree && id == 3); 32];
+                        let master = &genesis;
+                        scope.spawn(move || {
+                            run_participant_mp12_trapdoor_dkg_for_plan(
+                                &mut channel,
+                                1,
+                                3,
+                                1,
+                                PairwisePrfBook {
+                                    peer_seeds: BTreeMap::new(),
+                                },
+                                plan,
+                                master,
+                            )
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap())
+                    .collect::<Vec<_>>()
+            });
+            if disagree {
+                assert!(results
+                    .iter()
+                    .all(|r| matches!(r,Err(e) if e=="VETKD_DKG_PLAN_MISMATCH")));
+                continue;
+            }
+            let outputs = results.into_iter().collect::<Result<Vec<_>, _>>().unwrap();
+            let mpk = outputs[0].mpk.clone();
+            assert_eq!(mpk.rho_a, genesis.raw_mpk().rho_a);
+            assert_ne!(mpk.master_key_id().unwrap(), genesis.master_key_id());
+            assert!(
+                outputs
+                    .iter()
+                    .all(|v| v.mpk == mpk
+                        && v.all_member_commitments == outputs[0].all_member_commitments)
+            );
+            let reps = outputs
+                .into_iter()
+                .map(|v| (v.replica_share.node_id, v.replica_share))
+                .collect();
+            let ct = vetkd_ibe_encrypt(&mpk, "test", "identity", b"new plan", &mut rng);
+            let (tpk, tsk) = generate_transport_keypair(&mut rng);
+            let (shares, _) = derive_quorum_encrypted_vetkd_shares(
+                &reps,
+                &[1, 3, 5],
+                1,
+                0,
+                "test",
+                "identity",
+                None,
+                &tpk,
+                &mut rng,
+            )
+            .unwrap();
+            let agg = aggregate_encrypted_vetkd_shares(&shares, 3).unwrap();
+            assert_eq!(
+                client_decrypt_with_vetkd_share(&mpk, &tsk, &ct, &agg).unwrap(),
+                b"new plan"
+            );
+        }
     }
 
     #[test]

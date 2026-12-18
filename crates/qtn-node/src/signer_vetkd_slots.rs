@@ -77,7 +77,9 @@ pub(super) async fn provision<E: StorageContext>(
     Ok(())
 }
 
-async fn sync<E: StorageContext>(store: &mut Option<SlotStore<E>>) -> Result<(), String> {
+pub(super) async fn sync<E: StorageContext>(
+    store: &mut Option<SlotStore<E>>,
+) -> Result<(), String> {
     let entries = store.take().ok_or("missing vetKD slot partition")?;
     *store = Some(
         entries
@@ -163,6 +165,9 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             .perturb_commitments
             .get(&id)
             .ok_or("unanchored vetKD slot")?;
+        if self.data.vetkd_mp12_payload.is_none() {
+            return self.open_imported_slot(rep, frame, com);
+        }
         let key = slot_key(rep.epoch, id, com);
         let record = self
             .vetkd_slots
@@ -180,7 +185,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         let store = self.vetkd_slots.as_mut().ok_or("missing slot partition")?;
         let keys: Vec<_> = store
             .keys()
-            .filter(|k| k.as_ref()[1..9] == epoch.to_be_bytes())
+            .filter(|k| k.as_ref()[0] == 42 && k.as_ref()[1..9] == epoch.to_be_bytes())
             .cloned()
             .collect();
         if keys.is_empty() {
@@ -198,7 +203,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
     /// A holder is often outside the selected quorum. Remember the first
     /// certified observation of an allocated prefix so those slots and
     /// abandoned reservations can also be collected after the attempt TTL.
-    pub(crate) fn observe_slot_usage(
+    pub(super) fn observe_legacy_slot_usage(
         &mut self,
         epoch: u64,
         h: u64,
@@ -215,9 +220,16 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         Ok(())
     }
 
-    pub(super) async fn expire_vetkd_slots(&mut self, h: u64) -> Result<(), String> {
+    pub(super) async fn expire_vetkd_slots(
+        &mut self,
+        h: u64,
+        observed: Option<([u8; 32], u64)>,
+    ) -> Result<(), String> {
         if self.data.key_slot != ThresholdKeySlot::VetKd {
             return Ok(());
+        }
+        if self.imported_mode() {
+            return self.expire_imported_slots(h, observed).await;
         }
         let meta = self.vault_meta.as_ref().ok_or("missing vault")?;
         let mut expired = BTreeSet::new();
@@ -255,6 +267,9 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             .keys()
             .filter(|key| {
                 let k: &[u8] = key.as_ref();
+                if k[0] != 42 {
+                    return false;
+                }
                 let pair = (
                     u64::from_be_bytes(k[1..9].try_into().unwrap()),
                     u64::from_be_bytes(k[9..17].try_into().unwrap()),

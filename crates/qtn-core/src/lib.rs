@@ -9682,6 +9682,232 @@ mod tests {
     }
 
     #[test]
+    fn multi_master_overdue_legacy_order_releases_capacity_in_activation_block() {
+        use crate::pq_vetkd::VetKdIdentityScope;
+        use crate::state_delta::{
+            beacon_round_state_key, vetkd_budget_state_key, BeaconNamespaceEntry,
+        };
+        use crate::threshold::{VetKdPolicy, MASTER_LIMIT, TTL};
+
+        let (mut chain, _) = boot_headless_test_chain();
+        let mut rng = ChaCha20Rng::seed_from_u64(1245);
+        let (alice, sk) = open_test_staker(&mut chain, &mut rng, "a", 0);
+        let proposer = AccountId::GATEWAY_PROPOSER;
+        let h = chain.next_block_height().unwrap();
+        let ts = chain.last_block_timestamp_ms.max(1_780_000_000_000) + 2000;
+        chain.clock = crate::clock::ChainClock::WallClock {
+            genesis_unix_ms: ts - h * 2000,
+        };
+        chain.beacon_window_slots = 1;
+        chain.beacon_window_blocks = 1;
+        chain.threshold_accounting.master.used = MASTER_LIMIT - 1;
+        chain.threshold_accounting.vetkd_policy = Some(VetKdPolicy::at_height(h + 1).unwrap());
+        let key = chain.threshold_accounting.master.master_key_id;
+        let state_key = vetkd_budget_state_key(&key);
+        let (tpk, _) = crate::pq_vetkd::generate_transport_keypair(&mut rng);
+        let legacy = crate::chain_kernel::sign_passkey_tx_for_chain(
+            &chain.chain_id,
+            alice,
+            "a",
+            1,
+            SystemPrimitivePayload::DeriveVetKdIdentityKey {
+                scope: VetKdIdentityScope::AccountPrivate { owner: alice },
+                sub_identity: "inbox".into(),
+                tpk,
+                dacme_attestations: vec![],
+            },
+            Some(&sk),
+            None,
+        );
+        chain
+            .execute_simplex_block(proposer, h, ts, 1, [1; 32], vec![], vec![legacy])
+            .unwrap();
+        chain
+            .execute_simplex_block(proposer, h + 1, ts + 2000, 2, [2; 32], vec![], vec![])
+            .unwrap();
+        assert_eq!(chain.accounts[&alice].total_gas(), 0);
+        assert!(!chain.threshold_accounting.vetkd_active());
+        assert!(!chain
+            .build_standalone_v8_kv_map()
+            .unwrap()
+            .contains_key(&state_key));
+
+        let first_overdue = TTL + 1;
+        let expired = chain
+            .execute_simplex_block(
+                proposer,
+                h + first_overdue,
+                ts + 2000 * first_overdue,
+                3,
+                [3; 32],
+                vec![],
+                vec![],
+            )
+            .unwrap();
+        assert_eq!(expired.gas_refunded, 50);
+        assert_eq!(chain.accounts[&alice].received_gas, 50);
+        let b = chain.threshold_accounting.vetkd_budget().unwrap().unwrap();
+        assert_eq!((b.pending, b.maintenance, b.used), (0, 1, MASTER_LIMIT - 1));
+        assert!(chain
+            .build_standalone_v8_kv_map()
+            .unwrap()
+            .contains_key(&state_key));
+        let BeaconNamespaceEntry::StrongBeacon { strong_beacon } =
+            &chain.beacon_entries[&beacon_round_state_key(1)]
+        else {
+            panic!("missing weak round");
+        };
+        assert!(strong_beacon.weak);
+        assert_eq!(strong_beacon.master_key_id, Some(key));
+    }
+
+    #[test]
+    fn multi_master_simplex_activation_filter_restart_expiry_and_pruned_replay() {
+        use crate::pq_vetkd::{lifecycle::MAINTENANCE, TransportKeyRef, VetKdIdentityScope};
+        use crate::state_delta::{
+            decode_state_db_entry, vetkd_budget_state_key, DecodedStateEntry,
+        };
+        use crate::threshold::{VetKdPolicy, MASTER_LIMIT};
+        let (mut chain, _) = boot_headless_test_chain();
+        let mut rng = ChaCha20Rng::seed_from_u64(1244);
+        let (alice, a_sk) = open_test_staker(&mut chain, &mut rng, "a", 0);
+        let (bob, b_sk) = open_test_staker(&mut chain, &mut rng, "b", 0);
+        let proposer = AccountId::GATEWAY_PROPOSER;
+        let h = chain.next_block_height().unwrap();
+        let ts = chain.last_block_timestamp_ms.max(1_780_000_000_000) + 2000;
+        chain.clock = crate::clock::ChainClock::WallClock {
+            genesis_unix_ms: ts - h * 2000,
+        };
+        chain.beacon_window_blocks = 1;
+        chain.beacon_window_slots = 1;
+        chain.threshold_accounting.master.used = MASTER_LIMIT - MAINTENANCE - 5;
+        chain.threshold_accounting.vetkd_policy = Some(VetKdPolicy::at_height(h).unwrap());
+        let key = chain.threshold_accounting.master.master_key_id;
+        let state_key = vetkd_budget_state_key(&key);
+        let before = chain.export_ledger_snapshot();
+        let before_root = chain.v8_state_root();
+        assert!(!chain
+            .build_standalone_v8_kv_map()
+            .unwrap()
+            .contains_key(&state_key));
+        let request = |sender, cred, sk: &ml_dsa_65::PrivateKey, t, master_key_id| {
+            crate::chain_kernel::sign_passkey_tx_for_chain(
+                &chain.chain_id,
+                sender,
+                cred,
+                1,
+                SystemPrimitivePayload::DeriveVetKdByKey {
+                    master_key_id,
+                    scope: VetKdIdentityScope::TimeLockUnixSec {
+                        unlock_unix_secs: t,
+                    },
+                    sub_identity: String::new(),
+                    transport: TransportKeyRef::PublicDeterministic,
+                },
+                Some(sk),
+                None,
+            )
+        };
+        let a = request(alice, "a", &a_sk, 600, key);
+        let b = request(bob, "b", &b_sk, 1200, key);
+        let bad = request(bob, "b", &b_sk, 1200, [99; 32].into());
+        let locked = request(bob, "b", &b_sk, ts / 1000 + 1, key);
+        let (canonical, _) = a.split_witness();
+        assert_eq!(canonical.tx_id(), a.signing_digest());
+        let compact = cbor2::to_canonical_vec(&canonical).unwrap();
+        eprintln!(
+            "public_tpk,canonical={},signed={}",
+            compact.len(),
+            cbor2::to_canonical_vec(&a).unwrap().len()
+        );
+        assert!(compact.len() < 200);
+        let outcome = chain
+            .prepare_simplex_block_filtered_with_randao(
+                proposer,
+                h,
+                ts,
+                1,
+                [6; 32],
+                None,
+                vec![],
+                vec![],
+                vec![],
+                vec![bad, locked, a.clone(), b],
+                true,
+            )
+            .unwrap();
+        assert_eq!(outcome.accepted_txs.len(), 1, "{:?}", outcome.rejected_txs);
+        assert_eq!(outcome.accepted_txs[0].signing_digest(), a.signing_digest());
+        for (r, reason) in outcome.rejected_txs.iter().zip([
+            "UNKNOWN_MASTER",
+            "TIMELOCK_LOCKED",
+            "NO_UNRESERVED_CAPACITY",
+        ]) {
+            assert!(r.4.contains(reason), "{r:?}");
+        }
+        assert_eq!(outcome.rejected_txs.len(), 3);
+        assert_eq!(chain.v8_state_root(), before_root);
+        assert!(!chain.threshold_accounting.vetkd_active());
+        let (filtered, _) = outcome
+            .prepared
+            .seal_standalone(&chain.chain_id, None)
+            .unwrap();
+        let blk = chain
+            .execute_simplex_block(proposer, h, ts, 1, [6; 32], vec![], vec![a])
+            .unwrap();
+        assert_eq!(filtered.block_state_root, blk.block_state_root);
+        assert_eq!(chain.accounts[&alice].total_gas(), 0);
+        assert_eq!(chain.accounts[&bob].total_gas(), 50);
+        assert_eq!(chain.pending_syscalls.len(), 1);
+        assert_eq!(chain.latest_strong_beacon_round, 1);
+        assert_eq!(chain.export_ledger_snapshot().next_call_id, 2);
+        let entries = chain.build_standalone_v8_kv_map().unwrap();
+        let DecodedStateEntry::VetKdBudget(budget) =
+            decode_state_db_entry(&state_key, &entries[&state_key]).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(
+            (budget.pending, budget.free().unwrap(), budget.used),
+            (5, 0, MASTER_LIMIT - MAINTENANCE - 5)
+        );
+        let anchor = chain.export_genesis_static_anchor();
+        let crate::state_delta::BeaconNamespaceEntry::StrongBeacon { strong_beacon } =
+            &chain.beacon_entries[&crate::state_delta::beacon_round_state_key(1)]
+        else {
+            panic!("missing empty beacon round")
+        };
+        assert!(strong_beacon.weak);
+        assert_eq!(strong_beacon.master_key_id, Some(key));
+        let header = blk.to_standalone_simplex_header(
+            chain.latest_strong_beacon,
+            chain.latest_strong_beacon_round,
+            Some(strong_beacon.clone()),
+        );
+        let canonical = crate::block::StoredCanonicalBlock::from_finalized(header, &blk, "vetkd");
+        chain.restore_ledger_snapshot(before).unwrap();
+        let (replayed, _) = chain.replay_canonical_block(&canonical, None).unwrap();
+        assert_eq!(replayed.block_state_root, blk.block_state_root);
+        let hash = chain.last_block_header_hash;
+        let mut missing = entries.clone();
+        missing.remove(&state_key);
+        assert!(chain
+            .restore_from_state_entries(&anchor, hash, missing)
+            .is_err());
+        chain
+            .restore_from_state_entries(&anchor, hash, entries)
+            .unwrap();
+        let expired = chain
+            .execute_simplex_block(proposer, h + 151, ts + 302000, 2, [7; 32], vec![], vec![])
+            .unwrap();
+        assert_eq!(expired.gas_refunded, 45);
+        assert_eq!(chain.accounts[&alice].received_gas, 45);
+        let b = chain.threshold_accounting.vetkd_budget().unwrap().unwrap();
+        assert_eq!((b.pending, b.used, b.free().unwrap()), (0, budget.used, 5));
+        assert!(chain.pending_syscalls.is_empty());
+    }
+
+    #[test]
     fn simplex_threshold_authorization_is_persistent_and_expires_once_without_l2() {
         use crate::chain_kernel::QueuedThresholdSyscall;
         use crate::stable_codec::{from_compact_slice, to_canonical_compact_vec};

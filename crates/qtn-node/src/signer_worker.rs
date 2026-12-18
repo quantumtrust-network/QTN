@@ -60,8 +60,20 @@ impl<E: Context> IsolatedSignerVault<E> {
         let member = auth.members.get(&id).ok_or("unregistered holder")?;
         let (scope, key) =
             self.local_identity(&e.context.chain_id, e.context.key_id, &auth.state, member)?;
-        self.checkpoint(auth.height, auth.head(), auth.usage, scope)
+        if self.imported_mode() {
+            self.checkpoint_master(
+                auth.height,
+                auth.head(),
+                auth.usage,
+                auth.epoch_slots_used,
+                scope,
+                e.context.key_id,
+            )
             .await?;
+        } else {
+            self.checkpoint(auth.height, auth.head(), auth.usage, scope)
+                .await?;
+        }
         Ok(key)
     }
 
@@ -87,7 +99,11 @@ impl<E: Context> IsolatedSignerVault<E> {
         {
             return Err("incorrect identity or action".into());
         }
-        let share = self.verified_commitment()?;
+        let share = if self.imported_mode() {
+            self.imported_commitment(&key_id)?
+        } else {
+            self.verified_commitment()?
+        };
         if state.share_commitments.get(&id).map(|v| **v) != Some(share) {
             return Err("inactive share".into());
         }
@@ -97,7 +113,11 @@ impl<E: Context> IsolatedSignerVault<E> {
                 21u8,
                 chain,
                 state.key_slot.tag_byte(),
-                key_id,
+                if self.imported_mode() {
+                    Id::new([0; 32])
+                } else {
+                    key_id
+                },
                 member.account,
                 &member.auth_pk,
             ),
@@ -254,20 +274,27 @@ impl<E: Context> IsolatedSignerVault<E> {
         let claim = contrib.claim()?;
         // `V02`: Persist `(decision, epoch, session_id, slot_id, delta_z_digest, transcript_digest, output_digest)`
         // durably in `vault_meta` BEFORE returning the optimistic share!
-        self.record_vetkd_derived_binding(&VetKdDerivedBinding {
-            decision: serde_bytes::ByteArray::new(decision_hash),
-            epoch: auth.state.epoch,
-            session_id: d.session_id,
-            slot_id: d.slot_id,
-            delta_z_digest: serde_bytes::ByteArray::new(delta_z_digest),
-            transcript_digest: serde_bytes::ByteArray::new(transcript_digest),
-            output_digest: claim.output_digest,
-            path: Some(contrib.delivery_path()?),
-            retain_through: e
-                .attempt_deadline
-                .saturating_add(qtn_core::threshold_history::VETKD_DISPUTE_CHALLENGE_WINDOW_BLOCKS)
-                .saturating_add(qtn_core::threshold_history::VETKD_DISPUTE_RESPONSE_WINDOW_BLOCKS),
-        })
+        self.record_frame_binding(
+            &frame,
+            &VetKdDerivedBinding {
+                decision: serde_bytes::ByteArray::new(decision_hash),
+                epoch: auth.state.epoch,
+                session_id: d.session_id,
+                slot_id: d.slot_id,
+                delta_z_digest: serde_bytes::ByteArray::new(delta_z_digest),
+                transcript_digest: serde_bytes::ByteArray::new(transcript_digest),
+                output_digest: claim.output_digest,
+                path: Some(contrib.delivery_path()?),
+                retain_through: e
+                    .attempt_deadline
+                    .saturating_add(
+                        qtn_core::threshold_history::VETKD_DISPUTE_CHALLENGE_WINDOW_BLOCKS,
+                    )
+                    .saturating_add(
+                        qtn_core::threshold_history::VETKD_DISPUTE_RESPONSE_WINDOW_BLOCKS,
+                    ),
+            },
+        )
         .await?;
         auth.call()?;
         Ok(contrib)
@@ -310,7 +337,7 @@ impl<E: Context> IsolatedSignerVault<E> {
         let decision_hash = hash("VetKdDecision", d)?;
         let delta_z_digest = compute_vetkd_delta_z_digest(delta_z_packed);
         // `V02`: Strictly bind dispute proof generation to the persisted `delta_z_digest` from `derive_once`!
-        let Some(binding) = self.load_vetkd_derived_binding(d.session_id, &decision_hash)? else {
+        let Some(binding) = self.frame_binding(&frame)? else {
             return Err("VETKD_DISPUTE_MISSING_PERSISTED_BINDING".into());
         };
         if *binding.delta_z_digest != delta_z_digest
@@ -382,7 +409,7 @@ impl<E: Context> IsolatedSignerVault<E> {
         }
         let decision_hash = hash("VetKdDecision", d)?;
         let delta_z_digest = compute_vetkd_delta_z_digest(delta_z_packed);
-        let Some(binding) = self.load_vetkd_derived_binding(d.session_id, &decision_hash)? else {
+        let Some(binding) = self.frame_binding(&frame)? else {
             return Err("VETKD_DISPUTE_MISSING_PERSISTED_BINDING".into());
         };
         if *binding.delta_z_digest != delta_z_digest

@@ -43,6 +43,8 @@ HTTP limits: max body **`4 MiB`** (`413 Payload Too Large` on `qtn-core` ACME ga
 | `GET` | `/pki/crl.pem` | Public | `application/pkix-crl` | Issuing-CA X.509v2 CRL (CDP of leaf certificates). `nextUpdate = thisUpdate + 7 d`; re-signed on every revocation and when fetched after 3.5 d; monotonic `cRLNumber` |
 | `GET` | `/pki/root-crl.pem` | Public | `application/pkix-crl` | Root-signed X.509v2 CRL of revoked CA certificates (CDP of the ICA certificate, `https://pki.quantumtrust.network/root-crl.pem`); same refresh policy |
 | `GET` | `/pki/consensus-pk` | Public | `application/json` | `43-of-64` 52-bit NTT consensus public key (`ConsensusPublicKey`) |
+| `GET` | `/pki/vetkd/keys` | Public | `application/json` | Standalone finalized GLOBAL inclusion proof and `legacyMasterKeyId`. No inferred new-key routes. |
+| `GET` | `/pki/vetkd/keys/{keyId}` | Public | `application/json` | Same proof with `mpkCborHex` for the specified lowercase hex K₀. Unknown keys return 404. Unsealed state returns 409. |
 | `GET` | `/pki/vetkd/mpk` | Public | `application/json` | Module-MP12 true offline FO-IBE `PQ-vetKD` master public key (`VetKdIbeMasterPublicKeyV3`, `MPK = (rho_A, B)`) |
 | `GET` | `/pki/iccsa/credential/{hex_uri}` | Public | `application/json` | Fetch `PqIccsaCredential` (`hex_uri = hex(utf8(identity_uri))`) |
 | `GET` | `/pki/status` | Public | `application/json` | Cluster health, 13 P2P node states, WAL status, bundle queue depth, MTC window |
@@ -265,7 +267,7 @@ signed-passkey-tx = {
   2 => bstr .size 16,   ; sender (AccountId)
   3 => tstr,            ; cred_id
   4 => uint,            ; nonce
-  5 => any,             ; payload (SystemPrimitivePayload, struct-variant fields use integer keys 1..=92: BurnQtnForGas 30..=32, TransferGas 12 & 33, SetReserveGasRateVote 34, shortlived 35, dacme_attestations 29, committee/reshare/dispute/protocol-21 keys 36..=73; DeriveVetKdIdentityKey uses key 80 = VetKdIdentityScope, key 81 = sub_identity, key 18 = PqTransportPublicKey, and key 29 = optional dacme_attestations with signing-preimage discriminator 0x23; CallAppVaultDerive uses keys 16..=18; CallTimelockDerive uses keys 17..=19; RegisterMtcCert uses key 82 = optional DER SubjectPublicKeyInfo spki_der; SubmitBeaconSeed uses keys 83 and 17 (50 Gas); AnchorTimestampDigest uses key 91 = 32-byte digest (1 Gas, discriminator 0x29); ClaimUnbonded & ClaimStakingRewards are unit variants)
+  5 => any,             ; payload (SystemPrimitivePayload, struct-variant fields use integer keys 1..=94: BurnQtnForGas 30..=32, TransferGas 12 & 33, SetReserveGasRateVote 34, shortlived 35, dacme_attestations 29, committee/reshare/dispute/protocol-21 keys 36..=73; DeriveVetKdIdentityKey uses key 80 = VetKdIdentityScope, key 81 = sub_identity, key 18 = PqTransportPublicKey, and key 29 = optional dacme_attestations with signing-preimage discriminator 0x23; CallAppVaultDerive uses keys 16..=18; CallTimelockDerive uses keys 17..=19; RegisterMtcCert uses key 82 = optional DER SubjectPublicKeyInfo spki_der; SubmitBeaconSeed uses keys 83 and 17 (50 Gas); AnchorTimestampDigest uses key 91 = 32-byte digest (1 Gas, discriminator 0x29); ClaimUnbonded & ClaimStakingRewards are unit variants)
   6 => bstr             ; signature (COSE_Sign1 bytes)
 }
 
@@ -465,7 +467,7 @@ Admission returns HTTP 202 with `accepted` and `deduplicated`. It supplies no ex
 
 Verify `verifiable_proof_cbor_hex` at `state_root_hex` for the derived `SYSCALL` or `RECEIPT` key. Match the ledger header against the complete Simplex block and verify the certificate. If `certified_digest_hex` names a descendant, fetch each intervening block. An authenticated older result does not authorize a current signing step.
 
-A caller may have one pending Simplex vetKD request. On expiry or failure, the actual payer receives `50 − 10 × finalized_attempts` Gas as `received_gas`. Successful derivation still costs 50 Gas in total. A fresh order without an authorization refunds all 50. The number of consumed master-key uses never decreases.
+A caller may have one pending Simplex vetKD request. On expiry or failure the payer receives `50 − max(5, 10 × finalized_attempts)` as `received_gas` for orders admitted under the reservation policy. Earlier orders and chains without the policy retain the original zero-attempt refund of 50. Successful derivation consumes 50 Gas. Master usage is irreversible.
 
 Relay identity confers no authority. Each action carries its own signatures. All selected participants sign `LockSelection` over the batch, selected headers, ordered participant IDs and ready root. An eligible receipt may replace a queued close. State changes during admission require revalidation. Newer revocations remain effective immediately while the next signed list is prepared.
 
@@ -591,3 +593,39 @@ Current head reports are authenticated against the pinned validator, chain, chal
 `RotateEpoch` binds a frozen rotation ID to a proof of the replacement roster. A zero digest requests catch-up to the already active immediate successor only. `ResolveEpoch` verifies the current committee before retiring the encrypted backup or restoring it after an abort. The local resharing API accepts new private material from the holder, outside the public HTTP and supervisor message interfaces. `Allocation` is the vault AEAD associated data for per-bundle expiry records.
 
 For an anchored status check, run `qtn-cli threshold status --url URL --call-id ID --chain-id CHAIN --validator-keys keys.json` with a trusted JSON array of 64 hexadecimal ML-DSA public keys and the matching `qtn-validator` binary beside the CLI. The verifier reads a bounded proof from stdin with the environment cleared. It checks a certificate, up to 32 descendant blocks, the QMDB proof and the decoded call ID. A historical proof cannot attest that this is the newest status. Test committees with 4–63 keys require explicit `--dev`. Without pins, the result is marked unverified. The validator accepts `--key-seed` only with `--dev`.
+
+## PQ-vetKD explicit master compatibility
+
+The standalone directory returns a GLOBAL inclusion proof against the finalized state root. Verify it with `verify_vetkd_legacy_key_json`, an independently pinned consensus key digest, the expected chain and K, and a minimum finalized height. Only immutable encryption material is bound by K. Resolve membership and thresholds through authenticated committee state. The direct simulator has no Protocol 21 budget. The validator summary at `/rpc/threshold/pending` includes per-order `key_id` and a nullable `vetkd_budget` with counters and a state key. Verify the latter through the existing state proof endpoint.
+
+The optional `Accounting` key 10 contains the activation height (1) and live holds (2, pending and maintenance at 1 and 2). Pending order key 16 freezes the applicable enqueue floor. StrongBeacon record key 12 carries K after activation. Absence preserves the legacy encoding. The `VK` budget key uses `state_db_key("VK", 0x01 || K)`. Its value starts with byte `0x12` followed by canonical CBOR keys 1 through 9 for K, U, S, T, P, M, R, used-new and pending-new. Free capacity is derived.
+
+`DeriveVetKdByKey` is an additional Simplex passkey transaction enabled only under the activated policy. Integer keys 93, 80, 81 and 94 carry K, typed scope, suffix and `TransportKeyRef`. The signing discriminator is `0x2a`, followed by the length-prefixed CBOR tuple in that order. It has no dACME witness vector. Domain callers needing fresh attestations use the legacy witness-bearing input. A public UTC or height lock with identity `public` may use `PublicDeterministic`. `Inline` carries a client TPK at key 1. `Registered` (handle at key 2) is reserved and fails closed with `UNKNOWN_TRANSPORT_KEY`. K₀ retains its original public transport seed and archive namespace.
+
+The external variant names in signed `TransportKeyRef` values are fixed. These canonical CBOR vectors use hexadecimal octets. Concatenate each row from left to right, repeating the octet in parentheses the indicated number of times. They cover serialization only. The zero polynomial vector is a codec fixture.
+
+| Input | Canonical CBOR |
+| --- | --- |
+| PublicDeterministic | `735075626c696344657465726d696e6973746963` |
+| Registered, 32 bytes of ab | `a16a52656769737465726564a1025820` (ab) × 32 |
+| Inline, 32 bytes of cd and 84,480 zero bytes | `a166496e6c696e65a101a2015820` (cd) × 32 `025a00014a00` (00) × 84,480 |
+
+The JWS payload for `POST /pki/vetkd/derive` accepts the separate `KeyedVetKdDeriveHttpRequest` with `master_key_id` (64 lowercase hex digits), `scope`, `identity_suffix` and `transport`, using the Rust serde representation. It cannot be mixed with legacy `transport_public_key` or `ciphertext` fields. Missing or unknown key IDs in keyed requests never select another key. The optional `?key_id=` on UTC reads currently accepts only K₀. Unknown keys return 404, future instants return 425 and elapsed, unarchived instants return 404.
+
+```cddl
+vetkd-envelope = {
+  1 => 81,                   ; format 0x51
+  2 => 1,                    ; exact 30-bit c only
+  3 => tstr,                 ; chain_id
+  4 => bstr .size 32,        ; master_key_id
+  5 => any,                  ; VetKdIdentityScope as in the signed request
+  6 => tstr .size (1..128),  ; canonical identity
+  7 => bstr .size 40576,
+  8 => bstr,
+  9 => bstr .size 16
+}
+```
+
+Canonical CBOR starts with `a9 01 18 51`. Reject invalid scope and suffix pairs during parsing. Verified domain URIs follow the identity registry rules, including lowercase host names and case-sensitive paths. A UTC suffix may be custom. Normalize an empty UTC input to `public` before sealing and reject an empty encoded identity. Only `public` is eligible for automatic archive lookup. The time-lock CLI checks its pinned MPK, expected chain and UTC scope before reading `/chain/timelock/utc/{secs}?key_id={K}`. A failed envelope cannot be retried as a legacy ciphertext.
+
+Hash the first six values as a canonical tuple under the Protocol 21 `VetKdEnvelope` domain. Use the result in place of the MPK digest for FO coins and AEAD binding only. The identity syndrome uses the original digest. The opt-in dealerless DKG binds the authenticated plan, genesis matrix seed, epoch, threshold, pool size and ordered roster via `VetKdDkgPlan`. The 17-bit suite remains disabled. See the [acceptance matrix](research/pq-vetkd/README.md).

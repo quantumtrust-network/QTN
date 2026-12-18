@@ -140,6 +140,8 @@ dACME 的见证池共有 `n` 个节点，抽样数量为 `min(n, max(13, bft_quo
 
 ### 4.2 后量子公共 UTC 时间锁加密（`TimeLockUnixSec` / 抗量子 `tlock`）
 
+启用预留策略后，冻结时没有任何承诺的轮次直接记录弱轮及原输出，不创建提取订单。只要有一份已承诺密文，仍走原有交付和结算流程。UTC 加密默认保持精确秒，只有显式 `--public-pulse` 才向上对齐到 600 秒。已到期且未归档时返回 404，首次公开提取完成后才有归档。带 `?key_id=` 的查询目前只接受 K₀。
+
 如果你想在今天发布一份加密的安全漏洞详情、密封招标报价、治理选票或定时新闻稿，规定在 **`2027-01-01 00:00:00 UTC`** 准时向全社会自动解密公开（哪怕发布者届时早已断网失联）：
 
 1. **发送方 100% 离线零成本加密（`~30 µs`，`0 Gas`）**：只需本地持有 `MPK`，指定未来 Unix UTC 秒级时间戳（规范作用域 `"chain:<chain_id>|timelock-utc:<secs>"`，默认子身份 `"public"`）即可离线生成抗量子密文，无需注册链上账户或联网。
@@ -165,6 +167,8 @@ dACME 的见证池共有 `n` 个节点，抽样数量为 `min(n, max(13, bft_quo
 ## 5. 一分钟命令行动手实操
 
 启动本地 `qtn-core` 开发节点后，使用**零外部运行时依赖**（零 `commonware-*` 依赖、零 OpenSSL 依赖）的 `qtn-cli` 即可在 1 分钟内走完随机信标验真、UTC 时间锁加解密与后量子 TSA 存证闭环：
+
+对 UTC 文件，`vetkd timelock-encrypt --envelope` 输出规范 CBOR。也可指定 `--master-key-id <64个十六进制字符>` 选择同一格式，并校验主钥标识与本地公钥一致。请提供独立认证过的 `--mpk` 和预期的 `--chain-id`。`timelock-decrypt` 自动识别信封，核对链、主钥及 UTC 作用域后，为公共身份查询 `/chain/timelock/utc/{secs}?key_id={K}`。离线解密或使用自定义后缀时须提供 `--key`。显式要求信封或主钥标识时拒绝旧密文。省略这两个选项时，加密沿用旧格式，解密也接受旧 JSON 和 CBOR。
 
 ```bash
 # 1. 在终端 1 启动本地开发节点
@@ -240,8 +244,8 @@ sleep 4
 
 ## 6. 当前原型边界与主网上线安全门禁
 
-遵循 QuantumTrust 如实披露安全边界的原则（公开测试网正式启动时，线上协议、存储 Schema 与签名金库等内部版本号将统一重置为 `1`）：
+遵循 QuantumTrust 如实披露安全边界的原则（公开测试网正式启动时，线上协议、存储 Schema 与签名密钥库等内部版本号将统一重置为 `1`）：
 
-1. **单机开发模拟器与多机独立授时 + L2 自主驱动边界**：`qtn-core --serve --dev-single-host-direct-sign --dev` 在单台机器上从本地 `genesis_seed` 确定性派生测试密钥；真实抗时钟操纵与门限随机不可预测性依赖部署在独立运维方与多源 NTP/NTS 时钟上的多机 `qtn-validator` + `Argon2id` 隔离金库 `qtn-signer` 集群，并需运行可重启的自主订单驱动守护进程 `qtn-signer --driver` 推进待处理 `StrongBeacon` 与 `PQ-vetKD` 提取（`B12`）。 信标与普通提取共享同一份余量。配置直连后，分布式委员会在余量降至 32 槽时后台准备补池提案，仍需操作员签名提交，见[补池步骤](threshold-protocol-21.zh-CN.md#pool-replenish)。
+1. **单机开发模拟器与多机独立授时 + L2 自主驱动边界**：`qtn-core --serve --dev-single-host-direct-sign --dev` 在单台机器上从本地 `genesis_seed` 确定性派生测试密钥；真实抗时钟操纵与门限随机不可预测性依赖部署在独立运维方与多源 NTP/NTS 时钟上的多机 `qtn-validator` + `Argon2id` 隔离密钥库 `qtn-signer` 集群，并需运行可重启的自主订单驱动守护进程 `qtn-signer --driver` 推进待处理 `StrongBeacon` 与 `PQ-vetKD` 提取（`B12`）。 信标与普通提取共享同一份余量。配置直连后，分布式委员会在余量降至 32 槽时后台准备补池提案，仍需操作员签名提交，见[补池步骤](threshold-protocol-21.zh-CN.md#pool-replenish)。
 2. **委员会离线与长宕机恢复**：若 L2 `PQ-vetKD` 委员会暂时不可达或扰动池槽位耗尽，`FastBeacon` 仍逐块推进、绝不卡停 L1 出块；贡献者不足下限的轮次会清晰记为 `weak = true` 且不覆盖 `latest_strong_beacon`，基于 30 墙钟槽的窗口起点推进机制在恢复后直接衔接当前窗口，不会积压空轮次重放。
 3. **外部独立密码学审计门禁**：无状态种子 `RANDAO` 与 `Module-MP12` `StrongBeacon` 组合安全性证明（含全合法原像集合的 FO-IBE 解密等价性与主动敌手多查询界）、跨洲广域网时钟漂移混沌压测及认证 FIPS 140-3 Level 3 HSM / CCADB 合规仍是主网上线前必须完成的准入门槛。

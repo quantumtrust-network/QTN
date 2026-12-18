@@ -802,7 +802,36 @@ pub struct IccsaRevokeRequest {
     pub reason_code: u8,
 }
 
+/// Explicit K0 input. No fallback from an unknown ID to an implicit MPK.
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct KeyedVetKdDeriveHttpRequest {
+    /// Lowercase hexadecimal, exactly 32 bytes.
+    pub master_key_id: String,
+    pub scope: VetKdIdentityScope,
+    pub identity_suffix: String,
+    pub transport: crate::pq_vetkd::TransportKeyRef,
+}
+
+impl KeyedVetKdDeriveHttpRequest {
+    pub fn resolve(self, chain: &str, key: &[u8; 32]) -> Result<VetKdDeriveHttpRequest, String> {
+        if self.master_key_id != hex::encode(key) {
+            return Err("UNKNOWN_MASTER".into());
+        }
+        let tpk = self
+            .transport
+            .resolve_legacy(chain, &self.scope, &self.identity_suffix)?;
+        Ok(VetKdDeriveHttpRequest {
+            identity_suffix: self.identity_suffix,
+            scope: Some(self.scope),
+            ciphertext: None,
+            transport_public_key: tpk,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct VetKdDeriveHttpRequest {
     /// Identity suffix (`sub_identity`). When `scope` is omitted, gateway scopes to
     /// `"sys:vetkd::acme-gateway"` + `"{account_id}:{identity_suffix}"`.
@@ -7092,6 +7121,48 @@ fn handle_http_connection(
         return;
     }
 
+    // Project only the single K0 actually committed in GLOBAL. Never label
+    // the simulator's use counter as a Protocol 21 budget or fabricate routes.
+    if req.method == "GET"
+        && (req.path == "/pki/vetkd/keys" || req.path.starts_with("/pki/vetkd/keys/"))
+    {
+        let result = (|| -> Result<Value, (u16, String)> {
+            let requested = req.path.strip_prefix("/pki/vetkd/keys/");
+            let (idx, key, mpk) = {
+                let st = shared_state.lock().unwrap();
+                let key = hex::encode(*st.chain.threshold_accounting.master.master_key_id);
+                if requested.is_some_and(|id| id != key) {
+                    return Err((404, "UNKNOWN_MASTER".into()));
+                }
+                let mpk = requested.map(|_| st.chain.vetkd_mpk.clone());
+                (st.get_or_build_v8_proof_index()?, key, mpk)
+            };
+            let mut body =
+                state_proof_json_from_index(&idx, &crate::state_delta::global_state_key())?;
+            body["legacyMasterKeyId"] = json!(key);
+            if let Some(mpk) = mpk {
+                let bytes = cbor2::to_canonical_vec(&mpk).map_err(|e| (500, e.to_string()))?;
+                body["mpkCborHex"] = json!(hex::encode(bytes));
+            }
+            Ok(body)
+        })();
+        let (code, reason, body) = match result {
+            Ok(v) => (200, "OK", v),
+            Err((404, e)) => (404, "Not Found", json!({"error":e})),
+            Err((409, e)) => (409, "Conflict", json!({"error":e})),
+            Err((_, e)) => (500, "Internal Server Error", json!({"error":e})),
+        };
+        write_http_response(
+            &mut stream,
+            code,
+            reason,
+            "application/json",
+            &[("Cache-Control", "no-store".to_string())],
+            &serde_json::to_vec(&body).unwrap(),
+        );
+        return;
+    }
+
     if req.method == "GET" && req.path == "/pki/vetkd/mpk" {
         let body = {
             let st = shared_state.lock().unwrap();
@@ -7730,6 +7801,26 @@ fn handle_http_connection(
     if req.method == "GET"
         && (req.path.starts_with("/chain/timelock/utc/") || req.path.starts_with("/chain/timelock/"))
     {
+        if let Some(requested) = req.query.get("key_id") {
+            let key = *shared_state
+                .lock()
+                .unwrap()
+                .chain
+                .threshold_accounting
+                .master
+                .master_key_id;
+            if requested != &hex::encode(key) {
+                write_http_response(
+                    &mut stream,
+                    404,
+                    "Not Found",
+                    "application/json",
+                    &[],
+                    br#"{"error":"UNKNOWN_MASTER"}"#,
+                );
+                return;
+            }
+        }
         let raw_secs = req
             .path
             .strip_prefix("/chain/timelock/utc/")
@@ -7821,6 +7912,7 @@ fn handle_http_connection(
             let retry_after = unlock_unix_secs - bft_secs;
             let body = serde_json::to_vec_pretty(&json!({
                 "status": "locked",
+                "error": "TIMELOCK_LOCKED",
                 "unlockUnixSecs": unlock_unix_secs,
                 "bftTimestampUnixMs": bft_ts_ms,
                 "retryAfterSecs": retry_after,
@@ -7838,6 +7930,7 @@ fn handle_http_connection(
         }
         let body = serde_json::to_vec_pretty(&json!({
             "status": "awaiting_extraction",
+            "error": "TIMELOCK_NOT_ARCHIVED_YET",
             "unlockUnixSecs": unlock_unix_secs,
             "bftTimestampUnixMs": bft_ts_ms,
             "detail": "timelock UTC reached; extract once via POST /pki/vetkd/derive with public tpk to archive permanently",
@@ -8557,9 +8650,37 @@ fn handle_http_connection(
             let VerifiedJwsCaller::ExistingAccount(acct) = caller else {
                 return;
             };
-            let Ok(vreq) = serde_json::from_slice::<VetKdDeriveHttpRequest>(&payload) else {
-                send_acme_problem(&mut stream, &mut st, 400, "urn:ietf:params:acme:error:malformed", "bad vetkd derive json");
-                return;
+            let vreq = match serde_json::from_slice::<KeyedVetKdDeriveHttpRequest>(&payload) {
+                Ok(keyed) => match keyed.resolve(
+                    &st.chain.chain_id,
+                    &st.chain.threshold_accounting.master.master_key_id,
+                ) {
+                    Ok(req) => req,
+                    Err(e) => {
+                        send_acme_problem(
+                            &mut stream,
+                            &mut st,
+                            400,
+                            "urn:ietf:params:acme:error:malformed",
+                            &e,
+                        );
+                        return;
+                    }
+                },
+                Err(_) => {
+                    let Ok(legacy) = serde_json::from_slice::<VetKdDeriveHttpRequest>(&payload)
+                    else {
+                        send_acme_problem(
+                            &mut stream,
+                            &mut st,
+                            400,
+                            "urn:ietf:params:acme:error:malformed",
+                            "bad vetkd derive json",
+                        );
+                        return;
+                    };
+                    legacy
+                }
             };
             let allow_empty_tl = matches!(
                 vreq.scope,
@@ -8722,8 +8843,10 @@ fn handle_http_connection(
                     ct,
                     &vreq.transport_public_key,
                 ),
-                None => crate::pq_vetkd::ValidatedVetKdMpk::try_new(st.chain.vetkd_mpk.clone())
-                    .and_then(|_| st.chain.vetkd_mpk.master_key_id())
+                None => st
+                    .chain
+                    .vetkd_mpk
+                    .validate()
                     .and_then(|_| vreq.transport_public_key.validate()),
             };
             if let Err(e) = val_res {

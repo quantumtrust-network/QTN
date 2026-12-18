@@ -292,6 +292,42 @@ pub fn verify_v8_state_proof_json(
     })
 }
 
+/// Verify the standalone K0 directory against a pinned consensus key and a
+/// caller-maintained minimum finalized height. Only the immutable encryption
+/// parameters are certified by K. Never take a signer roster from this MPK.
+pub fn verify_vetkd_legacy_key_json(
+    bundle: &Value,
+    chain: &str,
+    minimum_height: u64,
+    pinned_consensus_pk_digest: &Hash256,
+    expected_key: &Hash256,
+) -> Result<(u64, crate::pq_vetkd::ValidatedVetKdMpk), String> {
+    let proof = verify_v8_state_proof_json(
+        bundle,
+        Some(&crate::state_delta::global_state_key()),
+        Some(pinned_consensus_pk_digest),
+    )?;
+    let Some(DecodedStateEntry::Global(g)) = proof.entry else {
+        return Err("MISSING_VETKD_DIRECTORY".into());
+    };
+    if proof.chain_id != chain
+        || proof.height < minimum_height
+        || proof.height != g.height
+        || proof.timestamp_unix_ms != g.last_block_timestamp_ms
+        || hash_field(bundle, "legacyMasterKeyId")? != *expected_key
+        || *g.threshold_accounting.master.master_key_id != *expected_key
+    {
+        return Err("VETKD_DIRECTORY_MISMATCH".into());
+    }
+    let bytes = hex_field(bundle, "mpkCborHex")?;
+    let raw = qtn_zk::threshold::decode(&bytes, crate::pq_vetkd::VETKD_MPK_B_PACKED_BYTES + 256)?;
+    let mpk = crate::pq_vetkd::ValidatedVetKdMpk::try_new(raw)?;
+    if mpk.master_key_id() != *expected_key {
+        return Err("UNKNOWN_MASTER".into());
+    }
+    Ok((proof.height, mpk))
+}
+
 /// Wire-compatible pure-Rust mirror of `qtn_node::consensus_node::QtnSimplexBlock` allowing
 /// offline verification of multi-host `simplex-mldsa65-v1` finality proofs in `qtn-core` and
 /// `qtn-cli` with **zero** `commonware-*` dependencies (`R2-TB-04`, `B10`, `B11`).

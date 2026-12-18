@@ -166,6 +166,8 @@ To combine attributable double-sign slashing, high-throughput block execution, a
 
 ### 4.3 Module-MP12 True Offline `PQ-vetKD` (FO IND-CCA2)
 
+The [multi-master correctness study](research/pq-vetkd/README.md) rules out 17-bit rounding for these parameters. The conditional bound for exact 30-bit encoding covers honest decoding. Active security of the full construction remains an open proof obligation. Live consensus supports an optional K₀ reservation policy.
+
 QTN re-architects verifiable encrypted threshold key derivation on **Module-MP12 lattice trapdoors** (parameters $k = 6, m_0 = 12, b = 64, \ell = 5, m_1 = 30, \mathrm{sk} = 42$ over $R_Q = \mathbb{Z}_Q[X] / (X^{256} + 1)$, modulus $Q = 2^{30} - 2^{18} + 1 = 1,073,479,681$, delivering `148.0-bit` classical / `134.4-bit` quantum Core-SVP security):
 
 1. **Pure Offline Sender Encryption (`~30 µs`, `0` STARK, `0` Gas, `0` RPC)**: Senders encrypt directly against the static master public key $\mathsf{MPK} = (\rho_A, B = G - A_0 R \bmod Q)$ and chain-bound target scope (`AccountPrivate`, `VerifiedDomain`, `TimeLock`, or `TimeLockUnixSec`) using Fujisaki-Okamoto IND-CCA2 deterministic re-encryption, with zero per-ciphertext zero-knowledge proofs or blockchain calls.

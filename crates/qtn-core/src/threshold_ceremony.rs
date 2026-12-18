@@ -384,7 +384,11 @@ impl TestGrant {
             self_test: Some(t.clone()),
             beacon_round: None,
             beacon_seed_set_root: None,
+            vetkd_base_fee: None,
         });
+        if t.slot == Slot::VetKd {
+            usage.hold_vetkd(h, true)?;
+        }
         let s = usage.ceremonies.entry(t.slot).or_default();
         s.sequence = t.sequence;
         s.passed_rotation = None;

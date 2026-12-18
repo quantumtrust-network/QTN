@@ -2,7 +2,7 @@
 
 **[English](blueprint.md) | [简体中文](blueprint.zh-CN.md)** · [白皮书](whitepaper.zh-CN.md) · [门限 ML-DSA-65](threshold-mldsa65.zh-CN.md) · [PQ-vetKD](pq-vetkd.zh-CN.md) · [MTC 证书](merkle-tree-certificates.zh-CN.md) · [治理与权责规范](governance-and-roles.zh-CN.md) · [用户与开发者指南](user-guide.zh-CN.md) · [AccountId 规范](account-id-design.zh-CN.md) · [API 参考](api-reference.md)
 
-> **成熟度声明**：`qtn` 当前处于活跃开发阶段的**多主机测试网就绪原型**（包含 `qtn-node` Commonware BFT + 统一主动安全 `GF(2^4) \subset GF(2^128)` `qtn-mpc` + `qtn-zk` Plonky3 `KoalaBear` STARK 多进程栈，以及单机 `qtn-core --serve --dev-single-host-direct-sign --dev` 联调模拟器；线协议、存储 Schema 与签名金库等内部版本号将在公开测试网启动时统一重置为 `1`），并非已完成外部审计的生产主网软件。本文明确区分 *（1）当前已实现的多进程测试网能力*、*（2）单机联调模拟器边界* 与 *（3）外部第三方密码学审计、FIPS 140-3 Level 3 HSM 及 CCADB 主网上线前置条件*。
+> **成熟度声明**：`qtn` 当前处于活跃开发阶段的**多主机测试网就绪原型**（包含 `qtn-node` Commonware BFT + 统一主动安全 `GF(2^4) \subset GF(2^128)` `qtn-mpc` + `qtn-zk` Plonky3 `KoalaBear` STARK 多进程栈，以及单机 `qtn-core --serve --dev-single-host-direct-sign --dev` 联调模拟器；线协议、存储 Schema 与签名密钥库等内部版本号将在公开测试网启动时统一重置为 `1`），并非已完成外部审计的生产主网软件。本文明确区分 *（1）当前已实现的多进程测试网能力*、*（2）单机联调模拟器边界* 与 *（3）外部第三方密码学审计、FIPS 140-3 Level 3 HSM 及 CCADB 主网上线前置条件*。
 
 - **官方域名与 DNS `CAA` 标识**：`quantumtrust.network`（`0 issue "quantumtrust.network"`）
 - **官方代码仓库**：`https://github.com/quantumtrust-network/qtn`
@@ -147,6 +147,7 @@ $$\text{外部真实付费流入（法币 / USDC} \rightarrow \text{QTN 买入�
 | MTC 90 天 / `PQ-ICCSA` 入树与轮换（`RegisterMtcCert { shortlived: false }`） | **`5`** | 紧凑 Merkle 透明日志写入 |
 | **证书 / ACME / `PQ-ICCSA` 吊销（`RevokeCert`）** | **`0`** | **签发时已预付，即使 `0 Gas` 账户也永不阻断紧急吊销！** |
 | `sys::pq_vetkd_derive`（`DeriveVetKdIdentityKey` / `CallAppVaultDerive` / `CallTimelockDerive`） | **`50`** | `9-of-13` `KoalaBear` STARK 绑定 Module-MP12 可复用身份密钥提取 |
+| `DeriveVetKdByKey` | **50** | 启用 K₀ 预留策略后可用。失败时每次授权扣 10 Gas，最低扣 5 Gas。 |
 | `9-of-13` 门限 X.509 7 天短期证书（`shortlived: true`） | **`80`** | `shortlived` ACME profile / 链上短期签发（较 90 天优惠 `33%`） |
 | `9-of-13` 门限 X.509 90 天（`shortlived: false`） | **`120`** | 含多视角 dACME 校验 + `9-of-13` `ML-DSA-65` 门限签名 + 预付吊销 |
 
@@ -210,9 +211,9 @@ $$\text{外部真实付费流入（法币 / USDC} \rightarrow \text{QTN 买入�
 | 模块 | 当前多机测试网与模拟器现状 | 主网上线前置条件 |
 | :--- | :--- | :--- |
 | **BFT 共识引擎** | 多机 `qtn-validator` 基于 Commonware `simplex` + 可归因 FIPS 204 `ML-DSA-65` 投票（另有单机模拟器 `FastConsensusPlane`） | 跨地域广域网激励测试网压测 + 外部独立共识审计 |
-| **DKG 与门限签名** | `crates/qtn-mpc` Profile P2 无发牌方 DKG、硬件 `GF(2^128)` SPDZ MAC、无偏 20-bit FIPS 204 16 槽 Nonce（整包 `~97%` 命中率）与独立隔离副本金库（被拒槽 `z` 零泄露） | 全量分布式离线预处理压测与外部独立第三方密码学审计 |
+| **DKG 与门限签名** | `crates/qtn-mpc` Profile P2 无发牌方 DKG、硬件 `GF(2^128)` SPDZ MAC、无偏 20-bit FIPS 204 16 槽 Nonce（整包 `~97%` 命中率）与独立隔离副本密钥库（被拒槽 `z` 零泄露） | 全量分布式离线预处理压测与外部独立第三方密码学审计 |
 | **传输层机密性** | `qtn-node` 采用 `X25519 + FIPS 203 ML-KEM-768 + ML-DSA-65` 后量子混合传输，`qtn-mpc` 采用 `1-RTT` 双向后量子 AEAD 流 | 外部协议安全复核与硬件密钥库集成 |
-| **持久化与防重放墓碑** | 四支柱 `QtnStorageEngine`（`p64k` QMDB + `ColdCanonicalArchive` / 24h `PrunableAuthArchive` / `LandmarkAnchorStore` + 高度-8 RFC 9162 `L1HeaderTiledLog` + `MtcTiledLogStore`）与 `128 B` `fixed::Journal` WAL（公开测试网启动时存储与金库版本号统一重置为 `1`） | 硬件 HSM 单调计数器与物理断电故障全量验收 |
+| **持久化与防重放墓碑** | 四支柱 `QtnStorageEngine`（`p64k` QMDB + `ColdCanonicalArchive` / 24h `PrunableAuthArchive` / `LandmarkAnchorStore` + 高度-8 RFC 9162 `L1HeaderTiledLog` + `MtcTiledLogStore`）与 `128 B` `fixed::Journal` WAL（公开测试网启动时存储与密钥库版本号统一重置为 `1`） | 硬件 HSM 单调计数器与物理断电故障全量验收 |
 | **MTC 树结构** | `draft-ietf-plants-merkle-tree-certs` 高度-8（`8,192 B` 瓦片）`C2SP mtc-tlog` 双轨追加型日志（`Track A log 1..=32768`、`Track B log 32769..=65535`）+ Standalone 与 0 签名 Landmark-Relative X.509 MTC | 浏览器互通联调与 CCADB / Chrome CQRP 根库合规审计 |
 | **dACME 域名核验** | 默认公网 DNS `HTTP-01`（私网 SSRF 屏蔽；回环模式仅限 `--dev`）+ 加固的 `dns-01`（泛域名、TC→TCP、CNAME）+ 经单一解析器的 RFC 8659 `CAA`；副本守护进程兼任证明者，每个名称各自达到独立法定数（13 个中的 9 个），与 ICA 签名者分离 | 由分布在独立 ASN 的 L1 验证者出具证明：多视点 DNS / HTTP / CAA 交叉核验与 `TLS-ALPN-01` |
 | **区块重放与归档** | 基于内存中保留的完整区块（`qtn-core` 最近 128 个；`qtn-node` 支持持久化 `zstd` `BlockArchive`）的 `replay_block` | 多运营商归档镜像与外部审计工具链 |

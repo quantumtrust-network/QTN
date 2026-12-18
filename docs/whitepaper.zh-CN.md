@@ -166,10 +166,12 @@ QTN 在核心信任平面彻底淘汰对大整数分解、椭圆曲线离散对�
 
 ### 4.3 Module-MP12 真正离线门限机密密钥派生（`PQ-vetKD`，FO IND-CCA2）
 
+[多主钥正确性研究](research/pq-vetkd/paper.zh-CN.md) 在当前参数下排除了 17 位量化方案。精确 30 位套件的条件解码界针对诚实加密，不能推出完整构造的主动安全性。现有共识只接入可选的 K₀ 额度策略。
+
 QTN 基于 **Module-MP12 格陷门**（参数 $k = 6, m_0 = 12, b = 64, \ell = 5, m_1 = 30, \mathrm{sk} = 42$ ，多项式环 $R_Q = \mathbb{Z}_Q[X] / (X^{256} + 1)$ ，模数 $Q = 2^{30} - 2^{18} + 1 = 1,073,479,681$ ，具备 `148.0-bit` 经典 / `134.4-bit` 量子 Core-SVP 强度）构建真正离线的门限身份密钥提取与加解密：
 
 1. **发送方纯离线加密（`~30 µs`，`0` STARK、`0` Gas、`0` RPC）**：发送方直接面向静态主公钥 $\mathsf{MPK} = (\rho_A, B = G - A_0 R \bmod Q)$ 与链 ID 绑定的目标授权域（`AccountPrivate`、`VerifiedDomain`、`TimeLock`、`TimeLockUnixSec`）执行 Fujisaki-Okamoto IND-CCA2 确定性重加密变换，无需按密文生成任何零知识证明或上链交互。
-2. **乐观单轮盲化可复用密钥提取（争议按需触发 58 查询 Proven Johnson-Bound `112 × 4,096` `KoalaBear` `VetKdExtractShareAir`）**：获授权接收方仅需提取 **1 次**可复用身份私钥 $\mathbf{sk} _ {\mathsf{id}}$ 。各参与副本运行主动安全不经意 `SampleG`（`sample_g_draws = 1` ，参数 $\sigma _ G = 150$ 、 $\sigma _ {\mathrm{pre}} = 150,000$ 、 $\beta _ {\mathrm{sk}} = 1,125,000$ ，零公开 `SampleG` 种子）与稠密三元 $\mathbb{Z}_Q[Y] / (Y^{2048} + 1)$ Ring-LWE 传输盲化，在物理 `fsync` `128 B` WAL 墓碑后释放盲化分片（乐观正常路径 `0` STARK，争议裁决按需触发 `58` 查询 `131.70-bit` Proven Johnson-Bound / `134.12-bit` 猜想口径 `VetKdExtractShareAir`）。 “单轮”指接收方只需一轮请求和回执。签名者内部使用多轮认证 Mesh 交互，先持久化真实槽号，再读取一次性材料。返回贡献前，金库同步写入争议所需的原始路径和摘要。
+2. **乐观单轮盲化可复用密钥提取（争议按需触发 58 查询 Proven Johnson-Bound `112 × 4,096` `KoalaBear` `VetKdExtractShareAir`）**：获授权接收方仅需提取 **1 次**可复用身份私钥 $\mathbf{sk} _ {\mathsf{id}}$ 。各参与副本运行主动安全不经意 `SampleG`（`sample_g_draws = 1` ，参数 $\sigma _ G = 150$ 、 $\sigma _ {\mathrm{pre}} = 150,000$ 、 $\beta _ {\mathrm{sk}} = 1,125,000$ ，零公开 `SampleG` 种子）与稠密三元 $\mathbb{Z}_Q[Y] / (Y^{2048} + 1)$ Ring-LWE 传输盲化，在物理 `fsync` `128 B` WAL 墓碑后释放盲化分片（乐观正常路径 `0` STARK，争议裁决按需触发 `58` 查询 `131.70-bit` Proven Johnson-Bound / `134.12-bit` 猜想口径 `VetKdExtractShareAir`）。 “单轮”指接收方只需一轮请求和回执。签名者内部使用多轮认证 Mesh 交互，先持久化真实槽号，再读取一次性材料。返回贡献前，密钥库同步写入争议所需的原始路径和摘要。
 3. **代数自检、无限次离线解密（`~34 µs`）与跨届 MPK 不变**：接收方解盲后在本地核验 $[A_0 \mid B] \mathbf{sk} _ {\mathsf{id}} \equiv \mathbf{u} _ {\mathsf{id}} \pmod Q$ 及 $\lVert \mathbf{sk} _ {\mathsf{id}} \rVert _ {\infty} \le \beta _ {\mathrm{sk}}$ ，即可完全离线解密任意历史与未来密文；在动态委员会换届重分享后，主公钥 $\mathsf{MPK} = (\rho_A, B)$ 逐比特保持不变。
 
 ---
@@ -382,7 +384,7 @@ $$
 
 ### 10.2 三级成熟度分层与主网前置门槛（未经外部审计严禁直接用于生产）
 
-当前代码库明确区分**三级部署与信任边界**：*（1）* 单机 ACME 联调模拟器（`qtn-core --serve --dev-single-host-direct-sign --dev`，未显式传入 `--dev` 时严格失败关闭，其开发密钥由 `genesis_seed` 确定性派生，运行于独立隔离金库 `vaults/{root,ica,mirrors}/` 与外部独立 HTTP `MtcMirrorCosignerDaemon`）；*（2）* 多进程分布式 BFT 与门限节点栈（基于 Commonware `simplex` + `X25519 + ML-KEM-768 + ML-DSA-65` 后量子混合传输、L1 默克尔树区块 `MTB` 与四支柱 `QtnStorageEngine` 的 `qtn-validator`、RFC 9106 `Argon2id` `qtn-signer --passphrase-file`、`qtn-gateway`，以及统一主动安全 $\mathrm{GF}(2^4) \subset \mathrm{GF}(2^{128})$ 位切片 MPC + 58 查询 Proven Johnson-Bound `SignDisputeAir` / `ReshareDealAir` / `ReshareAccAir` / `FinalityAggregateAir`、Module-MP12 真正离线 FO-IBE + 乐观 `PQ-vetKD` 与双轨高度-8 瓦片 IETF PLANTS MTC 日志——注：开发期内部协议/存储/金库格式号在公开测试网创世时将统一重置为 `1`）；*（3）* 上线主网前必须跨越的四道认证门控：
+当前代码库明确区分**三级部署与信任边界**：*（1）* 单机 ACME 联调模拟器（`qtn-core --serve --dev-single-host-direct-sign --dev`，未显式传入 `--dev` 时严格失败关闭，其开发密钥由 `genesis_seed` 确定性派生，运行于独立隔离密钥库 `vaults/{root,ica,mirrors}/` 与外部独立 HTTP `MtcMirrorCosignerDaemon`）；*（2）* 多进程分布式 BFT 与门限节点栈（基于 Commonware `simplex` + `X25519 + ML-KEM-768 + ML-DSA-65` 后量子混合传输、L1 默克尔树区块 `MTB` 与四支柱 `QtnStorageEngine` 的 `qtn-validator`、RFC 9106 `Argon2id` `qtn-signer --passphrase-file`、`qtn-gateway`，以及统一主动安全 $\mathrm{GF}(2^4) \subset \mathrm{GF}(2^{128})$ 位切片 MPC + 58 查询 Proven Johnson-Bound `SignDisputeAir` / `ReshareDealAir` / `ReshareAccAir` / `FinalityAggregateAir`、Module-MP12 真正离线 FO-IBE + 乐观 `PQ-vetKD` 与双轨高度-8 瓦片 IETF PLANTS MTC 日志——注：开发期内部协议/存储/密钥库格式号在公开测试网创世时将统一重置为 `1`）；*（3）* 上线主网前必须跨越的四道认证门控：
 
 1. **外部独立第三方密码学审计**：对统一诚实多数恶意安全位切片 MPC 引擎（`bitsliced_mpc` / `qtn-mpc`）、分布式私有 `SampleG` `pq_vetkd` 及 `KoalaBear` 5 次扩域 Plonky3 AIR 约束取得正式独立第三方审计签字。
 2. **运维方授权 `SystemOp` → 全量去中心化用户/验证者签名交易**：单机 ACME 模拟器侧生成的 `SystemOp` 由网关运维方授权封入区块（水龙头与欢迎赠送默认关闭，仅 `--dev` 开启）；主网须在全部入口消除运维方特权操作并配套多运营商归档镜像。

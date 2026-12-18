@@ -248,16 +248,7 @@ impl WorkerNetwork {
         )?;
         let (h, d) = head.checkpoint();
         head.still_fresh()?;
-        v.checkpoint(h, d, usage.master.used, scope).await?;
-        v.observe_slot_usage(
-            epoch,
-            h,
-            usage
-                .vetkd_epoch_used
-                .get(&epoch)
-                .copied()
-                .unwrap_or_default(),
-        )?;
+        v.checkpoint_accounting(h, d, usage, scope).await?;
         let net = Network {
             plan: Plan {
                 chain: chain.clone(),

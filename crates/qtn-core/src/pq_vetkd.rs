@@ -12,11 +12,11 @@
 //!      `sk_id ∈ R^{42}` **once** per identity lifetime, verifies `[A_0 | B] sk_id ≡ u_id (mod Q)`
 //!      and `||sk_id||_∞ <= beta_sk` algebraically (`0` client STARK verification on happy path),
 //!      caches `NTT(sk_id)`, and decrypts unlimited past/future ciphertexts locally offline.
-//! 2. **Zero Statistical Trapdoor Leakage (Schur-Complement Perturbation + `MP12` `SampleG`)**:
+//! 2. **Schur-complement perturbation and `MP12` `SampleG`**:
 //!    - Combines `MP12` §4.2 exact integer `SampleG` (`sigma_G = 150`) with a pre-factored `12 x 12`
 //!      Schur-complement ring perturbation `(p_0, p_1)` (`M_R = sigma_pre^2 I_{12} - sigma_G^2 (1 + alpha) R R^*`,
-//!      `sigma_pre = 150,000, beta_sk = 1,125,000`) so `Cov(sk_id) = sigma_pre^2 I_{42}` is spherical
-//!      and statistically independent of `R`.
+//!      `sigma_pre = 150,000, beta_sk = 1,125,000`) targeting spherical covariance in the ideal sampler.
+//!      Covariance alone does not establish distributional independence from `R`.
 //! 3. **Dynamic `t-of-n` & Arbitrary `NodeId` (`1..=u32::MAX`, including `NodeId > 20`)**:
 //!    - Zero `9-of-13` or `NodeId <= 13` caps; cross-epoch linear trapdoor resharing preserves
 //!      `MPK = (rho_A, B)` bit-for-bit with zero norm growth.
@@ -102,6 +102,11 @@ pub(crate) fn box_array_from_fn<T, const N: usize>(mut f: impl FnMut(usize) -> T
 
 #[path = "vetkd_protocol.rs"]
 pub mod protocol;
+pub mod lifecycle;
+mod directory;
+pub use directory::PinnedDirectory;
+mod envelope;
+pub use envelope::{TransportKeyRef, VetKdEnvelope, ENVELOPE_FORMAT, EXACT_SUITE};
 
 /// 30-bit NTT-friendly prime modulus `Q = 2^30 - 2^18 + 1 = 1,073,479,681`.
 pub const Q_MP12: u32 = Q_MP12_U64 as u32;
@@ -124,7 +129,7 @@ pub const VETKD_SIGMA_PRE: i64 = 150_000;
 /// (`VK-09`: per-coeff tail `6.38e-14`, union bound across `10,752` coeffs `< 2^{-30}`).
 pub const VETKD_BETA_SK: i32 = 1_125_000;
 /// Deterministic Euclidean `\ell_2^2` self-verification bound `(10,752 + 8 * sqrt(21,504)) * sigma_pre^2`
-/// (`VK-09`: guarantees `> 11.5 sigma` / `< 2^{-93}` DFR offline FO-IBE decryption margin).
+/// The conditional correctness bound assumes exact 30-bit c. See docs/research/pq-vetkd.
 pub const VETKD_MAX_SK_L2_SQ: u128 = 268_335_000_000_000;
 /// Clean-slate FO-IBE ciphertext wire version (`SHAKE256` constant-time `CBD_4` PRG; `VK-04`).
 pub const VETKD_IBE_CT_VERSION: u8 = 4;
@@ -971,11 +976,17 @@ pub fn pack_poly_slice_mp12_30(polys: &[PolyMp12]) -> Vec<u8> {
     out
 }
 
-pub fn unpack_poly_vec_mp12_30(bytes: &[u8], expected_polys: usize) -> Result<Vec<PolyMp12>, String> {
-    if bytes.len() != expected_polys * POLY_MP12_PACKED_BYTES {
+pub fn unpack_poly_vec_mp12_30(
+    bytes: &[u8],
+    expected_polys: usize,
+) -> Result<Vec<PolyMp12>, String> {
+    let expected_bytes = expected_polys
+        .checked_mul(POLY_MP12_PACKED_BYTES)
+        .ok_or("INVALID_MP12_PACKED_VEC_LEN")?;
+    if bytes.len() != expected_bytes {
         return Err(format!(
             "INVALID_MP12_PACKED_VEC_LEN: expected {} B ({} polys), got {} B",
-            expected_polys * POLY_MP12_PACKED_BYTES,
+            expected_bytes,
             expected_polys,
             bytes.len()
         ));
@@ -1110,16 +1121,38 @@ fn next_vetkd_lru_tick() -> u64 {
     VETKD_LRU_CLOCK.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+// Coalesce simultaneous cold starts per public seed. Hold the map lock only
+// during lookup/insertion. Invertibility search runs outside it.
 pub fn expand_mp12_public_matrices(rho_a: &[u8; 32]) -> Arc<Mp12PublicMatrices> {
     use std::sync::atomic::{AtomicU64, Ordering};
-    static CACHE: OnceLock<RwLock<BTreeMap<[u8; 32], (Arc<Mp12PublicMatrices>, AtomicU64)>>> =
-        OnceLock::new();
-    let cache = CACHE.get_or_init(|| RwLock::new(BTreeMap::new()));
-    if let Some((found, last_used)) = cache.read().unwrap().get(rho_a) {
-        last_used.store(next_vetkd_lru_tick(), Ordering::Relaxed);
-        return Arc::clone(found);
-    }
+    type Entry = (Arc<OnceLock<Arc<Mp12PublicMatrices>>>, AtomicU64);
+    static CACHE: OnceLock<RwLock<BTreeMap<[u8; 32], Entry>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    let hit = cache.read().unwrap().get(rho_a).map(|(cell, tick)| {
+        tick.store(next_vetkd_lru_tick(), Ordering::Relaxed);
+        Arc::clone(cell)
+    });
+    let cell = hit.unwrap_or_else(|| {
+        let mut w = cache.write().unwrap();
+        if w.len() >= 32 && !w.contains_key(rho_a) {
+            if let Some(key) = w
+                .iter()
+                .min_by_key(|(_, (_, t))| t.load(Ordering::Relaxed))
+                .map(|(key, _)| *key)
+            {
+                w.remove(&key);
+            }
+        }
+        Arc::clone(
+            &w.entry(*rho_a)
+                .or_insert_with(|| (Arc::default(), AtomicU64::new(next_vetkd_lru_tick())))
+                .0,
+        )
+    });
+    Arc::clone(cell.get_or_init(|| build_public_matrices(rho_a)))
+}
 
+fn build_public_matrices(rho_a: &[u8; 32]) -> Arc<Mp12PublicMatrices> {
     let mut h0 = Shake256::default();
     h0.update(b"QTN-VETKD-MP12-A0-V3|");
     h0.update(rho_a);
@@ -1180,28 +1213,20 @@ pub fn expand_mp12_public_matrices(rho_a: &[u8; 32]) -> Arc<Mp12PublicMatrices> 
         }
     }
 
-    let built = Arc::new(Mp12PublicMatrices {
+    Arc::new(Mp12PublicMatrices {
         a0,
         a0_ntt,
         a_bind,
         a_pad,
-    });
-    let mut w = cache.write().unwrap();
-    if w.len() >= 32 && !w.contains_key(rho_a) {
-        if let Some(evict_key) = w
-            .iter()
-            .min_by_key(|(_, (_, tick))| tick.load(Ordering::Relaxed))
-            .map(|(k, _)| *k)
-        {
-            w.remove(&evict_key);
-        }
-    }
-    w.insert(*rho_a, (Arc::clone(&built), AtomicU64::new(next_vetkd_lru_tick())));
-    built
+    })
 }
 
+// Store a byte-exact public input alongside the transform. A digest supplied
+// by an untrusted caller is only an index, never proof of a cache hit.
 pub(crate) struct CachedMpkNtt {
     rho_a: [u8; 32],
+    b_packed: Box<[u8]>,
+    key_id: [u8; 32],
     pub_mats: Arc<Mp12PublicMatrices>,
     b_ntt: Box<[[NttPolyMp12; VETKD_M1_MP12]; VETKD_K_MP12]>,
     /// Contiguous column-major `[A_0 | B]^T * 2^32 mod Q_MP12` centered in `[-Q/2, Q/2]` (`42 x 6`)
@@ -1213,7 +1238,7 @@ pub(crate) struct CachedMpkNtt {
 /// `b_packed` digest once at construction, eliminating per-call `172.8 KB` SHA3 hashing on hot paths).
 #[derive(Clone)]
 pub struct ValidatedVetKdMpk {
-    mpk: VetKdIbeMasterPublicKeyV3,
+    mpk: Arc<VetKdIbeMasterPublicKeyV3>,
     pub(crate) cached: Arc<CachedMpkNtt>,
 }
 
@@ -1230,7 +1255,14 @@ impl fmt::Debug for ValidatedVetKdMpk {
 impl ValidatedVetKdMpk {
     pub fn try_new(mpk: VetKdIbeMasterPublicKeyV3) -> Result<Self, String> {
         let cached = build_or_lookup_verified_mpk_ntt(&mpk)?;
-        Ok(Self { mpk, cached })
+        Ok(Self {
+            mpk: Arc::new(mpk),
+            cached,
+        })
+    }
+
+    pub fn master_key_id(&self) -> [u8; 32] {
+        self.cached.key_id
     }
 
     #[inline]
@@ -1260,15 +1292,22 @@ fn build_or_lookup_verified_mpk_ntt(
             mpk.b_packed.len()
         ));
     }
-    let expected_digest = compute_mpk_digest(&mpk.rho_a, &mpk.b_packed);
-    if !ct_eq_bytes(&expected_digest, &*mpk.mpk_digest) {
+    let hit = cache
+        .read()
+        .unwrap()
+        .get(&*mpk.mpk_digest)
+        .map(|(found, last_used)| {
+            last_used.store(next_vetkd_lru_tick(), Ordering::Relaxed);
+            Arc::clone(found)
+        });
+    if let Some(found) = hit {
+        if *mpk.rho_a == found.rho_a && mpk.b_packed.as_slice() == found.b_packed.as_ref() {
+            return Ok(found);
+        }
         return Err("INVALID_VETKD_MPK_DIGEST".into());
     }
-    if let Some((found, last_used)) = cache.read().unwrap().get(&*mpk.mpk_digest) {
-        if ct_eq_bytes(mpk.rho_a.as_slice(), &found.rho_a) {
-            last_used.store(next_vetkd_lru_tick(), Ordering::Relaxed);
-            return Ok(Arc::clone(found));
-        }
+    let expected_digest = compute_mpk_digest(&mpk.rho_a, &mpk.b_packed);
+    if !ct_eq_bytes(&expected_digest, &*mpk.mpk_digest) {
         return Err("INVALID_VETKD_MPK_DIGEST".into());
     }
     let b_polys = unpack_poly_vec_mp12_30(&mpk.b_packed, VETKD_K_MP12 * VETKD_M1_MP12)?;
@@ -1294,13 +1333,24 @@ fn build_or_lookup_verified_mpk_ntt(
         }
     }
     let built = Arc::new(CachedMpkNtt {
+        b_packed: mpk.b_packed.as_slice().into(),
+        key_id: qtn_zk::threshold::hash(
+            "VetKdMaster",
+            &("MP12-6x12-V3", mpk.rho_a, &mpk.b_packed, mpk.mpk_digest),
+        )?,
         rho_a: *mpk.rho_a,
         pub_mats,
         b_ntt,
         ab_t_mont_centered,
     });
     let mut w = cache.write().unwrap();
-    if w.len() >= 32 && !w.contains_key(&*mpk.mpk_digest) {
+    if let Some((existing, _)) = w.get(&*mpk.mpk_digest) {
+        return Ok(Arc::clone(existing));
+    }
+    // 32 x 615,168 bytes for the three per-key arrays (<19 MiB).
+    // Validated handles can outlive eviction. Public matrices have a separate cache.
+    const MAX_CACHED_MPKS: usize = 32;
+    if w.len() >= MAX_CACHED_MPKS {
         if let Some(evict_key) = w
             .iter()
             .min_by_key(|(_, (_, tick))| tick.load(Ordering::Relaxed))
@@ -2064,6 +2114,11 @@ impl VetKdIdentityScope {
         chain_id: &str,
         suffix: &'a str,
     ) -> Result<(String, &'a str), String> {
+        if let Self::VerifiedDomain { identity_uri } = self {
+            // Apply exactly the same URI rules as the on-chain identity registry.
+            // In particular, hostnames are lowercase while paths keep their case.
+            crate::identity::classify_identity_uri(identity_uri)?;
+        }
         let identity = normalize_vetkd_sub_identity(self, suffix);
         crate::chain_kernel::validate_vetkd_identity_suffix(identity)?;
         Ok((
@@ -3356,9 +3411,7 @@ fn pack_deterministic_kem_streaming(
     for bit_idx in 0..MP12_N {
         let mut v = canon_signed_2q_mp12((acc[bit_idx] as i32) + cbd_buf[bit_idx]);
         let bit = ((seed_m[bit_idx >> 3] >> (bit_idx & 7)) & 1) as u32;
-        if bit == 1 {
-            v = add_mp12_fast(v, half_q);
-        }
+        v = add_mp12_fast(v, half_q * bit);
         kem_packed[cv_off + bit_idx] = compress_8(v);
     }
     cbd_buf.zeroize();
@@ -3409,9 +3462,7 @@ fn verify_deterministic_kem_streaming(
     for bit_idx in 0..MP12_N {
         let mut v = canon_signed_2q_mp12((acc[bit_idx] as i32) + cbd_buf[bit_idx]);
         let bit = ((seed_m[bit_idx >> 3] >> (bit_idx & 7)) & 1) as u32;
-        if bit == 1 {
-            v = add_mp12_fast(v, half_q);
-        }
+        v = add_mp12_fast(v, half_q * bit);
         diff_acc |= (compress_8(v) ^ cv_raw[bit_idx]) as u64;
     }
     cbd_buf.zeroize();
@@ -3432,15 +3483,35 @@ pub fn try_vetkd_ibe_encrypt<R: Rng>(
     rng: &mut R,
 ) -> Result<VetKdIbeCiphertextV3, String> {
     let cached = get_cached_mpk_ntt(mpk)?;
-    let u_cached = get_cached_identity_syndrome_ntt(&mpk.mpk_digest, canister_scope, identity);
+    encrypt_cached(
+        &cached,
+        &mpk.mpk_digest,
+        &mpk.mpk_digest,
+        canister_scope,
+        identity,
+        plaintext,
+        rng,
+    )
+}
+
+fn encrypt_cached<R: Rng>(
+    cached: &CachedMpkNtt,
+    mpk_digest: &[u8; 32],
+    binding: &[u8; 32],
+    canister_scope: &str,
+    identity: &str,
+    plaintext: &[u8],
+    rng: &mut R,
+) -> Result<VetKdIbeCiphertextV3, String> {
+    let u_cached = get_cached_identity_syndrome_ntt(mpk_digest, canister_scope, identity);
 
     let mut seed_m = [0u8; 32];
     rng.fill(&mut seed_m);
     let (mut r_coins, mut k_aead, nonce_bytes) =
-        derive_fo_g_coins(&mpk.mpk_digest, canister_scope, identity, &seed_m);
+        derive_fo_g_coins(binding, canister_scope, identity, &seed_m);
     let kem_packed =
-        pack_deterministic_kem_streaming(&cached, &u_cached.u_mont_centered, &seed_m, &r_coins);
-    let aad = build_ibe_aad(&mpk.mpk_digest, canister_scope, identity);
+        pack_deterministic_kem_streaming(cached, &u_cached.u_mont_centered, &seed_m, &r_coins);
+    let aad = build_ibe_aad(binding, canister_scope, identity);
 
     let mut buf = plaintext.to_vec();
     let cipher = ChaCha20Poly1305::new((&k_aead).into());
@@ -3543,8 +3614,9 @@ pub fn build_derived_identity_key(
     mpk: &VetKdIbeMasterPublicKeyV3,
     canister_scope: &str,
     identity: &str,
-    mut sk_signed: Box<[[i32; MP12_N]; VETKD_SK_POLYS_MP12]>,
+    sk_signed: Box<[[i32; MP12_N]; VETKD_SK_POLYS_MP12]>,
 ) -> Result<VetKdDerivedIdentityKeyV3, String> {
+    let mut sk_signed = SecretMatrix(sk_signed);
     let cached_mpk = get_cached_mpk_ntt(mpk)?;
     let mut sk_polys_ntt = verify_derived_identity_key(mpk, canister_scope, identity, &sk_signed)?;
     let sk_ntt_mont_centered = box_array_from_fn(|k| {
@@ -3582,7 +3654,7 @@ pub fn build_derived_identity_key(
     rej_h.update(&scope_digest);
     rej_h.update((identity.len() as u32).to_be_bytes());
     rej_h.update(identity.as_bytes());
-    for p in sk_signed.iter_mut() {
+    for p in sk_signed.0.iter_mut() {
         for c in p.iter() {
             rej_h.update(c.to_le_bytes());
         }
@@ -3614,9 +3686,18 @@ pub fn vetkd_ibe_decrypt(
         || mpk.b_packed.len() != VETKD_MPK_B_PACKED_BYTES
         || !ct_eq_bytes(&*mpk.mpk_digest, &sk_id.mpk_digest)
         || !ct_eq_bytes(&*mpk.rho_a, &sk_id.cached_mpk.rho_a)
+        || mpk.b_packed.as_slice() != sk_id.cached_mpk.b_packed.as_ref()
     {
         return Err("VETKD_MPK_DIGEST_MISMATCH".into());
     }
+    decrypt_cached(&mpk.mpk_digest, sk_id, ciphertext)
+}
+
+fn decrypt_cached(
+    binding: &[u8; 32],
+    sk_id: &VetKdDerivedIdentityKeyV3,
+    ciphertext: &VetKdIbeCiphertextV3,
+) -> Result<Vec<u8>, String> {
     let id_str = core::str::from_utf8(&sk_id.sub_identity)
         .map_err(|_| "INVALID_UTF8_IDENTITY".to_string())?;
     ciphertext.validate_structure(&sk_id.canister_scope, id_str)?;
@@ -3666,9 +3747,10 @@ pub fn vetkd_ibe_decrypt(
         seed_m[bit_idx >> 3] |= bit << (bit_idx & 7);
     }
 
+    inner.zeroize();
     // Constant-time streaming FO re-encryption check (`2 KB` L1 working set!):
     let (mut r_coins, mut k_honest, n_honest) =
-        derive_fo_g_coins(&mpk.mpk_digest, &sk_id.canister_scope, id_str, &seed_m);
+        derive_fo_g_coins(binding, &sk_id.canister_scope, id_str, &seed_m);
     let diff_acc = verify_deterministic_kem_streaming(
         cached,
         &sk_id.u_id_mont_centered,
@@ -3688,7 +3770,7 @@ pub fn vetkd_ibe_decrypt(
         n_use[i] = (n_honest[i] & ok_mask) | (n_rej[i] & !ok_mask);
     }
 
-    let aad = build_ibe_aad(&mpk.mpk_digest, &ciphertext.canister_scope, &ciphertext.identity);
+    let aad = build_ibe_aad(binding, &ciphertext.canister_scope, &ciphertext.identity);
     let mut buf = ciphertext.encrypted_payload.to_vec();
     let cipher = ChaCha20Poly1305::new((&k_use).into());
     let res = cipher.decrypt_inout_detached(
@@ -3721,36 +3803,15 @@ impl ValidatedVetKdMpk {
         plaintext: &[u8],
         rng: &mut R,
     ) -> Result<VetKdIbeCiphertextV3, String> {
-        let u_cached =
-            get_cached_identity_syndrome_ntt(&self.mpk.mpk_digest, canister_scope, identity);
-        let mut seed_m = [0u8; 32];
-        rng.fill(&mut seed_m);
-        let (mut r_coins, mut k_aead, nonce_bytes) =
-            derive_fo_g_coins(&self.mpk.mpk_digest, canister_scope, identity, &seed_m);
-        let kem_packed = pack_deterministic_kem_streaming(
+        encrypt_cached(
             &self.cached,
-            &u_cached.u_mont_centered,
-            &seed_m,
-            &r_coins,
-        );
-        let aad = build_ibe_aad(&self.mpk.mpk_digest, canister_scope, identity);
-        let mut buf = plaintext.to_vec();
-        let cipher = ChaCha20Poly1305::new((&k_aead).into());
-        let tag = cipher
-            .encrypt_inout_detached((&nonce_bytes).into(), &aad, buf.as_mut_slice().into())
-            .map_err(|_| "VETKD_AEAD_ENCRYPT_FAILED".to_string());
-        seed_m.zeroize();
-        r_coins.zeroize();
-        k_aead.zeroize();
-        let tag = tag?;
-        Ok(VetKdIbeCiphertextV3 {
-            version: VETKD_IBE_CT_VERSION,
-            canister_scope: canister_scope.to_string(),
-            identity: identity.to_string(),
-            kem_packed: ByteBuf::from(kem_packed),
-            encrypted_payload: ByteBuf::from(buf),
-            aead_tag: ByteArray::new(tag.into()),
-        })
+            self.mpk_digest(),
+            self.mpk_digest(),
+            canister_scope,
+            identity,
+            plaintext,
+            rng,
+        )
     }
 
     pub fn decrypt(
@@ -3758,7 +3819,11 @@ impl ValidatedVetKdMpk {
         sk_id: &VetKdDerivedIdentityKeyV3,
         ciphertext: &VetKdIbeCiphertextV3,
     ) -> Result<Vec<u8>, String> {
-        vetkd_ibe_decrypt(&self.mpk, sk_id, ciphertext)
+        // Handles from distinct cache generations may still identify the same MPK.
+        if self.cached.key_id != sk_id.cached_mpk.key_id || self.mpk_digest() != &sk_id.mpk_digest {
+            return Err("VETKD_MPK_DIGEST_MISMATCH".into());
+        }
+        decrypt_cached(self.mpk_digest(), sk_id, ciphertext)
     }
 }
 
@@ -4200,6 +4265,30 @@ pub fn run_pq_vetkd_dkg_with_ids<R: Rng>(
     pool_slots: usize,
     prf_books: &BTreeMap<NodeId, PairwisePrfBook>,
     rng: &mut R,
+) -> Result<
+    (
+        VetKdIbeMasterPublicKeyV3,
+        BTreeMap<NodeId, ReplicaVetKdShare>,
+    ),
+    String,
+> {
+    let mut rho_a = [0u8; 32];
+    rng.fill(&mut rho_a);
+    run_pq_vetkd_dkg_with_rho(
+        epoch, threshold, member_ids, pool_slots, prf_books, rho_a, rng,
+    )
+}
+
+/// Local simulation only. Independent draws of R under an authenticated,
+/// common public matrix. The distributed protocol lives in qtn-mpc.
+pub fn run_pq_vetkd_dkg_with_rho<R: Rng>(
+    epoch: u64,
+    threshold: usize,
+    member_ids: &[NodeId],
+    pool_slots: usize,
+    prf_books: &BTreeMap<NodeId, PairwisePrfBook>,
+    rho_a: [u8; 32],
+    rng: &mut R,
 ) -> Result<(VetKdIbeMasterPublicKeyV3, BTreeMap<NodeId, ReplicaVetKdShare>), String> {
     if threshold < 2
         || threshold > MAX_VETKD_THRESHOLD
@@ -4216,8 +4305,6 @@ pub fn run_pq_vetkd_dkg_with_ids<R: Rng>(
     }
     let _ = lagrange_mp12_at_zero(member_ids)?;
 
-    let mut rho_a = [0u8; 32];
-    rng.fill(&mut rho_a);
     let pub_mats = expand_mp12_public_matrices(&rho_a);
 
     // Mod-5 multi-dealer uniform `U[-2, 2]` trapdoor `R ∈ R^{12 x 30}` (`>= f + 1` independent dealers):
@@ -5373,6 +5460,11 @@ struct PersistedReplicaVetKdVaultV3 {
     lr_q2_packed: ByteBuf,
     #[cbor(key = 9)]
     detached: bool,
+    // Shared rho_a cannot distinguish independent keys. Older single-key
+    // payloads remain readable in their original legacy vault only.
+    #[cbor(key = 10)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    master_key_id: Option<ByteArray<32>>,
 }
 
 impl Drop for PersistedReplicaVetKdVaultV3 {
@@ -5886,6 +5978,7 @@ fn encode_replica_vault(
         public_anchor,
         pool_slots,
         rho_a: rep.mpk.rho_a,
+        master_key_id: Some(ByteArray::new(rep.mpk.master_key_id()?)),
     };
     let bytes = Zeroizing::new(cbor2::to_canonical_vec(&persisted).map_err(|e| e.to_string())?);
     if bytes.len() > MAX_VETKD_VAULT_BYTES {
@@ -5920,7 +6013,10 @@ fn decode_and_verify_vetkd_vault_openings(
     let persisted: PersistedReplicaVetKdVaultV3 = cbor2::from_slice(raw_cbor)
         .map_err(|e| format!("VETKD_VAULT_CBOR_DECODE_FAILED: {e}"))?;
     if let Some(mpk) = expected_mpk {
-        let _ = get_cached_mpk_ntt(mpk)?;
+        let key_id = mpk.master_key_id()?;
+        if persisted.master_key_id.is_some_and(|k| *k != key_id) {
+            return Err("VETKD_VAULT_MASTER_KEY_MISMATCH".into());
+        }
         if !ct_eq_bytes(&*persisted.rho_a, &*mpk.rho_a) {
             return Err("VETKD_VAULT_RHO_A_MISMATCH".into());
         }
@@ -7972,3 +8068,6 @@ mod tests {
         assert_eq!(recv_ratchet.open_next(s1, b"hdr1", &c1).unwrap(), b"second-secret");
     }
 }
+
+#[cfg(test)]
+mod measurements;

@@ -51,6 +51,8 @@ use zeroize::{Zeroize, Zeroizing};
 mod material;
 #[path = "signer_vetkd_slots.rs"]
 mod slots;
+#[path = "signer_vetkd_masters.rs"]
+mod masters;
 
 const VAULT_MAGIC: &[u8; 8] = b"QTNVLT21";
 const VAULT_FORMAT_VERSION: u16 = 26;
@@ -864,7 +866,7 @@ pub struct IsolatedSignerVault<E: StorageContext> {
     consumed_bundle_slots: BTreeSet<(ThresholdKeySlot, u64, u64, u32)>,
     consumed_whole_bundles: BTreeSet<u64>,
     consumed_any_slot_bundles: BTreeSet<u64>,
-    consumed_vetkd_sessions: BTreeSet<u64>,
+    legacy_vetkd_sessions: BTreeSet<u64>,
     cached_vetkd_share: Option<VerifiedPool>,
 }
 
@@ -932,6 +934,10 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         epoch: u64,
         mpk: &qtn_core::pq_vetkd::PqVetKdMasterPublicKey,
     ) -> Result<Arc<qtn_core::pq_vetkd::ReplicaVetKdShare>, String> {
+        self.check_not_poisoned()?;
+        if self.data.vetkd_mp12_payload.is_none() {
+            return self.load_imported_master(epoch, mpk);
+        }
         let raw_payload = self
             .data
             .vetkd_mp12_payload
@@ -1130,7 +1136,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             consumed_bundle_slots: BTreeSet::new(),
             consumed_whole_bundles: BTreeSet::new(),
             consumed_any_slot_bundles: BTreeSet::new(),
-            consumed_vetkd_sessions: BTreeSet::new(),
+            legacy_vetkd_sessions: BTreeSet::new(),
             cached_vetkd_share: None,
         };
         vault.replay_existing_wal().await?;
@@ -1226,7 +1232,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             consumed_bundle_slots: BTreeSet::new(),
             consumed_whole_bundles: BTreeSet::new(),
             consumed_any_slot_bundles: BTreeSet::new(),
-            consumed_vetkd_sessions: BTreeSet::new(),
+            legacy_vetkd_sessions: BTreeSet::new(),
             cached_vetkd_share: None,
         };
         vault.replay_existing_wal().await?;
@@ -1323,9 +1329,14 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
                 }
             }
             NonceTombstoneKind::VetKdSession => {
-                self.consumed_vetkd_sessions.insert(frame.primary_id);
-                if frame.key_id != [0; 32] {
-                    if let Some(cached) = self.matching_pool() {
+                // Scoped sessions already have an exact (K, session) index.
+                if frame.key_id == [0; 32] {
+                    self.legacy_vetkd_sessions.insert(frame.primary_id);
+                } else {
+                    if let Some(cached) = self.matching_pool().filter(|p| {
+                        p.share.epoch == frame.epoch
+                            && p.share.mpk.master_key_id().ok() == Some(frame.key_id)
+                    }) {
                         cached
                             .share
                             .runtime_slots
@@ -1363,20 +1374,36 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         usage: u64,
         scope: [u8; 32],
     ) -> Result<(), String> {
+        self.checkpoint_inner(h, digest, usage, scope, None, None)
+            .await
+    }
+
+    pub(crate) async fn checkpoint_inner(
+        &mut self,
+        h: u64,
+        digest: [u8; 32],
+        usage: u64,
+        scope: [u8; 32],
+        watermarks: Option<Vec<u8>>,
+        observed: Option<([u8; 32], u64)>,
+    ) -> Result<(), String> {
         if let Some((old, prior, used, identity)) = self.verified_checkpoint()? {
             if h < old || (h == old && digest != prior) || usage < used || identity != scope {
                 return Err("rollback or foreign vault".into());
             }
         }
-        if self.verified_checkpoint()? == Some((h, digest, usage, scope)) {
+        if watermarks.is_none() && self.verified_checkpoint()? == Some((h, digest, usage, scope)) {
             return Ok(());
         }
         self.retire_allocations(Some(h)).await?;
         self.expire_disputes(h).await?;
-        self.expire_vetkd_slots(h).await?;
+        self.expire_vetkd_slots(h, observed).await?;
         let mut meta = self.take_vault_meta()?;
         self.poisoned = true;
 
+        if let Some(watermarks) = watermarks {
+            meta.put(masters::watermark_key(), watermarks);
+        }
         meta.put(
             U64::new(0, 2),
             [
@@ -1553,6 +1580,9 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         if frame.key_slot != self.data.key_slot || frame.epoch != self.data.epoch {
             return Err("wrong WAL epoch or slot".into());
         }
+        if frame.kind == NonceTombstoneKind::VetKdSession {
+            self.check_scoped_reservation(&frame)?;
+        }
         self.journal_index.accept(frame)?;
         self.append_and_sync_frame(frame).await
     }
@@ -1665,7 +1695,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
     /// Atomically tombstones a `PQ-vetKD` `session_id` in `fixed::Journal` (`append` + `sync`).
     pub async fn consume_vetkd_session(&mut self, session_id: u64) -> Result<u64, String> {
         self.check_not_poisoned()?;
-        if self.consumed_vetkd_sessions.contains(&session_id) {
+        if self.legacy_vetkd_sessions.contains(&session_id) {
             return Err(format!(
                 "VETKD_REPLAY_ABORT: session_id {session_id} already tombstoned in WAL"
             ));
@@ -1731,8 +1761,19 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             ))
     }
 
+    /// Legacy (unscoped) sessions only. Scoped WAL records never reserve this namespace.
     pub fn is_vetkd_session_consumed(&self, session_id: u64) -> bool {
-        self.consumed_vetkd_sessions.contains(&session_id)
+        self.is_vetkd_session_consumed_for(&[0; 32], session_id)
+    }
+
+    pub fn is_vetkd_session_consumed_for(&self, key_id: &[u8; 32], session_id: u64) -> bool {
+        if *key_id == [0; 32] {
+            self.legacy_vetkd_sessions.contains(&session_id)
+        } else {
+            self.journal_index
+                .derived
+                .contains_key(&(*key_id, session_id))
+        }
     }
 
     pub fn consumed_bundle_count(&self) -> usize {
@@ -1740,7 +1781,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
     }
 
     pub fn consumed_vetkd_count(&self) -> usize {
-        self.consumed_vetkd_sessions.len()
+        self.legacy_vetkd_sessions.len() + self.journal_index.derived.len()
     }
 
     pub fn wal_frame_count(&self) -> u64 {
@@ -1989,6 +2030,9 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         rotation: Option<crate::authorization::VerifiedRotation>,
         passphrase: &[u8],
     ) -> Result<(), String> {
+        if self.has_scoped_masters()? {
+            return Err("batch handover required for imported vetKD masters".into());
+        }
         // Build a separate payload. Replacing fields on a clone would drop
         // copies of the retired secrets before SignerVaultData::drop.
         let mut next = SignerVaultData {
@@ -2940,7 +2984,7 @@ mod tests {
                 })
                 .await
                 .is_err());
-            v.observe_slot_usage(2, 60, 439).unwrap();
+            v.observe_legacy_slot_usage(2, 60, 439).unwrap();
             v.checkpoint(101, [1; 32], 810, [11; 32]).await.unwrap();
             v.open_reserved_slot(&loaded, &frame).unwrap();
             v.checkpoint(102, [2; 32], 810, [11; 32]).await.unwrap();

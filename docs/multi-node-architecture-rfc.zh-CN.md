@@ -3,7 +3,7 @@
 **[English](multi-node-architecture-rfc.md) | [简体中文](multi-node-architecture-rfc.zh-CN.md)** · [白皮书](whitepaper.zh-CN.md) · [协议蓝图](blueprint.zh-CN.md) · [门限 ML-DSA-65](threshold-mldsa65.zh-CN.md) · [PQ-vetKD](pq-vetkd.zh-CN.md) · [MTC 证书](merkle-tree-certificates.zh-CN.md) · [治理与权责规范](governance-and-roles.zh-CN.md) · [用户与开发者指南](user-guide.zh-CN.md) · [AccountId 规范](account-id-design.zh-CN.md) · [API 参考](api-reference.md)
 
 - **文档状态**：**全部实施完成（M1、M2、M3、M4 已全部落地 `main`）** — 已满足首个公开多主机测试网启动条件（外部独立审计与 Track A HSM / CCADB 认证作为主网上线门控）
-- **协议基线**：`qtn-core` + `qtn-zk` + `qtn-mpc` + `qtn-node`（Clean-Slate 核心子系统与 [RFC-002](storage-architecture-rfc.zh-CN.md) 四支柱存储架构；公开测试网启动时内部协议、存储与金库版本号将统一重置为 `1`）
+- **协议基线**：`qtn-core` + `qtn-zk` + `qtn-mpc` + `qtn-node`（Clean-Slate 核心子系统与 [RFC-002](storage-architecture-rfc.zh-CN.md) 四支柱存储架构；公开测试网启动时内部协议、存储与密钥库版本号将统一重置为 `1`）
 - **核心技术栈**：
   - **零知识证明后端**：**Plonky3**（纯 Rust 原生 31-bit `KoalaBear` 5 次扩域 + `Poseidon2KoalaBear<16>` + SIMD LogUp AIR STARK；后量子、透明、无信任设置）
   - **多主机 BFT 共识、网络与存储**：**Commonware**（`commonware-consensus::simplex`、`commonware-p2p`、`commonware-runtime` 确定性与 `storage::faulty` 混沌仿真器、`commonware-storage` 四支柱 `qmdb::current` + `mmb::full` + `archive` + `fixed::Journal`）
@@ -12,7 +12,7 @@
 
 > 本文记录 M1–M4 的原型设计。[Simplex 门限协议实现说明](threshold-protocol-21.zh-CN.md) 列出当前执行路径与发布条件。生产签名服务仍未启用。`qtn-signer --ceremony` 通过固定地址的认证 TCP 连接运行单次仪式。`--worker` 使用本地私有管道并独立向固定验证者查询终局。两个入口均不提供公网 HTTP 签名。先认证全部对端再预留仪式编号，首轮 MPC 投票前同步预留记录。
 >
-> 活跃 MPC 在认证域 `7` 下公开域元素，`Fq6` 和基域 `F_q` 的规范编码分别占 18 字节与 3 字节。位切片引擎使用 AES-256 计数器模式（套件 `2`）展开共享随机流。PRSS/DN07 掩码准备用 6 次交换，胜者释放用 4 次交换。挑战币承诺随先前的报文发送。同一仪式的节点须协调升级，保留金库和预写日志，先关闭在途尝试，再生成新库存。首批掩码可在等待终局期间准备，交付仍需独立核验终局。
+> 活跃 MPC 在认证域 `7` 下公开域元素，`Fq6` 和基域 `F_q` 的规范编码分别占 18 字节与 3 字节。位切片引擎使用 AES-256 计数器模式（套件 `2`）展开共享随机流。PRSS/DN07 掩码准备用 6 次交换，胜者释放用 4 次交换。挑战币承诺随先前的报文发送。同一仪式的节点须协调升级，保留密钥库和预写日志，先关闭在途尝试，再生成新库存。首批掩码可在等待终局期间准备，交付仍需独立核验终局。
 
 ---
 
@@ -235,7 +235,7 @@ flowchart TB
    - 每条轨道通过 `--mtc-trust FILE` 独立固定 CA 证书和镜像机构公钥。未配置该轨道时拒绝发布。WOTS 聚合器按本地地标进度保留最近 512 个已证明编号和最多 32 组提前到达的份额。
    - 按签名创世文件指定的独立见证密钥核验 dACME 证据。见证者名单与 L1 验证者及 L2 委员会分离。
 2. **`qtn-signer`（L2 门限签名与 `PQ-vetKD` 副本）**：
-   - Commonware 元数据分别保存现役与候选届的 `QTNVLT21` 加密载荷（公开测试网启动时金库格式版本号将重置为 `1`），日志使用 128 字节帧。初始化只生成身份和传输密钥，此时没有现役份额。
+   - Commonware 元数据分别保存现役与候选届的加密载荷（公开测试网启动时密钥库格式版本号将重置为 `1`），日志使用 128 字节帧。初始化只生成身份和传输密钥，此时没有现役份额。
    - 守护进程提供状态服务。工作模块在释放份额前核验当前授权、dACME、CAA 和完整 TBS。网络调度及完整分布式预处理仍待接入。
 3. **`qtn-gateway`（无状态代理）**
    - 基于持久 `UpstreamKeepAlivePool` HTTP/1.1 长连接池转发链查询、`C2SP /mtc/*` 与 `/chain/tlog/*` 瓦片、二进制 CBOR/JSON 证明，以及按 `sender` 哈希确定的 `(primary, backup)` 双投递交易路由（`POST /chain/tx` 与 `POST /chain/tx/batch`；通过 `/rpc/validators` 与各上游 `/rpc/status` 的 `validator_pk_hex` 把共识参与者下标映射到 `--validators` 条目，无法解析时回退为按已配置上游取模）。完整本地 ACME 与 PKI 接口可通过 `--acme-upstream` 反代隔离进程。
@@ -263,7 +263,7 @@ flowchart TB
 
 ## 5. 分阶段实施路线图（M1–M4 → 首个公开多机测试网上线）
 
-部署时为 Root、ICA 和 vetKD 分配独立的金库与协调进程。前两者读取离线任务目录，后者处理用户提取和 StrongBeacon。待提交目录跨重启保留，worker 在审批、开始采样和派生时独立核验证明。配置 `mpc_peers` 后，入选成员直连交换采样分片，协调器按份转发见证材料。详见[运行步骤](threshold-protocol-21.zh-CN.md#issuer-driver)。
+部署时为 Root、ICA 和 vetKD 分配独立的密钥库与协调进程。前两者读取离线任务目录，后者处理用户提取和 StrongBeacon。待提交目录跨重启保留，worker 在审批、开始采样和派生时独立核验证明。配置 `mpc_peers` 后，入选成员直连交换采样分片，协调器按份转发见证材料。详见[运行步骤](threshold-protocol-21.zh-CN.md#issuer-driver)。
 
 全部四个里程碑均为纯 Rust 自研工程，**无任何外部硬件、厂商或监管阻塞项**。首个公开多主机测试网在 M1–M4 全部完工后直接以零硬件信任终局架构上线。
 

@@ -11,7 +11,7 @@
 今天互联网的 HTTPS 与身份信任建立在两个脆弱前提之上：
 
 1. **传统公钥算法不抗量子**：无论是 `RSA` 还是椭圆曲线 `ECDSA`，在具备密码学规模的量子计算机（Shor 算法）面前都可以被直接伪造签名。
-2. **传统 CA 存在“单点金库”软肋**：传统证书机构把根私钥或签发私钥锁在单一商业公司的硬件加密机（HSM）机房里。一旦该机构遭遇供应链渗透、内部失窃或单一司法辖区的强制指令，这一把私钥就能悄无声息地为全世界任何域名签发浏览器默认信任的证书。
+2. **传统 CA 的私钥集中保管风险**：传统证书机构把根私钥或签发私钥锁在单一商业公司的硬件加密机（HSM）机房里。一旦该机构遭遇供应链渗透、内部失窃或单一司法辖区的强制指令，这一把私钥就能悄无声息地为全世界任何域名签发浏览器默认信任的证书。
 
 **抗量子门限签名（Threshold `ML-DSA-65`）** 同时消除了这两大隐患：
 
@@ -94,7 +94,7 @@ flowchart LR
 
 1. 每个隔离运行的 `qtn-signer` 进程不会盲信网关，而是**独立核验** L1 共识终局证明、`dACME` 多视角域名所有权证明、`CAA` 授权记录以及完整的待签 X.509 `TBS` 字节。
 2. 每个工作进程为本次尝试预留整包。释放份额前须同步 128 字节定长 WAL 帧。同批新增的就绪头合并同步一次，日志长度随下次元数据写入持久化。nonce 库存和投递种子使用各自的加密分区。
-3. 如果磁盘故障导致 `fsync` 失败，金库立刻进入自锁保护态（`SIGNER_VAULT_POISONED`），宁可停签也绝不冒险复用掩码；断电重启后，任何处于半途状态的预留掩码包都会被自动废弃。
+3. 如果磁盘故障导致 `fsync` 失败，密钥库立刻进入自锁保护态（`SIGNER_VAULT_POISONED`），宁可停签也绝不冒险复用掩码；断电重启后，任何处于半途状态的预留掩码包都会被自动废弃。
 
 ### 第四步：MPC 密态范数检查与单胜者揭示（化解陷阱一）
 
@@ -155,7 +155,7 @@ QuantumTrust 结合 `crates/qtn-zk` 中的 **Plonky3 后量子透明 STARK 零�
 
 **本机实测。** 输入掩码和 16 槽候选随机数是两类材料。分配票核验完成、提交获受理后，驱动器可在等待终局期间准备第一批输入掩码。实际交付仍要求独立核验终局。活跃 MPC 使用认证域 `7`、18 字节 `Fq6` 与 3 字节基域 `F_q` 编码、6 轮 PRSS/DN07 掩码准备和 4 轮承诺—揭露胜出释放，参与同一仪式的节点需要统一升级。详见[协议说明](threshold-protocol-21.zh-CN.md)。
 
-位切片共享流已统一为 AES-256 计数器模式。接收阶段若有管道掉线，驱动器仍按序处理已收投诉，禁止缺员锁定。修复版四槽准备的中位耗时为 12.72 ms（9 方）与 14.30 ms（11 方），各 12 次。单个成功候选的绑定、检查和释放为 92 次交换，各 20 次中位数为 197.17 与 263.74 ms。测量使用内存通道，不含广域网、真实金库和终局等待。详见[配对记录与安全论证](research/threshold-mldsa65/README.md)。
+位切片共享流已统一为 AES-256 计数器模式。接收阶段若有管道掉线，驱动器仍按序处理已收投诉，禁止缺员锁定。修复版四槽准备的中位耗时为 12.72 ms（9 方）与 14.30 ms（11 方），各 12 次。单个成功候选的绑定、检查和释放为 92 次交换，各 20 次中位数为 197.17 与 263.74 ms。测量使用内存通道，不含广域网、真实密钥库和终局等待。详见[配对记录与安全论证](research/threshold-mldsa65/README.md)。
 
 ---
 
@@ -180,7 +180,7 @@ CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo run --locked --profile ci -p qtn-cl
 | :--- | :--- |
 | [`crates/qtn-mpc/`](../crates/qtn-mpc/) | 纯 Rust 门限 `ML-DSA-65` MPC 引擎：硬件加速 `GF(2^128)` SPDZ MAC、`1-RTT` 后量子加密传输、无发牌方 DKG、16 槽离线预处理与密态 FIPS 204 范数校验 |
 | [`crates/qtn-zk/`](../crates/qtn-zk/) | Plonky3 `KoalaBear` STARK 证明电路：`MlDsaKoalaAir`（`DkgBind`、`NonceBind`、`SignAndShare`）、`ReshareDealAir`、`ReshareAccAir`、`SignDisputeAir` 与 `PairSeedDeriveAir` |
-| [`crates/qtn-node/src/signer_vault.rs`](../crates/qtn-node/src/signer_vault.rs) | 乒乓双备份 `QTNVLT21` 加密金库与 `128 字节` 定长帧 `fsync` 墓碑日志 |
+| [`crates/qtn-node/src/signer_vault.rs`](../crates/qtn-node/src/signer_vault.rs) | 双副本交替写入的加密密钥库与 `128 字节` 定长帧 `fsync` 墓碑日志 |
 | [`crates/qtn-node/src/signer_worker.rs`](../crates/qtn-node/src/signer_worker.rs) | 隔离 `qtn-signer` 工作进程：在释放任何签名份额前独立复核区块终局、`dACME`、`CAA` 与完整 `TBS` |
 | [`crates/qtn-core/src/threshold.rs`](../crates/qtn-core/src/threshold.rs) | 链上委员会生命周期状态机、`ExcludeSilent` 活性选组与可归因欺诈罚没校验器 |
 
@@ -188,10 +188,10 @@ CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo run --locked --profile ci -p qtn-cl
 
 ## 8. 当前原型边界与主网上线前置条件
 
-QuantumTrust 坚持如实披露工程成熟度边界（当前项目处于测试网前活跃开发阶段，线上协议、存储 Schema 与签名金库等内部版本号将在公开测试网启动时统一重置为 `1`）：
+QuantumTrust 坚持如实披露工程成熟度边界（当前项目处于测试网前活跃开发阶段，线上协议、存储 Schema 与签名密钥库等内部版本号将在公开测试网启动时统一重置为 `1`）：
 
 1. **严格区分当前两层运行形态**：
    - **单机开发模拟器（`qtn-core --serve --dev-single-host-direct-sign --dev`）**：强制要求同时传入 `--dev` 确认仿真身份，在单进程内从本地 `genesis_seed` 派生测试密钥以方便快速联调 ACME 与 CLI，**绝不可用于生产密钥托管**。
-   - **多进程主动安全协议栈（`qtn-validator` + `qtn-signer`）**：启用独立进程 RFC 9106 `Argon2id`（`64 MiB`）加密金库（`--passphrase-file`）、`128 B` 定长 WAL 墓碑以及统一的诚实大多数主动安全 128 路位切片 `GF(2^4) \subset GF(2^{128})` MPC 引擎（`bitsliced_mpc.rs` + `qtn-mpc`，在任何公开揭示前执行 `BBCG+19`/`BGIN19` `dZK` 乘法校验，并在争议路径按需生成 `SignAndShareAir` 证明）。
+   - **多进程主动安全协议栈（`qtn-validator` + `qtn-signer`）**：启用独立进程 RFC 9106 `Argon2id`（`64 MiB`）加密密钥库（`--passphrase-file`）、`128 B` 定长 WAL 墓碑以及统一的诚实大多数主动安全 128 路位切片 `GF(2^4) \subset GF(2^{128})` MPC 引擎（`bitsliced_mpc.rs` + `qtn-mpc`，在任何公开揭示前执行 `BBCG+19`/`BGIN19` `dZK` 乘法校验，并在争议路径按需生成 `SignAndShareAir` 证明）。
 2. **证明参数。** 工作进程的争议证明使用 58 次 FRI 查询，离线 `DkgBind` 和 `NonceBind` 使用 30 次查询。[参数检查脚本](../scripts/verify_lattice_security.py)列出各电路的可靠性假设。完整协议仍需独立密码学审查。
 3. **硬件托管与第三方审计门禁**：在主网创世之前，系统还需完成跨洲广域网分布式 DKG 演练、物理断电故障压测、Track A 信任锚的 FIPS 140-3 Level 3 HSM / 硬件单调计数器集成，以及独立第三方密码学安全审计。
